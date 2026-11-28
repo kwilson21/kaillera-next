@@ -132,7 +132,8 @@ const answeringPage = () => {
     remoteDescSet: false,
     pendingCandidates: new Array<RTCIceCandidateInit>(),
   };
-  const peers: Record<string, typeof peer> = { lower: peer };
+  type PeerEntries = { lower?: typeof peer; earlier?: typeof peer };
+  const peers: PeerEntries = { lower: peer };
   const entryActions: string[] = [];
   const drained = new Array<typeof peer.pc>();
   const signals: number[] = [];
@@ -156,11 +157,11 @@ const answeringPage = () => {
     _knownPlayers: {},
     _peerKey: (key: string) => (key === 'lower' && peers.earlier ? 'earlier' : key),
     _lastUsersUpdated: null,
-    _evictPeer(key: string) {
+    _evictPeer(key: keyof typeof peers) {
       entryActions.push(`evict ${key}`);
       delete peers[key];
     },
-    createPeer(key: string) {
+    createPeer(key: keyof typeof peers) {
       entryActions.push(`create ${key}`);
       peers[key] = peer;
     },
