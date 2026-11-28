@@ -23,7 +23,7 @@ import socketio
 import uvicorn
 from uvicorn.main import STARTUP_FAILURE
 
-from src import db, match_rotation, state, state_cache
+from src import db, match_rotation, state, state_cache, training_store
 from src.api.app import cleanup_old_data, create_app
 from src.api.signaling import (
     _cleanup_empty_rooms,
@@ -64,7 +64,7 @@ async def lifespan(_app):
             await restore_member_reservations()
         resources.callback(asyncio.create_task(_cleanup_empty_rooms()).cancel)
         resources.callback(asyncio.create_task(renew_member_tokens()).cancel)
-        resources.callback(asyncio.create_task(cleanup_old_data()).cancel)
+        resources.callback(asyncio.create_task(cleanup_old_data(training_store.configured_store())).cancel)
         resources.callback(match_rotation.start_sweeper().cancel)
         try:
             yield

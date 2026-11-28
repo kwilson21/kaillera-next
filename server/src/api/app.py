@@ -84,6 +84,7 @@ from src.log_archive import ArchiveUnreadable
 from src.ratelimit import check_ip, extract_ip, ip_hash
 from src.schema import ClientEvent, DesyncEvent, Feedback, MatchMetrics, SessionLog
 from src.session_modes import reported_session_mode
+from src.training_store import TrainingStore
 
 log = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ _FEEDBACK_CONTEXT_MAX = 4096  # 4KB max for context JSON
 _CRASH_EVENT_TYPES = frozenset({"wasm-fail"})
 
 
-async def cleanup_old_data() -> None:
+async def cleanup_old_data(training: TrainingStore | None = None) -> None:
     """Background task: the tiered retention sweep (src/retention.py).
 
     Normal matches go LOG_RETENTION_DAYS after they end; flagged matches are
@@ -231,6 +232,11 @@ async def cleanup_old_data() -> None:
             await retention.sweep(include_unregistered=passes % 4 == 0)
         except Exception as e:
             log.warning("Retention sweep error: %s", e)
+        if training is not None:
+            try:
+                await training.sweep()
+            except Exception as e:
+                log.warning("Input training retention sweep failed: %s", e)
         passes += 1
         await asyncio.sleep(6 * 3600)
 

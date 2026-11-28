@@ -192,3 +192,41 @@ class TrainingConsent(Base):
     revision: Mapped[int] = mapped_column(Integer)
     notice_version: Mapped[int | None] = mapped_column(Integer)
     updated_at: Mapped[str] = mapped_column(Text)
+
+
+class TrainingStorageUsage(Base):
+    __tablename__ = "training_storage_usage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    allocated_bytes: Mapped[int] = mapped_column(Integer)
+
+
+class TrainingChunk(Base):
+    __tablename__ = "training_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    object_key: Mapped[str] = mapped_column(Text)
+    match_id: Mapped[str] = mapped_column(Text)
+    segment: Mapped[str] = mapped_column(Text)
+    slot: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(Text)
+    sequence: Mapped[int] = mapped_column(Integer)
+    first_tag: Mapped[int] = mapped_column(Integer)
+    last_tag: Mapped[int] = mapped_column(Integer)
+    game_id: Mapped[str] = mapped_column(Text)
+    rom_revision: Mapped[str] = mapped_column(Text)
+    subjects: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    captured_at: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[int] = mapped_column(Integer)
+    reserved_at: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(Text)
+
+
+class TrainingSegmentCut(Base):
+    __tablename__ = "training_segment_cuts"
+
+    match_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    segment: Mapped[str] = mapped_column(Text, primary_key=True)
+    trusted_through: Mapped[int] = mapped_column(Integer)

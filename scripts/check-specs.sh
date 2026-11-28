@@ -1203,6 +1203,14 @@ $QUINT typecheck "$TRAINING_QUALITY"
 $QUINT test "$TRAINING_QUALITY" --backend="$BACKEND"
 $QUINT run "$TRAINING_QUALITY" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
 
+TRAINING_STORAGE=specs/training_storage.qnt
+$QUINT typecheck "$TRAINING_STORAGE"
+for variant in training_storage_fixed training_storage_without_fence; do
+  $QUINT test "$TRAINING_STORAGE" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$TRAINING_STORAGE" --main=training_storage_fixed --invariant=allHold \
+  --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+
 TRAINING_SCHEDULE=specs/training_schedule.qnt
 $QUINT typecheck "$TRAINING_SCHEDULE"
 $QUINT test "$TRAINING_SCHEDULE" --backend="$BACKEND"
