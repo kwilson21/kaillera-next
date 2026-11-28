@@ -3909,8 +3909,8 @@
         _localUnverifiedMatchId = matchId;
         _maybeReportMatchIntegrity();
       },
-      onStatus: (msg) => {
-        const status = _matchIntegrityText(msg);
+      onStatus: (msg, recovery) => {
+        const status = _matchIntegrityText(recovery ? showMatchRecovery(recovery, isHost, engineMatchId) : msg);
         // Show in toolbar (visible during gameplay) and overlay (visible pre-game)
         const toolbarEl = document.getElementById('toolbar-status');
         if (toolbarEl) toolbarEl.textContent = status;
@@ -4563,8 +4563,18 @@
     // shrinking #game and triggering EJS ResizeObserver (canvas clear).
   };
 
-  const { clearNotices, dismissToast, guardHostNavigation, placeNotices, setNoticeMatch, showToast, showErrorCard } =
-    window.KNCore.play.notices;
+  const {
+    clearNotices,
+    dismissToast,
+    guardHostNavigation,
+    placeNoticeLayer,
+    placeNotices,
+    setNoticeMatch,
+    showMatchRecovery,
+    showToast,
+    showErrorCard,
+  } = window.KNCore.play.notices;
+  document.addEventListener('fullscreenchange', placeNoticeLayer);
   const showRoomFullNotice = () => showToast('Game is full. You’ve joined as a spectator.', 'warn');
   window.knShowToast = (message, tone) => showToast(message, tone, { matchId: KNState.matchId });
 
