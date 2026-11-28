@@ -964,7 +964,7 @@ $QUINT run "$HANDOFF" --main=manual_scheduler_handoff_fixed --invariant=safeHand
 
 START=specs/engine_start.qnt
 $QUINT typecheck "$START"
-for variant in engine_start_before engine_start_stop_only engine_start_jump_on_return engine_start_no_zero_bridge engine_start_no_rearm engine_start_current; do
+for variant in engine_start_before engine_start_stop_only engine_start_jump_on_return engine_start_no_zero_bridge engine_start_no_rearm engine_start_current replacement_start_transport_before replacement_start_transport_fixed; do
   $QUINT test "$START" --main="$variant" --backend="$BACKEND"
 done
 # Today: every frame of a match runs on the C engine, a guest arms with the

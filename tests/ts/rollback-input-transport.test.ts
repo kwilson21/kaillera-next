@@ -283,11 +283,23 @@ test('the host negotiates the lobby choice unless diagnostics override it', () =
   assert.deepEqual(negotiate(true, ['dual'], 1), { transport: 'reliable', announcements: [] });
 });
 
-test('a dual announcement moves a legacy unordered guest to reliable before announcing the new policy', () => {
-  const messages: string[] = [];
-  const sendPolicy = vm.runInNewContext(engineFunction('_sendInputTransport') + '; _sendInputTransport');
-  sendPolicy({ dc: { send: (message: string) => messages.push(message) } }, 'dual');
-  assert.deepEqual(messages, ['rb-transport:reliable', 'rb-transport:dual']);
+test('a startup resend carries the host policy before the guest arms, with the legacy prefix for dual', () => {
+  for (const policy of ['reliable', 'unreliable', 'dual']) {
+    const messages: string[] = [];
+    const sendStart = vm.runInNewContext(
+      `${engineFunction('_sendInputTransport')}
+${engineFunction('_sendHostStart')}
+_sendHostStart`,
+      { DELAY_FRAMES: 3, _rbInitFrame: 42, _rbTransport: policy },
+    );
+    sendStart({ send: (message: string) => messages.push(message) });
+    assert.deepEqual(messages, [
+      'rb-delay:3',
+      ...(policy === 'dual' ? ['rb-transport:reliable'] : []),
+      `rb-transport:${policy}`,
+      'rb-init-frame:42',
+    ]);
+  }
 });
 
 test('a retired fast channel cannot deliver queued input from an old connection in a mixed-version room', () => {

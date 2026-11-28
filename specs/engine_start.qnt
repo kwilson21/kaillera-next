@@ -555,3 +555,48 @@ module engine_start_current {
     REARM_AT_JOIN = true, BRIDGE_AT_ZERO_DELAY = true
   ).*
 }
+
+// A guest can lose GO on the first ordered channel. Starting its core on
+// the replacement must also apply the host's negotiated transport.
+module replacement_start_transport {
+  const REPEAT_POLICY: bool
+  var s: { open: bool, replacement: bool, queue: List[str], delay: bool, armed: bool, dual: bool }
+
+  action init = s' = { open: true, replacement: false, queue: ["delay", "reliable", "dual", "start"],
+                       delay: false, armed: false, dual: false }
+  action close = all {
+    s.open,
+    s' = s.with("open", false).with("queue", []),
+  }
+  action reopen = all {
+    not(s.open),
+    s' = s.with("open", true).with("replacement", true).with("queue",
+      if (REPEAT_POLICY) ["delay", "reliable", "dual", "start"] else ["delay", "start"]),
+  }
+  action deliver = all {
+    s.open, s.queue.length() > 0,
+    val m = s.queue.head()
+    s' = s.with("queue", s.queue.tail()).with("delay", s.delay or m == "delay")
+      .with("armed", s.armed or (s.delay and m == "start"))
+      .with("dual", (s.dual and m != "reliable") or m == "dual"),
+  }
+  action step = any { close, reopen, deliver }
+  // The reliable announcement still comes first for older guests. A repeat
+  // can briefly move an already armed guest to reliable as it drains.
+  val armsWithSelectedTransport = not(s.open and s.replacement and s.armed and s.queue.length() == 0) or s.dual
+
+  run firstAnnouncementLostTest =
+    init.then(close).then(reopen).then(deliver)
+      .expect(s.delay and not(s.armed))
+      .then(if (REPEAT_POLICY) deliver.then(deliver) else all { s' = s })
+      .then(deliver)
+      .expect(s.armed and s.dual == REPEAT_POLICY)
+}
+
+module replacement_start_transport_before {
+  import replacement_start_transport(REPEAT_POLICY = false).*
+}
+
+module replacement_start_transport_fixed {
+  import replacement_start_transport(REPEAT_POLICY = true).*
+}
