@@ -146,6 +146,8 @@
             <a href="/privacy" target="_blank" rel="noopener">Privacy notice</a>
           </p>
           <p id="diagnostic-images-status" class="opt-hint" role="status" hidden></p>
+          <button type="button" id="training-consent-setting" class="small-btn" hidden>Share match inputs…</button>
+          <p id="training-consent-status" class="opt-hint" role="status" hidden></p>
         </div>
 
         <div class="card-section" id="host-controls" style="display: none">
@@ -320,6 +322,23 @@
       </form>
     </dialog>
 
+    <dialog
+      id="training-consent-dialog"
+      aria-labelledby="training-consent-title"
+      aria-describedby="training-consent-help"
+    >
+      <h2 id="training-consent-title">Help improve Rollback input prediction?</h2>
+      <p id="training-consent-help">
+        Share button presses, stick movements, and timing from eligible Smash 64 and Smash Remix Rollback matches to
+        help train and test input prediction. You can stop sharing in the game menu.
+        <a href="/privacy" target="_blank" rel="noopener">Privacy notice</a>
+      </p>
+      <form method="dialog">
+        <button value="share">Share match inputs</button>
+        <button value="decline" autofocus>Play without sharing</button>
+      </form>
+    </dialog>
+
     <!-- In-game toolbar -->
     <div id="toolbar" class="hidden" role="toolbar" aria-label="Game controls">
       <span id="toolbar-room"></span>
@@ -349,6 +368,9 @@
           <button id="toolbar-settings" class="more-option" role="menuitem">Controller Settings</button>
           <button id="toolbar-diagnostic-images" class="more-option" role="menuitemcheckbox" aria-checked="false">
             Diagnostic images: Off
+          </button>
+          <button id="toolbar-training-consent" class="more-option" role="menuitem" hidden>
+            Stop sharing match inputs
           </button>
           <a href="/privacy" target="_blank" rel="noopener" class="more-option" role="menuitem">Privacy notice</a>
           <button id="toolbar-logs" class="more-option" role="menuitem" style="display: none">Dump Logs</button>

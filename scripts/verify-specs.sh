@@ -742,6 +742,8 @@ training_pipeline() {
   local TRAINING_CAPTURE=specs/training_capture_consent.qnt
   verify "$TRAINING_CAPTURE" training_capture_consent_fixed everyPublicationIsAuthorized init 6
   expect_violation "$TRAINING_CAPTURE" training_capture_consent_check_at_begin everyPublicationIsAuthorized 4
+  verify specs/training_consent_prompt.qnt training_consent_prompt allHold init 6
+  verify specs/training_capture_quality.qnt training_capture_quality allHold init 6
   verify specs/training_schedule.qnt training_schedule allHold init 6
 }
 

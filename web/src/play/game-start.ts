@@ -96,3 +96,8 @@ export const gameEndedMessage = (reason: string | null | undefined): string =>
 export function endMatchesCurrent(ended: string, current: string): boolean {
   return ended === '' || current === '' || ended === current;
 }
+
+//@ ensures \result === (player && mode === "rollback" && (gameId === "ssb64" || gameId === "smash-remix"))
+export function eligibleForInputTraining(player: boolean, mode: string, gameId: string): boolean {
+  return player && mode === 'rollback' && (gameId === 'ssb64' || gameId === 'smash-remix');
+}

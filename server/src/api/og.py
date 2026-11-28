@@ -216,10 +216,10 @@ def _keepalive_seconds() -> int:
         return 0
 
 
-def _inject_kn_config(html: str, *, rom_sharing_enabled: bool) -> str:
+def _inject_kn_config(html: str, *, rom_sharing_enabled: bool, training_notice_version: int = 0) -> str:
     """Inject server-side feature flags as window.KN_CONFIG before </head>."""
     config_js = (
         f'<script>window.KN_CONFIG = {{"romSharingEnabled": {"true" if rom_sharing_enabled else "false"}, '
-        f'"keepaliveSeconds": {_keepalive_seconds()}}};</script>'
+        f'"keepaliveSeconds": {_keepalive_seconds()}, "trainingNoticeVersion": {training_notice_version}}};</script>'
     )
     return html.replace("</head>", f"  {config_js}\n</head>", 1)

@@ -1184,7 +1184,7 @@ $QUINT run "$REMOVED" --main=removed_input_mid_replay --invariant=allHold \
 $QUINT run "$REMOVED" --main=removed_input_delay_one_fixed --invariant=allHold \
   --max-samples=20000 --max-steps=25 --backend="$BACKEND"
 
-# ── The server's store for a player's session log ──────────────────────────
+# ── Opt-in rollback training capture and scheduling ────────────────────────
 TRAINING_CAPTURE=specs/training_capture_consent.qnt
 $QUINT typecheck "$TRAINING_CAPTURE"
 for variant in training_capture_consent_check_at_begin training_capture_consent_fixed; do
@@ -1193,11 +1193,22 @@ done
 $QUINT run "$TRAINING_CAPTURE" --main=training_capture_consent_fixed --invariant=everyPublicationIsAuthorized \
   --max-samples=5000 --max-steps=15 --backend="$BACKEND"
 
+TRAINING_PROMPT=specs/training_consent_prompt.qnt
+$QUINT typecheck "$TRAINING_PROMPT"
+$QUINT test "$TRAINING_PROMPT" --backend="$BACKEND"
+$QUINT run "$TRAINING_PROMPT" --invariant=allHold --max-samples=5000 --max-steps=15 --backend="$BACKEND"
+
+TRAINING_QUALITY=specs/training_capture_quality.qnt
+$QUINT typecheck "$TRAINING_QUALITY"
+$QUINT test "$TRAINING_QUALITY" --backend="$BACKEND"
+$QUINT run "$TRAINING_QUALITY" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+
 TRAINING_SCHEDULE=specs/training_schedule.qnt
 $QUINT typecheck "$TRAINING_SCHEDULE"
 $QUINT test "$TRAINING_SCHEDULE" --backend="$BACKEND"
 $QUINT run "$TRAINING_SCHEDULE" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
 
+# ── The server's store for a player's session log ──────────────────────────
 STORE=specs/session_log_store.qnt
 $QUINT typecheck "$STORE"
 for variant in session_log_store_before session_log_store_per_flush session_log_store_unrecorded \

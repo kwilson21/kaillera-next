@@ -1738,6 +1738,19 @@
   // handle: web/src/play/game-start.ts (proved). The handlers below carry
   // out its answer.
   const _gameStart = window.KNCore.play.gameStart;
+  const _trainingConsent = window.KNCore.play.startInputTrainingConsent(
+    window,
+    window.KN_CONFIG?.trainingNoticeVersion ?? 0,
+  );
+  const deferForTrainingChoice = (entry, playMode, resume) => {
+    if (!_gameStart.eligibleForInputTraining(!isSpectator && mySlot !== null, playMode, _gameId ?? '')) return false;
+    const room = roomCode;
+    const matchId = KNState.matchId;
+    const slot = mySlot;
+    return _trainingConsent.defer(entry, () => {
+      if (room === roomCode && matchId === KNState.matchId && slot === mySlot && !coreFatal) resume();
+    });
+  };
 
   const onGameStarted = (data) => {
     if (_session?.state() === 'lateJoinWaitingForHost' && data.matchId === KNState.matchId) return;
@@ -2982,6 +2995,7 @@
     // announced by its own hash when it lands. Not a guest's while the host's
     // ROM is changing: the host's new hash decides (specs/rom_identity.qnt).
     if (!romIdentity.announcesRom(localRomLoaded(), romHashIsLoaded(), hostRomChanging())) return;
+    if (!isGameRunning() && deferForTrainingChoice('rom-ready', mode, notifyRomReady)) return;
     if (socket?.connected) {
       socket.emit('rom-ready', {
         ready: true,
@@ -3821,6 +3835,7 @@
   };
 
   const initEngine = () => {
+    if (deferForTrainingChoice('engine', mode, initEngine)) return;
     // Guard against double-init (e.g., race between game-started events).
     // Stop the previous engine so its socket listeners are removed first.
     if (engine) {
@@ -4107,6 +4122,7 @@
     _preloadAudioCtx();
     const sel = document.getElementById('mode-select');
     const selectedMode = sel ? sel.value : mode;
+    if (deferForTrainingChoice('start', normalizeMode(selectedMode), startGame)) return;
     const optResync = document.getElementById('opt-resync');
     crumb('start-game-click', {
       mode: selectedMode,

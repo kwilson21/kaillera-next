@@ -2281,7 +2281,11 @@ def create_app(lifespan=None) -> FastAPI:
         else:
             tags = build_og_tags(host)
         html = inject_og_tags(_get_play_html(), tags)
-        html = _inject_kn_config(html, rom_sharing_enabled=feature_enabled_for_host(_ROM_SHARING_RAW, host))
+        html = _inject_kn_config(
+            html,
+            rom_sharing_enabled=feature_enabled_for_host(_ROM_SHARING_RAW, host),
+            training_notice_version=training_consent.NOTICE_VERSION if training_consent.enabled() else 0,
+        )
         return Response(content=html, media_type="text/html")
 
     @app.get("/join")
