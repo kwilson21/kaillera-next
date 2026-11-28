@@ -5351,7 +5351,10 @@
         // escalation push is answered by it (specs/ask_escalation.qnt).
         peer.dc.send(`inputs-settled:${from}`);
         if (peer.slot === 0 && recoveryId > 0) peer.dc.send(`recovery-settled:${from}:${recoveryId}`);
-        for (const f of own) peer.dc.send(KNShared.encodeInput(f, _localInputs[f]).buffer);
+        for (const f of own) {
+          peer.dc.send(KNShared.encodeInput(f, _localInputs[f]).buffer);
+          _confirmAuthoredOwnerInput(f);
+        }
         const askedAt = (_inputAskedAt[peer.slot] ??= {});
         const askedNow = performance.now();
         for (let f = from; f < frame; f++) {

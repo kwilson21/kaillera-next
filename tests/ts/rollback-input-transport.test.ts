@@ -61,7 +61,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     fail: false,
     send(data: ArrayBuffer) {
       if (this.fail) throw new Error('channel closed while sending');
-      writes.push({ channel: label, data });
+      if (typeof data !== 'string') writes.push({ channel: label, data });
     },
   });
   const peer = {
@@ -117,6 +117,9 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     ${engineFunction('_sendPendingRollbackInitInput')}
     ${engineFunction('_keepReliableInputs')}
     ${engineFunction('_sendResendAtSwitch')}
+    const _peers = { remote: activePeers[0] }, DELAY_FRAMES = 2, _inputAskedAt = {}, _remoteInputs = {};
+    const _isPeerPendingLateJoin = () => false, _settleInputsBefore = () => {}, _feedCInput = () => {};
+    ${engineFunction('_settleInputsAtResync')}
     () => {
       ${between('    const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);\n    const madeInput', '    // ── DC health monitor')}
     }
@@ -144,7 +147,8 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     advance: (ms: number) => {
       now += ms;
     },
-    authored: () => Number(vm.runInContext(`_currentAuthoredOwnerInput(${frame})?.sent ?? false`, context)),
+    authored: (tag = frame) => Number(vm.runInContext(`_currentAuthoredOwnerInput(${tag})?.sent ?? false`, context)),
+    settle: () => vm.runInContext('_settleInputsAtResync({}, _frameNum + 1)', context),
     nextFrame: () => vm.runInContext('_frameNum++', context),
     waitForInit: () => vm.runInContext('_useCRollback = false', context),
     pendingTick: () => vm.runInContext('_sendPendingRollbackInitInput()', context),
@@ -225,6 +229,24 @@ for (const problem of ['closed', 'reliable-instead', 'backpressured', 'throwing'
     assert.equal(f.authored(), 1);
   });
 }
+
+test('settlement confirms a cached authored input after resending it', () => {
+  const f = sender();
+  f.peer.dc.fail = f.peer.rbDc.fail = true;
+  f.tick();
+  assert.equal(f.authored(), 0);
+  f.settle();
+  assert.equal(f.authored(), 0);
+
+  f.peer.dc.fail = false;
+  f.settle();
+  assert.deepEqual(
+    f.writes.map(({ data }) => decodeInput(data).frame),
+    [frame - 1, frame],
+  );
+  assert.equal(f.authored(frame - 1), 0);
+  assert.equal(f.authored(), 1);
+});
 
 test('a cached input can prove its first successful fast or queued reliable retry', () => {
   for (const carrier of ['rbDc', 'dc'] as const) {
