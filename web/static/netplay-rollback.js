@@ -21366,9 +21366,9 @@
   // Keep provenance while a sampled input is cached. It can prove a frame
   // only after a channel accepts it and only in the current input timeline.
   const _authoredOwnerInputs = new Map();
-  const _normalOwnerMode = () =>
+  const _normalOwnerMode = (pendingInit = false) =>
     _phase === PHASE_RUNNING &&
-    _useCRollback &&
+    (_useCRollback || pendingInit) &&
     _hasKnSync &&
     !RB_WORKER_COPROC &&
     // Remix menu and transition inputs keep their legacy behavior.
@@ -21379,7 +21379,7 @@
     _activeRoster.size <= 4;
   const _ownerTuple = (i) => [i.buttons, i.lx, i.ly, i.cx, i.cy];
   const _rememberAuthoredOwnerInput = (frame, input, pendingInit = false) => {
-    if (_playerSlot === 0 || !socket?.id || !KNState.matchId || (!pendingInit && !_normalOwnerMode())) return;
+    if (_playerSlot === 0 || !socket?.id || !KNState.matchId || !_normalOwnerMode(pendingInit)) return;
     _authoredOwnerInputs.set(frame, {
       match: KNState.matchId,
       epoch: _syncQueueEpoch,

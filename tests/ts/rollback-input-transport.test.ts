@@ -105,7 +105,12 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     const getActivePeers = () => activePeers, _resumeInputGuardUntil = 0, _lifecycleResyncPending = false;
     ${['KN_MAX_VISIBLE_ROLLBACK_DEPTH', 'RB_RESEND_AT_SWITCH_MAX', 'RB_INPUT_HISTORY_MAX', 'DC_BUFFER_THRESHOLD', 'INPUT_RESEND_EVERY_MS', 'INPUT_RESEND_RELIABLE_MS'].map((k) => between('  const ' + k + ' =', ';') + ';').join('\n')}
     let _rbTransportPacketsSent = 0, _catchUpSendsReliable = 0, _catchUpSendsUnreliable = 0;
-    const _authoredOwnerInputs = new Map(), _normalOwnerMode = () => _useCRollback, INPUT_PAST_WINDOW_FRAMES = 240;
+    const _authoredOwnerInputs = new Map(), INPUT_PAST_WINDOW_FRAMES = 240;
+    const PHASE_RUNNING = 5, _phase = PHASE_RUNNING, _hasKnSync = true;
+    const RB_WORKER_COPROC = false, _isSpectator = false, _demoMode = false;
+    let _activeRoster = new Set([0, 1, 2]), remix = false, gameplay = true;
+    const _isSmashRemix = () => remix, _readMenuPhase = () => ({ gameplay });
+    ${between('  const _normalOwnerMode =', '  const _ownerTuple =')}
     const _playerSlot = 1, _extraInputDelay = 0, joinHoldsOwnInput = false, _checkpoint = null;
     const suppressLateJoinBootstrapInput = false, suppressEjsPausedInput = false, suppressResumeGuardInput = false;
     const _auditRecordLocal = () => {}, readLocalInput = () => localInput;
@@ -153,6 +158,8 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     waitForInit: () => vm.runInContext('_useCRollback = false', context),
     pendingTick: () => vm.runInContext('_sendPendingRollbackInitInput()', context),
     arm: () => vm.runInContext('_useCRollback = true', context),
+    setPlayers: (size: number) => vm.runInContext(`_activeRoster = new Set([0, 1, 2].slice(0, ${size}))`, context),
+    setRemixMenu: (active: boolean) => vm.runInContext(`remix = true; gameplay = ${!active}`, context),
     pauseEmulator: () => vm.runInContext('window.EJS_emulator.paused = true', context),
     suppress: (active: boolean) => vm.runInContext(`menuStartBarrier.suppressInput = ${active}`, context),
     replaceEpoch: () => vm.runInContext('_syncQueueEpoch++', context),
@@ -297,6 +304,25 @@ test('startup retains the input sampled before the guest arms', () => {
   paused.pendingTick();
   assert.deepEqual(paused.channels(), ['lockstep']);
   assert.equal(paused.authored(), 0);
+});
+
+test('startup keeps the owner proof eligibility from the time the input was sampled', () => {
+  const checks = [
+    (f: ReturnType<typeof sender>, eligible: boolean) => f.setPlayers(eligible ? 3 : 2),
+    (f: ReturnType<typeof sender>, eligible: boolean) => f.setRemixMenu(!eligible),
+  ];
+  for (const setEligibility of checks) {
+    const f = sender();
+    f.waitForInit();
+    setEligibility(f, false);
+    f.pendingTick();
+    assert.deepEqual(f.channels(), ['lockstep']);
+
+    setEligibility(f, true);
+    f.arm();
+    f.tick();
+    assert.equal(f.authored(), 0);
+  }
 });
 
 test('a retry cannot prove a suppressed input, a previous epoch or a replacement input', () => {
