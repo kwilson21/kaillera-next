@@ -713,6 +713,8 @@ engine_start() {
   expect_violation "$archive" core_archive_before workerHasKnownIdentity 4
   local START=specs/engine_start.qnt
   verify "$START" engine_start_current allHold
+  verify "$START" replacement_start_transport_fixed armsWithSelectedTransport init 8
+  expect_violation "$START" replacement_start_transport_before armsWithSelectedTransport 4
   # A tab that comes back while its page waits moves the page's frame:
   # start, GO, lose the delay, reopen, arm, a frame, the return, the start
   # frame (8 steps; tabReturnWhileWaitingTest).

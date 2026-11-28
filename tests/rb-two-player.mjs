@@ -387,14 +387,11 @@
  *     armed and ran no frame, and the host dropped it (PEER-PHANTOM) and
  *     kept advancing. The guest never plays, so the run ends there: no
  *     battle and no hash compare. Reported as `startSilent`.
- *   START_LOST=1   The host's first delay and start frame are lost (dropped
- *     as the host sends them) and the guest's channel to the host closes
- *     while it waits for them. The armed host sends both again on every
- *     channel that opens (specs/engine_start.qnt, HOST_SENDS_BOTH): the
- *     guest arms with the host's delay when the channel is back, and the
- *     match is played and compared as any other. The run fails unless the
- *     host dropped them, the guest waited, its channel was closed and
- *     opened again, and it armed with the host's delay and never stopped.
+ *   START_LOST=1   The host's first delay, start frame and input transport
+ *     announcements are lost (dropped as the host sends them). The guest's
+ *     channel to the host closes while it waits. It must arm on the
+ *     replacement with the host's delay, adopt its transport and play in
+ *     agreement with the host (specs/engine_start.qnt).
  *     Reported as `startLost`. Both START knobs are refused with every
  *     other fault knob.
  *   START_HIDDEN=1   START_LOST, and while the guest waits its tab is hidden
@@ -1920,14 +1917,19 @@ if (FORCE_DELAY !== null) {
   }
   console.log(`FORCE_DELAY: both pages pick ${FORCE_DELAY}`);
 }
-// START_SILENT / START_LOST: the host's page drops its delay and start
-// frame as it sends them, for good or until the guest's channel is closed.
+// START_SILENT / START_LOST: drop the startup messages until the guest's
+// channel closes (START_LOST) or the guest gives up (START_SILENT).
 if (START_SILENT || START_LOST) {
-  await host.evaluate(() => {
+  await host.evaluate((dropTransport) => {
     const send = RTCDataChannel.prototype.send;
     window.__knDropStart = true;
     window.__knDroppedStart = 0;
+    window.__knDroppedStartTransport = 0;
     RTCDataChannel.prototype.send = function (data) {
+      if (window.__knDropStart && dropTransport && typeof data === 'string' && data.startsWith('rb-transport:')) {
+        window.__knDroppedStartTransport++;
+        return;
+      }
       if (
         window.__knDropStart &&
         typeof data === 'string' &&
@@ -1938,7 +1940,7 @@ if (START_SILENT || START_LOST) {
       }
       return send.call(this, data);
     };
-  });
+  }, START_LOST);
 }
 if (RESYNC_OFF) {
   await host.evaluate(() => {
@@ -2022,10 +2024,13 @@ if (START_LOST) {
     if (!startLostReport.waited) await host.waitForTimeout(500);
   }
   await host.waitForTimeout(1500);
-  startLostReport.dropped = await host.evaluate(() => {
-    window.__knDropStart = false;
-    return window.__knDroppedStart;
-  });
+  Object.assign(
+    startLostReport,
+    await host.evaluate(() => {
+      window.__knDropStart = false;
+      return { dropped: window.__knDroppedStart, droppedTransport: window.__knDroppedStartTransport };
+    }),
+  );
   if (START_HIDDEN) {
     // The host has run and its inputs have reached the guest; then the
     // guest's tab is hidden and shown again while it still waits. Kept short:
@@ -4793,8 +4798,14 @@ if (dropPeerReport) summary.dropPeer = dropPeerReport;
 if (START_LOST) {
   const armDelayOf = (log) => (log.match(/C-ROLLBACK init: max=\d+ delay=(\d+)/) || [])[1];
   const armLine = G.sync.split('\n').find((l) => /C-ROLLBACK init: max=/.test(l)) || '';
+  const beforeArm = G.sync.slice(0, G.sync.indexOf(armLine));
+  const hostTransport = H.sync.match(/rb-transport: host broadcast=(\w+)/)?.[1] ?? null;
+  const guestTransport = [...beforeArm.matchAll(/rb-transport: host=\w+ adopted=(\w+)/g)].at(-1)?.[1] ?? null;
   Object.assign(startLostReport, {
     armLine,
+    hostTransport,
+    guestTransport,
+    fastInputMessages: G.link?.stats?.byLabel['rollback-input']?.messages ?? 0,
     hostDelay: armDelayOf(H.sync),
     armedWithHostDelay: !!armDelayOf(H.sync) && armDelayOf(G.sync) === armDelayOf(H.sync),
     // Every start message the host sent before the close was dropped, so
@@ -5580,6 +5591,10 @@ const startLostFailed =
   START_LOST &&
   !(
     startLostReport.dropped >= 2 &&
+    startLostReport.droppedTransport > 0 &&
+    startLostReport.hostTransport !== null &&
+    startLostReport.guestTransport === startLostReport.hostTransport &&
+    (startLostReport.hostTransport !== 'dual' || startLostReport.fastInputMessages > 0) &&
     startLostReport.waited &&
     startLostReport.closed &&
     startLostReport.armLine &&
@@ -5594,8 +5609,8 @@ const startLostFailed =
 if (START_LOST)
   console.log(
     startLostFailed
-      ? "START_LOST: the guest did not arm with the host's delay after its channel came back:"
-      : 'START_LOST: the host sent its delay and start frame again on the new channel and the guest armed with them:',
+      ? "START_LOST: the guest did not arm with the host's delay and transport after its channel came back:"
+      : 'START_LOST: the guest armed with the host’s delay and transport on the new channel:',
     JSON.stringify(startLostReport),
   );
 // Every mode: no frame run on a prediction of an input the peer is known to

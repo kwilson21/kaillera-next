@@ -1946,11 +1946,11 @@
   // Both channel receive handlers accept at most 256 bytes. Each history record
   // adds four words to the six-word header (24 + 14 * 16 = 248 bytes).
   const RB_INPUT_HISTORY_MAX = 14;
-  const _sendInputTransport = (peer, mode) => {
+  const _sendInputTransport = (dc, mode) => {
     // Older guests ignore 'dual'. The ordered prefix also moves them off a
     // previous unreliable override and replays their unacknowledged inputs.
-    if (mode === 'dual') peer.dc.send('rb-transport:reliable');
-    peer.dc.send(`rb-transport:${mode}`);
+    if (mode === 'dual') dc.send('rb-transport:reliable');
+    dc.send(`rb-transport:${mode}`);
   };
   // T4: transport stats — periodic flush counts packets and dedup rate.
   let _rbTransportPacketsSent = 0;
@@ -4640,7 +4640,7 @@
               for (const p of Object.values(_peers)) {
                 if (p.dc?.readyState !== 'open') continue;
                 try {
-                  _sendInputTransport(p, mode);
+                  _sendInputTransport(p.dc, mode);
                 } catch (_) {}
               }
               _syncLog(`rb-transport: host broadcast=${mode} (knDiag, mid-match)`);
@@ -11779,11 +11779,9 @@
       if (_playerSlot === 0 && _pendingLateJoinReadySids.has(remoteSid)) {
         finishLateJoinReady('deferred DC open', remoteSid);
       }
-      // The armed host sends a guest its delay and start frame on every
-      // channel that opens: ones lost to a channel that closed before they
-      // arrived would leave a waiting guest stopping at its deadline though
-      // the host is there (specs/engine_start.qnt). A late joiner still
-      // loading has both from the host's state.
+      // Repeat startup on a replacement channel, which may have lost the
+      // delay, transport policy and start frame (specs/engine_start.qnt).
+      // A late joiner learns them from the host's state.
       if (
         _playerSlot === 0 &&
         _useCRollback &&
@@ -13990,7 +13988,7 @@
         if (p.dc?.readyState === 'open') {
           try {
             p.dc.send(`rb-delay:${maxDelay}`);
-            _sendInputTransport(p, transportMode);
+            _sendInputTransport(p.dc, transportMode);
           } catch (_) {}
         }
       }
@@ -16871,9 +16869,10 @@
     return n === 0 ? 0 : clampRollbackDelay(n);
   };
 
-  // The host's side: its delay and start frame to one guest, the delay first.
+  // Send the current policy before the start frame can arm a waiting guest.
   const _sendHostStart = (dc) => {
     dc.send(`rb-delay:${DELAY_FRAMES}`);
+    _sendInputTransport(dc, _rbTransport);
     dc.send(`rb-init-frame:${_rbInitFrame}`);
   };
 
@@ -17222,10 +17221,8 @@
           }
         }
 
-        // The host tells every guest its delay and start frame, together:
-        // `rb-delay:` went out at "GO" too, but a channel that closed since
-        // took it with it (specs/engine_start.qnt, HOST_SENDS_BOTH). They go
-        // again on every channel that opens (setupDataChannel's onOpen).
+        // A channel may have closed since GO. Send the startup settings now
+        // and on every later open (setupDataChannel's onOpen).
         if (_playerSlot === 0) {
           for (const p of Object.values(_peers)) {
             if (p.dc?.readyState === 'open' && p.slot !== null && p.slot !== undefined) {
