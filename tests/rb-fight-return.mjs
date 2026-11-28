@@ -27,7 +27,7 @@ export function installFightProbe() {
   };
 }
 
-async function savedMatch(room) {
+export async function savedMatch(room) {
   if (!(await indexedDB.databases()).some((db) => db.name === 'kn-match-return')) return null;
   const db = await new Promise((resolve, reject) => {
     const open = indexedDB.open('kn-match-return');

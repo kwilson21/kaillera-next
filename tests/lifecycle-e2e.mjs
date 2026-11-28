@@ -83,7 +83,8 @@
  *   peer-channel-forgery  a player sends emulator state to the host on its
  *                     own data channel, where only the host's channel may
  *                     carry one: the host must refuse it
- *   host-reload       the host reloads mid-game; the server ends the match for the guest
+ *   host-reload       the host reloads mid-game; both players resume the saved
+ *                     match and agree on finalized gameplay hashes
  *
  * At each checkpoint the test also checks what the page itself shows (lobby
  * overlay up or down), so a run cannot pass with machine and page agreeing on
@@ -107,6 +108,7 @@ import fs from 'node:fs';
 import { chromium } from 'playwright';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
+import { savedMatch } from './rb-fight-return.mjs';
 import {
   OBSERVER_EVENTS,
   observerDbNote,
@@ -1319,32 +1321,104 @@ const scenarios = {
   },
 
   'host-reload': async (room, failures, log) => {
-    const host = await openPlayer('host', `room=${room}&host=1&name=Host&mode=rollback`);
-    await host.page.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
-    const guest = await openPlayer('guest', `room=${room}&name=Guest`);
-    await guest.page.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
-    for (const p of [host, guest]) await loadRom(p);
-    await host.page.waitForSelector('#start-btn:not([disabled])', { timeout: 60000 });
-    await host.page.click('#start-btn');
-    if (!(await waitForFrames([host, guest], 120, 180000))) failures.push('the two-player game never started');
+    const [host, guest] = await startTwoPlayerGame(room, failures);
+    const players = [host, guest];
+    const stateOf = ({ page }) =>
+      page.evaluate(() => ({
+        room: window.KNState?.room ?? null,
+        matchId: window.KNState?.matchId ?? null,
+        frame: window.KNState?.frameNum ?? 0,
+        active: window._lockstepActive === true,
+      }));
+    if (!(await waitUntil(() => romStoredIn(host), 30000))) {
+      failures.push("the host's ROM never reached the library before reload");
+      return players;
+    }
+    const before = await Promise.all(players.map(stateOf));
+    const matchId = before[0].matchId;
+    log.push({ beforeHostReload: before });
+    if (!matchId || !before.every((state) => state.room === room && state.matchId === matchId && state.active)) {
+      failures.push('the players were not in the same active match before reload');
+      return players;
+    }
 
-    // The reloaded host has no game running, so it asks for a fresh room and
-    // the server ends the match for everyone (the fix from #104).
+    const saved = () => host.page.evaluate(savedMatch, room);
+    if (!(await waitUntil(async () => (await saved())?.source === matchId, 30000))) {
+      failures.push('the host never stored a checkpoint for the original match');
+      return players;
+    }
+    await guest.page.evaluate(() => {
+      const starts = [];
+      const releases = [];
+      window.__knHostReloadEvents = { starts, releases };
+      window.__test_socket.on('game-started', ({ matchId, resumeFromMatchId }) =>
+        starts.push({ matchId, resumeFromMatchId }),
+      );
+      window.__test_socket.on('match-return-go', ({ matchId }) => releases.push(matchId));
+    });
     host.page.once('dialog', (dialog) => dialog.accept());
     await host.page.reload();
-    await host.page.waitForSelector('#overlay', { state: 'visible', timeout: 30000 });
-    if (!(await waitUntil(() => lobbyShownOn(guest), 30000)))
-      failures.push('the guest was left in a game the host had abandoned');
+    const advanced = await waitForFrames(players, 120, 90000);
+    const after = await Promise.all(players.map(stateOf));
+    const resumedMatchId = after[0].matchId;
+    const events = await guest.page.evaluate(() => window.__knHostReloadEvents);
+    const linked = events.starts.some(
+      (start) => start.matchId === resumedMatchId && start.resumeFromMatchId === matchId,
+    );
+    const released = events.releases.includes(resumedMatchId);
+    log.push({ afterHostReload: after, matchReturn: events });
+    if (
+      !advanced ||
+      !resumedMatchId ||
+      !linked ||
+      !released ||
+      !after.every((state) => state.room === room && state.matchId === resumedMatchId && state.active)
+    ) {
+      failures.push('both players must advance in the released continuation of the original match');
+      return players;
+    }
+
+    // The guest can retain old logs. Require common finalized frames beyond both snapshots.
+    const afterFrame = Math.max(...[...before, ...after].map(({ frame }) => frame));
+    const checksOf = ({ page }) =>
+      page.evaluate((minFrame) => {
+        const sync = window.NetplayRollback?.exportSyncLog?.() ?? '';
+        const checks = [];
+        for (const [, tag, outcome, hash] of sync.matchAll(
+          /RB-CHECK f=(\d+) (MATCH|MISMATCH)(?: hash=(0x[0-9a-f]+))?/g,
+        )) {
+          const frame = Number(tag);
+          if (frame > minFrame) checks.push({ frame, outcome, hash });
+        }
+        return checks;
+      }, afterFrame);
+    let common = [];
+    let mismatches = [];
+    const minimumMatches = 2;
+    await waitUntil(async () => {
+      const [hostChecks, guestChecks] = await Promise.all(players.map(checksOf));
+      const guestHashes = new Map();
+      for (const { frame, hash } of guestChecks) if (hash) guestHashes.set(frame, hash);
+      const matched = new Map();
+      for (const { frame, hash } of hostChecks) if (hash && guestHashes.get(frame) === hash) matched.set(frame, hash);
+      common = [...matched].map(([frame, hash]) => ({ frame, hash }));
+      mismatches = [...hostChecks, ...guestChecks].filter(({ outcome }) => outcome === 'MISMATCH');
+      return common.length >= minimumMatches || mismatches.length > 0;
+    }, 45000);
+    log.push({ postReloadHashes: { afterFrame, common, mismatches } });
+    if (common.length < minimumMatches) failures.push('too few common finalized gameplay hashes after host reload');
+    if (mismatches.length) failures.push('finalized gameplay hashes disagreed after host reload');
+
     await checkpoint(
       'after host reload',
       [
-        { player: host, lobby: true },
-        { player: guest, lobby: true },
+        { player: host, lobby: false },
+        { player: guest, lobby: false },
       ],
       failures,
       log,
     );
-    return [host, guest];
+    return players;
   },
 };
 
