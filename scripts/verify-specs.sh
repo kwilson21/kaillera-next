@@ -742,6 +742,8 @@ training_pipeline() {
   local TRAINING_CAPTURE=specs/training_capture_consent.qnt
   verify "$TRAINING_CAPTURE" training_capture_consent_fixed everyPublicationIsAuthorized init 6
   expect_violation "$TRAINING_CAPTURE" training_capture_consent_check_at_begin everyPublicationIsAuthorized 4
+  verify "$TRAINING_CAPTURE" training_receipt_owner_fixed oneOwnerPerReceipt init 5
+  expect_violation "$TRAINING_CAPTURE" training_receipt_owner_live_sockets oneOwnerPerReceipt 3
   verify specs/training_consent_prompt.qnt training_consent_prompt allHold init 6
   verify specs/training_capture_quality.qnt training_capture_quality allHold init 6
   verify specs/training_storage.qnt training_storage_fixed allHold init 8

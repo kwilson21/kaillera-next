@@ -60,6 +60,9 @@ _LIMITS: dict[str, tuple[int, float]] = {
     "cache-state": (5, 60),
     "session-log": (16, 30),  # 4 players × 1 flush per 30s + late-join bursts
     "input-training-consent": (30, 60),
+    "training-segment": (60, 60),
+    "training-chunk": (120, 60),
+    "training-cut": (40, 60),
     "client-event": (60, 60),
     "wake-event": (6, 3600),
     "debug-sync": (5, 1),

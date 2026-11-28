@@ -52,7 +52,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import ColumnElement, Select, or_, select
 from starlette.middleware.gzip import GZipMiddleware
 
-from src import db, landing_build, retention, state, state_cache, stats, training_consent
+from src import db, known_roms, landing_build, retention, state, state_cache, stats, training_consent
 from src.api import og_card, turn
 from src.api.og import (
     _ROM_SHARING_RAW,
@@ -1356,25 +1356,7 @@ def create_app(lifespan=None) -> FastAPI:
 
     # ── ROM hash table ──────────────────────────────────────────────────
 
-    # Load known ROM hashes from config file into memory once at import time.
-    _known_roms_path = os.path.join(os.path.dirname(__file__), "..", "..", "config", "known_roms.json")
-    _known_roms: dict = {}
-    try:
-        with open(_known_roms_path) as _f:
-            _known_roms = {
-                entry["sha256"]: {
-                    "game": entry["game"],
-                    "game_id": entry.get("game_id"),
-                    "region": entry.get("region"),
-                    "format": entry.get("format"),
-                }
-                for entry in json.load(_f)
-            }
-        log.info("Loaded %d known ROM(s) from %s", len(_known_roms), _known_roms_path)
-    except (FileNotFoundError, json.JSONDecodeError, KeyError) as _e:
-        log.warning("Failed to load known_roms config: %s", _e)
-
-    _known_roms_json = json.dumps(_known_roms)
+    _known_roms_json = json.dumps(known_roms.catalog())
 
     @app.get("/api/rom-hashes")
     async def get_rom_hashes() -> Response:

@@ -269,6 +269,67 @@ class SessionLogPayload(BaseModel):
     audit: dict = Field(default_factory=dict)
 
 
+# ── Opt-in Rollback training capture ───────────────────────────────────────
+
+
+class TrainingSegmentPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    matchId: str = Field(min_length=1, max_length=64)
+    receipt: str = Field(min_length=64, max_length=64)
+    revision: int = Field(ge=1, le=2**53 - 1)
+    epoch: str = Field(min_length=32, max_length=32)
+    firstTag: int = Field(ge=0, le=0x7FFFFFFF)
+    build: str = Field(min_length=1, max_length=64)
+
+
+class TrainingChunkBounds(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    segment: str = Field(min_length=32, max_length=32)
+    sequence: int = Field(ge=0, le=0x7FFFFFFF)
+    firstTag: int = Field(ge=0, le=0x7FFFFFFF)
+    lastTag: int = Field(ge=0, le=0x7FFFFFFF)
+
+
+class TrainingOwnerFrame(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    buttons: int = Field(ge=-0x80000000, le=0x7FFFFFFF)
+    lx: int = Field(ge=-128, le=127)
+    ly: int = Field(ge=-128, le=127)
+    cx: int = Field(ge=-128, le=127)
+    cy: int = Field(ge=-128, le=127)
+
+
+class TrainingOwnerChunkPayload(TrainingChunkBounds):
+    """One real local controller tuple for each consecutive input tag in the range."""
+
+    frames: list[TrainingOwnerFrame] = Field(min_length=1, max_length=600)
+
+
+class TrainingTimingEvent(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    kind: Literal["feed", "advance"]
+    frame: int = Field(ge=0, le=0x7FFFFFFF)
+    tag: int = Field(ge=-1, le=0x7FFFFFFF)
+    slot: int | None = Field(ge=0, le=3)
+
+
+class TrainingTimingChunkPayload(TrainingChunkBounds):
+    """Ordered core-feed and forward-step events at the consenting receiver."""
+
+    events: list[TrainingTimingEvent] = Field(min_length=1, max_length=2400)
+
+
+class TrainingCutPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    segment: str = Field(min_length=32, max_length=32)
+    trustedThrough: int = Field(ge=-1, le=0x7FFFFFFF)
+
+
 # ── feedback ────────────────────────────────────────────────────────────────
 
 
@@ -430,6 +491,15 @@ class SessionLogAck(_ServerMessage):
 
     lastSeq: int
     auditLastSeq: int
+
+
+class TrainingSegmentAck(_ServerMessage):
+    segment: str
+    timingSlots: list[int]
+
+
+class TrainingChunkAck(_ServerMessage):
+    status: Literal["saved", "retry", "skipped", "closed"]
 
 
 class TokenMessage(_ServerMessage):

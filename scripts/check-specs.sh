@@ -1192,6 +1192,11 @@ for variant in training_capture_consent_check_at_begin training_capture_consent_
 done
 $QUINT run "$TRAINING_CAPTURE" --main=training_capture_consent_fixed --invariant=everyPublicationIsAuthorized \
   --max-samples=5000 --max-steps=15 --backend="$BACKEND"
+for variant in training_receipt_owner_live_sockets training_receipt_owner_fixed; do
+  $QUINT test "$TRAINING_CAPTURE" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$TRAINING_CAPTURE" --main=training_receipt_owner_fixed --invariant=oneOwnerPerReceipt \
+  --max-samples=5000 --max-steps=15 --backend="$BACKEND"
 
 TRAINING_PROMPT=specs/training_consent_prompt.qnt
 $QUINT typecheck "$TRAINING_PROMPT"

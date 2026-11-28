@@ -162,3 +162,47 @@ module training_capture_consent_check_at_begin {
 module training_capture_consent_fixed {
   import training_capture_consent(RECHECK_ON_PUBLICATION = true).*
 }
+
+// A receipt belongs to the same authenticated player for the entire match,
+// even while that player's socket is absent from the live roster.
+module training_receipt_owner {
+  const KEEP_OWNER: bool
+  type Binding = { player: int, receipt: int }
+  var s: { connected: Set[int], accepted: Set[Binding] }
+
+  action init = s' = { connected: Set(0, 1), accepted: Set() }
+
+  action attach(player: int, receipt: int): bool = all {
+    s.connected.contains(player),
+    val other = s.accepted.filter(binding => binding.receipt == receipt and binding.player != player)
+    val blocks = other.exists(binding => KEEP_OWNER or s.connected.contains(binding.player))
+    s' = if (blocks) s else s.with("accepted", s.accepted.union(Set({ player: player, receipt: receipt }))),
+  }
+
+  action disconnect(player: int): bool = s' = s.with("connected", s.connected.exclude(Set(player)))
+  action reconnect(player: int): bool = s' = s.with("connected", s.connected.union(Set(player)))
+
+  action step = {
+    nondet player = Set(0, 1).oneOf()
+    nondet receipt = Set(0, 1).oneOf()
+    any { attach(player, receipt), disconnect(player), reconnect(player), init }
+  }
+
+  val oneOwnerPerReceipt = s.accepted.forall(
+    a => s.accepted.forall(b => a.receipt != b.receipt or a.player == b.player)
+  )
+
+  run anotherSeatCannotTakeAnAbsentPlayersReceiptTest = init.then(attach(0, 0)).then(disconnect(0)).then(attach(1, 0))
+    .expect(oneOwnerPerReceipt == KEEP_OWNER)
+
+  run returningPlayerCanRebindTheirReceiptTest = init.then(attach(0, 0)).then(disconnect(0)).then(reconnect(0))
+    .then(attach(0, 0)).expect(oneOwnerPerReceipt and s.accepted == Set({player: 0, receipt: 0}))
+}
+
+module training_receipt_owner_live_sockets {
+  import training_receipt_owner(KEEP_OWNER = false).*
+}
+
+module training_receipt_owner_fixed {
+  import training_receipt_owner(KEEP_OWNER = true).*
+}

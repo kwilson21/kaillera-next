@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -44,6 +45,19 @@ async def get_consent(receipt: str) -> Consent | None:
     if rows:
         return Consent(**rows[0])
     return None
+
+
+async def current_grants(grants: Iterable[Consent]) -> set[Consent]:
+    permitted = set(grants)
+    if not permitted:
+        return set()
+    rows = await db.fetch(
+        select(TrainingConsent.contributor_id, TrainingConsent.revision, TrainingConsent.notice_version).where(
+            TrainingConsent.contributor_id.in_([grant.contributor_id for grant in permitted]),
+            TrainingConsent.notice_version == NOTICE_VERSION,
+        )
+    )
+    return permitted.intersection(Consent(**row) for row in rows)
 
 
 async def grant_consent(receipt: str, expected_revision: int, notice_version: int) -> bool:
