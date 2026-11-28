@@ -16798,6 +16798,9 @@
     }
     inputDc._knInputSend = { frame: _frameNum, input: localInput, at: nowSend };
     _confirmAuthoredOwnerInput(_frameNum);
+    if (_playerSlot !== 0 && redundantTail) {
+      for (const record of redundantTail) _confirmAuthoredOwnerInput(record.frame);
+    }
     _rbTransportPacketsSent++;
     if (_catchUpTo >= 0) {
       if (reliable) _catchUpSendsReliable++;
@@ -16823,6 +16826,9 @@
     if (!hadLocalInputForFrame) {
       _localInputs[_frameNum] = localInput;
       _auditRecordLocal(_frameNum, localInput);
+      if (!suppressEjsPausedInput && !suppressResumeGuardInput && _extraInputDelay === 0) {
+        _rememberAuthoredOwnerInput(_frameNum, localInput, true);
+      }
       if (_frameNum === 0 && socket?.id)
         _checkpointBootInput = { match: KNState.matchId, sid: socket.id, value: _ownerTuple(localInput) };
       _checkpoint?.journal.witness(_playerSlot, _frameNum, _ownerTuple(localInput));
@@ -16835,6 +16841,7 @@
       try {
         const ackFrame = peer.lastFrameFromPeer ?? -1;
         peer.dc.send(KNShared.encodeInput(_frameNum, localInput, ackFrame, null).buffer);
+        _confirmAuthoredOwnerInput(_frameNum);
         _rbTransportPacketsSent++;
         sent++;
         if (!peer.lastAckAdvanceTime) peer.lastAckAdvanceTime = now;
@@ -21368,8 +21375,8 @@
     _activeRoster?.size >= 3 &&
     _activeRoster.size <= 4;
   const _ownerTuple = (i) => [i.buttons, i.lx, i.ly, i.cx, i.cy];
-  const _rememberAuthoredOwnerInput = (frame, input) => {
-    if (_playerSlot === 0 || !_normalOwnerMode() || !socket?.id || !KNState.matchId) return;
+  const _rememberAuthoredOwnerInput = (frame, input, pendingInit = false) => {
+    if (_playerSlot === 0 || !socket?.id || !KNState.matchId || (!pendingInit && !_normalOwnerMode())) return;
     _authoredOwnerInputs.set(frame, {
       match: KNState.matchId,
       epoch: _syncQueueEpoch,
@@ -21398,7 +21405,7 @@
   const _confirmAuthoredOwnerInput = (frame) => {
     if (_playerSlot === 0) return;
     const input = _currentAuthoredOwnerInput(frame);
-    if (input && !input.sent && _normalOwnerMode()) input.sent = true;
+    if (input && !input.sent) input.sent = true;
   };
   const _ownerSession = () => {
     if (!_normalOwnerMode() || !socket?.id || !KNState.matchId) return null;
