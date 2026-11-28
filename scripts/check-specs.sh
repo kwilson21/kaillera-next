@@ -730,6 +730,12 @@ done
 $QUINT run "$FOLLOW" --main=sync_publication_boundary_fixed --invariant=onlyCurrentSnapshotsStart \
   --max-samples=10000 --max-steps=15 --backend="$BACKEND"
 
+OWNER_RECEIPT=specs/owner_input_receipt.qnt
+$QUINT typecheck "$OWNER_RECEIPT"
+for variant in owner_input_receipt_before owner_input_receipt_fixed; do
+  $QUINT test "$OWNER_RECEIPT" --main="$variant" --backend="$BACKEND"
+done
+
 # The host can service a capture deadline independently of frame ticks.
 for variant in coordinated_capture_clock_before coordinated_capture_clock_fixed coordinated_capture_clock_confirmed; do
   $QUINT test "$FOLLOW" --main="$variant" --backend="$BACKEND"

@@ -61,7 +61,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     fail: false,
     send(data: ArrayBuffer) {
       if (this.fail) throw new Error('channel closed while sending');
-      writes.push({ channel: label, data });
+      if (typeof data !== 'string') writes.push({ channel: label, data });
     },
   });
   const peer = {
@@ -83,28 +83,50 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     activePeers,
     _rbTransport: mode,
     _frameNum: frame,
+    _syncQueueEpoch: 0,
+    KNState: { matchId: 'match' },
+    socket: { id: 'guest' },
+    menuStartBarrier: { suppressInput: false },
     _resendAtSwitch: resendAtSwitch,
     // A resync can rewind the guest into an already authored range.
     _localInputs: Object.fromEntries(
-      Array.from({ length: 40 }, (_, i) => [frame - 30 + i, i === 30 ? pad : { ...pad, buttons: i + 1 }]),
+      Array.from({ length: 40 }, (_, i) => [frame - 30 + i, { ...pad, buttons: i + 1 }] as const).filter(
+        ([tag]) => tag !== frame,
+      ),
     ),
-    window: { KNCore: { framesToSendAgain } },
-    KNShared: { encodeInput },
+    window: { KNCore: { framesToSendAgain }, EJS_emulator: { paused: false } },
+    KNShared: { encodeInput, ZERO_INPUT: { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 } },
     localInput: pad,
   });
   const tick = vm.runInContext(
     `
-    const _useCRollback = true, _catchUpTo = -1, _syncLog = () => {};
+    let _useCRollback = true, _rbPendingInputLastLogAt = 0, _checkpointBootInput = null;
+    const _catchUpTo = -1, _syncLog = () => {}, _formatInputBrief = () => '';
+    const getActivePeers = () => activePeers, _resumeInputGuardUntil = 0, _lifecycleResyncPending = false;
     ${['KN_MAX_VISIBLE_ROLLBACK_DEPTH', 'RB_RESEND_AT_SWITCH_MAX', 'RB_INPUT_HISTORY_MAX', 'DC_BUFFER_THRESHOLD', 'INPUT_RESEND_EVERY_MS', 'INPUT_RESEND_RELIABLE_MS'].map((k) => between('  const ' + k + ' =', ';') + ';').join('\n')}
-    let _rbTransportPacketsSent = 0, _catchUpSendsReliable = 0, _catchUpSendsUnreliable = 0, authored = 0;
-    const _recordAuthoredOwnerInput = () => { authored++; };
+    let _rbTransportPacketsSent = 0, _catchUpSendsReliable = 0, _catchUpSendsUnreliable = 0;
+    const _authoredOwnerInputs = new Map(), INPUT_PAST_WINDOW_FRAMES = 240;
+    const PHASE_RUNNING = 5, _phase = PHASE_RUNNING, _hasKnSync = true;
+    const RB_WORKER_COPROC = false, _isSpectator = false, _demoMode = false;
+    let _activeRoster = new Set([0, 1, 2]), remix = false, gameplay = true;
+    const _isSmashRemix = () => remix, _readMenuPhase = () => ({ gameplay });
+    ${between('  const _normalOwnerMode =', '  const _ownerTuple =')}
+    const _playerSlot = 1, _extraInputDelay = 0, joinHoldsOwnInput = false, _checkpoint = null;
+    const suppressLateJoinBootstrapInput = false, suppressEjsPausedInput = false, suppressResumeGuardInput = false;
+    const _auditRecordLocal = () => {}, readLocalInput = () => localInput;
+    const _applyExtraInputDelay = (input) => input, _cloneInput = (input) => ({ ...input }), _deadbandStick = (input) => input;
+    ${between('  const _ownerTuple =', '  const _ownerSession =')}
+
     ${engineFunction('_buildInputHistoryTail')}
     ${engineFunction('_sendFrameInput')}
+    ${engineFunction('_sendPendingRollbackInitInput')}
     ${engineFunction('_keepReliableInputs')}
     ${engineFunction('_sendResendAtSwitch')}
+    const _peers = { remote: activePeers[0] }, DELAY_FRAMES = 2, _inputAskedAt = {}, _remoteInputs = {};
+    const _isPeerPendingLateJoin = () => false, _settleInputsBefore = () => {}, _feedCInput = () => {};
+    ${engineFunction('_settleInputsAtResync')}
     () => {
-      let recordAuthorOnSend = true;
-      ${between('    const shouldSendRedundancy =', '    // ── DC health monitor')}
+      ${between('    const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);\n    const madeInput', '    // ── DC health monitor')}
     }
   `,
     context,
@@ -130,7 +152,18 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     advance: (ms: number) => {
       now += ms;
     },
-    authored: () => vm.runInContext('authored', context),
+    authored: (tag = frame) => Number(vm.runInContext(`_currentAuthoredOwnerInput(${tag})?.sent ?? false`, context)),
+    settle: () => vm.runInContext('_settleInputsAtResync({}, _frameNum + 1)', context),
+    nextFrame: () => vm.runInContext('_frameNum++', context),
+    waitForInit: () => vm.runInContext('_useCRollback = false', context),
+    pendingTick: () => vm.runInContext('_sendPendingRollbackInitInput()', context),
+    arm: () => vm.runInContext('_useCRollback = true', context),
+    setPlayers: (size: number) => vm.runInContext(`_activeRoster = new Set([0, 1, 2].slice(0, ${size}))`, context),
+    setRemixMenu: (active: boolean) => vm.runInContext(`remix = true; gameplay = ${!active}`, context),
+    pauseEmulator: () => vm.runInContext('window.EJS_emulator.paused = true', context),
+    suppress: (active: boolean) => vm.runInContext(`menuStartBarrier.suppressInput = ${active}`, context),
+    replaceEpoch: () => vm.runInContext('_syncQueueEpoch++', context),
+    replaceInput: () => vm.runInContext('_localInputs[_frameNum] = { ...localInput }', context),
   };
 }
 
@@ -203,6 +236,114 @@ for (const problem of ['closed', 'reliable-instead', 'backpressured', 'throwing'
     assert.equal(f.authored(), 1);
   });
 }
+
+test('settlement confirms a cached authored input after resending it', () => {
+  const f = sender();
+  f.peer.dc.fail = f.peer.rbDc.fail = true;
+  f.tick();
+  assert.equal(f.authored(), 0);
+  f.settle();
+  assert.equal(f.authored(), 0);
+
+  f.peer.dc.fail = false;
+  f.settle();
+  assert.deepEqual(
+    f.writes.map(({ data }) => decodeInput(data).frame),
+    [frame - 1, frame],
+  );
+  assert.equal(f.authored(frame - 1), 0);
+  assert.equal(f.authored(), 1);
+});
+
+test('a cached input can prove its first successful fast or queued reliable retry', () => {
+  for (const carrier of ['rbDc', 'dc'] as const) {
+    const f = sender();
+    f.peer.dc.fail = f.peer.rbDc.fail = true;
+    f.tick();
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.authored(), 0);
+
+    f.peer[carrier].fail = false;
+    f.advance(250);
+    f.tick();
+    assert.deepEqual(f.channels(), [f.peer[carrier].label]);
+    assert.equal(f.authored(), 1);
+  }
+});
+
+test('a successful later packet can prove a failed older input in its history', () => {
+  const f = sender();
+  f.peer.dc.fail = f.peer.rbDc.fail = true;
+  f.tick();
+  assert.equal(f.authored(), 0);
+  f.nextFrame();
+  f.peer.rbDc.fail = false;
+  f.advance(250);
+  f.tick();
+  assert.deepEqual(f.channels(), ['rollback-input']);
+  const packet = decodeInput(f.writes[0]!.data);
+  assert.equal(packet.frame, frame + 1);
+  assert.ok('redundant' in packet && packet.redundant.some((record) => record.frame === frame));
+  assert.equal(f.authored(), 1);
+});
+
+test('startup retains the input sampled before the guest arms', () => {
+  const f = sender();
+  f.waitForInit();
+  f.peer.dc.fail = true;
+  f.pendingTick();
+  assert.equal(f.authored(), 0);
+  f.arm();
+  f.tick();
+  assert.deepEqual(f.channels(), ['rollback-input']);
+  assert.equal(f.authored(), 1);
+
+  const paused = sender();
+  paused.waitForInit();
+  paused.pauseEmulator();
+  paused.pendingTick();
+  assert.deepEqual(paused.channels(), ['lockstep']);
+  assert.equal(paused.authored(), 0);
+});
+
+test('startup keeps the owner proof eligibility from the time the input was sampled', () => {
+  const checks = [
+    (f: ReturnType<typeof sender>, eligible: boolean) => f.setPlayers(eligible ? 3 : 2),
+    (f: ReturnType<typeof sender>, eligible: boolean) => f.setRemixMenu(!eligible),
+  ];
+  for (const setEligibility of checks) {
+    const f = sender();
+    f.waitForInit();
+    setEligibility(f, false);
+    f.pendingTick();
+    assert.deepEqual(f.channels(), ['lockstep']);
+
+    setEligibility(f, true);
+    f.arm();
+    f.tick();
+    assert.equal(f.authored(), 0);
+  }
+});
+
+test('a retry cannot prove a suppressed input, a previous epoch or a replacement input', () => {
+  const invalidate = [
+    (f: ReturnType<typeof sender>) => f.suppress(false),
+    (f: ReturnType<typeof sender>) => f.replaceEpoch(),
+    (f: ReturnType<typeof sender>) => f.replaceInput(),
+  ];
+  for (const [index, change] of invalidate.entries()) {
+    const f = sender();
+    if (index === 0) f.suppress(true);
+    f.peer.dc.fail = f.peer.rbDc.fail = true;
+    f.tick();
+    change(f);
+    f.peer.rbDc.fail = false;
+    f.advance(250);
+    f.tick();
+    assert.deepEqual(f.channels(), ['rollback-input']);
+    assert.equal(f.authored(), 0);
+  }
+});
 
 test('a throwing reliable send still races the current input, and the next tick retries the missing reliable send', () => {
   const f = sender();
