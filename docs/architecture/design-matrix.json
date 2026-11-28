@@ -164,6 +164,17 @@
         "specs/peer_connection.qnt"
       ]
     },
+    "answerer-reconnect-deadline": {
+      "path": "web/src/peer-driver.ts",
+      "anchor": "waitForReconnect: (slot: number, wait: AnswererWait)",
+      "line": 303,
+      "coverage": [
+        "tests/ts/peer-driver.test.ts",
+        "tests/ts/peer-reconnect-runtime.test.ts",
+        "tests/rb-two-player.mjs",
+        "specs/peer_connection.qnt"
+      ]
+    },
     "stream-offer": {
       "path": "web/src/streaming/roster.ts",
       "anchor": "export const hostRosterPlan =",
@@ -1140,6 +1151,18 @@
   "changes": {
     "add": [
       {
+        "fr": "FR-peers",
+        "dp": "DP-peers",
+        "kind": "necessary",
+        "mechanism": "Attempt-owned peer state controls offers, answers and healing. The peer driver uses one machine deadline across replacement offers for a tracked answerer. The relay routes the current identities, and streaming offers remain host-owned.",
+        "evidence": [
+          "peer-machine",
+          "answerer-reconnect-deadline",
+          "signal-relay",
+          "stream-offer"
+        ]
+      },
+      {
         "fr": "FR-pacing",
         "dp": "DP-peers",
         "kind": "necessary",
@@ -1238,6 +1261,10 @@
       }
     ],
     "remove": [
+      {
+        "fr": "FR-peers",
+        "dp": "DP-peers"
+      },
       {
         "fr": "FR-pacing",
         "dp": "DP-delivery"
