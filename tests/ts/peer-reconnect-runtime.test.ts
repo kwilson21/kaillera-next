@@ -85,7 +85,21 @@ for (const interrupted of ['createOffer', 'setLocalDescription'] as const) {
   });
 }
 
-const answeringPage = () => {
+const answeringPage = (driveDeadline = false) => {
+  const driver = driveDeadline
+    ? createPeerDriver({
+        page: 'hi',
+        mySlot: () => 1,
+        offersMade: () => 0,
+        log() {},
+        timing: { ...PEER_TIMING, giveUpAfterMs: 50 },
+      })
+    : null;
+  const drive = (event: Parameters<NonNullable<typeof driver>['close']>[1]) =>
+    driver?.close(driver.open(0, 'lower'), event);
+  drive({ type: 'offer', page: 'lo', attempt: 1, mode: 'first', underEarlierId: false });
+  drive({ type: 'opened', page: 'lo', attempt: 1 });
+  driver?.matchStarted();
   const signal = section('  async function onWebRTCSignal(', '  // -- Data channel');
   const remotePause = deferred();
   const answerPause = deferred();
@@ -134,8 +148,12 @@ const answeringPage = () => {
   const drained = new Array<typeof peer.pc>();
   const signals: number[] = [];
   const dropped: string[] = [];
+  const deadlineReached = deferred();
   const deadlines: { deadlineMs: number; onDeadline: () => void }[] = [];
-  const answer: (signal: WirePayload) => Promise<void> = runInNewContext(owns + retry + signal + '\nonWebRTCSignal', {
+  const runtime: {
+    answer: (signal: WirePayload) => Promise<void>;
+    stop: (entry: typeof peer) => void;
+  } = runInNewContext(owns + retry + signal + '\n({ answer: onWebRTCSignal, stop: _stopPeerReconnect })', {
     window: {
       KNCore: {
         peerTiming: PEER_TIMING,
@@ -155,7 +173,9 @@ const answeringPage = () => {
     _syncLog() {},
     _meshCore() {},
     _meshCompare() {},
-    _peerDriver() {},
+    _peerDriver: () => driver,
+    queueMicrotask,
+    _isPeerPendingLateJoin: () => false,
     _slotOfKey: () => 0,
     _phase: 5,
     PHASE_GAME_STARTED: 4,
@@ -189,17 +209,24 @@ const answeringPage = () => {
     },
     hardDisconnectPeer(sid: string) {
       dropped.push(sid);
+      deadlineReached.resolve();
     },
     setStatus(message: string) {
       assert.fail(message);
     },
   });
   const offer = (attempt: number) =>
-    answer({ sender: 'lower', reconnect: true, offer: { type: 'offer' }, attemptId: { page: 'lo', attempt } });
+    runtime.answer({ sender: 'lower', reconnect: true, offer: { type: 'offer' }, attemptId: { page: 'lo', attempt } });
   return {
     peer,
     offer,
-    receive: answer,
+    receive: runtime.answer,
+    reconnect() {
+      runtime.stop(peer);
+      drive({ type: 'opened', ...peer.pc._knAttempt });
+    },
+    driver,
+    deadlineReached: deadlineReached.promise,
     drained,
     deadlines,
     dropped,
@@ -234,6 +261,42 @@ test('a replacement offer before local loss gets one give-up across unanswered r
   assert.equal(giveUps.length, 1);
   giveUps[0]!.onDeadline();
   assert.deepEqual(dropped, ['lower']);
+});
+
+test('the peer machine gives up on unanswered replacements without an engine timer', { timeout: 1000 }, async (t) => {
+  const page = answeringPage(true);
+  t.after(() => page.driver?.stop());
+  await page.offer(2);
+  await page.offer(3);
+  assert.deepEqual(
+    page.deadlines.map((wait) => wait.deadlineMs),
+    [PEER_TIMING.answerAfterMs, PEER_TIMING.answerAfterMs],
+  );
+  await page.deadlineReached;
+  assert.deepEqual(page.dropped, ['lower']);
+});
+
+test('reopening the channel ends the machine-owned wait', async (t) => {
+  const page = answeringPage(true);
+  t.after(() => page.driver?.stop());
+  await page.offer(2);
+  page.reconnect();
+  assert.deepEqual(page.driver?.status().watched, [{ slot: 0, state: 'open' }]);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(page.dropped, []);
+});
+
+test('an unnumbered signal hands the current wait back to the engine', async (t) => {
+  const page = answeringPage(true);
+  t.after(() => page.driver?.stop());
+  await page.offer(2);
+  assert.equal(page.deadlines.length, 1);
+  await page.receive({ sender: 'lower', candidate: { candidate: 'legacy' } });
+  const giveUps = page.deadlines.filter((wait) => wait.deadlineMs > PEER_TIMING.answerAfterMs);
+  assert.equal(giveUps.length, 1);
+  assert.ok(giveUps[0]!.deadlineMs <= PEER_TIMING.giveUpAfterMs);
+  giveUps[0]!.onDeadline();
+  assert.deepEqual(page.dropped, ['lower']);
 });
 
 test('overlapping incoming replacement descriptions can only answer the current offer', async () => {

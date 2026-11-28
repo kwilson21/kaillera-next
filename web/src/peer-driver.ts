@@ -14,7 +14,8 @@
  * resets and offers, the higher slot treats the dead channel as a drop it
  * has just noticed and waits for that offer. The initiating page executes the
  * machine's gameplay reconnect offers, backoff and give-up
- * (specs/reconnect_attempt.qnt). Its deadlines use real time.
+ * (specs/reconnect_attempt.qnt). The tracked answering page uses the
+ * machine's give-up deadline (specs/peer_connection.qnt).
  *
  * Startup and answer timers are still observed. Their machine deadlines run
  * late by `LATE_MS` (the frame-driven health check's by an hour), so an
@@ -91,7 +92,14 @@ const isPlayerSlot = (slot: number | null | undefined): slot is number =>
 
 type ReconnectCommand = Extract<PeerCommand, { type: 'offer' | 'drop' | 'backoff' }>;
 
+interface AnswererWait {
+  readonly giveUp: () => void;
+  readonly relinquish: () => void;
+}
+
 interface Watch {
+  answererDeadline: ReturnType<PeerConnection['armedDeadline']>;
+  answererWait: AnswererWait | null;
   reconnect: ((command: ReconnectCommand) => void) | null;
   readonly mySlot: number;
   readonly peer: PeerConnection;
@@ -110,10 +118,17 @@ export const createPeerDriver = (options: PeerDriverOptions) => {
   let joinedLate = false;
   let failed = false;
 
+  const relinquishAnswererWait = (watch: Watch): void => {
+    const wait = watch.answererWait;
+    watch.answererWait = null;
+    wait?.relinquish();
+  };
+
   const unwatch = (slot: number, reason: string): void => {
     if (unwatched.has(slot)) return;
     unwatched.set(slot, reason);
     const watch = watches.get(slot);
+    if (watch) relinquishAnswererWait(watch);
     if (!watch?.reconnect) {
       watches.delete(slot);
       void watch?.peer.stop();
@@ -152,10 +167,19 @@ export const createPeerDriver = (options: PeerDriverOptions) => {
       unwatch(slot, 'the engine offered to this player before it had a machine');
       if (!localReconnect) return null;
     }
-    const peer = createPeerConnection({ mySlot, theirSlot: slot, timing, page: options.page }, (_, commands) =>
-      dispatch(watch, commands),
-    );
-    const watch: Watch = { mySlot, peer, reconnect: null };
+    const peer = createPeerConnection({ mySlot, theirSlot: slot, timing, page: options.page }, (deadline, commands) => {
+      if (
+        deadline === 'giveUpAfter' &&
+        watch.answererWait &&
+        commands.some((command) => command.type === 'drop' && command.reason === 'gaveUp')
+      ) {
+        const wait = watch.answererWait;
+        watch.answererWait = null;
+        wait.giveUp();
+      }
+      dispatch(watch, commands);
+    });
+    const watch: Watch = { mySlot, peer, reconnect: null, answererDeadline: undefined, answererWait: null };
     watches.set(slot, watch);
     if (!unwatched.has(slot))
       options.log(`PEER-DRIVER slot=${slot} driven (this page: slot ${mySlot}, id ${options.page})`);
@@ -185,6 +209,7 @@ export const createPeerDriver = (options: PeerDriverOptions) => {
     } catch (error) {
       failed = true;
       for (const watch of watches.values()) {
+        relinquishAnswererWait(watch);
         watch.reconnect = null;
         void watch.peer.stop();
       }
@@ -274,6 +299,22 @@ export const createPeerDriver = (options: PeerDriverOptions) => {
         return commands;
       }, null) ?? null,
 
+    /** Bind the engine's cleanup to the active deadline without rearming it. */
+    waitForReconnect: (slot: number, wait: AnswererWait): (() => void) | null =>
+      guard(() => {
+        const watch = watches.get(slot);
+        if (!watch || watch.mySlot <= slot || unwatched.has(slot)) return null;
+        const deadline = watch.peer.armedDeadline('giveUpAfter');
+        // An evicted entry can leave an armed deadline until its last event reaches the machine.
+        if (!deadline || watch.answererDeadline === deadline) return null;
+        options.log(`PEER-DRIVER slot=${slot} armed answerer give-up`);
+        watch.answererDeadline = deadline;
+        watch.answererWait = wait;
+        return () => {
+          if (watch.answererWait === wait) watch.answererWait = null;
+        };
+      }, null) ?? null,
+
     /** Drive this page's reconnect even when a late or unlabelled peer has no observable startup history. */
     reconnect: (slot: number, issue: (command: ReconnectCommand) => void) => {
       const mySlot = options.mySlot();
@@ -350,6 +391,7 @@ export const createPeerDriver = (options: PeerDriverOptions) => {
         held.clear();
         heldOverflow.clear();
         for (const [slot, watch] of watches) {
+          watch.answererWait = null;
           watch.reconnect = null;
           if (unwatched.has(slot)) {
             watches.delete(slot);
@@ -371,6 +413,7 @@ export const createPeerDriver = (options: PeerDriverOptions) => {
 
     stop: (): void => {
       for (const watch of watches.values()) {
+        watch.answererWait = null;
         watch.reconnect = null;
         void watch.peer.stop();
       }

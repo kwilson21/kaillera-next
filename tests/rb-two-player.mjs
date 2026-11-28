@@ -305,6 +305,9 @@
  *     frames after it; both are counted in `frozenRecovery`. Reported as
  *     `dropPeer` in summary.json. BATTLE_SECONDS must cover n plus 30 s in its
  *     last two thirds.
+ *   DROP_PEER_NO_CLOSE=1   With DROP_PEER_MS=12000, the guest learns about
+ *     the drop from the host's offer. Only outbound guest signals are lost,
+ *     so the guest answers successive offers under one give-up deadline.
  *   DELAY_SYNC_ANSWER_MS=<n>   A third of the way into the battle the guest
  *     asks the host for a full resync through its network-change handler (a
  *     window `online` event: the immediate, numbered `sync-request-full` on
@@ -754,6 +757,7 @@ const START_SILENT = process.env.START_SILENT === '1';
 const START_HIDDEN = process.env.START_HIDDEN === '1';
 const START_LOST = process.env.START_LOST === '1' || START_HIDDEN;
 const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
+const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
 const CATCH_UP_HOLE_MS = Number(process.env.CATCH_UP_HOLE_MS || 0);
@@ -807,6 +811,10 @@ const askUnanswered = {
 const ASK_LATE_JOIN_MS = 90000;
 const askPhantom = { hostAt: null, guestAt: null, range: null, dropped: 0, armed: false };
 const pastWindow = { hostAt: null, guestAt: null, frame: null, held: 0, releasedAt: null, released: false };
+if (DROP_PEER_NO_CLOSE && DROP_PEER_MS !== 12000) {
+  console.log('DROP_PEER_NO_CLOSE needs DROP_PEER_MS=12000');
+  process.exit(1);
+}
 if (CATCH_UP_HOLE_MS > 0 && !(DROP_PEER_MS > 0)) {
   console.log('CATCH_UP_HOLE_MS needs DROP_PEER_MS');
   process.exit(1);
@@ -1800,7 +1808,7 @@ const mkPage = async (
       const blocked = (message) =>
         Date.now() < peerSignalBlock.until && String(message).includes('"webrtc-signal"') && ++peerSignalBlock.dropped;
       ws.onMessage((message) => blocked(message) || server.send(message));
-      server.onMessage((message) => blocked(message) || ws.send(message));
+      server.onMessage((message) => (!DROP_PEER_NO_CLOSE && blocked(message)) || ws.send(message));
     });
   }
   if (HEAL_BOTH_SIDES && name === 'guest') {
@@ -2709,16 +2717,23 @@ if (inBattle) {
       }, CATCH_UP_HOLE_MS);
     }
     peerSignalBlock.until = Date.now() + DROP_PEER_MS;
-    dropPeer.closed = await guest.evaluate(() => {
+    dropPeer.closed = await guest.evaluate((noClose) => {
       const frame = window.NetplayRollback.getHudCounters().currentFrame;
       const entry = Object.values(window.KNState?.peers ?? {}).find((peer) => peer.slot === 0);
       if (!entry?.pc) return { closed: false, frame, why: 'no peer entry for slot 0' };
       const was = { pc: entry.pc.connectionState, dc: entry.dc?.readyState ?? null };
+      if (noClose && entry.dc) {
+        // Keep the running page's view of the retired channel open until it receives the offer.
+        entry.dc.onclose = null;
+        entry.pc.onconnectionstatechange = null;
+        Object.defineProperty(entry.dc, 'readyState', { get: () => 'open' });
+      }
       entry.pc.close();
       return { closed: true, frame, was };
-    });
+    }, DROP_PEER_NO_CLOSE);
     console.log(`DROP_PEER_MS: guest closed its connection to the host`, JSON.stringify(dropPeer.closed));
-    console.log(`DROP_PEER_MS: WebRTC signaling to and from the guest dropped for ${DROP_PEER_MS} ms`);
+    const direction = DROP_PEER_NO_CLOSE ? 'from' : 'to and from';
+    console.log(`DROP_PEER_MS: WebRTC signaling ${direction} the guest dropped for ${DROP_PEER_MS} ms`);
     // Until the guest has applied the reconnect's resync, or the window runs out.
     const reconnected = await waitForLine(
       guest,
@@ -3846,7 +3861,20 @@ const dropPeerReport = (() => {
   const retry =
     lineOf(hostLines, /reconnect attempt 1 timeout/) ??
     lineOf(hostLines, /initiating reconnect to \S+ \(attempt [2-9]/);
-  const exercised = peerSignalBlock.dropped > 0 && (!retryExpected || !!retry);
+  const firstOffer = guestLines.findIndex((line) => /received reconnect offer from/.test(line));
+  const answererWait = DROP_PEER_NO_CLOSE
+    ? {
+        offers: guestLines.filter((line) => /received reconnect offer from/.test(line)).length,
+        deadlines: guestLines.filter((line) => /PEER-DRIVER slot=0 armed answerer give-up/.test(line)).length,
+        learnedFromOffer:
+          firstOffer >= 0 &&
+          !guestLines.slice(0, firstOffer).some((line) => /DC died — attempting reconnect|MESH-HEAL-WAIT/.test(line)),
+      }
+    : null;
+  const exercised =
+    peerSignalBlock.dropped > 0 &&
+    (!retryExpected || !!retry) &&
+    (!answererWait || (answererWait.offers >= 2 && answererWait.deadlines === 1 && answererWait.learnedFromOffer));
   return {
     ms: DROP_PEER_MS,
     closed: dropPeer.closed,
@@ -3855,6 +3883,7 @@ const dropPeerReport = (() => {
     retryExpected,
     retry,
     exercised,
+    answererWait,
     frameAtDrop: { host: dropPeer.hostFrame, guest: dropPeer.closed?.frame ?? null },
     reconnectAttempts: hostLines.filter((line) => /initiating reconnect to/.test(line)).length,
     paths,
