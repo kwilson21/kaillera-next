@@ -257,6 +257,7 @@ const ROSTER_HOLD_SLOT = Number(process.env.ROSTER_HOLD_SLOT || 1);
 const RECOVERY_SLOT = Number(process.env.RECOVERY_SLOT || 1);
 const RECOVERY_HOLD_MS = Number(process.env.RECOVERY_HOLD_MS || 3000);
 const RECOVERY_AT = Number(process.env.RECOVERY_AT || 600);
+const CHECKPOINT_WAIT_MS = 70000; // Up to 60.64 s from admission, plus reconnect signaling.
 const RECOVERY_MODE = process.env.RECOVERY_MODE || 'hold';
 const RECOVERY_QUIET_MS = 10000;
 const DROP_LINK = process.env.DROP_LINK === '1';
@@ -743,7 +744,12 @@ if (LATE_JOIN) {
 }
 console.log(`in battle; playing ${BATTLE_SECONDS} s`);
 
-const syncLogOf = (page) => page.evaluate(() => window.NetplayRollback?.exportSyncLog?.() || '');
+const syncLogOf = (page, flush = false) =>
+  page.evaluate((flush) => {
+    // The session flush drains native replay traces before comparing applied inputs.
+    if (flush) void window.NetplayRollback.flushSyncLog();
+    return window.NetplayRollback?.exportSyncLog?.() || '';
+  }, flush);
 const seqOf = (line) => Number(line.split('\t')[0]);
 const lastSeq = async (page) => {
   const last = (await syncLogOf(page)).trimEnd().split('\n').at(-1) ?? '';
@@ -1156,9 +1162,22 @@ if (RECOVERY_BYSTANDER) {
       /PEER-RESET slot=0 reason=reconnect/,
       30000,
     );
+    const notice = (page) =>
+      page
+        .waitForFunction(
+          () =>
+            document
+              .querySelector('#match-recovery-banner:not([hidden])[data-phase="recovering"]')
+              ?.textContent.includes('Getting everyone back in sync. Please wait.'),
+          null,
+          { timeout: 10000 },
+        )
+        .then((handle) => handle.dispose().then(() => true))
+        .catch(() => false);
+    recovery.waitNotices = await Promise.all(pages.map(notice));
     if (process.env.CHECKPOINT_FAULT) {
       await host.waitForFunction(() => window.NetplayRollback.exportSyncLog().includes('CHECKPOINT-UNRESOLVED'), null, {
-        timeout: 45000,
+        timeout: CHECKPOINT_WAIT_MS,
       });
       const collect = () =>
         Promise.all(
@@ -1167,6 +1186,10 @@ if (RECOVERY_BYSTANDER) {
               frame: window.NetplayRollback.getHudCounters().currentFrame,
               proof: window.__meshCheckpoint(),
               applied: window.NetplayRollback.exportSyncLog().includes('RECONNECT-ANSWER-APPLIED'),
+              unresolved: window.NetplayRollback.exportSyncLog().includes('CHECKPOINT-UNRESOLVED'),
+              notice: document.getElementById('match-recovery-banner')?.hidden
+                ? ''
+                : document.getElementById('match-recovery-text')?.textContent,
             })),
           ),
         );
@@ -1177,21 +1200,31 @@ if (RECOVERY_BYSTANDER) {
         !!recovery.reset &&
         !!guestReset &&
         !!recovery.phantom &&
+        recovery.waitNotices.every(Boolean) &&
         recovery.deadLink.hostDropped > 0 &&
         recovery.deadLink.guestDropped > 0 &&
         after.some((x) => x.proof.faults > 0) &&
         (process.env.CHECKPOINT_FAULT !== 'replace-roster' || after.some((x) => x.proof.replaced)) &&
+        (process.env.CHECKPOINT_FAULT !== 'missing-install' ||
+          after.every(
+            (x, slot) =>
+              x.unresolved &&
+              x.proof.installs.length > 0 &&
+              x.notice?.includes(slot === 0 ? 'choose End Game' : 'Ask the host'),
+          )) &&
         after.every((x, i) => !x.applied && !x.proof.releases.length && x.frame === before[i].frame);
       console.log('checkpoint negative control', process.env.CHECKPOINT_FAULT, {
         pass,
         frames: after.map((x) => x.frame),
         injections: after.map((x) => x.proof.faults),
+        unresolved: after.map((x) => x.unresolved),
+        notices: after.map((x) => x.notice),
       });
-      await browser.close();
+      await Promise.all([...browsers.values()].map((browser) => browser.close()));
       process.exit(pass ? 0 : 1);
     }
     if (recovery.reset && guestReset) {
-      const until = Date.now() + 40000; // protected attempt can explicitly expire at ~34 s
+      const until = Date.now() + CHECKPOINT_WAIT_MS;
       const legacyRequestPattern = new RegExp(
         `received sync-request-full from ${RegExp.escape(recovery.guestSid)}(?: |$)`,
       );
@@ -1205,7 +1238,9 @@ if (RECOVERY_BYSTANDER) {
         legacyRequest ??= await lineAfter(host, recovery.reset.seq, legacyRequestPattern);
         recovery.recovered = recovery.protectedRequest ?? legacyRequest;
         if (recovery.protectedRequest) {
-          const applied = await lineAfter(guest, guestReset.seq, /RECONNECT-ANSWER-APPLIED f=(\d+) request=(\d+)/);
+          const applied =
+            (await lineAfter(guest, guestReset.seq, /RESYNC-INPUTS f=(\d+) verified checkpoint request=(\d+)/)) ??
+            (await lineAfter(guest, guestReset.seq, /RECONNECT-ANSWER-APPLIED f=(\d+) request=(\d+)/));
           const sent = await host.evaluate(() => window.__meshReconnectProofRequests);
           if (
             applied &&
@@ -1563,6 +1598,7 @@ const P = await Promise.all(
   pages.map(async (p) => ({
     ...(await p.evaluate(() => ({
       checkpoint: window.__meshCheckpoint?.() ?? null,
+      recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
       battleEnd: { frame: window.__mesh.lastR, at: performance.now() },
       tickProfile: window.__knTickProfile?.length ? window.knTickProfileSummary(1200) : null,
       canvasCadence: window.NetplayRollback.getCanvasCadence(),
@@ -1588,7 +1624,7 @@ const P = await Promise.all(
         return { kind: (w >>> 8) & 0xff, fkind: w & 0xff };
       }),
     }))),
-    sync: await syncLogOf(p),
+    sync: await syncLogOf(p, RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect'),
   })),
 );
 P.forEach((x, i) => {
@@ -2254,6 +2290,23 @@ if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect') {
     )
   )
     checkpointProblems.push('numbered freeze, install and release did not match');
+  if (request) {
+    recovery.checkpointInputs = joinInputAgreement({
+      pages: P.map((p, slot) => ({ name: `P${slot + 1}`, sync: p.sync })),
+      slots: P.map((_, slot) => slot),
+      from: request.r,
+      to: Infinity,
+    });
+    const { compared, differingCount, supersededCount } = recovery.checkpointInputs;
+    if (Object.values(compared).some((count) => count < MIN_BATTLE_FRAMES) || differingCount || supersededCount)
+      checkpointProblems.push('peers lacked matching finalized input coverage after checkpoint release');
+    P.forEach((p, slot) => {
+      if (!linesSince(p, slot).some((line) => line.includes(`\tCHECKPOINT-RELEASE r=${request.r} epoch=`)))
+        checkpointProblems.push(`P${slot + 1} did not resume the verified checkpoint`);
+      if (!recovery.waitNotices[slot]) checkpointProblems.push(`P${slot + 1} did not show the recovery wait notice`);
+      if (!p.recoveryNoticeHidden) checkpointProblems.push(`P${slot + 1} still showed the recovery notice`);
+    });
+  }
   recovery.checkpoint = observed.map((p, i) => {
     const install = p?.installs[0];
     let compared = 0,

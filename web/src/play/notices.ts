@@ -1,6 +1,7 @@
 import { startDeadline } from '../start-deadline.ts';
 
 type Tone = 'info' | 'success' | 'warn' | 'error';
+type MatchRecovery = 'recovering' | 'resumed' | 'unresolved';
 
 interface ToastOptions {
   readonly key?: string;
@@ -35,12 +36,14 @@ const removeToast = (id: string): void => {
 export const dismissToast = (key: string, matchId: string | null = null): void => removeToast(toastId(key, matchId));
 
 export const clearNotices = (): void => {
+  hideMatchRecovery();
   for (const id of active.keys()) removeToast(id);
 };
 
 export const setNoticeMatch = (matchId: string | null): void => {
   if (matchId === currentMatch) return;
   currentMatch = matchId;
+  hideMatchRecovery();
   for (const [id, toast] of active) {
     if (toast.matchId !== null && toast.matchId !== matchId) removeToast(id);
   }
@@ -50,6 +53,43 @@ export const placeNotices = (inLobby: boolean): void => {
   const stack = document.getElementById('toast-container');
   const dock = document.getElementById(inLobby ? 'room-notices' : 'floating-notices');
   if (stack && dock && stack.parentElement !== dock) dock.appendChild(stack);
+};
+
+export const placeNoticeLayer = (): void => {
+  const layer = document.getElementById('play-notices');
+  const fullscreen = document.fullscreenElement;
+  const root = fullscreen && !fullscreen.contains(document.body) ? fullscreen : document.body;
+  if (layer && layer.parentElement !== root) root.appendChild(layer);
+};
+
+const hideMatchRecovery = (): void => {
+  const banner = document.getElementById('match-recovery-banner');
+  if (banner) banner.hidden = true;
+};
+
+export const showMatchRecovery = (phase: MatchRecovery, isHost: boolean, matchId: string | null): string => {
+  const message =
+    phase === 'recovering'
+      ? 'Getting everyone back in sync. Please wait.'
+      : phase === 'resumed'
+        ? 'Everyone is back in sync. Play has resumed.'
+        : isHost
+          ? 'Couldn’t get everyone back in sync. Open More options and choose End Game to start over.'
+          : 'Couldn’t get everyone back in sync. Ask the host to end the game and start a new one.';
+  if (!matchId || matchId !== currentMatch) return message;
+  if (phase === 'resumed') {
+    hideMatchRecovery();
+    showToast(message, 'success', { key: 'match-recovery', matchId });
+  } else {
+    const banner = document.getElementById('match-recovery-banner');
+    const text = document.getElementById('match-recovery-text');
+    if (banner && text) {
+      text.textContent = message;
+      banner.dataset.phase = phase;
+      banner.hidden = false;
+    }
+  }
+  return message;
 };
 
 /** Duplicate notices keep their original deadline. Routine updates yield to warnings. */

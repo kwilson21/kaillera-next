@@ -8113,7 +8113,7 @@
     _lastAppliedSyncHostFrame = Math.max(_lastAppliedSyncHostFrame, r);
     _syncMismatchStreak = 0;
     _lastResyncTime = performance.now();
-    setStatus('Connected -- game on!');
+    setStatus('Connected -- game on!', 'resumed');
     _syncLog(`RESYNC-INPUTS f=${r} verified checkpoint request=${run.request}`);
   };
   let _savedGame = null;
@@ -8375,14 +8375,14 @@
           ),
         recovering: () => {
           _pendingResyncState = null;
-          setStatus('Verifying checkpoint recovery…');
+          setStatus('Verifying checkpoint recovery…', 'recovering');
         },
         resume: _checkpointResume,
         canReturn: _checkpointReturning,
         currentRoute: () => _checkpointRouteCurrent(_checkpointRoute),
         send: (msg) => socket.emit('data-message', msg),
         log: _syncLog,
-        unresolved: () => setStatus('Verified checkpoint recovery unresolved'),
+        unresolved: () => setStatus('Verified checkpoint recovery unresolved', 'unresolved'),
       },
       scope,
       _playerSlot,
@@ -9379,9 +9379,9 @@
   }
   const feedAudio = () => _audio.feed();
 
-  const setStatus = (msg) => {
+  const setStatus = (msg, recovery) => {
     _syncLog(msg);
-    if (!_coreFatalError && _config?.onStatus) _config.onStatus(msg);
+    if (!_coreFatalError && _config?.onStatus) _config.onStatus(msg, recovery);
   };
 
   // Reset pacing state after late-join pause. Wall clock time advances

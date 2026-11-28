@@ -911,11 +911,13 @@ button:hover {
 
 #floating-notices,
 #host-wait-banner,
+#match-recovery-banner,
 #reconnecting-banner {
   inline-size: min(100%, 27rem);
 }
 
 #host-wait-banner,
+#match-recovery-banner,
 #reconnecting-banner {
   background: var(--bg2);
   border: 1px solid var(--line);
@@ -932,6 +934,7 @@ button:hover {
   display: none;
 }
 
+#match-recovery-banner .spinner,
 #reconnecting-banner .spinner {
   display: inline-block;
   inline-size: 12px;
@@ -941,6 +944,16 @@ button:hover {
   border-radius: 50%;
   vertical-align: middle;
   margin-inline-end: 6px;
+}
+
+#match-recovery-banner[data-phase='unresolved'] .spinner {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #match-recovery-banner .spinner {
+    animation: spin 1s linear infinite;
+  }
 }
 
 #toast-container {
