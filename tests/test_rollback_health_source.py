@@ -355,7 +355,8 @@ def test_resync_settles_the_inputs_before_its_frame():
         "_feedCInput(mod, _playerSlot, f, _localInputs[f]);",
         "_settleInputsBefore(peer.slot, frame);",
         "peer.dc.send(`inputs-settled:${from}`);",
-        "for (const f of own) peer.dc.send(KNShared.encodeInput(f, _localInputs[f]).buffer);",
+        "for (const f of own) {",
+        "peer.dc.send(KNShared.encodeInput(f, _localInputs[f]).buffer);",
         "peer.dc.send(`resend:${f}`);",
     ):
         assert snippet in settle_src
