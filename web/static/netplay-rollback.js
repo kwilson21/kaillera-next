@@ -5717,6 +5717,7 @@
         if (input !== undefined) {
           peer.dc.send(KNShared.encodeInput(kept.from, input, peer.lastFrameFromPeer ?? -1).buffer);
           peer.dc._knInputSend = { frame: kept.from, input, at: performance.now() };
+          _confirmAuthoredOwnerInput(kept.from);
           count++;
         }
         kept.from++;
@@ -12067,6 +12068,7 @@
           if (localInput !== undefined) {
             try {
               peer.dc.send(KNShared.encodeInput(resendFrame, localInput).buffer);
+              _confirmAuthoredOwnerInput(resendFrame);
             } catch (_) {}
           }
           return;
@@ -16773,7 +16775,7 @@
   };
 
   const _sendFrameInput = (peer, inputDc, localInput, ackFrame, redundantTail, nowSend) => {
-    if (inputDc?.readyState !== 'open') return false;
+    if (inputDc?.readyState !== 'open') return;
     const reliable = inputDc === peer.dc;
     const last = inputDc._knInputSend;
     // Stalled ticks retry each physical channel at its own cadence. A new
@@ -16784,7 +16786,7 @@
       last.input === localInput &&
       nowSend - last.at < (reliable ? INPUT_RESEND_RELIABLE_MS : INPUT_RESEND_EVERY_MS)
     )
-      return false;
+      return;
     try {
       const compactHistory = _rbTransport === 'dual';
       inputDc.send(KNShared.encodeInput(_frameNum, localInput, ackFrame, redundantTail, compactHistory).buffer);
@@ -16792,16 +16794,16 @@
       if (reliable && _rbTransport === 'dual') {
         _keepReliableInputs(peer, _frameNum, _frameNum, peer.lastAckFromPeer ?? -1);
       }
-      return false;
+      return;
     }
     inputDc._knInputSend = { frame: _frameNum, input: localInput, at: nowSend };
+    _confirmAuthoredOwnerInput(_frameNum);
     _rbTransportPacketsSent++;
     if (_catchUpTo >= 0) {
       if (reliable) _catchUpSendsReliable++;
       else _catchUpSendsUnreliable++;
     }
     if (!peer.lastAckAdvanceTime) peer.lastAckAdvanceTime = nowSend;
-    return true;
   };
 
   const _sendPendingRollbackInitInput = () => {
@@ -19031,23 +19033,23 @@
           ),
         );
     const localInput = !hadLocalInputForFrame && joinHoldsOwnInput ? _cloneInput(KNShared.ZERO_INPUT) : madeInput;
-    const recordAuthorOnSend =
-      !hadLocalInputForFrame &&
-      !joinHoldsOwnInput &&
-      _playerSlot !== 0 &&
-      !menuStartBarrier.suppressInput &&
-      !suppressLateJoinBootstrapInput &&
-      !suppressEjsPausedInput &&
-      !suppressResumeGuardInput &&
-      _extraInputDelay === 0;
     if (!hadLocalInputForFrame) {
       _localInputs[_frameNum] = localInput;
       _auditRecordLocal(_frameNum, localInput);
       _checkpoint?.journal.witness(_playerSlot, _frameNum, _ownerTuple(localInput));
+      if (
+        !joinHoldsOwnInput &&
+        !menuStartBarrier.suppressInput &&
+        !suppressLateJoinBootstrapInput &&
+        !suppressEjsPausedInput &&
+        !suppressResumeGuardInput &&
+        _extraInputDelay === 0
+      ) {
+        _rememberAuthoredOwnerInput(_frameNum, localInput);
+      }
     }
     const shouldSendRedundancy = _useCRollback && _rbTransport !== 'reliable';
     const nowSend = performance.now();
-    let sentLocalInput = false;
     if (_rbTransport === 'dual') {
       let fastTail = null;
       // Queue the newest input for every fast peer before any ordered
@@ -19064,9 +19066,7 @@
         // A highest-frame ack can pass a hole. Repeat the recent rollback
         // window so the fast channel can repair it on its own.
         fastTail ??= _buildInputHistoryTail(-1, Math.min(KN_MAX_VISIBLE_ROLLBACK_DEPTH, RB_INPUT_HISTORY_MAX));
-        if (_sendFrameInput(peer, fastDc, localInput, peer.lastFrameFromPeer ?? -1, fastTail, nowSend)) {
-          sentLocalInput = true;
-        }
+        _sendFrameInput(peer, fastDc, localInput, peer.lastFrameFromPeer ?? -1, fastTail, nowSend);
       }
     }
     let minPeerAck = _frameNum;
@@ -19091,17 +19091,8 @@
       if (needsRedundancy && redundantTail === null) {
         redundantTail = _buildInputHistoryTail(minPeerAck, RB_INPUT_HISTORY_MAX);
       }
-      const sentPrimary = _sendFrameInput(
-        peer,
-        inputDc,
-        localInput,
-        ackFrame,
-        needsRedundancy ? redundantTail : null,
-        nowSend,
-      );
-      if (sentPrimary) sentLocalInput = true;
+      _sendFrameInput(peer, inputDc, localInput, ackFrame, needsRedundancy ? redundantTail : null, nowSend);
     }
-    if (recordAuthorOnSend && sentLocalInput) _recordAuthoredOwnerInput(_frameNum, localInput);
 
     // ── DC health monitor: detect stuck unreliable DC, fall back immediately ──
     // iOS Safari's SCTP bug affects ALL unordered streams on the association,
@@ -21362,8 +21353,8 @@
 
   // Experimental fault-only owner path. Existing recovery owns retries.
   let _ownerRepair = null;
-  // Generated, unsuppressed live inputs only. Identity + frame prevent a
-  // reused input object, resync placeholder, or replaced slot proving a frame.
+  // Keep provenance while a sampled input is cached. It can prove a frame
+  // only after a channel accepts it and only in the current input timeline.
   const _authoredOwnerInputs = new Map();
   const _normalOwnerMode = () =>
     _phase === PHASE_RUNNING &&
@@ -21377,17 +21368,37 @@
     _activeRoster?.size >= 3 &&
     _activeRoster.size <= 4;
   const _ownerTuple = (i) => [i.buttons, i.lx, i.ly, i.cx, i.cy];
-  const _recordAuthoredOwnerInput = (frame, input) => {
-    if (_playerSlot === 0 || !_normalOwnerMode() || !socket?.id) return;
+  const _rememberAuthoredOwnerInput = (frame, input) => {
+    if (_playerSlot === 0 || !_normalOwnerMode() || !socket?.id || !KNState.matchId) return;
     _authoredOwnerInputs.set(frame, {
+      match: KNState.matchId,
       epoch: _syncQueueEpoch,
       sid: socket.id,
       slot: _playerSlot,
       input,
       value: _ownerTuple(input),
+      sent: false,
     });
     if (_authoredOwnerInputs.size > INPUT_PAST_WINDOW_FRAMES)
       _authoredOwnerInputs.delete(_authoredOwnerInputs.keys().next().value);
+  };
+  const _currentAuthoredOwnerInput = (frame) => {
+    const input = _authoredOwnerInputs.get(frame);
+    if (
+      !input ||
+      input.match !== KNState.matchId ||
+      input.epoch !== _syncQueueEpoch ||
+      input.sid !== socket?.id ||
+      input.slot !== _playerSlot ||
+      input.input !== _localInputs[frame]
+    )
+      return undefined;
+    return input;
+  };
+  const _confirmAuthoredOwnerInput = (frame) => {
+    if (_playerSlot === 0) return;
+    const input = _currentAuthoredOwnerInput(frame);
+    if (input && !input.sent && _normalOwnerMode()) input.sent = true;
   };
   const _ownerSession = () => {
     if (!_normalOwnerMode() || !socket?.id || !KNState.matchId) return null;
@@ -21427,14 +21438,8 @@
       now: () => performance.now(),
       getProof: (token) => (_ownerRepair?.proof.token === token ? _ownerRepair.proof : undefined),
       getAuthoredInput: (id) => {
-        const r = _authoredOwnerInputs.get(id);
-        return r &&
-          r.epoch === _syncQueueEpoch &&
-          r.sid === socket?.id &&
-          r.slot === _playerSlot &&
-          r.input === _localInputs[id]
-          ? { authored: true, value: r.value }
-          : undefined;
+        const input = _currentAuthoredOwnerInput(id);
+        return input?.sent ? { authored: true, value: input.value } : undefined;
       },
       confirmed: (owner) => {
         const result = new Map();

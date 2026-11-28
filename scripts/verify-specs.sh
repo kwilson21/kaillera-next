@@ -388,6 +388,10 @@ sync_follow_up() {
   expect_violation "$FOLLOW" sync_capture_boundary_before onlyStableSnapshots 4
   verify "$FOLLOW" sync_publication_boundary_fixed onlyCurrentSnapshotsStart init 8
   expect_violation "$FOLLOW" sync_publication_boundary_before onlyCurrentSnapshotsStart 4
+  local OWNER_RECEIPT=specs/owner_input_receipt.qnt
+  verify "$OWNER_RECEIPT" owner_input_receipt_fixed onlyCurrentSentAuthoredInputsCanProve init 5
+  verify "$OWNER_RECEIPT" owner_input_receipt_fixed successfulEligibleRetryCanProve init 5
+  expect_violation "$OWNER_RECEIPT" owner_input_receipt_before successfulEligibleRetryCanProve 3
 }
 
 rom_at_start() {
