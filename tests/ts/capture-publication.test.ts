@@ -404,12 +404,14 @@ for (const [game, remix] of [
     run(`
     _playerSlot=1; _peers.a.slot=0; _knownPlayers.a.socketId='actual-host'; socket.id='actual-p2';
     const authored={buttons:2,lx:0,ly:0,cx:0,cy:0};
-    _localInputs[1066]=authored; _recordAuthoredOwnerInput(1066,authored);
+    _localInputs[1066]=authored; _rememberAuthoredOwnerInput(1066,authored);
     _localInputs[1067]=authored; _localInputs[1068]=KNShared.ZERO_INPUT;
     const request={type:'recovery-input-proof-request',targetSid:'actual-p2',token:'long-enough-opaque-token',
       ids:[1066,1067,1068],knFrom:{sid:'actual-host',slot:0,owner:true}};
     onDataMessage(request);
   `);
+    assert.equal(run('bootEmits.length'), 0);
+    run('_confirmAuthoredOwnerInput(1066); onDataMessage(request);');
     const sent = JSON.parse(run('JSON.stringify(bootEmits.at(-1).data)'));
     assert.deepEqual(sent.samples, [[1066, [2, 0, 0, 0, 0]]]);
     run("socket.id='rotated-p2'; onDataMessage({...request,targetSid:socket.id});");

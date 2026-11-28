@@ -83,7 +83,7 @@ def test_a_resend_a_send_cut_short_is_finished_on_the_next_ticks():
     assert "lastAckFromPeer" not in send
 
     tick_send = src[src.index("const shouldSendRedundancy = _useCRollback") :]
-    tick_send = tick_send[: tick_send.index("const sentPrimary = _sendFrameInput(")]
+    tick_send = tick_send[: tick_send.index("_sendFrameInput(peer, inputDc, localInput,")]
     assert "if (_resendAtSwitch[peer.slot]) _sendResendAtSwitch(peer);" in tick_send
 
 
