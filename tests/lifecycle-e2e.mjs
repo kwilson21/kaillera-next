@@ -1374,7 +1374,7 @@ const scenarios = {
       const releases = [];
       window.__knHostReloadEvents = { starts, releases };
       window.__test_socket.on('game-started', ({ matchId, resumeFromMatchId }) =>
-        starts.push({ matchId, resumeFromMatchId }),
+        starts.push({ matchId, resumeFromMatchId, at: performance.now() }),
       );
       window.__test_socket.on('match-return-go', ({ matchId }) => releases.push(matchId));
     });
@@ -1423,7 +1423,7 @@ const scenarios = {
     const after = await Promise.all(players.map(stateOf));
     const resumedMatchId = after[0].matchId;
     const events = await guest.page.evaluate(() => window.__knHostReloadEvents);
-    const linked = events.starts.some(
+    const continuation = events.starts.find(
       (start) => start.matchId === resumedMatchId && start.resumeFromMatchId === matchId,
     );
     const released = events.releases.includes(resumedMatchId);
@@ -1432,7 +1432,7 @@ const scenarios = {
       !advanced ||
       !resumedMatchId ||
       resumedMatchId === matchId ||
-      !linked ||
+      !continuation ||
       !released ||
       !after.every((state) => state.room === room && state.matchId === resumedMatchId && state.active)
     ) {
@@ -1440,20 +1440,21 @@ const scenarios = {
       return players;
     }
 
-    // The guest can retain old logs. Require common finalized frames beyond both snapshots.
-    const afterFrame = Math.max(...[...before, ...after].map(({ frame }) => frame));
+    // The host's log starts at reload. Scope the guest's log to the continuation on its clock.
     const checksOf = ({ page }) =>
-      page.evaluate((minFrame) => {
-        const sync = window.NetplayRollback?.exportSyncLog?.() ?? '';
-        const checks = [];
-        for (const [, tag, outcome, hash] of sync.matchAll(
-          /RB-CHECK f=(\d+) (MATCH|MISMATCH)(?: hash=(0x[0-9a-f]+))?/g,
-        )) {
-          const frame = Number(tag);
-          if (frame > minFrame) checks.push({ frame, outcome, hash });
-        }
-        return checks;
-      }, afterFrame);
+      page.evaluate(
+        (since) => {
+          const sync = window.NetplayRollback?.exportSyncLog?.() ?? '';
+          const checks = [];
+          for (const [, at, frame, outcome, hash] of sync.matchAll(
+            /^\d+\t([\d.]+)\tf=-?\d+\tRB-CHECK f=(\d+) (MATCH|MISMATCH)(?: hash=(0x[0-9a-f]+))?/gm,
+          )) {
+            if (Number(at) >= since) checks.push({ frame: Number(frame), outcome, hash });
+          }
+          return checks;
+        },
+        page === guest.page ? continuation.at : 0,
+      );
     const compareHashes = async () => {
       const [hostChecks, guestChecks] = await Promise.all(players.map(checksOf));
       const guestHashes = new Map();
@@ -1482,7 +1483,7 @@ const scenarios = {
       log,
     );
     const finalHashes = await compareHashes();
-    log.push({ postReloadHashes: { afterFrame, initial: initialHashes, final: finalHashes } });
+    log.push({ postReloadHashes: { initial: initialHashes, final: finalHashes } });
     if (initialHashes.common.length < minimumMatches)
       failures.push('too few common finalized gameplay hashes after host reload');
     if (initialHashes.mismatches.length || finalHashes.mismatches.length)
