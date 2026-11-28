@@ -219,6 +219,23 @@ test('heal, old against new: only the higher slot changes, from offering to wait
   }
 });
 
+test('a new peer entry cannot inherit a cancelled answerer deadline', (t) => {
+  const guest = connectedInMatch(1, 0);
+  t.after(guest.driver.stop);
+  const wait = { giveUp: () => assert.fail('gave up unexpectedly'), relinquish: () => {} };
+  guest.handle(0, 'k', { type: 'offer', page: THEIRS, attempt: 2, mode: 'reconnect', underEarlierId: false });
+  const cancel = guest.driver.waitForReconnect(0, wait);
+  assert.ok(cancel);
+  cancel();
+
+  guest.handle(0, 'new', { type: 'offer', page: 'new', attempt: 1, mode: 'reconnect', underEarlierId: false });
+  assert.equal(guest.driver.waitForReconnect(0, wait), null);
+  guest.handle(0, 'new', { type: 'opened', page: 'new', attempt: 1 });
+
+  guest.handle(0, 'new', { type: 'offer', page: 'new', attempt: 2, mode: 'reconnect', underEarlierId: false });
+  assert.ok(guest.driver.waitForReconnect(0, wait));
+});
+
 test('a reconnect on an unlabelled peer uses the same scoped retries and stops with the session', async () => {
   const commands: string[] = [];
   const driver = createPeerDriver({

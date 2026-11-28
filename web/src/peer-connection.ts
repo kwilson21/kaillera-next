@@ -942,6 +942,8 @@ export const createPeerConnection = (
       if (timer) Effect.runFork(Fiber.interrupt(timer.fiber));
       return take(key);
     },
+    /** The event identifying this instance of the given deadline. */
+    armedDeadline: (deadline: PeerDeadline) => [...armed.values()].find(({ event }) => event.delay === deadline)?.event,
     /** The deadlines armed now. */
     armed: (): PeerDeadline[] => [...armed.values()].map((timer) => timer.event.delay),
     state: (): PeerState => peerStateName(snapshot.value),

@@ -453,14 +453,14 @@ Slice 1, the peer mesh and signaling:
   does not read open (specs/mesh_heal.qnt, `aDeadChannelIsNeverForgotten`). During a
   deploy an old higher slot still offers too, which is exactly today; the
   model shows no pair of versions is worse than today.
-- Next: the machine is wired in to decide the rest, one rule at a time (the
-  owner's rule: what makes the netcode more robust is wired in), next
-  answering a reconnect offer arms the give-up (`deadline:giveUpAfter`,
-  ANSWERER_HAS_DEADLINE: with it `everyWaitHasADeadline` holds), then the
-  differences below. In each, the engine's decision reads the machine and
-  its copy is deleted; the old-against-new test asserts the intended
-  difference, the PR names its model scenario, and a two-player fault mode
-  reaches the rule.
+- The peer machine owns the gameplay reconnect give-up for a tracked
+  answerer, including when an offer arrives before a local close event
+  (`giveUpAfter`, `specs/peer_connection.qnt`). It keeps the same deadline
+  across replacement connections. The engine's fallback uses the original
+  start time for untracked peers or if the driver releases the wait.
+- Wire the remaining rules in one at a time. The engine runs the machine's
+  decision, with an old-against-new test for any intended difference and
+  a two-player fault mode that reaches the rule.
 - Not wired, so the engine keeps its old two-sided health check for them:
   - a page that joined a match in play, and a player held as a late joiner:
     the late-join states join the machine in their own PR (the late-join
@@ -480,8 +480,6 @@ Slice 1, the peer mesh and signaling:
   which reconnect at most once):
   - the health check offers from the higher slot too (`heal`): done, the
     machine decides it;
-  - a page that answers a reconnect offer without having noticed the drop
-    has no give-up (`deadline:giveUpAfter`, from the machine);
   - an answer or a candidate for an earlier attempt is handed to the
     connection that replaced it (`answer`, `candidate`);
   - a page already reconnecting that finds its connection lost again
@@ -513,7 +511,6 @@ Slice 1, the peer mesh and signaling:
   `tests/observer-reports.mjs`). The
   first run (`DROP_PEER_MS=12000`, `JITTER=20`) reconnected on the second
   attempt with no disagreement and no mismatch.
-- Next: decide the next rule by the machine: answering arms the give-up.
 - Done: the reconnect runaway (`DROP_PEER_MS=12000`, 1 run in 4 on main:
   host 3112 frames, guest 1915). A catch-up waiting on a hole spun, and each
   spin resent the frame's input on the reliable channel, ahead of the ask

@@ -848,6 +848,30 @@ module peer_connection {
       .then(closeNeverComes("hi"))
       .expect(everyWaitHasADeadline == ANSWERER_HAS_DEADLINE)
 
+  // With no close event and both offers answered, the same reconnect wait
+  // remains eligible for give-up. A channel that opens consumes that wait.
+  run replacementOffersKeepAnswererDeadlineTest =
+    init
+      .then(netDrop)
+      .then(notice("lo"))
+      .then(deliver(offerTo("hi", 2)))
+      .then(closeNeverComes("hi"))
+      .then(attemptTimeout)
+      .then(deliver(offerTo("hi", 3)))
+      .expect(side.get("hi").giveUp == ANSWERER_HAS_DEADLINE)
+      .then(if (ANSWERER_HAS_DEADLINE) giveUpTimeout("hi") else stutter)
+      .expect(side.get("hi").has == not(ANSWERER_HAS_DEADLINE))
+
+  run replacementChannelConsumesAnswererDeadlineTest =
+    init
+      .then(netDrop)
+      .then(notice("lo"))
+      .then(deliver(offerTo("hi", 2)))
+      .then(closeNeverComes("hi"))
+      .then(deliver(answerTo("lo", 2)))
+      .then(channelOpens("hi"))
+      .expect(side.get("hi").open and not(side.get("hi").giveUp))
+
   // The guest gives up first and the health check on its page offers while
   // the lower slot is still reconnecting: two offers cross.
   run bothOfferAtOnceTest =
@@ -1017,8 +1041,10 @@ module peer_connection_before_startup_flag {
          STARTUP_FLAG_RELAYED = false).*
 }
 
-// The engine as it is today. oneInitiatorPerPair, everyWaitHasADeadline,
-// neverLeftWithNothingPending and staleSignalsAreNotApplied are violated here.
+// Historical engine before the per-peer rules were wired in. The module
+// name is kept for the verification scripts. oneInitiatorPerPair,
+// everyWaitHasADeadline, neverLeftWithNothingPending and
+// staleSignalsAreNotApplied are violated here.
 module peer_connection_current {
   import peer_connection(HEAL_ONE_SIDE = false, ANSWERER_HAS_DEADLINE = false,
          SIGNALS_CARRY_ATTEMPT = false, ATTEMPT_NAMES_PAGE = false, ROSTER_KEEPS_LIVE = true,
@@ -1042,11 +1068,9 @@ module peer_connection_fixed {
          SIGNALS_CARRY_ATTEMPT = true, ATTEMPT_NAMES_PAGE = true, ROSTER_KEEPS_LIVE = true,
          STARTUP_FLAG_RELAYED = true).*
 }
-// Today's engine with the mesh health check run by the lower slot only: the
-// per-peer machine deciding `heal` and nothing else yet. During a deploy a
-// page of the old version meets one of the new: the lower slot heals the same
-// way in both, so a new higher slot with either is this module, and an old
-// higher slot with either is peer_connection_current.
+// The intermediate engine where the per-peer machine decided only `heal`.
+// When mixed with the earlier variant, the higher slot's version determines
+// whether the pair follows this module or peer_connection_current.
 module peer_connection_heal_one_side {
   import peer_connection(HEAL_ONE_SIDE = true, ANSWERER_HAS_DEADLINE = false,
          SIGNALS_CARRY_ATTEMPT = false, ATTEMPT_NAMES_PAGE = false, ROSTER_KEEPS_LIVE = true,

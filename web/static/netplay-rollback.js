@@ -12984,15 +12984,34 @@
   // The answering page waits for the lower slot's offers across PC replacements.
   const _waitForPeerReconnect = (remoteSid, peer) => {
     if (peer._reconnectWait) return;
-    peer._reconnectWait = window.KNCore.startGroup.startDeadline({
-      deadlineMs: Math.max(0, window.KNCore.peerTiming.giveUpAfterMs - (Date.now() - peer.reconnectStart)),
-      onDeadline: () => {
-        if (_peers[remoteSid] !== peer || !peer.reconnecting || _phase !== PHASE_RUNNING) return;
-        _syncLog(`reconnect timeout for ${remoteSid}`);
-        const frame = _peerDriver()?.open(peer.slot, remoteSid);
-        hardDisconnectPeer(remoteSid);
-        _peerDriver()?.close(frame, { type: 'deadline', deadline: 'giveUpAfter' });
-      },
+    let cancel;
+    const wait = { cancel: () => cancel?.() };
+    peer._reconnectWait = wait;
+    const active = () =>
+      peer._reconnectWait === wait && _peers[remoteSid] === peer && peer.reconnecting && _phase === PHASE_RUNNING;
+    const giveUp = () => {
+      if (!active()) return;
+      _syncLog(`reconnect timeout for ${remoteSid}`);
+      hardDisconnectPeer(remoteSid);
+    };
+    const relinquish = () => {
+      if (!active()) return;
+      const fallback = window.KNCore.startGroup.startDeadline({
+        deadlineMs: Math.max(0, window.KNCore.peerTiming.giveUpAfterMs - (Date.now() - peer.reconnectStart)),
+        onDeadline: () => {
+          if (!active()) return;
+          const frame = _peerDriver()?.open(peer.slot, remoteSid);
+          giveUp();
+          _peerDriver()?.close(frame, { type: 'deadline', deadline: 'giveUpAfter' });
+        },
+      });
+      cancel = () => fallback.cancel();
+    };
+    // The event reaches the peer machine when the current handler closes its frame.
+    queueMicrotask(() => {
+      if (!active()) return;
+      cancel = _peerDriver()?.waitForReconnect(peer.slot, { giveUp, relinquish });
+      if (!cancel) relinquish();
     });
   };
 
