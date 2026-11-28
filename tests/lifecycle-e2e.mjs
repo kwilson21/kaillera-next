@@ -451,10 +451,10 @@ const startSoloGame = async (room, mode = 'rollback') => {
 
 const matchOf = (player) => player.page.evaluate(() => window.KNState?.matchId ?? null);
 
-const startTwoPlayerGame = async (room, failures) => {
-  const host = await openPlayer('host', `room=${room}&host=1&name=Host&mode=rollback`);
+const startTwoPlayerGame = async (room, failures, toServer = null) => {
+  const host = await openPlayer('host', `room=${room}&host=1&name=Host&mode=rollback`, null, null, toServer);
   await host.page.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
-  const guest = await openPlayer('guest', `room=${room}&name=Guest`);
+  const guest = await openPlayer('guest', `room=${room}&name=Guest`, null, null, toServer);
   await guest.page.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
   for (const p of [host, guest]) await loadRom(p);
   await host.page.waitForSelector('#start-btn:not([disabled])', { timeout: 60000 });
@@ -1321,13 +1321,35 @@ const scenarios = {
   },
 
   'host-reload': async (room, failures, log) => {
-    const [host, guest] = await startTwoPlayerGame(room, failures);
+    const readyByPage = new Map();
+    let guestPage;
+    let releaseGuest;
+    let readyHoldTimer;
+    let readyHoldExpired = false;
+    const holdGuestReady = new Promise((resolve) => {
+      releaseGuest = resolve;
+    });
+    const observeReady = async (message, page) => {
+      if (typeof message !== 'string' || !message.startsWith('42["match-return-ready",')) return;
+      const [, ready] = JSON.parse(message.slice(2));
+      if (!ready.ready) return;
+      readyByPage.set(page, ready.matchId);
+      if (page === guestPage) {
+        readyHoldTimer ??= setTimeout(() => {
+          readyHoldExpired = true;
+          releaseGuest();
+        }, 30000);
+        await holdGuestReady;
+      }
+    };
+    const [host, guest] = await startTwoPlayerGame(room, failures, observeReady);
+    guestPage = guest.page;
     const players = [host, guest];
     const stateOf = ({ page }) =>
       page.evaluate(() => ({
         room: window.KNState?.room ?? null,
         matchId: window.KNState?.matchId ?? null,
-        frame: window.KNState?.frameNum ?? 0,
+        frame: window.EJS_emulator?.gameManager?.Module?._kn_get_frame?.() ?? 0,
         active: window._lockstepActive === true,
       }));
     if (!(await waitUntil(() => romStoredIn(host), 30000))) {
@@ -1357,7 +1379,46 @@ const scenarios = {
       window.__test_socket.on('match-return-go', ({ matchId }) => releases.push(matchId));
     });
     host.page.once('dialog', (dialog) => dialog.accept());
-    await host.page.reload();
+    try {
+      await host.page.reload();
+      const bothReady = await waitUntil(async () => {
+        for (const player of players) await clickGesturePrompt(player);
+        return readyByPage.size === players.length;
+      }, 60000);
+      if (!bothReady) {
+        failures.push('both players must install the checkpoint and report readiness');
+        return players;
+      }
+      const pendingMatchId = readyByPage.get(host.page);
+      const installed = await Promise.all(players.map(stateOf));
+      // Leave the guest's readiness in the signaling proxy so the release cannot arrive yet.
+      await host.page.waitForTimeout(1000);
+      const held = await Promise.all(players.map(stateOf));
+      const releasedEarly = await guest.page.evaluate(
+        (id) => window.__knHostReloadEvents.releases.includes(id),
+        pendingMatchId,
+      );
+      log.push({ restoreBarrier: { pendingMatchId, installed, held, releasedEarly, readyHoldExpired } });
+      if (readyHoldExpired) failures.push('the signaling hold expired before the restore barrier was checked');
+      if (
+        !pendingMatchId ||
+        readyByPage.get(guest.page) !== pendingMatchId ||
+        releasedEarly ||
+        held[0].frame !== held[1].frame ||
+        !held.every(
+          (state, index) =>
+            state.matchId === pendingMatchId &&
+            installed[index].matchId === pendingMatchId &&
+            state.frame > 0 &&
+            state.frame === installed[index].frame,
+        )
+      ) {
+        failures.push('both restored emulators must stay at the installed frame until release');
+      }
+    } finally {
+      clearTimeout(readyHoldTimer);
+      releaseGuest();
+    }
     const advanced = await waitForFrames(players, 120, 90000);
     const after = await Promise.all(players.map(stateOf));
     const resumedMatchId = after[0].matchId;
@@ -1370,6 +1431,7 @@ const scenarios = {
     if (
       !advanced ||
       !resumedMatchId ||
+      resumedMatchId === matchId ||
       !linked ||
       !released ||
       !after.every((state) => state.room === room && state.matchId === resumedMatchId && state.active)
@@ -1392,22 +1454,23 @@ const scenarios = {
         }
         return checks;
       }, afterFrame);
-    let common = [];
-    let mismatches = [];
-    const minimumMatches = 2;
-    await waitUntil(async () => {
+    const compareHashes = async () => {
       const [hostChecks, guestChecks] = await Promise.all(players.map(checksOf));
       const guestHashes = new Map();
       for (const { frame, hash } of guestChecks) if (hash) guestHashes.set(frame, hash);
       const matched = new Map();
       for (const { frame, hash } of hostChecks) if (hash && guestHashes.get(frame) === hash) matched.set(frame, hash);
-      common = [...matched].map(([frame, hash]) => ({ frame, hash }));
-      mismatches = [...hostChecks, ...guestChecks].filter(({ outcome }) => outcome === 'MISMATCH');
-      return common.length >= minimumMatches || mismatches.length > 0;
+      return {
+        common: [...matched].map(([frame, hash]) => ({ frame, hash })),
+        mismatches: [...hostChecks, ...guestChecks].filter(({ outcome }) => outcome === 'MISMATCH'),
+      };
+    };
+    const minimumMatches = 2;
+    let initialHashes;
+    await waitUntil(async () => {
+      initialHashes = await compareHashes();
+      return initialHashes.common.length >= minimumMatches || initialHashes.mismatches.length > 0;
     }, 45000);
-    log.push({ postReloadHashes: { afterFrame, common, mismatches } });
-    if (common.length < minimumMatches) failures.push('too few common finalized gameplay hashes after host reload');
-    if (mismatches.length) failures.push('finalized gameplay hashes disagreed after host reload');
 
     await checkpoint(
       'after host reload',
@@ -1418,6 +1481,12 @@ const scenarios = {
       failures,
       log,
     );
+    const finalHashes = await compareHashes();
+    log.push({ postReloadHashes: { afterFrame, initial: initialHashes, final: finalHashes } });
+    if (initialHashes.common.length < minimumMatches)
+      failures.push('too few common finalized gameplay hashes after host reload');
+    if (initialHashes.mismatches.length || finalHashes.mismatches.length)
+      failures.push('finalized gameplay hashes disagreed after host reload');
     return players;
   },
 };
