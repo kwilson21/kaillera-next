@@ -1,4 +1,5 @@
 import { Duration, Effect, Option, Schema } from 'effect';
+import type { TrainingAuthorization } from './training-capture.ts';
 
 const KEY = 'kn-training-consent';
 const CONSENT = '/api/input-training/consent';
@@ -29,6 +30,7 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
   const deferred = new Map<string, () => void>();
   let local: Preference | null = null;
   let storageFailed = false;
+  let grant: TrainingAuthorization | undefined;
 
   const read = (): Preference | null => {
     if (storageFailed || !host.KNStorage) return local;
@@ -41,7 +43,16 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
   };
 
   const render = () => {
-    const state = read()?.state;
+    const preference = read();
+    const state = preference?.state;
+    grant =
+      noticeVersion > 0 &&
+      preference?.notice === noticeVersion &&
+      state === 'sharing' &&
+      preference.receipt &&
+      preference.revision
+        ? { receipt: preference.receipt, revision: preference.revision }
+        : undefined;
     const canStop = state === 'sharing' || state === 'applying' || state === 'withdrawing';
     const stop = state === 'withdrawing' ? 'Retry stopping input sharing' : 'Stop sharing match inputs';
     if (setting) {
@@ -177,6 +188,7 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
   if (read()?.state === 'withdrawing') withdraw();
 
   return {
+    authorization: () => grant,
     /** Replace an older wait at the same entry point. The caller checks its launch is still current. */
     defer(key: string, resume: () => void): boolean {
       if (!dialog?.open && (local?.notice === noticeVersion || read()?.notice === noticeVersion)) return false;

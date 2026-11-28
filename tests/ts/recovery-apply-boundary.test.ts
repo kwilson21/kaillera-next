@@ -60,6 +60,7 @@ for (const [label, refuses, warning, guarded] of [
  let _frameNum=99,_lastAppliedRecoveryId=0,_resyncCount=0,_consecutiveResyncs=0,_coreFatalError=false,acks=0,_cutRerun=null;
  const _hasKnSync=true, _syncBufPtr=1,_syncBufSize=8,KNState={frameNum:99,matchId:'live'};
  let native=99; const calls=[];
+ const _trainingCapture={rewind:f=>calls.push('training-cut:'+f)};
  const _peers={host:{slot:0}}, _syncQueueEpoch=1, _syncQueueGen={host:2};
  const mod={HEAPU8:new Uint8Array(16),_kn_sync_write:()=>{calls.push('write');return 0},_kn_set_frame:f=>{calls.push('frame');if(!refuses)native=f},_kn_get_frame:()=>native};
  const _applyResyncExtras=(m,extras)=>calls.push(extras);
@@ -99,7 +100,9 @@ for (const [label, refuses, warning, guarded] of [
     assert.equal(c.result.knFrame, settled ? 100 : 99);
     assert.equal(c.result.id, settled && !guarded && warning === 'none' ? 8 : 0);
     // The hidden words and HLE state go in straight after the state, in the same step.
-    assert.deepEqual([...c.result.calls], blocked ? [] : ['write', 'extras', 'frame']);
+    const nativeCalls = blocked ? [] : ['write', 'extras', 'frame'];
+    if (settled) nativeCalls.push('training-cut:100');
+    assert.deepEqual([...c.result.calls], nativeCalls);
   });
 
 test('hidden words are restored only as all 18: the native restore reads 18', () => {

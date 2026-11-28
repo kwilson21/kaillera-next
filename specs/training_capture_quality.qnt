@@ -106,3 +106,62 @@ module training_capture_quality {
     .then(reportDivergence(1, -1)).then(confirmThrough(0))
     .expect(s.playing and s.eligible == Set({ segment: 2, tag: 0 }) and s.revision == 1)
 }
+
+// Two required peers file independent final hashes. The snapshot at frame f
+// precedes executing f, and controller tag t takes effect at t + delay.
+module training_capture_checkpoint {
+  type Check = { frame: int, peers: Set[int], trusted: bool }
+  type State = { checks: List[Check], sealed: int }
+  var s: State
+  pure val delay = 3
+  pure val required = Set(1, 2)
+  pure def bound(frame: int): int = frame - delay - 1
+
+  action init = s' = { checks: List(
+    { frame: 10, peers: Set(), trusted: true },
+    { frame: 20, peers: Set(), trusted: true }
+  ), sealed: -1 }
+
+  action compare(index: int, peer: int, matches: bool): bool = {
+    val check = s.checks.nth(index)
+    all {
+      not(check.peers.contains(peer)),
+      s' = s.with("checks", s.checks.replaceAt(index,
+        check.with("peers", check.peers.union(Set(peer))).with("trusted", check.trusted and matches))),
+    }
+  }
+
+  action seal(index: int): bool = {
+    val check = s.checks.nth(index)
+    all {
+      s.checks.slice(0, index + 1).indices().forall(i => {
+        val prior = s.checks.nth(i)
+        prior.trusted and prior.peers == required
+      }),
+      s.sealed < bound(check.frame),
+      s' = s.with("sealed", bound(check.frame)),
+    }
+  }
+
+  action step = {
+    nondet index = 0.to(1).oneOf()
+    nondet peer = required.oneOf()
+    nondet matches = Bool.oneOf()
+    any { compare(index, peer, matches), seal(index), s' = s }
+  }
+
+  val verifiedPrefix = s.checks.indices().forall(i => {
+    val check = s.checks.nth(i)
+    s.sealed >= bound(check.frame) implies (check.trusted and check.peers == required)
+  })
+
+  run newerMatchCannotSkipAnOlderPeerTest = init
+    .then(compare(1, 1, true)).then(compare(1, 2, true))
+    .then(compare(0, 1, true)).expect(s.sealed == -1)
+    .then(compare(0, 2, true)).then(seal(1)).expect(s.sealed == 16 and verifiedPrefix)
+
+  run unmatchedPeerKeepsTheTailUnsealedTest = init
+    .then(compare(0, 1, false)).then(compare(0, 2, true))
+    .then(compare(1, 1, true)).then(compare(1, 2, true))
+    .expect(s.sealed == -1 and verifiedPrefix)
+}

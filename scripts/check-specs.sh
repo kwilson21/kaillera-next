@@ -1205,8 +1205,12 @@ $QUINT run "$TRAINING_PROMPT" --invariant=allHold --max-samples=5000 --max-steps
 
 TRAINING_QUALITY=specs/training_capture_quality.qnt
 $QUINT typecheck "$TRAINING_QUALITY"
-$QUINT test "$TRAINING_QUALITY" --backend="$BACKEND"
-$QUINT run "$TRAINING_QUALITY" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+$QUINT test "$TRAINING_QUALITY" --main=training_capture_quality --backend="$BACKEND"
+$QUINT run "$TRAINING_QUALITY" --main=training_capture_quality --invariant=allHold \
+  --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+$QUINT test "$TRAINING_QUALITY" --main=training_capture_checkpoint --backend="$BACKEND"
+$QUINT run "$TRAINING_QUALITY" --main=training_capture_checkpoint --invariant=verifiedPrefix \
+  --max-samples=10000 --max-steps=12 --backend="$BACKEND"
 
 TRAINING_STORAGE=specs/training_storage.qnt
 $QUINT typecheck "$TRAINING_STORAGE"

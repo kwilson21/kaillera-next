@@ -33,6 +33,7 @@ const fixture = (
   runInNewContext(
     `
     let now = 100, _frameNum = 100, replaying = true;
+    const _trainingCapture = null;
     const performance = {now: () => now};
     let installed, writeWhileReplaying, fatalBranch;
     let _coreFatalError = false;

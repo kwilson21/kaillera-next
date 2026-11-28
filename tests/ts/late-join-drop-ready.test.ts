@@ -7,6 +7,7 @@ const src = readFileSync(new URL('../../web/static/netplay-rollback.js', import.
 const part = (a: string, b: string) => src.slice(src.indexOf(a), src.indexOf(b, src.indexOf(a)));
 function room(peerPresent = false) {
   const c = vm.createContext({
+    _trainingCapture: null,
     _hostReconnectBlocksNativeCapture: () => false,
     _hostReconnectFenceVersion: 0,
     Uint8Array,

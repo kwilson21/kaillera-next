@@ -3909,6 +3909,11 @@
       lockstep: mode === 'classic',
       romHash: _romHash ?? null,
       gameId: _gameId ?? null,
+      trainingAuthorization:
+        window.KN_CONFIG?.trainingNoticeVersion > 0 &&
+        _gameStart.eligibleForInputTraining(!isSpectator && mySlot !== null, mode, _gameId ?? '')
+          ? _trainingConsent.authorization
+          : undefined,
       uploadToken: _uploadToken,
       roomIceServers: () => _roomIce.ready(roomCode, roomIceRetry),
       onSpectatorRelayUnavailable: () => {

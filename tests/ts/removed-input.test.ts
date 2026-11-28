@@ -128,7 +128,7 @@ const DELAY = 2;
 const SLOT = 3;
 
 const page = (canStoreCut = true): Page => {
-  const c = vm.createContext({ KNCore, DELAY, SLOT, performance, canStoreCut });
+  const c = vm.createContext({ KNCore, DELAY, SLOT, performance, canStoreCut, _trainingCapture: null });
   vm.runInContext(
     `
     const window={KNCore,KNDesync:{forgetFrom(){}}};

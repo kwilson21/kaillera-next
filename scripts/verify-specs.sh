@@ -746,6 +746,7 @@ training_pipeline() {
   expect_violation "$TRAINING_CAPTURE" training_receipt_owner_live_sockets oneOwnerPerReceipt 3
   verify specs/training_consent_prompt.qnt training_consent_prompt allHold init 6
   verify specs/training_capture_quality.qnt training_capture_quality allHold init 6
+  verify specs/training_capture_quality.qnt training_capture_checkpoint verifiedPrefix init 7
   verify specs/training_storage.qnt training_storage_fixed allHold init 8
   expect_violation specs/training_storage.qnt training_storage_without_fence allHold 7
   verify specs/training_schedule.qnt training_schedule allHold init 6
