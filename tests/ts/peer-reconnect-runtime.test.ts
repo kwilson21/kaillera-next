@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { isOlderAttempt, readAttemptId } from '../../web/src/attempt-id.ts';
+import { signalDisposition } from '../../web/src/peer-signaling.ts';
 import type { WirePayload } from '../../web/src/wire.ts';
 import { createPeerDriver } from '../../web/src/peer-driver.ts';
 import { addBufferedCandidate, createAndSendAnswer, drainCandidates } from '../../web/src/page/peer-connection.ts';
@@ -131,6 +132,9 @@ const answeringPage = () => {
     remoteDescSet: false,
     pendingCandidates: new Array<RTCIceCandidateInit>(),
   };
+  type PeerEntries = { lower?: typeof peer; earlier?: typeof peer };
+  const peers: PeerEntries = { lower: peer };
+  const entryActions: string[] = [];
   const drained = new Array<typeof peer.pc>();
   const signals: number[] = [];
   const dropped: string[] = [];
@@ -140,6 +144,7 @@ const answeringPage = () => {
       KNCore: {
         peerTiming: PEER_TIMING,
         attemptId: { isOlderAttempt },
+        signalDisposition,
         startGroup: {
           startDeadline(wait: (typeof deadlines)[number]) {
             deadlines.push(wait);
@@ -148,9 +153,18 @@ const answeringPage = () => {
         },
       },
     },
-    _peers: { lower: peer },
+    _peers: peers,
     _knownPlayers: {},
-    _peerKey: (key: string) => key,
+    _peerKey: (key: string) => (key === 'lower' && peers.earlier ? 'earlier' : key),
+    _lastUsersUpdated: null,
+    _evictPeer(key: keyof typeof peers) {
+      entryActions.push(`evict ${key}`);
+      delete peers[key];
+    },
+    createPeer(key: keyof typeof peers) {
+      entryActions.push(`create ${key}`);
+      peers[key] = peer;
+    },
     _readAttemptId: readAttemptId,
     _syncLog() {},
     _meshCore() {},
@@ -178,6 +192,7 @@ const answeringPage = () => {
     installPeerDataChannelHandlers() {},
     KNShared: {
       resetPeerConnection() {
+        entryActions.push('reset');
         peer.pc = makePc();
       },
       drainCandidates(held: Parameters<typeof drainCandidates>[0]) {
@@ -204,6 +219,11 @@ const answeringPage = () => {
     deadlines,
     dropped,
     signals,
+    entryActions,
+    rekeyEntry(key: 'earlier' | null) {
+      delete peers.lower;
+      if (key) peers[key] = peer;
+    },
     remotePause,
     answerPause,
     pcWaitingOnAnswer,
@@ -215,6 +235,24 @@ const answeringPage = () => {
     },
   };
 };
+
+test('a reply without an entry is dropped and a reconnect offer can make an entry', async () => {
+  const page = answeringPage();
+  page.rekeyEntry(null);
+  await page.receive({ sender: 'lower', candidate: { candidate: 'late' } });
+  assert.deepEqual(page.entryActions, []);
+  await page.offer(2);
+  assert.deepEqual(page.entryActions, ['create lower', 'reset']);
+  assert.deepEqual(page.signals, [2]);
+});
+
+test("a fresh offer replaces an entry kept under the sender's earlier socket ID", async () => {
+  const page = answeringPage();
+  page.rekeyEntry('earlier');
+  await page.receive({ sender: 'lower', offer: { type: 'offer' }, attemptId: { page: 'new', attempt: 1 } });
+  assert.deepEqual(page.entryActions, ['evict earlier', 'create lower']);
+  assert.deepEqual(page.signals, [1]);
+});
 
 test('a replacement offer before local loss gets one give-up across unanswered replacements', async () => {
   const { peer, offer, deadlines, dropped } = answeringPage();
