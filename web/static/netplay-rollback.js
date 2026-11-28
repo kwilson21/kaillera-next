@@ -11123,37 +11123,22 @@
       signalEvent = { type: sigType, ...signalAttempt };
     }
 
-    // A fresh offer from a player whose connection was kept across their
-    // Socket.IO reconnect means their page reloaded: that connection is a
-    // leftover. Drop it, then let the roster set them up as a new peer.
-    // Observing: the step the code below takes first with this signal,
-    // compared with the proved rule's answer for the same table.
-    {
-      const fresh = !!data.offer && !data.reconnect && key !== senderSid;
-      const hasEntry = !!_peers[key];
-      let engineStep;
-      if (fresh) engineStep = 'replaceKept';
-      else if (data.offer && !hasEntry) engineStep = 'create';
-      else if (!hasEntry) engineStep = 'drop';
-      else engineStep = data.offer && data.reconnect ? 'reset' : 'apply';
-      _meshCompare(
-        'signal',
-        engineStep,
-        _meshCore()?.signalDisposition(!!data.offer, !!data.reconnect, key !== senderSid, hasEntry) ?? engineStep,
-      );
-    }
-    if (data.offer && !data.reconnect && key !== senderSid) {
+    const { signalDisposition } = window.KNCore;
+    const reconnect = !!data.reconnect;
+    let disposition = signalDisposition(sigType === 'offer', reconnect, signalUnderEarlierId, !!_peers[key]);
+    if (disposition === 'replaceKept') {
       _syncLog(`onWebRTCSignal: fresh offer from ${senderSid} — dropping kept connection ${key}`);
       _evictPeer(key, 'replaced-by-new-page');
       if (_lastUsersUpdated) onUsersUpdated(_lastUsersUpdated);
       key = _peerKey(senderSid);
+      disposition = signalDisposition(true, reconnect, false, !!_peers[key]);
     }
 
-    // Create peer on demand if offer arrives before users-updated
-    if (data.offer && !_peers[key]) {
+    if (disposition === 'create') {
       const known = _knownPlayers[key];
       _syncLog(`onWebRTCSignal: on-demand createPeer for ${key}, slot=${known?.slot ?? 'null'}`);
       createPeer(key, known ? known.slot : null, false);
+      disposition = signalDisposition(true, reconnect, false, !!_peers[key]);
     }
 
     let peer = _peers[key];
@@ -11177,7 +11162,7 @@
     try {
       if (data.offer) {
         // Reconnect: if peer exists and reconnect flag set, replace old PC
-        if (data.reconnect && _peers[key]) {
+        if (disposition === 'reset') {
           const existingPeer = _peers[key];
           const startupReconnect = !!data.startupReconnect || _phase < PHASE_GAME_STARTED;
           _syncLog(`received ${startupReconnect ? 'startup ' : ''}reconnect offer from ${senderSid}`);

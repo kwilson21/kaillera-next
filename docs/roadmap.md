@@ -397,12 +397,10 @@ Slice 1, the peer mesh and signaling:
   reconnecting with nothing armed: the match is frozen) and
   `staleSignalsAreNotApplied` (an answer to an earlier attempt is applied to
   the connection that replaced it). None is fixed yet.
-- Done (observing): the engine runs the proved functions of
-  `web/src/peer-signaling.ts` beside its own decisions (who offers, what a
-  signal does to the connection table, what a lost connection leads to, when
-  to stop retrying, which entries a new player replaces) and reports a
-  difference as a `mesh-disagree` client event. Next: the engine calls them
-  and its own rules are deleted.
+- The rollback signaling handler uses `signalDisposition` from
+  `web/src/peer-signaling.ts` for connection-table changes. The other mesh
+  rules still report differences against the engine's decisions through
+  `mesh-disagree`.
 - Built: the per-peer machine, `web/src/peer-connection.ts` (diagram in
   `docs/peer-connection-machine.md`). One machine per other player, built
   to the model's `fixed` variant: the lower slot is the pair's one

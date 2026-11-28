@@ -185,14 +185,34 @@ test('a new player replaces whatever else holds their slot, and nothing more', (
   assert.deepEqual(staleHoldersOf(holders, 'new', 3), []);
 });
 
-test('the engine runs each proved function beside its own decision and reports a difference', () => {
+test('the typed signaling rule matches the former engine decisions for every input', () => {
+  const formerDisposition = (offer: boolean, reconnect: boolean, underEarlierId: boolean, hasEntry: boolean) => {
+    if (offer && !reconnect && underEarlierId) return 'replaceKept';
+    if (offer && !hasEntry) return 'create';
+    if (!hasEntry) return 'drop';
+    return offer && reconnect ? 'reset' : 'apply';
+  };
+  for (const offer of BOOLS) {
+    for (const reconnect of BOOLS) {
+      for (const underEarlierId of BOOLS) {
+        for (const hasEntry of BOOLS) {
+          assert.equal(
+            signalDisposition(offer, reconnect, underEarlierId, hasEntry),
+            formerDisposition(offer, reconnect, underEarlierId, hasEntry),
+          );
+        }
+      }
+    }
+  }
+});
+
+test('the engine runs the remaining proved functions beside its own decision and reports a difference', () => {
   const engine = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
   const observed = {
     'stale-holders': 'staleHoldersOf',
     'should-initiate': 'shouldInitiate',
     disconnect: 'disconnectDisposition',
     'startup-attempt-left': 'hasAttemptLeft',
-    signal: 'signalDisposition',
   };
   for (const [what, name] of Object.entries(observed)) {
     assert.ok(engine.includes(`'${what}',`), `${what} is not compared`);
