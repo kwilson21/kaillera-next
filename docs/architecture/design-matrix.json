@@ -574,6 +574,24 @@
         "specs/checkpoint_recovery.qnt"
       ]
     },
+    "owner-input-sent": {
+      "path": "web/static/netplay-rollback.js",
+      "anchor": "const _confirmAuthoredOwnerInput =",
+      "line": 21412,
+      "coverage": [
+        "tests/ts/rollback-input-transport.test.ts",
+        "specs/owner_input_receipt.qnt"
+      ]
+    },
+    "owner-proof-eligibility": {
+      "path": "web/static/netplay-rollback.js",
+      "anchor": "getAuthoredInput: (id) =>",
+      "line": 21454,
+      "coverage": [
+        "tests/ts/rollback-input-transport.test.ts",
+        "specs/owner_input_receipt.qnt"
+      ]
+    },
     "host-reconnect-native-receipts": {
       "path": "web/static/netplay-rollback.js",
       "anchor": "const _admitReconnectNativeCapture =",
@@ -1150,6 +1168,17 @@
   },
   "changes": {
     "add": [
+      {
+        "fr": "FR-recovery",
+        "dp": "DP-delivery",
+        "kind": "necessary",
+        "mechanism": "A successful channel send confirms the current authored input. The recovery proof relay can offer that input only while the confirmation still belongs to the current sample.",
+        "evidence": [
+          "channel-send",
+          "owner-input-sent",
+          "owner-proof-eligibility"
+        ]
+      },
       {
         "fr": "FR-peers",
         "dp": "DP-peers",
