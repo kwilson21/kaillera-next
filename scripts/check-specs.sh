@@ -1185,6 +1185,19 @@ $QUINT run "$REMOVED" --main=removed_input_delay_one_fixed --invariant=allHold \
   --max-samples=20000 --max-steps=25 --backend="$BACKEND"
 
 # ── The server's store for a player's session log ──────────────────────────
+TRAINING_CAPTURE=specs/training_capture_consent.qnt
+$QUINT typecheck "$TRAINING_CAPTURE"
+for variant in training_capture_consent_check_at_begin training_capture_consent_fixed; do
+  $QUINT test "$TRAINING_CAPTURE" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$TRAINING_CAPTURE" --main=training_capture_consent_fixed --invariant=everyPublicationIsAuthorized \
+  --max-samples=5000 --max-steps=15 --backend="$BACKEND"
+
+TRAINING_SCHEDULE=specs/training_schedule.qnt
+$QUINT typecheck "$TRAINING_SCHEDULE"
+$QUINT test "$TRAINING_SCHEDULE" --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+
 STORE=specs/session_log_store.qnt
 $QUINT typecheck "$STORE"
 for variant in session_log_store_before session_log_store_per_flush session_log_store_unrecorded \

@@ -182,3 +182,13 @@ class ServerState(Base):
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     value: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[str] = mapped_column(Text)
+
+
+class TrainingConsent(Base):
+    __tablename__ = "training_consent"
+
+    receipt_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    contributor_id: Mapped[str] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer)
+    notice_version: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[str] = mapped_column(Text)

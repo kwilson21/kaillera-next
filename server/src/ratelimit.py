@@ -59,6 +59,7 @@ _LIMITS: dict[str, tuple[int, float]] = {
     "rom-signal": (60, 1),
     "cache-state": (5, 60),
     "session-log": (16, 30),  # 4 players × 1 flush per 30s + late-join bursts
+    "input-training-consent": (30, 60),
     "client-event": (60, 60),
     "wake-event": (6, 3600),
     "debug-sync": (5, 1),

@@ -52,7 +52,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import ColumnElement, Select, or_, select
 from starlette.middleware.gzip import GZipMiddleware
 
-from src import db, landing_build, retention, state, state_cache, stats
+from src import db, landing_build, retention, state, state_cache, stats, training_consent
 from src.api import og_card, turn
 from src.api.og import (
     _ROM_SHARING_RAW,
@@ -95,6 +95,22 @@ _PUBLIC_GAME_ID_RE = re.compile(r"^[A-Za-z0-9\-]{1,32}$")
 _CLIENT_EVENT_MAX_SIZE = 4 * 1024  # 4KB max per event
 _FEEDBACK_MAX_SIZE = 64 * 1024  # 64KB max for feedback submissions
 _WAKE_EVENT_MAX_ELAPSED_MS = 60 * 60 * 1000  # one hour
+
+
+class TrainingConsentChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    noticeVersion: int = Field(ge=1)
+    expectedRevision: int = Field(ge=0, lt=2**53 - 1)
+
+
+def _training_receipt(request: Request) -> str:
+    if not check_ip(_client_ip(request), "input-training-consent"):
+        raise HTTPException(429, "Rate limited")
+    scheme, _sep, receipt = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not receipt:
+        raise HTTPException(401, "Training consent receipt required")
+    return receipt
 
 
 async def _read_limited_body(request: Request, max_size: int, too_large_detail: str = "Event too large") -> bytes:
@@ -907,6 +923,45 @@ def create_app(lifespan=None) -> FastAPI:
             return {"id": _get_landing_build_id()}
         except (OSError, ValueError):
             raise HTTPException(status_code=503, detail="landing build id unavailable") from None
+
+    @app.get("/api/input-training/consent")
+    async def read_training_consent(receipt: str = Depends(_training_receipt)) -> dict:
+        try:
+            consent = await training_consent.get_consent(receipt)
+        except ValueError:
+            raise HTTPException(401, "Invalid training consent receipt") from None
+        return {
+            "enabled": training_consent.enabled(),
+            "noticeVersion": training_consent.NOTICE_VERSION,
+            "acceptedNoticeVersion": consent.notice_version if consent else None,
+            "revision": consent.revision if consent else 0,
+        }
+
+    @app.post("/api/input-training/consent")
+    async def grant_training_consent(request: Request, receipt: str = Depends(_training_receipt)) -> Response:
+        if not training_consent.enabled():
+            raise HTTPException(404, "Input training is unavailable")
+        try:
+            choice = TrainingConsentChoice.model_validate_json(await _read_limited_body(request, 512))
+        except ValidationError:
+            raise HTTPException(400, "Invalid training consent choice") from None
+        if choice.noticeVersion != training_consent.NOTICE_VERSION:
+            raise HTTPException(409, "Training consent notice has changed")
+        try:
+            granted = await training_consent.grant_consent(receipt, choice.expectedRevision, choice.noticeVersion)
+        except ValueError:
+            raise HTTPException(401, "Invalid training consent receipt") from None
+        if not granted:
+            raise HTTPException(409, "Training consent has changed")
+        return Response(status_code=204)
+
+    @app.post("/api/input-training/withdraw")
+    async def withdraw_training_consent(receipt: str = Depends(_training_receipt)) -> Response:
+        try:
+            await training_consent.withdraw_consent(receipt)
+        except ValueError:
+            raise HTTPException(401, "Invalid training consent receipt") from None
+        return Response(status_code=204)
 
     @app.get("/ice-servers")
     async def ice_servers(request: Request, response: Response) -> list:
