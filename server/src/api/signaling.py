@@ -72,7 +72,7 @@ from itertools import chain
 
 import socketio
 
-from src import db, known_roms, state, stats, training_capture, training_consent
+from src import db, known_roms, state, stats, training_capture, training_consent, training_trace
 from src.api import desync_vision, og_card
 from src.api.og import feature_enabled_for_host
 from src.api.payloads import (
@@ -1879,23 +1879,6 @@ async def training_segment(sid: str, payload: TrainingSegmentPayload) -> dict | 
         )
 
 
-def _valid_timing(payload: TrainingTimingChunkPayload, segment: training_capture.Segment) -> bool:
-    if payload.events[0].frame != payload.firstTag or payload.events[-1].frame != payload.lastTag:
-        return False
-    remote_slots = {seat.slot for seat, _ in segment.timing if seat != segment.scope.owner}
-    frame = payload.firstTag
-    for event in payload.events:
-        if not frame <= event.frame <= payload.lastTag:
-            return False
-        frame = event.frame
-        if event.kind == "feed":
-            if event.slot not in remote_slots or event.tag < 0:
-                return False
-        elif event.slot is not None or event.tag > event.frame:
-            return False
-    return True
-
-
 async def _training_upload(sid: str, payload: TrainingOwnerChunkPayload | TrainingTimingChunkPayload) -> str:
     store = training_capture.store
     if store is None or not training_consent.enabled() or not check(sid, "training-chunk"):
@@ -1913,15 +1896,16 @@ async def _training_upload(sid: str, payload: TrainingOwnerChunkPayload | Traini
     if not segment.first_tag <= payload.firstTag <= payload.lastTag:
         return "skipped"
     if timing:
-        if not _valid_timing(payload, segment):
+        seats = [(seat.slot, grant) for seat, grant in segment.timing]
+        remote_slots = {slot for slot, _ in seats if slot != segment.scope.owner.slot}
+        if training_trace.trace_delay(payload.events, remote_slots, payload.firstTag, payload.lastTag) is None:
             return "skipped"
-        data = {"events": [event.model_dump() for event in payload.events]}
-        subjects = tuple(grant for _, grant in segment.timing)
+        body = training_trace.encode_trace(segment.build, seats, events=payload.events)
     else:
         if len(payload.frames) != payload.lastTag - payload.firstTag + 1:
             return "skipped"
-        data = {"frames": [frame.model_dump() for frame in payload.frames]}
-        subjects = (segment.grant,)
+        seats = [(segment.scope.owner.slot, segment.grant)]
+        body = training_trace.encode_trace(segment.build, seats, frames=payload.frames)
     capture = CaptureChunk(
         segment.scope.dataset_match,
         segment.id,
@@ -1933,9 +1917,8 @@ async def _training_upload(sid: str, payload: TrainingOwnerChunkPayload | Traini
         segment.scope.game,
         segment.scope.revision,
         segment.captured_at,
-        subjects,
+        tuple(grant for _, grant in seats),
     )
-    body = json.dumps({"version": 1, "build": segment.build, **data}, separators=(",", ":")).encode()
     try:
         staged = await store.stage(capture, body)
         if not isinstance(staged, StagedChunk):

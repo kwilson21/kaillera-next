@@ -1222,8 +1222,12 @@ $QUINT run "$TRAINING_STORAGE" --main=training_storage_fixed --invariant=allHold
 
 TRAINING_SCHEDULE=specs/training_schedule.qnt
 $QUINT typecheck "$TRAINING_SCHEDULE"
-$QUINT test "$TRAINING_SCHEDULE" --backend="$BACKEND"
-$QUINT run "$TRAINING_SCHEDULE" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+$QUINT test "$TRAINING_SCHEDULE" --main=training_schedule --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --main=training_schedule --invariant=allHold \
+  --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+$QUINT test "$TRAINING_SCHEDULE" --main=training_dataset_join --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --main=training_dataset_join --invariant=everyLabelHasTheRightOwner \
+  --max-samples=10000 --max-steps=8 --backend="$BACKEND"
 
 # ── The server's store for a player's session log ──────────────────────────
 STORE=specs/session_log_store.qnt

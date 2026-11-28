@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import time
+import zlib
 from calendar import monthrange
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -228,10 +230,22 @@ class TrainingStore:
             )
         )
 
-    async def eligible(self, *, after: str = "", limit: int = 100) -> list[dict]:
+    async def candidate_matches(self, *, after: str = "", limit: int = 100) -> list[str]:
+        """Matches with eligible timing; pair coverage is checked against the objects."""
+        chunk = TrainingChunk
+        rows = await db.fetch(
+            select(chunk.match_id)
+            .where(chunk.kind == "timing", chunk.state == "ready", chunk.match_id > after, _allowed())
+            .distinct()
+            .order_by(chunk.match_id)
+            .limit(limit)
+        )
+        return [row["match_id"] for row in rows]
+
+    async def eligible(self, *, after: str = "", match_id: str | None = None, limit: int = 100) -> list[dict]:
         """Index records for the trainer, ordered for bounded scans."""
         chunk = TrainingChunk
-        return await db.fetch(
+        query = (
             select(
                 chunk.chunk_id,
                 chunk.object_key,
@@ -253,6 +267,39 @@ class TrainingStore:
             .order_by(chunk.chunk_id)
             .limit(limit)
         )
+        if match_id is not None:
+            query = query.where(chunk.match_id == match_id)
+        return await db.fetch(query)
+
+    async def still_eligible(self, chunk_ids: set[str]) -> bool:
+        chunk = TrainingChunk
+        ordered = sorted(chunk_ids)
+        # D1 permits 100 bindings per statement, including the consent and state filters.
+        for offset in range(0, len(ordered), 90):
+            selected = ordered[offset : offset + 90]
+            count = await db.count(
+                select(chunk.chunk_id).where(chunk.chunk_id.in_(selected), chunk.state == "ready", _allowed())
+            )
+            if count != len(selected):
+                return False
+        return True
+
+    async def read_payload(self, key: str, size: int, digest: str) -> bytes | None:
+        if not 0 < size <= MAX_CHUNK_BYTES + 1024:
+            return None
+        encoded = await self._blobs.get(key)
+        if encoded is None or len(encoded) != size or hashlib.sha256(encoded).hexdigest() != digest:
+            return None
+
+        def decompress() -> bytes | None:
+            try:
+                with gzip.GzipFile(fileobj=io.BytesIO(encoded)) as stream:
+                    payload = stream.read(MAX_CHUNK_BYTES + 1)
+                    return payload if 0 < len(payload) <= MAX_CHUNK_BYTES else None
+            except (OSError, EOFError, zlib.error):
+                return None
+
+        return await asyncio.to_thread(decompress)
 
     async def sweep(self, *, limit: int = 100) -> int:
         """Reclaim revoked, expired, invalid, and abandoned bytes."""

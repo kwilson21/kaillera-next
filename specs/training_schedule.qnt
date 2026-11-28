@@ -100,3 +100,48 @@ module training_schedule {
     .then(finish(1, true)).then(invalidate(1)).expect(s.qualified == Set())
     .then(scheduledCheck).expect(s.running.size() == 1)
 }
+
+// A receiver's seat number only addresses a controller. It may be reassigned
+// within the match, so the authored row must also come from the same grant.
+module training_dataset_join {
+  type Grant = { contributor: int, revision: int }
+  type Owner = { matchId: int, slot: int, grant: Grant, tag: int, ownerSpan: int }
+  type Request = { matchId: int, slot: int, grant: Grant, tag: int, ownerSpan: int }
+  var chosen: Set[Owner]
+  pure val wanted: List[Request] = List(
+    { matchId: 1, slot: 0, grant: { contributor: 2, revision: 3 }, tag: 8, ownerSpan: 4 },
+    { matchId: 1, slot: 0, grant: { contributor: 2, revision: 3 }, tag: 9, ownerSpan: 4 }
+  )
+
+  action init = chosen' = Set()
+
+  pure def matches(owner: Owner, request: Request): bool = all {
+    owner.matchId == request.matchId,
+    owner.slot == request.slot,
+    owner.grant == request.grant,
+    owner.tag == request.tag,
+    owner.ownerSpan == request.ownerSpan,
+  }
+
+  action add(row: Owner): bool = all {
+    wanted.indices().exists(i => matches(row, wanted.nth(i))),
+    chosen' = chosen.union(Set(row)),
+  }
+
+  action step = {
+    nondet player = Set(2, 5).oneOf()
+    nondet revision = Set(3, 6).oneOf()
+    nondet ownerSpan = Set(4, 7).oneOf()
+    nondet tag = Set(8, 9, 10).oneOf()
+    any {
+      add({ matchId: 1, slot: 0, grant: { contributor: player, revision: revision }, ownerSpan: ownerSpan, tag: tag }),
+      chosen' = chosen,
+    }
+  }
+
+  val everyLabelHasTheRightOwner = chosen.forall(owner => wanted.indices().exists(i => matches(owner, wanted.nth(i))))
+
+  run noSeatReuseRevisionOrSegmentMixTest = init
+    .then(add({ matchId: 1, slot: 0, grant: { contributor: 2, revision: 3 }, ownerSpan: 4, tag: 8 }))
+    .expect(chosen.size() == 1 and everyLabelHasTheRightOwner)
+}

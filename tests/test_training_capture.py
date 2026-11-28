@@ -43,7 +43,11 @@ def live_room(monkeypatch, tmp_path):
     monkeypatch.setattr(
         signaling,
         "_sid_to_room",
-        {"host": (CODE, "h", False), "guest": (CODE, "g", False), "spectator": (CODE, "watch", True)},
+        {
+            "host": (CODE, "h", False),
+            "guest": (CODE, "g", False),
+            "spectator": (CODE, "watch", True),
+        },
     )
     monkeypatch.setattr(signaling, "_room_lock", asyncio.Lock())
     monkeypatch.setattr(signaling, "check", lambda _sid, _event: True)
@@ -118,7 +122,19 @@ def test_owner_and_timing_are_written_from_distinct_live_grants(tmp_path, live_r
 
             saved = {row["kind"]: row for row in await store.eligible()}
             owner = json.loads(gzip.decompress(await blobs.get(saved["owner"]["object_key"])))
-            assert owner == {"version": 1, "build": "test-9dc2bf3", "frames": [INPUT, INPUT]}
+            timing = json.loads(gzip.decompress(await blobs.get(saved["timing"]["object_key"])))
+            host_grant = await training_consent.get_consent(HOST)
+            guest_grant = await training_consent.get_consent(GUEST)
+            assert owner == {
+                "version": 2,
+                "build": "test-9dc2bf3",
+                "seats": [[0, host_grant.contributor_id, 1]],
+                "frames": [INPUT, INPUT],
+            }
+            assert timing["seats"] == [
+                [0, host_grant.contributor_id, 1],
+                [1, guest_grant.contributor_id, 1],
+            ]
             assert saved["owner"]["match_id"] == saved["timing"]["match_id"] != MATCH
             assert HOST not in state._serialize_room(room)
             assert paired["segment"] not in state._serialize_room(room)
