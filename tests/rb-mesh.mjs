@@ -744,7 +744,12 @@ if (LATE_JOIN) {
 }
 console.log(`in battle; playing ${BATTLE_SECONDS} s`);
 
-const syncLogOf = (page) => page.evaluate(() => window.NetplayRollback?.exportSyncLog?.() || '');
+const syncLogOf = (page, flush = false) =>
+  page.evaluate((flush) => {
+    // The session flush drains native replay traces before comparing applied inputs.
+    if (flush) void window.NetplayRollback.flushSyncLog();
+    return window.NetplayRollback?.exportSyncLog?.() || '';
+  }, flush);
 const seqOf = (line) => Number(line.split('\t')[0]);
 const lastSeq = async (page) => {
   const last = (await syncLogOf(page)).trimEnd().split('\n').at(-1) ?? '';
@@ -1593,7 +1598,7 @@ const P = await Promise.all(
         return { kind: (w >>> 8) & 0xff, fkind: w & 0xff };
       }),
     }))),
-    sync: await syncLogOf(p),
+    sync: await syncLogOf(p, RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect'),
   })),
 );
 P.forEach((x, i) => {
