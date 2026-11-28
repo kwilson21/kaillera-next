@@ -345,6 +345,50 @@ test('a retry cannot prove a suppressed input, a previous epoch or a replacement
   }
 });
 
+test('an owner receipt requires the original eligible sample to reach a carrier', () => {
+  const paths = {
+    cached: (f: ReturnType<typeof sender>) => f.tick(),
+    history: (f: ReturnType<typeof sender>) => {
+      f.nextFrame();
+      f.tick();
+    },
+    settlement: (f: ReturnType<typeof sender>) => f.settle(),
+  };
+  const outcomes = ['neither', 'fast', 'ordered', 'both'] as const;
+  const deliver = (f: ReturnType<typeof sender>, outcome: (typeof outcomes)[number]) => {
+    f.peer.rbDc.fail = outcome !== 'fast' && outcome !== 'both';
+    f.peer.dc.fail = outcome !== 'ordered' && outcome !== 'both';
+  };
+  const packetCarriesSample = ({ data }: ReturnType<typeof sender>['writes'][number]) => {
+    const packet = decodeInput(data);
+    const records = 'redundant' in packet ? [packet, ...packet.redundant] : [packet];
+    return records.some((input) => input.frame === frame && input.buttons === pad.buttons);
+  };
+
+  for (const identity of ['current', 'suppressed', 'old epoch', 'replaced sample'] as const) {
+    for (const initialDelivery of outcomes) {
+      for (const [path, retry] of Object.entries(paths)) {
+        for (const retryDelivery of outcomes) {
+          const f = sender();
+          const scenario = `${identity}, ${initialDelivery} then ${path} on ${retryDelivery}`;
+          f.suppress(identity === 'suppressed');
+          deliver(f, initialDelivery);
+          f.tick();
+          assert.equal(f.authored(), Number(identity !== 'suppressed' && f.writes.some(packetCarriesSample)), scenario);
+
+          f.suppress(false);
+          if (identity === 'old epoch') f.replaceEpoch();
+          if (identity === 'replaced sample') f.replaceInput();
+          deliver(f, retryDelivery);
+          f.advance(250);
+          retry(f);
+          assert.equal(f.authored(), Number(identity === 'current' && f.writes.some(packetCarriesSample)), scenario);
+        }
+      }
+    }
+  }
+});
+
 test('a throwing reliable send still races the current input, and the next tick retries the missing reliable send', () => {
   const f = sender();
   f.peer.dc.fail = true;
