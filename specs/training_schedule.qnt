@@ -145,3 +145,87 @@ module training_dataset_join {
     .then(add({ matchId: 1, slot: 0, grant: { contributor: 2, revision: 3 }, ownerSpan: 4, tag: 8 }))
     .expect(chosen.size() == 1 and everyLabelHasTheRightOwner)
 }
+
+// A lease protects one milestone attempt while its exact source set is
+// registered. Publication checks that set again in the same write.
+module training_schedule_lease {
+  type Job = { attempt: int, deadline: int, sources: Set[int], phase: str }
+  var now: int
+  var serial: int
+  var eligible: Set[int]
+  var jobs: int -> Job
+
+  pure val empty = { attempt: 0, deadline: 0, sources: Set(), phase: "waiting" }
+  pure val required = Set(1, 2)
+  pure val milestones = Set(1, 2)
+
+  action init = all {
+    now' = 0, serial' = 0, eligible' = required,
+    jobs' = milestones.mapBy(_ => empty),
+  }
+
+  def live(job: Job): bool = job.phase == "running" and job.deadline > now
+
+  action claim(milestone: int): bool = all {
+    not(milestones.exists(m => live(jobs.get(m)))),
+    jobs.get(milestone).phase != "evaluated",
+    eligible == required,
+    jobs' = jobs.set(milestone, { attempt: serial + 1, deadline: now + 2, sources: Set(), phase: "running" }),
+    serial' = serial + 1, now' = now, eligible' = eligible,
+  }
+
+  action addSource(milestone: int, attempt: int, sourceId: int): bool = {
+    val job = jobs.get(milestone)
+    all {
+      live(job) and job.attempt == attempt,
+      jobs' = jobs.set(milestone, job.with("sources", job.sources.union(Set(sourceId)))),
+      now' = now, serial' = serial, eligible' = eligible,
+    }
+  }
+
+  action finish(milestone: int, attempt: int): bool = {
+    val job = jobs.get(milestone)
+    all {
+      live(job) and job.attempt == attempt,
+      job.sources == required and job.sources.subseteq(eligible),
+      jobs' = jobs.set(milestone, job.with("phase", "evaluated")),
+      now' = now, serial' = serial, eligible' = eligible,
+    }
+  }
+
+  action advance = all {
+    now' = now + 1, jobs' = jobs, serial' = serial, eligible' = eligible,
+  }
+
+  action withdraw(id: int): bool = all {
+    eligible' = eligible.exclude(Set(id)),
+    jobs' = milestones.mapBy(m => {
+      val job = jobs.get(m)
+      if (job.phase == "evaluated" and job.sources.contains(id)) job.with("phase", "invalid") else job
+    }),
+    now' = now, serial' = serial,
+  }
+
+  action step = {
+    nondet milestone = milestones.oneOf()
+    nondet sourceId = required.oneOf()
+    nondet attempt = 0.to(serial).oneOf()
+    any { claim(milestone), addSource(milestone, attempt, sourceId), finish(milestone, attempt), advance, withdraw(sourceId) }
+  }
+
+  val safePublication = all {
+    milestones.filter(m => live(jobs.get(m))).size() <= 1,
+    milestones.forall(m => {
+      val job = jobs.get(m)
+      job.phase == "evaluated" implies (job.sources == required and job.sources.subseteq(eligible))
+    }),
+  }
+
+  run expiredLeaseCanBeReclaimedTest = init.then(claim(1)).then(addSource(1, 1, 1))
+    .then(advance).then(advance).then(claim(1))
+    .expect(jobs.get(1).attempt == 2 and jobs.get(1).sources == Set())
+
+  run postEvaluationWithdrawalHidesCandidateTest = init.then(claim(1))
+    .then(addSource(1, 1, 1)).then(addSource(1, 1, 2)).then(finish(1, 1))
+    .then(withdraw(2)).expect(jobs.get(1).phase == "invalid" and safePublication)
+}

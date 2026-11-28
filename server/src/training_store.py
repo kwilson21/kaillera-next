@@ -107,7 +107,7 @@ def _within_segment(match_id: ColumnElement, segment: ColumnElement, last_tag: C
     )
 
 
-def _allowed() -> ColumnElement[bool]:
+def chunk_is_eligible() -> ColumnElement[bool]:
     chunk = TrainingChunk
     return and_(
         chunk.expires_at > func.unixepoch(),
@@ -120,7 +120,7 @@ def _reclaimable() -> ColumnElement[bool]:
     chunk = TrainingChunk
     return or_(
         chunk.state == "removing",
-        ~_allowed(),
+        ~chunk_is_eligible(),
         and_(chunk.state == "reserved", chunk.reserved_at <= func.unixepoch() - RESERVATION_SECONDS),
     )
 
@@ -194,7 +194,7 @@ class TrainingStore:
                     TrainingChunk.last_tag == capture.last_tag,
                     TrainingChunk.game_id == capture.game_id,
                     TrainingChunk.rom_revision == capture.rom_revision,
-                    _allowed(),
+                    chunk_is_eligible(),
                 )
             )
             if found and found[0]["state"] == "ready":
@@ -214,7 +214,7 @@ class TrainingStore:
                 TrainingChunk.chunk_id == staged.chunk_id,
                 TrainingChunk.object_key == staged.object_key,
                 TrainingChunk.state.in_(("reserved", "ready")),
-                _allowed(),
+                chunk_is_eligible(),
             )
             .values(state="ready")
         )
@@ -235,7 +235,7 @@ class TrainingStore:
         chunk = TrainingChunk
         rows = await db.fetch(
             select(chunk.match_id)
-            .where(chunk.kind == "timing", chunk.state == "ready", chunk.match_id > after, _allowed())
+            .where(chunk.kind == "timing", chunk.state == "ready", chunk.match_id > after, chunk_is_eligible())
             .distinct()
             .order_by(chunk.match_id)
             .limit(limit)
@@ -263,7 +263,7 @@ class TrainingStore:
                 chunk.size_bytes,
                 chunk.expires_at,
             )
-            .where(chunk.state == "ready", chunk.chunk_id > after, _allowed())
+            .where(chunk.state == "ready", chunk.chunk_id > after, chunk_is_eligible())
             .order_by(chunk.chunk_id)
             .limit(limit)
         )
@@ -278,7 +278,7 @@ class TrainingStore:
         for offset in range(0, len(ordered), 90):
             selected = ordered[offset : offset + 90]
             count = await db.count(
-                select(chunk.chunk_id).where(chunk.chunk_id.in_(selected), chunk.state == "ready", _allowed())
+                select(chunk.chunk_id).where(chunk.chunk_id.in_(selected), chunk.state == "ready", chunk_is_eligible())
             )
             if count != len(selected):
                 return False

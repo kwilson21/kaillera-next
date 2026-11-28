@@ -751,6 +751,7 @@ training_pipeline() {
   expect_violation specs/training_storage.qnt training_storage_without_fence allHold 7
   verify specs/training_schedule.qnt training_schedule allHold init 6
   verify specs/training_schedule.qnt training_dataset_join everyLabelHasTheRightOwner init 6
+  verify specs/training_schedule.qnt training_schedule_lease safePublication init 8
 }
 
 session_log_store() {

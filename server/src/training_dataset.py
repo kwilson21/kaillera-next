@@ -81,6 +81,7 @@ class Match:
     game: str
     revision: str
     windows: tuple[Window, ...]
+    snapshot_ids: frozenset[str] = frozenset()
 
     @property
     def contributors(self) -> frozenset[str]:
@@ -224,12 +225,15 @@ class TrainingDataset:
     def __init__(self, store: TrainingStore) -> None:
         self.store = store
 
-    async def _traces(self, match_id: str) -> AsyncIterator[tuple[dict, OwnerTrace | TimingTrace]]:
+    async def _traces(
+        self, match_id: str, snapshot: frozenset[str] | None
+    ) -> AsyncIterator[tuple[dict, OwnerTrace | TimingTrace]]:
         after = ""
         while rows := await self.store.eligible(after=after, match_id=match_id, limit=PAGE_SIZE):
             after = rows[-1]["chunk_id"]
-            for offset in range(0, len(rows), 8):
-                page = rows[offset : offset + 8]
+            selected = rows if snapshot is None else [row for row in rows if row["chunk_id"] in snapshot]
+            for offset in range(0, len(selected), 8):
+                page = selected[offset : offset + 8]
                 payloads = await asyncio.gather(
                     *(self.store.read_payload(row["object_key"], row["size_bytes"], row["sha256"]) for row in page)
                 )
@@ -244,13 +248,14 @@ class TrainingDataset:
                     except (ValidationError, ValueError):
                         continue
 
-    async def match(self, match_id: str) -> Match | None:
+    async def match(self, match_id: str, *, snapshot: frozenset[str] | None = None) -> Match | None:
         owner_segments: dict[tuple[SeatGrant, str, str], list[Chunk[OwnerTrace]]] = defaultdict(list)
         timing_segments: dict[tuple[int, str, str, tuple[SeatGrant, ...], int], list[Chunk[TimingTrace]]] = defaultdict(
             list
         )
         scope = None
-        async for row, trace in self._traces(match_id):
+        verified_ids: set[str] = set()
+        async for row, trace in self._traces(match_id, snapshot):
             identity = row["game_id"], row["rom_revision"]
             if scope is not None and scope != identity:
                 return None
@@ -268,8 +273,9 @@ class TrainingDataset:
                     continue
                 key = slot, row["segment"], trace.build, tuple(sorted(trace.seats)), delay
                 timing_segments[key].append(Chunk(row["chunk_id"], first, last, trace))
+            verified_ids.add(row["chunk_id"])
 
-        if scope is None:
+        if scope is None or (snapshot is not None and verified_ids != snapshot):
             return None
         owners: dict[SeatGrant, list[OwnerRun]] = defaultdict(list)
         for (seat, _, _), chunks in owner_segments.items():
@@ -280,8 +286,10 @@ class TrainingDataset:
             for run in _runs(chunks)
             for window in _timing_windows(receiver, run, owners)
         )
-        match = Match(match_id, *scope, windows)
-        if not windows or not await self.store.still_eligible(set(match.source_ids)):
+        # Keep the overlapping ranges examined by the join so loading a
+        # frozen snapshot cannot make a formerly ambiguous label usable.
+        match = Match(match_id, *scope, windows, frozenset(verified_ids))
+        if not windows or not await self.store.still_eligible(verified_ids):
             return None
         return match
 

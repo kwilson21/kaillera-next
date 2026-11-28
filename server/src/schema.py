@@ -230,3 +230,25 @@ class TrainingSegmentCut(Base):
     match_id: Mapped[str] = mapped_column(Text, primary_key=True)
     segment: Mapped[str] = mapped_column(Text, primary_key=True)
     trusted_through: Mapped[int] = mapped_column(Integer)
+
+
+class TrainingJob(Base):
+    __tablename__ = "training_jobs"
+
+    milestone: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attempt: Mapped[str] = mapped_column(Text)
+    manifest: Mapped[str] = mapped_column(Text)
+    match_count: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(Text)
+    lease_until: Mapped[int] = mapped_column(Integer)
+    report: Mapped[str | None] = mapped_column(Text)
+    evaluated_at: Mapped[int | None] = mapped_column(Integer)
+
+
+class TrainingJobMatch(Base):
+    __tablename__ = "training_job_matches"
+
+    attempt: Mapped[str] = mapped_column(Text, primary_key=True)
+    match_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    partition: Mapped[str] = mapped_column(Text)
+    sources: Mapped[str] = mapped_column(Text)

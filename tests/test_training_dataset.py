@@ -46,6 +46,7 @@ class Fixture:
         last,
         *,
         match=MATCH,
+        game="ssb64",
         sequence=0,
         **values,
     ):
@@ -57,7 +58,7 @@ class Fixture:
             sequence,
             first,
             last,
-            "ssb64",
+            game,
             "rom1",
             int(time.time()),
             tuple(grant for _, grant in seats),
@@ -128,6 +129,10 @@ def test_pairing_uses_exact_grants_match_and_consecutive_owner_segments(tmp_path
                 assert all(frame.inputs == (HOST_INPUT, GUEST_INPUT) for frame in window.frames)
                 assert all(feed.input == GUEST_INPUT for frame in window.frames for feed in frame.feeds)
 
+            await data.owner("a", 1, guest, 90, 170, REPLACEMENT_INPUT)
+            assert await dataset.match(MATCH, snapshot=match.snapshot_ids) == match
+            assert (await dataset.match(MATCH)).scored_frames == 41
+            await data.store.exclude_after(MATCH, "a" * 32, -1)
             await data.store.exclude_after(MATCH, "4" * 32, 174)
             trimmed = await dataset.match(MATCH)
             assert [w.first_frame for w in trimmed.windows] == [100]

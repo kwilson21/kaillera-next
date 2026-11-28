@@ -1228,6 +1228,9 @@ $QUINT run "$TRAINING_SCHEDULE" --main=training_schedule --invariant=allHold \
 $QUINT test "$TRAINING_SCHEDULE" --main=training_dataset_join --backend="$BACKEND"
 $QUINT run "$TRAINING_SCHEDULE" --main=training_dataset_join --invariant=everyLabelHasTheRightOwner \
   --max-samples=10000 --max-steps=8 --backend="$BACKEND"
+$QUINT test "$TRAINING_SCHEDULE" --main=training_schedule_lease --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --main=training_schedule_lease --invariant=safePublication \
+  --max-samples=10000 --max-steps=14 --backend="$BACKEND"
 
 # ── The server's store for a player's session log ──────────────────────────
 STORE=specs/session_log_store.qnt
