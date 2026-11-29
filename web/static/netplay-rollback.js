@@ -269,6 +269,13 @@
   const _urlParams = new URLSearchParams(window.location.search);
   const _diagnosticOptions = window.KNDiag?.options ?? {};
   const _isLocalDev = _diagnosticOptions.local;
+  const _networkQualityShadow =
+    _isLocalDev && _diagnosticOptions.tickProfile
+      ? window.KNCore?.play?.createNetworkQualityShadow?.({
+          source: () => _networkQualitySource(),
+          profile: () => window.__knTickProfile || [],
+        })
+      : null;
   const _knPerfLight = _diagnosticOptions.light;
   const _knTraceDiagnostics = _diagnosticOptions.trace;
   const _knDeepDiagnostics = _diagnosticOptions.deep;
@@ -18828,6 +18835,61 @@
     return mask;
   };
 
+  const _networkQualitySource = () => {
+    if (
+      _phase !== PHASE_RUNNING ||
+      !_useCRollback ||
+      _predictionsPaused ||
+      _isSpectator ||
+      _rbTransport !== 'dual' ||
+      !_inGameplay ||
+      _rbInitFrame < 0 ||
+      _frameNum <= _rbInitFrame + BOOT_GRACE_FRAMES ||
+      document.hidden ||
+      window.EJS_emulator?.paused ||
+      _coreFatalError ||
+      window._rbPendingInit ||
+      (_config.matchReturn && !_config.matchReturn.playing) ||
+      _lastUsersUpdated?.hostReturnDeadline ||
+      _lateJoinHoldsFrame() ||
+      _joinHold ||
+      _checkpoint?.holdsFrame ||
+      _cutRerun ||
+      _ownerRepair ||
+      _pendingResyncState ||
+      _resyncRequestInFlight ||
+      _owedResync ||
+      _lifecycleResyncPending ||
+      _syncTargetFrame >= 0 ||
+      _catchUpTo >= 0 ||
+      _activeRoster?.size !== 2
+    )
+      return null;
+    const peers = getInputPeers();
+    const peer = peers[0];
+    if (
+      peers.length !== 1 ||
+      peer.synthetic ||
+      peer.reconnecting ||
+      _peerPhantom[peer.slot] ||
+      peer.dc?.readyState !== 'open' ||
+      peer.rbDc?.readyState !== 'open'
+    )
+      return null;
+    const failedRollbacks = window.EJS_emulator?.gameManager?.Module?._kn_get_failed_rollbacks?.();
+    if (!Number.isInteger(failedRollbacks) || failedRollbacks < 0) return null;
+    return {
+      ordered: peer.dc,
+      fast: peer.rbDc,
+      epoch: _syncQueueEpoch,
+      resyncs: _resyncCount,
+      request: _resyncRequestId,
+      failedRollbacks,
+      frame: _frameNum,
+      rtt: peer.rttSamples ?? [],
+    };
+  };
+
   const tick = () => {
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
@@ -23344,6 +23406,7 @@
     KNState.frameNum = 0;
     _lateJoin = false;
     _phase = PHASE_IDLE;
+    _networkQualityShadow?.clear();
     _runSubstate = RUN_NORMAL;
     window._knPreventRetroArchVisibilityPause = false;
     if (window._knSyncLog === _syncLog) window._knSyncLog = null;
@@ -23972,5 +24035,15 @@
   if (_isLocalDev) {
     window.knSelfTest = () => window.NetplayRollback?.selfTest?.() ?? 'not available';
     window.knRollbackStats = () => window.NetplayRollback?.getRollbackStats?.() ?? 'not available';
+  }
+  if (_networkQualityShadow) {
+    window.knNetworkQualityShadow = (enabled) => {
+      if (typeof enabled === 'boolean') _networkQualityShadow.setEnabled(enabled);
+      return _networkQualityShadow.read();
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) _networkQualityShadow.clear();
+    });
+    window.addEventListener('pagehide', () => _networkQualityShadow.setEnabled(false));
   }
 })();

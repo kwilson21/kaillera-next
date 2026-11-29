@@ -61,6 +61,7 @@ TRIAL_SOURCES = (
     "tests/rb-two-player.mjs",
     "tests/chromium-renderer.mjs",
     "tests/rb-page-network.mjs",
+    "web/src/play/network-arrivals.ts",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",
