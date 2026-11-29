@@ -6,6 +6,7 @@ import {
   delayQualityLabel,
   delaySummary,
   effectiveDelayHint,
+  fixedDelayPreference,
   hostOptionsSummary,
   pickerHint,
   sanitizeFrameDelay,
@@ -193,6 +194,13 @@ test('alone in a room there is no delay; with company Auto uses what it measured
   assert.equal(delayPreference({ ...picker, auto: false, selectValue: '15' }), 9);
   assert.deepEqual(pickerHint(picker), { text: '(Good)', selectValue: '4' });
   assert.equal(delaySummary(picker, '(Good)'), 'Auto · effective (Good)');
+});
+
+test('only a fixed choice is sent as a fixed delay request', () => {
+  assert.equal(fixedDelayPreference({ auto: true, selectValue: '2' }), undefined);
+  assert.equal(fixedDelayPreference({ auto: undefined, selectValue: '2' }), undefined);
+  assert.equal(fixedDelayPreference({ auto: false, selectValue: '2' }), 2);
+  assert.equal(fixedDelayPreference({ auto: false, selectValue: '20' }), 9);
 });
 
 test('the words beside a negotiated delay', () => {

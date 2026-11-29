@@ -418,9 +418,8 @@ Appendix B verbatim.
   want to keep the scope small since there's no guarantee anyone would
   actually use this."* Minimal scope, so it can't grow:
   1. Host has one checkbox in the pre-game overlay: **"List this room on the
-     front page"**. Password-protected rooms are never listed. (Default value
-     is a Phase 3 question: default-on gives presence, default-off gives an
-     always-empty board.)
+     front page"**. New rooms without a password are listed by default.
+     Password-protected rooms are never listed.
   2. `GET /list` gains the room code for listed rooms only; unlisted rooms
      keep today's behaviour (no code).
   3. The landing page renders: game · host name · players x/max · status

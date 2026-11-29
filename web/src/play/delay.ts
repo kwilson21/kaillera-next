@@ -68,6 +68,9 @@ export const delayPreference = (picker: DelayPicker): number => {
   return DEFAULT_FRAME_DELAY;
 };
 
+export const fixedDelayPreference = (picker: Pick<DelayPicker, 'auto' | 'selectValue'>): number | undefined =>
+  picker.auto === false ? sanitizeFrameDelay(picker.selectValue) : undefined;
+
 /** The select's "0" option, as it should stand. */
 export type SoloOption = { readonly disabled: boolean; readonly fallbackValue: string };
 

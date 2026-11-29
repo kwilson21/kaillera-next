@@ -921,6 +921,9 @@ const UNANSWERED_LETGO_FREEZE_MS = 7000;
 // game starts. The engine may still re-tune it from the measured RTT
 // (`delay re-tuned` in the sync log says what it chose).
 const FORCE_DELAY = process.env.FORCE_DELAY ? Number(process.env.FORCE_DELAY) : null;
+if (FORCE_DELAY !== null && (!Number.isInteger(FORCE_DELAY) || FORCE_DELAY < 1 || FORCE_DELAY > 9)) {
+  throw new Error('FORCE_DELAY must be a whole number from 1 to 9');
+}
 const SYNC_FOLLOW_UP = process.env.SYNC_FOLLOW_UP || '';
 if (!['', 'same', 'changed', 'direct', 'socket', 'owed'].includes(SYNC_FOLLOW_UP)) {
   console.log(`SYNC_FOLLOW_UP=${SYNC_FOLLOW_UP} invalid: same, changed, direct, socket or owed`);
@@ -2244,6 +2247,17 @@ while (Date.now() - t0 < 60000) {
   );
   if (ready[0] && ready[1]) break;
   await host.waitForTimeout(500);
+}
+
+if (FORCE_DELAY !== null) {
+  const applied = await Promise.all(
+    [host, guest].map((page) =>
+      page.evaluate(() => window.EJS_emulator?.gameManager?.Module?._kn_get_delay_frames?.()),
+    ),
+  );
+  if (applied.some((delay) => delay !== FORCE_DELAY)) {
+    throw new Error(`Requested ${FORCE_DELAY} delay frames. The cores started with ${JSON.stringify(applied)}.`);
+  }
 }
 
 // Autopilot + input hook + hash recorder, per page.

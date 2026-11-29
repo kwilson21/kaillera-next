@@ -65,13 +65,13 @@ export function guestStartStep(
  * The delay a match runs at once a player joins it. Alone in a room the
  * match runs at 0; its first player moves it to a match delay at the join
  * frame (specs/engine_start.qnt, REARM_AT_JOIN): the larger of what the host
- * and the joiner measured on their new channel, as at a normal start, or the
+ * and the joiner requested, as at a normal start, or the
  * default when neither has a measurement. A match already above 0 keeps its
  * delay, as for any later joiner.
  *
  * @param hostDelay  the delay the match runs at now
- * @param own        the host's delay from its RTT samples to the joiner, 0 if none
- * @param offered    the joiner's delay from its samples to the host, 0 if none
+ * @param own        the host's fixed or measured delay, 0 if none
+ * @param offered    the joiner's fixed or measured delay, 0 if none
  * @param fallback   the default delay
  */
 //@ requires fallback > 0
@@ -88,7 +88,7 @@ export function delayAtJoin(hostDelay: number, own: number, offered: number, fal
   return fallback;
 }
 
-/** A restored input ring uses its saved delay. A fresh match uses the new connection's measurement. */
+/** A restored input ring uses its saved delay. A fresh match negotiates a delay for its players. */
 //@ requires saved >= -1 && negotiated >= 0
 //@ ensures saved >= 0 ==> \result === saved
 //@ ensures saved < 0 ==> \result === negotiated

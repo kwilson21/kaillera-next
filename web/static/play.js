@@ -5038,6 +5038,7 @@
   const getDelayPreference = () => _delay.delayPreference(delayPickerNow());
 
   window.getDelayPreference = getDelayPreference;
+  window.getFixedDelayPreference = () => _delay.fixedDelayPreference(delayPickerNow());
 
   const setAutoDelay = (value) => {
     KNState.delayAutoValue = _delay.sanitizeFrameDelay(value);

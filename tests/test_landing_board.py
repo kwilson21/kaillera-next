@@ -129,9 +129,15 @@ def test_only_the_host_can_list(sig):
 
 
 def test_password_rooms_are_never_listed(sig):
-    room, _ = sig
-    room.password = "secret"
-    assert _run_async(signaling.set_listed("host", {"listed": True})) == "Rooms with a password can't be listed"
+    _, emitted = sig
+    signaling._sid_host["private-host"] = "example"
+    payload = {"extra": {"sessionid": "PRIVATE1"}, "password": "secret"}
+    assert _run_async(signaling.open_room("private-host", payload)) is None
+    room = signaling.rooms["PRIVATE1"]
+    assert not room.listed
+    rosters = [args[1] for args, kwargs in emitted if args[0] == "users-updated" and kwargs.get("room") == "PRIVATE1"]
+    assert rosters[-1]["listed"] is False
+    assert _run_async(signaling.set_listed("private-host", {"listed": True})) == "Rooms with a password can't be listed"
     assert not room.listed
 
 

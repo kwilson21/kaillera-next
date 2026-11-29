@@ -30,13 +30,18 @@ def test_lobby_to_play_redirect(page, server_url):
     page.click("#create-btn")
     expect(page).to_have_url(re.compile(r"play\.html\?room=\w+&mode=rollback$"))
     expect(page.locator("#host-controls")).to_be_visible()
+    expect(page.locator("#opt-listed")).to_be_checked()
+    room_code = page.evaluate("KNState.room")
+    assert any(row.get("room_code") == room_code for row in page.request.get(f"{server_url}/list").json())
 
 
 def test_reopened_host_url_uses_the_rooms_current_mode(page, server_url, room):
     url = f"{server_url}/play.html?room={room}&host=1&mode=rollback"
     page.goto(url)
     expect(page.locator("#host-controls")).to_be_visible()
-    page.locator("#opt-listed").check()
+    listed = page.locator("#opt-listed")
+    expect(listed).to_be_checked()
+    listed.uncheck()
     page.locator("#mode-select").select_option("streaming", force=True)
     assert page.request.get(f"{server_url}/room/{room}").json()["mode"] == "streaming"
 
@@ -51,7 +56,8 @@ def test_reopened_host_url_uses_the_rooms_current_mode(page, server_url, room):
     page.reload()
     expect(page.locator("#host-controls")).to_be_visible()
     expect(page.locator("#mode-select")).to_have_value("streaming")
-    expect(page.locator("#opt-listed")).to_be_checked()
+    expect(listed).not_to_be_checked()
+    assert all(row.get("room_code") != room for row in page.request.get(f"{server_url}/list").json())
     assert page.evaluate("KNState.slot") == 0
     assert page.locator("#rollback-options").evaluate("e => e.style.display") == "none"
     assert page.request.get(f"{server_url}/room/{room}").json()["mode"] == "streaming"
