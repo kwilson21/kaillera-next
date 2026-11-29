@@ -158,7 +158,7 @@ The all-late-input bound admitted zero reductions in 700 development windows, so
 
 ## Classifier qualification experiment
 
-The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
+The loopback harness separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. The candidates use earlier RTT and arrival-gap quantiles, step cost and, for the pacing comparison, forward progress. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
 
 The provisional grades use engine outcomes. Excellent covers replay depth p95 of one frame or less. Good covers up to the existing four-frame budget. Fair covers the remaining visible rollback range through seven frames. Poor covers frequent input stalls, deeper or failed replay, or progress below 30 fps with at least a seven-frame forward gap and normal median step cost below one frame slot. Unstable covers a stall timeout or resync in a controlled link trial. These labels need more calibration. Few replays make the tail sensitive to one event, and a receiver cannot always attribute remote scheduling effects from arrival timing.
 
@@ -263,6 +263,8 @@ Severity seed 6840 independently reproduced both 1.5-second blackout classificat
 In a separate seed-6844 relay trial, a single 5.8-second egress blackout after the observation midpoint dropped 222 packets. The guest observed one resync, but the trial recorded 120 guest failed rollbacks, 84 gameplay and 40 game-state mismatches among 1,628 compared frames. Exclude this trial from classifier scoring. It tests the existing four-frame configuration under a severe fault, outside candidate delay selection.
 
 The pacing comparison reuses the lab's early frame and clock readings to record only the average forward rate. It omits the rate when the observation's log coverage is incomplete or rollback failure, a stall timeout or resync occurs. The statistical rule can grade a suspected Poor window Fair when fast delivery is sparse, the early window still advances at 30 fps or more, and normal step p95 fits in one 60 Hz frame. These are the frame-rate and CPU budgets used for lab grading. The later window still provides the reference grade. Earlier artifacts and the synthetic simulator omit this feature and use the deadline rule's result.
+
+Eight native-rendering trial matches on fresh seeds 6846 and 6847 matched 6,751 finalized frames at full coverage. The pacing rule matched 7 of 12 graded peer observations, versus 5 for the deadline rule and 3 for the delay label. Both statistical rules withheld all four CPU controls. Pacing matched 4 of 4 Poor and 2 of 3 Fair observations. It missed both Excellent observations. This single-device test supports the moderate-loss distinction and leaves general classification unqualified.
 
 ## Milestones and acceptance
 
