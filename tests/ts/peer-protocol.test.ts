@@ -146,6 +146,8 @@ test('JSON messages on the lockstep channel match by type', () => {
   ok('lockstep', JSON.stringify({ type: 'delay-pong', ts: 15234.3 }));
   const caps = { rdpReplaySkip: true, trueRollback: true, inputModel: 2, stateBackend: 'split-rdram' };
   ok('lockstep', JSON.stringify({ type: 'lockstep-ready', delay: 2, extraDelay: 0, caps }));
+  ok('lockstep', JSON.stringify({ type: 'lockstep-ready', delay: 2, fixedDelay: 2, caps }));
+  bad('lockstep', JSON.stringify({ type: 'lockstep-ready', delay: 2, fixedDelay: '2', caps }));
   ok(
     'lockstep',
     JSON.stringify({ type: 'lockstep-ready', delay: 2, extraDelay: 0, caps: { ...caps, startupDrain: true } }),
