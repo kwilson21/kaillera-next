@@ -55,6 +55,31 @@ Recorded on the same Mac with seeds 430 and 543. Rollbacks and replay ticks are 
 
 All seven runs had full battle-hash coverage, zero gameplay or game-state mismatches, and zero failed rollbacks, stall ticks or battle-window resyncs. At 5 / 2, the guest's application RTT p95 was 273.75 ms while its p50 was 17.46 ms. Its normal engine step p95 was 30.5 ms. This sample does not distinguish sender scheduling, receiver scheduling and transport effects. The 50 / 20 runs at four frames varied in rollback and replay counts. The two-frame run saved about 33 ms of configured delay and produced 84 rollback events across both peers, versus 46–51 at four frames. More replications and other link and device profiles are needed to choose a policy. The guest's 30 Hz interval cap was armed, and its simulation still ran at 54.7 fps. That experiment didn't establish a CPU-only control.
 
+## Transport and CPU controls
+
+**Hypothesis.** Dual input can limit replay work when ordered app messages wait behind a held one, even with intermittent fast-path loss. A CPU-only fault can lower game fps on both peers and increase rollback work without injecting a network fault.
+
+The following local benchmark starts a four-message fast loss burst with 5% probability on eligible fast messages and holds every 30th ordered input by 100 ms. Both peers run at four frames of delay. `BENCH_TRANSPORT` uses the existing host announcement. Repeat with `reliable` to exercise the same ordered fault with no fast copies. These are app-level faults before SCTP, and do not model lower-layer packet loss, retransmission or congestion control.
+
+```sh
+KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 OUT=/tmp/kn-network-dual \
+  NETWORK_BASELINE=1 NETWORK_SEED=763 BATTLE_SEED=543 BATTLE_SECONDS=16 \
+  LAT=50 JITTER=20 BENCH_FRAME_DELAY=4 BENCH_TRANSPORT=dual \
+  BENCH_FAST_LOSS_RATE=0.05 BENCH_FAST_BURST_LENGTH=4 \
+  BENCH_ORDERED_HOLD_EVERY=30 BENCH_ORDERED_HOLD_MS=100 \
+  KN_QUERY='&knperf=light&tickProfile=1' node tests/rb-two-player.mjs
+```
+
+| Condition | Fast messages dropped (host / guest) | Ordered messages held (host / guest) | Replay steps (host / guest) | Game fps (host / guest) | Finalized battle hashes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dual | 128 / 169 | 28 / 28 | 41 / 53 | 52.0 / 52.0 | 866 |
+| Reliable | 0 / 0 | 29 / 29 | 70 / 65 | 51.7 / 51.5 | 856 |
+| 5 / 2 ms, 4× guest CPU slowdown | 0 / 0 | 0 / 0 | 195 / 0 | 41.7 / 41.5 | 698 |
+
+All three runs had full battle-hash coverage, no gameplay or game-state mismatches, and no failed rollbacks or resyncs in the battle window. Dual used fewer replay steps in this pair. Replicate on other seeds and check genuine transport impairment before drawing a policy conclusion.
+
+The CPU control uses `BENCH_GUEST_CPU_RATE=4` on Chromium, the 5 / 2 ms link and the same seeds as the original 5 / 2 run. It reduced rates from 51.7 fps on both peers to 41.7/41.5 and raised host rollbacks from 17 to 41, while the guest had zero. The delay label remained Excellent on both. Rollback counts and frame rate alone cannot identify a degraded link. Start and end RTT sample aggregates were the same during these runs, so they cannot establish in-match stability.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
@@ -65,4 +90,4 @@ All seven runs had full battle-hash coverage, zero gameplay or game-state mismat
 | Safety and controlled promotion | Extend [engine start](../../specs/engine_start.qnt) and transport invariants in Quint before changing config authority. All armed players use the host-authorized settings, including reconnect and late join. Preserve saved delay, handle stale recommendations and fallback before any configuration change, and verify identical finalized hashes with coverage. For an ineligible run, report the failed gate and exclude the candidate from promotion. |
 | Privacy and deployment | Verify local retention and absence of transmission. If adding voluntary uploads, test separate grant, rejection, withdrawal and deletion before activation. Measure in browsers on representative physical devices. Verify real multiplayer, four-player mesh, recovery, reconnect and late join. Rehearse disable and rollback, then verify the exact release publicly. |
 
-Keep synchronization as an admission gate. Among passing runs, compare delay-frame cost, rollback depth and replay work, stall rate, pacing disruption and session interruption on repeated seeded runs. Set practical improvement and regression margins on development runs before scoring held-out cases. Include asymmetric paths, burst loss, local CPU throttling and real physical devices. App simulation currently models ordered message scheduling, not SCTP retransmission or real cross-device contention. A fast-input drop injector will exercise redundancy and recovery but cannot substitute for an impaired transport test.
+Keep synchronization as an admission gate. Among passing runs, compare delay-frame cost, rollback depth and replay work, stall rate, pacing disruption and session interruption on repeated seeded runs. Set practical improvement and regression margins on development runs before scoring held-out cases. Include asymmetric paths, burst loss, local CPU throttling and real physical devices. App simulation currently models ordered message scheduling, not SCTP retransmission or real cross-device contention. The fast-input drop injector exercises message redundancy. Validate packet-loss behavior on an independently impaired transport before promotion.
