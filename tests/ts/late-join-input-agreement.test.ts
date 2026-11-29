@@ -72,6 +72,7 @@ function page(opts: { slot: number; remix: boolean; scheduled: boolean; frame: n
     ${part('  const _seedLateJoinZeroInput =', '  const _isPeerPendingLateJoin =')}
     ${part('  // Host: the slots its next roster lists', '  const _broadcastRoster =')}
     ${part('  const _noteJoinRoster =', '  // The inputs \`slot\` ran with')}
+    ${part('  const _joinHoldsOwnInputNow =', '  const _releaseLocalFocusInput =')}
     const _localInputs={};
     globalThis.bootstrap=(reason,slots)=>_startLateJoinInputBootstrap(reason,slots);
     globalThis.roster=(f,slots,added,scheduled)=>_noteJoinRoster(f,slots,added,scheduled);
