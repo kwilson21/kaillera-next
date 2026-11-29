@@ -5037,6 +5037,7 @@ const summary = {
 if (NETWORK_BASELINE) {
   summary.networkBaseline = {
     schemaVersion: 3,
+    browserBuilds: { host: hostBrowser.version(), guest: guestBrowser.version() },
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,

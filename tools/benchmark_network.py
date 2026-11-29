@@ -7,7 +7,7 @@ import json
 import os
 import re
 import subprocess
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import product
 from pathlib import Path
 from random import Random
@@ -124,6 +124,17 @@ def harness_identity(output: Path) -> dict:
     return {"harness_commit": commit, "harness_changes_sha256": changes.hexdigest()}
 
 
+def fixture_identity() -> dict:
+    paths = {"rom_sha256": os.environ["KN_ROM"]}
+    if browser := os.environ.get("CHROMIUM_PATH"):
+        paths["chromium_sha256"] = browser
+    result = {}
+    for key, path in paths.items():
+        with Path(path).open("rb") as handle:
+            result[key] = file_digest(handle, "sha256").hexdigest()
+    return result
+
+
 def run_trial(
     root: Path, profile: str, config: str, seed: int, battle_seconds: int
 ) -> dict:
@@ -204,6 +215,7 @@ def main() -> int:
     base_url = os.environ.get("KN_URL") or "http://localhost:27888"
     try:
         loaded_engine = served_engine(base_url)
+        fixtures = fixture_identity()
     except (OSError, ValueError, KeyError) as error:
         parser.error(f"Cannot fingerprint the Rollback server: {error}")
 
@@ -214,6 +226,7 @@ def main() -> int:
         "version": 2,
         **harness,
         "served_engine": loaded_engine,
+        "fixtures": fixtures,
         "trial_sources": {
             name: sha256((ROOT / name).read_bytes()).hexdigest()
             for name in TRIAL_SOURCES
@@ -246,9 +259,33 @@ def main() -> int:
                 )
         except (OSError, subprocess.CalledProcessError) as error:
             trial["harness_error"] = f"Cannot recheck harness sources: {error}"
+        try:
+            if fixture_identity() != fixtures:
+                trial["fixture_error"] = (
+                    "The test ROM or Chromium executable changed during the matrix"
+                )
+        except OSError as error:
+            trial["fixture_error"] = (
+                f"Cannot recheck the test ROM or Chromium executable: {error.strerror}"
+            )
+        browser_builds = (trial.get("metrics") or {}).get("browserBuilds")
+        if browser_builds and browser_builds != report.setdefault(
+            "browser_builds", browser_builds
+        ):
+            trial["fixture_error"] = (
+                "The launched browser build changed during the matrix"
+            )
+        elif not browser_builds and trial["exit"] == 0:
+            trial["fixture_error"] = (
+                "The successful trial did not report its browser build"
+            )
         report["trials"].append(trial)
         (output / "matrix.json").write_text(json.dumps(report, indent=2) + "\n")
-        provenance_error = trial.get("engine_error") or trial.get("harness_error")
+        provenance_error = (
+            trial.get("engine_error")
+            or trial.get("harness_error")
+            or trial.get("fixture_error")
+        )
         if provenance_error:
             print(provenance_error, flush=True)
             return 1
