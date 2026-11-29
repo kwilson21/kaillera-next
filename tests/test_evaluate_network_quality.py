@@ -1,6 +1,9 @@
 import importlib.util
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "evaluate_network_quality.py"
 SPEC = importlib.util.spec_from_file_location("evaluate_network_quality", SCRIPT)
@@ -27,6 +30,100 @@ def test_missing_or_pressure_sensitive_observations_abstain():
     pressured["normalStepP95Ms"] = 25.0
     assert quality.classify("statistical", {}, pressured) is None
     assert quality.classify("delay_label", {}, pressured)[0] == 1.0
+
+
+def test_receiver_feature_schema_preserves_missingness_and_device_guard():
+    sample = observation()
+    baseline = quality.observation_features(sample)
+    assert quality.observation_features(sample, True) == (
+        *baseline[:-1],
+        -1,
+        -1,
+        baseline[-1],
+    )
+    sample["fastFrameGaps"] = {
+        "observedFrames": 90,
+        "missingFrames": 10,
+        "longestGapFrames": 4,
+    }
+    assert quality.observation_features(sample, True) == (
+        *baseline[:-1],
+        0.8,
+        0.5,
+        baseline[-1],
+    )
+    sample["normalStepP95Ms"] = 25.0
+    assert quality.classify("statistical", {}, sample, True) is None
+
+
+def test_hysteresis_clears_the_display_on_an_unlabeled_missing_observation(monkeypatch):
+    scores = iter((quality.softened(1, 1), None, quality.softened(2, 1)))
+    monkeypatch.setattr(quality, "classify", lambda *_: next(scores))
+    session = {
+        "family": "delivery-gap",
+        "deviceControl": False,
+        "windows": [
+            {"grade": grade, "observation": observation()}
+            for grade in ("Good", None, "Good")
+        ],
+    }
+    report = quality.evaluate("statistical", {}, [session])
+    assert report["hysteresisAccuracy"] == 0.5
+    assert report["stableTruthTransitions"].get("windows", 0) == 0
+
+
+def test_slow_complete_cadence_abstains_but_confirmed_frame_gaps_are_scored():
+    sample = observation()
+    sample["durationMs"] = 1000
+    sample["fastFrameGaps"] = {
+        "observedFrames": 42,
+        "missingFrames": 0,
+        "longestGapFrames": 0,
+    }
+    assert quality.classify("statistical", {}, sample, True) is not None
+    model = {"minFps": 45}
+    assert quality.classify("statistical_cadence", model, sample, True) is None
+    sample["fastFrameGaps"]["missingFrames"] = 2
+    sample["fastFrameGaps"]["longestGapFrames"] = 1
+    assert quality.classify("statistical_cadence", model, sample, True) is not None
+
+
+@pytest.mark.parametrize("gap_ms, grade", [(1500, "Poor"), (5000, "Unstable")])
+def test_deadline_candidate_reserves_unstable_for_gaps_at_the_stall_timeout(
+    gap_ms, grade
+):
+    sample = observation()
+    sample["arrivalGaps"]["lockstep"]["maxMs"] = gap_ms
+    cadence = {"minFps": 48}
+    deadline = cadence | {"stallTimeoutSeconds": quality.INPUT_STALL_TIMEOUT_SECONDS}
+    probabilities = quality.classify("statistical_deadline", deadline, sample, True)
+    assert quality.CLASSES[probabilities.index(max(probabilities))] == grade
+    assert quality.classify("statistical_cadence", cadence, sample, True)[4] == 0.70
+
+
+@pytest.mark.parametrize(
+    "forward_fps,step_ms,gap_ms,grade",
+    [
+        (48, 4, 300, "Fair"),
+        (18, 4, 1500, "Poor"),
+        (None, 4, 300, "Poor"),
+        (48, 18, 300, "Poor"),
+        (48, 4, 5200, "Unstable"),
+    ],
+)
+def test_pacing_candidate_requires_observed_progress_and_available_device_capacity(
+    forward_fps, step_ms, gap_ms, grade
+):
+    sample = observation() | {"forwardFps": forward_fps, "normalStepP95Ms": step_ms}
+    sample["arrivalGaps"]["lockstep"]["maxMs"] = gap_ms
+    candidate = {
+        "minFps": 48,
+        "stallTimeoutSeconds": quality.INPUT_STALL_TIMEOUT_SECONDS,
+        "minFairProgressFps": quality.MIN_FAIR_PROGRESS_FPS,
+        "frameBudgetMs": quality.FRAME_BUDGET_MS,
+    }
+    probabilities = quality.classify("statistical_pacing", candidate, sample, True)
+    assert quality.CLASSES[probabilities.index(max(probabilities))] == grade
 
 
 def test_the_same_training_set_reproduces_integer_artifact():
@@ -87,3 +184,92 @@ def test_live_evaluation_excludes_integrity_failures(tmp_path):
     assert list(quality.live_sessions(path)) == [
         {"family": "wan", "deviceControl": False, "windows": [window]}
     ]
+
+
+@pytest.mark.parametrize("holdout_seed", [1, 2])
+def test_native_training_keeps_battle_seeds_out_of_the_holdout(
+    tmp_path, monkeypatch, holdout_seed
+):
+    dataset = tmp_path / "simulated.json"
+    fit = tmp_path / "fit.json"
+    holdout = tmp_path / "holdout.json"
+    output = tmp_path / "result"
+    window = {
+        "observation": observation(),
+        "grade": "Excellent",
+        "outcome": {"forwardFps": 60},
+    }
+    dataset.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessions": [
+                    {
+                        "partition": partition,
+                        "family": partition,
+                        "deviceControl": False,
+                        "windows": [window],
+                    }
+                    for partition in ("development", "test")
+                ],
+            }
+        )
+    )
+    for path, seed in ((fit, 1), (holdout, holdout_seed)):
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "quality_windows": True,
+                    "native_renderer": True,
+                    "packet_relay": True,
+                    "harness_commit": "source",
+                    "harness_changes_sha256": "source-diff",
+                    "served_engine": {"version": "engine"},
+                    "fixtures": {"rom_sha256": "rom"},
+                    "browser_builds": {"host": "chrome", "guest": "chrome"},
+                    "battle_seconds": 20,
+                    "trials": [
+                        {
+                            "exit": 0,
+                            "profile": "lan",
+                            "seed": seed,
+                            "hashes": {
+                                "battleCoverage": 1,
+                                "gameplayMismatches": 0,
+                                "gameStateMismatches": 0,
+                            },
+                            "metrics": {
+                                "schemaVersion": 4,
+                                "guestCpuRate": 1,
+                                "qualityWindows": {"host": window},
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_network_quality",
+            str(dataset),
+            "--train-native-matrix",
+            str(fit),
+            "--matrix",
+            str(holdout),
+            "--out",
+            str(output),
+        ],
+    )
+    if holdout_seed == 1:
+        with pytest.raises(SystemExit, match="2"):
+            quality.main()
+        assert not output.exists()
+    else:
+        quality.main()
+        report = json.loads((output / "report.json").read_text())
+        assert report["trainingClassSupport"] == {"Excellent": 1}
+        assert report["trainingSeeds"] == [1]
+        assert report["holdoutSeeds"] == [2]
