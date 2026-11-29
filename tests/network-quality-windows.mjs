@@ -82,6 +82,7 @@ export function networkQualityWindow(peer) {
   };
   if (
     observationMs <= 0 ||
+    !midpoint.timingCoverage ||
     !ticks.length ||
     !peer.networkBaseline.outcomeCovered ||
     Number(log[0]?.split('\t')[1]) > midpoint.at ||
@@ -122,6 +123,7 @@ export function outcomeGrade(window, deviceControl) {
     outcome.replayDepthP95 > VISIBLE_REPLAY_LIMIT
   )
     return 'Poor';
+  if (Number.isFinite(outcome.forwardFps) && !Number.isFinite(outcome.normalStepMedianMs)) return null;
   if (outcome.replayDepthP95 > REPLAY_BUDGET) return 'Fair';
   if (outcome.replayDepthP95 > 1) return 'Good';
   return 'Excellent';
