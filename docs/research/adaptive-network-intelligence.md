@@ -120,6 +120,17 @@ The loopback harness first runs `selector-shadow`, which records the proposal an
 
 The trial compares resolved delay, worst-peer simulation rate, replay work and synchronization on fresh seeds. A candidate run with mismatches, failed rollbacks, recovery or a simulation rate more than 2 fps below its paired Auto control cannot support promotion. A pair where the rule retains Auto is a fallback control. Application RTT includes scheduling, and one-machine frame rates and replay counts cannot establish controller-to-display improvement or visible correction quality.
 
+The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
+
+| Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
+| --- | ---: | ---: | ---: | ---: |
+| 30 ms one-way, up to 90 ms jitter | 6 / 4 | 7 / 5 | 53.4 / 52.3 | 61 / 74 |
+| 95 ms one-way, up to 35 ms jitter | 6 / 6 | 6 / 6 | 52.4 / 52.9 | 144 / 134 |
+
+All four runs compared 3,342 finalized battle hashes with full coverage and no mismatches, failed rollbacks or resyncs. In the jitter pair the rule removed two frames from the applied run's own Auto calculation. The measured difference against its paired control was one frame because startup probes varied between runs. A separately selected fixed seven-frame delay held at seven on both peers with 640 finalized hashes matched.
+
+A first 50-second peer-disconnect run recovered but had 77.7% hash coverage, below the harness's 80% gate. At 75 seconds the shadow and applied runs both passed. The applied run held its five-frame start through guest reconnect and resync. Both runs matched all eligible finalized hashes, 3,409 at 86.4% coverage in shadow and 3,380 at 86.7% coverage with the rule. The harness excluded the proven disconnected windows. These checks support start and reconnect safety in that lab setup. Separate devices, late join and visible-correction measurements remain qualification gates.
+
 ## Classifier qualification experiment
 
 The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
