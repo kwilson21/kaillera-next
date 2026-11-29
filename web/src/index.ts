@@ -82,6 +82,7 @@ import * as connectionNotices from './play/connection-notices.ts';
 import { installShared } from './page/shared.ts';
 import * as delay from './play/delay.ts';
 import * as gameStart from './play/game-start.ts';
+import { configureNeuralPredictor } from './play/input-predictor.ts';
 import { startInputTrainingConsent } from './play/training-consent.ts';
 import { createInputTrainingCapture } from './play/training-capture.ts';
 import { startEmulatorBoot } from './play/emulator-boot.ts';
@@ -567,6 +568,7 @@ export const KNCore = {
     createRoomIceCache,
     mode,
     gameStart,
+    configureNeuralPredictor,
     startInputTrainingConsent,
     createInputTrainingCapture,
     startEmulatorBoot,

@@ -58,8 +58,8 @@ new batch and update its notes.
 
 The Rollback prediction beta uses the approved model artifact in
 `KN_ROLLBACK_NEURAL_MODEL`. Save it on the web service before the release.
-A player can join the beta by adding `inputPrediction=neural` to the play-page
-URL. To stop serving the model to new page loads, clear the variable and
+A player can join the beta using the **Neural input prediction (beta)**
+checkbox on the play page. To stop serving the model to new page loads, clear the variable and
 deploy the existing build. The match-data consent prompt is independent.
 
 Setup, once:

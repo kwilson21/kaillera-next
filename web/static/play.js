@@ -3909,6 +3909,9 @@
       lockstep: mode === 'classic',
       romHash: _romHash ?? null,
       gameId: _gameId ?? null,
+      neuralPredictor: document.getElementById('opt-neural-prediction')?.checked
+        ? window.KN_CONFIG?.neuralPredictor
+        : undefined,
       trainingAuthorization:
         window.KN_CONFIG?.trainingNoticeVersion > 0 &&
         _gameStart.eligibleForInputTraining(!isSpectator && mySlot !== null, mode, _gameId ?? '')
@@ -5698,6 +5701,16 @@
         if (delayAuto.checked) delaySelect.value = String(currentAutoDelayValue());
         updateDelayEffectiveHintFromPicker();
       });
+    }
+    const neuralPrediction = document.getElementById('opt-neural-prediction');
+    const neuralSetting = document.getElementById('input-predictor-setting');
+    if (neuralPrediction && neuralSetting && !isSpectator && window.KN_CONFIG?.neuralPredictor) {
+      const storageKey = 'kn-neural-prediction';
+      neuralPrediction.checked = _safeGet('localStorage', storageKey) === '1';
+      neuralPrediction.addEventListener('change', () => {
+        _safeSet('localStorage', storageKey, neuralPrediction.checked ? '1' : '0');
+      });
+      neuralSetting.hidden = false;
     }
     const earlyVideo = document.getElementById('opt-early-video');
     if (earlyVideo) {
