@@ -97,6 +97,33 @@ def served_engine(base_url: str) -> dict:
     return {"version": version, "sha256": files}
 
 
+def harness_identity(output: Path) -> dict:
+    def git(*arguments: str) -> bytes:
+        return subprocess.check_output(["git", *arguments], cwd=ROOT)
+
+    commit = git("rev-parse", "HEAD").decode().strip()
+    changes = sha256(git("diff", "--binary", "--no-ext-diff", "HEAD", "--"))
+    # The commit plus the tracked diff covers indirect imports from anywhere
+    # in the tree. Also cover added sources and fixtures in the harness roots.
+    untracked = git(
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        "tests",
+        "web/src",
+        "tools",
+        "scripts",
+    )
+    for name in sorted(filter(None, untracked.split(b"\0"))):
+        path = ROOT / os.fsdecode(name)
+        if path.is_relative_to(output):
+            continue
+        changes.update(b"\0" + name + b"\0" + sha256(path.read_bytes()).digest())
+    return {"harness_commit": commit, "harness_changes_sha256": changes.hexdigest()}
+
+
 def run_trial(
     root: Path, profile: str, config: str, seed: int, battle_seconds: int
 ) -> dict:
@@ -181,13 +208,11 @@ def main() -> int:
         parser.error(f"Cannot fingerprint the Rollback server: {error}")
 
     output = args.out.resolve()
+    harness = harness_identity(output)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    commit = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-    ).strip()
     report = {
         "version": 2,
-        "harness_commit": commit,
+        **harness,
         "served_engine": loaded_engine,
         "trial_sources": {
             name: sha256((ROOT / name).read_bytes()).hexdigest()
@@ -214,10 +239,18 @@ def main() -> int:
                 trial["engine_error"] = "The Rollback server changed during the matrix"
         except (OSError, ValueError, KeyError) as error:
             trial["engine_error"] = f"Cannot recheck the Rollback server: {error}"
+        try:
+            if harness_identity(output) != harness:
+                trial["harness_error"] = (
+                    "The harness checkout changed during the matrix"
+                )
+        except (OSError, subprocess.CalledProcessError) as error:
+            trial["harness_error"] = f"Cannot recheck harness sources: {error}"
         report["trials"].append(trial)
         (output / "matrix.json").write_text(json.dumps(report, indent=2) + "\n")
-        if "engine_error" in trial:
-            print(trial["engine_error"], flush=True)
+        provenance_error = trial.get("engine_error") or trial.get("harness_error")
+        if provenance_error:
+            print(provenance_error, flush=True)
             return 1
         print(f"{profile} {config} {seed} -> {trial['exit']}", flush=True)
     return int(any(trial["exit"] != 0 for trial in report["trials"]))
