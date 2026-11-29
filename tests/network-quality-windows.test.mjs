@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+
+test('fast delivery pairs each sender with the opposite receiver and preserves window skew', () => {
+  const host = { startMs: 100, endMs: 1100, startReadMs: 101, endReadMs: 1101, sent: 63, received: 67 };
+  const guest = { startMs: 102, endMs: 1108, startReadMs: 110, endReadMs: 1120, sent: 66, received: 60 };
+  assert.deepEqual(compareFastDelivery(host, guest), {
+    startSkewMs: 2,
+    endSkewMs: 8,
+    startReadSkewMs: 9,
+    endReadSkewMs: 19,
+    hostToGuest: { sent: 63, received: 60 },
+    guestToHost: { sent: 66, received: 67 },
+  });
+  assert.equal(compareFastDelivery(host, null), null);
+  assert.equal(compareFastDelivery(host, { ...guest, received: -1 }), null);
+});
 
 test('quality uses only future symptoms to label the early observation', () => {
   const earlyRtt = { samples: 20, p50Ms: 12, p95Ms: 15 };
@@ -37,8 +52,17 @@ test('quality uses only future symptoms to label the early observation', () => {
   assert.equal(sample.outcome.stallTimeouts, 0);
   assert.equal(outcomeGrade(sample, false), 'Good');
   assert.equal(outcomeGrade(sample, true), null);
+  peer.networkBaseline.midpoint.timingCoverage = false;
+  assert.equal(networkQualityWindow(peer), null);
+  peer.networkBaseline.midpoint.timingCoverage = true;
   peer.networkBaseline.outcomeCovered = false;
   assert.equal(networkQualityWindow(peer), null);
+});
+
+test('a pacing-only window needs forward-step evidence for an ordinary grade', () => {
+  const outcome = { ticks: 300, forwardFps: 0, forwardGapMaxMs: 5000, normalStepMedianMs: null, replayDepthP95: 0 };
+  assert.equal(outcomeGrade({ outcome }, false), null);
+  assert.equal(outcomeGrade({ outcome: { ...outcome, stallTimeouts: 1 } }, false), 'Unstable');
 });
 
 test('forward progress sees a poor link even when the stall counter is empty', () => {

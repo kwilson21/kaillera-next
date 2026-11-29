@@ -170,7 +170,9 @@ To add real-ROM evaluation, run the matrix with `--quality-windows --config dual
 | Integer linear | 45.5% | 0% | 2 |
 | Eight-unit integer neural | 37.3% | 24.5% | 0 |
 
-The simulator held out five entire scenario families with 560 graded windows and 140 device controls. It uses the same message scheduler as the browser harness and derives potential replay and stall from deadlines. It does not reproduce actual input correction, engine pacing or SCTP. The lossy-network heuristic abstained on 135 of 140 synthetic CPU windows, but every candidate graded both CPU windows in the real-ROM check. Two-window hysteresis reduced the heuristic's changes from 15 to five across 427 adjacent windows with stable truth. Inference timings are Python measurements on one Mac, and serialized artifact size does not include browser memory.
+The simulator held out five entire scenario families with 560 graded windows and 140 device controls. It uses the same message scheduler as the browser harness and derives potential replay and stall from deadlines. It does not reproduce actual input correction, engine pacing or SCTP. The lossy-network heuristic abstained on 135 of 140 synthetic CPU windows, but every candidate graded both CPU windows in the real-ROM check. Two-window hysteresis reduced the heuristic's changes from 15 to five across 427 adjacent windows with stable truth.
+
+Add `--browser-cases` to the evaluator and pass `models.json` and `browser-cases.json` to [the browser benchmark](../../tools/benchmark_network_inference.mjs). It checks both integer kernels against Python on 559 unique held-out vectors. Chromium 158, Chromium at 4× CPU slowdown and WebKit 27.2 matched every score on one Apple Silicon Mac. The p99 of 128 batch averages was 0.29 / 0.59 µs per linear / neural inference in Chromium, 1.17 / 2.05 µs at 4×, and 0.98 / 0.98 µs in WebKit. Each batch runs 1,024 prequantized inferences. Physical-device, feature-extraction and browser-memory measurements remain open.
 
 Five second-pilot real-ROM trials passed integrity at full hash coverage. The long blackout stayed near 20 fps and had no sampled input stalls. Adding forward progress correctly marked both windows Poor in that controlled condition. A stronger blackout produced six guest integrity events and failed admission despite zero mismatches in the 140 finalized hashes it could compare. The valid real-ROM windows cover Good, Fair and Poor. No candidate qualified. The synthetic accuracy gains did not transfer to the measured browser outcomes. Separate CPU pressure from network effects and broaden the real-ROM outcome set before considering another fit.
 
@@ -200,6 +202,23 @@ The two real-ROM peers ran Chromium 158 on one Apple Silicon Mac. The midpoint I
 
 The observed packet loss barely changed the ICE RTT. Use the RTT as a timing feature. Host contention varied substantially across the six trials, with high normal-step tail costs even on the steady link. Both steady-link windows received Poor under the current outcome rule, making this batch unsuitable for fitting or attributing fps changes to the network. Repeat with a quiet device baseline and measure sender cadence alongside received delivery before another fit.
 
+The next trial set paired native `messagesSent` and `messagesReceived` counts for both directions of the same unordered, zero-retransmit data channel. The lab samples at battle start and at the observation midpoint and keeps only directional deltas and read-completion skew. Replaced channels and invalid counters yield a missing observation. Use the counts as a fast-channel delivery signal. Messages in flight at either boundary can shift the result, including cases where received exceeds sent. [WebRTC DataChannel statistics](https://www.w3.org/TR/webrtc-stats/#dom-rtcdatachannelstats-messagessent)
+
+| Seed 6813 condition | Relay egress drops | Fast messages sent / received across both directions | Largest paired read skew |
+| --- | ---: | ---: | ---: |
+| 20 ms, first control | 0 | 1,021 / 1,028 | 65.60 ms |
+| 20 ms, random loss | 327 | 1,033 / 1,020 | 0.05 ms |
+| 20 ms, 4× guest slowdown | 0 | 915 / 917 | 6.28 ms |
+| 20 ms, burst loss | 416 | 1,267 / 1,230 | 3.81 ms |
+| 60 ms, 35 ms jitter | 0 | 1,266 / 1,263 | 0.48 ms |
+| 20 ms, repeat control | 0 | 991 / 992 | 0.91 ms |
+
+All six matched 6,389 finalized battle frames with full coverage. The random and burst conditions showed 1.26% and 2.92% message shortfalls. The jitter condition showed 0.24%, and the throttled guest sent fewer messages than the host while both receive counts tracked the corresponding sender counts. Replicate with more seeds and use the browser's stats sampling clock to check the effect of callback delay. These paired counts are available to the local lab. A live classifier would need evidence it can get from one browser or an explicitly designed peer measurement.
+
+The receiver-only probe counts gaps between distinct newest frame tags on the fast channel. It reads the header word, ignores duplicate and reordered tags, and emits counts only. It drops windows spanning a channel replacement or exceeding 1,200 frame numbers. The paired counter report also compares skew on the native stats sampling clock with skew at read completion.
+
+Seeds 6816 and 6817 matched all 8,225 finalized frames over ten trials. Neither steady nor CPU-throttled control had any frame-head gaps. Random and burst loss produced 5–18 gaps per receiver, while jitter alone produced 0–6. This overlap limits attribution to packet loss from one receiver. Timing also affects which messages straddle the sample boundary. Native and read-completion skew differed by 0.08 ms at the median and up to 3.98 ms on this host.
+
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
 ### Late-join delay agreement
@@ -207,6 +226,8 @@ An earlier two-run relay jitter comparison used Auto and the startup candidate w
 Run the existing mesh harness with `PLAYERS=3 LATE_JOIN=1 BATTLE_SEED=6811 BENCH_PACKET_RELAY=1 BENCH_DELAY_POLICY=shadow` against the same local relay. Repeat with `BENCH_DELAY_POLICY=apply`. The harness checks that every native engine init used the host's committed delay and that all active links used the relay, in addition to its applied-input and hash checks around admission.
 
 Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exercised fallback. All three engines used four frames, and both host–guest pairs matched all 150 finalized frames in the admission window in each run. Every peer applied 91 non-neutral tags from the late joiner. An eligible startup reduction still needs the same admission test.
+
+`BENCH_DELAY_FIXTURE=1` supplies a reproducible eligible observation to the same host decision before three real browser engines start. The policy proposed five frames from seven. The shadow run armed all three engines at seven and the apply run armed all three at five. Every host–guest pair matched all 150 admission frames in both runs. The apply run compared 2,913 battle frames with the starting guest and 943 with the late joiner. This tests the handoff after a reduction. The startup observation is supplied by the fixture, so the value of the policy on a measured path remains a separate experiment.
 
 ## Milestones and acceptance
 

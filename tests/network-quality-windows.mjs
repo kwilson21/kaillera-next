@@ -7,6 +7,36 @@ function delta(before, after) {
   return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : null;
 }
 
+// Report directional message counts and boundary skew together. Queued messages
+// crossing either boundary can affect the value even when no message is lost.
+export function compareFastDelivery(host, guest) {
+  if (
+    ![host, guest].every(
+      (peer) =>
+        peer &&
+        Number.isSafeInteger(peer.sent) &&
+        peer.sent > 0 &&
+        Number.isSafeInteger(peer.received) &&
+        peer.received >= 0 &&
+        Number.isFinite(peer.startMs) &&
+        Number.isFinite(peer.endMs) &&
+        peer.endMs > peer.startMs &&
+        Number.isFinite(peer.startReadMs) &&
+        Number.isFinite(peer.endReadMs) &&
+        peer.endReadMs > peer.startReadMs,
+    )
+  )
+    return null;
+  return {
+    startSkewMs: Math.abs(host.startMs - guest.startMs),
+    endSkewMs: Math.abs(host.endMs - guest.endMs),
+    startReadSkewMs: Math.abs(host.startReadMs - guest.startReadMs),
+    endReadSkewMs: Math.abs(host.endReadMs - guest.endReadMs),
+    hostToGuest: { sent: host.sent, received: guest.received },
+    guestToHost: { sent: guest.sent, received: host.received },
+  };
+}
+
 // Both boundaries use the page's monotonic clock. A later engine outcome
 // may label a window, but cannot become part of its observation.
 export function networkQualityWindow(peer) {
@@ -52,6 +82,7 @@ export function networkQualityWindow(peer) {
   };
   if (
     observationMs <= 0 ||
+    !midpoint.timingCoverage ||
     !ticks.length ||
     !peer.networkBaseline.outcomeCovered ||
     Number(log[0]?.split('\t')[1]) > midpoint.at ||
@@ -64,6 +95,7 @@ export function networkQualityWindow(peer) {
       durationMs: observationMs,
       rtt: start.rtt,
       ...(midpoint.relayPath && { iceRttMs: midpoint.relayPath.iceRttMs }),
+      ...(midpoint.fastFrameGaps !== undefined && { fastFrameGaps: midpoint.fastFrameGaps }),
       arrivalGaps: midpoint.arrivalGaps,
       normalStepP95Ms: midpoint.normalStepP95Ms,
       timingCoverage: midpoint.timingCoverage,
@@ -91,6 +123,7 @@ export function outcomeGrade(window, deviceControl) {
     outcome.replayDepthP95 > VISIBLE_REPLAY_LIMIT
   )
     return 'Poor';
+  if (Number.isFinite(outcome.forwardFps) && !Number.isFinite(outcome.normalStepMedianMs)) return null;
   if (outcome.replayDepthP95 > REPLAY_BUDGET) return 'Fair';
   if (outcome.replayDepthP95 > 1) return 'Good';
   return 'Excellent';

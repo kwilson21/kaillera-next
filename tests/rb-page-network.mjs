@@ -45,12 +45,48 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
   };
 }
 
-export function createInputArrivalProbe(now) {
+export function createFastFrameWindow() {
+  const frames = new Set();
+  let source;
+  let first = Infinity;
+  let last = -1;
+  let valid = true;
+  return {
+    record(channel, data) {
+      if (!valid || data.byteLength < 8 || data.byteLength % 4) return;
+      // Only the first int32, the newest frame tag in the input-wire header.
+      const frame = new Int32Array(data, 0, 1)[0];
+      if (frame < 0) return;
+      source ??= channel;
+      first = Math.min(first, frame);
+      last = Math.max(last, frame);
+      if (source !== channel || last - first >= 1200) {
+        valid = false;
+        frames.clear();
+        return;
+      }
+      frames.add(frame);
+    },
+    summarize(channel) {
+      if (!valid || source !== channel || frames.size < 2) return null;
+      const sorted = [...frames].sort((a, b) => a - b);
+      let longestGapFrames = 0;
+      for (let index = 1; index < sorted.length; index++) {
+        longestGapFrames = Math.max(longestGapFrames, sorted[index] - sorted[index - 1] - 1);
+      }
+      return { observedFrames: frames.size, missingFrames: last - first + 1 - frames.size, longestGapFrames };
+    },
+  };
+}
+
+export function createInputArrivalProbe(now, fastFrameWindowOf = null) {
   const gaps = new Map();
   let generation = 0;
+  let fastFrames;
   const arm = () => {
     generation++;
     gaps.clear();
+    fastFrames = fastFrameWindowOf?.();
   };
   const observe = (channel) => {
     const label = channel.label;
@@ -59,6 +95,7 @@ export function createInputArrivalProbe(now) {
     let seenGeneration = 0;
     channel.addEventListener('message', (event) => {
       if (!generation || !(event.data instanceof ArrayBuffer)) return;
+      if (label === 'rollback-input') fastFrames?.record(channel, event.data);
       const at = now();
       if (seenGeneration === generation) {
         let samples = gaps.get(label);
@@ -85,7 +122,7 @@ export function createInputArrivalProbe(now) {
         ];
       }),
     );
-  return { arm, observe, summarize };
+  return { arm, observe, summarize, summarizeFastFrames: (channel) => fastFrames?.summarize(channel) ?? null };
 }
 
 export const networkInitScript = (
@@ -95,6 +132,7 @@ export const networkInitScript = (
   createSeededRandom,
   createInputFault,
   createInputArrivalProbe,
+  createFastFrameWindow,
 ) => {
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
@@ -109,9 +147,13 @@ export const networkInitScript = (
     random: seed === null ? Math.random : createSeededRandom(seed),
   });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
+  const playerPeer = () =>
+    Object.values(window.NetplayRollback?._getPeers() ?? {}).find(
+      (entry) => Number.isInteger(entry.slot) && entry.slot >= 0,
+    );
   if (forceRelay) {
     window.__knLink.packetRelayPath = async () => {
-      const peer = Object.values(window.NetplayRollback?._getPeers() ?? {}).find((entry) => entry.slot >= 0);
+      const peer = playerPeer();
       if (!peer?.pc) return null;
       const report = await peer.pc.getStats();
       const transport = [...report.values()].find((item) => item.type === 'transport' && item.selectedCandidatePairId);
@@ -124,9 +166,52 @@ export const networkInitScript = (
       };
     };
   }
+  if (forceRelay && measureArrival) {
+    const readFastCounters = async () => {
+      const peer = playerPeer();
+      const channel = peer?.rbDc;
+      if (!peer?.pc || channel?.readyState !== 'open' || channel.ordered || channel.maxRetransmits !== 0) return null;
+      const report = await peer.pc.getStats().catch(() => null);
+      const stats =
+        report &&
+        [...report.values()].find(
+          (item) =>
+            item.type === 'data-channel' && item.label === channel.label && item.dataChannelIdentifier === channel.id,
+        );
+      if (peer.rbDc !== channel || channel.readyState !== 'open' || !stats) return null;
+      return {
+        channel,
+        timeMs: stats.timestamp,
+        readMs: performance.timeOrigin + performance.now(),
+        sent: stats.messagesSent,
+        received: stats.messagesReceived,
+      };
+    };
+    let fastStart;
+    window.__knLink.markFastCounters = async () => {
+      fastStart = await readFastCounters();
+    };
+    window.__knLink.fastCounterDeltas = async () => {
+      const end = await readFastCounters();
+      if (!fastStart || !end || fastStart.channel !== end.channel) return null;
+      return {
+        startMs: fastStart.timeMs,
+        endMs: end.timeMs,
+        startReadMs: fastStart.readMs,
+        endReadMs: end.readMs,
+        sent: end.sent - fastStart.sent,
+        received: end.received - fastStart.received,
+      };
+    };
+  }
   const fault = inputFault ? createInputFault(inputFault, createSeededRandom) : null;
-  const arrival = measureArrival ? createInputArrivalProbe(() => performance.now()) : null;
+  const arrival = measureArrival
+    ? createInputArrivalProbe(() => performance.now(), forceRelay ? createFastFrameWindow : null)
+    : null;
   if (arrival) window.__knLink.inputArrival = arrival;
+  if (arrival && forceRelay) {
+    window.__knLink.fastFrameGaps = () => arrival.summarizeFastFrames(playerPeer()?.rbDc);
+  }
   if (fault) {
     window.__knLink.armInputFault = () => {
       window.__knLink.inputFault = fault.stats;
@@ -653,5 +738,5 @@ export const addNetworkInitScript = (
   { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false, forceRelay = false },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
   });
