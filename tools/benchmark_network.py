@@ -241,9 +241,11 @@ def main() -> int:
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
 
-    if args.quality_windows and (args.seconds < 10 or args.config != ["dual-4"]):
+    if args.quality_windows and (
+        not 10 <= args.seconds < 40 or args.config != ["dual-4"]
+    ):
         parser.error(
-            "quality windows use the dual-4 reference configuration and at least ten battle seconds"
+            "quality windows use the dual-4 reference and 10 to under 40 battle seconds"
         )
 
     base_url = os.environ.get("KN_URL") or "http://localhost:27888"
