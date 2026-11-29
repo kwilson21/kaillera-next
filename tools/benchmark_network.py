@@ -59,10 +59,12 @@ PROFILES = {
 TRIAL_SOURCES = (
     "tools/benchmark_network.py",
     "tests/rb-two-player.mjs",
+    "tests/chromium-renderer.mjs",
     "tests/rb-page-network.mjs",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",
+    "web/src/play/delay-recommendation.ts",
 )
 CONFIGS = {
     "auto": {},
@@ -167,6 +169,8 @@ def run_trial(
     seed: int,
     battle_seconds: int,
     quality_windows: bool,
+    native_renderer: bool = False,
+    packet_relay: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -197,6 +201,10 @@ def run_trial(
     )
     env.update(PROFILES[profile])
     env.update(CONFIGS[config])
+    if native_renderer:
+        env["CHROMIUM_GPU"] = "1"
+    if packet_relay:
+        env["BENCH_PACKET_RELAY"] = "1"
     with (directory / "run.log").open("w") as log:
         proc = subprocess.run(
             ["node", "tests/rb-two-player.mjs"],
@@ -238,6 +246,8 @@ def main() -> int:
     parser.add_argument("--seconds", type=int, default=16)
     parser.add_argument("--order-seed", type=int, default=0)
     parser.add_argument("--quality-windows", action="store_true")
+    parser.add_argument("--native-renderer", action="store_true")
+    parser.add_argument("--packet-relay", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
@@ -272,6 +282,8 @@ def main() -> int:
         },
         "battle_seconds": args.seconds,
         "quality_windows": args.quality_windows,
+        "native_renderer": args.native_renderer,
+        "packet_relay": args.packet_relay,
         "order_seed": args.order_seed,
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
@@ -287,7 +299,14 @@ def main() -> int:
     Random(args.order_seed).shuffle(trials)
     for profile, config, seed in trials:
         trial = run_trial(
-            output, profile, config, seed, args.seconds, args.quality_windows
+            output,
+            profile,
+            config,
+            seed,
+            args.seconds,
+            args.quality_windows,
+            args.native_renderer,
+            args.packet_relay,
         )
         try:
             if served_engine(base_url) != loaded_engine:
@@ -310,7 +329,8 @@ def main() -> int:
             trial["fixture_error"] = (
                 f"Cannot recheck the test ROM or Chromium executable: {error.strerror}"
             )
-        browser_builds = (trial.get("metrics") or {}).get("browserBuilds")
+        metrics = trial.get("metrics") or {}
+        browser_builds = metrics.get("browserBuilds")
         if browser_builds and browser_builds != report.setdefault(
             "browser_builds", browser_builds
         ):
@@ -321,6 +341,20 @@ def main() -> int:
             trial["fixture_error"] = (
                 "The successful trial did not report its browser build"
             )
+        if trial["exit"] == 0:
+            if args.native_renderer and metrics.get("chromiumRenderer") != "native":
+                trial["fixture_error"] = (
+                    "The trial did not use native Chromium rendering"
+                )
+            if args.packet_relay:
+                paths = metrics.get("packetRelayPaths") or []
+                if len(paths) != 2 or not all(
+                    path and path.get("localType") == path.get("remoteType") == "relay"
+                    for path in paths
+                ):
+                    trial["fixture_error"] = (
+                        "The trial did not use the two required relay paths"
+                    )
         report["trials"].append(trial)
         (output / "matrix.json").write_text(json.dumps(report, indent=2) + "\n")
         provenance_error = (
