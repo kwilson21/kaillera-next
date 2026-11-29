@@ -104,9 +104,8 @@
  *     setInterval-driven tick callbacks to an average of THROTTLE_GUEST_HZ
  *     (env, default 30) callbacks/s — a plain JS wrapper around
  *     window.setInterval, installed via an init script, modeling a device
- *     whose timers drop to that rate (scheduling detail in
- *     throttleInitScript below). Forces the host into rollback bursts so
- *     replay-catch-up frames actually occur.
+ *     whose timers drop to that rate. The native display callback can
+ *     supply the missing wakes.
  *   MIN_GAME_FPS=<n>   Fail (exit 1) if either peer's measured game fps
  *     (frames advanced / wall seconds, from the last non-replay
  *     _kn_post_tick frame) drops below n, or is missing. The measurement
@@ -118,9 +117,8 @@
  *     tick calls, both summed from the unsampled per-300-frame `PACING
  *     f=...` lines in the window (the rate-limited `PACING-THROTTLE
  *     start/end` lines undercount episodes) — and each peer's cumulative
- *     `TICK-PERF` scheduler counters (`droppedSlots`, `catchupFrames` — see
- *     #47) under `schedulerCounters`: the session total as of the last
- *     TICK-PERF line, not scoped to this window.
+ *     `TICK-PERF` scheduler counters under `schedulerCounters`, which
+ *     cover the entire session.
  *   VISUAL_CHECK=1   On both peers, piggyback on the existing _kn_post_tick
  *     hook: whenever idle (no replay in flight) and in battle, downscale
  *     `#game canvas` into an offscreen 48x36 canvas and keep its RGB bytes.
@@ -4358,15 +4356,12 @@ const pacingInWindow = (peer) => {
 };
 const pacing = { host: pacingInWindow(H), guest: pacingInWindow(G) };
 
-// Cumulative scheduler counters from the last TICK-PERF line (#47):
-// droppedSlots (backlog drops) and catchupFrames (extra forward frames run
-// to catch up a throttled pump) — never reset, so this is the session
-// total, not scoped to the fps window.
+// Cumulative scheduler counters from the last TICK-PERF line.
 const lastTickPerf = (log) => {
-  const matches = [...log.matchAll(/TICK-PERF f=(\d+).*?droppedSlots=(\d+) catchupFrames=(\d+)/g)];
+  const matches = [...log.matchAll(/TICK-PERF f=(\d+).*?droppedSlots=(\d+)(?: catchupFrames=(\d+))?/g)];
   if (!matches.length) return null;
   const m = matches[matches.length - 1];
-  return { f: +m[1], droppedSlots: +m[2], catchupFrames: +m[3] };
+  return { f: +m[1], droppedSlots: +m[2], ...(m[3] === undefined ? {} : { catchupFrames: +m[3] }) };
 };
 const schedulerCounters = { host: lastTickPerf(H.sync), guest: lastTickPerf(G.sync) };
 // Finalized battle frames both peers could have hashed (each page's hashing

@@ -683,6 +683,10 @@ replay_preemption() {
   verify "$VIDEO" early_video_presentation_fixed earlyPresentationSafe init 6
   expect_violation "$VIDEO" early_video_presentation_before earlyShowsCurrentDraw 4
   expect_violation "$VIDEO" early_video_presentation_headless_only earlyShowsForwardFrame 5
+
+  local TICK_PACING=specs/rollback_tick_pacing.qnt
+  verify "$TICK_PACING" rollback_tick_pacing_fixed forwardFramesAreSpaced init 6
+  expect_violation "$TICK_PACING" rollback_tick_pacing_before forwardFramesAreSpaced 3
 }
 
 solo_save() {

@@ -18,6 +18,7 @@ import * as ejs from './page/ejs-globals.ts';
 import { decodeDesyncDigest } from './desync-digest.ts';
 import { fieldsToFlag } from './desync-fields.ts';
 import { lockstepStep } from './lockstep-wait.ts';
+import { tickDue as rollbackTickDue } from './rollback-tick-pacing.ts';
 import { delayAtJoin, delayAtStart, guestStartStep } from './engine-start.ts';
 import { cLogDrain, cLogDroppedSince, cLogTail } from './c-log-tail.ts';
 import { audioTransition, hashPixels, measureCanvasHealth, screenshotCrop } from './diagnostics.ts';
@@ -348,6 +349,7 @@ export const createSession = (
 
 export const KNCore = {
   canvasCadence,
+  rollbackTickDue,
   matchSave,
   startAfter,
   startEvery,

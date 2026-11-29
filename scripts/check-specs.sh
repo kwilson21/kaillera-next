@@ -949,6 +949,15 @@ done
 $QUINT run "$VIDEO" --main=early_video_presentation_fixed --invariant=earlyPresentationSafe \
   --max-samples=20000 --max-steps=25 --backend="$BACKEND"
 
+TICK_PACING=specs/rollback_tick_pacing.qnt
+$QUINT typecheck "$TICK_PACING"
+for variant in rollback_tick_pacing_before rollback_tick_pacing_fixed; do
+  $QUINT test "$TICK_PACING" --main="$variant" --backend="$BACKEND"
+done
+# The timer-only scheduler can run a second forward frame in one callback.
+$QUINT run "$TICK_PACING" --main=rollback_tick_pacing_fixed --invariant=forwardFramesAreSpaced \
+  --max-samples=20000 --max-steps=25 --backend="$BACKEND"
+
 # ── The ring while a page plays alone ──────────────────────────────────────
 SOLO=specs/solo_save.qnt
 $QUINT typecheck "$SOLO"
