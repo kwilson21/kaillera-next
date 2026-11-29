@@ -281,6 +281,8 @@ The replay comparison derives one p95 depth value from the existing early lab lo
 
 Six native-rendering seed-6854 matches passed, matching 6,238 finalized frames with full coverage. The replay rule and pacing baseline each got 4 of 10 grades right and withheld both CPU controls. Replay got all four Excellent grades versus two for pacing, and missed all four Good grades versus two correct for pacing. Keep pacing as the comparison baseline. On `blackout-shift`, both peers advanced at about 60 fps before impairment and 19.3 and 20.5 fps afterwards. Both later outcomes were Poor. Both rules missed them, demonstrating the need for a fresh observation when delivery changes.
 
+The [TypeScript rules](../../web/src/play/network-quality.ts) consume the same aggregate observations as the Python evaluator. `--browser-cases --fast-frame-gaps` exports versioned comparison cases with only the fields needed for inference. The deadline and pacing decisions matched Python on all 856 synthetic and real observations in Chromium 158 and WebKit 27.2, including 4× Chromium CPU throttling. Across these tests and an earlier 848-case run on the same Mac, p99 batch-average costs stayed below 3.3 µs per rule. The timing starts with an already assembled observation.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

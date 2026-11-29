@@ -22,6 +22,34 @@ def observation():
     }
 
 
+def test_statistical_browser_cases_export_only_required_aggregate_fields():
+    sample = observation() | {"room": "local-test", "durationMs": 1000}
+    sample["rtt"]["rawRtt"] = [10, 20]
+    sample["arrivalGaps"]["lockstep"]["source"] = "local-channel"
+    sample["fastFrameGaps"] = {
+        "observedFrames": 60,
+        "missingFrames": 0,
+        "longestGapFrames": 0,
+        "frameTags": [4],
+    }
+    exported = quality.browser_observation(sample)
+    assert exported == {
+        "timingCoverage": True,
+        "normalStepP95Ms": 4.0,
+        "durationMs": 1000,
+        "rtt": {"samples": 20, "p50Ms": 30.0, "p95Ms": 34.0},
+        "arrivalGaps": {
+            "lockstep": {"samples": 90, "p95Ms": 20.0, "maxMs": 42.0},
+            "rollback-input": None,
+        },
+        "fastFrameGaps": {
+            "observedFrames": 60,
+            "missingFrames": 0,
+            "longestGapFrames": 0,
+        },
+    }
+
+
 def test_missing_or_pressure_sensitive_observations_abstain():
     missing = observation()
     missing["timingCoverage"] = False
