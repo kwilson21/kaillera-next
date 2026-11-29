@@ -76,6 +76,7 @@
  *                     the original host returns inside the room's reservation
  *   streaming-join    a third player joins a streamed game already running
  *   spectate          a spectator joins a game already running, then the host ends it
+ *                     SPECTATOR_DROP_MEDIA=offer|answer verifies media retries (requires TURN)
  *   spectator-forgery a bare Socket.IO client joins a two-player room as a
  *                     spectator and sends the relayed messages only the host
  *                     or a player may send, each with a forged sender stamp:
@@ -142,6 +143,11 @@ const SCENARIOS = [
   'host-reload',
 ];
 const wanted = process.env.SCENARIO ? [process.env.SCENARIO] : SCENARIOS;
+const SPECTATOR_DROP_MEDIA = process.env.SPECTATOR_DROP_MEDIA || '';
+if (!['', 'offer', 'answer'].includes(SPECTATOR_DROP_MEDIA)) {
+  console.log('SPECTATOR_DROP_MEDIA must be offer or answer');
+  process.exit(1);
+}
 if (wanted.some((name) => !SCENARIOS.includes(name))) {
   console.log(`SCENARIO must be one of ${SCENARIOS.join(', ')}`);
   process.exit(1);
@@ -440,8 +446,8 @@ const droppedPlayerReturns = async (room, failures, log, who) => {
 
 const loadRom = (player) => player.page.locator("#rom-drop input[type='file']").setInputFiles(ROM);
 
-const startSoloGame = async (room, mode = 'rollback') => {
-  const host = await openPlayer('host', `room=${room}&host=1&name=Host&mode=${mode}`);
+const startSoloGame = async (room, mode = 'rollback', toServer = null) => {
+  const host = await openPlayer('host', `room=${room}&host=1&name=Host&mode=${mode}`, null, null, toServer);
   await host.page.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
   await loadRom(host);
   await host.page.waitForSelector('#start-btn:not([disabled])', { timeout: 60000 });
@@ -1010,12 +1016,58 @@ const scenarios = {
   },
 
   spectate: async (room, failures, log) => {
-    const host = await startSoloGame(room);
+    const mediaOffers = [];
+    let droppedMedia = false;
+    const mediaSignal = (field) => (message) => {
+      if (!SPECTATOR_DROP_MEDIA || typeof message !== 'string' || !message.startsWith('42')) return;
+      const payloadAt = message.indexOf('[');
+      if (payloadAt < 0) return;
+      const [event, packet] = JSON.parse(message.slice(payloadAt));
+      if (event !== 'webrtc-signal' || !packet?.[field]?.sdp?.includes('m=video')) return;
+      if (field === 'offer') mediaOffers.push({ sdp: packet.offer.sdp, attempt: packet.attemptId });
+      if (field === SPECTATOR_DROP_MEDIA && !droppedMedia) {
+        droppedMedia = true;
+        return 'drop';
+      }
+    };
+    const host = await startSoloGame(room, 'rollback', mediaSignal('offer'));
     if (!(await waitForFrames([host], 120, 120000))) failures.push('the host game never started');
 
-    const watcher = await openPlayer('spectator', `room=${room}&name=Watcher&spectate=1`);
+    const watcher = await openPlayer(
+      'spectator',
+      `room=${room}&name=Watcher&spectate=1`,
+      null,
+      null,
+      mediaSignal('answer'),
+    );
     if (!(await waitUntil(async () => !(await lobbyShownOn(watcher)), 30000)))
       failures.push('the spectator never left the lobby overlay');
+    if (SPECTATOR_DROP_MEDIA) {
+      await watcher.page.waitForFunction(
+        () => (document.querySelector('#guest-video')?.getVideoPlaybackQuality().totalVideoFrames ?? 0) > 1,
+        null,
+        { timeout: 40000 },
+      );
+      const frames = () =>
+        watcher.page.evaluate(() => document.querySelector('#guest-video').getVideoPlaybackQuality().totalVideoFrames);
+      const before = await frames();
+      await watcher.page.waitForTimeout(2000);
+      const after = await frames();
+      if (!droppedMedia || mediaOffers.length < 2 || after <= before)
+        failures.push('spectator media did not recover from the missing signal');
+      if (
+        new Set(mediaOffers.map((offer) => offer.sdp)).size !== 1 ||
+        new Set(mediaOffers.map((offer) => JSON.stringify(offer.attempt))).size !== 1
+      )
+        failures.push('spectator media retries replaced the pending negotiation');
+      log.push({
+        checkpoint: 'spectator media recovered',
+        dropped: SPECTATOR_DROP_MEDIA,
+        offers: mediaOffers.length,
+        before,
+        after,
+      });
+    }
     if (!(await waitForFrames([host], 120, 120000))) failures.push('the game stopped advancing after the join');
     await checkpoint(
       'while spectating',

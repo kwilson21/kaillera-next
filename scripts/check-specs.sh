@@ -139,6 +139,11 @@ for model in room_hydration room_expiry room_owner_seat room_departure_log room_
   $QUINT run "$file" --main="${model}_fixed" --invariant=allHold \
     --max-samples=5000 --max-steps=15 --backend="$BACKEND"
 done
+for variant in spectator_media_before spectator_media_fixed; do
+  $QUINT test specs/spectator_publication.qnt --main="$variant" --backend="$BACKEND"
+done
+$QUINT run specs/spectator_publication.qnt --main=spectator_media_fixed --invariant=negotiationHasRecovery \
+  --max-samples=5000 --max-steps=15 --backend="$BACKEND"
 for variant in before fixed; do
   $QUINT test specs/room_member_return.qnt --main="room_return_match_${variant}" --backend="$BACKEND"
   $QUINT test specs/room_member_return.qnt --main="room_host_traffic_${variant}" --backend="$BACKEND"

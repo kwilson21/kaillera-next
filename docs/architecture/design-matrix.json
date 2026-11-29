@@ -437,6 +437,8 @@
       "line": 15351,
       "coverage": [
         "tests/ts/spectator-publication.test.ts",
+        "tests/ts/spectator-offer.test.ts",
+        "tests/lifecycle-e2e.mjs",
         "specs/spectator_publication.qnt"
       ]
     },

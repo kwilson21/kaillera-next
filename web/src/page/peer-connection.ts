@@ -5,6 +5,8 @@
  */
 import { clientEvent } from './client-event.ts';
 import { page } from './shared-globals.ts';
+import { Duration, Effect, Fiber, Result } from 'effect';
+import { reofferDelayMs } from '../streaming/reoffer.ts';
 
 /** The Socket.IO client, as far as these helpers use it. */
 export interface SignalSocket {
@@ -167,6 +169,49 @@ export const createAndSendOffer = async (
   await pc.setLocalDescription(offer);
   if (current()) socket.emit('webrtc-signal', { target: targetSid, offer });
   return offer;
+};
+
+/** Repeat the same media SDP until answered; its owner cancels on teardown. */
+export const startSpectatorOffer = (
+  pc: RTCPeerConnection,
+  socket: SignalSocket,
+  targetSid: string,
+  current: () => boolean,
+  onError: (error: Error) => void,
+  delayMs: (tries: number) => number = reofferDelayMs,
+) => {
+  let cancelled = false;
+  const owns = () => !cancelled && current();
+  const program = Effect.gen(function* () {
+    let offer: RTCSessionDescriptionInit | undefined;
+    for (let tries = 0; owns(); tries++) {
+      const result = yield* Effect.result(
+        Effect.tryPromise(async () => {
+          if (!offer) {
+            const made = await pc.createOffer();
+            if (!owns()) return;
+            await pc.setLocalDescription(made);
+            if (!owns()) return;
+            offer = made;
+          }
+          if (owns() && pc.signalingState === 'have-local-offer') {
+            socket.emit('webrtc-signal', { target: targetSid, offer });
+          }
+        }),
+      );
+      if (!owns()) return;
+      if (Result.isFailure(result)) onError(result.failure);
+      if (offer && pc.signalingState !== 'have-local-offer') return;
+      yield* Effect.sleep(Duration.millis(delayMs(tries)));
+    }
+  });
+  const fiber = Effect.runFork(program);
+  return {
+    cancel: () => {
+      cancelled = true;
+      Effect.runFork(Fiber.interrupt(fiber));
+    },
+  };
 };
 
 // Create an answer, set local description, and emit via socket. `attemptId`,

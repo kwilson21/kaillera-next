@@ -11308,6 +11308,7 @@
         signalDone();
         await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
         if (ownsAnswer && !ownsAnswer()) return;
+        if (_peers[key] === peer && peer.pc === pc) peer._spectatorOffer?.cancel();
         await KNShared.drainCandidates(peer);
       } else if (data.candidate) {
         signalDone();
@@ -12735,6 +12736,7 @@
    *   - _hostNumbersAnswers            (slot 0 only: learned from the host)
    *
    * Fields reset for per-peer-object state (if peer provided):
+   *   - peer._spectatorOffer (pending media retry)
    *   - peer.lastAckFromPeer
    *   - peer.lastFrameFromPeer
    *   - peer.lastAckAdvanceTime
@@ -12757,6 +12759,10 @@
    * @param {string} [opts.sid] - socket.io sid to filter scheduled syncs
    */
   const resetPeerState = (slot, reason, opts = {}) => {
+    if (opts.peer) {
+      opts.peer._spectatorOffer?.cancel();
+      opts.peer._spectatorOffer = null;
+    }
     _peerDriver()?.peerReset(slot, opts.sid ?? null);
     if (slot === null || slot === undefined) return;
     const unsafeHistory = _corePhantomHistory.has(slot);
@@ -15580,6 +15586,8 @@
   const isWatching = (peer) => peer.slot === null && peer.dc?.readyState === 'open';
 
   const detachSpectatorMedia = (peer) => {
+    peer._spectatorOffer?.cancel();
+    peer._spectatorOffer = null;
     peer._spectatorMedia?.detach();
     peer._spectatorMedia = null;
   };
@@ -15679,32 +15687,33 @@
     for (const [sid, peer] of viewers) {
       let media = peer._spectatorMedia;
       if (!media || media.pc !== peer.pc || media.stream !== _hostStream) {
+        detachSpectatorMedia(peer);
         media = peer._spectatorMedia = KNShared.attachSpectatorMedia(peer.pc, _hostStream);
-        peer._spectatorOfferedChannel = null;
       } else if (audio) {
         media.setAudio(audio).catch((err) => _syncLog(`spectator audio failed: ${err}`));
       }
-      if (peer._spectatorOfferedChannel !== peer.dc) offerSpectatorStream(sid, peer, _hostStream);
+      if (peer._spectatorOffer?.channel !== peer.dc) offerSpectatorStream(sid, peer, _hostStream);
     }
   };
 
-  async function offerSpectatorStream(remoteSid, peer, stream) {
+  function offerSpectatorStream(remoteSid, peer, stream) {
     const { pc, dc } = peer;
-    peer._spectatorOfferedChannel = dc;
+    const session = _sessionId;
+    peer._spectatorOffer?.cancel();
     const current = () =>
+      _sessionId === session &&
       _phase === PHASE_RUNNING &&
       _hostStream === stream &&
       _peers[remoteSid] === peer &&
       peer.pc === pc &&
       peer.dc === dc &&
       isWatching(peer);
-    try {
-      await KNShared.createAndSendOffer(pc, _signalSocket, remoteSid, current);
-    } catch (err) {
-      if (!current()) return;
-      peer._spectatorOfferedChannel = null;
-      _syncLog(`renegotiate failed: ${err}`);
-    }
+    peer._spectatorOffer = {
+      channel: dc,
+      ...KNShared.startSpectatorOffer(pc, _signalSocket, remoteSid, current, (err) =>
+        _syncLog(`renegotiate failed: ${err}`),
+      ),
+    };
   }
 
   const showSpectatorVideo = (event, peer) => {
@@ -23234,6 +23243,7 @@
 
     // Close all peer connections and clear reconnect timers
     for (const [sid, p] of Object.entries(_peers)) {
+      detachSpectatorMedia(p);
       clearStartupConnectWatchdog(p);
       _stopPeerReconnect(p);
       if (p._disconnectTimer) {
