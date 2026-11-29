@@ -139,6 +139,8 @@ Four native-rendering tail-jitter trials matched 4,311 finalized frames with ful
 
 Four frames reduced configured input delay by 50 ms and 33.3 ms. Capture cadence improved in the first pair and regressed in the second. Replay work rose in both. The experiment measures a presentation trade-off, and the increased missed callbacks in the second pair weaken the p95 comparison. Reproduce on other devices and measure controller-to-display latency before choosing a policy.
 
+The local `--input-timing` comparison measures elapsed time between sampling a scripted A-button edge and the first forward tick that writes it at the negotiated delay. It uses the existing native input trace and keeps only matched and unmatched counts and latency percentiles. The temporary marks contain a frame number and local clock value. A run with recovery, failed rollback, or fewer than five matches per peer cannot qualify. This interval excludes device sampling before the browser and rendering after the input write.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
