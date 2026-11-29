@@ -266,6 +266,12 @@ def main() -> int:
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
 
+    if not args.quality_windows and any(
+        PROFILES[profile].get("BENCH_FAULT_AFTER_OBSERVATION") == "1"
+        for profile in args.profile
+    ):
+        parser.error("fault-after-observation profiles require --quality-windows")
+
     if args.quality_windows and (
         not 10 <= args.seconds < 40 or args.config != ["dual-4"]
     ):
