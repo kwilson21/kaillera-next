@@ -63,9 +63,7 @@
       : null;
   };
 
-  const neuralWeightCount = 692;
-  const neuralRequested = params.get('inputPrediction') === 'neural';
-  const coreInfoPromise = fetch(neuralRequested ? '/api/core-info?neural=1' : '/api/core-info', { cache: 'no-store' })
+  const coreInfoPromise = fetch('/api/core-info', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))
     .then((info) => {
       if (info?.available !== false && typeof info?.hash === 'string' && /^[0-9a-f]{16}$/.test(info.hash)) {
@@ -77,31 +75,6 @@
     .catch((err) => {
       console.warn('[core-redirector] /api/core-info fetch failed — staying local:', err);
     });
-
-  window._knConfigureNeuralPredictor = (mod, eligible) => {
-    if (!mod._kn_configure_neural_predictor) return false;
-    const encoded = eligible && neuralRequested ? selected?.neuralPredictor : null;
-    if (
-      typeof encoded === 'string' &&
-      encoded.length === 4 * Math.ceil((neuralWeightCount * 4) / 3) &&
-      mod._kn_neural_predictor_buffer &&
-      mod.HEAP32
-    ) {
-      try {
-        const decoded = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
-        if (decoded.length === neuralWeightCount * 4) {
-          const data = new DataView(decoded.buffer);
-          const start = mod._kn_neural_predictor_buffer() / 4;
-          if (Number.isInteger(start) && start > 0 && start + neuralWeightCount <= mod.HEAP32.length) {
-            for (let i = 0; i < neuralWeightCount; ++i) mod.HEAP32[start + i] = data.getInt32(i * 4, true);
-            return mod._kn_configure_neural_predictor(neuralWeightCount) === 1;
-          }
-        }
-      } catch (_) {}
-    }
-    mod._kn_configure_neural_predictor(0);
-    return false;
-  };
 
   // The same checked URL identifies the HTTP body and the EJS cache entry.
   // A metadata response arriving after this boot cannot relabel its bytes.

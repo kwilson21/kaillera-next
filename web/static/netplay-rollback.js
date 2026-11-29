@@ -8092,7 +8092,8 @@
       !_isSpectator &&
       !RB_SHADOW_EMU &&
       (game === 'ssb64' || game === 'smash-remix');
-    if (window._knConfigureNeuralPredictor?.(mod, eligible)) _syncLog('C-ROLLBACK input predictor=neural-beta');
+    const model = eligible ? _config?.neuralPredictor : undefined;
+    if (window.KNCore.play.configureNeuralPredictor(mod, model)) _syncLog('C-ROLLBACK input predictor=neural-beta');
   };
   const _checkpointPrepare = (r, rows) => {
     const m = _checkpointMod();

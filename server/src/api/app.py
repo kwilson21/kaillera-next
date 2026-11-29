@@ -883,10 +883,8 @@ def create_app(lifespan=None) -> FastAPI:
     # Patched WASM core auto-discovery. Returns the canonical URL of the
     # current archive and the identity of the standalone worker files.
     @app.get("/api/core-info")
-    async def core_info(neural: bool = False) -> dict:
-        info = _get_core_info()
-        model = _neural_predictor_model() if neural else None
-        return {**info, "neuralPredictor": model} if model else info
+    async def core_info() -> dict:
+        return _get_core_info()
 
     @app.api_route("/api/core-archive/{h}", methods=["GET", "HEAD"])
     @app.api_route(f"/{_CORE_RELATIVE_PATH}", methods=["GET", "HEAD"])
@@ -2290,6 +2288,7 @@ def create_app(lifespan=None) -> FastAPI:
             html,
             rom_sharing_enabled=feature_enabled_for_host(_ROM_SHARING_RAW, host),
             training_notice_version=training_consent.NOTICE_VERSION if training_consent.enabled() else 0,
+            neural_predictor=None if spectate else _neural_predictor_model(),
         )
         return Response(content=html, media_type="text/html")
 

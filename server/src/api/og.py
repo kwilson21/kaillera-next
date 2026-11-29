@@ -8,6 +8,7 @@ can reuse the same template.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -216,10 +217,14 @@ def _keepalive_seconds() -> int:
         return 0
 
 
-def _inject_kn_config(html: str, *, rom_sharing_enabled: bool, training_notice_version: int = 0) -> str:
-    """Inject server-side feature flags as window.KN_CONFIG before </head>."""
-    config_js = (
-        f'<script>window.KN_CONFIG = {{"romSharingEnabled": {"true" if rom_sharing_enabled else "false"}, '
-        f'"keepaliveSeconds": {_keepalive_seconds()}, "trainingNoticeVersion": {training_notice_version}}};</script>'
-    )
-    return html.replace("</head>", f"  {config_js}\n</head>", 1)
+def _inject_kn_config(
+    html: str, *, rom_sharing_enabled: bool, training_notice_version: int = 0, neural_predictor: str | None = None
+) -> str:
+    """Inject server-side play settings as window.KN_CONFIG before </head>."""
+    config = {
+        "romSharingEnabled": rom_sharing_enabled,
+        "keepaliveSeconds": _keepalive_seconds(),
+        "trainingNoticeVersion": training_notice_version,
+        "neuralPredictor": neural_predictor,
+    }
+    return html.replace("</head>", f"  <script>window.KN_CONFIG = {json.dumps(config)};</script>\n</head>", 1)

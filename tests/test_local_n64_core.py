@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -58,10 +59,9 @@ const nativeFetch = async (url, opts) => {
   if (options.info === 'reject' && url === '/api/core-info') throw Error('no metadata');
   return { ok: options.info !== 'unavailable', json: async () => options.info };
 };
-const search = '?mode=' + options.mode + (options.neural ? '&inputPrediction=neural' : '');
-const location = {href: 'https://local.test/play.html' + search, search};
+const location = {href: 'https://local.test/play.html?mode=' + options.mode, search: '?mode=' + options.mode};
 const context = vm.createContext({
-  URL, URLSearchParams, Uint8Array, Blob, ArrayBuffer, Promise, DataView, atob,
+  URL, URLSearchParams, Uint8Array, Blob, ArrayBuffer, Promise,
   XMLHttpRequest: Xhr,
   console: {log() {}, warn() {}, error() {}},
   window: {location, fetch: nativeFetch, SharedArrayBuffer, localStorage: {
@@ -120,23 +120,11 @@ context.fetch = (...args) => context.window.fetch(...args);
   await new Promise(resolve => setImmediate(resolve));
   await ready;
   const { _knCoreHash, _knCoreWorkerHash, _kn_usePatchedCore } = context.window;
-  const uploaded = new Int32Array(693);
-  const predictorCalls = [];
-  const mod = {
-    HEAP32: uploaded,
-    _kn_neural_predictor_buffer: () => 4,
-    _kn_configure_neural_predictor: n => {
-      predictorCalls.push(n);
-      return Number(n === 692);
-    },
-  };
-  const neuralEnabled = context.window._knConfigureNeuralPredictor(mod, options.eligible ?? true);
   context.window._knCoreRestore();
   await context.window.fetch(probe);
   new Xhr().open('GET', probe);
   process.stdout.write(JSON.stringify({
     reads, fetches, errors, cacheReads, cacheWrites, run, storageKeys, deletes,
-    neuralEnabled, predictorCalls, firstWeight: uploaded[1],
     worker: _knCoreWorkerHash, rollback: _kn_usePatchedCore, hash: _knCoreHash,
     streamingHash: context.window._knStreamingCoreHash,
   }));
@@ -181,36 +169,27 @@ def _run(**switches):
     return json.loads(process.stdout)
 
 
-def test_neural_weights_require_a_valid_server_artifact_and_an_explicit_request(
-    monkeypatch,
-):
+def test_valid_neural_weights_are_available_to_players_only(monkeypatch):
     weights = bytes(692 * 4)
     model = base64.b64encode(weights).decode()
-    app = api.create_app()
-    client = TestClient(app)
+    client = TestClient(api.create_app())
+
+    def play_config(path="/play.html"):
+        html = client.get(path).text
+        return json.loads(
+            re.search(r"window\.KN_CONFIG = (.*?);</script>", html).group(1)
+        )
 
     monkeypatch.setenv("KN_ROLLBACK_NEURAL_MODEL", model)
-    assert "neuralPredictor" not in client.get("/api/core-info?neural=1").json()
+    assert play_config()["neuralPredictor"] is None
     monkeypatch.setattr(
         api, "_NEURAL_PREDICTOR_SHA256", hashlib.sha256(weights).hexdigest()
     )
+    assert play_config()["neuralPredictor"] == model
+    assert play_config("/play.html?spectate=1")["neuralPredictor"] is None
     assert "neuralPredictor" not in client.get("/api/core-info").json()
-    assert client.get("/api/core-info?neural=1").json()["neuralPredictor"] == model
     monkeypatch.delenv("KN_ROLLBACK_NEURAL_MODEL")
-    assert "neuralPredictor" not in client.get("/api/core-info?neural=1").json()
-
-
-def test_neural_predictor_upload_requires_an_explicit_request_and_eligible_match():
-    raw = (-19).to_bytes(4, "little", signed=True) + bytes(691 * 4)
-    info = {**_info(FIRST), "neuralPredictor": base64.b64encode(raw).decode()}
-    enabled = _run(mode="rollback", neural=True, info=info)
-    assert enabled["fetches"][0][0] == "/api/core-info?neural=1"
-    assert enabled["neuralEnabled"] and enabled["predictorCalls"] == [692]
-    assert enabled["firstWeight"] == -19
-
-    for options in ({"neural": False}, {"neural": True, "eligible": False}):
-        disabled = _run(mode="rollback", info=info, **options)
-        assert not disabled["neuralEnabled"] and disabled["predictorCalls"] == [0]
+    assert play_config()["neuralPredictor"] is None
 
 
 def test_streaming_maps_all_n64_filenames_without_affecting_other_resources():
