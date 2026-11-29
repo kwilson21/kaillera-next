@@ -120,6 +120,24 @@ The loopback harness first runs `selector-shadow`, which records the proposal an
 
 The trial compares resolved delay, worst-peer simulation rate, replay work and synchronization on fresh seeds. A candidate run with mismatches, failed rollbacks, recovery or a simulation rate more than 2 fps below its paired Auto control cannot support promotion. A pair where the rule retains Auto is a fallback control. Application RTT includes scheduling, and one-machine frame rates and replay counts cannot establish controller-to-display improvement or visible correction quality.
 
+### Simulated selector comparison
+
+```sh
+node tools/simulate_network_quality.mjs --compare-delay > /tmp/kn-delay-data.json
+python3 tools/evaluate_network_delay.py /tmp/kn-delay-data.json --out /tmp/kn-delay-result.json
+```
+
+The simulator reuses the classifier's link scenarios. For each later window it compares Auto with one or two fewer frames on the same synthetic arrivals. Among choices introducing no additional timeout or missed visible rollback deadline, it favors the lowest delay whose additional potential replay is at most one step per four input deadlines. This deliberately counts every late input as potential replay. It is a stress bound for comparison, not observed engine work. It cannot verify synchronization or price controller-to-display delay.
+
+| Selector | Changed / 560 held-out windows | Exceeded simulated budget | Changed / 140 CPU controls |
+| --- | ---: | ---: | ---: |
+| Current Auto | 0 | 0 | 0 |
+| Start-only rule | 30 | 30 | 0 |
+| Learned lookup | 0 | 0 | 0 |
+| Linear regression | 0 | 0 | 0 |
+
+The all-late-input bound admitted zero reductions in 700 development windows, so a learned policy could only reproduce Auto. A sensitivity run priced one in four late inputs as replay work, with the same deadline and timeout gates. This gave the learners 225 development windows with savings. On the held-out families, the lookup saved one frame in 35 windows without exceeding that proxy budget. Regression exceeded it on 45 of 130 changes, and the deterministic rule exceeded it on 25 of 30 changes. Both replay assumptions are synthetic. Their different results show why the learned candidates need real match comparison before rollout.
+
 ## Classifier qualification experiment
 
 The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
