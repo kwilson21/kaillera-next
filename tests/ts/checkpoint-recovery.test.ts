@@ -1,12 +1,63 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import vm from 'node:vm';
 import { CheckpointRecovery } from '../../web/src/checkpoint-recovery.ts';
 import { CheckpointJournal, neutral } from '../../web/src/checkpoint-journal.ts';
 import { decodeCheckpoint, type CheckpointWire } from '../../web/src/checkpoint-wire.ts';
 import type { Input } from '../../web/src/owner-proof.ts';
 
 type Filter = (from: number, m: CheckpointWire) => boolean;
+
+test('verified first inputs update pacing and freshness before the next frame', () => {
+  const source = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
+  const resume = source.indexOf('const _checkpointResume =');
+  const begin = source.indexOf("_setLastSyncState(null, 'verified checkpoint');", resume);
+  const end = source.indexOf('_unsafeCheckpointRoutes.clear();', begin);
+  assert.ok(resume >= 0 && begin > resume && end > begin);
+  const r = 1171;
+  const advance = (returning: number, phantom = false) => {
+    const frames = { 1: 1163, 2: 1170, 3: 1167 };
+    const stamps = { 1: 10, 2: 11, 3: 12 };
+    const context = vm.createContext({
+      r,
+      run: { returning },
+      values: new Map([
+        [0, neutral],
+        [1, neutral],
+        [2, neutral],
+      ]),
+      _playerSlot: 0,
+      _localInputs: {},
+      _remoteInputs: {},
+      _lastRemoteFrame: 1170,
+      _lastRemoteFramePerSlot: frames,
+      _peerLastAdvanceTime: stamps,
+      _peerPhantom: { 1: phantom },
+      _inputFromTuple: (input: Input) => input,
+      _settleInputsBefore: () => {},
+      _feedCInput: () => {},
+      _setLastSyncState: () => {},
+      performance: { now: () => 500 },
+      m: null,
+    });
+    vm.runInContext(source.slice(begin, end), context);
+    return { frames, stamps, latest: context._lastRemoteFrame };
+  };
+  assert.deepEqual(advance(1), { frames: { 1: r, 2: r, 3: 1167 }, stamps: { 1: 500, 2: 500, 3: 12 }, latest: r });
+  assert.deepEqual(advance(1, true), {
+    frames: { 1: 1163, 2: r, 3: 1167 },
+    stamps: { 1: 10, 2: 500, 3: 12 },
+    latest: r,
+  });
+  assert.deepEqual(advance(-1), {
+    frames: { 1: 1163, 2: 1170, 3: 1167 },
+    stamps: { 1: 10, 2: 11, 3: 12 },
+    latest: 1170,
+  });
+});
+
 type TestPeer = {
   frame: number;
   scope: boolean;

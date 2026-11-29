@@ -8143,6 +8143,10 @@
     _owedResyncAsksAgain = 0;
     _clearLifecycleResyncGuard('verified checkpoint');
     _setLastSyncState(null, 'verified checkpoint');
+    // Authored checkpoint inputs establish the confirmed frame and its time.
+    // Saved-match placeholders use the input channel for confirmation.
+    const verifiedAt = run.returning > 0 ? performance.now() : null;
+    if (verifiedAt !== null) _lastRemoteFrame = r;
     for (const [slot, tuple] of values) {
       const value = _inputFromTuple(tuple);
       if (slot === _playerSlot) _localInputs[r] = value;
@@ -8150,6 +8154,11 @@
         // The verified replay already applied inputs before r - DELAY_FRAMES.
         _settleInputsBefore(slot, r);
         (_remoteInputs[slot] ??= {})[r] = value;
+        // A phantom still needs live input to re-enter pacing.
+        if (verifiedAt !== null && !_peerPhantom[slot]) {
+          _lastRemoteFramePerSlot[slot] = r;
+          _peerLastAdvanceTime[slot] = verifiedAt;
+        }
       }
       _feedCInput(m, slot, r, value);
     }
