@@ -17818,9 +17818,10 @@
     const pump = () => {
       if (_phase !== PHASE_RUNNING || _externalTickPaused) return;
       const now = performance.now();
-      if (!tickDue(now, _tickNextAt, lastForwardAt)) return;
+      const dueAt = _tickNextAt;
+      if (!tickDue(now, dueAt, lastForwardAt)) return;
 
-      const missedSlot = tickDue(now, _tickNextAt + TICK_TARGET_MS, lastForwardAt);
+      const missedSlot = tickDue(now, dueAt + TICK_TARGET_MS, lastForwardAt);
       let frameBeforeTick = _frameNum;
       tick();
       // Replay re-simulates old frames and leaves this slot unspent. Keep
@@ -17841,8 +17842,13 @@
       _tickNextAt += TICK_TARGET_MS;
       // A long interruption can leave more debt than a normal replay.
       if (after - _tickNextAt > TICK_TARGET_MS * TICK_MAX_BACKLOG_SLOTS) {
-        _tickDroppedSlots += Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
+        const skippedSlots = Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
+        _tickDroppedSlots += skippedSlots;
         _tickNextAt = after + TICK_TARGET_MS;
+        _syncLog(
+          `TICK-SCHEDULER-GAP f=${_frameNum} lateWakeMs=${Math.round(Math.max(0, now - dueAt))} ` +
+            `tickWorkMs=${Math.round(after - now)} skippedSlots=${skippedSlots} hidden=${document.hidden}`,
+        );
       }
       // Low Power Mode can align both document timers and display callbacks.
       if (missedSlot && !document.hidden && !_tickWorker && !tickWorkerFailed) startTickWorker();
