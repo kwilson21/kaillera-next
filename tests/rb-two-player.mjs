@@ -804,6 +804,10 @@ if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 
   throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
 }
 const QUALITY_WINDOWS = process.env.NETWORK_QUALITY_WINDOWS === '1';
+const FAULT_AFTER_OBSERVATION = process.env.BENCH_FAULT_AFTER_OBSERVATION === '1';
+if (FAULT_AFTER_OBSERVATION && !(QUALITY_WINDOWS && INPUT_FAULT)) {
+  throw new Error('BENCH_FAULT_AFTER_OBSERVATION needs a quality window and a configured input fault');
+}
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || (QUALITY_WINDOWS ? 20 : 60));
 // Each half must fit the 1,200-entry diagnostic tick profile at 60 Hz.
 if (
@@ -2345,6 +2349,7 @@ const install = async (p, role) => {
         earlyLag,
         baseline,
         measurePresentation,
+        faultAfterObservation,
       } = args;
       const battleRandom = window.__knBattleRandom ?? Math.random;
       const W = (window.__tp = {
@@ -2396,7 +2401,7 @@ const install = async (p, role) => {
         await window.__knLink.markFastCounters?.();
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
-        window.__knLink.armInputFault?.();
+        if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
         if (measurePresentation) {
           W.presentation?.stop();
@@ -2631,6 +2636,7 @@ const install = async (p, role) => {
       earlyLag: COMPARE_HASH_LAG,
       baseline: NETWORK_BASELINE,
       measurePresentation: BENCH_PRESENTATION_TIMING,
+      faultAfterObservation: FAULT_AFTER_OBSERVATION,
     },
   );
 };
@@ -3894,6 +3900,9 @@ if (inBattle) {
         }),
       ),
     );
+    if (FAULT_AFTER_OBSERVATION) {
+      await Promise.all([host, guest].map((page) => page.evaluate(() => window.__knLink.armInputFault())));
+    }
     await host.waitForTimeout(halfBattleMs);
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
@@ -5223,6 +5232,7 @@ if (NETWORK_BASELINE) {
           fastBurstLength: FAST_BURST_LENGTH,
           orderedHoldEvery: ORDERED_HOLD_EVERY,
           orderedHoldMs: ORDERED_HOLD_MS,
+          afterObservation: FAULT_AFTER_OBSERVATION,
         }
       : null,
     host: networkBaselineOf(H, gameFps.host),

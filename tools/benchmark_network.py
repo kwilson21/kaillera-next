@@ -47,6 +47,14 @@ PROFILES = {
         "BENCH_ORDERED_HOLD_EVERY": "50",
         "BENCH_ORDERED_HOLD_MS": "1500",
     },
+    "blackout-shift": {
+        "LAT": "35",
+        "JITTER": "15",
+        "BENCH_FAST_LOSS_RATE": "1",
+        "BENCH_ORDERED_HOLD_EVERY": "50",
+        "BENCH_ORDERED_HOLD_MS": "1500",
+        "BENCH_FAULT_AFTER_OBSERVATION": "1",
+    },
     "timeout-blackout": {
         "LAT": "35",
         "JITTER": "15",

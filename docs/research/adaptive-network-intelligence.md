@@ -277,6 +277,8 @@ The pacing comparison reuses the lab's early frame and clock readings to record 
 
 Eight native-rendering trial matches on fresh seeds 6846 and 6847 matched 6,751 finalized frames at full coverage. The pacing rule matched 7 of 12 graded peer observations, versus 5 for the deadline rule and 3 for the delay label. Both statistical rules withheld all four CPU controls. Pacing matched 4 of 4 Poor and 2 of 3 Fair observations. It missed both Excellent observations. This single-device test supports the moderate-loss distinction and leaves general classification unqualified.
 
+The replay comparison derives one p95 depth value from the existing early lab logs, with the same coverage and recovery checks as early pacing. For an ordinary grade with observed fast delivery and available device capacity, it uses early replay depth to distinguish Excellent, Good and Fair. It retains the earlier rule on severe grades or missing evidence. The `blackout-shift` profile injects its fault after the early observation to test a sudden link change. A grade based on the earlier interval can lag the new conditions.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

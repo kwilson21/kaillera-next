@@ -126,6 +126,26 @@ def test_pacing_candidate_requires_observed_progress_and_available_device_capaci
     assert quality.CLASSES[probabilities.index(max(probabilities))] == grade
 
 
+@pytest.mark.parametrize(
+    "depth,expected", [(0, "Excellent"), (3, "Good"), (5, "Fair"), (None, "Good")]
+)
+def test_replay_candidate_uses_earlier_ordinary_depth_when_fast_delivery_is_observed(
+    depth, expected
+):
+    sample = observation() | {"forwardFps": 59.5, "replayDepthP95": depth}
+    sample["rtt"]["p50Ms"] = 160
+    sample["rtt"]["p95Ms"] = 180
+    sample["arrivalGaps"]["rollback-input"] = {"samples": 500, "p95Ms": 25, "maxMs": 50}
+    model = {
+        "minFps": 48,
+        "stallTimeoutSeconds": quality.INPUT_STALL_TIMEOUT_SECONDS,
+        "minFairProgressFps": quality.MIN_FAIR_PROGRESS_FPS,
+        "frameBudgetMs": quality.FRAME_BUDGET_MS,
+    }
+    probabilities = quality.classify("statistical_replay", model, sample, True)
+    assert quality.CLASSES[probabilities.index(max(probabilities))] == expected
+
+
 def test_the_same_training_set_reproduces_integer_artifact():
     rows = [
         (quality.observation_features(observation()), i)
