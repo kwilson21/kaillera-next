@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
+from input_arrival_scenarios import ArrivalWindow, arrival_campaign, play
+
 
 # One step is a single emulated frame, including frames emulated during replay.
 # Input offsets are measured behind the furthest live frame in this timeline.
@@ -150,21 +152,35 @@ def main():
     parser.add_argument("--library", type=Path, default=Path(__file__).parent / "build/libkn_rollback_test.so")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--trials", type=int, default=64)
+    parser.add_argument("--family", choices=("recovery", "arrivals"), default="recovery")
+    parser.add_argument(
+        "--ring-reuse", action="store_true", help="target observed predicted slots in the arrivals family"
+    )
     parser.add_argument("--replay", type=Path, help="re-run all minimized traces in a saved campaign report")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
+    if args.ring_reuse and args.family != "arrivals":
+        parser.error("--ring-reuse requires --family arrivals")
     lib = ctypes.CDLL(str(args.library.resolve()))
     if args.replay:
-        findings = json.loads(args.replay.read_text())["findings"]
+        report = json.loads(args.replay.read_text())
+        findings = report["findings"]
         observed = {}
         for expected, finding in findings.items():
+            if report.get("family") == "arrivals":
+                _, failed = play(lib, ArrivalWindow(**finding["window"]))
+                observed[expected] = {"finding": failed}
+                continue
             actions = [Action(*entry) for entry in finding["actions"]]
             failed, index, _ = run_schedule(lib, actions)
             observed[expected] = {"finding": failed, "index": index}
         print(json.dumps(observed))
         return int(any(row["finding"] for row in observed.values()))
-    report = campaign(lib, args.seed, args.trials)
+    if args.family == "arrivals":
+        report = arrival_campaign(lib, args.seed, args.trials, args.ring_reuse)
+    else:
+        report = campaign(lib, args.seed, args.trials)
     print(json.dumps(report, indent=2))
     return int(bool(report["findings"]))
 
