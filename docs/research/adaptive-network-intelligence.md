@@ -241,6 +241,8 @@ Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exerc
 
 `BENCH_DELAY_FIXTURE=1` supplies a reproducible eligible observation to the same host decision before three real browser engines start. The policy proposed five frames from seven. The shadow run armed all three engines at seven and the apply run armed all three at five. Every host–guest pair matched all 150 admission frames in both runs. The apply run compared 2,913 battle frames with the starting guest and 943 with the late joiner. This tests the handoff after a reduction. The startup observation is supplied by the fixture, so the value of the policy on a measured path remains a separate experiment.
 
+The native-rendering repeat on the merged harness again armed all three engines at five frames and ran at 60 fps per player. The host compared 1,697 finalized battle frames with the starting guest and 1,394 with the late joiner, with full coverage and zero mismatches. Both pairs matched all 150 admission frames, and all peers agreed on 156 joiner input tags.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
