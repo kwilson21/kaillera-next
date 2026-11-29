@@ -89,7 +89,7 @@ export function createInputArrivalProbe(now) {
 }
 
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault, measureArrival },
+  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
@@ -129,7 +129,8 @@ export const networkInitScript = (
   const RealPC = window.RTCPeerConnection;
   window.RTCPeerConnection = new Proxy(RealPC, {
     construct(target, args, newTarget) {
-      const pc = Reflect.construct(target, args, newTarget);
+      const configured = forceRelay ? [{ ...args[0], iceTransportPolicy: 'relay' }] : args;
+      const pc = Reflect.construct(target, configured, newTarget);
       pc.addEventListener('datachannel', (e) => recordChannel(pc, e.channel));
       return pc;
     },
@@ -634,8 +635,8 @@ export const networkInitScript = (
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
 export const addNetworkInitScript = (
   ctx,
-  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false },
+  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false, forceRelay = false },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe});`,
   });
