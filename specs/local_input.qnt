@@ -66,3 +66,43 @@ module local_input {
 }
 module local_input_current { import local_input(FOLLOW_SEAT = true, REFRESH_ACTIVE = true).* }
 module local_input_previous { import local_input(FOLLOW_SEAT = false, REFRESH_ACTIVE = false).* }
+
+// A virtual button can be released before Rollback authors another input.
+module touch_button_sampling {
+  const RETAINS_TAP: bool
+  var s: { enabled: bool, held: bool, pending: bool, completed: bool, authored: bool }
+
+  action init = s' = { enabled: false, held: false, pending: false, completed: false, authored: false }
+
+  action press = all {
+    not(s.held),
+    s' = s.with("held", true).with("pending", RETAINS_TAP and s.enabled),
+  }
+  action release = all {
+    s.held,
+    s' = s.with("held", false).with("pending", false).with("completed", s.completed or s.pending),
+  }
+  action cancel = all {
+    s.held,
+    s' = s.with("held", false).with("pending", false),
+  }
+  action inspect = s' = s
+  action author = s' = s.with("enabled", true).with("authored", s.held or s.completed)
+    .with("pending", false).with("completed", false)
+  action suppress = s' = s.with("enabled", false).with("pending", false).with("completed", false).with("authored", false)
+  action step = any { press, release, cancel, inspect, author, suppress }
+
+  val bufferedOnlyWhileEnabled = s.enabled or (not(s.pending) and not(s.completed))
+  run tapBetweenFramesTest = init.then(author).then(press).then(release).then(inspect)
+    .then(author).expect(s.authored == RETAINS_TAP).then(author).expect(not(s.authored))
+  run heldButtonDoesNotRepeatAfterReleaseTest = init.then(author).then(press)
+    .then(author).expect(s.authored).then(release).then(author).expect(not(s.authored))
+  run cancelledTapTest = init.then(author).then(press).then(cancel).then(author).expect(not(s.authored))
+  run reusedContactTest = init.then(author).then(press).then(release).then(press).then(cancel)
+    .then(author).expect(s.authored == RETAINS_TAP)
+  run suppressedTapTest = init.then(author).then(press).then(release).then(suppress)
+    .then(author).expect(not(s.authored))
+}
+
+module touch_button_sampling_current { import touch_button_sampling(RETAINS_TAP = false).* }
+module touch_button_sampling_fixed { import touch_button_sampling(RETAINS_TAP = true).* }

@@ -222,6 +222,7 @@ export const createShared = () => {
   function clearHeldKeysOnFocusLoss(): void {
     if (_activeHeldKeys) _activeHeldKeys.clear();
     _recentlyPressedKeys.clear();
+    page().VirtualGamepad?.clearBufferedButtons();
   }
 
   function ensureKeyTrackingListeners(): void {
@@ -567,6 +568,26 @@ export const createShared = () => {
     disableEJSInput(label);
   }
 
+  const inputPageFocused = (): boolean =>
+    typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus();
+  const inputPageVisible = (): boolean => typeof document === 'undefined' || !document.hidden;
+  const emulatorDialogOpen = (): boolean => {
+    const ejs = page().EJS_emulator;
+    return !!(ejs?.settingsMenuOpen || ejs?.isPopupOpen?.());
+  };
+  const touchInputBlocked = (dialogOpen: boolean): boolean => {
+    const { EJS_emulator: ejs, _kn_ejsTouchDisabled: ejsTouchDisabled } = page();
+    // The toolbar only blocks touch when EmulatorJS owns the touch controls.
+    const menu = ejs?.elements?.menu;
+    return dialogOpen || !!(!ejsTouchDisabled && menu && !menu.classList.contains('ejs_menu_bar_hidden'));
+  };
+  const canBufferTouchButtons = (): boolean =>
+    inputPageFocused() &&
+    inputPageVisible() &&
+    !pageState().remapActive &&
+    !page().EJS_emulator?.paused &&
+    !touchInputBlocked(emulatorDialogOpen());
+
   // ── readLocalInput(playerSlot, keyMap, heldKeys) ───────────────────────
   // Reads keyboard, gamepad, and virtual-gamepad (touch) state and returns
   // an input object { buttons, lx, ly, cx, cy }.
@@ -574,12 +595,19 @@ export const createShared = () => {
   //   keyMap:     keyboard keyCode→button-index map (from setupKeyTracking)
   //   heldKeys:   Set of currently-held keyCodes
 
-  const readLocalInput = (playerSlot: number, keyMap: KeyMap | null | undefined, heldKeys: Set<number>): WireInput => {
+  const readLocalInput = (
+    playerSlot: number,
+    keyMap: KeyMap | null | undefined,
+    heldKeys: Set<number>,
+    authorFrame = false,
+  ): WireInput => {
     const input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-    const pageFocused =
-      typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus();
+    const pageFocused = inputPageFocused();
 
     const state = pageState();
+    const virtualPad = page().VirtualGamepad;
+    const pageVisible = inputPageVisible();
+    if (state.remapActive || !pageFocused || !pageVisible) virtualPad?.clearBufferedButtons();
     // Suppress all input while remap wizard is active
     if (state.remapActive) return { ...ZERO_INPUT };
 
@@ -644,17 +672,16 @@ export const createShared = () => {
 
     // 3. Touch/virtual gamepad (mobile)
     const touch = state.touchInput;
-    const { EJS_emulator: ejs, _kn_ejsTouchDisabled: ejsTouchDisabled } = page();
-    // The EmulatorJS toolbar can reopen during play. Its visibility only
-    // controls touch input when EmulatorJS owns the touch controls.
-    const ejsDialogOpen = ejs?.settingsMenuOpen || ejs?.isPopupOpen?.();
-    const ejsTouchToolbarOpen =
-      !ejsTouchDisabled && ejs?.elements?.menu && !ejs.elements.menu.classList.contains('ejs_menu_bar_hidden');
-    if (ejsDialogOpen || ejsTouchToolbarOpen) {
+    const ejsDialogOpen = emulatorDialogOpen();
+    const touchBlocked = touchInputBlocked(ejsDialogOpen);
+    if (touchBlocked) {
+      virtualPad?.clearBufferedButtons();
       for (const ck in touch) {
         if (Object.hasOwn(touch, ck)) touch[ck] = 0;
       }
     }
+    const pressedTouch =
+      authorFrame && pageFocused && pageVisible && !touchBlocked ? virtualPad?.takeBufferedButtons() : undefined;
 
     // Touch left stick: only if no gamepad/keyboard axis input
     const TOUCH_ABS_DEADZONE = 3500;
@@ -680,7 +707,7 @@ export const createShared = () => {
     for (const ti in touch) {
       const idx = parseInt(ti, 10);
       if (idx >= 16 && idx <= 19) continue; // left stick handled above
-      const val = touch[idx];
+      const val = touch[idx] || (pressedTouch?.has(idx) ? 1 : 0);
       if (!val) continue;
       if (idx < 16) {
         input.buttons |= 1 << idx;
@@ -806,6 +833,7 @@ export const createShared = () => {
     waitForEmulator: waitForEmulator,
     resetBootState: resetBootState,
     readLocalInput: readLocalInput,
+    canBufferTouchButtons,
     createStickDeadband,
     genEpoch,
     disableEJSInput: disableEJSInput,

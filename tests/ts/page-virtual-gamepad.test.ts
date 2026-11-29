@@ -591,8 +591,7 @@ test('random touch sessions leave the same values and the same page as the old s
     const newPad = startVirtualGamepad(newPageHost);
     assert.deepEqual(
       Object.keys(newPad).sort(),
-      Object.keys(oldPad).sort(),
-      'window.VirtualGamepad has the same members',
+      [...Object.keys(oldPad), 'clearBufferedButtons', 'takeBufferedButtons'].sort(),
     );
 
     const down = new Set<number>();
@@ -995,4 +994,41 @@ test('on a page: a tap, a drag, two fingers, hiding and taking the controls away
   assert.equal(host.overlay(), null);
   assert.equal(host.game.style.margin, '');
   assert.deepEqual(host.logs, ['[virtual-gamepad] initialized', '[virtual-gamepad] destroyed']);
+});
+
+test('Rollback retains a virtual tap for one input frame and discards cancelled and cleared presses', () => {
+  const host = newPage(LAYOUTS[0] ?? assert.fail('no layouts'));
+  const pad = startVirtualGamepad(host);
+  pad.init();
+  const values = host.KNState?.touchInput ?? assert.fail('no touchInput');
+  const shield = host
+    .overlay()
+    ?.querySelectorAll('.vgp-z')
+    .find((el) => host.boxOf(el).width > 0);
+  const box = host.boxOf(shield ?? assert.fail('no shield button'));
+  const touch = { identifier: 1, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+
+  assert.equal(pad.takeBufferedButtons(), undefined);
+  host.touch('touchstart', [touch]);
+  host.touch('touchend', [touch]);
+  assert.equal(values[12], 0);
+  host.touch('touchstart', [touch]);
+  host.touch('touchcancel', [touch]);
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [touch]);
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
+  host.touch('touchend', [touch]);
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [touch]);
+  host.touch('touchend', [touch]);
+  pad.setVisible(false);
+  pad.setVisible(true);
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [touch]);
+  host.touch('touchcancel', [touch]);
+  assert.equal(pad.takeBufferedButtons(), undefined);
 });

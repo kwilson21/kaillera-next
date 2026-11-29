@@ -5,6 +5,7 @@
  * not exist yet at that point.
  */
 import type { WireInput } from '../input-wire.ts';
+import type { VirtualGamepad } from './virtual-gamepad/gamepad.ts';
 
 /** The WASM core's exports the shared utilities call. */
 export interface EmulatorModule {
@@ -41,6 +42,7 @@ export interface Emulator {
   controls?: Record<string, Record<string, ControlBinding | null | undefined> | undefined>;
   touch?: boolean;
   virtualGamepad?: HTMLElement;
+  paused?: boolean;
   settingsMenuOpen?: boolean;
   isPopupOpen?: () => boolean;
   elements?: { menu?: Element; parent?: HTMLElement };
@@ -57,6 +59,7 @@ export interface SharedGlobals {
   EJS_cheats?: string[];
   /** web/static/gamepad-manager.js */
   GamepadManager?: { readGamepad: (slot: number) => WireInput | null | undefined };
+  VirtualGamepad?: VirtualGamepad;
   /** web/static/api-sandbox.js */
   APISandbox?: { overrideGetGamepads?: (read: () => Gamepad[]) => void };
   /** The boot trace play.js installs. */

@@ -637,14 +637,16 @@ done
 $QUINT run "$CONSENT" --main=capture_consent_current --invariant=allHold \
   --max-samples=1000 --max-steps=25 --backend="$BACKEND"
 
-# Local controller discovery, seat changes and key remaps across engine lifetimes.
+# Local controller assignment, key remaps and virtual button sampling.
 LOCAL_INPUT=specs/local_input.qnt
 $QUINT typecheck "$LOCAL_INPUT"
-for variant in local_input_current local_input_previous; do
+for variant in local_input_current local_input_previous touch_button_sampling_current touch_button_sampling_fixed; do
   $QUINT test "$LOCAL_INPUT" --main="$variant" --backend="$BACKEND"
 done
 $QUINT run "$LOCAL_INPUT" --main=local_input_current --invariant=allHold \
   --max-samples=2000 --max-steps=30 --backend="$BACKEND"
+$QUINT run "$LOCAL_INPUT" --main=touch_button_sampling_fixed --invariant=bufferedOnlyWhileEnabled \
+  --max-samples=1000 --max-steps=20 --backend="$BACKEND"
 
 # ── Inputs on the unreliable channel, and the switch to the reliable one ────
 INPUTS=specs/input_transport.qnt

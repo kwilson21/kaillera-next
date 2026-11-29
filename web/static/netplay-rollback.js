@@ -6176,6 +6176,7 @@
   // Every slot's entry in the table, when the input timeline starts over (a
   // new match, stop).
   const _resetInputMaps = () => {
+    window.VirtualGamepad?.clearBufferedButtons();
     _cancelEscalationClock();
     _recovery.resetAll();
     _keptSlotFirstInputAt.clear();
@@ -16720,6 +16721,7 @@
   const LIFECYCLE_RESYNC_INPUT_GUARD_MS = 5000;
   const LIFECYCLE_RESYNC_PENDING_TIMEOUT_MS = 15000;
   const _releaseLocalFocusInput = () => {
+    window.VirtualGamepad?.clearBufferedButtons();
     const hadKeys = _heldKeys.size > 0;
     _heldKeys.clear();
 
@@ -17882,6 +17884,7 @@
   };
 
   const stopSync = () => {
+    window.VirtualGamepad?.clearBufferedButtons();
     _phase = PHASE_STOPPED;
     _cancelEscalationClock();
     _cancelResyncDeadline();
@@ -19164,10 +19167,15 @@
       suppressLateJoinBootstrapInput ||
       suppressEjsPausedInput ||
       suppressResumeGuardInput;
-    if (inputSuppressed || joinHoldsOwnInput) _trainingCapture?.pause();
+    if (inputSuppressed || joinHoldsOwnInput) {
+      window.VirtualGamepad?.clearBufferedButtons();
+      _trainingCapture?.pause();
+    }
     let localInput = _localInputs[_frameNum];
     if (!hadLocalInputForFrame) {
-      const input = _cloneInput(_deadbandStick(inputSuppressed ? KNShared.ZERO_INPUT : readLocalInput()));
+      const input = _cloneInput(
+        _deadbandStick(inputSuppressed ? KNShared.ZERO_INPUT : readLocalInput(!joinHoldsOwnInput)),
+      );
       if (!inputSuppressed && !joinHoldsOwnInput) _trainingCapture?.authored(input);
       const delayedInput = _applyExtraInputDelay(input);
       localInput = joinHoldsOwnInput ? _cloneInput(KNShared.ZERO_INPUT) : delayedInput;
@@ -21207,7 +21215,8 @@
     _syncLog('hooked EJS simulateInput for touch capture');
   };
 
-  const readLocalInput = () => KNShared.readLocalInput(_playerSlot, _p1KeyMap, _heldKeys);
+  const readLocalInput = (authorFrame = false) =>
+    KNShared.readLocalInput(_playerSlot, _p1KeyMap, _heldKeys, authorFrame);
 
   // See KNShared.createStickDeadband: held-stick jitter would otherwise
   // mispredict every frame now that the C engine matches predictions exactly.
@@ -23695,6 +23704,7 @@
     pauseTick: () => {
       if (!_externalTickPaused) {
         _externalTickPaused = true;
+        window.VirtualGamepad?.clearBufferedButtons();
         // Reset the deadline so we don't try to "catch up" on the lost time.
         _tickNextAt = performance.now() + TICK_TARGET_MS;
         _syncLog('external tick paused');

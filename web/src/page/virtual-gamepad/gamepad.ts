@@ -80,6 +80,7 @@ export interface PadElement {
 /** The part of `window` the controls use. */
 export interface VirtualGamepadHost {
   readonly KNDiag?: Pick<Diagnostics, 'notePadTouch'>;
+  readonly KNShared?: { readonly canBufferTouchButtons: () => boolean };
   /** Read on every touch, so the engines and the controls always share the object that is there now. */
   readonly KNState?: { readonly touchInput?: PageState['touchInput'] | undefined } | undefined;
   readonly document: {
@@ -100,6 +101,9 @@ export interface VirtualGamepad {
   readonly destroy: () => void;
   /** Hide the controls while a physical pad is connected, or show them again. Hiding sets every touch value to 0. */
   readonly setVisible: (visible: boolean) => void;
+  /** Enable retention and consume unread button presses when Rollback authors a frame. */
+  readonly takeBufferedButtons: () => ReadonlySet<number> | undefined;
+  readonly clearBufferedButtons: () => void;
 }
 
 /** The controls for one page. Nothing is built until `init` is called. */
@@ -115,6 +119,11 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   let stickCenter: Point | null = null;
   /** Every other finger that is down, with the input indices it is pressing. */
   let buttonTouches = new Map<number, ReadonlySet<number>>();
+  // Keep completed taps separate so a cancelled contact with a reused ID cannot erase one.
+  let bufferedButtons: { active: Map<number, number>; completed: Set<number> } | undefined;
+  const clearBufferedButtons = (): void => {
+    bufferedButtons = undefined;
+  };
 
   // KNState.touchInput is the canonical touch state object. The controls and
   // the engines read and write it directly; no reference to it is kept.
@@ -198,7 +207,12 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       buttonTouches.set(touch.identifier, new Set([index]));
       setButtonActive(index, true);
       const values = touchValues();
-      if (values) values[index] = 1;
+      if (!values) continue;
+      if (bufferedButtons && !values[index]) {
+        if (host.KNShared?.canBufferTouchButtons() === false) clearBufferedButtons();
+        else bufferedButtons.active.set(touch.identifier, index);
+      }
+      values[index] = 1;
     }
   };
 
@@ -230,7 +244,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   };
 
   /** A finger lifted, or the browser took the touch away: both let go of everything the finger held. */
-  const onTouchEnd = (event: PadTouchEvent): void => {
+  const onTouchEnd = (event: PadTouchEvent, cancelled = false): void => {
     event.preventDefault();
     for (const touch of event.changedTouches) {
       if (touch.identifier === stickTouch) {
@@ -249,6 +263,11 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       const held = buttonTouches.get(touch.identifier);
       if (held === undefined) continue;
       buttonTouches.delete(touch.identifier);
+      const pending = bufferedButtons?.active.get(touch.identifier);
+      if (bufferedButtons && pending !== undefined) {
+        bufferedButtons.active.delete(touch.identifier);
+        if (!cancelled) bufferedButtons.completed.add(pending);
+      }
       const values = touchValues();
       for (const index of held) {
         if (values) values[index] = 0;
@@ -259,7 +278,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
 
   const onTouchCancel = (event: PadTouchEvent): void => {
     host.KNDiag?.notePadTouch('cancel');
-    onTouchEnd(event);
+    onTouchEnd(event, true);
   };
 
   const createOverlay = (): void => {
@@ -326,6 +345,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   };
 
   const clearState = (): void => {
+    clearBufferedButtons();
     const values = touchValues();
     if (!values) return;
     for (const key of Object.keys(values)) {
@@ -334,6 +354,18 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   };
 
   return {
+    takeBufferedButtons: () => {
+      if (!overlay || overlay.style.display === 'none') return undefined;
+      bufferedButtons ??= { active: new Map(), completed: new Set() };
+      const { active, completed } = bufferedButtons;
+      if (!active.size && !completed.size) return undefined;
+      const pressed = new Set(completed);
+      for (const index of active.values()) pressed.add(index);
+      active.clear();
+      completed.clear();
+      return pressed;
+    },
+    clearBufferedButtons,
     init: () => {
       if (overlay) return;
       createOverlay();
