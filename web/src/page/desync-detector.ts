@@ -24,6 +24,7 @@ import {
   encodePackedDesyncDigest,
   PACKED_DIGEST_TYPE,
   type DesyncDigest,
+  type PackedDesyncDigest,
 } from '../desync-digest.ts';
 import { FIELD_COUNT, MATCH_PHASE_FIELD, fieldName, fieldsToFlag, slotForField } from '../desync-fields.ts';
 
@@ -494,9 +495,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
     }
   };
 
-  // A peer's digest is JSON from another browser. It is decoded with
-  // decodeDesyncDigest (web/src/desync-digest.ts, an Effect Schema) before
-  // anything reads it; anything that does not fit is dropped.
+  // Both wire formats are decoded before the detector uses their field hashes.
   const ingestPeerDigest = (peerId: string, payload: DesyncDigest | null): void => {
     if (!payload) {
       if (!malformedDigestLogged) {
@@ -719,7 +718,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       ingestPeerDigest(peerId, decodeDesyncDigest(payload));
     },
 
-    onPackedPeerDigest(peerId: string, payload: unknown): void {
+    onPackedPeerDigest(peerId: string, payload: PackedDesyncDigest): void {
       ingestPeerDigest(peerId, decodePackedDesyncDigest(payload));
     },
 

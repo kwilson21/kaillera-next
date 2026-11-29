@@ -373,9 +373,12 @@ test('packed digests reject invalid Base64, replay masks and trailing words', ()
   const packet = encodePackedDesyncDigest({ frame: 37, hashes, replayMeta });
   assert.ok(packet);
   const message = JSON.parse(packet);
-  assert.equal(decodePackedDesyncDigest({ ...message, data: '////' }), null);
-  assert.equal(decodePackedDesyncDigest({ ...message, data: message.data.replace(/^./, '!') }), null);
-  assert.equal(decodePackedDesyncDigest({ ...message, type: 'digest' }), null);
+  assert.notEqual(checkPeerText('lockstep', JSON.stringify({ ...message, data: '////' })).issue, null);
+  assert.notEqual(
+    checkPeerText('lockstep', JSON.stringify({ ...message, data: message.data.replace(/^./, '!') })).issue,
+    null,
+  );
+  assert.notEqual(checkPeerText('lockstep', JSON.stringify({ ...message, type: 'digest' })).issue, null);
   const bytes = Buffer.from(message.data, 'base64');
   assert.equal(
     decodePackedDesyncDigest({ type: PACKED_DIGEST_TYPE, data: bytes.subarray(0, -4).toString('base64') }),

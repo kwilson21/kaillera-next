@@ -60,7 +60,7 @@ export const PackedDesyncDigest = Schema.Struct({
     Schema.isPattern(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
   ),
 });
-const readPacked = Schema.decodeUnknownOption(PackedDesyncDigest);
+export type PackedDesyncDigest = typeof PackedDesyncDigest.Type;
 const isWord = (word: number) => Number.isInteger(word) && word >= 0 && word <= 0xffffffff;
 
 const appendChanges = (words: number[], base: readonly number[], values: readonly number[]) => {
@@ -111,10 +111,8 @@ export const encodePackedDesyncDigest = ({ frame, hashes, replayMeta }: DesyncDi
   return JSON.stringify({ type: PACKED_DIGEST_TYPE, data: btoa(String.fromCharCode(...new Uint8Array(view.buffer))) });
 };
 
-export const decodePackedDesyncDigest = (message: unknown): DesyncDigest | null => {
-  const packed = Option.getOrNull(readPacked(message));
-  if (!packed) return null;
-  const bytes = Uint8Array.from(atob(packed.data), (char) => char.charCodeAt(0));
+export const decodePackedDesyncDigest = ({ data }: PackedDesyncDigest): DesyncDigest | null => {
+  const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
   if (bytes.length < DIGEST_WORDS * WORD_BYTES || bytes.length % WORD_BYTES !== 0) return null;
   const view = new DataView(bytes.buffer);
   const words = Array.from({ length: bytes.length / WORD_BYTES }, (_, i) => view.getUint32(i * WORD_BYTES, true));
