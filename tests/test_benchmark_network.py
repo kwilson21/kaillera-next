@@ -79,7 +79,12 @@ def test_matrix_records_served_identity_and_stops_after_a_change(
         ],
     )
     monkeypatch.setattr(
-        benchmark.subprocess, "check_output", lambda *args, **kwargs: "harness-checkout"
+        benchmark,
+        "harness_identity",
+        lambda output: {
+            "harness_commit": "harness-checkout",
+            "harness_changes_sha256": "a",
+        },
     )
 
     def run_trial(*args):
@@ -98,3 +103,26 @@ def test_matrix_records_served_identity_and_stops_after_a_change(
     assert report["trials"] == [
         {"exit": 0, "engine_error": "The Rollback server changed during the matrix"}
     ]
+
+
+def test_harness_identity_covers_indirect_and_untracked_sources(monkeypatch, tmp_path):
+    monkeypatch.setattr(benchmark, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    untracked = tests / "new-helper.mjs"
+    untracked.write_bytes(b"original")
+    git_data = {
+        "rev-parse": b"fixed-head",
+        "diff": b"",
+        "ls-files": b"tests/new-helper.mjs\0",
+    }
+    monkeypatch.setattr(
+        benchmark.subprocess, "check_output", lambda args, cwd: git_data[args[1]]
+    )
+    original = benchmark.harness_identity(tmp_path / "out")
+    git_data["diff"] = b"diff --git a/tests/hash-lag.mjs b/tests/hash-lag.mjs"
+    changed = benchmark.harness_identity(tmp_path / "out")
+    assert changed != original
+    assert changed["harness_commit"] == original["harness_commit"]
+    untracked.write_bytes(b"changed")
+    assert benchmark.harness_identity(tmp_path / "out") != changed
