@@ -181,10 +181,9 @@
  * LATE_JOIN_DROP_STATE=1, close the joiner's signaling at the first state
  * delivery and require the joiner to reconnect and complete admission.
  *
- * SCREEN_SIZE: the core's render size (default 320x240, the core's own
- *   default is 640x480). Four emulators on software GL are what stops pages
- *   for seconds in a cloud container; a quarter of the pixels is a quarter
- *   of that work. It changes what is drawn, not what is emulated.
+ * SCREEN_SIZE: set the core's 4:3 render size, for example 320x240. Omit
+ *   it to use the game's default. The summary records each peer's core
+ *   setting, and an explicit request must apply on every peer.
  *
  * Each page reads a frame's hashes its engine's rollback window + 1 frames
  * behind the newest frame, the first frame no rollback can rewrite
@@ -269,7 +268,7 @@ const CANVAS_CADENCE_SLOT = process.env.CANVAS_CADENCE_SLOT;
 const OUT = process.env.OUT || '/tmp/rb-mesh';
 const HEADLESS = process.env.HEADED !== '1';
 const CHROMIUM_GPU = process.env.CHROMIUM_GPU === '1';
-const SCREEN_SIZE = process.env.SCREEN_SIZE || '320x240';
+const SCREEN_SIZE = process.env.SCREEN_SIZE || null;
 // The guest's own deadline on a resync request (netplay-rollback.js).
 const RESYNC_REQUEST_TIMEOUT_MS = 8000;
 // The held answer, then its catch-up.
@@ -311,7 +310,8 @@ if (CANVAS_CADENCE_SLOT !== undefined) {
 const BROWSERS = process.env.BROWSERS?.split(',') ?? Array.from({ length: PLAYERS }, () => 'chromium');
 if (BROWSERS.length !== PLAYERS || BROWSERS.some((name) => name !== 'chromium' && name !== 'webkit'))
   fail('BROWSERS requires one chromium or webkit entry per player');
-if (!/^\d+x\d+$/.test(SCREEN_SIZE)) fail(`SCREEN_SIZE=${SCREEN_SIZE} invalid: WIDTHxHEIGHT, e.g. 320x240`);
+if (SCREEN_SIZE && !/^\d+x\d+$/.test(SCREEN_SIZE))
+  fail(`SCREEN_SIZE=${SCREEN_SIZE} invalid: WIDTHxHEIGHT, e.g. 320x240`);
 for (const [name, v] of Object.entries({ LAT, JITTER, LINK_KBPS, BATTLE_SECONDS, MENU_TIMEOUT_S, CATCH_UP_MS })) {
   if (!(Number.isFinite(v) && v >= 0)) fail(`${name}=${process.env[name]} invalid: a finite number >= 0`);
 }
@@ -449,9 +449,19 @@ const mkPage = async (name, browser) => {
         }),
     });
   });
-  await ctx.addInitScript((size) => {
-    window.EJS_defaultOptions = Object.assign(window.EJS_defaultOptions || {}, { 'mupen64plus-43screensize': size });
-  }, SCREEN_SIZE);
+  if (SCREEN_SIZE) {
+    await ctx.addInitScript((size) => {
+      // Game startup replaces the options object before EmulatorJS reads it.
+      let options;
+      Object.defineProperty(window, 'EJS_defaultOptions', {
+        configurable: true,
+        get: () => options,
+        set: (next) => {
+          options = { ...next, 'mupen64plus-43screensize': size };
+        },
+      });
+    }, SCREEN_SIZE);
+  }
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name}] pageerror ${e.message}`));
   return page;
@@ -1602,6 +1612,10 @@ const P = await Promise.all(
       battleEnd: { frame: window.__mesh.lastR, at: performance.now() },
       tickProfile: window.__knTickProfile?.length ? window.knTickProfileSummary(1200) : null,
       canvasCadence: window.NetplayRollback.getCanvasCadence(),
+      screenSize: (() => {
+        const options = window.EJS_emulator?.gameManager?.getCoreOptions?.();
+        return options?.match(/^mupen64plus-43screensize\|(\d+x\d+);/m)?.[1] ?? null;
+      })(),
       nativeInputs: window.__knNativeInputObserver?.export() ?? null,
       missingRecipientWire: window.__meshMissingRecipient ?? null,
       rosterHold: window.__meshRosterHold ?? null,
@@ -2591,7 +2605,9 @@ const summary = {
     inits: x.hashLag?.inits ?? [],
     ticksWithoutLag: x.ticksWithoutLag,
   })),
-  screenSize: SCREEN_SIZE,
+  requestedScreenSize: SCREEN_SIZE,
+  screenSize: H.screenSize,
+  screenSizes: P.map((peer) => peer.screenSize),
   battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence }, slot) => {
     const start = battleStart[slot];
     const elapsed = battleEnd.at - start.at;
@@ -2625,6 +2641,10 @@ const summary = {
 if (hostEnd) summary.hostEnd = hostEnd;
 fs.writeFileSync(`${OUT}/summary.json`, JSON.stringify(summary, null, 2));
 console.log(JSON.stringify(summary, null, 2));
+
+if (SCREEN_SIZE && summary.screenSizes.some((size) => size !== SCREEN_SIZE)) {
+  fail(`SCREEN_SIZE=${SCREEN_SIZE} not applied on every peer: ${JSON.stringify(summary.screenSizes)}`);
+}
 
 const failed =
   dropLinkProblems.length > 0 ||
