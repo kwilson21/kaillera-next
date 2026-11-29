@@ -20,7 +20,7 @@ Reuse paired baseline verification, disjoint holdouts, gameplay and work budgets
 | Network baseline lab | The two-player harness uses scripted controllers and aggregates application RTT quantiles, battle-window counters and tick-profile samples. The harness runs separately from the shipped page. | Lab browser memory and operator-local harness outputs. Run with a local server and local database. Network summary fields contain numeric aggregates and a delay label. Existing harness logs and screenshots are separate artifacts. Delete the lab output directory and local database when the experiment no longer needs them. |
 | Proposed local inference | Coarse link features and recent classifications would live in per-peer browser memory. Reset on transport replacement or match end and omit invalid startup, visibility, replay and recovery intervals from ordinary scoring. | Browser process only. Keep feature vectors, labels and recommendations out of existing diagnostics, storage, signaling and analytics. No centralized network dataset is enabled. |
 
-Application RTT includes scheduling on both browsers. An IQR filter is useful for baseline delay but can discard the tail relevant to instability. Evaluate a selected ICE candidate-pair RTT where present, without reading or retaining candidate addresses or IDs. DataChannel message totals and redundancy counters cannot measure underlying network packet loss. Measure fast-path delivery gaps and burst lengths only if redundancy-aware application counters or a narrowly scoped probe can estimate them. Treat that signal as application delivery, with a missing value when unsupported. The selected ICE pair RTT is based on STUN connectivity checks. [WebRTC Statistics API](https://www.w3.org/TR/webrtc-stats/#dom-rtcicecandidatepairstats-currentroundtriptime) Validate arrival spacing against sender cadence and local visibility, CPU step cost and scheduler gaps. Keep performance attribution and network classification separate. Count rollback work, depth, stalling and recovery as outcomes and only use past windows of these signals as predictive features.
+Application RTT includes scheduling on both browsers. An IQR filter is useful for baseline delay but can discard the tail relevant to instability. Evaluate a selected ICE candidate-pair RTT where present. The lab reads candidate references to find the pair and exports only candidate types and RTT. DataChannel message totals and redundancy counters cannot measure underlying network packet loss. Measure fast-path delivery gaps and burst lengths only if redundancy-aware application counters or a narrowly scoped probe can estimate them. Treat that signal as application delivery, with a missing value when unsupported. The selected ICE pair RTT is based on STUN connectivity checks. [WebRTC Statistics API](https://www.w3.org/TR/webrtc-stats/#dom-rtcicecandidatepairstats-currentroundtriptime) Validate arrival spacing against sender cadence and local visibility, CPU step cost and scheduler gaps. Keep performance attribution and network classification separate. Count rollback work, depth, stalling and recovery as outcomes and only use past windows of these signals as predictive features.
 
 If local results justify centralized improvement, add a separate, default-off, versioned grant and update the privacy notice before enabling any upload. Define and test an allowlisted aggregate schema, authorized session scope, access and revocation, storage cap, retention and physical deletion with an in-flight withdrawal race test. Choose retention from the evaluation cycle and document it before deployment. Keep chat, ROM data, input values, screenshots, addresses and unrelated identifiers outside the schema. Existing consent for input prediction, diagnostics or images gives no network-training grant.
 
@@ -173,6 +173,34 @@ To add real-ROM evaluation, run the matrix with `--quality-windows --config dual
 The simulator held out five entire scenario families with 560 graded windows and 140 device controls. It uses the same message scheduler as the browser harness and derives potential replay and stall from deadlines. It does not reproduce actual input correction, engine pacing or SCTP. The lossy-network heuristic abstained on 135 of 140 synthetic CPU windows, but every candidate graded both CPU windows in the real-ROM check. Two-window hysteresis reduced the heuristic's changes from 15 to five across 427 adjacent windows with stable truth. Inference timings are Python measurements on one Mac, and serialized artifact size does not include browser memory.
 
 Five second-pilot real-ROM trials passed integrity at full hash coverage. The long blackout stayed near 20 fps and had no sampled input stalls. Adding forward progress correctly marked both windows Poor in that controlled condition. A stronger blackout produced six guest integrity events and failed admission despite zero mismatches in the 140 finalized hashes it could compare. The valid real-ROM windows cover Good, Fair and Poor. No candidate qualified. The synthetic accuracy gains did not transfer to the measured browser outcomes. Separate CPU pressure from network effects and broaden the real-ROM outcome set before considering another fit.
+
+### Packet-layer and device controls
+
+Point the loopback game server at a disposable local TURN service. `BENCH_PACKET_RELAY=1` makes each browser use relay-only ICE and verifies the chosen path. Keep `LAT=0 JITTER=0` to isolate the Linux relay's packet shaping. Set a fresh qdisc handle for each trial and save `tc -s qdisc show dev eth0` before and after it. The loss and burst profiles used `delay 20ms loss random 2% 0%` and `delay 20ms loss gemodel 0.7% 30% 100% 0%`, respectively. Use `seed 6812` for the qdisc and the following browser trial. [iproute2 netem guide](https://github.com/iproute2/iproute2/blob/main/man/man8/tc-netem.8)
+
+```sh
+KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 \
+  NETWORK_BASELINE=1 NETWORK_QUALITY_WINDOWS=1 BENCH_PACKET_RELAY=1 \
+  BENCH_FRAME_DELAY=4 BENCH_TRANSPORT=dual LAT=0 JITTER=0 \
+  NETWORK_SEED=6812 BATTLE_SEED=6812 BATTLE_SECONDS=22 \
+  KN_QUERY='&knperf=light&tickProfile=1' OUT=/tmp/kn-relay-trial \
+  node tests/rb-two-player.mjs
+```
+
+The two real-ROM peers ran Chromium 158 on one Apple Silicon Mac. The midpoint ICE sample belongs to the early observation. Each trial verified the selected relay on both peers at the midpoint and end, with full coverage of the finalized battle hashes below. The packet count covers the relay's egress throughout the trial.
+
+| Relay condition | Dropped / attempted packets | Midpoint ICE RTT, host / guest | Battle fps, host / guest | Matching finalized frames |
+| --- | ---: | ---: | ---: | ---: |
+| 20 ms fixed | 0 / 10,470 | 46 / 42 ms | 19.6 / 19.2 | 454 |
+| Same, 4× guest slowdown | 0 / 11,627 | 43 / 43 ms | 19.4 / 19.2 | 459 |
+| 60 ms with 35 ms normal jitter | 0 / 16,922 | 107 / 54 ms | 28.1 / 28.1 | 670 |
+| Same, 4× guest slowdown | 0 / 18,522 | 168 / 96 ms | 35.9 / 35.6 | 818 |
+| 20 ms with random loss | 269 / 14,774 | 43 / 44 ms | 28.3 / 28.3 | 670 |
+| 20 ms with burst loss | 390 / 16,341 | 41 / 42 ms | 40.7 / 40.7 | 931 |
+
+The observed packet loss barely changed the ICE RTT. Use the RTT as a timing feature. Host contention varied substantially across the six trials, with high normal-step tail costs even on the steady link. Both steady-link windows received Poor under the current outcome rule, making this batch unsuitable for fitting or attributing fps changes to the network. Repeat with a quiet device baseline and measure sender cadence alongside received delivery before another fit.
+
+An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
 ## Milestones and acceptance
 

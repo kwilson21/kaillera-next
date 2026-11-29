@@ -693,6 +693,8 @@
  * start boundary. The harness requires the actual delay on both peers to match.
  * BENCH_DELAY_POLICY=shadow|apply evaluates the start-only candidate.
  * Shadow only records it. Apply changes the host's delay in the loopback lab.
+ * BENCH_PACKET_RELAY=1 forces relay-only ICE and verifies the selected path.
+ * Use a local TURN service for packet-layer experiments.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
  * BENCH_FAST_LOSS_RATE starts a loss burst per eligible fast message with that
  * probability, and BENCH_FAST_BURST_LENGTH sets its length (default one).
@@ -752,6 +754,8 @@ const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
+const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
+if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (
   BENCH_FRAME_DELAY !== null &&
@@ -1920,6 +1924,7 @@ const mkPage = async (
     kbps: LINK_KBPS,
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
     measureArrival: NETWORK_BASELINE,
+    forceRelay: BENCH_PACKET_RELAY,
     inputFault: INPUT_FAULT
       ? {
           seed: (NETWORK_SEED ^ 0x517c6f21) + Number(name === 'guest'),
@@ -3801,8 +3806,9 @@ if (inBattle) {
     await host.waitForTimeout(halfBattleMs);
     await Promise.all(
       [host, guest].map((page) =>
-        page.evaluate(() => {
+        page.evaluate(async () => {
           const W = window.__tp;
+          const relayPath = await window.__knLink.packetRelayPath?.();
           const at = performance.now();
           const profile = window.__knTickProfile ?? [];
           const samples = profile.filter((tick) => tick.at >= W.fpsWindowStart.t).length;
@@ -3812,6 +3818,7 @@ if (inBattle) {
             frame: W.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
             snapshot: W.networkSnapshot(),
             arrivalGaps: window.__knLink.inputArrival.summarize(),
+            relayPath,
             normalStepP95Ms: summary?.normal.step.p95 ?? null,
             timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
           };
@@ -4953,6 +4960,9 @@ const linkReport = (() => {
   };
 })();
 
+const packetRelayPath = (page) => page.evaluate(() => window.__knLink.packetRelayPath());
+const packetRelayPaths = BENCH_PACKET_RELAY ? await Promise.all([packetRelayPath(host), packetRelayPath(guest)]) : null;
+
 const networkBaselineOf = (peer, fps) => {
   if (!peer.networkBaseline) return null;
   const { start, end, profile, replaySteps, arrivalGaps } = peer.networkBaseline;
@@ -5125,6 +5135,7 @@ if (NETWORK_BASELINE) {
     host: networkBaselineOf(H, gameFps.host),
     guest: networkBaselineOf(G, gameFps.guest),
   };
+  if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (QUALITY_WINDOWS) {
     summary.networkBaseline.qualityWindows = Object.fromEntries(
       Object.entries({ host: H, guest: G }).map(([role, peer]) => {
@@ -5967,6 +5978,13 @@ console.log(
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
+const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
+const packetRelayFailed =
+  packetRelayPaths &&
+  [...packetRelayPaths, ...observedRelayPaths].some(
+    (path) => path?.localType !== 'relay' || path.remoteType !== 'relay',
+  );
+if (packetRelayFailed) console.log('BENCH_PACKET_RELAY: both players must use nominated relay pairs');
 const delayRecommendationFailed =
   BENCH_DELAY_POLICY !== null &&
   (!H.delayRecommendation ||
@@ -5990,6 +6008,7 @@ if (baselineFailed)
   );
 const failed =
   qualityWindowsFailed ||
+  packetRelayFailed ||
   delayRecommendationFailed ||
   baselineFailed ||
   startLostFailed ||

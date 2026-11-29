@@ -89,7 +89,7 @@ export function createInputArrivalProbe(now) {
 }
 
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault, measureArrival },
+  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
@@ -109,6 +109,21 @@ export const networkInitScript = (
     random: seed === null ? Math.random : createSeededRandom(seed),
   });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
+  if (forceRelay) {
+    window.__knLink.packetRelayPath = async () => {
+      const peer = Object.values(window.NetplayRollback?._getPeers() ?? {}).find((entry) => entry.slot >= 0);
+      if (!peer?.pc) return null;
+      const report = await peer.pc.getStats();
+      const transport = [...report.values()].find((item) => item.type === 'transport' && item.selectedCandidatePairId);
+      const pair = report.get(transport?.selectedCandidatePairId);
+      if (!pair) return null;
+      return {
+        localType: report.get(pair.localCandidateId)?.candidateType ?? null,
+        remoteType: report.get(pair.remoteCandidateId)?.candidateType ?? null,
+        iceRttMs: Number.isFinite(pair.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null,
+      };
+    };
+  }
   const fault = inputFault ? createInputFault(inputFault, createSeededRandom) : null;
   const arrival = measureArrival ? createInputArrivalProbe(() => performance.now()) : null;
   if (arrival) window.__knLink.inputArrival = arrival;
@@ -129,7 +144,8 @@ export const networkInitScript = (
   const RealPC = window.RTCPeerConnection;
   window.RTCPeerConnection = new Proxy(RealPC, {
     construct(target, args, newTarget) {
-      const pc = Reflect.construct(target, args, newTarget);
+      const configured = forceRelay ? [{ ...args[0], iceTransportPolicy: 'relay' }] : args;
+      const pc = Reflect.construct(target, configured, newTarget);
       pc.addEventListener('datachannel', (e) => recordChannel(pc, e.channel));
       return pc;
     },
@@ -634,8 +650,8 @@ export const networkInitScript = (
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
 export const addNetworkInitScript = (
   ctx,
-  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false },
+  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false, forceRelay = false },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe});`,
   });

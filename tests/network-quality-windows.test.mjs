@@ -21,6 +21,7 @@ test('quality uses only future symptoms to label the early observation', () => {
         frame: 20,
         snapshot: { resyncs: 0, failedRollbacks: 0 },
         arrivalGaps: {},
+        relayPath: { localType: 'relay', remoteType: 'relay', iceRttMs: 11 },
         normalStepP95Ms: 3,
         timingCoverage: true,
       },
@@ -30,6 +31,7 @@ test('quality uses only future symptoms to label the early observation', () => {
   };
   const sample = networkQualityWindow(peer);
   assert.equal(sample.observation.rtt, earlyRtt);
+  assert.equal(sample.observation.iceRttMs, 11);
   assert.equal(sample.observation.autoDelayFrames, 1);
   assert.equal(sample.outcome.replayDepthP95, 2);
   assert.equal(sample.outcome.stallTimeouts, 0);
