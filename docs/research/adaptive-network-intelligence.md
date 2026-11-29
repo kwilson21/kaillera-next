@@ -248,6 +248,8 @@ A follow-up baseline reserves Unstable for severe gaps at or beyond the engine's
 
 Severity seed 6840 independently reproduced both 1.5-second blackout classifications. The deadline rule scored 2/4, versus 0/4 for the prior statistical rule and current delay label. Both versions of the cadence rule withheld both CPU control grades. The deadline rule still called the two Fair starvation outcomes Poor. Three accepted matches compared 2,622 finalized frames. A fourth, repeated 5.6-second hold failed admission with seven failed rollbacks and 15 guest integrity events. No accepted window in this panel represented Unstable.
 
+In a separate seed-6844 relay trial, a single 5.8-second egress blackout after the observation midpoint dropped 222 packets. The guest observed one resync, but the trial recorded 120 guest failed rollbacks, 84 gameplay and 40 game-state mismatches among 1,628 compared frames. Exclude this trial from classifier scoring. It tests the existing four-frame configuration under a severe fault, outside candidate delay selection.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
