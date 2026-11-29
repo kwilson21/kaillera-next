@@ -141,6 +141,8 @@ Four frames reduced configured input delay by 50 ms and 33.3 ms. Capture cadence
 
 The local `--input-timing` comparison measures elapsed time between sampling a scripted A-button edge and the first forward tick that writes it at the negotiated delay. It uses the existing native input trace and keeps only matched and unmatched counts and latency percentiles. The temporary marks contain a frame number and local clock value. A run with recovery, failed rollback, or fewer than five matches per peer cannot qualify. This interval excludes device sampling before the browser and rendering after the input write.
 
+At tail-jitter seed 6860, both four- and six-frame native matches sustained 60 fps and matched 2,874 finalized frames with full coverage. At four frames the host and guest medians were 66.07 and 66.45 ms. At six frames they were 99.47 and 98.77 ms. Each configuration matched five host and seven guest edges with none unmatched. Four frames increased total replay steps from 123 to 161, while the higher capture-gap p95 moved from 22.43 to 20.18 ms in this pair.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
