@@ -8,10 +8,10 @@ function tickDue(now: int, deadline: int, lastForwardAt: int): bool
 
 lemma tickDue_ensures(now: int, deadline: int, lastForwardAt: int)
   ensures ((((now as real) + 0.25) < (deadline as real)) ==> !(tickDue(now, deadline, lastForwardAt)))
-  ensures (tickDue(now, deadline, lastForwardAt) ==> (((now as real) + 0.25) >= ((lastForwardAt + 10) as real)))
+  ensures (tickDue(now, deadline, lastForwardAt) ==> (((now as real) + 0.25) >= ((lastForwardAt + 6) as real)))
 {
 }
 
-const MIN_FORWARD_GAP_MS: int := 10
+const MIN_FORWARD_GAP_MS: int := 6
 
 const CLOCK_TOLERANCE_MS: real := 0.25

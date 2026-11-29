@@ -106,6 +106,8 @@
  *     window.setInterval, installed via an init script, modeling a device
  *     whose timers drop to that rate. The native display callback can
  *     supply the missing wakes.
+ *   THROTTLE_GUEST_RAF=1   With THROTTLE_GUEST, also cap the guest's display
+ *     callbacks to half the normal rate, as WebKit can in Low Power Mode.
  *   MIN_GAME_FPS=<n>   Fail (exit 1) if either peer's measured game fps
  *     (frames advanced / wall seconds, from the last non-replay
  *     _kn_post_tick frame) drops below n, or is missing. The measurement
@@ -733,6 +735,7 @@ const OUT = process.env.OUT || '/tmp/two-player';
 const HOST_BROWSER = process.env.HOST_BROWSER || 'chromium';
 const GUEST_BROWSER = process.env.GUEST_BROWSER || 'chromium';
 const THROTTLE_GUEST = process.env.THROTTLE_GUEST === '1';
+const THROTTLE_GUEST_RAF = process.env.THROTTLE_GUEST_RAF === '1';
 const THROTTLE_GUEST_HZ = Number(process.env.THROTTLE_GUEST_HZ || 30);
 const HIDE_GUEST_MS = Number(process.env.HIDE_GUEST_MS || 0);
 const DROP_SIGNALING_MS = Number(process.env.DROP_SIGNALING_MS || 0);
@@ -962,6 +965,10 @@ for (const [name, value] of [
 }
 if (MIN_GAME_FPS !== null && !(Number.isFinite(MIN_GAME_FPS) && MIN_GAME_FPS > 0)) {
   console.log(`MIN_GAME_FPS=${process.env.MIN_GAME_FPS} invalid — must be a finite number > 0`);
+  process.exit(1);
+}
+if (THROTTLE_GUEST_RAF && !THROTTLE_GUEST) {
+  console.log('THROTTLE_GUEST_RAF=1 requires THROTTLE_GUEST=1');
   process.exit(1);
 }
 if (!Number.isFinite(THROTTLE_GUEST_HZ) || THROTTLE_GUEST_HZ <= 0) {
@@ -1397,7 +1404,7 @@ const guestBrowser = GUEST_BROWSER === 'webkit' ? await webkitBrowser() : await 
 // step — a 33ms gate delivers ~25Hz, not 30. Advancing a fixed `next` by
 // `period` keeps the average exact regardless of which 6ms tick a call
 // lands on, resetting after a long pause instead of bursting through it.
-const throttleInitScript = (hz) => {
+const throttleInitScript = ({ hz, display }) => {
   window.__knThrottle = false;
   const period = 1000 / hz;
   const orig = window.setInterval;
@@ -1412,6 +1419,38 @@ const throttleInitScript = (hz) => {
       fn(...a);
     };
     return orig.call(window, wrapped, delay, ...args);
+  };
+  if (!display) return;
+  const nativeFrame = window.requestAnimationFrame.bind(window);
+  const cancelFrame = window.cancelAnimationFrame.bind(window);
+  const pending = new Map();
+  let requestId = 0;
+  let lastStamp = -1;
+  let skip = false;
+  window.requestAnimationFrame = (run) => {
+    const id = ++requestId;
+    const onFrame = (stamp) => {
+      if (!pending.has(id)) return;
+      if (window.__knThrottle) {
+        // All callbacks on this display refresh share the same decision.
+        if (stamp !== lastStamp) {
+          lastStamp = stamp;
+          skip = !skip;
+        }
+        if (skip) {
+          pending.set(id, nativeFrame(onFrame));
+          return;
+        }
+      }
+      pending.delete(id);
+      run(stamp);
+    };
+    pending.set(id, nativeFrame(onFrame));
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    if (pending.has(id)) cancelFrame(pending.get(id));
+    pending.delete(id);
   };
 };
 
@@ -1786,11 +1825,11 @@ const resyncOneBackInitScript = () => {
 const mkPage = async (
   browser,
   name,
-  { throttleHz = 0, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
+  { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
   await addNetworkInitScript(ctx, { lat: LAT, jitter: JITTER, kbps: LINK_KBPS });
-  if (throttleHz) await ctx.addInitScript(throttleInitScript, throttleHz);
+  if (throttleHz) await ctx.addInitScript(throttleInitScript, { hz: throttleHz, display: throttleDisplay });
   if (hidden) await ctx.addInitScript(hiddenInitScript);
   if (suspendAudio) await ctx.addInitScript(suspendAudioInitScript);
   if (resyncOneBack) await ctx.addInitScript(resyncOneBackInitScript);
@@ -1874,6 +1913,7 @@ const setSignalingDown = async (page, down) => {
 const host = await mkPage(hostBrowser, 'host');
 const guest = await mkPage(guestBrowser, 'guest', {
   throttleHz: THROTTLE_GUEST ? THROTTLE_GUEST_HZ : HIDE_GUEST_MS && !HIDE_GUEST_FROZEN ? 1 : 0,
+  throttleDisplay: THROTTLE_GUEST_RAF,
   hidden: HIDE_GUEST_MS > 0 || START_HIDDEN,
   suspendAudio: SUSPEND_GUEST_AUDIO,
   resyncOneBack: RESYNC_FAULT !== null,
@@ -4766,7 +4806,9 @@ const summary = {
   ...(HOST_BROWSER !== 'chromium' || GUEST_BROWSER !== 'chromium'
     ? { hostBrowser: HOST_BROWSER, guestBrowser: GUEST_BROWSER, crossEngine, ...(crossEngine ? { bootSyncFrame } : {}) }
     : {}),
-  ...(THROTTLE_GUEST ? { throttleGuest: true, throttleGuestHz: THROTTLE_GUEST_HZ, throttleFlipped } : {}),
+  ...(THROTTLE_GUEST
+    ? { throttleGuest: true, throttleGuestHz: THROTTLE_GUEST_HZ, throttleGuestRaf: THROTTLE_GUEST_RAF, throttleFlipped }
+    : {}),
   ...(HIDE_GUEST_MS > 0
     ? {
         hideGuest: {

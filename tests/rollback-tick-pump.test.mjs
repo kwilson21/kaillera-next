@@ -16,6 +16,24 @@ function setUp() {
   let display;
   let now = 0;
   let replay = 0;
+  let frameCost = 4;
+  let workerWake;
+  let frameClock;
+  class FrameClock {
+    constructor() {
+      frameClock = this;
+    }
+
+    postMessage(delay) {
+      assert.equal(workerWake, undefined, 'at most one worker wake is pending');
+      workerWake = now + delay;
+    }
+
+    terminate() {
+      workerWake = undefined;
+    }
+  }
+
   const env = {
     _coreFatalError: false,
     _phase: 1,
@@ -24,6 +42,7 @@ function setUp() {
     _tickNextAt: 0,
     _tickInterval: null,
     _tickRaf: null,
+    _tickWorker: null,
     _frameNum: 0,
     _tickReplayOnly: false,
     _tickDroppedSlots: 0,
@@ -44,6 +63,7 @@ function setUp() {
         return 2;
       },
     },
+    Worker: FrameClock,
     _syncLog: () => {},
     tick: () => {
       env._tickReplayOnly = replay > 0;
@@ -54,7 +74,7 @@ function setUp() {
       }
       frames.push(now);
       env._frameNum++;
-      now += 4;
+      now += frameCost;
     },
   };
   runInNewContext(`(() => {${pumpSource}})()`, env);
@@ -68,6 +88,14 @@ function setUp() {
     wake,
     replayFor: (ms) => (replay = ms),
     hide: () => (env.document.hidden = true),
+    setFrameCost: (ms) => (frameCost = ms),
+    workerWakeAt: () => workerWake,
+    wakeFromWorker: () => {
+      assert.ok(workerWake !== undefined, 'the clock requested a worker wake');
+      now = Math.max(now, workerWake);
+      workerWake = undefined;
+      frameClock.onmessage();
+    },
   };
 }
 
@@ -109,4 +137,37 @@ test('a hidden page leaves dispatch to the timer', () => {
   assert.deepEqual(frames, []);
   wake(19);
   assert.deepEqual(frames, [19]);
+});
+
+test('a long forward frame leaves a gap after completion before catching up', () => {
+  const { frames, wake, setFrameCost } = setUp();
+  setFrameCost(12);
+  wake(52);
+  wake(64.5, true);
+  assert.deepEqual(frames, [52]);
+  wake(70);
+  assert.deepEqual(frames, [52, 70]);
+});
+
+test('a worker wake fills the missing slot when both browser callbacks run together at 30 Hz', () => {
+  const { frames, wake, wakeFromWorker, workerWakeAt } = setUp();
+  const slot = 1000 / 60;
+  wake(2 * slot);
+  wake(2 * slot + 4, true);
+  assert.equal(frames.length, 1);
+  assert.ok(workerWakeAt() < 3 * slot, 'the worker can recover part of the missed period');
+  wakeFromWorker();
+  wakeFromWorker();
+  assert.ok(frames[1] > frames[0] + 4);
+  assert.ok(frames[2] < 4 * slot, 'three spaced frames ran before the next 30 Hz wake');
+});
+
+test('a hidden page stops requesting worker wakes', () => {
+  const { frames, wake, hide, workerWakeAt, wakeFromWorker } = setUp();
+  wake(34);
+  assert.ok(workerWakeAt() > 34);
+  hide();
+  wakeFromWorker();
+  assert.deepEqual(frames, [34]);
+  assert.equal(workerWakeAt(), undefined);
 });

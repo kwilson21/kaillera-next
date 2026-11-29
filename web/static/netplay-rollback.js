@@ -6826,6 +6826,7 @@
   let _isApplyingLateJoinState = false; // re-entrancy guard for handleLateJoinState (rejects dup state packets mid-load)
   let _tickInterval = null;
   let _tickRaf = null;
+  let _tickWorker = null;
   let _coreFatalError = false; // set once the WASM core traps; the page must reload to play again
   let _coreFatalMessage; // the message a stopped start showed; a later start shows it again
   let _externalTickPaused = false; // demo/UI pause: gates the tick callback without tearing down state
@@ -6840,6 +6841,8 @@
   const _stopTickPump = () => {
     if (_tickInterval !== null) clearInterval(_tickInterval);
     if (_tickRaf !== null) APISandbox.nativeCancelRAF(_tickRaf);
+    _tickWorker?.terminate();
+    _tickWorker = null;
     _tickInterval = null;
     _tickRaf = null;
   };
@@ -17802,13 +17805,14 @@
     const tickDue = window.KNCore.rollbackTickDue;
     _tickNextAt = performance.now() + TICK_TARGET_MS;
     let lastForwardAt = -Infinity;
+    let tickWorkerFailed = false;
     const pump = () => {
       if (_phase !== PHASE_RUNNING || _externalTickPaused) return;
       const now = performance.now();
       if (!tickDue(now, _tickNextAt, lastForwardAt)) return;
 
+      const missedSlot = tickDue(now, _tickNextAt + TICK_TARGET_MS, lastForwardAt);
       let frameBeforeTick = _frameNum;
-      let tickStartedAt = now;
       tick();
       // Replay re-simulates old frames and leaves this slot unspent. Keep
       // working on it within the replay budget, then yield to the browser.
@@ -17819,18 +17823,48 @@
         performance.now() - now < TICK_REPLAY_PUMP_BUDGET_MS
       ) {
         frameBeforeTick = _frameNum;
-        tickStartedAt = performance.now();
         tick();
       }
-      if (_tickReplayOnly) return;
-      if (_frameNum > frameBeforeTick) lastForwardAt = tickStartedAt;
+      if (_tickReplayOnly || _phase !== PHASE_RUNNING) return;
+      const after = performance.now();
+      if (_frameNum > frameBeforeTick) lastForwardAt = after;
 
       _tickNextAt += TICK_TARGET_MS;
-      const after = performance.now();
       // A long interruption can leave more debt than a normal replay.
       if (after - _tickNextAt > TICK_TARGET_MS * TICK_MAX_BACKLOG_SLOTS) {
         _tickDroppedSlots += Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
         _tickNextAt = after + TICK_TARGET_MS;
+      }
+      // Low Power Mode can align both document timers and display callbacks.
+      if (missedSlot && !document.hidden && !_tickWorker && !tickWorkerFailed) startTickWorker();
+    };
+    const startTickWorker = () => {
+      try {
+        const worker = new Worker('/static/rollback-tick-worker.js', { name: 'kn-rollback-clock' });
+        _tickWorker = worker;
+        const requestWake = () => worker.postMessage(Math.max(TICK_PUMP_INTERVAL_MS, _tickNextAt - performance.now()));
+        worker.onmessage = () => {
+          if (_tickWorker !== worker) return;
+          if (document.hidden || _externalTickPaused) {
+            worker.terminate();
+            _tickWorker = null;
+            return;
+          }
+          pump();
+          if (_tickWorker === worker) requestWake();
+        };
+        worker.onerror = () => {
+          if (_tickWorker !== worker) return;
+          worker.terminate();
+          _tickWorker = null;
+          tickWorkerFailed = true;
+          _syncLog('tick scheduler worker unavailable');
+        };
+        _syncLog('tick scheduler worker started');
+        requestWake();
+      } catch {
+        tickWorkerFailed = true;
+        _syncLog('tick scheduler worker unavailable');
       }
     };
     const pumpOnDisplay = () => {

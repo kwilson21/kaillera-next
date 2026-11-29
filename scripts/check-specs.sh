@@ -951,7 +951,7 @@ $QUINT run "$VIDEO" --main=early_video_presentation_fixed --invariant=earlyPrese
 
 TICK_PACING=specs/rollback_tick_pacing.qnt
 $QUINT typecheck "$TICK_PACING"
-for variant in rollback_tick_pacing_before rollback_tick_pacing_fixed; do
+for variant in rollback_tick_pacing_before rollback_tick_pacing_from_start rollback_tick_pacing_fixed; do
   $QUINT test "$TICK_PACING" --main="$variant" --backend="$BACKEND"
 done
 # The timer-only scheduler can run a second forward frame in one callback.

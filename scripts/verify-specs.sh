@@ -687,6 +687,7 @@ replay_preemption() {
   local TICK_PACING=specs/rollback_tick_pacing.qnt
   verify "$TICK_PACING" rollback_tick_pacing_fixed forwardFramesAreSpaced init 6
   expect_violation "$TICK_PACING" rollback_tick_pacing_before forwardFramesAreSpaced 3
+  expect_violation "$TICK_PACING" rollback_tick_pacing_from_start forwardFramesAreSpaced 3
 }
 
 solo_save() {
