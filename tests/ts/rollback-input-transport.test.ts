@@ -193,13 +193,16 @@ test('dual sends history on the fast channel and the current frame on both chann
   assert.equal(f.authored(), 1);
 });
 
-test('dual preserves ordered history older than the fast window for a lagging peer', () => {
+test('ordered history alone repairs a lagging peer if its first admissible fast packet is lost', () => {
   const f = sender();
   f.peer.lastAckFromPeer = frame - 9;
   f.tick();
   const [fast, ordered] = f.decoded();
   assert.ok(!fast!.history.includes(frame - 8));
-  assert.ok(ordered!.history.includes(frame - 8));
+  assert.deepEqual(
+    ordered!.history,
+    Array.from({ length: 8 }, (_, i) => frame - 8 + i),
+  );
 });
 
 test('a failed fast retry cannot reuse an old send to omit ordered history', () => {
