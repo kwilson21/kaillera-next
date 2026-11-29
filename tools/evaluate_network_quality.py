@@ -196,6 +196,19 @@ def fit_dense(rows, hidden_units):
     }
 
 
+def quantized_input(features):
+    return tuple(round(value * SCALE) for value in features)
+
+
+def dense_scores(model, values):
+    inputs = (*values, SCALE)
+    if model["hidden"]:
+        inputs = tuple(max(0, dot(row, inputs) // SCALE) for row in model["hidden"]) + (
+            SCALE,
+        )
+    return [dot(row, inputs) for row in model["outputs"]]
+
+
 def classify(name, model, observation):
     if name == "delay_label":
         delay = observation.get("autoDelayFrames")
@@ -215,12 +228,7 @@ def classify(name, model, observation):
         while "probabilities" not in model:
             model = model["left" if x[model["column"]] < model["boundary"] else "right"]
         return model["probabilities"]
-    inputs = tuple(round(value * SCALE) for value in x) + (SCALE,)
-    if model["hidden"]:
-        inputs = tuple(max(0, dot(row, inputs) // SCALE) for row in model["hidden"]) + (
-            SCALE,
-        )
-    scores = [dot(row, inputs) for row in model["outputs"]]
+    scores = dense_scores(model, quantized_input(x))
     return softmax([score / (SCALE * SCALE) for score in scores])
 
 
@@ -349,6 +357,7 @@ def main():
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--matrix", type=Path, action="append", default=[])
+    parser.add_argument("--browser-cases", action="store_true")
     args = parser.parse_args()
     data = args.dataset.read_bytes()
     dataset = json.loads(data)
@@ -417,6 +426,31 @@ def main():
         "models": models,
     }
     (args.out / "models.json").write_text(json.dumps(artifact) + "\n")
+    if args.browser_cases:
+        vectors = sorted(
+            {
+                quantized_input(features)
+                for session in test
+                for window in session["windows"]
+                if (features := observation_features(window["observation"])) is not None
+                and features[-1] < 0.8
+            }
+        )
+        cases = {
+            "version": 1,
+            "datasetSha256": artifact["datasetSha256"],
+            "cases": [
+                {
+                    "input": values,
+                    "scores": {
+                        name: dense_scores(models[name], values)
+                        for name in ("linear_int", "neural_int")
+                    },
+                }
+                for values in vectors
+            ],
+        }
+        (args.out / "browser-cases.json").write_text(json.dumps(cases) + "\n")
 
 
 if __name__ == "__main__":
