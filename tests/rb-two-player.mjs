@@ -725,7 +725,7 @@ import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { recommendDelayAtStart } from './adaptive-delay-policy.mjs';
+import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
 import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
@@ -1951,7 +1951,7 @@ const mkPage = async (
     await ctx.addInitScript({ content: `window.__knLocalInputTiming = (${createLocalInputTiming});` });
   }
   if (name === 'host' && BENCH_DELAY_POLICY !== null) {
-    await ctx.addInitScript({ content: `window.__knRecommendDelay = (${recommendDelayAtStart});` });
+    await addDelayTrialPolicy(ctx);
   }
   await addNetworkInitScript(ctx, {
     lat: LAT,
@@ -2115,26 +2115,7 @@ if (BENCH_FRAME_DELAY !== null) {
   }, BENCH_FRAME_DELAY);
 }
 if (BENCH_DELAY_POLICY !== null) {
-  await host.evaluate((mode) => {
-    const original = window.KNCore.delayAtStart;
-    window.KNCore.delayAtStart = (saved, negotiated) => {
-      const peers = Object.values(window.NetplayRollback?._getPeers() ?? {}).filter(
-        (peer) => Number.isInteger(peer.slot) && peer.slot >= 1,
-      );
-      const base = original(saved, negotiated);
-      const recommendation = window.__knRecommendDelay({
-        autoFrames: base,
-        protectedStart:
-          saved >= 0 ||
-          window.getFixedDelayPreference?.() !== undefined ||
-          peers.some((peer) => peer.fixedDelay !== undefined),
-        peerSamples: peers.map((peer) => peer.rttSamples ?? []),
-      });
-      const appliedFrames = mode === 'apply' ? recommendation.proposedFrames : base;
-      window.__knDelayRecommendation = { ...recommendation, mode, appliedFrames };
-      return appliedFrames;
-    };
-  }, BENCH_DELAY_POLICY);
+  await installDelayTrial(host, BENCH_DELAY_POLICY);
 }
 if (FORCE_DELAY !== null) {
   for (const p of [host, guest]) {

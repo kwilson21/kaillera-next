@@ -155,6 +155,17 @@ The first seed-4901 shadow and apply pairs used the current fixed-delay negotiat
 All four runs compared 3,342 finalized battle hashes with full coverage and no mismatches, failed rollbacks or resyncs. In the jitter pair the rule removed two frames from the applied run's own Auto calculation. The measured difference against its paired control was one frame because startup probes varied between runs. A separately selected fixed seven-frame delay held at seven on both peers with 640 finalized hashes matched.
 
 A first 50-second peer-disconnect run recovered but had 77.7% hash coverage, below the harness's 80% gate. At 75 seconds the shadow and applied runs both passed. The applied run held its five-frame start through guest reconnect and resync. Both runs matched all eligible finalized hashes, 3,409 at 86.4% coverage in shadow and 3,380 at 86.7% coverage with the rule. The harness excluded the proven disconnected windows. These checks support start and reconnect safety in that lab setup. Separate devices, late join and visible-correction measurements remain qualification gates.
+
+### Late-join delay agreement
+
+Run the existing mesh harness with `PLAYERS=3 LATE_JOIN=1 BATTLE_SEED=6811 BENCH_PACKET_RELAY=1 BENCH_DELAY_POLICY=shadow` against the same local relay. Repeat with `BENCH_DELAY_POLICY=apply`. The harness checks that every native engine init used the host's committed delay and that all active links used the relay, in addition to its applied-input and hash checks around admission.
+
+Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exercised fallback. All three engines used four frames, and both host–guest pairs matched all 150 finalized frames in the admission window in each run. Every peer applied 91 non-neutral tags from the late joiner.
+
+`BENCH_DELAY_FIXTURE=1` supplies a reproducible eligible observation to the same host decision before three real browser engines start. The policy proposed five frames from seven. The shadow run armed all three engines at seven and the apply run armed all three at five. Every host–guest pair matched all 150 admission frames in both runs. The apply run compared 2,913 battle frames with the starting guest and 943 with the late joiner. This tests the handoff after a reduction. The startup observation is supplied by the fixture, so the value of the policy on a measured path remains a separate experiment.
+
+The native-rendering repeat on the merged harness again armed all three engines at five frames and ran at 60 fps per player. The host compared 1,697 finalized battle frames with the starting guest and 1,394 with the late joiner, with full coverage and zero mismatches. Both pairs matched all 150 admission frames, and all peers agreed on 156 joiner input tags.
+
 ### Simulated selector comparison
 
 ```sh
