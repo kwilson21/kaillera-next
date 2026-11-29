@@ -188,6 +188,7 @@ def run_trial(
             "TMPDIR",
             "KN_URL",
             "KN_ROM",
+            "KN_BENCH_ENGINE_ROOT",
             "CHROMIUM_PATH",
             "PLAYWRIGHT_BROWSERS_PATH",
         )

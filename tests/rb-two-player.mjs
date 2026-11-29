@@ -1488,8 +1488,10 @@ if (CLICK_DURING_BATTLE && !(BATTLE_SECONDS > 15)) {
   process.exit(1);
 }
 
-// The play page's TypeScript must be this tree's, built and served (bundle-check.mjs).
-await requireCurrentBundle(fileURLToPath(new globalThis.URL('..', import.meta.url)), URL);
+// Release comparisons hold the harness fixed and verify the bundle against the served release checkout.
+const engineRoot =
+  (NETWORK_BASELINE && process.env.KN_BENCH_ENGINE_ROOT) || fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(engineRoot, URL);
 
 fs.mkdirSync(OUT, { recursive: true });
 const room = 'TP' + Math.random().toString(36).slice(2, 8).toUpperCase();
