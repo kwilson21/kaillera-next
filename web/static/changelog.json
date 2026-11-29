@@ -1,5 +1,27 @@
 [
   {
+    "version": "0.75.1",
+    "date": "2026-11-29",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Turn on the neural input prediction beta with a checkbox on the play page. Your browser remembers the setting for future Rollback matches."
+      },
+      {
+        "type": "fix",
+        "message": "Spectator video can retry when a Rollback stream has trouble connecting."
+      },
+      {
+        "type": "fix",
+        "message": "Rollback resumes its normal pacing sooner after a successful reconnect."
+      },
+      {
+        "type": "fix",
+        "message": "Repeated controller inputs use less bandwidth in Rollback."
+      }
+    ]
+  },
+  {
     "version": "0.75.0",
     "date": "2026-11-29",
     "changes": [
