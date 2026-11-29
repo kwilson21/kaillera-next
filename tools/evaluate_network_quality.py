@@ -405,12 +405,16 @@ def main():
             name: evaluate(name, model, real) for name, model in models.items()
         }
     (args.out / "report.json").write_text(json.dumps(result, indent=2) + "\n")
-    (args.out / "models.json").write_text(
-        json.dumps(
-            {"version": 1, "features": FEATURES, "classes": CLASSES, "models": models}
-        )
-        + "\n"
-    )
+    artifact = {
+        "version": 1,
+        "featureVersion": 1,
+        "datasetSha256": result["datasetSha256"],
+        "training": TRAINING,
+        "features": FEATURES,
+        "classes": CLASSES,
+        "models": models,
+    }
+    (args.out / "models.json").write_text(json.dumps(artifact) + "\n")
 
 
 if __name__ == "__main__":
