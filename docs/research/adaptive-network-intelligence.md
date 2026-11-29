@@ -49,8 +49,11 @@ Recorded on the same Mac with seeds 430 and 543. Rollbacks and replay ticks are 
 | 50 / 20 | 4 (Auto) | 27 / 24 | 49 / 65 | 51.0 / 51.4 | 836 |
 | 50 / 20 | 4 (fixed) | 20 / 27 | 54 / 86 | 50.7 / 51.0 | 831 |
 | 95 / 35 | 6 (Auto) | 40 / 25 | 83 / 54 | 48.5 / 48.6 | 807 |
+| 50 / 20 | 2 (fixed) | 41 / 43 | 104 / 83 | 47.5 / 47.7 | 786 |
+| 50 / 20 | 4 (fixed repeat) | 29 / 17 | 89 / 29 | 50.7 / 50.9 | 829 |
+| 5 / 2, guest interval cap | 1 (Auto) | 27 / 25 | 68 / 66 | 54.9 / 54.7 | 1,767 |
 
-All four runs had full battle-hash coverage, zero gameplay or game-state mismatches, and zero failed rollbacks, stall ticks or battle-window resyncs. At 5 / 2, the guest's application RTT p95 was 273.75 ms while its p50 was 17.46 ms. Its normal engine step p95 was 30.5 ms. This sample does not distinguish sender scheduling, receiver scheduling and transport effects. The two 50 / 20 runs used the same effective delay and still varied in rollback and replay counts. The matrix establishes a baseline and an experiment path. It does not select a delay or a classifier.
+All seven runs had full battle-hash coverage, zero gameplay or game-state mismatches, and zero failed rollbacks, stall ticks or battle-window resyncs. At 5 / 2, the guest's application RTT p95 was 273.75 ms while its p50 was 17.46 ms. Its normal engine step p95 was 30.5 ms. This sample does not distinguish sender scheduling, receiver scheduling and transport effects. The 50 / 20 runs at four frames varied in rollback and replay counts. The two-frame run saved about 33 ms of configured delay and produced 84 rollback events across both peers, versus 46–51 at four frames. More replications and other link and device profiles are needed to choose a policy. The guest's 30 Hz interval cap was armed, and its simulation still ran at 54.7 fps. That experiment didn't establish a CPU-only control.
 
 ## Milestones and acceptance
 
