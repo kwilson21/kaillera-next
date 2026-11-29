@@ -1,0 +1,47 @@
+"""Rotation must identify the compared game state and qualify its cause."""
+
+from src.match_rotation import _compute_metrics, _stamped
+
+
+def metrics(entries):
+    return _compute_metrics("match", [], entries, None, None)
+
+
+def row(msg, slot=0):
+    return {"f": 322, "slot": slot, "msg": msg}
+
+
+def test_first_hash_check_uses_compared_frame_on_legacy_and_current_pages():
+    result = metrics(
+        [
+            row("VERSION-MISMATCH expected=1 got=2"),
+            row("[C] FATAL DELTA-RESTORE-MISMATCH"),
+            row("RB-CHECK f=350 MISMATCH peer=0x1 local=0x2 lastGood=345 slot=0", 1),
+            row("RB-CHECK f=300 MISMATCH peer=0x-1 local=0x-2 lastGood=295"),
+            row("RB-CHECK f=300 MISMATCH peer=0x-2 local=0x-1 lastGood=310", 1),
+        ]
+    )
+    assert (result.mismatch_count, result.first_divergence_frame, result.last_clean_frame) == (3, 300, 295)
+    assert "Cause unconfirmed" in result.gameplay_diagnosis
+
+
+def test_match_without_comparable_hashes_is_inconclusive():
+    result = metrics([row("RB-CHECK f=300 UNCOMPARED slot=1 missing=peer"), row("RB-LIVE-MISMATCH f=300")])
+    assert result.mismatch_count == 0 and result.first_divergence_frame is None
+    assert "No comparable" in result.gameplay_diagnosis
+    assert "1 gameplay-hash" in metrics([row("RB-CHECK f=300 MATCH hash=0x5 game=MATCH")]).gameplay_diagnosis
+
+
+def test_skipped_rewind_must_cover_the_checked_frame_and_the_right_peer_direction():
+    check = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 lastGood=280 slot=1")
+    skip = row("[C] DEEP-MISPREDICT-SKIP slot=1 f=280 target=285 myF=303 depth=18")
+    result = metrics([check, skip])
+    assert "Suspected cause: P0 skipped a correction for P1 targeting frame 285" in result.gameplay_diagnosis
+    for other in (
+        {**skip, "slot": 1},
+        row(skip["msg"].replace("slot=1", "slot=2")),
+        row(skip["msg"].replace("target=285", "target=300")),
+        row(skip["msg"].replace("myF=303", "myF=298")),
+    ):
+        assert "Cause unconfirmed" in metrics([other, check]).gameplay_diagnosis
+    assert _stamped({"slot": 0}, [{"slot": 1}])[0]["slot"] == 0

@@ -43,7 +43,6 @@ import dataclasses
 import json
 import logging
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +50,7 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src import db, retention, schema
+from src.desync_evidence import GameplayChecks
 from src.schema import MatchRetention, SessionLog
 from src.session_modes import reported_session_mode
 
@@ -103,9 +103,7 @@ class MatchMetrics:
     parquet_path: str | None
     parquet_bytes: int | None
     entry_count: int
-
-
-_LAST_GOOD_RE = re.compile(r"lastGood=(\d+)")
+    gameplay_diagnosis: str
 
 
 def _compute_metrics(
@@ -163,27 +161,14 @@ def _compute_metrics(
                 max_depth = max(max_depth, int(rb.get("maxDepth") or 0))
 
     # Per-entry aggregates: single pass.
-    mismatch_count = 0
-    first_divergence_frame: int | None = None
-    last_clean_frame: int | None = None
+    checks = GameplayChecks()
     pacing_throttle_count = 0
-
     for e in merged_entries:
         msg = e.get("msg")
         if not isinstance(msg, str):
             continue
-        if "MISMATCH" in msg:
-            mismatch_count += 1
-            f = e.get("f")
-            if isinstance(f, (int, float)):
-                fi = int(f)
-                if first_divergence_frame is None or fi < first_divergence_frame:
-                    first_divergence_frame = fi
-            m = _LAST_GOOD_RE.search(msg)
-            if m:
-                lg = int(m.group(1))
-                if last_clean_frame is None or lg > last_clean_frame:
-                    last_clean_frame = lg
+        if msg.startswith("RB-CHECK "):
+            checks.observe(msg, e.get("slot"))
         if "PACING-THROTTLE start" in msg:
             pacing_throttle_count += 1
 
@@ -194,9 +179,9 @@ def _compute_metrics(
         frames=frames,
         duration_sec=duration_sec,
         ended_by=ended_by,
-        mismatch_count=mismatch_count,
-        first_divergence_frame=first_divergence_frame,
-        last_clean_frame=last_clean_frame,
+        mismatch_count=checks.mismatches,
+        first_divergence_frame=checks.first_frame,
+        last_clean_frame=checks.last_good,
         rollbacks=rb_totals["rollbacks"],
         predictions=rb_totals["predictions"],
         correct_predictions=rb_totals["correctPredictions"],
@@ -207,6 +192,7 @@ def _compute_metrics(
         parquet_path=str(parquet_path) if parquet_path else None,
         parquet_bytes=parquet_bytes,
         entry_count=len(merged_entries),
+        gameplay_diagnosis=checks.diagnosis(merged_entries),
     )
 
 
@@ -301,7 +287,7 @@ def _stamped(session_row: dict, log_data: list) -> list[dict]:
         "slot": session_row.get("slot"),
         "player_name": session_row.get("player_name"),
     }
-    return [{**stamp, **entry} for entry in log_data if isinstance(entry, dict)]
+    return [{**entry, **stamp} for entry in log_data if isinstance(entry, dict)]
 
 
 def _process_match(match_id: str, session_rows: list[dict], merged: list[dict], created_at: str | None) -> MatchMetrics:
