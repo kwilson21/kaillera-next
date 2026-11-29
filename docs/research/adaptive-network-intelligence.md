@@ -202,6 +202,12 @@ The observed packet loss barely changed the ICE RTT. Use the RTT as a timing fea
 
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
+### Late-join delay agreement
+
+Run the existing mesh harness with `PLAYERS=3 LATE_JOIN=1 BATTLE_SEED=6811 BENCH_PACKET_RELAY=1 BENCH_DELAY_POLICY=shadow` against the same local relay. Repeat with `BENCH_DELAY_POLICY=apply`. The harness checks that every native engine init used the host's committed delay and that all active links used the relay, in addition to its applied-input and hash checks around admission.
+
+Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exercised fallback. All three engines used four frames, and both host–guest pairs matched all 150 finalized frames in the admission window in each run. Every peer applied 91 non-neutral tags from the late joiner. An eligible startup reduction still needs the same admission test.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

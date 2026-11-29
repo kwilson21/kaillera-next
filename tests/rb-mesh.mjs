@@ -182,6 +182,7 @@
  * delivery and require the joiner to reconnect and complete admission.
  * BENCH_DELAY_POLICY=shadow|apply runs the start-only candidate on a local
  * mesh. Every native engine init must use the host's selected delay.
+ * BENCH_PACKET_RELAY=1 runs that mesh on a configured local TURN service.
  *
  * SCREEN_SIZE: set the core's 4:3 render size, for example 320x240. Omit
  *   it to use the game's default. The summary records each peer's core
@@ -247,6 +248,7 @@ const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 const MENU_TIMEOUT_S = Number(process.env.MENU_TIMEOUT_S || 1800);
 const MISSING_RECIPIENT = process.env.MISSING_RECIPIENT === '1';
 const MISSING_RECIPIENT_SLOT = Number(process.env.MISSING_RECIPIENT_SLOT || PLAYERS - 1);
@@ -322,6 +324,7 @@ if (
     BATTLE_SEED > 0xffffffff)
 )
   fail('BENCH_DELAY_POLICY needs a loopback mesh and an unsigned 32-bit BATTLE_SEED');
+if (BENCH_PACKET_RELAY && !BENCH_DELAY_POLICY) fail('BENCH_PACKET_RELAY needs a loopback delay trial');
 if (![2, 3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 2, 3, or 4`);
 if (LATE_JOIN && STARTERS < 2) fail('LATE_JOIN requires at least two starting players');
 if (PLAYERS === 2 && (FOLLOW_UP_RECIPIENT || RECOVERY_BYSTANDER || DROP_LINK))
@@ -472,6 +475,7 @@ const mkPage = async (slot, browser) => {
     jitter: JITTER,
     kbps: LINK_KBPS,
     seed: BENCH_DELAY_POLICY ? (BATTLE_SEED + slot) >>> 0 : null,
+    forceRelay: BENCH_PACKET_RELAY,
   });
   if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect' && name === 'P1') {
     await ctx.addInitScript((slot) => {
@@ -2695,6 +2699,13 @@ const delayTrialFailed = engineDelays?.some(
   (delays) => !delays.length || delays.some((delay) => delay !== delayRecommendation?.appliedFrames),
 );
 if (delayTrialFailed) console.log('BENCH_DELAY_POLICY: every player must arm with the selected host delay');
+const relayTrialFailed =
+  BENCH_PACKET_RELAY &&
+  selectedRoutes.some(
+    (routes) =>
+      routes.length !== PLAYERS - 1 || routes.some(({ local, remote }) => local !== 'relay' || remote !== 'relay'),
+  );
+if (relayTrialFailed) console.log('BENCH_PACKET_RELAY: every active link must select a relay pair');
 const summary = {
   delayRecommendation,
   engineDelays,
@@ -2784,6 +2795,7 @@ const failed =
   joinInputProblems.length > 0 ||
   lateJoinProblems.length > 0 ||
   delayTrialFailed ||
+  relayTrialFailed ||
   followUpProblems.length > 0 ||
   recoveryProblems.length > 0 ||
   P.some((x) => x.inBattleAt < 0) ||
