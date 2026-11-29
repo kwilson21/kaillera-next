@@ -23,3 +23,28 @@ export function recommendDelayAtStart({ autoFrames, protectedStart, peerSamples 
     links.some((link) => link.spreadMs >= 32);
   return { version: 1, autoFrames, proposedFrames: eligible ? autoFrames - 2 : autoFrames, links };
 }
+
+export const addDelayTrialPolicy = (context) =>
+  context.addInitScript({ content: `window.__knRecommendDelay = (${recommendDelayAtStart});` });
+
+export const installDelayTrial = (host, mode) =>
+  host.evaluate((mode) => {
+    const original = window.KNCore.delayAtStart;
+    window.KNCore.delayAtStart = (saved, negotiated) => {
+      const peers = Object.values(window.NetplayRollback?._getPeers() ?? {}).filter(
+        (peer) => Number.isInteger(peer.slot) && peer.slot >= 1,
+      );
+      const base = original(saved, negotiated);
+      const recommendation = window.__knRecommendDelay({
+        autoFrames: base,
+        protectedStart:
+          saved >= 0 ||
+          window.getFixedDelayPreference?.() !== undefined ||
+          peers.some((peer) => peer.fixedDelay !== undefined),
+        peerSamples: peers.map((peer) => peer.rttSamples ?? []),
+      });
+      const appliedFrames = mode === 'apply' ? recommendation.proposedFrames : base;
+      window.__knDelayRecommendation = { ...recommendation, mode, appliedFrames };
+      return appliedFrames;
+    };
+  }, mode);

@@ -180,6 +180,8 @@
  * applied inputs, and the complete roster around the admission. With
  * LATE_JOIN_DROP_STATE=1, close the joiner's signaling at the first state
  * delivery and require the joiner to reconnect and complete admission.
+ * BENCH_DELAY_POLICY=shadow|apply runs the start-only candidate on a local
+ * mesh. Every native engine init must use the host's selected delay.
  *
  * SCREEN_SIZE: set the core's 4:3 render size, for example 320x240. Omit
  *   it to use the game's default. The summary records each peer's core
@@ -224,6 +226,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
+import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
 import { catchUpHoleInput } from './directional-input-gate.mjs';
 import { observeCheckpoint } from './checkpoint-observer.mjs';
 import { installNativeInputObserver } from './native-input-observer.mjs';
@@ -243,6 +246,7 @@ const JITTER = Number(process.env.JITTER || 0);
 const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
+const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
 const MENU_TIMEOUT_S = Number(process.env.MENU_TIMEOUT_S || 1800);
 const MISSING_RECIPIENT = process.env.MISSING_RECIPIENT === '1';
 const MISSING_RECIPIENT_SLOT = Number(process.env.MISSING_RECIPIENT_SLOT || PLAYERS - 1);
@@ -308,6 +312,16 @@ if (
 )
   fail(`ROSTER_HOLD_SLOT=${process.env.ROSTER_HOLD_SLOT} invalid: a guest's slot other than the removed one`);
 if (!ROM || !fs.existsSync(ROM)) fail('KN_ROM must name the ROM file');
+if (
+  BENCH_DELAY_POLICY &&
+  (!['shadow', 'apply'].includes(BENCH_DELAY_POLICY) ||
+    REMOTE_BROWSER ||
+    !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
+    !Number.isInteger(BATTLE_SEED) ||
+    BATTLE_SEED < 0 ||
+    BATTLE_SEED > 0xffffffff)
+)
+  fail('BENCH_DELAY_POLICY needs a loopback mesh and an unsigned 32-bit BATTLE_SEED');
 if (![2, 3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 2, 3, or 4`);
 if (LATE_JOIN && STARTERS < 2) fail('LATE_JOIN requires at least two starting players');
 if (PLAYERS === 2 && (FOLLOW_UP_RECIPIENT || RECOVERY_BYSTANDER || DROP_LINK))
@@ -449,9 +463,16 @@ for (const [name, browser] of browsers) {
   }
 }
 
-const mkPage = async (name, browser) => {
+const mkPage = async (slot, browser) => {
+  const name = `P${slot + 1}`;
   const ctx = await browser.newContext({ viewport: { width: 960, height: 720 } });
-  await addNetworkInitScript(ctx, { lat: LAT, jitter: JITTER, kbps: LINK_KBPS });
+  if (BENCH_DELAY_POLICY && slot === 0) await addDelayTrialPolicy(ctx);
+  await addNetworkInitScript(ctx, {
+    lat: LAT,
+    jitter: JITTER,
+    kbps: LINK_KBPS,
+    seed: BENCH_DELAY_POLICY ? (BATTLE_SEED + slot) >>> 0 : null,
+  });
   if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect' && name === 'P1') {
     await ctx.addInitScript((slot) => {
       // The lower slot (host) opens replacement lockstep channels. Listen for
@@ -521,7 +542,7 @@ const mkPage = async (name, browser) => {
 
 const pages = [];
 const openPlayer = async (i, beforeNavigate) => {
-  const page = await mkPage(`P${i + 1}`, browsers.get(browserKey(i)));
+  const page = await mkPage(i, browsers.get(browserKey(i)));
   const host = i === 0 ? '&host=1&mode=rollback' : '';
   const cadence = String(i) === CANVAS_CADENCE_SLOT ? '&canvasCadence=1' : '';
   await beforeNavigate?.(page);
@@ -555,6 +576,7 @@ const anyFighter = process.env.MENU_AUTOPILOT
   ? process.env.MENU_AUTOPILOT === 'any-fighter'
   : !!romHash && romHash !== SSB64_US_HASH;
 console.log(`room ${room}: ${STARTERS} players ROM-ready; starting (anyFighter=${anyFighter})`);
+if (BENCH_DELAY_POLICY) await installDelayTrial(host, BENCH_DELAY_POLICY);
 await host.click('#start-btn');
 
 // Dismiss the tap-to-start prompt wherever it shows, until every emulator runs.
@@ -1744,6 +1766,7 @@ if (process.env.HOST_END_CHECK === '1') {
   const { checkHostEnd } = await import('./rb-end-game.mjs');
   hostEnd = await checkHostEnd(pages, OUT);
 }
+const delayRecommendation = BENCH_DELAY_POLICY ? await host.evaluate(() => window.__knDelayRecommendation) : undefined;
 await Promise.all([...browsers.values()].map((browser) => browser.close()));
 
 const catchUpsOf = (log, afterSeq = -1) =>
@@ -2665,7 +2688,16 @@ const dropLinkProblems = !dropLinkReport
         ? ["too few of the dropped guest's frames compared after its resync"]
         : []),
     ];
+const engineDelays = BENCH_DELAY_POLICY
+  ? P.map(({ sync }) => [...sync.matchAll(/C-ROLLBACK init: max=\d+ delay=(\d+)/g)].map((match) => Number(match[1])))
+  : undefined;
+const delayTrialFailed = engineDelays?.some(
+  (delays) => !delays.length || delays.some((delay) => delay !== delayRecommendation?.appliedFrames),
+);
+if (delayTrialFailed) console.log('BENCH_DELAY_POLICY: every player must arm with the selected host delay');
 const summary = {
+  delayRecommendation,
+  engineDelays,
   dropLink: dropLinkReport ? { ...dropLinkReport, problems: dropLinkProblems } : undefined,
   recoveryOracle,
   missingRecipient: {
@@ -2751,6 +2783,7 @@ const failed =
   removedInputProblems.length > 0 ||
   joinInputProblems.length > 0 ||
   lateJoinProblems.length > 0 ||
+  delayTrialFailed ||
   followUpProblems.length > 0 ||
   recoveryProblems.length > 0 ||
   P.some((x) => x.inBattleAt < 0) ||
