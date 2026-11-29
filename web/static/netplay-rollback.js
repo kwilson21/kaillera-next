@@ -269,6 +269,7 @@
   const _urlParams = new URLSearchParams(window.location.search);
   const _diagnosticOptions = window.KNDiag?.options ?? {};
   const _isLocalDev = _diagnosticOptions.local;
+  const _delayShadow = _isLocalDev ? window.KNCore?.play?.createDelayShadow?.() : null;
   const _networkQualityShadow =
     _isLocalDev && _diagnosticOptions.tickProfile
       ? window.KNCore?.play?.createNetworkQualityShadow?.({
@@ -14090,6 +14091,21 @@
         }
       }
       _syncLog(`rb-transport: host broadcast=${transportMode}`);
+
+      if (_delayShadow?.enabled && hasRollback && !soloMode && !_delayIsLockstep()) {
+        try {
+          _delayShadow.observe({
+            autoFrames: maxDelay,
+            protectedStart:
+              (_savedGame?.delay ?? -1) >= 0 ||
+              fixedDelay !== undefined ||
+              playerPeerSids.some((sid) => _peers[sid]?.fixedDelay != null),
+            peerSamples: playerPeerSids.map((sid) => _peers[sid]?.rttSamples ?? []),
+          });
+        } catch {
+          _delayShadow.clear();
+        }
+      }
     }
 
     _syncLog(`${readyCount + 1} players lockstep-ready -- GO`);
@@ -23406,6 +23422,7 @@
     KNState.frameNum = 0;
     _lateJoin = false;
     _phase = PHASE_IDLE;
+    _delayShadow?.clear();
     _networkQualityShadow?.clear();
     _runSubstate = RUN_NORMAL;
     window._knPreventRetroArchVisibilityPause = false;
@@ -24045,5 +24062,12 @@
       if (document.hidden) _networkQualityShadow.clear();
     });
     window.addEventListener('pagehide', () => _networkQualityShadow.setEnabled(false));
+  }
+  if (_delayShadow) {
+    window.knDelayShadow = (enabled) => {
+      if (typeof enabled === 'boolean') _delayShadow.setEnabled(enabled);
+      return _delayShadow.read();
+    };
+    window.addEventListener('pagehide', () => _delayShadow.setEnabled(false));
   }
 })();
