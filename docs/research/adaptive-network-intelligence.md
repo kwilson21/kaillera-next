@@ -215,6 +215,10 @@ The next trial set paired native `messagesSent` and `messagesReceived` counts fo
 
 All six matched 6,389 finalized battle frames with full coverage. The random and burst conditions showed 1.26% and 2.92% message shortfalls. The jitter condition showed 0.24%, and the throttled guest sent fewer messages than the host while both receive counts tracked the corresponding sender counts. Replicate with more seeds and use the browser's stats sampling clock to check the effect of callback delay. These paired counts are available to the local lab. A live classifier would need evidence it can get from one browser or an explicitly designed peer measurement.
 
+The receiver-only probe counts gaps between distinct newest frame tags on the fast channel. It reads the header word, ignores duplicate and reordered tags, and emits counts only. It drops windows spanning a channel replacement or exceeding 1,200 frame numbers. The paired counter report also compares skew on the native stats sampling clock with skew at read completion.
+
+Seeds 6816 and 6817 matched all 8,225 finalized frames over ten trials. Neither steady nor CPU-throttled control had any frame-head gaps. Random and burst loss produced 5–18 gaps per receiver, while jitter alone produced 0–6. This overlap limits attribution to packet loss from one receiver. Timing also affects which messages straddle the sample boundary. Native and read-completion skew differed by 0.08 ms at the median and up to 3.98 ms on this host.
+
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
 ## Milestones and acceptance
