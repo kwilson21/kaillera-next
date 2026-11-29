@@ -20,7 +20,7 @@ Reuse paired baseline verification, disjoint holdouts, gameplay and work budgets
 | Network baseline lab | The two-player harness uses scripted controllers and aggregates application RTT quantiles, battle-window counters and tick-profile samples. The harness runs separately from the shipped page. | Lab browser memory and operator-local harness outputs. Run with a local server and local database. Network summary fields contain numeric aggregates and a delay label. Existing harness logs and screenshots are separate artifacts. Delete the lab output directory and local database when the experiment no longer needs them. |
 | Proposed local inference | Coarse link features and recent classifications would live in per-peer browser memory. Reset on transport replacement or match end and omit invalid startup, visibility, replay and recovery intervals from ordinary scoring. | Browser process only. Keep feature vectors, labels and recommendations out of existing diagnostics, storage, signaling and analytics. No centralized network dataset is enabled. |
 
-Application RTT includes scheduling on both browsers. An IQR filter is useful for baseline delay but can discard the tail relevant to instability. Evaluate a selected ICE candidate-pair RTT where present, without reading or retaining candidate addresses or IDs. DataChannel message totals and redundancy counters cannot measure underlying network packet loss. Measure fast-path delivery gaps and burst lengths only if redundancy-aware application counters or a narrowly scoped probe can estimate them. Treat that signal as application delivery, with a missing value when unsupported. Validate arrival spacing against sender cadence and local visibility, CPU step cost and scheduler gaps. Keep performance attribution and network classification separate. Count rollback work, depth, stalling and recovery as outcomes and only use past windows of these signals as predictive features.
+Application RTT includes scheduling on both browsers. An IQR filter is useful for baseline delay but can discard the tail relevant to instability. Evaluate a selected ICE candidate-pair RTT where present, without reading or retaining candidate addresses or IDs. DataChannel message totals and redundancy counters cannot measure underlying network packet loss. Measure fast-path delivery gaps and burst lengths only if redundancy-aware application counters or a narrowly scoped probe can estimate them. Treat that signal as application delivery, with a missing value when unsupported. The selected ICE pair RTT is based on STUN connectivity checks. [WebRTC Statistics API](https://www.w3.org/TR/webrtc-stats/#dom-rtcicecandidatepairstats-currentroundtriptime) Validate arrival spacing against sender cadence and local visibility, CPU step cost and scheduler gaps. Keep performance attribution and network classification separate. Count rollback work, depth, stalling and recovery as outcomes and only use past windows of these signals as predictive features.
 
 If local results justify centralized improvement, add a separate, default-off, versioned grant and update the privacy notice before enabling any upload. Define and test an allowlisted aggregate schema, authorized session scope, access and revocation, storage cap, retention and physical deletion with an in-flight withdrawal race test. Choose retention from the evaluation cycle and document it before deployment. Keep chat, ROM data, input values, screenshots, addresses and unrelated identifiers outside the schema. Existing consent for input prediction, diagnostics or images gives no network-training grant.
 
@@ -79,6 +79,26 @@ KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 OUT=/tmp/kn-network
 All three runs had full battle-hash coverage, no gameplay or game-state mismatches, and no failed rollbacks or resyncs in the battle window. Dual used fewer replay steps in this pair. Replicate on other seeds and check genuine transport impairment before drawing a policy conclusion.
 
 The CPU control uses `BENCH_GUEST_CPU_RATE=4` on Chromium, the 5 / 2 ms link and the same seeds as the original 5 / 2 run. It reduced rates from 51.7 fps on both peers to 41.7/41.5 and raised host rollbacks from 17 to 41, while the guest had zero. The delay label remained Excellent on both. Rollback counts and frame rate alone cannot identify a degraded link. Start and end RTT sample aggregates were the same during these runs, so they cannot establish in-match stability.
+
+The [matrix runner](../../tools/benchmark_network.py) expands selected profiles, configuration choices and seeds, then runs one match at a time in a seeded trial order. It writes an aggregate JSON manifest alongside private per-run artifacts. The manifest records the harness checkout, harness source digests, server version and served engine fingerprints. The runner records the ROM digest and launched browser build. After each trial it rechecks the harness, served engine and local fixture fingerprints and checks that the browser build still matches. Input arrival summaries record bounded per-channel gap percentiles without reading controller values. The gaps include browser scheduling and transport behavior. To compare two delays on a WAN, high-jitter link and slowed guest, use the same local server and ROM:
+
+```sh
+python3 tools/benchmark_network.py --out /tmp/kn-network-matrix \
+  --profile wan --profile tail-jitter --profile guest-cpu \
+  --config delay-2 --config delay-4 --seed 8121
+```
+
+Set `KN_URL` and `KN_ROM` in the environment. Keep the manifest for evaluation and delete raw logs once their diagnoses are resolved. The trial exit, finalized hash coverage and mismatch counts are recorded with the outcomes so a failed trial cannot qualify a candidate.
+
+The initial seed-8121 sweep passed all six local Chrome trials. Values combine replay steps across both players and show the slower player's game fps.
+
+| Profile | Two frames, replay steps / fps | Four frames, replay steps / fps |
+| --- | ---: | ---: |
+| 50 / 20 ms WAN | 174 / 50.2 | 88 / 52.2 |
+| 30 / 90 ms tail jitter | 210 / 48.5 | 110 / 50.8 |
+| 5 / 2 ms with 4× guest CPU slowdown | 169 / 41.1 | 192 / 43.0 |
+
+The six runs compared 4,534 finalized battle hashes with full coverage and no mismatches. Four frames reduced replay work under the two network profiles and added about 33 ms of configured input delay. The CPU-control runs stayed below 44 fps at both delays. These cases support keeping the device observation separate. The trials are too few to estimate out-of-family performance or calibrate a classifier.
 
 ## Milestones and acceptance
 

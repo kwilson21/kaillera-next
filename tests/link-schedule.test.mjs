@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withoutLinkStarved } from './frozen-recovery.mjs';
 import { createLinkSchedule, createSeededRandom, frameAtTime, spansInFrames } from './link-schedule.mjs';
-import { createInputFault } from './rb-page-network.mjs';
+import { createInputArrivalProbe, createInputFault } from './rb-page-network.mjs';
 
 // Delivered messages, as [time, label, data], by stepping the clock through every wake.
 const run = (net, l, until) => {
@@ -43,6 +43,35 @@ test('fast input burst loss and ordered input holds use independent counters', (
     [0, 100, 0, 100, 0],
   );
   assert.deepEqual(fault.stats, { fastSent: 6, fastDropped: 5, maxFastRun: 3, orderedSent: 5, orderedHeld: 2 });
+});
+
+test('arrival gaps exclude control strings, other streams and the previous window', () => {
+  let at = 0;
+  const probe = createInputArrivalProbe(() => at);
+  const arrivals = (label) => {
+    const channel = new EventTarget();
+    channel.label = label;
+    probe.observe(channel);
+    return (now, data = new ArrayBuffer(0)) => {
+      at = now;
+      channel.dispatchEvent(new MessageEvent('message', { data }));
+    };
+  };
+  const first = arrivals('lockstep');
+  const replacement = arrivals('lockstep');
+  const state = arrivals('sync-state');
+  probe.arm();
+  first(1);
+  state(2);
+  first(3, 'ping');
+  first(6);
+  replacement(10);
+  replacement(12);
+  assert.deepEqual(probe.summarize(), { lockstep: { samples: 2, p50Ms: 2, p95Ms: 5, maxMs: 5 } });
+  probe.arm();
+  replacement(20);
+  replacement(25);
+  assert.deepEqual(probe.summarize(), { lockstep: { samples: 1, p50Ms: 5, p95Ms: 5, maxMs: 5 } });
 });
 
 test('without a rate, a message arrives after the latency, and jitter never reorders a channel', () => {

@@ -1,0 +1,297 @@
+"""Run the local Rollback network experiment matrix sequentially."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+from hashlib import file_digest, sha256
+from itertools import product
+from pathlib import Path
+from random import Random
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILES = {
+    "lan": {"LAT": "5", "JITTER": "2"},
+    "wan": {"LAT": "50", "JITTER": "20"},
+    "high-latency": {"LAT": "95", "JITTER": "35"},
+    "tail-jitter": {"LAT": "30", "JITTER": "90"},
+    "isolated-loss": {"LAT": "50", "JITTER": "20", "BENCH_FAST_LOSS_RATE": "0.10"},
+    "burst-loss": {
+        "LAT": "50",
+        "JITTER": "20",
+        "BENCH_FAST_LOSS_RATE": "0.05",
+        "BENCH_FAST_BURST_LENGTH": "4",
+    },
+    "ordered-hold": {
+        "LAT": "50",
+        "JITTER": "20",
+        "BENCH_ORDERED_HOLD_EVERY": "30",
+        "BENCH_ORDERED_HOLD_MS": "100",
+    },
+    "guest-cpu": {"LAT": "5", "JITTER": "2", "BENCH_GUEST_CPU_RATE": "4"},
+}
+TRIAL_SOURCES = (
+    "tools/benchmark_network.py",
+    "tests/rb-two-player.mjs",
+    "tests/rb-page-network.mjs",
+    "tests/link-schedule.mjs",
+)
+CONFIGS = {
+    "auto": {},
+    "delay-2": {"BENCH_FRAME_DELAY": "2"},
+    "delay-4": {"BENCH_FRAME_DELAY": "4"},
+    "delay-6": {"BENCH_FRAME_DELAY": "6"},
+    "dual-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "dual"},
+    "reliable-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "reliable"},
+}
+
+
+ENGINE_SCRIPTS = (
+    "/static/dist/kn-core.js",
+    "/static/netplay-rollback.js",
+    "/static/play.js",
+    "/static/core-redirector.js",
+    "/static/rollback-tick-worker.js",
+    "/static/rollback-shadow-worker.js",
+)
+CORE_MEMBERS = ("mupen64plus_next_libretro.js", "mupen64plus_next_libretro.wasm")
+
+
+def served_engine(base_url: str) -> dict:
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ):
+        raise ValueError("The network matrix requires a loopback server")
+
+    def read(path: str) -> bytes:
+        with urlopen(base_url.rstrip("/") + path, timeout=10) as response:
+            return response.read()
+
+    version = json.loads(read("/api/version"))["version"]
+    core = json.loads(read("/api/core-info"))
+    archive, worker = core.get("hash", ""), core.get("workerHash", "")
+    if not core.get("available") or not all(
+        re.fullmatch(r"[0-9a-f]{16}", digest) for digest in (archive, worker)
+    ):
+        raise ValueError("The server did not identify a complete Rollback core")
+
+    files = {path: sha256(read(path)).hexdigest() for path in ENGINE_SCRIPTS}
+    archive_path = f"/api/core-archive/{archive}"
+    worker_paths = [f"/api/core-worker/{worker}/{name}" for name in CORE_MEMBERS]
+    expected = [archive, *(core["workerFiles"][name] for name in CORE_MEMBERS)]
+    for path, digest in zip([archive_path, *worker_paths], expected, strict=True):
+        served = sha256(read(path)).hexdigest()
+        if served[:16] != digest:
+            raise ValueError(
+                f"Served core does not match its content address at {path}"
+            )
+        files[path] = served
+    return {"version": version, "sha256": files}
+
+
+def harness_identity(output: Path) -> dict:
+    def git(*arguments: str) -> bytes:
+        return subprocess.check_output(["git", *arguments], cwd=ROOT)
+
+    commit = git("rev-parse", "HEAD").decode().strip()
+    changes = sha256(git("diff", "--binary", "--no-ext-diff", "HEAD", "--"))
+    # The commit plus the tracked diff covers indirect imports from anywhere
+    # in the tree. Also cover added sources and fixtures in the harness roots.
+    untracked = git(
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        "tests",
+        "web/src",
+        "tools",
+        "scripts",
+    )
+    for name in sorted(filter(None, untracked.split(b"\0"))):
+        path = ROOT / os.fsdecode(name)
+        if path.is_relative_to(output):
+            continue
+        changes.update(b"\0" + name + b"\0" + sha256(path.read_bytes()).digest())
+    return {"harness_commit": commit, "harness_changes_sha256": changes.hexdigest()}
+
+
+def fixture_identity() -> dict:
+    paths = {"rom_sha256": os.environ["KN_ROM"]}
+    if browser := os.environ.get("CHROMIUM_PATH"):
+        paths["chromium_sha256"] = browser
+    result = {}
+    for key, path in paths.items():
+        with (ROOT / path).open("rb") as handle:
+            result[key] = file_digest(handle, "sha256").hexdigest()
+    return result
+
+
+def run_trial(
+    root: Path, profile: str, config: str, seed: int, battle_seconds: int
+) -> dict:
+    directory = root / f"{profile}-{config}-{seed}"
+    directory.mkdir()
+    # Forward browser and machine settings while keeping fault knobs under
+    # the matrix's control. The harness rejects external server URLs.
+    env = {
+        key: os.environ[key]
+        for key in (
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "KN_URL",
+            "KN_ROM",
+            "CHROMIUM_PATH",
+            "PLAYWRIGHT_BROWSERS_PATH",
+        )
+        if key in os.environ
+    }
+    env.update(
+        NETWORK_BASELINE="1",
+        NETWORK_SEED=str(seed),
+        BATTLE_SEED=str(seed),
+        BATTLE_SECONDS=str(battle_seconds),
+        MENU_SECONDS="90",
+        KN_QUERY="&knperf=light&tickProfile=1",
+        OUT=str(directory),
+    )
+    env.update(PROFILES[profile])
+    env.update(CONFIGS[config])
+    with (directory / "run.log").open("w") as log:
+        proc = subprocess.run(
+            ["node", "tests/rb-two-player.mjs"],
+            cwd=ROOT,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    trial = {
+        "profile": profile,
+        "config": config,
+        "seed": seed,
+        "exit": proc.returncode,
+    }
+    summary_path = directory / "summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text())
+        trial["metrics"] = summary.get("networkBaseline")
+        hash_stats = summary.get("hashCompare", {})
+        trial["hashes"] = {
+            key: hash_stats.get(key)
+            for key in (
+                "battleFramesCompared",
+                "battleCoverage",
+                "gameplayMismatches",
+                "gameStateMismatches",
+            )
+        }
+    return trial
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--profile", choices=PROFILES, action="append", required=True)
+    parser.add_argument("--config", choices=CONFIGS, action="append", required=True)
+    parser.add_argument("--seed", type=int, action="append", required=True)
+    parser.add_argument("--seconds", type=int, default=16)
+    parser.add_argument("--order-seed", type=int, default=0)
+    args = parser.parse_args()
+    if not os.environ.get("KN_ROM"):
+        parser.error("set KN_ROM to the local test ROM")
+    if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
+        parser.error("use a positive duration and unsigned 32-bit seeds")
+
+    base_url = os.environ.get("KN_URL") or "http://localhost:27888"
+    try:
+        loaded_engine = served_engine(base_url)
+        fixtures = fixture_identity()
+    except (OSError, ValueError, KeyError) as error:
+        parser.error(f"Cannot fingerprint the Rollback server: {error}")
+
+    output = args.out.resolve()
+    harness = harness_identity(output)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    report = {
+        "version": 2,
+        **harness,
+        "served_engine": loaded_engine,
+        "fixtures": fixtures,
+        "trial_sources": {
+            name: sha256((ROOT / name).read_bytes()).hexdigest()
+            for name in TRIAL_SOURCES
+        },
+        "battle_seconds": args.seconds,
+        "order_seed": args.order_seed,
+        "profiles": {name: PROFILES[name] for name in args.profile},
+        "configs": {name: CONFIGS[name] for name in args.config},
+        "trials": [],
+    }
+    trials = list(
+        product(
+            dict.fromkeys(args.profile),
+            dict.fromkeys(args.config),
+            dict.fromkeys(args.seed),
+        )
+    )
+    Random(args.order_seed).shuffle(trials)
+    for profile, config, seed in trials:
+        trial = run_trial(output, profile, config, seed, args.seconds)
+        try:
+            if served_engine(base_url) != loaded_engine:
+                trial["engine_error"] = "The Rollback server changed during the matrix"
+        except (OSError, ValueError, KeyError) as error:
+            trial["engine_error"] = f"Cannot recheck the Rollback server: {error}"
+        try:
+            if harness_identity(output) != harness:
+                trial["harness_error"] = (
+                    "The harness checkout changed during the matrix"
+                )
+        except (OSError, subprocess.CalledProcessError) as error:
+            trial["harness_error"] = f"Cannot recheck harness sources: {error}"
+        try:
+            if fixture_identity() != fixtures:
+                trial["fixture_error"] = (
+                    "The test ROM or Chromium executable changed during the matrix"
+                )
+        except OSError as error:
+            trial["fixture_error"] = (
+                f"Cannot recheck the test ROM or Chromium executable: {error.strerror}"
+            )
+        browser_builds = (trial.get("metrics") or {}).get("browserBuilds")
+        if browser_builds and browser_builds != report.setdefault(
+            "browser_builds", browser_builds
+        ):
+            trial["fixture_error"] = (
+                "The launched browser build changed during the matrix"
+            )
+        elif not browser_builds and trial["exit"] == 0:
+            trial["fixture_error"] = (
+                "The successful trial did not report its browser build"
+            )
+        report["trials"].append(trial)
+        (output / "matrix.json").write_text(json.dumps(report, indent=2) + "\n")
+        provenance_error = (
+            trial.get("engine_error")
+            or trial.get("harness_error")
+            or trial.get("fixture_error")
+        )
+        if provenance_error:
+            print(provenance_error, flush=True)
+            return 1
+        print(f"{profile} {config} {seed} -> {trial['exit']}", flush=True)
+    return int(any(trial["exit"] != 0 for trial in report["trials"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
