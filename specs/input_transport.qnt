@@ -521,3 +521,38 @@ module input_transport_dual_bare {
 module input_transport_dual {
   import input_transport_dual_model(REPEAT_FAST_HISTORY = true, QUEUE_FAST_FIRST = true).*
 }
+
+// Value compression changes the representation of a contiguous history
+// only. Each packet expands independently from its own current input.
+module input_transport_repeat_history {
+  pure def markRepeats(current: int, history: List[int]): List[int] =
+    history.foldl({ previous: current, records: List() }, (acc, input) => {
+      previous: input,
+      records: acc.records.append(if (input == acc.previous) -1 else input),
+    }).records
+
+  pure def expandRepeats(current: int, records: List[int]): List[int] =
+    records.foldl({ previous: current, history: List() }, (acc, record) => {
+      val input = if (record == -1) acc.previous else record
+      { previous: input, history: acc.history.append(input) }
+    }).history
+
+  // A peer may replace its ordered channel while an old ping is queued.
+  // The compact repeat format needs an advertisement on the selected one.
+  pure def noteCapability(capable: Set[int], selected: int, from: int, supports: bool): Set[int] =
+    if (selected == from and supports) capable.union(Set(from)) else capable
+
+  run retainsInputsAfterAChangeTest = {
+    val history = List(4, 4, 0, 0, 5, 4)
+    val records = markRepeats(4, history)
+    assert(records == List(-1, -1, 0, -1, 5, 4) and expandRepeats(4, records) == history)
+  }
+
+  run replacementAndLegacyChannelsUseExistingFormatTest = {
+    val capable = noteCapability(Set(), 1, 1, true)
+    val replacement = noteCapability(capable, 2, 1, true)
+    val legacy = noteCapability(replacement, 2, 2, false)
+    assert(capable.contains(1) and not(legacy.contains(2)) and
+      noteCapability(legacy, 2, 2, true).contains(2))
+  }
+}

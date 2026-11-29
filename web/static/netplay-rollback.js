@@ -476,6 +476,7 @@
   let _rttComplete = false;
   let _rttPeersComplete = 0;
   let _rttPeersTotal = 0;
+  const _repeatInputHistoryChannels = new WeakSet();
 
   const startRttMeasurement = (peer) => {
     peer._rttSamples = [];
@@ -529,6 +530,8 @@
     try {
       const ping = { type: 'delay-ping', ts: performance.now() };
       if (window.KNDesync?.packedDigestType) ping.packedDigestV1 = true;
+      const historyCap = window.KNCore.repeatedInputHistoryCap;
+      if (historyCap) ping[historyCap] = true;
       peer.dc.send(JSON.stringify(ping));
     } catch (_) {
       peer._rttComplete = true;
@@ -12441,6 +12444,8 @@
             } else if (msg.type === 'delay-ping') {
               peer.dc.send(JSON.stringify({ type: 'delay-pong', ts: msg.ts }));
               if (msg.packedDigestV1 === true && peer.dc === ch) window.KNDesync?.notePackedDigestChannel?.(ch);
+              const historyCap = window.KNCore.repeatedInputHistoryCap;
+              if (historyCap && msg[historyCap] === true && peer.dc === ch) _repeatInputHistoryChannels.add(ch);
             } else if (msg.type === 'delay-pong') {
               handleDelayPong(msg.ts, peer);
             } else if (msg.type === 'lockstep-ready') {
@@ -16864,7 +16869,7 @@
     )
       return;
     try {
-      const compactHistory = _rbTransport === 'dual';
+      const compactHistory = _rbTransport === 'dual' && (_repeatInputHistoryChannels.has(peer.dc) ? 'repeat' : true);
       inputDc.send(KNShared.encodeInput(_frameNum, localInput, ackFrame, redundantTail, compactHistory).buffer);
     } catch (_) {
       if (reliable && _rbTransport === 'dual') {

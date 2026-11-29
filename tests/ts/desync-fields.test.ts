@@ -10,6 +10,7 @@ import {
   PACKED_DIGEST_TYPE,
 } from '../../web/src/desync-digest.ts';
 import { checkPeerText } from '../../web/src/peer-protocol.ts';
+import { REPEATED_INPUT_HISTORY_CAP } from '../../web/src/input-wire.ts';
 import {
   FIELD_COUNT,
   MATCH_PHASE_FIELD,
@@ -35,7 +36,7 @@ const SCENE_CSS_VS = 16;
 const never = (): number[] => Array.from({ length: FIELD_COUNT }, () => -1);
 const hashes = (seed: number): number[] => Array.from({ length: FIELD_COUNT }, (_, fid) => seed * 100 + fid);
 
-test('RTT probes negotiate packed digests only with a compatible detector on the active channel', () => {
+test('RTT probes negotiate wire formats on the selected channel with a compatible decoder', () => {
   const source = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
   const pingStart = source.indexOf('  const sendNextPing =');
   const pingEnd = source.indexOf('  const handleDelayPong =', pingStart);
@@ -48,22 +49,28 @@ test('RTT probes negotiate packed digests only with a compatible detector on the
   const dc = { send };
   const peer = { dc, _rttPingCount: 0 };
   const accepted: (typeof dc)[] = [];
+  const historyChannels = new WeakSet<typeof dc>();
   const detectors = {
     legacy: {},
     packed: { packedDigestType: PACKED_DIGEST_TYPE, notePackedDigestChannel: (ch: typeof dc) => accepted.push(ch) },
   };
+  const page = (detector: keyof typeof detectors) => ({
+    KNDesync: detectors[detector],
+    KNCore: detector === 'packed' ? { repeatedInputHistoryCap: REPEATED_INPUT_HISTORY_CAP } : {},
+  });
   const ping = (detector: keyof typeof detectors) =>
     vm.runInNewContext(`{ ${source.slice(pingStart, pingEnd)} sendNextPing(peer); }`, {
-      window: { KNDesync: detectors[detector] },
+      window: page(detector),
       peer,
       performance: { now: () => 100 },
     });
   const reply = (ch: typeof dc, detector: keyof typeof detectors) => {
-    const msg = { type: 'delay-ping', ts: 50, packedDigestV1: true };
+    const msg = { type: 'delay-ping', ts: 50, packedDigestV1: true, [REPEATED_INPUT_HISTORY_CAP]: true };
     vm.runInNewContext(`try { if (false) { ${source.slice(replyStart, replyEnd)} } } catch (_) {}`, {
       peer,
       ch,
-      window: { KNDesync: detectors[detector] },
+      window: page(detector),
+      _repeatInputHistoryChannels: historyChannels,
       msg,
     });
   };
@@ -74,6 +81,7 @@ test('RTT probes negotiate packed digests only with a compatible detector on the
     { type: 'delay-ping', ts: 100 },
     { type: 'delay-pong', ts: 50 },
   ]);
+  assert.equal(historyChannels.has(dc), false);
 
   ping('packed');
   const previous = peer.dc;
@@ -81,12 +89,14 @@ test('RTT probes negotiate packed digests only with a compatible detector on the
   reply(previous, 'packed');
   reply(peer.dc, 'packed');
   assert.deepEqual(messages, [
-    { type: 'delay-ping', ts: 100, packedDigestV1: true },
+    { type: 'delay-ping', ts: 100, packedDigestV1: true, [REPEATED_INPUT_HISTORY_CAP]: true },
     { type: 'delay-pong', ts: 50 },
     { type: 'delay-pong', ts: 50 },
   ]);
   assert.equal(accepted.length, 1);
   assert.equal(accepted[0], peer.dc);
+  assert.equal(historyChannels.has(previous), false);
+  assert.equal(historyChannels.has(peer.dc), true);
 });
 
 test('field names and slots follow the registry layout', () => {

@@ -253,6 +253,48 @@ test('compact history reads whole records from a truncated packet', () => {
   });
 });
 
+test('repeated history preserves every frame and control change in a smaller packet', () => {
+  const current = { buttons: 0xffffff, lx: -128, ly: 127, cx: -1, cy: 8 };
+  const change = { buttons: 0x80, lx: -2, ly: 3, cx: 4, cy: -7 };
+  const history = [change, change, current, current, current, current, current].map((input, i) => ({
+    frame: 93 + i,
+    ...input,
+  }));
+  const repeated = encodeInput(100, current, 95, history, 'repeat');
+  assert.equal(repeated.byteLength, 36);
+  assert.deepEqual(decodeInput(repeated.buffer), { frame: 100, ...current, ackFrame: 95, redundant: history });
+  assert.equal(encodeInput(100, current, 95, history, true).byteLength, 80);
+  assert.deepEqual(decodeWords(Array.from(repeated)), { frame: 100, ...current, ackFrame: 95, redundant: [] });
+});
+
+test('repeated history keeps the existing format for gaps or when it would grow', () => {
+  const current = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  for (const history of [
+    [
+      { frame: 95, ...current },
+      { frame: 99, ...current },
+    ],
+    [{ frame: 99, ...current, lx: 1 }],
+    [{ frame: 99, ...current, lx: 128 }],
+  ]) {
+    assert.deepEqual(encodeInput(100, current, -1, history, 'repeat'), encodeInput(100, current, -1, history, true));
+  }
+});
+
+test('a truncated repeat packet cannot supply any history', () => {
+  const current = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  const history = [
+    { frame: 98, ...current, lx: -70 },
+    { frame: 99, ...current },
+  ];
+  const repeated = encodeInput(100, current, 95, history, 'repeat');
+  assert.deepEqual(decodeInput(repeated.slice(0, -1).buffer), {
+    frame: 100,
+    ...current,
+    ackFrame: 95,
+  });
+});
+
 test('a packet without redundancy has no redundant field at all', () => {
   assert.equal('redundant' in decodeInput(encodeInput(1, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }).buffer), false);
 });

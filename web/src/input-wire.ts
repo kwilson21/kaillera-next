@@ -12,7 +12,7 @@
  *     2  lstick     left stick: x in the low 16 bits, y in the high 16 bits
  *     3  cstick     C stick, packed the same way
  *     4  ackFrame   the highest frame received from the peer, -1 for none
- *     5  redCount   how many full-width redundancy records follow, or -1 for compact history
+ *     5  redCount   full-width record count, -1 for compact history, -2 for repeated history
  *   then redCount records of 4 words (16 bytes) each
  *     0  delta      header frame minus this record's frame
  *     1  buttons
@@ -25,6 +25,9 @@
  * Compact history uses two words per record: a frame delta in the high
  * byte and the 24-bit button mask in the low bits of the first word,
  * then four signed stick bytes in lx, ly, cx, cy order from low to high.
+ * Repeated history starts with the record count and a bit mask of changes,
+ * followed by compact button and stick words for the changed inputs. The
+ * records describe consecutive frames, starting just before the header.
  * Receivers that only know the full-width format still read the header
  * because a negative count carries no records in that format.
  *
@@ -300,6 +303,27 @@ const toInt16 = (v: number): number => (v << 16) >> 16;
 const toInt8 = (v: number): number => (v << 24) >> 24;
 //@ skip
 const COMPACT_HISTORY = -1;
+//@ skip
+const REPEATED_HISTORY = -2;
+//@ skip
+const REPEATED_HISTORY_LIMIT = 16;
+//@ skip
+export const REPEATED_INPUT_HISTORY_CAP = 'repeatInputHistoryV1';
+
+//@ skip
+const packCompactSticks = (input: WireInput): number =>
+  (input.lx & 0xff) | ((input.ly & 0xff) << 8) | ((input.cx & 0xff) << 16) | (input.cy << 24);
+
+//@ skip
+function compactInputFits(input: WireInput): boolean {
+  return (
+    input.buttons === (input.buttons & 0xffffff) &&
+    input.lx === toInt8(input.lx) &&
+    input.ly === toInt8(input.ly) &&
+    input.cx === toInt8(input.cx) &&
+    input.cy === toInt8(input.cy)
+  );
+}
 
 //@ skip
 function encodeCompactHistory(
@@ -307,28 +331,41 @@ function encodeCompactHistory(
   input: WireInput,
   ackFrame: number,
   history: readonly FrameInput[],
-): Int32Array<ArrayBuffer> | null {
+): number[] | null {
   const words = encodeWords(frame, input, ackFrame, []);
   words[5] = COMPACT_HISTORY;
   for (const r of history) {
     const delta = frame - r.frame;
-    if (
-      !Number.isInteger(delta) ||
-      delta <= 0 ||
-      delta > 255 ||
-      r.frame < 0 ||
-      r.buttons !== (r.buttons & 0xffffff) ||
-      r.lx !== toInt8(r.lx) ||
-      r.ly !== toInt8(r.ly) ||
-      r.cx !== toInt8(r.cx) ||
-      r.cy !== toInt8(r.cy)
-    ) {
-      return null;
-    }
-    const sticks = (r.lx & 0xff) | ((r.ly & 0xff) << 8) | ((r.cx & 0xff) << 16) | (r.cy << 24);
-    words.push((delta << 24) | r.buttons, sticks);
+    if (!Number.isInteger(delta) || delta <= 0 || delta > 255 || r.frame < 0 || !compactInputFits(r)) return null;
+    words.push((delta << 24) | r.buttons, packCompactSticks(r));
   }
-  return new Int32Array(words);
+  return words;
+}
+
+//@ skip
+function encodeRepeatedHistory(compact: number[], current: WireInput): number[] {
+  const count = (compact.length - 6) / 2;
+  if (count > REPEATED_HISTORY_LIMIT || !compactInputFits(current)) return compact;
+  const words = compact.slice(0, 6);
+  words[5] = REPEATED_HISTORY;
+  words.push(0);
+  let changes = 0;
+  let buttons = current.buttons;
+  let sticks = packCompactSticks(current);
+  for (let i = 0; i < count; i++) {
+    const at = compact.length - 2 - 2 * i;
+    const deltaAndButtons = compact[at]!;
+    if (deltaAndButtons >>> 24 !== i + 1) return compact;
+    const nextButtons = deltaAndButtons & 0xffffff;
+    const nextSticks = compact[at + 1]!;
+    if (nextButtons === buttons && nextSticks === sticks) continue;
+    changes |= 1 << i;
+    words.push(nextButtons, nextSticks);
+    buttons = nextButtons;
+    sticks = nextSticks;
+  }
+  words[6] = (count << 16) | changes;
+  return words.length < compact.length ? words : compact;
 }
 
 /**
@@ -341,7 +378,7 @@ export function encodeInput(
   input: WireInput,
   ackFrame: number = -1,
   redundantFrames: readonly FrameInput[] | null = null,
-  compactHistory = false,
+  compactHistory: boolean | 'repeat' = false,
 ): Int32Array<ArrayBuffer> {
   const headerFrame = toInt32(frame);
   const wireInput = {
@@ -354,7 +391,10 @@ export function encodeInput(
   const wireAck = toInt32(ackFrame);
   if (compactHistory && frame === headerFrame && redundantFrames?.length) {
     const compact = encodeCompactHistory(headerFrame, wireInput, wireAck, redundantFrames);
-    if (compact) return compact;
+    if (compact) {
+      const words = compactHistory === 'repeat' ? encodeRepeatedHistory(compact, wireInput) : compact;
+      return new Int32Array(words);
+    }
   }
   const redundant: FrameInput[] = [];
   if (redundantFrames) {
@@ -394,6 +434,11 @@ export function decodeInput(buf: ArrayBuffer): DecodedInput | ShortPacket {
   const cx = unpackX(cstick);
   const cy = unpackY(cstick);
   const ackFrame = arr[4] ?? -1;
+  if (count === REPEATED_HISTORY && frame !== undefined && buttons !== undefined) {
+    const current = { frame, buttons, lx, ly, cx, cy, ackFrame };
+    const redundant = decodeRepeatedHistory(arr, current);
+    return redundant ? { ...current, redundant } : current;
+  }
   if (count !== COMPACT_HISTORY || frame === undefined || buttons === undefined) {
     return { frame, buttons, lx, ly, cx, cy, ackFrame };
   }
@@ -415,4 +460,37 @@ export function decodeInput(buf: ArrayBuffer): DecodedInput | ShortPacket {
     });
   }
   return { frame, buttons, lx, ly, cx, cy, ackFrame, redundant };
+}
+
+//@ skip
+function decodeRepeatedHistory(arr: Int32Array, current: DecodedInput): FrameInput[] | null {
+  const metadata = arr[6];
+  if (metadata === undefined || !compactInputFits(current)) return null;
+  const count = metadata >>> 16;
+  const changes = metadata & 0xffff;
+  if (count === 0 || count > REPEATED_HISTORY_LIMIT || count > current.frame || changes >>> count !== 0) return null;
+  const history: FrameInput[] = [];
+  let at = 7;
+  let buttons = current.buttons;
+  let sticks = packCompactSticks(current);
+  for (let i = 0; i < count; i++) {
+    if (changes & (1 << i)) {
+      const nextButtons = arr[at++];
+      const nextSticks = arr[at++];
+      if (nextButtons === undefined || nextSticks === undefined || nextButtons !== (nextButtons & 0xffffff)) {
+        return null;
+      }
+      buttons = nextButtons;
+      sticks = nextSticks;
+    }
+    history.push({
+      frame: current.frame - i - 1,
+      buttons,
+      lx: toInt8(sticks),
+      ly: toInt8(sticks >>> 8),
+      cx: toInt8(sticks >>> 16),
+      cy: sticks >> 24,
+    });
+  }
+  return at === arr.length ? history.reverse() : null;
 }

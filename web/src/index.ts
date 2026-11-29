@@ -50,7 +50,7 @@ import {
 import { digestFrame } from './desync-confirm.ts';
 import { createRbCheckBook } from './rb-check-book.ts';
 import { pairVerdict } from './rb-check.ts';
-import { decodeInput, encodeInput, inputEqual } from './input-wire.ts';
+import { decodeInput, encodeInput, inputEqual, REPEATED_INPUT_HISTORY_CAP } from './input-wire.ts';
 import {
   decodeGameEnded,
   decodeGameStarted,
@@ -426,6 +426,7 @@ export const KNCore = {
   desyncFieldsToFlag: fieldsToFlag,
   digitalSnap,
   encodeInput,
+  repeatedInputHistoryCap: REPEATED_INPUT_HISTORY_CAP,
   gamepadDisplayName,
   hashPixels,
   inputEqual,
