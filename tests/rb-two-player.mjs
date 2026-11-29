@@ -703,6 +703,7 @@
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
  * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
+ * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
 
  */
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
@@ -719,6 +720,7 @@ import {
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
+import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
@@ -762,6 +764,10 @@ if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY
 const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
+}
+const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
+if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_INPUT_TIMING needs a loopback Rollback network baseline');
 }
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (
@@ -1941,6 +1947,9 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (BENCH_INPUT_TIMING) {
+    await ctx.addInitScript({ content: `window.__knLocalInputTiming = (${createLocalInputTiming});` });
+  }
   if (name === 'host' && BENCH_DELAY_POLICY !== null) {
     await ctx.addInitScript({ content: `window.__knRecommendDelay = (${recommendDelayAtStart});` });
   }
@@ -2396,6 +2405,7 @@ const install = async (p, role) => {
         await window.__knLink.markFastCounters?.();
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
+        W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
         if (measurePresentation) {
@@ -2568,6 +2578,7 @@ const install = async (p, role) => {
           } else if (r < 0.8) held.ly = -70;
           until = f + 8 + ((battleRandom() * 40) | 0);
         }
+        W.inputTiming?.observe(f, (held.buttons & 1) !== 0);
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;
@@ -3940,6 +3951,7 @@ const collect = (p, VISUAL_CHECK) =>
           maxGapMs: presentation.maxGapMs,
         }
       : null;
+    const sync = window.NetplayRollback.exportSyncLog?.() || '';
     return {
       hashes: window.__tp.hashes,
       // The lag this page read its hashes at, and each time its engine was
@@ -3960,6 +3972,7 @@ const collect = (p, VISUAL_CHECK) =>
       fpsWindowStart: window.__tp.fpsWindowStart,
       fpsWindowEnd,
       presentationTiming,
+      inputTiming: window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay) ?? null,
       networkBaseline: networkStart
         ? {
             start: networkStart,
@@ -3982,7 +3995,7 @@ const collect = (p, VISUAL_CHECK) =>
       // Lines the C log dropped since kn_rollback_init, read now: a drop after
       // the last drain has no C-LOG-DROPPED line in the sync log yet.
       clogDropped: m._kn_get_debug_log_dropped?.() ?? 0,
-      sync: window.NetplayRollback.exportSyncLog?.() || '',
+      sync,
       syncAnswersHeld: window.__knSyncAnswersHeld ?? [],
       rbInputsLost: window.__knRbInputsLost ?? [],
       syncAnswersDropped: window.__knSyncAnswersDropped ?? [],
@@ -5232,6 +5245,9 @@ if (NETWORK_BASELINE) {
   if (BENCH_PRESENTATION_TIMING) {
     summary.networkBaseline.presentationTiming = { host: H.presentationTiming, guest: G.presentationTiming };
   }
+  if (BENCH_INPUT_TIMING) {
+    summary.networkBaseline.inputTiming = { host: H.inputTiming, guest: G.inputTiming };
+  }
   if (QUALITY_WINDOWS) {
     if (BENCH_PACKET_RELAY) {
       summary.networkBaseline.fastDelivery = compareFastDelivery(
@@ -6086,6 +6102,14 @@ const presentationTimingFailed =
     ({ presentationTiming }) => presentationTiming?.status !== 'measuring' || presentationTiming.samples < 120,
   );
 if (presentationTimingFailed) console.log('BENCH_PRESENTATION_TIMING: both players need at least 120 valid samples');
+const inputTimingFailed =
+  BENCH_INPUT_TIMING &&
+  [H, G].some(({ inputTiming }, index) => {
+    const baseline = index === 0 ? summary.networkBaseline.host : summary.networkBaseline.guest;
+    return (inputTiming?.samples ?? 0) < 5 || baseline.resyncs !== 0 || baseline.failedRollbacks !== 0;
+  });
+if (inputTimingFailed)
+  console.log('BENCH_INPUT_TIMING: both players need at least five matched edges and a clean window');
 const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
 const packetRelayFailed =
   packetRelayPaths &&
@@ -6117,6 +6141,7 @@ if (baselineFailed)
 const failed =
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
+  inputTimingFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||
