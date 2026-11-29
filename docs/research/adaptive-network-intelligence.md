@@ -1,0 +1,65 @@
+# Adaptive network intelligence
+
+Classify a player's observed peer links and recommend a supported Rollback configuration. Keep classification and recommendations local by default. Use measured improvement and shared configuration safety to decide what ships.
+
+## Predictor reference
+
+The [stock predictor](../../build/kn_rollback/kn_rollback.c) repeats buttons and extrapolates sticks from the last two real inputs. [Input training](https://github.com/kwilson21/kaillera-next/pull/392) verifies that native replay reproduces the live rewind sequence before scoring a 750-byte lookup policy. Its [manifest](../../server/src/training_manifest.py) pins sources at 100, 250, 500, and 1,000 eligible matches, holds out contributors, and requires coverage for both games. Its [evaluator](../../server/src/training_evaluate.py) requires at least 20% fewer rollbacks while bounding failed and deep rollbacks, maximum depth and replay work. A development pilot went from 113 to 105 rewinds and missed that gate.
+
+The separate [neural beta](https://github.com/kwilson21/kaillera-next/pull/397) compared lookup, quantized linear, 12-unit integer neural, and ensemble policies on scripted development replays and seeded simulation. One early held-out synthetic set gave 552 stock rewinds, 348 lookup, 351 linear and 344 neural. A later native stress case exposed a checksum regression in the neural candidate. The released [integer predictor](../../build/kn_rollback/kn_neural_prediction.h) keeps the stock result on low score margins or when the model would center a held C-stick. Its 22 features and 692 weights run in the local core. The beta PR reports 66-prediction p99 bursts of 0.010 ms in Chrome, 0.020 ms in WebKit on one MacBook, and 1.020 ms in Chrome with 6× CPU throttling. These were inference-only measurements. Mixed-predictor multiplayer verified exact correction, and [the play-page checkbox](https://github.com/kwilson21/kaillera-next/pull/403) defaults off. Removing the [digest-pinned model setting](../../deploy/render/README.md#deploys) disables it for new page loads. The beta scores do not establish the effect on organic player matches.
+
+Reuse paired baseline verification, disjoint holdouts, gameplay and work budgets, small versioned artifacts, and explicit fallback. A reduction in headline cost cannot excuse a correctness regression. Keep network training separate from input training and its data.
+
+## Data audit
+
+| Flow | Purpose and evidence | Access and lifetime |
+| --- | --- | --- |
+| Browser peer probes and input transport | The [Rollback engine](../../web/static/netplay-rollback.js) measures 20 startup application RTT samples after warm-up, then refreshes on live probes. It tracks channel state, duplicate arrivals, per-slot input progress, prediction depth, rollback, stalls and recovery. | Operational browser state. Peer samples are replaced as new probes arrive and cleared with peer state. Existing diagnostic summaries can leave the browser through the session-log path. |
+| Session diagnostics | [Session logs](../../server/src/api/app.py) support troubleshooting and include connection and engine stats, gameplay-input audit records, identifiers and client context. [Match cleanup](../../server/src/retention.py) defaults to seven days after ordinary match end or flag resolution, and 180 idle days for unresolved flags. | Admin-key access. Cleanup tombstones the match and deletes associated records and blobs, retrying failures. The [privacy notice](../../web/privacy.html) describes other records and provider practices. These logs are outside this initiative's training inputs. |
+| Existing input training | A [versioned opt-in](../../web/src/play/training-consent.ts) grants input sharing. [Capture](../../server/src/training_capture.py) scopes input and receiver timing to consenting players and cuts untrusted recovery windows. | Separate private bucket and scoped credentials. [Withdrawal](../../server/src/training_consent.py) increments the grant revision. The [store](../../server/src/training_store.py) excludes affected traces from training and sweeps revoked or expired bytes, with expiry at 18 calendar months. This grant gives no authority for network research. |
+| Network baseline lab | The two-player harness uses scripted controllers and aggregates application RTT quantiles, battle-window counters and tick-profile samples. The harness runs separately from the shipped page. | Lab browser memory and operator-local harness outputs. Run with a local server and local database. Network summary fields contain numeric aggregates and a delay label. Existing harness logs and screenshots are separate artifacts. Delete the lab output directory and local database when the experiment no longer needs them. |
+| Proposed local inference | Coarse link features and recent classifications would live in per-peer browser memory. Reset on transport replacement or match end and omit invalid startup, visibility, replay and recovery intervals from ordinary scoring. | Browser process only. Keep feature vectors, labels and recommendations out of existing diagnostics, storage, signaling and analytics. No centralized network dataset is enabled. |
+
+Application RTT includes scheduling on both browsers. An IQR filter is useful for baseline delay but can discard the tail relevant to instability. Evaluate a selected ICE candidate-pair RTT where present, without reading or retaining candidate addresses or IDs. DataChannel message totals and redundancy counters cannot measure underlying network packet loss. Measure fast-path delivery gaps and burst lengths only if redundancy-aware application counters or a narrowly scoped probe can estimate them. Treat that signal as application delivery, with a missing value when unsupported. Validate arrival spacing against sender cadence and local visibility, CPU step cost and scheduler gaps. Keep performance attribution and network classification separate. Count rollback work, depth, stalling and recovery as outcomes and only use past windows of these signals as predictive features.
+
+If local results justify centralized improvement, add a separate, default-off, versioned grant and update the privacy notice before enabling any upload. Define and test an allowlisted aggregate schema, authorized session scope, access and revocation, storage cap, retention and physical deletion with an in-flight withdrawal race test. Choose retention from the evaluation cycle and document it before deployment. Keep chat, ROM data, input values, screenshots, addresses and unrelated identifiers outside the schema. Existing consent for input prediction, diagnostics or images gives no network-training grant.
+
+## Baseline experiment
+
+**Hypothesis.** Delay labels cannot identify degraded gameplay independently of host configuration and emulator load. A different match delay may reduce rollback work at a measurable responsiveness cost.
+
+**Control.** At `61e0ba44`, Auto uses IQR-filtered application RTT. It estimates frames from half the median plus the filtered tail and one frame, subtracts a four-frame rollback budget, and considers the worst peer link. The engine ceiling is 12 frames and the [lobby control](../../web/src/play/delay.ts) offers 1–9. The UI derives its quality label from the effective delay. The host announces the match delay and input transport before guests arm. Saved games keep their saved delay. The demo's live retune is outside the candidate surface.
+
+Use the two-player harness with a local build and a locally supplied Smash 64 ROM. Chrome on an Apple Silicon Mac, software GL, two browsers on the same machine. `LAT` is per direction and `JITTER` is the upper bound of uniform added delay. The existing scheduler keeps per-channel order. Seeds fix the random streams. Browser scheduling and different message counts can change which messages draw which jitter values.
+
+```sh
+KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 \
+  OUT=/tmp/kn-network-baseline NETWORK_BASELINE=1 NETWORK_SEED=430 BATTLE_SEED=543 \
+  LAT=50 JITTER=20 BATTLE_SECONDS=16 KN_QUERY='&knperf=light&tickProfile=1' \
+  node tests/rb-two-player.mjs
+```
+
+Repeat with `BENCH_FRAME_DELAY=4` to compare one supported setting through the existing host-announced start path. This substitutes the host's start calculation in the harness. Both peers must report the requested effective delay. The harness checks finalized gameplay and game-state hashes with its existing coverage requirement. Its `networkBaseline` record excludes menu rollback counts, reports the retained subset of tick-profile samples in the measurement window, and preserves missing observations. Configured delay is a responsiveness cost in frames. It does not measure controller-to-display latency.
+
+Recorded on the same Mac with seeds 430 and 543. Rollbacks and replay ticks are host/guest counts during the measurement window.
+
+| LAT / JITTER (ms) | Match delay | Rollbacks | Replay ticks | Game fps | Finalized battle hashes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5 / 2 | 1 (Auto) | 17 / 17 | 45 / 59 | 51.7 / 51.7 | 861 |
+| 50 / 20 | 4 (Auto) | 27 / 24 | 49 / 65 | 51.0 / 51.4 | 836 |
+| 50 / 20 | 4 (fixed) | 20 / 27 | 54 / 86 | 50.7 / 51.0 | 831 |
+| 95 / 35 | 6 (Auto) | 40 / 25 | 83 / 54 | 48.5 / 48.6 | 807 |
+
+All four runs had full battle-hash coverage, zero gameplay or game-state mismatches, and zero failed rollbacks, stall ticks or battle-window resyncs. At 5 / 2, the guest's application RTT p95 was 273.75 ms while its p50 was 17.46 ms. Its normal engine step p95 was 30.5 ms. This sample does not distinguish sender scheduling, receiver scheduling and transport effects. The two 50 / 20 runs used the same effective delay and still varied in rollback and replay counts. The matrix establishes a baseline and an experiment path. It does not select a delay or a classifier.
+
+## Milestones and acceptance
+
+| Milestone | Evidence required |
+| --- | --- |
+| Audit and seeded lab baseline | Reproduce current Auto and one fixed-delay comparison. Record resolved delay, rollback and pacing outcomes and finalized hash coverage. |
+| Classification | Establish gameplay-defined Excellent, Good, Fair, Poor and Unstable from independent outcome windows. Compare the delay label, statistical heuristic, lookup, linear, small tree and integer neural models. Hold out complete impairment families and device classes. Report class support, accuracy, precision, recall, calibration, abstention, oscillation, latency and memory. Include CPU-only controls and separate unknown from a quality grade. |
+| Selection in lab and local shadow | Sweep fixed delay first. Evaluate existing reliable versus dual-input mode if there is a validated channel impairment, and stock versus guarded prediction where eligible. Study jitter buffering only where an existing relevant setting is supported. Compare deterministic, lookup and regression policies against equal-seed outcomes. Record only local recommendations until promotion. |
+| Safety and controlled promotion | Extend [engine start](../../specs/engine_start.qnt) and transport invariants in Quint before changing config authority. All armed players use the host-authorized settings, including reconnect and late join. Preserve saved delay, handle stale recommendations and fallback before any configuration change, and verify identical finalized hashes with coverage. For an ineligible run, report the failed gate and exclude the candidate from promotion. |
+| Privacy and deployment | Verify local retention and absence of transmission. If adding voluntary uploads, test separate grant, rejection, withdrawal and deletion before activation. Measure in browsers on representative physical devices. Verify real multiplayer, four-player mesh, recovery, reconnect and late join. Rehearse disable and rollback, then verify the exact release publicly. |
+
+Keep synchronization as an admission gate. Among passing runs, compare delay-frame cost, rollback depth and replay work, stall rate, pacing disruption and session interruption on repeated seeded runs. Set practical improvement and regression margins on development runs before scoring held-out cases. Include asymmetric paths, burst loss, local CPU throttling and real physical devices. App simulation currently models ordered message scheduling, not SCTP retransmission or real cross-device contention. A fast-input drop injector will exercise redundancy and recovery but cannot substitute for an impaired transport test.

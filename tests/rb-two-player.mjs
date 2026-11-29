@@ -686,6 +686,12 @@
  * autopilot reads SSB64's RAM layout). Two
  * emulators headless on one machine run slowly and measure noisy RTTs, so
  * compare runs with each other; HEADED=1 on a real machine is closer to play.
+ * NETWORK_BASELINE=1 adds aggregate battle-window network and engine metrics
+ * to the local summary. Pair with KN_QUERY='&knperf=light&tickProfile=1'.
+ * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
+ * BENCH_FRAME_DELAY=1..9 substitutes the host's computed delay at the existing
+ * start boundary. The harness requires the actual delay on both peers to match.
+
  */
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
@@ -702,8 +708,9 @@ import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
-import { spansInFrames } from './link-schedule.mjs';
+import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
+import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
   observerDbNote,
   observerEventsIn,
@@ -724,6 +731,28 @@ if (!['rollback', 'classic'].includes(MODE)) {
   process.exit(1);
 }
 const JITTER = Number(process.env.JITTER || 0);
+const NETWORK_SEED = process.env.NETWORK_SEED ? Number(process.env.NETWORK_SEED) : null;
+const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
+for (const [name, seed] of Object.entries({ NETWORK_SEED, BATTLE_SEED })) {
+  if (seed !== null && !(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff)) {
+    throw new Error(`${name} must be an unsigned 32-bit integer`);
+  }
+}
+const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
+if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
+  throw new Error('NETWORK_BASELINE requires a loopback server');
+}
+const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
+if (
+  BENCH_FRAME_DELAY !== null &&
+  (!NETWORK_BASELINE ||
+    MODE !== 'rollback' ||
+    !Number.isInteger(BENCH_FRAME_DELAY) ||
+    BENCH_FRAME_DELAY < MIN_FRAME_DELAY ||
+    BENCH_FRAME_DELAY > MAX_FRAME_DELAY)
+) {
+  throw new Error('BENCH_FRAME_DELAY requires a Rollback network baseline and a supported delay');
+}
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 60);
 // Block the host's (or guest's) main thread this long mid-battle (a frozen
 // tab). The other side drops it as a phantom; when it returns, the guest
@@ -1828,7 +1857,16 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
-  await addNetworkInitScript(ctx, { lat: LAT, jitter: JITTER, kbps: LINK_KBPS });
+  await addNetworkInitScript(ctx, {
+    lat: LAT,
+    jitter: JITTER,
+    kbps: LINK_KBPS,
+    seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
+  });
+  if (BATTLE_SEED !== null) {
+    const seed = (BATTLE_SEED + Number(name === 'guest')) >>> 0;
+    await ctx.addInitScript({ content: `window.__knBattleRandom = (${createSeededRandom})(${seed});` });
+  }
   if (throttleHz) await ctx.addInitScript(throttleInitScript, { hz: throttleHz, display: throttleDisplay });
   if (hidden) await ctx.addInitScript(hiddenInitScript);
   if (suspendAudio) await ctx.addInitScript(suspendAudioInitScript);
@@ -1960,6 +1998,12 @@ if (delayBootSyncAnswer) {
 if (LOSE_INPUTS_BEFORE_FALLBACK) await host.evaluate(() => (window._knTransportOverride = 'unreliable'));
 // This scenario orders a control request behind the held inputs on the same stream.
 if (SYNC_FOLLOW_UP === 'direct') await host.evaluate(() => (window._knTransportOverride = 'reliable'));
+if (BENCH_FRAME_DELAY !== null) {
+  await host.evaluate((delay) => {
+    const current = window.KNCore.delayAtStart;
+    window.KNCore.delayAtStart = (saved, negotiated) => current(saved, negotiated > 0 ? delay : negotiated);
+  }, BENCH_FRAME_DELAY);
+}
 if (FORCE_DELAY !== null) {
   for (const p of [host, guest]) {
     await p.evaluate((n) => {
@@ -2157,7 +2201,8 @@ const install = async (p, role) => {
   await p.evaluate(trackHashLag);
   await p.evaluate(
     (args) => {
-      const { role, VISUAL_CHECK, ADDRESS_MAP_CHECK, ADDRESS_MAP_OF, anyFighter, twelveCb, earlyLag } = args;
+      const { role, VISUAL_CHECK, ADDRESS_MAP_CHECK, ADDRESS_MAP_OF, anyFighter, twelveCb, earlyLag, baseline } = args;
+      const battleRandom = window.__knBattleRandom ?? Math.random;
       const W = (window.__tp = {
         role,
         hashes: {},
@@ -2187,8 +2232,25 @@ const install = async (p, role) => {
       // cap (THROTTLE_GUEST — measure only the throttled window). Frame
       // count is the last non-replay _kn_post_tick frame (W.lastR, set
       // below) — getHudCounters().currentFrame is rewound mid-replay.
+      if (baseline) {
+        W.networkSnapshot = () => {
+          const hud = rb.getHudCounters();
+          const info = rb.getInfo();
+          const peer = Object.values(rb._getPeers()).find((p) => p.slot === 0 || p.slot === 1);
+          const samples = peer?.rttSamples ?? [];
+          const percentile = (p) => samples[Math.ceil(samples.length * p) - 1] ?? null;
+          return {
+            rtt: { samples: samples.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95) },
+            delay: hud.delay,
+            rollbacks: info.rollback?.rollbacks ?? null,
+            failedRollbacks: hud.failedRollbacks,
+            resyncs: info.resyncCount,
+          };
+        };
+      }
       window.__tp.markFpsWindowStart = () => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
+        W.networkStart = W.networkSnapshot?.();
       };
       const pilot = window.KNMenuAutopilot.create({
         read32: (a) => rb.readRdram32(a),
@@ -2342,15 +2404,15 @@ const install = async (p, role) => {
         // SYNC_FOLLOW_UP: the test sets this page's input itself for a while.
         if (window.__knInputOverride) return window.__knInputOverride(f);
         if (f >= until) {
-          const r = Math.random();
+          const r = battleRandom();
           held = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-          if (r < 0.35) held.lx = Math.random() < 0.5 ? -70 : 70;
-          else if (r < 0.55) held.buttons = 1 << BTN[(Math.random() * BTN.length) | 0];
+          if (r < 0.35) held.lx = battleRandom() < 0.5 ? -70 : 70;
+          else if (r < 0.55) held.buttons = 1 << BTN[(battleRandom() * BTN.length) | 0];
           else if (r < 0.7) {
-            held.lx = Math.random() < 0.5 ? -50 : 50;
+            held.lx = battleRandom() < 0.5 ? -50 : 50;
             held.buttons = 1;
           } else if (r < 0.8) held.ly = -70;
-          until = f + 8 + ((Math.random() * 40) | 0);
+          until = f + 8 + ((battleRandom() * 40) | 0);
         }
         return held;
       };
@@ -2413,6 +2475,7 @@ const install = async (p, role) => {
       anyFighter: MENU_AUTOPILOT === 'any-fighter',
       twelveCb: process.env.TWELVE_CB === '1',
       earlyLag: COMPARE_HASH_LAG,
+      baseline: NETWORK_BASELINE,
     },
   );
 };
@@ -3671,6 +3734,10 @@ const collect = (p, VISUAL_CHECK) =>
       for (let i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
       visual = { frames: frames.map((x) => x.f), frameBytes, b64: btoa(bin) };
     }
+    const networkStart = window.__tp.networkStart;
+    const profileSamples = networkStart
+      ? (window.__knTickProfile ?? []).filter((tick) => tick.at >= window.__tp.fpsWindowStart.t).length
+      : 0;
     return {
       hashes: window.__tp.hashes,
       // The lag this page read its hashes at, and each time its engine was
@@ -3690,6 +3757,13 @@ const collect = (p, VISUAL_CHECK) =>
       infoMode: window.NetplayRollback.getInfo?.()?.mode ?? null,
       fpsWindowStart: window.__tp.fpsWindowStart,
       fpsWindowEnd,
+      networkBaseline: networkStart
+        ? {
+            start: networkStart,
+            end: window.__tp.networkSnapshot(),
+            profile: profileSamples ? window.knTickProfileSummary(profileSamples) : null,
+          }
+        : null,
       clog: m.UTF8ToString(m._kn_get_debug_log()),
       // A core with kn_clear_debug_log is emptied at each drain into the sync log.
       clogDrained: typeof m._kn_clear_debug_log === 'function',
@@ -4755,6 +4829,33 @@ const linkReport = (() => {
   };
 })();
 
+const networkBaselineOf = (peer, fps) => {
+  if (!peer.networkBaseline) return null;
+  const { start, end, profile } = peer.networkBaseline;
+  const delta = (name) =>
+    Number.isFinite(start[name]) && Number.isFinite(end[name]) && end[name] >= start[name]
+      ? end[name] - start[name]
+      : null;
+  const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
+  return {
+    rttStart: start.rtt,
+    rttEnd: end.rtt,
+    delayFrames: end.delay,
+    delayQuality: delayQualityLabel(end.delay),
+    windowMs,
+    gameFps: fps,
+    rollbacks: delta('rollbacks'),
+    failedRollbacks: delta('failedRollbacks'),
+    resyncs: delta('resyncs'),
+    profile: profile && {
+      ticks: profile.sampled,
+      stallTicks: profile.stalls.ticks,
+      replayTicks: profile.pathDist.replay,
+      normalStepP95Ms: profile.normal.step.p95 ?? null,
+      replayTickP95Ms: profile.replay.total.p95 ?? null,
+    },
+  };
+};
 const summary = {
   room,
   mode: MODE,
@@ -4871,6 +4972,16 @@ const summary = {
   frozenRecovery: { recoveries, framesExcluded, mismatchesExcluded, ...recoveryIntegrity },
   ...(VISUAL_CHECK ? { visualCheck } : {}),
 };
+if (NETWORK_BASELINE) {
+  summary.networkBaseline = {
+    schemaVersion: 1,
+    networkSeed: NETWORK_SEED,
+    battleSeed: BATTLE_SEED,
+    requestedDelayFrames: BENCH_FRAME_DELAY,
+    host: networkBaselineOf(H, gameFps.host),
+    guest: networkBaselineOf(G, gameFps.guest),
+  };
+}
 if (dropPeerReport) summary.dropPeer = dropPeerReport;
 if (START_LOST) {
   const armDelayOf = (log) => (log.match(/C-ROLLBACK init: max=\d+ delay=(\d+)/) || [])[1];
@@ -5701,7 +5812,15 @@ console.log(
     lines: [...H.sync.split('\n'), ...G.sync.split('\n')].filter((l) => l.includes('PREDICTED-KNOWN')).slice(0, 6),
   }),
 );
+const baselineFailed =
+  NETWORK_BASELINE &&
+  [summary.networkBaseline.host, summary.networkBaseline.guest].some(
+    (peer) => !peer || (BENCH_FRAME_DELAY !== null && peer.delayFrames !== BENCH_FRAME_DELAY),
+  );
+if (baselineFailed)
+  console.log('NETWORK_BASELINE: both peers must report the measured window and use the requested delay');
 const failed =
+  baselineFailed ||
   startLostFailed ||
   predictedKnownFailed ||
   resetComboFailed ||

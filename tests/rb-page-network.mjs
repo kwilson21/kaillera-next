@@ -6,17 +6,27 @@
  * `window` (__knHoldSyncAnswerMs and the others) are documented where each
  * harness sets them.
  */
-import { createLinkSchedule } from './link-schedule.mjs';
+import { createLinkSchedule, createSeededRandom } from './link-schedule.mjs';
 import { createDirectionalInputGate } from './directional-input-gate.mjs';
 
-export const networkInitScript = ({ lat, jitter, kbps }, createLinkSchedule, createDirectionalInputGate) => {
+export const networkInitScript = (
+  { lat, jitter, kbps, seed },
+  createLinkSchedule,
+  createDirectionalInputGate,
+  createSeededRandom,
+) => {
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
   // at LINK_KBPS (no limit when 0), then delayed LAT ms + up to JITTER ms.
   // Jitter never reorders a channel: real SCTP data channels deliver in
   // order, and chunked transfers (compressed save states) rely on it.
   const orig = RTCDataChannel.prototype.send;
-  const net = createLinkSchedule({ kbps, lat, jitter });
+  const net = createLinkSchedule({
+    kbps,
+    lat,
+    jitter,
+    random: seed === null ? Math.random : createSeededRandom(seed),
+  });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
   // Which connection a channel belongs to: the ones this page creates, and
   // the ones the other page creates (the `datachannel` event). The listener
@@ -525,7 +535,7 @@ export const networkInitScript = ({ lat, jitter, kbps }, createLinkSchedule, cre
 };
 
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
-export const addNetworkInitScript = (ctx, { lat, jitter, kbps = 0 }) =>
+export const addNetworkInitScript = (ctx, { lat, jitter, kbps = 0, seed = null }) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps })}, ${createLinkSchedule}, ${createDirectionalInputGate});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom});`,
   });
