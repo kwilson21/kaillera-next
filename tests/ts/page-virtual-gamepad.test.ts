@@ -997,16 +997,23 @@ test('on a page: a tap, a drag, two fingers, hiding and taking the controls away
 });
 
 test('Rollback retains a virtual tap for one input frame and discards cancelled and cleared presses', () => {
-  const host = newPage(LAYOUTS[0] ?? assert.fail('no layouts'));
+  let accepting = true;
+  const host = Object.assign(newPage(LAYOUTS[0] ?? assert.fail('no layouts')), {
+    KNShared: { canBufferTouchButtons: () => accepting },
+  });
   const pad = startVirtualGamepad(host);
   pad.init();
   const values = host.KNState?.touchInput ?? assert.fail('no touchInput');
-  const shield = host
-    .overlay()
-    ?.querySelectorAll('.vgp-z')
-    .find((el) => host.boxOf(el).width > 0);
-  const box = host.boxOf(shield ?? assert.fail('no shield button'));
-  const touch = { identifier: 1, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+  const contact = (selector: string): PadTouch => {
+    const button = host
+      .overlay()
+      ?.querySelectorAll(selector)
+      .find((el) => host.boxOf(el).width > 0);
+    const box = host.boxOf(button ?? assert.fail(`no button for ${selector}`));
+    return { identifier: 1, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+  };
+  const touch = contact('.vgp-z');
+  const attack = contact('.vgp-a');
 
   assert.equal(pad.takeBufferedButtons(), undefined);
   host.touch('touchstart', [touch]);
@@ -1018,7 +1025,8 @@ test('Rollback retains a virtual tap for one input frame and discards cancelled 
   assert.equal(pad.takeBufferedButtons(), undefined);
 
   host.touch('touchstart', [touch]);
-  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
+  assert.equal(values[12], 1);
+  assert.equal(pad.takeBufferedButtons(), undefined);
   host.touch('touchend', [touch]);
   assert.equal(pad.takeBufferedButtons(), undefined);
 
@@ -1030,5 +1038,38 @@ test('Rollback retains a virtual tap for one input frame and discards cancelled 
 
   host.touch('touchstart', [touch]);
   host.touch('touchcancel', [touch]);
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  accepting = false;
+  host.touch('touchstart', [touch]);
+  host.touch('touchend', [touch]);
+  accepting = true;
+  assert.equal(pad.takeBufferedButtons(), undefined);
+  pad.clearBufferedButtons();
+  host.touch('touchstart', [touch]);
+  host.touch('touchend', [touch]);
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [attack]);
+  host.touch('touchmove', [touch]);
+  host.touch('touchend', [touch]);
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [{ identifier: 1, clientX: -5, clientY: -5 }]);
+  host.touch('touchmove', [touch]);
+  host.touch('touchend', [touch]);
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [touch]);
+  assert.equal(pad.takeBufferedButtons(), undefined);
+  host.touch('touchend', [touch]);
+  host.touch('touchstart', [touch]);
+  host.touch('touchend', [touch]);
+  assert.equal(values[12], 0);
+  assert.equal(pad.takeBufferedButtons(), undefined, 'the game gets a released frame first');
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
   assert.equal(pad.takeBufferedButtons(), undefined);
 });

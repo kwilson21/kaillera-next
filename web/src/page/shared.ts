@@ -582,6 +582,7 @@ export const createShared = () => {
     return dialogOpen || !!(!ejsTouchDisabled && menu && !menu.classList.contains('ejs_menu_bar_hidden'));
   };
   const canBufferTouchButtons = (): boolean =>
+    page().NetplayRollback?.acceptsTouchButtonTaps() === true &&
     inputPageFocused() &&
     inputPageVisible() &&
     !pageState().remapActive &&

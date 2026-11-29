@@ -15819,8 +15819,9 @@
     _menuStartReadyLastBroadcast = performance.now();
   };
 
+  const _menuStartBarrierPending = () => _isSmashRemix() && !_menuStartBarrierReleased;
   const updateMenuStartBarrier = (activePeers, nowMs) => {
-    if (!_isSmashRemix() || _menuStartBarrierReleased) {
+    if (!_menuStartBarrierPending()) {
       return { suppressInput: false, freezeFrame: false };
     }
 
@@ -16720,6 +16721,12 @@
   const EJS_RESUME_INPUT_GUARD_MS = 300;
   const LIFECYCLE_RESYNC_INPUT_GUARD_MS = 5000;
   const LIFECYCLE_RESYNC_PENDING_TIMEOUT_MS = 15000;
+  const _resumeSuppressesLocalInput = (nowInput) => nowInput < _resumeInputGuardUntil || _lifecycleResyncPending;
+  const _lateJoinBootstrapSuppressesLocalInput = () =>
+    _lateJoinInputBootstrapUntilFrame >= 0 && _frameNum < _lateJoinInputBootstrapUntilFrame;
+  const _joinHoldsOwnInputNow = () =>
+    _joinHold !== null &&
+    window.KNCore.lateJoinInput.joinerHoldsOwnInput(_frameNum, _joinHold.rosterFrame, JOIN_HOLD_LEAD);
   const _releaseLocalFocusInput = () => {
     window.VirtualGamepad?.clearBufferedButtons();
     const hadKeys = _heldKeys.size > 0;
@@ -16899,7 +16906,7 @@
 
     const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);
     const suppressEjsPausedInput = !!window.EJS_emulator?.paused;
-    const suppressResumeGuardInput = performance.now() < _resumeInputGuardUntil || _lifecycleResyncPending;
+    const suppressResumeGuardInput = _resumeSuppressesLocalInput(performance.now());
     const localInput = hadLocalInputForFrame
       ? _localInputs[_frameNum]
       : _applyExtraInputDelay(
@@ -18914,7 +18921,7 @@
     let _skipFrameAdvance = false;
     const activePeers = getActivePeers();
     const menuStartBarrier = updateMenuStartBarrier(activePeers, _tickNow);
-    const menuStartBarrierPending = _isSmashRemix() && !_menuStartBarrierReleased;
+    const menuStartBarrierPending = _menuStartBarrierPending();
     if (menuStartBarrier.freezeFrame) {
       _skipFrameAdvance = true;
     }
@@ -19132,8 +19139,7 @@
       _syncLog(`late-join input bootstrap ended at f=${_frameNum}`);
       _lateJoinInputBootstrapUntilFrame = -1;
     }
-    const suppressLateJoinBootstrapInput =
-      _lateJoinInputBootstrapUntilFrame >= 0 && _frameNum < _lateJoinInputBootstrapUntilFrame;
+    const suppressLateJoinBootstrapInput = _lateJoinBootstrapSuppressesLocalInput();
     const suppressEjsPausedInput = !!window.EJS_emulator?.paused;
     const nowInput = performance.now();
     const lifecycleGuardTimedOut =
@@ -19144,7 +19150,7 @@
     // Letting it go here cut short the deadline's ask again, sent with this
     // guard still armed (specs/resync_reask.qnt, GUARD_LETS_GO).
     if (lifecycleGuardTimedOut) _clearLifecycleResyncGuard('lifecycle resync guard timeout');
-    const suppressResumeGuardInput = nowInput < _resumeInputGuardUntil || _lifecycleResyncPending;
+    const suppressResumeGuardInput = _resumeSuppressesLocalInput(nowInput);
     if ((suppressEjsPausedInput || suppressResumeGuardInput) && _frameNum % 60 === 0) {
       _syncLog(
         `local input suppressed during emulator resume f=${_frameNum} ` +
@@ -19153,14 +19159,11 @@
     }
     // A joiner on the scheduled rule holds its own input neutral until the
     // roster that admits it + MASK_LEAD (KNCore.lateJoinInput.joinerHoldsOwnInput).
-    if (
-      _joinHold &&
-      !window.KNCore.lateJoinInput.joinerHoldsOwnInput(_frameNum, _joinHold.rosterFrame, JOIN_HOLD_LEAD)
-    ) {
+    const joinHoldsOwnInput = _joinHoldsOwnInputNow();
+    if (_joinHold && !joinHoldsOwnInput) {
       _syncLog(`LATE-JOIN-HOLD ended at f=${_frameNum} (roster f=${_joinHold.rosterFrame})`);
       _joinHold = null;
     }
-    const joinHoldsOwnInput = _joinHold !== null;
     const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);
     const inputSuppressed =
       menuStartBarrier.suppressInput ||
@@ -23720,6 +23723,13 @@
       return _externalTickPaused;
     },
     isTickPaused: () => _externalTickPaused,
+    acceptsTouchButtonTaps: () =>
+      _phase === PHASE_RUNNING &&
+      !_externalTickPaused &&
+      !_menuStartBarrierPending() &&
+      !_lateJoinBootstrapSuppressesLocalInput() &&
+      !_resumeSuppressesLocalInput(performance.now()) &&
+      !_joinHoldsOwnInputNow(),
     refreshKeyMap: KNShared.refreshKeyMap,
     setDemoMode: (on) => {
       const next = !!on;

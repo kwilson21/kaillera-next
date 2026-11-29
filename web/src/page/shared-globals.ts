@@ -59,6 +59,7 @@ export interface SharedGlobals {
   EJS_cheats?: string[];
   /** web/static/gamepad-manager.js */
   GamepadManager?: { readGamepad: (slot: number) => WireInput | null | undefined };
+  NetplayRollback?: { acceptsTouchButtonTaps: () => boolean };
   VirtualGamepad?: VirtualGamepad;
   /** web/static/api-sandbox.js */
   APISandbox?: { overrideGetGamepads?: (read: () => Gamepad[]) => void };
