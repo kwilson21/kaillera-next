@@ -492,6 +492,7 @@ test('the host negotiates the lobby choice unless diagnostics override it', () =
     const messages: string[] = [];
     const context = {
       _isLocalDev: local,
+      _delayShadow: null,
       _config: { dualInputEnabled },
       _playerSlot: slot,
       _peers: { peer: { dc: { readyState: 'open', send: (message: string) => messages.push(message) } } },

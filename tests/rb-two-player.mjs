@@ -691,8 +691,9 @@
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
  * BENCH_FRAME_DELAY=1..9 substitutes the host's computed delay at the existing
  * start boundary. The harness requires the actual delay on both peers to match.
- * BENCH_DELAY_POLICY=shadow|apply evaluates the start-only candidate.
+ * BENCH_DELAY_POLICY=shadow|apply|browser-shadow evaluates the start-only candidate.
  * Shadow only records it. Apply changes the host's delay in the loopback lab.
+ * Browser-shadow exercises the actual in-page loopback developer tool.
  * BENCH_PACKET_RELAY=1 forces relay-only ICE and verifies the selected path.
  * Use a local TURN service for packet-layer experiments.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
@@ -783,7 +784,7 @@ if (
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
 if (
   BENCH_DELAY_POLICY !== null &&
-  (!['shadow', 'apply'].includes(BENCH_DELAY_POLICY) ||
+  (!['shadow', 'apply', 'browser-shadow'].includes(BENCH_DELAY_POLICY) ||
     !NETWORK_BASELINE ||
     MODE !== 'rollback' ||
     BENCH_FRAME_DELAY !== null)
@@ -810,6 +811,10 @@ if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 
   throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
 }
 const QUALITY_WINDOWS = process.env.NETWORK_QUALITY_WINDOWS === '1';
+const FAULT_AFTER_OBSERVATION = process.env.BENCH_FAULT_AFTER_OBSERVATION === '1';
+if (FAULT_AFTER_OBSERVATION && !(QUALITY_WINDOWS && INPUT_FAULT)) {
+  throw new Error('BENCH_FAULT_AFTER_OBSERVATION needs a quality window and a configured input fault');
+}
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || (QUALITY_WINDOWS ? 20 : 60));
 // Each half must fit the 1,200-entry diagnostic tick profile at 60 Hz.
 if (
@@ -1950,7 +1955,7 @@ const mkPage = async (
   if (BENCH_INPUT_TIMING) {
     await ctx.addInitScript({ content: `window.__knLocalInputTiming = (${createLocalInputTiming});` });
   }
-  if (name === 'host' && BENCH_DELAY_POLICY !== null) {
+  if (name === 'host' && ['shadow', 'apply'].includes(BENCH_DELAY_POLICY)) {
     await addDelayTrialPolicy(ctx);
   }
   await addNetworkInitScript(ctx, {
@@ -2066,6 +2071,15 @@ const guest = await mkPage(guestBrowser, 'guest', {
 // LOSE_INPUTS_BEFORE_FALLBACK re-arms the host's transport through knDiag,
 // which exists only with ?knDiag (it turns on nothing else).
 const HOST_QUERY = QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
+let shadowInOutgoingPayload = false;
+if (BENCH_DELAY_POLICY === 'browser-shadow') {
+  const checkPayload = (payload) => {
+    if (payload?.includes('"proposedFrames"')) shadowInOutgoingPayload = true;
+  };
+  host.on('request', (request) => checkPayload(request.postData()));
+  host.on('websocket', (ws) => ws.on('framesent', ({ payload }) => checkPayload(payload)));
+}
+
 await host.goto(`${URL}/play.html?room=${room}&host=1&name=Host&mode=rollback${HOST_QUERY}`);
 await host.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
 await guest.goto(`${URL}/play.html?room=${room}&name=Guest${QUERY}`);
@@ -2114,7 +2128,10 @@ if (BENCH_FRAME_DELAY !== null) {
     window.KNCore.delayAtStart = (saved, negotiated) => current(saved, negotiated > 0 ? delay : negotiated);
   }, BENCH_FRAME_DELAY);
 }
-if (BENCH_DELAY_POLICY !== null) {
+if (BENCH_DELAY_POLICY === 'browser-shadow') {
+  const missingOrRecorded = await host.evaluate(() => window.knDelayShadow?.(true) !== null);
+  if (missingOrRecorded) throw new Error('Loopback delay shadow is unavailable or retained an older result');
+} else if (BENCH_DELAY_POLICY !== null) {
   await installDelayTrial(host, BENCH_DELAY_POLICY);
 }
 if (FORCE_DELAY !== null) {
@@ -2335,6 +2352,7 @@ const install = async (p, role) => {
         earlyLag,
         baseline,
         measurePresentation,
+        faultAfterObservation,
       } = args;
       const battleRandom = window.__knBattleRandom ?? Math.random;
       const W = (window.__tp = {
@@ -2387,7 +2405,7 @@ const install = async (p, role) => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
-        window.__knLink.armInputFault?.();
+        if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
         if (measurePresentation) {
           W.presentation?.stop();
@@ -2623,6 +2641,7 @@ const install = async (p, role) => {
       earlyLag: COMPARE_HASH_LAG,
       baseline: NETWORK_BASELINE,
       measurePresentation: BENCH_PRESENTATION_TIMING,
+      faultAfterObservation: FAULT_AFTER_OBSERVATION,
     },
   );
 };
@@ -3886,6 +3905,9 @@ if (inBattle) {
         }),
       ),
     );
+    if (FAULT_AFTER_OBSERVATION) {
+      await Promise.all([host, guest].map((page) => page.evaluate(() => window.__knLink.armInputFault())));
+    }
     await host.waitForTimeout(halfBattleMs);
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
@@ -3894,6 +3916,7 @@ if (inBattle) {
 
 const collect = (p, VISUAL_CHECK) =>
   p.evaluate((VISUAL_CHECK) => {
+    const delayShadow = window.knDelayShadow?.();
     const fpsWindowEnd = {
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
@@ -3984,7 +4007,9 @@ const collect = (p, VISUAL_CHECK) =>
       socketAnswersHeld: window.__knSocketAnswersHeld ?? [],
       workerResultsHeld: window.__knWorkerResultsHeld ?? [],
       link: window.__knLink ?? null,
-      delayRecommendation: window.__knDelayRecommendation ?? null,
+      delayRecommendation: delayShadow
+        ? { ...delayShadow, mode: 'browser-shadow', appliedFrames: delayShadow.autoFrames }
+        : (window.__knDelayRecommendation ?? null),
       rollbacks: m._kn_get_rollback_count?.(),
       failed: m._kn_get_failed_rollbacks?.(),
       // Frames run on a prediction nothing will correct (PREDICTED-KNOWN).
@@ -5217,6 +5242,7 @@ if (NETWORK_BASELINE) {
           fastBurstLength: FAST_BURST_LENGTH,
           orderedHoldEvery: ORDERED_HOLD_EVERY,
           orderedHoldMs: ORDERED_HOLD_MS,
+          afterObservation: FAULT_AFTER_OBSERVATION,
         }
       : null,
     host: networkBaselineOf(H, gameFps.host),
@@ -5336,6 +5362,15 @@ if (process.env.FIGHT_RETURN_CHECK === '1') {
 // Close each distinct browser instance once (host and guest may share one,
 // e.g. the Chromium/Chromium default, or both resolve to the one WebKit
 // instance with HOST_BROWSER=webkit GUEST_BROWSER=webkit).
+const browserShadowFailed =
+  BENCH_DELAY_POLICY === 'browser-shadow' &&
+  (shadowInOutgoingPayload ||
+    G.delayRecommendation !== null ||
+    H.sync.includes('proposedFrames') ||
+    G.sync.includes('proposedFrames') ||
+    (await host.evaluate(() => window.knDelayShadow(false))) !== null);
+if (browserShadowFailed) console.log('BENCH_DELAY_POLICY: shadow must stay in host memory and clear on opt-out');
+
 for (const b of new Set([hostBrowser, guestBrowser])) await b.close();
 // A freeze makes deep mispredictions and skipped rollbacks expected before
 // the resync; what must hold is that the resync happened, fixed it, and held:
@@ -6126,6 +6161,7 @@ const failed =
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||
+  browserShadowFailed ||
   baselineFailed ||
   startLostFailed ||
   predictedKnownFailed ||

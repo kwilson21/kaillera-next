@@ -7,6 +7,11 @@ function delta(before, after) {
   return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : null;
 }
 
+function replayDepthP95(depths) {
+  depths.sort((a, b) => a - b);
+  return depths[Math.ceil(depths.length * 0.95) - 1] ?? 0;
+}
+
 // Report directional message counts and boundary skew together. Queued messages
 // crossing either boundary can affect the value even when no message is lost.
 export function compareFastDelivery(host, guest) {
@@ -46,6 +51,7 @@ export function networkQualityWindow(peer) {
   const outcomeMs = peer.fpsWindowEnd.t - midpoint.at;
   const ticks = peer.networkBaseline.outcomeTicks ?? [];
   const log = peer.sync.split('\n');
+  const observationDepths = [];
   const depths = [];
   let stallTimeouts = 0;
   let observationStallTimeout = false;
@@ -58,13 +64,16 @@ export function networkQualityWindow(peer) {
       const delay = AUTO_DELAY.exec(message);
       if (delay) autoDelayFrames = Number(delay[1]);
     }
-    if (at >= peer.fpsWindowStart.t && at < midpoint.at && stallTimeout) observationStallTimeout = true;
-    if (!(at >= midpoint.at && at < peer.fpsWindowEnd.t)) continue;
+    if (!(at >= peer.fpsWindowStart.t && at < peer.fpsWindowEnd.t)) continue;
     const replay = REPLAY_START.exec(message);
+    if (at < midpoint.at) {
+      if (replay) observationDepths.push(Number(replay[1]));
+      if (stallTimeout) observationStallTimeout = true;
+      continue;
+    }
     if (replay) depths.push(Number(replay[1]));
     if (stallTimeout) stallTimeouts++;
   }
-  depths.sort((a, b) => a - b);
   const forwardTicks = ticks.filter((tick) => tick.path === 'normal');
   const forwardTimes = [midpoint.at, ...forwardTicks.map((tick) => tick.at), peer.fpsWindowEnd.t];
   const stepTimes = forwardTicks
@@ -77,7 +86,7 @@ export function networkQualityWindow(peer) {
     normalStepMedianMs: stepTimes[Math.ceil(stepTimes.length / 2) - 1] ?? null,
     durationMs: outcomeMs,
     ticks: ticks.length,
-    replayDepthP95: depths[Math.ceil(depths.length * 0.95) - 1] ?? 0,
+    replayDepthP95: replayDepthP95(depths),
     replayEvents: depths.length,
     stallTicks: ticks.filter((tick) => tick.path === 'stall').length,
     stallTimeouts,
@@ -105,6 +114,7 @@ export function networkQualityWindow(peer) {
     observation: {
       durationMs: observationMs,
       forwardFps: observationCanUsePacing ? (observationFrames * 1000) / observationMs : null,
+      replayDepthP95: observationCanUsePacing ? replayDepthP95(observationDepths) : null,
       rtt: start.rtt,
       ...(midpoint.relayPath && { iceRttMs: midpoint.relayPath.iceRttMs }),
       ...(midpoint.fastFrameGaps !== undefined && { fastFrameGaps: midpoint.fastFrameGaps }),
