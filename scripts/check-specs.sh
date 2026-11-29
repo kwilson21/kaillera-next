@@ -993,6 +993,11 @@ done
 $QUINT run "$HANDOFF" --main=manual_scheduler_handoff_fixed --invariant=safeHandoff \
   --max-samples=20000 --max-steps=25 --backend="$BACKEND"
 
+ADAPTIVE_START=specs/adaptive_network_start.qnt
+$QUINT typecheck "$ADAPTIVE_START"
+$QUINT test "$ADAPTIVE_START" --backend="$BACKEND"
+$QUINT run "$ADAPTIVE_START" --invariant=allHold --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+
 START=specs/engine_start.qnt
 $QUINT typecheck "$START"
 for variant in engine_start_before engine_start_stop_only engine_start_jump_on_return engine_start_no_zero_bridge engine_start_no_rearm engine_start_current replacement_start_transport_before replacement_start_transport_fixed start_delay_preference_before start_delay_preference_fixed; do

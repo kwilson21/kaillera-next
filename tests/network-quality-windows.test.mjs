@@ -35,8 +35,17 @@ test('quality uses only future symptoms to label the early observation', () => {
   assert.equal(sample.outcome.stallTimeouts, 0);
   assert.equal(outcomeGrade(sample, false), 'Good');
   assert.equal(outcomeGrade(sample, true), null);
+  peer.networkBaseline.midpoint.timingCoverage = false;
+  assert.equal(networkQualityWindow(peer), null);
+  peer.networkBaseline.midpoint.timingCoverage = true;
   peer.networkBaseline.outcomeCovered = false;
   assert.equal(networkQualityWindow(peer), null);
+});
+
+test('a pacing-only window needs forward-step evidence for an ordinary grade', () => {
+  const outcome = { ticks: 300, forwardFps: 0, forwardGapMaxMs: 5000, normalStepMedianMs: null, replayDepthP95: 0 };
+  assert.equal(outcomeGrade({ outcome }, false), null);
+  assert.equal(outcomeGrade({ outcome: { ...outcome, stallTimeouts: 1 } }, false), 'Unstable');
 });
 
 test('forward progress sees a poor link even when the stall counter is empty', () => {
