@@ -17,7 +17,11 @@ type TestPeer = {
   logged: string[];
   wake: (() => void) | null;
 };
-async function match(allow: Filter = () => true, size = 3, { span = 60, replayed = (_slot: number) => {} } = {}) {
+async function match(
+  allow: Filter = () => true,
+  size = 3,
+  { span = 60, freezeImmediately = true, replayed = (_slot: number) => {} } = {},
+) {
   const members = Array.from({ length: size }, (_, slot) => ({ slot, sid: 'player-' + slot }));
   const scope = { match: 'session', mask: (1 << size) - 1, fingerprint: 'core-rom', members };
   const state = members.map((): TestPeer => ({
@@ -106,8 +110,9 @@ async function match(allow: Filter = () => true, size = 3, { span = 60, replayed
     assert.ok(sender && target);
     peers[target.slot]?.receive({ ...msg, knFrom: { ...sender, owner: from === 0 } });
   }
-  async function advance(until: () => boolean) {
-    for (let i = 0; i < 150; i++) {
+  async function advance(until: () => boolean, advanceClock = () => {}) {
+    for (let i = 0; i < 220; i++) {
+      advanceClock();
       while (queue.length) {
         const next = queue.shift();
         if (next) deliver(next.from, next.msg);
@@ -134,9 +139,11 @@ async function match(allow: Filter = () => true, size = 3, { span = 60, replayed
     s.frame = span - 60;
   });
   assert.equal(peers[0]?.request(1, 7), true);
-  state.forEach((s) => {
-    s.frame = span;
-  });
+  if (freezeImmediately) {
+    state.forEach((s) => {
+      s.frame = span;
+    });
+  }
   return { peers, state, traffic, advance, deliver };
 }
 
@@ -148,6 +155,60 @@ test('three and four cores replay authored inputs and release once, with duplica
     for (const s of m.state) s.wake?.();
     assert.ok(m.state.every((s) => s.resumed === 1 && s.restores === 1 && s.steps === 60));
   }
+});
+
+test('four players can share the relay limit during a long protected reconnect', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const sent: number[] = [];
+  let dropped = 0;
+  const span = 2000;
+  const m = await match(
+    (_, message) => {
+      if (message.op === 'vote') return true;
+      while (sent[0] !== undefined && sent[0] < now - 1000) sent.shift();
+      if (sent.length === 60) {
+        dropped++;
+        return false;
+      }
+      sent.push(now);
+      return true;
+    },
+    4,
+    { span },
+  );
+  await m.advance(
+    () => dropped > 0 || m.state.every((s) => s.resumed === 1),
+    () => (now += 100),
+  );
+  assert.equal(dropped, 0);
+  assert.ok(m.state.every((s) => s.resumed === 1 && s.restores === 1 && s.steps === span));
+});
+
+test('an installed owner repairs a dropped final journal batch before the freeze deadline', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const span = 2000;
+  let attempts = 0;
+  const m = await match(
+    (from, msg) => {
+      if (from === 1 && msg.op === 'journal' && msg.targetSid === 'player-0' && msg.start === 1920)
+        return ++attempts > 1;
+      return true;
+    },
+    4,
+    { span, freezeImmediately: false },
+  );
+  await m.advance(
+    () => m.state.every((s) => s.resumed === 1) || m.peers[0]?.phase === 'unresolved',
+    () => {
+      now += 100;
+      if (now === 5000) for (const s of m.state) s.frame = span;
+    },
+  );
+  assert.equal(attempts, 2);
+  assert.ok(now < 20000);
+  assert.ok(m.state.every((s) => s.resumed === 1 && s.restores === 1 && s.steps === span));
 });
 test('returning owner records need the stamped sender, same epoch and exact bystander value', async () => {
   for (const attempt of ['wrong-owner', 'stale', 'conflict']) {
@@ -179,7 +240,9 @@ test('a missing install receipt holds all players after replay and a replaced ch
   await m.advance(() => m.peers.every((p) => p.phase === 'unresolved'));
   assert.ok(!m.traffic.some((p) => p.msg.op === 'release'));
 });
-test('an installed peer recovers a lost release and first input from the recorded decision', async () => {
+test('an installed peer recovers a lost release and first input from the recorded decision', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
   let held = true;
   const m = await match(
     (_from, msg) => !(held && msg.targetSid === 'player-2' && ['ready', 'release'].includes(msg.op)),
@@ -188,8 +251,11 @@ test('an installed peer recovers a lost release and first input from the recorde
   held = false;
   const frozen = m.traffic.find((p) => p.msg.op === 'freeze');
   assert.ok(frozen && frozen.msg.op === 'freeze');
-  for (const sid of ['player-0', 'player-1']) m.deliver(2, { ...frozen.msg, op: 'decision', targetSid: sid });
-  await m.advance(() => m.state.every((s) => s.resumed === 1));
+  assert.ok(!m.traffic.some((p) => p.msg.op === 'decision'));
+  await m.advance(
+    () => m.state.every((s) => s.resumed === 1),
+    () => (now += 100),
+  );
   const count = m.traffic.length;
   m.deliver(2, { ...frozen.msg, op: 'decision', targetSid: 'player-0' });
   assert.deepEqual(
@@ -276,6 +342,7 @@ test('an admitted long replay can finish after the original deadline on a slower
     () =>
       m.peers[2]?.phase === 'replaying' &&
       m.state.slice(0, 2).every((s) => s.logged.some((line) => line.startsWith('CHECKPOINT-INSTALLED'))),
+    () => (elapsed += 100),
   );
   assert.ok(m.state.every((s) => s.resumed === 0));
   elapsed = 20000;
@@ -290,7 +357,10 @@ test('the coordinator expires a missing install receipt at the fixed outer bound
   t.mock.method(performance, 'now', () => elapsed);
   const span = 2032;
   const m = await match((from, msg) => from !== 2 || msg.op !== 'installed', 3, { span });
-  await m.advance(() => m.state.every((s) => s.logged.some((line) => line.startsWith('CHECKPOINT-INSTALLED'))));
+  await m.advance(
+    () => m.state.every((s) => s.logged.some((line) => line.startsWith('CHECKPOINT-INSTALLED'))),
+    () => (elapsed += 100),
+  );
   elapsed = 60639;
   m.state[0]?.wake?.();
   assert.equal(m.peers[0]?.phase, 'installed');

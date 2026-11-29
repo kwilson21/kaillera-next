@@ -170,3 +170,34 @@ module checkpoint_clock_before {
 module checkpoint_clock_fixed {
   import checkpoint_clock(OWN_CLOCK = true).*
 }
+
+// Two batches represent an owner journal. The second pass can run after
+// the sender installs, while its peer is still missing an earlier batch.
+module checkpoint_journal_retry {
+  var sent: int
+  var received: Set[int]
+  var installed: bool
+  var committed: bool
+
+  action init = all { sent' = 0, received' = Set(), installed' = false, committed' = false }
+  action send(delivered: bool): bool = all {
+    sent < 4, not(committed), sent' = sent + 1,
+    received' = if (delivered) received.union(Set(sent % 2)) else received,
+    installed' = installed, committed' = committed,
+  }
+  action install = all {
+    sent >= 2, sent' = sent, received' = received, installed' = true, committed' = committed,
+  }
+  action commit = all {
+    installed, received == Set(0, 1),
+    sent' = sent, received' = received, installed' = installed, committed' = true,
+  }
+  action step = any { send(true), send(false), install, commit }
+  val safe = sent <= 4 and (not(committed) or (installed and received == Set(0, 1)))
+
+  run firstPassTest = init.then(send(true)).then(send(true)).then(install).then(commit).expect(safe and sent == 2)
+  run installedOwnerCanRepairLostBatchTest = init.then(send(true)).then(send(false)).then(install)
+    .then(send(true)).then(send(true)).then(commit).expect(safe and sent == 4)
+  run repeatedLossKeepsReceiptOutstandingTest = init.then(send(true)).then(send(false)).then(install)
+    .then(send(true)).then(send(false)).expect(safe and not(committed) and received == Set(0))
+}

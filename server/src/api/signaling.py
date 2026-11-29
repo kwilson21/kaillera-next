@@ -2404,9 +2404,34 @@ def _relay_sender(sid: str, room: Room) -> dict:
     return RelaySender(sid=sid, slot=slot, owner=room.owner == sid).model_dump()
 
 
+def _checkpoint_journal_target(sid: str, target_sid: object, session_id: str, room: Room) -> bool:
+    if not isinstance(target_sid, str) or target_sid == sid:
+        return False
+    for member_sid in (sid, target_sid):
+        entry = _sid_to_room.get(member_sid)
+        if not entry or entry[0] != session_id or entry[2] or entry[1] not in room.slots.values():
+            return False
+        if room.players.get(entry[1], {}).get("socketId") != member_sid:
+            return False
+    return True
+
+
 async def _relay(sid: str, data: dict, event: str, rate_key: str, max_bytes: int = _RELAY_MAX_BYTES) -> None:
     """Validate, rate-check, and relay *data* to a room or targetSid."""
     if not isinstance(data, dict):
+        return
+    result = _get_room(sid)
+    if result is None:
+        return
+    session_id, room = result
+    target_sid = data.get("targetSid")
+    if rate_key == "checkpoint-journal" and (
+        room.status != "playing"
+        or room.mode not in ("rollback", "lockstep")
+        or not room.match_id
+        or data.get("match") != room.match_id
+        or not _checkpoint_journal_target(sid, target_sid, session_id, room)
+    ):
         return
     if not check(sid, rate_key):
         return
@@ -2417,14 +2442,9 @@ async def _relay(sid: str, data: dict, event: str, rate_key: str, max_bytes: int
     if payload_size > max_bytes:
         log.warning("Relay %s dropped: %d bytes exceeds %d limit (sid=%s)", event, payload_size, max_bytes, sid)
         return
-    if not _check_byte_budget(sid, rate_key, payload_size):
+    if not _check_byte_budget(sid, event, payload_size):
         log.warning("Relay %s throttled: byte budget exhausted (sid=%s, %d bytes)", event, sid, payload_size)
         return
-    result = _get_room(sid)
-    if result is None:
-        return
-    session_id, room = result
-
     # Everything else in the message is whatever the sender wrote, and any
     # member of the room, spectators included, can send one. The stamp is the
     # one part a receiver can believe: it replaces whatever the sender put
@@ -2432,7 +2452,6 @@ async def _relay(sid: str, data: dict, event: str, rate_key: str, max_bytes: int
     # not count against the sender.
     data = {**data, RELAY_SENDER_KEY: _relay_sender(sid, room)}
 
-    target_sid = data.get("targetSid")
     if isinstance(target_sid, str) and target_sid:
         target_entry = _sid_to_room.get(target_sid)
         if target_entry and target_entry[0] == session_id:
@@ -2454,6 +2473,8 @@ async def _relay(sid: str, data: dict, event: str, rate_key: str, max_bytes: int
 
 # Save states are ~1.5MB gzipped; data-message needs a higher cap than input/snapshot.
 _DATA_MSG_MAX_BYTES = 4 * 1024 * 1024  # 4MB (matches Socket.IO max_http_buffer_size)
+# 128 rows with a 32-bit button mask and four signed byte axes, plus metadata.
+_CHECKPOINT_JOURNAL_MAX_BYTES = 6 * 1024
 
 # Per-sender outbound byte budgets — sit on top of the per-event count limits.
 # A legitimate save-state sync is ~1.5MB and happens at match boundaries; any
@@ -2500,7 +2521,10 @@ def _drop_byte_history(sid: str) -> None:
 
 @sio.on("data-message")
 async def data_message(sid: str, data: dict) -> None:
-    await _relay(sid, data, "data-message", "data-message", max_bytes=_DATA_MSG_MAX_BYTES)
+    if isinstance(data, dict) and data.get("type") == "checkpoint-recovery" and data.get("op") == "journal":
+        await _relay(sid, data, "data-message", "checkpoint-journal", max_bytes=_CHECKPOINT_JOURNAL_MAX_BYTES)
+    else:
+        await _relay(sid, data, "data-message", "data-message", max_bytes=_DATA_MSG_MAX_BYTES)
 
 
 @sio.on("snapshot")

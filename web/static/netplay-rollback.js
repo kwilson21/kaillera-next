@@ -8144,7 +8144,11 @@
     for (const [slot, tuple] of values) {
       const value = _inputFromTuple(tuple);
       if (slot === _playerSlot) _localInputs[r] = value;
-      else (_remoteInputs[slot] ??= {})[r] = value;
+      else {
+        // The verified replay already applied inputs before r - DELAY_FRAMES.
+        _settleInputsBefore(slot, r);
+        (_remoteInputs[slot] ??= {})[r] = value;
+      }
       _feedCInput(m, slot, r, value);
     }
     _unsafeCheckpointRoutes.clear();

@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
+from src import ratelimit
 from src.api import signaling
 from src.api.payloads import RELAY_SENDER_KEY, RelaySender
 from src.api.signaling import Room, _sid_to_room, rooms
@@ -121,3 +121,60 @@ def test_a_player_holding_no_slot_has_none(room):
 
 def test_a_sender_outside_any_room_is_not_relayed(room):
     assert _relayed(signaling.data_message, "sid-stranger", {"type": "save-state"}) == []
+
+
+def _checkpoint_journal(match="match", target="sid-guest"):
+    return {
+        "type": "checkpoint-recovery",
+        "op": "journal",
+        "match": match,
+        "targetSid": target,
+        "values": [[0, 0, 0, 0, 0]],
+    }
+
+
+@pytest.mark.parametrize("mode", ["rollback", "lockstep"])
+def test_a_checkpoint_journal_must_target_a_slotted_player_in_the_current_match(room, mode):
+    room.match_id = "match"
+    room.mode = mode
+    assert not _relayed(signaling.data_message, "sid-host", _checkpoint_journal())
+    room.status = "playing"
+    assert not _relayed(signaling.data_message, "sid-host", _checkpoint_journal(match="previous"))
+    assert not _relayed(signaling.data_message, "sid-host", _checkpoint_journal(target="sid-spec"))
+    assert not _relayed(signaling.data_message, "sid-spec", _checkpoint_journal())
+    assert not _relayed(signaling.data_message, "sid-host", _checkpoint_journal(target=None))
+    assert not _relayed(signaling.data_message, "sid-host", {**_checkpoint_journal(), "extra": "x" * 6144})
+    [(payload, target)] = _relayed(signaling.data_message, "sid-host", _checkpoint_journal())
+    assert _stamp(payload) == {"sid": "sid-host", "slot": 0, "owner": True}
+    assert target == {"to": "sid-guest"}
+
+
+def test_checkpoint_journals_and_control_fit_their_separate_shared_ip_budgets(room, monkeypatch):
+    room.status, room.mode, room.match_id = "playing", "rollback", "match"
+    for slot in (2, 3):
+        pid, sid = f"pid-{slot}", f"sid-{slot}"
+        room.players[pid] = {"socketId": sid}
+        room.slots[slot] = pid
+        _sid_to_room[sid] = ("ROOM1", pid, False)
+    sids = [p["socketId"] for p in room.players.values()]
+    monkeypatch.setattr(ratelimit, "_sid_ip", dict.fromkeys(sids, "shared-ip"))
+    monkeypatch.setattr(ratelimit, "_counters", ratelimit._counters.copy())
+    monkeypatch.setattr(ratelimit, "_warned", {})
+    monkeypatch.setattr(ratelimit, "_disabled", False)
+    monkeypatch.setattr(ratelimit.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(signaling, "_byte_history", {})
+
+    async def send():
+        for _ in range(60):
+            await signaling.data_message("sid-host", {"type": "checkpoint-recovery", "op": "frozen"})
+        for sid in sids:
+            for target in sids:
+                if target != sid:
+                    for _ in range(16):
+                        await signaling.data_message(sid, _checkpoint_journal(target=target))
+        await signaling.data_message("sid-host", _checkpoint_journal())
+        await signaling.data_message("sid-host", {"type": "save-state"})
+
+    with patch.object(signaling.sio, "emit", new_callable=AsyncMock) as emit:
+        _run(send())
+    assert emit.await_count == 60 + 192

@@ -852,9 +852,12 @@ $QUINT test "$PROOF" --main=reconnect_proof --backend="$BACKEND"
 
 CHECKPOINT=specs/checkpoint_recovery.qnt
 $QUINT typecheck "$CHECKPOINT"
-for variant in checkpoint_recovery checkpoint_replay_budget_before checkpoint_clock_before checkpoint_clock_fixed; do
+for variant in checkpoint_recovery checkpoint_replay_budget_before checkpoint_clock_before checkpoint_clock_fixed \
+  checkpoint_journal_retry; do
   $QUINT test "$CHECKPOINT" --main="$variant" --backend="$BACKEND"
 done
+$QUINT run "$CHECKPOINT" --main=checkpoint_journal_retry --invariant=safe \
+  --max-samples=2000 --max-steps=12 --backend="$BACKEND"
 
 # ── A player dropped in a running match comes back only late ──────────────
 INTEGRITY=specs/reconnect_integrity.qnt

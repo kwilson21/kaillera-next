@@ -2301,8 +2301,18 @@ if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect') {
     if (Object.values(compared).some((count) => count < MIN_BATTLE_FRAMES) || differingCount || supersededCount)
       checkpointProblems.push('peers lacked matching finalized input coverage after checkpoint release');
     P.forEach((p, slot) => {
-      if (!linesSince(p, slot).some((line) => line.includes(`\tCHECKPOINT-RELEASE r=${request.r} epoch=`)))
+      const lines = linesSince(p, slot);
+      const releasedAt = lines.findIndex((line) => line.includes(`\tCHECKPOINT-RELEASE r=${request.r} epoch=`));
+      if (releasedAt < 0) {
         checkpointProblems.push(`P${slot + 1} did not resume the verified checkpoint`);
+      } else {
+        const settledBefore = request.r - appliedForTag(p.sync, slot).delay;
+        const askedForSettled = lines.slice(releasedAt + 1).some((line) => {
+          const ask = line.match(/\tRB-INPUT-ASK f=\d+ slot=\d+ frames=(\d+)\.\./);
+          return ask && Number(ask[1]) < settledBefore;
+        });
+        if (askedForSettled) checkpointProblems.push(`P${slot + 1} asked for inputs settled by the checkpoint`);
+      }
       if (!recovery.waitNotices[slot]) checkpointProblems.push(`P${slot + 1} did not show the recovery wait notice`);
       if (!p.recoveryNoticeHidden) checkpointProblems.push(`P${slot + 1} still showed the recovery notice`);
     });

@@ -18,6 +18,10 @@ const PERIOD = 128;
 const MAX_DELAY = 16;
 const RECOVERY_POLL_MS = 16;
 const RECOVERY_BASE_MS = 20000;
+// Keep the primary pass within the old shared relay budget, including control
+// traffic. Retries go only to peers that have yet to install.
+const JOURNAL_BATCH_INTERVAL_MS = 550;
+const JOURNAL_RETRY_INTERVAL_MS = 250;
 const REPLAY_BUDGET_MS_PER_FRAME = 20;
 type Member = Readonly<{ slot: number; sid: string }>;
 type Snapshot = {
@@ -95,6 +99,8 @@ export class CheckpointRecovery {
   private firstInputs = new Map<number, Input>();
   private cursor = 0;
   private minTag = 0;
+  private journalSent = 0;
+  private nextJournalAt = 0;
   private freezeExpires = 0;
   private expires = 0;
   private lastDecisionAsk = 0;
@@ -287,6 +293,8 @@ export class CheckpointRecovery {
     this.firstInputs.clear();
     this.waitingForDecision = false;
     this.minTag = Math.max(0, run.c - MAX_DELAY);
+    this.journalSent = 0;
+    this.nextJournalAt = 0;
     this.cursor = run.c;
     this.actor.send({ type: 'FREEZE' });
     this.armClock();
@@ -434,16 +442,28 @@ export class CheckpointRecovery {
     this.actor.send({ type: 'STOP' });
     this.stopped.add(this.self);
     this.send('frozen', {}, run);
-    for (let start = this.minTag; start < run.r; start += BATCH_SIZE) {
-      const values: Input[] = [];
-      for (let t = start; t < Math.min(start + BATCH_SIZE, run.r); t++) {
-        const v = this.journal.owner(t);
-        if (!v) return this.fail('missing authored tag ' + t);
-        this.add(this.self, t, v);
-        values.push(v);
-      }
-      this.send('journal', { owner: this.self, start, values }, run);
+  }
+  private sendJournalBatch(run: Run, now: number) {
+    const span = run.r - this.minTag;
+    if (this.journalSent >= 2 * span || now < this.nextJournalAt) return;
+    const retry = this.journalSent >= span;
+    // An install receipt implies the recipient already holds the full journal.
+    const to = retry
+      ? this.scope.members.filter((member) => member.slot !== this.self && !this.receipts.has(member.slot))
+      : this.scope.members;
+    if (!to.length) return;
+    const start = this.minTag + (this.journalSent % span);
+    const end = Math.min(start + BATCH_SIZE, run.r);
+    const values: Input[] = [];
+    for (let t = start; t < end; t++) {
+      const v = this.journal.owner(t);
+      if (!v) return this.fail('missing authored tag ' + t);
+      if (!retry) this.add(this.self, t, v);
+      values.push(v);
     }
+    this.send('journal', { owner: this.self, start, values }, run, to);
+    this.journalSent += end - start;
+    this.nextJournalAt = performance.now() + (retry ? JOURNAL_RETRY_INTERVAL_MS : JOURNAL_BATCH_INTERVAL_MS);
   }
   private replayFrame(f: number): ReplayFrame | null {
     const step = this.journal.step(f);
@@ -462,11 +482,8 @@ export class CheckpointRecovery {
       return;
     }
     const deadline = this.phase === 'approaching' || this.phase === 'frozen' ? this.freezeExpires : this.expires;
-    if (
-      this.phase !== 'committed' &&
-      (this.self === 0 || this.phase !== 'installed') &&
-      performance.now() >= deadline
-    ) {
+    const now = performance.now();
+    if (this.phase !== 'committed' && (this.self === 0 || this.phase !== 'installed') && now >= deadline) {
       this.fail('deadline');
       return;
     }
@@ -479,6 +496,8 @@ export class CheckpointRecovery {
       }
       this.freeze(run);
     }
+    // A peer may still need the journal after this page has installed its state.
+    if (this.phase !== 'committed') this.sendJournalBatch(run, now);
     if (
       this.phase === 'frozen' &&
       this.stopped.size === this.slots.length &&
@@ -509,6 +528,7 @@ export class CheckpointRecovery {
         }
         this.installedState = state;
         this.actor.send({ type: 'VERIFY' });
+        this.lastDecisionAsk = performance.now();
         const history = Array.from({ length: run.r - run.c }, (_, i) => this.replayFrame(run.c + i));
         void Promise.all([stateDigest(state), digestRecord([this.port.delay(), history])])
           .then(async ([digest, h]) => {
