@@ -219,6 +219,8 @@ The receiver-only probe counts gaps between distinct newest frame tags on the fa
 
 Seeds 6816 and 6817 matched all 8,225 finalized frames over ten trials. Neither steady nor CPU-throttled control had any frame-head gaps. Random and burst loss produced 5–18 gaps per receiver, while jitter alone produced 0–6. This overlap limits attribution to packet loss from one receiver. Timing also affects which messages straddle the sample boundary. Native and read-completion skew differed by 0.08 ms at the median and up to 3.98 ms on this host.
 
+`CHROMIUM_GPU=1` verifies native rendering for a loopback network baseline. The software and native steady controls at seed 6820 reached 53.4 / 53.8 fps and 60 / 60 fps, respectively. The higher peer's normal-step p95 dropped from 21.8 ms to 3.83 ms. With native rendering, the 4× guest CPU control ran at 44.3 / 44.1 fps with zero frame gaps. The 2% packet-loss control ran at 60 / 60 fps with 10 / 14 frame gaps and 366 observed relay egress drops. All four runs matched 4,356 finalized battle frames. Native rendering improves this lab's ability to separate transport effects from software-rendering pressure. The classifier still needs an independent device baseline.
+
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
 ## Milestones and acceptance

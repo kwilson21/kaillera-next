@@ -701,6 +701,7 @@
  * BENCH_ORDERED_HOLD_EVERY=N holds every Nth ordered input by BENCH_ORDERED_HOLD_MS.
  * Faults arm at the start of the measured battle window and affect both directions.
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
+ * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
 
  */
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
@@ -823,6 +824,9 @@ const FREEZE_MS = FREEZE_HOST_MS || FREEZE_GUEST_MS;
 const OUT = process.env.OUT || '/tmp/two-player';
 const HOST_BROWSER = process.env.HOST_BROWSER || 'chromium';
 const GUEST_BROWSER = process.env.GUEST_BROWSER || 'chromium';
+const CHROMIUM_GPU = process.env.CHROMIUM_GPU === '1';
+if (CHROMIUM_GPU && !(NETWORK_BASELINE && (HOST_BROWSER === 'chromium' || GUEST_BROWSER === 'chromium')))
+  throw new Error('CHROMIUM_GPU needs a Chromium network baseline');
 const BENCH_GUEST_CPU_RATE = Number(process.env.BENCH_GUEST_CPU_RATE || 1);
 if (
   !(Number.isFinite(BENCH_GUEST_CPU_RATE) && BENCH_GUEST_CPU_RATE >= 1) ||
@@ -1478,7 +1482,7 @@ fs.mkdirSync(OUT, { recursive: true });
 const room = 'TP' + Math.random().toString(36).slice(2, 8).toUpperCase();
 
 const HEADLESS = process.env.HEADED !== '1';
-// Chromium is forced onto swiftshader software GL (see the
+// Chromium defaults to swiftshader software GL (see the
 // HOST_BROWSER/GUEST_BROWSER doc above). Both launchers are lazy and
 // memoized to at most one instance each, so the default (both sides
 // unset) shares a single Chromium instance and a WebKit/WebKit run never
@@ -1488,7 +1492,10 @@ const chromiumBrowser = async () =>
   (_chromiumBrowser ??= await chromium.launch({
     headless: HEADLESS,
     ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'],
+    args: [
+      ...(CHROMIUM_GPU ? ['--enable-gpu'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
+      '--autoplay-policy=no-user-gesture-required',
+    ],
   }));
 let _webkitBrowser = null;
 const webkitBrowser = async () => (_webkitBrowser ??= await webkit.launch({ headless: HEADLESS }));
@@ -5152,10 +5159,22 @@ const summary = {
   frozenRecovery: { recoveries, framesExcluded, mismatchesExcluded, ...recoveryIntegrity },
   ...(VISUAL_CHECK ? { visualCheck } : {}),
 };
+let chromiumRenderer;
+if (CHROMIUM_GPU) {
+  const session = await _chromiumBrowser.newBrowserCDPSession();
+  try {
+    const { gpu } = await session.send('SystemInfo.getInfo');
+    const renderer = gpu.auxAttributes?.glRenderer;
+    chromiumRenderer = !renderer ? 'unknown' : /swiftshader|software|llvmpipe/i.test(renderer) ? 'software' : 'native';
+  } finally {
+    await session.detach();
+  }
+}
 if (NETWORK_BASELINE) {
   summary.networkBaseline = {
     schemaVersion: QUALITY_WINDOWS ? 4 : 3,
     browserBuilds: { host: hostBrowser.version(), guest: guestBrowser.version() },
+    ...(CHROMIUM_GPU && { chromiumRenderer }),
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,
@@ -6051,6 +6070,7 @@ if (baselineFailed)
     'NETWORK_BASELINE: both peers must report the window, use the requested configuration and exercise the input fault',
   );
 const failed =
+  (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||
