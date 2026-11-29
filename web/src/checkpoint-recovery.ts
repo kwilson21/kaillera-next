@@ -18,10 +18,10 @@ const PERIOD = 128;
 const MAX_DELAY = 16;
 const RECOVERY_POLL_MS = 16;
 const RECOVERY_BASE_MS = 20000;
-// Four players can share the server's 60 data messages per second limit.
-// Each batch sends to at most three recipients. Two batches per sender
-// in a second leave room for the freeze, install, and release messages.
+// Keep the primary pass within the old shared relay budget, including control
+// traffic. Retries go only to peers that have yet to install.
 const JOURNAL_BATCH_INTERVAL_MS = 550;
+const JOURNAL_RETRY_INTERVAL_MS = 250;
 const REPLAY_BUDGET_MS_PER_FRAME = 20;
 type Member = Readonly<{ slot: number; sid: string }>;
 type Snapshot = {
@@ -99,7 +99,7 @@ export class CheckpointRecovery {
   private firstInputs = new Map<number, Input>();
   private cursor = 0;
   private minTag = 0;
-  private journalTag = 0;
+  private journalSent = 0;
   private nextJournalAt = 0;
   private freezeExpires = 0;
   private expires = 0;
@@ -293,7 +293,7 @@ export class CheckpointRecovery {
     this.firstInputs.clear();
     this.waitingForDecision = false;
     this.minTag = Math.max(0, run.c - MAX_DELAY);
-    this.journalTag = this.minTag;
+    this.journalSent = 0;
     this.nextJournalAt = 0;
     this.cursor = run.c;
     this.actor.send({ type: 'FREEZE' });
@@ -444,19 +444,26 @@ export class CheckpointRecovery {
     this.send('frozen', {}, run);
   }
   private sendJournalBatch(run: Run, now: number) {
-    const start = this.journalTag;
-    if (start >= run.r || now < this.nextJournalAt) return;
+    const span = run.r - this.minTag;
+    if (this.journalSent >= 2 * span || now < this.nextJournalAt) return;
+    const retry = this.journalSent >= span;
+    // An install receipt implies the recipient already holds the full journal.
+    const to = retry
+      ? this.scope.members.filter((member) => member.slot !== this.self && !this.receipts.has(member.slot))
+      : this.scope.members;
+    if (!to.length) return;
+    const start = this.minTag + (this.journalSent % span);
     const end = Math.min(start + BATCH_SIZE, run.r);
     const values: Input[] = [];
     for (let t = start; t < end; t++) {
       const v = this.journal.owner(t);
       if (!v) return this.fail('missing authored tag ' + t);
-      this.add(this.self, t, v);
+      if (!retry) this.add(this.self, t, v);
       values.push(v);
     }
-    this.send('journal', { owner: this.self, start, values }, run);
-    this.journalTag = end;
-    this.nextJournalAt = performance.now() + JOURNAL_BATCH_INTERVAL_MS;
+    this.send('journal', { owner: this.self, start, values }, run, to);
+    this.journalSent += end - start;
+    this.nextJournalAt = performance.now() + (retry ? JOURNAL_RETRY_INTERVAL_MS : JOURNAL_BATCH_INTERVAL_MS);
   }
   private replayFrame(f: number): ReplayFrame | null {
     const step = this.journal.step(f);
@@ -489,7 +496,8 @@ export class CheckpointRecovery {
       }
       this.freeze(run);
     }
-    if (this.phase === 'frozen') this.sendJournalBatch(run, now);
+    // A peer may still need the journal after this page has installed its state.
+    if (this.phase !== 'committed') this.sendJournalBatch(run, now);
     if (
       this.phase === 'frozen' &&
       this.stopped.size === this.slots.length &&

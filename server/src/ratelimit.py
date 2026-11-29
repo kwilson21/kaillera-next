@@ -40,6 +40,9 @@ _LIMITS: dict[str, tuple[int, float]] = {
     "device-type": (5, 10),
     "snapshot": (2, 1),
     "data-message": (60, 1),
+    # Legacy checkpoint recovery can send 16 batches to each of three peers
+    # at once. Four players may share this IP.
+    "checkpoint-journal": (192, 1),
     "room-lookup": (30, 60),
     # 404s on /room/{id} are tracked separately so an enumerator hitting
     # unknown room codes burns through the miss budget fast, while

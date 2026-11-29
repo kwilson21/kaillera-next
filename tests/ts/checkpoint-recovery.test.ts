@@ -17,7 +17,11 @@ type TestPeer = {
   logged: string[];
   wake: (() => void) | null;
 };
-async function match(allow: Filter = () => true, size = 3, { span = 60, replayed = (_slot: number) => {} } = {}) {
+async function match(
+  allow: Filter = () => true,
+  size = 3,
+  { span = 60, freezeImmediately = true, replayed = (_slot: number) => {} } = {},
+) {
   const members = Array.from({ length: size }, (_, slot) => ({ slot, sid: 'player-' + slot }));
   const scope = { match: 'session', mask: (1 << size) - 1, fingerprint: 'core-rom', members };
   const state = members.map((): TestPeer => ({
@@ -107,7 +111,7 @@ async function match(allow: Filter = () => true, size = 3, { span = 60, replayed
     peers[target.slot]?.receive({ ...msg, knFrom: { ...sender, owner: from === 0 } });
   }
   async function advance(until: () => boolean, advanceClock = () => {}) {
-    for (let i = 0; i < 150; i++) {
+    for (let i = 0; i < 220; i++) {
       advanceClock();
       while (queue.length) {
         const next = queue.shift();
@@ -135,9 +139,11 @@ async function match(allow: Filter = () => true, size = 3, { span = 60, replayed
     s.frame = span - 60;
   });
   assert.equal(peers[0]?.request(1, 7), true);
-  state.forEach((s) => {
-    s.frame = span;
-  });
+  if (freezeImmediately) {
+    state.forEach((s) => {
+      s.frame = span;
+    });
+  }
   return { peers, state, traffic, advance, deliver };
 }
 
@@ -176,6 +182,32 @@ test('four players can share the relay limit during a long protected reconnect',
     () => (now += 100),
   );
   assert.equal(dropped, 0);
+  assert.ok(m.state.every((s) => s.resumed === 1 && s.restores === 1 && s.steps === span));
+});
+
+test('an installed owner repairs a dropped final journal batch before the freeze deadline', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const span = 2000;
+  let attempts = 0;
+  const m = await match(
+    (from, msg) => {
+      if (from === 1 && msg.op === 'journal' && msg.targetSid === 'player-0' && msg.start === 1920)
+        return ++attempts > 1;
+      return true;
+    },
+    4,
+    { span, freezeImmediately: false },
+  );
+  await m.advance(
+    () => m.state.every((s) => s.resumed === 1) || m.peers[0]?.phase === 'unresolved',
+    () => {
+      now += 100;
+      if (now === 5000) for (const s of m.state) s.frame = span;
+    },
+  );
+  assert.equal(attempts, 2);
+  assert.ok(now < 20000);
   assert.ok(m.state.every((s) => s.resumed === 1 && s.restores === 1 && s.steps === span));
 });
 test('returning owner records need the stamped sender, same epoch and exact bystander value', async () => {
