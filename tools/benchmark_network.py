@@ -130,7 +130,7 @@ def fixture_identity() -> dict:
         paths["chromium_sha256"] = browser
     result = {}
     for key, path in paths.items():
-        with Path(path).open("rb") as handle:
+        with (ROOT / path).open("rb") as handle:
             result[key] = file_digest(handle, "sha256").hexdigest()
     return result
 
