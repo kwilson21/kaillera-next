@@ -420,7 +420,8 @@ module input_transport_fixed {
 }
 
 // One connected peer in dual mode. A successful send queues the current
-// input on the reliable channel. On the fast channel, the history is
+// input on the reliable channel, with redundant history while a recent fast
+// copy does not cover what the peer still needs. On the fast channel, the history is
 // represented by the previous frame and ignores the highest-frame ack,
 // which can advance past a hole.
 module input_transport_dual_model {
@@ -435,7 +436,7 @@ module input_transport_dual_model {
   action init = all { made' = 0, ordered' = List(), fast' = Set(), got' = Set(), feeds' = 0 }
   action send(copy: bool): bool = all {
     made < 3, made' = made + 1,
-    ordered' = ordered.append(if (made == 0) Set(made) else Set(made - 1, made)),
+    ordered' = ordered.append(if (made == 0 or copy) Set(made) else Set(made - 1, made)),
     fast' = if (copy) fast.union(Set(made)) else fast,
     got' = got, feeds' = feeds,
   }
@@ -476,6 +477,15 @@ module input_transport_dual_model {
   run lostFastPacketWhileOrderedWaitsTest = init.then(send(true)).then(loseFast(0))
     .then(send(true)).then(deliverFast(1))
     .expect(got.contains(0) == REPEAT_FAST_HISTORY and got.contains(1) and feeds == got.size())
+
+  pure def needsOrderedHistory(frame: int, ack: int, depth: int, recentFast: bool): bool =
+    ack < frame - 1 and (not(recentFast) or ack < frame - depth - 1)
+
+  run lagOrStaleFastAttemptKeepsOrderedHistoryTest = {
+    assert(needsOrderedHistory(140, 131, 7, true) and
+      needsOrderedHistory(140, 132, 7, false) and
+      not(needsOrderedHistory(140, 132, 7, true)))
+  }
 
   // This is the order of send() calls within a tick. Delivery can still
   // race across channels. The ordered channel keeps its retries first.

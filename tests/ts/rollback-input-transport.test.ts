@@ -165,20 +165,18 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     suppress: (active: boolean) => vm.runInContext(`menuStartBarrier.suppressInput = ${active}`, context),
     replaceEpoch: () => vm.runInContext('_syncQueueEpoch++', context),
     replaceInput: () => vm.runInContext('_localInputs[_frameNum] = { ...localInput }', context),
+    forgetInput: (tag: number) => vm.runInContext(`delete _localInputs[${tag}]`, context),
   };
 }
 
-test('dual compacts both histories and keeps the current frame readable by legacy peers', () => {
+test('dual sends history on the fast channel and the current frame on both channels', () => {
   const f = sender();
+  f.peer.lastAckFromPeer = frame - 8;
   f.tick();
   assert.deepEqual(f.channels(), ['rollback-input', 'lockstep']);
   const [fast, reliable] = f.decoded();
-  assert.ok(reliable!.history.length > 0);
-  assert.equal(f.writes[1]!.data.byteLength, 136);
-  assert.deepEqual(
-    reliable!.history,
-    Array.from({ length: 14 }, (_, i) => frame - 14 + i),
-  );
+  assert.equal(f.writes[1]!.data.byteLength, 24);
+  assert.deepEqual(reliable!.history, []);
   assert.equal(f.writes[0]!.data.byteLength, 80);
   assert.deepEqual(
     fast!.history,
@@ -195,6 +193,31 @@ test('dual compacts both histories and keeps the current frame readable by legac
   assert.equal(f.authored(), 1);
 });
 
+test('ordered history alone repairs a lagging peer if its first admissible fast packet is lost', () => {
+  const f = sender();
+  f.peer.lastAckFromPeer = frame - 9;
+  f.tick();
+  const [fast, ordered] = f.decoded();
+  assert.ok(!fast!.history.includes(frame - 8));
+  assert.deepEqual(
+    ordered!.history,
+    Array.from({ length: 8 }, (_, i) => frame - 8 + i),
+  );
+});
+
+test('a failed fast retry cannot reuse an old send to omit ordered history', () => {
+  const f = sender();
+  f.peer.lastAckFromPeer = frame - 8;
+  f.tick();
+  assert.deepEqual(f.decoded()[1]!.history, []);
+
+  f.peer.rbDc.fail = true;
+  f.advance(100);
+  f.tick();
+  assert.deepEqual(f.channels(), ['rollback-input', 'lockstep', 'lockstep']);
+  assert.ok(f.decoded()[2]!.history.includes(frame - 7));
+});
+
 test('a fast packet repairs a recent hole below the highest ack while ordered delivery is blocked', () => {
   const f = sender();
   f.peer.lastAckFromPeer = frame - 1;
@@ -204,6 +227,16 @@ test('a fast packet repairs a recent hole below the highest ack while ordered de
   const [fast, reliable] = f.decoded();
   assert.deepEqual(reliable!.history, []);
   assert.ok(fast!.history.includes(frame - 7));
+});
+
+test('an incomplete fast history keeps the ordered fallback history', () => {
+  const f = sender();
+  f.forgetInput(frame - 5);
+  f.tick();
+  const [fast, ordered] = f.decoded();
+  assert.equal(fast!.history.length, 6);
+  assert.equal(ordered!.history.length, 13);
+  assert.ok(ordered!.history.includes(frame - 8));
 });
 
 test('dual queues fast packets for every peer before an ordered retry backlog', () => {
@@ -233,7 +266,11 @@ for (const problem of ['closed', 'reliable-instead', 'backpressured', 'throwing'
     if (problem === 'throwing') f.peer.rbDc.fail = true;
     f.tick();
     assert.deepEqual(f.channels(), ['lockstep']);
-    assert.ok(f.decoded()[0]!.history.length > 0);
+    assert.deepEqual(
+      f.decoded()[0]!.history,
+      Array.from({ length: 14 }, (_, i) => frame - 14 + i),
+    );
+    assert.equal(f.writes[0]!.data.byteLength, 136);
     assert.equal(f.authored(), 1);
   });
 }
