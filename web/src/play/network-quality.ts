@@ -3,7 +3,6 @@ export type NetworkQualityGrade = 'Excellent' | 'Good' | 'Fair' | 'Poor' | 'Unst
 type ArrivalGaps = {
   readonly samples: number;
   readonly p95Ms: number;
-  readonly maxMs: number;
 };
 
 export type NetworkQualityObservation = {
@@ -13,7 +12,7 @@ export type NetworkQualityObservation = {
   readonly forwardFps?: number | null;
   readonly rtt?: { readonly samples: number; readonly p50Ms: number; readonly p95Ms: number } | null;
   readonly arrivalGaps: {
-    readonly lockstep?: ArrivalGaps | null;
+    readonly lockstep?: (ArrivalGaps & { readonly maxMs: number }) | null;
     readonly 'rollback-input'?: ArrivalGaps | null;
   };
   readonly fastFrameGaps?: {

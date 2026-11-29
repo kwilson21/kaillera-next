@@ -454,6 +454,39 @@ def native_matrix_group(paths):
     return identity, seeds
 
 
+def browser_observation(observation):
+    if not observation:
+        return None
+
+    def numbers(record, fields):
+        if not isinstance(record, dict):
+            return None
+        return {
+            key: value
+            for key in fields
+            if type(value := record.get(key)) in (int, float) and math.isfinite(value)
+        }
+
+    arrivals = observation.get("arrivalGaps", {})
+    return {
+        "timingCoverage": observation.get("timingCoverage") is True,
+        **numbers(observation, ("normalStepP95Ms", "durationMs", "forwardFps")),
+        "rtt": numbers(observation.get("rtt"), ("samples", "p50Ms", "p95Ms")),
+        "arrivalGaps": {
+            "lockstep": numbers(
+                arrivals.get("lockstep"), ("samples", "p95Ms", "maxMs")
+            ),
+            "rollback-input": numbers(
+                arrivals.get("rollback-input"), ("samples", "p95Ms")
+            ),
+        },
+        "fastFrameGaps": numbers(
+            observation.get("fastFrameGaps"),
+            ("observedFrames", "missingFrames", "longestGapFrames"),
+        ),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
@@ -646,7 +679,10 @@ def main():
                             CLASSES[scores.index(max(scores))] if scores else None
                         )
                     statistical_cases.append(
-                        {"observation": observation, "expected": expected}
+                        {
+                            "observation": browser_observation(observation),
+                            "expected": expected,
+                        }
                     )
             cases["statistical"] = {
                 "version": 1,
