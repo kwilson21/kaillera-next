@@ -231,6 +231,19 @@ The statistical control with cadence abstention returns unknown when fast-channe
 
 With native rendering, seed 6820 scored four network windows. The original delay label and most learned models got 3/4. The statistical rule got 2/4. Adding receiver features left those scores unchanged. The CPU control observed 45.5 / 46.0 distinct frame tags per second with zero gaps, exposing a miss for the 45-tag rule. A 48-tag development check abstained on both CPU-control windows and retained all four graded windows. The seeded native holdout tests this threshold independently.
 
+The native development and holdout panels used disjoint battle seeds 6823 and 6824 at four frames and dual input. All 12 matches passed with full battle-hash coverage and 12,555 matching finalized frames. Each panel had one guest CPU control. The holdout's ten graded peer windows included four Excellent, four Good and two Poor. Its longest recovery-free blackout was about 1.5 seconds, and the two peers progressed at 18.9 and 19.6 fps. Both had a Poor outcome and the statistical rule assigned Unstable from the earlier arrival gaps.
+
+| Holdout candidate | Synthetic fit, original features | Synthetic fit, receiver gaps | Native fit, receiver gaps |
+| --- | ---: | ---: | ---: |
+| Current delay label | 4/10 | 4/10 | 4/10 |
+| Statistical | 6/10 | 6/10 | 6/10 |
+| Learned lookup | 6/10 | 6/10 | 6/10 |
+| Small tree | 4/10 | 5/10 | 4/10 |
+| Integer linear | 5/10 | 4/10 | 6/10 |
+| Integer neural | 6/10 | 6/10 | 4/10 |
+
+Every candidate graded all ten network windows. The 48-tag statistical rule retained the same six correct grades and abstained on both CPU-control windows. The original statistical and learned candidates gave both CPU windows a network grade. Receiver gaps and native fitting did not beat the statistical score. The native fit saw four Excellent, four Good and two Fair windows. Neither panel tests Unstable, and the holdout tests no Fair window. The two peer outcomes within each match are related. Use independent repeats and verified recovery cases before qualifying a classifier.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
