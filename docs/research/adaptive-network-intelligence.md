@@ -112,6 +112,14 @@ Paired loopback trials compared the current Auto policy to a four-frame control 
 
 On the jitter profile, four frames removed 33–67 ms of configured delay at similar simulation rates and increased replay steps. On the higher-latency profile it removed 50 ms of configured delay while reducing frame progress and raising replay work. The comparison identifies a narrow opportunity to reduce Auto's delay on some paths. It measures configured delay, simulation rate and replay work on one machine. Controller-to-display delay and visible corrections still need separate-device checks before selecting a policy.
 
+## Start-only delay candidate
+
+The first selector hypothesis uses startup RTT already collected for Auto. Every player link must have at least 20 finite positive samples and an RTT median at or below 200 ms. At least one link must have an interquartile range of at least 32 ms. When current Auto resolves to six through eight frames, the candidate proposes two fewer. The thresholds cover the earlier jitter wins and exclude the earlier higher-latency loss. Fixed and saved delays are protected. Missing evidence retains the ordinary choice.
+
+The loopback harness first runs `selector-shadow`, which records the proposal and arms both peers at the current setting. The paired `selector-lab` configuration lets the test host use the proposal at the existing negotiation boundary. Both paths require the native engine on each peer to arm at the recorded delay. The classifier is independent of this policy.
+
+The trial compares resolved delay, worst-peer simulation rate, replay work and synchronization on fresh seeds. A candidate run with mismatches, failed rollbacks, recovery or a simulation rate more than 2 fps below its paired Auto control cannot support promotion. A pair where the rule retains Auto is a fallback control. Application RTT includes scheduling, and one-machine frame rates and replay counts cannot establish controller-to-display improvement or visible correction quality.
+
 ## Classifier qualification experiment
 
 The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
