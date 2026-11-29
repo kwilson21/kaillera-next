@@ -311,16 +311,26 @@ class TrainingOwnerChunkPayload(TrainingChunkBounds):
 class TrainingTimingEvent(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    kind: Literal["feed", "advance"]
+    kind: Literal["feed", "replay", "hold", "advance"]
     frame: int = Field(ge=0, le=0x7FFFFFFF)
     tag: int = Field(ge=-1, le=0x7FFFFFFF)
     slot: int | None = Field(ge=0, le=3)
+    frameAdv: int | None = Field(default=None, ge=-1, le=0x7FFFFFFF)
+    rollbacks: int | None = Field(default=None, ge=0, le=0x7FFFFFFF)
+
+
+class TrainingReplayEngine(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    maxFrames: int = Field(ge=1, le=128)
+    trueRollback: bool
 
 
 class TrainingTimingChunkPayload(TrainingChunkBounds):
-    """Ordered core-feed and forward-step events at the consenting receiver."""
+    """Ordered input feeds and native steps at the consenting receiver."""
 
     events: list[TrainingTimingEvent] = Field(min_length=1, max_length=2400)
+    engine: TrainingReplayEngine | None = None
 
 
 class TrainingCutPayload(BaseModel):

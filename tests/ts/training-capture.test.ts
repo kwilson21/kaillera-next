@@ -27,6 +27,7 @@ const fixture = (timingSlots = [1, 2]) => {
     },
     matchId: 'game1',
     build: () => 'core1',
+    engine: () => ({ maxFrames: 22, trueRollback: true }),
     epoch: () => 'a'.repeat(32),
     authorization: () => (authorized ? { receipt: '0'.repeat(64), revision: 1 } : undefined),
     now: () => now,
@@ -53,7 +54,7 @@ const fixture = (timingSlots = [1, 2]) => {
   const advance = (from: number, through: number) => {
     for (let f = from; f <= through; f++) {
       capture.feed(1, f - 3);
-      capture.advance(f, f - 3, capture.authored({ ...neutral(), buttons: f }));
+      capture.advance(f, f - 3, capture.authored({ ...neutral(), buttons: f }), -1, () => f);
     }
   };
   const chunks = (event: string) => sent.flatMap((entry) => (entry.event === event ? [entry.payload] : []));
@@ -76,6 +77,9 @@ test('every required peer confirms the same saved state before authored input an
   run.observe(10);
   run.verify(14, 30);
   await setImmediate();
+  run.capture.feed(2, 25);
+  run.capture.replay(28, 4);
+  run.capture.hold(15);
   run.advance(30, 55);
   run.capture.file(44);
   run.capture.file(50);
@@ -101,9 +105,13 @@ test('every required peer confirms the same saved state before authored input an
       [41, 46],
     ],
   );
-  assert.deepEqual(traces[0]?.events.slice(0, 2), [
+  assert.deepEqual(traces[0]?.engine, { maxFrames: 22, trueRollback: true });
+  assert.deepEqual(traces[0]?.events.slice(0, 5), [
+    { kind: 'feed', frame: 30, slot: 2, tag: 25 },
+    { kind: 'replay', frame: 30, slot: null, tag: 28, frameAdv: 4 },
+    { kind: 'hold', frame: 30, slot: null, tag: -1, frameAdv: 15 },
     { kind: 'feed', frame: 30, slot: 1, tag: 27 },
-    { kind: 'advance', frame: 30, slot: null, tag: 27 },
+    { kind: 'advance', frame: 30, slot: null, tag: 27, frameAdv: -1, rollbacks: 30 },
   ]);
 });
 
@@ -113,7 +121,7 @@ test('recovery, synthetic input and divergence split capture and prevent the unc
   run.verify(14, 30);
   await setImmediate();
   run.advance(30, 38);
-  run.capture.advance(39, 36, neutral());
+  run.capture.advance(39, 36, neutral(), -1, () => 39);
   run.verify(50, 51);
   await setImmediate();
   assert.equal(run.chunks('training-owner-chunk').length, 0);

@@ -196,20 +196,29 @@ export const TrainingOwnerChunkPayload = Schema.Struct({
 export type TrainingOwnerChunkPayload = typeof TrainingOwnerChunkPayload.Type;
 
 export const TrainingTimingEvent = Schema.Struct({
-  kind: Schema.Literals(['feed', 'advance']),
+  kind: Schema.Literals(['feed', 'replay', 'hold', 'advance']),
   frame: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
   tag: Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 2147483647 })),
   slot: Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))),
+  frameAdv: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 2147483647 })))),
+  rollbacks: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })))),
 });
 export type TrainingTimingEvent = typeof TrainingTimingEvent.Type;
 
-/** Ordered core-feed and forward-step events at the consenting receiver. */
+export const TrainingReplayEngine = Schema.Struct({
+  maxFrames: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 128 })),
+  trueRollback: Schema.Boolean,
+});
+export type TrainingReplayEngine = typeof TrainingReplayEngine.Type;
+
+/** Ordered input feeds and native steps at the consenting receiver. */
 export const TrainingTimingChunkPayload = Schema.Struct({
   segment: Schema.String.check(Schema.isMinCodePoints(32), Schema.isMaxCodePoints(32)),
   sequence: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
   firstTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
   lastTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
   events: Schema.Array(TrainingTimingEvent).check(Schema.isMinLength(1), Schema.isMaxLength(2400)),
+  engine: Schema.optional(Schema.NullOr(TrainingReplayEngine)),
 });
 export type TrainingTimingChunkPayload = typeof TrainingTimingChunkPayload.Type;
 
@@ -432,6 +441,7 @@ export const decodeTrainingChunkBounds = Schema.decodeUnknownResult(TrainingChun
 export const decodeTrainingOwnerFrame = Schema.decodeUnknownResult(TrainingOwnerFrame);
 export const decodeTrainingOwnerChunkPayload = Schema.decodeUnknownResult(TrainingOwnerChunkPayload);
 export const decodeTrainingTimingEvent = Schema.decodeUnknownResult(TrainingTimingEvent);
+export const decodeTrainingReplayEngine = Schema.decodeUnknownResult(TrainingReplayEngine);
 export const decodeTrainingTimingChunkPayload = Schema.decodeUnknownResult(TrainingTimingChunkPayload);
 export const decodeTrainingCutPayload = Schema.decodeUnknownResult(TrainingCutPayload);
 export const decodeFeedbackPayload = Schema.decodeUnknownResult(FeedbackPayload);

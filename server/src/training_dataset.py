@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from pydantic import ValidationError
 
-from src.api.payloads import TrainingOwnerFrame
+from src.api.payloads import TrainingOwnerFrame, TrainingReplayEngine, TrainingTimingEvent
 from src.training_store import TrainingStore
 from src.training_trace import OwnerTrace, SeatGrant, TimingTrace, grants_match_index, trace_delay
 
@@ -54,10 +54,23 @@ class Feed:
 
 
 @dataclass(frozen=True)
+class NativeStep:
+    frame_adv: int
+    replay_frame: int | None
+
+
+@dataclass(frozen=True)
 class Frame:
     applied_tag: int
     inputs: tuple[TrainingOwnerFrame, ...]
-    feeds: tuple[Feed, ...]
+    actions: tuple[Feed | NativeStep, ...]
+    owner_input: TrainingOwnerFrame | None = None
+    forward_adv: int | None = None
+    baseline_rollbacks: int | None = None
+
+    @property
+    def feeds(self) -> tuple[Feed, ...]:
+        return tuple(action for action in self.actions if isinstance(action, Feed))
 
 
 @dataclass(frozen=True)
@@ -69,10 +82,15 @@ class Window:
     build: str
     frames: tuple[Frame, ...]
     source_ids: frozenset[str]
+    engine: TrainingReplayEngine | None = None
+
+    @property
+    def warmup(self) -> int:
+        return max(WARMUP_FRAMES, self.engine.maxFrames + self.delay + 1) if self.engine else WARMUP_FRAMES
 
     @property
     def scored_frames(self) -> int:
-        return max(0, len(self.frames) - WARMUP_FRAMES)
+        return max(0, len(self.frames) - self.warmup)
 
 
 @dataclass(frozen=True)
@@ -95,7 +113,7 @@ class Match:
     def scored_frames(self) -> int:
         """Count covered simulation frames once, regardless of receiver count."""
         ranges = sorted(
-            (window.first_frame + WARMUP_FRAMES, window.first_frame + len(window.frames)) for window in self.windows
+            (window.first_frame + window.warmup, window.first_frame + len(window.frames)) for window in self.windows
         )
         count = end = 0
         for first, last in ranges:
@@ -108,6 +126,7 @@ class Match:
         """Missing inputs that later reached a receiver inside the same verified window."""
         total = 0
         for window in self.windows:
+            warmup = window.warmup
             received = {slot: set() for slot, _, _ in window.seats if slot != window.receiver}
             missing = {slot: set() for slot in received}
             for offset, frame in enumerate(window.frames):
@@ -116,7 +135,7 @@ class Match:
                     if feed.tag in missing[feed.slot]:
                         missing[feed.slot].remove(feed.tag)
                         total += 1
-                if offset >= WARMUP_FRAMES:
+                if offset >= warmup:
                     for slot, tags in received.items():
                         if frame.applied_tag not in tags:
                             missing[slot].add(frame.applied_tag)
@@ -167,19 +186,21 @@ def _timing_windows(
     delay = timing[0].first - next(event.tag for event in timing[0].data.events if event.kind == "advance")
 
     def finish() -> Window | None:
-        if len(frames) <= WARMUP_FRAMES:
-            return None
-        return Window(receiver, seats, first_frame, delay, metadata.build, tuple(frames), frozenset(source_ids))
+        window = Window(
+            receiver, seats, first_frame, delay, metadata.build, tuple(frames), frozenset(source_ids), metadata.engine
+        )
+        return window if window.scored_frames else None
 
     for chunk in timing:
-        pending = []
+        pending: list[TrainingTimingEvent] = []
         for event in chunk.data.events:
-            if event.kind == "feed":
+            if event.kind != "advance":
                 pending.append(event)
                 continue
             chosen = tuple(_unique_run(owners[seat], event.tag) for seat in seats)
             inputs = []
-            feeds = []
+            actions: list[Feed | NativeStep] = []
+            owner_input = None
             used = {chunk.id}
             if any(run is None for run in chosen) or event.frame - event.tag != delay:
                 chosen = ()
@@ -192,6 +213,12 @@ def _timing_windows(
                     inputs.append(value)
                     used.add(source)
                 for received in pending:
+                    if received.kind != "feed":
+                        assert received.frameAdv is not None
+                        actions.append(
+                            NativeStep(received.frameAdv, received.tag if received.kind == "replay" else None)
+                        )
+                        continue
                     run = chosen[by_slot[received.slot]]
                     assert run is not None
                     # A feed can arrive ahead of this frame. It must still belong
@@ -201,8 +228,18 @@ def _timing_windows(
                         chosen = ()
                         break
                     value, source = found
-                    feeds.append(Feed(received.slot, received.tag, value))
+                    actions.append(Feed(received.slot, received.tag, value))
                     used.add(source)
+                if chosen and metadata.engine is not None:
+                    index = by_slot[receiver]
+                    local = chosen[index]
+                    assert local is not None
+                    found = local.lookup(event.frame)
+                    if found is None or _unique_run(owners[seats[index]], event.frame) is not local:
+                        chosen = ()
+                    else:
+                        owner_input, source = found
+                        used.add(source)
             pending = []
             if not chosen or any(old is not new for old, new in zip(active, chosen, strict=False)):
                 if window := finish():
@@ -216,14 +253,15 @@ def _timing_windows(
                 first_frame = event.frame
             active = chosen
             source_ids.update(used)
-            frames.append(Frame(event.tag, tuple(inputs), tuple(feeds)))
+            frames.append(Frame(event.tag, tuple(inputs), tuple(actions), owner_input, event.frameAdv, event.rollbacks))
     if window := finish():
         yield window
 
 
 class TrainingDataset:
-    def __init__(self, store: TrainingStore) -> None:
+    def __init__(self, store: TrainingStore, *, verify_window: Callable[[Window], bool] | None = None) -> None:
         self.store = store
+        self._verify_window = verify_window
 
     async def _traces(
         self, match_id: str, snapshot: frozenset[str] | None
@@ -250,8 +288,8 @@ class TrainingDataset:
 
     async def match(self, match_id: str, *, snapshot: frozenset[str] | None = None) -> Match | None:
         owner_segments: dict[tuple[SeatGrant, str, str], list[Chunk[OwnerTrace]]] = defaultdict(list)
-        timing_segments: dict[tuple[int, str, str, tuple[SeatGrant, ...], int], list[Chunk[TimingTrace]]] = defaultdict(
-            list
+        timing_segments: dict[tuple[int, str, str, tuple[SeatGrant, ...], int, int, bool], list[Chunk[TimingTrace]]] = (
+            defaultdict(list)
         )
         scope = None
         verified_ids: set[str] = set()
@@ -268,10 +306,12 @@ class TrainingDataset:
                 owner_segments[key].append(Chunk(row["chunk_id"], first, last, trace))
             else:
                 slots = {seat[0] for seat in trace.seats}
-                delay = trace_delay(trace.events, slots - {slot}, first, last)
+                delay = trace_delay(trace.events, slots - {slot}, first, last, trace.engine)
                 if slot not in slots or delay is None:
                     continue
-                key = slot, row["segment"], trace.build, tuple(sorted(trace.seats)), delay
+                max_frames = trace.engine.maxFrames if trace.engine else 0
+                true_mode = trace.engine.trueRollback if trace.engine else False
+                key = slot, row["segment"], trace.build, tuple(sorted(trace.seats)), delay, max_frames, true_mode
                 timing_segments[key].append(Chunk(row["chunk_id"], first, last, trace))
             verified_ids.add(row["chunk_id"])
 
@@ -282,9 +322,10 @@ class TrainingDataset:
             owners[seat].extend(OwnerRun(run, tuple(chunk.first for chunk in run)) for run in _runs(chunks))
         windows = tuple(
             window
-            for (receiver, _, _, _, _), chunks in sorted(timing_segments.items())
+            for (receiver, *_), chunks in sorted(timing_segments.items())
             for run in _runs(chunks)
             for window in _timing_windows(receiver, run, owners)
+            if self._verify_window is None or self._verify_window(window)
         )
         # Keep the overlapping ranges examined by the join so loading a
         # frozen snapshot cannot make a formerly ambiguous label usable.

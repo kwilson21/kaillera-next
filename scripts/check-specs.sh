@@ -1232,6 +1232,12 @@ $QUINT test "$TRAINING_SCHEDULE" --main=training_schedule_lease --backend="$BACK
 $QUINT run "$TRAINING_SCHEDULE" --main=training_schedule_lease --invariant=safePublication \
   --max-samples=10000 --max-steps=14 --backend="$BACKEND"
 
+TRAINING_REPLAY=specs/training_replay.qnt
+$QUINT typecheck "$TRAINING_REPLAY"
+$QUINT test "$TRAINING_REPLAY" --backend="$BACKEND"
+$QUINT run "$TRAINING_REPLAY" --invariant=accountsForEveryCorrection \
+  --max-samples=10000 --max-steps=12 --backend="$BACKEND"
+
 # ── The server's store for a player's session log ──────────────────────────
 STORE=specs/session_log_store.qnt
 $QUINT typecheck "$STORE"

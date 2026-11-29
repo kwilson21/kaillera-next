@@ -752,6 +752,7 @@ training_pipeline() {
   verify specs/training_schedule.qnt training_schedule allHold init 6
   verify specs/training_schedule.qnt training_dataset_join everyLabelHasTheRightOwner init 6
   verify specs/training_schedule.qnt training_schedule_lease safePublication init 8
+  verify specs/training_replay.qnt training_replay accountsForEveryCorrection init 6
 }
 
 session_log_store() {

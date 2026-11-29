@@ -4,6 +4,7 @@ import {
   decodeTrainingSegmentAck,
   type TrainingOwnerFrame,
   type TrainingOwnerChunkPayload,
+  type TrainingReplayEngine,
   type TrainingTimingChunkPayload,
   type TrainingSegmentPayload,
   type TrainingCutPayload,
@@ -31,6 +32,7 @@ type Settings = {
   readonly socket: Socket;
   readonly matchId: string;
   readonly build: () => string;
+  readonly engine: () => TrainingReplayEngine | undefined;
   readonly authorization: () => TrainingAuthorization | undefined;
   readonly epoch: () => string;
   readonly now: () => number;
@@ -53,13 +55,14 @@ type Scope = {
 type CapturedSegment = {
   readonly scope: Scope;
   readonly grant: TrainingAuthorization;
+  readonly engine: TrainingReplayEngine | undefined;
   readonly checkpoints: number[];
   id?: string;
   timingMask: number;
   nextTag: number;
   sequence: number;
   pending: TraceFrame[];
-  feeds: TrainingTimingEvent[];
+  events: TrainingTimingEvent[];
 };
 type Upload = { readonly segment: CapturedSegment; readonly trace: TraceFrame[] };
 
@@ -67,7 +70,7 @@ const ACK_MS = 3500;
 const FIRST_TIMING_PROBE_MS = 6000;
 const MAX_TIMING_PROBE_MS = 60_000;
 const MAX_PENDING = 1200;
-const MAX_FEEDS = 400;
+const MAX_EVENTS_WITHOUT_ADVANCE = 400;
 const MAX_UPLOADS = 8;
 const MAX_SCOPE_LEDGER = 256;
 const CUT_RETRY_MS = 2500;
@@ -102,7 +105,7 @@ export function createInputTrainingCapture(settings: Settings) {
   const close = () => {
     if (!live) return;
     live.pending.length = 0;
-    live.feeds.length = 0;
+    live.events.length = 0;
     live = undefined;
   };
 
@@ -153,10 +156,11 @@ export function createInputTrainingCapture(settings: Settings) {
           lastTag: last.frame,
         };
         yield* send(segment, 'training-owner-chunk', { ...bounds, frames: rows.map((row) => row.input) });
+        if (!segment.engine) continue;
         const timing = rows.flatMap((row) => row.timing);
         for (let offset = 0; offset < timing.length;) {
           let end = Math.min(offset + 2400, timing.length);
-          // Chunk boundaries do not split the feeds leading to one advance.
+          // Keep the native steps and feeds leading to each advance together.
           const boundary = timing[end]?.frame;
           while (end > offset && boundary !== undefined && timing[end - 1]?.frame === boundary) end--;
           const events = timing.slice(offset, end);
@@ -169,6 +173,7 @@ export function createInputTrainingCapture(settings: Settings) {
             firstTag: firstEvent.frame,
             lastTag: lastEvent.frame,
             events,
+            engine: segment.engine,
           });
           offset = end;
         }
@@ -211,12 +216,13 @@ export function createInputTrainingCapture(settings: Settings) {
     const segment: CapturedSegment = {
       scope: current,
       grant,
+      engine: settings.engine(),
       checkpoints: [],
       timingMask: 0,
       nextTag: frame,
       sequence: 0,
       pending: [],
-      feeds: [],
+      events: [],
     };
     live = segment;
     probeAfter = settings.now() + probeDelay;
@@ -240,7 +246,7 @@ export function createInputTrainingCapture(settings: Settings) {
       }
       segment.id = ack.success.segment;
       const timingMask = ack.success.timingSlots.reduce((mask, slot) => mask | peerBit(slot), 0);
-      if (timingMask === current.peers) segment.timingMask = timingMask;
+      if (segment.engine && timingMask === current.peers) segment.timingMask = timingMask;
       ledger.push(segment);
       pump();
     });
@@ -279,6 +285,21 @@ export function createInputTrainingCapture(settings: Settings) {
       }
       pump();
     }
+  };
+
+  const recordTiming = (
+    segment: CapturedSegment,
+    kind: 'feed' | 'replay' | 'hold',
+    tag: number,
+    slot: number | null,
+    frameAdv?: number,
+  ) => {
+    if (segment.events.length >= MAX_EVENTS_WITHOUT_ADVANCE) {
+      pause();
+      return;
+    }
+    const event = { kind, frame: segment.nextTag, slot, tag };
+    segment.events.push(frameAdv === undefined ? event : { ...event, frameAdv });
   };
 
   return {
@@ -342,14 +363,24 @@ export function createInputTrainingCapture(settings: Settings) {
 
     feed(slot: number, tag: number) {
       if (!live || (live.timingMask & peerBit(slot)) === 0) return;
-      if (live.feeds.length >= MAX_FEEDS) {
-        pause();
-        return;
-      }
-      live.feeds.push({ kind: 'feed', frame: live.nextTag, slot, tag });
+      recordTiming(live, 'feed', tag, slot);
     },
 
-    advance(frame: number, applied: number, input: TrainingOwnerFrame | undefined) {
+    replay(frame: number, frameAdv: number) {
+      if (live?.timingMask) recordTiming(live, 'replay', frame, null, Math.max(-1, frameAdv | 0));
+    },
+
+    hold(frameAdv: number) {
+      if (live?.timingMask) recordTiming(live, 'hold', -1, null, Math.max(-1, frameAdv | 0));
+    },
+
+    advance(
+      frame: number,
+      applied: number,
+      input: TrainingOwnerFrame | undefined,
+      frameAdv: number,
+      rollbackCount: (() => number) | undefined,
+    ) {
       const segment = live;
       if (!segment) return;
       if (
@@ -362,9 +393,22 @@ export function createInputTrainingCapture(settings: Settings) {
         pause();
         return;
       }
-      const timing = segment.feeds;
-      segment.feeds = [];
-      if (segment.timingMask !== 0) timing.push({ kind: 'advance', frame, slot: null, tag: applied });
+      const timing = segment.events;
+      segment.events = [];
+      if (segment.timingMask !== 0) {
+        if (!rollbackCount) {
+          pause();
+          return;
+        }
+        timing.push({
+          kind: 'advance',
+          frame,
+          slot: null,
+          tag: applied,
+          frameAdv: Math.max(-1, frameAdv | 0),
+          rollbacks: rollbackCount(),
+        });
+      }
       segment.pending.push({
         frame,
         input: { buttons: input.buttons | 0, lx: input.lx, ly: input.ly, cx: input.cx, cy: input.cy },

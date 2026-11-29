@@ -514,7 +514,8 @@ def test_failed_frame_step_does_not_advance_bookkeeping():
     # A step that did not run must never reach _kn_post_tick: each branch
     # bails out (replay helper returns false and the burst loop stops).
     assert "if (!_runStepOneFrame('replay')) return false;" in src
-    assert "if (!_runCReplayFrame(tickMod)) break;" in src
+    replay_step = src[src.index("if (!_runCReplayFrame(tickMod)) {") :]
+    assert replay_step.index("break;") < replay_step.index("_replayStepsThisRollback++;")
     assert re.search(r"if \(!_runStepOneFrame\('normal'\)\) \{\s*_markTickReturn\('skip:step-norun'\);\s*return;", src)
     # The old path's own frame step went with that path.
     assert "_runStepOneFrame('fallback')" not in src
@@ -748,7 +749,7 @@ def test_a_settled_input_is_not_fed_to_the_engine():
     # this page ran alone, too deep to roll back, and counted as failed
     # rollbacks.
     src = LOCKSTEP_JS.read_text()
-    drain = src[src.index("const _drainPendingCInputs = (tickMod) => {") :]
+    drain = src[src.index("const _drainPendingCInputs =") :]
     drain = drain[: drain.index("\n  };\n")]
     skip = drain.index("if (qi.frame < Math.max(_inputSettledBefore[qi.slot] ?? 0, _admissionInputFloor(qi.slot))) {")
     assert skip < drain.index("tickMod._kn_feed_input(qi.slot, qi.frame,")
@@ -969,7 +970,7 @@ def test_a_state_behind_the_guest_is_caught_up_from_not_rewound_to():
     tick_slice = src.index(
         "if (_catchUpTo >= 0) {\n          const catchUpFrom = _frameNum;\n          _catchUpSlice(tickMod);"
     )
-    assert src.rindex("_drainPendingCInputs(tickMod);", 0, tick_slice) > src.rindex("RB-INPUT-STALL f=", 0, tick_slice)
+    assert src.rindex("_drainPendingCInputs(tickMod", 0, tick_slice) > src.rindex("RB-INPUT-STALL f=", 0, tick_slice)
     # A slice that ran frames spends no 60 Hz slot, as a rollback replay does
     # not. One that ran none, waiting for an input, spends it: marked
     # replay-only, the pump would call it again and again for its whole

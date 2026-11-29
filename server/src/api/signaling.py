@@ -1898,9 +1898,12 @@ async def _training_upload(sid: str, payload: TrainingOwnerChunkPayload | Traini
     if timing:
         seats = [(seat.slot, grant) for seat, grant in segment.timing]
         remote_slots = {slot for slot, _ in seats if slot != segment.scope.owner.slot}
-        if training_trace.trace_delay(payload.events, remote_slots, payload.firstTag, payload.lastTag) is None:
+        if (
+            training_trace.trace_delay(payload.events, remote_slots, payload.firstTag, payload.lastTag, payload.engine)
+            is None
+        ):
             return "skipped"
-        body = training_trace.encode_trace(segment.build, seats, events=payload.events)
+        body = training_trace.encode_trace(segment.build, seats, events=payload.events, engine=payload.engine)
     else:
         if len(payload.frames) != payload.lastTag - payload.firstTag + 1:
             return "skipped"

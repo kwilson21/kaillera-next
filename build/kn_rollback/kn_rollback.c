@@ -81,6 +81,7 @@ extern uint32_t kn_sync_hash(void);
 
 /* Forward declaration: live gameplay hash (defined later). */
 uint32_t kn_live_gameplay_hash(void);
+static void rb_log(const char *fmt, ...);
 
 /* Hidden emulator/plugin state that retro_serialize does not fully cover.
  * These are captured per ring slot so rollback restores the RDRAM snapshot,

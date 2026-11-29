@@ -18715,6 +18715,7 @@
       !socket?.connected ||
       _phase !== PHASE_RUNNING ||
       !_useCRollback ||
+      RB_WORKER_COPROC ||
       _rbInitFrame < 0 ||
       _frameNum <= _rbInitFrame + BOOT_GRACE_FRAMES ||
       document.hidden ||
@@ -19489,7 +19490,7 @@
         if (ownerGate !== 'replay' && _delayRetunePending && !(tickMod._kn_get_replay_depth?.() > 0)) _recomputeDelay();
 
         // ── Drain queued remote inputs into C engine ──────────────────────
-        _drainPendingCInputs(tickMod, _trainingCapture);
+        _drainPendingCInputs(tickMod, _catchUpTo < 0 ? _trainingCapture : null);
 
         // A catch-up from a state behind this guest goes on: its next slice
         // is this tick's work (_startCatchUp).
@@ -19918,6 +19919,7 @@
         if (_rbReplayLogged && catchingUp !== 2) _finishCReplay(tickMod);
 
         if (catchingUp === 3) {
+          _trainingCapture?.hold(_frameAdvForC);
           // Check if all peers are phantom — if so, ignore C-level throttle
           // to prevent permanent freeze when the only peer has disconnected.
           const allPhantom = getInputPeers().every((p) => _peerPhantom[p.slot]);
@@ -20162,7 +20164,12 @@
               // double-tap (predicted N -> corrected N -> next N+1),
               // which the eye reads as motion rather than glitch.
             }
-            if (!_runCReplayFrame(tickMod)) break;
+            const trainingReplayFrame = _frameNum;
+            if (!_runCReplayFrame(tickMod)) {
+              _trainingCapture?.pause();
+              break;
+            }
+            _trainingCapture?.replay(trainingReplayFrame, _frameAdvForC);
             _replayStepsThisRollback++;
             burstSteps++;
             const replayRemaining = tickMod._kn_get_replay_depth?.() ?? 0;
@@ -20340,7 +20347,13 @@
         const newFrame = tickMod._kn_post_tick();
         _chk('cr:post-post-tick');
         if (newFrame === cFrameBeforePreTick + 1) {
-          _trainingCapture?.advance(cFrameBeforePreTick, applyFrame, cFrameLocalInput);
+          _trainingCapture?.advance(
+            cFrameBeforePreTick,
+            applyFrame,
+            cFrameLocalInput,
+            _frameAdvForC,
+            tickMod._kn_get_rollback_count,
+          );
         } else {
           _trainingCapture?.pause();
         }
@@ -23050,6 +23063,7 @@
         socket,
         matchId: config.matchId,
         build: () => window._knCoreHash || '',
+        engine: () => ({ maxFrames: _rbRollbackMax, trueRollback: _localRollbackCaps().trueRollback }),
         authorization: config.trainingAuthorization,
         epoch: () => crypto.randomUUID().replaceAll('-', ''),
         now: () => performance.now(),
