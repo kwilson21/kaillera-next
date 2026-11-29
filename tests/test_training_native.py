@@ -106,3 +106,95 @@ def test_trace_requires_native_replay_order_and_matching_live_counters(native_li
     wrong_count = replace(events[40], baseline_rollbacks=2)
     with pytest.raises(ReplayMismatch, match="rollback count differs"):
         verify_baseline(native, replace(window, frames=(*events[:40], wrong_count, *events[41:])))
+
+
+def test_fitted_policy_reduces_native_rewinds_on_unseen_players(native_library, tmp_path):
+    from db_test_support import run_async
+    from src import db
+    from src.api.payloads import TrainingTimingEvent
+    from src.training_dataset import TrainingDataset
+    from src.training_evaluate import evaluate_manifest
+    from src.training_manifest import Manifest, ManifestMatch
+    from src.training_native import matches_live_baseline
+    from test_training_dataset import Fixture
+
+    native = NativeReplay(native_library)
+    native.set_policy(None)
+    native.start(22, 2, 0, 100, True)
+    engine = TrainingReplayEngine(maxFrames=22, trueRollback=True)
+    events = []
+    try:
+        for frame in range(100, 350):
+            tag = frame - 3
+            native.feed(1, tag, PRESSED if tag % 2 else NEUTRAL)
+            events.append(TrainingTimingEvent(kind="feed", slot=1, frame=frame, tag=tag))
+            while native.pending():
+                replayed = native.replay()
+                if replayed < 0:
+                    break
+                events.append(TrainingTimingEvent(kind="replay", slot=None, frame=frame, tag=replayed, frameAdv=-1))
+            native.forward(frame, NEUTRAL)
+            events.append(
+                TrainingTimingEvent(
+                    kind="advance",
+                    slot=None,
+                    frame=frame,
+                    tag=frame - 2,
+                    frameAdv=-1,
+                    rollbacks=native.rollback_count(),
+                )
+            )
+    finally:
+        native.close()
+
+    async def scenario():
+        await db.init_db(str(tmp_path / "policy.db"))
+        try:
+            data = Fixture(tmp_path)
+            dataset = TrainingDataset(data.store, verify_window=lambda window: matches_live_baseline(native, window))
+            matches = []
+            for partition in range(2):
+                host = await data.grant(f"{partition * 2 + 1:064x}")
+                guest = await data.grant(f"{partition * 2 + 2:064x}")
+                for index, game in enumerate(("ssb64", "smash-remix")):
+                    match = f"{partition * 2 + index + 1:032x}"
+                    await data.owner("2", 0, host, 95, 349, NEUTRAL, match=match, game=game)
+                    await data.put(
+                        "3",
+                        "owner",
+                        1,
+                        [(1, guest)],
+                        95,
+                        349,
+                        frames=[PRESSED if tag % 2 else NEUTRAL for tag in range(95, 350)],
+                        match=match,
+                        game=game,
+                    )
+                    await data.put(
+                        "4",
+                        "timing",
+                        0,
+                        [(0, host), (1, guest)],
+                        100,
+                        349,
+                        match=match,
+                        game=game,
+                        events=events,
+                        engine=engine,
+                    )
+                    checked = await dataset.match(match)
+                    assert checked is not None
+                    matches.append(ManifestMatch.from_match(checked))
+            manifest = Manifest(tuple(matches[:2]), tuple(matches[2:]))
+            report = await evaluate_manifest(dataset, native, manifest)
+            assert report["qualified_offline"]
+            assert report["candidate_rollbacks"] * 2 <= report["baseline_rollbacks"] + 4
+            policy = bytes.fromhex(report["policy"]["table_hex"])
+            assert len(policy) == 750
+            assert any(policy)
+            with pytest.raises(ValueError, match="separate matches and contributors"):
+                await evaluate_manifest(dataset, native, Manifest((matches[0],), (matches[1],)))
+        finally:
+            await db.close_db()
+
+    run_async(scenario())

@@ -140,8 +140,19 @@ def select_manifest(matches: Iterable[ManifestMatch], milestone: int) -> Manifes
     )
 
 
-async def scan_manifest_inputs(dataset: TrainingDataset) -> list[ManifestMatch]:
-    return [ManifestMatch.from_match(match) async for match in dataset.matches()]
+async def scan_manifest(dataset: TrainingDataset, milestone: int) -> Manifest | None:
+    sources: list[ManifestMatch] = []
+    async for match in dataset.matches():
+        item = ManifestMatch.from_match(match)
+        if match_split(item) is not None:
+            sources.append(item)
+            if (
+                len(sources) >= milestone
+                and len(sources) % 25 == 0
+                and (manifest := select_manifest(sources, milestone))
+            ):
+                return manifest
+    return select_manifest(sources, milestone)
 
 
 async def load_manifest_match(dataset: TrainingDataset, expected: ManifestMatch) -> Match | None:

@@ -4,6 +4,7 @@
  * instead of game memory. ROM correctness and pacing are measured in-game.
  */
 #include "kn_rollback.h"
+#include "kn_prediction_policy.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -12,6 +13,13 @@
 static uint64_t state;
 static int controllers[4][5];
 static int delay_frames;
+static int label_first, label_count;
+static const int *labels;
+static uint64_t support[KN_POLICY_BUCKETS];
+static uint64_t exact[KN_POLICY_BUCKETS][KN_POLICY_ACTIONS];
+static uint8_t policy[KN_POLICY_BUCKETS];
+static int policy_enabled;
+static int deep_rollbacks, replay_steps;
 
 int kn_headless;
 int kn_normalize_events_flag;
@@ -58,6 +66,9 @@ void kn_training_start(int max_frames, int delay, int receiver, int first_frame,
     state = UINT64_C(14695981039346656037);
     memset(controllers, 0, sizeof(controllers));
     delay_frames = delay;
+    labels = NULL;
+    label_count = 0;
+    deep_rollbacks = replay_steps = 0;
     kn_rollback_init(max_frames, delay, receiver, 4);
     kn_set_true_rollback(true_mode);
     kn_set_frame(first_frame);
@@ -68,8 +79,11 @@ int kn_training_hold(int frame_adv) {
 }
 
 int kn_training_replay(int frame_adv) {
+    int before = kn_get_rollback_count();
     int step = kn_pre_tick(0, 0, 0, 0, 0, frame_adv);
     if (step != 2) return -1;
+    if (kn_get_rollback_count() > before && kn_get_replay_depth() >= 6) ++deep_rollbacks;
+    ++replay_steps;
     int frame = kn_get_frame();
     retro_run();
     kn_post_tick();
@@ -90,3 +104,69 @@ int kn_training_forward(int frame, int frame_adv, int buttons, int lx, int ly, i
 }
 
 uint64_t kn_training_checksum(void) { return state; }
+
+int kn_training_deep(void) { return deep_rollbacks; }
+int kn_training_steps(void) { return replay_steps; }
+int kn_training_policy_size(void) { return KN_POLICY_BUCKETS; }
+
+void kn_training_reset_fit(void) {
+    memset(support, 0, sizeof(support));
+    memset(exact, 0, sizeof(exact));
+    labels = NULL;
+}
+
+void kn_training_labels(int first, int length, const int *words) {
+    label_first = first;
+    label_count = length;
+    labels = words;
+}
+
+int kn_training_set_policy(const uint8_t *bytes, int length) {
+    if (length == 0) {
+        policy_enabled = 0;
+        return 1;
+    }
+    if (!bytes || length != KN_POLICY_BUCKETS) return 0;
+    for (int i = 0; i < length; ++i)
+        if (bytes[i] >= KN_POLICY_ACTIONS) return 0;
+    memcpy(policy, bytes, sizeof(policy));
+    policy_enabled = 1;
+    labels = NULL;
+    return 1;
+}
+
+int kn_training_export_policy(uint8_t *out, int length) {
+    if (!out || length != KN_POLICY_BUCKETS) return 0;
+    for (int bucket = 0; bucket < KN_POLICY_BUCKETS; ++bucket) {
+        int best = 0;
+        if (support[bucket] >= 32) {
+            for (int action = 1; action < KN_POLICY_ACTIONS; ++action)
+                if (exact[bucket][action] > exact[bucket][best]) best = action;
+            if (exact[bucket][best] - exact[bucket][0] < 4) best = 0;
+        }
+        out[bucket] = (uint8_t)best;
+    }
+    return 1;
+}
+
+void kn_training_predict(int slot, int tag, int last_tag, int previous_tag,
+                         const int *last, const int *previous, int *prediction) {
+    if (!labels && !policy_enabled) return;
+    int bucket = kn_policy_index(tag, last_tag, previous_tag, last, previous);
+    int values[KN_POLICY_WORDS];
+    if (policy_enabled) {
+        int action = policy[bucket];
+        if (action != 0) {
+            kn_policy_apply(action, last, prediction, values);
+            memcpy(prediction, values, sizeof(values));
+        }
+    } else if (tag >= label_first && tag - label_first < label_count) {
+        size_t position = ((size_t)(tag - label_first) * KN_POLICY_SLOTS + (size_t)slot) * KN_POLICY_WORDS;
+        const int *authored = labels + position;
+        ++support[bucket];
+        for (int action = 0; action < KN_POLICY_ACTIONS; ++action) {
+            kn_policy_apply(action, last, prediction, values);
+            if (memcmp(values, authored, sizeof(values)) == 0) ++exact[bucket][action];
+        }
+    }
+}

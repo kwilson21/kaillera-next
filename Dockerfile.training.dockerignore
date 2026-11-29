@@ -1,0 +1,14 @@
+**
+!server/
+!server/pyproject.toml
+!server/uv.lock
+!server/src/
+!server/src/**
+!server/migrations/
+!server/migrations/**
+!build/
+!build/kn_rollback/
+!build/kn_rollback/*.c
+!build/kn_rollback/*.h
+**/__pycache__
+**/*.pyc

@@ -1234,8 +1234,11 @@ $QUINT run "$TRAINING_SCHEDULE" --main=training_schedule_lease --invariant=safeP
 
 TRAINING_REPLAY=specs/training_replay.qnt
 $QUINT typecheck "$TRAINING_REPLAY"
-$QUINT test "$TRAINING_REPLAY" --backend="$BACKEND"
-$QUINT run "$TRAINING_REPLAY" --invariant=accountsForEveryCorrection \
+$QUINT test "$TRAINING_REPLAY" --main=training_replay --backend="$BACKEND"
+$QUINT run "$TRAINING_REPLAY" --main=training_replay --invariant=accountsForEveryCorrection \
+  --max-samples=10000 --max-steps=12 --backend="$BACKEND"
+$QUINT test "$TRAINING_REPLAY" --main=training_policy --backend="$BACKEND"
+$QUINT run "$TRAINING_REPLAY" --main=training_policy --invariant=testDoesNotTrain \
   --max-samples=10000 --max-steps=12 --backend="$BACKEND"
 
 # ── The server's store for a player's session log ──────────────────────────

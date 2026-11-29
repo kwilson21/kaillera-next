@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from src import training_jobs
 from src.training_dataset import TrainingDataset
 from src.training_jobs import Job
-from src.training_manifest import MILESTONES, Manifest, scan_manifest_inputs, select_manifest
+from src.training_manifest import MILESTONES, Manifest, scan_manifest
 
 log = logging.getLogger(__name__)
 Evaluate = Callable[[Job, Manifest], Awaitable[dict]]
@@ -55,8 +55,7 @@ async def run_scheduled_check(
     if len(await dataset.store.candidate_matches(limit=first)) < first:
         log.info("Input training is waiting for more matches with consented receiver timing")
         return False
-    verified = await scan_manifest_inputs(dataset)
-    manifest = select_manifest(verified, first)
+    manifest = await scan_manifest(dataset, first)
     if manifest is None:
         log.info("Input training is waiting for verified match and held-out player coverage")
         return False

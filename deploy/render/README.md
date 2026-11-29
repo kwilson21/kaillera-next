@@ -115,6 +115,19 @@ database, which Render also wipes. With them, screenshot bytes go to R2 under
      KN_R2_LIVE=1 uv run --extra dev pytest ../tests/test_blobstore.py -q -k live)
    ```
 
+## Rollback input training
+
+The input-training bucket is private and separate from screenshots. Set the
+`KN_INPUT_TRAINING_R2_*` variables for the game service in one save using
+credentials with **Object Read & Write** scoped to that bucket. The opt-in
+prompt is enabled by `KN_INPUT_TRAINING_ENABLED=1`.
+
+The `kaillera-next-input-training` cron service in `render.yaml` checks D1
+and R2 daily. Set its D1 variables to the collection database and give it
+**Object Read** credentials for the same training bucket. The job records
+coverage and the offline evaluation in D1 and exits. A report that passes
+offline evaluation still needs game and device verification before release.
+
 ## Log retention
 
 The server sweeps old logs a minute after it starts and every 6 hours

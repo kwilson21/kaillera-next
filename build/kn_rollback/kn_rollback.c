@@ -1381,7 +1381,11 @@ EMSCRIPTEN_KEEPALIVE
  * dead-reckoning for the sticks (clamped to the N64 range), repeat-last
  * for buttons, which are digital. Shared by the forward and replay paths
  * so both guess the same way. */
-static kn_input_t rb_predict_input(int s) {
+#ifdef KN_OFFLINE_TRAINING
+extern void kn_training_predict(int slot, int tag, int last_tag, int previous_tag,
+                                const int *last, const int *previous, int *prediction);
+#endif
+static kn_input_t rb_predict_input(int s, int tag) {
     #define KN_CLAMP_STICK(v) ((v) < -83 ? -83 : (v) > 83 ? 83 : (v))
     kn_input_t p = rb.last_known[s];
     p.lx = KN_CLAMP_STICK(2 * rb.last_known[s].lx - rb.prev_known[s].lx);
@@ -1390,6 +1394,21 @@ static kn_input_t rb_predict_input(int s) {
     p.cy = KN_CLAMP_STICK(2 * rb.last_known[s].cy - rb.prev_known[s].cy);
     p.buttons = rb.last_known[s].buttons;
     #undef KN_CLAMP_STICK
+#ifdef KN_OFFLINE_TRAINING
+    const kn_input_t *last = &rb.last_known[s];
+    const kn_input_t *previous = &rb.prev_known[s];
+    const int recent[5] = {last->buttons, last->lx, last->ly, last->cx, last->cy};
+    const int earlier[5] = {previous->buttons, previous->lx, previous->ly, previous->cx, previous->cy};
+    int chosen[5] = {p.buttons, p.lx, p.ly, p.cx, p.cy};
+    kn_training_predict(s, tag, last->frame, previous->frame, recent, earlier, chosen);
+    p.buttons = chosen[0];
+    p.lx = chosen[1];
+    p.ly = chosen[2];
+    p.cx = chosen[3];
+    p.cy = chosen[4];
+#else
+    (void)tag;
+#endif
     return p;
 }
 
@@ -1808,7 +1827,7 @@ int kn_pre_tick(int buttons, int lx, int ly, int cx, int cy, int frame_adv) {
                                        && rb_is_prediction_of(s, idx, replay_apply));
                     int missing = !(inp->present && inp->frame == replay_apply);
                     if (rb.slot_active[s] && (unconfirmed || missing)) {
-                        kn_input_t pred_input = rb_predict_input(s);
+                        kn_input_t pred_input = rb_predict_input(s, replay_apply);
                         if (missing) rb.prediction_count++;
                         *inp = pred_input;
                         inp->present = 1;
@@ -1903,7 +1922,7 @@ int kn_pre_tick(int buttons, int lx, int ly, int cx, int cy, int frame_adv) {
                  *
                  * Clamped to N64 stick range [-83, 83] to prevent
                  * extrapolation from producing out-of-range values. */
-                kn_input_t pred_input = rb_predict_input(s);
+                kn_input_t pred_input = rb_predict_input(s, apply_frame);
                 /* Detect ring-wrap: this slot was previously predicted for a
                  * different (older) frame whose real input never arrived to
                  * verify it. The old prediction will never be checked once we

@@ -34,3 +34,27 @@ module training_replay {
   run aFeedBetweenReplayStepsCanCauseASecondRewindTest = init.then(feed(1)).then(replay).then(feed(2)).then(replay)
     .expect(s.rewinds == 2 and s.accepted == slots)
 }
+
+// Only the training set may change lookup statistics. Evaluation uses the
+// already frozen policy against a later, separate series of controller inputs.
+module training_policy {
+  type State = { mode: str, observations: int, frozen: int, score: int }
+  var s: State
+  action init = s' = { mode: "fit", observations: 0, frozen: 0, score: 0 }
+  action fit = all {
+    s.mode == "fit",
+    s' = s.with("observations", s.observations + 1),
+  }
+  action freeze = all {
+    s.mode == "fit",
+    s' = s.with("mode", "score").with("frozen", s.observations),
+  }
+  action score = all {
+    s.mode == "score",
+    s' = s.with("score", s.score + 1),
+  }
+  action step = any { fit, freeze, score }
+  val testDoesNotTrain = s.mode == "score" implies s.observations == s.frozen
+  run scoringLeavesFitFrozenTest = init.then(fit).then(freeze).then(score).then(score)
+    .expect(s.observations == 1 and s.score == 2 and testDoesNotTrain)
+}

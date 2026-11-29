@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +21,7 @@ def build_replay_library(core: Path, output: Path) -> None:
             "-O2",
             "-fPIC",
             "-shared",
+            "-DKN_OFFLINE_TRAINING",
             str(core / "kn_rollback.c"),
             str(core / "kn_training_replay.c"),
             "-o",
@@ -43,6 +45,20 @@ class Counts:
     failed: int
     predictions: int
     maximum_depth: int
+    deep_rollbacks: int = 0
+    replay_steps: int = 0
+    extra_replay_steps: int = 0
+
+    def __add__(self, other: Counts) -> Counts:
+        return Counts(
+            self.rollbacks + other.rollbacks,
+            self.failed + other.failed,
+            self.predictions + other.predictions,
+            max(self.maximum_depth, other.maximum_depth),
+            self.deep_rollbacks + other.deep_rollbacks,
+            self.replay_steps + other.replay_steps,
+            self.extra_replay_steps + other.extra_replay_steps,
+        )
 
 
 class NativeReplay:
@@ -50,12 +66,17 @@ class NativeReplay:
 
     def __init__(self, library: Path) -> None:
         self._native = ctypes.CDLL(str(library.resolve()))
+        self._labels: array | None = None
         functions = {
             "kn_training_start": (5, None),
             "kn_training_hold": (1, ctypes.c_int),
             "kn_training_replay": (1, ctypes.c_int),
             "kn_training_forward": (7, ctypes.c_int),
             "kn_training_checksum": (0, ctypes.c_uint64),
+            "kn_training_deep": (0, ctypes.c_int),
+            "kn_training_steps": (0, ctypes.c_int),
+            "kn_training_policy_size": (0, ctypes.c_int),
+            "kn_training_reset_fit": (0, None),
             "kn_feed_input": (7, ctypes.c_int),
             "kn_get_frame": (0, ctypes.c_int),
             "kn_get_replay_depth": (0, ctypes.c_int),
@@ -70,6 +91,12 @@ class NativeReplay:
             fn = getattr(self._native, name)
             fn.argtypes = [ctypes.c_int] * argc
             fn.restype = result
+        self._native.kn_training_labels.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        self._native.kn_training_labels.restype = None
+        for name in ("kn_training_set_policy", "kn_training_export_policy"):
+            fn = getattr(self._native, name)
+            fn.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_int]
+            fn.restype = ctypes.c_int
 
     def start(self, maximum: int, delay: int, receiver: int, first: int, true_mode: bool) -> None:
         if not (1 <= maximum <= 128 and 0 <= delay <= 64 and 0 <= receiver < 4 and 0 <= first < 0x7FFFFFFF):
@@ -77,6 +104,8 @@ class NativeReplay:
         self._native.kn_training_start(maximum, delay, receiver, first, int(true_mode))
 
     def close(self) -> None:
+        self._native.kn_training_labels(0, 0, None)
+        self._labels = None
         self._native.kn_rollback_shutdown()
 
     def feed(self, slot: int, tag: int, value: TrainingOwnerFrame) -> None:
@@ -105,6 +134,8 @@ class NativeReplay:
             self._native.kn_get_failed_rollbacks(),
             self._native.kn_get_prediction_count(),
             self._native.kn_get_max_depth(),
+            self._native.kn_training_deep(),
+            self._native.kn_training_steps(),
         )
 
     def rollback_count(self) -> int:
@@ -113,9 +144,35 @@ class NativeReplay:
     def checksum(self) -> int:
         return self._native.kn_training_checksum()
 
+    def begin_fit(self) -> None:
+        self._native.kn_training_reset_fit()
 
-def verify_baseline(native: NativeReplay, window: Window) -> Counts:
-    """Require the live rewind sequence and counters after the history warms."""
+    def load_labels(self, window: Window) -> None:
+        scored = window.frames[window.warmup :]
+        words = array("i", [0]) * (len(scored) * 4 * 5)
+        for offset, record in enumerate(scored):
+            for (slot, _, _), value in zip(window.seats, record.inputs, strict=True):
+                start = (offset * 4 + slot) * 5
+                words[start : start + 5] = array("i", _fields(value))
+        self._labels = words
+        pointer = (ctypes.c_int * len(words)).from_buffer(words)
+        self._native.kn_training_labels(scored[0].applied_tag, len(scored), pointer)
+
+    def fitted_policy(self) -> bytes:
+        size = self._native.kn_training_policy_size()
+        values = (ctypes.c_uint8 * size)()
+        if not self._native.kn_training_export_policy(values, size):
+            raise RuntimeError("Could not export the fitted prediction policy")
+        return bytes(values)
+
+    def set_policy(self, policy: bytes | None) -> None:
+        length = len(policy) if policy else 0
+        values = (ctypes.c_uint8 * length).from_buffer_copy(policy) if policy else None
+        if not self._native.kn_training_set_policy(values, length):
+            raise ValueError("Invalid native prediction policy")
+
+
+def _run_window(native: NativeReplay, window: Window, *, fit: bool, policy: bytes | None) -> Counts:
     engine = window.engine
     if engine is None:
         raise ReplayMismatch("Receiver trace lacks native replay markers")
@@ -123,12 +180,17 @@ def verify_baseline(native: NativeReplay, window: Window) -> Counts:
     if len(window.frames) <= warmup:
         raise ReplayMismatch("Too few frames to verify the native baseline")
 
+    native.set_policy(policy)
     native.start(engine.maxFrames, window.delay, window.receiver, window.first_frame, engine.trueRollback)
     try:
+        if fit:
+            native.load_labels(window)
         previous_native = previous_live = 0
         initial = Counts(0, 0, 0, 0)
+        extra_replay_steps = 0
         for offset, record in enumerate(window.frames):
-            strict = offset >= warmup
+            scored = offset >= warmup
+            strict = scored and policy is None
             if offset == warmup:
                 initial = native.counts()
             frame = window.first_frame + offset
@@ -138,6 +200,9 @@ def verify_baseline(native: NativeReplay, window: Window) -> Counts:
                 if isinstance(action, Feed):
                     native.feed(action.slot, action.tag, action.input)
                 elif action.replay_frame is None:
+                    if policy is not None and native.pending():
+                        native.replay(action.frame_adv)
+                        continue
                     held = not native.pending() and native.hold(action.frame_adv)
                     if strict and not held:
                         raise ReplayMismatch(f"Native pacing differs at frame {frame}")
@@ -149,7 +214,8 @@ def verify_baseline(native: NativeReplay, window: Window) -> Counts:
                 for _ in range(engine.maxFrames * 2):
                     if not native.pending() or native.replay() < 0:
                         break
-            native.forward(frame, record.owner_input, record.forward_adv if strict else -1)
+                    extra_replay_steps += int(scored)
+            native.forward(frame, record.owner_input, record.forward_adv if scored else -1)
             rollbacks = native.rollback_count()
             if strict and rollbacks - previous_native != record.baseline_rollbacks - previous_live:
                 raise ReplayMismatch(f"Native rollback count differs at frame {frame}")
@@ -162,9 +228,27 @@ def verify_baseline(native: NativeReplay, window: Window) -> Counts:
             final.failed - initial.failed,
             final.predictions - initial.predictions,
             final.maximum_depth,
+            final.deep_rollbacks - initial.deep_rollbacks,
+            final.replay_steps - initial.replay_steps,
+            extra_replay_steps,
         )
     finally:
         native.close()
+
+
+def verify_baseline(native: NativeReplay, window: Window) -> Counts:
+    """Require the live rewind sequence and counters after the history warms."""
+    return _run_window(native, window, fit=False, policy=None)
+
+
+def fit_window(native: NativeReplay, window: Window) -> None:
+    _run_window(native, window, fit=True, policy=None)
+
+
+def evaluate_policy(native: NativeReplay, window: Window, policy: bytes) -> Counts:
+    if not policy:
+        raise ValueError("Missing prediction policy")
+    return _run_window(native, window, fit=False, policy=policy)
 
 
 def matches_live_baseline(native: NativeReplay, window: Window) -> bool:
