@@ -63,6 +63,7 @@ TRIAL_SOURCES = (
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",
+    "web/src/play/delay-recommendation.ts",
 )
 CONFIGS = {
     "auto": {},
