@@ -20,13 +20,18 @@ export function compareFastDelivery(host, guest) {
         peer.received >= 0 &&
         Number.isFinite(peer.startMs) &&
         Number.isFinite(peer.endMs) &&
-        peer.endMs > peer.startMs,
+        peer.endMs > peer.startMs &&
+        Number.isFinite(peer.startReadMs) &&
+        Number.isFinite(peer.endReadMs) &&
+        peer.endReadMs > peer.startReadMs,
     )
   )
     return null;
   return {
     startSkewMs: Math.abs(host.startMs - guest.startMs),
     endSkewMs: Math.abs(host.endMs - guest.endMs),
+    startReadSkewMs: Math.abs(host.startReadMs - guest.startReadMs),
+    endReadSkewMs: Math.abs(host.endReadMs - guest.endReadMs),
     hostToGuest: { sent: host.sent, received: guest.received },
     guestToHost: { sent: guest.sent, received: host.received },
   };
@@ -89,6 +94,7 @@ export function networkQualityWindow(peer) {
       durationMs: observationMs,
       rtt: start.rtt,
       ...(midpoint.relayPath && { iceRttMs: midpoint.relayPath.iceRttMs }),
+      ...(midpoint.fastFrameGaps !== undefined && { fastFrameGaps: midpoint.fastFrameGaps }),
       arrivalGaps: midpoint.arrivalGaps,
       normalStepP95Ms: midpoint.normalStepP95Ms,
       timingCoverage: midpoint.timingCoverage,

@@ -3,11 +3,13 @@ import test from 'node:test';
 import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 
 test('fast delivery pairs each sender with the opposite receiver and preserves window skew', () => {
-  const host = { startMs: 100, endMs: 1100, sent: 63, received: 67 };
-  const guest = { startMs: 102, endMs: 1108, sent: 66, received: 60 };
+  const host = { startMs: 100, endMs: 1100, startReadMs: 101, endReadMs: 1101, sent: 63, received: 67 };
+  const guest = { startMs: 102, endMs: 1108, startReadMs: 110, endReadMs: 1120, sent: 66, received: 60 };
   assert.deepEqual(compareFastDelivery(host, guest), {
     startSkewMs: 2,
     endSkewMs: 8,
+    startReadSkewMs: 9,
+    endReadSkewMs: 19,
     hostToGuest: { sent: 63, received: 60 },
     guestToHost: { sent: 66, received: 67 },
   });

@@ -3843,6 +3843,7 @@ if (inBattle) {
             arrivalGaps: window.__knLink.inputArrival.summarize(),
             relayPath,
             fastCounters,
+            fastFrameGaps: window.__knLink.fastFrameGaps?.(),
             normalStepP95Ms: summary?.normal.step.p95 ?? null,
             timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
           };

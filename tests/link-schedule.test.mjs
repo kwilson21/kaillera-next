@@ -3,7 +3,22 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withoutLinkStarved } from './frozen-recovery.mjs';
 import { createLinkSchedule, createSeededRandom, frameAtTime, spansInFrames } from './link-schedule.mjs';
-import { createInputArrivalProbe, createInputFault } from './rb-page-network.mjs';
+import { createFastFrameWindow, createInputArrivalProbe, createInputFault } from './rb-page-network.mjs';
+
+test('fast frame gaps ignore duplicate and reordered heads and stop on a channel replacement', () => {
+  const probe = createFastFrameWindow();
+  const original = {};
+  const replacement = {};
+  for (const frame of [10, 13, 11, 11, 17]) probe.record(original, new Int32Array([frame, 0]).buffer);
+  assert.deepEqual(probe.summarize(original), { observedFrames: 4, missingFrames: 4, longestGapFrames: 3 });
+  assert.equal(probe.summarize(replacement), null);
+  probe.record(replacement, new Int32Array([18, 0]).buffer);
+  assert.equal(probe.summarize(replacement), null);
+
+  const wide = createFastFrameWindow();
+  for (const frame of [10, 1210]) wide.record(original, new Int32Array([frame, 0]).buffer);
+  assert.equal(wide.summarize(original), null);
+});
 
 // Delivered messages, as [time, label, data], by stepping the clock through every wake.
 const run = (net, l, until) => {
