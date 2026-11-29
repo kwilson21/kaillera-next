@@ -31,6 +31,7 @@ import { Result, Schema } from 'effect';
 import { GameMode, RenegotiateRequest } from './protocol.ts';
 import { issueFinder, type WirePayload } from './wire.ts';
 import { CHECKPOINT_MESSAGE, decodeCheckpoint } from './checkpoint-wire.ts';
+import { PACKED_DIGEST_TYPE, PackedDesyncDigest } from './desync-digest.ts';
 import { decodeOwnerProof, OWNER_PROOF_REPLY, OWNER_PROOF_REQUEST } from './owner-proof-wire.ts';
 
 // ── control strings ─────────────────────────────────────────────────────────
@@ -233,6 +234,7 @@ const JSON_MESSAGES = {
     'delay-pong': DelayProbe,
     'lockstep-ready': LockstepReady,
     digest: Digest,
+    [PACKED_DIGEST_TYPE]: PackedDesyncDigest,
     'rom-accepted': Empty,
     // Sent over Socket.IO today; the channel still reads them.
     'save-state': SaveState,

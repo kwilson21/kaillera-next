@@ -199,3 +199,47 @@ module desync_digest_worker_replay {
 module desync_digest_current {
   import desync_digest(REPORT_CONFIRMED = true, REPLAY_REWRITES = true, SKIP_UNSIMULATED = true, WITH_WORKER_REPLAY = false).*
 }
+
+// The ordered channel's delay probe advertises which digest format its
+// receiver understands. A replacement channel starts in the legacy format.
+module desync_digest_wire_model {
+  const CHANNEL_SCOPED: bool
+  var channel: int
+  var capable: bool
+  var advertised: Set[int]
+  var unreadable: bool
+
+  action init = all {
+    channel' = 0, capable' = true, advertised' = Set(), unreadable' = false,
+  }
+  action advertise = all {
+    capable, advertised' = advertised.union(Set(channel)),
+    channel' = channel, capable' = capable, unreadable' = unreadable,
+  }
+  action replace(nextCapable: bool): bool = all {
+    channel < 2, channel' = channel + 1, capable' = nextCapable,
+    advertised' = advertised, unreadable' = unreadable,
+  }
+  val compact = if (CHANNEL_SCOPED) advertised.contains(channel) else advertised.size() > 0
+  action send = all {
+    channel' = channel, capable' = capable, advertised' = advertised,
+    unreadable' = (unreadable or (compact and not(capable))),
+  }
+  action step = any { advertise, replace(true), replace(false), send }
+  val everyDigestIsReadable = not(unreadable)
+
+  run startsWithLegacyTest = init.then(send).expect(not(compact) and everyDigestIsReadable)
+  run capabilityEnablesCompactTest = init.then(advertise).then(send).expect(compact and everyDigestIsReadable)
+  run replacementNeedsItsOwnCapabilityTest = init.then(advertise).then(replace(false)).then(send)
+    .expect(everyDigestIsReadable == CHANNEL_SCOPED)
+  run replacementCanAdvertiseTest = init.then(advertise).then(replace(true)).then(advertise).then(send)
+    .expect(compact and everyDigestIsReadable)
+}
+
+module desync_digest_wire_unscoped {
+  import desync_digest_wire_model(CHANNEL_SCOPED = false).*
+}
+
+module desync_digest_wire_current {
+  import desync_digest_wire_model(CHANNEL_SCOPED = true).*
+}
