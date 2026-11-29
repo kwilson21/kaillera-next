@@ -132,6 +132,17 @@ Four wider-jitter runs at 44 ms one-way with up to 94 ms extra jitter matched 4,
 
 A separate fixed-delay sweep on the earlier tail-jitter profile compared Auto at five frames against four fixed frames. All four runs sustained 60 fps on both peers and matched 4,313 finalized frames with full coverage. Total replay work changed from 121 to 126 steps on seed 6821 and from 103 to 129 on seed 6822. Four frames removed 16.7 ms of configured delay. Neither pair measures display latency or visible correction frequency.
 
+On a loopback test with scripted play, add `--presentation-timing` to the matrix to compare how each setting affects the local capture video's submission intervals. The lab reuses the canvas cadence probe during the battle and closes its track before reporting. It keeps only callback counts, recent gap p95 and worst gap. The video stays on the lab page. The probe can affect scheduling, and its callbacks measure the local capture video rather than controller-to-display latency or individual visible corrections. Use the same probe in both configurations and check callback loss alongside the intervals.
+
+Four native-rendering tail-jitter trials matched 4,311 finalized frames with full coverage and sustained 60 fps on both peers. Values below show Auto versus four frames. The timing columns use the higher of the two peers' measured gaps, and counts sum both peers.
+
+| Seed | Delay frames | Replay steps | p95 capture gap (ms) | Maximum capture gap (ms) | Missed callbacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6848 | 7 / 4 | 134 / 171 | 23.52 / 21.20 | 39.57 / 36.09 | 16 / 14 |
+| 6849 | 6 / 4 | 77 / 170 | 20.58 / 21.16 | 29.02 / 36.18 | 2 / 18 |
+
+Four frames reduced configured input delay by 50 ms and 33.3 ms. Capture cadence improved in the first pair and regressed in the second. Replay work rose in both. The experiment measures a presentation trade-off, and the increased missed callbacks in the second pair weaken the p95 comparison. Reproduce on other devices and measure controller-to-display latency before choosing a policy.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
