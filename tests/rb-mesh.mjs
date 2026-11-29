@@ -184,6 +184,12 @@
  * SCREEN_SIZE: set the core's 4:3 render size, for example 320x240. Omit
  *   it to use the game's default. The summary records each peer's core
  *   setting, and an explicit request must apply on every peer.
+ * REMOTE_BROWSER is the endpoint returned by chromium.launchServer() on the
+ *   second test machine. REMOTE_SLOTS lists its zero-based player slots,
+ *   for example 1,3.
+ *   KN_URL must reach the same game server from both machines. Use the same
+ *   Playwright version on both. The runner uploads KN_ROM to the browsers.
+ * BATTLE_SEED fixes the generated battle inputs for repeated comparisons.
  *
  * Each page reads a frame's hashes its engine's rollback window + 1 frames
  * behind the newest frame, the first frame no rollback can rewrite
@@ -213,6 +219,7 @@
  */
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
@@ -235,6 +242,7 @@ const LAT = Number(process.env.LAT || 50);
 const JITTER = Number(process.env.JITTER || 0);
 const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
+const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
 const MENU_TIMEOUT_S = Number(process.env.MENU_TIMEOUT_S || 1800);
 const MISSING_RECIPIENT = process.env.MISSING_RECIPIENT === '1';
 const MISSING_RECIPIENT_SLOT = Number(process.env.MISSING_RECIPIENT_SLOT || PLAYERS - 1);
@@ -269,6 +277,9 @@ const OUT = process.env.OUT || '/tmp/rb-mesh';
 const HEADLESS = process.env.HEADED !== '1';
 const CHROMIUM_GPU = process.env.CHROMIUM_GPU === '1';
 const SCREEN_SIZE = process.env.SCREEN_SIZE || null;
+const REMOTE_BROWSER = process.env.REMOTE_BROWSER;
+const remoteSlotsArg = process.env.REMOTE_SLOTS || '';
+const remoteSlots = new Set(remoteSlotsArg ? remoteSlotsArg.split(',').map(Number) : []);
 // The guest's own deadline on a resync request (netplay-rollback.js).
 const RESYNC_REQUEST_TIMEOUT_MS = 8000;
 // The held answer, then its catch-up.
@@ -297,7 +308,10 @@ if (
 )
   fail(`ROSTER_HOLD_SLOT=${process.env.ROSTER_HOLD_SLOT} invalid: a guest's slot other than the removed one`);
 if (!ROM || !fs.existsSync(ROM)) fail('KN_ROM must name the ROM file');
-if (![3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 3 or 4`);
+if (![2, 3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 2, 3, or 4`);
+if (LATE_JOIN && STARTERS < 2) fail('LATE_JOIN requires at least two starting players');
+if (PLAYERS === 2 && (FOLLOW_UP_RECIPIENT || RECOVERY_BYSTANDER || DROP_LINK))
+  fail('FOLLOW_UP_RECIPIENT, RECOVERY_BYSTANDER, and DROP_LINK require three or four players');
 if (LATE_JOIN_DROP_STATE && !LATE_JOIN) fail('LATE_JOIN_DROP_STATE requires LATE_JOIN=1');
 if (LATE_JOIN && (MISSING_RECIPIENT || FOLLOW_UP_RECIPIENT || CATCH_UP_MS || RECOVERY_BYSTANDER || DROP_LINK))
   fail('LATE_JOIN is a run of its own');
@@ -310,8 +324,21 @@ if (CANVAS_CADENCE_SLOT !== undefined) {
 const BROWSERS = process.env.BROWSERS?.split(',') ?? Array.from({ length: PLAYERS }, () => 'chromium');
 if (BROWSERS.length !== PLAYERS || BROWSERS.some((name) => name !== 'chromium' && name !== 'webkit'))
   fail('BROWSERS requires one chromium or webkit entry per player');
+if (!!REMOTE_BROWSER !== remoteSlots.size > 0)
+  fail('REMOTE_BROWSER and REMOTE_SLOTS are both required for a split-host run');
+if (
+  remoteSlots.size &&
+  (!/^\d+(,\d+)*$/.test(remoteSlotsArg) ||
+    remoteSlots.size >= PLAYERS ||
+    [...remoteSlots].some((slot) => BROWSERS[slot] !== 'chromium'))
+) {
+  fail('REMOTE_SLOTS must name remote Chromium player slots and leave at least one local player');
+}
 if (SCREEN_SIZE && !/^\d+x\d+$/.test(SCREEN_SIZE))
   fail(`SCREEN_SIZE=${SCREEN_SIZE} invalid: WIDTHxHEIGHT, e.g. 320x240`);
+if (BATTLE_SEED !== null && !(Number.isInteger(BATTLE_SEED) && BATTLE_SEED >= 0 && BATTLE_SEED <= 0xffffffff)) {
+  fail('BATTLE_SEED must be an unsigned 32-bit integer');
+}
 for (const [name, v] of Object.entries({ LAT, JITTER, LINK_KBPS, BATTLE_SECONDS, MENU_TIMEOUT_S, CATCH_UP_MS })) {
   if (!(Number.isFinite(v) && v >= 0)) fail(`${name}=${process.env[name]} invalid: a finite number >= 0`);
 }
@@ -378,14 +405,27 @@ if (
   );
 fs.mkdirSync(OUT, { recursive: true });
 
-await requireCurrentBundle(fileURLToPath(new globalThis.URL('..', import.meta.url)), URL);
+const repoRoot = fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(repoRoot, URL);
+
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const verifiedScripts = Object.fromEntries(
+  ['/static/dist/kn-core.js', '/static/netplay-rollback.js'].map((path) => [
+    path,
+    sha256(fs.readFileSync(new globalThis.URL(`../web${path}`, import.meta.url))),
+  ]),
+);
 
 const room = 'MS' + Math.random().toString(36).slice(2, 8).toUpperCase();
 const browsers = new Map();
+const browserKey = (slot) => (remoteSlots.has(slot) ? 'remote-chromium' : BROWSERS[slot]);
+if (REMOTE_BROWSER) {
+  browsers.set('remote-chromium', await chromium.connect(REMOTE_BROWSER, { timeout: 15000 }));
+}
 const chromiumArgs = ['--autoplay-policy=no-user-gesture-required'];
 if (CHROMIUM_GPU) chromiumArgs.push('--enable-gpu');
 else chromiumArgs.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
-for (const name of new Set(BROWSERS)) {
+for (const name of new Set(BROWSERS.filter((_, slot) => !remoteSlots.has(slot)))) {
   const browser =
     name === 'webkit'
       ? await webkit.launch({ headless: HEADLESS })
@@ -395,6 +435,18 @@ for (const name of new Set(BROWSERS)) {
           args: chromiumArgs,
         });
   browsers.set(name, browser);
+}
+
+const renderers = new Map();
+for (const [name, browser] of browsers) {
+  if (name === 'webkit') continue;
+  const session = await browser.newBrowserCDPSession();
+  try {
+    const { gpu } = await session.send('SystemInfo.getInfo');
+    renderers.set(name, gpu.auxAttributes?.glRenderer ?? null);
+  } finally {
+    await session.detach();
+  }
 }
 
 const mkPage = async (name, browser) => {
@@ -469,20 +521,31 @@ const mkPage = async (name, browser) => {
 
 const pages = [];
 const openPlayer = async (i, beforeNavigate) => {
-  const page = await mkPage(`P${i + 1}`, browsers.get(BROWSERS[i]));
+  const page = await mkPage(`P${i + 1}`, browsers.get(browserKey(i)));
   const host = i === 0 ? '&host=1&mode=rollback' : '';
   const cadence = String(i) === CANVAS_CADENCE_SLOT ? '&canvasCadence=1' : '';
   await beforeNavigate?.(page);
-  await page.goto(`${URL}/play.html?room=${room}${host}&name=P${i + 1}${cadence}${QUERY}`);
+  await Promise.all([
+    ...Object.entries(verifiedScripts).map(async ([path, expected]) => {
+      const response = await page.waitForResponse(
+        (res) => res.request().resourceType() === 'script' && new globalThis.URL(res.url()).pathname === path,
+      );
+      if (!response.ok() || sha256(await response.body()) !== expected) {
+        fail(`P${i + 1} loaded a different ${path} from this checkout`);
+      }
+    }),
+    page.goto(`${URL}/play.html?room=${room}${host}&name=P${i + 1}${cadence}${QUERY}`),
+  ]);
   return page;
 };
+const uploadRom = (page) => page.locator("#rom-drop input[type='file']").setInputFiles(ROM);
 for (let i = 0; i < STARTERS; i++) {
   const page = await openPlayer(i);
   await page.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
   pages.push(page);
 }
 const host = pages[0];
-for (const p of pages) await p.locator("#rom-drop input[type='file']").setInputFiles(ROM);
+for (const page of pages) await uploadRom(page);
 await host.waitForSelector('#start-btn:not([disabled])', { timeout: 120000 });
 await host.selectOption('#mode-select', 'rollback');
 await host.waitForSelector('#start-btn:not([disabled])', { timeout: 20000 });
@@ -525,7 +588,7 @@ const install = async (p, slot) => {
   await p.addScriptTag({ url: `${URL}/static/ssb64-menu-autopilot.js` });
   await p.evaluate(trackHashLag);
   await p.evaluate(
-    ({ slot, players, anyFighter, rdram }) => {
+    ({ slot, players, anyFighter, rdram, battleSeed }) => {
       const W = (window.__mesh = {
         slot,
         hashes: {},
@@ -550,6 +613,14 @@ const install = async (p, slot) => {
       let until = 0;
       let btnCool = 0;
       let btnHeld = 0;
+      let battleRandomState = (battleSeed + slot) >>> 0;
+      const battleRandom =
+        battleSeed === null
+          ? Math.random
+          : () => {
+              battleRandomState = (Math.imul(battleRandomState, 1664525) + 1013904223) >>> 0;
+              return battleRandomState / 0x100000000;
+            };
       const BTN = [0, 1, 6, 7]; // A, B, D-left, D-right (no START)
       const orig = window.KNShared.readLocalInput.bind(window.KNShared);
       window.KNShared.readLocalInput = (s, keyMap, heldKeys) => {
@@ -583,15 +654,15 @@ const install = async (p, slot) => {
         // MISSING_RECIPIENT_PERMANENT: the target walks left and right, never neutral.
         if (W.against === 'pace') return { buttons: 0, lx: Math.floor(f / 30) % 2 ? 70 : -70, ly: 0, cx: 0, cy: 0 };
         if (f >= until) {
-          const r = Math.random();
+          const r = battleRandom();
           held = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-          if (r < 0.35) held.lx = Math.random() < 0.5 ? -70 : 70;
-          else if (r < 0.55) held.buttons = 1 << BTN[(Math.random() * BTN.length) | 0];
+          if (r < 0.35) held.lx = battleRandom() < 0.5 ? -70 : 70;
+          else if (r < 0.55) held.buttons = 1 << BTN[(battleRandom() * BTN.length) | 0];
           else if (r < 0.7) {
-            held.lx = Math.random() < 0.5 ? -50 : 50;
+            held.lx = battleRandom() < 0.5 ? -50 : 50;
             held.buttons = 1;
           } else if (r < 0.8) held.ly = -70;
-          until = f + 8 + ((Math.random() * 40) | 0);
+          until = f + 8 + ((battleRandom() * 40) | 0);
         }
         return held;
       };
@@ -655,7 +726,7 @@ const install = async (p, slot) => {
         return r;
       };
     },
-    { slot, players: STARTERS, anyFighter, rdram: RECOVERY_BYSTANDER },
+    { slot, players: STARTERS, anyFighter, rdram: RECOVERY_BYSTANDER, battleSeed: BATTLE_SEED },
   );
 };
 for (let i = 0; i < STARTERS; i++) await install(pages[i], i);
@@ -715,7 +786,7 @@ if (LATE_JOIN) {
     });
   });
   await joiner.waitForSelector('#rom-drop', { state: 'visible', timeout: 30000 });
-  await joiner.locator("#rom-drop input[type='file']").setInputFiles(ROM);
+  await uploadRom(joiner);
   const readyBy = Date.now() + 120000;
   while (!(await joiner.evaluate(() => window.NetplayRollback?.getHudCounters?.()?.currentFrame > 0))) {
     if (Date.now() >= readyBy) fail('late joiner never advanced');
@@ -1640,6 +1711,28 @@ const P = await Promise.all(
     }))),
     sync: await syncLogOf(p, RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect'),
   })),
+);
+const selectedRoutes = await Promise.all(
+  pages.map((page) =>
+    page.evaluate(async () => {
+      const peers = Object.values(window.KNState?.peers ?? {}).filter((peer) => peer.pc);
+      return Promise.all(
+        peers.map(async (peer) => {
+          const stats = await peer.pc.getStats().catch(() => null);
+          const transport = stats && [...stats.values()].find((entry) => entry.type === 'transport');
+          const pair = transport && stats.get(transport.selectedCandidatePairId);
+          const local = pair && stats.get(pair.localCandidateId);
+          const remote = pair && stats.get(pair.remoteCandidateId);
+          return {
+            slot: peer.slot,
+            local: local?.candidateType ?? null,
+            remote: remote?.candidateType ?? null,
+            protocol: local?.protocol ?? null,
+          };
+        }),
+      );
+    }),
+  ),
 );
 P.forEach((x, i) => {
   fs.writeFileSync(`${OUT}/p${i + 1}-sync.txt`, x.sync);
@@ -2592,6 +2685,12 @@ const summary = {
   room,
   players: PLAYERS,
   browsers: BROWSERS,
+  battleSeed: BATTLE_SEED,
+  verifiedScripts,
+  remoteSlots: [...remoteSlots],
+  browserVersions: P.map((_, slot) => browsers.get(browserKey(slot)).version()),
+  graphicsRenderers: P.map((_, slot) => renderers.get(browserKey(slot)) ?? null),
+  selectedRoutes,
   chromiumGpuRequested: CHROMIUM_GPU,
   latencyMs: LAT,
   jitterMs: JITTER,
