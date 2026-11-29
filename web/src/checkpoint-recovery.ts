@@ -18,6 +18,10 @@ const PERIOD = 128;
 const MAX_DELAY = 16;
 const RECOVERY_POLL_MS = 16;
 const RECOVERY_BASE_MS = 20000;
+// Four players can share the server's 60 data messages per second limit.
+// Each batch sends to at most three recipients. Two batches per sender
+// in a second leave room for the freeze, install, and release messages.
+const JOURNAL_BATCH_INTERVAL_MS = 550;
 const REPLAY_BUDGET_MS_PER_FRAME = 20;
 type Member = Readonly<{ slot: number; sid: string }>;
 type Snapshot = {
@@ -95,6 +99,8 @@ export class CheckpointRecovery {
   private firstInputs = new Map<number, Input>();
   private cursor = 0;
   private minTag = 0;
+  private journalTag = 0;
+  private nextJournalAt = 0;
   private freezeExpires = 0;
   private expires = 0;
   private lastDecisionAsk = 0;
@@ -287,6 +293,8 @@ export class CheckpointRecovery {
     this.firstInputs.clear();
     this.waitingForDecision = false;
     this.minTag = Math.max(0, run.c - MAX_DELAY);
+    this.journalTag = this.minTag;
+    this.nextJournalAt = 0;
     this.cursor = run.c;
     this.actor.send({ type: 'FREEZE' });
     this.armClock();
@@ -434,16 +442,21 @@ export class CheckpointRecovery {
     this.actor.send({ type: 'STOP' });
     this.stopped.add(this.self);
     this.send('frozen', {}, run);
-    for (let start = this.minTag; start < run.r; start += BATCH_SIZE) {
-      const values: Input[] = [];
-      for (let t = start; t < Math.min(start + BATCH_SIZE, run.r); t++) {
-        const v = this.journal.owner(t);
-        if (!v) return this.fail('missing authored tag ' + t);
-        this.add(this.self, t, v);
-        values.push(v);
-      }
-      this.send('journal', { owner: this.self, start, values }, run);
+  }
+  private sendJournalBatch(run: Run, now: number) {
+    const start = this.journalTag;
+    if (start >= run.r || now < this.nextJournalAt) return;
+    const end = Math.min(start + BATCH_SIZE, run.r);
+    const values: Input[] = [];
+    for (let t = start; t < end; t++) {
+      const v = this.journal.owner(t);
+      if (!v) return this.fail('missing authored tag ' + t);
+      this.add(this.self, t, v);
+      values.push(v);
     }
+    this.send('journal', { owner: this.self, start, values }, run);
+    this.journalTag = end;
+    this.nextJournalAt = performance.now() + JOURNAL_BATCH_INTERVAL_MS;
   }
   private replayFrame(f: number): ReplayFrame | null {
     const step = this.journal.step(f);
@@ -462,11 +475,8 @@ export class CheckpointRecovery {
       return;
     }
     const deadline = this.phase === 'approaching' || this.phase === 'frozen' ? this.freezeExpires : this.expires;
-    if (
-      this.phase !== 'committed' &&
-      (this.self === 0 || this.phase !== 'installed') &&
-      performance.now() >= deadline
-    ) {
+    const now = performance.now();
+    if (this.phase !== 'committed' && (this.self === 0 || this.phase !== 'installed') && now >= deadline) {
       this.fail('deadline');
       return;
     }
@@ -479,6 +489,7 @@ export class CheckpointRecovery {
       }
       this.freeze(run);
     }
+    if (this.phase === 'frozen') this.sendJournalBatch(run, now);
     if (
       this.phase === 'frozen' &&
       this.stopped.size === this.slots.length &&
@@ -509,6 +520,7 @@ export class CheckpointRecovery {
         }
         this.installedState = state;
         this.actor.send({ type: 'VERIFY' });
+        this.lastDecisionAsk = performance.now();
         const history = Array.from({ length: run.r - run.c }, (_, i) => this.replayFrame(run.c + i));
         void Promise.all([stateDigest(state), digestRecord([this.port.delay(), history])])
           .then(async ([digest, h]) => {
