@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+
+test('fast delivery pairs each sender with the opposite receiver and preserves window skew', () => {
+  const host = { startMs: 100, endMs: 1100, sent: 63, received: 67 };
+  const guest = { startMs: 102, endMs: 1108, sent: 66, received: 60 };
+  assert.deepEqual(compareFastDelivery(host, guest), {
+    startSkewMs: 2,
+    endSkewMs: 8,
+    hostToGuest: { sent: 63, received: 60 },
+    guestToHost: { sent: 66, received: 67 },
+  });
+  assert.equal(compareFastDelivery(host, null), null);
+  assert.equal(compareFastDelivery(host, { ...guest, received: -1 }), null);
+});
 
 test('quality uses only future symptoms to label the early observation', () => {
   const earlyRtt = { samples: 20, p50Ms: 12, p95Ms: 15 };

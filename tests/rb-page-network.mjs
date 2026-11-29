@@ -109,9 +109,13 @@ export const networkInitScript = (
     random: seed === null ? Math.random : createSeededRandom(seed),
   });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
+  const playerPeer = () =>
+    Object.values(window.NetplayRollback?._getPeers() ?? {}).find(
+      (entry) => Number.isInteger(entry.slot) && entry.slot >= 0,
+    );
   if (forceRelay) {
     window.__knLink.packetRelayPath = async () => {
-      const peer = Object.values(window.NetplayRollback?._getPeers() ?? {}).find((entry) => entry.slot >= 0);
+      const peer = playerPeer();
       if (!peer?.pc) return null;
       const report = await peer.pc.getStats();
       const transport = [...report.values()].find((item) => item.type === 'transport' && item.selectedCandidatePairId);
@@ -121,6 +125,39 @@ export const networkInitScript = (
         localType: report.get(pair.localCandidateId)?.candidateType ?? null,
         remoteType: report.get(pair.remoteCandidateId)?.candidateType ?? null,
         iceRttMs: Number.isFinite(pair.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null,
+      };
+    };
+  }
+  if (forceRelay && measureArrival) {
+    const readFastCounters = async () => {
+      const peer = playerPeer();
+      const channel = peer?.rbDc;
+      if (!peer?.pc || channel?.readyState !== 'open' || channel.ordered || channel.maxRetransmits !== 0) return null;
+      const report = await peer.pc.getStats();
+      const stats = [...report.values()].find(
+        (item) =>
+          item.type === 'data-channel' && item.label === channel.label && item.dataChannelIdentifier === channel.id,
+      );
+      if (peer.rbDc !== channel || channel.readyState !== 'open' || !stats) return null;
+      return {
+        channel,
+        timeMs: performance.timeOrigin + performance.now(),
+        sent: stats.messagesSent,
+        received: stats.messagesReceived,
+      };
+    };
+    let fastStart;
+    window.__knLink.markFastCounters = async () => {
+      fastStart = await readFastCounters();
+    };
+    window.__knLink.fastCounterDeltas = async () => {
+      const end = await readFastCounters();
+      if (!fastStart || !end || fastStart.channel !== end.channel) return null;
+      return {
+        startMs: fastStart.timeMs,
+        endMs: end.timeMs,
+        sent: end.sent - fastStart.sent,
+        received: end.received - fastStart.received,
       };
     };
   }

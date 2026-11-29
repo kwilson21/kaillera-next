@@ -721,7 +721,7 @@ import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
 import { recommendDelayAtStart } from './adaptive-delay-policy.mjs';
-import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
   observerDbNote,
@@ -2356,7 +2356,8 @@ const install = async (p, role) => {
           };
         };
       }
-      window.__tp.markFpsWindowStart = () => {
+      window.__tp.markFpsWindowStart = async () => {
+        await window.__knLink.markFastCounters?.();
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
         window.__knLink.armInputFault?.();
@@ -2766,7 +2767,7 @@ if (inBattle) {
       Promise.all([
         guest.evaluate(() => {
           window.__knThrottle = true;
-          window.__tp.markFpsWindowStart();
+          return window.__tp.markFpsWindowStart();
         }),
         host.evaluate(() => window.__tp.markFpsWindowStart()),
       ]).then(
@@ -3827,7 +3828,10 @@ if (inBattle) {
       [host, guest].map((page) =>
         page.evaluate(async () => {
           const W = window.__tp;
-          const relayPath = await window.__knLink.packetRelayPath?.();
+          const [relayPath, fastCounters] = await Promise.all([
+            window.__knLink.packetRelayPath?.(),
+            window.__knLink.fastCounterDeltas?.(),
+          ]);
           const at = performance.now();
           const profile = window.__knTickProfile ?? [];
           const samples = profile.filter((tick) => tick.at >= W.fpsWindowStart.t).length;
@@ -3838,6 +3842,7 @@ if (inBattle) {
             snapshot: W.networkSnapshot(),
             arrivalGaps: window.__knLink.inputArrival.summarize(),
             relayPath,
+            fastCounters,
             normalStepP95Ms: summary?.normal.step.p95 ?? null,
             timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
           };
@@ -5156,6 +5161,12 @@ if (NETWORK_BASELINE) {
   };
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (QUALITY_WINDOWS) {
+    if (BENCH_PACKET_RELAY) {
+      summary.networkBaseline.fastDelivery = compareFastDelivery(
+        H.networkBaseline?.midpoint?.fastCounters,
+        G.networkBaseline?.midpoint?.fastCounters,
+      );
+    }
     summary.networkBaseline.qualityWindows = Object.fromEntries(
       Object.entries({ host: H, guest: G }).map(([role, peer]) => {
         const window = networkQualityWindow(peer);

@@ -200,6 +200,19 @@ The two real-ROM peers ran Chromium 158 on one Apple Silicon Mac. The midpoint I
 
 The observed packet loss barely changed the ICE RTT. Use the RTT as a timing feature. Host contention varied substantially across the six trials, with high normal-step tail costs even on the steady link. Both steady-link windows received Poor under the current outcome rule, making this batch unsuitable for fitting or attributing fps changes to the network. Repeat with a quiet device baseline and measure sender cadence alongside received delivery before another fit.
 
+The next trial set paired native `messagesSent` and `messagesReceived` counts for both directions of the same unordered, zero-retransmit data channel. The lab samples at battle start and at the observation midpoint and keeps only directional deltas and read-completion skew. Replaced channels and invalid counters yield a missing observation. Use the counts as a fast-channel delivery signal. Messages in flight at either boundary can shift the result, including cases where received exceeds sent. [WebRTC DataChannel statistics](https://www.w3.org/TR/webrtc-stats/#rtcdatachannelstats-dict*)
+
+| Seed 6813 condition | Relay egress drops | Fast messages sent / received across both directions | Largest paired read skew |
+| --- | ---: | ---: | ---: |
+| 20 ms, first control | 0 | 1,021 / 1,028 | 65.60 ms |
+| 20 ms, random loss | 327 | 1,033 / 1,020 | 0.05 ms |
+| 20 ms, 4× guest slowdown | 0 | 915 / 917 | 6.28 ms |
+| 20 ms, burst loss | 416 | 1,267 / 1,230 | 3.81 ms |
+| 60 ms, 35 ms jitter | 0 | 1,266 / 1,263 | 0.48 ms |
+| 20 ms, repeat control | 0 | 991 / 992 | 0.91 ms |
+
+All six matched 6,389 finalized battle frames with full coverage. The random and burst conditions showed 1.26% and 2.92% message shortfalls. The jitter condition showed 0.24%, and the throttled guest sent fewer messages than the host while both receive counts tracked the corresponding sender counts. Replicate with more seeds and use the browser's stats sampling clock to check the effect of callback delay. These paired counts are available to the local lab. A live classifier would need evidence it can get from one browser or an explicitly designed peer measurement.
+
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
 ## Milestones and acceptance
