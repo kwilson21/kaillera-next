@@ -201,3 +201,21 @@ module checkpoint_journal_retry {
   run repeatedLossKeepsReceiptOutstandingTest = init.then(send(true)).then(send(false)).then(install)
     .then(send(true)).then(send(false)).expect(safe and not(committed) and received == Set(0))
 }
+
+module checkpoint_release_pacing {
+  pure val RELEASE_FRAME = 1171
+  pure val PRE_FREEZE_FRAMES = Set(1163, 1167, 1170)
+  pure def confirmedFrame(previous: int, verified: bool, phantom: bool): int =
+    if (verified and not(phantom)) RELEASE_FRAME else previous
+
+  run verifiedFirstInputsAdvancePacingTest = {
+    val localFrame = RELEASE_FRAME + 1
+    assert(PRE_FREEZE_FRAMES.forall(remote => localFrame - confirmedFrame(remote, true, false) == 1))
+  }
+
+  run savedMatchPlaceholdersLeavePacingAloneTest =
+    assert(PRE_FREEZE_FRAMES.forall(remote => confirmedFrame(remote, false, false) == remote))
+
+  run phantomRecoversOnFirstLiveInputTest =
+    assert(RELEASE_FRAME > confirmedFrame(1163, true, true))
+}
