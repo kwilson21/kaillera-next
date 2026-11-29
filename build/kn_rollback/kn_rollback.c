@@ -34,6 +34,7 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#include "kn_neural_prediction.h"
 #endif
 
 /* Global flag: when set, gen_interrupt() in the core skips non-essential
@@ -1406,6 +1407,20 @@ static kn_input_t rb_predict_input(int s, int tag) {
     p.ly = chosen[2];
     p.cx = chosen[3];
     p.cy = chosen[4];
+#elif defined(__EMSCRIPTEN__)
+    if (kn_neural_enabled) {
+        const kn_input_t *last = &rb.last_known[s];
+        const kn_input_t *previous = &rb.prev_known[s];
+        const int recent[5] = {last->buttons, last->lx, last->ly, last->cx, last->cy};
+        const int earlier[5] = {previous->buttons, previous->lx, previous->ly, previous->cx, previous->cy};
+        int chosen[5] = {p.buttons, p.lx, p.ly, p.cx, p.cy};
+        kn_neural_predict(tag - last->frame, last->frame - previous->frame, recent, earlier, chosen);
+        p.buttons = chosen[0];
+        p.lx = chosen[1];
+        p.ly = chosen[2];
+        p.cx = chosen[3];
+        p.cy = chosen[4];
+    }
 #else
     (void)tag;
 #endif

@@ -214,6 +214,10 @@ if [ -d "${PATCHES_DIR}" ]; then
         echo "    Added true-rollback netcode WASM exports"
     fi
 
+    if grep -q "_kn_set_true_rollback" Makefile.emulatorjs && ! grep -q "_kn_configure_neural_predictor" Makefile.emulatorjs; then
+        sed -i 's|_kn_set_true_rollback,|_kn_set_true_rollback,_kn_neural_predictor_buffer,_kn_configure_neural_predictor,|' Makefile.emulatorjs
+    fi
+
     # Runtime delay update — JS sizes DELAY_FRAMES to RTT/2 + jitter live so
     # peer inputs land in front of the apply-frame deadline; no mispredict,
     # no rollback, no replay pause. Without these exports the C engine ignores
@@ -819,6 +823,7 @@ KNHLE_EOF
     echo "    Installing kn_rollback.c/h..."
     cp "${SCRIPT_DIR}/kn_rollback/kn_rollback.c" mupen64plus-core/src/main/kn_rollback.c
     cp "${SCRIPT_DIR}/kn_rollback/kn_rollback.h" mupen64plus-core/src/main/kn_rollback.h
+    cp "${SCRIPT_DIR}/kn_rollback/kn_neural_prediction.h" "${SCRIPT_DIR}/kn_rollback/kn_prediction_policy.h" mupen64plus-core/src/main/
     cp "${SCRIPT_DIR}/kn_rollback/kn_gameplay_addrs.h" mupen64plus-core/src/main/kn_gameplay_addrs.h
 
     # 2026-04-29 rollback-engine OOB-throw localization probes (diagnostic).
