@@ -253,7 +253,10 @@ def main() -> int:
     parser.add_argument("--config", choices=CONFIGS, action="append", required=True)
     parser.add_argument("--seed", type=int, action="append", required=True)
     parser.add_argument("--seconds", type=int, default=16)
-    parser.add_argument("--quality-rig", help="local label for the device pair and hardware setup used for release comparison")
+    parser.add_argument(
+        "--quality-rig",
+        help="local label for the device pair and hardware setup used for release comparison",
+    )
     parser.add_argument("--order-seed", type=int, default=0)
     parser.add_argument("--quality-windows", action="store_true")
     parser.add_argument("--native-renderer", action="store_true")

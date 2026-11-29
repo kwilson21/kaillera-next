@@ -47,19 +47,19 @@ def matrix():
         "configs": {"dual-4": {}},
         "seeds": [1, 2, 3],
         "trials": [
-            dict(
-                profile="lan",
-                config="dual-4",
-                seed=seed,
-                exit=0,
-                hashes=dict(
-                    battleFramesCompared=550,
-                    battleCoverage=1,
-                    gameplayMismatches=0,
-                    gameStateMismatches=0,
-                ),
-                metrics={role: copy.deepcopy(peer) for role in ("host", "guest")},
-            )
+            {
+                "profile": "lan",
+                "config": "dual-4",
+                "seed": seed,
+                "exit": 0,
+                "hashes": {
+                    "battleFramesCompared": 550,
+                    "battleCoverage": 1,
+                    "gameplayMismatches": 0,
+                    "gameStateMismatches": 0,
+                },
+                "metrics": {role: copy.deepcopy(peer) for role in ("host", "guest")},
+            }
             for seed in (1, 2, 3)
         ],
     }
