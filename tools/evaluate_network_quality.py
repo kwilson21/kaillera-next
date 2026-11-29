@@ -328,6 +328,7 @@ def live_sessions(path):
             trial["exit"] != 0
             or trial.get("engine_error")
             or trial.get("harness_error")
+            or trial.get("fixture_error")
             or (hashes.get("battleCoverage") or 0) < 0.8
             or hashes.get("gameplayMismatches") != 0
             or hashes.get("gameStateMismatches") != 0

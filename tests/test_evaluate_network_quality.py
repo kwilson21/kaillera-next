@@ -75,6 +75,7 @@ def test_live_evaluation_excludes_integrity_failures(tmp_path):
                     passing,
                     {**passing, "engine_error": "serving another engine"},
                     {**passing, "harness_error": "changed the harness"},
+                    {**passing, "fixture_error": "changed the ROM"},
                     {
                         **passing,
                         "hashes": {**passing["hashes"], "gameStateMismatches": 1},
