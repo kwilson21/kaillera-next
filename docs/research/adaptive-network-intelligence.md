@@ -139,6 +139,12 @@ Four native-rendering tail-jitter trials matched 4,311 finalized frames with ful
 
 Four frames reduced configured input delay by 50 ms and 33.3 ms. Capture cadence improved in the first pair and regressed in the second. Replay work rose in both. The experiment measures a presentation trade-off, and the increased missed callbacks in the second pair weaken the p95 comparison. Reproduce on other devices and measure controller-to-display latency before choosing a policy.
 
+The local `--input-timing` comparison measures elapsed time between sampling a scripted A-button edge and the first forward tick that writes it at the negotiated delay. It uses the existing native input trace and keeps only matched and unmatched counts and latency percentiles. The temporary marks contain a frame number and local clock value. A run with recovery, failed rollback, or fewer than five matches per peer cannot qualify. This interval excludes device sampling before the browser and rendering after the input write.
+
+At tail-jitter seed 6860, both four- and six-frame native matches sustained 60 fps and matched 2,874 finalized frames with full coverage. At four frames the host and guest medians were 66.07 and 66.45 ms. At six frames they were 99.47 and 98.77 ms. Each configuration matched five host and seven guest edges with none unmatched. Four frames increased total replay steps from 123 to 161, while the higher capture-gap p95 moved from 22.43 to 20.18 ms in this pair.
+
+At tail-jitter seed 6861, Auto resolved to six frames. Fixed four measured 69.07 / 66.79 ms at the median, compared with 99.33 / 100.81 ms for Auto. All 28 edges matched, both matches held 60 fps, and all 2,875 finalized frames matched. Fixed four raised total replay steps from 125 to 147. Worse-peer capture-gap p95 was 20.58 ms at four and 24.00 ms at six. These two loopback pairs establish the sampling-to-write cost of the extra frames on this Mac.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
@@ -149,6 +155,17 @@ The first seed-4901 shadow and apply pairs used the current fixed-delay negotiat
 All four runs compared 3,342 finalized battle hashes with full coverage and no mismatches, failed rollbacks or resyncs. In the jitter pair the rule removed two frames from the applied run's own Auto calculation. The measured difference against its paired control was one frame because startup probes varied between runs. A separately selected fixed seven-frame delay held at seven on both peers with 640 finalized hashes matched.
 
 A first 50-second peer-disconnect run recovered but had 77.7% hash coverage, below the harness's 80% gate. At 75 seconds the shadow and applied runs both passed. The applied run held its five-frame start through guest reconnect and resync. Both runs matched all eligible finalized hashes, 3,409 at 86.4% coverage in shadow and 3,380 at 86.7% coverage with the rule. The harness excluded the proven disconnected windows. These checks support start and reconnect safety in that lab setup. Separate devices, late join and visible-correction measurements remain qualification gates.
+
+### Late-join delay agreement
+
+Run the existing mesh harness with `PLAYERS=3 LATE_JOIN=1 BATTLE_SEED=6811 BENCH_PACKET_RELAY=1 BENCH_DELAY_POLICY=shadow` against the same local relay. Repeat with `BENCH_DELAY_POLICY=apply`. The harness checks that every native engine init used the host's committed delay and that all active links used the relay, in addition to its applied-input and hash checks around admission.
+
+Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exercised fallback. All three engines used four frames, and both host–guest pairs matched all 150 finalized frames in the admission window in each run. Every peer applied 91 non-neutral tags from the late joiner.
+
+`BENCH_DELAY_FIXTURE=1` supplies a reproducible eligible observation to the same host decision before three real browser engines start. The policy proposed five frames from seven. The shadow run armed all three engines at seven and the apply run armed all three at five. Every host–guest pair matched all 150 admission frames in both runs. The apply run compared 2,913 battle frames with the starting guest and 943 with the late joiner. This tests the handoff after a reduction. The startup observation is supplied by the fixture, so the value of the policy on a measured path remains a separate experiment.
+
+The native-rendering repeat on the merged harness again armed all three engines at five frames and ran at 60 fps per player. The host compared 1,697 finalized battle frames with the starting guest and 1,394 with the late joiner, with full coverage and zero mismatches. Both pairs matched all 150 admission frames, and all peers agreed on 156 joiner input tags.
+
 ### Simulated selector comparison
 
 ```sh
@@ -287,7 +304,7 @@ The [TypeScript rules](../../web/src/play/network-quality.ts) consume the same a
 
 Run the local relay matrix with `--quality-windows --quality-refresh --native-renderer --packet-relay --seconds 30 --config dual-4 --seed 6862 --order-seed 6862` and profiles `lan`, `guest-cpu`, `starvation` and `blackout-shift`. The harness divides battle time into two observations and a later outcome. It resets the receive probe between observations while retaining the startup RTT for both. On the shift profile, the loss and ordered-channel hold begin only after both peers have recorded their first observation. The evaluator's `realRefresh` section applies the same pacing rule to each observation and scores both against the last interval. Use the receiver-feature dataset with `--fast-frame-gaps --cadence-floor 48`.
 
-All four seed-6862 matches passed, with 5,507 matching finalized frames at full coverage. The fresh rule scored 6 of 6 grades, compared with 4 of 6 from the earlier observation. Both withheld the two CPU controls and matched both Excellent and both Fair grades. The difference was the blackout. Both peers were near 60 fps before impairment, near 20 fps in the refreshed interval, and below 19 fps in the later outcome. Only the refreshed observations assigned both Poor grades. This is one link transition on one Mac. Repeat across independent paths and test window expiry and hysteresis before enabling a live grade.
+All four seed-6862 matches passed, with 5,507 matching finalized frames at full coverage. The fresh rule scored 6 of 6 grades, compared with 4 of 6 from the earlier observation. Both withheld the two CPU controls and matched both Excellent and both Fair grades. The difference was the blackout. Both peers were near 60 fps before impairment, near 20 fps in the refreshed interval, and below 19 fps in the later outcome. Only the refreshed observations assigned both Poor grades. The seed-6863 repeat matched all 2,765 finalized frames. Refresh matched 4 of 4 grades versus 2 of 4 for the earlier observation. The entire difference again came from the shifted blackout. Both seeds ran on the same Mac and relay. Independent path coverage, expiry, and hysteresis remain qualification checks.
 
 ## Milestones and acceptance
 
