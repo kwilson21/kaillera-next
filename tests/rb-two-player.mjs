@@ -3825,8 +3825,9 @@ if (inBattle) {
     await host.waitForTimeout(halfBattleMs);
     await Promise.all(
       [host, guest].map((page) =>
-        page.evaluate(() => {
+        page.evaluate(async () => {
           const W = window.__tp;
+          const relayPath = await window.__knLink.packetRelayPath?.();
           const at = performance.now();
           const profile = window.__knTickProfile ?? [];
           const samples = profile.filter((tick) => tick.at >= W.fpsWindowStart.t).length;
@@ -3836,6 +3837,7 @@ if (inBattle) {
             frame: W.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
             snapshot: W.networkSnapshot(),
             arrivalGaps: window.__knLink.inputArrival.summarize(),
+            relayPath,
             normalStepP95Ms: summary?.normal.step.p95 ?? null,
             timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
           };
@@ -4977,20 +4979,7 @@ const linkReport = (() => {
   };
 })();
 
-const packetRelayPath = (page) =>
-  page.evaluate(async () => {
-    const peer = Object.values(window.NetplayRollback?._getPeers() ?? {}).find((entry) => entry.slot >= 0);
-    if (!peer?.pc) return null;
-    const report = await peer.pc.getStats();
-    const transport = [...report.values()].find((item) => item.type === 'transport' && item.selectedCandidatePairId);
-    const pair = report.get(transport?.selectedCandidatePairId);
-    if (!pair) return null;
-    return {
-      localType: report.get(pair.localCandidateId)?.candidateType ?? null,
-      remoteType: report.get(pair.remoteCandidateId)?.candidateType ?? null,
-      iceRttMs: Number.isFinite(pair.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null,
-    };
-  });
+const packetRelayPath = (page) => page.evaluate(() => window.__knLink.packetRelayPath());
 const packetRelayPaths = BENCH_PACKET_RELAY ? await Promise.all([packetRelayPath(host), packetRelayPath(guest)]) : null;
 
 const networkBaselineOf = (peer, fps) => {
@@ -6008,8 +5997,12 @@ console.log(
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
+const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
 const packetRelayFailed =
-  packetRelayPaths && packetRelayPaths.some((path) => path?.localType !== 'relay' || path.remoteType !== 'relay');
+  packetRelayPaths &&
+  [...packetRelayPaths, ...observedRelayPaths].some(
+    (path) => path?.localType !== 'relay' || path.remoteType !== 'relay',
+  );
 if (packetRelayFailed) console.log('BENCH_PACKET_RELAY: both players must use nominated relay pairs');
 const delayRecommendationFailed =
   BENCH_DELAY_POLICY !== null &&

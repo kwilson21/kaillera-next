@@ -109,6 +109,21 @@ export const networkInitScript = (
     random: seed === null ? Math.random : createSeededRandom(seed),
   });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
+  if (forceRelay) {
+    window.__knLink.packetRelayPath = async () => {
+      const peer = Object.values(window.NetplayRollback?._getPeers() ?? {}).find((entry) => entry.slot >= 0);
+      if (!peer?.pc) return null;
+      const report = await peer.pc.getStats();
+      const transport = [...report.values()].find((item) => item.type === 'transport' && item.selectedCandidatePairId);
+      const pair = report.get(transport?.selectedCandidatePairId);
+      if (!pair) return null;
+      return {
+        localType: report.get(pair.localCandidateId)?.candidateType ?? null,
+        remoteType: report.get(pair.remoteCandidateId)?.candidateType ?? null,
+        iceRttMs: Number.isFinite(pair.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null,
+      };
+    };
+  }
   const fault = inputFault ? createInputFault(inputFault, createSeededRandom) : null;
   const arrival = measureArrival ? createInputArrivalProbe(() => performance.now()) : null;
   if (arrival) window.__knLink.inputArrival = arrival;

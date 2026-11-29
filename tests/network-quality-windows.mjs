@@ -63,6 +63,7 @@ export function networkQualityWindow(peer) {
     observation: {
       durationMs: observationMs,
       rtt: start.rtt,
+      ...(midpoint.relayPath && { iceRttMs: midpoint.relayPath.iceRttMs }),
       arrivalGaps: midpoint.arrivalGaps,
       normalStepP95Ms: midpoint.normalStepP95Ms,
       timingCoverage: midpoint.timingCoverage,
