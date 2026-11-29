@@ -322,6 +322,11 @@ next live frame. Each replayed frame uses its original input tag across delay
 changes. A rejected rewind leaves the active replay running.
 [Replay preemption model](../specs/replay_preemption.qnt) and
 [native regression tests](../tests/rollback-native/test_replay_preemption.py).
+The [native scenario runner](../tests/rollback-native/recovery_scenarios.py)
+checks the live frontier and saved timeline across seeded three-player input,
+replay and resync schedules. After `bash tests/rollback-native/build_native.sh`,
+run `python3 tests/rollback-native/recovery_scenarios.py --seed 24 --trials 64`.
+Save its JSON output and pass it to `--replay` to rerun the reduced failures.
 
 ### R5 — Pre-tick return value consistency
 
