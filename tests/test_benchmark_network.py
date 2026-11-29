@@ -55,7 +55,7 @@ def test_served_engine_rejects_bytes_that_disagree_with_the_core_address(served_
         benchmark.served_engine("http://localhost:27888")
 
 
-@pytest.mark.parametrize("changed", ["engine", "rom", "browser"])
+@pytest.mark.parametrize("changed", ["engine", "rom", "browser", "renderer", "relay"])
 def test_matrix_records_identity_and_stops_after_a_change(
     served_files, monkeypatch, tmp_path, changed
 ):
@@ -80,6 +80,9 @@ def test_matrix_records_identity_and_stops_after_a_change(
             "1",
             "--seed",
             "2",
+            *{"renderer": ["--native-renderer"], "relay": ["--packet-relay"]}.get(
+                changed, []
+            ),
         ],
     )
     monkeypatch.setattr(
@@ -101,12 +104,16 @@ def test_matrix_records_identity_and_stops_after_a_change(
             served_files["/static/netplay-rollback.js"] += b"changed"
         elif changed == "rom":
             rom.write_bytes(b"changed")
-        elif trial_count == 2:
+        elif changed == "browser" and trial_count == 2:
             version = "2"
-        return {
-            "exit": 0,
-            "metrics": {"browserBuilds": {"host": version, "guest": version}},
-        }
+        metrics = {"browserBuilds": {"host": version, "guest": version}}
+        if changed == "renderer":
+            metrics["chromiumRenderer"] = "native" if trial_count == 1 else "software"
+        if changed == "relay" and trial_count == 1:
+            metrics["packetRelayPaths"] = [
+                {"localType": "relay", "remoteType": "relay"}
+            ] * 2
+        return {"exit": 0, "metrics": metrics}
 
     monkeypatch.setattr(benchmark, "run_trial", run_trial)
     assert benchmark.main() == 1
@@ -123,11 +130,24 @@ def test_matrix_records_identity_and_stops_after_a_change(
             last["fixture_error"]
             == "The test ROM or Chromium executable changed during the matrix"
         )
-    else:
+    elif changed == "browser":
         assert trial_count == 2
         assert (
             last["fixture_error"]
             == "The launched browser build changed during the matrix"
+        )
+    elif changed == "renderer":
+        assert trial_count == 2
+        assert report["native_renderer"] is True
+        assert (
+            last["fixture_error"] == "The trial did not use native Chromium rendering"
+        )
+    else:
+        assert trial_count == 2
+        assert report["packet_relay"] is True
+        assert (
+            last["fixture_error"]
+            == "The trial did not use the two required relay paths"
         )
 
 

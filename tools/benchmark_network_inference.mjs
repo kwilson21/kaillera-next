@@ -8,6 +8,7 @@ const { positionals, values } = parseArgs({
   options: {
     browser: { type: 'string', default: 'chromium' },
     cpu: { type: 'string', default: '1' },
+    heap: { type: 'boolean', default: false },
   },
 });
 const cpuRate = Number(values.cpu);
@@ -16,9 +17,51 @@ if (
   !['chromium', 'webkit'].includes(values.browser) ||
   !Number.isFinite(cpuRate) ||
   cpuRate < 1 ||
-  (values.browser !== 'chromium' && cpuRate !== 1)
+  (values.browser !== 'chromium' && (cpuRate !== 1 || values.heap))
 ) {
-  throw new Error('Use models.json browser-cases.json [--browser chromium|webkit] [--cpu rate]');
+  throw new Error('Use models.json browser-cases.json [--browser chromium|webkit] [--cpu rate] [--heap]');
+}
+
+async function retainedModelHeap(browser, model) {
+  const copies = 4096;
+  const repeats = 5;
+  const encoded = JSON.stringify(model);
+  const samples = [];
+  for (let trial = 0; trial < repeats; trial++) {
+    const page = await browser.newPage();
+    try {
+      const cdp = await page.context().newCDPSession(page);
+      const heapBytes = async () => {
+        await cdp.send('HeapProfiler.collectGarbage');
+        return (await cdp.send('Runtime.getHeapUsage')).usedSize;
+      };
+      await page.evaluate(
+        ({ copies, encoded }) => {
+          // Allocate the holder and warm up parsing before measuring the baseline.
+          globalThis.modelCopies = Array.from({ length: copies }, () => null);
+          for (let count = 0; count < 64; count++) JSON.parse(encoded);
+        },
+        { copies, encoded },
+      );
+      const first = await heapBytes();
+      const baseline = await heapBytes();
+      await page.evaluate((encoded) => {
+        const models = globalThis.modelCopies;
+        for (let index = 0; index < models.length; index++) models[index] = JSON.parse(encoded);
+      }, encoded);
+      const loaded = await heapBytes();
+      await page.evaluate(() => globalThis.modelCopies.fill(null).length);
+      const released = await heapBytes();
+      samples.push({
+        baselineDriftBytesPerCopy: (baseline - first) / copies,
+        retainedBytesPerCopy: (loaded - released) / copies,
+        releaseDriftBytesPerCopy: (released - baseline) / copies,
+      });
+    } finally {
+      await page.close();
+    }
+  }
+  return { copiesPerTrial: copies, samples };
 }
 
 const [artifactBytes, vectorBytes] = await Promise.all(positionals.map((file) => readFile(file)));
@@ -86,6 +129,13 @@ try {
     },
     { models, cases: vectors.cases, scale: artifact.training.quantizationScale },
   );
+  if (values.heap) {
+    await page.close();
+    result.retainedModelHeap = {};
+    for (const [name, model] of Object.entries(artifact.models)) {
+      if (Object.keys(model).length) result.retainedModelHeap[name] = await retainedModelHeap(browser, model);
+    }
+  }
   console.log(
     JSON.stringify(
       {
