@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 from hashlib import sha256
 from itertools import product
 from pathlib import Path
 from random import Random
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {
@@ -46,6 +49,52 @@ CONFIGS = {
     "dual-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "dual"},
     "reliable-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "reliable"},
 }
+
+
+ENGINE_SCRIPTS = (
+    "/static/dist/kn-core.js",
+    "/static/netplay-rollback.js",
+    "/static/play.js",
+    "/static/core-redirector.js",
+    "/static/rollback-tick-worker.js",
+    "/static/rollback-shadow-worker.js",
+)
+CORE_MEMBERS = ("mupen64plus_next_libretro.js", "mupen64plus_next_libretro.wasm")
+
+
+def served_engine(base_url: str) -> dict:
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ):
+        raise ValueError("The network matrix requires a loopback server")
+
+    def read(path: str) -> bytes:
+        with urlopen(base_url.rstrip("/") + path, timeout=10) as response:
+            return response.read()
+
+    version = json.loads(read("/api/version"))["version"]
+    core = json.loads(read("/api/core-info"))
+    archive, worker = core.get("hash", ""), core.get("workerHash", "")
+    if not core.get("available") or not all(
+        re.fullmatch(r"[0-9a-f]{16}", digest) for digest in (archive, worker)
+    ):
+        raise ValueError("The server did not identify a complete Rollback core")
+
+    files = {path: sha256(read(path)).hexdigest() for path in ENGINE_SCRIPTS}
+    archive_path = f"/api/core-archive/{archive}"
+    worker_paths = [f"/api/core-worker/{worker}/{name}" for name in CORE_MEMBERS]
+    expected = [archive, *(core["workerFiles"][name] for name in CORE_MEMBERS)]
+    for path, digest in zip([archive_path, *worker_paths], expected, strict=True):
+        served = sha256(read(path)).hexdigest()
+        if served[:16] != digest:
+            raise ValueError(
+                f"Served core does not match its content address at {path}"
+            )
+        files[path] = served
+    return {"version": version, "sha256": files}
 
 
 def run_trial(
@@ -125,14 +174,21 @@ def main() -> int:
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
 
+    base_url = os.environ.get("KN_URL") or "http://localhost:27888"
+    try:
+        loaded_engine = served_engine(base_url)
+    except (OSError, ValueError, KeyError) as error:
+        parser.error(f"Cannot fingerprint the Rollback server: {error}")
+
     output = args.out.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
     ).strip()
     report = {
-        "version": 1,
-        "commit": commit,
+        "version": 2,
+        "harness_commit": commit,
+        "served_engine": loaded_engine,
         "trial_sources": {
             name: sha256((ROOT / name).read_bytes()).hexdigest()
             for name in TRIAL_SOURCES
@@ -153,8 +209,16 @@ def main() -> int:
     Random(args.order_seed).shuffle(trials)
     for profile, config, seed in trials:
         trial = run_trial(output, profile, config, seed, args.seconds)
+        try:
+            if served_engine(base_url) != loaded_engine:
+                trial["engine_error"] = "The Rollback server changed during the matrix"
+        except (OSError, ValueError, KeyError) as error:
+            trial["engine_error"] = f"Cannot recheck the Rollback server: {error}"
         report["trials"].append(trial)
         (output / "matrix.json").write_text(json.dumps(report, indent=2) + "\n")
+        if "engine_error" in trial:
+            print(trial["engine_error"], flush=True)
+            return 1
         print(f"{profile} {config} {seed} -> {trial['exit']}", flush=True)
     return int(any(trial["exit"] != 0 for trial in report["trials"]))
 
