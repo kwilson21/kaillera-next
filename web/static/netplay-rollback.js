@@ -19169,17 +19169,21 @@
         peer._knInputDc = inputDc;
       }
       const ackFrame = peer.lastFrameFromPeer ?? -1;
+      const peerAck = peer.lastAckFromPeer ?? -1;
       const fastSend = peer.rbDc?._knInputSend;
-      // Keep the ordered history until the fast channel has queued the
-      // full rollback window for this frame. Failed ordered writes still retry.
+      // A catching-up peer may still need input older than the fast tail.
+      // Keep ordered history until the fast send covers that range.
       const sentFastHistory =
         _rbTransport === 'dual' &&
         peer.rbDcUnreliable &&
         peer.rbDc?.readyState === 'open' &&
+        peer.rbDc.bufferedAmount <= DC_BUFFER_THRESHOLD &&
         fastSend?.frame === _frameNum &&
         fastSend.input === localInput &&
-        fastSend.historyCount >= fastHistoryLimit;
-      const needsRedundancy = shouldSendRedundancy && !sentFastHistory && (peer.lastAckFromPeer ?? -1) < _frameNum - 1;
+        nowSend - fastSend.at < INPUT_RESEND_EVERY_MS &&
+        fastSend.historyCount >= fastHistoryLimit &&
+        peerAck >= _frameNum - fastHistoryLimit - 1;
+      const needsRedundancy = shouldSendRedundancy && !sentFastHistory && peerAck < _frameNum - 1;
       if (needsRedundancy && redundantTail === null) {
         redundantTail = _buildInputHistoryTail(minPeerAck, RB_INPUT_HISTORY_MAX);
       }

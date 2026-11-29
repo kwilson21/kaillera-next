@@ -171,6 +171,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
 
 test('dual sends history on the fast channel and the current frame on both channels', () => {
   const f = sender();
+  f.peer.lastAckFromPeer = frame - 8;
   f.tick();
   assert.deepEqual(f.channels(), ['rollback-input', 'lockstep']);
   const [fast, reliable] = f.decoded();
@@ -190,6 +191,28 @@ test('dual sends history on the fast channel and the current frame on both chann
     });
   }
   assert.equal(f.authored(), 1);
+});
+
+test('dual preserves ordered history older than the fast window for a lagging peer', () => {
+  const f = sender();
+  f.peer.lastAckFromPeer = frame - 9;
+  f.tick();
+  const [fast, ordered] = f.decoded();
+  assert.ok(!fast!.history.includes(frame - 8));
+  assert.ok(ordered!.history.includes(frame - 8));
+});
+
+test('a failed fast retry cannot reuse an old send to omit ordered history', () => {
+  const f = sender();
+  f.peer.lastAckFromPeer = frame - 8;
+  f.tick();
+  assert.deepEqual(f.decoded()[1]!.history, []);
+
+  f.peer.rbDc.fail = true;
+  f.advance(100);
+  f.tick();
+  assert.deepEqual(f.channels(), ['rollback-input', 'lockstep', 'lockstep']);
+  assert.ok(f.decoded()[2]!.history.includes(frame - 7));
 });
 
 test('a fast packet repairs a recent hole below the highest ack while ordered delivery is blocked', () => {
