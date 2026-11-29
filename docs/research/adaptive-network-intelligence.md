@@ -120,6 +120,10 @@ The loopback harness first runs `selector-shadow`, which records the proposal an
 
 The trial compares resolved delay, worst-peer simulation rate, replay work and synchronization on fresh seeds. A candidate run with mismatches, failed rollbacks, recovery or a simulation rate more than 2 fps below its paired Auto control cannot support promotion. A pair where the rule retains Auto is a fallback control. Application RTT includes scheduling, and one-machine frame rates and replay counts cannot establish controller-to-display improvement or visible correction quality.
 
+Run `tools/evaluate_network_delay.py MATRIX.json --paired-matrix --out REPORT.json` to compare a seeded shadow/apply sweep. The report checks both peers' committed delay and finalized hash coverage, separates pairs whose Auto delay changed, and reports the worst peer's fps, replay work per second and input-stall share. These are simulation and replay measures.
+
+Native-renderer seeds 6821 and 6822 ran both selector modes on tail jitter and high latency. All eight trials matched 8,763 finalized frames and sustained 60 fps on both peers. The selector retained Auto everywhere. Three pairs had the same Auto delay, and one high-latency pair independently resolved to six in shadow and five in apply. Replay-rate differences in the three unchanged-delay controls ranged from −3.22 to +1.11 steps per second. These trials verify fallback under these links and give a first estimate of repeat-measurement variation.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
