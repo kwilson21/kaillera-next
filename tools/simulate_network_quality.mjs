@@ -3,6 +3,10 @@ import { createLinkSchedule, createSeededRandom } from '../tests/link-schedule.m
 import { createInputFault } from '../tests/rb-page-network.mjs';
 import { outcomeGrade } from '../tests/network-quality-windows.mjs';
 
+import { recommendDelayAtStart } from '../tests/adaptive-delay-policy.mjs';
+
+const compareDelay = process.argv.includes('--compare-delay');
+
 // Whole link families are held out. Numbers specify a base and a uniform range.
 const families = [
   { name: 'wired', delay: [5, 24], jitter: [0, 8] },
@@ -45,6 +49,23 @@ function baselineDelay(samples) {
   return Math.max(1, Math.min(12, frames));
 }
 
+function delayCounterfactuals(arrivalDepths, autoDelayFrames) {
+  const candidates = [autoDelayFrames, autoDelayFrames - 1, autoDelayFrames - 2].filter((frames) => frames >= 1);
+  return Object.fromEntries(
+    candidates.map((frames) => {
+      const depths = arrivalDepths.map((depth) => Math.max(0, depth - frames));
+      return [
+        frames,
+        {
+          replaySteps: depths.reduce((total, depth) => total + Math.min(depth, 7), 0),
+          lateBeyondVisibleLimit: depths.filter((depth) => depth > 7).length,
+          timeout: depths.some((depth) => depth * frameMs > 5000),
+        },
+      ];
+    }),
+  );
+}
+
 function simulate(family, seed) {
   const random = createSeededRandom(seed);
   const sample = ([base, range]) => base + random() * range;
@@ -76,6 +97,10 @@ function simulate(family, seed) {
   };
   const rtt = Array.from({ length: 20 }, () => 2 * lat + random() * 2 * jitter);
   const autoDelayFrames = baselineDelay(rtt);
+  const recommendation = compareDelay
+    ? recommendDelayAtStart({ autoFrames: autoDelayFrames, protectedStart: false, peerSamples: [rtt] })
+    : null;
+
   const phase = every ? Math.floor(random() * every) : 0;
   const cadence = family.cpu ? Math.max(frameMs, step * 0.75) : frameMs;
 
@@ -110,9 +135,10 @@ function simulate(family, seed) {
 
   return featureWindows.slice(0, -1).map((observation, index) => {
     const from = (index + 1) * windowFrames;
-    const depths = firstArrival
+    const arrivalDepths = firstArrival
       .slice(from, from + windowFrames)
-      .map((at, i) => Math.max(0, Math.ceil((at - (from + i) * cadence) / frameMs) - referenceDelayFrames));
+      .map((at, i) => Math.ceil((at - (from + i) * cadence) / frameMs));
+    const depths = arrivalDepths.map((depth) => Math.max(0, depth - referenceDelayFrames));
     const positiveDepths = depths.filter((depth) => depth > 0);
     const outcome = {
       durationMs,
@@ -125,7 +151,14 @@ function simulate(family, seed) {
       failedRollbacks: 0,
     };
     const window = { observation, outcome };
-    return { ...window, grade: outcomeGrade(window, Boolean(family.cpu)) };
+    const result = { ...window, grade: outcomeGrade(window, Boolean(family.cpu)) };
+    if (recommendation) {
+      result.delay = {
+        recommendation,
+        counterfactuals: delayCounterfactuals(arrivalDepths, autoDelayFrames),
+      };
+    }
+    return result;
   });
 }
 
@@ -138,4 +171,4 @@ const sessions = families.flatMap((family, index) =>
     windows: simulate(family, 9171 + 53 * (index * 28 + trial)),
   })),
 );
-process.stdout.write(JSON.stringify({ version: 1, referenceDelayFrames, sessions }));
+process.stdout.write(JSON.stringify({ version: compareDelay ? 2 : 1, referenceDelayFrames, sessions }));

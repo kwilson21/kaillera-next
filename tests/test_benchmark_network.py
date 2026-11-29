@@ -55,11 +55,15 @@ def test_served_engine_rejects_bytes_that_disagree_with_the_core_address(served_
         benchmark.served_engine("http://localhost:27888")
 
 
-def test_matrix_records_served_identity_and_stops_after_a_change(
-    served_files, monkeypatch, tmp_path
+@pytest.mark.parametrize("changed", ["engine", "rom", "browser"])
+def test_matrix_records_identity_and_stops_after_a_change(
+    served_files, monkeypatch, tmp_path, changed
 ):
     out = tmp_path / "matrix"
-    monkeypatch.setenv("KN_ROM", "/tmp/test.z64")
+    rom = tmp_path / "test.z64"
+    rom.write_bytes(b"local fixture")
+    monkeypatch.setenv("KN_ROM", str(rom))
+    monkeypatch.delenv("CHROMIUM_PATH", raising=False)
     monkeypatch.setenv("KN_URL", "http://localhost:27888")
     monkeypatch.setattr(
         sys,
@@ -87,22 +91,44 @@ def test_matrix_records_served_identity_and_stops_after_a_change(
         },
     )
 
+    trial_count = 0
+
     def run_trial(*args):
-        served_files["/static/netplay-rollback.js"] += b"changed"
-        return {"exit": 0}
+        nonlocal trial_count
+        trial_count += 1
+        version = "1"
+        if changed == "engine":
+            served_files["/static/netplay-rollback.js"] += b"changed"
+        elif changed == "rom":
+            rom.write_bytes(b"changed")
+        elif trial_count == 2:
+            version = "2"
+        return {
+            "exit": 0,
+            "metrics": {"browserBuilds": {"host": version, "guest": version}},
+        }
 
     monkeypatch.setattr(benchmark, "run_trial", run_trial)
     assert benchmark.main() == 1
     report = json.loads((out / "matrix.json").read_text())
     assert report["harness_commit"] == "harness-checkout"
     assert report["served_engine"]["version"] == "other-checkout"
-    assert (
-        report["served_engine"]["sha256"]["/static/netplay-rollback.js"]
-        != sha256(served_files["/static/netplay-rollback.js"]).hexdigest()
-    )
-    assert report["trials"] == [
-        {"exit": 0, "engine_error": "The Rollback server changed during the matrix"}
-    ]
+    assert report["fixtures"]["rom_sha256"] == sha256(b"local fixture").hexdigest()
+    assert report["browser_builds"] == {"host": "1", "guest": "1"}
+    last = report["trials"][-1]
+    if changed == "engine":
+        assert last["engine_error"] == "The Rollback server changed during the matrix"
+    elif changed == "rom":
+        assert (
+            last["fixture_error"]
+            == "The test ROM or Chromium executable changed during the matrix"
+        )
+    else:
+        assert trial_count == 2
+        assert (
+            last["fixture_error"]
+            == "The launched browser build changed during the matrix"
+        )
 
 
 def test_harness_identity_covers_indirect_and_untracked_sources(monkeypatch, tmp_path):

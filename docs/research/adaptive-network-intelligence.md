@@ -80,7 +80,7 @@ All three runs had full battle-hash coverage, no gameplay or game-state mismatch
 
 The CPU control uses `BENCH_GUEST_CPU_RATE=4` on Chromium, the 5 / 2 ms link and the same seeds as the original 5 / 2 run. It reduced rates from 51.7 fps on both peers to 41.7/41.5 and raised host rollbacks from 17 to 41, while the guest had zero. The delay label remained Excellent on both. Rollback counts and frame rate alone cannot identify a degraded link. Start and end RTT sample aggregates were the same during these runs, so they cannot establish in-match stability.
 
-The [matrix runner](../../tools/benchmark_network.py) expands selected profiles, configuration choices and seeds, then runs one match at a time in a seeded trial order. It writes an aggregate JSON manifest alongside private per-run artifacts. The manifest records the harness checkout, harness source digests, server version and served engine fingerprints. The runner rechecks the served engine and harness working-tree fingerprints after every trial. Input arrival summaries record bounded per-channel gap percentiles without reading controller values. The gaps include browser scheduling and transport behavior. To compare two delays on a WAN, high-jitter link and slowed guest, use the same local server and ROM:
+The [matrix runner](../../tools/benchmark_network.py) expands selected profiles, configuration choices and seeds, then runs one match at a time in a seeded trial order. It writes an aggregate JSON manifest alongside private per-run artifacts. The manifest records the harness checkout, harness source digests, server version and served engine fingerprints. The runner records the ROM digest and launched browser build. After each trial it rechecks the harness, served engine and local fixture fingerprints and checks that the browser build still matches. Input arrival summaries record bounded per-channel gap percentiles without reading controller values. The gaps include browser scheduling and transport behavior. To compare two delays on a WAN, high-jitter link and slowed guest, use the same local server and ROM:
 
 ```sh
 python3 tools/benchmark_network.py --out /tmp/kn-network-matrix \
@@ -119,6 +119,34 @@ The first selector hypothesis uses startup RTT already collected for Auto. Every
 The loopback harness first runs `selector-shadow`, which records the proposal and arms both peers at the current setting. The paired `selector-lab` configuration lets the test host use the proposal at the existing negotiation boundary. Both paths require the native engine on each peer to arm at the recorded delay. The classifier is independent of this policy.
 
 The trial compares resolved delay, worst-peer simulation rate, replay work and synchronization on fresh seeds. A candidate run with mismatches, failed rollbacks, recovery or a simulation rate more than 2 fps below its paired Auto control cannot support promotion. A pair where the rule retains Auto is a fallback control. Application RTT includes scheduling, and one-machine frame rates and replay counts cannot establish controller-to-display improvement or visible correction quality.
+
+The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
+
+| Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
+| --- | ---: | ---: | ---: | ---: |
+| 30 ms one-way, up to 90 ms jitter | 6 / 4 | 7 / 5 | 53.4 / 52.3 | 61 / 74 |
+| 95 ms one-way, up to 35 ms jitter | 6 / 6 | 6 / 6 | 52.4 / 52.9 | 144 / 134 |
+
+All four runs compared 3,342 finalized battle hashes with full coverage and no mismatches, failed rollbacks or resyncs. In the jitter pair the rule removed two frames from the applied run's own Auto calculation. The measured difference against its paired control was one frame because startup probes varied between runs. A separately selected fixed seven-frame delay held at seven on both peers with 640 finalized hashes matched.
+
+A first 50-second peer-disconnect run recovered but had 77.7% hash coverage, below the harness's 80% gate. At 75 seconds the shadow and applied runs both passed. The applied run held its five-frame start through guest reconnect and resync. Both runs matched all eligible finalized hashes, 3,409 at 86.4% coverage in shadow and 3,380 at 86.7% coverage with the rule. The harness excluded the proven disconnected windows. These checks support start and reconnect safety in that lab setup. Separate devices, late join and visible-correction measurements remain qualification gates.
+### Simulated selector comparison
+
+```sh
+node tools/simulate_network_quality.mjs --compare-delay > /tmp/kn-delay-data.json
+python3 tools/evaluate_network_delay.py /tmp/kn-delay-data.json --out /tmp/kn-delay-result.json
+```
+
+The simulator reuses the classifier's link scenarios. For each later window it compares Auto with one or two fewer frames on the same synthetic arrivals. Among choices introducing no additional timeout or missed visible rollback deadline, it favors the lowest delay whose additional potential replay is at most one step per four input deadlines. This deliberately counts every late input as potential replay. It is a stress bound for comparison, not observed engine work. It cannot verify synchronization or price controller-to-display delay.
+
+| Selector | Changed / 560 held-out windows | Exceeded simulated budget | Changed / 140 CPU controls |
+| --- | ---: | ---: | ---: |
+| Current Auto | 0 | 0 | 0 |
+| Start-only rule | 30 | 30 | 0 |
+| Learned lookup | 0 | 0 | 0 |
+| Linear regression | 0 | 0 | 0 |
+
+The all-late-input bound admitted zero reductions in 700 development windows, so a learned policy could only reproduce Auto. A sensitivity run priced one in four late inputs as replay work, with the same deadline and timeout gates. This gave the learners 225 development windows with savings. On the held-out families, the lookup saved one frame in 35 windows without exceeding that proxy budget. Regression exceeded it on 45 of 130 changes, and the deterministic rule exceeded it on 25 of 30 changes. Both replay assumptions are synthetic. Their different results show why the learned candidates need real match comparison before rollout.
 
 ## Classifier qualification experiment
 
