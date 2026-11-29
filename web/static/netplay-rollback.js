@@ -587,6 +587,7 @@
 
   const broadcastLockstepReady = () => {
     const dl = window.getDelayPreference ? window.getDelayPreference() : DEFAULT_DELAY_FRAMES;
+    const fixedDelay = window.getFixedDelayPreference?.();
     const caps = _localRollbackCaps();
     for (const p of Object.values(_peers)) {
       // Not to a player left out of this start: its channel may be kept open
@@ -595,7 +596,9 @@
       if (_phase < PHASE_RUNNING && _leftOutOfStart.has(p.slot)) continue;
       if (p.dc && p.dc.readyState === 'open' && p.slot !== null && p.slot !== undefined) {
         try {
-          p.dc.send(JSON.stringify({ type: 'lockstep-ready', delay: dl, extraDelay: _extraInputDelay, caps }));
+          p.dc.send(
+            JSON.stringify({ type: 'lockstep-ready', delay: dl, fixedDelay, extraDelay: _extraInputDelay, caps }),
+          );
         } catch (_) {}
       }
     }
@@ -9660,7 +9663,7 @@
   // resync interval; a real reconnect after disconnect already starts fresh.
   const _LATE_JOIN_COOLDOWN_MS = 8000;
   const _lateJoinLastSentAt = new Map(); // requesterSid -> ms timestamp
-  const _lateJoinOfferedDelay = new Map(); // requesterSid -> the joiner's measured delay, 0 if none
+  const _lateJoinOfferedDelay = new Map(); // requesterSid -> the joiner's requested delay, 0 if none
 
   // The joiner's wait for an answer to its state request, as an Effect
   // program (web/src/late-join-wait.ts): repeated request, deadline, and a
@@ -9671,11 +9674,11 @@
   let _lateJoinWait = null;
 
   const _sendLateJoinRequest = () => {
-    // The delay this page measured to the host: a match the host ran alone
-    // at 0 moves to the larger of the two at the join (delayAtJoin).
+    // A match the host ran alone at 0 moves to the larger delay requested
+    // by the host and its first joiner (delayAtJoin).
     const hostPeer = Object.values(_peers).find((p) => p?.slot === 0);
     const samples = hostPeer?.rttSamples?.length ? hostPeer.rttSamples : hostPeer?._rttSamples;
-    const delay = samples?.length ? _delayFromRttSamples(samples, _delayIsLockstep()) : null;
+    const delay = window.getFixedDelayPreference?.() ?? _delayFromRttSamples(samples, _delayIsLockstep());
     socket.emit('data-message', {
       type: 'request-late-join',
       requesterSid: socket.id,
@@ -12453,6 +12456,10 @@
               handleDelayPong(msg.ts, peer);
             } else if (msg.type === 'lockstep-ready') {
               peer.delayValue = msg.delay || 2;
+              peer.fixedDelay =
+                Number.isInteger(msg.fixedDelay) && msg.fixedDelay > 0
+                  ? window.KNCore.play.delay.sanitizeFrameDelay(msg.fixedDelay)
+                  : undefined;
               peer.rollbackCaps = msg.caps && typeof msg.caps === 'object' ? msg.caps : {};
               if (peer.dc === ch)
                 _reconnectProofPeers.set(
@@ -14013,16 +14020,16 @@
       }
     }
 
-    // Negotiate delay: ceiling of all players.
-    // Rollback mode: each player computes from its own RTT samples with
-    // _delayFromRttSamples and the host broadcasts the max. Peer delay values
-    // from the lockstep-ready handshake use the old lockstep formula, so they
-    // are recomputed here from peer RTT samples.
+    // The host broadcasts the largest delay among the players starting.
+    // A fixed choice takes the place of the RTT estimate for its player.
     const hasRollback = !!window.EJS_emulator?.gameManager?.Module?._kn_pre_tick;
+    const fixedDelay = window.getFixedDelayPreference?.();
     let ownDelay;
     if (soloMode) {
       ownDelay = 0;
       _syncLog('solo delay: no player peers, effective delay=0');
+    } else if (fixedDelay !== undefined) {
+      ownDelay = fixedDelay;
     } else if (hasRollback && _rttMedian > 0) {
       // Delay is input lag every player feels (all inputs apply at
       // frame + delay), so keep it small and let rollback absorb up to
@@ -14043,9 +14050,9 @@
     if (hasRollback && !soloMode) ownDelay = clampRollbackDelay(ownDelay);
     let maxDelay = ownDelay;
     if (hasRollback && !soloMode) {
-      // The worst peer link sets the delay (same formula).
-      for (const p of Object.values(_peers)) {
-        const peerDelay = _delayFromRttSamples(p.rttSamples, _delayIsLockstep());
+      for (const sid of playerPeerSids) {
+        const peer = _peers[sid];
+        const peerDelay = peer?.fixedDelay ?? _delayFromRttSamples(peer?.rttSamples, _delayIsLockstep());
         if (peerDelay != null && peerDelay > maxDelay) maxDelay = peerDelay;
       }
     } else if (!soloMode) {
@@ -15021,7 +15028,7 @@
     }
     const peer = _peers[remoteSid];
     const samples = peer?.rttSamples?.length ? peer.rttSamples : peer?._rttSamples;
-    const own = (samples?.length && _delayFromRttSamples(samples, _delayIsLockstep())) || 0;
+    const own = window.getFixedDelayPreference?.() ?? _delayFromRttSamples(samples, _delayIsLockstep()) ?? 0;
     const offered = _lateJoinOfferedDelay.get(remoteSid) || 0;
     const delay = window.KNCore.delayAtJoin(DELAY_FRAMES, own, offered, clampRollbackDelay(DEFAULT_DELAY_FRAMES));
     if (delay === DELAY_FRAMES) return;
@@ -17818,9 +17825,10 @@
     const pump = () => {
       if (_phase !== PHASE_RUNNING || _externalTickPaused) return;
       const now = performance.now();
-      if (!tickDue(now, _tickNextAt, lastForwardAt)) return;
+      const dueAt = _tickNextAt;
+      if (!tickDue(now, dueAt, lastForwardAt)) return;
 
-      const missedSlot = tickDue(now, _tickNextAt + TICK_TARGET_MS, lastForwardAt);
+      const missedSlot = tickDue(now, dueAt + TICK_TARGET_MS, lastForwardAt);
       let frameBeforeTick = _frameNum;
       tick();
       // Replay re-simulates old frames and leaves this slot unspent. Keep
@@ -17841,8 +17849,13 @@
       _tickNextAt += TICK_TARGET_MS;
       // A long interruption can leave more debt than a normal replay.
       if (after - _tickNextAt > TICK_TARGET_MS * TICK_MAX_BACKLOG_SLOTS) {
-        _tickDroppedSlots += Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
+        const skippedSlots = Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
+        _tickDroppedSlots += skippedSlots;
         _tickNextAt = after + TICK_TARGET_MS;
+        _syncLog(
+          `TICK-SCHEDULER-GAP f=${_frameNum} lateWakeMs=${Math.round(Math.max(0, now - dueAt))} ` +
+            `tickWorkMs=${Math.round(after - now)} skippedSlots=${skippedSlots} hidden=${document.hidden}`,
+        );
       }
       // Low Power Mode can align both document timers and display callbacks.
       if (missedSlot && !document.hidden && !_tickWorker && !tickWorkerFailed) startTickWorker();

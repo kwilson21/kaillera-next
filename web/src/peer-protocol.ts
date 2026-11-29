@@ -150,6 +150,7 @@ const DelayProbe = Schema.Struct({ ts: Schema.Number });
 
 const LockstepReady = Schema.Struct({
   delay: Schema.Number,
+  fixedDelay: Schema.optional(Schema.Number),
   extraDelay: Schema.optional(Schema.Number),
   caps: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 });

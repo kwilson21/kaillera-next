@@ -12,6 +12,7 @@ const pumpSource = source.slice(pumpStart, pumpEnd);
 
 function setUp() {
   const frames = [];
+  const logs = [];
   let timer;
   let display;
   let now = 0;
@@ -64,7 +65,7 @@ function setUp() {
       },
     },
     Worker: FrameClock,
-    _syncLog: () => {},
+    _syncLog: (message) => logs.push(message),
     tick: () => {
       env._tickReplayOnly = replay > 0;
       if (replay > 0) {
@@ -85,6 +86,7 @@ function setUp() {
   };
   return {
     frames,
+    logs,
     wake,
     replayFor: (ms) => (replay = ms),
     hide: () => (env.document.hidden = true),
@@ -147,6 +149,23 @@ test('a long forward frame leaves a gap after completion before catching up', ()
   assert.deepEqual(frames, [52]);
   wake(70);
   assert.deepEqual(frames, [52, 70]);
+});
+
+test('discarding overdue slots records wake lateness separately from tick work', () => {
+  const lateWake = setUp();
+  lateWake.wake(666);
+  assert.match(
+    lateWake.logs.find((line) => line.startsWith('TICK-SCHEDULER-GAP')) ?? '',
+    /f=1 lateWakeMs=649 tickWorkMs=4 skippedSlots=38 hidden=false/,
+  );
+
+  const slowTick = setUp();
+  slowTick.setFrameCost(650);
+  slowTick.wake(17);
+  assert.match(
+    slowTick.logs.find((line) => line.startsWith('TICK-SCHEDULER-GAP')) ?? '',
+    /f=1 lateWakeMs=0 tickWorkMs=650 skippedSlots=38 hidden=false/,
+  );
 });
 
 test('a worker wake fills the missing slot when both browser callbacks run together at 30 Hz', () => {
