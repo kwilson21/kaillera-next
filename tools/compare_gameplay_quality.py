@@ -1,0 +1,167 @@
+"""Compare two release builds measured by benchmark_network.py on the same rigs and seeds."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from itertools import product
+from pathlib import Path
+from statistics import median
+
+# (direction of worse, absolute change, fractional change). The aggregate score
+# is descriptive; gains on one component must never cancel losses on another.
+BOUNDS = {
+    "forwardTps": (-1, 3, 0.05),
+    "applicationRttMs": (1, 1000 / 60, 0.20),
+    "forwardGapP95Ms": (1, 500 / 60, 0.20),
+    "inputStallShare": (1, 0.01, 0.25),
+    "replayStepsPerForwardTick": (1, 0.05, 0.25),
+    "meanNormalStepMs": (1, 1, 0.20),
+}
+
+
+def finite(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def trials(report):
+    expected = set(product(report["profiles"], report["configs"], report["seeds"]))
+    result = {(r["profile"], r["config"], r["seed"]): r for r in report["trials"]}
+    if set(result) != expected or len(result) != len(report["trials"]) or not result:
+        raise ValueError("Incomplete or duplicate matrix trials")
+    return result
+
+
+def checked_peer(trial, role):
+    if trial["exit"] != 0 or any(
+        trial.get(key) for key in ("engine_error", "harness_error", "fixture_error")
+    ):
+        raise ValueError("Harness or provenance gate failed")
+    hashes = trial["hashes"]
+    if not (
+        hashes["battleFramesCompared"] > 0
+        and hashes["battleCoverage"] >= 0.8
+        and hashes["gameplayMismatches"] == hashes["gameStateMismatches"] == 0
+    ):
+        raise ValueError("Finalized hash gate failed")
+    peer = trial["metrics"][role]
+    if peer["failedRollbacks"] != 0 or peer["resyncs"] != 0:
+        raise ValueError("Match recovery or rollback failure")
+    q = peer.get("gameplayQuality") or {}
+    if (
+        q.get("version") != 1
+        or not all(finite(q.get(k)) for k in (*BOUNDS, "score", "durationMs"))
+        or not finite(peer.get("windowMs"))
+        or abs(q["durationMs"] - peer["windowMs"]) > 50
+    ):
+        raise ValueError("Incomplete GQI v1 battle window")
+    return q
+
+
+def compare(before, after):
+    identity = (
+        "version",
+        "quality_rig",
+        "harness_commit",
+        "harness_changes_sha256",
+        "browser_builds",
+        "fixtures",
+        "trial_sources",
+        "battle_seconds",
+        "quality_windows",
+        "native_renderer",
+        "packet_relay",
+        "presentation_timing",
+        "input_timing",
+        "profiles",
+        "configs",
+        "seeds",
+    )
+    if (
+        not before.get("quality_rig")
+        or not before.get("browser_builds")
+        or not before.get("fixtures", {}).get("rom_sha256")
+    ):
+        raise ValueError("Missing rig, browser or ROM identity")
+    if any(
+        k not in before or k not in after or before[k] != after[k] for k in identity
+    ):
+        raise ValueError("The device, harness, fixtures or requested workloads differ")
+    if len(set(before["seeds"])) < 3:
+        raise ValueError(
+            "At least three distinct paired seeds are required per workload"
+        )
+    baseline, candidate = trials(before), trials(after)
+    release_ids = [report["served_engine"] for report in (before, after)]
+    if any(
+        not release.get("version") or not release.get("sha256")
+        for release in release_ids
+    ):
+        raise ValueError("Missing served release identity")
+    groups = []
+    for profile, config in product(before["profiles"], before["configs"]):
+        for role in ("host", "guest"):
+            pairs = [
+                (
+                    checked_peer(baseline[profile, config, seed], role),
+                    checked_peer(candidate[profile, config, seed], role),
+                )
+                for seed in sorted(set(before["seeds"]))
+            ]
+            components = {}
+            for key, (direction, floor, fraction) in BOUNDS.items():
+                affected = sum(
+                    direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
+                    for a, b in pairs
+                )
+                components[key] = {
+                    "baseline": median(a[key] for a, _ in pairs),
+                    "candidate": median(b[key] for _, b in pairs),
+                    "affectedSeeds": affected,
+                    "regression": 2 * affected > len(pairs),
+                }
+            groups.append(
+                {
+                    "profile": profile,
+                    "config": config,
+                    "role": role,
+                    "seeds": len(pairs),
+                    "baselineGqi": median(a["score"] for a, _ in pairs),
+                    "candidateGqi": median(b["score"] for _, b in pairs),
+                    "components": components,
+                }
+            )
+    alarm = any(
+        c["regression"] for group in groups for c in group["components"].values()
+    )
+    return {
+        "gqiVersion": 1,
+        "status": "regression" if alarm else "pass",
+        "releases": release_ids,
+        "groups": groups,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("candidate", type=Path)
+    args = parser.parse_args()
+    try:
+        report = compare(
+            *(json.loads(p.read_text()) for p in (args.baseline, args.candidate))
+        )
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        print(
+            json.dumps(
+                {"gqiVersion": 1, "status": "inconclusive", "reason": str(error)}
+            )
+        )
+        return 2
+    print(json.dumps(report, indent=2))
+    return int(report["status"] != "pass")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

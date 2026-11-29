@@ -1298,7 +1298,19 @@
     _logCanvasCadence();
     _flushSyncLog();
   };
-  const _pushTickProfile = (rec) => {
+  let _qualityWindow = null;
+  let _lastQuality = null;
+  const _startQualityWindow = (at = performance.now()) => {
+    _qualityWindow = !document.hidden && _modeName() === 'rollback' ? window.KNCore.createGameplayQuality?.(at) : null;
+    _lastQuality = null;
+  };
+  const _gameplayQuality = () => _qualityWindow?.summary(performance.now(), _hudPingMs()) ?? _lastQuality;
+  const _finishQualityWindow = () => {
+    _lastQuality = _gameplayQuality();
+    _qualityWindow = null;
+  };
+  const _pushTickProfile = (rec, finishedAt) => {
+    _qualityWindow?.record(rec, finishedAt);
     if (!RB_TICK_PROFILE) return;
     const buf = window.__knTickProfile;
     if (!buf) return;
@@ -7237,6 +7249,7 @@
       peers: Object.keys(KNState.peers || {}).length,
       // T2: rollback-mode aggregate stats (null outside rollback mode)
       rollback: _buildRollbackStats(),
+      gameplayQuality: _gameplayQuality(),
       // T4: transport-level counters for packet-loss / redundancy telemetry
       rbTransport: _useCRollback
         ? {
@@ -16594,6 +16607,7 @@
   };
   const _notifyCoreFatal = (message) => {
     _stopCanvasCadence();
+    _finishQualityWindow();
     try {
       _config?.onFatal?.(message);
     } catch (cbErr) {
@@ -17676,6 +17690,8 @@
     _visChangeHandler = () => {
       _recoveryVisibilityChangedAt = performance.now();
       if (_phase !== PHASE_RUNNING) return;
+      if (document.hidden) _finishQualityWindow();
+      else _startQualityWindow();
       if (document.hidden) {
         _trainingCapture?.pause();
         _backgroundAt = Date.now();
@@ -17897,6 +17913,7 @@
     _tickInterval = setInterval(pump, TICK_PUMP_INTERVAL_MS);
     _tickRaf = APISandbox.nativeRAF(pumpOnDisplay);
     _syncLog(`tick scheduler target=${TICK_TARGET_MS.toFixed(2)}ms pump=${TICK_PUMP_INTERVAL_MS}ms + display`);
+    _startQualityWindow();
     _resetCanvasCadence();
 
     // Live RTT probe — runs every 5s to catch latency spikes (e.g. 5G jitter).
@@ -17904,6 +17921,7 @@
   };
 
   const stopSync = () => {
+    _finishQualityWindow();
     window.VirtualGamepad?.clearBufferedButtons();
     _phase = PHASE_STOPPED;
     _cancelEscalationClock();
@@ -20452,15 +20470,18 @@
         KNState.frameNum = _frameNum;
         if (window.KNDesync) KNDesync.tick(_frameNum);
         const _tTotal = performance.now();
-        _pushTickProfile({
-          f: _frameNum,
-          path: 'normal',
-          total: _tTotal - _t0,
-          preTick: _tPreTick - _t0,
-          preStep: _tStep0 - _tPreTick,
-          step: _tStep - _tStep0,
-          postStep: _tTotal - _tStep,
-        });
+        _pushTickProfile(
+          {
+            f: _frameNum,
+            path: 'normal',
+            total: _tTotal - _t0,
+            preTick: _tPreTick - _t0,
+            preStep: _tStep0 - _tPreTick,
+            step: _tStep - _tStep0,
+            postStep: _tTotal - _tStep,
+          },
+          _tTotal,
+        );
         _pushRbProbe('normal');
         _markTickReturn('advance');
 
@@ -23262,6 +23283,8 @@
     if (window.KNDesync && typeof window.KNDesync.stop === 'function') {
       window.KNDesync.stop();
     }
+    _qualityWindow = null;
+    _lastQuality = null;
     _startTime = 0;
     DELAY_FRAMES = DEFAULT_DELAY_FRAMES;
     _ranBeforeDelayChange = -1;
@@ -23767,6 +23790,8 @@
       return _demoMode;
     },
     isDemoMode: () => _demoMode,
+    getGameplayQuality: _gameplayQuality,
+    ...(_isLocalDev && { startGameplayQualityWindow: _startQualityWindow }),
     resetCanvasCadence: _resetCanvasCadence,
     getCanvasCadence: () => _canvasCadence?.summary() ?? null,
     getHudCounters: () => {
