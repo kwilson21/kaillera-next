@@ -527,7 +527,9 @@
       return;
     }
     try {
-      peer.dc.send(JSON.stringify({ type: 'delay-ping', ts: performance.now(), packedDigestV1: true }));
+      const ping = { type: 'delay-ping', ts: performance.now() };
+      if (window.KNDesync?.packedDigestType) ping.packedDigestV1 = true;
+      peer.dc.send(JSON.stringify(ping));
     } catch (_) {
       peer._rttComplete = true;
       _rttPeersComplete++;
@@ -12411,8 +12413,8 @@
               else if (msg.type === 'save-state') handleSaveStateMsg(msg);
               else handleLateJoinState(msg);
             } else if (msg.type === 'delay-ping') {
-              if (msg.packedDigestV1 === true && peer.dc === ch) window.KNDesync?.notePackedDigestChannel(ch);
               peer.dc.send(JSON.stringify({ type: 'delay-pong', ts: msg.ts }));
+              if (msg.packedDigestV1 === true && peer.dc === ch) window.KNDesync?.notePackedDigestChannel?.(ch);
             } else if (msg.type === 'delay-pong') {
               handleDelayPong(msg.ts, peer);
             } else if (msg.type === 'lockstep-ready') {

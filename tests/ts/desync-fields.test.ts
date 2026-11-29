@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import {
   decodeDesyncDigest,
   decodePackedDesyncDigest,
@@ -32,6 +34,60 @@ const SCENE_CSS_VS = 16;
 
 const never = (): number[] => Array.from({ length: FIELD_COUNT }, () => -1);
 const hashes = (seed: number): number[] => Array.from({ length: FIELD_COUNT }, (_, fid) => seed * 100 + fid);
+
+test('RTT probes negotiate packed digests only with a compatible detector on the active channel', () => {
+  const source = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
+  const pingStart = source.indexOf('  const sendNextPing =');
+  const pingEnd = source.indexOf('  const handleDelayPong =', pingStart);
+  const replyStart = source.indexOf("} else if (msg.type === 'delay-ping') {");
+  const replyEnd = source.indexOf("} else if (msg.type === 'delay-pong')", replyStart);
+  assert.ok(pingStart >= 0 && pingEnd > pingStart && replyStart >= 0 && replyEnd > replyStart);
+
+  const messages: unknown[] = [];
+  const send = (message: string) => messages.push(JSON.parse(message));
+  const dc = { send };
+  const peer = { dc, _rttPingCount: 0 };
+  const accepted: (typeof dc)[] = [];
+  const detectors = {
+    legacy: {},
+    packed: { packedDigestType: PACKED_DIGEST_TYPE, notePackedDigestChannel: (ch: typeof dc) => accepted.push(ch) },
+  };
+  const ping = (detector: keyof typeof detectors) =>
+    vm.runInNewContext(`{ ${source.slice(pingStart, pingEnd)} sendNextPing(peer); }`, {
+      window: { KNDesync: detectors[detector] },
+      peer,
+      performance: { now: () => 100 },
+    });
+  const reply = (ch: typeof dc, detector: keyof typeof detectors) => {
+    const msg = { type: 'delay-ping', ts: 50, packedDigestV1: true };
+    vm.runInNewContext(`try { if (false) { ${source.slice(replyStart, replyEnd)} } } catch (_) {}`, {
+      peer,
+      ch,
+      window: { KNDesync: detectors[detector] },
+      msg,
+    });
+  };
+
+  ping('legacy');
+  reply(dc, 'legacy');
+  assert.deepEqual(messages.splice(0), [
+    { type: 'delay-ping', ts: 100 },
+    { type: 'delay-pong', ts: 50 },
+  ]);
+
+  ping('packed');
+  const previous = peer.dc;
+  peer.dc = { send };
+  reply(previous, 'packed');
+  reply(peer.dc, 'packed');
+  assert.deepEqual(messages, [
+    { type: 'delay-ping', ts: 100, packedDigestV1: true },
+    { type: 'delay-pong', ts: 50 },
+    { type: 'delay-pong', ts: 50 },
+  ]);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0], peer.dc);
+});
 
 test('field names and slots follow the registry layout', () => {
   const names = Array.from({ length: FIELD_COUNT }, (_, fid) => fieldName(fid));
