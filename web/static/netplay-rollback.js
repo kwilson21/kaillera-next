@@ -16833,7 +16833,12 @@
       }
       return;
     }
-    inputDc._knInputSend = { frame: _frameNum, input: localInput, at: nowSend };
+    inputDc._knInputSend = {
+      frame: _frameNum,
+      input: localInput,
+      at: nowSend,
+      historyCount: redundantTail?.length ?? 0,
+    };
     _confirmAuthoredOwnerInput(_frameNum);
     if (_playerSlot !== 0 && redundantTail) {
       for (const record of redundantTail) _confirmAuthoredOwnerInput(record.frame);
@@ -19069,10 +19074,8 @@
     // Send local input for current frame to ALL open peer DCs.
     // Each packet includes an ack of the highest frame we've received from that peer.
     //
-    // P2: GGPO-style ack-driven redundancy. Every packet carries all
-    // unconfirmed inputs (from the peer's last ACK to _frameNum - 1).
-    // This guarantees recovery from arbitrary packet loss bursts — even
-    // if N packets drop in a row, the (N+1)-th carries the full backlog.
+    // Input history is bounded. Dual always sends the current input on the
+    // ordered channel and can repair recent gaps on the fast channel.
     if (_lateJoinInputBootstrapUntilFrame >= 0 && _frameNum >= _lateJoinInputBootstrapUntilFrame) {
       _syncLog(`late-join input bootstrap ended at f=${_frameNum}`);
       _lateJoinInputBootstrapUntilFrame = -1;
@@ -19128,6 +19131,7 @@
     }
     const shouldSendRedundancy = _useCRollback && _rbTransport !== 'reliable';
     const nowSend = performance.now();
+    const fastHistoryLimit = Math.min(KN_MAX_VISIBLE_ROLLBACK_DEPTH, RB_INPUT_HISTORY_MAX);
     if (_rbTransport === 'dual') {
       let fastTail = null;
       // Queue the newest input for every fast peer before any ordered
@@ -19143,7 +19147,7 @@
           continue;
         // A highest-frame ack can pass a hole. Repeat the recent rollback
         // window so the fast channel can repair it on its own.
-        fastTail ??= _buildInputHistoryTail(-1, Math.min(KN_MAX_VISIBLE_ROLLBACK_DEPTH, RB_INPUT_HISTORY_MAX));
+        fastTail ??= _buildInputHistoryTail(-1, fastHistoryLimit);
         _sendFrameInput(peer, fastDc, localInput, peer.lastFrameFromPeer ?? -1, fastTail, nowSend);
       }
     }
@@ -19165,7 +19169,17 @@
         peer._knInputDc = inputDc;
       }
       const ackFrame = peer.lastFrameFromPeer ?? -1;
-      const needsRedundancy = shouldSendRedundancy && (peer.lastAckFromPeer ?? -1) < _frameNum - 1;
+      const fastSend = peer.rbDc?._knInputSend;
+      // Keep the ordered history until the fast channel has queued the
+      // full rollback window for this frame. Failed ordered writes still retry.
+      const sentFastHistory =
+        _rbTransport === 'dual' &&
+        peer.rbDcUnreliable &&
+        peer.rbDc?.readyState === 'open' &&
+        fastSend?.frame === _frameNum &&
+        fastSend.input === localInput &&
+        fastSend.historyCount >= fastHistoryLimit;
+      const needsRedundancy = shouldSendRedundancy && !sentFastHistory && (peer.lastAckFromPeer ?? -1) < _frameNum - 1;
       if (needsRedundancy && redundantTail === null) {
         redundantTail = _buildInputHistoryTail(minPeerAck, RB_INPUT_HISTORY_MAX);
       }
