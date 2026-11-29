@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { decodeDesyncDigest } from '../../web/src/desync-digest.ts';
+import vm from 'node:vm';
+import {
+  decodeDesyncDigest,
+  decodePackedDesyncDigest,
+  encodePackedDesyncDigest,
+  PACKED_DIGEST_TYPE,
+} from '../../web/src/desync-digest.ts';
+import { checkPeerText } from '../../web/src/peer-protocol.ts';
 import {
   FIELD_COUNT,
   MATCH_PHASE_FIELD,
@@ -26,6 +34,60 @@ const SCENE_CSS_VS = 16;
 
 const never = (): number[] => Array.from({ length: FIELD_COUNT }, () => -1);
 const hashes = (seed: number): number[] => Array.from({ length: FIELD_COUNT }, (_, fid) => seed * 100 + fid);
+
+test('RTT probes negotiate packed digests only with a compatible detector on the active channel', () => {
+  const source = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
+  const pingStart = source.indexOf('  const sendNextPing =');
+  const pingEnd = source.indexOf('  const handleDelayPong =', pingStart);
+  const replyStart = source.indexOf("} else if (msg.type === 'delay-ping') {");
+  const replyEnd = source.indexOf("} else if (msg.type === 'delay-pong')", replyStart);
+  assert.ok(pingStart >= 0 && pingEnd > pingStart && replyStart >= 0 && replyEnd > replyStart);
+
+  const messages: unknown[] = [];
+  const send = (message: string) => messages.push(JSON.parse(message));
+  const dc = { send };
+  const peer = { dc, _rttPingCount: 0 };
+  const accepted: (typeof dc)[] = [];
+  const detectors = {
+    legacy: {},
+    packed: { packedDigestType: PACKED_DIGEST_TYPE, notePackedDigestChannel: (ch: typeof dc) => accepted.push(ch) },
+  };
+  const ping = (detector: keyof typeof detectors) =>
+    vm.runInNewContext(`{ ${source.slice(pingStart, pingEnd)} sendNextPing(peer); }`, {
+      window: { KNDesync: detectors[detector] },
+      peer,
+      performance: { now: () => 100 },
+    });
+  const reply = (ch: typeof dc, detector: keyof typeof detectors) => {
+    const msg = { type: 'delay-ping', ts: 50, packedDigestV1: true };
+    vm.runInNewContext(`try { if (false) { ${source.slice(replyStart, replyEnd)} } } catch (_) {}`, {
+      peer,
+      ch,
+      window: { KNDesync: detectors[detector] },
+      msg,
+    });
+  };
+
+  ping('legacy');
+  reply(dc, 'legacy');
+  assert.deepEqual(messages.splice(0), [
+    { type: 'delay-ping', ts: 100 },
+    { type: 'delay-pong', ts: 50 },
+  ]);
+
+  ping('packed');
+  const previous = peer.dc;
+  peer.dc = { send };
+  reply(previous, 'packed');
+  reply(peer.dc, 'packed');
+  assert.deepEqual(messages, [
+    { type: 'delay-ping', ts: 100, packedDigestV1: true },
+    { type: 'delay-pong', ts: 50 },
+    { type: 'delay-pong', ts: 50 },
+  ]);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0], peer.dc);
+});
 
 test('field names and slots follow the registry layout', () => {
   const names = Array.from({ length: FIELD_COUNT }, (_, fid) => fieldName(fid));
@@ -148,6 +210,7 @@ const runDetector = (
   isLocalHost: boolean,
   malformed?: readonly MalformedDigest[],
   scenes?: SceneIds,
+  packed = false,
 ): DesyncSuspect[] => {
   const slot = isLocalHost ? 1 : 0;
   const peer: DetectorPeer = { slot, dc: { readyState: 'open', send: () => undefined } };
@@ -208,7 +271,11 @@ const runDetector = (
     const r = next() % 100;
     if (r < 12) theirs[next() % FIELD_COUNT] = 99;
     if (r === 12) theirs[MATCH_PHASE_FIELD] = 98;
-    detector.onPeerDigest('peerA', { frame, hashes: theirs });
+    if (packed) {
+      const packet = encodePackedDesyncDigest({ frame, hashes: theirs });
+      assert.ok(packet);
+      detector.onPackedPeerDigest('peerA', JSON.parse(packet));
+    } else detector.onPeerDigest('peerA', { frame, hashes: theirs });
     if (malformed && frame % 10 === 0) detector.onPeerDigest('peerA', malformed[(frame / 10) % malformed.length]!);
   }
   return suspects;
@@ -332,6 +399,56 @@ test('decodeDesyncDigest accepts what the detector sends and nothing else', () =
   // Replay data is forwarded with a desync report, so it must fit as well.
   assert.equal(decodeDesyncDigest({ frame: 7, hashes: fullHashes(), replayMeta: 'x' }), null);
   assert.equal(decodeDesyncDigest({ frame: 7, hashes: fullHashes(), replayMeta: { ...replayMeta, pre: ['a'] } }), null);
+});
+
+test('packed digests keep the same finalized-frame suspects in both modes', () => {
+  for (const g of GOLDEN) {
+    assert.equal(digestOf(runDetector(g.mode, g.isLocalHost, undefined, undefined, true)), g.sha256);
+  }
+});
+
+test('packed digests carry exact unsigned field and replay hashes', () => {
+  const hashes = fullHashes();
+  const pre = hashes.map((hash, i) => (i % 3 ? hash : 0xffffffff));
+  const post = pre.map((hash, i) => (i % 2 ? hash : 0));
+  const replayMeta = { target: 42, final: 44, length: 2, pre, post, firstTrajectoryDivergence: null };
+  for (const meta of [null, replayMeta, { ...replayMeta, pre: pre.map(() => 0), post: post.map(() => 0xffffffff) }]) {
+    const digest = { frame: 37, hashes, replayMeta: meta };
+    const packet = encodePackedDesyncDigest(digest);
+    assert.ok(packet);
+    assert.equal(checkPeerText('lockstep', packet).issue, null);
+    assert.deepStrictEqual(decodePackedDesyncDigest(JSON.parse(packet)), digest);
+  }
+  assert.equal(encodePackedDesyncDigest({ frame: 0x100000000, hashes, replayMeta }), null);
+  assert.equal(encodePackedDesyncDigest({ frame: 37, hashes: [...hashes, 0], replayMeta }), null);
+});
+
+test('packed digests reject invalid Base64, replay masks and trailing words', () => {
+  const hashes = fullHashes();
+  const replayMeta = { target: 42, final: 44, length: 2, pre: hashes, post: hashes, firstTrajectoryDivergence: null };
+  const packet = encodePackedDesyncDigest({ frame: 37, hashes, replayMeta });
+  assert.ok(packet);
+  const message = JSON.parse(packet);
+  assert.notEqual(checkPeerText('lockstep', JSON.stringify({ ...message, data: '////' })).issue, null);
+  assert.notEqual(
+    checkPeerText('lockstep', JSON.stringify({ ...message, data: message.data.replace(/^./, '!') })).issue,
+    null,
+  );
+  assert.notEqual(checkPeerText('lockstep', JSON.stringify({ ...message, type: 'digest' })).issue, null);
+  const bytes = Buffer.from(message.data, 'base64');
+  assert.equal(
+    decodePackedDesyncDigest({ type: PACKED_DIGEST_TYPE, data: bytes.subarray(0, -4).toString('base64') }),
+    null,
+  );
+  assert.equal(
+    decodePackedDesyncDigest({
+      type: PACKED_DIGEST_TYPE,
+      data: Buffer.concat([bytes, Buffer.alloc(4)]).toString('base64'),
+    }),
+    null,
+  );
+  bytes.writeUInt32LE(2 ** FIELD_COUNT, bytes.length - 4);
+  assert.equal(decodePackedDesyncDigest({ type: PACKED_DIGEST_TYPE, data: bytes.toString('base64') }), null);
 });
 
 test('a resync that runs frames again drops the digests built for them', () => {

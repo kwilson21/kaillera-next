@@ -317,6 +317,11 @@ done
 # reports frames it never simulated; and with the detector on under Mode 2.
 $QUINT run "$DIGEST" --main=desync_digest_current --invariant=neverReportsAnUnconfirmedHash \
   --max-samples=20000 --max-steps=25 --backend="$BACKEND"
+for variant in desync_digest_wire_unscoped desync_digest_wire_current; do
+  $QUINT test "$DIGEST" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$DIGEST" --main=desync_digest_wire_current --invariant=everyDigestIsReadable \
+  --max-samples=2000 --max-steps=12 --backend="$BACKEND"
 
 # ── RB-CHECK: the rollback engine's cross-peer gameplay-hash check ──────────
 RBCHECK=specs/rb_check.qnt

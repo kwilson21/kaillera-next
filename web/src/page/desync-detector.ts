@@ -18,7 +18,14 @@
 import type { PackedRomAddresses, SceneIds } from '../address-maps.ts';
 import { captureFrame } from '../desync-capture.ts';
 import { digestFrame } from '../desync-confirm.ts';
-import { decodeDesyncDigest, type DesyncDigest } from '../desync-digest.ts';
+import {
+  decodeDesyncDigest,
+  decodePackedDesyncDigest,
+  encodePackedDesyncDigest,
+  PACKED_DIGEST_TYPE,
+  type DesyncDigest,
+  type PackedDesyncDigest,
+} from '../desync-digest.ts';
 import { FIELD_COUNT, MATCH_PHASE_FIELD, fieldName, fieldsToFlag, slotForField } from '../desync-fields.ts';
 
 /* ── Configuration ───────────────────────────────────────────── */
@@ -214,6 +221,7 @@ const cadenceOf = (mode: string): number =>
 /** Build the detector over the page it runs in. `installDesyncDetector` passes `window`. */
 export const createDesyncDetector = (page: DetectorPage) => {
   /* ── State ───────────────────────────────────────────────────── */
+  const packedDigestChannels = new WeakSet<NonNullable<DetectorPeer['dc']>>();
   let mode = 'B';
   let enabled = false;
   let core: DetectorCore | null = null;
@@ -357,10 +365,14 @@ export const createDesyncDetector = (page: DetectorPage) => {
 
   const broadcastDigest = (digest: Digest): void => {
     const peers = currentPeers();
-    const packet = JSON.stringify({ type: 'digest', ...digest });
+    let legacy: string | undefined;
+    let packed: string | null | undefined;
     for (const sid of Object.keys(peers)) {
       const peer = peers[sid];
       if (!peer || !peer.dc || peer.dc.readyState !== 'open') continue;
+      const canPack = packedDigestChannels.has(peer.dc);
+      if (packed === undefined && canPack) packed = encodePackedDesyncDigest(digest);
+      const packet = (canPack ? packed : null) ?? (legacy ??= JSON.stringify({ type: 'digest', ...digest }));
       try {
         peer.dc.send(packet);
       } catch (e) {
@@ -483,11 +495,8 @@ export const createDesyncDetector = (page: DetectorPage) => {
     }
   };
 
-  // A peer's digest is JSON from another browser. It is decoded with
-  // decodeDesyncDigest (web/src/desync-digest.ts, an Effect Schema) before
-  // anything reads it; anything that does not fit is dropped.
-  const ingestPeerDigest = (peerId: string, received: ReceivedDigest): void => {
-    const payload = decodeDesyncDigest(received);
+  // Both wire formats are decoded before the detector uses their field hashes.
+  const ingestPeerDigest = (peerId: string, payload: DesyncDigest | null): void => {
     if (!payload) {
       if (!malformedDigestLogged) {
         malformedDigestLogged = true;
@@ -701,9 +710,19 @@ export const createDesyncDetector = (page: DetectorPage) => {
       broadcastDigest(localDigest);
     },
 
-    onPeerDigest(peerId: string, payload: ReceivedDigest): void {
-      ingestPeerDigest(peerId, payload);
+    notePackedDigestChannel(channel: NonNullable<DetectorPeer['dc']>): void {
+      packedDigestChannels.add(channel);
     },
+
+    onPeerDigest(peerId: string, payload: ReceivedDigest): void {
+      ingestPeerDigest(peerId, decodeDesyncDigest(payload));
+    },
+
+    onPackedPeerDigest(peerId: string, payload: PackedDesyncDigest): void {
+      ingestPeerDigest(peerId, decodePackedDesyncDigest(payload));
+    },
+
+    packedDigestType: PACKED_DIGEST_TYPE,
 
     // A resync took the engine back to `frame` and runs the frames from it
     // again (netplay-rollback.js, _startCatchUp). The digests built for
