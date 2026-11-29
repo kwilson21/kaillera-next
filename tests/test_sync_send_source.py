@@ -138,7 +138,10 @@ def test_harness_link_is_shared_by_a_connections_channels():
     # creates and the ones it receives.
     assert "RealPC.prototype.createDataChannel = function" in src
     assert "pc.addEventListener('datachannel', (e) => pcOf.set(e.channel, pc));" in src
-    assert "addNetworkInitScript(ctx, { lat: LAT, jitter: JITTER, kbps: LINK_KBPS })" in HARNESS.read_text()
+    assert re.search(
+        r"addNetworkInitScript\(ctx,\s*\{\s*lat:\s*LAT,\s*jitter:\s*JITTER,\s*kbps:\s*LINK_KBPS\b",
+        HARNESS.read_text(),
+    )
 
 
 def test_a_request_during_a_transfer_is_queued_not_dropped():
