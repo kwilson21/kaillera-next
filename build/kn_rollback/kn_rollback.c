@@ -142,7 +142,6 @@ static int kn_requested_state_backend = KN_STATE_BACKEND_RETRO;
  * kn_rollback_init / kn_rollback_shutdown cycles. The rb struct mirrors
  * them at init time so the hot path doesn't have to indirect.
  *
- * delta_save_enabled: always-on dirty-mask compute (cheap, used by sparse + debug).
  * delta_restore_enabled: chain-walk restore (works with both full + sparse slots).
  * delta_validate_enabled: parallel-run full restore + hash compare to detect bugs.
  * delta_save_sparse_enabled: NEW (Phase A3). Save writes only dirty blocks to
@@ -155,9 +154,7 @@ static int kn_requested_state_backend = KN_STATE_BACKEND_RETRO;
  * runs, but real gameplay surfaces issues at longer time horizons —
  * same lesson as feedback_validation_passes_glitches_remain.md applies
  * to delta RESTORE too, not just sparse SAVE. Defaulting delta_restore
- * OFF until the cause is properly understood. The save-side dirty mask
- * compute stays ON (cheap, useful for stats and any future delta work). */
-static int kn_user_delta_save_enabled = 1;
+ * OFF until the cause is properly understood. */
 static int kn_user_delta_restore_enabled = 0;
 static int kn_user_delta_validate_enabled = 0;
 /* Phase A3 sparse-save: OFF by default. Validation harness reported 0
@@ -319,13 +316,13 @@ static struct {
      * 18% dirty per ~8-frame interval).
      *
      * delta_phase_in_match: JS-flipped phase tag for stats bucketing.
-     * delta_save_enabled:    always compute mask (cheap, ~64 µs/save).
+     * delta_stats_enabled:   measure dirty blocks for a diagnostic run.
      * delta_restore_enabled: use delta restore (the actual perf win).
      * delta_validate_enabled: parallel-run full restore, hash-compare.
      *   Captures bugs as immediate FATAL log instead of mysterious GL
      *   corruption downstream. Cost: 2x restore memcpy + hash compute. */
     int delta_phase_in_match;
-    int delta_save_enabled;
+    int delta_stats_enabled;
     int delta_restore_enabled;
     int delta_validate_enabled;
     int delta_save_sparse_enabled;
@@ -796,6 +793,10 @@ static int rb_restore_slot_state(int idx) {
     return 1;
 }
 
+static int rb_tracks_dirty_blocks(void) {
+    return rb.delta_stats_enabled || rb.delta_restore_enabled || rb.delta_save_sparse_enabled;
+}
+
 static int rb_save_slot(int idx, int frame, int mark_last) {
     if (rb_using_split_state()) {
         uint32_t cpu_size;
@@ -810,9 +811,8 @@ static int rb_save_slot(int idx, int frame, int mark_last) {
          *     blocks to slot[idx] + update baseline. ~80% bandwidth reduction.
          *     Slot becomes a sparse store — readers must use chain-walk
          *     reconstruction or kn_reconstruct_slot_full().
-         *   - Full mode (default): diff live vs prev_slot (which is full),
-         *     write the dirty mask, then full memcpy slot = live. The dirty
-         *     mask is consumed at restore time to avoid copying clean blocks.
+         *   - Full mode (default): copy the whole snapshot. Only compare it
+         *     with the previous slot when delta restore or diagnostics need it.
          *
          * First save in either mode: mark all dirty, full memcpy. In sparse
          * mode, also populates baseline. */
@@ -828,7 +828,7 @@ static int rb_save_slot(int idx, int frame, int mark_last) {
             : ((rb.ring_size > 1 && rb.ring_rdram_bufs[prev_idx]
                 && rb.ring_frames[prev_idx] >= 0 && rb.split_save_count > 0)
                ? rb.ring_rdram_bufs[prev_idx] : NULL);
-        const int diff_valid = rb.delta_save_enabled
+        const int diff_valid = rb_tracks_dirty_blocks()
             && rb.ring_rdram_dirty_mask
             && block_size_ok
             && diff_target != NULL;
@@ -852,8 +852,8 @@ static int rb_save_slot(int idx, int frame, int mark_last) {
             if (dirty > rb.delta_max_dirty_blocks[p]) rb.delta_max_dirty_blocks[p] = dirty;
             if (dirty < rb.delta_min_dirty_blocks[p]) rb.delta_min_dirty_blocks[p] = dirty;
         } else if (rb.ring_rdram_dirty_mask) {
-            /* No diff target available (first save / wraparound) → mark all
-             * dirty so any restore that uses this slot's mask gets full data. */
+            /* Keep a conservative mask for full snapshots taken before delta
+             * restore was enabled or when the comparison target is missing. */
             memset(rb.ring_rdram_dirty_mask[idx], 1, KN_TAINT_BLOCKS);
         }
         if (sparse) {
@@ -1080,7 +1080,6 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
         rb.delta_min_dirty_blocks[1] = KN_TAINT_BLOCKS + 1;
         /* Mirror user toggles. They survive init via the static globals
          * (see top of file) so JS-set state isn't wiped on match restart. */
-        rb.delta_save_enabled = kn_user_delta_save_enabled;
         rb.delta_restore_enabled = kn_user_delta_restore_enabled;
         rb.delta_validate_enabled = kn_user_delta_validate_enabled;
         rb.delta_save_sparse_enabled = kn_user_delta_save_sparse_enabled;
@@ -2777,12 +2776,12 @@ int kn_get_split_state_stats(uint32_t *out, int count) {
     return 8;
 }
 
-/* Phase A1 diagnostic: JS flips this on game-start / off on game-end so
- * dirty-block measurements separate match gameplay from menus/loading. */
+/* Start diagnostic sampling and choose the bucket for subsequent saves. */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
 #endif
 void kn_set_delta_phase(int in_match) {
+    rb.delta_stats_enabled = 1;
     rb.delta_phase_in_match = in_match ? 1 : 0;
 }
 
@@ -2974,7 +2973,7 @@ int kn_get_delta_stats(uint32_t *out, int count) {
     out[21] = (uint32_t)(rb.delta_restore_blocks_skipped >> 32);
     out[22] = rb.delta_validation_failures;
     out[23] = (uint32_t)(
-        (rb.delta_save_enabled ? 1 : 0) |
+        (rb_tracks_dirty_blocks() ? 1 : 0) |
         ((rb.delta_restore_enabled ? 1 : 0) << 1) |
         ((rb.delta_validate_enabled ? 1 : 0) << 2));
     return 24;

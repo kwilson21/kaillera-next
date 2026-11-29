@@ -15,6 +15,8 @@ Each case is one of the model's scenario tests."""
 
 from __future__ import annotations
 
+import ctypes
+
 import pytest
 
 OWN, HOST = 1, 2
@@ -69,6 +71,42 @@ def ring_copy(lib, frame: int) -> tuple[int, int]:
 def run_frames(lib, count: int) -> None:
     for _ in range(count):
         tick(lib)
+
+
+def test_full_snapshots_remain_restorable_when_delta_restore_is_enabled_mid_match(lib):
+    start(lib, "split-rdram")
+    try:
+        run_frames(lib, 4)
+        stats = (ctypes.c_uint32 * 24)()
+        assert lib.kn_get_delta_stats(stats, len(stats)) == len(stats)
+        assert stats[0] == 0
+        assert stats[23] == 0
+
+        lib.kn_set_delta_restore(1)
+        run_frames(lib, 2)
+        assert ring_copy(lib, 2) == (OWN, 2)
+        assert lib.kn_test_live_frame_block() == 2
+        assert lib.kn_get_delta_stats(stats, len(stats)) == len(stats)
+        assert stats[0] > 0
+        assert stats[16] == 1
+    finally:
+        lib.kn_set_delta_restore(0)
+        lib.kn_rollback_shutdown()
+
+
+def test_delta_diagnostics_can_sample_full_snapshots_without_delta_restore(lib):
+    start(lib, "split-rdram")
+    try:
+        run_frames(lib, 3)
+        lib.kn_set_delta_phase(1)
+        run_frames(lib, 2)
+        stats = (ctypes.c_uint32 * 24)()
+        assert lib.kn_get_delta_stats(stats, len(stats)) == len(stats)
+        assert stats[0] == 0
+        assert stats[8] > 0
+        assert stats[23] == 1
+    finally:
+        lib.kn_rollback_shutdown()
 
 
 def test_a_resync_one_frame_back_saves_the_hosts_state_for_that_frame(rb):
