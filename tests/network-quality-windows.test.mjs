@@ -26,10 +26,10 @@ test('quality uses only future symptoms to label the early observation', () => {
       '3\t150\tf=28\tC-REPLAY start: depth=2 took=1ms',
       '4\t200\tf=38\tRB-INPUT-STALL-TIMEOUT f=38',
     ].join('\n'),
-    fpsWindowStart: { t: 10 },
+    fpsWindowStart: { t: 10, f: 16 },
     fpsWindowEnd: { t: 200, f: 38 },
     networkBaseline: {
-      start: { rtt: earlyRtt },
+      start: { rtt: earlyRtt, resyncs: 0, failedRollbacks: 0 },
       end: { rtt: {}, resyncs: 0, failedRollbacks: 0 },
       midpoint: {
         at: 100,
@@ -46,12 +46,22 @@ test('quality uses only future symptoms to label the early observation', () => {
   };
   const sample = networkQualityWindow(peer);
   assert.equal(sample.observation.rtt, earlyRtt);
+  assert.equal(sample.observation.forwardFps, 4000 / 90);
   assert.equal(sample.observation.iceRttMs, 11);
   assert.equal(sample.observation.autoDelayFrames, 1);
   assert.equal(sample.outcome.replayDepthP95, 2);
   assert.equal(sample.outcome.stallTimeouts, 0);
   assert.equal(outcomeGrade(sample, false), 'Good');
   assert.equal(outcomeGrade(sample, true), null);
+  peer.networkBaseline.midpoint.snapshot.resyncs = 1;
+  peer.networkBaseline.end.resyncs = 1;
+  const afterRecovery = networkQualityWindow(peer);
+  assert.equal(afterRecovery.observation.forwardFps, null);
+  assert.equal(outcomeGrade(afterRecovery, false), 'Good');
+  peer.sync = peer.sync.replace('C-REPLAY start: depth=7 took=1ms', 'RB-INPUT-STALL-TIMEOUT f=20');
+  peer.networkBaseline.midpoint.snapshot.resyncs = 0;
+  peer.networkBaseline.end.resyncs = 0;
+  assert.equal(networkQualityWindow(peer).observation.forwardFps, null);
   peer.networkBaseline.midpoint.timingCoverage = false;
   assert.equal(networkQualityWindow(peer), null);
   peer.networkBaseline.midpoint.timingCoverage = true;

@@ -32,6 +32,14 @@ WIDTH = len(CLASSES)
 SCALE = 1024
 # Rollback's MAX_STALL_MS + RESEND_TIMEOUT_MS, modeled in specs/tick_deadlines.qnt.
 INPUT_STALL_TIMEOUT_SECONDS = 5
+# The pacing criterion in tests/network-quality-windows.mjs uses these limits.
+MIN_FAIR_PROGRESS_FPS = 30
+FRAME_BUDGET_MS = 1000 / 60
+STATISTICAL_CADENCE_MODELS = (
+    "statistical_cadence",
+    "statistical_deadline",
+    "statistical_pacing",
+)
 TRAINING = {
     "seed": 12971,
     "epochs": 28,
@@ -258,11 +266,7 @@ def classify(name, model, observation, fast_frame_gaps=False):
     # diagnostic without assigning a connection-quality grade.
     if x is None or x[-1] >= 0.8:
         return None
-    if (
-        name in ("statistical_cadence", "statistical_deadline")
-        and fast_frame_gaps
-        and x[-3] == 0
-    ):
+    if name in STATISTICAL_CADENCE_MODELS and fast_frame_gaps and x[-3] == 0:
         duration = observation.get("durationMs") or 0
         if (
             duration > 0
@@ -270,8 +274,20 @@ def classify(name, model, observation, fast_frame_gaps=False):
             < model["minFps"]
         ):
             return None
-    if name in ("statistical", "statistical_cadence", "statistical_deadline"):
-        return heuristic(x, model.get("stallTimeoutSeconds"))
+    if name == "statistical" or name in STATISTICAL_CADENCE_MODELS:
+        probabilities = heuristic(x, model.get("stallTimeoutSeconds"))
+        forward_fps = observation.get("forwardFps")
+        if (
+            name == "statistical_pacing"
+            and probabilities[3] > 0.5
+            and x[4] < 0
+            and forward_fps is not None
+            and math.isfinite(forward_fps)
+            and forward_fps >= model["minFairProgressFps"]
+            and observation["normalStepP95Ms"] < model["frameBudgetMs"]
+        ):
+            return softened(2, 0.62)
+        return probabilities
     if name == "lookup":
         return model.get(key_for_lookup(x)) or heuristic(x)
     if name == "tree":
@@ -539,6 +555,11 @@ def main():
         models["statistical_deadline"] = {
             "minFps": args.cadence_floor,
             "stallTimeoutSeconds": INPUT_STALL_TIMEOUT_SECONDS,
+        }
+        models["statistical_pacing"] = {
+            **models["statistical_deadline"],
+            "minFairProgressFps": MIN_FAIR_PROGRESS_FPS,
+            "frameBudgetMs": FRAME_BUDGET_MS,
         }
     real = [session for path in args.matrix for session in live_sessions(path)]
     if args.matrix and not real:

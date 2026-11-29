@@ -262,6 +262,8 @@ Severity seed 6840 independently reproduced both 1.5-second blackout classificat
 
 In a separate seed-6844 relay trial, a single 5.8-second egress blackout after the observation midpoint dropped 222 packets. The guest observed one resync, but the trial recorded 120 guest failed rollbacks, 84 gameplay and 40 game-state mismatches among 1,628 compared frames. Exclude this trial from classifier scoring. It tests the existing four-frame configuration under a severe fault, outside candidate delay selection.
 
+The pacing comparison reuses the lab's early frame and clock readings to record only the average forward rate. It omits the rate when the observation's log coverage is incomplete or rollback failure, a stall timeout or resync occurs. The statistical rule can grade a suspected Poor window Fair when fast delivery is sparse, the early window still advances at 30 fps or more, and normal step p95 fits in one 60 Hz frame. These are the frame-rate and CPU budgets used for lab grading. The later window still provides the reference grade. Earlier artifacts and the synthetic simulator omit this feature and use the deadline rule's result.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

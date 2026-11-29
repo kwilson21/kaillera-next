@@ -101,6 +101,31 @@ def test_deadline_candidate_reserves_unstable_for_gaps_at_the_stall_timeout(
     assert quality.classify("statistical_cadence", cadence, sample, True)[4] == 0.70
 
 
+@pytest.mark.parametrize(
+    "forward_fps,step_ms,gap_ms,grade",
+    [
+        (48, 4, 300, "Fair"),
+        (18, 4, 1500, "Poor"),
+        (None, 4, 300, "Poor"),
+        (48, 18, 300, "Poor"),
+        (48, 4, 5200, "Unstable"),
+    ],
+)
+def test_pacing_candidate_requires_observed_progress_and_available_device_capacity(
+    forward_fps, step_ms, gap_ms, grade
+):
+    sample = observation() | {"forwardFps": forward_fps, "normalStepP95Ms": step_ms}
+    sample["arrivalGaps"]["lockstep"]["maxMs"] = gap_ms
+    candidate = {
+        "minFps": 48,
+        "stallTimeoutSeconds": quality.INPUT_STALL_TIMEOUT_SECONDS,
+        "minFairProgressFps": quality.MIN_FAIR_PROGRESS_FPS,
+        "frameBudgetMs": quality.FRAME_BUDGET_MS,
+    }
+    probabilities = quality.classify("statistical_pacing", candidate, sample, True)
+    assert quality.CLASSES[probabilities.index(max(probabilities))] == grade
+
+
 def test_the_same_training_set_reproduces_integer_artifact():
     rows = [
         (quality.observation_features(observation()), i)

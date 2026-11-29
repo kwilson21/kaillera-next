@@ -48,17 +48,21 @@ export function networkQualityWindow(peer) {
   const log = peer.sync.split('\n');
   const depths = [];
   let stallTimeouts = 0;
+  let observationStallTimeout = false;
   let autoDelayFrames = null;
   for (const line of log) {
     const [, time, , message = ''] = line.split('\t', 4);
-    if (Number(time) < midpoint.at && autoDelayFrames === null) {
+    const at = Number(time);
+    const stallTimeout = message.startsWith('RB-INPUT-STALL-TIMEOUT ');
+    if (at < midpoint.at && autoDelayFrames === null) {
       const delay = AUTO_DELAY.exec(message);
       if (delay) autoDelayFrames = Number(delay[1]);
     }
-    if (!(Number(time) >= midpoint.at && Number(time) < peer.fpsWindowEnd.t)) continue;
+    if (at >= peer.fpsWindowStart.t && at < midpoint.at && stallTimeout) observationStallTimeout = true;
+    if (!(at >= midpoint.at && at < peer.fpsWindowEnd.t)) continue;
     const replay = REPLAY_START.exec(message);
     if (replay) depths.push(Number(replay[1]));
-    if (message.startsWith('RB-INPUT-STALL-TIMEOUT ')) stallTimeouts++;
+    if (stallTimeout) stallTimeouts++;
   }
   depths.sort((a, b) => a - b);
   const forwardTicks = ticks.filter((tick) => tick.path === 'normal');
@@ -90,9 +94,17 @@ export function networkQualityWindow(peer) {
     outcomes.failedRollbacks === null
   )
     return null;
+  const observationFrames = delta(peer.fpsWindowStart.f, midpoint.frame);
+  const observationCanUsePacing =
+    observationFrames !== null &&
+    !observationStallTimeout &&
+    Number(log[0]?.split('\t')[1]) <= peer.fpsWindowStart.t &&
+    delta(start.resyncs, midpoint.snapshot.resyncs) === 0 &&
+    delta(start.failedRollbacks, midpoint.snapshot.failedRollbacks) === 0;
   return {
     observation: {
       durationMs: observationMs,
+      forwardFps: observationCanUsePacing ? (observationFrames * 1000) / observationMs : null,
       rtt: start.rtt,
       ...(midpoint.relayPath && { iceRttMs: midpoint.relayPath.iceRttMs }),
       ...(midpoint.fastFrameGaps !== undefined && { fastFrameGaps: midpoint.fastFrameGaps }),
