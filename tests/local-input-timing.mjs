@@ -1,0 +1,36 @@
+// A loopback probe for scripted button edges. Existing forward-tick traces
+// identify the authored frame that reached the native input writer.
+export function createLocalInputTiming(slot, now = () => performance.now()) {
+  const marks = new Map();
+  let held = false;
+  return {
+    observe(frame, pressed) {
+      if (pressed && !held && Number.isSafeInteger(frame) && frame >= 0 && marks.size < 128) {
+        marks.set(frame, now());
+      }
+      held = pressed;
+    },
+    summarize(sync, delay) {
+      const pending = new Map(marks);
+      const durations = [];
+      for (const line of sync.split('\n')) {
+        const [, time, , message = ''] = line.split('\t', 4);
+        const match = /^NORMAL-INPUT-TR f=(\d+) apply=(\d+) L(\d+)@(\d+)\[(\d+),/.exec(message);
+        if (!match) continue;
+        const [, frame, key, localSlot, appliedKey, buttons] = match.map(Number);
+        if (localSlot !== slot || key !== appliedKey || frame - key !== delay || (buttons & 1) === 0) continue;
+        const duration = Number(time) - pending.get(key);
+        if (!Number.isFinite(duration) || duration < 0) continue;
+        pending.delete(key);
+        durations.push(duration);
+      }
+      durations.sort((a, b) => a - b);
+      return {
+        samples: durations.length,
+        unmatched: pending.size,
+        p50Ms: durations[Math.ceil(durations.length * 0.5) - 1] ?? null,
+        p95Ms: durations[Math.ceil(durations.length * 0.95) - 1] ?? null,
+      };
+    },
+  };
+}
