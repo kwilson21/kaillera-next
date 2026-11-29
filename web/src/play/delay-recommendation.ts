@@ -43,3 +43,31 @@ export function recommendDelayAtStart({
     links.some((link) => link !== null && link.spreadMs >= 32);
   return { version: 1, autoFrames, proposedFrames: eligible ? autoFrames - 2 : autoFrames, links };
 }
+
+type DelayShadowReport = Pick<DelayRecommendation, 'version' | 'autoFrames' | 'proposedFrames'>;
+
+export function createDelayShadow() {
+  let enabled = false;
+  let latest: DelayShadowReport | null = null;
+  return {
+    get enabled() {
+      return enabled;
+    },
+    setEnabled(value: boolean) {
+      enabled = value;
+      if (!value) latest = null;
+    },
+    clear() {
+      latest = null;
+    },
+    read() {
+      return latest;
+    },
+    observe(observation: DelayObservation) {
+      latest = null;
+      if (!enabled || observation.protectedStart) return;
+      const { version, autoFrames, proposedFrames } = recommendDelayAtStart(observation);
+      latest = Object.freeze({ version, autoFrames, proposedFrames });
+    },
+  };
+}
