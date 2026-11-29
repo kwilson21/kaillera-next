@@ -225,7 +225,7 @@ An earlier two-run relay jitter comparison used Auto and the startup candidate w
 
 Run the existing mesh harness with `PLAYERS=3 LATE_JOIN=1 BATTLE_SEED=6811 BENCH_PACKET_RELAY=1 BENCH_DELAY_POLICY=shadow` against the same local relay. Repeat with `BENCH_DELAY_POLICY=apply`. The harness checks that every native engine init used the host's committed delay and that all active links used the relay, in addition to its applied-input and hash checks around admission.
 
-Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exercised fallback. All three engines used four frames, and both host–guest pairs matched all 150 finalized frames in the admission window in each run. Every peer applied 91 non-neutral tags from the late joiner. An eligible startup reduction still needs the same admission test.
+Both runs on the 60 / 35 ms relay profile resolved Auto to four frames and exercised fallback. All three engines used four frames, and both host–guest pairs matched all 150 finalized frames in the admission window in each run. Every peer applied 91 non-neutral tags from the late joiner.
 
 `BENCH_DELAY_FIXTURE=1` supplies a reproducible eligible observation to the same host decision before three real browser engines start. The policy proposed five frames from seven. The shadow run armed all three engines at seven and the apply run armed all three at five. Every host–guest pair matched all 150 admission frames in both runs. The apply run compared 2,913 battle frames with the starting guest and 943 with the late joiner. This tests the handoff after a reduction. The startup observation is supplied by the fixture, so the value of the policy on a measured path remains a separate experiment.
 
