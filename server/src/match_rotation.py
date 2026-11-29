@@ -103,7 +103,7 @@ class MatchMetrics:
     parquet_path: str | None
     parquet_bytes: int | None
     entry_count: int
-    gameplay_diagnosis: str
+    gameplay_diagnosis: str | None
 
 
 def _compute_metrics(
@@ -192,7 +192,7 @@ def _compute_metrics(
         parquet_path=str(parquet_path) if parquet_path else None,
         parquet_bytes=parquet_bytes,
         entry_count=len(merged_entries),
-        gameplay_diagnosis=checks.diagnosis(merged_entries),
+        gameplay_diagnosis=checks.diagnosis(merged_entries) if mode != "streaming" else None,
     )
 
 

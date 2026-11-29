@@ -35,7 +35,7 @@ def test_match_without_comparable_hashes_is_inconclusive():
 def test_skipped_rewind_must_cover_the_checked_frame_and_the_right_peer_direction():
     check = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 lastGood=280 slot=1")
     skip = row("[C] DEEP-MISPREDICT-SKIP slot=1 f=280 target=285 myF=303 depth=18")
-    result = metrics([check, skip])
+    result = metrics([skip, check])
     assert "Suspected cause: P0 skipped a correction for P1 targeting frame 285" in result.gameplay_diagnosis
     for other in (
         {**skip, "slot": 1},
@@ -44,4 +44,8 @@ def test_skipped_rewind_must_cover_the_checked_frame_and_the_right_peer_directio
         row(skip["msg"].replace("myF=303", "myF=298")),
     ):
         assert "Cause unconfirmed" in metrics([other, check]).gameplay_diagnosis
+    assert "Cause unconfirmed" in metrics([check, skip]).gameplay_diagnosis
+    for cut in (row("[C] kn_set_frame: 280"), row("C-LOG-DROPPED n=1")):
+        assert "Cause unconfirmed" in metrics([skip, cut, check]).gameplay_diagnosis
+    assert "Cause unconfirmed" in metrics([{**skip, "seq": 21}, {**check, "seq": 0}]).gameplay_diagnosis
     assert _stamped({"slot": 0}, [{"slot": 1}])[0]["slot"] == 0

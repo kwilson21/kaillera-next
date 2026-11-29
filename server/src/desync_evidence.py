@@ -55,16 +55,35 @@ class GameplayChecks:
         # The input may have had no gameplay effect, so this stays a hypothesis.
         skipped = None
         if self.pairs:
+            pending = {}
+            previous_seq = {}
             for entry in entries:
-                msg = entry.get("msg")
-                if not isinstance(msg, str) or not (skip := _SKIP.match(msg)):
+                msg, slot = entry.get("msg"), entry.get("slot")
+                if not isinstance(msg, str) or type(slot) is not int or not 0 <= slot < 4:
                     continue
-                slot = entry.get("slot")
-                remote, target, current = map(int, skip.groups())
-                if type(slot) is int and (slot, remote) in self.pairs and target < self.first_frame <= current:
-                    witness = (target, slot, remote)
-                    if skipped is None or witness < skipped:
-                        skipped = witness
+                seq = entry.get("seq")
+                # The same slot can reload or install the host's state and
+                # then report a second comparison at the same frame number.
+                restarted = type(seq) is int and seq <= previous_seq.get(slot, -1)
+                if type(seq) is int:
+                    previous_seq[slot] = seq
+                native = msg.removeprefix("[C] ")
+                if restarted or native.startswith(("kn_set_frame:", "kn_rollback_init:", "C-LOG-DROPPED ")):
+                    for remote in range(4):
+                        pending.pop((slot, remote), None)
+                if skip := _SKIP.match(msg):
+                    remote, target, current = map(int, skip.groups())
+                    if (slot, remote) in self.pairs and target < self.first_frame <= current:
+                        pending[slot, remote] = target
+                elif msg.startswith("RB-CHECK "):
+                    check = _CHECK.match(msg)
+                    peer = _PEER.search(msg)
+                    if check and check[2] == "MISMATCH" and int(check[1]) == self.first_frame and peer:
+                        remote = int(peer[1])
+                        if (slot, remote) in pending:
+                            witness = (pending[slot, remote], slot, remote)
+                            if skipped is None or witness < skipped:
+                                skipped = witness
         finding = f"Gameplay hashes differed at compared frame {self.first_frame}."
         if skipped:
             target, slot, remote = skipped
