@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.75.3",
+    "date": "2026-11-29",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Quick taps on Rollback’s on-screen controls are less likely to be missed, including when you slide onto a button and lift between input frames."
+      }
+    ]
+  },
+  {
     "version": "0.75.2",
     "date": "2026-11-29",
     "changes": [
