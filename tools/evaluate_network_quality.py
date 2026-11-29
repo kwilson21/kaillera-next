@@ -319,7 +319,7 @@ def evaluate(name, model, sessions):
 def live_sessions(path):
     data = path.read_bytes()
     matrix = json.loads(data)
-    if matrix["version"] not in (1, 2) or not matrix.get("quality_windows"):
+    if matrix["version"] != 2 or not matrix.get("quality_windows"):
         raise ValueError(f"{path.name} is not a quality-window matrix")
     for trial in matrix["trials"]:
         hashes = trial.get("hashes", {})
@@ -327,14 +327,15 @@ def live_sessions(path):
         if (
             trial["exit"] != 0
             or trial.get("engine_error")
-            or not (hashes.get("battleCoverage") or 0) >= 0.8
+            or trial.get("harness_error")
+            or (hashes.get("battleCoverage") or 0) < 0.8
             or hashes.get("gameplayMismatches") != 0
             or hashes.get("gameStateMismatches") != 0
             or metrics.get("schemaVersion") != 4
         ):
             continue
         for window in metrics["qualityWindows"].values():
-            if window:
+            if window and window.get("outcome", {}).get("forwardFps") is not None:
                 yield {
                     "family": trial["profile"],
                     "deviceControl": metrics["guestCpuRate"] > 1,

@@ -47,7 +47,11 @@ def test_the_same_training_set_reproduces_integer_artifact():
 
 def test_live_evaluation_excludes_integrity_failures(tmp_path):
     path = tmp_path / "matrix.json"
-    window = {"observation": observation(), "grade": "Excellent"}
+    window = {
+        "observation": observation(),
+        "grade": "Excellent",
+        "outcome": {"forwardFps": 60},
+    }
     passing = {
         "exit": 0,
         "profile": "wan",
@@ -70,6 +74,7 @@ def test_live_evaluation_excludes_integrity_failures(tmp_path):
                 "trials": [
                     passing,
                     {**passing, "engine_error": "serving another engine"},
+                    {**passing, "harness_error": "changed the harness"},
                     {
                         **passing,
                         "hashes": {**passing["hashes"], "gameStateMismatches": 1},

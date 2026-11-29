@@ -100,6 +100,18 @@ The initial seed-8121 sweep passed all six local Chrome trials. Values combine r
 
 The six runs compared 4,534 finalized battle hashes with full coverage and no mismatches. Four frames reduced replay work under the two network profiles and added about 33 ms of configured input delay. The CPU-control runs stayed below 44 fps at both delays. These cases support keeping the device observation separate. The trials are too few to estimate out-of-family performance or calibrate a classifier.
 
+## Direct comparison with Auto
+
+Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
+
+| Profile and seed | Auto delay / slowest peer fps / replay steps | Four-frame control fps / replay steps |
+| --- | ---: | ---: |
+| 30 ms one-way, up to 90 ms jitter, 6841 | 8 / 50.1 / 35 | 50.7 / 106 |
+| 30 ms one-way, up to 90 ms jitter, 1931 | 6 / 51.1 / 59 | 53.0 / 93 |
+| 95 ms one-way, up to 35 ms jitter, 6841 | 7 / 50.4 / 112 | 47.8 / 206 |
+
+On the jitter profile, four frames removed 33–67 ms of configured delay at similar simulation rates and increased replay steps. On the higher-latency profile it removed 50 ms of configured delay while reducing frame progress and raising replay work. The comparison identifies a narrow opportunity to reduce Auto's delay on some paths. It measures configured delay, simulation rate and replay work on one machine. Controller-to-display delay and visible corrections still need separate-device checks before selecting a policy.
+
 ## Classifier qualification experiment
 
 The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
