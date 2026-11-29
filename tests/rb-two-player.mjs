@@ -702,6 +702,7 @@
  * Faults arm at the start of the measured battle window and affect both directions.
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
+ * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
 
  */
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
@@ -758,6 +759,10 @@ if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new global
 }
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
+const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
+if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
+}
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (
   BENCH_FRAME_DELAY !== null &&
@@ -2330,7 +2335,17 @@ const install = async (p, role) => {
   await p.evaluate(trackHashLag);
   await p.evaluate(
     (args) => {
-      const { role, VISUAL_CHECK, ADDRESS_MAP_CHECK, ADDRESS_MAP_OF, anyFighter, twelveCb, earlyLag, baseline } = args;
+      const {
+        role,
+        VISUAL_CHECK,
+        ADDRESS_MAP_CHECK,
+        ADDRESS_MAP_OF,
+        anyFighter,
+        twelveCb,
+        earlyLag,
+        baseline,
+        measurePresentation,
+      } = args;
       const battleRandom = window.__knBattleRandom ?? Math.random;
       const W = (window.__tp = {
         role,
@@ -2383,6 +2398,13 @@ const install = async (p, role) => {
         W.networkStart = W.networkSnapshot?.();
         window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
+        if (measurePresentation) {
+          W.presentation?.stop();
+          W.presentation = window.KNCore.canvasCadence.start(document.querySelector('#game canvas'), {
+            frame: frameNow,
+            captureAllowed: () => true,
+          });
+        }
       };
       const pilot = window.KNMenuAutopilot.create({
         read32: (a) => rb.readRdram32(a),
@@ -2608,6 +2630,7 @@ const install = async (p, role) => {
       twelveCb: process.env.TWELVE_CB === '1',
       earlyLag: COMPARE_HASH_LAG,
       baseline: NETWORK_BASELINE,
+      measurePresentation: BENCH_PRESENTATION_TIMING,
     },
   );
 };
@@ -3905,6 +3928,18 @@ const collect = (p, VISUAL_CHECK) =>
       ? (window.__knTickProfile ?? []).filter((tick) => tick.at >= window.__tp.fpsWindowStart.t)
       : [];
     const midpoint = window.__tp.networkMidpoint;
+    const presentation = window.__tp.presentation?.summary();
+    window.__tp.presentation?.stop();
+    const presentationTiming = presentation
+      ? {
+          status: presentation.status,
+          samples: presentation.samples,
+          missedCallbacks: presentation.missedCallbacks,
+          recentSamples: presentation.recentSamples,
+          p95GapMs: presentation.p95GapMs,
+          maxGapMs: presentation.maxGapMs,
+        }
+      : null;
     return {
       hashes: window.__tp.hashes,
       // The lag this page read its hashes at, and each time its engine was
@@ -3924,6 +3959,7 @@ const collect = (p, VISUAL_CHECK) =>
       infoMode: window.NetplayRollback.getInfo?.()?.mode ?? null,
       fpsWindowStart: window.__tp.fpsWindowStart,
       fpsWindowEnd,
+      presentationTiming,
       networkBaseline: networkStart
         ? {
             start: networkStart,
@@ -5193,6 +5229,9 @@ if (NETWORK_BASELINE) {
     guest: networkBaselineOf(G, gameFps.guest),
   };
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
+  if (BENCH_PRESENTATION_TIMING) {
+    summary.networkBaseline.presentationTiming = { host: H.presentationTiming, guest: G.presentationTiming };
+  }
   if (QUALITY_WINDOWS) {
     if (BENCH_PACKET_RELAY) {
       summary.networkBaseline.fastDelivery = compareFastDelivery(
@@ -6041,6 +6080,12 @@ console.log(
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
+const presentationTimingFailed =
+  BENCH_PRESENTATION_TIMING &&
+  [H, G].some(
+    ({ presentationTiming }) => presentationTiming?.status !== 'measuring' || presentationTiming.samples < 120,
+  );
+if (presentationTimingFailed) console.log('BENCH_PRESENTATION_TIMING: both players need at least 120 valid samples');
 const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
 const packetRelayFailed =
   packetRelayPaths &&
@@ -6071,6 +6116,7 @@ if (baselineFailed)
   );
 const failed =
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
+  presentationTimingFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||

@@ -171,6 +171,7 @@ def run_trial(
     quality_windows: bool,
     native_renderer: bool = False,
     packet_relay: bool = False,
+    presentation_timing: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -205,6 +206,8 @@ def run_trial(
         env["CHROMIUM_GPU"] = "1"
     if packet_relay:
         env["BENCH_PACKET_RELAY"] = "1"
+    if presentation_timing:
+        env["BENCH_PRESENTATION_TIMING"] = "1"
     with (directory / "run.log").open("w") as log:
         proc = subprocess.run(
             ["node", "tests/rb-two-player.mjs"],
@@ -248,6 +251,7 @@ def main() -> int:
     parser.add_argument("--quality-windows", action="store_true")
     parser.add_argument("--native-renderer", action="store_true")
     parser.add_argument("--packet-relay", action="store_true")
+    parser.add_argument("--presentation-timing", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
@@ -284,6 +288,7 @@ def main() -> int:
         "quality_windows": args.quality_windows,
         "native_renderer": args.native_renderer,
         "packet_relay": args.packet_relay,
+        "presentation_timing": args.presentation_timing,
         "order_seed": args.order_seed,
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
@@ -307,6 +312,7 @@ def main() -> int:
             args.quality_windows,
             args.native_renderer,
             args.packet_relay,
+            args.presentation_timing,
         )
         try:
             if served_engine(base_url) != loaded_engine:

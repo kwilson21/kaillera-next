@@ -128,6 +128,8 @@ Four wider-jitter runs at 44 ms one-way with up to 94 ms extra jitter matched 4,
 
 A separate fixed-delay sweep on the earlier tail-jitter profile compared Auto at five frames against four fixed frames. All four runs sustained 60 fps on both peers and matched 4,313 finalized frames with full coverage. Total replay work changed from 121 to 126 steps on seed 6821 and from 103 to 129 on seed 6822. Four frames removed 16.7 ms of configured delay. Neither pair measures display latency or visible correction frequency.
 
+On a loopback test with scripted play, add `--presentation-timing` to the matrix to compare how each setting affects the local capture video's submission intervals. The lab reuses the canvas cadence probe during the battle and closes its track before reporting. It keeps only callback counts, recent gap p95 and worst gap. The video stays on the lab page. The probe can affect scheduling, and its callbacks measure the local capture video rather than controller-to-display latency or individual visible corrections. Use the same probe in both configurations and check callback loss alongside the intervals.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
