@@ -77,6 +77,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     activePeers.push({ ...peer, slot: 2, dc: channel('lockstep-2'), rbDc: channel('rollback-input-2') });
   }
   const resendAtSwitch: Record<number, { from: number; upTo: number; ack: number }> = {};
+  const historyChannels = new WeakSet();
   let now = 1000;
   const context = vm.createContext({
     performance: { now: () => now },
@@ -89,6 +90,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     socket: { id: 'guest' },
     menuStartBarrier: { suppressInput: false },
     _resendAtSwitch: resendAtSwitch,
+    _repeatInputHistoryChannels: historyChannels,
     // A resync can rewind the guest into an already authored range.
     _localInputs: Object.fromEntries(
       Array.from({ length: 40 }, (_, i) => [frame - 30 + i, { ...pad, buttons: i + 1 }] as const).filter(
@@ -148,6 +150,8 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     resendAtSwitch,
     tick,
     writes,
+    historyChannels,
+    activePeers,
     channels: () => writes.map((w) => w.channel),
     decoded,
     advance: (ms: number) => {
@@ -166,6 +170,8 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     replaceEpoch: () => vm.runInContext('_syncQueueEpoch++', context),
     replaceInput: () => vm.runInContext('_localInputs[_frameNum] = { ...localInput }', context),
     forgetInput: (tag: number) => vm.runInContext(`delete _localInputs[${tag}]`, context),
+    holdRecentInput: () =>
+      vm.runInContext('for (let f = _frameNum - 7; f < _frameNum; f++) _localInputs[f] = localInput;', context),
   };
 }
 
@@ -191,6 +197,22 @@ test('dual sends history on the fast channel and the current frame on both chann
     });
   }
   assert.equal(f.authored(), 1);
+});
+
+test('repeated history stays on the peer connection that advertised it', () => {
+  const f = sender('dual', true);
+  f.holdRecentInput();
+  const [modern, legacy] = f.activePeers;
+  modern!.lastAckFromPeer = legacy!.lastAckFromPeer = frame - 8;
+  f.historyChannels.add(modern!.dc);
+  f.tick();
+  assert.deepEqual(
+    f.writes.map(({ data }) => data.byteLength),
+    [28, 80, 24, 24],
+  );
+  const repeated = decodeInput(f.writes[0]!.data);
+  const compact = decodeInput(f.writes[1]!.data);
+  assert.deepEqual(repeated, compact);
 });
 
 test('ordered history alone repairs a lagging peer if its first admissible fast packet is lost', () => {
