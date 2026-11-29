@@ -47,6 +47,7 @@ test('quality uses only future symptoms to label the early observation', () => {
   const sample = networkQualityWindow(peer);
   assert.equal(sample.observation.rtt, earlyRtt);
   assert.equal(sample.observation.forwardFps, 4000 / 90);
+  assert.equal(sample.observation.replayDepthP95, 7);
   assert.equal(sample.observation.iceRttMs, 11);
   assert.equal(sample.observation.autoDelayFrames, 1);
   assert.equal(sample.outcome.replayDepthP95, 2);
@@ -57,6 +58,7 @@ test('quality uses only future symptoms to label the early observation', () => {
   peer.networkBaseline.end.resyncs = 1;
   const afterRecovery = networkQualityWindow(peer);
   assert.equal(afterRecovery.observation.forwardFps, null);
+  assert.equal(afterRecovery.observation.replayDepthP95, null);
   assert.equal(outcomeGrade(afterRecovery, false), 'Good');
   peer.sync = peer.sync.replace('C-REPLAY start: depth=7 took=1ms', 'RB-INPUT-STALL-TIMEOUT f=20');
   peer.networkBaseline.midpoint.snapshot.resyncs = 0;
