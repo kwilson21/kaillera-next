@@ -633,6 +633,26 @@ def main():
                 for values in vectors
             ],
         }
+        if args.fast_frame_gaps:
+            statistical_cases = []
+            for session in (*test, *real):
+                for window in session["windows"]:
+                    observation = window["observation"]
+                    expected = {}
+                    for policy in ("deadline", "pacing"):
+                        name = f"statistical_{policy}"
+                        scores = classify(name, models[name], observation, True)
+                        expected[policy] = (
+                            CLASSES[scores.index(max(scores))] if scores else None
+                        )
+                    statistical_cases.append(
+                        {"observation": observation, "expected": expected}
+                    )
+            cases["statistical"] = {
+                "version": 1,
+                "minCompleteCadence": args.cadence_floor,
+                "cases": statistical_cases,
+            }
         (args.out / "browser-cases.json").write_text(json.dumps(cases) + "\n")
 
 
