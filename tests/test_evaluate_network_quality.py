@@ -88,6 +88,19 @@ def test_slow_complete_cadence_abstains_but_confirmed_frame_gaps_are_scored():
     assert quality.classify("statistical_cadence", model, sample, True) is not None
 
 
+@pytest.mark.parametrize("gap_ms, grade", [(1500, "Poor"), (5000, "Unstable")])
+def test_deadline_candidate_reserves_unstable_for_gaps_at_the_stall_timeout(
+    gap_ms, grade
+):
+    sample = observation()
+    sample["arrivalGaps"]["lockstep"]["maxMs"] = gap_ms
+    cadence = {"minFps": 48}
+    deadline = cadence | {"stallTimeoutSeconds": quality.INPUT_STALL_TIMEOUT_SECONDS}
+    probabilities = quality.classify("statistical_deadline", deadline, sample, True)
+    assert quality.CLASSES[probabilities.index(max(probabilities))] == grade
+    assert quality.classify("statistical_cadence", cadence, sample, True)[4] == 0.70
+
+
 def test_the_same_training_set_reproduces_integer_artifact():
     rows = [
         (quality.observation_features(observation()), i)

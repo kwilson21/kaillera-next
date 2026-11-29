@@ -244,6 +244,8 @@ The native development and holdout panels used disjoint battle seeds 6823 and 68
 
 Every candidate graded all ten network windows. The 48-tag statistical rule retained the same six correct grades and abstained on both CPU-control windows. The original statistical and learned candidates gave both CPU windows a network grade. Receiver gaps and native fitting did not beat the statistical score. The native fit saw four Excellent, four Good and two Fair windows. Neither panel tests Unstable, and the holdout tests no Fair window. The two peer outcomes within each match are related. Use independent repeats and verified recovery cases before qualifying a classifier.
 
+A follow-up baseline reserves Unstable for severe gaps at or beyond the engine's five-second input-stall deadline. The same 48-tag CPU guard applies. Replaying seed 6824 for diagnosis corrected both Poor classifications and scored 8/10. On the 700 synthetic holdouts accuracy stayed at 66.7%, with Unstable recall at 7.9%. The reused native panel was the source of the failure hypothesis. Use a fresh pre-registered severity panel to check the change independently.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
