@@ -693,12 +693,15 @@
  * start boundary. The harness requires the actual delay on both peers to match.
  * BENCH_DELAY_POLICY=shadow|apply evaluates the start-only candidate.
  * Shadow only records it. Apply changes the host's delay in the loopback lab.
+ * BENCH_PACKET_RELAY=1 forces relay-only ICE and verifies the selected path.
+ * Use a local TURN service for packet-layer experiments.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
  * BENCH_FAST_LOSS_RATE starts a loss burst per eligible fast message with that
  * probability, and BENCH_FAST_BURST_LENGTH sets its length (default one).
  * BENCH_ORDERED_HOLD_EVERY=N holds every Nth ordered input by BENCH_ORDERED_HOLD_MS.
  * Faults arm at the start of the measured battle window and affect both directions.
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
+ * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
 
  */
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
@@ -714,12 +717,13 @@ import {
 } from './frozen-recovery.mjs';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
+import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
 import { recommendDelayAtStart } from './adaptive-delay-policy.mjs';
-import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
   observerDbNote,
@@ -752,6 +756,8 @@ const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
+const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
+if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (
   BENCH_FRAME_DELAY !== null &&
@@ -819,6 +825,9 @@ const FREEZE_MS = FREEZE_HOST_MS || FREEZE_GUEST_MS;
 const OUT = process.env.OUT || '/tmp/two-player';
 const HOST_BROWSER = process.env.HOST_BROWSER || 'chromium';
 const GUEST_BROWSER = process.env.GUEST_BROWSER || 'chromium';
+const CHROMIUM_GPU = process.env.CHROMIUM_GPU === '1';
+if (CHROMIUM_GPU && !(NETWORK_BASELINE && (HOST_BROWSER === 'chromium' || GUEST_BROWSER === 'chromium')))
+  throw new Error('CHROMIUM_GPU needs a Chromium network baseline');
 const BENCH_GUEST_CPU_RATE = Number(process.env.BENCH_GUEST_CPU_RATE || 1);
 if (
   !(Number.isFinite(BENCH_GUEST_CPU_RATE) && BENCH_GUEST_CPU_RATE >= 1) ||
@@ -1474,7 +1483,7 @@ fs.mkdirSync(OUT, { recursive: true });
 const room = 'TP' + Math.random().toString(36).slice(2, 8).toUpperCase();
 
 const HEADLESS = process.env.HEADED !== '1';
-// Chromium is forced onto swiftshader software GL (see the
+// Chromium defaults to swiftshader software GL (see the
 // HOST_BROWSER/GUEST_BROWSER doc above). Both launchers are lazy and
 // memoized to at most one instance each, so the default (both sides
 // unset) shares a single Chromium instance and a WebKit/WebKit run never
@@ -1484,7 +1493,10 @@ const chromiumBrowser = async () =>
   (_chromiumBrowser ??= await chromium.launch({
     headless: HEADLESS,
     ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'],
+    args: [
+      ...(CHROMIUM_GPU ? ['--enable-gpu'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
+      '--autoplay-policy=no-user-gesture-required',
+    ],
   }));
 let _webkitBrowser = null;
 const webkitBrowser = async () => (_webkitBrowser ??= await webkit.launch({ headless: HEADLESS }));
@@ -1933,6 +1945,7 @@ const mkPage = async (
     kbps: LINK_KBPS,
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
     measureArrival: NETWORK_BASELINE,
+    forceRelay: BENCH_PACKET_RELAY,
     inputFault: INPUT_FAULT
       ? {
           seed: (NETWORK_SEED ^ 0x517c6f21) + Number(name === 'guest'),
@@ -2364,7 +2377,8 @@ const install = async (p, role) => {
           };
         };
       }
-      window.__tp.markFpsWindowStart = () => {
+      window.__tp.markFpsWindowStart = async () => {
+        await window.__knLink.markFastCounters?.();
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
         window.__knLink.armInputFault?.();
@@ -2774,7 +2788,7 @@ if (inBattle) {
       Promise.all([
         guest.evaluate(() => {
           window.__knThrottle = true;
-          window.__tp.markFpsWindowStart();
+          return window.__tp.markFpsWindowStart();
         }),
         host.evaluate(() => window.__tp.markFpsWindowStart()),
       ]).then(
@@ -3833,8 +3847,12 @@ if (inBattle) {
     await host.waitForTimeout(halfBattleMs);
     await Promise.all(
       [host, guest].map((page) =>
-        page.evaluate(() => {
+        page.evaluate(async () => {
           const W = window.__tp;
+          const [relayPath, fastCounters] = await Promise.all([
+            window.__knLink.packetRelayPath?.(),
+            window.__knLink.fastCounterDeltas?.(),
+          ]);
           const at = performance.now();
           const profile = window.__knTickProfile ?? [];
           const samples = profile.filter((tick) => tick.at >= W.fpsWindowStart.t).length;
@@ -3844,6 +3862,9 @@ if (inBattle) {
             frame: W.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
             snapshot: W.networkSnapshot(),
             arrivalGaps: window.__knLink.inputArrival.summarize(),
+            relayPath,
+            fastCounters,
+            fastFrameGaps: window.__knLink.fastFrameGaps?.(),
             normalStepP95Ms: summary?.normal.step.p95 ?? null,
             timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
           };
@@ -4985,6 +5006,9 @@ const linkReport = (() => {
   };
 })();
 
+const packetRelayPath = (page) => page.evaluate(() => window.__knLink.packetRelayPath());
+const packetRelayPaths = BENCH_PACKET_RELAY ? await Promise.all([packetRelayPath(host), packetRelayPath(guest)]) : null;
+
 const networkBaselineOf = (peer, fps) => {
   if (!peer.networkBaseline) return null;
   const { start, end, profile, replaySteps, arrivalGaps } = peer.networkBaseline;
@@ -5136,10 +5160,21 @@ const summary = {
   frozenRecovery: { recoveries, framesExcluded, mismatchesExcluded, ...recoveryIntegrity },
   ...(VISUAL_CHECK ? { visualCheck } : {}),
 };
+let chromiumRenderer;
+if (CHROMIUM_GPU) {
+  const session = await _chromiumBrowser.newBrowserCDPSession();
+  try {
+    const { gpu } = await session.send('SystemInfo.getInfo');
+    chromiumRenderer = chromiumRendererMode(gpu);
+  } finally {
+    await session.detach();
+  }
+}
 if (NETWORK_BASELINE) {
   summary.networkBaseline = {
     schemaVersion: QUALITY_WINDOWS ? 4 : 3,
     browserBuilds: { host: hostBrowser.version(), guest: guestBrowser.version() },
+    ...(CHROMIUM_GPU && { chromiumRenderer }),
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,
@@ -5157,7 +5192,14 @@ if (NETWORK_BASELINE) {
     host: networkBaselineOf(H, gameFps.host),
     guest: networkBaselineOf(G, gameFps.guest),
   };
+  if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (QUALITY_WINDOWS) {
+    if (BENCH_PACKET_RELAY) {
+      summary.networkBaseline.fastDelivery = compareFastDelivery(
+        H.networkBaseline?.midpoint?.fastCounters,
+        G.networkBaseline?.midpoint?.fastCounters,
+      );
+    }
     summary.networkBaseline.qualityWindows = Object.fromEntries(
       Object.entries({ host: H, guest: G }).map(([role, peer]) => {
         const window = networkQualityWindow(peer);
@@ -5999,6 +6041,13 @@ console.log(
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
+const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
+const packetRelayFailed =
+  packetRelayPaths &&
+  [...packetRelayPaths, ...observedRelayPaths].some(
+    (path) => path?.localType !== 'relay' || path.remoteType !== 'relay',
+  );
+if (packetRelayFailed) console.log('BENCH_PACKET_RELAY: both players must use nominated relay pairs');
 const delayRecommendationFailed =
   BENCH_DELAY_POLICY !== null &&
   (!H.delayRecommendation ||
@@ -6021,7 +6070,9 @@ if (baselineFailed)
     'NETWORK_BASELINE: both peers must report the window, use the requested configuration and exercise the input fault',
   );
 const failed =
+  (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   qualityWindowsFailed ||
+  packetRelayFailed ||
   delayRecommendationFailed ||
   baselineFailed ||
   startLostFailed ||

@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+
+test('fast delivery pairs each sender with the opposite receiver and preserves window skew', () => {
+  const host = { startMs: 100, endMs: 1100, startReadMs: 101, endReadMs: 1101, sent: 63, received: 67 };
+  const guest = { startMs: 102, endMs: 1108, startReadMs: 110, endReadMs: 1120, sent: 66, received: 60 };
+  assert.deepEqual(compareFastDelivery(host, guest), {
+    startSkewMs: 2,
+    endSkewMs: 8,
+    startReadSkewMs: 9,
+    endReadSkewMs: 19,
+    hostToGuest: { sent: 63, received: 60 },
+    guestToHost: { sent: 66, received: 67 },
+  });
+  assert.equal(compareFastDelivery(host, null), null);
+  assert.equal(compareFastDelivery(host, { ...guest, received: -1 }), null);
+});
 
 test('quality uses only future symptoms to label the early observation', () => {
   const earlyRtt = { samples: 20, p50Ms: 12, p95Ms: 15 };
@@ -21,6 +36,7 @@ test('quality uses only future symptoms to label the early observation', () => {
         frame: 20,
         snapshot: { resyncs: 0, failedRollbacks: 0 },
         arrivalGaps: {},
+        relayPath: { localType: 'relay', remoteType: 'relay', iceRttMs: 11 },
         normalStepP95Ms: 3,
         timingCoverage: true,
       },
@@ -30,6 +46,7 @@ test('quality uses only future symptoms to label the early observation', () => {
   };
   const sample = networkQualityWindow(peer);
   assert.equal(sample.observation.rtt, earlyRtt);
+  assert.equal(sample.observation.iceRttMs, 11);
   assert.equal(sample.observation.autoDelayFrames, 1);
   assert.equal(sample.outcome.replayDepthP95, 2);
   assert.equal(sample.outcome.stallTimeouts, 0);
