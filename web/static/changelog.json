@@ -1,5 +1,31 @@
 [
   {
+    "version": "0.74.0",
+    "date": "2026-11-29",
+    "changes": [
+      {
+        "type": "feat",
+        "message": "Smash 64 and Smash Remix players can opt in before a Rollback match to share controller inputs for improving prediction. Sharing is off by default, and you can withdraw and delete your saved data from the Rollback input sharing settings."
+      },
+      {
+        "type": "feat",
+        "message": "Rollback recovers missing controller inputs more reliably during connection hiccups and after reconnecting. Longer recoveries show what is happening and when you need to act."
+      },
+      {
+        "type": "feat",
+        "message": "The room’s Advanced settings now offer Faster rendering (experimental) on supported systems. Each player can turn it on for their own display."
+      },
+      {
+        "type": "feat",
+        "message": "Lockstep is now called Classic."
+      },
+      {
+        "type": "feat",
+        "message": "Joining a match in progress recovers more reliably if the host’s resume message is lost."
+      }
+    ]
+  },
+  {
     "version": "0.73.14",
     "date": "2026-11-26",
     "changes": [
