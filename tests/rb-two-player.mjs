@@ -779,10 +779,23 @@ if (
 if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 'rollback' && NETWORK_SEED !== null)) {
   throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
 }
-const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 60);
 const QUALITY_WINDOWS = process.env.NETWORK_QUALITY_WINDOWS === '1';
-if (QUALITY_WINDOWS && !(NETWORK_BASELINE && MODE === 'rollback' && BATTLE_SECONDS >= 10)) {
-  throw new Error('NETWORK_QUALITY_WINDOWS needs a Rollback network baseline and at least ten seconds of battle');
+const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || (QUALITY_WINDOWS ? 20 : 60));
+// Each half must fit the 1,200-entry diagnostic tick profile at 60 Hz.
+if (
+  QUALITY_WINDOWS &&
+  !(
+    NETWORK_BASELINE &&
+    MODE === 'rollback' &&
+    BENCH_FRAME_DELAY === 4 &&
+    BENCH_TRANSPORT === 'dual' &&
+    BATTLE_SECONDS >= 10 &&
+    BATTLE_SECONDS < 40
+  )
+) {
+  throw new Error(
+    'NETWORK_QUALITY_WINDOWS needs a dual-input four-frame Rollback baseline and 10 to under 40 battle seconds',
+  );
 }
 // Block the host's (or guest's) main thread this long mid-battle (a frozen
 // tab). The other side drops it as a phantom; when it returns, the guest
