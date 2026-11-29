@@ -600,3 +600,27 @@ module replacement_start_transport_before {
 module replacement_start_transport_fixed {
   import replacement_start_transport(REPEAT_POLICY = true).*
 }
+
+// Explicit requests replace RTT estimates for those players. The host
+// still announces one delay for all starters, including older guests.
+module start_delay_preference {
+  const HONORS_FIXED: bool
+
+  pure def request(fixed: int, automatic: int): int =
+    if (HONORS_FIXED and fixed > 0) fixed else automatic
+  pure def room(saved: int, solo: bool, host: int, guest: int): int =
+    if (saved >= 0) saved else if (solo) 0 else if (host >= guest) host else guest
+
+  run bothPickedTwoTest = assert(
+    room(-1, false, request(2, 1), request(2, 1)) == (if (HONORS_FIXED) 2 else 1))
+  run fixedGuestTest = assert(
+    room(-1, false, request(0, 1), request(3, 1)) == (if (HONORS_FIXED) 3 else 1))
+  run fixedHostWithOlderGuestTest = assert(
+    room(-1, false, request(4, 1), request(0, 2)) == (if (HONORS_FIXED) 4 else 2))
+  run automaticGuestNeedsMoreDelayTest = assert(room(-1, false, request(2, 1), request(0, 3)) == 3)
+  run soloUsesZeroTest = assert(room(-1, true, request(4, 1), 0) == 0)
+  run restoredMatchKeepsItsDelayTest = assert(room(1, false, request(4, 2), request(5, 2)) == 1)
+}
+
+module start_delay_preference_before { import start_delay_preference(HONORS_FIXED = false).* }
+module start_delay_preference_fixed { import start_delay_preference(HONORS_FIXED = true).* }
