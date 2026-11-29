@@ -26,7 +26,8 @@ const artifact = JSON.parse(artifactBytes);
 const vectors = JSON.parse(vectorBytes);
 if (
   artifact.version !== 1 ||
-  artifact.featureVersion !== 1 ||
+  ![1, 2].includes(artifact.featureVersion) ||
+  (vectors.featureVersion ?? 1) !== artifact.featureVersion ||
   vectors.version !== 1 ||
   vectors.datasetSha256 !== artifact.datasetSha256 ||
   !vectors.cases?.length
@@ -89,6 +90,7 @@ try {
     JSON.stringify(
       {
         version: 1,
+        featureVersion: artifact.featureVersion,
         browser: values.browser,
         browserVersion: browser.version(),
         cpuRate,

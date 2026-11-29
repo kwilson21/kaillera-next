@@ -22,6 +22,12 @@ FEATURES = (
     "fastGap",
     "normalStep",
 )
+FEATURES_WITH_FAST_GAPS = (
+    *FEATURES[:-1],
+    "fastFrameMissingShare",
+    "fastFrameLongestGap",
+    FEATURES[-1],
+)
 WIDTH = len(CLASSES)
 SCALE = 1024
 TRAINING = {
@@ -33,7 +39,7 @@ TRAINING = {
 }
 
 
-def observation_features(observation):
+def observation_features(observation, fast_frame_gaps=False):
     if not observation or not observation["timingCoverage"]:
         return None
     rtt = observation.get("rtt")
@@ -58,6 +64,22 @@ def observation_features(observation):
     )
     if not all(map(math.isfinite, values)):
         return None
+    if fast_frame_gaps:
+        gaps = observation.get("fastFrameGaps") or {}
+        seen, missing, longest = (
+            gaps.get(name)
+            for name in ("observedFrames", "missingFrames", "longestGapFrames")
+        )
+        if (
+            all(type(value) is int for value in (seen, missing, longest))
+            and 12 <= seen
+            and 0 <= longest <= missing
+            and seen + missing <= 1200
+        ):
+            extra = (8 * missing / (seen + missing), longest / 8)
+        else:
+            extra = (-1, -1)
+        values = (*values[:-1], *extra, values[-1])
     return tuple(max(-1, min(8, value)) for value in values)
 
 
@@ -74,7 +96,7 @@ def softened(index, confidence):
 
 
 def heuristic(features):
-    rtt, tail, gap, longest, fast, _ = features
+    rtt, tail, gap, longest, fast = features[:5]
     if longest >= 2.0 or (fast < 0 and longest > 1.1):
         return softened(4, 0.70)
     if longest >= 0.23 and (fast < 0 or fast > 0.65):
@@ -87,7 +109,15 @@ def heuristic(features):
 
 
 def key_for_lookup(features):
-    rtt, _, gap, longest, fast, _ = features
+    rtt, _, gap, longest, fast = features[:5]
+    frame_gap_bucket = (
+        (
+            bisect.bisect_right((0, 0.08, 0.32), features[5]),
+            bisect.bisect_right((0, 0.25, 0.5), features[6]),
+        )
+        if len(features) == len(FEATURES_WITH_FAST_GAPS)
+        else ()
+    )
     return ":".join(
         map(
             str,
@@ -98,6 +128,7 @@ def key_for_lookup(features):
                 ),
                 bisect.bisect_right((0.10, 0.24, 0.9, 2.0), longest),
                 int(fast < 0),
+                *frame_gap_bucket,
             ),
         )
     )
@@ -128,7 +159,7 @@ def fit_tree(rows, depth):
         return leaf
     best_cost = gini_cost(histogram(rows))
     best = None
-    for column in range(len(FEATURES)):
+    for column in range(len(rows[0][0])):
         ordered = sorted(x[column] for x, _ in rows)
         for boundary in sorted({ordered[len(ordered) * i // 8] for i in range(1, 8)}):
             left = [row for row in rows if row[0][column] < boundary]
@@ -160,14 +191,14 @@ def dot(a, b):
     return sum(x * y for x, y in zip(a, b, strict=True))
 
 
-def fit_dense(rows, hidden_units):
+def fit_dense(rows, hidden_units, feature_count=len(FEATURES)):
     rng = Random(TRAINING["seed"])
     hidden = [
-        [rng.uniform(-0.15, 0.15) for _ in range(len(FEATURES) + 1)]
+        [rng.uniform(-0.15, 0.15) for _ in range(feature_count + 1)]
         for _ in range(hidden_units)
     ]
     outputs = [
-        [rng.uniform(-0.15, 0.15) for _ in range((hidden_units or len(FEATURES)) + 1)]
+        [rng.uniform(-0.15, 0.15) for _ in range((hidden_units or feature_count) + 1)]
         for _ in range(WIDTH)
     ]
     training_rows = list(rows)
@@ -209,18 +240,26 @@ def dense_scores(model, values):
     return [dot(row, inputs) for row in model["outputs"]]
 
 
-def classify(name, model, observation):
+def classify(name, model, observation, fast_frame_gaps=False):
     if name == "delay_label":
         delay = observation.get("autoDelayFrames")
         if delay is None:
             return None
         return softened(bisect.bisect_left((2, 4, 6), delay), 1.0)
-    x = observation_features(observation)
+    x = observation_features(observation, fast_frame_gaps)
     # Device pressure is an attribution gap, so keep it eligible for a wider
     # diagnostic without assigning a connection-quality grade.
     if x is None or x[-1] >= 0.8:
         return None
-    if name == "statistical":
+    if name == "statistical_cadence" and fast_frame_gaps and x[-3] == 0:
+        duration = observation.get("durationMs") or 0
+        if (
+            duration > 0
+            and 1000 * observation["fastFrameGaps"]["observedFrames"] / duration
+            < model["minFps"]
+        ):
+            return None
+    if name in ("statistical", "statistical_cadence"):
         return heuristic(x)
     if name == "lookup":
         return model.get(key_for_lookup(x)) or heuristic(x)
@@ -232,7 +271,7 @@ def classify(name, model, observation):
     return softmax([score / (SCALE * SCALE) for score in scores])
 
 
-def evaluate(name, model, sessions):
+def evaluate(name, model, sessions, fast_frame_gaps=False):
     confusion = [[0] * (WIDTH + 1) for _ in CLASSES]
     device = Counter()
     eligible = Counter()
@@ -249,7 +288,9 @@ def evaluate(name, model, sessions):
         family = session["family"]
         for window in session["windows"]:
             start = time.perf_counter_ns()
-            probabilities = classify(name, model, window["observation"])
+            probabilities = classify(
+                name, model, window["observation"], fast_frame_gaps
+            )
             times.append(time.perf_counter_ns() - start)
             guess = probabilities.index(max(probabilities)) if probabilities else None
             if window["grade"] is None:
@@ -358,11 +399,18 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--matrix", type=Path, action="append", default=[])
     parser.add_argument("--browser-cases", action="store_true")
+    parser.add_argument("--fast-frame-gaps", action="store_true")
     args = parser.parse_args()
     data = args.dataset.read_bytes()
     dataset = json.loads(data)
     if dataset["version"] != 1:
         parser.error("unsupported synthetic dataset version")
+    if args.fast_frame_gaps and dataset.get("featureVersion") != 2:
+        parser.error(
+            "generate receiver features with the simulator's --fast-frame-gaps"
+        )
+    feature_version = 2 if args.fast_frame_gaps else 1
+    features = FEATURES_WITH_FAST_GAPS if args.fast_frame_gaps else FEATURES
     development = [
         session
         for session in dataset["sessions"]
@@ -380,20 +428,25 @@ def main():
     ):
         parser.error("development and test must use disjoint link families")
     rows = [
-        (features, CLASSES.index(window["grade"]))
+        (values, CLASSES.index(window["grade"]))
         for session in development
         for window in session["windows"]
         if window["grade"]
-        and (features := observation_features(window["observation"])) is not None
+        and (
+            values := observation_features(window["observation"], args.fast_frame_gaps)
+        )
+        is not None
     ]
     models = {
         "delay_label": {},
         "statistical": {},
         "lookup": fit_lookup(rows),
         "tree": fit_tree(rows, TRAINING["treeDepth"]),
-        "linear_int": fit_dense(rows, 0),
-        "neural_int": fit_dense(rows, TRAINING["hiddenUnits"]),
+        "linear_int": fit_dense(rows, 0, len(features)),
+        "neural_int": fit_dense(rows, TRAINING["hiddenUnits"], len(features)),
     }
+    if args.fast_frame_gaps:
+        models["statistical_cadence"] = {"minFps": 45}
     real = [session for path in args.matrix for session in live_sessions(path)]
     if args.matrix and not real:
         parser.error("no valid multiplayer quality windows")
@@ -402,26 +455,30 @@ def main():
         "version": 1,
         "datasetSha256": sha256(data).hexdigest(),
         "training": TRAINING,
-        "features": FEATURES,
+        "features": features,
         "classes": CLASSES,
         "developmentFamilies": sorted(development_families),
         "testFamilies": sorted(test_families),
-        "test": {name: evaluate(name, model, test) for name, model in models.items()},
+        "test": {
+            name: evaluate(name, model, test, args.fast_frame_gaps)
+            for name, model in models.items()
+        },
     }
     if real:
         result["realMatrixSha256"] = [
             sha256(path.read_bytes()).hexdigest() for path in args.matrix
         ]
         result["real"] = {
-            name: evaluate(name, model, real) for name, model in models.items()
+            name: evaluate(name, model, real, args.fast_frame_gaps)
+            for name, model in models.items()
         }
     (args.out / "report.json").write_text(json.dumps(result, indent=2) + "\n")
     artifact = {
         "version": 1,
-        "featureVersion": 1,
+        "featureVersion": feature_version,
         "datasetSha256": result["datasetSha256"],
         "training": TRAINING,
-        "features": FEATURES,
+        "features": features,
         "classes": CLASSES,
         "models": models,
     }
@@ -429,15 +486,21 @@ def main():
     if args.browser_cases:
         vectors = sorted(
             {
-                quantized_input(features)
+                quantized_input(values)
                 for session in test
                 for window in session["windows"]
-                if (features := observation_features(window["observation"])) is not None
-                and features[-1] < 0.8
+                if (
+                    values := observation_features(
+                        window["observation"], args.fast_frame_gaps
+                    )
+                )
+                is not None
+                and values[-1] < 0.8
             }
         )
         cases = {
             "version": 1,
+            **({"featureVersion": feature_version} if args.fast_frame_gaps else {}),
             "datasetSha256": artifact["datasetSha256"],
             "cases": [
                 {

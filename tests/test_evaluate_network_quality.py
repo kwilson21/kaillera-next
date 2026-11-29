@@ -29,6 +29,46 @@ def test_missing_or_pressure_sensitive_observations_abstain():
     assert quality.classify("delay_label", {}, pressured)[0] == 1.0
 
 
+def test_receiver_feature_schema_preserves_missingness_and_device_guard():
+    sample = observation()
+    baseline = quality.observation_features(sample)
+    assert quality.observation_features(sample, True) == (
+        *baseline[:-1],
+        -1,
+        -1,
+        baseline[-1],
+    )
+    sample["fastFrameGaps"] = {
+        "observedFrames": 90,
+        "missingFrames": 10,
+        "longestGapFrames": 4,
+    }
+    assert quality.observation_features(sample, True) == (
+        *baseline[:-1],
+        0.8,
+        0.5,
+        baseline[-1],
+    )
+    sample["normalStepP95Ms"] = 25.0
+    assert quality.classify("statistical", {}, sample, True) is None
+
+
+def test_slow_complete_cadence_abstains_but_confirmed_frame_gaps_are_scored():
+    sample = observation()
+    sample["durationMs"] = 1000
+    sample["fastFrameGaps"] = {
+        "observedFrames": 42,
+        "missingFrames": 0,
+        "longestGapFrames": 0,
+    }
+    assert quality.classify("statistical", {}, sample, True) is not None
+    model = {"minFps": 45}
+    assert quality.classify("statistical_cadence", model, sample, True) is None
+    sample["fastFrameGaps"]["missingFrames"] = 2
+    sample["fastFrameGaps"]["longestGapFrames"] = 1
+    assert quality.classify("statistical_cadence", model, sample, True) is not None
+
+
 def test_the_same_training_set_reproduces_integer_artifact():
     rows = [
         (quality.observation_features(observation()), i)
