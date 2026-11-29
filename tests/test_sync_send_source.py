@@ -137,7 +137,8 @@ def test_harness_link_is_shared_by_a_connections_channels():
     # LINK_KBPS: one link per RTCPeerConnection, found from the channels it
     # creates and the ones it receives.
     assert "RealPC.prototype.createDataChannel = function" in src
-    assert "pc.addEventListener('datachannel', (e) => pcOf.set(e.channel, pc));" in src
+    assert "pc.addEventListener('datachannel', (e) => recordChannel(pc, e.channel));" in src
+    assert "pcOf.set(channel, pc);" in src
     assert re.search(
         r"addNetworkInitScript\(ctx,\s*\{\s*lat:\s*LAT,\s*jitter:\s*JITTER,\s*kbps:\s*LINK_KBPS\b",
         HARNESS.read_text(),

@@ -45,12 +45,56 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
   };
 }
 
+export function createInputArrivalProbe(now) {
+  const gaps = new Map();
+  let generation = 0;
+  const arm = () => {
+    generation++;
+    gaps.clear();
+  };
+  const observe = (channel) => {
+    const label = channel.label;
+    if (label !== 'lockstep' && label !== 'rollback-input') return;
+    let previousAt = 0;
+    let seenGeneration = 0;
+    channel.addEventListener('message', (event) => {
+      if (!generation || !(event.data instanceof ArrayBuffer)) return;
+      const at = now();
+      if (seenGeneration === generation) {
+        let samples = gaps.get(label);
+        if (!samples) gaps.set(label, (samples = []));
+        samples.push(at - previousAt);
+        if (samples.length > 1200) samples.shift();
+      }
+      seenGeneration = generation;
+      previousAt = at;
+    });
+  };
+  const summarize = () =>
+    Object.fromEntries(
+      [...gaps].map(([label, intervals]) => {
+        const sorted = intervals.slice().sort((a, b) => a - b);
+        return [
+          label,
+          {
+            samples: sorted.length,
+            p50Ms: sorted[Math.ceil(sorted.length * 0.5) - 1],
+            p95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
+            maxMs: sorted.at(-1),
+          },
+        ];
+      }),
+    );
+  return { arm, observe, summarize };
+}
+
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault },
+  { lat, jitter, kbps, seed, inputFault, measureArrival },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
   createInputFault,
+  createInputArrivalProbe,
 ) => {
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
@@ -66,6 +110,8 @@ export const networkInitScript = (
   });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
   const fault = inputFault ? createInputFault(inputFault, createSeededRandom) : null;
+  const arrival = measureArrival ? createInputArrivalProbe(() => performance.now()) : null;
+  if (arrival) window.__knLink.inputArrival = arrival;
   if (fault) {
     window.__knLink.armInputFault = () => {
       window.__knLink.inputFault = fault.stats;
@@ -76,18 +122,22 @@ export const networkInitScript = (
   // is added as the connection is made, so it runs before the page's own
   // ondatachannel handler, which sends on the channel.
   const pcOf = new WeakMap();
+  const recordChannel = (pc, channel) => {
+    pcOf.set(channel, pc);
+    arrival?.observe(channel);
+  };
   const RealPC = window.RTCPeerConnection;
   window.RTCPeerConnection = new Proxy(RealPC, {
     construct(target, args, newTarget) {
       const pc = Reflect.construct(target, args, newTarget);
-      pc.addEventListener('datachannel', (e) => pcOf.set(e.channel, pc));
+      pc.addEventListener('datachannel', (e) => recordChannel(pc, e.channel));
       return pc;
     },
   });
   const realCreate = RealPC.prototype.createDataChannel;
   RealPC.prototype.createDataChannel = function (...args) {
     const ch = realCreate.apply(this, args);
-    pcOf.set(ch, this);
+    recordChannel(this, ch);
     return ch;
   };
   const links = new WeakMap(); // connection (or a channel with none known) -> {link, timer}
@@ -582,7 +632,10 @@ export const networkInitScript = (
 };
 
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
-export const addNetworkInitScript = (ctx, { lat, jitter, kbps = 0, seed = null, inputFault = null }) =>
+export const addNetworkInitScript = (
+  ctx,
+  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false },
+) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe});`,
   });

@@ -80,6 +80,16 @@ All three runs had full battle-hash coverage, no gameplay or game-state mismatch
 
 The CPU control uses `BENCH_GUEST_CPU_RATE=4` on Chromium, the 5 / 2 ms link and the same seeds as the original 5 / 2 run. It reduced rates from 51.7 fps on both peers to 41.7/41.5 and raised host rollbacks from 17 to 41, while the guest had zero. The delay label remained Excellent on both. Rollback counts and frame rate alone cannot identify a degraded link. Start and end RTT sample aggregates were the same during these runs, so they cannot establish in-match stability.
 
+The [matrix runner](../../tools/benchmark_network.py) expands selected profiles, configuration choices and seeds, then runs one match at a time in a seeded trial order. It writes an aggregate JSON manifest alongside private per-run artifacts. The manifest records the engine commit and harness source digests. Input arrival summaries record bounded per-channel gap percentiles without reading controller values. The gaps include browser scheduling and transport behavior. To compare two delays on a WAN, high-jitter link and slowed guest, use the same local server and ROM:
+
+```sh
+python3 tools/benchmark_network.py --out /tmp/kn-network-matrix \
+  --profile wan --profile tail-jitter --profile guest-cpu \
+  --config delay-2 --config delay-4 --seed 8121
+```
+
+Set `KN_URL` and `KN_ROM` in the environment. Keep the manifest for evaluation and delete raw logs once their diagnoses are resolved. The trial exit, finalized hash coverage and mismatch counts are recorded with the outcomes so a failed trial cannot qualify a candidate.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

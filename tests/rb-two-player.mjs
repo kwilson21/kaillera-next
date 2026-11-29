@@ -1895,6 +1895,7 @@ const mkPage = async (
     jitter: JITTER,
     kbps: LINK_KBPS,
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
+    measureArrival: NETWORK_BASELINE,
     inputFault: INPUT_FAULT
       ? {
           seed: (NETWORK_SEED ^ 0x517c6f21) + Number(name === 'guest'),
@@ -2297,6 +2298,7 @@ const install = async (p, role) => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
         window.__knLink.armInputFault?.();
+        window.__knLink.inputArrival?.arm();
       };
       const pilot = window.KNMenuAutopilot.create({
         read32: (a) => rb.readRdram32(a),
@@ -3813,6 +3815,7 @@ const collect = (p, VISUAL_CHECK) =>
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
+            arrivalGaps: window.__knLink.inputArrival.summarize(),
           }
         : null,
       clog: m.UTF8ToString(m._kn_get_debug_log()),
@@ -4882,7 +4885,7 @@ const linkReport = (() => {
 
 const networkBaselineOf = (peer, fps) => {
   if (!peer.networkBaseline) return null;
-  const { start, end, profile, replaySteps } = peer.networkBaseline;
+  const { start, end, profile, replaySteps, arrivalGaps } = peer.networkBaseline;
   const transport =
     [...peer.sync.matchAll(/rb-transport: (?:host broadcast=|host=\w+ adopted=)(dual|reliable|unreliable)/g)].at(
       -1,
@@ -4899,6 +4902,7 @@ const networkBaselineOf = (peer, fps) => {
     delayQuality: delayQualityLabel(end.delay),
     transport,
     inputFault: peer.link?.inputFault ?? null,
+    arrivalGaps,
     windowMs,
     gameFps: fps,
     rollbacks: delta('rollbacks'),
@@ -5032,7 +5036,7 @@ const summary = {
 };
 if (NETWORK_BASELINE) {
   summary.networkBaseline = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,
