@@ -434,6 +434,7 @@ def main():
     parser.add_argument("--train-native-matrix", type=Path, action="append", default=[])
     parser.add_argument("--browser-cases", action="store_true")
     parser.add_argument("--fast-frame-gaps", action="store_true")
+    parser.add_argument("--cadence-floor", type=float, default=45)
     args = parser.parse_args()
     data = args.dataset.read_bytes()
     dataset = json.loads(data)
@@ -442,6 +443,12 @@ def main():
     if args.fast_frame_gaps and dataset.get("featureVersion") != 2:
         parser.error(
             "generate receiver features with the simulator's --fast-frame-gaps"
+        )
+    if not 0 < args.cadence_floor <= 60 or (
+        args.cadence_floor != 45 and not args.fast_frame_gaps
+    ):
+        parser.error(
+            "a custom cadence floor needs receiver gaps and must be within the 60-Hz reference"
         )
     feature_version = 2 if args.fast_frame_gaps else 1
     features = FEATURES_WITH_FAST_GAPS if args.fast_frame_gaps else FEATURES
@@ -516,7 +523,7 @@ def main():
         "neural_int": fit_dense(rows, TRAINING["hiddenUnits"], len(features)),
     }
     if args.fast_frame_gaps:
-        models["statistical_cadence"] = {"minFps": 45}
+        models["statistical_cadence"] = {"minFps": args.cadence_floor}
     real = [session for path in args.matrix for session in live_sessions(path)]
     if args.matrix and not real:
         parser.error("no valid multiplayer quality windows")
