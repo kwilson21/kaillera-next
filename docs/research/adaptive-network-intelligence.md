@@ -130,6 +130,23 @@ The first seed-4901 shadow and apply pairs used the current fixed-delay negotiat
 All four runs compared 3,342 finalized battle hashes with full coverage and no mismatches, failed rollbacks or resyncs. In the jitter pair the rule removed two frames from the applied run's own Auto calculation. The measured difference against its paired control was one frame because startup probes varied between runs. A separately selected fixed seven-frame delay held at seven on both peers with 640 finalized hashes matched.
 
 A first 50-second peer-disconnect run recovered but had 77.7% hash coverage, below the harness's 80% gate. At 75 seconds the shadow and applied runs both passed. The applied run held its five-frame start through guest reconnect and resync. Both runs matched all eligible finalized hashes, 3,409 at 86.4% coverage in shadow and 3,380 at 86.7% coverage with the rule. The harness excluded the proven disconnected windows. These checks support start and reconnect safety in that lab setup. Separate devices, late join and visible-correction measurements remain qualification gates.
+### Simulated selector comparison
+
+```sh
+node tools/simulate_network_quality.mjs --compare-delay > /tmp/kn-delay-data.json
+python3 tools/evaluate_network_delay.py /tmp/kn-delay-data.json --out /tmp/kn-delay-result.json
+```
+
+The simulator reuses the classifier's link scenarios. For each later window it compares Auto with one or two fewer frames on the same synthetic arrivals. Among choices introducing no additional timeout or missed visible rollback deadline, it favors the lowest delay whose additional potential replay is at most one step per four input deadlines. This deliberately counts every late input as potential replay. It is a stress bound for comparison, not observed engine work. It cannot verify synchronization or price controller-to-display delay.
+
+| Selector | Changed / 560 held-out windows | Exceeded simulated budget | Changed / 140 CPU controls |
+| --- | ---: | ---: | ---: |
+| Current Auto | 0 | 0 | 0 |
+| Start-only rule | 30 | 30 | 0 |
+| Learned lookup | 0 | 0 | 0 |
+| Linear regression | 0 | 0 | 0 |
+
+The all-late-input bound admitted zero reductions in 700 development windows, so a learned policy could only reproduce Auto. A sensitivity run priced one in four late inputs as replay work, with the same deadline and timeout gates. This gave the learners 225 development windows with savings. On the held-out families, the lookup saved one frame in 35 windows without exceeding that proxy budget. Regression exceeded it on 45 of 130 changes, and the deterministic rule exceeded it on 25 of 30 changes. Both replay assumptions are synthetic. Their different results show why the learned candidates need real match comparison before rollout.
 
 ## Classifier qualification experiment
 
