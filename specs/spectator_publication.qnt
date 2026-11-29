@@ -71,3 +71,40 @@ module spectator_publication_fixed {
   run stopBeforeCanvasTest = init.then(waitForCanvas).then(openViewer(1)).then(start).then(stop)
     .expect(published == Set())
 }
+
+// SDP publication is not acknowledgement: a connected viewer can lose either
+// media signal without losing its data channel. A retry belongs to its owner.
+module spectator_media {
+  const RETRY_PENDING: bool
+  var media: { owner: int, pending: bool, wire: str, received: bool }
+  action init = media' = { owner: 1, pending: false, wire: "none", received: false }
+  action offer = all { not(media.pending),
+    media' = media.with("pending", true).with("wire", "offer") }
+  action lose = all { media.wire != "none", media' = media.with("wire", "none") }
+  action answer = all { media.wire == "offer",
+    media' = media.with("wire", "answer").with("received", true) }
+  action accept = all { media.wire == "answer",
+    media' = media.with("pending", false).with("wire", "none") }
+  val armed = media.pending and RETRY_PENDING
+  action retry(owner: int): bool = all {
+    media' = if (armed and owner == media.owner) media.with("wire", "offer") else media,
+  }
+  action replace = media' = { owner: 2, pending: false, wire: "none", received: false }
+  action stop = media' = media.with("pending", false).with("wire", "none")
+  action step = any { offer, lose, answer, accept, retry(1), retry(2), replace, stop }
+  val negotiationHasRecovery = not(media.pending) or media.wire != "none" or armed
+  run lostOfferTest = init.then(offer).then(lose).expect(negotiationHasRecovery == RETRY_PENDING)
+  run lostAnswerTest = init.then(offer).then(answer).then(lose).expect(negotiationHasRecovery == RETRY_PENDING)
+  run cancelledRetryTest = init.then(offer).then(lose).then(stop).then(retry(1))
+    .expect(media.wire == "none")
+  run replacedRetryTest = init.then(offer).then(lose).then(replace).then(offer).then(lose).then(retry(1))
+    .expect(media.wire == "none")
+}
+module spectator_media_before { import spectator_media(RETRY_PENDING = false).* }
+module spectator_media_fixed {
+  import spectator_media(RETRY_PENDING = true).*
+  run lostOfferRecoveredTest = init.then(offer).then(lose).then(retry(1)).then(answer).then(accept)
+    .expect(media.received and not(media.pending) and media.owner == 1)
+  run lostAnswerRecoveredTest = init.then(offer).then(answer).then(lose).then(retry(1)).then(answer).then(accept)
+    .expect(media.received and not(media.pending) and media.owner == 1)
+}

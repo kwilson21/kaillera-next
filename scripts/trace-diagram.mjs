@@ -123,6 +123,14 @@ const SPECS = [
       'connection than the one the guest holds, so the guest replaces it.',
   },
   {
+    file: 'specs/spectator_publication.qnt',
+    main: 'spectator_media_fixed',
+    hub: 'Spectator media',
+    runs: ['lostOfferRecoveredTest', 'lostAnswerRecoveredTest', 'replacedRetryTest'],
+    about:
+      'A lost spectator media signal is retried on its current connection. A stale retry cannot reach a replacement.',
+  },
+  {
     file: 'specs/rom_identity.qnt',
     main: 'rom_identity_before',
     hub: 'Guest',

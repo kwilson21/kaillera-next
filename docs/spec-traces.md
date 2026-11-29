@@ -881,6 +881,64 @@ sequenceDiagram
   Note over host: conns: {guest: {offer: 2, state: open}, spect: {offer: 0, state: none}}
 ```
 
+## `specs/spectator_publication.qnt` (`spectator_media_fixed`)
+
+A lost spectator media signal is retried on its current connection. A stale retry cannot reach a replacement.
+
+### replacedRetryTest
+
+```mermaid
+sequenceDiagram
+  participant lifeline1 as Spectator media
+  lifeline1->>lifeline1: offer
+  Note over lifeline1: media = {owner: 1, pending: true, received: false, wire: offer}
+  lifeline1->>lifeline1: lose
+  Note over lifeline1: media = {owner: 1, pending: true, received: false, wire: none}
+  lifeline1->>lifeline1: replace
+  Note over lifeline1: media = {owner: 2, pending: false, received: false, wire: none}
+  lifeline1->>lifeline1: offer
+  Note over lifeline1: media = {owner: 2, pending: true, received: false, wire: offer}
+  lifeline1->>lifeline1: lose
+  Note over lifeline1: media = {owner: 2, pending: true, received: false, wire: none}
+  lifeline1->>lifeline1: retry(1)
+```
+
+### lostOfferRecoveredTest
+
+```mermaid
+sequenceDiagram
+  participant lifeline1 as Spectator media
+  lifeline1->>lifeline1: offer
+  Note over lifeline1: media = {owner: 1, pending: true, received: false, wire: offer}
+  lifeline1->>lifeline1: lose
+  Note over lifeline1: media = {owner: 1, pending: true, received: false, wire: none}
+  lifeline1->>lifeline1: retry(1)
+  Note over lifeline1: media = {owner: 1, pending: true, received: false, wire: offer}
+  lifeline1->>lifeline1: answer
+  Note over lifeline1: media = {owner: 1, pending: true, received: true, wire: answer}
+  lifeline1->>lifeline1: accept
+  Note over lifeline1: media = {owner: 1, pending: false, received: true, wire: none}
+```
+
+### lostAnswerRecoveredTest
+
+```mermaid
+sequenceDiagram
+  participant lifeline1 as Spectator media
+  lifeline1->>lifeline1: offer
+  Note over lifeline1: media = {owner: 1, pending: true, received: false, wire: offer}
+  lifeline1->>lifeline1: answer
+  Note over lifeline1: media = {owner: 1, pending: true, received: true, wire: answer}
+  lifeline1->>lifeline1: lose
+  Note over lifeline1: media = {owner: 1, pending: true, received: true, wire: none}
+  lifeline1->>lifeline1: retry(1)
+  Note over lifeline1: media = {owner: 1, pending: true, received: true, wire: offer}
+  lifeline1->>lifeline1: answer
+  Note over lifeline1: media = {owner: 1, pending: true, received: true, wire: answer}
+  lifeline1->>lifeline1: accept
+  Note over lifeline1: media = {owner: 1, pending: false, received: true, wire: none}
+```
+
 ## `specs/rom_identity.qnt` (`rom_identity_before`)
 
 A guest's page judging and announcing its ROM while a dropped file is still being hashed, before the page kept each hash with the load it was computed for. `loaded` is the file the page holds, `hash` and `hashLoad` are `_romHash` and the load it belongs to, `told` is what the server last heard. The host's ROM, dropped over a wrong one, is refused by the wrong one's hash, and its own hash, landing after, says ready with no ROM; a late hash refuses the ROM a newer drop brought.
