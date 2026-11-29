@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import { transform } from 'esbuild';
 import { chromium, webkit } from 'playwright';
 
 const { positionals, values } = parseArgs({
@@ -129,6 +130,52 @@ try {
     },
     { models, cases: vectors.cases, scale: artifact.training.quantizationScale },
   );
+  if (vectors.statistical) {
+    const { version, cases, minCompleteCadence } = vectors.statistical;
+    if (
+      version !== 1 ||
+      !cases?.length ||
+      !Number.isFinite(minCompleteCadence) ||
+      minCompleteCadence <= 0 ||
+      minCompleteCadence > 60
+    ) {
+      throw new Error('Expected version 1 statistical browser cases');
+    }
+    const source = await readFile(new URL('../web/src/play/network-quality.ts', import.meta.url), 'utf8');
+    const { code } = await transform(source, { loader: 'ts', format: 'iife', globalName: 'networkQuality' });
+    await page.addScriptTag({ content: code });
+    result.statistical = await page.evaluate(
+      ({ cases, minCompleteCadence, batches, iterations }) => {
+        const classify = window.networkQuality.classifyNetworkQuality;
+        const measurement = {};
+        for (const policy of ['deadline', 'pacing']) {
+          const mismatches = cases.filter(
+            ({ observation, expected }) => classify(observation, policy, minCompleteCadence) !== expected[policy],
+          ).length;
+          const times = [];
+          let graded = 0;
+          for (let batch = -16; batch < batches; batch++) {
+            const start = performance.now();
+            for (let index = 0; index < iterations; index++) {
+              const { observation } = cases[index % cases.length];
+              graded += Number(classify(observation, policy, minCompleteCadence) !== null);
+            }
+            if (batch >= 0) times.push(((performance.now() - start) * 1000) / iterations);
+          }
+          times.sort((a, b) => a - b);
+          measurement[policy] = {
+            mismatches,
+            graded,
+            p99BatchMicrosPerInference: times[Math.ceil(times.length * 0.99) - 1],
+          };
+        }
+        return measurement;
+      },
+      { cases, minCompleteCadence, batches: result.batches, iterations: result.iterationsPerBatch },
+    );
+    result.statisticalCases = vectors.statistical.cases.length;
+    result.statisticalSourceSha256 = createHash('sha256').update(source).digest('hex');
+  }
   if (values.heap) {
     await page.close();
     result.retainedModelHeap = {};
@@ -154,7 +201,9 @@ try {
       2,
     ),
   );
-  if (Object.values(result.models).some((model) => model.mismatches)) process.exitCode = 1;
+  if ([...Object.values(result.models), ...Object.values(result.statistical ?? {})].some((model) => model.mismatches)) {
+    process.exitCode = 1;
+  }
 } finally {
   await browser.close();
 }
