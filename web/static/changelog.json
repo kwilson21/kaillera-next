@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.75.2",
+    "date": "2026-11-29",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Rollback spaces out catch-up frames to reduce sudden jumps after a hitch."
+      }
+    ]
+  },
+  {
     "version": "0.75.1",
     "date": "2026-11-29",
     "changes": [
