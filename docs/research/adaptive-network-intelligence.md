@@ -283,6 +283,12 @@ Six native-rendering seed-6854 matches passed, matching 6,238 finalized frames w
 
 The [TypeScript rules](../../web/src/play/network-quality.ts) consume the same aggregate observations as the Python evaluator. `--browser-cases --fast-frame-gaps` exports versioned comparison cases with only the fields needed for inference. The deadline and pacing decisions matched Python on all 856 synthetic and real observations in Chromium 158 and WebKit 27.2, including 4× Chromium CPU throttling. Across these tests and an earlier 848-case run on the same Mac, p99 batch-average costs stayed below 3.3 µs per rule. The timing starts with an already assembled observation.
 
+### Refresh after a link change
+
+Run the local relay matrix with `--quality-windows --quality-refresh --native-renderer --packet-relay --seconds 30 --config dual-4 --seed 6862 --order-seed 6862` and profiles `lan`, `guest-cpu`, `starvation` and `blackout-shift`. The harness divides battle time into two observations and a later outcome. It resets the receive probe between observations while retaining the startup RTT for both. On the shift profile, the loss and ordered-channel hold begin only after both peers have recorded their first observation. The evaluator's `realRefresh` section applies the same pacing rule to each observation and scores both against the last interval. Use the receiver-feature dataset with `--fast-frame-gaps --cadence-floor 48`.
+
+All four seed-6862 matches passed, with 5,507 matching finalized frames at full coverage. The fresh rule scored 6 of 6 grades, compared with 4 of 6 from the earlier observation. Both withheld the two CPU controls and matched both Excellent and both Fair grades. The difference was the blackout. Both peers were near 60 fps before impairment, near 20 fps in the refreshed interval, and below 19 fps in the later outcome. Only the refreshed observations assigned both Poor grades. This is one link transition on one Mac. Repeat across independent paths and test window expiry and hysteresis before enabling a live grade.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

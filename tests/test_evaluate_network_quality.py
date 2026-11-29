@@ -321,3 +321,23 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
         assert report["trainingClassSupport"] == {"Excellent": 1}
         assert report["trainingSeeds"] == [1]
         assert report["holdoutSeeds"] == [2]
+
+
+def test_refresh_compares_identical_outcomes_and_omits_unpaired_windows():
+    prior = observation()
+    fresh = observation()
+    fresh["arrivalGaps"]["lockstep"]["maxMs"] = 1500
+    session = {
+        "family": "blackout-shift",
+        "deviceControl": False,
+        "windows": [{"grade": "Poor", "observation": fresh, "priorObservation": prior}],
+    }
+    unpaired = session | {"windows": [{"grade": "Good", "observation": prior}]}
+    report = quality.evaluate_refresh(
+        [session, unpaired], {"minFps": 48, "stallTimeoutSeconds": 5}
+    )
+    assert report["prior"]["eligible"] == report["fresh"]["eligible"] == 1
+    assert report["prior"]["accuracy"] == 0
+    assert report["fresh"]["accuracy"] == 1
+    assert session["windows"][0]["observation"] is fresh
+    assert quality.evaluate_refresh([unpaired], {}) is None

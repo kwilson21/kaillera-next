@@ -435,6 +435,27 @@ def live_sessions(path):
                 }
 
 
+def evaluate_refresh(sessions, model):
+    """Compare the same rule on two observations for one untouched outcome."""
+    fresh = []
+    prior = []
+    for session in sessions:
+        (window,) = session["windows"]
+        if not window.get("priorObservation"):
+            continue
+        fresh.append(session)
+        prior.append(
+            session
+            | {"windows": [window | {"observation": window["priorObservation"]}]}
+        )
+    if not fresh:
+        return None
+    return {
+        "prior": evaluate("statistical_pacing", model, prior, True),
+        "fresh": evaluate("statistical_pacing", model, fresh, True),
+    }
+
+
 def native_matrix_group(paths):
     """Check comparable native lab fixtures and return their battle seeds."""
     identity = None
@@ -639,6 +660,10 @@ def main():
             name: evaluate(name, model, real, args.fast_frame_gaps)
             for name, model in models.items()
         }
+        if args.fast_frame_gaps:
+            refresh = evaluate_refresh(real, models["statistical_pacing"])
+            if refresh is not None:
+                result["realRefresh"] = refresh
     (args.out / "report.json").write_text(json.dumps(result, indent=2) + "\n")
     artifact = {
         "version": 1,

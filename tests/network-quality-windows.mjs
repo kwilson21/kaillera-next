@@ -42,88 +42,93 @@ export function compareFastDelivery(host, guest) {
   };
 }
 
-// Both boundaries use the page's monotonic clock. A later engine outcome
-// may label a window, but cannot become part of its observation.
-export function networkQualityWindow(peer) {
-  const { midpoint, end, start } = peer.networkBaseline ?? {};
-  if (!midpoint || !peer.fpsWindowEnd || midpoint.at >= peer.fpsWindowEnd.t) return null;
-  const observationMs = midpoint.at - peer.fpsWindowStart.t;
-  const outcomeMs = peer.fpsWindowEnd.t - midpoint.at;
-  const ticks = peer.networkBaseline.outcomeTicks ?? [];
-  const log = peer.sync.split('\n');
-  const observationDepths = [];
+function observeQuality(start, baseline, stop, rtt, log) {
+  if (stop.at <= start.t || !stop.timingCoverage) return null;
   const depths = [];
-  let stallTimeouts = 0;
-  let observationStallTimeout = false;
+  let stallTimeout = false;
   let autoDelayFrames = null;
   for (const line of log) {
     const [, time, , message = ''] = line.split('\t', 4);
     const at = Number(time);
-    const stallTimeout = message.startsWith('RB-INPUT-STALL-TIMEOUT ');
-    if (at < midpoint.at && autoDelayFrames === null) {
+    if (at < stop.at && autoDelayFrames === null) {
       const delay = AUTO_DELAY.exec(message);
       if (delay) autoDelayFrames = Number(delay[1]);
     }
-    if (!(at >= peer.fpsWindowStart.t && at < peer.fpsWindowEnd.t)) continue;
+    if (!(at >= start.t && at < stop.at)) continue;
     const replay = REPLAY_START.exec(message);
-    if (at < midpoint.at) {
-      if (replay) observationDepths.push(Number(replay[1]));
-      if (stallTimeout) observationStallTimeout = true;
-      continue;
-    }
     if (replay) depths.push(Number(replay[1]));
-    if (stallTimeout) stallTimeouts++;
+    if (message.startsWith('RB-INPUT-STALL-TIMEOUT ')) stallTimeout = true;
   }
+  const durationMs = stop.at - start.t;
+  const frames = delta(start.f, stop.frame);
+  const canUsePacing =
+    frames !== null &&
+    !stallTimeout &&
+    Number(log[0]?.split('\t')[1]) <= start.t &&
+    delta(baseline.resyncs, stop.snapshot.resyncs) === 0 &&
+    delta(baseline.failedRollbacks, stop.snapshot.failedRollbacks) === 0;
+  return {
+    durationMs,
+    forwardFps: canUsePacing ? (frames * 1000) / durationMs : null,
+    replayDepthP95: canUsePacing ? replayDepthP95(depths) : null,
+    rtt,
+    ...(stop.relayPath && { iceRttMs: stop.relayPath.iceRttMs }),
+    ...(stop.fastFrameGaps !== undefined && { fastFrameGaps: stop.fastFrameGaps }),
+    arrivalGaps: stop.arrivalGaps,
+    normalStepP95Ms: stop.normalStepP95Ms,
+    timingCoverage: stop.timingCoverage,
+    autoDelayFrames,
+  };
+}
+
+// Any refreshed observation and its earlier control predict the same
+// untouched outcome. Each observation has its own receiver and tick window.
+export function networkQualityWindow(peer) {
+  const { midpoint, refresh, end, start, outcomeTicks: ticks = [], outcomeCovered } = peer.networkBaseline ?? {};
+  const { fpsWindowStart, fpsWindowEnd } = peer;
+  const boundary = refresh ?? midpoint;
+  if (!midpoint || !fpsWindowEnd || boundary.at >= fpsWindowEnd.t || !ticks.length || !outcomeCovered) return null;
+  const log = peer.sync.split('\n');
+  const observationStart = refresh ? { t: midpoint.at, f: midpoint.frame } : fpsWindowStart;
+  const observation = observeQuality(observationStart, refresh ? midpoint.snapshot : start, boundary, start.rtt, log);
+  const priorObservation = refresh && observeQuality(fpsWindowStart, start, midpoint, start.rtt, log);
+  if (!observation || (refresh && !priorObservation) || Number(log[0]?.split('\t')[1]) > boundary.at) return null;
+
+  const depths = [];
+  let stallTimeouts = 0;
+  for (const line of log) {
+    const [, time, , message = ''] = line.split('\t', 4);
+    if (!(Number(time) >= boundary.at && Number(time) < fpsWindowEnd.t)) continue;
+    const replay = REPLAY_START.exec(message);
+    if (replay) depths.push(Number(replay[1]));
+    if (message.startsWith('RB-INPUT-STALL-TIMEOUT ')) stallTimeouts++;
+  }
+  const resyncs = delta(boundary.snapshot.resyncs, end.resyncs);
+  const failedRollbacks = delta(boundary.snapshot.failedRollbacks, end.failedRollbacks);
+  if (resyncs === null || failedRollbacks === null) return null;
+  const durationMs = fpsWindowEnd.t - boundary.at;
   const forwardTicks = ticks.filter((tick) => tick.path === 'normal');
-  const forwardTimes = [midpoint.at, ...forwardTicks.map((tick) => tick.at), peer.fpsWindowEnd.t];
+  const forwardTimes = [boundary.at, ...forwardTicks.map((tick) => tick.at), fpsWindowEnd.t];
   const stepTimes = forwardTicks
     .map((tick) => tick.step)
     .filter(Number.isFinite)
     .sort((a, b) => a - b);
-  const outcomes = {
-    forwardFps: ((peer.fpsWindowEnd.f - midpoint.frame) * 1000) / outcomeMs,
-    forwardGapMaxMs: Math.max(...forwardTimes.slice(1).map((at, index) => at - forwardTimes[index])),
-    normalStepMedianMs: stepTimes[Math.ceil(stepTimes.length / 2) - 1] ?? null,
-    durationMs: outcomeMs,
-    ticks: ticks.length,
-    replayDepthP95: replayDepthP95(depths),
-    replayEvents: depths.length,
-    stallTicks: ticks.filter((tick) => tick.path === 'stall').length,
-    stallTimeouts,
-    resyncs: delta(midpoint.snapshot.resyncs, end.resyncs),
-    failedRollbacks: delta(midpoint.snapshot.failedRollbacks, end.failedRollbacks),
-  };
-  if (
-    observationMs <= 0 ||
-    !midpoint.timingCoverage ||
-    !ticks.length ||
-    !peer.networkBaseline.outcomeCovered ||
-    Number(log[0]?.split('\t')[1]) > midpoint.at ||
-    outcomes.resyncs === null ||
-    outcomes.failedRollbacks === null
-  )
-    return null;
-  const observationFrames = delta(peer.fpsWindowStart.f, midpoint.frame);
-  const observationCanUsePacing =
-    observationFrames !== null &&
-    !observationStallTimeout &&
-    Number(log[0]?.split('\t')[1]) <= peer.fpsWindowStart.t &&
-    delta(start.resyncs, midpoint.snapshot.resyncs) === 0 &&
-    delta(start.failedRollbacks, midpoint.snapshot.failedRollbacks) === 0;
   return {
-    observation: {
-      durationMs: observationMs,
-      forwardFps: observationCanUsePacing ? (observationFrames * 1000) / observationMs : null,
-      replayDepthP95: observationCanUsePacing ? replayDepthP95(observationDepths) : null,
-      rtt: start.rtt,
-      ...(midpoint.relayPath && { iceRttMs: midpoint.relayPath.iceRttMs }),
-      ...(midpoint.fastFrameGaps !== undefined && { fastFrameGaps: midpoint.fastFrameGaps }),
-      arrivalGaps: midpoint.arrivalGaps,
-      normalStepP95Ms: midpoint.normalStepP95Ms,
-      timingCoverage: midpoint.timingCoverage,
-      autoDelayFrames,
+    observation,
+    ...(refresh && { priorObservation }),
+    outcome: {
+      forwardFps: ((fpsWindowEnd.f - boundary.frame) * 1000) / durationMs,
+      forwardGapMaxMs: Math.max(...forwardTimes.slice(1).map((at, index) => at - forwardTimes[index])),
+      normalStepMedianMs: stepTimes[Math.ceil(stepTimes.length / 2) - 1] ?? null,
+      durationMs,
+      ticks: ticks.length,
+      replayDepthP95: replayDepthP95(depths),
+      replayEvents: depths.length,
+      stallTicks: ticks.filter((tick) => tick.path === 'stall').length,
+      stallTimeouts,
+      resyncs,
+      failedRollbacks,
     },
-    outcome: outcomes,
   };
 }
 
