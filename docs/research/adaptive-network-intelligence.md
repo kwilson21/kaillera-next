@@ -229,6 +229,8 @@ On 700 held-out synthetic windows, the extra features changed lookup accuracy fr
 
 The statistical control with cadence abstention returns unknown when fast-channel delivery is complete and falls below 45 distinct frame tags per second. This prototype threshold separates the steady and CPU controls from seed 6816, which was used for development. On seed 6817 it abstained on both CPU controls, versus one of two for the original heuristic. Coverage of the graded windows remained zero. Keep the receiver features and cadence rule experimental. A quieter or separate-device baseline is needed to evaluate real grade accuracy.
 
+With native rendering, seed 6820 scored four network windows. The original delay label and most learned models got 3/4. The statistical rule got 2/4. Adding receiver features left those scores unchanged. The CPU control observed 45.5 / 46.0 distinct frame tags per second with zero gaps, exposing a miss for the 45-tag rule. A 48-tag development check abstained on both CPU-control windows and retained all four graded windows. The seeded native holdout tests this threshold independently.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

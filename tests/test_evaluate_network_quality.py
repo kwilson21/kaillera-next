@@ -56,6 +56,22 @@ def test_receiver_feature_schema_preserves_missingness_and_device_guard():
     assert quality.classify("statistical", {}, sample, True) is None
 
 
+def test_hysteresis_clears_the_display_on_an_unlabeled_missing_observation(monkeypatch):
+    scores = iter((quality.softened(1, 1), None, quality.softened(2, 1)))
+    monkeypatch.setattr(quality, "classify", lambda *_: next(scores))
+    session = {
+        "family": "delivery-gap",
+        "deviceControl": False,
+        "windows": [
+            {"grade": grade, "observation": observation()}
+            for grade in ("Good", None, "Good")
+        ],
+    }
+    report = quality.evaluate("statistical", {}, [session])
+    assert report["hysteresisAccuracy"] == 0.5
+    assert report["stableTruthTransitions"].get("windows", 0) == 0
+
+
 def test_slow_complete_cadence_abstains_but_confirmed_frame_gaps_are_scored():
     sample = observation()
     sample["durationMs"] = 1000

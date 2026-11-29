@@ -293,10 +293,15 @@ def evaluate(name, model, sessions, fast_frame_gaps=False):
             )
             times.append(time.perf_counter_ns() - start)
             guess = probabilities.index(max(probabilities)) if probabilities else None
+            if guess is None or shown is None or guess == shown or pending == guess:
+                new_shown, pending = guess, None
+            else:
+                new_shown, pending = shown, guess
             if window["grade"] is None:
                 if session["deviceControl"]:
                     device["total"] += 1
                     device["unknown"] += guess is None
+                previous, shown, previous_truth = guess, new_shown, None
                 continue
             truth = CLASSES.index(window["grade"])
             eligible["total"] += 1
@@ -310,10 +315,6 @@ def evaluate(name, model, sessions, fast_frame_gaps=False):
                 brier.append(
                     sum((p - (i == truth)) ** 2 for i, p in enumerate(probabilities))
                 )
-            if guess is None or shown is None or guess == shown or pending == guess:
-                new_shown, pending = guess, None
-            else:
-                new_shown, pending = shown, guess
             if previous_truth == truth and previous is not None and guess is not None:
                 transitions["windows"] += 1
                 transitions["raw"] += guess != previous
