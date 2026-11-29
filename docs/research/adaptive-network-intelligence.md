@@ -246,6 +246,8 @@ Every candidate graded all ten network windows. The 48-tag statistical rule reta
 
 A follow-up baseline reserves Unstable for severe gaps at or beyond the engine's five-second input-stall deadline. The same 48-tag CPU guard applies. Replaying seed 6824 for diagnosis corrected both Poor classifications and scored 8/10. On the 700 synthetic holdouts accuracy stayed at 66.7%, with Unstable recall at 7.9%. The reused native panel was the source of the failure hypothesis. Use a fresh pre-registered severity panel to check the change independently.
 
+Severity seed 6840 independently reproduced both 1.5-second blackout classifications. The deadline rule scored 2/4, versus 0/4 for the prior statistical rule and current delay label. Both versions of the cadence rule withheld both CPU control grades. The deadline rule still called the two Fair starvation outcomes Poor. Three accepted matches compared 2,622 finalized frames. A fourth, repeated 5.6-second hold failed admission with seven failed rollbacks and 15 guest integrity events. No accepted window in this panel represented Unstable.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
