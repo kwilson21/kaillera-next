@@ -1483,16 +1483,10 @@
       return {
         sampled: slice.length,
         gameFps,
-        // Where missing frames went: stall ticks each spend a slot waiting
-        // on remote input (gap = a lost packet at the window edge, else the
-        // peer is too far behind) — a stalled #47 catch-up attempt is
-        // recorded here too but spends no slot, so stalls.ticks can exceed
-        // the slots stalls actually cost. droppedSlots is the session total
-        // the scheduler skipped while too far behind; catchupFrames is the
-        // session total of extra forward frames the pump ran to catch up.
+        // A waiting tick spends a slot. A long scheduler interruption can
+        // also drop wall-clock slots.
         stalls: { ticks: stall.length, gap: stall.filter((r) => r.gap).length, adv: stats(pickField(stall, 'adv')) },
         droppedSlots: typeof _tickDroppedSlots === 'number' ? _tickDroppedSlots : null,
-        catchupFrames: typeof _tickCatchupFrames === 'number' ? _tickCatchupFrames : null,
         pathDist: { normal: normal.length, replay: replay.length, pacing: pacing.length, stall: stall.length },
         normal: {
           total: stats(pickField(normal, 'total')),
@@ -6830,7 +6824,9 @@
   let _stallStart = 0; // timestamp when current stall began
   let _awaitingLateJoinState = false; // true when late-join path taken, prevents normal sync
   let _isApplyingLateJoinState = false; // re-entrancy guard for handleLateJoinState (rejects dup state packets mid-load)
-  let _tickInterval = null; // setInterval handle for tick scheduler pump
+  let _tickInterval = null;
+  let _tickRaf = null;
+  let _tickWorker = null;
   let _coreFatalError = false; // set once the WASM core traps; the page must reload to play again
   let _coreFatalMessage; // the message a stopped start showed; a later start shows it again
   let _externalTickPaused = false; // demo/UI pause: gates the tick callback without tearing down state
@@ -6842,9 +6838,14 @@
   let _tickReplayOnly = false; // last tick only re-simulated; the 60 Hz slot is unspent
   const TICK_MAX_BACKLOG_SLOTS = 12; // was 4, which a 5+ frame rollback's replay could exceed
   let _tickDroppedSlots = 0; // slots skipped by the backlog reset (reported in knTickProfileSummary)
-  // Work one pump may have done before it skips the #47 catch-up frame (see the pump).
-  const TICK_CATCHUP_BUDGET_MS = TICK_TARGET_MS;
-  let _tickCatchupFrames = 0; // extra forward frames run to catch up a throttled pump (reported in knTickProfileSummary)
+  const _stopTickPump = () => {
+    if (_tickInterval !== null) clearInterval(_tickInterval);
+    if (_tickRaf !== null) APISandbox.nativeCancelRAF(_tickRaf);
+    _tickWorker?.terminate();
+    _tickWorker = null;
+    _tickInterval = null;
+    _tickRaf = null;
+  };
   // Saved originals of WASM speed-control functions — neutralized during lockstep
   let _origToggleFF = null; // Module._toggle_fastforward
   let _origToggleSM = null; // Module._toggle_slow_motion
@@ -16604,10 +16605,7 @@
     KNEvent('wasm-fail', `core aborted (${branch}) f=${_frameNum}`, { branch, frame: _frameNum, detail });
     _phase = PHASE_STOPPED;
     _checkStateTransition();
-    if (_tickInterval) {
-      clearInterval(_tickInterval);
-      _tickInterval = null;
-    }
+    _stopTickPump();
     // A replay the worker coprocessor is still running would otherwise be
     // applied to the trapped core when its result arrives; with nothing
     // pending, the result handler drops it as stale.
@@ -16646,10 +16644,7 @@
     KNEvent('start-fail', `match could not start (${reason})`, { reason, frame: _frameNum, ...detail });
     _phase = PHASE_STOPPED;
     _checkStateTransition();
-    if (_tickInterval) {
-      clearInterval(_tickInterval);
-      _tickInterval = null;
-    }
+    _stopTickPump();
     _workerCoprocAbort(`start failed (${reason})`);
     _notifyCoreFatal(message);
   };
@@ -17804,30 +17799,23 @@
     if (conn) conn.addEventListener('change', _networkChangeHandler);
     window.addEventListener('online', _networkChangeHandler);
 
-    // WebKit rounds setInterval(16) up to ~20ms in foreground tabs, which
-    // forces the JSC peer to run at ~50fps and makes faster peers throttle
-    // down. Pump more frequently, but advance at most one simulation frame
-    // per 60Hz deadline so the game cadence stays correct.
-    //
-    // #47: some devices cap setInterval this hard — prod saw an iPhone
-    // Safari pump settle at ~30 Hz with only ~6ms of work per frame, which
-    // capped the whole match at ~30 game fps. See the catch-up branch below.
+    // Display callbacks give a throttled timer another opportunity to run a
+    // due frame. Both callbacks share the deadline and forward-frame spacing.
     if (_coreFatalError) return; // abort during startLockstep setup must not leave a pump running
+    const tickDue = window.KNCore.rollbackTickDue;
     _tickNextAt = performance.now() + TICK_TARGET_MS;
-    _tickInterval = setInterval(() => {
-      if (_phase !== PHASE_RUNNING) return;
-      if (_externalTickPaused) return;
+    let lastForwardAt = -Infinity;
+    let tickWorkerFailed = false;
+    const pump = () => {
+      if (_phase !== PHASE_RUNNING || _externalTickPaused) return;
       const now = performance.now();
-      if (now + 0.25 < _tickNextAt) return;
+      if (!tickDue(now, _tickNextAt, lastForwardAt)) return;
+
+      const missedSlot = tickDue(now, _tickNextAt + TICK_TARGET_MS, lastForwardAt);
       let frameBeforeTick = _frameNum;
       tick();
-      // A replay tick re-simulates past frames and leaves the game where it
-      // was, so it must not use up this 60 Hz slot: keep ticking (replay
-      // steps, then the forward frame) within a budget, GGPO-style. Spending
-      // the slot on replay lost one game frame per replayed frame — the game
-      // slowed below 60 fps and held the picture for depth x 16.7 ms on
-      // every rollback. Past the budget, the rest continues on the next
-      // pump with the slot still unspent.
+      // Replay re-simulates old frames and leaves this slot unspent. Keep
+      // working on it within the replay budget, then yield to the browser.
       while (
         _tickReplayOnly &&
         _phase === PHASE_RUNNING &&
@@ -17837,38 +17825,56 @@
         frameBeforeTick = _frameNum;
         tick();
       }
-      if (_tickReplayOnly) return;
+      if (_tickReplayOnly || _phase !== PHASE_RUNNING) return;
       const after = performance.now();
+      if (_frameNum > frameBeforeTick) lastForwardAt = after;
+
       _tickNextAt += TICK_TARGET_MS;
-      // Far behind (background tab, long GC): drop the backlog rather than
-      // fast-forward through it. Sized above a full-depth rollback's replay
-      // time so catching up after a rollback never drops game time.
+      // A long interruption can leave more debt than a normal replay.
       if (after - _tickNextAt > TICK_TARGET_MS * TICK_MAX_BACKLOG_SLOTS) {
         _tickDroppedSlots += Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
         _tickNextAt = after + TICK_TARGET_MS;
-      } else if (
-        after - _tickNextAt >= TICK_TARGET_MS &&
-        after - now < TICK_CATCHUP_BUDGET_MS &&
-        _frameNum > frameBeforeTick
-      ) {
-        // #47: runs at most one extra forward frame, only when the tick
-        // that ended this pump's regular path advanced a frame, the
-        // schedule is still a full slot behind, and the pump has spent less
-        // than one slot of wall time so far (measured from pump start, so
-        // replay work above counts against it). Bounded because it's a
-        // single call, never looped — a far-behind pump is handled by the
-        // backlog-drop branch above instead. A catch-up call that doesn't
-        // advance (stall, pacing hold, replay) spends no slot, so the
-        // schedule is left as if it hadn't run.
-        const _frameBeforeCatchup = _frameNum;
-        tick();
-        if (!_tickReplayOnly && _frameNum > _frameBeforeCatchup) {
-          _tickCatchupFrames++;
-          _tickNextAt += TICK_TARGET_MS;
-        }
       }
-    }, TICK_PUMP_INTERVAL_MS);
-    _syncLog(`tick scheduler target=${TICK_TARGET_MS.toFixed(2)}ms pump=${TICK_PUMP_INTERVAL_MS}ms`);
+      // Low Power Mode can align both document timers and display callbacks.
+      if (missedSlot && !document.hidden && !_tickWorker && !tickWorkerFailed) startTickWorker();
+    };
+    const startTickWorker = () => {
+      try {
+        const worker = new Worker('/static/rollback-tick-worker.js', { name: 'kn-rollback-clock' });
+        _tickWorker = worker;
+        const requestWake = () => worker.postMessage(Math.max(TICK_PUMP_INTERVAL_MS, _tickNextAt - performance.now()));
+        worker.onmessage = () => {
+          if (_tickWorker !== worker) return;
+          if (document.hidden || _externalTickPaused) {
+            worker.terminate();
+            _tickWorker = null;
+            return;
+          }
+          pump();
+          if (_tickWorker === worker) requestWake();
+        };
+        worker.onerror = () => {
+          if (_tickWorker !== worker) return;
+          worker.terminate();
+          _tickWorker = null;
+          tickWorkerFailed = true;
+          _syncLog('tick scheduler worker unavailable');
+        };
+        _syncLog('tick scheduler worker started');
+        requestWake();
+      } catch {
+        tickWorkerFailed = true;
+        _syncLog('tick scheduler worker unavailable');
+      }
+    };
+    const pumpOnDisplay = () => {
+      _tickRaf = null;
+      if (!document.hidden) pump();
+      if (_tickInterval !== null) _tickRaf = APISandbox.nativeRAF(pumpOnDisplay);
+    };
+    _tickInterval = setInterval(pump, TICK_PUMP_INTERVAL_MS);
+    _tickRaf = APISandbox.nativeRAF(pumpOnDisplay);
+    _syncLog(`tick scheduler target=${TICK_TARGET_MS.toFixed(2)}ms pump=${TICK_PUMP_INTERVAL_MS}ms + display`);
     _resetCanvasCadence();
 
     // Live RTT probe — runs every 5s to catch latency spikes (e.g. 5G jitter).
@@ -18076,10 +18082,7 @@
       window.removeEventListener('pageshow', _pageShowHandler);
       _pageShowHandler = null;
     }
-    if (_tickInterval !== null) {
-      clearInterval(_tickInterval);
-      _tickInterval = null;
-    }
+    _stopTickPump();
     _tickNextAt = 0;
     if (window._knTickDeltas) window._knTickDeltas.length = 0;
     window._knLastTickWall = 0;
@@ -19434,7 +19437,7 @@
           _syncLog(
             `TICK-PERF f=${_frameNum} fps=${avgFps.toFixed(1)} tickMs median=${median.toFixed(1)} p95=${p95.toFixed(1)} ` +
               `inputAvail=${inputAvail} ` +
-              `droppedSlots=${_tickDroppedSlots} catchupFrames=${_tickCatchupFrames}`,
+              `droppedSlots=${_tickDroppedSlots}`,
           );
           // Also called from the JS lockstep path's `_frameNum % 300` block, which C-rollback ticks never reach.
           _logPacingSummary();

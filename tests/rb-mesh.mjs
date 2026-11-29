@@ -207,7 +207,7 @@
  * per wall second after every player first reaches battle. Intentional
  * pauses and resync frame jumps count in this rate. With &tickProfile=1,
  * tickProfile describes the last 1,200 recorded ticks at most. Its
- * droppedSlots and catchupFrames counters span the engine session, including
+ * droppedSlots counter spans the engine session, including
  * the menus. CANVAS_CADENCE_SLOT=0 measures foreground capture video
  * presentation intervals on the host. Select 1..PLAYERS-1 for a guest, or
  * use KN_QUERY='&canvasCadence=1' to measure every peer. Leave Diagnostic
