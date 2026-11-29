@@ -1,11 +1,12 @@
 /** Synthetic development data for the network classifier. No controller or match data. */
 import { createLinkSchedule, createSeededRandom } from '../tests/link-schedule.mjs';
-import { createInputFault } from '../tests/rb-page-network.mjs';
+import { createFastFrameWindow, createInputFault } from '../tests/rb-page-network.mjs';
 import { outcomeGrade } from '../tests/network-quality-windows.mjs';
 
 import { recommendDelayAtStart } from '../tests/adaptive-delay-policy.mjs';
 
 const compareDelay = process.argv.includes('--compare-delay');
+const fastFrameGaps = process.argv.includes('--fast-frame-gaps');
 
 // Whole link families are held out. Numbers specify a base and a uniform range.
 const families = [
@@ -25,6 +26,13 @@ const frameMs = 1000 / 60;
 const referenceDelayFrames = 4;
 const windowFrames = 420;
 const windowsPerSession = 6;
+if (fastFrameGaps) {
+  families.push(
+    { name: 'light-loss', delay: [18, 75], jitter: [2, 16], fastLoss: 0.02, fastBurst: 1 },
+    { name: 'light-bursts', delay: [20, 100], jitter: [8, 38], fastLoss: 0.007 },
+    { name: 'loss-under-jitter', delay: [37, 88], jitter: [25, 46], fastLoss: 0.03, fastBurst: 2, test: true },
+  );
+}
 
 function stats(values) {
   if (!values.length) return null;
@@ -79,17 +87,19 @@ function simulate(family, seed) {
   const reliable = net.channel(link, 'lockstep');
   const fast = net.channel(link, 'rollback-input');
   const faults = createInputFault(
-    { seed: seed ^ 0x7b1245a3, fastLossRate: family.fastLoss ?? 0, fastBurstLength: 4 },
+    { seed: seed ^ 0x7b1245a3, fastLossRate: family.fastLoss ?? 0, fastBurstLength: family.fastBurst ?? 4 },
     createSeededRandom,
   );
   const total = windowFrames * windowsPerSession;
   const firstArrival = Array(total).fill(Infinity);
   const arrivals = { lockstep: [], 'rollback-input': [] };
+  const deliveredFastFrames = [];
   const drain = (until) => {
     for (let at = net.wakeAt(link, 0); at <= until; at = net.wakeAt(link, at)) {
       for (const ch of [reliable, fast]) {
         for (const frame of net.take(ch, at)) {
           arrivals[ch.label].push(at);
+          if (fastFrameGaps && ch === fast) deliveredFastFrames.push({ frame, at });
           firstArrival[frame] = Math.min(firstArrival[frame], at);
         }
       }
@@ -123,10 +133,17 @@ function simulate(family, seed) {
         return [label, stats(window.slice(1).map((at, i) => at - window[i]))];
       }),
     );
+    const coverage = fastFrameGaps ? createFastFrameWindow() : null;
+    if (coverage) {
+      for (const { frame, at } of deliveredFastFrames) {
+        if (at >= start && at < end) coverage.record(fast, new Int32Array([frame, 0]).buffer);
+      }
+    }
     return {
       durationMs,
       rtt: stats(rtt),
       arrivalGaps,
+      ...(coverage && { fastFrameGaps: coverage.summarize(fast) }),
       normalStepP95Ms: step,
       timingCoverage: true,
       autoDelayFrames,
@@ -171,4 +188,11 @@ const sessions = families.flatMap((family, index) =>
     windows: simulate(family, 9171 + 53 * (index * 28 + trial)),
   })),
 );
-process.stdout.write(JSON.stringify({ version: compareDelay ? 2 : 1, referenceDelayFrames, sessions }));
+process.stdout.write(
+  JSON.stringify({
+    version: compareDelay ? 2 : 1,
+    ...(fastFrameGaps && { featureVersion: 2 }),
+    referenceDelayFrames,
+    sessions,
+  }),
+);

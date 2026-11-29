@@ -128,6 +128,17 @@ Four wider-jitter runs at 44 ms one-way with up to 94 ms extra jitter matched 4,
 
 A separate fixed-delay sweep on the earlier tail-jitter profile compared Auto at five frames against four fixed frames. All four runs sustained 60 fps on both peers and matched 4,313 finalized frames with full coverage. Total replay work changed from 121 to 126 steps on seed 6821 and from 103 to 129 on seed 6822. Four frames removed 16.7 ms of configured delay. Neither pair measures display latency or visible correction frequency.
 
+On a loopback test with scripted play, add `--presentation-timing` to the matrix to compare how each setting affects the local capture video's submission intervals. The lab reuses the canvas cadence probe during the battle and closes its track before reporting. It keeps only callback counts, recent gap p95 and worst gap. The video stays on the lab page. The probe can affect scheduling, and its callbacks measure the local capture video rather than controller-to-display latency or individual visible corrections. Use the same probe in both configurations and check callback loss alongside the intervals.
+
+Four native-rendering tail-jitter trials matched 4,311 finalized frames with full coverage and sustained 60 fps on both peers. Values below show Auto versus four frames. The timing columns use the higher of the two peers' measured gaps, and counts sum both peers.
+
+| Seed | Delay frames | Replay steps | p95 capture gap (ms) | Maximum capture gap (ms) | Missed callbacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6848 | 7 / 4 | 134 / 171 | 23.52 / 21.20 | 39.57 / 36.09 | 16 / 14 |
+| 6849 | 6 / 4 | 77 / 170 | 20.58 / 21.16 | 29.02 / 36.18 | 2 / 18 |
+
+Four frames reduced configured input delay by 50 ms and 33.3 ms. Capture cadence improved in the first pair and regressed in the second. Replay work rose in both. The experiment measures a presentation trade-off, and the increased missed callbacks in the second pair weaken the p95 comparison. Reproduce on other devices and measure controller-to-display latency before choosing a policy.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
@@ -158,7 +169,7 @@ The all-late-input bound admitted zero reductions in 700 development windows, so
 
 ## Classifier qualification experiment
 
-The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
+The loopback harness separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. The candidates use earlier RTT and arrival-gap quantiles, step cost and, for the pacing comparison, forward progress. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
 
 The provisional grades use engine outcomes. Excellent covers replay depth p95 of one frame or less. Good covers up to the existing four-frame budget. Fair covers the remaining visible rollback range through seven frames. Poor covers frequent input stalls, deeper or failed replay, or progress below 30 fps with at least a seven-frame forward gap and normal median step cost below one frame slot. Unstable covers a stall timeout or resync in a controlled link trial. These labels need more calibration. Few replays make the tail sensitive to one event, and a receiver cannot always attribute remote scheduling effects from arrival timing.
 
@@ -232,6 +243,39 @@ Seeds 6816 and 6817 matched all 8,225 finalized frames over ten trials. Neither 
 `CHROMIUM_GPU=1` verifies native rendering for a loopback network baseline. The software and native steady controls at seed 6820 reached 53.4 / 53.8 fps and 60 / 60 fps, respectively. The higher peer's normal-step p95 dropped from 21.8 ms to 3.83 ms. With native rendering, the 4× guest CPU control ran at 44.3 / 44.1 fps with zero frame gaps. The 2% packet-loss control ran at 60 / 60 fps with 10 / 14 frame gaps and 366 observed relay egress drops. All four runs matched 4,356 finalized battle frames. Native rendering improves this lab's ability to separate transport effects from software-rendering pressure. The classifier still needs an independent device baseline.
 
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
+
+### Receiver feature comparison
+
+Generate one shared dataset with `tools/simulate_network_quality.mjs --fast-frame-gaps`. Run the evaluator on it with and without `--fast-frame-gaps`. Version 2 adds missing frame share and longest gap, with a missing sentinel for incomplete receiver observations. Both evaluations held out the same synthetic families and used the relay trials only for scoring. Chromium matched Python for all 699 version-2 integer score vectors.
+
+On 700 held-out synthetic windows, the extra features changed lookup accuracy from 56.9% to 71.3%, the tree from 52.4% to 48.1%, integer linear from 46.4% to 51.3%, and the neural model from 50.7% to 60.4%. The original statistical rule scored 66.7%. On relay seed 6816 the lookup stayed at 3/8 and the neural model fell from 4/8 to 2/8. On seed 6817 every statistical and learned candidate abstained on all eight graded windows. Every graded window had a normal emulator step p95 above the existing 24 ms pressure threshold.
+
+The statistical control with cadence abstention returns unknown when fast-channel delivery is complete and falls below 45 distinct frame tags per second. This prototype threshold separates the steady and CPU controls from seed 6816, which was used for development. On seed 6817 it abstained on both CPU controls, versus one of two for the original heuristic. Coverage of the graded windows remained zero. Keep the receiver features and cadence rule experimental. A quieter or separate-device baseline is needed to evaluate real grade accuracy.
+
+With native rendering, seed 6820 scored four network windows. The original delay label and most learned models got 3/4. The statistical rule got 2/4. Adding receiver features left those scores unchanged. The CPU control observed 45.5 / 46.0 distinct frame tags per second with zero gaps, exposing a miss for the 45-tag rule. A 48-tag development check abstained on both CPU-control windows and retained all four graded windows. The seeded native holdout tests this threshold independently.
+
+The native development and holdout panels used disjoint battle seeds 6823 and 6824 at four frames and dual input. All 12 matches passed with full battle-hash coverage and 12,555 matching finalized frames. Each panel had one guest CPU control. The holdout's ten graded peer windows included four Excellent, four Good and two Poor. Its longest recovery-free blackout was about 1.5 seconds, and the two peers progressed at 18.9 and 19.6 fps. Both had a Poor outcome and the statistical rule assigned Unstable from the earlier arrival gaps.
+
+| Holdout candidate | Synthetic fit, original features | Synthetic fit, receiver gaps | Native fit, receiver gaps |
+| --- | ---: | ---: | ---: |
+| Current delay label | 4/10 | 4/10 | 4/10 |
+| Statistical | 6/10 | 6/10 | 6/10 |
+| Learned lookup | 6/10 | 6/10 | 6/10 |
+| Small tree | 4/10 | 5/10 | 4/10 |
+| Integer linear | 5/10 | 4/10 | 6/10 |
+| Integer neural | 6/10 | 6/10 | 4/10 |
+
+Every candidate graded all ten network windows. The 48-tag statistical rule retained the same six correct grades and abstained on both CPU-control windows. The original statistical and learned candidates gave both CPU windows a network grade. Receiver gaps and native fitting did not beat the statistical score. The native fit saw four Excellent, four Good and two Fair windows. Neither panel tests Unstable, and the holdout tests no Fair window. The two peer outcomes within each match are related. Use independent repeats and verified recovery cases before qualifying a classifier.
+
+A follow-up baseline reserves Unstable for severe gaps at or beyond the engine's five-second input-stall deadline. The same 48-tag CPU guard applies. Replaying seed 6824 for diagnosis corrected both Poor classifications and scored 8/10. On the 700 synthetic holdouts accuracy stayed at 66.7%, with Unstable recall at 7.9%. The reused native panel was the source of the failure hypothesis. Use a fresh pre-registered severity panel to check the change independently.
+
+Severity seed 6840 independently reproduced both 1.5-second blackout classifications. The deadline rule scored 2/4, versus 0/4 for the prior statistical rule and current delay label. Both versions of the cadence rule withheld both CPU control grades. The deadline rule still called the two Fair starvation outcomes Poor. Three accepted matches compared 2,622 finalized frames. A fourth, repeated 5.6-second hold failed admission with seven failed rollbacks and 15 guest integrity events. No accepted window in this panel represented Unstable.
+
+In a separate seed-6844 relay trial, a single 5.8-second egress blackout after the observation midpoint dropped 222 packets. The guest observed one resync, but the trial recorded 120 guest failed rollbacks, 84 gameplay and 40 game-state mismatches among 1,628 compared frames. Exclude this trial from classifier scoring. It tests the existing four-frame configuration under a severe fault, outside candidate delay selection.
+
+The pacing comparison reuses the lab's early frame and clock readings to record only the average forward rate. It omits the rate when the observation's log coverage is incomplete or rollback failure, a stall timeout or resync occurs. The statistical rule can grade a suspected Poor window Fair when fast delivery is sparse, the early window still advances at 30 fps or more, and normal step p95 fits in one 60 Hz frame. These are the frame-rate and CPU budgets used for lab grading. The later window still provides the reference grade. Earlier artifacts and the synthetic simulator omit this feature and use the deadline rule's result.
+
+Eight native-rendering trial matches on fresh seeds 6846 and 6847 matched 6,751 finalized frames at full coverage. The pacing rule matched 7 of 12 graded peer observations, versus 5 for the deadline rule and 3 for the delay label. Both statistical rules withheld all four CPU controls. Pacing matched 4 of 4 Poor and 2 of 3 Fair observations. It missed both Excellent observations. This single-device test supports the moderate-loss distinction and leaves general classification unqualified.
 
 ### Late-join delay agreement
 
