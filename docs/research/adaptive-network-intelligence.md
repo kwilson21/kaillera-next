@@ -112,6 +112,46 @@ Paired loopback trials compared the current Auto policy to a four-frame control 
 
 On the jitter profile, four frames removed 33–67 ms of configured delay at similar simulation rates and increased replay steps. On the higher-latency profile it removed 50 ms of configured delay while reducing frame progress and raising replay work. The comparison identifies a narrow opportunity to reduce Auto's delay on some paths. It measures configured delay, simulation rate and replay work on one machine. Controller-to-display delay and visible corrections still need separate-device checks before selecting a policy.
 
+## Start-only delay candidate
+
+The first selector hypothesis uses startup RTT already collected for Auto. Every player link must have at least 20 finite positive samples and an RTT median at or below 200 ms. At least one link must have an interquartile range of at least 32 ms. When current Auto resolves to six through eight frames, the candidate proposes two fewer. The thresholds cover the earlier jitter wins and exclude the earlier higher-latency loss. Fixed and saved delays are protected. Missing evidence retains the ordinary choice.
+
+The loopback harness first runs `selector-shadow`, which records the proposal and arms both peers at the current setting. The paired `selector-lab` configuration lets the test host use the proposal at the existing negotiation boundary. Both paths require the native engine on each peer to arm at the recorded delay. The classifier is independent of this policy.
+
+The trial compares resolved delay, worst-peer simulation rate, replay work and synchronization on fresh seeds. A candidate run with mismatches, failed rollbacks, recovery or a simulation rate more than 2 fps below its paired Auto control cannot support promotion. A pair where the rule retains Auto is a fallback control. Application RTT includes scheduling, and one-machine frame rates and replay counts cannot establish controller-to-display improvement or visible correction quality.
+
+Run `tools/evaluate_network_delay.py MATRIX.json --paired-matrix --out REPORT.json` to compare a seeded shadow/apply sweep. The report checks both peers' committed delay and finalized hash coverage, separates pairs whose Auto delay changed, and reports the worst peer's fps, replay work per second and input-stall share. These are simulation and replay measures.
+
+Native-renderer seeds 6821 and 6822 ran both selector modes on tail jitter and high latency. All eight trials matched 8,763 finalized frames and sustained 60 fps on both peers. The selector retained Auto everywhere. Three pairs had the same Auto delay, and one high-latency pair independently resolved to six in shadow and five in apply. Replay-rate differences in the three unchanged-delay controls ranged from −3.22 to +1.11 steps per second. These trials verify fallback under these links and give a first estimate of repeat-measurement variation.
+
+The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
+
+| Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
+| --- | ---: | ---: | ---: | ---: |
+| 30 ms one-way, up to 90 ms jitter | 6 / 4 | 7 / 5 | 53.4 / 52.3 | 61 / 74 |
+| 95 ms one-way, up to 35 ms jitter | 6 / 6 | 6 / 6 | 52.4 / 52.9 | 144 / 134 |
+
+All four runs compared 3,342 finalized battle hashes with full coverage and no mismatches, failed rollbacks or resyncs. In the jitter pair the rule removed two frames from the applied run's own Auto calculation. The measured difference against its paired control was one frame because startup probes varied between runs. A separately selected fixed seven-frame delay held at seven on both peers with 640 finalized hashes matched.
+
+A first 50-second peer-disconnect run recovered but had 77.7% hash coverage, below the harness's 80% gate. At 75 seconds the shadow and applied runs both passed. The applied run held its five-frame start through guest reconnect and resync. Both runs matched all eligible finalized hashes, 3,409 at 86.4% coverage in shadow and 3,380 at 86.7% coverage with the rule. The harness excluded the proven disconnected windows. These checks support start and reconnect safety in that lab setup. Separate devices, late join and visible-correction measurements remain qualification gates.
+### Simulated selector comparison
+
+```sh
+node tools/simulate_network_quality.mjs --compare-delay > /tmp/kn-delay-data.json
+python3 tools/evaluate_network_delay.py /tmp/kn-delay-data.json --out /tmp/kn-delay-result.json
+```
+
+The simulator reuses the classifier's link scenarios. For each later window it compares Auto with one or two fewer frames on the same synthetic arrivals. Among choices introducing no additional timeout or missed visible rollback deadline, it favors the lowest delay whose additional potential replay is at most one step per four input deadlines. This deliberately counts every late input as potential replay. It is a stress bound for comparison, not observed engine work. It cannot verify synchronization or price controller-to-display delay.
+
+| Selector | Changed / 560 held-out windows | Exceeded simulated budget | Changed / 140 CPU controls |
+| --- | ---: | ---: | ---: |
+| Current Auto | 0 | 0 | 0 |
+| Start-only rule | 30 | 30 | 0 |
+| Learned lookup | 0 | 0 | 0 |
+| Linear regression | 0 | 0 | 0 |
+
+The all-late-input bound admitted zero reductions in 700 development windows, so a learned policy could only reproduce Auto. A sensitivity run priced one in four late inputs as replay work, with the same deadline and timeout gates. This gave the learners 225 development windows with savings. On the held-out families, the lookup saved one frame in 35 windows without exceeding that proxy budget. Regression exceeded it on 45 of 130 changes, and the deterministic rule exceeded it on 25 of 30 changes. Both replay assumptions are synthetic. Their different results show why the learned candidates need real match comparison before rollout.
+
 ## Classifier qualification experiment
 
 The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.

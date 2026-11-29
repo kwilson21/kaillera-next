@@ -1,0 +1,315 @@
+"""Compare startup delay choices in simulated deadlines or paired browser trials."""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import math
+from collections import Counter, defaultdict
+from hashlib import sha256
+from pathlib import Path
+from random import Random
+from statistics import mean
+
+REGRESSION_EPOCHS = 22
+REGRESSION_SEED = 30271
+MAX_PAIRED_FPS_DROP = 2
+
+
+def safe_reduction(window, frames, replay_fraction=1.0):
+    delay = window["delay"]
+    reference = str(delay["recommendation"]["autoFrames"])
+    outcomes = delay["counterfactuals"]
+    original, candidate = outcomes[reference], outcomes[str(frames)]
+    return (
+        (not candidate["timeout"] or original["timeout"])
+        and candidate["lateBeyondVisibleLimit"] <= original["lateBeyondVisibleLimit"]
+        and (candidate["replaySteps"] - original["replaySteps"]) * replay_fraction
+        <= window["outcome"]["ticks"] / 4
+    )
+
+
+def observation(window):
+    proposal = window["delay"]["recommendation"]
+    link = proposal["links"][0]
+    return proposal["autoFrames"], link["medianMs"], link["spreadMs"]
+
+
+def key(features):
+    auto, median, spread = features
+    return (
+        auto,
+        bisect.bisect_right((100, 160, 200), median),
+        bisect.bisect_right((16, 32, 64), spread),
+    )
+
+
+def vector(features):
+    auto, median, spread = features
+    return (1, auto / 10, median / 200, spread / 100)
+
+
+def fit(rows):
+    votes = defaultdict(list)
+    for features, reduction in rows:
+        votes[key(features)].append(reduction)
+    # Sparse buckets fall back to Auto. Use the lower quartile within each
+    # bucket so a few easy matches cannot justify a broadly aggressive choice.
+    lookup = {
+        bucket: sorted(v)[len(v) // 4] for bucket, v in votes.items() if len(v) >= 10
+    }
+
+    rng = Random(REGRESSION_SEED)
+    training = list(rows)
+    weights = [0.0] * 4
+    for epoch in range(REGRESSION_EPOCHS):
+        rng.shuffle(training)
+        rate = 0.02 / (1 + epoch / 8)
+        for features, target in training:
+            x = vector(features)
+            err = (
+                sum(w * feature for w, feature in zip(weights, x, strict=True)) - target
+            )
+            weights = [
+                w - rate * (err * feature + 0.01 * w)
+                for w, feature in zip(weights, x, strict=True)
+            ]
+    return lookup, weights
+
+
+def evaluate(sessions, pick, replay_fraction=1.0):
+    totals = defaultdict(int)
+    for session in sessions:
+        for window in session["windows"]:
+            original, _, _ = observation(window)
+            frames = pick(window)
+            if session["deviceControl"]:
+                totals["deviceWindows"] += 1
+                totals["deviceChanges"] += frames != original
+                continue
+            totals["windows"] += 1
+            totals["changed"] += frames != original
+            if not safe_reduction(window, frames, replay_fraction):
+                totals["budgetFailures"] += 1
+                continue
+            totals["safeSavedFrames"] += original - frames
+    report = {
+        key: totals[key]
+        for key in (
+            "windows",
+            "changed",
+            "budgetFailures",
+            "deviceWindows",
+            "deviceChanges",
+            "safeSavedFrames",
+        )
+    }
+    report["meanSafeSavedFrames"] = totals["safeSavedFrames"] / max(
+        1, totals["windows"]
+    )
+    return report
+
+
+def run_experiment(development, heldout, replay_fraction):
+    rows = []
+    for session in development:
+        if session["deviceControl"]:
+            continue
+        for window in session["windows"]:
+            features = observation(window)
+            best = min(
+                int(k)
+                for k in window["delay"]["counterfactuals"]
+                if safe_reduction(window, int(k), replay_fraction)
+            )
+            rows.append((features, features[0] - best))
+    lookup, weights = fit(rows)
+
+    def regression(window):
+        features = observation(window)
+        estimate = sum(w * x for w, x in zip(weights, vector(features), strict=True))
+        return max(1, features[0] - min(2, max(0, round(estimate))))
+
+    policies = {
+        "auto": lambda window: observation(window)[0],
+        "deterministic": lambda window: window["delay"]["recommendation"][
+            "proposedFrames"
+        ],
+        "lookup": lambda window: max(
+            1, observation(window)[0] - lookup.get(key(observation(window)), 0)
+        ),
+        "regression": regression,
+    }
+    return {
+        "replayFraction": replay_fraction,
+        "developmentWindows": len(rows),
+        "developmentSavings": sum(reduction > 0 for _, reduction in rows),
+        "meanDevelopmentReduction": mean(y for _, y in rows),
+        "regression": {
+            "epochs": REGRESSION_EPOCHS,
+            "seed": REGRESSION_SEED,
+            "weights": weights,
+        },
+        "lookup": [{"key": k, "reduction": v} for k, v in sorted(lookup.items())],
+        "results": {
+            name: evaluate(heldout, pick, replay_fraction)
+            for name, pick in policies.items()
+        },
+    }
+
+
+def live_delay_sample(trial, mode):
+    if (
+        not trial
+        or trial["exit"] != 0
+        or any(
+            trial.get(key) for key in ("engine_error", "harness_error", "fixture_error")
+        )
+    ):
+        return None
+    hashes = trial.get("hashes") or {}
+    if (
+        (hashes.get("battleCoverage") or 0) < 0.8
+        or hashes.get("gameplayMismatches") != 0
+        or hashes.get("gameStateMismatches") != 0
+    ):
+        return None
+    metrics = trial.get("metrics") or {}
+    recommendation = metrics.get("delayRecommendation") or {}
+    if recommendation.get("mode") != mode:
+        return None
+    auto = recommendation.get("autoFrames")
+    applied = recommendation.get("appliedFrames")
+    expected = auto if mode == "shadow" else recommendation.get("proposedFrames")
+    if (
+        type(auto) is not int
+        or type(applied) is not int
+        or not 0 < applied <= auto
+        or applied != expected
+    ):
+        return None
+    peers = [metrics.get(role) or {} for role in ("host", "guest")]
+    if any(
+        peer.get("delayFrames") != applied
+        or peer.get("resyncs") != 0
+        or peer.get("failedRollbacks") != 0
+        for peer in peers
+    ):
+        return None
+    try:
+        fps = min(peer["gameFps"] for peer in peers)
+        replay = sum(
+            1000 * peer["profile"]["replaySteps"] / peer["windowMs"] for peer in peers
+        )
+        stall = max(
+            peer["profile"]["stallTicks"] / peer["profile"]["ticks"] for peer in peers
+        )
+    except (KeyError, TypeError, ZeroDivisionError):
+        return None
+    if not all(
+        isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+        for value in (fps, replay, stall)
+    ):
+        return None
+    return dict(
+        autoFrames=auto,
+        appliedFrames=applied,
+        worstFps=fps,
+        replayStepsPerSecond=replay,
+        worstStallShare=stall,
+    )
+
+
+def paired_live_trials(matrix):
+    if matrix.get("version") != 2 or matrix.get("quality_windows"):
+        raise ValueError("use a version 2 startup-selector matrix")
+    pairs = defaultdict(dict)
+    for trial in matrix["trials"]:
+        config = trial["config"]
+        if config not in ("selector-shadow", "selector-lab"):
+            continue
+        pair = pairs[(trial["profile"], trial["seed"])]
+        if config in pair:
+            raise ValueError("duplicate selector trial for the same profile and seed")
+        pair[config] = trial
+    if not pairs:
+        raise ValueError("the matrix has no selector trials")
+
+    rows = []
+    for (profile, seed), pair in sorted(pairs.items()):
+        shadow = live_delay_sample(pair.get("selector-shadow"), "shadow")
+        applied = live_delay_sample(pair.get("selector-lab"), "apply")
+        row = {"profile": profile, "seed": seed, "shadow": shadow, "apply": applied}
+        if shadow is None or applied is None:
+            row["status"] = "unverified"
+        elif shadow["autoFrames"] != applied["autoFrames"]:
+            row["status"] = "different-auto-delay"
+        else:
+            gain = shadow["appliedFrames"] - applied["appliedFrames"]
+            fps_change = applied["worstFps"] - shadow["worstFps"]
+            row.update(
+                savedFrames=gain,
+                worstFpsChange=fps_change,
+                replayRateChange=applied["replayStepsPerSecond"]
+                - shadow["replayStepsPerSecond"],
+                stallShareChange=applied["worstStallShare"] - shadow["worstStallShare"],
+                status="fallback"
+                if gain == 0
+                else (
+                    "frame-rate-regression"
+                    if fps_change < -MAX_PAIRED_FPS_DROP
+                    else "measured-reduction"
+                ),
+            )
+        rows.append(row)
+    return {
+        "maxPairedFpsDrop": MAX_PAIRED_FPS_DROP,
+        "counts": dict(Counter(row["status"] for row in rows)),
+        "pairs": rows,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--paired-matrix", action="store_true")
+    args = parser.parse_args()
+    source = args.dataset.read_bytes()
+    dataset = json.loads(source)
+    if args.paired_matrix:
+        try:
+            comparison = paired_live_trials(dataset)
+        except (ValueError, KeyError) as error:
+            parser.error(str(error))
+        report = {
+            "version": 1,
+            "matrixSha256": sha256(source).hexdigest(),
+            **comparison,
+        }
+        args.out.write_text(json.dumps(report, indent=2) + "\n")
+        return
+    if dataset["version"] != 2:
+        parser.error("use the simulated delay-counterfactual dataset")
+    development = [s for s in dataset["sessions"] if s["partition"] == "development"]
+    heldout = [s for s in dataset["sessions"] if s["partition"] == "test"]
+    if (
+        not development
+        or not heldout
+        or {s["family"] for s in development} & {s["family"] for s in heldout}
+    ):
+        parser.error("development and test require disjoint link families")
+    report = {
+        "version": 2,
+        "datasetSha256": sha256(source).hexdigest(),
+        "testFamilies": sorted({session["family"] for session in heldout}),
+        "experiments": [
+            run_experiment(development, heldout, fraction) for fraction in (1.0, 0.25)
+        ],
+    }
+    args.out.write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

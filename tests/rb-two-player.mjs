@@ -691,6 +691,8 @@
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
  * BENCH_FRAME_DELAY=1..9 substitutes the host's computed delay at the existing
  * start boundary. The harness requires the actual delay on both peers to match.
+ * BENCH_DELAY_POLICY=shadow|apply evaluates the start-only candidate.
+ * Shadow only records it. Apply changes the host's delay in the loopback lab.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
  * BENCH_FAST_LOSS_RATE starts a loss burst per eligible fast message with that
  * probability, and BENCH_FAST_BURST_LENGTH sets its length (default one).
@@ -716,6 +718,7 @@ import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
+import { recommendDelayAtStart } from './adaptive-delay-policy.mjs';
 import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
@@ -759,6 +762,16 @@ if (
     BENCH_FRAME_DELAY > MAX_FRAME_DELAY)
 ) {
   throw new Error('BENCH_FRAME_DELAY requires a Rollback network baseline and a supported delay');
+}
+const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+if (
+  BENCH_DELAY_POLICY !== null &&
+  (!['shadow', 'apply'].includes(BENCH_DELAY_POLICY) ||
+    !NETWORK_BASELINE ||
+    MODE !== 'rollback' ||
+    BENCH_FRAME_DELAY !== null)
+) {
+  throw new Error('BENCH_DELAY_POLICY needs a loopback Rollback baseline without a forced benchmark delay');
 }
 const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
 const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
@@ -1911,6 +1924,9 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (name === 'host' && BENCH_DELAY_POLICY !== null) {
+    await ctx.addInitScript({ content: `window.__knRecommendDelay = (${recommendDelayAtStart});` });
+  }
   await addNetworkInitScript(ctx, {
     lat: LAT,
     jitter: JITTER,
@@ -2070,6 +2086,28 @@ if (BENCH_FRAME_DELAY !== null) {
     const current = window.KNCore.delayAtStart;
     window.KNCore.delayAtStart = (saved, negotiated) => current(saved, negotiated > 0 ? delay : negotiated);
   }, BENCH_FRAME_DELAY);
+}
+if (BENCH_DELAY_POLICY !== null) {
+  await host.evaluate((mode) => {
+    const original = window.KNCore.delayAtStart;
+    window.KNCore.delayAtStart = (saved, negotiated) => {
+      const peers = Object.values(window.NetplayRollback?._getPeers() ?? {}).filter(
+        (peer) => Number.isInteger(peer.slot) && peer.slot >= 1,
+      );
+      const base = original(saved, negotiated);
+      const recommendation = window.__knRecommendDelay({
+        autoFrames: base,
+        protectedStart:
+          saved >= 0 ||
+          window.getFixedDelayPreference?.() !== undefined ||
+          peers.some((peer) => peer.fixedDelay !== undefined),
+        peerSamples: peers.map((peer) => peer.rttSamples ?? []),
+      });
+      const appliedFrames = mode === 'apply' ? recommendation.proposedFrames : base;
+      window.__knDelayRecommendation = { ...recommendation, mode, appliedFrames };
+      return appliedFrames;
+    };
+  }, BENCH_DELAY_POLICY);
 }
 if (FORCE_DELAY !== null) {
   for (const p of [host, guest]) {
@@ -3895,6 +3933,7 @@ const collect = (p, VISUAL_CHECK) =>
       socketAnswersHeld: window.__knSocketAnswersHeld ?? [],
       workerResultsHeld: window.__knWorkerResultsHeld ?? [],
       link: window.__knLink ?? null,
+      delayRecommendation: window.__knDelayRecommendation ?? null,
       rollbacks: m._kn_get_rollback_count?.(),
       failed: m._kn_get_failed_rollbacks?.(),
       // Frames run on a prediction nothing will correct (PREDICTED-KNOWN).
@@ -5104,6 +5143,7 @@ if (NETWORK_BASELINE) {
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,
+    delayRecommendation: H.delayRecommendation,
     requestedTransport: BENCH_TRANSPORT,
     guestCpuRate: BENCH_GUEST_CPU_RATE,
     inputFault: INPUT_FAULT
@@ -5959,6 +5999,12 @@ console.log(
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
+const delayRecommendationFailed =
+  BENCH_DELAY_POLICY !== null &&
+  (!H.delayRecommendation ||
+    Number(delayOf(H.sync)) !== H.delayRecommendation.appliedFrames ||
+    Number(delayOf(G.sync)) !== H.delayRecommendation.appliedFrames);
+if (delayRecommendationFailed) console.log('BENCH_DELAY_POLICY: both peers must arm with the selected delay');
 const baselineFailed =
   NETWORK_BASELINE &&
   [summary.networkBaseline.host, summary.networkBaseline.guest].some(
@@ -5976,6 +6022,7 @@ if (baselineFailed)
   );
 const failed =
   qualityWindowsFailed ||
+  delayRecommendationFailed ||
   baselineFailed ||
   startLostFailed ||
   predictedKnownFailed ||

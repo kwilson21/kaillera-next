@@ -62,9 +62,13 @@ TRIAL_SOURCES = (
     "tests/rb-page-network.mjs",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
+    "tests/adaptive-delay-policy.mjs",
+    "web/src/play/delay-recommendation.ts",
 )
 CONFIGS = {
     "auto": {},
+    "selector-shadow": {"BENCH_DELAY_POLICY": "shadow"},
+    "selector-lab": {"BENCH_DELAY_POLICY": "apply"},
     "delay-2": {"BENCH_FRAME_DELAY": "2"},
     "delay-4": {"BENCH_FRAME_DELAY": "4"},
     "delay-6": {"BENCH_FRAME_DELAY": "6"},
