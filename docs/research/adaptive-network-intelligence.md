@@ -100,6 +100,46 @@ The initial seed-8121 sweep passed all six local Chrome trials. Values combine r
 
 The six runs compared 4,534 finalized battle hashes with full coverage and no mismatches. Four frames reduced replay work under the two network profiles and added about 33 ms of configured input delay. The CPU-control runs stayed below 44 fps at both delays. These cases support keeping the device observation separate. The trials are too few to estimate out-of-family performance or calibrate a classifier.
 
+## Direct comparison with Auto
+
+Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
+
+| Profile and seed | Auto delay / slowest peer fps / replay steps | Four-frame control fps / replay steps |
+| --- | ---: | ---: |
+| 30 ms one-way, up to 90 ms jitter, 6841 | 8 / 50.1 / 35 | 50.7 / 106 |
+| 30 ms one-way, up to 90 ms jitter, 1931 | 6 / 51.1 / 59 | 53.0 / 93 |
+| 95 ms one-way, up to 35 ms jitter, 6841 | 7 / 50.4 / 112 | 47.8 / 206 |
+
+On the jitter profile, four frames removed 33–67 ms of configured delay at similar simulation rates and increased replay steps. On the higher-latency profile it removed 50 ms of configured delay while reducing frame progress and raising replay work. The comparison identifies a narrow opportunity to reduce Auto's delay on some paths. It measures configured delay, simulation rate and replay work on one machine. Controller-to-display delay and visible corrections still need separate-device checks before selecting a policy.
+
+## Classifier qualification experiment
+
+The loopback harness now separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. Earlier RTT and arrival-gap quantiles and normal step cost are the only model inputs. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
+
+The provisional grades use engine outcomes. Excellent covers replay depth p95 of one frame or less. Good covers up to the existing four-frame budget. Fair covers the remaining visible rollback range through seven frames. Poor covers frequent input stalls, deeper or failed replay, or progress below 30 fps with at least a seven-frame forward gap and normal median step cost below one frame slot. Unstable covers a stall timeout or resync in a controlled link trial. These labels need more calibration. Few replays make the tail sensitive to one event, and a receiver cannot always attribute remote scheduling effects from arrival timing.
+
+```sh
+node tools/simulate_network_quality.mjs > /tmp/kn-quality-data.json
+python3 tools/evaluate_network_quality.py /tmp/kn-quality-data.json --out /tmp/kn-quality-result
+```
+
+To add real-ROM evaluation, run the matrix with `--quality-windows --config dual-4` and pass its manifest with `--matrix`. The generated report contains class precision and recall, confusion, calibration, abstention, stability and Python timing. The artifact records the training configuration, dataset digest and ordered feature schema. The generated dataset and model artifacts matched byte for byte on repeat. Those artifacts are kept local.
+
+| Candidate | Synthetic accuracy | Synthetic Good recall | Real-ROM correct / 8 |
+| --- | ---: | ---: | ---: |
+| Current delay label | 39.6% | 38.8% | 2 |
+| Statistical heuristic | 60.2% | 61.2% | 1 |
+| Lookup table | 57.7% | 26.5% | 0 |
+| Depth-three tree | 70.5% | 0% | 0 |
+| Integer linear | 45.5% | 0% | 2 |
+| Eight-unit integer neural | 37.3% | 24.5% | 0 |
+
+The simulator held out five entire scenario families with 560 graded windows and 140 device controls. It uses the same message scheduler as the browser harness and derives potential replay and stall from deadlines. It does not reproduce actual input correction, engine pacing or SCTP. The lossy-network heuristic abstained on 135 of 140 synthetic CPU windows, but every candidate graded both CPU windows in the real-ROM check. Two-window hysteresis reduced the heuristic's changes from 15 to five across 427 adjacent windows with stable truth.
+
+Add `--browser-cases` to the evaluator and pass `models.json` and `browser-cases.json` to [the browser benchmark](../../tools/benchmark_network_inference.mjs). It checks both integer kernels against Python on 559 unique held-out vectors. Chromium 158, Chromium at 4× CPU slowdown and WebKit 27.2 matched every score on one Apple Silicon Mac. The p99 of 128 batch averages was 0.29 / 0.59 µs per linear / neural inference in Chromium, 1.17 / 2.05 µs at 4×, and 0.98 / 0.98 µs in WebKit. Each batch runs 1,024 prequantized inferences. Physical-device, feature-extraction and browser-memory measurements remain open.
+
+Five second-pilot real-ROM trials passed integrity at full hash coverage. The long blackout stayed near 20 fps and had no sampled input stalls. Adding forward progress correctly marked both windows Poor in that controlled condition. A stronger blackout produced six guest integrity events and failed admission despite zero mismatches in the 140 finalized hashes it could compare. The valid real-ROM windows cover Good, Fair and Poor. No candidate qualified. The synthetic accuracy gains did not transfer to the measured browser outcomes. Separate CPU pressure from network effects and broaden the real-ROM outcome set before considering another fit.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |

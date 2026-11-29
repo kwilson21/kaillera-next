@@ -1,0 +1,457 @@
+"""Fit and score small network classifiers against held-out link families."""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import math
+import statistics
+import time
+from collections import Counter, defaultdict
+from hashlib import sha256
+from pathlib import Path
+from random import Random
+
+CLASSES = ("Excellent", "Good", "Fair", "Poor", "Unstable")
+FEATURES = (
+    "rttMedian",
+    "rttTail",
+    "orderedGap",
+    "orderedLongestGap",
+    "fastGap",
+    "normalStep",
+)
+WIDTH = len(CLASSES)
+SCALE = 1024
+TRAINING = {
+    "seed": 12971,
+    "epochs": 28,
+    "quantizationScale": SCALE,
+    "hiddenUnits": 8,
+    "treeDepth": 3,
+}
+
+
+def observation_features(observation):
+    if not observation or not observation["timingCoverage"]:
+        return None
+    rtt = observation.get("rtt")
+    ordered = observation["arrivalGaps"].get("lockstep")
+    fast = observation["arrivalGaps"].get("rollback-input")
+    step = observation.get("normalStepP95Ms")
+    if (
+        not rtt
+        or not ordered
+        or rtt["samples"] < 8
+        or ordered["samples"] < 12
+        or step is None
+    ):
+        return None
+    values = (
+        rtt["p50Ms"] / 200,
+        (rtt["p95Ms"] - rtt["p50Ms"]) / 100,
+        ordered["p95Ms"] / 100,
+        ordered["maxMs"] / 1000,
+        fast["p95Ms"] / 100 if fast and fast["samples"] >= 12 else -1,
+        step / 30,
+    )
+    if not all(map(math.isfinite, values)):
+        return None
+    return tuple(max(-1, min(8, value)) for value in values)
+
+
+def distribution(counts):
+    total = sum(counts) + WIDTH
+    return [(count + 1) / total for count in counts]
+
+
+def softened(index, confidence):
+    return [
+        confidence if i == index else (1 - confidence) / (WIDTH - 1)
+        for i in range(WIDTH)
+    ]
+
+
+def heuristic(features):
+    rtt, tail, gap, longest, fast, _ = features
+    if longest >= 2.0 or (fast < 0 and longest > 1.1):
+        return softened(4, 0.70)
+    if longest >= 0.23 and (fast < 0 or fast > 0.65):
+        return softened(3, 0.62)
+    network_gap = min(gap, fast) if fast >= 0 else gap
+    arrival_ms = 100 * rtt + 30 * tail + max(0, 100 * network_gap - 1000 / 60) / 4
+    likely_depth = math.ceil(arrival_ms * 60 / 1000) - 4
+    bucket = bisect.bisect_left((1, 4, 7), likely_depth)
+    return softened(bucket, 0.62)
+
+
+def key_for_lookup(features):
+    rtt, _, gap, longest, fast, _ = features
+    return ":".join(
+        map(
+            str,
+            (
+                bisect.bisect_right((0.48, 0.95, 1.45, 1.9), rtt),
+                bisect.bisect_right(
+                    (0.22, 0.55, 1.2), min(gap, fast) if fast >= 0 else gap
+                ),
+                bisect.bisect_right((0.10, 0.24, 0.9, 2.0), longest),
+                int(fast < 0),
+            ),
+        )
+    )
+
+
+def fit_lookup(rows):
+    table = defaultdict(lambda: [0] * WIDTH)
+    for x, y in rows:
+        table[key_for_lookup(x)][y] += 1
+    return {
+        key: distribution(counts) for key, counts in table.items() if sum(counts) >= 8
+    }
+
+
+def gini_cost(counts):
+    total = sum(counts)
+    return total - sum(count * count for count in counts) / total
+
+
+def histogram(rows):
+    counts = Counter(y for _, y in rows)
+    return [counts[index] for index in range(WIDTH)]
+
+
+def fit_tree(rows, depth):
+    leaf = {"probabilities": distribution(histogram(rows))}
+    if not depth or len(rows) < 24:
+        return leaf
+    best_cost = gini_cost(histogram(rows))
+    best = None
+    for column in range(len(FEATURES)):
+        ordered = sorted(x[column] for x, _ in rows)
+        for boundary in sorted({ordered[len(ordered) * i // 8] for i in range(1, 8)}):
+            left = [row for row in rows if row[0][column] < boundary]
+            right = [row for row in rows if row[0][column] >= boundary]
+            if min(len(left), len(right)) < 12:
+                continue
+            cost = gini_cost(histogram(left)) + gini_cost(histogram(right))
+            if cost < best_cost:
+                best_cost, best = cost, (column, boundary, left, right)
+    if best is None:
+        return leaf
+    column, boundary, left, right = best
+    return {
+        "column": column,
+        "boundary": boundary,
+        "left": fit_tree(left, depth - 1),
+        "right": fit_tree(right, depth - 1),
+    }
+
+
+def softmax(values):
+    maximum = max(values)
+    scaled = [math.exp(value - maximum) for value in values]
+    total = sum(scaled)
+    return [value / total for value in scaled]
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def fit_dense(rows, hidden_units):
+    rng = Random(TRAINING["seed"])
+    hidden = [
+        [rng.uniform(-0.15, 0.15) for _ in range(len(FEATURES) + 1)]
+        for _ in range(hidden_units)
+    ]
+    outputs = [
+        [rng.uniform(-0.15, 0.15) for _ in range((hidden_units or len(FEATURES)) + 1)]
+        for _ in range(WIDTH)
+    ]
+    training_rows = list(rows)
+    for epoch in range(TRAINING["epochs"]):
+        rng.shuffle(training_rows)
+        rate = 0.033 / (1 + epoch / 9)
+        for x, label in training_rows:
+            x = (*x, 1)
+            z = [max(0, dot(weights, x)) for weights in hidden]
+            inputs = (*z, 1) if hidden else x
+            probs = softmax([dot(weights, inputs) for weights in outputs])
+            errors = [value - (i == label) for i, value in enumerate(probs)]
+            for j, weights in enumerate(hidden):
+                if z[j] > 0:
+                    grad = sum(
+                        err * row[j] for err, row in zip(errors, outputs, strict=True)
+                    )
+                    for i, value in enumerate(x):
+                        weights[i] -= rate * grad * value
+            for j, weights in enumerate(outputs):
+                for i, value in enumerate(inputs):
+                    weights[i] -= rate * errors[j] * value
+    return {
+        "hidden": [[round(value * SCALE) for value in row] for row in hidden],
+        "outputs": [[round(value * SCALE) for value in row] for row in outputs],
+    }
+
+
+def quantized_input(features):
+    return tuple(round(value * SCALE) for value in features)
+
+
+def dense_scores(model, values):
+    inputs = (*values, SCALE)
+    if model["hidden"]:
+        inputs = tuple(max(0, dot(row, inputs) // SCALE) for row in model["hidden"]) + (
+            SCALE,
+        )
+    return [dot(row, inputs) for row in model["outputs"]]
+
+
+def classify(name, model, observation):
+    if name == "delay_label":
+        delay = observation.get("autoDelayFrames")
+        if delay is None:
+            return None
+        return softened(bisect.bisect_left((2, 4, 6), delay), 1.0)
+    x = observation_features(observation)
+    # Device pressure is an attribution gap, so keep it eligible for a wider
+    # diagnostic without assigning a connection-quality grade.
+    if x is None or x[-1] >= 0.8:
+        return None
+    if name == "statistical":
+        return heuristic(x)
+    if name == "lookup":
+        return model.get(key_for_lookup(x)) or heuristic(x)
+    if name == "tree":
+        while "probabilities" not in model:
+            model = model["left" if x[model["column"]] < model["boundary"] else "right"]
+        return model["probabilities"]
+    scores = dense_scores(model, quantized_input(x))
+    return softmax([score / (SCALE * SCALE) for score in scores])
+
+
+def evaluate(name, model, sessions):
+    confusion = [[0] * (WIDTH + 1) for _ in CLASSES]
+    device = Counter()
+    eligible = Counter()
+    transitions = Counter()
+    displayed_correct = 0
+    times = []
+    brier = []
+    bins = defaultdict(list)
+    for session in sessions:
+        previous = None
+        previous_truth = None
+        shown = None
+        pending = None
+        family = session["family"]
+        for window in session["windows"]:
+            start = time.perf_counter_ns()
+            probabilities = classify(name, model, window["observation"])
+            times.append(time.perf_counter_ns() - start)
+            guess = probabilities.index(max(probabilities)) if probabilities else None
+            if window["grade"] is None:
+                if session["deviceControl"]:
+                    device["total"] += 1
+                    device["unknown"] += guess is None
+                continue
+            truth = CLASSES.index(window["grade"])
+            eligible["total"] += 1
+            eligible[f"{family}:total"] += 1
+            eligible["scored"] += guess is not None
+            eligible[f"{family}:correct"] += guess == truth
+            confusion[truth][guess if guess is not None else WIDTH] += 1
+            if probabilities is not None:
+                confidence = probabilities[guess]
+                bins[min(9, int(confidence * 10))].append((confidence, guess == truth))
+                brier.append(
+                    sum((p - (i == truth)) ** 2 for i, p in enumerate(probabilities))
+                )
+            if guess is None or shown is None or guess == shown or pending == guess:
+                new_shown, pending = guess, None
+            else:
+                new_shown, pending = shown, guess
+            if previous_truth == truth and previous is not None and guess is not None:
+                transitions["windows"] += 1
+                transitions["raw"] += guess != previous
+                transitions["hysteresis"] += new_shown != shown
+            displayed_correct += new_shown == truth
+            previous, shown, previous_truth = guess, new_shown, truth
+
+    correct = sum(confusion[i][i] for i in range(WIDTH))
+    ece = sum(
+        len(group)
+        * abs(
+            statistics.mean(x for x, _ in group)
+            - statistics.mean(ok for _, ok in group)
+        )
+        for group in bins.values()
+    )
+    per_class = {}
+    for i, key in enumerate(CLASSES):
+        support = sum(confusion[i])
+        predicted = sum(row[i] for row in confusion)
+        per_class[key] = {
+            "support": support,
+            "precision": confusion[i][i] / predicted if predicted else None,
+            "recall": confusion[i][i] / support if support else None,
+        }
+    return {
+        "eligible": eligible["total"],
+        "coverage": eligible["scored"] / max(1, eligible["total"]),
+        "accuracy": correct / max(1, eligible["total"]),
+        "hysteresisAccuracy": displayed_correct / max(1, eligible["total"]),
+        "conditionalAccuracy": correct / eligible["scored"]
+        if eligible["scored"]
+        else None,
+        "perClass": per_class,
+        "confusionWithAbstentionColumn": confusion,
+        "brierOnScored": statistics.mean(brier) if brier else None,
+        "ece10OnScored": ece / len(brier) if brier else None,
+        "deviceControls": dict(device),
+        "stableTruthTransitions": dict(transitions),
+        "p99PythonInferenceNs": sorted(times)[math.ceil(len(times) * 0.99) - 1],
+        "serializedArtifactBytes": len(json.dumps(model, separators=(",", ":"))),
+        "byFamily": {
+            family: {
+                "total": eligible[f"{family}:total"],
+                "correct": eligible[f"{family}:correct"],
+            }
+            for family in sorted({session["family"] for session in sessions})
+        },
+    }
+
+
+def live_sessions(path):
+    data = path.read_bytes()
+    matrix = json.loads(data)
+    if matrix["version"] != 2 or not matrix.get("quality_windows"):
+        raise ValueError(f"{path.name} is not a quality-window matrix")
+    for trial in matrix["trials"]:
+        hashes = trial.get("hashes", {})
+        metrics = trial.get("metrics") or {}
+        if (
+            trial["exit"] != 0
+            or trial.get("engine_error")
+            or trial.get("harness_error")
+            or trial.get("fixture_error")
+            or (hashes.get("battleCoverage") or 0) < 0.8
+            or hashes.get("gameplayMismatches") != 0
+            or hashes.get("gameStateMismatches") != 0
+            or metrics.get("schemaVersion") != 4
+        ):
+            continue
+        for window in metrics["qualityWindows"].values():
+            if window and window.get("outcome", {}).get("forwardFps") is not None:
+                yield {
+                    "family": trial["profile"],
+                    "deviceControl": metrics["guestCpuRate"] > 1,
+                    "windows": [window],
+                }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--matrix", type=Path, action="append", default=[])
+    parser.add_argument("--browser-cases", action="store_true")
+    args = parser.parse_args()
+    data = args.dataset.read_bytes()
+    dataset = json.loads(data)
+    if dataset["version"] != 1:
+        parser.error("unsupported synthetic dataset version")
+    development = [
+        session
+        for session in dataset["sessions"]
+        if session["partition"] == "development"
+    ]
+    test = [
+        session for session in dataset["sessions"] if session["partition"] == "test"
+    ]
+    development_families = {session["family"] for session in development}
+    test_families = {session["family"] for session in test}
+    if (
+        not development_families
+        or not test_families
+        or development_families & test_families
+    ):
+        parser.error("development and test must use disjoint link families")
+    rows = [
+        (features, CLASSES.index(window["grade"]))
+        for session in development
+        for window in session["windows"]
+        if window["grade"]
+        and (features := observation_features(window["observation"])) is not None
+    ]
+    models = {
+        "delay_label": {},
+        "statistical": {},
+        "lookup": fit_lookup(rows),
+        "tree": fit_tree(rows, TRAINING["treeDepth"]),
+        "linear_int": fit_dense(rows, 0),
+        "neural_int": fit_dense(rows, TRAINING["hiddenUnits"]),
+    }
+    real = [session for path in args.matrix for session in live_sessions(path)]
+    if args.matrix and not real:
+        parser.error("no valid multiplayer quality windows")
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    result = {
+        "version": 1,
+        "datasetSha256": sha256(data).hexdigest(),
+        "training": TRAINING,
+        "features": FEATURES,
+        "classes": CLASSES,
+        "developmentFamilies": sorted(development_families),
+        "testFamilies": sorted(test_families),
+        "test": {name: evaluate(name, model, test) for name, model in models.items()},
+    }
+    if real:
+        result["realMatrixSha256"] = [
+            sha256(path.read_bytes()).hexdigest() for path in args.matrix
+        ]
+        result["real"] = {
+            name: evaluate(name, model, real) for name, model in models.items()
+        }
+    (args.out / "report.json").write_text(json.dumps(result, indent=2) + "\n")
+    artifact = {
+        "version": 1,
+        "featureVersion": 1,
+        "datasetSha256": result["datasetSha256"],
+        "training": TRAINING,
+        "features": FEATURES,
+        "classes": CLASSES,
+        "models": models,
+    }
+    (args.out / "models.json").write_text(json.dumps(artifact) + "\n")
+    if args.browser_cases:
+        vectors = sorted(
+            {
+                quantized_input(features)
+                for session in test
+                for window in session["windows"]
+                if (features := observation_features(window["observation"])) is not None
+                and features[-1] < 0.8
+            }
+        )
+        cases = {
+            "version": 1,
+            "datasetSha256": artifact["datasetSha256"],
+            "cases": [
+                {
+                    "input": values,
+                    "scores": {
+                        name: dense_scores(models[name], values)
+                        for name in ("linear_int", "neural_int")
+                    },
+                }
+                for values in vectors
+            ],
+        }
+        (args.out / "browser-cases.json").write_text(json.dumps(cases) + "\n")
+
+
+if __name__ == "__main__":
+    main()
