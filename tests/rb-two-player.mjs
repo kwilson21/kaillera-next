@@ -716,6 +716,7 @@ import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
+import { networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
   observerDbNote,
@@ -779,6 +780,10 @@ if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 
   throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
 }
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 60);
+const QUALITY_WINDOWS = process.env.NETWORK_QUALITY_WINDOWS === '1';
+if (QUALITY_WINDOWS && !(NETWORK_BASELINE && MODE === 'rollback' && BATTLE_SECONDS >= 10)) {
+  throw new Error('NETWORK_QUALITY_WINDOWS needs a Rollback network baseline and at least ten seconds of battle');
+}
 // Block the host's (or guest's) main thread this long mid-battle (a frozen
 // tab). The other side drops it as a phantom; when it returns, the guest
 // must be resynced to the host.
@@ -3758,6 +3763,29 @@ if (inBattle) {
       [host, guest].map((p) => p.evaluate(() => window.NetplayRollback.getHudCounters().currentFrame)),
     );
     await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
+  } else if (QUALITY_WINDOWS) {
+    const halfBattleMs = BATTLE_SECONDS * 500;
+    await host.waitForTimeout(halfBattleMs);
+    await Promise.all(
+      [host, guest].map((page) =>
+        page.evaluate(() => {
+          const W = window.__tp;
+          const at = performance.now();
+          const profile = window.__knTickProfile ?? [];
+          const samples = profile.filter((tick) => tick.at >= W.fpsWindowStart.t).length;
+          const summary = samples ? window.knTickProfileSummary(samples) : null;
+          W.networkMidpoint = {
+            at,
+            frame: W.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
+            snapshot: W.networkSnapshot(),
+            arrivalGaps: window.__knLink.inputArrival.summarize(),
+            normalStepP95Ms: summary?.normal.step.p95 ?? null,
+            timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
+          };
+        }),
+      ),
+    );
+    await host.waitForTimeout(halfBattleMs);
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
   }
@@ -3790,6 +3818,7 @@ const collect = (p, VISUAL_CHECK) =>
     const profileSamples = networkStart
       ? (window.__knTickProfile ?? []).filter((tick) => tick.at >= window.__tp.fpsWindowStart.t)
       : [];
+    const midpoint = window.__tp.networkMidpoint;
     return {
       hashes: window.__tp.hashes,
       // The lag this page read its hashes at, and each time its engine was
@@ -3816,6 +3845,13 @@ const collect = (p, VISUAL_CHECK) =>
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
             arrivalGaps: window.__knLink.inputArrival.summarize(),
+            midpoint,
+            outcomeTicks:
+              midpoint &&
+              profileSamples
+                .filter((tick) => tick.at >= midpoint.at && tick.at < fpsWindowEnd.t)
+                .map(({ at, path, step }) => ({ at, path, step })),
+            outcomeCovered: midpoint && (window.__knTickProfile?.[0]?.at ?? Infinity) <= midpoint.at,
           }
         : null,
       clog: m.UTF8ToString(m._kn_get_debug_log()),
@@ -5036,7 +5072,7 @@ const summary = {
 };
 if (NETWORK_BASELINE) {
   summary.networkBaseline = {
-    schemaVersion: 3,
+    schemaVersion: QUALITY_WINDOWS ? 4 : 3,
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,
@@ -5053,6 +5089,14 @@ if (NETWORK_BASELINE) {
     host: networkBaselineOf(H, gameFps.host),
     guest: networkBaselineOf(G, gameFps.guest),
   };
+  if (QUALITY_WINDOWS) {
+    summary.networkBaseline.qualityWindows = Object.fromEntries(
+      Object.entries({ host: H, guest: G }).map(([role, peer]) => {
+        const window = networkQualityWindow(peer);
+        return [role, window && { ...window, grade: outcomeGrade(window, BENCH_GUEST_CPU_RATE > 1) }];
+      }),
+    );
+  }
 }
 if (dropPeerReport) summary.dropPeer = dropPeerReport;
 if (START_LOST) {
@@ -5884,6 +5928,9 @@ console.log(
     lines: [...H.sync.split('\n'), ...G.sync.split('\n')].filter((l) => l.includes('PREDICTED-KNOWN')).slice(0, 6),
   }),
 );
+const qualityWindowsFailed =
+  QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
+if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
 const baselineFailed =
   NETWORK_BASELINE &&
   [summary.networkBaseline.host, summary.networkBaseline.guest].some(
@@ -5900,6 +5947,7 @@ if (baselineFailed)
     'NETWORK_BASELINE: both peers must report the window, use the requested configuration and exercise the input fault',
   );
 const failed =
+  qualityWindowsFailed ||
   baselineFailed ||
   startLostFailed ||
   predictedKnownFailed ||

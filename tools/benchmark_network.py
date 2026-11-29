@@ -30,6 +30,27 @@ PROFILES = {
         "BENCH_ORDERED_HOLD_EVERY": "30",
         "BENCH_ORDERED_HOLD_MS": "100",
     },
+    "starvation": {
+        "LAT": "35",
+        "JITTER": "15",
+        "BENCH_FAST_LOSS_RATE": "1",
+        "BENCH_ORDERED_HOLD_EVERY": "45",
+        "BENCH_ORDERED_HOLD_MS": "260",
+    },
+    "long-blackout": {
+        "LAT": "35",
+        "JITTER": "15",
+        "BENCH_FAST_LOSS_RATE": "1",
+        "BENCH_ORDERED_HOLD_EVERY": "50",
+        "BENCH_ORDERED_HOLD_MS": "1500",
+    },
+    "timeout-blackout": {
+        "LAT": "35",
+        "JITTER": "15",
+        "BENCH_FAST_LOSS_RATE": "1",
+        "BENCH_ORDERED_HOLD_EVERY": "60",
+        "BENCH_ORDERED_HOLD_MS": "5600",
+    },
     "guest-cpu": {"LAT": "5", "JITTER": "2", "BENCH_GUEST_CPU_RATE": "4"},
 }
 TRIAL_SOURCES = (
@@ -37,6 +58,7 @@ TRIAL_SOURCES = (
     "tests/rb-two-player.mjs",
     "tests/rb-page-network.mjs",
     "tests/link-schedule.mjs",
+    "tests/network-quality-windows.mjs",
 )
 CONFIGS = {
     "auto": {},
@@ -49,7 +71,12 @@ CONFIGS = {
 
 
 def run_trial(
-    root: Path, profile: str, config: str, seed: int, battle_seconds: int
+    root: Path,
+    profile: str,
+    config: str,
+    seed: int,
+    battle_seconds: int,
+    quality_windows: bool,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -70,6 +97,7 @@ def run_trial(
     }
     env.update(
         NETWORK_BASELINE="1",
+        NETWORK_QUALITY_WINDOWS="1" if quality_windows else "0",
         NETWORK_SEED=str(seed),
         BATTLE_SEED=str(seed),
         BATTLE_SECONDS=str(battle_seconds),
@@ -119,11 +147,17 @@ def main() -> int:
     parser.add_argument("--seed", type=int, action="append", required=True)
     parser.add_argument("--seconds", type=int, default=16)
     parser.add_argument("--order-seed", type=int, default=0)
+    parser.add_argument("--quality-windows", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
+
+    if args.quality_windows and (args.seconds < 10 or args.config != ["dual-4"]):
+        parser.error(
+            "quality windows use the dual-4 reference configuration and at least ten battle seconds"
+        )
 
     output = args.out.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -138,6 +172,7 @@ def main() -> int:
             for name in TRIAL_SOURCES
         },
         "battle_seconds": args.seconds,
+        "quality_windows": args.quality_windows,
         "order_seed": args.order_seed,
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
@@ -152,7 +187,9 @@ def main() -> int:
     )
     Random(args.order_seed).shuffle(trials)
     for profile, config, seed in trials:
-        trial = run_trial(output, profile, config, seed, args.seconds)
+        trial = run_trial(
+            output, profile, config, seed, args.seconds, args.quality_windows
+        )
         report["trials"].append(trial)
         (output / "matrix.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"{profile} {config} {seed} -> {trial['exit']}", flush=True)

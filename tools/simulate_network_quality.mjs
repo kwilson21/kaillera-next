@@ -1,0 +1,141 @@
+/** Synthetic development data for the network classifier. No controller or match data. */
+import { createLinkSchedule, createSeededRandom } from '../tests/link-schedule.mjs';
+import { createInputFault } from '../tests/rb-page-network.mjs';
+import { outcomeGrade } from '../tests/network-quality-windows.mjs';
+
+// Whole link families are held out. Numbers specify a base and a uniform range.
+const families = [
+  { name: 'wired', delay: [5, 24], jitter: [0, 8] },
+  { name: 'steady-high', delay: [142, 25], jitter: [0, 12] },
+  { name: 'wan', delay: [28, 100], jitter: [5, 18] },
+  { name: 'busy-queue', delay: [35, 130], jitter: [10, 20], hold: [24, 170, 170], fastLoss: 0.7 },
+  { name: 'outages', delay: [25, 90], jitter: [0, 25], hold: [380, 5200, 500], fastLoss: 1 },
+  { name: 'cpu-loaded', delay: [2, 40], jitter: [0, 35], cpu: [25, 40] },
+  { name: 'metro-mixed', delay: [3, 90], jitter: [6, 65], hold: [70, 15, 190], fastLoss: 0.1, test: true },
+  { name: 'cross-region', delay: [127, 50], jitter: [10, 25], fastLoss: 0.08, test: true },
+  { name: 'long-tail', delay: [40, 175], jitter: [40, 60], hold: [42, 90, 350], fastLoss: 0.25, test: true },
+  { name: 'intermittent', delay: [6, 100], jitter: [0, 35], hold: [453, 5800, 1000], fastLoss: 1, test: true },
+  { name: 'low-end-cpu', delay: [8, 35], jitter: [1, 8], cpu: [22, 28], test: true },
+];
+const frameMs = 1000 / 60;
+const referenceDelayFrames = 4;
+const windowFrames = 420;
+const windowsPerSession = 6;
+
+function stats(values) {
+  if (!values.length) return null;
+  const sorted = values.slice().sort((a, b) => a - b);
+  return {
+    samples: sorted.length,
+    p50Ms: sorted[Math.ceil(sorted.length * 0.5) - 1],
+    p95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
+    maxMs: sorted.at(-1),
+  };
+}
+
+function baselineDelay(samples) {
+  // Mirrors the current IQR-filtered Auto control for synthetic startup RTTs.
+  const sorted = samples.slice().sort((a, b) => a - b);
+  const q1 = sorted[5];
+  const q3 = sorted[15];
+  const iqr = q3 - q1;
+  const kept = sorted.filter((ms) => ms >= q1 - 1.5 * iqr && ms <= q3 + 1.5 * iqr);
+  const median = kept[Math.floor(kept.length / 2)];
+  const frames = Math.ceil((median / 2 + kept.at(-1) - median + 16.67) / 16.67) - 4;
+  return Math.max(1, Math.min(12, frames));
+}
+
+function simulate(family, seed) {
+  const random = createSeededRandom(seed);
+  const sample = ([base, range]) => base + random() * range;
+  const lat = sample(family.delay);
+  const jitter = sample(family.jitter);
+  const step = family.cpu ? sample(family.cpu) : 2 + random() * 8;
+  const [every, holdBase, holdRange] = family.hold ?? [0, 0, 0];
+  const hold = sample([holdBase, holdRange]);
+  const net = createLinkSchedule({ lat, jitter, random: createSeededRandom(seed ^ 0x253a1e31) });
+  const link = net.link();
+  const reliable = net.channel(link, 'lockstep');
+  const fast = net.channel(link, 'rollback-input');
+  const faults = createInputFault(
+    { seed: seed ^ 0x7b1245a3, fastLossRate: family.fastLoss ?? 0, fastBurstLength: 4 },
+    createSeededRandom,
+  );
+  const total = windowFrames * windowsPerSession;
+  const firstArrival = Array(total).fill(Infinity);
+  const arrivals = { lockstep: [], 'rollback-input': [] };
+  const drain = (until) => {
+    for (let at = net.wakeAt(link, 0); at <= until; at = net.wakeAt(link, at)) {
+      for (const ch of [reliable, fast]) {
+        for (const frame of net.take(ch, at)) {
+          arrivals[ch.label].push(at);
+          firstArrival[frame] = Math.min(firstArrival[frame], at);
+        }
+      }
+    }
+  };
+  const rtt = Array.from({ length: 20 }, () => 2 * lat + random() * 2 * jitter);
+  const autoDelayFrames = baselineDelay(rtt);
+  const phase = every ? Math.floor(random() * every) : 0;
+  const cadence = family.cpu ? Math.max(frameMs, step * 0.75) : frameMs;
+
+  for (let frame = 0; frame < total; frame++) {
+    const at = frame * cadence;
+    drain(at);
+    const deferred = every && (frame + phase) % every === 0 ? hold : 0;
+    net.send(reliable, frame, 24, deferred, at);
+    if (!faults.dropFast()) net.send(fast, frame, 24, 0, at);
+  }
+  drain(Number.MAX_SAFE_INTEGER);
+
+  const durationMs = windowFrames * cadence;
+  const featureWindows = Array.from({ length: windowsPerSession }, (_, index) => {
+    const start = index * durationMs;
+    const end = start + durationMs;
+    const arrivalGaps = Object.fromEntries(
+      Object.entries(arrivals).map(([label, times]) => {
+        const window = times.filter((at) => at >= start && at < end);
+        return [label, stats(window.slice(1).map((at, i) => at - window[i]))];
+      }),
+    );
+    return {
+      durationMs,
+      rtt: stats(rtt),
+      arrivalGaps,
+      normalStepP95Ms: step,
+      timingCoverage: true,
+      autoDelayFrames,
+    };
+  });
+
+  return featureWindows.slice(0, -1).map((observation, index) => {
+    const from = (index + 1) * windowFrames;
+    const depths = firstArrival
+      .slice(from, from + windowFrames)
+      .map((at, i) => Math.max(0, Math.ceil((at - (from + i) * cadence) / frameMs) - referenceDelayFrames));
+    const positiveDepths = depths.filter((depth) => depth > 0);
+    const outcome = {
+      durationMs,
+      ticks: windowFrames,
+      replayDepthP95: stats(positiveDepths)?.p95Ms ?? 0,
+      replayEvents: positiveDepths.length,
+      stallTicks: depths.filter((depth) => depth > 7).length,
+      stallTimeouts: Number(depths.some((depth) => depth * frameMs > 5000)),
+      resyncs: 0,
+      failedRollbacks: 0,
+    };
+    const window = { observation, outcome };
+    return { ...window, grade: outcomeGrade(window, Boolean(family.cpu)) };
+  });
+}
+
+const sessions = families.flatMap((family, index) =>
+  Array.from({ length: 28 }, (_, trial) => ({
+    family: family.name,
+    seed: 9171 + 53 * (index * 28 + trial),
+    partition: family.test ? 'test' : 'development',
+    deviceControl: Boolean(family.cpu),
+    windows: simulate(family, 9171 + 53 * (index * 28 + trial)),
+  })),
+);
+process.stdout.write(JSON.stringify({ version: 1, referenceDelayFrames, sessions }));
