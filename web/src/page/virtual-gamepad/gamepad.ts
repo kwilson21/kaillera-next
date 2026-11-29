@@ -80,6 +80,7 @@ export interface PadElement {
 /** The part of `window` the controls use. */
 export interface VirtualGamepadHost {
   readonly KNDiag?: Pick<Diagnostics, 'notePadTouch'>;
+  readonly KNShared?: { readonly canBufferTouchButtons: () => boolean };
   /** Read on every touch, so the engines and the controls always share the object that is there now. */
   readonly KNState?: { readonly touchInput?: PageState['touchInput'] | undefined } | undefined;
   readonly document: {
@@ -100,6 +101,9 @@ export interface VirtualGamepad {
   readonly destroy: () => void;
   /** Hide the controls while a physical pad is connected, or show them again. Hiding sets every touch value to 0. */
   readonly setVisible: (visible: boolean) => void;
+  /** Consume unread completed button presses when Rollback authors a frame. */
+  readonly takeBufferedButtons: () => ReadonlySet<number> | undefined;
+  readonly clearBufferedButtons: () => void;
 }
 
 /** The controls for one page. Nothing is built until `init` is called. */
@@ -115,10 +119,40 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   let stickCenter: Point | null = null;
   /** Every other finger that is down, with the input indices it is pressing. */
   let buttonTouches = new Map<number, ReadonlySet<number>>();
+  // Keep completed taps separate so a cancelled contact with a reused ID cannot erase one.
+  const pendingByContact = new Map<number, Set<number>>();
+  const completedTaps = new Set<number>();
+  const lastSampledButtons = new Set<number>();
+  const clearBufferedButtons = (): void => {
+    pendingByContact.clear();
+    completedTaps.clear();
+    lastSampledButtons.clear();
+  };
 
   // KNState.touchInput is the canonical touch state object. The controls and
   // the engines read and write it directly; no reference to it is kept.
   const touchValues = (): PageState['touchInput'] | undefined => host.KNState?.touchInput;
+
+  const acceptsTaps = (): boolean =>
+    !!overlay && overlay.style.display !== 'none' && host.KNShared?.canBufferTouchButtons() === true;
+
+  const pressButtons = (
+    identifier: number,
+    pressed: readonly number[],
+    values: PageState['touchInput'] | undefined,
+  ): void => {
+    const retain = pressed.length > 0 && acceptsTaps();
+    for (const index of pressed) {
+      setButtonActive(index, true);
+      if (!values) continue;
+      if (retain && !values[index]) {
+        const pending = pendingByContact.get(identifier) ?? new Set<number>();
+        pending.add(index);
+        pendingByContact.set(identifier, pending);
+      }
+      values[index] = 1;
+    }
+  };
 
   const allButtons = (): Iterable<PadElement> => buttons ?? overlay?.querySelectorAll('.vgp-btn') ?? [];
 
@@ -196,9 +230,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
         continue;
       }
       buttonTouches.set(touch.identifier, new Set([index]));
-      setButtonActive(index, true);
-      const values = touchValues();
-      if (values) values[index] = 1;
+      pressButtons(touch.identifier, [index], touchValues());
     }
   };
 
@@ -216,21 +248,20 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       const under = indicesNear(touch.clientX, touch.clientY);
       const change = slideChange(held, under);
       // Release buttons the finger has slid off.
+      const pending = pendingByContact.get(touch.identifier);
       for (const index of change.released) {
+        pending?.delete(index);
         if (values) values[index] = 0;
         setButtonActive(index, false);
       }
       // Engage buttons the finger has slid onto.
-      for (const index of change.pressed) {
-        if (values) values[index] = 1;
-        setButtonActive(index, true);
-      }
+      pressButtons(touch.identifier, change.pressed, values);
       buttonTouches.set(touch.identifier, under);
     }
   };
 
   /** A finger lifted, or the browser took the touch away: both let go of everything the finger held. */
-  const onTouchEnd = (event: PadTouchEvent): void => {
+  const onTouchEnd = (event: PadTouchEvent, cancelled = false): void => {
     event.preventDefault();
     for (const touch of event.changedTouches) {
       if (touch.identifier === stickTouch) {
@@ -249,6 +280,13 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       const held = buttonTouches.get(touch.identifier);
       if (held === undefined) continue;
       buttonTouches.delete(touch.identifier);
+      const pending = pendingByContact.get(touch.identifier);
+      if (pending) {
+        pendingByContact.delete(touch.identifier);
+        if (!cancelled && acceptsTaps()) {
+          for (const index of pending) completedTaps.add(index);
+        }
+      }
       const values = touchValues();
       for (const index of held) {
         if (values) values[index] = 0;
@@ -259,7 +297,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
 
   const onTouchCancel = (event: PadTouchEvent): void => {
     host.KNDiag?.notePadTouch('cancel');
-    onTouchEnd(event);
+    onTouchEnd(event, true);
   };
 
   const createOverlay = (): void => {
@@ -326,6 +364,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   };
 
   const clearState = (): void => {
+    clearBufferedButtons();
     const values = touchValues();
     if (!values) return;
     for (const key of Object.keys(values)) {
@@ -334,6 +373,26 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   };
 
   return {
+    takeBufferedButtons: () => {
+      if (!overlay || overlay.style.display === 'none') return undefined;
+      const values = touchValues();
+      let pressed: Set<number> | undefined;
+      for (const index of completedTaps) {
+        if (!values?.[index]) {
+          // A completed re-press needs a released input frame before it can make a new edge.
+          if (lastSampledButtons.has(index)) continue;
+          (pressed ??= new Set()).add(index);
+        }
+        completedTaps.delete(index);
+      }
+      pendingByContact.clear();
+      lastSampledButtons.clear();
+      for (const [index] of BUTTONS) {
+        if (values?.[index] || pressed?.has(index)) lastSampledButtons.add(index);
+      }
+      return pressed;
+    },
+    clearBufferedButtons,
     init: () => {
       if (overlay) return;
       createOverlay();

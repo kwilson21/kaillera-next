@@ -106,6 +106,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     let _useCRollback = true, _rbPendingInputLastLogAt = 0, _checkpointBootInput = null;
     const _catchUpTo = -1, _syncLog = () => {}, _formatInputBrief = () => '';
     const getActivePeers = () => activePeers, _resumeInputGuardUntil = 0, _lifecycleResyncPending = false;
+    ${between('  const _resumeSuppressesLocalInput =', ';')};
     ${['KN_MAX_VISIBLE_ROLLBACK_DEPTH', 'RB_RESEND_AT_SWITCH_MAX', 'RB_INPUT_HISTORY_MAX', 'DC_BUFFER_THRESHOLD', 'INPUT_RESEND_EVERY_MS', 'INPUT_RESEND_RELIABLE_MS'].map((k) => between('  const ' + k + ' =', ';') + ';').join('\n')}
     let _rbTransportPacketsSent = 0, _catchUpSendsReliable = 0, _catchUpSendsUnreliable = 0;
     const _authoredOwnerInputs = new Map(), INPUT_PAST_WINDOW_FRAMES = 240;

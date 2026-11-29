@@ -246,3 +246,43 @@ test('guest touch input survives the EmulatorJS toolbar reopening during play', 
   touchInput[0] = 1;
   assert.deepEqual(read(), stick(0));
 });
+
+test('only an authored frame consumes a buffered virtual button, and a game menu clears it', (t) => {
+  let buffered: ReadonlySet<number> | undefined = new Set([12]);
+  let accepting = true;
+  const emulator = { settingsMenuOpen: false };
+  const host = {
+    KNState: { touchInput: { 12: 0 } },
+    EJS_emulator: emulator,
+    NetplayRollback: { acceptsTouchButtonTaps: () => accepting },
+    VirtualGamepad: {
+      takeBufferedButtons: () => {
+        const pressed = buffered;
+        buffered = undefined;
+        return pressed;
+      },
+      clearBufferedButtons: () => {
+        buffered = undefined;
+      },
+    },
+  };
+  Object.defineProperty(globalThis, 'window', { value: host, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const shared = createShared();
+  const read = (authorFrame = false) => shared.readLocalInput(1, null, new Set(), authorFrame);
+
+  assert.equal(read().buttons, 0);
+  assert.equal(read(true).buttons, 1 << 12);
+  assert.equal(read(true).buttons, 0);
+  assert.equal(shared.canBufferTouchButtons(), true);
+  accepting = false;
+  assert.equal(shared.canBufferTouchButtons(), false);
+  accepting = true;
+
+  buffered = new Set([12]);
+  emulator.settingsMenuOpen = true;
+  assert.equal(shared.canBufferTouchButtons(), false);
+  assert.equal(read(true).buttons, 0);
+  emulator.settingsMenuOpen = false;
+  assert.equal(read(true).buttons, 0);
+});

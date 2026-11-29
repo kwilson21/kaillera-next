@@ -161,19 +161,43 @@ def test_key_tracking_window_capture_survives_document_blocker():
 
 
 def test_unfocused_keyboard_input_is_suppressed_and_cleared():
-    source = SHARED_TS.read_text()
+    script = textwrap.dedent(
+        """
+        import assert from 'node:assert/strict';
+        import { createShared } from './web/src/page/shared.ts';
 
-    read_idx = source.find("const readLocalInput = (playerSlot: number, keyMap: KeyMap | null | undefined, heldKeys: Set<number>)")
-    assert read_idx != -1
-    # The whole function body.
-    read_window = source[read_idx : source.find("\n  };\n", read_idx)]
+        let focused = true;
+        let gamepadReads = 0;
+        global.document = { hidden: false, hasFocus: () => focused };
+        global.window = {
+          KNState: { touchInput: {} },
+          GamepadManager: {
+            readGamepad() {
+              gamepadReads++;
+              return null;
+            },
+          },
+        };
+        const shared = createShared();
+        const held = new Set([65, 68]);
+        const read = () => shared.readLocalInput(0, { 65: 0, 68: 16 }, held);
+        assert.equal(read().buttons, 1);
+        assert.notEqual(read().lx, 0);
 
-    assert "const pageFocused =" in read_window
-    assert "const gamepads = page().GamepadManager;" in read_window
-    assert "if (pageFocused && gamepads)" in read_window
-    assert "if (!pageFocused)" in read_window
-    assert "heldKeys?.clear?.()" in read_window
-    assert "readKeyboardAxes(keyMap, heldKeys)" in read_window
+        const readsBeforeBlur = gamepadReads;
+        focused = false;
+        const neutral = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+        assert.deepEqual(read(), neutral);
+        assert.equal(gamepadReads, readsBeforeBlur);
+        assert.equal(held.size, 0);
+
+        focused = true;
+        assert.deepEqual(read(), neutral);
+        """
+    )
+
+    result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr + result.stdout
 
 
 def test_lockstep_clears_ejs_pause_flag_on_focus_and_visibility_return():
