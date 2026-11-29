@@ -221,6 +221,14 @@ Seeds 6816 and 6817 matched all 8,225 finalized frames over ten trials. Neither 
 
 An earlier two-run relay jitter comparison used Auto and the startup candidate with seed 6811 and the same 60 / 35 ms profile. Both peers applied seven frames in shadow and five in the candidate trial. Both runs matched every finalized battle hash, 779 and 828 respectively. The candidate saved about 33 ms of configured delay and raised total replay steps from 18 to 32. Promotion still requires replications across paths and devices.
 
+### Receiver feature comparison
+
+Generate one shared dataset with `tools/simulate_network_quality.mjs --fast-frame-gaps`. Run the evaluator on it with and without `--fast-frame-gaps`. Version 2 adds missing frame share and longest gap, with a missing sentinel for incomplete receiver observations. Both evaluations held out the same synthetic families and used the relay trials only for scoring. Chromium matched Python for all 699 version-2 integer score vectors.
+
+On 700 held-out synthetic windows, the extra features changed lookup accuracy from 56.9% to 71.3%, the tree from 52.4% to 48.1%, integer linear from 46.4% to 51.3%, and the neural model from 50.7% to 60.4%. The original statistical rule scored 66.7%. On relay seed 6816 the lookup stayed at 3/8 and the neural model fell from 4/8 to 2/8. On seed 6817 every statistical and learned candidate abstained on all eight graded windows. Every graded window had a normal emulator step p95 above the existing 24 ms pressure threshold.
+
+The statistical control with cadence abstention returns unknown when fast-channel delivery is complete and falls below 45 distinct frame tags per second. This prototype threshold separates the steady and CPU controls from seed 6816, which was used for development. On seed 6817 it abstained on both CPU controls, versus one of two for the original heuristic. Coverage of the graded windows remained zero. Keep the receiver features and cadence rule experimental. A quieter or separate-device baseline is needed to evaluate real grade accuracy.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
