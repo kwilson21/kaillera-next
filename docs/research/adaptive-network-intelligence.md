@@ -143,6 +143,12 @@ Four native-rendering tail-jitter trials matched 4,311 finalized frames with ful
 
 Four frames reduced configured input delay by 50 ms and 33.3 ms. Capture cadence improved in the first pair and regressed in the second. Replay work rose in both. The experiment measures a presentation trade-off, and the increased missed callbacks in the second pair weaken the p95 comparison. Reproduce on other devices and measure controller-to-display latency before choosing a policy.
 
+The local `--input-timing` comparison measures elapsed time between sampling a scripted A-button edge and the first forward tick that writes it at the negotiated delay. It uses the existing native input trace and keeps only matched and unmatched counts and latency percentiles. The temporary marks contain a frame number and local clock value. A run with recovery, failed rollback, or fewer than five matches per peer cannot qualify. This interval excludes device sampling before the browser and rendering after the input write.
+
+At tail-jitter seed 6860, both four- and six-frame native matches sustained 60 fps and matched 2,874 finalized frames with full coverage. At four frames the host and guest medians were 66.07 and 66.45 ms. At six frames they were 99.47 and 98.77 ms. Each configuration matched five host and seven guest edges with none unmatched. Four frames increased total replay steps from 123 to 161, while the higher capture-gap p95 moved from 22.43 to 20.18 ms in this pair.
+
+At tail-jitter seed 6861, Auto resolved to six frames. Fixed four measured 69.07 / 66.79 ms at the median, compared with 99.33 / 100.81 ms for Auto. All 28 edges matched, both matches held 60 fps, and all 2,875 finalized frames matched. Fixed four raised total replay steps from 125 to 147. Worse-peer capture-gap p95 was 20.58 ms at four and 24.00 ms at six. These two loopback pairs establish the sampling-to-write cost of the extra frames on this Mac.
+
 The first seed-4901 shadow and apply pairs used the current fixed-delay negotiation from `2caf38ab`. These are scripted one-machine sessions with two real ROM instances.
 
 | Network profile | Shadow applied / proposed | Lab Auto / applied | Worst-peer fps, shadow / lab | Replay steps, shadow / lab |
