@@ -691,6 +691,12 @@
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
  * BENCH_FRAME_DELAY=1..9 substitutes the host's computed delay at the existing
  * start boundary. The harness requires the actual delay on both peers to match.
+ * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
+ * BENCH_FAST_LOSS_RATE starts a loss burst per eligible fast message with that
+ * probability, and BENCH_FAST_BURST_LENGTH sets its length (default one).
+ * BENCH_ORDERED_HOLD_EVERY=N holds every Nth ordered input by BENCH_ORDERED_HOLD_MS.
+ * Faults arm at the start of the measured battle window and affect both directions.
+ * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
 
  */
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
@@ -753,6 +759,25 @@ if (
 ) {
   throw new Error('BENCH_FRAME_DELAY requires a Rollback network baseline and a supported delay');
 }
+const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
+const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
+const FAST_BURST_LENGTH = Number(process.env.BENCH_FAST_BURST_LENGTH || 1);
+const ORDERED_HOLD_EVERY = Number(process.env.BENCH_ORDERED_HOLD_EVERY || 0);
+const ORDERED_HOLD_MS = Number(process.env.BENCH_ORDERED_HOLD_MS || 0);
+const INPUT_FAULT = FAST_LOSS_RATE !== 0 || ORDERED_HOLD_EVERY !== 0 || ORDERED_HOLD_MS !== 0;
+if (
+  !(FAST_LOSS_RATE >= 0 && FAST_LOSS_RATE <= 1) ||
+  !(Number.isSafeInteger(FAST_BURST_LENGTH) && FAST_BURST_LENGTH >= 1) ||
+  !(Number.isSafeInteger(ORDERED_HOLD_EVERY) && ORDERED_HOLD_EVERY >= 0) ||
+  !(Number.isFinite(ORDERED_HOLD_MS) && ORDERED_HOLD_MS >= 0) ||
+  ORDERED_HOLD_EVERY > 0 !== ORDERED_HOLD_MS > 0 ||
+  (BENCH_TRANSPORT !== null && !['dual', 'reliable'].includes(BENCH_TRANSPORT))
+) {
+  throw new Error('Invalid network benchmark transport or input fault');
+}
+if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 'rollback' && NETWORK_SEED !== null)) {
+  throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
+}
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 60);
 // Block the host's (or guest's) main thread this long mid-battle (a frozen
 // tab). The other side drops it as a phantom; when it returns, the guest
@@ -763,6 +788,14 @@ const FREEZE_MS = FREEZE_HOST_MS || FREEZE_GUEST_MS;
 const OUT = process.env.OUT || '/tmp/two-player';
 const HOST_BROWSER = process.env.HOST_BROWSER || 'chromium';
 const GUEST_BROWSER = process.env.GUEST_BROWSER || 'chromium';
+const BENCH_GUEST_CPU_RATE = Number(process.env.BENCH_GUEST_CPU_RATE || 1);
+if (
+  !(Number.isFinite(BENCH_GUEST_CPU_RATE) && BENCH_GUEST_CPU_RATE >= 1) ||
+  (BENCH_GUEST_CPU_RATE > 1 &&
+    (!NETWORK_BASELINE || GUEST_BROWSER !== 'chromium' || process.env.THROTTLE_GUEST === '1'))
+) {
+  throw new Error('BENCH_GUEST_CPU_RATE requires an unthrottled Chromium guest in a network baseline');
+}
 const THROTTLE_GUEST = process.env.THROTTLE_GUEST === '1';
 const THROTTLE_GUEST_RAF = process.env.THROTTLE_GUEST_RAF === '1';
 const THROTTLE_GUEST_HZ = Number(process.env.THROTTLE_GUEST_HZ || 30);
@@ -1862,6 +1895,15 @@ const mkPage = async (
     jitter: JITTER,
     kbps: LINK_KBPS,
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
+    inputFault: INPUT_FAULT
+      ? {
+          seed: (NETWORK_SEED ^ 0x517c6f21) + Number(name === 'guest'),
+          fastLossRate: FAST_LOSS_RATE,
+          fastBurstLength: FAST_BURST_LENGTH,
+          orderedHoldEvery: ORDERED_HOLD_EVERY,
+          orderedHoldMs: ORDERED_HOLD_MS,
+        }
+      : null,
   });
   if (BATTLE_SEED !== null) {
     const seed = (BATTLE_SEED + Number(name === 'guest')) >>> 0;
@@ -1998,6 +2040,9 @@ if (delayBootSyncAnswer) {
 if (LOSE_INPUTS_BEFORE_FALLBACK) await host.evaluate(() => (window._knTransportOverride = 'unreliable'));
 // This scenario orders a control request behind the held inputs on the same stream.
 if (SYNC_FOLLOW_UP === 'direct') await host.evaluate(() => (window._knTransportOverride = 'reliable'));
+if (BENCH_TRANSPORT !== null) {
+  await host.evaluate((transport) => (window._knTransportOverride = transport), BENCH_TRANSPORT);
+}
 if (BENCH_FRAME_DELAY !== null) {
   await host.evaluate((delay) => {
     const current = window.KNCore.delayAtStart;
@@ -2251,6 +2296,7 @@ const install = async (p, role) => {
       window.__tp.markFpsWindowStart = () => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         W.networkStart = W.networkSnapshot?.();
+        window.__knLink.armInputFault?.();
       };
       const pilot = window.KNMenuAutopilot.create({
         read32: (a) => rb.readRdram32(a),
@@ -2639,6 +2685,10 @@ for (;;) {
   await host.waitForTimeout(1000);
 }
 if (inBattle) {
+  if (BENCH_GUEST_CPU_RATE > 1) {
+    const devtools = await guest.context().newCDPSession(guest);
+    await devtools.send('Emulation.setCPUThrottlingRate', { rate: BENCH_GUEST_CPU_RATE });
+  }
   console.log('in battle; playing', BATTLE_SECONDS, 's');
   if (THROTTLE_GUEST) {
     // Fire-and-forget: flips the guest's throttle flag ~15s into the
@@ -3736,8 +3786,8 @@ const collect = (p, VISUAL_CHECK) =>
     }
     const networkStart = window.__tp.networkStart;
     const profileSamples = networkStart
-      ? (window.__knTickProfile ?? []).filter((tick) => tick.at >= window.__tp.fpsWindowStart.t).length
-      : 0;
+      ? (window.__knTickProfile ?? []).filter((tick) => tick.at >= window.__tp.fpsWindowStart.t)
+      : [];
     return {
       hashes: window.__tp.hashes,
       // The lag this page read its hashes at, and each time its engine was
@@ -3761,7 +3811,8 @@ const collect = (p, VISUAL_CHECK) =>
         ? {
             start: networkStart,
             end: window.__tp.networkSnapshot(),
-            profile: profileSamples ? window.knTickProfileSummary(profileSamples) : null,
+            profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
+            replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
           }
         : null,
       clog: m.UTF8ToString(m._kn_get_debug_log()),
@@ -4831,7 +4882,11 @@ const linkReport = (() => {
 
 const networkBaselineOf = (peer, fps) => {
   if (!peer.networkBaseline) return null;
-  const { start, end, profile } = peer.networkBaseline;
+  const { start, end, profile, replaySteps } = peer.networkBaseline;
+  const transport =
+    [...peer.sync.matchAll(/rb-transport: (?:host broadcast=|host=\w+ adopted=)(dual|reliable|unreliable)/g)].at(
+      -1,
+    )?.[1] ?? null;
   const delta = (name) =>
     Number.isFinite(start[name]) && Number.isFinite(end[name]) && end[name] >= start[name]
       ? end[name] - start[name]
@@ -4842,6 +4897,8 @@ const networkBaselineOf = (peer, fps) => {
     rttEnd: end.rtt,
     delayFrames: end.delay,
     delayQuality: delayQualityLabel(end.delay),
+    transport,
+    inputFault: peer.link?.inputFault ?? null,
     windowMs,
     gameFps: fps,
     rollbacks: delta('rollbacks'),
@@ -4851,6 +4908,7 @@ const networkBaselineOf = (peer, fps) => {
       ticks: profile.sampled,
       stallTicks: profile.stalls.ticks,
       replayTicks: profile.pathDist.replay,
+      replaySteps,
       normalStepP95Ms: profile.normal.step.p95 ?? null,
       replayTickP95Ms: profile.replay.total.p95 ?? null,
     },
@@ -4974,10 +5032,20 @@ const summary = {
 };
 if (NETWORK_BASELINE) {
   summary.networkBaseline = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     networkSeed: NETWORK_SEED,
     battleSeed: BATTLE_SEED,
     requestedDelayFrames: BENCH_FRAME_DELAY,
+    requestedTransport: BENCH_TRANSPORT,
+    guestCpuRate: BENCH_GUEST_CPU_RATE,
+    inputFault: INPUT_FAULT
+      ? {
+          fastLossRate: FAST_LOSS_RATE,
+          fastBurstLength: FAST_BURST_LENGTH,
+          orderedHoldEvery: ORDERED_HOLD_EVERY,
+          orderedHoldMs: ORDERED_HOLD_MS,
+        }
+      : null,
     host: networkBaselineOf(H, gameFps.host),
     guest: networkBaselineOf(G, gameFps.guest),
   };
@@ -5815,10 +5883,18 @@ console.log(
 const baselineFailed =
   NETWORK_BASELINE &&
   [summary.networkBaseline.host, summary.networkBaseline.guest].some(
-    (peer) => !peer || (BENCH_FRAME_DELAY !== null && peer.delayFrames !== BENCH_FRAME_DELAY),
+    (peer) =>
+      !peer ||
+      (BENCH_FRAME_DELAY !== null && peer.delayFrames !== BENCH_FRAME_DELAY) ||
+      (BENCH_TRANSPORT !== null && peer.transport !== BENCH_TRANSPORT) ||
+      (ORDERED_HOLD_MS > 0 && !peer.inputFault?.orderedHeld) ||
+      (FAST_LOSS_RATE > 0 && peer.transport === 'dual' && !peer.inputFault?.fastDropped) ||
+      (INPUT_FAULT && BENCH_TRANSPORT === 'reliable' && peer.inputFault?.fastSent !== 0),
   );
 if (baselineFailed)
-  console.log('NETWORK_BASELINE: both peers must report the measured window and use the requested delay');
+  console.log(
+    'NETWORK_BASELINE: both peers must report the window, use the requested configuration and exercise the input fault',
+  );
 const failed =
   baselineFailed ||
   startLostFailed ||

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withoutLinkStarved } from './frozen-recovery.mjs';
 import { createLinkSchedule, createSeededRandom, frameAtTime, spansInFrames } from './link-schedule.mjs';
+import { createInputFault } from './rb-page-network.mjs';
 
 // Delivered messages, as [time, label, data], by stepping the clock through every wake.
 const run = (net, l, until) => {
@@ -25,6 +26,23 @@ test('a seed repeats the jitter stream for the same direction', () => {
   };
   assert.deepEqual(deliveries(0), deliveries(0));
   assert.notDeepEqual(deliveries(0), deliveries(1));
+});
+
+test('fast input burst loss and ordered input holds use independent counters', () => {
+  const rolls = [0.2, 0.9, 0.1];
+  const fault = createInputFault(
+    { seed: 0, fastLossRate: 0.3, fastBurstLength: 3, orderedHoldEvery: 2, orderedHoldMs: 100 },
+    () => () => rolls.shift(),
+  );
+  assert.deepEqual(
+    Array.from({ length: 6 }, () => fault.dropFast()),
+    [true, true, true, false, true, true],
+  );
+  assert.deepEqual(
+    Array.from({ length: 5 }, () => fault.holdOrdered()),
+    [0, 100, 0, 100, 0],
+  );
+  assert.deepEqual(fault.stats, { fastSent: 6, fastDropped: 5, maxFastRun: 3, orderedSent: 5, orderedHeld: 2 });
 });
 
 test('without a rate, a message arrives after the latency, and jitter never reorders a channel', () => {

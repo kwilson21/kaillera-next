@@ -9,11 +9,48 @@
 import { createLinkSchedule, createSeededRandom } from './link-schedule.mjs';
 import { createDirectionalInputGate } from './directional-input-gate.mjs';
 
+/**
+ * Impair application messages during the battle. A dropped unordered input
+ * never reaches SCTP. A held ordered input blocks later messages on its
+ * channel through the existing link scheduler.
+ */
+export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedHoldEvery, orderedHoldMs }, randomOf) {
+  const random = randomOf(seed);
+  let remaining = 0;
+  let consecutiveDrops = 0;
+  const stats = { fastSent: 0, fastDropped: 0, maxFastRun: 0, orderedSent: 0, orderedHeld: 0 };
+  return {
+    stats,
+    dropFast() {
+      stats.fastSent++;
+      if (remaining === 0 && fastLossRate > 0 && random() < fastLossRate) remaining = fastBurstLength;
+      if (remaining > 0) {
+        remaining--;
+        stats.fastDropped++;
+        consecutiveDrops++;
+        stats.maxFastRun = Math.max(stats.maxFastRun, consecutiveDrops);
+        return true;
+      }
+      consecutiveDrops = 0;
+      return false;
+    },
+    holdOrdered() {
+      stats.orderedSent++;
+      if (orderedHoldEvery > 0 && stats.orderedSent % orderedHoldEvery === 0) {
+        stats.orderedHeld++;
+        return orderedHoldMs;
+      }
+      return 0;
+    },
+  };
+}
+
 export const networkInitScript = (
-  { lat, jitter, kbps, seed },
+  { lat, jitter, kbps, seed, inputFault },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
+  createInputFault,
 ) => {
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
@@ -28,6 +65,12 @@ export const networkInitScript = (
     random: seed === null ? Math.random : createSeededRandom(seed),
   });
   window.__knLink = { stats: net.stats, unmappedChannels: 0 };
+  const fault = inputFault ? createInputFault(inputFault, createSeededRandom) : null;
+  if (fault) {
+    window.__knLink.armInputFault = () => {
+      window.__knLink.inputFault = fault.stats;
+    };
+  }
   // Which connection a channel belongs to: the ones this page creates, and
   // the ones the other page creates (the `datachannel` event). The listener
   // is added as the connection is made, so it runs before the page's own
@@ -529,13 +572,17 @@ export const networkInitScript = (
       });
       return;
     }
+    if (window.__knLink.inputFault && data instanceof ArrayBuffer) {
+      if (this.label === 'rollback-input' && fault.dropFast()) return;
+      if (this.label === 'lockstep') hold = Math.max(hold, fault.holdOrdered());
+    }
     net.send(ch, data, bytesOf(data), hold, performance.now());
     arm(ch.pumped);
   };
 };
 
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
-export const addNetworkInitScript = (ctx, { lat, jitter, kbps = 0, seed = null }) =>
+export const addNetworkInitScript = (ctx, { lat, jitter, kbps = 0, seed = null, inputFault = null }) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault});`,
   });
