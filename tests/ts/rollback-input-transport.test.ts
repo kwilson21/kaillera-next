@@ -84,6 +84,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     _rbTransport: mode,
     _frameNum: frame,
     _syncQueueEpoch: 0,
+    _trainingCapture: null,
     KNState: { matchId: 'match' },
     socket: { id: 'guest' },
     menuStartBarrier: { suppressInput: false },
@@ -126,7 +127,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     const _isPeerPendingLateJoin = () => false, _settleInputsBefore = () => {}, _feedCInput = () => {};
     ${engineFunction('_settleInputsAtResync')}
     () => {
-      ${between('    const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);\n    const madeInput', '    // ── DC health monitor')}
+      ${between('    const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);\n    const inputSuppressed', '    // ── DC health monitor')}
     }
   `,
     context,

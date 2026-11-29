@@ -52,7 +52,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import ColumnElement, Select, or_, select
 from starlette.middleware.gzip import GZipMiddleware
 
-from src import db, landing_build, retention, state, state_cache, stats
+from src import db, known_roms, landing_build, retention, state, state_cache, stats, training_consent
 from src.api import og_card, turn
 from src.api.og import (
     _ROM_SHARING_RAW,
@@ -84,6 +84,7 @@ from src.log_archive import ArchiveUnreadable
 from src.ratelimit import check_ip, extract_ip, ip_hash
 from src.schema import ClientEvent, DesyncEvent, Feedback, MatchMetrics, SessionLog
 from src.session_modes import reported_session_mode
+from src.training_store import TrainingStore
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +96,22 @@ _PUBLIC_GAME_ID_RE = re.compile(r"^[A-Za-z0-9\-]{1,32}$")
 _CLIENT_EVENT_MAX_SIZE = 4 * 1024  # 4KB max per event
 _FEEDBACK_MAX_SIZE = 64 * 1024  # 64KB max for feedback submissions
 _WAKE_EVENT_MAX_ELAPSED_MS = 60 * 60 * 1000  # one hour
+
+
+class TrainingConsentChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    noticeVersion: int = Field(ge=1)
+    expectedRevision: int = Field(ge=0, lt=2**53 - 1)
+
+
+def _training_receipt(request: Request) -> str:
+    if not check_ip(_client_ip(request), "input-training-consent"):
+        raise HTTPException(429, "Rate limited")
+    scheme, _sep, receipt = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not receipt:
+        raise HTTPException(401, "Training consent receipt required")
+    return receipt
 
 
 async def _read_limited_body(request: Request, max_size: int, too_large_detail: str = "Event too large") -> bytes:
@@ -199,7 +216,7 @@ _FEEDBACK_CONTEXT_MAX = 4096  # 4KB max for context JSON
 _CRASH_EVENT_TYPES = frozenset({"wasm-fail"})
 
 
-async def cleanup_old_data() -> None:
+async def cleanup_old_data(training: TrainingStore | None = None) -> None:
     """Background task: the tiered retention sweep (src/retention.py).
 
     Normal matches go LOG_RETENTION_DAYS after they end; flagged matches are
@@ -215,6 +232,11 @@ async def cleanup_old_data() -> None:
             await retention.sweep(include_unregistered=passes % 4 == 0)
         except Exception as e:
             log.warning("Retention sweep error: %s", e)
+        if training is not None:
+            try:
+                await training.sweep()
+            except Exception as e:
+                log.warning("Input training retention sweep failed: %s", e)
         passes += 1
         await asyncio.sleep(6 * 3600)
 
@@ -908,6 +930,45 @@ def create_app(lifespan=None) -> FastAPI:
         except (OSError, ValueError):
             raise HTTPException(status_code=503, detail="landing build id unavailable") from None
 
+    @app.get("/api/input-training/consent")
+    async def read_training_consent(receipt: str = Depends(_training_receipt)) -> dict:
+        try:
+            consent = await training_consent.get_consent(receipt)
+        except ValueError:
+            raise HTTPException(401, "Invalid training consent receipt") from None
+        return {
+            "enabled": training_consent.enabled(),
+            "noticeVersion": training_consent.NOTICE_VERSION,
+            "acceptedNoticeVersion": consent.notice_version if consent else None,
+            "revision": consent.revision if consent else 0,
+        }
+
+    @app.post("/api/input-training/consent")
+    async def grant_training_consent(request: Request, receipt: str = Depends(_training_receipt)) -> Response:
+        if not training_consent.enabled():
+            raise HTTPException(404, "Input training is unavailable")
+        try:
+            choice = TrainingConsentChoice.model_validate_json(await _read_limited_body(request, 512))
+        except ValidationError:
+            raise HTTPException(400, "Invalid training consent choice") from None
+        if choice.noticeVersion != training_consent.NOTICE_VERSION:
+            raise HTTPException(409, "Training consent notice has changed")
+        try:
+            granted = await training_consent.grant_consent(receipt, choice.expectedRevision, choice.noticeVersion)
+        except ValueError:
+            raise HTTPException(401, "Invalid training consent receipt") from None
+        if not granted:
+            raise HTTPException(409, "Training consent has changed")
+        return Response(status_code=204)
+
+    @app.post("/api/input-training/withdraw")
+    async def withdraw_training_consent(receipt: str = Depends(_training_receipt)) -> Response:
+        try:
+            await training_consent.withdraw_consent(receipt)
+        except ValueError:
+            raise HTTPException(401, "Invalid training consent receipt") from None
+        return Response(status_code=204)
+
     @app.get("/ice-servers")
     async def ice_servers(request: Request, response: Response) -> list:
         if not check_ip(_client_ip(request), "ice-servers"):
@@ -1295,25 +1356,7 @@ def create_app(lifespan=None) -> FastAPI:
 
     # ── ROM hash table ──────────────────────────────────────────────────
 
-    # Load known ROM hashes from config file into memory once at import time.
-    _known_roms_path = os.path.join(os.path.dirname(__file__), "..", "..", "config", "known_roms.json")
-    _known_roms: dict = {}
-    try:
-        with open(_known_roms_path) as _f:
-            _known_roms = {
-                entry["sha256"]: {
-                    "game": entry["game"],
-                    "game_id": entry.get("game_id"),
-                    "region": entry.get("region"),
-                    "format": entry.get("format"),
-                }
-                for entry in json.load(_f)
-            }
-        log.info("Loaded %d known ROM(s) from %s", len(_known_roms), _known_roms_path)
-    except (FileNotFoundError, json.JSONDecodeError, KeyError) as _e:
-        log.warning("Failed to load known_roms config: %s", _e)
-
-    _known_roms_json = json.dumps(_known_roms)
+    _known_roms_json = json.dumps(known_roms.catalog())
 
     @app.get("/api/rom-hashes")
     async def get_rom_hashes() -> Response:
@@ -2226,7 +2269,11 @@ def create_app(lifespan=None) -> FastAPI:
         else:
             tags = build_og_tags(host)
         html = inject_og_tags(_get_play_html(), tags)
-        html = _inject_kn_config(html, rom_sharing_enabled=feature_enabled_for_host(_ROM_SHARING_RAW, host))
+        html = _inject_kn_config(
+            html,
+            rom_sharing_enabled=feature_enabled_for_host(_ROM_SHARING_RAW, host),
+            training_notice_version=training_consent.NOTICE_VERSION if training_consent.enabled() else 0,
+        )
         return Response(content=html, media_type="text/html")
 
     @app.get("/join")

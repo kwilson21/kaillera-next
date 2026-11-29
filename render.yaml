@@ -51,6 +51,17 @@ services:
         sync: false
       - key: R2_SECRET_ACCESS_KEY
         sync: false
+      # Private input training storage uses separate bucket-scoped credentials.
+      - key: KN_INPUT_TRAINING_R2_BUCKET
+        sync: false
+      - key: KN_INPUT_TRAINING_R2_ACCESS_KEY_ID
+        sync: false
+      - key: KN_INPUT_TRAINING_R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: KN_INPUT_TRAINING_CAP_BYTES
+        sync: false
+      - key: KN_INPUT_TRAINING_ENABLED
+        sync: false
       # Set by hand in the Render dashboard (2026-09-26); listed here so a
       # Blueprint sync never overwrites them. See docs/landing-design.md §7.12.
       # REDIS_URL: internal URL of the kaillera-next-kv Key Value instance
@@ -71,3 +82,25 @@ services:
       # deploy/static/README.md; option A, the one chosen, doesn't need it).
       # - key: PUBLIC_ORIGINS
       #   value: https://<static-origin>
+
+  - type: cron
+    name: kaillera-next-input-training
+    runtime: docker
+    plan: 1c-2g
+    branch: main
+    autoDeployTrigger: checksPass
+    dockerfilePath: ./Dockerfile.training
+    schedule: '14 8 * * *'
+    envVars:
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: D1_DATABASE_ID
+        sync: false
+      - key: D1_API_TOKEN
+        sync: false
+      - key: KN_INPUT_TRAINING_R2_BUCKET
+        sync: false
+      - key: KN_INPUT_TRAINING_R2_ACCESS_KEY_ID
+        sync: false
+      - key: KN_INPUT_TRAINING_R2_SECRET_ACCESS_KEY
+        sync: false

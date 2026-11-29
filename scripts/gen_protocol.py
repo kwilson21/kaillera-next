@@ -104,6 +104,13 @@ def _checks(base: type, metadata: list[Any], where: str) -> str:
             checks.append(f"Schema.isLessThanOrEqualTo({high})")
         if min_len is not None or max_len is not None:
             raise Unsupported(f"{where}: length bound on a number")
+    elif base is list:
+        if min_len is not None:
+            checks.append(f"Schema.isMinLength({min_len})")
+        if max_len is not None:
+            checks.append(f"Schema.isMaxLength({max_len})")
+        if low is not None or high is not None:
+            raise Unsupported(f"{where}: numeric bound on a list")
     elif metadata:
         raise Unsupported(f"{where}: constraints on {base!r}")
     return f".check({', '.join(checks)})" if checks else ""
@@ -151,13 +158,13 @@ class Generator:
             return "Schema.Int" + _checks(int, metadata, where)
         if tp is float:
             return "Schema.Number" + _checks(float, metadata, where)
+        if tp is list or origin is list:
+            (item,) = get_args(tp) or (Any,)
+            return f"Schema.Array({self._type(item, [], where)})" + _checks(list, metadata, where)
         if metadata:
             raise Unsupported(f"{where}: constraints on {tp!r}")
         if tp is Any:
             return "Schema.Unknown"
-        if tp is list or origin is list:
-            (item,) = get_args(tp) or (Any,)
-            return f"Schema.Array({self._type(item, [], where)})"
         if tp is dict or origin is dict:
             key, value = get_args(tp) or (str, Any)
             if key is not str:

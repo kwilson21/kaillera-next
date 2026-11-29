@@ -738,6 +738,24 @@ engine_start() {
   expect_violation "$START" engine_start_no_rearm aJoinedMatchRunsAboveZero
 }
 
+training_pipeline() {
+  local TRAINING_CAPTURE=specs/training_capture_consent.qnt
+  verify "$TRAINING_CAPTURE" training_capture_consent_fixed everyPublicationIsAuthorized init 6
+  expect_violation "$TRAINING_CAPTURE" training_capture_consent_check_at_begin everyPublicationIsAuthorized 4
+  verify "$TRAINING_CAPTURE" training_receipt_owner_fixed oneOwnerPerReceipt init 5
+  expect_violation "$TRAINING_CAPTURE" training_receipt_owner_live_sockets oneOwnerPerReceipt 3
+  verify specs/training_consent_prompt.qnt training_consent_prompt allHold init 6
+  verify specs/training_capture_quality.qnt training_capture_quality allHold init 6
+  verify specs/training_capture_quality.qnt training_capture_checkpoint verifiedPrefix init 7
+  verify specs/training_storage.qnt training_storage_fixed allHold init 8
+  expect_violation specs/training_storage.qnt training_storage_without_fence allHold 7
+  verify specs/training_schedule.qnt training_schedule allHold init 6
+  verify specs/training_schedule.qnt training_dataset_join everyLabelHasTheRightOwner init 6
+  verify specs/training_schedule.qnt training_schedule_lease safePublication init 8
+  verify specs/training_replay.qnt training_replay accountsForEveryCorrection init 6
+  verify specs/training_replay.qnt training_policy testDoesNotTrain init 6
+}
+
 session_log_store() {
   local STORE=specs/session_log_store.qnt
   # The counterexamples below are 5 steps or fewer; the change is checked
@@ -810,7 +828,7 @@ SPEC_GROUPS=(
   peer_connection streaming_connection late_join_pause resync_flow
   tick_deadlines resync_inputs resync_mesh input_transport resync_reask sync_follow_up
   rom_at_start rom_identity ring_after_resync start_group mesh_heal catch_up_wait ask_escalation escalation_push reconnect_inputs drop_is_final
-  engine_start solo_save replay_preemption session_log_store log_archive
+  engine_start solo_save replay_preemption session_log_store log_archive training_pipeline
 )
 
 # CI runs one job per shard, in parallel (lint.yml, spec-verify). Shards are
@@ -819,7 +837,7 @@ SPEC_GROUPS=(
 # here; the check below fails until it does.
 SHARDS=(
   "room_lifecycle_start engine_start solo_save replay_preemption checkpoint_recovery"                   # ~7 min + engine_start (~30 s) + solo_save (~40 s)
-  "room_lifecycle_drops room_disconnect_cleanup"                                          # ~8 min
+  "room_lifecycle_drops room_disconnect_cleanup training_pipeline"                        # ~8 min
   "streaming_connection resync_flow tick_deadlines resync_mesh mesh_heal drop_is_final log_archive" # ~7.5 min + log_archive (~1 min)
   "peer_identity rom_transfer peer_connection rom_at_start rom_identity catch_up_wait ask_escalation escalation_push" # ~8 min
   "late_join_pause resync_inputs input_transport resync_reask ring_after_resync sync_follow_up start_group reconnect_inputs session_log_store" # ~8.5 min (reconnect_history ~1 min) + session_log_store (~3.5 min)

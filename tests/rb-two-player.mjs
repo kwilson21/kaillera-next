@@ -717,6 +717,8 @@ const ROM = process.env.KN_ROM;
 const LAT = Number(process.env.LAT || 50); // one-way ms
 // Accept the old harness option as well as the lobby mode.
 const MODE = process.env.MODE === 'lockstep' ? 'classic' : process.env.MODE || 'rollback';
+// Run against a server with the input training consent and test storage enabled.
+const CAPTURE_TRAINING = process.env.CAPTURE_TRAINING;
 if (!['rollback', 'classic'].includes(MODE)) {
   console.log(`MODE=${MODE} invalid: "rollback" or "classic"`);
   process.exit(1);
@@ -1885,7 +1887,16 @@ await host.goto(`${URL}/play.html?room=${room}&host=1&name=Host&mode=rollback${H
 await host.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
 await guest.goto(`${URL}/play.html?room=${room}&name=Guest${QUERY}`);
 await guest.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
-for (const p of [host, guest]) await p.locator("#rom-drop input[type='file']").setInputFiles(ROM);
+for (const [index, p] of [host, guest].entries()) {
+  await p.locator("#rom-drop input[type='file']").setInputFiles(ROM);
+  if (!CAPTURE_TRAINING) continue;
+  const share = CAPTURE_TRAINING === 'both' || (CAPTURE_TRAINING === 'host' && index === 0);
+  await p.locator(`#training-consent-dialog button[value="${share ? 'share' : 'decline'}"]`).click();
+  await p.waitForFunction(
+    (expected) => JSON.parse(localStorage.getItem('kn-training-consent') || '{}').state === expected,
+    share ? 'sharing' : 'off',
+  );
+}
 await host.waitForSelector('#start-btn:not([disabled])', { timeout: 60000 });
 // The host picks the mode in the lobby, as a player would. The URL's `mode`
 // only fills the picker until the room's first update, which carries the

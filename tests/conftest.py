@@ -145,6 +145,22 @@ def short_host_return_url(tmp_path_factory):
     )
 
 
+@pytest.fixture(scope="module")
+def input_training_url(tmp_path_factory):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    yield from _start_test_server(
+        port,
+        KN_INPUT_TRAINING_ENABLED="1",
+        DB_PATH=str(tmp_path_factory.mktemp("training-consent") / "rooms.db"),
+        D1_DATABASE_ID="",
+        D1_API_TOKEN="",
+        REDIS_URL="",
+        REDIS_PASSWORD="",
+    )
+
+
 def _start_test_server(port, **settings):
     env = {**os.environ, "DISABLE_RATE_LIMIT": "1", "DISABLE_HTTPS": "1", "PORT": str(port), **settings}
     url = f"http://localhost:{port}"

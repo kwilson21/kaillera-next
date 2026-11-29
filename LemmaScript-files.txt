@@ -40,3 +40,4 @@ web/src/removed-input.ts
 web/src/late-join-input-rule.ts
 web/src/peer-reset.ts
 web/src/checkpoint-commit.ts
+web/src/training-capture-rule.ts

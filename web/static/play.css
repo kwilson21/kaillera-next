@@ -1655,6 +1655,7 @@ a.more-option {
 /* Reset shortcut is in More: existing touch controls keep their exact layout. */
 #host-return-dialog,
 #host-leave-dialog,
+#training-consent-dialog,
 #reset-combo-dialog {
   max-width: min(28rem, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
@@ -1667,14 +1668,24 @@ a.more-option {
 }
 #host-return-dialog::backdrop,
 #host-leave-dialog::backdrop,
+#training-consent-dialog::backdrop,
 #reset-combo-dialog::backdrop {
   background: rgb(0 0 0 / 55%);
 }
 #host-return-dialog button,
 #host-leave-dialog button,
+#training-consent-dialog button,
 #reset-combo-dialog button {
   min-height: 48px;
   padding: 10px 16px;
+}
+#training-consent-dialog form {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#training-consent-dialog a {
+  color: inherit;
 }
 #reset-combo-hold {
   width: 100%;

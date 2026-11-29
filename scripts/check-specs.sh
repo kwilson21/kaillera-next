@@ -1184,6 +1184,63 @@ $QUINT run "$REMOVED" --main=removed_input_mid_replay --invariant=allHold \
 $QUINT run "$REMOVED" --main=removed_input_delay_one_fixed --invariant=allHold \
   --max-samples=20000 --max-steps=25 --backend="$BACKEND"
 
+# ── Opt-in rollback training capture and scheduling ────────────────────────
+TRAINING_CAPTURE=specs/training_capture_consent.qnt
+$QUINT typecheck "$TRAINING_CAPTURE"
+for variant in training_capture_consent_check_at_begin training_capture_consent_fixed; do
+  $QUINT test "$TRAINING_CAPTURE" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$TRAINING_CAPTURE" --main=training_capture_consent_fixed --invariant=everyPublicationIsAuthorized \
+  --max-samples=5000 --max-steps=15 --backend="$BACKEND"
+for variant in training_receipt_owner_live_sockets training_receipt_owner_fixed; do
+  $QUINT test "$TRAINING_CAPTURE" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$TRAINING_CAPTURE" --main=training_receipt_owner_fixed --invariant=oneOwnerPerReceipt \
+  --max-samples=5000 --max-steps=15 --backend="$BACKEND"
+
+TRAINING_PROMPT=specs/training_consent_prompt.qnt
+$QUINT typecheck "$TRAINING_PROMPT"
+$QUINT test "$TRAINING_PROMPT" --backend="$BACKEND"
+$QUINT run "$TRAINING_PROMPT" --invariant=allHold --max-samples=5000 --max-steps=15 --backend="$BACKEND"
+
+TRAINING_QUALITY=specs/training_capture_quality.qnt
+$QUINT typecheck "$TRAINING_QUALITY"
+$QUINT test "$TRAINING_QUALITY" --main=training_capture_quality --backend="$BACKEND"
+$QUINT run "$TRAINING_QUALITY" --main=training_capture_quality --invariant=allHold \
+  --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+$QUINT test "$TRAINING_QUALITY" --main=training_capture_checkpoint --backend="$BACKEND"
+$QUINT run "$TRAINING_QUALITY" --main=training_capture_checkpoint --invariant=verifiedPrefix \
+  --max-samples=10000 --max-steps=12 --backend="$BACKEND"
+
+TRAINING_STORAGE=specs/training_storage.qnt
+$QUINT typecheck "$TRAINING_STORAGE"
+for variant in training_storage_fixed training_storage_without_fence; do
+  $QUINT test "$TRAINING_STORAGE" --main="$variant" --backend="$BACKEND"
+done
+$QUINT run "$TRAINING_STORAGE" --main=training_storage_fixed --invariant=allHold \
+  --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+
+TRAINING_SCHEDULE=specs/training_schedule.qnt
+$QUINT typecheck "$TRAINING_SCHEDULE"
+$QUINT test "$TRAINING_SCHEDULE" --main=training_schedule --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --main=training_schedule --invariant=allHold \
+  --max-samples=10000 --max-steps=20 --backend="$BACKEND"
+$QUINT test "$TRAINING_SCHEDULE" --main=training_dataset_join --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --main=training_dataset_join --invariant=everyLabelHasTheRightOwner \
+  --max-samples=10000 --max-steps=8 --backend="$BACKEND"
+$QUINT test "$TRAINING_SCHEDULE" --main=training_schedule_lease --backend="$BACKEND"
+$QUINT run "$TRAINING_SCHEDULE" --main=training_schedule_lease --invariant=safePublication \
+  --max-samples=10000 --max-steps=14 --backend="$BACKEND"
+
+TRAINING_REPLAY=specs/training_replay.qnt
+$QUINT typecheck "$TRAINING_REPLAY"
+$QUINT test "$TRAINING_REPLAY" --main=training_replay --backend="$BACKEND"
+$QUINT run "$TRAINING_REPLAY" --main=training_replay --invariant=accountsForEveryCorrection \
+  --max-samples=10000 --max-steps=12 --backend="$BACKEND"
+$QUINT test "$TRAINING_REPLAY" --main=training_policy --backend="$BACKEND"
+$QUINT run "$TRAINING_REPLAY" --main=training_policy --invariant=testDoesNotTrain \
+  --max-samples=10000 --max-steps=12 --backend="$BACKEND"
+
 # ── The server's store for a player's session log ──────────────────────────
 STORE=specs/session_log_store.qnt
 $QUINT typecheck "$STORE"

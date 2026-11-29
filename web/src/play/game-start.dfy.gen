@@ -66,6 +66,16 @@ lemma endMatchesCurrent_ensures(ended: string, current: string)
 {
 }
 
+function eligibleForInputTraining(player: bool, mode: string, gameId: string): bool
+{
+  ((player && (mode == "rollback")) && ((gameId == "ssb64") || (gameId == "smash-remix")))
+}
+
+lemma eligibleForInputTraining_ensures(player: bool, mode: string, gameId: string)
+  ensures (eligibleForInputTraining(player, mode, gameId) == ((player && (mode == "rollback")) && ((gameId == "ssb64") || (gameId == "smash-remix"))))
+{
+}
+
 function gameEndedMessage(reason: Option<string>): string
 {
   if (match reason { case Some(i_value) => (i_value == "dropped") case None => false }) then

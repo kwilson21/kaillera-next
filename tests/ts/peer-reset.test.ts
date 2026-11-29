@@ -96,7 +96,7 @@ interface Slot {
 }
 
 const slotWith = (which: 'old' | 'new', scheduled: boolean, listed: boolean, phantom = false): Slot => {
-  const c = vm.createContext({ KNCore, SLOT, DELAY, scheduled, listed, phantom });
+  const c = vm.createContext({ KNCore, SLOT, DELAY, scheduled, listed, phantom, _trainingCapture: null });
   vm.runInContext(
     `
     const ZERO={buttons:0,lx:0,ly:0,cx:0,cy:0};
@@ -211,7 +211,7 @@ test('every other reset, a reconnect into a slot the roster no longer lists, and
 });
 
 const keptRuntime = () => {
-  const context = vm.createContext({ KNCore, SLOT });
+  const context = vm.createContext({ KNCore, SLOT, _trainingCapture: null });
   vm.runInContext(
     `
     let now=100;

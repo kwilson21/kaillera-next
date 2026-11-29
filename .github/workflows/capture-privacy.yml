@@ -23,6 +23,7 @@ on:
       - 'web/demo.html'
       - 'tests/capture-privacy.test.mjs'
       - 'tests/test_capture_privacy_ui.py'
+      - 'tests/test_training_consent_ui.py'
       - 'tests/test_privacy_page.py'
       - 'tests/test_landing_build.py'
       - 'tests/test_landing_worker.py'
@@ -76,6 +77,7 @@ jobs:
         run: |
           uv run --directory server --frozen --extra dev pytest \
             ../tests/test_capture_privacy_ui.py \
+            ../tests/test_training_consent_ui.py \
             ../tests/test_privacy_page.py \
             ../tests/test_landing_build.py \
             ../tests/test_landing_worker.py \

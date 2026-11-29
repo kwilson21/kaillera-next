@@ -12,7 +12,6 @@ import pytest
 from botocore.exceptions import ClientError
 from db_test_support import run_async
 
-
 # ── LocalBlobStore ───────────────────────────────────────────────────────────
 
 
@@ -86,6 +85,10 @@ class FakeS3:
     def put_object(self, **kw):
         self.calls.append(("put_object", kw))
         self._maybe_fail("PutObject")
+        if kw.get("IfNoneMatch") == "*" and kw["Key"] in self.objects:
+            raise ClientError(
+                {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}}, "PutObject"
+            )
         self.objects[kw["Key"]] = kw["Body"]
 
     def get_object(self, **kw):
@@ -159,6 +162,22 @@ def test_r2_put_and_get_use_the_bucket():
 
 def test_r2_get_missing_returns_none():
     assert run_async(_r2(FakeS3()).get("matches/none.jpg")) is None
+
+
+def test_r2_conditional_put_cannot_overwrite_a_removal_fence():
+    client = FakeS3()
+    store = _r2(client)
+    key = "traces/opaque.json.gz"
+
+    async def scenario():
+        assert await store.put_once(key, b"trace", "application/gzip")
+        await store.put(key, b"")
+        assert not await store.put_once(key, b"late retry", "application/gzip")
+        assert await store.get(key) == b""
+
+    run_async(scenario())
+    assert client.calls[0][1]["IfNoneMatch"] == "*"
+    assert "IfNoneMatch" not in client.calls[1][1]
 
 
 def test_r2_errors_become_blobstore_error():

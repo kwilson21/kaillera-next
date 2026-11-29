@@ -1992,7 +1992,7 @@
   // logic inside kn_pre_tick). Sorted in place by (frame, slot) so frames feed
   // monotonically and duplicates land adjacent (last write wins in C's
   // slot:frame store), without allocating per tick at 60 Hz.
-  const _drainPendingCInputs = (tickMod) => {
+  const _drainPendingCInputs = (tickMod, training = null) => {
     if (_pendingCInputs.length === 0 || !tickMod._kn_feed_input) return;
     if (_pendingCInputs.length > 1) _pendingCInputs.sort(_pendingCInputsSortFn);
     let settledSkipped = 0;
@@ -2013,6 +2013,7 @@
       );
       _recordHostReconnectReceipt(qi);
       if (!qi.seeded) {
+        training?.feed(qi.slot, qi.frame);
         if (_keptSlotFirstInputAt.has(qi.slot) && qi.frame >= _inputFloor(qi.slot))
           _keptSlotFirstInputAt.delete(qi.slot);
       }
@@ -6469,6 +6470,7 @@
       // state they replace.
       window.KNDesync?.forgetFrom(lateFrame);
       _rbCheckBook?.forgetFrom(lateFrame);
+      _trainingCapture?.rewind(lateFrame);
       if (!_cutRerun || lateFrame < _cutRerun.from) _cutRerun = { from: lateFrame, at: performance.now() };
     }
     return lateFrame;
@@ -6741,6 +6743,32 @@
     const mod = window.EJS_emulator?.gameManager?.Module;
     if (!_rdramBase || !mod?.HEAPU8) return 0;
     return mod.HEAPU8[_rdramBase + (KN_SCENE_CURR_RDRAM ^ 3)] & 0xff;
+  };
+
+  // Raw scene and status for both supported Smash ROM families.
+  const _readSmashSceneStatus = () => {
+    const out = { scene: -1, status: -1, ready: false, remix: false };
+    try {
+      out.remix = !!_isSmashRemix?.();
+      if (!_rdramBase) return out;
+      const mod = window.EJS_emulator?.gameManager?.Module;
+      if (!mod?.HEAPU8 || !mod?.HEAPU32) return out;
+      out.ready = true;
+      out.scene = mod.HEAPU8[_rdramBase + (KN_SCENE_CURR_RDRAM ^ 3)] & 0xff;
+      let statusAddr = KN_REMIX_GAME_STATUS_WORD_RDRAM;
+      if (!out.remix) {
+        const ptr = mod.HEAPU32[(_rdramBase + KN_SSB64_BATTLE_STATE_PTR_RDRAM) >> 2] >>> 0;
+        const phys = ptr & 0x1fffffff;
+        // Before the first battle the pointer can be unset; the transfer
+        // struct is where a normal match's status lives anyway.
+        if (ptr >= 0x80000000 && phys < 0x800000 && (phys & 3) === 0) {
+          statusAddr = phys + KN_BATTLE_STATE_STATUS_WORD_OFFSET;
+        }
+      }
+      const word = mod.HEAPU32[(_rdramBase + statusAddr) >> 2];
+      out.status = (word >> 16) & 0xff;
+    } catch (_) {}
+    return out;
   };
 
   const _isControllableMenuScene = (scene) => {
@@ -8019,6 +8047,7 @@
     _clearPendingCInputs('checkpoint install');
     window.KNDesync?.forgetFrom(s.frame);
     _rbCheckBook?.forgetFrom(s.frame);
+    _trainingCapture?.rewind(s.frame);
     _setReplayFullHeadless(m, true, 'checkpoint');
     _setReplayAudioOutputSkip(m, true, 'checkpoint');
     return true;
@@ -12744,6 +12773,7 @@
     // RB-CHECK values it sent and not yet compared; whether it is an older page.
     _rbCheckBook?.forgetPeer(slot);
     _rbLegacyCheckSlots.delete(slot);
+    _trainingCapture?.pause();
 
     // Per-peer-object ack state
     if (opts.peer) {
@@ -17585,6 +17615,7 @@
       _recoveryVisibilityChangedAt = performance.now();
       if (_phase !== PHASE_RUNNING) return;
       if (document.hidden) {
+        _trainingCapture?.pause();
         _backgroundAt = Date.now();
         _releaseLocalFocusInput();
         _clearEjsPauseFlag('tab hidden');
@@ -18678,9 +18709,52 @@
     _syncLog(`LOCAL-FREEZE f=${_frameNum} gap=${Math.round(gap)}ms — peer staleness clocks credited`);
   };
 
+  const _trainingPeerMask = () => {
+    if (
+      !_config?.trainingAuthorization?.() ||
+      !socket?.connected ||
+      _phase !== PHASE_RUNNING ||
+      !_useCRollback ||
+      RB_WORKER_COPROC ||
+      _rbInitFrame < 0 ||
+      _frameNum <= _rbInitFrame + BOOT_GRACE_FRAMES ||
+      document.hidden ||
+      window.EJS_emulator?.paused ||
+      window._rbPendingInit ||
+      (_config.matchReturn && !_config.matchReturn.playing) ||
+      _lastUsersUpdated?.hostReturnDeadline ||
+      _lateJoinHoldsFrame() ||
+      _joinHold ||
+      _checkpoint?.holdsFrame ||
+      _cutRerun ||
+      _ownerRepair ||
+      _pendingResyncState ||
+      _resyncRequestInFlight ||
+      _owedResync ||
+      _lifecycleResyncPending ||
+      _syncTargetFrame >= 0 ||
+      _catchUpTo >= 0 ||
+      _coreFatalError ||
+      _hostMatchUnverified() ||
+      !_activeRoster?.has(_playerSlot)
+    )
+      return 0;
+    const { scene, status } = _readSmashSceneStatus();
+    if (scene !== 22 || status !== 1) return 0;
+    let mask = 0;
+    const peers = getInputPeers();
+    if (peers.length !== _activeRoster.size - 1) return 0;
+    for (const peer of peers) {
+      if (peer.synthetic || peer.reconnecting || _peerPhantom[peer.slot] || peer.dc?.readyState !== 'open') return 0;
+      mask |= 1 << peer.slot;
+    }
+    return mask;
+  };
+
   const tick = () => {
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
+    _trainingCapture?.observe(_syncQueueEpoch, _trainingPeerMask(), _frameNum, DELAY_FRAMES);
     _chk('enter');
     if (_phase !== PHASE_RUNNING) {
       _lastTickEnterAt = 0;
@@ -18699,6 +18773,7 @@
     }
     _checkpointStart();
     if (_checkpoint?.holdsFrame) {
+      _trainingCapture?.pause();
       _markTickReturn('checkpoint');
       return;
     }
@@ -19032,33 +19107,22 @@
     }
     const joinHoldsOwnInput = _joinHold !== null;
     const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);
-    const madeInput = hadLocalInputForFrame
-      ? _localInputs[_frameNum]
-      : _applyExtraInputDelay(
-          _cloneInput(
-            _deadbandStick(
-              menuStartBarrier.suppressInput ||
-                suppressLateJoinBootstrapInput ||
-                suppressEjsPausedInput ||
-                suppressResumeGuardInput
-                ? KNShared.ZERO_INPUT
-                : readLocalInput(),
-            ),
-          ),
-        );
-    const localInput = !hadLocalInputForFrame && joinHoldsOwnInput ? _cloneInput(KNShared.ZERO_INPUT) : madeInput;
+    const inputSuppressed =
+      menuStartBarrier.suppressInput ||
+      suppressLateJoinBootstrapInput ||
+      suppressEjsPausedInput ||
+      suppressResumeGuardInput;
+    if (inputSuppressed || joinHoldsOwnInput) _trainingCapture?.pause();
+    let localInput = _localInputs[_frameNum];
     if (!hadLocalInputForFrame) {
+      const input = _cloneInput(_deadbandStick(inputSuppressed ? KNShared.ZERO_INPUT : readLocalInput()));
+      if (!inputSuppressed && !joinHoldsOwnInput) _trainingCapture?.authored(input);
+      const delayedInput = _applyExtraInputDelay(input);
+      localInput = joinHoldsOwnInput ? _cloneInput(KNShared.ZERO_INPUT) : delayedInput;
       _localInputs[_frameNum] = localInput;
       _auditRecordLocal(_frameNum, localInput);
       _checkpoint?.journal.witness(_playerSlot, _frameNum, _ownerTuple(localInput));
-      if (
-        !joinHoldsOwnInput &&
-        !menuStartBarrier.suppressInput &&
-        !suppressLateJoinBootstrapInput &&
-        !suppressEjsPausedInput &&
-        !suppressResumeGuardInput &&
-        _extraInputDelay === 0
-      ) {
+      if (!joinHoldsOwnInput && !inputSuppressed && _extraInputDelay === 0) {
         _rememberAuthoredOwnerInput(_frameNum, localInput);
       }
     }
@@ -19426,7 +19490,7 @@
         if (ownerGate !== 'replay' && _delayRetunePending && !(tickMod._kn_get_replay_depth?.() > 0)) _recomputeDelay();
 
         // ── Drain queued remote inputs into C engine ──────────────────────
-        _drainPendingCInputs(tickMod);
+        _drainPendingCInputs(tickMod, _catchUpTo < 0 ? _trainingCapture : null);
 
         // A catch-up from a state behind this guest goes on: its next slice
         // is this tick's work (_startCatchUp).
@@ -19855,6 +19919,7 @@
         if (_rbReplayLogged && catchingUp !== 2) _finishCReplay(tickMod);
 
         if (catchingUp === 3) {
+          _trainingCapture?.hold(_frameAdvForC);
           // Check if all peers are phantom — if so, ignore C-level throttle
           // to prevent permanent freeze when the only peer has disconnected.
           const allPhantom = getInputPeers().every((p) => _peerPhantom[p.slot]);
@@ -20099,7 +20164,12 @@
               // double-tap (predicted N -> corrected N -> next N+1),
               // which the eye reads as motion rather than glitch.
             }
-            if (!_runCReplayFrame(tickMod)) break;
+            const trainingReplayFrame = _frameNum;
+            if (!_runCReplayFrame(tickMod)) {
+              _trainingCapture?.pause();
+              break;
+            }
+            _trainingCapture?.replay(trainingReplayFrame, _frameAdvForC);
             _replayStepsThisRollback++;
             burstSteps++;
             const replayRemaining = tickMod._kn_get_replay_depth?.() ?? 0;
@@ -20276,6 +20346,17 @@
         // ── Post-tick: advance C frame counter ──
         const newFrame = tickMod._kn_post_tick();
         _chk('cr:post-post-tick');
+        if (newFrame === cFrameBeforePreTick + 1) {
+          _trainingCapture?.advance(
+            cFrameBeforePreTick,
+            applyFrame,
+            cFrameLocalInput,
+            _frameAdvForC,
+            tickMod._kn_get_rollback_count,
+          );
+        } else {
+          _trainingCapture?.pause();
+        }
         _frameNum = newFrame;
         KNState.frameNum = _frameNum;
         if (window.KNDesync) KNDesync.tick(_frameNum);
@@ -20317,6 +20398,7 @@
         if (tickMod._kn_get_failed_rollbacks) {
           const nowFailed = tickMod._kn_get_failed_rollbacks();
           if (nowFailed > _rbLastFailedRollbacks) {
+            _trainingCapture?.pause();
             const delta = nowFailed - _rbLastFailedRollbacks;
             _rbLastFailedRollbacks = nowFailed;
             _syncLog(`FAILED-ROLLBACK detected: +${delta} total=${nowFailed} (log-only, no resync)`);
@@ -20476,6 +20558,7 @@
           const gp = (tickMod._kn_gameplay_hash?.(rbCheckFrame) ?? 0) >>> 0;
           if (gp !== 0) {
             const game = _knDeepDiagnostics ? (tickMod._kn_game_state_hash?.(rbCheckFrame) ?? 0) >>> 0 : 0;
+            _trainingCapture?.file(rbCheckFrame);
             _rbCheckOutcomes.push(..._rbChecks().fileLocal(rbCheckFrame, { gp, game }));
             for (const p of getActivePeers()) {
               if (p.dc?.readyState === 'open') {
@@ -20532,6 +20615,7 @@
           const rbCheckDecided = _rbCheckOutcomes;
           _rbCheckOutcomes = [];
           for (const outcome of rbCheckDecided) {
+            _trainingCapture?.compare(outcome, _frameNum);
             const f = outcome.frame;
             const fStr = String(f);
             if (outcome.kind === 'uncompared') {
@@ -22861,6 +22945,8 @@
       _syncLog(`loadState: ${Math.round(bytes.length / 1024)}KB, ${(lt1 - lt0).toFixed(1)}ms`);
     }
 
+    if (frame != null) _trainingCapture?.rewind(frame);
+    else _trainingCapture?.pause();
     const timelineAligned = frame != null && _frameNum === frame;
     if (!timelineAligned || !_hasKnSync || !gm.Module?._kn_set_frame) _lateJoinBootContinuation = null;
     if (timelineAligned) {
@@ -22952,6 +23038,8 @@
   // -- Init / Stop API -------------------------------------------------------
 
   let _config = null;
+  let _trainingCapture = null;
+  const _pauseTrainingCapture = () => _trainingCapture?.pause();
 
   const init = (config) => {
     _sessionId++; // invalidate stale timers from previous session
@@ -22970,6 +23058,19 @@
     _playerSlot = config.playerSlot;
     _ownPlayerId = typeof config.persistentId === 'string' ? config.persistentId : '';
     _isSpectator = config.isSpectator;
+    if (config.trainingAuthorization && config.matchId && !config.lockstep && !_demoMode) {
+      _trainingCapture = window.KNCore.play.createInputTrainingCapture({
+        socket,
+        matchId: config.matchId,
+        build: () => window._knCoreHash || '',
+        engine: () => ({ maxFrames: _rbRollbackMax, trueRollback: _localRollbackCaps().trueRollback }),
+        authorization: config.trainingAuthorization,
+        epoch: () => crypto.randomUUID().replaceAll('-', ''),
+        now: () => performance.now(),
+        checkHistory: RB_CHECK_HISTORY_FRAMES,
+      });
+      socket.on('disconnect', _pauseTrainingCapture);
+    }
 
     // Apply pre-game options
     _syncEnabled = config.resyncEnabled !== false; // default: true
@@ -23032,6 +23133,11 @@
   };
 
   const stop = () => {
+    if (_trainingCapture) {
+      socket?.off('disconnect', _pauseTrainingCapture);
+      _trainingCapture.stop();
+      _trainingCapture = null;
+    }
     _stopCanvasCadence();
     _savedGame = _pendingSave = null;
     _droppedThisMatch = new Set();
@@ -23714,34 +23820,7 @@
     getShadowStats: () => _shadowStatsSnapshot(),
     isCRollback: () => _useCRollback,
     isInGameplay: () => _inGameplay,
-    // Raw scene + game_status from RDRAM, for both SSB64 and Smash Remix.
-    // The existing _readSceneCurr / _readGameStatus helpers early-return for
-    // non-Remix; this bypasses those gates so the demo can show the true
-    // values for any game and we can verify SSB64's scene enum empirically.
-    getSceneStatus: () => {
-      const out = { scene: -1, status: -1, ready: false, remix: false };
-      try {
-        out.remix = !!_isSmashRemix?.();
-        if (!_rdramBase) return out;
-        const mod = window.EJS_emulator?.gameManager?.Module;
-        if (!mod?.HEAPU8 || !mod?.HEAPU32) return out;
-        out.ready = true;
-        out.scene = mod.HEAPU8[_rdramBase + (KN_SCENE_CURR_RDRAM ^ 3)] & 0xff;
-        let statusAddr = KN_REMIX_GAME_STATUS_WORD_RDRAM;
-        if (!out.remix) {
-          const ptr = mod.HEAPU32[(_rdramBase + KN_SSB64_BATTLE_STATE_PTR_RDRAM) >> 2] >>> 0;
-          const phys = ptr & 0x1fffffff;
-          // Before the first battle the pointer can be unset; the transfer
-          // struct is where a normal match's status lives anyway.
-          if (ptr >= 0x80000000 && phys < 0x800000 && (phys & 3) === 0) {
-            statusAddr = phys + KN_BATTLE_STATE_STATUS_WORD_OFFSET;
-          }
-        }
-        const word = mod.HEAPU32[(_rdramBase + statusAddr) >> 2];
-        out.status = (word >> 16) & 0xff;
-      } catch (_) {}
-      return out;
-    },
+    getSceneStatus: _readSmashSceneStatus,
     // Read-only view of one aligned RDRAM word, for game-aware tooling (the
     // demo's menu autopilot). `addr` is an N64 virtual (0x80xxxxxx) or
     // physical address. Returns the big-endian word as the game sees it, or

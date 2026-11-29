@@ -16,6 +16,7 @@ import asyncio
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -67,6 +68,8 @@ class BlobStore(Protocol):
 
     async def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None: ...
 
+    async def put_once(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> bool: ...
+
     async def get(self, key: str) -> bytes | None: ...
 
     async def delete(self, keys: Sequence[str]) -> None: ...
@@ -94,15 +97,29 @@ class LocalBlobStore:
         return self.root / _check_key(key)
 
     async def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+        await self._write(key, data, create_only=False)
+
+    async def put_once(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> bool:
+        return await self._write(key, data, create_only=True)
+
+    async def _write(self, key: str, data: bytes, *, create_only: bool) -> bool:
         path = self._path(key)
 
-        def write() -> None:
+        def write() -> bool:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp_dir:
+                tmp = Path(tmp_dir) / "data"
+                tmp.write_bytes(data)
+                if create_only:
+                    try:
+                        os.link(tmp, path)
+                    except FileExistsError:
+                        return False
+                else:
+                    os.replace(tmp, path)
+            return True
 
-        await asyncio.to_thread(write)
+        return await asyncio.to_thread(write)
 
     async def get(self, key: str) -> bytes | None:
         path = self._path(key)
@@ -198,6 +215,19 @@ class R2BlobStore:
 
     async def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
         await self._call("put_object", Key=_check_key(key), Body=data, ContentType=content_type)
+
+    async def put_once(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> bool:
+        try:
+            await self._call("put_object", Key=_check_key(key), Body=data, ContentType=content_type, IfNoneMatch="*")
+        except BlobStoreError as exc:
+            cause = exc.__cause__
+            if (
+                isinstance(cause, ClientError)
+                and cause.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 412
+            ):
+                return False
+            raise
+        return True
 
     async def get(self, key: str) -> bytes | None:
         try:

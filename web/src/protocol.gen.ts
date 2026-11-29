@@ -158,6 +158,76 @@ export const SessionLogPayload = Schema.Struct({
 });
 export type SessionLogPayload = typeof SessionLogPayload.Type;
 
+export const TrainingSegmentPayload = Schema.Struct({
+  matchId: Schema.String.check(Schema.isMinCodePoints(1), Schema.isMaxCodePoints(64)),
+  receipt: Schema.String.check(Schema.isMinCodePoints(64), Schema.isMaxCodePoints(64)),
+  revision: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 9007199254740991 })),
+  epoch: Schema.String.check(Schema.isMinCodePoints(32), Schema.isMaxCodePoints(32)),
+  firstTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  build: Schema.String.check(Schema.isMinCodePoints(1), Schema.isMaxCodePoints(64)),
+});
+export type TrainingSegmentPayload = typeof TrainingSegmentPayload.Type;
+
+export const TrainingChunkBounds = Schema.Struct({
+  segment: Schema.String.check(Schema.isMinCodePoints(32), Schema.isMaxCodePoints(32)),
+  sequence: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  firstTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  lastTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+});
+export type TrainingChunkBounds = typeof TrainingChunkBounds.Type;
+
+export const TrainingOwnerFrame = Schema.Struct({
+  buttons: Schema.Int.check(Schema.isBetween({ minimum: -2147483648, maximum: 2147483647 })),
+  lx: Schema.Int.check(Schema.isBetween({ minimum: -128, maximum: 127 })),
+  ly: Schema.Int.check(Schema.isBetween({ minimum: -128, maximum: 127 })),
+  cx: Schema.Int.check(Schema.isBetween({ minimum: -128, maximum: 127 })),
+  cy: Schema.Int.check(Schema.isBetween({ minimum: -128, maximum: 127 })),
+});
+export type TrainingOwnerFrame = typeof TrainingOwnerFrame.Type;
+
+/** One real local controller tuple for each consecutive input tag in the range. */
+export const TrainingOwnerChunkPayload = Schema.Struct({
+  segment: Schema.String.check(Schema.isMinCodePoints(32), Schema.isMaxCodePoints(32)),
+  sequence: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  firstTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  lastTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  frames: Schema.Array(TrainingOwnerFrame).check(Schema.isMinLength(1), Schema.isMaxLength(600)),
+});
+export type TrainingOwnerChunkPayload = typeof TrainingOwnerChunkPayload.Type;
+
+export const TrainingTimingEvent = Schema.Struct({
+  kind: Schema.Literals(['feed', 'replay', 'hold', 'advance']),
+  frame: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  tag: Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 2147483647 })),
+  slot: Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))),
+  frameAdv: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 2147483647 })))),
+  rollbacks: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })))),
+});
+export type TrainingTimingEvent = typeof TrainingTimingEvent.Type;
+
+export const TrainingReplayEngine = Schema.Struct({
+  maxFrames: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 128 })),
+  trueRollback: Schema.Boolean,
+});
+export type TrainingReplayEngine = typeof TrainingReplayEngine.Type;
+
+/** Ordered input feeds and native steps at the consenting receiver. */
+export const TrainingTimingChunkPayload = Schema.Struct({
+  segment: Schema.String.check(Schema.isMinCodePoints(32), Schema.isMaxCodePoints(32)),
+  sequence: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  firstTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  lastTag: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2147483647 })),
+  events: Schema.Array(TrainingTimingEvent).check(Schema.isMinLength(1), Schema.isMaxLength(2400)),
+  engine: Schema.optional(Schema.NullOr(TrainingReplayEngine)),
+});
+export type TrainingTimingChunkPayload = typeof TrainingTimingChunkPayload.Type;
+
+export const TrainingCutPayload = Schema.Struct({
+  segment: Schema.String.check(Schema.isMinCodePoints(32), Schema.isMaxCodePoints(32)),
+  trustedThrough: Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 2147483647 })),
+});
+export type TrainingCutPayload = typeof TrainingCutPayload.Type;
+
 export const FeedbackPayload = Schema.Struct({
   category: Schema.Literals(['bug', 'feature', 'general']),
   message: Schema.String.check(Schema.isMinCodePoints(1), Schema.isMaxCodePoints(2000)),
@@ -316,6 +386,17 @@ export const SessionLogAck = Schema.Struct({
 });
 export type SessionLogAck = typeof SessionLogAck.Type;
 
+export const TrainingSegmentAck = Schema.Struct({
+  segment: Schema.String,
+  timingSlots: Schema.Array(Schema.Int),
+});
+export type TrainingSegmentAck = typeof TrainingSegmentAck.Type;
+
+export const TrainingChunkAck = Schema.Struct({
+  status: Schema.Literals(['saved', 'retry', 'skipped', 'closed']),
+});
+export type TrainingChunkAck = typeof TrainingChunkAck.Type;
+
 /** `upload-token` and `reconnect-token`. */
 export const TokenMessage = Schema.Struct({
   token: Schema.String,
@@ -355,6 +436,14 @@ export const decodeRomReadyPayload = Schema.decodeUnknownResult(RomReadyPayload)
 export const decodeInputTypePayload = Schema.decodeUnknownResult(InputTypePayload);
 export const decodeDeviceTypePayload = Schema.decodeUnknownResult(DeviceTypePayload);
 export const decodeSessionLogPayload = Schema.decodeUnknownResult(SessionLogPayload);
+export const decodeTrainingSegmentPayload = Schema.decodeUnknownResult(TrainingSegmentPayload);
+export const decodeTrainingChunkBounds = Schema.decodeUnknownResult(TrainingChunkBounds);
+export const decodeTrainingOwnerFrame = Schema.decodeUnknownResult(TrainingOwnerFrame);
+export const decodeTrainingOwnerChunkPayload = Schema.decodeUnknownResult(TrainingOwnerChunkPayload);
+export const decodeTrainingTimingEvent = Schema.decodeUnknownResult(TrainingTimingEvent);
+export const decodeTrainingReplayEngine = Schema.decodeUnknownResult(TrainingReplayEngine);
+export const decodeTrainingTimingChunkPayload = Schema.decodeUnknownResult(TrainingTimingChunkPayload);
+export const decodeTrainingCutPayload = Schema.decodeUnknownResult(TrainingCutPayload);
 export const decodeFeedbackPayload = Schema.decodeUnknownResult(FeedbackPayload);
 export const decodeRoomPlayer = Schema.decodeUnknownResult(RoomPlayer);
 export const decodeRoomSpectator = Schema.decodeUnknownResult(RoomSpectator);
@@ -368,6 +457,8 @@ export const decodeRoomClosed = Schema.decodeUnknownResult(RoomClosed);
 export const decodeRomSharingUpdated = Schema.decodeUnknownResult(RomSharingUpdated);
 export const decodeRenegotiateRequest = Schema.decodeUnknownResult(RenegotiateRequest);
 export const decodeSessionLogAck = Schema.decodeUnknownResult(SessionLogAck);
+export const decodeTrainingSegmentAck = Schema.decodeUnknownResult(TrainingSegmentAck);
+export const decodeTrainingChunkAck = Schema.decodeUnknownResult(TrainingChunkAck);
 export const decodeTokenMessage = Schema.decodeUnknownResult(TokenMessage);
 export const decodeRelaySender = Schema.decodeUnknownResult(RelaySender);
 

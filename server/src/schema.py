@@ -182,3 +182,73 @@ class ServerState(Base):
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     value: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[str] = mapped_column(Text)
+
+
+class TrainingConsent(Base):
+    __tablename__ = "training_consent"
+
+    receipt_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    contributor_id: Mapped[str] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer)
+    notice_version: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[str] = mapped_column(Text)
+
+
+class TrainingStorageUsage(Base):
+    __tablename__ = "training_storage_usage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    allocated_bytes: Mapped[int] = mapped_column(Integer)
+
+
+class TrainingChunk(Base):
+    __tablename__ = "training_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    object_key: Mapped[str] = mapped_column(Text)
+    match_id: Mapped[str] = mapped_column(Text)
+    segment: Mapped[str] = mapped_column(Text)
+    slot: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(Text)
+    sequence: Mapped[int] = mapped_column(Integer)
+    first_tag: Mapped[int] = mapped_column(Integer)
+    last_tag: Mapped[int] = mapped_column(Integer)
+    game_id: Mapped[str] = mapped_column(Text)
+    rom_revision: Mapped[str] = mapped_column(Text)
+    subjects: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    captured_at: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[int] = mapped_column(Integer)
+    reserved_at: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(Text)
+
+
+class TrainingSegmentCut(Base):
+    __tablename__ = "training_segment_cuts"
+
+    match_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    segment: Mapped[str] = mapped_column(Text, primary_key=True)
+    trusted_through: Mapped[int] = mapped_column(Integer)
+
+
+class TrainingJob(Base):
+    __tablename__ = "training_jobs"
+
+    milestone: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attempt: Mapped[str] = mapped_column(Text)
+    manifest: Mapped[str] = mapped_column(Text)
+    match_count: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(Text)
+    lease_until: Mapped[int] = mapped_column(Integer)
+    report: Mapped[str | None] = mapped_column(Text)
+    evaluated_at: Mapped[int | None] = mapped_column(Integer)
+
+
+class TrainingJobMatch(Base):
+    __tablename__ = "training_job_matches"
+
+    attempt: Mapped[str] = mapped_column(Text, primary_key=True)
+    match_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    partition: Mapped[str] = mapped_column(Text)
+    sources: Mapped[str] = mapped_column(Text)

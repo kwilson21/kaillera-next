@@ -82,6 +82,8 @@ import * as connectionNotices from './play/connection-notices.ts';
 import { installShared } from './page/shared.ts';
 import * as delay from './play/delay.ts';
 import * as gameStart from './play/game-start.ts';
+import { startInputTrainingConsent } from './play/training-consent.ts';
+import { createInputTrainingCapture } from './play/training-capture.ts';
 import { startEmulatorBoot } from './play/emulator-boot.ts';
 import * as joinPlan from './play/join-plan.ts';
 import { canRetryRoomIce, createRoomIceCache } from './play/room-ice.ts';
@@ -564,6 +566,8 @@ export const KNCore = {
     createRoomIceCache,
     mode,
     gameStart,
+    startInputTrainingConsent,
+    createInputTrainingCapture,
     startEmulatorBoot,
     observe,
     remapWizard,

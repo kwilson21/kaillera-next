@@ -72,7 +72,7 @@ from itertools import chain
 
 import socketio
 
-from src import db, state, stats
+from src import db, known_roms, state, stats, training_capture, training_consent, training_trace
 from src.api import desync_vision, og_card
 from src.api.og import feature_enabled_for_host
 from src.api.payloads import (
@@ -100,11 +100,18 @@ from src.api.payloads import (
     SetModePayload,
     SetNamePayload,
     StartGamePayload,
+    TrainingChunkAck,
+    TrainingCutPayload,
+    TrainingOwnerChunkPayload,
+    TrainingSegmentAck,
+    TrainingSegmentPayload,
+    TrainingTimingChunkPayload,
     canonical_game_mode,
     checked,
     compatible_game_mode,
     validated,
 )
+from src.blobstore import BlobStoreError
 from src.dbbackend import BackendError
 from src.ratelimit import (
     check,
@@ -116,6 +123,7 @@ from src.ratelimit import (
     register_sid,
     unregister_sid,
 )
+from src.training_store import CaptureChunk, StagedChunk
 
 log = logging.getLogger(__name__)
 
@@ -358,6 +366,11 @@ class Room:
     # yet (at the ROM prompt, booting, or asking for its state). A page says
     # it is in with `match-joined`. Cleared when a match starts or ends.
     waiting_for_state: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        # Grants are bound to connections in this process and are absent from
+        # the serialized room. A restored connection must bind again.
+        self.training = training_capture.RoomCapture()
 
     def next_slot(self) -> int | None:
         """Return the lowest available slot index, or None if full."""
@@ -1642,6 +1655,7 @@ async def _start_game_locked(
     room.status = "playing"
     room.mode = mode
     room.match_id = str(uuid.uuid4())
+    room.training = training_capture.RoomCapture()
     room.match_participants = {
         slot: pid for slot, pid in room.slots.items() if "returnDeadline" not in room.players[pid]
     }
@@ -1781,6 +1795,188 @@ async def match_joined(sid: str, payload: MatchJoinedPayload) -> str | None:
             room.waiting_for_state.discard(player_id)
             await state.save_room(session_id, room)
         return None
+
+
+def _training_scope(sid: str, match_id: str) -> tuple[Room, training_capture.Scope] | None:
+    entry = _sid_to_room.get(sid)
+    if entry is None or entry[2]:
+        return None
+    code, player_id, _ = entry
+    room = rooms.get(code)
+    if (
+        room is None
+        or room.match_id != match_id
+        or room.status != "playing"
+        or room.mode != "rollback"
+        or room.host_return_deadline is not None
+        or room.resume_deadline is not None
+        or room.recovery_unverified_match_id == match_id
+        or room.waiting_for_state
+    ):
+        return None
+    rom_hash = room.rom_hash or ""
+    game = known_roms.catalog().get(rom_hash, {}).get("game_id")
+    if game not in ("ssb64", "smash-remix") or game != room.game_id:
+        return None
+    seats = []
+    for slot, player in sorted(room.slots.items()):
+        member = room.players.get(player, {})
+        socket = member.get("socketId")
+        if "returnDeadline" in member or _sid_to_room.get(socket) != (code, player, False):
+            return None
+        seats.append(training_capture.Seat(slot, player, socket))
+    seat = next((seat for seat in seats if seat.player == player_id and seat.socket == sid), None)
+    if seat is None or len(seats) < 2:
+        return None
+    digest = hmac.new(_TOKEN_KEY, b"training match\0" + match_id.encode(), hashlib.sha256).hexdigest()[:32]
+    return room, training_capture.Scope(match_id, digest, game, rom_hash.removeprefix("S"), seat, tuple(seats))
+
+
+@sio.on("training-segment")
+@validated(TrainingSegmentPayload, error_response=None)
+async def training_segment(sid: str, payload: TrainingSegmentPayload) -> dict | None:
+    if (
+        training_capture.store is None
+        or not training_consent.enabled()
+        or not check(sid, "training-segment")
+        or not training_capture.EPOCH.fullmatch(payload.epoch)
+        or not training_capture.BUILD.fullmatch(payload.build)
+    ):
+        return None
+    async with _room_lock:
+        original = _training_scope(sid, payload.matchId)
+        if original is None:
+            return None
+        room, scope = original
+        peers = [
+            room.training.grants[seat] for seat in scope.roster if seat != scope.owner and seat in room.training.grants
+        ]
+    try:
+        grant = await training_consent.get_consent(payload.receipt)
+        if (
+            grant is None
+            or grant.notice_version != training_consent.NOTICE_VERSION
+            or grant.revision != payload.revision
+        ):
+            return None
+        verified_peers = await training_consent.current_grants(peers)
+    except (ValueError, BackendError):
+        return None
+    async with _room_lock:
+        current = _training_scope(sid, payload.matchId)
+        if current is None or current[0] is not original[0] or current[1] != original[1]:
+            return None
+        room, scope = current
+        segment = room.training.open(scope, grant, payload.epoch, payload.firstTag, payload.build, verified_peers)
+        if segment is None:
+            return None
+        timing_peers = [(seat.slot, consent) for seat, consent in segment.timing if seat != scope.owner]
+        timing_slots = [slot for slot, _ in timing_peers] if all(c in verified_peers for _, c in timing_peers) else []
+        return checked(
+            TrainingSegmentAck,
+            {"segment": segment.id, "timingSlots": timing_slots},
+            "training-segment ack",
+        )
+
+
+async def _training_upload(sid: str, payload: TrainingOwnerChunkPayload | TrainingTimingChunkPayload) -> str:
+    store = training_capture.store
+    if store is None or not training_consent.enabled() or not check(sid, "training-chunk"):
+        return "closed"
+    timing = isinstance(payload, TrainingTimingChunkPayload)
+    async with _room_lock:
+        entry = _get_room(sid)
+        if entry is None:
+            return "closed"
+        room = entry[1]
+        segment = room.training.segments.get(payload.segment)
+        current = _training_scope(sid, segment.scope.match) if segment is not None else None
+        if current is None or segment is None or not room.training.accepts(segment, current[1], timing=timing):
+            return "closed"
+    if not segment.first_tag <= payload.firstTag <= payload.lastTag:
+        return "skipped"
+    if timing:
+        seats = [(seat.slot, grant) for seat, grant in segment.timing]
+        remote_slots = {slot for slot, _ in seats if slot != segment.scope.owner.slot}
+        if (
+            training_trace.trace_delay(payload.events, remote_slots, payload.firstTag, payload.lastTag, payload.engine)
+            is None
+        ):
+            return "skipped"
+        body = training_trace.encode_trace(segment.build, seats, events=payload.events, engine=payload.engine)
+    else:
+        if len(payload.frames) != payload.lastTag - payload.firstTag + 1:
+            return "skipped"
+        seats = [(segment.scope.owner.slot, segment.grant)]
+        body = training_trace.encode_trace(segment.build, seats, frames=payload.frames)
+    capture = CaptureChunk(
+        segment.scope.dataset_match,
+        segment.id,
+        segment.scope.owner.slot,
+        "timing" if timing else "owner",
+        payload.sequence,
+        payload.firstTag,
+        payload.lastTag,
+        segment.scope.game,
+        segment.scope.revision,
+        segment.captured_at,
+        tuple(grant for _, grant in seats),
+    )
+    try:
+        staged = await store.stage(capture, body)
+        if not isinstance(staged, StagedChunk):
+            return staged
+        async with _room_lock:
+            current = _training_scope(sid, segment.scope.match)
+            if (
+                current is None
+                or current[0] is not room
+                or not room.training.accepts(segment, current[1], timing=timing)
+            ):
+                return "closed"
+            if await asyncio.wait_for(store.publish(staged), _REGISTER_TIMEOUT_SEC):
+                return "saved"
+            return "skipped"
+    except TimeoutError:
+        # An ambiguous D1 publication must not leave an eligible range.
+        try:
+            await store.exclude_after(capture.match_id, capture.segment, capture.first_tag - 1)
+        except BackendError:
+            log.warning("Could not confirm invalidation after input training timeout")
+        return "closed"
+    except (BackendError, BlobStoreError):
+        return "retry"
+
+
+@sio.on("training-owner-chunk")
+@validated(TrainingOwnerChunkPayload, error_response={"status": "skipped"})
+async def training_owner_chunk(sid: str, payload: TrainingOwnerChunkPayload) -> dict:
+    return checked(TrainingChunkAck, {"status": await _training_upload(sid, payload)}, "training owner chunk ack")
+
+
+@sio.on("training-timing-chunk")
+@validated(TrainingTimingChunkPayload, error_response={"status": "skipped"})
+async def training_timing_chunk(sid: str, payload: TrainingTimingChunkPayload) -> dict:
+    return checked(TrainingChunkAck, {"status": await _training_upload(sid, payload)}, "training timing chunk ack")
+
+
+@sio.on("training-cut")
+@validated(TrainingCutPayload, error_response=False)
+async def training_cut(sid: str, payload: TrainingCutPayload) -> bool:
+    store = training_capture.store
+    if store is None or not check(sid, "training-cut"):
+        return False
+    async with _room_lock:
+        entry = _sid_to_room.get(sid)
+        room = rooms.get(entry[0]) if entry and not entry[2] else None
+        segment = room.training.segments.get(payload.segment) if room else None
+        if segment is None or entry is None or segment.scope.owner.player != entry[1]:
+            return False
+    try:
+        await store.exclude_after(segment.scope.dataset_match, segment.id, payload.trustedThrough)
+    except BackendError:
+        return False
+    return True
 
 
 @sio.on("match-recovery-unverified")
