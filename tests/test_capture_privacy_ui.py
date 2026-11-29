@@ -13,13 +13,15 @@ def _open_room(page, server_url, room, query=""):
 def test_preference_survives_reload_and_syncs_between_tabs(context, page, server_url, room):
     _open_room(page, server_url, room)
     checkbox = page.locator("#opt-diagnostic-images")
+    listed = page.locator("#opt-listed")
+    expect(listed).to_be_checked()
     expect(checkbox).to_be_checked()
     for _ in range(3):
         checkbox.uncheck()
         assert page.evaluate("KNCapture.allowed()") is False
         checkbox.check()
         assert page.evaluate("KNCapture.allowed()") is True
-    expect(page.locator("#opt-listed")).not_to_be_checked()
+    expect(listed).to_be_checked()
     checkbox.uncheck()
     page.reload()
     expect(checkbox).not_to_be_checked()

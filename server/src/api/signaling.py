@@ -360,7 +360,7 @@ class Room:
     resume_ready: set[str] = field(default_factory=set)
     recovery_unverified_match_id: str | None = None
     host_return_deadline: int | None = None  # Unix epoch milliseconds, persisted across restarts
-    listed: bool = False  # host opted in to the front-page board; never true with a password
+    listed: bool = False  # room appears on the front-page board; never true with a password
     started_at: float | None = None  # wall-clock start of the current match, for the board
     # playerIds who joined after the current match began and are not in it
     # yet (at the ROM prompt, booting, or asking for its state). A page says
@@ -1246,6 +1246,7 @@ async def _open_room_locked(sid: str, payload: OpenRoomPayload) -> str | None:
         game_id=game_id,
         password=password,
         max_players=max_players,
+        listed=password is None,
     )
     room.players[persistent_id] = {
         "socketId": sid,
