@@ -1,5 +1,27 @@
 [
   {
+    "version": "0.75.0",
+    "date": "2026-11-29",
+    "changes": [
+      {
+        "type": "feat",
+        "message": "Try a new Rollback input predictor for Smash 64 and Smash Remix. Add &inputPrediction=neural to your play-page URL to turn it on for that page."
+      },
+      {
+        "type": "feat",
+        "message": "Rollback reconnects are more reliable on shared internet connections."
+      },
+      {
+        "type": "feat",
+        "message": "Four-player Rollback sends less duplicate input and sync traffic on supported connections."
+      },
+      {
+        "type": "feat",
+        "message": "Rollback does less work when saving match state, helping keep play responsive."
+      }
+    ]
+  },
+  {
     "version": "0.74.0",
     "date": "2026-11-29",
     "changes": [
