@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withoutLinkStarved } from './frozen-recovery.mjs';
-import { createLinkSchedule, frameAtTime, spansInFrames } from './link-schedule.mjs';
+import { createLinkSchedule, createSeededRandom, frameAtTime, spansInFrames } from './link-schedule.mjs';
 
 // Delivered messages, as [time, label, data], by stepping the clock through every wake.
 const run = (net, l, until) => {
@@ -14,6 +14,18 @@ const run = (net, l, until) => {
     now = next;
   }
 };
+
+test('a seed repeats the jitter stream for the same direction', () => {
+  const deliveries = (seed) => {
+    const net = createLinkSchedule({ lat: 40, jitter: 15, random: createSeededRandom(seed) });
+    const l = net.link();
+    const input = net.channel(l, 'rollback-input');
+    for (let i = 0; i < 12; i++) net.send(input, i, 1, 0, 20 * i);
+    return run(net, l, 300);
+  };
+  assert.deepEqual(deliveries(0), deliveries(0));
+  assert.notDeepEqual(deliveries(0), deliveries(1));
+});
 
 test('without a rate, a message arrives after the latency, and jitter never reorders a channel', () => {
   let r = 0;

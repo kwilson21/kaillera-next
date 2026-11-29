@@ -18,6 +18,15 @@
  * so createLinkSchedule must not refer to anything outside itself.
  */
 
+/** Shared by the network scheduler and scripted battle inputs. */
+export function createSeededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
 /**
  * @param {{kbps?: number, lat?: number, jitter?: number, random?: () => number, starvedMs?: number}} options
  *   starvedMs: a message that waits this long for the link (from when it
