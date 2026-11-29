@@ -717,6 +717,7 @@ import {
 } from './frozen-recovery.mjs';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
+import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
@@ -5164,8 +5165,7 @@ if (CHROMIUM_GPU) {
   const session = await _chromiumBrowser.newBrowserCDPSession();
   try {
     const { gpu } = await session.send('SystemInfo.getInfo');
-    const renderer = gpu.auxAttributes?.glRenderer;
-    chromiumRenderer = !renderer ? 'unknown' : /swiftshader|software|llvmpipe/i.test(renderer) ? 'software' : 'native';
+    chromiumRenderer = chromiumRendererMode(gpu);
   } finally {
     await session.detach();
   }

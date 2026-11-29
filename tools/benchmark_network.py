@@ -59,6 +59,7 @@ PROFILES = {
 TRIAL_SOURCES = (
     "tools/benchmark_network.py",
     "tests/rb-two-player.mjs",
+    "tests/chromium-renderer.mjs",
     "tests/rb-page-network.mjs",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
