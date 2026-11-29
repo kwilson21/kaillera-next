@@ -279,6 +279,8 @@ Eight native-rendering trial matches on fresh seeds 6846 and 6847 matched 6,751 
 
 The replay comparison derives one p95 depth value from the existing early lab logs, with the same coverage and recovery checks as early pacing. For an ordinary grade with observed fast delivery and available device capacity, it uses early replay depth to distinguish Excellent, Good and Fair. It retains the earlier rule on severe grades or missing evidence. The `blackout-shift` profile injects its fault after the early observation to test a sudden link change. A grade based on the earlier interval can lag the new conditions.
 
+Six native-rendering seed-6854 matches passed, matching 6,238 finalized frames with full coverage. The replay rule and pacing baseline each got 4 of 10 grades right and withheld both CPU controls. Replay got all four Excellent grades versus two for pacing, and missed all four Good grades versus two correct for pacing. Keep pacing as the comparison baseline. On `blackout-shift`, both peers advanced at about 60 fps before impairment and 19.3 and 20.5 fps afterwards. Both later outcomes were Poor. Both rules missed them, demonstrating the need for a fresh observation when delivery changes.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
