@@ -1,0 +1,100 @@
+import importlib.util
+import io
+import json
+import sys
+from hashlib import sha256
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "benchmark_network.py"
+SPEC = importlib.util.spec_from_file_location("benchmark_network", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+benchmark = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(benchmark)
+
+
+@pytest.fixture
+def served_files(monkeypatch):
+    archive = b"rollback archive"
+    archive_hash = sha256(archive).hexdigest()[:16]
+    worker_hash = "0123456789abcdef"
+    worker = {name: name.encode() for name in benchmark.CORE_MEMBERS}
+    files = {path: path.encode() for path in benchmark.ENGINE_SCRIPTS}
+    files.update(
+        {
+            f"/api/core-worker/{worker_hash}/{name}": data
+            for name, data in worker.items()
+        }
+    )
+    files[f"/api/core-archive/{archive_hash}"] = archive
+    files["/api/version"] = json.dumps({"version": "other-checkout"}).encode()
+    files["/api/core-info"] = json.dumps(
+        {
+            "available": True,
+            "hash": archive_hash,
+            "workerHash": worker_hash,
+            "workerFiles": {
+                name: sha256(data).hexdigest()[:16] for name, data in worker.items()
+            },
+        }
+    ).encode()
+    monkeypatch.setattr(
+        benchmark, "urlopen", lambda url, timeout: io.BytesIO(files[urlsplit(url).path])
+    )
+    return files
+
+
+def test_served_engine_rejects_bytes_that_disagree_with_the_core_address(served_files):
+    archive_path = next(
+        path for path in served_files if path.startswith("/api/core-archive/")
+    )
+    served_files[archive_path] += b"changed"
+    with pytest.raises(ValueError, match="does not match its content address"):
+        benchmark.served_engine("http://localhost:27888")
+
+
+def test_matrix_records_served_identity_and_stops_after_a_change(
+    served_files, monkeypatch, tmp_path
+):
+    out = tmp_path / "matrix"
+    monkeypatch.setenv("KN_ROM", "/tmp/test.z64")
+    monkeypatch.setenv("KN_URL", "http://localhost:27888")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_network",
+            "--out",
+            str(out),
+            "--profile",
+            "wan",
+            "--config",
+            "delay-4",
+            "--seed",
+            "1",
+            "--seed",
+            "2",
+        ],
+    )
+    monkeypatch.setattr(
+        benchmark.subprocess, "check_output", lambda *args, **kwargs: "harness-checkout"
+    )
+
+    def run_trial(*args):
+        served_files["/static/netplay-rollback.js"] += b"changed"
+        return {"exit": 0}
+
+    monkeypatch.setattr(benchmark, "run_trial", run_trial)
+    assert benchmark.main() == 1
+    report = json.loads((out / "matrix.json").read_text())
+    assert report["harness_commit"] == "harness-checkout"
+    assert report["served_engine"]["version"] == "other-checkout"
+    assert (
+        report["served_engine"]["sha256"]["/static/netplay-rollback.js"]
+        != sha256(served_files["/static/netplay-rollback.js"]).hexdigest()
+    )
+    assert report["trials"] == [
+        {"exit": 0, "engine_error": "The Rollback server changed during the matrix"}
+    ]
