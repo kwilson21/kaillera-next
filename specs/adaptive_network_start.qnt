@@ -44,10 +44,10 @@ module adaptive_network_start {
     room' = room.with("proposal", { generation: generation, delay: delay }),
   }
 
-  action start(kind: Start, baseline: int, fixedMinimum: int): bool = all {
+  action commitStart(kind: Start, baseline: int, fixedMinimum: int, apply: bool): bool = all {
     room.hostDelay == -1,
     kind == Saved or baseline >= fixedMinimum,
-    val useProposal = eligible(room, kind, fixedMinimum)
+    val useProposal = apply and eligible(room, kind, fixedMinimum)
     room' = room.with("start", kind)
       .with("ordinaryDelay", baseline)
       .with("fixedMinimum", fixedMinimum)
@@ -56,6 +56,9 @@ module adaptive_network_start {
       .with("generationAtStart", room.generation)
       .with("hostDelay", if (useProposal) room.proposal.delay else baseline),
   }
+
+  action start(kind: Start, baseline: int, fixedMinimum: int): bool =
+    commitStart(kind, baseline, fixedMinimum, true)
 
   // End the match without changing model activation. A later start may
   // observe fresh probes, but the ended match's proposal is stale.
@@ -93,7 +96,8 @@ module adaptive_network_start {
       else Set(1, 4, 9, 12)
     ).oneOf()
     nondet fixedMinimum = Set(0, 4, 9).oneOf()
-    start(kind, baseline, fixedMinimum),
+    nondet apply = Set(false, true).oneOf()
+    commitStart(kind, baseline, fixedMinimum, apply),
     endMatch,
     admit,
     disconnect,
@@ -123,6 +127,13 @@ module adaptive_network_start {
     .then(refresh(false))
     .then(admit)
     .expect(allHold and room.guestDelay == 4 and room.hostDelay == 4)
+
+  run shadowCommitsTheOrdinaryDelayTest = init
+    .then(refresh(true))
+    .then(recommend(1, 5))
+    .then(commitStart(AutoRollback, 7, 0, false))
+    .then(admit)
+    .expect(allHold and room.guestDelay == 7 and not(room.proposalUsed))
 
   run staleProposalFallsBackTest = init
     .then(refresh(true))
