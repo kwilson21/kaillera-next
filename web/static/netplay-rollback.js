@@ -8079,6 +8079,16 @@
       _syncLog(`C-ROLLBACK live RDRAM bound`);
     }
   };
+  const _configureInputPredictor = (mod, trueRollback) => {
+    const game = _config?.gameId;
+    const eligible =
+      trueRollback &&
+      !_config?.lockstep &&
+      !_isSpectator &&
+      !RB_SHADOW_EMU &&
+      (game === 'ssb64' || game === 'smash-remix');
+    if (window._knConfigureNeuralPredictor?.(mod, eligible)) _syncLog('C-ROLLBACK input predictor=neural-beta');
+  };
   const _checkpointPrepare = (r, rows) => {
     const m = _checkpointMod();
     if (!_checkpointAligned() || _frameNum !== r) return false;
@@ -8091,7 +8101,9 @@
     _rbLastFailedRollbacks = 0;
     _configureRollbackMemory(m);
     recaptureManualRunner(m, 'checkpoint ring');
-    m._kn_set_true_rollback(_localRollbackCaps().trueRollback ? 1 : 0);
+    const { trueRollback } = _localRollbackCaps();
+    m._kn_set_true_rollback(trueRollback ? 1 : 0);
+    _configureInputPredictor(m, trueRollback);
     m._kn_set_frame(r);
     for (const [slot, inputs] of rows) {
       for (let tag = Math.max(0, r - DELAY_FRAMES - 1); tag < r; tag++) {
@@ -17217,6 +17229,7 @@
           detMod._kn_set_true_rollback(localCaps.trueRollback ? 1 : 0);
           _syncLog(`C-ROLLBACK trueRollback=${localCaps.trueRollback ? 1 : 0}`);
         }
+        _configureInputPredictor(detMod, localCaps.trueRollback);
         // Set the C engine's frame counter so kn_get_frame()/exchanged input
         // frame numbers line up across peers. Late-join: _frameNum was set
         // to the host's frame from the loaded state. Deferred-init guest:

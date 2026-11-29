@@ -56,6 +56,12 @@ If deployment fails after the version is pushed, rerun the whole workflow run to
 The selector requires the verified main tip for a fresh release. If more fixes merge first, check the
 new batch and update its notes.
 
+The Rollback prediction beta uses the approved model artifact in
+`KN_ROLLBACK_NEURAL_MODEL`. Save it on the web service before the release.
+A player can join the beta by adding `inputPrediction=neural` to the play-page
+URL. To stop serving the model to new page loads, clear the variable and
+deploy the existing build. The match-data consent prompt is independent.
+
 Setup, once:
 
 1. Render → service → **Settings → Deploy Hook**: copy the URL. It contains
