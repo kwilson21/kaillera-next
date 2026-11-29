@@ -1,6 +1,9 @@
 import importlib.util
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "evaluate_network_quality.py"
 SPEC = importlib.util.spec_from_file_location("evaluate_network_quality", SCRIPT)
@@ -127,3 +130,92 @@ def test_live_evaluation_excludes_integrity_failures(tmp_path):
     assert list(quality.live_sessions(path)) == [
         {"family": "wan", "deviceControl": False, "windows": [window]}
     ]
+
+
+@pytest.mark.parametrize("holdout_seed", [1, 2])
+def test_native_training_keeps_battle_seeds_out_of_the_holdout(
+    tmp_path, monkeypatch, holdout_seed
+):
+    dataset = tmp_path / "simulated.json"
+    fit = tmp_path / "fit.json"
+    holdout = tmp_path / "holdout.json"
+    output = tmp_path / "result"
+    window = {
+        "observation": observation(),
+        "grade": "Excellent",
+        "outcome": {"forwardFps": 60},
+    }
+    dataset.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessions": [
+                    {
+                        "partition": partition,
+                        "family": partition,
+                        "deviceControl": False,
+                        "windows": [window],
+                    }
+                    for partition in ("development", "test")
+                ],
+            }
+        )
+    )
+    for path, seed in ((fit, 1), (holdout, holdout_seed)):
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "quality_windows": True,
+                    "native_renderer": True,
+                    "packet_relay": True,
+                    "harness_commit": "source",
+                    "harness_changes_sha256": "source-diff",
+                    "served_engine": {"version": "engine"},
+                    "fixtures": {"rom_sha256": "rom"},
+                    "browser_builds": {"host": "chrome", "guest": "chrome"},
+                    "battle_seconds": 20,
+                    "trials": [
+                        {
+                            "exit": 0,
+                            "profile": "lan",
+                            "seed": seed,
+                            "hashes": {
+                                "battleCoverage": 1,
+                                "gameplayMismatches": 0,
+                                "gameStateMismatches": 0,
+                            },
+                            "metrics": {
+                                "schemaVersion": 4,
+                                "guestCpuRate": 1,
+                                "qualityWindows": {"host": window},
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_network_quality",
+            str(dataset),
+            "--train-native-matrix",
+            str(fit),
+            "--matrix",
+            str(holdout),
+            "--out",
+            str(output),
+        ],
+    )
+    if holdout_seed == 1:
+        with pytest.raises(SystemExit, match="2"):
+            quality.main()
+        assert not output.exists()
+    else:
+        quality.main()
+        report = json.loads((output / "report.json").read_text())
+        assert report["trainingClassSupport"] == {"Excellent": 1}
+        assert report["trainingSeeds"] == [1]
+        assert report["holdoutSeeds"] == [2]

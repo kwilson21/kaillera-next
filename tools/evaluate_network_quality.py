@@ -393,11 +393,45 @@ def live_sessions(path):
                 }
 
 
+def native_matrix_group(paths):
+    """Check comparable native lab fixtures and return their battle seeds."""
+    identity = None
+    seeds = set()
+    for path in paths:
+        matrix = json.loads(path.read_bytes())
+        if not all(
+            matrix.get(flag) is True
+            for flag in ("quality_windows", "native_renderer", "packet_relay")
+        ):
+            raise ValueError(
+                f"{path.name} needs a native-renderer relay quality matrix"
+            )
+        current = tuple(
+            matrix.get(key)
+            for key in (
+                "harness_commit",
+                "harness_changes_sha256",
+                "served_engine",
+                "fixtures",
+                "browser_builds",
+                "battle_seconds",
+            )
+        )
+        if any(value is None for value in current) or (
+            identity is not None and current != identity
+        ):
+            raise ValueError(f"{path.name} does not match the native lab fixture")
+        identity = current
+        seeds.update(trial["seed"] for trial in matrix["trials"])
+    return identity, seeds
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--matrix", type=Path, action="append", default=[])
+    parser.add_argument("--train-native-matrix", type=Path, action="append", default=[])
     parser.add_argument("--browser-cases", action="store_true")
     parser.add_argument("--fast-frame-gaps", action="store_true")
     args = parser.parse_args()
@@ -427,16 +461,52 @@ def main():
         or development_families & test_families
     ):
         parser.error("development and test must use disjoint link families")
+    fit_sessions = development
+    train_matrices = {}
+    if args.train_native_matrix:
+        if not args.matrix:
+            parser.error("native training requires a separate real holdout matrix")
+        try:
+            fit_identity, fit_seeds = native_matrix_group(args.train_native_matrix)
+            test_identity, test_seeds = native_matrix_group(args.matrix)
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(str(error))
+        if (
+            fit_identity != test_identity
+            or not fit_seeds
+            or not test_seeds
+            or fit_seeds & test_seeds
+        ):
+            parser.error(
+                "native training and holdout need matching fixtures and disjoint battle seeds"
+            )
+        fit_sessions = [
+            session
+            for path in args.train_native_matrix
+            for session in live_sessions(path)
+        ]
+        train_matrices = {
+            "trainingMatrixSha256": [
+                sha256(path.read_bytes()).hexdigest()
+                for path in args.train_native_matrix
+            ],
+            "trainingSeeds": sorted(fit_seeds),
+            "holdoutSeeds": sorted(test_seeds),
+        }
     rows = [
         (values, CLASSES.index(window["grade"]))
-        for session in development
+        for session in fit_sessions
+        if not session["deviceControl"]
         for window in session["windows"]
         if window["grade"]
         and (
             values := observation_features(window["observation"], args.fast_frame_gaps)
         )
         is not None
+        and (not args.train_native_matrix or values[-1] < 0.8)
     ]
+    if not rows:
+        parser.error("no eligible training windows")
     models = {
         "delay_label": {},
         "statistical": {},
@@ -453,17 +523,22 @@ def main():
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     result = {
         "version": 1,
+        **train_matrices,
         "datasetSha256": sha256(data).hexdigest(),
         "training": TRAINING,
         "features": features,
         "classes": CLASSES,
-        "developmentFamilies": sorted(development_families),
+        "developmentFamilies": sorted({session["family"] for session in fit_sessions}),
         "testFamilies": sorted(test_families),
         "test": {
             name: evaluate(name, model, test, args.fast_frame_gaps)
             for name, model in models.items()
         },
     }
+    if args.train_native_matrix:
+        result["trainingClassSupport"] = dict(
+            Counter(CLASSES[label] for _, label in rows)
+        )
     if real:
         result["realMatrixSha256"] = [
             sha256(path.read_bytes()).hexdigest() for path in args.matrix
@@ -475,6 +550,7 @@ def main():
     (args.out / "report.json").write_text(json.dumps(result, indent=2) + "\n")
     artifact = {
         "version": 1,
+        **train_matrices,
         "featureVersion": feature_version,
         "datasetSha256": result["datasetSha256"],
         "training": TRAINING,
