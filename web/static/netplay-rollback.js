@@ -18878,6 +18878,7 @@
       _lifecycleResyncPending ||
       _syncTargetFrame >= 0 ||
       _catchUpTo >= 0 ||
+      _hostMatchUnverified() ||
       _activeRoster?.size !== 2
     )
       return null;

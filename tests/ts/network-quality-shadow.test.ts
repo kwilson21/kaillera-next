@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { createNetworkQualityShadow } from '../../web/src/play/network-quality-shadow.ts';
 
 function simulation() {
@@ -119,4 +121,53 @@ test('elapsed time, epoch changes and closed channels discard the report and req
   assert.equal(shadow.read()?.grade, 'Excellent');
   fast.dispatchEvent(new Event('close'));
   assert.equal(shadow.read(), null);
+});
+
+test('the browser source stays unavailable after the engine marks recovery unverified', () => {
+  const engine = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
+  const start = engine.indexOf('  const _networkQualitySource =');
+  const end = engine.indexOf('  const tick =', start);
+  assert.ok(start >= 0 && end > start);
+  let verified = true;
+  const channel = { readyState: 'open' };
+  const context = {
+    PHASE_RUNNING: 1,
+    _phase: 1,
+    _useCRollback: true,
+    _predictionsPaused: false,
+    _isSpectator: false,
+    _rbTransport: 'dual',
+    _inGameplay: true,
+    _rbInitFrame: 0,
+    _frameNum: 60,
+    BOOT_GRACE_FRAMES: 10,
+    document: { hidden: false },
+    window: { EJS_emulator: { gameManager: { Module: { _kn_get_failed_rollbacks: () => 0 } } } },
+    _coreFatalError: false,
+    _config: {},
+    _lastUsersUpdated: null,
+    _lateJoinHoldsFrame: () => false,
+    _joinHold: false,
+    _checkpoint: null,
+    _cutRerun: false,
+    _ownerRepair: false,
+    _pendingResyncState: null,
+    _resyncRequestInFlight: false,
+    _owedResync: false,
+    _lifecycleResyncPending: false,
+    _syncTargetFrame: -1,
+    _catchUpTo: -1,
+    _hostMatchUnverified: () => !verified,
+    _activeRoster: new Set([0, 1]),
+    _peerPhantom: {},
+    getInputPeers: () => [{ slot: 1, dc: channel, rbDc: channel }],
+    _syncQueueEpoch: 1,
+    _resyncCount: 0,
+    _resyncRequestId: 0,
+  };
+  const read = () => runInNewContext(engine.slice(start, end) + '\n_networkQualitySource()', { ...context });
+  assert.notEqual(read(), null);
+  verified = false;
+  assert.equal(read(), null);
+  assert.equal(read(), null);
 });
