@@ -552,6 +552,21 @@ _WORKER_CORE_PATHS = [
 ]
 _core_info_cache: dict | None = None
 _core_info_mtime: tuple = ()
+_NEURAL_PREDICTOR_SHA256 = "0262488fe0eb4da410cef97aeadc9c10e302e00b627debc47c5c7de20798799e"
+_NEURAL_PREDICTOR_BYTES = 692 * 4
+
+
+def _neural_predictor_model() -> str | None:
+    model = os.environ.get("KN_ROLLBACK_NEURAL_MODEL", "")
+    if len(model) != (_NEURAL_PREDICTOR_BYTES + 2) // 3 * 4:
+        return None
+    try:
+        weights = base64.b64decode(model, validate=True)
+    except ValueError:
+        return None
+    if len(weights) != _NEURAL_PREDICTOR_BYTES or hashlib.sha256(weights).hexdigest() != _NEURAL_PREDICTOR_SHA256:
+        return None
+    return model
 
 
 def _compute_core_info() -> dict:
@@ -868,8 +883,10 @@ def create_app(lifespan=None) -> FastAPI:
     # Patched WASM core auto-discovery. Returns the canonical URL of the
     # current archive and the identity of the standalone worker files.
     @app.get("/api/core-info")
-    async def core_info() -> dict:
-        return _get_core_info()
+    async def core_info(neural: bool = False) -> dict:
+        info = _get_core_info()
+        model = _neural_predictor_model() if neural else None
+        return {**info, "neuralPredictor": model} if model else info
 
     @app.api_route("/api/core-archive/{h}", methods=["GET", "HEAD"])
     @app.api_route(f"/{_CORE_RELATIVE_PATH}", methods=["GET", "HEAD"])
