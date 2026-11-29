@@ -61,6 +61,7 @@ TRIAL_SOURCES = (
     "tests/rb-two-player.mjs",
     "tests/chromium-renderer.mjs",
     "tests/local-input-timing.mjs",
+    "tests/execution-timing.mjs",
     "tests/rb-page-network.mjs",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
@@ -174,6 +175,7 @@ def run_trial(
     packet_relay: bool = False,
     presentation_timing: bool = False,
     input_timing: bool = False,
+    execution_timing: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -210,6 +212,8 @@ def run_trial(
         env["BENCH_PACKET_RELAY"] = "1"
     if presentation_timing:
         env["BENCH_PRESENTATION_TIMING"] = "1"
+    if execution_timing:
+        env["BENCH_EXECUTION_TIMING"] = "1"
     if input_timing:
         env["BENCH_INPUT_TIMING"] = "1"
     with (directory / "run.log").open("w") as log:
@@ -257,6 +261,7 @@ def main() -> int:
     parser.add_argument("--packet-relay", action="store_true")
     parser.add_argument("--presentation-timing", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
+    parser.add_argument("--execution-timing", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
@@ -295,6 +300,7 @@ def main() -> int:
         "packet_relay": args.packet_relay,
         "presentation_timing": args.presentation_timing,
         "input_timing": args.input_timing,
+        "execution_timing": args.execution_timing,
         "order_seed": args.order_seed,
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
@@ -320,6 +326,7 @@ def main() -> int:
             args.packet_relay,
             args.presentation_timing,
             args.input_timing,
+            args.execution_timing,
         )
         try:
             if served_engine(base_url) != loaded_engine:
