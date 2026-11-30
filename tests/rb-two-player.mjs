@@ -729,6 +729,7 @@ import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
+import { wrapNativeExport } from './native-export-probe.mjs';
 import { installMixedBattleInput } from './mixed-battle-input.mjs';
 import { watchCompositedFrames } from './composited-frames.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
@@ -1739,7 +1740,8 @@ const recordEventsInitScript = () => {
 // end of a resync's apply step, applySyncState) records the same, by the
 // frame set, before any frame runs. The run compares the guest's with the
 // host's read for that frame (resyncExtras in summary.json).
-const resyncExtrasProbeInitScript = () => {
+const resyncExtrasProbeInitScript = (wrapNativeExport) => {
+  window.__knWrapNativeExport = wrapNativeExport;
   const P = { reads: [], applies: [], wrapped: false, modules: 0 };
   const seen = new WeakSet();
   window.__knResyncExtras = P;
@@ -1770,27 +1772,7 @@ const resyncExtrasProbeInitScript = () => {
     if (!m?._kn_sync_read || !m._kn_sync_write || !m._kn_set_frame || !m._kn_get_frame || seen.has(m)) return;
     seen.add(m);
     P.modules++;
-    // Emscripten's export on Module is a stub that, on its first call, puts
-    // the export it stands for in its own place, over any wrapper around it.
-    // A change made during the inner call is that: the wrapper calls the new
-    // export from then on and puts back what was there before the call (this
-    // wrapper, or one another script put over it).
-    const around = (name, body) => {
-      let inner = m[name];
-      const self = Object.assign(
-        function (...args) {
-          const before = m[name];
-          const result = body((...a) => inner.apply(this, a), args);
-          if (m[name] !== before) {
-            inner = m[name];
-            m[name] = before;
-          }
-          return result;
-        },
-        { knResyncProbe: true },
-      );
-      m[name] = self;
-    };
+    const around = (name, body) => Object.assign(wrapNativeExport(m, name, body), { knResyncProbe: true });
     around('_kn_sync_read', (call, args) => {
       const n = call(...args);
       if (n > 0) {
@@ -2071,7 +2053,7 @@ const mkPage = async (
   // Every run: the observers' client events are counted from these.
   await ctx.addInitScript(recordEventsInitScript);
   if (process.env.FIGHT_RETURN_CHECK === '1') await ctx.addInitScript(installFightProbe);
-  await ctx.addInitScript(resyncExtrasProbeInitScript);
+  await ctx.addInitScript({ content: `(${resyncExtrasProbeInitScript})(${wrapNativeExport});` });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name}] pageerror ${e.message}`));
   if (DROP_PEER_MS && name === 'guest') {
@@ -2708,22 +2690,21 @@ const install = async (p, role) => {
       const m = window.EJS_emulator.gameManager.Module;
       W.arrivalDeadlines = window.__knArrivalDeadlines?.();
       if (W.arrivalDeadlines) {
-        const pre = m._kn_pre_tick;
-        m._kn_pre_tick = function (...args) {
-          const result = pre.apply(this, args);
+        window.__knWrapNativeExport(m, '_kn_pre_tick', (call, args) => {
+          const result = call(...args);
           // Native result zero has just selected inputs for this normal tick.
           if (result === 0 && Number.isInteger(W.arrivalDelay)) {
             W.arrivalDeadlines.forward(m._kn_get_frame() - W.arrivalDelay, performance.now());
           }
           return result;
-        };
-        const feed = m._kn_feed_input;
+        });
         const remoteSlot = role === 'host' ? 1 : 0;
-        m._kn_feed_input = function (slot, frame, ...input) {
-          const result = feed.call(this, slot, frame, ...input);
+        window.__knWrapNativeExport(m, '_kn_feed_input', (call, args) => {
+          const result = call(...args);
+          const [slot, frame] = args;
           if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now(), result);
           return result;
-        };
+        });
       }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {

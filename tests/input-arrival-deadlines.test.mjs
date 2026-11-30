@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { wrapNativeExport } from './native-export-probe.mjs';
 import assert from 'node:assert/strict';
 import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
 
@@ -117,4 +118,28 @@ test('counts a native correction only on the first receipt of a scored late inpu
   for (let key = 17; key <= 20; key++) p.forward(key, key * 20 + 100);
   q = p.summary();
   assert.equal(q.nativeLateReceipts, 0);
+});
+
+test('the first lazy native admission keeps both observers on later real receipts', () => {
+  const core = {
+    feed(tag) {
+      this.feed = (next) => next % 2;
+      return this.feed(tag);
+    },
+  };
+  const seen = [[], []];
+  for (const observer of seen) {
+    wrapNativeExport(core, 'feed', (call, [tag]) => {
+      const result = call(tag);
+      observer.push([tag, result]);
+      return result;
+    });
+  }
+  assert.deepEqual([core.feed(14), core.feed(15), core.feed(16)], [0, 1, 0]);
+  assert.deepEqual(seen[0], [
+    [14, 0],
+    [15, 1],
+    [16, 0],
+  ]);
+  assert.deepEqual(seen[0], seen[1]);
 });
