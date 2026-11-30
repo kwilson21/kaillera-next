@@ -15,6 +15,14 @@ from statistics import mean
 REGRESSION_EPOCHS = 22
 REGRESSION_SEED = 30271
 MAX_PAIRED_FPS_DROP = 2
+LAB_MARGINS = {
+    "minMedianInputGainMs": 25,
+    "maxFpsDrop": MAX_PAIRED_FPS_DROP,
+    "maxCaptureP95GapIncreaseMs": 2,
+    "maxMissedCallbackShareIncrease": 0.005,
+    "maxStallShareIncrease": 0.01,
+    "maxReplayStepsPerSecondIncrease": 8,
+}
 
 
 def safe_reduction(window, frames, replay_fraction=1.0):
@@ -325,6 +333,35 @@ def paired_timing_changes(shadow, applied, requested):
     return changes
 
 
+def check_lab_margins(row):
+    checks = {
+        "fps": row["worstFpsChange"] >= -LAB_MARGINS["maxFpsDrop"],
+        "stallShare": row["stallShareChange"] <= LAB_MARGINS["maxStallShareIncrease"],
+        "replayStepsPerSecond": row["replayRateChange"]
+        <= LAB_MARGINS["maxReplayStepsPerSecondIncrease"],
+    }
+    for role in ("host", "guest"):
+        input_gain = row["inputTimingGainMs"][role]["p50Ms"]
+        presentation = row["presentationTimingChange"][role]
+        missed_share = presentation["missedCallbackShare"]
+        checks[f"{role}.medianInputTime"] = (
+            input_gain >= LAB_MARGINS["minMedianInputGainMs"]
+        )
+        checks[f"{role}.captureP95Gap"] = (
+            presentation["p95GapMs"] <= LAB_MARGINS["maxCaptureP95GapIncreaseMs"]
+        )
+        checks[f"{role}.missedCallbackShare"] = (
+            None
+            if missed_share is None
+            else missed_share <= LAB_MARGINS["maxMissedCallbackShareIncrease"]
+        )
+    return {
+        "passed": all(checks.values()),
+        "exceeded": [measure for measure, passed in checks.items() if passed is False],
+        "missing": [measure for measure, passed in checks.items() if passed is None],
+    }
+
+
 def paired_live_trials(matrix):
     if matrix.get("version") != 2 or matrix.get("quality_windows"):
         raise ValueError("use a version 2 startup-selector matrix")
@@ -384,10 +421,13 @@ def paired_live_trials(matrix):
                     else "measured-reduction"
                 ),
             )
+            if gain > 0 and len(requested_timing) == 2:
+                row["labMargins"] = check_lab_margins(row)
         rows.append(row)
     return {
         "startupFixture": startup_fixture,
         "maxPairedFpsDrop": MAX_PAIRED_FPS_DROP,
+        "labMarginLimits": LAB_MARGINS,
         "counts": dict(Counter(row["status"] for row in rows)),
         "pairs": rows,
     }
