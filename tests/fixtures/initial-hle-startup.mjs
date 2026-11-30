@@ -73,7 +73,9 @@ function page(slot) {
     let _lockstepStartStateKind=null, message=null;
     const logs=[], errors=[];
     const _syncLog=s=>logs.push(s),setStatus=s=>{if(s.startsWith('Sync failed'))errors.push(s)};
-    const _logAudioDump=()=>{},_checkAiInvariant=()=>{},_clearPendingCInputs=()=>{},recaptureManualRunner=()=>{};
+    const _logAudioDump=()=>{},_checkAiInvariant=()=>{},_clearPendingCInputs=()=>{};
+    const recaptureManualRunner=(_mod,reason)=>{if(reason==='kn-sync-write')throw Error('resync fixture boundary')};
+    let _frameNum=0; const _hasKnSync=true,_checkpoint=null;
     const waitForSmashTitleState=async()=>{},_recordStartCohortIfMissing=()=>{},_clearInputsForNewMatch=()=>{};
     const checkAllLockstepReady=()=>{},_markInitialStateReady=()=>{_phase=PHASE_LOCKSTEP_READY};
     const _retryHostState=()=>{errors.push('unexpected host startup retry')},performance={now:()=>0};
@@ -91,11 +93,22 @@ function page(slot) {
     ${capture}
     ${send}
     ${receive}
+    ${slice('  const applySyncState = (', '  // -- Init / Stop API')}
 
     globalThis.capture=async()=>{await sendInitialState();return {message, errors}};
     globalThis.receive=handleSaveStateMsg;
     globalThis.start=()=>{ ${launch} };
     globalThis.hle=()=>_captureHleState(mod);
+    globalThis.words=()=>_captureHiddenStateWords(mod);
+    globalThis.seedWords=marker=>{const words=_captureHiddenStateWords(mod);words[13]=marker;
+      if(!_restoreHiddenStateWords(mod,words,'fixture seed'))throw Error('native hidden seed failed');};
+    globalThis.extras=()=>_captureResyncExtras(mod);
+    globalThis.wire=(extras,transport)=>transport==='channel'
+      ? _resyncExtrasFromText(_resyncExtrasText(extras))
+      : _resyncExtrasFromFields(_resyncExtrasFields(extras));
+    globalThis.resync=(bytes,extras)=>{ensureSyncBuffer();try {applySyncState(bytes,0,false,0,extras)}
+      catch(e){if(e.message!=='resync fixture boundary')throw e;return}
+      throw Error('resync did not reach runner recapture');};
     globalThis.seed=marker=>{const old=_captureHleState(mod);old[5]=marker;
       if(!_restoreHleState(mod,old,'fixture seed'))throw Error('native seed failed'); };
     globalThis.result=()=>({logs,errors,kind:_lockstepStartStateKind});
@@ -150,3 +163,31 @@ test('the initial native KNS4 wire state restores HLE before hidden words and FI
   const wrongSize = { ...message, hle: Buffer.from([99]).toString('base64') };
   assert.equal((await startWith(wrongSize, 2, 147)).hle()[5], 147);
 });
+
+// The same native sidecars also travel with an in-match resync. Separate
+// instances ensure a missing sidecar cannot pass by reading the host's memory.
+for (const transport of ['channel', 'socket']) {
+  test(`resync ${transport} transfers native hidden and HLE state between peers`, async () => {
+    const host = page(0);
+    const guest = page(1);
+    host.seed(19);
+    guest.seed(201);
+    host.seedWords(0);
+    guest.seedWords(1);
+    const { message } = await host.capture();
+    const extras = host.wire(host.extras(), transport);
+    await guest.receive(message);
+    guest.start();
+    // Recreate the old peer-local sidecars immediately before the resync.
+    guest.seed(201);
+    guest.seedWords(1);
+    assert.notEqual(guest.words()[13], host.words()[13]);
+    assert.notEqual(digest(guest.hle()), digest(host.hle()));
+    // Without the sidecars, the same native write leaves the guest's HLE.
+    guest.resync(Buffer.from(message.data, 'base64'), null);
+    assert.notEqual(digest(guest.hle()), digest(host.hle()));
+    guest.resync(Buffer.from(message.data, 'base64'), extras);
+    assert.equal(digest(guest.hle()), digest(host.hle()));
+    assert.deepEqual([...guest.words()], [...host.words()]);
+  });
+}
