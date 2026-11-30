@@ -99,6 +99,7 @@ TRIAL_SOURCES = (
     "tests/adaptive-delay-policy.mjs",
     "web/src/play/delay-recommendation.ts",
     "tests/legacy-gameplay-quality.mjs",
+    "tests/quality-observer-script.mjs",
     "web/src/page/gameplay-quality.ts",
 )
 CONFIGS = {

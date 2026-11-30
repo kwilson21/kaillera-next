@@ -195,6 +195,7 @@
  *   KN_URL must reach the same game server from both machines. Use the same
  *   Playwright version on both. The runner uploads KN_ROM to the browsers.
  * BATTLE_SEED fixes the generated battle inputs for repeated comparisons.
+ * BENCH_GAMEPLAY_QUALITY=1 with tickProfile=1 records a GQI v1 battle window for every seeded local player.
  * BENCH_EXECUTION_TIMING=1 with tickProfile=1 uses that seed on each local
  * Chromium link. It records renderer replay CPU and checkpoint capture CPU
  * per player. Setup and battle checkpoint costs use separate windows.
@@ -232,6 +233,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { requireCurrentBundle } from './bundle-check.mjs';
+import { buildQualityObserver } from './quality-observer-script.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
 import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
 import { catchUpHoleInput } from './directional-input-gate.mjs';
@@ -254,6 +256,7 @@ const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_GAMEPLAY_QUALITY = process.env.BENCH_GAMEPLAY_QUALITY === '1';
 const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
@@ -333,7 +336,8 @@ if (
     BATTLE_SEED > 0xffffffff)
 )
   fail('BENCH_DELAY_POLICY needs a loopback mesh and an unsigned 32-bit BATTLE_SEED');
-if (BENCH_PACKET_RELAY && !BENCH_DELAY_POLICY) fail('BENCH_PACKET_RELAY needs a loopback delay trial');
+if (BENCH_PACKET_RELAY && !BENCH_DELAY_POLICY && !BENCH_GAMEPLAY_QUALITY)
+  fail('BENCH_PACKET_RELAY needs a loopback delay or gameplay quality trial');
 if (BENCH_DELAY_FIXTURE && !(BENCH_DELAY_POLICY && LATE_JOIN && STARTERS === 2))
   fail('BENCH_DELAY_FIXTURE needs a loopback three-player late-join delay trial');
 if (![2, 3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 2, 3, or 4`);
@@ -361,6 +365,15 @@ if (
 ) {
   fail('BENCH_EXECUTION_TIMING needs seeded Chromium players on loopback with tickProfile=1');
 }
+if (
+  BENCH_GAMEPLAY_QUALITY &&
+  (REMOTE_BROWSER ||
+    BATTLE_SEED === null ||
+    !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
+    new URLSearchParams(QUERY.replace(/^&/, '')).get('tickProfile') !== '1')
+)
+  fail('BENCH_GAMEPLAY_QUALITY requires a local seeded mesh with tickProfile=1');
+const qualityScript = BENCH_GAMEPLAY_QUALITY && buildQualityObserver();
 if (!!REMOTE_BROWSER !== remoteSlots.size > 0)
   fail('REMOTE_BROWSER and REMOTE_SLOTS are both required for a split-host run');
 if (
@@ -493,6 +506,7 @@ for (const [name, browser] of browsers) {
 const mkPage = async (slot, browser) => {
   const name = `P${slot + 1}`;
   const ctx = await browser.newContext({ viewport: { width: 960, height: 720 } });
+  if (qualityScript) await ctx.addInitScript({ content: qualityScript });
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(executionRoles[slot])}, true);`,
@@ -503,7 +517,7 @@ const mkPage = async (slot, browser) => {
     lat: LAT,
     jitter: JITTER,
     kbps: LINK_KBPS,
-    seed: BENCH_DELAY_POLICY || BENCH_EXECUTION_TIMING ? (BATTLE_SEED + slot) >>> 0 : null,
+    seed: BENCH_DELAY_POLICY || BENCH_EXECUTION_TIMING || BENCH_GAMEPLAY_QUALITY ? (BATTLE_SEED + slot) >>> 0 : null,
     forceRelay: BENCH_PACKET_RELAY,
   });
   if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect' && name === 'P1') {
@@ -971,12 +985,19 @@ const recovery = {
 };
 const battleStart = await Promise.all(
   pages.map((page) =>
-    page.evaluate(() => {
-      if (window.__knTickProfile) window.__knTickProfile.length = 0;
-      window.NetplayRollback.resetCanvasCadence();
+    page.evaluate((quality) => {
+      const rb = window.NetplayRollback;
+      // Historical GQI needs the last pre-window tick as its rolling buffer cursor.
+      if (window.__knTickProfile && (!quality || rb.getGameplayQuality)) window.__knTickProfile.length = 0;
+      rb.resetCanvasCadence();
       window.__knBenchmarkExecution?.arm();
-      return { frame: window.__mesh.lastR, at: performance.now() };
-    }),
+      const at = performance.now();
+      if (quality) {
+        window.__mesh.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, at);
+        window.__mesh.qualityStart = at;
+      }
+      return { frame: window.__mesh.lastR, at };
+    }, BENCH_GAMEPLAY_QUALITY),
   ),
 );
 const tBattle = Date.now();
@@ -1733,39 +1754,46 @@ await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - (Date.now() - tBat
 // Collect, then compare every guest with the host.
 const P = await Promise.all(
   pages.map(async (p) => ({
-    ...(await p.evaluate(() => ({
-      checkpoint: window.__meshCheckpoint?.() ?? null,
-      recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
-      battleEnd: { frame: window.__mesh.lastR, at: performance.now() },
-      executionWindow: window.__knBenchmarkExecution?.stop(),
-      tickProfile: window.__knTickProfile?.length ? window.knTickProfileSummary(1200) : null,
-      canvasCadence: window.NetplayRollback.getCanvasCadence(),
-      screenSize: (() => {
-        const options = window.EJS_emulator?.gameManager?.getCoreOptions?.();
-        return options?.match(/^mupen64plus-43screensize\|(\d+x\d+);/m)?.[1] ?? null;
-      })(),
-      nativeInputs: window.__knNativeInputObserver?.export() ?? null,
-      missingRecipientWire: window.__meshMissingRecipient ?? null,
-      rosterHold: window.__meshRosterHold ?? null,
-      missingInputs: window.__meshMissingInputs ?? 0,
-      hashes: { ...(window.__meshDroppedSnapshot?.hashes ?? {}), ...window.__mesh.hashes },
-      rdram: window.__mesh.rdram,
-      dropNotifications: (window.__knEvents ?? []).filter((e) => e.meta?.kind === 'dropped-by-host').length,
-      preDropHashes: window.__meshDroppedSnapshot?.hashes ?? {},
-      preDropHashCount: Object.keys(window.__meshDroppedSnapshot?.hashes ?? {}).length,
-      inBattleAt: window.__meshDroppedSnapshot?.inBattleAt ?? window.__mesh.inBattleAt,
-      lastR: window.__mesh.lastR,
-      activeRoster: window.NetplayRollback.getDebugState()?.activeRoster,
-      hashLag: window.__knHashLag ?? null,
-      ticksWithoutLag: window.__mesh.ticksWithoutLag,
-      // Who the battle state says is playing: each player's kind (0 = human)
-      // and fighter, the bytes at +2 and +3 of its 0x74-byte entry from
-      // 0x800A4D28 (gSCManagerTransferBattleState's players, web/src/address-maps.ts).
-      fighters: [0, 1, 2, 3].map((i) => {
-        const w = window.NetplayRollback.readRdram32(0x800a4d28 + 0x74 * i);
-        return { kind: (w >>> 8) & 0xff, fkind: w & 0xff };
-      }),
-    }))),
+    ...(await p.evaluate(() => {
+      const at = performance.now();
+      const start = window.__mesh.qualityStart;
+      const ticks = window.__knTickProfile ?? [];
+      const measured = start === undefined ? ticks.length : ticks.filter((tick) => tick.at >= start).length;
+      return {
+        checkpoint: window.__meshCheckpoint?.() ?? null,
+        recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
+        battleEnd: { frame: window.__mesh.lastR, at },
+        ...(start !== undefined && { gameplayQuality: window.__mesh.finishQuality(at) }),
+        executionWindow: window.__knBenchmarkExecution?.stop(),
+        tickProfile: measured ? window.knTickProfileSummary(Math.min(1200, measured)) : null,
+        canvasCadence: window.NetplayRollback.getCanvasCadence(),
+        screenSize: (() => {
+          const options = window.EJS_emulator?.gameManager?.getCoreOptions?.();
+          return options?.match(/^mupen64plus-43screensize\|(\d+x\d+);/m)?.[1] ?? null;
+        })(),
+        nativeInputs: window.__knNativeInputObserver?.export() ?? null,
+        missingRecipientWire: window.__meshMissingRecipient ?? null,
+        rosterHold: window.__meshRosterHold ?? null,
+        missingInputs: window.__meshMissingInputs ?? 0,
+        hashes: { ...(window.__meshDroppedSnapshot?.hashes ?? {}), ...window.__mesh.hashes },
+        rdram: window.__mesh.rdram,
+        dropNotifications: (window.__knEvents ?? []).filter((e) => e.meta?.kind === 'dropped-by-host').length,
+        preDropHashes: window.__meshDroppedSnapshot?.hashes ?? {},
+        preDropHashCount: Object.keys(window.__meshDroppedSnapshot?.hashes ?? {}).length,
+        inBattleAt: window.__meshDroppedSnapshot?.inBattleAt ?? window.__mesh.inBattleAt,
+        lastR: window.__mesh.lastR,
+        activeRoster: window.NetplayRollback.getDebugState()?.activeRoster,
+        hashLag: window.__knHashLag ?? null,
+        ticksWithoutLag: window.__mesh.ticksWithoutLag,
+        // Who the battle state says is playing: each player's kind (0 = human)
+        // and fighter, the bytes at +2 and +3 of its 0x74-byte entry from
+        // 0x800A4D28 (gSCManagerTransferBattleState's players, web/src/address-maps.ts).
+        fighters: [0, 1, 2, 3].map((i) => {
+          const w = window.NetplayRollback.readRdram32(0x800a4d28 + 0x74 * i);
+          return { kind: (w >>> 8) & 0xff, fkind: w & 0xff };
+        }),
+      };
+    })),
     sync: await syncLogOf(p, RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect'),
   })),
 );
@@ -2787,7 +2815,7 @@ const summary = {
   requestedScreenSize: SCREEN_SIZE,
   screenSize: H.screenSize,
   screenSizes: P.map((peer) => peer.screenSize),
-  battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence }, slot) => {
+  battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence, gameplayQuality }, slot) => {
     const start = battleStart[slot];
     const elapsed = battleEnd.at - start.at;
     const frames = battleEnd.frame - start.frame;
@@ -2796,6 +2824,7 @@ const summary = {
       gameFps: elapsed > 0 && frames >= 0 ? Number(((frames * 1000) / elapsed).toFixed(1)) : null,
       frames,
       seconds: Number((elapsed / 1000).toFixed(2)),
+      ...(BENCH_GAMEPLAY_QUALITY && { gameplayQuality }),
       tickProfile,
       canvasCadence,
     };
@@ -2826,7 +2855,18 @@ if (SCREEN_SIZE && summary.screenSizes.some((size) => size !== SCREEN_SIZE)) {
   fail(`SCREEN_SIZE=${SCREEN_SIZE} not applied on every peer: ${JSON.stringify(summary.screenSizes)}`);
 }
 
+const qualityFailed =
+  BENCH_GAMEPLAY_QUALITY &&
+  summary.battlePerformance.some(
+    ({ gameplayQuality: q, seconds }) =>
+      q?.version !== 1 ||
+      !Number.isFinite(q.score) ||
+      !Number.isFinite(q.durationMs) ||
+      Math.abs(q.durationMs - 1000 * seconds) > 50,
+  );
+if (qualityFailed) console.log('BENCH_GAMEPLAY_QUALITY requires a complete GQI v1 battle window on every player');
 const failed =
+  qualityFailed ||
   (BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer)) ||
   dropLinkProblems.length > 0 ||
   missingProblems.length > 0 ||
