@@ -49,6 +49,7 @@ TRAINING = {
     "hiddenUnits": 8,
     "treeDepth": 3,
 }
+NATIVE_FINE_TUNING = {"version": 1, "epochs": 12, "learningRate": 0.012}
 
 
 def observation_features(observation, fast_frame_gaps=False):
@@ -84,7 +85,7 @@ def observation_features(observation, fast_frame_gaps=False):
         )
         if (
             all(type(value) is int for value in (seen, missing, longest))
-            and 12 <= seen
+            and seen >= 12
             and 0 <= longest <= missing
             and seen + missing <= 1200
         ):
@@ -211,7 +212,25 @@ def dot(a, b):
     return sum(x * y for x, y in zip(a, b, strict=True))
 
 
-def fit_dense(rows, hidden_units, feature_count=len(FEATURES)):
+def dense_training_batches(rows, native_rows, rng):
+    batch = list(rows)
+    for epoch in range(TRAINING["epochs"]):
+        rng.shuffle(batch)
+        yield batch, 0.033 / (1 + epoch / 9)
+    if not native_rows:
+        return
+    for _ in range(NATIVE_FINE_TUNING["epochs"]):
+        # Give each measured window one update per epoch and rehearse synthetic
+        # cases so a small lab panel cannot replace all of the earlier coverage.
+        synthetic = rng.sample(rows, min(len(rows), len(native_rows)))
+        batch = [*native_rows, *synthetic]
+        rng.shuffle(batch)
+        yield batch, NATIVE_FINE_TUNING["learningRate"]
+
+
+def fit_dense(rows, hidden_units, feature_count=None, *, native_rows=()):
+    if feature_count is None:
+        feature_count = len(FEATURES)
     rng = Random(TRAINING["seed"])
     hidden = [
         [rng.uniform(-0.15, 0.15) for _ in range(feature_count + 1)]
@@ -221,11 +240,8 @@ def fit_dense(rows, hidden_units, feature_count=len(FEATURES)):
         [rng.uniform(-0.15, 0.15) for _ in range((hidden_units or feature_count) + 1)]
         for _ in range(WIDTH)
     ]
-    training_rows = list(rows)
-    for epoch in range(TRAINING["epochs"]):
-        rng.shuffle(training_rows)
-        rate = 0.033 / (1 + epoch / 9)
-        for x, label in training_rows:
+    for batch, rate in dense_training_batches(rows, native_rows, rng):
+        for x, label in batch:
             x = (*x, 1)
             z = [max(0, dot(weights, x)) for weights in hidden]
             inputs = (*z, 1) if hidden else x
@@ -527,16 +543,36 @@ def browser_observation(observation):
     }
 
 
+def training_rows(sessions, fast_frame_gaps, *, reject_device_pressure=False):
+    return [
+        (values, CLASSES.index(window["grade"]))
+        for session in sessions
+        if not session["deviceControl"]
+        for window in session["windows"]
+        if window["grade"]
+        and (values := observation_features(window["observation"], fast_frame_gaps))
+        is not None
+        and (not reject_device_pressure or values[-1] < 0.8)
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--matrix", type=Path, action="append", default=[])
     parser.add_argument("--train-native-matrix", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--fine-tune-native",
+        action="store_true",
+        help="pretrain dense models on synthetic data, then fine-tune on measured and synthetic windows",
+    )
     parser.add_argument("--browser-cases", action="store_true")
     parser.add_argument("--fast-frame-gaps", action="store_true")
     parser.add_argument("--cadence-floor", type=float, default=45)
     args = parser.parse_args()
+    if args.fine_tune_native and not args.train_native_matrix:
+        parser.error("native fine-tuning requires a native training matrix")
     data = args.dataset.read_bytes()
     dataset = json.loads(data)
     if dataset["version"] != 1:
@@ -570,6 +606,7 @@ def main():
     ):
         parser.error("development and test must use disjoint link families")
     fit_sessions = development
+    native_rows = []
     train_matrices = {}
     if args.train_native_matrix:
         if not args.matrix:
@@ -588,7 +625,7 @@ def main():
             parser.error(
                 "native training and holdout need matching fixtures and disjoint battle seeds"
             )
-        fit_sessions = [
+        native_sessions = [
             session
             for path in args.train_native_matrix
             for session in live_sessions(path)
@@ -601,27 +638,37 @@ def main():
             "trainingSeeds": sorted(fit_seeds),
             "holdoutSeeds": sorted(test_seeds),
         }
-    rows = [
-        (values, CLASSES.index(window["grade"]))
-        for session in fit_sessions
-        if not session["deviceControl"]
-        for window in session["windows"]
-        if window["grade"]
-        and (
-            values := observation_features(window["observation"], args.fast_frame_gaps)
+        native_rows = training_rows(
+            native_sessions, args.fast_frame_gaps, reject_device_pressure=True
         )
-        is not None
-        and (not args.train_native_matrix or values[-1] < 0.8)
-    ]
+        if not native_rows:
+            parser.error("no eligible native training windows")
+        if not args.fine_tune_native:
+            fit_sessions = native_sessions
+    rows = (
+        native_rows
+        if native_rows and not args.fine_tune_native
+        else training_rows(development, args.fast_frame_gaps)
+    )
     if not rows:
         parser.error("no eligible training windows")
+    fine_tuning_rows = native_rows if args.fine_tune_native else ()
+    if fine_tuning_rows:
+        train_matrices["nativeFineTune"] = {
+            **NATIVE_FINE_TUNING,
+            "models": ["linear_int", "neural_int"],
+            "nativeRowsPerEpoch": len(fine_tuning_rows),
+            "syntheticRowsPerEpoch": min(len(rows), len(fine_tuning_rows)),
+        }
     models = {
         "delay_label": {},
         "statistical": {},
         "lookup": fit_lookup(rows),
         "tree": fit_tree(rows, TRAINING["treeDepth"]),
-        "linear_int": fit_dense(rows, 0, len(features)),
-        "neural_int": fit_dense(rows, TRAINING["hiddenUnits"], len(features)),
+        "linear_int": fit_dense(rows, 0, len(features), native_rows=fine_tuning_rows),
+        "neural_int": fit_dense(
+            rows, TRAINING["hiddenUnits"], len(features), native_rows=fine_tuning_rows
+        ),
     }
     if args.fast_frame_gaps:
         models["statistical_cadence"] = {"minFps": args.cadence_floor}
@@ -655,7 +702,7 @@ def main():
     }
     if args.train_native_matrix:
         result["trainingClassSupport"] = dict(
-            Counter(CLASSES[label] for _, label in rows)
+            Counter(CLASSES[label] for _, label in native_rows)
         )
     if real:
         result["realMatrixSha256"] = [

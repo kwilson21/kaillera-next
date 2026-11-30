@@ -354,7 +354,21 @@ At four frames with dual input, holding every 150th ordered message by 5.6 secon
 
 The pacing rule checks fast delivery and forward progress before using a long ordered gap as a severity signal. It requires the existing 48 Hz cadence on both measures, a normal step p95 within one frame, and fast-frame delivery within the seven-frame rollback limit. The probe bounds silence at both window edges and between advancing fast tags. Duplicate and reordered older tags do not extend coverage. Observations with no timing bound retain the ordered-gap grade. The deadline rule provides the comparison.
 
-Before adding the boundary check, the pacing correction matched both outcomes for seed 6898, retained 7/12 on the earlier severity panels, and withheld all four device controls. The same candidate returned Excellent in the host shadow for seed 6900. The peers matched all 2,167 finalized frames. Another browser match shared the machine, so this run is excluded from timing comparisons. The saved observations predate the new boundary measurement.
+Before adding the boundary check, the pacing correction matched both outcomes for seed 6898, retained 7/12 on the earlier severity panels, and withheld all four device controls. With the boundary check, seed 6902 measured an ordered gap of 5.62 seconds and maximum fast-input silence of 28.4 ms on the host and 32.1 ms on the guest. The host shadow reported Excellent and both peers matched all 2,170 finalized frames. Another browser match shared the machine, so the result stays outside timing comparisons.
+
+### Mixed training
+
+Run the evaluator with `--train-native-matrix` for measured-only fitting. Add `--fine-tune-native` to pretrain the linear and neural models on synthetic windows, then run 12 epochs at a learning rate of 0.012. Each epoch uses every eligible measured window once and samples up to that many synthetic windows without replacement. Use `--matrix` for a separate measured panel. The evaluator requires matching lab fixtures and disjoint battle seeds, and records the matrix digests, example counts and training parameters with each artifact.
+
+Fit on seed 6823 and score 6824. Fit on 6846 and score 6847, then reverse that split. The fits used 10, 6 and 6 measured training windows. The three scoring panels contained 22 graded windows and six device controls. These existing lab panels support a development comparison. They cover one physical host and contain no graded Unstable windows.
+
+| Training | Integer linear correct | Integer neural correct | Device controls withheld |
+| --- | ---: | ---: | ---: |
+| Synthetic only | 6/22 | 8/22 | 0/6 for both |
+| Measured only | 10/22 | 8/22 | 0/6 for both |
+| Mixed fine-tuning | 6/22 | 8/22 | 0/6 for both |
+
+Mixed fine-tuning lowered Brier error versus synthetic-only training in all three panels for both models, with the same aggregate accuracy. The pacing rule scored 15/22 and withheld all six device controls. Keep it in shadow. As more eligible measured matches accumulate, compare the three fits on a fresh held-out panel split by device and impairment family. Continue using synthetic outages for targeted stress tests.
 
 ### Local classifier shadow
 

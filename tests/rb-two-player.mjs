@@ -709,6 +709,7 @@
 
  */
 import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
+import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -724,6 +725,8 @@ import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
+import { installMixedBattleInput } from './mixed-battle-input.mjs';
+import { watchCompositedFrames } from './composited-frames.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
@@ -761,6 +764,11 @@ for (const [name, seed] of Object.entries({ NETWORK_SEED, BATTLE_SEED })) {
   }
 }
 const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
+const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1';
+if (mixedBattle && (!NETWORK_BASELINE || BATTLE_SEED === null))
+  throw new Error('Mixed battle inputs require a seeded network baseline');
+const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
+if (benchNeural && !NETWORK_BASELINE) throw new Error('Predictor comparisons require a loopback network baseline');
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
@@ -858,6 +866,12 @@ const FREEZE_MS = FREEZE_HOST_MS || FREEZE_GUEST_MS;
 const OUT = process.env.OUT || '/tmp/two-player';
 const HOST_BROWSER = process.env.HOST_BROWSER || 'chromium';
 const GUEST_BROWSER = process.env.GUEST_BROWSER || 'chromium';
+const measureCompositor = process.env.BENCH_COMPOSITED_FRAMES === '1';
+if (
+  measureCompositor &&
+  (BATTLE_SECONDS > 30 || !NETWORK_BASELINE || HOST_BROWSER !== 'chromium' || GUEST_BROWSER !== 'chromium')
+)
+  throw new Error('Compositor capture requires two Chromium peers and a network baseline of at most 30 seconds');
 const CHROMIUM_GPU = process.env.CHROMIUM_GPU === '1';
 if (CHROMIUM_GPU && !(NETWORK_BASELINE && (HOST_BROWSER === 'chromium' || GUEST_BROWSER === 'chromium')))
   throw new Error('CHROMIUM_GPU needs a Chromium network baseline');
@@ -895,6 +909,11 @@ const START_SILENT = process.env.START_SILENT === '1';
 const START_HIDDEN = process.env.START_HIDDEN === '1';
 const START_LOST = process.env.START_LOST === '1' || START_HIDDEN;
 const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
+const BENCH_RECONNECT_TIMING = process.env.BENCH_RECONNECT_TIMING === '1';
+if (BENCH_RECONNECT_TIMING && !(NETWORK_BASELINE && MODE === 'rollback' && DROP_PEER_MS > 0)) {
+  throw new Error('BENCH_RECONNECT_TIMING needs a loopback Rollback peer reconnect trial');
+}
+let reconnectInputTiming = null;
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
@@ -1771,8 +1790,12 @@ const resyncExtrasProbeInitScript = () => {
     });
     around('_kn_set_frame', (call, args) => {
       if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
+      const audit = wrote && window.__tp?.captureReconnectRewind;
+      const before = audit ? m._kn_get_frame() : null;
       wrote = false;
-      return call(...args);
+      const result = call(...args);
+      if (audit && m._kn_get_frame() === args[0]) audit(before, args[0]);
+      return result;
     });
     P.wrapped = true;
   };
@@ -2010,6 +2033,7 @@ const mkPage = async (
   });
   if (BATTLE_SEED !== null) {
     const seed = (BATTLE_SEED + Number(name === 'guest')) >>> 0;
+    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, seed);
     await ctx.addInitScript({ content: `window.__knBattleRandom = (${createSeededRandom})(${seed});` });
   }
   if (throttleHz) await ctx.addInitScript(throttleInitScript, { hz: throttleHz, display: throttleDisplay });
@@ -2104,6 +2128,11 @@ const guest = await mkPage(guestBrowser, 'guest', {
 });
 // LOSE_INPUTS_BEFORE_FALLBACK re-arms the host's transport through knDiag,
 // which exists only with ?knDiag (it turns on nothing else).
+if (benchNeural) {
+  await Promise.all(
+    [host, guest].map((page) => page.addInitScript(() => localStorage.setItem('kn-neural-prediction', '1'))),
+  );
+}
 const QUALITY_QUERY = BENCH_QUALITY_SHADOW ? '&tickProfile=1' : '';
 const containsShadowGrade = (data) =>
   typeof data === 'string' && /"grade"\s*:\s*"(Excellent|Good|Fair|Poor|Unstable)"/.test(data);
@@ -2625,6 +2654,11 @@ const install = async (p, role) => {
         if (W.inBattleAt < 0) W.inBattleAt = f;
         // SYNC_FOLLOW_UP: the test sets this page's input itself for a while.
         if (window.__knInputOverride) return window.__knInputOverride(f);
+        if (window.__knMixedBattleInput) {
+          const input = window.__knMixedBattleInput(f - W.inBattleAt);
+          W.inputTiming?.observe(f, (input.buttons & 1) !== 0);
+          return input;
+        }
         if (f >= until) {
           const r = battleRandom();
           held = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
@@ -2718,6 +2752,7 @@ const install = async (p, role) => {
 };
 await install(host, 'host');
 await install(guest, 'guest');
+if (BENCH_RECONNECT_TIMING) await Promise.all([host, guest].map((page) => page.evaluate(installReconnectHashAudit)));
 
 // #62 repro: click through the toolbar "more" menu into the feedback form
 // and back out. Fire-and-forget from setTimeout callers below — a click
@@ -2751,6 +2786,7 @@ const scheduleClickRound = (delayMs, roundLabel) => {
 const tb = Date.now();
 const MENU_MS = Number(process.env.MENU_SECONDS || 600) * 1000;
 let lastLog = 0;
+let finishCompositor;
 let inBattle = false;
 let desyncGuestStocksBase = -1; // DESYNC_GUEST: the map's address of P1's stock count
 let desyncGuestAt = -1; // DESYNC_GUEST: the guest's frame when its stock count was changed
@@ -2876,6 +2912,7 @@ for (;;) {
   await host.waitForTimeout(1000);
 }
 if (inBattle) {
+  if (measureCompositor) finishCompositor = await watchCompositedFrames(host, guest);
   if (BENCH_GUEST_CPU_RATE > 1) {
     const devtools = await guest.context().newCDPSession(guest);
     await devtools.send('Emulation.setCPUThrottlingRate', { rate: BENCH_GUEST_CPU_RATE });
@@ -3095,6 +3132,14 @@ if (inBattle) {
       DROP_PEER_MS + DROP_PEER_RECOVER_MS + 30000,
     );
     console.log(`DROP_PEER_MS: guest resynced after the reconnect: ${reconnected} (${Date.now() - started} ms)`);
+    if (BENCH_RECONNECT_TIMING && reconnected) {
+      // The receiver may apply in the same task as the first input; allow one forward tick.
+      await host.waitForTimeout(80);
+      const [hostTiming, guestTiming] = await Promise.all(
+        [host, guest].map((page) => page.evaluate(readReconnectInputTiming)),
+      );
+      reconnectInputTiming = { host: hostTiming, guest: guestTiming };
+    }
     await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
     if (CATCH_UP_HOLE_MS > 0)
       dropPeer.holeDropped = await host.evaluate(() => window.__knInputsDroppedAfterOpen.slice());
@@ -3985,6 +4030,7 @@ if (inBattle) {
   }
 }
 
+const compositedFrames = await finishCompositor?.();
 const collect = (p, VISUAL_CHECK) =>
   p.evaluate((VISUAL_CHECK) => {
     const delayShadow = window.knDelayShadow?.();
@@ -4031,6 +4077,7 @@ const collect = (p, VISUAL_CHECK) =>
     const sync = window.NetplayRollback.exportSyncLog?.() || '';
     return {
       hashes: window.__tp.hashes,
+      reconnectRewinds: window.__tp.reconnectRewinds,
       // The lag this page read its hashes at, and each time its engine was
       // armed (tests/hash-lag.mjs).
       hashLag: window.__knHashLag ?? null,
@@ -5206,6 +5253,7 @@ const networkBaselineOf = (peer, fps) => {
   };
 };
 const summary = {
+  ...(BENCH_RECONNECT_TIMING && { reconnectInputTiming }),
   room,
   mode: MODE,
   // Lockstep: each page logged that it predicts nothing, and how often a
@@ -5355,6 +5403,13 @@ if (NETWORK_BASELINE) {
     guest: networkBaselineOf(G, gameFps.guest),
   };
   if (executionTiming) summary.networkBaseline.executionTiming = executionTiming;
+  if (mixedBattle) {
+    const [hostTape, guestTape] = await Promise.all(
+      [host, guest].map((page) => page.evaluate(() => window.__knMixedBattleReport())),
+    );
+    summary.networkBaseline.mixedBattle = { host: hostTape, guest: guestTape };
+  }
+  if (compositedFrames) summary.networkBaseline.compositedFrames = compositedFrames;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (browserQualityShadow)
     summary.networkBaseline.browserQualityShadow = { ...browserQualityShadow, shadowReportSent };
@@ -5417,6 +5472,11 @@ if (RESYNC_FAULT) summary[RESYNC_ONE_BACK ? 'resyncOneBack' : 'resyncSameFrame']
 if (unansweredSocketResyncReport) summary.unansweredSocketResync = unansweredSocketResyncReport;
 summary.resyncExtras = resyncExtrasReport;
 fs.writeFileSync(`${OUT}/hashes.json`, JSON.stringify({ H: H.hashes, G: G.hashes }));
+if (BENCH_RECONNECT_TIMING)
+  fs.writeFileSync(
+    `${OUT}/reconnect-rewinds.json`,
+    JSON.stringify({ host: H.reconnectRewinds, guest: G.reconnectRewinds }),
+  );
 fs.writeFileSync(`${OUT}/summary.json`, JSON.stringify(summary, null, 1));
 console.log(JSON.stringify(summary, null, 1));
 const recoveryNote = frozenRecoveryNote(
@@ -6237,6 +6297,9 @@ const presentationTimingFailed =
     ({ presentationTiming }) => presentationTiming?.status !== 'measuring' || presentationTiming.samples < 120,
   );
 if (presentationTimingFailed) console.log('BENCH_PRESENTATION_TIMING: both players need at least 120 valid samples');
+const neuralActivation = [H, G].map((peer) => peer.sync.includes('C-ROLLBACK input predictor=neural-beta'));
+if (benchNeural && !neuralActivation.every(Boolean))
+  console.error('The opted-in predictor did not activate on both peers');
 const executionTimingFailed = BENCH_EXECUTION_TIMING && (!executionTiming.host || !executionTiming.guest);
 if (executionTimingFailed) console.error('Incomplete execution trace or missing renderer thread clock');
 const inputTimingFailed =
@@ -6293,10 +6356,15 @@ const browserQualityShadowFailed =
     shadowReportSent ||
     [H.sync, G.sync].some(containsShadowGrade));
 if (browserQualityShadowFailed) console.log('BENCH_QUALITY_SHADOW: expected only a temporary host grade');
+const reconnectInputTimingFailed =
+  BENCH_RECONNECT_TIMING && !(reconnectInputTiming?.host && reconnectInputTiming.guest);
+if (reconnectInputTimingFailed) console.log('BENCH_RECONNECT_TIMING requires both reset-to-first-use windows');
 const failed =
   browserQualityShadowFailed ||
+  reconnectInputTimingFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
+  (benchNeural && !neuralActivation.every(Boolean)) ||
   executionTimingFailed ||
   inputTimingFailed ||
   arrivalDeadlinesFailed ||
