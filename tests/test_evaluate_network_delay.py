@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "evaluate_network_delay.py"
 SPEC = importlib.util.spec_from_file_location("evaluate_network_delay", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
@@ -63,6 +65,8 @@ def test_paired_browser_delays_require_shared_verified_starts():
             "exit": 0,
             "hashes": {
                 "battleCoverage": 1,
+                "battleFramesCompared": 600,
+                "battleSpan": 600,
                 "gameplayMismatches": 0,
                 "gameStateMismatches": 0,
             },
@@ -79,6 +83,7 @@ def test_paired_browser_delays_require_shared_verified_starts():
         }
 
     shadow = trial("selector-shadow", "shadow", 7, 7)
+    shadow["metrics"]["delayRecommendation"]["proposedFrames"] = 5
     applied = trial("selector-lab", "apply", 7, 5)
     matrix = {"version": 2, "trials": [shadow, applied]}
     (row,) = delay_eval.paired_live_trials(matrix)["pairs"]
@@ -96,3 +101,135 @@ def test_paired_browser_delays_require_shared_verified_starts():
     applied["metrics"]["guest"]["delayFrames"] = 5
     applied["hashes"]["gameplayMismatches"] = 1
     assert delay_eval.paired_live_trials(matrix)["counts"] == {"unverified": 1}
+
+
+def trial(mode, proposal=4):
+    delay = 6 if mode == "shadow" else proposal
+    peers = {
+        role: {
+            "delayFrames": delay,
+            "resyncs": 0,
+            "failedRollbacks": 0,
+            "gameFps": 60,
+            "profile": {"replaySteps": 5, "stallTicks": 0, "ticks": 600},
+            "windowMs": 10000,
+        }
+        for role in ("host", "guest")
+    }
+    return {
+        "config": "selector-shadow" if mode == "shadow" else "selector-lab",
+        "profile": "wide-jitter",
+        "seed": 6872,
+        "exit": 0,
+        "hashes": {
+            "battleCoverage": 1,
+            "battleFramesCompared": 600,
+            "battleSpan": 600,
+            "gameplayMismatches": 0,
+            "gameStateMismatches": 0,
+        },
+        "metrics": {
+            **peers,
+            "delayRecommendation": {
+                "mode": mode,
+                "autoFrames": 6,
+                "proposedFrames": proposal,
+                "appliedFrames": delay,
+            },
+            "inputTiming": {
+                "host": {
+                    "samples": 5,
+                    "unmatched": 0,
+                    "p50Ms": 100 if mode == "shadow" else 67,
+                    "p95Ms": 105 if mode == "shadow" else 72,
+                },
+                "guest": {
+                    "samples": 6,
+                    "unmatched": 0,
+                    "p50Ms": 101 if mode == "shadow" else 68,
+                    "p95Ms": 107 if mode == "shadow" else 75,
+                },
+            },
+            "presentationTiming": {
+                "host": {
+                    "status": "measuring",
+                    "samples": 200,
+                    "missedCallbacks": 4 if mode == "shadow" else 8,
+                    "burstCallbacks": 2 if mode == "shadow" else 3,
+                    "p95GapMs": 20 if mode == "shadow" else 23,
+                },
+                "guest": {
+                    "status": "measuring",
+                    "samples": 200,
+                    "missedCallbacks": 0,
+                    "burstCallbacks": 0,
+                    "p95GapMs": 19,
+                },
+            },
+        },
+    }
+
+
+def compare(*trials):
+    result = delay_eval.paired_live_trials(
+        {
+            "version": 2,
+            "input_timing": True,
+            "presentation_timing": True,
+            "trials": trials,
+        }
+    )
+    (pair,) = result["pairs"]
+    return pair
+
+
+def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
+    pair = compare(trial("shadow"), trial("apply"))
+    assert pair["status"] == "measured-reduction"
+    assert pair["savedFrames"] == 2
+    assert pair["inputTimingGainMs"] == {
+        "host": {"p50Ms": 33, "p95Ms": 33},
+        "guest": {"p50Ms": 33, "p95Ms": 32},
+    }
+    assert pair["presentationTimingChange"]["host"] == {
+        "p95GapMs": 3,
+        "missedCallbacks": 4,
+        "missedCallbackShare": pytest.approx(8 / 211 - 4 / 206),
+    }
+    assert pair["presentationTimingChange"]["guest"] == {
+        "p95GapMs": 0,
+        "missedCallbacks": 0,
+        "missedCallbackShare": 0,
+    }
+
+
+def test_matching_ordinary_delay_cannot_hide_different_proposals():
+    pair = compare(trial("shadow", proposal=6), trial("apply"))
+    assert pair["status"] == "different-proposal"
+    assert "savedFrames" not in pair
+    assert "inputTimingGainMs" not in pair
+
+
+@pytest.mark.parametrize(
+    "missing", ["coverage", "inputTiming", "presentationTiming", "unmatched"]
+)
+def test_incomplete_pairs_cannot_support_a_reduction(missing):
+    applied = trial("apply")
+    if missing == "coverage":
+        applied["hashes"].update(battleFramesCompared=2999, battleSpan=3000)
+    elif missing == "unmatched":
+        applied["metrics"]["inputTiming"]["guest"]["unmatched"] = 1
+    else:
+        del applied["metrics"][missing]["guest"]
+    assert compare(trial("shadow"), applied)["status"] == "unverified"
+
+
+def test_old_capture_totals_report_counts_without_estimating_a_share():
+    applied = trial("apply")
+    del applied["metrics"]["presentationTiming"]["host"]["burstCallbacks"]
+    pair = compare(trial("shadow"), applied)
+    assert pair["presentationTimingChange"]["host"] == {
+        "p95GapMs": 3,
+        "missedCallbacks": 4,
+        "missedCallbackShare": None,
+    }

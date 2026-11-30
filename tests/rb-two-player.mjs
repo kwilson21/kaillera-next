@@ -3970,6 +3970,7 @@ const collect = (p, VISUAL_CHECK) =>
           status: presentation.status,
           samples: presentation.samples,
           missedCallbacks: presentation.missedCallbacks,
+          burstCallbacks: presentation.burstCallbacks,
           recentSamples: presentation.recentSamples,
           p95GapMs: presentation.p95GapMs,
           maxGapMs: presentation.maxGapMs,
@@ -6163,10 +6164,17 @@ const inputTimingFailed =
   BENCH_INPUT_TIMING &&
   [H, G].some(({ inputTiming }, index) => {
     const baseline = index === 0 ? summary.networkBaseline.host : summary.networkBaseline.guest;
-    return (inputTiming?.samples ?? 0) < 5 || baseline.resyncs !== 0 || baseline.failedRollbacks !== 0;
+    return (
+      (inputTiming?.samples ?? 0) < 5 ||
+      inputTiming.unmatched !== 0 ||
+      baseline.resyncs !== 0 ||
+      baseline.failedRollbacks !== 0
+    );
   });
 if (inputTimingFailed)
-  console.log('BENCH_INPUT_TIMING: both players need at least five matched edges and a clean window');
+  console.log(
+    'BENCH_INPUT_TIMING: both players need at least five matched edges, no unmatched edges, and a clean window',
+  );
 const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
 const packetRelayFailed =
   packetRelayPaths &&
