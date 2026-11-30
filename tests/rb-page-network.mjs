@@ -380,7 +380,15 @@ export const networkInitScript = (
       const { socket, packet, record } = heldSocketRequests.shift();
       record.releasedAt = performance.now();
       record.replayDepth = replayDepthNow();
+      const logRows = () => window.NetplayRollback.exportSyncLog().trimEnd().split('\n');
+      const seqOf = (line) => Number(line.split('\t')[0]);
+      const before = seqOf(logRows().at(-1));
+      record.socketSendsBefore = window.__knResyncExtras?.socketSends.length ?? 0;
       realOnevent.call(socket, packet);
+      const received = logRows().filter(
+        (line) => seqOf(line) > before && /\treceived socket sync-request-full from /.test(line),
+      );
+      record.receiveSeq = received.length === 1 ? seqOf(received[0]) : null;
     }
   };
   window.__knReleaseSocketRequests = releaseHeldSocketRequests;
@@ -559,6 +567,9 @@ export const networkInitScript = (
             window.__knDropSocketAnswers--;
             window.__knSocketAnswersDropped.push(data.requestId ?? null);
             return this;
+          }
+          if (event === 'data-message' && data?.type === 'sync-state-socket') {
+            window.__knResyncExtras?.recordSocketSend(data);
           }
           return emit.call(this, event, data, ...rest);
         };
