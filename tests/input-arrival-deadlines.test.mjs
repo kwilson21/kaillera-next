@@ -4,11 +4,11 @@ import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
 
 function warm(p) {
   for (let i = 0; i < 10; i++) p.arrival(i, i * 16);
-  p.arm(35);
+  p.arm(35, 4);
 }
 
 test('scores a stored forecast only at its future first use; later history can fill a hole', () => {
-  const p = createArrivalDeadlineProbe();
+  const p = createArrivalDeadlineProbe(1);
   warm(p);
   p.arrival(14, 160);
   p.forward(9, 161);
@@ -26,7 +26,7 @@ test('scores a stored forecast only at its future first use; later history can f
 });
 
 test('excludes warmup, discontinuous use and overwritten receipt windows', () => {
-  const p = createArrivalDeadlineProbe();
+  const p = createArrivalDeadlineProbe(1);
   warm(p);
   p.forward(7, 160);
   assert.equal(p.summary(), null);
@@ -34,9 +34,36 @@ test('excludes warmup, discontinuous use and overwritten receipt windows', () =>
   p.forward(10, 200);
   p.forward(11, 220);
   assert.equal(p.summary(), null);
-  const q = createArrivalDeadlineProbe();
+  const q = createArrivalDeadlineProbe(1);
   warm(q);
   q.arrival(300, 1000);
   q.forward(10, 1000);
   assert.equal(q.summary(), null);
+});
+
+test('compares one and two earlier first uses for the exact same scored inputs', () => {
+  const p = createArrivalDeadlineProbe(1);
+  warm(p);
+  p.forward(10, 160);
+  p.forward(11, 176);
+  p.arrival(13, 185);
+  p.forward(12, 192);
+  p.forward(13, 208);
+  p.arrival(14, 220);
+  p.forward(14, 224);
+  p.forward(15, 240);
+  const result = p.summary();
+  assert.equal(result.version, 2);
+  assert.equal(result.scored, 3);
+  assert.equal(result.late, 1);
+  assert.deepEqual(result.earlierUse, [
+    { framesEarlier: 1, newlyLate: 1, late: 2 },
+    { framesEarlier: 2, newlyLate: 2, late: 3 },
+  ]);
+  p.arm(35, 2);
+  for (let key = 16; key < 20; key++) {
+    p.arrival(key, key * 16 - 1);
+    p.forward(key, key * 16);
+  }
+  assert.deepEqual(p.summary().earlierUse, [{ framesEarlier: 1, newlyLate: 1, late: 1 }]);
 });

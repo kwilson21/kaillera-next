@@ -105,6 +105,8 @@ The initial seed-8121 sweep passed all six local Chrome trials. Values combine r
 
 The six runs compared 4,534 finalized battle hashes with full coverage and no mismatches. Four frames reduced replay work under the two network profiles and added about 33 ms of configured input delay. The CPU-control runs stayed below 44 fps at both delays. These cases support keeping the device observation separate. The trials are too few to estimate out-of-family performance or calibrate a classifier.
 
+For timing-sensitive matrices on macOS or Linux, add `--exclusive` to reserve a turn before fingerprinting the running server. Updated benchmark runners share one reservation across a clone's worktrees. Use the existing timing checks for overlap from browsers or tools outside that reservation.
+
 ### Input arrival deadlines
 
 Use `--arrival-deadlines` on the network matrix to score forecasts three normal ticks before an input's first forward use. The receiver observes remote frame tags at native admission, including redundant history. It records aggregate counts and excludes discontinuous forward windows, recovery and failed rollback. The fixed forecast extrapolates from the latest admitted tag at 60 Hz. The adaptive forecast updates its per-tag interval with weight 1/8 on each new high-water mark. Both use the same three-frame time budget.
@@ -114,6 +116,19 @@ The probe also asks whether a missing target was already known to have been auth
 `node tools/simulate_network_quality.mjs --compare-arrival` runs the same probe with seven earlier tags on the fast copy and just the header on the ordered copy. Its scheduled channels preserve order and the receipt clock advances at receiver ticks. Across 293,580 forecasts on five held-out families, observed cadence made 45,275 late/on-time errors against 50,531 at fixed cadence. Development errors increased from 36,171 to 57,094. All held-out gains came from the intermittent family. Neither partition produced a known hole three ticks early. These results give no basis to add speculative traffic on such links.
 
 Two native Chromium matches on an M4 Mac used the same dual-4 configuration, relay and seed 73701. Across 2,389 three-frame forecasts, the WAN host received all 597 tags after their first forward use. The WAN guest and both LAN peers received all 1,792 tags on time. Fixed cadence made zero errors and the adaptive estimate made one. None of the four peer observations found an early hole. All 1,190 finalized battle frame pairs matched at full coverage. This asymmetric result covers one seeded profile pair and does not establish a reduction in stalls or disruptions.
+
+The version-2 probe also checks which of the same tags were missing one or two normal forward ticks before first use. It reports additional late tags at each supported lower delay on the original arrivals and tick schedule. Use direct delay sweeps to measure replay and pacing. A lower delay can deepen already-late inputs even when few new tags miss their deadline.
+
+With the four-frame reference, `--compare-arrival` measured independent synthetic scenario families. Each row contains 58,716 scored first uses.
+
+| Profile | Already late | Additional at three frames | Additional at two frames |
+| --- | ---: | ---: | ---: |
+| Wired | 0 | 0 | 56 |
+| WAN | 23,316 | 16,210 | 33,304 |
+| Metro mixed, held out | 29,069 | 16,971 | 28,184 |
+| Cross-region, held out | 58,716 | 0 | 0 |
+
+The first version-2 LAN match at four frames scored 1,434 input uses and found no additional late input at either offset. Both players matched all 726 finalized battle frames. Another match shared the host, so this run verifies the live measurement and stays outside timing comparisons.
 
 ## Direct comparison with Auto
 

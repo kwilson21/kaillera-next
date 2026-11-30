@@ -2039,7 +2039,9 @@ const mkPage = async (
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
   if (legacyQualityScript) await ctx.addInitScript({ content: legacyQualityScript });
   if (BENCH_ARRIVAL_DEADLINES) {
-    await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
+    await ctx.addInitScript({
+      content: `window.__knArrivalDeadlines = () => (${createArrivalDeadlineProbe})(${MIN_FRAME_DELAY});`,
+    });
   }
   if (mixedCoreReceipts) await mixedCoreReceipts[name].install(ctx);
   if (BENCH_EXECUTION_TIMING) {
@@ -2543,7 +2545,7 @@ const install = async (p, role) => {
           else W.legacyQuality = window.__knLegacyQuality.observe(() => window.__knTickProfile, W.fpsWindowStart.t);
         }
         W.arrivalDelay = W.networkStart?.delay;
-        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms);
+        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms, W.arrivalDelay);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();

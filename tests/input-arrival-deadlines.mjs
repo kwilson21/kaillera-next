@@ -1,10 +1,11 @@
 // Shadow predictions at the receiver. The native feed hook supplies frame tags
 // after wire decoding (including redundant history), without controller values.
-export function createArrivalDeadlineProbe() {
+export function createArrivalDeadlineProbe(minimumDelay) {
   const frameMs = 1000 / 60;
   const horizon = 3;
   const received = new Int32Array(128).fill(-1);
   const pending = new Map();
+  let newlyLate = [];
   let newest = -1;
   let newestAt = 0;
   let cadence = frameMs;
@@ -36,12 +37,14 @@ export function createArrivalDeadlineProbe() {
       newest = tag;
       newestAt = at;
     },
-    arm(ping) {
+    arm(ping, delay) {
       armed = true;
       valid = true;
       previous = null;
       pending.clear();
       for (const key of Object.keys(counts)) counts[key] = 0;
+      const reductions = Number.isSafeInteger(delay) ? Math.max(0, Math.min(horizon - 1, delay - minimumDelay)) : 0;
+      newlyLate = Array(reductions).fill(0);
       rtt = Number.isFinite(ping) && ping >= 0 ? ping : null;
     },
     forward(key, at) {
@@ -51,11 +54,20 @@ export function createArrivalDeadlineProbe() {
         return;
       }
       previous = key;
+      // At the current forward tick a lower delay would first use a newer tag.
+      for (let earlier = 1; earlier <= newlyLate.length; earlier++) {
+        const target = key + earlier;
+        const future = pending.get(target);
+        if (future) future.earlierLate[earlier - 1] = received[target % received.length] !== target;
+      }
       const forecast = pending.get(key);
       if (forecast) {
         const late = received[key % received.length] !== key;
         counts.scored++;
         counts.late += Number(late);
+        if (!late) {
+          for (const [index, missed] of forecast.earlierLate.entries()) if (missed) newlyLate[index]++;
+        }
         counts.nominalErrors += Number(forecast.nominal !== late);
         counts.adaptiveErrors += Number(forecast.adaptive !== late);
         if (forecast.hole) {
@@ -73,10 +85,21 @@ export function createArrivalDeadlineProbe() {
       const hole = missing && target <= newest;
       const deadline = at + horizon * frameMs;
       const misses = (interval) => missing && (hole || newestAt + (target - newest) * interval > deadline);
-      pending.set(target, { nominal: misses(frameMs), adaptive: misses(cadence), hole, at });
+      pending.set(target, { nominal: misses(frameMs), adaptive: misses(cadence), hole, at, earlierLate: [] });
     },
     summary() {
-      return valid && counts.scored > 0 ? { version: 1, horizon, rttMs: rtt, ...counts } : null;
+      if (!valid || !counts.scored) return null;
+      return {
+        version: 2,
+        horizon,
+        rttMs: rtt,
+        ...counts,
+        earlierUse: newlyLate.map((added, index) => ({
+          framesEarlier: index + 1,
+          newlyLate: added,
+          late: counts.late + added,
+        })),
+      };
     },
   };
 }

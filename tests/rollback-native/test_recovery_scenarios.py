@@ -61,9 +61,12 @@ def test_directed_schedules_preserve_trial_budget_and_uniform_control():
         assert planned == lab.contract_schedule(random.Random(52), ordinal)
         if ordinal % 4 == 0:
             assert planned == lab.random_schedule(random.Random(52))
+    first = lab.contract_schedule(random.Random(52), 1)
+    assert first[:3] == [TICK, lab.Action("resync", 1), TICK]
     nested = lab.contract_schedule(random.Random(52), 2)
     earlier, later = [action for action in nested if action.kind == "input"][:2]
     assert earlier.slot != later.slot and earlier.offset < later.offset
+    assert earlier.offset == 3 and nested.index(earlier) == later.offset + 1
 
 
 def test_first_finding_replays_before_stopping(monkeypatch):
