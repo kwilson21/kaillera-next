@@ -1,3 +1,5 @@
+import { POST_RECOVERY_MIN_FRAMES, SETTLED_AFTER_FRAMES } from './frozen-recovery.mjs';
+
 const AUTO_DELAY = /rollback delay: .* mode=rollback budget=4f -> (\d+)f$/;
 const REPLAY_START = /^C-REPLAY start: depth=(\d+) /;
 const REPLAY_BUDGET = 4;
@@ -149,4 +151,40 @@ export function outcomeGrade(window, deviceControl) {
   if (outcome.replayDepthP95 > REPLAY_BUDGET) return 'Fair';
   if (outcome.replayDepthP95 > 1) return 'Good';
   return 'Excellent';
+}
+
+export function reconnectQualityReference(report, battleFrom, hostHashes, guestHashes) {
+  const window = report?.window;
+  if (
+    !report?.exercised ||
+    !report.closed?.closed ||
+    report.closed.was?.pc !== 'connected' ||
+    report.closed.was?.dc !== 'open' ||
+    !window?.proven ||
+    !Number.isSafeInteger(window.from) ||
+    !Number.isSafeInteger(window.to) ||
+    window.to <= window.from ||
+    !Number.isSafeInteger(battleFrom) ||
+    battleFrom <= 0 ||
+    window.from - POST_RECOVERY_MIN_FRAMES < battleFrom
+  )
+    return null;
+
+  // The faulted interval supplies the outcome. Only settled battle frames
+  // on either side can qualify its before/after state checks.
+  for (const first of [window.from - POST_RECOVERY_MIN_FRAMES, window.to + SETTLED_AFTER_FRAMES]) {
+    for (let frame = first; frame < first + POST_RECOVERY_MIN_FRAMES; frame++) {
+      const host = hostHashes[frame];
+      const guest = guestHashes[frame];
+      if (host?.length !== 3 || guest?.length !== 3) return null;
+      for (let field = 0; field < 3; field++) {
+        if (!Number.isInteger(host[field]) || host[field] === 0 || host[field] !== guest[field]) return null;
+      }
+    }
+  }
+  return {
+    grade: 'Unstable',
+    finalizedFramesBefore: POST_RECOVERY_MIN_FRAMES,
+    finalizedFramesAfter: POST_RECOVERY_MIN_FRAMES,
+  };
 }

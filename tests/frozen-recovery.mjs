@@ -111,7 +111,8 @@ export const inFrozenRecovery = (recoveries, frame) =>
 // could not make (`FAILED-ROLLBACK`, `DEEP-MISPREDICT-SKIP`). Those belong
 // to the split, up to this many frames after the resync that ends it: the
 // same margin the test's freeze mode gives its own recovery.
-const SETTLED_AFTER_FRAMES = 30;
+export const SETTLED_AFTER_FRAMES = 30;
+export const POST_RECOVERY_MIN_FRAMES = 120;
 
 /** Is a rollback-integrity event at this frame part of a proven recovery? */
 export const inFrozenRecoveryAftermath = (recoveries, frame) =>

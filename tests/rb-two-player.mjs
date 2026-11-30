@@ -703,6 +703,10 @@
  * BENCH_ORDERED_HOLD_EVERY=N holds every Nth ordered input by BENCH_ORDERED_HOLD_MS.
  * Faults arm at the start of the measured battle window and affect both directions.
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
+ * With BENCH_QUALITY_SHADOW=1, use native Chromium rendering, 4× CPU slowdown
+ * and at least 72 battle seconds to check the host grade before, during and
+ * after guest CPU slowdown. The DROP_PEER_MS shadow control reserves a fresh
+ * grading window after resync. Both controls require no extra input faults.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
  * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
@@ -719,6 +723,7 @@ import {
   frozenRecoveryNote,
   inFrozenRecovery,
   inFrozenRecoveryAftermath,
+  POST_RECOVERY_MIN_FRAMES,
   withoutLinkStarved,
 } from './frozen-recovery.mjs';
 import { fileURLToPath } from 'node:url';
@@ -734,7 +739,12 @@ import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
 import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
-import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import {
+  compareFastDelivery,
+  networkQualityWindow,
+  outcomeGrade,
+  reconnectQualityReference,
+} from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
   observerDbNote,
@@ -915,9 +925,29 @@ if (BENCH_RECONNECT_TIMING && !(NETWORK_BASELINE && MODE === 'rollback' && DROP_
 }
 let reconnectInputTiming = null;
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
+const BENCH_QUALITY_SHADOW_CPU = BENCH_QUALITY_SHADOW && BENCH_GUEST_CPU_RATE > 1;
+const BENCH_QUALITY_SHADOW_RECONNECT = BENCH_QUALITY_SHADOW && DROP_PEER_MS > 0;
+if ((BENCH_QUALITY_SHADOW_CPU || BENCH_QUALITY_SHADOW_RECONNECT) && BENCH_TRANSPORT === 'reliable') {
+  throw new Error('The CPU and reconnect shadow controls require dual input transport');
+}
+if ((BENCH_QUALITY_SHADOW_CPU || BENCH_QUALITY_SHADOW_RECONNECT) && mixedBattle) {
+  throw new Error('The CPU and reconnect shadow controls use a separate scripted input sequence');
+}
+if (BENCH_QUALITY_SHADOW_CPU && (!CHROMIUM_GPU || BENCH_GUEST_CPU_RATE !== 4)) {
+  throw new Error('The CPU shadow control requires CHROMIUM_GPU=1 and BENCH_GUEST_CPU_RATE=4');
+}
+if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || INPUT_FAULT)) {
+  throw new Error('The CPU shadow control needs at least 72 seconds with an undisturbed transport');
+}
+if (BENCH_QUALITY_SHADOW_RECONNECT && BENCH_INPUT_TIMING) {
+  throw new Error('Input timing requires a window without reconnect or resync');
+}
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
 const CATCH_UP_HOLE_MS = Number(process.env.CATCH_UP_HOLE_MS || 0);
+if (BENCH_QUALITY_SHADOW_RECONNECT && (INPUT_FAULT || CATCH_UP_HOLE_MS > 0)) {
+  throw new Error('The reconnect shadow control requires no extra input faults');
+}
 // ASK_UNANSWERED_STALL_MS: how long the guest drops its input packets, a third of
 // the way into the battle, so the host's asks for them go unanswered.
 const ASK_UNANSWERED_STALL_MS = Number(process.env.ASK_UNANSWERED_STALL_MS || 0);
@@ -1439,11 +1469,14 @@ const LINK_RESYNC = LINK_KBPS > 0 && !(DELAY_SYNC_ANSWER_MS > 0);
 const LINK_RESYNC_RECOVER_MS = 30000;
 // Both start a third of the way in; what follows must fit in the remaining two thirds.
 const DROP_PEER_RECOVER_MS = 30000;
+// Allow a fresh ten-second window and both polling boundaries after resync.
+const QUALITY_RECONNECT_GRADE_MS = 12000;
 // A block longer than the initiating machine's deadline must exercise a retry.
 const RECONNECT_ATTEMPT_TIMEOUT_MS = PEER_TIMING.attemptAfterMs;
 const DELAY_SYNC_ANSWER_RECOVER_MS = 20000;
 const faultNeedsSeconds = Math.ceil(
   (((DROP_PEER_MS > 0 ? DROP_PEER_MS + DROP_PEER_RECOVER_MS : 0) +
+    (BENCH_QUALITY_SHADOW_RECONNECT ? QUALITY_RECONNECT_GRADE_MS : 0) +
     // At boot the held answer is over long before the battle.
     (DELAY_SYNC_ANSWER_MS > 0 && DELAY_SYNC_ANSWER_AT === 'battle'
       ? DELAY_SYNC_ANSWER_MS + DELAY_SYNC_ANSWER_RECOVER_MS
@@ -1485,25 +1518,38 @@ if (DROP_SIGNALING_GUEST_LATE_MS > 0 && !(DROP_SIGNALING_MS > 0)) {
   console.log('DROP_SIGNALING_GUEST_LATE_MS only applies with DROP_SIGNALING_MS');
   process.exit(1);
 }
-if (
-  MALFORMED_PEER &&
-  (FREEZE_MS > 0 ||
-    CLICK_DURING_BATTLE ||
-    HIDE_GUEST_MS > 0 ||
-    DESYNC_GUEST ||
-    DROP_PEER_MS > 0 ||
-    DELAY_SYNC_ANSWER_MS > 0 ||
-    SYNC_FOLLOW_UP ||
-    CATCH_UP_MS > 0 ||
-    RESYNC_FAULT ||
-    UNANSWERED_SOCKET_RESYNC ||
-    DOUBLE_RESYNC_ASK ||
-    LINK_KBPS > 0 ||
-    LOSE_INPUTS_BEFORE_FALLBACK ||
-    DROP_SIGNALING_MS > 0)
-) {
+const battleFault =
+  FREEZE_MS > 0 ||
+  CLICK_DURING_BATTLE ||
+  HIDE_GUEST_MS > 0 ||
+  DESYNC_GUEST ||
+  DROP_PEER_MS > 0 ||
+  DELAY_SYNC_ANSWER_MS > 0 ||
+  SYNC_FOLLOW_UP ||
+  CATCH_UP_MS > 0 ||
+  RESYNC_FAULT ||
+  UNANSWERED_SOCKET_RESYNC ||
+  DOUBLE_RESYNC_ASK ||
+  LINK_KBPS > 0 ||
+  LOSE_INPUTS_BEFORE_FALLBACK ||
+  DROP_SIGNALING_MS > 0;
+if (MALFORMED_PEER && battleFault) {
   console.log('MALFORMED_PEER is mutually exclusive with the knobs that act during the battle');
   process.exit(1);
+}
+if (
+  BENCH_QUALITY_SHADOW_CPU &&
+  (battleFault ||
+    HEAL_BOTH_SIDES ||
+    PAST_WINDOW_INPUT ||
+    ASK_UNANSWERED_STALL_MS > 0 ||
+    C_ROLLBACK_TRAP ||
+    MALFORMED_PEER ||
+    START_SILENT ||
+    START_LOST ||
+    QUALITY_WINDOWS)
+) {
+  throw new Error('The CPU shadow control needs its own battle schedule');
 }
 // MALFORMED_PEER needs ten seconds of battle after its strings, sent a third of the way in.
 if (MALFORMED_PEER && !(BATTLE_SECONDS >= 15)) {
@@ -2653,7 +2699,11 @@ const install = async (p, role) => {
         }
         if (W.inBattleAt < 0) W.inBattleAt = f;
         // SYNC_FOLLOW_UP: the test sets this page's input itself for a while.
-        if (window.__knInputOverride) return window.__knInputOverride(f);
+        if (window.__knInputOverride) {
+          const input = window.__knInputOverride(f);
+          W.inputTiming?.observe(f, (input.buttons & 1) !== 0);
+          return input;
+        }
         if (window.__knMixedBattleInput) {
           const input = window.__knMixedBattleInput(f - W.inBattleAt);
           W.inputTiming?.observe(f, (input.buttons & 1) !== 0);
@@ -2794,6 +2844,8 @@ let throttleFlipped = null; // null until the 15s mark; then whether the flip Pr
 // DROP_PEER_MS / DELAY_SYNC_ANSWER_MS: where each page's sync log stood when
 // the fault began ({seq, frame} of its last line), and what the test saw.
 const dropPeer = { hostAt: null, guestAt: null, hostFrame: 0, closed: null, holeDropped: [] };
+const hostQualityGrade = () => host.evaluate(() => window.knNetworkQualityShadow()?.grade ?? null);
+let qualityShadowControl = null;
 // HEAL_BOTH_SIDES: where the logs stood, what was silenced, and the frames after.
 const healBoth = {
   hostAt: null,
@@ -2912,8 +2964,22 @@ for (;;) {
   await host.waitForTimeout(1000);
 }
 if (inBattle) {
+  if (BENCH_QUALITY_SHADOW_CPU || BENCH_QUALITY_SHADOW_RECONNECT) {
+    // Long controls need an active round through the last grade window.
+    // Script attacks without stick motion so the fighters stay on stage.
+    await Promise.all(
+      [host, guest].map((page, slot) =>
+        page.evaluate((offset) => {
+          window.__knInputOverride = (frame) => ({
+            ...window.KNShared.ZERO_INPUT,
+            buttons: (frame + offset) % 90 < 3 ? 1 : 0,
+          });
+        }, slot * 23),
+      ),
+    );
+  }
   if (measureCompositor) finishCompositor = await watchCompositedFrames(host, guest);
-  if (BENCH_GUEST_CPU_RATE > 1) {
+  if (BENCH_GUEST_CPU_RATE > 1 && !BENCH_QUALITY_SHADOW_CPU) {
     const devtools = await guest.context().newCDPSession(guest);
     await devtools.send('Emulation.setCPUThrottlingRate', { rate: BENCH_GUEST_CPU_RATE });
   }
@@ -3091,6 +3157,9 @@ if (inBattle) {
   } else if (DROP_PEER_MS > 0) {
     const before = (BATTLE_SECONDS * 1000) / 3;
     await host.waitForTimeout(before);
+    if (BENCH_QUALITY_SHADOW_RECONNECT) {
+      qualityShadowControl = { kind: 'reconnect', before: await hostQualityGrade() };
+    }
     const started = Date.now();
     [dropPeer.hostAt, dropPeer.guestAt] = await Promise.all([lastLogLine(host), lastLogLine(guest)]);
     const frameNow = () => window.NetplayRollback.getHudCounters().currentFrame;
@@ -3124,6 +3193,17 @@ if (inBattle) {
     console.log(`DROP_PEER_MS: guest closed its connection to the host`, JSON.stringify(dropPeer.closed));
     const direction = DROP_PEER_NO_CLOSE ? 'from' : 'to and from';
     console.log(`DROP_PEER_MS: WebRTC signaling ${direction} the guest dropped for ${DROP_PEER_MS} ms`);
+    if (qualityShadowControl) {
+      const cleared = await host
+        .waitForFunction(() => window.knNetworkQualityShadow() === null, null, {
+          timeout: 3000,
+        })
+        .then(
+          () => true,
+          () => false,
+        );
+      qualityShadowControl.clearedDuringDrop = cleared;
+    }
     // Until the guest has applied the reconnect's resync, or the window runs out.
     const reconnected = await waitForLine(
       guest,
@@ -3132,6 +3212,7 @@ if (inBattle) {
       DROP_PEER_MS + DROP_PEER_RECOVER_MS + 30000,
     );
     console.log(`DROP_PEER_MS: guest resynced after the reconnect: ${reconnected} (${Date.now() - started} ms)`);
+    if (qualityShadowControl && reconnected) qualityShadowControl.atResync = await hostQualityGrade();
     if (BENCH_RECONNECT_TIMING && reconnected) {
       // The receiver may apply in the same task as the first input; allow one forward tick.
       await host.waitForTimeout(80);
@@ -3140,7 +3221,9 @@ if (inBattle) {
       );
       reconnectInputTiming = { host: hostTiming, guest: guestTiming };
     }
-    await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
+    const remaining = BATTLE_SECONDS * 1000 - before - (Date.now() - started);
+    const gradeWindow = BENCH_QUALITY_SHADOW_RECONNECT && reconnected ? QUALITY_RECONNECT_GRADE_MS : 0;
+    await host.waitForTimeout(Math.max(remaining, gradeWindow));
     if (CATCH_UP_HOLE_MS > 0)
       dropPeer.holeDropped = await host.evaluate(() => window.__knInputsDroppedAfterOpen.slice());
   } else if (delayBootSyncAnswer) {
@@ -3992,6 +4075,30 @@ if (inBattle) {
       [host, guest].map((p) => p.evaluate(() => window.NetplayRollback.getHudCounters().currentFrame)),
     );
     await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
+  } else if (BENCH_QUALITY_SHADOW_CPU) {
+    const sample = () =>
+      guest.evaluate(() => ({ frame: window.NetplayRollback.getHudCounters().currentFrame, at: performance.now() }));
+    const fps = (start, end) => ((end.frame - start.frame) * 1000) / (end.at - start.at);
+    const interval = (BATTLE_SECONDS * 1000) / 3;
+    const devtools = await guest.context().newCDPSession(guest);
+    const start = await sample();
+    await host.waitForTimeout(interval);
+    const before = await hostQualityGrade();
+    await devtools.send('Emulation.setCPUThrottlingRate', { rate: BENCH_GUEST_CPU_RATE });
+    const slowStart = await sample();
+    await host.waitForTimeout(interval);
+    const slowEnd = await sample();
+    const during = await hostQualityGrade();
+    await devtools.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    await devtools.detach();
+    await host.waitForTimeout(interval);
+    qualityShadowControl = {
+      kind: 'cpu',
+      before,
+      during,
+      guestFpsBefore: fps(start, slowStart),
+      guestFpsDuring: fps(slowStart, slowEnd),
+    };
   } else if (QUALITY_WINDOWS) {
     const halfBattleMs = BATTLE_SECONDS * 500;
     await host.waitForTimeout(halfBattleMs);
@@ -4164,13 +4271,15 @@ const browserQualityShadow = BENCH_QUALITY_SHADOW
   ? {
       ...(await host.evaluate(() => {
         const host = window.knNetworkQualityShadow();
+        const activeBattle = window.NetplayRollback.isInMatch();
         // Pause and resume within one browser task, before another shadow poll.
         window.NetplayRollback.pauseTick();
         window.NetplayRollback.resumeTick();
         const pauseCleared = window.knNetworkQualityShadow() === null;
-        return { host, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
+        return { host, activeBattle, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
       })),
       guest: await guest.evaluate(() => window.knNetworkQualityShadow()),
+      control: qualityShadowControl,
     }
   : null;
 // The lag each page read its hashes at (tests/hash-lag.mjs), and the largest
@@ -4735,6 +4844,9 @@ const resyncExtrasReport = (() => {
 // engine's rollbackMax, 22 in practice) carry it too. Those belong to the change.
 const DESYNC_REACHES_BACK_FRAMES = ROLLBACK_MAX || 22;
 const battleFrom = Math.max(H.inBattleAt, G.inBattleAt);
+if (qualityShadowControl?.kind === 'reconnect') {
+  qualityShadowControl.reference = reconnectQualityReference(dropPeerReport, battleFrom, H.hashes, G.hashes);
+}
 // Frames one page read and the other has no hash for, or read as 0 (not in
 // its ring then): not compared, but counted, over the frames compared.
 const unrecorded = { host: { missing: 0, zero: 0 }, guest: { missing: 0, zero: 0 } };
@@ -5546,7 +5658,6 @@ for (const b of new Set([hostBrowser, guestBrowser])) await b.close();
 // no integrity events once recovery settled (each peer's lines after its last
 // recovery marker, 30+ frames past the resync; late pre-resync inputs can
 // still land just after it), and a meaningful window of matching frames.
-const POST_RECOVERY_MIN_FRAMES = 120;
 const integrityAfterRecovery = (log, marker) => {
   const lines = log.split('\n');
   let from = -1;
@@ -6350,16 +6461,39 @@ const browserQualityShadowFailed =
   BENCH_QUALITY_SHADOW &&
   (!browserQualityShadow.host ||
     browserQualityShadow.host.version !== 1 ||
+    !browserQualityShadow.activeBattle ||
     browserQualityShadow.guest !== null ||
     !browserQualityShadow.pauseCleared ||
     !browserQualityShadow.cleared ||
     shadowReportSent ||
     [H.sync, G.sync].some(containsShadowGrade));
 if (browserQualityShadowFailed) console.log('BENCH_QUALITY_SHADOW: expected only a temporary host grade');
+const healthyGrade = (grade) => grade === 'Excellent' || grade === 'Good';
+const shadowControlFailed =
+  BENCH_QUALITY_SHADOW &&
+  ((BENCH_QUALITY_SHADOW_CPU &&
+    (qualityShadowControl?.kind !== 'cpu' ||
+      !healthyGrade(qualityShadowControl.before) ||
+      qualityShadowControl.during !== null ||
+      qualityShadowControl.guestFpsBefore < 55 ||
+      qualityShadowControl.guestFpsDuring >= 48 ||
+      [summary.networkBaseline.host, summary.networkBaseline.guest].some(
+        (peer) => peer.resyncs !== 0 || peer.failedRollbacks !== 0,
+      ) ||
+      !healthyGrade(browserQualityShadow.host?.grade))) ||
+    (BENCH_QUALITY_SHADOW_RECONNECT &&
+      (qualityShadowControl?.kind !== 'reconnect' ||
+        !qualityShadowControl.reference ||
+        !healthyGrade(qualityShadowControl.before) ||
+        !qualityShadowControl.clearedDuringDrop ||
+        qualityShadowControl.atResync !== null ||
+        !healthyGrade(browserQualityShadow.host?.grade))));
+if (shadowControlFailed) console.log('BENCH_QUALITY_SHADOW: invalid CPU or reconnect control', qualityShadowControl);
 const reconnectInputTimingFailed =
   BENCH_RECONNECT_TIMING && !(reconnectInputTiming?.host && reconnectInputTiming.guest);
 if (reconnectInputTimingFailed) console.log('BENCH_RECONNECT_TIMING requires both reset-to-first-use windows');
 const failed =
+  shadowControlFailed ||
   browserQualityShadowFailed ||
   reconnectInputTimingFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||

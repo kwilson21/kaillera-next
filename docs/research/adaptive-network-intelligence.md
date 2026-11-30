@@ -364,11 +364,21 @@ Mixed fine-tuning lowered Brier error versus synthetic-only training in all thre
 
 ### Local classifier shadow
 
+The reconnect control uses an independent Unstable reference when the harness proves a previously open link was closed, the signaling fault ran, and the real reconnect resync completed. It requires 120 contiguous matching finalized battle hashes before the proved cut and another 120 after the existing 30-frame settling allowance. Seed 6871 meets this check. The live shadow withheld its grade during the outage and at the resync, so this is an abstention on a verified Unstable episode. The lab reference is excluded from classifier inputs and training data.
+
 With tick profiling enabled on a loopback Rollback page, call `knNetworkQualityShadow(true)` to observe the single remote player during an active Smash battle on dual input. Both input channels must be open and the fast channel must support unordered sends without retransmissions. Read the latest grade with `knNetworkQualityShadow()`. `knNetworkQualityShadow(false)` clears the result and stops observation. The pacing rule requires two complete windows to change an ordinary grade. Insufficient evidence withholds the grade. Pause, recovery and transport replacement discard prior observations. An unverified recovery withholds grades for the rest of that match.
 
 The two-player harness opts in only on the host with `BENCH_QUALITY_SHADOW=1`. The first native relay check at seed 6864 returned Good on the host and no grade on the guest. Opt-out cleared the grade and the checked requests, WebSocket messages, and sync logs carried no grade. Both peers held 60 fps, stayed at four frames, and matched all 1,626 finalized frames. On the integrated branch, seed 6866 again reported Good at 60 fps with 1,564 matching frames. A sustained fast-channel blackout with repeated 1.5-second ordered holds produced Poor at 13.2 / 13.0 fps in seed 6865, with 453 matching frames. Both used verified TURN and retained full hash coverage. A non-loopback load and a loopback load without tick profiling had no shadow control.
 
 With WebKit hosting and Chromium joining over verified TURN, seed 6882 matched all 1,556 finalized battle frames at 60 fps on both peers. The host reported Excellent. A pause and resume in one browser task cleared the report before the next poll. The guest stayed opted out and the checked traffic and sync logs contained no grade.
+
+On native TURN with four-frame dual input, seed 6870 applied 4× guest CPU throttling for the middle third of a 75-second battle. The guest's forward rate fell from 60.0 to 43.5 fps. The host went from Excellent to no grade and back to Excellent. All 4,100 finalized frames matched. Seed 6871 closed the guest link and blocked signaling for 12 seconds. The host cleared its Good grade during the drop, still withheld a grade at the guest's resync, then reported Excellent after a fresh window. Both peers retained four frames. The harness matched 4,578 finalized frames with 89.6% coverage and excluded 521 frames inside the proven recovery window.
+
+With battle-only gating enabled, a repeat of the CPU control dropped from 60.0 to 42.3 guest fps. The grade cleared and all 4,054 finalized frames matched. The fighters reached the results screen before the final observation, which correctly withheld a grade. The long controls use attacks without stick motion to keep the battle active through the final observation.
+
+With that script, the native Chrome 158.0.8127.37 repeat at seed 6870 matched all 3,972 finalized battle frames. The guest slowed from 60.0 to 39.0 fps, and the host grade moved from Excellent to unavailable, then returned to Excellent during the active round.
+
+The seed 6871 rerun on the same browser cleared Excellent during a 12-second signaling break. The result stayed unavailable at resync and returned to Excellent in the active battle. All 4,565 eligible finalized frames matched at 89.6% coverage. The harness excluded 512 frames inside the proven disconnect and resync interval.
 
 ## Milestones and acceptance
 
