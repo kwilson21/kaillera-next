@@ -7,7 +7,6 @@ import { coldCore, coldImports } from '../fixtures/cold-core.mjs';
 // Synthetic cold-core scenarios. No browser, ROM, emulated frames, or real transport.
 // The sidecar codecs and apply function are extracted from each revision.
 const rev = process.argv[2] || 'HEAD';
-const seed = Number(process.argv[3] || 31001);
 const file = (path) =>
   rev === 'HEAD'
     ? readFileSync(path)
@@ -113,25 +112,39 @@ globalThis.apply=(bytes,extras)=>{try{applySyncState(bytes,0,false,0,extras)}cat
   }
   return { failure: null, index: actions.length };
 }
-let state = seed >>> 0;
-const random = () => {
-  state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-  return state >>> 16;
-};
-const kinds = ['host-hle', 'guest-hle', 'host-word', 'guest-word', 'transfer'];
-const actions = process.argv[4]
-  ? JSON.parse(process.argv[4])
-  : Array.from({ length: 8 }, () => [kinds[random() % kinds.length], random() % 256]);
-const { failure, index } = replay(actions);
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
-console.log(
-  JSON.stringify({
-    revision: rev,
-    sourceSha256: sha256(source),
-    wasmSha256: sha256(wasmBytes),
-    seed,
-    actions,
-    failure,
-    index,
-  }),
-);
+const identity = { revision: rev, sourceSha256: sha256(source), wasmSha256: sha256(wasmBytes) };
+
+function evaluate(seed, suppliedActions, policy) {
+  let state = seed >>> 0;
+  const random = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state >>> 16;
+  };
+  const kinds = ['host-hle', 'guest-hle', 'host-word', 'guest-word', 'transfer'];
+  const actions = suppliedActions ?? Array.from({ length: 8 }, () => [kinds[random() % kinds.length], random() % 256]);
+  if (!suppliedActions && policy === 'directed') {
+    actions[0] = ['guest-hle', 1 + (random() % 255)];
+    actions[1] = ['transfer', random() % 2];
+  }
+  return { ...identity, seed, actions, ...replay(actions) };
+}
+
+const mode = process.argv[3];
+const policy = process.argv[5] || 'uniform';
+assert.ok(['uniform', 'directed'].includes(policy));
+if (mode === '--batch') {
+  const seeds = JSON.parse(process.argv[4]);
+  assert.ok(Array.isArray(seeds) && seeds.length > 0 && seeds.length <= 8 && seeds.every(Number.isSafeInteger));
+  const results = [];
+  for (const seed of seeds) {
+    const result = evaluate(seed, undefined, policy);
+    results.push(result);
+    if (result.failure && process.argv[6] === '--first-failure') break;
+  }
+  console.log(JSON.stringify(results));
+} else {
+  console.log(
+    JSON.stringify(evaluate(Number(mode || 31001), process.argv[4] ? JSON.parse(process.argv[4]) : undefined, policy)),
+  );
+}
