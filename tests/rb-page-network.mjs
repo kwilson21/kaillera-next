@@ -384,9 +384,8 @@ export const networkInitScript = (
   };
   // SYNC_FOLLOW_UP=owed (the host page): with window.__knReleaseOnReplay set,
   // a held request is not delivered after the next input packet but between
-  // two ticks while the replay those inputs caused is still in flight (the
-  // engine replays a few frames per tick): the host takes its answer's state
-  // with a correction owed (specs/sync_follow_up.qnt, owedAtTakeTest). At
+  // two ticks while the replay those inputs caused is still in flight.
+  // The host should retain it until the native core is safe to read. At
   // SOCKET_REPLAY_WAIT_MS with no replay seen it is delivered anyway, and its
   // record says so (replayDepth 0).
   window.__knReleaseOnReplay = false;
