@@ -1011,6 +1011,12 @@ const battleStart = await Promise.all(
       if (quality) {
         window.__mesh.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, at);
         window.__mesh.qualityStart = at;
+        const resyncs = rb.getInfo().resyncCount;
+        const failedRollbacks = rb.getHudCounters().failedRollbacks;
+        window.__mesh.qualityRecovery = () => ({
+          resyncs: rb.getInfo().resyncCount - resyncs,
+          failedRollbacks: rb.getHudCounters().failedRollbacks - failedRollbacks,
+        });
       }
       return { frame: window.__mesh.lastR, at };
     }, BENCH_GAMEPLAY_QUALITY),
@@ -1787,7 +1793,10 @@ const P = await Promise.all(
             queuedPayloadBytes: uplink.bytes - window.__mesh.uplinkStart.bytes,
           },
         }),
-        ...(start !== undefined && { gameplayQuality: window.__mesh.finishQuality(at) }),
+        ...(start !== undefined && {
+          gameplayQuality: window.__mesh.finishQuality(at),
+          qualityRecovery: window.__mesh.qualityRecovery(),
+        }),
         executionWindow: window.__knBenchmarkExecution?.stop(),
         tickProfile: measured ? window.knTickProfileSummary(Math.min(1200, measured)) : null,
         canvasCadence: window.NetplayRollback.getCanvasCadence(),
@@ -2840,7 +2849,7 @@ const summary = {
   requestedScreenSize: SCREEN_SIZE,
   screenSize: H.screenSize,
   screenSizes: P.map((peer) => peer.screenSize),
-  battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence, gameplayQuality }, slot) => {
+  battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence, gameplayQuality, qualityRecovery }, slot) => {
     const start = battleStart[slot];
     const elapsed = battleEnd.at - start.at;
     const frames = battleEnd.frame - start.frame;
@@ -2849,7 +2858,7 @@ const summary = {
       gameFps: elapsed > 0 && frames >= 0 ? Number(((frames * 1000) / elapsed).toFixed(1)) : null,
       frames,
       seconds: Number((elapsed / 1000).toFixed(2)),
-      ...(BENCH_GAMEPLAY_QUALITY && { gameplayQuality }),
+      ...(BENCH_GAMEPLAY_QUALITY && { gameplayQuality, qualityRecovery }),
       tickProfile,
       canvasCadence,
     };
