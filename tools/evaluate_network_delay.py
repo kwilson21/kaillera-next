@@ -225,27 +225,7 @@ def nonnegative(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def live_delay_sample(trial, mode, requested_timing, startup_fixture):
-    if (
-        not trial
-        or trial["exit"] != 0
-        or any(
-            trial.get(key) for key in ("engine_error", "harness_error", "fixture_error")
-        )
-    ):
-        return None
-    hashes = trial.get("hashes") or {}
-    compared, span = hashes.get("battleFramesCompared"), hashes.get("battleSpan")
-    if (
-        type(span) is not int
-        or type(compared) is not int
-        or span <= 0
-        or compared != span
-        or hashes.get("gameplayMismatches") != 0
-        or hashes.get("gameStateMismatches") != 0
-    ):
-        return None
-    metrics = trial.get("metrics") or {}
+def selector_choice(metrics, mode, startup_fixture):
     recommendation = metrics.get("delayRecommendation") or {}
     if recommendation.get("mode") != mode:
         return None
@@ -266,9 +246,49 @@ def live_delay_sample(trial, mode, requested_timing, startup_fixture):
         or applied != expected
     ):
         return None
+    return {"autoFrames": auto, "proposedFrames": proposed, "appliedFrames": applied}
+
+
+def live_delay_sample(trial, mode, requested_timing, startup_fixture, fixed=None):
+    if (
+        not trial
+        or trial["exit"] != 0
+        or any(
+            trial.get(key) for key in ("engine_error", "harness_error", "fixture_error")
+        )
+    ):
+        return None
+    hashes = trial.get("hashes") or {}
+    compared, span = hashes.get("battleFramesCompared"), hashes.get("battleSpan")
+    if (
+        type(span) is not int
+        or type(compared) is not int
+        or span <= 0
+        or compared != span
+        or hashes.get("gameplayMismatches") != 0
+        or hashes.get("gameStateMismatches") != 0
+    ):
+        return None
+    metrics = trial.get("metrics") or {}
+    transport = None
+    if fixed is None:
+        choice = selector_choice(metrics, mode, startup_fixture)
+        if choice is None:
+            return None
+    else:
+        applied, transport = fixed
+        if (
+            metrics.get("delayRecommendation") is not None
+            or type(metrics.get("requestedDelayFrames")) is not int
+            or metrics["requestedDelayFrames"] != applied
+            or metrics.get("requestedTransport") != transport
+        ):
+            return None
+        choice = {"appliedFrames": applied, "transport": transport}
     peers = [metrics.get(role) or {} for role in ("host", "guest")]
     if any(
-        peer.get("delayFrames") != applied
+        peer.get("delayFrames") != choice["appliedFrames"]
+        or (transport is not None and peer.get("transport") != transport)
         or peer.get("resyncs") != 0
         or peer.get("failedRollbacks") != 0
         for peer in peers
@@ -290,9 +310,7 @@ def live_delay_sample(trial, mode, requested_timing, startup_fixture):
     ):
         return None
     result = dict(
-        autoFrames=auto,
-        proposedFrames=proposed,
-        appliedFrames=applied,
+        **choice,
         worstFps=fps,
         replayStepsPerSecond=replay,
         worstStallShare=stall,
@@ -362,23 +380,57 @@ def check_lab_margins(row):
     }
 
 
-def paired_live_trials(matrix):
+def fixed_settings(matrix, names):
+    arms = []
+    for name in names:
+        options = matrix["configs"][name]
+        if not isinstance(options, dict) or set(options) != {
+            "BENCH_FRAME_DELAY",
+            "BENCH_TRANSPORT",
+        }:
+            raise ValueError("a fixed arm must request only input delay and transport")
+        frames = options["BENCH_FRAME_DELAY"]
+        transport = options["BENCH_TRANSPORT"]
+        if (
+            not isinstance(frames, str)
+            or not frames.isascii()
+            or not frames.isdecimal()
+            or int(frames) <= 0
+            or transport not in ("dual", "reliable")
+        ):
+            raise ValueError("invalid fixed delay or transport")
+        arms.append((int(frames), transport))
+    if arms[0][0] <= arms[1][0] or arms[0][1] != arms[1][1]:
+        raise ValueError(
+            "both arms need the same transport and a smaller candidate delay"
+        )
+    return arms
+
+
+def paired_live_trials(matrix, fixed_pair=None):
     if matrix.get("version") != 2 or matrix.get("quality_windows"):
         raise ValueError("use a version 2 startup-selector matrix")
     startup_fixture = matrix.get("startup_fixture", False)
     if type(startup_fixture) is not bool:
         raise ValueError("invalid startup fixture declaration")
+    if fixed_pair is not None and startup_fixture:
+        raise ValueError(
+            "fixed delay comparisons cannot use a selector startup fixture"
+        )
+    names = fixed_pair or ("selector-shadow", "selector-lab")
+    fixed = fixed_settings(matrix, names) if fixed_pair else (None, None)
+    labels = ("reference", "candidate") if fixed_pair else ("shadow", "apply")
     pairs = defaultdict(dict)
     for trial in matrix["trials"]:
         config = trial["config"]
-        if config not in ("selector-shadow", "selector-lab"):
+        if config not in names:
             continue
         pair = pairs[(trial["profile"], trial["seed"])]
         if config in pair:
-            raise ValueError("duplicate selector trial for the same profile and seed")
+            raise ValueError("duplicate delay trial for the same profile and seed")
         pair[config] = trial
     if not pairs:
-        raise ValueError("the matrix has no selector trials")
+        raise ValueError("the matrix has no requested delay trials")
 
     requested_timing = [
         key
@@ -390,29 +442,38 @@ def paired_live_trials(matrix):
     ]
     rows = []
     for (profile, seed), pair in sorted(pairs.items()):
-        shadow = live_delay_sample(
-            pair.get("selector-shadow"), "shadow", requested_timing, startup_fixture
+        reference = live_delay_sample(
+            pair.get(names[0]), "shadow", requested_timing, startup_fixture, fixed[0]
         )
-        applied = live_delay_sample(
-            pair.get("selector-lab"), "apply", requested_timing, startup_fixture
+        candidate = live_delay_sample(
+            pair.get(names[1]), "apply", requested_timing, startup_fixture, fixed[1]
         )
-        row = {"profile": profile, "seed": seed, "shadow": shadow, "apply": applied}
-        if shadow is None or applied is None:
+        row = {
+            "profile": profile,
+            "seed": seed,
+            labels[0]: reference,
+            labels[1]: candidate,
+        }
+        if reference is None or candidate is None:
             row["status"] = "unverified"
-        elif shadow["autoFrames"] != applied["autoFrames"]:
+        elif fixed_pair is None and reference["autoFrames"] != candidate["autoFrames"]:
             row["status"] = "different-auto-delay"
-        elif shadow["proposedFrames"] != applied["proposedFrames"]:
+        elif (
+            fixed_pair is None
+            and reference["proposedFrames"] != candidate["proposedFrames"]
+        ):
             row["status"] = "different-proposal"
         else:
-            gain = shadow["appliedFrames"] - applied["appliedFrames"]
-            fps_change = applied["worstFps"] - shadow["worstFps"]
+            gain = reference["appliedFrames"] - candidate["appliedFrames"]
+            fps_change = candidate["worstFps"] - reference["worstFps"]
             row.update(
-                **paired_timing_changes(shadow, applied, requested_timing),
+                **paired_timing_changes(reference, candidate, requested_timing),
                 savedFrames=gain,
                 worstFpsChange=fps_change,
-                replayRateChange=applied["replayStepsPerSecond"]
-                - shadow["replayStepsPerSecond"],
-                stallShareChange=applied["worstStallShare"] - shadow["worstStallShare"],
+                replayRateChange=candidate["replayStepsPerSecond"]
+                - reference["replayStepsPerSecond"],
+                stallShareChange=candidate["worstStallShare"]
+                - reference["worstStallShare"],
                 status="fallback"
                 if gain == 0
                 else (
@@ -425,6 +486,11 @@ def paired_live_trials(matrix):
                 row["labMargins"] = check_lab_margins(row)
         rows.append(row)
     return {
+        **(
+            {"fixedDelayPair": dict(zip(labels, names, strict=True))}
+            if fixed_pair
+            else {}
+        ),
         "startupFixture": startup_fixture,
         "maxPairedFpsDrop": MAX_PAIRED_FPS_DROP,
         "labMarginLimits": LAB_MARGINS,
@@ -437,13 +503,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--paired-matrix", action="store_true")
+    pairs = parser.add_mutually_exclusive_group()
+    pairs.add_argument("--paired-matrix", action="store_true")
+    pairs.add_argument(
+        "--fixed-delay-pair", nargs=2, metavar=("REFERENCE", "CANDIDATE")
+    )
     args = parser.parse_args()
     source = args.dataset.read_bytes()
     dataset = json.loads(source)
-    if args.paired_matrix:
+    if args.paired_matrix or args.fixed_delay_pair:
         try:
-            comparison = paired_live_trials(dataset)
+            comparison = paired_live_trials(dataset, args.fixed_delay_pair)
         except (ValueError, KeyError) as error:
             parser.error(str(error))
         report = {

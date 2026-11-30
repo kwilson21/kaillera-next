@@ -117,6 +117,16 @@ Two native Chromium matches on an M4 Mac used the same dual-4 configuration, rel
 
 ## Direct comparison with Auto
 
+Use a fixed-delay sweep to measure the gameplay effect of delay on the same profile and seed. The evaluator requires both peers to arm the requested delay and the same transport in both arms. It applies the existing hash coverage, recovery and timing gates before comparing replay work, stalls, local input timing and capture cadence.
+
+```sh
+python3 tools/benchmark_network.py --out /tmp/kn-fixed-delay --profile lan --profile wan \
+  --config dual-4 --config dual-2 --seed 6904 --order-seed 6904 --seconds 26 \
+  --native-renderer --packet-relay --input-timing --presentation-timing
+python3 tools/evaluate_network_delay.py /tmp/kn-fixed-delay/matrix.json \
+  --fixed-delay-pair dual-4 dual-2 --out /tmp/kn-fixed-delay/evaluation.json
+```
+
 Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
 
 | Profile and seed | Auto delay / slowest peer fps / replay steps | Four-frame control fps / replay steps |

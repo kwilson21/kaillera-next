@@ -217,6 +217,48 @@ def test_all_lab_margins_require_both_peers_and_report_missing_callback_counts()
     }
 
 
+def test_fixed_delay_pair_requires_both_peers_to_arm_the_declared_delay_and_transport():
+    reference, candidate = trial("shadow"), trial("apply")
+    for run, delay in ((reference, 4), (candidate, 2)):
+        run["config"] = f"dual-{delay}"
+        metrics = run["metrics"]
+        metrics.update(
+            delayRecommendation=None,
+            requestedDelayFrames=delay,
+            requestedTransport="dual",
+        )
+        for side in ("host", "guest"):
+            metrics[side].update(delayFrames=delay, transport="dual")
+    names = ("dual-4", "dual-2")
+    matrix = {
+        "version": 2,
+        "input_timing": True,
+        "presentation_timing": True,
+        "configs": {
+            name: {"BENCH_FRAME_DELAY": name[-1], "BENCH_TRANSPORT": "dual"}
+            for name in names
+        },
+        "trials": [reference, candidate],
+    }
+    report = delay_eval.paired_live_trials(matrix, names)
+    assert report["fixedDelayPair"] == {"reference": "dual-4", "candidate": "dual-2"}
+    (pair,) = report["pairs"]
+    assert pair["reference"]["appliedFrames"] == 4
+    assert pair["candidate"]["appliedFrames"] == 2
+    assert pair["savedFrames"] == 2
+    assert pair["labMargins"] == {
+        "passed": False,
+        "exceeded": ["host.captureP95Gap", "host.missedCallbackShare"],
+        "missing": [],
+    }
+
+    candidate["metrics"]["guest"]["transport"] = "reliable"
+    assert delay_eval.paired_live_trials(matrix, names)["counts"] == {"unverified": 1}
+    matrix["configs"]["dual-2"]["BENCH_TRANSPORT"] = "reliable"
+    with pytest.raises(ValueError, match="same transport"):
+        delay_eval.paired_live_trials(matrix, names)
+
+
 def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     pair = compare(trial("shadow"), trial("apply"))
     assert pair["status"] == "measured-reduction"
