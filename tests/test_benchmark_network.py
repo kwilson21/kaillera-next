@@ -130,6 +130,8 @@ def test_served_engine_rejects_bytes_that_disagree_with_the_core_address(served_
 def test_matrix_records_identity_and_stops_after_a_change(
     served_files, monkeypatch, tmp_path, changed
 ):
+    # These synthetic trials never use the physical benchmark rig.
+    monkeypatch.setattr(benchmark, "fcntl", None)
     out = tmp_path / "matrix"
     rom = tmp_path / "test.z64"
     rom.write_bytes(b"local fixture")

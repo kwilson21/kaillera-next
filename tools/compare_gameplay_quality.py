@@ -154,6 +154,8 @@ def compare(before, after):
         raise ValueError("The device, harness, fixtures or requested workloads differ")
     # Older matrix harnesses did not enable these optional trial settings.
     for flag in (
+        "startup_fixture",
+        "exclusive",
         "arrival_deadlines",
         "execution_timing",
         "composited_frames",
