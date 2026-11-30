@@ -1838,7 +1838,7 @@ const resyncExtrasProbeInitScript = (wrapNativeExport) => {
     });
     around('_kn_set_frame', (call, args) => {
       if (wrote) {
-        const resync = window.NetplayRollback?.getHudCounters?.()?.resyncCount ?? null;
+        const resync = window.NetplayRollback?.getInfo?.()?.resyncCount ?? null;
         P.applies.push({ frame: args[0], resync, ...hiddenOf(m) });
       }
       const audit = wrote && window.__tp?.captureReconnectRewind;
