@@ -2854,6 +2854,20 @@ for (;;) {
   await host.waitForTimeout(1000);
 }
 if (inBattle) {
+  if (BENCH_QUALITY_SHADOW && (BENCH_QUALITY_SHADOW_CPU || DROP_PEER_MS > 0)) {
+    // Long controls need an active round through the last grade window.
+    // Script attacks without stick motion so the fighters stay on stage.
+    await Promise.all(
+      [host, guest].map((page, slot) =>
+        page.evaluate((offset) => {
+          window.__knInputOverride = (frame) => ({
+            ...window.KNShared.ZERO_INPUT,
+            buttons: (frame + offset) % 90 < 3 ? 1 : 0,
+          });
+        }, slot * 23),
+      ),
+    );
+  }
   if (BENCH_GUEST_CPU_RATE > 1 && !BENCH_QUALITY_SHADOW_CPU) {
     const devtools = await guest.context().newCDPSession(guest);
     await devtools.send('Emulation.setCPUThrottlingRate', { rate: BENCH_GUEST_CPU_RATE });
@@ -4120,11 +4134,12 @@ const browserQualityShadow = BENCH_QUALITY_SHADOW
   ? {
       ...(await host.evaluate(() => {
         const host = window.knNetworkQualityShadow();
+        const activeBattle = window.NetplayRollback.isInMatch();
         // Pause and resume within one browser task, before another shadow poll.
         window.NetplayRollback.pauseTick();
         window.NetplayRollback.resumeTick();
         const pauseCleared = window.knNetworkQualityShadow() === null;
-        return { host, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
+        return { host, activeBattle, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
       })),
       guest: await guest.evaluate(() => window.knNetworkQualityShadow()),
       control: qualityShadowControl,

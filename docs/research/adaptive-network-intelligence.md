@@ -319,6 +319,8 @@ With WebKit hosting and Chromium joining over verified TURN, seed 6882 matched a
 
 On native TURN with four-frame dual input, seed 6870 applied 4× guest CPU throttling for the middle third of a 75-second battle. The guest's forward rate fell from 60.0 to 43.5 fps. The host went from Excellent to no grade and back to Excellent. All 4,100 finalized frames matched. Seed 6871 closed the guest link and blocked signaling for 12 seconds. The host cleared its Good grade during the drop, still withheld a grade at the guest's resync, then reported Excellent after a fresh window. Both peers retained four frames. The harness matched 4,578 finalized frames with 89.6% coverage and excluded 521 frames inside the proven recovery window.
 
+With battle-only gating enabled, a repeat of the CPU control dropped from 60.0 to 42.3 guest fps. The grade cleared and all 4,054 finalized frames matched. The fighters reached the results screen before the final observation, which correctly withheld a grade. The long controls use attacks without stick motion to keep the battle active through the final observation.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
