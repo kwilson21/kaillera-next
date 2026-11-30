@@ -270,6 +270,13 @@
   const _diagnosticOptions = window.KNDiag?.options ?? {};
   const _isLocalDev = _diagnosticOptions.local;
   const _delayShadow = _isLocalDev ? window.KNCore?.play?.createDelayShadow?.() : null;
+  const _networkQualityShadow =
+    _isLocalDev && _diagnosticOptions.tickProfile
+      ? window.KNCore?.play?.createNetworkQualityShadow?.({
+          source: () => _networkQualitySource(),
+          profile: () => window.__knTickProfile || [],
+        })
+      : null;
   const _knPerfLight = _diagnosticOptions.light;
   const _knTraceDiagnostics = _diagnosticOptions.trace;
   const _knDeepDiagnostics = _diagnosticOptions.deep;
@@ -6487,6 +6494,7 @@
       window.KNDesync?.forgetFrom(lateFrame);
       _rbCheckBook?.forgetFrom(lateFrame);
       _trainingCapture?.rewind(lateFrame);
+      _networkQualityShadow?.clear();
       if (!_cutRerun || lateFrame < _cutRerun.from) _cutRerun = { from: lateFrame, at: performance.now() };
     }
     return lateFrame;
@@ -6856,6 +6864,7 @@
   const TICK_MAX_BACKLOG_SLOTS = 12; // was 4, which a 5+ frame rollback's replay could exceed
   let _tickDroppedSlots = 0; // slots skipped by the backlog reset (reported in knTickProfileSummary)
   const _stopTickPump = () => {
+    _networkQualityShadow?.clear();
     if (_tickInterval !== null) clearInterval(_tickInterval);
     if (_tickRaf !== null) APISandbox.nativeCancelRAF(_tickRaf);
     _tickWorker?.terminate();
@@ -8026,7 +8035,10 @@
       fifo: Uint32Array.from(fifo ?? []),
     };
   };
-  const _checkpointCapture = () => (_checkpointAligned() ? _readCheckpointCore(_frameNum) : null);
+  const _checkpointCapture = () => {
+    if (!_checkpointAligned()) return null;
+    return _executionTiming ? _executionTiming.capture(_frameNum, _readCheckpointCore) : _readCheckpointCore(_frameNum);
+  };
   const _captureMatchCore = (frame) => {
     const s = _readCheckpointCore(frame);
     const sram = s && _captureSaveRam(_checkpointMod());
@@ -8457,6 +8469,7 @@
             ),
           ),
         recovering: () => {
+          _networkQualityShadow?.clear();
           _pendingResyncState = null;
           setStatus('Verifying checkpoint recovery…', 'recovering');
         },
@@ -11674,6 +11687,7 @@
     // Host: the number a guest sent ahead of its next request on this
     // channel. It lives and dies with the channel.
     let syncRequestIdNext = 0;
+    const inputTimeline = _reconnectInputTimeline();
 
     const onOpen = () => {
       const peer = _peers[remoteSid];
@@ -11768,6 +11782,7 @@
         // before they could clear it (the runaway).
         if (peer.slot !== null && peer.slot !== undefined) {
           resetPeerState(peer.slot, 'reconnect', { peer, sid: remoteSid });
+          _sendReconnectInputHistory(peer, ch, inputTimeline);
         }
         if (_playerSlot !== 0) {
           _lastResyncTime = 0;
@@ -16886,15 +16901,51 @@
     _syncLog(`MATCH-INPUT-CLEAR reason=${reason} local=${localBuffered} remote=${remoteBuffered}`);
   };
 
-  const _buildInputHistoryTail = (ack, max) => {
+  const _buildInputHistoryTail = (ack, max, newest = _frameNum - 1) => {
     const tail = [];
     // A resync can rewind into a previously authored range. Repeat only
     // retained inputs strictly before the packet's own frame.
-    for (const frame of window.KNCore.framesToSendAgain(ack, _frameNum - 1, max)) {
+    for (const frame of window.KNCore.framesToSendAgain(ack, newest, max)) {
       const input = _localInputs[frame];
       if (input !== undefined) tail.push({ ...input, frame });
     }
     return tail;
+  };
+
+  let _reconnectHistory = null;
+  const _reconnectInputTimeline = () => ({ match: KNState.matchId, epoch: _syncQueueEpoch, restore: _resyncCount });
+  const _reconnectHistoryIsCurrent = (scope) =>
+    scope && scope.match === KNState.matchId && scope.epoch === _syncQueueEpoch && scope.restore === _resyncCount;
+  const _recordReconnectInput = () => {
+    if (!_reconnectHistoryIsCurrent(_reconnectHistory) || _reconnectHistory.last + 1 !== _frameNum) {
+      _reconnectHistory = {
+        ..._reconnectInputTimeline(),
+        first: _frameNum,
+        last: _frameNum,
+      };
+      return;
+    }
+    _reconnectHistory.last = _frameNum;
+  };
+
+  const _sendReconnectInputHistory = (peer, ch, timeline) => {
+    if (_phase !== PHASE_RUNNING || !_useCRollback || _rbTransport !== 'reliable') return;
+    if (ch !== peer.dc || ch._knPc !== peer.pc) return;
+    if (!_reconnectHistoryIsCurrent(timeline) || !_reconnectHistoryIsCurrent(_reconnectHistory)) return;
+    // An ordered channel starts empty after reconnect. The first required
+    // input may precede the latest retained frame by the rollback window.
+    const frame = _reconnectHistory.last;
+    if (frame < 0 || frame > _frameNum || _frameNum - frame > 1) return;
+    const input = _localInputs[frame];
+    if (input === undefined) return;
+    const history = _buildInputHistoryTail(_reconnectHistory.first - 1, RB_INPUT_HISTORY_MAX, frame - 1);
+    try {
+      const packet = KNShared.encodeInput(frame, input, -1, history);
+      ch.send(packet.buffer);
+      _syncLog(`reconnect input sent slot=${peer.slot} bytes=${packet.byteLength}`);
+    } catch (_) {
+      // Reconnect state restoration still runs if the channel closed.
+    }
   };
 
   const _sendFrameInput = (peer, inputDc, localInput, ackFrame, redundantTail, nowSend) => {
@@ -18864,10 +18915,74 @@
     return mask;
   };
 
+  const _networkQualityWindowUsable = () => {
+    if (
+      _phase !== PHASE_RUNNING ||
+      !_useCRollback ||
+      _predictionsPaused ||
+      _externalTickPaused ||
+      _isSpectator ||
+      _rbTransport !== 'dual' ||
+      _rbInitFrame < 0 ||
+      _frameNum <= _rbInitFrame + BOOT_GRACE_FRAMES ||
+      document.hidden ||
+      window.EJS_emulator?.paused ||
+      _coreFatalError ||
+      window._rbPendingInit ||
+      (_config.matchReturn && !_config.matchReturn.playing) ||
+      _lastUsersUpdated?.hostReturnDeadline ||
+      _lateJoinHoldsFrame() ||
+      _joinHold ||
+      _checkpoint?.holdsFrame ||
+      _cutRerun ||
+      _ownerRepair ||
+      _pendingResyncState ||
+      _resyncRequestInFlight ||
+      _owedResync ||
+      _lifecycleResyncPending ||
+      _syncTargetFrame >= 0 ||
+      _catchUpTo >= 0 ||
+      _hostMatchUnverified() ||
+      _activeRoster?.size !== 2
+    )
+      return false;
+    const game = _config?.gameId;
+    return (game === 'ssb64' || game === 'smash-remix') && NetplayRollbackApi.isInMatch();
+  };
+
+  const _networkQualitySource = () => {
+    if (!_networkQualityWindowUsable()) return null;
+    const peers = getInputPeers();
+    const peer = peers[0];
+    if (
+      peers.length !== 1 ||
+      peer.synthetic ||
+      peer.reconnecting ||
+      _peerPhantom[peer.slot] ||
+      peer.dc?.readyState !== 'open' ||
+      !peer.rbDcUnreliable ||
+      peer.rbDc?.readyState !== 'open'
+    )
+      return null;
+    const failedRollbacks = window.EJS_emulator?.gameManager?.Module?._kn_get_failed_rollbacks?.();
+    if (!Number.isInteger(failedRollbacks) || failedRollbacks < 0) return null;
+    return {
+      ordered: peer.dc,
+      fast: peer.rbDc,
+      epoch: _syncQueueEpoch,
+      resyncs: _resyncCount,
+      request: _resyncRequestId,
+      failedRollbacks,
+      frame: _frameNum,
+      rtt: peer.rttSamples ?? [],
+    };
+  };
+
   const tick = () => {
     _executionTiming?.enter(_tickNextAt + TICK_TARGET_MS);
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
+    if (_networkQualityShadow?.observing && !_networkQualityWindowUsable()) _networkQualityShadow.clear();
     _trainingCapture?.observe(_syncQueueEpoch, _trainingPeerMask(), _frameNum, DELAY_FRAMES);
     _chk('enter');
     if (_phase !== PHASE_RUNNING) {
@@ -19236,6 +19351,7 @@
       _auditRecordLocal(_frameNum, localInput);
       _checkpoint?.journal.witness(_playerSlot, _frameNum, _ownerTuple(localInput));
       if (!joinHoldsOwnInput && !inputSuppressed && _extraInputDelay === 0) {
+        if (_rbTransport === 'reliable' && _useCRollback) _recordReconnectInput();
         _rememberAuthoredOwnerInput(_frameNum, localInput);
       }
     }
@@ -21768,6 +21884,7 @@
     );
     if (!publication) return false;
     _ownerRepair = { proof, publication, attempts, peerKey: owner.peerKey, failed, mod, fed: false };
+    _networkQualityShadow?.clear();
     if (!_ownerRelay().sendRequest(proof)) {
       _ownerRepair = null;
       _recovery.publication.cancelActive(_syncQueueEpoch, now);
@@ -23387,6 +23504,7 @@
     _lateJoin = false;
     _phase = PHASE_IDLE;
     _delayShadow?.clear();
+    _networkQualityShadow?.clear();
     _runSubstate = RUN_NORMAL;
     window._knPreventRetroArchVisibilityPause = false;
     if (window._knSyncLog === _syncLog) window._knSyncLog = null;
@@ -23763,6 +23881,7 @@
     pauseTick: () => {
       if (!_externalTickPaused) {
         _externalTickPaused = true;
+        _networkQualityShadow?.clear();
         window.VirtualGamepad?.clearBufferedButtons();
         // Reset the deadline so we don't try to "catch up" on the lost time.
         _tickNextAt = performance.now() + TICK_TARGET_MS;
@@ -24017,6 +24136,16 @@
   if (_isLocalDev) {
     window.knSelfTest = () => window.NetplayRollback?.selfTest?.() ?? 'not available';
     window.knRollbackStats = () => window.NetplayRollback?.getRollbackStats?.() ?? 'not available';
+  }
+  if (_networkQualityShadow) {
+    window.knNetworkQualityShadow = (enabled) => {
+      if (typeof enabled === 'boolean') _networkQualityShadow.setEnabled(enabled);
+      return _networkQualityShadow.read();
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) _networkQualityShadow.clear();
+    });
+    window.addEventListener('pagehide', () => _networkQualityShadow.setEnabled(false));
   }
   if (_delayShadow) {
     window.knDelayShadow = (enabled) => {

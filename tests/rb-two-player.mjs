@@ -694,6 +694,7 @@
  * BENCH_DELAY_POLICY=shadow|apply|browser-shadow evaluates the start-only candidate.
  * Shadow only records it. Apply changes the host's delay in the loopback lab.
  * Browser-shadow exercises the actual in-page loopback developer tool.
+ * BENCH_DELAY_FIXTURE=1 fixes the startup observation for a shadow/apply pair.
  * BENCH_PACKET_RELAY=1 forces relay-only ICE and verifies the selected path.
  * Use a local TURN service for packet-layer experiments.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
@@ -708,6 +709,7 @@
 
  */
 import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
+import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -722,13 +724,14 @@ import {
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
+import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
+import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
 import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
@@ -762,11 +765,19 @@ const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
+const BENCH_QUALITY_SHADOW = process.env.BENCH_QUALITY_SHADOW === '1';
+if (BENCH_QUALITY_SHADOW && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_QUALITY_SHADOW needs a loopback Rollback network baseline');
+}
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
 const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
+}
+const BENCH_ARRIVAL_DEADLINES = process.env.BENCH_ARRIVAL_DEADLINES === '1';
+if (BENCH_ARRIVAL_DEADLINES && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_ARRIVAL_DEADLINES requires a loopback Rollback network baseline');
 }
 const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
@@ -785,6 +796,7 @@ if (
   throw new Error('BENCH_FRAME_DELAY requires a Rollback network baseline and a supported delay');
 }
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
 if (
   BENCH_DELAY_POLICY !== null &&
   (!['shadow', 'apply', 'browser-shadow'].includes(BENCH_DELAY_POLICY) ||
@@ -793,6 +805,9 @@ if (
     BENCH_FRAME_DELAY !== null)
 ) {
   throw new Error('BENCH_DELAY_POLICY needs a loopback Rollback baseline without a forced benchmark delay');
+}
+if (BENCH_DELAY_FIXTURE && BENCH_DELAY_POLICY !== 'shadow' && BENCH_DELAY_POLICY !== 'apply') {
+  throw new Error('BENCH_DELAY_FIXTURE needs a lab shadow or apply trial');
 }
 const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
 const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
@@ -884,6 +899,11 @@ const START_SILENT = process.env.START_SILENT === '1';
 const START_HIDDEN = process.env.START_HIDDEN === '1';
 const START_LOST = process.env.START_LOST === '1' || START_HIDDEN;
 const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
+const BENCH_RECONNECT_TIMING = process.env.BENCH_RECONNECT_TIMING === '1';
+if (BENCH_RECONNECT_TIMING && !(NETWORK_BASELINE && MODE === 'rollback' && DROP_PEER_MS > 0)) {
+  throw new Error('BENCH_RECONNECT_TIMING needs a loopback Rollback peer reconnect trial');
+}
+let reconnectInputTiming = null;
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
@@ -1760,8 +1780,12 @@ const resyncExtrasProbeInitScript = () => {
     });
     around('_kn_set_frame', (call, args) => {
       if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
+      const audit = wrote && window.__tp?.captureReconnectRewind;
+      const before = audit ? m._kn_get_frame() : null;
       wrote = false;
-      return call(...args);
+      const result = call(...args);
+      if (audit && m._kn_get_frame() === args[0]) audit(before, args[0]);
+      return result;
     });
     P.wrapped = true;
   };
@@ -1966,6 +1990,9 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (BENCH_ARRIVAL_DEADLINES) {
+    await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
+  }
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
@@ -2090,7 +2117,20 @@ const guest = await mkPage(guestBrowser, 'guest', {
 });
 // LOSE_INPUTS_BEFORE_FALLBACK re-arms the host's transport through knDiag,
 // which exists only with ?knDiag (it turns on nothing else).
-const HOST_QUERY = QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
+const QUALITY_QUERY = BENCH_QUALITY_SHADOW ? '&tickProfile=1' : '';
+const containsShadowGrade = (data) =>
+  typeof data === 'string' && /"grade"\s*:\s*"(Excellent|Good|Fair|Poor|Unstable)"/.test(data);
+let shadowReportSent = false;
+if (BENCH_QUALITY_SHADOW) {
+  const check = (data) => {
+    shadowReportSent ||= containsShadowGrade(data);
+  };
+  for (const page of [host, guest]) {
+    page.on('request', (request) => check(request.postData()));
+    page.on('websocket', (socket) => socket.on('framesent', (frame) => check(frame.payload)));
+  }
+}
+const HOST_QUERY = QUERY + QUALITY_QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
 let shadowInOutgoingPayload = false;
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const checkPayload = (payload) => {
@@ -2102,8 +2142,16 @@ if (BENCH_DELAY_POLICY === 'browser-shadow') {
 
 await host.goto(`${URL}/play.html?room=${room}&host=1&name=Host&mode=rollback${HOST_QUERY}`);
 await host.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
-await guest.goto(`${URL}/play.html?room=${room}&name=Guest${QUERY}`);
+await guest.goto(`${URL}/play.html?room=${room}&name=Guest${QUERY}${QUALITY_QUERY}`);
 await guest.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
+if (BENCH_QUALITY_SHADOW) {
+  for (const page of [host, guest]) {
+    await page.waitForFunction(() => typeof window.knNetworkQualityShadow === 'function');
+    if ((await page.evaluate(() => window.knNetworkQualityShadow())) !== null)
+      throw new Error('The local connection grade must be off by default');
+  }
+  await host.evaluate(() => window.knNetworkQualityShadow(true));
+}
 for (const [index, p] of [host, guest].entries()) {
   await p.locator("#rom-drop input[type='file']").setInputFiles(ROM);
   if (!CAPTURE_TRAINING) continue;
@@ -2152,7 +2200,7 @@ if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const missingOrRecorded = await host.evaluate(() => window.knDelayShadow?.(true) !== null);
   if (missingOrRecorded) throw new Error('Loopback delay shadow is unavailable or retained an older result');
 } else if (BENCH_DELAY_POLICY !== null) {
-  await installDelayTrial(host, BENCH_DELAY_POLICY);
+  await installDelayTrial(host, BENCH_DELAY_POLICY, BENCH_DELAY_FIXTURE ? startupDelayFixture : null);
 }
 if (FORCE_DELAY !== null) {
   for (const p of [host, guest]) {
@@ -2426,6 +2474,8 @@ const install = async (p, role) => {
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
         if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
+        W.arrivalDelay = W.networkStart?.delay;
+        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -2603,9 +2653,21 @@ const install = async (p, role) => {
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;
+      W.arrivalDeadlines = window.__knArrivalDeadlines?.();
+      if (W.arrivalDeadlines) {
+        const feed = m._kn_feed_input;
+        const remoteSlot = role === 'host' ? 1 : 0;
+        m._kn_feed_input = function (slot, frame, ...input) {
+          const result = feed.call(this, slot, frame, ...input);
+          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now());
+          return result;
+        };
+      }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {
+        const forward = W.arrivalDeadlines && Number.isInteger(W.arrivalDelay) && m._kn_get_replay_depth() === 0;
         const r = post.apply(this, a);
+        if (forward) W.arrivalDeadlines.forward(r - 1 - W.arrivalDelay, performance.now());
         const idle = (m._kn_get_replay_depth?.() ?? 0) === 0;
         // The page's own lag, max + 1 of the window its engine was armed
         // with (tests/hash-lag.mjs says why); null until it is armed.
@@ -2669,6 +2731,7 @@ const install = async (p, role) => {
 };
 await install(host, 'host');
 await install(guest, 'guest');
+if (BENCH_RECONNECT_TIMING) await Promise.all([host, guest].map((page) => page.evaluate(installReconnectHashAudit)));
 
 // #62 repro: click through the toolbar "more" menu into the feedback form
 // and back out. Fire-and-forget from setTimeout callers below — a click
@@ -3046,6 +3109,14 @@ if (inBattle) {
       DROP_PEER_MS + DROP_PEER_RECOVER_MS + 30000,
     );
     console.log(`DROP_PEER_MS: guest resynced after the reconnect: ${reconnected} (${Date.now() - started} ms)`);
+    if (BENCH_RECONNECT_TIMING && reconnected) {
+      // The receiver may apply in the same task as the first input; allow one forward tick.
+      await host.waitForTimeout(80);
+      const [hostTiming, guestTiming] = await Promise.all(
+        [host, guest].map((page) => page.evaluate(readReconnectInputTiming)),
+      );
+      reconnectInputTiming = { host: hostTiming, guest: guestTiming };
+    }
     await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
     if (CATCH_UP_HOLE_MS > 0)
       dropPeer.holeDropped = await host.evaluate(() => window.__knInputsDroppedAfterOpen.slice());
@@ -3995,6 +4066,7 @@ const collect = (p, VISUAL_CHECK) =>
     const sync = window.NetplayRollback.exportSyncLog?.() || '';
     return {
       hashes: window.__tp.hashes,
+      reconnectRewinds: window.__tp.reconnectRewinds,
       // The lag this page read its hashes at, and each time its engine was
       // armed (tests/hash-lag.mjs).
       hashLag: window.__knHashLag ?? null,
@@ -4027,6 +4099,7 @@ const collect = (p, VISUAL_CHECK) =>
               window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
                 ? profileSamples
                 : null,
+            arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -4078,6 +4151,19 @@ const collect = (p, VISUAL_CHECK) =>
   }, VISUAL_CHECK);
 const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
 const executionTiming = await finishExecutionTrace?.(H.executionTiming, G.executionTiming);
+const browserQualityShadow = BENCH_QUALITY_SHADOW
+  ? {
+      ...(await host.evaluate(() => {
+        const host = window.knNetworkQualityShadow();
+        // Pause and resume within one browser task, before another shadow poll.
+        window.NetplayRollback.pauseTick();
+        window.NetplayRollback.resumeTick();
+        const pauseCleared = window.knNetworkQualityShadow() === null;
+        return { host, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
+      })),
+      guest: await guest.evaluate(() => window.knNetworkQualityShadow()),
+    }
+  : null;
 // The lag each page read its hashes at (tests/hash-lag.mjs), and the largest
 // any page used at any point (a re-arm mid-match can change it): how far
 // behind a frame an event can show in the hashes.
@@ -5133,6 +5219,7 @@ const networkBaselineOf = (peer, fps) => {
     gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
   }
   return {
+    ...(BENCH_ARRIVAL_DEADLINES && { arrivalDeadlines: peer.networkBaseline.arrivalDeadlines }),
     rttStart: start.rtt,
     rttEnd: end.rtt,
     delayFrames: end.delay,
@@ -5157,6 +5244,7 @@ const networkBaselineOf = (peer, fps) => {
   };
 };
 const summary = {
+  ...(BENCH_RECONNECT_TIMING && { reconnectInputTiming }),
   room,
   mode: MODE,
   // Lockstep: each page logged that it predicts nothing, and how often a
@@ -5307,6 +5395,8 @@ if (NETWORK_BASELINE) {
   };
   if (executionTiming) summary.networkBaseline.executionTiming = executionTiming;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
+  if (browserQualityShadow)
+    summary.networkBaseline.browserQualityShadow = { ...browserQualityShadow, shadowReportSent };
   if (BENCH_PRESENTATION_TIMING) {
     summary.networkBaseline.presentationTiming = { host: H.presentationTiming, guest: G.presentationTiming };
   }
@@ -5366,6 +5456,11 @@ if (RESYNC_FAULT) summary[RESYNC_ONE_BACK ? 'resyncOneBack' : 'resyncSameFrame']
 if (unansweredSocketResyncReport) summary.unansweredSocketResync = unansweredSocketResyncReport;
 summary.resyncExtras = resyncExtrasReport;
 fs.writeFileSync(`${OUT}/hashes.json`, JSON.stringify({ H: H.hashes, G: G.hashes }));
+if (BENCH_RECONNECT_TIMING)
+  fs.writeFileSync(
+    `${OUT}/reconnect-rewinds.json`,
+    JSON.stringify({ host: H.reconnectRewinds, guest: G.reconnectRewinds }),
+  );
 fs.writeFileSync(`${OUT}/summary.json`, JSON.stringify(summary, null, 1));
 console.log(JSON.stringify(summary, null, 1));
 const recoveryNote = frozenRecoveryNote(
@@ -6167,6 +6262,16 @@ console.log(
     lines: [...H.sync.split('\n'), ...G.sync.split('\n')].filter((l) => l.includes('PREDICTED-KNOWN')).slice(0, 6),
   }),
 );
+const arrivalDeadlinesFailed =
+  BENCH_ARRIVAL_DEADLINES &&
+  ['host', 'guest'].some((role) => {
+    const peer = summary.networkBaseline[role];
+    return (
+      !peer.arrivalDeadlines || peer.arrivalDeadlines.scored < 120 || peer.resyncs !== 0 || peer.failedRollbacks !== 0
+    );
+  });
+if (arrivalDeadlinesFailed)
+  console.log('BENCH_ARRIVAL_DEADLINES requires 120 scored uses per peer without match recovery');
 const qualityWindowsFailed =
   QUALITY_WINDOWS &&
   ![summary.networkBaseline?.qualityWindows?.host, summary.networkBaseline?.qualityWindows?.guest].every(
@@ -6211,6 +6316,7 @@ if (packetRelayFailed) console.log('BENCH_PACKET_RELAY: both players must use no
 const delayRecommendationFailed =
   BENCH_DELAY_POLICY !== null &&
   (!H.delayRecommendation ||
+    (BENCH_DELAY_FIXTURE && !H.delayRecommendation.fixtureUsed) ||
     Number(delayOf(H.sync)) !== H.delayRecommendation.appliedFrames ||
     Number(delayOf(G.sync)) !== H.delayRecommendation.appliedFrames);
 if (delayRecommendationFailed) console.log('BENCH_DELAY_POLICY: both peers must arm with the selected delay');
@@ -6229,11 +6335,27 @@ if (baselineFailed)
   console.log(
     'NETWORK_BASELINE: both peers must report the window, use the requested configuration and exercise the input fault',
   );
+const browserQualityShadowFailed =
+  BENCH_QUALITY_SHADOW &&
+  (!browserQualityShadow.host ||
+    browserQualityShadow.host.version !== 1 ||
+    browserQualityShadow.guest !== null ||
+    !browserQualityShadow.pauseCleared ||
+    !browserQualityShadow.cleared ||
+    shadowReportSent ||
+    [H.sync, G.sync].some(containsShadowGrade));
+if (browserQualityShadowFailed) console.log('BENCH_QUALITY_SHADOW: expected only a temporary host grade');
+const reconnectInputTimingFailed =
+  BENCH_RECONNECT_TIMING && !(reconnectInputTiming?.host && reconnectInputTiming.guest);
+if (reconnectInputTimingFailed) console.log('BENCH_RECONNECT_TIMING requires both reset-to-first-use windows');
 const failed =
+  browserQualityShadowFailed ||
+  reconnectInputTimingFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
   executionTimingFailed ||
   inputTimingFailed ||
+  arrivalDeadlinesFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||

@@ -110,6 +110,8 @@ function room(realTransfer = false) {
       headerWrites.push([name, typeof msg==='string' ? msg : [...msg]]);
     }});
     const _settleInputsBefore=(slot,frame)=>settled.push([slot,frame]);
+    let qualityDiscards=0;
+    const _networkQualityShadow={clear(){qualityDiscards++}};
     const SYNC_SEND_LOW_WATER=64000, SYNC_SEND_POLL_MS=1, SYNC_SEND_STALL_MS=1000;
     const getActivePeers=()=>Object.values(_peers);
     ${
@@ -325,6 +327,7 @@ for (const [game, remix] of [
     const run = room();
     if (remix) run('remix=true; gameStatus=1; sceneCurr=22');
     run("_escalateLostInput(_peers.a, 'push', now, 1066, true);");
+    assert.equal(run('qualityDiscards'), 1);
     assert.equal(run("bootEmits.filter(x=>x.data.type==='recovery-input-proof-request').length"), 1);
     const request = JSON.parse(run('JSON.stringify(bootEmits.at(-1).data)'));
     assert.equal(request.targetSid, 'actual-p2');

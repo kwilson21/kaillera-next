@@ -713,6 +713,7 @@ def main():
         )
         cases = {
             "version": 1,
+            "syntheticOnly": not (args.matrix or args.train_native_matrix),
             **({"featureVersion": feature_version} if args.fast_frame_gaps else {}),
             "datasetSha256": artifact["datasetSha256"],
             "cases": [

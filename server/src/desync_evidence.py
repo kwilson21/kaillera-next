@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 _CHECK = re.compile(r"^RB-CHECK f=([0-9]{1,10}) (MATCH|MISMATCH)(?: |$)")
 _LAST_GOOD = re.compile(r"\blastGood=([0-9]{1,10})(?: |$)")
 _PEER = re.compile(r"\bslot=([0-3])(?: |$)")
+_HASHES = re.compile(r"\bpeer=0x(-?[a-fA-F0-9]{1,8}) local=0x(-?[a-fA-F0-9]{1,8})(?: |$)")
 _SKIP = re.compile(
     r"^(?:\[C\] )?DEEP-MISPREDICT-SKIP slot=([0-3]) f=[0-9]{1,10} target=([0-9]{1,10}) myF=([0-9]{1,10}) "
 )
@@ -22,6 +23,9 @@ class GameplayChecks:
     first_frame: int | None = None
     last_good: int | None = None
     pairs: set[tuple[int, int]] = field(default_factory=set)
+
+    # Each log direction has at most one unambiguous hash pair at the earliest frame.
+    reports: dict[tuple[int, int | None], tuple[int, int] | None] = field(default_factory=dict)
 
     def observe(self, msg: str, slot: object) -> None:
         check = _CHECK.match(msg)
@@ -36,14 +40,38 @@ class GameplayChecks:
             self.first_frame = frame
             self.last_good = None
             self.pairs.clear()
+            self.reports.clear()
         if frame != self.first_frame:
             return
         good = _LAST_GOOD.search(msg)
         if good and int(good[1]) < frame:
             self.last_good = max(self.last_good or 0, int(good[1]))
         peer = _PEER.search(msg)
-        if peer and type(slot) is int and 0 <= slot < 4 and slot != int(peer[1]):
-            self.pairs.add((slot, int(peer[1])))
+        if type(slot) is not int or not 0 <= slot < 4:
+            return
+        remote = int(peer[1]) if peer else None
+        if remote == slot or (remote is None and " slot=" in msg):
+            return
+        if remote is not None:
+            self.pairs.add((slot, remote))
+        values = _HASHES.search(msg)
+        if values:
+            key = (slot, remote)
+            local, other = int(values[2], 16), int(values[1], 16)
+            if min(local, other) < -(1 << 31):
+                return
+            pair = (local & 0xFFFFFFFF, other & 0xFFFFFFFF)
+            if self.reports.setdefault(key, pair) != pair or pair[0] == pair[1]:
+                self.reports[key] = None
+
+    def corroborating_slots(self) -> tuple[int, int] | None:
+        for left in range(4):
+            for right in range(left + 1, 4):
+                for a in (self.reports.get((left, right)), self.reports.get((left, None))):
+                    for b in (self.reports.get((right, left)), self.reports.get((right, None))):
+                        if a and b and a == (b[1], b[0]):
+                            return left, right
+        return None
 
     def diagnosis(self, entries: list[dict]) -> str:
         if self.first_frame is None:
@@ -85,6 +113,9 @@ class GameplayChecks:
                             if skipped is None or witness < skipped:
                                 skipped = witness
         finding = f"Gameplay hashes differed at compared frame {self.first_frame}."
+        if witnesses := self.corroborating_slots():
+            left, right = witnesses
+            finding += f" P{left} and P{right} logged reversed local and remote hash values at that frame."
         if skipped:
             target, slot, remote = skipped
             return (

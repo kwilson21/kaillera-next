@@ -122,6 +122,8 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
     ${between('  const _ownerTuple =', '  const _ownerSession =')}
 
     ${engineFunction('_buildInputHistoryTail')}
+    let _resyncCount = 0;
+    ${between('  let _reconnectHistory =', '  const _sendReconnectInputHistory =')}
     ${engineFunction('_sendFrameInput')}
     ${engineFunction('_sendPendingRollbackInitInput')}
     ${engineFunction('_keepReliableInputs')}
@@ -568,4 +570,79 @@ test('a retired fast channel cannot deliver queued input from an old connection 
   open.peer.pc = {};
   open.channel.onmessage({ data });
   assert.deepEqual(seen, [data]);
+});
+
+test('a reopened reliable channel gets one bounded packet of its retained input history', () => {
+  const packets: ArrayBuffer[] = [];
+  const inputs = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [i, { ...pad, buttons: 100 + i }]));
+  delete inputs[12];
+  const ch = { _knPc: {}, send: (data: ArrayBuffer) => packets.push(data) };
+  const context = vm.createContext({
+    KNState: { matchId: 'battle' },
+    _syncQueueEpoch: 2,
+    _resyncCount: 3,
+    KNShared: { encodeInput },
+    window: { KNCore: { framesToSendAgain } },
+    _localInputs: inputs,
+    _frameNum: 20,
+    _rbTransport: 'reliable',
+    _useCRollback: true,
+    _phase: 'running',
+    PHASE_RUNNING: 'running',
+    peer: { slot: 1, dc: ch, pc: ch._knPc },
+    ch,
+    _syncLog() {},
+  });
+  const send = vm.runInContext(
+    `${between('  const RB_INPUT_HISTORY_MAX =', ';')};\n${engineFunction('_buildInputHistoryTail')}\n${between('  let _reconnectHistory =', '  const _sendReconnectInputHistory =')}\n${engineFunction('_sendReconnectInputHistory')}\nlet timeline = _reconnectInputTimeline(); () => _sendReconnectInputHistory(peer, ch, timeline)`,
+    context,
+  );
+  vm.runInContext('for (_frameNum = 0; _frameNum < 20; _frameNum++) _recordReconnectInput()', context);
+  send();
+  assert.equal(packets.length, 1);
+  const decoded = decodeInput(packets[0]!);
+  assert.equal(decoded.frame, 19);
+  assert.equal(decoded.buttons, inputs[19]!.buttons);
+  assert.equal(decoded.ackFrame, -1);
+  assert.ok(packets[0]!.byteLength <= 248);
+  assert.ok('redundant' in decoded);
+  assert.deepEqual(
+    decoded.redundant,
+    Array.from({ length: 14 }, (_, i) => i + 5)
+      .filter((f) => f !== 12)
+      .map((f) => ({ frame: f, ...inputs[f] })),
+  );
+
+  vm.runInContext('_frameNum = 0; _resyncCount++', context);
+  send();
+  assert.equal(packets.length, 1);
+  vm.runInContext('_recordReconnectInput()', context);
+  send();
+  assert.equal(packets.length, 1);
+  vm.runInContext('timeline = _reconnectInputTimeline()', context);
+  send();
+  assert.equal(decodeInput(packets[1]!).frame, 0);
+  assert.equal(packets[1]!.byteLength, 24);
+  for (const change of [
+    "_rbTransport = 'dual'",
+    "_rbTransport = 'unreliable'",
+    "_rbTransport = 'reliable'; _useCRollback = false",
+    "_useCRollback = true; _phase = 'menu'",
+    "_phase = 'running'; _frameNum = 100",
+  ]) {
+    vm.runInContext(change, context);
+    send();
+    assert.equal(packets.length, 2);
+  }
+  vm.runInContext('_frameNum = 0; _syncQueueEpoch++', context);
+  send();
+  assert.equal(packets.length, 2);
+  vm.runInContext("_recordReconnectInput(); KNState.matchId = 'other'", context);
+  send();
+  assert.equal(packets.length, 2);
+  vm.runInContext(
+    "_recordReconnectInput(); timeline = _reconnectInputTimeline(); ch.send = () => { throw Error('closed'); }",
+    context,
+  );
+  assert.doesNotThrow(send);
 });
