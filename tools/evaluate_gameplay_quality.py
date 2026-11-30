@@ -42,19 +42,29 @@ def evaluate(cases, directory):
         releases.add(release_pair)
         observed = set()
         alerts = set()
+        unresolved = set()
         for group in comparison["groups"]:
             for component, result in group["components"].items():
                 key = (group["profile"], group["config"], group["role"], component)
                 observed.add(key)
                 if result["regression"]:
                     alerts.add(key)
+                if result.get("inconclusive"):
+                    unresolved.add(key)
         row["alerts"] = sorted(alerts)
+        if unresolved:
+            row["unresolved"] = sorted(unresolved)
         if targets - observed:
             raise ValueError(f"{label}: expected observation absent from the measured workload")
         if targets:
-            row["outcome"] = "detected" if targets & alerts else "missed"
+            if targets & alerts:
+                row["outcome"] = "detected"
+            else:
+                row["outcome"] = "inconclusive" if targets & unresolved else "missed"
+        elif alerts:
+            row["outcome"] = "false_alert"
         else:
-            row["outcome"] = "false_alert" if alerts else "quiet"
+            row["outcome"] = "inconclusive" if unresolved else "quiet"
 
     positive = sum(r["label"] == "positive" for r in results)
     neutral = len(results) - positive

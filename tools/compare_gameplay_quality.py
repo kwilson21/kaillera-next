@@ -108,6 +108,20 @@ def execution_measures(trial, role):
     }
 
 
+def pacing_votes(pairs, floor, fraction):
+    affected = uncertain = 0
+    for baseline, candidate in pairs:
+        a, b = baseline["forwardGapP95Ms"], candidate["forwardGapP95Ms"]
+        # Overflow stores the ceiling of the maximum gap. The rounded P95
+        # can be anywhere from the overflow bucket through that ceiling.
+        a_low, b_low = min(a, 256), min(b, 256)
+        if b_low - a >= max(floor, fraction * a):
+            affected += 1
+        elif b - a_low >= max(floor, fraction * a_low):
+            uncertain += 1
+    return affected, uncertain
+
+
 def compare(before, after):
     baseline, candidate = trials(before, "Baseline"), trials(after, "Candidate")
     identity = (
@@ -198,16 +212,25 @@ def compare(before, after):
             ]
             components = {}
             for key, (direction, floor, fraction) in bounds.items():
-                affected = sum(
-                    direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
-                    for a, b in pairs
-                )
+                if key == "forwardGapP95Ms":
+                    affected, uncertain = pacing_votes(pairs, floor, fraction)
+                else:
+                    affected = sum(
+                        direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
+                        for a, b in pairs
+                    )
+                    uncertain = 0
                 components[key] = {
                     "baseline": median(a[key] for a, _ in pairs),
                     "candidate": median(b[key] for _, b in pairs),
                     "affectedSeeds": affected,
                     "regression": 2 * affected > len(pairs),
                 }
+                if uncertain:
+                    components[key]["uncertainSeeds"] = uncertain
+                    components[key]["inconclusive"] = (
+                        2 * affected <= len(pairs) < 2 * (affected + uncertain)
+                    )
             group = {
                 "profile": profile,
                 "config": config,
@@ -234,12 +257,16 @@ def compare(before, after):
                     for name in observed[0][0]
                 }
             groups.append(group)
-    alarm = any(
-        c["regression"] for group in groups for c in group["components"].values()
-    )
+    status = "pass"
+    for group in groups:
+        for component in group["components"].values():
+            if component["regression"]:
+                status = "regression"
+            elif status == "pass" and component.get("inconclusive"):
+                status = "inconclusive"
     return {
         "gqiVersion": 1,
-        "status": "regression" if alarm else "pass",
+        "status": status,
         "releases": release_ids,
         "groups": groups,
     }
@@ -262,7 +289,7 @@ def main():
         )
         return 2
     print(json.dumps(report, indent=2))
-    return int(report["status"] != "pass")
+    return {"pass": 0, "regression": 1, "inconclusive": 2}[report["status"]]
 
 
 if __name__ == "__main__":
