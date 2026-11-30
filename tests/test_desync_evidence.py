@@ -68,3 +68,33 @@ def test_reciprocal_hashes_are_independent_log_evidence_for_the_first_compared_f
         [a, b, row("RB-CHECK f=250 MISMATCH peer=0x5 local=0x6", 3)],
     ):
         assert "logged reversed" not in metrics(invalid).gameplay_diagnosis
+
+
+def test_conflicting_targeted_observation_cannot_be_replaced_by_a_legacy_hash():
+    legacy = row("RB-CHECK f=300 MISMATCH peer=0x2 local=0x1", 0)
+    targeted = row("RB-CHECK f=300 MISMATCH peer=0x4 local=0x1 slot=1", 0)
+    reciprocal = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 slot=0", 1)
+
+    for observations in (
+        [legacy, targeted],
+        [targeted, legacy],
+        [legacy, targeted, {**legacy, "msg": legacy["msg"] + " slot=1"}],
+    ):
+        result = metrics([*observations, reciprocal])
+        assert result.first_divergence_frame == 300
+        assert "logged reversed" not in result.gameplay_diagnosis
+
+
+def test_legacy_hash_cannot_identify_a_peer_in_a_mesh():
+    legacy = row("RB-CHECK f=300 MISMATCH peer=0x2 local=0x1", 0)
+    reciprocal = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 slot=0", 1)
+    third = row("starting Rollback", 2)
+
+    assert "logged reversed" not in metrics([legacy, reciprocal, third]).gameplay_diagnosis
+    assert (
+        "logged reversed"
+        not in _compute_metrics("match", [{"slot": 2}], [legacy, reciprocal], None, None).gameplay_diagnosis
+    )
+
+    targeted = {**legacy, "msg": legacy["msg"] + " slot=1"}
+    assert "logged reversed" in metrics([targeted, reciprocal, third]).gameplay_diagnosis
