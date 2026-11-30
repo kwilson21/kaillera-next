@@ -17,7 +17,13 @@ cp "$SRC/kn_rollback.c" "$SRC/kn_rollback.h" "$SRC/kn_gameplay_addrs.h" \
     "$SRC/kn_hash_registry.c" "$SRC/kn_hash_registry.h" "$OUT/src/"
 python3 "$ROOT/build/inject-rb-probes.py" "$OUT/src" >/dev/null
 
-gcc -shared -fPIC -O0 -g -Wl,--no-undefined \
+# The Darwin linker rejects unresolved symbols in dylibs by default.
+link_flags=(-shared -fPIC -O0 -g)
+if [[ "$(uname -s)" != Darwin ]]; then
+    link_flags+=(-Wl,--no-undefined)
+fi
+
+gcc "${link_flags[@]}" \
     -I"$OUT/src" -DKN_ENABLE_HASH_REGISTRY \
     "$OUT/src/kn_rollback.c" "$OUT/src/kn_hash_registry.c" "$HERE/fake_core.c" \
     -o "$OUT/libkn_rollback_test.so"

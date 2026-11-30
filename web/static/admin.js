@@ -195,6 +195,7 @@
             <td>P${escapeHtml(String(l.slot ?? '?'))}</td>
             <td>${escapeHtml(l.player_name || '-')}</td>
             <td>${duration}</td>
+            <td>${s.gameplayQuality?.version === 1 && Number.isFinite(s.gameplayQuality.score) ? Math.round(s.gameplayQuality.score) : '—'}</td>
             <td>${issues}</td>
             <td><span style="color:${endedColor}">${escapeHtml(String(l.ended_by || 'active'))}</span></td>
             <td title="${escapeHtml(String(l.updated_at || ''))}">${l.updated_at ? timeAgo(new Date(l.updated_at + 'Z').getTime() / 1000) : '-'}</td>
@@ -214,7 +215,7 @@
           </div>
         </div>
         <table>
-          <thead><tr><th>Slot</th><th>Player</th><th>Duration</th><th>Issues</th><th>Ended</th><th>Updated</th></tr></thead>
+          <thead><tr><th>Slot</th><th>Player</th><th>Duration</th><th title="Gameplay Quality Index, version 1">GQI v1</th><th>Issues</th><th>Ended</th><th>Updated</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>`;
@@ -291,6 +292,11 @@
       timeline.textContent = 'Loading timeline…';
       const verdicts = document.createElement('div');
       if (data.match_id) verdicts.textContent = 'Desync not verified.';
+      if (data.gameplay_diagnosis) {
+        const diagnosis = document.createElement('p');
+        diagnosis.textContent = data.gameplay_diagnosis;
+        extras.append(diagnosis);
+      }
       extras.append(verdicts, timeline);
       // These are independent: a timeline failure cannot block verdicts,
       // raw download, screenshots or the summary already on screen.

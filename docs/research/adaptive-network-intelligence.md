@@ -41,6 +41,11 @@ KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 \
 
 Repeat with `BENCH_FRAME_DELAY=4` to compare one supported setting through the existing host-announced start path. This substitutes the host's start calculation in the harness. Both peers must report the requested effective delay. The harness checks finalized gameplay and game-state hashes with its existing coverage requirement. Its `networkBaseline` record excludes menu rollback counts, reports the retained subset of tick-profile samples in the measurement window, and preserves missing observations. Configured delay is a responsiveness cost in frames. It does not measure controller-to-display latency.
 
+Pass `--execution-timing` to the local Chromium matrix to collect each peer's
+P99 forward completion interval, frames completed after their scheduled
+60 Hz slot ended, and main-thread CPU and elapsed milliseconds in replay ticks.
+The main-thread clock comes from Chromium tracing; incomplete marks fail the run.
+
 Recorded on the same Mac with seeds 430 and 543. Rollbacks and replay ticks are host/guest counts during the measurement window.
 
 | LAT / JITTER (ms) | Match delay | Rollbacks | Replay ticks | Game fps | Finalized battle hashes |
@@ -151,6 +156,8 @@ Use `--startup-fixture` with `selector-shadow` and `selector-lab` to estimate th
 The fixed observation plan uses 26-second battles on a local TURN relay with 60 / 35 ms normal packet jitter in seed 6883 and 70 / 45 ms in seed 6884. Run shadow first in 6883 and apply first in 6884. Use the input timing, presentation, stall and replay margins specified above and require full finalized hash coverage. This tests the two-frame trade-off under packet shaping without selecting comparisons based on the startup probes.
 
 In seed 6883 both peers used the intended seven and five frames and stayed at 60 fps. All 3,126 finalized battle frames matched. Median input-to-write time moved from 116.6 to 83.9 ms on the host and from 115.9 to 84.0 ms on the guest. Another browser match ran on the same Mac during the five-frame arm. Exclude this pair from the margin comparison.
+
+Seed 6884 matched all 3,131 finalized battle frames at 60 fps. Median input-to-write time moved from 117.3 to 83.9 ms on the host and from 117.1 to 83.0 ms on the guest. Both arms overlapped another browser match on the same Mac. The paired report excluded both seeds from qualification.
 
 
 

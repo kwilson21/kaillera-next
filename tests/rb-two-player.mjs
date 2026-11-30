@@ -708,6 +708,7 @@
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
 
  */
+import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -722,6 +723,7 @@ import {
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
+import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
@@ -767,6 +769,7 @@ const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
 }
+const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
 if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_INPUT_TIMING needs a loopback Rollback network baseline');
@@ -1497,8 +1500,10 @@ if (CLICK_DURING_BATTLE && !(BATTLE_SECONDS > 15)) {
   process.exit(1);
 }
 
-// The play page's TypeScript must be this tree's, built and served (bundle-check.mjs).
-await requireCurrentBundle(fileURLToPath(new globalThis.URL('..', import.meta.url)), URL);
+// Release comparisons hold the harness fixed and verify the bundle against the served release checkout.
+const engineRoot =
+  (NETWORK_BASELINE && process.env.KN_BENCH_ENGINE_ROOT) || fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(engineRoot, URL);
 
 fs.mkdirSync(OUT, { recursive: true });
 const room = 'TP' + Math.random().toString(36).slice(2, 8).toUpperCase();
@@ -1521,6 +1526,12 @@ const chromiumBrowser = async () =>
   }));
 let _webkitBrowser = null;
 const webkitBrowser = async () => (_webkitBrowser ??= await webkit.launch({ headless: HEADLESS }));
+if (
+  BENCH_EXECUTION_TIMING &&
+  (!NETWORK_BASELINE || MODE !== 'rollback' || HOST_BROWSER !== 'chromium' || GUEST_BROWSER !== 'chromium')
+) {
+  throw new Error('BENCH_EXECUTION_TIMING requires two loopback Chromium Rollback peers with tickProfile=1');
+}
 const hostBrowser = HOST_BROWSER === 'webkit' ? await webkitBrowser() : await chromiumBrowser();
 const guestBrowser = GUEST_BROWSER === 'webkit' ? await webkitBrowser() : await chromiumBrowser();
 
@@ -1957,6 +1968,11 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (BENCH_EXECUTION_TIMING) {
+    await ctx.addInitScript({
+      content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
+    });
+  }
   if (BENCH_INPUT_TIMING) {
     await ctx.addInitScript({ content: `window.__knLocalInputTiming = (${createLocalInputTiming});` });
   }
@@ -2065,6 +2081,7 @@ const setSignalingDown = async (page, down) => {
   }
 };
 
+const finishExecutionTrace = BENCH_EXECUTION_TIMING ? await startExecutionTrace(hostBrowser) : null;
 const host = await mkPage(hostBrowser, 'host');
 const guest = await mkPage(guestBrowser, 'guest', {
   throttleHz: THROTTLE_GUEST ? THROTTLE_GUEST_HZ : HIDE_GUEST_MS && !HIDE_GUEST_FROZEN ? 1 : 0,
@@ -2408,7 +2425,9 @@ const install = async (p, role) => {
       window.__tp.markFpsWindowStart = async () => {
         await window.__knLink.markFastCounters?.();
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
+        window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
+        if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -3926,6 +3945,7 @@ const collect = (p, VISUAL_CHECK) =>
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
     };
+    const gameplayQuality = window.NetplayRollback.getGameplayQuality?.();
     const m = window.EJS_emulator.gameManager.Module;
     let visual = null;
     if (VISUAL_CHECK) {
@@ -3981,11 +4001,21 @@ const collect = (p, VISUAL_CHECK) =>
       infoMode: window.NetplayRollback.getInfo?.()?.mode ?? null,
       fpsWindowStart: window.__tp.fpsWindowStart,
       fpsWindowEnd,
+      executionTiming: window.__knBenchmarkExecution?.stop(),
       presentationTiming,
       inputTiming: window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay) ?? null,
       networkBaseline: networkStart
         ? {
             start: networkStart,
+            gameplayQuality,
+            qualityPingMs: window.NetplayRollback.getHudCounters().pingMs,
+            // A release predating GQI can use the same meter if its diagnostic
+            // ring still covers the complete battle window.
+            legacyQualityTicks:
+              !window.NetplayRollback.getGameplayQuality &&
+              window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
+                ? profileSamples
+                : null,
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -4034,6 +4064,7 @@ const collect = (p, VISUAL_CHECK) =>
     };
   }, VISUAL_CHECK);
 const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
+const executionTiming = await finishExecutionTrace?.(H.executionTiming, G.executionTiming);
 // The lag each page read its hashes at (tests/hash-lag.mjs), and the largest
 // any page used at any point (a re-arm mid-match can change it): how far
 // behind a frame an event can show in the hashes.
@@ -5082,6 +5113,12 @@ const networkBaselineOf = (peer, fps) => {
       ? end[name] - start[name]
       : null;
   const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
+  let gameplayQuality = peer.networkBaseline.gameplayQuality;
+  if (peer.networkBaseline.legacyQualityTicks) {
+    const meter = createGameplayQuality(peer.fpsWindowStart.t);
+    for (const tick of peer.networkBaseline.legacyQualityTicks) meter.record(tick, tick.at);
+    gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
+  }
   return {
     rttStart: start.rtt,
     rttEnd: end.rtt,
@@ -5092,6 +5129,7 @@ const networkBaselineOf = (peer, fps) => {
     arrivalGaps,
     windowMs,
     gameFps: fps,
+    gameplayQuality: gameplayQuality ?? null,
     rollbacks: delta('rollbacks'),
     failedRollbacks: delta('failedRollbacks'),
     resyncs: delta('resyncs'),
@@ -5254,6 +5292,7 @@ if (NETWORK_BASELINE) {
     host: networkBaselineOf(H, gameFps.host),
     guest: networkBaselineOf(G, gameFps.guest),
   };
+  if (executionTiming) summary.networkBaseline.executionTiming = executionTiming;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (BENCH_PRESENTATION_TIMING) {
     summary.networkBaseline.presentationTiming = { host: H.presentationTiming, guest: G.presentationTiming };
@@ -6124,6 +6163,8 @@ const presentationTimingFailed =
     ({ presentationTiming }) => presentationTiming?.status !== 'measuring' || presentationTiming.samples < 120,
   );
 if (presentationTimingFailed) console.log('BENCH_PRESENTATION_TIMING: both players need at least 120 valid samples');
+const executionTimingFailed = BENCH_EXECUTION_TIMING && (!executionTiming.host || !executionTiming.guest);
+if (executionTimingFailed) console.error('Incomplete execution trace or missing renderer thread clock');
 const inputTimingFailed =
   BENCH_INPUT_TIMING &&
   [H, G].some(({ inputTiming }, index) => {
@@ -6171,6 +6212,7 @@ if (baselineFailed)
 const failed =
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
+  executionTimingFailed ||
   inputTimingFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||

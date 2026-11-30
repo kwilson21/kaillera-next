@@ -71,11 +71,13 @@ TRIAL_SOURCES = (
     "tests/rb-two-player.mjs",
     "tests/chromium-renderer.mjs",
     "tests/local-input-timing.mjs",
+    "tests/execution-timing.mjs",
     "tests/rb-page-network.mjs",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",
     "web/src/play/delay-recommendation.ts",
+    "web/src/page/gameplay-quality.ts",
 )
 CONFIGS = {
     "auto": {},
@@ -185,6 +187,7 @@ def run_trial(
     presentation_timing: bool = False,
     input_timing: bool = False,
     startup_fixture: bool = False,
+    execution_timing: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -198,6 +201,7 @@ def run_trial(
             "TMPDIR",
             "KN_URL",
             "KN_ROM",
+            "KN_BENCH_ENGINE_ROOT",
             "CHROMIUM_PATH",
             "PLAYWRIGHT_BROWSERS_PATH",
         )
@@ -221,6 +225,8 @@ def run_trial(
         env["BENCH_PACKET_RELAY"] = "1"
     if presentation_timing:
         env["BENCH_PRESENTATION_TIMING"] = "1"
+    if execution_timing:
+        env["BENCH_EXECUTION_TIMING"] = "1"
     if input_timing:
         env["BENCH_INPUT_TIMING"] = "1"
     if startup_fixture:
@@ -265,6 +271,10 @@ def main() -> int:
     parser.add_argument("--config", choices=CONFIGS, action="append", required=True)
     parser.add_argument("--seed", type=int, action="append", required=True)
     parser.add_argument("--seconds", type=int, default=16)
+    parser.add_argument(
+        "--quality-rig",
+        help="local label for the device pair and hardware setup used for release comparison",
+    )
     parser.add_argument("--order-seed", type=int, default=0)
     parser.add_argument("--quality-windows", action="store_true")
     parser.add_argument("--native-renderer", action="store_true")
@@ -272,6 +282,7 @@ def main() -> int:
     parser.add_argument("--presentation-timing", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
     parser.add_argument("--startup-fixture", action="store_true")
+    parser.add_argument("--execution-timing", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
@@ -326,7 +337,10 @@ def main() -> int:
         "presentation_timing": args.presentation_timing,
         "input_timing": args.input_timing,
         "startup_fixture": args.startup_fixture,
+        "execution_timing": args.execution_timing,
         "order_seed": args.order_seed,
+        "quality_rig": args.quality_rig,
+        "seeds": sorted(set(args.seed)),
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
         "trials": [],
@@ -352,6 +366,7 @@ def main() -> int:
             args.presentation_timing,
             args.input_timing,
             args.startup_fixture,
+            args.execution_timing,
         )
         try:
             if served_engine(base_url) != loaded_engine:

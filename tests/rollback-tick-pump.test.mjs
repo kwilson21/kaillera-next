@@ -47,6 +47,7 @@ function setUp() {
     _frameNum: 0,
     _tickReplayOnly: false,
     _tickDroppedSlots: 0,
+    _startQualityWindow: () => {},
     TICK_TARGET_MS: 1000 / 60,
     TICK_PUMP_INTERVAL_MS: 6,
     TICK_REPLAY_PUMP_BUDGET_MS: 12,
