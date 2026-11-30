@@ -1,9 +1,15 @@
 // Run: node --test tests/link-schedule.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { withoutLinkStarved } from './frozen-recovery.mjs';
 import { createLinkSchedule, createSeededRandom, frameAtTime, spansInFrames } from './link-schedule.mjs';
-import { createFastFrameWindow, createInputArrivalProbe, createInputFault } from './rb-page-network.mjs';
+import {
+  addNetworkInitScript,
+  createFastFrameWindow,
+  createInputArrivalProbe,
+  createInputFault,
+} from './rb-page-network.mjs';
 
 test('fast frame gaps ignore duplicate and reordered heads and stop on a channel replacement', () => {
   const probe = createFastFrameWindow();
@@ -212,4 +218,59 @@ test('a fast packet held before serialization does not hold later unordered inpu
     [9, 'rollback-input', 2],
     [48, 'rollback-input', 1],
   ]);
+});
+
+test('a shared sender serializes messages to different opponents; per-connection caps remain independent', async () => {
+  async function deliveryTimes(sharedUplink) {
+    let now = 0;
+    const wakes = new Map();
+    const sent = [];
+    class Channel extends EventTarget {
+      readyState = 'open';
+      label = 'lockstep';
+      get bufferedAmount() {
+        return 0;
+      }
+      get onmessage() {
+        return null;
+      }
+      set onmessage(_) {}
+      send() {
+        sent.push(now);
+      }
+    }
+    class Connection extends EventTarget {
+      createDataChannel() {
+        return new Channel();
+      }
+    }
+    const page = {
+      Worker: class {},
+      RTCDataChannel: Channel,
+      RTCPeerConnection: Connection,
+      performance: { now: () => now },
+      setTimeout: (fn, delay) => {
+        wakes.set(fn, now + delay);
+        return fn;
+      },
+      clearTimeout: (fn) => wakes.delete(fn),
+    };
+    const ctx = { addInitScript: ({ content }) => runInNewContext(content, { ...page, window: page }) };
+    await addNetworkInitScript(ctx, { kbps: 8, lat: 0, jitter: 0, seed: 11, sharedUplink });
+    for (let i = 0; i < 2; i++) new page.RTCPeerConnection().createDataChannel().send('x'.repeat(100));
+    for (let i = 0; wakes.size; i++) {
+      assert.ok(i < 10, 'the two messages must drain');
+      const [fn, at] = [...wakes].sort((a, b) => a[1] - b[1])[0];
+      wakes.delete(fn);
+      now = at;
+      fn();
+    }
+    if (sharedUplink) {
+      assert.equal(page.__knLink.sharedUplink().connections, 2);
+      assert.equal(page.__knLink.sharedUplink().unmapped, 0);
+    }
+    return sent;
+  }
+  assert.deepEqual(await deliveryTimes(false), [100, 100]);
+  assert.deepEqual(await deliveryTimes(true), [100, 200]);
 });

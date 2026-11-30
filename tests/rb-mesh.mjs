@@ -23,6 +23,7 @@
  *   MENU_TIMEOUT_S bounds them (default 1800).
  * BROWSERS: comma-separated Playwright engines in slot order, such as
  *   chromium,webkit,chromium,webkit. Defaults to Chromium for every slot.
+ * SHARED_UPLINK_KBPS limits each player’s combined outbound mesh traffic. LINK_KBPS limits each connection.
  * CHROMIUM_GPU=1: let Chromium use the system GPU instead of forcing SwiftShader.
  * MISSING_RECIPIENT=1 (PLAYERS=3|4): fail recovery to MISSING_RECIPIENT_SLOT
  *   (default last guest, slot 2 or 3). MISSING_RECIPIENT_FAILURES=1|2 defaults
@@ -254,6 +255,7 @@ const JOIN_WINDOW = 150;
 const LAT = Number(process.env.LAT || 50);
 const JITTER = Number(process.env.JITTER || 0);
 const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
+const SHARED_UPLINK_KBPS = Number(process.env.SHARED_UPLINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
@@ -375,6 +377,7 @@ if (
 )
   fail('BENCH_GAMEPLAY_QUALITY requires a local seeded mesh with tickProfile=1');
 const qualityScript = BENCH_GAMEPLAY_QUALITY && buildQualityObserver();
+if (SHARED_UPLINK_KBPS && LINK_KBPS) fail('Choose either a shared sender cap or a per-connection cap');
 if (!!REMOTE_BROWSER !== remoteSlots.size > 0)
   fail('REMOTE_BROWSER and REMOTE_SLOTS are both required for a split-host run');
 if (
@@ -390,7 +393,15 @@ if (SCREEN_SIZE && !/^\d+x\d+$/.test(SCREEN_SIZE))
 if (BATTLE_SEED !== null && !(Number.isInteger(BATTLE_SEED) && BATTLE_SEED >= 0 && BATTLE_SEED <= 0xffffffff)) {
   fail('BATTLE_SEED must be an unsigned 32-bit integer');
 }
-for (const [name, v] of Object.entries({ LAT, JITTER, LINK_KBPS, BATTLE_SECONDS, MENU_TIMEOUT_S, CATCH_UP_MS })) {
+for (const [name, v] of Object.entries({
+  LAT,
+  JITTER,
+  LINK_KBPS,
+  SHARED_UPLINK_KBPS,
+  BATTLE_SECONDS,
+  MENU_TIMEOUT_S,
+  CATCH_UP_MS,
+})) {
   if (!(Number.isFinite(v) && v >= 0)) fail(`${name}=${process.env[name]} invalid: a finite number >= 0`);
 }
 if (
@@ -519,7 +530,8 @@ const mkPage = async (slot, browser) => {
   await addNetworkInitScript(ctx, {
     lat: LAT,
     jitter: JITTER,
-    kbps: LINK_KBPS,
+    kbps: SHARED_UPLINK_KBPS || LINK_KBPS,
+    sharedUplink: SHARED_UPLINK_KBPS > 0,
     seed: BENCH_DELAY_POLICY || BENCH_EXECUTION_TIMING || BENCH_GAMEPLAY_QUALITY ? (BATTLE_SEED + slot) >>> 0 : null,
     forceRelay: BENCH_PACKET_RELAY,
   });
@@ -995,6 +1007,7 @@ const battleStart = await Promise.all(
       rb.resetCanvasCadence();
       window.__knBenchmarkExecution?.arm();
       const at = performance.now();
+      window.__mesh.uplinkStart = window.__knLink?.sharedUplink?.();
       if (quality) {
         window.__mesh.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, at);
         window.__mesh.qualityStart = at;
@@ -1760,12 +1773,20 @@ const P = await Promise.all(
     ...(await p.evaluate(() => {
       const at = performance.now();
       const start = window.__mesh.qualityStart;
+      const uplink = window.__knLink?.sharedUplink?.();
       const ticks = window.__knTickProfile ?? [];
       const measured = start === undefined ? ticks.length : ticks.filter((tick) => tick.at >= start).length;
       return {
         checkpoint: window.__meshCheckpoint?.() ?? null,
         recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
         battleEnd: { frame: window.__mesh.lastR, at },
+        ...(uplink && {
+          uplink: {
+            connections: uplink.connections,
+            unmapped: uplink.unmapped,
+            queuedPayloadBytes: uplink.bytes - window.__mesh.uplinkStart.bytes,
+          },
+        }),
         ...(start !== undefined && { gameplayQuality: window.__mesh.finishQuality(at) }),
         executionWindow: window.__knBenchmarkExecution?.stop(),
         tickProfile: measured ? window.knTickProfileSummary(Math.min(1200, measured)) : null,
@@ -2806,6 +2827,7 @@ const summary = {
   latencyMs: LAT,
   jitterMs: JITTER,
   linkKbps: LINK_KBPS,
+  ...(SHARED_UPLINK_KBPS > 0 && { sharedUplinkKbps: SHARED_UPLINK_KBPS, sharedUplinks: P.map((p) => p.uplink) }),
   inBattleAt: P.map((x) => x.inBattleAt),
   lastFrame: P.map((x) => x.lastR),
   // Per page: the lag its hashes were read at (rollback window + 1), each
@@ -2868,7 +2890,15 @@ const qualityFailed =
       Math.abs(q.durationMs - 1000 * seconds) > 50,
   );
 if (qualityFailed) console.log('BENCH_GAMEPLAY_QUALITY requires a complete GQI v1 battle window on every player');
+const uplinkFailed =
+  SHARED_UPLINK_KBPS > 0 &&
+  P.some(
+    ({ uplink }) =>
+      !uplink || uplink.connections < STARTERS - 1 || uplink.unmapped !== 0 || !(uplink.queuedPayloadBytes > 0),
+  );
+if (uplinkFailed) console.log('SHARED_UPLINK_KBPS requires active traffic on mapped mesh connections');
 const failed =
+  uplinkFailed ||
   qualityFailed ||
   (BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer)) ||
   dropLinkProblems.length > 0 ||

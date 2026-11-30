@@ -49,7 +49,7 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
 }
 
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast },
+  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
@@ -163,6 +163,15 @@ export const networkInitScript = (
     recordChannel(this, ch);
     return ch;
   };
+  const sender = sharedUplink ? {} : null;
+  const activeConnections = sharedUplink ? new WeakSet() : null;
+  let connected = 0;
+  if (sharedUplink)
+    window.__knLink.sharedUplink = () => ({
+      connections: connected,
+      bytes: net.stats.bytes,
+      unmapped: window.__knLink.unmappedChannels,
+    });
   const links = new WeakMap(); // connection (or a channel with none known) -> {link, timer}
   const channels = new WeakMap(); // RTCDataChannel -> its channel on the link
   const scheduleOf = (dc) => {
@@ -173,9 +182,14 @@ export const networkInitScript = (
       // Not seen being made: it gets a link of its own, and the summary says so.
       owner = dc;
       window.__knLink.unmappedChannels++;
+    } else if (activeConnections && !activeConnections.has(owner)) {
+      activeConnections.add(owner);
+      connected++;
     }
-    let l = links.get(owner);
-    if (!l) links.set(owner, (l = { link: net.link(), timer: null, dcs: [] }));
+    // A sender cap makes channels to different opponents compete on one outbound link.
+    const linkOwner = sender ?? owner;
+    let l = links.get(linkOwner);
+    if (!l) links.set(linkOwner, (l = { link: net.link(), timer: null, dcs: [] }));
     ch = net.channel(l.link, dc.label, !(reorderFast && dc.label === 'rollback-input' && dc.ordered === false));
     ch.pumped = l;
     l.dcs.push([dc, ch]);
@@ -666,8 +680,9 @@ export const addNetworkInitScript = (
     measureArrival = false,
     forceRelay = false,
     reorderFast = false,
+    sharedUplink = false,
   },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
   });
