@@ -25,19 +25,26 @@ def finite(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def trials(report):
+def trials(report, arm):
     expected = set(product(report["profiles"], report["configs"], report["seeds"]))
     result = {(r["profile"], r["config"], r["seed"]): r for r in report["trials"]}
+    for (profile, config, seed), trial in result.items():
+        failures = [
+            key
+            for key in ("engine_error", "harness_error", "fixture_error")
+            if trial.get(key)
+        ]
+        if trial["exit"] != 0 or failures:
+            reason = ", ".join([f"exit {trial['exit']}", *failures])
+            raise ValueError(
+                f"{arm} trial {profile}/{config}/seed {seed} failed ({reason})"
+            )
     if set(result) != expected or len(result) != len(report["trials"]) or not result:
         raise ValueError("Incomplete or duplicate matrix trials")
     return result
 
 
 def checked_peer(trial, role):
-    if trial["exit"] != 0 or any(
-        trial.get(key) for key in ("engine_error", "harness_error", "fixture_error")
-    ):
-        raise ValueError("Harness or provenance gate failed")
     hashes = trial["hashes"]
     if not (
         hashes["battleFramesCompared"] > 0
@@ -60,6 +67,7 @@ def checked_peer(trial, role):
 
 
 def compare(before, after):
+    baseline, candidate = trials(before, "Baseline"), trials(after, "Candidate")
     identity = (
         "version",
         "quality_rig",
@@ -88,11 +96,20 @@ def compare(before, after):
         k not in before or k not in after or before[k] != after[k] for k in identity
     ):
         raise ValueError("The device, harness, fixtures or requested workloads differ")
+    # Older matrix harnesses did not enable these optional trial settings.
+    for flag in (
+        "arrival_deadlines",
+        "execution_timing",
+        "composited_frames",
+        "neural_prediction",
+    ):
+        a, b = before.get(flag, False), after.get(flag, False)
+        if not isinstance(a, bool) or not isinstance(b, bool) or a != b:
+            raise ValueError(f"The requested {flag} workloads differ")
     if len(set(before["seeds"])) < 3:
         raise ValueError(
             "At least three distinct paired seeds are required per workload"
         )
-    baseline, candidate = trials(before), trials(after)
     release_ids = [report["served_engine"] for report in (before, after)]
     if any(
         not release.get("version") or not release.get("sha256")

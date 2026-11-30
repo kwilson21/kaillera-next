@@ -93,3 +93,30 @@ def test_missing_or_inequivalent_workload_never_passes():
         change(b)
         with pytest.raises(ValueError):
             quality.compare(a, b)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["arrival_deadlines", "execution_timing", "composited_frames", "neural_prediction"],
+)
+def test_optional_settings_are_part_of_workload_identity(flag):
+    a, b = matrix(), matrix()
+    b[flag] = False
+    assert quality.compare(a, b)["status"] == "pass"
+    for invalid in (True, None, 0):
+        b[flag] = invalid
+        with pytest.raises(ValueError, match=flag):
+            quality.compare(a, b)
+    a[flag] = b[flag] = True
+    assert quality.compare(a, b)["status"] == "pass"
+
+
+def test_failed_trial_identifies_workload_before_missing_browser_identity():
+    a, b = matrix(), matrix()
+    b.pop("browser_builds")
+    b["trials"][1].update(exit=2, engine_error="incomplete core")
+    with pytest.raises(
+        ValueError,
+        match=r"Candidate trial lan/dual-4/seed 2 failed .*exit 2, engine_error",
+    ):
+        quality.compare(a, b)
