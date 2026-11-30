@@ -5532,15 +5532,23 @@ if (NETWORK_BASELINE) {
     const peers = { host: reports[0], guest: reports[1] };
     const verdict = certifyArrivalPair(peers, expectedArrivalStart, BATTLE_SEED);
     const tapes = summary.networkBaseline.mixedBattle;
-    const identity = [
-      NETWORK_SEED,
-      LAT,
-      JITTER,
-      BENCH_FRAME_DELAY,
-      BENCH_TRANSPORT,
-      tapes.host.sha256,
-      tapes.guest.sha256,
-    ];
+    const identity = {
+      networkSeed: NETWORK_SEED,
+      latencyMs: LAT,
+      jitterMs: JITTER,
+      linkKbps: LINK_KBPS,
+      reorderFast: BENCH_REORDER_FAST,
+      fastLossRate: FAST_LOSS_RATE,
+      fastBurstLength: FAST_BURST_LENGTH,
+      orderedHoldEvery: ORDERED_HOLD_EVERY,
+      orderedHoldMs: ORDERED_HOLD_MS,
+      delay: BENCH_FRAME_DELAY,
+      transport: BENCH_TRANSPORT,
+      nativeRenderer: CHROMIUM_GPU,
+      guestCpuRate: BENCH_GUEST_CPU_RATE,
+      hostInputs: tapes.host.sha256,
+      guestInputs: tapes.guest.sha256,
+    };
     let qualification = verdict;
     if (verdict.eligible) {
       if (

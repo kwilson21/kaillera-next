@@ -124,8 +124,8 @@ export function createPairedArrivalGate({ first, end, rows, slack, slot }, peerO
       if (origin === null || failure) return;
       const tag = frame - origin;
       if (!selected(tag) || feeds.has(tag)) return;
-      if (lastPreFrontier === frontier || (lastNative?.frontier === frontier && tag < lastNative.tag))
-        fail('ambiguous-native-drain', tag);
+      if (lastPreFrontier === frontier) fail('first-feed-after-pre-tick', tag);
+      else if (lastNative?.frontier === frontier && tag < lastNative.tag) fail('nonmonotone-native-drain', tag);
       else if (!released.has(tag)) fail('no-physical-receipt', tag);
       else if (inReplay) fail('first-feed-during-replay', tag);
       else if (rows && due.get(tag) !== frontier) fail('native-frontier-mismatch', tag);

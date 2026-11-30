@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { wrapNativeExport } from './native-export-probe.mjs';
 import { decodeInput, encodeInput } from '../web/src/input-wire.ts';
 import { createPairedArrivalGate, certifyArrivalPair, validateArrivalManifest } from './paired-arrivals.mjs';
 
@@ -219,4 +220,72 @@ test('both directions retain the same per-tag native receipt despite different p
     runs[0].rows,
     rows.map(([tag, f]) => [tag, f + 1]),
   );
+});
+
+test('packet order alone cannot certify feeds separated by a native pre-tick at the same frontier', async () => {
+  const record = rig(null);
+  await record.next(1);
+  record.send(fast, packet(101));
+  record.drain();
+  record.send(fast, packet(102));
+  record.drain();
+  assert.equal(record.gate.problem().reason, 'first-feed-after-pre-tick');
+  assert.equal(record.gate.problem().frontier, 1);
+  const reversed = rig(null);
+  await reversed.next(1);
+  reversed.send(fast, packet(102));
+  reversed.send(fast, packet(101));
+  reversed.gate.feed(102, false);
+  reversed.gate.feed(101, false);
+  assert.equal(reversed.gate.problem().reason, 'nonmonotone-native-drain');
+});
+
+test('native first-feed and forward-boundary audit survives lazy exports and an outer post-tick observer', () => {
+  const gate = createPairedArrivalGate(
+    {
+      first: 1,
+      end: 3,
+      rows: [
+        [1, 1],
+        [2, 2],
+      ],
+      slack: 0,
+      slot: 1,
+    },
+    () => true,
+    decodeInput,
+  );
+  let next = 100;
+  const m = { _kn_get_replay_depth: () => 0 };
+  function lazy(name, resolved) {
+    m[name] = function (...args) {
+      m[name] = resolved;
+      return m[name](...args);
+    };
+  }
+  lazy('_kn_pre_tick', () => 0);
+  lazy('_kn_feed_input', () => 1);
+  lazy('_kn_post_tick', () => ++next);
+  gate.observeNative(m, wrapNativeExport);
+  const post = m._kn_post_tick;
+  let outerCalls = 0;
+  m._kn_post_tick = function (...args) {
+    outerCalls++;
+    return post.apply(this, args);
+  };
+  gate.start(100);
+  for (const tag of [101, 102]) {
+    assert.equal(m._kn_post_tick(), tag);
+    gate.receive(fast, packet(tag), () => m._kn_feed_input(1, tag, 0, 0, 0, 0, 0));
+    assert.equal(m._kn_pre_tick(), 0);
+  }
+  assert.equal(outerCalls, 2);
+  assert.deepEqual(gate.finish(), {
+    origin: 100,
+    failure: null,
+    rows: [
+      [1, 1],
+      [2, 2],
+    ],
+  });
 });
