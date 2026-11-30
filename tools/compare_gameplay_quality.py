@@ -67,6 +67,36 @@ def checked_peer(trial, role):
     return q
 
 
+def execution_measures(trial, role):
+    peers = trial["metrics"].get("executionTiming")
+    timing = peers.get(role) if isinstance(peers, dict) else None
+    if not isinstance(timing, dict):
+        raise ValueError(f"Incomplete {role} execution timing for seed {trial['seed']}")
+    frames = timing.get("normalFrames")
+    missed = timing.get("missedFrameDeadlines")
+    replays = timing.get("replayTicks")
+    cpu = timing.get("replayThreadCpuMs")
+    gap = timing.get("forwardGapP99Ms")
+    if (
+        type(frames) is not int
+        or frames < 2
+        or frames != trial["metrics"][role]["gameplayQuality"].get("forwardTicks")
+        or type(missed) is not int
+        or not 0 <= missed <= frames
+        or type(replays) is not int
+        or replays < 0
+        or not finite(cpu)
+        or (replays == 0 and cpu != 0)
+        or not finite(gap)
+    ):
+        raise ValueError(f"Incomplete {role} execution timing for seed {trial['seed']}")
+    return {
+        "forwardGapP99Ms": gap,
+        "replayCpuMsPerForwardFrame": cpu / frames,
+        "missedDeadlineShare": missed / frames,
+    }
+
+
 def compare(before, after):
     baseline, candidate = trials(before, "Baseline"), trials(after, "Candidate")
     identity = (
@@ -133,13 +163,14 @@ def compare(before, after):
         raise ValueError("Missing served release identity")
     groups = []
     for profile, config in product(before["profiles"], before["configs"]):
+        keys = [(profile, config, seed) for seed in sorted(set(before["seeds"]))]
         for role in ("host", "guest"):
             pairs = [
                 (
-                    checked_peer(baseline[profile, config, seed], role),
-                    checked_peer(candidate[profile, config, seed], role),
+                    checked_peer(baseline[k], role),
+                    checked_peer(candidate[k], role),
                 )
-                for seed in sorted(set(before["seeds"]))
+                for k in keys
             ]
             components = {}
             for key, (direction, floor, fraction) in BOUNDS.items():
@@ -153,17 +184,32 @@ def compare(before, after):
                     "affectedSeeds": affected,
                     "regression": 2 * affected > len(pairs),
                 }
-            groups.append(
-                {
-                    "profile": profile,
-                    "config": config,
-                    "role": role,
-                    "seeds": len(pairs),
-                    "baselineGqi": median(a["score"] for a, _ in pairs),
-                    "candidateGqi": median(b["score"] for _, b in pairs),
-                    "components": components,
+            group = {
+                "profile": profile,
+                "config": config,
+                "role": role,
+                "seeds": len(pairs),
+                "baselineGqi": median(a["score"] for a, _ in pairs),
+                "candidateGqi": median(b["score"] for _, b in pairs),
+                "components": components,
+            }
+            if before.get("execution_timing"):
+                observed = [
+                    (
+                        execution_measures(baseline[k], role),
+                        execution_measures(candidate[k], role),
+                    )
+                    for k in keys
+                ]
+                group["executionTiming"] = {
+                    name: {
+                        "baseline": median(a[name] for a, _ in observed),
+                        "candidate": median(b[name] for _, b in observed),
+                        "pairedDelta": median(b[name] - a[name] for a, b in observed),
+                    }
+                    for name in observed[0][0]
                 }
-            )
+            groups.append(group)
     alarm = any(
         c["regression"] for group in groups for c in group["components"].values()
     )
