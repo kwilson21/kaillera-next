@@ -17,6 +17,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {
     "lan": {"LAT": "5", "JITTER": "2"},
+    "relay-only": {"LAT": "0", "JITTER": "0"},
     "wan": {"LAT": "50", "JITTER": "20"},
     "high-latency": {"LAT": "95", "JITTER": "35"},
     "tail-jitter": {"LAT": "30", "JITTER": "90"},
@@ -278,6 +279,9 @@ def main() -> int:
         for profile in args.profile
     ):
         parser.error("fault-after-observation profiles require --quality-windows")
+
+    if "relay-only" in args.profile and not args.packet_relay:
+        parser.error("relay-only requires --packet-relay")
 
     if args.quality_windows and (
         not 10 <= args.seconds < 40 or args.config != ["dual-4"]
