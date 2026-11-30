@@ -741,7 +741,12 @@ import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
+import {
+  addDelayTrialPolicy,
+  installDelayTrial,
+  installFixedDelay,
+  startupDelayFixture,
+} from './adaptive-delay-policy.mjs';
 import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
@@ -2270,12 +2275,7 @@ if (SYNC_FOLLOW_UP === 'direct') await host.evaluate(() => (window._knTransportO
 if (BENCH_TRANSPORT !== null) {
   await host.evaluate((transport) => (window._knTransportOverride = transport), BENCH_TRANSPORT);
 }
-if (BENCH_FRAME_DELAY !== null) {
-  await host.evaluate((delay) => {
-    const current = window.KNCore.delayAtStart;
-    window.KNCore.delayAtStart = (saved, negotiated) => current(saved, negotiated > 0 ? delay : negotiated);
-  }, BENCH_FRAME_DELAY);
-}
+if (BENCH_FRAME_DELAY !== null) await installFixedDelay(host, BENCH_FRAME_DELAY);
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const missingOrRecorded = await host.evaluate(() => window.knDelayShadow?.(true) !== null);
   if (missingOrRecorded) throw new Error('Loopback delay shadow is unavailable or retained an older result');

@@ -120,6 +120,9 @@ CONFIGS = {
 }
 
 
+MESH_CONFIGS = ("auto", "delay-2", "delay-4", "delay-6")
+
+
 ENGINE_SCRIPTS = (
     "/static/dist/kn-core.js",
     "/static/netplay-rollback.js",
@@ -268,11 +271,12 @@ def mesh_observations(summary):
 def mesh_metrics(report, trial):
     players = report["players"]
     roles = mesh_roles(players)
+    config = trial["config"]
     if (
         players == 2
         or not all(report.get(k) is True for k in ("native_renderer", "packet_relay", "exclusive"))
-        or trial["config"] != "auto"
-        or report["configs"]["auto"] != {}
+        or config not in MESH_CONFIGS
+        or report["configs"][config] != CONFIGS[config]
     ):
         raise ValueError("Invalid mesh matrix configuration")
     mesh = trial["mesh"]
@@ -330,6 +334,9 @@ def mesh_metrics(report, trial):
         or any(not values or any(type(d) is not int or d < 0 or d != delays[0][0] for d in values) for values in delays)
     ):
         raise ValueError("Missing or inconsistent native mesh input delay")
+    requested_delay = CONFIGS[config].get("BENCH_FRAME_DELAY")
+    if requested_delay is not None and delays[0][0] != int(requested_delay):
+        raise ValueError("Native mesh did not arm at the requested fixed delay")
     metrics = {"browserBuilds": {}, "delayFrames": delays[0][0], "relayProtocols": []}
     for slot, (role, peer) in enumerate(zip(roles, by_slot, strict=True)):
         routes = mesh["selectedRoutes"][slot]
@@ -565,7 +572,7 @@ def main() -> int:
         if not (args.packet_relay and args.native_renderer and args.quality_rig and args.exclusive):
             parser.error("mesh comparisons require --packet-relay --native-renderer --quality-rig and --exclusive")
         if (
-            args.config != ["auto"]
+            not set(args.config) <= set(MESH_CONFIGS)
             or any(set(PROFILES[p]) != {"LAT", "JITTER"} for p in args.profile)
             or any(
                 (
@@ -583,7 +590,7 @@ def main() -> int:
                 )
             )
         ):
-            parser.error("mesh comparisons use auto configuration and latency/jitter profiles")
+            parser.error("mesh comparisons use Auto or a fixed delay configuration with latency/jitter profiles")
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
     if (args.record_arrivals or args.replay_arrivals) and not (args.mixed_battle and args.packet_relay):

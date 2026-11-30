@@ -313,11 +313,13 @@ def test_optional_arrival_and_execution_probes_reach_the_trial(
     )
 
 
-def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path):
+@pytest.mark.parametrize("config,expected_delay", [("auto", None), ("delay-4", "4")])
+def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path, config, expected_delay):
     from types import SimpleNamespace
 
     def run(command, *, env, **unused):
         assert command == ["node", "tests/rb-mesh.mjs"]
+        assert env.get("BENCH_FRAME_DELAY") == expected_delay
         assert (env["PLAYERS"], env["BATTLE_SEED"], env["SHARED_UPLINK_KBPS"]) == ("4", "5", "256")
         assert (env["BENCH_GAMEPLAY_QUALITY"], env["BENCH_PACKET_RELAY"], env["CHROMIUM_GPU"]) == ("1", "1", "1")
         return SimpleNamespace(returncode=3)
@@ -326,7 +328,7 @@ def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path):
     trial = benchmark.run_trial(
         tmp_path,
         "wan",
-        "auto",
+        config,
         5,
         16,
         False,

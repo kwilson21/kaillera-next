@@ -41,3 +41,9 @@ export const installDelayTrial = (host, mode, fixture = null) =>
     },
     { mode, fixture },
   );
+
+export const installFixedDelay = (host, frames) =>
+  host.evaluate((delay) => {
+    const current = window.KNCore.delayAtStart;
+    window.KNCore.delayAtStart = (saved, negotiated) => current(saved, negotiated > 0 ? delay : negotiated);
+  }, frames);

@@ -237,12 +237,18 @@ import { createExecutionTiming, startExecutionTrace } from './execution-timing.m
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { buildQualityObserver } from './quality-observer-script.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
+import {
+  addDelayTrialPolicy,
+  installDelayTrial,
+  installFixedDelay,
+  startupDelayFixture,
+} from './adaptive-delay-policy.mjs';
 import { catchUpHoleInput } from './directional-input-gate.mjs';
 import { observeCheckpoint } from './checkpoint-observer.mjs';
 import { installNativeInputObserver } from './native-input-observer.mjs';
 import { appliedForTag, joinHashAgreement, joinInputAgreement, joinStateFrame } from './join-input-check.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
+import { MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import { heldPredictionAfterReset, reconnectSyncWindow } from './drop-link-check.mjs';
 
 const URL = process.env.KN_URL || 'http://localhost:27888';
@@ -258,6 +264,7 @@ const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
 const SHARED_UPLINK_KBPS = Number(process.env.SHARED_UPLINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
+const fixedDelay = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
 const BENCH_GAMEPLAY_QUALITY = process.env.BENCH_GAMEPLAY_QUALITY === '1';
 const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
@@ -376,6 +383,15 @@ if (
     new URLSearchParams(QUERY.replace(/^&/, '')).get('tickProfile') !== '1')
 )
   fail('BENCH_GAMEPLAY_QUALITY requires a local seeded mesh with tickProfile=1');
+if (
+  fixedDelay !== null &&
+  (!BENCH_GAMEPLAY_QUALITY ||
+    BENCH_DELAY_POLICY ||
+    !Number.isInteger(fixedDelay) ||
+    fixedDelay < MIN_FRAME_DELAY ||
+    fixedDelay > MAX_FRAME_DELAY)
+)
+  fail('BENCH_FRAME_DELAY requires a seeded mesh quality trial and a supported input delay');
 const qualityScript = BENCH_GAMEPLAY_QUALITY && buildQualityObserver();
 if (SHARED_UPLINK_KBPS && LINK_KBPS) fail('Choose either a shared sender cap or a per-connection cap');
 if (!!REMOTE_BROWSER !== remoteSlots.size > 0)
@@ -639,6 +655,7 @@ const anyFighter = process.env.MENU_AUTOPILOT
   : !!romHash && romHash !== SSB64_US_HASH;
 console.log(`room ${room}: ${STARTERS} players ROM-ready; starting (anyFighter=${anyFighter})`);
 if (BENCH_DELAY_POLICY) await installDelayTrial(host, BENCH_DELAY_POLICY, delayFixture);
+if (fixedDelay !== null) await installFixedDelay(host, fixedDelay);
 await host.click('#start-btn');
 
 // Dismiss the tap-to-start prompt wherever it shows, until every emulator runs.
@@ -2796,11 +2813,12 @@ const delayTrialFailed =
     (!delayRecommendation?.fixtureUsed ||
       delayRecommendation.proposedFrames !== 5 ||
       delayRecommendation.appliedFrames !== (BENCH_DELAY_POLICY === 'apply' ? 5 : 7))) ||
-  (BENCH_DELAY_POLICY &&
+  ((BENCH_DELAY_POLICY || fixedDelay !== null) &&
     engineDelays.some(
-      (delays) => !delays.length || delays.some((delay) => delay !== delayRecommendation?.appliedFrames),
+      (delays) =>
+        !delays.length || delays.some((delay) => delay !== (fixedDelay ?? delayRecommendation?.appliedFrames)),
     ));
-if (delayTrialFailed) console.log('BENCH_DELAY_POLICY: every player must arm with the selected host delay');
+if (delayTrialFailed) console.log('Every mesh player must arm with the selected host delay');
 const relayTrialFailed =
   BENCH_PACKET_RELAY &&
   selectedRoutes.some(

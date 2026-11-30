@@ -403,3 +403,17 @@ def test_overflow_only_abstains_when_it_could_change_the_majority(
         sys, "argv", ["compare_gameplay_quality", str(tmp_path / "baseline"), str(tmp_path / "candidate")]
     )
     assert quality.main() == exit_code
+
+
+def test_mesh_fixed_delay_rejects_matching_but_unrequested_native_delay():
+    baseline = mesh_matrix(3)
+    baseline["configs"] = {"delay-4": {"BENCH_FRAME_DELAY": "4"}}
+    for trial in baseline["trials"]:
+        trial["config"] = "delay-4"
+        trial["mesh"]["engineDelays"] = [[4], [4], [4]]
+
+    assert quality.compare(baseline, copy.deepcopy(baseline))["status"] == "pass"
+    for trial in baseline["trials"]:
+        trial["mesh"]["engineDelays"] = [[3], [3], [3]]
+    with pytest.raises(ValueError, match="requested fixed delay"):
+        quality.compare(baseline, copy.deepcopy(baseline))
