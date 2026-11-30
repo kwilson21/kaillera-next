@@ -694,6 +694,7 @@
  * BENCH_DELAY_POLICY=shadow|apply|browser-shadow evaluates the start-only candidate.
  * Shadow only records it. Apply changes the host's delay in the loopback lab.
  * Browser-shadow exercises the actual in-page loopback developer tool.
+ * BENCH_DELAY_FIXTURE=1 fixes the startup observation for a shadow/apply pair.
  * BENCH_PACKET_RELAY=1 forces relay-only ICE and verifies the selected path.
  * Use a local TURN service for packet-layer experiments.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
@@ -712,6 +713,7 @@
 
  */
 import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
+import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -721,19 +723,26 @@ import {
   frozenRecoveryNote,
   inFrozenRecovery,
   inFrozenRecoveryAftermath,
+  POST_RECOVERY_MIN_FRAMES,
   withoutLinkStarved,
 } from './frozen-recovery.mjs';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
+import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
-import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
+import {
+  compareFastDelivery,
+  networkQualityWindow,
+  outcomeGrade,
+  reconnectQualityReference,
+} from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
   observerDbNote,
@@ -776,6 +785,10 @@ const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
 }
+const BENCH_ARRIVAL_DEADLINES = process.env.BENCH_ARRIVAL_DEADLINES === '1';
+if (BENCH_ARRIVAL_DEADLINES && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_ARRIVAL_DEADLINES requires a loopback Rollback network baseline');
+}
 const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
 if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
@@ -793,6 +806,7 @@ if (
   throw new Error('BENCH_FRAME_DELAY requires a Rollback network baseline and a supported delay');
 }
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
 if (
   BENCH_DELAY_POLICY !== null &&
   (!['shadow', 'apply', 'browser-shadow'].includes(BENCH_DELAY_POLICY) ||
@@ -801,6 +815,9 @@ if (
     BENCH_FRAME_DELAY !== null)
 ) {
   throw new Error('BENCH_DELAY_POLICY needs a loopback Rollback baseline without a forced benchmark delay');
+}
+if (BENCH_DELAY_FIXTURE && BENCH_DELAY_POLICY !== 'shadow' && BENCH_DELAY_POLICY !== 'apply') {
+  throw new Error('BENCH_DELAY_FIXTURE needs a lab shadow or apply trial');
 }
 const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
 const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
@@ -889,6 +906,11 @@ const START_SILENT = process.env.START_SILENT === '1';
 const START_HIDDEN = process.env.START_HIDDEN === '1';
 const START_LOST = process.env.START_LOST === '1' || START_HIDDEN;
 const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
+const BENCH_RECONNECT_TIMING = process.env.BENCH_RECONNECT_TIMING === '1';
+if (BENCH_RECONNECT_TIMING && !(NETWORK_BASELINE && MODE === 'rollback' && DROP_PEER_MS > 0)) {
+  throw new Error('BENCH_RECONNECT_TIMING needs a loopback Rollback peer reconnect trial');
+}
+let reconnectInputTiming = null;
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 const BENCH_QUALITY_SHADOW_CPU = BENCH_QUALITY_SHADOW && BENCH_GUEST_CPU_RATE > 1;
 const BENCH_QUALITY_SHADOW_RECONNECT = BENCH_QUALITY_SHADOW && DROP_PEER_MS > 0;
@@ -1798,8 +1820,12 @@ const resyncExtrasProbeInitScript = () => {
     });
     around('_kn_set_frame', (call, args) => {
       if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
+      const audit = wrote && window.__tp?.captureReconnectRewind;
+      const before = audit ? m._kn_get_frame() : null;
       wrote = false;
-      return call(...args);
+      const result = call(...args);
+      if (audit && m._kn_get_frame() === args[0]) audit(before, args[0]);
+      return result;
     });
     P.wrapped = true;
   };
@@ -2004,6 +2030,9 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (BENCH_ARRIVAL_DEADLINES) {
+    await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
+  }
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
@@ -2211,7 +2240,7 @@ if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const missingOrRecorded = await host.evaluate(() => window.knDelayShadow?.(true) !== null);
   if (missingOrRecorded) throw new Error('Loopback delay shadow is unavailable or retained an older result');
 } else if (BENCH_DELAY_POLICY !== null) {
-  await installDelayTrial(host, BENCH_DELAY_POLICY);
+  await installDelayTrial(host, BENCH_DELAY_POLICY, BENCH_DELAY_FIXTURE ? startupDelayFixture : null);
 }
 if (FORCE_DELAY !== null) {
   for (const p of [host, guest]) {
@@ -2485,6 +2514,8 @@ const install = async (p, role) => {
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
         if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
+        W.arrivalDelay = W.networkStart?.delay;
+        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -2666,9 +2697,21 @@ const install = async (p, role) => {
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;
+      W.arrivalDeadlines = window.__knArrivalDeadlines?.();
+      if (W.arrivalDeadlines) {
+        const feed = m._kn_feed_input;
+        const remoteSlot = role === 'host' ? 1 : 0;
+        m._kn_feed_input = function (slot, frame, ...input) {
+          const result = feed.call(this, slot, frame, ...input);
+          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now());
+          return result;
+        };
+      }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {
+        const forward = W.arrivalDeadlines && Number.isInteger(W.arrivalDelay) && m._kn_get_replay_depth() === 0;
         const r = post.apply(this, a);
+        if (forward) W.arrivalDeadlines.forward(r - 1 - W.arrivalDelay, performance.now());
         const idle = (m._kn_get_replay_depth?.() ?? 0) === 0;
         // The page's own lag, max + 1 of the window its engine was armed
         // with (tests/hash-lag.mjs says why); null until it is armed.
@@ -2732,6 +2775,7 @@ const install = async (p, role) => {
 };
 await install(host, 'host');
 await install(guest, 'guest');
+if (BENCH_RECONNECT_TIMING) await Promise.all([host, guest].map((page) => page.evaluate(installReconnectHashAudit)));
 
 // #62 repro: click through the toolbar "more" menu into the feedback form
 // and back out. Fire-and-forget from setTimeout callers below — a click
@@ -3140,6 +3184,14 @@ if (inBattle) {
     );
     console.log(`DROP_PEER_MS: guest resynced after the reconnect: ${reconnected} (${Date.now() - started} ms)`);
     if (qualityShadowControl && reconnected) qualityShadowControl.atResync = await hostQualityGrade();
+    if (BENCH_RECONNECT_TIMING && reconnected) {
+      // The receiver may apply in the same task as the first input; allow one forward tick.
+      await host.waitForTimeout(80);
+      const [hostTiming, guestTiming] = await Promise.all(
+        [host, guest].map((page) => page.evaluate(readReconnectInputTiming)),
+      );
+      reconnectInputTiming = { host: hostTiming, guest: guestTiming };
+    }
     const remaining = BATTLE_SECONDS * 1000 - before - (Date.now() - started);
     const gradeWindow = BENCH_QUALITY_SHADOW_RECONNECT && reconnected ? QUALITY_RECONNECT_GRADE_MS : 0;
     await host.waitForTimeout(Math.max(remaining, gradeWindow));
@@ -4102,6 +4154,7 @@ const collect = (p, VISUAL_CHECK) =>
     const sync = window.NetplayRollback.exportSyncLog?.() || '';
     return {
       hashes: window.__tp.hashes,
+      reconnectRewinds: window.__tp.reconnectRewinds,
       // The lag this page read its hashes at, and each time its engine was
       // armed (tests/hash-lag.mjs).
       hashLag: window.__knHashLag ?? null,
@@ -4134,6 +4187,7 @@ const collect = (p, VISUAL_CHECK) =>
               window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
                 ? profileSamples
                 : null,
+            arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -4760,6 +4814,9 @@ const resyncExtrasReport = (() => {
 // engine's rollbackMax, 22 in practice) carry it too. Those belong to the change.
 const DESYNC_REACHES_BACK_FRAMES = ROLLBACK_MAX || 22;
 const battleFrom = Math.max(H.inBattleAt, G.inBattleAt);
+if (qualityShadowControl?.kind === 'reconnect') {
+  qualityShadowControl.reference = reconnectQualityReference(dropPeerReport, battleFrom, H.hashes, G.hashes);
+}
 // Frames one page read and the other has no hash for, or read as 0 (not in
 // its ring then): not compared, but counted, over the frames compared.
 const unrecorded = { host: { missing: 0, zero: 0 }, guest: { missing: 0, zero: 0 } };
@@ -5253,6 +5310,7 @@ const networkBaselineOf = (peer, fps) => {
     gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
   }
   return {
+    ...(BENCH_ARRIVAL_DEADLINES && { arrivalDeadlines: peer.networkBaseline.arrivalDeadlines }),
     rttStart: start.rtt,
     rttEnd: end.rtt,
     delayFrames: end.delay,
@@ -5277,6 +5335,7 @@ const networkBaselineOf = (peer, fps) => {
   };
 };
 const summary = {
+  ...(BENCH_RECONNECT_TIMING && { reconnectInputTiming }),
   room,
   mode: MODE,
   // Lockstep: each page logged that it predicts nothing, and how often a
@@ -5488,6 +5547,11 @@ if (RESYNC_FAULT) summary[RESYNC_ONE_BACK ? 'resyncOneBack' : 'resyncSameFrame']
 if (unansweredSocketResyncReport) summary.unansweredSocketResync = unansweredSocketResyncReport;
 summary.resyncExtras = resyncExtrasReport;
 fs.writeFileSync(`${OUT}/hashes.json`, JSON.stringify({ H: H.hashes, G: G.hashes }));
+if (BENCH_RECONNECT_TIMING)
+  fs.writeFileSync(
+    `${OUT}/reconnect-rewinds.json`,
+    JSON.stringify({ host: H.reconnectRewinds, guest: G.reconnectRewinds }),
+  );
 fs.writeFileSync(`${OUT}/summary.json`, JSON.stringify(summary, null, 1));
 console.log(JSON.stringify(summary, null, 1));
 const recoveryNote = frozenRecoveryNote(
@@ -5557,7 +5621,6 @@ for (const b of new Set([hostBrowser, guestBrowser])) await b.close();
 // no integrity events once recovery settled (each peer's lines after its last
 // recovery marker, 30+ frames past the resync; late pre-resync inputs can
 // still land just after it), and a meaningful window of matching frames.
-const POST_RECOVERY_MIN_FRAMES = 120;
 const integrityAfterRecovery = (log, marker) => {
   const lines = log.split('\n');
   let from = -1;
@@ -6289,6 +6352,16 @@ console.log(
     lines: [...H.sync.split('\n'), ...G.sync.split('\n')].filter((l) => l.includes('PREDICTED-KNOWN')).slice(0, 6),
   }),
 );
+const arrivalDeadlinesFailed =
+  BENCH_ARRIVAL_DEADLINES &&
+  ['host', 'guest'].some((role) => {
+    const peer = summary.networkBaseline[role];
+    return (
+      !peer.arrivalDeadlines || peer.arrivalDeadlines.scored < 120 || peer.resyncs !== 0 || peer.failedRollbacks !== 0
+    );
+  });
+if (arrivalDeadlinesFailed)
+  console.log('BENCH_ARRIVAL_DEADLINES requires 120 scored uses per peer without match recovery');
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
@@ -6325,6 +6398,7 @@ if (packetRelayFailed) console.log('BENCH_PACKET_RELAY: both players must use no
 const delayRecommendationFailed =
   BENCH_DELAY_POLICY !== null &&
   (!H.delayRecommendation ||
+    (BENCH_DELAY_FIXTURE && !H.delayRecommendation.fixtureUsed) ||
     Number(delayOf(H.sync)) !== H.delayRecommendation.appliedFrames ||
     Number(delayOf(G.sync)) !== H.delayRecommendation.appliedFrames);
 if (delayRecommendationFailed) console.log('BENCH_DELAY_POLICY: both peers must arm with the selected delay');
@@ -6369,18 +6443,24 @@ const shadowControlFailed =
       !healthyGrade(browserQualityShadow.host?.grade))) ||
     (BENCH_QUALITY_SHADOW_RECONNECT &&
       (qualityShadowControl?.kind !== 'reconnect' ||
+        !qualityShadowControl.reference ||
         !healthyGrade(qualityShadowControl.before) ||
         !qualityShadowControl.clearedDuringDrop ||
         qualityShadowControl.atResync !== null ||
         !healthyGrade(browserQualityShadow.host?.grade))));
 if (shadowControlFailed) console.log('BENCH_QUALITY_SHADOW: invalid CPU or reconnect control', qualityShadowControl);
+const reconnectInputTimingFailed =
+  BENCH_RECONNECT_TIMING && !(reconnectInputTiming?.host && reconnectInputTiming.guest);
+if (reconnectInputTimingFailed) console.log('BENCH_RECONNECT_TIMING requires both reset-to-first-use windows');
 const failed =
   shadowControlFailed ||
   browserQualityShadowFailed ||
+  reconnectInputTimingFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
   executionTimingFailed ||
   inputTimingFailed ||
+  arrivalDeadlinesFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||

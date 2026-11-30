@@ -2,6 +2,11 @@ import { recommendDelayAtStart } from '../web/src/play/delay-recommendation.ts';
 
 export { recommendDelayAtStart };
 
+export const startupDelayFixture = {
+  autoFrames: 7,
+  peerSamples: [Array.from({ length: 20 }, (_, index) => 110 + index * 5)],
+};
+
 export const addDelayTrialPolicy = (context) =>
   context.addInitScript({ content: `window.__knRecommendDelay = (${recommendDelayAtStart});` });
 

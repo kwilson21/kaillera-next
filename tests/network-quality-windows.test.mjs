@@ -1,6 +1,34 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
+import {
+  compareFastDelivery,
+  networkQualityWindow,
+  outcomeGrade,
+  reconnectQualityReference,
+} from './network-quality-windows.mjs';
+
+test('a verified reconnect labels the episode with independent hashes before and after', () => {
+  const report = {
+    exercised: true,
+    closed: { closed: true, was: { pc: 'connected', dc: 'open' } },
+    window: { proven: true, from: 350, to: 500 },
+  };
+  const host = [];
+  for (const first of [230, 530]) for (let frame = first; frame < first + 120; frame++) host[frame] = [frame, 1, 2];
+  const guest = host.slice();
+  guest[400] = [400, 10, 20];
+  const reference = (side = guest, outcome = report, battleFrom = 150) =>
+    reconnectQualityReference(outcome, battleFrom, host, side);
+  assert.deepEqual(reference(), { grade: 'Unstable', finalizedFramesBefore: 120, finalizedFramesAfter: 120 });
+  assert.equal(reference(guest, { ...report, exercised: false }), null);
+  assert.equal(reference(guest, { ...report, window: { ...report.window, proven: false } }), null);
+  assert.equal(reference(guest, report, 231), null);
+  guest[649] = undefined;
+  assert.equal(reference(), null);
+  guest[649] = host[649];
+  guest[230] = [230, 0, 2];
+  assert.equal(reference(), null);
+});
 
 test('fast delivery pairs each sender with the opposite receiver and preserves window skew', () => {
   const host = { startMs: 100, endMs: 1100, startReadMs: 101, endReadMs: 1101, sent: 63, received: 67 };
