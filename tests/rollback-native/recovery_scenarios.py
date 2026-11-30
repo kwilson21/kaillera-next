@@ -133,7 +133,7 @@ def contract_schedule(rng, ordinal):
     return actions
 
 
-def minimize(lib, actions, signature):
+def minimize(lib, actions, signature, *, first_failure=None):
     """Remove chunks, then single actions, keeping only the same failed invariant."""
     actions = list(actions)
     size = max(1, len(actions) // 2)
@@ -146,7 +146,17 @@ def minimize(lib, actions, signature):
                 start += size
                 continue
             attempt = actions[:start] + actions[start + size :]
-            if run_schedule(lib, attempt)[0] == signature:
+            # The oracle stops at its first violation. A literal prefix of that
+            # same execution therefore has a known outcome, even when deleting
+            # a repeated action makes an interior deletion look like a suffix.
+            if first_failure is not None and attempt == actions[: len(attempt)]:
+                matches = first_failure < len(attempt)
+            else:
+                failure, index, _ = run_schedule(lib, attempt)
+                matches = failure == signature
+                if matches:
+                    first_failure = index
+            if matches:
                 actions = attempt
                 start = 0
             else:
@@ -167,7 +177,7 @@ def campaign(lib, seed, trials, *, directed=False, first_only=False):
         coverage.update(transitions)
         if signature and signature not in findings:
             found_cpu = time.process_time() - start
-            reduced = minimize(lib, actions[: index + 1], signature)
+            reduced = minimize(lib, actions[: index + 1], signature, first_failure=index)
             findings[signature] = {
                 "trial": ordinal,
                 "cpu_seconds_to_discovery": found_cpu,
