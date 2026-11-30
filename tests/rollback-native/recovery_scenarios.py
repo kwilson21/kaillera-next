@@ -113,6 +113,11 @@ def minimize(lib, actions, signature):
     while size:
         start = 0
         while start < len(actions):
+            # Removing either of two adjacent equal chunks gives the same trace.
+            # A successful removal restarts at zero with the shorter sequence.
+            if start and actions[start - size : start] == actions[start : start + size]:
+                start += size
+                continue
             attempt = actions[:start] + actions[start + size :]
             if run_schedule(lib, attempt)[0] == signature:
                 actions = attempt
