@@ -39,13 +39,32 @@ def test_equal_reduction_chunks_do_not_replay_the_same_candidate(monkeypatch):
     assert attempts == [3, 5]
 
 
+def test_reduction_reuses_only_exact_prefixes_of_the_same_native_execution(monkeypatch):
+    first = lab.Action("input", 1, 2)
+    second = lab.Action("resync", 2)
+    original = [first, TICK, second, TICK]
+    attempts = []
+
+    def run(_lib, actions):
+        attempts.append(list(actions))
+        if first in actions and second in actions:
+            return "target", actions.index(second), set()
+        return None, len(actions), set()
+
+    monkeypatch.setattr(lab, "run_schedule", run)
+    assert lab.minimize(None, original, "target", first_failure=2) == [first, second]
+    accepted = attempts.index([first, second, TICK])  # changed the executed prefix
+    assert [first, TICK] not in attempts[:accepted]  # prefix of the original before failure
+    assert [first, second] not in attempts  # shorter prefix still includes failure
+
+
 def test_minimizer_preserves_the_same_failure(monkeypatch):
     first = lab.Action("input", 1, 2)
     second = lab.Action("resync", 2)
 
     def run(_lib, actions):
         if first in actions and second in actions and actions.index(first) < actions.index(second):
-            return "target", 0, set()
+            return "target", actions.index(second), set()
         return "different", 0, set()
 
     monkeypatch.setattr(lab, "run_schedule", run)
@@ -77,7 +96,7 @@ def test_first_finding_replays_before_stopping(monkeypatch):
         return "contract", 0, set()
 
     monkeypatch.setattr(lab, "run_schedule", run)
-    monkeypatch.setattr(lab, "minimize", lambda _, actions, signature: actions)
+    monkeypatch.setattr(lab, "minimize", lambda _, actions, signature, *, first_failure: actions)
     result = lab.campaign(None, 912, 8, directed=True, first_only=True)
     assert result["executed_trials"] == 1
     assert observed == [observed[0], observed[0][:1]]

@@ -127,6 +127,19 @@ def test_failed_trial_identifies_workload_before_missing_browser_identity():
         quality.compare(a, b)
 
 
+def test_paired_arrivals_require_identical_eligible_receiver_receipts():
+    a = matrix()
+    a["paired_arrivals"] = "replay"
+    for trial in a["trials"]:
+        trial["metrics"]["pairedArrivals"] = {"eligible": True, "mode": "replay", "receiptSha256": "a" * 64,
+            "sourceSha256": "b" * 64, "start": {"host": [512, 1, 2], "guest": [512, 1, 2]}, "slack": 2}
+    b = copy.deepcopy(a)
+    assert quality.compare(a, b)["status"] == "pass"
+    b["trials"][0]["metrics"]["pairedArrivals"]["receiptSha256"] = "c" * 64
+    with pytest.raises(ValueError, match="arrival receipts"):
+        quality.compare(a, b)
+
+
 def test_mixed_controls_require_complete_matching_samples_on_each_role():
     a = matrix()
     a["mixed_battle"] = True

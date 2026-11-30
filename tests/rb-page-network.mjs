@@ -7,6 +7,7 @@
  * harness sets them.
  */
 import { createLinkSchedule, createSeededRandom } from './link-schedule.mjs';
+import { createPairedArrivalGate } from './paired-arrivals.mjs';
 import { createDirectionalInputGate } from './directional-input-gate.mjs';
 import { createFastFrameWindow, createInputArrivalProbe } from '../web/src/play/network-arrivals.ts';
 
@@ -49,13 +50,14 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
 }
 
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink },
+  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink, pairedArrivals },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
   createInputFault,
   createInputArrivalProbe,
   createFastFrameWindow,
+  createPairedArrivalGate,
 ) => {
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
@@ -461,14 +463,19 @@ export const networkInitScript = (
     syncChunksLeft--;
     if (syncChunksLeft === 0 && heldSocketPackets.length) releaseHeldSocketAnswers();
   };
+  const ownsChannel = (ch, slot) =>
+    Object.values(window.NetplayRollback?._getPeers?.() ?? {}).some(
+      (peer) => peer.slot === slot && (peer.dc === ch || peer.rbDc === ch),
+    );
   const receiveGate = createDirectionalInputGate({
     getCodec: () => window.KNShared,
     now: () => performance.now(),
-    target: (ch, slot) =>
-      Object.values(window.NetplayRollback?._getPeers?.() ?? {}).some(
-        (peer) => peer.slot === slot && (peer.dc === ch || peer.rbDc === ch),
-      ),
+    target: ownsChannel,
   });
+  const receiptGate = pairedArrivals
+    ? createPairedArrivalGate(pairedArrivals, ownsChannel, (data) => window.KNShared.decodeInput(data))
+    : null;
+  if (receiptGate) window.__knPairedArrivals = receiptGate;
   window.__knDirectionalInputGate = receiveGate;
   const realOnmessage = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
   Object.defineProperty(RTCDataChannel.prototype, 'onmessage', {
@@ -483,7 +490,7 @@ export const networkInitScript = (
       }
       const ch = this;
       realOnmessage.set.call(this, function (e) {
-        const result = receiveGate.receive(ch, e.data, (data) => {
+        const deliver = (data) => {
           const handled = fn.call(this, data === e.data ? e : new MessageEvent('message', { data }));
           if (
             heldSocketRequests.length &&
@@ -494,7 +501,12 @@ export const networkInitScript = (
             else releaseHeldSocketRequests();
           }
           return handled;
-        });
+        };
+        const result = receiveGate.receive(
+          ch,
+          e.data,
+          receiptGate ? (data) => receiptGate.receive(ch, data, deliver) : deliver,
+        );
         if (ch.label === 'sync-state') afterSyncStateMessage(e.data);
         return result;
       });
@@ -684,8 +696,9 @@ export const addNetworkInitScript = (
     forceRelay = false,
     reorderFast = false,
     sharedUplink = false,
+    pairedArrivals = null,
   },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink, pairedArrivals })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow}, ${createPairedArrivalGate});`,
   });

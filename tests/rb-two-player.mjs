@@ -717,6 +717,9 @@ import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { arrivalWindow, certifyArrivalPair, validateArrivalManifest } from './paired-arrivals.mjs';
 import { prepareCoreReceipt } from './mixed-core-receipt.mjs';
 import {
   frozenRecoveries,
@@ -729,6 +732,7 @@ import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
+import { wrapNativeExport } from './native-export-probe.mjs';
 import { installMixedBattleInput } from './mixed-battle-input.mjs';
 import { watchCompositedFrames } from './composited-frames.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
@@ -787,6 +791,39 @@ if (BENCH_QUALITY_SHADOW && (!NETWORK_BASELINE || MODE !== 'rollback')) {
 }
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
+const arrivalMode = process.env.BENCH_PAIRED_ARRIVALS;
+const arrivalSlack = Number(process.env.BENCH_ARRIVAL_SLACK || 0);
+let arrivalManifest = null;
+let expectedArrivalStart = null;
+let completedArrivalReceipt = null;
+const receiptDigest = (text) => createHash('sha256').update(text).digest('hex');
+if (arrivalMode) {
+  if (!NETWORK_BASELINE || !BENCH_PACKET_RELAY || !mixedBattle || MODE !== 'rollback')
+    throw new Error('Paired arrivals require a loopback mixed-input Rollback relay trial');
+  if (
+    !Number.isInteger(arrivalSlack) ||
+    arrivalSlack < 0 ||
+    arrivalSlack > 8 ||
+    (arrivalMode === 'record' && arrivalSlack)
+  )
+    throw new Error('Arrival slack must be 0–8 frames and applies only to replay');
+  if (arrivalMode !== 'record') {
+    const stat = fs.statSync(arrivalMode);
+    if (!stat.isFile() || stat.size > 65536) throw new Error('Expected a local arrival manifest under 64 KiB');
+    const text = fs.readFileSync(arrivalMode, 'utf8');
+    arrivalManifest = validateArrivalManifest(JSON.parse(text));
+    expectedArrivalStart = JSON.parse(
+      fs.readFileSync(path.join(path.dirname(arrivalMode), 'arrival-start.json'), 'utf8'),
+    );
+    if (
+      !expectedArrivalStart ||
+      expectedArrivalStart.version !== 1 ||
+      expectedArrivalStart.seed !== BATTLE_SEED ||
+      expectedArrivalStart.receiptSha256 !== receiptDigest(text)
+    )
+      throw new Error('Missing or mismatched arrival start-state receipt');
+  }
+}
 const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
@@ -1744,7 +1781,8 @@ const recordEventsInitScript = () => {
 // end of a resync's apply step, applySyncState) records the same, by the
 // frame set, before any frame runs. The run compares the guest's with the
 // host's read for that frame (resyncExtras in summary.json).
-const resyncExtrasProbeInitScript = () => {
+const resyncExtrasProbeInitScript = (wrapNativeExport) => {
+  window.__knWrapNativeExport = wrapNativeExport;
   const P = { reads: [], applies: [], wrapped: false, modules: 0 };
   const seen = new WeakSet();
   window.__knResyncExtras = P;
@@ -1775,27 +1813,7 @@ const resyncExtrasProbeInitScript = () => {
     if (!m?._kn_sync_read || !m._kn_sync_write || !m._kn_set_frame || !m._kn_get_frame || seen.has(m)) return;
     seen.add(m);
     P.modules++;
-    // Emscripten's export on Module is a stub that, on its first call, puts
-    // the export it stands for in its own place, over any wrapper around it.
-    // A change made during the inner call is that: the wrapper calls the new
-    // export from then on and puts back what was there before the call (this
-    // wrapper, or one another script put over it).
-    const around = (name, body) => {
-      let inner = m[name];
-      const self = Object.assign(
-        function (...args) {
-          const before = m[name];
-          const result = body((...a) => inner.apply(this, a), args);
-          if (m[name] !== before) {
-            inner = m[name];
-            m[name] = before;
-          }
-          return result;
-        },
-        { knResyncProbe: true },
-      );
-      m[name] = self;
-    };
+    const around = (name, body) => Object.assign(wrapNativeExport(m, name, body), { knResyncProbe: true });
     around('_kn_sync_read', (call, args) => {
       const n = call(...args);
       if (n > 0) {
@@ -2053,6 +2071,9 @@ const mkPage = async (
     kbps: LINK_KBPS,
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
     measureArrival: NETWORK_BASELINE,
+    pairedArrivals: arrivalMode
+      ? { ...arrivalWindow, rows: arrivalManifest?.[name] ?? null, slack: arrivalSlack, slot: name === 'host' ? 1 : 0 }
+      : null,
     forceRelay: BENCH_PACKET_RELAY,
     reorderFast: BENCH_REORDER_FAST,
     inputFault: INPUT_FAULT
@@ -2077,7 +2098,7 @@ const mkPage = async (
   // Every run: the observers' client events are counted from these.
   await ctx.addInitScript(recordEventsInitScript);
   if (process.env.FIGHT_RETURN_CHECK === '1') await ctx.addInitScript(installFightProbe);
-  await ctx.addInitScript(resyncExtrasProbeInitScript);
+  await ctx.addInitScript({ content: `(${resyncExtrasProbeInitScript})(${wrapNativeExport});` });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name}] pageerror ${e.message}`));
   if (DROP_PEER_MS && name === 'guest') {
@@ -2698,7 +2719,10 @@ const install = async (p, role) => {
           }
           return inp;
         }
-        if (W.inBattleAt < 0) W.inBattleAt = f;
+        if (W.inBattleAt < 0) {
+          W.inBattleAt = f;
+          window.__knPairedArrivals?.start(f);
+        }
         // SYNC_FOLLOW_UP: the test sets this page's input itself for a while.
         if (window.__knInputOverride) return window.__knInputOverride(f);
         if (window.__knMixedBattleInput) {
@@ -2721,21 +2745,28 @@ const install = async (p, role) => {
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;
+      window.__knPairedArrivals?.observeNative(m, window.__knWrapNativeExport);
       W.arrivalDeadlines = window.__knArrivalDeadlines?.();
       if (W.arrivalDeadlines) {
-        const feed = m._kn_feed_input;
-        const remoteSlot = role === 'host' ? 1 : 0;
-        m._kn_feed_input = function (slot, frame, ...input) {
-          const result = feed.call(this, slot, frame, ...input);
-          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now());
+        window.__knWrapNativeExport(m, '_kn_pre_tick', (call, args) => {
+          const result = call(...args);
+          // Native result zero has just selected inputs for this normal tick.
+          if (result === 0 && Number.isInteger(W.arrivalDelay)) {
+            W.arrivalDeadlines.forward(m._kn_get_frame() - W.arrivalDelay, performance.now());
+          }
           return result;
-        };
+        });
+        const remoteSlot = role === 'host' ? 1 : 0;
+        window.__knWrapNativeExport(m, '_kn_feed_input', (call, args) => {
+          const result = call(...args);
+          const [slot, frame] = args;
+          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now(), result);
+          return result;
+        });
       }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {
-        const forward = W.arrivalDeadlines && Number.isInteger(W.arrivalDelay) && m._kn_get_replay_depth() === 0;
         const r = post.apply(this, a);
-        if (forward) W.arrivalDeadlines.forward(r - 1 - W.arrivalDelay, performance.now());
         const idle = (m._kn_get_replay_depth?.() ?? 0) === 0;
         // The page's own lag, max + 1 of the window its engine was armed
         // with (tests/hash-lag.mjs says why); null until it is armed.
@@ -4072,6 +4103,19 @@ if (inBattle) {
       await Promise.all([host, guest].map((page) => page.evaluate(() => window.__knLink.armInputFault())));
     }
     await host.waitForTimeout(halfBattleMs);
+  } else if (arrivalMode) {
+    await Promise.race(
+      [host, guest].map((page) =>
+        page
+          .waitForFunction(() => window.__knPairedArrivals.problem(), null, {
+            timeout: BATTLE_SECONDS * 1000,
+            polling: 100,
+          })
+          .catch((err) => {
+            if (err.name !== 'TimeoutError') throw err;
+          }),
+      ),
+    );
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
   }
@@ -4150,7 +4194,12 @@ const collect = (p, VISUAL_CHECK) =>
         ? {
             start: networkStart,
             gameplayQuality,
-            arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
+            arrivalDeadlines:
+              window.__tp.arrivalDeadlines?.summary() ??
+              (window.__tp.arrivalDeadlines && {
+                scored: 0,
+                incomplete: window.__tp.arrivalDeadlines.incompleteReason(),
+              }),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -5459,6 +5508,73 @@ if (NETWORK_BASELINE) {
     );
     summary.networkBaseline.mixedBattle = { host: hostTape, guest: guestTape };
   }
+  if (arrivalMode) {
+    const reports = await Promise.all(
+      [host, guest].map((page) =>
+        page.evaluate(() => {
+          const report = window.__knPairedArrivals.finish();
+          const h = window.__tp.hashes[report.origin];
+          return { ...report, start: h ? [report.origin, h[0], h[2]] : null };
+        }),
+      ),
+    );
+    const peers = { host: reports[0], guest: reports[1] };
+    const verdict = certifyArrivalPair(peers, expectedArrivalStart, BATTLE_SEED);
+    const tapes = summary.networkBaseline.mixedBattle;
+    const identity = {
+      networkSeed: NETWORK_SEED,
+      latencyMs: LAT,
+      jitterMs: JITTER,
+      linkKbps: LINK_KBPS,
+      reorderFast: BENCH_REORDER_FAST,
+      fastLossRate: FAST_LOSS_RATE,
+      fastBurstLength: FAST_BURST_LENGTH,
+      orderedHoldEvery: ORDERED_HOLD_EVERY,
+      orderedHoldMs: ORDERED_HOLD_MS,
+      delay: BENCH_FRAME_DELAY,
+      transport: BENCH_TRANSPORT,
+      nativeRenderer: CHROMIUM_GPU,
+      guestCpuRate: BENCH_GUEST_CPU_RATE,
+      hostInputs: tapes.host.sha256,
+      guestInputs: tapes.guest.sha256,
+    };
+    let qualification = verdict;
+    if (verdict.eligible) {
+      if (
+        battleCoverage !== 1 ||
+        gpMis ||
+        gsMis ||
+        [summary.networkBaseline.host, summary.networkBaseline.guest].some((p) => p.resyncs || p.failedRollbacks)
+      )
+        qualification = { eligible: false, reason: 'incomplete-integrity' };
+      else if (
+        [tapes.host, tapes.guest].some((t) => t.observed !== 600) ||
+        (expectedArrivalStart && JSON.stringify(identity) !== JSON.stringify(expectedArrivalStart.workload))
+      )
+        qualification = { eligible: false, reason: 'different-workload' };
+      else {
+        const receipt = validateArrivalManifest({ version: 1, host: peers.host.rows, guest: peers.guest.rows });
+        const text = JSON.stringify(receipt);
+        completedArrivalReceipt = {
+          text,
+          start: { ...verdict.start, workload: identity, receiptSha256: receiptDigest(text) },
+        };
+      }
+    }
+    summary.networkBaseline.pairedArrivals = {
+      ...qualification,
+      mode: arrivalManifest ? 'replay' : 'record',
+      slack: arrivalSlack,
+      sourceSha256: expectedArrivalStart?.receiptSha256 ?? null,
+      receiptSha256: completedArrivalReceipt?.start.receiptSha256 ?? null,
+      peers: Object.fromEntries(
+        Object.entries(peers).map(([role, p]) => [
+          role,
+          { firstFeeds: p.rows.length, failure: p.failure, start: p.start },
+        ]),
+      ),
+    };
+  }
   if (compositedFrames) summary.networkBaseline.compositedFrames = compositedFrames;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (browserQualityShadow)
@@ -6418,6 +6534,7 @@ const failed =
   (benchNeural && !neuralActivation.every(Boolean)) ||
   executionTimingFailed ||
   inputTimingFailed ||
+  (arrivalMode && !summary.networkBaseline?.pairedArrivals?.eligible) ||
   arrivalDeadlinesFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
@@ -6471,4 +6588,11 @@ const failed =
       summary.lockstep.infoMode.host === 'classic' &&
       summary.lockstep.infoMode.guest === 'classic'
     ));
+if (!failed && completedArrivalReceipt) {
+  fs.writeFileSync(path.join(OUT, 'arrival-start.json'), JSON.stringify(completedArrivalReceipt.start), {
+    flag: 'wx',
+    mode: 0o600,
+  });
+  fs.writeFileSync(path.join(OUT, 'arrival-receipts.json'), completedArrivalReceipt.text, { flag: 'wx', mode: 0o600 });
+}
 process.exit(failed ? 1 : 0);

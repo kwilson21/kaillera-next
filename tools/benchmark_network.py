@@ -89,6 +89,9 @@ TRIAL_SOURCES = (
     "tests/local-input-timing.mjs",
     "tests/execution-timing.mjs",
     "tests/input-arrival-deadlines.mjs",
+    "tests/native-export-probe.mjs",
+    "tests/paired-arrivals.mjs",
+    "tests/directional-input-gate.mjs",
     "tests/composited-frames.mjs",
     "tests/mixed-battle-input.mjs",
     "tests/composited_frames.py",
@@ -239,6 +242,8 @@ def run_trial(
     composited_frames: bool = False,
     neural_prediction: bool = False,
     mixed_battle: bool = False,
+    paired_arrivals: str | None = None,
+    arrival_slack: int = 0,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -280,6 +285,9 @@ def run_trial(
     if composited_frames:
         env["BENCH_COMPOSITED_FRAMES"] = "1"
         env["KN_BENCH_PYTHON"] = sys.executable
+    if paired_arrivals:
+        env["BENCH_PAIRED_ARRIVALS"] = paired_arrivals
+        env["BENCH_ARRIVAL_SLACK"] = str(arrival_slack)
     if mixed_battle:
         env["BENCH_MIXED_BATTLE"] = "1"
     if neural_prediction:
@@ -369,6 +377,10 @@ def main() -> int:
     parser.add_argument("--presentation-timing", action="store_true")
     parser.add_argument("--arrival-deadlines", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
+    arrivals = parser.add_mutually_exclusive_group()
+    arrivals.add_argument("--record-arrivals", action="store_true", help="write local confirmed input tag/frontier receipts")
+    arrivals.add_argument("--replay-arrivals", type=Path, help="delay received RTC packets to the saved native frontiers")
+    parser.add_argument("--arrival-slack-frames", type=int, default=0, help="additional forward frames per replay deadline (0–8)")
     parser.add_argument("--startup-fixture", action="store_true")
     parser.add_argument("--execution-timing", action="store_true")
     parser.add_argument("--mixed-battle", action="store_true", help="use reproducible mixed analog and digital controls")
@@ -386,6 +398,12 @@ def main() -> int:
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
+    if (args.record_arrivals or args.replay_arrivals) and not (args.mixed_battle and args.packet_relay):
+        parser.error("paired arrivals require --mixed-battle and --packet-relay")
+    if not 0 <= args.arrival_slack_frames <= 8 or (args.arrival_slack_frames and not args.replay_arrivals):
+        parser.error("arrival slack applies to replay and must be between 0 and 8")
+    if args.replay_arrivals and not args.replay_arrivals.is_file():
+        parser.error("the local arrival receipt is missing")
     if args.exclusive and fcntl is None:
         parser.error("--exclusive requires POSIX file locking")
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
@@ -449,6 +467,8 @@ def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         "composited_frames": args.composited_frames,
         "neural_prediction": args.neural_prediction,
         "mixed_battle": args.mixed_battle,
+        "paired_arrivals": "record" if args.record_arrivals else "replay" if args.replay_arrivals else None,
+        "arrival_slack_frames": args.arrival_slack_frames,
         "exclusive": args.exclusive,
         "order_seed": args.order_seed,
         "quality_rig": args.quality_rig,
@@ -483,6 +503,8 @@ def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             args.composited_frames,
             args.neural_prediction,
             args.mixed_battle,
+            "record" if args.record_arrivals else str(args.replay_arrivals.resolve()) if args.replay_arrivals else None,
+            args.arrival_slack_frames,
         )
         try:
             if served_engine(base_url) != loaded_engine:
