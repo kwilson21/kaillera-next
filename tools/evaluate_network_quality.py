@@ -49,6 +49,7 @@ TRAINING = {
     "treeDepth": 3,
 }
 NATIVE_FINE_TUNING = {"version": 1, "epochs": 12, "learningRate": 0.012}
+DEFAULT_NATIVE_SHARE = 50
 
 
 def observation_features(observation, fast_frame_gaps=False):
@@ -208,23 +209,39 @@ def dot(a, b):
     return sum(x * y for x, y in zip(a, b, strict=True))
 
 
-def dense_training_batches(rows, native_rows, rng):
+def native_fine_tune_counts(synthetic_count, native_count, native_share):
+    total_updates = native_count + min(synthetic_count, native_count)
+    native_updates = max(native_count, (total_updates * native_share + 50) // 100)
+    return native_updates, total_updates - native_updates
+
+
+def dense_training_batches(rows, native_rows, rng, native_share=DEFAULT_NATIVE_SHARE):
     batch = list(rows)
     for epoch in range(TRAINING["epochs"]):
         rng.shuffle(batch)
         yield batch, 0.033 / (1 + epoch / 9)
     if not native_rows:
         return
+    native_count, synthetic_count = native_fine_tune_counts(
+        len(rows), len(native_rows), native_share
+    )
     for _ in range(NATIVE_FINE_TUNING["epochs"]):
-        # Give each measured window one update per epoch and rehearse synthetic
-        # cases so a small lab panel cannot replace all of the earlier coverage.
-        synthetic = rng.sample(rows, min(len(rows), len(native_rows)))
-        batch = [*native_rows, *synthetic]
+        # Repeat measured windows when needed to keep the update budget fixed.
+        repeated = rng.choices(native_rows, k=native_count - len(native_rows))
+        synthetic = rng.sample(rows, synthetic_count)
+        batch = [*native_rows, *repeated, *synthetic]
         rng.shuffle(batch)
         yield batch, NATIVE_FINE_TUNING["learningRate"]
 
 
-def fit_dense(rows, hidden_units, feature_count=None, *, native_rows=()):
+def fit_dense(
+    rows,
+    hidden_units,
+    feature_count=None,
+    *,
+    native_rows=(),
+    native_share=DEFAULT_NATIVE_SHARE,
+):
     if feature_count is None:
         feature_count = len(FEATURES)
     rng = Random(TRAINING["seed"])
@@ -236,7 +253,7 @@ def fit_dense(rows, hidden_units, feature_count=None, *, native_rows=()):
         [rng.uniform(-0.15, 0.15) for _ in range((hidden_units or feature_count) + 1)]
         for _ in range(WIDTH)
     ]
-    for batch, rate in dense_training_batches(rows, native_rows, rng):
+    for batch, rate in dense_training_batches(rows, native_rows, rng, native_share):
         for x, label in batch:
             x = (*x, 1)
             z = [max(0, dot(weights, x)) for weights in hidden]
@@ -541,12 +558,27 @@ def main():
         action="store_true",
         help="pretrain dense models on synthetic data, then fine-tune on measured and synthetic windows",
     )
+    parser.add_argument(
+        "--native-share",
+        type=int,
+        help="target percentage of measured updates during fine-tuning (50 to 100, default 50)",
+    )
     parser.add_argument("--browser-cases", action="store_true")
     parser.add_argument("--fast-frame-gaps", action="store_true")
     parser.add_argument("--cadence-floor", type=float, default=45)
     args = parser.parse_args()
     if args.fine_tune_native and not args.train_native_matrix:
         parser.error("native fine-tuning requires a native training matrix")
+    if args.native_share is not None and (
+        not args.fine_tune_native
+        or not DEFAULT_NATIVE_SHARE <= args.native_share <= 100
+    ):
+        parser.error(
+            "--native-share requires --fine-tune-native and a value from 50 to 100"
+        )
+    native_share = (
+        args.native_share if args.native_share is not None else DEFAULT_NATIVE_SHARE
+    )
     data = args.dataset.read_bytes()
     dataset = json.loads(data)
     if dataset["version"] != 1:
@@ -628,20 +660,34 @@ def main():
         parser.error("no eligible training windows")
     fine_tuning_rows = native_rows if args.fine_tune_native else ()
     if fine_tuning_rows:
+        native_count, synthetic_count = native_fine_tune_counts(
+            len(rows), len(fine_tuning_rows), native_share
+        )
         train_matrices["nativeFineTune"] = {
             **NATIVE_FINE_TUNING,
             "models": ["linear_int", "neural_int"],
-            "nativeRowsPerEpoch": len(fine_tuning_rows),
-            "syntheticRowsPerEpoch": min(len(rows), len(fine_tuning_rows)),
+            "nativeSharePercent": native_share,
+            "nativeRowsPerEpoch": native_count,
+            "syntheticRowsPerEpoch": synthetic_count,
         }
     models = {
         "delay_label": {},
         "statistical": {},
         "lookup": fit_lookup(rows),
         "tree": fit_tree(rows, TRAINING["treeDepth"]),
-        "linear_int": fit_dense(rows, 0, len(features), native_rows=fine_tuning_rows),
+        "linear_int": fit_dense(
+            rows,
+            0,
+            len(features),
+            native_rows=fine_tuning_rows,
+            native_share=native_share,
+        ),
         "neural_int": fit_dense(
-            rows, TRAINING["hiddenUnits"], len(features), native_rows=fine_tuning_rows
+            rows,
+            TRAINING["hiddenUnits"],
+            len(features),
+            native_rows=fine_tuning_rows,
+            native_share=native_share,
         ),
     }
     if args.fast_frame_gaps:

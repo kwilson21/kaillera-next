@@ -201,6 +201,19 @@ def test_mixed_training_updates_integer_artifact_reproducibly():
         assert mixed == quality.fit_dense(rows, units, native_rows=measured)
 
 
+@pytest.mark.parametrize("share, expected", [(50, 4), (75, 6), (100, 8)])
+def test_native_share_changes_the_mix_at_fixed_update_budget(share, expected):
+    synthetic = [((), i) for i in range(5)]
+    measured = [((1,), i) for i in range(4)]
+    batches = list(
+        quality.dense_training_batches(synthetic, measured, quality.Random(1), share)
+    )
+    for batch, _ in batches[quality.TRAINING["epochs"] :]:
+        assert len(batch) == 8
+        assert set(measured).issubset(batch)
+        assert sum(row in measured for row in batch) == expected
+
+
 def test_live_evaluation_excludes_integrity_failures(tmp_path):
     path = tmp_path / "matrix.json"
     window = {
@@ -342,6 +355,7 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
                 == {
                     **quality.NATIVE_FINE_TUNING,
                     "models": ["linear_int", "neural_int"],
+                    "nativeSharePercent": 50,
                     "nativeRowsPerEpoch": 1,
                     "syntheticRowsPerEpoch": 1,
                 }

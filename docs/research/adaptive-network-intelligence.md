@@ -362,6 +362,10 @@ Fit on seed 6823 and score 6824. Fit on 6846 and score 6847, then reverse that s
 
 Mixed fine-tuning lowered Brier error versus synthetic-only training in all three panels for both models, with the same aggregate accuracy. The pacing rule scored 15/22 and withheld all six device controls. Keep it in shadow. As more eligible measured matches accumulate, compare the three fits on a fresh held-out panel split by device and impairment family. Continue using synthetic outages for targeted stress tests.
 
+`--native-share` varies the measured share of fine-tuning updates while preserving the total per epoch and using every measured window at least once. It defaults to 50. Higher shares repeat some measured windows and reduce synthetic rehearsal. At 100, pretraining is still synthetic and all fine-tuning updates are measured. The artifact records the target share and actual counts.
+
+Repeating the same three development splits at 50%, 75%, and 100% measured fine-tuning yielded 6, 6, and 7 correct grades for the linear model and 8, 12, and 10 for the neural model, out of 22. The neural Brier scores were 0.809, 0.742, and 0.855. All learned variants graded all six device controls. The pacing rule scored 15/22 with a Brier score of 0.496 and withheld all six controls. Use fresh, separately consented matches to retest the 75% neural mix before changing the default or deployment. These splits repeat a single physical host and include no graded Unstable windows.
+
 ### Local classifier shadow
 
 With tick profiling enabled on a loopback Rollback page, call `knNetworkQualityShadow(true)` to observe the single remote player during an active Smash battle on dual input. Both input channels must be open and the fast channel must support unordered sends without retransmissions. Read the latest grade with `knNetworkQualityShadow()`. `knNetworkQualityShadow(false)` clears the result and stops observation. The pacing rule requires two complete windows to change an ordinary grade. Insufficient evidence withholds the grade. Pause, recovery and transport replacement discard prior observations. An unverified recovery withholds grades for the rest of that match.
