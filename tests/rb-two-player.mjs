@@ -20,8 +20,9 @@
  *     right after the apply step (the kn_set_frame after kn_sync_write), its
  *     18 packed hidden words, kn_get_hidden_state_fingerprint and RSP HLE
  *     state equal the host's as it read that state (kn_sync_read) for that
- *     frame. With RESYNC_ONE_BACK or RESYNC_SAME_FRAME at least one is
- *     compared. Reported as `resyncExtras` in summary.json
+ *     frame. Forced channel resyncs require a complete comparison of the
+ *     applied state. Socket follow-up checks require two. Reported as
+ *     `resyncExtras` in summary.json
  *   - no failed rollbacks or integrity events (R2-R5 and fatal WASM traps
  *     in docs/netplay-invariants.md) in either peer's engine or sync log
  *   - no rollback input-stall timeouts below frame 300 on either peer
@@ -715,6 +716,7 @@ import { buildQualityObserver } from './quality-observer-script.mjs';
 import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
+import { sameResyncSidecars, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
 import path from 'node:path';
@@ -1835,7 +1837,10 @@ const resyncExtrasProbeInitScript = (wrapNativeExport) => {
       return r;
     });
     around('_kn_set_frame', (call, args) => {
-      if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
+      if (wrote) {
+        const resync = window.NetplayRollback?.getHudCounters?.()?.resyncCount ?? null;
+        P.applies.push({ frame: args[0], resync, ...hiddenOf(m) });
+      }
       const audit = wrote && window.__tp?.captureReconnectRewind;
       const before = audit ? m._kn_get_frame() : null;
       wrote = false;
@@ -4803,7 +4808,15 @@ const resyncOneBackReport = (() => {
 const resyncExtrasReport = (() => {
   const reads = H.resyncExtras?.reads ?? [];
   const applies = G.resyncExtras?.applies ?? [];
-  const same = (r, a) => r.fp === a.fp && r.hle === a.hle && JSON.stringify(r.words) === JSON.stringify(a.words);
+  let required = null;
+  if (RESYNC_FAULT) {
+    const lines = linesAfter(G.sync, resyncOneBack.guestAt?.seq ?? Infinity);
+    required = verifyResyncSidecars(reads, applies, lines, 'dc', 1);
+  } else if (SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed') {
+    const lines = linesAfter(G.sync, syncFollowUp.guestAt?.seq ?? Infinity);
+    const request = lines.findIndex((line) => /sent socket sync-request-full to host/.test(line));
+    required = verifyResyncSidecars(reads, applies, request < 0 ? [] : lines.slice(request), 'socket', 2);
+  }
   const compared = [];
   const unmatched = [];
   for (const a of applies) {
@@ -4812,10 +4825,10 @@ const resyncExtrasReport = (() => {
       unmatched.push(a.frame);
       continue;
     }
-    const r = atFrame.find((x) => same(x, a)) ?? atFrame.at(-1);
+    const r = atFrame.find((x) => sameResyncSidecars(x, a)) ?? atFrame.at(-1);
     compared.push({
       frame: a.frame,
-      equal: same(r, a),
+      equal: sameResyncSidecars(r, a),
       fp: r.fp === a.fp ? null : { host: r.fp, guest: a.fp },
       hle: r.hle === a.hle ? null : { host: r.hle, guest: a.hle },
       words: (r.words ?? []).flatMap((w, i) => (w === a.words?.[i] ? [] : [{ i, host: w, guest: a.words?.[i] }])),
@@ -4831,6 +4844,7 @@ const resyncExtrasReport = (() => {
     compared: compared.length,
     unmatched,
     mismatched: compared.filter((c) => !c.equal),
+    required,
   };
 })();
 // DESYNC_GUEST holds its change for 3 s. A rollback in that time re-runs
@@ -6394,17 +6408,17 @@ if (RESYNC_FAULT)
         : 'RESYNC_SAME_FRAME: the resync landed on a frame kn_pre_tick had saved and not run:',
     JSON.stringify(resyncOneBackReport),
   );
-// Any applied state whose hidden or HLE state is not the host's fails the
-// run; a mode that forces a resync must also have compared one.
+// Compare every observed pair and require transport-specific evidence from
+// the forced channel and socket scenarios.
 const resyncExtrasFailed =
   resyncExtrasReport.mismatched.length > 0 ||
   !resyncExtrasReport.probed.host ||
   !resyncExtrasReport.probed.guest ||
-  (!!RESYNC_FAULT && resyncExtrasReport.compared === 0);
+  resyncExtrasReport.required?.passed === false;
 console.log(
   resyncExtrasFailed
-    ? "RESYNC-EXTRAS: an applied state left the guest with hidden or HLE state not the host's (or none compared):"
-    : "RESYNC-EXTRAS: every applied state left the guest with the host's hidden and HLE state:",
+    ? 'RESYNC-EXTRAS: sidecar mismatch or missing required evidence:'
+    : 'RESYNC-EXTRAS: observed pairs and required evidence passed:',
   JSON.stringify(resyncExtrasReport),
 );
 const startLostFailed =
