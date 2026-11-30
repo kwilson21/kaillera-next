@@ -18979,7 +18979,7 @@
   };
 
   const tick = () => {
-    _executionTiming?.enter(_tickNextAt + TICK_TARGET_MS);
+    _executionTiming?.enter(_tickNextAt + TICK_TARGET_MS, true);
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
     if (_networkQualityShadow?.observing && !_networkQualityWindowUsable()) _networkQualityShadow.clear();
@@ -20361,6 +20361,7 @@
           // step cost spikes mid-burst beyond what the median estimated.
           const burstCap = _adaptiveReplayBurst();
           const budgetMs = burstCap * Math.max(1.5, _stepCostMedianMs);
+          _executionTiming?.replayLoopStart?.();
           while (catchingUp === 2) {
             // Paint-last-replay-frame: if THIS step will be the final one
             // of the entire replay, turn OFF headless so the emulator's
@@ -20425,6 +20426,7 @@
             if (burstSteps >= burstCap || burstMs >= budgetMs) break;
             catchingUp = _prepareCReplayFrame(tickMod, localInput, _frameAdvForC);
           }
+          _executionTiming?.replayLoopFinish?.(burstSteps);
           // Feed the measurement-driven sizer with this tick's actual
           // wall-clock duration. Decides whether to keep, decrement,
           // or (after sustained safe operation) increment the cap for

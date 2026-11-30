@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createExecutionTiming, startExecutionTrace, summarizeExecutionTrace } from './execution-timing.mjs';
 
-function fixture() {
+function fixture(split = false) {
   const events = [];
   const clock = { ts: 0, tts: 0 };
   const probe = runInNewContext(`(${createExecutionTiming})('host')`, {
@@ -16,7 +16,15 @@ function fixture() {
   });
   probe.enter(1);
   probe.arm();
-  probe.enter(16);
+  probe.enter(16, split);
+  if (split) {
+    clock.ts = 500;
+    clock.tts = 200;
+    probe.replayLoopStart();
+    clock.ts = 5000;
+    clock.tts = 3500;
+    probe.replayLoopFinish(3);
+  }
   clock.ts = 7000;
   clock.tts = 4000;
   probe.finish('replay-burst');
@@ -44,6 +52,40 @@ test('elapsed time includes descheduling, each forward frame owns one deadline',
   assert.equal(summarizeExecutionTrace(events, 'guest', window), null);
 });
 
+test('replay loop CPU and actual steps exclude the surrounding replay tick', () => {
+  const { events, window } = fixture(true);
+  const summary = summarizeExecutionTrace(events, 'host', window);
+  assert.equal(summary.replayTicks, 1);
+  assert.equal(summary.replayThreadCpuMs, 4);
+  assert.deepEqual(summary.replayLoop, { steps: 3, threadCpuMs: 3.3, remainingTickCpuMs: 0.7 });
+});
+
+test('replay loop attribution rejects missing, duplicate or out-of-order boundaries', () => {
+  const { events, window } = fixture(true);
+  const open = events.find((event) => event.name.endsWith('-loop-open'));
+  const close = events.find((event) => event.name.endsWith('-loop-close'));
+  for (const invalid of [
+    events.filter((event) => event !== open),
+    events.filter((event) => event !== close),
+    [...events, open],
+    events.map((event) => (event === close ? { ...event, tts: 5000 } : event)),
+  ]) {
+    assert.equal(summarizeExecutionTrace(invalid, 'host', window), null);
+  }
+  assert.equal(summarizeExecutionTrace(events, 'host', { ...window, replaySteps: -1 }), null);
+  assert.equal(summarizeExecutionTrace(events, 'host', { ...window, replaySteps: null }), null);
+});
+
+test('a supported trace with no replay has zero replay steps and CPU', () => {
+  const { events, window } = fixture();
+  const result = summarizeExecutionTrace(
+    events.filter((event) => !event.name.endsWith('-replay')),
+    'host',
+    { ...window, replays: 0, replaySteps: 0 },
+  );
+  assert.deepEqual(result.replayLoop, { steps: 0, threadCpuMs: 0, remainingTickCpuMs: 0 });
+});
+
 test('lost markers, an absent thread clock and a migrated renderer never yield a CPU measurement', () => {
   const { events, window } = fixture();
   assert.equal(summarizeExecutionTrace(events.slice(1), 'host', window), null);
@@ -62,7 +104,7 @@ test('lost markers, an absent thread clock and a migrated renderer never yield a
 });
 
 test('mesh execution trace attributes each role to its own renderer thread', async () => {
-  const { events, window } = fixture();
+  const { events, window } = fixture(true);
   const roles = ['p1', 'p2', 'p3'];
   const finish = async (pids) => {
     const client = new EventEmitter();
@@ -83,6 +125,10 @@ test('mesh execution trace attributes each role to its own renderer thread', asy
   assert.deepEqual(
     roles.map((role) => unique[role].replayThreadCpuMs),
     [4, 4, 4],
+  );
+  assert.deepEqual(
+    roles.map((role) => unique[role].replayLoop.steps),
+    [3, 3, 3],
   );
   const shared = await finish([2, 4, 4]);
   assert.deepEqual(shared, { p1: null, p2: null, p3: null });
