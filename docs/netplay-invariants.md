@@ -314,7 +314,9 @@ game-state hashes in `tests/rb-two-player.mjs` (see "Which hash to trust"
 in CLAUDE.md for what each covers). The replay's inputs are checked
 natively: `tests/rollback-native/test_stale_prediction_flag.py`
 (specs/stale_prediction_flag.qnt) holds that a replay runs a confirmed
-input's real value.
+input's real value. The native runner's `--family arrivals --ring-reuse`
+schedules late inputs across observed prediction slots on their next turn of
+the ring. Every fourth trial samples uniformly.
 
 A correction that predates an active replay can rewind its cursor again.
 Both rollback limits and the replay endpoint stay relative to the original
