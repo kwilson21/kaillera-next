@@ -684,6 +684,7 @@
  * NETWORK_BASELINE=1 adds aggregate battle-window network and engine metrics
  * to the local summary. Pair with KN_QUERY='&knperf=light&tickProfile=1'.
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
+ * BENCH_MIXED_BATTLE=1 uses mixed controls. Use ramps for analog-stick sweeps.
  * BENCH_MIXED_CORE=1 pins builds on each peer in a local Rollback baseline.
  * Set BENCH_HOST_CORE_URL and BENCH_GUEST_CORE_URL to the two loopback origins
  * and BENCH_HOST_ARCHIVE_SHA and BENCH_GUEST_ARCHIVE_SHA to the full archive digests.
@@ -703,7 +704,7 @@
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
  * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
- * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
+ * BENCH_INPUT_TIMING=1 measures scripted button edges to their local forward write.
 
  */
 import { buildQualityObserver } from './quality-observer-script.mjs';
@@ -774,7 +775,8 @@ for (const [name, seed] of Object.entries({ NETWORK_SEED, BATTLE_SEED })) {
   }
 }
 const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
-const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1';
+const rampsOnly = process.env.BENCH_MIXED_BATTLE === 'ramps';
+const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1' || rampsOnly;
 if (mixedBattle && (!NETWORK_BASELINE || BATTLE_SEED === null))
   throw new Error('Mixed battle inputs require a seeded network baseline');
 const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
@@ -838,6 +840,9 @@ const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
 if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_INPUT_TIMING needs a loopback Rollback network baseline');
+}
+if (BENCH_INPUT_TIMING && rampsOnly) {
+  throw new Error('BENCH_INPUT_TIMING measures button presses and cannot use BENCH_MIXED_BATTLE=ramps');
 }
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (
@@ -2018,7 +2023,7 @@ const mkPage = async (
   });
   if (BATTLE_SEED !== null) {
     const seed = (BATTLE_SEED + Number(name === 'guest')) >>> 0;
-    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, seed);
+    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, { seed, rampsOnly });
     await ctx.addInitScript({ content: `window.__knBattleRandom = (${createSeededRandom})(${seed});` });
   }
   if (throttleHz) await ctx.addInitScript(throttleInitScript, { hz: throttleHz, display: throttleDisplay });
@@ -5435,6 +5440,7 @@ if (NETWORK_BASELINE) {
       [host, guest].map((page) => page.evaluate(() => window.__knMixedBattleReport())),
     );
     summary.networkBaseline.mixedBattle = { host: hostTape, guest: guestTape };
+    if (rampsOnly) summary.networkBaseline.inputPattern = 'ramps';
   }
   if (arrivalMode) {
     const reports = await Promise.all(
