@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from urllib.error import HTTPError
@@ -313,8 +314,8 @@ def test_optional_arrival_and_execution_probes_reach_the_trial(
     )
 
 
-@pytest.mark.parametrize("config,expected_delay", [("auto", None), ("delay-4", "4")])
-def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path, config, expected_delay):
+@pytest.mark.parametrize("config,expected_delay,execution", [("auto", None, False), ("delay-4", "4", True)])
+def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path, config, expected_delay, execution):
     from types import SimpleNamespace
 
     def run(command, *, env, **unused):
@@ -322,6 +323,9 @@ def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path, config, 
         assert env.get("BENCH_FRAME_DELAY") == expected_delay
         assert (env["PLAYERS"], env["BATTLE_SEED"], env["SHARED_UPLINK_KBPS"]) == ("4", "5", "256")
         assert (env["BENCH_GAMEPLAY_QUALITY"], env["BENCH_PACKET_RELAY"], env["CHROMIUM_GPU"]) == ("1", "1", "1")
+        assert (env.get("BENCH_EXECUTION_TIMING") == "1") is execution
+        if execution:
+            (Path(env["OUT"]) / "summary.json").write_text(json.dumps({"executionTiming": {"p1": {"normalFrames": 600}}}))
         return SimpleNamespace(returncode=3)
 
     monkeypatch.setattr(benchmark.subprocess, "run", run)
@@ -334,7 +338,32 @@ def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path, config, 
         False,
         native_renderer=True,
         packet_relay=True,
+        execution_timing=execution,
         players=4,
         shared_uplink_kbps=256,
     )
     assert trial["exit"] == 3
+    if execution:
+        assert trial["mesh"]["executionTiming"] == {"p1": {"normalFrames": 600}}
+
+
+def test_mesh_execution_timing_cli_requires_exclusive_access(monkeypatch, tmp_path):
+    args = [
+        str(SCRIPT), "--out", str(tmp_path / "matrix"), "--players", "3",
+        "--profile", "wan", "--config", "delay-4", "--seed", "11",
+        "--quality-rig", "mesh", "--native-renderer", "--packet-relay", "--execution-timing",
+    ]
+    monkeypatch.setenv("KN_ROM", "local")
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as error:
+        benchmark.main()
+    assert error.value.code == 2
+
+    def slot(checkout, *, exclusive):
+        assert exclusive
+        return nullcontext()
+
+    monkeypatch.setattr(benchmark, "benchmark_slot", slot)
+    monkeypatch.setattr(benchmark, "run_matrix", lambda args, parser: (args.players, args.execution_timing))
+    monkeypatch.setattr(sys, "argv", [*args, "--exclusive"])
+    assert benchmark.main() == (3, True)
