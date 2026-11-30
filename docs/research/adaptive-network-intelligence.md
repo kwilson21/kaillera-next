@@ -140,6 +140,9 @@ All four repeat matches passed with 6,207 matching finalized frames, exact cover
 
 The evaluator uses exact compared-frame and battle-span counts, rejects unmatched edges, and includes delivered callbacks at the end of a burst in the missed-callback denominator. Old capture records still support missed-count comparisons. Rechecking the earlier seed 6873 with its preserved span and input counts retains the measured timing reduction.
 
+Repeating seed 6873 with the corrected counters matched all 3,132 finalized frames and recorded zero unmatched edges in both trials. It resolved to Auto seven in shadow and six in apply, so it cannot replicate the original benefit estimate. Across these five pairs, one admitted reduction passed the short-term comparison and four pairs disagreed on the starting decision.
+
+
 
 
 A separate fixed-delay sweep on the earlier tail-jitter profile compared Auto at five frames against four fixed frames. All four runs sustained 60 fps on both peers and matched 4,313 finalized frames with full coverage. Total replay work changed from 121 to 126 steps on seed 6821 and from 103 to 129 on seed 6822. Four frames removed 16.7 ms of configured delay. Neither pair measures display latency or visible correction frequency.
