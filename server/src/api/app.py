@@ -1653,7 +1653,15 @@ def create_app(lifespan=None) -> FastAPI:
             matching = matching.where(SessionLog.player_name.like(f"%{player_name}%"))
 
         total = await db.count(matching)
-        page = matching.add_columns(MatchMetrics.gameplay_diagnosis).outerjoin(
+        visual_count = (
+            select(func.count())
+            .select_from(DesyncEvent)
+            .where(DesyncEvent.match_id == SessionLog.match_id, DesyncEvent.vision_equal == 0)
+            .correlate(SessionLog)
+            .scalar_subquery()
+            .label("visual_desync_count")
+        )
+        page = matching.add_columns(MatchMetrics.gameplay_diagnosis, visual_count).outerjoin(
             MatchMetrics, MatchMetrics.match_id == SessionLog.match_id
         )
         entries = await db.fetch(
@@ -1663,21 +1671,8 @@ def create_app(lifespan=None) -> FastAPI:
             if entry.get("summary") and isinstance(entry["summary"], str):
                 with contextlib.suppress(json.JSONDecodeError, TypeError):
                     entry["summary"] = json.loads(entry["summary"])
-
-        # Enrich with vision-flagged desync counts (NEQ verdicts).
-        match_ids = {e["match_id"] for e in entries if e.get("match_id")}
-        desync_counts = {}
-        if match_ids:
-            counts = await db.fetch(
-                select(DesyncEvent.match_id, func.count().label("total"))
-                .where(DesyncEvent.match_id.in_(match_ids), DesyncEvent.vision_equal == 0)
-                .group_by(DesyncEvent.match_id)
-            )
-            desync_counts = {row["match_id"]: row["total"] for row in counts}
-        for entry in entries:
-            mid = entry.get("match_id")
-            if mid and mid in desync_counts:
-                entry["visual_desync_count"] = desync_counts[mid]
+            if not entry.get("visual_desync_count"):
+                entry.pop("visual_desync_count", None)
 
         return {"total": total, "entries": entries}
 

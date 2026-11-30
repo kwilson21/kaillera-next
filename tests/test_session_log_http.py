@@ -535,7 +535,7 @@ def test_admin_compact_verdicts_keep_outcomes_without_replay_or_payload_blobs(au
     assert "replay_meta_json" in legacy_sql
 
 
-def test_admin_free_text_search_filters_before_pagination_and_groups_visual_counts(audit_client, monkeypatch):
+def test_admin_free_text_search_filters_before_pagination_and_reads_visual_counts_with_the_page(audit_client, monkeypatch):
     from sqlalchemy import create_engine, func, insert, select
     from src import db
     from src.schema import Base, DesyncEvent, SessionLog
@@ -578,15 +578,17 @@ def test_admin_free_text_search_filters_before_pagination_and_groups_visual_coun
 
         monkeypatch.setattr(db, "count", count)
         fetch.side_effect = rows
-        for term, total in [("anTeD", 2), ("room_9", 2), ("alice%", 1), ("absent", 0)]:
+        for term, total in [("anTeD", 2), ("room_9", 2), ("alice%", 1), ("Alfred", 1), ("absent", 0)]:
             fetch.reset_mock()
             result = http.get(
                 "/admin/api/session-logs", params={"q": term, "limit": 1, "days": 36500}, headers={"X-Admin-Key": "k"}
             ).json()
             assert result["total"] == total
             assert len(result["entries"]) == min(total, 1)
-            if total:
+            if term == "Alfred":
+                assert "visual_desync_count" not in result["entries"][0]
+            elif total:
                 assert result["entries"][0]["match_id"] == "wanted"
                 assert result["entries"][0]["visual_desync_count"] == 2
-            assert fetch.await_count == (2 if total else 1)
+            assert fetch.await_count == 1
     engine.dispose()
