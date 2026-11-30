@@ -18481,7 +18481,15 @@
     const epoch = _syncQueueEpoch;
     const stop = window.KNCore.startEvery(() => {
       if (_stopScheduledSyncClock !== stop) return;
-      if (epoch !== _syncQueueEpoch || _phase === PHASE_STOPPED || !_scheduledSyncRequests.length) {
+      if (epoch !== _syncQueueEpoch || _phase === PHASE_STOPPED) {
+        _cancelScheduledSyncClock();
+        return;
+      }
+      const now = performance.now();
+      _scheduledSyncRequests = _scheduledSyncRequests.filter(
+        (r) => !r.replayRetry || (now < r.deadlineAt && r.replayRetry.socketId === socket?.id),
+      );
+      if (!_scheduledSyncRequests.length) {
         _cancelScheduledSyncClock();
         return;
       }
@@ -18549,7 +18557,8 @@
     // Confirmation skips phantom peers, so for a follow-up (below) it proves
     // nothing while the follow-up's own target is a phantom.
     const confirmedFor = (r) => confirmed && !(r.followUp && _peerPhantom[_peers[r.targetSid]?.slot]);
-    const readyToSend = (r) => ((confirmedFor(r) && r.targetFrame <= _frameNum) || pastDeadline(r)) && reachable(r);
+    const readyToSend = (r) =>
+      (r.replayRetry || (confirmedFor(r) && r.targetFrame <= _frameNum) || pastDeadline(r)) && reachable(r);
     // The state already sent can settle while the host predicts newer inputs.
     // A follow-up that still needs a new state keeps the live-frame gate.
     const anyPhantom = Object.values(_peerPhantom).some(Boolean);
@@ -18574,7 +18583,15 @@
     if (unchanged.length > 0) _scheduledSyncRequests = _scheduledSyncRequests.filter((r) => !unchanged.includes(r));
     const due = _scheduledSyncRequests.filter(readyToSend);
     if (due.length === 0) return;
+    _scheduledSyncRequests = _scheduledSyncRequests.filter((r) => !due.includes(r));
+    // A direct socket request interrupted by replay still needs its first
+    // answer. Confirmation and follow-up accounting start after capture.
+    const coordinated = due.filter((r) => !r.replayRetry);
     for (const r of due) {
+      if (r.replayRetry) _answerDirectSyncRequest(r.targetSid, r.requestId, r.replayRetry);
+    }
+    if (!coordinated.length) return;
+    for (const r of coordinated) {
       if (r.targetFrame > _frameNum || !confirmed) {
         _syncLog(
           `COORD-SYNC-TIMEOUT target=${r.targetFrame} f=${_frameNum} confirmed=${confirmed} ` +
@@ -18583,13 +18600,12 @@
         );
       }
     }
-    _scheduledSyncRequests = _scheduledSyncRequests.filter((r) => !due.includes(r));
     // Broadcast over the data channel if several guests need a sync at once
     // (all at the same lockstep frame); one asked over the socket gets its own.
-    const viaSocket = due.filter((r) => r.transport === 'socket');
-    const viaChannel = due.filter((r) => r.transport !== 'socket');
+    const viaSocket = coordinated.filter((r) => r.transport === 'socket');
+    const viaChannel = coordinated.filter((r) => r.transport !== 'socket');
     _syncLog(
-      `coord sync dispatch: ${due.length} guest(s) at frame ${_frameNum}` +
+      `coord sync dispatch: ${coordinated.length} guest(s) at frame ${_frameNum}` +
         `${viaChannel.length > 1 ? ' (broadcast)' : ''}${viaSocket.length > 0 ? ` (${viaSocket.length} over the socket)` : ''}`,
     );
     const requeue = (r, followUp, watch) => {
@@ -18610,7 +18626,7 @@
     // Confirmation skips phantom peers, so a state sent while a target is a
     // phantom is not confirmed for that target.
     const unconfirmedFor = new Set(
-      due.filter((r) => !confirmed || _peerPhantom[_peers[r.targetSid]?.slot]).map((r) => r.targetSid),
+      coordinated.filter((r) => !confirmed || _peerPhantom[_peers[r.targetSid]?.slot]).map((r) => r.targetSid),
     );
     const epoch = _syncQueueEpoch;
     // Each guest numbers its own requests: one number per target. A sync the
@@ -18696,27 +18712,46 @@
     const transport = via.transport === 'socket' ? 'socket' : undefined;
     const epoch = _syncQueueEpoch;
     const gen = _syncQueueGen[sid] || 0;
+    const peer = _peers[sid];
+    const socketId = transport && socket?.id;
+    const current = () =>
+      !!peer && peer === _peers[sid] && epoch === _syncQueueEpoch && gen === (_syncQueueGen[sid] || 0);
+    const socketCurrent = () => current() && socket?.connected && socket.id === socketId;
     // This answer supersedes any follow-up still queued for an earlier one to
     // this guest (a request asked again over the socket after its data-channel
     // answer stalled): it gets its own, the way it asked.
-    const superseded = _scheduledSyncRequests.filter((q) => q.targetSid === sid && q.followUp > 0).length;
+    const superseded = _scheduledSyncRequests.filter(
+      (q) => q.targetSid === sid && (q.followUp > 0 || q.replayRetry),
+    ).length;
     if (superseded > 0) {
-      _scheduledSyncRequests = _scheduledSyncRequests.filter((q) => !(q.targetSid === sid && q.followUp > 0));
-      _syncLog(`SYNC-FOLLOW-UP-DIRECT target=${sid}: ${superseded} queued follow-up(s) superseded by a new answer`);
+      _scheduledSyncRequests = _scheduledSyncRequests.filter(
+        (q) => !(q.targetSid === sid && (q.followUp > 0 || q.replayRetry)),
+      );
+      _syncLog(`SYNC-FOLLOW-UP-DIRECT target=${sid}: ${superseded} queued capture(s) superseded by a new answer`);
     }
+    let replayRefused = false;
+    const token = {};
     const options = {
       requestIds,
       watchFor: via.reconnectDebt ? [] : [sid],
       ...(transport ? { transport, reason: via.reason } : {}),
       ...(via.reconnectDebt ? { reconnectDebt: via.reconnectDebt, pending: via.pending } : {}),
     };
+    if (socketId && !via.reconnectDebt)
+      options.onReplayActive = () => {
+        replayRefused = true;
+      };
+    if (via.replayDeadlineAt)
+      options.replayRetry = {
+        current: () => socketCurrent() && _directAnswerNewest.get(sid) === token,
+        deadlineAt: via.replayDeadlineAt,
+      };
     // Answers to one guest asked while a push is in flight share the queued
     // push behind it, whose state is taken last. Only the newest answer's
     // completion schedules the follow-up, with that state's watch and that
     // request's number: an older one finishing first would follow up its own
     // state's watch, and the newer answer, finding that follow-up queued,
     // would add none for the state the guest ends on (from #307).
-    const token = {};
     _directAnswerNewest.set(sid, token);
     Promise.resolve(pushSyncState(sid, false, options)).then((skipped) => {
       if (via.reconnectDebt?.request === via.pending && via.pending) {
@@ -18733,16 +18768,32 @@
       if (via.reconnectDebt) return; // only an explicit retry asks for another protected state
       // Still the guest it was sent to: not gone, reset (reconnect) or a
       // match stopped since (those are resetPeerState's job).
-      const current = !!_peers[sid] && epoch === _syncQueueEpoch && gen === (_syncQueueGen[sid] || 0);
       const sent = skipped != null && !skipped.includes(sid);
       // A newer request from this guest replaces the follow-up.
       const replaced = _scheduledSyncRequests.some((q) => q.targetSid === sid);
+      const stillCurrent = current();
+      if (replayRefused && !replaced && socketCurrent()) {
+        const deadlineAt = via.replayDeadlineAt ?? performance.now() + SYNC_COORD_TIMEOUT_MS;
+        if (performance.now() < deadlineAt) {
+          _scheduledSyncRequests.push({
+            targetSid: sid,
+            targetFrame: _frameNum,
+            requestId,
+            deadlineAt,
+            transport,
+            replayRetry: { transport, reason: via.reason, socketId, replayDeadlineAt: deadlineAt },
+          });
+          _syncLog(`socket sync deferred through replay: target=${sid} request=${requestId || 0}`);
+          _armScheduledSyncClock();
+          return;
+        }
+      }
       const targetPhantom = !!_peerPhantom[_peers[sid]?.slot];
       const rules = window.KNCore.syncFollowUp;
-      if (!rules.directFollowUpDue(current, sent, replaced, targetPhantom)) {
+      if (!rules.directFollowUpDue(stillCurrent, sent, replaced, targetPhantom)) {
         // Not sent: the guest asks again, and the watch follows nothing.
-        if (rules.directWatchIsStale(current, sent, replaced)) _followUpWatches.delete(sid);
-        if (current && sent && targetPhantom)
+        if (rules.directWatchIsStale(stillCurrent, sent, replaced)) _followUpWatches.delete(sid);
+        if (stillCurrent && sent && targetPhantom)
           _syncLog(`SYNC-FOLLOW-UP-DIRECT target=${sid}: a phantom, its recovery resyncs it`);
         return;
       }
@@ -22146,10 +22197,13 @@
           return null;
         }
         try {
+          const replayRetry = options.replayRetry;
+          if (replayRetry && (!replayRetry.current() || performance.now() >= replayRetry.deadlineAt)) return null;
           // Transfer admission can resume between replay slices, when the
           // live core still contains intermediate replay state.
           if (!capturedPublication && gm.Module?._kn_get_replay_depth?.() > 0) {
             _syncLog(`sync capture skipped: native replay active at frame ${_frameNum}`);
+            options.onReplayActive?.();
             notSent('native replay is active', attempts);
             return null;
           }
@@ -22170,6 +22224,7 @@
                 options.reconnectDebt.request === options.pending));
           const mayDeliver = (t) =>
             reconnectFenceCurrent() &&
+            (!replayRetry || replayRetry.current()) &&
             (!capturedPublication ||
               (_syncTargetCurrent(t) &&
                 _recovery.publication.hasFor(capturedPublication, _ownedCaptureScope(t), performance.now())));

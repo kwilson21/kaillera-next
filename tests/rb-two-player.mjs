@@ -544,15 +544,9 @@
  *     logs), so on an engine without the fix the answer the guest keeps is
  *     the last one applied, where the frames compared start, and they split.
  *     `owed` is `socket` with the held request delivered between two ticks
- *     while the replay the released inputs caused is still in flight (the
- *     engine replays a few frames per tick): the host takes its answer's
- *     state with a correction owed, the differing input fed before that
- *     state's watch existed (specs/sync_follow_up.qnt, owedAtTakeTest).
- *     Tried up to 3 times until the request is delivered with a replay in
- *     flight (any engine). Fails unless the watch starts changed
- *     (`SYNC-FOLLOW-UP-WATCH ... owed=1`), the follow-up goes out over the
- *     socket after it, and the guest applies both; on an engine that does
- *     not flag it the follow-up is skipped and the frames compared split.
+ *     while the replay the released inputs caused is still in flight.
+ *     Fails unless the host waits for replay to finish and the guest applies
+ *     the original numbered socket answer without asking for state again.
  *   LINK_KBPS=<n>   Caps each RTCPeerConnection's simulated link at n
  *     kbit/s, in both directions, shared by all of that connection's data
  *     channels (tests/link-schedule.mjs): a message handed to send() on any
@@ -2137,7 +2131,12 @@ if (BENCH_QUALITY_SHADOW) {
     page.on('websocket', (socket) => socket.on('framesent', (frame) => check(frame.payload)));
   }
 }
-const HOST_QUERY = QUERY + QUALITY_QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
+// Keep native replay open for multiple callbacks in the socket deferral case.
+const HOST_QUERY =
+  (SYNC_FOLLOW_UP === 'owed' ? '&replayBurst=1' : '') +
+  QUERY +
+  QUALITY_QUERY +
+  (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
 let shadowInOutgoingPayload = false;
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const checkPayload = (payload) => {
@@ -3264,10 +3263,10 @@ if (inBattle) {
       // fix then shows the split instead of trying again past it.
       const socketEvidence = socketFollowUpEvidence(hostLines);
       // `owed`: reached once the request was delivered with a replay in
-      // flight (any engine records it), so the answer's state was taken
-      // with a correction owed.
+      // flight (any engine records it). A safe host waits before answering.
       const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
       syncFollowUp.releasedInReplay = (record?.replayDepth ?? 0) > 0;
+      syncFollowUp.socketRequestId = record?.requestId ?? null;
       syncFollowUp.watched = owedMode ? received >= 0 && syncFollowUp.releasedInReplay : socketEvidence.reached;
       await guest.evaluate((n) => {
         window.__knReleaseInputs();
@@ -3281,7 +3280,7 @@ if (inBattle) {
         `SYNC_FOLLOW_UP=${SYNC_FOLLOW_UP}: ` +
           (owedMode
             ? syncFollowUp.watched
-              ? 'the request was answered with a replay in flight'
+              ? 'the request reached the host during replay'
               : 'no replay in flight when the request was delivered; trying again'
             : syncFollowUp.watched
               ? 'a replay rewrote the frame the socket answer was taken at'
@@ -4729,7 +4728,8 @@ const resyncExtrasReport = (() => {
   } else if (SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed') {
     const lines = linesAfter(G.sync, syncFollowUp.guestAt?.seq ?? Infinity);
     const request = lines.findIndex((line) => /sent socket sync-request-full to host/.test(line));
-    required = verifyResyncSidecars(reads, applies, request < 0 ? [] : lines.slice(request), 'socket', 2);
+    const minimum = SYNC_FOLLOW_UP === 'owed' ? 1 : 2;
+    required = verifyResyncSidecars(reads, applies, request < 0 ? [] : lines.slice(request), 'socket', minimum);
   }
   const compared = [];
   const unmatched = [];
@@ -6206,6 +6206,35 @@ const syncFollowUpReport = (() => {
   const followUpDispatch = after(viaSocket ? /coord sync dispatch: .*over the socket/ : /coord sync dispatch: /);
   const applied = recoveryAsk < 0 ? [] : guestLines.slice(recoveryAsk).filter((l) => /sync #\d+ applied/.test(l));
   const ticking = syncFollowUp.framesAfter >= 10;
+  let socketReplay;
+  if (SYNC_FOLLOW_UP === 'owed' && socketReceived >= 0 && recoveryAsk >= 0 && syncFollowUp.socketRequestId > 0) {
+    const id = syncFollowUp.socketRequestId;
+    const deferred = at(
+      hostLines,
+      new RegExp(`socket sync deferred through replay: .* request=${id}$`),
+      socketReceived,
+    );
+    const replayDone = deferred < 0 ? -1 : at(hostLines, /C-REPLAY done:/, deferred);
+    const handoff = replayDone < 0 ? -1 : at(hostLines, /socket sync sent .* frame=\d+$/, replayDone);
+    const frame = line(hostLines, handoff)?.match(/ frame=(\d+)$/)?.[1];
+    const ready = at(
+      guestLines,
+      new RegExp(`source=socket, answerFor=${id} newest=${id} endsRequest=true`),
+      recoveryAsk,
+    );
+    const installed =
+      frame == null || ready < 0 ? -1 : at(guestLines, new RegExp(`sync #\\d+ applied \\(frame ${frame} ->`), ready);
+    const reasked = installed >= 0 && guestLines.slice(recoveryAsk + 1, installed).some((l) => /RESYNC-REASK /.test(l));
+    socketReplay = {
+      requestId: id,
+      deferred: line(hostLines, deferred),
+      replayDone: line(hostLines, replayDone),
+      handoff: line(hostLines, handoff),
+      installed: line(guestLines, installed),
+      reasked,
+      passed: syncFollowUp.releasedInReplay && watch > replayDone && installed >= 0 && !reasked,
+    };
+  }
   const passed =
     recoveryAsk >= 0 &&
     watch >= 0 &&
@@ -6213,14 +6242,7 @@ const syncFollowUpReport = (() => {
     (SYNC_FOLLOW_UP === 'same'
       ? needed < 0 && skipped > watch && followUpDispatch < 0 && applied.length >= 1
       : SYNC_FOLLOW_UP === 'owed'
-        ? // Taken with a correction owed: the watch starts changed (owed=1),
-          // so the follow-up goes out over the socket without any input
-          // flagging it, and the guest applies it.
-          syncFollowUp.releasedInReplay &&
-          / owed=1:/.test(hostLines[watch] || '') &&
-          followUpDispatch > watch &&
-          (skipped < 0 || skipped > followUpDispatch) &&
-          applied.length >= 2
+        ? socketReplay?.passed === true
         : needed > watch &&
           followUpDispatch > needed &&
           // The follow-up itself is not skipped. With `direct` a follow-up sent
@@ -6237,6 +6259,7 @@ const syncFollowUpReport = (() => {
     skipped: line(hostLines, skipped),
     followUpDispatch: line(hostLines, followUpDispatch),
     releasedInReplay: syncFollowUp.releasedInReplay ?? null,
+    socketReplay,
     dispatches: hostLines.filter((l) => /coord sync dispatch: |COORD-SYNC-TIMEOUT/.test(l)),
     applied,
     framesAfter: syncFollowUp.framesAfter,
