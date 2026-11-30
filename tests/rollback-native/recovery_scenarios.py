@@ -114,15 +114,19 @@ def contract_schedule(rng, ordinal):
         # kn_pre_tick snapshots the cursor before the live frame advances.
         # Reinstall on either side of that boundary, then step the new state.
         depth = (1, 0, 2)[((ordinal - 1) // 2) % 3]
-        actions = [tick] * rng.randint(3, 7) + [Action("resync", depth), tick]
+        prefix = max(1, depth) if ordinal == 1 else rng.randint(3, 7)
+        actions = [tick] * prefix + [Action("resync", depth), tick]
     else:
         # Let the first correction start replay, then supply another seat's
         # correction before the previously reached live frontier.
-        depth = rng.randint(3, 5)
+        depth = 3 if ordinal == 2 else rng.randint(3, 5)
         elapsed = rng.randint(1, depth - 2)
         first = rng.randint(1, 2)
         second = rng.randint(depth + 1, 6)
-        actions = [tick] * rng.randint(second + 2, second + 4)
+        # Frame zero is already confirmed for both seats. Start with the
+        # first frontier where both corrections can reach a predicted input.
+        prefix = second + 1 if ordinal == 2 else rng.randint(second + 2, second + 4)
+        actions = [tick] * prefix
         actions += [Action("input", depth, first)] + [tick] * elapsed
         actions += [Action("input", second, 3 - first)] + [tick] * (depth + 2)
     actions.extend(random_action(rng) for _ in range(32 - len(actions)))
