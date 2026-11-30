@@ -88,6 +88,7 @@ TRIAL_SOURCES = (
     "tests/local-input-timing.mjs",
     "tests/execution-timing.mjs",
     "tests/input-arrival-deadlines.mjs",
+    "tests/native-export-probe.mjs",
     "tests/composited-frames.mjs",
     "tests/mixed-battle-input.mjs",
     "tests/composited_frames.py",
