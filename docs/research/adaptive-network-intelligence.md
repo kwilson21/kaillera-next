@@ -150,6 +150,8 @@ Use `--startup-fixture` with `selector-shadow` and `selector-lab` to estimate th
 
 The fixed observation plan uses 26-second battles on a local TURN relay with 60 / 35 ms normal packet jitter in seed 6883 and 70 / 45 ms in seed 6884. Run shadow first in 6883 and apply first in 6884. Use the input timing, presentation, stall and replay margins specified above and require full finalized hash coverage. This tests the two-frame trade-off under packet shaping without selecting comparisons based on the startup probes.
 
+In seed 6883 both peers used the intended seven and five frames and stayed at 60 fps. All 3,126 finalized battle frames matched. Median input-to-write time moved from 116.6 to 83.9 ms on the host and from 115.9 to 84.0 ms on the guest. Another browser match ran on the same Mac during the five-frame arm. Exclude this pair from the margin comparison.
+
 
 
 
