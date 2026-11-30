@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.76.1",
+    "date": "2026-11-30",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Rollback testing now checks confirmed inputs in seeded reconnect and recovery scenarios and verifies every player in three- and four-player relay matches."
+      },
+      {
+        "type": "fix",
+        "message": "Gameplay quality comparisons now treat uncertain frame-pacing samples as inconclusive when they could change a release decision."
+      }
+    ]
+  },
+  {
     "version": "0.76.0",
     "date": "2026-11-30",
     "changes": [
