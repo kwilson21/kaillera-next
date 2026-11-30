@@ -127,6 +127,8 @@ python3 tools/evaluate_network_delay.py /tmp/kn-fixed-delay/matrix.json \
   --fixed-delay-pair dual-4 dual-2 --out /tmp/kn-fixed-delay/evaluation.json
 ```
 
+For a separate rendered comparison, run both arms with `--composited-frames`. The report counts differences in the same emulated frame when one peer's fighter state was corrected. The upper bound also counts uncaptured eligible corrections to expose capture gaps. Geometry or timeline changes invalidate this measurement. Use the unchanged-fighter frame count as a control and keep these results separate from input timing gathered without compositor capture.
+
 Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
 
 | Profile and seed | Auto delay / slowest peer fps / replay steps | Four-frame control fps / replay steps |

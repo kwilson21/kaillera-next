@@ -225,6 +225,66 @@ def nonnegative(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def rendered_sample(metrics):
+    capture = metrics.get("compositedFrames") or {}
+    if (
+        capture.get("cropSize") != [64, 48]
+        or capture.get("channelDifferenceThreshold") != 16
+    ):
+        return None
+    peers = capture.get("peers") or {}
+    for role in ("host", "guest"):
+        peer = peers.get(role) or {}
+        if (
+            peer.get("geometryChanged") is not False
+            or peer.get("timelineChanged") is not False
+        ):
+            return None
+
+    groups = {}
+    for label in ("unchanged", "host", "guest", "both", "unverified"):
+        data = (capture.get("fighterState") or {}).get(label) or {}
+        counts = tuple(
+            data.get(key)
+            for key in ("eligibleFrames", "frames", "framesWithFourChangedCells")
+        )
+        if not all(type(value) is int for value in counts):
+            return None
+        eligible, paired, changed = counts
+        if not 0 <= changed <= paired <= eligible:
+            return None
+        groups[label] = counts
+    overlap, paired, _ = map(sum, zip(*groups.values(), strict=True))
+    verified = overlap - groups["unverified"][0]
+    if (
+        verified <= 0
+        or paired <= groups["unverified"][1]
+        or overlap != capture.get("overlapFrames")
+        or paired != capture.get("sameFramePairs")
+    ):
+        return None
+
+    eligible, observed, changed = map(
+        sum, zip(groups["host"], groups["guest"], strict=True)
+    )
+    # Uncaptured one-sided corrections may differ in the compositor too.
+    return {
+        "verifiedFrames": verified,
+        "pairedVerifiedFrames": paired - groups["unverified"][1],
+        "unverifiedFrames": groups["unverified"][0],
+        "oneSidedEligibleFrames": eligible,
+        "oneSidedPairedFrames": observed,
+        "oneSidedDifferentFrames": changed,
+        "bothCorrectedFrames": groups["both"][0],
+        "unchangedPairedFrames": groups["unchanged"][1],
+        "unchangedDifferentFrames": groups["unchanged"][2],
+        "oneSidedDifferentShare": {
+            "lower": changed / verified,
+            "upper": (changed + eligible - observed) / verified,
+        },
+    }
+
+
 def selector_choice(metrics, mode, startup_fixture):
     recommendation = metrics.get("delayRecommendation") or {}
     if recommendation.get("mode") != mode:
@@ -249,7 +309,9 @@ def selector_choice(metrics, mode, startup_fixture):
     return {"autoFrames": auto, "proposedFrames": proposed, "appliedFrames": applied}
 
 
-def live_delay_sample(trial, mode, requested_timing, startup_fixture, fixed=None):
+def live_delay_sample(
+    trial, mode, requested_timing, startup_fixture, fixed=None, *, rendered=False
+):
     if (
         not trial
         or trial["exit"] != 0
@@ -319,6 +381,8 @@ def live_delay_sample(trial, mode, requested_timing, startup_fixture, fixed=None
         if (samples := timing_samples(metrics, kind)) is None:
             return None
         result[kind] = samples
+    if rendered:
+        result["renderedCorrections"] = rendered_sample(metrics)
     return result
 
 
@@ -440,13 +504,24 @@ def paired_live_trials(matrix, fixed_pair=None):
         )
         if matrix.get(flag) is True
     ]
+    rendered = matrix.get("composited_frames") is True
     rows = []
     for (profile, seed), pair in sorted(pairs.items()):
         reference = live_delay_sample(
-            pair.get(names[0]), "shadow", requested_timing, startup_fixture, fixed[0]
+            pair.get(names[0]),
+            "shadow",
+            requested_timing,
+            startup_fixture,
+            fixed[0],
+            rendered=rendered,
         )
         candidate = live_delay_sample(
-            pair.get(names[1]), "apply", requested_timing, startup_fixture, fixed[1]
+            pair.get(names[1]),
+            "apply",
+            requested_timing,
+            startup_fixture,
+            fixed[1],
+            rendered=rendered,
         )
         row = {
             "profile": profile,
@@ -484,6 +559,21 @@ def paired_live_trials(matrix, fixed_pair=None):
             )
             if gain > 0 and len(requested_timing) == 2:
                 row["labMargins"] = check_lab_margins(row)
+            if rendered:
+                before, after = (
+                    reference["renderedCorrections"],
+                    candidate["renderedCorrections"],
+                )
+                row["renderedCorrectionShareChange"] = None
+                if before is not None and after is not None:
+                    a, b = (
+                        before["oneSidedDifferentShare"],
+                        after["oneSidedDifferentShare"],
+                    )
+                    row["renderedCorrectionShareChange"] = {
+                        "lower": b["lower"] - a["upper"],
+                        "upper": b["upper"] - a["lower"],
+                    }
         rows.append(row)
     return {
         **(

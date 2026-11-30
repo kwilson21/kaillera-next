@@ -284,6 +284,52 @@ def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     }
 
 
+def test_rendered_change_accounts_for_uncaptured_one_sided_corrections():
+    def capture(eligible, observed, changed):
+        groups = {
+            "unchanged": (100 - eligible, 100 - eligible, 0),
+            "host": (eligible, observed, changed),
+            "guest": (0, 0, 0),
+            "both": (0, 0, 0),
+            "unverified": (5, 2, 2),
+        }
+        counts = ("eligibleFrames", "frames", "framesWithFourChangedCells")
+        return {
+            "cropSize": [64, 48],
+            "channelDifferenceThreshold": 16,
+            "overlapFrames": 105,
+            "sameFramePairs": 102 - eligible + observed,
+            "peers": {
+                role: {"geometryChanged": False, "timelineChanged": False}
+                for role in ("host", "guest")
+            },
+            "fighterState": {
+                key: dict(zip(counts, values, strict=True))
+                for key, values in groups.items()
+            },
+        }
+
+    reference, candidate = trial("shadow"), trial("apply")
+    reference["metrics"]["compositedFrames"] = capture(6, 4, 2)
+    after = capture(3, 3, 1)
+    candidate["metrics"]["compositedFrames"] = after
+    matrix = {"version": 2, "composited_frames": True, "trials": [reference, candidate]}
+    (pair,) = delay_eval.paired_live_trials(matrix)["pairs"]
+    assert pair["shadow"]["renderedCorrections"]["oneSidedDifferentShare"] == {
+        "lower": 0.02,
+        "upper": 0.04,
+    }
+    assert pair["renderedCorrectionShareChange"] == pytest.approx(
+        {"lower": -0.03, "upper": -0.01}
+    )
+
+    after["peers"]["guest"]["timelineChanged"] = True
+    (pair,) = delay_eval.paired_live_trials(matrix)["pairs"]
+    assert pair["apply"]["renderedCorrections"] is None
+    assert pair["renderedCorrectionShareChange"] is None
+    assert pair["status"] == "measured-reduction"
+
+
 def test_matching_ordinary_delay_cannot_hide_different_proposals():
     pair = compare(trial("shadow", proposal=6), trial("apply"))
     assert pair["status"] == "different-proposal"
