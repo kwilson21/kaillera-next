@@ -723,6 +723,7 @@ import {
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
+import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
@@ -772,6 +773,10 @@ if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY
 const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
+}
+const BENCH_ARRIVAL_DEADLINES = process.env.BENCH_ARRIVAL_DEADLINES === '1';
+if (BENCH_ARRIVAL_DEADLINES && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_ARRIVAL_DEADLINES requires a loopback Rollback network baseline');
 }
 const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
@@ -1972,6 +1977,9 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (BENCH_ARRIVAL_DEADLINES) {
+    await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
+  }
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
@@ -2453,6 +2461,8 @@ const install = async (p, role) => {
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
         if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
+        W.arrivalDelay = W.networkStart?.delay;
+        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -2630,9 +2640,21 @@ const install = async (p, role) => {
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;
+      W.arrivalDeadlines = window.__knArrivalDeadlines?.();
+      if (W.arrivalDeadlines) {
+        const feed = m._kn_feed_input;
+        const remoteSlot = role === 'host' ? 1 : 0;
+        m._kn_feed_input = function (slot, frame, ...input) {
+          const result = feed.call(this, slot, frame, ...input);
+          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now());
+          return result;
+        };
+      }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {
+        const forward = W.arrivalDeadlines && Number.isInteger(W.arrivalDelay) && m._kn_get_replay_depth() === 0;
         const r = post.apply(this, a);
+        if (forward) W.arrivalDeadlines.forward(r - 1 - W.arrivalDelay, performance.now());
         const idle = (m._kn_get_replay_depth?.() ?? 0) === 0;
         // The page's own lag, max + 1 of the window its engine was armed
         // with (tests/hash-lag.mjs says why); null until it is armed.
@@ -4041,6 +4063,7 @@ const collect = (p, VISUAL_CHECK) =>
               window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
                 ? profileSamples
                 : null,
+            arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -5158,6 +5181,7 @@ const networkBaselineOf = (peer, fps) => {
     gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
   }
   return {
+    ...(BENCH_ARRIVAL_DEADLINES && { arrivalDeadlines: peer.networkBaseline.arrivalDeadlines }),
     rttStart: start.rtt,
     rttEnd: end.rtt,
     delayFrames: end.delay,
@@ -6194,6 +6218,16 @@ console.log(
     lines: [...H.sync.split('\n'), ...G.sync.split('\n')].filter((l) => l.includes('PREDICTED-KNOWN')).slice(0, 6),
   }),
 );
+const arrivalDeadlinesFailed =
+  BENCH_ARRIVAL_DEADLINES &&
+  ['host', 'guest'].some((role) => {
+    const peer = summary.networkBaseline[role];
+    return (
+      !peer.arrivalDeadlines || peer.arrivalDeadlines.scored < 120 || peer.resyncs !== 0 || peer.failedRollbacks !== 0
+    );
+  });
+if (arrivalDeadlinesFailed)
+  console.log('BENCH_ARRIVAL_DEADLINES requires 120 scored uses per peer without match recovery');
 const qualityWindowsFailed =
   QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
@@ -6265,6 +6299,7 @@ const failed =
   presentationTimingFailed ||
   executionTimingFailed ||
   inputTimingFailed ||
+  arrivalDeadlinesFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
   delayRecommendationFailed ||

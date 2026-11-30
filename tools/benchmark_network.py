@@ -72,6 +72,7 @@ TRIAL_SOURCES = (
     "tests/chromium-renderer.mjs",
     "tests/local-input-timing.mjs",
     "tests/execution-timing.mjs",
+    "tests/input-arrival-deadlines.mjs",
     "tests/rb-page-network.mjs",
     "web/src/play/network-arrivals.ts",
     "tests/link-schedule.mjs",
@@ -189,6 +190,7 @@ def run_trial(
     input_timing: bool = False,
     startup_fixture: bool = False,
     execution_timing: bool = False,
+    arrival_deadlines: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -228,6 +230,8 @@ def run_trial(
         env["BENCH_PRESENTATION_TIMING"] = "1"
     if execution_timing:
         env["BENCH_EXECUTION_TIMING"] = "1"
+    if arrival_deadlines:
+        env["BENCH_ARRIVAL_DEADLINES"] = "1"
     if input_timing:
         env["BENCH_INPUT_TIMING"] = "1"
     if startup_fixture:
@@ -281,6 +285,7 @@ def main() -> int:
     parser.add_argument("--native-renderer", action="store_true")
     parser.add_argument("--packet-relay", action="store_true")
     parser.add_argument("--presentation-timing", action="store_true")
+    parser.add_argument("--arrival-deadlines", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
     parser.add_argument("--startup-fixture", action="store_true")
     parser.add_argument("--execution-timing", action="store_true")
@@ -339,6 +344,7 @@ def main() -> int:
         "input_timing": args.input_timing,
         "startup_fixture": args.startup_fixture,
         "execution_timing": args.execution_timing,
+        "arrival_deadlines": args.arrival_deadlines,
         "order_seed": args.order_seed,
         "quality_rig": args.quality_rig,
         "seeds": sorted(set(args.seed)),
@@ -368,6 +374,7 @@ def main() -> int:
             args.input_timing,
             args.startup_fixture,
             args.execution_timing,
+            args.arrival_deadlines,
         )
         try:
             if served_engine(base_url) != loaded_engine:
