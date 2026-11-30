@@ -339,7 +339,8 @@ def main() -> int:
     parser.add_argument(
         "--composited-frames",
         action="store_true",
-        help="sample paired Chromium compositor frames locally (requires Pillow)",
+        help="sample paired Chromium frames and decode with Pillow after capture; "
+        "KN_COMPOSITOR_SCRATCH_MIB defaults to 1024 and leaves 1 GiB free at startup",
     )
     parser.add_argument(
         "--neural-prediction",

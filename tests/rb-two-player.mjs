@@ -4060,7 +4060,6 @@ if (inBattle) {
   }
 }
 
-const compositedFrames = await finishCompositor?.();
 const collect = (p, VISUAL_CHECK) =>
   p.evaluate((VISUAL_CHECK) => {
     const delayShadow = window.knDelayShadow?.();
@@ -4182,7 +4181,12 @@ const collect = (p, VISUAL_CHECK) =>
       visual,
     };
   }, VISUAL_CHECK);
-const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
+// Latch both peer windows at battle end; deferred PNG decoding can take several seconds.
+const [H, G, compositedFrames] = await Promise.all([
+  collect(host, VISUAL_CHECK),
+  collect(guest, VISUAL_CHECK),
+  finishCompositor?.(),
+]);
 if (mixedCoreReceipts) {
   const [hostReceipt, guestReceipt] = await Promise.all([
     mixedCoreReceipts.host.verify(host),
