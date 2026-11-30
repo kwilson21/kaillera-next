@@ -149,6 +149,13 @@ def compare(before, after):
         a, b = before.get(flag, False), after.get(flag, False)
         if not isinstance(a, bool) or not isinstance(b, bool) or a != b:
             raise ValueError(f"The requested {flag} workloads differ")
+    if before.get("paired_arrivals") or after.get("paired_arrivals"):
+        for key, ref in baseline.items():
+            a = ref["metrics"].get("pairedArrivals") or {}
+            b = candidate[key]["metrics"].get("pairedArrivals") or {}
+            if (not a.get("eligible") or not b.get("eligible") or not a.get("receiptSha256")
+                or any(a.get(field) != b.get(field) for field in ("mode", "slack", "sourceSha256", "receiptSha256", "start"))):
+                raise ValueError("The paired arrival receipts or start states differ")
     if len(set(before["seeds"])) < 3:
         raise ValueError(
             "At least three distinct paired seeds are required per workload"
