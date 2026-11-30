@@ -1,7 +1,9 @@
 // Injected only by the local two-player benchmark. Chrome emits a renderer
 // thread timestamp on User Timing instant marks, independent of elapsed time.
-export function createExecutionTiming(role) {
+export function createExecutionTiming(role, captureTiming = false) {
   let armed = false;
+  let stopped = false;
+  const captures = { setup: { attempts: 0, bytes: 0 }, battle: { attempts: 0, bytes: 0 } };
   let deadline = null;
   let previous = null;
   let starts = 0;
@@ -38,7 +40,24 @@ export function createExecutionTiming(role) {
       }
       deadline = null;
     },
+    capture(frame, read) {
+      if (stopped || !captureTiming) return read(frame);
+      const phase = armed ? 'battle' : 'setup';
+      mark(phase + '-capture');
+      try {
+        const snapshot = read(frame);
+        if (snapshot) {
+          captures[phase].bytes +=
+            snapshot.bytes.byteLength + snapshot.hidden.byteLength + snapshot.hle.byteLength + snapshot.fifo.byteLength;
+        }
+        return snapshot;
+      } finally {
+        mark(phase + '-captured');
+        captures[phase].attempts++;
+      }
+    },
     stop() {
+      stopped = true;
       armed = false;
       gaps.sort((a, b) => a - b);
       return {
@@ -46,10 +65,33 @@ export function createExecutionTiming(role) {
         replays,
         forward,
         missed,
+        captures: captureTiming ? captures : null,
         forwardGapP99Ms: gaps.length && gaps.length === forward - 1 ? gaps[Math.ceil(0.99 * gaps.length) - 1] : null,
       };
     },
   };
+}
+
+function captureCost(events, expected, role, phase) {
+  const prefix = 'kn-execution-' + role + '-' + phase;
+  let start;
+  let attempts = 0;
+  let cpuUs = 0;
+  let elapsedUs = 0;
+  for (const event of events) {
+    if (event.name === prefix + '-capture') {
+      if (start) return null;
+      start = event;
+    } else if (event.name === prefix + '-captured') {
+      if (!start || event.pid !== start.pid || event.tid !== start.tid || event.tts < start.tts) return null;
+      cpuUs += event.tts - start.tts;
+      elapsedUs += event.ts - start.ts;
+      attempts++;
+      start = undefined;
+    }
+  }
+  if (start || attempts !== expected.attempts) return null;
+  return { attempts, snapshotBytes: expected.bytes, threadCpuMs: cpuUs / 1000, elapsedMs: elapsedUs / 1000 };
 }
 
 export function summarizeExecutionTrace(events, role, window) {
@@ -59,9 +101,8 @@ export function summarizeExecutionTrace(events, role, window) {
   let elapsedUs = 0;
   let starts = 0;
   let replays = 0;
-  for (const event of events
-    .filter((e) => e.name.startsWith('kn-execution-' + role + '-'))
-    .sort((a, b) => a.ts - b.ts)) {
+  const peerEvents = events.filter((e) => e.name.startsWith('kn-execution-' + role + '-')).sort((a, b) => a.ts - b.ts);
+  for (const event of peerEvents) {
     if (!Number.isFinite(event.tts) || !Number.isFinite(event.ts)) return null;
     if (event.name.endsWith('-start')) {
       starts++;
@@ -75,7 +116,7 @@ export function summarizeExecutionTrace(events, role, window) {
     }
   }
   if (starts !== window.starts || replays !== window.replays) return null;
-  return {
+  const summary = {
     normalFrames: window.forward,
     forwardGapP99Ms: window.forwardGapP99Ms,
     // Each normal completion owns the scheduler's current 60 Hz slot.
@@ -84,29 +125,38 @@ export function summarizeExecutionTrace(events, role, window) {
     replayThreadCpuMs: cpuUs / 1000,
     replayElapsedMs: elapsedUs / 1000,
   };
+  if (window.captures) {
+    const setup = captureCost(peerEvents, window.captures.setup, role, 'setup');
+    const battle = captureCost(peerEvents, window.captures.battle, role, 'battle');
+    if (!setup || !battle) return null;
+    summary.checkpointCapture = { setup, battle };
+  }
+  return summary;
 }
 
-export async function startExecutionTrace(browser) {
+export async function startExecutionTrace(browser, roles = ['host', 'guest']) {
   const client = await browser.newBrowserCDPSession();
   const events = [];
   let overflow = false;
   client.on('Tracing.dataCollected', ({ value }) => {
     for (const { name, ph, ts, tts, pid, tid } of value) {
-      if (ph !== 'I' || !/^kn-execution-(host|guest)-(start|replay)$/.test(name)) continue;
-      if (events.length < 32768) events.push({ name, ts, tts, pid, tid });
+      if (ph !== 'I' || !/^kn-execution-(host|guest|p[1-4])-(start|replay|(setup|battle)-captured?)$/.test(name))
+        continue;
+      if (events.length < 16384 * roles.length) events.push({ name, ts, tts, pid, tid });
       else overflow = true;
     }
   });
   await client.send('Tracing.start', { categories: 'blink.user_timing', transferMode: 'ReportEvents' });
-  return async (hostWindow, guestWindow) => {
+  return async (...windows) => {
     const done = new Promise((resolve) => client.once('Tracing.tracingComplete', resolve));
     await client.send('Tracing.end');
     const { dataLossOccurred } = await done;
     await client.detach();
-    if (dataLossOccurred || overflow) return { host: null, guest: null };
-    return {
-      host: summarizeExecutionTrace(events, 'host', hostWindow),
-      guest: summarizeExecutionTrace(events, 'guest', guestWindow),
-    };
+    return Object.fromEntries(
+      roles.map((role, index) => [
+        role,
+        dataLossOccurred || overflow ? null : summarizeExecutionTrace(events, role, windows[index]),
+      ]),
+    );
   };
 }

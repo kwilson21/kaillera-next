@@ -711,6 +711,7 @@
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
 
  */
+import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -891,6 +892,9 @@ const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 const BENCH_QUALITY_SHADOW_CPU = BENCH_QUALITY_SHADOW && BENCH_GUEST_CPU_RATE > 1;
 const BENCH_QUALITY_SHADOW_RECONNECT = BENCH_QUALITY_SHADOW && DROP_PEER_MS > 0;
+if ((BENCH_QUALITY_SHADOW_CPU || BENCH_QUALITY_SHADOW_RECONNECT) && BENCH_TRANSPORT === 'reliable') {
+  throw new Error('The CPU and reconnect shadow controls require dual input transport');
+}
 if (BENCH_QUALITY_SHADOW_CPU && (!CHROMIUM_GPU || BENCH_GUEST_CPU_RATE !== 4)) {
   throw new Error('The CPU shadow control requires CHROMIUM_GPU=1 and BENCH_GUEST_CPU_RATE=4');
 }
@@ -899,6 +903,9 @@ if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || INPUT_FAULT)) {
 }
 if (BENCH_QUALITY_SHADOW_RECONNECT && INPUT_FAULT) {
   throw new Error('The reconnect shadow control requires no extra input faults');
+}
+if (BENCH_QUALITY_SHADOW_RECONNECT && BENCH_INPUT_TIMING) {
+  throw new Error('Input timing requires a window without reconnect or resync');
 }
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
@@ -1529,8 +1536,10 @@ if (CLICK_DURING_BATTLE && !(BATTLE_SECONDS > 15)) {
   process.exit(1);
 }
 
-// The play page's TypeScript must be this tree's, built and served (bundle-check.mjs).
-await requireCurrentBundle(fileURLToPath(new globalThis.URL('..', import.meta.url)), URL);
+// Release comparisons hold the harness fixed and verify the bundle against the served release checkout.
+const engineRoot =
+  (NETWORK_BASELINE && process.env.KN_BENCH_ENGINE_ROOT) || fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(engineRoot, URL);
 
 fs.mkdirSync(OUT, { recursive: true });
 const room = 'TP' + Math.random().toString(36).slice(2, 8).toUpperCase();
@@ -2475,6 +2484,7 @@ const install = async (p, role) => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
+        if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -4053,6 +4063,7 @@ const collect = (p, VISUAL_CHECK) =>
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
     };
+    const gameplayQuality = window.NetplayRollback.getGameplayQuality?.();
     const m = window.EJS_emulator.gameManager.Module;
     let visual = null;
     if (VISUAL_CHECK) {
@@ -4082,6 +4093,7 @@ const collect = (p, VISUAL_CHECK) =>
           status: presentation.status,
           samples: presentation.samples,
           missedCallbacks: presentation.missedCallbacks,
+          burstCallbacks: presentation.burstCallbacks,
           recentSamples: presentation.recentSamples,
           p95GapMs: presentation.p95GapMs,
           maxGapMs: presentation.maxGapMs,
@@ -4113,6 +4125,15 @@ const collect = (p, VISUAL_CHECK) =>
       networkBaseline: networkStart
         ? {
             start: networkStart,
+            gameplayQuality,
+            qualityPingMs: window.NetplayRollback.getHudCounters().pingMs,
+            // A release predating GQI can use the same meter if its diagnostic
+            // ring still covers the complete battle window.
+            legacyQualityTicks:
+              !window.NetplayRollback.getGameplayQuality &&
+              window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
+                ? profileSamples
+                : null,
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -5225,6 +5246,12 @@ const networkBaselineOf = (peer, fps) => {
       ? end[name] - start[name]
       : null;
   const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
+  let gameplayQuality = peer.networkBaseline.gameplayQuality;
+  if (peer.networkBaseline.legacyQualityTicks) {
+    const meter = createGameplayQuality(peer.fpsWindowStart.t);
+    for (const tick of peer.networkBaseline.legacyQualityTicks) meter.record(tick, tick.at);
+    gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
+  }
   return {
     rttStart: start.rtt,
     rttEnd: end.rtt,
@@ -5235,6 +5262,7 @@ const networkBaselineOf = (peer, fps) => {
     arrivalGaps,
     windowMs,
     gameFps: fps,
+    gameplayQuality: gameplayQuality ?? null,
     rollbacks: delta('rollbacks'),
     failedRollbacks: delta('failedRollbacks'),
     resyncs: delta('resyncs'),
@@ -6276,10 +6304,17 @@ const inputTimingFailed =
   BENCH_INPUT_TIMING &&
   [H, G].some(({ inputTiming }, index) => {
     const baseline = index === 0 ? summary.networkBaseline.host : summary.networkBaseline.guest;
-    return (inputTiming?.samples ?? 0) < 5 || baseline.resyncs !== 0 || baseline.failedRollbacks !== 0;
+    return (
+      (inputTiming?.samples ?? 0) < 5 ||
+      inputTiming.unmatched !== 0 ||
+      baseline.resyncs !== 0 ||
+      baseline.failedRollbacks !== 0
+    );
   });
 if (inputTimingFailed)
-  console.log('BENCH_INPUT_TIMING: both players need at least five matched edges and a clean window');
+  console.log(
+    'BENCH_INPUT_TIMING: both players need at least five matched edges, no unmatched edges, and a clean window',
+  );
 const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
 const packetRelayFailed =
   packetRelayPaths &&

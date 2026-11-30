@@ -45,7 +45,7 @@ function checkPagehide(persisted) {
     let _syncLogAckedSeq = -1, _auditAckedSeq = -1;
     const _cachedMatchId = 'match', _cachedRoom = 'room', _cachedUploadToken = 'token';
     const socket = null, _frameNum = 20, _startTime = 0, _useCRollback = false;
-    const _modeName = () => 'rollback', _buildRollbackStats = () => null;
+    const _modeName = () => 'rollback', _buildRollbackStats = () => null, _gameplayQuality = () => null;
     const _peerBoundary = () => ({ ack: (_, data) => data });
     ${engine}
     const engine = { exportSyncLog: () => '', flushSyncLog: _flushSyncLog };

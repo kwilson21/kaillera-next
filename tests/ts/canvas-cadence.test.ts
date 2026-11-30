@@ -92,6 +92,7 @@ test('measures consecutive foreground video submissions and correlates ticks on 
   const s = h.summary();
   assert.equal(s.samples, 3);
   assert.equal(s.missedCallbacks, 2);
+  assert.equal(s.burstCallbacks, 1);
   assert.equal(s.p95GapMs, 30);
   assert.deepEqual(s.worstGaps[0], {
     fromAt: 10,
