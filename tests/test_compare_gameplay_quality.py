@@ -205,6 +205,37 @@ def test_labeled_release_panel_counts_defects_once_and_checks_the_affected_compo
     assert (partial["status"], partial["neutral"], partial["inconclusive"]) == ("inconclusive", 20, 1)
     assert partial["cases"][-1]["outcome"] == "inconclusive"
 
+    candidate["served_engine"] = None
+    (tmp_path / "39.json").write_text(json.dumps(candidate))
+    partial = evaluate(cases, tmp_path)
+    assert partial["cases"][-1]["reason"] == "Missing served release identity"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("failed_run", [None, "first", "repeat"])
+def test_labeled_release_panel_rejects_repeated_pairs_even_after_failed_trials(
+    tmp_path, reverse, failed_run
+):
+    from evaluate_gameplay_quality import evaluate
+
+    first, second = matrix(), matrix()
+    second["served_engine"]["sha256"] = {"engine": "different"}
+    replay = copy.deepcopy(second)
+    if failed_run == "first":
+        second["trials"][0]["exit"] = 1
+    elif failed_run == "repeat":
+        replay["trials"][0]["exit"] = 1
+    for name, release in (("a", first), ("b", second), ("repeat", replay)):
+        (tmp_path / f"{name}.json").write_text(json.dumps(release))
+    baseline, candidate = ("repeat.json", "a.json") if reverse else ("a.json", "repeat.json")
+    cases = [
+        {"id": "first", "baseline": "a.json", "candidate": "b.json", "expected": []},
+        {"id": "repeat", "baseline": baseline, "candidate": candidate, "expected": []},
+    ]
+
+    with pytest.raises(ValueError, match="already been scored"):
+        evaluate(cases, tmp_path)
+
 
 def test_release_alert_uses_measured_local_input_delay():
     baseline = matrix()

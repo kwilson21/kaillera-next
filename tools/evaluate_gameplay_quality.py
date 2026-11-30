@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from benchmark_network import mesh_roles
-from compare_gameplay_quality import BOUNDS, INPUT_LATENCY_BOUNDS, compare
+from compare_gameplay_quality import BOUNDS, INPUT_LATENCY_BOUNDS, compare, release_identities
 
 
 def evaluate(cases, directory):
@@ -32,15 +32,23 @@ def evaluate(cases, directory):
         results.append(row)
         try:
             baseline, candidate = [json.loads((directory / case[k]).read_text()) for k in ("baseline", "candidate")]
+            release_pair = tuple(
+                sorted(
+                    json.dumps(release["sha256"], sort_keys=True)
+                    for release in release_identities(baseline, candidate)
+                )
+            )
+        except (ValueError, OSError, TypeError, KeyError) as error:
+            row.update(outcome="inconclusive", reason=str(error))
+            continue
+        if release_pair in releases:
+            raise ValueError(f"{label}: this served release pair has already been scored")
+        releases.add(release_pair)
+        try:
             comparison = compare(baseline, candidate)
         except (ValueError, OSError, TypeError, KeyError) as error:
             row.update(outcome="inconclusive", reason=str(error))
             continue
-        # Re-running a release pair on fresh seeds cannot multiply independent labels.
-        release_pair = tuple(json.dumps(r["sha256"], sort_keys=True) for r in comparison["releases"])
-        if release_pair in releases:
-            raise ValueError(f"{label}: this served release pair has already been scored")
-        releases.add(release_pair)
         observed = set()
         alerts = set()
         ambiguous = set()

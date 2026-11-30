@@ -122,6 +122,16 @@ def execution_measures(trial, role):
     }
 
 
+def release_identities(before, after):
+    release_ids = [report["served_engine"] for report in (before, after)]
+    if any(
+        not isinstance(release, dict) or not release.get("version") or not release.get("sha256")
+        for release in release_ids
+    ):
+        raise ValueError("Missing served release identity")
+    return release_ids
+
+
 def compare(before, after):
     players = before.get("players", 2)
     roles = mesh_roles(players)
@@ -200,12 +210,7 @@ def compare(before, after):
                     or not re.fullmatch(r"[0-9a-f]{64}", tape.get("sha256") or "")
                 ):
                     raise ValueError("Incomplete mixed battle input samples")
-    release_ids = [report["served_engine"] for report in (before, after)]
-    if any(
-        not release.get("version") or not release.get("sha256")
-        for release in release_ids
-    ):
-        raise ValueError("Missing served release identity")
+    release_ids = release_identities(before, after)
     measure_input = before["input_timing"]
     if not isinstance(measure_input, bool):
         raise ValueError("Invalid input timing setting")
