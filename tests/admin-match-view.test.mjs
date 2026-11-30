@@ -138,10 +138,19 @@ test('row opens a summary immediately and never fetches raw log or screenshots u
     requests.map(({ path }) => path),
     ['/admin/api/session-logs/42/summary'],
   );
-  summary.reply(json({ id: 42, match_id: 'match', room: 'room', summary: { duration_sec: 3600 } }));
+  summary.reply(
+    json({
+      id: 42,
+      match_id: 'match',
+      room: 'room',
+      gameplay_diagnosis: 'Check input receipts for frame 200.',
+      summary: { duration_sec: 3600 },
+    }),
+  );
   await tick();
   assert.match(get('#viewer-content').textContent, /duration_sec/);
-  const [verdicts, timeline] = get('#viewer-extras').children;
+  const [diagnosis, verdicts, timeline] = get('#viewer-extras').children;
+  assert.equal(diagnosis.textContent, 'Check input receipts for frame 200.');
   assert.match(timeline.textContent, /could not load/i);
   assert.equal(verdicts.textContent, 'Desync not verified.');
   assert.equal(requests.length, 3);

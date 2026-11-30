@@ -39,6 +39,7 @@ STATISTICAL_CADENCE_MODELS = (
     "statistical_cadence",
     "statistical_deadline",
     "statistical_pacing",
+    "statistical_replay",
 )
 TRAINING = {
     "seed": 12971,
@@ -278,7 +279,7 @@ def classify(name, model, observation, fast_frame_gaps=False):
         probabilities = heuristic(x, model.get("stallTimeoutSeconds"))
         forward_fps = observation.get("forwardFps")
         if (
-            name == "statistical_pacing"
+            name in ("statistical_pacing", "statistical_replay")
             and probabilities[3] > 0.5
             and x[4] < 0
             and forward_fps is not None
@@ -287,6 +288,19 @@ def classify(name, model, observation, fast_frame_gaps=False):
             and observation["normalStepP95Ms"] < model["frameBudgetMs"]
         ):
             return softened(2, 0.62)
+        earlier_depth = observation.get("replayDepthP95")
+        if (
+            name == "statistical_replay"
+            and max(probabilities[:3]) > 0.5
+            and x[4] >= 0
+            and type(earlier_depth) is int
+            and 0 <= earlier_depth <= 7
+            and forward_fps is not None
+            and math.isfinite(forward_fps)
+            and forward_fps >= model["minFairProgressFps"]
+            and observation["normalStepP95Ms"] < model["frameBudgetMs"]
+        ):
+            return softened(bisect.bisect_left((1, 4), earlier_depth), 0.62)
         return probabilities
     if name == "lookup":
         return model.get(key_for_lookup(x)) or heuristic(x)
@@ -594,6 +608,7 @@ def main():
             "minFairProgressFps": MIN_FAIR_PROGRESS_FPS,
             "frameBudgetMs": FRAME_BUDGET_MS,
         }
+        models["statistical_replay"] = models["statistical_pacing"]
     real = [session for path in args.matrix for session in live_sessions(path)]
     if args.matrix and not real:
         parser.error("no valid multiplayer quality windows")

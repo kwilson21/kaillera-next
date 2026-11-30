@@ -724,6 +724,7 @@ import {
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
+import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { createLocalInputTiming } from './local-input-timing.mjs';
 import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
@@ -773,6 +774,7 @@ const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
 }
+const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
 if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_INPUT_TIMING needs a loopback Rollback network baseline');
@@ -818,6 +820,10 @@ if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 
   throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
 }
 const QUALITY_WINDOWS = process.env.NETWORK_QUALITY_WINDOWS === '1';
+const FAULT_AFTER_OBSERVATION = process.env.BENCH_FAULT_AFTER_OBSERVATION === '1';
+if (FAULT_AFTER_OBSERVATION && !(QUALITY_WINDOWS && INPUT_FAULT)) {
+  throw new Error('BENCH_FAULT_AFTER_OBSERVATION needs a quality window and a configured input fault');
+}
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || (QUALITY_WINDOWS ? 20 : 60));
 // Each half must fit the 1,200-entry diagnostic tick profile at 60 Hz.
 if (
@@ -1523,6 +1529,12 @@ const chromiumBrowser = async () =>
   }));
 let _webkitBrowser = null;
 const webkitBrowser = async () => (_webkitBrowser ??= await webkit.launch({ headless: HEADLESS }));
+if (
+  BENCH_EXECUTION_TIMING &&
+  (!NETWORK_BASELINE || MODE !== 'rollback' || HOST_BROWSER !== 'chromium' || GUEST_BROWSER !== 'chromium')
+) {
+  throw new Error('BENCH_EXECUTION_TIMING requires two loopback Chromium Rollback peers with tickProfile=1');
+}
 const hostBrowser = HOST_BROWSER === 'webkit' ? await webkitBrowser() : await chromiumBrowser();
 const guestBrowser = GUEST_BROWSER === 'webkit' ? await webkitBrowser() : await chromiumBrowser();
 
@@ -1959,6 +1971,11 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (BENCH_EXECUTION_TIMING) {
+    await ctx.addInitScript({
+      content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
+    });
+  }
   if (BENCH_INPUT_TIMING) {
     await ctx.addInitScript({ content: `window.__knLocalInputTiming = (${createLocalInputTiming});` });
   }
@@ -2067,6 +2084,7 @@ const setSignalingDown = async (page, down) => {
   }
 };
 
+const finishExecutionTrace = BENCH_EXECUTION_TIMING ? await startExecutionTrace(hostBrowser) : null;
 const host = await mkPage(hostBrowser, 'host');
 const guest = await mkPage(guestBrowser, 'guest', {
   throttleHz: THROTTLE_GUEST ? THROTTLE_GUEST_HZ : HIDE_GUEST_MS && !HIDE_GUEST_FROZEN ? 1 : 0,
@@ -2380,6 +2398,7 @@ const install = async (p, role) => {
         earlyLag,
         baseline,
         measurePresentation,
+        faultAfterObservation,
       } = args;
       const battleRandom = window.__knBattleRandom ?? Math.random;
       const W = (window.__tp = {
@@ -2430,9 +2449,10 @@ const install = async (p, role) => {
       window.__tp.markFpsWindowStart = async () => {
         await window.__knLink.markFastCounters?.();
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
+        window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
-        window.__knLink.armInputFault?.();
+        if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
         if (measurePresentation) {
           W.presentation?.stop();
@@ -2668,6 +2688,7 @@ const install = async (p, role) => {
       earlyLag: COMPARE_HASH_LAG,
       baseline: NETWORK_BASELINE,
       measurePresentation: BENCH_PRESENTATION_TIMING,
+      faultAfterObservation: FAULT_AFTER_OBSERVATION,
     },
   );
 };
@@ -3970,6 +3991,9 @@ if (inBattle) {
         }),
       ),
     );
+    if (FAULT_AFTER_OBSERVATION) {
+      await Promise.all([host, guest].map((page) => page.evaluate(() => window.__knLink.armInputFault())));
+    }
     await host.waitForTimeout(halfBattleMs);
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
@@ -4037,6 +4061,7 @@ const collect = (p, VISUAL_CHECK) =>
       infoMode: window.NetplayRollback.getInfo?.()?.mode ?? null,
       fpsWindowStart: window.__tp.fpsWindowStart,
       fpsWindowEnd,
+      executionTiming: window.__knBenchmarkExecution?.stop(),
       presentationTiming,
       inputTiming: window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay) ?? null,
       networkBaseline: networkStart
@@ -4090,6 +4115,7 @@ const collect = (p, VISUAL_CHECK) =>
     };
   }, VISUAL_CHECK);
 const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
+const executionTiming = await finishExecutionTrace?.(H.executionTiming, G.executionTiming);
 const browserQualityShadow = BENCH_QUALITY_SHADOW
   ? {
       ...(await host.evaluate(() => {
@@ -5318,11 +5344,13 @@ if (NETWORK_BASELINE) {
           fastBurstLength: FAST_BURST_LENGTH,
           orderedHoldEvery: ORDERED_HOLD_EVERY,
           orderedHoldMs: ORDERED_HOLD_MS,
+          afterObservation: FAULT_AFTER_OBSERVATION,
         }
       : null,
     host: networkBaselineOf(H, gameFps.host),
     guest: networkBaselineOf(G, gameFps.guest),
   };
+  if (executionTiming) summary.networkBaseline.executionTiming = executionTiming;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
   if (browserQualityShadow)
     summary.networkBaseline.browserQualityShadow = { ...browserQualityShadow, shadowReportSent };
@@ -6195,6 +6223,8 @@ const presentationTimingFailed =
     ({ presentationTiming }) => presentationTiming?.status !== 'measuring' || presentationTiming.samples < 120,
   );
 if (presentationTimingFailed) console.log('BENCH_PRESENTATION_TIMING: both players need at least 120 valid samples');
+const executionTimingFailed = BENCH_EXECUTION_TIMING && (!executionTiming.host || !executionTiming.guest);
+if (executionTimingFailed) console.error('Incomplete execution trace or missing renderer thread clock');
 const inputTimingFailed =
   BENCH_INPUT_TIMING &&
   [H, G].some(({ inputTiming }, index) => {
@@ -6266,6 +6296,7 @@ const failed =
   browserQualityShadowFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
+  executionTimingFailed ||
   inputTimingFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||

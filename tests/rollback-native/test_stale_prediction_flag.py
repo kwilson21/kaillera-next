@@ -15,51 +15,26 @@ Each case is one of the model's scenario tests."""
 
 from __future__ import annotations
 
-import ctypes
+import json
+import random
 
 import pytest
+from input_arrival_scenarios import (
+    BACKENDS,
+    DELAY_FRAMES,
+    REMOTE,
+    RING,
+    ArrivalWindow,
+    arrival_campaign,
+    choose_window,
+    play,
+    start,
+    tick,
+)
 
-MAX_FRAMES, DELAY_FRAMES = 12, 2
-LOCAL, REMOTE = 0, 1
-BACKENDS = {"retro": 0, "split-rdram": 1}
-RING = 256
-# The input that arrives late and starts the rollback, and the one after it,
-# which arrives on time and shares its ring entry with frame 10's.
 LATE = 265
 ON_TIME = LATE + 1
 PRESSED, RELEASED, LATE_VALUE = 0x10, 0, 0x1
-
-
-def start(lib, backend: str) -> None:
-    lib.kn_set_state_backend(BACKENDS[backend])
-    lib.kn_set_delta_save_sparse(0)
-    lib.kn_set_delta_restore(0)
-    lib.kn_rollback_init(MAX_FRAMES, DELAY_FRAMES, LOCAL, 2)
-    lib.kn_set_true_rollback(1)
-    lib.kn_test_set_live(1, 0)
-
-
-def remote_input(lib, frame: int) -> int:
-    """The remote buttons the forward path hands the page for `frame`."""
-    out = [ctypes.c_int() for _ in range(5)]
-    ok = lib.kn_get_input(REMOTE, frame, *[ctypes.byref(o) for o in out])
-    return out[0].value if ok else 0
-
-
-def tick(lib, ran: dict[int, tuple[str, int]]) -> int:
-    """One frame: kn_pre_tick, the core runs it, kn_post_tick. Records the
-    remote buttons each emulated frame ran with, the last run winning."""
-    frame = lib.kn_get_frame()
-    rc = lib.kn_pre_tick(0, 0, 0, 0, 0, -1)
-    frame = lib.kn_get_frame()
-    if rc == 2:
-        ran[frame] = ("replay", lib.kn_test_controller_buttons(REMOTE))
-    else:
-        apply = frame - DELAY_FRAMES
-        ran[frame] = ("forward", remote_input(lib, apply) if apply >= 0 else 0)
-    lib.kn_test_set_live(1, frame + 1)
-    lib.kn_post_tick()
-    return rc
 
 
 def run(lib, never_fed: int | None) -> dict[int, tuple[str, int]]:
@@ -95,9 +70,7 @@ def backend(request):
     return request.param
 
 
-def test_a_replay_runs_the_real_input_of_an_entry_a_stale_prediction_flagged(
-    lib, backend
-):
+def test_a_replay_runs_the_real_input_of_an_entry_a_stale_prediction_flagged(lib, backend):
     # staleFlagTest: frame 10's input is predicted and never arrives, so the
     # flag stays set at index 10; ON_TIME (266 = 10 + 256) is stored there.
     assert ON_TIME % RING == 10
@@ -117,3 +90,23 @@ def test_a_replay_runs_the_real_input_when_every_prediction_was_verified(lib, ba
         assert ran[ON_TIME + DELAY_FRAMES] == ("replay", PRESSED)
     finally:
         lib.kn_rollback_shutdown()
+
+
+def test_seeded_ring_reuse_windows_preserve_every_confirmed_input(lib):
+    report = arrival_campaign(lib, seed=2001, trials=4, guided=True)
+    assert not report["findings"], json.dumps(report, indent=2)
+
+
+def test_minimized_confirmed_input_after_wrap(lib):
+    _, failed = play(lib, ArrivalWindow(missing=(63,), late=316, hold=6, input_seed=2443440214))
+    assert failed is None
+
+
+def test_ring_selection_uses_observed_predictions_and_preserves_the_control():
+    for seed in range(8):
+        case, select = choose_window(random.Random(seed), guided=True)
+        control, uniform = choose_window(random.Random(seed), guided=False)
+        assert case == control
+        assert select([]) == uniform([21]) == case.late
+        late = select([21])
+        assert late < 21 + RING <= late + case.hold - DELAY_FRAMES - 1

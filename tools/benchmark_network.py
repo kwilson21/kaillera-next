@@ -47,6 +47,14 @@ PROFILES = {
         "BENCH_ORDERED_HOLD_EVERY": "50",
         "BENCH_ORDERED_HOLD_MS": "1500",
     },
+    "blackout-shift": {
+        "LAT": "35",
+        "JITTER": "15",
+        "BENCH_FAST_LOSS_RATE": "1",
+        "BENCH_ORDERED_HOLD_EVERY": "50",
+        "BENCH_ORDERED_HOLD_MS": "1500",
+        "BENCH_FAULT_AFTER_OBSERVATION": "1",
+    },
     "timeout-blackout": {
         "LAT": "35",
         "JITTER": "15",
@@ -61,6 +69,7 @@ TRIAL_SOURCES = (
     "tests/rb-two-player.mjs",
     "tests/chromium-renderer.mjs",
     "tests/local-input-timing.mjs",
+    "tests/execution-timing.mjs",
     "tests/rb-page-network.mjs",
     "web/src/play/network-arrivals.ts",
     "tests/link-schedule.mjs",
@@ -175,6 +184,7 @@ def run_trial(
     packet_relay: bool = False,
     presentation_timing: bool = False,
     input_timing: bool = False,
+    execution_timing: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -211,6 +221,8 @@ def run_trial(
         env["BENCH_PACKET_RELAY"] = "1"
     if presentation_timing:
         env["BENCH_PRESENTATION_TIMING"] = "1"
+    if execution_timing:
+        env["BENCH_EXECUTION_TIMING"] = "1"
     if input_timing:
         env["BENCH_INPUT_TIMING"] = "1"
     with (directory / "run.log").open("w") as log:
@@ -258,11 +270,18 @@ def main() -> int:
     parser.add_argument("--packet-relay", action="store_true")
     parser.add_argument("--presentation-timing", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
+    parser.add_argument("--execution-timing", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
+
+    if not args.quality_windows and any(
+        PROFILES[profile].get("BENCH_FAULT_AFTER_OBSERVATION") == "1"
+        for profile in args.profile
+    ):
+        parser.error("fault-after-observation profiles require --quality-windows")
 
     if args.quality_windows and (
         not 10 <= args.seconds < 40 or args.config != ["dual-4"]
@@ -296,6 +315,7 @@ def main() -> int:
         "packet_relay": args.packet_relay,
         "presentation_timing": args.presentation_timing,
         "input_timing": args.input_timing,
+        "execution_timing": args.execution_timing,
         "order_seed": args.order_seed,
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
@@ -321,6 +341,7 @@ def main() -> int:
             args.packet_relay,
             args.presentation_timing,
             args.input_timing,
+            args.execution_timing,
         )
         try:
             if served_engine(base_url) != loaded_engine:

@@ -315,6 +315,10 @@ def query_precomputed_metrics(base: str, key: str, match_id: str) -> None:
         f"first_divergence={m.get('first_divergence_frame')} "
         f"last_clean={m.get('last_clean_frame')}"
     )
+    if diagnosis := m.get("gameplay_diagnosis"):
+        print(f"  gameplay:    {diagnosis}")
+    else:
+        print("  Legacy rotation. Use the raw RB-CHECK timeline to verify the reported mismatch count and frame.")
     rb_preds = m.get("predictions") or 0
     rb_correct = m.get("correct_predictions") or 0
     accuracy = f"{(rb_correct / rb_preds * 100):.1f}%" if rb_preds else "n/a"
@@ -396,108 +400,53 @@ def query_event_counts(df: pl.DataFrame) -> None:
 # ── 4. Desync timeline ──────────────────────────────────────────────────────
 
 
+_GAMEPLAY_MISMATCH = r"^RB-CHECK f=([0-9]{1,10}) MISMATCH(?: |$)"
+
+
+def _gameplay_mismatches(df: pl.DataFrame) -> pl.DataFrame:
+    return df.with_columns(
+        compared_frame=pl.col("msg").str.extract(_GAMEPLAY_MISMATCH, 1).cast(pl.Int64)
+    ).filter(pl.col("compared_frame").is_not_null())
+
+
 def query_desync_timeline(df: pl.DataFrame, base: str, key: str, match_id: str) -> None:
     _print_section("4. DESYNC TIMELINE")
     if "msg" not in df.columns or "f" not in df.columns:
         print("(missing msg/f columns)")
         return
 
-    # 4a. Vision verdicts (Claude vision verdicts on screenshot pairs).
+    # A vision comparison describes the pictures taken, which can be later
+    # than the detector's suspect frame. Neither observation identifies a cause.
     events = _fetch_desync_events(base, key, match_id)
-    first_visual_desync_frame: int | None = None
-    if events:
-        print("  Vision verdicts (Claude on screenshot pairs):")
-        desync_start = None
-        for e in events:
-            frame = e.get("frame", "?")
-            field = e.get("field", "?")
-            slot = e.get("slot")
-            equal = e.get("vision_equal")
-            conf = e.get("vision_confidence") or "?"
-            verdict = "NEQ" if equal is False else "eq" if equal is True else "??"
-            marker = " << DESYNC" if equal is False else ""
-            if equal is False and desync_start is None:
-                desync_start = frame
-                try:
-                    first_visual_desync_frame = int(frame)
-                except (ValueError, TypeError):
-                    pass
-            slot_label = f"P{slot}" if slot is not None else "g"
-            print(f"    f={frame:>6}  {field}[{slot_label}] vision={verdict}/{conf}{marker}")
-        neq_count = sum(1 for e in events if e.get("vision_equal") is False)
-        print(f"  Summary: {neq_count}/{len(events)} verdicts NEQ", end="")
-        if desync_start is not None:
-            print(f", first NEQ at f={desync_start}")
-        else:
-            print()
-    else:
-        print("  (no vision verdicts — KNDesync detector did not flag, or vision pipeline disabled)")
-
-    # 4b. Mismatch timing (from hash comparison events)
-    print()
-    mismatches = df.filter(pl.col("msg").str.contains("MISMATCH"))
-    if mismatches.height == 0:
-        print("  Hash comparison: no MISMATCH events — hashes agreed across all peers.")
-        # 4b-bis. Visual-only desync detection. Vision flags NEQ while
-        # gameplay/RDRAM hashes agree indicates a RENDERING divergence
-        # (GPU/GL path, screenshot capture timing, cursor offset, etc.)
-        # rather than a logical desync. These are a distinct bug class
-        # from the network-state deadlocks MF1-MF6 target. Per
-        # `feedback_visual_over_rdram.md` the visual output is still
-        # ground truth — a visual-only desync still needs fixing, but
-        # the root cause is in rendering, not state sync.
-        if first_visual_desync_frame is not None:
-            phase = (
-                "intro/splash"
-                if first_visual_desync_frame < 200
-                else "character-select"
-                if first_visual_desync_frame < 900
-                else "mid-match"
-                if first_visual_desync_frame < 3000
-                else "late-match"
-            )
+    for event in events:
+        verdict = event.get("vision_equal")
+        if type(verdict) is bool:
+            capture = event.get("captured_frame")
             print(
-                f"  !! VISUAL-ONLY DESYNC detected: vision NEQ at f={first_visual_desync_frame} "
-                f"({phase} phase) while gameplay hashes agree."
+                f"  Vision {'flagged a difference' if not verdict else 'reported agreement'} "
+                f"at capture frame {capture if capture is not None else 'unknown'} "
+                f"(trigger frame {event.get('frame')}, field {event.get('field')})."
             )
-            print("     This is a RENDERING divergence, not a state-sync bug.")
-            print("     Likely causes: GL framebuffer readback, GPU driver differences,")
-            print("     screenshot capture timing skew, CSS cursor offset. Fix belongs")
-            print("     in the rendering pipeline, not the netplay layer.")
-    else:
-        by_slot = (
-            mismatches.group_by("slot")
-            .agg(count=pl.len(), first_frame=pl.col("f").min(), last_frame=pl.col("f").max())
-            .sort("slot")
-        )
-        print("  Hash MISMATCH events per peer:")
-        print(by_slot)
-        last_good = (
-            mismatches.with_columns(lastGood=pl.col("msg").str.extract(r"lastGood=(\d+)", 1).cast(pl.Int64))
-            .filter(pl.col("lastGood").is_not_null())
-            .group_by("slot")
-            .agg(last_clean_frame=pl.col("lastGood").max())
-        )
-        if last_good.height:
-            print("\n  Last clean frame per peer:")
-            print(last_good)
 
-    # 4c. RB-CHECK hash agreement (cross-peer rollback verification)
-    print()
-    rb_checks = df.filter(pl.col("msg").str.contains("RB-CHECK"))
-    if rb_checks.height > 0:
-        # STALE: pages before rb-final; UNCOMPARED: a value whose counterpart never came.
-        stale = rb_checks.filter(pl.col("msg").str.contains("STALE|UNCOMPARED"))
-        match_ok = rb_checks.filter(pl.col("msg").str.contains(" MATCH"))
-        mismatch_rb = rb_checks.filter(pl.col("msg").str.contains("MISMATCH"))
-        print(
-            f"  RB-CHECK: {rb_checks.height} total — {match_ok.height} MATCH, {mismatch_rb.height} MISMATCH, "
-            f"{stale.height} STALE/UNCOMPARED"
-        )
-        if mismatch_rb.height > 0:
-            print("  First RB-CHECK mismatches:")
-            for row in mismatch_rb.head(5).iter_rows(named=True):
-                print(f"    slot={row.get('slot')} f={row.get('f')} {row['msg'][:150]}")
+    rb_checks = df.filter(pl.col("msg").str.starts_with("RB-CHECK "))
+    mismatches = _gameplay_mismatches(rb_checks)
+    matches = rb_checks.filter(pl.col("msg").str.contains(r"^RB-CHECK f=[0-9]{1,10} MATCH(?: |$)")).height
+    print(f"  Gameplay-hash comparisons: {matches} agreements, {mismatches.height} mismatch reports.")
+    if matches + mismatches.height == 0:
+        print("  No comparable gameplay-hash results were recorded. Check both peers' log coverage.")
+    if mismatches.height:
+        print(mismatches.group_by("slot").agg(
+            reports=pl.len(), first_compared_frame=pl.col("compared_frame").min(),
+            last_compared_frame=pl.col("compared_frame").max(),
+        ).sort("slot"))
+        print("  First reported differences by compared frame:")
+        for row in mismatches.sort("compared_frame").head(5).iter_rows(named=True):
+            print(f"    reporting slot={row.get('slot')} log frame={row.get('f')} {row['msg'][:150]}")
+    incomplete = rb_checks.filter(pl.col("msg").str.contains(r"^RB-CHECK f=[0-9]{1,10} (?:STALE|UNCOMPARED)\b")).height
+    if incomplete:
+        print(f"  {incomplete} stale or unpaired checks.")
+    if any(event.get("vision_equal") is False for event in events):
+        print("  A visual discrepancy is suspected. Compare same-frame peer captures and gameplay hashes before assigning a cause.")
 
     # 4d. INPUT-DIFF (C vs JS input discrepancy)
     input_diffs = df.filter(pl.col("msg").str.contains("INPUT-DIFF"))
@@ -1290,12 +1239,10 @@ def query_freeze_detection(df: pl.DataFrame, jsonl_dir: str = "") -> None:
                     first_stall = render_stalls.head(1).row(0, named=True)
                     stall_f = first_stall.get("f", 0)
                     # Check for hash mismatches near the render stall
-                    mismatches = slot_entries.filter(
-                        pl.col("msg").str.contains("MISMATCH")
-                    )
+                    mismatches = _gameplay_mismatches(slot_entries)
                     first_mm_f = None
                     if mismatches.height > 0:
-                        first_mm_f = mismatches.get_column("f").min()
+                        first_mm_f = mismatches.get_column("compared_frame").min()
 
                     print(
                         f"\n  ** VIEWPORT FREEZE DETECTED (slot={slot_val}):"
@@ -2165,10 +2112,10 @@ def query_desync_summary(jsonl_dir: str, base: str = "", key: str = "", match_id
                 print(f"  NEQ: {len(neq)}  eq: {len(eq)}  unknown: {len(unk)}")
                 if neq:
                     first = neq[0]
-                    print(f"  First NEQ: f={first.get('frame')} field={first.get('field')} conf={first.get('vision_confidence', '?')}")
+                    print(f"  First NEQ: capture={first.get('captured_frame')} trigger={first.get('frame')} field={first.get('field')} conf={first.get('vision_confidence', '?')}")
                     print(f"  NEQ timeline:")
                     for e in neq[:20]:
-                        print(f"    f={e.get('frame', '?'):>6}  {e.get('field', '?')}/{e.get('vision_confidence', '?')}")
+                        print(f"    capture={e.get('captured_frame')} trigger={e.get('frame')}  {e.get('field', '?')}/{e.get('vision_confidence', '?')}")
                     if len(neq) > 20:
                         print(f"    ... +{len(neq) - 20} more")
             else:
@@ -2586,12 +2533,10 @@ def query_byte_level_diff(jsonl_dir: str) -> None:
                 for line in f:
                     d = json.loads(line)
                     msg = d.get("msg", "")
-                    if "RB-CHECK" in msg and "MISMATCH" in msg:
-                        m = re.search(r"RB-CHECK f=(\d+)", msg)
-                        if m:
-                            mf = int(m.group(1))
-                            if first_mismatch_frame is None or mf < first_mismatch_frame:
-                                first_mismatch_frame = mf
+                    if m := re.match(_GAMEPLAY_MISMATCH, msg):
+                        mf = int(m.group(1))
+                        if first_mismatch_frame is None or mf < first_mismatch_frame:
+                            first_mismatch_frame = mf
         except Exception:
             continue
 
