@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.76.2",
+    "date": "2026-11-30",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Desync reports now require consistent evidence from the matching players before naming a corroborating peer."
+      },
+      {
+        "type": "fix",
+        "message": "The test suite can replay and reduce a historical Rollback state-transfer failure across two emulator cores."
+      }
+    ]
+  },
+  {
     "version": "0.76.1",
     "date": "2026-11-30",
     "changes": [
