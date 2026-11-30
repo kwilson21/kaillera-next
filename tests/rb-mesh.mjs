@@ -229,6 +229,7 @@
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
@@ -455,14 +456,16 @@ if (
   );
 fs.mkdirSync(OUT, { recursive: true });
 
-const repoRoot = fileURLToPath(new globalThis.URL('..', import.meta.url));
-await requireCurrentBundle(repoRoot, URL);
+const engineRoot =
+  (BENCH_GAMEPLAY_QUALITY && process.env.KN_BENCH_ENGINE_ROOT) ||
+  fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(engineRoot, URL);
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const verifiedScripts = Object.fromEntries(
   ['/static/dist/kn-core.js', '/static/netplay-rollback.js'].map((path) => [
     path,
-    sha256(fs.readFileSync(new globalThis.URL(`../web${path}`, import.meta.url))),
+    sha256(fs.readFileSync(join(engineRoot, 'web', path.slice(1)))),
   ]),
 );
 
