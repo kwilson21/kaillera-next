@@ -4046,9 +4046,15 @@ const collect = (p, VISUAL_CHECK) =>
 const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
 const browserQualityShadow = BENCH_QUALITY_SHADOW
   ? {
-      host: await host.evaluate(() => window.knNetworkQualityShadow()),
+      ...(await host.evaluate(() => {
+        const host = window.knNetworkQualityShadow();
+        // Pause and resume within one browser task, before another shadow poll.
+        window.NetplayRollback.pauseTick();
+        window.NetplayRollback.resumeTick();
+        const pauseCleared = window.knNetworkQualityShadow() === null;
+        return { host, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
+      })),
       guest: await guest.evaluate(() => window.knNetworkQualityShadow()),
-      cleared: (await host.evaluate(() => window.knNetworkQualityShadow(false))) === null,
     }
   : null;
 // The lag each page read its hashes at (tests/hash-lag.mjs), and the largest
@@ -6183,6 +6189,7 @@ const browserQualityShadowFailed =
   (!browserQualityShadow.host ||
     browserQualityShadow.host.version !== 1 ||
     browserQualityShadow.guest !== null ||
+    !browserQualityShadow.pauseCleared ||
     !browserQualityShadow.cleared ||
     shadowReportSent ||
     [H.sync, G.sync].some(containsShadowGrade));

@@ -83,6 +83,12 @@ module network_quality_shadow {
     .then(activate(true)).then(sample(3, 1, Good)).expect(shadow.shown == Unknown)
     .then(replaceMatch).then(sample(4, 1, Good)).expect(shadow.shown == Good)
 
+  run briefHoldBetweenPollsTest = init.then(activate(true)).then(sample(1, 0, Good))
+    .then(advance).then(sample(1, 1, Poor)).then(invalidate)
+    .then(advance).then(sample(1, 2, Poor))
+    .expect(shadow.shown == Unknown and shadow.pending == Unknown)
+    .then(advance).then(sample(2, 3, Poor)).expect(shadow.shown == Poor)
+
   run staleTest = init.then(activate(true)).then(sample(1, 0, Good))
     .then(advance).then(advance).then(advance).then(sample(1, 2, Good))
     .expect(shadow.shown == Unknown and shadow.pending == Unknown)

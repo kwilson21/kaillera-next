@@ -6482,6 +6482,7 @@
       window.KNDesync?.forgetFrom(lateFrame);
       _rbCheckBook?.forgetFrom(lateFrame);
       _trainingCapture?.rewind(lateFrame);
+      _networkQualityShadow?.clear();
       if (!_cutRerun || lateFrame < _cutRerun.from) _cutRerun = { from: lateFrame, at: performance.now() };
     }
     return lateFrame;
@@ -6851,6 +6852,7 @@
   const TICK_MAX_BACKLOG_SLOTS = 12; // was 4, which a 5+ frame rollback's replay could exceed
   let _tickDroppedSlots = 0; // slots skipped by the backlog reset (reported in knTickProfileSummary)
   const _stopTickPump = () => {
+    _networkQualityShadow?.clear();
     if (_tickInterval !== null) clearInterval(_tickInterval);
     if (_tickRaf !== null) APISandbox.nativeCancelRAF(_tickRaf);
     _tickWorker?.terminate();
@@ -8451,6 +8453,7 @@
             ),
           ),
         recovering: () => {
+          _networkQualityShadow?.clear();
           _pendingResyncState = null;
           setStatus('Verifying checkpoint recovery…', 'recovering');
         },
@@ -18851,14 +18854,14 @@
     return mask;
   };
 
-  const _networkQualitySource = () => {
+  const _networkQualityWindowUsable = () => {
     if (
       _phase !== PHASE_RUNNING ||
       !_useCRollback ||
       _predictionsPaused ||
+      _externalTickPaused ||
       _isSpectator ||
       _rbTransport !== 'dual' ||
-      !_inGameplay ||
       _rbInitFrame < 0 ||
       _frameNum <= _rbInitFrame + BOOT_GRACE_FRAMES ||
       document.hidden ||
@@ -18881,7 +18884,13 @@
       _hostMatchUnverified() ||
       _activeRoster?.size !== 2
     )
-      return null;
+      return false;
+    const game = _config?.gameId;
+    return (game === 'ssb64' || game === 'smash-remix') && NetplayRollbackApi.isInMatch();
+  };
+
+  const _networkQualitySource = () => {
+    if (!_networkQualityWindowUsable()) return null;
     const peers = getInputPeers();
     const peer = peers[0];
     if (
@@ -18890,6 +18899,7 @@
       peer.reconnecting ||
       _peerPhantom[peer.slot] ||
       peer.dc?.readyState !== 'open' ||
+      !peer.rbDcUnreliable ||
       peer.rbDc?.readyState !== 'open'
     )
       return null;
@@ -18910,6 +18920,7 @@
   const tick = () => {
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
+    if (_networkQualityShadow?.observing && !_networkQualityWindowUsable()) _networkQualityShadow.clear();
     _trainingCapture?.observe(_syncQueueEpoch, _trainingPeerMask(), _frameNum, DELAY_FRAMES);
     _chk('enter');
     if (_phase !== PHASE_RUNNING) {
@@ -21807,6 +21818,7 @@
     );
     if (!publication) return false;
     _ownerRepair = { proof, publication, attempts, peerKey: owner.peerKey, failed, mod, fed: false };
+    _networkQualityShadow?.clear();
     if (!_ownerRelay().sendRequest(proof)) {
       _ownerRepair = null;
       _recovery.publication.cancelActive(_syncQueueEpoch, now);
@@ -23801,6 +23813,7 @@
     pauseTick: () => {
       if (!_externalTickPaused) {
         _externalTickPaused = true;
+        _networkQualityShadow?.clear();
         window.VirtualGamepad?.clearBufferedButtons();
         // Reset the deadline so we don't try to "catch up" on the lost time.
         _tickNextAt = performance.now() + TICK_TARGET_MS;

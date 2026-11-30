@@ -131,6 +131,9 @@ export function createNetworkQualityShadow({
 
   return {
     clear,
+    get observing() {
+      return current !== null;
+    },
     setEnabled(enabled: boolean) {
       if (!!stop === enabled) return;
       if (enabled) {

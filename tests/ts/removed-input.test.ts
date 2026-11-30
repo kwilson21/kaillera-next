@@ -127,8 +127,16 @@ interface Page {
 const DELAY = 2;
 const SLOT = 3;
 
-const page = (canStoreCut = true): Page => {
-  const c = vm.createContext({ KNCore, DELAY, SLOT, performance, canStoreCut, _trainingCapture: null });
+const page = (canStoreCut = true, clearQuality = () => {}): Page => {
+  const c = vm.createContext({
+    KNCore,
+    DELAY,
+    SLOT,
+    performance,
+    canStoreCut,
+    _trainingCapture: null,
+    _networkQualityShadow: { clear: clearQuality },
+  });
   vm.runInContext(
     `
     const window={KNCore,KNDesync:{forgetFrom(){}}};
@@ -214,11 +222,13 @@ test('a guest ahead of the host runs again from the cut (guestAheadTest)', () =>
   moving(host, 13);
   host.at(14);
   const { msg } = host.hostCut(14);
-  const guest = page();
+  let discarded = 0;
+  const guest = page(true, () => discarded++);
   moving(guest, 20);
   guest.at(17); // ran frames 14..16 (tags 12..14) with the real inputs
   assert.equal(guest.guestCut(msg), 14);
   assert.equal(guest.rerunFrom(), 14);
+  assert.equal(discarded, 1);
   assert.deepEqual(guest.ring(12), input(0));
   assert.deepEqual(guest.ring(11), input(1, -50));
 });
