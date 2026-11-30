@@ -1,13 +1,16 @@
 /** Synthetic development data for the network classifier. No controller or match data. */
 import { createLinkSchedule, createSeededRandom } from '../tests/link-schedule.mjs';
 import { createFastFrameWindow, createInputFault } from '../tests/rb-page-network.mjs';
+import { createArrivalDeadlineProbe } from '../tests/input-arrival-deadlines.mjs';
 import { outcomeGrade } from '../tests/network-quality-windows.mjs';
 
 import { recommendDelayAtStart } from '../tests/adaptive-delay-policy.mjs';
 
 const compareStartupProbes = process.argv.includes('--compare-startup-probes');
 const compareDelay = compareStartupProbes || process.argv.includes('--compare-delay');
+const compareArrival = process.argv.includes('--compare-arrival');
 const fastFrameGaps = process.argv.includes('--fast-frame-gaps');
+if (compareDelay && compareArrival) throw new Error('Choose one comparison per dataset');
 
 // Whole link families are held out. Numbers specify a base and a uniform range.
 const families = [
@@ -106,6 +109,7 @@ function simulate(family, seed) {
   const firstArrival = Array(total).fill(Infinity);
   const arrivals = { lockstep: [], 'rollback-input': [] };
   const deliveredFastFrames = [];
+  const deadlineProbe = compareArrival ? createArrivalDeadlineProbe() : null;
   const drain = (until) => {
     for (let at = net.wakeAt(link, 0); at <= until; at = net.wakeAt(link, at)) {
       for (const ch of [reliable, fast]) {
@@ -113,6 +117,12 @@ function simulate(family, seed) {
           arrivals[ch.label].push(at);
           if (fastFrameGaps && ch === fast) deliveredFastFrames.push({ frame, at });
           firstArrival[frame] = Math.min(firstArrival[frame], at);
+          if (deadlineProbe) {
+            // Dual's fast packet carries up to seven earlier frame tags. The
+            // model gives the reliable packet just its header (no ACK model).
+            const from = ch === fast ? Math.max(0, frame - 7) : frame;
+            for (let tag = from; tag <= frame; tag++) deadlineProbe.arrival(tag, until);
+          }
         }
       }
     }
@@ -135,10 +145,15 @@ function simulate(family, seed) {
   for (let frame = 0; frame < total; frame++) {
     const at = frame * cadence;
     drain(at);
+    if (deadlineProbe) {
+      if (frame === windowFrames) deadlineProbe.arm(stats(rtt).p50Ms);
+      deadlineProbe.forward(frame - referenceDelayFrames, at);
+    }
     const deferred = every && (frame + phase) % every === 0 ? hold : 0;
     net.send(reliable, frame, 24, deferred, at);
     if (!faults.dropFast()) net.send(fast, frame, 24, 0, at);
   }
+  if (deadlineProbe) return deadlineProbe.summary();
   drain(Number.MAX_SAFE_INTEGER);
 
   const durationMs = windowFrames * cadence;
@@ -204,13 +219,14 @@ const sessions = families.flatMap((family, index) =>
     seed: 9171 + 53 * (index * 28 + trial),
     partition: family.test ? 'test' : 'development',
     deviceControl: Boolean(family.cpu),
-    windows: simulate(family, 9171 + 53 * (index * 28 + trial)),
+    [compareArrival ? 'arrivalDeadlines' : 'windows']: simulate(family, 9171 + 53 * (index * 28 + trial)),
   })),
 );
 process.stdout.write(
   JSON.stringify({
     version: compareDelay ? 2 : 1,
     ...(compareStartupProbes && { startupProbeVersion: 1 }),
+    ...(compareArrival && { study: 'arrival-deadlines-v1' }),
     ...(fastFrameGaps && { featureVersion: 2 }),
     referenceDelayFrames,
     sessions,

@@ -49,3 +49,22 @@ def test_skipped_rewind_must_cover_the_checked_frame_and_the_right_peer_directio
         assert "Cause unconfirmed" in metrics([skip, cut, check]).gameplay_diagnosis
     assert "Cause unconfirmed" in metrics([{**skip, "seq": 21}, {**check, "seq": 0}]).gameplay_diagnosis
     assert _stamped({"slot": 0}, [{"slot": 1}])[0]["slot"] == 0
+
+
+def test_reciprocal_hashes_are_independent_log_evidence_for_the_first_compared_frame():
+    a = row("RB-CHECK f=300 MISMATCH peer=0x-2 local=0x1 lastGood=280", 0)
+    b = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0xfffffffe lastGood=280 slot=0", 1)
+    text = metrics([b, a]).gameplay_diagnosis
+    assert "P0 and P1 logged reversed local and remote hash values at that frame" in text
+    assert "Cause unconfirmed" in text
+    for invalid in (
+        [a, {**b, "slot": 0}],
+        [a, {**b, "msg": b["msg"].replace("slot=0", "slot=3")}],
+        [a, {**b, "msg": b["msg"].replace("slot=0", "slot=7")}],
+        [a, {**b, "msg": b["msg"].replace("0x1 ", "0x-ffffffff ")}],
+        [a, {**b, "msg": b["msg"].replace("0x1 ", "0x1x ")}],
+        [a, {**b, "msg": b["msg"].replace("f=300", "f=301")}],
+        [a, b, row(b["msg"].replace("peer=0x1", "peer=0x3"), 1)],
+        [a, b, row("RB-CHECK f=250 MISMATCH peer=0x5 local=0x6", 3)],
+    ):
+        assert "logged reversed" not in metrics(invalid).gameplay_diagnosis

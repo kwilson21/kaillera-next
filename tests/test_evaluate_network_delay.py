@@ -204,6 +204,40 @@ def compare(*trials):
     return pair
 
 
+def test_paired_delay_report_keeps_fixed_startup_separate_from_live_selection():
+    shadow, applied = trial("shadow"), trial("apply")
+    shadow["metrics"]["delayRecommendation"]["fixtureUsed"] = True
+    matrix = {"version": 2, "startup_fixture": True, "trials": [shadow, applied]}
+    assert delay_eval.paired_live_trials(matrix)["counts"] == {"unverified": 1}
+
+    applied["metrics"]["delayRecommendation"]["fixtureUsed"] = True
+    report = delay_eval.paired_live_trials(matrix)
+    assert report["startupFixture"] is True
+    assert report["counts"] == {"measured-reduction": 1}
+
+    matrix["startup_fixture"] = False
+    assert delay_eval.paired_live_trials(matrix)["counts"] == {"unverified": 1}
+
+
+def test_all_lab_margins_require_both_peers_and_report_missing_callback_counts():
+    shadow, applied = trial("shadow"), trial("apply")
+    host = applied["metrics"]["presentationTiming"]["host"]
+    host.update(p95GapMs=22, missedCallbacks=4, burstCallbacks=2)
+    assert compare(shadow, applied)["labMargins"] == {
+        "passed": True,
+        "exceeded": [],
+        "missing": [],
+    }
+
+    del host["burstCallbacks"]
+    applied["metrics"]["inputTiming"]["guest"].update(p50Ms=77, p95Ms=80)
+    assert compare(shadow, applied)["labMargins"] == {
+        "passed": False,
+        "exceeded": ["guest.medianInputTime"],
+        "missing": ["host.missedCallbackShare"],
+    }
+
+
 def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     pair = compare(trial("shadow"), trial("apply"))
     assert pair["status"] == "measured-reduction"
@@ -211,6 +245,11 @@ def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     assert pair["inputTimingGainMs"] == {
         "host": {"p50Ms": 33, "p95Ms": 33},
         "guest": {"p50Ms": 33, "p95Ms": 32},
+    }
+    assert pair["labMargins"] == {
+        "passed": False,
+        "exceeded": ["host.captureP95Gap", "host.missedCallbackShare"],
+        "missing": [],
     }
     assert pair["presentationTimingChange"]["host"] == {
         "p95GapMs": 3,
