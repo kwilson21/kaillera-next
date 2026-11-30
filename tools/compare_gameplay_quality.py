@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from itertools import product
 from pathlib import Path
 from statistics import median
@@ -102,6 +103,7 @@ def compare(before, after):
         "execution_timing",
         "composited_frames",
         "neural_prediction",
+        "mixed_battle",
     ):
         a, b = before.get(flag, False), after.get(flag, False)
         if not isinstance(a, bool) or not isinstance(b, bool) or a != b:
@@ -110,6 +112,19 @@ def compare(before, after):
         raise ValueError(
             "At least three distinct paired seeds are required per workload"
         )
+    if before.get("mixed_battle"):
+        for key, ref in baseline.items():
+            recorded = ref["metrics"].get("mixedBattle")
+            if not recorded or recorded != candidate[key]["metrics"].get("mixedBattle"):
+                raise ValueError("Mixed battle input samples differ")
+            for role in ("host", "guest"):
+                tape = recorded.get(role) or {}
+                if (
+                    tape.get("frames") != 600
+                    or tape.get("observed") != 600
+                    or not re.fullmatch(r"[0-9a-f]{64}", tape.get("sha256") or "")
+                ):
+                    raise ValueError("Incomplete mixed battle input samples")
     release_ids = [report["served_engine"] for report in (before, after)]
     if any(
         not release.get("version") or not release.get("sha256")

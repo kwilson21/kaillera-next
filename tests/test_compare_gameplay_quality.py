@@ -81,6 +81,7 @@ def test_missing_or_inequivalent_workload_never_passes():
     a = matrix()
     for change in (
         lambda m: m.update(quality_rig="other"),
+        lambda m: m.update(mixed_battle=True),
         lambda m: m.update(trial_sources={"a": "different"}),
         lambda m: m["trials"].pop(),
         lambda m: m["trials"][0]["hashes"].update(battleCoverage=0.79),
@@ -120,3 +121,21 @@ def test_failed_trial_identifies_workload_before_missing_browser_identity():
         match=r"Candidate trial lan/dual-4/seed 2 failed .*exit 2, engine_error",
     ):
         quality.compare(a, b)
+
+
+def test_mixed_controls_require_complete_matching_samples_on_each_role():
+    a = matrix()
+    a["mixed_battle"] = True
+    for trial in a["trials"]:
+        trial["metrics"]["mixedBattle"] = {
+            role: {"frames": 600, "observed": 600, "sha256": value * 64}
+            for role, value in (("host", "a"), ("guest", "b"))
+        }
+    b = copy.deepcopy(a)
+    assert quality.compare(a, b)["status"] == "pass"
+    b["trials"][0]["metrics"]["mixedBattle"]["guest"]["sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="samples differ"):
+        quality.compare(a, b)
+    a["trials"][0]["metrics"]["mixedBattle"]["guest"]["observed"] = 599
+    with pytest.raises(ValueError, match="Incomplete"):
+        quality.compare(a, copy.deepcopy(a))

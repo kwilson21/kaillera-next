@@ -190,6 +190,17 @@ def test_the_same_training_set_reproduces_integer_artifact():
     )
 
 
+def test_mixed_training_updates_integer_artifact_reproducibly():
+    features = quality.observation_features(observation())
+    rows = [(features, 0), (features, 1)]
+    measured = [(features, 3)]
+    for units in (0, quality.TRAINING["hiddenUnits"]):
+        original = quality.fit_dense(rows, units)
+        mixed = quality.fit_dense(rows, units, native_rows=measured)
+        assert mixed != original
+        assert mixed == quality.fit_dense(rows, units, native_rows=measured)
+
+
 def test_live_evaluation_excludes_integrity_failures(tmp_path):
     path = tmp_path / "matrix.json"
     window = {
@@ -235,8 +246,9 @@ def test_live_evaluation_excludes_integrity_failures(tmp_path):
 
 
 @pytest.mark.parametrize("holdout_seed", [1, 2])
+@pytest.mark.parametrize("fine_tune", [False, True])
 def test_native_training_keeps_battle_seeds_out_of_the_holdout(
-    tmp_path, monkeypatch, holdout_seed
+    tmp_path, monkeypatch, holdout_seed, fine_tune
 ):
     dataset = tmp_path / "simulated.json"
     fit = tmp_path / "fit.json"
@@ -309,7 +321,8 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
             str(holdout),
             "--out",
             str(output),
-        ],
+        ]
+        + (["--fine-tune-native"] if fine_tune else []),
     )
     if holdout_seed == 1:
         with pytest.raises(SystemExit, match="2"):
@@ -321,3 +334,17 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
         assert report["trainingClassSupport"] == {"Excellent": 1}
         assert report["trainingSeeds"] == [1]
         assert report["holdoutSeeds"] == [2]
+        artifact = json.loads((output / "models.json").read_text())
+        if fine_tune:
+            assert (
+                artifact["nativeFineTune"]
+                == report["nativeFineTune"]
+                == {
+                    **quality.NATIVE_FINE_TUNING,
+                    "models": ["linear_int", "neural_int"],
+                    "nativeRowsPerEpoch": 1,
+                    "syntheticRowsPerEpoch": 1,
+                }
+            )
+        else:
+            assert "nativeFineTune" not in artifact

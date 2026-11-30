@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from hashlib import file_digest, sha256
 from itertools import product
 from pathlib import Path
@@ -73,6 +74,9 @@ TRIAL_SOURCES = (
     "tests/local-input-timing.mjs",
     "tests/execution-timing.mjs",
     "tests/input-arrival-deadlines.mjs",
+    "tests/composited-frames.mjs",
+    "tests/mixed-battle-input.mjs",
+    "tests/composited_frames.py",
     "tests/rb-page-network.mjs",
     "web/src/play/network-arrivals.ts",
     "tests/link-schedule.mjs",
@@ -191,6 +195,9 @@ def run_trial(
     startup_fixture: bool = False,
     execution_timing: bool = False,
     arrival_deadlines: bool = False,
+    composited_frames: bool = False,
+    neural_prediction: bool = False,
+    mixed_battle: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -228,6 +235,13 @@ def run_trial(
         env["BENCH_PACKET_RELAY"] = "1"
     if presentation_timing:
         env["BENCH_PRESENTATION_TIMING"] = "1"
+    if composited_frames:
+        env["BENCH_COMPOSITED_FRAMES"] = "1"
+        env["KN_BENCH_PYTHON"] = sys.executable
+    if mixed_battle:
+        env["BENCH_MIXED_BATTLE"] = "1"
+    if neural_prediction:
+        env["BENCH_NEURAL_PREDICTION"] = "1"
     if execution_timing:
         env["BENCH_EXECUTION_TIMING"] = "1"
     if arrival_deadlines:
@@ -289,6 +303,17 @@ def main() -> int:
     parser.add_argument("--input-timing", action="store_true")
     parser.add_argument("--startup-fixture", action="store_true")
     parser.add_argument("--execution-timing", action="store_true")
+    parser.add_argument("--mixed-battle", action="store_true", help="use reproducible mixed analog and digital controls")
+    parser.add_argument(
+        "--composited-frames",
+        action="store_true",
+        help="sample paired Chromium compositor frames locally (requires Pillow)",
+    )
+    parser.add_argument(
+        "--neural-prediction",
+        action="store_true",
+        help="exercise the existing guarded predictor opt-in on both peers",
+    )
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
@@ -345,6 +370,9 @@ def main() -> int:
         "startup_fixture": args.startup_fixture,
         "execution_timing": args.execution_timing,
         "arrival_deadlines": args.arrival_deadlines,
+        "composited_frames": args.composited_frames,
+        "neural_prediction": args.neural_prediction,
+        "mixed_battle": args.mixed_battle,
         "order_seed": args.order_seed,
         "quality_rig": args.quality_rig,
         "seeds": sorted(set(args.seed)),
@@ -375,6 +403,9 @@ def main() -> int:
             args.startup_fixture,
             args.execution_timing,
             args.arrival_deadlines,
+            args.composited_frames,
+            args.neural_prediction,
+            args.mixed_battle,
         )
         try:
             if served_engine(base_url) != loaded_engine:
