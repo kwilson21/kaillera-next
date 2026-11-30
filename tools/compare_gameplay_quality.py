@@ -10,6 +10,8 @@ from itertools import product
 from pathlib import Path
 from statistics import median
 
+from evaluate_network_delay import LAB_MARGINS, timing_samples
+
 # (direction of worse, absolute change, fractional change). The aggregate score
 # is descriptive; gains on one component must never cancel losses on another.
 BOUNDS = {
@@ -19,6 +21,10 @@ BOUNDS = {
     "inputStallShare": (1, 0.01, 0.25),
     "replayStepsPerForwardTick": (1, 0.05, 0.25),
     "meanNormalStepMs": (1, 1, 0.20),
+}
+# Lab probes record authored button presses through their local native forward write.
+INPUT_LATENCY_BOUNDS = {
+    "sampledToAppliedP50Ms": (1, LAB_MARGINS["minMedianInputGainMs"], 0)
 }
 
 
@@ -45,7 +51,7 @@ def trials(report, arm):
     return result
 
 
-def checked_peer(trial, role):
+def checked_peer(trial, role, measure_input):
     hashes = trial["hashes"]
     if not (
         hashes["battleFramesCompared"] > 0
@@ -64,6 +70,11 @@ def checked_peer(trial, role):
         or abs(q["durationMs"] - peer["windowMs"]) > 50
     ):
         raise ValueError("Incomplete GQI v1 battle window")
+    if measure_input:
+        timing = timing_samples(trial["metrics"], "inputTiming")
+        if timing is None:
+            raise ValueError("Incomplete sampled-to-applied input timing")
+        return {**q, "sampledToAppliedP50Ms": timing[role]["p50Ms"]}
     return q
 
 
@@ -131,18 +142,22 @@ def compare(before, after):
         for release in release_ids
     ):
         raise ValueError("Missing served release identity")
+    measure_input = before["input_timing"]
+    if not isinstance(measure_input, bool):
+        raise ValueError("Invalid input timing setting")
+    bounds = BOUNDS | INPUT_LATENCY_BOUNDS if measure_input else BOUNDS
     groups = []
     for profile, config in product(before["profiles"], before["configs"]):
         for role in ("host", "guest"):
             pairs = [
                 (
-                    checked_peer(baseline[profile, config, seed], role),
-                    checked_peer(candidate[profile, config, seed], role),
+                    checked_peer(baseline[profile, config, seed], role, measure_input),
+                    checked_peer(candidate[profile, config, seed], role, measure_input),
                 )
                 for seed in sorted(set(before["seeds"]))
             ]
             components = {}
-            for key, (direction, floor, fraction) in BOUNDS.items():
+            for key, (direction, floor, fraction) in bounds.items():
                 affected = sum(
                     direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
                     for a, b in pairs

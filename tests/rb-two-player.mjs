@@ -804,6 +804,19 @@ if (
 }
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
 const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
+const BENCH_PICKER_DELAY = process.env.BENCH_PICKER_DELAY ? Number(process.env.BENCH_PICKER_DELAY) : null;
+if (
+  BENCH_PICKER_DELAY !== null &&
+  (!NETWORK_BASELINE ||
+    MODE !== 'rollback' ||
+    BENCH_FRAME_DELAY !== null ||
+    BENCH_DELAY_POLICY !== null ||
+    !Number.isInteger(BENCH_PICKER_DELAY) ||
+    BENCH_PICKER_DELAY < MIN_FRAME_DELAY ||
+    BENCH_PICKER_DELAY > MAX_FRAME_DELAY)
+) {
+  throw new Error('BENCH_PICKER_DELAY requires an unforced Rollback network baseline and a supported delay');
+}
 if (
   BENCH_DELAY_POLICY !== null &&
   (!['shadow', 'apply', 'browser-shadow'].includes(BENCH_DELAY_POLICY) ||
@@ -2183,6 +2196,15 @@ await host.waitForSelector('#start-btn:not([disabled])', { timeout: 60000 });
 // only fills the picker until the room's first update, which carries the
 // room's own mode (rollback for a new room).
 await host.selectOption('#mode-select', MODE);
+if (BENCH_PICKER_DELAY !== null) {
+  for (const page of [host, guest]) {
+    const closed = page.locator('details:not([open]):has(> #delay-picker) > summary');
+    if (await closed.count()) await closed.click();
+    await page.locator('#delay-auto').uncheck();
+    await page.locator('#delay-select').selectOption(String(BENCH_PICKER_DELAY));
+    await page.waitForFunction((delay) => window.getDelayPreference() === delay, BENCH_PICKER_DELAY);
+  }
+}
 await host.waitForSelector('#start-btn:not([disabled])', { timeout: 20000 });
 ROM_HASH = (await host.evaluate(() => window.KNState?.romHash)) || '';
 if (!MENU_AUTOPILOT) {

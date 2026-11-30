@@ -1,14 +1,13 @@
 import copy
-import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "compare_gameplay_quality.py"
-spec = importlib.util.spec_from_file_location("compare_gameplay_quality", SCRIPT)
-quality = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(quality)
+sys.path.insert(0, str(SCRIPT.parent))
+import compare_gameplay_quality as quality  # noqa: E402
 
 
 def matrix():
@@ -181,3 +180,36 @@ def test_labeled_release_panel_counts_defects_once_and_checks_the_affected_compo
     partial = evaluate(cases, tmp_path)
     assert (partial["status"], partial["neutral"], partial["inconclusive"]) == ("inconclusive", 20, 1)
     assert partial["cases"][-1]["outcome"] == "inconclusive"
+
+
+def test_release_alert_uses_measured_local_input_delay():
+    baseline = matrix()
+    baseline["input_timing"] = True
+    for trial in baseline["trials"]:
+        trial["metrics"]["inputTiming"] = {
+            role: {"samples": 5, "unmatched": 0, "p50Ms": 34, "p95Ms": 40}
+            for role in ("host", "guest")
+        }
+    candidate = copy.deepcopy(baseline)
+    for trial in candidate["trials"][:2]:
+        trial["metrics"]["inputTiming"]["guest"].update(p50Ms=59, p95Ms=68)
+    report = quality.compare(baseline, candidate)
+    assert report["status"] == "regression"
+    host, guest = report["groups"]
+    assert not host["components"]["sampledToAppliedP50Ms"]["regression"]
+    assert guest["components"]["sampledToAppliedP50Ms"] == {
+        "regression": True,
+        "baseline": 34,
+        "candidate": 59,
+        "affectedSeeds": 2,
+    }
+    assert not guest["components"]["applicationRttMs"]["regression"]
+    candidate["trials"][0]["metrics"]["inputTiming"]["guest"]["unmatched"] = 1
+    with pytest.raises(ValueError, match="sampled-to-applied"):
+        quality.compare(baseline, candidate)
+    for report in (baseline, candidate):
+        report["input_timing"] = False
+    assert (
+        "sampledToAppliedP50Ms"
+        not in quality.compare(baseline, candidate)["groups"][0]["components"]
+    )
