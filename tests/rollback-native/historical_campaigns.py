@@ -31,12 +31,12 @@ def prepare_history(directory):
         subprocess.run([script, "--revision", rev, directory / f"{rev}-O2.so"], check=True)
 
 
-def _search(lib, family, seed, directed):
+def _search(lib, family, seed, directed, *, first_only=True):
     if family == "recovery":
-        return campaign(lib, seed, 8, directed=directed, first_only=True)
+        return campaign(lib, seed, 8, directed=directed, first_only=first_only)
     if family == "arrivals":
-        return arrival_campaign(lib, seed, 4, directed, first_only=True)
-    return stick_campaign(lib, seed, 4, directed, first_only=True)
+        return arrival_campaign(lib, seed, 4, directed, first_only=first_only)
+    return stick_campaign(lib, seed, 4, directed, first_only=first_only)
 
 
 def _replay(lib, family, finding):
@@ -45,6 +45,17 @@ def _replay(lib, family, finding):
     if family == "arrivals":
         return play(lib, ArrivalWindow(**finding["window"]))[1]
     return replay_stick(lib, finding["stick"])
+
+
+def attribute_incidental_failure(libraries, family, signature, witness):
+    for other_family, affected, repaired, invariant in HISTORY:
+        if (other_family, invariant) != (family, signature):
+            continue
+        revisions = (affected, repaired, "current")
+        controls = {revision: _replay(libraries[revision], family, witness) for revision in revisions}
+        matched = list(controls.values()) == [signature, None, None]
+        return {"repair": repaired, "controls": controls, "matched": matched}
+    return {"repair": None, "controls": {}, "matched": False}
 
 
 def summarize(rows):
@@ -107,10 +118,22 @@ def compare_history(directory: Path, current_path: Path, first_seed: int, campai
                 before = _search(libraries[old], family, seed, directed)
                 signature, witness = next(iter(before["findings"].items()), (None, None))
                 controls = [_replay(lib, family, witness) for lib in (libraries[fix], current)] if witness else []
-                confirmed = signature == expected and controls[0] != expected and controls[1] is None
+                confirmed = signature == expected and controls == [None, None]
                 observed_at = clocks[directed] + time.process_time() - start if confirmed else None
-                fixed = _search(libraries[fix], family, seed, directed)
+                # An incidental first failure on an old repaired build must not hide later target failures.
+                fixed = _search(libraries[fix], family, seed, directed, first_only=False)
                 present = _search(current, family, seed, directed)
+                incidental = [(finding, trace) for finding, trace in fixed["findings"].items() if finding != expected]
+                if controls and controls[0] is not None and controls[0] != expected:
+                    incidental.append((controls[0], witness))
+                fixed_attribution = [
+                    {
+                        "signature": finding,
+                        "witness": trace,
+                        **attribute_incidental_failure(libraries, family, finding, trace),
+                    }
+                    for finding, trace in incidental
+                ]
                 clocks[directed] += time.process_time() - start
                 rows.append(
                     {
@@ -122,6 +145,7 @@ def compare_history(directory: Path, current_path: Path, first_seed: int, campai
                         "witness": witness,
                         "witness_controls": controls,
                         "fixed_findings": sorted(fixed["findings"]),
+                        "fixed_attribution": fixed_attribution,
                         "current_findings": sorted(present["findings"]),
                         "fixed_target": expected in fixed["findings"] or bool(controls and controls[0] == expected),
                         "current_witness_failure": bool(controls and controls[1] is not None),
@@ -133,10 +157,21 @@ def compare_history(directory: Path, current_path: Path, first_seed: int, campai
                         "censored_seconds": witness["cpu_seconds_to_discovery"] if confirmed else before["cpu_seconds"],
                     }
                 )
+    invalid = sorted(
+        {
+            row["seed"]
+            for row in rows
+            if row["fixed_target"]
+            or row["current_findings"]
+            or row["current_witness_failure"]
+            or any(not item["matched"] for item in row["fixed_attribution"])
+        }
+    )
     return {
         "libraries_sha256": identities,
         "rows": rows,
-        "summary": {
-            method: summarize([r for r in rows if r["method"] == method]) for method in ("uniform", "contract")
-        },
+        "invalid_seeds": invalid,
+        "summary": {}
+        if invalid
+        else {method: summarize([r for r in rows if r["method"] == method]) for method in ("uniform", "contract")},
     }
