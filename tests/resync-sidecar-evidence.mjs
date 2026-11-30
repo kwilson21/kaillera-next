@@ -26,14 +26,19 @@ export function verifyResyncSidecars(reads, applies, lines, source, minimum) {
   const seen = new Set();
   let pending = [];
   for (const line of lines) {
-    const ready = /resync ready \([^\n]*\bsource=([^,]+),/.exec(line);
-    if (ready) pending.push(ready[1]);
+    const ready = /resync ready \([^\n]*\bsource=([^,]+),[^\n]*\banswerFor=(\d+)/.exec(line);
+    if (ready) pending.push({ source: ready[1], answerFor: Number(ready[2]) });
+    const dropped = /SYNC-LATE-ANSWER-DROPPED .*\banswerFor=(\d+)/.exec(line);
+    if (dropped) {
+      const matches = pending.filter((stage) => stage.answerFor === Number(dropped[1]));
+      if (matches.length === 1) pending = pending.filter((stage) => stage !== matches[0]);
+    }
     const applied = /sync #(\d+) applied \(frame (\d+) ->/.exec(line);
     if (!applied) continue;
 
     const resync = Number(applied[1]);
     const frame = Number(applied[2]);
-    const sources = pending;
+    const sources = pending.map((stage) => stage.source);
     pending = [];
     const host = reads.filter((read) => read.frame === frame);
     const guest = applies.filter((apply) => apply.resync === resync && apply.frame === frame);
@@ -50,4 +55,59 @@ export function verifyResyncSidecars(reads, applies, lines, source, minimum) {
     else verified.push({ resync, frame });
   }
   return { source, minimum, verified, failures, passed: verified.length >= minimum && failures.length === 0 };
+}
+
+// Bind the answer to the socket send's frame, not an earlier queued DC watch.
+export function socketFollowUpEvidence(lines) {
+  const received = lines.findIndex((line) => /received socket sync-request-full/.test(line));
+  if (received < 0) return { watch: -1, reached: false };
+  const sent = lines.findIndex((line, i) => i > received && /socket sync sent to slot=.*frame=\d+/.test(line));
+  if (sent < 0) return { watch: -1, reached: false };
+  const frame = Number(/socket sync sent to slot=.*frame=(\d+)/.exec(lines[sent])[1]);
+  const watches = lines
+    .map((line, i) => ({ i, match: /SYNC-FOLLOW-UP-WATCH target=(\S+) frame=(\d+)/.exec(line) }))
+    .filter(({ i, match }) => i > received && i < sent && match && Number(match[2]) === frame);
+  if (watches.length === 0) {
+    // Historical affected builds do not emit a watch, but still log the read and replay.
+    const reads = lines
+      .map((line, i) => ({ i, line }))
+      .filter(
+        ({ i, line }) =>
+          i > received &&
+          i < sent &&
+          /host kn_sync_read:/.test(line) &&
+          Number((line.split('\t')[2] || '').replace('f=', '')) === frame,
+      );
+    const reached =
+      reads.length === 1 &&
+      lines
+        .slice(reads[0].i + 1)
+        .some(
+          (line) =>
+            /C-REPLAY start: depth=[1-9]/.test(line) && Number((line.split('\t')[2] || '').replace('f=', '')) <= frame,
+        );
+    return { watch: -1, reached };
+  }
+  if (watches.length !== 1) return { watch: -1, reached: false };
+  const { i: watch, match } = watches[0];
+  const nextWatch = lines.findIndex((line, i) => i > watch && /SYNC-FOLLOW-UP-WATCH /.test(line));
+  const end = nextWatch < 0 ? lines.length : nextWatch;
+  const eventAt = (kind) =>
+    lines.findIndex((line, i) => {
+      if (i <= watch || i >= end) return false;
+      const m = new RegExp(`SYNC-FOLLOW-UP-${kind} target=(\\S+) frame=(\\d+)`).exec(line);
+      return m && m[1] === match[1] && Number(m[2]) === frame;
+    });
+  const needed = eventAt('NEEDED');
+  const skipped = eventAt('SKIPPED');
+  const read = lines.findIndex((line, i) => i > watch && i < sent && /host kn_sync_read:/.test(line));
+  const rewritten =
+    read >= 0 &&
+    lines
+      .slice(read + 1, end)
+      .some(
+        (line) =>
+          /C-REPLAY start: depth=[1-9]/.test(line) && Number((line.split('\t')[2] || '').replace('f=', '')) <= frame,
+      );
+  return { watch, needed, skipped, reached: needed >= 0 || rewritten };
 }

@@ -716,7 +716,7 @@ import { buildQualityObserver } from './quality-observer-script.mjs';
 import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
-import { sameResyncSidecars, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
+import { sameResyncSidecars, socketFollowUpEvidence, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
 import path from 'node:path';
@@ -3336,25 +3336,13 @@ if (inBattle) {
       // so only the replay shows it. Stopping on it keeps that answer the last
       // one applied, where the frames compared start: an engine without the
       // fix then shows the split instead of trying again past it.
-      const tail = received < 0 ? [] : hostLines.slice(received);
-      const read = tail.findIndex((l) => /host kn_sync_read:/.test(l));
-      const takenAt = read < 0 ? NaN : Number((tail[read].split('\t')[2] || '').replace('f=', ''));
+      const socketEvidence = socketFollowUpEvidence(hostLines);
       // `owed`: reached once the request was delivered with a replay in
       // flight (any engine records it), so the answer's state was taken
       // with a correction owed.
       const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
       syncFollowUp.releasedInReplay = (record?.replayDepth ?? 0) > 0;
-      syncFollowUp.watched = owedMode
-        ? received >= 0 && syncFollowUp.releasedInReplay
-        : received >= 0 &&
-          (tail.some((l) => /SYNC-FOLLOW-UP-NEEDED /.test(l)) ||
-            tail
-              .slice(read + 1)
-              .some(
-                (l) =>
-                  /C-REPLAY start: depth=[1-9]/.test(l) &&
-                  Number((l.split('\t')[2] || '').replace('f=', '')) <= takenAt,
-              ));
+      syncFollowUp.watched = owedMode ? received >= 0 && syncFollowUp.releasedInReplay : socketEvidence.reached;
       await guest.evaluate((n) => {
         window.__knReleaseInputs();
         window.__knInputOverride = () => n;
@@ -6278,10 +6266,15 @@ const syncFollowUpReport = (() => {
   // With `socket`, the answer under test is the one to the socket request.
   const viaSocket = SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed';
   const socketReceived = viaSocket ? at(hostLines, /received socket sync-request-full/) : 0;
-  const watch = socketReceived < 0 ? -1 : at(hostLines, /SYNC-FOLLOW-UP-WATCH /, socketReceived);
+  const watch = viaSocket
+    ? socketFollowUpEvidence(hostLines).watch
+    : socketReceived < 0
+      ? -1
+      : at(hostLines, /SYNC-FOLLOW-UP-WATCH /, socketReceived);
   const after = (re) => (watch < 0 ? -1 : at(hostLines, re, watch));
-  const needed = after(/SYNC-FOLLOW-UP-NEEDED /);
-  const skipped = after(/SYNC-FOLLOW-UP-SKIPPED /);
+  const socketEvidence = viaSocket ? socketFollowUpEvidence(hostLines) : null;
+  const needed = viaSocket ? (socketEvidence.needed ?? -1) : after(/SYNC-FOLLOW-UP-NEEDED /);
+  const skipped = viaSocket ? (socketEvidence.skipped ?? -1) : after(/SYNC-FOLLOW-UP-SKIPPED /);
   // The watch is logged as its state is taken, just after its dispatch: a
   // dispatch after it is the follow-up.
   const followUpDispatch = after(viaSocket ? /coord sync dispatch: .*over the socket/ : /coord sync dispatch: /);

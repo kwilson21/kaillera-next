@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
+import { socketFollowUpEvidence, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
 
 const state = (frame) => ({ frame, fp: 18, words: Array(18).fill(0), hle: 'abcd', hleBytes: 9120 });
 const ready = (source) => `resync ready (full, 824KB wire, source=${source}, answerFor=1)`;
@@ -52,4 +52,46 @@ test('rejects missing sidecars, conflicting same-frame reads and different HLE b
     verifyResyncSidecars([read], [{ ...apply, hleBytes: 9124 }], lines, 'dc', 1).failures[0].reason,
     'sidecar mismatch',
   );
+});
+
+test('a late dropped DC answer does not make the later socket apply ambiguous', () => {
+  const lines = [
+    'resync ready (full, 0KB wire, source=dc, answerFor=2 newest=3 endsRequest=false)',
+    'SYNC-LATE-ANSWER-DROPPED f=3807 answerFor=2 newest=3 frame=3789 asked=-1 target=-1',
+    'resync ready (full, 1458KB wire, source=socket, answerFor=3 newest=3 endsRequest=true)',
+    applied(2, 3800),
+  ];
+  assert.equal(verifyResyncSidecars([state(3800)], [{ ...state(3800), resync: 2 }], lines, 'socket', 1).passed, true);
+  lines[1] = lines[1].replace('answerFor=2', 'answerFor=9');
+  assert.equal(verifyResyncSidecars([state(3800)], [{ ...state(3800), resync: 2 }], lines, 'socket', 1).passed, false);
+});
+
+test('socket evidence ignores the previous DC watch and its needed event', () => {
+  const lines = [
+    '1\t1\tf=3789\treceived socket sync-request-full from guest',
+    '2\t2\tf=3789\tSYNC-FOLLOW-UP-NEEDED target=guest frame=3789 delay=2: differed',
+    '3\t3\tf=3784\tC-REPLAY start: depth=5',
+    '4\t4\tf=3800\tSYNC-FOLLOW-UP-WATCH target=guest frame=3800 delay=2 owed=0: sent unconfirmed',
+    '5\t5\tf=3800\thost kn_sync_read: 8204KB',
+    '6\t6\tf=3803\tsocket sync sent to slot=1: full frame=3800',
+    '7\t7\tf=3804\tSYNC-FOLLOW-UP-SKIPPED target=guest frame=3800 request=3',
+  ];
+  assert.deepEqual(socketFollowUpEvidence(lines), { watch: 3, needed: -1, skipped: 6, reached: false });
+  lines.push('8\t8\tf=3804\tSYNC-FOLLOW-UP-NEEDED target=guest frame=3800 delay=2: differed');
+  assert.deepEqual(socketFollowUpEvidence(lines), { watch: 3, needed: 7, skipped: 6, reached: true });
+});
+
+test('the affected no-watch build still records a replay of its socket answer', () => {
+  const lines = [
+    '1\t1\tf=40\treceived socket sync-request-full from guest',
+    '2\t2\tf=40\thost kn_sync_read: 8204KB',
+    '3\t3\tf=42\tsocket sync sent to slot=1: full frame=40',
+    '4\t4\tf=39\tC-REPLAY start: depth=1',
+  ];
+  assert.deepEqual(socketFollowUpEvidence(lines), { watch: -1, reached: true });
+});
+
+test('a dropped request cannot clear multiple ambiguous stages with that id', () => {
+  const lines = [ready('dc'), ready('socket'), 'SYNC-LATE-ANSWER-DROPPED f=41 answerFor=1 newest=2', applied(2, 40)];
+  assert.equal(verifyResyncSidecars([state(40)], [{ ...state(40), resync: 2 }], lines, 'socket', 1).passed, false);
 });
