@@ -217,6 +217,48 @@ def test_all_lab_margins_require_both_peers_and_report_missing_callback_counts()
     }
 
 
+def test_fixed_delay_pair_requires_both_peers_to_arm_the_declared_delay_and_transport():
+    reference, candidate = trial("shadow"), trial("apply")
+    for run, delay in ((reference, 4), (candidate, 2)):
+        run["config"] = f"dual-{delay}"
+        metrics = run["metrics"]
+        metrics.update(
+            delayRecommendation=None,
+            requestedDelayFrames=delay,
+            requestedTransport="dual",
+        )
+        for side in ("host", "guest"):
+            metrics[side].update(delayFrames=delay, transport="dual")
+    names = ("dual-4", "dual-2")
+    matrix = {
+        "version": 2,
+        "input_timing": True,
+        "presentation_timing": True,
+        "configs": {
+            name: {"BENCH_FRAME_DELAY": name[-1], "BENCH_TRANSPORT": "dual"}
+            for name in names
+        },
+        "trials": [reference, candidate],
+    }
+    report = delay_eval.paired_live_trials(matrix, names)
+    assert report["fixedDelayPair"] == {"reference": "dual-4", "candidate": "dual-2"}
+    (pair,) = report["pairs"]
+    assert pair["reference"]["appliedFrames"] == 4
+    assert pair["candidate"]["appliedFrames"] == 2
+    assert pair["savedFrames"] == 2
+    assert pair["labMargins"] == {
+        "passed": False,
+        "exceeded": ["host.captureP95Gap", "host.missedCallbackShare"],
+        "missing": [],
+    }
+
+    candidate["metrics"]["guest"]["transport"] = "reliable"
+    assert delay_eval.paired_live_trials(matrix, names)["counts"] == {"unverified": 1}
+    matrix["configs"]["dual-2"]["BENCH_TRANSPORT"] = "reliable"
+    with pytest.raises(ValueError, match="same transport"):
+        delay_eval.paired_live_trials(matrix, names)
+
+
 def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     applied = trial("apply")
     applied["metrics"]["inputTiming"]["guest"]["censored"] = 1
@@ -243,6 +285,52 @@ def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
         "missedCallbacks": 0,
         "missedCallbackShare": 0,
     }
+
+
+def test_rendered_change_accounts_for_uncaptured_one_sided_corrections():
+    def capture(eligible, observed, changed):
+        groups = {
+            "unchanged": (100 - eligible, 100 - eligible, 0),
+            "host": (eligible, observed, changed),
+            "guest": (0, 0, 0),
+            "both": (0, 0, 0),
+            "unverified": (5, 2, 2),
+        }
+        counts = ("eligibleFrames", "frames", "framesWithFourChangedCells")
+        return {
+            "cropSize": [64, 48],
+            "channelDifferenceThreshold": 16,
+            "overlapFrames": 105,
+            "sameFramePairs": 102 - eligible + observed,
+            "peers": {
+                role: {"geometryChanged": False, "timelineChanged": False}
+                for role in ("host", "guest")
+            },
+            "fighterState": {
+                key: dict(zip(counts, values, strict=True))
+                for key, values in groups.items()
+            },
+        }
+
+    reference, candidate = trial("shadow"), trial("apply")
+    reference["metrics"]["compositedFrames"] = capture(6, 4, 2)
+    after = capture(3, 3, 1)
+    candidate["metrics"]["compositedFrames"] = after
+    matrix = {"version": 2, "composited_frames": True, "trials": [reference, candidate]}
+    (pair,) = delay_eval.paired_live_trials(matrix)["pairs"]
+    assert pair["shadow"]["renderedCorrections"]["oneSidedDifferentShare"] == {
+        "lower": 0.02,
+        "upper": 0.04,
+    }
+    assert pair["renderedCorrectionShareChange"] == pytest.approx(
+        {"lower": -0.03, "upper": -0.01}
+    )
+
+    after["peers"]["guest"]["timelineChanged"] = True
+    (pair,) = delay_eval.paired_live_trials(matrix)["pairs"]
+    assert pair["apply"]["renderedCorrections"] is None
+    assert pair["renderedCorrectionShareChange"] is None
+    assert pair["status"] == "measured-reduction"
 
 
 def test_matching_ordinary_delay_cannot_hide_different_proposals():

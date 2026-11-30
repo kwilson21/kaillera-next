@@ -114,6 +114,7 @@ CONFIGS = {
     "delay-6": {"BENCH_FRAME_DELAY": "6"},
     "picker-1": {"BENCH_PICKER_DELAY": "1", "BENCH_TRANSPORT": "dual"},
     "dual-1": {"BENCH_FRAME_DELAY": "1", "BENCH_TRANSPORT": "dual"},
+    "dual-2": {"BENCH_FRAME_DELAY": "2", "BENCH_TRANSPORT": "dual"},
     "dual-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "dual"},
     "reliable-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "reliable"},
 }

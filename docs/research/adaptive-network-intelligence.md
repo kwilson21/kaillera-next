@@ -134,6 +134,18 @@ The first version-2 LAN match at four frames scored 1,434 input uses and found n
 
 ## Direct comparison with Auto
 
+Use a fixed-delay sweep to measure the gameplay effect of delay on the same profile and seed. The evaluator requires both peers to arm the requested delay and the same transport in both arms. It applies the existing hash coverage, recovery and timing gates before comparing replay work, stalls, local input timing and capture cadence.
+
+```sh
+python3 tools/benchmark_network.py --out /tmp/kn-fixed-delay --profile lan --profile wan \
+  --config dual-4 --config dual-2 --seed 6904 --order-seed 6904 --seconds 26 \
+  --native-renderer --packet-relay --input-timing --presentation-timing
+python3 tools/evaluate_network_delay.py /tmp/kn-fixed-delay/matrix.json \
+  --fixed-delay-pair dual-4 dual-2 --out /tmp/kn-fixed-delay/evaluation.json
+```
+
+For a separate rendered comparison, run both arms with `--composited-frames`. The report counts differences in the same emulated frame when one peer's fighter state was corrected. The upper bound also counts uncaptured eligible corrections to expose capture gaps. Geometry or timeline changes invalidate this measurement. Use the unchanged-fighter frame count as a control and keep these results separate from input timing gathered without compositor capture.
+
 Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
 
 | Profile and seed | Auto delay / slowest peer fps / replay steps | Four-frame control fps / replay steps |
