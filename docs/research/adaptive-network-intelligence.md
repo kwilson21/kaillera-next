@@ -208,6 +208,25 @@ The simulator reuses the classifier's link scenarios. For each later window it c
 
 The all-late-input bound admitted zero reductions in 700 development windows, so a learned policy could only reproduce Auto. A sensitivity run priced one in four late inputs as replay work, with the same deadline and timeout gates. This gave the learners 225 development windows with savings. On the held-out families, the lookup saved one frame in 35 windows without exceeding that proxy budget. Regression exceeded it on 45 of 130 changes, and the deterministic rule exceeded it on 25 of 30 changes. Both replay assumptions are synthetic. Their different results show why the learned candidates need real match comparison before rollout.
 
+### Native fixed-delay replay
+
+Run [the offline benchmark](../../tools/benchmark_native_delay.py) with two-player lab summaries from matches with full battle-hash coverage. It uses measured startup RTT p50 and p95 from each receiver to shape synthetic arrivals, assumes symmetric paths and independent packet ages, and generates its own controller inputs. It runs the stock predictor and compares corrected input history with an on-time reference for each delay. Passing requires identical history and zero failed rollbacks.
+
+```sh
+PYTHONPATH=server uv run --project server python tools/benchmark_native_delay.py \
+  "$LAB_RUN"/{lan,wan,high-latency}-dual-4-6823/summary.json --out /tmp/kn-native-delay.json
+```
+
+Each profile has 16 receiver trials across eight synthetic seeds, each simulating 26 seconds of authored inputs. Five frames save 33 ms of configured delay at 60 fps.
+
+| Lab RTT profile | Pass at 5 / 7 frames | Median replay steps at 5 / 7 among passing pairs |
+| --- | ---: | ---: |
+| LAN, 18–19 ms median | 16 / 16 | 0 / 0 |
+| WAN, 126–133 ms median with a 321–324 ms p95 | 0 / 3 | — |
+| High latency, 228 ms median with a 262–268 ms p95 | 16 / 16 | 208 / 40 |
+
+The LAN profile admitted the lower delay. The stable high-latency profile incurred over five times the replay work at five frames. Neither delay passed every broad-tail WAN trial. This benchmark measures replay work under the modeled arrivals. Browser tests still measure game-state agreement, stutter and pacing.
+
 ## Classifier qualification experiment
 
 The loopback harness separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. The candidates use earlier RTT and arrival-gap quantiles, step cost and, for the pacing comparison, forward progress. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
@@ -220,6 +239,8 @@ python3 tools/evaluate_network_quality.py /tmp/kn-quality-data.json --out /tmp/k
 ```
 
 To add real-ROM evaluation, run the matrix with `--quality-windows --config dual-4` and pass its manifest with `--matrix`. The generated report contains class precision and recall, confusion, calibration, abstention, stability and Python timing. The artifact records the training configuration, dataset digest and ordered feature schema. The generated dataset and model artifacts matched byte for byte on repeat. Those artifacts are kept local.
+
+Start with synthetic development examples shaped by measured lab aggregates. As eligible measured windows accumulate, increase their share in training and compare synthetic-only, mixed and measured-only fits on the same untouched real matches. Split by match, link profile and device before calibrating the generator or fitting a model. Keep generated outages and device controls for targeted stress tests. Contributions from live sessions require separate opt-in before collection.
 
 | Candidate | Synthetic accuracy | Synthetic Good recall | Real-ROM correct / 8 |
 | --- | ---: | ---: | ---: |

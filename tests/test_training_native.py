@@ -1,3 +1,4 @@
+import importlib.util
 from dataclasses import replace
 from pathlib import Path
 
@@ -69,6 +70,24 @@ def test_native_rewind_correction_restores_the_same_applied_input_history(native
     corrected, rollback_count_late = run(True)
     assert corrected == without
     assert (rollback_count_without, rollback_count_late) == (0, 1)
+
+
+def test_delay_benchmark_checks_its_first_late_input_after_warmup(native_library):
+    script = CORE.parents[1] / "tools" / "benchmark_native_delay.py"
+    spec = importlib.util.spec_from_file_location("benchmark_native_delay", script)
+    assert spec is not None and spec.loader is not None
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    engine = NativeReplay(native_library)
+    own = [NEUTRAL] * 18
+    remote = [PRESSED] * 10 + [NEUTRAL] * 8
+    for delay, replays in ((5, 2), (7, 0)):
+        reference, on_time = tool.replay(engine, own, remote, list(range(18)), delay, 25)
+        counts, corrected = tool.replay(engine, own, remote, list(range(6, 24)), delay, 25)
+        assert corrected == on_time
+        assert counts.failed == reference.failed == 0
+        assert counts.replay_steps == replays
 
 
 def test_trace_requires_native_replay_order_and_matching_live_counters(native_library):
