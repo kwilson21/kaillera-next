@@ -702,9 +702,10 @@
  * BENCH_ORDERED_HOLD_EVERY=N holds every Nth ordered input by BENCH_ORDERED_HOLD_MS.
  * Faults arm at the start of the measured battle window and affect both directions.
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
- * With BENCH_QUALITY_SHADOW=1, use at least 72 battle seconds to check the
- * host grade before, during and after guest CPU slowdown in one match.
- * With DROP_PEER_MS, check the grade before the drop, during it and after resync.
+ * With BENCH_QUALITY_SHADOW=1, use native Chromium rendering, 4× CPU slowdown
+ * and at least 72 battle seconds to check the host grade before, during and
+ * after guest CPU slowdown. The DROP_PEER_MS shadow control reserves a fresh
+ * grading window after resync. Both controls require no extra input faults.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
  * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
@@ -889,8 +890,15 @@ const START_LOST = process.env.START_LOST === '1' || START_HIDDEN;
 const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 const BENCH_QUALITY_SHADOW_CPU = BENCH_QUALITY_SHADOW && BENCH_GUEST_CPU_RATE > 1;
-if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || DROP_PEER_MS > 0 || INPUT_FAULT)) {
+const BENCH_QUALITY_SHADOW_RECONNECT = BENCH_QUALITY_SHADOW && DROP_PEER_MS > 0;
+if (BENCH_QUALITY_SHADOW_CPU && (!CHROMIUM_GPU || BENCH_GUEST_CPU_RATE !== 4)) {
+  throw new Error('The CPU shadow control requires CHROMIUM_GPU=1 and BENCH_GUEST_CPU_RATE=4');
+}
+if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || BENCH_QUALITY_SHADOW_RECONNECT || INPUT_FAULT)) {
   throw new Error('The CPU shadow control needs at least 72 seconds with an undisturbed transport');
+}
+if (BENCH_QUALITY_SHADOW_RECONNECT && INPUT_FAULT) {
+  throw new Error('The reconnect shadow control requires no extra input faults');
 }
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
@@ -1416,11 +1424,14 @@ const LINK_RESYNC = LINK_KBPS > 0 && !(DELAY_SYNC_ANSWER_MS > 0);
 const LINK_RESYNC_RECOVER_MS = 30000;
 // Both start a third of the way in; what follows must fit in the remaining two thirds.
 const DROP_PEER_RECOVER_MS = 30000;
+// Allow a fresh ten-second window and both polling boundaries after resync.
+const QUALITY_RECONNECT_GRADE_MS = 12000;
 // A block longer than the initiating machine's deadline must exercise a retry.
 const RECONNECT_ATTEMPT_TIMEOUT_MS = PEER_TIMING.attemptAfterMs;
 const DELAY_SYNC_ANSWER_RECOVER_MS = 20000;
 const faultNeedsSeconds = Math.ceil(
   (((DROP_PEER_MS > 0 ? DROP_PEER_MS + DROP_PEER_RECOVER_MS : 0) +
+    (BENCH_QUALITY_SHADOW_RECONNECT ? QUALITY_RECONNECT_GRADE_MS : 0) +
     // At boot the held answer is over long before the battle.
     (DELAY_SYNC_ANSWER_MS > 0 && DELAY_SYNC_ANSWER_AT === 'battle'
       ? DELAY_SYNC_ANSWER_MS + DELAY_SYNC_ANSWER_RECOVER_MS
@@ -2612,7 +2623,11 @@ const install = async (p, role) => {
         }
         if (W.inBattleAt < 0) W.inBattleAt = f;
         // SYNC_FOLLOW_UP: the test sets this page's input itself for a while.
-        if (window.__knInputOverride) return window.__knInputOverride(f);
+        if (window.__knInputOverride) {
+          const input = window.__knInputOverride(f);
+          W.inputTiming?.observe(f, (input.buttons & 1) !== 0);
+          return input;
+        }
         if (f >= until) {
           const r = battleRandom();
           held = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
@@ -2854,7 +2869,7 @@ for (;;) {
   await host.waitForTimeout(1000);
 }
 if (inBattle) {
-  if (BENCH_QUALITY_SHADOW && (BENCH_QUALITY_SHADOW_CPU || DROP_PEER_MS > 0)) {
+  if (BENCH_QUALITY_SHADOW_CPU || BENCH_QUALITY_SHADOW_RECONNECT) {
     // Long controls need an active round through the last grade window.
     // Script attacks without stick motion so the fighters stay on stage.
     await Promise.all(
@@ -3046,7 +3061,9 @@ if (inBattle) {
   } else if (DROP_PEER_MS > 0) {
     const before = (BATTLE_SECONDS * 1000) / 3;
     await host.waitForTimeout(before);
-    if (BENCH_QUALITY_SHADOW) qualityShadowControl = { kind: 'reconnect', before: await hostQualityGrade() };
+    if (BENCH_QUALITY_SHADOW_RECONNECT) {
+      qualityShadowControl = { kind: 'reconnect', before: await hostQualityGrade() };
+    }
     const started = Date.now();
     [dropPeer.hostAt, dropPeer.guestAt] = await Promise.all([lastLogLine(host), lastLogLine(guest)]);
     const frameNow = () => window.NetplayRollback.getHudCounters().currentFrame;
@@ -3083,7 +3100,7 @@ if (inBattle) {
     if (qualityShadowControl) {
       const cleared = await host
         .waitForFunction(() => window.knNetworkQualityShadow() === null, null, {
-          timeout: Math.min(3000, DROP_PEER_MS),
+          timeout: 3000,
         })
         .then(
           () => true,
@@ -3100,7 +3117,9 @@ if (inBattle) {
     );
     console.log(`DROP_PEER_MS: guest resynced after the reconnect: ${reconnected} (${Date.now() - started} ms)`);
     if (qualityShadowControl && reconnected) qualityShadowControl.atResync = await hostQualityGrade();
-    await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
+    const remaining = BATTLE_SECONDS * 1000 - before - (Date.now() - started);
+    const gradeWindow = BENCH_QUALITY_SHADOW_RECONNECT && reconnected ? QUALITY_RECONNECT_GRADE_MS : 0;
+    await host.waitForTimeout(Math.max(remaining, gradeWindow));
     if (CATCH_UP_HOLE_MS > 0)
       dropPeer.holeDropped = await host.evaluate(() => window.__knInputsDroppedAfterOpen.slice());
   } else if (delayBootSyncAnswer) {
@@ -6280,6 +6299,7 @@ const browserQualityShadowFailed =
   BENCH_QUALITY_SHADOW &&
   (!browserQualityShadow.host ||
     browserQualityShadow.host.version !== 1 ||
+    !browserQualityShadow.activeBattle ||
     browserQualityShadow.guest !== null ||
     !browserQualityShadow.pauseCleared ||
     !browserQualityShadow.cleared ||
@@ -6299,7 +6319,7 @@ const shadowControlFailed =
         (peer) => peer.resyncs !== 0 || peer.failedRollbacks !== 0,
       ) ||
       !healthyGrade(browserQualityShadow.host?.grade))) ||
-    (DROP_PEER_MS > 0 &&
+    (BENCH_QUALITY_SHADOW_RECONNECT &&
       (qualityShadowControl?.kind !== 'reconnect' ||
         !healthyGrade(qualityShadowControl.before) ||
         !qualityShadowControl.clearedDuringDrop ||
