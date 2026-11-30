@@ -20,5 +20,18 @@ test('matches scripted edge timestamps with the first forward write at the negot
     '6\t222\tf=14\tNORMAL-INPUT-TR f=14 apply=10 L1@10[1,0,0]',
     '7\t480\tf=24\tNORMAL-INPUT-TR f=24 apply=20 L1@20[3,0,0]',
   ].join('\n');
-  assert.deepEqual(probe.summarize(log, 4), { samples: 2, unmatched: 1, p50Ms: 66, p95Ms: 80 });
+  assert.deepEqual(probe.summarize(log, 4), { samples: 2, unmatched: 1, censored: 0, p50Ms: 66, p95Ms: 80 });
+});
+
+test('counts unobserved writes before the snapshot separately from edges due at or after it', () => {
+  const probe = createLocalInputTiming(0, () => 100);
+  for (const key of [10, 20, 21, 23]) {
+    probe.observe(key, false);
+    probe.observe(key, true);
+  }
+  const log = [
+    '1\t160\tf=12\tNORMAL-INPUT-TR f=12 apply=10 L0@10[1,0,0]',
+    '2\t200\tf=23\tNORMAL-INPUT-TR f=23 apply=21 L0@21[1,0,0]',
+  ].join('\n');
+  assert.deepEqual(probe.summarize(log, 2, 23), { samples: 1, unmatched: 1, censored: 2, p50Ms: 60, p95Ms: 60 });
 });

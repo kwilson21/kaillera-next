@@ -4129,7 +4129,8 @@ const collect = (p, VISUAL_CHECK) =>
       fpsWindowEnd,
       executionTiming: window.__knBenchmarkExecution?.stop(),
       presentationTiming,
-      inputTiming: window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay) ?? null,
+      inputTiming:
+        window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay, fpsWindowEnd.f) ?? null,
       networkBaseline: networkStart
         ? {
             start: networkStart,

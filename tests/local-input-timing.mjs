@@ -10,8 +10,17 @@ export function createLocalInputTiming(slot, now = () => performance.now()) {
       }
       held = pressed;
     },
-    summarize(sync, delay) {
+    summarize(sync, delay, nextFrame) {
       const pending = new Map(marks);
+      let censored = 0;
+      if (Number.isSafeInteger(nextFrame) && nextFrame >= 0 && Number.isSafeInteger(delay) && delay >= 0) {
+        // The snapshot stops before nextFrame. An edge due at that frame or later cannot be scored.
+        for (const key of pending.keys()) {
+          if (key < nextFrame - delay) continue;
+          pending.delete(key);
+          censored++;
+        }
+      }
       const durations = [];
       for (const line of sync.split('\n')) {
         const [, time, , message = ''] = line.split('\t', 4);
@@ -28,6 +37,7 @@ export function createLocalInputTiming(slot, now = () => performance.now()) {
       return {
         samples: durations.length,
         unmatched: pending.size,
+        censored,
         p50Ms: durations[Math.ceil(durations.length * 0.5) - 1] ?? null,
         p95Ms: durations[Math.ceil(durations.length * 0.95) - 1] ?? null,
       };
