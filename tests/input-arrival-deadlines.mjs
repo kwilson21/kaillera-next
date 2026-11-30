@@ -11,6 +11,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
   let cadence = frameMs;
   let observations = 0;
   let previous = null;
+  let lastScoredLate = null;
   let armed = false;
   let valid = true;
   let rtt = null;
@@ -19,6 +20,10 @@ export function createArrivalDeadlineProbe(minimumDelay) {
     late: 0,
     nominalErrors: 0,
     adaptiveErrors: 0,
+    persistenceErrors: 0,
+    nominalFalseLate: 0,
+    adaptiveFalseLate: 0,
+    persistenceFalseLate: 0,
     knownHoles: 0,
     lateHoles: 0,
     rttFitsLateHoles: 0,
@@ -41,6 +46,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
       armed = true;
       valid = true;
       previous = null;
+      lastScoredLate = null;
       pending.clear();
       for (const key of Object.keys(counts)) counts[key] = 0;
       const reductions = Number.isSafeInteger(delay) ? Math.max(0, Math.min(horizon - 1, delay - minimumDelay)) : 0;
@@ -70,6 +76,11 @@ export function createArrivalDeadlineProbe(minimumDelay) {
         }
         counts.nominalErrors += Number(forecast.nominal !== late);
         counts.adaptiveErrors += Number(forecast.adaptive !== late);
+        counts.persistenceErrors += Number(forecast.persistence !== late);
+        counts.nominalFalseLate += Number(forecast.nominal && !late);
+        counts.adaptiveFalseLate += Number(forecast.adaptive && !late);
+        counts.persistenceFalseLate += Number(forecast.persistence && !late);
+        lastScoredLate = late;
         if (forecast.hole) {
           counts.knownHoles++;
           if (late) {
@@ -85,7 +96,15 @@ export function createArrivalDeadlineProbe(minimumDelay) {
       const hole = missing && target <= newest;
       const deadline = at + horizon * frameMs;
       const misses = (interval) => missing && (hole || newestAt + (target - newest) * interval > deadline);
-      pending.set(target, { nominal: misses(frameMs), adaptive: misses(cadence), hole, at, earlierLate: [] });
+      const nominal = misses(frameMs);
+      pending.set(target, {
+        nominal,
+        adaptive: misses(cadence),
+        persistence: missing && (lastScoredLate ?? nominal),
+        hole,
+        at,
+        earlierLate: [],
+      });
     },
     summary() {
       if (!valid || !counts.scored) return null;

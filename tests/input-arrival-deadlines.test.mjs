@@ -67,3 +67,26 @@ test('compares one and two earlier first uses for the exact same scored inputs',
   }
   assert.deepEqual(p.summary().earlierUse, [{ framesEarlier: 1, newlyLate: 1, late: 1 }]);
 });
+
+test('persistence uses only outcomes already scored and never predicts a received tag late', () => {
+  const p = createArrivalDeadlineProbe(1);
+  warm(p);
+  for (let key = 10; key <= 16; key++) {
+    // At use 14 the previous scored input was late, but target 17 is already present.
+    if (key === 14) p.arrival(17, 379);
+    p.forward(key, key * 20 + 100);
+  }
+  const prior = p.summary();
+  assert.equal(prior.scored, 4);
+  assert.equal(prior.late, 4);
+  assert.equal(prior.persistenceErrors, 3); // The first three forecasts had no scored history.
+  p.forward(17, 440);
+  assert.equal(p.summary().persistenceFalseLate, 0);
+  p.forward(18, 460);
+  assert.equal(p.summary().late, 5);
+
+  p.arm(35, 4);
+  for (let key = 19; key <= 22; key++) p.forward(key, key * 20 + 100);
+  assert.equal(p.summary().persistenceErrors, 1);
+  assert.equal(p.summary().nominalErrors, 1);
+});
