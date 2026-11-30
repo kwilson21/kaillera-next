@@ -282,6 +282,9 @@ def classify(name, model, observation, fast_frame_gaps=False):
                 return None
     if name == "statistical" or name in STATISTICAL_CADENCE_MODELS:
         forward_fps = observation.get("forwardFps")
+        fast_advance_gap = (observation.get("fastFrameGaps") or {}).get(
+            "maxAdvanceGapMs"
+        )
         fast_covers_ordered_gap = (
             name in ("statistical_pacing", "statistical_replay")
             and x[3] >= 2
@@ -289,6 +292,8 @@ def classify(name, model, observation, fast_frame_gaps=False):
             and fast_cadence is not None
             and fast_cadence >= model["minFps"]
             and observation["fastFrameGaps"]["longestGapFrames"] <= VISIBLE_REPLAY_LIMIT
+            and type(fast_advance_gap) in (int, float)
+            and 0 <= fast_advance_gap <= VISIBLE_REPLAY_LIMIT * FRAME_BUDGET_MS
             and forward_fps is not None
             and math.isfinite(forward_fps)
             and forward_fps >= model["minFps"]
@@ -517,7 +522,7 @@ def browser_observation(observation):
         },
         "fastFrameGaps": numbers(
             observation.get("fastFrameGaps"),
-            ("observedFrames", "missingFrames", "longestGapFrames"),
+            ("observedFrames", "missingFrames", "longestGapFrames", "maxAdvanceGapMs"),
         ),
     }
 

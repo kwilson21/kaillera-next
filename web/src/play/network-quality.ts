@@ -1,3 +1,5 @@
+import type { FastFrameWindowSummary } from './network-arrivals.ts';
+
 export type NetworkQualityGrade = 'Excellent' | 'Good' | 'Fair' | 'Poor' | 'Unstable';
 
 type ArrivalGaps = {
@@ -15,11 +17,7 @@ export type NetworkQualityObservation = {
     readonly lockstep?: (ArrivalGaps & { readonly maxMs: number }) | null;
     readonly 'rollback-input'?: ArrivalGaps | null;
   };
-  readonly fastFrameGaps?: {
-    readonly observedFrames: number;
-    readonly missingFrames: number;
-    readonly longestGapFrames: number;
-  } | null;
+  readonly fastFrameGaps?: FastFrameWindowSummary | null;
 };
 
 const FRAME_BUDGET_MS = 1000 / 60;
@@ -66,6 +64,7 @@ export function classifyNetworkQuality(
 
   const longest = normalized(orderedLongest);
   const fastP95 = normalized(fastGap);
+  const fastAdvanceGapMs = fastFrameGaps?.maxAdvanceGapMs;
   // Ordered delivery may stall while unordered input continues to reach the emulator.
   const fastCoversOrderedGap =
     policy === 'pacing' &&
@@ -75,6 +74,9 @@ export function classifyNetworkQuality(
     fastCadence >= minCompleteCadence &&
     fastFrameGaps != null &&
     fastFrameGaps.longestGapFrames <= VISIBLE_REPLAY_LIMIT &&
+    fastAdvanceGapMs != null &&
+    fastAdvanceGapMs >= 0 &&
+    fastAdvanceGapMs <= VISIBLE_REPLAY_LIMIT * FRAME_BUDGET_MS &&
     forwardFps != null &&
     Number.isFinite(forwardFps) &&
     forwardFps >= minCompleteCadence &&

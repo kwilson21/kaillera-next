@@ -182,6 +182,7 @@ def test_pacing_checks_fast_delivery_before_calling_an_ordered_gap_unstable():
             "observedFrames": 598,
             "missingFrames": 2,
             "longestGapFrames": 1,
+            "maxAdvanceGapMs": 32,
         },
     }
     sample["arrivalGaps"]["lockstep"]["maxMs"] = 5625
@@ -203,6 +204,7 @@ def test_pacing_checks_fast_delivery_before_calling_an_ordered_gap_unstable():
                 "observedFrames": 200,
                 "missingFrames": 2,
                 "longestGapFrames": 2,
+                "maxAdvanceGapMs": 32,
             }
         },
         {
@@ -210,6 +212,22 @@ def test_pacing_checks_fast_delivery_before_calling_an_ordered_gap_unstable():
                 "observedFrames": 592,
                 "missingFrames": 8,
                 "longestGapFrames": 8,
+                "maxAdvanceGapMs": 32,
+            }
+        },
+        {
+            "fastFrameGaps": {
+                "observedFrames": 540,
+                "missingFrames": 0,
+                "longestGapFrames": 0,
+                "maxAdvanceGapMs": 1000,
+            }
+        },
+        {
+            "fastFrameGaps": {
+                "observedFrames": 540,
+                "missingFrames": 0,
+                "longestGapFrames": 0,
             }
         },
     ):
