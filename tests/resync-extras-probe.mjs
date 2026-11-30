@@ -7,9 +7,35 @@
 // host's read for that frame (resyncExtras in summary.json).
 export const resyncExtrasProbeInitScript = (wrapNativeExport) => {
   window.__knWrapNativeExport = wrapNativeExport;
-  const P = { reads: [], applies: [], wrapped: false, modules: 0 };
+  const P = { reads: [], applies: [], socketSends: [], wrapped: false, modules: 0 };
   const seen = new WeakSet();
   window.__knResyncExtras = P;
+  const hashHle = (bytes) => {
+    let h = 2166136261;
+    for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
+    return h.toString(16);
+  };
+  const recordSocketSend = ({ frame, requestId, targetSid, hiddenWords, hle }) => {
+    const sent = {
+      frame,
+      answerFor: requestId ?? 0,
+      targetSid,
+      words: Array.isArray(hiddenWords) ? hiddenWords.slice() : null,
+      hle: null,
+      hleBytes: 0,
+    };
+    if (typeof hle === 'string' && hle.length) {
+      try {
+        const bytes = Uint8Array.from(atob(hle), (char) => char.charCodeAt(0));
+        sent.hle = hashHle(bytes);
+        sent.hleBytes = bytes.length;
+      } catch (_) {
+        // An invalid wire value stays incomplete for evidence verification.
+      }
+    }
+    P.socketSends.push(sent);
+  };
+  Object.defineProperty(P, 'recordSocketSend', { value: recordSocketSend });
   const hiddenOf = (m) => {
     const out = { fp: m._kn_get_hidden_state_fingerprint?.() ?? null, words: null, hle: null, hleBytes: 0 };
     if (m._kn_pack_hidden_state_impl) {
@@ -23,10 +49,8 @@ export const resyncExtrasProbeInitScript = (wrapNativeExport) => {
       const ptr = m._malloc(size);
       m._kn_hle_save_to(ptr);
       const bytes = new Uint8Array(m.HEAPU8.buffer, ptr, size);
-      let h = 2166136261;
-      for (let i = 0; i < size; i++) h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
+      out.hle = hashHle(bytes);
       m._free(ptr);
-      out.hle = h.toString(16);
       out.hleBytes = size;
     }
     if (window.__knReadFight) out.fight = window.__knReadFight();

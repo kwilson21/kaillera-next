@@ -44,7 +44,10 @@ export async function exerciseSocketFollowUp([host, guest, author], lastSeq, wai
       result.tag,
       { timeout: 1200, polling: 10 },
     );
-    await host.evaluate(() => window.__knReleaseSocketRequests());
+    result.socketSendsBefore = await host.evaluate(() => {
+      window.__knReleaseSocketRequests();
+      return window.__knSocketRequestsHeld[0].socketSendsBefore;
+    });
     const first = await guest.waitForFunction(
       ({ after, id }) => {
         const lines = window.NetplayRollback.exportSyncLog().split('\n');
@@ -117,12 +120,16 @@ export function reportSocketFollowUp(fault, host, guest, seqOf) {
   const finalSend = hostLines.findIndex((line, i) => dispatch >= 0 && i > dispatch && SEND.test(line));
   const finalFrame = Number(SEND.exec(hostLines[finalSend] ?? '')?.[1]);
   const delivery = socketAsk < 0 ? [] : guestLines.slice(socketAsk);
+  const socketSends = (host.resyncExtras?.socketSends ?? [])
+    .slice(fault.socketSendsBefore ?? Infinity)
+    .filter((sent) => sent.targetSid === fault.requesterSid);
   const verified = verifyResyncSidecars(
     host.resyncExtras?.reads ?? [],
     guest.resyncExtras?.applies ?? [],
     delivery,
     'socket',
     2,
+    { requestId: fault.requestId, socketSends },
   );
   const [initial, followUp] = verified.verified;
   const firstApply = APPLIED.exec(fault.firstApply ?? '');
@@ -130,8 +137,6 @@ export function reportSocketFollowUp(fault, host, guest, seqOf) {
     const match = APPLIED.exec(line);
     return !!match && Number(match[2]) === followUp?.resync && Number(match[3]) === finalFrame;
   });
-  const numberedReady = new RegExp(`source=socket, answerFor=${fault.requestId}\\b`);
-  const matchingReady = delivery.filter((line) => numberedReady.test(line));
   const recoveredAt = secondApply < 0 ? null : Number(APPLIED.exec(delivery[secondApply])[1]);
   const reasked = secondApply >= 0 && delivery.slice(0, secondApply).some((line) => /RESYNC-REASK /.test(line));
   const replayed =
@@ -166,7 +171,8 @@ export function reportSocketFollowUp(fault, host, guest, seqOf) {
       Number.isInteger(fault.gate?.failedBefore) &&
       fault.gate.failedBefore === fault.failedAfter &&
       fault.gate?.frames.includes(fault.tag) &&
-      matchingReady.length === 2 &&
+      Number.isInteger(fault.requestId) &&
+      fault.requestId > 0 &&
       verified.passed &&
       verified.verified.length === 2 &&
       initial.frame === firstFrame &&

@@ -3258,21 +3258,23 @@ if (inBattle) {
         `SYNC_FOLLOW_UP=socket: attempt ${syncFollowUp.attempts}: socket request ${asked ? 'sent' : 'not sent'}`,
       );
       await host.waitForTimeout(8000);
+      const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
       const hostLines = linesAfter(await syncLogOf(host), syncFollowUp.hostAt.seq);
-      const received = hostLines.findIndex((l) => /received socket sync-request-full/.test(l));
       // Reached, on any engine: after the host took the socket answer's state
       // at F, a replay starts at or before F and rewrites it. With the fix the
       // host also logs SYNC-FOLLOW-UP-NEEDED; without it nothing is watched,
       // so only the replay shows it. Stopping on it keeps that answer the last
       // one applied, where the frames compared start: an engine without the
       // fix then shows the split instead of trying again past it.
-      const socketEvidence = socketFollowUpEvidence(hostLines);
+      syncFollowUp.socketReceiveSeq = record?.receiveSeq ?? null;
+      const socketEvidence = socketFollowUpEvidence(hostLines, syncFollowUp.socketReceiveSeq);
       // `owed`: reached once the request was delivered with a replay in
       // flight (any engine records it). A safe host waits before answering.
-      const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
       syncFollowUp.releasedInReplay = (record?.replayDepth ?? 0) > 0;
       syncFollowUp.socketRequestId = record?.requestId ?? null;
-      syncFollowUp.watched = owedMode ? received >= 0 && syncFollowUp.releasedInReplay : socketEvidence.reached;
+      syncFollowUp.watched = owedMode
+        ? socketEvidence.received >= 0 && syncFollowUp.releasedInReplay
+        : socketEvidence.reached;
       await guest.evaluate((n) => {
         window.__knReleaseInputs();
         window.__knInputOverride = () => n;
@@ -6197,14 +6199,10 @@ const syncFollowUpReport = (() => {
   );
   // With `socket`, the answer under test is the one to the socket request.
   const viaSocket = SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed';
-  const socketReceived = viaSocket ? at(hostLines, /received socket sync-request-full/) : 0;
-  const watch = viaSocket
-    ? socketFollowUpEvidence(hostLines).watch
-    : socketReceived < 0
-      ? -1
-      : at(hostLines, /SYNC-FOLLOW-UP-WATCH /, socketReceived);
+  const socketEvidence = viaSocket ? socketFollowUpEvidence(hostLines, syncFollowUp.socketReceiveSeq ?? null) : null;
+  const socketReceived = socketEvidence?.received ?? 0;
+  const watch = socketEvidence?.watch ?? at(hostLines, /SYNC-FOLLOW-UP-WATCH /);
   const after = (re) => (watch < 0 ? -1 : at(hostLines, re, watch));
-  const socketEvidence = viaSocket ? socketFollowUpEvidence(hostLines) : null;
   const needed = viaSocket ? (socketEvidence.needed ?? -1) : after(/SYNC-FOLLOW-UP-NEEDED /);
   const skipped = viaSocket ? (socketEvidence.skipped ?? -1) : after(/SYNC-FOLLOW-UP-SKIPPED /);
   // The watch is logged as its state is taken, just after its dispatch: a

@@ -1,6 +1,9 @@
 export function sameResyncSidecars(read, apply) {
+  return read.fp === apply.fp && samePayload(read, apply);
+}
+
+function samePayload(read, apply) {
   return (
-    read.fp === apply.fp &&
     read.hle === apply.hle &&
     read.hleBytes === apply.hleBytes &&
     JSON.stringify(read.words) === JSON.stringify(apply.words)
@@ -20,7 +23,7 @@ function complete(state) {
   );
 }
 
-export function verifyResyncSidecars(reads, applies, lines, source, minimum) {
+export function verifyResyncSidecars(reads, applies, lines, source, minimum, { requestId, socketSends } = {}) {
   const verified = [];
   const failures = [];
   const seen = new Set();
@@ -39,12 +42,16 @@ export function verifyResyncSidecars(reads, applies, lines, source, minimum) {
     const resync = Number(applied[1]);
     const frame = Number(applied[2]);
     const sources = pending.map((stage) => stage.source);
+    const answerFor = pending[0]?.answerFor;
     pending = [];
-    const host = reads.filter((read) => read.frame === frame);
+    const sent = socketSends?.[verified.length + failures.length];
+    const host = reads.filter((read) => read.frame === frame && (!sent || samePayload(read, sent)));
     const guest = applies.filter((apply) => apply.resync === resync && apply.frame === frame);
     let reason;
     if (seen.has(resync)) reason = 'repeated apply';
     else if (sources.length !== 1 || sources[0] !== source) reason = 'unproven transport';
+    else if (requestId !== undefined && answerFor !== requestId) reason = 'different request';
+    else if (socketSends && (!sent || sent.frame !== frame || sent.answerFor !== answerFor)) reason = 'unpaired send';
     else if (!host.length || guest.length !== 1) reason = 'unpaired apply';
     else if (!host.every(complete) || !complete(guest[0])) reason = 'incomplete sidecars';
     else if (!host.every((read) => sameResyncSidecars(host[0], read))) reason = 'conflicting host reads';
@@ -52,17 +59,28 @@ export function verifyResyncSidecars(reads, applies, lines, source, minimum) {
 
     seen.add(resync);
     if (reason) failures.push({ resync, frame, reason, sources });
-    else verified.push({ resync, frame });
+    else verified.push({ resync, frame, answerFor });
+  }
+  if (socketSends && verified.length + failures.length < socketSends.length) {
+    failures.push({ reason: 'send was not applied' });
   }
   return { source, minimum, verified, failures, passed: verified.length >= minimum && failures.length === 0 };
 }
 
 // Bind the answer to the socket send's frame, not an earlier queued DC watch.
-export function socketFollowUpEvidence(lines) {
-  const received = lines.findIndex((line) => /received socket sync-request-full/.test(line));
-  if (received < 0) return { watch: -1, reached: false };
-  const sent = lines.findIndex((line, i) => i > received && /socket sync sent to slot=.*frame=\d+/.test(line));
-  if (sent < 0) return { watch: -1, reached: false };
+export function socketFollowUpEvidence(lines, receiveSeq) {
+  const received = lines.findIndex(
+    (line) =>
+      /received socket sync-request-full/.test(line) &&
+      (receiveSeq === undefined || Number(line.split('\t')[0]) === receiveSeq),
+  );
+  if (received < 0) return { received: -1, watch: -1, reached: false };
+  const nextRequest = lines.findIndex((line, i) => i > received && /received socket sync-request-full/.test(line));
+  const requestEnd = nextRequest < 0 ? lines.length : nextRequest;
+  const sent = lines.findIndex(
+    (line, i) => i > received && i < requestEnd && /socket sync sent to slot=.*frame=\d+/.test(line),
+  );
+  if (sent < 0) return { received, watch: -1, reached: false };
   const frame = Number(/socket sync sent to slot=.*frame=(\d+)/.exec(lines[sent])[1]);
   const watches = lines
     .map((line, i) => ({ i, match: /SYNC-FOLLOW-UP-WATCH target=(\S+) frame=(\d+)/.exec(line) }))
@@ -81,17 +99,17 @@ export function socketFollowUpEvidence(lines) {
     const reached =
       reads.length === 1 &&
       lines
-        .slice(reads[0].i + 1)
+        .slice(reads[0].i + 1, requestEnd)
         .some(
           (line) =>
             /C-REPLAY start: depth=[1-9]/.test(line) && Number((line.split('\t')[2] || '').replace('f=', '')) <= frame,
         );
-    return { watch: -1, reached };
+    return { received, watch: -1, reached };
   }
-  if (watches.length !== 1) return { watch: -1, reached: false };
+  if (watches.length !== 1) return { received, watch: -1, reached: false };
   const { i: watch, match } = watches[0];
   const nextWatch = lines.findIndex((line, i) => i > watch && /SYNC-FOLLOW-UP-WATCH /.test(line));
-  const end = nextWatch < 0 ? lines.length : nextWatch;
+  const end = nextWatch < 0 ? requestEnd : Math.min(nextWatch, requestEnd);
   const eventAt = (kind) =>
     lines.findIndex((line, i) => {
       if (i <= watch || i >= end) return false;
@@ -109,5 +127,5 @@ export function socketFollowUpEvidence(lines) {
         (line) =>
           /C-REPLAY start: depth=[1-9]/.test(line) && Number((line.split('\t')[2] || '').replace('f=', '')) <= frame,
       );
-  return { watch, needed, skipped, reached: needed >= 0 || rewritten };
+  return { received, watch, needed, skipped, reached: needed >= 0 || rewritten };
 }

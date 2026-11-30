@@ -1,11 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { resyncExtrasProbeInitScript } from './resync-extras-probe.mjs';
 import { socketFollowUpEvidence, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
 import { reportSocketFollowUp } from './socket-follow-up-mesh.mjs';
 
 const state = (frame) => ({ frame, fp: 18, words: Array(18).fill(0), hle: 'abcd', hleBytes: 9120 });
 const ready = (source) => `resync ready (full, 824KB wire, source=${source}, answerFor=1)`;
 const applied = (id, frame) => `sync #${id} applied (frame ${frame} -> ${frame}, next in 120f)`;
+
+test('socket probe records the outgoing sidecars and request with a digest of the HLE bytes', () => {
+  const window = {};
+  runInNewContext(`(${resyncExtrasProbeInitScript})(null)`, { window, atob, setInterval: () => {} });
+  const probe = window.__knResyncExtras;
+  probe.recordSocketSend({ frame: 40, requestId: 7, targetSid: 'p2', hiddenWords: Array(18).fill(3), hle: 'AAH/' });
+  const sent = probe.socketSends[0];
+  assert.equal(sent.frame, 40);
+  assert.equal(sent.answerFor, 7);
+  assert.equal(sent.targetSid, 'p2');
+  assert.deepEqual(sent.words, Array(18).fill(3));
+  assert.equal(sent.hle, 'afaf581f');
+  assert.equal(sent.hleBytes, 3);
+});
 
 test('requires two complete socket applies, including a later apply at the same frame', () => {
   const host = [state(40), state(40)];
@@ -17,8 +33,8 @@ test('requires two complete socket applies, including a later apply at the same 
   const run = verifyResyncSidecars(host, guest, lines, 'socket', 2);
   assert.equal(run.passed, true);
   assert.deepEqual(run.verified, [
-    { resync: 3, frame: 40 },
-    { resync: 4, frame: 40 },
+    { resync: 3, frame: 40, answerFor: 1 },
+    { resync: 4, frame: 40, answerFor: 1 },
   ]);
   assert.equal(verifyResyncSidecars(host, guest, lines.slice(0, 2), 'socket', 2).passed, false);
   const repeated = [ready('socket'), applied(3, 40), ready('socket'), applied(3, 40)];
@@ -77,9 +93,9 @@ test('socket evidence ignores the previous DC watch and its needed event', () =>
     '6\t6\tf=3803\tsocket sync sent to slot=1: full frame=3800',
     '7\t7\tf=3804\tSYNC-FOLLOW-UP-SKIPPED target=guest frame=3800 request=3',
   ];
-  assert.deepEqual(socketFollowUpEvidence(lines), { watch: 3, needed: -1, skipped: 6, reached: false });
+  assert.deepEqual(socketFollowUpEvidence(lines), { received: 0, watch: 3, needed: -1, skipped: 6, reached: false });
   lines.push('8\t8\tf=3804\tSYNC-FOLLOW-UP-NEEDED target=guest frame=3800 delay=2: differed');
-  assert.deepEqual(socketFollowUpEvidence(lines), { watch: 3, needed: 7, skipped: 6, reached: true });
+  assert.deepEqual(socketFollowUpEvidence(lines), { received: 0, watch: 3, needed: 7, skipped: 6, reached: true });
 });
 
 test('the affected no-watch build still records a replay of its socket answer', () => {
@@ -89,7 +105,23 @@ test('the affected no-watch build still records a replay of its socket answer', 
     '3\t3\tf=42\tsocket sync sent to slot=1: full frame=40',
     '4\t4\tf=39\tC-REPLAY start: depth=1',
   ];
-  assert.deepEqual(socketFollowUpEvidence(lines), { watch: -1, reached: true });
+  assert.deepEqual(socketFollowUpEvidence(lines), { received: 0, watch: -1, reached: true });
+});
+
+test('socket evidence selects the request delivered by the fixture', () => {
+  const lines = [
+    '1\t1\tf=30\treceived socket sync-request-full from guest',
+    '2\t2\tf=30\thost kn_sync_read: 8204KB',
+    '3\t3\tf=32\tsocket sync sent to slot=1: full frame=30',
+    '4\t4\tf=40\treceived socket sync-request-full from guest',
+    '5\t5\tf=40\tSYNC-FOLLOW-UP-WATCH target=guest frame=40 delay=2 owed=0: sent unconfirmed',
+    '6\t6\tf=40\thost kn_sync_read: 8204KB',
+    '7\t7\tf=42\tsocket sync sent to slot=1: full frame=40',
+    '8\t8\tf=39\tSYNC-FOLLOW-UP-NEEDED target=guest frame=40 delay=2: differed',
+  ];
+  assert.equal(socketFollowUpEvidence(lines, 1).reached, false);
+  assert.deepEqual(socketFollowUpEvidence(lines, 4), { received: 3, watch: 4, needed: 7, skipped: -1, reached: true });
+  assert.equal(socketFollowUpEvidence(lines, null).reached, false);
 });
 
 test('a dropped request cannot clear multiple ambiguous stages with that id', () => {
@@ -106,11 +138,15 @@ test('mesh evidence binds both applies and the replay to the original socket rec
     guestAt: 0,
     requesterSid: 'p2',
     requestId: 7,
+    socketSendsBefore: 0,
     tag: 45,
     gate: { failedBefore: 0, frames: [45], releasedAt: 123, held: 2 },
     failedAfter: 0,
     firstApply: first,
   };
+  const original = state(50);
+  const updated = { ...state(50), fp: 19, hle: '4321', words: [1, ...Array(17).fill(0)] };
+  const socketSends = [original, updated].map((read) => ({ ...read, targetSid: 'p2', answerFor: 7 }));
   const host = {
     sync: sync([
       '0\tf=45\treceived socket sync-request-full from p2',
@@ -120,7 +156,7 @@ test('mesh evidence binds both applies and the replay to the original socket rec
       '0\tf=56\tcoord sync dispatch: 1 guest(s) at frame 56 (1 over the socket)',
       '0\tf=56\tsocket sync sent to slot=1: full frame=50',
     ]),
-    resyncExtras: { stillWrapped: true, reads: [state(50), state(50)] },
+    resyncExtras: { stillWrapped: true, reads: [original, updated], socketSends },
   };
   const guest = {
     sync: sync([
@@ -134,8 +170,8 @@ test('mesh evidence binds both applies and the replay to the original socket rec
     resyncExtras: {
       stillWrapped: true,
       applies: [
-        { ...state(50), resync: 3 },
-        { ...state(50), resync: 4 },
+        { ...original, resync: 3 },
+        { ...updated, resync: 4 },
       ],
     },
   };
@@ -146,6 +182,19 @@ test('mesh evidence binds both applies and the replay to the original socket rec
   assert.equal(good.recoveredAt, 63);
   assert.equal(report({ ...fault, firstApply: guest.sync.split('\n')[0] }, host, guest).passed, false);
   assert.equal(report(fault, { ...host, sync: host.sync.replace('target=p2', 'target=p3') }, guest).passed, false);
-  assert.equal(report(fault, host, { ...guest, sync: guest.sync.replace('answerFor=7', 'answerFor=8') }).passed, false);
+  const swappedRequest = guest.sync.split('\n');
+  swappedRequest[4] = `5\t${readyFor(8)}`;
+  swappedRequest.push(`7\t${readyFor(7)}`);
+  const differentRequest = { ...guest, sync: swappedRequest.join('\n') };
+  const unrelated = report(fault, host, differentRequest);
+  assert.equal(unrelated.passed, false);
+  assert.deepEqual(
+    unrelated.verified.failures.map(({ reason }) => reason),
+    ['different request'],
+  );
+  const reversed = { ...host, resyncExtras: { ...host.resyncExtras, socketSends: socketSends.toReversed() } };
+  assert.equal(report(fault, reversed, guest).passed, false);
+  const extra = { ...host, resyncExtras: { ...host.resyncExtras, socketSends: [...socketSends, socketSends[0]] } };
+  assert.equal(report(fault, extra, guest).passed, false);
   assert.equal(report({ ...fault, failedAfter: 1 }, host, guest).passed, false);
 });
