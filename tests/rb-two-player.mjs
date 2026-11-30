@@ -836,6 +836,7 @@ if (BENCH_DELAY_FIXTURE && BENCH_DELAY_POLICY !== 'shadow' && BENCH_DELAY_POLICY
 }
 const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
 const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
+const BENCH_REORDER_FAST = process.env.BENCH_REORDER_FAST === '1';
 const FAST_BURST_LENGTH = Number(process.env.BENCH_FAST_BURST_LENGTH || 1);
 const ORDERED_HOLD_EVERY = Number(process.env.BENCH_ORDERED_HOLD_EVERY || 0);
 const ORDERED_HOLD_MS = Number(process.env.BENCH_ORDERED_HOLD_MS || 0);
@@ -2049,6 +2050,7 @@ const mkPage = async (
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
     measureArrival: NETWORK_BASELINE,
     forceRelay: BENCH_PACKET_RELAY,
+    reorderFast: BENCH_REORDER_FAST,
     inputFault: INPUT_FAULT
       ? {
           seed: (NETWORK_SEED ^ 0x517c6f21) + Number(name === 'guest'),
@@ -2506,6 +2508,7 @@ const install = async (p, role) => {
           return {
             rtt: { samples: samples.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95) },
             delay: hud.delay,
+            fastJitterOvertakes: window.__knLink?.stats.byLabel['rollback-input']?.reordered ?? 0,
             rollbacks: info.rollback?.rollbacks ?? null,
             failedRollbacks: hud.failedRollbacks,
             resyncs: info.resyncCount,
@@ -5264,6 +5267,7 @@ const networkBaselineOf = (peer, fps) => {
   const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
   return {
     ...(BENCH_ARRIVAL_DEADLINES && { arrivalDeadlines: peer.networkBaseline.arrivalDeadlines }),
+    fastJitterOvertakes: BENCH_REORDER_FAST ? delta('fastJitterOvertakes') : undefined,
     rttStart: start.rtt,
     rttEnd: end.rtt,
     delayFrames: end.delay,
@@ -6374,6 +6378,7 @@ const baselineFailed =
       (BENCH_FRAME_DELAY !== null && peer.delayFrames !== BENCH_FRAME_DELAY) ||
       (BENCH_TRANSPORT !== null && peer.transport !== BENCH_TRANSPORT) ||
       (ORDERED_HOLD_MS > 0 && !peer.inputFault?.orderedHeld) ||
+      (BENCH_REORDER_FAST && peer.transport !== 'reliable' && !peer.fastJitterOvertakes) ||
       (FAST_LOSS_RATE > 0 && peer.transport === 'dual' && !peer.inputFault?.fastDropped) ||
       (INPUT_FAULT && BENCH_TRANSPORT === 'reliable' && peer.inputFault?.fastSent !== 0),
   );

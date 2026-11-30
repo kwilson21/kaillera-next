@@ -49,7 +49,7 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
 }
 
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay },
+  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
@@ -60,8 +60,7 @@ export const networkInitScript = (
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
   // at LINK_KBPS (no limit when 0), then delayed LAT ms + up to JITTER ms.
-  // Jitter never reorders a channel: real SCTP data channels deliver in
-  // order, and chunked transfers (compressed save states) rely on it.
+  // The optional fast-input profile permits overtaking only on the negotiated unordered channel.
   const orig = RTCDataChannel.prototype.send;
   const net = createLinkSchedule({
     kbps,
@@ -177,7 +176,7 @@ export const networkInitScript = (
     }
     let l = links.get(owner);
     if (!l) links.set(owner, (l = { link: net.link(), timer: null, dcs: [] }));
-    ch = net.channel(l.link, dc.label);
+    ch = net.channel(l.link, dc.label, !(reorderFast && dc.label === 'rollback-input' && dc.ordered === false));
     ch.pumped = l;
     l.dcs.push([dc, ch]);
     channels.set(dc, ch);
@@ -658,8 +657,17 @@ export const networkInitScript = (
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
 export const addNetworkInitScript = (
   ctx,
-  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false, forceRelay = false },
+  {
+    lat,
+    jitter,
+    kbps = 0,
+    seed = null,
+    inputFault = null,
+    measureArrival = false,
+    forceRelay = false,
+    reorderFast = false,
+  },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
   });

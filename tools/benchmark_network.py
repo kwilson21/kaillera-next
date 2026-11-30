@@ -30,6 +30,7 @@ PROFILES = {
     "high-latency": {"LAT": "95", "JITTER": "35"},
     "tail-jitter": {"LAT": "30", "JITTER": "90"},
     "wide-jitter": {"LAT": "38", "JITTER": "94"},
+    "unordered-jitter": {"LAT": "38", "JITTER": "94", "BENCH_REORDER_FAST": "1"},
     "isolated-loss": {"LAT": "50", "JITTER": "20", "BENCH_FAST_LOSS_RATE": "0.10"},
     "burst-loss": {
         "LAT": "50",
