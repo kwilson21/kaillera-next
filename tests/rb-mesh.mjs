@@ -44,6 +44,9 @@
  *   (INPUT-ASK-PUSH-FOLLOWUP), that settles (`kind=follow-up`), nobody is
  *   dropped, and every guest's hashes match the host's, at least 60 frames
  *   of them after recovery.
+ * SOCKET_FOLLOW_UP=1 (PLAYERS=3): P2 applies a socket snapshot, then P3's
+ *   held input changes it. Require a second socket apply for the same
+ *   request, matching native sidecars, and finalized hashes after recovery.
  * MISSING_RECIPIENT_PERMANENT=1 (PLAYERS=4): fail every transfer on the
  *   original target channel; require three attempts, notified removal, normal
  *   late rejoin and clean post-rejoin hashes. Full historical oracle stays strict.
