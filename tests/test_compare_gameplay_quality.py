@@ -98,7 +98,14 @@ def test_missing_or_inequivalent_workload_never_passes():
 
 @pytest.mark.parametrize(
     "flag",
-    ["arrival_deadlines", "execution_timing", "composited_frames", "neural_prediction"],
+    [
+        "arrival_deadlines",
+        "execution_timing",
+        "composited_frames",
+        "neural_prediction",
+        "startup_fixture",
+        "exclusive",
+    ],
 )
 def test_optional_settings_are_part_of_workload_identity(flag):
     a, b = matrix(), matrix()
