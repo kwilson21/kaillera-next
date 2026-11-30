@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from compare_gameplay_quality import BOUNDS, compare
+from compare_gameplay_quality import BOUNDS, INPUT_LATENCY_BOUNDS, compare
 
 
 def evaluate(cases, directory):
@@ -24,7 +24,7 @@ def evaluate(cases, directory):
         targets = set()
         for target in expected:
             key = (target["profile"], target["config"], target["role"], target["component"])
-            if key[2] not in ("host", "guest") or key[3] not in BOUNDS:
+            if key[2] not in ("host", "guest") or key[3] not in (BOUNDS.keys() | INPUT_LATENCY_BOUNDS.keys()):
                 raise ValueError(f"{label}: unknown peer or GQI component")
             targets.add(key)
         row = {"id": label, "label": "positive" if targets else "neutral"}
