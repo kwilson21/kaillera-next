@@ -34,7 +34,7 @@ export function createSeededRandom(seed) {
  *   keeps the merged spans of page time its starved messages waited through.
  */
 export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Math.random, starvedMs = 2000 } = {}) {
-  const bytesPerMs = kbps > 0 ? kbps / 8 : Infinity;
+  let bytesPerMs = kbps > 0 ? kbps / 8 : Infinity;
   let seq = 0;
   // maxBacklogBytes: the most bytes ever waiting for their turn on one link.
   const stats = { kbps, messages: 0, bytes: 0, maxBacklogBytes: 0, byLabel: {} };
@@ -129,7 +129,12 @@ export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Mat
     return at;
   };
 
-  return { link, channel, send, take, unsent, queued, wakeAt, stats };
+  // Only messages whose serialization has not started use the new rate.
+  const setRate = (rate) => {
+    bytesPerMs = rate > 0 ? rate / 8 : Infinity;
+    stats.kbps = rate;
+  };
+  return { link, channel, send, take, unsent, queued, wakeAt, setRate, stats };
 }
 
 /**
