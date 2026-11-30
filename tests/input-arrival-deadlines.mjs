@@ -14,7 +14,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
   let previous = null;
   let lastScoredLate = null;
   let armed = false;
-  let valid = true;
+  let discontinuity = null;
   let rtt = null;
   const counts = {
     scored: 0,
@@ -59,7 +59,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
     },
     arm(ping, delay) {
       armed = true;
-      valid = true;
+      discontinuity = null;
       previous = null;
       lastScoredLate = null;
       pending.clear();
@@ -70,9 +70,14 @@ export function createArrivalDeadlineProbe(minimumDelay) {
       rtt = Number.isFinite(ping) && ping >= 0 ? ping : null;
     },
     forward(key, at) {
-      if (!armed || !valid || key < 0) return;
+      if (!armed || discontinuity || key < 0) return;
       if ((previous !== null && key !== previous + 1) || key <= newest - received.length) {
-        valid = false;
+        discontinuity = {
+          reason: previous !== null && key !== previous + 1 ? 'forward discontinuity' : 'receipt history overwritten',
+          previous,
+          key,
+          newestReceipt: newest,
+        };
         return;
       }
       previous = key;
@@ -124,8 +129,13 @@ export function createArrivalDeadlineProbe(minimumDelay) {
         earlierLate: [],
       });
     },
+    incompleteReason() {
+      return (
+        discontinuity ?? (!counts.scored ? { reason: 'no scored first use', lastUse: previous, observations } : null)
+      );
+    },
     summary() {
-      if (!valid || !counts.scored) return null;
+      if (discontinuity || !counts.scored) return null;
       return {
         version: 2,
         horizon,

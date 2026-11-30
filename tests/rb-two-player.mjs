@@ -2708,6 +2708,15 @@ const install = async (p, role) => {
       const m = window.EJS_emulator.gameManager.Module;
       W.arrivalDeadlines = window.__knArrivalDeadlines?.();
       if (W.arrivalDeadlines) {
+        const pre = m._kn_pre_tick;
+        m._kn_pre_tick = function (...args) {
+          const result = pre.apply(this, args);
+          // Native result zero has just selected inputs for this normal tick.
+          if (result === 0 && Number.isInteger(W.arrivalDelay)) {
+            W.arrivalDeadlines.forward(m._kn_get_frame() - W.arrivalDelay, performance.now());
+          }
+          return result;
+        };
         const feed = m._kn_feed_input;
         const remoteSlot = role === 'host' ? 1 : 0;
         m._kn_feed_input = function (slot, frame, ...input) {
@@ -2718,9 +2727,7 @@ const install = async (p, role) => {
       }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {
-        const forward = W.arrivalDeadlines && Number.isInteger(W.arrivalDelay) && m._kn_get_replay_depth() === 0;
         const r = post.apply(this, a);
-        if (forward) W.arrivalDeadlines.forward(r - 1 - W.arrivalDelay, performance.now());
         const idle = (m._kn_get_replay_depth?.() ?? 0) === 0;
         // The page's own lag, max + 1 of the window its engine was armed
         // with (tests/hash-lag.mjs says why); null until it is armed.
@@ -4137,7 +4144,12 @@ const collect = (p, VISUAL_CHECK) =>
         ? {
             start: networkStart,
             gameplayQuality,
-            arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
+            arrivalDeadlines:
+              window.__tp.arrivalDeadlines?.summary() ??
+              (window.__tp.arrivalDeadlines && {
+                scored: 0,
+                incomplete: window.__tp.arrivalDeadlines.incompleteReason(),
+              }),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),

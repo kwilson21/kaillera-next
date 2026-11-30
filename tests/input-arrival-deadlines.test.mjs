@@ -30,15 +30,25 @@ test('excludes warmup, discontinuous use and overwritten receipt windows', () =>
   warm(p);
   p.forward(7, 160);
   assert.equal(p.summary(), null);
+  assert.equal(p.incompleteReason().reason, 'no scored first use');
   p.forward(9, 190);
   p.forward(10, 200);
   p.forward(11, 220);
   assert.equal(p.summary(), null);
+  assert.deepEqual(p.incompleteReason(), { reason: 'forward discontinuity', previous: 7, key: 9, newestReceipt: 9 });
   const q = createArrivalDeadlineProbe(1);
   warm(q);
   q.arrival(300, 1000);
   q.forward(10, 1000);
   assert.equal(q.summary(), null);
+  assert.deepEqual(q.incompleteReason(), {
+    reason: 'receipt history overwritten',
+    previous: null,
+    key: 10,
+    newestReceipt: 300,
+  });
+  q.arm(35, 4);
+  assert.equal(q.incompleteReason().reason, 'no scored first use');
 });
 
 test('compares one and two earlier first uses for the exact same scored inputs', () => {
