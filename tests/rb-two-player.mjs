@@ -709,6 +709,7 @@
 
  */
 import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
+import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -895,6 +896,11 @@ const START_SILENT = process.env.START_SILENT === '1';
 const START_HIDDEN = process.env.START_HIDDEN === '1';
 const START_LOST = process.env.START_LOST === '1' || START_HIDDEN;
 const DROP_PEER_MS = Number(process.env.DROP_PEER_MS || 0);
+const BENCH_RECONNECT_TIMING = process.env.BENCH_RECONNECT_TIMING === '1';
+if (BENCH_RECONNECT_TIMING && !(NETWORK_BASELINE && MODE === 'rollback' && DROP_PEER_MS > 0)) {
+  throw new Error('BENCH_RECONNECT_TIMING needs a loopback Rollback peer reconnect trial');
+}
+let reconnectInputTiming = null;
 const DROP_PEER_NO_CLOSE = process.env.DROP_PEER_NO_CLOSE === '1';
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
@@ -1771,8 +1777,12 @@ const resyncExtrasProbeInitScript = () => {
     });
     around('_kn_set_frame', (call, args) => {
       if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
+      const audit = wrote && window.__tp?.captureReconnectRewind;
+      const before = audit ? m._kn_get_frame() : null;
       wrote = false;
-      return call(...args);
+      const result = call(...args);
+      if (audit && m._kn_get_frame() === args[0]) audit(before, args[0]);
+      return result;
     });
     P.wrapped = true;
   };
@@ -2718,6 +2728,7 @@ const install = async (p, role) => {
 };
 await install(host, 'host');
 await install(guest, 'guest');
+if (BENCH_RECONNECT_TIMING) await Promise.all([host, guest].map((page) => page.evaluate(installReconnectHashAudit)));
 
 // #62 repro: click through the toolbar "more" menu into the feedback form
 // and back out. Fire-and-forget from setTimeout callers below — a click
@@ -3095,6 +3106,14 @@ if (inBattle) {
       DROP_PEER_MS + DROP_PEER_RECOVER_MS + 30000,
     );
     console.log(`DROP_PEER_MS: guest resynced after the reconnect: ${reconnected} (${Date.now() - started} ms)`);
+    if (BENCH_RECONNECT_TIMING && reconnected) {
+      // The receiver may apply in the same task as the first input; allow one forward tick.
+      await host.waitForTimeout(80);
+      const [hostTiming, guestTiming] = await Promise.all(
+        [host, guest].map((page) => page.evaluate(readReconnectInputTiming)),
+      );
+      reconnectInputTiming = { host: hostTiming, guest: guestTiming };
+    }
     await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
     if (CATCH_UP_HOLE_MS > 0)
       dropPeer.holeDropped = await host.evaluate(() => window.__knInputsDroppedAfterOpen.slice());
@@ -4031,6 +4050,7 @@ const collect = (p, VISUAL_CHECK) =>
     const sync = window.NetplayRollback.exportSyncLog?.() || '';
     return {
       hashes: window.__tp.hashes,
+      reconnectRewinds: window.__tp.reconnectRewinds,
       // The lag this page read its hashes at, and each time its engine was
       // armed (tests/hash-lag.mjs).
       hashLag: window.__knHashLag ?? null,
@@ -5206,6 +5226,7 @@ const networkBaselineOf = (peer, fps) => {
   };
 };
 const summary = {
+  ...(BENCH_RECONNECT_TIMING && { reconnectInputTiming }),
   room,
   mode: MODE,
   // Lockstep: each page logged that it predicts nothing, and how often a
@@ -5417,6 +5438,11 @@ if (RESYNC_FAULT) summary[RESYNC_ONE_BACK ? 'resyncOneBack' : 'resyncSameFrame']
 if (unansweredSocketResyncReport) summary.unansweredSocketResync = unansweredSocketResyncReport;
 summary.resyncExtras = resyncExtrasReport;
 fs.writeFileSync(`${OUT}/hashes.json`, JSON.stringify({ H: H.hashes, G: G.hashes }));
+if (BENCH_RECONNECT_TIMING)
+  fs.writeFileSync(
+    `${OUT}/reconnect-rewinds.json`,
+    JSON.stringify({ host: H.reconnectRewinds, guest: G.reconnectRewinds }),
+  );
 fs.writeFileSync(`${OUT}/summary.json`, JSON.stringify(summary, null, 1));
 console.log(JSON.stringify(summary, null, 1));
 const recoveryNote = frozenRecoveryNote(
@@ -6293,8 +6319,12 @@ const browserQualityShadowFailed =
     shadowReportSent ||
     [H.sync, G.sync].some(containsShadowGrade));
 if (browserQualityShadowFailed) console.log('BENCH_QUALITY_SHADOW: expected only a temporary host grade');
+const reconnectInputTimingFailed =
+  BENCH_RECONNECT_TIMING && !(reconnectInputTiming?.host && reconnectInputTiming.guest);
+if (reconnectInputTimingFailed) console.log('BENCH_RECONNECT_TIMING requires both reset-to-first-use windows');
 const failed =
   browserQualityShadowFailed ||
+  reconnectInputTimingFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
   executionTimingFailed ||

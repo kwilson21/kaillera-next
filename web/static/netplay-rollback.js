@@ -11687,6 +11687,7 @@
     // Host: the number a guest sent ahead of its next request on this
     // channel. It lives and dies with the channel.
     let syncRequestIdNext = 0;
+    const inputTimeline = _reconnectInputTimeline();
 
     const onOpen = () => {
       const peer = _peers[remoteSid];
@@ -11781,6 +11782,7 @@
         // before they could clear it (the runaway).
         if (peer.slot !== null && peer.slot !== undefined) {
           resetPeerState(peer.slot, 'reconnect', { peer, sid: remoteSid });
+          _sendReconnectInputHistory(peer, ch, inputTimeline);
         }
         if (_playerSlot !== 0) {
           _lastResyncTime = 0;
@@ -16899,15 +16901,51 @@
     _syncLog(`MATCH-INPUT-CLEAR reason=${reason} local=${localBuffered} remote=${remoteBuffered}`);
   };
 
-  const _buildInputHistoryTail = (ack, max) => {
+  const _buildInputHistoryTail = (ack, max, newest = _frameNum - 1) => {
     const tail = [];
     // A resync can rewind into a previously authored range. Repeat only
     // retained inputs strictly before the packet's own frame.
-    for (const frame of window.KNCore.framesToSendAgain(ack, _frameNum - 1, max)) {
+    for (const frame of window.KNCore.framesToSendAgain(ack, newest, max)) {
       const input = _localInputs[frame];
       if (input !== undefined) tail.push({ ...input, frame });
     }
     return tail;
+  };
+
+  let _reconnectHistory = null;
+  const _reconnectInputTimeline = () => ({ match: KNState.matchId, epoch: _syncQueueEpoch, restore: _resyncCount });
+  const _reconnectHistoryIsCurrent = (scope) =>
+    scope && scope.match === KNState.matchId && scope.epoch === _syncQueueEpoch && scope.restore === _resyncCount;
+  const _recordReconnectInput = () => {
+    if (!_reconnectHistoryIsCurrent(_reconnectHistory) || _reconnectHistory.last + 1 !== _frameNum) {
+      _reconnectHistory = {
+        ..._reconnectInputTimeline(),
+        first: _frameNum,
+        last: _frameNum,
+      };
+      return;
+    }
+    _reconnectHistory.last = _frameNum;
+  };
+
+  const _sendReconnectInputHistory = (peer, ch, timeline) => {
+    if (_phase !== PHASE_RUNNING || !_useCRollback || _rbTransport !== 'reliable') return;
+    if (ch !== peer.dc || ch._knPc !== peer.pc) return;
+    if (!_reconnectHistoryIsCurrent(timeline) || !_reconnectHistoryIsCurrent(_reconnectHistory)) return;
+    // An ordered channel starts empty after reconnect. The first required
+    // input may precede the latest retained frame by the rollback window.
+    const frame = _reconnectHistory.last;
+    if (frame < 0 || frame > _frameNum || _frameNum - frame > 1) return;
+    const input = _localInputs[frame];
+    if (input === undefined) return;
+    const history = _buildInputHistoryTail(_reconnectHistory.first - 1, RB_INPUT_HISTORY_MAX, frame - 1);
+    try {
+      const packet = KNShared.encodeInput(frame, input, -1, history);
+      ch.send(packet.buffer);
+      _syncLog(`reconnect input sent slot=${peer.slot} bytes=${packet.byteLength}`);
+    } catch (_) {
+      // Reconnect state restoration still runs if the channel closed.
+    }
   };
 
   const _sendFrameInput = (peer, inputDc, localInput, ackFrame, redundantTail, nowSend) => {
@@ -19313,6 +19351,7 @@
       _auditRecordLocal(_frameNum, localInput);
       _checkpoint?.journal.witness(_playerSlot, _frameNum, _ownerTuple(localInput));
       if (!joinHoldsOwnInput && !inputSuppressed && _extraInputDelay === 0) {
+        if (_rbTransport === 'reliable' && _useCRollback) _recordReconnectInput();
         _rememberAuthoredOwnerInput(_frameNum, localInput);
       }
     }
