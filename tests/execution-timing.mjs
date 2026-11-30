@@ -1,4 +1,4 @@
-// Injected only by the local two-player benchmark. Chrome emits a renderer
+// Injected by the local Rollback benchmarks. Chrome emits a renderer
 // thread timestamp on User Timing instant marks, independent of elapsed time.
 export function createExecutionTiming(role, captureTiming = false) {
   let armed = false;
@@ -102,13 +102,22 @@ export function summarizeExecutionTrace(events, role, window) {
   let starts = 0;
   let replays = 0;
   const peerEvents = events.filter((e) => e.name.startsWith('kn-execution-' + role + '-')).sort((a, b) => a.ts - b.ts);
+  const owner = peerEvents[0];
   for (const event of peerEvents) {
-    if (!Number.isFinite(event.tts) || !Number.isFinite(event.ts)) return null;
+    if (
+      !Number.isFinite(event.tts) ||
+      !Number.isFinite(event.ts) ||
+      !Number.isInteger(event.pid) ||
+      !Number.isInteger(event.tid) ||
+      event.pid !== owner.pid ||
+      event.tid !== owner.tid
+    )
+      return null;
     if (event.name.endsWith('-start')) {
       starts++;
       start = event;
     } else if (event.name.endsWith('-replay')) {
-      if (!start || event.pid !== start.pid || event.tid !== start.tid || event.tts < start.tts) return null;
+      if (!start || event.tts < start.tts) return null;
       cpuUs += event.tts - start.tts;
       elapsedUs += event.ts - start.ts;
       replays++;
@@ -137,11 +146,18 @@ export function summarizeExecutionTrace(events, role, window) {
 export async function startExecutionTrace(browser, roles = ['host', 'guest']) {
   const client = await browser.newBrowserCDPSession();
   const events = [];
+  const meshThreads = new Map();
+  let sharedMeshThread = false;
   let overflow = false;
   client.on('Tracing.dataCollected', ({ value }) => {
     for (const { name, ph, ts, tts, pid, tid } of value) {
-      if (ph !== 'I' || !/^kn-execution-(host|guest|p[1-4])-(start|replay|(setup|battle)-captured?)$/.test(name))
-        continue;
+      const role = /^kn-execution-(host|guest|p[1-4])-(start|replay|(setup|battle)-captured?)$/.exec(name)?.[1];
+      if (ph !== 'I' || !roles.includes(role)) continue;
+      if (roles.length > 2) {
+        const thread = `${pid}:${tid}`;
+        if (meshThreads.has(thread) && meshThreads.get(thread) !== role) sharedMeshThread = true;
+        meshThreads.set(thread, role);
+      }
       if (events.length < 16384 * roles.length) events.push({ name, ts, tts, pid, tid });
       else overflow = true;
     }
@@ -155,7 +171,7 @@ export async function startExecutionTrace(browser, roles = ['host', 'guest']) {
     return Object.fromEntries(
       roles.map((role, index) => [
         role,
-        dataLossOccurred || overflow ? null : summarizeExecutionTrace(events, role, windows[index]),
+        dataLossOccurred || overflow || sharedMeshThread ? null : summarizeExecutionTrace(events, role, windows[index]),
       ]),
     );
   };

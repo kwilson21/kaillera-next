@@ -366,12 +366,14 @@ if (CANVAS_CADENCE_SLOT !== undefined) {
 const BROWSERS = process.env.BROWSERS?.split(',') ?? Array.from({ length: PLAYERS }, () => 'chromium');
 if (BROWSERS.length !== PLAYERS || BROWSERS.some((name) => name !== 'chromium' && name !== 'webkit'))
   fail('BROWSERS requires one chromium or webkit entry per player');
+const tickProfile = new URLSearchParams(QUERY.replace(/^&/, '')).get('tickProfile') === '1';
 if (
   BENCH_EXECUTION_TIMING &&
   (REMOTE_BROWSER ||
     BROWSERS.some((b) => b !== 'chromium') ||
     !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
-    BATTLE_SEED === null)
+    BATTLE_SEED === null ||
+    !tickProfile)
 ) {
   fail('BENCH_EXECUTION_TIMING needs seeded Chromium players on loopback with tickProfile=1');
 }
@@ -380,7 +382,7 @@ if (
   (REMOTE_BROWSER ||
     BATTLE_SEED === null ||
     !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
-    new URLSearchParams(QUERY.replace(/^&/, '')).get('tickProfile') !== '1')
+    !tickProfile)
 )
   fail('BENCH_GAMEPLAY_QUALITY requires a local seeded mesh with tickProfile=1');
 if (
@@ -2932,10 +2934,13 @@ const uplinkFailed =
       !(uplink.queuedPayloadBytes > 0),
   );
 if (uplinkFailed) console.log('SHARED_UPLINK_KBPS requires active traffic on mapped mesh connections');
+const executionTimingFailed = BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer);
+if (executionTimingFailed)
+  console.log('BENCH_EXECUTION_TIMING requires complete renderer-thread timing for every player');
 const failed =
   uplinkFailed ||
   qualityFailed ||
-  (BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer)) ||
+  executionTimingFailed ||
   dropLinkProblems.length > 0 ||
   missingProblems.length > 0 ||
   removedInputProblems.length > 0 ||

@@ -260,6 +260,8 @@ def mesh_observations(summary):
     result = {key: summary.get(key) for key in fields}
     result["sharedUplinkKbps"] = summary.get("sharedUplinkKbps", 0)
     result["sharedUplinks"] = summary.get("sharedUplinks", [])
+    if "executionTiming" in summary:
+        result["executionTiming"] = summary["executionTiming"]
     for group, keys in (
         ("pairs", ("slot", "battleFramesCompared", "battleSpan", "gameplayMismatches", "gameStateMismatches")),
         ("battlePerformance", ("slot", "frames", "seconds", "qualityRecovery", "gameplayQuality")),
@@ -376,6 +378,14 @@ def mesh_metrics(report, trial):
         ):
             raise ValueError("Incomplete mesh battle window or match recovery")
         metrics[role] = {"gameplayQuality": q, "windowMs": peer["seconds"] * 1000, **peer["qualityRecovery"]}
+    if report.get("execution_timing"):
+        timing = mesh.get("executionTiming")
+        names = tuple(f"p{slot + 1}" for slot in range(players))
+        if not isinstance(timing, dict) or set(timing) != set(names) or any(
+            not isinstance(timing[name], dict) for name in names
+        ):
+            raise ValueError("Incomplete mesh execution timing")
+        metrics["executionTiming"] = {role: timing[name] for role, name in zip(roles, names, strict=True)}
     return metrics
 
 
@@ -581,7 +591,6 @@ def main() -> int:
                     args.arrival_deadlines,
                     args.input_timing,
                     args.startup_fixture,
-                    args.execution_timing,
                     args.mixed_battle,
                     args.composited_frames,
                     args.neural_prediction,
