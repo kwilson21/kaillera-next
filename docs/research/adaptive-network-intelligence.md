@@ -230,6 +230,15 @@ The simulator reuses the classifier's link scenarios. For each later window it c
 
 The all-late-input bound admitted zero reductions in 700 development windows, so a learned policy could only reproduce Auto. A sensitivity run priced one in four late inputs as replay work, with the same deadline and timeout gates. This gave the learners 225 development windows with savings. On the held-out families, the lookup saved one frame in 35 windows without exceeding that proxy budget. Regression exceeded it on 45 of 130 changes, and the deterministic rule exceeded it on 25 of 30 changes. Both replay assumptions are synthetic. Their different results show why the learned candidates need real match comparison before rollout.
 
+```sh
+node tools/simulate_network_quality.mjs --compare-startup-probes --fast-frame-gaps > /tmp/kn-startup-data.json
+python3 tools/evaluate_network_delay.py /tmp/kn-startup-data.json --out /tmp/kn-startup-result.json
+```
+
+The startup screen draws two independent sets of 20 RTT samples for each held-out link. It compares Auto's filtered maximum with the filtered 90th and 95th percentiles, capping any reduction at two frames. Repeatability counts each match once. The replay and deadline checks use the first draw on the original simulated arrivals.
+
+Auto chose different delays in 26 of 140 non-device pairs. The start-only rule differed in 27 pairs, and each percentile differed in 39. Under the one-in-four replay assumption, p90 exceeded the simulated budget in 91 of 245 changes and p95 in 21 of 95. Neither percentile improved repeatability or passed the replay screen. Keep both out of browser trials.
+
 ## Classifier qualification experiment
 
 The loopback harness separates an early observation from a later engine outcome. The paired windows use the same page clock and a fixed reference of four frames with dual input. The candidates use earlier RTT and arrival-gap quantiles, step cost and, for the pacing comparison, forward progress. The later window measures actual replay depth, forward progress, input stall, timeout and resync. Counter resets, missing coverage and failed integrity runs are excluded. Explicit guest CPU controls are scored separately as abstentions.
