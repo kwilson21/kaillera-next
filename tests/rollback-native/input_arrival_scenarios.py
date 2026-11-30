@@ -130,10 +130,11 @@ def choose_window(rng, guided):
     return case, choose
 
 
-def arrival_campaign(lib, seed, trials, guided):
+def arrival_campaign(lib, seed, trials, guided, *, first_only=False):
     rng = random.Random(seed)
     findings = {}
     start_time = time.process_time()
+    ordinal = 0
     for ordinal in range(1, trials + 1):
         case, choose = choose_window(rng, guided and ordinal % 4 != 0)
         resolved, failed = play(lib, case, choose)
@@ -148,10 +149,15 @@ def arrival_campaign(lib, seed, trials, guided):
                 "cpu_seconds_to_discovery": discovery_time,
                 "window": asdict(resolved),
             }
+            if first_only:
+                if play(lib, resolved)[1] != failed:
+                    raise ValueError("minimized arrival finding did not replay")
+                break
     return {
         "family": "arrivals",
         "seed": seed,
         "trials": trials,
+        "executed_trials": ordinal,
         "selection": "ring-reuse" if guided else "uniform",
         "cpu_seconds": time.process_time() - start_time,
         "findings": findings,
