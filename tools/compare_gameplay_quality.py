@@ -88,6 +88,11 @@ def compare(before, after):
         k not in before or k not in after or before[k] != after[k] for k in identity
     ):
         raise ValueError("The device, harness, fixtures or requested workloads differ")
+    # Older manifests predate these optional observers and ran without them.
+    for flag in ("arrival_deadlines", "execution_timing"):
+        a, b = before.get(flag, False), after.get(flag, False)
+        if not isinstance(a, bool) or not isinstance(b, bool) or a != b:
+            raise ValueError(f"The requested {flag} tracing workloads differ")
     if len(set(before["seeds"])) < 3:
         raise ValueError(
             "At least three distinct paired seeds are required per workload"

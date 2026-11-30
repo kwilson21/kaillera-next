@@ -93,3 +93,16 @@ def test_missing_or_inequivalent_workload_never_passes():
         change(b)
         with pytest.raises(ValueError):
             quality.compare(a, b)
+
+
+@pytest.mark.parametrize("flag", ["arrival_deadlines", "execution_timing"])
+def test_optional_observers_are_part_of_workload_identity(flag):
+    a, b = matrix(), matrix()
+    b[flag] = False
+    assert quality.compare(a, b)["status"] == "pass"
+    for invalid in (True, None, 0):
+        b[flag] = invalid
+        with pytest.raises(ValueError, match=flag):
+            quality.compare(a, b)
+    a[flag] = b[flag] = True
+    assert quality.compare(a, b)["status"] == "pass"
