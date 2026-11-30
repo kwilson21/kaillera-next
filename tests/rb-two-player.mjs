@@ -707,6 +707,7 @@
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
 
  */
+import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
@@ -1494,8 +1495,10 @@ if (CLICK_DURING_BATTLE && !(BATTLE_SECONDS > 15)) {
   process.exit(1);
 }
 
-// The play page's TypeScript must be this tree's, built and served (bundle-check.mjs).
-await requireCurrentBundle(fileURLToPath(new globalThis.URL('..', import.meta.url)), URL);
+// Release comparisons hold the harness fixed and verify the bundle against the served release checkout.
+const engineRoot =
+  (NETWORK_BASELINE && process.env.KN_BENCH_ENGINE_ROOT) || fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(engineRoot, URL);
 
 fs.mkdirSync(OUT, { recursive: true });
 const room = 'TP' + Math.random().toString(36).slice(2, 8).toUpperCase();
@@ -2419,6 +2422,7 @@ const install = async (p, role) => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
+        if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -3936,6 +3940,7 @@ const collect = (p, VISUAL_CHECK) =>
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
     };
+    const gameplayQuality = window.NetplayRollback.getGameplayQuality?.();
     const m = window.EJS_emulator.gameManager.Module;
     let visual = null;
     if (VISUAL_CHECK) {
@@ -3996,6 +4001,15 @@ const collect = (p, VISUAL_CHECK) =>
       networkBaseline: networkStart
         ? {
             start: networkStart,
+            gameplayQuality,
+            qualityPingMs: window.NetplayRollback.getHudCounters().pingMs,
+            // A release predating GQI can use the same meter if its diagnostic
+            // ring still covers the complete battle window.
+            legacyQualityTicks:
+              !window.NetplayRollback.getGameplayQuality &&
+              window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
+                ? profileSamples
+                : null,
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -5093,6 +5107,12 @@ const networkBaselineOf = (peer, fps) => {
       ? end[name] - start[name]
       : null;
   const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
+  let gameplayQuality = peer.networkBaseline.gameplayQuality;
+  if (peer.networkBaseline.legacyQualityTicks) {
+    const meter = createGameplayQuality(peer.fpsWindowStart.t);
+    for (const tick of peer.networkBaseline.legacyQualityTicks) meter.record(tick, tick.at);
+    gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
+  }
   return {
     rttStart: start.rtt,
     rttEnd: end.rtt,
@@ -5103,6 +5123,7 @@ const networkBaselineOf = (peer, fps) => {
     arrivalGaps,
     windowMs,
     gameFps: fps,
+    gameplayQuality: gameplayQuality ?? null,
     rollbacks: delta('rollbacks'),
     failedRollbacks: delta('failedRollbacks'),
     resyncs: delta('resyncs'),

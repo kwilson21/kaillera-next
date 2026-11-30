@@ -62,6 +62,7 @@ import {
 } from './protocol.ts';
 import { startAudio } from './page/audio.ts';
 import { startCapture } from './page/capture.ts';
+import { createGameplayQuality } from './page/gameplay-quality.ts';
 import * as canvasCadence from './page/canvas-cadence.ts';
 import { startFakePeer } from './page/fake-peer.ts';
 import { menuAutopilot } from './page/menu-autopilot.ts';
@@ -350,6 +351,7 @@ export const createSession = (
 
 export const KNCore = {
   canvasCadence,
+  createGameplayQuality,
   rollbackTickDue,
   matchSave,
   startAfter,
