@@ -17,6 +17,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {
     "lan": {"LAT": "5", "JITTER": "2"},
+    "relay-only": {"LAT": "0", "JITTER": "0"},
     "wan": {"LAT": "50", "JITTER": "20"},
     "high-latency": {"LAT": "95", "JITTER": "35"},
     "tail-jitter": {"LAT": "30", "JITTER": "90"},
@@ -186,6 +187,7 @@ def run_trial(
     packet_relay: bool = False,
     presentation_timing: bool = False,
     input_timing: bool = False,
+    startup_fixture: bool = False,
     execution_timing: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
@@ -228,6 +230,8 @@ def run_trial(
         env["BENCH_EXECUTION_TIMING"] = "1"
     if input_timing:
         env["BENCH_INPUT_TIMING"] = "1"
+    if startup_fixture:
+        env["BENCH_DELAY_FIXTURE"] = "1"
     with (directory / "run.log").open("w") as log:
         proc = subprocess.run(
             ["node", "tests/rb-two-player.mjs"],
@@ -278,6 +282,7 @@ def main() -> int:
     parser.add_argument("--packet-relay", action="store_true")
     parser.add_argument("--presentation-timing", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
+    parser.add_argument("--startup-fixture", action="store_true")
     parser.add_argument("--execution-timing", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
@@ -290,6 +295,15 @@ def main() -> int:
         for profile in args.profile
     ):
         parser.error("fault-after-observation profiles require --quality-windows")
+
+    if "relay-only" in args.profile and not args.packet_relay:
+        parser.error("relay-only requires --packet-relay")
+
+    if args.startup_fixture and not set(args.config) <= {
+        "selector-shadow",
+        "selector-lab",
+    }:
+        parser.error("--startup-fixture requires selector-shadow or selector-lab")
 
     if args.quality_windows and (
         not 10 <= args.seconds < 40 or args.config != ["dual-4"]
@@ -323,6 +337,7 @@ def main() -> int:
         "packet_relay": args.packet_relay,
         "presentation_timing": args.presentation_timing,
         "input_timing": args.input_timing,
+        "startup_fixture": args.startup_fixture,
         "execution_timing": args.execution_timing,
         "order_seed": args.order_seed,
         "quality_rig": args.quality_rig,
@@ -351,6 +366,7 @@ def main() -> int:
             args.packet_relay,
             args.presentation_timing,
             args.input_timing,
+            args.startup_fixture,
             args.execution_timing,
         )
         try:
