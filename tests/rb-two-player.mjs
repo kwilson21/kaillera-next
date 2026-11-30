@@ -2200,7 +2200,12 @@ if (BENCH_QUALITY_SHADOW) {
     page.on('websocket', (socket) => socket.on('framesent', (frame) => check(frame.payload)));
   }
 }
-const HOST_QUERY = QUERY + QUALITY_QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
+// Keep native replay open for multiple callbacks in the socket deferral case.
+const HOST_QUERY =
+  (SYNC_FOLLOW_UP === 'owed' ? '&replayBurst=1' : '') +
+  QUERY +
+  QUALITY_QUERY +
+  (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
 let shadowInOutgoingPayload = false;
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const checkPayload = (payload) => {
