@@ -71,6 +71,8 @@ def run_schedule(lib, actions):
                 coverage.add((state, "resync", min(2, action.offset)))
             elif action.kind == "tick":
                 kind = lib.kn_pre_tick(0, 0, 0, 0, 0, -1)
+                # The page consumes this edge to refresh its runner after a native restore.
+                lib.kn_rollback_did_restore()
                 cursor = lib.kn_get_frame()
                 coverage.add((state, "tick", kind))
                 if kind == 0 and cursor != frontier:
