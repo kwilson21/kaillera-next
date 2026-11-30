@@ -41,6 +41,11 @@ KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 \
 
 Repeat with `BENCH_FRAME_DELAY=4` to compare one supported setting through the existing host-announced start path. This substitutes the host's start calculation in the harness. Both peers must report the requested effective delay. The harness checks finalized gameplay and game-state hashes with its existing coverage requirement. Its `networkBaseline` record excludes menu rollback counts, reports the retained subset of tick-profile samples in the measurement window, and preserves missing observations. Configured delay is a responsiveness cost in frames. It does not measure controller-to-display latency.
 
+Pass `--execution-timing` to the local Chromium matrix to collect each peer's
+P99 forward completion interval, frames completed after their scheduled
+60 Hz slot ended, and main-thread CPU and elapsed milliseconds in replay ticks.
+The main-thread clock comes from Chromium tracing; incomplete marks fail the run.
+
 Recorded on the same Mac with seeds 430 and 543. Rollbacks and replay ticks are host/guest counts during the measurement window.
 
 | LAT / JITTER (ms) | Match delay | Rollbacks | Replay ticks | Game fps | Finalized battle hashes |

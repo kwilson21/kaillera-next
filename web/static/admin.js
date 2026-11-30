@@ -291,6 +291,11 @@
       timeline.textContent = 'Loading timeline…';
       const verdicts = document.createElement('div');
       if (data.match_id) verdicts.textContent = 'Desync not verified.';
+      if (data.gameplay_diagnosis) {
+        const diagnosis = document.createElement('p');
+        diagnosis.textContent = data.gameplay_diagnosis;
+        extras.append(diagnosis);
+      }
       extras.append(verdicts, timeline);
       // These are independent: a timeline failure cannot block verdicts,
       // raw download, screenshots or the summary already on screen.

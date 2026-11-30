@@ -1671,6 +1671,7 @@ def create_app(lifespan=None) -> FastAPI:
         """Metadata only; do not select the legacy raw log or load any chunks."""
         rows = await db.fetch(
             select(
+                MatchMetrics.gameplay_diagnosis,
                 SessionLog.id,
                 SessionLog.match_id,
                 SessionLog.room,
@@ -1682,7 +1683,9 @@ def create_app(lifespan=None) -> FastAPI:
                 SessionLog.ended_by,
                 SessionLog.created_at,
                 SessionLog.updated_at,
-            ).where(SessionLog.id == log_id)
+            )
+            .outerjoin(MatchMetrics, MatchMetrics.match_id == SessionLog.match_id)
+            .where(SessionLog.id == log_id)
         )
         if not rows:
             raise HTTPException(status_code=404, detail="Session log not found")
