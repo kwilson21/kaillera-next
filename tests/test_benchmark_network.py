@@ -4,6 +4,7 @@ import json
 import sys
 from hashlib import sha256
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 import pytest
@@ -44,6 +45,29 @@ def served_files(monkeypatch):
         benchmark, "urlopen", lambda url, timeout: io.BytesIO(files[urlsplit(url).path])
     )
     return files
+
+
+def test_missing_tick_worker_requires_a_historical_checkout_and_no_served_reference(served_files, monkeypatch, tmp_path):
+    worker = "/static/rollback-tick-worker.js"
+    original = benchmark.urlopen
+
+    def endpoint(url, timeout):
+        if urlsplit(url).path == worker:
+            raise HTTPError(url, 404, "missing", {}, None)
+        return original(url, timeout)
+
+    monkeypatch.setattr(benchmark, "urlopen", endpoint)
+    monkeypatch.setenv("KN_BENCH_ENGINE_ROOT", str(tmp_path))
+    assert benchmark.served_engine("http://localhost")["absentScripts"] == [worker]
+    served_files["/static/netplay-rollback.js"] += b"new Worker('/static/rollback-tick-worker.js')"
+    with pytest.raises(HTTPError):
+        benchmark.served_engine("http://localhost")
+    served_files["/static/netplay-rollback.js"] = b"old scheduler"
+    local = tmp_path / "web/static/rollback-tick-worker.js"
+    local.parent.mkdir(parents=True)
+    local.touch()
+    with pytest.raises(HTTPError):
+        benchmark.served_engine("http://localhost")
 
 
 def test_served_engine_rejects_bytes_that_disagree_with_the_core_address(served_files):
