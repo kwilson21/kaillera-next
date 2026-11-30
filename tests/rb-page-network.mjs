@@ -63,7 +63,7 @@ export const networkInitScript = (
   // The optional fast-input profile permits overtaking only on the negotiated unordered channel.
   const orig = RTCDataChannel.prototype.send;
   const net = createLinkSchedule({
-    kbps,
+    kbps: sharedUplink ? 0 : kbps,
     lat,
     jitter,
     random: seed === null ? Math.random : createSeededRandom(seed),
@@ -166,12 +166,15 @@ export const networkInitScript = (
   const sender = sharedUplink ? {} : null;
   const activeConnections = sharedUplink ? new WeakSet() : null;
   let connected = 0;
-  if (sharedUplink)
+  if (sharedUplink) {
+    window.__knLink.armSharedUplink = () => net.setRate(kbps);
     window.__knLink.sharedUplink = () => ({
       connections: connected,
       bytes: net.stats.bytes,
       unmapped: window.__knLink.unmappedChannels,
+      kbps: net.stats.kbps,
     });
+  }
   const links = new WeakMap(); // connection (or a channel with none known) -> {link, timer}
   const channels = new WeakMap(); // RTCDataChannel -> its channel on the link
   const scheduleOf = (dc) => {

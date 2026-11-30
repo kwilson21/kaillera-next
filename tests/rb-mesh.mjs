@@ -23,7 +23,7 @@
  *   MENU_TIMEOUT_S bounds them (default 1800).
  * BROWSERS: comma-separated Playwright engines in slot order, such as
  *   chromium,webkit,chromium,webkit. Defaults to Chromium for every slot.
- * SHARED_UPLINK_KBPS limits each player’s combined outbound mesh traffic. LINK_KBPS limits each connection.
+ * SHARED_UPLINK_KBPS caps each player's combined outbound traffic at battle start. LINK_KBPS limits each connection.
  * CHROMIUM_GPU=1: let Chromium use the system GPU instead of forcing SwiftShader.
  * MISSING_RECIPIENT=1 (PLAYERS=3|4): fail recovery to MISSING_RECIPIENT_SLOT
  *   (default last guest, slot 2 or 3). MISSING_RECIPIENT_FAILURES=1|2 defaults
@@ -1007,6 +1007,7 @@ const battleStart = await Promise.all(
       rb.resetCanvasCadence();
       window.__knBenchmarkExecution?.arm();
       const at = performance.now();
+      window.__knLink?.armSharedUplink?.();
       window.__mesh.uplinkStart = window.__knLink?.sharedUplink?.();
       if (quality) {
         window.__mesh.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, at);
@@ -1788,6 +1789,7 @@ const P = await Promise.all(
         battleEnd: { frame: window.__mesh.lastR, at },
         ...(uplink && {
           uplink: {
+            kbps: uplink.kbps,
             connections: uplink.connections,
             unmapped: uplink.unmapped,
             queuedPayloadBytes: uplink.bytes - window.__mesh.uplinkStart.bytes,
@@ -2903,7 +2905,11 @@ const uplinkFailed =
   SHARED_UPLINK_KBPS > 0 &&
   P.some(
     ({ uplink }) =>
-      !uplink || uplink.connections < STARTERS - 1 || uplink.unmapped !== 0 || !(uplink.queuedPayloadBytes > 0),
+      !uplink ||
+      uplink.kbps !== SHARED_UPLINK_KBPS ||
+      uplink.connections < STARTERS - 1 ||
+      uplink.unmapped !== 0 ||
+      !(uplink.queuedPayloadBytes > 0),
   );
 if (uplinkFailed) console.log('SHARED_UPLINK_KBPS requires active traffic on mapped mesh connections');
 const failed =

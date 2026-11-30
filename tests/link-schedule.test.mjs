@@ -257,6 +257,11 @@ test('a shared sender serializes messages to different opponents; per-connection
     };
     const ctx = { addInitScript: ({ content }) => runInNewContext(content, { ...page, window: page }) };
     await addNetworkInitScript(ctx, { kbps: 8, lat: 0, jitter: 0, seed: 11, sharedUplink });
+    if (sharedUplink) {
+      assert.equal(page.__knLink.sharedUplink().kbps, 0);
+      page.__knLink.armSharedUplink();
+      assert.equal(page.__knLink.sharedUplink().kbps, 8);
+    }
     for (let i = 0; i < 2; i++) new page.RTCPeerConnection().createDataChannel().send('x'.repeat(100));
     for (let i = 0; wakes.size; i++) {
       assert.ok(i < 10, 'the two messages must drain');
