@@ -159,7 +159,65 @@ def run_experiment(development, heldout, replay_fraction):
     }
 
 
-def live_delay_sample(trial, mode):
+def timing_samples(metrics, kind):
+    timing = metrics.get(kind) or {}
+    samples = {}
+    for role in ("host", "guest"):
+        sample = timing.get(role) or {}
+        count = sample.get("samples")
+        if kind == "inputTiming":
+            p50, p95 = sample.get("p50Ms"), sample.get("p95Ms")
+            unmatched = sample.get("unmatched")
+            if (
+                type(count) is not int
+                or count < 5
+                or type(unmatched) is not int
+                or unmatched != 0
+                or not nonnegative(p50)
+                or not nonnegative(p95)
+                or p50 > p95
+            ):
+                return None
+            samples[role] = {
+                "samples": count,
+                "unmatched": unmatched,
+                "p50Ms": p50,
+                "p95Ms": p95,
+            }
+        else:
+            missed = sample.get("missedCallbacks")
+            burst = sample.get("burstCallbacks")
+            p95 = sample.get("p95GapMs")
+            if (
+                sample.get("status") != "measuring"
+                or type(count) is not int
+                or count < 120
+                or type(missed) is not int
+                or missed < 0
+                or (
+                    burst is not None
+                    and (type(burst) is not int or not 0 <= burst <= missed)
+                )
+                or not nonnegative(p95)
+            ):
+                return None
+            samples[role] = {
+                "samples": count,
+                "missedCallbacks": missed,
+                "burstCallbacks": burst,
+                "missedCallbackShare": missed / (count + burst + missed)
+                if burst is not None
+                else None,
+                "p95GapMs": p95,
+            }
+    return samples
+
+
+def nonnegative(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def live_delay_sample(trial, mode, requested_timing):
     if (
         not trial
         or trial["exit"] != 0
@@ -169,8 +227,12 @@ def live_delay_sample(trial, mode):
     ):
         return None
     hashes = trial.get("hashes") or {}
+    compared, span = hashes.get("battleFramesCompared"), hashes.get("battleSpan")
     if (
-        (hashes.get("battleCoverage") or 0) < 0.8
+        type(span) is not int
+        or type(compared) is not int
+        or span <= 0
+        or compared != span
         or hashes.get("gameplayMismatches") != 0
         or hashes.get("gameStateMismatches") != 0
     ):
@@ -181,11 +243,14 @@ def live_delay_sample(trial, mode):
         return None
     auto = recommendation.get("autoFrames")
     applied = recommendation.get("appliedFrames")
-    expected = auto if mode == "shadow" else recommendation.get("proposedFrames")
+    proposed = recommendation.get("proposedFrames")
+    expected = auto if mode == "shadow" else proposed
     if (
         type(auto) is not int
         or type(applied) is not int
+        or type(proposed) is not int
         or not 0 < applied <= auto
+        or not 0 < proposed <= auto
         or applied != expected
     ):
         return None
@@ -212,13 +277,48 @@ def live_delay_sample(trial, mode):
         for value in (fps, replay, stall)
     ):
         return None
-    return dict(
+    result = dict(
         autoFrames=auto,
+        proposedFrames=proposed,
         appliedFrames=applied,
         worstFps=fps,
         replayStepsPerSecond=replay,
         worstStallShare=stall,
     )
+    for kind in requested_timing:
+        if (samples := timing_samples(metrics, kind)) is None:
+            return None
+        result[kind] = samples
+    return result
+
+
+def paired_timing_changes(shadow, applied, requested):
+    changes = {}
+    if "inputTiming" in requested:
+        changes["inputTimingGainMs"] = {
+            role: {
+                field: shadow["inputTiming"][role][field]
+                - applied["inputTiming"][role][field]
+                for field in ("p50Ms", "p95Ms")
+            }
+            for role in ("host", "guest")
+        }
+    if "presentationTiming" in requested:
+        changes["presentationTimingChange"] = {}
+        for role in ("host", "guest"):
+            a, b = (
+                shadow["presentationTiming"][role],
+                applied["presentationTiming"][role],
+            )
+            before, after = a["missedCallbackShare"], b["missedCallbackShare"]
+            changes["presentationTimingChange"][role] = {
+                "p95GapMs": b["p95GapMs"] - a["p95GapMs"],
+                "missedCallbacks": b["missedCallbacks"] - a["missedCallbacks"],
+                "missedCallbackShare": (
+                    after - before if before is not None and after is not None else None
+                ),
+            }
+    return changes
 
 
 def paired_live_trials(matrix):
@@ -236,19 +336,32 @@ def paired_live_trials(matrix):
     if not pairs:
         raise ValueError("the matrix has no selector trials")
 
+    requested_timing = [
+        key
+        for flag, key in (
+            ("input_timing", "inputTiming"),
+            ("presentation_timing", "presentationTiming"),
+        )
+        if matrix.get(flag) is True
+    ]
     rows = []
     for (profile, seed), pair in sorted(pairs.items()):
-        shadow = live_delay_sample(pair.get("selector-shadow"), "shadow")
-        applied = live_delay_sample(pair.get("selector-lab"), "apply")
+        shadow = live_delay_sample(
+            pair.get("selector-shadow"), "shadow", requested_timing
+        )
+        applied = live_delay_sample(pair.get("selector-lab"), "apply", requested_timing)
         row = {"profile": profile, "seed": seed, "shadow": shadow, "apply": applied}
         if shadow is None or applied is None:
             row["status"] = "unverified"
         elif shadow["autoFrames"] != applied["autoFrames"]:
             row["status"] = "different-auto-delay"
+        elif shadow["proposedFrames"] != applied["proposedFrames"]:
+            row["status"] = "different-proposal"
         else:
             gain = shadow["appliedFrames"] - applied["appliedFrames"]
             fps_change = applied["worstFps"] - shadow["worstFps"]
             row.update(
+                **paired_timing_changes(shadow, applied, requested_timing),
                 savedFrames=gain,
                 worstFpsChange=fps_change,
                 replayRateChange=applied["replayStepsPerSecond"]

@@ -135,6 +135,21 @@ Native-renderer seeds 6821 and 6822 ran both selector modes on tail jitter and h
 
 Four wider-jitter runs at 44 ms one-way with up to 94 ms extra jitter matched 4,302 finalized frames at 60 fps on both peers. Seed 6830 exceeded the median RTT guard in both modes. The selector reduced the applied run from its own Auto value of seven frames to five in seed 6831. The shadow run independently resolved to eight. Both pairs are excluded from estimates of the policy's effect because their Auto values differed.
 
+The paired report now requires full finalized coverage and agreement on both Auto and the proposed delay. With `--input-timing --presentation-timing`, it requires valid samples on both peers and reports changes in input timing, capture gaps, and missed callbacks. The capture probe measures submission timing on the same machine.
+
+Four native TURN trials on `wide-jitter` (38 ms one-way, up to 94 ms extra jitter) matched all 6,254 finalized frames with full coverage. Seed 6872 agreed on Auto seven but proposed five in shadow and seven in apply, so it is excluded from the benefit estimate. Seed 6873 proposed four in both runs from Auto six. Both peers sustained 60 fps. Applying four lowered median input-to-write time by 31.6 ms on the host and 33.9 ms on the guest. Total replay work rose from 4.58 to 9.42 steps per second with no change in stall share. Capture-gap p95 rose by 0.69 and 1.15 ms. This is one admitted comparison on one Mac. Repeat across independent links and devices before a rollout decision.
+
+Before trials on seeds 6875 and 6876, the lab repeat margins were 25 ms minimum median gain on both peers, at most 2 fps loss and 2 ms p95 capture-gap increase, at most 0.5 percentage points more missed callbacks and 1 point more stall share, and at most eight additional replay steps per second across both peers.
+
+All four repeat matches passed with 6,207 matching finalized frames, exact coverage, and zero unmatched input edges. Seed 6875 agreed on Auto eight and proposed six in shadow and eight in apply. Seed 6876 resolved to Auto six in shadow and seven in apply. Neither pair qualified for a benefit estimate or a margin comparison. Startup probe variation remains a deployment gate.
+
+The evaluator uses exact compared-frame and battle-span counts, rejects unmatched edges, and includes delivered callbacks at the end of a burst in the missed-callback denominator. Old capture records still support missed-count comparisons. Rechecking the earlier seed 6873 with its preserved span and input counts retains the measured timing reduction.
+
+Repeating seed 6873 with the corrected counters matched all 3,132 finalized frames and recorded zero unmatched edges in both trials. It resolved to Auto seven in shadow and six in apply, so it cannot replicate the original benefit estimate. Across these five pairs, one admitted reduction passed the short-term comparison and four pairs disagreed on the starting decision.
+
+
+
+
 A separate fixed-delay sweep on the earlier tail-jitter profile compared Auto at five frames against four fixed frames. All four runs sustained 60 fps on both peers and matched 4,313 finalized frames with full coverage. Total replay work changed from 121 to 126 steps on seed 6821 and from 103 to 129 on seed 6822. Four frames removed 16.7 ms of configured delay. Neither pair measures display latency or visible correction frequency.
 
 On a loopback test with scripted play, add `--presentation-timing` to the matrix to compare how each setting affects the local capture video's submission intervals. The lab reuses the canvas cadence probe during the battle and closes its track before reporting. It keeps only callback counts, recent gap p95 and worst gap. The video stays on the lab page. The probe can affect scheduling, and its callbacks measure the local capture video rather than controller-to-display latency or individual visible corrections. Use the same probe in both configurations and check callback loss alongside the intervals.
