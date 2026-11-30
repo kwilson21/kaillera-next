@@ -110,7 +110,11 @@ def test_optional_settings_are_part_of_workload_identity(flag):
         with pytest.raises(ValueError, match=flag):
             quality.compare(a, b)
     a[flag] = b[flag] = True
-    assert quality.compare(a, b)["status"] == "pass"
+    if flag == "execution_timing":
+        with pytest.raises(ValueError, match="Incomplete host execution timing"):
+            quality.compare(a, b)
+    else:
+        assert quality.compare(a, b)["status"] == "pass"
 
 
 def test_failed_trial_identifies_workload_before_missing_browser_identity():
@@ -181,3 +185,39 @@ def test_labeled_release_panel_counts_defects_once_and_checks_the_affected_compo
     partial = evaluate(cases, tmp_path)
     assert (partial["status"], partial["neutral"], partial["inconclusive"]) == ("inconclusive", 20, 1)
     assert partial["cases"][-1]["outcome"] == "inconclusive"
+
+
+def test_paired_execution_costs_require_complete_matching_forward_windows():
+    before, after = matrix(), matrix()
+    for report, cpu_times in [(before, [0, 300, 600]), (after, [150, 900, 600])]:
+        report["execution_timing"] = True
+        for trial, cpu in zip(report["trials"], cpu_times, strict=True):
+            for peer in ("host", "guest"):
+                trial["metrics"][peer]["gameplayQuality"]["forwardTicks"] = 600
+            guest = dict(
+                normalFrames=600,
+                replayTicks=0,
+                replayThreadCpuMs=0,
+                missedFrameDeadlines=0,
+                forwardGapP99Ms=20,
+            )
+            trial["metrics"]["executionTiming"] = {
+                "guest": guest,
+                "host": dict(
+                    guest, replayThreadCpuMs=cpu, replayTicks=3, missedFrameDeadlines=6
+                ),
+            }
+    result = quality.compare(before, after)
+    host, guest = result["groups"]
+    assert host["executionTiming"]["replayCpuMsPerForwardFrame"] == {
+        "baseline": 0.5,
+        "candidate": 1.0,
+        "pairedDelta": 0.25,
+    }
+    assert host["executionTiming"]["missedDeadlineShare"]["baseline"] == 0.01
+    assert guest["executionTiming"]["replayCpuMsPerForwardFrame"]["candidate"] == 0
+    assert result["status"] == "pass"
+    after["trials"][1]["metrics"]["executionTiming"]["guest"]["normalFrames"] -= 1
+    with pytest.raises(ValueError, match="guest execution timing for seed 2"):
+        quality.compare(before, after)
+    assert "executionTiming" not in quality.compare(matrix(), matrix())["groups"][0]
