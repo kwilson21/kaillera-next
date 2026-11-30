@@ -348,6 +348,14 @@ Six native-rendering seed-6854 matches passed, matching 6,238 finalized frames w
 
 The [TypeScript rules](../../web/src/play/network-quality.ts) consume the same aggregate observations as the Python evaluator. `--browser-cases --fast-frame-gaps` exports versioned comparison cases with only the fields needed for inference. The deadline and pacing decisions matched Python on all 856 synthetic and real observations in Chromium 158 and WebKit 27.2, including 4× Chromium CPU throttling. Across these tests and an earlier 848-case run on the same Mac, p99 batch-average costs stayed below 3.3 µs per rule. The timing starts with an already assembled observation.
 
+### Ordered-channel interruption
+
+At four frames with dual input, holding every 150th ordered message by 5.6 seconds left fast delivery active during seed 6898. Both browsers sustained 60 fps without stalls and matched all 1,787 finalized frames. Both later outcome grades were Excellent. The old rule called both earlier observations Unstable because it considered the maximum ordered gap alone.
+
+The pacing rule now checks fast delivery and forward progress before using a long ordered gap as a severity signal. It requires the existing 48 Hz cadence on both measures, a normal step p95 within one frame, and no fast-frame gap beyond the seven-frame rollback limit. The deadline rule provides the unchanged comparison. The pacing correction matched both outcomes for seed 6898, retained 7/12 on the earlier severity panels, and withheld all four device controls in those panels.
+
+The candidate bundle returned Excellent in the host shadow for seed 6900 with the same ordered fault. The guest stayed opted out. Pause and opt-out cleared the grade, and checked traffic carried no grade. The peers matched all 2,167 finalized frames. Another browser match shared the machine, so this run verifies the live shadow controls and grade for the observed window. It is excluded from timing comparisons. An admitted Unstable match remains outstanding.
+
 ### Local classifier shadow
 
 With tick profiling enabled on a loopback Rollback page, call `knNetworkQualityShadow(true)` to observe the single remote player during an active Smash battle on dual input. Both input channels must be open and the fast channel must support unordered sends without retransmissions. Read the latest grade with `knNetworkQualityShadow()`. `knNetworkQualityShadow(false)` clears the result and stops observation. The pacing rule requires two complete windows to change an ordinary grade. Insufficient evidence withholds the grade. Pause, recovery and transport replacement discard prior observations. An unverified recovery withholds grades for the rest of that match.

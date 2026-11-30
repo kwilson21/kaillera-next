@@ -3,6 +3,33 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createNetworkQualityShadow } from '../../web/src/play/network-quality-shadow.ts';
+import { classifyNetworkQuality } from '../../web/src/play/network-quality.ts';
+
+test('the pacing rule checks whether fast input covered a long ordered-channel gap', () => {
+  const observation = {
+    timingCoverage: true,
+    durationMs: 10_000,
+    normalStepP95Ms: 4,
+    forwardFps: 60,
+    rtt: { samples: 20, p50Ms: 27, p95Ms: 32 },
+    arrivalGaps: {
+      lockstep: { samples: 150, p95Ms: 20, maxMs: 5625 },
+      'rollback-input': { samples: 600, p95Ms: 23 },
+    },
+    fastFrameGaps: { observedFrames: 598, missingFrames: 2, longestGapFrames: 1 },
+  };
+  assert.equal(classifyNetworkQuality(observation, 'deadline', 48), 'Unstable');
+  assert.equal(classifyNetworkQuality(observation, 'pacing', 48), 'Excellent');
+  for (const control of [
+    { forwardFps: 30 },
+    { normalStepP95Ms: 20 },
+    { fastFrameGaps: null },
+    { fastFrameGaps: { observedFrames: 200, missingFrames: 2, longestGapFrames: 2 } },
+    { fastFrameGaps: { observedFrames: 592, missingFrames: 8, longestGapFrames: 8 } },
+  ]) {
+    assert.equal(classifyNetworkQuality({ ...observation, ...control }, 'pacing', 48), 'Unstable');
+  }
+});
 
 function simulation() {
   class Channel extends EventTarget {

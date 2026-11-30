@@ -174,6 +174,51 @@ def test_replay_candidate_uses_earlier_ordinary_depth_when_fast_delivery_is_obse
     assert quality.CLASSES[probabilities.index(max(probabilities))] == expected
 
 
+def test_pacing_checks_fast_delivery_before_calling_an_ordered_gap_unstable():
+    sample = observation() | {
+        "durationMs": 10000,
+        "forwardFps": 60,
+        "fastFrameGaps": {
+            "observedFrames": 598,
+            "missingFrames": 2,
+            "longestGapFrames": 1,
+        },
+    }
+    sample["arrivalGaps"]["lockstep"]["maxMs"] = 5625
+    sample["arrivalGaps"]["rollback-input"] = {"samples": 600, "p95Ms": 23}
+    model = {
+        "minFps": 48,
+        "stallTimeoutSeconds": quality.INPUT_STALL_TIMEOUT_SECONDS,
+        "minFairProgressFps": quality.MIN_FAIR_PROGRESS_FPS,
+        "frameBudgetMs": quality.FRAME_BUDGET_MS,
+    }
+    assert quality.classify("statistical_deadline", model, sample, True)[4] == 0.70
+    assert quality.classify("statistical_pacing", model, sample, True)[0] == 0.62
+    for control in (
+        {"forwardFps": 30},
+        {"normalStepP95Ms": 20},
+        {"fastFrameGaps": None},
+        {
+            "fastFrameGaps": {
+                "observedFrames": 200,
+                "missingFrames": 2,
+                "longestGapFrames": 2,
+            }
+        },
+        {
+            "fastFrameGaps": {
+                "observedFrames": 592,
+                "missingFrames": 8,
+                "longestGapFrames": 8,
+            }
+        },
+    ):
+        assert (
+            quality.classify("statistical_pacing", model, sample | control, True)[4]
+            == 0.70
+        )
+
+
 def test_the_same_training_set_reproduces_integer_artifact():
     rows = [
         (quality.observation_features(observation()), i)
