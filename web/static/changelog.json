@@ -1,5 +1,31 @@
 [
   {
+    "version": "0.76.0",
+    "date": "2026-11-30",
+    "changes": [
+      {
+        "type": "feat",
+        "message": "Rollback now honors the fixed frame delay selected for a room. New rooms appear in the lobby by default."
+      },
+      {
+        "type": "feat",
+        "message": "Admin session summaries show Rollback gameplay quality, including frame pacing, input stalls and replay work when measurements are available."
+      },
+      {
+        "type": "feat",
+        "message": "Desync investigations now identify the frame both peers actually compared and distinguish observed differences from suspected causes."
+      },
+      {
+        "type": "feat",
+        "message": "Reconnecting on the reliable Rollback input channel now resends recent retained inputs so the players can resume sooner."
+      },
+      {
+        "type": "feat",
+        "message": "Admins can search for a player, room or match ID and see both players’ desync evidence in the results."
+      }
+    ]
+  },
+  {
     "version": "0.75.3",
     "date": "2026-11-29",
     "changes": [

@@ -11,14 +11,36 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 SRC="$ROOT/build/kn_rollback"
 OUT="$HERE/build"
+opt=-O0
+output="$OUT/libkn_rollback_test.so"
+probe="$ROOT/build/inject-rb-probes.py"
+files=(kn_rollback.c kn_rollback.h kn_gameplay_addrs.h kn_hash_registry.c kn_hash_registry.h)
+if [[ $# -eq 3 && $1 == --revision ]]; then
+    revision=$2
+    output=$3
+    mkdir -p "$(dirname "$output")"
+    OUT=$(mktemp -d)
+    trap 'rm -rf "$OUT"' EXIT
+    opt=-O2
+elif [[ $# -ne 0 ]]; then
+    echo 'usage: build_native.sh [--revision GIT_REF|current OUTPUT_LIBRARY]' >&2
+    exit 2
+fi
 mkdir -p "$OUT/src"
-
-cp "$SRC/kn_rollback.c" "$SRC/kn_rollback.h" "$SRC/kn_gameplay_addrs.h" \
-    "$SRC/kn_hash_registry.c" "$SRC/kn_hash_registry.h" "$OUT/src/"
-python3 "$ROOT/build/inject-rb-probes.py" "$OUT/src" >/dev/null
+if [[ -n ${revision:-} && $revision != current ]]; then
+    commit=$(git -C "$ROOT" rev-parse --verify --end-of-options "${revision}^{commit}")
+    for name in "${files[@]}"; do
+        git -C "$ROOT" show "$commit:build/kn_rollback/$name" > "$OUT/src/$name"
+    done
+    probe="$OUT/inject-rb-probes.py"
+    git -C "$ROOT" show "$commit:build/inject-rb-probes.py" > "$probe"
+else
+    for name in "${files[@]}"; do cp "$SRC/$name" "$OUT/src/"; done
+fi
+python3 "$probe" "$OUT/src" >/dev/null
 
 # The Darwin linker rejects unresolved symbols in dylibs by default.
-link_flags=(-shared -fPIC -O0 -g)
+link_flags=(-shared -fPIC "$opt" -g)
 if [[ "$(uname -s)" != Darwin ]]; then
     link_flags+=(-Wl,--no-undefined)
 fi
@@ -26,6 +48,6 @@ fi
 gcc "${link_flags[@]}" \
     -I"$OUT/src" -DKN_ENABLE_HASH_REGISTRY \
     "$OUT/src/kn_rollback.c" "$OUT/src/kn_hash_registry.c" "$HERE/fake_core.c" \
-    -o "$OUT/libkn_rollback_test.so"
+    -o "$output"
 
-echo "Built $OUT/libkn_rollback_test.so"
+echo "Built $output"
