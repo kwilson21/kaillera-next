@@ -8,7 +8,7 @@ test('older releases retain their full measured window through several diagnosti
   const meter = createGameplayQuality(0);
   const observer = observe(() => ring, 0);
   for (let i = 1; i <= 60; i++) {
-    const tick = { at: i * 16, path: i % 3 ? 'normal' : 'input-stall', step: 4 };
+    const tick = { at: i * 16, path: i % 3 ? 'normal' : 'stall', step: 4 };
     ring.push(tick);
     if (ring.length > 8) ring.shift();
     meter.record(tick, tick.at);
