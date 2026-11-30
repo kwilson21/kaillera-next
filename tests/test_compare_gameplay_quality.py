@@ -99,7 +99,7 @@ def test_missing_or_inequivalent_workload_never_passes():
     "flag",
     ["arrival_deadlines", "execution_timing", "composited_frames", "neural_prediction"],
 )
-def test_optional_observers_are_part_of_workload_identity(flag):
+def test_optional_settings_are_part_of_workload_identity(flag):
     a, b = matrix(), matrix()
     b[flag] = False
     assert quality.compare(a, b)["status"] == "pass"

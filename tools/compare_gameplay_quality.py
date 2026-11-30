@@ -96,7 +96,7 @@ def compare(before, after):
         k not in before or k not in after or before[k] != after[k] for k in identity
     ):
         raise ValueError("The device, harness, fixtures or requested workloads differ")
-    # Older manifests predate these optional observers and ran without them.
+    # Older matrix harnesses did not enable these optional trial settings.
     for flag in (
         "arrival_deadlines",
         "execution_timing",
