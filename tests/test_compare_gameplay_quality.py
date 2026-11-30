@@ -273,3 +273,114 @@ def test_paired_execution_costs_require_complete_matching_forward_windows():
     with pytest.raises(ValueError, match="guest execution timing for seed 2"):
         quality.compare(before, after)
     assert "executionTiming" not in quality.compare(matrix(), matrix())["groups"][0]
+
+
+def mesh_matrix(players):
+    m = matrix()
+    scripts = {"/static/dist/kn-core.js": "a" * 64, "/static/netplay-rollback.js": "b" * 64}
+    m["served_engine"]["sha256"] = scripts
+    m.update(
+        players=players,
+        shared_uplink_kbps=256,
+        profiles={"wan": {"LAT": "50", "JITTER": "20"}},
+        configs={"auto": {}},
+        packet_relay=True,
+        exclusive=True,
+    )
+    roles = quality.mesh_roles(players)
+    m["browser_builds"] = {r: {"version": "158", "renderer": "Metal", "size": "640x480"} for r in roles}
+    for trial in m["trials"]:
+        q = trial.pop("metrics")["host"]["gameplayQuality"]
+        trial.pop("hashes")
+        q["forwardTicks"] = 600
+        trial.update(
+            profile="wan",
+            config="auto",
+            mesh={
+                "players": players,
+                "battleSeed": trial["seed"],
+                "latencyMs": 50,
+                "jitterMs": 20,
+                "linkKbps": 0,
+                "sharedUplinkKbps": 256,
+                "engineDelays": [[3] for _ in roles],
+                "verifiedScripts": scripts,
+                "remoteSlots": [],
+                "browsers": ["chromium"] * players,
+                "browserVersions": ["158"] * players,
+                "screenSizes": ["640x480"] * players,
+                "graphicsRenderers": ["Metal"] * players,
+                "stops": [[] for _ in roles],
+                "phantoms": [[] for _ in roles],
+                "chromiumGpuRequested": True,
+                "selectedRoutes": [
+                    [
+                        {"slot": j, "local": "relay", "remote": "relay", "protocol": "udp"}
+                        for j in range(players)
+                        if j != i
+                    ]
+                    for i in range(players)
+                ],
+                "sharedUplinks": [
+                    {"kbps": 256, "connections": players - 1, "unmapped": 0, "queuedPayloadBytes": 200} for _ in roles
+                ],
+                "pairs": [
+                    {
+                        "slot": j,
+                        "battleFramesCompared": 600,
+                        "battleSpan": 600,
+                        "gameplayMismatches": 0,
+                        "gameStateMismatches": 0,
+                    }
+                    for j in range(1, players)
+                ],
+                "battlePerformance": [
+                    {
+                        "slot": j,
+                        "frames": 600,
+                        "seconds": 10,
+                        "gameplayQuality": copy.deepcopy(q),
+                        "qualityRecovery": {"resyncs": 0, "failedRollbacks": 0},
+                    }
+                    for j in range(players)
+                ],
+            },
+        )
+    return m
+
+
+@pytest.mark.parametrize("players", [3, 4])
+def test_mesh_comparison_detects_a_regression_on_the_last_guest(players):
+    a = mesh_matrix(players)
+    b = copy.deepcopy(a)
+    for trial in b["trials"][:2]:
+        trial["mesh"]["battlePerformance"][-1]["gameplayQuality"]["meanNormalStepMs"] += 3
+    comparison = quality.compare(a, b)
+    assert comparison["status"] == "regression"
+    assert [g["role"] for g in comparison["groups"] if g["components"]["meanNormalStepMs"]["regression"]] == [
+        f"guest-{players - 1}"
+    ]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda m: m["pairs"][0].update(battleFramesCompared=599),
+        lambda m: m["selectedRoutes"][2][0].update(slot=1),
+        lambda m: m["sharedUplinks"][1].update(unmapped=1),
+        lambda m: m["battlePerformance"][2]["qualityRecovery"].update(resyncs=1),
+        lambda m: m["phantoms"][0].append({"slot": 2}),
+        lambda m: m["screenSizes"].pop(),
+        lambda m: m["browserVersions"].__setitem__(1, "other"),
+        lambda m: m["battlePerformance"][1].update(seconds=3),
+        lambda m: m.update(verifiedScripts={}),
+        lambda m: m.update(engineDelays=[[4], [4], [4]]),
+        lambda m: m["selectedRoutes"][2][0].update(protocol="tcp"),
+    ],
+)
+def test_invalid_mesh_evidence_makes_the_whole_comparison_ineligible(damage):
+    a = mesh_matrix(3)
+    b = copy.deepcopy(a)
+    damage(b["trials"][1]["mesh"])
+    with pytest.raises(ValueError):
+        quality.compare(a, b)

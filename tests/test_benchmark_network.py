@@ -311,3 +311,28 @@ def test_optional_arrival_and_execution_probes_reach_the_trial(
         execution_timing=execution,
         arrival_deadlines=arrival,
     )
+
+
+def test_mesh_trial_uses_the_seeded_mesh_harness(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    def run(command, *, env, **unused):
+        assert command == ["node", "tests/rb-mesh.mjs"]
+        assert (env["PLAYERS"], env["BATTLE_SEED"], env["SHARED_UPLINK_KBPS"]) == ("4", "5", "256")
+        assert (env["BENCH_GAMEPLAY_QUALITY"], env["BENCH_PACKET_RELAY"], env["CHROMIUM_GPU"]) == ("1", "1", "1")
+        return SimpleNamespace(returncode=3)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", run)
+    trial = benchmark.run_trial(
+        tmp_path,
+        "wan",
+        "auto",
+        5,
+        16,
+        False,
+        native_renderer=True,
+        packet_relay=True,
+        players=4,
+        shared_uplink_kbps=256,
+    )
+    assert trial["exit"] == 3

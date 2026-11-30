@@ -2787,17 +2787,19 @@ const dropLinkProblems = !dropLinkReport
         ? ["too few of the dropped guest's frames compared after its resync"]
         : []),
     ];
-const engineDelays = BENCH_DELAY_POLICY
-  ? P.map(({ sync }) => [...sync.matchAll(/C-ROLLBACK init: max=\d+ delay=(\d+)/g)].map((match) => Number(match[1])))
-  : undefined;
+const engineDelays =
+  BENCH_DELAY_POLICY || BENCH_GAMEPLAY_QUALITY
+    ? P.map(({ sync }) => [...sync.matchAll(/C-ROLLBACK init: max=\d+ delay=(\d+)/g)].map((match) => Number(match[1])))
+    : undefined;
 const delayTrialFailed =
   (BENCH_DELAY_FIXTURE &&
     (!delayRecommendation?.fixtureUsed ||
       delayRecommendation.proposedFrames !== 5 ||
       delayRecommendation.appliedFrames !== (BENCH_DELAY_POLICY === 'apply' ? 5 : 7))) ||
-  engineDelays?.some(
-    (delays) => !delays.length || delays.some((delay) => delay !== delayRecommendation?.appliedFrames),
-  );
+  (BENCH_DELAY_POLICY &&
+    engineDelays.some(
+      (delays) => !delays.length || delays.some((delay) => delay !== delayRecommendation?.appliedFrames),
+    ));
 if (delayTrialFailed) console.log('BENCH_DELAY_POLICY: every player must arm with the selected host delay');
 const relayTrialFailed =
   BENCH_PACKET_RELAY &&
