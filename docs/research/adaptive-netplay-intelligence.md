@@ -11,7 +11,9 @@ The starting revision is `3b5588ee`. Compare candidates on matching ROM, build, 
 | Execution | Reduce P99 frame time by at least 20%, rollback CPU time by 25%, missed deadlines by 30% | Moving work earlier could save at most 13.7% of missed slots on the stock shadow run. The tested checkpoint and replay scheduling changes missed the P99 or CPU targets. |
 | Diagnostics | Halve time to a correct diagnosis on held-out incidents | Blinded Codex evidence triage met the 50% target on 48 fresh incidents. Human investigation time remains unmeasured. |
 
-The manual [v0.76.0 release](https://github.com/kwilson21/kaillera-next/actions/runs/46344740900) includes GQI session summaries, reciprocal desync evidence in admin search and reliable-channel reconnect input recovery. Both public hosts served source `94d218b9` and matching admin and Rollback script bytes. The native scheduler and release-comparison tools merged later.
+[v0.76.0](https://github.com/kwilson21/kaillera-next/actions/runs/46344740900) deployed GQI session summaries, reciprocal desync evidence in admin search and reliable-channel reconnect input recovery. [v0.76.1](https://github.com/kwilson21/kaillera-next/actions/runs/46418996938) includes the native scheduler and its reducer, paired-arrival verification, per-player mesh comparisons and bounded pacing alerts. Both public hosts served v0.76.1 from source `7b5d1585` with healthy Redis and matching Rollback, admin and play script bytes. The release retains the stock predictor and the optional neural beta.
+
+The [mesh matrix smoke tests](https://github.com/kwilson21/kaillera-next/pull/481) matched all 2,967 finalized host/guest frame pairs across one three-player and one four-player TURN match. The historical shared-uplink screens produced host throughput alerts on zero of three seeds for #395 and three of three for #396. One seed in each release pair negotiated different native delay between arms. Both historical screens remain outside the labeled panel.
 
 ## Baselines and qualification
 
