@@ -244,6 +244,7 @@ def run_trial(
             "KN_URL",
             "KN_ROM",
             "KN_BENCH_ENGINE_ROOT",
+            "KN_COMPOSITOR_SCRATCH_MIB",
             "CHROMIUM_PATH",
             "PLAYWRIGHT_BROWSERS_PATH",
         )
