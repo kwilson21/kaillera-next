@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { coldCore, coldImports } from './cold-core.mjs';
 
 // No ROM, no retro_run, no browser, no server. Separate real native memories;
 // the app's asynchronous transport/readiness plumbing is in-process.
@@ -13,41 +14,22 @@ const source = readFileSync(join(repo, 'web/static/netplay-rollback.js'), 'utf8'
 const bytes = readFileSync(`${core}.wasm`);
 const glue = readFileSync(`${core}.js`, 'utf8');
 const wasm = new WebAssembly.Module(bytes);
-const imports = {};
-for (const { module, name, kind } of WebAssembly.Module.imports(wasm)) {
-  assert.equal(kind, 'function');
-  if (!imports[module]) imports[module] = {};
-  imports[module][name] = () => {
-    throw Error(`unexpected cold-core runtime import ${module}.${name}`);
-  };
-}
-
-function coreModule() {
-  const { exports } = new WebAssembly.Instance(wasm, imports);
-  const memory = Object.values(exports).find((x) => x instanceof WebAssembly.Memory);
-  assert.ok(memory, 'core memory');
-  const mod = { HEAPU8: new Uint8Array(memory.buffer), HEAPU32: new Uint32Array(memory.buffer) };
-  for (const name of [
-    '_malloc',
-    '_free',
-    '_kn_sync_read',
-    '_kn_sync_write',
-    '_kn_hle_save_to',
-    '_kn_hle_restore_from',
-    '_kn_hle_state_size',
-    '_kn_pack_hidden_state_impl',
-    '_kn_restore_hidden_state_impl',
-    '_kn_get_audio_fifo_state',
-    '_kn_set_audio_fifo_state',
-    '_kn_post_state_load_cleanup',
-  ]) {
-    const match = glue.match(new RegExp(`Module\\["${name}"\\]=wasmExports\\["([^"]+)"\\]`));
-    assert.ok(match, name);
-    assert.equal(typeof exports[match[1]], 'function', name);
-    mod[name] = exports[match[1]];
-  }
-  return mod;
-}
+const imports = coldImports(wasm);
+const names = [
+  '_malloc',
+  '_free',
+  '_kn_sync_read',
+  '_kn_sync_write',
+  '_kn_hle_save_to',
+  '_kn_hle_restore_from',
+  '_kn_hle_state_size',
+  '_kn_pack_hidden_state_impl',
+  '_kn_restore_hidden_state_impl',
+  '_kn_get_audio_fifo_state',
+  '_kn_set_audio_fifo_state',
+  '_kn_post_state_load_cleanup',
+];
+const coreModule = () => coldCore(wasm, imports, glue, names);
 function slice(from, to) {
   const a = source.indexOf(from);
   const b = source.indexOf(to, a + from.length);

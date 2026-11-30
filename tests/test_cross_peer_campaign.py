@@ -1,0 +1,21 @@
+"""Exercise the cold native cross-peer campaign against the checked-out core."""
+
+import json
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_current_cross_peer_controls():
+    for transport in (0, 1):
+        actions = [["guest-hle", 179], ["transfer", transport]]
+        result = subprocess.run(
+            ["node", "tests/rollback-native/cross-peer-probe.mjs", "HEAD", "31001", json.dumps(actions)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        assert json.loads(result.stdout)["failure"] is None

@@ -133,8 +133,9 @@ def contract_schedule(rng, ordinal):
     return actions
 
 
-def minimize(lib, actions, signature, *, first_failure=None):
+def minimize(lib, actions, signature, *, first_failure=None, runner=None):
     """Remove chunks, then single actions, keeping only the same failed invariant."""
+    runner = runner or run_schedule
     actions = list(actions)
     size = max(1, len(actions) // 2)
     while size:
@@ -152,7 +153,7 @@ def minimize(lib, actions, signature, *, first_failure=None):
             if first_failure is not None and attempt == actions[: len(attempt)]:
                 matches = first_failure < len(attempt)
             else:
-                failure, index, _ = run_schedule(lib, attempt)
+                failure, index, _ = runner(lib, attempt)
                 matches = failure == signature
                 if matches:
                     first_failure = index
