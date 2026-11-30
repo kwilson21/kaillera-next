@@ -533,3 +533,60 @@ def test_admin_compact_verdicts_keep_outcomes_without_replay_or_payload_blobs(au
     legacy_sql = str(fetch.await_args.args[0])
     assert "vision_verdict_json" in legacy_sql
     assert "replay_meta_json" in legacy_sql
+
+
+def test_admin_free_text_search_filters_before_pagination_and_groups_visual_counts(audit_client, monkeypatch):
+    from sqlalchemy import create_engine, func, insert, select
+    from src import db
+    from src.schema import Base, DesyncEvent, SessionLog
+
+    http, fetch = audit_client
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    with engine.begin() as connection:
+        Base.metadata.create_all(connection)
+        for i, (match, room, name) in enumerate(
+            [("wanted", "Room_9", "Alice%"), ("wanted", "Room_9", "Bob"), ("other", "RoomX9", "Alfred")],
+            start=1,
+        ):
+            connection.execute(
+                insert(SessionLog).values(
+                    id=i,
+                    match_id=match,
+                    room=room,
+                    player_name=name,
+                    slot=i,
+                    last_seq=0,
+                    log_epoch="",
+                    audit_last_seq=-1,
+                    audit_epoch="",
+                    created_at="2026-11-01",
+                    updated_at="2026-11-02",
+                )
+            )
+        for match, equal in [("wanted", 0), ("wanted", 0), ("other", 1)]:
+            connection.execute(
+                insert(DesyncEvent).values(
+                    match_id=match, frame=88, field="gameplay", trigger="check", vision_equal=equal
+                )
+            )
+
+        async def count(query):
+            return connection.scalar(select(func.count()).select_from(query.subquery()))
+
+        async def rows(query):
+            return [dict(row) for row in connection.execute(query).mappings()]
+
+        monkeypatch.setattr(db, "count", count)
+        fetch.side_effect = rows
+        for term, total in [("anTeD", 2), ("room_9", 2), ("alice%", 1), ("absent", 0)]:
+            fetch.reset_mock()
+            result = http.get(
+                "/admin/api/session-logs", params={"q": term, "limit": 1, "days": 36500}, headers={"X-Admin-Key": "k"}
+            ).json()
+            assert result["total"] == total
+            assert len(result["entries"]) == min(total, 1)
+            if total:
+                assert result["entries"][0]["match_id"] == "wanted"
+                assert result["entries"][0]["visual_desync_count"] == 2
+            assert fetch.await_count == (2 if total else 1)
+    engine.dispose()

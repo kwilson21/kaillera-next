@@ -49,7 +49,7 @@ from urllib.parse import quote
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import ColumnElement, Select, or_, select
+from sqlalchemy import ColumnElement, Select, func, or_, select
 from starlette.middleware.gzip import GZipMiddleware
 
 from src import db, known_roms, landing_build, retention, state, state_cache, stats, training_consent
@@ -1609,6 +1609,7 @@ def create_app(lifespan=None) -> FastAPI:
 
     @app.get("/admin/api/session-logs")
     async def admin_session_logs_list(request: Request, _auth: None = Depends(_require_admin)) -> dict:
+        search = request.query_params.get("q", "").strip()
         room = request.query_params.get("room")
         match_id = request.query_params.get("match_id")
         mode = canonical_game_mode(request.query_params.get("mode"))
@@ -1632,6 +1633,14 @@ def create_app(lifespan=None) -> FastAPI:
             SessionLog.created_at,
             SessionLog.updated_at,
         ).where(SessionLog.created_at > db.ago(f"-{days} days"))
+        if search:
+            matching = matching.where(
+                or_(
+                    SessionLog.room.contains(search, autoescape=True),
+                    SessionLog.player_name.contains(search, autoescape=True),
+                    SessionLog.match_id.contains(search, autoescape=True),
+                )
+            )
         if room:
             matching = matching.where(SessionLog.room == room)
         if match_id:
@@ -1644,7 +1653,12 @@ def create_app(lifespan=None) -> FastAPI:
             matching = matching.where(SessionLog.player_name.like(f"%{player_name}%"))
 
         total = await db.count(matching)
-        entries = await db.fetch(matching.order_by(SessionLog.updated_at.desc()).limit(limit).offset(offset))
+        page = matching.add_columns(MatchMetrics.gameplay_diagnosis).outerjoin(
+            MatchMetrics, MatchMetrics.match_id == SessionLog.match_id
+        )
+        entries = await db.fetch(
+            page.order_by(SessionLog.updated_at.desc(), SessionLog.id.desc()).limit(limit).offset(offset)
+        )
         for entry in entries:
             if entry.get("summary") and isinstance(entry["summary"], str):
                 with contextlib.suppress(json.JSONDecodeError, TypeError):
@@ -1652,13 +1666,14 @@ def create_app(lifespan=None) -> FastAPI:
 
         # Enrich with vision-flagged desync counts (NEQ verdicts).
         match_ids = {e["match_id"] for e in entries if e.get("match_id")}
-        desync_counts: dict[str, int] = {}
-        for mid in match_ids:
-            mismatches = await db.count(
-                select(DesyncEvent.id).where(DesyncEvent.match_id == mid, DesyncEvent.vision_equal == 0)
+        desync_counts = {}
+        if match_ids:
+            counts = await db.fetch(
+                select(DesyncEvent.match_id, func.count().label("total"))
+                .where(DesyncEvent.match_id.in_(match_ids), DesyncEvent.vision_equal == 0)
+                .group_by(DesyncEvent.match_id)
             )
-            if mismatches:
-                desync_counts[mid] = mismatches
+            desync_counts = {row["match_id"]: row["total"] for row in counts}
         for entry in entries:
             mid = entry.get("match_id")
             if mid and mid in desync_counts:

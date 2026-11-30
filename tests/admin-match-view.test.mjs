@@ -63,6 +63,7 @@ const boot = (respond) => {
   const ui = new Map();
   const requests = [];
   const downloads = [];
+  const copied = [];
   const get = (id) => {
     if (id.startsWith('#')) assert.ok(domIds.has(id.slice(1)) || renderedIds.has(id.slice(1)), `unknown element ${id}`);
     if (!ui.has(id)) ui.set(id, new Element());
@@ -100,7 +101,7 @@ const boot = (respond) => {
       requests.push({ path, init });
       return Promise.resolve(respond(path));
     },
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: { clipboard: { writeText: async (text) => copied.push(text) } },
     Blob,
     FileReader: class {
       readAsDataURL(blob) {
@@ -115,12 +116,12 @@ const boot = (respond) => {
     get('#session-log-list').click({
       closest: (selector) => (selector.startsWith('tr') ? { dataset: { sessionLogId: id } } : null),
     });
-  return { get, open, requests, downloads };
+  return { get, open, requests, downloads, copied };
 };
 
 test('row opens a summary immediately and never fetches raw log or screenshots until requested', async () => {
   const summary = pending();
-  const { get, open, requests, downloads } = boot((path) => {
+  const { get, open, requests, downloads, copied } = boot((path) => {
     if (path.endsWith('/summary')) return summary.response;
     if (path.includes('/session-timeline')) return error;
     if (path.includes('/desync-events'))
@@ -154,6 +155,8 @@ test('row opens a summary immediately and never fetches raw log or screenshots u
   assert.match(timeline.textContent, /could not load/i);
   assert.equal(verdicts.textContent, 'Desync not verified.');
   assert.equal(requests.length, 3);
+  await get('#viewer-copy').click();
+  assert.match(copied[0], /Check input receipts for frame 200/);
   await get('#viewer-download').click();
   assert.equal(requests.at(-1).path, '/admin/api/session-logs/42/export');
   assert.equal(requests.at(-1).init.headers['X-Admin-Key'], 'fixture-key');
