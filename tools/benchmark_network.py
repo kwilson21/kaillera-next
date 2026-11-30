@@ -72,6 +72,7 @@ TRIAL_SOURCES = (
     "tests/local-input-timing.mjs",
     "tests/execution-timing.mjs",
     "tests/rb-page-network.mjs",
+    "web/src/play/network-arrivals.ts",
     "tests/link-schedule.mjs",
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",

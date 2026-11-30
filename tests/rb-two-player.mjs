@@ -762,6 +762,10 @@ const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
+const BENCH_QUALITY_SHADOW = process.env.BENCH_QUALITY_SHADOW === '1';
+if (BENCH_QUALITY_SHADOW && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_QUALITY_SHADOW needs a loopback Rollback network baseline');
+}
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
 const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
@@ -2087,7 +2091,20 @@ const guest = await mkPage(guestBrowser, 'guest', {
 });
 // LOSE_INPUTS_BEFORE_FALLBACK re-arms the host's transport through knDiag,
 // which exists only with ?knDiag (it turns on nothing else).
-const HOST_QUERY = QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
+const QUALITY_QUERY = BENCH_QUALITY_SHADOW ? '&tickProfile=1' : '';
+const containsShadowGrade = (data) =>
+  typeof data === 'string' && /"grade"\s*:\s*"(Excellent|Good|Fair|Poor|Unstable)"/.test(data);
+let shadowReportSent = false;
+if (BENCH_QUALITY_SHADOW) {
+  const check = (data) => {
+    shadowReportSent ||= containsShadowGrade(data);
+  };
+  for (const page of [host, guest]) {
+    page.on('request', (request) => check(request.postData()));
+    page.on('websocket', (socket) => socket.on('framesent', (frame) => check(frame.payload)));
+  }
+}
+const HOST_QUERY = QUERY + QUALITY_QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
 let shadowInOutgoingPayload = false;
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const checkPayload = (payload) => {
@@ -2099,8 +2116,16 @@ if (BENCH_DELAY_POLICY === 'browser-shadow') {
 
 await host.goto(`${URL}/play.html?room=${room}&host=1&name=Host&mode=rollback${HOST_QUERY}`);
 await host.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
-await guest.goto(`${URL}/play.html?room=${room}&name=Guest${QUERY}`);
+await guest.goto(`${URL}/play.html?room=${room}&name=Guest${QUERY}${QUALITY_QUERY}`);
 await guest.waitForSelector('#overlay', { state: 'visible', timeout: 20000 });
+if (BENCH_QUALITY_SHADOW) {
+  for (const page of [host, guest]) {
+    await page.waitForFunction(() => typeof window.knNetworkQualityShadow === 'function');
+    if ((await page.evaluate(() => window.knNetworkQualityShadow())) !== null)
+      throw new Error('The local connection grade must be off by default');
+  }
+  await host.evaluate(() => window.knNetworkQualityShadow(true));
+}
 for (const [index, p] of [host, guest].entries()) {
   await p.locator("#rom-drop input[type='file']").setInputFiles(ROM);
   if (!CAPTURE_TRAINING) continue;
@@ -4060,6 +4085,19 @@ const collect = (p, VISUAL_CHECK) =>
   }, VISUAL_CHECK);
 const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
 const executionTiming = await finishExecutionTrace?.(H.executionTiming, G.executionTiming);
+const browserQualityShadow = BENCH_QUALITY_SHADOW
+  ? {
+      ...(await host.evaluate(() => {
+        const host = window.knNetworkQualityShadow();
+        // Pause and resume within one browser task, before another shadow poll.
+        window.NetplayRollback.pauseTick();
+        window.NetplayRollback.resumeTick();
+        const pauseCleared = window.knNetworkQualityShadow() === null;
+        return { host, pauseCleared, cleared: window.knNetworkQualityShadow(false) === null };
+      })),
+      guest: await guest.evaluate(() => window.knNetworkQualityShadow()),
+    }
+  : null;
 // The lag each page read its hashes at (tests/hash-lag.mjs), and the largest
 // any page used at any point (a re-arm mid-match can change it): how far
 // behind a frame an event can show in the hashes.
@@ -5289,6 +5327,8 @@ if (NETWORK_BASELINE) {
   };
   if (executionTiming) summary.networkBaseline.executionTiming = executionTiming;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
+  if (browserQualityShadow)
+    summary.networkBaseline.browserQualityShadow = { ...browserQualityShadow, shadowReportSent };
   if (BENCH_PRESENTATION_TIMING) {
     summary.networkBaseline.presentationTiming = { host: H.presentationTiming, guest: G.presentationTiming };
   }
@@ -6203,7 +6243,18 @@ if (baselineFailed)
   console.log(
     'NETWORK_BASELINE: both peers must report the window, use the requested configuration and exercise the input fault',
   );
+const browserQualityShadowFailed =
+  BENCH_QUALITY_SHADOW &&
+  (!browserQualityShadow.host ||
+    browserQualityShadow.host.version !== 1 ||
+    browserQualityShadow.guest !== null ||
+    !browserQualityShadow.pauseCleared ||
+    !browserQualityShadow.cleared ||
+    shadowReportSent ||
+    [H.sync, G.sync].some(containsShadowGrade));
+if (browserQualityShadowFailed) console.log('BENCH_QUALITY_SHADOW: expected only a temporary host grade');
 const failed =
+  browserQualityShadowFailed ||
   (CHROMIUM_GPU && chromiumRenderer !== 'native') ||
   presentationTimingFailed ||
   executionTimingFailed ||

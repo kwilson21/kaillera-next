@@ -270,6 +270,13 @@
   const _diagnosticOptions = window.KNDiag?.options ?? {};
   const _isLocalDev = _diagnosticOptions.local;
   const _delayShadow = _isLocalDev ? window.KNCore?.play?.createDelayShadow?.() : null;
+  const _networkQualityShadow =
+    _isLocalDev && _diagnosticOptions.tickProfile
+      ? window.KNCore?.play?.createNetworkQualityShadow?.({
+          source: () => _networkQualitySource(),
+          profile: () => window.__knTickProfile || [],
+        })
+      : null;
   const _knPerfLight = _diagnosticOptions.light;
   const _knTraceDiagnostics = _diagnosticOptions.trace;
   const _knDeepDiagnostics = _diagnosticOptions.deep;
@@ -6487,6 +6494,7 @@
       window.KNDesync?.forgetFrom(lateFrame);
       _rbCheckBook?.forgetFrom(lateFrame);
       _trainingCapture?.rewind(lateFrame);
+      _networkQualityShadow?.clear();
       if (!_cutRerun || lateFrame < _cutRerun.from) _cutRerun = { from: lateFrame, at: performance.now() };
     }
     return lateFrame;
@@ -6856,6 +6864,7 @@
   const TICK_MAX_BACKLOG_SLOTS = 12; // was 4, which a 5+ frame rollback's replay could exceed
   let _tickDroppedSlots = 0; // slots skipped by the backlog reset (reported in knTickProfileSummary)
   const _stopTickPump = () => {
+    _networkQualityShadow?.clear();
     if (_tickInterval !== null) clearInterval(_tickInterval);
     if (_tickRaf !== null) APISandbox.nativeCancelRAF(_tickRaf);
     _tickWorker?.terminate();
@@ -8457,6 +8466,7 @@
             ),
           ),
         recovering: () => {
+          _networkQualityShadow?.clear();
           _pendingResyncState = null;
           setStatus('Verifying checkpoint recovery…', 'recovering');
         },
@@ -18864,10 +18874,74 @@
     return mask;
   };
 
+  const _networkQualityWindowUsable = () => {
+    if (
+      _phase !== PHASE_RUNNING ||
+      !_useCRollback ||
+      _predictionsPaused ||
+      _externalTickPaused ||
+      _isSpectator ||
+      _rbTransport !== 'dual' ||
+      _rbInitFrame < 0 ||
+      _frameNum <= _rbInitFrame + BOOT_GRACE_FRAMES ||
+      document.hidden ||
+      window.EJS_emulator?.paused ||
+      _coreFatalError ||
+      window._rbPendingInit ||
+      (_config.matchReturn && !_config.matchReturn.playing) ||
+      _lastUsersUpdated?.hostReturnDeadline ||
+      _lateJoinHoldsFrame() ||
+      _joinHold ||
+      _checkpoint?.holdsFrame ||
+      _cutRerun ||
+      _ownerRepair ||
+      _pendingResyncState ||
+      _resyncRequestInFlight ||
+      _owedResync ||
+      _lifecycleResyncPending ||
+      _syncTargetFrame >= 0 ||
+      _catchUpTo >= 0 ||
+      _hostMatchUnverified() ||
+      _activeRoster?.size !== 2
+    )
+      return false;
+    const game = _config?.gameId;
+    return (game === 'ssb64' || game === 'smash-remix') && NetplayRollbackApi.isInMatch();
+  };
+
+  const _networkQualitySource = () => {
+    if (!_networkQualityWindowUsable()) return null;
+    const peers = getInputPeers();
+    const peer = peers[0];
+    if (
+      peers.length !== 1 ||
+      peer.synthetic ||
+      peer.reconnecting ||
+      _peerPhantom[peer.slot] ||
+      peer.dc?.readyState !== 'open' ||
+      !peer.rbDcUnreliable ||
+      peer.rbDc?.readyState !== 'open'
+    )
+      return null;
+    const failedRollbacks = window.EJS_emulator?.gameManager?.Module?._kn_get_failed_rollbacks?.();
+    if (!Number.isInteger(failedRollbacks) || failedRollbacks < 0) return null;
+    return {
+      ordered: peer.dc,
+      fast: peer.rbDc,
+      epoch: _syncQueueEpoch,
+      resyncs: _resyncCount,
+      request: _resyncRequestId,
+      failedRollbacks,
+      frame: _frameNum,
+      rtt: peer.rttSamples ?? [],
+    };
+  };
+
   const tick = () => {
     _executionTiming?.enter(_tickNextAt + TICK_TARGET_MS);
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
+    if (_networkQualityShadow?.observing && !_networkQualityWindowUsable()) _networkQualityShadow.clear();
     _trainingCapture?.observe(_syncQueueEpoch, _trainingPeerMask(), _frameNum, DELAY_FRAMES);
     _chk('enter');
     if (_phase !== PHASE_RUNNING) {
@@ -21768,6 +21842,7 @@
     );
     if (!publication) return false;
     _ownerRepair = { proof, publication, attempts, peerKey: owner.peerKey, failed, mod, fed: false };
+    _networkQualityShadow?.clear();
     if (!_ownerRelay().sendRequest(proof)) {
       _ownerRepair = null;
       _recovery.publication.cancelActive(_syncQueueEpoch, now);
@@ -23387,6 +23462,7 @@
     _lateJoin = false;
     _phase = PHASE_IDLE;
     _delayShadow?.clear();
+    _networkQualityShadow?.clear();
     _runSubstate = RUN_NORMAL;
     window._knPreventRetroArchVisibilityPause = false;
     if (window._knSyncLog === _syncLog) window._knSyncLog = null;
@@ -23763,6 +23839,7 @@
     pauseTick: () => {
       if (!_externalTickPaused) {
         _externalTickPaused = true;
+        _networkQualityShadow?.clear();
         window.VirtualGamepad?.clearBufferedButtons();
         // Reset the deadline so we don't try to "catch up" on the lost time.
         _tickNextAt = performance.now() + TICK_TARGET_MS;
@@ -24017,6 +24094,16 @@
   if (_isLocalDev) {
     window.knSelfTest = () => window.NetplayRollback?.selfTest?.() ?? 'not available';
     window.knRollbackStats = () => window.NetplayRollback?.getRollbackStats?.() ?? 'not available';
+  }
+  if (_networkQualityShadow) {
+    window.knNetworkQualityShadow = (enabled) => {
+      if (typeof enabled === 'boolean') _networkQualityShadow.setEnabled(enabled);
+      return _networkQualityShadow.read();
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) _networkQualityShadow.clear();
+    });
+    window.addEventListener('pagehide', () => _networkQualityShadow.setEnabled(false));
   }
   if (_delayShadow) {
     window.knDelayShadow = (enabled) => {

@@ -721,6 +721,7 @@ engine_start() {
   expect_violation "$archive" core_archive_before unknownSkipsCache 2
   expect_violation "$archive" core_archive_before workerHasKnownIdentity 4
   verify specs/adaptive_network_start.qnt adaptive_network_start allHold init 10
+  verify specs/network_quality_shadow.qnt network_quality_shadow allHold init 8
   local START=specs/engine_start.qnt
   verify "$START" engine_start_current allHold
   verify "$START" replacement_start_transport_fixed armsWithSelectedTransport init 8

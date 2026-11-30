@@ -8,6 +8,9 @@
  */
 import { createLinkSchedule, createSeededRandom } from './link-schedule.mjs';
 import { createDirectionalInputGate } from './directional-input-gate.mjs';
+import { createFastFrameWindow, createInputArrivalProbe } from '../web/src/play/network-arrivals.ts';
+
+export { createFastFrameWindow, createInputArrivalProbe };
 
 /**
  * Impair application messages during the battle. A dropped unordered input
@@ -43,86 +46,6 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
       return 0;
     },
   };
-}
-
-export function createFastFrameWindow() {
-  const frames = new Set();
-  let source;
-  let first = Infinity;
-  let last = -1;
-  let valid = true;
-  return {
-    record(channel, data) {
-      if (!valid || data.byteLength < 8 || data.byteLength % 4) return;
-      // Only the first int32, the newest frame tag in the input-wire header.
-      const frame = new Int32Array(data, 0, 1)[0];
-      if (frame < 0) return;
-      source ??= channel;
-      first = Math.min(first, frame);
-      last = Math.max(last, frame);
-      if (source !== channel || last - first >= 1200) {
-        valid = false;
-        frames.clear();
-        return;
-      }
-      frames.add(frame);
-    },
-    summarize(channel) {
-      if (!valid || source !== channel || frames.size < 2) return null;
-      const sorted = [...frames].sort((a, b) => a - b);
-      let longestGapFrames = 0;
-      for (let index = 1; index < sorted.length; index++) {
-        longestGapFrames = Math.max(longestGapFrames, sorted[index] - sorted[index - 1] - 1);
-      }
-      return { observedFrames: frames.size, missingFrames: last - first + 1 - frames.size, longestGapFrames };
-    },
-  };
-}
-
-export function createInputArrivalProbe(now, fastFrameWindowOf = null) {
-  const gaps = new Map();
-  let generation = 0;
-  let fastFrames;
-  const arm = () => {
-    generation++;
-    gaps.clear();
-    fastFrames = fastFrameWindowOf?.();
-  };
-  const observe = (channel) => {
-    const label = channel.label;
-    if (label !== 'lockstep' && label !== 'rollback-input') return;
-    let previousAt = 0;
-    let seenGeneration = 0;
-    channel.addEventListener('message', (event) => {
-      if (!generation || !(event.data instanceof ArrayBuffer)) return;
-      if (label === 'rollback-input') fastFrames?.record(channel, event.data);
-      const at = now();
-      if (seenGeneration === generation) {
-        let samples = gaps.get(label);
-        if (!samples) gaps.set(label, (samples = []));
-        samples.push(at - previousAt);
-        if (samples.length > 1200) samples.shift();
-      }
-      seenGeneration = generation;
-      previousAt = at;
-    });
-  };
-  const summarize = () =>
-    Object.fromEntries(
-      [...gaps].map(([label, intervals]) => {
-        const sorted = intervals.slice().sort((a, b) => a - b);
-        return [
-          label,
-          {
-            samples: sorted.length,
-            p50Ms: sorted[Math.ceil(sorted.length * 0.5) - 1],
-            p95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
-            maxMs: sorted.at(-1),
-          },
-        ];
-      }),
-    );
-  return { arm, observe, summarize, summarizeFastFrames: (channel) => fastFrames?.summarize(channel) ?? null };
 }
 
 export const networkInitScript = (
