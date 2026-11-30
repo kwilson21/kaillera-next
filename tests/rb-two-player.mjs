@@ -20,8 +20,9 @@
  *     right after the apply step (the kn_set_frame after kn_sync_write), its
  *     18 packed hidden words, kn_get_hidden_state_fingerprint and RSP HLE
  *     state equal the host's as it read that state (kn_sync_read) for that
- *     frame. With RESYNC_ONE_BACK or RESYNC_SAME_FRAME at least one is
- *     compared. Reported as `resyncExtras` in summary.json
+ *     frame. Forced channel resyncs require a complete comparison of the
+ *     applied state. Socket follow-up checks require two. Reported as
+ *     `resyncExtras` in summary.json
  *   - no failed rollbacks or integrity events (R2-R5 and fatal WASM traps
  *     in docs/netplay-invariants.md) in either peer's engine or sync log
  *   - no rollback input-stall timeouts below frame 300 on either peer
@@ -709,6 +710,7 @@ import { buildQualityObserver } from './quality-observer-script.mjs';
 import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
+import { sameResyncSidecars, socketFollowUpEvidence, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
 import path from 'node:path';
@@ -727,6 +729,7 @@ import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
 import { wrapNativeExport } from './native-export-probe.mjs';
+import { resyncExtrasProbeInitScript } from './resync-extras-probe.mjs';
 import { installMixedBattleInput } from './mixed-battle-input.mjs';
 import { watchCompositedFrames } from './composited-frames.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
@@ -1771,78 +1774,6 @@ const recordEventsInitScript = () => {
         return real(type, msg, meta);
       }),
   });
-};
-
-// Every run, both pages: what a resync leaves out of kn_sync_read. Each
-// kn_sync_read records the page's hidden state as it is read (the 18 packed
-// words, kn_get_hidden_state_fingerprint, and a hash of the RSP HLE state),
-// by the core's frame; each kn_set_frame that follows a kn_sync_write (the
-// end of a resync's apply step, applySyncState) records the same, by the
-// frame set, before any frame runs. The run compares the guest's with the
-// host's read for that frame (resyncExtras in summary.json).
-const resyncExtrasProbeInitScript = (wrapNativeExport) => {
-  window.__knWrapNativeExport = wrapNativeExport;
-  const P = { reads: [], applies: [], wrapped: false, modules: 0 };
-  const seen = new WeakSet();
-  window.__knResyncExtras = P;
-  const hiddenOf = (m) => {
-    const out = { fp: m._kn_get_hidden_state_fingerprint?.() ?? null, words: null, hle: null, hleBytes: 0 };
-    if (m._kn_pack_hidden_state_impl) {
-      const ptr = m._malloc(18 * 4);
-      m._kn_pack_hidden_state_impl(ptr);
-      out.words = Array.from(new Uint32Array(m.HEAPU32.buffer, ptr, 18));
-      m._free(ptr);
-    }
-    const size = m._kn_hle_state_size?.() ?? 0;
-    if (size > 0 && m._kn_hle_save_to) {
-      const ptr = m._malloc(size);
-      m._kn_hle_save_to(ptr);
-      const bytes = new Uint8Array(m.HEAPU8.buffer, ptr, size);
-      let h = 2166136261;
-      for (let i = 0; i < size; i++) h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
-      m._free(ptr);
-      out.hle = h.toString(16);
-      out.hleBytes = size;
-    }
-    if (window.__knReadFight) out.fight = window.__knReadFight();
-    return out;
-  };
-  const wrap = () => {
-    const m = window.EJS_emulator?.gameManager?.Module;
-    if (!m?._kn_sync_read || !m._kn_sync_write || !m._kn_set_frame || !m._kn_get_frame || seen.has(m)) return;
-    seen.add(m);
-    P.modules++;
-    const around = (name, body) => Object.assign(wrapNativeExport(m, name, body), { knResyncProbe: true });
-    around('_kn_sync_read', (call, args) => {
-      const n = call(...args);
-      if (n > 0) {
-        const read = { frame: m._kn_get_frame(), ...hiddenOf(m) };
-        P.reads.push(read);
-        if (read.fight) window.__knSavedFight?.(read.frame, read.fight);
-      }
-      return n;
-    });
-    let wrote = false;
-    around('_kn_sync_write', (call, args) => {
-      const r = call(...args);
-      wrote = r === 0;
-      return r;
-    });
-    around('_kn_set_frame', (call, args) => {
-      if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
-      const audit = wrote && window.__tp?.captureReconnectRewind;
-      const before = audit ? m._kn_get_frame() : null;
-      wrote = false;
-      const result = call(...args);
-      if (audit && m._kn_get_frame() === args[0]) audit(before, args[0]);
-      return result;
-    });
-    P.wrapped = true;
-  };
-  // Again for each new Module the page makes (a core restarted mid-match).
-  setInterval(wrap, 50);
-  // At the end: is the page's Module still the one wrapped last?
-  P.stillWrapped = () => !!window.EJS_emulator?.gameManager?.Module?._kn_sync_read?.knResyncProbe;
 };
 
 // RESYNC_ONE_BACK / RESYNC_SAME_FRAME (guest page only): lands the resync
@@ -3330,25 +3261,13 @@ if (inBattle) {
       // so only the replay shows it. Stopping on it keeps that answer the last
       // one applied, where the frames compared start: an engine without the
       // fix then shows the split instead of trying again past it.
-      const tail = received < 0 ? [] : hostLines.slice(received);
-      const read = tail.findIndex((l) => /host kn_sync_read:/.test(l));
-      const takenAt = read < 0 ? NaN : Number((tail[read].split('\t')[2] || '').replace('f=', ''));
+      const socketEvidence = socketFollowUpEvidence(hostLines);
       // `owed`: reached once the request was delivered with a replay in
       // flight (any engine records it). A safe host waits before answering.
       const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
       syncFollowUp.releasedInReplay = (record?.replayDepth ?? 0) > 0;
       syncFollowUp.socketRequestId = record?.requestId ?? null;
-      syncFollowUp.watched = owedMode
-        ? received >= 0 && syncFollowUp.releasedInReplay
-        : received >= 0 &&
-          (tail.some((l) => /SYNC-FOLLOW-UP-NEEDED /.test(l)) ||
-            tail
-              .slice(read + 1)
-              .some(
-                (l) =>
-                  /C-REPLAY start: depth=[1-9]/.test(l) &&
-                  Number((l.split('\t')[2] || '').replace('f=', '')) <= takenAt,
-              ));
+      syncFollowUp.watched = owedMode ? received >= 0 && syncFollowUp.releasedInReplay : socketEvidence.reached;
       await guest.evaluate((n) => {
         window.__knReleaseInputs();
         window.__knInputOverride = () => n;
@@ -4802,7 +4721,16 @@ const resyncOneBackReport = (() => {
 const resyncExtrasReport = (() => {
   const reads = H.resyncExtras?.reads ?? [];
   const applies = G.resyncExtras?.applies ?? [];
-  const same = (r, a) => r.fp === a.fp && r.hle === a.hle && JSON.stringify(r.words) === JSON.stringify(a.words);
+  let required = null;
+  if (RESYNC_FAULT) {
+    const lines = linesAfter(G.sync, resyncOneBack.guestAt?.seq ?? Infinity);
+    required = verifyResyncSidecars(reads, applies, lines, 'dc', 1);
+  } else if (SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed') {
+    const lines = linesAfter(G.sync, syncFollowUp.guestAt?.seq ?? Infinity);
+    const request = lines.findIndex((line) => /sent socket sync-request-full to host/.test(line));
+    const minimum = SYNC_FOLLOW_UP === 'owed' ? 1 : 2;
+    required = verifyResyncSidecars(reads, applies, request < 0 ? [] : lines.slice(request), 'socket', minimum);
+  }
   const compared = [];
   const unmatched = [];
   for (const a of applies) {
@@ -4811,10 +4739,10 @@ const resyncExtrasReport = (() => {
       unmatched.push(a.frame);
       continue;
     }
-    const r = atFrame.find((x) => same(x, a)) ?? atFrame.at(-1);
+    const r = atFrame.find((x) => sameResyncSidecars(x, a)) ?? atFrame.at(-1);
     compared.push({
       frame: a.frame,
-      equal: same(r, a),
+      equal: sameResyncSidecars(r, a),
       fp: r.fp === a.fp ? null : { host: r.fp, guest: a.fp },
       hle: r.hle === a.hle ? null : { host: r.hle, guest: a.hle },
       words: (r.words ?? []).flatMap((w, i) => (w === a.words?.[i] ? [] : [{ i, host: w, guest: a.words?.[i] }])),
@@ -4830,6 +4758,7 @@ const resyncExtrasReport = (() => {
     compared: compared.length,
     unmatched,
     mismatched: compared.filter((c) => !c.equal),
+    required,
   };
 })();
 // DESYNC_GUEST holds its change for 3 s. A rollback in that time re-runs
@@ -6263,10 +6192,15 @@ const syncFollowUpReport = (() => {
   // With `socket`, the answer under test is the one to the socket request.
   const viaSocket = SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed';
   const socketReceived = viaSocket ? at(hostLines, /received socket sync-request-full/) : 0;
-  const watch = socketReceived < 0 ? -1 : at(hostLines, /SYNC-FOLLOW-UP-WATCH /, socketReceived);
+  const watch = viaSocket
+    ? socketFollowUpEvidence(hostLines).watch
+    : socketReceived < 0
+      ? -1
+      : at(hostLines, /SYNC-FOLLOW-UP-WATCH /, socketReceived);
   const after = (re) => (watch < 0 ? -1 : at(hostLines, re, watch));
-  const needed = after(/SYNC-FOLLOW-UP-NEEDED /);
-  const skipped = after(/SYNC-FOLLOW-UP-SKIPPED /);
+  const socketEvidence = viaSocket ? socketFollowUpEvidence(hostLines) : null;
+  const needed = viaSocket ? (socketEvidence.needed ?? -1) : after(/SYNC-FOLLOW-UP-NEEDED /);
+  const skipped = viaSocket ? (socketEvidence.skipped ?? -1) : after(/SYNC-FOLLOW-UP-SKIPPED /);
   // The watch is logged as its state is taken, just after its dispatch: a
   // dispatch after it is the follow-up.
   const followUpDispatch = after(viaSocket ? /coord sync dispatch: .*over the socket/ : /coord sync dispatch: /);
@@ -6416,17 +6350,17 @@ if (RESYNC_FAULT)
         : 'RESYNC_SAME_FRAME: the resync landed on a frame kn_pre_tick had saved and not run:',
     JSON.stringify(resyncOneBackReport),
   );
-// Any applied state whose hidden or HLE state is not the host's fails the
-// run; a mode that forces a resync must also have compared one.
+// Compare every observed pair and require transport-specific evidence from
+// the forced channel and socket scenarios.
 const resyncExtrasFailed =
   resyncExtrasReport.mismatched.length > 0 ||
   !resyncExtrasReport.probed.host ||
   !resyncExtrasReport.probed.guest ||
-  (!!RESYNC_FAULT && resyncExtrasReport.compared === 0);
+  resyncExtrasReport.required?.passed === false;
 console.log(
   resyncExtrasFailed
-    ? "RESYNC-EXTRAS: an applied state left the guest with hidden or HLE state not the host's (or none compared):"
-    : "RESYNC-EXTRAS: every applied state left the guest with the host's hidden and HLE state:",
+    ? 'RESYNC-EXTRAS: sidecar mismatch or missing required evidence:'
+    : 'RESYNC-EXTRAS: observed pairs and required evidence passed:',
   JSON.stringify(resyncExtrasReport),
 );
 const startLostFailed =
