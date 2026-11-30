@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -72,22 +73,46 @@ def test_native_rewind_correction_restores_the_same_applied_input_history(native
     assert (rollback_count_without, rollback_count_late) == (0, 1)
 
 
-def test_delay_benchmark_checks_its_first_late_input_after_warmup(native_library):
+@pytest.fixture(scope="module")
+def delay_benchmark_tool():
     script = CORE.parents[1] / "tools" / "benchmark_native_delay.py"
     spec = importlib.util.spec_from_file_location("benchmark_native_delay", script)
     assert spec is not None and spec.loader is not None
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
+    return tool
 
+
+def test_delay_benchmark_checks_its_first_late_input_after_warmup(native_library, delay_benchmark_tool):
     engine = NativeReplay(native_library)
     own = [NEUTRAL] * 18
     remote = [PRESSED] * 10 + [NEUTRAL] * 8
     for delay, replays in ((5, 2), (7, 0)):
-        reference, on_time = tool.replay(engine, own, remote, list(range(18)), delay, 25)
-        counts, corrected = tool.replay(engine, own, remote, list(range(6, 24)), delay, 25)
+        reference, on_time = delay_benchmark_tool.replay(engine, own, remote, list(range(18)), delay, 25)
+        counts, corrected = delay_benchmark_tool.replay(engine, own, remote, list(range(6, 24)), delay, 25)
         assert corrected == on_time
         assert counts.failed == reference.failed == 0
         assert counts.replay_steps == replays
+
+
+def test_delay_benchmark_rejects_coverage_rounded_to_one(tmp_path, native_library, delay_benchmark_tool):
+    file = tmp_path / "summary.json"
+    file.write_text(
+        json.dumps(
+            {
+                "hashCompare": {
+                    "battleFramesCompared": 2999,
+                    "battleSpan": 3000,
+                    "battleCoverage": 1,
+                    "gameplayMismatches": 0,
+                    "gameStateMismatches": 0,
+                    "fullStateMismatches": 0,
+                }
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="full hash coverage"):
+        delay_benchmark_tool.benchmark(NativeReplay(native_library), [file])
 
 
 def test_trace_requires_native_replay_order_and_matching_live_counters(native_library):

@@ -92,8 +92,7 @@ def benchmark(native: NativeReplay, summaries: list[Path]) -> list[dict]:
         summary = json.loads(data)
         hashes = summary["hashCompare"]
         if not (
-            hashes["battleFramesCompared"] > 0
-            and hashes["battleCoverage"] == 1
+            0 < hashes["battleFramesCompared"] == hashes["battleSpan"]
             and all(hashes[key] == 0 for key in ("gameplayMismatches", "gameStateMismatches", "fullStateMismatches"))
         ):
             raise ValueError(f"{path.name} needs a measured battle with full hash coverage and no mismatches")
