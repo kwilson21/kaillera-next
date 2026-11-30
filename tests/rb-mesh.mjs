@@ -195,6 +195,9 @@
  *   KN_URL must reach the same game server from both machines. Use the same
  *   Playwright version on both. The runner uploads KN_ROM to the browsers.
  * BATTLE_SEED fixes the generated battle inputs for repeated comparisons.
+ * BENCH_EXECUTION_TIMING=1 with tickProfile=1 uses that seed on each local
+ * Chromium link. It records renderer replay CPU and checkpoint capture CPU
+ * per player. Setup and battle checkpoint costs use separate windows.
  *
  * Each page reads a frame's hashes its engine's rollback window + 1 frames
  * behind the newest frame, the first frame no rollback can rewrite
@@ -227,6 +230,7 @@ import fs from 'fs';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
 import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
@@ -250,6 +254,7 @@ const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
 const delayFixture = BENCH_DELAY_FIXTURE
@@ -349,6 +354,15 @@ if (CANVAS_CADENCE_SLOT !== undefined) {
 const BROWSERS = process.env.BROWSERS?.split(',') ?? Array.from({ length: PLAYERS }, () => 'chromium');
 if (BROWSERS.length !== PLAYERS || BROWSERS.some((name) => name !== 'chromium' && name !== 'webkit'))
   fail('BROWSERS requires one chromium or webkit entry per player');
+if (
+  BENCH_EXECUTION_TIMING &&
+  (REMOTE_BROWSER ||
+    BROWSERS.some((b) => b !== 'chromium') ||
+    !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
+    BATTLE_SEED === null)
+) {
+  fail('BENCH_EXECUTION_TIMING needs seeded Chromium players on loopback with tickProfile=1');
+}
 if (!!REMOTE_BROWSER !== remoteSlots.size > 0)
   fail('REMOTE_BROWSER and REMOTE_SLOTS are both required for a split-host run');
 if (
@@ -462,6 +476,10 @@ for (const name of new Set(BROWSERS.filter((_, slot) => !remoteSlots.has(slot)))
   browsers.set(name, browser);
 }
 
+const executionRoles = BROWSERS.map((_, slot) => 'p' + (slot + 1));
+const finishExecutionTrace = BENCH_EXECUTION_TIMING
+  ? await startExecutionTrace(browsers.get('chromium'), executionRoles)
+  : null;
 const renderers = new Map();
 for (const [name, browser] of browsers) {
   if (name === 'webkit') continue;
@@ -477,12 +495,17 @@ for (const [name, browser] of browsers) {
 const mkPage = async (slot, browser) => {
   const name = `P${slot + 1}`;
   const ctx = await browser.newContext({ viewport: { width: 960, height: 720 } });
+  if (BENCH_EXECUTION_TIMING) {
+    await ctx.addInitScript({
+      content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(executionRoles[slot])}, true);`,
+    });
+  }
   if (BENCH_DELAY_POLICY && slot === 0) await addDelayTrialPolicy(ctx);
   await addNetworkInitScript(ctx, {
     lat: LAT,
     jitter: JITTER,
     kbps: LINK_KBPS,
-    seed: BENCH_DELAY_POLICY ? (BATTLE_SEED + slot) >>> 0 : null,
+    seed: BENCH_DELAY_POLICY || BENCH_EXECUTION_TIMING ? (BATTLE_SEED + slot) >>> 0 : null,
     forceRelay: BENCH_PACKET_RELAY,
   });
   if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect' && name === 'P1') {
@@ -953,6 +976,7 @@ const battleStart = await Promise.all(
     page.evaluate(() => {
       if (window.__knTickProfile) window.__knTickProfile.length = 0;
       window.NetplayRollback.resetCanvasCadence();
+      window.__knBenchmarkExecution?.arm();
       return { frame: window.__mesh.lastR, at: performance.now() };
     }),
   ),
@@ -1715,6 +1739,7 @@ const P = await Promise.all(
       checkpoint: window.__meshCheckpoint?.() ?? null,
       recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
       battleEnd: { frame: window.__mesh.lastR, at: performance.now() },
+      executionWindow: window.__knBenchmarkExecution?.stop(),
       tickProfile: window.__knTickProfile?.length ? window.knTickProfileSummary(1200) : null,
       canvasCadence: window.NetplayRollback.getCanvasCadence(),
       screenSize: (() => {
@@ -1779,6 +1804,7 @@ if (process.env.HOST_END_CHECK === '1') {
   hostEnd = await checkHostEnd(pages, OUT);
 }
 const delayRecommendation = BENCH_DELAY_POLICY ? await host.evaluate(() => window.__knDelayRecommendation) : undefined;
+const executionTiming = await finishExecutionTrace?.(...P.map((p) => p.executionWindow));
 await Promise.all([...browsers.values()].map((browser) => browser.close()));
 
 const catchUpsOf = (log, afterSeq = -1) =>
@@ -2794,6 +2820,7 @@ const summary = {
     : undefined,
 };
 if (hostEnd) summary.hostEnd = hostEnd;
+if (executionTiming) summary.executionTiming = executionTiming;
 fs.writeFileSync(`${OUT}/summary.json`, JSON.stringify(summary, null, 2));
 console.log(JSON.stringify(summary, null, 2));
 
@@ -2802,6 +2829,7 @@ if (SCREEN_SIZE && summary.screenSizes.some((size) => size !== SCREEN_SIZE)) {
 }
 
 const failed =
+  (BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer)) ||
   dropLinkProblems.length > 0 ||
   missingProblems.length > 0 ||
   removedInputProblems.length > 0 ||
