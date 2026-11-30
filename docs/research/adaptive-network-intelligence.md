@@ -105,6 +105,8 @@ The initial seed-8121 sweep passed all six local Chrome trials. Values combine r
 
 The six runs compared 4,534 finalized battle hashes with full coverage and no mismatches. Four frames reduced replay work under the two network profiles and added about 33 ms of configured input delay. The CPU-control runs stayed below 44 fps at both delays. These cases support keeping the device observation separate. The trials are too few to estimate out-of-family performance or calibrate a classifier.
 
+For timing-sensitive matrices on macOS or Linux, add `--exclusive` to reserve a turn before fingerprinting the running server. Updated benchmark runners share one reservation across a clone's worktrees. Use the existing timing checks for overlap from browsers or tools outside that reservation.
+
 ### Input arrival deadlines
 
 Use `--arrival-deadlines` on the network matrix to score forecasts three normal ticks before an input's first forward use. The receiver observes remote frame tags at native admission, including redundant history. It records aggregate counts and excludes discontinuous forward windows, recovery and failed rollback. The fixed forecast extrapolates from the latest admitted tag at 60 Hz. The adaptive forecast updates its per-tag interval with weight 1/8 on each new high-water mark. Both use the same three-frame time budget.
