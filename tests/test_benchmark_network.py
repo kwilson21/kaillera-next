@@ -172,3 +172,31 @@ def test_harness_identity_covers_indirect_and_untracked_sources(monkeypatch, tmp
     assert changed["harness_commit"] == original["harness_commit"]
     untracked.write_bytes(b"changed")
     assert benchmark.harness_identity(tmp_path / "out") != changed
+
+
+def test_blackout_shift_requires_quality_windows(monkeypatch, tmp_path, capsys):
+    out = tmp_path / "matrix"
+    monkeypatch.setenv("KN_ROM", "unused.z64")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_network",
+            "--out",
+            str(out),
+            "--profile",
+            "blackout-shift",
+            "--config",
+            "dual-4",
+            "--seed",
+            "1",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        benchmark.main()
+    assert error.value.code == 2
+    assert (
+        "fault-after-observation profiles require --quality-windows"
+        in capsys.readouterr().err
+    )
+    assert not out.exists()

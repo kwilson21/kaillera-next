@@ -1,0 +1,33 @@
+"""The generated schedules exercise the same engine entry points as the page."""
+
+import json
+
+import pytest
+import recovery_scenarios as lab
+
+TICK = lab.Action("tick")
+CHECKPOINT = [TICK, lab.Action("resync", 1), TICK]
+PREEMPT = [TICK] * 6 + [lab.Action("input", 4, 2), TICK, lab.Action("input", 5, 1)] + [TICK] * 3
+
+
+@pytest.mark.parametrize("actions", (CHECKPOINT, PREEMPT), ids=("host-state-after-rewind", "preempted-live-frontier"))
+def test_reduced_historical_schedule(lib, actions):
+    assert lab.run_schedule(lib, actions)[0] is None
+
+
+def test_seeded_three_player_schedules(lib):
+    result = lab.campaign(lib, seed=24, trials=64)
+    assert not result["findings"], json.dumps(result, indent=2)
+
+
+def test_minimizer_preserves_the_same_failure(monkeypatch):
+    first = lab.Action("input", 1, 2)
+    second = lab.Action("resync", 2)
+
+    def run(_lib, actions):
+        if first in actions and second in actions and actions.index(first) < actions.index(second):
+            return "target", 0, set()
+        return "different", 0, set()
+
+    monkeypatch.setattr(lab, "run_schedule", run)
+    assert lab.minimize(None, [TICK, first, TICK, second, TICK], "target") == [first, second]

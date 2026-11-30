@@ -41,6 +41,11 @@ KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 \
 
 Repeat with `BENCH_FRAME_DELAY=4` to compare one supported setting through the existing host-announced start path. This substitutes the host's start calculation in the harness. Both peers must report the requested effective delay. The harness checks finalized gameplay and game-state hashes with its existing coverage requirement. Its `networkBaseline` record excludes menu rollback counts, reports the retained subset of tick-profile samples in the measurement window, and preserves missing observations. Configured delay is a responsiveness cost in frames. It does not measure controller-to-display latency.
 
+Pass `--execution-timing` to the local Chromium matrix to collect each peer's
+P99 forward completion interval, frames completed after their scheduled
+60 Hz slot ended, and main-thread CPU and elapsed milliseconds in replay ticks.
+The main-thread clock comes from Chromium tracing; incomplete marks fail the run.
+
 Recorded on the same Mac with seeds 430 and 543. Rollbacks and replay ticks are host/guest counts during the measurement window.
 
 | LAT / JITTER (ms) | Match delay | Rollbacks | Replay ticks | Game fps | Finalized battle hashes |
@@ -297,6 +302,10 @@ In a separate seed-6844 relay trial, a single 5.8-second egress blackout after t
 The pacing comparison reuses the lab's early frame and clock readings to record only the average forward rate. It omits the rate when the observation's log coverage is incomplete or rollback failure, a stall timeout or resync occurs. The statistical rule can grade a suspected Poor window Fair when fast delivery is sparse, the early window still advances at 30 fps or more, and normal step p95 fits in one 60 Hz frame. These are the frame-rate and CPU budgets used for lab grading. The later window still provides the reference grade. Earlier artifacts and the synthetic simulator omit this feature and use the deadline rule's result.
 
 Eight native-rendering trial matches on fresh seeds 6846 and 6847 matched 6,751 finalized frames at full coverage. The pacing rule matched 7 of 12 graded peer observations, versus 5 for the deadline rule and 3 for the delay label. Both statistical rules withheld all four CPU controls. Pacing matched 4 of 4 Poor and 2 of 3 Fair observations. It missed both Excellent observations. This single-device test supports the moderate-loss distinction and leaves general classification unqualified.
+
+The replay comparison derives one p95 depth value from the existing early lab logs, with the same coverage and recovery checks as early pacing. For an ordinary grade with observed fast delivery and available device capacity, it uses early replay depth to distinguish Excellent, Good and Fair. It retains the earlier rule on severe grades or missing evidence. The `blackout-shift` profile injects its fault after the early observation to test a sudden link change. A grade based on the earlier interval can lag the new conditions.
+
+Six native-rendering seed-6854 matches passed, matching 6,238 finalized frames with full coverage. The replay rule and pacing baseline each got 4 of 10 grades right and withheld both CPU controls. Replay got all four Excellent grades versus two for pacing, and missed all four Good grades versus two correct for pacing. Keep pacing as the comparison baseline. On `blackout-shift`, both peers advanced at about 60 fps before impairment and 19.3 and 20.5 fps afterwards. Both later outcomes were Poor. Both rules missed them, demonstrating the need for a fresh observation when delivery changes.
 
 The [TypeScript rules](../../web/src/play/network-quality.ts) consume the same aggregate observations as the Python evaluator. `--browser-cases --fast-frame-gaps` exports versioned comparison cases with only the fields needed for inference. The deadline and pacing decisions matched Python on all 856 synthetic and real observations in Chromium 158 and WebKit 27.2, including 4× Chromium CPU throttling. Across these tests and an earlier 848-case run on the same Mac, p99 batch-average costs stayed below 3.3 µs per rule. The timing starts with an already assembled observation.
 

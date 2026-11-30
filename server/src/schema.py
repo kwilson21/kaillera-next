@@ -135,6 +135,7 @@ class MatchMetrics(Base):
     entry_count: Mapped[int | None] = mapped_column(Integer)
     rotated_at: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
+    gameplay_diagnosis: Mapped[str | None] = mapped_column(Text)
 
 
 class DesyncEvent(Base):

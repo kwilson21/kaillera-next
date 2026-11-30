@@ -18213,7 +18213,9 @@
   const _tickReturnRing = []; // [{ t, frame, tag }]
   const _TICK_RETURN_RING_MAX = 240;
   const _tickReturnTraceEnabled = _diagnosticOptions.tickReturnTrace;
+  const _executionTiming = _isLocalDev && RB_TICK_PROFILE ? window.__knBenchmarkExecution : null;
   const _markTickReturn = (tag) => {
+    _executionTiming?.finish(tag);
     _tickReturnCounts[tag] = (_tickReturnCounts[tag] || 0) + 1;
     if (_tickReturnTraceEnabled) {
       _tickReturnRing.push({ t: performance.now(), frame: _frameNum, tag });
@@ -18918,6 +18920,7 @@
   };
 
   const tick = () => {
+    _executionTiming?.enter(_tickNextAt + TICK_TARGET_MS);
     _tickEnteredCount = (_tickEnteredCount || 0) + 1;
     _tickReplayOnly = false;
     if (_networkQualityShadow?.observing && !_networkQualityWindowUsable()) _networkQualityShadow.clear();
