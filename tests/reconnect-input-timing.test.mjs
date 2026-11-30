@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { readReconnectInputTiming } from './reconnect-input-timing.mjs';
+import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 
 test('uses the reopened player channel and measures every tick through first forward use', () => {
   const log = [
@@ -28,4 +28,17 @@ test('uses the reopened player channel and measures every tick through first for
   assert.equal(metrics.bootstrapPackets, 1);
   window.__knTickProfile.shift();
   assert.equal(run(), null);
+});
+
+test('retains only full, finalized reads strictly before the authoritative rewind target', () => {
+  const hashes = Object.fromEntries(Array.from({ length: 10 }, (_, tag) => [tag, [tag + 1, 2, 3]]));
+  hashes[4][1] = 0;
+  const window = { __tp: { hashes }, __knHashLag: { lag: 3 } };
+  vm.runInNewContext(`(${installReconnectHashAudit.toString()})()`, { window });
+  window.__tp.captureReconnectRewind(8, 7);
+  window.__tp.captureReconnectRewind(6, 9);
+  hashes[5][0] = 0;
+  assert.deepEqual(JSON.parse(JSON.stringify(window.__tp.reconnectRewinds)), [
+    { from: 8, target: 7, lag: 3, finalized: { 5: [6, 2, 3] } },
+  ]);
 });

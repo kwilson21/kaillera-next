@@ -28,3 +28,21 @@ export function readReconnectInputTiming() {
       .filter((row) => row[3]?.startsWith(`reconnect input sent slot=${slot} `)).length,
   };
 }
+
+// Preserve finalized reads before the regular recorder invalidates its rewind
+// window. The sync-write/set-frame observer calls this only after the native
+// counter accepted the authoritative target.
+export function installReconnectHashAudit() {
+  const recorder = window.__tp;
+  recorder.reconnectRewinds = [];
+  recorder.captureReconnectRewind = (from, target) => {
+    const lag = window.__knHashLag?.lag;
+    if (!Number.isInteger(lag) || lag < 1 || from <= target) return;
+    const finalized = {};
+    for (let tag = Math.max(0, target - lag); tag <= Math.min(target - 1, from - lag); tag++) {
+      const triple = recorder.hashes[tag];
+      if (triple?.length === 3 && triple.every(Boolean)) finalized[tag] = triple.slice();
+    }
+    recorder.reconnectRewinds.push({ from, target, lag, finalized });
+  };
+}
