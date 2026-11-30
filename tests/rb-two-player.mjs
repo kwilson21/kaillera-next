@@ -689,6 +689,9 @@
  * NETWORK_BASELINE=1 adds aggregate battle-window network and engine metrics
  * to the local summary. Pair with KN_QUERY='&knperf=light&tickProfile=1'.
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
+ * BENCH_MIXED_CORE=1 pins builds on each peer in a local Rollback baseline.
+ * Set BENCH_HOST_CORE_URL and BENCH_GUEST_CORE_URL to the two loopback origins
+ * and BENCH_HOST_ARCHIVE_SHA and BENCH_GUEST_ARCHIVE_SHA to the full archive digests.
  * BENCH_FRAME_DELAY=1..9 substitutes the host's computed delay at the existing
  * start boundary. The harness requires the actual delay on both peers to match.
  * BENCH_DELAY_POLICY=shadow|apply|browser-shadow evaluates the start-only candidate.
@@ -714,6 +717,7 @@ import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
+import { prepareCoreReceipt } from './mixed-core-receipt.mjs';
 import {
   frozenRecoveries,
   frozenRecoveryNote,
@@ -771,6 +775,10 @@ const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
 if (benchNeural && !NETWORK_BASELINE) throw new Error('Predictor comparisons require a loopback network baseline');
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
+}
+const BENCH_MIXED_CORE = process.env.BENCH_MIXED_CORE === '1';
+if (BENCH_MIXED_CORE && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_MIXED_CORE needs a loopback Rollback network baseline');
 }
 const BENCH_QUALITY_SHADOW = process.env.BENCH_QUALITY_SHADOW === '1';
 if (BENCH_QUALITY_SHADOW && (!NETWORK_BASELINE || MODE !== 'rollback')) {
@@ -1994,6 +2002,12 @@ const resyncOneBackInitScript = () => {
   });
 };
 
+const mixedCoreReceipts = BENCH_MIXED_CORE
+  ? {
+      host: await prepareCoreReceipt(process.env.BENCH_HOST_CORE_URL, process.env.BENCH_HOST_ARCHIVE_SHA),
+      guest: await prepareCoreReceipt(process.env.BENCH_GUEST_CORE_URL, process.env.BENCH_GUEST_ARCHIVE_SHA),
+    }
+  : null;
 const mkPage = async (
   browser,
   name,
@@ -2003,6 +2017,7 @@ const mkPage = async (
   if (BENCH_ARRIVAL_DEADLINES) {
     await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
   }
+  if (mixedCoreReceipts) await mixedCoreReceipts[name].install(ctx);
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
@@ -4159,6 +4174,16 @@ const collect = (p, VISUAL_CHECK) =>
     };
   }, VISUAL_CHECK);
 const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
+if (mixedCoreReceipts) {
+  const [hostReceipt, guestReceipt] = await Promise.all([
+    mixedCoreReceipts.host.verify(host),
+    mixedCoreReceipts.guest.verify(guest),
+  ]);
+  fs.writeFileSync(
+    OUT + '/mixed-core-receipts.json',
+    JSON.stringify({ host: hostReceipt, guest: guestReceipt }, null, 2),
+  );
+}
 const executionTiming = await finishExecutionTrace?.(H.executionTiming, G.executionTiming);
 const browserQualityShadow = BENCH_QUALITY_SHADOW
   ? {
