@@ -1,5 +1,6 @@
 import copy
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -139,3 +140,44 @@ def test_mixed_controls_require_complete_matching_samples_on_each_role():
     a["trials"][0]["metrics"]["mixedBattle"]["guest"]["observed"] = 599
     with pytest.raises(ValueError, match="Incomplete"):
         quality.compare(a, copy.deepcopy(a))
+
+
+def test_labeled_release_panel_counts_defects_once_and_checks_the_affected_component(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    from evaluate_gameplay_quality import evaluate
+
+    baseline = matrix()
+    (tmp_path / "baseline.json").write_text(json.dumps(baseline))
+    profile = next(iter(baseline["profiles"]))
+    config = next(iter(baseline["configs"]))
+    target = {"profile": profile, "config": config, "role": "guest", "component": "forwardTps"}
+    cases = []
+    for n in range(40):
+        candidate = copy.deepcopy(baseline)
+        candidate["served_engine"]["sha256"] = {"engine": f"release-{n}"}
+        # One positive misses its labeled peer, and one neutral raises a false alert.
+        role = "host" if n == 19 else "guest"
+        if n <= 20:
+            for trial in candidate["trials"]:
+                trial["metrics"][role]["gameplayQuality"]["forwardTps"] = 50
+        filename = f"{n}.json"
+        (tmp_path / filename).write_text(json.dumps(candidate))
+        cases.append(
+            {"id": str(n), "baseline": "baseline.json", "candidate": filename, "expected": [target] if n < 20 else []}
+        )
+
+    assert evaluate(cases[:-1], tmp_path)["status"] == "inconclusive"
+    report = evaluate(cases, tmp_path)
+    assert (report["status"], report["detected"], report["falseAlerts"]) == ("pass", 19, 1)
+    assert report["cases"][19]["outcome"] == "missed"
+    second_miss = {**target, "role": "host"}
+    assert evaluate([{**cases[0], "expected": [second_miss]}, *cases[1:]], tmp_path)["status"] == "fail"
+    with pytest.raises(ValueError, match="already been scored"):
+        evaluate([*cases, {**cases[0], "id": "new name"}], tmp_path)
+    with pytest.raises(ValueError, match="distinct ID"):
+        evaluate([cases[0], cases[0]], tmp_path)
+
+    (tmp_path / "39.json").unlink()
+    partial = evaluate(cases, tmp_path)
+    assert (partial["status"], partial["neutral"], partial["inconclusive"]) == ("inconclusive", 20, 1)
+    assert partial["cases"][-1]["outcome"] == "inconclusive"
