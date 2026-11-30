@@ -162,13 +162,17 @@ def _compute_metrics(
 
     # Per-entry aggregates: single pass.
     checks = GameplayChecks()
+    recorded_slots = {slot for row in session_rows if type(slot := row.get("slot")) is int and 0 <= slot < 4}
     pacing_throttle_count = 0
     for e in merged_entries:
+        slot = e.get("slot")
+        if type(slot) is int and 0 <= slot < 4:
+            recorded_slots.add(slot)
         msg = e.get("msg")
         if not isinstance(msg, str):
             continue
         if msg.startswith("RB-CHECK "):
-            checks.observe(msg, e.get("slot"))
+            checks.observe(msg, slot)
         if "PACING-THROTTLE start" in msg:
             pacing_throttle_count += 1
 
@@ -192,7 +196,7 @@ def _compute_metrics(
         parquet_path=str(parquet_path) if parquet_path else None,
         parquet_bytes=parquet_bytes,
         entry_count=len(merged_entries),
-        gameplay_diagnosis=checks.diagnosis(merged_entries) if mode != "streaming" else None,
+        gameplay_diagnosis=checks.diagnosis(merged_entries, recorded_slots) if mode != "streaming" else None,
     )
 
 
