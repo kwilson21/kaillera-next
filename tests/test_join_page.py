@@ -95,6 +95,8 @@ def test_full_room_leads_with_watch(invite):
 )
 def test_invite_offers_a_saved_host_seat_only_in_its_own_retained_room(page, invite, record, query, token_room, offer):
     token = make_reconnect_token(token_room, "returning-host")
+    page.clock.install(time="2025-01-01T00:00:00Z")
+    page.clock.pause_at("2025-01-01T00:00:01Z")
     page.add_init_script(f"localStorage.setItem('kn-host-return:KAZ12345', {json.dumps(token)})")
     if record is not None:
         record = {

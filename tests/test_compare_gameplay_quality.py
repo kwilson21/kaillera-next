@@ -393,6 +393,43 @@ def test_mesh_comparison_detects_a_regression_on_the_last_guest(players):
     ]
 
 
+@pytest.mark.parametrize("players", [3, 4])
+def test_mesh_comparison_pairs_execution_costs_without_changing_alerts(players):
+    baseline = mesh_matrix(players)
+    baseline["execution_timing"] = True
+    for trial in baseline["trials"]:
+        trial["mesh"]["executionTiming"] = {
+            f"p{slot + 1}": {
+                "normalFrames": 600,
+                "replayTicks": 3,
+                "replayThreadCpuMs": 300,
+                "missedFrameDeadlines": 6,
+                "forwardGapP99Ms": 20,
+            }
+            for slot in range(players)
+        }
+    candidate = copy.deepcopy(baseline)
+    last = f"p{players}"
+    for trial in candidate["trials"]:
+        trial["mesh"]["executionTiming"][last].update(replayThreadCpuMs=900, missedFrameDeadlines=18)
+    result = quality.compare(baseline, candidate)
+    assert result["status"] == "pass"
+    host, *_, guest = result["groups"]
+    assert host["executionTiming"]["replayCpuMsPerForwardFrame"]["pairedDelta"] == 0
+    assert guest["role"] == f"guest-{players - 1}"
+    assert guest["executionTiming"]["replayCpuMsPerForwardFrame"] == {
+        "baseline": 0.5,
+        "candidate": 1.5,
+        "pairedDelta": 1.0,
+    }
+    candidate["trials"][1]["mesh"]["executionTiming"][last]["normalFrames"] -= 1
+    with pytest.raises(ValueError, match=f"guest-{players - 1} execution timing for seed 2"):
+        quality.compare(baseline, candidate)
+    del candidate["trials"][1]["mesh"]["executionTiming"][last]
+    with pytest.raises(ValueError, match="execution timing"):
+        quality.compare(baseline, candidate)
+
+
 @pytest.mark.parametrize(
     "damage",
     [
