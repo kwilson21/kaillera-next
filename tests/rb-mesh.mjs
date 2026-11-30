@@ -246,6 +246,9 @@ import {
 import { catchUpHoleInput } from './directional-input-gate.mjs';
 import { observeCheckpoint } from './checkpoint-observer.mjs';
 import { installNativeInputObserver } from './native-input-observer.mjs';
+import { wrapNativeExport } from './native-export-probe.mjs';
+import { resyncExtrasProbeInitScript } from './resync-extras-probe.mjs';
+import { exerciseSocketFollowUp, reportSocketFollowUp } from './socket-follow-up-mesh.mjs';
 import { appliedForTag, joinHashAgreement, joinInputAgreement, joinStateFrame } from './join-input-check.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
@@ -278,6 +281,7 @@ const PERMANENT_RECIPIENT = process.env.MISSING_RECIPIENT_PERMANENT === '1';
 const MISSING_RECIPIENT_FAILURES = PERMANENT_RECIPIENT ? 3 : Number(process.env.MISSING_RECIPIENT_FAILURES || 1);
 const FOLLOW_UP_RECIPIENT = process.env.FOLLOW_UP_RECIPIENT === '1';
 const FOLLOW_UP_SLOT = PLAYERS - 1;
+const SOCKET_FOLLOW_UP = process.env.SOCKET_FOLLOW_UP === '1';
 const CATCH_UP_MS = Number(process.env.CATCH_UP_MS || 0);
 const CATCH_UP_SLOT = Number(process.env.CATCH_UP_SLOT || 2);
 const CATCH_UP_HOLE = process.env.CATCH_UP_HOLE === '1';
@@ -351,6 +355,17 @@ if (BENCH_PACKET_RELAY && !BENCH_DELAY_POLICY && !BENCH_GAMEPLAY_QUALITY)
 if (BENCH_DELAY_FIXTURE && !(BENCH_DELAY_POLICY && LATE_JOIN && STARTERS === 2))
   fail('BENCH_DELAY_FIXTURE needs a loopback three-player late-join delay trial');
 if (![2, 3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 2, 3, or 4`);
+if (
+  SOCKET_FOLLOW_UP &&
+  (PLAYERS !== 3 ||
+    LATE_JOIN ||
+    MISSING_RECIPIENT ||
+    FOLLOW_UP_RECIPIENT ||
+    CATCH_UP_MS ||
+    RECOVERY_BYSTANDER ||
+    DROP_LINK)
+)
+  fail('SOCKET_FOLLOW_UP requires three starting players and no other recovery fault');
 if (LATE_JOIN && STARTERS < 2) fail('LATE_JOIN requires at least two starting players');
 if (PLAYERS === 2 && (FOLLOW_UP_RECIPIENT || RECOVERY_BYSTANDER || DROP_LINK))
   fail('FOLLOW_UP_RECIPIENT, RECOVERY_BYSTANDER, and DROP_LINK require three or four players');
@@ -623,6 +638,8 @@ const mkPage = async (slot, browser) => {
 const pages = [];
 const openPlayer = async (i, beforeNavigate) => {
   const page = await mkPage(i, browsers.get(browserKey(i)));
+  if (SOCKET_FOLLOW_UP && i < 2)
+    await page.addInitScript({ content: `(${resyncExtrasProbeInitScript})(${wrapNativeExport});` });
   const host = i === 0 ? '&host=1&mode=rollback' : '';
   const cadence = String(i) === CANVAS_CADENCE_SLOT ? '&canvasCadence=1' : '';
   await beforeNavigate?.(page);
@@ -753,7 +770,10 @@ const install = async (p, slot) => {
         // then the stick right, held, so its fighter walks where the host's
         // does not.
         if (W.against === 'neutral') return { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-        if (W.against === 'right') return { buttons: 0, lx: 70, ly: 0, cx: 0, cy: 0 };
+        if (W.against === 'right') {
+          W.rightFrom ??= f;
+          return { buttons: 0, lx: 70, ly: 0, cx: 0, cy: 0 };
+        }
         // MISSING_RECIPIENT_PERMANENT: the target walks left and right, never neutral.
         if (W.against === 'pace') return { buttons: 0, lx: Math.floor(f / 30) % 2 ? 70 : -70, ly: 0, cx: 0, cy: 0 };
         if (f >= until) {
@@ -1043,6 +1063,11 @@ const battleStart = await Promise.all(
   ),
 );
 const tBattle = Date.now();
+let socketFault;
+if (SOCKET_FOLLOW_UP) {
+  await host.waitForTimeout(3000);
+  socketFault = await exerciseSocketFollowUp(pages, lastSeq, waitForLine);
+}
 if (MISSING_RECIPIENT) {
   await host.waitForTimeout((BATTLE_SECONDS * 1000) / 3);
   missingRecipient.hostAt = await lastSeq(host);
@@ -1826,6 +1851,9 @@ const P = await Promise.all(
           return options?.match(/^mupen64plus-43screensize\|(\d+x\d+);/m)?.[1] ?? null;
         })(),
         nativeInputs: window.__knNativeInputObserver?.export() ?? null,
+        resyncExtras: window.__knResyncExtras
+          ? { ...window.__knResyncExtras, stillWrapped: window.__knResyncExtras.stillWrapped() }
+          : undefined,
         missingRecipientWire: window.__meshMissingRecipient ?? null,
         rosterHold: window.__meshRosterHold ?? null,
         missingInputs: window.__meshMissingInputs ?? 0,
@@ -1912,6 +1940,7 @@ const spans = (frames) =>
     }, []);
 
 const H = P[0];
+const socketFollowUp = SOCKET_FOLLOW_UP ? reportSocketFollowUp(socketFault, H, P[1], seqOf) : null;
 // DROP_LINK: from 30 frames before the drop to the frame the dropped guest's
 // reconnect resync lands on, its frames and the host's split by design.
 const linesAfterSeq = (x, seq) => x.sync.split('\n').filter((line) => seqOf(line) > seq);
@@ -1959,6 +1988,11 @@ const pairs = P.slice(1).map((G, gi) => {
       leftOut++;
       continue;
     }
+    if (slot === 1 && socketFollowUp?.passed && f >= socketFollowUp.firstFrame && f < socketFollowUp.recoveredAt) {
+      if (h[0] !== g[0] || (h[1] !== 0 && g[1] !== 0 && h[1] !== g[1])) recoveryMismatches.during++;
+      leftOut++;
+      continue;
+    }
     // DROP_LINK: the dropped guest's frames until its resync (none compared
     // if it never resynced: the run fails on that).
     if (
@@ -1976,6 +2010,7 @@ const pairs = P.slice(1).map((G, gi) => {
       (MISSING_RECIPIENT && f > missingRecipient.recoveredFrame) ||
       (FOLLOW_UP_RECIPIENT && followUpRecipient.recoveredFrame !== null && f > followUpRecipient.recoveredFrame) ||
       (CATCH_UP_HOLE && hole.recoveredFrame !== null && f > hole.recoveredFrame) ||
+      (socketFollowUp?.passed && f > socketFollowUp.recoveredAt) ||
       (RECOVERY_BYSTANDER && recovery.leftOut && f >= recovery.leftOut[1])
     )
       postRecovery++;
@@ -2893,6 +2928,7 @@ const summary = {
   phantoms,
   pairs,
   catchUp: catchUpReport,
+  socketFollowUp: socketFollowUp ?? undefined,
   hole: holeReport,
   recoveryBystander: RECOVERY_BYSTANDER
     ? {
@@ -2940,6 +2976,8 @@ if (executionTimingFailed)
 const failed =
   uplinkFailed ||
   qualityFailed ||
+  (SOCKET_FOLLOW_UP &&
+    (!socketFollowUp.passed || pairs.some((p) => p.postRecoveryFramesCompared < MIN_BATTLE_FRAMES))) ||
   executionTimingFailed ||
   dropLinkProblems.length > 0 ||
   missingProblems.length > 0 ||

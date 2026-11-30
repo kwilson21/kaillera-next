@@ -372,6 +372,7 @@ export const networkInitScript = (
   // before that tick. Kept in __knSocketRequestsHeld.
   window.__knHoldSocketRequests = 0;
   window.__knSocketRequestsHeld = [];
+  window.__knManualSocketRelease = false;
   const heldSocketRequests = [];
   const replayDepthNow = () => window.EJS_emulator?.gameManager?.Module?._kn_get_replay_depth?.() ?? 0;
   const releaseHeldSocketRequests = () => {
@@ -382,6 +383,7 @@ export const networkInitScript = (
       realOnevent.call(socket, packet);
     }
   };
+  window.__knReleaseSocketRequests = releaseHeldSocketRequests;
   // SYNC_FOLLOW_UP=owed (the host page): with window.__knReleaseOnReplay set,
   // a held request is not delivered after the next input packet but between
   // two ticks while the replay those inputs caused is still in flight (the
@@ -494,6 +496,7 @@ export const networkInitScript = (
           const handled = fn.call(this, data === e.data ? e : new MessageEvent('message', { data }));
           if (
             heldSocketRequests.length &&
+            !window.__knManualSocketRelease &&
             (ch.label === 'lockstep' || ch.label === 'rollback-input') &&
             typeof data !== 'string'
           ) {
@@ -537,7 +540,12 @@ export const networkInitScript = (
             args[1]?.type === 'sync-request-full-socket'
           ) {
             window.__knHoldSocketRequests--;
-            const record = { requestId: args[1].requestId ?? null, heldAt: performance.now(), releasedAt: null };
+            const record = {
+              requestId: args[1].requestId ?? null,
+              requesterSid: args[1].requesterSid,
+              heldAt: performance.now(),
+              releasedAt: null,
+            };
             window.__knSocketRequestsHeld.push(record);
             heldSocketRequests.push({ socket: this, packet, record });
             return;
