@@ -218,9 +218,12 @@ def test_all_lab_margins_require_both_peers_and_report_missing_callback_counts()
 
 
 def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
-    pair = compare(trial("shadow"), trial("apply"))
+    applied = trial("apply")
+    applied["metrics"]["inputTiming"]["guest"]["censored"] = 1
+    pair = compare(trial("shadow"), applied)
     assert pair["status"] == "measured-reduction"
     assert pair["savedFrames"] == 2
+    assert pair["apply"]["inputTiming"]["guest"]["censored"] == 1
     assert pair["inputTimingGainMs"] == {
         "host": {"p50Ms": 33, "p95Ms": 33},
         "guest": {"p50Ms": 33, "p95Ms": 32},

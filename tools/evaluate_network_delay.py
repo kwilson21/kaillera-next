@@ -176,11 +176,14 @@ def timing_samples(metrics, kind):
         if kind == "inputTiming":
             p50, p95 = sample.get("p50Ms"), sample.get("p95Ms")
             unmatched = sample.get("unmatched")
+            censored = sample.get("censored", 0)
             if (
                 type(count) is not int
                 or count < 5
                 or type(unmatched) is not int
                 or unmatched != 0
+                or type(censored) is not int
+                or censored < 0
                 or not nonnegative(p50)
                 or not nonnegative(p95)
                 or p50 > p95
@@ -192,6 +195,8 @@ def timing_samples(metrics, kind):
                 "p50Ms": p50,
                 "p95Ms": p95,
             }
+            if "censored" in sample:
+                samples[role]["censored"] = censored
         else:
             missed = sample.get("missedCallbacks")
             burst = sample.get("burstCallbacks")
