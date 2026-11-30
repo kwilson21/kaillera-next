@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from hashlib import file_digest, sha256
 from itertools import product
 from pathlib import Path
@@ -15,6 +16,11 @@ from random import Random
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {
@@ -314,6 +320,27 @@ def run_trial(
     return trial
 
 
+@contextmanager
+def benchmark_slot(checkout: Path, *, exclusive: bool):
+    if fcntl is None:
+        yield
+        return
+    common = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=checkout,
+        text=True,
+    ).strip()
+    path = Path(common) / "kaillera-network-benchmark.lock"
+    with path.open("a") as lock:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Waiting for other benchmark worktrees in this clone", file=sys.stderr, flush=True)
+            fcntl.flock(lock, mode)
+        yield
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -326,6 +353,11 @@ def main() -> int:
         help="local label for the device pair and hardware setup used for release comparison",
     )
     parser.add_argument("--order-seed", type=int, default=0)
+    parser.add_argument(
+        "--exclusive",
+        action="store_true",
+        help="wait for exclusive benchmark access within this Git clone and its worktrees",
+    )
     parser.add_argument("--quality-windows", action="store_true")
     parser.add_argument("--native-renderer", action="store_true")
     parser.add_argument("--packet-relay", action="store_true")
@@ -348,6 +380,8 @@ def main() -> int:
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
+    if args.exclusive and fcntl is None:
+        parser.error("--exclusive requires POSIX file locking")
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
 
@@ -373,6 +407,11 @@ def main() -> int:
             "quality windows use the dual-4 reference and 10 to under 40 battle seconds"
         )
 
+    with benchmark_slot(ROOT, exclusive=args.exclusive):
+        return run_matrix(args, parser)
+
+
+def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     base_url = os.environ.get("KN_URL") or "http://localhost:27888"
     try:
         loaded_engine = served_engine(base_url)
@@ -404,6 +443,7 @@ def main() -> int:
         "composited_frames": args.composited_frames,
         "neural_prediction": args.neural_prediction,
         "mixed_battle": args.mixed_battle,
+        "exclusive": args.exclusive,
         "order_seed": args.order_seed,
         "quality_rig": args.quality_rig,
         "seeds": sorted(set(args.seed)),

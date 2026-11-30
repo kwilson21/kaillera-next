@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,52 @@ SPEC = importlib.util.spec_from_file_location("benchmark_network", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 benchmark = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(benchmark)
+
+
+@pytest.mark.skipif(benchmark.fcntl is None, reason="POSIX flock required")
+def test_benchmark_reservation_covers_other_worktrees_of_the_clone(tmp_path):
+    checkout = tmp_path / "primary"
+    checkout.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True)
+
+    git("init", "--quiet")
+    git(
+        "-c",
+        "user.name=Lab",
+        "-c",
+        "user.email=lab@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    )
+    worktree = tmp_path / "second"
+    git("worktree", "add", "--quiet", "--detach", str(worktree))
+    lock_path = checkout / ".git" / "kaillera-network-benchmark.lock"
+    fcntl = benchmark.fcntl
+
+    with (
+        benchmark.benchmark_slot(checkout, exclusive=False),
+        benchmark.benchmark_slot(worktree, exclusive=False),
+        lock_path.open("a") as contender,
+        pytest.raises(BlockingIOError),
+    ):
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (
+        benchmark.benchmark_slot(worktree, exclusive=True),
+        lock_path.open("a") as contender,
+        pytest.raises(BlockingIOError),
+    ):
+        fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    with lock_path.open("a") as contender:
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.fixture
