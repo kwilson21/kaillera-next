@@ -1,6 +1,12 @@
 // Local Chromium benchmark. Mark the same compositor surface that contains the
 // game, so a screencast callback arriving a tick late cannot mislabel its image.
 import { spawn } from 'node:child_process';
+import { createWriteStream, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { mkdtemp, open, rm, statfs } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 function installTag() {
@@ -73,64 +79,164 @@ function installTag() {
   return { viewport: [innerWidth, innerHeight], crop: [rect.left, rect.top, rect.right, rect.bottom] };
 }
 
-export async function watchCompositedFrames(host, guest) {
+const MIB = 1024 * 1024;
+const RESERVED_BYTES = 1024 * MIB;
+const MAX_PENDING_BYTES = 32 * MIB;
+
+async function decodeSpool(readFd, headers) {
   const decoder = spawn(
     process.env.KN_BENCH_PYTHON || 'python3',
-    [fileURLToPath(new URL('./composited_frames.py', import.meta.url))],
-    { stdio: ['pipe', 'pipe', 'inherit'] },
+    [fileURLToPath(new URL('./composited_frames.py', import.meta.url)), '--capture-fd'],
+    { stdio: ['pipe', 'pipe', 'inherit', readFd] },
   );
+  const closed = new Promise((resolve, reject) => {
+    decoder.once('error', reject);
+    decoder.stdin.once('error', reject);
+    decoder.once('close', (code) =>
+      code === 0 ? resolve() : reject(new Error(`Compositor decoder exited with ${code}`)),
+    );
+  });
   let output = '';
   decoder.stdout.setEncoding('utf8').on('data', (text) => {
     output += text;
   });
-  let failure;
-  decoder.stdin.on('error', (err) => {
-    failure = err;
-  });
-  const closed = new Promise((resolve) => {
-    decoder.on('error', (err) => {
-      failure = err;
-    });
-    decoder.once('close', resolve);
-  });
+  decoder.stdin.end(JSON.stringify(headers));
+  try {
+    await closed;
+    return JSON.parse(output);
+  } finally {
+    if (decoder.exitCode === null && decoder.signalCode === null) decoder.kill();
+  }
+}
+
+export async function watchCompositedFrames(host, guest) {
+  const limitMiB = Number(process.env.KN_COMPOSITOR_SCRATCH_MIB ?? 1024);
+  if (!Number.isSafeInteger(limitMiB) || limitMiB < 1 || !Number.isSafeInteger(limitMiB * MIB)) {
+    throw new Error('KN_COMPOSITOR_SCRATCH_MIB must be a positive integer');
+  }
+  const disk = await statfs(tmpdir());
+  const initialFreeBytes = disk.bavail * disk.bsize;
+  const scratchLimitBytes = Math.min(limitMiB * MIB, initialFreeBytes - RESERVED_BYTES);
+  if (scratchLimitBytes <= 0) throw new Error('Compositor scratch needs 1 GiB of free space in reserve');
+  const directory = await mkdtemp(join(tmpdir(), 'kn-composited-'));
+  let directoryPresent = true;
+  const removeOnExit = () => {
+    if (directoryPresent) rmSync(directory, { recursive: true, force: true });
+  };
+  process.once('exit', removeOnExit);
+  const path = join(directory, 'frames.bin');
+  const spool = createWriteStream(path, { flags: 'wx', mode: 0o600 });
   const sessions = [];
+  const tagged = [];
   const pages = [host, guest];
-  async function cleanup() {
-    decoder.stdin.end();
-    await Promise.allSettled(sessions.map(({ session }) => session.detach()));
-    await Promise.allSettled(pages.map((page) => page.evaluate(() => window.__knStopCompositorTag?.())));
+  const roles = ['host', 'guest'];
+  const headers = {};
+  const received = [0, 0];
+  let scratchBytes = 0;
+  let peakPendingBytes = 0;
+  let reader;
+  let failure;
+  let cleaning;
+  let stopped = false;
+  let setupComplete = false;
+  const flushed = finished(spool).catch((err) => {
+    fail(err);
+  });
+  const onClose = () => fail(new Error('Compositor page closed or crashed during capture'));
+  function cleanup() {
+    if (cleaning) return cleaning;
+    cleaning = Promise.resolve().then(async () => {
+      for (const page of pages) {
+        page.off('close', onClose);
+        page.off('crash', onClose);
+      }
+      spool.destroy();
+      await flushed;
+      await reader?.close();
+      try {
+        await Promise.allSettled(sessions.map((s) => s.detach()));
+        await Promise.allSettled(tagged.map((page) => page.evaluate(() => window.__knStopCompositorTag?.())));
+      } finally {
+        if (directoryPresent) await rm(directory, { recursive: true, force: true });
+        process.off('exit', removeOnExit);
+      }
+    });
+    return cleaning;
+  }
+  function fail(err) {
+    failure ??= err;
+    if (setupComplete) cleanup().catch(() => {});
   }
   try {
+    await once(spool, 'open');
+    // Independent file positions let the decoder start at byte zero. On POSIX
+    // the last open descriptor releases the scratch space even after SIGKILL.
+    reader = await open(path, 'r');
+    if (process.platform !== 'win32') {
+      await rm(directory, { recursive: true });
+      directoryPresent = false;
+      process.off('exit', removeOnExit);
+    }
     for (const [index, page] of pages.entries()) {
-      const role = index ? 'guest' : 'host';
-      const geometry = await page.evaluate(installTag);
-      decoder.stdin.write(JSON.stringify({ role, geometry }) + '\n');
+      const role = roles[index];
+      page.once('close', onClose);
+      page.once('crash', onClose);
+      headers[role] = { geometry: await page.evaluate(installTag) };
+      tagged.push(page);
       const session = await page.context().newCDPSession(page);
-      let dropped = 0;
-      sessions.push({ session, dropped: () => dropped });
+      sessions.push(session);
       session.on('Page.screencastFrame', ({ data, sessionId }) => {
-        if (failure || !decoder.stdin.writable || decoder.stdin.writableLength >= 2 * 1024 * 1024) dropped++;
-        else decoder.stdin.write(JSON.stringify({ role, data }) + '\n');
-        session.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+        session.send('Page.screencastFrameAck', { sessionId }).catch((err) => {
+          if (!stopped) fail(err);
+        });
+        if (failure) return;
+        const bytes = Buffer.byteLength(data, 'base64') + 5;
+        if (scratchBytes + bytes > scratchLimitBytes || spool.writableLength + bytes > MAX_PENDING_BYTES) {
+          fail(new Error('Compositor capture exceeded its scratch or pending-write limit'));
+          return;
+        }
+        const png = Buffer.from(data, 'base64');
+        const header = Buffer.allocUnsafe(5);
+        header[0] = index;
+        header.writeUInt32BE(png.length, 1);
+        spool.write(header);
+        spool.write(png);
+        received[index]++;
+        scratchBytes += header.length + png.length;
+        peakPendingBytes = Math.max(peakPendingBytes, spool.writableLength);
       });
       await session.send('Page.startScreencast', { format: 'png', maxWidth: 550, maxHeight: 450, everyNthFrame: 1 });
+      if (failure) throw failure;
     }
+    setupComplete = true;
   } catch (err) {
+    const reason = failure ?? err;
     await cleanup();
-    throw err;
+    throw reason;
   }
   return async () => {
     try {
-      await Promise.all(sessions.map(({ session }) => session.send('Page.stopScreencast')));
-      for (const [index, page] of [host, guest].entries()) {
-        const stats = await page.evaluate(() => window.__knStopCompositorTag());
-        stats.dropped = sessions[index].dropped();
-        decoder.stdin.write(JSON.stringify({ role: index ? 'guest' : 'host', stats }) + '\n');
+      if (failure) throw failure;
+      await Promise.all(sessions.map((s) => s.send('Page.stopScreencast')));
+      stopped = true;
+      const stats = await Promise.all(pages.map((page) => page.evaluate(() => window.__knStopCompositorTag())));
+      for (const [index, role] of roles.entries()) {
+        headers[role].stats = { ...stats[index], dropped: 0, received: received[index] };
       }
-      decoder.stdin.end();
-      const code = await closed;
-      if (failure || code !== 0) throw failure ?? new Error('Compositor frame decoder exited with ' + code);
-      return JSON.parse(output);
+      spool.end();
+      await flushed;
+      if (failure) throw failure;
+      const result = await decodeSpool(reader.fd, headers);
+      if (failure) throw failure;
+      result.capture = {
+        scratchBytes,
+        scratchLimitBytes,
+        initialFreeBytes,
+        reservedFreeBytes: RESERVED_BYTES,
+        peakPendingBytes,
+        pendingLimitBytes: MAX_PENDING_BYTES,
+      };
+      return result;
     } finally {
       await cleanup();
     }

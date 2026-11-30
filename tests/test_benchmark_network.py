@@ -222,6 +222,18 @@ def test_matrix_records_identity_and_stops_after_a_change(
         )
 
 
+def test_compositor_scratch_limit_reaches_browser_harness(monkeypatch, tmp_path):
+    monkeypatch.setenv("KN_COMPOSITOR_SCRATCH_MIB", "256")
+
+    def check_limit(command, *, env, **options):
+        assert env["KN_COMPOSITOR_SCRATCH_MIB"] == "256"
+        return benchmark.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", check_limit)
+    trial = benchmark.run_trial(tmp_path, "wan", "dual-4", 1, 16, quality_windows=False, composited_frames=True)
+    assert trial["exit"] == 0
+
+
 def test_harness_identity_covers_indirect_and_untracked_sources(monkeypatch, tmp_path):
     monkeypatch.setattr(benchmark, "ROOT", tmp_path)
     tests = tmp_path / "tests"

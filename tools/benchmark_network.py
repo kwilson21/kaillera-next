@@ -250,6 +250,7 @@ def run_trial(
             "KN_URL",
             "KN_ROM",
             "KN_BENCH_ENGINE_ROOT",
+            "KN_COMPOSITOR_SCRATCH_MIB",
             "CHROMIUM_PATH",
             "PLAYWRIGHT_BROWSERS_PATH",
         )
@@ -371,7 +372,8 @@ def main() -> int:
     parser.add_argument(
         "--composited-frames",
         action="store_true",
-        help="sample paired Chromium compositor frames locally (requires Pillow)",
+        help="sample paired Chromium frames and decode with Pillow after capture; "
+        "KN_COMPOSITOR_SCRATCH_MIB defaults to 1024 and leaves 1 GiB free at startup",
     )
     parser.add_argument(
         "--neural-prediction",
