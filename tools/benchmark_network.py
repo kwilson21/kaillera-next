@@ -225,6 +225,152 @@ def fixture_identity() -> dict:
     return result
 
 
+def mesh_roles(players):
+    if type(players) is not int or players not in (2, 3, 4):
+        raise ValueError("Unsupported player count")
+    if players == 2:
+        return ("host", "guest")
+    return ("host", *(f"guest-{slot}" for slot in range(1, players)))
+
+
+def mesh_observations(summary):
+    # Persist the evidence for each slot without retaining controls or sync logs.
+    fields = (
+        "players",
+        "battleSeed",
+        "latencyMs",
+        "jitterMs",
+        "linkKbps",
+        "browsers",
+        "browserVersions",
+        "graphicsRenderers",
+        "screenSizes",
+        "chromiumGpuRequested",
+        "remoteSlots",
+        "selectedRoutes",
+        "engineDelays",
+        "verifiedScripts",
+        "stops",
+        "phantoms",
+    )
+    result = {key: summary.get(key) for key in fields}
+    result["sharedUplinkKbps"] = summary.get("sharedUplinkKbps", 0)
+    result["sharedUplinks"] = summary.get("sharedUplinks", [])
+    for group, keys in (
+        ("pairs", ("slot", "battleFramesCompared", "battleSpan", "gameplayMismatches", "gameStateMismatches")),
+        ("battlePerformance", ("slot", "frames", "seconds", "qualityRecovery", "gameplayQuality")),
+    ):
+        result[group] = [{key: row.get(key) for key in keys} for row in summary.get(group, [])]
+    return result
+
+
+def mesh_metrics(report, trial):
+    players = report["players"]
+    roles = mesh_roles(players)
+    if (
+        players == 2
+        or not all(report.get(k) is True for k in ("native_renderer", "packet_relay", "exclusive"))
+        or trial["config"] != "auto"
+        or report["configs"]["auto"] != {}
+    ):
+        raise ValueError("Invalid mesh matrix configuration")
+    mesh = trial["mesh"]
+    profile = report["profiles"][trial["profile"]]
+    if (
+        set(profile) != {"LAT", "JITTER"}
+        or mesh["players"] != players
+        or mesh["battleSeed"] != trial["seed"]
+        or mesh["latencyMs"] != int(profile["LAT"])
+        or mesh["jitterMs"] != int(profile["JITTER"])
+        or mesh["linkKbps"] != 0
+        or mesh["sharedUplinkKbps"] != report["shared_uplink_kbps"]
+    ):
+        raise ValueError("Mesh workload differs from the requested matrix")
+    scripts = mesh["verifiedScripts"]
+    if not isinstance(scripts, dict) or not all(
+        scripts.get(k) and scripts[k] == report["served_engine"]["sha256"].get(k)
+        for k in ("/static/netplay-rollback.js", "/static/dist/kn-core.js")
+    ):
+        raise ValueError("Mesh browser and served engine identities differ")
+    slots = set(range(players))
+    pairs = mesh["pairs"]
+    if (
+        len(pairs) != players - 1
+        or {p["slot"] for p in pairs} != slots - {0}
+        or any(
+            p["battleFramesCompared"] <= 0
+            or p["battleFramesCompared"] != p["battleSpan"]
+            or p["gameplayMismatches"] != 0
+            or p["gameStateMismatches"] != 0
+            for p in pairs
+        )
+    ):
+        raise ValueError("Incomplete mesh frame agreement")
+    if (
+        mesh["remoteSlots"] != []
+        or mesh["browsers"] != ["chromium"] * players
+        or mesh["chromiumGpuRequested"] is not True
+        or any(mesh[k] != [[] for _ in roles] for k in ("stops", "phantoms"))
+    ):
+        raise ValueError("Mesh peer stopped, disconnected or used a different browser setup")
+    by_slot = mesh["battlePerformance"]
+    arrays = ("selectedRoutes", "browserVersions", "graphicsRenderers", "screenSizes")
+    if len(by_slot) != players or any(len(mesh[k]) != players for k in arrays):
+        raise ValueError("Missing mesh peer measurements")
+    cap = report["shared_uplink_kbps"]
+    uplinks = mesh["sharedUplinks"]
+    if len(uplinks) != (players if cap else 0):
+        raise ValueError("Missing shared sender evidence")
+    delays = mesh["engineDelays"]
+    if (
+        not delays
+        or len(delays) != players
+        or not delays[0]
+        or any(not values or any(type(d) is not int or d < 0 or d != delays[0][0] for d in values) for values in delays)
+    ):
+        raise ValueError("Missing or inconsistent native mesh input delay")
+    metrics = {"browserBuilds": {}, "delayFrames": delays[0][0], "relayProtocols": []}
+    for slot, (role, peer) in enumerate(zip(roles, by_slot, strict=True)):
+        routes = mesh["selectedRoutes"][slot]
+        if (
+            len(routes) != players - 1
+            or {r["slot"] for r in routes} != slots - {slot}
+            or any(r["local"] != "relay" or r["remote"] != "relay" for r in routes)
+        ):
+            raise ValueError("Missing directed mesh relay path")
+        protocols = [route.get("protocol") for route in sorted(routes, key=lambda route: route["slot"])]
+        if not all(protocols):
+            raise ValueError("Missing mesh relay protocol")
+        metrics["relayProtocols"].append(protocols)
+        if cap:
+            uplink = uplinks[slot]
+            if (
+                uplink["kbps"] != cap
+                or uplink["connections"] != players - 1
+                or uplink["unmapped"] != 0
+                or uplink["queuedPayloadBytes"] <= 0
+            ):
+                raise ValueError("Incomplete shared sender accounting")
+        renderer = mesh["graphicsRenderers"][slot]
+        version, size = mesh["browserVersions"][slot], mesh["screenSizes"][slot]
+        if not renderer or "swiftshader" in renderer.lower() or not version or not size:
+            raise ValueError("Incomplete mesh renderer or browser identity")
+        metrics["browserBuilds"][role] = {"version": version, "renderer": renderer, "size": size}
+        q = peer["gameplayQuality"] or {}
+        if (
+            peer["slot"] != slot
+            or q.get("version") != 1
+            or type(peer["frames"]) is not int
+            or peer["frames"] <= 0
+            or abs(peer["seconds"] - report["battle_seconds"]) > 0.05
+            or q.get("forwardTicks") != peer["frames"]
+            or peer["qualityRecovery"] != {"resyncs": 0, "failedRollbacks": 0}
+        ):
+            raise ValueError("Incomplete mesh battle window or match recovery")
+        metrics[role] = {"gameplayQuality": q, "windowMs": peer["seconds"] * 1000, **peer["qualityRecovery"]}
+    return metrics
+
+
 def run_trial(
     root: Path,
     profile: str,
@@ -244,6 +390,8 @@ def run_trial(
     mixed_battle: bool = False,
     paired_arrivals: str | None = None,
     arrival_slack: int = 0,
+    players: int = 2,
+    shared_uplink_kbps: int = 0,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -300,9 +448,18 @@ def run_trial(
         env["BENCH_INPUT_TIMING"] = "1"
     if startup_fixture:
         env["BENCH_DELAY_FIXTURE"] = "1"
+    harness = "tests/rb-two-player.mjs"
+    if players > 2:
+        harness = "tests/rb-mesh.mjs"
+        env.update(
+            PLAYERS=str(players),
+            BENCH_GAMEPLAY_QUALITY="1",
+            SHARED_UPLINK_KBPS=str(shared_uplink_kbps),
+            KN_QUERY="&tickProfile=1",
+        )
     with (directory / "run.log").open("w") as log:
         proc = subprocess.run(
-            ["node", "tests/rb-two-player.mjs"],
+            ["node", harness],
             cwd=ROOT,
             env=env,
             stdout=log,
@@ -318,6 +475,9 @@ def run_trial(
     summary_path = directory / "summary.json"
     if summary_path.is_file():
         summary = json.loads(summary_path.read_text())
+        if players > 2:
+            trial["mesh"] = mesh_observations(summary)
+            return trial
         trial["metrics"] = summary.get("networkBaseline")
         hash_stats = summary.get("hashCompare", {})
         trial["hashes"] = {
@@ -360,6 +520,8 @@ def main() -> int:
     parser.add_argument("--profile", choices=PROFILES, action="append", required=True)
     parser.add_argument("--config", choices=CONFIGS, action="append", required=True)
     parser.add_argument("--seed", type=int, action="append", required=True)
+    parser.add_argument("--players", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument("--shared-uplink-kbps", type=int, default=0)
     parser.add_argument("--seconds", type=int, default=16)
     parser.add_argument(
         "--quality-rig",
@@ -396,6 +558,31 @@ def main() -> int:
         help="exercise the existing guarded predictor opt-in on both peers",
     )
     args = parser.parse_args()
+    if args.shared_uplink_kbps < 0 or (args.shared_uplink_kbps and args.players == 2):
+        parser.error("a shared uplink cap requires a three- or four-player mesh")
+    if args.players > 2:
+        if not (args.packet_relay and args.native_renderer and args.quality_rig and args.exclusive):
+            parser.error("mesh comparisons require --packet-relay --native-renderer --quality-rig and --exclusive")
+        if (
+            args.config != ["auto"]
+            or any(set(PROFILES[p]) != {"LAT", "JITTER"} for p in args.profile)
+            or any(
+                (
+                    args.quality_windows,
+                    args.presentation_timing,
+                    args.arrival_deadlines,
+                    args.input_timing,
+                    args.startup_fixture,
+                    args.execution_timing,
+                    args.mixed_battle,
+                    args.composited_frames,
+                    args.neural_prediction,
+                    args.record_arrivals,
+                    args.replay_arrivals,
+                )
+            )
+        ):
+            parser.error("mesh comparisons use auto configuration and latency/jitter profiles")
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
     if (args.record_arrivals or args.replay_arrivals) and not (args.mixed_battle and args.packet_relay):
@@ -446,15 +633,15 @@ def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
     output = args.out.resolve()
     harness = harness_identity(output)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    trial_sources = (*TRIAL_SOURCES, "tests/rb-mesh.mjs") if args.players > 2 else TRIAL_SOURCES
     report = {
         "version": 2,
         **harness,
         "served_engine": loaded_engine,
         "fixtures": fixtures,
-        "trial_sources": {
-            name: sha256((ROOT / name).read_bytes()).hexdigest()
-            for name in TRIAL_SOURCES
-        },
+        "trial_sources": {name: sha256((ROOT / name).read_bytes()).hexdigest() for name in trial_sources},
+        "players": args.players,
+        "shared_uplink_kbps": args.shared_uplink_kbps,
         "battle_seconds": args.seconds,
         "quality_windows": args.quality_windows,
         "native_renderer": args.native_renderer,
@@ -505,6 +692,8 @@ def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             args.mixed_battle,
             "record" if args.record_arrivals else str(args.replay_arrivals.resolve()) if args.replay_arrivals else None,
             args.arrival_slack_frames,
+            args.players,
+            args.shared_uplink_kbps,
         )
         try:
             if served_engine(base_url) != loaded_engine:
@@ -528,6 +717,11 @@ def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
                 f"Cannot recheck the test ROM or Chromium executable: {error.strerror}"
             )
         metrics = trial.get("metrics") or {}
+        if args.players > 2 and trial["exit"] == 0:
+            try:
+                metrics = mesh_metrics(report, trial)
+            except (TypeError, ValueError, KeyError) as error:
+                trial["fixture_error"] = f"Incomplete mesh evidence: {error}"
         browser_builds = metrics.get("browserBuilds")
         if browser_builds and browser_builds != report.setdefault(
             "browser_builds", browser_builds
@@ -535,11 +729,11 @@ def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             trial["fixture_error"] = (
                 "The launched browser build changed during the matrix"
             )
-        elif not browser_builds and trial["exit"] == 0:
+        elif not browser_builds and trial["exit"] == 0 and not trial.get("fixture_error"):
             trial["fixture_error"] = (
                 "The successful trial did not report its browser build"
             )
-        if trial["exit"] == 0:
+        if trial["exit"] == 0 and args.players == 2:
             if args.native_renderer and metrics.get("chromiumRenderer") != "native":
                 trial["fixture_error"] = (
                     "The trial did not use native Chromium rendering"

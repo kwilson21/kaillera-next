@@ -10,6 +10,7 @@ from itertools import product
 from pathlib import Path
 from statistics import median
 
+from benchmark_network import mesh_metrics, mesh_roles
 from evaluate_network_delay import LAB_MARGINS, timing_samples
 
 # (direction of worse, absolute change, fractional change). The aggregate score
@@ -48,12 +49,18 @@ def trials(report, arm):
             )
     if set(result) != expected or len(result) != len(report["trials"]) or not result:
         raise ValueError("Incomplete or duplicate matrix trials")
+    if report.get("players", 2) > 2:
+        for key, trial in result.items():
+            metrics = mesh_metrics(report, trial)
+            if metrics["browserBuilds"] != report.get("browser_builds"):
+                raise ValueError("The measured mesh browsers differ from the matrix")
+            result[key] = {**trial, "metrics": metrics}
     return result
 
 
-def checked_peer(trial, role, measure_input):
-    hashes = trial["hashes"]
-    if not (
+def checked_peer(trial, role, measure_input, players):
+    hashes = trial.get("hashes") or {}
+    if players == 2 and not (
         hashes["battleFramesCompared"] > 0
         and hashes["battleCoverage"] >= 0.8
         and hashes["gameplayMismatches"] == hashes["gameStateMismatches"] == 0
@@ -109,6 +116,13 @@ def execution_measures(trial, role):
 
 
 def compare(before, after):
+    players = before.get("players", 2)
+    roles = mesh_roles(players)
+    if mesh_roles(after.get("players", 2)) != roles:
+        raise ValueError("The player counts differ")
+    cap = before.get("shared_uplink_kbps", 0)
+    if cap != after.get("shared_uplink_kbps", 0) or type(cap) is not int or cap < 0 or (cap and players == 2):
+        raise ValueError("The shared uplink settings differ or are invalid")
     baseline, candidate = trials(before, "Baseline"), trials(after, "Candidate")
     identity = (
         "version",
@@ -149,6 +163,10 @@ def compare(before, after):
         a, b = before.get(flag, False), after.get(flag, False)
         if not isinstance(a, bool) or not isinstance(b, bool) or a != b:
             raise ValueError(f"The requested {flag} workloads differ")
+    if players > 2:
+        for key, ref in baseline.items():
+            if any(ref["metrics"][k] != candidate[key]["metrics"][k] for k in ("delayFrames", "relayProtocols")):
+                raise ValueError(f"Mesh native delay or relay transport differs for seed {key[2]}")
     if before.get("paired_arrivals") or after.get("paired_arrivals"):
         for key, ref in baseline.items():
             a = ref["metrics"].get("pairedArrivals") or {}
@@ -186,11 +204,11 @@ def compare(before, after):
     groups = []
     for profile, config in product(before["profiles"], before["configs"]):
         keys = [(profile, config, seed) for seed in sorted(set(before["seeds"]))]
-        for role in ("host", "guest"):
+        for role in roles:
             pairs = [
                 (
-                    checked_peer(baseline[k], role, measure_input),
-                    checked_peer(candidate[k], role, measure_input),
+                    checked_peer(baseline[k], role, measure_input, players),
+                    checked_peer(candidate[k], role, measure_input, players),
                 )
                 for k in keys
             ]
