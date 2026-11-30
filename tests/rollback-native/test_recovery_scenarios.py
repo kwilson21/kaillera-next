@@ -15,6 +15,13 @@ def test_reduced_historical_schedule(lib, actions):
     assert lab.run_schedule(lib, actions)[0] is None
 
 
+def test_host_rewind_after_a_completed_replay(lib):
+    # Leaving the native restore notice pending makes the next backward host
+    # jump look like a continuation of the replay that just finished.
+    actions = [TICK] * 3 + [lab.Action("input", 2), TICK, lab.Action("resync", 3), TICK, lab.Action("resync", 1), TICK]
+    assert lab.run_schedule(lib, actions)[0] is None
+
+
 def test_seeded_three_player_schedules(lib):
     result = lab.campaign(lib, seed=24, trials=64)
     assert not result["findings"], json.dumps(result, indent=2)
