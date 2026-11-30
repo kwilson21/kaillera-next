@@ -1,0 +1,95 @@
+import copy
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "compare_gameplay_quality.py"
+spec = importlib.util.spec_from_file_location("compare_gameplay_quality", SCRIPT)
+quality = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(quality)
+
+
+def matrix():
+    sample = {
+        "version": 1,
+        "durationMs": 10000,
+        "score": 98,
+        "forwardTps": 60,
+        "applicationRttMs": 35,
+        "forwardGapP95Ms": 20,
+        "inputStallShare": 0.002,
+        "replayStepsPerForwardTick": 0.02,
+        "meanNormalStepMs": 4,
+    }
+    peer = {
+        "gameplayQuality": sample,
+        "windowMs": 10000,
+        "failedRollbacks": 0,
+        "resyncs": 0,
+    }
+    return {
+        "version": 2,
+        "quality_rig": "lab",
+        "harness_commit": "h",
+        "harness_changes_sha256": "changes",
+        "browser_builds": {"host": "158", "guest": "158"},
+        "fixtures": {"rom_sha256": "fixture"},
+        "trial_sources": {"source": "digest"},
+        "served_engine": {"version": "v1", "sha256": {"engine": "digest"}},
+        "battle_seconds": 10,
+        "quality_windows": False,
+        "native_renderer": True,
+        "packet_relay": False,
+        "presentation_timing": False,
+        "input_timing": False,
+        "profiles": {"lan": {}},
+        "configs": {"dual-4": {}},
+        "seeds": [1, 2, 3],
+        "trials": [
+            {
+                "profile": "lan",
+                "config": "dual-4",
+                "seed": seed,
+                "exit": 0,
+                "hashes": {
+                    "battleFramesCompared": 550,
+                    "battleCoverage": 1,
+                    "gameplayMismatches": 0,
+                    "gameStateMismatches": 0,
+                },
+                "metrics": {role: copy.deepcopy(peer) for role in ("host", "guest")},
+            }
+            for seed in (1, 2, 3)
+        ],
+    }
+
+
+@pytest.mark.parametrize("key", list(quality.BOUNDS))
+def test_release_detects_each_component_with_a_majority_on_one_peer(key):
+    a, b = matrix(), matrix()
+    for i in range(2):
+        q = b["trials"][i]["metrics"]["guest"]["gameplayQuality"]
+        direction, floor, fraction = quality.BOUNDS[key]
+        q[key] += direction * max(floor, fraction * q[key]) * 1.1
+        report = quality.compare(a, b)
+        assert report["status"] == ("pass" if i == 0 else "regression")
+        assert report["groups"][1]["components"][key]["affectedSeeds"] == i + 1
+
+
+def test_missing_or_inequivalent_workload_never_passes():
+    a = matrix()
+    for change in (
+        lambda m: m.update(quality_rig="other"),
+        lambda m: m.update(trial_sources={"a": "different"}),
+        lambda m: m["trials"].pop(),
+        lambda m: m["trials"][0]["hashes"].update(battleCoverage=0.79),
+        lambda m: m["trials"][0]["metrics"]["guest"]["gameplayQuality"].update(
+            score=None
+        ),
+        lambda m: m["trials"][0]["metrics"]["host"].update(windowMs=15000),
+    ):
+        b = copy.deepcopy(a)
+        change(b)
+        with pytest.raises(ValueError):
+            quality.compare(a, b)

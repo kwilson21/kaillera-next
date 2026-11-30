@@ -15,6 +15,7 @@ interface Body {
   audit: { epoch: string; entries: { seq: number }[] };
   summary: {
     frames: number;
+    gameplayQuality?: { version: number; score: number };
     rollback?: { rollbacks: number } | null;
     omittedOnExit?: { logEntries: number; auditEntries: number };
   };
@@ -48,6 +49,7 @@ function page(cap: number) {
     KNState: {},
     _socketFlushFails: 0,
     _modeName: () => 'rollback',
+    _gameplayQuality: () => ({ version: 1, score: 90 }),
     _frameNum: 44,
     _startTime: 0,
     _useCRollback: false,
@@ -135,6 +137,7 @@ test('final flush preserves buffered evidence when a native counter traps', asyn
     [0],
   );
   assert.equal(body.summary.rollback, null);
+  assert.deepEqual(body.summary.gameplayQuality, { version: 1, score: 90 });
 });
 
 test('optional native breakdown failure preserves aggregate counters and log rows', async () => {

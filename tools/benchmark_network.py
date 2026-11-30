@@ -76,6 +76,7 @@ TRIAL_SOURCES = (
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",
     "web/src/play/delay-recommendation.ts",
+    "web/src/page/gameplay-quality.ts",
 )
 CONFIGS = {
     "auto": {},
@@ -199,6 +200,7 @@ def run_trial(
             "TMPDIR",
             "KN_URL",
             "KN_ROM",
+            "KN_BENCH_ENGINE_ROOT",
             "CHROMIUM_PATH",
             "PLAYWRIGHT_BROWSERS_PATH",
         )
@@ -267,6 +269,10 @@ def main() -> int:
     parser.add_argument("--config", choices=CONFIGS, action="append", required=True)
     parser.add_argument("--seed", type=int, action="append", required=True)
     parser.add_argument("--seconds", type=int, default=16)
+    parser.add_argument(
+        "--quality-rig",
+        help="local label for the device pair and hardware setup used for release comparison",
+    )
     parser.add_argument("--order-seed", type=int, default=0)
     parser.add_argument("--quality-windows", action="store_true")
     parser.add_argument("--native-renderer", action="store_true")
@@ -322,6 +328,8 @@ def main() -> int:
         "execution_timing": args.execution_timing,
         "arrival_deadlines": args.arrival_deadlines,
         "order_seed": args.order_seed,
+        "quality_rig": args.quality_rig,
+        "seeds": sorted(set(args.seed)),
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
         "trials": [],
