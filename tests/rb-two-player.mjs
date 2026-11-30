@@ -901,15 +901,15 @@ if (BENCH_QUALITY_SHADOW_CPU && (!CHROMIUM_GPU || BENCH_GUEST_CPU_RATE !== 4)) {
 if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || INPUT_FAULT)) {
   throw new Error('The CPU shadow control needs at least 72 seconds with an undisturbed transport');
 }
-if (BENCH_QUALITY_SHADOW_RECONNECT && INPUT_FAULT) {
-  throw new Error('The reconnect shadow control requires no extra input faults');
-}
 if (BENCH_QUALITY_SHADOW_RECONNECT && BENCH_INPUT_TIMING) {
   throw new Error('Input timing requires a window without reconnect or resync');
 }
 // CATCH_UP_HOLE_MS: with DROP_PEER_MS, how long the host drops its input
 // packets on the reconnected channel from its first one.
 const CATCH_UP_HOLE_MS = Number(process.env.CATCH_UP_HOLE_MS || 0);
+if (BENCH_QUALITY_SHADOW_RECONNECT && (INPUT_FAULT || CATCH_UP_HOLE_MS > 0)) {
+  throw new Error('The reconnect shadow control requires no extra input faults');
+}
 // ASK_UNANSWERED_STALL_MS: how long the guest drops its input packets, a third of
 // the way into the battle, so the host's asks for them go unanswered.
 const ASK_UNANSWERED_STALL_MS = Number(process.env.ASK_UNANSWERED_STALL_MS || 0);

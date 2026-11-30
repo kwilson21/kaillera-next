@@ -338,6 +338,8 @@ With battle-only gating enabled, a repeat of the CPU control dropped from 60.0 t
 
 With that script, the native Chrome 158.0.8127.37 repeat at seed 6870 matched all 3,972 finalized battle frames. The guest slowed from 60.0 to 39.0 fps, and the host grade moved from Excellent to unavailable, then returned to Excellent during the active round.
 
+The seed 6871 rerun on the same browser cleared Excellent during a 12-second signaling break. The result stayed unavailable at resync and returned to Excellent in the active battle. All 4,565 eligible finalized frames matched at 89.6% coverage. The harness excluded 512 frames inside the proven disconnect and resync interval.
+
 ## Milestones and acceptance
 
 | Milestone | Evidence required |
