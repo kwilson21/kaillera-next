@@ -10,6 +10,8 @@ from playwright.sync_api import expect
 def test_match_summary_and_exact_screenshots_under_strict_csp(page, server_url):
     requests = []
     session = {"id": 42, "slot": 0, "player_name": "Synthetic", "match_id": "sandbox", "room": "LOCAL"}
+    diagnosis = "Gameplay hashes differed at compared frame 299. Cause unconfirmed."
+    session["gameplay_diagnosis"] = diagnosis
     image = BytesIO()
     Image.new("RGB", (16, 12), color=(40, 110, 160)).save(image, format="JPEG")
 
@@ -67,9 +69,11 @@ def test_match_summary_and_exact_screenshots_under_strict_csp(page, server_url):
     document = page.goto(f"{server_url}/admin.html")
     policy = document.headers["content-security-policy"]
     assert "img-src 'self' data:;" in policy
+    expect(page.locator("#session-log-list").get_by_text(diagnosis, exact=True)).to_have_count(1)
+    assert not any(path.endswith("/summary") for path, _ in requests)
     page.get_by_role("row").filter(has_text="Synthetic").click()
     expect(page.locator("#viewer-content")).to_contain_text("Synthetic")
-    expect(page.get_by_text("Desync not verified.")).to_be_visible()
+    expect(page.get_by_text("Screenshot comparisons are available for specific frames.")).to_be_visible()
     expect(page.get_by_text("Could not load the session timeline.")).to_be_visible()
     assert not any("/screenshots/" in path or path.endswith("/export") for path, _ in requests)
 

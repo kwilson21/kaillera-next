@@ -214,6 +214,7 @@
             <span class="room-meta">${logs.length} player${logs.length > 1 ? 's' : ''} &middot; ${escapeHtml(String(sessionModeLabel(logs[0]) || 'unknown'))}${auditLink ? ' &middot; ' + auditLink : ''}</span>
           </div>
         </div>
+        ${logs[0].gameplay_diagnosis ? `<p class="match-diagnosis">${escapeHtml(logs[0].gameplay_diagnosis)}</p>` : ''}
         <table>
           <thead><tr><th>Slot</th><th>Player</th><th>Duration</th><th title="Gameplay Quality Index, version 1">GQI v1</th><th>Issues</th><th>Ended</th><th>Updated</th></tr></thead>
           <tbody>${rows}</tbody>
@@ -291,7 +292,7 @@
       const timeline = document.createElement('div');
       timeline.textContent = 'Loading timeline…';
       const verdicts = document.createElement('div');
-      if (data.match_id) verdicts.textContent = 'Desync not verified.';
+      if (data.match_id) verdicts.textContent = 'Loading screenshot comparisons…';
       if (data.gameplay_diagnosis) {
         const diagnosis = document.createElement('p');
         diagnosis.textContent = data.gameplay_diagnosis;
@@ -322,6 +323,9 @@
             if (sessionView !== view) return;
             if (body.match_id !== data.match_id) throw new Error('Verdicts returned for another match');
             view.verdicts = (body.events || []).filter(hasVisionCaptureEvidence);
+            verdicts.textContent = view.verdicts.length
+              ? 'Screenshot comparisons are available for specific frames.'
+              : 'No frame-specific screenshot comparisons recorded.';
             paintCaptureVerdict(view);
           })
           .catch(() => {
@@ -1097,6 +1101,7 @@
     if (data.player_name != null) lines.push(`Player: ${data.player_name} (slot P${data.slot ?? 0})`);
     if (data.created_at) lines.push(`Created: ${data.created_at}`);
     if (data.ended_by) lines.push(`Ended by: ${data.ended_by}`);
+    if (data.gameplay_diagnosis) lines.push(data.gameplay_diagnosis);
 
     if (events.length) {
       const sorted = [...events].sort(
