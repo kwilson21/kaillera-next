@@ -99,6 +99,25 @@ def test_late_correction_inside_replayed_prefix_is_queued(engine):
     assert engine.kn_get_failed_rollbacks() == 0
 
 
+@pytest.mark.parametrize("second_after_replay", [False, True])
+def test_same_forward_frontier_and_packet_order_can_require_different_replay_work(engine, second_after_replay):
+    feed(engine, 1, 0, 0)
+    for frame in range(8):
+        step(engine, 0, frame)
+
+    # Two single-record packets arrive in tag order before normal frame 8.
+    # Only the intervening replay boundary differs.
+    assert feed(engine, 1, 2, 1) == 1
+    if second_after_replay:
+        for frame in range(3, 8):
+            step(engine, 2, frame)
+        assert engine.kn_get_frame() == 8 and engine.kn_get_replay_depth() == 0
+    assert feed(engine, 1, 3, 2) == 1
+    for frame in range(4 if second_after_replay else 3, 8):
+        step(engine, 2, frame)
+    step(engine, 0, 8)
+
+
 def corrected_buttons(lib, delay, preempt):
     # The local player presses for exactly one tag. Remote tags 4 and 2
     # arrive together, or one replay frame apart.
