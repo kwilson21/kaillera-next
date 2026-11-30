@@ -28,6 +28,12 @@ INPUT_LATENCY_BOUNDS = {
 }
 
 
+def p95_interval(value):
+    if value > 255:
+        return (256.0, float(value))
+    return (float(value), float(value))
+
+
 def finite(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
@@ -198,15 +204,34 @@ def compare(before, after):
             ]
             components = {}
             for key, (direction, floor, fraction) in bounds.items():
-                affected = sum(
-                    direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
-                    for a, b in pairs
-                )
+                if key == "forwardGapP95Ms":
+                    certain = possible = 0
+                    for a, b in pairs:
+                        amin, amax = p95_interval(a[key])
+                        bmin, bmax = p95_interval(b[key])
+                        if bmin - amax >= max(floor, fraction * amax):
+                            certain += 1
+                        if bmax >= amin + max(floor, fraction * amin):
+                            possible += 1
+                    affected = certain
+                    regression = 2 * certain > len(pairs)
+                    ambiguous = possible > certain
+                else:
+                    affected = sum(
+                        direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
+                        for a, b in pairs
+                    )
+                    certain = possible = affected
+                    regression = 2 * affected > len(pairs)
+                    ambiguous = False
                 components[key] = {
                     "baseline": median(a[key] for a, _ in pairs),
                     "candidate": median(b[key] for _, b in pairs),
                     "affectedSeeds": affected,
-                    "regression": 2 * affected > len(pairs),
+                    "certainSeeds": certain,
+                    "possibleSeeds": possible,
+                    "ambiguous": ambiguous,
+                    "regression": regression,
                 }
             group = {
                 "profile": profile,
@@ -237,9 +262,12 @@ def compare(before, after):
     alarm = any(
         c["regression"] for group in groups for c in group["components"].values()
     )
+    ambiguous = any(
+        c.get("ambiguous") for group in groups for c in group["components"].values()
+    )
     return {
         "gqiVersion": 1,
-        "status": "regression" if alarm else "pass",
+        "status": "regression" if alarm else ("inconclusive" if ambiguous else "pass"),
         "releases": release_ids,
         "groups": groups,
     }
