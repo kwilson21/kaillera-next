@@ -153,7 +153,7 @@ test('row opens a summary immediately and never fetches raw log or screenshots u
   const [diagnosis, verdicts, timeline] = get('#viewer-extras').children;
   assert.equal(diagnosis.textContent, 'Check input receipts for frame 200.');
   assert.match(timeline.textContent, /could not load/i);
-  assert.equal(verdicts.textContent, 'Desync not verified.');
+  assert.equal(verdicts.textContent, 'Screenshot comparisons are available for specific frames.');
   assert.equal(requests.length, 3);
   await get('#viewer-copy').click();
   assert.match(copied[0], /Check input receipts for frame 200/);
@@ -257,7 +257,10 @@ test('a qualified verdict received before opening screenshots follows only its c
   });
   open('14');
   await tick();
-  assert.equal(get('#viewer-extras').children[0].textContent, 'Desync not verified.');
+  assert.equal(
+    get('#viewer-extras').children[0].textContent,
+    'Screenshot comparisons are available for specific frames.',
+  );
   assert.equal(get('#captures-verdict').textContent, '');
   assert.equal(get('#capture-controls').classList.contains('hidden'), true);
   get('#captures-show').click();

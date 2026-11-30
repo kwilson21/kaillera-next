@@ -292,7 +292,7 @@
       const timeline = document.createElement('div');
       timeline.textContent = 'Loading timeline…';
       const verdicts = document.createElement('div');
-      if (data.match_id) verdicts.textContent = 'Desync not verified.';
+      if (data.match_id) verdicts.textContent = 'Loading screenshot comparisons…';
       if (data.gameplay_diagnosis) {
         const diagnosis = document.createElement('p');
         diagnosis.textContent = data.gameplay_diagnosis;
@@ -323,6 +323,9 @@
             if (sessionView !== view) return;
             if (body.match_id !== data.match_id) throw new Error('Verdicts returned for another match');
             view.verdicts = (body.events || []).filter(hasVisionCaptureEvidence);
+            verdicts.textContent = view.verdicts.length
+              ? 'Screenshot comparisons are available for specific frames.'
+              : 'No frame-specific screenshot comparisons recorded.';
             paintCaptureVerdict(view);
           })
           .catch(() => {
