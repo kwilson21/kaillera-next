@@ -90,3 +90,21 @@ test('persistence uses only outcomes already scored and never predicts a receive
   assert.equal(p.summary().persistenceErrors, 1);
   assert.equal(p.summary().nominalErrors, 1);
 });
+
+test('counts a native correction only on the first receipt of a scored late input', () => {
+  const p = createArrivalDeadlineProbe(1);
+  warm(p);
+  for (let key = 10; key <= 16; key++) p.forward(key, key * 20 + 100);
+  p.arrival(16, 421, 1); // Forecast late after use 13 was scored.
+  p.arrival(16, 422, 1);
+  p.arrival(13, 423, 0); // Arrived after use but the core needed no rewind.
+  p.arrival(15, 424); // Synthetic delivery has no native disposition.
+  p.arrival(15, 425, 1);
+  let q = p.summary();
+  assert.deepEqual([q.late, q.nativeLateReceipts, q.nativeLateCorrections, q.forecastLateCorrections], [4, 2, 1, 1]);
+  p.arm(35, 4);
+  p.arrival(14, 426, 1); // Earlier window.
+  for (let key = 17; key <= 20; key++) p.forward(key, key * 20 + 100);
+  q = p.summary();
+  assert.equal(q.nativeLateReceipts, 0);
+});

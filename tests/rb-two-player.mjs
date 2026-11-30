@@ -2712,7 +2712,7 @@ const install = async (p, role) => {
         const remoteSlot = role === 'host' ? 1 : 0;
         m._kn_feed_input = function (slot, frame, ...input) {
           const result = feed.call(this, slot, frame, ...input);
-          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now());
+          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now(), result);
           return result;
         };
       }

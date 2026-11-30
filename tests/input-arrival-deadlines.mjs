@@ -5,6 +5,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
   const horizon = 3;
   const received = new Int32Array(128).fill(-1);
   const pending = new Map();
+  const lateUses = new Map();
   let newlyLate = [];
   let newest = -1;
   let newestAt = 0;
@@ -24,14 +25,28 @@ export function createArrivalDeadlineProbe(minimumDelay) {
     nominalFalseLate: 0,
     adaptiveFalseLate: 0,
     persistenceFalseLate: 0,
+    nativeLateReceipts: 0,
+    nativeLateCorrections: 0,
+    forecastLateCorrections: 0,
     knownHoles: 0,
     lateHoles: 0,
     rttFitsLateHoles: 0,
   };
 
   return {
-    arrival(tag, at) {
+    arrival(tag, at, feedResult) {
       if (!Number.isSafeInteger(tag) || tag < 0 || tag <= newest - received.length) return;
+      const forecastLate = lateUses.get(tag);
+      if (forecastLate !== undefined) {
+        lateUses.delete(tag);
+        if (feedResult === 0 || feedResult === 1) {
+          counts.nativeLateReceipts++;
+          if (feedResult === 1) {
+            counts.nativeLateCorrections++;
+            counts.forecastLateCorrections += Number(forecastLate);
+          }
+        }
+      }
       received[tag % received.length] = tag;
       if (tag <= newest) return;
       if (newest >= 0) {
@@ -48,6 +63,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
       previous = null;
       lastScoredLate = null;
       pending.clear();
+      lateUses.clear();
       for (const key of Object.keys(counts)) counts[key] = 0;
       const reductions = Number.isSafeInteger(delay) ? Math.max(0, Math.min(horizon - 1, delay - minimumDelay)) : 0;
       newlyLate = Array(reductions).fill(0);
@@ -60,6 +76,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
         return;
       }
       previous = key;
+      lateUses.delete(key - received.length);
       // At the current forward tick a lower delay would first use a newer tag.
       for (let earlier = 1; earlier <= newlyLate.length; earlier++) {
         const target = key + earlier;
@@ -81,6 +98,7 @@ export function createArrivalDeadlineProbe(minimumDelay) {
         counts.adaptiveFalseLate += Number(forecast.adaptive && !late);
         counts.persistenceFalseLate += Number(forecast.persistence && !late);
         lastScoredLate = late;
+        if (late) lateUses.set(key, forecast.persistence);
         if (forecast.hole) {
           counts.knownHoles++;
           if (late) {
