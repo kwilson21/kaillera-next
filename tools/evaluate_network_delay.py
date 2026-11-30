@@ -159,6 +159,31 @@ def run_experiment(development, heldout, replay_fraction):
     }
 
 
+def startup_probe_report(heldout):
+    # The five windows of a match share its startup observation.
+    pairs = [
+        session["windows"][0]["delay"]["startupProbes"]
+        for session in heldout
+        if not session["deviceControl"]
+    ]
+    policies = {}
+    for name in ("auto", "deterministic", "p90", "p95"):
+
+        def pick(window):
+            return window["delay"]["startupProbes"][0][name]
+
+        policies[name] = {
+            "differentDelays": sum(a[name] != b[name] for a, b in pairs),
+            "sameReducedDelay": sum(
+                a[name] == b[name] and a[name] < min(a["auto"], b["auto"])
+                for a, b in pairs
+            ),
+            "fullReplayBound": evaluate(heldout, pick, 1.0),
+            "quarterReplaySensitivity": evaluate(heldout, pick, 0.25),
+        }
+    return {"version": 1, "pairedStarts": len(pairs), "policies": policies}
+
+
 def timing_samples(metrics, kind):
     timing = metrics.get(kind) or {}
     samples = {}
@@ -421,6 +446,8 @@ def main():
             run_experiment(development, heldout, fraction) for fraction in (1.0, 0.25)
         ],
     }
+    if dataset.get("startupProbeVersion") == 1:
+        report["startupProbes"] = startup_probe_report(heldout)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
 
 

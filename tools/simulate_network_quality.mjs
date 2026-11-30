@@ -5,7 +5,8 @@ import { outcomeGrade } from '../tests/network-quality-windows.mjs';
 
 import { recommendDelayAtStart } from '../tests/adaptive-delay-policy.mjs';
 
-const compareDelay = process.argv.includes('--compare-delay');
+const compareStartupProbes = process.argv.includes('--compare-startup-probes');
+const compareDelay = compareStartupProbes || process.argv.includes('--compare-delay');
 const fastFrameGaps = process.argv.includes('--fast-frame-gaps');
 
 // Whole link families are held out. Numbers specify a base and a uniform range.
@@ -45,7 +46,7 @@ function stats(values) {
   };
 }
 
-function baselineDelay(samples) {
+function baselineDelay(samples, upperQuantile = 1) {
   // Mirrors the current IQR-filtered Auto control for synthetic startup RTTs.
   const sorted = samples.slice().sort((a, b) => a - b);
   const q1 = sorted[5];
@@ -53,8 +54,19 @@ function baselineDelay(samples) {
   const iqr = q3 - q1;
   const kept = sorted.filter((ms) => ms >= q1 - 1.5 * iqr && ms <= q3 + 1.5 * iqr);
   const median = kept[Math.floor(kept.length / 2)];
-  const frames = Math.ceil((median / 2 + kept.at(-1) - median + 16.67) / 16.67) - 4;
+  const upper = kept[Math.ceil(upperQuantile * kept.length) - 1];
+  const frames = Math.ceil((median / 2 + upper - median + 16.67) / 16.67) - 4;
   return Math.max(1, Math.min(12, frames));
+}
+
+function startupChoices(samples, autoFrames) {
+  const policy = recommendDelayAtStart({ autoFrames, protectedStart: false, peerSamples: [samples] });
+  return {
+    auto: autoFrames,
+    deterministic: policy.proposedFrames,
+    p90: Math.max(autoFrames - 2, baselineDelay(samples, 0.9)),
+    p95: Math.max(autoFrames - 2, baselineDelay(samples, 0.95)),
+  };
 }
 
 function delayCounterfactuals(arrivalDepths, autoDelayFrames) {
@@ -110,6 +122,12 @@ function simulate(family, seed) {
   const recommendation = compareDelay
     ? recommendDelayAtStart({ autoFrames: autoDelayFrames, protectedStart: false, peerSamples: [rtt] })
     : null;
+  let startupProbes;
+  if (compareStartupProbes) {
+    const repeat = createSeededRandom(seed ^ 0x7354f019);
+    const second = Array.from({ length: 20 }, () => 2 * lat + repeat() * 2 * jitter);
+    startupProbes = [startupChoices(rtt, autoDelayFrames), startupChoices(second, baselineDelay(second))];
+  }
 
   const phase = every ? Math.floor(random() * every) : 0;
   const cadence = family.cpu ? Math.max(frameMs, step * 0.75) : frameMs;
@@ -173,6 +191,7 @@ function simulate(family, seed) {
       result.delay = {
         recommendation,
         counterfactuals: delayCounterfactuals(arrivalDepths, autoDelayFrames),
+        ...(startupProbes && { startupProbes }),
       };
     }
     return result;
@@ -191,6 +210,7 @@ const sessions = families.flatMap((family, index) =>
 process.stdout.write(
   JSON.stringify({
     version: compareDelay ? 2 : 1,
+    ...(compareStartupProbes && { startupProbeVersion: 1 }),
     ...(fastFrameGaps && { featureVersion: 2 }),
     referenceDelayFrames,
     sessions,

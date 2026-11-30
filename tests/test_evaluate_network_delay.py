@@ -48,6 +48,27 @@ def test_a_device_control_cannot_count_as_a_safe_delay_win():
     assert report["deviceChanges"] == 1
 
 
+def test_startup_repeatability_counts_matches_once_and_keeps_deadline_failures():
+    first = {"auto": 6, "deterministic": 6, "p90": 4, "p95": 5}
+    second = {"auto": 7, "deterministic": 7, "p90": 4, "p95": 6}
+    windows = [window(), window()]
+    for sample in windows:
+        sample["delay"]["startupProbes"] = [first, second]
+    sessions = [
+        {"deviceControl": False, "windows": windows},
+        {"deviceControl": True, "windows": windows},
+    ]
+
+    report = delay_eval.startup_probe_report(sessions)
+
+    assert report["pairedStarts"] == 1
+    assert report["policies"]["auto"]["differentDelays"] == 1
+    assert report["policies"]["p90"]["sameReducedDelay"] == 1
+    assert report["policies"]["p90"]["quarterReplaySensitivity"]["budgetFailures"] == 2
+    assert report["policies"]["p95"]["fullReplayBound"]["safeSavedFrames"] == 2
+    assert report["policies"]["p95"]["fullReplayBound"]["deviceChanges"] == 2
+
+
 def test_paired_browser_delays_require_shared_verified_starts():
     def trial(config, mode, auto, applied):
         peer = {
