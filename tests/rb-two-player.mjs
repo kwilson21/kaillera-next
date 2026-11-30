@@ -684,6 +684,7 @@
  * NETWORK_BASELINE=1 adds aggregate battle-window network and engine metrics
  * to the local summary. Pair with KN_QUERY='&knperf=light&tickProfile=1'.
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
+ * BENCH_MIXED_BATTLE=1 uses mixed controls. Use ramps for analog-stick sweeps.
  * BENCH_MIXED_CORE=1 pins builds on each peer in a local Rollback baseline.
  * Set BENCH_HOST_CORE_URL and BENCH_GUEST_CORE_URL to the two loopback origins
  * and BENCH_HOST_ARCHIVE_SHA and BENCH_GUEST_ARCHIVE_SHA to the full archive digests.
@@ -774,7 +775,8 @@ for (const [name, seed] of Object.entries({ NETWORK_SEED, BATTLE_SEED })) {
   }
 }
 const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
-const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1';
+const rampsOnly = process.env.BENCH_MIXED_BATTLE === 'ramps';
+const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1' || rampsOnly;
 if (mixedBattle && (!NETWORK_BASELINE || BATTLE_SEED === null))
   throw new Error('Mixed battle inputs require a seeded network baseline');
 const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
@@ -2018,7 +2020,7 @@ const mkPage = async (
   });
   if (BATTLE_SEED !== null) {
     const seed = (BATTLE_SEED + Number(name === 'guest')) >>> 0;
-    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, seed);
+    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, { seed, rampsOnly });
     await ctx.addInitScript({ content: `window.__knBattleRandom = (${createSeededRandom})(${seed});` });
   }
   if (throttleHz) await ctx.addInitScript(throttleInitScript, { hz: throttleHz, display: throttleDisplay });
@@ -5435,6 +5437,7 @@ if (NETWORK_BASELINE) {
       [host, guest].map((page) => page.evaluate(() => window.__knMixedBattleReport())),
     );
     summary.networkBaseline.mixedBattle = { host: hostTape, guest: guestTape };
+    if (rampsOnly) summary.networkBaseline.inputPattern = 'ramps';
   }
   if (arrivalMode) {
     const reports = await Promise.all(

@@ -1,6 +1,6 @@
 // Deterministic local benchmark controls. Addressing each segment by battle
 // frame also reproduces it when the emulator requests the same input again.
-export function installMixedBattleInput(seed) {
+export function installMixedBattleInput({ seed, rampsOnly = false }) {
   const frames = 600;
   const sampled = new Uint8Array(frames);
   const tape = new Uint8Array(frames * 5);
@@ -10,7 +10,7 @@ export function installMixedBattleInput(seed) {
     word = Math.imul(word ^ (word >>> 16), 0x45d9f3b) >>> 0;
     const direction = word & 1 ? 1 : -1;
     const phase = frame % 40;
-    const type = (word >>> 1) % 5;
+    const type = (word >>> 1) % (rampsOnly ? 2 : 5);
     const magnitude = direction * 4 * Math.min(phase, 40 - phase);
     const lx = type === 0 ? magnitude : type === 2 ? 64 * direction : 0;
     const ly = type === 1 ? magnitude : 0;
