@@ -384,3 +384,22 @@ def test_invalid_mesh_evidence_makes_the_whole_comparison_ineligible(damage):
     damage(b["trials"][1]["mesh"])
     with pytest.raises(ValueError):
         quality.compare(a, b)
+
+
+@pytest.mark.parametrize("uncertain_seeds,exit_code", [(1, 0), (2, 2)])
+def test_overflow_only_abstains_when_it_could_change_the_majority(
+    uncertain_seeds, exit_code, tmp_path, monkeypatch
+):
+    baseline = matrix()
+    candidate = copy.deepcopy(baseline)
+    for arm in (baseline, candidate):
+        for trial in arm["trials"][:uncertain_seeds]:
+            quality_sample = trial["metrics"]["host"]["gameplayQuality"]
+            quality_sample["forwardGapP95Ms"] = 400 if arm is baseline else 2000
+
+    for name, report in (("baseline", baseline), ("candidate", candidate)):
+        (tmp_path / name).write_text(json.dumps(report))
+    monkeypatch.setattr(
+        sys, "argv", ["compare_gameplay_quality", str(tmp_path / "baseline"), str(tmp_path / "candidate")]
+    )
+    assert quality.main() == exit_code

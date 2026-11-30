@@ -43,19 +43,33 @@ def evaluate(cases, directory):
         releases.add(release_pair)
         observed = set()
         alerts = set()
+        ambiguous = set()
         for group in comparison["groups"]:
             for component, result in group["components"].items():
                 key = (group["profile"], group["config"], group["role"], component)
                 observed.add(key)
                 if result["regression"]:
                     alerts.add(key)
+                if result.get("ambiguous"):
+                    ambiguous.add(key)
         row["alerts"] = sorted(alerts)
+        row["ambiguous"] = sorted(ambiguous)
         if targets - observed:
             raise ValueError(f"{label}: expected observation absent from the measured workload")
         if targets:
-            row["outcome"] = "detected" if targets & alerts else "missed"
+            if targets & alerts:
+                row["outcome"] = "detected"
+            elif targets & ambiguous:
+                row["outcome"] = "inconclusive"
+            else:
+                row["outcome"] = "missed"
         else:
-            row["outcome"] = "false_alert" if alerts else "quiet"
+            if alerts:
+                row["outcome"] = "false_alert"
+            elif ambiguous:
+                row["outcome"] = "inconclusive"
+            else:
+                row["outcome"] = "quiet"
 
     positive = sum(r["label"] == "positive" for r in results)
     neutral = len(results) - positive

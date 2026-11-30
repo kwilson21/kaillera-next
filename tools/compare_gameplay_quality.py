@@ -29,6 +29,13 @@ INPUT_LATENCY_BOUNDS = {
 }
 
 
+def p95_interval(value):
+    # GQI v1 records the maximum gap when the percentile lands in its overflow bin.
+    if value > 255:
+        return (256.0, float(value))
+    return (float(value), float(value))
+
+
 def finite(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
@@ -216,16 +223,28 @@ def compare(before, after):
             ]
             components = {}
             for key, (direction, floor, fraction) in bounds.items():
-                affected = sum(
-                    direction * (b[key] - a[key]) >= max(floor, fraction * a[key])
-                    for a, b in pairs
-                )
+                affected = possible = 0
+                for a, b in pairs:
+                    before_value, after_value = a[key], b[key]
+                    if key == "forwardGapP95Ms":
+                        before_min, before_max = p95_interval(before_value)
+                        after_min, after_max = p95_interval(after_value)
+                        affected += after_min - before_max >= max(floor, fraction * before_max)
+                        possible += after_max - before_min >= max(floor, fraction * before_min)
+                    else:
+                        affected += direction * (after_value - before_value) >= max(floor, fraction * before_value)
+                regression = 2 * affected > len(pairs)
                 components[key] = {
                     "baseline": median(a[key] for a, _ in pairs),
                     "candidate": median(b[key] for _, b in pairs),
                     "affectedSeeds": affected,
-                    "regression": 2 * affected > len(pairs),
+                    "regression": regression,
                 }
+                if key == "forwardGapP95Ms" and possible != affected:
+                    components[key].update(
+                        possibleSeeds=possible,
+                        ambiguous=not regression and 2 * possible > len(pairs),
+                    )
             group = {
                 "profile": profile,
                 "config": config,
@@ -255,9 +274,12 @@ def compare(before, after):
     alarm = any(
         c["regression"] for group in groups for c in group["components"].values()
     )
+    ambiguous = any(
+        c.get("ambiguous") for group in groups for c in group["components"].values()
+    )
     return {
         "gqiVersion": 1,
-        "status": "regression" if alarm else "pass",
+        "status": "regression" if alarm else ("inconclusive" if ambiguous else "pass"),
         "releases": release_ids,
         "groups": groups,
     }
@@ -280,7 +302,7 @@ def main():
         )
         return 2
     print(json.dumps(report, indent=2))
-    return int(report["status"] != "pass")
+    return {"pass": 0, "regression": 1, "inconclusive": 2}[report["status"]]
 
 
 if __name__ == "__main__":
