@@ -3,6 +3,7 @@ import { createLinkSchedule, createSeededRandom } from '../tests/link-schedule.m
 import { createFastFrameWindow, createInputFault } from '../tests/rb-page-network.mjs';
 import { createArrivalDeadlineProbe } from '../tests/input-arrival-deadlines.mjs';
 import { outcomeGrade } from '../tests/network-quality-windows.mjs';
+import { MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 
 import { recommendDelayAtStart } from '../tests/adaptive-delay-policy.mjs';
 
@@ -97,7 +98,7 @@ function simulate(family, seed) {
   const firstArrival = Array(total).fill(Infinity);
   const arrivals = { lockstep: [], 'rollback-input': [] };
   const deliveredFastFrames = [];
-  const deadlineProbe = compareArrival ? createArrivalDeadlineProbe() : null;
+  const deadlineProbe = compareArrival ? createArrivalDeadlineProbe(MIN_FRAME_DELAY) : null;
   const drain = (until) => {
     for (let at = net.wakeAt(link, 0); at <= until; at = net.wakeAt(link, at)) {
       for (const ch of [reliable, fast]) {
@@ -128,7 +129,7 @@ function simulate(family, seed) {
     const at = frame * cadence;
     drain(at);
     if (deadlineProbe) {
-      if (frame === windowFrames) deadlineProbe.arm(stats(rtt).p50Ms);
+      if (frame === windowFrames) deadlineProbe.arm(stats(rtt).p50Ms, referenceDelayFrames);
       deadlineProbe.forward(frame - referenceDelayFrames, at);
     }
     const deferred = every && (frame + phase) % every === 0 ? hold : 0;
@@ -206,7 +207,7 @@ const sessions = families.flatMap((family, index) =>
 process.stdout.write(
   JSON.stringify({
     version: compareDelay ? 2 : 1,
-    ...(compareArrival && { study: 'arrival-deadlines-v1' }),
+    ...(compareArrival && { study: 'arrival-deadlines-v2' }),
     ...(fastFrameGaps && { featureVersion: 2 }),
     referenceDelayFrames,
     sessions,
