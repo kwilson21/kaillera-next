@@ -2678,7 +2678,7 @@ const install = async (p, role) => {
         if (window.__knInputOverride) return window.__knInputOverride(f);
         if (window.__knMixedBattleInput) {
           const input = window.__knMixedBattleInput(f - W.inBattleAt);
-          W.inputTiming?.observe(f, (input.buttons & 1) !== 0);
+          W.inputTiming?.observe(f, input.buttons);
           return input;
         }
         if (f >= until) {
@@ -2692,7 +2692,7 @@ const install = async (p, role) => {
           } else if (r < 0.8) held.ly = -70;
           until = f + 8 + ((battleRandom() * 40) | 0);
         }
-        W.inputTiming?.observe(f, (held.buttons & 1) !== 0);
+        W.inputTiming?.observe(f, held.buttons);
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;

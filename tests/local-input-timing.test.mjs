@@ -5,12 +5,12 @@ import { createLocalInputTiming } from './local-input-timing.mjs';
 test('matches scripted edge timestamps with the first forward write at the negotiated delay', () => {
   const clock = [150, 400, 800][Symbol.iterator]();
   const probe = createLocalInputTiming(1, () => clock.next().value);
-  probe.observe(10, true);
-  probe.observe(11, true);
-  probe.observe(12, false);
-  probe.observe(20, true);
-  probe.observe(21, false);
-  probe.observe(40, true);
+  probe.observe(10, 1);
+  probe.observe(11, 1);
+  probe.observe(12, 0);
+  probe.observe(20, 1);
+  probe.observe(21, 0);
+  probe.observe(40, 1);
   const log = [
     '1\t195\tf=14\tREPLAY-INPUT-TR f=14 apply=10 L1@10[1,0,0]',
     '2\t200\tf=14\tNORMAL-INPUT-TR f=14 apply=10 L0@10[1,0,0]',
@@ -21,4 +21,23 @@ test('matches scripted edge timestamps with the first forward write at the negot
     '7\t480\tf=24\tNORMAL-INPUT-TR f=24 apply=20 L1@20[3,0,0]',
   ].join('\n');
   assert.deepEqual(probe.summarize(log, 4), { samples: 2, unmatched: 1, p50Ms: 66, p95Ms: 80 });
+});
+
+test('counts a newly pressed button while another is held and requires all simultaneous press bits', () => {
+  const clock = [10, 20, 40][Symbol.iterator]();
+  const probe = createLocalInputTiming(0, () => clock.next().value);
+  probe.observe(3, 2);
+  probe.observe(4, 6);
+  probe.observe(5, 2);
+  probe.observe(6, 2);
+  probe.observe(7, 194);
+  const log = [
+    '1\t20\tf=4\tNORMAL-INPUT-TR f=4 apply=3 L0@3[2,0,0]',
+    '2\t45\tf=5\tNORMAL-INPUT-TR f=5 apply=4 L0@4[2,0,0]',
+    '3\t50\tf=5\tNORMAL-INPUT-TR f=5 apply=4 L0@4[6,0,0]',
+    '4\t75\tf=8\tNORMAL-INPUT-TR f=8 apply=7 L0@7[66,0,0]',
+  ];
+  assert.deepEqual(probe.summarize(log.join('\n'), 1), { samples: 2, unmatched: 1, p50Ms: 10, p95Ms: 30 });
+  log.push('5\t80\tf=8\tNORMAL-INPUT-TR f=8 apply=7 L0@7[194,0,0]');
+  assert.deepEqual(probe.summarize(log.join('\n'), 1), { samples: 3, unmatched: 0, p50Ms: 30, p95Ms: 40 });
 });
