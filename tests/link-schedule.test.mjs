@@ -188,3 +188,28 @@ test('a phantom of a page whose inputs were starved on the link is not a proven 
     recovery,
   ]);
 });
+
+test('unordered inputs overtake delayed packets and retain send order on tied arrivals', () => {
+  const jitter = [0.9, 0.2, 0.2];
+  const net = createLinkSchedule({ lat: 5, jitter: 50, random: () => jitter.shift() });
+  const link = net.link();
+  const fast = net.channel(link, 'rollback-input', false);
+  for (const n of [1, 2, 3]) net.send(fast, n, 8, 0, 0);
+  assert.equal(net.wakeAt(link, 0), 15);
+  assert.deepEqual(net.take(fast, 100), [2, 3, 1]);
+  assert.equal(net.stats.byLabel['rollback-input'].reordered, 2);
+  assert.equal(net.queued(fast), 0);
+});
+
+test('a fast packet held before serialization does not hold later unordered input', () => {
+  const net = createLinkSchedule({ kbps: 8 });
+  const link = net.link();
+  const fast = net.channel(link, 'rollback-input', false);
+  net.send(fast, 1, 8, 40, 0);
+  net.send(fast, 2, 8, 0, 1);
+  assert.equal(net.unsent(fast, 5), 16);
+  assert.deepEqual(run(net, link, 100), [
+    [9, 'rollback-input', 2],
+    [48, 'rollback-input', 1],
+  ]);
+});
