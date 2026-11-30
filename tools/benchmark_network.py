@@ -11,6 +11,7 @@ from hashlib import file_digest, sha256
 from itertools import product
 from pathlib import Path
 from random import Random
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -65,6 +66,13 @@ PROFILES = {
         "BENCH_ORDERED_HOLD_MS": "5600",
     },
     "guest-cpu": {"LAT": "5", "JITTER": "2", "BENCH_GUEST_CPU_RATE": "4"},
+    "guest-clocks-30": {
+        "LAT": "50",
+        "JITTER": "20",
+        "THROTTLE_GUEST": "1",
+        "THROTTLE_GUEST_HZ": "30",
+        "THROTTLE_GUEST_RAF": "1",
+    },
 }
 TRIAL_SOURCES = (
     "tools/benchmark_network.py",
@@ -88,6 +96,7 @@ CONFIGS = {
     "delay-2": {"BENCH_FRAME_DELAY": "2"},
     "delay-4": {"BENCH_FRAME_DELAY": "4"},
     "delay-6": {"BENCH_FRAME_DELAY": "6"},
+    "dual-1": {"BENCH_FRAME_DELAY": "1", "BENCH_TRANSPORT": "dual"},
     "dual-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "dual"},
     "reliable-4": {"BENCH_FRAME_DELAY": "4", "BENCH_TRANSPORT": "reliable"},
 }
@@ -125,7 +134,29 @@ def served_engine(base_url: str) -> dict:
     ):
         raise ValueError("The server did not identify a complete Rollback core")
 
-    files = {path: sha256(read(path)).hexdigest() for path in ENGINE_SCRIPTS}
+    rollback_path = "/static/netplay-rollback.js"
+    rollback = read(rollback_path)
+    files = {rollback_path: sha256(rollback).hexdigest()}
+    absent = []
+    engine_root = Path(os.environ.get("KN_BENCH_ENGINE_ROOT") or ROOT)
+    for path in ENGINE_SCRIPTS:
+        if path == rollback_path:
+            continue
+        try:
+            data = read(path)
+        except HTTPError as exc:
+            # The tick worker was introduced with the 30 Hz pacing fix. A 404 is
+            # expected on an older checkout only when it has no such worker.
+            if (
+                exc.code != 404
+                or path != "/static/rollback-tick-worker.js"
+                or (engine_root / "web" / path.lstrip("/")).exists()
+                or b"rollback-tick-worker.js" in rollback
+            ):
+                raise
+            absent.append(path)
+            continue
+        files[path] = sha256(data).hexdigest()
     archive_path = f"/api/core-archive/{archive}"
     worker_paths = [f"/api/core-worker/{worker}/{name}" for name in CORE_MEMBERS]
     expected = [archive, *(core["workerFiles"][name] for name in CORE_MEMBERS)]
@@ -136,7 +167,7 @@ def served_engine(base_url: str) -> dict:
                 f"Served core does not match its content address at {path}"
             )
         files[path] = served
-    return {"version": version, "sha256": files}
+    return {"version": version, "sha256": files, **({"absentScripts": absent} if absent else {})}
 
 
 def harness_identity(output: Path) -> dict:
