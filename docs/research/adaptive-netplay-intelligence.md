@@ -1,0 +1,25 @@
+# Adaptive Netplay Intelligence
+
+The starting revision is `3b5588ee`. Compare candidates on matching ROM, build, battle seed, path, rendering backend, delay, transport, player count and observation window. Keep development matches separate from qualification matches. Record integrity failures, incomplete samples and timeouts alongside successful runs. Aggregate counters stay local unless the player has granted the existing purpose-specific consent. Store no input traces in this record.
+
+| Domain | Outcome required for promotion | Current decision |
+| --- | --- | --- |
+| Gameplay quality | Detect at least 95% of labeled release regressions, false alerts at most 5% | Build a versioned index and compare equivalent seeded runs. Include missing-data coverage. |
+| Testing | Double independently confirmed defects per CPU-hour, halve discovery time | Compare fixed and adaptive selections with the same seed pool, revisions and compute budget. Minimize and replay each failure on the affected and fixed revisions. |
+| Input | Reduce visible corrections and rollback cost by at least 25% each at the same delay | Compare stock and the existing guarded integer predictor in the native replay and real multiplayer harnesses. Count corrections to presented frames separately from prediction misses. |
+| Network | Reduce network stalls by at least 30% and late-input disruptions by 25% | Reuse the [connection qualification experiments](adaptive-network-intelligence.md). Existing native holdouts have insufficient evidence for a general change to Auto. Compare arrival-time predictions against observed deadlines before scheduling packets. |
+| Execution | Reduce P99 frame time by at least 20%, rollback CPU time by 25%, missed deadlines by 30% | Measure normal and replay costs separately. Compare checkpoint and scheduling policies with identical inputs and resource budgets. |
+| Diagnostics | Halve time to a correct diagnosis on held-out incidents | Correct the comparison frame and evidence classification first. Measure investigation time with matched tasks and correct answers. Parser speed alone cannot establish this outcome. |
+
+## Baselines and qualification
+
+- **Gameplay and network.** Six existing native Chromium real-ROM relay trials on an M4 Mac, seed 6823, manifest SHA-256 `6831e2ffc6874b3186996f55deb4ee759e93de528aa7cdd5ce336babc634aa58`. LAN ran at 60 forward frames/s per peer, median RTT 18.5–18.7 ms and maximum forward gaps 22.5–23.3 ms. Starvation ran at 43.9–44.3 frames/s with 285.9–288.8 ms gaps and zero recorded stall ticks. Low throughput alone cannot identify a network cause. For v1 comparisons require three distinct paired seeds and a strict majority for an affected component. Use the larger absolute or relative change: forward rate loss 3 TPS or 5%, RTT increase 16.67 ms or 20%, P95 forward gap increase 8.33 ms or 20%, stalled-tick share increase 1 percentage point or 25%, replay steps per forward frame increase 0.05 or 25%, mean measured emulation step increase 1 ms or 20%. Compare tail frame time and measured replay cost separately for execution acceptance.
+- **Testing.** The existing native rollback suite passed 46 tests in 1.07 s elapsed, including the build, on this Mac with Darwin-compatible linker flags. Hold out seeds 1001–1032. Count each confirmed defect once per campaign and require zero failures on the corresponding fixed controls.
+- **Diagnostics.** In 702 local archived development matches selected by an even first hexadecimal digit of the match ID, 230 contained a message with `MISMATCH`. Ninety-four contained a matching substring outside a gameplay-hash comparison. In 163 matches the earliest `RB-CHECK` mismatch was logged at a different frame from the frame compared. Before candidate evaluation, require exact agreement with a separate token-based reading of the engine's messages for the mismatch count and earliest compared frame on every remaining (odd-digit) archive. Missing checks give insufficient evidence for agreement. Keep the mechanism of a state difference unconfirmed until supported independently.
+
+Physical handset qualification is outside the current run. Desktop WebKit and CPU throttling remain separate conditions. No optimization has qualified for production on these measurements.
+
+## Results
+
+- **Diagnostics.** The corrected rotation matched the independent comparison count and earliest frame on all 624 held-out local archives (2,271,805 log entries, 14,759 mismatch reports across 133 matches). The held-out logs contained no qualifying skipped-correction witness. That cause has fixture coverage only. Existing rotated rows can be recomputed by the rotation CLI. Time to a correct operator diagnosis remains unmeasured.
+- **Testing.** The uniform scheduler found two historical defects on affected sources. Both minimized schedules passed on their fixed controls. The prefix-corpus candidate found 36 of 64 revision/seed cases versus 43 for uniform selection, with 0.940× the discoveries per CPU-hour and 1.319× the mean censored discovery time. Rejected. Next comparison uses engine state and an independent circular-buffer reuse defect.
