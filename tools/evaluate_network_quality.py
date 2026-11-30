@@ -435,6 +435,27 @@ def live_sessions(path):
                 }
 
 
+def evaluate_refresh(sessions, model):
+    """Compare the same rule on two observations for one untouched outcome."""
+    fresh = []
+    prior = []
+    for session in sessions:
+        (window,) = session["windows"]
+        if not window.get("priorObservation"):
+            continue
+        fresh.append(session)
+        prior.append(
+            session
+            | {"windows": [window | {"observation": window["priorObservation"]}]}
+        )
+    if not fresh:
+        return None
+    return {
+        "prior": evaluate("statistical_pacing", model, prior, True),
+        "fresh": evaluate("statistical_pacing", model, fresh, True),
+    }
+
+
 def native_matrix_group(paths):
     """Check comparable native lab fixtures and return their battle seeds."""
     identity = None
@@ -448,16 +469,17 @@ def native_matrix_group(paths):
             raise ValueError(
                 f"{path.name} needs a native-renderer relay quality matrix"
             )
-        current = tuple(
-            matrix.get(key)
-            for key in (
-                "harness_commit",
-                "harness_changes_sha256",
-                "served_engine",
-                "fixtures",
-                "browser_builds",
-                "battle_seconds",
-            )
+        refresh = matrix.get("quality_refresh", False)
+        if type(refresh) is not bool:
+            raise ValueError(f"{path.name} has an invalid quality refresh mode")
+        current = (
+            matrix.get("harness_commit"),
+            matrix.get("harness_changes_sha256"),
+            matrix.get("served_engine"),
+            matrix.get("fixtures"),
+            matrix.get("browser_builds"),
+            matrix.get("battle_seconds"),
+            refresh,
         )
         if any(value is None for value in current) or (
             identity is not None and current != identity
@@ -499,6 +521,25 @@ def browser_observation(observation):
             ("observedFrames", "missingFrames", "longestGapFrames"),
         ),
     }
+
+
+def statistical_browser_cases(sessions, models):
+    for session in sessions:
+        for window in session["windows"]:
+            for key in ("observation", "priorObservation"):
+                if (observation := window.get(key)) is None:
+                    continue
+                expected = {}
+                for policy in ("deadline", "pacing"):
+                    name = f"statistical_{policy}"
+                    scores = classify(name, models[name], observation, True)
+                    expected[policy] = (
+                        CLASSES[scores.index(max(scores))] if scores else None
+                    )
+                yield {
+                    "observation": browser_observation(observation),
+                    "expected": expected,
+                }
 
 
 def main():
@@ -639,6 +680,10 @@ def main():
             name: evaluate(name, model, real, args.fast_frame_gaps)
             for name, model in models.items()
         }
+        if args.fast_frame_gaps:
+            refresh = evaluate_refresh(real, models["statistical_pacing"])
+            if refresh is not None:
+                result["realRefresh"] = refresh
     (args.out / "report.json").write_text(json.dumps(result, indent=2) + "\n")
     artifact = {
         "version": 1,
@@ -683,27 +728,10 @@ def main():
             ],
         }
         if args.fast_frame_gaps:
-            statistical_cases = []
-            for session in (*test, *real):
-                for window in session["windows"]:
-                    observation = window["observation"]
-                    expected = {}
-                    for policy in ("deadline", "pacing"):
-                        name = f"statistical_{policy}"
-                        scores = classify(name, models[name], observation, True)
-                        expected[policy] = (
-                            CLASSES[scores.index(max(scores))] if scores else None
-                        )
-                    statistical_cases.append(
-                        {
-                            "observation": browser_observation(observation),
-                            "expected": expected,
-                        }
-                    )
             cases["statistical"] = {
                 "version": 1,
                 "minCompleteCadence": args.cadence_floor,
-                "cases": statistical_cases,
+                "cases": list(statistical_browser_cases((*test, *real), models)),
             }
         (args.out / "browser-cases.json").write_text(json.dumps(cases) + "\n")
 

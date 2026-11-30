@@ -829,11 +829,14 @@ if ((INPUT_FAULT || BENCH_TRANSPORT !== null) && !(NETWORK_BASELINE && MODE === 
   throw new Error('Transport and input fault benchmarks require a seeded Rollback network baseline');
 }
 const QUALITY_WINDOWS = process.env.NETWORK_QUALITY_WINDOWS === '1';
+const QUALITY_REFRESH = process.env.BENCH_QUALITY_REFRESH === '1';
+if (QUALITY_REFRESH && !QUALITY_WINDOWS) throw new Error('BENCH_QUALITY_REFRESH needs quality windows');
 const FAULT_AFTER_OBSERVATION = process.env.BENCH_FAULT_AFTER_OBSERVATION === '1';
 if (FAULT_AFTER_OBSERVATION && !(QUALITY_WINDOWS && INPUT_FAULT)) {
   throw new Error('BENCH_FAULT_AFTER_OBSERVATION needs a quality window and a configured input fault');
 }
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || (QUALITY_WINDOWS ? 20 : 60));
+if (QUALITY_REFRESH && BATTLE_SECONDS < 18) throw new Error('BENCH_QUALITY_REFRESH needs at least 18 battle seconds');
 // Each half must fit the 1,200-entry diagnostic tick profile at 60 Hz.
 if (
   QUALITY_WINDOWS &&
@@ -3967,38 +3970,49 @@ if (inBattle) {
     );
     await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - before - (Date.now() - started)));
   } else if (QUALITY_WINDOWS) {
-    const halfBattleMs = BATTLE_SECONDS * 500;
-    await host.waitForTimeout(halfBattleMs);
-    await Promise.all(
-      [host, guest].map((page) =>
-        page.evaluate(async () => {
-          const W = window.__tp;
-          const [relayPath, fastCounters] = await Promise.all([
-            window.__knLink.packetRelayPath?.(),
-            window.__knLink.fastCounterDeltas?.(),
-          ]);
-          const at = performance.now();
-          const profile = window.__knTickProfile ?? [];
-          const samples = profile.filter((tick) => tick.at >= W.fpsWindowStart.t).length;
-          const summary = samples ? window.knTickProfileSummary(samples) : null;
-          W.networkMidpoint = {
-            at,
-            frame: W.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
-            snapshot: W.networkSnapshot(),
-            arrivalGaps: window.__knLink.inputArrival.summarize(),
-            relayPath,
-            fastCounters,
-            fastFrameGaps: window.__knLink.fastFrameGaps?.(),
-            normalStepP95Ms: summary?.normal.step.p95 ?? null,
-            timingCoverage: Boolean(profile.length && profile[0].at <= W.fpsWindowStart.t),
-          };
-        }),
-      ),
-    );
+    const windowMs = (BATTLE_SECONDS * 1000) / (QUALITY_REFRESH ? 3 : 2);
+    const checkpoint = (refresh) =>
+      Promise.all(
+        [host, guest].map((page) =>
+          page.evaluate(
+            async ({ refresh, restartProbe }) => {
+              const W = window.__tp;
+              const [relayPath, fastCounters] = await Promise.all([
+                window.__knLink.packetRelayPath?.(),
+                refresh ? null : window.__knLink.fastCounterDeltas?.(),
+              ]);
+              const at = performance.now();
+              const from = refresh ? W.networkMidpoint.at : W.fpsWindowStart.t;
+              const profile = window.__knTickProfile ?? [];
+              const samples = profile.filter((tick) => tick.at >= from).length;
+              const summary = samples ? window.knTickProfileSummary(samples) : null;
+              W[refresh ? 'networkRefresh' : 'networkMidpoint'] = {
+                at,
+                frame: W.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
+                snapshot: W.networkSnapshot(),
+                arrivalGaps: window.__knLink.inputArrival.summarize(),
+                relayPath,
+                fastCounters,
+                fastFrameGaps: window.__knLink.fastFrameGaps?.(),
+                normalStepP95Ms: summary?.normal.step.p95 ?? null,
+                timingCoverage: Boolean(profile.length && profile[0].at <= from),
+              };
+              if (restartProbe) window.__knLink.inputArrival.arm();
+            },
+            { refresh, restartProbe: QUALITY_REFRESH && !refresh },
+          ),
+        ),
+      );
+    await host.waitForTimeout(windowMs);
+    await checkpoint(false);
     if (FAULT_AFTER_OBSERVATION) {
       await Promise.all([host, guest].map((page) => page.evaluate(() => window.__knLink.armInputFault())));
     }
-    await host.waitForTimeout(halfBattleMs);
+    await host.waitForTimeout(windowMs);
+    if (QUALITY_REFRESH) {
+      await checkpoint(true);
+      await host.waitForTimeout(windowMs);
+    }
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
   }
@@ -4034,6 +4048,8 @@ const collect = (p, VISUAL_CHECK) =>
       ? (window.__knTickProfile ?? []).filter((tick) => tick.at >= window.__tp.fpsWindowStart.t)
       : [];
     const midpoint = window.__tp.networkMidpoint;
+    const refresh = window.__tp.networkRefresh;
+    const outcomeStart = (refresh ?? midpoint)?.at;
     const presentation = window.__tp.presentation?.summary();
     window.__tp.presentation?.stop();
     const presentationTiming = presentation
@@ -4089,12 +4105,14 @@ const collect = (p, VISUAL_CHECK) =>
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
             arrivalGaps: window.__knLink.inputArrival.summarize(),
             midpoint,
+            refresh,
             outcomeTicks:
-              midpoint &&
-              profileSamples
-                .filter((tick) => tick.at >= midpoint.at && tick.at < fpsWindowEnd.t)
-                .map(({ at, path, step }) => ({ at, path, step })),
-            outcomeCovered: midpoint && (window.__knTickProfile?.[0]?.at ?? Infinity) <= midpoint.at,
+              outcomeStart == null
+                ? []
+                : profileSamples
+                    .filter((tick) => tick.at >= outcomeStart && tick.at < fpsWindowEnd.t)
+                    .map(({ at, path, step }) => ({ at, path, step })),
+            outcomeCovered: outcomeStart != null && (window.__knTickProfile?.[0]?.at ?? Infinity) <= outcomeStart,
           }
         : null,
       clog: m.UTF8ToString(m._kn_get_debug_log()),
@@ -6255,7 +6273,10 @@ const arrivalDeadlinesFailed =
 if (arrivalDeadlinesFailed)
   console.log('BENCH_ARRIVAL_DEADLINES requires 120 scored uses per peer without match recovery');
 const qualityWindowsFailed =
-  QUALITY_WINDOWS && !(summary.networkBaseline?.qualityWindows?.host && summary.networkBaseline?.qualityWindows?.guest);
+  QUALITY_WINDOWS &&
+  ![summary.networkBaseline?.qualityWindows?.host, summary.networkBaseline?.qualityWindows?.guest].every(
+    (quality) => quality && (!QUALITY_REFRESH || quality.priorObservation),
+  );
 if (qualityWindowsFailed) console.log('NETWORK_QUALITY_WINDOWS: missing paired observation and outcome');
 const presentationTimingFailed =
   BENCH_PRESENTATION_TIMING &&
@@ -6280,7 +6301,12 @@ if (inputTimingFailed)
   console.log(
     'BENCH_INPUT_TIMING: both players need at least five matched edges, no unmatched edges, and a clean window',
   );
-const observedRelayPaths = QUALITY_WINDOWS ? [H, G].map((peer) => peer.networkBaseline?.midpoint?.relayPath) : [];
+const observedRelayPaths = QUALITY_WINDOWS
+  ? [H, G].flatMap((peer) => {
+      const { midpoint, refresh } = peer.networkBaseline ?? {};
+      return QUALITY_REFRESH ? [midpoint?.relayPath, refresh?.relayPath] : [midpoint?.relayPath];
+    })
+  : [];
 const packetRelayFailed =
   packetRelayPaths &&
   [...packetRelayPaths, ...observedRelayPaths].some(

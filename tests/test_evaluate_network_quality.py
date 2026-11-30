@@ -234,9 +234,11 @@ def test_live_evaluation_excludes_integrity_failures(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("holdout_seed", [1, 2])
-def test_native_training_keeps_battle_seeds_out_of_the_holdout(
-    tmp_path, monkeypatch, holdout_seed
+@pytest.mark.parametrize(
+    ("holdout_seed", "holdout_refresh"), [(1, False), (2, False), (2, True)]
+)
+def test_native_training_requires_compatible_fixtures_and_disjoint_seeds(
+    tmp_path, monkeypatch, holdout_seed, holdout_refresh
 ):
     dataset = tmp_path / "simulated.json"
     fit = tmp_path / "fit.json"
@@ -277,6 +279,7 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
                     "fixtures": {"rom_sha256": "rom"},
                     "browser_builds": {"host": "chrome", "guest": "chrome"},
                     "battle_seconds": 20,
+                    **({"quality_refresh": holdout_refresh} if path == holdout else {}),
                     "trials": [
                         {
                             "exit": 0,
@@ -311,7 +314,7 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
             str(output),
         ],
     )
-    if holdout_seed == 1:
+    if holdout_seed == 1 or holdout_refresh:
         with pytest.raises(SystemExit, match="2"):
             quality.main()
         assert not output.exists()
@@ -321,3 +324,46 @@ def test_native_training_keeps_battle_seeds_out_of_the_holdout(
         assert report["trainingClassSupport"] == {"Excellent": 1}
         assert report["trainingSeeds"] == [1]
         assert report["holdoutSeeds"] == [2]
+
+
+def test_refresh_compares_identical_outcomes_and_omits_unpaired_windows():
+    prior = observation()
+    fresh = observation()
+    fresh["arrivalGaps"]["lockstep"]["maxMs"] = 1500
+    session = {
+        "family": "blackout-shift",
+        "deviceControl": False,
+        "windows": [{"grade": "Poor", "observation": fresh, "priorObservation": prior}],
+    }
+    unpaired = session | {"windows": [{"grade": "Good", "observation": prior}]}
+    report = quality.evaluate_refresh(
+        [session, unpaired], {"minFps": 48, "stallTimeoutSeconds": 5}
+    )
+    assert report["prior"]["eligible"] == report["fresh"]["eligible"] == 1
+    assert report["prior"]["accuracy"] == 0
+    assert report["fresh"]["accuracy"] == 1
+    assert session["windows"][0]["observation"] is fresh
+    assert quality.evaluate_refresh([unpaired], {}) is None
+
+
+def test_browser_parity_exports_both_versions_of_a_refreshed_observation():
+    prior = observation() | {"room": "lab-only"}
+    fresh = observation()
+    fresh["arrivalGaps"]["lockstep"]["maxMs"] = 1500
+    session = {"windows": [{"observation": fresh, "priorObservation": prior}]}
+    model = {"minFps": 48, "stallTimeoutSeconds": 5}
+    cases = list(
+        quality.statistical_browser_cases(
+            [session], {"statistical_deadline": model, "statistical_pacing": model}
+        )
+    )
+    assert cases == [
+        {
+            "observation": quality.browser_observation(fresh),
+            "expected": {"deadline": "Poor", "pacing": "Poor"},
+        },
+        {
+            "observation": quality.browser_observation(prior),
+            "expected": {"deadline": "Excellent", "pacing": "Excellent"},
+        },
+    ]

@@ -191,6 +191,7 @@ def run_trial(
     startup_fixture: bool = False,
     execution_timing: bool = False,
     arrival_deadlines: bool = False,
+    quality_refresh: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -222,6 +223,8 @@ def run_trial(
     )
     env.update(PROFILES[profile])
     env.update(CONFIGS[config])
+    if quality_refresh:
+        env["BENCH_QUALITY_REFRESH"] = "1"
     if native_renderer:
         env["CHROMIUM_GPU"] = "1"
     if packet_relay:
@@ -282,6 +285,7 @@ def main() -> int:
     )
     parser.add_argument("--order-seed", type=int, default=0)
     parser.add_argument("--quality-windows", action="store_true")
+    parser.add_argument("--quality-refresh", action="store_true")
     parser.add_argument("--native-renderer", action="store_true")
     parser.add_argument("--packet-relay", action="store_true")
     parser.add_argument("--presentation-timing", action="store_true")
@@ -294,6 +298,11 @@ def main() -> int:
         parser.error("set KN_ROM to the local test ROM")
     if args.seconds <= 0 or any(not 0 <= seed <= 0xFFFFFFFF for seed in args.seed):
         parser.error("use a positive duration and unsigned 32-bit seeds")
+
+    if args.quality_refresh and (not args.quality_windows or args.seconds < 18):
+        parser.error(
+            "quality refresh needs quality windows and at least 18 battle seconds"
+        )
 
     if not args.quality_windows and any(
         PROFILES[profile].get("BENCH_FAULT_AFTER_OBSERVATION") == "1"
@@ -338,6 +347,7 @@ def main() -> int:
         },
         "battle_seconds": args.seconds,
         "quality_windows": args.quality_windows,
+        "quality_refresh": args.quality_refresh,
         "native_renderer": args.native_renderer,
         "packet_relay": args.packet_relay,
         "presentation_timing": args.presentation_timing,
@@ -375,6 +385,7 @@ def main() -> int:
             args.startup_fixture,
             args.execution_timing,
             args.arrival_deadlines,
+            args.quality_refresh,
         )
         try:
             if served_engine(base_url) != loaded_engine:

@@ -205,7 +205,7 @@ def test_blackout_shift_requires_quality_windows(monkeypatch, tmp_path, capsys):
 @pytest.mark.parametrize(
     "arrival,execution", [(True, False), (False, True), (True, True)]
 )
-def test_optional_arrival_and_execution_probes_reach_the_trial(
+def test_optional_refresh_arrival_and_execution_probes_reach_the_trial(
     monkeypatch, tmp_path, arrival, execution
 ):
     from types import SimpleNamespace
@@ -213,6 +213,7 @@ def test_optional_arrival_and_execution_probes_reach_the_trial(
     def run(command, *, env, **unused):
         assert (env.get("BENCH_ARRIVAL_DEADLINES") == "1") is arrival
         assert (env.get("BENCH_EXECUTION_TIMING") == "1") is execution
+        assert env.get("BENCH_QUALITY_REFRESH") == "1"
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(benchmark.subprocess, "run", run)
@@ -225,4 +226,5 @@ def test_optional_arrival_and_execution_probes_reach_the_trial(
         False,
         execution_timing=execution,
         arrival_deadlines=arrival,
+        quality_refresh=True,
     )

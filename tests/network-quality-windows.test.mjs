@@ -89,3 +89,45 @@ test('forward progress sees a poor link even when the stall counter is empty', (
   assert.equal(outcomeGrade({ outcome }, false), 'Poor');
   assert.equal(outcomeGrade({ outcome: { ...outcome, resyncs: 1 } }, false), 'Unstable');
 });
+
+test('fresh and prior observations share the same untouched outcome', () => {
+  const counters = { resyncs: 0, failedRollbacks: 0 };
+  const observationAt = (at, frame, maxMs) => ({
+    at,
+    frame,
+    snapshot: counters,
+    arrivalGaps: { lockstep: { samples: 30, p95Ms: 20, maxMs } },
+    normalStepP95Ms: 3,
+    timingCoverage: true,
+  });
+  const peer = {
+    sync: [
+      '1\t0\tf=0\tstartup',
+      '2\t100\tf=24\tC-REPLAY start: depth=7 took=1ms',
+      '3\t260\tf=30\tC-REPLAY start: depth=2 took=1ms',
+    ].join('\n'),
+    fpsWindowStart: { t: 0, f: 18 },
+    fpsWindowEnd: { t: 300, f: 30 },
+    networkBaseline: {
+      start: counters,
+      end: counters,
+      midpoint: observationAt(100, 24, 20),
+      refresh: observationAt(200, 26, 360),
+      outcomeTicks: [{ at: 260, path: 'normal', step: 2 }],
+      outcomeCovered: true,
+    },
+  };
+  const sample = networkQualityWindow(peer);
+  assert.equal(sample.priorObservation.forwardFps, 60);
+  assert.equal(sample.priorObservation.replayDepthP95, 0);
+  assert.equal(sample.priorObservation.arrivalGaps.lockstep.maxMs, 20);
+  assert.equal(sample.observation.forwardFps, 20);
+  assert.equal(sample.observation.replayDepthP95, 7);
+  assert.equal(sample.observation.arrivalGaps.lockstep.maxMs, 360);
+  assert.equal(sample.outcome.replayDepthP95, 2);
+  assert.equal(sample.outcome.forwardFps, 40);
+  assert.equal(outcomeGrade(sample, false), 'Good');
+
+  peer.networkBaseline.refresh.timingCoverage = false;
+  assert.equal(networkQualityWindow(peer), null);
+});
