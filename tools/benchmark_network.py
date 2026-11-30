@@ -134,7 +134,7 @@ ENGINE_SCRIPTS = (
 CORE_MEMBERS = ("mupen64plus_next_libretro.js", "mupen64plus_next_libretro.wasm")
 
 
-def served_engine(base_url: str) -> dict:
+def served_engine(base_url: str, *, require_execution_timing: bool = False) -> dict:
     parsed = urlsplit(base_url)
     if parsed.scheme not in ("http", "https") or parsed.hostname not in (
         "localhost",
@@ -157,6 +157,8 @@ def served_engine(base_url: str) -> dict:
 
     rollback_path = "/static/netplay-rollback.js"
     rollback = read(rollback_path)
+    if require_execution_timing and b"__knBenchmarkExecution" not in rollback:
+        raise ValueError(f"Served Rollback build {version} lacks the scheduler execution timing hooks")
     files = {rollback_path: sha256(rollback).hexdigest()}
     absent = []
     engine_root = Path(os.environ.get("KN_BENCH_ENGINE_ROOT") or ROOT)
@@ -642,7 +644,7 @@ def main() -> int:
 def run_matrix(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     base_url = os.environ.get("KN_URL") or "http://localhost:27888"
     try:
-        loaded_engine = served_engine(base_url)
+        loaded_engine = served_engine(base_url, require_execution_timing=args.execution_timing)
         fixtures = fixture_identity()
     except (OSError, ValueError, KeyError) as error:
         parser.error(f"Cannot fingerprint the Rollback server: {error}")

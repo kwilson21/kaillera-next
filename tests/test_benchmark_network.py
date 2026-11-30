@@ -127,6 +127,63 @@ def test_served_engine_rejects_bytes_that_disagree_with_the_core_address(served_
         benchmark.served_engine("http://localhost:27888")
 
 
+def test_execution_timing_requires_a_served_scheduler_hook(served_files):
+    url = "http://localhost"
+    script = "/static/netplay-rollback.js"
+    assert (
+        benchmark.served_engine(url)["sha256"][script]
+        == sha256(served_files[script]).hexdigest()
+    )
+
+    with pytest.raises(ValueError, match="execution timing hooks"):
+        benchmark.served_engine(url, require_execution_timing=True)
+
+    served_files[script] = b"const probe = window.__knBenchmarkExecution;"
+    assert benchmark.served_engine(
+        url, require_execution_timing=True
+    ) == benchmark.served_engine(url)
+
+
+def test_execution_timing_rejects_old_served_build_before_launch(
+    served_files, monkeypatch, tmp_path, capsys
+):
+    out = tmp_path / "matrix"
+    rom = tmp_path / "test.z64"
+    rom.write_bytes(b"local fixture")
+    monkeypatch.setenv("KN_ROM", str(rom))
+    monkeypatch.setenv("KN_URL", "http://localhost")
+    monkeypatch.setattr(
+        benchmark, "benchmark_slot", lambda checkout, *, exclusive: nullcontext()
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "run_trial",
+        lambda *a, **kw: pytest.fail("launched an unsupported trial"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--out",
+            str(out),
+            "--profile",
+            "lan",
+            "--config",
+            "dual-4",
+            "--seed",
+            "1",
+            "--execution-timing",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        benchmark.main()
+    assert error.value.code == 2
+    assert "execution timing hooks" in capsys.readouterr().err
+    assert not out.exists()
+
+
 @pytest.mark.parametrize("changed", ["engine", "rom", "browser", "renderer", "relay"])
 def test_matrix_records_identity_and_stops_after_a_change(
     served_files, monkeypatch, tmp_path, changed
