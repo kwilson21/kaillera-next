@@ -184,6 +184,7 @@ def run_trial(
     packet_relay: bool = False,
     presentation_timing: bool = False,
     input_timing: bool = False,
+    startup_fixture: bool = False,
 ) -> dict:
     directory = root / f"{profile}-{config}-{seed}"
     directory.mkdir()
@@ -222,6 +223,8 @@ def run_trial(
         env["BENCH_PRESENTATION_TIMING"] = "1"
     if input_timing:
         env["BENCH_INPUT_TIMING"] = "1"
+    if startup_fixture:
+        env["BENCH_DELAY_FIXTURE"] = "1"
     with (directory / "run.log").open("w") as log:
         proc = subprocess.run(
             ["node", "tests/rb-two-player.mjs"],
@@ -268,6 +271,7 @@ def main() -> int:
     parser.add_argument("--packet-relay", action="store_true")
     parser.add_argument("--presentation-timing", action="store_true")
     parser.add_argument("--input-timing", action="store_true")
+    parser.add_argument("--startup-fixture", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("KN_ROM"):
         parser.error("set KN_ROM to the local test ROM")
@@ -282,6 +286,12 @@ def main() -> int:
 
     if "relay-only" in args.profile and not args.packet_relay:
         parser.error("relay-only requires --packet-relay")
+
+    if args.startup_fixture and not set(args.config) <= {
+        "selector-shadow",
+        "selector-lab",
+    }:
+        parser.error("--startup-fixture requires selector-shadow or selector-lab")
 
     if args.quality_windows and (
         not 10 <= args.seconds < 40 or args.config != ["dual-4"]
@@ -315,6 +325,7 @@ def main() -> int:
         "packet_relay": args.packet_relay,
         "presentation_timing": args.presentation_timing,
         "input_timing": args.input_timing,
+        "startup_fixture": args.startup_fixture,
         "order_seed": args.order_seed,
         "profiles": {name: PROFILES[name] for name in args.profile},
         "configs": {name: CONFIGS[name] for name in args.config},
@@ -340,6 +351,7 @@ def main() -> int:
             args.packet_relay,
             args.presentation_timing,
             args.input_timing,
+            args.startup_fixture,
         )
         try:
             if served_engine(base_url) != loaded_engine:

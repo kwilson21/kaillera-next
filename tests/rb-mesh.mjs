@@ -229,7 +229,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
+import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
 import { catchUpHoleInput } from './directional-input-gate.mjs';
 import { observeCheckpoint } from './checkpoint-observer.mjs';
 import { installNativeInputObserver } from './native-input-observer.mjs';
@@ -252,9 +252,7 @@ const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : 
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
-const delayFixture = BENCH_DELAY_FIXTURE
-  ? { autoFrames: 7, peerSamples: [Array.from({ length: 20 }, (_, index) => 110 + index * 5)] }
-  : null;
+const delayFixture = BENCH_DELAY_FIXTURE ? startupDelayFixture : null;
 const MENU_TIMEOUT_S = Number(process.env.MENU_TIMEOUT_S || 1800);
 const MISSING_RECIPIENT = process.env.MISSING_RECIPIENT === '1';
 const MISSING_RECIPIENT_SLOT = Number(process.env.MISSING_RECIPIENT_SLOT || PLAYERS - 1);

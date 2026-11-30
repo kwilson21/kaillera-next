@@ -183,6 +183,21 @@ def compare(*trials):
     return pair
 
 
+def test_paired_delay_report_keeps_fixed_startup_separate_from_live_selection():
+    shadow, applied = trial("shadow"), trial("apply")
+    shadow["metrics"]["delayRecommendation"]["fixtureUsed"] = True
+    matrix = {"version": 2, "startup_fixture": True, "trials": [shadow, applied]}
+    assert delay_eval.paired_live_trials(matrix)["counts"] == {"unverified": 1}
+
+    applied["metrics"]["delayRecommendation"]["fixtureUsed"] = True
+    report = delay_eval.paired_live_trials(matrix)
+    assert report["startupFixture"] is True
+    assert report["counts"] == {"measured-reduction": 1}
+
+    matrix["startup_fixture"] = False
+    assert delay_eval.paired_live_trials(matrix)["counts"] == {"unverified": 1}
+
+
 def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     pair = compare(trial("shadow"), trial("apply"))
     assert pair["status"] == "measured-reduction"

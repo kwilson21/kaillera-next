@@ -694,6 +694,7 @@
  * BENCH_DELAY_POLICY=shadow|apply|browser-shadow evaluates the start-only candidate.
  * Shadow only records it. Apply changes the host's delay in the loopback lab.
  * Browser-shadow exercises the actual in-page loopback developer tool.
+ * BENCH_DELAY_FIXTURE=1 fixes the startup observation for a shadow/apply pair.
  * BENCH_PACKET_RELAY=1 forces relay-only ICE and verifies the selected path.
  * Use a local TURN service for packet-layer experiments.
  * BENCH_TRANSPORT=dual|reliable chooses the host's existing transport policy.
@@ -726,7 +727,7 @@ import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial } from './adaptive-delay-policy.mjs';
+import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
 import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
@@ -782,6 +783,7 @@ if (
   throw new Error('BENCH_FRAME_DELAY requires a Rollback network baseline and a supported delay');
 }
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
 if (
   BENCH_DELAY_POLICY !== null &&
   (!['shadow', 'apply', 'browser-shadow'].includes(BENCH_DELAY_POLICY) ||
@@ -790,6 +792,9 @@ if (
     BENCH_FRAME_DELAY !== null)
 ) {
   throw new Error('BENCH_DELAY_POLICY needs a loopback Rollback baseline without a forced benchmark delay');
+}
+if (BENCH_DELAY_FIXTURE && BENCH_DELAY_POLICY !== 'shadow' && BENCH_DELAY_POLICY !== 'apply') {
+  throw new Error('BENCH_DELAY_FIXTURE needs a lab shadow or apply trial');
 }
 const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
 const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
@@ -2132,7 +2137,7 @@ if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const missingOrRecorded = await host.evaluate(() => window.knDelayShadow?.(true) !== null);
   if (missingOrRecorded) throw new Error('Loopback delay shadow is unavailable or retained an older result');
 } else if (BENCH_DELAY_POLICY !== null) {
-  await installDelayTrial(host, BENCH_DELAY_POLICY);
+  await installDelayTrial(host, BENCH_DELAY_POLICY, BENCH_DELAY_FIXTURE ? startupDelayFixture : null);
 }
 if (FORCE_DELAY !== null) {
   for (const p of [host, guest]) {
@@ -6144,6 +6149,7 @@ if (packetRelayFailed) console.log('BENCH_PACKET_RELAY: both players must use no
 const delayRecommendationFailed =
   BENCH_DELAY_POLICY !== null &&
   (!H.delayRecommendation ||
+    (BENCH_DELAY_FIXTURE && !H.delayRecommendation.fixtureUsed) ||
     Number(delayOf(H.sync)) !== H.delayRecommendation.appliedFrames ||
     Number(delayOf(G.sync)) !== H.delayRecommendation.appliedFrames);
 if (delayRecommendationFailed) console.log('BENCH_DELAY_POLICY: both peers must arm with the selected delay');

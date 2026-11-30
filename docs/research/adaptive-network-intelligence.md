@@ -142,6 +142,12 @@ The evaluator uses exact compared-frame and battle-span counts, rejects unmatche
 
 Repeating seed 6873 with the corrected counters matched all 3,132 finalized frames and recorded zero unmatched edges in both trials. It resolved to Auto seven in shadow and six in apply, so it cannot replicate the original benefit estimate. Across these five pairs, one admitted reduction passed the short-term comparison and four pairs disagreed on the starting decision.
 
+The two pairs that agreed on Auto crossed the selector's 200 ms median RTT guard. The shadow and apply medians were 196.5 and 203.2 ms in seed 6872 and 197.8 and 202.7 ms in seed 6875. Both observations were comfortably above the 32 ms jitter minimum. In the other two rejected pairs both observations passed the RTT and jitter guards, but Auto moved by one frame. These are two distinct sources of startup decision variation to measure on an independently impaired link.
+
+Use `--startup-fixture` with `selector-shadow` and `selector-lab` to estimate the effect of seven versus five synchronized frames with the same synthetic startup observation. This reuses the mesh late-join fixture and keeps the actual gameplay path and measurements. The matrix and paired report record fixture use. An estimate from this mode applies to the two tested settings under that path. Live startup decision repeatability is evaluated on independent observations.
+
+The fixed observation plan uses 26-second battles on a local TURN relay with 60 / 35 ms normal packet jitter in seed 6883 and 70 / 45 ms in seed 6884. Run shadow first in 6883 and apply first in 6884. Use the input timing, presentation, stall and replay margins specified above and require full finalized hash coverage. This tests the two-frame trade-off under packet shaping without selecting comparisons based on the startup probes.
+
 
 
 

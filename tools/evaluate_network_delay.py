@@ -217,7 +217,7 @@ def nonnegative(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def live_delay_sample(trial, mode, requested_timing):
+def live_delay_sample(trial, mode, requested_timing, startup_fixture):
     if (
         not trial
         or trial["exit"] != 0
@@ -240,6 +240,10 @@ def live_delay_sample(trial, mode, requested_timing):
     metrics = trial.get("metrics") or {}
     recommendation = metrics.get("delayRecommendation") or {}
     if recommendation.get("mode") != mode:
+        return None
+    if startup_fixture and recommendation.get("fixtureUsed") is not True:
+        return None
+    if not startup_fixture and "fixtureUsed" in recommendation:
         return None
     auto = recommendation.get("autoFrames")
     applied = recommendation.get("appliedFrames")
@@ -324,6 +328,9 @@ def paired_timing_changes(shadow, applied, requested):
 def paired_live_trials(matrix):
     if matrix.get("version") != 2 or matrix.get("quality_windows"):
         raise ValueError("use a version 2 startup-selector matrix")
+    startup_fixture = matrix.get("startup_fixture", False)
+    if type(startup_fixture) is not bool:
+        raise ValueError("invalid startup fixture declaration")
     pairs = defaultdict(dict)
     for trial in matrix["trials"]:
         config = trial["config"]
@@ -347,9 +354,11 @@ def paired_live_trials(matrix):
     rows = []
     for (profile, seed), pair in sorted(pairs.items()):
         shadow = live_delay_sample(
-            pair.get("selector-shadow"), "shadow", requested_timing
+            pair.get("selector-shadow"), "shadow", requested_timing, startup_fixture
         )
-        applied = live_delay_sample(pair.get("selector-lab"), "apply", requested_timing)
+        applied = live_delay_sample(
+            pair.get("selector-lab"), "apply", requested_timing, startup_fixture
+        )
         row = {"profile": profile, "seed": seed, "shadow": shadow, "apply": applied}
         if shadow is None or applied is None:
             row["status"] = "unverified"
@@ -377,6 +386,7 @@ def paired_live_trials(matrix):
             )
         rows.append(row)
     return {
+        "startupFixture": startup_fixture,
         "maxPairedFpsDrop": MAX_PAIRED_FPS_DROP,
         "counts": dict(Counter(row["status"] for row in rows)),
         "pairs": rows,
