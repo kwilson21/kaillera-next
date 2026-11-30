@@ -3,7 +3,7 @@
 module network_quality_shadow {
   type Grade = Unknown | Good | Poor
   type Shadow = {
-    enabled: bool, epoch: int, now: int, lastWindow: int,
+    enabled: bool, sourceVerified: bool, epoch: int, now: int, lastWindow: int,
     shown: Grade, pending: Grade,
   }
   var shadow: Shadow
@@ -17,7 +17,7 @@ module network_quality_shadow {
       s.with("pending", grade)
 
   action init = shadow' = {
-    enabled: false, epoch: 0, now: 0, lastWindow: -1, shown: Unknown, pending: Unknown,
+    enabled: false, sourceVerified: true, epoch: 0, now: 0, lastWindow: -1, shown: Unknown, pending: Unknown,
   }
 
   action activate(isOn: bool): bool =
@@ -25,6 +25,12 @@ module network_quality_shadow {
 
   action invalidate =
     shadow' = cleared(shadow).with("epoch", shadow.epoch + 1)
+
+  action markUnverified =
+    shadow' = cleared(shadow).with("sourceVerified", false).with("epoch", shadow.epoch + 1)
+
+  action replaceMatch =
+    shadow' = cleared(shadow).with("sourceVerified", true).with("epoch", shadow.epoch + 1)
 
   action advance = {
     val later = shadow.with("now", shadow.now + 1)
@@ -34,7 +40,7 @@ module network_quality_shadow {
   }
 
   action sample(epoch: int, at: int, grade: Grade): bool = {
-    val eligible = shadow.enabled and epoch == shadow.epoch and
+    val eligible = shadow.enabled and shadow.sourceVerified and epoch == shadow.epoch and
       at == shadow.now and at > shadow.lastWindow
     shadow' = if (eligible) accept(shadow, grade).with("lastWindow", at)
       else shadow
@@ -44,6 +50,8 @@ module network_quality_shadow {
     activate(true),
     activate(false),
     invalidate,
+    markUnverified,
+    replaceMatch,
     advance,
     nondet grade = Set(Unknown, Good, Poor).oneOf()
     nondet epoch = Set(shadow.epoch, shadow.epoch - 1).oneOf()
@@ -52,7 +60,7 @@ module network_quality_shadow {
   }
 
   val allHold = all {
-    not(shadow.enabled) implies (shadow.shown == Unknown and shadow.pending == Unknown),
+    (not(shadow.enabled) or not(shadow.sourceVerified)) implies (shadow.shown == Unknown and shadow.pending == Unknown),
     shadow.lastWindow < 0 implies (shadow.shown == Unknown and shadow.pending == Unknown),
     shadow.shown != Unknown implies shadow.now - shadow.lastWindow <= 2,
     shadow.pending != Unknown implies (shadow.shown != Unknown and shadow.shown != shadow.pending),
@@ -68,6 +76,18 @@ module network_quality_shadow {
     .then(sample(2, 0, Good)).then(advance).then(sample(2, 1, Unknown))
     .expect(shadow.shown == Unknown and shadow.pending == Unknown)
     .then(activate(false)).then(sample(3, 1, Good)).expect(shadow.shown == Unknown)
+
+  run terminalRecoveryTest = init.then(activate(true)).then(sample(1, 0, Good))
+    .then(markUnverified).then(advance).then(sample(2, 1, Poor))
+    .expect(shadow.shown == Unknown)
+    .then(activate(true)).then(sample(3, 1, Good)).expect(shadow.shown == Unknown)
+    .then(replaceMatch).then(sample(4, 1, Good)).expect(shadow.shown == Good)
+
+  run briefHoldBetweenPollsTest = init.then(activate(true)).then(sample(1, 0, Good))
+    .then(advance).then(sample(1, 1, Poor)).then(invalidate)
+    .then(advance).then(sample(1, 2, Poor))
+    .expect(shadow.shown == Unknown and shadow.pending == Unknown)
+    .then(advance).then(sample(2, 3, Poor)).expect(shadow.shown == Poor)
 
   run staleTest = init.then(activate(true)).then(sample(1, 0, Good))
     .then(advance).then(advance).then(advance).then(sample(1, 2, Good))

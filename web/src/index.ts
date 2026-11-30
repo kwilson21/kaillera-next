@@ -87,6 +87,7 @@ import { createNetworkQualityShadow } from './play/network-quality-shadow.ts';
 import { configureNeuralPredictor } from './play/input-predictor.ts';
 import { startInputTrainingConsent } from './play/training-consent.ts';
 import { createInputTrainingCapture } from './play/training-capture.ts';
+import { createDelayShadow } from './play/delay-recommendation.ts';
 import { startEmulatorBoot } from './play/emulator-boot.ts';
 import * as joinPlan from './play/join-plan.ts';
 import { canRetryRoomIce, createRoomIceCache } from './play/room-ice.ts';
@@ -562,6 +563,7 @@ export const KNCore = {
     openRomLibrary,
     romLibraryHtml,
     delay,
+    createDelayShadow,
     connect,
     hostReturn: { ...roomIdentity, ...hostReturnEffects },
     MatchReturn,
