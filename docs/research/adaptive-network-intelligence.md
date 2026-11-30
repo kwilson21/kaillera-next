@@ -108,6 +108,8 @@ The probe also asks whether a missing target was already known to have been auth
 
 `node tools/simulate_network_quality.mjs --compare-arrival` runs the same probe with seven earlier tags on the fast copy and just the header on the ordered copy. Its scheduled channels preserve order and the receipt clock advances at receiver ticks. Across 293,580 forecasts on five held-out families, observed cadence made 45,275 late/on-time errors against 50,531 at fixed cadence. Development errors increased from 36,171 to 57,094. All held-out gains came from the intermittent family. Neither partition produced a known hole three ticks early. These results give no basis to add speculative traffic on such links.
 
+Two native Chromium matches on an M4 Mac used the same dual-4 configuration, relay and seed 73701. Across 2,389 three-frame forecasts, the WAN host received all 597 tags after their first forward use. The WAN guest and both LAN peers received all 1,792 tags on time. Fixed cadence made zero errors and the adaptive estimate made one. None of the four peer observations found an early hole. All 1,190 finalized battle frame pairs matched at full coverage. This asymmetric result covers one seeded profile pair and does not establish a reduction in stalls or disruptions.
+
 ## Direct comparison with Auto
 
 Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
