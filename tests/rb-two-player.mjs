@@ -711,7 +711,7 @@
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
 
  */
-import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
+import { buildSync } from 'esbuild';
 import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
@@ -773,6 +773,16 @@ if (mixedBattle && (!NETWORK_BASELINE || BATTLE_SEED === null))
   throw new Error('Mixed battle inputs require a seeded network baseline');
 const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
 if (benchNeural && !NETWORK_BASELINE) throw new Error('Predictor comparisons require a loopback network baseline');
+const legacyQualityScript =
+  NETWORK_BASELINE &&
+  buildSync({
+    entryPoints: [fileURLToPath(new globalThis.URL('./legacy-gameplay-quality.mjs', import.meta.url))],
+    bundle: true,
+    format: 'iife',
+    globalName: 'legacyQuality',
+    footer: { js: 'globalThis.__knLegacyQuality = legacyQuality;' },
+    write: false,
+  }).outputFiles[0].text;
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
@@ -2014,6 +2024,7 @@ const mkPage = async (
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (legacyQualityScript) await ctx.addInitScript({ content: legacyQualityScript });
   if (BENCH_ARRIVAL_DEADLINES) {
     await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
   }
@@ -2504,7 +2515,11 @@ const install = async (p, role) => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
-        if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
+        if (W.networkStart) {
+          W.legacyQuality?.finish(W.fpsWindowStart.t, null);
+          if (rb.getGameplayQuality) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
+          else W.legacyQuality = window.__knLegacyQuality.observe(() => window.__knTickProfile, W.fpsWindowStart.t);
+        }
         W.arrivalDelay = W.networkStart?.delay;
         W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
@@ -4053,7 +4068,9 @@ const collect = (p, VISUAL_CHECK) =>
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
     };
-    const gameplayQuality = window.NetplayRollback.getGameplayQuality?.();
+    const gameplayQuality = window.NetplayRollback.getGameplayQuality
+      ? window.NetplayRollback.getGameplayQuality()
+      : window.__tp.legacyQuality?.finish(fpsWindowEnd.t, window.NetplayRollback.getHudCounters().pingMs);
     const m = window.EJS_emulator.gameManager.Module;
     let visual = null;
     if (VISUAL_CHECK) {
@@ -4117,14 +4134,6 @@ const collect = (p, VISUAL_CHECK) =>
         ? {
             start: networkStart,
             gameplayQuality,
-            qualityPingMs: window.NetplayRollback.getHudCounters().pingMs,
-            // A release predating GQI can use the same meter if its diagnostic
-            // ring still covers the complete battle window.
-            legacyQualityTicks:
-              !window.NetplayRollback.getGameplayQuality &&
-              window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
-                ? profileSamples
-                : null,
             arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
@@ -5246,12 +5255,6 @@ const networkBaselineOf = (peer, fps) => {
       ? end[name] - start[name]
       : null;
   const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
-  let gameplayQuality = peer.networkBaseline.gameplayQuality;
-  if (peer.networkBaseline.legacyQualityTicks) {
-    const meter = createGameplayQuality(peer.fpsWindowStart.t);
-    for (const tick of peer.networkBaseline.legacyQualityTicks) meter.record(tick, tick.at);
-    gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
-  }
   return {
     ...(BENCH_ARRIVAL_DEADLINES && { arrivalDeadlines: peer.networkBaseline.arrivalDeadlines }),
     rttStart: start.rtt,
@@ -5263,7 +5266,7 @@ const networkBaselineOf = (peer, fps) => {
     arrivalGaps,
     windowMs,
     gameFps: fps,
-    gameplayQuality: gameplayQuality ?? null,
+    gameplayQuality: peer.networkBaseline.gameplayQuality ?? null,
     rollbacks: delta('rollbacks'),
     failedRollbacks: delta('failedRollbacks'),
     resyncs: delta('resyncs'),

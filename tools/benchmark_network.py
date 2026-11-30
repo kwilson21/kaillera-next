@@ -91,6 +91,7 @@ TRIAL_SOURCES = (
     "tests/network-quality-windows.mjs",
     "tests/adaptive-delay-policy.mjs",
     "web/src/play/delay-recommendation.ts",
+    "tests/legacy-gameplay-quality.mjs",
     "web/src/page/gameplay-quality.ts",
 )
 CONFIGS = {
