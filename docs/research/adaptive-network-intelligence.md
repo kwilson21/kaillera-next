@@ -115,6 +115,19 @@ The probe also asks whether a missing target was already known to have been auth
 
 Two native Chromium matches on an M4 Mac used the same dual-4 configuration, relay and seed 73701. Across 2,389 three-frame forecasts, the WAN host received all 597 tags after their first forward use. The WAN guest and both LAN peers received all 1,792 tags on time. Fixed cadence made zero errors and the adaptive estimate made one. None of the four peer observations found an early hole. All 1,190 finalized battle frame pairs matched at full coverage. This asymmetric result covers one seeded profile pair and does not establish a reduction in stalls or disruptions.
 
+The version-2 probe also checks which of the same tags were missing one or two normal forward ticks before first use. It reports additional late tags at each supported lower delay on the original arrivals and tick schedule. Use direct delay sweeps to measure replay and pacing. A lower delay can deepen already-late inputs even when few new tags miss their deadline.
+
+With the four-frame reference, `--compare-arrival` measured independent synthetic scenario families. Each row contains 58,716 scored first uses.
+
+| Profile | Already late | Additional at three frames | Additional at two frames |
+| --- | ---: | ---: | ---: |
+| Wired | 0 | 0 | 56 |
+| WAN | 23,316 | 16,210 | 33,304 |
+| Metro mixed, held out | 29,069 | 16,971 | 28,184 |
+| Cross-region, held out | 58,716 | 0 | 0 |
+
+The first version-2 LAN match at four frames scored 1,434 input uses and found no additional late input at either offset. Both players matched all 726 finalized battle frames. Another match shared the host, so this run verifies the live measurement and stays outside timing comparisons.
+
 ## Direct comparison with Auto
 
 Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
