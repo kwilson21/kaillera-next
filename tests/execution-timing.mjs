@@ -8,6 +8,7 @@ export function createExecutionTiming(role, captureTiming = false) {
   let previous = null;
   let starts = 0;
   let replays = 0;
+  let replaySteps = null;
   let forward = 0;
   let missed = 0;
   const gaps = [];
@@ -20,8 +21,9 @@ export function createExecutionTiming(role, captureTiming = false) {
     arm() {
       armed = true;
     },
-    enter(scheduledDeadline) {
+    enter(scheduledDeadline, supportsReplayLoop = false) {
       if (!armed) return;
+      if (supportsReplayLoop) replaySteps ??= 0;
       starts++;
       deadline = scheduledDeadline;
       mark('start');
@@ -39,6 +41,14 @@ export function createExecutionTiming(role, captureTiming = false) {
         if (at > deadline) missed++;
       }
       deadline = null;
+    },
+    replayLoopStart() {
+      if (armed && deadline !== null && replaySteps !== null) mark('loop-open');
+    },
+    replayLoopFinish(steps) {
+      if (!armed || deadline === null || replaySteps === null) return;
+      replaySteps = Number.isSafeInteger(steps) && steps >= 0 ? replaySteps + steps : NaN;
+      mark('loop-close');
     },
     capture(frame, read) {
       if (stopped || !captureTiming) return read(frame);
@@ -63,6 +73,7 @@ export function createExecutionTiming(role, captureTiming = false) {
       return {
         starts,
         replays,
+        replaySteps,
         forward,
         missed,
         captures: captureTiming ? captures : null,
@@ -96,7 +107,16 @@ function captureCost(events, expected, role, phase) {
 
 export function summarizeExecutionTrace(events, role, window) {
   if (!window || !window.starts || !Number.isFinite(window.forwardGapP99Ms)) return null;
+  const replaySteps = window.replaySteps ?? null;
+  if (
+    replaySteps !== null &&
+    (!Number.isSafeInteger(replaySteps) || replaySteps < 0 || (window.replays === 0 && replaySteps !== 0))
+  )
+    return null;
   let start;
+  let loopOpen;
+  let loopClose;
+  let loopCpuUs = 0;
   let cpuUs = 0;
   let elapsedUs = 0;
   let starts = 0;
@@ -114,17 +134,30 @@ export function summarizeExecutionTrace(events, role, window) {
     )
       return null;
     if (event.name.endsWith('-start')) {
+      if (loopOpen || loopClose) return null;
       starts++;
       start = event;
+    } else if (event.name.endsWith('-loop-open')) {
+      if (replaySteps === null || !start || loopOpen || event.tts < start.tts) return null;
+      loopOpen = event;
+    } else if (event.name.endsWith('-loop-close')) {
+      if (!loopOpen || loopClose || event.tts < loopOpen.tts) return null;
+      loopClose = event;
     } else if (event.name.endsWith('-replay')) {
       if (!start || event.tts < start.tts) return null;
+      if (replaySteps !== null) {
+        if (!loopOpen || !loopClose || event.tts < loopClose.tts) return null;
+        loopCpuUs += loopClose.tts - loopOpen.tts;
+        loopOpen = undefined;
+        loopClose = undefined;
+      }
       cpuUs += event.tts - start.tts;
       elapsedUs += event.ts - start.ts;
       replays++;
       start = undefined;
     }
   }
-  if (starts !== window.starts || replays !== window.replays) return null;
+  if (loopOpen || loopClose || starts !== window.starts || replays !== window.replays) return null;
   const summary = {
     normalFrames: window.forward,
     forwardGapP99Ms: window.forwardGapP99Ms,
@@ -134,6 +167,13 @@ export function summarizeExecutionTrace(events, role, window) {
     replayThreadCpuMs: cpuUs / 1000,
     replayElapsedMs: elapsedUs / 1000,
   };
+  if (replaySteps !== null) {
+    summary.replayLoop = {
+      steps: replaySteps,
+      threadCpuMs: loopCpuUs / 1000,
+      remainingTickCpuMs: (cpuUs - loopCpuUs) / 1000,
+    };
+  }
   if (window.captures) {
     const setup = captureCost(peerEvents, window.captures.setup, role, 'setup');
     const battle = captureCost(peerEvents, window.captures.battle, role, 'battle');
@@ -151,7 +191,10 @@ export async function startExecutionTrace(browser, roles = ['host', 'guest']) {
   let overflow = false;
   client.on('Tracing.dataCollected', ({ value }) => {
     for (const { name, ph, ts, tts, pid, tid } of value) {
-      const role = /^kn-execution-(host|guest|p[1-4])-(start|replay|(setup|battle)-captured?)$/.exec(name)?.[1];
+      const role =
+        /^kn-execution-(host|guest|p[1-4])-(start|replay|loop-open|loop-close|(setup|battle)-captured?)$/.exec(
+          name,
+        )?.[1];
       if (ph !== 'I' || !roles.includes(role)) continue;
       if (roles.length > 2) {
         const thread = `${pid}:${tid}`;
