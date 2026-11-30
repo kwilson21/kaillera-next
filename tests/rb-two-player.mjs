@@ -704,7 +704,7 @@
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
  * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
- * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
+ * BENCH_INPUT_TIMING=1 measures scripted button edges to their local forward write.
 
  */
 import { buildQualityObserver } from './quality-observer-script.mjs';
@@ -840,6 +840,9 @@ const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
 if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_INPUT_TIMING needs a loopback Rollback network baseline');
+}
+if (BENCH_INPUT_TIMING && rampsOnly) {
+  throw new Error('BENCH_INPUT_TIMING measures button presses and cannot use BENCH_MIXED_BATTLE=ramps');
 }
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (

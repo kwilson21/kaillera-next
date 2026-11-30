@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { installMixedBattleInput } from './mixed-battle-input.mjs';
 
@@ -60,4 +62,22 @@ test('ramp controls vary one analog axis at a time and reproduce the recorded ta
   assert.equal(ramp.observed, 600);
   assert.equal(ramp.sha256, repeat.sha256);
   assert.notEqual(ramp.sha256, control.sha256);
+});
+
+test('the desktop harness rejects button timing for analog-only ramps before starting the match', () => {
+  const harness = fileURLToPath(new URL('./rb-two-player.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [harness], {
+    env: {
+      KN_URL: 'http://127.0.0.1:27888',
+      NETWORK_BASELINE: '1',
+      BATTLE_SEED: '90601',
+      BENCH_MIXED_BATTLE: 'ramps',
+      BENCH_INPUT_TIMING: '1',
+    },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /BENCH_INPUT_TIMING measures button presses and cannot use BENCH_MIXED_BATTLE=ramps/);
 });
