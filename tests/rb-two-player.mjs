@@ -894,7 +894,7 @@ const BENCH_QUALITY_SHADOW_RECONNECT = BENCH_QUALITY_SHADOW && DROP_PEER_MS > 0;
 if (BENCH_QUALITY_SHADOW_CPU && (!CHROMIUM_GPU || BENCH_GUEST_CPU_RATE !== 4)) {
   throw new Error('The CPU shadow control requires CHROMIUM_GPU=1 and BENCH_GUEST_CPU_RATE=4');
 }
-if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || BENCH_QUALITY_SHADOW_RECONNECT || INPUT_FAULT)) {
+if (BENCH_QUALITY_SHADOW_CPU && (BATTLE_SECONDS < 72 || INPUT_FAULT)) {
   throw new Error('The CPU shadow control needs at least 72 seconds with an undisturbed transport');
 }
 if (BENCH_QUALITY_SHADOW_RECONNECT && INPUT_FAULT) {
@@ -1473,25 +1473,38 @@ if (DROP_SIGNALING_GUEST_LATE_MS > 0 && !(DROP_SIGNALING_MS > 0)) {
   console.log('DROP_SIGNALING_GUEST_LATE_MS only applies with DROP_SIGNALING_MS');
   process.exit(1);
 }
-if (
-  MALFORMED_PEER &&
-  (FREEZE_MS > 0 ||
-    CLICK_DURING_BATTLE ||
-    HIDE_GUEST_MS > 0 ||
-    DESYNC_GUEST ||
-    DROP_PEER_MS > 0 ||
-    DELAY_SYNC_ANSWER_MS > 0 ||
-    SYNC_FOLLOW_UP ||
-    CATCH_UP_MS > 0 ||
-    RESYNC_FAULT ||
-    UNANSWERED_SOCKET_RESYNC ||
-    DOUBLE_RESYNC_ASK ||
-    LINK_KBPS > 0 ||
-    LOSE_INPUTS_BEFORE_FALLBACK ||
-    DROP_SIGNALING_MS > 0)
-) {
+const battleFault =
+  FREEZE_MS > 0 ||
+  CLICK_DURING_BATTLE ||
+  HIDE_GUEST_MS > 0 ||
+  DESYNC_GUEST ||
+  DROP_PEER_MS > 0 ||
+  DELAY_SYNC_ANSWER_MS > 0 ||
+  SYNC_FOLLOW_UP ||
+  CATCH_UP_MS > 0 ||
+  RESYNC_FAULT ||
+  UNANSWERED_SOCKET_RESYNC ||
+  DOUBLE_RESYNC_ASK ||
+  LINK_KBPS > 0 ||
+  LOSE_INPUTS_BEFORE_FALLBACK ||
+  DROP_SIGNALING_MS > 0;
+if (MALFORMED_PEER && battleFault) {
   console.log('MALFORMED_PEER is mutually exclusive with the knobs that act during the battle');
   process.exit(1);
+}
+if (
+  BENCH_QUALITY_SHADOW_CPU &&
+  (battleFault ||
+    HEAL_BOTH_SIDES ||
+    PAST_WINDOW_INPUT ||
+    ASK_UNANSWERED_STALL_MS > 0 ||
+    C_ROLLBACK_TRAP ||
+    MALFORMED_PEER ||
+    START_SILENT ||
+    START_LOST ||
+    QUALITY_WINDOWS)
+) {
+  throw new Error('The CPU shadow control needs its own battle schedule');
 }
 // MALFORMED_PEER needs ten seconds of battle after its strings, sent a third of the way in.
 if (MALFORMED_PEER && !(BATTLE_SECONDS >= 15)) {
