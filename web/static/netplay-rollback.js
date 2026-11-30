@@ -8035,7 +8035,10 @@
       fifo: Uint32Array.from(fifo ?? []),
     };
   };
-  const _checkpointCapture = () => (_checkpointAligned() ? _readCheckpointCore(_frameNum) : null);
+  const _checkpointCapture = () => {
+    if (!_checkpointAligned()) return null;
+    return _executionTiming ? _executionTiming.capture(_frameNum, _readCheckpointCore) : _readCheckpointCore(_frameNum);
+  };
   const _captureMatchCore = (frame) => {
     const s = _readCheckpointCore(frame);
     const sram = s && _captureSaveRam(_checkpointMod());
