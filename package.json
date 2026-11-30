@@ -31,8 +31,8 @@
     "lemmascript": "0.6.8",
     "oxfmt": "0.78.0",
     "oxlint": "1.93.0",
-    "playwright": "^1.65.0",
+    "playwright": "^1.65.1",
     "typescript": "7.0.2",
-    "wrangler": "^4.158.0"
+    "wrangler": "^4.169.1"
   }
 }
