@@ -65,6 +65,8 @@ def test_paired_browser_delays_require_shared_verified_starts():
             "exit": 0,
             "hashes": {
                 "battleCoverage": 1,
+                "battleFramesCompared": 600,
+                "battleSpan": 600,
                 "gameplayMismatches": 0,
                 "gameStateMismatches": 0,
             },
@@ -121,6 +123,8 @@ def trial(mode, proposal=4):
         "exit": 0,
         "hashes": {
             "battleCoverage": 1,
+            "battleFramesCompared": 600,
+            "battleSpan": 600,
             "gameplayMismatches": 0,
             "gameStateMismatches": 0,
         },
@@ -135,11 +139,13 @@ def trial(mode, proposal=4):
             "inputTiming": {
                 "host": {
                     "samples": 5,
+                    "unmatched": 0,
                     "p50Ms": 100 if mode == "shadow" else 67,
                     "p95Ms": 105 if mode == "shadow" else 72,
                 },
                 "guest": {
                     "samples": 6,
+                    "unmatched": 0,
                     "p50Ms": 101 if mode == "shadow" else 68,
                     "p95Ms": 107 if mode == "shadow" else 75,
                 },
@@ -149,12 +155,14 @@ def trial(mode, proposal=4):
                     "status": "measuring",
                     "samples": 200,
                     "missedCallbacks": 4 if mode == "shadow" else 8,
+                    "burstCallbacks": 2 if mode == "shadow" else 3,
                     "p95GapMs": 20 if mode == "shadow" else 23,
                 },
                 "guest": {
                     "status": "measuring",
                     "samples": 200,
                     "missedCallbacks": 0,
+                    "burstCallbacks": 0,
                     "p95GapMs": 19,
                 },
             },
@@ -185,10 +193,12 @@ def test_paired_reduction_reports_both_peers_input_and_presentation_changes():
     }
     assert pair["presentationTimingChange"]["host"] == {
         "p95GapMs": 3,
-        "missedCallbackShare": pytest.approx(8 / 208 - 4 / 204),
+        "missedCallbacks": 4,
+        "missedCallbackShare": pytest.approx(8 / 211 - 4 / 206),
     }
     assert pair["presentationTimingChange"]["guest"] == {
         "p95GapMs": 0,
+        "missedCallbacks": 0,
         "missedCallbackShare": 0,
     }
 
@@ -200,11 +210,26 @@ def test_matching_ordinary_delay_cannot_hide_different_proposals():
     assert "inputTimingGainMs" not in pair
 
 
-@pytest.mark.parametrize("missing", ["coverage", "inputTiming", "presentationTiming"])
+@pytest.mark.parametrize(
+    "missing", ["coverage", "inputTiming", "presentationTiming", "unmatched"]
+)
 def test_incomplete_pairs_cannot_support_a_reduction(missing):
     applied = trial("apply")
     if missing == "coverage":
-        applied["hashes"]["battleCoverage"] = 0.99
+        applied["hashes"].update(battleFramesCompared=2999, battleSpan=3000)
+    elif missing == "unmatched":
+        applied["metrics"]["inputTiming"]["guest"]["unmatched"] = 1
     else:
         del applied["metrics"][missing]["guest"]
     assert compare(trial("shadow"), applied)["status"] == "unverified"
+
+
+def test_old_capture_totals_report_counts_without_estimating_a_share():
+    applied = trial("apply")
+    del applied["metrics"]["presentationTiming"]["host"]["burstCallbacks"]
+    pair = compare(trial("shadow"), applied)
+    assert pair["presentationTimingChange"]["host"] == {
+        "p95GapMs": 3,
+        "missedCallbacks": 4,
+        "missedCallbackShare": None,
+    }

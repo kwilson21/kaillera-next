@@ -134,6 +134,13 @@ The paired report now requires full finalized coverage and agreement on both Aut
 
 Four native TURN trials on `wide-jitter` (38 ms one-way, up to 94 ms extra jitter) matched all 6,254 finalized frames with full coverage. Seed 6872 agreed on Auto seven but proposed five in shadow and seven in apply, so it is excluded from the benefit estimate. Seed 6873 proposed four in both runs from Auto six. Both peers sustained 60 fps. Applying four lowered median input-to-write time by 31.6 ms on the host and 33.9 ms on the guest. Total replay work rose from 4.58 to 9.42 steps per second with no change in stall share. Capture-gap p95 rose by 0.69 and 1.15 ms. This is one admitted comparison on one Mac. Repeat across independent links and devices before a rollout decision.
 
+Before trials on seeds 6875 and 6876, the lab repeat margins were 25 ms minimum median gain on both peers, at most 2 fps loss and 2 ms p95 capture-gap increase, at most 0.5 percentage points more missed callbacks and 1 point more stall share, and at most eight additional replay steps per second across both peers.
+
+All four repeat matches passed with 6,207 matching finalized frames, exact coverage, and zero unmatched input edges. Seed 6875 agreed on Auto eight and proposed six in shadow and eight in apply. Seed 6876 resolved to Auto six in shadow and seven in apply. Neither pair qualified for a benefit estimate or a margin comparison. Startup probe variation remains a deployment gate.
+
+The evaluator uses exact compared-frame and battle-span counts, rejects unmatched edges, and includes delivered callbacks at the end of a burst in the missed-callback denominator. Old capture records still support missed-count comparisons. Rechecking the earlier seed 6873 with its preserved span and input counts retains the measured timing reduction.
+
+
 
 A separate fixed-delay sweep on the earlier tail-jitter profile compared Auto at five frames against four fixed frames. All four runs sustained 60 fps on both peers and matched 4,313 finalized frames with full coverage. Total replay work changed from 121 to 126 steps on seed 6821 and from 103 to 129 on seed 6822. Four frames removed 16.7 ms of configured delay. Neither pair measures display latency or visible correction frequency.
 

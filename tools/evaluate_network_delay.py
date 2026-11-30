@@ -167,17 +167,26 @@ def timing_samples(metrics, kind):
         count = sample.get("samples")
         if kind == "inputTiming":
             p50, p95 = sample.get("p50Ms"), sample.get("p95Ms")
+            unmatched = sample.get("unmatched")
             if (
                 type(count) is not int
                 or count < 5
+                or type(unmatched) is not int
+                or unmatched != 0
                 or not nonnegative(p50)
                 or not nonnegative(p95)
                 or p50 > p95
             ):
                 return None
-            samples[role] = {"samples": count, "p50Ms": p50, "p95Ms": p95}
+            samples[role] = {
+                "samples": count,
+                "unmatched": unmatched,
+                "p50Ms": p50,
+                "p95Ms": p95,
+            }
         else:
             missed = sample.get("missedCallbacks")
+            burst = sample.get("burstCallbacks")
             p95 = sample.get("p95GapMs")
             if (
                 sample.get("status") != "measuring"
@@ -185,12 +194,20 @@ def timing_samples(metrics, kind):
                 or count < 120
                 or type(missed) is not int
                 or missed < 0
+                or (
+                    burst is not None
+                    and (type(burst) is not int or not 0 <= burst <= missed)
+                )
                 or not nonnegative(p95)
             ):
                 return None
             samples[role] = {
                 "samples": count,
                 "missedCallbacks": missed,
+                "burstCallbacks": burst,
+                "missedCallbackShare": missed / (count + burst + missed)
+                if burst is not None
+                else None,
                 "p95GapMs": p95,
             }
     return samples
@@ -210,8 +227,12 @@ def live_delay_sample(trial, mode, requested_timing):
     ):
         return None
     hashes = trial.get("hashes") or {}
+    compared, span = hashes.get("battleFramesCompared"), hashes.get("battleSpan")
     if (
-        hashes.get("battleCoverage") != 1
+        type(span) is not int
+        or type(compared) is not int
+        or span <= 0
+        or compared != span
         or hashes.get("gameplayMismatches") != 0
         or hashes.get("gameStateMismatches") != 0
     ):
@@ -289,11 +310,12 @@ def paired_timing_changes(shadow, applied, requested):
                 shadow["presentationTiming"][role],
                 applied["presentationTiming"][role],
             )
+            before, after = a["missedCallbackShare"], b["missedCallbackShare"]
             changes["presentationTimingChange"][role] = {
                 "p95GapMs": b["p95GapMs"] - a["p95GapMs"],
+                "missedCallbacks": b["missedCallbacks"] - a["missedCallbacks"],
                 "missedCallbackShare": (
-                    b["missedCallbacks"] / (b["samples"] + b["missedCallbacks"])
-                    - a["missedCallbacks"] / (a["samples"] + a["missedCallbacks"])
+                    after - before if before is not None and after is not None else None
                 ),
             }
     return changes

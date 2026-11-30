@@ -43,6 +43,7 @@ export function start(canvas: HTMLCanvasElement | null, options: Options) {
   const worst: Gap[] = [];
   let samples = 0;
   let missedCallbacks = 0;
+  let burstCallbacks = 0;
   let status = 'waiting-for-frame';
   let stream: MediaStream | null = null;
   let callback = 0;
@@ -114,6 +115,7 @@ export function start(canvas: HTMLCanvasElement | null, options: Options) {
         } else if (presented > 1) {
           // The video submitted intermediate frames while JS missed callbacks.
           missedCallbacks += presented - 1;
+          burstCallbacks++;
         }
       }
       status = 'measuring';
@@ -160,6 +162,7 @@ export function start(canvas: HTMLCanvasElement | null, options: Options) {
         visible: !doc.hidden,
         samples,
         missedCallbacks,
+        burstCallbacks,
         recentSamples: recent.length,
         p95GapMs: p95 === undefined ? null : rounded(p95),
         maxGapMs: worst[0] ? rounded(worst[0].ms) : null,

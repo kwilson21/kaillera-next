@@ -246,6 +246,7 @@ def run_trial(
             for key in (
                 "battleFramesCompared",
                 "battleCoverage",
+                "battleSpan",
                 "gameplayMismatches",
                 "gameStateMismatches",
             )
