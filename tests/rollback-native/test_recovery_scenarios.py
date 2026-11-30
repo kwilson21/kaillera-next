@@ -27,6 +27,18 @@ def test_seeded_three_player_schedules(lib):
     assert not result["findings"], json.dumps(result, indent=2)
 
 
+def test_equal_reduction_chunks_do_not_replay_the_same_candidate(monkeypatch):
+    attempts = []
+
+    def run(_, actions):
+        attempts.append(len(actions))
+        return None, 0, set()
+
+    monkeypatch.setattr(lab, "run_schedule", run)
+    assert lab.minimize(None, [TICK] * 6, "needs-all-six") == [TICK] * 6
+    assert attempts == [3, 5]
+
+
 def test_minimizer_preserves_the_same_failure(monkeypatch):
     first = lab.Action("input", 1, 2)
     second = lab.Action("resync", 2)
