@@ -711,7 +711,7 @@
  * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
 
  */
-import { buildSync } from 'esbuild';
+import { buildQualityObserver } from './quality-observer-script.mjs';
 import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
@@ -777,16 +777,7 @@ if (mixedBattle && (!NETWORK_BASELINE || BATTLE_SEED === null))
   throw new Error('Mixed battle inputs require a seeded network baseline');
 const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
 if (benchNeural && !NETWORK_BASELINE) throw new Error('Predictor comparisons require a loopback network baseline');
-const legacyQualityScript =
-  NETWORK_BASELINE &&
-  buildSync({
-    entryPoints: [fileURLToPath(new globalThis.URL('./legacy-gameplay-quality.mjs', import.meta.url))],
-    bundle: true,
-    format: 'iife',
-    globalName: 'legacyQuality',
-    footer: { js: 'globalThis.__knLegacyQuality = legacyQuality;' },
-    write: false,
-  }).outputFiles[0].text;
+const legacyQualityScript = NETWORK_BASELINE && buildQualityObserver();
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
 }
@@ -2564,9 +2555,8 @@ const install = async (p, role) => {
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
         if (W.networkStart) {
-          W.legacyQuality?.finish(W.fpsWindowStart.t, null);
-          if (rb.getGameplayQuality) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
-          else W.legacyQuality = window.__knLegacyQuality.observe(() => window.__knTickProfile, W.fpsWindowStart.t);
+          W.finishQuality?.(W.fpsWindowStart.t);
+          W.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, W.fpsWindowStart.t);
         }
         W.arrivalDelay = W.networkStart?.delay;
         W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms, W.arrivalDelay);
@@ -4138,9 +4128,8 @@ const collect = (p, VISUAL_CHECK) =>
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
     };
-    const gameplayQuality = window.NetplayRollback.getGameplayQuality
-      ? window.NetplayRollback.getGameplayQuality()
-      : window.__tp.legacyQuality?.finish(fpsWindowEnd.t, window.NetplayRollback.getHudCounters().pingMs);
+    const gameplayQuality =
+      window.__tp.finishQuality?.(fpsWindowEnd.t) ?? window.NetplayRollback.getGameplayQuality?.();
     const m = window.EJS_emulator.gameManager.Module;
     let visual = null;
     if (VISUAL_CHECK) {

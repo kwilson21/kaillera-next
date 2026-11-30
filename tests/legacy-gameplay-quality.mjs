@@ -31,3 +31,12 @@ export function observe(getTicks, start) {
     },
   };
 }
+
+export function startWindow(engine, getTicks, start) {
+  if (engine.getGameplayQuality) {
+    engine.startGameplayQualityWindow?.(start);
+    return () => engine.getGameplayQuality();
+  }
+  const observer = observe(getTicks, start);
+  return (end) => observer?.finish(end, engine.getHudCounters().pingMs) ?? null;
+}

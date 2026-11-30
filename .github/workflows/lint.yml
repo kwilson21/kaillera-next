@@ -83,6 +83,8 @@ jobs:
           fi
       - name: Two-player test's own helpers
         run: node --test tests/frozen-recovery.test.mjs tests/hash-lag.test.mjs tests/join-input-check.test.mjs tests/observer-reports.test.mjs tests/link-schedule.test.mjs tests/execution-timing.test.mjs tests/input-arrival-deadlines.test.mjs tests/directional-input-gate.test.mjs tests/paired-arrivals.test.mjs tests/native-input-observer.test.mjs tests/bundle-check.test.mjs tests/drop-link-check.test.mjs tests/manual-main-loop.test.mjs tests/rollback-tick-pump.test.mjs
+      - name: Test historical and current gameplay quality windows
+        run: node --test tests/legacy-gameplay-quality.test.mjs
       - name: Admin viewer loading and cancellation
         run: node --test tests/admin-match-view.test.mjs
       - name: Late-join input admission

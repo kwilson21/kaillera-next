@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
-import { observe } from './legacy-gameplay-quality.mjs';
+import { observe, startWindow } from './legacy-gameplay-quality.mjs';
 
 test('older releases retain their full measured window through several diagnostic ring rotations', () => {
   const ring = [{ at: 0 }];
@@ -29,4 +29,22 @@ test('an overwritten cursor or replaced ring leaves the window inconclusive', ()
     observe(() => [], 0),
     null,
   );
+});
+
+test('current mesh and two-player windows start on the requested clock', () => {
+  const starts = [];
+  const expected = { version: 1, durationMs: 5000 };
+  const engine = { startGameplayQualityWindow: (at) => starts.push(at), getGameplayQuality: () => expected };
+  const finish = startWindow(engine, () => assert.fail('current engine owns its meter'), 200);
+  assert.deepEqual(starts, [200]);
+  assert.equal(finish(5200), expected);
+});
+
+test('historical windows use the player HUD RTT and reject a missing tick cursor', () => {
+  const engine = { getHudCounters: () => ({ pingMs: 72 }) };
+  const ring = [{ at: 15 }];
+  const finish = startWindow(engine, () => ring, 20);
+  ring.push({ at: 30, path: 'normal', step: 2 });
+  assert.equal(finish(100).applicationRttMs, 72);
+  assert.equal(startWindow(engine, () => [], 100)(200), null);
 });
