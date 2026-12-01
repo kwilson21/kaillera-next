@@ -557,16 +557,9 @@ _NEURAL_PREDICTOR_BYTES = 692 * 4
 
 
 def _neural_predictor_model() -> str | None:
-    model = os.environ.get("KN_ROLLBACK_NEURAL_MODEL", "")
-    if len(model) != (_NEURAL_PREDICTOR_BYTES + 2) // 3 * 4:
-        return None
-    try:
-        weights = base64.b64decode(model, validate=True)
-    except ValueError:
-        return None
-    if len(weights) != _NEURAL_PREDICTOR_BYTES or hashlib.sha256(weights).hexdigest() != _NEURAL_PREDICTOR_SHA256:
-        return None
-    return model
+    from src.neural_predictor import get_neural_predictor_model
+
+    return get_neural_predictor_model(expected_env_sha256=_NEURAL_PREDICTOR_SHA256)
 
 
 def _compute_core_info() -> dict:

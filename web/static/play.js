@@ -5707,7 +5707,7 @@
     const neuralSetting = document.getElementById('input-predictor-setting');
     if (neuralPrediction && neuralSetting && !isSpectator && window.KN_CONFIG?.neuralPredictor) {
       const storageKey = 'kn-neural-prediction';
-      neuralPrediction.checked = _safeGet('localStorage', storageKey) === '1';
+      neuralPrediction.checked = _safeGet('localStorage', storageKey) !== '0';
       neuralPrediction.addEventListener('change', () => {
         _safeSet('localStorage', storageKey, neuralPrediction.checked ? '1' : '0');
       });

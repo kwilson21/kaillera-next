@@ -188,8 +188,10 @@ def test_valid_neural_weights_are_available_to_players_only(monkeypatch):
     assert play_config()["neuralPredictor"] == model
     assert play_config("/play.html?spectate=1")["neuralPredictor"] is None
     assert "neuralPredictor" not in client.get("/api/core-info").json()
-    monkeypatch.delenv("KN_ROLLBACK_NEURAL_MODEL")
+    monkeypatch.setenv("KN_ROLLBACK_NEURAL_MODEL", "off")
     assert play_config()["neuralPredictor"] is None
+    monkeypatch.delenv("KN_ROLLBACK_NEURAL_MODEL")
+    assert isinstance(play_config()["neuralPredictor"], str)
 
 
 def test_streaming_maps_all_n64_filenames_without_affecting_other_resources():

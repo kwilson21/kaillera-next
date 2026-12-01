@@ -1,0 +1,104 @@
+name: Refresh Neural Input Predictor
+
+on:
+  schedule:
+    # Weekly on Mondays at 07:00 UTC
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh-model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Train and verify prod-calibrated synthetic model
+        env:
+          PROD_URL: ${{ secrets.PROD_URL }}
+          PROD_KEY: ${{ secrets.PROD_KEY }}
+        run: |
+          python3 tools/train_neural_predictor.py
+          python3 tools/benchmark_neural_predictor.py
+
+      - name: Run predictor unit tests
+        run: |
+          python3 -c '
+          import os, tempfile
+          from pathlib import Path
+          import tests.test_neural_predictor as t
+
+          class _MP:
+              def __init__(self): self._saved = {}
+              def setenv(self, k, v):
+                  if k not in self._saved: self._saved[k] = os.environ.get(k)
+                  os.environ[k] = v
+              def delenv(self, k, raising=True):
+                  if k not in self._saved: self._saved[k] = os.environ.get(k)
+                  os.environ.pop(k, None)
+              def undo(self):
+                  for k, v in self._saved.items():
+                      if v is None: os.environ.pop(k, None)
+                      else: os.environ[k] = v
+
+          with tempfile.TemporaryDirectory() as d:
+              t.test_native_neural_self_healing_and_cost_predictor(Path(d))
+              mp = _MP()
+              try:
+                  t.test_committed_model_loads_and_respects_kill_switch(mp, Path(d))
+              finally:
+                  mp.undo()
+              t.test_prod_profiler_parses_misprediction_lines()
+          '
+
+      - name: Check for model update
+        id: diff
+        run: |
+          if git diff --quiet server/config/neural_predictor_model.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update refresh PR
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BRANCH="chore/refresh-neural-predictor"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add server/config/neural_predictor_model.json
+          git commit -m "chore(predictor): refresh prod-calibrated neural input predictor model"
+          git push --force-with-lease origin "$BRANCH"
+
+          SUMMARY="$(python3 -c '
+          import json
+          d = json.load(open("server/config/neural_predictor_model.json"))
+          v = d["verification"]
+          p = d["profile"]
+          print(f"- Source: `{p[\"source\"]}` (matches={p[\"matches_sampled\"]}, mispredictions={p[\"mispredictions_sampled\"]})")
+          print(f"- SHA-256: `{d[\"sha256\"][:16]}...`")
+          print(f"- Held-out rollback reduction: **{v[\"heldout_rollback_reduction\"]:.1%}**")
+          print(f"- Held-out replay-step reduction: **{v[\"heldout_replay_step_reduction\"]:.1%}**")
+          print(f"- Ramp replay-step reduction: **{v[\"ramp_replay_step_reduction\"]:.1%}**")
+          print(f"- Adversarial replay-step delta: **{v[\"adversarial_replay_step_delta\"]:+.2%}**")
+          ')"
+
+          if gh pr view "$BRANCH" >/dev/null 2>&1; then
+            gh pr edit "$BRANCH" --body "$SUMMARY"
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore(predictor): refresh prod-calibrated neural input predictor" \
+              --body "$SUMMARY"
+          fi
