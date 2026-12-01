@@ -12,6 +12,12 @@ export function createExecutionTiming(role, captureTiming = false) {
   let forward = 0;
   let missed = 0;
   const gaps = [];
+  const slots = [];
+  let slot = null;
+  let slotTickAt = null;
+  let resumeAt = null;
+  let omittedSlots = 0;
+  let incompleteSlots = 0;
   const mark = (part) => {
     const name = 'kn-execution-' + role + '-' + part;
     performance.mark(name);
@@ -21,26 +27,74 @@ export function createExecutionTiming(role, captureTiming = false) {
     arm() {
       armed = true;
     },
+    slotEnter(dueAt, eligibleAt, enteredAt, source) {
+      if (!armed) return;
+      if (slot && slot.dueAt !== dueAt) {
+        incompleteSlots++;
+        slot = null;
+      }
+      if (!slot) {
+        slot = {
+          dueAt,
+          eligibleAt,
+          enteredAt,
+          firstSource: source,
+          pumps: 0,
+          dispatchMs: 0,
+          replayTickMs: 0,
+          forwardTickMs: 0,
+          otherTickMs: 0,
+          outcome: null,
+        };
+        resumeAt = eligibleAt;
+      }
+      slot.pumps++;
+      slot.dispatchMs += Math.max(0, enteredAt - resumeAt);
+    },
+    slotYield(at) {
+      // An unfinished replay leaves the same forward deadline open for the next pump.
+      if (slot && armed) resumeAt = at;
+    },
+    slotConsume(at, nextDueAt, skippedSlots) {
+      if (!slot || !armed) return;
+      if (slot.outcome === null) incompleteSlots++;
+      else if (slots.length < 8192) slots.push({ ...slot, consumedAt: at, nextDueAt, skippedSlots });
+      else omittedSlots++;
+      slot = null;
+    },
     enter(scheduledDeadline, supportsReplayLoop = false) {
       if (!armed) return;
       if (supportsReplayLoop) replaySteps ??= 0;
       starts++;
       deadline = scheduledDeadline;
+      slotTickAt = slot ? performance.now() : null;
       mark('start');
     },
     finish(tag) {
       if (!armed || deadline === null) return;
+      const at = slotTickAt !== null || tag === 'advance' ? performance.now() : null;
+      if (slotTickAt !== null) {
+        const elapsed = at - slotTickAt;
+        if (tag === 'replay-burst') slot.replayTickMs += elapsed;
+        else {
+          if (tag === 'advance') slot.forwardTickMs += elapsed;
+          else slot.otherTickMs += elapsed;
+          slot.outcome = tag;
+          slot.finishedAt = at;
+          slot.deadline = deadline;
+        }
+      }
       if (tag === 'replay-burst') {
         replays++;
         mark('replay');
       } else if (tag === 'advance') {
-        const at = performance.now();
         if (previous !== null && gaps.length < 8192) gaps.push(at - previous);
         previous = at;
         forward++;
         if (at > deadline) missed++;
       }
       deadline = null;
+      slotTickAt = null;
     },
     replayLoopStart() {
       if (armed && deadline !== null && replaySteps !== null) mark('loop-open');
@@ -76,6 +130,10 @@ export function createExecutionTiming(role, captureTiming = false) {
         replaySteps,
         forward,
         missed,
+        deadlineSlots:
+          slots.length || slot || incompleteSlots
+            ? { slots, omittedSlots, incompleteSlots: incompleteSlots + Number(slot !== null) }
+            : null,
         captures: captureTiming ? captures : null,
         forwardGapP99Ms: gaps.length && gaps.length === forward - 1 ? gaps[Math.ceil(0.99 * gaps.length) - 1] : null,
       };
@@ -174,6 +232,7 @@ export function summarizeExecutionTrace(events, role, window) {
       remainingTickCpuMs: (cpuUs - loopCpuUs) / 1000,
     };
   }
+  if (window.deadlineSlots) summary.deadlineSlots = window.deadlineSlots;
   if (window.captures) {
     const setup = captureCost(peerEvents, window.captures.setup, role, 'setup');
     const battle = captureCost(peerEvents, window.captures.battle, role, 'battle');
