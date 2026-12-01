@@ -60,8 +60,8 @@ interface OldHelpers {
 // Changed since, on purpose: the side panels stop above the in-game toolbar's
 // real height (44px touch targets with 6px of padding above and below) rather
 // than 52px, so the stick no longer runs under the toolbar in landscape. The
-// old script runs with that change and is held to everything else, character
-// for character.
+// old script runs with that change and the shared-button ownership correction;
+// it is held to everything else, character for character.
 const SINCE_THE_OLD_SCRIPT: readonly (readonly [string, string])[] = [
   [
     "      '    position: fixed; top: 0; bottom: 52px;',",
@@ -71,6 +71,14 @@ const SINCE_THE_OLD_SCRIPT: readonly (readonly [string, string])[] = [
     "      '    --offset-r: max(clamp(24px, 4vw, 48px), env(safe-area-inset-right, 0px));',",
     "      '    --offset-r: max(clamp(24px, 4vw, 48px), env(safe-area-inset-right, 0px));',\n" +
       "      '    --toolbar-clear: calc(44px + 2 * 6px);',",
+  ],
+  [
+    '        if (!next.has(idx)) {\n          if (s) s[idx] = 0;',
+    '        if (!next.has(idx) && !Object.entries(_buttonTouches).some(([id, held]) => Number(id) !== t.identifier && held.has(idx))) {\n          if (s) s[idx] = 0;',
+  ],
+  [
+    '        for (const idx of set) {\n          if (s) s[idx] = 0;',
+    '        for (const idx of set) {\n          if (Object.values(_buttonTouches).some(held => held.has(idx))) continue;\n          if (s) s[idx] = 0;',
   ],
 ];
 const OLD_SCRIPT_TODAY = SINCE_THE_OLD_SCRIPT.reduce((script, [before, after]) => {
@@ -1072,4 +1080,56 @@ test('Rollback retains a virtual tap for one input frame and discards cancelled 
   assert.equal(pad.takeBufferedButtons(), undefined, 'the game gets a released frame first');
   assert.deepEqual(pad.takeBufferedButtons(), new Set([12]));
   assert.equal(pad.takeBufferedButtons(), undefined);
+});
+
+test('a button remains held until every finger on it releases', () => {
+  const host = newPage(LAYOUTS[0] ?? assert.fail('no layouts'));
+  const pad = startVirtualGamepad(host);
+  pad.init();
+  const button = host
+    .overlay()
+    ?.querySelectorAll('.vgp-a')
+    .find((el) => host.boxOf(el).width > 0);
+  const box = host.boxOf(button ?? assert.fail('no A button'));
+  const point = { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+  const first = { identifier: 1, ...point };
+  const second = { identifier: 2, ...point };
+  const values = host.KNState?.touchInput ?? assert.fail('no touchInput');
+  host.touch('touchstart', [first]);
+  host.touch('touchstart', [second]);
+  host.touch('touchend', [first]);
+  assert.equal(values[0], 1);
+  host.touch('touchend', [second]);
+  assert.equal(values[0], 0);
+
+  host.touch('touchstart', [first, second]);
+  host.touch('touchmove', [{ ...first, clientX: -100, clientY: -100 }]);
+  assert.equal(values[0], 1, 'sliding one finger away keeps the other finger held');
+  host.touch('touchcancel', [second]);
+  assert.equal(values[0], 0);
+});
+
+test('a short overlapping tap survives cancellation of the first contact', () => {
+  const host = Object.assign(newPage(LAYOUTS[0] ?? assert.fail('no layouts')), {
+    KNShared: { canBufferTouchButtons: () => true },
+  });
+  const pad = startVirtualGamepad(host);
+  pad.init();
+  const button = host
+    .overlay()
+    ?.querySelectorAll('.vgp-a')
+    .find((el) => host.boxOf(el).width > 0);
+  const box = host.boxOf(button ?? assert.fail('no A button'));
+  const point = { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+  const first = { identifier: 1, ...point };
+  const second = { identifier: 2, ...point };
+  host.touch('touchstart', [first, second]);
+  host.touch('touchcancel', [first]);
+  host.touch('touchend', [second]);
+  assert.deepEqual(pad.takeBufferedButtons(), new Set([0]));
+  assert.equal(pad.takeBufferedButtons(), undefined);
+
+  host.touch('touchstart', [first, second]);
+  host.touch('touchcancel', [first, second]);
+  assert.equal(pad.takeBufferedButtons(), undefined, 'cancelled contacts do not create a tap');
 });
