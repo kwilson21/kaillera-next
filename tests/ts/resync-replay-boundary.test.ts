@@ -361,16 +361,18 @@ test('repeated refused captures exhaust the host follow-up budget on a reachable
   assert.deepEqual(JSON.parse(await run()), { attempts: [3, 3, 3, 3], remaining: 0 });
 });
 
-test('a direct socket request refused during replay retains its number until a safe capture', async () => {
-  const run = (change?: string): Promise<string> =>
-    runInNewContext(
-      `
+for (const mode of ['socket', 'dc'])
+  test(`a direct ${mode} request refused during replay retains its number until a safe capture`, async () => {
+    const run = (change?: string): Promise<string> =>
+      runInNewContext(
+        `
     const PHASE_RUNNING = 1, PHASE_STOPPED = 2, SYNC_COORD_TIMEOUT_MS = 3000;
     const _playerSlot = 0, _pushingSyncState = false, _frameNum = 2189;
     const _useCRollback = true, _liveStateConfirmed = () => false;
     const _recovery = {}, _checkpoint = null, _config = {}, _peerPhantom = {};
     const _syncQueueGen = {}, _followUpWatches = new Map(), _directAnswerNewest = new Map();
-    const _peers = {guest: {slot: 1}}, _syncLog = () => {};
+    const dc = {readyState: 'open'}, syncDc = {readyState: 'open'};
+    const _peers = {guest: {slot: 1, dc, syncDc}}, _syncLog = () => {};
     const _holdReconnectHostAnswer = () => false;
     const socket = {id: 'host', connected: true};
     let now = 0, _phase = PHASE_RUNNING, _scheduledSyncRequests = [], _syncQueueEpoch = 1;
@@ -397,7 +399,7 @@ test('a direct socket request refused during replay retains its number until a s
     ${from('  const COORDINATED_CAPTURE_POLL_MS', '  const _captureSentSnapshotInputs =')}
     async (change) => {
       const settle = async () => { admit?.(); await Promise.resolve(); await Promise.resolve(); };
-      const via = {transport: 'socket', reason: 'sync-chunk-timeout'};
+      const via = ${mode === 'socket' ? "{transport: 'socket', reason: 'sync-chunk-timeout'}" : '{requestChannel: dc}'};
       _answerDirectSyncRequest('guest', 3, via);
       replay = 2;
       await settle();
@@ -411,6 +413,11 @@ test('a direct socket request refused during replay retains its number until a s
       }
       if (change === 'expired') now = 3000;
       if (change === 'new socket') socket.id = 'new-host';
+      if (change === 'new channel') _peers.guest.dc = {readyState: 'open'};
+      if (change === 'closed channel') dc.readyState = 'closed';
+      if (change === 'new sync channel') _peers.guest.syncDc = {readyState: 'open'};
+      if (change === 'closed sync channel') syncDc.readyState = 'closed';
+      if (change === 'reset peer') _syncQueueGen.guest = 1;
       if (change === 'stopped') _phase = PHASE_STOPPED;
       replay = 0;
       pulse?.();
@@ -418,14 +425,17 @@ test('a direct socket request refused during replay retains its number until a s
       return JSON.stringify({sent, followUp: _scheduledSyncRequests.find((r) => r.followUp)?.requestId});
     }
     `,
-    )(change);
+      )(change);
 
-  assert.deepEqual(JSON.parse(await run()), { sent: [[3, 'socket', 'sync-chunk-timeout']], followUp: 3 });
-  assert.deepEqual(JSON.parse(await run('replaced')), { sent: [[4, 'socket', 'sync-chunk-timeout']], followUp: 4 });
-  for (const change of ['expired', 'new socket', 'stopped']) {
-    assert.deepEqual(JSON.parse(await run(change)), { sent: [] }, change);
-  }
-});
+    const sentVia = mode === 'socket' ? ['socket', 'sync-chunk-timeout'] : [null, null];
+    assert.deepEqual(JSON.parse(await run()), { sent: [[3, ...sentVia]], followUp: 3 });
+    assert.deepEqual(JSON.parse(await run('replaced')), { sent: [[4, ...sentVia]], followUp: 4 });
+    const transportChanges =
+      mode === 'socket' ? ['new socket'] : ['new channel', 'closed channel', 'new sync channel', 'closed sync channel'];
+    for (const change of ['expired', 'stopped', 'reset peer', ...transportChanges]) {
+      assert.deepEqual(JSON.parse(await run(change)), { sent: [] }, change);
+    }
+  });
 
 test('the host deadline dispatches without frame ticks and fences a stopped match', async () => {
   const run: () => Promise<string> = runInNewContext(

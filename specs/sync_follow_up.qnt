@@ -600,7 +600,7 @@ module sync_capture_boundary {
     capturedDuringReplay' = (capturedDuringReplay or (replaying and not(FENCE))),
   }
 
-  // The existing clock re-admits a retained direct socket answer after replay.
+  // The existing clock re-admits a retained direct answer after replay.
   action resume = all {
     retained and not(replaying),
     admit,
@@ -630,6 +630,11 @@ module sync_capture_boundary {
     init.then(admit).then(replay(true)).then(attemptCapture)
       .then(if (FENCE) discard else replay(true)).then(replay(false))
       .expect(not(retained) and not(admitted))
+
+  run staleRouteAfterReplayDoesNotResumeTest =
+    init.then(admit).then(replay(true)).then(attemptCapture).then(replay(false))
+      .then(if (FENCE) discard else replay(false))
+      .expect(not(retained) and not(admitted) and captured == not(FENCE))
 }
 
 module sync_capture_boundary_before {
