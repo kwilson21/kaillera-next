@@ -12450,6 +12450,7 @@
           if (!isNaN(targetFrame) && targetFrame > _frameNum) {
             // Replace any existing request from this guest so requests don't stack
             _scheduledSyncRequests = _scheduledSyncRequests.filter((r) => r.targetSid !== remoteSid);
+            if (_directAnswerNewest.get(remoteSid)?.replayRetry) _directAnswerNewest.delete(remoteSid);
             // I1 (MF3): record wall-clock deadline so the drain
             // loop below can process the request immediately at
             // current frame if frame pacing can't reach targetFrame
@@ -12463,7 +12464,7 @@
             _armScheduledSyncClock();
             _syncLog(`coord sync scheduled for ${remoteSid} at frame ${targetFrame}`);
           } else {
-            _answerDirectSyncRequest(remoteSid, requestId);
+            _answerDirectSyncRequest(remoteSid, requestId, { requestChannel: ch });
           }
         }
         // JSON messages
@@ -18517,7 +18518,7 @@
       }
       const now = performance.now();
       _scheduledSyncRequests = _scheduledSyncRequests.filter(
-        (r) => !r.replayRetry || (now < r.deadlineAt && r.replayRetry.socketId === socket?.id),
+        (r) => !r.replayRetry || (now < r.deadlineAt && r.replayRetry.current()),
       );
       if (!_scheduledSyncRequests.length) {
         _cancelScheduledSyncClock();
@@ -18735,6 +18736,7 @@
   // an answer was final, and a late joiner played on split for the rest of
   // the match (specs/sync_follow_up.qnt, DIRECT_WATCHED).
   const _answerDirectSyncRequest = (sid, requestId, via = {}) => {
+    if (via.replayDeadlineAt && !via.current?.()) return;
     if (_holdReconnectHostAnswer(sid, requestId, via)) return;
     const requestIds = { [sid]: requestId };
     // Over the socket (handleSocketSyncRequest) the answer and its follow-up
@@ -18744,9 +18746,18 @@
     const gen = _syncQueueGen[sid] || 0;
     const peer = _peers[sid];
     const socketId = transport && socket?.id;
+    const requestChannel = via.requestChannel ?? peer?.dc;
+    const syncChannel = via.syncChannel ?? peer?.syncDc;
     const current = () =>
       !!peer && peer === _peers[sid] && epoch === _syncQueueEpoch && gen === (_syncQueueGen[sid] || 0);
-    const socketCurrent = () => current() && socket?.connected && socket.id === socketId;
+    const transportCurrent = () =>
+      transport === 'socket'
+        ? current() && socket?.connected && socket.id === socketId
+        : current() &&
+          peer.dc === requestChannel &&
+          requestChannel?.readyState === 'open' &&
+          peer.syncDc === syncChannel &&
+          syncChannel?.readyState === 'open';
     // This answer supersedes any follow-up still queued for an earlier one to
     // this guest (a request asked again over the socket after its data-channel
     // answer stalled): it gets its own, the way it asked.
@@ -18760,20 +18771,20 @@
       _syncLog(`SYNC-FOLLOW-UP-DIRECT target=${sid}: ${superseded} queued capture(s) superseded by a new answer`);
     }
     let replayRefused = false;
-    const token = {};
+    const token = { replayRetry: !!via.replayDeadlineAt };
     const options = {
       requestIds,
       watchFor: via.reconnectDebt ? [] : [sid],
       ...(transport ? { transport, reason: via.reason } : {}),
       ...(via.reconnectDebt ? { reconnectDebt: via.reconnectDebt, pending: via.pending } : {}),
     };
-    if (socketId && !via.reconnectDebt)
+    if (!via.reconnectDebt && (socketId || requestChannel))
       options.onReplayActive = () => {
         replayRefused = true;
       };
     if (via.replayDeadlineAt)
       options.replayRetry = {
-        current: () => socketCurrent() && _directAnswerNewest.get(sid) === token,
+        current: () => transportCurrent() && _directAnswerNewest.get(sid) === token,
         deadlineAt: via.replayDeadlineAt,
       };
     // Answers to one guest asked while a push is in flight share the queued
@@ -18802,7 +18813,7 @@
       // A newer request from this guest replaces the follow-up.
       const replaced = _scheduledSyncRequests.some((q) => q.targetSid === sid);
       const stillCurrent = current();
-      if (replayRefused && !replaced && socketCurrent()) {
+      if (replayRefused && !replaced && transportCurrent()) {
         const deadlineAt = via.replayDeadlineAt ?? performance.now() + SYNC_COORD_TIMEOUT_MS;
         if (performance.now() < deadlineAt) {
           _scheduledSyncRequests.push({
@@ -18811,9 +18822,18 @@
             requestId,
             deadlineAt,
             transport,
-            replayRetry: { transport, reason: via.reason, socketId, replayDeadlineAt: deadlineAt },
+            replayRetry: {
+              transport,
+              reason: via.reason,
+              requestChannel,
+              syncChannel,
+              current: transportCurrent,
+              replayDeadlineAt: deadlineAt,
+            },
           });
-          _syncLog(`socket sync deferred through replay: target=${sid} request=${requestId || 0}`);
+          _syncLog(
+            `${transport === 'socket' ? 'socket' : 'channel'} sync deferred through replay: target=${sid} request=${requestId || 0}`,
+          );
           _armScheduledSyncClock();
           return;
         }

@@ -331,7 +331,7 @@ def test_the_direct_request_goes_through_the_watched_answer():
     src = LOCKSTEP_JS.read_text()
     handler = src[src.index("// Immediate (no -at: suffix): push now") :]
     handler = handler[: handler.index("// JSON messages")]
-    assert "_answerDirectSyncRequest(remoteSid, requestId);" in handler
+    assert "_answerDirectSyncRequest(remoteSid, requestId, { requestChannel: ch });" in handler
     assert "pushSyncState(" not in handler
 
 
