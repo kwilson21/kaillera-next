@@ -562,12 +562,14 @@ module sync_capture_boundary {
   const FENCE: bool
   var replaying: bool
   var admitted: bool
+  var retained: bool
   var captured: bool
   var capturedDuringReplay: bool
 
   action init = all {
     replaying' = false,
     admitted' = false,
+    retained' = false,
     captured' = false,
     capturedDuringReplay' = false,
   }
@@ -575,6 +577,7 @@ module sync_capture_boundary {
   action replay(active: bool): bool = all {
     replaying' = active,
     admitted' = admitted,
+    retained' = retained,
     captured' = captured,
     capturedDuringReplay' = capturedDuringReplay,
   }
@@ -582,6 +585,7 @@ module sync_capture_boundary {
   action admit = all {
     not(admitted),
     admitted' = true,
+    retained' = false,
     replaying' = replaying,
     captured' = captured,
     capturedDuringReplay' = capturedDuringReplay,
@@ -590,20 +594,47 @@ module sync_capture_boundary {
   action attemptCapture = all {
     admitted,
     admitted' = false,
+    retained' = (FENCE and replaying),
     replaying' = replaying,
     captured' = not(FENCE and replaying),
     capturedDuringReplay' = (capturedDuringReplay or (replaying and not(FENCE))),
   }
 
-  action step = any { replay(true), replay(false), admit, attemptCapture }
+  // The existing clock re-admits a retained direct answer after replay.
+  action resume = all {
+    retained and not(replaying),
+    admit,
+  }
+
+  // Expiry, route reset or an explicit newer request removes the old obligation.
+  action discard = all {
+    retained,
+    retained' = false,
+    admitted' = admitted,
+    replaying' = replaying,
+    captured' = captured,
+    capturedDuringReplay' = capturedDuringReplay,
+  }
+
+  action step = any { replay(true), replay(false), admit, attemptCapture, resume, discard }
 
   val onlyStableSnapshots = not(capturedDuringReplay)
 
   run queuedAnswerDuringReplayTest =
     init.then(admit).then(replay(true)).then(attemptCapture)
-      .expect(captured == not(FENCE) and onlyStableSnapshots == FENCE)
-      .then(replay(false)).then(admit).then(attemptCapture)
+      .expect(captured == not(FENCE) and onlyStableSnapshots == FENCE and retained == FENCE and not(admitted))
+      .then(replay(false)).then(if (FENCE) resume else admit).then(attemptCapture)
       .expect(captured)
+
+  run expiredAnswerDoesNotResumeTest =
+    init.then(admit).then(replay(true)).then(attemptCapture)
+      .then(if (FENCE) discard else replay(true)).then(replay(false))
+      .expect(not(retained) and not(admitted))
+
+  run staleRouteAfterReplayDoesNotResumeTest =
+    init.then(admit).then(replay(true)).then(attemptCapture).then(replay(false))
+      .then(if (FENCE) discard else replay(false))
+      .expect(not(retained) and not(admitted) and captured == not(FENCE))
 }
 
 module sync_capture_boundary_before {

@@ -3,15 +3,15 @@
  * message handed to send() reaches the other page.
  *
  * A message goes through three steps, the way it does on a real connection:
- *   1. hold: DELAY_SYNC_ANSWER_MS keeps a message (and, since a channel is
- *      ordered, everything its channel sends after it) back for a while;
+ *   1. hold: DELAY_SYNC_ANSWER_MS keeps a message (and, on an ordered
+ *      channel, everything it sends after it) back for a while;
  *   2. the link: one per RTCPeerConnection, shared by all of its channels.
  *      It carries `kbps` kilobits a second, one message at a time, the
  *      earliest-sent message first among those not held. A message waits
  *      for the bytes ahead of it on every channel of its connection, so the
  *      inputs on `lockstep` and `rollback-input` queue behind the state
  *      chunks on `sync-state`. kbps 0 is a link with no rate limit;
- *   3. latency: `lat` ms plus up to `jitter` ms, never reordering a channel.
+ *   3. latency: `lat` ms plus up to `jitter` ms, preserving delivery order on ordered channels.
  * Then the message goes to the real send().
  *
  * This file is injected into the page as source text (see rb-two-player.mjs),
@@ -34,7 +34,7 @@ export function createSeededRandom(seed) {
  *   keeps the merged spans of page time its starved messages waited through.
  */
 export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Math.random, starvedMs = 2000 } = {}) {
-  const bytesPerMs = kbps > 0 ? kbps / 8 : Infinity;
+  let bytesPerMs = kbps > 0 ? kbps / 8 : Infinity;
   let seq = 0;
   // maxBacklogBytes: the most bytes ever waiting for their turn on one link.
   const stats = { kbps, messages: 0, bytes: 0, maxBacklogBytes: 0, byLabel: {} };
@@ -44,8 +44,8 @@ export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Mat
   /** A connection's link. */
   const link = () => ({ busyUntil: -Infinity, pending: [], backlog: 0, channels: [] });
   /** A channel on that link. */
-  const channel = (theLink, label) => {
-    const ch = { link: theLink, label, lastEligibleAt: -Infinity, lastDeliverAt: -Infinity, items: [] };
+  const channel = (theLink, label, ordered = true) => {
+    const ch = { link: theLink, label, ordered, lastEligibleAt: -Infinity, lastDeliverAt: -Infinity, items: [] };
     theLink.channels.push(ch);
     return ch;
   };
@@ -68,9 +68,15 @@ export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Mat
       l.busyUntil = it.carriedAt;
       l.backlog -= it.bytes;
       const ch = it.ch;
-      it.deliverAt = Math.max(it.carriedAt + lat + (jitter ? random() * jitter : 0), ch.lastDeliverAt);
-      ch.lastDeliverAt = it.deliverAt;
+      const arrival = it.carriedAt + lat + (jitter ? random() * jitter : 0);
       const s = labelStats(ch.label);
+      it.deliverAt = ch.ordered ? Math.max(arrival, ch.lastDeliverAt) : arrival;
+      if (!ch.ordered) {
+        if (arrival < ch.lastDeliverAt) s.reordered = (s.reordered ?? 0) + 1;
+        // take() and wakeAt() both use the earliest due item. Queued bytes have no arrival time yet.
+        ch.items.sort((a, b) => (a.deliverAt ?? Infinity) - (b.deliverAt ?? Infinity) || a.seq - b.seq);
+      }
+      ch.lastDeliverAt = Math.max(ch.lastDeliverAt, it.deliverAt);
       const queueMs = it.carriedAt - it.eligibleAt;
       s.maxQueueMs = Math.max(s.maxQueueMs, queueMs);
       if (queueMs >= starvedMs) {
@@ -84,7 +90,7 @@ export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Mat
 
   /** A message handed to send() at `now`, held `holdMs` before it may go. */
   const send = (ch, data, bytes, holdMs, now) => {
-    const eligibleAt = Math.max(now + holdMs, ch.lastEligibleAt);
+    const eligibleAt = ch.ordered ? Math.max(now + holdMs, ch.lastEligibleAt) : now + holdMs;
     ch.lastEligibleAt = eligibleAt;
     const it = { seq: seq++, ch, data, bytes, eligibleAt, carriedAt: null, deliverAt: null };
     ch.items.push(it);
@@ -123,7 +129,12 @@ export function createLinkSchedule({ kbps = 0, lat = 0, jitter = 0, random = Mat
     return at;
   };
 
-  return { link, channel, send, take, unsent, queued, wakeAt, stats };
+  // Only messages whose serialization has not started use the new rate.
+  const setRate = (rate) => {
+    bytesPerMs = rate > 0 ? rate / 8 : Infinity;
+    stats.kbps = rate;
+  };
+  return { link, channel, send, take, unsent, queued, wakeAt, setRate, stats };
 }
 
 /**

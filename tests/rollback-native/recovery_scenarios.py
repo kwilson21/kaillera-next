@@ -106,15 +106,58 @@ def random_schedule(rng):
     return [random_action(rng) for _ in range(32)]
 
 
-def minimize(lib, actions, signature):
+def contract_schedule(rng, ordinal):
+    if ordinal % 4 == 0:
+        return random_schedule(rng)
+    tick = Action("tick")
+    if ordinal % 2:
+        # kn_pre_tick snapshots the cursor before the live frame advances.
+        # Reinstall on either side of that boundary, then step the new state.
+        depth = (1, 0, 2)[((ordinal - 1) // 2) % 3]
+        prefix = max(1, depth) if ordinal == 1 else rng.randint(3, 7)
+        actions = [tick] * prefix + [Action("resync", depth), tick]
+    else:
+        # Let the first correction start replay, then supply another seat's
+        # correction before the previously reached live frontier.
+        depth = 3 if ordinal == 2 else rng.randint(3, 5)
+        elapsed = rng.randint(1, depth - 2)
+        first = rng.randint(1, 2)
+        second = rng.randint(depth + 1, 6)
+        # Frame zero is already confirmed for both seats. Start with the
+        # first frontier where both corrections can reach a predicted input.
+        prefix = second + 1 if ordinal == 2 else rng.randint(second + 2, second + 4)
+        actions = [tick] * prefix
+        actions += [Action("input", depth, first)] + [tick] * elapsed
+        actions += [Action("input", second, 3 - first)] + [tick] * (depth + 2)
+    actions.extend(random_action(rng) for _ in range(32 - len(actions)))
+    return actions
+
+
+def minimize(lib, actions, signature, *, first_failure=None, runner=None):
     """Remove chunks, then single actions, keeping only the same failed invariant."""
+    runner = runner or run_schedule
     actions = list(actions)
     size = max(1, len(actions) // 2)
     while size:
         start = 0
         while start < len(actions):
+            # Removing either of two adjacent equal chunks gives the same trace.
+            # A successful removal restarts at zero with the shorter sequence.
+            if start and actions[start - size : start] == actions[start : start + size]:
+                start += size
+                continue
             attempt = actions[:start] + actions[start + size :]
-            if run_schedule(lib, attempt)[0] == signature:
+            # The oracle stops at its first violation. A literal prefix of that
+            # same execution therefore has a known outcome, even when deleting
+            # a repeated action makes an interior deletion look like a suffix.
+            if first_failure is not None and attempt == actions[: len(attempt)]:
+                matches = first_failure < len(attempt)
+            else:
+                failure, index, _ = runner(lib, attempt)
+                matches = failure == signature
+                if matches:
+                    first_failure = index
+            if matches:
                 actions = attempt
                 start = 0
             else:
@@ -123,26 +166,32 @@ def minimize(lib, actions, signature):
     return actions
 
 
-def campaign(lib, seed, trials):
+def campaign(lib, seed, trials, *, directed=False, first_only=False):
     rng = random.Random(seed)
     coverage = set()
     findings = {}
     start = time.process_time()
+    ordinal = 0
     for ordinal in range(1, trials + 1):
-        actions = random_schedule(rng)
+        actions = contract_schedule(rng, ordinal) if directed else random_schedule(rng)
         signature, index, transitions = run_schedule(lib, actions)
         coverage.update(transitions)
         if signature and signature not in findings:
             found_cpu = time.process_time() - start
-            reduced = minimize(lib, actions[: index + 1], signature)
+            reduced = minimize(lib, actions[: index + 1], signature, first_failure=index)
             findings[signature] = {
                 "trial": ordinal,
                 "cpu_seconds_to_discovery": found_cpu,
                 "actions": reduced,
             }
+            if first_only:
+                if run_schedule(lib, reduced)[0] != signature:
+                    raise ValueError("minimized recovery finding did not replay")
+                break
     return {
         "seed": seed,
         "trials": trials,
+        "executed_trials": ordinal,
         "cpu_seconds": time.process_time() - start,
         "transitions": len(coverage),
         "findings": findings,
@@ -151,25 +200,87 @@ def campaign(lib, seed, trials):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, default=Path(__file__).parent / "build/libkn_rollback_test.so")
+    parser.add_argument(
+        "--library",
+        type=Path,
+        default=Path(__file__).parent / "build/libkn_rollback_test.so",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--trials", type=int, default=64)
-    parser.add_argument("--family", choices=("recovery", "arrivals"), default="recovery")
+    parser.add_argument("--family", choices=("recovery", "arrivals", "sticks"), default="recovery")
     parser.add_argument(
-        "--ring-reuse", action="store_true", help="target observed predicted slots in the arrivals family"
+        "--contract-directed",
+        action="store_true",
+        help="schedule around the selected native contract",
     )
-    parser.add_argument("--replay", type=Path, help="re-run all minimized traces in a saved campaign report")
+    parser.add_argument(
+        "--first-finding",
+        action="store_true",
+        help="stop after a minimized finding replays",
+    )
+    parser.add_argument(
+        "--compare-history",
+        type=Path,
+        metavar="LIBRARY_DIR",
+        help="compare both schedulers on the matched historical controls",
+    )
+    parser.add_argument(
+        "--prepare-history",
+        type=Path,
+        metavar="LIBRARY_DIR",
+        help="build the historical and current libraries for comparison",
+    )
+    parser.add_argument("--campaigns", type=int, default=1, help="paired seeds for --compare-history")
+    parser.add_argument(
+        "--reverse-order",
+        action="store_true",
+        help="reverse the policy order within each historical pair",
+    )
+    parser.add_argument(
+        "--ring-reuse",
+        action="store_true",
+        help="target observed predicted slots in the arrivals family",
+    )
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        help="re-run all minimized traces in a saved campaign report",
+    )
     args = parser.parse_args()
+    if args.campaigns < 1:
+        parser.error("--campaigns must be positive")
     if args.trials < 1:
         parser.error("--trials must be positive")
     if args.ring_reuse and args.family != "arrivals":
         parser.error("--ring-reuse requires --family arrivals")
+    if args.prepare_history:
+        from historical_campaigns import prepare_history
+
+        prepare_history(args.prepare_history)
+        return 0
+    if args.compare_history:
+        from historical_campaigns import compare_history
+
+        report = compare_history(
+            args.compare_history,
+            args.compare_history / "current-O2.so",
+            args.seed,
+            args.campaigns,
+            args.reverse_order,
+        )
+        print(json.dumps(report, indent=2))
+        return int(bool(report["invalid_seeds"]))
     lib = ctypes.CDLL(str(args.library.resolve()))
     if args.replay:
         report = json.loads(args.replay.read_text())
         findings = report["findings"]
         observed = {}
         for expected, finding in findings.items():
+            if report.get("family") == "sticks":
+                from stick_scenarios import replay_stick
+
+                observed[expected] = {"finding": replay_stick(lib, finding["stick"])}
+                continue
             if report.get("family") == "arrivals":
                 _, failed = play(lib, ArrivalWindow(**finding["window"]))
                 observed[expected] = {"finding": failed}
@@ -180,9 +291,31 @@ def main():
         print(json.dumps(observed))
         return int(any(row["finding"] for row in observed.values()))
     if args.family == "arrivals":
-        report = arrival_campaign(lib, args.seed, args.trials, args.ring_reuse)
+        report = arrival_campaign(
+            lib,
+            args.seed,
+            args.trials,
+            args.ring_reuse or args.contract_directed,
+            first_only=args.first_finding,
+        )
+    elif args.family == "sticks":
+        from stick_scenarios import stick_campaign
+
+        report = stick_campaign(
+            lib,
+            args.seed,
+            args.trials,
+            args.contract_directed,
+            first_only=args.first_finding,
+        )
     else:
-        report = campaign(lib, args.seed, args.trials)
+        report = campaign(
+            lib,
+            args.seed,
+            args.trials,
+            directed=args.contract_directed,
+            first_only=args.first_finding,
+        )
     print(json.dumps(report, indent=2))
     return int(bool(report["findings"]))
 

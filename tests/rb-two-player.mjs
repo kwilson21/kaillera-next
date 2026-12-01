@@ -20,8 +20,9 @@
  *     right after the apply step (the kn_set_frame after kn_sync_write), its
  *     18 packed hidden words, kn_get_hidden_state_fingerprint and RSP HLE
  *     state equal the host's as it read that state (kn_sync_read) for that
- *     frame. With RESYNC_ONE_BACK or RESYNC_SAME_FRAME at least one is
- *     compared. Reported as `resyncExtras` in summary.json
+ *     frame. Forced channel resyncs require a complete comparison of the
+ *     applied state. Socket follow-up checks require two. Reported as
+ *     `resyncExtras` in summary.json
  *   - no failed rollbacks or integrity events (R2-R5 and fatal WASM traps
  *     in docs/netplay-invariants.md) in either peer's engine or sync log
  *   - no rollback input-stall timeouts below frame 300 on either peer
@@ -543,15 +544,9 @@
  *     logs), so on an engine without the fix the answer the guest keeps is
  *     the last one applied, where the frames compared start, and they split.
  *     `owed` is `socket` with the held request delivered between two ticks
- *     while the replay the released inputs caused is still in flight (the
- *     engine replays a few frames per tick): the host takes its answer's
- *     state with a correction owed, the differing input fed before that
- *     state's watch existed (specs/sync_follow_up.qnt, owedAtTakeTest).
- *     Tried up to 3 times until the request is delivered with a replay in
- *     flight (any engine). Fails unless the watch starts changed
- *     (`SYNC-FOLLOW-UP-WATCH ... owed=1`), the follow-up goes out over the
- *     socket after it, and the guest applies both; on an engine that does
- *     not flag it the follow-up is skipped and the frames compared split.
+ *     while the replay the released inputs caused is still in flight.
+ *     Fails unless the host waits for replay to finish and the guest applies
+ *     the original numbered socket answer without asking for state again.
  *   LINK_KBPS=<n>   Caps each RTCPeerConnection's simulated link at n
  *     kbit/s, in both directions, shared by all of that connection's data
  *     channels (tests/link-schedule.mjs): a message handed to send() on any
@@ -689,6 +684,10 @@
  * NETWORK_BASELINE=1 adds aggregate battle-window network and engine metrics
  * to the local summary. Pair with KN_QUERY='&knperf=light&tickProfile=1'.
  * NETWORK_SEED and BATTLE_SEED seed jitter and scripted battle inputs.
+ * BENCH_MIXED_BATTLE=1 uses mixed controls. Use ramps for analog-stick sweeps.
+ * BENCH_MIXED_CORE=1 pins builds on each peer in a local Rollback baseline.
+ * Set BENCH_HOST_CORE_URL and BENCH_GUEST_CORE_URL to the two loopback origins
+ * and BENCH_HOST_ARCHIVE_SHA and BENCH_GUEST_ARCHIVE_SHA to the full archive digests.
  * BENCH_FRAME_DELAY=1..9 substitutes the host's computed delay at the existing
  * start boundary. The harness requires the actual delay on both peers to match.
  * BENCH_DELAY_POLICY=shadow|apply|browser-shadow evaluates the start-only candidate.
@@ -705,15 +704,20 @@
  * BENCH_GUEST_CPU_RATE sets Chromium's DevTools CPU slowdown when battle starts.
  * CHROMIUM_GPU=1 uses and verifies native Chromium rendering for a lab baseline.
  * BENCH_PRESENTATION_TIMING=1 measures local capture-video cadence during battle.
- * BENCH_INPUT_TIMING=1 measures scripted input edges to their local forward write.
+ * BENCH_INPUT_TIMING=1 measures scripted button edges to their local forward write.
 
  */
-import { createGameplayQuality } from '../web/src/page/gameplay-quality.ts';
+import { buildQualityObserver } from './quality-observer-script.mjs';
 import { installReconnectHashAudit, readReconnectInputTiming } from './reconnect-input-timing.mjs';
 import { PEER_TIMING } from '../web/src/peer-connection.ts';
 import { resyncOffEvidence } from './resync-off-evidence.mjs';
+import { sameResyncSidecars, socketFollowUpEvidence, verifyResyncSidecars } from './resync-sidecar-evidence.mjs';
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { arrivalWindow, certifyArrivalPair, validateArrivalManifest } from './paired-arrivals.mjs';
+import { prepareCoreReceipt } from './mixed-core-receipt.mjs';
 import {
   frozenRecoveries,
   frozenRecoveryNote,
@@ -725,6 +729,8 @@ import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
 import { chromiumRendererMode } from './chromium-renderer.mjs';
 import { createArrivalDeadlineProbe } from './input-arrival-deadlines.mjs';
+import { wrapNativeExport } from './native-export-probe.mjs';
+import { resyncExtrasProbeInitScript } from './resync-extras-probe.mjs';
 import { installMixedBattleInput } from './mixed-battle-input.mjs';
 import { watchCompositedFrames } from './composited-frames.mjs';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
@@ -733,7 +739,12 @@ import { checkFightReturn, installFightProbe } from './rb-fight-return.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { createSeededRandom, spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
+import {
+  addDelayTrialPolicy,
+  installDelayTrial,
+  installFixedDelay,
+  startupDelayFixture,
+} from './adaptive-delay-policy.mjs';
 import { compareFastDelivery, networkQualityWindow, outcomeGrade } from './network-quality-windows.mjs';
 import { delayQualityLabel, MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import {
@@ -764,13 +775,19 @@ for (const [name, seed] of Object.entries({ NETWORK_SEED, BATTLE_SEED })) {
   }
 }
 const NETWORK_BASELINE = process.env.NETWORK_BASELINE === '1';
-const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1';
+const rampsOnly = process.env.BENCH_MIXED_BATTLE === 'ramps';
+const mixedBattle = process.env.BENCH_MIXED_BATTLE === '1' || rampsOnly;
 if (mixedBattle && (!NETWORK_BASELINE || BATTLE_SEED === null))
   throw new Error('Mixed battle inputs require a seeded network baseline');
 const benchNeural = process.env.BENCH_NEURAL_PREDICTION === '1';
 if (benchNeural && !NETWORK_BASELINE) throw new Error('Predictor comparisons require a loopback network baseline');
+const legacyQualityScript = NETWORK_BASELINE && buildQualityObserver();
 if (NETWORK_BASELINE && !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname)) {
   throw new Error('NETWORK_BASELINE requires a loopback server');
+}
+const BENCH_MIXED_CORE = process.env.BENCH_MIXED_CORE === '1';
+if (BENCH_MIXED_CORE && (!NETWORK_BASELINE || MODE !== 'rollback')) {
+  throw new Error('BENCH_MIXED_CORE needs a loopback Rollback network baseline');
 }
 const BENCH_QUALITY_SHADOW = process.env.BENCH_QUALITY_SHADOW === '1';
 if (BENCH_QUALITY_SHADOW && (!NETWORK_BASELINE || MODE !== 'rollback')) {
@@ -778,6 +795,39 @@ if (BENCH_QUALITY_SHADOW && (!NETWORK_BASELINE || MODE !== 'rollback')) {
 }
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 if (BENCH_PACKET_RELAY && !NETWORK_BASELINE) throw new Error('BENCH_PACKET_RELAY needs a loopback network baseline');
+const arrivalMode = process.env.BENCH_PAIRED_ARRIVALS;
+const arrivalSlack = Number(process.env.BENCH_ARRIVAL_SLACK || 0);
+let arrivalManifest = null;
+let expectedArrivalStart = null;
+let completedArrivalReceipt = null;
+const receiptDigest = (text) => createHash('sha256').update(text).digest('hex');
+if (arrivalMode) {
+  if (!NETWORK_BASELINE || !BENCH_PACKET_RELAY || !mixedBattle || MODE !== 'rollback')
+    throw new Error('Paired arrivals require a loopback mixed-input Rollback relay trial');
+  if (
+    !Number.isInteger(arrivalSlack) ||
+    arrivalSlack < 0 ||
+    arrivalSlack > 8 ||
+    (arrivalMode === 'record' && arrivalSlack)
+  )
+    throw new Error('Arrival slack must be 0–8 frames and applies only to replay');
+  if (arrivalMode !== 'record') {
+    const stat = fs.statSync(arrivalMode);
+    if (!stat.isFile() || stat.size > 65536) throw new Error('Expected a local arrival manifest under 64 KiB');
+    const text = fs.readFileSync(arrivalMode, 'utf8');
+    arrivalManifest = validateArrivalManifest(JSON.parse(text));
+    expectedArrivalStart = JSON.parse(
+      fs.readFileSync(path.join(path.dirname(arrivalMode), 'arrival-start.json'), 'utf8'),
+    );
+    if (
+      !expectedArrivalStart ||
+      expectedArrivalStart.version !== 1 ||
+      expectedArrivalStart.seed !== BATTLE_SEED ||
+      expectedArrivalStart.receiptSha256 !== receiptDigest(text)
+    )
+      throw new Error('Missing or mismatched arrival start-state receipt');
+  }
+}
 const BENCH_PRESENTATION_TIMING = process.env.BENCH_PRESENTATION_TIMING === '1';
 if (BENCH_PRESENTATION_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_PRESENTATION_TIMING needs a loopback Rollback network baseline');
@@ -790,6 +840,9 @@ const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_INPUT_TIMING = process.env.BENCH_INPUT_TIMING === '1';
 if (BENCH_INPUT_TIMING && (!NETWORK_BASELINE || MODE !== 'rollback')) {
   throw new Error('BENCH_INPUT_TIMING needs a loopback Rollback network baseline');
+}
+if (BENCH_INPUT_TIMING && rampsOnly) {
+  throw new Error('BENCH_INPUT_TIMING measures button presses and cannot use BENCH_MIXED_BATTLE=ramps');
 }
 const BENCH_FRAME_DELAY = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 if (
@@ -804,6 +857,19 @@ if (
 }
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
 const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
+const BENCH_PICKER_DELAY = process.env.BENCH_PICKER_DELAY ? Number(process.env.BENCH_PICKER_DELAY) : null;
+if (
+  BENCH_PICKER_DELAY !== null &&
+  (!NETWORK_BASELINE ||
+    MODE !== 'rollback' ||
+    BENCH_FRAME_DELAY !== null ||
+    BENCH_DELAY_POLICY !== null ||
+    !Number.isInteger(BENCH_PICKER_DELAY) ||
+    BENCH_PICKER_DELAY < MIN_FRAME_DELAY ||
+    BENCH_PICKER_DELAY > MAX_FRAME_DELAY)
+) {
+  throw new Error('BENCH_PICKER_DELAY requires an unforced Rollback network baseline and a supported delay');
+}
 if (
   BENCH_DELAY_POLICY !== null &&
   (!['shadow', 'apply', 'browser-shadow'].includes(BENCH_DELAY_POLICY) ||
@@ -818,6 +884,7 @@ if (BENCH_DELAY_FIXTURE && BENCH_DELAY_POLICY !== 'shadow' && BENCH_DELAY_POLICY
 }
 const BENCH_TRANSPORT = process.env.BENCH_TRANSPORT || null;
 const FAST_LOSS_RATE = Number(process.env.BENCH_FAST_LOSS_RATE || 0);
+const BENCH_REORDER_FAST = process.env.BENCH_REORDER_FAST === '1';
 const FAST_BURST_LENGTH = Number(process.env.BENCH_FAST_BURST_LENGTH || 1);
 const ORDERED_HOLD_EVERY = Number(process.env.BENCH_ORDERED_HOLD_EVERY || 0);
 const ORDERED_HOLD_MS = Number(process.env.BENCH_ORDERED_HOLD_MS || 0);
@@ -1714,97 +1781,6 @@ const recordEventsInitScript = () => {
   });
 };
 
-// Every run, both pages: what a resync leaves out of kn_sync_read. Each
-// kn_sync_read records the page's hidden state as it is read (the 18 packed
-// words, kn_get_hidden_state_fingerprint, and a hash of the RSP HLE state),
-// by the core's frame; each kn_set_frame that follows a kn_sync_write (the
-// end of a resync's apply step, applySyncState) records the same, by the
-// frame set, before any frame runs. The run compares the guest's with the
-// host's read for that frame (resyncExtras in summary.json).
-const resyncExtrasProbeInitScript = () => {
-  const P = { reads: [], applies: [], wrapped: false, modules: 0 };
-  const seen = new WeakSet();
-  window.__knResyncExtras = P;
-  const hiddenOf = (m) => {
-    const out = { fp: m._kn_get_hidden_state_fingerprint?.() ?? null, words: null, hle: null, hleBytes: 0 };
-    if (m._kn_pack_hidden_state_impl) {
-      const ptr = m._malloc(18 * 4);
-      m._kn_pack_hidden_state_impl(ptr);
-      out.words = Array.from(new Uint32Array(m.HEAPU32.buffer, ptr, 18));
-      m._free(ptr);
-    }
-    const size = m._kn_hle_state_size?.() ?? 0;
-    if (size > 0 && m._kn_hle_save_to) {
-      const ptr = m._malloc(size);
-      m._kn_hle_save_to(ptr);
-      const bytes = new Uint8Array(m.HEAPU8.buffer, ptr, size);
-      let h = 2166136261;
-      for (let i = 0; i < size; i++) h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
-      m._free(ptr);
-      out.hle = h.toString(16);
-      out.hleBytes = size;
-    }
-    if (window.__knReadFight) out.fight = window.__knReadFight();
-    return out;
-  };
-  const wrap = () => {
-    const m = window.EJS_emulator?.gameManager?.Module;
-    if (!m?._kn_sync_read || !m._kn_sync_write || !m._kn_set_frame || !m._kn_get_frame || seen.has(m)) return;
-    seen.add(m);
-    P.modules++;
-    // Emscripten's export on Module is a stub that, on its first call, puts
-    // the export it stands for in its own place, over any wrapper around it.
-    // A change made during the inner call is that: the wrapper calls the new
-    // export from then on and puts back what was there before the call (this
-    // wrapper, or one another script put over it).
-    const around = (name, body) => {
-      let inner = m[name];
-      const self = Object.assign(
-        function (...args) {
-          const before = m[name];
-          const result = body((...a) => inner.apply(this, a), args);
-          if (m[name] !== before) {
-            inner = m[name];
-            m[name] = before;
-          }
-          return result;
-        },
-        { knResyncProbe: true },
-      );
-      m[name] = self;
-    };
-    around('_kn_sync_read', (call, args) => {
-      const n = call(...args);
-      if (n > 0) {
-        const read = { frame: m._kn_get_frame(), ...hiddenOf(m) };
-        P.reads.push(read);
-        if (read.fight) window.__knSavedFight?.(read.frame, read.fight);
-      }
-      return n;
-    });
-    let wrote = false;
-    around('_kn_sync_write', (call, args) => {
-      const r = call(...args);
-      wrote = r === 0;
-      return r;
-    });
-    around('_kn_set_frame', (call, args) => {
-      if (wrote) P.applies.push({ frame: args[0], ...hiddenOf(m) });
-      const audit = wrote && window.__tp?.captureReconnectRewind;
-      const before = audit ? m._kn_get_frame() : null;
-      wrote = false;
-      const result = call(...args);
-      if (audit && m._kn_get_frame() === args[0]) audit(before, args[0]);
-      return result;
-    });
-    P.wrapped = true;
-  };
-  // Again for each new Module the page makes (a core restarted mid-match).
-  setInterval(wrap, 50);
-  // At the end: is the page's Module still the one wrapped last?
-  P.stillWrapped = () => !!window.EJS_emulator?.gameManager?.Module?._kn_sync_read?.knResyncProbe;
-};
-
 // RESYNC_ONE_BACK / RESYNC_SAME_FRAME (guest page only): lands the resync
 // answer one frame behind the guest's counter, or on the frame it is on after
 // kn_pre_tick saved it. Inert until the run calls start(). Each pause has a
@@ -1994,15 +1970,25 @@ const resyncOneBackInitScript = () => {
   });
 };
 
+const mixedCoreReceipts = BENCH_MIXED_CORE
+  ? {
+      host: await prepareCoreReceipt(process.env.BENCH_HOST_CORE_URL, process.env.BENCH_HOST_ARCHIVE_SHA),
+      guest: await prepareCoreReceipt(process.env.BENCH_GUEST_CORE_URL, process.env.BENCH_GUEST_ARCHIVE_SHA),
+    }
+  : null;
 const mkPage = async (
   browser,
   name,
   { throttleHz = 0, throttleDisplay = false, hidden = false, suspendAudio = false, resyncOneBack = false } = {},
 ) => {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  if (legacyQualityScript) await ctx.addInitScript({ content: legacyQualityScript });
   if (BENCH_ARRIVAL_DEADLINES) {
-    await ctx.addInitScript({ content: `window.__knArrivalDeadlines = (${createArrivalDeadlineProbe});` });
+    await ctx.addInitScript({
+      content: `window.__knArrivalDeadlines = () => (${createArrivalDeadlineProbe})(${MIN_FRAME_DELAY});`,
+    });
   }
+  if (mixedCoreReceipts) await mixedCoreReceipts[name].install(ctx);
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(name)});`,
@@ -2020,7 +2006,11 @@ const mkPage = async (
     kbps: LINK_KBPS,
     seed: NETWORK_SEED === null ? null : (NETWORK_SEED + Number(name === 'guest')) >>> 0,
     measureArrival: NETWORK_BASELINE,
+    pairedArrivals: arrivalMode
+      ? { ...arrivalWindow, rows: arrivalManifest?.[name] ?? null, slack: arrivalSlack, slot: name === 'host' ? 1 : 0 }
+      : null,
     forceRelay: BENCH_PACKET_RELAY,
+    reorderFast: BENCH_REORDER_FAST,
     inputFault: INPUT_FAULT
       ? {
           seed: (NETWORK_SEED ^ 0x517c6f21) + Number(name === 'guest'),
@@ -2033,7 +2023,7 @@ const mkPage = async (
   });
   if (BATTLE_SEED !== null) {
     const seed = (BATTLE_SEED + Number(name === 'guest')) >>> 0;
-    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, seed);
+    if (mixedBattle) await ctx.addInitScript(installMixedBattleInput, { seed, rampsOnly });
     await ctx.addInitScript({ content: `window.__knBattleRandom = (${createSeededRandom})(${seed});` });
   }
   if (throttleHz) await ctx.addInitScript(throttleInitScript, { hz: throttleHz, display: throttleDisplay });
@@ -2043,7 +2033,7 @@ const mkPage = async (
   // Every run: the observers' client events are counted from these.
   await ctx.addInitScript(recordEventsInitScript);
   if (process.env.FIGHT_RETURN_CHECK === '1') await ctx.addInitScript(installFightProbe);
-  await ctx.addInitScript(resyncExtrasProbeInitScript);
+  await ctx.addInitScript({ content: `(${resyncExtrasProbeInitScript})(${wrapNativeExport});` });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name}] pageerror ${e.message}`));
   if (DROP_PEER_MS && name === 'guest') {
@@ -2146,7 +2136,12 @@ if (BENCH_QUALITY_SHADOW) {
     page.on('websocket', (socket) => socket.on('framesent', (frame) => check(frame.payload)));
   }
 }
-const HOST_QUERY = QUERY + QUALITY_QUERY + (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
+// Keep native replay open for multiple callbacks in the socket deferral case.
+const HOST_QUERY =
+  (SYNC_FOLLOW_UP === 'owed' ? '&replayBurst=1' : '') +
+  QUERY +
+  QUALITY_QUERY +
+  (LOSE_INPUTS_BEFORE_FALLBACK ? '&knDiag' : '');
 let shadowInOutgoingPayload = false;
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const checkPayload = (payload) => {
@@ -2183,6 +2178,15 @@ await host.waitForSelector('#start-btn:not([disabled])', { timeout: 60000 });
 // only fills the picker until the room's first update, which carries the
 // room's own mode (rollback for a new room).
 await host.selectOption('#mode-select', MODE);
+if (BENCH_PICKER_DELAY !== null) {
+  for (const page of [host, guest]) {
+    const closed = page.locator('details:not([open]):has(> #delay-picker) > summary');
+    if (await closed.count()) await closed.click();
+    await page.locator('#delay-auto').uncheck();
+    await page.locator('#delay-select').selectOption(String(BENCH_PICKER_DELAY));
+    await page.waitForFunction((delay) => window.getDelayPreference() === delay, BENCH_PICKER_DELAY);
+  }
+}
 await host.waitForSelector('#start-btn:not([disabled])', { timeout: 20000 });
 ROM_HASH = (await host.evaluate(() => window.KNState?.romHash)) || '';
 if (!MENU_AUTOPILOT) {
@@ -2206,12 +2210,7 @@ if (SYNC_FOLLOW_UP === 'direct') await host.evaluate(() => (window._knTransportO
 if (BENCH_TRANSPORT !== null) {
   await host.evaluate((transport) => (window._knTransportOverride = transport), BENCH_TRANSPORT);
 }
-if (BENCH_FRAME_DELAY !== null) {
-  await host.evaluate((delay) => {
-    const current = window.KNCore.delayAtStart;
-    window.KNCore.delayAtStart = (saved, negotiated) => current(saved, negotiated > 0 ? delay : negotiated);
-  }, BENCH_FRAME_DELAY);
-}
+if (BENCH_FRAME_DELAY !== null) await installFixedDelay(host, BENCH_FRAME_DELAY);
 if (BENCH_DELAY_POLICY === 'browser-shadow') {
   const missingOrRecorded = await host.evaluate(() => window.knDelayShadow?.(true) !== null);
   if (missingOrRecorded) throw new Error('Loopback delay shadow is unavailable or retained an older result');
@@ -2478,6 +2477,7 @@ const install = async (p, role) => {
           return {
             rtt: { samples: samples.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95) },
             delay: hud.delay,
+            fastJitterOvertakes: window.__knLink?.stats.byLabel['rollback-input']?.reordered ?? 0,
             rollbacks: info.rollback?.rollbacks ?? null,
             failedRollbacks: hud.failedRollbacks,
             resyncs: info.resyncCount,
@@ -2489,9 +2489,12 @@ const install = async (p, role) => {
         W.fpsWindowStart = { f: W.lastR ?? frameNow(), t: performance.now() };
         window.__knBenchmarkExecution?.arm();
         W.networkStart = W.networkSnapshot?.();
-        if (W.networkStart) rb.startGameplayQualityWindow?.(W.fpsWindowStart.t);
+        if (W.networkStart) {
+          W.finishQuality?.(W.fpsWindowStart.t);
+          W.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, W.fpsWindowStart.t);
+        }
         W.arrivalDelay = W.networkStart?.delay;
-        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms);
+        W.arrivalDeadlines?.arm(W.networkStart?.rtt.p50Ms, W.arrivalDelay);
         W.inputTiming = window.__knLocalInputTiming?.(role === 'host' ? 0 : 1);
         if (!faultAfterObservation) window.__knLink.armInputFault?.();
         window.__knLink.inputArrival?.arm();
@@ -2651,12 +2654,15 @@ const install = async (p, role) => {
           }
           return inp;
         }
-        if (W.inBattleAt < 0) W.inBattleAt = f;
+        if (W.inBattleAt < 0) {
+          W.inBattleAt = f;
+          window.__knPairedArrivals?.start(f);
+        }
         // SYNC_FOLLOW_UP: the test sets this page's input itself for a while.
         if (window.__knInputOverride) return window.__knInputOverride(f);
         if (window.__knMixedBattleInput) {
           const input = window.__knMixedBattleInput(f - W.inBattleAt);
-          W.inputTiming?.observe(f, (input.buttons & 1) !== 0);
+          W.inputTiming?.observe(f, input.buttons);
           return input;
         }
         if (f >= until) {
@@ -2670,25 +2676,32 @@ const install = async (p, role) => {
           } else if (r < 0.8) held.ly = -70;
           until = f + 8 + ((battleRandom() * 40) | 0);
         }
-        W.inputTiming?.observe(f, (held.buttons & 1) !== 0);
+        W.inputTiming?.observe(f, held.buttons);
         return held;
       };
       const m = window.EJS_emulator.gameManager.Module;
+      window.__knPairedArrivals?.observeNative(m, window.__knWrapNativeExport);
       W.arrivalDeadlines = window.__knArrivalDeadlines?.();
       if (W.arrivalDeadlines) {
-        const feed = m._kn_feed_input;
-        const remoteSlot = role === 'host' ? 1 : 0;
-        m._kn_feed_input = function (slot, frame, ...input) {
-          const result = feed.call(this, slot, frame, ...input);
-          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now());
+        window.__knWrapNativeExport(m, '_kn_pre_tick', (call, args) => {
+          const result = call(...args);
+          // Native result zero has just selected inputs for this normal tick.
+          if (result === 0 && Number.isInteger(W.arrivalDelay)) {
+            W.arrivalDeadlines.forward(m._kn_get_frame() - W.arrivalDelay, performance.now());
+          }
           return result;
-        };
+        });
+        const remoteSlot = role === 'host' ? 1 : 0;
+        window.__knWrapNativeExport(m, '_kn_feed_input', (call, args) => {
+          const result = call(...args);
+          const [slot, frame] = args;
+          if (slot === remoteSlot) W.arrivalDeadlines.arrival(frame, performance.now(), result);
+          return result;
+        });
       }
       const post = m._kn_post_tick;
       m._kn_post_tick = function (...a) {
-        const forward = W.arrivalDeadlines && Number.isInteger(W.arrivalDelay) && m._kn_get_replay_depth() === 0;
         const r = post.apply(this, a);
-        if (forward) W.arrivalDeadlines.forward(r - 1 - W.arrivalDelay, performance.now());
         const idle = (m._kn_get_replay_depth?.() ?? 0) === 0;
         // The page's own lag, max + 1 of the window its engine was armed
         // with (tests/hash-lag.mjs says why); null until it is armed.
@@ -3245,33 +3258,23 @@ if (inBattle) {
         `SYNC_FOLLOW_UP=socket: attempt ${syncFollowUp.attempts}: socket request ${asked ? 'sent' : 'not sent'}`,
       );
       await host.waitForTimeout(8000);
+      const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
       const hostLines = linesAfter(await syncLogOf(host), syncFollowUp.hostAt.seq);
-      const received = hostLines.findIndex((l) => /received socket sync-request-full/.test(l));
       // Reached, on any engine: after the host took the socket answer's state
       // at F, a replay starts at or before F and rewrites it. With the fix the
       // host also logs SYNC-FOLLOW-UP-NEEDED; without it nothing is watched,
       // so only the replay shows it. Stopping on it keeps that answer the last
       // one applied, where the frames compared start: an engine without the
       // fix then shows the split instead of trying again past it.
-      const tail = received < 0 ? [] : hostLines.slice(received);
-      const read = tail.findIndex((l) => /host kn_sync_read:/.test(l));
-      const takenAt = read < 0 ? NaN : Number((tail[read].split('\t')[2] || '').replace('f=', ''));
+      syncFollowUp.socketReceiveSeq = record?.receiveSeq ?? null;
+      const socketEvidence = socketFollowUpEvidence(hostLines, syncFollowUp.socketReceiveSeq);
       // `owed`: reached once the request was delivered with a replay in
-      // flight (any engine records it), so the answer's state was taken
-      // with a correction owed.
-      const record = await host.evaluate((n) => window.__knSocketRequestsHeld[n] ?? null, heldBefore);
+      // flight (any engine records it). A safe host waits before answering.
       syncFollowUp.releasedInReplay = (record?.replayDepth ?? 0) > 0;
+      syncFollowUp.socketRequestId = record?.requestId ?? null;
       syncFollowUp.watched = owedMode
-        ? received >= 0 && syncFollowUp.releasedInReplay
-        : received >= 0 &&
-          (tail.some((l) => /SYNC-FOLLOW-UP-NEEDED /.test(l)) ||
-            tail
-              .slice(read + 1)
-              .some(
-                (l) =>
-                  /C-REPLAY start: depth=[1-9]/.test(l) &&
-                  Number((l.split('\t')[2] || '').replace('f=', '')) <= takenAt,
-              ));
+        ? socketEvidence.received >= 0 && syncFollowUp.releasedInReplay
+        : socketEvidence.reached;
       await guest.evaluate((n) => {
         window.__knReleaseInputs();
         window.__knInputOverride = () => n;
@@ -3284,7 +3287,7 @@ if (inBattle) {
         `SYNC_FOLLOW_UP=${SYNC_FOLLOW_UP}: ` +
           (owedMode
             ? syncFollowUp.watched
-              ? 'the request was answered with a replay in flight'
+              ? 'the request reached the host during replay'
               : 'no replay in flight when the request was delivered; trying again'
             : syncFollowUp.watched
               ? 'a replay rewrote the frame the socket answer was taken at'
@@ -4025,12 +4028,24 @@ if (inBattle) {
       await Promise.all([host, guest].map((page) => page.evaluate(() => window.__knLink.armInputFault())));
     }
     await host.waitForTimeout(halfBattleMs);
+  } else if (arrivalMode) {
+    await Promise.race(
+      [host, guest].map((page) =>
+        page
+          .waitForFunction(() => window.__knPairedArrivals.problem(), null, {
+            timeout: BATTLE_SECONDS * 1000,
+            polling: 100,
+          })
+          .catch((err) => {
+            if (err.name !== 'TimeoutError') throw err;
+          }),
+      ),
+    );
   } else {
     await host.waitForTimeout(BATTLE_SECONDS * 1000);
   }
 }
 
-const compositedFrames = await finishCompositor?.();
 const collect = (p, VISUAL_CHECK) =>
   p.evaluate((VISUAL_CHECK) => {
     const delayShadow = window.knDelayShadow?.();
@@ -4038,7 +4053,8 @@ const collect = (p, VISUAL_CHECK) =>
       f: window.__tp.lastR ?? window.NetplayRollback.getHudCounters().currentFrame,
       t: performance.now(),
     };
-    const gameplayQuality = window.NetplayRollback.getGameplayQuality?.();
+    const gameplayQuality =
+      window.__tp.finishQuality?.(fpsWindowEnd.t) ?? window.NetplayRollback.getGameplayQuality?.();
     const m = window.EJS_emulator.gameManager.Module;
     let visual = null;
     if (VISUAL_CHECK) {
@@ -4097,20 +4113,18 @@ const collect = (p, VISUAL_CHECK) =>
       fpsWindowEnd,
       executionTiming: window.__knBenchmarkExecution?.stop(),
       presentationTiming,
-      inputTiming: window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay) ?? null,
+      inputTiming:
+        window.__tp.inputTiming?.summarize(sync, window.NetplayRollback.getHudCounters().delay, fpsWindowEnd.f) ?? null,
       networkBaseline: networkStart
         ? {
             start: networkStart,
             gameplayQuality,
-            qualityPingMs: window.NetplayRollback.getHudCounters().pingMs,
-            // A release predating GQI can use the same meter if its diagnostic
-            // ring still covers the complete battle window.
-            legacyQualityTicks:
-              !window.NetplayRollback.getGameplayQuality &&
-              window.__knTickProfile?.[0]?.at <= window.__tp.fpsWindowStart.t
-                ? profileSamples
-                : null,
-            arrivalDeadlines: window.__tp.arrivalDeadlines?.summary(),
+            arrivalDeadlines:
+              window.__tp.arrivalDeadlines?.summary() ??
+              (window.__tp.arrivalDeadlines && {
+                scored: 0,
+                incomplete: window.__tp.arrivalDeadlines.incompleteReason(),
+              }),
             end: window.__tp.networkSnapshot(),
             profile: profileSamples.length ? window.knTickProfileSummary(profileSamples.length) : null,
             replaySteps: profileSamples.reduce((steps, tick) => steps + (tick.burstSteps ?? 0), 0),
@@ -4158,7 +4172,22 @@ const collect = (p, VISUAL_CHECK) =>
       visual,
     };
   }, VISUAL_CHECK);
-const [H, G] = await Promise.all([collect(host, VISUAL_CHECK), collect(guest, VISUAL_CHECK)]);
+// Latch both peer windows at battle end; deferred PNG decoding can take several seconds.
+const [H, G, compositedFrames] = await Promise.all([
+  collect(host, VISUAL_CHECK),
+  collect(guest, VISUAL_CHECK),
+  finishCompositor?.(),
+]);
+if (mixedCoreReceipts) {
+  const [hostReceipt, guestReceipt] = await Promise.all([
+    mixedCoreReceipts.host.verify(host),
+    mixedCoreReceipts.guest.verify(guest),
+  ]);
+  fs.writeFileSync(
+    OUT + '/mixed-core-receipts.json',
+    JSON.stringify({ host: hostReceipt, guest: guestReceipt }, null, 2),
+  );
+}
 const executionTiming = await finishExecutionTrace?.(H.executionTiming, G.executionTiming);
 const browserQualityShadow = BENCH_QUALITY_SHADOW
   ? {
@@ -4699,7 +4728,16 @@ const resyncOneBackReport = (() => {
 const resyncExtrasReport = (() => {
   const reads = H.resyncExtras?.reads ?? [];
   const applies = G.resyncExtras?.applies ?? [];
-  const same = (r, a) => r.fp === a.fp && r.hle === a.hle && JSON.stringify(r.words) === JSON.stringify(a.words);
+  let required = null;
+  if (RESYNC_FAULT) {
+    const lines = linesAfter(G.sync, resyncOneBack.guestAt?.seq ?? Infinity);
+    required = verifyResyncSidecars(reads, applies, lines, 'dc', 1);
+  } else if (SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed') {
+    const lines = linesAfter(G.sync, syncFollowUp.guestAt?.seq ?? Infinity);
+    const request = lines.findIndex((line) => /sent socket sync-request-full to host/.test(line));
+    const minimum = SYNC_FOLLOW_UP === 'owed' ? 1 : 2;
+    required = verifyResyncSidecars(reads, applies, request < 0 ? [] : lines.slice(request), 'socket', minimum);
+  }
   const compared = [];
   const unmatched = [];
   for (const a of applies) {
@@ -4708,10 +4746,10 @@ const resyncExtrasReport = (() => {
       unmatched.push(a.frame);
       continue;
     }
-    const r = atFrame.find((x) => same(x, a)) ?? atFrame.at(-1);
+    const r = atFrame.find((x) => sameResyncSidecars(x, a)) ?? atFrame.at(-1);
     compared.push({
       frame: a.frame,
-      equal: same(r, a),
+      equal: sameResyncSidecars(r, a),
       fp: r.fp === a.fp ? null : { host: r.fp, guest: a.fp },
       hle: r.hle === a.hle ? null : { host: r.hle, guest: a.hle },
       words: (r.words ?? []).flatMap((w, i) => (w === a.words?.[i] ? [] : [{ i, host: w, guest: a.words?.[i] }])),
@@ -4727,6 +4765,7 @@ const resyncExtrasReport = (() => {
     compared: compared.length,
     unmatched,
     mismatched: compared.filter((c) => !c.equal),
+    required,
   };
 })();
 // DESYNC_GUEST holds its change for 3 s. A rollback in that time re-runs
@@ -5221,14 +5260,9 @@ const networkBaselineOf = (peer, fps) => {
       ? end[name] - start[name]
       : null;
   const windowMs = peer.fpsWindowEnd.t - peer.fpsWindowStart.t;
-  let gameplayQuality = peer.networkBaseline.gameplayQuality;
-  if (peer.networkBaseline.legacyQualityTicks) {
-    const meter = createGameplayQuality(peer.fpsWindowStart.t);
-    for (const tick of peer.networkBaseline.legacyQualityTicks) meter.record(tick, tick.at);
-    gameplayQuality = meter.summary(peer.fpsWindowEnd.t, peer.networkBaseline.qualityPingMs);
-  }
   return {
     ...(BENCH_ARRIVAL_DEADLINES && { arrivalDeadlines: peer.networkBaseline.arrivalDeadlines }),
+    fastJitterOvertakes: BENCH_REORDER_FAST ? delta('fastJitterOvertakes') : undefined,
     rttStart: start.rtt,
     rttEnd: end.rtt,
     delayFrames: end.delay,
@@ -5238,7 +5272,7 @@ const networkBaselineOf = (peer, fps) => {
     arrivalGaps,
     windowMs,
     gameFps: fps,
-    gameplayQuality: gameplayQuality ?? null,
+    gameplayQuality: peer.networkBaseline.gameplayQuality ?? null,
     rollbacks: delta('rollbacks'),
     failedRollbacks: delta('failedRollbacks'),
     resyncs: delta('resyncs'),
@@ -5408,6 +5442,74 @@ if (NETWORK_BASELINE) {
       [host, guest].map((page) => page.evaluate(() => window.__knMixedBattleReport())),
     );
     summary.networkBaseline.mixedBattle = { host: hostTape, guest: guestTape };
+    if (rampsOnly) summary.networkBaseline.inputPattern = 'ramps';
+  }
+  if (arrivalMode) {
+    const reports = await Promise.all(
+      [host, guest].map((page) =>
+        page.evaluate(() => {
+          const report = window.__knPairedArrivals.finish();
+          const h = window.__tp.hashes[report.origin];
+          return { ...report, start: h ? [report.origin, h[0], h[2]] : null };
+        }),
+      ),
+    );
+    const peers = { host: reports[0], guest: reports[1] };
+    const verdict = certifyArrivalPair(peers, expectedArrivalStart, BATTLE_SEED);
+    const tapes = summary.networkBaseline.mixedBattle;
+    const identity = {
+      networkSeed: NETWORK_SEED,
+      latencyMs: LAT,
+      jitterMs: JITTER,
+      linkKbps: LINK_KBPS,
+      reorderFast: BENCH_REORDER_FAST,
+      fastLossRate: FAST_LOSS_RATE,
+      fastBurstLength: FAST_BURST_LENGTH,
+      orderedHoldEvery: ORDERED_HOLD_EVERY,
+      orderedHoldMs: ORDERED_HOLD_MS,
+      delay: BENCH_FRAME_DELAY,
+      transport: BENCH_TRANSPORT,
+      nativeRenderer: CHROMIUM_GPU,
+      guestCpuRate: BENCH_GUEST_CPU_RATE,
+      hostInputs: tapes.host.sha256,
+      guestInputs: tapes.guest.sha256,
+    };
+    let qualification = verdict;
+    if (verdict.eligible) {
+      if (
+        battleCoverage !== 1 ||
+        gpMis ||
+        gsMis ||
+        [summary.networkBaseline.host, summary.networkBaseline.guest].some((p) => p.resyncs || p.failedRollbacks)
+      )
+        qualification = { eligible: false, reason: 'incomplete-integrity' };
+      else if (
+        [tapes.host, tapes.guest].some((t) => t.observed !== 600) ||
+        (expectedArrivalStart && JSON.stringify(identity) !== JSON.stringify(expectedArrivalStart.workload))
+      )
+        qualification = { eligible: false, reason: 'different-workload' };
+      else {
+        const receipt = validateArrivalManifest({ version: 1, host: peers.host.rows, guest: peers.guest.rows });
+        const text = JSON.stringify(receipt);
+        completedArrivalReceipt = {
+          text,
+          start: { ...verdict.start, workload: identity, receiptSha256: receiptDigest(text) },
+        };
+      }
+    }
+    summary.networkBaseline.pairedArrivals = {
+      ...qualification,
+      mode: arrivalManifest ? 'replay' : 'record',
+      slack: arrivalSlack,
+      sourceSha256: expectedArrivalStart?.receiptSha256 ?? null,
+      receiptSha256: completedArrivalReceipt?.start.receiptSha256 ?? null,
+      peers: Object.fromEntries(
+        Object.entries(peers).map(([role, p]) => [
+          role,
+          { firstFeeds: p.rows.length, failure: p.failure, start: p.start },
+        ]),
+      ),
+    };
   }
   if (compositedFrames) summary.networkBaseline.compositedFrames = compositedFrames;
   if (packetRelayPaths) summary.networkBaseline.packetRelayPaths = packetRelayPaths;
@@ -6097,16 +6199,46 @@ const syncFollowUpReport = (() => {
   );
   // With `socket`, the answer under test is the one to the socket request.
   const viaSocket = SYNC_FOLLOW_UP === 'socket' || SYNC_FOLLOW_UP === 'owed';
-  const socketReceived = viaSocket ? at(hostLines, /received socket sync-request-full/) : 0;
-  const watch = socketReceived < 0 ? -1 : at(hostLines, /SYNC-FOLLOW-UP-WATCH /, socketReceived);
+  const socketEvidence = viaSocket ? socketFollowUpEvidence(hostLines, syncFollowUp.socketReceiveSeq ?? null) : null;
+  const socketReceived = socketEvidence?.received ?? 0;
+  const watch = socketEvidence?.watch ?? at(hostLines, /SYNC-FOLLOW-UP-WATCH /);
   const after = (re) => (watch < 0 ? -1 : at(hostLines, re, watch));
-  const needed = after(/SYNC-FOLLOW-UP-NEEDED /);
-  const skipped = after(/SYNC-FOLLOW-UP-SKIPPED /);
+  const needed = viaSocket ? (socketEvidence.needed ?? -1) : after(/SYNC-FOLLOW-UP-NEEDED /);
+  const skipped = viaSocket ? (socketEvidence.skipped ?? -1) : after(/SYNC-FOLLOW-UP-SKIPPED /);
   // The watch is logged as its state is taken, just after its dispatch: a
   // dispatch after it is the follow-up.
   const followUpDispatch = after(viaSocket ? /coord sync dispatch: .*over the socket/ : /coord sync dispatch: /);
   const applied = recoveryAsk < 0 ? [] : guestLines.slice(recoveryAsk).filter((l) => /sync #\d+ applied/.test(l));
   const ticking = syncFollowUp.framesAfter >= 10;
+  let socketReplay;
+  if (SYNC_FOLLOW_UP === 'owed' && socketReceived >= 0 && recoveryAsk >= 0 && syncFollowUp.socketRequestId > 0) {
+    const id = syncFollowUp.socketRequestId;
+    const deferred = at(
+      hostLines,
+      new RegExp(`socket sync deferred through replay: .* request=${id}$`),
+      socketReceived,
+    );
+    const replayDone = deferred < 0 ? -1 : at(hostLines, /C-REPLAY done:/, deferred);
+    const handoff = replayDone < 0 ? -1 : at(hostLines, /socket sync sent .* frame=\d+$/, replayDone);
+    const frame = line(hostLines, handoff)?.match(/ frame=(\d+)$/)?.[1];
+    const ready = at(
+      guestLines,
+      new RegExp(`source=socket, answerFor=${id} newest=${id} endsRequest=true`),
+      recoveryAsk,
+    );
+    const installed =
+      frame == null || ready < 0 ? -1 : at(guestLines, new RegExp(`sync #\\d+ applied \\(frame ${frame} ->`), ready);
+    const reasked = installed >= 0 && guestLines.slice(recoveryAsk + 1, installed).some((l) => /RESYNC-REASK /.test(l));
+    socketReplay = {
+      requestId: id,
+      deferred: line(hostLines, deferred),
+      replayDone: line(hostLines, replayDone),
+      handoff: line(hostLines, handoff),
+      installed: line(guestLines, installed),
+      reasked,
+      passed: syncFollowUp.releasedInReplay && watch > replayDone && installed >= 0 && !reasked,
+    };
+  }
   const passed =
     recoveryAsk >= 0 &&
     watch >= 0 &&
@@ -6114,14 +6246,7 @@ const syncFollowUpReport = (() => {
     (SYNC_FOLLOW_UP === 'same'
       ? needed < 0 && skipped > watch && followUpDispatch < 0 && applied.length >= 1
       : SYNC_FOLLOW_UP === 'owed'
-        ? // Taken with a correction owed: the watch starts changed (owed=1),
-          // so the follow-up goes out over the socket without any input
-          // flagging it, and the guest applies it.
-          syncFollowUp.releasedInReplay &&
-          / owed=1:/.test(hostLines[watch] || '') &&
-          followUpDispatch > watch &&
-          (skipped < 0 || skipped > followUpDispatch) &&
-          applied.length >= 2
+        ? socketReplay?.passed === true
         : needed > watch &&
           followUpDispatch > needed &&
           // The follow-up itself is not skipped. With `direct` a follow-up sent
@@ -6138,6 +6263,7 @@ const syncFollowUpReport = (() => {
     skipped: line(hostLines, skipped),
     followUpDispatch: line(hostLines, followUpDispatch),
     releasedInReplay: syncFollowUp.releasedInReplay ?? null,
+    socketReplay,
     dispatches: hostLines.filter((l) => /coord sync dispatch: |COORD-SYNC-TIMEOUT/.test(l)),
     applied,
     framesAfter: syncFollowUp.framesAfter,
@@ -6228,17 +6354,17 @@ if (RESYNC_FAULT)
         : 'RESYNC_SAME_FRAME: the resync landed on a frame kn_pre_tick had saved and not run:',
     JSON.stringify(resyncOneBackReport),
   );
-// Any applied state whose hidden or HLE state is not the host's fails the
-// run; a mode that forces a resync must also have compared one.
+// Compare every observed pair and require transport-specific evidence from
+// the forced channel and socket scenarios.
 const resyncExtrasFailed =
   resyncExtrasReport.mismatched.length > 0 ||
   !resyncExtrasReport.probed.host ||
   !resyncExtrasReport.probed.guest ||
-  (!!RESYNC_FAULT && resyncExtrasReport.compared === 0);
+  resyncExtrasReport.required?.passed === false;
 console.log(
   resyncExtrasFailed
-    ? "RESYNC-EXTRAS: an applied state left the guest with hidden or HLE state not the host's (or none compared):"
-    : "RESYNC-EXTRAS: every applied state left the guest with the host's hidden and HLE state:",
+    ? 'RESYNC-EXTRAS: sidecar mismatch or missing required evidence:'
+    : 'RESYNC-EXTRAS: observed pairs and required evidence passed:',
   JSON.stringify(resyncExtrasReport),
 );
 const startLostFailed =
@@ -6339,6 +6465,7 @@ const baselineFailed =
       (BENCH_FRAME_DELAY !== null && peer.delayFrames !== BENCH_FRAME_DELAY) ||
       (BENCH_TRANSPORT !== null && peer.transport !== BENCH_TRANSPORT) ||
       (ORDERED_HOLD_MS > 0 && !peer.inputFault?.orderedHeld) ||
+      (BENCH_REORDER_FAST && peer.transport !== 'reliable' && !peer.fastJitterOvertakes) ||
       (FAST_LOSS_RATE > 0 && peer.transport === 'dual' && !peer.inputFault?.fastDropped) ||
       (INPUT_FAULT && BENCH_TRANSPORT === 'reliable' && peer.inputFault?.fastSent !== 0),
   );
@@ -6367,6 +6494,7 @@ const failed =
   (benchNeural && !neuralActivation.every(Boolean)) ||
   executionTimingFailed ||
   inputTimingFailed ||
+  (arrivalMode && !summary.networkBaseline?.pairedArrivals?.eligible) ||
   arrivalDeadlinesFailed ||
   qualityWindowsFailed ||
   packetRelayFailed ||
@@ -6420,4 +6548,11 @@ const failed =
       summary.lockstep.infoMode.host === 'classic' &&
       summary.lockstep.infoMode.guest === 'classic'
     ));
+if (!failed && completedArrivalReceipt) {
+  fs.writeFileSync(path.join(OUT, 'arrival-start.json'), JSON.stringify(completedArrivalReceipt.start), {
+    flag: 'wx',
+    mode: 0o600,
+  });
+  fs.writeFileSync(path.join(OUT, 'arrival-receipts.json'), completedArrivalReceipt.text, { flag: 'wx', mode: 0o600 });
+}
 process.exit(failed ? 1 : 0);

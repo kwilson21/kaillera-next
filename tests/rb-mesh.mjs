@@ -23,6 +23,7 @@
  *   MENU_TIMEOUT_S bounds them (default 1800).
  * BROWSERS: comma-separated Playwright engines in slot order, such as
  *   chromium,webkit,chromium,webkit. Defaults to Chromium for every slot.
+ * SHARED_UPLINK_KBPS caps each player's combined outbound traffic at battle start. LINK_KBPS limits each connection.
  * CHROMIUM_GPU=1: let Chromium use the system GPU instead of forcing SwiftShader.
  * MISSING_RECIPIENT=1 (PLAYERS=3|4): fail recovery to MISSING_RECIPIENT_SLOT
  *   (default last guest, slot 2 or 3). MISSING_RECIPIENT_FAILURES=1|2 defaults
@@ -43,6 +44,9 @@
  *   (INPUT-ASK-PUSH-FOLLOWUP), that settles (`kind=follow-up`), nobody is
  *   dropped, and every guest's hashes match the host's, at least 60 frames
  *   of them after recovery.
+ * SOCKET_FOLLOW_UP=1 (PLAYERS=3): P2 applies a socket snapshot, then P3's
+ *   held input changes it. Require a second socket apply for the same
+ *   request, matching native sidecars, and finalized hashes after recovery.
  * MISSING_RECIPIENT_PERMANENT=1 (PLAYERS=4): fail every transfer on the
  *   original target channel; require three attempts, notified removal, normal
  *   late rejoin and clean post-rejoin hashes. Full historical oracle stays strict.
@@ -195,6 +199,7 @@
  *   KN_URL must reach the same game server from both machines. Use the same
  *   Playwright version on both. The runner uploads KN_ROM to the browsers.
  * BATTLE_SEED fixes the generated battle inputs for repeated comparisons.
+ * BENCH_GAMEPLAY_QUALITY=1 with tickProfile=1 records a GQI v1 battle window for every seeded local player.
  * BENCH_EXECUTION_TIMING=1 with tickProfile=1 uses that seed on each local
  * Chromium link. It records renderer replay CPU and checkpoint capture CPU
  * per player. Setup and battle checkpoint costs use separate windows.
@@ -228,17 +233,28 @@
 import { chromium, webkit } from 'playwright';
 import fs from 'fs';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createExecutionTiming, startExecutionTrace } from './execution-timing.mjs';
 import { requireCurrentBundle } from './bundle-check.mjs';
+import { buildQualityObserver } from './quality-observer-script.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import { addDelayTrialPolicy, installDelayTrial, startupDelayFixture } from './adaptive-delay-policy.mjs';
+import {
+  addDelayTrialPolicy,
+  installDelayTrial,
+  installFixedDelay,
+  startupDelayFixture,
+} from './adaptive-delay-policy.mjs';
 import { catchUpHoleInput } from './directional-input-gate.mjs';
 import { observeCheckpoint } from './checkpoint-observer.mjs';
 import { installNativeInputObserver } from './native-input-observer.mjs';
+import { wrapNativeExport } from './native-export-probe.mjs';
+import { resyncExtrasProbeInitScript } from './resync-extras-probe.mjs';
+import { exerciseSocketFollowUp, reportSocketFollowUp } from './socket-follow-up-mesh.mjs';
 import { appliedForTag, joinHashAgreement, joinInputAgreement, joinStateFrame } from './join-input-check.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
+import { MAX_FRAME_DELAY, MIN_FRAME_DELAY } from '../web/src/play/delay.ts';
 import { heldPredictionAfterReset, reconnectSyncWindow } from './drop-link-check.mjs';
 
 const URL = process.env.KN_URL || 'http://localhost:27888';
@@ -251,9 +267,12 @@ const JOIN_WINDOW = 150;
 const LAT = Number(process.env.LAT || 50);
 const JITTER = Number(process.env.JITTER || 0);
 const LINK_KBPS = Number(process.env.LINK_KBPS || 0);
+const SHARED_UPLINK_KBPS = Number(process.env.SHARED_UPLINK_KBPS || 0);
 const BATTLE_SECONDS = Number(process.env.BATTLE_SECONDS || 45);
 const BATTLE_SEED = process.env.BATTLE_SEED ? Number(process.env.BATTLE_SEED) : null;
+const fixedDelay = process.env.BENCH_FRAME_DELAY ? Number(process.env.BENCH_FRAME_DELAY) : null;
 const BENCH_DELAY_POLICY = process.env.BENCH_DELAY_POLICY || null;
+const BENCH_GAMEPLAY_QUALITY = process.env.BENCH_GAMEPLAY_QUALITY === '1';
 const BENCH_EXECUTION_TIMING = process.env.BENCH_EXECUTION_TIMING === '1';
 const BENCH_PACKET_RELAY = process.env.BENCH_PACKET_RELAY === '1';
 const BENCH_DELAY_FIXTURE = process.env.BENCH_DELAY_FIXTURE === '1';
@@ -265,6 +284,7 @@ const PERMANENT_RECIPIENT = process.env.MISSING_RECIPIENT_PERMANENT === '1';
 const MISSING_RECIPIENT_FAILURES = PERMANENT_RECIPIENT ? 3 : Number(process.env.MISSING_RECIPIENT_FAILURES || 1);
 const FOLLOW_UP_RECIPIENT = process.env.FOLLOW_UP_RECIPIENT === '1';
 const FOLLOW_UP_SLOT = PLAYERS - 1;
+const SOCKET_FOLLOW_UP = process.env.SOCKET_FOLLOW_UP === '1';
 const CATCH_UP_MS = Number(process.env.CATCH_UP_MS || 0);
 const CATCH_UP_SLOT = Number(process.env.CATCH_UP_SLOT || 2);
 const CATCH_UP_HOLE = process.env.CATCH_UP_HOLE === '1';
@@ -333,10 +353,22 @@ if (
     BATTLE_SEED > 0xffffffff)
 )
   fail('BENCH_DELAY_POLICY needs a loopback mesh and an unsigned 32-bit BATTLE_SEED');
-if (BENCH_PACKET_RELAY && !BENCH_DELAY_POLICY) fail('BENCH_PACKET_RELAY needs a loopback delay trial');
+if (BENCH_PACKET_RELAY && !BENCH_DELAY_POLICY && !BENCH_GAMEPLAY_QUALITY)
+  fail('BENCH_PACKET_RELAY needs a loopback delay or gameplay quality trial');
 if (BENCH_DELAY_FIXTURE && !(BENCH_DELAY_POLICY && LATE_JOIN && STARTERS === 2))
   fail('BENCH_DELAY_FIXTURE needs a loopback three-player late-join delay trial');
 if (![2, 3, 4].includes(PLAYERS)) fail(`PLAYERS=${process.env.PLAYERS} invalid: 2, 3, or 4`);
+if (
+  SOCKET_FOLLOW_UP &&
+  (PLAYERS !== 3 ||
+    LATE_JOIN ||
+    MISSING_RECIPIENT ||
+    FOLLOW_UP_RECIPIENT ||
+    CATCH_UP_MS ||
+    RECOVERY_BYSTANDER ||
+    DROP_LINK)
+)
+  fail('SOCKET_FOLLOW_UP requires three starting players and no other recovery fault');
 if (LATE_JOIN && STARTERS < 2) fail('LATE_JOIN requires at least two starting players');
 if (PLAYERS === 2 && (FOLLOW_UP_RECIPIENT || RECOVERY_BYSTANDER || DROP_LINK))
   fail('FOLLOW_UP_RECIPIENT, RECOVERY_BYSTANDER, and DROP_LINK require three or four players');
@@ -352,15 +384,36 @@ if (CANVAS_CADENCE_SLOT !== undefined) {
 const BROWSERS = process.env.BROWSERS?.split(',') ?? Array.from({ length: PLAYERS }, () => 'chromium');
 if (BROWSERS.length !== PLAYERS || BROWSERS.some((name) => name !== 'chromium' && name !== 'webkit'))
   fail('BROWSERS requires one chromium or webkit entry per player');
+const tickProfile = new URLSearchParams(QUERY.replace(/^&/, '')).get('tickProfile') === '1';
 if (
   BENCH_EXECUTION_TIMING &&
   (REMOTE_BROWSER ||
     BROWSERS.some((b) => b !== 'chromium') ||
     !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
-    BATTLE_SEED === null)
+    BATTLE_SEED === null ||
+    !tickProfile)
 ) {
   fail('BENCH_EXECUTION_TIMING needs seeded Chromium players on loopback with tickProfile=1');
 }
+if (
+  BENCH_GAMEPLAY_QUALITY &&
+  (REMOTE_BROWSER ||
+    BATTLE_SEED === null ||
+    !['localhost', '127.0.0.1', '[::1]'].includes(new globalThis.URL(URL).hostname) ||
+    !tickProfile)
+)
+  fail('BENCH_GAMEPLAY_QUALITY requires a local seeded mesh with tickProfile=1');
+if (
+  fixedDelay !== null &&
+  (!BENCH_GAMEPLAY_QUALITY ||
+    BENCH_DELAY_POLICY ||
+    !Number.isInteger(fixedDelay) ||
+    fixedDelay < MIN_FRAME_DELAY ||
+    fixedDelay > MAX_FRAME_DELAY)
+)
+  fail('BENCH_FRAME_DELAY requires a seeded mesh quality trial and a supported input delay');
+const qualityScript = BENCH_GAMEPLAY_QUALITY && buildQualityObserver();
+if (SHARED_UPLINK_KBPS && LINK_KBPS) fail('Choose either a shared sender cap or a per-connection cap');
 if (!!REMOTE_BROWSER !== remoteSlots.size > 0)
   fail('REMOTE_BROWSER and REMOTE_SLOTS are both required for a split-host run');
 if (
@@ -376,7 +429,15 @@ if (SCREEN_SIZE && !/^\d+x\d+$/.test(SCREEN_SIZE))
 if (BATTLE_SEED !== null && !(Number.isInteger(BATTLE_SEED) && BATTLE_SEED >= 0 && BATTLE_SEED <= 0xffffffff)) {
   fail('BATTLE_SEED must be an unsigned 32-bit integer');
 }
-for (const [name, v] of Object.entries({ LAT, JITTER, LINK_KBPS, BATTLE_SECONDS, MENU_TIMEOUT_S, CATCH_UP_MS })) {
+for (const [name, v] of Object.entries({
+  LAT,
+  JITTER,
+  LINK_KBPS,
+  SHARED_UPLINK_KBPS,
+  BATTLE_SECONDS,
+  MENU_TIMEOUT_S,
+  CATCH_UP_MS,
+})) {
   if (!(Number.isFinite(v) && v >= 0)) fail(`${name}=${process.env[name]} invalid: a finite number >= 0`);
 }
 if (
@@ -442,14 +503,16 @@ if (
   );
 fs.mkdirSync(OUT, { recursive: true });
 
-const repoRoot = fileURLToPath(new globalThis.URL('..', import.meta.url));
-await requireCurrentBundle(repoRoot, URL);
+const engineRoot =
+  (BENCH_GAMEPLAY_QUALITY && process.env.KN_BENCH_ENGINE_ROOT) ||
+  fileURLToPath(new globalThis.URL('..', import.meta.url));
+await requireCurrentBundle(engineRoot, URL);
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const verifiedScripts = Object.fromEntries(
   ['/static/dist/kn-core.js', '/static/netplay-rollback.js'].map((path) => [
     path,
-    sha256(fs.readFileSync(new globalThis.URL(`../web${path}`, import.meta.url))),
+    sha256(fs.readFileSync(join(engineRoot, 'web', path.slice(1)))),
   ]),
 );
 
@@ -493,6 +556,7 @@ for (const [name, browser] of browsers) {
 const mkPage = async (slot, browser) => {
   const name = `P${slot + 1}`;
   const ctx = await browser.newContext({ viewport: { width: 960, height: 720 } });
+  if (qualityScript) await ctx.addInitScript({ content: qualityScript });
   if (BENCH_EXECUTION_TIMING) {
     await ctx.addInitScript({
       content: `window.__knBenchmarkExecution = (${createExecutionTiming})(${JSON.stringify(executionRoles[slot])}, true);`,
@@ -502,8 +566,9 @@ const mkPage = async (slot, browser) => {
   await addNetworkInitScript(ctx, {
     lat: LAT,
     jitter: JITTER,
-    kbps: LINK_KBPS,
-    seed: BENCH_DELAY_POLICY || BENCH_EXECUTION_TIMING ? (BATTLE_SEED + slot) >>> 0 : null,
+    kbps: SHARED_UPLINK_KBPS || LINK_KBPS,
+    sharedUplink: SHARED_UPLINK_KBPS > 0,
+    seed: BENCH_DELAY_POLICY || BENCH_EXECUTION_TIMING || BENCH_GAMEPLAY_QUALITY ? (BATTLE_SEED + slot) >>> 0 : null,
     forceRelay: BENCH_PACKET_RELAY,
   });
   if (RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect' && name === 'P1') {
@@ -576,6 +641,8 @@ const mkPage = async (slot, browser) => {
 const pages = [];
 const openPlayer = async (i, beforeNavigate) => {
   const page = await mkPage(i, browsers.get(browserKey(i)));
+  if (SOCKET_FOLLOW_UP && i < 2)
+    await page.addInitScript({ content: `(${resyncExtrasProbeInitScript})(${wrapNativeExport});` });
   const host = i === 0 ? '&host=1&mode=rollback' : '';
   const cadence = String(i) === CANVAS_CADENCE_SLOT ? '&canvasCadence=1' : '';
   await beforeNavigate?.(page);
@@ -610,6 +677,7 @@ const anyFighter = process.env.MENU_AUTOPILOT
   : !!romHash && romHash !== SSB64_US_HASH;
 console.log(`room ${room}: ${STARTERS} players ROM-ready; starting (anyFighter=${anyFighter})`);
 if (BENCH_DELAY_POLICY) await installDelayTrial(host, BENCH_DELAY_POLICY, delayFixture);
+if (fixedDelay !== null) await installFixedDelay(host, fixedDelay);
 await host.click('#start-btn');
 
 // Dismiss the tap-to-start prompt wherever it shows, until every emulator runs.
@@ -705,7 +773,10 @@ const install = async (p, slot) => {
         // then the stick right, held, so its fighter walks where the host's
         // does not.
         if (W.against === 'neutral') return { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-        if (W.against === 'right') return { buttons: 0, lx: 70, ly: 0, cx: 0, cy: 0 };
+        if (W.against === 'right') {
+          W.rightFrom ??= f;
+          return { buttons: 0, lx: 70, ly: 0, cx: 0, cy: 0 };
+        }
         // MISSING_RECIPIENT_PERMANENT: the target walks left and right, never neutral.
         if (W.against === 'pace') return { buttons: 0, lx: Math.floor(f / 30) % 2 ? 70 : -70, ly: 0, cx: 0, cy: 0 };
         if (f >= until) {
@@ -971,15 +1042,35 @@ const recovery = {
 };
 const battleStart = await Promise.all(
   pages.map((page) =>
-    page.evaluate(() => {
-      if (window.__knTickProfile) window.__knTickProfile.length = 0;
-      window.NetplayRollback.resetCanvasCadence();
+    page.evaluate((quality) => {
+      const rb = window.NetplayRollback;
+      // Historical GQI needs the last pre-window tick as its rolling buffer cursor.
+      if (window.__knTickProfile && (!quality || rb.getGameplayQuality)) window.__knTickProfile.length = 0;
+      rb.resetCanvasCadence();
       window.__knBenchmarkExecution?.arm();
-      return { frame: window.__mesh.lastR, at: performance.now() };
-    }),
+      const at = performance.now();
+      window.__knLink?.armSharedUplink?.();
+      window.__mesh.uplinkStart = window.__knLink?.sharedUplink?.();
+      if (quality) {
+        window.__mesh.finishQuality = window.__knLegacyQuality.startWindow(rb, () => window.__knTickProfile, at);
+        window.__mesh.qualityStart = at;
+        const resyncs = rb.getInfo().resyncCount;
+        const failedRollbacks = rb.getHudCounters().failedRollbacks;
+        window.__mesh.qualityRecovery = () => ({
+          resyncs: rb.getInfo().resyncCount - resyncs,
+          failedRollbacks: rb.getHudCounters().failedRollbacks - failedRollbacks,
+        });
+      }
+      return { frame: window.__mesh.lastR, at };
+    }, BENCH_GAMEPLAY_QUALITY),
   ),
 );
 const tBattle = Date.now();
+let socketFault;
+if (SOCKET_FOLLOW_UP) {
+  await host.waitForTimeout(3000);
+  socketFault = await exerciseSocketFollowUp(pages, lastSeq, waitForLine);
+}
 if (MISSING_RECIPIENT) {
   await host.waitForTimeout((BATTLE_SECONDS * 1000) / 3);
   missingRecipient.hostAt = await lastSeq(host);
@@ -1733,39 +1824,61 @@ await host.waitForTimeout(Math.max(0, BATTLE_SECONDS * 1000 - (Date.now() - tBat
 // Collect, then compare every guest with the host.
 const P = await Promise.all(
   pages.map(async (p) => ({
-    ...(await p.evaluate(() => ({
-      checkpoint: window.__meshCheckpoint?.() ?? null,
-      recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
-      battleEnd: { frame: window.__mesh.lastR, at: performance.now() },
-      executionWindow: window.__knBenchmarkExecution?.stop(),
-      tickProfile: window.__knTickProfile?.length ? window.knTickProfileSummary(1200) : null,
-      canvasCadence: window.NetplayRollback.getCanvasCadence(),
-      screenSize: (() => {
-        const options = window.EJS_emulator?.gameManager?.getCoreOptions?.();
-        return options?.match(/^mupen64plus-43screensize\|(\d+x\d+);/m)?.[1] ?? null;
-      })(),
-      nativeInputs: window.__knNativeInputObserver?.export() ?? null,
-      missingRecipientWire: window.__meshMissingRecipient ?? null,
-      rosterHold: window.__meshRosterHold ?? null,
-      missingInputs: window.__meshMissingInputs ?? 0,
-      hashes: { ...(window.__meshDroppedSnapshot?.hashes ?? {}), ...window.__mesh.hashes },
-      rdram: window.__mesh.rdram,
-      dropNotifications: (window.__knEvents ?? []).filter((e) => e.meta?.kind === 'dropped-by-host').length,
-      preDropHashes: window.__meshDroppedSnapshot?.hashes ?? {},
-      preDropHashCount: Object.keys(window.__meshDroppedSnapshot?.hashes ?? {}).length,
-      inBattleAt: window.__meshDroppedSnapshot?.inBattleAt ?? window.__mesh.inBattleAt,
-      lastR: window.__mesh.lastR,
-      activeRoster: window.NetplayRollback.getDebugState()?.activeRoster,
-      hashLag: window.__knHashLag ?? null,
-      ticksWithoutLag: window.__mesh.ticksWithoutLag,
-      // Who the battle state says is playing: each player's kind (0 = human)
-      // and fighter, the bytes at +2 and +3 of its 0x74-byte entry from
-      // 0x800A4D28 (gSCManagerTransferBattleState's players, web/src/address-maps.ts).
-      fighters: [0, 1, 2, 3].map((i) => {
-        const w = window.NetplayRollback.readRdram32(0x800a4d28 + 0x74 * i);
-        return { kind: (w >>> 8) & 0xff, fkind: w & 0xff };
-      }),
-    }))),
+    ...(await p.evaluate(() => {
+      const at = performance.now();
+      const start = window.__mesh.qualityStart;
+      const uplink = window.__knLink?.sharedUplink?.();
+      const ticks = window.__knTickProfile ?? [];
+      const measured = start === undefined ? ticks.length : ticks.filter((tick) => tick.at >= start).length;
+      return {
+        checkpoint: window.__meshCheckpoint?.() ?? null,
+        recoveryNoticeHidden: document.getElementById('match-recovery-banner')?.hidden,
+        battleEnd: { frame: window.__mesh.lastR, at },
+        ...(uplink && {
+          uplink: {
+            kbps: uplink.kbps,
+            connections: uplink.connections,
+            unmapped: uplink.unmapped,
+            queuedPayloadBytes: uplink.bytes - window.__mesh.uplinkStart.bytes,
+          },
+        }),
+        ...(start !== undefined && {
+          gameplayQuality: window.__mesh.finishQuality(at),
+          qualityRecovery: window.__mesh.qualityRecovery(),
+        }),
+        executionWindow: window.__knBenchmarkExecution?.stop(),
+        tickProfile: measured ? window.knTickProfileSummary(Math.min(1200, measured)) : null,
+        canvasCadence: window.NetplayRollback.getCanvasCadence(),
+        screenSize: (() => {
+          const options = window.EJS_emulator?.gameManager?.getCoreOptions?.();
+          return options?.match(/^mupen64plus-43screensize\|(\d+x\d+);/m)?.[1] ?? null;
+        })(),
+        nativeInputs: window.__knNativeInputObserver?.export() ?? null,
+        resyncExtras: window.__knResyncExtras
+          ? { ...window.__knResyncExtras, stillWrapped: window.__knResyncExtras.stillWrapped() }
+          : undefined,
+        missingRecipientWire: window.__meshMissingRecipient ?? null,
+        rosterHold: window.__meshRosterHold ?? null,
+        missingInputs: window.__meshMissingInputs ?? 0,
+        hashes: { ...(window.__meshDroppedSnapshot?.hashes ?? {}), ...window.__mesh.hashes },
+        rdram: window.__mesh.rdram,
+        dropNotifications: (window.__knEvents ?? []).filter((e) => e.meta?.kind === 'dropped-by-host').length,
+        preDropHashes: window.__meshDroppedSnapshot?.hashes ?? {},
+        preDropHashCount: Object.keys(window.__meshDroppedSnapshot?.hashes ?? {}).length,
+        inBattleAt: window.__meshDroppedSnapshot?.inBattleAt ?? window.__mesh.inBattleAt,
+        lastR: window.__mesh.lastR,
+        activeRoster: window.NetplayRollback.getDebugState()?.activeRoster,
+        hashLag: window.__knHashLag ?? null,
+        ticksWithoutLag: window.__mesh.ticksWithoutLag,
+        // Who the battle state says is playing: each player's kind (0 = human)
+        // and fighter, the bytes at +2 and +3 of its 0x74-byte entry from
+        // 0x800A4D28 (gSCManagerTransferBattleState's players, web/src/address-maps.ts).
+        fighters: [0, 1, 2, 3].map((i) => {
+          const w = window.NetplayRollback.readRdram32(0x800a4d28 + 0x74 * i);
+          return { kind: (w >>> 8) & 0xff, fkind: w & 0xff };
+        }),
+      };
+    })),
     sync: await syncLogOf(p, RECOVERY_BYSTANDER && RECOVERY_MODE === 'reconnect'),
   })),
 );
@@ -1830,6 +1943,7 @@ const spans = (frames) =>
     }, []);
 
 const H = P[0];
+const socketFollowUp = SOCKET_FOLLOW_UP ? reportSocketFollowUp(socketFault, H, P[1], seqOf) : null;
 // DROP_LINK: from 30 frames before the drop to the frame the dropped guest's
 // reconnect resync lands on, its frames and the host's split by design.
 const linesAfterSeq = (x, seq) => x.sync.split('\n').filter((line) => seqOf(line) > seq);
@@ -1877,6 +1991,11 @@ const pairs = P.slice(1).map((G, gi) => {
       leftOut++;
       continue;
     }
+    if (slot === 1 && socketFollowUp?.passed && f >= socketFollowUp.firstFrame && f < socketFollowUp.recoveredAt) {
+      if (h[0] !== g[0] || (h[1] !== 0 && g[1] !== 0 && h[1] !== g[1])) recoveryMismatches.during++;
+      leftOut++;
+      continue;
+    }
     // DROP_LINK: the dropped guest's frames until its resync (none compared
     // if it never resynced: the run fails on that).
     if (
@@ -1894,6 +2013,7 @@ const pairs = P.slice(1).map((G, gi) => {
       (MISSING_RECIPIENT && f > missingRecipient.recoveredFrame) ||
       (FOLLOW_UP_RECIPIENT && followUpRecipient.recoveredFrame !== null && f > followUpRecipient.recoveredFrame) ||
       (CATCH_UP_HOLE && hole.recoveredFrame !== null && f > hole.recoveredFrame) ||
+      (socketFollowUp?.passed && f > socketFollowUp.recoveredAt) ||
       (RECOVERY_BYSTANDER && recovery.leftOut && f >= recovery.leftOut[1])
     )
       postRecovery++;
@@ -2724,18 +2844,21 @@ const dropLinkProblems = !dropLinkReport
         ? ["too few of the dropped guest's frames compared after its resync"]
         : []),
     ];
-const engineDelays = BENCH_DELAY_POLICY
-  ? P.map(({ sync }) => [...sync.matchAll(/C-ROLLBACK init: max=\d+ delay=(\d+)/g)].map((match) => Number(match[1])))
-  : undefined;
+const engineDelays =
+  BENCH_DELAY_POLICY || BENCH_GAMEPLAY_QUALITY
+    ? P.map(({ sync }) => [...sync.matchAll(/C-ROLLBACK init: max=\d+ delay=(\d+)/g)].map((match) => Number(match[1])))
+    : undefined;
 const delayTrialFailed =
   (BENCH_DELAY_FIXTURE &&
     (!delayRecommendation?.fixtureUsed ||
       delayRecommendation.proposedFrames !== 5 ||
       delayRecommendation.appliedFrames !== (BENCH_DELAY_POLICY === 'apply' ? 5 : 7))) ||
-  engineDelays?.some(
-    (delays) => !delays.length || delays.some((delay) => delay !== delayRecommendation?.appliedFrames),
-  );
-if (delayTrialFailed) console.log('BENCH_DELAY_POLICY: every player must arm with the selected host delay');
+  ((BENCH_DELAY_POLICY || fixedDelay !== null) &&
+    engineDelays.some(
+      (delays) =>
+        !delays.length || delays.some((delay) => delay !== (fixedDelay ?? delayRecommendation?.appliedFrames)),
+    ));
+if (delayTrialFailed) console.log('Every mesh player must arm with the selected host delay');
 const relayTrialFailed =
   BENCH_PACKET_RELAY &&
   selectedRoutes.some(
@@ -2775,6 +2898,7 @@ const summary = {
   latencyMs: LAT,
   jitterMs: JITTER,
   linkKbps: LINK_KBPS,
+  ...(SHARED_UPLINK_KBPS > 0 && { sharedUplinkKbps: SHARED_UPLINK_KBPS, sharedUplinks: P.map((p) => p.uplink) }),
   inBattleAt: P.map((x) => x.inBattleAt),
   lastFrame: P.map((x) => x.lastR),
   // Per page: the lag its hashes were read at (rollback window + 1), each
@@ -2787,7 +2911,7 @@ const summary = {
   requestedScreenSize: SCREEN_SIZE,
   screenSize: H.screenSize,
   screenSizes: P.map((peer) => peer.screenSize),
-  battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence }, slot) => {
+  battlePerformance: P.map(({ battleEnd, tickProfile, canvasCadence, gameplayQuality, qualityRecovery }, slot) => {
     const start = battleStart[slot];
     const elapsed = battleEnd.at - start.at;
     const frames = battleEnd.frame - start.frame;
@@ -2796,6 +2920,7 @@ const summary = {
       gameFps: elapsed > 0 && frames >= 0 ? Number(((frames * 1000) / elapsed).toFixed(1)) : null,
       frames,
       seconds: Number((elapsed / 1000).toFixed(2)),
+      ...(BENCH_GAMEPLAY_QUALITY && { gameplayQuality, qualityRecovery }),
       tickProfile,
       canvasCadence,
     };
@@ -2806,6 +2931,7 @@ const summary = {
   phantoms,
   pairs,
   catchUp: catchUpReport,
+  socketFollowUp: socketFollowUp ?? undefined,
   hole: holeReport,
   recoveryBystander: RECOVERY_BYSTANDER
     ? {
@@ -2826,8 +2952,36 @@ if (SCREEN_SIZE && summary.screenSizes.some((size) => size !== SCREEN_SIZE)) {
   fail(`SCREEN_SIZE=${SCREEN_SIZE} not applied on every peer: ${JSON.stringify(summary.screenSizes)}`);
 }
 
+const qualityFailed =
+  BENCH_GAMEPLAY_QUALITY &&
+  summary.battlePerformance.some(
+    ({ gameplayQuality: q, seconds }) =>
+      q?.version !== 1 ||
+      !Number.isFinite(q.score) ||
+      !Number.isFinite(q.durationMs) ||
+      Math.abs(q.durationMs - 1000 * seconds) > 50,
+  );
+if (qualityFailed) console.log('BENCH_GAMEPLAY_QUALITY requires a complete GQI v1 battle window on every player');
+const uplinkFailed =
+  SHARED_UPLINK_KBPS > 0 &&
+  P.some(
+    ({ uplink }) =>
+      !uplink ||
+      uplink.kbps !== SHARED_UPLINK_KBPS ||
+      uplink.connections < STARTERS - 1 ||
+      uplink.unmapped !== 0 ||
+      !(uplink.queuedPayloadBytes > 0),
+  );
+if (uplinkFailed) console.log('SHARED_UPLINK_KBPS requires active traffic on mapped mesh connections');
+const executionTimingFailed = BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer);
+if (executionTimingFailed)
+  console.log('BENCH_EXECUTION_TIMING requires complete renderer-thread timing for every player');
 const failed =
-  (BENCH_EXECUTION_TIMING && Object.values(executionTiming).some((peer) => !peer)) ||
+  uplinkFailed ||
+  qualityFailed ||
+  (SOCKET_FOLLOW_UP &&
+    (!socketFollowUp.passed || pairs.some((p) => p.postRecoveryFramesCompared < MIN_BATTLE_FRAMES))) ||
+  executionTimingFailed ||
   dropLinkProblems.length > 0 ||
   missingProblems.length > 0 ||
   removedInputProblems.length > 0 ||

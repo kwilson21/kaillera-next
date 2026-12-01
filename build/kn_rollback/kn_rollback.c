@@ -276,6 +276,10 @@ typedef struct {
     int frame;    /* frame number this input belongs to (-1 if unused) */
 } kn_input_t;
 
+#ifdef __EMSCRIPTEN__
+#include "kn_cost_prediction.h"
+#endif
+
 /* ── Rollback state ────────────────────────────────────────────────── */
 static struct {
     int initialized;
@@ -371,6 +375,9 @@ static struct {
     kn_input_t prev_known[KN_MAX_PLAYERS]; /* for dead-reckoning (input before last_known) */
     int slot_active[KN_MAX_PLAYERS]; /* 1 once kn_feed_input called for this slot */
     int confirmed_frame[KN_MAX_PLAYERS]; /* highest frame confirmed by kn_feed_input */
+#ifdef __EMSCRIPTEN__
+    kn_cost_history stick_prediction[KN_MAX_PLAYERS]; /* local to the opted-in match */
+#endif
 
     /* Previous-frame applied input for dirty-input serialize gate.
      * RetroArch runahead approach: only save state when the input
@@ -1278,6 +1285,9 @@ EMSCRIPTEN_KEEPALIVE
 void kn_rollback_shutdown(void) {
     int i;
     if (!rb.initialized) return;
+#ifdef __EMSCRIPTEN__
+    memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
+#endif
     if (rb.ring_bufs) {
         for (i = 0; i < rb.ring_size; i++) {
             free(rb.ring_bufs[i]);
@@ -1349,6 +1359,9 @@ EMSCRIPTEN_KEEPALIVE
 void kn_rollback_slot_reset(int slot) {
     int i;
     if (!rb.initialized || slot < 0 || slot >= KN_MAX_PLAYERS) return;
+#ifdef __EMSCRIPTEN__
+    memset(&rb.stick_prediction[slot], 0, sizeof(rb.stick_prediction[slot]));
+#endif
     rb.slot_active[slot] = 0;
     rb.confirmed_frame[slot] = 0;
     memset(&rb.last_known[slot], 0, sizeof(rb.last_known[slot]));
@@ -1419,6 +1432,15 @@ static kn_input_t rb_predict_input(int s, int tag) {
         p.ly = chosen[2];
         p.cx = chosen[3];
         p.cy = chosen[4];
+        int frame = previous->frame - (last->frame - previous->frame);
+        const kn_input_t *old = NULL;
+        if (frame >= 0) {
+            int idx = frame % KN_INPUT_RING_SIZE;
+            const kn_input_t *entry = &rb.inputs[s][idx];
+            if (entry->present && entry->frame == frame && !rb_is_prediction_of(s, idx, frame))
+                old = entry;
+        }
+        kn_cost_predict(&rb.stick_prediction[s], tag, last, previous, old, &p);
     }
 #else
     (void)tag;
@@ -1466,6 +1488,12 @@ int kn_feed_input(int slot, int frame, int buttons, int lx, int ly, int cx, int 
      * buffer at idx may contain stale predictions from 256 frames ago. */
     if (rb_is_prediction_of(slot, idx, frame)) {
         kn_input_t *pred = &rb.predicted_values[slot][idx];
+#ifdef __EMSCRIPTEN__
+        if (kn_neural_enabled) {
+            int late = rb_live_frontier() - frame - rb.delay_frames;
+            kn_cost_observe(&rb.stick_prediction[slot], frame, late < 1 ? 1 : late > 7 ? 7 : late, &real_input);
+        }
+#endif
         /* Exact prediction match. A predicted stick value that differs from
          * the real one by any amount leaves different game state on the
          * peer that predicted it (SSB64 stores raw stick bytes, and walk
@@ -3252,6 +3280,9 @@ void kn_set_frame(int frame) {
             frame, rb.frame, rb.replay_remaining, rb.pending_rollback);
         return;
     }
+#ifdef __EMSCRIPTEN__
+    memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
+#endif
     rb.frame = frame;
     /* The live state is no longer the one last saved: a resync has just
      * loaded the host's state for `frame` (the page calls this on every

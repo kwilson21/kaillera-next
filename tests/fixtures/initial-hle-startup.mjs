@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { coldCore, coldImports } from './cold-core.mjs';
 
 // No ROM, no retro_run, no browser, no server. Separate real native memories;
 // the app's asynchronous transport/readiness plumbing is in-process.
@@ -13,41 +14,22 @@ const source = readFileSync(join(repo, 'web/static/netplay-rollback.js'), 'utf8'
 const bytes = readFileSync(`${core}.wasm`);
 const glue = readFileSync(`${core}.js`, 'utf8');
 const wasm = new WebAssembly.Module(bytes);
-const imports = {};
-for (const { module, name, kind } of WebAssembly.Module.imports(wasm)) {
-  assert.equal(kind, 'function');
-  if (!imports[module]) imports[module] = {};
-  imports[module][name] = () => {
-    throw Error(`unexpected cold-core runtime import ${module}.${name}`);
-  };
-}
-
-function coreModule() {
-  const { exports } = new WebAssembly.Instance(wasm, imports);
-  const memory = Object.values(exports).find((x) => x instanceof WebAssembly.Memory);
-  assert.ok(memory, 'core memory');
-  const mod = { HEAPU8: new Uint8Array(memory.buffer), HEAPU32: new Uint32Array(memory.buffer) };
-  for (const name of [
-    '_malloc',
-    '_free',
-    '_kn_sync_read',
-    '_kn_sync_write',
-    '_kn_hle_save_to',
-    '_kn_hle_restore_from',
-    '_kn_hle_state_size',
-    '_kn_pack_hidden_state_impl',
-    '_kn_restore_hidden_state_impl',
-    '_kn_get_audio_fifo_state',
-    '_kn_set_audio_fifo_state',
-    '_kn_post_state_load_cleanup',
-  ]) {
-    const match = glue.match(new RegExp(`Module\\["${name}"\\]=wasmExports\\["([^"]+)"\\]`));
-    assert.ok(match, name);
-    assert.equal(typeof exports[match[1]], 'function', name);
-    mod[name] = exports[match[1]];
-  }
-  return mod;
-}
+const imports = coldImports(wasm);
+const names = [
+  '_malloc',
+  '_free',
+  '_kn_sync_read',
+  '_kn_sync_write',
+  '_kn_hle_save_to',
+  '_kn_hle_restore_from',
+  '_kn_hle_state_size',
+  '_kn_pack_hidden_state_impl',
+  '_kn_restore_hidden_state_impl',
+  '_kn_get_audio_fifo_state',
+  '_kn_set_audio_fifo_state',
+  '_kn_post_state_load_cleanup',
+];
+const coreModule = () => coldCore(wasm, imports, glue, names);
 function slice(from, to) {
   const a = source.indexOf(from);
   const b = source.indexOf(to, a + from.length);
@@ -73,7 +55,9 @@ function page(slot) {
     let _lockstepStartStateKind=null, message=null;
     const logs=[], errors=[];
     const _syncLog=s=>logs.push(s),setStatus=s=>{if(s.startsWith('Sync failed'))errors.push(s)};
-    const _logAudioDump=()=>{},_checkAiInvariant=()=>{},_clearPendingCInputs=()=>{},recaptureManualRunner=()=>{};
+    const _logAudioDump=()=>{},_checkAiInvariant=()=>{},_clearPendingCInputs=()=>{};
+    const recaptureManualRunner=(_mod,reason)=>{if(reason==='kn-sync-write')throw Error('resync fixture boundary')};
+    let _frameNum=0; const _hasKnSync=true,_checkpoint=null;
     const waitForSmashTitleState=async()=>{},_recordStartCohortIfMissing=()=>{},_clearInputsForNewMatch=()=>{};
     const checkAllLockstepReady=()=>{},_markInitialStateReady=()=>{_phase=PHASE_LOCKSTEP_READY};
     const _retryHostState=()=>{errors.push('unexpected host startup retry')},performance={now:()=>0};
@@ -91,11 +75,22 @@ function page(slot) {
     ${capture}
     ${send}
     ${receive}
+    ${slice('  const applySyncState = (', '  // -- Init / Stop API')}
 
     globalThis.capture=async()=>{await sendInitialState();return {message, errors}};
     globalThis.receive=handleSaveStateMsg;
     globalThis.start=()=>{ ${launch} };
     globalThis.hle=()=>_captureHleState(mod);
+    globalThis.words=()=>_captureHiddenStateWords(mod);
+    globalThis.seedWords=marker=>{const words=_captureHiddenStateWords(mod);words[13]=marker;
+      if(!_restoreHiddenStateWords(mod,words,'fixture seed'))throw Error('native hidden seed failed');};
+    globalThis.extras=()=>_captureResyncExtras(mod);
+    globalThis.wire=(extras,transport)=>transport==='channel'
+      ? _resyncExtrasFromText(_resyncExtrasText(extras))
+      : _resyncExtrasFromFields(_resyncExtrasFields(extras));
+    globalThis.resync=(bytes,extras)=>{ensureSyncBuffer();try {applySyncState(bytes,0,false,0,extras)}
+      catch(e){if(e.message!=='resync fixture boundary')throw e;return}
+      throw Error('resync did not reach runner recapture');};
     globalThis.seed=marker=>{const old=_captureHleState(mod);old[5]=marker;
       if(!_restoreHleState(mod,old,'fixture seed'))throw Error('native seed failed'); };
     globalThis.result=()=>({logs,errors,kind:_lockstepStartStateKind});
@@ -150,3 +145,31 @@ test('the initial native KNS4 wire state restores HLE before hidden words and FI
   const wrongSize = { ...message, hle: Buffer.from([99]).toString('base64') };
   assert.equal((await startWith(wrongSize, 2, 147)).hle()[5], 147);
 });
+
+// The same native sidecars also travel with an in-match resync. Separate
+// instances ensure a missing sidecar cannot pass by reading the host's memory.
+for (const transport of ['channel', 'socket']) {
+  test(`resync ${transport} transfers native hidden and HLE state between peers`, async () => {
+    const host = page(0);
+    const guest = page(1);
+    host.seed(19);
+    guest.seed(201);
+    host.seedWords(0);
+    guest.seedWords(1);
+    const { message } = await host.capture();
+    const extras = host.wire(host.extras(), transport);
+    await guest.receive(message);
+    guest.start();
+    // Recreate the old peer-local sidecars immediately before the resync.
+    guest.seed(201);
+    guest.seedWords(1);
+    assert.notEqual(guest.words()[13], host.words()[13]);
+    assert.notEqual(digest(guest.hle()), digest(host.hle()));
+    // Without the sidecars, the same native write leaves the guest's HLE.
+    guest.resync(Buffer.from(message.data, 'base64'), null);
+    assert.notEqual(digest(guest.hle()), digest(host.hle()));
+    guest.resync(Buffer.from(message.data, 'base64'), extras);
+    assert.equal(digest(guest.hle()), digest(host.hle()));
+    assert.deepEqual([...guest.words()], [...host.words()]);
+  });
+}

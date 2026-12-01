@@ -25,6 +25,7 @@ def _run_guard(transport, scenario):
     import * as syncFollowUp from './web/src/sync-follow-up.ts';
     import {makeReconnectSettleGuard} from './tests/fixtures/reconnect-settle-guard.mjs';
     const window = {KNCore: {syncFollowUp}};
+    const socket = {id: 'H', connected: true};
     const _peers = {M: {slot: 1}, B: {slot: 2}};
     const _syncQueueEpoch = 1, _syncQueueGen = {M: 2};
     const _directAnswerNewest = new Map(), _followUpWatches = new Map(), _peerPhantom = {};

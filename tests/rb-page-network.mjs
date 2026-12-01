@@ -7,6 +7,7 @@
  * harness sets them.
  */
 import { createLinkSchedule, createSeededRandom } from './link-schedule.mjs';
+import { createPairedArrivalGate } from './paired-arrivals.mjs';
 import { createDirectionalInputGate } from './directional-input-gate.mjs';
 import { createFastFrameWindow, createInputArrivalProbe } from '../web/src/play/network-arrivals.ts';
 
@@ -49,22 +50,22 @@ export function createInputFault({ seed, fastLossRate, fastBurstLength, orderedH
 }
 
 export const networkInitScript = (
-  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay },
+  { lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink, pairedArrivals },
   createLinkSchedule,
   createDirectionalInputGate,
   createSeededRandom,
   createInputFault,
   createInputArrivalProbe,
   createFastFrameWindow,
+  createPairedArrivalGate,
 ) => {
   // Simulated network (tests/link-schedule.mjs): every outgoing DataChannel
   // message is held (DELAY_SYNC_ANSWER_MS), carried by its connection's link
   // at LINK_KBPS (no limit when 0), then delayed LAT ms + up to JITTER ms.
-  // Jitter never reorders a channel: real SCTP data channels deliver in
-  // order, and chunked transfers (compressed save states) rely on it.
+  // The optional fast-input profile permits overtaking only on the negotiated unordered channel.
   const orig = RTCDataChannel.prototype.send;
   const net = createLinkSchedule({
-    kbps,
+    kbps: sharedUplink ? 0 : kbps,
     lat,
     jitter,
     random: seed === null ? Math.random : createSeededRandom(seed),
@@ -164,6 +165,18 @@ export const networkInitScript = (
     recordChannel(this, ch);
     return ch;
   };
+  const sender = sharedUplink ? {} : null;
+  const activeConnections = sharedUplink ? new WeakSet() : null;
+  let connected = 0;
+  if (sharedUplink) {
+    window.__knLink.armSharedUplink = () => net.setRate(kbps);
+    window.__knLink.sharedUplink = () => ({
+      connections: connected,
+      bytes: net.stats.bytes,
+      unmapped: window.__knLink.unmappedChannels,
+      kbps: net.stats.kbps,
+    });
+  }
   const links = new WeakMap(); // connection (or a channel with none known) -> {link, timer}
   const channels = new WeakMap(); // RTCDataChannel -> its channel on the link
   const scheduleOf = (dc) => {
@@ -174,10 +187,15 @@ export const networkInitScript = (
       // Not seen being made: it gets a link of its own, and the summary says so.
       owner = dc;
       window.__knLink.unmappedChannels++;
+    } else if (activeConnections && !activeConnections.has(owner)) {
+      activeConnections.add(owner);
+      connected++;
     }
-    let l = links.get(owner);
-    if (!l) links.set(owner, (l = { link: net.link(), timer: null, dcs: [] }));
-    ch = net.channel(l.link, dc.label);
+    // A sender cap makes channels to different opponents compete on one outbound link.
+    const linkOwner = sender ?? owner;
+    let l = links.get(linkOwner);
+    if (!l) links.set(linkOwner, (l = { link: net.link(), timer: null, dcs: [] }));
+    ch = net.channel(l.link, dc.label, !(reorderFast && dc.label === 'rollback-input' && dc.ordered === false));
     ch.pumped = l;
     l.dcs.push([dc, ch]);
     channels.set(dc, ch);
@@ -354,6 +372,7 @@ export const networkInitScript = (
   // before that tick. Kept in __knSocketRequestsHeld.
   window.__knHoldSocketRequests = 0;
   window.__knSocketRequestsHeld = [];
+  window.__knManualSocketRelease = false;
   const heldSocketRequests = [];
   const replayDepthNow = () => window.EJS_emulator?.gameManager?.Module?._kn_get_replay_depth?.() ?? 0;
   const releaseHeldSocketRequests = () => {
@@ -361,14 +380,22 @@ export const networkInitScript = (
       const { socket, packet, record } = heldSocketRequests.shift();
       record.releasedAt = performance.now();
       record.replayDepth = replayDepthNow();
+      const logRows = () => window.NetplayRollback.exportSyncLog().trimEnd().split('\n');
+      const seqOf = (line) => Number(line.split('\t')[0]);
+      const before = seqOf(logRows().at(-1));
+      record.socketSendsBefore = window.__knResyncExtras?.socketSends.length ?? 0;
       realOnevent.call(socket, packet);
+      const received = logRows().filter(
+        (line) => seqOf(line) > before && /\treceived socket sync-request-full from /.test(line),
+      );
+      record.receiveSeq = received.length === 1 ? seqOf(received[0]) : null;
     }
   };
+  window.__knReleaseSocketRequests = releaseHeldSocketRequests;
   // SYNC_FOLLOW_UP=owed (the host page): with window.__knReleaseOnReplay set,
   // a held request is not delivered after the next input packet but between
-  // two ticks while the replay those inputs caused is still in flight (the
-  // engine replays a few frames per tick): the host takes its answer's state
-  // with a correction owed (specs/sync_follow_up.qnt, owedAtTakeTest). At
+  // two ticks while the replay those inputs caused is still in flight.
+  // The host should retain it until the native core is safe to read. At
   // SOCKET_REPLAY_WAIT_MS with no replay seen it is delivered anyway, and its
   // record says so (replayDepth 0).
   window.__knReleaseOnReplay = false;
@@ -445,14 +472,19 @@ export const networkInitScript = (
     syncChunksLeft--;
     if (syncChunksLeft === 0 && heldSocketPackets.length) releaseHeldSocketAnswers();
   };
+  const ownsChannel = (ch, slot) =>
+    Object.values(window.NetplayRollback?._getPeers?.() ?? {}).some(
+      (peer) => peer.slot === slot && (peer.dc === ch || peer.rbDc === ch),
+    );
   const receiveGate = createDirectionalInputGate({
     getCodec: () => window.KNShared,
     now: () => performance.now(),
-    target: (ch, slot) =>
-      Object.values(window.NetplayRollback?._getPeers?.() ?? {}).some(
-        (peer) => peer.slot === slot && (peer.dc === ch || peer.rbDc === ch),
-      ),
+    target: ownsChannel,
   });
+  const receiptGate = pairedArrivals
+    ? createPairedArrivalGate(pairedArrivals, ownsChannel, (data) => window.KNShared.decodeInput(data))
+    : null;
+  if (receiptGate) window.__knPairedArrivals = receiptGate;
   window.__knDirectionalInputGate = receiveGate;
   const realOnmessage = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
   Object.defineProperty(RTCDataChannel.prototype, 'onmessage', {
@@ -467,10 +499,11 @@ export const networkInitScript = (
       }
       const ch = this;
       realOnmessage.set.call(this, function (e) {
-        const result = receiveGate.receive(ch, e.data, (data) => {
+        const deliver = (data) => {
           const handled = fn.call(this, data === e.data ? e : new MessageEvent('message', { data }));
           if (
             heldSocketRequests.length &&
+            !window.__knManualSocketRelease &&
             (ch.label === 'lockstep' || ch.label === 'rollback-input') &&
             typeof data !== 'string'
           ) {
@@ -478,7 +511,12 @@ export const networkInitScript = (
             else releaseHeldSocketRequests();
           }
           return handled;
-        });
+        };
+        const result = receiveGate.receive(
+          ch,
+          e.data,
+          receiptGate ? (data) => receiptGate.receive(ch, data, deliver) : deliver,
+        );
         if (ch.label === 'sync-state') afterSyncStateMessage(e.data);
         return result;
       });
@@ -509,7 +547,12 @@ export const networkInitScript = (
             args[1]?.type === 'sync-request-full-socket'
           ) {
             window.__knHoldSocketRequests--;
-            const record = { requestId: args[1].requestId ?? null, heldAt: performance.now(), releasedAt: null };
+            const record = {
+              requestId: args[1].requestId ?? null,
+              requesterSid: args[1].requesterSid,
+              heldAt: performance.now(),
+              releasedAt: null,
+            };
             window.__knSocketRequestsHeld.push(record);
             heldSocketRequests.push({ socket: this, packet, record });
             return;
@@ -524,6 +567,9 @@ export const networkInitScript = (
             window.__knDropSocketAnswers--;
             window.__knSocketAnswersDropped.push(data.requestId ?? null);
             return this;
+          }
+          if (event === 'data-message' && data?.type === 'sync-state-socket') {
+            window.__knResyncExtras?.recordSocketSend(data);
           }
           return emit.call(this, event, data, ...rest);
         };
@@ -658,8 +704,19 @@ export const networkInitScript = (
 /** Install the simulated network on a browser context: LAT ms plus up to JITTER ms, at kbps (0 = no cap). */
 export const addNetworkInitScript = (
   ctx,
-  { lat, jitter, kbps = 0, seed = null, inputFault = null, measureArrival = false, forceRelay = false },
+  {
+    lat,
+    jitter,
+    kbps = 0,
+    seed = null,
+    inputFault = null,
+    measureArrival = false,
+    forceRelay = false,
+    reorderFast = false,
+    sharedUplink = false,
+    pairedArrivals = null,
+  },
 ) =>
   ctx.addInitScript({
-    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow});`,
+    content: `(${networkInitScript})(${JSON.stringify({ lat, jitter, kbps, seed, inputFault, measureArrival, forceRelay, reorderFast, sharedUplink, pairedArrivals })}, ${createLinkSchedule}, ${createDirectionalInputGate}, ${createSeededRandom}, ${createInputFault}, ${createInputArrivalProbe}, ${createFastFrameWindow}, ${createPairedArrivalGate});`,
   });

@@ -30,7 +30,7 @@ If local results justify centralized improvement, add a separate, default-off, v
 
 **Control.** At `61e0ba44`, Auto uses IQR-filtered application RTT. It estimates frames from half the median plus the filtered tail and one frame, subtracts a four-frame rollback budget, and considers the worst peer link. The engine ceiling is 12 frames and the [lobby control](../../web/src/play/delay.ts) offers 1–9. The UI derives its quality label from the effective delay. The host announces the match delay and input transport before guests arm. Saved games keep their saved delay. The demo's live retune is outside the candidate surface.
 
-Use the two-player harness with a local build and a locally supplied Smash 64 ROM. Chrome on an Apple Silicon Mac, software GL, two browsers on the same machine. `LAT` is per direction and `JITTER` is the upper bound of uniform added delay. The existing scheduler keeps per-channel order. Seeds fix the random streams. Browser scheduling and different message counts can change which messages draw which jitter values.
+Use the two-player harness with a local build and a locally supplied Smash 64 ROM. Chrome on an Apple Silicon Mac, software GL, two browsers on the same machine. `LAT` is per direction and `JITTER` is the upper bound of uniform added delay. The reference profiles keep per-channel order. The `unordered-jitter` profile applies the same delay distribution as `wide-jitter` and allows later fast input packets to arrive first when their RTCDataChannel is unordered. Each active fast sender must record a jitter-induced overtake during the battle window. Seeds fix the random streams. Browser scheduling and different message counts can change which messages draw which jitter values.
 
 ```sh
 KN_URL=http://127.0.0.1:27888 KN_ROM=/path/to/local-game.z64 \
@@ -105,9 +105,13 @@ The initial seed-8121 sweep passed all six local Chrome trials. Values combine r
 
 The six runs compared 4,534 finalized battle hashes with full coverage and no mismatches. Four frames reduced replay work under the two network profiles and added about 33 ms of configured input delay. The CPU-control runs stayed below 44 fps at both delays. These cases support keeping the device observation separate. The trials are too few to estimate out-of-family performance or calibrate a classifier.
 
+For timing-sensitive matrices on macOS or Linux, add `--exclusive` to reserve a turn before fingerprinting the running server. Updated benchmark runners share one reservation across a clone's worktrees. Use the existing timing checks for overlap from browsers or tools outside that reservation.
+
 ### Input arrival deadlines
 
 Use `--arrival-deadlines` on the network matrix to score forecasts three normal ticks before an input's first forward use. The receiver observes remote frame tags at native admission, including redundant history. It records aggregate counts and excludes discontinuous forward windows, recovery and failed rollback. The fixed forecast extrapolates from the latest admitted tag at 60 Hz. The adaptive forecast updates its per-tag interval with weight 1/8 on each new high-water mark. Both use the same three-frame time budget.
+
+The local probe also forecasts from the last scored first-use outcome when the target is still missing, starting each window with the nominal forecast. On fresh held-out simulated sessions (293,580 forecasts), this rule made 6,478 errors versus 24,073 nominal with ordered fast delivery, and 7,535 versus 25,879 when fast delivery could reorder. On the metro-mixed family it worsened by 0.55 and 0.17 percentage points, respectively. Selecting the best of the three rules on the last 32 completed forecasts made more errors overall than using the last outcome alone. On native runs the probe counts scored late tags that subsequently reached the input feed, those admitted for a correction, and how often the last-outcome rule anticipated them. Repeated receipts count once. Tags unresolved at the window boundary remain outside the correction count. These simulations do not measure stall reduction.
 
 The probe also asks whether a missing target was already known to have been authored (a later tag had arrived), whether it was still absent at use and whether the measured lead time could accommodate the sampled application RTT. Only the still-late known holes could be rescued by a request at that decision point. The RTT check is an estimate. A request and response may encounter different queueing.
 
@@ -115,7 +119,32 @@ The probe also asks whether a missing target was already known to have been auth
 
 Two native Chromium matches on an M4 Mac used the same dual-4 configuration, relay and seed 73701. Across 2,389 three-frame forecasts, the WAN host received all 597 tags after their first forward use. The WAN guest and both LAN peers received all 1,792 tags on time. Fixed cadence made zero errors and the adaptive estimate made one. None of the four peer observations found an early hole. All 1,190 finalized battle frame pairs matched at full coverage. This asymmetric result covers one seeded profile pair and does not establish a reduction in stalls or disruptions.
 
+The version-2 probe also checks which of the same tags were missing one or two normal forward ticks before first use. It reports additional late tags at each supported lower delay on the original arrivals and tick schedule. Use direct delay sweeps to measure replay and pacing. A lower delay can deepen already-late inputs even when few new tags miss their deadline.
+
+With the four-frame reference, `--compare-arrival` measured independent synthetic scenario families. Each row contains 58,716 scored first uses.
+
+| Profile | Already late | Additional at three frames | Additional at two frames |
+| --- | ---: | ---: | ---: |
+| Wired | 0 | 0 | 56 |
+| WAN | 23,316 | 16,210 | 33,304 |
+| Metro mixed, held out | 29,069 | 16,971 | 28,184 |
+| Cross-region, held out | 58,716 | 0 | 0 |
+
+The first version-2 LAN match at four frames scored 1,434 input uses and found no additional late input at either offset. Both players matched all 726 finalized battle frames. Another match shared the host, so this run verifies the live measurement and stays outside timing comparisons.
+
 ## Direct comparison with Auto
+
+Use a fixed-delay sweep to measure the gameplay effect of delay on the same profile and seed. The evaluator requires both peers to arm the requested delay and the same transport in both arms. It applies the existing hash coverage, recovery and timing gates before comparing replay work, stalls, local input timing and capture cadence.
+
+```sh
+python3 tools/benchmark_network.py --out /tmp/kn-fixed-delay --profile lan --profile wan \
+  --config dual-4 --config dual-2 --seed 6904 --order-seed 6904 --seconds 26 \
+  --native-renderer --packet-relay --input-timing --presentation-timing
+python3 tools/evaluate_network_delay.py /tmp/kn-fixed-delay/matrix.json \
+  --fixed-delay-pair dual-4 dual-2 --out /tmp/kn-fixed-delay/evaluation.json
+```
+
+For a separate rendered comparison, run both arms with `--composited-frames`. The report counts differences in the same emulated frame when one peer's fighter state was corrected. The upper bound also counts uncaptured eligible corrections to expose capture gaps. Geometry or timeline changes invalidate this measurement. Use the unchanged-fighter frame count as a control and keep these results separate from input timing gathered without compositor capture.
 
 Paired loopback trials compared the current Auto policy to a four-frame control under the same seed and profile. All six passed with full battle coverage and 4,934 matching finalized hashes.
 
@@ -130,6 +159,8 @@ On the jitter profile, four frames removed 33–67 ms of configured delay at sim
 ## Start-only delay candidate
 
 The first selector hypothesis uses startup RTT already collected for Auto. Every player link must have at least 20 finite positive samples and an RTT median at or below 200 ms. At least one link must have an interquartile range of at least 32 ms. When current Auto resolves to six through eight frames, the candidate proposes two fewer. The thresholds cover the earlier jitter wins and exclude the earlier higher-latency loss. Fixed and saved delays are protected. Missing evidence retains the ordinary choice.
+
+The [selector start model](../../specs/adaptive_network_start.qnt) checks the two-frame reduction against the unchanged Auto baseline and the current proposal generation. Two independent guests adopt the host's committed delay when admitted, including after a selector change or disable. The [engine start model](../../specs/engine_start.qnt) covers message delivery, arming and zero-delay rearm.
 
 The loopback harness first runs `selector-shadow`, which records the proposal and arms both peers at the current setting. The paired `selector-lab` configuration lets the test host use the proposal at the existing negotiation boundary. Both paths require the native engine on each peer to arm at the recorded delay. The classifier is independent of this policy.
 

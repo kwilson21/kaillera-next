@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { tickDue } from '../web/src/rollback-tick-pacing.ts';
+import { tickDue, tickEligibleAt } from '../web/src/rollback-tick-pacing.ts';
+import { createExecutionTiming } from './execution-timing.mjs';
 
 const source = readFileSync(new URL('../web/static/netplay-rollback.js', import.meta.url), 'utf8');
 const pumpStart = source.indexOf('    if (_coreFatalError) return; // abort during startLockstep setup');
@@ -10,7 +11,7 @@ const pumpEnd = source.indexOf('    _resetCanvasCadence();', pumpStart);
 assert.ok(pumpStart >= 0 && pumpEnd > pumpStart, 'locate the production tick pump');
 const pumpSource = source.slice(pumpStart, pumpEnd);
 
-function setUp() {
+function setUp({ measure = false, startHoldMs = 0 } = {}) {
   const frames = [];
   const logs = [];
   let timer;
@@ -18,8 +19,15 @@ function setUp() {
   let now = 0;
   let replay = 0;
   let frameCost = 4;
+  let skip = false;
   let workerWake;
   let frameClock;
+  const probe = measure
+    ? runInNewContext(`(${createExecutionTiming})('host')`, {
+        performance: { now: () => now, mark() {}, clearMarks() {} },
+      })
+    : null;
+  probe?.arm();
   class FrameClock {
     constructor() {
       frameClock = this;
@@ -47,12 +55,14 @@ function setUp() {
     _frameNum: 0,
     _tickReplayOnly: false,
     _tickDroppedSlots: 0,
+    _executionTiming: probe,
     _startQualityWindow: () => {},
+    startHoldMs,
     TICK_TARGET_MS: 1000 / 60,
     TICK_PUMP_INTERVAL_MS: 6,
     TICK_REPLAY_PUMP_BUDGET_MS: 12,
     TICK_MAX_BACKLOG_SLOTS: 12,
-    window: { KNCore: { rollbackTickDue: tickDue } },
+    window: { KNCore: { rollbackTickDue: tickDue, rollbackTickEligibleAt: tickEligibleAt } },
     document: { hidden: false },
     performance: { now: () => now },
     setInterval: (cb) => {
@@ -68,15 +78,24 @@ function setUp() {
     Worker: FrameClock,
     _syncLog: (message) => logs.push(message),
     tick: () => {
+      probe?.enter(env._tickNextAt + env.TICK_TARGET_MS);
       env._tickReplayOnly = replay > 0;
       if (replay > 0) {
         now += replay;
         replay = 0;
+        probe?.finish('replay-burst');
+        return;
+      }
+      if (skip) {
+        skip = false;
+        now++;
+        probe?.finish('skip:rb-stall');
         return;
       }
       frames.push(now);
       env._frameNum++;
       now += frameCost;
+      probe?.finish('advance');
     },
   };
   runInNewContext(`(() => {${pumpSource}})()`, env);
@@ -90,6 +109,8 @@ function setUp() {
     logs,
     wake,
     replayFor: (ms) => (replay = ms),
+    skipNextTick: () => (skip = true),
+    stopTiming: () => probe.stop(),
     hide: () => (env.document.hidden = true),
     setFrameCost: (ms) => (frameCost = ms),
     workerWakeAt: () => workerWake,
@@ -111,6 +132,17 @@ test('a late callback does not burst or bunch forward frames', () => {
   assert.deepEqual(frames, [52, 64]);
 });
 
+test('the startup hold shifts the first slot and keeps the normal cadence', () => {
+  const { frames, wake } = setUp({ startHoldMs: 50 });
+  wake(50);
+  assert.deepEqual(frames, []);
+  wake(67);
+  wake(75);
+  wake(84, true);
+  wake(100);
+  assert.deepEqual(frames, [67, 84, 100]);
+});
+
 test('a replay and a forward frame share a slot without bursting', () => {
   const { frames, wake, replayFor } = setUp();
   replayFor(9);
@@ -120,6 +152,40 @@ test('a replay and a forward frame share a slot without bursting', () => {
   assert.deepEqual(frames, [51]);
   wake(63);
   assert.deepEqual(frames, [51, 63]);
+});
+
+test('deadline evidence accounts for replay yields, spacing, nonadvance slots and rebases', () => {
+  const { frames, wake, replayFor, skipNextTick, stopTiming } = setUp({ measure: true });
+  replayFor(13);
+  wake(17);
+  wake(35, true);
+  skipNextTick();
+  wake(42);
+  wake(45);
+  wake(666);
+  replayFor(13);
+  wake(690, true);
+
+  assert.deepEqual(frames, [35, 666]);
+  const { forward, missed, deadlineSlots } = stopTiming();
+  assert.equal(forward, 2);
+  assert.equal(missed, 2);
+  assert.equal(deadlineSlots.incompleteSlots, 1);
+  assert.equal(deadlineSlots.omittedSlots, 0);
+  assert.equal(deadlineSlots.slots.length, 3);
+  const [first, stall, rebased] = deadlineSlots.slots;
+  assert.equal(first.firstSource, 'timer');
+  assert.equal(first.pumps, 2);
+  assert.equal(first.dispatchMs, 17 - first.eligibleAt + 5);
+  assert.equal(first.replayTickMs, 13);
+  assert.equal(first.forwardTickMs, 4);
+  assert.equal(first.finishedAt, 39);
+  assert.equal(stall.eligibleAt, 44.75);
+  assert.equal(stall.dispatchMs, 0.25);
+  assert.equal(stall.outcome, 'skip:rb-stall');
+  assert.equal(stall.otherTickMs, 1);
+  assert.equal(rebased.skippedSlots, 36);
+  assert.equal(rebased.nextDueAt, 670 + 1000 / 60);
 });
 
 test('display callbacks fill slots between 30 Hz timer wakes', () => {

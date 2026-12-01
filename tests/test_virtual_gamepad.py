@@ -228,6 +228,40 @@ class TestTouchInput:
 
         ctx.close()
 
+    def test_overlapping_contacts_keep_button_held(self):
+        if self.browser.browser_type.name != "chromium":
+            pytest.skip("multiple touch contacts require Chromium's CDP")
+        ctx = self.browser.new_context(viewport=IPHONE_14_PORTRAIT, has_touch=True, is_mobile=True)
+        try:
+            page = ctx.new_page()
+            _init_page(page, STREAMING_GUEST_PAGE, self.server)
+            page.evaluate("""() => {
+                window.KNState = { touchInput: {} };
+                VirtualGamepad.init();
+            }""")
+            button = page.locator('.vgp-a')
+            box = button.bounding_box()
+            assert box is not None
+            point = {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2}
+            cdp = ctx.new_cdp_session(page)
+
+            def touch(kind, identifiers):
+                cdp.send("Input.dispatchTouchEvent", {
+                    "type": kind,
+                    "touchPoints": [{**point, "id": identifier} for identifier in identifiers],
+                })
+
+            touch("touchStart", [1])
+            touch("touchStart", [1, 2])
+            touch("touchEnd", [2])
+            assert page.evaluate("window.KNState.touchInput[0]") == 1
+            assert "active" in button.get_attribute("class").split()
+            touch("touchEnd", [])
+            assert page.evaluate("window.KNState.touchInput[0]") == 0
+            assert "active" not in button.get_attribute("class").split()
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

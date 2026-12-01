@@ -1,5 +1,73 @@
 [
   {
+    "version": "0.76.3",
+    "date": "2026-12-01",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Fixed a Rollback recovery delay when a resync request arrives while the host is replaying frames."
+      },
+      {
+        "type": "fix",
+        "message": "The optional Rollback predictor now adapts to steady analog-stick movement to reduce replay work."
+      }
+    ]
+  },
+  {
+    "version": "0.76.2",
+    "date": "2026-11-30",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Desync reports now require consistent evidence from the matching players before naming a corroborating peer."
+      },
+      {
+        "type": "fix",
+        "message": "The test suite can replay and reduce a historical Rollback state-transfer failure across two emulator cores."
+      }
+    ]
+  },
+  {
+    "version": "0.76.1",
+    "date": "2026-11-30",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Rollback testing now checks confirmed inputs in seeded reconnect and recovery scenarios and verifies every player in three- and four-player relay matches."
+      },
+      {
+        "type": "fix",
+        "message": "Gameplay quality comparisons now treat uncertain frame-pacing samples as inconclusive when they could change a release decision."
+      }
+    ]
+  },
+  {
+    "version": "0.76.0",
+    "date": "2026-11-30",
+    "changes": [
+      {
+        "type": "feat",
+        "message": "Rollback now honors the fixed frame delay selected for a room. New rooms appear in the lobby by default."
+      },
+      {
+        "type": "feat",
+        "message": "Admin session summaries show Rollback gameplay quality, including frame pacing, input stalls and replay work when measurements are available."
+      },
+      {
+        "type": "feat",
+        "message": "Desync investigations now identify the frame both peers actually compared and distinguish observed differences from suspected causes."
+      },
+      {
+        "type": "feat",
+        "message": "Reconnecting on the reliable Rollback input channel now resends recent retained inputs so the players can resume sooner."
+      },
+      {
+        "type": "feat",
+        "message": "Admins can search for a player, room or match ID and see both players’ desync evidence in the results."
+      }
+    ]
+  },
+  {
     "version": "0.75.3",
     "date": "2026-11-29",
     "changes": [

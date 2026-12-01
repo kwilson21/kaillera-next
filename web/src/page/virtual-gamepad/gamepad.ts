@@ -145,7 +145,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     for (const index of pressed) {
       setButtonActive(index, true);
       if (!values) continue;
-      if (retain && !values[index]) {
+      if (retain && (!values[index] || !lastSampledButtons.has(index))) {
         const pending = pendingByContact.get(identifier) ?? new Set<number>();
         pending.add(index);
         pendingByContact.set(identifier, pending);
@@ -190,6 +190,14 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     for (const button of overlay.querySelectorAll(`.vgp-btn[data-idx="${index}"]`)) {
       button.classList.toggle('active', active);
     }
+  };
+
+  const releaseButton = (index: number, values: PageState['touchInput'] | undefined): void => {
+    for (const held of buttonTouches.values()) {
+      if (held.has(index)) return;
+    }
+    if (values) values[index] = 0;
+    setButtonActive(index, false);
   };
 
   const updateStick = (clientX: number, clientY: number): void => {
@@ -247,16 +255,15 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       if (held === undefined) continue;
       const under = indicesNear(touch.clientX, touch.clientY);
       const change = slideChange(held, under);
+      buttonTouches.set(touch.identifier, under);
       // Release buttons the finger has slid off.
       const pending = pendingByContact.get(touch.identifier);
       for (const index of change.released) {
         pending?.delete(index);
-        if (values) values[index] = 0;
-        setButtonActive(index, false);
+        releaseButton(index, values);
       }
       // Engage buttons the finger has slid onto.
       pressButtons(touch.identifier, change.pressed, values);
-      buttonTouches.set(touch.identifier, under);
     }
   };
 
@@ -289,8 +296,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       }
       const values = touchValues();
       for (const index of held) {
-        if (values) values[index] = 0;
-        setButtonActive(index, false);
+        releaseButton(index, values);
       }
     }
   };

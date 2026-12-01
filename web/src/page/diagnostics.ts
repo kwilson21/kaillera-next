@@ -553,29 +553,7 @@ export const createDiagnostics = () => {
     if (captureAllowed() && frameNum > 0 && frameNum <= 300 && frameNum % 60 === 0) {
       checkCanvasHealth(frameNum, 'early');
     }
-    if (frameNum % 60 !== 0 || frameNum <= 300) return;
-
-    // 1. RENDER-STALL: canvas pixel hash unchanged for 180+ frames.
-    if (isNativePaused?.()) {
-      renderLastHash = 0;
-      renderLastChangeFrame = frameNum;
-      renderStallLogged = false;
-    } else if (captureAllowed()) {
-      try {
-        const canvas = document.querySelector<HTMLCanvasElement>('#game canvas');
-        const gl = canvas && canvasGL(canvas);
-        if (isWebGL2(gl)) {
-          queueRenderHash(gl, frameNum);
-        } else {
-          dropRenderReadback();
-          recordRenderHash(captureCanvasHash(), frameNum);
-        }
-      } catch (_) {
-        dropRenderReadback();
-      }
-    }
-
-    // 2. INPUT-DEAD: local input all-zero for 300+ frames after being non-zero
+    // 1. INPUT-DEAD: local input all-zero for 300+ frames after being non-zero
     const isNonZero =
       localInput.buttons !== 0 ||
       localInput.lx !== 0 ||
@@ -606,6 +584,28 @@ export const createDiagnostics = () => {
           `focus=${hasFocus} gamepads=${gpCount}${padTouchSummary()}`,
       );
       inputDeadLogged = true;
+    }
+
+    if (frameNum % 60 !== 0 || frameNum <= 300) return;
+
+    // 2. RENDER-STALL: canvas pixel hash unchanged for 180+ frames.
+    if (isNativePaused?.()) {
+      renderLastHash = 0;
+      renderLastChangeFrame = frameNum;
+      renderStallLogged = false;
+    } else if (captureAllowed()) {
+      try {
+        const canvas = document.querySelector<HTMLCanvasElement>('#game canvas');
+        const gl = canvas && canvasGL(canvas);
+        if (isWebGL2(gl)) {
+          queueRenderHash(gl, frameNum);
+        } else {
+          dropRenderReadback();
+          recordRenderHash(captureCanvasHash(), frameNum);
+        }
+      } catch (_) {
+        dropRenderReadback();
+      }
     }
 
     // 3. AUDIO-STALL: audioContext not running during active gameplay

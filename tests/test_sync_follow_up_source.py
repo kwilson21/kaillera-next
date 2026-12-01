@@ -226,6 +226,7 @@ def _answer_direct(
         const _syncLog = () => {{}};
         const _useCRollback = {json.dumps(c_rollback)};
         const _liveStateConfirmed = () => {json.dumps(confirmed)};
+        const socket = {{ id: 'host', connected: true }};
         const _peers = {{ g: {{ slot: 1 }} }};
         const _peerPhantom = {{ 1: {json.dumps(phantom)} }};
         let _syncQueueEpoch = 1;
@@ -330,7 +331,7 @@ def test_the_direct_request_goes_through_the_watched_answer():
     src = LOCKSTEP_JS.read_text()
     handler = src[src.index("// Immediate (no -at: suffix): push now") :]
     handler = handler[: handler.index("// JSON messages")]
-    assert "_answerDirectSyncRequest(remoteSid, requestId);" in handler
+    assert "_answerDirectSyncRequest(remoteSid, requestId, { requestChannel: ch });" in handler
     assert "pushSyncState(" not in handler
 
 
@@ -417,6 +418,7 @@ def _socket_request(src_text):
         globalThis.window = {{ KNCore: {{ syncFollowUp: {{ directFollowUpDue, directWatchIsStale }} }} }};
         const _syncLog = () => {{}};
         const _playerSlot = 0, PHASE_RUNNING = 'running', _phase = 'running';
+        const socket = {{ id: 'host', connected: true }};
         const _peers = {{ g: {{ slot: 1 }} }};
         const _peerKey = (s) => s;
         const _requestIdFrom = (n) => Number(n) || 0;
@@ -481,6 +483,7 @@ def test_only_the_newest_direct_answer_schedules_the_follow_up():
         const _holdReconnectHostAnswer = () => false; // ordinary path; the guarded path has its own fixture
         globalThis.window = {{ KNCore: {{ syncFollowUp: {{ directFollowUpDue, directWatchIsStale }} }} }};
         const _syncLog = () => {{}};
+        const socket = {{ id: 'host', connected: true }};
         const _peers = {{ g: {{ slot: 1 }} }};
         const _peerPhantom = {{}};
         let _syncQueueEpoch = 1;

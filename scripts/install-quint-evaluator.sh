@@ -17,7 +17,7 @@ fi
 dir="${QUINT_HOME:-$HOME/.quint}/rust-evaluator-$version"
 archive=$(mktemp)
 trap 'rm -f "$archive"' EXIT
-curl --fail --silent --show-error --location --retry 3 \
+curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
   "https://github.com/quint-co/quint/releases/download/evaluator/$version/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz" \
   -o "$archive"
 printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --status

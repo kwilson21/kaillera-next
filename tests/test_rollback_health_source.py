@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKSTEP_JS = ROOT / "web/static/netplay-rollback.js"
+START_LOCKSTEP = "const startLockstep = ("
 ROLLBACK_C = ROOT / "build/kn_rollback/kn_rollback.c"
 ROLLBACK_H = ROOT / "build/kn_rollback/kn_rollback.h"
 INVARIANTS_DOC = ROOT / "docs/netplay-invariants.md"
@@ -198,7 +199,7 @@ def test_a_trap_while_arming_ends_the_match():
 
 def test_session_log_interval_covers_failed_starts_and_is_released_on_stop():
     src = LOCKSTEP_JS.read_text()
-    start = src.split("const startLockstep = () => {", 1)[1].split("\n  };\n", 1)[0]
+    start = src.split(START_LOCKSTEP, 1)[1].split("\n  };\n", 1)[0]
     stop = src.split("const stop = () => {", 1)[1].split("\n  };\n", 1)[0]
     # A second registration overwrites the only handle stop can cancel.
     assert src.count("setInterval(_periodicSyncLog,") == 1
@@ -216,7 +217,7 @@ def test_a_stopped_start_keeps_its_message():
     stop = src[src.index("const _stopAtStart = (reason, detail = {}) => {") :]
     stop = stop[: stop.index("\n  };\n")]
     assert "_coreFatalMessage = message;" in stop
-    start = src[src.index("const startLockstep = () => {") :][:600]
+    start = src[src.index(START_LOCKSTEP) :][:600]
     assert "_notifyCoreFatal(_coreFatalMessage);" in start
 
 
@@ -446,7 +447,7 @@ def test_pending_rollback_init_keeps_reliable_input_stream_alive():
     src = LOCKSTEP_JS.read_text()
 
     helper_idx = src.index("const _sendPendingRollbackInitInput = () => {")
-    helper_src = src[helper_idx : src.index("const startLockstep = () => {", helper_idx)]
+    helper_src = src[helper_idx : src.index(START_LOCKSTEP, helper_idx)]
     for snippet in (
         "const activePeers = getActivePeers();",
         "const hadLocalInputForFrame = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum);",
@@ -471,7 +472,7 @@ def test_a_guest_arms_on_the_rule_and_never_with_its_own_delay():
     src = LOCKSTEP_JS.read_text()
 
     guest_idx = src.index("const _guestStart = (source) => {")
-    guest_src = src[guest_idx : src.index("const startLockstep = () => {", guest_idx)]
+    guest_src = src[guest_idx : src.index(START_LOCKSTEP, guest_idx)]
     assert "window.KNCore.guestStartStep(heardDelay, heardStart, _frameNum, waitedMs, RB_INIT_TIMEOUT_MS)" in guest_src
     assert "window._rbDoInit(\n          heardDelay,\n          _frameNum," in guest_src
     assert "_stopAtStart('no-host'" in guest_src and "_stopAtStart('start-frame'" in guest_src
@@ -1103,7 +1104,7 @@ def test_only_its_own_answer_ends_a_resync_request():
     assert "forceFull" not in src
     # A direct request is answered by the watched answer, which numbers each
     # state it sends with the request it answers (specs/sync_follow_up.qnt).
-    assert "_answerDirectSyncRequest(remoteSid, requestId);" in host
+    assert "_answerDirectSyncRequest(remoteSid, requestId, { requestChannel: ch });" in host
     direct = src[src.index("const _answerDirectSyncRequest = (sid, requestId, via = {}) => {") :]
     direct = direct[: direct.index("\n  };\n")]
     assert "const requestIds = { [sid]: requestId };" in direct

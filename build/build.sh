@@ -824,6 +824,7 @@ KNHLE_EOF
     cp "${SCRIPT_DIR}/kn_rollback/kn_rollback.c" mupen64plus-core/src/main/kn_rollback.c
     cp "${SCRIPT_DIR}/kn_rollback/kn_rollback.h" mupen64plus-core/src/main/kn_rollback.h
     cp "${SCRIPT_DIR}/kn_rollback/kn_neural_prediction.h" "${SCRIPT_DIR}/kn_rollback/kn_prediction_policy.h" mupen64plus-core/src/main/
+    cp "${SCRIPT_DIR}/kn_rollback/kn_cost_prediction.h" mupen64plus-core/src/main/
     cp "${SCRIPT_DIR}/kn_rollback/kn_gameplay_addrs.h" mupen64plus-core/src/main/kn_gameplay_addrs.h
 
     # 2026-04-29 rollback-engine OOB-throw localization probes (diagnostic).

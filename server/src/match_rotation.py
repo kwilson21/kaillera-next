@@ -164,11 +164,12 @@ def _compute_metrics(
     checks = GameplayChecks()
     pacing_throttle_count = 0
     for e in merged_entries:
+        slot = e.get("slot")
         msg = e.get("msg")
         if not isinstance(msg, str):
             continue
         if msg.startswith("RB-CHECK "):
-            checks.observe(msg, e.get("slot"))
+            checks.observe(msg, slot)
         if "PACING-THROTTLE start" in msg:
             pacing_throttle_count += 1
 

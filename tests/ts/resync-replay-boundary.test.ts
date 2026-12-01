@@ -192,7 +192,7 @@ test('a host answer admitted after native replay starts cannot read the intermed
     const _admitReconnectNativeCapture = () => true;
     const ensureSyncBuffer = () => {};
     const _syncBufPtr = 0, _syncBufSize = 16;
-    let replayDepth = 0, admission, reads = 0;
+    let replayDepth = 0, admission, reads = 0, refusals = 0;
     const mod = {
       _kn_get_replay_depth: () => replayDepth,
       _kn_peek_pending_rollback: () => 2238,
@@ -210,7 +210,7 @@ test('a host answer admitted after native replay starts cannot read the intermed
     };
     ${from('  const pushSyncState = async (', '  // Host: the guests a state is for')}
     async () => {
-      const options = { requestIds: { guest: 2 }, watchFor: ['guest'] };
+      const options = { requestIds: { guest: 2 }, watchFor: ['guest'], onReplayActive: () => refusals++ };
       const queued = pushSyncState('guest', false, options);
       replayDepth = 5;
       admission();
@@ -218,12 +218,18 @@ test('a host answer admitted after native replay starts cannot read the intermed
       const rejected = { reads, watch: _followUpWatches.has('guest'), locked: _pushingSyncState };
 
       replayDepth = 0;
+      for (const replayRetry of [{ current: () => false, deadlineAt: 100 }, { current: () => true, deadlineAt: 0 }]) {
+        const stale = pushSyncState('guest', false, { ...options, replayRetry });
+        admission();
+        await stale;
+        if (reads || _followUpWatches.has('guest') || _pushingSyncState) throw Error('stale retry retained capture');
+      }
       const retry = pushSyncState('guest', false, options);
       admission();
       await retry;
       return JSON.stringify({
         rejected,
-        stable: { reads, changed: _followUpWatches.get('guest')?.changed, locked: _pushingSyncState },
+        stable: { reads, refusals, changed: _followUpWatches.get('guest')?.changed, locked: _pushingSyncState },
       });
     }
     `,
@@ -231,7 +237,7 @@ test('a host answer admitted after native replay starts cannot read the intermed
 
   assert.deepEqual(JSON.parse(await run()), {
     rejected: { reads: 0, watch: false, locked: false },
-    stable: { reads: 1, changed: true, locked: false },
+    stable: { reads: 1, refusals: 1, changed: true, locked: false },
   });
 });
 
@@ -353,6 +359,175 @@ test('repeated refused captures exhaust the host follow-up budget on a reachable
     `,
   );
   assert.deepEqual(JSON.parse(await run()), { attempts: [3, 3, 3, 3], remaining: 0 });
+});
+
+for (const mode of ['socket', 'dc'])
+  test(`a direct ${mode} request refused during replay retains its number until a safe capture`, async () => {
+    const run = (change?: string): Promise<string> =>
+      runInNewContext(
+        `
+    const PHASE_RUNNING = 1, PHASE_STOPPED = 2, SYNC_COORD_TIMEOUT_MS = 3000;
+    const _playerSlot = 0, _pushingSyncState = false, _frameNum = 2189;
+    const _useCRollback = true, _liveStateConfirmed = () => false;
+    const _recovery = {}, _checkpoint = null, _config = {}, _peerPhantom = {};
+    const _syncQueueGen = {}, _followUpWatches = new Map(), _directAnswerNewest = new Map();
+    const dc = {readyState: 'open'}, syncDc = {readyState: 'open'};
+    const _peers = {guest: {slot: 1, dc, syncDc}}, _syncLog = () => {};
+    const _holdReconnectHostAnswer = () => false;
+    const socket = {id: 'host', connected: true};
+    let now = 0, _phase = PHASE_RUNNING, _scheduledSyncRequests = [], _syncQueueEpoch = 1;
+    let pulse, replay = 0, admit;
+    const mod = {_kn_get_replay_depth: () => replay, _kn_get_frame: () => _frameNum};
+    const window = {EJS_emulator: {gameManager: {Module: mod}}, KNCore: {
+      syncFollowUp: {
+        directFollowUpDue: (current, sent, replaced) => current && sent && !replaced,
+        directWatchIsStale: () => false,
+      },
+      startEvery: (run) => { pulse = run; return () => { pulse = undefined; }; },
+    }};
+    const performance = { now: () => now };
+    const sent = [];
+    const pushSyncState = async (sid, _proactive, options) => {
+      await new Promise((resolve) => { admit = resolve; });
+      if (replay) {
+        options.onReplayActive?.();
+        return null;
+      }
+      sent.push([options.requestIds[sid], options.transport, options.reason]);
+      return [];
+    };
+    ${from('  const COORDINATED_CAPTURE_POLL_MS', '  const _captureSentSnapshotInputs =')}
+    async (change) => {
+      const settle = async () => { admit?.(); await Promise.resolve(); await Promise.resolve(); };
+      const via = ${mode === 'socket' ? "{transport: 'socket', reason: 'sync-chunk-timeout'}" : '{requestChannel: dc}'};
+      _answerDirectSyncRequest('guest', 3, via);
+      replay = 2;
+      await settle();
+      admit = undefined;
+      pulse?.();
+      if (admit || sent.length) throw Error('admission while replay is active');
+      if (change === 'replaced') {
+        _answerDirectSyncRequest('guest', 4, via);
+        await settle();
+        admit = undefined;
+      }
+      if (change === 'expired') now = 3000;
+      if (change === 'new socket') socket.id = 'new-host';
+      if (change === 'new channel') _peers.guest.dc = {readyState: 'open'};
+      if (change === 'closed channel') dc.readyState = 'closed';
+      if (change === 'new sync channel') _peers.guest.syncDc = {readyState: 'open'};
+      if (change === 'closed sync channel') syncDc.readyState = 'closed';
+      if (change === 'reset peer') _syncQueueGen.guest = 1;
+      if (change === 'stopped') _phase = PHASE_STOPPED;
+      replay = 0;
+      pulse?.();
+      await settle();
+      return JSON.stringify({sent, followUp: _scheduledSyncRequests.find((r) => r.followUp)?.requestId});
+    }
+    `,
+      )(change);
+
+    const sentVia = mode === 'socket' ? ['socket', 'sync-chunk-timeout'] : [null, null];
+    assert.deepEqual(JSON.parse(await run()), { sent: [[3, ...sentVia]], followUp: 3 });
+    assert.deepEqual(JSON.parse(await run('replaced')), { sent: [[4, ...sentVia]], followUp: 4 });
+    const transportChanges =
+      mode === 'socket' ? ['new socket'] : ['new channel', 'closed channel', 'new sync channel', 'closed sync channel'];
+    for (const change of ['expired', 'stopped', 'reset peer', ...transportChanges]) {
+      assert.deepEqual(JSON.parse(await run(change)), { sent: [] }, change);
+    }
+  });
+
+test('an accepted coordinated request supersedes a replay retry before handoff', async () => {
+  const run = (delayedByReplay: boolean): Promise<string> =>
+    runInNewContext(
+      `
+    const PHASE_RUNNING = 1, PHASE_STOPPED = 2, _phase = PHASE_RUNNING, _playerSlot = 0;
+    const SYNC_COORD_TIMEOUT_MS = 3000, _SYNC_REQUEST_COOLDOWN_MS = 5000;
+    const _syncRequestCooldowns = new Map(), _directAnswerNewest = new Map(), _followUpWatches = new Map();
+    const dc = {readyState: 'open'}, syncDc = {readyState: 'open'};
+    const _peers = {guest: {slot: 1, dc, syncDc}}, _syncQueueEpoch = 1, _syncQueueGen = {};
+    const _useCRollback = true, _liveStateConfirmed = () => true, _syncLog = () => {};
+    const _recovery = {}, _checkpoint = null, _config = {}, _peerPhantom = {};
+    const _holdReconnectHostAnswer = () => false, socket = {id: 'host', connected: true};
+    let now = 10000, _frameNum = 100, replay = 0, _scheduledSyncRequests = [], _pushingSyncState = false;
+    const performance = {now: () => now}, Date = {now: () => now};
+    let wake, release;
+    const sent = [];
+    const window = {EJS_emulator: {gameManager: {Module: {
+      _kn_get_frame: () => _frameNum, _kn_get_replay_depth: () => replay,
+    }}}, KNCore: {
+      startEvery: run => { wake = run; return () => { wake = undefined; }; },
+      syncFollowUp: {
+        directFollowUpDue: (current, sent, replaced) => current && sent && !replaced,
+        directWatchIsStale: (current, sent, replaced) => current && !sent && !replaced,
+      },
+    }};
+    const pushSyncState = async (sid, _proactive, options) => {
+      if (replay) {
+        options.onReplayActive?.();
+        return null;
+      }
+      const id = options.requestIds[sid];
+      if (id === 3) {
+        if (options.replayRetry && now >= options.replayRetry.deadlineAt) throw Error('retry missed capture deadline');
+        _pushingSyncState = true;
+        _followUpWatches.set(sid, {frame: _frameNum});
+        await new Promise(resolve => { release = resolve; });
+        _pushingSyncState = false;
+        if (options.replayRetry && !options.replayRetry.current()) return [sid];
+      }
+      sent.push(id);
+      return [];
+    };
+    ${from('  const COORDINATED_CAPTURE_POLL_MS', '  const _captureSentSnapshotInputs =')}
+    const receive = (id, data) => {
+      const e = {data}, ch = dc, remoteSid = 'guest';
+      let syncRequestIdNext = id;
+      ${from('          const requestId = syncRequestIdNext;', '        }\n        // JSON messages')}
+    };
+    async (delayedByReplay) => {
+      replay = delayedByReplay ? 5 : 0;
+      receive(3, 'sync-request-full');
+      await Promise.resolve();
+      if (delayedByReplay) {
+        replay = 0;
+        now = 12900;
+        wake();
+      }
+      const token = _directAnswerNewest.get('guest'), watch = _followUpWatches.get('guest');
+      if (!release || !token || !watch) throw Error('direct answer did not reach the pre-handoff wait');
+      now = 14999;
+      receive(4, 'sync-request-full-at:140');
+      if (_directAnswerNewest.get('guest') !== token || _scheduledSyncRequests.length)
+        throw Error('rate-limited request changed the answer');
+      now = 15100;
+      receive(4, 'sync-request-full-at:140');
+      const keptToken = _directAnswerNewest.get('guest') === token;
+      const keptWatch = _followUpWatches.get('guest') === watch;
+      release();
+      await Promise.resolve();
+      await Promise.resolve();
+      const scheduled = _scheduledSyncRequests.map(r => [r.requestId, r.followUp || 0]);
+      _frameNum = 140;
+      wake();
+      await Promise.resolve();
+      return JSON.stringify({keptToken, keptWatch, scheduled, sent});
+    }
+    `,
+    )(delayedByReplay);
+
+  assert.deepEqual(JSON.parse(await run(true)), {
+    keptToken: false,
+    keptWatch: true,
+    scheduled: [[4, 0]],
+    sent: [4],
+  });
+  assert.deepEqual(JSON.parse(await run(false)), {
+    keptToken: true,
+    keptWatch: true,
+    scheduled: [[4, 0]],
+    sent: [3, 4],
+  });
 });
 
 test('the host deadline dispatches without frame ticks and fences a stopped match', async () => {

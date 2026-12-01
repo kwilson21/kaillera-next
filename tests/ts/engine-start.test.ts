@@ -1,6 +1,34 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { delayAtJoin, delayAtStart, guestStartStep, type StartStep } from '../../web/src/engine-start.ts';
+import {
+  canAlignHostStart,
+  delayAtJoin,
+  delayAtStart,
+  guestStartStep,
+  hostStartHoldMs,
+  type StartStep,
+} from '../../web/src/engine-start.ts';
+
+test('host start alignment requires the single original peer and no pending join', () => {
+  assert.equal(canAlignHostStart(new Set([1]), false, 1), true);
+  assert.equal(canAlignHostStart(new Set([1, 2]), false, 1), false);
+  assert.equal(canAlignHostStart(new Set([1]), true, 1), false);
+  assert.equal(canAlignHostStart(new Set([1]), false, 2), false);
+  assert.equal(canAlignHostStart(null, false, 1), false);
+});
+
+test('the host start hold requires enough existing input delay and is capped at four frames', () => {
+  const frameMs = 1000 / 60;
+  for (const rtt of [0, -1, Number.NaN, Infinity, 20, 2 * frameMs]) {
+    assert.equal(hostStartHoldMs(rtt, frameMs, 4), 0);
+  }
+  assert.equal(hostStartHoldMs(90, frameMs, 4), 45);
+  assert.equal(hostStartHoldMs(90, frameMs, 1), 0);
+  assert.equal(hostStartHoldMs(90, frameMs, 2), 0);
+  assert.equal(hostStartHoldMs(132, frameMs, 4), 66);
+  assert.equal(hostStartHoldMs(135, frameMs, 4), 0);
+  assert.equal(hostStartHoldMs(220, frameMs, 8), 4 * frameMs);
+});
 
 test('only a restored input window overrides the negotiated startup delay', () => {
   for (const saved of [-1, 0, 1, 4, 12]) {

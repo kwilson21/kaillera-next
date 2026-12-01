@@ -25,7 +25,7 @@ class GameplayChecks:
     pairs: set[tuple[int, int]] = field(default_factory=set)
 
     # Each log direction has at most one unambiguous hash pair at the earliest frame.
-    reports: dict[tuple[int, int | None], tuple[int, int] | None] = field(default_factory=dict)
+    reports: dict[tuple[int, int], tuple[int, int] | None] = field(default_factory=dict)
 
     def observe(self, msg: str, slot: object) -> None:
         check = _CHECK.match(msg)
@@ -47,13 +47,12 @@ class GameplayChecks:
         if good and int(good[1]) < frame:
             self.last_good = max(self.last_good or 0, int(good[1]))
         peer = _PEER.search(msg)
-        if type(slot) is not int or not 0 <= slot < 4:
+        if not peer or type(slot) is not int or not 0 <= slot < 4:
             return
-        remote = int(peer[1]) if peer else None
-        if remote == slot or (remote is None and " slot=" in msg):
+        remote = int(peer[1])
+        if remote == slot:
             return
-        if remote is not None:
-            self.pairs.add((slot, remote))
+        self.pairs.add((slot, remote))
         values = _HASHES.search(msg)
         if values:
             key = (slot, remote)
@@ -65,12 +64,13 @@ class GameplayChecks:
                 self.reports[key] = None
 
     def corroborating_slots(self) -> tuple[int, int] | None:
+        # A missing log can hide a player. Only explicit targets establish both directions.
         for left in range(4):
             for right in range(left + 1, 4):
-                for a in (self.reports.get((left, right)), self.reports.get((left, None))):
-                    for b in (self.reports.get((right, left)), self.reports.get((right, None))):
-                        if a and b and a == (b[1], b[0]):
-                            return left, right
+                a = self.reports.get((left, right))
+                b = self.reports.get((right, left))
+                if a and b and a == (b[1], b[0]):
+                    return left, right
         return None
 
     def diagnosis(self, entries: list[dict]) -> str:
