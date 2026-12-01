@@ -17902,15 +17902,17 @@
     // due frame. Both callbacks share the deadline and forward-frame spacing.
     if (_coreFatalError) return; // abort during startLockstep setup must not leave a pump running
     const tickDue = window.KNCore.rollbackTickDue;
+    const tickEligibleAt = window.KNCore.rollbackTickEligibleAt;
     _tickNextAt = performance.now() + TICK_TARGET_MS;
     let lastForwardAt = -Infinity;
     let tickWorkerFailed = false;
-    const pump = () => {
+    const pump = (source) => {
       if (_phase !== PHASE_RUNNING || _externalTickPaused) return;
       const now = performance.now();
       const dueAt = _tickNextAt;
       if (!tickDue(now, dueAt, lastForwardAt)) return;
 
+      if (tickEligibleAt) _executionTiming?.slotEnter?.(dueAt, tickEligibleAt(dueAt, lastForwardAt), now, source);
       const missedSlot = tickDue(now, dueAt + TICK_TARGET_MS, lastForwardAt);
       let frameBeforeTick = _frameNum;
       tick();
@@ -17925,14 +17927,18 @@
         frameBeforeTick = _frameNum;
         tick();
       }
-      if (_tickReplayOnly || _phase !== PHASE_RUNNING) return;
+      if (_tickReplayOnly || _phase !== PHASE_RUNNING) {
+        _executionTiming?.slotYield?.(performance.now());
+        return;
+      }
       const after = performance.now();
       if (_frameNum > frameBeforeTick) lastForwardAt = after;
 
       _tickNextAt += TICK_TARGET_MS;
       // A long interruption can leave more debt than a normal replay.
+      let skippedSlots = 0;
       if (after - _tickNextAt > TICK_TARGET_MS * TICK_MAX_BACKLOG_SLOTS) {
-        const skippedSlots = Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
+        skippedSlots = Math.floor((after - _tickNextAt) / TICK_TARGET_MS);
         _tickDroppedSlots += skippedSlots;
         _tickNextAt = after + TICK_TARGET_MS;
         _syncLog(
@@ -17940,6 +17946,7 @@
             `tickWorkMs=${Math.round(after - now)} skippedSlots=${skippedSlots} hidden=${document.hidden}`,
         );
       }
+      _executionTiming?.slotConsume?.(after, _tickNextAt, skippedSlots);
       // Low Power Mode can align both document timers and display callbacks.
       if (missedSlot && !document.hidden && !_tickWorker && !tickWorkerFailed) startTickWorker();
     };
@@ -17955,7 +17962,7 @@
             _tickWorker = null;
             return;
           }
-          pump();
+          pump('worker');
           if (_tickWorker === worker) requestWake();
         };
         worker.onerror = () => {
@@ -17974,10 +17981,10 @@
     };
     const pumpOnDisplay = () => {
       _tickRaf = null;
-      if (!document.hidden) pump();
+      if (!document.hidden) pump('display');
       if (_tickInterval !== null) _tickRaf = APISandbox.nativeRAF(pumpOnDisplay);
     };
-    _tickInterval = setInterval(pump, TICK_PUMP_INTERVAL_MS);
+    _tickInterval = setInterval(() => pump('timer'), TICK_PUMP_INTERVAL_MS);
     _tickRaf = APISandbox.nativeRAF(pumpOnDisplay);
     _syncLog(`tick scheduler target=${TICK_TARGET_MS.toFixed(2)}ms pump=${TICK_PUMP_INTERVAL_MS}ms + display`);
     _startQualityWindow();

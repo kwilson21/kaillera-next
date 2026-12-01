@@ -60,6 +60,33 @@ test('replay loop CPU and actual steps exclude the surrounding replay tick', () 
   assert.deepEqual(summary.replayLoop, { steps: 3, threadCpuMs: 3.3, remainingTickCpuMs: 0.7 });
 });
 
+test('deadline records are bounded and passed through the trace summary', () => {
+  let now = 0;
+  const events = [];
+  const probe = runInNewContext(`(${createExecutionTiming})('host')`, {
+    performance: {
+      now: () => now,
+      mark: (name) => events.push({ name, ts: now * 1000, tts: now * 1000, pid: 2, tid: 3 }),
+      clearMarks() {},
+    },
+  });
+  probe.arm();
+  for (let i = 0; i < 8193; i++) {
+    now = i * 16;
+    probe.slotEnter(now, now, now, 'display');
+    probe.enter(now + 16);
+    now += 3;
+    probe.finish('advance');
+    probe.slotConsume(now, (i + 1) * 16, 0);
+  }
+  const window = probe.stop();
+  const { deadlineSlots } = summarizeExecutionTrace(events, 'host', window);
+  assert.equal(deadlineSlots.slots.length, 8192);
+  assert.equal(deadlineSlots.omittedSlots, 1);
+  assert.equal(deadlineSlots.incompleteSlots, 0);
+  assert.equal(deadlineSlots.slots[8191].dueAt, 8191 * 16);
+});
+
 test('replay loop attribution rejects missing, duplicate or out-of-order boundaries', () => {
   const { events, window } = fixture(true);
   const open = events.find((event) => event.name.endsWith('-loop-open'));
