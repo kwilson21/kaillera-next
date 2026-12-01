@@ -19,3 +19,15 @@ def test_current_cross_peer_controls():
             check=True,
         )
         assert json.loads(result.stdout)["failure"] is None
+
+
+def test_batched_probes_match_independent_processes():
+    command = ["node", "tests/rollback-native/cross-peer-probe.mjs", "HEAD"]
+
+    def probe(*args):
+        return json.loads(subprocess.check_output([*command, *args], cwd=ROOT, text=True, timeout=20))
+
+    seeds = [33501, 33508, 33501]
+    for policy in ("uniform", "directed"):
+        expected = [probe(str(seed), "", policy) for seed in seeds]
+        assert probe("--batch", json.dumps(seeds), policy) == expected
