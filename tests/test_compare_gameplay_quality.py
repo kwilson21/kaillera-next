@@ -211,6 +211,42 @@ def test_labeled_release_panel_counts_defects_once_and_checks_the_affected_compo
     assert partial["cases"][-1]["reason"] == "Missing served release identity"
 
 
+@pytest.mark.parametrize(
+    ("baseline_gap", "candidate_gap", "changed_seeds", "component", "outcome"),
+    [
+        (400, 2000, 3, "forwardGapP95Ms", "inconclusive"),
+        (400, 2000, 3, None, "inconclusive"),
+        (400, 2000, 3, "forwardTps", "detected"),
+        (16, 400, 2, "forwardGapP95Ms", "detected"),
+        (400, 2000, 1, None, "quiet"),
+    ],
+)
+def test_labeled_release_panel_resolves_overflow_only_when_bounds_decide(
+    tmp_path, baseline_gap, candidate_gap, changed_seeds, component, outcome
+):
+    from evaluate_gameplay_quality import evaluate
+
+    baseline, candidate = matrix(), matrix()
+    candidate["served_engine"]["sha256"] = {"engine": "different"}
+    for before, after in zip(baseline["trials"][:changed_seeds], candidate["trials"][:changed_seeds], strict=True):
+        before["metrics"]["guest"]["gameplayQuality"]["forwardGapP95Ms"] = baseline_gap
+        sample = after["metrics"]["guest"]["gameplayQuality"]
+        sample["forwardGapP95Ms"] = candidate_gap
+        if component == "forwardTps":
+            sample["forwardTps"] = 50
+
+    (tmp_path / "baseline.json").write_text(json.dumps(baseline))
+    (tmp_path / "candidate.json").write_text(json.dumps(candidate))
+    target = {"profile": "lan", "config": "dual-4", "role": "guest", "component": component}
+    case = {
+        "id": "overflow",
+        "baseline": "baseline.json",
+        "candidate": "candidate.json",
+        "expected": [target] if component else [],
+    }
+    assert evaluate([case], tmp_path)["cases"][0]["outcome"] == outcome
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("failed_run", [None, "first", "repeat"])
 def test_labeled_release_panel_rejects_repeated_pairs_even_after_failed_trials(
