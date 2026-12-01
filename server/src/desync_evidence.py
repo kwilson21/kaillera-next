@@ -25,7 +25,7 @@ class GameplayChecks:
     pairs: set[tuple[int, int]] = field(default_factory=set)
 
     # Each log direction has at most one unambiguous hash pair at the earliest frame.
-    reports: dict[tuple[int, int | None], tuple[int, int] | None] = field(default_factory=dict)
+    reports: dict[tuple[int, int], tuple[int, int] | None] = field(default_factory=dict)
 
     def observe(self, msg: str, slot: object) -> None:
         check = _CHECK.match(msg)
@@ -47,13 +47,12 @@ class GameplayChecks:
         if good and int(good[1]) < frame:
             self.last_good = max(self.last_good or 0, int(good[1]))
         peer = _PEER.search(msg)
-        if type(slot) is not int or not 0 <= slot < 4:
+        if not peer or type(slot) is not int or not 0 <= slot < 4:
             return
-        remote = int(peer[1]) if peer else None
-        if remote == slot or (remote is None and " slot=" in msg):
+        remote = int(peer[1])
+        if remote == slot:
             return
-        if remote is not None:
-            self.pairs.add((slot, remote))
+        self.pairs.add((slot, remote))
         values = _HASHES.search(msg)
         if values:
             key = (slot, remote)
@@ -64,22 +63,17 @@ class GameplayChecks:
             if self.reports.setdefault(key, pair) != pair or pair[0] == pair[1]:
                 self.reports[key] = None
 
-    def corroborating_slots(self, recorded_slots: set[int]) -> tuple[int, int] | None:
-        known_slots = recorded_slots | {slot for direction in self.pairs for slot in direction}
+    def corroborating_slots(self) -> tuple[int, int] | None:
+        # A missing log can hide a player. Only explicit targets establish both directions.
         for left in range(4):
             for right in range(left + 1, 4):
-                # A legacy report has no target. Use it only when the other
-                # slot is unambiguous and no targeted report supersedes it.
-                legacy = known_slots <= {left, right}
-                forward = (left, right)
-                reverse = (right, left)
-                a = self.reports.get((left, None) if legacy and forward not in self.pairs else forward)
-                b = self.reports.get((right, None) if legacy and reverse not in self.pairs else reverse)
+                a = self.reports.get((left, right))
+                b = self.reports.get((right, left))
                 if a and b and a == (b[1], b[0]):
                     return left, right
         return None
 
-    def diagnosis(self, entries: list[dict], recorded_slots: set[int]) -> str:
+    def diagnosis(self, entries: list[dict]) -> str:
         if self.first_frame is None:
             if self.matches:
                 return f"{self.matches} gameplay-hash comparisons reported agreement. Coverage is limited to sampled frames."
@@ -119,7 +113,7 @@ class GameplayChecks:
                             if skipped is None or witness < skipped:
                                 skipped = witness
         finding = f"Gameplay hashes differed at compared frame {self.first_frame}."
-        if witnesses := self.corroborating_slots(recorded_slots):
+        if witnesses := self.corroborating_slots():
             left, right = witnesses
             finding += f" P{left} and P{right} logged reversed local and remote hash values at that frame."
         if skipped:
