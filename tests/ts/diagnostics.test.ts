@@ -434,6 +434,38 @@ test('neutral input reports touch activity at the gap and when input resumes', (
   assert.doesNotMatch(messages[2] ?? '', /padStart/);
 });
 
+test('input gap detection counts every frame, including presses between diagnostic intervals', () => {
+  const window: DiagWindow = {
+    location: { hostname: 'kaillera.example', search: '' },
+    KNCapture: { allowed: () => false },
+    KNAudio: { ctx: { state: 'running' } },
+    addEventListener: () => undefined,
+  };
+  const document = { hasFocus: () => true };
+  vm.runInContext(pageScript(), vm.createContext({ window, document, URLSearchParams, navigator: {} }));
+  const diag = window.KNDiag ?? assert.fail('missing diagnostics');
+  const messages: string[] = [];
+  let frame = 360;
+  diag.init({ log: (line) => messages.push(line), getFrame: () => frame, getSlot: () => 1 });
+  const neutral = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  diag.checkFreeze({ ...neutral, buttons: 1 });
+  frame = 421;
+  diag.checkFreeze({ ...neutral, lx: 76 });
+  frame = 660;
+  diag.checkFreeze(neutral);
+  assert.equal(
+    messages.some((line) => line.startsWith('INPUT-DEAD')),
+    false,
+  );
+  frame = 721;
+  diag.checkFreeze(neutral);
+  assert.ok(messages.some((line) => line.includes('zeroSince=421 cur=721 gap=300f')));
+  frame = 722;
+  diag.notePadTouch('start');
+  diag.checkFreeze({ ...neutral, buttons: 1 });
+  assert.ok(messages.some((line) => line.startsWith('INPUT-RESUMED slot=1 cur=722')));
+});
+
 test('player switches and stored debugging preferences are inert on a hosted match', () => {
   const search =
     '?debug=1&knDiag&verbose=1&knperf=light&kntrace=1&kndiag=deep&desync=force&knflush=live&canvasCadence=1&tickProfile=1&rbProbe=1&tickReturnTrace=1&shadowVerbose=1&forceDesyncTick=1';
