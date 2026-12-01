@@ -52,7 +52,7 @@ def test_skipped_rewind_must_cover_the_checked_frame_and_the_right_peer_directio
 
 
 def test_reciprocal_hashes_are_independent_log_evidence_for_the_first_compared_frame():
-    a = row("RB-CHECK f=300 MISMATCH peer=0x-2 local=0x1 lastGood=280", 0)
+    a = row("RB-CHECK f=300 MISMATCH peer=0x-2 local=0x1 lastGood=280 slot=1", 0)
     b = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0xfffffffe lastGood=280 slot=0", 1)
     text = metrics([b, a]).gameplay_diagnosis
     assert "P0 and P1 logged reversed local and remote hash values at that frame" in text
@@ -98,3 +98,14 @@ def test_legacy_hash_cannot_identify_a_peer_in_a_mesh():
 
     targeted = {**legacy, "msg": legacy["msg"] + " slot=1"}
     assert "logged reversed" in metrics([targeted, reciprocal, third]).gameplay_diagnosis
+
+
+def test_two_available_logs_cannot_resolve_an_unaddressed_hash_report():
+    sessions = [{"slot": 0}, {"slot": 1}]
+    unaddressed = row("RB-CHECK f=300 MISMATCH peer=0x2 local=0x1", 0)
+    reciprocal = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 slot=0", 1)
+
+    result = _compute_metrics("match", sessions, [unaddressed, reciprocal], None, None)
+    assert (result.mismatch_count, result.first_divergence_frame) == (2, 300)
+    assert "Cause unconfirmed" in result.gameplay_diagnosis
+    assert "logged reversed" not in result.gameplay_diagnosis
