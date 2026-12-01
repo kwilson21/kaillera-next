@@ -437,6 +437,99 @@ for (const mode of ['socket', 'dc'])
     }
   });
 
+test('an accepted coordinated request supersedes a replay retry before handoff', async () => {
+  const run = (delayedByReplay: boolean): Promise<string> =>
+    runInNewContext(
+      `
+    const PHASE_RUNNING = 1, PHASE_STOPPED = 2, _phase = PHASE_RUNNING, _playerSlot = 0;
+    const SYNC_COORD_TIMEOUT_MS = 3000, _SYNC_REQUEST_COOLDOWN_MS = 5000;
+    const _syncRequestCooldowns = new Map(), _directAnswerNewest = new Map(), _followUpWatches = new Map();
+    const dc = {readyState: 'open'}, syncDc = {readyState: 'open'};
+    const _peers = {guest: {slot: 1, dc, syncDc}}, _syncQueueEpoch = 1, _syncQueueGen = {};
+    const _useCRollback = true, _liveStateConfirmed = () => true, _syncLog = () => {};
+    const _recovery = {}, _checkpoint = null, _config = {}, _peerPhantom = {};
+    const _holdReconnectHostAnswer = () => false, socket = {id: 'host', connected: true};
+    let now = 10000, _frameNum = 100, replay = 0, _scheduledSyncRequests = [], _pushingSyncState = false;
+    const performance = {now: () => now}, Date = {now: () => now};
+    let wake, release;
+    const sent = [];
+    const window = {EJS_emulator: {gameManager: {Module: {
+      _kn_get_frame: () => _frameNum, _kn_get_replay_depth: () => replay,
+    }}}, KNCore: {
+      startEvery: run => { wake = run; return () => { wake = undefined; }; },
+      syncFollowUp: {
+        directFollowUpDue: (current, sent, replaced) => current && sent && !replaced,
+        directWatchIsStale: (current, sent, replaced) => current && !sent && !replaced,
+      },
+    }};
+    const pushSyncState = async (sid, _proactive, options) => {
+      if (replay) {
+        options.onReplayActive?.();
+        return null;
+      }
+      const id = options.requestIds[sid];
+      if (id === 3) {
+        if (options.replayRetry && now >= options.replayRetry.deadlineAt) throw Error('retry missed capture deadline');
+        _pushingSyncState = true;
+        _followUpWatches.set(sid, {frame: _frameNum});
+        await new Promise(resolve => { release = resolve; });
+        _pushingSyncState = false;
+        if (options.replayRetry && !options.replayRetry.current()) return [sid];
+      }
+      sent.push(id);
+      return [];
+    };
+    ${from('  const COORDINATED_CAPTURE_POLL_MS', '  const _captureSentSnapshotInputs =')}
+    const receive = (id, data) => {
+      const e = {data}, ch = dc, remoteSid = 'guest';
+      let syncRequestIdNext = id;
+      ${from('          const requestId = syncRequestIdNext;', '        }\n        // JSON messages')}
+    };
+    async (delayedByReplay) => {
+      replay = delayedByReplay ? 5 : 0;
+      receive(3, 'sync-request-full');
+      await Promise.resolve();
+      if (delayedByReplay) {
+        replay = 0;
+        now = 12900;
+        wake();
+      }
+      const token = _directAnswerNewest.get('guest'), watch = _followUpWatches.get('guest');
+      if (!release || !token || !watch) throw Error('direct answer did not reach the pre-handoff wait');
+      now = 14999;
+      receive(4, 'sync-request-full-at:140');
+      if (_directAnswerNewest.get('guest') !== token || _scheduledSyncRequests.length)
+        throw Error('rate-limited request changed the answer');
+      now = 15100;
+      receive(4, 'sync-request-full-at:140');
+      const keptToken = _directAnswerNewest.get('guest') === token;
+      const keptWatch = _followUpWatches.get('guest') === watch;
+      release();
+      await Promise.resolve();
+      await Promise.resolve();
+      const scheduled = _scheduledSyncRequests.map(r => [r.requestId, r.followUp || 0]);
+      _frameNum = 140;
+      wake();
+      await Promise.resolve();
+      return JSON.stringify({keptToken, keptWatch, scheduled, sent});
+    }
+    `,
+    )(delayedByReplay);
+
+  assert.deepEqual(JSON.parse(await run(true)), {
+    keptToken: false,
+    keptWatch: true,
+    scheduled: [[4, 0]],
+    sent: [4],
+  });
+  assert.deepEqual(JSON.parse(await run(false)), {
+    keptToken: true,
+    keptWatch: true,
+    scheduled: [[4, 0]],
+    sent: [3, 4],
+  });
+});
+
 test('the host deadline dispatches without frame ticks and fences a stopped match', async () => {
   const run: () => Promise<string> = runInNewContext(
     `

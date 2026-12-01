@@ -12450,6 +12450,7 @@
           if (!isNaN(targetFrame) && targetFrame > _frameNum) {
             // Replace any existing request from this guest so requests don't stack
             _scheduledSyncRequests = _scheduledSyncRequests.filter((r) => r.targetSid !== remoteSid);
+            if (_directAnswerNewest.get(remoteSid)?.replayRetry) _directAnswerNewest.delete(remoteSid);
             // I1 (MF3): record wall-clock deadline so the drain
             // loop below can process the request immediately at
             // current frame if frame pacing can't reach targetFrame
@@ -18770,7 +18771,7 @@
       _syncLog(`SYNC-FOLLOW-UP-DIRECT target=${sid}: ${superseded} queued capture(s) superseded by a new answer`);
     }
     let replayRefused = false;
-    const token = {};
+    const token = { replayRetry: !!via.replayDeadlineAt };
     const options = {
       requestIds,
       watchFor: via.reconnectDebt ? [] : [sid],
