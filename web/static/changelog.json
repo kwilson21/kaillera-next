@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.77.0",
+    "date": "2026-12-01",
+    "changes": [
+      {
+        "type": "feat",
+        "message": "Enabled prod-calibrated neural input prediction by default in Smash 64 and Smash Remix Rollback matches (with a settings toggle to opt out)."
+      }
+    ]
+  },
+  {
     "version": "0.76.3",
     "date": "2026-12-01",
     "changes": [
