@@ -11,7 +11,7 @@ const pumpEnd = source.indexOf('    _resetCanvasCadence();', pumpStart);
 assert.ok(pumpStart >= 0 && pumpEnd > pumpStart, 'locate the production tick pump');
 const pumpSource = source.slice(pumpStart, pumpEnd);
 
-function setUp(measure = false) {
+function setUp({ measure = false, startHoldMs = 0 } = {}) {
   const frames = [];
   const logs = [];
   let timer;
@@ -57,6 +57,7 @@ function setUp(measure = false) {
     _tickDroppedSlots: 0,
     _executionTiming: probe,
     _startQualityWindow: () => {},
+    startHoldMs,
     TICK_TARGET_MS: 1000 / 60,
     TICK_PUMP_INTERVAL_MS: 6,
     TICK_REPLAY_PUMP_BUDGET_MS: 12,
@@ -131,6 +132,17 @@ test('a late callback does not burst or bunch forward frames', () => {
   assert.deepEqual(frames, [52, 64]);
 });
 
+test('the startup hold shifts the first slot and keeps the normal cadence', () => {
+  const { frames, wake } = setUp({ startHoldMs: 50 });
+  wake(50);
+  assert.deepEqual(frames, []);
+  wake(67);
+  wake(75);
+  wake(84, true);
+  wake(100);
+  assert.deepEqual(frames, [67, 84, 100]);
+});
+
 test('a replay and a forward frame share a slot without bursting', () => {
   const { frames, wake, replayFor } = setUp();
   replayFor(9);
@@ -143,7 +155,7 @@ test('a replay and a forward frame share a slot without bursting', () => {
 });
 
 test('deadline evidence accounts for replay yields, spacing, nonadvance slots and rebases', () => {
-  const { frames, wake, replayFor, skipNextTick, stopTiming } = setUp(true);
+  const { frames, wake, replayFor, skipNextTick, stopTiming } = setUp({ measure: true });
   replayFor(13);
   wake(17);
   wake(35, true);
