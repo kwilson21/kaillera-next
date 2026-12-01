@@ -35,6 +35,7 @@ INPUT_STALL_TIMEOUT_SECONDS = 5
 # The pacing criterion in tests/network-quality-windows.mjs uses these limits.
 MIN_FAIR_PROGRESS_FPS = 30
 FRAME_BUDGET_MS = 1000 / 60
+VISIBLE_REPLAY_LIMIT = 7
 STATISTICAL_CADENCE_MODELS = (
     "statistical_cadence",
     "statistical_deadline",
@@ -107,21 +108,24 @@ def softened(index, confidence):
     ]
 
 
-def heuristic(features, stall_timeout_seconds=None):
+def heuristic(features, stall_timeout_seconds=None, *, fast_covers_ordered_gap=False):
     rtt, tail, gap, longest, fast = features[:5]
-    if longest >= 2.0 or (fast < 0 and longest > 1.1):
-        grade = (
-            4
-            if stall_timeout_seconds is None or longest >= stall_timeout_seconds
-            else 3
-        )
-        return softened(grade, 0.70)
-    if longest >= 0.23 and (fast < 0 or fast > 0.65):
-        return softened(3, 0.62)
-    network_gap = min(gap, fast) if fast >= 0 else gap
+    if not fast_covers_ordered_gap:
+        if longest >= 2.0 or (fast < 0 and longest > 1.1):
+            grade = (
+                4
+                if stall_timeout_seconds is None or longest >= stall_timeout_seconds
+                else 3
+            )
+            return softened(grade, 0.70)
+        if longest >= 0.23 and (fast < 0 or fast > 0.65):
+            return softened(3, 0.62)
+    network_gap = (
+        fast if fast_covers_ordered_gap else (min(gap, fast) if fast >= 0 else gap)
+    )
     arrival_ms = 100 * rtt + 30 * tail + max(0, 100 * network_gap - 1000 / 60) / 4
     likely_depth = math.ceil(arrival_ms * 60 / 1000) - 4
-    bucket = bisect.bisect_left((1, 4, 7), likely_depth)
+    bucket = bisect.bisect_left((1, 4, VISIBLE_REPLAY_LIMIT), likely_depth)
     return softened(bucket, 0.62)
 
 
@@ -283,17 +287,39 @@ def classify(name, model, observation, fast_frame_gaps=False):
     # diagnostic without assigning a connection-quality grade.
     if x is None or x[-1] >= 0.8:
         return None
-    if name in STATISTICAL_CADENCE_MODELS and fast_frame_gaps and x[-3] == 0:
+    fast_cadence = None
+    if name in STATISTICAL_CADENCE_MODELS and fast_frame_gaps and x[-3] >= 0:
         duration = observation.get("durationMs") or 0
-        if (
-            duration > 0
-            and 1000 * observation["fastFrameGaps"]["observedFrames"] / duration
-            < model["minFps"]
-        ):
-            return None
+        if duration > 0:
+            fast_cadence = (
+                1000 * observation["fastFrameGaps"]["observedFrames"] / duration
+            )
+            if x[-3] == 0 and fast_cadence < model["minFps"]:
+                return None
     if name == "statistical" or name in STATISTICAL_CADENCE_MODELS:
-        probabilities = heuristic(x, model.get("stallTimeoutSeconds"))
         forward_fps = observation.get("forwardFps")
+        fast_advance_gap = (observation.get("fastFrameGaps") or {}).get(
+            "maxAdvanceGapMs"
+        )
+        fast_covers_ordered_gap = (
+            name in ("statistical_pacing", "statistical_replay")
+            and x[3] >= 2
+            and x[4] >= 0
+            and fast_cadence is not None
+            and fast_cadence >= model["minFps"]
+            and observation["fastFrameGaps"]["longestGapFrames"] <= VISIBLE_REPLAY_LIMIT
+            and type(fast_advance_gap) in (int, float)
+            and 0 <= fast_advance_gap <= VISIBLE_REPLAY_LIMIT * FRAME_BUDGET_MS
+            and forward_fps is not None
+            and math.isfinite(forward_fps)
+            and forward_fps >= model["minFps"]
+            and observation["normalStepP95Ms"] < model["frameBudgetMs"]
+        )
+        probabilities = heuristic(
+            x,
+            model.get("stallTimeoutSeconds"),
+            fast_covers_ordered_gap=fast_covers_ordered_gap,
+        )
         if (
             name in ("statistical_pacing", "statistical_replay")
             and probabilities[3] > 0.5
@@ -512,7 +538,7 @@ def browser_observation(observation):
         },
         "fastFrameGaps": numbers(
             observation.get("fastFrameGaps"),
-            ("observedFrames", "missingFrames", "longestGapFrames"),
+            ("observedFrames", "missingFrames", "longestGapFrames", "maxAdvanceGapMs"),
         ),
     }
 

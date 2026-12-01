@@ -3,6 +3,55 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createNetworkQualityShadow } from '../../web/src/play/network-quality-shadow.ts';
+import { classifyNetworkQuality } from '../../web/src/play/network-quality.ts';
+import { createFastFrameWindow, type ArrivalChannel } from '../../web/src/play/network-arrivals.ts';
+
+test('the pacing rule checks whether fast input covered a long ordered-channel gap', () => {
+  const observation = {
+    timingCoverage: true,
+    durationMs: 10_000,
+    normalStepP95Ms: 4,
+    forwardFps: 60,
+    rtt: { samples: 20, p50Ms: 27, p95Ms: 32 },
+    arrivalGaps: {
+      lockstep: { samples: 150, p95Ms: 20, maxMs: 5625 },
+      'rollback-input': { samples: 600, p95Ms: 23 },
+    },
+    fastFrameGaps: { observedFrames: 598, missingFrames: 2, longestGapFrames: 1, maxAdvanceGapMs: 32 },
+  };
+  assert.equal(classifyNetworkQuality(observation, 'deadline', 48), 'Unstable');
+  assert.equal(classifyNetworkQuality(observation, 'pacing', 48), 'Excellent');
+  for (const control of [
+    { forwardFps: 30 },
+    { normalStepP95Ms: 20 },
+    { fastFrameGaps: null },
+    { fastFrameGaps: { ...observation.fastFrameGaps, observedFrames: 200 } },
+    { fastFrameGaps: { ...observation.fastFrameGaps, missingFrames: 8, longestGapFrames: 8 } },
+    { fastFrameGaps: { observedFrames: 540, missingFrames: 0, longestGapFrames: 0, maxAdvanceGapMs: 1000 } },
+    { fastFrameGaps: { observedFrames: 540, missingFrames: 0, longestGapFrames: 0 } },
+  ]) {
+    assert.equal(classifyNetworkQuality({ ...observation, ...control }, 'pacing', 48), 'Unstable');
+  }
+});
+
+test('fast input silence includes window boundaries and ignores duplicate or older frames', () => {
+  const channel: ArrivalChannel = Object.assign(new EventTarget(), { label: 'rollback-input' });
+  const sample = createFastFrameWindow(0);
+  const record = (frame: number, at: number) => sample.record(channel, new Int32Array([frame, 0]).buffer, at);
+  record(10, 200);
+  record(11, 216);
+  assert.deepEqual(sample.summarize(channel, 250), {
+    observedFrames: 2,
+    missingFrames: 0,
+    longestGapFrames: 0,
+    maxAdvanceGapMs: 200,
+  });
+  record(11, 600);
+  record(9, 900);
+  assert.equal(sample.summarize(channel, 1000)?.maxAdvanceGapMs, 784);
+  record(12, 1200);
+  assert.equal(sample.summarize(channel, 1300)?.maxAdvanceGapMs, 984);
+});
 
 function simulation() {
   class Channel extends EventTarget {

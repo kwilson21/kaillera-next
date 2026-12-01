@@ -379,6 +379,14 @@ Six native-rendering seed-6854 matches passed, matching 6,238 finalized frames w
 
 The [TypeScript rules](../../web/src/play/network-quality.ts) consume the same aggregate observations as the Python evaluator. `--browser-cases --fast-frame-gaps` exports versioned comparison cases with only the fields needed for inference. The deadline and pacing decisions matched Python on all 856 synthetic and real observations in Chromium 158 and WebKit 27.2, including 4× Chromium CPU throttling. Across these tests and an earlier 848-case run on the same Mac, p99 batch-average costs stayed below 3.3 µs per rule. The timing starts with an already assembled observation.
 
+### Ordered-channel interruption
+
+At four frames with dual input, holding every 150th ordered message by 5.6 seconds left fast delivery active during seed 6898. Both browsers sustained 60 fps without stalls and matched all 1,787 finalized frames. Both later outcome grades were Excellent. The old rule called both earlier observations Unstable because it considered the maximum ordered gap alone.
+
+The pacing rule checks fast delivery and forward progress before using a long ordered gap as a severity signal. It requires the existing 48 Hz cadence on both measures, a normal step p95 within one frame, and fast-frame delivery within the seven-frame rollback limit. The probe bounds silence at both window edges and between advancing fast tags. Duplicate and reordered older tags do not extend coverage. Observations with no timing bound retain the ordered-gap grade. The deadline rule provides the comparison.
+
+Before adding the boundary check, the pacing correction matched both outcomes for seed 6898, retained 7/12 on the earlier severity panels, and withheld all four device controls. With the boundary check, seed 6902 measured an ordered gap of 5.62 seconds and maximum fast-input silence of 28.4 ms on the host and 32.1 ms on the guest. The host shadow reported Excellent and both peers matched all 2,170 finalized frames. Another browser match shared the machine, so the result stays outside timing comparisons.
+
 ### Mixed training
 
 Run the evaluator with `--train-native-matrix` for measured-only fitting. Add `--fine-tune-native` to pretrain the linear and neural models on synthetic windows, then run 12 epochs at a learning rate of 0.012. Each epoch uses every eligible measured window once and samples up to that many synthetic windows without replacement. Use `--matrix` for a separate measured panel. The evaluator requires matching lab fixtures and disjoint battle seeds, and records the matrix digests, example counts and training parameters with each artifact.
