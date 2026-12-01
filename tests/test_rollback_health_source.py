@@ -1104,7 +1104,7 @@ def test_only_its_own_answer_ends_a_resync_request():
     assert "forceFull" not in src
     # A direct request is answered by the watched answer, which numbers each
     # state it sends with the request it answers (specs/sync_follow_up.qnt).
-    assert "_answerDirectSyncRequest(remoteSid, requestId);" in host
+    assert "_answerDirectSyncRequest(remoteSid, requestId, { requestChannel: ch });" in host
     direct = src[src.index("const _answerDirectSyncRequest = (sid, requestId, via = {}) => {") :]
     direct = direct[: direct.index("\n  };\n")]
     assert "const requestIds = { [sid]: requestId };" in direct
