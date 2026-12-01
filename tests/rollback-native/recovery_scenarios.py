@@ -269,12 +269,7 @@ def main():
             args.reverse_order,
         )
         print(json.dumps(report, indent=2))
-        return int(
-            any(
-                row["fixed_target"] or row["current_findings"] or row["current_witness_failure"]
-                for row in report["rows"]
-            )
-        )
+        return int(bool(report["invalid_seeds"]))
     lib = ctypes.CDLL(str(args.library.resolve()))
     if args.replay:
         report = json.loads(args.replay.read_text())
