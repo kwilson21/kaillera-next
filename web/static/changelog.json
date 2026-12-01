@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.76.3",
+    "date": "2026-12-01",
+    "changes": [
+      {
+        "type": "fix",
+        "message": "Fixed a Rollback recovery delay when a resync request arrives while the host is replaying frames."
+      },
+      {
+        "type": "fix",
+        "message": "The optional Rollback predictor now adapts to steady analog-stick movement to reduce replay work."
+      }
+    ]
+  },
+  {
     "version": "0.76.2",
     "date": "2026-11-30",
     "changes": [
