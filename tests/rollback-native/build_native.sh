@@ -14,6 +14,7 @@ OUT="$HERE/build"
 mkdir -p "$OUT/src"
 
 cp "$SRC/kn_rollback.c" "$SRC/kn_rollback.h" "$SRC/kn_gameplay_addrs.h" \
+    "$SRC/kn_prediction_policy.h" "$SRC/kn_neural_prediction.h" "$SRC/kn_cost_prediction.h" \
     "$SRC/kn_hash_registry.c" "$SRC/kn_hash_registry.h" "$OUT/src/"
 python3 "$ROOT/build/inject-rb-probes.py" "$OUT/src" >/dev/null
 

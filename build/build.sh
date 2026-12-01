@@ -223,6 +223,11 @@ if [ -d "${PATCHES_DIR}" ]; then
         echo "    Added runtime delay-frames update WASM exports"
     fi
 
+    if grep -q "_kn_set_true_rollback" Makefile.emulatorjs && ! grep -q "_kn_configure_neural_predictor" Makefile.emulatorjs; then
+        sed -i 's|_kn_set_true_rollback,|_kn_set_true_rollback,_kn_neural_predictor_buffer,_kn_configure_neural_predictor,|' Makefile.emulatorjs
+        echo "    Added neural input predictor WASM exports"
+    fi
+
     # 2026-04-29 rollback-engine OOB-throw localization probes. Exports the
     # last rollback phase/frame/slot/serialize counters so JS can dump them
     # in the STEP-THREW handler. Remove once root cause is found.
@@ -817,6 +822,9 @@ KNHLE_EOF
     echo "    Installing kn_rollback.c/h..."
     cp "${SCRIPT_DIR}/kn_rollback/kn_rollback.c" mupen64plus-core/src/main/kn_rollback.c
     cp "${SCRIPT_DIR}/kn_rollback/kn_rollback.h" mupen64plus-core/src/main/kn_rollback.h
+    cp "${SCRIPT_DIR}/kn_rollback/kn_prediction_policy.h" mupen64plus-core/src/main/kn_prediction_policy.h
+    cp "${SCRIPT_DIR}/kn_rollback/kn_neural_prediction.h" mupen64plus-core/src/main/kn_neural_prediction.h
+    cp "${SCRIPT_DIR}/kn_rollback/kn_cost_prediction.h" mupen64plus-core/src/main/kn_cost_prediction.h
     cp "${SCRIPT_DIR}/kn_rollback/kn_gameplay_addrs.h" mupen64plus-core/src/main/kn_gameplay_addrs.h
 
     # 2026-04-29 rollback-engine OOB-throw localization probes (diagnostic).

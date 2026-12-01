@@ -14996,6 +14996,19 @@
           detMod._kn_set_true_rollback(localCaps.trueRollback ? 1 : 0);
           _syncLog(`C-ROLLBACK trueRollback=${localCaps.trueRollback ? 1 : 0}`);
         }
+        {
+          const game = _config?.gameId;
+          const eligible =
+            localCaps.trueRollback &&
+            !_config?.lockstep &&
+            !_isSpectator &&
+            !RB_SHADOW_EMU &&
+            (game === 'ssb64' || game === 'smash-remix');
+          const model = eligible ? _config?.neuralPredictor : undefined;
+          if (window.KNCore?.play?.configureNeuralPredictor?.(detMod, model)) {
+            _syncLog('C-ROLLBACK input predictor=neural+cost');
+          }
+        }
         // Set the C engine's frame counter so kn_get_frame()/exchanged input
         // frame numbers line up across peers. Late-join: _frameNum was set
         // to the host's frame from the loaded state. Deferred-init guest:

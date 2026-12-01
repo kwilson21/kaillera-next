@@ -35,6 +35,7 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #endif
+#include "kn_neural_prediction.h"
 
 /* Global flag: when set, gen_interrupt() in the core skips non-essential
  * interrupts during rollback replay. Defined here so both kn_rollback.c
@@ -277,6 +278,8 @@ typedef struct {
     int frame;    /* frame number this input belongs to (-1 if unused) */
 } kn_input_t;
 
+#include "kn_cost_prediction.h"
+
 /* ── Rollback state ────────────────────────────────────────────────── */
 static struct {
     int initialized;
@@ -372,6 +375,8 @@ static struct {
     kn_input_t prev_known[KN_MAX_PLAYERS]; /* for dead-reckoning (input before last_known) */
     int slot_active[KN_MAX_PLAYERS]; /* 1 once kn_feed_input called for this slot */
     int confirmed_frame[KN_MAX_PLAYERS]; /* highest frame confirmed by kn_feed_input */
+    kn_neural_history neural_prediction[KN_MAX_PLAYERS]; /* per-slot self-healing guard */
+    kn_cost_history stick_prediction[KN_MAX_PLAYERS]; /* per-slot cost-aware stick specialist */
 
     /* Previous-frame applied input for dirty-input serialize gate.
      * RetroArch runahead approach: only save state when the input
@@ -1282,6 +1287,8 @@ EMSCRIPTEN_KEEPALIVE
 void kn_rollback_shutdown(void) {
     int i;
     if (!rb.initialized) return;
+    memset(rb.neural_prediction, 0, sizeof(rb.neural_prediction));
+    memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
     if (rb.ring_bufs) {
         for (i = 0; i < rb.ring_size; i++) {
             free(rb.ring_bufs[i]);
@@ -1359,6 +1366,8 @@ EMSCRIPTEN_KEEPALIVE
 void kn_rollback_slot_reset(int slot) {
     int i;
     if (!rb.initialized || slot < 0 || slot >= KN_MAX_PLAYERS) return;
+    memset(&rb.neural_prediction[slot], 0, sizeof(rb.neural_prediction[slot]));
+    memset(&rb.stick_prediction[slot], 0, sizeof(rb.stick_prediction[slot]));
     rb.slot_active[slot] = 0;
     rb.confirmed_frame[slot] = 0;
     memset(&rb.last_known[slot], 0, sizeof(rb.last_known[slot]));
@@ -1380,7 +1389,7 @@ EMSCRIPTEN_KEEPALIVE
  * dead-reckoning for the sticks (clamped to the N64 range), repeat-last
  * for buttons, which are digital. Shared by the forward and replay paths
  * so both guess the same way. */
-static kn_input_t rb_predict_input(int s) {
+static kn_input_t rb_predict_input(int s, int tag) {
     #define KN_CLAMP_STICK(v) ((v) < -83 ? -83 : (v) > 83 ? 83 : (v))
     kn_input_t p = rb.last_known[s];
     p.lx = KN_CLAMP_STICK(2 * rb.last_known[s].lx - rb.prev_known[s].lx);
@@ -1389,6 +1398,30 @@ static kn_input_t rb_predict_input(int s) {
     p.cy = KN_CLAMP_STICK(2 * rb.last_known[s].cy - rb.prev_known[s].cy);
     p.buttons = rb.last_known[s].buttons;
     #undef KN_CLAMP_STICK
+    if (kn_neural_enabled) {
+        const kn_input_t *last = &rb.last_known[s];
+        const kn_input_t *previous = &rb.prev_known[s];
+        const int recent[5] = {last->buttons, last->lx, last->ly, last->cx, last->cy};
+        const int earlier[5] = {previous->buttons, previous->lx, previous->ly, previous->cx, previous->cy};
+        int chosen[5] = {p.buttons, p.lx, p.ly, p.cx, p.cy};
+        kn_neural_predict(&rb.neural_prediction[s], tag, tag - last->frame, last->frame - previous->frame,
+                          recent, earlier, chosen);
+        p.buttons = chosen[0];
+        p.lx = chosen[1];
+        p.ly = chosen[2];
+        p.cx = chosen[3];
+        p.cy = chosen[4];
+        int frame = previous->frame - (last->frame - previous->frame);
+        const kn_input_t *old = NULL;
+        if (frame >= 0) {
+            int idx = frame % KN_INPUT_RING_SIZE;
+            const kn_input_t *entry = &rb.inputs[s][idx];
+            int is_pred = rb.predicted[s][idx] && rb.predicted_values[s][idx].frame == frame;
+            if (entry->present && entry->frame == frame && !is_pred)
+                old = entry;
+        }
+        kn_cost_predict(&rb.stick_prediction[s], tag, last, previous, old, &p);
+    }
     return p;
 }
 
@@ -1427,6 +1460,13 @@ int kn_feed_input(int slot, int frame, int buttons, int lx, int ly, int cx, int 
      * buffer at idx may contain stale predictions from 256 frames ago. */
     if (rb.predicted[slot][idx] && rb.predicted_values[slot][idx].frame == frame) {
         kn_input_t *pred = &rb.predicted_values[slot][idx];
+        if (kn_neural_enabled) {
+            int late = rb.frame - frame;
+            int cost = late < 1 ? 1 : late > 7 ? 7 : late;
+            const int actual_words[5] = {buttons, lx, ly, cx, cy};
+            kn_neural_observe(&rb.neural_prediction[slot], frame, cost, actual_words);
+            kn_cost_observe(&rb.stick_prediction[slot], frame, cost, &real_input);
+        }
         /* Exact prediction match. A predicted stick value that differs from
          * the real one by any amount leaves different game state on the
          * peer that predicted it (SSB64 stores raw stick bytes, and walk
@@ -1822,7 +1862,7 @@ int kn_pre_tick(int buttons, int lx, int ly, int cx, int cy, int frame_adv) {
                     int unconfirmed = (inp->present && inp->frame == replay_apply && rb.predicted[s][idx]);
                     int missing = !(inp->present && inp->frame == replay_apply);
                     if (rb.slot_active[s] && (unconfirmed || missing)) {
-                        kn_input_t pred_input = rb_predict_input(s);
+                        kn_input_t pred_input = rb_predict_input(s, replay_apply);
                         if (missing) rb.prediction_count++;
                         *inp = pred_input;
                         inp->present = 1;
@@ -1917,7 +1957,7 @@ int kn_pre_tick(int buttons, int lx, int ly, int cx, int cy, int frame_adv) {
                  *
                  * Clamped to N64 stick range [-83, 83] to prevent
                  * extrapolation from producing out-of-range values. */
-                kn_input_t pred_input = rb_predict_input(s);
+                kn_input_t pred_input = rb_predict_input(s, apply_frame);
                 /* Detect ring-wrap: this slot was previously predicted for a
                  * different (older) frame whose real input never arrived to
                  * verify it. The old prediction will never be checked once we
@@ -3131,6 +3171,8 @@ int kn_apply_split_state_partial_with_aux(
     if (rb.ring_hidden_state) kn_restore_hidden_state_impl(hidden_state);
     if (rb.ring_hle_state) kn_hle_restore_from(hle_state);
 
+    memset(rb.neural_prediction, 0, sizeof(rb.neural_prediction));
+    memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
     rb.frame = frame;
     rb.did_restore = 1;
     /* Clear any in-flight rollback state. The caller (worker
@@ -3234,6 +3276,8 @@ void kn_set_frame(int frame) {
             frame, rb.frame, rb.replay_remaining, rb.pending_rollback);
         return;
     }
+    memset(rb.neural_prediction, 0, sizeof(rb.neural_prediction));
+    memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
     rb.frame = frame;
     /* The live state is no longer the one last saved: a resync has just
      * loaded the host's state for `frame` (the page calls this on every

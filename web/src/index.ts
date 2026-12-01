@@ -58,6 +58,7 @@ import * as connectionNotices from './play/connection-notices.ts';
 import { installShared } from './page/shared.ts';
 import * as delay from './play/delay.ts';
 import * as gameStart from './play/game-start.ts';
+import { configureNeuralPredictor } from './play/input-predictor.ts';
 import * as joinPlan from './play/join-plan.ts';
 import * as mode from './play/mode.ts';
 import * as menus from './play/menus.ts';
@@ -453,6 +454,7 @@ export const KNCore = {
   site: KNSite,
   /** The play page's own logic, moving here from web/static/play.js piece by piece. */
   play: {
+    configureNeuralPredictor,
     escapeHtml,
     inviteUrl,
     roomClosedMessage,

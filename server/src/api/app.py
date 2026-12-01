@@ -842,8 +842,15 @@ def create_app(lifespan=None) -> FastAPI:
     # current core file with a content-hash query param so cache-busting
     # is automatic. See `_compute_core_info` for the rationale.
     @app.get("/api/core-info")
-    async def core_info() -> dict:
-        return _get_core_info()
+    async def core_info(neural: bool = False) -> dict:
+        info = _get_core_info()
+        if neural:
+            from src.neural_predictor import get_neural_predictor_model
+
+            model = get_neural_predictor_model()
+            if model:
+                return {**info, "neuralPredictor": model}
+        return info
 
     # EmulatorJS fetches /static/ejs/cores/reports/<core>.json on boot to
     # read a `buildStart` timestamp; if missing, it logs "Could not fetch

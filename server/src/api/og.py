@@ -219,8 +219,16 @@ def _keepalive_seconds() -> int:
 
 def _inject_kn_config(html: str, *, rom_sharing_enabled: bool) -> str:
     """Inject server-side feature flags as window.KN_CONFIG before </head>."""
-    config_js = (
-        f'<script>window.KN_CONFIG = {{"romSharingEnabled": {"true" if rom_sharing_enabled else "false"}, '
-        f'"keepaliveSeconds": {_keepalive_seconds()}}};</script>'
-    )
+    import json
+
+    from src.neural_predictor import get_neural_predictor_model
+
+    config: dict[str, object] = {
+        "romSharingEnabled": bool(rom_sharing_enabled),
+        "keepaliveSeconds": _keepalive_seconds(),
+    }
+    model = get_neural_predictor_model()
+    if model:
+        config["neuralPredictor"] = model
+    config_js = f"<script>window.KN_CONFIG = {json.dumps(config, separators=(',', ':'))};</script>"
     return html.replace("</head>", f"  {config_js}\n</head>", 1)

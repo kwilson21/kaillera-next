@@ -3527,6 +3527,9 @@
       lockstep: mode === 'lockstep',
       romHash: _romHash ?? null,
       gameId: _gameId ?? null,
+      neuralPredictor: document.getElementById('opt-neural-prediction')?.checked
+        ? window.KN_CONFIG?.neuralPredictor
+        : undefined,
       uploadToken: _uploadToken,
       isMobile: _isMobile,
       onStatus: (msg) => {
@@ -5240,6 +5243,18 @@
         if (delayAuto.checked) delaySelect.value = String(currentAutoDelayValue());
         updateDelayEffectiveHintFromPicker();
       });
+    }
+    const neuralPrediction = document.getElementById('opt-neural-prediction');
+    const neuralSetting = document.getElementById('input-predictor-setting');
+    if (neuralPrediction && neuralSetting && !isSpectator && window.KN_CONFIG?.neuralPredictor) {
+      const storageKey = 'kn-neural-prediction';
+      // Enabled by default so players get lower rollback cost automatically;
+      // unchecking persists '0' to opt out.
+      neuralPrediction.checked = _safeGet('localStorage', storageKey) !== '0';
+      neuralPrediction.addEventListener('change', () => {
+        _safeSet('localStorage', storageKey, neuralPrediction.checked ? '1' : '0');
+      });
+      neuralSetting.hidden = false;
     }
     wireAdvancedSummaryStatus();
 
