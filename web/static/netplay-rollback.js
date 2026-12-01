@@ -14300,7 +14300,7 @@
     // Both sides reset and start true lockstep sync
     // (Warmup removed — deterministic timing patch makes it unnecessary)
     _frameNum = 0;
-    startLockstep();
+    startLockstep(true);
   };
 
   let _cacheAttempted = false;
@@ -17104,7 +17104,7 @@
     return false;
   };
 
-  const startLockstep = () => {
+  const startLockstep = (freshStart = false) => {
     // Late join and reconnect cannot resume a dead core.
     if (_coreFatalError) {
       _syncLog('FATAL-CORE-ABORT start blocked — core is dead, reload required');
@@ -17112,6 +17112,7 @@
       return;
     }
     if (_phase === PHASE_RUNNING) return;
+    const startHadPendingJoin = _pendingLateJoinPeerSlots.size > 0;
     _phase = PHASE_RUNNING;
     _endHostAnswerDeadline(true);
     _endStartLoadWait(true);
@@ -17898,12 +17899,34 @@
     if (conn) conn.addEventListener('change', _networkChangeHandler);
     window.addEventListener('online', _networkChangeHandler);
 
+    // The guest starts after receiving the host's configuration. Shift the
+    // host's first slot when the existing input window can cover that trip.
+    let startHoldMs = 0;
+    if (
+      freshStart &&
+      _playerSlot === 0 &&
+      _frameNum === 0 &&
+      activePeers.length === 1 &&
+      _leftOutOfStart.size === 0 &&
+      window.KNCore.canAlignHostStart?.(_startCohortSlots, startHadPendingJoin, activePeers[0].slot) &&
+      !_demoMode &&
+      _useCRollback &&
+      activePeers[0].synthetic !== true &&
+      !_delayIsLockstep() &&
+      _rbTransport === 'dual'
+    ) {
+      const samples = activePeers[0].rttSamples;
+      const rtt = samples?.length === 20 ? samples[10] : 0;
+      startHoldMs = window.KNCore.hostStartHoldMs?.(rtt, TICK_TARGET_MS, DELAY_FRAMES) ?? 0;
+      _syncLog(`RB-START-HOLD ms=${startHoldMs.toFixed(2)} rtt=${rtt.toFixed(2)}`);
+    }
+
     // Display callbacks give a throttled timer another opportunity to run a
     // due frame. Both callbacks share the deadline and forward-frame spacing.
     if (_coreFatalError) return; // abort during startLockstep setup must not leave a pump running
     const tickDue = window.KNCore.rollbackTickDue;
     const tickEligibleAt = window.KNCore.rollbackTickEligibleAt;
-    _tickNextAt = performance.now() + TICK_TARGET_MS;
+    _tickNextAt = performance.now() + TICK_TARGET_MS + startHoldMs;
     let lastForwardAt = -Infinity;
     let tickWorkerFailed = false;
     const pump = (source) => {

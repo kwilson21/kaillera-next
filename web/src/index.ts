@@ -19,7 +19,7 @@ import { decodeDesyncDigest } from './desync-digest.ts';
 import { fieldsToFlag } from './desync-fields.ts';
 import { lockstepStep } from './lockstep-wait.ts';
 import { tickDue as rollbackTickDue, tickEligibleAt as rollbackTickEligibleAt } from './rollback-tick-pacing.ts';
-import { delayAtJoin, delayAtStart, guestStartStep } from './engine-start.ts';
+import { canAlignHostStart, delayAtJoin, delayAtStart, guestStartStep, hostStartHoldMs } from './engine-start.ts';
 import { cLogDrain, cLogDroppedSince, cLogTail } from './c-log-tail.ts';
 import { audioTransition, hashPixels, measureCanvasHealth, screenshotCrop } from './diagnostics.ts';
 import { installDiagnostics } from './page/diagnostics.ts';
@@ -355,6 +355,8 @@ export const KNCore = {
   createGameplayQuality,
   rollbackTickDue,
   rollbackTickEligibleAt,
+  canAlignHostStart,
+  hostStartHoldMs,
   matchSave,
   startAfter,
   startEvery,

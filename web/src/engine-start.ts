@@ -95,3 +95,20 @@ export function delayAtJoin(hostDelay: number, own: number, offered: number, fal
 export function delayAtStart(saved: number, negotiated: number): number {
   return saved >= 0 ? saved : negotiated;
 }
+
+//@ skip
+export function canAlignHostStart(
+  cohort: ReadonlySet<number> | null,
+  hasPendingJoin: boolean,
+  peerSlot: number,
+): boolean {
+  return !hasPendingJoin && cohort?.size === 1 && cohort.has(peerSlot);
+}
+
+// Shift only when the current input window can cover the one-way estimate.
+//@ skip
+export function hostStartHoldMs(medianRttMs: number, frameMs: number, delayFrames: number): number {
+  const oneWayMs = medianRttMs / 2;
+  if (!Number.isFinite(oneWayMs) || oneWayMs <= frameMs || oneWayMs > delayFrames * frameMs) return 0;
+  return Math.min(oneWayMs, 4 * frameMs);
+}
