@@ -1,14 +1,16 @@
 """Seed and reduce a synthetic cold-core cross-peer resync scenario.
 
-Each replay starts with fresh core instances and VM state. A search can reuse
-the compiled module across trials. The fixture checks native state and sidecar
+Each replay starts with fresh core instances and VM state. The seed search
+and reducer share compilation. The fixture checks native state and sidecar
 codecs without network handlers or emulated gameplay.
 """
 
 import argparse
 import json
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
+from select import select
 
 from recovery_scenarios import minimize
 
@@ -30,23 +32,52 @@ def search_probes(revision, seeds, *, directed=False, stop_after_failure=True):
     return json.loads(subprocess.check_output(command, cwd=ROOT, text=True, timeout=30))
 
 
+@contextmanager
+def replay_session(revision):
+    command = ["node", str(PROBE), revision, "--session"]
+    with subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+
+        def request(seed, actions=None, *, directed=False):
+            proc.stdin.write(json.dumps([seed, actions, "directed" if directed else "uniform"]) + "\n")
+            proc.stdin.flush()
+            if not select([proc.stdout], [], [], 30)[0]:
+                raise subprocess.TimeoutExpired(command, 30)
+            reply = proc.stdout.readline()
+            if not reply:
+                raise RuntimeError("cross-peer probe ended before replying")
+            parsed = json.loads(reply)
+            return parsed["result"], parsed["cpuSeconds"]
+
+        try:
+            yield request
+            proc.stdin.close()
+            if proc.wait(timeout=30):
+                raise subprocess.CalledProcessError(proc.returncode, command)
+        except BaseException:
+            proc.kill()
+            raise
+
+
 def campaign(revision, seed, *, trials=1, directed=False):
-    reports = search_probes(revision, list(range(seed, seed + trials)), directed=directed)
-    report = reports[-1]
-    if trials > 1:
-        report["executed_trials"] = len(reports)
-    seed = report["seed"]
-    if report["failure"]:
-
-        def replay(_lib, actions):
-            result = run(revision, seed, actions)
-            return result["failure"], result["index"], set()
-
-        report["reduced"] = minimize(None, report["actions"], report["failure"], runner=replay)
-        if run(revision, seed, report["reduced"])["failure"] != report["failure"]:
-            raise RuntimeError("reduced cross-peer scenario did not replay")
-    else:
+    if not 1 <= trials <= 8:
+        raise ValueError("cross-peer search requires one to eight trials")
+    with replay_session(revision) as request:
+        for trial_seed in range(seed, seed + trials):
+            report, _ = request(trial_seed, directed=directed)
+            if report["failure"]:
+                break
+        if trials > 1:
+            report["executed_trials"] = trial_seed - seed + 1
         report["reduced"] = None
+        if report["failure"]:
+
+            def replay(_lib, actions):
+                result, _ = request(trial_seed, actions)
+                return result["failure"], result["index"], set()
+
+            report["reduced"] = minimize(None, report["actions"], report["failure"], runner=replay)
+            if request(trial_seed, report["reduced"])[0]["failure"] != report["failure"]:
+                raise RuntimeError("reduced cross-peer scenario did not replay")
     return report
 
 

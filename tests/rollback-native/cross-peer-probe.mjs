@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -133,7 +134,15 @@ function evaluate(seed, suppliedActions, policy) {
 const mode = process.argv[3];
 const policy = process.argv[5] || 'uniform';
 assert.ok(['uniform', 'directed'].includes(policy));
-if (mode === '--batch') {
+if (mode === '--session') {
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    const [seed, actions, requestPolicy] = JSON.parse(line);
+    assert.ok(Number.isSafeInteger(seed) && ['uniform', 'directed'].includes(requestPolicy));
+    const result = evaluate(seed, actions, requestPolicy);
+    const usage = process.cpuUsage();
+    process.stdout.write(JSON.stringify({ result, cpuSeconds: (usage.user + usage.system) / 1e6 }) + '\n');
+  }
+} else if (mode === '--batch') {
   const seeds = JSON.parse(process.argv[4]);
   assert.ok(Array.isArray(seeds) && seeds.length > 0 && seeds.length <= 8 && seeds.every(Number.isSafeInteger));
   const results = [];
