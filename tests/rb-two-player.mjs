@@ -697,13 +697,6 @@ import { requireCurrentBundle } from './bundle-check.mjs';
 import { trackHashLag, unrecordedIn } from './hash-lag.mjs';
 import { spansInFrames } from './link-schedule.mjs';
 import { addNetworkInitScript } from './rb-page-network.mjs';
-import {
-  observerDbNote,
-  observerEventsIn,
-  observerEventsInDb,
-  observerLinesIn,
-  observerTotal,
-} from './observer-reports.mjs';
 
 const URL = process.env.KN_URL || 'http://localhost:27888';
 const ROM = process.env.KN_ROM;
@@ -3680,20 +3673,6 @@ H.clog = wholeCLog(H);
 G.clog = wholeCLog(G);
 const knEventsOf = (page) => page.evaluate(() => window.__knEvents ?? []);
 const [hostEvents, guestEvents] = await Promise.all([knEventsOf(host), knEventsOf(guest)]);
-// The observers' reports: sync-log lines, the client events the pages sent,
-// and (KN_DB) the rows the server stored, once the last posts have landed.
-await host.waitForTimeout(2000);
-const observers = {
-  host: { syncLog: observerLinesIn(H.sync), events: observerEventsIn(hostEvents) },
-  guest: { syncLog: observerLinesIn(G.sync), events: observerEventsIn(guestEvents) },
-  db: await observerEventsInDb(KN_DB, [room]).catch((e) => ({ error: e.message })),
-};
-const observerDisagreements =
-  observerTotal(observers.host.syncLog, observers.host.events, observers.guest.syncLog, observers.guest.events) +
-  (observers.db?.error ? 0 : observerTotal(observers.db));
-const observerNote = observerDbNote(KN_DB, [room]);
-if (observerNote) console.log(observerNote);
-if (observers.db?.error) console.log(`KN_DB could not be read: ${observers.db.error}`);
 await host.screenshot({ path: `${OUT}/host.png` });
 await guest.screenshot({ path: `${OUT}/guest.png` });
 fs.writeFileSync(`${OUT}/host-clog.txt`, H.clog);
@@ -4702,7 +4681,6 @@ const summary = {
         },
       }
     : {}),
-  observers,
   ...(DROP_SIGNALING_MS
     ? {
         signalingDrop: {
@@ -5000,12 +4978,7 @@ if (DESYNC_GUEST) {
     desyncGuestFailed ? 'DESYNC_GUEST: the detector did not flag the desync as expected:' : 'DESYNC_GUEST: flagged:',
     JSON.stringify(summary.desyncGuest),
   );
-  // An unreadable KN_DB fails this mode as it does the others: the rows it holds were not counted.
-  process.exit(
-    desyncGuestFailed || observerDisagreements > 0 || observers.db?.error || H.inBattleAt < 0 || G.inBattleAt < 0
-      ? 1
-      : 0,
-  );
+  process.exit(desyncGuestFailed || H.inBattleAt < 0 || G.inBattleAt < 0 ? 1 : 0);
 }
 const addressMapFailed =
   ADDRESS_MAP_CHECK && [...summary.addressMapCheck.host, ...summary.addressMapCheck.guest].some((check) => !check.ok);
@@ -5526,12 +5499,6 @@ if (MALFORMED_PEER) {
     JSON.stringify(malformedPeerReport),
   );
 }
-// A disagreement is what the fault modes exist to find: it fails the run like a mismatch.
-const observersFailed = observerDisagreements > 0 || !!observers.db?.error;
-console.log(
-  observersFailed ? 'OBSERVERS: disagreement reported (or KN_DB unreadable):' : 'OBSERVERS: no disagreement:',
-  JSON.stringify(observers),
-);
 // RESYNC_ONE_BACK / RESYNC_SAME_FRAME: the ordering it is for was reached,
 // or the run says why not.
 const resyncOneBackFailed = !!RESYNC_FAULT && (!resyncOneBackReport?.landed || !!resyncOneBackReport?.missed);
@@ -5612,7 +5579,6 @@ const failed =
   doubleResyncAskFailed ||
   unansweredSocketResyncFailed ||
   syncFollowUpFailed ||
-  observersFailed ||
   signalingDropFailed ||
   gpMis > 0 ||
   gsMis > 0 ||
