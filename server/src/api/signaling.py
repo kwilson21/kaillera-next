@@ -1346,7 +1346,7 @@ async def _open_room_locked(sid: str, payload: OpenRoomPayload) -> str | None:
 
 
 def _password_ok(room: Room, password: str | None) -> bool:
-    return not room.password or hmac.compare_digest(room.password, password or "")
+    return not room.password or hmac.compare_digest(room.password.encode("utf-8"), (password or "").encode("utf-8"))
 
 
 async def _readmit_dropped_player(

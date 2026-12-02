@@ -1005,7 +1005,9 @@ def test_v2_m1_h12_training_stage_retry_recovers_and_cleanup_loops_batches(tmp_p
             assert await grant_consent(receipt, 0, NOTICE_VERSION)
             grant = await get_consent(receipt)
             assert grant is not None
-            capture = CaptureChunk("c1" * 16, "c2" * 16, 0, "owner", 0, 1, 1, "ssb64", "usa", int(time.time()), (grant,))
+            capture = CaptureChunk(
+                "c1" * 16, "c2" * 16, 0, "owner", 0, 1, 1, "ssb64", "usa", int(time.time()), (grant,)
+            )
             blobs = FlakyStore(tmp_path / "training")
             store = TrainingStore(blobs)
             payload = b'{"inputs":[[1,0,0,0,0,0]]}'
@@ -1105,9 +1107,15 @@ def test_v2_m3_m4_m5_signaling_guards(monkeypatch, caplog):
     bad_magic_b64 = base64.b64encode(b"\x89PNGnotjpeg").decode()
     with patch.object(signaling.db, "insert_screenshot", new=insert):
         # Non-JPEG magic rejected
-        _run(signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": bad_magic_b64}))
+        _run(
+            signaling.game_screenshot(
+                "sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": bad_magic_b64}
+            )
+        )
         # Oversized b64 rejected before decode
-        _run(signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": "A" * 70_001}))
+        _run(
+            signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": "A" * 70_001})
+        )
         # Negative / bool / huge frame rejected
         for bad_frame in (-1, True, 2**31, "100"):
             _run(
@@ -1119,7 +1127,11 @@ def test_v2_m3_m4_m5_signaling_guards(monkeypatch, caplog):
 
         # Per-match cap enforced
         room._screenshot_count = signaling._MAX_SCREENSHOTS_PER_MATCH
-        _run(signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": valid_jpeg_b64}))
+        _run(
+            signaling.game_screenshot(
+                "sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": valid_jpeg_b64}
+            )
+        )
         insert.assert_not_awaited()
 
 
@@ -1215,3 +1227,25 @@ def test_v2_low_client_event_validation_admin_types_gzip_stats_and_static_checks
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
     assert "chown -R appuser:appuser /app/server/logs /app/server/data" in dockerfile
     assert "chown -R appuser:appuser /app\n" not in dockerfile
+
+
+def test_non_ascii_admin_key_and_room_password_do_not_raise_type_error(monkeypatch):
+    """Non-ASCII secrets/inputs must return 401/False instead of raising TypeError in hmac.compare_digest."""
+    from src.api import app as appmod
+    from src.api import signaling
+
+    monkeypatch.setattr(appmod, "check_ip", lambda _ip, _ev: True)
+    monkeypatch.setenv("ADMIN_KEY", "ascii-admin-key")
+    client = TestClient(appmod.create_app())
+    # Latin-1 non-ASCII header value (é = 0xe9) previously raised TypeError in hmac.compare_digest(str, str)
+    resp = client.get("/admin/api/stats", headers=[(b"x-admin-key", b"caf\xe9")])
+    assert resp.status_code == 401
+
+    monkeypatch.setenv("ADMIN_KEY", "secret-🔑")
+    resp2 = client.get("/admin/api/stats", headers={"x-admin-key": "wrong"})
+    assert resp2.status_code == 401
+
+    room = signaling.Room(owner="s0", room_name="R", game_id="ssb64", password="secret-🔑", max_players=4)
+    assert signaling._password_ok(room, "wrong-🔑") is False
+    assert signaling._password_ok(room, "secret-🔑") is True
+    assert signaling._password_ok(room, None) is False

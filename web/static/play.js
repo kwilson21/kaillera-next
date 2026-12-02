@@ -2940,7 +2940,6 @@
       // Short or long of what the host announced: not the file. The receiver
       // has dropped its count and header; the bytes go too, so a later request
       // starts the file again (specs/rom_transfer.qnt, `countIsHeld`).
-      _romSharingDecision = null;
       _romTransferChunks = [];
       _romTransferDC = null;
       cleanupPreGameConnections();

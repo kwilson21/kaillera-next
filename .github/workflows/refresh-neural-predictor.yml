@@ -66,8 +66,9 @@ jobs:
               prev_sha = json.loads(prev_raw).get("sha256")
           except Exception:
               prev_sha = None
-          changed = cur.get("sha256") != prev_sha
-          print(f"prev_sha={prev_sha} cur_sha={cur.get(\"sha256\")} changed={changed}")
+          cur_sha = cur.get("sha256")
+          changed = cur_sha != prev_sha
+          print(f"prev_sha={prev_sha} cur_sha={cur_sha} changed={changed}")
           with open(sys.argv[1], "a") as fh:
               fh.write("changed=" + ("true" if changed else "false") + "\n")
           ' "$GITHUB_OUTPUT"
@@ -86,18 +87,19 @@ jobs:
           git fetch origin "$BRANCH" || true
           git push --force-with-lease origin "$BRANCH"
 
-          SUMMARY="$(python3 -c '
+          SUMMARY="$(python3 - <<'PY'
           import json
           d = json.load(open("server/config/neural_predictor_model.json"))
           v = d["verification"]
           p = d["profile"]
-          print(f"- Source: `{p[\"source\"]}` (matches={p[\"matches_sampled\"]}, mispredictions={p[\"mispredictions_sampled\"]})")
-          print(f"- SHA-256: `{d[\"sha256\"][:16]}...`")
-          print(f"- Held-out rollback reduction: **{v[\"heldout_rollback_reduction\"]:.1%}**")
-          print(f"- Held-out replay-step reduction: **{v[\"heldout_replay_step_reduction\"]:.1%}**")
-          print(f"- Ramp replay-step reduction: **{v[\"ramp_replay_step_reduction\"]:.1%}**")
-          print(f"- Adversarial replay-step delta: **{v[\"adversarial_replay_step_delta\"]:+.2%}**")
-          ')"
+          print(f"- Source: `{p['source']}` (matches={p['matches_sampled']}, mispredictions={p['mispredictions_sampled']})")
+          print(f"- SHA-256: `{d['sha256'][:16]}...`")
+          print(f"- Held-out rollback reduction: **{v['heldout_rollback_reduction']:.1%}**")
+          print(f"- Held-out replay-step reduction: **{v['heldout_replay_step_reduction']:.1%}**")
+          print(f"- Ramp replay-step reduction: **{v['ramp_replay_step_reduction']:.1%}**")
+          print(f"- Adversarial replay-step delta: **{v['adversarial_replay_step_delta']:+.2%}**")
+          PY
+          )"
 
           if gh pr view "$BRANCH" >/dev/null 2>&1; then
             gh pr edit "$BRANCH" --body "$SUMMARY"

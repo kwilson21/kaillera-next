@@ -1652,7 +1652,7 @@ def create_app(lifespan=None) -> FastAPI:
         if not admin_key:
             raise HTTPException(status_code=403, detail="Admin access disabled (ADMIN_KEY not configured)")
         key = request.headers.get("x-admin-key")
-        if not key or not hmac.compare_digest(admin_key, key):
+        if not key or not hmac.compare_digest(admin_key.encode("utf-8"), key.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Invalid admin key")
 
     @app.get("/admin/api/stats")

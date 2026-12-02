@@ -1210,9 +1210,6 @@
           const scope = store.scope(config, window._knStreamingCoreHash, config.resumeFromMatchId);
           const saved = scope && (await store.load(scope));
           if (_config !== config || !_gameRunning) {
-            try {
-              gm.Module?.resumeMainLoop?.();
-            } catch (_) {}
             return;
           }
           if (!saved?.snapshot.lib) throw new Error('Streaming save unavailable');
@@ -1223,9 +1220,6 @@
           _syncLog(`streaming restore failed: ${err?.message || err}`);
           if (_config === config) {
             _gameRunning = false;
-            try {
-              gm.Module?.resumeMainLoop?.();
-            } catch (_) {}
             config.matchReturn.fail();
           }
           return;
@@ -1251,9 +1245,6 @@
               _blitRafId = 0;
             }
           }
-          try {
-            gm.Module?.resumeMainLoop?.();
-          } catch (_) {}
           return;
         }
         gm.Module.resumeMainLoop();

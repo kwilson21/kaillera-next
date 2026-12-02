@@ -149,7 +149,7 @@ KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
     memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE;
     setup_channels_format(&dev->pif);
     if (version >= 3) {
-        for (i = 0; i < PIF_CHANNELS_COUNT; i++) { int8_t off = (int8_t)*p++; if (off >= 0 && off < PIF_RAM_SIZE - 1) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off); else disable_pif_channel(&dev->pif.channels[i]); }
+        for (i = 0; i < PIF_CHANNELS_COUNT; i++) { int8_t off = (int8_t)*p++; if (off >= 0 && off <= PIF_RAM_SIZE - 2 && (size_t)off + 2u + (size_t)(dev->pif.ram[off] & 0x3fu) + (size_t)(dev->pif.ram[off + 1] & 0x3fu) <= PIF_RAM_SIZE) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off); else disable_pif_channel(&dev->pif.channels[i]); }
         { int32_t uf; memcpy(&uf,p,4); p+=4; dev->cart.use_flashram=uf; }
         memcpy(dev->cart.flashram.page_buf, p, 128); p += 128;
         memcpy(dev->cart.flashram.silicon_id, p, 8); p += 8;
@@ -304,7 +304,7 @@ KN_SYNC_WRITE_CPU = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write_cpu(const uint8_t 
     if (p + PIF_CHANNELS_COUNT <= buf + size) {
         for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
             int8_t off = (int8_t)*p++;
-            if (off >= 0 && off < PIF_RAM_SIZE - 1) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off);
+            if (off >= 0 && off <= PIF_RAM_SIZE - 2 && (size_t)off + 2u + (size_t)(dev->pif.ram[off] & 0x3fu) + (size_t)(dev->pif.ram[off + 1] & 0x3fu) <= PIF_RAM_SIZE) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off);
             else disable_pif_channel(&dev->pif.channels[i]);
         }
     }

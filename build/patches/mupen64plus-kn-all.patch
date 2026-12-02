@@ -253,3 +253,61 @@ index 3963cdc..99e66e4 100644
  void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip);
 
  void gen_interrupt(struct r4300_core* r4300);
+diff --git a/mupen64plus-core/src/device/r4300/interrupt.c b/mupen64plus-core/src/device/r4300/interrupt.c
+index 1e10085..2a3b4c5 100644
+--- a/mupen64plus-core/src/device/r4300/interrupt.c
++++ b/mupen64plus-core/src/device/r4300/interrupt.c
+@@ -317,7 +317,7 @@ void load_eventqueue_infos(struct cp0* cp0, const char *buf)
+ 
+     clear_queue(&cp0->q);
+ 
+-    while (*((const unsigned int*)&buf[len]) != 0xFFFFFFFF)
++    while (len + 8 <= 1024 && *((const unsigned int*)&buf[len]) != 0xFFFFFFFF)
+     {
+         int type = *((const unsigned int*)&buf[len]);
+         unsigned int count = *((const unsigned int*)&buf[len+4]);
+diff --git a/mupen64plus-core/src/device/pif/pif.c b/mupen64plus-core/src/device/pif/pif.c
+index 55d1c6d..a1b2c3d 100644
+--- a/mupen64plus-core/src/device/pif/pif.c
++++ b/mupen64plus-core/src/device/pif/pif.c
+@@ -225,11 +225,13 @@ void setup_channels_format(struct pif* pif)
+                 continue;
+             }
+ 
+-            if ((i + 2) >= PIF_RAM_SIZE) {
++            if ((i + 2) >= PIF_RAM_SIZE ||
++                (i + 2 + (size_t)(pif->ram[i] & 0x3f) + (size_t)(pif->ram[i + 1] & 0x3f)) > PIF_RAM_SIZE) {
+                 DebugMessage(M64MSG_WARNING, "Truncated PIF command ! Stopping PIF channel processing");
++                disable_pif_channel(&pif->channels[k++]);
+                 i = PIF_RAM_SIZE;
+                 continue;
+             }
+ 
+ 
+             i += setup_pif_channel(&pif->channels[k++], &pif->ram[i]);
+diff --git a/mupen64plus-core/src/main/savestates.c b/mupen64plus-core/src/main/savestates.c
+index 1111111..2222222 100644
+--- a/mupen64plus-core/src/main/savestates.c
++++ b/mupen64plus-core/src/main/savestates.c
+@@ -709,7 +709,9 @@ static int savestates_load_m64p(struct device* dev, const void *data)
+         /* extra pif channels state */
+         for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
+             int offset = GETDATA(curr, int8_t);
+-            if (offset >= 0) {
++            if (offset >= 0 && offset <= PIF_RAM_SIZE - 2 &&
++                (size_t)offset + 2u + (size_t)(dev->pif.ram[offset] & 0x3fu) +
++                (size_t)(dev->pif.ram[offset + 1] & 0x3fu) <= PIF_RAM_SIZE) {
+                 setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + offset);
+             }
+             else {
+@@ -854,7 +856,9 @@ static int savestates_load_m64p(struct device* dev, const void *data)
+         /* extra pif channels state */
+         for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
+             int offset = GETDATA(curr, int8_t);
+-            if (offset >= 0) {
++            if (offset >= 0 && offset <= PIF_RAM_SIZE - 2 &&
++                (size_t)offset + 2u + (size_t)(dev->pif.ram[offset] & 0x3fu) +
++                (size_t)(dev->pif.ram[offset + 1] & 0x3fu) <= PIF_RAM_SIZE) {
+                 setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + offset);
+             }
+             else {

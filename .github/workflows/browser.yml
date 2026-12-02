@@ -78,7 +78,7 @@ jobs:
             exit 1
           fi
           echo "Using Chromium: $KN_CHROMIUM"
-          npx playwright install --with-deps webkit
+          DEBIAN_FRONTEND=noninteractive npx playwright install --with-deps webkit
           KN_CHROMIUM="$KN_CHROMIUM" node -e "
             const fs = require('node:fs');
             const { execFileSync } = require('node:child_process');
