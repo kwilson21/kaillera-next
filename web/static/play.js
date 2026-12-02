@@ -305,6 +305,8 @@
   let _romTransferDC = null; // active rom-transfer DataChannel (receiver side)
   let _romTransferDCs = {}; // active rom-transfer DataChannels (sender side, keyed by sid)
   let _romAcceptPollInterval = null; // polling interval for mid-game accept signaling
+  let _romAcceptTimeout = null; // 15s fallback timeout for mid-game accept polling
+  let _connectTimeout = null; // 30s handshake/boot watchdog in initEngine
   const ROM_MAX_SIZE = _romRules.ROM_MAX_SIZE; // the largest ROM a guest accepts (rom-transfer.ts)
   const _GFX_RECOVERY_PROFILES = ['texrect', 'texrect-unopt', 'webgl1', 'angrylion'];
   let _gfxRecoveryAttempt = 0;
@@ -460,7 +462,10 @@
       ? crypto.randomUUID()
       : Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2));
   _safeSet('sessionStorage', 'kn-player-id', _persistentId);
-  let _reconnectToken = _safeGet('sessionStorage', 'kn-reconnect-token') || '';
+  // Scope reconnect-token reads per room (C1) so a token from room A is never
+  // replayed against room B.
+  const _reconnectTokenKey = _urlRoomCode ? `kn-reconnect-token:${_urlRoomCode}` : '';
+  let _reconnectToken = (_reconnectTokenKey && _safeGet('sessionStorage', _reconnectTokenKey)) || '';
 
   // Moved to TypeScript (web/src/play/): this page reads them from the core
   // bundle, which play.html loads just before this file.
@@ -668,7 +673,7 @@
   const getPlayerNameBySlot = (slot) => {
     if (!lastUsersData?.players) return null;
     for (const p of Object.values(lastUsersData.players)) {
-      if (p.slot === slot) return escapeHtml(p.playerName);
+      if (p.slot === slot) return p.playerName;
     }
     return null;
   };
@@ -811,7 +816,8 @@
         _uploadToken = data?.token || '';
         KNState.uploadToken = _uploadToken;
         try {
-          if (_uploadTokenKey) _safeSet('localStorage', _uploadTokenKey, _uploadToken);
+          const key = roomCode ? `kn-upload-token:${roomCode}` : _uploadTokenKey;
+          if (key) _safeSet('localStorage', key, _uploadToken);
         } catch (_) {}
         fetch(`/ice-servers?token=${encodeURIComponent(_uploadToken)}&room=${encodeURIComponent(roomCode || '')}`)
           .then((r) => r.json())
@@ -826,6 +832,10 @@
       _boundary.server('reconnect-token', (data) => {
         _reconnectToken = data?.token || '';
         try {
+          const key = roomCode ? `kn-reconnect-token:${roomCode}` : _reconnectTokenKey;
+          if (key) _safeSet('sessionStorage', key, _reconnectToken);
+          // Mirror current room's token for diagnostics/tests that inspect this key.
+          // Boot only ever reads from the room-scoped key above.
           _safeSet('sessionStorage', 'kn-reconnect-token', _reconnectToken);
         } catch (_) {}
       }),
@@ -1084,6 +1094,7 @@
             `[play] auto-spectate: player_count=${roomData.player_count} >= max_players=${roomData.max_players}`,
           );
           isSpectator = true;
+          window._isSpectator = true;
           _autoSpectated = true;
         }
 
@@ -1101,37 +1112,11 @@
           }
         }
 
-        socket.emit('join-room', _connect.joinRoomRequest(joinerNow(), isSpectator, null), (err, joinAck) => {
-          if (err) {
-            // What each refusal says is connect.ts (the spectator-cap copy
-            // is §7.2 M3 #3, whichever cap tripped).
-            const refusal = _connect.joinRefusal(err, roomClosedMessage(roomData?.host_name));
-            // Room filled between REST check and join — auto-spectate
-            if (refusal.kind === 'watch-instead') {
-              isSpectator = true;
-              _autoSpectated = true;
-              socket.emit('join-room', _connect.joinRoomRequest(joinerNow(), true, null), (err2, joinAck2) => {
-                if (err2) {
-                  showError(`Failed to join: ${err2}`);
-                  return;
-                }
-                const joinData2 = _boundary.ack('join-room', joinAck2);
-                mySlot = null;
-                if (joinData2) lastUsersData = joinData2;
-                sendDeviceType();
-                KNEvent('peer_joined', '', { slot: -1, is_spectator: true });
-                showRoomFullBanner();
-                showOverlay();
-              });
-              return;
-            }
-            showError(refusal.message);
-            return;
-          }
-
+        const handleJoinAck = (joinAck) => {
           // The ack's data, decoded; one off its schema is dropped, and the page
           // goes on from the room it looked up and the users-updated that follows.
           const joinData = _boundary.ack('join-room', joinAck);
+          const roomStatus = joinData?.status || roomData.status;
           _takeRoomGameId(joinData?.gameId ?? joinData?.game_id);
           applyHostRomFromData(joinData || roomData);
 
@@ -1139,13 +1124,18 @@
             for (const entry of Object.values(joinData.players)) {
               if (entry.socketId === socket.id) {
                 mySlot = entry.slot;
+                KNState.slot = mySlot;
+                updateGamepadSlot();
                 break;
               }
             }
           } else if (isSpectator) {
             mySlot = null;
+            KNState.slot = null;
             if (_autoSpectated) showRoomFullBanner();
           }
+
+          if (joinData) lastUsersData = joinData;
 
           sendDeviceType();
           KNEvent('peer_joined', '', {
@@ -1155,7 +1145,7 @@
           crumb('join-ack', {
             host: isHost,
             spectator: isSpectator,
-            status: roomData.status,
+            status: roomStatus,
             sharing: !!roomData.rom_sharing,
             hasRom: !!(_romBlob || _romBlobUrl),
             romHash: _romHash?.substring(0, 12),
@@ -1176,7 +1166,7 @@
           }
           if (isReconnect) resumeRomTransferAfterReconnect();
 
-          if (roomData.status !== 'playing') {
+          if (roomStatus !== 'playing') {
             _session?.send({
               type: 'joined',
               status: 'lobby',
@@ -1186,7 +1176,7 @@
             });
           }
           // Mid-game join handling
-          if (roomData.status === 'playing') {
+          if (roomStatus === 'playing') {
             crumb('mid-game-join', {
               spectator: isSpectator,
               mode,
@@ -1219,9 +1209,6 @@
             // frames. Streaming guests and spectators have no frame counter:
             // for them the engine start is the whole late join.
             if (!isSpectator && mode !== 'streaming') _sessionWatchLateJoin();
-            // Use joinData directly — the users-updated socket event may not
-            // have arrived yet (ack returns before broadcast is delivered)
-            if (joinData) lastUsersData = joinData;
 
             // Store host ROM metadata for verification
             applyHostRomFromData(joinData || roomData);
@@ -1296,6 +1283,33 @@
             }
             updateRomSharingUI();
           }
+        };
+
+        socket.emit('join-room', _connect.joinRoomRequest(joinerNow(), isSpectator, null), (err, joinAck) => {
+          if (err) {
+            // What each refusal says is connect.ts (the spectator-cap copy
+            // is §7.2 M3 #3, whichever cap tripped).
+            const refusal = _connect.joinRefusal(err, roomClosedMessage(roomData?.host_name));
+            // Room filled between REST check and join — auto-spectate
+            if (refusal.kind === 'watch-instead') {
+              isSpectator = true;
+              window._isSpectator = true;
+              _autoSpectated = true;
+              socket.emit('join-room', _connect.joinRoomRequest(joinerNow(), true, null), (err2, joinAck2) => {
+                if (err2) {
+                  const refusal2 = _connect.joinRefusal(err2, roomClosedMessage(roomData?.host_name));
+                  showError(refusal2.message);
+                  return;
+                }
+                handleJoinAck(joinAck2);
+              });
+              return;
+            }
+            showError(refusal.message);
+            return;
+          }
+
+          handleJoinAck(joinAck);
         });
       } catch (_) {
         showError('Failed to connect');
@@ -1425,15 +1439,15 @@
     previousPlayers = structuredClone(players);
     previousSpectators = structuredClone(spectators);
 
-    // Always keep the player list current (fixes stale input/device type
-    // indicators when a mobile player late-joins — the corrected users-updated
-    // arrives after gameRunning is set to true)
+    // Always keep the player list and gamepad slot current (fixes stale
+    // input/device type indicators and guest gamepad assignment when a player
+    // late-joins after gameRunning is already true)
     updatePlayerList(players, spectators, ownerSid);
+    updateGamepadSlot();
 
     // Update overlay UI if in pre-game
     if (!isGameRunning()) {
       updateStartButton(players);
-      updateGamepadSlot();
       // Show/hide host controls after ownership transfer
       const hostControls = document.getElementById('host-controls');
       const guestStatus = document.getElementById('guest-status');
@@ -1605,6 +1619,10 @@
       `romBlobUrl=${!!_romBlobUrl}`,
       `matchId=${endedMatchId || 'none'}`,
     );
+    if (_connectTimeout) {
+      clearTimeout(_connectTimeout);
+      _connectTimeout = null;
+    }
     _sessionStopLateJoinPoll();
     _session?.send({ type: 'gameEnded' });
     showToast(_gameStart.gameEndedMessage(data?.reason));
@@ -1643,6 +1661,10 @@
   const onRoomClosed = (data) => {
     _endGameRequest?.cancel();
     _endGameRequest = null;
+    if (_connectTimeout) {
+      clearTimeout(_connectTimeout);
+      _connectTimeout = null;
+    }
     _sessionStopLateJoinPoll();
     _session?.send({ type: 'roomClosed' });
     if (engine) {
@@ -1889,6 +1911,7 @@
 
   const waitForDCAndSendRomAccepted = () => {
     if (_romAcceptPollInterval) clearInterval(_romAcceptPollInterval);
+    if (_romAcceptTimeout) clearTimeout(_romAcceptTimeout);
     _romAcceptPollInterval = setInterval(() => {
       const hostSid = findHostSid();
       if (!hostSid) return;
@@ -1897,12 +1920,15 @@
       if (hostPeer?.dc?.readyState === 'open') {
         clearInterval(_romAcceptPollInterval);
         _romAcceptPollInterval = null;
+        clearTimeout(_romAcceptTimeout);
+        _romAcceptTimeout = null;
         console.log('[play] DC open to host — sending rom-accepted');
         hostPeer.dc.send(JSON.stringify({ type: 'rom-accepted' }));
         armResumeDeadline();
       }
     }, 200);
-    setTimeout(() => {
+    _romAcceptTimeout = setTimeout(() => {
+      _romAcceptTimeout = null;
       if (_romAcceptPollInterval) {
         clearInterval(_romAcceptPollInterval);
         _romAcceptPollInterval = null;
@@ -1930,6 +1956,10 @@
     if (_romAcceptPollInterval) {
       clearInterval(_romAcceptPollInterval);
       _romAcceptPollInterval = null;
+    }
+    if (_romAcceptTimeout) {
+      clearTimeout(_romAcceptTimeout);
+      _romAcceptTimeout = null;
     }
     _romTransferChunks = [];
     cleanupPreGameConnections();
@@ -1966,6 +1996,10 @@
     if (_romAcceptPollInterval) {
       clearInterval(_romAcceptPollInterval);
       _romAcceptPollInterval = null;
+    }
+    if (_romAcceptTimeout) {
+      clearTimeout(_romAcceptTimeout);
+      _romAcceptTimeout = null;
     }
     _romTransferChunks = [];
   };
@@ -2520,45 +2554,64 @@
     const displayName = _romReceiver.header?.name ?? 'rom.z64';
     const expectedHash = _romReceiver.header?.hash ?? null;
 
-    const load = ++_romLoad;
-    _romBlob = blob;
-    _romName = displayName;
-    _romDroppedName = null;
-    _romSize = blob.size;
-    if (_romBlobUrl) URL.revokeObjectURL(_romBlobUrl);
-    _romBlobUrl = URL.createObjectURL(blob);
-    window.EJS_gameUrl = _romBlobUrl;
-    // Cache received ROM so guests auto-load on future joins without re-downloading
-    _safeSet('localStorage', 'kaillera-rom-name', displayName);
-    cacheRom(blob, { name: displayName, source: 'p2p' });
-
     _romTransferChunks = [];
     _romTransferDC = null;
 
-    // Use the host's hash directly — the bytes are verified identical (size check
-    // passed) and recomputing locally can produce a different hash if the host
-    // uses SHA-256 (HTTPS/localhost) while the guest uses FNV-1a (HTTP LAN IP).
-    if (expectedHash) {
-      takeRomHash(load, expectedHash);
+    const load = ++_romLoad;
+    const verifyAndAccept = async () => {
+      let actualHash = null;
+      try {
+        const buf = await blob.arrayBuffer();
+        actualHash = await hashArrayBuffer(buf);
+      } catch (err) {
+        console.log('[play] P2P ROM hash failed:', err);
+      }
+      // Another ROM was loaded or cleared meanwhile: discard this transfer.
+      if (!romIdentity.hashIsTheLoadedRoms(load, _romLoad)) {
+        endRomTransfer();
+        return;
+      }
+      // Verify received bytes against the expected hash (or room's host hash).
+      // Reject mismatches before accepting or caching to IndexedDB.
+      const referenceHash = expectedHash || _hostRom?.hash || null;
+      if (referenceHash && (!actualHash || romHashMismatch(referenceHash, actualHash))) {
+        console.warn(
+          '[play] P2P ROM hash mismatch — rejecting transfer',
+          'expected:',
+          referenceHash.substring(0, 16),
+          'actual:',
+          actualHash?.substring(0, 16) || 'none',
+        );
+        KNEvent('compat', 'P2P ROM hash mismatch', {
+          expected: referenceHash.substring(0, 16),
+          actual: actualHash?.substring(0, 16) || 'none',
+        });
+        setRomTransferState('failed', 'ROM transfer integrity check failed — load manually');
+        cleanupPreGameConnections();
+        updateRomSharingUI();
+        return;
+      }
+
+      // If host used SHA-256 ('S...') and a plain-HTTP LAN guest fell back to
+      // FNV-1a ('F...'), romHashMismatch is false; preserve expectedHash so room
+      // hash identity stays consistent. Otherwise use our verified actualHash.
+      const acceptedHash =
+        actualHash && (!expectedHash || actualHash[0] === expectedHash[0]) ? actualHash : expectedHash || actualHash;
+
+      _romBlob = blob;
+      _romName = displayName;
+      _romDroppedName = null;
+      _romSize = blob.size;
+      if (_romBlobUrl) URL.revokeObjectURL(_romBlobUrl);
+      _romBlobUrl = URL.createObjectURL(blob);
+      window.EJS_gameUrl = _romBlobUrl;
+      // Cache received ROM only after integrity verification succeeds
+      _safeSet('localStorage', 'kaillera-rom-name', displayName);
+      cacheRom(blob, { name: displayName, source: 'p2p' });
+      takeRomHash(load, acceptedHash);
       afterRomTransferComplete(displayName);
-    } else {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        let hash = null;
-        try {
-          hash = await hashArrayBuffer(reader.result);
-        } catch (_) {}
-        // Another ROM was loaded or cleared meanwhile: this hash is not the
-        // loaded ROM's (specs/rom_identity.qnt), but the transfer still ends.
-        if (!romIdentity.hashIsTheLoadedRoms(load, _romLoad)) {
-          endRomTransfer();
-          return;
-        }
-        takeRomHash(load, hash);
-        afterRomTransferComplete(displayName);
-      };
-      reader.readAsArrayBuffer(blob);
-    }
+    };
+    void verifyAndAccept();
   };
 
   const afterRomTransferComplete = (displayName) => {
@@ -3135,6 +3188,10 @@
     if (isZip) {
       if (statusEl) statusEl.textContent = 'Extracting ROM from zip\u2026';
       const reader = new FileReader();
+      reader.onerror = () => {
+        console.log('[play] zip FileReader error:', reader.error);
+        if (statusEl) statusEl.textContent = 'Failed to read zip file';
+      };
       reader.onload = async () => {
         try {
           const result = await extractRomFromZip(reader.result);
@@ -3147,7 +3204,7 @@
           loadRomData(romFile, result.name);
         } catch (err) {
           console.log('[play] zip extraction failed:', err);
-          if (statusEl) statusEl.textContent = 'Failed to extract ROM from zip';
+          if (statusEl) statusEl.textContent = err?.message || 'Failed to extract ROM from zip';
         }
       };
       reader.readAsArrayBuffer(file);
@@ -3269,8 +3326,46 @@
 
   // ── ZIP extraction ────────────────────────────────────────────────────
 
-  const extractRomFromZip = async (arrayBuffer) =>
-    window.KNCore.play.romFromArchive(fflate.unzipSync(new Uint8Array(arrayBuffer)));
+  const _ROM_ZIP_EXTS = ['.z64', '.n64', '.v64', '.ndd'];
+
+  const extractRomFromZip = (arrayBuffer) =>
+    new Promise((resolve, reject) => {
+      let pickedName = null;
+      let oversized = false;
+      fflate.unzip(
+        new Uint8Array(arrayBuffer),
+        {
+          filter(file) {
+            const lower = file.name.toLowerCase();
+            if (!_ROM_ZIP_EXTS.some((ext) => lower.endsWith(ext))) return false;
+            if (file.originalSize > ROM_MAX_SIZE) {
+              oversized = true;
+              return false;
+            }
+            if (pickedName !== null) return false;
+            pickedName = file.name;
+            return true;
+          },
+        },
+        (err, files) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          const limitMb = Math.round(ROM_MAX_SIZE / (1024 * 1024));
+          if (oversized && !pickedName) {
+            reject(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
+            return;
+          }
+          const rom = window.KNCore.play.romFromArchive(files || {});
+          if (rom && rom.data.byteLength > ROM_MAX_SIZE) {
+            reject(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
+            return;
+          }
+          resolve(rom);
+        },
+      );
+    });
 
   const hashArrayBuffer = (buf) => window.KNCore.play.hashRom(buf);
 
@@ -3592,9 +3687,11 @@
         }
       },
       onPeerReconnected: (sid) => {
-        // Resume ROM transfer if paused — mark DC to wait for receiver's rom-resume
-        if (_romReceiver.phase === 'paused' && engine?.getPeerConnection) {
-          startRomTransferTo(sid);
+        // Guest: if ROM transfer paused on disconnect, trigger immediate resume on reconnect
+        if (!isHost && _romReceiver.phase === 'paused' && sid === findHostSid()) {
+          clearTimeout(_romTransferResumeTimer);
+          _romTransferResumeTimer = null;
+          romBackoffElapsed();
         }
       },
       initialPlayers: lastUsersData,
@@ -3632,7 +3729,9 @@
     // failure message so the operator (and the user) can tell whether it was
     // NAT traversal failure (state=failed), peer never started (state=new),
     // or signaling stalled (no peers in KNState at all).
-    setTimeout(() => {
+    if (_connectTimeout) clearTimeout(_connectTimeout);
+    _connectTimeout = setTimeout(() => {
+      _connectTimeout = null;
       if (coreFatal) return;
       const loadingEl = document.getElementById('game-loading');
       if (loadingEl && !loadingEl.classList.contains('hidden') && isGameRunning()) {
@@ -4052,6 +4151,10 @@
   window.knShowGameLoading = showGameLoading;
 
   const dismissGameLoading = () => {
+    if (_connectTimeout) {
+      clearTimeout(_connectTimeout);
+      _connectTimeout = null;
+    }
     if (_loadingTimeoutId) {
       clearTimeout(_loadingTimeoutId);
       _loadingTimeoutId = null;
@@ -4446,18 +4549,6 @@
     if (window.ControllerSettings?._refreshGrid) ControllerSettings._refreshGrid();
   };
 
-  const resetMappings = () => {
-    const detected = window.GamepadManager ? GamepadManager.getDetected() : [];
-    if (detected.length > 0 && window.GamepadManager) {
-      GamepadManager.clearGamepadProfile(detected[0].id);
-    }
-    try {
-      _safeRemove('localStorage', 'keyboard-mapping');
-    } catch (_) {}
-    window.NetplayRollback?.refreshKeyMap?.();
-    updateGamepadUI();
-  };
-
   const wizardPromptElements = () => {
     const prefix = _wizardInGame ? 'ingame-remap' : 'remap';
     return {
@@ -4623,20 +4714,6 @@
     updateAdvancedSummaryStatuses();
   };
 
-  const directAdvancedOptions = (parent) =>
-    Array.from(parent?.children || []).find((el) => el.classList?.contains('advanced-options')) || null;
-
-  const createAdvancedOptions = () => {
-    const details = document.createElement('details');
-    details.className = 'advanced-options';
-    const summary = document.createElement('summary');
-    const status = document.createElement('span');
-    status.className = 'summary-status';
-    summary.append(document.createTextNode('Advanced '), status);
-    details.appendChild(summary);
-    return details;
-  };
-
   const syncDelaySelectSoloOption = () => {
     const selectEl = document.getElementById('delay-select');
     if (!selectEl) return;
@@ -4691,65 +4768,6 @@
     updateDelayEffectiveHintFromPicker();
   };
 
-  const ensureAdvancedSummary = (details) => {
-    if (!details) return null;
-    let summary = Array.from(details.children).find((el) => el.tagName === 'SUMMARY');
-    if (!summary) {
-      summary = document.createElement('summary');
-      details.prepend(summary);
-    }
-    if (!summary.textContent.trim().startsWith('Advanced')) {
-      summary.prepend(document.createTextNode('Advanced'));
-    }
-    let status = summary.querySelector('.summary-status');
-    if (!status) {
-      status = document.createElement('span');
-      status.className = 'summary-status';
-      summary.appendChild(status);
-    }
-    return status;
-  };
-
-  const normalizeAdvancedOptionsMarkup = () => {
-    const hostControls = document.getElementById('host-controls');
-    if (hostControls) {
-      let hostDetails = directAdvancedOptions(hostControls);
-      const startBtn = document.getElementById('start-btn');
-      if (!hostDetails) {
-        hostDetails = createAdvancedOptions();
-        hostControls.insertBefore(hostDetails, startBtn || null);
-      }
-      ensureAdvancedSummary(hostDetails);
-      for (const id of ['rollback-options', 'rom-sharing-options', 'rom-sharing-disclaimer']) {
-        const el = document.getElementById(id);
-        if (el && el.parentElement !== hostDetails) hostDetails.appendChild(el);
-      }
-      if (startBtn?.parentElement === hostControls && startBtn.previousElementSibling !== hostDetails) {
-        hostControls.insertBefore(hostDetails, startBtn);
-      }
-    }
-
-    const playerControls = document.getElementById('player-controls');
-    if (playerControls) {
-      let delayDetails = directAdvancedOptions(playerControls);
-      if (!delayDetails) {
-        delayDetails = createAdvancedOptions();
-        playerControls.appendChild(delayDetails);
-      }
-      ensureAdvancedSummary(delayDetails);
-    }
-    normalizeDelaySelectOptions();
-    syncDelayPickerPlacement();
-  };
-
-  const normalizeGamepadControlsMarkup = () => {
-    document.getElementById('remap-btn')?.remove();
-    document.getElementById('reset-mapping-btn')?.remove();
-
-    const overlaySettingsBtn = document.getElementById('overlay-settings-btn');
-    if (overlaySettingsBtn) overlaySettingsBtn.textContent = 'Configure Controller';
-  };
-
   const updateAdvancedSummaryStatuses = () => {
     const delayText = getDelaySummaryText();
     const hostStatus = document.querySelector('#host-controls .advanced-options .summary-status');
@@ -4789,34 +4807,6 @@
   };
 
   window.showEffectiveDelay = showEffectiveDelay;
-
-  const normalizeRomSharingMarkup = () => {
-    const prompt = document.getElementById('rom-sharing-prompt');
-    if (prompt) {
-      prompt.hidden = prompt.hidden || prompt.style.display === 'none';
-      prompt.style.display = '';
-      const promptText = prompt.querySelector('.rom-sharing-prompt-text');
-      if (promptText) promptText.removeAttribute('style');
-      const legal =
-        prompt.querySelector('.rom-sharing-prompt-legal') || prompt.querySelector('.rom-sharing-prompt-text span');
-      if (legal) {
-        legal.classList.add('rom-sharing-prompt-legal');
-        legal.removeAttribute('style');
-      }
-    }
-
-    const progress = document.getElementById('rom-transfer-progress');
-    if (progress) {
-      progress.hidden = progress.hidden || progress.style.display === 'none';
-      progress.style.display = '';
-    }
-
-    const retryBtn = document.getElementById('rom-transfer-retry');
-    if (retryBtn) {
-      retryBtn.hidden = retryBtn.hidden || retryBtn.style.display === 'none';
-      retryBtn.style.display = '';
-    }
-  };
 
   // ── Room overlay restyle (docs/landing-design.md §7.2 M3) ───────────────
 
@@ -4975,9 +4965,8 @@
     parseParams();
     const initialModeSelect = document.getElementById('mode-select');
     if (initialModeSelect) initialModeSelect.value = mode;
-    normalizeRomSharingMarkup();
-    normalizeAdvancedOptionsMarkup();
-    normalizeGamepadControlsMarkup();
+    normalizeDelaySelectOptions();
+    syncDelayPickerPlacement();
     // Agent 21 badge — gold jersey number for the creator's handle
     const _a21style = document.createElement('style');
     _a21style.textContent =
@@ -5248,13 +5237,7 @@
     setupInputTypeDetection();
     setupRomDrop();
 
-    // Remap wizard buttons
-    const remapBtn = document.getElementById('remap-btn');
-    if (remapBtn) remapBtn.addEventListener('click', startWizard);
-
-    const resetBtn = document.getElementById('reset-mapping-btn');
-    if (resetBtn) resetBtn.addEventListener('click', resetMappings);
-
+    // Controller settings and remap wizard buttons
     const overlaySettingsBtn = document.getElementById('overlay-settings-btn');
     if (overlaySettingsBtn) overlaySettingsBtn.addEventListener('click', () => window.ControllerSettings?.toggle());
 

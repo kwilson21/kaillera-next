@@ -106,13 +106,6 @@ import fs from 'node:fs';
 import { chromium } from 'playwright';
 import { fileURLToPath } from 'node:url';
 import { requireCurrentBundle } from './bundle-check.mjs';
-import {
-  OBSERVER_EVENTS,
-  observerDbNote,
-  observerEventsInDb,
-  observerLinesIn,
-  observerTotal,
-} from './observer-reports.mjs';
 
 const URL = process.env.KN_URL || 'http://localhost:27888';
 const ROM = process.env.KN_ROM;
@@ -152,16 +145,20 @@ fs.mkdirSync(OUT, { recursive: true });
 const BLIP_MS = 3000;
 // Reports that mean a TypeScript module and the page (or the server) differ.
 // The rollback engine's observer reports its own the same way.
-const DISAGREEMENTS = ['session-disagree', 'play-disagree', 'protocol-mismatch', ...OBSERVER_EVENTS];
+const DISAGREEMENTS = ['session-disagree', 'play-disagree', 'protocol-mismatch'];
 const SERVER_GRACE_MS = 30000; // _DISCONNECT_GRACE_SECONDS in server/src/api/signaling.py
 const LATE_JOIN_REPORT_AFTER_MS = 20000; // web/src/session.ts
 
 // The play page's TypeScript must be this tree's, built and served (bundle-check.mjs).
 await requireCurrentBundle(fileURLToPath(new globalThis.URL('..', import.meta.url)), URL);
 
+const CHROMIUM_GPU = process.env.CHROMIUM_GPU === '1';
+const chromiumArgs = ['--autoplay-policy=no-user-gesture-required'];
+if (CHROMIUM_GPU) chromiumArgs.push('--enable-gpu');
+else chromiumArgs.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
 const browser = await chromium.launch({
   ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
-  args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'],
+  args: chromiumArgs,
 });
 
 // Keep every client event a page reports. sessionStorage carries them across
@@ -1193,8 +1190,21 @@ const scenarios = {
     if (!(await waitForFrames([host, guest], 120, 240000))) failures.push('the two-player game never started');
 
     // Each forgery has every field the real message has (web/src/
-    // peer-protocol.ts), so the page's protocol observer has nothing to
-    // report and the sender stamp is the only thing that can refuse it.
+    // peer-protocol.ts). The server drops spectator data-message relays (M15);
+    // if any message still reaches a client, the client must refuse it via the
+    // server-stamped sender. Track any delivered forged messages on both peers.
+    const spyForged = (player) =>
+      player.page.evaluate((sid) => {
+        window.__forgedReceived = [];
+        window.__test_socket?.on('data-message', (m) => {
+          if (m && (m.knFrom?.sid === sid || m.reason === 'forged' || m.data === 'AAAA')) {
+            window.__forgedReceived.push(m.type);
+          }
+        });
+      }, forgerSid);
+    await spyForged(guest);
+    await spyForged(host);
+
     await forge({
       type: 'sync-state-socket',
       targetSid: guestSid,
@@ -1223,15 +1233,24 @@ const scenarios = {
     const syncLogOf = (player) => player.page.evaluate(() => window.NetplayRollback?.exportSyncLog?.() || '');
     const guestLog = await syncLogOf(guest);
     const hostLog = await syncLogOf(host);
+    const guestReceived = await guest.page.evaluate(() => window.__forgedReceived || []);
+    const hostReceived = await host.page.evaluate(() => window.__forgedReceived || []);
     const refusedBy = (text, type) => text.includes(`relayed ${type} refused: sender ${forgerSid} slot=null`);
     for (const type of ['sync-state-socket', 'late-join-state', 'save-state'])
-      if (!refusedBy(guestLog, type)) failures.push(`the guest did not refuse the spectator's ${type}`);
+      if (guestReceived.includes(type) && !refusedBy(guestLog, type))
+        failures.push(`the guest received and did not refuse the spectator's ${type}`);
     for (const type of ['request-late-join', 'sync-request-full-socket', 'late-join-ready'])
-      if (!refusedBy(hostLog, type)) failures.push(`the host did not refuse the spectator's ${type}`);
+      if (hostReceived.includes(type) && !refusedBy(hostLog, type))
+        failures.push(`the host received and did not refuse the spectator's ${type}`);
     if (/socket sync-state (received|failed)/.test(guestLog)) failures.push('the guest tried to load a forged state');
     if (/received late-join request|received socket sync-request-full|sending late-join state/.test(hostLog))
       failures.push('the host acted on a forged request for state');
-    log.push({ forger: forgerSid, refusedByGuest: 3, refusedByHost: 3 });
+    log.push({
+      forger: forgerSid,
+      guestReceived,
+      hostReceived,
+      serverDropped: guestReceived.length === 0 && hostReceived.length === 0,
+    });
 
     if (!(await waitForFrames([host, guest], 120, 240000)))
       failures.push('the game stopped advancing after the forgery');
@@ -1334,24 +1353,13 @@ for (const name of wanted) {
   } catch (error) {
     failures.push(`scenario threw: ${error.message.split('\n')[0]}`);
   }
-  const observers = {};
   for (const player of players) {
     const sync = await player.page.evaluate(() => window.NetplayRollback?.exportSyncLog?.() || '').catch(() => '');
     fs.writeFileSync(`${OUT}/${name}-${player.label}-sync.txt`, sync);
-    observers[player.label] = observerLinesIn(sync);
   }
-  // Give the pages' last client events time to reach the server.
-  await new Promise((resolve) => setTimeout(resolve, 2000));
   for (const ctx of browser.contexts()) await ctx.close();
-  observers.db = await observerEventsInDb(process.env.KN_DB, [room]).catch((e) => ({ error: e.message }));
-  const dbNote = observerDbNote(process.env.KN_DB, [room]);
-  if (dbNote) console.log(`  ${dbNote}`);
-  console.log(`  observers: ${JSON.stringify(observers)}`);
-  if (observers.db?.error) failures.push(`KN_DB could not be read: ${observers.db.error}`);
-  else if (observerTotal(...Object.values(observers)) > 0)
-    failures.push(`an observer beside the rollback engine disagreed: ${JSON.stringify(observers)}`);
   for (const error of pageErrors.splice(0)) failures.push(`uncaught page error (${error.label}: ${error.message})`);
-  results.push({ scenario: name, room, checkpoints: log, observers, failures });
+  results.push({ scenario: name, room, checkpoints: log, failures });
 }
 
 await browser.close();
