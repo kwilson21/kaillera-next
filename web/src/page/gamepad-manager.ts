@@ -480,8 +480,25 @@ export const createGamepadManager = (env: GamepadEnv) => {
 
   return {
     start: (opts?: StartOptions | null): void => {
+      const prevSlot = playerSlot;
       playerSlot = opts?.playerSlot ?? 0;
       onUpdate = opts?.onUpdate ?? null;
+
+      // C4: Migrate single-player gamepad assignment when the local slot
+      // changes (e.g. guest initially started at slot 0 on DOMContentLoaded
+      // before users-updated assigns P2–P4).
+      if (prevSlot !== playerSlot && assignments[playerSlot] === undefined) {
+        const prevPad = assignments[prevSlot];
+        if (prevPad !== undefined) {
+          delete assignments[prevSlot];
+          assignments[playerSlot] = prevPad;
+        } else {
+          const firstDetected = Object.keys(detected)[0];
+          if (firstDetected !== undefined) {
+            assignments[playerSlot] = parseInt(firstDetected, 10);
+          }
+        }
+      }
 
       // Immediate first poll
       poll();
@@ -616,7 +633,17 @@ const browserEnv = (): GamepadEnv => ({
   getGamepads: () => APISandbox.nativeGetGamepads(),
   state: () => window.KNState,
   now: () => performance.now(),
-  setItem: (key, value) => localStorage.setItem(key, value),
+  setItem: (key, value) => {
+    if (window.KNStorage) {
+      window.KNStorage.set('localStorage', key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      /* privacy browser or storage quota exceeded */
+    }
+  },
   listen: (poll) => {
     window.addEventListener('gamepadconnected', poll);
     window.addEventListener('gamepaddisconnected', poll);

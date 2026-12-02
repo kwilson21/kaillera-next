@@ -326,9 +326,7 @@ test('a bootstrap failure leaves only this player’s signaling slot, without re
   assert.equal(events.at(-1), 'disconnect');
 });
 
-test('worker and Remix late-joins send the same savestate shape as before', async () => {
-  const worker = await send(false, 'worker');
+test('Remix late-joins send the same savestate shape as before', async () => {
   const remix = await send(false, 'remix');
-  assert.equal(worker.inputBridge, undefined);
   assert.equal(remix.inputBridge, undefined);
 });

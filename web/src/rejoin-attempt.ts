@@ -1,16 +1,11 @@
 /**
  * Taking this page's place in the room back after its signaling socket
- * returns, as an Effect program.
+ * returns.
  *
- * It used to be one `emit` with a bare callback: an answer that never came
- * left the page out of the room's signaling with nothing said, and a refusal
- * was only logged, so the page carried on with a game the room had dropped
- * it from (specs/room_lifecycle.qnt, `nobodyIsStrandedInADroppedMatch`).
- * Here each attempt has a deadline, an unanswered or rate-limited attempt is
+ * Each attempt has a deadline, an unanswered or rate-limited attempt is
  * repeated a set number of times, and every way it can end is an outcome the
  * page must handle. What an answer means is `rejoinAnswer` (web/src/rejoin.ts).
  */
-import { Duration, Effect, Fiber } from 'effect';
 import { rejoinAnswer } from './rejoin.ts';
 
 /** How the rejoin ended; `Room` is whatever the server sends with a success. */
@@ -38,31 +33,6 @@ export interface RejoinOptions<Room> {
 
 type Answer<Room> = { readonly error: string; readonly room: Room | undefined };
 
-/** One attempt: the server's answer, or null when it did not come in time. */
-const attempt = <Room>({ send, answerWithinMs }: RejoinOptions<Room>): Effect.Effect<Answer<Room> | null> =>
-  Effect.callback<Answer<Room>>((resume) => {
-    send((error, room) => resume(Effect.succeed({ error: error ?? '', room })));
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: Duration.millis(answerWithinMs),
-      orElse: () => Effect.succeed(null),
-    }),
-  );
-
-export const rejoin = <Room>(options: RejoinOptions<Room>): Effect.Effect<RejoinOutcome<Room>> =>
-  Effect.gen(function* () {
-    for (let asked = 1; asked <= options.attempts; asked += 1) {
-      const answer = yield* attempt(options);
-      if (answer !== null) {
-        const verdict = rejoinAnswer(answer.error);
-        if (verdict === 'resumed') return { kind: 'resumed', room: answer.room };
-        if (verdict === 'dropped') return { kind: 'dropped', reason: answer.error };
-      }
-      if (asked < options.attempts) yield* Effect.sleep(Duration.millis(options.retryAfterMs));
-    }
-    return { kind: 'noAnswer' };
-  });
-
 /** A running rejoin, for the plain-script page. */
 export interface RejoinHandle<Room> {
   /** Give up: the socket dropped again or the game ended. `outcome` never settles. */
@@ -70,23 +40,75 @@ export interface RejoinHandle<Room> {
   readonly outcome: Promise<RejoinOutcome<Room>>;
 }
 
-export const startRejoin = <Room>(options: RejoinOptions<Room>): RejoinHandle<Room> => {
-  const fiber = Effect.runFork(rejoin(options));
-  let cancelled = false;
-  const outcome = new Promise<RejoinOutcome<Room>>((resolve) => {
-    void Effect.runPromise(Fiber.join(fiber)).then(
-      (result) => {
-        if (!cancelled) resolve(result);
-      },
-      () => {
-        // Interrupted: a cancelled rejoin reports nothing.
-      },
-    );
+const waitAttempt = <Room>(options: RejoinOptions<Room>, signal: AbortSignal): Promise<Answer<Room> | null> =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const finish = (value: Answer<Room> | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const onAbort = (): void => finish(null);
+    const timer = setTimeout(() => finish(null), options.answerWithinMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+    options.send((error, room) => finish({ error: error ?? '', room }));
   });
+
+const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+export const startRejoin = <Room>(options: RejoinOptions<Room>): RejoinHandle<Room> => {
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  const outcome = new Promise<RejoinOutcome<Room>>((resolve) => {
+    void (async () => {
+      for (let asked = 1; asked <= options.attempts; asked += 1) {
+        const answer = await waitAttempt(options, signal);
+        if (signal.aborted) return;
+        if (answer !== null) {
+          const verdict = rejoinAnswer(answer.error);
+          if (verdict === 'resumed') {
+            resolve({ kind: 'resumed', room: answer.room });
+            return;
+          }
+          if (verdict === 'dropped') {
+            resolve({ kind: 'dropped', reason: answer.error });
+            return;
+          }
+        }
+        if (asked < options.attempts) {
+          await sleep(options.retryAfterMs, signal);
+          if (signal.aborted) return;
+        }
+      }
+      if (!signal.aborted) resolve({ kind: 'noAnswer' });
+    })();
+  });
+
   return {
     cancel: () => {
-      cancelled = true;
-      Effect.runFork(Fiber.interrupt(fiber));
+      controller.abort();
     },
     outcome,
   };

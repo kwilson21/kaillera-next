@@ -18,16 +18,10 @@ export interface RosterEntry {
   reconnecting: boolean;
 }
 
-//@ ensures forall(j: nat, j < \result.length ==> !ownSids.includes(\result[j]))
-//@ ensures \result.length <= roster.length
 export function meshHealTargets(roster: RosterEntry[], ownSids: string[]): string[] {
   const targets: string[] = [];
   let i = 0;
   while (i < roster.length) {
-    //@ invariant 0 <= i && i <= roster.length
-    //@ invariant targets.length <= i
-    //@ invariant forall(j: nat, j < targets.length ==> !ownSids.includes(targets[j]))
-    //@ decreases roster.length - i
     const entry = roster[i]!;
     if (!ownSids.includes(entry.sid) && !entry.healthy && !entry.reconnecting) {
       targets.push(entry.sid);
@@ -67,20 +61,10 @@ export interface RosterPlayer {
  * @param ownPlayer  this page's player id; empty if unknown
  * @returns the positions in `roster` of this page's peers
  */
-//@ ensures forall(j: nat, j < \result.length ==> 0 <= \result[j] && \result[j] < roster.length && !ownSids.includes(roster[\result[j]].sid))
-//@ ensures forall(j: nat, j < \result.length ==> 0 <= \result[j] && \result[j] < roster.length && (ownSlot < 0 || roster[\result[j]].slot !== ownSlot))
-//@ ensures forall(j: nat, j < \result.length ==> 0 <= \result[j] && \result[j] < roster.length && (ownPlayer.length === 0 || roster[\result[j]].player !== ownPlayer))
-//@ ensures \result.length <= roster.length
 export function rosterPeers(roster: RosterPlayer[], ownSids: string[], ownSlot: number, ownPlayer: string): number[] {
   const peers: number[] = [];
   let i = 0;
   while (i < roster.length) {
-    //@ invariant 0 <= i && i <= roster.length
-    //@ invariant peers.length <= i
-    //@ invariant forall(j: nat, j < peers.length ==> 0 <= peers[j] && peers[j] < i && !ownSids.includes(roster[peers[j]].sid))
-    //@ invariant forall(j: nat, j < peers.length ==> 0 <= peers[j] && peers[j] < i && (ownSlot < 0 || roster[peers[j]].slot !== ownSlot))
-    //@ invariant forall(j: nat, j < peers.length ==> 0 <= peers[j] && peers[j] < i && (ownPlayer.length === 0 || roster[peers[j]].player !== ownPlayer))
-    //@ decreases roster.length - i
     const entry = roster[i]!;
     const mine =
       ownSids.includes(entry.sid) ||

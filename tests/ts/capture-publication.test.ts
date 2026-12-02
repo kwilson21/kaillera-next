@@ -334,7 +334,7 @@ test('genuine overdue emits to current stamped owner; partial proof neither feed
   assert.ok(out.shipments.every((x: { frame: number }) => x.frame === 1076));
 });
 
-test('absent owner reply expires into the legacy attempt without sealing; 2p/worker never request proof', async () => {
+test('absent owner reply expires into the legacy attempt without sealing; 2p never requests proof', async () => {
   const expired = room();
   expired(
     "_escalateLostInput(_peers.a, 'push', now, 1066, true); now=1001; _checkOverduePushes(); _serviceOwnerRepair(mod)",
@@ -342,14 +342,12 @@ test('absent owner reply expires into the legacy attempt without sealing; 2p/wor
   await flush();
   assert.equal(expired('_ownerRepair'), null);
   assert.deepEqual(JSON.parse(expired('summary()')).reads, [1076]); // legacy capture
-  for (const setup of ['RB_WORKER_COPROC=true', '_activeRoster.delete(2); _activeRoster.delete(3)']) {
-    const run = room();
-    run(`${setup}; _escalateLostInput(_peers.a, 'push', now, 1066, true)`);
-    await flush();
-    assert.equal(run('bootEmits.length'), 0);
-    assert.equal(run('_ownerRepair'), null);
-    assert.deepEqual(JSON.parse(run('summary()')).reads, [1076]);
-  }
+  const run = room();
+  run("_activeRoster.delete(2); _activeRoster.delete(3); _escalateLostInput(_peers.a, 'push', now, 1066, true)");
+  await flush();
+  assert.equal(run('bootEmits.length'), 0);
+  assert.equal(run('_ownerRepair'), null);
+  assert.deepEqual(JSON.parse(run('summary()')).reads, [1076]);
 });
 
 test('guest replies only with inputs recorded at their exact frame/current SID, not placeholder or reused identity', () => {

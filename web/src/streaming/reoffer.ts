@@ -3,23 +3,10 @@
  * specs/streaming_connection.qnt, HOST_REOFFERS).
  *
  * The host keeps one deadline for every member its roster lists whose data
- * channel to it is not open: a connection that dropped, an offer or answer
- * that was lost, a late joiner's ready that never came. When the deadline
- * expires and the member still has no open channel (`reofferDue`,
- * attempt.ts), the host replaces the connection and offers on the new one,
- * then waits again. Without it a lost connection was forgotten on both pages
- * and nothing offered again (droppedGuestTest).
- *
- * Each wait is an Effect program, so that a deadline that is no longer
- * wanted is interrupted with its timer: when the channel opens, when the
- * roster stops listing the member, when the engine stops.
- *
- * The first wait is `REOFFER_FIRST_MS`; while no channel opens each next one
- * is longer, up to `REOFFER_MAX_MS`, so a connection that takes long to come
- * up (a spectator's goes through a TURN relay) is not replaced every time
- * before it can. An open channel starts the count again.
+ * channel to it is not open. When the deadline expires and the member still
+ * has no open channel (`reofferDue`, attempt.ts), the host replaces the
+ * connection and offers on the new one, then waits again.
  */
-import { Duration, Effect, Fiber } from 'effect';
 
 export const REOFFER_FIRST_MS = 10_000;
 export const REOFFER_MAX_MS = 30_000;
@@ -53,63 +40,52 @@ export interface ReofferDeadlines {
 
 export const startReofferDeadlines = (options: ReofferOptions): ReofferDeadlines => {
   const delayMs = options.delayMs ?? reofferDelayMs;
-  const running = new Map<string, Fiber.Fiber<void>>();
+  const running = new Map<string, ReturnType<typeof setTimeout>>();
   const tries = new Map<string, number>();
 
-  // Wait, and offer again while the member is due; stop when it is not (an
-  // open channel or a roster without it arms nothing more).
-  const waitFor = (sid: string): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      for (;;) {
-        const done = tries.get(sid) ?? 0;
-        yield* Effect.sleep(Duration.millis(delayMs(done)));
-        const again = yield* Effect.sync(() => {
-          if (!options.due(sid)) return false;
+  const cancel = (sid: string): void => {
+    const timer = running.get(sid);
+    if (timer === undefined) return;
+    running.delete(sid);
+    clearTimeout(timer);
+  };
+
+  const scheduleNext = (sid: string): void => {
+    const done = tries.get(sid) ?? 0;
+    const timer = setTimeout(() => {
+      if (running.get(sid) !== timer) return;
+      let again = false;
+      try {
+        if (options.due(sid)) {
           tries.set(sid, done + 1);
           options.reoffer(sid, done + 1);
-          return true;
-        });
-        if (!again) return;
+          again = true;
+        }
+      } catch {
+        again = false;
       }
-    });
-
-  const interrupt = (sid: string): void => {
-    const fiber = running.get(sid);
-    if (!fiber) return;
-    running.delete(sid);
-    Effect.runFork(Fiber.interrupt(fiber));
+      if (running.get(sid) !== timer) return;
+      if (again) scheduleNext(sid);
+      else running.delete(sid);
+    }, delayMs(done));
+    running.set(sid, timer);
   };
 
   return {
     arm: (sid) => {
       if (running.has(sid)) return;
-      // Whatever ends the wait (the member was not due, or `due` or
-      // `reoffer` threw), the member has no deadline running any more, and
-      // the next `arm` starts one.
-      let finished = false;
-      let fiber: Fiber.Fiber<void> | undefined;
-      const program = waitFor(sid).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            finished = true;
-            if (fiber !== undefined && running.get(sid) === fiber) running.delete(sid);
-          }),
-        ),
-      );
-      fiber = Effect.runFork(program);
-      if (!finished) running.set(sid, fiber);
+      scheduleNext(sid);
     },
     opened: (sid) => {
-      interrupt(sid);
+      cancel(sid);
       tries.delete(sid);
     },
     forget: (sid) => {
-      interrupt(sid);
+      cancel(sid);
       tries.delete(sid);
     },
     stop: () => {
-      // Deleting the entry being visited is safe while iterating a Map.
-      for (const sid of running.keys()) interrupt(sid);
+      for (const sid of running.keys()) cancel(sid);
       tries.clear();
     },
     armed: () => [...running.keys()],

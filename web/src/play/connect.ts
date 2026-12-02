@@ -37,7 +37,7 @@ export const openRoomRequest = (joiner: Joiner, gameId: string, resume: Resume |
   };
   const extra =
     resume === null ? { ...who, fresh: true } : { ...who, resume: true, slot: resume.slot, matchId: resume.matchId };
-  return { extra, maxPlayers: 4 } satisfies typeof OpenRoomPayload.Type;
+  return { extra, maxPlayers: 4 } satisfies OpenRoomPayload;
 };
 
 /** A guest's `join-room`, to play or to watch; with `resume`, coming back mid-game. */
@@ -50,7 +50,7 @@ export const joinRoomRequest = (joiner: Joiner, spectate: boolean, resume: Resum
     reconnectToken: joiner.reconnectToken,
   };
   const extra = resume === null ? who : { ...who, resume: true, slot: resume.slot, matchId: resume.matchId };
-  return { extra } satisfies typeof JoinRoomPayload.Type;
+  return { extra } satisfies JoinRoomPayload;
 };
 
 /** The slot a resuming page names: none for a spectator. */

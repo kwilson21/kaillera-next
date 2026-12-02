@@ -1,90 +1,101 @@
 /**
- * The rejoin, as a state machine: after its signaling socket returns, a page
+ * The rejoin state controller: after its signaling socket returns, a page
  * with a game on takes its place in the room back.
  *
- * `rejoining` invokes the rejoin program (web/src/rejoin-attempt.ts: a
- * deadline per attempt, a bounded number of retries). Leaving the state
- * interrupts it, so a socket that drops again or a game that ends cancels
- * the rejoin with no code of its own, and an outcome is only ever delivered
- * for the rejoin that is current. A new connect while one is in flight
- * starts over with the new connection's request.
- *
- * The page-lifecycle machine (session.ts) is separate: this one says what
- * the signaling side is doing, that one what the page is showing. The
- * session (index.ts) sends both the events they share and turns a refused
- * rejoin into `rejoinRefused` there.
+ * Entering `rejoining` starts a `startRejoin` attempt (deadline per attempt,
+ * bounded retries). Leaving `rejoining` (`socketDown`, `gameOver`, or a newer
+ * `socketUp`) cancels the in-flight attempt so its outcome is never delivered
+ * after the state has moved on.
  */
-import { Context, Effect, Schema } from 'effect';
-import { createEffectLogic, setupEffect } from '@xstate/effect';
-import { rejoin, type RejoinOptions, type RejoinOutcome } from './rejoin-attempt.ts';
+import { startRejoin, type RejoinHandle, type RejoinOptions, type RejoinOutcome } from './rejoin-attempt.ts';
 
 export type RejoinState = 'idle' | 'rejoining';
 
 /** The room as the server sends it with an accepted rejoin; the page reads the rest. */
 export type RejoinedRoom = { readonly status?: string };
 
-/** How to ask, for the connection that is current. Provided by the session. */
-export class RejoinTransport extends Context.Service<
-  RejoinTransport,
-  { readonly options: () => RejoinOptions<RejoinedRoom> }
->()('kn/RejoinTransport') {}
+export type RejoinEvent =
+  | { readonly type: 'socketUp'; readonly gameOn: boolean }
+  | { readonly type: 'socketDown' }
+  | { readonly type: 'gameOver' };
 
-/** Where a finished rejoin's outcome goes. Provided by the session. */
-export class RejoinResults extends Context.Service<
-  RejoinResults,
-  { readonly deliver: (outcome: RejoinOutcome<RejoinedRoom>) => Effect.Effect<void> }
->()('kn/RejoinResults') {}
+export interface RejoinStep {
+  readonly state: RejoinState;
+  readonly start: boolean;
+  readonly cancel: boolean;
+}
 
-const attempt = createEffectLogic(RejoinTransport.use((transport) => rejoin(transport.options())));
+/** Pure transition step for the rejoin state machine. */
+export const stepRejoin = (state: RejoinState, event: RejoinEvent): RejoinStep => {
+  if (state === 'idle') {
+    if (event.type === 'socketUp' && event.gameOn) {
+      return { state: 'rejoining', start: true, cancel: false };
+    }
+    return { state: 'idle', start: false, cancel: false };
+  }
+  // state === 'rejoining'
+  if (event.type === 'socketUp') {
+    return event.gameOn
+      ? { state: 'rejoining', start: true, cancel: true }
+      : { state: 'idle', start: false, cancel: true };
+  }
+  return { state: 'idle', start: false, cancel: true };
+};
 
-const Empty = Schema.Struct({});
+export interface RejoinControllerOptions {
+  readonly options: () => RejoinOptions<RejoinedRoom>;
+  readonly deliver: (outcome: RejoinOutcome<RejoinedRoom>) => void;
+}
 
-export const rejoinMachine = setupEffect({
-  schemas: {
-    events: {
-      /** The socket connected; `gameOn` is whether the page has a game to resume. */
-      socketUp: Schema.Struct({ gameOn: Schema.Boolean }),
-      socketDown: Empty,
-      /** The page's game is over (ended, room closed, or the rejoin was refused). */
-      gameOver: Empty,
+export interface RejoinController {
+  readonly state: () => RejoinState;
+  readonly send: (event: RejoinEvent) => void;
+  readonly stop: () => void;
+}
+
+export const createRejoinController = (config: RejoinControllerOptions): RejoinController => {
+  let currentState: RejoinState = 'idle';
+  let activeHandle: RejoinHandle<RejoinedRoom> | null = null;
+  let generation = 0;
+
+  const cancelActive = (): void => {
+    generation += 1;
+    if (activeHandle !== null) {
+      activeHandle.cancel();
+      activeHandle = null;
+    }
+  };
+
+  const startAttempt = (): void => {
+    const gen = ++generation;
+    let opts: RejoinOptions<RejoinedRoom>;
+    try {
+      opts = config.options();
+    } catch {
+      currentState = 'idle';
+      return;
+    }
+    const handle = startRejoin(opts);
+    activeHandle = handle;
+    void handle.outcome.then((outcome) => {
+      if (gen !== generation) return;
+      activeHandle = null;
+      currentState = 'idle';
+      config.deliver(outcome);
+    });
+  };
+
+  return {
+    state: () => currentState,
+    send: (event) => {
+      const next = stepRejoin(currentState, event);
+      if (next.cancel) cancelActive();
+      currentState = next.state;
+      if (next.start) startAttempt();
     },
-    actions: {
-      deliver: { params: Schema.Struct({ outcome: Schema.Unknown }) },
+    stop: () => {
+      cancelActive();
+      currentState = 'idle';
     },
-  },
-  actors: { attempt },
-  actions: {
-    deliver: ({ outcome }) =>
-      // SAFETY: `outcome` is the output of `attempt`, whose type is RejoinOutcome<RejoinedRoom>;
-      // the action's params schema cannot name a generic type.
-      RejoinResults.use((results) => results.deliver(outcome as RejoinOutcome<RejoinedRoom>)),
-  },
-}).createMachine({
-  id: 'rejoin',
-  initial: 'idle',
-  states: {
-    idle: {
-      on: {
-        socketUp: ({ event }) => (event.gameOn ? { target: 'rejoining' } : undefined),
-      },
-    },
-    rejoining: {
-      invoke: {
-        id: 'attempt',
-        src: 'attempt',
-        onDone: ({ actions, event, self }, enq) => {
-          enq(actions.deliver, { outcome: event.output, self });
-          return { target: 'idle' };
-        },
-        // The program has no failure of its own; a defect ends the rejoin.
-        onError: { target: 'idle' },
-      },
-      on: {
-        socketDown: { target: 'idle' },
-        gameOver: { target: 'idle' },
-        // A newer connection: ask again on it.
-        socketUp: ({ event }) => (event.gameOn ? { target: 'rejoining', reenter: true } : { target: 'idle' }),
-      },
-    },
-  },
-});
+  };
+};

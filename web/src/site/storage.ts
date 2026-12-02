@@ -1,11 +1,10 @@
 /**
  * localStorage and sessionStorage that keep working when the browser blocks
- * them. Moved from web/static/storage.js.
+ * them or exceeds quota. Moved from web/static/storage.js.
  *
  * Brave on a phone, and other privacy browsers, throw on any use of the
- * storage APIs. A blocked store is replaced by a map in memory: what a page
- * saves lasts until it is closed, which is what the browser's setting asked
- * for.
+ * storage APIs. A blocked store (or a later QuotaExceededError/SecurityError)
+ * falls back to a map in memory so callers never crash.
  */
 import type { SafeStorage } from '../kn-state.ts';
 
@@ -27,7 +26,7 @@ const usable = (host: StorageHost, store: StoreName): boolean => {
   }
 };
 
-/** Each store is probed once, here; a store that fails the probe is in memory for the life of the page. */
+/** Each store is probed once; any subsequent error also falls back safely to memory. */
 export const createSafeStorage = (host: StorageHost): SafeStorage => {
   const memory = new Map<string, string>();
   const ok: Record<StoreName, boolean> = {
@@ -35,14 +34,38 @@ export const createSafeStorage = (host: StorageHost): SafeStorage => {
     sessionStorage: usable(host, 'sessionStorage'),
   };
   return {
-    get: (store, key) => (ok[store] ? host[store].getItem(key) : (memory.get(`${store}:${key}`) ?? null)),
+    get: (store, key) => {
+      if (ok[store]) {
+        try {
+          return host[store].getItem(key);
+        } catch {
+          ok[store] = false;
+        }
+      }
+      return memory.get(`${store}:${key}`) ?? null;
+    },
     set: (store, key, value) => {
-      if (ok[store]) host[store].setItem(key, value);
-      else memory.set(`${store}:${key}`, value);
+      if (ok[store]) {
+        try {
+          host[store].setItem(key, value);
+          return;
+        } catch {
+          // QuotaExceededError or late block: fall back to memory without crashing.
+          memory.set(`${store}:${key}`, value);
+          return;
+        }
+      }
+      memory.set(`${store}:${key}`, value);
     },
     remove: (store, key) => {
-      if (ok[store]) host[store].removeItem(key);
-      else memory.delete(`${store}:${key}`);
+      memory.delete(`${store}:${key}`);
+      if (ok[store]) {
+        try {
+          host[store].removeItem(key);
+        } catch {
+          ok[store] = false;
+        }
+      }
     },
   };
 };

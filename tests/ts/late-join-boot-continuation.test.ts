@@ -130,7 +130,7 @@ test('first host-input hole remains a hold; a real neutral, not a placeholder, c
 });
 
 test('unverified, unsupported, and independent legacy boot still use existing safety behavior', () => {
-  for (const mode of ['worker', 'remix', 'legacy', 'malformed', 'fresh', '2p'] as const) {
+  for (const mode of ['remix', 'legacy', 'malformed', 'fresh', '2p'] as const) {
     const r = setup(mode);
     if (mode === '2p') complete(r);
     r.boot();

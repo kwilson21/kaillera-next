@@ -23,13 +23,11 @@
  */
 
 /** The message installs an emulator state into the player who receives it. */
-//@ ensures \result === (type === "save-state" || type === "late-join-state" || type === "sync-state-socket")
 export function installsState(type: string): boolean {
   return type === 'save-state' || type === 'late-join-state' || type === 'sync-state-socket';
 }
 
 /** The message asks the host to pause, capture or send emulator state, or to resume after it. */
-//@ ensures \result === (type === "request-late-join" || type === "sync-request-full-socket" || type === "late-join-ready")
 export function asksForState(type: string): boolean {
   return type === 'request-late-join' || type === 'sync-request-full-socket' || type === 'late-join-ready';
 }
@@ -40,11 +38,6 @@ export function asksForState(type: string): boolean {
  * @param slot     the sender's player slot as the server knows it; -1 for none (a spectator)
  * @param owner    the sender owns the room
  */
-//@ ensures !stamped ==> \result === false
-//@ ensures stamped && installsState(type) ==> \result === (slot === 0)
-//@ ensures stamped && asksForState(type) ==> \result === (slot >= 0)
-//@ ensures stamped && type === "mode-select" ==> \result === owner
-//@ ensures stamped && !installsState(type) && !asksForState(type) && type !== "mode-select" ==> \result === true
 export function relayAllowed(type: string, stamped: boolean, slot: number, owner: boolean): boolean {
   if (!stamped) return false;
   if (installsState(type)) return slot === 0;

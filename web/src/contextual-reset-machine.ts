@@ -1,39 +1,51 @@
 /** Implements specs/contextual_reset.qnt. Scope includes match, owner and 12CB phase. */
-import { Schema } from 'effect';
-import { setupEffect } from '@xstate/effect';
 
-const Empty = Schema.Struct({});
-export const contextualResetMachine = setupEffect({
-  schemas: {
-    context: Schema.Struct({ scope: Schema.String }),
-    events: {
-      observe: Schema.Struct({ scope: Schema.String }),
-      elapsed: Schema.Struct({ scope: Schema.String }),
-      press: Empty,
-      release: Empty,
-      cancel: Empty,
-    },
-  },
-}).createMachine({
-  id: 'contextualReset',
+export type ContextualResetState = 'hidden' | 'pending' | 'ready' | 'holding';
+
+export interface ContextualResetSnapshot {
+  readonly value: ContextualResetState;
+  readonly context: { readonly scope: string };
+}
+
+export type ContextualResetEvent =
+  | { readonly type: 'observe'; readonly scope: string }
+  | { readonly type: 'elapsed'; readonly scope: string }
+  | { readonly type: 'press' }
+  | { readonly type: 'release' }
+  | { readonly type: 'cancel' };
+
+export const initialContextualReset = (): ContextualResetSnapshot => ({
+  value: 'hidden',
   context: { scope: '' },
-  initial: 'hidden',
-  on: {
-    observe: ({ context, event }) =>
-      event.scope === context.scope
-        ? undefined
-        : {
-            target: event.scope ? '.pending' : '.hidden',
-            context: { scope: event.scope },
-          },
-    cancel: { target: '.hidden', context: { scope: '' } },
-  },
-  states: {
-    hidden: {},
-    pending: {
-      on: { elapsed: ({ context, event }) => (event.scope === context.scope ? { target: 'ready' } : undefined) },
-    },
-    ready: { on: { press: { target: 'holding' } } },
-    holding: { on: { release: { target: 'ready' } } },
-  },
 });
+
+export const transitionContextualReset = (
+  snapshot: ContextualResetSnapshot,
+  event: ContextualResetEvent,
+): ContextualResetSnapshot => {
+  if (event.type === 'cancel') {
+    return { value: 'hidden', context: { scope: '' } };
+  }
+  if (event.type === 'observe') {
+    if (event.scope === snapshot.context.scope) return snapshot;
+    return {
+      value: event.scope ? 'pending' : 'hidden',
+      context: { scope: event.scope },
+    };
+  }
+  switch (snapshot.value) {
+    case 'pending':
+      if (event.type === 'elapsed' && event.scope === snapshot.context.scope) {
+        return { value: 'ready', context: snapshot.context };
+      }
+      return snapshot;
+    case 'ready':
+      if (event.type === 'press') return { value: 'holding', context: snapshot.context };
+      return snapshot;
+    case 'holding':
+      if (event.type === 'release') return { value: 'ready', context: snapshot.context };
+      return snapshot;
+    case 'hidden':
+      return snapshot;
+  }
+};

@@ -2,21 +2,9 @@
  * The host's state for a resync, handed to its data channel a chunk at a
  * time (specs/tick_deadlines.qnt, `input_link`).
  *
- * A state is 1.4 MB compressed, 24 chunks of 64 KB, on the `sync-state`
- * channel. The host's inputs go on another channel of the same connection,
- * and the connection sends what it is given in order: handed every chunk at
- * once (two answers, 2.9 MB, in the run that found this), it left the host's
- * inputs unsent for seconds, the guest gave up on the host at the peer-stale
- * deadline and ran past its prediction window, and the inputs then arrived
- * up to 83 frames deep (DEEP-MISPREDICT-SKIP, a desync). So the next chunk
- * goes only once less than `lowWaterBytes` are waiting in the channel: an
- * input never queues behind more than that.
- *
- * Written as one Effect program so that the wait for room cannot go on
- * without a deadline: each chunk waits at most `stallMs`, then the transfer
- * is given up (the guest's own deadlines ask again).
+ * The next chunk goes only once less than `lowWaterBytes` are waiting in the
+ * channel, with each chunk waiting at most `stallMs` before giving up.
  */
-import { Duration, Effect } from 'effect';
 import { mayHandChunk, mayReceiveState, transferStillFor } from './sync-chunk-room.ts';
 
 export { mayHandChunk, mayReceiveState, transferStillFor };
@@ -44,30 +32,37 @@ export interface PacedSendOptions {
   readonly stallMs: number;
 }
 
-const waitForRoom = (o: PacedSendOptions): Effect.Effect<'room' | 'closed' | 'stalled'> =>
-  Effect.gen(function* () {
-    for (;;) {
-      if (!o.open()) return 'closed' as const;
-      if (mayHandChunk(o.buffered(), o.lowWaterBytes)) return 'room' as const;
-      yield* Effect.sleep(Duration.millis(o.pollMs));
-    }
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: Duration.millis(o.stallMs),
-      orElse: () => Effect.succeed('stalled' as const),
-    }),
-  );
+const waitForRoom = (o: PacedSendOptions): Promise<'room' | 'closed' | 'stalled'> => {
+  if (!o.open()) return Promise.resolve('closed');
+  if (mayHandChunk(o.buffered(), o.lowWaterBytes)) return Promise.resolve('room');
 
-/** The transfer as an Effect. */
-export const pacedSend = (o: PacedSendOptions): Effect.Effect<PacedSendOutcome> =>
-  Effect.gen(function* () {
-    for (let i = 0; i < o.count; i++) {
-      const room = yield* waitForRoom(o);
-      if (room !== 'room') return room;
-      o.send(i);
-    }
-    return 'sent' as const;
+  return new Promise((resolve) => {
+    let done = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (outcome: 'room' | 'closed' | 'stalled'): void => {
+      if (done) return;
+      done = true;
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      resolve(outcome);
+    };
+
+    stallTimer = setTimeout(() => finish('stalled'), o.stallMs);
+    pollTimer = setInterval(() => {
+      if (!o.open()) finish('closed');
+      else if (mayHandChunk(o.buffered(), o.lowWaterBytes)) finish('room');
+    }, o.pollMs);
   });
+};
 
 /** Run a paced transfer from the plain-script engine. */
-export const sendPaced = (o: PacedSendOptions): Promise<PacedSendOutcome> => Effect.runPromise(pacedSend(o));
+export const sendPaced = async (o: PacedSendOptions): Promise<PacedSendOutcome> => {
+  for (let i = 0; i < o.count; i += 1) {
+    const room = await waitForRoom(o);
+    if (room !== 'room') return room;
+    o.send(i);
+  }
+  return 'sent';
+};

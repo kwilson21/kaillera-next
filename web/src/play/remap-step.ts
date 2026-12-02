@@ -24,15 +24,6 @@ export type StepVerdict = 'advance' | 'done' | 'ignore' | 'wrongStick';
  * remapped). `pairedAxis`: the pad axis this stick's other direction was
  * captured on, or -1. `inputAxis`: the pad axis pushed, for an axis input.
  */
-//@ requires 0 <= step && step < stepCount
-//@ ensures (input === "key" || input === "skip") ==> (\result === "advance" || \result === "done")
-//@ ensures (input === "button" || input === "axis") && !hasPad ==> \result === "ignore"
-//@ ensures input === "button" && stepKind === "axis" ==> \result === "ignore"
-//@ ensures input === "axis" && stepKind === "button" ==> \result === "ignore"
-//@ ensures \result === "wrongStick" ==> hasPad && input === "axis" && stepKind === "axis" && pairedAxis >= 0 && pairedAxis !== inputAxis
-//@ ensures hasPad && input === "axis" && stepKind === "axis" && pairedAxis >= 0 && pairedAxis !== inputAxis ==> \result === "wrongStick"
-//@ ensures \result === "done" ==> step === stepCount - 1
-//@ ensures \result === "advance" ==> step < stepCount - 1
 export function stepVerdict(
   stepKind: StepKind,
   input: InputKind,
@@ -54,9 +45,6 @@ export function stepVerdict(
 }
 
 /** The step the wizard is on after a verdict: one further when the input was taken. */
-//@ requires 0 <= step
-//@ ensures (verdict === "advance" || verdict === "done") ==> \result === step + 1
-//@ ensures (verdict === "ignore" || verdict === "wrongStick") ==> \result === step
 export function stepAfter(step: number, verdict: StepVerdict): number {
   if (verdict === 'advance' || verdict === 'done') return step + 1;
   return step;

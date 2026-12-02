@@ -1,10 +1,13 @@
 /**
- * What a message off the wire is before anything has decoded it, and how a
- * decode failure is described without repeating what the message held.
+ * Zero-dependency wire payload validators, replacing Effect Schema.
+ *
+ * Every decode failure reports only what was expected and a redacted path:
+ * struct field names stay (`["hostRom"]["game_id"]`), while record keys
+ * (`["*"]`) and array indices (`[*]`) are always starred out and raw values
+ * are never echoed.
  */
-import { Result, Schema, type SchemaAST } from 'effect';
 
-/** Anything a Socket.IO message can carry: it arrives as parsed JSON. */
+/** Anything a Socket.IO or DataChannel JSON message can carry. */
 export type WirePayload =
   | null
   | undefined
@@ -14,69 +17,283 @@ export type WirePayload =
   | readonly WirePayload[]
   | { readonly [key: string]: WirePayload };
 
+/** Outcome of validating a wire value. */
+export type DecodeResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly issue: string };
+
+/** A runtime validator that decodes a wire value into `T`. */
+export interface Validator<out T> {
+  readonly parse: (input: WirePayload, path: string) => DecodeResult<T>;
+}
+
+/** Marker wrapper for optional struct fields (absent or `undefined` allowed). */
+export interface OptionalValidator<out T> {
+  readonly optional: true;
+  readonly inner: Validator<T>;
+}
+
+export type FieldValidator = Validator<WirePayload> | OptionalValidator<WirePayload>;
+
+/** Extract the decoded TypeScript type from a `Validator`. */
+export type Infer<V> = V extends Validator<infer T> ? T : never;
+
+type RequiredKeys<F> = {
+  [K in keyof F]: F[K] extends OptionalValidator<infer _T> ? never : K;
+}[keyof F];
+
+type OptionalKeys<F> = {
+  [K in keyof F]: F[K] extends OptionalValidator<infer _T> ? K : never;
+}[keyof F];
+
+type FieldValue<V> = V extends OptionalValidator<infer T> ? T | undefined : V extends Validator<infer T> ? T : never;
+
+export type StructValue<F> = {
+  readonly [K in RequiredKeys<F>]: FieldValue<F[K]>;
+} & {
+  readonly [K in OptionalKeys<F>]?: FieldValue<F[K]>;
+};
+
+export interface StructValidator<F extends Readonly<Record<string, FieldValidator>>> extends Validator<StructValue<F>> {
+  readonly fields: F;
+  readonly mapFields: <G extends Readonly<Record<string, FieldValidator>>>(fn: (fields: F) => G) => StructValidator<G>;
+}
+
 const ISSUE_MAX = 240;
 
-/** A schema node with unions opened up: the nodes a value at this point may be. */
-const alternatives = (node: SchemaAST.AST): readonly SchemaAST.AST[] =>
-  node._tag === 'Union' ? node.types.flatMap(alternatives) : [node];
+const ok = <T>(value: T): DecodeResult<T> => ({ ok: true, value });
 
-/**
- * One step down a failure path. A key that names a struct field is ours and
- * is kept. Anything else at that position is a record key, which is payload
- * data (a player id, a socket id, whatever a client chose to call itself),
- * and is starred out whatever it looks like.
- */
-const stepInto = (nodes: readonly SchemaAST.AST[], key: string | number) => {
-  const next: SchemaAST.AST[] = [];
-  let isField = false;
-  for (const node of nodes.flatMap(alternatives)) {
-    if (node._tag === 'Objects') {
-      const field = node.propertySignatures.find((signature) => signature.name === key);
-      if (field !== undefined) {
-        isField = true;
-        next.push(field.type);
-      } else {
-        for (const index of node.indexSignatures) next.push(index.type);
+const fail = (expected: string, path: string): DecodeResult<never> => ({
+  ok: false,
+  issue: path ? `Expected ${expected} at ${path}` : `Expected ${expected}`,
+});
+
+export const isPlainRecord = (input: WirePayload): input is { readonly [key: string]: WirePayload } =>
+  typeof input === 'object' && input !== null && !Array.isArray(input);
+
+const isPlainObject = isPlainRecord;
+
+const isOptionalValidator = (field: FieldValidator): field is OptionalValidator<WirePayload> =>
+  'optional' in field && field.optional === true;
+
+const codePointLength = (str: string): number => {
+  let count = 0;
+  for (const _cp of str) count += 1;
+  return count;
+};
+
+export interface StringOptions {
+  readonly minCodePoints?: number;
+  readonly maxCodePoints?: number;
+  readonly minLength?: number;
+  readonly pattern?: RegExp;
+}
+
+export interface NumberOptions {
+  readonly int?: boolean;
+  readonly finite?: boolean;
+  readonly min?: number;
+  readonly max?: number;
+  readonly gt?: number;
+}
+
+export interface ArrayOptions<T> {
+  readonly minLength?: number;
+  readonly maxLength?: number;
+  readonly filter?: (items: readonly T[]) => boolean;
+}
+
+export interface RecordOptions<T> {
+  readonly filter?: (record: { readonly [key: string]: T }) => boolean;
+}
+
+const stringValidator = (opts?: StringOptions): Validator<string> => ({
+  parse: (input, path) => {
+    if (typeof input !== 'string') return fail('string', path);
+    if (opts) {
+      if (opts.minLength !== undefined && input.length < opts.minLength) {
+        return fail(`string of length >= ${opts.minLength}`, path);
       }
-    } else if (node._tag === 'Arrays' && typeof key === 'number') {
-      next.push(...node.elements, ...node.rest);
+      if (opts.minCodePoints !== undefined || opts.maxCodePoints !== undefined) {
+        const len = codePointLength(input);
+        if (opts.minCodePoints !== undefined && len < opts.minCodePoints) {
+          return fail(`string with at least ${opts.minCodePoints} code points`, path);
+        }
+        if (opts.maxCodePoints !== undefined && len > opts.maxCodePoints) {
+          return fail(`string with at most ${opts.maxCodePoints} code points`, path);
+        }
+      }
+      if (opts.pattern !== undefined && !opts.pattern.test(input)) {
+        return fail('matching string', path);
+      }
     }
-  }
-  return { isField, next };
+    return ok(input);
+  },
+});
+
+const numberValidator = (opts?: NumberOptions): Validator<number> => ({
+  parse: (input, path) => {
+    if (typeof input !== 'number') return fail(opts?.int ? 'integer' : 'number', path);
+    if (opts?.int && !Number.isInteger(input)) return fail('integer', path);
+    if (opts?.finite && !Number.isFinite(input)) return fail('finite number', path);
+    if (opts?.min !== undefined && input < opts.min) return fail(`number >= ${opts.min}`, path);
+    if (opts?.max !== undefined && input > opts.max) return fail(`number <= ${opts.max}`, path);
+    if (opts?.gt !== undefined && input <= opts.gt) return fail(`number > ${opts.gt}`, path);
+    return ok(input);
+  },
+});
+
+const booleanValidator: Validator<boolean> = {
+  parse: (input, path) => (typeof input === 'boolean' ? ok(input) : fail('boolean', path)),
 };
 
-/** A path segment as Effect prints it: `["key"]` (JSON-quoted) or `[3]`. */
-const SEGMENT = /\[(?:"((?:[^"\\]|\\.)*)"|(\d+))\]/g;
-
-/**
- * Effect's failure message is `Expected X at ["players"]["<key>"]["slot"]`.
- * The path is walked down the schema, so that only the names of the schema's
- * own fields survive: `["players"]["*"]["slot"]`.
- */
-export const redactPath = (message: string, schema: SchemaAST.AST): string => {
-  let nodes: readonly SchemaAST.AST[] = [schema];
-  return message.replaceAll(SEGMENT, (segment, quoted: string | undefined, index: string | undefined) => {
-    if (index !== undefined) {
-      nodes = stepInto(nodes, Number(index)).next;
-      return '[*]';
-    }
-    let key = quoted ?? '';
-    try {
-      key = JSON.parse(`"${key}"`);
-    } catch {
-      // Not valid JSON escaping: cannot be one of our field names.
-    }
-    const { isField, next } = stepInto(nodes, key);
-    nodes = next;
-    return isField ? segment : '["*"]';
-  });
+const unknownValidator: Validator<WirePayload> = {
+  parse: (input) => ok(input),
 };
 
-/** For one schema: what is wrong with a payload, or null. Names a path, never a value. */
-export const issueFinder = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) => {
-  const decode = Schema.decodeUnknownResult(schema);
-  return (data: WirePayload): string | null => {
-    const result = decode(data);
-    return Result.isFailure(result) ? redactPath(result.failure.message, schema.ast).slice(0, ISSUE_MAX) : null;
+const literalValidator = <const V extends readonly (string | number | boolean)[]>(
+  ...values: V
+): Validator<V[number]> & { readonly literals: V } => {
+  const allowed = new Set<string | number | boolean>(values);
+  const label = values.map((v) => JSON.stringify(v)).join(' | ');
+  return {
+    literals: values,
+    parse: (input, path) => {
+      if (
+        (typeof input === 'string' || typeof input === 'number' || typeof input === 'boolean') &&
+        allowed.has(input)
+      ) {
+        // SAFETY: `allowed` contains only elements of `V`, and `allowed.has(input)` succeeded.
+        return ok(input as V[number]);
+      }
+      return fail(label, path);
+    },
   };
 };
+
+const nullOrValidator = <T>(inner: Validator<T>): Validator<T | null> => ({
+  parse: (input, path) => (input === null ? ok(null) : inner.parse(input, path)),
+});
+
+const optionalValidator = <T>(inner: Validator<T>): OptionalValidator<T> => ({
+  optional: true,
+  inner,
+});
+
+const arrayValidator = <T>(item: Validator<T>, opts?: ArrayOptions<T>): Validator<readonly T[]> => ({
+  parse: (input, path) => {
+    if (!Array.isArray(input)) return fail('array', path);
+    if (opts?.minLength !== undefined && input.length < opts.minLength) {
+      return fail(`array of length >= ${opts.minLength}`, path);
+    }
+    if (opts?.maxLength !== undefined && input.length > opts.maxLength) {
+      return fail(`array of length <= ${opts.maxLength}`, path);
+    }
+    const itemPath = `${path}[*]`;
+    const out: T[] = [];
+    for (let i = 0; i < input.length; i += 1) {
+      const res = item.parse(input[i], itemPath);
+      if (!res.ok) return res;
+      out.push(res.value);
+    }
+    if (opts?.filter && !opts.filter(out)) return fail('valid array', path);
+    return ok(out);
+  },
+});
+
+const recordValidator = <T>(
+  value: Validator<T>,
+  opts?: RecordOptions<T>,
+): Validator<{ readonly [key: string]: T }> => ({
+  parse: (input, path) => {
+    if (!isPlainObject(input)) return fail('object', path);
+    const entryPath = `${path}["*"]`;
+    const out: Record<string, T> = {};
+    for (const [k, v] of Object.entries(input)) {
+      const res = value.parse(v, entryPath);
+      if (!res.ok) return res;
+      out[k] = res.value;
+    }
+    if (opts?.filter && !opts.filter(out)) return fail('valid record', path);
+    return ok(out);
+  },
+});
+
+const structValidator = <F extends Readonly<Record<string, FieldValidator>>>(fields: F): StructValidator<F> => {
+  const entries = Object.entries(fields);
+  const parse = (input: WirePayload, path: string): DecodeResult<StructValue<F>> => {
+    if (!isPlainObject(input)) return fail('object', path);
+    const out: Record<string, WirePayload> = {};
+    for (const [key, field] of entries) {
+      const hasOwn = Object.hasOwn(input, key);
+      const raw = hasOwn ? input[key] : undefined;
+      if (isOptionalValidator(field)) {
+        if (!hasOwn || raw === undefined) continue;
+        const res = field.inner.parse(raw, `${path}[${JSON.stringify(key)}]`);
+        if (!res.ok) return res;
+        out[key] = res.value;
+      } else {
+        if (!hasOwn) return fail('value', `${path}[${JSON.stringify(key)}]`);
+        const res = field.parse(raw, `${path}[${JSON.stringify(key)}]`);
+        if (!res.ok) return res;
+        out[key] = res.value;
+      }
+    }
+    // SAFETY: Every required field was validated against `fields[K]` and every present optional field against `fields[K].inner`.
+    return ok(out as StructValue<F>);
+  };
+  return {
+    fields,
+    parse,
+    mapFields: (fn) => structValidator(fn(fields)),
+  };
+};
+
+const unionValidator = <T>(variants: readonly Validator<T>[]): Validator<T> => ({
+  parse: (input, path) => {
+    let firstIssue = 'Expected matching variant';
+    for (let i = 0; i < variants.length; i += 1) {
+      const res = variants[i]!.parse(input, path);
+      if (res.ok) return res;
+      if (i === 0) firstIssue = res.issue;
+    }
+    return { ok: false, issue: firstIssue };
+  },
+});
+
+/** Zero-dependency wire schema constructors. */
+export const s = {
+  string: stringValidator,
+  number: numberValidator,
+  int: (opts?: Omit<NumberOptions, 'int'>): Validator<number> => numberValidator({ ...opts, int: true }),
+  finite: (opts?: Omit<NumberOptions, 'finite'>): Validator<number> => numberValidator({ ...opts, finite: true }),
+  boolean: booleanValidator,
+  unknown: unknownValidator,
+  literal: literalValidator,
+  nullOr: nullOrValidator,
+  optional: optionalValidator,
+  array: arrayValidator,
+  record: recordValidator,
+  struct: structValidator,
+  union: unionValidator,
+} as const;
+
+/** Build a reusable decoder function from a validator. */
+export const makeDecoder =
+  <T>(validator: Validator<T>) =>
+  (data: WirePayload): DecodeResult<T> =>
+    validator.parse(data, '');
+
+/** Build a nullable decoder (returns decoded value or `null`). */
+export const makeOptionDecoder =
+  <T>(validator: Validator<T>) =>
+  (data: WirePayload): T | null => {
+    const res = validator.parse(data, '');
+    return res.ok ? res.value : null;
+  };
+
+/** For one validator: what is wrong with a payload, or null. Names a redacted path, never a value. */
+export const issueFinder =
+  (validator: Validator<WirePayload>) =>
+  (data: WirePayload): string | null => {
+    const result = validator.parse(data, '');
+    return result.ok ? null : result.issue.slice(0, ISSUE_MAX);
+  };

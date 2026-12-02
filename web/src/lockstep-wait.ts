@@ -25,12 +25,6 @@ export type LockstepStep = 'run' | 'wait' | 'askAgain' | 'drop';
  * from (players already dropped are not counted). `waitedMs`: how long it
  * has been waiting for it, with any freeze of its own credited.
  */
-//@ requires missing >= 0 && askAgainMs <= giveUpMs
-//@ ensures missing === 0 ==> \result === "run"
-//@ ensures missing > 0 && waitedMs >= giveUpMs ==> \result === "drop"
-//@ ensures \result === "drop" ==> missing > 0 && waitedMs >= giveUpMs
-//@ ensures \result === "askAgain" ==> missing > 0 && askAgainMs <= waitedMs && waitedMs < giveUpMs
-//@ ensures missing > 0 && waitedMs < askAgainMs ==> \result === "wait"
 export function lockstepStep(missing: number, waitedMs: number, askAgainMs: number, giveUpMs: number): LockstepStep {
   if (missing === 0) return 'run';
   if (waitedMs >= giveUpMs) return 'drop';

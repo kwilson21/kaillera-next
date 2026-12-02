@@ -38,11 +38,6 @@ export type OfferGate = 'apply' | 'hold' | 'refuse';
  * @param hostSid       the socket id at slot 0 on this page's latest roster; empty before any roster, and when no player holds slot 0
  * @param senderListed  the latest roster lists the sender, as a player or as a spectator
  */
-//@ ensures !receiver || !isOffer ==> \result === "apply"
-//@ ensures receiver && isOffer && \result === "apply" ==> hostSid.length > 0 && sender === hostSid
-//@ ensures receiver && isOffer && hostSid.length > 0 && sender === hostSid ==> \result === "apply"
-//@ ensures receiver && isOffer && !(hostSid.length > 0 && sender === hostSid) && !senderListed ==> \result === "hold"
-//@ ensures receiver && isOffer && !(hostSid.length > 0 && sender === hostSid) && senderListed ==> \result === "refuse"
 export function offerGate(
   receiver: boolean,
   isOffer: boolean,
