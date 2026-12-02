@@ -17,11 +17,16 @@ _SUDDEN_DEATH_GZ = _HERE / "fixtures" / "in-sudden-death.rdram.gz"
 _LIB_PATH = _HERE / "build" / "libkn_hash_registry_test.so"
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _patch_browser_ssl():
+    """Override parent tests/conftest.py Playwright browser fixture for native C tests."""
+    return None
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _build_native_lib():
-    if not _LIB_PATH.exists():
-        script = _HERE / "build_native.sh"
-        subprocess.run(["bash", str(script)], check=True)
+    script = _HERE / "build_native.sh"
+    subprocess.run(["bash", str(script)], check=True)
     assert _LIB_PATH.exists()
 
 

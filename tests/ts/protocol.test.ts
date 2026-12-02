@@ -141,6 +141,30 @@ test('a key a newer server adds does not break an older page', () => {
   assert.equal(decodeUsersUpdated({ ...usersUpdated, addedLater: { anything: 1 } }).ok, true);
 });
 
+test('recordValidator stores __proto__ as an own property without mutating the object prototype', () => {
+  const players = JSON.parse(
+    JSON.stringify({
+      placeholder: {
+        socketId: 'sid-x',
+        playerName: 'Sneaky',
+        slot: 1,
+        romReady: false,
+        romPrompt: false,
+        inputType: 'keyboard',
+        deviceType: 'desktop',
+      },
+    }).replace('"placeholder"', '"__proto__"'),
+  );
+  const raw = { ...usersUpdated, players };
+  const decoded = decodeUsersUpdated(raw);
+  assert.equal(decoded.ok, true);
+  if (decoded.ok) {
+    assert.equal(Object.getPrototypeOf(decoded.value.players), Object.prototype);
+    assert.ok(Object.hasOwn(decoded.value.players, '__proto__'));
+    assert.deepEqual(Object.keys(decoded.value.players), ['__proto__']);
+  }
+});
+
 test('game-started decodes, and only with a known mode and a match id', () => {
   const decoded = decodeGameStarted(gameStarted);
   assert.equal(decoded.ok, true);

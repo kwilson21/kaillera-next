@@ -63,6 +63,12 @@ def _playing_room(code="ROOM1") -> Room:
 
 
 def _call(handler, sid, payload):
+    async def _run_and_drain():
+        res = await handler(sid, payload)
+        if signaling._bg_tasks:
+            await asyncio.gather(*list(signaling._bg_tasks))
+        return res
+
     with ExitStack() as stack:
         stack.enter_context(patch.object(signaling.sio, "emit", new=AsyncMock()))
         stack.enter_context(patch.object(signaling.sio, "enter_room", new=AsyncMock()))
@@ -71,7 +77,7 @@ def _call(handler, sid, payload):
         # No real sockets here: the host counts as connected.
         stack.enter_context(patch.object(signaling, "room_is_live", new=lambda room: True))
         stack.enter_context(patch.object(signaling, "_leave", new=AsyncMock()))
-        return _run(handler(sid, payload))
+        return _run(_run_and_drain())
 
 
 def _join(pid: str, sid: str, *, resume: bool, slot: int | None = 1, match_id: str = "match-1"):
@@ -79,7 +85,7 @@ def _join(pid: str, sid: str, *, resume: bool, slot: int | None = 1, match_id: s
         extra={
             "sessionid": "ROOM1",
             "persistentId": pid,
-            "reconnectToken": make_reconnect_token(pid),
+            "reconnectToken": make_reconnect_token(pid, "ROOM1"),
             "resume": resume,
             "slot": slot,
             "matchId": match_id,
@@ -93,7 +99,7 @@ def _open(pid: str, sid: str, code: str, *, resume: bool, slot: int | None = 0, 
         extra={
             "sessionid": code,
             "persistentId": pid,
-            "reconnectToken": make_reconnect_token(pid),
+            "reconnectToken": make_reconnect_token(pid, code),
             "resume": resume,
             "slot": slot,
             "matchId": match_id,
@@ -266,7 +272,7 @@ def test_a_taken_back_host_that_reloads_is_sent_to_join_room():
         extra={
             "sessionid": "ROOM1",
             "persistentId": "pid-host",
-            "reconnectToken": make_reconnect_token("pid-host"),
+            "reconnectToken": make_reconnect_token("pid-host", "ROOM1"),
             "fresh": True,
         }
     )
@@ -294,7 +300,7 @@ def test_a_taken_back_host_that_reloads_in_the_lobby_is_sent_to_join_room_too():
         extra={
             "sessionid": "ROOM1",
             "persistentId": "pid-host",
-            "reconnectToken": make_reconnect_token("pid-host"),
+            "reconnectToken": make_reconnect_token("pid-host", "ROOM1"),
             "fresh": True,
         }
     )

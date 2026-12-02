@@ -63,7 +63,6 @@ def _stubbed(stack: ExitStack, silent_room_grace: float) -> None:
         (signaling.state, "delete_room"),
         (signaling.db, "set_session_ended"),
         (signaling.db, "insert_client_event"),
-        (signaling.desync_vision, "run_postmortem"),
     ):
         stack.enter_context(patch.object(target, name, new=AsyncMock()))
     stack.enter_context(patch.object(signaling, "_SILENT_ROOM_GRACE_SECONDS", silent_room_grace))

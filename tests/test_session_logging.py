@@ -87,10 +87,11 @@ def test_reconnect_token_roundtrip():
     """
     from src.api.signaling import make_reconnect_token, verify_reconnect_token
 
-    token = make_reconnect_token("pid-123")
-    assert verify_reconnect_token("pid-123", token) is True
-    assert verify_reconnect_token("pid-123", "forged") is False
-    assert verify_reconnect_token("wrong-pid", token) is False
+    token = make_reconnect_token("pid-123", "ROOM1")
+    assert verify_reconnect_token("pid-123", token, "ROOM1") is True
+    assert verify_reconnect_token("pid-123", "forged", "ROOM1") is False
+    assert verify_reconnect_token("wrong-pid", token, "ROOM1") is False
+    assert verify_reconnect_token("pid-123", token, "ROOM2") is False
 
 
 def test_upload_token_roundtrip():

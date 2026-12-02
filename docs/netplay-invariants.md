@@ -291,12 +291,16 @@ orderings (natively, against a stand-in core, on both state backends),
 and `RESYNC_ONE_BACK=1` and `RESYNC_SAME_FRAME=1` in
 `tests/rb-two-player.mjs` land the two orderings in a real match.
 
-### R4 — Post-replay live state equals ring state
+### R4 — Post-replay state verification
 
-After a replay completes at frame N, the emulator's live state
-(fresh `retro_serialize` + `kn_gameplay_hash`) must match the ring's
-stored hash for frame N. Mismatches log `RB-LIVE-MISMATCH` with both
-hashes and throw in dev (RF5).
+After a replay completes at frame N, the endpoint state is saved to the
+ring at the start of the next `kn_pre_tick` (`endpoint_save_pending`),
+`kn_hash_on_replay_exit(N)` snapshots all field-granular hashes in
+`kn_hash_registry`, and JS logs `kn_live_gameplay_hash()` (`postLiveH`)
+alongside cross-peer `rb-check` gameplay hash verification on confirmed
+frames. The former C-side `live_mismatch_pending` / `kn_get_live_mismatch`
+polling path (RF5) was never wired to set a mismatch flag and has been
+removed.
 
 ### R5 — Pre-tick return value consistency
 

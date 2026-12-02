@@ -551,14 +551,19 @@ class TestEndGameBroadcastOrder:
         async def _record_save_room(*args, **kwargs):
             order.append("state.save_room")
 
+        async def _run_and_drain():
+            res = await coro
+            if signaling._bg_tasks:
+                await asyncio.gather(*list(signaling._bg_tasks))
+            return res
+
         with (
             patch.object(signaling.sio, "emit", new=AsyncMock(side_effect=_record_emit)),
             patch.object(signaling.db, "set_session_ended", new=AsyncMock(side_effect=_record_set_session_ended)),
             patch.object(signaling.db, "insert_client_event", new=AsyncMock()),
             patch.object(signaling.state, "save_room", new=AsyncMock(side_effect=_record_save_room)),
-            patch.object(signaling.desync_vision, "run_postmortem", new=AsyncMock()),
         ):
-            return _run_async(coro)
+            return _run_async(_run_and_drain())
 
     def test_game_ended_broadcast_before_db_write(self):
         from src.api.payloads import EndGamePayload

@@ -210,7 +210,12 @@ const recordValidator = <T>(
     for (const [k, v] of Object.entries(input)) {
       const res = value.parse(v, entryPath);
       if (!res.ok) return res;
-      out[k] = res.value;
+      Object.defineProperty(out, k, {
+        value: res.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     if (opts?.filter && !opts.filter(out)) return fail('valid record', path);
     return ok(out);
