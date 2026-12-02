@@ -123,9 +123,13 @@ export class CheckpointRecovery {
     this.identity = JSON.stringify(scope);
     this.baselineFailures = port.failed();
     port.log(`CHECKPOINT-ENABLED slots=${this.slots.join(',')}`);
-    void digestRecord(scope).then((h) => {
-      this.roster = h;
-    });
+    void digestRecord(scope)
+      .then((h) => {
+        this.roster = h;
+      })
+      .catch((err) => {
+        this.port.log(`CHECKPOINT-ROSTER-DIGEST-FAILED ${err}`);
+      });
   }
   get phase(): CheckpointPhase {
     return this._phase;

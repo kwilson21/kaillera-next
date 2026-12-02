@@ -62,7 +62,7 @@ export class MatchReturn {
   }
 
   startEngine(matchId: string): this | null {
-    if (matchId !== this.matchId || this.playing) return null;
+    if (matchId !== this.matchId || this.isFinal()) return null;
     this.transition('restart');
     return this;
   }

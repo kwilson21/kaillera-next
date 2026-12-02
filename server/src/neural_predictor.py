@@ -14,8 +14,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 NEURAL_PREDICTOR_WORDS = 692
 NEURAL_PREDICTOR_BYTES = NEURAL_PREDICTOR_WORDS * 4
@@ -54,7 +57,12 @@ def get_neural_predictor_model(
         if stripped.lower() in _DISABLED_VALUES:
             return None
         if stripped:
-            return _validate_b64(stripped, expected_sha256=expected_env_sha256)
+            validated = _validate_b64(stripped, expected_sha256=expected_env_sha256)
+            if validated is None:
+                log.warning(
+                    "KN_ROLLBACK_NEURAL_MODEL env override rejected (invalid base64, length, or SHA-256 mismatch)"
+                )
+            return validated
 
     path = model_path or _MODEL_PATH
     try:

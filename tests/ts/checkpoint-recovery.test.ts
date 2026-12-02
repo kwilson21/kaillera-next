@@ -423,3 +423,46 @@ test('the coordinator expires a missing install receipt at the fixed outer bound
   assert.ok(m.state.every((s) => s.resumed === 0));
   assert.ok(!m.traffic.some((p) => p.msg.op === 'release'));
 });
+
+test('Low #7: constructor logs CHECKPOINT-ROSTER-DIGEST-FAILED instead of rejecting unhandled when digest fails', async (t) => {
+  t.mock.method(crypto.subtle, 'digest', async () => {
+    throw new Error('subtle unavailable');
+  });
+  const logs: string[] = [];
+  const scope = {
+    match: 'm-digest-fail',
+    members: [
+      { slot: 0, sid: 'p0' },
+      { slot: 1, sid: 'p1' },
+    ],
+    fingerprint: 'fp',
+    mask: 3,
+  };
+  const recovery = new CheckpointRecovery(
+    {
+      scope: () => scope,
+      rosterConfirmed: () => true,
+      frame: () => 0,
+      delay: () => 2,
+      safe: () => true,
+      failed: () => 0,
+      capture: () => null,
+      install: () => true,
+      replay: () => true,
+      prepare: () => true,
+      first: () => neutral,
+      resume: () => {},
+      canReturn: () => false,
+      currentRoute: () => true,
+      send: () => {},
+      log: (s) => logs.push(s),
+      recovering: () => {},
+      unresolved: () => {},
+    },
+    scope,
+    0,
+  );
+  await delay(10);
+  recovery.close();
+  assert.ok(logs.some((line) => line.startsWith('CHECKPOINT-ROSTER-DIGEST-FAILED')));
+});

@@ -84,15 +84,38 @@ def test_preemption_obeys_the_window_from_the_original_frontier(engine):
     assert engine.kn_get_failed_rollbacks() == 1
 
 
-def test_late_correction_inside_replayed_prefix_is_queued(engine):
+def test_late_correction_inside_replayed_prefix_preempts_immediately(engine):
+    # H3: Replay starts at 5 (target 8). After stepping 5 and 6 (rb.frame == 7),
+    # a late correction arrives for tag 5 (applied at frame 6: replay_start <= 6 < rb.frame).
+    # The engine must preempt immediately back to 6 rather than stepping corrupt frame 7 first.
     start_replay(engine)
+    assert engine.kn_get_replay_remaining() == 2
     step(engine, 2, 6)
-    # Frame 6 has already been replayed, but follows this replay's start, 5.
+    assert engine.kn_get_replay_remaining() == 1
     assert feed(engine, 2, 5, 2) == 1
-    step(engine, 2, 7)
     step(engine, 2, 6)
     assert engine.kn_test_controller_buttons(2) == 2
+    assert engine.kn_get_replay_remaining() == 1
     step(engine, 2, 7)
+    assert engine.kn_get_replay_remaining() == 0
+    step(engine, 0, 8)
+    assert engine.kn_get_failed_rollbacks() == 0
+
+
+def test_late_correction_at_replay_start_preempts_immediately(engine):
+    # H3: Misprediction targeting rb.replay_start itself after advancing past it
+    # (rb.replay_start == 5 < rb.frame == 6) preempts immediately back to 5.
+    start_replay(engine)
+    assert engine.kn_get_frame() == 6
+    assert engine.kn_get_replay_remaining() == 2
+    assert feed(engine, 2, 4, 4) == 1
+    step(engine, 2, 5)
+    assert engine.kn_test_controller_buttons(2) == 4
+    assert engine.kn_get_replay_remaining() == 2
+    step(engine, 2, 6)
+    assert engine.kn_get_replay_remaining() == 1
+    step(engine, 2, 7)
+    assert engine.kn_get_replay_remaining() == 0
     step(engine, 0, 8)
     assert engine.kn_get_failed_rollbacks() == 0
 

@@ -72,7 +72,7 @@ from itertools import chain
 
 import socketio
 
-from src import db, known_roms, state, stats, training_capture, training_consent, training_trace
+from src import db, known_roms, retention, state, stats, training_capture, training_consent, training_trace
 from src.api import og_card
 from src.api.og import feature_enabled_for_host
 from src.api.payloads import (
@@ -388,6 +388,7 @@ class Room:
         # Grants are bound to connections in this process and are absent from
         # the serialized room. A restored connection must bind again.
         self.training = training_capture.RoomCapture()
+        self._screenshot_count = 0
 
     def next_slot(self) -> int | None:
         """Return the lowest available slot index, or None if full."""
@@ -1293,7 +1294,12 @@ async def _open_room_locked(sid: str, payload: OpenRoomPayload) -> str | None:
     # was handed to someone else when it was dropped, and stays theirs);
     # otherwise it is told so, before anything is created for it.
     if payload.extra.resume:
-        if existing is None or existing.host_return_deadline is not None or not _password_ok(existing, password):
+        if (
+            existing is None
+            or existing.host_return_deadline is not None
+            or not _password_ok(existing, password)
+            or not room_is_live(existing)
+        ):
             return NOT_IN_ROOM
         return await _readmit_dropped_player(
             existing, session_id, sid, persistent_id, _sanitize_str(player_name, 32), payload.extra
@@ -1365,6 +1371,8 @@ async def _readmit_dropped_player(
         or slot is None
         or slot >= room.max_players
         or slot in room.slots
+        or room.match_participants.get(slot) != persistent_id
+        or not verify_reconnect_token(session_id, persistent_id, extra.reconnectToken, allow_legacy=False)
     ):
         return NOT_IN_ROOM
     await _leave(sid)  # clean up if already in another room
@@ -1576,6 +1584,8 @@ async def _claim_slot_locked(sid: str, payload: ClaimSlotPayload) -> str | None:
         return "Cannot claim slot during active game"
 
     if payload.slot is not None:
+        if payload.slot < 0 or payload.slot >= room.max_players:
+            return "Invalid slot"
         if payload.slot in room.slots:
             return "Slot already taken"
         slot = payload.slot
@@ -1755,6 +1765,7 @@ async def _start_game_locked(
     room.mode = mode
     room.match_id = str(uuid.uuid4())
     room.training = training_capture.RoomCapture()
+    room._screenshot_count = 0
     room.match_participants = {
         slot: pid for slot, pid in room.slots.items() if "returnDeadline" not in room.players[pid]
     }
@@ -2033,9 +2044,20 @@ async def _training_upload(sid: str, payload: TrainingOwnerChunkPayload | Traini
                 or not room.training.accepts(segment, current[1], timing=timing)
             ):
                 return "closed"
-            if await asyncio.wait_for(store.publish(staged), _REGISTER_TIMEOUT_SEC):
-                return "saved"
+        if not await asyncio.wait_for(store.publish(staged), _REGISTER_TIMEOUT_SEC):
             return "skipped"
+        async with _room_lock:
+            current = _training_scope(sid, segment.scope.match)
+            still_valid = (
+                current is not None and current[0] is room and room.training.accepts(segment, current[1], timing=timing)
+            )
+        if not still_valid:
+            try:
+                await store.exclude_after(capture.match_id, capture.segment, capture.first_tag - 1)
+            except BackendError:
+                log.warning("Could not confirm invalidation after training scope closed mid-publish")
+            return "closed"
+        return "saved"
     except TimeoutError:
         # An ambiguous D1 publication must not leave an eligible range.
         try:
@@ -2167,6 +2189,7 @@ async def _end_match(session_id: str, room: Room, reason: str) -> None:
     room.match_participants.clear()
     room.recovery_unverified_match_id = None
     room.waiting_for_state.clear()
+    room._screenshot_count = 0
     room.status = "lobby"
     room.arrange_lobby_seats()
     room.started_at = None
@@ -2196,6 +2219,7 @@ async def _end_match(session_id: str, room: Room, reason: str) -> None:
 async def _record_match_end(session_id: str, ended_match_id: str | None, reason: str) -> None:
     if ended_match_id:
         await _record_room_history(session_id, "match end", db.set_session_ended(ended_match_id, None, reason))
+        await _record_room_history(session_id, "classify match", retention.classify_match(ended_match_id))
     log.info("Game ended in room %s (%s)", session_id, reason)
     await _record_room_history(
         session_id,
@@ -2251,6 +2275,8 @@ async def set_game_id(sid: str, payload: SetGameIdPayload) -> str | None:
         session_id, room = result
         if room.owner != sid:
             return "Only the host can set the game"
+        if room.status != "lobby":
+            return "Cannot change game during active game"
         game_id = _clean_game_id(payload.game_id)
         room.game_id = game_id
         await _emit("users-updated", _players_payload(room), room=session_id)
@@ -2675,15 +2701,16 @@ async def debug_sync(sid: str, data: dict) -> None:
 
 @sio.on("debug-logs")
 async def debug_logs(sid: str, data: dict) -> None:
-    """Receive debug logs from a client and log to stdout.
-    In DEBUG_MODE, also writes to local file."""
+    """Receive debug logs from a client. Only active when DEBUG_MODE=1."""
+    if os.environ.get("DEBUG_MODE") != "1":
+        return
     if not isinstance(data, dict):
         return
     if not check(sid, "debug-logs"):
         return
 
     entry = _sid_to_room.get(sid)
-    if not entry:
+    if not entry or entry[2]:
         return
     room_id = entry[0]
     raw_info = data.get("info", {})
@@ -2698,7 +2725,6 @@ async def debug_logs(sid: str, data: dict) -> None:
     if len(info_json) > 4096:
         return
 
-    # Always log summary + entries to stdout (captured by docker logs)
     slot = info.get("slot", "?")
     try:
         slot = str(int(slot))
@@ -2707,9 +2733,6 @@ async def debug_logs(sid: str, data: dict) -> None:
     log.info("DEBUG-DUMP room=%s slot=%s entries=%d info=%s", room_id, slot, len(logs), info_json)
     for line in logs[:5000]:
         log.info("[P%s] %s", slot, str(line)[:500])
-
-    if not os.environ.get("DEBUG_MODE"):
-        return
 
     from datetime import datetime
     from pathlib import Path
@@ -2725,6 +2748,10 @@ async def debug_logs(sid: str, data: dict) -> None:
         for line in logs[:5000]:
             f.write(str(line)[:500] + "\n")
     log.info("Debug logs written to: %s", out)
+
+
+_MAX_SCREENSHOTS_PER_MATCH = 200
+_MAX_SCREENSHOT_B64_LEN = 70_000
 
 
 @sio.on("game-screenshot")
@@ -2744,7 +2771,13 @@ async def game_screenshot(sid: str, data: dict) -> None:
     slot = data.get("slot")
     frame = data.get("frame")
     b64_data = data.get("data")
-    if not match_id or slot is None or not b64_data or not frame:
+    if not isinstance(match_id, str) or not match_id:
+        return
+    if isinstance(slot, bool) or not isinstance(slot, int):
+        return
+    if isinstance(frame, bool) or not isinstance(frame, int) or not 0 <= frame <= 2**31 - 1:
+        return
+    if not isinstance(b64_data, str) or not b64_data or len(b64_data) > _MAX_SCREENSHOT_B64_LEN:
         return
     # Validate match_id matches the room's current match
     room = rooms.get(session_id)
@@ -2754,19 +2787,20 @@ async def game_screenshot(sid: str, data: dict) -> None:
     own_slot = next((s for s, pid in room.slots.items() if pid == player_id), None)
     if own_slot is None or slot != own_slot:
         return
-    # Decode and store in DB
-    import base64
-
+    if room._screenshot_count >= _MAX_SCREENSHOTS_PER_MATCH:
+        return
+    # Decode and validate JPEG before storing
     try:
-        img_bytes = base64.b64decode(b64_data)
+        img_bytes = base64.b64decode(b64_data, validate=True)
     except Exception:
         return
-    # Cap at 50KB per screenshot
-    if len(img_bytes) > 50_000:
+    # Cap at 50KB per screenshot and require JPEG magic header
+    if len(img_bytes) > 50_000 or img_bytes[:2] != b"\xff\xd8":
         return
+    room._screenshot_count += 1
     # The host's frame doubles as the room's preview on the front-page board
     # when the room is listed. Only the latest is kept, in memory.
-    if room.listed and sid == room.owner and img_bytes[:2] == b"\xff\xd8":
+    if room.listed and sid == room.owner:
         # Pillow work runs off the event loop so frames can't stall signaling.
         board = await asyncio.to_thread(_board_frame, img_bytes)
         # The room may have been unlisted, ended or handed over meanwhile:
@@ -2937,16 +2971,21 @@ async def session_log_handler(sid: str, payload: SessionLogPayload) -> dict | No
         return None
 
     _SUMMARY_MAX = 4096
-    summary_clean = _sanitize_log_blob(payload.summary if isinstance(payload.summary, dict) else {})
-    summary_str = json.dumps(summary_clean)
-    if len(summary_str) > _SUMMARY_MAX:
-        summary_str = "{}"
 
-    context_str = _session_log_context(payload.context, payload.inputAudit)
+    def _sanitize_flush() -> tuple[str, str, list, str, list]:
+        summary_clean = _sanitize_log_blob(payload.summary if isinstance(payload.summary, dict) else {})
+        summary_str = json.dumps(summary_clean)
+        if len(summary_str) > _SUMMARY_MAX:
+            summary_str = "{}"
 
-    # Newest entries win, so reconnect/desync events near the end survive.
-    entries = _session_log_entries(payload.entries, _SESSION_LOG_MAX)
-    audit_epoch, audit_entries = _session_log_audit(payload.audit)
+        context_str = _session_log_context(payload.context, payload.inputAudit)
+
+        # Newest entries win, so reconnect/desync events near the end survive.
+        entries = _session_log_entries(payload.entries, _SESSION_LOG_MAX)
+        audit_epoch, audit_entries = _session_log_audit(payload.audit)
+        return summary_str, context_str, entries, audit_epoch, audit_entries
+
+    summary_str, context_str, entries, audit_epoch, audit_entries = await asyncio.to_thread(_sanitize_flush)
 
     ack = await db.append_session_flush(
         {

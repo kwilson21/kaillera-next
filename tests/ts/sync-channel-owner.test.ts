@@ -15,7 +15,7 @@ function room() {
     const _peers = { host: { slot: 0 }, guest: { slot: 2 } };
     const KNState={matchId:'assembly-fixture'},_syncQueueEpoch=1,_syncQueueGen={};
     ${reconnectProofSource(source)}
-    let _syncRecoveryId=0, _syncExtras=null, _syncExpected=0, _syncChunks=[], _syncFrame=0, _syncIsFull=false,
+    let _syncRecoveryId=0, _syncExtras=null, _syncExpected=0, _syncChunks=[], _syncChunksBytes=0, _syncFrame=0, _syncIsFull=false,
       _syncIsProactive=false, _syncIsRegions=false, _syncAnswerFor=0,
       _syncLastChunkProgressLogAt=0, _syncChunkSessionId=0,
       _syncChunkTimeoutTimer=null, _rearmSyncChunkDeadline=null,
@@ -23,7 +23,8 @@ function room() {
     const _peerBoundary=()=>({peerText:()=>true}), _requestIdFrom=n=>Number.isSafeInteger(n)&&n>0?n:0,
       _resyncExtrasFromText=(t)=>({text:t}),
       _syncLog=()=>{}, performance={now:()=>1000},
-      clearTimeout=()=>{}, setTimeout=()=>1, SYNC_CHUNK_TIMEOUT_MS=5000;
+      clearTimeout=()=>{}, setTimeout=()=>1, SYNC_CHUNK_TIMEOUT_MS=5000,
+      MAX_SYNC_CHUNKS=512, MAX_SYNC_COMPRESSED_BYTES=24*1024*1024;
     const receivedProofs=[];
     const handleSyncChunksComplete=(_owns,scope,proof)=>{complete++; receivedProofs.push({scope,proof})};
     ${handler}

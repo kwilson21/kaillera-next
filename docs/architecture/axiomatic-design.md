@@ -1,6 +1,6 @@
 # Axiomatic design
 
-[Functional requirements](functional-requirements.md) · [Design parameters](design-parameters.md) · [Design matrix](design-matrix.json) · [Netplay invariants](../netplay-invariants.md)
+[Functional requirements](functional-requirements.md) · [Design parameters](design-parameters.md) · [Netplay invariants](../netplay-invariants.md)
 
 ## Scope and method
 
@@ -48,7 +48,7 @@ flowchart LR
 | --- | --- |
 | Rollback and resynchronization | C owns pending rollback and replay. JavaScript stages and validates host snapshots. A successful native write can supersede replay after the bounded wait and before frame alignment and input settlement. |
 | Reconnect and prediction | Identity and primary attempt changes reach `resetPeerState`. JavaScript clears its live frontier, while C can keep a safe same-owner slot and its predictions. A replacement owner or unsafe phantom history requires a reset. |
-| Late join and frame progression | The host publishes one pause and serves per-joiner leases. It resumes once each applicable serve ends. The joiner attaches a state, input bridge, and roster to the same host frame. Admission owns the hold. A guest releases a missing host pause on its own Effect deadline, including while frame execution is blocked. Frame progression still respects the hold. |
+| Late join and frame progression | The host publishes one pause and serves per-joiner leases. It resumes once each applicable serve ends. The joiner attaches a state, input bridge, and roster to the same host frame. Admission owns the hold. A guest releases a missing host pause on its own deadline, including while frame execution is blocked. Frame progression still respects the hold. |
 | Transport failure and recovery | A primary outage affects identity and answer debt. The recovery actor tracks delivery by recipient. The optional channel can disappear while reliable delivery continues. A successful send confirms the current authored input's eligibility for recovery proof. |
 | Roster and history | Server seat reservations authorize a player. The host's frame-tagged cut defines when the simulation changes ownership. A late cut triggers local rerun where the ring can supply the history, or resync where it cannot. |
 | Restoration and pending replay | `kn_set_frame` refuses a frame change during pending replay. The state apply path checks the resulting frame, blocks normal execution on a refusal, then aligns the JavaScript mirror and publishes settlement. `KNState.frameNum` is a page projection. It must never become a competing simulation clock. |
@@ -57,15 +57,15 @@ flowchart LR
 
 ## Findings and direction
 
-1. **P2 · Optional input-channel close rewrote the simulation wait.** The close handler could reset a wait for another player while their primary channels stayed open. The production-handler regression and `optional_input_close` in [tick_deadlines.qnt](../../specs/tick_deadlines.qnt) cover the fix. [PR #345](https://github.com/kwilson21/kaillera-next/pull/345)
+1. **P2 · Optional input-channel close rewrote the simulation wait.** The close handler could reset a wait for another player while their primary channels stayed open. The production-handler regression covers the fix. [PR #345](https://github.com/kwilson21/kaillera-next/pull/345)
 2. **P2 · Session teardown could lose the tail of a diagnostic upload.** Document exit now hands off the newest buffered tail in one bounded keepalive request. Acknowledgements still govern the live drain. The browser regression closes the document with a delayed collector. [PR #349](https://github.com/kwilson21/kaillera-next/pull/349)
-3. **P3 · Full peer reset could extend another slot's input wait.** A reset now clears only the affected slot's wait. The room's host-reservation policy can still gate frame progression, so this narrows the existing peer-to-pacing entry. The production-path regression and Quint's `otherWaitsStayArmed` cover the two-blocker case. [PR #350](https://github.com/kwilson21/kaillera-next/pull/350)
+3. **P3 · Full peer reset could extend another slot's input wait.** A reset now clears only the affected slot's wait. The room's host-reservation policy can still gate frame progression, so this narrows the existing peer-to-pacing entry. The production-path regression covers the two-blocker case. [PR #350](https://github.com/kwilson21/kaillera-next/pull/350)
 
 The follow-ups on v0.73.5 preserve pending replay through a refused native write, preserve buffered diagnostics when optional native counters fail, and fence obsolete admission and roster messages by serve and channel. The diagnostics failure was outside the declared 48 current cells. The roster and recovery relationships still carry necessary authority. [PR #351](https://github.com/kwilson21/kaillera-next/pull/351) · [PR #352](https://github.com/kwilson21/kaillera-next/pull/352) · [PR #353](https://github.com/kwilson21/kaillera-next/pull/353) · [PR #354](https://github.com/kwilson21/kaillera-next/pull/354)
 
 ### Late-join admission and pacing
 
-Admission now owns its frame hold independently of pacing state. The host retains its per-serve timeout. A guest arms a 20-second Effect deadline when the host asks it to pause, and a fresh pause supersedes the previous deadline. A host resume, state load, or match stop cancels the active guest timer. The frame loop still honors the admission hold so snapshot capture and roster activation share a valid frame boundary. This removes `FR-admission / DP-pacing` and retains `FR-pacing / DP-admission`. The [admission clock model](../../specs/late_join_pause.qnt) and [runtime tests](../../tests/ts/late-join-admission-clock.test.ts) cover expiry without ticks and stale deadlines.
+Admission now owns its frame hold independently of pacing state. The host retains its per-serve timeout. A guest arms a 20-second deadline when the host asks it to pause, and a fresh pause supersedes the previous deadline. A host resume, state load, or match stop cancels the active guest timer. The frame loop still honors the admission hold so snapshot capture and roster activation share a valid frame boundary. This removes `FR-admission / DP-pacing` and retains `FR-pacing / DP-admission`. The [runtime tests](../../tests/ts/late-join-admission-clock.test.ts) cover expiry without ticks and stale deadlines.
 
 ### Recovery and pacing independence
 
@@ -84,15 +84,6 @@ The candidate gives numbered generic requests a recovery-owned browser timer. It
 
 Information content is `I = −log₂(P(success))` for a defined success event under a defined operating distribution. A joint success probability is needed for correlated FRs. Scenario passes, matching frames within the same match, formal model checks, and a small number of local runs are correlated or selected evidence. There is insufficient evidence for a product success probability or information-content score. For a comparison, predefine success per match (for example, all peers advance, recover within their declared deadline, and agree on finalized frame hashes), sample independent matches across defined network and device conditions, and report denominators and uncertainty. [MIT Axiomatic Design introduction](https://web.mit.edu/axiom/www/introduction.shtml)
 
-## Maintain the matrix
+## Maintaining boundaries
 
-```sh
-node scripts/check-design-matrix.ts --base origin/main
-node scripts/check-design-matrix.ts --json
-```
-
-The manifest stores the pinned baseline and explicit additions and removals. Each nonzero entry declares its mechanism, necessity, source anchor with recorded line, and behavioral test or spec. The checker validates IDs, duplicates, evidence path and anchor existence, endpoint coverage through matching, and strongly connected components. It resolves current evidence line numbers in JSON output. Architectural intent, coverage adequacy, and independence of unlisted relationships require review. A source symbol or test file existing only establishes traceability.
-
-The existing CI JavaScript job checks the manifest against the PR base, reports added cross-dependencies, and rejects newly declared accidental coupling. Necessary cross-dependencies still require a mechanism and evidence. The checker does not infer dependencies from code edits. When changing owners or time boundaries, update the affected entries and tests in the same PR.
-
-The pre-commit hook regenerates the README image when the matrix changes. You can also run `npm run diagram:matrix` directly. Commit the generated SVG with the JSON change. CI checks that the image matches the matrix.
+When changing ownership or time boundaries across room, roster, session, pacing, replay, or recovery modules, update the coupled-boundary notes here alongside the corresponding unit and browser regressions in `tests/ts/` and `tests/`.

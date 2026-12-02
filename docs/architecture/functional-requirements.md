@@ -1,6 +1,6 @@
 # Functional requirements
 
-Provide a browser-playable shared retro game. Preserve the identity of the match, agree on the inputs and frame history that determine play, and make failures observable. The leaf IDs below are the rows of the [design matrix](design-matrix.json).
+Provide a browser-playable shared retro game. Preserve the identity of the match, agree on the inputs and frame history that determine play, and make failures observable. The leaf IDs below correspond to the [design parameters](design-parameters.md) and [axiomatic design notes](axiomatic-design.md).
 
 ## Establish and sustain a match
 

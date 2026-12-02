@@ -17,11 +17,12 @@ just dev            # Start Redis + server
 just build          # Typecheck + TS tests + build web/static/dist/*.js bundles
 just fmt            # Format Python (ruff) + JS/TS/CSS/HTML/JSON/YAML (oxfmt)
 just lint           # Lint Python (ruff) + JS/TS (oxlint) + format check (oxfmt)
+just test-unit      # Run server Python unit tests (non-Playwright)
 npm run protocol    # Regenerate web/src/protocol.gen.ts from server/src/api/payloads.py
 just two-player-test rom=/path/to/ssb64.z64   # Real 2-player rollback verification
 ```
 
-Server tests: `uv run --directory server --frozen --extra dev pytest` (unit tests use `--noconftest -p no:playwright`).
+Server unit tests: `just test-unit` (runs `scripts/browser_shard.py --unit` with `--noconftest -p no:playwright`).
 TS tests: `npm run test:ts`.
 
 ## Critical Rules & Invariants

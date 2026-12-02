@@ -2,7 +2,7 @@ diff --git a/libretro/libretro.c b/libretro/libretro.c
 index cabae39..d296f75 100644
 --- a/libretro/libretro.c
 +++ b/libretro/libretro.c
-@@ -2200,6 +2200,38 @@ bool retro_unserialize(const void *data, size_t size)
+@@ -2200,6 +2200,48 @@ bool retro_unserialize(const void *data, size_t size)
     return true;
  }
  
@@ -15,24 +15,34 @@ index cabae39..d296f75 100644
 +EMSCRIPTEN_KEEPALIVE
 +int kn_load_state_immediate(const void *data, int size) {
 +   const unsigned char *p = (const unsigned char *)data;
-+   if (initializing || size < 16) return 0;
++   const unsigned char *end;
++   size_t required;
++   if (!data || initializing || size < 16) return 0;
++   end = p + (size_t)size;
++   required = retro_serialize_size();
 +   // Skip RASTATE header (8 bytes)
 +   if (memcmp(p, "RASTATE", 7) != 0) {
 +      // Try raw M64+SAVE format
++      if ((size_t)size < required) return 0;
 +      return savestates_load_m64p(&g_dev, data);
 +   }
 +   p += 8;
 +   // Find MEM block
-+   while (p + 8 <= (const unsigned char *)data + size) {
++   while ((size_t)(end - p) >= 8u) {
++      uint32_t block_size;
++      size_t rem = (size_t)(end - p) - 8u;
++      memcpy(&block_size, p + 4, 4);
 +      if (memcmp(p, "MEM ", 4) == 0) {
++         if ((size_t)block_size > rem || (size_t)block_size < required) return 0;
 +         p += 8; // skip block header (4 marker + 4 size)
 +         return savestates_load_m64p(&g_dev, p);
 +      }
 +      if (memcmp(p, "END ", 4) == 0) break;
 +      // Skip unknown block: 4 marker + 4 size + aligned data
-+      uint32_t block_size;
-+      memcpy(&block_size, p + 4, 4);
-+      p += 8 + ((block_size + 7) & ~7); // 8-byte aligned
++      if ((size_t)block_size > rem) return 0;
++      size_t aligned = ((size_t)block_size + 7u) & ~(size_t)7u;
++      if (aligned > rem) return 0;
++      p += 8u + aligned;
 +   }
 +   return 0;
 +}
@@ -45,7 +55,7 @@ diff --git a/mupen64plus-core/src/main/main.c b/mupen64plus-core/src/main/main.c
 index 3ef61a2..d755552 100644
 --- a/mupen64plus-core/src/main/main.c
 +++ b/mupen64plus-core/src/main/main.c
-@@ -129,6 +129,158 @@ uint32_t g_start_address = UINT32_C(0xa4000040);
+@@ -129,6 +129,162 @@ uint32_t g_start_address = UINT32_C(0xa4000040);
  
  struct device g_dev;
  
@@ -81,18 +91,22 @@ index 3ef61a2..d755552 100644
 +    uint32_t origin = g_dev.vi.regs[VI_ORIGIN_REG] & 0x00FFFFFF; /* 24-bit RDRAM addr */
 +    uint32_t width  = g_dev.vi.regs[VI_WIDTH_REG];
 +    uint32_t bpp = status & 3; /* 2 = 16-bit RGBA5551, 3 = 32-bit RGBA8888 */
-+    uint32_t pixel_bytes, stride, fb_size, hash, x, y;
++    uint32_t pixel_bytes, stride, hash, x, y;
++    uint64_t fb_size;
 +    const uint32_t THUMB = 16; /* 16x16 downsampled thumbnail */
 +    /* Height: derive from VI_V_START (active video lines).
 +     * Upper 10 bits = start line, lower 10 bits = end line.
 +     * Difference / 2 = active height (fields are interlaced). */
 +    uint32_t v_start = g_dev.vi.regs[VI_V_START_REG];
-+    uint32_t height = ((v_start & 0x3FF) - ((v_start >> 16) & 0x3FF)) / 2;
-+    if (bpp < 2 || width == 0 || height == 0 || origin >= RDRAM_MAX_SIZE) return 0;
-+    pixel_bytes = (bpp == 3) ? 4 : 2;
++    uint32_t v0 = (v_start >> 16) & 0x3FFu;
++    uint32_t v1 = v_start & 0x3FFu;
++    if (v1 <= v0 || width == 0 || width > 1024u) return 0;
++    uint32_t height = (v1 - v0) / 2u;
++    if (bpp < 2 || height == 0 || origin >= RDRAM_MAX_SIZE) return 0;
++    pixel_bytes = (bpp == 3) ? 4u : 2u;
 +    stride = width * pixel_bytes;
-+    fb_size = stride * height;
-+    if (origin + fb_size > RDRAM_MAX_SIZE) return 0;
++    fb_size = (uint64_t)stride * (uint64_t)height;
++    if ((uint64_t)origin + fb_size > (uint64_t)RDRAM_MAX_SIZE) return 0;
 +    hash = 2166136261u;
 +    for (y = 0; y < THUMB; y++) {
 +        uint32_t src_y = (y * height) / THUMB;
@@ -204,7 +218,7 @@ index 3ef61a2..d755552 100644
  m64p_media_loader g_media_loader;
  
  int g_gs_vi_counter = 0;
-@@ -1687,7 +1842,7 @@ m64p_error main_run(void)
+@@ -1687,7 +1846,7 @@ m64p_error main_run(void)
                  no_compiled_jump,
                  randomize_interrupt,
                  g_start_address,

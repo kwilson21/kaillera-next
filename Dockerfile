@@ -35,10 +35,10 @@ COPY server/config server/config
 COPY web/ web/
 COPY --from=web /build/web/static/dist web/static/dist
 
-# Create non-root user and logs directory
+# Create non-root user and writable data/logs directories only (keep app code read-only)
 RUN groupadd -r appuser && useradd -r -g appuser -s /usr/sbin/nologin appuser \
     && mkdir -p /app/server/logs/sync /app/server/data \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app/server/logs /app/server/data
 USER appuser
 
 # Default env — override in production

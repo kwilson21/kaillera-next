@@ -673,28 +673,36 @@ def test_info_overlay_elements_exist(context, server_url):
 
 
 def test_info_overlay_toggle_via_js(page, server_url):
-    """Info overlay toggles visibility when toggled programmatically."""
+    """Info overlay toggles visibility and renders live stats via the toolbar Info button."""
     page.goto(f"{server_url}/play.html?room=INFO02{_R}&host=1&name=Host")
-    page.wait_for_function(
-        "document.getElementById('info-overlay') !== null", timeout=10000
-    )
+    expect(page.locator("#overlay")).to_be_visible(timeout=10000)
 
     # Info overlay starts hidden
     expect(page.locator("#info-overlay")).to_be_hidden()
 
-    # Force-show overlay and toolbar for testing (simulate game running)
-    page.evaluate("""
-        document.getElementById('toolbar').classList.remove('hidden');
-        document.getElementById('info-overlay').classList.remove('hidden');
-        document.getElementById('info-header').textContent = 'Lockstep | Keyboard';
-        document.getElementById('info-stats').textContent = 'FPS: 60 | Ping: 5ms | Delay: 2f | Players: 2';
-    """)
+    # Start the game so the toolbar becomes visible and the engine initializes
+    _mark_rom_ready(page)
+    expect(page.locator("#start-btn")).to_be_enabled(timeout=10000)
+    page.click("#start-btn")
+    expect(page.locator("#toolbar")).to_be_visible(timeout=10000)
 
-    # Verify overlay is visible with correct content
+    # Open the More menu and toggle the real #toolbar-info button
+    page.click("#toolbar-more")
+    expect(page.locator("#toolbar-info")).to_be_visible(timeout=2000)
+    page.click("#toolbar-info")
+
     expect(page.locator("#info-overlay")).to_be_visible()
-    expect(page.locator("#info-header")).to_contain_text("Lockstep")
+    expect(page.locator("#toolbar-info")).to_have_class(re.compile(r"\bactive\b"))
     expect(page.locator("#info-stats")).to_contain_text("FPS:")
-    expect(page.locator("#info-stats")).to_contain_text("Delay:")
+    expect(page.locator("#info-stats")).to_contain_text("Ping:")
+
+    # Toggle #toolbar-info again to hide the info overlay
+    page.click("#toolbar-more")
+    expect(page.locator("#toolbar-info")).to_be_visible(timeout=2000)
+    page.click("#toolbar-info")
+
+    expect(page.locator("#info-overlay")).to_be_hidden()
+    expect(page.locator("#toolbar-info")).not_to_have_class(re.compile(r"\bactive\b"))
 
 
 def test_info_overlay_rollback_getinfo(page, server_url):

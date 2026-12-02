@@ -2340,6 +2340,8 @@
 
   const retryRomTransfer = () => {
     if (romStep({ kind: 'retry' }) !== 'ask') return;
+    _romSharingDecision = 'accepted';
+    if (!isGameRunning()) registerRomSignalHandler();
     updateRomSharingUI();
     setRomTransferState('retrying', 'Retrying ROM transfer…');
     requestResumeTransfer();
@@ -2446,11 +2448,32 @@
 
     registerRomSignalHandler();
 
+    const prevDC = _romTransferDCs[peerSid];
+    if (prevDC) {
+      prevDC.onopen = null;
+      prevDC.onmessage = null;
+      prevDC.onclose = null;
+      prevDC.onerror = null;
+      try {
+        prevDC.close();
+      } catch (_) {}
+      delete _romTransferDCs[peerSid];
+    }
+    const prevPC = _preGamePCs[peerSid];
+    if (prevPC) {
+      prevPC.onicecandidate = null;
+      try {
+        prevPC.close();
+      } catch (_) {}
+      delete _preGamePCs[peerSid];
+    }
+
     const ICE = window._iceServers || KNState.DEFAULT_ICE_SERVERS;
     const pc = new RTCPeerConnection({ iceServers: ICE });
     _preGamePCs[peerSid] = pc;
 
     pc.onicecandidate = (e) => {
+      if (_preGamePCs[peerSid] !== pc) return;
       if (e.candidate) {
         socket.emit('rom-signal', { target: peerSid, candidate: e.candidate });
       }
@@ -2463,27 +2486,22 @@
     _romTransferDCs[peerSid] = dc;
 
     answerRomResumeOn(dc, peerSid, 'pre-game ');
-    dc.onclose = () => {
-      delete _romTransferDCs[peerSid];
-      if (_preGamePCs[peerSid]) {
+    const cleanupChannel = () => {
+      if (_romTransferDCs[peerSid] === dc) delete _romTransferDCs[peerSid];
+      if (_preGamePCs[peerSid] === pc) {
         try {
-          _preGamePCs[peerSid].close();
+          pc.close();
         } catch (_) {}
         delete _preGamePCs[peerSid];
       }
     };
-    dc.onerror = () => {
-      delete _romTransferDCs[peerSid];
-      if (_preGamePCs[peerSid]) {
-        try {
-          _preGamePCs[peerSid].close();
-        } catch (_) {}
-        delete _preGamePCs[peerSid];
-      }
-    };
+    dc.onclose = cleanupChannel;
+    dc.onerror = cleanupChannel;
 
     const offer = await pc.createOffer();
+    if (_preGamePCs[peerSid] !== pc) return;
     await pc.setLocalDescription(offer);
+    if (_preGamePCs[peerSid] !== pc) return;
     socket.emit('rom-signal', { target: peerSid, offer: pc.localDescription });
   };
 
@@ -2733,9 +2751,10 @@
             const counted = _romReceiver.received;
             const next = romStep({ kind: 'header', size: msg.size, hash: msg.hash, name: msg.name });
             if (next === 'abandoned') {
-              setRomTransferState('failed', 'ROM too large — loading manually');
               channel.close();
+              _romSharingDecision = null;
               cancelRomTransfer();
+              setRomTransferState('failed', 'ROM too large — loading manually');
               return;
             }
             // The host is now sending a different file: what arrived is dropped.
@@ -2754,12 +2773,12 @@
       } else if (e.data instanceof ArrayBuffer) {
         const step = romStepWhole({ kind: 'chunk', bytes: e.data.byteLength });
         if (step.next === 'abandoned') {
-          setRomTransferState(
-            'failed',
-            step.reason === 'tooLarge' ? 'ROM transfer too large — aborting' : 'ROM transfer size mismatch — aborting',
-          );
+          const message =
+            step.reason === 'tooLarge' ? 'ROM transfer too large — aborting' : 'ROM transfer size mismatch — aborting';
           channel.close();
+          _romSharingDecision = null;
           cancelRomTransfer();
+          setRomTransferState('failed', message);
           return;
         }
         _romTransferChunks.push(new Uint8Array(e.data));
@@ -2921,9 +2940,12 @@
       // Short or long of what the host announced: not the file. The receiver
       // has dropped its count and header; the bytes go too, so a later request
       // starts the file again (specs/rom_transfer.qnt, `countIsHeld`).
-      setRomTransferState('failed', 'ROM transfer size mismatch — load manually');
+      _romSharingDecision = null;
       _romTransferChunks = [];
+      _romTransferDC = null;
+      cleanupPreGameConnections();
       updateRomSharingUI();
+      setRomTransferState('failed', 'ROM transfer size mismatch — load manually');
       return;
     }
 
@@ -2967,9 +2989,13 @@
           expected: expectedLabel,
           actual: actualLabel,
         });
-        setRomTransferState('failed', 'ROM transfer integrity check failed — load manually');
+        romStep({ kind: 'reset' });
+        _romSharingDecision = null;
+        const romDrop = document.getElementById('rom-drop');
+        if (romDrop) romDrop.classList.remove('loaded');
         cleanupPreGameConnections();
         updateRomSharingUI();
+        setRomTransferState('failed', 'ROM transfer integrity check failed — load manually');
       };
       const verifyAgainst = (ref) => {
         if (!ref) return true;
@@ -3035,11 +3061,30 @@
     updateRomSharingUI();
 
     // If game is running and we were waiting for the ROM (connect-only mode),
-    // hide overlay, show toolbar, and boot the emulator
-    if (isGameRunning() && !window.EJS_emulator && (isHost || !everyoneRunsTheGame(mode))) {
+    // unhide #game, hide lobby overlay, show toolbar/loading UI, and boot if not gesture-gated.
+    if (isGameRunning() && !window.EJS_emulator) {
+      const needsEmulator = !isSpectator && !(mode === 'streaming' && !isHost);
+      if (needsEmulator) {
+        const gameEl = document.getElementById('game');
+        if (gameEl) {
+          gameEl.style.display = '';
+          gameEl.classList.add('kn-playing');
+        }
+        if ('ontouchstart' in window && window.VirtualGamepad) {
+          VirtualGamepad.init();
+          if (window.GamepadManager?.hasGamepad(mySlot)) VirtualGamepad.setVisible(false);
+        }
+      }
       hideOverlay();
       showToolbar();
-      bootEmulator();
+      showGameLoading();
+      const toolbarEl = document.getElementById('toolbar-status');
+      if (toolbarEl) toolbarEl.textContent = _matchIntegrityText('');
+      const loadingText = document.getElementById('game-loading-text');
+      if (loadingText) loadingText.textContent = _matchIntegrityText('Loading...');
+      if (isHost || !everyoneRunsTheGame(mode)) {
+        bootEmulator();
+      }
     }
     // If we were in a pending late-join, dismiss the prompt
     if (_isPendingLateJoin()) {
@@ -3716,15 +3761,26 @@
   const extractRomFromZip = (arrayBuffer) =>
     new Promise((resolve, reject) => {
       const limitMb = Math.round(ROM_MAX_SIZE / (1024 * 1024));
+      const channel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+      const closeChannel = () => {
+        if (!channel) return;
+        channel.port1.onmessage = null;
+        try {
+          channel.port1.close();
+          channel.port2.close();
+        } catch (_) {}
+      };
       let settled = false;
       const fail = (err) => {
         if (settled) return;
         settled = true;
+        closeChannel();
         reject(err);
       };
       const succeed = (val) => {
         if (settled) return;
         settled = true;
+        closeChannel();
         resolve(val);
       };
 
@@ -3736,13 +3792,21 @@
 
       const unzipper = new fflate.Unzip((file) => {
         if (settled || pickedName !== null) return;
-        const lower = file.name.toLowerCase();
-        if (!_ROM_ZIP_EXTS.some((ext) => lower.endsWith(ext))) return;
+        const normalized = file.name.replace(/\\/g, '/').toLowerCase();
+        const basename = normalized.split('/').pop() || normalized;
+        if (normalized.startsWith('__macosx/') || normalized.includes('/__macosx/') || basename.startsWith('._')) {
+          return;
+        }
+        if (!_ROM_ZIP_EXTS.some((ext) => basename.endsWith(ext))) return;
+        if (file.originalSize === 0) return;
         if (file.originalSize > ROM_MAX_SIZE) {
           oversized = true;
           return;
         }
-        pickedName = file.name;
+        const entryName = file.name;
+        pickedName = entryName;
+        totalBytes = 0;
+        chunks.length = 0;
         file.ondata = (err, chunk, final) => {
           if (settled) return;
           if (err) {
@@ -3759,11 +3823,12 @@
             chunks.push(chunk);
           }
           if (final) {
-            romDone = true;
             if (totalBytes === 0) {
-              succeed(null);
+              pickedName = null;
+              chunks.length = 0;
               return;
             }
+            romDone = true;
             const data = new Uint8Array(totalBytes);
             let offset = 0;
             for (const c of chunks) {
@@ -3771,7 +3836,7 @@
               offset += c.byteLength;
             }
             chunks.length = 0;
-            succeed({ name: pickedName.split('/').pop() || pickedName, data });
+            succeed({ name: entryName.replace(/\\/g, '/').split('/').pop() || entryName, data });
           }
         };
         file.start();
@@ -3779,11 +3844,18 @@
       unzipper.register(fflate.UnzipPassThrough);
       unzipper.register(fflate.UnzipInflate);
 
-      // Push in bounded slices via macrotasks so decompression does not block a single frame
-      // and aborts immediately if a spoofed-header ZIP stream exceeds ROM_MAX_SIZE.
+      // Push in 32 KB slices via MessageChannel (with setTimeout fallback) so single-slice
+      // inflation stays well under ROM_MAX_SIZE without incurring 4 ms timer clamping.
       const input = new Uint8Array(arrayBuffer);
-      const SLICE = 256 * 1024;
+      const SLICE = 32 * 1024;
       let pos = 0;
+      const schedulePump = channel
+        ? () => {
+            channel.port2.postMessage(null);
+          }
+        : () => {
+            setTimeout(pump, 0);
+          };
       const pump = () => {
         if (settled || romDone) return;
         const end = Math.min(pos + SLICE, input.byteLength);
@@ -3804,9 +3876,10 @@
           }
           return;
         }
-        setTimeout(pump, 0);
+        schedulePump();
       };
-      setTimeout(pump, 0);
+      if (channel) channel.port1.onmessage = pump;
+      schedulePump();
     });
 
   const hashArrayBuffer = (buf) => window.KNCore.play.hashRom(buf);
@@ -4543,6 +4616,10 @@
     const gamepadArea = document.getElementById('gamepad-area');
     const watchInsteadRow = document.getElementById('watch-instead-row');
     const romLibrary = document.getElementById('rom-library');
+    const neuralSetting = document.getElementById('input-predictor-setting');
+    if (neuralSetting) {
+      neuralSetting.hidden = isSpectator || !window.KN_CONFIG?.neuralPredictor;
+    }
     if (isSpectator) {
       if (romDrop) romDrop.style.display = 'none';
       if (romLibrary) {
@@ -4959,12 +5036,23 @@
     return held;
   };
 
+  const resolveWizardGamepadId = () => {
+    if (!window.GamepadManager) return null;
+    const assigned =
+      mySlot !== null && mySlot !== undefined ? GamepadManager.getAssignments?.()?.[mySlot]?.gamepadId : null;
+    if (assigned) return assigned;
+    const detected = GamepadManager.getDetected();
+    return detected.length > 0 ? detected[0].id : null;
+  };
+
+  let _wizardGamepadId = null;
+
   const startWizard = (inGame) => {
     // Idempotent: if the wizard is already running, tear it down first so we
     // don't orphan the previous _wizardKeyHandler when overwriting it below.
     if (_wizardActive) cancelWizard();
-    const detected = window.GamepadManager ? GamepadManager.getDetected() : [];
-    const gamepadId = detected.length > 0 ? detected[0].id : null;
+    const gamepadId = resolveWizardGamepadId();
+    _wizardGamepadId = gamepadId;
 
     // The wizard edits a copy of the pad's current profile (saved or default)
     // and the saved key map (the default one when none is saved).
@@ -5035,6 +5123,7 @@
   const cancelWizard = () => {
     const wasInGame = _wizardInGame;
     _wizardActive = false;
+    _wizardGamepadId = null;
     KNState.remapActive = false;
     _wizardInGame = false;
     if (_wizardRafId) {
@@ -5061,10 +5150,10 @@
 
   const saveWizard = () => {
     // Save the gamepad profile, with each stick whose two directions were captured
-    const detected = window.GamepadManager ? GamepadManager.getDetected() : [];
+    const gamepadId = _wizardGamepadId || resolveWizardGamepadId();
     const profile = _remap.finishedProfile(_wizard);
-    if (detected.length > 0 && profile) {
-      GamepadManager.saveGamepadProfile(detected[0].id, profile);
+    if (gamepadId && profile && window.GamepadManager) {
+      GamepadManager.saveGamepadProfile(gamepadId, profile);
     }
 
     // Save keyboard mapping
@@ -5786,13 +5875,15 @@
     }
     const neuralPrediction = document.getElementById('opt-neural-prediction');
     const neuralSetting = document.getElementById('input-predictor-setting');
-    if (neuralPrediction && neuralSetting && !isSpectator && window.KN_CONFIG?.neuralPredictor) {
+    if (neuralPrediction && window.KN_CONFIG?.neuralPredictor) {
       const storageKey = 'kn-neural-prediction';
       neuralPrediction.checked = _safeGet('localStorage', storageKey) !== '0';
       neuralPrediction.addEventListener('change', () => {
         _safeSet('localStorage', storageKey, neuralPrediction.checked ? '1' : '0');
       });
-      neuralSetting.hidden = false;
+    }
+    if (neuralSetting) {
+      neuralSetting.hidden = isSpectator || !window.KN_CONFIG?.neuralPredictor;
     }
     const earlyVideo = document.getElementById('opt-early-video');
     if (earlyVideo) {

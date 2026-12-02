@@ -33,7 +33,7 @@ index a626706..468dcfd 100644
 +                     _kn_get_rom_ptr,_kn_get_rom_size, \
 +                     _kn_get_state_ptrs,_kn_sync_read_cpu,_kn_sync_write_cpu, \
 +                     _kn_rollback_init,_kn_feed_input,_kn_pre_tick,_kn_post_tick, \
-+                     _kn_get_pending_rollback,_kn_peek_pending_rollback,_kn_get_replay_depth,_kn_get_replay_start,_kn_get_state_for_frame,_kn_get_state_size,_kn_get_input,_kn_restore_frame, \
++                     _kn_get_pending_rollback,_kn_peek_pending_rollback,_kn_get_replay_depth,_kn_get_replay_remaining,_kn_get_replay_start,_kn_get_state_for_frame,_kn_get_state_size,_kn_get_input,_kn_restore_frame, \
 +                     _kn_get_frame,_kn_get_rollback_count,_kn_get_prediction_count, \
 +                     _kn_get_correct_predictions,_kn_get_max_depth, \
 +                     _kn_rollback_self_test,_kn_get_debug_log,_kn_clear_debug_log,_kn_get_debug_log_dropped,_kn_rollback_shutdown,_kn_rollback_slot_reset,_kn_store_cut_input,_kn_set_rng_sync,_kn_set_num_players, \

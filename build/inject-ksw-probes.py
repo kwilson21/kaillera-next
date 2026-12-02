@@ -12,7 +12,7 @@ import sys
 import pathlib
 
 ORIGINAL = """EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
-    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t min_size;
+    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t tlb_offset, queue_offset, min_size;
     if (!buf || size < 16) return -1;
     header = (const uint32_t *)p;
     if (header[0] == 0x4B4E5334 && header[1] == 4) version = 4;
@@ -21,22 +21,45 @@ ORIGINAL = """EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_
     else return -1;
     /* Upfront full payload size check so truncated resync payloads return -1
      * cleanly before mutating any emulator state or trapping OOB. */
-    min_size = 16u + (size_t)RDRAM_MAX_SIZE + (32u * 8u) + ((size_t)CP0_REGS_COUNT * 4u) + 8u + (32u * sizeof(cp1_reg)) + 8u + 24u + (32u * sizeof(dev->r4300.cp0.tlb.entries[0])) + sizeof(queue) + (size_t)SP_MEM_SIZE + (size_t)PIF_RAM_SIZE;
-    if (version >= 4) min_size += 8u;
+    tlb_offset = 16u + (size_t)RDRAM_MAX_SIZE + (32u * 8u) + ((size_t)CP0_REGS_COUNT * 4u) + 8u + (32u * sizeof(cp1_reg)) + 8u + 24u;
+    if (version >= 4) tlb_offset += 8u;
     if (version >= 3) {
-        min_size += ((size_t)RDRAM_MAX_MODULES_COUNT * (size_t)RDRAM_REGS_COUNT * 4u)
+        tlb_offset += ((size_t)RDRAM_MAX_MODULES_COUNT * (size_t)RDRAM_REGS_COUNT * 4u)
             + ((size_t)MI_REGS_COUNT * 4u) + ((size_t)PI_REGS_COUNT * 4u)
             + ((size_t)SP_REGS_COUNT * 4u) + ((size_t)SP_REGS2_COUNT * 4u)
             + ((size_t)SI_REGS_COUNT * 4u) + 1u
             + ((size_t)VI_REGS_COUNT * 4u) + 12u
             + ((size_t)RI_REGS_COUNT * 4u) + ((size_t)AI_REGS_COUNT * 4u)
             + sizeof(dev->ai.fifo[0]) + sizeof(dev->ai.fifo[1]) + 8u
-            + ((size_t)DPC_REGS_COUNT * 4u) + ((size_t)DPS_REGS_COUNT * 4u) + 1u + 4u
-            + (size_t)PIF_CHANNELS_COUNT + 4u + 128u + 8u + 4u + 2u + 1u;
+            + ((size_t)DPC_REGS_COUNT * 4u) + ((size_t)DPS_REGS_COUNT * 4u) + 1u + 4u;
     } else {
-        min_size += 8u;
+        tlb_offset += 8u;
+    }
+    queue_offset = tlb_offset + (32u * sizeof(dev->r4300.cp0.tlb.entries[0]));
+    min_size = queue_offset + sizeof(queue) + (size_t)SP_MEM_SIZE + (size_t)PIF_RAM_SIZE;
+    if (version >= 3) {
+        min_size += (size_t)PIF_CHANNELS_COUNT + 4u + 128u + 8u + 4u + 2u + 1u;
     }
     if ((size_t)size < min_size) return -1;
+    /* Pre-validate all 32 TLB entries and the 1024-byte event queue BEFORE
+     * mutating any live emulator state so malformed payloads cannot hang
+     * tlb_map() or over-read past queue[] in load_eventqueue_infos(). */
+    for (i = 0; i < 32; i++) {
+        struct tlb_entry te;
+        memcpy(&te, buf + tlb_offset + ((size_t)i * sizeof(te)), sizeof(te));
+        if (te.v_even && (te.start_even > te.end_even || te.end_even > 0xFFFFF000u || (te.start_even & 0xFFFu) != 0u)) return -1;
+        if (te.v_odd && (te.start_odd > te.end_odd || te.end_odd > 0xFFFFF000u || (te.start_odd & 0xFFFu) != 0u)) return -1;
+    }
+    {
+        const uint8_t *qp = buf + queue_offset;
+        int has_sentinel = 0;
+        for (i = 0; i < (int)sizeof(queue); i += 8) {
+            uint32_t ev_type;
+            memcpy(&ev_type, qp + i, 4);
+            if (ev_type == 0xFFFFFFFFu) { has_sentinel = 1; break; }
+        }
+        if (!has_sentinel) return -1;
+    }
     p += 16;
     memcpy(dev->rdram.dram, p, RDRAM_MAX_SIZE); p += RDRAM_MAX_SIZE;
     if (version >= 3) { for (i = 0; i < RDRAM_MAX_MODULES_COUNT; i++) { memcpy(dev->rdram.regs[i], p, RDRAM_REGS_COUNT*4); p += RDRAM_REGS_COUNT*4; } }
@@ -73,6 +96,7 @@ ORIGINAL = """EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_
     memcpy(queue, p, sizeof(queue)); p += sizeof(queue); load_eventqueue_infos(&dev->r4300.cp0, queue);
     memcpy(dev->sp.mem, p, SP_MEM_SIZE); p += SP_MEM_SIZE;
     memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE;
+    setup_channels_format(&dev->pif);
     if (version >= 3) {
         for (i = 0; i < PIF_CHANNELS_COUNT; i++) { int8_t off = (int8_t)*p++; if (off >= 0 && off < PIF_RAM_SIZE - 1) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off); else disable_pif_channel(&dev->pif.channels[i]); }
         { int32_t uf; memcpy(&uf,p,4); p+=4; dev->cart.use_flashram=uf; }
@@ -87,8 +111,7 @@ ORIGINAL = """EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_
      * state (a v1 state has its peripheral block there); a state without it
      * keeps the 1 set above. */
     if (version >= 4 && p + 4 <= buf + size) { uint32_t sfc; memcpy(&sfc,p,4); p+=4; dev->ai.samples_format_changed = (unsigned int)sfc; }
-    setup_channels_format(&dev->pif);
-    { uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0); set_fpr_pointers(&dev->r4300.cp1, cp0[CP0_STATUS_REG]); update_x86_rounding_mode(&dev->r4300.cp1); savestates_load_set_pc(&dev->r4300, pc_val); dev->r4300.delay_slot = delay_slot; dev->r4300.skip_jump = skip_jump; }
+    { uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0); set_fpr_pointers(&dev->r4300.cp1, cp0[CP0_STATUS_REG]); update_x86_rounding_mode(&dev->r4300.cp1); dev->r4300.skip_jump = 0; savestates_load_set_pc(&dev->r4300, pc_val); dev->r4300.delay_slot = delay_slot; dev->r4300.skip_jump = skip_jump; }
     /* Match savestates_load_m64p cleanup. Importing host RDRAM/CPU state
      * without invalidating cached interpreter blocks can execute stale local
      * code after startup sync; stale interrupt-unsafe bookkeeping can also
@@ -109,7 +132,7 @@ EMSCRIPTEN_KEEPALIVE uint32_t kn_get_diag_ksw_section(void) { return kn_diag_ksw
 EMSCRIPTEN_KEEPALIVE uint32_t kn_get_diag_ksw_offset(void) { return kn_diag_ksw_offset; }
 #define KSW_PROBE(n) (kn_diag_ksw_section = (uint32_t)(n), kn_diag_ksw_offset = (uint32_t)(p - buf))
 EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
-    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t min_size;
+    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t tlb_offset, queue_offset, min_size;
     KSW_PROBE(0);
     if (!buf || size < 16) return -1;
     header = (const uint32_t *)p;
@@ -117,22 +140,45 @@ EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
     else if (header[0] == 0x4B4E5333 && header[1] == 3) version = 3;
     else if (header[0] == 0x4B4E5331 && header[1] == 1) version = 1;
     else return -1;
-    min_size = 16u + (size_t)RDRAM_MAX_SIZE + (32u * 8u) + ((size_t)CP0_REGS_COUNT * 4u) + 8u + (32u * sizeof(cp1_reg)) + 8u + 24u + (32u * sizeof(dev->r4300.cp0.tlb.entries[0])) + sizeof(queue) + (size_t)SP_MEM_SIZE + (size_t)PIF_RAM_SIZE;
-    if (version >= 4) min_size += 8u;
+    tlb_offset = 16u + (size_t)RDRAM_MAX_SIZE + (32u * 8u) + ((size_t)CP0_REGS_COUNT * 4u) + 8u + (32u * sizeof(cp1_reg)) + 8u + 24u;
+    if (version >= 4) tlb_offset += 8u;
     if (version >= 3) {
-        min_size += ((size_t)RDRAM_MAX_MODULES_COUNT * (size_t)RDRAM_REGS_COUNT * 4u)
+        tlb_offset += ((size_t)RDRAM_MAX_MODULES_COUNT * (size_t)RDRAM_REGS_COUNT * 4u)
             + ((size_t)MI_REGS_COUNT * 4u) + ((size_t)PI_REGS_COUNT * 4u)
             + ((size_t)SP_REGS_COUNT * 4u) + ((size_t)SP_REGS2_COUNT * 4u)
             + ((size_t)SI_REGS_COUNT * 4u) + 1u
             + ((size_t)VI_REGS_COUNT * 4u) + 12u
             + ((size_t)RI_REGS_COUNT * 4u) + ((size_t)AI_REGS_COUNT * 4u)
             + sizeof(dev->ai.fifo[0]) + sizeof(dev->ai.fifo[1]) + 8u
-            + ((size_t)DPC_REGS_COUNT * 4u) + ((size_t)DPS_REGS_COUNT * 4u) + 1u + 4u
-            + (size_t)PIF_CHANNELS_COUNT + 4u + 128u + 8u + 4u + 2u + 1u;
+            + ((size_t)DPC_REGS_COUNT * 4u) + ((size_t)DPS_REGS_COUNT * 4u) + 1u + 4u;
     } else {
-        min_size += 8u;
+        tlb_offset += 8u;
+    }
+    queue_offset = tlb_offset + (32u * sizeof(dev->r4300.cp0.tlb.entries[0]));
+    min_size = queue_offset + sizeof(queue) + (size_t)SP_MEM_SIZE + (size_t)PIF_RAM_SIZE;
+    if (version >= 3) {
+        min_size += (size_t)PIF_CHANNELS_COUNT + 4u + 128u + 8u + 4u + 2u + 1u;
     }
     if ((size_t)size < min_size) return -1;
+    /* Pre-validate all 32 TLB entries and the 1024-byte event queue BEFORE
+     * mutating any live emulator state so malformed payloads cannot hang
+     * tlb_map() or over-read past queue[] in load_eventqueue_infos(). */
+    for (i = 0; i < 32; i++) {
+        struct tlb_entry te;
+        memcpy(&te, buf + tlb_offset + ((size_t)i * sizeof(te)), sizeof(te));
+        if (te.v_even && (te.start_even > te.end_even || te.end_even > 0xFFFFF000u || (te.start_even & 0xFFFu) != 0u)) return -1;
+        if (te.v_odd && (te.start_odd > te.end_odd || te.end_odd > 0xFFFFF000u || (te.start_odd & 0xFFFu) != 0u)) return -1;
+    }
+    {
+        const uint8_t *qp = buf + queue_offset;
+        int has_sentinel = 0;
+        for (i = 0; i < (int)sizeof(queue); i += 8) {
+            uint32_t ev_type;
+            memcpy(&ev_type, qp + i, 4);
+            if (ev_type == 0xFFFFFFFFu) { has_sentinel = 1; break; }
+        }
+        if (!has_sentinel) return -1;
+    }
     p += 16; KSW_PROBE(1);
     memcpy(dev->rdram.dram, p, RDRAM_MAX_SIZE); p += RDRAM_MAX_SIZE; KSW_PROBE(2);
     if (version >= 3) { for (i = 0; i < RDRAM_MAX_MODULES_COUNT; i++) { memcpy(dev->rdram.regs[i], p, RDRAM_REGS_COUNT*4); p += RDRAM_REGS_COUNT*4; } } KSW_PROBE(3);
@@ -169,6 +215,7 @@ EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
     memcpy(queue, p, sizeof(queue)); p += sizeof(queue); KSW_PROBE(120); load_eventqueue_infos(&dev->r4300.cp0, queue); KSW_PROBE(121);
     memcpy(dev->sp.mem, p, SP_MEM_SIZE); p += SP_MEM_SIZE; KSW_PROBE(122);
     memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE; KSW_PROBE(123);
+    setup_channels_format(&dev->pif); KSW_PROBE(124);
     if (version >= 3) {
         for (i = 0; i < PIF_CHANNELS_COUNT; i++) { int8_t off = (int8_t)*p++; if (off >= 0 && off < PIF_RAM_SIZE - 1) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off); else disable_pif_channel(&dev->pif.channels[i]); KSW_PROBE(130+i); }
         { int32_t uf; memcpy(&uf,p,4); p+=4; dev->cart.use_flashram=uf; } KSW_PROBE(140);
@@ -179,9 +226,8 @@ EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
         { dev->cart.flashram.mode = *p++; } KSW_PROBE(145);
     }
     if (p + 2 <= buf + size) { softfloat_roundingMode = *p++; softfloat_exceptionFlags = *p++; } KSW_PROBE(150);
-    if (version >= 4 && p + 4 <= buf + size) { uint32_t sfc; memcpy(&sfc,p,4); p+=4; dev->ai.samples_format_changed = (unsigned int)sfc; }
-    setup_channels_format(&dev->pif); KSW_PROBE(151);
-    { uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0); set_fpr_pointers(&dev->r4300.cp1, cp0[CP0_STATUS_REG]); update_x86_rounding_mode(&dev->r4300.cp1); savestates_load_set_pc(&dev->r4300, pc_val); dev->r4300.delay_slot = delay_slot; dev->r4300.skip_jump = skip_jump; } KSW_PROBE(152);
+    if (version >= 4 && p + 4 <= buf + size) { uint32_t sfc; memcpy(&sfc,p,4); p+=4; dev->ai.samples_format_changed = (unsigned int)sfc; } KSW_PROBE(151);
+    { uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0); set_fpr_pointers(&dev->r4300.cp1, cp0[CP0_STATUS_REG]); update_x86_rounding_mode(&dev->r4300.cp1); dev->r4300.skip_jump = 0; savestates_load_set_pc(&dev->r4300, pc_val); dev->r4300.delay_slot = delay_slot; dev->r4300.skip_jump = skip_jump; } KSW_PROBE(152);
     /* Match savestates_load_m64p cleanup. Importing host RDRAM/CPU state
      * without invalidating cached interpreter blocks can execute stale local
      * code after startup sync; stale interrupt-unsafe bookkeeping can also

@@ -14,7 +14,8 @@ Thanks for contributing! Bug reports, testing across devices/browsers, gamepad p
 ### Setup & Local Dev
 
 ```bash
-just setup          # Install Python + Node deps, build web bundles, install pre-commit
+just setup          # Install Python + Node deps and build web bundles
+just hooks          # Optional: install pre-commit Git hooks
 just serve          # Start server at http://localhost:27888/ (HTTP, no Redis)
 ```
 
@@ -36,7 +37,7 @@ For HTTPS setup (needed for WebRTC across devices) and deployment, see [README.m
 - **TypeScript & bundles:** Run `just build` (`typecheck` + `test:ts` + `build`). If you change `server/src/api/payloads.py`, regenerate `web/src/protocol.gen.ts` with `npm run protocol`.
 - **Tests:**
   - TS unit tests: `npm run test:ts`
-  - Server unit tests: `uv run --directory server --frozen --extra dev pytest --noconftest -p no:playwright`
+  - Server unit tests: `just test-unit`
   - Browser E2E tests: `uv run --directory server --frozen --extra dev pytest --browser chromium`
   - Two-player rollback test (requires SSB64 US ROM): `just two-player-test rom=/path/to/rom.z64`
 - **Commit messages & PR titles:** PRs are squash-merged using [conventional commits](https://www.conventionalcommits.org/): `feat:` (minor bump), `fix:` (patch bump), `docs:`, `chore:`, `refactor:`, `test:` (no bump).

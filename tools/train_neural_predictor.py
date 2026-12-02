@@ -85,18 +85,43 @@ class ProdProfile:
     mean_button_hold: float = 6.5
 
 
-def _fetch_json(base: str, key: str, path: str, timeout: int = 15) -> dict | list | None:
+def _fetch_text(
+    base: str,
+    key: str,
+    path: str,
+    timeout: int = 15,
+    *,
+    insecure: bool = False,
+) -> str | None:
     url = f"{base.rstrip('/')}{path}"
     req = urllib.request.Request(url, headers={"X-Admin-Key": key})
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            return resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, TimeoutError, ValueError):
+        return None
+
+
+def _fetch_json(
+    base: str,
+    key: str,
+    path: str,
+    timeout: int = 15,
+    *,
+    insecure: bool = False,
+) -> dict | list | None:
+    text = _fetch_text(base, key, path, timeout=timeout, insecure=insecure)
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
         return None
 
 
@@ -113,11 +138,31 @@ def _extract_lines_from_payload(payload: object) -> list[str]:
                 if isinstance(msg, str):
                     lines.append(msg)
     elif isinstance(payload, dict):
-        for field in ("entries", "logs", "sessions", "c_logs", "lines"):
+        for field in ("entries", "logs", "sessions", "c_logs", "lines", "log_data"):
             if field in payload:
                 lines.extend(_extract_lines_from_payload(payload[field]))
-        if isinstance(payload.get("log_data"), str):
-            lines.extend(payload["log_data"].splitlines())
+    return lines
+
+
+def _extract_lines_from_jsonl(text: str) -> list[str]:
+    lines: list[str] = []
+    for raw in text.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            lines.append(raw)
+            continue
+        if isinstance(obj, dict):
+            if obj.get("_kind") == "meta":
+                continue
+            msg = obj.get("msg") or obj.get("message") or obj.get("line")
+            if isinstance(msg, str):
+                lines.append(msg)
+        elif isinstance(obj, str):
+            lines.append(obj)
     return lines
 
 
@@ -421,7 +466,12 @@ def load_consented_training_store(max_matches: int) -> tuple[list[RealRecord], l
 
 
 def load_prod_profile(
-    base_url: str | None, api_key: str | None, logs_dir: Path | None, max_matches: int
+    base_url: str | None,
+    api_key: str | None,
+    logs_dir: Path | None,
+    max_matches: int,
+    *,
+    insecure: bool = False,
 ) -> ProdProfile:
     if logs_dir is not None:
         lines: list[str] = []
@@ -437,24 +487,39 @@ def load_prod_profile(
                     lines.extend(_extract_lines_from_payload(json.loads(text)))
                 except ValueError:
                     lines.extend(text.splitlines())
+            elif path.suffix.lower() == ".jsonl":
+                lines.extend(_extract_lines_from_jsonl(text))
             else:
                 lines.extend(text.splitlines())
         return profile_from_lines(lines, source=f"local-logs:{logs_dir}", matches_sampled=sampled)
 
     if base_url and api_key:
-        listing = _fetch_json(base_url, api_key, f"/admin/api/matches?limit={max_matches}")
-        matches = (
-            listing.get("matches", []) if isinstance(listing, dict) else (listing if isinstance(listing, list) else [])
+        listing = _fetch_json(
+            base_url,
+            api_key,
+            f"/admin/api/session-logs?mode=rollback&limit={max_matches}",
+            insecure=insecure,
+        )
+        entries = (
+            listing.get("entries", []) if isinstance(listing, dict) else (listing if isinstance(listing, list) else [])
         )
         lines = []
         sampled = 0
-        for item in matches[:max_matches]:
-            match_id = item.get("match_id") if isinstance(item, dict) else None
-            if not match_id:
+        for item in entries[:max_matches]:
+            log_id = item.get("id") if isinstance(item, dict) else None
+            if log_id is None:
                 continue
-            detail = _fetch_json(base_url, api_key, f"/admin/api/matches/{match_id}/export")
-            if detail is None:
-                detail = _fetch_json(base_url, api_key, f"/admin/api/matches/{match_id}")
+            exported = _fetch_text(
+                base_url,
+                api_key,
+                f"/admin/api/session-logs/{log_id}/export?format=jsonl",
+                insecure=insecure,
+            )
+            if exported is not None:
+                sampled += 1
+                lines.extend(_extract_lines_from_jsonl(exported))
+                continue
+            detail = _fetch_json(base_url, api_key, f"/admin/api/session-logs/{log_id}", insecure=insecure)
             if detail is not None:
                 sampled += 1
                 lines.extend(_extract_lines_from_payload(detail))
@@ -1300,6 +1365,11 @@ def main() -> int:
     parser.add_argument("--max-matches", type=int, default=40, help="Max prod matches to profile/load")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON artifact path")
     parser.add_argument("--verify-only", action="store_true", help="Train and verify without writing output")
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="Disable TLS certificate verification (local self-signed dev servers only; never use in CI)",
+    )
     args = parser.parse_args()
 
     real_train: list[RealRecord] = []
@@ -1315,7 +1385,13 @@ def main() -> int:
     if real_train:
         profile = profile_from_real_records(real_train, matches_sampled=real_matches)
     else:
-        profile = load_prod_profile(args.base, args.key, args.logs_dir, args.max_matches)
+        profile = load_prod_profile(
+            args.base,
+            args.key,
+            args.logs_dir,
+            args.max_matches,
+            insecure=args.insecure,
+        )
 
     print(
         f"[mix]      mode={mode} real_matches={real_matches} real_train={len(real_train)} "

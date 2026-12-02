@@ -50,8 +50,11 @@ uint8_t* kn_get_state_for_frame(int frame);
  */
 int kn_restore_frame(int frame);
 
-/* Get replay depth after kn_pre_tick. Returns frames to replay (0=none). Clears flag. */
+/* Get initial replay depth for the active replay (0=none). Pure read (does not clear). */
 int kn_get_replay_depth(void);
+
+/* Get remaining replay frames for the active replay (0=none). Decrements on kn_post_tick(). */
+int kn_get_replay_remaining(void);
 
 /* R1: Returns 1 (and clears flag) if the rollback branch just called
  * retro_unserialize. JS re-captures the rAF runner on hit. */

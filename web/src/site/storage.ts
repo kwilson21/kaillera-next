@@ -13,25 +13,15 @@ export type StoreName = 'localStorage' | 'sessionStorage';
 /** The part of `window` the helpers use. */
 export type StorageHost = { readonly [store in StoreName]: Storage };
 
-const PROBE_KEY = '__kn__';
-
-/** Whether a store takes a write. Reading `host[store]` can itself throw. */
-const usable = (host: StorageHost, store: StoreName): boolean => {
-  try {
-    host[store].setItem(PROBE_KEY, '1');
-    host[store].removeItem(PROBE_KEY);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-/** Each store is probed once; any subsequent error also falls back safely to memory. */
+/** Each operation touches the browser store inside try/catch so a full store still supports reads and removals. */
 export const createSafeStorage = (host: StorageHost): SafeStorage => {
   const memory = { localStorage: new Map<string, string>(), sessionStorage: new Map<string, string>() };
-  const ok: Record<StoreName, boolean> = {
-    localStorage: usable(host, 'localStorage'),
-    sessionStorage: usable(host, 'sessionStorage'),
+  const access = (store: StoreName): Storage | null => {
+    try {
+      return host[store];
+    } catch {
+      return null;
+    }
   };
   return {
     keys: (store, prefix) => {
@@ -39,51 +29,52 @@ export const createSafeStorage = (host: StorageHost): SafeStorage => {
       for (const key of memory[store].keys()) {
         if (key.startsWith(prefix)) found.add(key);
       }
-      if (ok[store]) {
+      const saved = access(store);
+      if (saved) {
         try {
-          const saved = host[store];
           for (let i = 0; i < saved.length; i++) {
             const key = saved.key(i);
             if (key?.startsWith(prefix)) found.add(key);
           }
         } catch {
-          ok[store] = false;
+          // Storage blocked or unavailable: return memory keys only.
         }
       }
       return [...found];
     },
     get: (store, key) => {
       if (memory[store].has(key)) return memory[store].get(key) ?? null;
-      if (ok[store]) {
+      const saved = access(store);
+      if (saved) {
         try {
-          return host[store].getItem(key);
+          return saved.getItem(key);
         } catch {
-          ok[store] = false;
+          // Storage blocked or unavailable: fall through to null.
         }
       }
       return null;
     },
     set: (store, key, value) => {
-      if (ok[store]) {
+      const saved = access(store);
+      if (saved) {
         try {
-          host[store].setItem(key, value);
+          saved.setItem(key, value);
           memory[store].delete(key);
           return;
         } catch {
-          // QuotaExceededError or late block: fall back to memory without crashing.
-          memory[store].set(key, value);
-          return;
+          // QuotaExceededError or blocked store: fall back to memory without crashing.
         }
       }
       memory[store].set(key, value);
     },
     remove: (store, key) => {
       memory[store].delete(key);
-      if (ok[store]) {
+      const saved = access(store);
+      if (saved) {
         try {
-          host[store].removeItem(key);
+          saved.removeItem(key);
         } catch {
-          ok[store] = false;
+          // Storage blocked or unavailable: memory entry is already removed.
         }
       }
     },

@@ -380,7 +380,7 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
       rebindPollId = null;
     }
     rebindCell = null;
-    if (host.KNState) host.KNState.remapActive = false;
+    if (host.KNState) host.KNState.remapActive = isOpen;
   };
 
   const startRebind = (cell: PanelElement, type: 'gamepad' | 'keyboard', bit: number): void => {
@@ -959,13 +959,17 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
   host.addEventListener('gamepadconnected', onGamepadChange);
   host.addEventListener('gamepaddisconnected', onGamepadChange);
 
-  // Escape closes the panel, ahead of every other key listener on the page.
+  // Escape cancels an active rebind first, otherwise closes the panel, ahead of every other key listener on the page.
   document.addEventListener(
     'keydown',
     (e) => {
       if (e.key === 'Escape' && isOpen) {
         e.preventDefault();
         e.stopPropagation();
+        if (rebindCell) {
+          cancelRebind();
+          return;
+        }
         close();
       }
     },

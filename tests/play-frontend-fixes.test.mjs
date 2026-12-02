@@ -5,6 +5,8 @@ import vm from 'node:vm';
 
 const apiSandboxSrc = readFileSync(new URL('../web/static/api-sandbox.js', import.meta.url), 'utf8');
 const ejsLoaderSrc = readFileSync(new URL('../web/static/ejs-loader.js', import.meta.url), 'utf8');
+const playSrc = readFileSync(new URL('../web/static/play.js', import.meta.url), 'utf8');
+const fflateSrc = readFileSync(new URL('../web/static/vendor/fflate.min.js', import.meta.url), 'utf8');
 
 test('H21: api-sandbox tracks WebGL1/WebGL2 texture bindings without calling gl.getParameter()', () => {
   const texCalls = [];
@@ -167,4 +169,86 @@ test('api-sandbox wraps navigator.wakeLock.request so denied permission settles 
   const realSentinel = { released: false, release: async () => {} };
   const allowed = bootWithWakeLock(() => Promise.resolve(realSentinel));
   assert.equal(await allowed.request('screen'), realSentinel);
+});
+
+const loadExtractRomFromZip = ({ romMaxSize = 128 * 1024 * 1024, useMessageChannel = true } = {}) => {
+  const start = playSrc.indexOf('const _ROM_ZIP_EXTS =');
+  const end = playSrc.indexOf('const hashArrayBuffer =', start);
+  assert.ok(start > 0 && end > start, 'extractRomFromZip block should exist in play.js');
+  const snippet = playSrc.slice(start, end);
+
+  const ctx = {
+    ROM_MAX_SIZE: romMaxSize,
+    MessageChannel: useMessageChannel ? globalThis.MessageChannel : undefined,
+    setTimeout,
+    Uint8Array,
+    Promise,
+    Error,
+    Math,
+  };
+  ctx.self = ctx;
+  ctx.window = ctx;
+  vm.runInNewContext(fflateSrc, ctx);
+  const extract = vm.runInNewContext(`${snippet}\nextractRomFromZip;`, ctx);
+  return { extract, fflate: ctx.fflate };
+};
+
+test('M18: extractRomFromZip skips macOS __MACOSX/._ metadata and 0-byte entries and extracts real ROM', async () => {
+  const { extract, fflate } = loadExtractRomFromZip();
+  const realBytes = new Uint8Array([0x80, 0x37, 0x12, 0x40, 0xde, 0xad, 0xbe, 0xef]);
+  const appleDouble = new Uint8Array([0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00]);
+  const zipBytes = fflate.zipSync({
+    '__MACOSX/._Smash.z64': appleDouble,
+    '._RootDotUnderscore.n64': appleDouble,
+    'nested/__MACOSX/._Nested.v64': appleDouble,
+    'empty-placeholder.z64': new Uint8Array(0),
+    'roms/Smash.z64': realBytes,
+  });
+
+  const result = await extract(zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength));
+  assert.ok(result, 'expected real ROM to be extracted');
+  assert.equal(result.name, 'Smash.z64');
+  assert.deepEqual(Array.from(result.data), Array.from(realBytes));
+});
+
+test('M18: extractRomFromZip recovers when a 0-byte entry has unknown originalSize and works without MessageChannel', async () => {
+  const { extract, fflate } = loadExtractRomFromZip({ useMessageChannel: false });
+  const realBytes = new Uint8Array([0x80, 0x37, 0x12, 0x40, 1, 2, 3, 4]);
+  // Wrap Unzip so the first matching entry has undefined originalSize and delivers 0 bytes on final.
+  const origUnzip = fflate.Unzip;
+  fflate.Unzip = class extends origUnzip {
+    constructor(cb) {
+      super((file) => {
+        if (file.name === 'zero-unknown.z64') {
+          cb({
+            name: file.name,
+            originalSize: undefined,
+            start() {
+              this.ondata?.(null, new Uint8Array(0), true);
+            },
+          });
+          return;
+        }
+        cb(file);
+      });
+    }
+  };
+  const zipBytes = fflate.zipSync({
+    'zero-unknown.z64': new Uint8Array(0),
+    'real.z64': realBytes,
+  });
+  const result = await extract(zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength));
+  assert.ok(result);
+  assert.equal(result.name, 'real.z64');
+  assert.deepEqual(Array.from(result.data), Array.from(realBytes));
+});
+
+test('M18: extractRomFromZip uses 32 KB slices and rejects oversized entries before full allocation', async () => {
+  const { extract, fflate } = loadExtractRomFromZip({ romMaxSize: 64 * 1024 });
+  const big = new Uint8Array(256 * 1024); // highly compressible zeros
+  const zipBytes = fflate.zipSync({ 'bomb.z64': big });
+  await assert.rejects(
+    () => extract(zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength)),
+    /exceeds .* limit/,
+  );
 });

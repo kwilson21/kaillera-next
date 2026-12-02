@@ -66,7 +66,15 @@ test('a room cancellation settles installed engines without reporting a local fa
   room.finish('next', true);
   assert.equal(await gate, false);
   assert.equal(room.fail(), false);
+  assert.equal(room.startEngine('next'), null);
   assert.deepEqual(reports, [true]);
+});
+
+test('startEngine returns null after local failure cancels the return epoch', async () => {
+  const { room } = setup();
+  assert.equal(room.fail(), true);
+  assert.equal(room.startEngine('next'), null);
+  assert.equal(await room.released, false);
 });
 
 test('the old and new release gates agree on ordinary traces and differ on the modeled early grant', async () => {

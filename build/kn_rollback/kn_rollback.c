@@ -63,6 +63,9 @@ extern uint32_t kn_sync_read(uint8_t *buf, uint32_t max_size);
 extern int kn_sync_write(const uint8_t *buf, uint32_t size);
 extern uint32_t kn_sync_read_cpu(uint8_t *buf, uint32_t max_size);
 extern int kn_sync_write_cpu(const uint8_t *buf, uint32_t size);
+#ifdef __EMSCRIPTEN__
+extern void kn_post_rdram_restore(void);
+#endif
 extern void *kn_get_rdram_ptr(void);
 extern uint32_t kn_get_rdram_size(void);
 
@@ -636,7 +639,7 @@ static int rb_restore_slot_state(int idx) {
             for (int i = 0; i < rb.ring_size; i++) {
                 if (i == idx) continue;
                 const int f = rb.ring_frames[i];
-                if (f < 0) continue;
+                if (f < 0 || f > rb.frame) continue;
                 if (f > max_frame) { max_frame = f; max_idx = i; }
                 if (f <= target_frame) continue;
                 /* Anchor masks are now HONEST (real diff vs baseline),
@@ -753,6 +756,12 @@ static int rb_restore_slot_state(int idx) {
             memcpy(rb.rdram_base, rb.delta_validation_buf, rb.split_rdram_size);
         }
     }
+#ifdef __EMSCRIPTEN__
+    /* H2: Invalidate cached interpreter code and re-bind PC AFTER RDRAM has
+     * been restored so overlay/self-modifying code pages recompile from the
+     * restored RDRAM image rather than stale pre-rollback bytes. */
+    kn_post_rdram_restore();
+#endif
     rb_restore_slot_aux(idx);
     rb.split_restore_count++;
     return 1;
@@ -767,6 +776,16 @@ static int rb_save_slot(int idx, int frame, int mark_last) {
         uint32_t cpu_size;
         if (!rb_ensure_rdram_base() || !rb.ring_rdram_bufs || !rb.ring_cpu_bufs ||
             !rb.ring_cpu_sizes || !rb.ring_rdram_bufs[idx] || !rb.ring_cpu_bufs[idx]) {
+            rb.split_save_failures++;
+            return 0;
+        }
+        /* M15: Capture CPU state BEFORE mutating ring_rdram_bufs[idx] or
+         * baseline_rdram so a CPU snapshot failure never leaves an existing
+         * slot with mismatched RDRAM/CPU halves. */
+        cpu_size = kn_sync_read_cpu(rb.ring_cpu_bufs[idx], rb.split_cpu_capacity);
+        if (cpu_size == 0 || cpu_size > rb.split_cpu_capacity) {
+            rb.ring_frames[idx] = -1;
+            rb.ring_cpu_sizes[idx] = 0;
             rb.split_save_failures++;
             return 0;
         }
@@ -873,11 +892,6 @@ static int rb_save_slot(int idx, int frame, int mark_last) {
         } else {
             /* Full path (current behavior) — slot[idx] is a full snapshot. */
             memcpy(rb.ring_rdram_bufs[idx], rb.rdram_base, rb.split_rdram_size);
-        }
-        cpu_size = kn_sync_read_cpu(rb.ring_cpu_bufs[idx], rb.split_cpu_capacity);
-        if (cpu_size == 0 || cpu_size > rb.split_cpu_capacity) {
-            rb.split_save_failures++;
-            return 0;
         }
         rb.ring_cpu_sizes[idx] = cpu_size;
         rb.split_last_cpu_size = cpu_size;
@@ -1073,11 +1087,26 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
 
     if (rb.initialized) kn_rollback_shutdown();
 
+    /* H6: Reject invalid window/slot arguments before touching ring/input arrays. */
+    if (max_frames < 1 || max_frames > 64 ||
+        local_slot < 0 || local_slot >= KN_MAX_PLAYERS) {
+        rb_log("kn_rollback_init rejected invalid args: max=%d delay=%d slot=%d players=%d",
+            max_frames, delay_frames, local_slot, num_players);
+        return;
+    }
+    if (delay_frames < 0) delay_frames = 0;
+    if (delay_frames > 20) delay_frames = 20;
+    if (num_players < 1) num_players = 1;
+    if (num_players > KN_MAX_PLAYERS) num_players = KN_MAX_PLAYERS;
+
     memset(&rb, 0, sizeof(rb));
+#ifdef __EMSCRIPTEN__
+    kn_neural_enabled = false;
+#endif
     rb.max_frames = max_frames;
     rb.delay_frames = delay_frames;
     rb.local_slot = local_slot;
-    rb.num_players = num_players > KN_MAX_PLAYERS ? KN_MAX_PLAYERS : num_players;
+    rb.num_players = num_players;
     rb.pending_rollback = -1;
     rb.last_save_frame = -1;
     rb.endpoint_save_pending = 0;
@@ -1312,6 +1341,7 @@ EMSCRIPTEN_KEEPALIVE
 void kn_rollback_shutdown(void) {
     if (!rb.initialized) return;
 #ifdef __EMSCRIPTEN__
+    kn_neural_enabled = false;
     memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
 #endif
     rb_free_allocations();
@@ -1323,7 +1353,9 @@ void kn_rollback_shutdown(void) {
 EMSCRIPTEN_KEEPALIVE
 #endif
 void kn_set_num_players(int num_players) {
-    rb.num_players = num_players > KN_MAX_PLAYERS ? KN_MAX_PLAYERS : num_players;
+    if (num_players < 0) num_players = 0;
+    if (num_players > KN_MAX_PLAYERS) num_players = KN_MAX_PLAYERS;
+    rb.num_players = num_players;
     rb_log("num_players updated to %d", rb.num_players);
 }
 
@@ -1677,11 +1709,18 @@ int kn_pre_tick(int buttons, int lx, int ly, int cx, int cy, int frame_adv) {
         return 3; /* ring maintained, skip frame advance */
     }
 
-    /* An earlier correction can restart an active replay. Commit the new
-     * cursor and depth only after restoring its state: a rejected restore
-     * leaves the existing replay responsible for reaching the frontier. */
+    /* H3: An earlier correction can restart an active replay whenever its target
+     * has already been replayed (rb.pending_rollback < rb.frame). A stale
+     * pending_rollback >= rb.frame during active replay will be consumed on the
+     * ongoing replay pass, so clear it rather than letting it trigger a second
+     * rollback after replay finishes. Commit the new cursor and depth only after
+     * restoring its state: a rejected restore leaves the existing replay
+     * responsible for reaching the frontier. */
+    if (rb.replay_remaining > 0 && rb.pending_rollback >= rb.frame) {
+        rb.pending_rollback = -1;
+    }
     if (rb.pending_rollback >= 0 &&
-        (rb.replay_remaining == 0 || rb.pending_rollback < rb.replay_start)) {
+        (rb.replay_remaining == 0 || rb.pending_rollback < rb.frame)) {
         int rb_frame = rb.pending_rollback;
         int target = rb_live_frontier();
         int depth = target - rb_frame;
@@ -2286,13 +2325,23 @@ int kn_peek_pending_rollback(void) {
 }
 
 /* ── Query: replay depth after kn_pre_tick ─────────────────────────── */
-/* Returns the number of frames the replay in progress has to run (0 = none).
+/* Returns the initial depth of the active replay (0 = none).
  * A pure read of rb.replay_depth: calling it changes nothing. */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
 #endif
 int kn_get_replay_depth(void) {
     return rb.replay_depth;
+}
+
+/* ── Query: remaining replay frames (M11) ──────────────────────────── */
+/* Returns the number of frames still left to replay (0 = not replaying).
+ * Decrements on every kn_post_tick() and resets on preemption. */
+#ifdef __EMSCRIPTEN__
+EMSCRIPTEN_KEEPALIVE
+#endif
+int kn_get_replay_remaining(void) {
+    return rb.replay_remaining;
 }
 
 /* ── Query: did the rollback branch just restore state? ───────────────
@@ -2541,54 +2590,22 @@ uint32_t kn_gameplay_hash(int frame) {
 
 /* ── Live gameplay hash ─────────────────────────────────────────────
  * Fresh gameplay hash of the CURRENT live emulator state, bypassing the
- * ring buffer. The engine itself does not call it: the page reads it
- * around a rollback for its own diagnostics, and test harnesses read it.
- * (It was added for an end-of-replay live-vs-ring check in kn_post_tick,
- * RF5, which no longer exists; see kn_get_live_mismatch.)
- *
- * Uses a static scratch buffer reused across calls to avoid malloc
- * pressure. Expected cost: one retro_serialize (~1-2ms) per call. */
+ * ring buffer. Reads live RDRAM directly in both backends (zero malloc,
+ * zero retro_serialize overhead). */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
 #endif
 uint32_t kn_live_gameplay_hash(void) {
-    static uint8_t *scratch = NULL;
-    static size_t scratch_capacity = 0;
-
     if (!rb.initialized) return 0;
-    if (rb_using_split_state()) {
-        if (!rb_ensure_rdram_base()) return 0;
-        uint32_t hash = KN_FNV1A_OFFSET;
-        for (int a = 0; a < (int)KN_GAMEPLAY_ADDR_COUNT; a++) {
-            size_t off = kn_gameplay_addr_offset((size_t)a);
-            uint32_t sz = kn_gameplay_addrs[a].size;
-            if (off + sz > rb.split_rdram_size) continue;
-            hash = kn_fnv1a_stride(hash, rb.rdram_base + off, sz, 1);
-        }
-        return hash;
-    }
-    if (kn_rdram_offset_in_state == 0) return 0;
-
-    size_t state_size = rb.state_size;
-    if (scratch_capacity < state_size) {
-        free(scratch);
-        scratch = (uint8_t *)malloc(state_size);
-        if (!scratch) {
-            scratch_capacity = 0;
-            return 0;
-        }
-        scratch_capacity = state_size;
-    }
-
-    if (!retro_serialize(scratch, state_size)) return 0;
-
-    /* Same address-list loop as kn_gameplay_hash but over scratch. */
+    if (!rb_ensure_rdram_base()) return 0;
+    size_t rdram_size = rb.split_rdram_size > 0 ? rb.split_rdram_size : kn_get_rdram_size();
+    if (rdram_size == 0) rdram_size = 0x800000u;
     uint32_t hash = KN_FNV1A_OFFSET;
-    for (int a = 0; a < (int)KN_GAMEPLAY_ADDR_COUNT; a++) {
-        size_t off = kn_rdram_offset_in_state + kn_gameplay_addr_offset((size_t)a);
+    for (size_t a = 0; a < KN_GAMEPLAY_ADDR_COUNT; a++) {
+        size_t off = kn_gameplay_addr_offset(a);
         uint32_t sz = kn_gameplay_addrs[a].size;
-        if (off + sz > state_size) continue;
-        hash = kn_fnv1a_stride(hash, scratch + off, sz, 1);
+        if (off + sz > rdram_size) continue;
+        hash = kn_fnv1a_stride(hash, rb.rdram_base + off, sz, 1);
     }
     return hash;
 }
@@ -3260,32 +3277,25 @@ extern void kn_set_headless(int enable);
 EMSCRIPTEN_KEEPALIVE
 #endif
 int kn_replay_self_test(int n_frames, uint32_t *out_hashes) {
-    static uint8_t *scratch_a = NULL;
-    static uint8_t *scratch_b = NULL;
-    static size_t scratch_capacity = 0;
-
     size_t state_size = retro_serialize_size();
     if (state_size == 0) return -1;
 
-    if (scratch_capacity < state_size) {
+    uint8_t *scratch_a = (uint8_t *)malloc(state_size);
+    uint8_t *scratch_b = (uint8_t *)malloc(state_size);
+    if (!scratch_a || !scratch_b) {
         free(scratch_a);
         free(scratch_b);
-        scratch_a = (uint8_t *)malloc(state_size);
-        scratch_b = (uint8_t *)malloc(state_size);
-        scratch_capacity = state_size;
-        if (!scratch_a || !scratch_b) {
-            scratch_capacity = 0;
-            return -1;
-        }
+        return -1;
     }
 
     int prev_headless = kn_headless;
+    int rc = 0;
     kn_set_headless(1);
 
     /* Save A */
     if (!retro_serialize(scratch_a, state_size)) {
-        kn_set_headless(prev_headless);
-        return -2;
+        rc = -2;
+        goto cleanup;
     }
 
     /* Run N frames forward */
@@ -3293,15 +3303,15 @@ int kn_replay_self_test(int n_frames, uint32_t *out_hashes) {
 
     /* Hash B */
     if (!retro_serialize(scratch_b, state_size)) {
-        kn_set_headless(prev_headless);
-        return -2;
+        rc = -2;
+        goto cleanup;
     }
     uint32_t hash_b = kn_fnv1a_stride(KN_FNV1A_OFFSET, scratch_b, state_size, 16);
 
     /* Restore A */
     if (!retro_unserialize(scratch_a, state_size)) {
-        kn_set_headless(prev_headless);
-        return -3;
+        rc = -3;
+        goto cleanup;
     }
 
     /* Run N frames forward AGAIN */
@@ -3309,17 +3319,20 @@ int kn_replay_self_test(int n_frames, uint32_t *out_hashes) {
 
     /* Hash B' */
     if (!retro_serialize(scratch_b, state_size)) {
-        kn_set_headless(prev_headless);
-        return -2;
+        rc = -2;
+        goto cleanup;
     }
     uint32_t hash_bprime = kn_fnv1a_stride(KN_FNV1A_OFFSET, scratch_b, state_size, 16);
-
-    kn_set_headless(prev_headless);
 
     if (out_hashes) {
         out_hashes[0] = hash_b;
         out_hashes[1] = hash_bprime;
     }
+    rc = (hash_b == hash_bprime) ? 1 : 0;
 
-    return (hash_b == hash_bprime) ? 1 : 0;
+cleanup:
+    kn_set_headless(prev_headless);
+    free(scratch_a);
+    free(scratch_b);
+    return rc;
 }

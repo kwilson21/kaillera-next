@@ -53,7 +53,11 @@ export const startEmulatorBoot = (metadataMs = 15_000, loaderMs = 30_000) => {
           await raceTimeout(prepare(), metadataMs, owner.signal);
         } catch (err) {
           if (currentOwner !== owner || owner.signal.aborted) return;
-          metadataFailed(String(err));
+          try {
+            metadataFailed(String(err));
+          } catch {
+            // Keep boot progressing so a throwing callback does not wedge state in 'preparing'.
+          }
         }
         if (currentOwner !== owner || owner.signal.aborted) return;
         state = 'loading';
@@ -63,7 +67,11 @@ export const startEmulatorBoot = (metadataMs = 15_000, loaderMs = 30_000) => {
         } catch (err) {
           if (currentOwner !== owner || owner.signal.aborted) return;
           cancel();
-          failed(String(err));
+          try {
+            failed(String(err));
+          } catch {
+            // Boot state is already released; avoid an unhandled rejection.
+          }
         }
       })();
 

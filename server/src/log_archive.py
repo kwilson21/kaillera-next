@@ -283,6 +283,10 @@ async def archive_match(match_id: str) -> bool:
         log.info("Archive %s: not recorded (deleted or archived meanwhile); removing the upload", match_id[:8])
         await db.delete_blobs([key for key, _ in objects])
         return False
+    try:
+        await retention.classify_match(match_id)
+    except Exception as exc:
+        log.warning("Archive %s: post-archive classification failed: %s", match_id[:8], exc)
     log.info(
         "Archived match=%s objects=%d bytes=%d through_chunk=%d",
         match_id[:8],
@@ -567,6 +571,13 @@ async def archived_context(match_id: str, slot: int | None, point: tuple[int, st
     return text or None
 
 
+def _count_lines(data: bytes) -> int:
+    try:
+        return sum(1 for line in gzip.decompress(data).splitlines() if line.strip())
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise ArchiveUnreadable(f"corrupt gzip archive: {exc}") from exc
+
+
 async def archived_entry_count(match_id: str, slot: int | None, point: tuple[int, str, str], kind: str = "log") -> int:
     """How many entries an evicted match's archived object holds.
 
@@ -577,4 +588,4 @@ async def archived_entry_count(match_id: str, slot: int | None, point: tuple[int
     data = await _archived_object(match_id, slot, _stream_key(match_id, slot, point[2], kind), point[1])
     if not data:
         return 0
-    return await asyncio.to_thread(lambda: sum(1 for line in gzip.decompress(data).splitlines() if line.strip()))
+    return await asyncio.to_thread(_count_lines, data)

@@ -102,6 +102,9 @@
   let _knownPlayers = {};
   let _knownSpectators = new Set(); // spectators' socket ids on the last roster
   let _hostStream = null; // MediaStream from canvas (host only)
+  let _blitRafId = 0; // rAF handle for blit capture loop
+  const _signalQueues = new Map(); // senderSid -> Promise chain serializing per-peer signals
+  let _signalEpoch = 0; // incremented on stop() to drop stale queued signals
   let _guestVideo = null; // <video> element (guest only)
   let _p1KeyMap = null;
   let _heldKeys = new Set();
@@ -747,8 +750,8 @@
     }
   };
 
-  const onWebRTCSignal = async (data) => {
-    if (!data) return;
+  const _processWebRTCSignal = async (data, epoch) => {
+    if (!data || epoch !== _signalEpoch) return;
     const senderSid = data.sender;
     // What the signal does (KNCore.streaming.guardedSignalAction): the offer
     // gate, a candidate kept with its held offer, and which connection the
@@ -829,14 +832,16 @@
           return;
         }
         await peer.pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+        if (epoch !== _signalEpoch || _peers[senderSid] !== peer) return;
         await KNShared.drainCandidates(peer);
+        if (epoch !== _signalEpoch || _peers[senderSid] !== peer) return;
         await KNShared.createAndSendAnswer(peer.pc, socket, senderSid, peer.attempt);
         peer.answeredOffer = data.offer.sdp;
       } else if (data.answer) {
         _syncLog(`received answer from ${senderSid}`);
         const answeredMedia = peer.pc.localDescription?.sdp?.includes('m=video');
         await peer.pc.setRemoteDescription(new RTCSessionDescription(data.answer));
-        if (_peers[senderSid] !== peer) return;
+        if (epoch !== _signalEpoch || _peers[senderSid] !== peer) return;
         if (peer.mediaPending) {
           if (answeredMedia) {
             peer.mediaPending = false;
@@ -852,6 +857,24 @@
     } catch (err) {
       _syncLog(`WebRTC signal error: ${err.message || err}`);
     }
+  };
+
+  const onWebRTCSignal = (data) => {
+    if (!data) return;
+    const key = data.sender || '__unknown__';
+    const epoch = _signalEpoch;
+    const prev = _signalQueues.get(key);
+    const run = () => _processWebRTCSignal(data, epoch);
+    const next = prev ? prev.then(run, run) : run();
+    const tail = next
+      .catch((err) => {
+        _syncLog(`WebRTC signal queue error: ${err?.message || err}`);
+      })
+      .finally(() => {
+        if (_signalQueues.get(key) === tail) _signalQueues.delete(key);
+      });
+    _signalQueues.set(key, tail);
+    return tail;
   };
 
   const onDataMessage = (data) => {
@@ -1008,7 +1031,12 @@
     // Safari's captureStream(0) + requestFrame() is broken in some versions —
     // frames never get pushed. Use auto-capture as primary, with requestFrame
     // as a bonus hint when available.
+    if (_blitRafId) {
+      cancelAnimationFrame(_blitRafId);
+      _blitRafId = 0;
+    }
     _hostStream = captureCanvas.captureStream(isSafari ? STREAM_CAPTURE_FPS : 0);
+    const stream = _hostStream;
     const captureTrack = _hostStream.getVideoTracks()[0];
     // 'motion' hint tells the browser encoder to use a low-latency profile
     // (e.g. CBP H264, shorter GOP) rather than optimizing for quality.
@@ -1022,8 +1050,9 @@
     let _lastSrcH = srcCanvas.height;
     let _lastCaptureAt = 0;
     const blitFrame = () => {
-      if (!_gameRunning) return;
-      requestAnimationFrame(blitFrame);
+      _blitRafId = 0;
+      if (!_gameRunning || _hostStream !== stream) return;
+      _blitRafId = requestAnimationFrame(blitFrame);
       const now = performance.now();
       if (_lastCaptureAt && now - _lastCaptureAt < STREAM_CAPTURE_FRAME_MS - 0.5) return;
       _lastCaptureAt = now;
@@ -1180,14 +1209,25 @@
           const store = window.KNCore.matchSave;
           const scope = store.scope(config, window._knStreamingCoreHash, config.resumeFromMatchId);
           const saved = scope && (await store.load(scope));
-          if (_config !== config || !_gameRunning) return;
+          if (_config !== config || !_gameRunning) {
+            try {
+              gm.Module?.resumeMainLoop?.();
+            } catch (_) {}
+            return;
+          }
           if (!saved?.snapshot.lib) throw new Error('Streaming save unavailable');
           gm.loadState(saved.snapshot.lib);
           if (!window.NetplayRollback.matchSaveCore.install(saved.snapshot, saved.frame))
             throw new Error('Streaming save verification failed');
         } catch (err) {
           _syncLog(`streaming restore failed: ${err?.message || err}`);
-          if (_config === config) config.matchReturn.fail();
+          if (_config === config) {
+            _gameRunning = false;
+            try {
+              gm.Module?.resumeMainLoop?.();
+            } catch (_) {}
+            config.matchReturn.fail();
+          }
           return;
         }
       }
@@ -1202,7 +1242,20 @@
 
       if (config.resumeFromMatchId) {
         setStatus('Waiting for players to resume…');
-        if (!(await config.matchReturn.ready()) || _config !== config || !_gameRunning) return;
+        const resumed = await config.matchReturn.ready();
+        if (!resumed || _config !== config || !_gameRunning) {
+          if (_config === config) {
+            _gameRunning = false;
+            if (_blitRafId) {
+              cancelAnimationFrame(_blitRafId);
+              _blitRafId = 0;
+            }
+          }
+          try {
+            gm.Module?.resumeMainLoop?.();
+          } catch (_) {}
+          return;
+        }
         gm.Module.resumeMainLoop();
       }
       startStreamingSaves(config, gm);
@@ -1728,6 +1781,10 @@
     }
 
     // Clean up streams
+    if (_blitRafId) {
+      cancelAnimationFrame(_blitRafId);
+      _blitRafId = 0;
+    }
     if (_hostStream) {
       for (const t of _hostStream.getTracks()) {
         t.stop();
@@ -1761,6 +1818,8 @@
     _knownPlayers = {};
     _knownSpectators = new Set();
     _heldOffers.clear();
+    _signalEpoch++;
+    _signalQueues.clear();
     _offerGateLogged.clear();
     _prevSlotInputs = {};
     _p1KeyMap = null;

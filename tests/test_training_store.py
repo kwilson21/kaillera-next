@@ -63,7 +63,7 @@ def test_parallel_uploads_reserve_capacity_and_retries_count_once(tmp_path, back
             assert isinstance(staged, StagedChunk)
             assert await _allocated() == TRACE_BYTES
             assert await store.eligible() == []
-            assert await store.stage(original, TRACE) == "retry"
+            assert await store.stage(original, TRACE) == staged
             assert await store.publish(staged)
             assert await store.stage(original, TRACE) == "saved"
             assert await store.stage(original, b"other") == "skipped"
@@ -97,7 +97,7 @@ def test_revoking_either_player_invalidates_timing_and_retry(tmp_path, backend):
             assert revoked is not None and await grant_consent(PEER, revoked.revision, NOTICE_VERSION)
             assert await store.eligible() == []
             assert await store.sweep() == 1
-            assert await blobs.get(staged.object_key) == b""
+            assert await blobs.get(staged.object_key) is None
             assert await _allocated() == 0
         finally:
             await db.close_db()
@@ -171,6 +171,11 @@ def test_expiry_gates_export_and_failed_fence_retains_capacity(tmp_path):
     class FailedFence(LocalBlobStore):
         broken = True
 
+        async def delete(self, keys):
+            if self.broken:
+                raise BlobStoreError("delete timed out")
+            await super().delete(keys)
+
         async def put(self, key, data, content_type="application/octet-stream"):
             if self.broken and not data:
                 raise BlobStoreError("fence write timed out")
@@ -186,12 +191,13 @@ def test_expiry_gates_export_and_failed_fence_retains_capacity(tmp_path):
             assert isinstance(staged, StagedChunk) and await store.publish(staged)
             await db.run(update(TrainingChunk).values(expires_at=0))
             assert await store.eligible() == []
-            with pytest.raises(BlobStoreError, match="fence write"):
+            with pytest.raises(BlobStoreError, match="delete timed out"):
                 await store.sweep()
             assert await _allocated() == TRACE_BYTES
             assert await store.stage(replace(capture, sequence=1), TRACE) == "skipped"
             blobs.broken = False
             assert await store.sweep() == 1
+            assert await blobs.get(staged.object_key) is None
             assert await _allocated() == 0
         finally:
             await db.close_db()

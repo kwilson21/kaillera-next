@@ -6,6 +6,13 @@ set -eu
 
 # The reset below can rewrite this file; a function is parsed in full first.
 main() {
+  LOCK_FILE=/var/lock/kn-update.lock
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || exit 0
+  fi
+
   REPO=/opt/kaillera-next
   BRANCH="${KN_BRANCH:-main}"
   ENV_FILE=/etc/kaillera-next/env

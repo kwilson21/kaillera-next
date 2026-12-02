@@ -682,6 +682,7 @@
   // end of that tick instead of deferring to the next forward tick.
   let _replayStepsThisRollback = 0;
   let _replayOriginalDepth = 0;
+  let _lastReplayRemaining = 0;
   // Hash-based paint suppression telemetry. At rollback START, capture
   // kn_gameplay_hash(rollback_target_frame) — that's the hash of the
   // pre-rollback (predicted) state at frame N as it currently sits in
@@ -5140,7 +5141,11 @@
     }
   };
 
+  const MAX_DECOMPRESSED_BYTES = 24 * 1024 * 1024;
+  const MAX_SYNC_CHUNKS = 512;
+  const MAX_SYNC_COMPRESSED_BYTES = 24 * 1024 * 1024;
   let _syncChunks = []; // incoming chunks from host DC
+  let _syncChunksBytes = 0; // cumulative incoming bytes across _syncChunks
   let _syncExpected = 0; // expected chunk count
   let _syncRecoveryId = 0;
   // The hidden words and HLE state sent ahead of the state being assembled.
@@ -6942,7 +6947,6 @@
   // Proactive state push: host sends delta state every N frames so guests have a
   // fresh snapshot ready for instant resyncs — no request-response RTT needed.
   let _syncIsProactive = false; // true when current incoming sync-start is a proactive push
-  let _syncIsRegions = false; // true when current incoming sync-regions-start is a regions patch
 
   // Apply buffered proactive state immediately on desync, skipping the round-trip.
   // Returns true if a preloaded state was promoted (caller should NOT send sync-request).
@@ -7238,7 +7242,6 @@
           frame,
           isFull: !!msg.full,
           isProactive: !!msg.proactive,
-          isRegions: false,
           wireSize: msg.compressedSize || 0,
           source: 'socket',
           answerFor,
@@ -9085,18 +9088,22 @@
           _resyncRequestInFlight = false;
           _consecutiveResyncs = 0;
           const _recoveryTarget = _frameNum + SYNC_COORD_DELTA;
-          _armSyncTarget(_recoveryTarget);
-          const _recoveryRequestId = _beginResyncRequest(_recoveryTarget);
-          try {
-            const peerDc = _peers[remoteSid]?.dc;
-            if (peerDc?.readyState === 'open') {
+          const peerDc = _peers[remoteSid]?.dc;
+          if (peerDc?.readyState === 'open') {
+            _armSyncTarget(_recoveryTarget);
+            const _recoveryRequestId = _beginResyncRequest(_recoveryTarget);
+            try {
               _sendResyncRequest(peerDc, _recoveryRequestId, `sync-request-full-at:${_recoveryTarget}`);
               _syncLog(`peer-recovery resync: sent sync-request-full-at:${_recoveryTarget}`);
+            } catch (e) {
+              _syncLog(`peer-recovery resync send failed: ${e}`);
+              _resyncRequestInFlight = false;
+              _clearSyncTarget();
+              _requestSocketFullResync('peer-recovery');
             }
-          } catch (e) {
-            _syncLog(`peer-recovery resync send failed: ${e}`);
-            _resyncRequestInFlight = false;
-            _clearSyncTarget();
+          } else {
+            _syncLog(`peer-recovery resync: peer DC not open — falling back to socket full resync`);
+            _requestSocketFullResync('peer-recovery');
           }
         } else if (recoveryStep === 'resync-guests') {
           if (_hostReconnectBlocksNativeCapture()) {
@@ -9743,27 +9750,59 @@
         if (e.data.startsWith('rb-blocks:')) {
           // Peer's per-64KB-block RDRAM hashes. Diff against our own on
           // mismatch to localize divergence to a specific block index.
+          if (!_isValidPlayerSlot(peer.slot) || e.data.length > 65600) return;
           const firstColon = e.data.indexOf(':');
           const secondColon = e.data.indexOf(':', firstColon + 1);
+          if (secondColon < 0) return;
           const checkFrame = parseInt(e.data.slice(firstColon + 1, secondColon), 10);
           const peerBlocksHex = e.data.slice(secondColon + 1);
+          if (
+            !Number.isSafeInteger(checkFrame) ||
+            checkFrame < 0 ||
+            Math.abs(checkFrame - _frameNum) > 240 ||
+            peerBlocksHex.length > 65536
+          ) {
+            return;
+          }
           if (!window._rbPendingBlocks) window._rbPendingBlocks = {};
           // Keyed by frame and sender: with three or four players each peer
-          // sends a snapshot of the same frame.
-          window._rbPendingBlocks[`${checkFrame}:${peer.slot}`] = peerBlocksHex;
+          // sends a snapshot of the same frame. Cap map size to bound memory.
+          const key = `${checkFrame}:${peer.slot}`;
+          if (!(key in window._rbPendingBlocks)) {
+            const keys = Object.keys(window._rbPendingBlocks);
+            if (keys.length >= 64) delete window._rbPendingBlocks[keys[0]];
+          }
+          window._rbPendingBlocks[key] = peerBlocksHex;
           return;
         }
         if (e.data.startsWith('rb-subhash:')) {
           // Sub-region hashes from peer — used to narrow divergence within
           // a 64KB region down to a 256-byte sub-chunk. Format:
           //   rb-subhash:<frame>:<regionIdx>:<csv of FNV hashes>
+          if (!_isValidPlayerSlot(peer.slot) || e.data.length > 65600) return;
           const parts = e.data.split(':');
           if (parts.length >= 4) {
             const subFrame = parseInt(parts[1], 10);
             const subRi = parseInt(parts[2], 10);
             const subCsv = parts.slice(3).join(':');
+            if (
+              !Number.isSafeInteger(subFrame) ||
+              subFrame < 0 ||
+              Math.abs(subFrame - _frameNum) > 240 ||
+              !Number.isSafeInteger(subRi) ||
+              subRi < 0 ||
+              subRi > 1024 ||
+              subCsv.length > 65536
+            ) {
+              return;
+            }
             if (!window._rbPendingSubHashes) window._rbPendingSubHashes = {};
-            window._rbPendingSubHashes[`${subFrame}:${subRi}:${peer.slot}`] = subCsv;
+            const key = `${subFrame}:${subRi}:${peer.slot}`;
+            if (!(key in window._rbPendingSubHashes)) {
+              const keys = Object.keys(window._rbPendingSubHashes);
+              if (keys.length >= 64) delete window._rbPendingSubHashes[keys[0]];
+            }
+            window._rbPendingSubHashes[key] = subCsv;
           }
           return;
         }
@@ -9774,12 +9813,27 @@
           // against our own to localize divergence to a specific region —
           // crucial for finding non-RDRAM determinism gaps that the existing
           // rb-blocks (RDRAM-only) diagnostic can't see.
+          if (!_isValidPlayerSlot(peer.slot) || e.data.length > 65600) return;
           const firstColon = e.data.indexOf(':');
           const secondColon = e.data.indexOf(':', firstColon + 1);
+          if (secondColon < 0) return;
           const checkFrame = parseInt(e.data.slice(firstColon + 1, secondColon), 10);
           const peerRegionsCsv = e.data.slice(secondColon + 1);
+          if (
+            !Number.isSafeInteger(checkFrame) ||
+            checkFrame < 0 ||
+            Math.abs(checkFrame - _frameNum) > 240 ||
+            peerRegionsCsv.length > 65536
+          ) {
+            return;
+          }
           if (!window._rbPendingRegions) window._rbPendingRegions = {};
-          window._rbPendingRegions[`${checkFrame}:${peer.slot}`] = peerRegionsCsv;
+          const key = `${checkFrame}:${peer.slot}`;
+          if (!(key in window._rbPendingRegions)) {
+            const keys = Object.keys(window._rbPendingRegions);
+            if (keys.length >= 64) delete window._rbPendingRegions[keys[0]];
+          }
+          window._rbPendingRegions[key] = peerRegionsCsv;
           return;
         }
         // Host-authoritative delay for rollback mode.
@@ -9989,6 +10043,7 @@
     if (ownsAssembly()) {
       _syncExpected = 0;
       _syncChunks = [];
+      _syncChunksBytes = 0;
       _syncExtras = null;
       _syncChunkSessionId++;
       if (_syncChunkTimeoutTimer) clearTimeout(_syncChunkTimeoutTimer);
@@ -10033,10 +10088,7 @@
         // page that is not slot 0, so a header from any other peer is not
         // one, and is not taken (the same rule as `rb-transport:`). Refused
         // here, the binary chunks after it are dropped as unexpected.
-        if (
-          (e.data.startsWith('sync-start:') || e.data.startsWith('sync-regions-start:')) &&
-          _peers[_remoteSid]?.slot !== 0
-        ) {
+        if (e.data.startsWith('sync-start:') && _peers[_remoteSid]?.slot !== 0) {
           _syncLog(
             `state header refused: from slot=${_peers[_remoteSid]?.slot ?? 'none'} sid=${_remoteSid}, not the host`,
           );
@@ -10059,6 +10111,7 @@
                   `(newest=${_resyncRequestId}) — dropped`,
               );
               _syncChunks = [];
+              _syncChunksBytes = 0;
               _syncExpected = 0;
               return;
             }
@@ -10066,6 +10119,7 @@
               `sync chunks timeout: ${received}/${_syncExpected} chunks, none for ${SYNC_CHUNK_TIMEOUT_MS}ms — requesting socket full sync`,
             );
             _syncChunks = [];
+            _syncChunksBytes = 0;
             _syncExpected = 0;
             _resyncRequestInFlight = false;
             _requestSocketFullResync('sync-chunk-timeout');
@@ -10080,13 +10134,29 @@
         // Guest: incoming state transfer header
         if (e.data.startsWith('sync-start:')) {
           const parts = e.data.split(':');
+          const expected = parseInt(parts[2], 10);
+          if (!Number.isSafeInteger(expected) || expected < 1 || expected > MAX_SYNC_CHUNKS) {
+            _syncLog(`sync-start rejected: invalid expected=${parts[2]} (must be 1..${MAX_SYNC_CHUNKS})`);
+            _syncExpected = 0;
+            _syncChunks = [];
+            _syncChunksBytes = 0;
+            recoveryIdNext = 0;
+            extrasNext = null;
+            syncAnswerIdNext = 0;
+            _syncChunkSessionId++;
+            if (_syncChunkTimeoutTimer) {
+              clearTimeout(_syncChunkTimeoutTimer);
+              _syncChunkTimeoutTimer = null;
+            }
+            _rearmSyncChunkDeadline = null;
+            return;
+          }
           proofForAssembly = _requestIdFrom(Number(parts[5]));
           proofScopeAssembly = _reconnectAnswerScope(_remoteSid);
           _syncFrame = parseInt(parts[1], 10);
-          _syncExpected = parseInt(parts[2], 10);
+          _syncExpected = expected;
           _syncIsFull = parts[3] === '1';
           _syncIsProactive = parts[4] === '1';
-          _syncIsRegions = false;
           _syncRecoveryId = recoveryIdNext;
           recoveryIdNext = 0;
           _syncExtras = extrasNext;
@@ -10095,6 +10165,7 @@
           if (proofForAssembly) _hostNumbersAnswers = true;
           syncAnswerIdNext = 0;
           _syncChunks = [];
+          _syncChunksBytes = 0;
           _syncLastChunkProgressLogAt = 0;
           _syncChunkSessionId++;
           armSyncChunkDeadline();
@@ -10103,33 +10174,26 @@
           );
           return;
         }
-        // Guest: incoming regions patch header — only diverged RDRAM blocks
-        if (e.data.startsWith('sync-regions-start:')) {
-          proofForAssembly = 0;
-          proofScopeAssembly = _reconnectAnswerScope(_remoteSid);
-          const parts = e.data.split(':');
-          _syncFrame = parseInt(parts[1], 10);
-          _syncExpected = parseInt(parts[2], 10);
-          _syncIsFull = true;
-          _syncIsProactive = false;
-          _syncIsRegions = true;
-          _syncRecoveryId = recoveryIdNext;
-          recoveryIdNext = 0;
-          _syncExtras = null;
-          extrasNext = null;
-          _syncAnswerFor = syncAnswerIdNext;
-          syncAnswerIdNext = 0;
-          _syncChunks = [];
-          _syncLastChunkProgressLogAt = 0;
-          _syncChunkSessionId++;
-          armSyncChunkDeadline();
-          _syncLog(`sync-regions-start received: frame=${_syncFrame} expected=${_syncExpected}`);
-          return;
-        }
       }
       // Binary: sync state chunks
       if (e.data instanceof ArrayBuffer) {
         if (_syncExpected > 0) {
+          if (_syncChunksBytes + e.data.byteLength > MAX_SYNC_COMPRESSED_BYTES) {
+            _syncLog(
+              `sync chunks dropped: cumulative ${_syncChunksBytes + e.data.byteLength}B exceeds ${MAX_SYNC_COMPRESSED_BYTES}B cap`,
+            );
+            _syncChunks = [];
+            _syncChunksBytes = 0;
+            _syncExpected = 0;
+            _syncChunkSessionId++;
+            if (_syncChunkTimeoutTimer) {
+              clearTimeout(_syncChunkTimeoutTimer);
+              _syncChunkTimeoutTimer = null;
+            }
+            _rearmSyncChunkDeadline = null;
+            return;
+          }
+          _syncChunksBytes += e.data.byteLength;
           _syncChunks.push(new Uint8Array(e.data));
           const now = performance.now();
           if (
@@ -10392,8 +10456,8 @@
       return;
     }
 
-    // If game is running and not an intentional leave, attempt reconnect
-    if (_phase === PHASE_RUNNING && !peer._intentionalLeave) {
+    // If game is running and not an intentional leave, attempt reconnect (players only)
+    if (_phase === PHASE_RUNNING && !peer._intentionalLeave && !_isSpectator && _isValidPlayerSlot(peer.slot)) {
       // H16: Prevent double-entry when pc.failed and dc.close fire back-to-back
       // (would overwrite peer._reconnectTimeout and launch duplicate reconnects).
       if (peer.reconnecting) return;
@@ -12781,9 +12845,12 @@
           _syncLog(`late-join state rejected: _malloc(${bytes.length}) failed`);
           return;
         }
-        mod.HEAPU8.set(bytes, statePtr);
-        mod._kn_load_state_immediate(statePtr, bytes.length);
-        mod._free(statePtr);
+        try {
+          mod.HEAPU8.set(bytes, statePtr);
+          mod._kn_load_state_immediate(statePtr, bytes.length);
+        } finally {
+          mod._free(statePtr);
+        }
       } else {
         gm.loadState(bytes);
         if (mod?._task_queue_check) mod._task_queue_check();
@@ -13097,9 +13164,17 @@
       _guestVideo.setAttribute('playsinline', '');
 
       const gameDiv = _config?.gameElement || document.getElementById('game');
-      if (gameDiv) {
-        gameDiv.innerHTML = '';
-        gameDiv.appendChild(_guestVideo);
+      if (gameDiv && gameDiv.parentNode) {
+        let overlay = document.getElementById('stream-overlay');
+        if (!overlay) {
+          overlay = document.createElement('div');
+          overlay.id = 'stream-overlay';
+          overlay.style.cssText =
+            'width:100%;max-width:100vw;flex:1 1 0;min-height:0;overflow:hidden;order:1;display:flex;align-items:center;justify-content:center;';
+          gameDiv.parentNode.insertBefore(overlay, gameDiv.nextSibling);
+        }
+        gameDiv.style.display = 'none';
+        overlay.appendChild(_guestVideo);
       } else {
         document.body.appendChild(_guestVideo);
       }
@@ -13555,7 +13630,7 @@
     const frameTimeMs = (_frameNum + 1) * 16.666666666666668;
     let outcome = _runCapturedRunner(frameTimeMs);
 
-    if (outcome === 'stale' && !_manualSchedulerModule) {
+    if (outcome === 'stale' && (!_manualSchedulerModule || !_pendingRunner)) {
       // The runner did not emulate: it was stale (see _runCapturedRunner
       // above) and this peer would otherwise count an unemulated frame —
       // exactly the #62 click-during-match desync. Recapture and re-step
@@ -13881,6 +13956,7 @@
     // too (RB-POST-RB; tools/analyze_match.py compares it with this line).
     _rbPendingPostRollbackHash = rbCheckGameplay;
     _rbReplayLogged = false;
+    _lastReplayRemaining = 0;
     _lastRollbackDoneFrame = _frameNum;
     _resetAudioCallsSinceRb = 0;
     if (tickMod._kn_set_skip_rsp_audio) tickMod._kn_set_skip_rsp_audio(0);
@@ -17360,6 +17436,7 @@
           // that step instead of waiting for the next forward tick.
           _replayOriginalDepth = replayDepth;
           _replayStepsThisRollback = 0;
+          _lastReplayRemaining = tickMod._kn_get_replay_remaining?.() ?? replayDepth;
           // Replay must execute the same RSP/audio task as the original forward
           // frame so rollback advances emulator-side audio state faithfully.
           // We mute at the JS playback boundary in the catchingUp===2 path
@@ -17469,7 +17546,16 @@
             // stays frozen on the last STABLE pre-cascade frame until the
             // entire cascade resolves; the next rollback's last-frame
             // paint does the only visible state update.
-            const isLastReplayStep = _replayOriginalDepth > 0 && _replayStepsThisRollback + 1 >= _replayOriginalDepth;
+            const hasReplayRemaining = typeof tickMod._kn_get_replay_remaining === 'function';
+            const cRemainingBefore = hasReplayRemaining ? tickMod._kn_get_replay_remaining() : -1;
+            if (hasReplayRemaining && cRemainingBefore > _lastReplayRemaining) {
+              // Preemption jumped remaining upward — reset step accounting to match C.
+              _replayStepsThisRollback = 0;
+              _replayOriginalDepth = tickMod._kn_get_replay_depth?.() ?? cRemainingBefore;
+            }
+            const isLastReplayStep = hasReplayRemaining
+              ? cRemainingBefore === 1
+              : _replayOriginalDepth > 0 && _replayStepsThisRollback + 1 >= _replayOriginalDepth;
             if (isLastReplayStep) {
               const cascadeQueued = (tickMod._kn_peek_pending_rollback?.() ?? -1) >= 0;
               if (RB_PAINT_LAST_REPLAY_FRAME && !cascadeQueued) {
@@ -17497,7 +17583,10 @@
             _trainingCapture?.replay(trainingReplayFrame, _frameAdvForC);
             _replayStepsThisRollback++;
             burstSteps++;
-            const replayRemaining = tickMod._kn_get_replay_depth?.() ?? 0;
+            const replayRemaining = hasReplayRemaining
+              ? tickMod._kn_get_replay_remaining()
+              : (tickMod._kn_get_replay_depth?.() ?? 0);
+            if (hasReplayRemaining) _lastReplayRemaining = replayRemaining;
             if (replayRemaining <= 0) {
               replayDone = true;
               break;
@@ -17512,7 +17601,11 @@
           // or (after sustained safe operation) increment the cap for
           // the next rollback.
           _observeReplayTick(performance.now() - burstStart);
-          if (replayDone || (tickMod._kn_get_replay_depth?.() ?? 0) <= 0) {
+          const remainingAfterBurst =
+            typeof tickMod._kn_get_replay_remaining === 'function'
+              ? tickMod._kn_get_replay_remaining()
+              : (tickMod._kn_get_replay_depth?.() ?? 0);
+          if (replayDone || remainingAfterBurst <= 0) {
             _finishCReplay(tickMod);
             if (_ownerRepair) _serviceOwnerRepair(tickMod);
           }
@@ -17522,7 +17615,12 @@
             if (dbg) {
               dbg.style.display = '';
               const rb = tickMod._kn_get_rollback_count?.() ?? 0;
-              const remaining = tickMod._kn_get_replay_depth?.() ?? 0;
+              const remaining =
+                typeof tickMod._kn_get_replay_remaining === 'function'
+                  ? tickMod._kn_get_replay_remaining()
+                  : (tickMod._kn_get_replay_depth?.() ?? 0) > 0
+                    ? Math.max(0, _replayOriginalDepth - _replayStepsThisRollback)
+                    : 0;
               dbg.textContent = `F:${_frameNum} fps:${_fpsCurrent} slot:${_playerSlot} REPLAYING (${remaining} left) rb:${rb}`;
             }
           }
@@ -18515,12 +18613,24 @@
       '  for (var i=0;i<chunks.length;i++){out.set(chunks[i],off);off+=chunks[i].length;}',
       '  return out;',
       '}',
+      'var MAX_DECOMPRESSED_BYTES = ' + MAX_DECOMPRESSED_BYTES + ';',
       'async function decompress(bytes) {',
       '  var ds = new DecompressionStream("gzip");',
-      '  var w = ds.writable.getWriter(); w.write(bytes); w.close();',
-      '  var r = ds.readable.getReader(), chunks = [];',
-      '  while (true) { var res = await r.read(); if (res.value) chunks.push(res.value); if (res.done) break; }',
-      '  var out = new Uint8Array(chunks.reduce(function(a,c){return a+c.length},0)), off=0;',
+      '  var w = ds.writable.getWriter(); w.write(bytes).catch(function(){}); w.close().catch(function(){});',
+      '  var r = ds.readable.getReader(), chunks = [], total = 0;',
+      '  while (true) {',
+      '    var res = await r.read();',
+      '    if (res.value) {',
+      '      total += res.value.length;',
+      '      if (total > MAX_DECOMPRESSED_BYTES) {',
+      '        try { await r.cancel(); } catch (_) {}',
+      '        throw new Error("Decompressed state exceeds " + MAX_DECOMPRESSED_BYTES + " bytes");',
+      '      }',
+      '      chunks.push(res.value);',
+      '    }',
+      '    if (res.done) break;',
+      '  }',
+      '  var out = new Uint8Array(total), off = 0;',
       '  for (var i=0;i<chunks.length;i++){out.set(chunks[i],off);off+=chunks[i].length;}',
       '  return out;',
       '}',
@@ -18540,14 +18650,18 @@
       '      var d = await decompress(msg.data);',
       '      postMessage({id:id, data:d}, [d.buffer]);',
       '    } else if (msg.type === "xor") {',
-      '      var data = msg.data, base = msg.base;',
-      '      var out = new Uint8Array(base.length);',
-      '      var len32 = Math.floor(base.length / 4);',
-      '      var b32 = new Uint32Array(base.buffer, 0, len32);',
-      '      var d32 = new Uint32Array(data.buffer, 0, len32);',
-      '      var o32 = new Uint32Array(out.buffer, 0, len32);',
-      '      for (var i = 0; i < len32; i++) o32[i] = b32[i] ^ d32[i];',
-      '      for (var i = len32 * 4; i < base.length; i++) out[i] = base[i] ^ data[i];',
+      '      var data = msg.data, base = msg.base, len = base.length;',
+      '      var out = new Uint8Array(len);',
+      '      if ((base.byteOffset & 3) === 0 && (data.byteOffset & 3) === 0) {',
+      '        var len32 = len >>> 2;',
+      '        var b32 = new Uint32Array(base.buffer, base.byteOffset, len32);',
+      '        var d32 = new Uint32Array(data.buffer, data.byteOffset, len32);',
+      '        var o32 = new Uint32Array(out.buffer, 0, len32);',
+      '        for (var i = 0; i < len32; i++) o32[i] = b32[i] ^ d32[i];',
+      '        for (var i = len32 * 4; i < len; i++) out[i] = base[i] ^ data[i];',
+      '      } else {',
+      '        for (var i = 0; i < len; i++) out[i] = base[i] ^ data[i];',
+      '      }',
       '      postMessage({id:id, data:out}, [out.buffer]);',
       '    } else if (msg.type === "compress-and-encode") {',
       '      var c2 = await compress(msg.data);',
@@ -18679,20 +18793,30 @@
       const result = await workerPost({ type: 'decompress', data: bytes }, { transfer: false });
       return result.data;
     } catch (e) {
-      if (e?.name === 'AbortError') throw e;
+      if (e?.name === 'AbortError' || e?.message?.includes('Decompressed state exceeds')) throw e;
       // Worker fallback: decompress on main thread
       const ds = new DecompressionStream('gzip');
       const writer = ds.writable.getWriter();
-      writer.write(bytes);
-      writer.close();
+      writer.write(bytes).catch(() => {});
+      writer.close().catch(() => {});
       const reader = ds.readable.getReader();
       const chunks = [];
+      let total = 0;
       while (true) {
         const result2 = await reader.read();
-        if (result2.value) chunks.push(result2.value);
+        if (result2.value) {
+          total += result2.value.length;
+          if (total > MAX_DECOMPRESSED_BYTES) {
+            try {
+              await reader.cancel();
+            } catch (_) {}
+            throw new Error(`Decompressed state exceeds ${MAX_DECOMPRESSED_BYTES} bytes`);
+          }
+          chunks.push(result2.value);
+        }
         if (result2.done) break;
       }
-      const out = new Uint8Array(chunks.reduce((a, c) => a + c.length, 0));
+      const out = new Uint8Array(total);
       let offset = 0;
       for (let i = 0; i < chunks.length; i++) {
         out.set(chunks[i], offset);
@@ -18742,7 +18866,7 @@
       const result = await workerPost({ type: 'decode-and-decompress', data: b64 });
       return result.data;
     } catch (e) {
-      if (e?.name === 'AbortError') throw e;
+      if (e?.name === 'AbortError' || e?.message?.includes('Decompressed state exceeds')) throw e;
       // Fallback: main thread
       const compressed = base64ToUint8(b64);
       return decompressState(compressed);
@@ -19795,7 +19919,6 @@
     frame,
     isFull,
     isProactive,
-    isRegions,
     wireSize,
     source,
     answerFor = 0,
@@ -19805,7 +19928,7 @@
     extras = null,
   }) {
     if (_checkpoint?.busy || frame < _checkpointFloor) return;
-    if (!isFull || isRegions || isProactive) proofFor = 0;
+    if (!isFull || isProactive) proofFor = 0;
     // Recheck after async legacy XOR too: a newer recovery can finish while
     // an older ordinary/socket payload is still decoding. A strictly newer
     // ordinary frame remains useful; equal/older frames cannot erase its ACK.
@@ -19813,25 +19936,9 @@
       _checkpoint?.busy ||
       frame < _checkpointFloor ||
       (recoveryId
-        ? !isFull ||
-          isRegions ||
-          recoveryId <= _lastAppliedRecoveryId ||
-          recoveryId < (_pendingResyncState?.recoveryId ?? 0)
+        ? !isFull || recoveryId <= _lastAppliedRecoveryId || recoveryId < (_pendingResyncState?.recoveryId ?? 0)
         : (_pendingResyncState?.recoveryId ?? 0) > 0 && frame <= _pendingResyncState.frame);
     if (supersededRecovery()) return;
-    // Regions patch: decompress directly, buffer for apply — no delta chain.
-    if (isRegions) {
-      if (_endsResyncRequest(answerFor)) _resyncRequestInFlight = false;
-      if (frame < _lastAppliedSyncHostFrame || (frame === _lastAppliedSyncHostFrame && !recoveryId)) {
-        _syncLog(`regions sync discarded: stale frame=${frame} <= lastApplied=${_lastAppliedSyncHostFrame}`);
-        if (!_answersAnOlderRequest(answerFor)) _clearLifecycleResyncGuard('regions sync stale');
-        return;
-      }
-      if (_keepsAwaitedAnswer(answerFor, frame)) return;
-      _stageGuestRecovery({ bytes: decompressed, frame, isRegions: true, answerFor });
-      _syncLog(`regions resync ready: ${Math.round(wireSize / 1024)}KB wire frame=${frame}`);
-      return;
-    }
 
     let fullBytes;
     if (isFull) {
@@ -19859,13 +19966,37 @@
         return;
       }
       const xorBase = _lastSyncState;
-      const xorResult = await workerPost({ type: 'xor', data: decompressed, base: xorBase });
+      const xorMainThread = (data, base) => {
+        const len = base.length;
+        const out = new Uint8Array(len);
+        if (base.buffer && data.buffer && (base.byteOffset & 3) === 0 && (data.byteOffset & 3) === 0) {
+          const len32 = len >>> 2;
+          const b32 = new Uint32Array(base.buffer, base.byteOffset, len32);
+          const d32 = new Uint32Array(data.buffer, data.byteOffset, len32);
+          const o32 = new Uint32Array(out.buffer, 0, len32);
+          for (let i = 0; i < len32; i++) o32[i] = b32[i] ^ d32[i];
+          for (let i = len32 * 4; i < len; i++) out[i] = base[i] ^ data[i];
+        } else {
+          for (let i = 0; i < len; i++) out[i] = base[i] ^ data[i];
+        }
+        return out;
+      };
+      if (typeof _syncWorkerFailed !== 'undefined' && _syncWorkerFailed) {
+        fullBytes = xorMainThread(decompressed, xorBase);
+      } else {
+        try {
+          const xorResult = await workerPost({ type: 'xor', data: decompressed, base: xorBase }, { transfer: false });
+          fullBytes = xorResult.data;
+        } catch (err) {
+          if (err?.name === 'AbortError') throw err;
+          fullBytes = xorMainThread(decompressed, xorBase);
+        }
+      }
       if (typeof _lastSyncState !== 'undefined' && _lastSyncState === xorBase) {
         try {
           _lastSyncState = null;
         } catch (_) {}
       }
-      fullBytes = xorResult.data;
     }
 
     if (supersededRecovery() || (answerScope && !_reconnectAnswerScopeCurrent(answerScope))) return;
@@ -19920,6 +20051,7 @@
       offset += chunk.length;
     }
     _syncChunks = [];
+    _syncChunksBytes = 0;
     _syncExpected = 0;
     const recoveryId = _syncRecoveryId;
     _syncRecoveryId = 0;
@@ -19928,8 +20060,6 @@
     const frame = _syncFrame;
     const isFull = _syncIsFull;
     const isProactive = _syncIsProactive;
-    const isRegions = _syncIsRegions;
-    _syncIsRegions = false;
     const answerFor = _syncAnswerFor;
     _syncAnswerFor = 0;
 
@@ -19944,7 +20074,6 @@
           frame,
           isFull,
           isProactive,
-          isRegions,
           wireSize: assembled.length,
           source: 'dc',
           recoveryId,
@@ -20703,7 +20832,11 @@
     _consecutiveResyncs = 0;
     _syncCheckInterval = _syncBaseInterval;
     _syncChunks = [];
+    _syncChunksBytes = 0;
     _syncExpected = 0;
+    _replayStepsThisRollback = 0;
+    _replayOriginalDepth = 0;
+    _lastReplayRemaining = 0;
     _syncExtras = null;
     if (_syncChunkTimeoutTimer) {
       clearTimeout(_syncChunkTimeoutTimer);
@@ -20789,8 +20922,12 @@
     stopSpectatorCapture();
     if (_guestVideo) {
       _guestVideo.srcObject = null;
-      if (_guestVideo.parentNode) _guestVideo.parentNode.removeChild(_guestVideo);
+      const streamOverlay = document.getElementById('stream-overlay');
+      if (streamOverlay) streamOverlay.remove();
+      else if (_guestVideo.parentNode) _guestVideo.parentNode.removeChild(_guestVideo);
       _guestVideo = null;
+      const gameDiv = _config?.gameElement || document.getElementById('game');
+      if (gameDiv) gameDiv.style.display = '';
     }
 
     // Remove socket listeners
@@ -21231,7 +21368,7 @@
         correctPredictions: m._kn_get_correct_predictions(),
         maxDepth: m._kn_get_max_depth(),
         frame: m._kn_get_frame(),
-        debugLog: m._kn_get_debug_log ? window.UTF8ToString(m._kn_get_debug_log()) : null,
+        debugLog: m._kn_get_debug_log && m.UTF8ToString ? m.UTF8ToString(m._kn_get_debug_log()) : null,
       };
     },
     isCRollback: () => _useCRollback,

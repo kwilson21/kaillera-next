@@ -94,3 +94,39 @@ test('a cancelled preparation or loader cannot complete or fail the next boot', 
   third.resolve();
   boot.cancel();
 });
+
+test('a throwing metadataFailed callback does not wedge boot in preparing or reject unhandled', async () => {
+  const boot = startEmulatorBoot(10, 50);
+  const loaded = deferred<void>();
+  let callbackCalled = false;
+  assert.ok(
+    boot.start(
+      () => Promise.reject(new Error('metadata unreachable')),
+      async () => {
+        loaded.resolve();
+      },
+      () => {
+        callbackCalled = true;
+        throw new Error('metadataFailed boom');
+      },
+      unexpected,
+    ),
+  );
+  await loaded.promise;
+  assert.equal(callbackCalled, true);
+  // Allow the post-load cancel() to run and verify boot returned to idle.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const second = deferred<void>();
+  assert.ok(
+    boot.start(
+      () => undefined,
+      async () => {
+        second.resolve();
+      },
+      unexpected,
+      unexpected,
+    ),
+  );
+  await second.promise;
+  boot.cancel();
+});

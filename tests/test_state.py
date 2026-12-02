@@ -199,7 +199,13 @@ def test_lifespan_restores_after_database_startup_and_closes_storage(monkeypatch
 
     store = AsyncMock()
     monkeypatch.setenv("REDIS_URL", "redis://localhost")
-    monkeypatch.setattr(aioredis, "from_url", lambda url, *, decode_responses: store)
+    monkeypatch.setattr(
+        aioredis,
+        "from_url",
+        lambda url, *, decode_responses, socket_connect_timeout, socket_timeout: (
+            store if (decode_responses and socket_connect_timeout == 3 and socket_timeout == 3) else None
+        ),
+    )
     monkeypatch.setattr(state, "_redis", None)
     monkeypatch.setattr(main, "rooms", {})
     monkeypatch.setattr(main, "restore_member_reservations", AsyncMock())

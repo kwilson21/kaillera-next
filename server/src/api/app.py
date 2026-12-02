@@ -205,7 +205,12 @@ _VALID_EVENT_TYPES = {
     # replace it (web/src/resync-request.ts, compared in netplay-rollback.js).
     "resync-disagree",
 }
-_ADMIN_EVENT_TYPES = _VALID_EVENT_TYPES | {"wake-time"}
+_ADMIN_EVENT_TYPES = _VALID_EVENT_TYPES | {
+    "wake-time",
+    "server_disconnect",
+    "server_game_started",
+    "server_game_ended",
+}
 
 _FEEDBACK_CONTEXT_MAX = 4096  # 4KB max for context JSON
 
@@ -233,7 +238,10 @@ async def cleanup_old_data(training: TrainingStore | None = None) -> None:
             log.warning("Retention sweep error: %s", e)
         if training is not None:
             try:
-                await training.sweep()
+                for _ in range(10):  # up to 2,000 chunks per pass
+                    swept = await training.sweep()
+                    if not isinstance(swept, int) or swept < 200:
+                        break
             except Exception as e:
                 log.warning("Input training retention sweep failed: %s", e)
         passes += 1
@@ -564,14 +572,13 @@ _WORKER_CORE_PATHS = [
 ]
 _core_info_cache: dict | None = None
 _core_info_mtime: tuple = ()
-_NEURAL_PREDICTOR_SHA256 = "0262488fe0eb4da410cef97aeadc9c10e302e00b627debc47c5c7de20798799e"
-_NEURAL_PREDICTOR_BYTES = 692 * 4
 
 
 def _neural_predictor_model() -> str | None:
     from src.neural_predictor import get_neural_predictor_model
 
-    return get_neural_predictor_model(expected_env_sha256=_NEURAL_PREDICTOR_SHA256)
+    expected_sha256 = os.environ.get("KN_ROLLBACK_NEURAL_MODEL_SHA256", "").strip() or None
+    return get_neural_predictor_model(expected_env_sha256=expected_sha256)
 
 
 def _compute_core_info() -> dict:
@@ -608,34 +615,57 @@ def _compute_core_info() -> dict:
     }
 
 
+def _core_stat_key(path: str) -> tuple[int, int, int]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return (0, 0, 0)
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def _get_core_info() -> dict:
-    """Returns cached core info. Frozen after first compute in production;
-    recomputes on mtime change in dev."""
+    """Returns cached core info, recomputing only when any core file's stat changes."""
     global _core_info_cache, _core_info_mtime
-    if _core_info_cache is not None and _is_production():
-        return _core_info_cache
-    mtime = tuple(os.stat(p).st_mtime if os.path.exists(p) else 0.0 for p in _WORKER_CORE_PATHS)
-    if _core_info_cache is None or mtime != _core_info_mtime:
+    stat_key = tuple(_core_stat_key(p) for p in _WORKER_CORE_PATHS)
+    if _core_info_cache is None or stat_key != _core_info_mtime:
         _core_info_cache = _compute_core_info()
-        _core_info_mtime = mtime
+        _core_info_mtime = stat_key
     return _core_info_cache
 
 
-def _serve_core_file(path: Path, digest: str, media_type: str) -> Response:
-    if not digest:
-        if not path.is_file():
-            raise HTTPException(404, "Core unavailable")
-        return FileResponse(path, media_type=media_type)
-    if not re.fullmatch(r"[0-9a-f]{16}", digest):
+def _serve_core_file(
+    path: Path,
+    digest: str,
+    media_type: str,
+    *,
+    method: str = "GET",
+    expected_digest: str | None = None,
+) -> Response:
+    if digest and not re.fullmatch(r"[0-9a-f]{16}", digest):
         raise HTTPException(404, "Unknown core file")
     try:
-        data = path.read_bytes()
-    except FileNotFoundError:
+        st = path.stat()
+    except OSError:
         raise HTTPException(404, "Core unavailable") from None
-    # Hash the very buffer we send, including if a file changes during boot.
-    if hashlib.sha256(data).hexdigest()[:16] != digest:
-        raise HTTPException(409, "Core changed; reload to get the current version")
-    return Response(data, media_type=media_type)
+    if not path.is_file():
+        raise HTTPException(404, "Core unavailable")
+    if digest:
+        if expected_digest is not None:
+            if expected_digest != digest:
+                raise HTTPException(409, "Core changed; reload to get the current version")
+        else:
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                raise HTTPException(404, "Core unavailable") from None
+            if hashlib.sha256(data).hexdigest()[:16] != digest:
+                raise HTTPException(409, "Core changed; reload to get the current version")
+            if method == "HEAD":
+                return Response(status_code=200, media_type=media_type, headers={"content-length": str(len(data))})
+            return Response(data, media_type=media_type)
+    if method == "HEAD":
+        return Response(status_code=200, media_type=media_type, headers={"content-length": str(st.st_size)})
+    return FileResponse(path, media_type=media_type)
 
 
 class CacheBustMiddleware:
@@ -899,8 +929,16 @@ def create_app(lifespan=None) -> FastAPI:
 
     @app.api_route("/api/core-archive/{h}", methods=["GET", "HEAD"])
     @app.api_route(f"/{_CORE_RELATIVE_PATH}", methods=["GET", "HEAD"])
-    def core_archive(h: str = "") -> Response:
-        return _serve_core_file(Path(_core_path), h, "application/octet-stream")
+    def core_archive(request: Request, h: str = "") -> Response:
+        info = _get_core_info()
+        expected = info.get("hash") if info.get("available") else None
+        return _serve_core_file(
+            Path(_core_path),
+            h,
+            "application/octet-stream",
+            method=request.method,
+            expected_digest=expected,
+        )
 
     @app.api_route("/api/core-worker/{h}/{name}", methods=["GET", "HEAD"])
     @app.api_route("/static/ejs/cores/mupen64plus_next_libretro.js", methods=["GET", "HEAD"])
@@ -913,15 +951,22 @@ def create_app(lifespan=None) -> FastAPI:
         }
         if name not in types:
             raise HTTPException(404, "Unknown core file")
+        info = _get_core_info()
         digest = ""
+        expected = info.get("workerFiles", {}).get(name) if info.get("available") else None
         if h:
-            info = _get_core_info()
             if h != info.get("workerHash"):
                 raise HTTPException(409, "Worker build changed")
-            digest = info["workerFiles"].get(name)
+            digest = expected or ""
             if not digest:
                 raise HTTPException(404, "Core unavailable")
-        return _serve_core_file(Path(_core_path).with_name(name), digest, types[name])
+        return _serve_core_file(
+            Path(_core_path).with_name(name),
+            digest,
+            types[name],
+            method=request.method,
+            expected_digest=expected,
+        )
 
     # Older EJS loaders still consult buildStart as their cache version.
     @app.get("/static/ejs/cores/reports/{core_name}.json")
@@ -990,7 +1035,7 @@ def create_app(lifespan=None) -> FastAPI:
     @app.post("/api/input-training/withdraw")
     async def withdraw_training_consent(receipt: str = Depends(_training_receipt)) -> Response:
         try:
-            await training_consent.withdraw_consent(receipt)
+            await training_consent.withdraw_consent(receipt, create_tombstone=training_consent.enabled())
         except ValueError:
             raise HTTPException(401, "Invalid training consent receipt") from None
         return Response(status_code=204)
@@ -1312,18 +1357,22 @@ def create_app(lifespan=None) -> FastAPI:
         mode = canonical_game_mode(str(data.get("mode", ""))[:16])
         epoch = str(data.get("epoch", ""))[:64]
 
-        # Newest entries win, as in the Socket.IO handler.
-        entries = _session_log_entries(data.get("entries", []), _SESSION_LOG_HTTP_MAX)
-        audit_epoch, audit_entries = _session_log_audit(data.get("audit"))
+        def _sanitize_http_flush() -> tuple[list, str, list, str, str]:
+            # Newest entries win, as in the Socket.IO handler.
+            entries = _session_log_entries(data.get("entries", []), _SESSION_LOG_HTTP_MAX)
+            audit_epoch, audit_entries = _session_log_audit(data.get("audit"))
 
-        summary = _sanitize_log_blob(data.get("summary", {}) if isinstance(data.get("summary"), dict) else {})
-        # context carries an older client's whole inputAudit, capped to fit
-        # a D1 row as in the Socket.IO handler. Current clients send audit
-        # deltas in `audit` instead.
-        context_str = _session_log_context(data.get("context"), data.get("inputAudit"))
-        summary_str = json.dumps(summary) if isinstance(summary, dict) else "{}"
-        if len(summary_str) > 4096:
-            summary_str = "{}"
+            summary = _sanitize_log_blob(data.get("summary", {}) if isinstance(data.get("summary"), dict) else {})
+            # context carries an older client's whole inputAudit, capped to fit
+            # a D1 row as in the Socket.IO handler. Current clients send audit
+            # deltas in `audit` instead.
+            context_str = _session_log_context(data.get("context"), data.get("inputAudit"))
+            summary_str = json.dumps(summary) if isinstance(summary, dict) else "{}"
+            if len(summary_str) > 4096:
+                summary_str = "{}"
+            return entries, audit_epoch, audit_entries, context_str, summary_str
+
+        entries, audit_epoch, audit_entries, context_str, summary_str = await asyncio.to_thread(_sanitize_http_flush)
 
         hashed_ip = ip_hash(_client_ip(request))
         acks = await db.append_session_flush(
@@ -1380,6 +1429,20 @@ def create_app(lifespan=None) -> FastAPI:
         meta = data.get("meta", {})
         if not isinstance(meta, dict) or len(json.dumps(meta)) > 2048:
             raise HTTPException(status_code=400, detail="Meta too large")
+        raw_slot = data.get("slot")
+        if raw_slot is None:
+            slot: int | None = None
+        elif not isinstance(raw_slot, bool) and isinstance(raw_slot, int) and -1 <= raw_slot <= 3:
+            slot = None if raw_slot == -1 else raw_slot
+        else:
+            raise HTTPException(status_code=400, detail="Invalid slot")
+        raw_ua = data.get("ua", "")
+        if raw_ua is None:
+            ua = ""
+        elif isinstance(raw_ua, str):
+            ua = raw_ua[:512]
+        else:
+            raise HTTPException(status_code=400, detail="Invalid user agent")
         # Always bind stored room to the token-authenticated query param, never
         # the unvalidated JSON body (prevents cross-room timeline poisoning).
         room = request.query_params.get("room", "")[:32]
@@ -1390,9 +1453,9 @@ def create_app(lifespan=None) -> FastAPI:
                 "message": msg,
                 "meta": json.dumps(meta),
                 "room": room,
-                "slot": data.get("slot"),
+                "slot": slot,
                 "ip_hash": hashed_ip,
-                "user_agent": data.get("ua", ""),
+                "user_agent": ua,
             }
         )
         log.info("Client event: %s room=%s msg=%s id=%d", evt_type, room, msg[:100], row_id)
@@ -1404,11 +1467,10 @@ def create_app(lifespan=None) -> FastAPI:
             and 0 < len(match_id) <= 64
             and await db.match_accepts_uploads(match_id, room)
         ):
-            slot = data.get("slot")
             reason = {
                 "signal": f"client-{evt_type}",
                 "count": 1,
-                "slot": slot if isinstance(slot, int) and not isinstance(slot, bool) else None,
+                "slot": slot,
                 "detail": msg[:200],
             }
             try:
@@ -1606,7 +1668,7 @@ def create_app(lifespan=None) -> FastAPI:
             "session_log_count": session_log_count,
             "client_event_count": client_event_count,
             "feedback_count": feedback_count,
-            "retention_days": int(os.environ.get("LOG_RETENTION_DAYS", "7")),
+            "retention_days": retention.window_days("LOG_RETENTION_DAYS", 7),
         }
 
     # ── Admin session logs API ───────────────────────────────────────────
@@ -1663,7 +1725,7 @@ def create_app(lifespan=None) -> FastAPI:
         if has_desyncs == "true":
             matching = matching.where(db.json_field(SessionLog.summary, "$.desyncs") > 0)
         if player_name:
-            matching = matching.where(SessionLog.player_name.like(f"%{player_name}%"))
+            matching = matching.where(SessionLog.player_name.contains(player_name, autoescape=True))
 
         total = await db.count(matching)
         visual_count = (

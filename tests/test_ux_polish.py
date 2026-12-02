@@ -110,36 +110,35 @@ def test_dump_logs_hidden_from_toolbar(page, server_url):
 
 
 def test_loading_timeout_message(page, server_url):
-    """Loading overlay shows reassurance after 15s timeout."""
+    """showGameLoading() shows the loading overlay and updates text after its 15s timer."""
     page.goto(f"{server_url}/play.html?room=UX003{_R}&host=1&name=Host")
     page.wait_for_function(
-        "document.getElementById('game-loading') !== null", timeout=10000
+        "typeof window.knShowGameLoading === 'function' && document.getElementById('game-loading') !== null",
+        timeout=10000,
     )
 
-    # Manually show the loading overlay and fast-forward the timeout
-    page.evaluate("""
-        // Show loading overlay
-        const el = document.getElementById('game-loading');
-        el.classList.remove('hidden');
-        const text = document.getElementById('game-loading-text');
-        text.textContent = 'Loading...';
-        // Set gameRunning so the 30s connection timeout doesn't interfere
-        window._testGameRunning = true;
-    """)
-
-    expect(page.locator("#game-loading")).to_be_visible()
-    expect(page.locator("#game-loading-text")).to_contain_text("Loading...")
-
-    # Fast-forward: trigger the timeout callback manually
-    # The showGameLoading sets a 15s timeout — we simulate it firing
-    page.evaluate("""
-        const text = document.getElementById('game-loading-text');
-        const el = document.getElementById('game-loading');
-        if (text && !el.classList.contains('hidden')) {
-            text.textContent = 'Still loading — this can take a moment on first boot...';
+    scheduled_delay = page.evaluate("""() => {
+        const origSetTimeout = window.setTimeout;
+        let captured = null;
+        window.setTimeout = (fn, delay, ...args) => {
+            if (delay === 15000) {
+                captured = { fn, delay, args };
+            }
+            return origSetTimeout.call(window, fn, delay, ...args);
+        };
+        try {
+            window.knShowGameLoading();
+        } finally {
+            window.setTimeout = origSetTimeout;
         }
-    """)
+        window.__capturedLoadingTimer = captured;
+        return captured ? captured.delay : null;
+    }""")
 
+    assert scheduled_delay == 15000, f"Expected 15000ms loading timeout, got {scheduled_delay}"
+    expect(page.locator("#game-loading")).to_be_visible()
+
+    page.evaluate("() => window.__capturedLoadingTimer.fn(...window.__capturedLoadingTimer.args)")
     expect(page.locator("#game-loading-text")).to_contain_text("Still loading")
 
 

@@ -1033,6 +1033,7 @@ def test_readmitted_slot_zero_can_report_after_owner_transfer_but_cannot_end(mon
     room.status, room.mode, room.match_id = "playing", "rollback", "match-1"
     room.players["pid-next"] = {"socketId": "sid-next-owner", "playerName": "Next owner"}
     room.slots[1] = "pid-next"
+    room.match_participants = {0: "pid-host", 1: "pid-next"}
     _sid_to_room["sid-next-owner"] = ("ROOM1", "pid-next", False)
     monkeypatch.setattr(signaling, "_sid_host", dict.fromkeys(("sid-next-owner", "sid-returned"), "example.test"))
     monkeypatch.setattr(signaling, "_room_lock", asyncio.Lock())
@@ -1053,6 +1054,7 @@ def test_readmitted_slot_zero_can_report_after_owner_transfer_but_cannot_end(mon
                     "extra": {
                         "sessionid": "ROOM1",
                         "persistentId": "pid-host",
+                        "reconnectToken": signaling.make_reconnect_token("ROOM1", "pid-host"),
                         "resume": True,
                         "slot": 0,
                         "matchId": "match-1",

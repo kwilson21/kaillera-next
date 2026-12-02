@@ -668,3 +668,550 @@ def test_review_fixes_rom_signal_owner_only_forbidden_pid_and_og_card_gen(monkey
     before = og_card._forget_gen
     og_card.forget("SOME_ROOM")
     assert og_card._forget_gen == before + 1
+
+
+# ── Audit v2: H7–H12, M1–M8, Low & Docker/Deploy regressions ────────────────
+
+
+def test_v2_h7_classify_match_and_sweep_auto_flag_and_populate_diagnosis(tmp_path, monkeypatch):
+    """H7: Lightweight classifier auto-flags issues and populates match_metrics.gameplay_diagnosis."""
+    import json
+
+    from src import db, retention
+    from src.blobstore import LocalBlobStore
+
+    monkeypatch.setenv("LOG_RETENTION_DAYS", "7")
+    monkeypatch.setenv("FLAGGED_STALE_DAYS", "180")
+
+    async def scenario():
+        await db.init_db(str(tmp_path / "h7.db"), blobs=LocalBlobStore(tmp_path / "blobs"))
+        try:
+            await db.register_match("m-desync", "ROOM1")
+            await db.append_session_flush(
+                {
+                    "match_id": "m-desync",
+                    "room": "ROOM1",
+                    "slot": 0,
+                    "player_name": "P0",
+                    "mode": "rollback",
+                    "epoch": "e0",
+                    "summary": json.dumps({"frames": 600, "duration_sec": 10.0, "rollback": {"rollbacks": 3}}),
+                    "entries": [
+                        {
+                            "seq": 0,
+                            "f": 300,
+                            "msg": "RB-CHECK f=300 MISMATCH peer=0x2 local=0x1 lastGood=280 slot=1",
+                        },
+                        {"seq": 1, "f": 320, "msg": "TICK-STUCK severity=warn f=320 stuckMs=5000"},
+                    ],
+                }
+            )
+            await db.append_session_flush(
+                {
+                    "match_id": "m-desync",
+                    "room": "ROOM1",
+                    "slot": 1,
+                    "player_name": "P1",
+                    "mode": "rollback",
+                    "epoch": "e1",
+                    "summary": json.dumps({"frames": 600, "duration_sec": 10.0, "rollback": {"rollbacks": 2}}),
+                    "entries": [
+                        {
+                            "seq": 0,
+                            "f": 300,
+                            "msg": "RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 lastGood=280 slot=0",
+                        },
+                    ],
+                }
+            )
+            # Age past 7-day normal retention window without flagging yet:
+            # retention.sweep() must classify BEFORE mark_expired() so the desynced match is saved.
+            await db.execute_write(
+                "UPDATE match_retention SET created_at = datetime('now', '-8 days'),"
+                " ended_at = datetime('now', '-8 days') WHERE match_id = 'm-desync'",
+                (),
+            )
+            await retention.sweep(include_unregistered=False)
+
+            ret_rows = await db.query("SELECT tier, flag_reasons FROM match_retention WHERE match_id = 'm-desync'", ())
+            assert len(ret_rows) == 1
+            assert ret_rows[0]["tier"] == "flagged"
+            signals = {r["signal"] for r in json.loads(ret_rows[0]["flag_reasons"])}
+            assert {"RB-CHECK-MISMATCH", "TICK-STUCK"} <= signals
+
+            metric_rows = await db.query(
+                "SELECT mismatch_count, first_divergence_frame, last_clean_frame, rollbacks, gameplay_diagnosis"
+                " FROM match_metrics WHERE match_id = 'm-desync'",
+                (),
+            )
+            assert len(metric_rows) == 1
+            m = metric_rows[0]
+            assert m["mismatch_count"] == 2
+            assert m["first_divergence_frame"] == 300
+            assert m["last_clean_frame"] == 280
+            assert m["rollbacks"] == 5
+            assert "Gameplay hashes differed at compared frame 300." in m["gameplay_diagnosis"]
+            assert "P0 and P1 logged reversed local and remote hash values" in m["gameplay_diagnosis"]
+        finally:
+            await db.close_db()
+
+    _run(scenario())
+
+
+def test_v2_h8_readmit_dropped_player_blocks_stranger_and_non_live_room(monkeypatch):
+    """H8: Strangers/spectators cannot hijack free slots via resume; open-room resume requires live room."""
+    from src.api import signaling
+    from src.api.payloads import JoinRoomPayload, OpenRoomPayload
+
+    monkeypatch.setattr(signaling, "rooms", {})
+    monkeypatch.setattr(signaling, "_sid_to_room", {})
+    monkeypatch.setattr(signaling, "_sid_host", {"sid-host": "example"})
+
+    room = signaling.Room(owner="sid-host", room_name="Test", game_id="ssb64", password=None, max_players=4)
+    room.players["pid-host"] = {"socketId": "sid-host", "playerName": "Host"}
+    room.slots[0] = "pid-host"
+    room.status = "playing"
+    room.match_id = "match-live"
+    room.match_participants = {0: "pid-host", 1: "pid-dropped"}
+    signaling.rooms["ROOM1"] = room
+    signaling._sid_to_room["sid-host"] = ("ROOM1", "pid-host", False)
+
+    async def scenario():
+        with (
+            patch.object(signaling.sio, "emit", new=AsyncMock()),
+            patch.object(signaling.sio, "enter_room", new=AsyncMock()),
+            patch.object(signaling.state, "save_room", new=AsyncMock()),
+            patch.object(signaling.db, "reopen_session", new=AsyncMock()),
+        ):
+            # 1. Stranger tries to hijack empty slot 2 (never a participant) with empty token -> refused
+            err, ack = await signaling._join_room_locked(
+                "sid-attacker",
+                JoinRoomPayload(
+                    extra={
+                        "sessionid": "ROOM1",
+                        "persistentId": "pid-attacker",
+                        "matchId": "match-live",
+                        "slot": 2,
+                        "resume": True,
+                        "reconnectToken": "",
+                    }
+                ),
+            )
+            assert err == signaling.NOT_IN_ROOM and ack is None
+            assert 2 not in room.slots
+
+            # 2. Attacker impersonating pid-dropped in slot 1 WITHOUT valid reconnectToken -> refused
+            err, ack = await signaling._join_room_locked(
+                "sid-attacker",
+                JoinRoomPayload(
+                    extra={
+                        "sessionid": "ROOM1",
+                        "persistentId": "pid-dropped",
+                        "matchId": "match-live",
+                        "slot": 1,
+                        "resume": True,
+                        "reconnectToken": "forged",
+                    }
+                ),
+            )
+            assert err == signaling.NOT_IN_ROOM and ack is None
+            assert 1 not in room.slots
+
+            # 3. Non-participant with a valid token for ROOM1 still cannot take slot 2 -> refused
+            err, ack = await signaling._join_room_locked(
+                "sid-spec",
+                JoinRoomPayload(
+                    extra={
+                        "sessionid": "ROOM1",
+                        "persistentId": "pid-spec",
+                        "matchId": "match-live",
+                        "slot": 2,
+                        "resume": True,
+                        "reconnectToken": signaling.make_reconnect_token("ROOM1", "pid-spec"),
+                    }
+                ),
+            )
+            assert err == signaling.NOT_IN_ROOM and ack is None
+
+            # 4. open-room resume against a non-live (zombie) room is refused even with valid token
+            signaling._sid_host.clear()
+            room.slots.clear()
+            room.players.clear()
+            err = await signaling._open_room_locked(
+                "sid-host-2",
+                OpenRoomPayload(
+                    extra={
+                        "sessionid": "ROOM1",
+                        "persistentId": "pid-host",
+                        "matchId": "match-live",
+                        "slot": 0,
+                        "resume": True,
+                        "reconnectToken": signaling.make_reconnect_token("ROOM1", "pid-host"),
+                    }
+                ),
+            )
+            assert err == signaling.NOT_IN_ROOM
+
+    _run(scenario())
+
+
+def test_v2_h9_claim_slot_rejects_slot_at_or_above_max_players(monkeypatch):
+    """H9: Spectators cannot claim slot >= room.max_players."""
+    from src.api import signaling
+    from src.api.payloads import ClaimSlotPayload
+
+    room = signaling.Room(owner="sid-host", room_name="2P", game_id="ssb64", password=None, max_players=2)
+    room.players["pid-host"] = {"socketId": "sid-host", "playerName": "Host"}
+    room.players["pid-p2"] = {"socketId": "sid-p2", "playerName": "P2"}
+    room.slots = {0: "pid-host", 1: "pid-p2"}
+    room.spectators["pid-spec"] = {"socketId": "sid-spec", "playerName": "Spec"}
+    monkeypatch.setattr(signaling, "rooms", {"ROOM2P": room})
+    monkeypatch.setattr(signaling, "_sid_to_room", {"sid-spec": ("ROOM2P", "pid-spec", True)})
+
+    err = _run(signaling._claim_slot_locked("sid-spec", ClaimSlotPayload(slot=2)))
+    assert err == "Invalid slot"
+    assert 2 not in room.slots
+    assert "pid-spec" in room.spectators
+
+
+def test_v2_h10_training_upload_releases_room_lock_across_publish(tmp_path, monkeypatch):
+    """H10: _training_upload must not hold global _room_lock across store.publish()."""
+    from src import db, known_roms, training_capture, training_consent
+    from src.api import signaling
+    from src.blobstore import LocalBlobStore
+    from src.training_store import TrainingStore
+
+    rom = next(sha for sha, meta in known_roms.catalog().items() if meta["game_id"] == "ssb64")
+    host_receipt = "33" * 32
+    room = signaling.Room(
+        owner="host",
+        room_name="LockTest",
+        game_id="ssb64",
+        password=None,
+        max_players=4,
+        players={
+            "h": {"socketId": "host", "playerName": "Host"},
+            "g": {"socketId": "guest", "playerName": "Guest"},
+        },
+        slots={0: "h", 1: "g"},
+        status="playing",
+        mode="rollback",
+        rom_hash=rom,
+        match_id="12345678-1234-4123-8123-1234567890ab",
+    )
+    store = TrainingStore(LocalBlobStore(tmp_path / "training"))
+    lock = asyncio.Lock()
+    monkeypatch.setenv("KN_INPUT_TRAINING_ENABLED", "1")
+    monkeypatch.setattr(signaling, "rooms", {"LOCK1": room})
+    monkeypatch.setattr(signaling, "_sid_to_room", {"host": ("LOCK1", "h", False), "guest": ("LOCK1", "g", False)})
+    monkeypatch.setattr(signaling, "_room_lock", lock)
+    monkeypatch.setattr(signaling, "check", lambda _sid, _ev: True)
+    monkeypatch.setattr(training_capture, "store", store)
+
+    lock_was_held_during_publish = None
+    real_publish = store.publish
+
+    async def observing_publish(staged):
+        nonlocal lock_was_held_during_publish
+        lock_was_held_during_publish = lock.locked()
+        return await real_publish(staged)
+
+    monkeypatch.setattr(store, "publish", observing_publish)
+
+    async def scenario():
+        await db.init_db(str(tmp_path / "h10.db"))
+        try:
+            assert await training_consent.grant_consent(host_receipt, 0, 1)
+            seg = await signaling.training_segment(
+                "host",
+                {
+                    "matchId": room.match_id,
+                    "receipt": host_receipt,
+                    "revision": 1,
+                    "epoch": "aa" * 16,
+                    "firstTag": 10,
+                    "build": "test-build",
+                },
+            )
+            assert seg is not None
+            ack = await signaling.training_owner_chunk(
+                "host",
+                {
+                    "segment": seg["segment"],
+                    "sequence": 0,
+                    "firstTag": 10,
+                    "lastTag": 10,
+                    "frames": [{"buttons": 0, "lx": 0, "ly": 0, "cx": 0, "cy": 0}],
+                },
+            )
+            assert ack == {"status": "saved"}
+            assert lock_was_held_during_publish is False
+        finally:
+            await db.close_db()
+
+    _run(scenario())
+
+
+def test_v2_h11_neural_predictor_env_override_and_warning(monkeypatch, caplog):
+    """H11: Env override works without hardcoded SHA-256 and logs a warning when rejected."""
+    import base64
+    import hashlib
+    import logging
+
+    from src.api.app import _neural_predictor_model
+
+    raw = bytes(692 * 4)
+    b64 = base64.b64encode(raw).decode("ascii")
+    sha = hashlib.sha256(raw).hexdigest()
+
+    monkeypatch.setenv("KN_ROLLBACK_NEURAL_MODEL", b64)
+    monkeypatch.delenv("KN_ROLLBACK_NEURAL_MODEL_SHA256", raising=False)
+    assert _neural_predictor_model() == b64
+
+    monkeypatch.setenv("KN_ROLLBACK_NEURAL_MODEL_SHA256", sha)
+    assert _neural_predictor_model() == b64
+
+    monkeypatch.setenv("KN_ROLLBACK_NEURAL_MODEL_SHA256", "f" * 64)
+    with caplog.at_level(logging.WARNING, logger="src.neural_predictor"):
+        assert _neural_predictor_model() is None
+    assert any("KN_ROLLBACK_NEURAL_MODEL" in rec.message for rec in caplog.records)
+
+
+def test_v2_m1_h12_training_stage_retry_recovers_and_cleanup_loops_batches(tmp_path, monkeypatch):
+    """M1 & H12: Transient BlobStoreError on put_once recovers on retry; cleanup_old_data loops batches."""
+    import time
+
+    from src import db
+    from src.api import app as appmod
+    from src.blobstore import BlobStoreError, LocalBlobStore
+    from src.training_consent import NOTICE_VERSION, get_consent, grant_consent
+    from src.training_store import CaptureChunk, StagedChunk, TrainingStore
+
+    class FlakyStore(LocalBlobStore):
+        def __init__(self, root):
+            super().__init__(root)
+            self.fail_next = True
+
+        async def put_once(self, key, data, content_type="application/octet-stream"):
+            if self.fail_next:
+                self.fail_next = False
+                raise BlobStoreError("transient R2 outage")
+            return await super().put_once(key, data, content_type)
+
+    async def scenario():
+        await db.init_db(str(tmp_path / "m1.db"))
+        try:
+            receipt = "44" * 32
+            assert await grant_consent(receipt, 0, NOTICE_VERSION)
+            grant = await get_consent(receipt)
+            assert grant is not None
+            capture = CaptureChunk("c1" * 16, "c2" * 16, 0, "owner", 0, 1, 1, "ssb64", "usa", int(time.time()), (grant,))
+            blobs = FlakyStore(tmp_path / "training")
+            store = TrainingStore(blobs)
+            payload = b'{"inputs":[[1,0,0,0,0,0]]}'
+            with pytest.raises(BlobStoreError, match="transient R2 outage"):
+                await store.stage(capture, payload)
+            # Retry must re-attempt put_once and return StagedChunk so publish() succeeds (no livelock).
+            staged = await store.stage(capture, payload)
+            assert isinstance(staged, StagedChunk)
+            assert await store.publish(staged)
+            assert len(await store.eligible()) == 1
+        finally:
+            await db.close_db()
+
+    _run(scenario())
+
+    # Verify cleanup_old_data loops full batches up to 10 passes (2,000 chunks) and stops on short batch
+    async def loop_scenario():
+        training = AsyncMock()
+        training.sweep = AsyncMock(side_effect=[200, 200, 42])
+        sleeps = AsyncMock(side_effect=[None, asyncio.CancelledError])
+        monkeypatch.setattr(appmod.asyncio, "sleep", sleeps)
+        monkeypatch.setattr(appmod.retention, "sweep", AsyncMock())
+        with pytest.raises(asyncio.CancelledError):
+            await appmod.cleanup_old_data(training)
+        assert training.sweep.await_count == 3
+
+    _run(loop_scenario())
+
+
+def test_v2_m2_withdraw_when_disabled_does_not_insert_new_rows(tmp_path, monkeypatch):
+    """M2: POST /api/input-training/withdraw does not create D1 rows when training is disabled."""
+    import httpx
+    from src import db
+    from src.api.app import create_app
+
+    monkeypatch.delenv("KN_INPUT_TRAINING_ENABLED", raising=False)
+
+    async def scenario():
+        await db.init_db(str(tmp_path / "m2.db"))
+        try:
+            transport = httpx.ASGITransport(app=create_app())
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+                unknown = "55" * 32
+                resp = await client.post("/api/input-training/withdraw", headers={"Authorization": f"Bearer {unknown}"})
+                assert resp.status_code == 204
+            rows = await db.query("SELECT COUNT(*) AS n FROM training_consent", ())
+            assert rows[0]["n"] == 0
+        finally:
+            await db.close_db()
+
+    _run(scenario())
+
+
+def test_v2_m3_m4_m5_signaling_guards(monkeypatch, caplog):
+    """M3 (set-game-id rate limit + lobby-only), M4 (debug-logs gate), M5 (screenshot validation & cap)."""
+    import base64
+    import logging
+
+    from src import ratelimit
+    from src.api import signaling
+
+    # M3: set-game-id in rate limits and rejected during active match
+    assert "set-game-id" in ratelimit._LIMITS
+    room = signaling.Room(owner="sid-host", room_name="R", game_id="ssb64", password=None, max_players=4)
+    room.players["pid-host"] = {"socketId": "sid-host", "playerName": "Host"}
+    room.slots[0] = "pid-host"
+    room.status = "playing"
+    room.match_id = "m-active"
+    monkeypatch.setattr(signaling, "rooms", {"R1": room})
+    monkeypatch.setattr(
+        signaling,
+        "_sid_to_room",
+        {"sid-host": ("R1", "pid-host", False), "sid-spec": ("R1", "pid-spec", True)},
+    )
+    monkeypatch.setattr(signaling, "_room_lock", asyncio.Lock())
+    monkeypatch.setattr(signaling, "check", lambda _sid, _ev: True)
+
+    err = _run(signaling.set_game_id("sid-host", {"game_id": "smash-remix"}))
+    assert err == "Cannot change game during active game"
+    assert room.game_id == "ssb64"
+
+    # M4: debug-logs ignored without DEBUG_MODE=1 and rejected for spectators even with DEBUG_MODE=1
+    monkeypatch.delenv("DEBUG_MODE", raising=False)
+    with caplog.at_level(logging.INFO, logger="src.api.signaling"):
+        _run(signaling.debug_logs("sid-host", {"info": {"slot": 0}, "logs": ["SECRET-SHOULD-NOT-LOG"]}))
+    assert not any("SECRET-SHOULD-NOT-LOG" in r.message for r in caplog.records)
+
+    monkeypatch.setenv("DEBUG_MODE", "1")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="src.api.signaling"):
+        _run(signaling.debug_logs("sid-spec", {"info": {"slot": 0}, "logs": ["SPEC-SHOULD-NOT-LOG"]}))
+    assert not any("SPEC-SHOULD-NOT-LOG" in r.message for r in caplog.records)
+
+    # M5: screenshot validation (oversized b64, non-JPEG magic, bad frame, per-match cap)
+    insert = AsyncMock()
+    valid_jpeg_b64 = base64.b64encode(b"\xff\xd8validjpeg").decode()
+    bad_magic_b64 = base64.b64encode(b"\x89PNGnotjpeg").decode()
+    with patch.object(signaling.db, "insert_screenshot", new=insert):
+        # Non-JPEG magic rejected
+        _run(signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": bad_magic_b64}))
+        # Oversized b64 rejected before decode
+        _run(signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": "A" * 70_001}))
+        # Negative / bool / huge frame rejected
+        for bad_frame in (-1, True, 2**31, "100"):
+            _run(
+                signaling.game_screenshot(
+                    "sid-host", {"matchId": "m-active", "slot": 0, "frame": bad_frame, "data": valid_jpeg_b64}
+                )
+            )
+        insert.assert_not_awaited()
+
+        # Per-match cap enforced
+        room._screenshot_count = signaling._MAX_SCREENSHOTS_PER_MATCH
+        _run(signaling.game_screenshot("sid-host", {"matchId": "m-active", "slot": 0, "frame": 10, "data": valid_jpeg_b64}))
+        insert.assert_not_awaited()
+
+
+def test_v2_m6_core_file_head_and_cached_digest(tmp_path, monkeypatch):
+    """M6: _serve_core_file uses cached digest + FileResponse and skips body on HEAD."""
+    import hashlib
+
+    from src.api import app as api
+
+    monkeypatch.setenv("ALLOWED_ORIGIN", "https://prod.example")
+    asset = tmp_path / "mupen64plus_next-wasm.data"
+    body = b"wasm-core-bytes-1234"
+    asset.write_bytes(body)
+    digest = hashlib.sha256(body).hexdigest()[:16]
+    monkeypatch.setattr(api, "_core_path", str(asset))
+    monkeypatch.setattr(api, "_WORKER_CORE_PATHS", [str(asset)])
+    monkeypatch.setattr(api, "_core_info_cache", None)
+    monkeypatch.setattr(api, "_core_info_mtime", ())
+
+    client = TestClient(api.create_app())
+    head = client.head(f"/api/core-archive/{digest}")
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["content-length"] == str(len(body))
+
+    get_resp = client.get(f"/api/core-archive/{digest}")
+    assert get_resp.status_code == 200
+    assert get_resp.content == body
+
+
+def test_v2_low_client_event_validation_admin_types_gzip_stats_and_static_checks(tmp_path, monkeypatch):
+    """Low items: client-event slot/ua validation, _ADMIN_EVENT_TYPES, corrupt gzip, admin_stats, pytest.ini, Docker, M7."""
+    from src import db, log_archive
+    from src.api import app as appmod
+    from src.api import signaling
+    from src.api.signaling import make_upload_token
+    from src.blobstore import LocalBlobStore
+
+    # _ADMIN_EVENT_TYPES includes server_* events
+    assert {"server_disconnect", "server_game_started", "server_game_ended"} <= appmod._ADMIN_EVENT_TYPES
+
+    # client-event validates slot & ua (returns 400, not 500) and accepts -1 / None / 0..3
+    monkeypatch.setattr(appmod, "check_ip", lambda _ip, _ev: True)
+    dummy_room = signaling.Room(owner="s0", room_name="R", game_id="ssb64", password=None, max_players=4)
+    monkeypatch.setitem(appmod.rooms, "ROOM1", dummy_room)
+    insert = AsyncMock(return_value=1)
+    monkeypatch.setattr(db, "insert_client_event", insert)
+    monkeypatch.setenv("ADMIN_KEY", "test-admin-key")
+    monkeypatch.setenv("LOG_RETENTION_DAYS", "not-a-number")
+
+    client = TestClient(appmod.create_app())
+    tok = make_upload_token("ROOM1")
+    url = f"/api/client-event?room=ROOM1&token={tok}"
+    for bad_payload in (
+        {"type": "stall", "slot": "bad"},
+        {"type": "stall", "slot": True},
+        {"type": "stall", "slot": 99},
+        {"type": "stall", "slot": {"x": 1}},
+        {"type": "stall", "ua": {"x": 1}},
+    ):
+        assert client.post(url, json=bad_payload).status_code == 400
+    assert client.post(url, json={"type": "stall", "slot": -1, "ua": "x" * 1000}).status_code == 200
+    assert insert.await_args.args[0]["slot"] is None
+    assert len(insert.await_args.args[0]["user_agent"]) == 512
+
+    # admin_stats does not crash on invalid LOG_RETENTION_DAYS
+    monkeypatch.setattr(db, "count", AsyncMock(return_value=0))
+    stats_resp = client.get("/admin/api/stats", headers={"x-admin-key": "test-admin-key"})
+    assert stats_resp.status_code == 200
+    assert stats_resp.json()["retention_days"] == 7
+
+    # archived_entry_count raises ArchiveUnreadable on corrupt gzip
+    async def corrupt_gzip_scenario():
+        store = LocalBlobStore(tmp_path / "blobs")
+        await db.init_db(str(tmp_path / "corrupt.db"), blobs=store)
+        try:
+            key = log_archive.entries_key("m-bad", 0, "tok1")
+            await store.put(key, b"not-valid-gzip-data", "application/gzip")
+            with pytest.raises(log_archive.ArchiveUnreadable, match="corrupt gzip"):
+                await log_archive.archived_entry_count("m-bad", 0, (1, "2026-01-01 00:00:00", "tok1"))
+        finally:
+            await db.close_db()
+
+    _run(corrupt_gzip_scenario())
+
+    # M7 & Low config checks: cloud-init, kn-update.sh, pytest.ini, Dockerfile
+    cloud_init = (REPO_ROOT / "deploy/vps/cloud-init.yaml").read_text()
+    assert "KN_BRANCH=@@KN_BRANCH@@" in cloud_init.splitlines()[-2]
+    kn_update = (REPO_ROOT / "deploy/vps/kn-update.sh").read_text()
+    assert "flock" in kn_update
+    pytest_ini = (REPO_ROOT / "server/pytest.ini").read_text()
+    assert "timeout =" not in pytest_ini
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    assert "chown -R appuser:appuser /app/server/logs /app/server/data" in dockerfile
+    assert "chown -R appuser:appuser /app\n" not in dockerfile

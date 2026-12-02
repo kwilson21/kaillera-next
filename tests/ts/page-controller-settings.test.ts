@@ -1066,3 +1066,53 @@ test('a real window satisfies the host the panel asks for', () => {
   const check = (win: Window): ControllerSettingsHost => accepts(win);
   assert.equal(typeof check, 'function');
 });
+
+test('M19: remapActive stays true after completing a rebind while the panel stays open, and clears on close', () => {
+  const fake = page();
+  const panel = startNew(fake);
+  apply(fake, panel, { kind: 'open' });
+  assert.equal(fake.host.KNState?.remapActive, true);
+
+  // Start and complete a keyboard rebind (index 1 is the first keyboard bind cell).
+  apply(fake, panel, { kind: 'cell', index: 1 });
+  assert.ok(withClass(fake, 'cs-map-bind')[1]?.classNames().includes('listening'));
+  apply(fake, panel, { kind: 'key', key: 'k', keyCode: 75 });
+
+  // Panel is still open, so remapActive must remain true to suppress in-game inputs.
+  const panelEl = fake.body.descendants().find((e) => e.attributes.get('id') === 'controller-settings');
+  assert.ok(panelEl?.classNames().includes('open'));
+  assert.equal(withClass(fake, 'cs-map-bind')[1]?.classNames().includes('listening'), false);
+  assert.equal(fake.host.KNState?.remapActive, true);
+
+  // Closing the panel clears remapActive.
+  apply(fake, panel, { kind: 'close' });
+  assert.equal(panelEl?.classNames().includes('open'), false);
+  assert.equal(fake.host.KNState?.remapActive, false);
+});
+
+test('M19: Escape during an active rebind cancels only the rebind and keeps the panel open; next Escape closes it', () => {
+  const fake = page();
+  const panel = startNew(fake);
+  apply(fake, panel, { kind: 'open' });
+
+  const panelEl = fake.body.descendants().find((e) => e.attributes.get('id') === 'controller-settings');
+  const kbCell = withClass(fake, 'cs-map-bind')[1];
+  assert.ok(kbCell);
+  const originalText = kbCell.textContent;
+
+  // Begin rebinding keyboard cell, then press Escape.
+  apply(fake, panel, { kind: 'cell', index: 1 });
+  assert.ok(kbCell.classNames().includes('listening'));
+  apply(fake, panel, { kind: 'key', key: 'Escape', keyCode: 27 });
+
+  // Rebind is cancelled, original label restored, panel stays open, remapActive stays true.
+  assert.equal(kbCell.classNames().includes('listening'), false);
+  assert.equal(kbCell.textContent, originalText);
+  assert.equal(panelEl?.classNames().includes('open'), true);
+  assert.equal(fake.host.KNState?.remapActive, true);
+
+  // Pressing Escape again with no active rebind closes the panel.
+  apply(fake, panel, { kind: 'key', key: 'Escape', keyCode: 27 });
+  assert.equal(panelEl?.classNames().includes('open'), false);
+  assert.equal(fake.host.KNState?.remapActive, false);
+});

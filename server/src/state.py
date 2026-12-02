@@ -113,7 +113,7 @@ async def init() -> dict:
         log.warning("REDIS_URL not configured — rooms will not survive restarts")
         return {}
 
-    client = aioredis.from_url(url, decode_responses=True)
+    client = aioredis.from_url(url, decode_responses=True, socket_connect_timeout=3, socket_timeout=3)
     try:
         for attempt in range(3):
             try:

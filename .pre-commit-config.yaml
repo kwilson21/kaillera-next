@@ -17,13 +17,13 @@ repos:
         name: oxfmt
         entry: npx oxfmt --no-error-on-unmatched-pattern
         language: system
-        types_or: [javascript, css, json, yaml, html]
+        files: \.(js|mjs|mts|ts|css|json|jsonc|yaml|yml|html)$
         exclude: ^(build/src/|web/static/ejs/|node_modules/)
       - id: oxlint
         name: oxlint
         entry: npx oxlint
         language: system
-        files: ^(web/static|web/src|deploy/static|tests)/.*\.(m?js|ts)$
+        files: ^(web/static|web/src|deploy/static|tests)/.*\.(m?[jt]s)$
         exclude: ^web/static/ejs/
       - id: check-hash-citations
         name: Hash registry citation check

@@ -27,6 +27,7 @@ _LIMITS: dict[str, tuple[int, float]] = {
     "release-slot": (5, 10),
     "set-name": (5, 10),
     "set-mode": (5, 10),
+    "set-game-id": (5, 10),
     "rom-sharing-toggle": (5, 10),
     "set-listed": (5, 10),
     "match-joined": (5, 10),

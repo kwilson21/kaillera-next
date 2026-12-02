@@ -15,12 +15,6 @@ _HERE = pathlib.Path(__file__).parent
 _LIB_PATH = _HERE / "build" / "libkn_rollback_test.so"
 
 
-@pytest.fixture(autouse=True, scope="session")
-def _patch_browser_ssl():
-    """Override parent tests/conftest.py Playwright browser fixture for native C tests."""
-    return None
-
-
 @pytest.fixture(scope="session")
 def lib() -> ctypes.CDLL:
     subprocess.run(["bash", str(_HERE / "build_native.sh")], check=True)
