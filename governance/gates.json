@@ -212,16 +212,18 @@
       "phase": "0",
       "title": "Share of recent production sessions below Chrome 140 / Firefox 145 / Safari 18.4",
       "kind": "owner_approved_telemetry",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "lookbackDays": 30,
         "maxBelowFloorSessionSharePct": 2.0
       },
-      "measuredSharePct": null,
-      "measuredAt": null,
-      "ownerApprovedBy": null,
-      "outcome": null,
-      "evidence": []
+      "measuredSharePct": 0,
+      "measuredAt": "2026-12-02T23:22:50Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "0/61 browser sessions (0.0%) below Chrome 140 / Edge 140 / Firefox 145 / Safari 18.4 over 30-day window on prod D1 kaillera-next-logs (Chrome=29, Edge=18, Safari=13, Firefox=1; internal 'server' rows excluded)",
+      "evidence": [
+        "wrangler d1 execute kaillera-next-logs --remote (2026-12-02T23:22:50Z): 0/61 below floor (0.0% <= 2.0%)"
+      ]
     },
     "G11": {
       "phase": "1A",

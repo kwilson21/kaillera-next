@@ -79,7 +79,7 @@ async function queryD1(lookbackDays: number): Promise<SessionRow[]> {
   const sql = `
     SELECT user_agent, COUNT(DISTINCT COALESCE(ip_hash, '') || ':' || COALESCE(room, '')) AS sessions
     FROM client_events
-    WHERE user_agent IS NOT NULL AND user_agent != ''
+    WHERE user_agent IS NOT NULL AND user_agent != '' AND user_agent != 'server'
       AND created_at >= datetime('now', '-${lookbackDays} days')
     GROUP BY user_agent
   `;
