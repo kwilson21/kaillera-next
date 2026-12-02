@@ -4,7 +4,6 @@
  * web/static/play.js; the page still decides what loading a ROM means and
  * owns the DOM, and reads storage and the list markup from here.
  */
-import { Result, Schema } from 'effect';
 import { escapeHtml } from './room-text.ts';
 
 const DB_NAME = 'kaillera-rom-cache';
@@ -15,19 +14,30 @@ const DB_VERSION = 2;
 export type RomSource = 'local' | 'p2p';
 
 /** What is stored under a ROM's hash. */
-const StoredRom = Schema.Struct({
-  blob: Schema.instanceOf(ArrayBuffer),
-  name: Schema.String,
-  size: Schema.Number,
-  source: Schema.String,
-  verified: Schema.Boolean,
-  gameName: Schema.NullOr(Schema.String),
-  addedAt: Schema.Number,
-  lastUsed: Schema.Number,
-});
-export type StoredRom = typeof StoredRom.Type;
+export interface StoredRom {
+  readonly blob: ArrayBuffer;
+  readonly name: string;
+  readonly size: number;
+  readonly source: string;
+  readonly verified: boolean;
+  readonly gameName: string | null;
+  readonly addedAt: number;
+  readonly lastUsed: number;
+}
 
-const decodeStoredRom = Schema.decodeUnknownResult(StoredRom);
+const decodeStoredRom = (raw: IDBRequest['result']): StoredRom | null => {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const { blob, name, size, source, verified, gameName, addedAt, lastUsed } = raw;
+  if (!(blob instanceof ArrayBuffer)) return null;
+  if (typeof name !== 'string') return null;
+  if (typeof size !== 'number') return null;
+  if (typeof source !== 'string') return null;
+  if (typeof verified !== 'boolean') return null;
+  if (gameName !== null && typeof gameName !== 'string') return null;
+  if (typeof addedAt !== 'number') return null;
+  if (typeof lastUsed !== 'number') return null;
+  return { blob, name, size, source, verified, gameName, addedAt, lastUsed };
+};
 
 /** A library row: everything about a stored ROM except its bytes. */
 export type RomEntry = Omit<StoredRom, 'blob'> & { readonly hash: string };
@@ -138,8 +148,6 @@ export const openRomLibrary = (legacy: LegacyRom) => {
   const list = async (): Promise<RomEntry[]> => {
     const database = await db;
     if (database === null) return [];
-    // A cursor, so only one ROM's bytes are in memory at a time: a library
-    // can hold hundreds of megabytes.
     const tx = database.transaction(STORE, 'readonly');
     const cursorRequest = tx.objectStore(STORE).openCursor();
     const entries: RomEntry[] = [];
@@ -147,7 +155,7 @@ export const openRomLibrary = (legacy: LegacyRom) => {
       const cursor = cursorRequest.result;
       if (cursor === null) return;
       const stored = decodeStoredRom(cursor.value);
-      if (typeof cursor.key === 'string' && Result.isSuccess(stored)) entries.push(rowOf(cursor.key, stored.success));
+      if (typeof cursor.key === 'string' && stored !== null) entries.push(rowOf(cursor.key, stored));
       cursor.continue();
     };
     await whenCommitted(tx);
@@ -158,10 +166,7 @@ export const openRomLibrary = (legacy: LegacyRom) => {
   const get = async (hash: string): Promise<StoredRom | null> => {
     const database = await db;
     if (database === null) return null;
-    const stored = decodeStoredRom(
-      await whenDone(database.transaction(STORE, 'readonly').objectStore(STORE).get(hash)),
-    );
-    return Result.isSuccess(stored) ? stored.success : null;
+    return decodeStoredRom(await whenDone(database.transaction(STORE, 'readonly').objectStore(STORE).get(hash)));
   };
 
   /** Store a ROM under its hash, replacing any there. */
@@ -182,7 +187,7 @@ export const openRomLibrary = (legacy: LegacyRom) => {
     const request = store.get(hash);
     request.onsuccess = () => {
       const stored = decodeStoredRom(request.result);
-      if (Result.isSuccess(stored)) store.put({ ...stored.success, lastUsed: now }, hash);
+      if (stored !== null) store.put({ ...stored, lastUsed: now }, hash);
     };
     await whenCommitted(tx);
   };
@@ -210,8 +215,8 @@ export const openRomLibrary = (legacy: LegacyRom) => {
       if (cursor === null) return;
       const stored = decodeStoredRom(cursor.value);
       const game = typeof cursor.key === 'string' ? known[cursor.key]?.game : undefined;
-      if (game !== undefined && Result.isSuccess(stored) && !stored.success.verified) {
-        cursor.update({ ...stored.success, verified: true, gameName: game, name: game });
+      if (game !== undefined && stored !== null && !stored.verified) {
+        cursor.update({ ...stored, verified: true, gameName: game, name: game });
         changed = true;
       }
       cursor.continue();
@@ -243,7 +248,6 @@ export type LibraryView = {
 
 const itemHtml = (entry: RomEntry, view: LibraryView): string => {
   const isActive = entry.hash === view.activeHash;
-  // A guest is told which of their ROMs is the host's exact game.
   const matchesHost = !view.isHost && view.hostHash !== null && view.hostHash !== '' && entry.hash === view.hostHash;
   let verified = '<span class="unverified">Unverified</span>';
   if (matchesHost) verified = `<span class="verified">Matches host's game</span>`;

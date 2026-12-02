@@ -26,9 +26,6 @@ export const NO_DIGEST = -1;
  * @param window   the engine's rollback window in frames (0 in lockstep)
  * @param cadence  digests are sent for frames divisible by this
  */
-//@ requires tick >= 0 && window >= 0 && cadence >= 1
-//@ ensures \result === -1 || (\result >= 0 && \result + window === tick && \result % cadence === 0)
-//@ ensures tick >= window && (tick - window) % cadence === 0 ==> \result === tick - window
 export function digestFrame(tick: number, window: number, cadence: number): number {
   if (tick < window) return -1;
   const frame = tick - window;

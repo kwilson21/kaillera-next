@@ -401,6 +401,9 @@ export const startJoinPage = (host: JoinHost): void => {
   let closedRecord = false; // closed, but the server still has the room
   const again = (ms: number): void => {
     host.clearTimeout(refreshTimer);
+    refreshTimer = 0;
+    // M17: Don't poll in the background — hidden tabs would prevent server auto-sleep.
+    if (doc.hidden) return;
     refreshTimer = host.setTimeout(() => void lookup(), ms);
   };
   const lookup = async (): Promise<void> => {
@@ -491,6 +494,11 @@ export const startJoinPage = (host: JoinHost): void => {
   };
 
   doc.addEventListener('visibilitychange', () => {
+    if (doc.hidden) {
+      host.clearTimeout(refreshTimer);
+      refreshTimer = 0;
+      return;
+    }
     if (looksUpOnReturn(doc.hidden, state, closedRecord)) void lookup();
   });
 

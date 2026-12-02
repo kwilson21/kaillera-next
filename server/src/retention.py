@@ -12,15 +12,20 @@ runs the sweep that deletes expired matches.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
 import logging
 import os
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import ColumnElement, and_, case, delete, func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src import db
 from src.blobstore import BlobStoreError
+from src.desync_evidence import GameplayChecks
 from src.schema import (
     ClientEvent,
     DesyncEvent,
@@ -31,6 +36,7 @@ from src.schema import (
     SessionLogChunk,
     SessionLogEviction,
 )
+from src.session_modes import reported_session_mode
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +119,178 @@ def _count(found: dict[str, dict], signal: str, entry: dict) -> None:
     reason["count"] += 1
     if isinstance(frame, int | float) and (reason["first_f"] is None or frame < reason["first_f"]):
         reason["first_f"] = frame
+
+
+# ── Post-match classification & gameplay diagnosis ──────────────────────────
+#
+# Pure-Python replacement for the removed Polars/vision rotation: inspects a
+# match's stored session logs to auto-flag crashes/freezes/desyncs via
+# `db.flag_match` and populate `match_metrics` (including `gameplay_diagnosis`
+# from `GameplayChecks`) so the admin dashboard and retention tiers stay live.
+
+_CLASSIFY_LIMIT = 50
+
+
+def _analyze_match_entries(
+    match_id: str, session_rows: list[dict], merged_entries: list[dict]
+) -> tuple[dict, list[dict]]:
+    """Compute MatchMetrics columns and retention flag reasons in one pass."""
+    mode = next((r.get("reported_mode") or r.get("mode") for r in session_rows if r.get("mode")), None)
+    ended_by = next((r.get("ended_by") for r in session_rows if r.get("ended_by")), None)
+    created_at = min((str(r["created_at"]) for r in session_rows if r.get("created_at")), default=None)
+
+    frames = 0
+    duration_sec = 0.0
+    rb_totals = {
+        "rollbacks": 0,
+        "predictions": 0,
+        "correctPredictions": 0,
+        "failedRollbacks": 0,
+        "toleranceHits": 0,
+    }
+    max_depth = 0
+    for row in session_rows:
+        summary = row.get("summary") or "{}"
+        if isinstance(summary, str):
+            try:
+                summary = json.loads(summary)
+            except (json.JSONDecodeError, TypeError):
+                summary = {}
+        if not isinstance(summary, dict):
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            frames = max(frames, int(summary.get("frames") or 0))
+        with contextlib.suppress(TypeError, ValueError):
+            duration_sec = max(duration_sec, float(summary.get("duration_sec") or 0))
+        rb = summary.get("rollback") or {}
+        if isinstance(rb, dict):
+            for key in rb_totals:
+                with contextlib.suppress(TypeError, ValueError):
+                    rb_totals[key] += int(rb.get(key) or 0)
+            with contextlib.suppress(TypeError, ValueError):
+                max_depth = max(max_depth, int(rb.get("maxDepth") or 0))
+
+    checks = GameplayChecks()
+    pacing_throttle_count = 0
+    for entry in merged_entries:
+        msg = entry.get("msg")
+        if not isinstance(msg, str):
+            continue
+        if msg.startswith("RB-CHECK "):
+            checks.observe(msg, entry.get("slot"))
+        if "PACING-THROTTLE start" in msg:
+            pacing_throttle_count += 1
+
+    metrics = {
+        "match_id": match_id,
+        "mode": mode,
+        "peer_count": len(session_rows),
+        "frames": frames,
+        "duration_sec": duration_sec,
+        "ended_by": ended_by,
+        "mismatch_count": checks.mismatches,
+        "first_divergence_frame": checks.first_frame,
+        "last_clean_frame": checks.last_good,
+        "rollbacks": rb_totals["rollbacks"],
+        "predictions": rb_totals["predictions"],
+        "correct_predictions": rb_totals["correctPredictions"],
+        "max_rollback_depth": max_depth,
+        "failed_rollbacks": rb_totals["failedRollbacks"],
+        "tolerance_hits": rb_totals["toleranceHits"],
+        "pacing_throttle_count": pacing_throttle_count,
+        "parquet_path": None,
+        "parquet_bytes": None,
+        "entry_count": len(merged_entries),
+        "created_at": created_at,
+        "gameplay_diagnosis": checks.diagnosis(merged_entries) if mode != "streaming" else None,
+    }
+    reasons = classify_entries(merged_entries)
+    return metrics, reasons
+
+
+async def classify_match(match_id: str) -> dict | None:
+    """Classify one match's session logs, record `match_metrics`, and auto-flag issues.
+
+    Idempotent: re-running after late log flushes updates `match_metrics` and
+    merges any newly discovered retention flags without double-counting.
+    Returns the metrics dict written, or None if the match has no session logs.
+    """
+    if not match_id or db._backend is None:
+        return None
+    session_rows = await db.fetch(
+        select(
+            SessionLog.id,
+            SessionLog.match_id,
+            SessionLog.slot,
+            SessionLog.player_name,
+            SessionLog.mode,
+            reported_session_mode().label("reported_mode"),
+            SessionLog.summary,
+            SessionLog.ended_by,
+            SessionLog.log_data,
+            SessionLog.created_at,
+        )
+        .where(SessionLog.match_id == match_id)
+        .order_by(SessionLog.slot, SessionLog.id)
+    )
+    if not session_rows:
+        return None
+
+    merged: list[dict] = []
+    for row in session_rows:
+        slot = row.get("slot")
+        entries = await db.get_full_log_entries(match_id, slot, row.get("log_data"))
+        merged.extend({**entry, "slot": slot} for entry in entries if isinstance(entry, dict))
+
+    metrics, reasons = await asyncio.to_thread(_analyze_match_entries, match_id, session_rows, merged)
+    now_expr = db.now()
+    values = {**metrics, "rotated_at": now_expr}
+    if values["created_at"] is None:
+        values["created_at"] = now_expr
+    update_cols = {k: v for k, v in values.items() if k not in ("match_id", "created_at")}
+    await db.run(
+        sqlite_insert(MatchMetrics)
+        .values(**values)
+        .on_conflict_do_update(index_elements=[MatchMetrics.match_id], set_=update_cols)
+    )
+    if reasons:
+        await db.flag_match(match_id, reasons, auto=True)
+    return metrics
+
+
+async def classify_pending_matches(*, limit: int = _CLASSIFY_LIMIT) -> int:
+    """Classify ended/closed matches missing `match_metrics` or updated since last run."""
+    if db._backend is None:
+        return 0
+    latest_log = (
+        select(func.max(SessionLog.updated_at))
+        .where(SessionLog.match_id == MatchRetention.match_id)
+        .correlate(MatchRetention)
+        .scalar_subquery()
+    )
+    rows = await db.fetch(
+        select(MatchRetention.match_id)
+        .outerjoin(MatchMetrics, MatchMetrics.match_id == MatchRetention.match_id)
+        .where(
+            MatchRetention.deleting_at.is_(None),
+            latest_log.is_not(None),
+            or_(MatchRetention.ended_at.is_not(None), db.match_upload_deadline() < db.now()),
+            or_(MatchMetrics.match_id.is_(None), MatchMetrics.rotated_at <= latest_log),
+        )
+        .order_by(MatchRetention.created_at)
+        .limit(limit)
+    )
+    classified = 0
+    for row in rows:
+        match_id = row.get("match_id")
+        if not match_id:
+            continue
+        try:
+            if await classify_match(match_id) is not None:
+                classified += 1
+        except Exception as exc:
+            log.warning("Retention: classifying match %s failed: %s", match_id[:8], exc)
+    return classified
 
 
 # ── Sweep ────────────────────────────────────────────────────────────────────
@@ -357,15 +535,18 @@ async def sweep_orphans(now: datetime | None = None) -> int | None:
 
 
 async def sweep(*, include_unregistered: bool = True) -> None:
-    """One retention pass: finish interrupted deletes, tombstone and delete
-    newly expired matches, archive and evict what is left, then (unless told
-    not to) age out unregistered rows, which scans whole tables and so runs
-    less often. Last, the weekly orphan sweep, which gates itself.
+    """One retention pass: classify pending ended/closed matches before expiry
+    (so auto-detected issues flag them before they can expire), finish
+    interrupted deletes, tombstone and delete newly expired matches, archive
+    and evict what is left, then (unless told not to) age out unregistered
+    rows, which scans whole tables and so runs less often. Last, the weekly
+    orphan sweep, which gates itself.
 
     Expiry runs before the archive so a match past its window is deleted
     rather than uploaded first (src/log_archive.py)."""
     from src import log_archive
 
+    classified = await classify_pending_matches()
     await finish_deletes()
     marked = await mark_expired()
     finished = await finish_deletes()
@@ -373,4 +554,4 @@ async def sweep(*, include_unregistered: bool = True) -> None:
     if include_unregistered:
         await sweep_unregistered()
     await sweep_orphans()
-    log.info("Retention sweep: %d match(es) expired, %d deleted", len(marked), finished)
+    log.info("Retention sweep: %d classified, %d match(es) expired, %d deleted", classified, len(marked), finished)

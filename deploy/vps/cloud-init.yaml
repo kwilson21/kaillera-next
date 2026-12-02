@@ -61,5 +61,5 @@ runcmd:
       } > /etc/kaillera-next/env
       rm /etc/kaillera-next/delivered.env
   - [systemctl, daemon-reload]
-  - [/bin/sh, /opt/kaillera-next/deploy/vps/kn-update.sh, --force]
+  - [env, 'KN_BRANCH=@@KN_BRANCH@@', /bin/sh, /opt/kaillera-next/deploy/vps/kn-update.sh, --force]
   - [systemctl, enable, --now, kn-update.timer]

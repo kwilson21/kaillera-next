@@ -107,16 +107,31 @@ def test_render_uses_cloudflare_set_headers_never_forwarded_for(monkeypatch):
 
 def test_default_order_unchanged(monkeypatch):
     monkeypatch.setattr(ratelimit, "_ON_RENDER", False)
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "10.0.0.1")
+    monkeypatch.delenv("TRUST_CF_CONNECTING_IP", raising=False)
+    # Without TRUST_CF_CONNECTING_IP, cf-connecting-ip is ignored and XFF walks right-to-left.
+    assert (
+        ratelimit.extract_ip(
+            request({"cf-connecting-ip": "5.6.7.8", "x-forwarded-for": "1.2.3.4"})
+        )
+        == "1.2.3.4"
+    )
+    assert (
+        ratelimit.extract_ip(request({"x-forwarded-for": "1.2.3.4, 9.9.9.9"}))
+        == "9.9.9.9"
+    )
+    assert (
+        ratelimit.extract_ip(request({"x-forwarded-for": "1.2.3.4, 10.0.0.1"}))
+        == "1.2.3.4"
+    )
+    monkeypatch.setenv("TRUST_CF_CONNECTING_IP", "1")
     assert (
         ratelimit.extract_ip(
             request({"cf-connecting-ip": "5.6.7.8", "x-forwarded-for": "1.2.3.4"})
         )
         == "5.6.7.8"
     )
-    assert (
-        ratelimit.extract_ip(request({"x-forwarded-for": "1.2.3.4, 9.9.9.9"}))
-        == "1.2.3.4"
-    )
+    monkeypatch.delenv("TRUST_CF_CONNECTING_IP", raising=False)
     assert ratelimit.extract_ip(request({})) == "10.0.0.1"
     assert ratelimit.extract_ip({"REMOTE_ADDR": "10.0.0.2"}) == "10.0.0.2"
 

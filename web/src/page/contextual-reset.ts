@@ -1,7 +1,10 @@
-import { initialTransition, transition } from 'xstate';
 import type { PageState } from '../kn-state.ts';
 import { contextualResetIntent, readNativePause, type ReadWord } from '../contextual-reset.ts';
-import { contextualResetMachine } from '../contextual-reset-machine.ts';
+import {
+  initialContextualReset,
+  transitionContextualReset,
+  type ContextualResetEvent,
+} from '../contextual-reset-machine.ts';
 import { startDeadline } from '../start-deadline.ts';
 import { startEvery } from '../poll.ts';
 
@@ -17,14 +20,34 @@ export function startContextualReset(host: Window, state: PageState, read: ReadW
   doc.body.appendChild(panel);
   const button = panel.querySelector('button')!;
   const status = panel.querySelector('p')!;
-  let [snapshot] = initialTransition(contextualResetMachine);
+  let snapshot = initialContextualReset();
   let cancelDelay = () => {};
   let stopped = false;
-  type Event = Parameters<typeof transition<typeof contextualResetMachine>>[2];
-  const send = (event: Event): void => {
+  let lastStatusText = '';
+  let lastLeft = '';
+  let lastTop = '';
+  let lastPressed: boolean | null = null;
+  let lastHidden = true;
+
+  const positionPanel = (): void => {
+    const bounds = doc.querySelector('#game')?.getBoundingClientRect();
+    if (!bounds) return;
+    const left = `${bounds.left + bounds.width / 2}px`;
+    const top = `${Math.max(64, bounds.bottom - 108)}px`;
+    if (left !== lastLeft) {
+      lastLeft = left;
+      panel.style.left = left;
+    }
+    if (top !== lastTop) {
+      lastTop = top;
+      panel.style.top = top;
+    }
+  };
+
+  const send = (event: ContextualResetEvent): void => {
     if (stopped) return;
     const previous = snapshot;
-    [snapshot] = transition(contextualResetMachine, snapshot, event);
+    snapshot = transitionContextualReset(snapshot, event);
     if (previous.context.scope !== snapshot.context.scope || previous.value !== snapshot.value) {
       cancelDelay();
       if (snapshot.value === 'pending') {
@@ -39,38 +62,59 @@ export function startContextualReset(host: Window, state: PageState, read: ReadW
       }
     }
     const visible = snapshot.value === 'ready' || snapshot.value === 'holding';
-    state.resetComboHeld = snapshot.value === 'holding';
-    button.setAttribute('aria-pressed', String(state.resetComboHeld));
-    panel.hidden = !visible;
-    if (!visible && doc.activeElement === button) button.blur();
+    const holding = snapshot.value === 'holding';
+    state.resetComboHeld = holding;
+    if (lastPressed !== holding) {
+      lastPressed = holding;
+      button.setAttribute('aria-pressed', String(holding));
+    }
+    if (visible) positionPanel();
+    const hidden = !visible;
+    if (lastHidden !== hidden) {
+      lastHidden = hidden;
+      panel.hidden = hidden;
+      if (hidden && doc.activeElement === button) button.blur();
+    }
   };
+
   const refresh = (): void => {
     if (stopped) return;
+    // H21: Avoid 31 Hz layout reflows & WASM reads outside active gameplay.
+    const active = state.gameOn() && !state.remapActive && !doc.hidden && doc.hasFocus();
+    if (!active) {
+      if (snapshot.context.scope !== '' || snapshot.value !== 'hidden') {
+        send({ type: 'observe', scope: '' });
+      }
+      return;
+    }
     let pause = null;
     try {
       pause = readNativePause(state.romHash, read);
     } catch {
       /* Missing engine is unsupported. */
     }
-    const active = state.gameOn() && !state.remapActive && !doc.hidden && doc.hasFocus();
     const intent = pause
       ? contextualResetIntent(true, true, active, pause.owner, state.slot ?? -1, pause.mode === '12cb', pause.requested)
       : 0;
     const scope =
       intent && state.matchId ? `${state.gameId}/${state.matchId}/${state.romHash}/${pause!.owner}/${intent}` : '';
-    status.textContent =
-      intent === 2
-        ? '12CB: request a reset. The other player must agree.'
-        : intent === 3
-          ? '12CB: hold to approve reset. Start declines.'
-          : 'Paused game · release when the round ends';
-    const bounds = doc.querySelector('#game')?.getBoundingClientRect();
-    if (bounds) {
-      panel.style.left = `${bounds.left + bounds.width / 2}px`;
-      panel.style.top = `${Math.max(64, bounds.bottom - 108)}px`;
+    if (scope !== '') {
+      const nextText =
+        intent === 2
+          ? '12CB: request a reset. The other player must agree.'
+          : intent === 3
+            ? '12CB: hold to approve reset. Start declines.'
+            : 'Paused game · release when the round ends';
+      if (nextText !== lastStatusText) {
+        lastStatusText = nextText;
+        status.textContent = nextText;
+      }
     }
-    send({ type: 'observe', scope });
+    if (scope !== snapshot.context.scope || snapshot.value === 'ready' || snapshot.value === 'holding') {
+      send({ type: 'observe', scope });
+    }
   };
+
   const press = (): void => {
     refresh();
     send({ type: 'press' });

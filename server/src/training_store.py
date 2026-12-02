@@ -186,7 +186,7 @@ class TrainingStore:
         )
         if not (await db.run(reserve)).changes:
             found = await db.fetch(
-                select(TrainingChunk.state).where(
+                select(TrainingChunk.state, TrainingChunk.object_key).where(
                     TrainingChunk.chunk_id == chunk_id,
                     TrainingChunk.subjects == subjects,
                     TrainingChunk.sha256 == digest,
@@ -197,9 +197,17 @@ class TrainingStore:
                     chunk_is_eligible(),
                 )
             )
-            if found and found[0]["state"] == "ready":
+            if not found:
+                return "skipped"
+            if found[0]["state"] == "ready":
                 return "saved"
-            return "retry" if found and found[0]["state"] == "reserved" else "skipped"
+            if found[0]["state"] == "reserved":
+                existing_key = found[0]["object_key"]
+                created = await self._blobs.put_once(existing_key, encoded, "application/gzip")
+                if created or await self._blobs.get(existing_key) == encoded:
+                    return StagedChunk(chunk_id, existing_key)
+                return "skipped"
+            return "skipped"
 
         created = await self._blobs.put_once(staged.object_key, encoded, "application/gzip")
         if created or await self._blobs.get(staged.object_key) == encoded:
@@ -301,23 +309,34 @@ class TrainingStore:
 
         return await asyncio.to_thread(decompress)
 
-    async def sweep(self, *, limit: int = 100) -> int:
+    async def sweep(self, *, limit: int = 200) -> int:
         """Reclaim revoked, expired, invalid, and abandoned bytes."""
         chunk = TrainingChunk
+        now = int(time.time())
         candidates = await db.fetch(
-            select(chunk.object_key).where(_reclaimable()).order_by(chunk.expires_at, chunk.chunk_id).limit(limit)
+            select(chunk.object_key, chunk.state, chunk.reserved_at)
+            .where(_reclaimable())
+            .order_by(chunk.expires_at, chunk.chunk_id)
+            .limit(limit)
         )
         removed = 0
         for candidate in candidates:
             key = candidate["object_key"]
+            prior_state = candidate["state"]
+            reserved_at = int(candidate["reserved_at"] or 0)
             matched = await db.run(
                 update(chunk).where(chunk.object_key == key, _reclaimable()).values(state="removing")
             )
             if not matched.changes:
                 continue
-            # An empty object both erases the trace and fences a create-only
-            # PUT that was in flight when the index retired this random key.
-            await self._blobs.put(key, b"")
+            if prior_state == "reserved" and reserved_at > now - RESERVATION_SECONDS:
+                # A create-only PUT may still be in flight for a fresh reservation;
+                # fence it with an empty object so the late PUT cannot land payload bytes.
+                await self._blobs.put(key, b"")
+            else:
+                # Ready chunks have already finished uploading and expired reservations
+                # are past RESERVATION_SECONDS: delete the object instead of leaving a tombstone.
+                await self._blobs.delete([key])
             removed += bool(
                 (await db.run(delete(chunk).where(chunk.object_key == key, chunk.state == "removing"))).changes
             )

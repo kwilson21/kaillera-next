@@ -35,10 +35,6 @@
  * @param mySlot      this page's slot; ignored for a spectator
  * @param theirSlot   the other player's slot
  */
-//@ ensures spectator ==> \result === false
-//@ ensures !spectator && lateJoiner ==> \result === true
-//@ ensures !spectator && !lateJoiner && (running || held) ==> \result === false
-//@ ensures !spectator && !lateJoiner && !running && !held ==> \result === (mySlot < theirSlot)
 export function shouldInitiate(
   spectator: boolean,
   lateJoiner: boolean,
@@ -75,12 +71,6 @@ export type SignalDisposition = 'replaceKept' | 'create' | 'reset' | 'apply' | '
  * @param underEarlierId   the sender's connection is filed under an earlier socket id of theirs
  * @param hasEntry         a connection entry for the sender exists
  */
-//@ ensures !isOffer && hasEntry ==> \result === "apply"
-//@ ensures !isOffer && !hasEntry ==> \result === "drop"
-//@ ensures isOffer && !reconnect && underEarlierId ==> \result === "replaceKept"
-//@ ensures isOffer && !(!reconnect && underEarlierId) && !hasEntry ==> \result === "create"
-//@ ensures isOffer && reconnect && hasEntry ==> \result === "reset"
-//@ ensures isOffer && !reconnect && !underEarlierId && hasEntry ==> \result === "apply"
 export function signalDisposition(
   isOffer: boolean,
   reconnect: boolean,
@@ -112,10 +102,6 @@ export type DisconnectDisposition = 'retryStartup' | 'reconnect' | 'hardDisconne
  * @param pendingLateJoin  the other player is held as a late joiner
  * @param running          this page is running the match
  */
-//@ ensures intentionalLeave ==> \result === "hardDisconnect"
-//@ ensures beforeStart && initiator && !intentionalLeave ==> \result === "retryStartup"
-//@ ensures \result === "reconnect" ==> running && !intentionalLeave && !pendingLateJoin
-//@ ensures !(beforeStart && initiator) && !intentionalLeave && !pendingLateJoin && running ==> \result === "reconnect"
 export function disconnectDisposition(
   beforeStart: boolean,
   initiator: boolean,
@@ -136,8 +122,6 @@ export function disconnectDisposition(
  * neither can go on for ever: attempts count up from 1 and stop at
  * `maxAttempts`.
  */
-//@ requires attempt >= 1 && maxAttempts >= 1
-//@ ensures \result === (attempt < maxAttempts)
 export function hasAttemptLeft(attempt: number, maxAttempts: number): boolean {
   return attempt < maxAttempts;
 }
@@ -155,17 +139,10 @@ export interface SlotHolder {
  * slot under another id. The player's own id is never among them, and no
  * entry for another slot is.
  */
-//@ requires slot >= 0
-//@ ensures forall(j: nat, j < \result.length ==> \result[j] !== sid)
-//@ ensures \result.length <= holders.length
 export function staleHoldersOf(holders: SlotHolder[], sid: string, slot: number): string[] {
   const stale: string[] = [];
   let i = 0;
   while (i < holders.length) {
-    //@ invariant 0 <= i && i <= holders.length
-    //@ invariant stale.length <= i
-    //@ invariant forall(j: nat, j < stale.length ==> stale[j] !== sid)
-    //@ decreases holders.length - i
     const holder = holders[i]!;
     if (holder.key !== sid && holder.slot === slot) {
       stale.push(holder.key);

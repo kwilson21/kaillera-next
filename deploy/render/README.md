@@ -56,11 +56,14 @@ If deployment fails after the version is pushed, rerun the whole workflow run to
 The selector requires the verified main tip for a fresh release. If more fixes merge first, check the
 new batch and update its notes.
 
-The Rollback prediction beta uses the approved model artifact in
-`KN_ROLLBACK_NEURAL_MODEL`. Save it on the web service before the release.
-A player can join the beta using the **Neural input prediction (beta)**
-checkbox on the play page. To stop serving the model to new page loads, clear the variable and
-deploy the existing build. The match-data consent prompt is independent.
+The Rollback prediction beta serves the committed model artifact in
+`server/config/neural_predictor_model.json` by default. You can override it with
+`KN_ROLLBACK_NEURAL_MODEL` (base64-encoded 692-int32 weights, optionally pinned
+with `KN_ROLLBACK_NEURAL_MODEL_SHA256`). A player can join the beta using the
+**Neural input prediction (beta)** checkbox on the play page. To stop serving
+the model to new page loads, set `KN_ROLLBACK_NEURAL_MODEL=off` and deploy or
+restart the service (clearing the variable falls back to the committed model).
+The match-data consent prompt is independent.
 
 Setup, once:
 

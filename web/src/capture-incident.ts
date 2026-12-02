@@ -1,6 +1,3 @@
-import { setupEffect } from '@xstate/effect';
-import { Schema } from 'effect';
-import { initialTransition, transition, type EventFrom } from 'xstate';
 import type {
   CaptureEvidence,
   CaptureIntent,
@@ -36,38 +33,41 @@ export interface NativeFence {
   readonly failedRollbacks: number;
   readonly initialFailedRollbacks: number;
 }
-const Peer = Schema.Struct({ id: Schema.String, generation: Schema.Number });
-const Slot = Schema.Literals([1, 2, 3]);
-const Recipient = Schema.Struct({ ...Peer.fields, slot: Slot });
-const Token = Schema.Struct({ frame: Schema.Number, epoch: Schema.Number });
-const Starting = Schema.Struct({
-  token: Token,
-  deadline: Schema.Number,
-  primary: Peer,
-  owners: Schema.Array(Recipient),
-  topology: Schema.Array(Recipient),
-});
-const ContextSchema = Schema.Struct({ ...Starting.fields, proved: Schema.Array(Slot) });
-type Context = typeof ContextSchema.Type;
-const Owner = Schema.Struct({ epoch: Schema.Number, complete: Schema.Boolean, currentOwner: Recipient });
-const Native = Schema.Struct({
-  epoch: Schema.Number,
-  jsFrame: Schema.Number,
-  nativeFrame: Schema.Number,
-  activeOwners: Schema.Array(Recipient),
-  allRequiredInputsConfirmed: Schema.Boolean,
-  pendingRollback: Schema.Boolean,
-  replayDepth: Schema.Number,
-  failedRollbacks: Schema.Number,
-  initialFailedRollbacks: Schema.Number,
-});
+
+type Slot = 1 | 2 | 3;
+
+interface IncidentContext {
+  readonly token: CaptureToken;
+  readonly deadline: number;
+  readonly primary: PeerVersion;
+  readonly owners: readonly RecipientVersion[];
+  readonly topology: readonly RecipientVersion[];
+  readonly proved: readonly Slot[];
+}
+
 type Lease = Pick<ReturnType<typeof createCaptureReservation>, 'open' | 'seal' | 'cancel'>;
 export type IncidentState = 'idle' | 'collecting' | 'awaitingReplay' | 'sealing' | 'sealed' | 'expired' | 'cancelled';
+type ActivePhase = Exclude<IncidentState, 'idle'>;
 type Terminal = { readonly state: 'expired' | 'cancelled'; readonly release: Release | undefined };
+
+interface IncidentSnapshot {
+  readonly value: ActivePhase;
+  readonly status: 'active' | 'done';
+  readonly context: IncidentContext;
+}
+
+type IncidentEvent =
+  | { readonly type: 'owner'; readonly receipt: OwnerReceipt; readonly now: number }
+  | { readonly type: 'trySeal'; readonly native: NativeFence; readonly now: number }
+  | { readonly type: 'sealFailed' }
+  | { readonly type: 'sealed' }
+  | { readonly type: 'clock'; readonly epoch: number; readonly now: number }
+  | { readonly type: 'cancel' };
+
 const live = (now: number, deadline: number) => Number.isFinite(now) && now >= 0 && now < deadline;
 const samePeer = (a: PeerVersion, b: PeerVersion) => a.id === b.id && a.generation === b.generation;
 const sameOwner = (a: RecipientVersion, b: RecipientVersion) => a.slot === b.slot && samePeer(a, b);
-const nativeMatches = (ctx: Context, n: NativeFence, now: number): boolean =>
+const nativeMatches = (ctx: IncidentContext, n: NativeFence, now: number): boolean =>
   live(now, ctx.deadline) &&
   n.epoch === ctx.token.epoch &&
   n.jsFrame === ctx.token.frame &&
@@ -84,86 +84,62 @@ const nativeMatches = (ctx: Context, n: NativeFence, now: number): boolean =>
   n.initialFailedRollbacks >= 0 &&
   n.failedRollbacks === n.initialFailedRollbacks;
 
-export const captureIncidentMachine = setupEffect({
-  schemas: {
-    input: Starting,
-    context: ContextSchema,
-    events: {
-      owner: Schema.Struct({ receipt: Owner, now: Schema.Number }),
-      trySeal: Schema.Struct({ native: Native, now: Schema.Number }),
-      sealFailed: Schema.Struct({}),
-      sealed: Schema.Struct({}),
-      clock: Schema.Struct({ epoch: Schema.Number, now: Schema.Number }),
-      cancel: Schema.Struct({}),
-    },
-  },
-}).createMachine({
-  id: 'captureIncident',
-  context: ({ input }) => ({ ...input, proved: [] }),
-  initial: 'collecting',
-  on: {
-    clock: ({ context, event }) => {
-      if (event.epoch !== context.token.epoch) return { target: '.cancelled' };
-      if (!live(event.now, context.deadline)) return { target: '.expired' };
-    },
-    cancel: { target: '.cancelled' },
-  },
-  states: {
-    collecting: {
-      on: {
-        owner: ({ context, event }) => {
-          const owner = event.receipt.currentOwner;
-          if (
-            !live(event.now, context.deadline) ||
-            context.token.epoch !== event.receipt.epoch ||
-            !event.receipt.complete ||
-            !context.owners.some((p) => sameOwner(p, owner)) ||
-            context.proved.includes(owner.slot)
-          )
-            return;
-          const proved = [...context.proved, owner.slot];
-          const next = { ...context, proved };
-          return proved.length === context.owners.length
-            ? { context: next, target: 'awaitingReplay' }
-            : { context: next };
-        },
-      },
-    },
-    awaitingReplay: {
-      on: {
-        trySeal: ({ context, event }) =>
-          nativeMatches(context, event.native, event.now) ? { target: 'sealing' } : undefined,
-      },
-    },
-    sealing: { on: { sealFailed: { target: 'awaitingReplay' }, sealed: { target: 'sealed' } } },
-    sealed: { type: 'final' },
-    expired: { type: 'final' },
-    cancelled: { type: 'final' },
-  },
+const isDone = (phase: ActivePhase): boolean => phase === 'sealed' || phase === 'expired' || phase === 'cancelled';
+
+const makeSnapshot = (value: ActivePhase, context: IncidentContext): IncidentSnapshot => ({
+  value,
+  status: isDone(value) ? 'done' : 'active',
+  context,
 });
-type Event = EventFrom<typeof captureIncidentMachine>;
+
+const stepIncident = (snapshot: IncidentSnapshot, event: IncidentEvent): IncidentSnapshot => {
+  if (snapshot.status === 'done') return snapshot;
+  const { value, context } = snapshot;
+
+  if (event.type === 'cancel') return makeSnapshot('cancelled', context);
+  if (event.type === 'clock') {
+    if (event.epoch !== context.token.epoch) return makeSnapshot('cancelled', context);
+    if (!live(event.now, context.deadline)) return makeSnapshot('expired', context);
+    return snapshot;
+  }
+
+  if (value === 'collecting' && event.type === 'owner') {
+    const owner = event.receipt.currentOwner;
+    if (
+      !live(event.now, context.deadline) ||
+      context.token.epoch !== event.receipt.epoch ||
+      !event.receipt.complete ||
+      !context.owners.some((p) => sameOwner(p, owner)) ||
+      context.proved.includes(owner.slot)
+    )
+      return snapshot;
+    const proved = [...context.proved, owner.slot];
+    const next = { ...context, proved };
+    return proved.length === context.owners.length
+      ? makeSnapshot('awaitingReplay', next)
+      : makeSnapshot('collecting', next);
+  }
+
+  if (value === 'awaitingReplay' && event.type === 'trySeal') {
+    return nativeMatches(context, event.native, event.now) ? makeSnapshot('sealing', context) : snapshot;
+  }
+
+  if (value === 'sealing') {
+    if (event.type === 'sealFailed') return makeSnapshot('awaitingReplay', context);
+    if (event.type === 'sealed') return makeSnapshot('sealed', context);
+  }
+
+  return snapshot;
+};
 
 /** Scratch supervisor adapter; eventual owner is the existing recovery manager. */
 export const createCaptureIncident = (lease: Lease, policy: IncidentPolicy = 'single-owner') => {
-  let snapshot: ReturnType<typeof initialTransition<typeof captureIncidentMachine>>[0] | undefined;
-  const push = (event: Event) => {
-    if (snapshot) [snapshot] = transition(captureIncidentMachine, snapshot, event);
+  let snapshot: IncidentSnapshot | undefined;
+  const push = (event: IncidentEvent): void => {
+    if (snapshot) snapshot = stepIncident(snapshot, event);
   };
   const matchesActive = (token: CaptureToken) => snapshot?.status === 'active' && snapshot.context.token === token;
-  const state = (): IncidentState => {
-    const phase = snapshot?.value;
-    switch (phase) {
-      case 'collecting':
-      case 'awaitingReplay':
-      case 'sealing':
-      case 'sealed':
-      case 'expired':
-      case 'cancelled':
-        return phase;
-      default:
-        return 'idle';
-    }
-  };
+  const state = (): IncidentState => snapshot?.value ?? 'idle';
 
   return {
     state,
@@ -185,12 +161,13 @@ export const createCaptureIncident = (lease: Lease, policy: IncidentPolicy = 'si
         return undefined;
       const token = lease.open(plan.capture, now);
       if (!token) return undefined;
-      [snapshot] = initialTransition(captureIncidentMachine, {
+      snapshot = makeSnapshot('collecting', {
         token,
         deadline: plan.capture.deadline,
         primary: { ...plan.capture.owner },
         owners: plan.owners.map((owner) => ({ ...owner })),
         topology: plan.topology.map((owner) => ({ ...owner })),
+        proved: [],
       });
       return token;
     },

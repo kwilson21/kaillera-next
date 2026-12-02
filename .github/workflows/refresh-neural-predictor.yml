@@ -6,13 +6,19 @@ on:
     - cron: '0 7 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: refresh-neural-predictor
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
   refresh-model:
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,6 +27,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+
+      - name: Install locked Python dependencies
+        run: |
+          python -m pip install uv==0.13.8
+          uv sync --directory server --frozen --extra dev
 
       - name: Train and verify dynamic real/synthetic model
         env:
@@ -34,47 +45,33 @@ jobs:
           TRAINING_R2_ACCESS_KEY_ID: ${{ secrets.TRAINING_R2_ACCESS_KEY_ID }}
           TRAINING_R2_SECRET_ACCESS_KEY: ${{ secrets.TRAINING_R2_SECRET_ACCESS_KEY }}
         run: |
-          python3 tools/train_neural_predictor.py
-          python3 tools/benchmark_neural_predictor.py
+          uv run --directory server --frozen --extra dev python ../tools/train_neural_predictor.py
+          uv run --directory server --frozen --extra dev python ../tools/benchmark_neural_predictor.py
 
       - name: Run predictor unit tests
         run: |
-          python3 -c '
-          import os, tempfile
-          from pathlib import Path
-          import tests.test_neural_predictor as t
-
-          class _MP:
-              def __init__(self): self._saved = {}
-              def setenv(self, k, v):
-                  if k not in self._saved: self._saved[k] = os.environ.get(k)
-                  os.environ[k] = v
-              def delenv(self, k, raising=True):
-                  if k not in self._saved: self._saved[k] = os.environ.get(k)
-                  os.environ.pop(k, None)
-              def undo(self):
-                  for k, v in self._saved.items():
-                      if v is None: os.environ.pop(k, None)
-                      else: os.environ[k] = v
-
-          with tempfile.TemporaryDirectory() as d:
-              t.test_native_neural_self_healing_and_cost_predictor(Path(d))
-              mp = _MP()
-              try:
-                  t.test_committed_model_loads_and_respects_kill_switch(mp, Path(d))
-              finally:
-                  mp.undo()
-              t.test_prod_profiler_parses_misprediction_lines()
-          '
+          uv run --directory server --frozen --extra dev pytest --noconftest -p no:playwright ../tests/test_neural_predictor.py
 
       - name: Check for model update
         id: diff
         run: |
-          if git diff --quiet server/config/neural_predictor_model.json; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
+          python3 -c '
+          import json, subprocess, sys
+          cur = json.load(open("server/config/neural_predictor_model.json"))
+          try:
+              prev_raw = subprocess.check_output(
+                  ["git", "show", "HEAD:server/config/neural_predictor_model.json"],
+                  text=True,
+              )
+              prev_sha = json.loads(prev_raw).get("sha256")
+          except Exception:
+              prev_sha = None
+          cur_sha = cur.get("sha256")
+          changed = cur_sha != prev_sha
+          print(f"prev_sha={prev_sha} cur_sha={cur_sha} changed={changed}")
+          with open(sys.argv[1], "a") as fh:
+              fh.write("changed=" + ("true" if changed else "false") + "\n")
+          ' "$GITHUB_OUTPUT"
 
       - name: Open or update refresh PR
         if: steps.diff.outputs.changed == 'true'
@@ -87,20 +84,22 @@ jobs:
           git checkout -B "$BRANCH"
           git add server/config/neural_predictor_model.json
           git commit -m "chore(predictor): refresh prod-calibrated neural input predictor model"
+          git fetch origin "$BRANCH" || true
           git push --force-with-lease origin "$BRANCH"
 
-          SUMMARY="$(python3 -c '
+          SUMMARY="$(python3 - <<'PY'
           import json
           d = json.load(open("server/config/neural_predictor_model.json"))
           v = d["verification"]
           p = d["profile"]
-          print(f"- Source: `{p[\"source\"]}` (matches={p[\"matches_sampled\"]}, mispredictions={p[\"mispredictions_sampled\"]})")
-          print(f"- SHA-256: `{d[\"sha256\"][:16]}...`")
-          print(f"- Held-out rollback reduction: **{v[\"heldout_rollback_reduction\"]:.1%}**")
-          print(f"- Held-out replay-step reduction: **{v[\"heldout_replay_step_reduction\"]:.1%}**")
-          print(f"- Ramp replay-step reduction: **{v[\"ramp_replay_step_reduction\"]:.1%}**")
-          print(f"- Adversarial replay-step delta: **{v[\"adversarial_replay_step_delta\"]:+.2%}**")
-          ')"
+          print(f"- Source: `{p['source']}` (matches={p['matches_sampled']}, mispredictions={p['mispredictions_sampled']})")
+          print(f"- SHA-256: `{d['sha256'][:16]}...`")
+          print(f"- Held-out rollback reduction: **{v['heldout_rollback_reduction']:.1%}**")
+          print(f"- Held-out replay-step reduction: **{v['heldout_replay_step_reduction']:.1%}**")
+          print(f"- Ramp replay-step reduction: **{v['ramp_replay_step_reduction']:.1%}**")
+          print(f"- Adversarial replay-step delta: **{v['adversarial_replay_step_delta']:+.2%}**")
+          PY
+          )"
 
           if gh pr view "$BRANCH" >/dev/null 2>&1; then
             gh pr edit "$BRANCH" --body "$SUMMARY"

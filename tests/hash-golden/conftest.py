@@ -19,9 +19,8 @@ _LIB_PATH = _HERE / "build" / "libkn_hash_registry_test.so"
 
 @pytest.fixture(scope="session", autouse=True)
 def _build_native_lib():
-    if not _LIB_PATH.exists():
-        script = _HERE / "build_native.sh"
-        subprocess.run(["bash", str(script)], check=True)
+    script = _HERE / "build_native.sh"
+    subprocess.run(["bash", str(script)], check=True)
     assert _LIB_PATH.exists()
 
 

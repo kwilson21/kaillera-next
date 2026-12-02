@@ -110,6 +110,7 @@ function page(holdAudio = false) {
     ${between('// -- Spectator canvas streaming --------------------------------------------', 'const showSpectatorVideo')}
     const handlePeerDisconnect = () => {};
     const clearStartupConnectWatchdog = () => {};
+    const clearPeerReconnectTimers = () => {};
     const _stopPeerReconnect = () => {};
     const opened = (remoteSid, peer, ch) => { ${open} };
     ({

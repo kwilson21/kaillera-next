@@ -131,6 +131,7 @@ export const createDiagnostics = () => {
   const emulatorModule = (): DiagModule | undefined => page().EJS_emulator?.gameManager?.Module;
 
   // -- Diag event hooks state --
+  const MAX_EVENT_LOG = 500;
   const eventLog: DiagEvent[] = [];
   let hookInstalled = false;
   let visHandler: (() => void) | null = null;
@@ -138,6 +139,9 @@ export const createDiagnostics = () => {
   let blurHandler: (() => void) | null = null;
   let touchHandlers: TouchHook[] = [];
   let observer: MutationObserver | null = null;
+  let patchedMod: DiagModule | null = null;
+  let origPauseMainLoop: DiagModule['pauseMainLoop'] | undefined;
+  let origResumeMainLoop: DiagModule['resumeMainLoop'] | undefined;
 
   // -- Diag input state --
   const playerAddrs: (number | null)[] = [null, null, null, null]; // per-player input base addresses
@@ -379,6 +383,7 @@ export const createDiagnostics = () => {
   // -- Async event hooks --
 
   const record = (type: DiagEvent['type'], detail: string): void => {
+    if (eventLog.length >= MAX_EVENT_LOG) eventLog.shift();
     eventLog.push({ t: performance.now(), type, detail });
   };
 
@@ -417,8 +422,11 @@ export const createDiagnostics = () => {
 
     const diagMod = emulatorModule();
     if (diagMod) {
+      patchedMod = diagMod;
       const origPause = diagMod.pauseMainLoop;
       const origResume = diagMod.resumeMainLoop;
+      origPauseMainLoop = origPause;
+      origResumeMainLoop = origResume;
       if (origPause) {
         diagMod.pauseMainLoop = function (...args) {
           record('mainloop', 'paused');
@@ -663,6 +671,13 @@ export const createDiagnostics = () => {
       if (observer) {
         observer.disconnect();
         observer = null;
+      }
+      if (patchedMod) {
+        if (origPauseMainLoop !== undefined) patchedMod.pauseMainLoop = origPauseMainLoop;
+        if (origResumeMainLoop !== undefined) patchedMod.resumeMainLoop = origResumeMainLoop;
+        patchedMod = null;
+        origPauseMainLoop = undefined;
+        origResumeMainLoop = undefined;
       }
       hookInstalled = false;
     }

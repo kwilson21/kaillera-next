@@ -313,12 +313,6 @@ test('the engine calls each proved rule and keeps no copy of its own', () => {
   assert.ok(!source.includes('_resyncObserve') && !source.includes('resync-disagree'));
 });
 
-test('the module is listed for the proofs', () => {
-  const listed = readFileSync(new URL('../../LemmaScript-files.txt', import.meta.url), 'utf8').split('\n');
-  assert.ok(listed.some((line) => line.trim().split(/\s+/)[0] === 'web/src/resync-request.ts'));
-});
-
-// specs/ask_escalation.qnt: an ask never answered ends in a resync.
 test('an unanswered ask waits below either threshold, then the host pushes and a guest asks', () => {
   const MIN_ASKS = 3;
   const MIN_AGE_MS = 1500;

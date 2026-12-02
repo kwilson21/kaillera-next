@@ -16,7 +16,6 @@
  *
  * Wires its own controls (#switch2-connect-btn, #switch2-status in play.html).
  */
-import { Duration, Effect } from 'effect';
 
 // Switch 2 Pro only: Joy-Con 2 and the NSO GameCube pad take the same handshake but no
 // gamepad profile maps their buttons. Switch 1 pads use other product IDs and work natively.
@@ -134,20 +133,29 @@ export const isPro2Gamepad = (gamepad: { readonly id: string } | null | undefine
  * device is closed, and a read that fails is ignored either way. `inbound` is
  * undefined for an interface with no IN endpoint: then only the gap is waited.
  */
-export const replyThenGap = Effect.fnUntraced(function* (
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+export const replyThenGap = async (
   device: Pick<UsbDevice, 'transferIn'>,
   inbound: number | undefined,
   replyTimeoutMs: number,
   gapMs: number,
-): Effect.fn.Return<void> {
+): Promise<void> => {
   if (inbound !== undefined) {
-    yield* Effect.tryPromise(() => device.transferIn(inbound, 64)).pipe(
-      Effect.ignore,
-      Effect.timeoutOption(Duration.millis(replyTimeoutMs)),
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        device.transferIn(inbound, 64).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, replyTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
-  yield* Effect.sleep(Duration.millis(gapMs));
-});
+  await sleep(gapMs);
+};
 
 /** How long the handshake waits; the defaults are what real hardware gets. */
 export interface EnableOptions {
@@ -323,7 +331,7 @@ export const startSwitch2Usb = (host: Switch2Host): Switch2Usb => {
           await device.clearHalt('out', endpoints.out).catch(() => undefined);
           throw new Error(`handshake command ${n + 1} of ${SWITCH2_COMMANDS.length}: ${result.status}`);
         }
-        await Effect.runPromise(replyThenGap(device, endpoints.in, replyTimeoutMs, gapMs));
+        await replyThenGap(device, endpoints.in, replyTimeoutMs, gapMs);
       }
       info('[switch2-usb] handshake sent');
       setStatus('Switch 2 controller enabled — press any button.');

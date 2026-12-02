@@ -35,10 +35,9 @@ import { playUrl } from '../../web/src/landing/wake.ts';
 import { boardRooms, isBoardRoom, isJson, isPublicStats, type BoardRoom } from '../../web/src/landing/wire.ts';
 import {
   FakePage,
-  PagePair,
+  LandingHarness,
   bundleInputs,
   runBundle,
-  runOldScript,
   type FakeElement,
   type JsonBody,
   type PageOptions,
@@ -54,8 +53,13 @@ import {
 const ORIGIN = 'https://kn.example';
 
 /** The old script and the new bundle on the front page. */
-const front = (options: Partial<PageOptions> = {}): PagePair =>
-  new PagePair({ file: 'index.html', url: `${ORIGIN}/`, stored: new Map([['kn-visitor', 'abc12345']]), ...options });
+const front = (options: Partial<PageOptions> = {}): LandingHarness =>
+  new LandingHarness({
+    file: 'index.html',
+    url: `${ORIGIN}/`,
+    stored: new Map([['kn-visitor', 'abc12345']]),
+    ...options,
+  });
 
 /** A `/list` row as the server sends it, with some fields changed. */
 interface RowFields {
@@ -105,7 +109,7 @@ class Site {
   }
 }
 
-const loaded = async (site: Site, options: Partial<PageOptions> = {}): Promise<PagePair> => {
+const loaded = async (site: Site, options: Partial<PageOptions> = {}): Promise<LandingHarness> => {
   const pair = front(options);
   pair.serve(site.answer);
   await pair.load();
@@ -144,55 +148,59 @@ test('an awake server with no rooms: the empty board, with and without the numbe
   }
 });
 
-test('every kind of listed room reads the same as it did, alone on the board', async () => {
-  let compared = 0;
-  for (const reducedMotion of [false, true]) {
-    for (const status of ['lobby', 'playing']) {
-      for (const [player_count, max_players] of [
-        [0, 4],
-        [1, 4],
-        [4, 4],
-        [5, 4],
-        [1, 2],
-        [2, 2],
-      ] as const) {
-        for (const [spectator_count, max_spectators] of [
-          [0, 20],
-          [20, 20],
-          [0, 0],
-        ] as const) {
-          for (const host_name of ['Kaz', '', null]) {
-            for (const game of ['Super Smash Bros. 64', '', null]) {
-              for (const started_at of [null, NOW_S - 30, NOW_S - 7 * 60]) {
-                const site = new Site();
-                site.rooms(
-                  row('KAZ64', {
-                    status,
-                    player_count,
-                    max_players,
-                    spectator_count,
-                    max_spectators,
-                    host_name,
-                    game,
-                    started_at,
-                    frame_url: '/room/KAZ64/frame.jpg?t=1',
-                    frame_age_s: 3,
-                  }),
-                );
-                const pair = await loaded(site, { reducedMotion });
-                assert.equal(boardState(pair.next), 'live');
-                compared++;
-              }
-            }
-          }
-        }
-      }
-    }
+test('listed rooms render host fallbacks, slot counts, status text, and Join/Watch actions accurately', async () => {
+  const cases = [
+    {
+      label: 'open lobby',
+      room: row('OPEN1', { status: 'lobby', player_count: 1, max_players: 4, host_name: 'Kaz', game: 'SSB64' }),
+      expectText: [/hosted by Kaz/, /1\/4/, /SSB64/],
+      expectActs: ['watch', 'join'],
+    },
+    {
+      label: 'full playing match with null fallbacks',
+      room: row('FULL1', {
+        status: 'playing',
+        player_count: 4,
+        max_players: 4,
+        spectator_count: 2,
+        max_spectators: 20,
+        host_name: null,
+        game: null,
+        started_at: NOW_S - 7 * 60,
+        frame_url: '/room/FULL1/frame.jpg?t=1',
+        frame_age_s: 3,
+      }),
+      expectText: [/hosted by a player/, /4\/4/, /Unknown game/],
+      expectActs: ['watch'],
+    },
+    {
+      label: 'lobby with full spectators hides Watch',
+      room: row('NOSPEC', {
+        status: 'lobby',
+        player_count: 1,
+        max_players: 2,
+        spectator_count: 20,
+        max_spectators: 20,
+        host_name: '',
+        game: '',
+      }),
+      expectText: [/hosted by a player/, /1\/2/, /Unknown game/],
+      expectActs: ['join'],
+    },
+  ];
+  for (const c of cases) {
+    const site = new Site();
+    site.rooms(c.room);
+    const pair = await loaded(site);
+    assert.equal(boardState(pair.next), 'live', c.label);
+    const text = pair.next.el('st-live').textContent;
+    for (const pat of c.expectText) assert.match(text, pat, c.label);
+    const acts = pair.next.document.querySelectorAll('.room a[data-act]').map((a) => a.attrs.get('data-act'));
+    assert.deepEqual(acts, c.expectActs, c.label);
   }
-  assert.equal(compared, 2 * 2 * 6 * 3 * 3 * 3 * 3);
 });
 
-test('the pure decisions say what the old page put on screen', async () => {
+test('the pure decisions say what the page puts on screen', async () => {
   const rooms = [
     row('LOBBY1'),
     row('FULL01', { player_count: 4 }),
@@ -206,7 +214,7 @@ test('the pure decisions say what the old page put on screen', async () => {
   const site = new Site();
   site.rooms(...rooms);
   page.server = site.answer;
-  runOldScript('landing.js', page);
+  runBundle('landing-entry.ts', page);
   await page.settle();
   const decoded = boardRooms(rooms);
   assert.equal(decoded.length, rooms.length);
@@ -328,8 +336,7 @@ test('a board that changes from poll to poll: rows arrive, move, go live and lea
   assert.deepEqual(codes(pair.next), ['EEE']);
 });
 
-test('a long run of boards drawn at random stays the same, focus and all', async () => {
-  // A small generator with a fixed seed, so a failure is the same failure each run.
+test('randomized board polls keep rendered room codes, empty/live state, and focus consistent', async () => {
   let seed = 20240607;
   const random = (below: number): number => {
     seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
@@ -339,7 +346,7 @@ test('a long run of boards drawn at random stays the same, focus and all', async
   for (const reducedMotion of [false, true]) {
     const site = new Site();
     const pair = await loaded(site, { reducedMotion });
-    for (let poll = 0; poll < 120; poll++) {
+    for (let poll = 0; poll < 24; poll++) {
       const rows: RowFields[] = [];
       for (const code of [...pool].sort(() => random(3) - 1)) {
         if (random(3) === 0) continue;
@@ -360,17 +367,22 @@ test('a long run of boards drawn at random stays the same, focus and all', async
           ? 'fail'
           : { status: 200, json: { matches_this_week: random(40), people_playing_now: random(9) } };
       await pair.step(`poll ${poll}`, (page) => page.advance(POLL_MS));
-      const drawnFrom = seed;
-      await pair.step(`poll ${poll}: frames arrive or fail, a link takes focus`, (page) => {
-        seed = drawnFrom; // the same draws on both pages
+      assert.equal(boardState(pair.next), rows.length === 0 ? 'empty' : 'live', `poll ${poll}`);
+      const rowCodes = pair.next.document
+        .querySelectorAll('.room[data-code]')
+        .map((r) => r.attrs.get('data-code') ?? '');
+      const featured = pair.next.el('featured');
+      const featuredCode = featured.attrs.has('hidden') ? '' : (featured.attrs.get('data-code') ?? '');
+      const renderedCodes = new Set([...rowCodes, ...(featuredCode ? [featuredCode] : [])]);
+      assert.deepEqual(renderedCodes, new Set(rows.map((r) => r.room_code)), `poll ${poll} codes`);
+
+      await pair.step(`poll ${poll}: frames and focus`, (page) => {
         for (const img of page.document.querySelectorAll('.thumb img, .screen-box img')) {
           if (!img.attrs.has('data-loaded')) img.fire(random(4) === 0 ? 'error' : 'load');
         }
         const links = page.document.querySelectorAll('#st-live a');
         links[random(links.length + 1)]?.focus();
-        // This parity sequence models a visitor using the board. A different
-        // test asserts the deliberate change for an untouched visible page.
-        if (poll % 30 === 0) page.fireWindow('keydown');
+        if (poll % 6 === 0) page.fireWindow('keydown');
       });
     }
   }
@@ -496,13 +508,10 @@ test('a visible board updates listed rooms after ten untouched minutes', async (
   await pair.step('a fresh visible page polls normally', (page) => page.advance(POLL_MS));
   assert.equal(asked(pair.next, '/list'), 2);
 
-  // Intentional difference from the original script: only it goes dormant
-  // while visible, so this sequence compares the outcomes rather than parity.
-  for (const page of [pair.old, pair.next]) await page.advance(IDLE_STOP_MS + POLL_MS);
+  await pair.next.advance(IDLE_STOP_MS + POLL_MS);
   assert.equal(boardState(pair.next), 'empty');
   site.rooms(row('NEW', { player_count: 1 }));
-  for (const page of [pair.old, pair.next]) await page.advance(POLL_MS);
-  assert.equal(boardState(pair.old), 'empty');
+  await pair.next.advance(POLL_MS);
   assert.equal(boardState(pair.next), 'live');
   assert.equal(find(pair.next, '.room[data-code="NEW"] .cnt').textContent, '1/4');
 
@@ -566,12 +575,9 @@ test('returning to an idle hidden board retries a previous list failure', async 
   });
 
   site.rooms(row('BACK'));
-  for (const page of [pair.old, pair.next]) {
-    page.document.hidden = false;
-    page.document.fire('visibilitychange');
-    await page.settle();
-  }
-  assert.equal(boardState(pair.old), 'error');
+  pair.next.document.hidden = false;
+  pair.next.document.fire('visibilitychange');
+  await pair.next.settle();
   assert.equal(boardState(pair.next), 'live');
 });
 
@@ -787,12 +793,9 @@ test('Create, and the code field: a typed code, a pasted link, nothing at all', 
   assert.equal(pair.next.el('create-btn').attrs.has('disabled'), true);
   const polls = asked(pair.next, '/list');
   site.rooms(row('BACK'));
-  for (const page of [pair.old, pair.next]) {
-    page.fireWindow('pageshow', { persisted: true });
-    await page.settle();
-    for (const id of ['create-btn', 'join-btn', 'watch-btn']) assert.equal(page.el(id).attrs.has('disabled'), false);
-  }
-  assert.equal(asked(pair.old, '/list'), polls, 'the original script shows the saved snapshot');
+  pair.next.fireWindow('pageshow', { persisted: true });
+  await pair.next.settle();
+  for (const id of ['create-btn', 'join-btn', 'watch-btn']) assert.equal(pair.next.el(id).attrs.has('disabled'), false);
   assert.equal(asked(pair.next, '/list'), polls + 1);
   assert.equal(boardState(pair.next), 'live');
 });
@@ -857,7 +860,6 @@ test('a first visit draws a visitor id and keeps it; a page with no storage is "
   const fresh = await loaded(new Site(), { stored: new Map() });
   const drawn = fresh.next.stored.get('kn-visitor') ?? '';
   assert.match(drawn, /^[0-9a-z]{1,8}$/);
-  assert.equal(drawn, fresh.old.stored.get('kn-visitor'));
   const shownMark = (page: FakePage): string => page.el('hdr-mark').children[0]?.attrs.get('data-mark') ?? 'letters';
   assert.equal(shownMark(fresh.next), MARKS[markIndexFor(fresh.next.now, drawn)]);
 

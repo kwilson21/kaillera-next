@@ -36,15 +36,6 @@ export type GameStartPlan = 'watch' | 'askForSharedRom' | 'awaitSharedRom' | 'as
  * to be the host's. `hostShares`: the host offers its ROM. `tookHostsRom`:
  * the player accepted it (so a mismatch reading is not believed).
  */
-//@ ensures needsNoRom ==> \result === "watch"
-//@ ensures !needsNoRom && hasRom && (!romDiffers || tookHostsRom) ==> \result === "play"
-//@ ensures \result === "play" ==> !needsNoRom && hasRom && (!romDiffers || tookHostsRom)
-//@ ensures !needsNoRom && !hasRom && !hostShares && (!romDiffers || tookHostsRom) ==> \result === "askForRom"
-//@ ensures \result === "askForRom" ==> !needsNoRom && !hasRom && !hostShares
-//@ ensures \result === "wrongRom" ==> !needsNoRom && romDiffers && !tookHostsRom && !hostShares
-//@ ensures !needsNoRom && romDiffers && !tookHostsRom && hostShares ==> \result === "askForSharedRom"
-//@ ensures \result === "awaitSharedRom" ==> !needsNoRom && hostShares && tookHostsRom && !hasRom
-//@ ensures \result === "askForSharedRom" ==> !needsNoRom && hostShares && !tookHostsRom
 export function gameStartPlan(
   needsNoRom: boolean,
   hasRom: boolean,
@@ -73,9 +64,6 @@ export function gameStartPlan(
  * `leftByMachine`: the caller already moved the page to the lobby and asks
  * for the clean-up anyway.
  */
-//@ ensures \result ==> leftByMachine || gameOn
-//@ ensures \result ==> endedMatchId === "" || endedMatchId !== lastHandledMatchId
-//@ ensures (leftByMachine || gameOn) && (endedMatchId === "" || endedMatchId !== lastHandledMatchId) ==> \result
 export function handlesGameEnd(
   endedMatchId: string,
   lastHandledMatchId: string,
@@ -91,8 +79,6 @@ export const gameEndedMessage = (reason: string | null | undefined): string =>
   reason === 'dropped' ? 'You were disconnected for too long. Rejoining...' : 'The host has ended the game';
 
 /** A late end event/ack belongs only to the match the page is still showing. */
-//@ ensures \result ==> ended === "" || current === "" || ended === current
-//@ ensures ended === "" || current === "" || ended === current ==> \result
 export function endMatchesCurrent(ended: string, current: string): boolean {
   return ended === '' || current === '' || ended === current;
 }

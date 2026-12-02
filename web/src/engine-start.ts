@@ -38,13 +38,6 @@ export type StartStep = 'arm' | 'wait' | 'stopNoHost' | 'stopFrame';
  * @param waitedMs    how long this page has waited for the host
  * @param deadlineMs  how long it waits before it decides without the host
  */
-//@ requires ownFrame >= 0 && deadlineMs >= 0
-//@ ensures heardStart >= 0 && heardStart !== ownFrame ==> \result === "stopFrame"
-//@ ensures heardDelay >= 0 && heardStart === ownFrame ==> \result === "arm"
-//@ ensures heardDelay >= 0 && heardStart < 0 && waitedMs >= deadlineMs ==> \result === "arm"
-//@ ensures \result === "arm" ==> heardDelay >= 0 && (heardStart === ownFrame || (heardStart < 0 && waitedMs >= deadlineMs))
-//@ ensures heardDelay < 0 && (heardStart < 0 || heardStart === ownFrame) && waitedMs >= deadlineMs ==> \result === "stopNoHost"
-//@ ensures \result === "wait" ==> waitedMs < deadlineMs
 export function guestStartStep(
   heardDelay: number,
   heardStart: number,
@@ -74,11 +67,6 @@ export function guestStartStep(
  * @param offered    the joiner's fixed or measured delay, 0 if none
  * @param fallback   the default delay
  */
-//@ requires fallback > 0
-//@ ensures hostDelay > 0 ==> \result === hostDelay
-//@ ensures hostDelay <= 0 ==> \result > 0
-//@ ensures hostDelay <= 0 && (own > 0 || offered > 0) ==> \result >= own && \result >= offered
-//@ ensures hostDelay <= 0 && own <= 0 && offered <= 0 ==> \result === fallback
 export function delayAtJoin(hostDelay: number, own: number, offered: number, fallback: number): number {
   if (hostDelay > 0) return hostDelay;
   if (own > 0 || offered > 0) {

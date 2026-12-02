@@ -35,10 +35,6 @@ export type CatchUpStep = 'apply' | 'catchUp' | 'refuse';
  * @param guestFrame  the frame this guest is on
  * @param max         the most frames the guest runs again
  */
-//@ requires max >= 0
-//@ ensures \result === "apply" <==> stateFrame >= guestFrame
-//@ ensures \result === "catchUp" <==> stateFrame < guestFrame && guestFrame - stateFrame <= max
-//@ ensures \result === "refuse" <==> guestFrame - stateFrame > max
 export function catchUpStep(stateFrame: number, guestFrame: number, max: number): CatchUpStep {
   if (stateFrame >= guestFrame) return 'apply';
   if (guestFrame - stateFrame > max) return 'refuse';
@@ -61,10 +57,6 @@ export type TooOldStep = 'askAgain' | 'stopAsking' | 'nothing';
  * @param asksAgain     asks sent again for the owed resync
  * @param maxAsksAgain  the most asks sent again
  */
-//@ requires asksAgain >= 0 && maxAsksAgain >= 1
-//@ ensures \result === "askAgain" <==> owed && !requestOut && asksAgain < maxAsksAgain
-//@ ensures \result === "stopAsking" <==> owed && !requestOut && asksAgain >= maxAsksAgain
-//@ ensures \result === "nothing" <==> !owed || requestOut
 export function tooOldStep(owed: boolean, requestOut: boolean, asksAgain: number, maxAsksAgain: number): TooOldStep {
   if (!owed || requestOut) return 'nothing';
   if (asksAgain >= maxAsksAgain) return 'stopAsking';

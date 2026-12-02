@@ -27,6 +27,8 @@ for (const mode of ['dual', 'unreliable']) {
       const _lockstepWaitAt = new Map([[2, 1100]]);
       let fallback = null;
       const _syncLog = () => {};
+      const _effectivePeerTransport = (p) => p?.rbTransport || _rbTransport;
+      const _switchPeerInputsToReliable = (_sid, _p, reason) => { fallback = reason; };
       const _switchInputsToReliable = (reason) => { fallback = reason; };
       ${engineFunction('clearPeerStallTimers')}
       ${engineFunction('resetPeerRollbackTransport')}
@@ -104,6 +106,7 @@ function sender(mode: 'dual' | 'reliable' | 'unreliable' = 'dual', mesh = false)
   const tick = vm.runInContext(
     `
     let _useCRollback = true, _rbPendingInputLastLogAt = 0, _checkpointBootInput = null;
+    const _effectivePeerTransport = (p) => p?.rbTransport || _rbTransport;
     const _catchUpTo = -1, _syncLog = () => {}, _formatInputBrief = () => '';
     const getActivePeers = () => activePeers, _resumeInputGuardUntil = 0, _lifecycleResyncPending = false;
     ${between('  const _resumeSuppressesLocalInput =', ';')};

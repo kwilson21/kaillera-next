@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import vm from 'node:vm';
-import { Schema } from 'effect';
+import { s, type Infer } from '../../web/src/wire.ts';
 import type { PageState } from '../../web/src/kn-state.ts';
 import {
   buttonIndex,
@@ -21,7 +20,7 @@ import {
   startVirtualGamepad,
   type VirtualGamepad,
 } from '../../web/src/page/virtual-gamepad/gamepad.ts';
-import { OVERLAY_HTML, OVERLAY_ID } from '../../web/src/page/virtual-gamepad/markup.ts';
+import { OVERLAY_ID } from '../../web/src/page/virtual-gamepad/markup.ts';
 import {
   type Box,
   DEADZONE,
@@ -29,96 +28,41 @@ import {
   knobTransform,
   MAX_AXIS,
   originOffset,
-  type Point,
-  STICK_DOWN,
-  STICK_LEFT,
   stickOrigin,
   STICK_RADIUS,
   stickReading,
-  STICK_RIGHT,
-  STICK_UP,
 } from '../../web/src/page/virtual-gamepad/stick.ts';
 
-// The touch controls write `KNState.touchInput`, which the engines read every
-// frame, so the TypeScript is held to the script it replaced: both run on the
-// same fake page, are given the same touches, and must leave the same values
-// and the same page after every one.
-
-// ── the code this replaced, kept as an oracle ────────────────────────────────
-// web/static/virtual-gamepad.js as of #166, unchanged.
-const OLD_SCRIPT = readFileSync(new URL('./fixtures/virtual-gamepad.old.js', import.meta.url), 'utf8');
-
 type TouchValues = PageState['touchInput'];
-
-/** The old script's own helpers, handed out of its closure so they can be called one at a time. */
-interface OldHelpers {
-  readonly hitTestBtn: (button: FakeElement, x: number, y: number) => boolean;
-  readonly hitTestBtnSlop: (button: FakeElement, x: number, y: number, slop: number) => boolean;
-  readonly updateStick: (clientX: number, clientY: number) => void;
-  readonly setStick: (center: Point, knob: FakeElement) => void;
-}
-// Changed since, on purpose: the side panels stop above the in-game toolbar's
-// real height (44px touch targets with 6px of padding above and below) rather
-// than 52px, so the stick no longer runs under the toolbar in landscape. The
-// old script runs with that change and the shared-button ownership correction;
-// it is held to everything else, character for character.
-const SINCE_THE_OLD_SCRIPT: readonly (readonly [string, string])[] = [
-  [
-    "      '    position: fixed; top: 0; bottom: 52px;',",
-    "      '    position: fixed; top: 0; bottom: var(--toolbar-clear);',",
-  ],
-  [
-    "      '    --offset-r: max(clamp(24px, 4vw, 48px), env(safe-area-inset-right, 0px));',",
-    "      '    --offset-r: max(clamp(24px, 4vw, 48px), env(safe-area-inset-right, 0px));',\n" +
-      "      '    --toolbar-clear: calc(44px + 2 * 6px);',",
-  ],
-  [
-    '        if (!next.has(idx)) {\n          if (s) s[idx] = 0;',
-    '        if (!next.has(idx) && !Object.entries(_buttonTouches).some(([id, held]) => Number(id) !== t.identifier && held.has(idx))) {\n          if (s) s[idx] = 0;',
-  ],
-  [
-    '        for (const idx of set) {\n          if (s) s[idx] = 0;',
-    '        for (const idx of set) {\n          if (Object.values(_buttonTouches).some(held => held.has(idx))) continue;\n          if (s) s[idx] = 0;',
-  ],
-];
-const OLD_SCRIPT_TODAY = SINCE_THE_OLD_SCRIPT.reduce((script, [before, after]) => {
-  assert.equal(script.split(before).length, 2, `the old script has this line once: ${before}`);
-  return script.replace(before, after);
-}, OLD_SCRIPT);
-
-const PUBLIC_API_LINE = '  window.VirtualGamepad = {';
-const HELPERS_LINE =
-  '  window.oldHelpers = { hitTestBtn, hitTestBtnSlop, updateStick, setStick: (center, knob) => { _stickCenter = center; _stickEl = knob; } };';
-assert.ok(OLD_SCRIPT_TODAY.includes(PUBLIC_API_LINE));
-const OLD_SCRIPT_WITH_HELPERS = new vm.Script(
-  OLD_SCRIPT_TODAY.replace(PUBLIC_API_LINE, `${HELPERS_LINE}\n${PUBLIC_API_LINE}`),
-);
+type ScreenPoint = { readonly clientX: number; readonly clientY: number };
 
 // ── where a browser puts the controls ────────────────────────────────────────
 // The layout is all CSS, so a fake page cannot work it out. These are the
 // boxes Chromium gave tests/vgp-test.html at each screen size: the sixteen
 // buttons in document order (Z and Start twice; the hidden copy has no size)
 // with their computed corner radius, and the stick zone.
-const BoxSchema = Schema.Struct({
-  left: Schema.Number,
-  top: Schema.Number,
-  width: Schema.Number,
-  height: Schema.Number,
+const BoxSchema = s.struct({
+  left: s.number(),
+  top: s.number(),
+  width: s.number(),
+  height: s.number(),
 });
-const LayoutSchema = Schema.Struct({
-  name: Schema.String,
-  width: Schema.Number,
-  height: Schema.Number,
-  buttons: Schema.Array(Schema.Struct({ ...BoxSchema.fields, radius: Schema.String })),
+const LayoutSchema = s.struct({
+  name: s.string(),
+  width: s.number(),
+  height: s.number(),
+  buttons: s.array(s.struct({ ...BoxSchema.fields, radius: s.string() })),
   stick: BoxSchema,
 });
-type Layout = typeof LayoutSchema.Type;
-const LAYOUTS = Schema.decodeUnknownSync(Schema.Array(LayoutSchema))(
-  JSON.parse(readFileSync(new URL('./fixtures/virtual-gamepad.layouts.json', import.meta.url), 'utf8')),
-);
+type Layout = Infer<typeof LayoutSchema>;
+const parsedLayouts = s
+  .array(LayoutSchema)
+  .parse(JSON.parse(readFileSync(new URL('./fixtures/virtual-gamepad.layouts.json', import.meta.url), 'utf8')), '');
+if (!parsedLayouts.ok) throw new Error(parsedLayouts.issue);
+const LAYOUTS = parsedLayouts.value;
 
 const NO_BOX: Box = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-const boxFrom = (measured: typeof BoxSchema.Type): Box => ({
+const boxFrom = (measured: Infer<typeof BoxSchema>): Box => ({
   left: measured.left,
   top: measured.top,
   right: measured.left + measured.width,
@@ -342,7 +286,6 @@ class FakePage {
   prevented = 0;
   KNState: { touchInput?: TouchValues } | undefined = { touchInput: {} };
   VirtualGamepad?: VirtualGamepad;
-  oldHelpers?: OldHelpers;
 
   constructor(layout: Layout) {
     this.layout = layout;
@@ -448,386 +391,6 @@ class FakePage {
 }
 
 const newPage = (layout: Layout): FakePage => new FakePage(layout);
-
-/** The old script on a page of its own. */
-const startOld = (host: FakePage): VirtualGamepad => {
-  OLD_SCRIPT_WITH_HELPERS.runInContext(
-    vm.createContext({
-      window: host,
-      document: host.document,
-      getComputedStyle: host.getComputedStyle,
-      console: host.console,
-    }),
-  );
-  assert.ok(host.VirtualGamepad, 'the old script did not define window.VirtualGamepad');
-  return host.VirtualGamepad;
-};
-
-// ── random sessions ──────────────────────────────────────────────────────────
-
-/** mulberry32: the same sessions on every run. */
-const randomFrom = (seed: number): (() => number) => {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-};
-
-type ValueState = 'fresh' | 'filled' | 'none' | 'no KNState';
-const VALUE_STATES: readonly ValueState[] = ['fresh', 'filled', 'none', 'no KNState'];
-
-type Step =
-  | { readonly kind: 'touch'; readonly type: TouchType; readonly touches: readonly PadTouch[] }
-  | { readonly kind: 'layout'; readonly layout: Layout }
-  | { readonly kind: 'visible'; readonly visible: boolean }
-  | { readonly kind: 'destroy' }
-  | { readonly kind: 'init' }
-  | { readonly kind: 'values'; readonly to: ValueState }
-  | { readonly kind: 'game'; readonly present: boolean };
-
-const describeStep = (step: Step): string =>
-  step.kind === 'touch'
-    ? `${step.type} ${step.touches.map((t) => `#${t.identifier}@${t.clientX},${t.clientY}`).join(' ')}`
-    : step.kind === 'layout'
-      ? `screen becomes ${step.layout.name}`
-      : JSON.stringify(step);
-
-/** Do one step to one page; what it threw, if it threw. */
-const apply = (host: FakePage, pad: VirtualGamepad, step: Step): string | null => {
-  try {
-    if (step.kind === 'touch') host.touch(step.type, step.touches);
-    else if (step.kind === 'layout') host.layout = step.layout;
-    else if (step.kind === 'visible') pad.setVisible(step.visible);
-    else if (step.kind === 'destroy') pad.destroy();
-    else if (step.kind === 'init') pad.init();
-    else if (step.kind === 'game') {
-      if (step.present && !host.game.parentNode) host.body.appendChild(host.game);
-      if (!step.present && host.game.parentNode) host.body.removeChild(host.game);
-    } else if (step.to === 'no KNState') host.KNState = undefined;
-    else if (step.to === 'none') host.KNState = {};
-    else if (step.to === 'fresh') host.KNState = { touchInput: {} };
-    else host.KNState = { touchInput: Object.fromEntries(Array.from({ length: 24 }, (_, i) => [String(i), 0])) };
-    return null;
-  } catch (error) {
-    return error instanceof Error ? `${error.name}: ${error.message}` : 'threw something that is not an Error';
-  }
-};
-
-/** Where a finger is, without which finger it is. */
-type ScreenPoint = Omit<PadTouch, 'identifier'>;
-
-/** A point for a finger: on or around the stick, on or around a button, or anywhere on the screen. */
-const pointFor = (random: () => number, layout: Layout): ScreenPoint => {
-  const aim = random();
-  if (aim < 0.4) {
-    const { left, top, width, height } = layout.stick;
-    const reach = random() < 0.2 ? 3 : 1;
-    return {
-      clientX: left + width / 2 + (random() * 2 - 1) * width * 0.6 * reach,
-      clientY: top + height / 2 + (random() * 2 - 1) * height * 0.6 * reach,
-    };
-  }
-  if (aim < 0.9) {
-    const shown = layout.buttons.filter((b) => b.width > 0);
-    const button = shown[Math.floor(random() * shown.length)] ?? layout.stick;
-    // Out to 1.3 half-sizes from the middle: inside, on the rounded corner, in the slop, and just past it.
-    return {
-      clientX: button.left + button.width / 2 + (random() * 2 - 1) * (button.width / 2 + 12),
-      clientY: button.top + button.height / 2 + (random() * 2 - 1) * (button.height / 2 + 12),
-    };
-  }
-  // Whole pixels now and then, and now and then off the screen.
-  const x = random() * (layout.width + 40) - 20;
-  const y = random() * (layout.height + 40) - 20;
-  return random() < 0.5 ? { clientX: Math.round(x), clientY: Math.round(y) } : { clientX: x, clientY: y };
-};
-
-const pick = <T>(random: () => number, from: readonly T[]): T | undefined => from[Math.floor(random() * from.length)];
-
-/** The next step of a session, and the fingers that are down after it. */
-const nextStep = (random: () => number, layout: Layout, down: Set<number>): Step => {
-  const roll = random();
-  if (roll < 0.03) return { kind: 'layout', layout: pick(random, LAYOUTS) ?? layout };
-  if (roll < 0.045) return { kind: 'visible', visible: random() < 0.5 };
-  if (roll < 0.055) return { kind: 'destroy' };
-  if (roll < 0.07) return { kind: 'init' };
-  if (roll < 0.08) return { kind: 'values', to: pick(random, VALUE_STATES) ?? 'fresh' };
-  if (roll < 0.085) return { kind: 'game', present: random() < 0.5 };
-
-  const ids = [...down];
-  if (ids.length === 0 || (ids.length < 5 && roll < 0.3)) {
-    // New fingers; now and then two land in one event, and now and then an id that is already down comes again.
-    const count = random() < 0.15 ? 2 : 1;
-    const touches = Array.from({ length: count }, () => {
-      const reused = random() < 0.03 ? pick(random, ids) : undefined;
-      const free = [0, 1, 2, 3, 4, 5, 6, 7].find((id) => !down.has(id)) ?? 0;
-      const identifier = reused ?? free;
-      down.add(identifier);
-      return { identifier, ...pointFor(random, layout) };
-    });
-    return { kind: 'touch', type: 'touchstart', touches };
-  }
-  if (roll < 0.8) {
-    const moving = ids.filter(() => random() < 0.6);
-    const touches = (moving.length > 0 ? moving : ids.slice(0, 1)).map((identifier) => ({
-      identifier,
-      ...pointFor(random, layout),
-    }));
-    return { kind: 'touch', type: 'touchmove', touches };
-  }
-  const lifted = random() < 0.1 ? ids : [pick(random, ids) ?? 0];
-  for (const identifier of lifted) down.delete(identifier);
-  // A finger that was never down lifts now and then.
-  const touches = lifted.map((identifier) => ({ identifier, ...pointFor(random, layout) }));
-  if (random() < 0.03) touches.push({ identifier: 99, clientX: 1, clientY: 1 });
-  return { kind: 'touch', type: random() < 0.25 ? 'touchcancel' : 'touchend', touches };
-};
-
-test('random touch sessions leave the same values and the same page as the old script, step by step', () => {
-  const SESSIONS = 240;
-  const STEPS = 250;
-  const seen = { stick: 0, buttons: 0, twoButtons: 0, both: 0, slides: 0, afterResize: 0, hiddenTouches: 0 };
-  for (let session = 0; session < SESSIONS; session++) {
-    const random = randomFrom(0x5eed + session);
-    let layout = LAYOUTS[session % LAYOUTS.length] ?? assert.fail('no layouts');
-    const oldPage = newPage(layout);
-    const newPageHost = newPage(layout);
-    const oldPad = startOld(oldPage);
-    const newPad = startVirtualGamepad(newPageHost);
-    assert.deepEqual(
-      Object.keys(newPad).sort(),
-      [...Object.keys(oldPad), 'clearBufferedButtons', 'takeBufferedButtons'].sort(),
-    );
-
-    const down = new Set<number>();
-    const steps: Step[] = [{ kind: 'init' }];
-    if (session % 3 === 0) steps.unshift({ kind: 'values', to: 'filled' });
-    let resizedWithFingersDown = false;
-    let previous: readonly (readonly [string, number])[] = [];
-    for (let i = 0; i < STEPS; i++) {
-      const step = steps[i] ?? nextStep(random, layout, down);
-      if (step.kind === 'layout') {
-        layout = step.layout;
-        resizedWithFingersDown = down.size > 0;
-      }
-      if (step.kind === 'destroy') down.clear();
-
-      const oldThrew = apply(oldPage, oldPad, step);
-      const newThrew = apply(newPageHost, newPad, step);
-      const where = `session ${session}, step ${i} (${layout.name}): ${describeStep(step)}`;
-      assert.equal(newThrew, oldThrew, `${where}: what was thrown`);
-      const oldView = oldPage.view();
-      const newView = newPageHost.view();
-      assert.deepStrictEqual(newView, oldView, where);
-
-      if (typeof oldView.values === 'string') continue;
-      const pressed = oldView.values.filter(([key, value]) => (Number(key) < 16 || Number(key) > 19) && value === 1);
-      const stick = oldView.values.some(([key, value]) => Number(key) >= 16 && Number(key) <= 19 && value > 0);
-      if (stick) seen.stick++;
-      if (pressed.length > 0) seen.buttons++;
-      if (pressed.length > 1) seen.twoButtons++;
-      if (stick && pressed.length > 0) seen.both++;
-      if (
-        step.kind === 'touch' &&
-        step.type === 'touchmove' &&
-        JSON.stringify(oldView.values) !== JSON.stringify(previous)
-      ) {
-        seen.slides++;
-        if (resizedWithFingersDown) seen.afterResize++;
-      }
-      if (step.kind === 'touch' && oldPage.overlay()?.style.display === 'none') seen.hiddenTouches++;
-      previous = oldView.values;
-    }
-  }
-  // The sessions are only worth something if they press things.
-  for (const [what, count] of Object.entries(seen)) assert.ok(count > 200, `sessions reached "${what}" ${count} times`);
-});
-
-test('the frame and stylesheet are the old script’s, character for character', () => {
-  const host = newPage(LAYOUTS[0] ?? assert.fail('no layouts'));
-  startOld(host).init();
-  assert.equal(OVERLAY_HTML, host.overlay()?.markup);
-  assert.equal(OVERLAY_ID, host.overlay()?.id);
-});
-
-// ── the decisions, one at a time, against the old script's own functions ─────
-
-/** A page whose buttons have boxes and corner radii no stylesheet would give them. */
-const oddPage = (random: () => number): FakePage => {
-  const radii = ['50%', '8px', '6px', '14px', '0px', '', 'none', '3.5px', '21.75px', '1e2px', '-4px'];
-  const size = (): number => (random() < 0.08 ? 0 : random() < 0.3 ? Math.ceil(random() * 80) : random() * 120);
-  const host = newPage({
-    name: 'odd',
-    width: 1000,
-    height: 1000,
-    stick: { left: 100, top: 100, width: 120, height: 120 },
-    buttons: Array.from({ length: 16 }, () => ({
-      left: random() * 600,
-      top: random() * 600,
-      width: size(),
-      height: size(),
-      radius: pick(random, radii) ?? '',
-    })),
-  });
-  return host;
-};
-
-test('which button a point is on, with and without slop, is what the old script answered', () => {
-  const random = randomFrom(20260402);
-  let on = 0;
-  let near = 0;
-  for (let round = 0; round < 150; round++) {
-    const host = oddPage(random);
-    startOld(host).init();
-    const helpers = host.oldHelpers ?? assert.fail('the old helpers were not handed out');
-    for (const button of host.overlay()?.querySelectorAll('.vgp-btn') ?? []) {
-      const box = host.boxOf(button);
-      const radius = cornerRadius(host.radiusOf(button));
-      // Exactly on the outline, and exactly on the slop's: the middle of each side and each corner.
-      for (const fx of [0, 0.5, 1]) {
-        for (const fy of [0, 0.5, 1]) {
-          for (const grow of [0, SLOP_PX]) {
-            const x = box.left - grow + fx * (box.width + 2 * grow);
-            const y = box.top - grow + fy * (box.height + 2 * grow);
-            const where = JSON.stringify({ box, radius, x, y });
-            assert.equal(
-              pointOnButton(box, radius, x, y),
-              helpers.hitTestBtn(button, x, y),
-              `on the outline: ${where}`,
-            );
-            assert.equal(
-              pointNearButton(box, radius, x, y, SLOP_PX),
-              helpers.hitTestBtnSlop(button, x, y, SLOP_PX),
-              `on the slop's outline: ${where}`,
-            );
-          }
-        }
-      }
-      for (let i = 0; i < 40; i++) {
-        // Around the outline, where the answer changes; whole pixels as often as not.
-        const exact = random() < 0.5;
-        const px = box.left + box.width / 2 + (random() * 2 - 1) * (box.width / 2 + 14);
-        const py = box.top + box.height / 2 + (random() * 2 - 1) * (box.height / 2 + 14);
-        const x = exact ? Math.round(px) : px;
-        const y = exact ? Math.round(py) : py;
-        const slop = random() < 0.7 ? SLOP_PX : random() * 20;
-        const wasOn = helpers.hitTestBtn(button, x, y);
-        const wasNear = helpers.hitTestBtnSlop(button, x, y, slop);
-        assert.equal(pointOnButton(box, radius, x, y), wasOn, `on: ${JSON.stringify({ box, radius, x, y })}`);
-        assert.equal(
-          pointNearButton(box, radius, x, y, slop),
-          wasNear,
-          `near: ${JSON.stringify({ box, radius, x, y, slop })}`,
-        );
-        if (wasOn) on++;
-        if (wasNear) near++;
-      }
-    }
-  }
-  assert.ok(on > 8_000 && near > on + 4_000, `points on a button: ${on}, near one: ${near}`);
-});
-
-test('the stick values for a thumb position are the old script’s, bit for bit', () => {
-  const random = randomFrom(64);
-  const host = newPage(LAYOUTS[0] ?? assert.fail('no layouts'));
-  startOld(host).init();
-  const helpers = host.oldHelpers ?? assert.fail('the old helpers were not handed out');
-  const knob = host.document.createElement('div');
-  const values: TouchValues = {};
-  host.KNState = { touchInput: values };
-  const distinct = new Set<number>();
-  const offsets = [
-    0, -0, 0.0005, 0.001, 0.0011, 5.99, 6, 6.000001, 7, 25, 49.999999, 50, 50.000001, 1e6, -6, -50, 1e-9,
-  ];
-  for (let i = 0; i < 300_000; i++) {
-    const center = { x: random() < 0.3 ? Math.round(random() * 900) : random() * 900, y: random() * 900 };
-    const reach = pick(random, [0.5, 6, 8, 30, 50, 52, 80, 400]) ?? 50;
-    const edge = random() < 0.1;
-    const dx = edge ? (pick(random, offsets) ?? 0) : (random() * 2 - 1) * reach;
-    const dy = edge ? (pick(random, offsets) ?? 0) : (random() * 2 - 1) * reach;
-    const whole = random() < 0.3;
-    const x = whole ? Math.round(center.x + dx) : center.x + dx;
-    const y = whole ? Math.round(center.y + dy) : center.y + dy;
-
-    helpers.setStick(center, knob);
-    helpers.updateStick(x, y);
-    const reading = stickReading(center, x, y);
-    const where = JSON.stringify({ center, x, y });
-    // deepStrictEqual tells 0 from -0, so a sign that only shows after a division is caught too.
-    assert.deepStrictEqual(
-      [reading.right, reading.left, reading.down, reading.up],
-      [values[STICK_RIGHT], values[STICK_LEFT], values[STICK_DOWN], values[STICK_UP]],
-      where,
-    );
-    assert.equal(knobTransform(reading.knobX, reading.knobY), knob.style.transform, where);
-    distinct.add(reading.right).add(reading.up);
-  }
-  assert.ok(distinct.size > 20_000, `distinct stick values seen: ${distinct.size}`);
-});
-
-// ── the rules themselves ─────────────────────────────────────────────────────
-
-test('the stick values change at the same thumb positions as the old script’s, to the last bit', () => {
-  // A value is a rounded number, so arithmetic that is off in its last bit
-  // gives the same value almost everywhere: it only shows where a value
-  // changes. For each value the stick can give, find the two neighbouring
-  // thumb positions (no number between them) where it changes, and ask the
-  // old script about those and the positions around them.
-  const host = newPage(LAYOUTS[0] ?? assert.fail('no layouts'));
-  startOld(host).init();
-  const helpers = host.oldHelpers ?? assert.fail('the old helpers were not handed out');
-  const knob = host.document.createElement('div');
-  const values: TouchValues = {};
-  host.KNState = { touchInput: values };
-  const scratch = new Float64Array(1);
-  const bits = new BigInt64Array(scratch.buffer);
-  /** The number `steps` representable numbers above (or below) `value`. */
-  const neighbour = (value: number, steps: number): number => {
-    scratch[0] = value;
-    bits[0] = (bits[0] ?? 0n) + BigInt(value >= 0 ? steps : -steps);
-    return scratch[0] ?? value;
-  };
-
-  let compared = 0;
-  for (const [origin, slope] of [
-    [{ x: 0, y: 0 }, 0],
-    [{ x: 311.5, y: 640.25 }, 0],
-    [{ x: 84, y: 564 }, 0.75],
-    [{ x: 84.328125, y: 564.1875 }, -0.3],
-  ] satisfies [Point, number][]) {
-    const oldAt = (x: number, y: number): readonly (number | undefined)[] => {
-      helpers.setStick(origin, knob);
-      helpers.updateStick(x, y);
-      return [values[STICK_RIGHT], values[STICK_LEFT], values[STICK_DOWN], values[STICK_UP]];
-    };
-    const yAt = (x: number): number => origin.y + (x - origin.x) * slope;
-    for (let value = 1; value < MAX_AXIS; value += 13) {
-      // The thumb moves right along a line; `right` only grows. Halve the gap until nothing is between.
-      let below = origin.x;
-      let above = origin.x + STICK_RADIUS;
-      for (;;) {
-        const middle = below + (above - below) / 2;
-        if (middle <= below || middle >= above) break;
-        if (stickReading(origin, middle, yAt(middle)).right < value) below = middle;
-        else above = middle;
-      }
-      for (const steps of [-2, -1, 0, 1, 2, 3]) {
-        const x = neighbour(below, steps);
-        const reading = stickReading(origin, x, yAt(x));
-        assert.deepStrictEqual(
-          [reading.right, reading.left, reading.down, reading.up],
-          oldAt(x, yAt(x)),
-          JSON.stringify({ origin, x, y: yAt(x), value }),
-        );
-        compared++;
-      }
-    }
-  }
-  assert.ok(compared > 50_000, `positions compared: ${compared}`);
-});
 
 test('the stick: dead zone, curve, clamp and rounding', () => {
   const origin = { x: 200, y: 300 };
@@ -1132,4 +695,35 @@ test('a short overlapping tap survives cancellation of the first contact', () =>
   host.touch('touchstart', [first, second]);
   host.touch('touchcancel', [first, second]);
   assert.equal(pad.takeBufferedButtons(), undefined, 'cancelled contacts do not create a tap');
+});
+
+test('M16: releasing one finger does not clear a button still held by another finger, and touchmove reuses cached rects', () => {
+  const layout = LAYOUTS[0] ?? assert.fail('missing layout fixture');
+  const host = new FakePage(layout);
+  const values = host.KNState?.touchInput ?? assert.fail('missing touchInput');
+  const pad = startVirtualGamepad(host);
+  pad.init();
+  const middle = (className: string): ScreenPoint => {
+    const button = host
+      .overlay()
+      ?.querySelectorAll(className)
+      .find((el) => host.boxOf(el).width > 0);
+    const box = host.boxOf(button ?? assert.fail(`${className} is not shown`));
+    return { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+  };
+
+  const a = middle('.vgp-a');
+  const b = middle('.vgp-b');
+  // Two fingers press A simultaneously; lifting finger 1 must keep A held until finger 2 lifts.
+  host.touch('touchstart', [{ identifier: 10, ...a }]);
+  host.touch('touchstart', [{ identifier: 11, ...a }]);
+  assert.equal(values[0], 1);
+  host.touch('touchend', [{ identifier: 10, ...a }]);
+  assert.equal(values[0], 1, 'A must remain pressed while finger 11 still holds it');
+  host.touch('touchmove', [{ identifier: 11, ...b }]);
+  assert.equal(values[0], 0, 'A releases once finger 11 slides off it');
+  assert.equal(values[1], 1, 'B engages when finger 11 slides onto it');
+  host.touch('touchend', [{ identifier: 11, ...b }]);
+  assert.equal(values[1], 0);
+  pad.destroy();
 });

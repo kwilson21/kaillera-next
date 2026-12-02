@@ -45,10 +45,12 @@ def _run(coro):
 def clean_state():
     rooms.clear()
     _sid_to_room.clear()
+    signaling._sid_host.clear()
     REOPENED.reset_mock()
     yield
     rooms.clear()
     _sid_to_room.clear()
+    signaling._sid_host.clear()
 
 
 def _playing_room(code="ROOM1") -> Room:
@@ -57,12 +59,20 @@ def _playing_room(code="ROOM1") -> Room:
     room.slots[0] = "pid-host"
     room.status = "playing"
     room.match_id = "match-1"
+    room.match_participants = {0: "pid-host", 1: "pid-guest"}
     rooms[code] = room
     _sid_to_room["sid-host"] = (code, "pid-host", False)
+    signaling._sid_host["sid-host"] = "example"
     return room
 
 
 def _call(handler, sid, payload):
+    async def _run_and_drain():
+        res = await handler(sid, payload)
+        if signaling._bg_tasks:
+            await asyncio.gather(*list(signaling._bg_tasks))
+        return res
+
     with ExitStack() as stack:
         stack.enter_context(patch.object(signaling.sio, "emit", new=AsyncMock()))
         stack.enter_context(patch.object(signaling.sio, "enter_room", new=AsyncMock()))
@@ -71,7 +81,7 @@ def _call(handler, sid, payload):
         # No real sockets here: the host counts as connected.
         stack.enter_context(patch.object(signaling, "room_is_live", new=lambda room: True))
         stack.enter_context(patch.object(signaling, "_leave", new=AsyncMock()))
-        return _run(handler(sid, payload))
+        return _run(_run_and_drain())
 
 
 def _join(pid: str, sid: str, *, resume: bool, slot: int | None = 1, match_id: str = "match-1"):
@@ -229,8 +239,10 @@ def _room_handed_on_from_the_host() -> Room:
     room.slots[1] = "pid-guest"
     room.status = "playing"
     room.match_id = "match-1"
+    room.match_participants = {0: "pid-host", 1: "pid-guest"}
     rooms["ROOM1"] = room
     _sid_to_room["sid-guest"] = ("ROOM1", "pid-guest", False)
+    signaling._sid_host["sid-guest"] = "example"
     return room
 
 

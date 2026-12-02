@@ -1,22 +1,25 @@
-import { Duration, Effect, Option, Schema } from 'effect';
+import { makeOptionDecoder, s, type Infer } from '../wire.ts';
 import type { TrainingAuthorization } from './training-capture.ts';
 
 const KEY = 'kn-training-consent';
 const CONSENT = '/api/input-training/consent';
 const WITHDRAW = '/api/input-training/withdraw';
-const Receipt = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
-const Revision = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
-const Preference = Schema.Struct({
+const REQUEST_TIMEOUT_MS = 4000;
+
+const Receipt = s.string({ pattern: /^[a-f0-9]{64}$/ });
+const Revision = s.int({ min: 0 });
+const Preference = s.struct({
   notice: Revision,
-  state: Schema.Literals(['off', 'applying', 'sharing', 'withdrawing']),
-  receipt: Schema.optional(Receipt),
-  operation: Schema.optional(Schema.String),
-  revision: Schema.optional(Revision),
+  state: s.literal('off', 'applying', 'sharing', 'withdrawing'),
+  receipt: s.optional(Receipt),
+  operation: s.optional(s.string()),
+  revision: s.optional(Revision),
 });
-const Remote = Schema.Struct({ enabled: Schema.Boolean, noticeVersion: Revision, revision: Revision });
-const decodePreference = Schema.decodeUnknownOption(Preference);
-const decodeRemote = Schema.decodeUnknownOption(Remote);
-type Preference = typeof Preference.Type;
+const Remote = s.struct({ enabled: s.boolean, noticeVersion: Revision, revision: Revision });
+const decodePreference = makeOptionDecoder(Preference);
+const decodeRemote = makeOptionDecoder(Remote);
+type Preference = Infer<typeof Preference>;
+type Remote = Infer<typeof Remote>;
 type GrantChoice = { noticeVersion: number; expectedRevision: number };
 
 type Host = Pick<Window, 'document' | 'KNStorage' | 'localStorage' | 'fetch' | 'crypto' | 'addEventListener'>;
@@ -36,7 +39,7 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
     if (storageFailed || !host.KNStorage) return local;
     try {
       const saved = host.KNStorage.get('localStorage', KEY);
-      return saved ? Option.getOrNull(decodePreference(JSON.parse(saved))) : null;
+      return saved ? decodePreference(JSON.parse(saved)) : null;
     } catch {
       return null;
     }
@@ -81,14 +84,32 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
     feedback.hidden = text === '';
   };
 
-  const request = (path: string, receipt: string, body?: GrantChoice, method: 'GET' | 'POST' = 'GET') =>
-    Effect.tryPromise(async (signal) => {
+  const request = async (
+    path: string,
+    receipt: string,
+    body?: GrantChoice,
+    method: 'GET' | 'POST' = 'GET',
+  ): Promise<Remote | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
       const headers = new Headers({ Authorization: `Bearer ${receipt}` });
       if (body) headers.set('Content-Type', 'application/json');
-      const response = await host.fetch(path, { method, headers, body: body ? JSON.stringify(body) : null, signal });
+      const response = await host.fetch(path, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : null,
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error('Input sharing request failed');
-      return method === 'GET' ? Option.getOrThrow(decodeRemote(await response.json())) : null;
-    }).pipe(Effect.timeout(Duration.seconds(4)));
+      if (method !== 'GET') return null;
+      const decoded = decodeRemote(await response.json());
+      if (!decoded) throw new Error('Invalid input sharing response');
+      return decoded;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const operation = () => host.crypto?.randomUUID?.();
   const newReceipt = () =>
@@ -105,7 +126,7 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
     const notice = noticeVersion || preference.notice;
     remember({ notice, state: 'withdrawing', receipt, operation: id });
     tell('');
-    void Effect.runPromise(request(WITHDRAW, receipt, undefined, 'POST')).then(
+    void request(WITHDRAW, receipt, undefined, 'POST').then(
       () => {
         if (read()?.operation === id) remember({ notice, state: 'off', receipt });
       },
@@ -136,18 +157,17 @@ export function startInputTrainingConsent(host: Host, noticeVersion: number) {
       return;
     }
     tell('');
-    const apply = Effect.gen(function* () {
-      const remote = yield* request(CONSENT, receipt);
+    void (async () => {
+      const remote = await request(CONSENT, receipt);
       if (!remote?.enabled || remote.noticeVersion !== noticeVersion) {
-        return yield* Effect.fail(new Error('Input sharing notice has changed'));
+        throw new Error('Input sharing notice has changed');
       }
       if (read()?.operation !== id) return;
-      yield* request(CONSENT, receipt, { noticeVersion, expectedRevision: remote.revision }, 'POST');
+      await request(CONSENT, receipt, { noticeVersion, expectedRevision: remote.revision }, 'POST');
       if (read()?.operation === id) {
         remember({ notice: noticeVersion, state: 'sharing', receipt, revision: remote.revision + 1 });
       }
-    });
-    void Effect.runPromise(apply).catch(() => {
+    })().catch(() => {
       if (read()?.operation !== id) return;
       remember({ notice: noticeVersion, state: 'off', receipt });
       tell('Could not save input sharing. You can keep playing.');

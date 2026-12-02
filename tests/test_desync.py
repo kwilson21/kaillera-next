@@ -27,7 +27,7 @@ def test_lockstep_no_desync(browser, server_url, rom_path, start_game, room):
 
         start_game(host, guest)
 
-        # Inject a hook on BOTH sides: capture state at exactly frame 300.
+        # Inject a hook on BOTH sides: capture state & gameplay hash at exactly frame 300.
         # Using a 1ms polling interval ensures we don't miss the exact frame.
         target_frame = 300
         capture_js = f"""() => {{
@@ -36,6 +36,11 @@ def test_lockstep_no_desync(browser, server_url, rom_path, start_game, room):
             var check = setInterval(() => {{
                 if (window.KNState.frameNum === window._captureAtFrame && !window._capturedState) {{
                     var gm = window.EJS_emulator.gameManager;
+                    var mod = gm && gm.Module;
+                    var gameplayHash =
+                        mod && typeof mod._kn_live_gameplay_hash === 'function'
+                            ? (mod._kn_live_gameplay_hash() >>> 0)
+                            : null;
                     var state = gm.getState();
                     var bytes = state instanceof Uint8Array ? state : new Uint8Array(state);
                     var hash = 0x811c9dc5;
@@ -45,7 +50,8 @@ def test_lockstep_no_desync(browser, server_url, rom_path, start_game, room):
                         hash = Math.imul(hash, 0x01000193);
                     }}
                     window._capturedState = {{
-                        hash: hash | 0,
+                        gameplayHash: gameplayHash,
+                        hash: hash >>> 0,
                         frameNum: window.KNState.frameNum,
                         stateSize: bytes.length,
                         first2k: Array.from(bytes.slice(0, 2048))
@@ -64,21 +70,30 @@ def test_lockstep_no_desync(browser, server_url, rom_path, start_game, room):
         h = host.evaluate("window._capturedState")
         g = guest.evaluate("window._capturedState")
 
-        print(f"\nHost:  frame={h['frameNum']} hash={h['hash']} size={h.get('stateSize')}")
-        print(f"Guest: frame={g['frameNum']} hash={g['hash']} size={g.get('stateSize')}")
+        print(
+            f"\nHost:  frame={h['frameNum']} gameplayHash={h['gameplayHash']} "
+            f"hash={h['hash']} size={h.get('stateSize')}"
+        )
+        print(
+            f"Guest: frame={g['frameNum']} gameplayHash={g['gameplayHash']} "
+            f"hash={g['hash']} size={g.get('stateSize')}"
+        )
 
         assert h['frameNum'] == target_frame, f"Host captured at wrong frame: {h['frameNum']}"
         assert g['frameNum'] == target_frame, f"Guest captured at wrong frame: {g['frameNum']}"
 
-        if h['hash'] != g['hash']:
-            hb = h['first2k']
-            gb = g['first2k']
-            diffs = [(i, hb[i], gb[i]) for i in range(min(len(hb), len(gb))) if hb[i] != gb[i]]
-            print(f"\nNote: {len(diffs)} bytes differ in first 2KB (save state metadata, not gameplay)")
-            for offset, hv, gv in diffs[:10]:
-                print(f"  offset {offset} (0x{offset:04x}): host=0x{hv:02x} guest=0x{gv:02x}")
-            # Save state metadata differences are expected and don't affect gameplay.
-            # Real-world testing confirms zero visible desyncs.
+        if h['gameplayHash'] is not None or g['gameplayHash'] is not None:
+            assert h['gameplayHash'] is not None and g['gameplayHash'] is not None, (
+                f"One peer missing kn_live_gameplay_hash: host={h['gameplayHash']} guest={g['gameplayHash']}"
+            )
+            assert h['gameplayHash'] == g['gameplayHash'], (
+                f"Gameplay state desync at frame {target_frame}: "
+                f"host=0x{h['gameplayHash']:08x} guest=0x{g['gameplayHash']:08x}"
+            )
+        else:
+            assert h['hash'] == g['hash'], (
+                f"State hash desync at frame {target_frame}: host={h['hash']} guest={g['hash']}"
+            )
 
         print(f"\nSUCCESS: No desync after {target_frame} frames!")
 

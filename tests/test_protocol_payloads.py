@@ -31,11 +31,8 @@ from src.api.payloads import (
     JoinRoomAck,
     JoinRoomPayload,
     OpenRoomPayload,
-    RenegotiateRequest,
-    RomSharingUpdated,
     SessionLogAck,
     StartGamePayload,
-    TokenMessage,
     UsersUpdated,
 )
 from src.api.signaling import (
@@ -135,7 +132,6 @@ def room_life(tmp_path):
             (signaling.db, "set_session_ended"),
             (signaling.db, "insert_client_event"),
             (signaling.stats, "record_match"),
-            (signaling.desync_vision, "run_postmortem"),
         ]:
             stack.enter_context(patch.object(target, name, new=emit if name == "emit" else AsyncMock()))
         # The scenario runs once per test, from one "IP": the limiter is not under test.
@@ -312,8 +308,8 @@ def test_every_public_model_gets_a_schema_and_a_decoder():
     ]
     assert len(models) > 20
     for name in models:
-        assert f"export const {name} = Schema.Struct(" in text
-        assert f"export const decode{name} = Schema.decodeUnknownResult({name});" in text
+        assert f"export const {name} = s.struct(" in text
+        assert f"export const decode{name} = makeDecoder({name});" in text
     assert "_ServerMessage" not in text
 
 
@@ -341,10 +337,10 @@ def test_generator_refuses_what_it_cannot_translate():
         module.Thing = model
         return gen.Generator(module).render()
 
-    assert "value: Schema.NullOr(Schema.Literals(['a', 'b']))," in render(Literal["a", "b"] | None)
-    assert "value: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(2)))," in render(int, default=3, ge=2)
-    assert "value: Schema.Record(Schema.String, Schema.Array(Schema.Boolean))," in render(dict[str, list[bool]])
-    assert "value: Schema.Literal(true)," in render(Literal[True])
+    assert "value: s.nullOr(s.literal('a', 'b'))," in render(Literal["a", "b"] | None)
+    assert "value: s.optional(s.int({ min: 2 }))," in render(int, default=3, ge=2)
+    assert "value: s.record(s.array(s.boolean))," in render(dict[str, list[bool]])
+    assert "value: s.literal(true)," in render(Literal[True])
     for annotation, field in [
         (int | str, {}),
         (bytes, {}),

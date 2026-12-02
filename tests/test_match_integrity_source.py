@@ -141,7 +141,7 @@ def test_authoritative_old_end_cannot_end_the_selected_current_match():
     const KNState={matchId:'match-b'}, events=[];
     const isHost=false;
     let _matchReturn=null, _unverifiedMatchId='match-b', _lastHandledGameEndMatchId=null,
-        _endGameRequest=null, engine={stop:()=>events.push('stop')};
+        _endGameRequest=null, _connectTimeout=null, engine={stop:()=>events.push('stop')};
     const _clearMatchIntegrity=()=>{_unverifiedMatchId=null};
     const _gameStart={endMatchesCurrent:(a,b)=>!a||!b||a===b,
       handlesGameEnd:(match,last)=>match!==last,gameEndedMessage:()=>''};

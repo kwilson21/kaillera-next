@@ -26,9 +26,14 @@ GAME_INFO: dict[str, dict[str, str]] = {
     "smash-remix": {"image": "smash-remix.jpg", "name": "Smash Remix"},
 }
 
+
 # Raw env var value — evaluated per-request via feature_enabled_for_host().
 # Can be "true" (all hosts), "false" (no hosts), or "domain1.com,domain2.com"
 # (enabled only for the listed hostnames, port-stripped).
+def rom_sharing_raw() -> str:
+    return os.environ.get("ROM_SHARING_ENABLED", "true")
+
+
 _ROM_SHARING_RAW = os.environ.get("ROM_SHARING_ENABLED", "true")
 
 

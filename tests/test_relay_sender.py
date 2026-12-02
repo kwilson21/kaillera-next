@@ -80,24 +80,33 @@ def test_a_guest_is_stamped_with_its_own_slot(room):
 
 
 def test_a_spectators_stamp_has_no_slot(room):
-    payload, _ = _relayed(signaling.data_message, "sid-spec", {"type": "late-join-state", "data": "x"})[0]
+    payload, _ = _relayed(signaling.data_message, "sid-spec", {"type": "streaming-late-join-ready"})[0]
     assert _stamp(payload) == {"sid": "sid-spec", "slot": None, "owner": False}
+
+
+def test_spectators_cannot_relay_state_snapshot_or_input(room):
+    assert _relayed(signaling.data_message, "sid-spec", {"type": "late-join-state", "data": "x"}) == []
+    assert _relayed(signaling.data_message, "sid-spec", {"type": "mode-select", "mode": "streaming"}) == []
+    assert _relayed(signaling.snapshot, "sid-spec", {"frame": 1}) == []
+    assert _relayed(signaling.game_input, "sid-spec", {"frame": 1}) == []
 
 
 def test_a_forged_stamp_is_replaced(room):
     forged = {"sid": "sid-host", "slot": 0, "owner": True}
-    msg = {"type": "sync-state-socket", "targetSid": "sid-guest", RELAY_SENDER_KEY: forged}
-    sent = _relayed(signaling.data_message, "sid-spec", msg)
+    msg = {"type": "sync-state-socket", "targetSid": "sid-host", RELAY_SENDER_KEY: forged}
+    sent = _relayed(signaling.data_message, "sid-guest", msg)
     assert len(sent) == 1
     payload, kwargs = sent[0]
-    assert _stamp(payload) == {"sid": "sid-spec", "slot": None, "owner": False}
-    assert kwargs == {"to": "sid-guest"}
+    assert _stamp(payload) == {"sid": "sid-guest", "slot": 1, "owner": False}
+    assert kwargs == {"to": "sid-host"}
     # The sender's own dict is not written to.
     assert msg[RELAY_SENDER_KEY] == forged
 
 
 def test_a_forged_stamp_that_is_not_an_object_is_replaced(room):
-    payload, _ = _relayed(signaling.data_message, "sid-spec", {"type": "mode-select", RELAY_SENDER_KEY: None})[0]
+    payload, _ = _relayed(
+        signaling.data_message, "sid-spec", {"type": "streaming-late-join-ready", RELAY_SENDER_KEY: None}
+    )[0]
     assert _stamp(payload) == {"sid": "sid-spec", "slot": None, "owner": False}
 
 

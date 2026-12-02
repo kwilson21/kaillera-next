@@ -17,8 +17,8 @@ fi
 awk '
 BEGIN { bad = 0; block = ""; in_block = 0 }
 
-# Comment block start
-/^\/\*/ { in_block = 1; block = $0 "\n"; next }
+# Comment block start (close immediately for single-line /* ... */ comments)
+/^\/\*/ { in_block = ($0 !~ /\*\//); block = $0 "\n"; next }
 
 # Comment block continuation
 in_block && /\*\// { in_block = 0; block = block $0 "\n"; next }

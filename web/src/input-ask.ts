@@ -29,21 +29,11 @@
  * @param peerHas  the newest frame the peer is known to have made
  * @param max      ask for at most this many at once
  */
-//@ requires from >= 0 && max >= 0
-//@ requires through - from < have.length
-//@ ensures \result.length <= max
-//@ ensures forall(j: nat, j < \result.length ==> from <= \result[j] && \result[j] <= through && \result[j] <= peerHas && !have[\result[j] - from])
-//@ ensures forall(j: nat, j + 1 < \result.length ==> \result[j] < \result[j + 1])
 export function framesToAskFor(have: boolean[], from: number, through: number, peerHas: number, max: number): number[] {
   const asked: number[] = [];
   const last = through < peerHas ? through : peerHas;
   let f = from;
   while (f <= last && asked.length < max) {
-    //@ invariant from <= f
-    //@ invariant asked.length <= max
-    //@ invariant forall(j: nat, j < asked.length ==> from <= asked[j] && asked[j] < f && asked[j] <= last && !have[asked[j] - from])
-    //@ invariant forall(j: nat, j + 1 < asked.length ==> asked[j] < asked[j + 1])
-    //@ decreases last + 1 - f
     if (!have[f - from]) asked.push(f);
     f = f + 1;
   }

@@ -51,13 +51,12 @@ import logging
 import os
 import secrets
 from collections.abc import AsyncIterator
-from pathlib import Path
 
 from sqlalchemy import ColumnElement, and_, delete, func, insert, or_, select, update
 
 from src import db, retention
 from src.blobstore import BlobStoreError
-from src.schema import MatchMetrics, MatchRetention, SessionLog, SessionLogChunk
+from src.schema import MatchRetention, SessionLog, SessionLogChunk
 
 log = logging.getLogger(__name__)
 
@@ -224,32 +223,12 @@ async def _slot_payloads(match_id: str, through_id: int, token: str) -> tuple[li
     return objects, covered
 
 
-async def _parquet_object(match_id: str, token: str) -> tuple[str, bytes] | None:
-    """The rotation's Parquet file, if it wrote one to this instance's disk."""
-    rows = await db.fetch(select(MatchMetrics.parquet_path).where(MatchMetrics.match_id == match_id))
-    path = rows[0].get("parquet_path") if rows else None
-    if not path:
-        return None
-    try:
-        data = await asyncio.to_thread(Path(path).read_bytes)
-    except OSError as exc:
-        # Render's disk is wiped on deploy, so an older rotation's file is
-        # often gone. The entries objects above are the archive; this is a
-        # convenience copy for analysis.
-        log.info("Archive %s: no Parquet file to upload (%s)", match_id[:8], exc)
-        return None
-    return parquet_key(match_id, token), data
-
-
 async def archive_match(match_id: str) -> bool:
     """Upload one match's stored log, then record the archive. True when recorded.
 
     Idempotent: a match already archived, tombstoned, or still inside its
-    upload window is left alone. Rotation runs first, so `match_metrics` and
-    the retention classifier see the complete log before it leaves D1.
+    upload window is left alone.
     """
-    from src import match_rotation
-
     if not archive_enabled():
         return False
     rows = await db.fetch(
@@ -263,7 +242,6 @@ async def archive_match(match_id: str) -> bool:
     if not rows:
         return False
 
-    await match_rotation.rotate_match(match_id)
     newest = await db.fetch(
         select(func.coalesce(func.max(SessionLogChunk.id), 0).label("id")).where(SessionLogChunk.match_id == match_id)
     )
@@ -271,9 +249,6 @@ async def archive_match(match_id: str) -> bool:
     token = new_token()
 
     objects, covered = await _slot_payloads(match_id, through_id, token)
-    parquet = await _parquet_object(match_id, token)
-    if parquet:
-        objects.append(parquet)
     if not objects:
         log.info("Archive %s: no session_logs rows; nothing to archive", match_id[:8])
         return False
@@ -283,17 +258,12 @@ async def archive_match(match_id: str) -> bool:
         try:
             await db.put_blob(key, data, "application/gzip" if key.endswith(".gz") else "application/octet-stream")
         except BlobStoreError as exc:
-            # The match stays un-archived for the next sweep, which uploads
-            # under a token of its own; what landed here is this attempt's
-            # alone, and is taken back.
             log.warning("Archive %s: upload of %s failed: %s", match_id[:8], key, exc)
             with contextlib.suppress(BlobStoreError):
                 await db.delete_blobs(landed)
             return False
         landed.append(key)
 
-    # One statement, and only if no delete has started and no other attempt
-    # recorded an archive meanwhile.
     recorded = await db.run(
         update(MatchRetention)
         .values(
@@ -310,18 +280,13 @@ async def archive_match(match_id: str) -> bool:
         )
     )
     if not recorded.changes:
-        # Retention may have deleted the prefix between the upload and here,
-        # which would leave these objects for a match that no longer exists;
-        # or another attempt recorded first. The keys carry this attempt's
-        # token, so they are no other attempt's objects.
         log.info("Archive %s: not recorded (deleted or archived meanwhile); removing the upload", match_id[:8])
         await db.delete_blobs([key for key, _ in objects])
         return False
-    if parquet:
-        # The local file is on this instance's disk, which Render wipes on
-        # deploy; the row points at the uploaded copy from now on (the design
-        # doc's §2 table).
-        await db.run(update(MatchMetrics).values(parquet_path=parquet[0]).where(MatchMetrics.match_id == match_id))
+    try:
+        await retention.classify_match(match_id)
+    except Exception as exc:
+        log.warning("Archive %s: post-archive classification failed: %s", match_id[:8], exc)
     log.info(
         "Archived match=%s objects=%d bytes=%d through_chunk=%d",
         match_id[:8],
@@ -565,7 +530,17 @@ async def _archived_object(match_id: str, slot: int | None, key: str, archived_a
 
 
 def _lines_of(data: bytes) -> list[bytes]:
-    return [line for line in gzip.decompress(data).splitlines() if line.strip()]
+    try:
+        return [line for line in gzip.decompress(data).splitlines() if line.strip()]
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise ArchiveUnreadable(f"corrupt gzip archive: {exc}") from exc
+
+
+def _parse_json_page(rows: list[bytes]) -> list:
+    try:
+        return [json.loads(line) for line in rows]
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ArchiveUnreadable(f"corrupt JSONL archive: {exc}") from exc
 
 
 def _stream_key(match_id: str, slot: int | None, token: str, kind: str) -> str:
@@ -575,20 +550,13 @@ def _stream_key(match_id: str, slot: int | None, token: str, kind: str) -> str:
 async def archived_entries(
     match_id: str, slot: int | None, point: tuple[int, str, str], kind: str = "log"
 ) -> AsyncIterator[list]:
-    """An evicted match's archived entries, in pages, oldest first.
-
-    `point` is the match's `(archived_max_chunk_id, archived_at,
-    archive_token)` (db.eviction_point); the token names the objects. The object is fetched and
-    decompressed once (a match's log is a few MB gzipped), then parsed a page
-    at a time, so the caller works on it in pieces as it does D1's chunks.
-    """
     data = await _archived_object(match_id, slot, _stream_key(match_id, slot, point[2], kind), point[1])
     if not data:
         return
     lines = await asyncio.to_thread(_lines_of, data)
     for start in range(0, len(lines), _PAGE_ENTRIES):
         page = lines[start : start + _PAGE_ENTRIES]
-        yield await asyncio.to_thread(lambda rows=page: [json.loads(line) for line in rows])
+        yield await asyncio.to_thread(_parse_json_page, page)
 
 
 async def archived_context(match_id: str, slot: int | None, point: tuple[int, str, str]) -> str | None:
@@ -596,8 +564,18 @@ async def archived_context(match_id: str, slot: int | None, point: tuple[int, st
     data = await _archived_object(match_id, slot, context_key(match_id, slot, point[2]), point[1])
     if not data:
         return None
-    text = await asyncio.to_thread(lambda: gzip.decompress(data).decode("utf-8", "replace"))
+    try:
+        text = await asyncio.to_thread(lambda: gzip.decompress(data).decode("utf-8", "replace"))
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise ArchiveUnreadable(f"corrupt gzip context: {exc}") from exc
     return text or None
+
+
+def _count_lines(data: bytes) -> int:
+    try:
+        return sum(1 for line in gzip.decompress(data).splitlines() if line.strip())
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise ArchiveUnreadable(f"corrupt gzip archive: {exc}") from exc
 
 
 async def archived_entry_count(match_id: str, slot: int | None, point: tuple[int, str, str], kind: str = "log") -> int:
@@ -610,4 +588,4 @@ async def archived_entry_count(match_id: str, slot: int | None, point: tuple[int
     data = await _archived_object(match_id, slot, _stream_key(match_id, slot, point[2], kind), point[1])
     if not data:
         return 0
-    return await asyncio.to_thread(lambda: sum(1 for line in gzip.decompress(data).splitlines() if line.strip()))
+    return await asyncio.to_thread(_count_lines, data)

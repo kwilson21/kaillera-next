@@ -68,23 +68,16 @@ def validated(model_cls: type[BaseModel], *, error_response: Any = "Invalid data
 
 
 class OpenRoomExtra(BaseModel):
-    sessionid: str = ""
-    persistentId: str = ""
-    reconnectToken: str = ""
+    sessionid: str = Field(default="", max_length=64)
+    persistentId: str = Field(default="", max_length=128)
+    reconnectToken: str = Field(default="", max_length=512)
     supportsMatchReturn: bool = False
     recoverMatchId: str = Field(default="", max_length=64)
     player_name: str = Field(default="Player", max_length=32)
     room_name: str = Field(default="Room", max_length=64)
     game_id: str = Field(default="", max_length=32)
-    room_password: str | None = None
-    # True when the page sending this has no game running: a first load or a
-    # reload. A page whose socket merely reconnected under a running game
-    # leaves it False (as do clients from before the field existed).
+    room_password: str | None = Field(default=None, max_length=128)
     fresh: bool = False
-    # A page that still has a game running, taking its place in the room back
-    # after a socket drop; `slot` and `matchId` say what it is playing. The
-    # rule is the one on JoinRoomExtra. A dropped host that is taken back
-    # comes back as a player: the room was handed on when it was dropped.
     resume: bool = False
     slot: int | None = Field(default=None, ge=0, le=3)
     matchId: str = Field(default="", max_length=64)
@@ -92,7 +85,7 @@ class OpenRoomExtra(BaseModel):
 
 class OpenRoomPayload(BaseModel):
     extra: OpenRoomExtra = Field(default_factory=OpenRoomExtra)
-    password: str | None = None
+    password: str | None = Field(default=None, max_length=128)
     maxPlayers: int = Field(default=4, ge=1, le=4)
 
 
@@ -100,9 +93,9 @@ class OpenRoomPayload(BaseModel):
 
 
 class JoinRoomExtra(BaseModel):
-    sessionid: str = ""
-    persistentId: str = ""
-    reconnectToken: str = ""
+    sessionid: str = Field(default="", max_length=64)
+    persistentId: str = Field(default="", max_length=128)
+    reconnectToken: str = Field(default="", max_length=512)
     supportsMatchReturn: bool = False
     recoverMatchId: str = Field(default="", max_length=64)
     player_name: str = Field(default="Player", max_length=32)
@@ -126,7 +119,7 @@ class JoinRoomExtra(BaseModel):
 
 class JoinRoomPayload(BaseModel):
     extra: JoinRoomExtra = Field(default_factory=JoinRoomExtra)
-    password: str | None = None
+    password: str | None = Field(default=None, max_length=128)
 
 
 # ── claim-slot ───────────────────────────────────────────────────────────────
@@ -150,7 +143,7 @@ class StartGamePayload(BaseModel):
     mode: GameMode = "rollback"
     resyncEnabled: bool = True
     dualInputEnabled: bool = False
-    romHash: str | None = None
+    romHash: str | None = Field(default=None, max_length=128)
     gameId: str | None = Field(default=None, max_length=32)
 
 
@@ -228,7 +221,7 @@ class RomReadyPayload(BaseModel):
     # computed. From the host, the room's ROM is changing: the room names
     # none (hostRom.changing) until the host says ready with the new hash.
     pending: bool = False
-    hash: str | None = None
+    hash: str | None = Field(default=None, max_length=128)
     name: str | None = Field(default=None, max_length=128)
     size: int | None = Field(default=None, ge=0, le=512 * 1024 * 1024)
 

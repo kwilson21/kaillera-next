@@ -17,9 +17,7 @@ import path from 'node:path';
 
 const BUNDLE = path.join('web', 'static', 'dist', 'kn-core.js');
 const SOURCES = path.join('web', 'src');
-// What the bundler reads there. The proofs' generated files (.dfy, .dfy.gen)
-// sit beside the sources and are rewritten by `lsc gen-check`; they are not
-// part of the bundle.
+// What the bundler reads there; non-source files beside the sources are ignored.
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs', '.json']);
 // What else makes the bundle's bytes: the build script and the dependencies.
 const BUILD_INPUTS = [path.join('scripts', 'build-web.mjs'), 'package.json', 'package-lock.json'];

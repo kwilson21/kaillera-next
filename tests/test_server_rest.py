@@ -43,6 +43,11 @@ def upload_event_client(monkeypatch):
 
     monkeypatch.setattr(appmod, "check_ip", lambda ip, event: True)
     monkeypatch.setattr(appmod, "verify_upload_token", lambda room, token: True)
+    monkeypatch.setattr(
+        appmod,
+        "verify_upload_token_claims",
+        lambda room, token: {"k": "upload", "room": room, "role": "player", "slot": 0},
+    )
     monkeypatch.setitem(appmod.rooms, "ROOM1", SimpleNamespace(match_id="other-match"))
     monkeypatch.setattr(db, "match_accepts_uploads", AsyncMock(return_value=True))
     monkeypatch.setattr(db, "session_log_busy", lambda match_id, slot: False)

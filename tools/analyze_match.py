@@ -47,8 +47,6 @@ try:
     import polars as pl
     import requests
     import urllib3
-
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 except ImportError as exc:
     print(f"Missing dep: {exc}", file=sys.stderr)
     print("Install with: uv pip install -e 'server[analysis]'", file=sys.stderr)
@@ -57,13 +55,21 @@ except ImportError as exc:
 
 # ── HTTP helpers ─────────────────────────────────────────────────────────────
 
+_VERIFY_TLS: bool = True
 
-def _fetch_match_metrics(base: str, key: str, match_id: str) -> dict | None:
+
+def _tls_verify(verify: bool | None) -> bool:
+    return _VERIFY_TLS if verify is None else verify
+
+
+def _fetch_match_metrics(
+    base: str, key: str, match_id: str, *, verify: bool | None = None
+) -> dict | None:
     try:
         r = requests.get(
             f"{base}/admin/api/matches/{match_id}",
             headers={"X-Admin-Key": key},
-            verify=False,
+            verify=_tls_verify(verify),
             timeout=10,
         )
     except requests.RequestException:
@@ -79,7 +85,9 @@ def _fetch_match_metrics(base: str, key: str, match_id: str) -> dict | None:
 _desync_events_cache: dict[str, list[dict]] = {}
 
 
-def _fetch_desync_events(base: str, key: str, match_id: str) -> list[dict]:
+def _fetch_desync_events(
+    base: str, key: str, match_id: str, *, verify: bool | None = None
+) -> list[dict]:
     """Fetch Claude vision desync verdicts for a match. Cached."""
     if match_id in _desync_events_cache:
         return _desync_events_cache[match_id]
@@ -91,7 +99,7 @@ def _fetch_desync_events(base: str, key: str, match_id: str) -> list[dict]:
                 f"{base}/admin/api/desync-events",
                 params={"match_id": match_id},
                 headers={"X-Admin-Key": key},
-                verify=False,
+                verify=_tls_verify(verify),
                 timeout=10,
             )
             if r.status_code == 429:
@@ -111,7 +119,9 @@ def _fetch_desync_events(base: str, key: str, match_id: str) -> list[dict]:
     return []
 
 
-def _get_session_client_events(base: str, key: str, session_id: int) -> requests.Response:
+def _get_session_client_events(
+    base: str, key: str, session_id: int, *, verify: bool | None = None
+) -> requests.Response:
     """GET one session's client events without its log.
 
     A server without the client-events endpoint answers 404 there; its detail
@@ -122,7 +132,7 @@ def _get_session_client_events(base: str, key: str, session_id: int) -> requests
         r = requests.get(
             f"{base}/admin/api/{path}",
             headers={"X-Admin-Key": key},
-            verify=False,
+            verify=_tls_verify(verify),
             timeout=10,
         )
         if r.status_code != 404:
@@ -130,7 +140,9 @@ def _get_session_client_events(base: str, key: str, session_id: int) -> requests
     return r
 
 
-def _fetch_client_events(base: str, key: str, sessions: list[dict]) -> list[dict]:
+def _fetch_client_events(
+    base: str, key: str, sessions: list[dict], *, verify: bool | None = None
+) -> list[dict]:
     """Fetch each session's client_events.
 
     Client events (room_created, peer_joined, webrtc_connected, emulator_booted,
@@ -140,7 +152,7 @@ def _fetch_client_events(base: str, key: str, sessions: list[dict]) -> list[dict
     all_events = []
     for s in sessions:
         try:
-            r = _get_session_client_events(base, key, s["id"])
+            r = _get_session_client_events(base, key, s["id"], verify=verify)
             if r.status_code == 200:
                 detail = r.json()
                 for ev in detail.get("client_events", []):
@@ -161,11 +173,13 @@ def _fetch_client_events(base: str, key: str, sessions: list[dict]) -> list[dict
     return sorted(deduped, key=lambda e: e.get("created_at", ""))
 
 
-def _list_sessions_for_match(base: str, key: str, match_id: str) -> list[dict]:
+def _list_sessions_for_match(
+    base: str, key: str, match_id: str, *, verify: bool | None = None
+) -> list[dict]:
     r = requests.get(
         f"{base}/admin/api/session-logs?days=7&limit=200",
         headers={"X-Admin-Key": key},
-        verify=False,
+        verify=_tls_verify(verify),
         timeout=10,
     )
     r.raise_for_status()
@@ -176,13 +190,15 @@ def _list_sessions_for_match(base: str, key: str, match_id: str) -> list[dict]:
     return sessions
 
 
-def _list_sessions_for_room(base: str, key: str, room: str) -> list[dict]:
+def _list_sessions_for_room(
+    base: str, key: str, room: str, *, verify: bool | None = None
+) -> list[dict]:
     """Find all sessions for a given room code. Returns the most recent match
     in that room (a single room may have multiple matches over time)."""
     r = requests.get(
         f"{base}/admin/api/session-logs?days=7&limit=200",
         headers={"X-Admin-Key": key},
-        verify=False,
+        verify=_tls_verify(verify),
         timeout=10,
     )
     r.raise_for_status()
@@ -196,12 +212,14 @@ def _list_sessions_for_room(base: str, key: str, room: str) -> list[dict]:
     return [e for e in room_sessions if e.get("match_id") == latest_match]
 
 
-def _download_jsonl(base: str, key: str, session_id: int, dest: Path) -> int:
+def _download_jsonl(
+    base: str, key: str, session_id: int, dest: Path, *, verify: bool | None = None
+) -> int:
     """Stream the JSONL export to a local file. Returns line count."""
     r = requests.get(
         f"{base}/admin/api/session-logs/{session_id}/export?format=jsonl",
         headers={"X-Admin-Key": key},
-        verify=False,
+        verify=_tls_verify(verify),
         timeout=30,
         stream=True,
     )
@@ -218,7 +236,7 @@ def _download_jsonl(base: str, key: str, session_id: int, dest: Path) -> int:
     r2 = requests.get(
         f"{base}/admin/api/session-logs/{session_id}",
         headers={"X-Admin-Key": key},
-        verify=False,
+        verify=_tls_verify(verify),
         timeout=30,
     )
     r2.raise_for_status()
@@ -793,7 +811,7 @@ def query_deadlock_audit_events(df: pl.DataFrame) -> None:
     deadlock audit (MF1-MF6). Every event here is a signal that
     a specific fix caught a real stall.
 
-    See docs/superpowers/specs/2026-04-11-netplay-deadlock-audit.md.
+    See docs/netplay-invariants.md.
     """
     _print_section("8d. DEADLOCK AUDIT RECOVERY EVENTS")
     if "msg" not in df.columns:
@@ -2605,7 +2623,17 @@ def main() -> None:
         action="store_true",
         help="Keep downloaded JSONL files instead of using a tmpdir",
     )
+    p.add_argument(
+        "--insecure",
+        action="store_true",
+        help="Disable TLS certificate verification (local self-signed dev servers only)",
+    )
     args = p.parse_args()
+
+    global _VERIFY_TLS
+    _VERIFY_TLS = not args.insecure
+    if args.insecure:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     if not args.target:
         print("Error: provide a match_id prefix or --room <code>", file=sys.stderr)

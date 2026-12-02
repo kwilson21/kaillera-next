@@ -1,10 +1,22 @@
-"""Rotation must identify the compared game state and qualify its cause."""
+"""Desync evidence must identify the compared game state and qualify its cause."""
 
-from src.match_rotation import _compute_metrics, _stamped
+from types import SimpleNamespace
+
+from src.desync_evidence import GameplayChecks
 
 
 def metrics(entries):
-    return _compute_metrics("match", [], entries, None, None)
+    checks = GameplayChecks()
+    for entry in entries:
+        msg = entry.get("msg")
+        if isinstance(msg, str):
+            checks.observe(msg, entry.get("slot"))
+    return SimpleNamespace(
+        mismatch_count=checks.mismatches,
+        first_divergence_frame=checks.first_frame,
+        last_clean_frame=checks.last_good,
+        gameplay_diagnosis=checks.diagnosis(entries),
+    )
 
 
 def row(msg, slot=0):
@@ -48,7 +60,6 @@ def test_skipped_rewind_must_cover_the_checked_frame_and_the_right_peer_directio
     for cut in (row("[C] kn_set_frame: 280"), row("C-LOG-DROPPED n=1")):
         assert "Cause unconfirmed" in metrics([skip, cut, check]).gameplay_diagnosis
     assert "Cause unconfirmed" in metrics([{**skip, "seq": 21}, {**check, "seq": 0}]).gameplay_diagnosis
-    assert _stamped({"slot": 0}, [{"slot": 1}])[0]["slot"] == 0
 
 
 def test_reciprocal_hashes_are_independent_log_evidence_for_the_first_compared_frame():
@@ -91,21 +102,17 @@ def test_legacy_hash_cannot_identify_a_peer_in_a_mesh():
     third = row("starting Rollback", 2)
 
     assert "logged reversed" not in metrics([legacy, reciprocal, third]).gameplay_diagnosis
-    assert (
-        "logged reversed"
-        not in _compute_metrics("match", [{"slot": 2}], [legacy, reciprocal], None, None).gameplay_diagnosis
-    )
+    assert "logged reversed" not in metrics([legacy, reciprocal]).gameplay_diagnosis
 
     targeted = {**legacy, "msg": legacy["msg"] + " slot=1"}
     assert "logged reversed" in metrics([targeted, reciprocal, third]).gameplay_diagnosis
 
 
 def test_two_available_logs_cannot_resolve_an_unaddressed_hash_report():
-    sessions = [{"slot": 0}, {"slot": 1}]
     unaddressed = row("RB-CHECK f=300 MISMATCH peer=0x2 local=0x1", 0)
     reciprocal = row("RB-CHECK f=300 MISMATCH peer=0x1 local=0x2 slot=0", 1)
 
-    result = _compute_metrics("match", sessions, [unaddressed, reciprocal], None, None)
+    result = metrics([unaddressed, reciprocal])
     assert (result.mismatch_count, result.first_divergence_frame) == (2, 300)
     assert "Cause unconfirmed" in result.gameplay_diagnosis
     assert "logged reversed" not in result.gameplay_diagnosis

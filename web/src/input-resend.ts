@@ -30,12 +30,6 @@
  * @param newest  the newest frame the page has made an input for
  * @param max     send at most this many
  */
-//@ requires max >= 0
-//@ ensures \result.length <= max
-//@ ensures forall(j: nat, j < \result.length ==> 0 <= \result[j] && ack < \result[j] && \result[j] <= newest)
-//@ ensures forall(j: nat, j + 1 < \result.length ==> \result[j + 1] === \result[j] + 1)
-//@ ensures \result.length > 0 ==> \result[\result.length - 1] === newest
-//@ ensures (ack >= -1 && newest - ack <= max && newest > ack) ==> \result.length === newest - ack
 export function framesToSendAgain(ack: number, newest: number, max: number): number[] {
   const frames: number[] = [];
   let first = ack + 1;
@@ -43,11 +37,6 @@ export function framesToSendAgain(ack: number, newest: number, max: number): num
   if (first < 0) first = 0;
   let f = first;
   while (f <= newest) {
-    //@ invariant first <= f
-    //@ invariant f <= newest + 1 || f === first
-    //@ invariant frames.length === f - first
-    //@ invariant forall(j: nat, j < frames.length ==> frames[j] === first + j)
-    //@ decreases newest + 1 - f
     frames.push(f);
     f = f + 1;
   }

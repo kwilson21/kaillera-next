@@ -39,19 +39,6 @@ int kn_get_pending_rollback(void);
  * Use this for read-only checks; use kn_get_pending_rollback to consume. */
 int kn_peek_pending_rollback(void);
 
-/* Deferred-rollback mode (Mode 2 deferred / "true GGPO with worker"):
- * When enabled, kn_pre_tick will NOT execute the rewind+replay branch
- * even if pending_rollback is set. The flag is preserved so JS can
- * read it (via kn_peek_pending_rollback) and dispatch to the shadow
- * worker. Main keeps predicting forward. When the worker reply arrives,
- * JS applies the corrected state via kn_apply_split_state_partial_with_aux
- * and then runs a local fast-forward replay to converge from the
- * corrected frame to where main was when the apply landed.
- *
- * Default OFF (legacy synchronous-rewind behavior). Setter is idempotent. */
-void kn_set_deferred_rollback(int enable);
-int kn_get_deferred_rollback(void);
-
 /* Get pointer to saved state for a given frame.
  * Returns NULL if frame not in ring buffer.
  */
@@ -63,8 +50,11 @@ uint8_t* kn_get_state_for_frame(int frame);
  */
 int kn_restore_frame(int frame);
 
-/* Get replay depth after kn_pre_tick. Returns frames to replay (0=none). Clears flag. */
+/* Get initial replay depth for the active replay (0=none). Pure read (does not clear). */
 int kn_get_replay_depth(void);
+
+/* Get remaining replay frames for the active replay (0=none). Decrements on kn_post_tick(). */
+int kn_get_replay_remaining(void);
 
 /* R1: Returns 1 (and clears flag) if the rollback branch just called
  * retro_unserialize. JS re-captures the rAF runner on hit. */
@@ -79,12 +69,6 @@ int kn_get_fatal_stale(int *out_f, int *out_idx, int *out_actual);
  * the page around a rollback and by test harnesses; the engine does not
  * call it. */
 uint32_t kn_live_gameplay_hash(void);
-
-/* Retired RF5 (R4) signal: always returns 0 and writes nothing. The
- * end-of-replay live-vs-ring check it reported no longer exists; kept
- * because pages poll it. */
-int kn_get_live_mismatch(int *out_f, uint32_t *out_ring, uint32_t *out_live);
-
 /* Get replay start frame (valid when kn_get_replay_depth > 0). */
 int kn_get_replay_start(void);
 
@@ -108,6 +92,7 @@ int kn_get_prediction_count(void);
 int kn_get_correct_predictions(void);
 int kn_get_max_depth(void);
 int kn_get_failed_rollbacks(void);
+int kn_get_clobbered_predictions(void);
 /* T2: Misprediction breakdown by category.
  * Writes 3 ints to out: [button_only, stick_only, both]. Returns 3. */
 int kn_get_mispred_breakdown(int *out, int out_count);
@@ -158,23 +143,9 @@ void kn_set_delta_save_sparse(int enabled);
 int kn_get_delta_save_sparse(void);
 uint32_t kn_reconstruct_slot_full_into(int idx, uint8_t *out, uint32_t out_size);
 
-/* Mode 2 apply experiment — toggle whether apply_split_state_partial_with_aux
- * skips tainted blocks. 0 = apply everything (default, renderer-consistent).
- * 1 = legacy skip (preserves audio FIFO, breaks renderer). */
-void kn_set_apply_skip_tainted(int enabled);
-int kn_get_apply_skip_tainted(void);
-
-int kn_apply_split_state_partial_with_aux(
-    const uint8_t *cpu_bytes, uint32_t cpu_size,
-    const uint8_t *rdram_bytes, uint32_t rdram_size,
-    int frame,
-    int softfloat_state,
-    const uint32_t *hidden_state, uint32_t hidden_size,
-    const uint8_t *hle_state, uint32_t hle_size);
-int kn_apply_split_state_partial(
-    const uint8_t *cpu_bytes, uint32_t cpu_size,
-    const uint8_t *rdram_bytes, uint32_t rdram_size,
-    int frame);
+/* Clear pending rollback / active replay state (e.g. when a pending resync
+ * state must supersede an in-flight replay). */
+void kn_clear_replay_state(void);
 
 /* Full state hash — hashes the saved state for a specific frame from the
  * ring buffer. Pass -1 to hash the most recent saved state. */
@@ -203,13 +174,14 @@ int kn_replay_self_test(int n_frames, uint32_t *out_hashes);
 
 /* Debug log ring buffer. Returns pointer to null-terminated string. */
 const char* kn_get_debug_log(void);
+void kn_clear_debug_log(void);
+int kn_get_debug_log_dropped(void);
 
 /* Update player count (e.g., late join adds a player). */
 void kn_set_num_players(int num_players);
 
 /* Configure RNG sync for C-level replay. Pass RDRAM pointers for RNG seed addresses. */
 void kn_set_rng_sync(uint32_t base_seed, uint32_t *rng_ptr, uint32_t *rng_alt_ptr);
-void kn_set_rdram_preserve(uint8_t *rdram_base);
 int kn_get_serialize_skip_count(void);
 void kn_set_rng_netplay_ptr(uint32_t *ptr);
 

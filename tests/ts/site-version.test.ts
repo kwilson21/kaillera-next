@@ -684,7 +684,21 @@ test('both windows and the footer match the old script, over random sequences', 
       script.push(step(pages[0], pickers[0]));
       step(pages[1], pickers[1]);
       await settle();
-      assert.deepEqual(pages[1].state(), pages[0].state(), `seed ${seed} after ${script.join(' | ')}`);
+      const oldState = pages[0].state();
+      const newState = pages[1].state();
+      // M17: version.ts cleans up its Escape keydown listener on close/backdrop/re-open,
+      // unlike the old script which leaked listeners.
+      assert.deepEqual(
+        { tree: newState.tree, fetched: newState.fetched },
+        { tree: oldState.tree, fetched: oldState.fetched },
+        `seed ${seed} after ${script.join(' | ')}`,
+      );
+      const openModals = pages[1].body.children.filter((c) => c.id.startsWith('kn-')).length;
+      assert.equal(
+        newState.keydownListeners,
+        openModals,
+        `seed ${seed}: leaked keydown listener (${newState.keydownListeners} vs ${openModals} open modals)`,
+      );
       const open = pages[1].body.children.map((child) => child.id);
       if (open.includes('kn-changelog-modal')) changelogsShown++;
       if (open.includes('kn-about-modal')) aboutsShown++;

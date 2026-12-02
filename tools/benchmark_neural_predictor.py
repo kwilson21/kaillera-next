@@ -419,11 +419,13 @@ def _compile_and_run(raw_weights: bytes, *, strip_cost: bool = False) -> dict:
             rb_c = rb_c.replace("kn_cost_predict(&rb.stick_prediction[s], tag, last, previous, old, &p);", "")
         (src_dir / "kn_rollback.c").write_text(rb_c, encoding="utf-8")
 
-        subprocess.run(
-            ["python3", str(REPO_ROOT / "build" / "inject-rb-probes.py"), str(src_dir)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        probe_script = REPO_ROOT / "build" / "inject-rb-probes.py"
+        if probe_script.exists():
+            subprocess.run(
+                ["python3", str(probe_script), str(src_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
         bench_c = tmp_path / "bench.c"
         bench_c.write_text(BENCH_C, encoding="utf-8")
         weights_bin = tmp_path / "weights.bin"

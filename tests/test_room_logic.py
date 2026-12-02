@@ -539,8 +539,8 @@ class TestDataMessageRelay:
 class TestEndGameBroadcastOrder:
     def _run(self, coro, *, order: list):
         """Patch sio.emit / db.set_session_ended / db.insert_client_event /
-        state.save_room / desync_vision.run_postmortem so _end_game_locked
-        runs without real I/O, recording call order in `order`."""
+        state.save_room so _end_game_locked runs without real I/O, recording
+        call order in `order`."""
 
         async def _record_emit(event, *args, **kwargs):
             order.append(f"emit:{event}")
@@ -551,14 +551,19 @@ class TestEndGameBroadcastOrder:
         async def _record_save_room(*args, **kwargs):
             order.append("state.save_room")
 
+        async def _run_and_drain():
+            res = await coro
+            if signaling._bg_tasks:
+                await asyncio.gather(*list(signaling._bg_tasks))
+            return res
+
         with (
             patch.object(signaling.sio, "emit", new=AsyncMock(side_effect=_record_emit)),
             patch.object(signaling.db, "set_session_ended", new=AsyncMock(side_effect=_record_set_session_ended)),
             patch.object(signaling.db, "insert_client_event", new=AsyncMock()),
             patch.object(signaling.state, "save_room", new=AsyncMock(side_effect=_record_save_room)),
-            patch.object(signaling.desync_vision, "run_postmortem", new=AsyncMock()),
         ):
-            return _run_async(coro)
+            return _run_async(_run_and_drain())
 
     def test_game_ended_broadcast_before_db_write(self):
         from src.api.payloads import EndGamePayload
@@ -693,7 +698,6 @@ def test_queued_start_preserves_the_live_match_until_the_host_ends_it():
             [
                 patch.object(signaling.db, "register_match", new=AsyncMock()),
                 patch.object(signaling.db, "set_session_ended", new=AsyncMock()),
-                patch.object(signaling.desync_vision, "run_postmortem", new=AsyncMock()),
             ]
         ),
         scenario(),
@@ -1006,7 +1010,6 @@ def test_unverified_recovery_survives_until_owner_ends_match_and_cannot_latch_re
     monkeypatch.setattr(signaling.db, "register_match", AsyncMock())
     monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
     monkeypatch.setattr(signaling.db, "insert_client_event", AsyncMock())
-    monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
     monkeypatch.setattr(signaling.stats, "record_match", AsyncMock())
 
     async def end_and_restart():
@@ -1030,6 +1033,7 @@ def test_readmitted_slot_zero_can_report_after_owner_transfer_but_cannot_end(mon
     room.status, room.mode, room.match_id = "playing", "rollback", "match-1"
     room.players["pid-next"] = {"socketId": "sid-next-owner", "playerName": "Next owner"}
     room.slots[1] = "pid-next"
+    room.match_participants = {0: "pid-host", 1: "pid-next"}
     _sid_to_room["sid-next-owner"] = ("ROOM1", "pid-next", False)
     monkeypatch.setattr(signaling, "_sid_host", dict.fromkeys(("sid-next-owner", "sid-returned"), "example.test"))
     monkeypatch.setattr(signaling, "_room_lock", asyncio.Lock())
@@ -1039,7 +1043,6 @@ def test_readmitted_slot_zero_can_report_after_owner_transfer_but_cannot_end(mon
     monkeypatch.setattr(signaling.state, "save_room", AsyncMock())
     for name in ("insert_client_event", "set_session_ended", "reopen_session"):
         monkeypatch.setattr(signaling.db, name, AsyncMock())
-    monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
 
     async def transfer_then_readmit():
         await _leave("sid-host")
@@ -1051,6 +1054,7 @@ def test_readmitted_slot_zero_can_report_after_owner_transfer_but_cannot_end(mon
                     "extra": {
                         "sessionid": "ROOM1",
                         "persistentId": "pid-host",
+                        "reconnectToken": signaling.make_reconnect_token("ROOM1", "pid-host"),
                         "resume": True,
                         "slot": 0,
                         "matchId": "match-1",

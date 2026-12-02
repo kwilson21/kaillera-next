@@ -85,13 +85,25 @@ async def grant_consent(receipt: str, expected_revision: int, notice_version: in
     return (await db.run(statement)).changes == 1
 
 
-async def withdraw_consent(receipt: str) -> None:
+async def withdraw_consent(receipt: str, *, create_tombstone: bool = True) -> None:
+    receipt_hash = _receipt_hash(receipt)
+    if not create_tombstone:
+        # When input training is disabled, new grants are refused (404), so
+        # only existing consent rows need to be revoked; avoid inserting
+        # unauthenticated tombstone rows for unknown receipts.
+        statement = (
+            update(TrainingConsent)
+            .where(TrainingConsent.receipt_hash == receipt_hash)
+            .values(revision=TrainingConsent.revision + 1, notice_version=None, updated_at=db.now())
+        )
+        await db.run(statement)
+        return
     # Keep a revision even if an initial grant has yet to arrive. A delayed
     # grant from before withdrawal must neither create nor revive consent.
     statement = (
         insert(TrainingConsent)
         .values(
-            receipt_hash=_receipt_hash(receipt),
+            receipt_hash=receipt_hash,
             contributor_id=uuid4().hex,
             revision=1,
             notice_version=None,

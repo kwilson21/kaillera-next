@@ -1,4 +1,3 @@
-import { Duration, Effect } from 'effect';
 import { startEvery } from '../poll.ts';
 import type { NumberedSyncLogEntry, SyncLogRing } from '../sync-log-ring.ts';
 
@@ -26,7 +25,7 @@ export function startLogUpload(ring: SyncLogRing, send: Send, cadence = 5000) {
     if (await drain(true)) return;
     // The server can decline a final append while the socket flush is committing.
     if (inFlight) await inFlight;
-    await Effect.runPromise(Effect.sleep(Duration.millis(500)));
+    await new Promise<void>((resolve) => setTimeout(resolve, 500));
     await drain(true);
   };
   const flush = (keepalive = false) => {

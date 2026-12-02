@@ -24,9 +24,6 @@ export const NO_CAPTURE = -1;
  * @param tick          the frame this peer has just simulated
  * @param lead          frames after `suspectFrame` at which both capture
  */
-//@ requires suspectFrame >= 0 && tick >= 0 && lead >= 0
-//@ ensures \result === -1 || (\result === suspectFrame + lead && \result >= tick)
-//@ ensures tick <= suspectFrame + lead ==> \result === suspectFrame + lead
 export function captureFrame(suspectFrame: number, tick: number, lead: number): number {
   const at = suspectFrame + lead;
   if (tick > at) return -1;

@@ -12,6 +12,7 @@ fmt:
 # Lint without fixing
 lint:
     uvx ruff check server/src/ --config server/pyproject.toml
+    uvx ruff format --check server/src/ --config server/pyproject.toml
     npm run --silent fmt:check
     npm run --silent lint
 
@@ -27,11 +28,19 @@ fmt-js:
 # Lint Python only
 lint-py:
     uvx ruff check server/src/ --config server/pyproject.toml
+    uvx ruff format --check server/src/ --config server/pyproject.toml
 
 # Lint JS only
 lint-js:
     npm run --silent fmt:check
     npm run --silent lint
+
+# Run server unit tests (excludes Playwright browser suites)
+test-unit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    files=$(python3 scripts/browser_shard.py --unit)
+    uv run --directory server --frozen --extra dev pytest --noconftest -p no:playwright -q $(printf '../%s ' $files)
 
 # Install dev dependencies
 setup:
@@ -48,14 +57,6 @@ build:
     npm run --silent typecheck
     npm run --silent test:ts
     npm run --silent build
-
-# Flag placeholder, deferral and hedging comments (cargo install antislop --version 0.3.0 --locked)
-slop:
-    antislop --disable stub --no-filename-check .
-
-# Model-check the Quint specs in specs/
-spec:
-    npm run --silent spec
 
 # Run pre-commit on all files
 check:

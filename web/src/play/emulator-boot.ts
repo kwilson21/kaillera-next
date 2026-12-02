@@ -1,34 +1,40 @@
-import { setupEffect } from '@xstate/effect';
-import { Duration, Effect, Schema } from 'effect';
-import { createActor } from 'xstate';
+type BootState = 'idle' | 'preparing' | 'loading';
 
-const Empty = Schema.Struct({});
-const Owner = Schema.Struct({ owner: Schema.instanceOf(AbortController) });
-export const emulatorBootMachine = setupEffect({
-  schemas: {
-    context: Schema.Struct({ owner: Schema.NullOr(Schema.instanceOf(AbortController)) }),
-    events: { request: Owner, prepared: Empty, stop: Empty },
-  },
-}).createMachine({
-  id: 'emulatorBoot',
-  initial: 'idle',
-  context: { owner: null },
-  on: { stop: { target: '.idle', context: { owner: null } } },
-  states: {
-    idle: { on: { request: ({ event }) => ({ target: 'preparing', context: { owner: event.owner } }) } },
-    preparing: { on: { prepared: { target: 'loading' } } },
-    loading: {},
-  },
-});
+const raceTimeout = (work: PromiseLike<void> | undefined, ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Emulator boot cancelled'));
+      return;
+    }
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => done(() => reject(new Error('Emulator boot cancelled')));
+    const timer = setTimeout(() => done(() => reject(new Error('Timed out'))), ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(work).then(
+      () => done(resolve),
+      (err) => done(() => reject(err)),
+    );
+  });
 
 /** Owns one match page's core selection and loader until construction or teardown (specs/emulator_boot.qnt). */
 export const startEmulatorBoot = (metadataMs = 15_000, loaderMs = 30_000) => {
-  const actor = createActor(emulatorBootMachine).start();
-  const cancel = () => {
-    const owner = actor.getSnapshot().context.owner;
-    actor.send({ type: 'stop' });
+  let state: BootState = 'idle';
+  let currentOwner: AbortController | null = null;
+
+  const cancel = (): void => {
+    const owner = currentOwner;
+    state = 'idle';
+    currentOwner = null;
     owner?.abort();
   };
+
   return {
     cancel,
     start: (
@@ -37,31 +43,38 @@ export const startEmulatorBoot = (metadataMs = 15_000, loaderMs = 30_000) => {
       metadataFailed: (message: string) => void,
       failed: (message: string) => void,
     ): boolean => {
-      if (actor.getSnapshot().value !== 'idle') return false;
+      if (state !== 'idle') return false;
       const owner = new AbortController();
-      actor.send({ type: 'request', owner });
-      const work = Effect.tryPromise(async () => {
-        await prepare();
-      }).pipe(
-        Effect.timeout(Duration.millis(metadataMs)),
-        Effect.catch((err) => Effect.sync(() => metadataFailed(String(err)))),
-        Effect.andThen(
-          Effect.suspend(() => {
-            actor.send({ type: 'prepared' });
-            return Effect.tryPromise(() => load(owner.signal)).pipe(Effect.timeout(Duration.millis(loaderMs)));
-          }),
-        ),
-      );
-      void Effect.runPromise(work, { signal: owner.signal }).then(
-        () => {
-          if (actor.getSnapshot().context.owner === owner) cancel();
-        },
-        (err) => {
-          if (actor.getSnapshot().context.owner !== owner) return;
+      state = 'preparing';
+      currentOwner = owner;
+
+      void (async () => {
+        try {
+          await raceTimeout(prepare(), metadataMs, owner.signal);
+        } catch (err) {
+          if (currentOwner !== owner || owner.signal.aborted) return;
+          try {
+            metadataFailed(String(err));
+          } catch {
+            // Keep boot progressing so a throwing callback does not wedge state in 'preparing'.
+          }
+        }
+        if (currentOwner !== owner || owner.signal.aborted) return;
+        state = 'loading';
+        try {
+          await raceTimeout(load(owner.signal), loaderMs, owner.signal);
+          if (currentOwner === owner) cancel();
+        } catch (err) {
+          if (currentOwner !== owner || owner.signal.aborted) return;
           cancel();
-          failed(String(err));
-        },
-      );
+          try {
+            failed(String(err));
+          } catch {
+            // Boot state is already released; avoid an unhandled rejection.
+          }
+        }
+      })();
+
       return true;
     },
   };

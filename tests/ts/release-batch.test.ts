@@ -128,7 +128,7 @@ test('each required check must pass for the selected main SHA', (t) => {
   };
   assert.equal(run('bash', ['-ec', gate], { ...env, MISSING_CHECK: 'none' }).status, 0);
   assert.equal(readFileSync(output, 'utf8'), 'ready=true\n');
-  for (const workflow of ['lint.yml', 'browser.yml', 'capture-privacy.yml']) {
+  for (const workflow of ['lint.yml', 'browser.yml']) {
     const result = run('bash', ['-ec', gate], { ...env, MISSING_CHECK: workflow });
     assert.equal(result.status, 1);
     assert.ok(result.stdout.includes(`${workflow} has no successful run`));

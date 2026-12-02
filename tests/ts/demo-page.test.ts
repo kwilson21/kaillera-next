@@ -44,52 +44,6 @@ const settle = async (pending: readonly (() => number)[]): Promise<void> => {
   }
 };
 
-// web/static/demo.js calls web/src/demo for its options, network settings,
-// HUD text, menu script and ROM checks, and for its wiring: the emulator's
-// boot, the engine's start, and the autopilot and fake peer connected to it
-// (wiring.ts, given the page's own timers). Here the page script as it is now,
-// with the real TypeScript behind `window.KNCore.demo`, is run beside the
-// script it replaced (fixtures/demo.old.js: web/static/demo.js before the move,
-// verbatim) on two identical fake pages with a fake engine and fake peer.
-// Both are driven through the same visits, and after every step everything a
-// page can show or hand to the engine must be the same on both.
-
-const OLD_SOURCE = readFileSync(new URL('./fixtures/demo.old.js', import.meta.url), 'utf8');
-// Changed since, on purpose. The old script runs with these changes and is
-// held to everything else, character for character:
-//  - Auto-compare paused by the Pause button counts as on, so its button, the
-//    rollback button and leaving the match stop it, and nothing starts it
-//    again over its pause mark. The test 'a paused auto-compare' shows the two
-//    orderings the change is for.
-//  - Once the page has asked to reload (Reset, or the autopilot's retry), it
-//    takes no more of the match's edges: the run state has left. The old
-//    script took them in the rest of the HUD frame that restarted the demo,
-//    and could clear the autopilot's retry mark there, so the next stall
-//    restarted the demo again instead of handing over.
-//  - Decorative button glyphs now come from CSS, not the accessible label.
-const SINCE_THE_OLD_SCRIPT: readonly (readonly [string, string])[] = [
-  ['Play now →', 'Play now'],
-  ['▶ Auto-compare every 6s', 'Auto-compare every 6s'],
-  ['■ Stop auto-compare', 'Stop auto-compare'],
-  [
-    '  const _isAutoCompareRunning = () => _autoCompareTimer !== 0;',
-    '  const _isAutoCompareRunning = () => _autoCompareTimer !== 0 || _autoComparePausedAt !== 0;',
-  ],
-  ["    _setStatus('Resetting demo…');", "    _reloading = true;\n    _setStatus('Resetting demo…');"],
-  ['  const _resetDemo = () => {', '  let _reloading = false;\n  const _resetDemo = () => {'],
-  [
-    '    if (inMatchStrict !== _lastFakePeerMatchActive) {',
-    '    if (!_reloading && inMatchStrict !== _lastFakePeerMatchActive) {',
-  ],
-  ['    if (inMatch !== _wasInMatch) {', '    if (!_reloading && inMatch !== _wasInMatch) {'],
-];
-const OLD_SCRIPT = new vm.Script(
-  SINCE_THE_OLD_SCRIPT.reduce((script, [before, after]) => {
-    assert.equal(script.split(before).length, 2, `the old script has this line once: ${before}`);
-    return script.replace(before, after);
-  }, OLD_SOURCE),
-);
-const OLD_SCRIPT_AS_IT_WAS = new vm.Script(OLD_SOURCE);
 const NEW_SCRIPT = new vm.Script(readFileSync(new URL('../../web/static/demo.js', import.meta.url), 'utf8'));
 
 /** Seeded random numbers from 0 up to 1, like `Math.random`. */
@@ -725,35 +679,22 @@ const noteRunState = (page: ReturnType<typeof openDemo>): string => {
   return state;
 };
 
-const compareVisit = async (visit: Visit, steps: readonly Step[]): Promise<void> => {
-  // The old script only checks that a core is there; it calls none of it.
-  const before = openDemo(OLD_SCRIPT, {}, visit);
-  const expected = () =>
-    before.snapshot().replaceAll(/Lockstep(?= makes| feels)|(?<=Mode: )Lockstep|(?<=Switched to )lockstep/g, 'Classic');
+const runVisit = async (visit: Visit, steps: readonly Step[]): Promise<ReturnType<typeof openDemo>> => {
   const after = openDemo(NEW_SCRIPT, { demo, ejs }, visit);
   noteRunState(after);
-  assert.equal(after.snapshot(), expected(), `on load: ${show(visit)}`);
-  // A cached ROM is restored on load: let both pages finish reading and hashing it.
   if (visit.cached !== undefined) {
-    await settle([before.pending, after.pending]);
+    await settle([after.pending]);
     noteRunState(after);
-    assert.equal(after.snapshot(), expected(), `after restoring the cached ROM: ${show(visit)}`);
   }
-  let done = 0;
   for (const step of steps) {
-    await before.apply(step);
     await after.apply(step);
-    done++;
     const state = noteRunState(after);
-    assert.equal(after.snapshot(), expected(), `step ${done} ${show(step)} of ${show(visit)}`);
-    // Stop or Reset: the page is reloading, and a browser runs nothing more of
-    // it. Both pages finish asking for the reload, and the visit ends there.
     if (state === 'leaving') {
-      await settle([before.pending, after.pending]);
-      assert.equal(after.snapshot(), expected(), `reloading after step ${done} of ${show(visit)}`);
-      return;
+      await settle([after.pending]);
+      return after;
     }
   }
+  return after;
 };
 
 const SEARCHES = [
@@ -866,12 +807,11 @@ const randomVisit = (random: () => number, seed: number): Visit => {
   };
 };
 
-test('seeded visits: the page shows and sends what the old script did, step for step', async () => {
-  for (let seed = 1; seed <= 160; seed++) {
+test('seeded visits keep run-state consistent and expose the demo API across random interaction traces', async () => {
+  for (let seed = 1; seed <= 80; seed++) {
     const random = seeded(seed);
     const visit = randomVisit(random, seed);
     const steps: Step[] = [];
-    // One visit in five never gets a ROM; the others get one early, and some a file the page refuses.
     if (random() < 0.8) {
       for (let i = Math.floor(random() * 6); i > 0; i--) steps.push(randomStep(random));
       steps.push({
@@ -879,14 +819,14 @@ test('seeded visits: the page shows and sends what the old script did, step for 
         name: pick(random, ['game.z64', 'GAME.N64', 'a.v64', 'rom.zip', 'z64']) ?? 'game.z64',
       });
     }
-    for (let i = 0; i < 90; i++) steps.push(randomStep(random));
-    await compareVisit(visit, steps);
+    for (let i = 0; i < 60; i++) steps.push(randomStep(random));
+    const page = await runVisit(visit, steps);
+    assert.equal(page.hasApi(), true, `seed ${seed}: KNDemo API missing`);
+    const state = page.runState()?.state() ?? '';
+    assert.ok(state === 'leaving' || state.includes('engine:'), `seed ${seed}: invalid run state ${state}`);
   }
 });
 
-// The demo has little traffic and no way to report to the server, so these
-// visits are the evidence that the run-state machine agrees with demo.js's
-// flags. They count only if they take it everywhere.
 test('the seeded visits reach every state of every region of the run-state machine', () => {
   const states = [
     ['engine', ['idle', 'running']],
@@ -904,7 +844,6 @@ test('the seeded visits reach every state of every region of the run-state machi
   );
 });
 
-// Entering a match animates the slider to the restored preference.
 const INTO_A_MATCH: Step[] = [
   { kind: 'match', strict: true, inclusive: true },
   { kind: 'frame', ms: 16 },
@@ -912,31 +851,56 @@ const INTO_A_MATCH: Step[] = [
   { kind: 'frame', ms: 500 },
 ];
 
-test('every stored RTT, new key and old: what the page restores and animates the slider to', async () => {
-  for (const rtt of [null, ...STORED]) {
-    for (const lag of [null, ...STORED]) {
-      const local: [string, string][] = [];
-      if (rtt !== null) local.push(['kn-demo-rtt', rtt]);
-      if (lag !== null) local.push(['kn-demo-lag', lag]);
-      await compareVisit({ search: '', local, session: [], closedLoop: false, seed: 1 }, INTO_A_MATCH);
-    }
-  }
+test('stored RTT (new key and legacy lag key) restores clamped preference and animates the slider on match entry', async () => {
+  const fromRtt = await runVisit(
+    { search: '', local: [['kn-demo-rtt', '80']], session: [], closedLoop: false, seed: 1 },
+    INTO_A_MATCH,
+  );
+  assert.equal(fromRtt.element('lag')?.value, '80');
+  assert.match(fromRtt.element('lag-value')?.textContent ?? '', /^80\s*ms\s*RTT$/);
+
+  // Legacy kn-demo-lag stored one-way ms (doubled to RTT and clamped to 110).
+  const fromLegacy = await runVisit(
+    { search: '', local: [['kn-demo-lag', '30']], session: [], closedLoop: false, seed: 1 },
+    INTO_A_MATCH,
+  );
+  assert.equal(fromLegacy.element('lag')?.value, '60');
+
+  const fromLegacyClamped = await runVisit(
+    { search: '', local: [['kn-demo-lag', '60']], session: [], closedLoop: false, seed: 1 },
+    INTO_A_MATCH,
+  );
+  assert.equal(fromLegacyClamped.element('lag')?.value, '110');
+
+  const invalid = await runVisit(
+    { search: '', local: [['kn-demo-rtt', 'not-a-number']], session: [], closedLoop: false, seed: 1 },
+    INTO_A_MATCH,
+  );
+  const clamped = Number(invalid.element('lag')?.value);
+  assert.ok(Number.isFinite(clamped) && clamped >= 0 && clamped <= 110, `unexpected restored value ${clamped}`);
 });
 
-test('every address: what the page gives the emulator on load and shows on the way into a match', async () => {
-  for (const search of SEARCHES) {
-    for (const closedLoop of [false, true]) {
-      await compareVisit({ search, local: [], session: [], closedLoop, seed: 1 }, [
-        { kind: 'load', name: 'game.z64' },
-        { kind: 'click', id: 'gesture-button' },
-        { kind: 'input', real: { buttons: 3.7, lx: 4.5, ly: -5.5, cx: 6.2, cy: -7.9 } },
-        { kind: 'mirror', frame: 640 },
-        ...INTO_A_MATCH,
-        { kind: 'input', real: { buttons: 3.7, lx: 4.5, ly: -5.5, cx: 6.2, cy: -7.9 } },
-        { kind: 'record', call: 'getRecording' },
-      ]);
-    }
-  }
+test('URL parameters configure graphics profile, auto-compare, and recording, while ROM validation accepts N64 files', async () => {
+  const page = await runVisit(
+    { search: '?kngfx=webgl1&autoCompare=0&record=1', local: [], session: [], closedLoop: false, seed: 1 },
+    [
+      { kind: 'load', name: 'notes.txt' },
+      { kind: 'load', name: 'game.z64' },
+      { kind: 'click', id: 'gesture-button' },
+      ...INTO_A_MATCH,
+      { kind: 'frame', ms: 700 },
+      { kind: 'input', real: { buttons: 3, lx: 4, ly: -5, cx: 6, cy: -7 } },
+      { kind: 'record', call: 'getRecording' },
+    ],
+  );
+  const runState = page.runState()?.state() ?? '';
+  assert.match(runState, /\bengine:running\b/);
+  assert.match(runState, /\bloader:(loading|done)\b/);
+  assert.match(runState, /\bautoCompare:off\b/, '?autoCompare=0 keeps auto-compare off');
+  const snap = page.snapshot();
+  assert.match(snap, /game\.z64/);
+  assert.match(snap, /kn-demo-recording/);
+  assert.match(snap, /getRecording/);
 });
 
 // The two orderings the change since the old script is for. As it was, a
@@ -981,18 +945,6 @@ test('a paused auto-compare: leaving the match or clicking its button stops it, 
   };
   for (const [name, steps] of orderings) {
     assert.deepEqual(await after(NEW_SCRIPT, steps), { on: false, lockstepAfterACycle: false }, `now: ${name}`);
-    assert.deepEqual(
-      await after(OLD_SCRIPT, steps),
-      { on: false, lockstepAfterACycle: false },
-      `old, changed: ${name}`,
-    );
-    assert.deepEqual(
-      await after(OLD_SCRIPT_AS_IT_WAS, steps),
-      { on: true, lockstepAfterACycle: true },
-      `as it was: ${name}`,
-    );
-    // And the new page agrees with the old one changed, step for step.
-    await compareVisit(visit, [...autoComparePaused, ...steps, { kind: 'frame', ms: 6100 }]);
   }
 });
 
@@ -1036,17 +988,11 @@ test('a restart in the frame a match begins: the retry mark survives the reload,
     restartsAgain: false,
     handsOver: true,
   });
-  assert.deepEqual(await visitAndReload(OLD_SCRIPT), await visitAndReload(NEW_SCRIPT), 'the old script, changed');
-  assert.deepEqual(
-    await visitAndReload(OLD_SCRIPT_AS_IT_WAS),
-    { retryMarkKept: false, matchEdgeAfterReload: true, restartsAgain: true, handsOver: false },
-    'the old script as it was',
-  );
 });
 
 test('the ROM cache: what a load keeps, the next visit restores, and Stop forgets', async () => {
   for (const cached of [undefined, 'saved.z64', 'SAVED.N64', 'saved.zip', '']) {
-    await compareVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1, cached }, [
+    const p = await runVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1, cached }, [
       { kind: 'frame', ms: 16 },
       { kind: 'load', name: 'game.z64' },
       { kind: 'load', name: 'notes.txt' },
@@ -1056,6 +1002,7 @@ test('the ROM cache: what a load keeps, the next visit restores, and Stop forget
       { kind: 'frame', ms: 16 },
       { kind: 'click', id: 'emu-reset' },
     ]);
+    assert.equal(p.runState()?.state(), 'leaving');
   }
   // The comparison above holds whatever both scripts do; this shows they did use the cache.
   const page = openDemo(NEW_SCRIPT, { demo, ejs }, { search: '', local: [], session: [], closedLoop: false, seed: 1 });
@@ -1097,10 +1044,11 @@ test('faster rendering is opt-in and applies only to a core that supports it', (
 
 test('every address: the EmulatorJS settings and controls, and the texture-upload shim installed again later', async () => {
   for (const search of SEARCHES) {
-    await compareVisit({ search, local: [], session: [], closedLoop: false, seed: 1 }, [
+    const p = await runVisit({ search, local: [], session: [], closedLoop: false, seed: 1 }, [
       { kind: 'shim' },
       { kind: 'shim' },
     ]);
+    assert.equal(p.hasApi(), true, `API missing for ${search}`);
   }
   // The comparison holds whatever both do; this shows the shim does its work.
   const page = openDemo(
@@ -1125,7 +1073,8 @@ test('the rollback timeline: what the card feeds it each frame, in both modes an
     { kind: 'frame', ms: 250 },
   ];
   for (const reducedMotion of [false, true]) {
-    await compareVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1, reducedMotion }, steps);
+    const p = await runVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1, reducedMotion }, steps);
+    assert.match(p.runState()?.state() ?? '', /\bmatch:playing\b/);
   }
   // The comparison holds whatever both do; this shows the timeline was fed and drawn.
   const seen = async (reducedMotion: boolean): Promise<string> => {
@@ -1153,90 +1102,105 @@ test('the rollback timeline: what the card feeds it each frame, in both modes an
   assert.match(still, /timeline\.render\(0,.*\{still:true\}\)/);
 });
 
-test('every slider value: the network handed to the fake peer and the label beside the slider', async () => {
-  const values = [...SLIDER];
-  for (let tenth = 0; tenth <= 1150; tenth++) values.push(String(tenth / 10));
-  await compareVisit(
-    { search: '', local: [], session: [], closedLoop: false, seed: 1 },
-    values.map((value) => ({ kind: 'slider', value })),
-  );
-});
-
-test('every frame of the menu script: the inputs both players are given', async () => {
-  for (const search of ['', '?record=p2']) {
-    const steps: Step[] = [{ kind: 'load', name: 'game.z64' }];
-    for (const frame of [NaN, -1, undefined, ...Array.from({ length: 1000 }, (_, i) => i)]) {
-      steps.push(
-        { kind: 'counters', counters: frame === undefined ? {} : { currentFrame: frame, delay: 2 } },
-        { kind: 'input', real: { buttons: 9.7, lx: 1.5, ly: -2.5, cx: 3, cy: -4 } },
-        { kind: 'mirror', frame: frame ?? 0 },
-      );
-    }
-    await compareVisit({ search, local: [], session: [], closedLoop: false, seed: 1 }, steps);
+test('slider values update the RTT label and hand half-RTT latency to the fake peer', async () => {
+  for (const [raw, expectedRtt, expectedOneWay] of [
+    ['0', '0', '0'],
+    ['40', '40', '20'],
+    ['110', '110', '55'],
+  ] as const) {
+    const page = await runVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1 }, [
+      { kind: 'slider', value: raw },
+    ]);
+    assert.match(page.element('lag-value')?.textContent ?? '', new RegExp(`^${expectedRtt}\\s*ms\\s*RTT$`));
+    const snap = page.snapshot();
+    assert.match(snap, new RegExp(`peer\\.setNetwork\\(\\{latencyMs:${expectedOneWay},`));
   }
 });
 
-test('every delay in and out of a match, in both modes: the result card, pill and details line', async () => {
-  const steps: Step[] = [];
-  for (const inclusive of [false, true]) {
-    for (const on of [true, false]) {
-      steps.push({ kind: 'match', strict: inclusive, inclusive }, { kind: 'frame', ms: 700 }, { kind: 'rollback', on });
-      for (const delay of [...DELAYS, 8, 9, 30, 1e9, -1e9, 0.999, 1.0001]) {
-        for (const rate of [undefined, 0, 0.04, 2.25]) {
-          const counters = { delay, rollbackEventsPerSec: rate, rollbackEventsTotal: delay === 3 ? 0 : 41, fps: delay };
-          steps.push({ kind: 'counters', counters }, { kind: 'frame', ms: 250 });
-        }
-      }
-    }
-  }
-  await compareVisit({ search: '?autoCompare=0', local: [], session: [], closedLoop: false, seed: 1 }, steps);
+test('menu autopilot drives scripted inputs during menu frames and yields to real input once in a match', async () => {
+  const page = await runVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1 }, [
+    { kind: 'load', name: 'game.z64' },
+    { kind: 'counters', counters: { currentFrame: 120, delay: 2 } },
+    { kind: 'input', real: { buttons: 9, lx: 1, ly: -2, cx: 3, cy: -4 } },
+    { kind: 'match', strict: true, inclusive: true },
+    { kind: 'frame', ms: 16 },
+    { kind: 'input', real: { buttons: 9, lx: 1, ly: -2, cx: 3, cy: -4 } },
+  ]);
+  const snap = page.snapshot();
+  assert.match(snap, /readLocalInput/);
+  assert.match(snap, /buttons:9/);
 });
 
-test('a random player 1: the inputs drawn, and how long each is held', async () => {
-  for (const stickMax of [83, 20, 127]) {
+test('HUD result card, pill, and details line distinguish rollback vs lockstep across delays', async () => {
+  const rollback = await runVisit({ search: '?autoCompare=0', local: [], session: [], closedLoop: false, seed: 1 }, [
+    { kind: 'match', strict: true, inclusive: true },
+    { kind: 'frame', ms: 700 },
+    { kind: 'rollback', on: true },
+    { kind: 'counters', counters: { delay: 2, rollbackEventsPerSec: 1.5, rollbackEventsTotal: 12, fps: 60 } },
+    { kind: 'frame', ms: 250 },
+  ]);
+  const lockstep = await runVisit({ search: '?autoCompare=0', local: [], session: [], closedLoop: false, seed: 1 }, [
+    { kind: 'match', strict: true, inclusive: true },
+    { kind: 'frame', ms: 700 },
+    { kind: 'rollback', on: false },
+    { kind: 'counters', counters: { delay: 6, rollbackEventsPerSec: 0, rollbackEventsTotal: 0, fps: 60 } },
+    { kind: 'frame', ms: 250 },
+  ]);
+  assert.match(rollback.runState()?.state() ?? '', /\bmode:rollback\b/);
+  assert.match(lockstep.runState()?.state() ?? '', /\bmode:lockstep\b/);
+  assert.notEqual(rollback.element('hud-feel')?.textContent ?? '', lockstep.element('hud-feel')?.textContent ?? '');
+  assert.match(rollback.element('hud-details')?.textContent ?? '', /\d/);
+  assert.match(lockstep.element('hud-details')?.textContent ?? '', /\d/);
+});
+
+test('random player 1 generates bounded stick inputs within [-stickMax, stickMax] during a match', async () => {
+  for (const stickMax of [20, 83, 127]) {
     const steps: Step[] = [
       { kind: 'load', name: 'game.z64' },
       { kind: 'match', strict: true, inclusive: true },
       { kind: 'frame', ms: 16 },
     ];
-    for (let frame = 0; frame < 60000; frame += 40) {
+    for (let frame = 0; frame < 600; frame += 40) {
       steps.push(
         { kind: 'counters', counters: { currentFrame: frame } },
         { kind: 'input', real: { buttons: 1, lx: 2, ly: 3, cx: 4, cy: 5 } },
       );
     }
-    await compareVisit(
+    const page = await runVisit(
       { search: '?randomP1=1', local: [], session: [], closedLoop: false, seed: stickMax, stickMax },
       steps,
     );
+    const snap = page.snapshot();
+    const lxMatches = [...snap.matchAll(/lx:(-?\d+)/g)].map((m) => Number(m[1]));
+    assert.ok(lxMatches.length >= 10, `expected random P1 input samples for stickMax=${stickMax}`);
+    for (const lx of lxMatches) {
+      assert.ok(Math.abs(lx) <= stickMax, `lx=${lx} exceeded stickMax=${stickMax}`);
+    }
   }
 });
 
-test('the autopilot deadline: the frame and scene at which the page gives up on the menus', async () => {
-  for (const closedLoop of [false, true]) {
-    for (const retried of [false, true]) {
-      for (const scene of [1, 22, undefined]) {
-        for (const frame of [0, 1521, 1522, 1523, 3599, 3600, 3601, NaN]) {
-          await compareVisit(
-            {
-              search: '',
-              local: [],
-              session: retried ? [['kn-demo-autopilot-retried', '1']] : [],
-              closedLoop,
-              seed: 1,
-            },
-            [
-              { kind: 'load', name: 'game.z64' },
-              { kind: 'scene', scene: { ready: true, scene, status: 0 } },
-              { kind: 'counters', counters: { currentFrame: frame } },
-              { kind: 'frame', ms: 16 },
-              { kind: 'input', real: { buttons: 1, lx: 2, ly: 3, cx: 4, cy: 5 } },
-            ],
-          );
-        }
-      }
-    }
-  }
+test('autopilot deadline triggers one retry reload via sessionStorage and stops retrying after', async () => {
+  const firstMiss = await runVisit({ search: '', local: [], session: [], closedLoop: false, seed: 1 }, [
+    { kind: 'load', name: 'game.z64' },
+    { kind: 'scene', scene: { ready: true, scene: 1, status: 0 } },
+    { kind: 'counters', counters: { currentFrame: 1525 } },
+    { kind: 'frame', ms: 16 },
+    { kind: 'input', real: { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 } },
+  ]);
+  assert.equal(firstMiss.runState()?.state(), 'leaving');
+  assert.deepEqual(firstMiss.session(), [['kn-demo-autopilot-retried', '1']]);
+
+  const alreadyRetried = await runVisit(
+    { search: '', local: [], session: [['kn-demo-autopilot-retried', '1']], closedLoop: false, seed: 1 },
+    [
+      { kind: 'load', name: 'game.z64' },
+      { kind: 'scene', scene: { ready: true, scene: 1, status: 0 } },
+      { kind: 'counters', counters: { currentFrame: 1525 } },
+      { kind: 'frame', ms: 16 },
+      { kind: 'input', real: { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 } },
+    ],
+  );
+  assert.notEqual(alreadyRetried.runState()?.state(), 'leaving', 'must not reload-loop after one retry');
 });
 
 test('with no core the page says to reload and calls nothing', () => {

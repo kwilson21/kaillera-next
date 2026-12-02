@@ -5,9 +5,13 @@ on:
       - 'build/kn_rollback/kn_hash_registry.h'
       - 'scripts/check-hash-citations.sh'
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: Verify all kn_hash_* exports have citation blocks

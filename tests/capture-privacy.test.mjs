@@ -11,19 +11,10 @@ const read = (file) => fs.readFileSync(new URL(`../web/${file}`, import.meta.url
 const sources = {
   'kn-core': read('static/dist/kn-core.js'),
   'kn-capture': read('static/kn-capture.js'),
-  'kn-vision-client': read('static/kn-vision-client.js'),
 };
 const key = 'kn-diagnostic-images';
 
-function harness({
-  search = '',
-  saved = null,
-  storageFails = false,
-  policy = true,
-  delayedBlob = false,
-  delayedBuffer = false,
-  bufferFails = false,
-} = {}) {
+function harness({ search = '', saved = null, storageFails = false, policy = true } = {}) {
   const listeners = new Map();
   const counts = { draws: 0, pixels: 0, encodes: 0, uploads: 0, fetches: 0 };
   const logs = [];
@@ -44,8 +35,6 @@ function harness({
     ]),
   );
   const jpegEncodes = [];
-  const blobCallbacks = [];
-  const bufferCallbacks = [];
   const pixels = new Uint8Array(32 * 24 * 4);
   for (let i = 0; i < pixels.length; i += 4) pixels.set([220, 225, 180, 255], i);
   const canvas = {
@@ -67,19 +56,6 @@ function harness({
       counts.encodes++;
       jpegEncodes.push({ width: this.width, height: this.height, type, quality });
       return `data:image/jpeg;base64,${'x'.repeat(120)}`;
-    },
-    toBlob(cb) {
-      counts.encodes++;
-      const finish = () =>
-        cb({
-          arrayBuffer: async () => {
-            if (bufferFails) throw new Error('synthetic encode failure');
-            if (delayedBuffer) await new Promise((resolve) => bufferCallbacks.push(resolve));
-            return new Uint8Array([1, 2, 3]).buffer;
-          },
-        });
-      if (delayedBlob) blobCallbacks.push(finish);
-      else finish();
     },
   };
   let frame = 60;
@@ -158,13 +134,10 @@ function harness({
     controls,
     canvas,
     jpegEncodes,
-    blobCallbacks,
-    bufferCallbacks,
     setFrame: (value) => (frame = value),
   };
 }
 const input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-const suspect = { matchId: 'synthetic-match', frame: 300, field: 'test', slot: 0 };
 
 for (const options of [
   { search: '?screenshots=off' },
@@ -172,7 +145,7 @@ for (const options of [
   { saved: 'off' },
   { policy: false },
 ]) {
-  test(`all image entry points fail closed: ${JSON.stringify(options)}`, async () => {
+  test(`all image entry points fail closed: ${JSON.stringify(options)}`, () => {
     const h = harness(options);
     h.context.KNDiag.captureAndSendScreenshot();
     h.context.KNDiag.checkCanvasHealth(60, 'error');
@@ -180,13 +153,11 @@ for (const options of [
     assert.equal(h.context.KNDiag.captureCanvasHash(), 0);
     h.setFrame(600);
     h.context.KNDiag.checkFreeze(input);
-    await h.context.KNVision._onSuspect(suspect);
-    assert.equal(await h.context.KNVision._captureScaledPng(), null);
     assert.deepEqual(h.counts, { draws: 0, pixels: 0, encodes: 0, uploads: 0, fetches: 0 });
   });
 }
 
-test('enabled paths capture periodic, solid-pale and desync images', async () => {
+test('enabled paths capture periodic and solid-pale images', () => {
   const h = harness();
   h.context.KNDiag.captureAndSendScreenshot();
   assert.equal(h.counts.uploads, 1);
@@ -194,8 +165,6 @@ test('enabled paths capture periodic, solid-pale and desync images', async () =>
   h.context.KNDiag.checkFreeze(input);
   assert.equal(h.counts.uploads, 2);
   assert.ok(h.logs.some((line) => line.includes('solidPale=true')));
-  await h.context.KNVision._onSuspect(suspect);
-  assert.equal(h.counts.fetches, 1);
 });
 
 test('periodic archive captures use equal 320x240 JPEGs for listed and unlisted players', () => {
@@ -311,19 +280,6 @@ test('another tab updates the live setting and controls', () => {
   assert.equal(h.controls['opt-diagnostic-images'].checked, false);
 });
 
-for (const reenable of [false, true]) {
-  test(`pending image is discarded after opting out, even if enabled again: ${reenable}`, async () => {
-    const h = harness({ delayedBlob: true });
-    const pending = h.context.KNVision._onSuspect(suspect);
-    assert.equal(h.blobCallbacks.length, 1);
-    h.context.KNCapture.setEnabled(false);
-    if (reenable) h.context.KNCapture.setEnabled(true);
-    h.blobCallbacks[0]();
-    await pending;
-    assert.equal(h.counts.fetches, 0);
-  });
-}
-
 test('input and audio diagnostics remain functional with images off', () => {
   const h = harness({ saved: 'off' });
   h.setFrame(360);
@@ -349,19 +305,6 @@ test('the page script starts the policy from the core and nothing else', () => {
   assert.equal(window.KNCapture, policy);
 });
 
-test('the vision page script starts the client from the core and nothing else', () => {
-  const calls = [];
-  const client = {};
-  const startVisionClient = (host) => {
-    calls.push(host);
-    return client;
-  };
-  const window = { KNCore: { page: { startVisionClient } } };
-  vm.runInNewContext(read('static/kn-vision-client.js'), { window });
-  assert.deepEqual(calls, [window]);
-  assert.equal(window.KNVision, client);
-});
-
 // The diagnostics in the bundle ask the policy at each capture, and capture
 // nothing when it is missing (the `policy: false` case above), so what must
 // come after the policy is the engine that drives them.
@@ -372,24 +315,6 @@ test('all diagnostic pages load shared policy before the engine that captures', 
     assert.ok(html.indexOf('/static/dist/kn-core.js') < html.indexOf('/static/kn-capture.js'));
     assert.ok(html.indexOf('/static/kn-capture.js') < html.indexOf('/static/netplay-rollback.js'));
   }
-});
-
-test('opting out while blob bytes are pending discards the image', async () => {
-  const h = harness({ delayedBuffer: true });
-  const pending = h.context.KNVision._onSuspect(suspect);
-  await Promise.resolve();
-  assert.equal(h.bufferCallbacks.length, 1);
-  h.context.KNCapture.setEnabled(false);
-  h.context.KNCapture.setEnabled(true);
-  h.bufferCallbacks[0]();
-  await pending;
-  assert.equal(h.counts.fetches, 0);
-});
-
-test('encoding failures settle without uploading or unhandled rejections', async () => {
-  const h = harness({ bufferFails: true });
-  await h.context.KNVision._onSuspect(suspect);
-  assert.equal(h.counts.fetches, 0);
 });
 
 test('a blocked localStorage getter does not break incoming storage events', () => {
@@ -500,17 +425,4 @@ test('probe still diagnoses real unchanged samples and rejects partial capture w
   const partial = probeHarness([7, null, 8]).context.knProbeRollback();
   assert.equal(partial.replayWindow.canvasHashChanges, null);
   assert.equal(partial.postReplay.firstPaintAfterMs, null);
-});
-
-test('queued cross-tab off/on events still discard an overlapping pending image', async () => {
-  const h = harness({ delayedBlob: true });
-  const pending = h.context.KNVision._onSuspect(suspect);
-  // Both writes have completed in the other tab before either event is handled.
-  h.storage.set(key, 'on');
-  h.context.dispatchEvent({ type: 'storage', storageArea: h.context.localStorage, key, newValue: 'off' });
-  h.context.dispatchEvent({ type: 'storage', storageArea: h.context.localStorage, key, newValue: 'on' });
-  assert.equal(h.context.KNCapture.allowed(), true);
-  h.blobCallbacks[0]();
-  await pending;
-  assert.equal(h.counts.fetches, 0);
 });

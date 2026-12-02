@@ -49,15 +49,17 @@ def test_health_still_works(server_url):
     assert r.json()["status"] == "ok"
 
 
-
-def test_cache_state_rejected_with_bad_token(server_url):
-    """Cache state upload with invalid HMAC token is rejected."""
-    r = requests.post(
+def test_cache_state_routes_removed(server_url):
+    """Global save-state cache endpoints are removed (H2)."""
+    r_get = requests.get(f"{server_url}/api/cached-state/abcdef1234567890", timeout=5)
+    assert r_get.status_code == 404
+    r_post = requests.post(
         f"{server_url}/api/cache-state/abcdef1234567890?room=FAKROOM&token=forged",
         data=b"fake state data",
         timeout=5,
     )
-    assert r.status_code == 403
+    # StaticFiles mounted at '/' returns 405 for unmatched POST paths (404 when unmounted).
+    assert r_post.status_code in (404, 405)
 
 
 _skip_ratelimit = pytest.mark.skipif(

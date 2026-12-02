@@ -4,16 +4,12 @@
 #include <limits.h>
 #include "kn_prediction_policy.h"
 
-#ifdef __wasm_simd128__
-#include <wasm_simd128.h>
-#endif
-
 #define KN_NEURAL_FEATURES 22
 #define KN_NEURAL_HIDDEN 12
 #define KN_NEURAL_WORDS (KN_NEURAL_HIDDEN * (KN_NEURAL_FEATURES + 1) + KN_POLICY_ACTIONS * (KN_NEURAL_HIDDEN + 1))
 #define KN_NEURAL_SCORE_MARGIN 1311
 
-/* Padding lets the SIMD and scalar paths use the same exact integer model. */
+/* Fixed-size integer MLP weights (scalar path — core builds with -mno-simd128). */
 static struct {
     int16_t hidden_weights[KN_NEURAL_HIDDEN][24];
     int32_t hidden_bias[KN_NEURAL_HIDDEN];
@@ -62,18 +58,9 @@ static inline int kn_neural_bound(int value, int min, int max) {
 }
 
 static inline int kn_neural_dot(const int16_t *values, const int16_t *weights, int size) {
-#ifdef __wasm_simd128__
-    v128_t sum = wasm_i32x4_dot_i16x8(wasm_v128_load(values), wasm_v128_load(weights));
-    for (int i = 8; i < size; i += 8) {
-        sum = wasm_i32x4_add(sum, wasm_i32x4_dot_i16x8(wasm_v128_load(values + i), wasm_v128_load(weights + i)));
-    }
-    return wasm_i32x4_extract_lane(sum, 0) + wasm_i32x4_extract_lane(sum, 1) +
-           wasm_i32x4_extract_lane(sum, 2) + wasm_i32x4_extract_lane(sum, 3);
-#else
     int sum = 0;
     for (int i = 0; i < size; ++i) sum += values[i] * weights[i];
     return sum;
-#endif
 }
 
 static void kn_neural_predict(int age, int gap, const int *last, const int *previous, int *prediction) {

@@ -44,6 +44,7 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       KN_TEST_PORT: '27888'
+      DISABLE_RATE_LIMIT: '1'
       UV_CACHE_DIR: /tmp/kaillera-uv-cache
     steps:
       - uses: actions/checkout@v7
@@ -71,14 +72,31 @@ jobs:
       - name: Page lifecycle and touch regressions
         if: matrix.shard == 1
         run: |
-          npx playwright install --with-deps --only-shell chromium
-          node --test tests/reset-combo.test.mjs tests/contextual-reset.test.mjs tests/session-log-pagehide.test.mjs
+          KN_CHROMIUM=$(find "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}" -type f \( -name 'chrome-headless-shell' -o -name 'chrome' \) -perm -u+x | head -n 1)
+          if [ ! -x "$KN_CHROMIUM" ]; then
+            echo "::error::Could not find executable Chromium binary under ${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+            exit 1
+          fi
+          echo "Using Chromium: $KN_CHROMIUM"
+          DEBIAN_FRONTEND=noninteractive npx playwright install --with-deps webkit
+          KN_CHROMIUM="$KN_CHROMIUM" node -e "
+            const fs = require('node:fs');
+            const { execFileSync } = require('node:child_process');
+            const files = fs.readdirSync('tests')
+              .filter((f) => f.endsWith('.test.mjs'))
+              .sort()
+              .map((f) => 'tests/' + f)
+              .filter((p) => /from\s+['\"]playwright['\"]/.test(fs.readFileSync(p, 'utf8')));
+            if (files.length === 0) process.exit(1);
+            console.log('Running ' + files.length + ' Playwright Node suites:', files.join(' '));
+            execFileSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });
+          "
       # Started here rather than by the tests' fixture, so its log is kept and
-      # rate limiting is off in its own environment (ratelimit.py reads it at import).
+      # rate limiting is off in both server and pytest environments (job env).
       - name: Start the server
         run: |
           cd server
-          DISABLE_RATE_LIMIT=1 DISABLE_HTTPS=1 PORT="$KN_TEST_PORT" DB_PATH="$RUNNER_TEMP/kn.db" \
+          DISABLE_HTTPS=1 PORT="$KN_TEST_PORT" DB_PATH="$RUNNER_TEMP/kn.db" \
             nohup uv run --frozen kaillera-server > "$RUNNER_TEMP/server.log" 2>&1 &
           for _ in $(seq 1 60); do
             if curl -sf "http://localhost:$KN_TEST_PORT/health" > /dev/null; then exit 0; fi

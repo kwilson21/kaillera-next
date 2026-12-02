@@ -1,15 +1,14 @@
-import { Duration, Effect, Result, Schema } from 'effect';
 import {
   decodeTrainingChunkAck,
   decodeTrainingSegmentAck,
-  type TrainingOwnerFrame,
-  type TrainingOwnerChunkPayload,
-  type TrainingReplayEngine,
-  type TrainingTimingChunkPayload,
-  type TrainingSegmentPayload,
-  type TrainingCutPayload,
-  type TrainingTimingEvent,
   type TrainingChunkBounds,
+  type TrainingCutPayload,
+  type TrainingOwnerChunkPayload,
+  type TrainingOwnerFrame,
+  type TrainingReplayEngine,
+  type TrainingSegmentPayload,
+  type TrainingTimingChunkPayload,
+  type TrainingTimingEvent,
 } from '../protocol.gen.ts';
 import type { RbCheckOutcome } from '../rb-check-book.ts';
 import { trainingSealedTag } from '../training-capture-rule.ts';
@@ -74,9 +73,23 @@ const MAX_EVENTS_WITHOUT_ADVANCE = 400;
 const MAX_UPLOADS = 8;
 const MAX_SCOPE_LEDGER = 256;
 const CUT_RETRY_MS = 2500;
-const BooleanAck = Schema.decodeUnknownResult(Schema.Literal(true));
 
 const peerBit = (slot: number) => 1 << slot;
+
+const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Input training ack timed out')), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 
 export function createInputTrainingCapture(settings: Settings) {
   let scope: Scope | undefined;
@@ -91,11 +104,18 @@ export function createInputTrainingCapture(settings: Settings) {
   let cutRetryAfter = 0;
   let inFlight = false;
 
-  const emit = (event: string, payload: TrainingCaptureRequest) =>
-    Effect.tryPromise(() => {
-      if (!settings.socket.connected) return Promise.reject(new Error('Input training socket is disconnected'));
-      return settings.socket.timeout(ACK_MS).volatile.emitWithAck(event, payload);
-    }).pipe(Effect.timeout(Duration.millis(ACK_MS)));
+  const emit = async (
+    event: string,
+    payload: TrainingCaptureRequest,
+  ): Promise<{ readonly ok: true; readonly value: WirePayload } | { readonly ok: false }> => {
+    if (!settings.socket.connected) return { ok: false };
+    try {
+      const value = await withTimeout(settings.socket.timeout(ACK_MS).volatile.emitWithAck(event, payload), ACK_MS);
+      return { ok: true, value };
+    } catch {
+      return { ok: false };
+    }
+  };
 
   const stillAuthorized = (grant = auth) => {
     const current = settings.authorization();
@@ -124,61 +144,59 @@ export function createInputTrainingCapture(settings: Settings) {
     uploads.length = 0;
   };
 
-  const send = (
+  const send = async (
     segment: CapturedSegment,
     event: 'training-owner-chunk' | 'training-timing-chunk',
     payload: TrainingOwnerChunkPayload | TrainingTimingChunkPayload,
-  ) =>
-    Effect.gen(function* () {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (!stillAuthorized(segment.grant) || cuts.has(payload.segment)) return;
-        const result = yield* Effect.result(emit(event, payload));
-        if (Result.isSuccess(result)) {
-          const ack = decodeTrainingChunkAck(result.success);
-          if (Result.isSuccess(ack) && ack.success.status !== 'retry') return;
-        }
+  ): Promise<void> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!stillAuthorized(segment.grant) || cuts.has(payload.segment)) return;
+      const result = await emit(event, payload);
+      if (result.ok) {
+        const ack = decodeTrainingChunkAck(result.value);
+        if (ack.ok && ack.value.status !== 'retry') return;
       }
-    });
+    }
+  };
 
-  const upload = ({ segment, trace }: Upload) =>
-    Effect.gen(function* () {
-      const id = segment.id;
-      if (!id) return;
-      for (let start = 0; start < trace.length; start += 600) {
-        const rows = trace.slice(start, start + 600);
-        const first = rows[0];
-        const last = rows.at(-1);
-        if (!first || !last) return;
-        const bounds: TrainingChunkBounds = {
-          segment: id,
+  const upload = async ({ segment, trace }: Upload): Promise<void> => {
+    const id = segment.id;
+    if (!id) return;
+    for (let start = 0; start < trace.length; start += 600) {
+      const rows = trace.slice(start, start + 600);
+      const first = rows[0];
+      const last = rows.at(-1);
+      if (!first || !last) return;
+      const bounds: TrainingChunkBounds = {
+        segment: id,
+        sequence: segment.sequence++,
+        firstTag: first.frame,
+        lastTag: last.frame,
+      };
+      await send(segment, 'training-owner-chunk', { ...bounds, frames: rows.map((row) => row.input) });
+      if (!segment.engine) continue;
+      const timing = rows.flatMap((row) => row.timing);
+      for (let offset = 0; offset < timing.length;) {
+        let end = Math.min(offset + 2400, timing.length);
+        // Keep the native steps and feeds leading to each advance together.
+        const boundary = timing[end]?.frame;
+        while (end > offset && boundary !== undefined && timing[end - 1]?.frame === boundary) end--;
+        const events = timing.slice(offset, end);
+        const firstEvent = events[0];
+        const lastEvent = events.at(-1);
+        if (!firstEvent || !lastEvent) return;
+        await send(segment, 'training-timing-chunk', {
+          ...bounds,
           sequence: segment.sequence++,
-          firstTag: first.frame,
-          lastTag: last.frame,
-        };
-        yield* send(segment, 'training-owner-chunk', { ...bounds, frames: rows.map((row) => row.input) });
-        if (!segment.engine) continue;
-        const timing = rows.flatMap((row) => row.timing);
-        for (let offset = 0; offset < timing.length;) {
-          let end = Math.min(offset + 2400, timing.length);
-          // Keep the native steps and feeds leading to each advance together.
-          const boundary = timing[end]?.frame;
-          while (end > offset && boundary !== undefined && timing[end - 1]?.frame === boundary) end--;
-          const events = timing.slice(offset, end);
-          const firstEvent = events[0];
-          const lastEvent = events.at(-1);
-          if (!firstEvent || !lastEvent) return;
-          yield* send(segment, 'training-timing-chunk', {
-            ...bounds,
-            sequence: segment.sequence++,
-            firstTag: firstEvent.frame,
-            lastTag: lastEvent.frame,
-            events,
-            engine: segment.engine,
-          });
-          offset = end;
-        }
+          firstTag: firstEvent.frame,
+          lastTag: lastEvent.frame,
+          events,
+          engine: segment.engine,
+        });
+        offset = end;
       }
-    });
+    }
+  };
 
   const pump = () => {
     if (inFlight || !settings.socket.connected) return;
@@ -186,9 +204,9 @@ export function createInputTrainingCapture(settings: Settings) {
     if (cut) {
       if (settings.now() < cutRetryAfter) return;
       inFlight = true;
-      void Effect.runPromise(Effect.result(emit('training-cut', cut))).then((result) => {
+      void emit('training-cut', cut).then((result) => {
         inFlight = false;
-        if (Result.isSuccess(result) && Result.isSuccess(BooleanAck(result.success)) && cuts.get(cut.segment) === cut) {
+        if (result.ok && result.value === true && cuts.get(cut.segment) === cut) {
           cuts.delete(cut.segment);
           pump();
         } else {
@@ -202,7 +220,7 @@ export function createInputTrainingCapture(settings: Settings) {
     if (!next?.segment.id) return;
     uploads.shift();
     inFlight = true;
-    void Effect.runPromise(upload(next)).finally(() => {
+    void upload(next).finally(() => {
       inFlight = false;
       pump();
     });
@@ -227,25 +245,21 @@ export function createInputTrainingCapture(settings: Settings) {
     live = segment;
     probeAfter = settings.now() + probeDelay;
     probeDelay = Math.min(probeDelay * 2, MAX_TIMING_PROBE_MS);
-    void Effect.runPromise(
-      Effect.result(
-        emit('training-segment', {
-          ...grant,
-          matchId: settings.matchId,
-          epoch: settings.epoch(),
-          firstTag: frame,
-          build,
-        }),
-      ),
-    ).then((result) => {
+    void emit('training-segment', {
+      ...grant,
+      matchId: settings.matchId,
+      epoch: settings.epoch(),
+      firstTag: frame,
+      build,
+    }).then((result) => {
       if (live !== segment || !stillAuthorized()) return;
-      const ack = Result.isSuccess(result) ? decodeTrainingSegmentAck(result.success) : undefined;
-      if (!ack || !Result.isSuccess(ack)) {
+      const ack = result.ok ? decodeTrainingSegmentAck(result.value) : undefined;
+      if (!ack || !ack.ok) {
         close();
         return;
       }
-      segment.id = ack.success.segment;
-      const timingMask = ack.success.timingSlots.reduce((mask, slot) => mask | peerBit(slot), 0);
+      segment.id = ack.value.segment;
+      const timingMask = ack.value.timingSlots.reduce((mask, slot) => mask | peerBit(slot), 0);
       if (segment.engine && timingMask === current.peers) segment.timingMask = timingMask;
       ledger.push(segment);
       pump();

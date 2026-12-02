@@ -79,20 +79,74 @@
 
   // ── Suppress WebGL "no texture bound" warnings from mupen64plus core ──
   // The WASM core calls glTexParameteri before binding a texture, which is
-  // harmless but spams the console. Wrap texParameteri to skip the call
-  // when no texture is bound to the target.
+  // harmless but spams the console. Track bound textures per (unit, target)
+  // via bindTexture/activeTexture/deleteTexture instead of calling synchronous
+  // ctx.getParameter() (which stalls the GPU pipeline and broke WebGL2 targets).
   const _origGetContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type, attrs) {
     const ctx = _origGetContext.call(this, type, attrs);
     if (ctx && (type === 'webgl' || type === 'webgl2') && !ctx._kn_patched) {
-      const orig = ctx.texParameteri.bind(ctx);
+      const origTexParam = ctx.texParameteri.bind(ctx);
+      const origBindTex = ctx.bindTexture.bind(ctx);
+      const origActiveTex = ctx.activeTexture.bind(ctx);
+      const origDeleteTex = ctx.deleteTexture.bind(ctx);
+      let activeUnit = ctx.TEXTURE0;
+      const bound = new Map();
+      ctx.activeTexture = function (unit) {
+        activeUnit = unit;
+        origActiveTex(unit);
+      };
+      ctx.bindTexture = function (target, texture) {
+        let unitMap = bound.get(activeUnit);
+        if (!unitMap) {
+          unitMap = new Map();
+          bound.set(activeUnit, unitMap);
+        }
+        unitMap.set(target, texture || null);
+        origBindTex(target, texture);
+      };
+      ctx.deleteTexture = function (texture) {
+        if (texture) {
+          for (const unitMap of bound.values()) {
+            for (const [target, tex] of unitMap) {
+              if (tex === texture) unitMap.set(target, null);
+            }
+          }
+        }
+        origDeleteTex(texture);
+      };
       ctx.texParameteri = function (target, pname, param) {
-        const binding = target === ctx.TEXTURE_2D ? ctx.TEXTURE_BINDING_2D : ctx.TEXTURE_BINDING_CUBE_MAP;
-        if (!ctx.getParameter(binding)) return; // no texture bound — skip
-        orig(target, pname, param);
+        if (!bound.get(activeUnit)?.get(target)) return; // no texture bound — skip
+        origTexParam(target, pname, param);
       };
       ctx._kn_patched = true;
     }
     return ctx;
   };
+
+  // ── Guard navigator.wakeLock.request against unhandled rejections ──
+  // RetroArch's PlatformEmscriptenDoSetWakeLock calls navigator.wakeLock.request('screen')
+  // without a .catch() handler, which fires an unhandledrejection error when wake-lock
+  // permission is denied (e.g. headless browsers, background tabs, low-power mode).
+  if (typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+    const _origWakeLockRequest = navigator.wakeLock.request.bind(navigator.wakeLock);
+    const _noopSentinel = {
+      released: true,
+      type: 'screen',
+      release: () => Promise.resolve(),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    try {
+      navigator.wakeLock.request = function (...args) {
+        try {
+          return Promise.resolve(_origWakeLockRequest(...args)).catch(() => _noopSentinel);
+        } catch (_) {
+          return Promise.resolve(_noopSentinel);
+        }
+      };
+    } catch (_) {
+      // Non-writable wakeLock.request — leave untouched.
+    }
+  }
 })();

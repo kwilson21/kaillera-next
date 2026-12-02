@@ -5,8 +5,7 @@
  * kn_hash_registry exports, broadcasts a digest over the WebRTC DataChannel
  * and compares it with the peers' digests for the same frame. A mismatch
  * emits `desync-suspect` on `KNDesync.events`, and `desync-capture` once the
- * frame both peers screenshot has been reached; kn-vision-client.js acts on
- * the latter.
+ * agreed capture frame has been reached.
  *
  * The decisions are elsewhere and proved: which fields to flag
  * (desync-fields.ts), which frame a digest is built for (desync-confirm.ts)
@@ -398,7 +397,6 @@ export const createDesyncDetector = (page: DetectorPage) => {
   // different tick; both know its frame, so both capture at the same later
   // one (captureFrame, web/src/desync-capture.ts; specs/desync_capture.qnt).
   // A peer that hears of it after that frame takes no picture.
-  // `desync-capture` is what kn-vision-client.js acts on.
   const dispatchCaptures = (frame: number): void => {
     if (pendingCaptures.size === 0) return;
     for (const [at, payloads] of pendingCaptures) {
@@ -695,7 +693,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       // A replay's own trajectory is not flagged. The forward pass ran on a
       // mispredicted input, so the replay differing from it is what a
       // rollback is for; flagging it raised a `suspect` (and a canvas
-      // capture in kn-vision-client.js) on healthy matches. The first
+      // capture) on healthy matches. The first
       // divergence still travels in replayMeta with a cross-peer flag.
       const replayActive = typeof core._kn_get_replay_depth === 'function' && core._kn_get_replay_depth() > 0;
       if (replayActive) return;

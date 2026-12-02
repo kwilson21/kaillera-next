@@ -26,5 +26,4 @@ journals. Every installed core must agree on the full state and replay history.
 The host then releases the new epoch. Peers wait for every first input before
 resuming. An incomplete install stays paused. A peer missing the decision
 asks again. A terminal room integrity report still prevents recovery. An ordinary
-state load ends checkpoint rotation for that epoch. See the [coordinator](../web/src/checkpoint-recovery.ts) and
-[barrier model](../specs/checkpoint_recovery.qnt).
+state load ends checkpoint rotation for that epoch. See the [coordinator](../web/src/checkpoint-recovery.ts).

@@ -128,3 +128,76 @@ test('a window whose storage property itself throws is treated as blocked', () =
   storage.set('localStorage', 'k', 'v');
   assert.equal(storage.get('localStorage', 'k'), 'v');
 });
+
+test('QuotaExceededError fallback writes are visible to get() and cleared once real storage succeeds', () => {
+  let quotaFull = false;
+  const backing = new Map<string, string>();
+  const quotaStore: Storage = {
+    get length() {
+      return backing.size;
+    },
+    clear: () => backing.clear(),
+    key: (i) => [...backing.keys()][i] ?? null,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (quotaFull) throw new DOMException('quota exceeded', 'QuotaExceededError');
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+  const storage = createSafeStorage({ localStorage: quotaStore, sessionStorage: fakeStore(false) });
+  storage.set('localStorage', 'profile', 'v1');
+  assert.equal(storage.get('localStorage', 'profile'), 'v1');
+
+  quotaFull = true;
+  storage.set('localStorage', 'profile', 'v2-fallback');
+  assert.equal(storage.get('localStorage', 'profile'), 'v2-fallback');
+
+  quotaFull = false;
+  storage.set('localStorage', 'profile', 'v3-persisted');
+  assert.equal(backing.get('profile'), 'v3-persisted');
+  assert.equal(storage.get('localStorage', 'profile'), 'v3-persisted');
+
+  storage.remove('localStorage', 'profile');
+  assert.equal(storage.get('localStorage', 'profile'), null);
+});
+
+test('a store that is already full on load still serves reads, key listings, and removals', () => {
+  let quotaFull = true;
+  const backing = new Map<string, string>([
+    ['kn:saved', 'existing'],
+    ['kn:old', 'stale'],
+  ]);
+  const fullOnLoadStore: Storage = {
+    get length() {
+      return backing.size;
+    },
+    clear: () => backing.clear(),
+    key: (i) => [...backing.keys()][i] ?? null,
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      if (quotaFull) throw new DOMException('quota exceeded', 'QuotaExceededError');
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+  const storage = createSafeStorage({ localStorage: fullOnLoadStore, sessionStorage: fakeStore(false) });
+
+  assert.equal(storage.get('localStorage', 'kn:saved'), 'existing');
+  assert.deepEqual(storage.keys?.('localStorage', 'kn:').sort(), ['kn:old', 'kn:saved']);
+
+  storage.set('localStorage', 'kn:new', 'mem-only');
+  assert.equal(storage.get('localStorage', 'kn:new'), 'mem-only');
+
+  storage.remove('localStorage', 'kn:old');
+  assert.equal(backing.has('kn:old'), false);
+  assert.equal(storage.get('localStorage', 'kn:old'), null);
+
+  quotaFull = false;
+  storage.set('localStorage', 'kn:new', 'persisted');
+  assert.equal(backing.get('kn:new'), 'persisted');
+});
