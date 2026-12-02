@@ -1,19 +1,19 @@
 .git
 .github
-.pytest_cache
+**/.pytest_cache
 .claude
 .mcp.json
 .playwright-mcp
-__pycache__
-*.pyc
-*.pyo
-*.egg-info
-.venv
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.egg-info
+**/.venv
 dist
 # The TypeScript bundles are built inside the image (Dockerfile, stage `web`);
 # a copy built on the host must not replace them.
 web/static/dist
-node_modules
+**/node_modules
 
 # Build artifacts (WASM core compilation — very large)
 build/
@@ -22,6 +22,14 @@ build/
 docs/
 tests/
 *.md
+
+# Runtime / local server state & secrets
+server/certs/
+server/data/
+server/logs/
+server/*.db
+server/*.db-shm
+server/*.db-wal
 
 # ROM files
 web/static/rom/
@@ -34,7 +42,8 @@ web/static/ejs/cores/*.backup
 web/static/ejs/cores/*.forked
 
 # Environment and OS
-.env
-.DS_Store
+**/.env
+**/.env.*
+**/.DS_Store
 Dockerfile
 .dockerignore

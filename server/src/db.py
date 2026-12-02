@@ -336,11 +336,11 @@ async def append_session_flush(data: dict) -> dict | None:
     lock = await _acquire_append_lock((match_id, slot))
     if lock is None:
         return None
-    async with lock:
-        try:
+    try:
+        async with lock:
             return await _append_session_log_locked(data, match_id, slot, epoch)
-        finally:
-            await _release_append_lock((match_id, slot))
+    finally:
+        await _release_append_lock((match_id, slot))
 
 
 async def _append_session_log_locked(data: dict, match_id: str, slot: int | None, epoch: str) -> dict | None:

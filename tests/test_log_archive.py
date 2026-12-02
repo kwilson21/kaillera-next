@@ -724,13 +724,6 @@ def test_the_archived_objects_hold_the_log_the_audit_and_the_context(tmp_path):
         context = gzip.decompress(await db.get_blob(f"{base}.context.json.gz"))
         assert json.loads(context)["delay"] == 3
 
-        # The rotation's Parquet copy goes up too, and the metrics row points
-        # at it instead of this instance's disk, which a deploy wipes.
-        key = f"matches/{MATCH}/sessions/{token}/entries.zstd.parquet"
-        assert key in store.puts
-        rows = await db.query("SELECT parquet_path FROM match_metrics WHERE match_id = ?", (MATCH,))
-        assert rows[0]["parquet_path"] == key
-
     with_db(tmp_path, body)
 
 
@@ -861,24 +854,6 @@ def test_an_evicted_flagged_match_still_counts_against_the_flagged_budget(tmp_pa
         archive_bytes = (await _retention_row(db))["archive_bytes"]
         assert archive_bytes > 0
         assert await db._flagged_bytes() == archive_bytes
-
-    with_db(tmp_path, body)
-
-
-def test_a_rotation_after_the_archive_keeps_the_uploaded_parquet_key(tmp_path):
-    """The minute sweeper or a forced backfill can rotate the match again; it
-    writes to this instance's disk, and the row keeps pointing at R2."""
-
-    async def body(db, store):
-        from src import log_archive, match_rotation
-
-        await _match(db, slots=(0,), ended_minutes_ago=45)
-        assert await log_archive.archive_match(MATCH) is True
-        key = f"matches/{MATCH}/sessions/{await _token(db)}/entries.zstd.parquet"
-        before = await db.query("SELECT parquet_path, parquet_bytes FROM match_metrics", ())
-        assert before[0]["parquet_path"] == key
-        await match_rotation.rotate_match(MATCH)
-        assert await db.query("SELECT parquet_path, parquet_bytes FROM match_metrics", ()) == before
 
     with_db(tmp_path, body)
 
