@@ -2014,7 +2014,9 @@
       if (!remoteSid) return;
 
       if (data.offer && !isHost) {
-        // Guest: received offer from host for ROM preload
+        // Guest: accept pre-game ROM offers only from the room's host
+        const hostSid = findHostSid();
+        if (!hostSid || remoteSid !== hostSid) return;
         const ICE = window._iceServers || KNState.DEFAULT_ICE_SERVERS;
         if (_preGamePC) {
           try {
@@ -2049,6 +2051,10 @@
       }
 
       if (data.candidate) {
+        if (!isHost) {
+          const hostSid = findHostSid();
+          if (!hostSid || remoteSid !== hostSid) return;
+        }
         const targetPC = isHost ? _preGamePCs[remoteSid] : _preGamePC;
         if (targetPC) {
           try {
@@ -2559,9 +2565,10 @@
 
     const load = ++_romLoad;
     const verifyAndAccept = async () => {
+      let buf = null;
       let actualHash = null;
       try {
-        const buf = await blob.arrayBuffer();
+        buf = await blob.arrayBuffer();
         actualHash = await hashArrayBuffer(buf);
       } catch (err) {
         console.log('[play] P2P ROM hash failed:', err);
@@ -2571,32 +2578,61 @@
         endRomTransfer();
         return;
       }
-      // Verify received bytes against the expected hash (or room's host hash).
-      // Reject mismatches before accepting or caching to IndexedDB.
-      const referenceHash = expectedHash || _hostRom?.hash || null;
-      if (referenceHash && (!actualHash || romHashMismatch(referenceHash, actualHash))) {
+      // Verify received bytes against the authoritative signaling hash (_hostRom.hash)
+      // rather than trusting a self-attested DataChannel header hash. Also handle 'F'
+      // (FNV-1a) references explicitly so a sender cannot bypass SHA-256 via prefix downgrade.
+      const hostHash = _hostRom?.hash || null;
+      const rejectTransfer = (reason, expectedLabel, actualLabel) => {
         console.warn(
-          '[play] P2P ROM hash mismatch — rejecting transfer',
+          '[play] P2P ROM integrity check failed:',
+          reason,
           'expected:',
-          referenceHash.substring(0, 16),
+          expectedLabel,
           'actual:',
-          actualHash?.substring(0, 16) || 'none',
+          actualLabel,
         );
         KNEvent('compat', 'P2P ROM hash mismatch', {
-          expected: referenceHash.substring(0, 16),
-          actual: actualHash?.substring(0, 16) || 'none',
+          reason,
+          expected: expectedLabel,
+          actual: actualLabel,
         });
         setRomTransferState('failed', 'ROM transfer integrity check failed — load manually');
         cleanupPreGameConnections();
         updateRomSharingUI();
+      };
+      const verifyAgainst = (ref) => {
+        if (!ref) return true;
+        const prefix = ref[0];
+        if (prefix === 'S') {
+          if (!actualHash) return false;
+          if (actualHash[0] === 'S') return actualHash === ref;
+          // Plain-HTTP LAN guest without WebCrypto cannot verify SHA-256 locally.
+          return !globalThis.crypto?.subtle && actualHash[0] === 'F';
+        }
+        if (prefix === 'F') {
+          if (!buf) return false;
+          const actualFnv = window.KNCore?.play?.fnvRomHash
+            ? window.KNCore.play.fnvRomHash(new Uint8Array(buf))
+            : actualHash;
+          return actualFnv === ref;
+        }
+        // Unknown algorithm prefix — fail closed.
+        return false;
+      };
+      if (hostHash && expectedHash && romHashMismatch(hostHash, expectedHash)) {
+        rejectTransfer('header-vs-host-mismatch', hostHash.substring(0, 16), expectedHash.substring(0, 16));
+        return;
+      }
+      const referenceHash = hostHash || expectedHash || null;
+      if (referenceHash && (!verifyAgainst(referenceHash) || (expectedHash && !verifyAgainst(expectedHash)))) {
+        rejectTransfer('digest-mismatch', referenceHash.substring(0, 16), actualHash?.substring(0, 16) || 'none');
         return;
       }
 
-      // If host used SHA-256 ('S...') and a plain-HTTP LAN guest fell back to
-      // FNV-1a ('F...'), romHashMismatch is false; preserve expectedHash so room
-      // hash identity stays consistent. Otherwise use our verified actualHash.
+      // Preserve the authoritative hash when algorithms match or when an HTTP guest
+      // could only compute FNV-1a against a SHA-256 host hash.
       const acceptedHash =
-        actualHash && (!expectedHash || actualHash[0] === expectedHash[0]) ? actualHash : expectedHash || actualHash;
+        actualHash && (!referenceHash || actualHash[0] === referenceHash[0]) ? actualHash : referenceHash || actualHash;
 
       _romBlob = blob;
       _romName = displayName;
@@ -3330,41 +3366,98 @@
 
   const extractRomFromZip = (arrayBuffer) =>
     new Promise((resolve, reject) => {
+      const limitMb = Math.round(ROM_MAX_SIZE / (1024 * 1024));
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      const succeed = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+
       let pickedName = null;
       let oversized = false;
-      fflate.unzip(
-        new Uint8Array(arrayBuffer),
-        {
-          filter(file) {
-            const lower = file.name.toLowerCase();
-            if (!_ROM_ZIP_EXTS.some((ext) => lower.endsWith(ext))) return false;
-            if (file.originalSize > ROM_MAX_SIZE) {
-              oversized = true;
-              return false;
-            }
-            if (pickedName !== null) return false;
-            pickedName = file.name;
-            return true;
-          },
-        },
-        (err, files) => {
+      let totalBytes = 0;
+      const chunks = [];
+      let romDone = false;
+
+      const unzipper = new fflate.Unzip((file) => {
+        if (settled || pickedName !== null) return;
+        const lower = file.name.toLowerCase();
+        if (!_ROM_ZIP_EXTS.some((ext) => lower.endsWith(ext))) return;
+        if (file.originalSize > ROM_MAX_SIZE) {
+          oversized = true;
+          return;
+        }
+        pickedName = file.name;
+        file.ondata = (err, chunk, final) => {
+          if (settled) return;
           if (err) {
-            reject(err);
+            fail(err);
             return;
           }
-          const limitMb = Math.round(ROM_MAX_SIZE / (1024 * 1024));
+          if (chunk && chunk.byteLength > 0) {
+            totalBytes += chunk.byteLength;
+            if (totalBytes > ROM_MAX_SIZE) {
+              chunks.length = 0;
+              fail(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
+              return;
+            }
+            chunks.push(chunk);
+          }
+          if (final) {
+            romDone = true;
+            if (totalBytes === 0) {
+              succeed(null);
+              return;
+            }
+            const data = new Uint8Array(totalBytes);
+            let offset = 0;
+            for (const c of chunks) {
+              data.set(c, offset);
+              offset += c.byteLength;
+            }
+            chunks.length = 0;
+            succeed({ name: pickedName.split('/').pop() || pickedName, data });
+          }
+        };
+        file.start();
+      });
+      unzipper.register(fflate.UnzipPassThrough);
+      unzipper.register(fflate.UnzipInflate);
+
+      // Push in bounded slices via macrotasks so decompression does not block a single frame
+      // and aborts immediately if a spoofed-header ZIP stream exceeds ROM_MAX_SIZE.
+      const input = new Uint8Array(arrayBuffer);
+      const SLICE = 256 * 1024;
+      let pos = 0;
+      const pump = () => {
+        if (settled || romDone) return;
+        const end = Math.min(pos + SLICE, input.byteLength);
+        const isFinal = end >= input.byteLength;
+        try {
+          unzipper.push(input.subarray(pos, end), isFinal);
+        } catch (err) {
+          fail(err);
+          return;
+        }
+        pos = end;
+        if (settled || romDone) return;
+        if (isFinal) {
           if (oversized && !pickedName) {
-            reject(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
-            return;
+            fail(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
+          } else {
+            succeed(null);
           }
-          const rom = window.KNCore.play.romFromArchive(files || {});
-          if (rom && rom.data.byteLength > ROM_MAX_SIZE) {
-            reject(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
-            return;
-          }
-          resolve(rom);
-        },
-      );
+          return;
+        }
+        setTimeout(pump, 0);
+      };
+      setTimeout(pump, 0);
     });
 
   const hashArrayBuffer = (buf) => window.KNCore.play.hashRom(buf);
