@@ -32,4 +32,30 @@ export default defineConfig({
     'anti-slop/no-widen-then-assert': 'error',
     'anti-slop/require-safety-comment-for-type-assertion': 'error',
   },
+  overrides: [
+    {
+      // ADR v3.1 D20: tighten vendored anti-slop rules to 'error' across all v2 and governance scripts.
+      files: [
+        'scripts/**/*.ts',
+        'shared/**/*.ts',
+        'worker/**/*.ts',
+        'web/netcode/**/*.ts',
+        'web/transport/**/*.ts',
+        'web/workers/**/*.ts',
+        'web/audio/**/*.ts',
+        'web/input/**/*.ts',
+        'web/demo/**/*.ts',
+        'web/play/**/*.ts',
+        'web/ui/**/*.ts',
+      ],
+      rules: {
+        'no-unused-vars': [
+          'error',
+          { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' },
+        ],
+        'anti-slop/no-array-filter-map': 'error',
+        'anti-slop/no-conditional-empty-object-spread': 'error',
+      },
+    },
+  ],
 });

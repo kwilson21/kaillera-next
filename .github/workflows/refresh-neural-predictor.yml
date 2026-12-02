@@ -52,6 +52,31 @@ jobs:
         run: |
           uv run --directory server --frozen --extra dev pytest --noconftest -p no:playwright ../tests/test_neural_predictor.py
 
+      - name: Record K6 scheduled-job health timestamp
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          from datetime import datetime, timezone
+
+          path = pathlib.Path("governance/job-health/refresh-neural-predictor.json")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          prev = json.loads(path.read_text()) if path.exists() else {}
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          status = "success" if os.environ.get("JOB_STATUS") == "success" else "failure"
+          data = {
+              "job": "refresh-neural-predictor",
+              "workflowFile": ".github/workflows/refresh-neural-predictor.yml",
+              "lastConclusion": status,
+              "lastSuccessAt": now if status == "success" else prev.get("lastSuccessAt", now),
+              "runId": os.environ.get("RUN_ID", "local"),
+          }
+          path.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
       - name: Check for model update
         id: diff
         run: |
@@ -74,16 +99,20 @@ jobs:
           ' "$GITHUB_OUTPUT"
 
       - name: Open or update refresh PR
-        if: steps.diff.outputs.changed == 'true'
+        if: steps.diff.outputs.changed == 'true' || always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if git diff --quiet server/config/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json; then
+            echo "No model or job-health changes to commit."
+            exit 0
+          fi
           BRANCH="chore/refresh-neural-predictor"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add server/config/neural_predictor_model.json
-          git commit -m "chore(predictor): refresh prod-calibrated neural input predictor model"
+          git add server/config/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json
+          git commit -m "chore(predictor): refresh prod-calibrated neural input predictor and K6 health stamp"
           git fetch origin "$BRANCH" || true
           git push --force-with-lease origin "$BRANCH"
 

@@ -1,0 +1,323 @@
+{
+  "schemaVersion": 1,
+  "adrVersion": "3.1",
+  "baselineCommit": "366815627a65c59328e1febf2be22d4b438f1340",
+  "invariantSourceCommit": "f8822ca1cce048e725b2532b17655002c2079a22",
+  "activePhase": "0",
+  "phaseOrder": ["0", "1A", "1B", "2", "3", "complete"],
+  "parallelPhases": {
+    "1": ["1A", "1B"]
+  },
+  "sccTargets": {
+    "0": {
+      "activeLargestSccMax": 9,
+      "activeOffDiagonalMax": 34,
+      "activeAccidentalMax": 0,
+      "v2LargestSccMax": null
+    },
+    "1A": {
+      "activeLargestSccMax": 9,
+      "activeOffDiagonalMax": 34,
+      "activeAccidentalMax": 0,
+      "v2LargestSccMax": 1
+    },
+    "1B": {
+      "activeLargestSccMax": 9,
+      "activeOffDiagonalMax": 34,
+      "activeAccidentalMax": 0,
+      "v2LargestSccMax": 1
+    },
+    "2": {
+      "activeLargestSccMax": 9,
+      "activeOffDiagonalMax": 34,
+      "activeAccidentalMax": 0,
+      "v2LargestSccMax": 1
+    },
+    "3": {
+      "activeLargestSccMax": 1,
+      "activeOffDiagonalMax": 14,
+      "activeAccidentalMax": 0,
+      "v2LargestSccMax": 1
+    },
+    "complete": {
+      "activeLargestSccMax": 1,
+      "activeOffDiagonalMax": 14,
+      "activeAccidentalMax": 0,
+      "v2LargestSccMax": 1
+    }
+  },
+  "browserFloor": {
+    "chromeMin": 140,
+    "edgeMin": 140,
+    "firefoxMin": 145,
+    "safariMin": "18.4"
+  },
+  "dstContract": {
+    "minMatches": 10000,
+    "maxRuntimeMs": 5000,
+    "minFramesPerMatch": 300,
+    "lossPctRange": [0, 8],
+    "jitterFramesRange": [0, 3],
+    "requiredScenarios": [
+      "packet_loss",
+      "jitter",
+      "disconnect_reconnect",
+      "late_join",
+      "dual_path_switch",
+      "solo_to_2p",
+      "departed_slot_seal",
+      "historical_counterexample_corpus"
+    ],
+    "negativeControlMutantCmd": "node --test tests/dst/mutant-check.test.ts"
+  },
+  "gates": {
+    "G1": {
+      "phase": "1A",
+      "title": "OffscreenCanvas WebGL2 rendering in Worker from clean kn_host.c",
+      "kind": "automated_mac_runner",
+      "status": "pending",
+      "thresholds": {
+        "browsers": ["chromium-140", "firefox-145", "webkit-18.4"],
+        "pinnedTitles": ["ssb64-us", "smash-remix-2.0.1"],
+        "minDistinctFrames": 60,
+        "maxBlackFramePct": 0
+      },
+      "outcome": null,
+      "evidence": [],
+      "negativeControl": "tests/browser/g1-offscreen-render.mutant.mjs"
+    },
+    "G2": {
+      "phase": "1A",
+      "title": "Peak tab RAM on iOS Safari & budget Android with 12-slot full-copy ring (~102 MiB)",
+      "kind": "manual_device",
+      "status": "pending",
+      "thresholds": {
+        "maxPeakTabRamMiB": 250,
+        "matchDurationMin": 10,
+        "playerCount": 4,
+        "maxOomCount": 0,
+        "requiredDevices": ["ios-safari-floor", "budget-android-chrome-floor"]
+      },
+      "manualEntries": [],
+      "outcome": null,
+      "evidence": []
+    },
+    "G3": {
+      "phase": "1A",
+      "title": "Forward-frame & headless-replay step cost on desktop + phone",
+      "kind": "benchmark_plus_owner_choice",
+      "status": "pending",
+      "thresholds": {
+        "frameBudgetMs": 16.67,
+        "maxVisibleRbFrames": 7,
+        "p95ForwardMsDesktopMax": 6.0,
+        "p95ForwardMsPhoneMax": 12.0,
+        "replayModelChoices": ["single-tick", "amortized"]
+      },
+      "chosenReplayModel": null,
+      "outcome": null,
+      "evidence": []
+    },
+    "G4": {
+      "phase": "1A",
+      "title": "Null-video kn_host.c vs WebGL2 rendered run bit-identical confirmed hashes",
+      "kind": "automated_mac_runner",
+      "status": "pending",
+      "thresholds": {
+        "minCorpusFrames": 3600,
+        "maxHashMismatches": 0
+      },
+      "outcome": null,
+      "evidence": [],
+      "negativeControl": "tests/core/g4-null-video-parity.mutant.mjs"
+    },
+    "G5": {
+      "phase": "1A",
+      "title": "Same-device straight run vs forced rollbacks pixel-identical framebuffers (Path 1 vi_frame_done)",
+      "kind": "automated_mac_runner",
+      "stopOnFailReturnToOwner": true,
+      "status": "pending",
+      "thresholds": {
+        "minForcedRollbacks": 1000,
+        "minDistinctPresentedFrames": 300,
+        "maxPixelDiffCount": 0
+      },
+      "outcome": null,
+      "evidence": [],
+      "negativeControl": "tests/core/g5-rollback-visual.mutant.mjs"
+    },
+    "G6": {
+      "phase": "1B",
+      "title": "SFU DataChannels (CF Realtime & OpenOrange+LiveKit) size & RTT thresholds",
+      "kind": "automated_benchmark",
+      "status": "pending",
+      "thresholds": {
+        "providers": ["cloudflare-realtime", "openorange-livekit"],
+        "minSurvivingMsgBytes": 65536,
+        "max2pSfuVsDirectRttDeltaMs": 20,
+        "max4pSfuVsMeshRttDeltaMs": 5
+      },
+      "outcome": null,
+      "evidence": []
+    },
+    "G7": {
+      "phase": "1A",
+      "title": "Core Worker hidden-tab pacing & end-to-end input send cadence per floor browser",
+      "kind": "automated_mac_runner",
+      "status": "pending",
+      "thresholds": {
+        "browsers": ["chromium-140", "firefox-145", "webkit-18.4"],
+        "minHiddenSendHzForSeatSurvival": 30,
+        "maxHiddenSendGapMsForSeatSurvival": 250
+      },
+      "perBrowserResult": {
+        "chromium-140": null,
+        "firefox-145": null,
+        "webkit-18.4": null
+      },
+      "outcome": null,
+      "evidence": []
+    },
+    "G8": {
+      "phase": "1A",
+      "title": "Lock-free SAB audio ring zero underruns/overruns over 10-min match with rollbacks",
+      "kind": "automated_mac_runner",
+      "status": "pending",
+      "thresholds": {
+        "matchDurationMin": 10,
+        "maxUnderruns": 0,
+        "maxOverruns": 0
+      },
+      "adaptiveRateControlEnabled": false,
+      "outcome": null,
+      "evidence": [],
+      "negativeControl": "tests/browser/g8-audio-ring.mutant.mjs"
+    },
+    "G9": {
+      "phase": "1A",
+      "title": "Full-RDRAM + 4 KiB page-hash cost on target phone at locked cadence",
+      "kind": "benchmark_plus_owner_choice",
+      "status": "pending",
+      "thresholds": {
+        "hashCadenceFramesChoices": [15, 30, 60],
+        "maxHashStepMsPhone": 1.5,
+        "pageHashRingCheckpoints": 5,
+        "pageHashRingBytesMax": 40960
+      },
+      "chosenCadenceFrames": null,
+      "outcome": null,
+      "evidence": []
+    },
+    "G10": {
+      "phase": "0",
+      "title": "Share of recent production sessions below Chrome 140 / Firefox 145 / Safari 18.4",
+      "kind": "owner_approved_telemetry",
+      "status": "pending",
+      "thresholds": {
+        "lookbackDays": 30,
+        "maxBelowFloorSessionSharePct": 2.0
+      },
+      "measuredSharePct": null,
+      "measuredAt": null,
+      "ownerApprovedBy": null,
+      "outcome": null,
+      "evidence": []
+    },
+    "G11": {
+      "phase": "1A",
+      "title": "Safari/iOS captureStream on transferred OffscreenCanvas (or fallback blit) across floor browsers",
+      "kind": "automated_mac_runner",
+      "status": "pending",
+      "thresholds": {
+        "browsers": ["chromium-140", "firefox-145", "webkit-18.4"],
+        "minDecodedDistinctFrames": 30
+      },
+      "chosenSafariCaptureMode": null,
+      "outcome": null,
+      "evidence": [],
+      "negativeControl": "tests/browser/g11-capture-stream.mutant.mjs"
+    },
+    "G12": {
+      "phase": "1B",
+      "title": "Host streaming capture overhead & 2P Streaming guest input-to-photon latency delta",
+      "kind": "automated_benchmark",
+      "status": "pending",
+      "thresholds": {
+        "maxHostCaptureOverheadP95Ms": 1.5,
+        "max2pStreamingLatencyDeltaMs": 25.0
+      },
+      "outcome": null,
+      "evidence": []
+    }
+  },
+  "manualHardwareGates": {
+    "switch2ProWebUsb": {
+      "phase": "2",
+      "status": "pending",
+      "attestedBy": null,
+      "attestedAt": null,
+      "evidence": []
+    }
+  },
+  "scheduledJobs": {
+    "refresh-neural-predictor": {
+      "workflowFile": ".github/workflows/refresh-neural-predictor.yml",
+      "maxAgeHours": 192,
+      "healthFile": "governance/job-health/refresh-neural-predictor.json",
+      "activeFromPhase": "0"
+    },
+    "r2-orphan-sweep": {
+      "workflowFile": ".github/workflows/r2-orphan-sweep.yml",
+      "maxAgeHours": 192,
+      "healthFile": "governance/job-health/r2-orphan-sweep.json",
+      "activeFromPhase": "1B"
+    }
+  },
+  "dependencyAllowlist": {
+    "dependencies": ["esbuild", "zod"],
+    "devDependencies": ["@oxlint/plugins", "@types/node", "oxfmt", "oxlint", "playwright", "typescript", "wrangler"],
+    "phaseApprovedAdditions": {
+      "0": ["zod"],
+      "1A": ["fflate"],
+      "1B": ["hono", "drizzle-orm", "drizzle-kit"],
+      "2": ["livekit-client"]
+    }
+  },
+  "loc500Allowlist": {
+    "maxCount": 26,
+    "scope": "non-test source files under web/src, web/static, worker, shared, core, server, build/kn_rollback, scripts",
+    "entries": [
+      "web/static/netplay-rollback.js",
+      "web/static/play.js",
+      "build/kn_rollback/kn_rollback.c",
+      "server/src/api/signaling.py",
+      "server/src/api/app.py",
+      "web/static/netplay-streaming.js",
+      "server/src/db.py",
+      "web/static/admin.js",
+      "web/static/demo.js",
+      "build/kn_rollback/kn_hash_registry.c",
+      "server/src/log_archive.py",
+      "server/src/api/payloads.py",
+      "server/src/retention.py",
+      "web/src/page/controller-settings/panel.ts",
+      "web/src/page/shared.ts",
+      "web/src/page/virtual-gamepad/markup.ts",
+      "web/src/site/feedback.ts",
+      "web/src/page/audio.ts",
+      "web/src/page/desync-detector.ts",
+      "web/src/landing/front.ts",
+      "web/src/page/diagnostics.ts",
+      "web/src/page/fake-peer.ts",
+      "web/src/page/gamepad-manager.ts",
+      "web/src/checkpoint-recovery.ts",
+      "web/src/index.ts",
+      "web/src/landing/join.ts"
+    ]
+  },
+  "v1DrainStatus": {
+    "activeV1Rooms": null,
+    "zeroV1RoomsSince": null,
+    "ownerDecommissionSignoff": null
+  }
+}

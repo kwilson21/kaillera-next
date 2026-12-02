@@ -5,13 +5,20 @@
     "test:ts": "node --test \"tests/ts/*.test.ts\"",
     "fmt": "oxfmt \"**/*.{js,mjs,mts,ts,css,json,jsonc,yaml,yml,html}\"",
     "fmt:check": "oxfmt --check \"**/*.{js,mjs,mts,ts,css,json,jsonc,yaml,yml,html}\"",
-    "lint": "oxlint web/static web/src deploy/static tests",
+    "lint": "oxlint web/static web/src deploy/static tests scripts",
     "protocol": "uv run --directory server --frozen --extra dev python ../scripts/gen_protocol.py",
     "protocol:check": "uv run --directory server --frozen --extra dev python ../scripts/gen_protocol.py --check",
-    "check": "npm run fmt:check && npm run lint && npm run typecheck && npm run test:ts && npm run protocol:check && npm run build"
+    "gov:check": "node scripts/check-governance.ts",
+    "design-matrix:check": "node scripts/check-design-matrix.ts",
+    "boundaries:check": "node scripts/check-import-boundaries.ts",
+    "sql:check": "node scripts/check-portable-sql.ts",
+    "instructions:check": "node scripts/check-instructions-sync.ts",
+    "jobs:check": "node scripts/check-scheduled-jobs.ts",
+    "check": "npm run gov:check && npm run design-matrix:check && npm run boundaries:check && npm run sql:check && npm run instructions:check && npm run jobs:check && npm run fmt:check && npm run lint && npm run typecheck && npm run test:ts && npm run protocol:check && npm run build"
   },
   "dependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "zod": "^4.0.0"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.93.0",
