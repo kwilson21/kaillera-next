@@ -147,11 +147,12 @@
   try {
     systemLang = Intl.DateTimeFormat().resolvedOptions().locale;
   } catch (e) {} //Ignore
+  const language = typeof window.EJS_language === 'string' ? window.EJS_language : systemLang;
   if (
-    (typeof window.EJS_language === 'string' && window.EJS_language !== 'en-US') ||
-    (systemLang && window.EJS_disableAutoLang !== false)
+    language &&
+    !language.toLowerCase().startsWith('en') &&
+    (typeof window.EJS_language === 'string' || window.EJS_disableAutoLang !== true)
   ) {
-    const language = window.EJS_language || systemLang;
     try {
       let path;
       console.log('Loading language', language);
