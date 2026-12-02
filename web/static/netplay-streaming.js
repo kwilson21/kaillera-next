@@ -90,6 +90,7 @@
   const STREAM_CAPTURE_FPS = 60;
   const STREAM_CAPTURE_FRAME_MS = 1000 / STREAM_CAPTURE_FPS;
   const STREAMING_CORE_FPS_SAMPLE_MS = 1000;
+  const HOST_BOOT_TIMEOUT_MS = 30000;
 
   // ── State ─────────────────────────────────────────────────────────────────
 
@@ -118,6 +119,10 @@
   let _lastControllerPresentMaskModule = null;
   // Touch state lives in KNState.touchInput (shared with VirtualGamepad)
   let _audioStreamDest = null; // MediaStreamAudioDestinationNode (host only)
+  let _audioSourceGain = null; // OpenAL gain node connected to _audioStreamDest (host only)
+  let _waitForEmuTimer = null;
+  let _waitForAudioTimer = null;
+  let _latencyLoopActive = false;
   let _unmuteAbort = null; // AbortController for the unmute-banner gesture listeners; cleared in stop()
 
   // -- Sync log ring buffer (matches lockstep — uploaded on game end) --------
@@ -425,7 +430,7 @@
       for (const track of _hostStream.getTracks()) {
         peer.pc.addTrack(track, _hostStream);
       }
-      optimizeVideoEncoding(peer.pc);
+      peer._encodingReady = optimizeVideoEncoding(peer.pc);
     }
 
     // Guest/spectator: listen for incoming video tracks
@@ -525,17 +530,24 @@
           overlay.appendChild(_guestVideo);
           gameDiv.parentNode.insertBefore(overlay, gameDiv.nextSibling);
         }
-        const stream = event.streams[0];
-        _syncLog(
-          `setting srcObject: tracks=${stream
-            .getTracks()
-            .map((t) => t.kind + ':' + t.readyState + ':' + t.enabled)
-            .join(',')}`,
-        );
-        _guestVideo.srcObject = stream;
-        _syncLog(
-          `video after srcObject: paused=${_guestVideo.paused} readyState=${_guestVideo.readyState} networkState=${_guestVideo.networkState}`,
-        );
+        const stream = event.streams?.[0] ?? (event.track ? new MediaStream([event.track]) : null);
+        if (!stream) {
+          _syncLog('ontrack: missing stream and track');
+          return;
+        }
+        _gameRunning = true;
+        if (_guestVideo.srcObject !== stream) {
+          _syncLog(
+            `setting srcObject: tracks=${stream
+              .getTracks()
+              .map((t) => t.kind + ':' + t.readyState + ':' + t.enabled)
+              .join(',')}`,
+          );
+          _guestVideo.srcObject = stream;
+          _syncLog(
+            `video after srcObject: paused=${_guestVideo.paused} readyState=${_guestVideo.readyState} networkState=${_guestVideo.networkState}`,
+          );
+        }
 
         try {
           for (const recv of peer.pc.getReceivers()) {
@@ -565,9 +577,13 @@
           );
         }, 2000);
 
-        if (_guestVideo.requestVideoFrameCallback) {
+        if (_guestVideo.requestVideoFrameCallback && !_latencyLoopActive) {
+          _latencyLoopActive = true;
           const measureLatency = (now, metadata) => {
-            if (!_gameRunning) return;
+            if (!_gameRunning || !_guestVideo) {
+              _latencyLoopActive = false;
+              return;
+            }
             if (metadata.receiveTime && metadata.expectedDisplayTime) {
               const pipelineDelay = metadata.expectedDisplayTime - metadata.receiveTime;
               window._videoPipelineDelay = pipelineDelay.toFixed(1);
@@ -609,6 +625,8 @@
     if (!peer.attempt) peer.attempt = _nextAttempt(remoteSid);
     _deadlines()?.arm(remoteSid);
     try {
+      if (peer._encodingReady) await peer._encodingReady;
+      if (_peers[remoteSid] !== peer) return;
       const offer = await peer.pc.createOffer();
       offer.sdp = _rules.tuneOfferSdp(offer.sdp);
       await peer.pc.setLocalDescription(offer);
@@ -804,7 +822,7 @@
         // A late joiner: the host is already streaming.
         _syncLog('DC open: adding stream to late-join peer');
         for (const track of _hostStream.getTracks()) peer.pc.addTrack(track, _hostStream);
-        optimizeVideoEncoding(peer.pc);
+        peer._encodingReady = optimizeVideoEncoding(peer.pc);
         renegotiate(remoteSid);
       } else if (act === 'tracksPresent') {
         _syncLog('DC open: late-join peer already has tracks');
@@ -980,6 +998,13 @@
     return recovery;
   };
 
+  const _hostBootTimedOut = (deadline) => {
+    if (performance.now() <= deadline) return false;
+    _gameRunning = false;
+    setStatus('Emulator failed to start — try reloading');
+    return true;
+  };
+
   const startHost = () => {
     if (_gameRunning) return;
     _gameRunning = true;
@@ -989,21 +1014,21 @@
     setupKeyTracking();
 
     const MIN_HOST_FRAMES = 10;
+    const deadline = performance.now() + HOST_BOOT_TIMEOUT_MS;
     let timingNormalized = false;
     const waitForEmu = () => {
-      if (!_gameRunning) return;
+      _waitForEmuTimer = null;
+      if (!_gameRunning || _hostBootTimedOut(deadline)) return;
       const gm = window.EJS_emulator?.gameManager;
       if (!gm) {
-        setTimeout(waitForEmu, 100);
+        _waitForEmuTimer = setTimeout(waitForEmu, 100);
         return;
       }
-      if (!timingNormalized) {
-        timingNormalized = _normalizeStreamingTiming('host-start');
-      }
+      if (!timingNormalized) timingNormalized = _normalizeStreamingTiming('host-start');
 
       const frames = gm.Module?._get_current_frame_count?.() ?? 0;
       if (frames < MIN_HOST_FRAMES) {
-        setTimeout(waitForEmu, 100);
+        _waitForEmuTimer = setTimeout(waitForEmu, 100);
         return;
       }
       const recovery = recoverSolidCanvasIfNeeded('streaming-host-boot');
@@ -1011,7 +1036,7 @@
         if (!recovery.failed) {
           _gameRunning = false;
           setStatus(`Renderer retry (${recovery.profile})…`);
-          setTimeout(startHost, 0);
+          _waitForEmuTimer = setTimeout(startHost, 0);
         }
         return;
       }
@@ -1021,21 +1046,16 @@
       const srcCanvas = document.querySelector('#game canvas');
       if (!srcCanvas) {
         _syncLog('canvas not found, retrying…');
-        setTimeout(waitForEmu, 200);
+        _waitForEmuTimer = setTimeout(waitForEmu, 200);
         return;
       }
 
       startCanvasCapture(srcCanvas);
+      captureEmulatorAudio(false);
 
-      captureEmulatorAudio();
-
-      // Add tracks to all existing peers and renegotiate so guests
-      // receive the video+audio stream.
       for (const [sid, peer] of Object.entries(_peers)) {
-        for (const track of _hostStream.getTracks()) {
-          peer.pc.addTrack(track, _hostStream);
-        }
-        optimizeVideoEncoding(peer.pc);
+        for (const track of _hostStream.getTracks()) peer.pc.addTrack(track, _hostStream);
+        peer._encodingReady = optimizeVideoEncoding(peer.pc);
         renegotiate(sid);
       }
 
@@ -1046,9 +1066,10 @@
       if (!_audioStreamDest) {
         let audioAttempts = 0;
         const waitForAudio = () => {
+          _waitForAudioTimer = null;
           if (!_gameRunning) return;
-          if (captureEmulatorAudio()) return;
-          if (++audioAttempts < 150) setTimeout(waitForAudio, 200);
+          if (captureEmulatorAudio(true)) return;
+          if (++audioAttempts < 150) _waitForAudioTimer = setTimeout(waitForAudio, 200);
           else _syncLog('audio capture timed out — streaming video only');
         };
         waitForAudio();
@@ -1061,6 +1082,8 @@
     const peer = _peers[remoteSid];
     if (!peer) return;
     try {
+      if (peer._encodingReady) await peer._encodingReady;
+      if (_peers[remoteSid] !== peer) return;
       const offer = await peer.pc.createOffer();
       offer.sdp = _rules.tuneOfferSdp(offer.sdp);
       await peer.pc.setLocalDescription(offer);
@@ -1154,6 +1177,7 @@
   const startGuestInputLoop = () => {
     if (_guestLoopStarted) return;
     _guestLoopStarted = true;
+    _gameRunning = true;
 
     let _lastSentInput = KNShared.ZERO_INPUT;
     let _debugFrame = 0;
@@ -1363,7 +1387,7 @@
   // Connects the emulator's OpenAL master gain node to a MediaStreamDestination
   // so audio is included in the WebRTC stream to guests.
 
-  const captureEmulatorAudio = () => {
+  const captureEmulatorAudio = (attachToPeers = false) => {
     const gm = window.EJS_emulator?.gameManager;
     const mod = gm?.Module;
     if (!mod || !mod.AL || !mod.AL.contexts) return false;
@@ -1379,15 +1403,32 @@
     if (!alCtx) return false;
 
     try {
-      _audioStreamDest = alCtx.audioCtx.createMediaStreamDestination();
-      alCtx.gain.connect(_audioStreamDest);
+      const dest = alCtx.audioCtx.createMediaStreamDestination();
+      alCtx.gain.connect(dest);
 
-      const audioTrack = _audioStreamDest.stream.getAudioTracks()[0];
+      const audioTrack = dest.stream.getAudioTracks()[0];
       if (audioTrack && _hostStream) {
+        _audioStreamDest = dest;
+        _audioSourceGain = alCtx.gain;
         _hostStream.addTrack(audioTrack);
         _syncLog('added audio track to host stream');
+        if (attachToPeers) {
+          for (const [sid, peer] of Object.entries(_peers)) {
+            if (!peer.pc || peer.pc.signalingState === 'closed') continue;
+            if (peer.pc.getSenders().some((s) => s.track?.kind === 'audio')) continue;
+            try {
+              peer.pc.addTrack(audioTrack, _hostStream);
+              renegotiate(sid);
+            } catch (err) {
+              _syncLog(`late audio addTrack failed for ${sid}: ${err?.message || err}`);
+            }
+          }
+        }
         return true;
       }
+      try {
+        alCtx.gain.disconnect(dest);
+      } catch (_) {}
     } catch (e) {
       _syncLog(`audio capture failed: ${e.message}`);
     }
@@ -1460,7 +1501,16 @@
   const stop = () => {
     _gameRunning = false;
     _guestLoopStarted = false;
+    _latencyLoopActive = false;
     _cachedInfo = null;
+    if (_waitForEmuTimer) {
+      clearTimeout(_waitForEmuTimer);
+      _waitForEmuTimer = null;
+    }
+    if (_waitForAudioTimer) {
+      clearTimeout(_waitForAudioTimer);
+      _waitForAudioTimer = null;
+    }
     if (_hostInputInterval) {
       clearInterval(_hostInputInterval);
       _hostInputInterval = null;
@@ -1496,11 +1546,15 @@
     _peers = {};
     KNState.peers = _peers;
 
-    // Clean up audio capture
+    // Clean up audio capture — disconnect the OpenAL source gain from the sink
+    // (calling sink.disconnect() is a no-op on MediaStreamAudioDestinationNode).
     if (_audioStreamDest) {
-      try {
-        _audioStreamDest.disconnect();
-      } catch (_) {}
+      if (_audioSourceGain) {
+        try {
+          _audioSourceGain.disconnect(_audioStreamDest);
+        } catch (_) {}
+        _audioSourceGain = null;
+      }
       _audioStreamDest = null;
     }
 

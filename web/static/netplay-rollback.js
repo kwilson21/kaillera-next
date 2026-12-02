@@ -701,170 +701,6 @@
   let _rollbackHashEqualCount = 0;
   let _rollbackHashDifferCount = 0;
   let _rollbackHashUnknownCount = 0;
-  // ── Worker-as-replay-coprocessor (option D) ─────────────────────────
-  // When ?workerCoproc=1, on misprediction main hands the replay off to
-  // the shadow worker (which has its own rb engine, lockstep-stepped
-  // with main) instead of running the replay locally. Worker computes
-  // corrected state, posts the bytes back, main adopts via
-  // kn_apply_split_state_partial_with_aux when available, or legacy
-  // kn_apply_split_state_partial plus explicit hidden/HLE sidecar restores
-  // for older built cores.
-  // Renderer-private RDRAM (tainted blocks) stays as main's, so
-  // GLideN64's pending GL state isn't disturbed by ANGRYLION's bytes.
-  // Rollback mode toggle.
-  //   Mode 1 (default): classic local-replay path. On misprediction,
-  //     main rewinds and replays the missed frames itself in an
-  //     amortized burst — typical visible freeze ≈ 65 ms at depth=7.
-  //   Mode 2: worker coprocessor. Main hands the replay off to the
-  //     shadow worker and adopts its corrected state via
-  //     kn_apply_split_state_partial_with_aux, or legacy partial apply plus
-  //     explicit hidden/HLE sidecar restores on older built cores.
-  //     Visible freeze ≈ 14 ms (one vsync) — bound by the worker's
-  //     reply roundtrip and the next-paint scheduling latency.
-  // Use ?rollbackMode=2 (or the legacy ?workerCoproc=1) to opt into
-  // Mode 2.
-  const RB_WORKER_COPROC = (() => {
-    try {
-      const raw = _urlParams.get('workerCoproc') ?? localStorage.getItem('kn-worker-coproc');
-      if (raw === '1') return true;
-      const mode = _urlParams.get('rollbackMode') ?? localStorage.getItem('kn-rollback-mode');
-      if (mode === '2') return true;
-    } catch (_) {}
-    return false;
-  })();
-  // Mode 2 parallel-replay: dispatch to worker AND let main run its own
-  // Mode 1 replay loop. Eliminates the wait-gate freeze (~50ms in legacy
-  // Mode 2). Worker reply applies opportunistically: if main caught up
-  // first (deterministic), reply is redundant; if main still mid-replay
-  // across multiple rAFs, apply short-circuits remaining replay.
-  // Default ON when ?workerCoproc=1; opt-out via ?workerCoprocParallel=0.
-  const RB_WORKER_COPROC_PARALLEL = (() => {
-    try {
-      const raw = _urlParams.get('workerCoprocParallel') ?? localStorage.getItem('kn-worker-coproc-parallel');
-      if (raw === '0') return false;
-      if (raw === '1') return true;
-    } catch (_) {}
-    return true;
-  })();
-  // Mode 2 deferred-rollback: "true GGPO with worker" architecture.
-  // When pending_rollback is detected, JS dispatches the replay to the
-  // shadow worker AND tells the C engine to NOT rewind via
-  // kn_set_deferred_rollback(1). Main keeps predicting forward (no
-  // freeze during the worker compute window). When the worker reply
-  // arrives, JS applies the corrected state at targetFrame and runs a
-  // local fast-forward replay to converge from targetFrame to where
-  // main was at apply time. Net freeze: N × ~12ms where N = rAFs the
-  // worker took (typical 1-2 = 12-24ms vs Mode 1's 50ms).
-  //
-  // Opt-in via ?workerCoprocDeferred=1 (requires ?workerCoproc=1 too).
-  // Briefly defaulted ON for testing in 79cfcc9 — reverted because the
-  // GGPO-style snap-back+scrub-forward visual reads as glitches to
-  // testers used to Mode 1's held-canvas pause. Architecture is sound;
-  // perception is the gate.
-  const RB_WORKER_COPROC_DEFERRED = (() => {
-    try {
-      const raw = _urlParams.get('workerCoprocDeferred') ?? localStorage.getItem('kn-worker-coproc-deferred');
-      if (raw === '1') return true;
-      if (raw === '0') return false;
-    } catch (_) {}
-    return false;
-  })();
-  let _workerCoprocPending = null; // { seq, targetFrame, rollbackStartFrame, depth, dispatchedAt, timeoutId, parallel, epoch, deferred }
-  // Cascade-safe epoch: incremented every time a NEW rollback enters the
-  // replay branch. Worker dispatches capture the epoch at dispatch time;
-  // if the engine has cascaded (epoch advanced) by the time the worker
-  // reply arrives, the dispatch is stale — applying its state would
-  // overwrite the cascade's correct state with the prior-rollback's
-  // state. Stale replies are logged and discarded.
-  let _workerCoprocEpoch = 0;
-  let _workerCoprocSeq = 0;
-  let _workerCoprocAborted = false; // permanent disable after a hang/timeout
-  let _workerCoprocLastFrameAdvance = 0;
-  let _workerCoprocLastFrameNum = -1;
-  let _workerCoprocWatchdogId = 0;
-  // Consecutive transient rejects (worker said no, or apply returned an error
-  // code). Reset to 0 on every successful dispatch. Above
-  // RB_WORKER_COPROC_REJECT_LIMIT we treat the rejections as structural and
-  // auto-disable; below it we just locally recover this single rollback and
-  // let the next dispatch try again. This is what lets the engine survive
-  // the post-init warmup window: when the first misprediction lands at
-  // (currentFrame - depth) < worker_init_frame, the worker's ring slot at
-  // startFrame is genuinely empty (worker init was less than `depth` frames
-  // ago, ring hasn't been populated yet). That single rollback can't be
-  // serviced and gracefully falls back to local replay, but a few frames
-  // later the ring has caught up and dispatches succeed at Mode 2 speeds.
-  let _workerCoprocConsecutiveRejects = 0;
-  const RB_WORKER_COPROC_REJECT_LIMIT = 8;
-  const _workerCoprocStats = {
-    dispatched: 0,
-    completed: 0,
-    failed: 0,
-    dispatchFailures: 0,
-    timeouts: 0,
-    watchdogTrips: 0,
-    transientRejects: 0,
-    consecutiveRejects: 0,
-    cascadeDiscarded: 0,
-    totalRoundtripMs: 0,
-    maxRoundtripMs: 0,
-  };
-  // Worker reply timeout (ms). If the worker doesn't reply within this
-  // window, declare the request lost and clear pending so the next
-  // rollback can dispatch (or fall back to main's local replay if
-  // workerCoproc has been auto-disabled by the watchdog).
-  const RB_WORKER_COPROC_TIMEOUT_MS = 200;
-  // Frame-advance watchdog: if main's _frameNum doesn't advance for
-  // this many ms after a coproc dispatch, the coproc path is wedging
-  // the demo. Permanently disable workerCoproc for this page-load and
-  // log the event. Main's local-replay fallback then handles all
-  // future rollbacks.
-  const RB_WORKER_COPROC_HANG_MS = 500;
-  const _workerCoprocAbort = (reason) => {
-    if (_workerCoprocAborted) return;
-    _workerCoprocAborted = true;
-    _syncLog(`WORKER-COPROC AUTO-DISABLED: ${reason}`);
-    if (_workerCoprocPending?.timeoutId) clearTimeout(_workerCoprocPending.timeoutId);
-    _workerCoprocPending = null;
-    if (_workerCoprocWatchdogId) {
-      clearInterval(_workerCoprocWatchdogId);
-      _workerCoprocWatchdogId = 0;
-    }
-  };
-  // Frame-advance watchdog: lazy-started on first dispatch. Polls every
-  // 100ms; if _frameNum hasn't advanced for RB_WORKER_COPROC_HANG_MS, the
-  // coproc path is wedging the demo (e.g., apply threw, runner is dead,
-  // or some unforeseen state). Calls _workerCoprocAbort which clears
-  // pending and hides the overlay so the demo can recover. Watchdog
-  // remains running for the page-load to catch repeat occurrences.
-  const _startWorkerCoprocWatchdog = () => {
-    if (_workerCoprocWatchdogId || _workerCoprocAborted) return;
-    _workerCoprocLastFrameNum = _frameNum;
-    _workerCoprocLastFrameAdvance = performance.now();
-    _workerCoprocWatchdogId = setInterval(() => {
-      if (_workerCoprocAborted) return;
-      const now = performance.now();
-      if (_frameNum !== _workerCoprocLastFrameNum) {
-        _workerCoprocLastFrameNum = _frameNum;
-        _workerCoprocLastFrameAdvance = now;
-        return;
-      }
-      // Frame counter stuck. Only treat as a hang if we have an
-      // outstanding worker-coproc dispatch — otherwise main might be
-      // legitimately paused (tab hidden, late-join pause, etc.).
-      if (!_workerCoprocPending) return;
-      const stuckMs = now - _workerCoprocLastFrameAdvance;
-      if (stuckMs >= RB_WORKER_COPROC_HANG_MS) {
-        _workerCoprocStats.watchdogTrips++;
-        _workerCoprocAbort(`frame-advance hang stuckMs=${Math.round(stuckMs)} pendingSeq=${_workerCoprocPending?.seq}`);
-        const mod = window.EJS_emulator?.gameManager?.Module;
-        if (mod?._kn_get_frame) {
-          _frameNum = mod._kn_get_frame();
-          KNState.frameNum = _frameNum;
-        }
-        _hideRollbackVisualFreeze();
-      }
-    }, 100);
-  };
   let _rbVisualFreezeOverlay = null; // canvas copy shown while replay frames render underneath
   let _rbVisualFreezeCtx = null;
   let _rbVisualSnapshotCanvas = null; // last live pre-rollback frame, captured before state restore
@@ -878,48 +714,6 @@
   let _rbVisualFreezeHideTimer = 0;
   let _rbVisualFreezeFailures = 0;
   let _rbVisualFreezeSerial = 0;
-  let _rbShadowWorker = null;
-  let _rbShadowOverlay = null;
-  // Sibling 2D canvas used for the framebuffer-blit path (#7). Worker
-  // posts raw RGBA bytes; main paints them here. Distinct from the
-  // OffscreenCanvas-transferred shadow canvas because once an
-  // OffscreenCanvas is transferred we can't call getContext on it
-  // from the main thread.
-  let _rbShadowFrameCanvas = null;
-  let _rbShadowTransferred = false;
-  let _rbShadowBooting = false;
-  let _rbShadowReady = false;
-  let _rbShadowFailed = false;
-  let _rbShadowBootTimeoutId = 0;
-  // Bootstrap deadline: if the worker doesn't post 'ready' within this
-  // window, _shadowDisable() the engine. Without it, _rbShadowBooting
-  // could stay true forever on a silently-crashed worker, gating Mode 2
-  // for the page-load with no recovery (no tick-loop stall — _rbShadowReady
-  // also stays false — but the user gets Mode 1 only with no diagnostic).
-  const RB_SHADOW_BOOT_TIMEOUT_MS = 15000;
-  let _rbShadowVisible = false;
-  let _rbShadowStatusSab = null;
-  let _rbShadowStatus = null;
-  let _rbShadowBootPromise = null;
-  let _rbShadowStepSeq = 0;
-  let _rbShadowInFlight = 0;
-  let _rbShadowLastInputs = null;
-  let _rbShadowLastResizeKey = '';
-  let _rbShadowLastResyncAt = 0;
-  let _rbShadowResyncTimer = 0;
-  let _rbShadowHideTimer = 0;
-  let _rbShadowHoldUntil = 0;
-  let _rbShadowPendingResyncReason = '';
-  let _rbShadowNeedsFreshPaint = true;
-  let _rbShadowLastGoodPaintAt = 0;
-  let _rbShadowLastPaintFrame = -1;
-  let _rbShadowLastLooksBlack = false;
-  let _rbShadowPersistentActive = false;
-  let _rbShadowRafId = 0;
-  let _rbShadowRafInFlight = false;
-  let _rbShadowPrewarm = null;
-  let _rbShadowVisibleStepBase = 0;
-  let _rbShadowVisibleCommits = 0;
   let _rbRdpSkipActive = false;
   let _rbFullHeadlessActive = false;
   let _rbAudioOutputSkipActive = false;
@@ -928,155 +722,6 @@
   let _rbAudioOutputSkipDisableCount = 0;
   const RB_VISUAL_SNAPSHOT_MAX_AGE_FRAMES = 30;
   const RB_VISUAL_SNAPSHOT_INTERVAL_FRAMES = 4;
-  const RB_SHADOW_STATUS = {
-    BOOTING: 1,
-    READY: 2,
-    FAILED: 3,
-  };
-  const RB_SHADOW_STATUS_IDX = {
-    status: 0,
-    frame: 1,
-    steps: 2,
-    errors: 3,
-    resyncs: 4,
-  };
-  const RB_SHADOW_MAX_IN_FLIGHT = 2;
-  const RB_SHADOW_MAX_BATCH_FRAMES = 8;
-  const RB_SHADOW_PREWARM_BUDGET_MS = (() => {
-    try {
-      const raw = _urlParams.get('shadowPrewarmBudgetMs') ?? localStorage.getItem('kn-shadow-prewarm-budget-ms');
-      const parsed = raw === null ? 6 : parseFloat(raw);
-      if (!Number.isFinite(parsed)) return 6;
-      return Math.max(1, Math.min(20, parsed));
-    } catch (_) {
-      return 6;
-    }
-  })();
-  const RB_SHADOW_LEAD_FRAMES = (() => {
-    try {
-      const raw = _urlParams.get('shadowLead') ?? localStorage.getItem('kn-shadow-lead');
-      const parsed = raw === null ? 0 : parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return 0;
-      return Math.max(0, Math.min(8, parsed));
-    } catch (_) {
-      return 0;
-    }
-  })();
-  const RB_SHADOW_REPLAY_LEAD_FRAMES = (() => {
-    try {
-      const raw = _urlParams.get('shadowReplayLead') ?? localStorage.getItem('kn-shadow-replay-lead');
-      const parsed = raw === null ? 0 : parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return 0;
-      return Math.max(0, Math.min(12, parsed));
-    } catch (_) {
-      return 0;
-    }
-  })();
-  const RB_SHADOW_RESYNC_DELAY_MS = (() => {
-    try {
-      const raw = _urlParams.get('shadowResyncDelayMs') ?? localStorage.getItem('kn-shadow-resync-delay-ms');
-      const parsed = raw === null ? 0 : parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return 0;
-      return Math.max(0, Math.min(1000, parsed));
-    } catch (_) {
-      return 0;
-    }
-  })();
-  const RB_SHADOW_RESYNC_MIN_MS = (() => {
-    try {
-      const raw = _urlParams.get('shadowResyncMinMs') ?? localStorage.getItem('kn-shadow-resync-min-ms');
-      const parsed = raw === null ? 0 : parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return 0;
-      return Math.max(0, Math.min(5000, parsed));
-    } catch (_) {
-      return 0;
-    }
-  })();
-  const RB_SHADOW_OVERLAY_HOLD_MS = (() => {
-    try {
-      const raw = _urlParams.get('shadowHoldMs') ?? localStorage.getItem('kn-shadow-hold-ms');
-      const parsed = raw === null ? 35 : parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return 35;
-      return Math.max(0, Math.min(220, parsed));
-    } catch (_) {
-      return 35;
-    }
-  })();
-  const RB_SHADOW_OVERLAY_FADE_MS = (() => {
-    try {
-      const raw = _urlParams.get('shadowFadeMs') ?? localStorage.getItem('kn-shadow-fade-ms');
-      const parsed = raw === null ? 0 : parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return 0;
-      return Math.max(0, Math.min(160, parsed));
-    } catch (_) {
-      return 0;
-    }
-  })();
-  const RB_SHADOW_OVERLAY_OPACITY = (() => {
-    try {
-      const raw = _urlParams.get('shadowOpacity') ?? localStorage.getItem('kn-shadow-opacity');
-      // 0.86 is the empirical safe ceiling. Higher values surface the
-      // worker's occasional black/transitional frames (especially the
-      // first stepOnce after a resync, when RDRAM is fresh but the
-      // framebuffer hasn't been regenerated yet). Lower bleed-through
-      // covers those bad frames at the cost of letting the rewinding
-      // live canvas tinge through during replay. Tried 0.97; black
-      // flicker visible. If you want zero bleed-through, the live
-      // canvas needs to be hidden under the overlay (RB_SHADOW_HIDE_LIVE
-      // below), not the opacity bumped further.
-      const parsed = raw === null ? 0.86 : parseFloat(raw);
-      if (!Number.isFinite(parsed)) return 0.86;
-      return Math.max(0.45, Math.min(1, parsed));
-    } catch (_) {
-      return 0.86;
-    }
-  })();
-  // Stop-Showing-Rewound: hide the live ejs_canvas while the shadow
-  // overlay is up so there's literally no rewind frame underneath to
-  // bleed through. The shadow overlay (z-index:55) becomes the only
-  // visible canvas during the replay window. Restored on hide.
-  //
-  // Tradeoff: when overlay shows a bad worker frame, the user sees a
-  // pure worker frame with no live-canvas bleed-through fallback.
-  // Worse than the opacity bleed for transitional frames; better than
-  // the opacity bleed for steady-state. Default ON; opt-out via
-  // ?shadowHideLive=0.
-  const RB_SHADOW_HIDE_LIVE = (() => {
-    try {
-      const raw = _urlParams.get('shadowHideLive') ?? localStorage.getItem('kn-shadow-hide-live');
-      if (raw === '0') return false;
-      if (raw === '1') return true;
-    } catch (_) {}
-    return true;
-  })();
-  // Legacy worker self-pump experiment. The default smooth path is the
-  // main-rAF-driven pump below; this flag only keeps the old setTimeout
-  // pump available for explicit A/B via ?shadowPump=legacy.
-  const RB_SHADOW_PUMP = (() => {
-    try {
-      const raw = _urlParams.get('shadowPump') ?? localStorage.getItem('kn-shadow-pump');
-      if (raw === 'legacy') return true;
-    } catch (_) {}
-    return false;
-  })();
-  const RB_SHADOW_PAINT_GATE = (() => {
-    try {
-      const raw = _urlParams.get('shadowPaintGate') ?? localStorage.getItem('kn-shadow-paint-gate');
-      if (raw === '0') return false;
-      if (raw === '1') return true;
-    } catch (_) {
-      return true;
-    }
-    return true;
-  })();
-  const RB_SHADOW_PERSISTENT = (() => {
-    try {
-      const raw = _urlParams.get('shadowPersistent') ?? localStorage.getItem('kn-shadow-persistent');
-      if (raw === '0') return false;
-      if (raw === '1') return true;
-    } catch (_) {}
-    return false;
-  })();
   // Max replay frames per JS tick during catch-up. Burst=1 means at most one
   // game frame replayed per tick — bounds each tick's blocking time to one
   // sim step (~5-8 ms) and spreads a 12-frame deep replay across 12 ticks
@@ -1250,22 +895,6 @@
         replayAudioOutputSkipDisableCount: _rbAudioOutputSkipDisableCount,
       };
     };
-    // Worker-coprocessor stats — call window.knWorkerCoprocStats() in
-    // console after enabling ?workerCoproc=1 to see how the worker is
-    // performing. Avg roundtrip is the key metric: if it's under
-    // ~50 ms, replays are faster than main's local replay; if it's
-    // >50 ms, the dispatch + worker compute + state-transfer overhead
-    // is more than main's replay would have cost. See
-    // _workerCoprocPending for the in-flight slot.
-    window.knWorkerCoprocStats = () => ({
-      enabled: RB_WORKER_COPROC,
-      pending: _workerCoprocPending ? { ..._workerCoprocPending } : null,
-      ..._workerCoprocStats,
-      avgRoundtripMs:
-        _workerCoprocStats.completed > 0
-          ? +(_workerCoprocStats.totalRoundtripMs / _workerCoprocStats.completed).toFixed(2)
-          : null,
-    });
   }
   // Legacy alias used by the existing code paths and the tail-fade
   // timing. Kept as a getter-style constant so call sites stay
@@ -1692,31 +1321,6 @@
       return 3;
     }
   })();
-  // Show the worker's ANGRYLION-rendered framebuffer directly during
-  // rollback. Default OFF because raw ANGRYLION output (320×240, no
-  // shaders, no HD textures) looks visually different from the live
-  // canvas's GLideN64-rendered output, and cutting between the two
-  // creates a plugin-style flicker. Kept behind this flag for A/B and
-  // future visual-style-matching work.
-  const RB_SHADOW_FRAME_BLIT = (() => {
-    try {
-      const raw = _urlParams.get('shadowFrameBlit') ?? localStorage.getItem('kn-shadow-frame-blit');
-      if (raw === '1') return true;
-      if (raw === '0') return false;
-    } catch (_) {}
-    return false;
-  })();
-  const RB_SHADOW_EMU = (() => {
-    try {
-      const raw = _urlParams.get('shadowEmu') ?? localStorage.getItem('kn-shadow-emu');
-      if (raw === '1') return true;
-      if (raw === '0') return false;
-    } catch (_) {}
-    // workerCoproc requires the shadow worker (it dispatches replays
-    // there). Auto-enable so users don't have to pass shadowEmu=1
-    // separately.
-    return RB_SHADOW_FRAME_BLIT || RB_WORKER_COPROC;
-  })();
   let _hudRollbackEvents = 0; // monotonic counter
   let _hudRollbackDepthSamples = []; // rolling window of replay depths
   let _hudEventTimestamps = []; // timestamps for events-per-second window
@@ -1813,7 +1417,6 @@
     _lateJoinInputWindows.clear();
   };
   const _recordHostInputRoster = (frame, slots) => {
-    if (RB_WORKER_COPROC) return true;
     if (!Number.isSafeInteger(frame) || frame < 0 || frame < _lastInputRosterFrame) return false;
     const roster = new Set(slots);
     for (let slot = 0; slot < 4; slot++) {
@@ -1907,7 +1510,6 @@
   let _rbRegionsBufPtr = 0; // WASM heap pointer for state region hashes (32 × uint32)
   let _rbTaintBufPtr = 0; // WASM heap pointer for taint bitmap (128 × uint8)
   let _rbFatalBuf = 0; // RF7 (R3): WASM heap pointer for kn_get_fatal_stale out params (3 × int32)
-  let _rbLiveMismatchBuf = 0; // 3 × uint32: frame, ring hash, live hash
   // P2/T4: host-negotiated transport mode for rollback input packets.
   //  'reliable'   — use ordered lockstep DC (default, lockstep mode)
   //  'unreliable' — use unordered rollback-input DC (rollback mode, host's call)
@@ -2008,7 +1610,7 @@
   };
   const _findRollbackVisualCanvas = () => {
     const visibleCanvas = (canvas) => {
-      if (!canvas || canvas.id === 'kn-rollback-visual-freeze' || canvas.id === 'kn-rollback-shadow-emulator') {
+      if (!canvas || canvas.id === 'kn-rollback-visual-freeze') {
         return false;
       }
       const rect = canvas.getBoundingClientRect?.();
@@ -2063,1978 +1665,6 @@
     }
   };
 
-  const _getShadowStats = () => {
-    if (!window._knShadowEmuStats) {
-      window._knShadowEmuStats = {
-        bootAttempts: 0,
-        ready: 0,
-        failures: 0,
-        shows: 0,
-        normalStepsSent: 0,
-        runAheadSent: 0,
-        leadStepsSent: 0,
-        stepAcks: 0,
-        droppedSteps: 0,
-        lastLeadDelta: 0,
-        resyncsSent: 0,
-        resyncAcks: 0,
-        hideRequests: 0,
-        heldHides: 0,
-        hideFades: 0,
-        persistentShows: 0,
-        persistentHideSkips: 0,
-        coldShowsSkipped: 0,
-        deferredResyncs: 0,
-        freshShowsSkipped: 0,
-        blackShowsSkipped: 0,
-        blackStepAcks: 0,
-        unknownPaintAcks: 0,
-        pumpStarts: 0,
-        pumpStops: 0,
-        rafPumpStarts: 0,
-        rafPumpStops: 0,
-        rafStepsSent: 0,
-        rafStepAcks: 0,
-        workerLagged: 0,
-        workerCommitsPerShow: 0,
-        workerShowsWithCommits: 0,
-        lastWorkerCommitsPerShow: 0,
-        preWarmRequests: 0,
-        preWarmAcksInBudget: 0,
-        preWarmAcksLate: 0,
-        preWarmBlack: 0,
-        preWarmCanceled: 0,
-        resyncViaSplit: 0,
-        resyncViaRetro: 0,
-        resyncSplitUnavailable: 0,
-        resyncSplitRejected: 0,
-        resyncPostMessageMs: 0,
-        lastResyncPostMessageMs: 0,
-        resyncLoadImmediateMs: 0,
-        lastResyncLoadImmediateMs: 0,
-        lastPumpUntil: -1,
-        lastPaintMax: -1,
-        lastFrame: -1,
-        lastError: '',
-        lastBootMs: 0,
-      };
-    }
-    return window._knShadowEmuStats;
-  };
-
-  const _shadowStatsSnapshot = () => {
-    const stats = { ..._getShadowStats() };
-    stats.avgWorkerCommitsPerShow =
-      stats.workerShowsWithCommits > 0 ? stats.workerCommitsPerShow / stats.workerShowsWithCommits : 0;
-    stats.enabled = {
-      shadowEmu: RB_SHADOW_EMU,
-      shadowPaintGate: RB_SHADOW_PAINT_GATE,
-      shadowPump: RB_SHADOW_PUMP ? 'legacy' : 'raf',
-      rollbackStateBackend: RB_ROLLBACK_STATE_BACKEND,
-    };
-    return stats;
-  };
-
-  const _shadowLog = (message) => {
-    try {
-      _syncLog(`SHADOW-EMU ${message}`);
-    } catch (_) {
-      console.log(`[lockstep] SHADOW-EMU ${message}`);
-    }
-  };
-
-  // Determinism check: round-trip the worker for its current frame +
-  // hashes (gameplay / game-state / full-state) and diff against main's
-  // hashes computed at the same frame. Used to validate whether worker
-  // state can serve as a replay-coprocessor source — if `gp` and `game`
-  // match but `full` differs, the renderer/runtime divergence is in
-  // tainted regions and adoption is feasible. If `gp` differs, game-
-  // relevant state has diverged and the approach is dead.
-  //
-  // Usage in console (after demo enters a match with ?shadowEmu=1):
-  //   await window.knShadowHashCheck()
-  if (typeof window !== 'undefined') {
-    let _hashCheckSeq = 0;
-    window.knShadowHashCheck = async (timeoutMs = 1000) => {
-      if (!_rbShadowWorker || !_rbShadowReady) {
-        return { error: 'shadow worker not ready (load with ?shadowEmu=1 and play to a match first)' };
-      }
-      const seq = ++_hashCheckSeq;
-      const tickMod = window.EJS_emulator?.gameManager?.Module;
-      if (!tickMod?._kn_get_frame) return { error: 'main module exports unavailable' };
-
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          _rbShadowWorker.removeEventListener('message', handler);
-          resolve({ error: 'timeout waiting for worker reply' });
-        }, timeoutMs);
-        const handler = (evt) => {
-          const msg = evt.data;
-          if (!msg || msg.type !== 'hash-result' || msg.seq !== seq) return;
-          clearTimeout(timer);
-          _rbShadowWorker.removeEventListener('message', handler);
-          if (msg.error) return resolve({ error: msg.error });
-          const f = msg.frame | 0;
-          // Compute main's hashes at the SAME frame the worker reported.
-          // Both modules share the kn_*_hash exports; the frame argument
-          // looks up that frame's saved state in the C-level ring buffer.
-          const mainGp = (tickMod._kn_gameplay_hash?.(f) ?? 0) >>> 0;
-          const mainGame = (tickMod._kn_game_state_hash?.(f) ?? 0) >>> 0;
-          const mainFull = (tickMod._kn_full_state_hash?.(f) ?? 0) >>> 0;
-          const mainFrame = tickMod._kn_get_frame?.() ?? -1;
-          const mainTainted = tickMod._kn_get_tainted_block_count?.() ?? -1;
-          const hex = (n) => '0x' + (n >>> 0).toString(16).padStart(8, '0');
-          resolve({
-            workerFrame: f,
-            mainFrame,
-            workerLagFrames: mainFrame - f,
-            gp: { worker: hex(msg.gp), main: hex(mainGp), match: msg.gp === mainGp },
-            game: { worker: hex(msg.game), main: hex(mainGame), match: msg.game === mainGame },
-            full: { worker: hex(msg.full), main: hex(mainFull), match: msg.full === mainFull },
-            taint: { worker: msg.taintedBlockCount, main: mainTainted },
-            interpretation:
-              msg.gp !== mainGp
-                ? 'GAME STATE DIVERGED — worker cannot serve as replay coprocessor'
-                : msg.game !== mainGame
-                  ? 'game state matches; non-renderer RDRAM still differs (audio/runtime spillover?)'
-                  : msg.full !== mainFull
-                    ? 'game + non-tainted RDRAM match; only tainted regions differ — coprocessor approach VIABLE with selective adoption'
-                    : 'BIT-EXACT MATCH (full state identical)',
-          });
-        };
-        _rbShadowWorker.addEventListener('message', handler);
-        _rbShadowWorker.postMessage({ type: 'query-hash', seq });
-      });
-    };
-  }
-
-  const _shadowTransferBuffer = (bytes) => {
-    if (!bytes) return null;
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
-  };
-
-  const _shadowRequestFrame = (cb) => {
-    const raf = window.APISandbox?.nativeRAF || window.requestAnimationFrame;
-    if (typeof raf === 'function') {
-      try {
-        return raf.call(window.APISandbox?.nativeRAF ? window.APISandbox : window, cb);
-      } catch (_) {}
-    }
-    return setTimeout(() => cb(performance.now()), 16);
-  };
-
-  const _shadowCancelFrame = (id) => {
-    if (!id) return;
-    const cancel = window.APISandbox?.nativeCancelRAF || window.cancelAnimationFrame;
-    try {
-      if (typeof cancel === 'function')
-        cancel.call(window.APISandbox?.nativeCancelRAF ? window.APISandbox : window, id);
-      else clearTimeout(id);
-    } catch (_) {
-      clearTimeout(id);
-    }
-  };
-
-  const _shadowCancelPrewarm = (countCancel = false) => {
-    if (!_rbShadowPrewarm) return;
-    if (_rbShadowPrewarm.timer) clearTimeout(_rbShadowPrewarm.timer);
-    if (countCancel) _getShadowStats().preWarmCanceled++;
-    _rbShadowPrewarm = null;
-  };
-
-  const _shadowFinishVisibleCommitWindow = () => {
-    if (_rbShadowVisibleStepBase <= 0 && _rbShadowVisibleCommits <= 0) return;
-    const stats = _getShadowStats();
-    stats.lastWorkerCommitsPerShow = _rbShadowVisibleCommits;
-    stats.workerCommitsPerShow += _rbShadowVisibleCommits;
-    stats.workerShowsWithCommits++;
-    _rbShadowVisibleStepBase = 0;
-    _rbShadowVisibleCommits = 0;
-  };
-
-  const _shadowStopRafPump = (reason = '') => {
-    if (_rbShadowRafId) {
-      _shadowCancelFrame(_rbShadowRafId);
-      _rbShadowRafId = 0;
-    }
-    if (_rbShadowRafInFlight) _rbShadowRafInFlight = false;
-    const stats = _getShadowStats();
-    if (reason) stats.rafPumpStops++;
-  };
-
-  const _shadowRafPumpTick = () => {
-    _rbShadowRafId = 0;
-    if (!_rbShadowVisible || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) {
-      _shadowStopRafPump();
-      return;
-    }
-    if (_rbShadowRafInFlight) {
-      _getShadowStats().workerLagged++;
-      _rbShadowRafId = _shadowRequestFrame(_shadowRafPumpTick);
-      return;
-    }
-    const workerFrame = _shadowReadWorkerFrame();
-    const frame = Math.max(_frameNum | 0, workerFrame >= 0 ? workerFrame | 0 : _frameNum | 0);
-    _rbShadowRafInFlight = true;
-    if (!_shadowPostStep(frame, _rbShadowLastInputs || [], 'raf-pump', 1, true)) {
-      _rbShadowRafInFlight = false;
-    }
-    _rbShadowRafId = _shadowRequestFrame(_shadowRafPumpTick);
-  };
-
-  const _shadowStartRafPump = (reason = 'show') => {
-    if (!RB_SHADOW_EMU || !_rbShadowVisible || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    if (_rbShadowRafId) return true;
-    _getShadowStats().rafPumpStarts++;
-    _rbShadowRafId = _shadowRequestFrame(_shadowRafPumpTick);
-    return true;
-  };
-
-  const _shadowDoHideOverlay = () => {
-    if (_rbShadowHideTimer) {
-      clearTimeout(_rbShadowHideTimer);
-      _rbShadowHideTimer = 0;
-    }
-    _shadowCancelPrewarm(true);
-    _shadowFinishVisibleCommitWindow();
-    _shadowStopRafPump('hide');
-    _shadowStopPump('hide');
-    _rbShadowVisible = false;
-    _rbShadowHoldUntil = 0;
-    if (_rbShadowOverlay) {
-      _rbShadowOverlay.style.transition = 'none';
-      _rbShadowOverlay.style.opacity = '0';
-      _rbShadowOverlay.style.visibility = 'hidden';
-    }
-    if (_rbShadowFrameCanvas) {
-      _rbShadowFrameCanvas.style.transition = 'none';
-      _rbShadowFrameCanvas.style.opacity = '0';
-      _rbShadowFrameCanvas.style.display = 'none';
-    }
-    if (RB_SHADOW_HIDE_LIVE) _restoreLiveCanvasAfterOverlay();
-    if (_rbShadowPendingResyncReason) {
-      const reason = _rbShadowPendingResyncReason;
-      _rbShadowPendingResyncReason = '';
-      _shadowScheduleResync(reason);
-    }
-  };
-
-  const _shadowBeginHideFade = () => {
-    if (_rbShadowHideTimer) {
-      clearTimeout(_rbShadowHideTimer);
-      _rbShadowHideTimer = 0;
-    }
-    if (!_rbShadowOverlay || RB_SHADOW_OVERLAY_FADE_MS <= 0) {
-      _shadowDoHideOverlay();
-      return;
-    }
-    _getShadowStats().hideFades++;
-    _rbShadowHoldUntil = performance.now() + RB_SHADOW_OVERLAY_FADE_MS;
-    _rbShadowOverlay.style.transition = `opacity ${RB_SHADOW_OVERLAY_FADE_MS}ms linear`;
-    _rbShadowOverlay.style.opacity = '0';
-    _rbShadowHideTimer = setTimeout(_shadowDoHideOverlay, RB_SHADOW_OVERLAY_FADE_MS + 20);
-  };
-
-  const _shadowHideOverlay = (immediate = false) => {
-    const stats = _getShadowStats();
-    stats.hideRequests++;
-    if (!immediate && RB_SHADOW_PERSISTENT && _rbShadowPersistentActive) {
-      stats.persistentHideSkips++;
-      return;
-    }
-    if (!_rbShadowVisible || !_rbShadowOverlay) {
-      if (immediate) _shadowDoHideOverlay();
-      return;
-    }
-    if (immediate || RB_SHADOW_OVERLAY_HOLD_MS <= 0) {
-      _shadowDoHideOverlay();
-      return;
-    }
-    const delay = Math.max(0, _rbShadowHoldUntil - performance.now());
-    stats.heldHides++;
-    if (_rbShadowHideTimer) clearTimeout(_rbShadowHideTimer);
-    _rbShadowHideTimer = setTimeout(_shadowBeginHideFade, delay);
-    _rbShadowOverlay.style.transition = 'none';
-    _rbShadowOverlay.style.opacity = String(RB_SHADOW_OVERLAY_OPACITY);
-    if (delay <= 0) _shadowBeginHideFade();
-  };
-
-  const _shadowIsOverlayCovering = () => {
-    if (!_rbShadowOverlay || !_rbShadowVisible) return false;
-    if (_rbShadowOverlay.style.visibility === 'hidden') return false;
-    if (_rbShadowHideTimer && performance.now() >= _rbShadowHoldUntil) return false;
-    return true;
-  };
-
-  const _shadowPaintGate = () => {
-    if (!RB_SHADOW_PAINT_GATE) return '';
-    if (_rbShadowNeedsFreshPaint) return 'fresh';
-    if (_rbShadowLastLooksBlack) return 'black';
-    if (_rbShadowLastPaintFrame < _frameNum - 1) return 'fresh';
-    if (_rbShadowLastGoodPaintAt > 0 && performance.now() - _rbShadowLastGoodPaintAt > 750) return 'stale';
-    return '';
-  };
-
-  const _shadowResetOverlayTimers = () => {
-    if (_rbShadowHideTimer) {
-      clearTimeout(_rbShadowHideTimer);
-      _rbShadowHideTimer = 0;
-    }
-    _rbShadowHoldUntil = 0;
-    _rbShadowPendingResyncReason = '';
-  };
-
-  const _shadowMarkNeedsFreshPaint = () => {
-    _rbShadowNeedsFreshPaint = true;
-    _rbShadowLastLooksBlack = false;
-  };
-
-  const _shadowStop = (reason = 'stop') => {
-    if (_rbShadowResyncTimer) {
-      clearTimeout(_rbShadowResyncTimer);
-      _rbShadowResyncTimer = 0;
-    }
-    _shadowResetOverlayTimers();
-    _shadowHideOverlay(true);
-    if (_rbShadowWorker) {
-      try {
-        _rbShadowWorker.postMessage({ type: 'stop' });
-      } catch (_) {}
-      try {
-        _rbShadowWorker.terminate();
-      } catch (_) {}
-    }
-    if (_rbShadowOverlay?.parentNode) {
-      try {
-        _rbShadowOverlay.parentNode.removeChild(_rbShadowOverlay);
-      } catch (_) {}
-    }
-    _rbShadowWorker = null;
-    _rbShadowOverlay = null;
-    _rbShadowTransferred = false;
-    _rbShadowBooting = false;
-    _rbShadowReady = false;
-    _rbShadowFailed = false;
-    if (_rbShadowBootTimeoutId) {
-      clearTimeout(_rbShadowBootTimeoutId);
-      _rbShadowBootTimeoutId = 0;
-    }
-    _rbShadowStatusSab = null;
-    _rbShadowStatus = null;
-    _rbShadowBootPromise = null;
-    _rbShadowInFlight = 0;
-    _rbShadowLastInputs = null;
-    _rbShadowLastResizeKey = '';
-    _shadowCancelPrewarm(false);
-    _shadowStopRafPump();
-    _rbShadowRafInFlight = false;
-    _rbShadowNeedsFreshPaint = true;
-    _rbShadowLastGoodPaintAt = 0;
-    _rbShadowLastPaintFrame = -1;
-    _rbShadowLastLooksBlack = false;
-    _rbShadowPersistentActive = false;
-    _rbShadowVisibleStepBase = 0;
-    _rbShadowVisibleCommits = 0;
-    if (reason !== 'stop') _shadowLog(`stopped reason=${reason}`);
-  };
-
-  const _shadowDisable = (reason, error) => {
-    const stats = _getShadowStats();
-    stats.failures++;
-    stats.lastError = `${reason}${error ? `: ${error?.message || error}` : ''}`;
-    _shadowLog(`disabled reason=${stats.lastError}`);
-    _shadowStop(`disabled:${reason}`);
-    _rbShadowFailed = true;
-  };
-
-  // Stop-Showing-Rewound helpers. Hide the live ejs_canvas while the
-  // shadow overlay is up so there is literally no rewinding live frame
-  // to bleed through under the overlay. Restored on hide.
-  //
-  // Implementation: visibility:hidden (NOT display:none) so layout is
-  // preserved — the canvas keeps its space, only its pixels are
-  // suppressed. The shadow overlay is positioned over the canvas via
-  // _shadowSyncOverlayGeometry which mirrors the canvas's bounding
-  // rect, so the overlay continues to occupy the same on-screen area.
-  //
-  // Tradeoff under hide-live: when the overlay shows a transient/black
-  // worker frame (e.g., the first stepOnce after a resync), there is
-  // no bleed-through fallback so that bad frame is fully visible as a
-  // brief flicker. The mode-switching alternative (bleed-through only
-  // post-resync) tested *worse* — switching between "clean hide" and
-  // "tingy bleed" mid-rollback-stream is more jarring than uniform
-  // hide. If the flicker becomes noticeable, bump
-  // RB_SHADOW_RESYNC_MIN_MS (?shadowResyncMinMs=2500 etc) to fire
-  // resyncs less often, which directly reduces the bad-frame events.
-  let _rbLiveCanvasHiddenSerial = 0;
-  let _rbLiveCanvasPrevVisibility = '';
-  const _hideLiveCanvasUnderOverlay = () => {
-    const live = _findRollbackVisualCanvas?.();
-    if (!live || !live.style) return;
-    if (live.style.visibility === 'hidden') return;
-    _rbLiveCanvasPrevVisibility = live.style.visibility || '';
-    live.style.visibility = 'hidden';
-    _rbLiveCanvasHiddenSerial++;
-  };
-  const _restoreLiveCanvasAfterOverlay = () => {
-    const live = _findRollbackVisualCanvas?.();
-    if (!live || !live.style) return;
-    if (live.style.visibility !== 'hidden') return;
-    live.style.visibility = _rbLiveCanvasPrevVisibility || '';
-  };
-
-  const _shadowEnsureOverlay = () => {
-    if (_rbShadowOverlay) return _rbShadowOverlay;
-    if (!document?.createElement) return null;
-    const overlay = document.createElement('canvas');
-    overlay.id = 'kn-rollback-shadow-emulator';
-    overlay.setAttribute('aria-hidden', 'true');
-    overlay.style.cssText = [
-      'position:fixed',
-      'display:block',
-      'visibility:hidden',
-      'opacity:0',
-      'pointer-events:none',
-      'z-index:55',
-      'margin:0',
-      'padding:0',
-      'border:0',
-      'background:transparent',
-      'image-rendering:pixelated',
-      'image-rendering:crisp-edges',
-      'will-change:opacity',
-      'transform:translateZ(0)',
-      'backface-visibility:hidden',
-      'contain:strict',
-    ].join(';');
-    _rbShadowOverlay = overlay;
-    return overlay;
-  };
-
-  const _shadowSyncOverlayGeometry = (source = null, rect = null) => {
-    const overlay = _shadowEnsureOverlay();
-    source = source || _findRollbackVisualCanvas();
-    rect = rect || source?.getBoundingClientRect?.();
-    if (!overlay || !source || !rect || rect.width <= 1 || rect.height <= 1) return null;
-    const root = document.fullscreenElement || document.body || document.documentElement;
-    if (root && overlay.parentNode !== root) root.appendChild(overlay);
-    const scale = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
-    const width = Math.max(1, source.width || Math.round(rect.width * scale));
-    const height = Math.max(1, source.height || Math.round(rect.height * scale));
-    if (!_rbShadowTransferred) {
-      if (overlay.width !== width) overlay.width = width;
-      if (overlay.height !== height) overlay.height = height;
-    }
-    overlay.style.left = `${Math.round(rect.left)}px`;
-    overlay.style.top = `${Math.round(rect.top)}px`;
-    overlay.style.width = `${Math.round(rect.width)}px`;
-    overlay.style.height = `${Math.round(rect.height)}px`;
-    // Mirror geometry onto the 2D framebuffer-blit overlay so it
-    // overlays the live canvas at the same screen rect.
-    if (_rbShadowFrameCanvas) {
-      _rbShadowFrameCanvas.style.left = `${Math.round(rect.left)}px`;
-      _rbShadowFrameCanvas.style.top = `${Math.round(rect.top)}px`;
-      _rbShadowFrameCanvas.style.width = `${Math.round(rect.width)}px`;
-      _rbShadowFrameCanvas.style.height = `${Math.round(rect.height)}px`;
-    }
-    const key = `${width}x${height}`;
-    if (_rbShadowWorker && key !== _rbShadowLastResizeKey) {
-      _rbShadowLastResizeKey = key;
-      try {
-        _rbShadowWorker.postMessage({ type: 'resize', width, height });
-      } catch (_) {}
-    }
-    return { overlay, width, height };
-  };
-
-  const _shadowReadRomBytes = () => {
-    const ejs = window.EJS_emulator;
-    const gm = ejs?.gameManager;
-    const fs = gm?.FS;
-    if (!fs?.readFile) return null;
-    const fileName = ejs?.fileName || gm?.EJS?.fileName;
-    if (!fileName) return null;
-    const path = String(fileName).startsWith('/') ? String(fileName) : `/${fileName}`;
-    try {
-      const bytes = fs.readFile(path);
-      return bytes?.byteLength ? new Uint8Array(bytes) : null;
-    } catch (e) {
-      _shadowLog(`rom-read failed path=${path} ${e?.message || e}`);
-      return null;
-    }
-  };
-
-  const _shadowReadStateBytes = () => {
-    const gm = window.EJS_emulator?.gameManager;
-    if (!gm?.getState) return null;
-    try {
-      const bytes = gm.getState();
-      return bytes?.byteLength ? new Uint8Array(bytes) : null;
-    } catch (e) {
-      _shadowLog(`state-read failed ${e?.message || e}`);
-      return null;
-    }
-  };
-
-  const _shadowReadSplitStateBytes = (frame = _frameNum) => {
-    const mod = window.EJS_emulator?.gameManager?.Module;
-    if (RB_ROLLBACK_STATE_BACKEND !== 'split-rdram') return null;
-    if (!mod?._kn_get_state_backend || mod._kn_get_state_backend() !== 1) return null;
-    if (!mod?._kn_get_split_state_for_shadow || !mod?._malloc || !mod?._free || !mod.HEAPU8 || !mod.HEAPU32) {
-      return null;
-    }
-    const ptr = mod._malloc(10 * 4);
-    if (!ptr) return null;
-    try {
-      const n = mod._kn_get_split_state_for_shadow(frame | 0, ptr, 10);
-      if (n < 9) return null;
-      const out = new Uint32Array(mod.HEAPU32.buffer, ptr, 10);
-      const rdramPtr = out[0] >>> 0;
-      const rdramBytes = out[1] >>> 0;
-      const cpuPtr = out[2] >>> 0;
-      const cpuBytes = out[3] >>> 0;
-      const hiddenPtr = out[4] >>> 0;
-      const hiddenBytes = out[5] >>> 0;
-      const hlePtr = out[6] >>> 0;
-      const hleBytes = out[7] >>> 0;
-      const snapshotFrame = out[8] | 0;
-      const softfloatState = n >= 10 ? out[9] | 0 : (mod._kn_get_softfloat_state?.() ?? 0);
-      if (!rdramPtr || !rdramBytes || !cpuPtr || !cpuBytes) return null;
-      const readSlice = (base, len) =>
-        base && len ? new Uint8Array(mod.HEAPU8.buffer, base, len).slice() : new Uint8Array(0);
-      return {
-        frame: snapshotFrame,
-        rdram: readSlice(rdramPtr, rdramBytes),
-        cpu: readSlice(cpuPtr, cpuBytes),
-        hidden: readSlice(hiddenPtr, hiddenBytes),
-        hle: readSlice(hlePtr, hleBytes),
-        softfloatState,
-      };
-    } catch (e) {
-      _shadowLog(`split-state-read failed ${e?.message || e}`);
-      return null;
-    } finally {
-      mod._free(ptr);
-    }
-  };
-
-  const _shadowControllerMask = () => {
-    let mask = 0;
-    const players = Math.max(1, Math.min(4, rb_numPlayers || 2));
-    for (let i = 0; i < players; i++) mask |= 1 << i;
-    return mask || 3;
-  };
-
-  const _shadowOnMessage = (event) => {
-    const msg = event.data || {};
-    const stats = _getShadowStats();
-    if (msg.type === 'ready') {
-      _rbShadowBooting = false;
-      _rbShadowReady = true;
-      _rbShadowFailed = false;
-      _rbShadowInFlight = 0;
-      if (_rbShadowBootTimeoutId) {
-        clearTimeout(_rbShadowBootTimeoutId);
-        _rbShadowBootTimeoutId = 0;
-      }
-      stats.ready++;
-      stats.lastFrame = msg.frame ?? -1;
-      stats.lastBootMs = performance.now() - (stats._bootStartedAt || performance.now());
-      _shadowMarkNeedsFreshPaint();
-      _shadowLog(`ready frame=${stats.lastFrame} bootMs=${stats.lastBootMs.toFixed(1)} sab=${msg.sab ? 1 : 0}`);
-      // If main already initialized its rollback engine before worker
-      // booted (common case — worker boot is async, main init fires
-      // synchronously when the game starts), push the same init params
-      // to worker now so its state ring populates from this point on.
-      // Worker won't have main's pre-boot history but will lockstep
-      // forward from `_rbInitFrame` once stepOnce starts routing
-      // through kn_pre_tick.
-      if (_useCRollback && _rbInitFrame >= 0 && _rbShadowWorker) {
-        try {
-          const localCaps = _localRollbackCaps?.() ?? { trueRollback: 1 };
-          _rbShadowWorker.postMessage({
-            type: 'rollback-init',
-            rollbackMax: _rbRollbackMax,
-            delayFrames: DELAY_FRAMES,
-            localSlot: _playerSlot,
-            numPlayers: rb_numPlayers,
-            initFrame: _frameNum,
-            trueRollback: localCaps.trueRollback ? 1 : 0,
-            stateBackend: RB_ROLLBACK_STATE_BACKEND === 'split-rdram' ? 1 : 0,
-          });
-          _syncLog(
-            `SHADOW-ROLLBACK-INIT (post-boot): max=${_rbRollbackMax} delay=${DELAY_FRAMES} slot=${_playerSlot} players=${rb_numPlayers} frame=${_frameNum}`,
-          );
-        } catch (e) {
-          _syncLog(`SHADOW-ROLLBACK-INIT (post-boot) failed: ${e?.message || e}`);
-        }
-      }
-    } else if (msg.type === 'rollback-init-result') {
-      if (msg.ok) {
-        _shadowLog(
-          `rollback-init OK max=${msg.rollbackMax} delay=${msg.delayFrames} slot=${msg.localSlot} frame=${msg.initFrame}`,
-        );
-      } else {
-        _shadowLog(`rollback-init FAILED: ${msg.error}`);
-      }
-    } else if (msg.type === 'rollback-replay-result') {
-      // Worker delivered the corrected state for a coprocessor replay.
-      // Apply it via kn_apply_split_state_partial_with_aux when available,
-      // or legacy partial apply plus explicit sidecar restores on older
-      // built cores, and unblock further replays.
-      if (!_workerCoprocPending || _workerCoprocPending.seq !== msg.seq) {
-        _shadowLog(`rollback-replay-result for stale/unknown seq=${msg.seq}; ignoring`);
-      } else {
-        const pending = _workerCoprocPending;
-        _workerCoprocPending = null;
-        if (pending.timeoutId) clearTimeout(pending.timeoutId);
-        const dispatchedAt = pending.dispatchedAt;
-        const roundtripMs = performance.now() - dispatchedAt;
-        // Recovery helper: on any failure path, hide the overlay, clear
-        // any lingering headless flag, and realign _frameNum to rb.frame
-        // so the gate-released tick advances coherently.
-        const _coprocRecover = (mod, reason) => {
-          if (mod) _setReplayFullHeadless(mod, false, reason);
-          _hideRollbackVisualFreeze();
-          if (mod?._kn_get_frame) {
-            _frameNum = mod._kn_get_frame();
-            KNState.frameNum = _frameNum;
-          }
-        };
-        if (msg.ok) {
-          const tickMod = window.EJS_emulator?.gameManager?.Module;
-          // ── Deferred-mode apply + local fast-forward ──
-          // Main has been predicting forward from pending.mainFrameAtDispatch.
-          // Worker reply has corrected state at pending.targetFrame (= the
-          // replay end frame from dispatch). Main is now at currentMainFrame.
-          // Apply worker state at targetFrame (jumps rb.frame BACKWARD), then
-          // fast-forward replay to converge to currentMainFrame.
-          if (pending.deferred) {
-            // Cascade-safety: if epoch advanced (a NEW rollback fired during
-            // the deferred dispatch), discard. main's local-replay path will
-            // handle the cascade synchronously (deferred mode was turned OFF
-            // when JS detected the cascade and let pre_tick rewind normally).
-            if (pending.epoch !== _workerCoprocEpoch) {
-              _workerCoprocStats.completed++;
-              _workerCoprocStats.totalRoundtripMs += roundtripMs;
-              // Cascade discards bypass the consecutive-reject auto-disable
-              // path (intentionally — the worker did its job, we just raced
-              // a newer rollback). But under sustained jitter a *truly*
-              // hung worker could be masked because dispatched ticks while
-              // failed doesn't. Track separately so session logs can
-              // compute real worker-success ratio: (completed - cascadeDiscarded) / dispatched.
-              _workerCoprocStats.cascadeDiscarded++;
-              _shadowLog(
-                `WORKER-COPROC deferred-stale-cascade seq=${pending.seq} dispatchEpoch=${pending.epoch} currentEpoch=${_workerCoprocEpoch} (cascade preempted)`,
-              );
-              // Defensive: turn off deferred mode + recover frame counter.
-              if (tickMod?._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-              if (tickMod?._kn_get_frame) {
-                _frameNum = tickMod._kn_get_frame();
-                KNState.frameNum = _frameNum;
-              }
-              return;
-            }
-            // The currentMainFrame is where main is RIGHT NOW (post-prediction).
-            // After apply, rb.frame becomes pending.targetFrame and we need
-            // to replay (currentMainFrame - pending.targetFrame) frames to
-            // reach currentMainFrame again.
-            const currentMainFrame = tickMod?._kn_get_frame?.() ?? _frameNum;
-            const convergeFrames = currentMainFrame - pending.targetFrame;
-            const hasWasmBufferApi =
-              typeof tickMod?._malloc === 'function' && typeof tickMod?._free === 'function' && !!tickMod?.HEAPU8;
-            if (
-              !hasWasmBufferApi ||
-              !msg.cpu ||
-              !msg.rdram ||
-              !msg.hidden ||
-              !msg.hle ||
-              !Number.isFinite(msg.softfloatState)
-            ) {
-              _workerCoprocStats.failed++;
-              _workerCoprocAbort('deferred-apply: missing payload or buffer API');
-              if (tickMod?._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-              _coprocRecover(tickMod, 'deferred-no-payload');
-              return;
-            }
-            try {
-              const rdramBytes = new Uint8Array(msg.rdram);
-              const cpuBytes = new Uint8Array(msg.cpu);
-              const hiddenBytes = new Uint8Array(msg.hidden);
-              const hleBytes = new Uint8Array(msg.hle);
-              const rdramPtr = tickMod._malloc(rdramBytes.length);
-              const cpuPtr = tickMod._malloc(cpuBytes.length);
-              const hiddenPtr = tickMod._malloc(hiddenBytes.length);
-              const hlePtr = tickMod._malloc(hleBytes.length);
-              if (!rdramPtr || !cpuPtr || !hiddenPtr || !hlePtr) {
-                if (rdramPtr) tickMod._free(rdramPtr);
-                if (cpuPtr) tickMod._free(cpuPtr);
-                if (hiddenPtr) tickMod._free(hiddenPtr);
-                if (hlePtr) tickMod._free(hlePtr);
-                _workerCoprocStats.failed++;
-                _workerCoprocAbort('deferred-apply: malloc failed');
-                if (tickMod._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-                _coprocRecover(tickMod, 'deferred-malloc-fail');
-                return;
-              }
-              try {
-                tickMod.HEAPU8.set(rdramBytes, rdramPtr);
-                tickMod.HEAPU8.set(cpuBytes, cpuPtr);
-                tickMod.HEAPU8.set(hiddenBytes, hiddenPtr);
-                tickMod.HEAPU8.set(hleBytes, hlePtr);
-                const applyResult = tickMod._kn_apply_split_state_partial_with_aux(
-                  cpuPtr,
-                  cpuBytes.length,
-                  rdramPtr,
-                  rdramBytes.length,
-                  pending.targetFrame,
-                  msg.softfloatState | 0,
-                  hiddenPtr,
-                  hiddenBytes.length,
-                  hlePtr,
-                  hleBytes.length,
-                );
-                if (applyResult !== 0) {
-                  _workerCoprocStats.failed++;
-                  _shadowLog(
-                    `deferred-apply returned ${applyResult} — falling back; rb.frame=${tickMod._kn_get_frame?.() ?? '?'}`,
-                  );
-                  if (tickMod._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-                  _coprocRecover(tickMod, 'deferred-apply-fail');
-                  return;
-                }
-                // Apply succeeded. rb.frame = pending.targetFrame, replay state cleared.
-                // Speculative dual emulator (proper Option 2): DON'T run a
-                // synchronous convergence loop. Just sync _frameNum to
-                // rb.frame (= targetFrame) and return. Main's normal forward
-                // execution will run pre_tick + step + post_tick once per
-                // rAF, naturally catching up over (currentMainFrame -
-                // targetFrame) rAFs. Each forward tick paints normally
-                // (no headless), so the user sees a brief "snap backward"
-                // (apply lands rb.frame at targetFrame, where main was
-                // previously at targetFrame+N) followed by N frames of
-                // forward scrub motion. Classic GGPO rollback feel — motion
-                // through the correction instead of a held canvas freeze.
-                _refreshRunnerAfterRollbackRestore(tickMod);
-                if (tickMod._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-                _frameNum = tickMod._kn_get_frame?.() ?? _frameNum;
-                KNState.frameNum = _frameNum;
-                _workerCoprocStats.completed++;
-                _workerCoprocStats.totalRoundtripMs += roundtripMs;
-                if (roundtripMs > _workerCoprocStats.maxRoundtripMs) {
-                  _workerCoprocStats.maxRoundtripMs = roundtripMs;
-                }
-                _syncLog(
-                  `WORKER-COPROC deferred-apply seq=${pending.seq} target=${pending.targetFrame} mainAtDispatch=${pending.mainFrameAtDispatch} mainAtApply=${currentMainFrame} convergeFrames=${convergeFrames} (snap-back to ${pending.targetFrame}, normal forward will catch up over next ${convergeFrames} rAFs) roundtripMs=${roundtripMs.toFixed(1)}`,
-                );
-              } finally {
-                tickMod._free(rdramPtr);
-                tickMod._free(cpuPtr);
-                tickMod._free(hiddenPtr);
-                tickMod._free(hlePtr);
-              }
-            } catch (e) {
-              _workerCoprocStats.failed++;
-              _shadowLog(`deferred-apply threw: ${e?.message || e}`);
-              if (tickMod?._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-              _workerCoprocAbort('deferred-apply threw');
-              _coprocRecover(tickMod, 'deferred-throw');
-            }
-            return;
-          }
-          // ── Parallel-mode redundant short-circuit ──
-          // If parallel was set on the dispatch and main has already
-          // caught up to (or past) the worker's targetFrame, main's
-          // local Mode 1 replay produced the same state deterministically.
-          // Apply would be a no-op or, worse, a backward jump if main
-          // is now beyond targetFrame. Skip the apply entirely.
-          //
-          // Cascade-safety: also discard if the engine has cascaded
-          // (epoch advanced) since dispatch. The worker computed state
-          // for a PRIOR rollback's input set; applying it now would
-          // overwrite the cascade's correct state with stale state.
-          if (pending.parallel && pending.epoch !== _workerCoprocEpoch) {
-            _workerCoprocStats.completed++;
-            _workerCoprocStats.totalRoundtripMs += roundtripMs;
-            if (roundtripMs > _workerCoprocStats.maxRoundtripMs) {
-              _workerCoprocStats.maxRoundtripMs = roundtripMs;
-            }
-            _workerCoprocStats.cascadeDiscarded++;
-            _shadowLog(
-              `WORKER-COPROC parallel-stale-cascade seq=${pending.seq} dispatchEpoch=${pending.epoch} currentEpoch=${_workerCoprocEpoch} target=${pending.targetFrame} (cascade preempted; discarding to avoid state corruption)`,
-            );
-            return;
-          }
-          if (pending.parallel) {
-            const currentFrameParallel = tickMod?._kn_get_frame?.() ?? -1;
-            if (currentFrameParallel >= pending.targetFrame) {
-              _workerCoprocStats.completed++;
-              _workerCoprocStats.totalRoundtripMs += roundtripMs;
-              if (roundtripMs > _workerCoprocStats.maxRoundtripMs) {
-                _workerCoprocStats.maxRoundtripMs = roundtripMs;
-              }
-              _shadowLog(
-                `WORKER-COPROC parallel-redundant seq=${pending.seq} target=${pending.targetFrame} mainAt=${currentFrameParallel} roundtripMs=${roundtripMs.toFixed(1)} (main local replay finished first)`,
-              );
-              // No state change needed — main's _finishCReplay (or the
-              // _rbReplayLogged && catchingUp !== 2 hook in tick())
-              // already handled headless/overlay/RDP-skip cleanup.
-              return;
-            }
-            // Main still mid-replay (multi-rAF case): fall through to
-            // apply, which will short-circuit the rest. apply clears
-            // replay_remaining internally so next pre_tick takes the
-            // normal forward branch.
-            _shadowLog(
-              `WORKER-COPROC parallel-shortcircuit seq=${pending.seq} target=${pending.targetFrame} mainAt=${currentFrameParallel} roundtripMs=${roundtripMs.toFixed(1)} (apply will skip remaining ${pending.targetFrame - currentFrameParallel} replay frames)`,
-            );
-          }
-          const hasWasmBufferApi =
-            typeof tickMod?._malloc === 'function' && typeof tickMod?._free === 'function' && !!tickMod?.HEAPU8;
-          const hasAuxApply = typeof tickMod?._kn_apply_split_state_partial_with_aux === 'function';
-          const hasLegacySidecarApply =
-            typeof tickMod?._kn_apply_split_state_partial === 'function' &&
-            typeof tickMod?._kn_restore_hidden_state_impl === 'function' &&
-            typeof tickMod?._kn_hle_restore_from === 'function';
-          if (!hasWasmBufferApi || (!hasAuxApply && !hasLegacySidecarApply)) {
-            _workerCoprocStats.failed++;
-            _shadowLog(
-              `rollback-replay-result: split apply unavailable malloc=${typeof tickMod?._malloc === 'function'} free=${typeof tickMod?._free === 'function'} heap=${!!tickMod?.HEAPU8} aux=${hasAuxApply} legacySidecars=${hasLegacySidecarApply}`,
-            );
-            _workerCoprocAbort('split-state apply exports missing');
-            _coprocRecover(tickMod, 'worker-coproc-no-apply');
-          } else if (!msg.cpu || !msg.rdram || !msg.hidden || !msg.hle || !Number.isFinite(msg.softfloatState)) {
-            _workerCoprocStats.failed++;
-            _shadowLog(
-              `rollback-replay-result: missing payload cpu=${!!msg.cpu} rdram=${!!msg.rdram} hidden=${!!msg.hidden} hle=${!!msg.hle} sf=${Number.isFinite(msg.softfloatState)}`,
-            );
-            _workerCoprocAbort('missing worker-coproc payload');
-            _coprocRecover(tickMod, 'worker-coproc-no-payload');
-          } else {
-            try {
-              const rdramBytes = new Uint8Array(msg.rdram);
-              const cpuBytes = new Uint8Array(msg.cpu);
-              const hiddenBytes = new Uint8Array(msg.hidden);
-              const hleBytes = new Uint8Array(msg.hle);
-              if (
-                rdramBytes.length === 0 ||
-                cpuBytes.length === 0 ||
-                hiddenBytes.length === 0 ||
-                hleBytes.length === 0
-              ) {
-                _workerCoprocStats.failed++;
-                _shadowLog(
-                  `rollback-replay-result: empty payload cpu=${cpuBytes.length} rdram=${rdramBytes.length} hidden=${hiddenBytes.length} hle=${hleBytes.length}`,
-                );
-                _workerCoprocAbort('empty worker-coproc payload');
-                _coprocRecover(tickMod, 'worker-coproc-empty');
-              } else {
-                // Allocate WASM-side buffers, copy bytes, call apply.
-                const rdramPtr = tickMod._malloc(rdramBytes.length);
-                const cpuPtr = tickMod._malloc(cpuBytes.length);
-                const hiddenPtr = tickMod._malloc(hiddenBytes.length);
-                const hlePtr = tickMod._malloc(hleBytes.length);
-                if (!rdramPtr || !cpuPtr || !hiddenPtr || !hlePtr) {
-                  if (rdramPtr) tickMod._free(rdramPtr);
-                  if (cpuPtr) tickMod._free(cpuPtr);
-                  if (hiddenPtr) tickMod._free(hiddenPtr);
-                  if (hlePtr) tickMod._free(hlePtr);
-                  _workerCoprocStats.failed++;
-                  _shadowLog('rollback-replay-result: malloc failed');
-                  _workerCoprocAbort('worker-coproc malloc failed');
-                  _coprocRecover(tickMod, 'worker-coproc-malloc-fail');
-                } else {
-                  tickMod.HEAPU8.set(rdramBytes, rdramPtr);
-                  tickMod.HEAPU8.set(cpuBytes, cpuPtr);
-                  tickMod.HEAPU8.set(hiddenBytes, hiddenPtr);
-                  tickMod.HEAPU8.set(hleBytes, hlePtr);
-                  const applyFrame = pending.targetFrame;
-                  const applyMethod = hasAuxApply
-                    ? 'kn_apply_split_state_partial_with_aux'
-                    : 'kn_apply_split_state_partial+sidecars';
-                  let result = -99;
-                  try {
-                    if (hasAuxApply) {
-                      result = tickMod._kn_apply_split_state_partial_with_aux(
-                        cpuPtr,
-                        cpuBytes.length,
-                        rdramPtr,
-                        rdramBytes.length,
-                        applyFrame,
-                        msg.softfloatState | 0,
-                        hiddenPtr,
-                        hiddenBytes.length,
-                        hlePtr,
-                        hleBytes.length,
-                      );
-                    } else {
-                      result = tickMod._kn_apply_split_state_partial(
-                        cpuPtr,
-                        cpuBytes.length,
-                        rdramPtr,
-                        rdramBytes.length,
-                        applyFrame,
-                      );
-                      if (result === 0) {
-                        tickMod._kn_restore_hidden_state_impl(hiddenPtr);
-                        tickMod._kn_hle_restore_from(hlePtr);
-                      }
-                    }
-                  } finally {
-                    tickMod._free(rdramPtr);
-                    tickMod._free(cpuPtr);
-                    tickMod._free(hiddenPtr);
-                    tickMod._free(hlePtr);
-                  }
-                  if (result === 0) {
-                    _workerCoprocConsecutiveRejects = 0;
-                    _workerCoprocStats.consecutiveRejects = 0;
-                    // State adopted. Refresh the rAF runner (retro_unserialize
-                    // equivalent invalidation). _refreshRunnerAfterRollbackRestore
-                    // gates on _kn_rollback_did_restore which apply sets to 1.
-                    // If _pendingRunner is somehow still null after refresh
-                    // (worker-coproc is a new path; retro_unserialize wasn't
-                    // actually called, so the rAF runner may not have been
-                    // invalidated and pause/resumeMainLoop is a no-op), fall
-                    // back to recaptureManualRunner so the next stepOneFrame
-                    // doesn't no-op.
-                    _refreshRunnerAfterRollbackRestore(tickMod);
-                    if (_manualMode && !_pendingRunner) {
-                      recaptureManualRunner(tickMod, 'worker-coproc-no-runner');
-                    }
-                    _frameNum = applyFrame;
-                    KNState.frameNum = _frameNum;
-                    // ── Reset peer freshness tracking after backward jump ──
-                    // worker-coproc apply rewound _frameNum from its
-                    // pre-rollback peak (depth frames ahead) down to
-                    // applyFrame. _lastRemoteFramePerSlot[slot] still holds
-                    // the pre-rollback peak frame from before the jump, so
-                    // any subsequent peer input at frame ≤ peak gets rejected
-                    // by the `recvFrame > _lastRemoteFramePerSlot` freshness
-                    // check at line ~6229 — _peerLastAdvanceTime never
-                    // updates and ROLLBACK_STALL_MS fires 3 s later, freezing
-                    // the sim until PEER-PHANTOM clears the slot 5 s in. The
-                    // fix: rebase the per-slot last-known frame to
-                    // (applyFrame-1) so the next peer input at applyFrame or
-                    // later registers as fresh, AND bump
-                    // _peerLastAdvanceTime[slot] to now so the rb-stall
-                    // check has a 3-s grace window from the apply point. Mode
-                    // 1 (local replay) does not hit this because its
-                    // _frameNum advances forward THROUGH the replay window
-                    // and never decrements.
-                    for (const s of Object.keys(_lastRemoteFramePerSlot)) {
-                      const slot = s | 0;
-                      if (slot === _playerSlot) continue;
-                      _lastRemoteFramePerSlot[slot] = applyFrame - 1;
-                      _peerLastAdvanceTime[slot] = performance.now();
-                    }
-                    // ── Synchronous paint for frame T ──────────────────
-                    // Apply just landed state-entering-T; the next regular
-                    // tick would paint frame T after a few ms of scheduler
-                    // latency. Inline a forward step here so paint(T) lands
-                    // immediately, shaving the gap between paint(T-1) and
-                    // paint(T) closer to the natural 16.7 ms vsync cadence.
-                    // Mirrors the normal forward-tick sequence: pre_tick →
-                    // writeInputToMemory → reset_audio + RNG sync →
-                    // stepOneFrame → feedAudio → post_tick. Wrapped in try
-                    // so a pre_tick/input failure falls back to the next
-                    // regular tick. _runStepOneFrame handles step throws
-                    // (STEP-THREW; a WASM trap ends the match via
-                    // _handleCoreFatal); a step that didn't emulate skips
-                    // post_tick so the next regular tick advances frame T
-                    // (R2).
-                    if (_pendingRunner) {
-                      try {
-                        const localAtT = _localInputs[applyFrame] || KNShared.ZERO_INPUT;
-                        const preCu = tickMod._kn_pre_tick(
-                          localAtT.buttons | 0,
-                          localAtT.lx | 0,
-                          localAtT.ly | 0,
-                          localAtT.cx | 0,
-                          localAtT.cy | 0,
-                          -1,
-                        );
-                        if (preCu === 0) {
-                          const applyFrameForInputs = applyFrame - DELAY_FRAMES;
-                          if (RB_TRUE_ROLLBACK) {
-                            writeInputToMemory(_playerSlot, localAtT);
-                            if (applyFrameForInputs >= 0) {
-                              for (let s = 0; s < rb_numPlayers; s++) {
-                                if (s === _playerSlot) continue;
-                                writeInputToMemory(s, _rbGetInput(tickMod, s, applyFrameForInputs));
-                              }
-                            }
-                          } else if (applyFrameForInputs >= 0) {
-                            for (let s = 0; s < rb_numPlayers; s++) {
-                              writeInputToMemory(s, _rbGetInput(tickMod, s, applyFrameForInputs));
-                            }
-                          }
-                          if (tickMod._kn_reset_audio) {
-                            tickMod._kn_reset_audio();
-                            _resetAudioCallsSinceRb++;
-                          }
-                          _syncRNGSeed(tickMod, _frameNum);
-                          if (_runStepOneFrame('coproc-sync')) {
-                            _syncRNGSeed(tickMod, _frameNum);
-                            if (typeof feedAudio === 'function') feedAudio();
-                            const newFrame = tickMod._kn_post_tick();
-                            _frameNum = newFrame;
-                            KNState.frameNum = _frameNum;
-                          } else {
-                            _shadowLog(`worker-coproc sync-step skipped: step did not emulate f=${_frameNum}`);
-                          }
-                        } else {
-                          _shadowLog(`worker-coproc sync-step skipped: pre_tick returned ${preCu}`);
-                        }
-                      } catch (e) {
-                        _shadowLog(`worker-coproc sync-step threw: ${e?.message || e}`);
-                      }
-                    }
-                    _setReplayFullHeadless(tickMod, false, 'worker-coproc-finish');
-                    _hideRollbackVisualFreeze();
-                    _workerCoprocStats.completed++;
-                    _workerCoprocStats.totalRoundtripMs += roundtripMs;
-                    if (roundtripMs > _workerCoprocStats.maxRoundtripMs) {
-                      _workerCoprocStats.maxRoundtripMs = roundtripMs;
-                    }
-                    _hudRollbackEvents++;
-                    _hudEventTimestamps.push(performance.now());
-                    while (
-                      _hudEventTimestamps.length > 0 &&
-                      performance.now() - _hudEventTimestamps[0] > HUD_EVENT_WINDOW_MS
-                    ) {
-                      _hudEventTimestamps.shift();
-                    }
-                    _hudRollbackDepthSamples.push(pending.depth);
-                    if (_hudRollbackDepthSamples.length > HUD_DEPTH_WINDOW) _hudRollbackDepthSamples.shift();
-                    _syncLog(
-                      `WORKER-COPROC complete seq=${pending.seq} targetFrame=${applyFrame} depth=${pending.depth} roundtripMs=${roundtripMs.toFixed(1)} workerSavedFrame=${msg.savedFrame} apply=${applyMethod}`,
-                    );
-                  } else {
-                    // Apply returned non-zero. The C engine rejected the
-                    // worker's payload (-2 wrong backend, -3 cpu_size, -4
-                    // rdram_size mismatch, -5 rdram_base unavail, -6
-                    // taint-block divisibility broken, -7/-8 sidecar
-                    // mismatch). Most non-zero codes are structural
-                    // (geometry / version mismatch) and will fail every
-                    // subsequent dispatch the same way — but treating
-                    // them as immediate aborts also kills Mode 2 on
-                    // benign races (e.g., a rebuilt worker briefly
-                    // missing a sidecar at boot). Allow up to
-                    // RB_WORKER_COPROC_REJECT_LIMIT consecutive non-zero
-                    // returns before disabling, falling back to local
-                    // replay for each one in the meantime. A real
-                    // structural failure trips the limit within
-                    // RB_WORKER_COPROC_REJECT_LIMIT rollbacks; a
-                    // transient one is absorbed.
-                    _workerCoprocStats.failed++;
-                    _workerCoprocConsecutiveRejects++;
-                    _workerCoprocStats.transientRejects++;
-                    _workerCoprocStats.consecutiveRejects = _workerCoprocConsecutiveRejects;
-                    _shadowLog(
-                      `rollback-replay-result: ${applyMethod} returned ${result} (consecutive=${_workerCoprocConsecutiveRejects}/${RB_WORKER_COPROC_REJECT_LIMIT})`,
-                    );
-                    if (_workerCoprocConsecutiveRejects >= RB_WORKER_COPROC_REJECT_LIMIT) {
-                      _workerCoprocAbort(
-                        `apply returned ${result} (${_workerCoprocConsecutiveRejects} consecutive rejects)`,
-                      );
-                    }
-                    _coprocRecover(tickMod, 'worker-coproc-fail');
-                  }
-                }
-              }
-            } catch (e) {
-              _workerCoprocStats.failed++;
-              _shadowLog(`rollback-replay-result threw: ${e?.message || e}`);
-              _workerCoprocAbort('worker-coproc result handler threw');
-              _coprocRecover(tickMod, 'worker-coproc-throw');
-            }
-          }
-        } else {
-          _workerCoprocStats.failed++;
-          _workerCoprocConsecutiveRejects++;
-          _workerCoprocStats.transientRejects++;
-          _workerCoprocStats.consecutiveRejects = _workerCoprocConsecutiveRejects;
-          const tickMod = window.EJS_emulator?.gameManager?.Module;
-          _shadowLog(
-            `rollback-replay-result FAILED seq=${pending.seq}: ${msg.error} (consecutive=${_workerCoprocConsecutiveRejects}/${RB_WORKER_COPROC_REJECT_LIMIT})`,
-          );
-          // Most worker rejections are transient: the most common one is
-          // "kn_restore_frame failed for startFrame=N (ring slot stale)",
-          // which fires when a misprediction's depth reaches back past the
-          // worker's rollback-init frame (the ring is genuinely empty
-          // before init). Locally recover this single rollback and let
-          // the next dispatch try again — by then the worker's ring has
-          // accumulated enough history. If the rejections are *persistent*
-          // (a real determinism bug or a wedged worker), the consecutive
-          // counter trips the limit and we permanently fall back to Mode 1
-          // local replay; without that ceiling, every rollback would do
-          // dispatch + ok:false + local replay, making Mode 2 strictly
-          // worse than Mode 1.
-          if (_workerCoprocConsecutiveRejects >= RB_WORKER_COPROC_REJECT_LIMIT) {
-            _workerCoprocAbort(
-              `worker rejected replay: ${msg.error || 'unknown'} (${_workerCoprocConsecutiveRejects} consecutive rejects)`,
-            );
-          }
-          _coprocRecover(tickMod, 'worker-coproc-fail');
-        }
-      }
-    } else if (msg.type === 'stepped') {
-      _rbShadowInFlight = Math.max(0, _rbShadowInFlight - 1);
-      stats.stepAcks++;
-      if (msg.reason === 'raf-pump') {
-        _rbShadowRafInFlight = false;
-        stats.rafStepAcks++;
-      }
-      stats.lastFrame = msg.frame ?? stats.lastFrame;
-      stats.lastPaintMax = typeof msg.maxChannel === 'number' ? msg.maxChannel : stats.lastPaintMax;
-      if (_rbShadowVisible && (msg.count | 0) > 0) _rbShadowVisibleCommits += msg.count | 0;
-      if (msg.black === true) {
-        stats.blackStepAcks++;
-        _rbShadowLastLooksBlack = true;
-      } else if (msg.black === false) {
-        _rbShadowLastLooksBlack = false;
-        _rbShadowNeedsFreshPaint = false;
-        _rbShadowLastGoodPaintAt = performance.now();
-        _rbShadowLastPaintFrame = msg.frame ?? stats.lastFrame;
-      } else if ((msg.count | 0) > 0) {
-        stats.unknownPaintAcks++;
-        _rbShadowLastLooksBlack = false;
-        _rbShadowNeedsFreshPaint = false;
-        _rbShadowLastGoodPaintAt = performance.now();
-        _rbShadowLastPaintFrame = msg.frame ?? stats.lastFrame;
-      }
-      const prewarm = _rbShadowPrewarm;
-      if (prewarm && msg.seq === prewarm.seq) {
-        if (prewarm.timer) clearTimeout(prewarm.timer);
-        _rbShadowPrewarm = null;
-        const inBudget = performance.now() <= prewarm.deadline;
-        const freshEnough = (msg.frame ?? -1) >= prewarm.minFrame;
-        if (inBudget && msg.black === false && freshEnough) {
-          stats.preWarmAcksInBudget++;
-          _shadowRevealOverlay(prewarm.depth, prewarm.source, prewarm.rect, 'prewarm');
-        } else if (msg.black === true) {
-          stats.preWarmBlack++;
-        } else {
-          stats.preWarmAcksLate++;
-        }
-      }
-    } else if (msg.type === 'resynced') {
-      stats.resyncAcks++;
-      stats.lastFrame = msg.frame ?? stats.lastFrame;
-      if (typeof msg.loadMs === 'number') {
-        stats.lastResyncLoadImmediateMs = msg.loadMs;
-        stats.resyncLoadImmediateMs += msg.loadMs;
-      }
-      _shadowMarkNeedsFreshPaint();
-      _shadowLog(`resynced frame=${stats.lastFrame} result=${msg.result} reason=${msg.reason || ''}`);
-    } else if (msg.type === 'resync-rejected') {
-      stats.resyncSplitRejected++;
-      const detail =
-        msg.rdramPtr !== undefined
-          ? ` ptr=${msg.rdramPtr} rdram=${msg.rdramBytes ?? '?'} cpu=${msg.cpuBytes ?? '?'}`
-          : '';
-      stats.lastError = `${msg.reason || 'resync'} rejected: ${msg.message || 'unknown'}${detail}`;
-      _shadowLog(stats.lastError);
-      if (msg.split && _rbShadowReady && !_rbShadowFailed && _rbShadowWorker) {
-        _shadowPostRetroState(stats, `${msg.reason || 'resync'}-retro-fallback`, msg.frame);
-      }
-    } else if (msg.type === 'frame-bitmap') {
-      // ImageBitmap path: worker called canvas.transferToImageBitmap()
-      // on its WebGL OffscreenCanvas (where GLideN64 actually rendered)
-      // and shipped the bitmap. We blit it to a sibling bitmaprenderer
-      // canvas — GPU→GPU transfer, no readPixels readback. This is
-      // the path that actually works under GLideN64 (the only RDP
-      // plugin our WASM build can run).
-      try {
-        if (!msg.bitmap || !msg.width || !msg.height) return;
-        const sBmp = _getShadowStats();
-        sBmp.bitmapFrameMessagesReceived = (sBmp.bitmapFrameMessagesReceived || 0) + 1;
-        // Lazy-init the sibling bitmaprenderer canvas.
-        if (!_rbShadowFrameCanvas || !_rbShadowFrameCanvas.__knBmpRenderer) {
-          if (_rbShadowFrameCanvas) {
-            // Destroy the old 2D variant (if any) so the new one can
-            // own the layout slot.
-            try {
-              _rbShadowFrameCanvas.parentNode?.removeChild(_rbShadowFrameCanvas);
-            } catch (_) {}
-            _rbShadowFrameCanvas = null;
-          }
-          const fc = document.createElement('canvas');
-          fc.id = 'kn-rollback-shadow-frame';
-          fc.setAttribute('aria-hidden', 'true');
-          fc.style.cssText = [
-            'position:fixed',
-            'display:none',
-            'pointer-events:none',
-            'z-index:55',
-            'margin:0',
-            'padding:0',
-            'border:0',
-            'background:transparent',
-            'image-rendering:pixelated',
-            'image-rendering:crisp-edges',
-            'will-change:opacity',
-            'contain:strict',
-          ].join(';');
-          fc.width = msg.width;
-          fc.height = msg.height;
-          let bmpCtx;
-          try {
-            bmpCtx = fc.getContext('bitmaprenderer');
-          } catch (_) {
-            bmpCtx = null;
-          }
-          if (!bmpCtx) {
-            // Browser doesn't support bitmaprenderer — release the
-            // bitmap so it doesn't leak, fall back to the legacy 'frame'
-            // RGBA path on subsequent messages.
-            try {
-              msg.bitmap.close?.();
-            } catch (_) {}
-            return;
-          }
-          fc.__knBmpCtx = bmpCtx;
-          fc.__knBmpRenderer = true;
-          _rbShadowFrameCanvas = fc;
-          const root = document.fullscreenElement || document.body || document.documentElement;
-          if (root) root.appendChild(fc);
-        }
-        const fc = _rbShadowFrameCanvas;
-        if (fc.width !== msg.width) fc.width = msg.width;
-        if (fc.height !== msg.height) fc.height = msg.height;
-        try {
-          // transferFromImageBitmap consumes the bitmap (no need to close).
-          fc.__knBmpCtx.transferFromImageBitmap(msg.bitmap);
-        } catch (e) {
-          try {
-            msg.bitmap.close?.();
-          } catch (_) {}
-          _shadowLog(`bitmap-blit failed: ${e?.message || e}`);
-          return;
-        }
-        sBmp.lastFramePaintAt = performance.now();
-        sBmp.lastFrameWidth = msg.width;
-        sBmp.lastFrameHeight = msg.height;
-        // Bitmap path never sends black bytes (transferToImageBitmap
-        // captures the GL drawing buffer post-render, which by definition
-        // contains the rendered frame). Clear the look-black + needs-
-        // fresh-paint flags so the paint gate reveals subsequent shows.
-        _rbShadowLastLooksBlack = false;
-        _rbShadowNeedsFreshPaint = false;
-        _rbShadowLastGoodPaintAt = performance.now();
-        _rbShadowLastPaintFrame = msg.frame ?? _rbShadowLastPaintFrame;
-        // Reset the bad-frame counter — bitmap path is producing
-        // confirmed-good frames.
-        sBmp.consecutiveBadFrames = 0;
-        sBmp.consecutiveNoisyFrames = 0;
-        sBmp.frameBlitDisabled = false;
-      } catch (e) {
-        try {
-          msg.bitmap?.close?.();
-        } catch (_) {}
-        _shadowLog(`bitmap-frame handler failed: ${e?.message || e}`);
-      }
-    } else if (msg.type === 'frame') {
-      // Worker has read its emulator's RDRAM framebuffer and sent us
-      // raw RGBA bytes. Used for the (default-off) direct-blit path —
-      // paint into _rbShadowFrameCanvas. Visually mismatched vs the
-      // GLideN64 live canvas, so off by default; see RB_SHADOW_FRAME_BLIT.
-      try {
-        // After ~150 consecutive bad-frame messages the underlying
-        // worker emulator clearly isn't producing usable framebuffer
-        // bytes (RDP plugin not writing to RDRAM, runner stalled, etc).
-        // Drop subsequent 'frame' messages without even sampling to
-        // avoid burning CPU on guaranteed-bad data; the existing paint
-        // gate keeps the overlay hidden so the user sees no flicker.
-        const _kn_stats0 = _getShadowStats();
-        if (_kn_stats0.frameBlitDisabled) return;
-        if (!msg.rgba || !msg.width || !msg.height) return;
-        const bytes = new Uint8ClampedArray(msg.rgba);
-        if (bytes.length !== msg.width * msg.height * 4) return;
-        // Black-frame guard. The worker reads its emulator's RDRAM via
-        // readFramebuffer() and ships the bytes here. Right after a
-        // resync — and intermittently during cross-engine resync windows
-        // — the RDRAM framebuffer can be all zeros (the worker's
-        // emulator hasn't repainted it yet). Painting those bytes onto
-        // the visible _rbShadowFrameCanvas while the overlay is up gives
-        // the user a black flash. The previous code unconditionally
-        // painted then set _rbShadowLastLooksBlack=false (per the
-        // "non-black by definition" comment), which was wrong: black
-        // bytes are still black bytes, and clearing the flag let the
-        // paint gate happily reveal the next overlay over a black canvas
-        // (commit history note in RB_SHADOW_OVERLAY_OPACITY: "Tried
-        // 0.97; black flicker visible.").
-        // Sample 5 pixels (matches the worker's WebGL black-check
-        // pattern); if max channel < 12, treat as black: skip the blit
-        // so the canvas keeps its last non-black frame, and mark
-        // _rbShadowLastLooksBlack=true so the paint gate skips the
-        // next overlay show until we have a confirmed non-black paint.
-        let _kn_fb_max = 0;
-        const _kn_fb_pts = [
-          [msg.width >> 1, msg.height >> 1],
-          [(msg.width * 3) >> 3, (msg.height * 3) >> 3],
-          [(msg.width * 5) >> 3, (msg.height * 3) >> 3],
-          [(msg.width * 3) >> 3, (msg.height * 5) >> 3],
-          [(msg.width * 5) >> 3, (msg.height * 5) >> 3],
-        ];
-        for (let _kn_i = 0; _kn_i < _kn_fb_pts.length; _kn_i++) {
-          const _kn_off = (_kn_fb_pts[_kn_i][1] * msg.width + _kn_fb_pts[_kn_i][0]) * 4;
-          if (_kn_off + 2 >= bytes.length) continue;
-          if (bytes[_kn_off] > _kn_fb_max) _kn_fb_max = bytes[_kn_off];
-          if (bytes[_kn_off + 1] > _kn_fb_max) _kn_fb_max = bytes[_kn_off + 1];
-          if (bytes[_kn_off + 2] > _kn_fb_max) _kn_fb_max = bytes[_kn_off + 2];
-        }
-        if (_kn_fb_max < 12) {
-          // Bytes are effectively black. Don't blit (canvas keeps last
-          // good frame). Mark the look-black flag so the paint gate
-          // skips the next show. Bump a counter so we can see this
-          // firing in the diagnostic dump.
-          const sBlk = _getShadowStats();
-          sBlk.blackFrameBlitsSkipped = (sBlk.blackFrameBlitsSkipped || 0) + 1;
-          // Also count toward the consecutive-bad-frames counter — a
-          // worker sending only black frames is just as much a sign of
-          // a non-functional render path as one sending only noise.
-          sBlk.consecutiveBadFrames = (sBlk.consecutiveBadFrames || 0) + 1;
-          _rbShadowLastLooksBlack = true;
-          if (sBlk.consecutiveBadFrames >= 200 && !sBlk.frameBlitDisabled) {
-            sBlk.frameBlitDisabled = true;
-            _shadowLog(
-              `frame-blit DISABLED after ${sBlk.consecutiveBadFrames} consecutive bad frames ` +
-                `(${sBlk.blackFrameBlitsSkipped} black, ${sBlk.noisyFrameBlitsSkipped || 0} noisy). ` +
-                `Worker not producing usable framebuffer bytes; overlay paint gate stays sealed.`,
-            );
-          }
-          return;
-        }
-        // Noise-frame guard. The frame-blit feature reads RDRAM at
-        // VI_ORIGIN, which only contains a real framebuffer when the
-        // RDP plugin writes to RDRAM (ANGRYLION). Under the default
-        // GLideN64 plugin, the renderer writes to an offscreen FBO and
-        // RDRAM stays uninitialized — readFramebuffer then returns
-        // whatever stale heap bytes happen to be at VI_ORIGIN. Painted
-        // unconditionally those produce TV-static onto the visible
-        // overlay (and were the user-reported symptom that surfaced
-        // after the black-skip guard above stopped masking them with
-        // black flashes). Neighbor variance discriminates: real game
-        // framebuffers have local correlation (neighbor diff 5-30),
-        // garbage memory does not (neighbor diff 200+). 64 sample
-        // pairs is enough signal at <0.1 ms cost.
-        let _kn_neighbor_sum = 0;
-        const _kn_n_pairs = 64;
-        for (let _kn_pi = 0; _kn_pi < _kn_n_pairs; _kn_pi++) {
-          const _kn_x = (_kn_pi * 79 + 13) % (msg.width - 1);
-          const _kn_y = (_kn_pi * 31 + 7) % msg.height;
-          const _kn_off = (_kn_y * msg.width + _kn_x) * 4;
-          if (_kn_off + 6 >= bytes.length) continue;
-          _kn_neighbor_sum += Math.abs(bytes[_kn_off] - bytes[_kn_off + 4]);
-          _kn_neighbor_sum += Math.abs(bytes[_kn_off + 1] - bytes[_kn_off + 5]);
-          _kn_neighbor_sum += Math.abs(bytes[_kn_off + 2] - bytes[_kn_off + 6]);
-        }
-        const _kn_avg_neighbor = _kn_neighbor_sum / _kn_n_pairs;
-        if (_kn_avg_neighbor > 80) {
-          // Doesn't look like a coherent framebuffer. Skip the blit.
-          // Mark the look-black flag so the paint gate skips the next
-          // overlay show — better to keep the canvas frozen on the
-          // last real frame than to flash garbage.
-          const sNz = _getShadowStats();
-          sNz.noisyFrameBlitsSkipped = (sNz.noisyFrameBlitsSkipped || 0) + 1;
-          sNz.consecutiveNoisyFrames = (sNz.consecutiveNoisyFrames || 0) + 1;
-          sNz.consecutiveBadFrames = (sNz.consecutiveBadFrames || 0) + 1;
-          _rbShadowLastLooksBlack = true;
-          // After many consecutive noisy frames, log loudly — likely
-          // running a non-ANGRYLION RDP plugin where shadowFrameBlit
-          // can never produce real frames. The user's URL flag turned
-          // it on but the renderer doesn't support it; keep skipping
-          // (the no-paint path == shadowFrameBlit-off behaviour).
-          if (sNz.consecutiveNoisyFrames === 30 && !sNz.noisyFrameWarned) {
-            sNz.noisyFrameWarned = true;
-            _shadowLog(
-              `frame-blit producing only noisy frames — RDP plugin likely not ANGRYLION. ` +
-                `Suppressing further blits; canvas keeps last good frame. ` +
-                `(noisyTotal=${sNz.noisyFrameBlitsSkipped} blackTotal=${sNz.blackFrameBlitsSkipped || 0})`,
-            );
-          }
-          // After ~150 sustained noisy frames, give up entirely. The
-          // worker is producing only garbage — likely the RDP plugin
-          // isn't writing to RDRAM at VI_ORIGIN. Stop paying the
-          // sample-and-skip cost on every subsequent message.
-          if (sNz.consecutiveNoisyFrames >= 150 && !sNz.frameBlitDisabled) {
-            sNz.frameBlitDisabled = true;
-            _shadowLog(
-              `frame-blit DISABLED after ${sNz.consecutiveNoisyFrames} consecutive noisy frames. ` +
-                `Overlay paint gate stays sealed; live canvas remains the only visible surface during rollback.`,
-            );
-          }
-          if (window.__knFrameByteDiag) {
-            window.__knFrameByteDiag.push({
-              t: performance.now(),
-              frame: msg.frame,
-              kind: 'noisy',
-              avgNeighborDiff: +_kn_avg_neighbor.toFixed(1),
-            });
-            if (window.__knFrameByteDiag.length > 1000) window.__knFrameByteDiag.shift();
-          }
-          return;
-        }
-        // Real-looking frame — reset the consecutive-bad counters.
-        const sOk = _getShadowStats();
-        sOk.consecutiveNoisyFrames = 0;
-        sOk.consecutiveBadFrames = 0;
-        if (window.__knFrameByteDiag) {
-          window.__knFrameByteDiag.push({
-            t: performance.now(),
-            frame: msg.frame,
-            kind: 'painted',
-            avgNeighborDiff: +_kn_avg_neighbor.toFixed(1),
-          });
-          if (window.__knFrameByteDiag.length > 1000) window.__knFrameByteDiag.shift();
-        }
-        const overlay = _shadowEnsureOverlay();
-        if (!overlay) return;
-        if (!overlay.__kn2dCtx) {
-          // OffscreenCanvas was previously transferred. We can no
-          // longer call getContext on it from this thread. Instead,
-          // create a sibling 2D canvas that lives over the same
-          // bounding box and paint into that. Lazy-init on first
-          // frame so we don't allocate when shadow is disabled.
-          if (!_rbShadowFrameCanvas) {
-            const fc = document.createElement('canvas');
-            fc.id = 'kn-rollback-shadow-frame';
-            fc.setAttribute('aria-hidden', 'true');
-            fc.style.cssText = [
-              'position:fixed',
-              'display:none',
-              'pointer-events:none',
-              'z-index:55',
-              'margin:0',
-              'padding:0',
-              'border:0',
-              'background:transparent',
-              'image-rendering:pixelated',
-              'image-rendering:crisp-edges',
-              'will-change:opacity',
-              'contain:strict',
-            ].join(';');
-            _rbShadowFrameCanvas = fc;
-            const root = document.fullscreenElement || document.body || document.documentElement;
-            if (root) root.appendChild(fc);
-          }
-          // Mark the OffscreenCanvas overlay as “has a 2D sibling” so
-          // the show path knows to use the sibling instead of the OC.
-          overlay.__kn2dCtx = true;
-        }
-        const fc = _rbShadowFrameCanvas;
-        if (!fc) return;
-        if (fc.width !== msg.width) fc.width = msg.width;
-        if (fc.height !== msg.height) fc.height = msg.height;
-        const ctx = fc.__ctx || (fc.__ctx = fc.getContext('2d'));
-        if (!ctx) return;
-        const imageData = new ImageData(bytes, msg.width, msg.height);
-        ctx.putImageData(imageData, 0, 0);
-        const stats2 = _getShadowStats();
-        stats2.frameMessagesReceived = (stats2.frameMessagesReceived || 0) + 1;
-        stats2.lastFramePaintAt = performance.now();
-        stats2.lastFrameWidth = msg.width;
-        stats2.lastFrameHeight = msg.height;
-        // Treat a successful framebuffer paint as "fresh + non-black"
-        // so the paint gate stops blocking. The bytes themselves are
-        // by definition non-black (we just painted them).
-        _rbShadowLastLooksBlack = false;
-        _rbShadowNeedsFreshPaint = false;
-        _rbShadowLastGoodPaintAt = performance.now();
-        _rbShadowLastPaintFrame = msg.frame ?? _rbShadowLastPaintFrame;
-      } catch (e) {
-        _shadowLog(`frame-paint failed: ${e?.message || e}`);
-      }
-    } else if (msg.type === 'error') {
-      _shadowDisable(`${msg.stage || 'worker'} ${msg.name || 'Error'}`, msg.message || '');
-    } else if (msg.type === 'stderr') {
-      const line = String(msg.line || '');
-      if (line && line.length < 220) _shadowLog(`stderr ${line}`);
-    }
-  };
-
-  const _shadowMaybeStart = (reason = 'unknown') => {
-    if (!RB_SHADOW_EMU || _isSpectator || _rbShadowReady || _rbShadowBooting || _rbShadowFailed) return false;
-    if (typeof Worker !== 'function') return false;
-    if (typeof SharedArrayBuffer !== 'function' || !window.crossOriginIsolated) {
-      _shadowDisable('sab-unavailable', 'SharedArrayBuffer requires cross-origin isolation');
-      return false;
-    }
-    const overlay = _shadowEnsureOverlay();
-    if (!overlay || typeof overlay.transferControlToOffscreen !== 'function') {
-      _shadowDisable('offscreen-unavailable', 'transferControlToOffscreen unavailable');
-      return false;
-    }
-    const geometry = _shadowSyncOverlayGeometry();
-    if (!geometry) return false;
-
-    const romBytes = _shadowReadRomBytes();
-    const stateBytes = _shadowReadStateBytes();
-    if (!romBytes || !stateBytes) {
-      _shadowLog(`start deferred reason=${reason} rom=${!!romBytes} state=${!!stateBytes}`);
-      return false;
-    }
-
-    _rbShadowBooting = true;
-    const stats = _getShadowStats();
-    stats.bootAttempts++;
-    stats._bootStartedAt = performance.now();
-    if (_rbShadowBootTimeoutId) clearTimeout(_rbShadowBootTimeoutId);
-    _rbShadowBootTimeoutId = setTimeout(() => {
-      _rbShadowBootTimeoutId = 0;
-      if (_rbShadowReady || _rbShadowFailed) return;
-      _shadowDisable('boot-timeout', `worker did not post 'ready' within ${RB_SHADOW_BOOT_TIMEOUT_MS}ms`);
-    }, RB_SHADOW_BOOT_TIMEOUT_MS);
-    _rbShadowBootPromise = (async () => {
-      try {
-        const offscreen = overlay.transferControlToOffscreen();
-        _rbShadowTransferred = true;
-        _rbShadowStatusSab = new SharedArrayBuffer(16 * Int32Array.BYTES_PER_ELEMENT);
-        _rbShadowStatus = new Int32Array(_rbShadowStatusSab);
-        Atomics.store(_rbShadowStatus, RB_SHADOW_STATUS_IDX.status, RB_SHADOW_STATUS.BOOTING);
-        const worker = new Worker('/static/rollback-shadow-worker.js', { name: 'kn-rollback-shadow' });
-        _rbShadowWorker = worker;
-        worker.onmessage = _shadowOnMessage;
-        worker.onerror = (event) => {
-          _shadowDisable('worker-error', event?.message || 'worker error');
-        };
-        const romBuffer = _shadowTransferBuffer(romBytes);
-        const stateBuffer = _shadowTransferBuffer(stateBytes);
-        const ejs = window.EJS_emulator;
-        let coreSettings =
-          typeof ejs?.getCoreSettings === 'function'
-            ? ejs.getCoreSettings()
-            : typeof ejs?.gameManager?.EJS?.getCoreSettings === 'function'
-              ? ejs.gameManager.EJS.getCoreSettings()
-              : '';
-        // Worker requests ANGRYLION via the rdp-plugin core option, but
-        // our WASM build doesn't include LLE RSP (too slow under
-        // emscripten — see project_pyrite64_feasibility.md), so the
-        // core silently falls back to GLideN64 with the warning
-        // "Requested Angrylion but no LLE RSP available, falling back
-        // to GLideN64!" baked into the binary. Until LLE RSP is viable
-        // in WASM, the prepend below is aspirational — the worker
-        // ends up with the same RDP plugin as main (GLideN64), and
-        // shadowFrameBlit can never produce real RDRAM-resident
-        // framebuffers. The 'frame' message handler's black-byte +
-        // noise-byte guards prevent the resulting bad blits from
-        // reaching the visible canvas. ?shadowRdp=gliden64 forces
-        // GLideN64 explicitly for A/B (no-op today, since that's
-        // what we get anyway).
-        const rdpOverride = _urlParams.get('shadowRdp');
-        const desiredRdp = rdpOverride && rdpOverride !== '1' ? rdpOverride : 'angrylion';
-        if (!coreSettings.includes('mupen64plus-Next-rdp-plugin')) {
-          coreSettings = `mupen64plus-Next-rdp-plugin = "${desiredRdp}"\n` + coreSettings;
-        }
-        worker.postMessage(
-          {
-            type: 'init',
-            canvas: offscreen,
-            width: geometry.width,
-            height: geometry.height,
-            rom: romBuffer,
-            state: stateBuffer,
-            frame: _frameNum,
-            statusSab: _rbShadowStatusSab,
-            coreBase: '/static/ejs/cores/',
-            coreScript: '/static/ejs/cores/mupen64plus_next_libretro.js',
-            // Cores are served immutable for a year, so the worker's URLs
-            // carry a content hash of every core file it loads
-            // (/api/core-info workerHash; .data hash as a fallback).
-            coreVersion: window._knCoreWorkerHash || window._knCoreHash || '',
-            coreSettings,
-            controllerMask: _shadowControllerMask(),
-            verbose: _urlParams.get('shadowVerbose') === '1',
-          },
-          [offscreen, romBuffer, stateBuffer],
-        );
-        _shadowLog(
-          `boot posted reason=${reason} romKB=${Math.round(romBytes.byteLength / 1024)} stateKB=${Math.round(
-            stateBytes.byteLength / 1024,
-          )} frame=${_frameNum}`,
-        );
-      } catch (e) {
-        _rbShadowBooting = false;
-        _shadowDisable('boot-post', e);
-      }
-    })();
-    return true;
-  };
-
-  const _shadowBuildInputs = (tickMod, localInput, applyFrame) => {
-    const inputs = [];
-    const players = Math.max(1, Math.min(4, rb_numPlayers || 2));
-    for (let s = 0; s < players; s++) {
-      let inp = KNShared.ZERO_INPUT;
-      if (s === _playerSlot) {
-        inp = _localInputs[applyFrame] || localInput || KNShared.ZERO_INPUT;
-      } else {
-        const remoteFrame = applyFrame >= 0 ? applyFrame : _frameNum;
-        inp = _rbGetInput(tickMod, s, remoteFrame) || _remoteInputs[s]?.[remoteFrame] || KNShared.ZERO_INPUT;
-      }
-      inputs.push({
-        slot: s,
-        buttons: inp?.buttons | 0,
-        lx: inp?.lx | 0,
-        ly: inp?.ly | 0,
-        cx: inp?.cx | 0,
-        cy: inp?.cy | 0,
-      });
-    }
-    _rbShadowLastInputs = inputs;
-    return inputs;
-  };
-
-  const _shadowPostStep = (frame, inputs, reason = 'normal', count = 1, force = false) => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    // ── Worker-coproc queue priority ───────────────────────────────────
-    // While a 'rollback-replay' is in flight, suppress new 'step'
-    // messages so the worker's postMessage queue drains and the
-    // rollback-replay handler runs sooner. Worker is single-threaded
-    // and processes messages FIFO; queueing more steps behind a pending
-    // rollback-replay just adds tail latency to the reply main is
-    // blocked on. The gate at the top of the C-rollback path freezes
-    // the emulator while pending, so missing a few step messages here
-    // doesn't desync the worker — main will catch the worker up via
-    // its lockstep stepping after the apply completes.
-    if (!force && _workerCoprocPending && !_workerCoprocPending.deferred) {
-      _getShadowStats().droppedSteps++;
-      return false;
-    }
-    if (!force && _rbShadowInFlight >= RB_SHADOW_MAX_IN_FLIGHT) {
-      _getShadowStats().droppedSteps++;
-      return false;
-    }
-    const stats = _getShadowStats();
-    const seq = ++_rbShadowStepSeq;
-    const batch = Math.max(1, Math.min(RB_SHADOW_MAX_BATCH_FRAMES, count | 0 || 1));
-    try {
-      _rbShadowInFlight++;
-      _rbShadowWorker.postMessage({
-        type: 'step',
-        seq,
-        frame: frame | 0,
-        inputs: inputs || _rbShadowLastInputs || [],
-        reason,
-        count: batch,
-        wantSample: RB_SHADOW_PAINT_GATE,
-        // Always request a framebuffer back. The worker reads RDRAM
-        // (cheap when ANGRYLION wrote there during retro_run) and
-        // sends pixel bytes via postMessage. Main paints them onto
-        // the 2D shadow overlay so the user sees real frames.
-        wantFrame: true,
-      });
-      if (reason === 'replay-runahead') stats.runAheadSent += batch;
-      else if (reason === 'normal-lead') stats.leadStepsSent += batch;
-      else if (reason === 'raf-pump') stats.rafStepsSent += batch;
-      else stats.normalStepsSent += batch;
-      return seq;
-    } catch (e) {
-      _rbShadowInFlight = Math.max(0, _rbShadowInFlight - 1);
-      _shadowDisable('step-post', e);
-      return false;
-    }
-  };
-
-  const _shadowReadWorkerFrame = () => {
-    if (_rbShadowStatus) {
-      try {
-        const f = Atomics.load(_rbShadowStatus, RB_SHADOW_STATUS_IDX.frame);
-        if (Number.isFinite(f) && f > 0) return f | 0;
-      } catch (_) {}
-    }
-    const f = _getShadowStats().lastFrame;
-    return Number.isFinite(f) ? f | 0 : -1;
-  };
-
-  const _shadowPostLead = (targetFrame, inputs, reason = 'normal-lead', maxBatch = 6, force = false) => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    const workerFrame = _shadowReadWorkerFrame();
-    const startFrame = workerFrame >= 0 ? workerFrame : _frameNum;
-    const delta = Math.max(0, (targetFrame | 0) - startFrame);
-    _getShadowStats().lastLeadDelta = delta;
-    if (delta <= 0) return false;
-    const batch = Math.max(1, Math.min(RB_SHADOW_MAX_BATCH_FRAMES, maxBatch | 0 || 1, delta));
-    return _shadowPostStep(startFrame, inputs || _rbShadowLastInputs || [], reason, batch, force);
-  };
-
-  const _shadowRevealOverlay = (depth = 0, source = null, rect = null, reason = 'fresh') => {
-    const stats = _getShadowStats();
-    const geometry = _shadowSyncOverlayGeometry(source, rect);
-    const overlay = geometry?.overlay;
-    if (!overlay) return false;
-    if (_rbVisualFreezeHideTimer) {
-      clearTimeout(_rbVisualFreezeHideTimer);
-      _rbVisualFreezeHideTimer = 0;
-    }
-    if (_rbShadowHideTimer) {
-      clearTimeout(_rbShadowHideTimer);
-      _rbShadowHideTimer = 0;
-    }
-    overlay.style.transition = 'none';
-    overlay.style.opacity = String(RB_SHADOW_OVERLAY_OPACITY);
-    overlay.style.visibility = 'visible';
-    overlay.style.display = 'block';
-    overlay.dataset.depth = String(depth);
-    const serial = ++_rbVisualFreezeSerial;
-    overlay.dataset.serial = String(serial);
-    // ANGRYLION worker pixels (in _rbShadowFrameCanvas) are NOT
-    // displayed by default — see RB_SHADOW_FRAME_BLIT below. The
-    // raw 320×240 ANGRYLION output looks visually different from
-    // GLideN64's HD-upscaled live canvas, and cutting between the
-    // two at show/hide creates a plugin-style flicker that's worse
-    // than the freeze it replaces. Keep this code path behind a
-    // ?shadowFrameBlit=1 flag for future iteration.
-    if (RB_SHADOW_FRAME_BLIT && _rbShadowFrameCanvas) {
-      // Brief opacity fade-in (~8ms — half a vsync) so the overlay
-      // doesn't snap onto the canvas with a visible jump. Measurement
-      // (rb-bitmap-perf-flicker.mjs) showed the bare-snap show-transition
-      // averaged ~40 unit brightness delta between the predicted-state
-      // canvas and the confirmed-state bitmap. Snap is the dominant
-      // visible artifact for deeper rollbacks where prediction and
-      // confirmed-input render meaningfully differ; a short fade-in
-      // converts the snap into a brief blend the eye reads as motion.
-      // Use a triple-rAF dance: start at 0, then RAF to apply the
-      // transition + target opacity (browser commits the 0 first).
-      _rbShadowFrameCanvas.style.transition = 'none';
-      _rbShadowFrameCanvas.style.opacity = '0';
-      _rbShadowFrameCanvas.style.display = 'block';
-      const _fadeMs = 8;
-      const _targetOp = String(RB_SHADOW_OVERLAY_OPACITY);
-      const _raf = window.APISandbox?.nativeRAF || window.requestAnimationFrame.bind(window);
-      _raf(() => {
-        if (!_rbShadowFrameCanvas) return;
-        _rbShadowFrameCanvas.style.transition = `opacity ${_fadeMs}ms linear`;
-        _rbShadowFrameCanvas.style.opacity = _targetOp;
-      });
-    }
-    if (RB_SHADOW_HIDE_LIVE) _hideLiveCanvasUnderOverlay();
-    _rbShadowVisible = true;
-    _rbShadowHoldUntil = performance.now() + RB_SHADOW_OVERLAY_HOLD_MS;
-    _rbVisualFreezeActive = true;
-    _rbShadowVisibleStepBase = stats.stepAcks;
-    _rbShadowVisibleCommits = 0;
-    stats.shows++;
-    if (RB_SHADOW_PUMP) {
-      const pumpFrames = Math.max(2, depth + 2);
-      _shadowStartPump(_frameNum + pumpFrames, 'replay-show');
-    } else {
-      _shadowStartRafPump(reason);
-    }
-    return true;
-  };
-
-  const _shadowRequestPrewarm = (depth = 0, source = null, rect = null, reason = 'prewarm') => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    _shadowCancelPrewarm(true);
-    const stats = _getShadowStats();
-    stats.preWarmRequests++;
-    const seq = _shadowPostStep(_frameNum, _rbShadowLastInputs || [], `prewarm:${reason}`, 1, true);
-    if (!seq) return false;
-    const pending = {
-      seq,
-      depth,
-      source,
-      rect,
-      minFrame: _frameNum - 1,
-      deadline: performance.now() + RB_SHADOW_PREWARM_BUDGET_MS,
-      timer: 0,
-    };
-    pending.timer = setTimeout(() => {
-      if (_rbShadowPrewarm !== pending) return;
-      _rbShadowPrewarm = null;
-      stats.preWarmAcksLate++;
-    }, RB_SHADOW_PREWARM_BUDGET_MS);
-    _rbShadowPrewarm = pending;
-    return true;
-  };
-
-  const _shadowShowOverlay = (depth = 0, source = null, rect = null) => {
-    if (!RB_SHADOW_EMU) return false;
-    if (!_rbShadowReady) {
-      _shadowMaybeStart('replay-start');
-      return false;
-    }
-    const stats = _getShadowStats();
-    if (stats.stepAcks <= 0) {
-      stats.coldShowsSkipped++;
-      _shadowRequestPrewarm(depth, source, rect, 'cold');
-      return false;
-    }
-    const paintBlocked = _shadowPaintGate();
-    if (paintBlocked) {
-      if (paintBlocked === 'black') stats.blackShowsSkipped++;
-      else stats.freshShowsSkipped++;
-      _shadowRequestPrewarm(depth, source, rect, paintBlocked);
-      return false;
-    }
-    return _shadowRevealOverlay(depth, source, rect, 'fresh');
-  };
-
-  const _shadowShowPersistentOverlay = () => {
-    if (!RB_SHADOW_EMU || !RB_SHADOW_PERSISTENT || !_rbShadowReady || _rbShadowFailed) return false;
-    const stats = _getShadowStats();
-    if (stats.stepAcks <= 0) return false;
-    const geometry = _shadowSyncOverlayGeometry();
-    const overlay = geometry?.overlay;
-    if (!overlay) return false;
-    if (_rbShadowHideTimer) {
-      clearTimeout(_rbShadowHideTimer);
-      _rbShadowHideTimer = 0;
-    }
-    overlay.style.transition = 'none';
-    overlay.style.opacity = String(RB_SHADOW_OVERLAY_OPACITY);
-    overlay.style.visibility = 'visible';
-    overlay.style.display = 'block';
-    _rbShadowVisible = true;
-    if (!_rbShadowPersistentActive) stats.persistentShows++;
-    _rbShadowPersistentActive = true;
-    return true;
-  };
-
-  // Legacy worker self-pump during the rollback overlay window.
-  //
-  // Why: the old replay-runahead path posted ONE batched step message
-  // with count=depth+2. The worker processed those N stepOnce calls in
-  // a single synchronous task; the OffscreenCanvas only commits the
-  // last GL output of that task to the placeholder. The user therefore
-  // saw the same single pre-replay frame for the entire overlay window
-  // (~50-65ms) — that "feels paused" hitch at rollback frequency.
-  //
-  // The main-rAF pump is the default now. This setTimeout pump is kept
-  // only for explicit ?shadowPump=legacy A/B while diagnosing browser
-  // compositor behavior.
-  //
-  // Bounded by untilFrame so the worker can't run away. Stopped on
-  // _finishCReplay, hard hide, or worker resync. Worker pump steps do
-  // NOT post 'stepped' acks, so _rbShadowInFlight accounting is
-  // untouched — main's normal-tick stepping resumes cleanly afterward.
-  const _shadowStartPump = (untilFrame, reason = 'replay-pump') => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    const inputs = _rbShadowLastInputs || [];
-    try {
-      _rbShadowWorker.postMessage({
-        type: 'start-pump',
-        untilFrame: untilFrame | 0,
-        inputs,
-        reason,
-      });
-      const stats = _getShadowStats();
-      stats.pumpStarts++;
-      stats.lastPumpUntil = untilFrame | 0;
-      return true;
-    } catch (e) {
-      _shadowDisable('pump-start-post', e);
-      return false;
-    }
-  };
-
-  const _shadowStopPump = (reason = '') => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    try {
-      _rbShadowWorker.postMessage({ type: 'stop-pump', reason });
-      _getShadowStats().pumpStops++;
-      return true;
-    } catch (_) {
-      return false;
-    }
-  };
-
-  const _shadowPostRetroState = (stats, reason = 'resync', frame = _frameNum, t0 = performance.now()) => {
-    const stateBytes = _shadowReadStateBytes();
-    if (!stateBytes) return false;
-    const buffer = _shadowTransferBuffer(stateBytes);
-    try {
-      _rbShadowWorker.postMessage({ type: 'resync', state: buffer, frame, reason }, [buffer]);
-      stats.resyncViaRetro++;
-      stats.resyncsSent++;
-      _rbShadowLastResyncAt = performance.now();
-      const dt = _rbShadowLastResyncAt - t0;
-      stats.lastResyncPostMessageMs = dt;
-      stats.resyncPostMessageMs += dt;
-      return true;
-    } catch (e) {
-      _shadowDisable('resync-post', e);
-      return false;
-    }
-  };
-
-  const _shadowSendState = (reason = 'resync', options = {}) => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || !_rbShadowWorker || _rbShadowFailed) return false;
-    const stats = _getShadowStats();
-    const t0 = performance.now();
-    /* Pass -1 → C uses rb.frame-1 (the most recently SAVED frame, always
-     * in the ring). Passing _frameNum directly was the bug: at boot /
-     * post-tick-advance, the slot for the current frame hasn't been saved
-     * yet so kn_get_split_state_for_shadow returned 0 (n<9) and shadow
-     * resync silently fell back to the slow ~5-10ms retro_serialize path.
-     * At 16 rb/s that was burning ~80-160ms/sec for nothing — visible as
-     * framerate drops in heavy-rollback runs. (Reverted earlier in the
-     * session because it surfaced a SEPARATE Mode 2 issue — the apply
-     * path's tainted-block skip; that issue exists independently and
-     * isn't relevant when Mode 2 isn't active.) */
-    const split = options.allowSplit === false ? null : _shadowReadSplitStateBytes(-1);
-    try {
-      if (split?.rdram?.byteLength && split?.cpu?.byteLength) {
-        const rdram = _shadowTransferBuffer(split.rdram);
-        const cpu = _shadowTransferBuffer(split.cpu);
-        const hidden = _shadowTransferBuffer(split.hidden);
-        const hle = _shadowTransferBuffer(split.hle);
-        const transfer = [rdram, cpu];
-        if (hidden?.byteLength) transfer.push(hidden);
-        if (hle?.byteLength) transfer.push(hle);
-        _rbShadowWorker.postMessage(
-          {
-            type: 'resync-split',
-            rdram,
-            cpu,
-            hidden,
-            hle,
-            frame: split.frame,
-            reason,
-          },
-          transfer,
-        );
-        stats.resyncViaSplit++;
-      } else {
-        stats.resyncSplitUnavailable++;
-        return _shadowPostRetroState(stats, reason, _frameNum, t0);
-      }
-      _rbShadowLastResyncAt = performance.now();
-      const dt = _rbShadowLastResyncAt - t0;
-      stats.lastResyncPostMessageMs = dt;
-      stats.resyncPostMessageMs += dt;
-      stats.resyncsSent++;
-      return true;
-    } catch (e) {
-      _shadowDisable('resync-post', e);
-      return false;
-    }
-  };
-
-  const _shadowScheduleResync = (reason = 'resync') => {
-    if (!RB_SHADOW_EMU || !_rbShadowReady || _rbShadowFailed) return;
-    if (!_rbShadowPersistentActive && _shadowIsOverlayCovering()) {
-      _rbShadowPendingResyncReason = reason;
-      _getShadowStats().deferredResyncs++;
-      return;
-    }
-    const now = performance.now();
-    if (now - _rbShadowLastResyncAt < RB_SHADOW_RESYNC_MIN_MS) return;
-    if (_rbShadowResyncTimer) return;
-    if (RB_SHADOW_RESYNC_DELAY_MS <= 0) {
-      _shadowSendState(reason);
-      return;
-    }
-    _rbShadowResyncTimer = setTimeout(() => {
-      _rbShadowResyncTimer = 0;
-      _shadowSendState(reason);
-    }, RB_SHADOW_RESYNC_DELAY_MS);
-  };
-
   const _captureRollbackVisualSnapshot = () => {
     if (!_rbVisualFreezeEnabled || _rbVisualFreezeActive) return false;
     const source = _findRollbackVisualCanvas();
@@ -4070,9 +1700,9 @@
     }
   };
 
-  const _showRollbackVisualFreeze = (depth = 0, localInput = null) => {
+  const _showRollbackVisualFreeze = (depth = 0) => {
     if (_rbVisualFreezeActive) return true;
-    if (!_rbVisualFreezeEnabled && !RB_SHADOW_FRAME_BLIT) return false;
+    if (!_rbVisualFreezeEnabled) return false;
     // Skip freeze for shallow rollbacks. depth ≤ 2 = at most ~32 ms
     // of replay scrub at 60 Hz, which reads as a tiny stutter rather
     // than a freeze; showing the snapshot for that long actually adds
@@ -4087,13 +1717,6 @@
     const source = _findRollbackVisualCanvas();
     const rect = source?.getBoundingClientRect?.();
     if (!source || !rect || rect.width <= 1 || rect.height <= 1) return false;
-    // Only reveal the shadow canvas when the explicit direct-blit A/B path
-    // is enabled. In the motion-oracle mode the worker is data-only; showing
-    // its OffscreenCanvas here can expose black/transitional ANGRYLION frames
-    // and creates the same perceptual twitch/flicker the oracle was meant to
-    // avoid.
-    if (RB_SHADOW_FRAME_BLIT && _shadowShowOverlay(depth, source, rect)) return true;
-    if (!_rbVisualFreezeEnabled) return false;
     const snapshotAge = _rbVisualSnapshotFrame >= 0 ? Math.abs(_frameNum - _rbVisualSnapshotFrame) : Infinity;
     if (!_rbVisualSnapshotCanvas || snapshotAge > RB_VISUAL_SNAPSHOT_MAX_AGE_FRAMES) {
       if (!_captureRollbackVisualSnapshot()) return false;
@@ -4216,7 +1839,6 @@
 
   const _hideRollbackVisualFreeze = () => {
     _rbVisualFreezeActive = false;
-    _shadowHideOverlay();
     const overlay = _rbVisualFreezeOverlay;
     if (!overlay) return;
     if (_rbVisualFreezeHideTimer) clearTimeout(_rbVisualFreezeHideTimer);
@@ -4240,7 +1862,6 @@
 
   const _destroyRollbackVisualFreeze = () => {
     _hideRollbackVisualFreeze();
-    _shadowStop('visual-destroy');
     if (_rbVisualFreezeHideTimer) {
       clearTimeout(_rbVisualFreezeHideTimer);
       _rbVisualFreezeHideTimer = 0;
@@ -5032,31 +2653,6 @@
             console.log(`knDiag.setDeltaSaveSparse: enabled=${enabled ? 1 : 0}`);
             return enabled ? 1 : 0;
           },
-          /* Mode 2 apply experiment: when enabled=0 (default), the worker's
-           * reply applies ALL RDRAM bytes (renderer-consistent, may pop
-           * audio briefly). When enabled=1, skips tainted blocks (legacy,
-           * preserves audio FIFO timing but breaks renderer state on
-           * Mode 2 dispatch). Use to A/B test if audio jolt is acceptable. */
-          setApplySkipTainted(enabled) {
-            const mod = getMod();
-            if (!mod?._kn_set_apply_skip_tainted) {
-              console.error('knDiag.setApplySkipTainted: export missing — rebuild WASM core.');
-              return null;
-            }
-            mod._kn_set_apply_skip_tainted(enabled ? 1 : 0);
-            console.log(`knDiag.setApplySkipTainted: enabled=${enabled ? 1 : 0}`);
-            return enabled ? 1 : 0;
-          },
-          getApplySkipTainted() {
-            const mod = getMod();
-            if (!mod?._kn_get_apply_skip_tainted) return null;
-            return mod._kn_get_apply_skip_tainted();
-          },
-          shadowStats() {
-            const stats = _shadowStatsSnapshot();
-            console.log('knDiag.shadowStats:', stats);
-            return stats;
-          },
           // Helper: are we even running with the rollback core? Useful sanity check.
           ready() {
             const mod = getMod();
@@ -5594,21 +3190,37 @@
   // the oldest frame in range for one that does not exist. A frame the peer
   // already holds is dropped there as a duplicate. One send per frame, no wait.
   const RB_RESEND_AT_SWITCH_MAX = 120;
+  const _effectivePeerTransport = (peer) => peer?.rbTransport || _rbTransport;
+  const _resendUnackedToPeer = (sid, peer) => {
+    if (!peer || peer.synthetic === true || peer.slot === null || peer.slot === undefined) return;
+    if (_isPeerPendingLateJoin(sid, peer) || peer.dc?.readyState !== 'open') return;
+    const newest = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum) ? _frameNum : _frameNum - 1;
+    const ack = peer.lastAckFromPeer ?? -1;
+    const frames = window.KNCore.framesToSendAgain(ack, newest, RB_RESEND_AT_SWITCH_MAX);
+    if (frames.length === 0) {
+      delete _resendAtSwitch[peer.slot];
+      return;
+    }
+    _resendAtSwitch[peer.slot] = { from: frames[0], upTo: frames.at(-1), ack };
+    _sendResendAtSwitch(peer);
+  };
+  // M5: Switch a single peer to the reliable channel without downgrading healthy
+  // peers in 3P/4P meshes.
+  const _switchPeerInputsToReliable = (sid, peer, reason) => {
+    if (!peer || peer.rbTransport === 'reliable') return;
+    peer.rbTransport = 'reliable';
+    _syncLog(
+      `DC-FALLBACK: switched slot=${peer.slot} sid=${sid} to reliable DC (${reason}) — other peers keep ${_rbTransport}`,
+    );
+    _resendUnackedToPeer(sid, peer);
+  };
   const _switchInputsToReliable = (reason) => {
     _rbTransport = 'reliable';
-    _syncLog(`DC-FALLBACK: switched to reliable DC (${reason}) — inputs now via primary channel`);
-    const newest = Object.prototype.hasOwnProperty.call(_localInputs, _frameNum) ? _frameNum : _frameNum - 1;
+    _syncLog(`DC-FALLBACK: switched all peers to reliable DC (${reason}) — inputs now via primary channel`);
     for (const [sid, peer] of Object.entries(_peers)) {
-      if (peer.synthetic === true || peer.slot === null || peer.slot === undefined) continue;
-      if (_isPeerPendingLateJoin(sid, peer) || peer.dc?.readyState !== 'open') continue;
-      const ack = peer.lastAckFromPeer ?? -1;
-      const frames = window.KNCore.framesToSendAgain(ack, newest, RB_RESEND_AT_SWITCH_MAX);
-      if (frames.length === 0) {
-        delete _resendAtSwitch[peer.slot];
-        continue;
-      }
-      _resendAtSwitch[peer.slot] = { from: frames[0], upTo: frames.at(-1), ack };
-      _sendResendAtSwitch(peer);
+      if (peer.rbTransport === 'reliable') continue;
+      peer.rbTransport = 'reliable';
+      _resendUnackedToPeer(sid, peer);
     }
   };
   // Sends the frames of the switch's resend not sent yet, oldest first. A
@@ -6203,7 +3815,6 @@
   // version-dependent RNG/frame-counter addresses and created new risk.
   const KN_RNG_SEED_RDRAM = 0x0003b940; // sSYUtilsRandomSeed
   const KN_RNG_ALT_SEED_RDRAM = 0x000a0578; // alternate seed
-  const KN_FRAME_COUNTER_RDRAM = 0x0003cb30; // Global.frame_counter (get_random_int_safe_ uses fc%64)
   // ── Per-game RDRAM addresses ──────────────────────────────────────────
   // Keep SSB64 base and Smash Remix addresses physically separate. These
   // games store game state at different RDRAM offsets; conflating them
@@ -6458,38 +4069,13 @@
     if (wait <= 0) flush();
     else _criticalFlushTimer = setTimeout(flush, wait);
   };
-  // Stage 5, observing: the peer mesh's decisions are made by the code below
-  // as before; the proved functions of web/src/peer-signaling.ts run on the
-  // same inputs and a difference is reported as a mesh-disagree client event.
-  // They take over once production shows none. Looked up on first use:
-  // kn-core.js loads after this file.
-  let _meshObserver;
-  const _meshCompare = (what, engineValue, provedValue) => {
-    if (_meshObserver === undefined) {
-      _meshObserver =
-        window.KNCore?.play?.observe?.createComparer?.(({ message, old, next }) => {
-          if (!window.KNState?.uploadToken) return false;
-          window.KNEvent?.('mesh-disagree', message, { old, next });
-          return true;
-        }) ?? null;
-    }
-    _meshObserver?.compare(what, engineValue, provedValue);
-  };
-  const _meshCore = () => window.KNCore ?? null;
 
-  // The per-peer connection machine (web/src/peer-connection.ts) is driven
-  // from the mesh code below, one per other player, through
-  // web/src/peer-driver.ts: the code brackets each event it acts on with
-  // _peerDriver().open/close, and close hands the machine the event. The
-  // machine decides nothing yet; it is being wired in one rule at a time
-  // (docs/roadmap.md).
-  //
   // Every webrtc-signal carries attemptId {page, attempt}: this page's id,
   // made once when it loads, and its count of the offers it has made to that
-  // player. An offer carries its own; an answer and a candidate the one of
-  // the offer their connection was made for (kept on the RTCPeerConnection
-  // as _knAttempt). Pages from before it send none and ignore it; nothing
-  // accepts or rejects a signal by it yet.
+  // player. An offer carries its own; an answer and a candidate carry the one
+  // of the offer their connection was made for (kept on the RTCPeerConnection
+  // as _knAttempt). onWebRTCSignal enforces attemptId via KNCore.attemptId so
+  // stale SDP/ICE signals from superseded reconnect attempts are dropped.
   let _attemptPage = null;
   const _offerCounts = new Map();
   const _attemptPageId = () => {
@@ -6507,19 +4093,30 @@
     return { page: _attemptPageId(), attempt };
   };
   const _readAttemptId = (value) => window.KNCore?.attemptId?.readAttemptId?.(value) ?? null;
-  const _slotOfKey = (key) => _peers[key]?.slot ?? _knownPlayers[key]?.slot ?? null;
-  let _peerDriverInstance;
-  const _peerDriver = () => {
-    if (_peerDriverInstance === undefined) {
-      _peerDriverInstance =
-        window.KNCore?.peerDriver?.createPeerDriver?.({
-          page: _attemptPageId(),
-          mySlot: () => (_isSpectator ? null : _playerSlot),
-          offersMade: (slot) => _offerCounts.get(slot) ?? 0,
-          log: (line) => _syncLog(line),
-        }) ?? null;
+  const _signalApplies = (kind, { awaitingAnswer = false, held = null, incoming = null }) => {
+    if (window.KNCore?.attemptId?.signalApplies) {
+      return window.KNCore.attemptId.signalApplies(kind, { awaitingAnswer, held, incoming });
     }
-    return _peerDriverInstance;
+    if (!incoming) return kind === 'answer' ? !!awaitingAnswer : true;
+    if (kind === 'offer') {
+      if (!held) return true;
+      return !(incoming.page === held.page && incoming.attempt < held.attempt);
+    }
+    if (kind === 'answer') {
+      if (!awaitingAnswer) return false;
+      if (!held) return true;
+      return incoming.page === held.page && incoming.attempt === held.attempt;
+    }
+    if (!held) return true;
+    return incoming.page === held.page && incoming.attempt === held.attempt;
+  };
+  const _shouldOfferOnHeal = (mySlot, theirSlot) => {
+    if (window.KNCore?.attemptId?.shouldOfferOnHeal) {
+      return window.KNCore.attemptId.shouldOfferOnHeal(mySlot, theirSlot);
+    }
+    return Number.isInteger(mySlot) && mySlot >= 0 && Number.isInteger(theirSlot) && theirSlot >= 0
+      ? mySlot < theirSlot
+      : true;
   };
 
   // The strings peers send over the DataChannels, and the server's
@@ -6590,31 +4187,7 @@
       .join(' | ');
     if (stack.length > 1500) stack = stack.slice(0, 1500) + '…';
 
-    // Rollback-engine breadcrumb. The cached-interpreter trap doesn't unwind
-    // through C, so we read the volatile globals C wrote on its way through.
-    // Phase IDs come from build/inject-rb-probes.py:
-    //   10=preTick entry, 20/21=endpointSave pre/post, 30/31=pacingSave pre/post,
-    //   40/41=rollback unserialize pre/post, 50/51=replaySave pre/post,
-    //   60/61=normalSave pre/post, 70/71/72=preTick exit (normal/replay/pacing-skip),
-    //   80=postTick entry, 100/101=inside rb_save_slot pre/post retro_serialize.
-    let rb = '';
-    const m = window.EJS_emulator?.gameManager?.Module;
-    if (m?._kn_get_diag_rb_phase) {
-      try {
-        rb =
-          ` rb=phase:${m._kn_get_diag_rb_phase()}` +
-          `,f:${m._kn_get_diag_rb_frame()}` +
-          `,slot:${m._kn_get_diag_rb_save_slot()}` +
-          `,serN:${m._kn_get_diag_rb_serialize_count()}` +
-          `,serRet:${m._kn_get_diag_rb_serialize_ret()}` +
-          `,unsN:${m._kn_get_diag_rb_unserialize_count()}` +
-          `,unsF:${m._kn_get_diag_rb_unserialize_frame()}` +
-          `,unsRet:${m._kn_get_diag_rb_unserialize_ret()}`;
-      } catch (_) {
-        rb = ' rb=read-failed';
-      }
-    }
-    return `STEP-THREW f=${_frameNum} branch=${branch}: ${name}: ${message}${rb} | stack=${stack}`;
+    return `STEP-THREW f=${_frameNum} branch=${branch}: ${name}: ${message} | stack=${stack}`;
   };
 
   // MF6: Detection-only tick watchdog snapshot emitter. Gathers a
@@ -6683,6 +4256,7 @@
   const exportSyncLog = () => _syncLogRing.export();
 
   let _flushInterval = null;
+  let _earlyFlushTimeout = null;
   let _cachedMatchId = null;
   let _cachedRoom = null;
   let _cachedUploadToken = null;
@@ -8386,47 +5960,21 @@
       // users-updated arrives), a peer with an open DC, and a reconnect
       // already in progress.
       if (!_needsMeshHeal(sid, p?.dc?.readyState === 'open', !!p?.reconnecting)) continue;
-      const healFrame = _peerDriver()?.open(info.slot, sid);
-      const healFound = p?.pc?._knAttempt;
       const pcState = p?.pc?.connectionState;
       _syncLog(
         `MESH-HEAL f=${_frameNum} slot=${info.slot} sid=${sid} pc=${pcState ?? 'gone'} dc=${p?.dc?.readyState ?? 'none'}`,
       );
-      // The per-peer machine decides (specs/peer_connection.qnt,
-      // peer_connection_heal_one_side): the lower slot resets its entry
-      // and offers; the higher slot takes the dead channel for a drop it
-      // has just noticed (reconnecting, the 45 s give-up armed: I1) and
-      // waits for that offer. Both offering at once crossed the two
-      // offers. Null: the machine does not drive this player (a page from
-      // before signals carried an attempt, a late joiner, one offered to
-      // before its machine existed) or holds another wait: both slots
-      // heal, as before.
-      const decided =
-        _peerDriver()?.decideHeal(healFrame, {
-          page: healFound?.page ?? '',
-          attempt: healFound?.attempt ?? 0,
-        }) ?? null;
-      const offers = decided === null || decided.some((command) => command.type === 'offer');
+      // One-side heal rule: the lower slot resets its entry and offers; the
+      // higher slot treats the dead channel as a noticed drop (reconnecting,
+      // 45s give-up armed) and waits for that offer.
+      const offers = _shouldOfferOnHeal(_playerSlot, info.slot);
       if (offers && p && _playerSlot !== 0 && _playerSlot < info.slot) {
-        // A lower slot that is not the host (slot 1 healing slot 2) heals as
-        // for any drop it noticed: the entry is reset (I2: resetPeerState),
-        // then marked reconnecting with the 45 s give-up armed, and
-        // attemptReconnect offers with its attempt deadline and retries.
-        // When the channel opens it resyncs from the host like any guest
-        // whose drop reconnected: it may have run on predicted inputs of a
-        // phantom it now reaches again (specs/mesh_heal.qnt,
-        // aNonHostLowerResyncsAfterAHeal). The host as the lower slot needs
-        // no resync and offers on a fresh entry, below.
         try {
           p.pc.close();
         } catch (_) {}
         resetPeerState(p.slot, 'mesh-heal', { peer: p, sid });
         _handlePeerDisconnect(sid, p);
       } else if (offers || !p) {
-        // The host as the lower slot offers on a fresh entry. A higher slot
-        // the machine does not drive heals as before, both slots offering;
-        // so does a page with no entry for the player (the give-up already
-        // dropped it), which has nothing to wait on.
         if (!offers) {
           _syncLog(`MESH-HEAL f=${_frameNum} slot=${info.slot} sid=${sid}: no entry to wait on, offering`);
         }
@@ -8443,14 +5991,11 @@
         sendOffer(sid, { reconnect: true });
       } else {
         _syncLog(`MESH-HEAL-WAIT f=${_frameNum} slot=${info.slot} sid=${sid}: the lower slot offers`);
-        // An offer of this page's own goes with its connection.
-        if (p.isInitiator && decided.some((command) => command.type === 'close')) {
+        if (p.isInitiator) {
           try {
             p.pc.close();
           } catch (_) {}
         }
-        // The machine has been told (decideHeal): the engine's own drop
-        // handling only, not handlePeerDisconnect's driver frame.
         if (!p.reconnecting) _handlePeerDisconnect(sid, p);
       }
     }
@@ -8613,11 +6158,6 @@
       const shouldHoldForLateJoin = !_lateJoin && !_isSpectator && _isValidPlayerSlot(p.slot) && (held || leftOut);
 
       const key = _peerKey(p.socketId);
-      // The machine for this slot is told the roster lists them.
-      if (_lateJoin && !_isSpectator) _peerDriver()?.joinedLate();
-      if (shouldHoldForLateJoin) _peerDriver()?.stopWatching(p.slot, key, 'held as a late joiner');
-      if (_peers[key]) _peerDriver()?.identify(key, p.slot);
-      const rosterFrame = _peerDriver()?.open(p.slot, key);
       if (_peers[key]) {
         _syncLog(`onUsersUpdated: peer ${key} (slot ${p.slot}) already exists, skipping`);
         _peers[key].slot = p.slot;
@@ -8626,7 +6166,6 @@
         } else if (_activeRoster?.has(p.slot)) {
           _clearPendingLateJoinPeer(key, p.slot, 'users-updated active roster');
         }
-        _peerDriver()?.close(rosterFrame, { type: 'roster' });
         continue;
       }
 
@@ -8635,21 +6174,6 @@
       // Socket.IO ID and the connection didn't survive — _rosterKey keeps a
       // live one). Clean up the old entry so _peers never has duplicate slots.
       if (p.slot !== null && p.slot !== undefined) {
-        const core = _meshCore();
-        if (core) {
-          const entries = Object.entries(_peers);
-          _meshCompare(
-            'stale-holders',
-            entries
-              .filter(([oldSid, oldPeer]) => oldSid !== p.socketId && oldPeer.slot === p.slot)
-              .map(([oldSid]) => oldSid),
-            core.staleHoldersOf(
-              entries.map(([key, held]) => ({ key, slot: held.slot ?? -1 })),
-              p.socketId,
-              p.slot,
-            ),
-          );
-        }
         for (const [oldSid, oldPeer] of Object.entries(_peers)) {
           if (oldSid !== p.socketId && oldPeer.slot === p.slot) {
             _syncLog(`onUsersUpdated: evicting zombie peer ${oldSid} (slot ${p.slot}) — replaced by ${p.socketId}`);
@@ -8679,23 +6203,10 @@
         reason = `slot comparison: ${_playerSlot} < ${p.slot} = ${shouldInitiate}`;
       }
       _syncLog(`onUsersUpdated: new peer ${p.socketId} slot=${p.slot}, initiate=${shouldInitiate} (${reason})`);
-      _meshCompare(
-        'should-initiate',
-        shouldInitiate,
-        _meshCore()?.shouldInitiate(
-          _isSpectator,
-          _lateJoin,
-          _phase === PHASE_RUNNING,
-          shouldHoldForLateJoin,
-          _playerSlot,
-          p.slot,
-        ) ?? shouldInitiate,
-      );
       if (shouldHoldForLateJoin) _markPendingLateJoinPeer(p.socketId, p.slot, 'users-updated running peer');
 
       createPeer(p.socketId, p.slot, shouldInitiate);
       if (shouldInitiate) sendOffer(p.socketId);
-      _peerDriver()?.close(rosterFrame, { type: 'roster' });
     }
     _tagPeerIdentities();
 
@@ -9128,9 +6639,7 @@
     if (peer.dc?.readyState === 'open') return;
     clearStartupConnectWatchdog(peer);
     peer._startupConnectTimer = setTimeout(() => {
-      const frame = _peerDriver()?.open(peer.slot, remoteSid);
       retryStartupConnection(remoteSid);
-      _peerDriver()?.close(frame, { type: 'deadline', deadline: 'startupAfter' });
     }, STARTUP_CONNECT_TIMEOUT_MS);
   };
 
@@ -9141,12 +6650,6 @@
     if (peer.dc?.readyState === 'open') return;
 
     const nextAttempt = (peer._startupConnectAttempt || 1) + 1;
-    _meshCompare(
-      'startup-attempt-left',
-      !(nextAttempt > STARTUP_CONNECT_MAX_ATTEMPTS),
-      _meshCore()?.hasAttemptLeft(nextAttempt - 1, STARTUP_CONNECT_MAX_ATTEMPTS) ??
-        !(nextAttempt > STARTUP_CONNECT_MAX_ATTEMPTS),
-    );
     if (nextAttempt > STARTUP_CONNECT_MAX_ATTEMPTS) {
       clearStartupConnectWatchdog(peer);
       _syncLog(
@@ -9192,17 +6695,7 @@
 
     const peerGuard = (p) => _peers[remoteSid] === p;
     KNShared.resetPeerConnection(peer, _getIceServers(), remoteSid, _signalSocket, peerGuard);
-    peer.pc.onconnectionstatechange = () => {
-      const s = peer.pc.connectionState;
-      _syncLog(`startup retry peer ${remoteSid} connection-state: ${s}`);
-      if (s === 'connecting') setStatus('Connecting to players...');
-      if (s === 'failed') {
-        const frame = _peerDriver()?.open(peer.slot, remoteSid);
-        const lost = peer.pc._knAttempt;
-        retryStartupConnection(remoteSid);
-        _peerDriver()?.close(frame, { type: 'lost', page: lost?.page ?? '', attempt: lost?.attempt ?? 0 });
-      }
-    };
+    attachConnectionStateHandler(remoteSid, peer, { label: 'startup retry peer' });
     createOutgoingPeerChannels(remoteSid, peer);
 
     try {
@@ -9211,6 +6704,100 @@
       _syncLog(`startup reconnect offer failed sid=${remoteSid}: ${err?.message || err}`);
       armStartupConnectWatchdog(remoteSid);
     }
+  };
+
+  const clearPeerReconnectTimers = (peer) => {
+    if (!peer) return;
+    if (peer._reconnectAttemptTimer) {
+      clearTimeout(peer._reconnectAttemptTimer);
+      peer._reconnectAttemptTimer = null;
+    }
+    if (peer._reconnectRetryDelayTimer) {
+      clearTimeout(peer._reconnectRetryDelayTimer);
+      peer._reconnectRetryDelayTimer = null;
+    }
+    if (peer._reconnectTimeout) {
+      clearTimeout(peer._reconnectTimeout);
+      peer._reconnectTimeout = null;
+    }
+    if (peer._disconnectTimer) {
+      clearTimeout(peer._disconnectTimer);
+      peer._disconnectTimer = null;
+    }
+  };
+
+  // Shared connectionState handler across createPeer, retryStartupConnection,
+  // attemptReconnect, and onWebRTCSignal (reconnect answerer) so post-reconnect
+  // PCs retain full disconnect/failure recovery for the rest of the match.
+  const attachConnectionStateHandler = (
+    remoteSid,
+    peer,
+    { label = 'peer', attempt = null, onReconnectFailed = null } = {},
+  ) => {
+    const pc = peer.pc;
+    const suffix = attempt !== null ? ` (attempt ${attempt})` : '';
+    pc.onconnectionstatechange = () => {
+      if (peer.pc !== pc) return;
+      const s = pc.connectionState;
+      _syncLog(`${label} ${remoteSid} connection-state: ${s}${suffix}`);
+      if (s === 'connecting') setStatus('Connecting to players...');
+      if (s === 'connected' || s === 'closed') {
+        if (peer._reconnectAttemptTimer) {
+          clearTimeout(peer._reconnectAttemptTimer);
+          peer._reconnectAttemptTimer = null;
+        }
+      }
+      if (s === 'connected') {
+        if (peer._disconnectTimer) {
+          clearTimeout(peer._disconnectTimer);
+          peer._disconnectTimer = null;
+          _syncLog(`peer ${remoteSid} reconnected (ICE recovery)`);
+          setStatus('Connected -- game on!');
+          _startTime = performance.now();
+          _consecutiveResyncs = 0;
+          _syncCheckInterval = _syncBaseInterval;
+        }
+      }
+      if (s === 'failed') {
+        if (peer._reconnectAttemptTimer) {
+          clearTimeout(peer._reconnectAttemptTimer);
+          peer._reconnectAttemptTimer = null;
+        }
+        if (peer._disconnectTimer) {
+          clearTimeout(peer._disconnectTimer);
+          peer._disconnectTimer = null;
+        }
+        if (_peers[remoteSid] !== peer) return;
+        if (_inStartupConnect() && peer.isInitiator) {
+          _syncLog(`startup peer ${remoteSid} failed before the match runs — retrying`);
+          retryStartupConnection(remoteSid);
+          return;
+        }
+        if (peer.reconnecting && onReconnectFailed) {
+          _syncLog(`reconnect PC failed for ${remoteSid}${suffix}`);
+          onReconnectFailed();
+          return;
+        }
+        _syncLog(`WEBRTC-FAILED slot=${peer.slot} sid=${remoteSid} — PeerConnection terminal failure`);
+        KNEvent('webrtc-fail', 'Peer connection failed', { slot: peer.slot, remoteSid });
+        handlePeerDisconnect(remoteSid);
+      }
+      if (s === 'disconnected') {
+        if (_peers[remoteSid] !== peer) return;
+        if (!peer._disconnectTimer) {
+          setStatus('Connection unstable — standing by...');
+          peer._disconnectTimer = setTimeout(() => {
+            peer._disconnectTimer = null;
+            if (_peers[remoteSid] !== peer || peer.pc !== pc) return;
+            const currentState = pc.connectionState;
+            if (currentState === 'disconnected' || currentState === 'failed') {
+              _syncLog(`peer ${remoteSid} disconnect grace expired (was ${currentState})`);
+              handlePeerDisconnect(remoteSid);
+            }
+          }, 3000); // 3s grace — allow ICE recovery on WiFi blips
+        }
+      }
+    };
   };
 
   const createPeer = (remoteSid, remoteSlot, isInitiator) => {
@@ -9223,67 +6810,9 @@
     peer.isInitiator = !!isInitiator;
     peer.startupReconnecting = false;
     peer._startupConnectAttempt = isInitiator ? 1 : 0;
+    peer.rbTransport = null;
 
-    peer.pc.onconnectionstatechange = () => {
-      const s = peer.pc.connectionState;
-      _syncLog(`peer ${remoteSid} connection-state: ${s}`);
-      if (s === 'connecting') setStatus('Connecting to players...');
-      if (s === 'connected') {
-        // Clear any pending disconnect grace timer — connection recovered
-        if (peer._disconnectTimer) {
-          clearTimeout(peer._disconnectTimer);
-          peer._disconnectTimer = null;
-          _syncLog(`peer ${remoteSid} reconnected (ICE recovery)`);
-          setStatus('Connected -- game on!');
-          _startTime = performance.now();
-          // Reset sync backoff so next desync check happens within ~1s
-          // (connection hiccup likely caused a desync — don't wait 30s)
-          _consecutiveResyncs = 0;
-          _syncCheckInterval = _syncBaseInterval;
-          // Discard any proactive state buffered before the reconnect — it was
-          // captured on the old network path and may be inconsistent post-ICE-restart.
-        }
-      }
-      if (s === 'failed') {
-        if (_inStartupConnect() && peer.isInitiator) {
-          _syncLog(`startup peer ${remoteSid} failed before the match runs — retrying`);
-          const frame = _peerDriver()?.open(peer.slot, remoteSid);
-          const lost = peer.pc._knAttempt;
-          retryStartupConnection(remoteSid);
-          _peerDriver()?.close(frame, { type: 'lost', page: lost?.page ?? '', attempt: lost?.attempt ?? 0 });
-          return;
-        }
-        // Failed is terminal — disconnect immediately
-        _syncLog(`WEBRTC-FAILED slot=${peer.slot} sid=${remoteSid} — PeerConnection terminal failure`);
-        KNEvent('webrtc-fail', 'Peer connection failed', { slot: peer.slot, remoteSid });
-        if (peer._disconnectTimer) {
-          clearTimeout(peer._disconnectTimer);
-          peer._disconnectTimer = null;
-        }
-        if (_peers[remoteSid] !== peer) return;
-        // handlePeerDisconnect will attempt reconnect if game is running
-        handlePeerDisconnect(remoteSid);
-      }
-      if (s === 'disconnected') {
-        // Disconnected is recoverable — give ICE time to reconnect (mobile-friendly)
-        if (_peers[remoteSid] !== peer) return;
-        if (!peer._disconnectTimer) {
-          setStatus('Connection unstable — standing by...');
-          peer._disconnectTimer = setTimeout(() => {
-            peer._disconnectTimer = null;
-            // Still disconnected or failed after grace period — give up
-            const currentState = peer.pc.connectionState;
-            if (currentState === 'disconnected' || currentState === 'failed') {
-              _syncLog(`peer ${remoteSid} disconnect grace expired (was ${currentState})`);
-              if (_peers[remoteSid] !== peer) return;
-              // Don't show "lost" — handlePeerDisconnect will attempt reconnect
-              // and show the appropriate "reconnecting..." status
-              handlePeerDisconnect(remoteSid);
-            }
-          }, 3000); // 3s grace — allow ICE recovery on WiFi blips
-        }
-      }
-    };
+    attachConnectionStateHandler(remoteSid, peer, { label: 'peer' });
 
     // Spectators: listen for incoming video tracks from host
     if (_isSpectator || (remoteSlot === 0 && _playerSlot === null)) {
@@ -9345,53 +6874,9 @@
         `attempt=${signalAttempt ? `${signalAttempt.page}#${signalAttempt.attempt}` : 'none'}`,
     );
 
-    // The machine for this player is handed the same signal once the code
-    // below has decided what to do with it (before its first await). A signal
-    // that names no attempt comes from a page from before attemptId: that
-    // player is left to the engine from then on.
-    const signalUnderEarlierId = key !== senderSid;
-    let signalFrame = sigType === 'other' ? null : _peerDriver()?.open(_slotOfKey(key), key);
-    let signalEvent = null;
-    const signalDone = () => {
-      if (!signalFrame) return;
-      const frame = signalFrame;
-      signalFrame = null;
-      _peerDriver()?.close(frame, signalEvent);
-    };
-    if (signalFrame && !signalAttempt) {
-      _peerDriver()?.stopWatching(_slotOfKey(key), key, `their page sends no attempt id (${sigType})`);
-    } else if (signalFrame && _isPeerPendingLateJoin(key)) {
-      _peerDriver()?.stopWatching(_slotOfKey(key), key, 'a late joiner');
-    } else if (signalAttempt && sigType === 'offer') {
-      const mode = !data.reconnect
-        ? 'first'
-        : data.startupReconnect || _phase < PHASE_GAME_STARTED
-          ? 'startup'
-          : 'reconnect';
-      signalEvent = { type: 'offer', ...signalAttempt, mode, underEarlierId: signalUnderEarlierId };
-    } else if (signalAttempt) {
-      signalEvent = { type: sigType, ...signalAttempt };
-    }
-
     // A fresh offer from a player whose connection was kept across their
     // Socket.IO reconnect means their page reloaded: that connection is a
     // leftover. Drop it, then let the roster set them up as a new peer.
-    // Observing: the step the code below takes first with this signal,
-    // compared with the proved rule's answer for the same table.
-    {
-      const fresh = !!data.offer && !data.reconnect && key !== senderSid;
-      const hasEntry = !!_peers[key];
-      let engineStep;
-      if (fresh) engineStep = 'replaceKept';
-      else if (data.offer && !hasEntry) engineStep = 'create';
-      else if (!hasEntry) engineStep = 'drop';
-      else engineStep = data.offer && data.reconnect ? 'reset' : 'apply';
-      _meshCompare(
-        'signal',
-        engineStep,
-        _meshCore()?.signalDisposition(!!data.offer, !!data.reconnect, key !== senderSid, hasEntry) ?? engineStep,
-      );
-    }
     if (data.offer && !data.reconnect && key !== senderSid) {
       _syncLog(`onWebRTCSignal: fresh offer from ${senderSid} — dropping kept connection ${key}`);
       _evictPeer(key, 'replaced-by-new-page');
@@ -9409,8 +6894,29 @@
     let peer = _peers[key];
     if (!peer) {
       _syncLog(`onWebRTCSignal: no peer for ${key}, dropping ${sigType}`);
-      signalDone();
       return;
+    }
+
+    // H15: Enforce attemptId so stale offers/answers/candidates from superseded
+    // reconnect attempts cannot corrupt the active PeerConnection.
+    if (sigType !== 'other') {
+      const heldAttempt = peer.pc?._knAttempt ?? null;
+      const ok = _signalApplies(sigType, {
+        awaitingAnswer: peer.pc?.signalingState === 'have-local-offer',
+        held: heldAttempt,
+        incoming: signalAttempt,
+      });
+      if (!ok) {
+        if (sigType !== 'candidate') {
+          _syncLog(
+            `onWebRTCSignal: dropped stale ${sigType} from ${senderSid} ` +
+              `(incoming=${signalAttempt ? `${signalAttempt.page}#${signalAttempt.attempt}` : 'none'} ` +
+              `held=${heldAttempt ? `${heldAttempt.page}#${heldAttempt.attempt}` : 'none'} ` +
+              `state=${peer.pc?.signalingState ?? 'none'})`,
+          );
+        }
+        return;
+      }
     }
 
     try {
@@ -9426,30 +6932,29 @@
           existingPeer.reconnecting = !startupReconnect;
           existingPeer.startupReconnecting = startupReconnect;
 
+          if (existingPeer._reconnectAttemptTimer) {
+            clearTimeout(existingPeer._reconnectAttemptTimer);
+            existingPeer._reconnectAttemptTimer = null;
+          }
           const peerGuard = (p) => _peers[key] === p;
           KNShared.resetPeerConnection(existingPeer, _getIceServers(), key, _signalSocket, peerGuard);
           existingPeer.ready = false;
           existingPeer.emuReady = false;
 
-          // Timeout: if reconnect doesn't reach 'connected' within 10s, close and retry
-          let _reconnectTimer = setTimeout(() => {
-            const state = existingPeer.pc.connectionState;
-            const frame = _peerDriver()?.open(existingPeer.slot, key);
+          const reconnectPc = existingPeer.pc;
+          // Timeout: if reconnect doesn't reach 'connected' within 10s, close stale PC
+          existingPeer._reconnectAttemptTimer = setTimeout(() => {
+            existingPeer._reconnectAttemptTimer = null;
+            if (_peers[key] !== existingPeer || existingPeer.pc !== reconnectPc) return;
+            const state = reconnectPc.connectionState;
             if (state !== 'connected') {
               _syncLog(`reconnect timeout (state=${state}) — closing stale PC for ${senderSid}`);
               try {
-                existingPeer.pc.close();
+                reconnectPc.close();
               } catch (_) {}
             }
-            _peerDriver()?.close(frame, { type: 'deadline', deadline: 'answerAfter' });
           }, 10000);
-          existingPeer.pc.onconnectionstatechange = () => {
-            const s = existingPeer.pc.connectionState;
-            _syncLog(`reconnect peer ${senderSid} connection-state: ${s}`);
-            if (s === 'connected' || s === 'failed' || s === 'closed') {
-              clearTimeout(_reconnectTimer);
-            }
-          };
+          attachConnectionStateHandler(key, existingPeer, { label: 'reconnect peer' });
           installPeerDataChannelHandlers(key, existingPeer);
 
           peer = existingPeer;
@@ -9459,21 +6964,16 @@
         if (peer.slot === 0) _armHostAnswerDeadline(STARTUP_HOST_AFTER_OFFER_MS, "the host's latest offer");
         // The connection now belongs to this offer's attempt (none from an old page).
         peer.pc._knAttempt = signalAttempt;
-        signalDone();
         await peer.pc.setRemoteDescription(new RTCSessionDescription(data.offer));
         await KNShared.drainCandidates(peer);
         await KNShared.createAndSendAnswer(peer.pc, _signalSocket, key, peer.pc._knAttempt);
       } else if (data.answer) {
-        signalDone();
         await peer.pc.setRemoteDescription(new RTCSessionDescription(data.answer));
         await KNShared.drainCandidates(peer);
       } else if (data.candidate) {
-        signalDone();
         await KNShared.addBufferedCandidate(peer, data.candidate);
       }
-      signalDone();
     } catch (err) {
-      signalDone();
       _syncLog(`WebRTC signal error: ${err.message || err}`);
       setStatus(`WebRTC error: ${err.message || err}`);
     }
@@ -9506,12 +7006,9 @@
     // While a catch-up runs, the frame counter is behind the frame the
     // guest is going back to, and the peers' inputs are for that one.
     const recvBound = Math.max(_frameNum, _catchUpTo);
-    if (
-      !Number.isFinite(recvFrame) ||
-      recvFrame < 0 ||
-      recvFrame < _frameNum - INPUT_PAST_WINDOW_FRAMES ||
-      recvFrame > recvBound + DELAY_FRAMES + INPUT_FUTURE_MARGIN_FRAMES
-    ) {
+    const pastBound = _frameNum - INPUT_PAST_WINDOW_FRAMES;
+    const futureBound = recvBound + DELAY_FRAMES + INPUT_FUTURE_MARGIN_FRAMES;
+    if (!Number.isFinite(recvFrame) || recvFrame < 0 || recvFrame < pastBound || recvFrame > futureBound) {
       const oor = (_inputOorLog[peer.slot] ??= { at: -Infinity, dropped: 0 });
       oor.dropped++;
       const oorNow = performance.now();
@@ -9587,7 +7084,16 @@
     // error-correction sense.
     if (decoded.redundant && decoded.redundant.length > 0) {
       for (const r of decoded.redundant) {
-        if (r.frame < admissionFloor) continue;
+        if (
+          !Number.isFinite(r.frame) ||
+          r.frame < 0 ||
+          r.frame < admissionFloor ||
+          r.frame < pastBound ||
+          r.frame > futureBound ||
+          r.frame >= recvFrame
+        ) {
+          continue;
+        }
         const redundantInput = {
           buttons: r.buttons,
           lx: r.lx,
@@ -9767,9 +7273,9 @@
       const peer = _peers[remoteSid];
       if (peer && peer.rbDc === ch) {
         resetPeerRollbackTransport(peer, remoteSid, 'rb-dc-close');
-        if (_rbTransport === 'unreliable') {
-          _syncLog(`DC-FALLBACK reason=rb-dc-close sid=${remoteSid} — inputs now via primary channel`);
-          _switchInputsToReliable('rb-dc-close');
+        if (_effectivePeerTransport(peer) === 'unreliable') {
+          _syncLog(`DC-FALLBACK reason=rb-dc-close sid=${remoteSid} — peer inputs now via primary channel`);
+          _switchPeerInputsToReliable(remoteSid, peer, 'rb-dc-close');
         }
       }
       _syncLog(`rb-input DC closed sid=${remoteSid}`);
@@ -9800,8 +7306,6 @@
     const onOpen = () => {
       const peer = _peers[remoteSid];
       if (!peer) return;
-      const openedAttempt = ch._knPc?._knAttempt;
-      const openedFrame = _peerDriver()?.open(peer.slot, remoteSid);
       const known = _knownPlayers[remoteSid];
       const peerName = known ? known.playerName : `P${(peer.slot ?? 0) + 1}`;
       _syncLog(`DC open with ${remoteSid} slot: ${peer.slot} ${peerName}`);
@@ -9838,23 +7342,18 @@
       // Opening a late joiner's channel is not an in-place reconnect.
       // The host's pending serve remains until the normal admission path.
       const lateJoinDc =
-        !RB_WORKER_COPROC &&
         _phase === PHASE_RUNNING &&
         !_lateJoin &&
         _isValidPlayerSlot(peer.slot) &&
         (_observeLateJoinDcOpen(peer.slot) || _isPeerPendingLateJoin(remoteSid, peer));
       if (lateJoinDc && peer.reconnecting) {
-        if (peer._reconnectTimeout) clearTimeout(peer._reconnectTimeout);
-        peer._reconnectTimeout = null;
+        clearPeerReconnectTimers(peer);
         peer.reconnecting = false;
         _config?.onReconnecting?.(remoteSid, false);
       }
       // If this is a reconnect, clear reconnecting state and resync
       if (peer.reconnecting) {
-        if (peer._reconnectTimeout) {
-          clearTimeout(peer._reconnectTimeout);
-          peer._reconnectTimeout = null;
-        }
+        clearPeerReconnectTimers(peer);
         peer.reconnecting = false;
         // P0-1 funnel: emit peer_reconnected from the host only (same rationale
         // as peer_left — single authoritative source, slot attributed via meta).
@@ -9978,10 +7477,6 @@
         _resyncAfterLostHost('host channel open');
       }
 
-      if (!openedAttempt) {
-        _peerDriver()?.stopWatching(peer.slot, remoteSid, 'a channel opened on a connection with no attempt id');
-      }
-      _peerDriver()?.close(openedFrame, openedAttempt ? { type: 'opened', ...openedAttempt } : null);
       if (_phase < PHASE_GAME_STARTED) startGameSequence();
     };
     ch.onopen = onOpen;
@@ -10118,7 +7613,7 @@
           return;
         }
         if (e.data.startsWith('roster:')) {
-          if (!RB_WORKER_COPROC && (peer.slot !== 0 || peer.dc !== ch)) return;
+          if (peer.slot !== 0 || peer.dc !== ch) return;
           const parts = e.data.split(':');
           const rosterFrame = parseInt(parts[1], 10);
           const slots = parts[2] ? parts[2].split(',').map(Number) : [];
@@ -10263,17 +7758,19 @@
         }
         // Rollback state checksum verification
         if (e.data.startsWith('rb-check:')) {
-          // Store peer's hash — compare when we reach the same frame
+          // Store peer's hash keyed by slot:frame so 3-4P peers never collide
           // Format: rb-check:frame:gpHash:gameHash (gameHash added for full state detection)
           const parts = e.data.split(':');
           const checkFrame = parseInt(parts[1], 10);
           const peerHash = parseInt(parts[2], 10);
           const peerGameHash = parts.length > 3 ? parseInt(parts[3], 10) : null;
+          if (!peerHash) return;
+          const checkKey = `${peer.slot}:${checkFrame}`;
           if (!window._rbPendingChecks) window._rbPendingChecks = {};
-          window._rbPendingChecks[checkFrame] = peerHash;
+          window._rbPendingChecks[checkKey] = peerHash;
           if (peerGameHash !== null) {
             if (!window._rbPendingGameChecks) window._rbPendingGameChecks = {};
-            window._rbPendingGameChecks[checkFrame] = peerGameHash;
+            window._rbPendingGameChecks[checkKey] = peerGameHash;
           }
           return;
         }
@@ -10285,7 +7782,7 @@
           const checkFrame = parseInt(e.data.slice(firstColon + 1, secondColon), 10);
           const peerBlocksHex = e.data.slice(secondColon + 1);
           if (!window._rbPendingBlocks) window._rbPendingBlocks = {};
-          window._rbPendingBlocks[checkFrame] = peerBlocksHex;
+          window._rbPendingBlocks[`${peer.slot}:${checkFrame}`] = peerBlocksHex;
           return;
         }
         if (e.data.startsWith('rb-subhash:')) {
@@ -10298,7 +7795,7 @@
             const subRi = parseInt(parts[2], 10);
             const subCsv = parts.slice(3).join(':');
             if (!window._rbPendingSubHashes) window._rbPendingSubHashes = {};
-            window._rbPendingSubHashes[`${subFrame}:${subRi}`] = subCsv;
+            window._rbPendingSubHashes[`${peer.slot}:${subFrame}:${subRi}`] = subCsv;
           }
           return;
         }
@@ -10314,7 +7811,7 @@
           const checkFrame = parseInt(e.data.slice(firstColon + 1, secondColon), 10);
           const peerRegionsCsv = e.data.slice(secondColon + 1);
           if (!window._rbPendingRegions) window._rbPendingRegions = {};
-          window._rbPendingRegions[checkFrame] = peerRegionsCsv;
+          window._rbPendingRegions[`${peer.slot}:${checkFrame}`] = peerRegionsCsv;
           return;
         }
         // Host-authoritative delay for rollback mode.
@@ -10387,69 +7884,6 @@
           _rbTransport = mode === 'unreliable' ? 'unreliable' : 'reliable';
           _syncLog(`rb-transport: host=${mode} adopted=${_rbTransport}`);
           return;
-        }
-        // State sync: hash check from host
-        // IMPORTANT: only compare when we're at the SAME frame as the host.
-        // Comparing at different frames always shows a diff (not a real desync).
-        if (e.data.startsWith('sync-hash:')) {
-          if (peer.slot !== 0) return;
-          if (_pendingResyncState) return;
-          const parts = e.data.split(':');
-          const syncFrame = parseInt(parts[1], 10);
-          // Parse RDRAM hash from host
-          const hostHash = parseInt(parts[2], 10);
-          if (!hostHash) return;
-
-          // ── RDRAM anchor hash comparison ──────────────────────────────
-          // Reliable with AI DMA determinism fix. The float that caused
-          // false positives is now integer-only arithmetic.
-          const gMod = window.EJS_emulator?.gameManager?.Module;
-          if (!_hasKnSync && gMod?._kn_sync_hash && gMod?._kn_sync_read && gMod?._kn_sync_write) {
-            _hasKnSync = true;
-            _syncLog('C-level sync available [lazy-guest]');
-          }
-          if (!_hasKnSync || !gMod?._kn_sync_hash) return;
-
-          const guestHash = gMod._kn_sync_hash();
-          if (guestHash === hostHash) {
-            _consecutiveResyncs = 0;
-            _syncMismatchStreak = 0;
-            if (_frameNum % (_syncCheckInterval * 10) === 0) {
-              const eqHash = gMod._kn_eventqueue_hash?.() ?? 0;
-              _syncLog(`sync OK frame=${syncFrame} hash=${hostHash} eq=${(eqHash >>> 0).toString(16)}`);
-            }
-            return;
-          }
-          const eqHashMM = gMod._kn_eventqueue_hash?.() ?? 0;
-          _syncLog(
-            `RDRAM-DESYNC frame=${syncFrame} local=${guestHash} host=${hostHash} eq=${(eqHashMM >>> 0).toString(16)} myFrame=${_frameNum}`,
-          );
-          KNState.sessionStats.desyncs++;
-          _syncMismatchStreak++;
-          const now2 = performance.now();
-          const cooldownElapsed = now2 - _lastResyncTime;
-          if (!_resyncRequestInFlight && cooldownElapsed > _resyncCooldownMs()) {
-            _lastResyncTime = now2;
-            const _coordTarget = _frameNum + SYNC_COORD_DELTA;
-            const _desyncRequestId = _beginResyncRequest(_coordTarget);
-            _syncTargetFrame = _coordTarget;
-            _syncTargetDeadlineAt = performance.now() + SYNC_COORD_TIMEOUT_MS; // I1 (MF3)
-            _syncLog(
-              `sending sync-request-full-at:${_coordTarget} (RDRAM desync, cooldown=${Math.round(cooldownElapsed)}ms)`,
-            );
-            try {
-              _sendResyncRequest(peer.dc, _desyncRequestId, `sync-request-full-at:${_coordTarget}`);
-            } catch (e2) {
-              _syncLog(`sync-request send failed: ${e2}`);
-              _resyncRequestInFlight = false;
-              _syncTargetFrame = -1;
-              _syncTargetDeadlineAt = 0;
-            }
-          } else {
-            _syncLog(
-              `RDRAM-DESYNC but blocked: inFlight=${_resyncRequestInFlight} cooldown=${Math.round(cooldownElapsed)}ms/${_resyncCooldownMs()}ms`,
-            );
-          }
         }
         // State sync: the number of the request that follows on this channel.
         if (e.data.startsWith('sync-request-id:')) {
@@ -10614,23 +8048,7 @@
           );
           return;
         }
-        // Guest: incoming state transfer header
-        if (e.data.startsWith('sync-start:')) {
-          const parts = e.data.split(':');
-          _syncFrame = parseInt(parts[1], 10);
-          _syncExpected = parseInt(parts[2], 10);
-          _syncIsFull = parts[3] === '1';
-          _syncIsProactive = parts[4] === '1';
-          _syncIsRegions = false;
-          _syncRecoveryId = recoveryIdNext;
-          recoveryIdNext = 0;
-          _syncExtras = extrasNext;
-          extrasNext = null;
-          _syncAnswerFor = syncAnswerIdNext;
-          syncAnswerIdNext = 0;
-          _syncChunks = [];
-          _syncLastChunkProgressLogAt = 0;
-          _syncChunkSessionId++;
+        const armSyncChunkDeadline = () => {
           if (_syncChunkTimeoutTimer) clearTimeout(_syncChunkTimeoutTimer);
           const sessionId = _syncChunkSessionId;
           const transferAnswers = _syncAnswerFor;
@@ -10664,6 +8082,25 @@
             _syncChunkTimeoutTimer = setTimeout(onChunkDeadline, SYNC_CHUNK_TIMEOUT_MS);
           };
           _rearmSyncChunkDeadline();
+        };
+        // Guest: incoming state transfer header
+        if (e.data.startsWith('sync-start:')) {
+          const parts = e.data.split(':');
+          _syncFrame = parseInt(parts[1], 10);
+          _syncExpected = parseInt(parts[2], 10);
+          _syncIsFull = parts[3] === '1';
+          _syncIsProactive = parts[4] === '1';
+          _syncIsRegions = false;
+          _syncRecoveryId = recoveryIdNext;
+          recoveryIdNext = 0;
+          _syncExtras = extrasNext;
+          extrasNext = null;
+          _syncAnswerFor = syncAnswerIdNext;
+          syncAnswerIdNext = 0;
+          _syncChunks = [];
+          _syncLastChunkProgressLogAt = 0;
+          _syncChunkSessionId++;
+          armSyncChunkDeadline();
           _syncLog(
             `sync-start received: frame=${_syncFrame} expected=${_syncExpected} full=${_syncIsFull} proactive=${_syncIsProactive}`,
           );
@@ -10686,7 +8123,7 @@
           _syncChunks = [];
           _syncLastChunkProgressLogAt = 0;
           _syncChunkSessionId++;
-          _rearmSyncChunkDeadline = null;
+          armSyncChunkDeadline();
           _syncLog(`sync-regions-start received: frame=${_syncFrame} expected=${_syncExpected}`);
           return;
         }
@@ -10788,53 +8225,18 @@
    * @param {string} [opts.sid] - socket.io sid to filter scheduled syncs
    */
   const resetPeerState = (slot, reason, opts = {}) => {
-    _peerDriver()?.peerReset(slot, opts.sid ?? null);
-    if (slot === null || slot === undefined) return;
-    _clearPendingLateJoinPeer(opts.sid || null, slot, reason);
-    // A player that comes back is measured from its next start step.
-    _startSteps.delete(slot);
-    // A channel kept open for a left-out player's word is gone.
-    if (opts.sid) _endKeptOpen(opts.sid);
-    // A joiner that was being served is gone: the pause is not kept for it.
-    // The resume broadcasts the roster, and the caller has yet to drop this
-    // peer from `_peers`: done now, the roster would list the joiner as a
-    // player for one message. It goes out once the caller has finished.
+    // Clean up sid-keyed and peer-object state even when slot is null/undefined
+    // (spectators or peers not yet assigned a slot) so nothing leaks across resets.
     if (opts.sid) {
+      _endKeptOpen(opts.sid);
       _lateJoinReadyHandled.delete(opts.sid);
       _lateJoinStateSent.delete(opts.sid);
       _pendingLateJoinReadySids.delete(opts.sid);
       _lateJoinOfferedDelay.delete(opts.sid);
-    }
-    if (opts.sid && _lateJoinServing.delete(opts.sid) && _runSubstate === RUN_LATE_JOIN_PAUSE) {
-      const leftSid = opts.sid;
-      queueMicrotask(() => _endLateJoinPauseIfNoneServed(`${reason} for ${leftSid}`));
-    }
-
-    // Slot-indexed globals. A transport reset does not change host admission.
-    const inputWindow = _lateJoinInputWindows.get(slot);
-    if (inputWindow) inputWindow.primed = false;
-    _clearSlotInputState(slot);
-    delete _peerLastAdvanceTime[slot];
-    delete _peerPhantom[slot];
-    delete _inputLateLogTime[slot];
-    delete _auditLastRemote[slot];
-
-    // Per-peer-object ack state
-    if (opts.peer) {
-      opts.peer.lastAckFromPeer = -1;
-      opts.peer.lastFrameFromPeer = -1;
-      opts.peer.lastAckAdvanceTime = 0;
-    }
-
-    // What this guest learned about the host's answers: the host that comes
-    // back may be on another version.
-    if (slot === 0) _hostNumbersAnswers = false;
-
-    // Shared queues — filter out entries for this slot/sid
-    for (let i = _pendingCInputs.length - 1; i >= 0; i--) {
-      if (_pendingCInputs[i].slot === slot) _pendingCInputs.splice(i, 1);
-    }
-    if (opts.sid) {
+      if (_lateJoinServing.delete(opts.sid) && _runSubstate === RUN_LATE_JOIN_PAUSE) {
+        const leftSid = opts.sid;
+        queueMicrotask(() => _endLateJoinPauseIfNoneServed(`${reason} for ${leftSid}`));
+      }
       _scheduledSyncRequests = _scheduledSyncRequests.filter((r) => r.targetSid !== opts.sid);
       _followUpWatches.delete(opts.sid);
       _directAnswerNewest.delete(opts.sid);
@@ -10848,6 +8250,37 @@
       _syncQueueGen[opts.sid] = (_syncQueueGen[opts.sid] || 0) + 1;
       delete _syncSendChains[opts.sid];
       delete _syncChainMovedAt[opts.sid];
+      if (typeof _dcBufferStaleStreak !== 'undefined') delete _dcBufferStaleStreak[opts.sid];
+    }
+    if (opts.peer) {
+      if (typeof clearPeerReconnectTimers === 'function') clearPeerReconnectTimers(opts.peer);
+      opts.peer.lastAckFromPeer = -1;
+      opts.peer.lastFrameFromPeer = -1;
+      opts.peer.lastAckAdvanceTime = 0;
+      opts.peer.rbTransport = null;
+    }
+    if (slot === null || slot === undefined) return;
+    _clearPendingLateJoinPeer(opts.sid || null, slot, reason);
+    // A player that comes back is measured from its next start step.
+    _startSteps.delete(slot);
+
+    // Slot-indexed globals. A transport reset does not change host admission.
+    const inputWindow = _lateJoinInputWindows.get(slot);
+    if (inputWindow) inputWindow.primed = false;
+    _clearSlotInputState(slot);
+    delete _peerLastAdvanceTime[slot];
+    delete _peerPhantom[slot];
+    delete _inputLateLogTime[slot];
+    delete _auditLastRemote[slot];
+    if (typeof _menuStartReadyPeers !== 'undefined') delete _menuStartReadyPeers[slot];
+
+    // What this guest learned about the host's answers: the host that comes
+    // back may be on another version.
+    if (slot === 0) _hostNumbersAnswers = false;
+
+    // Shared queues — filter out entries for this slot
+    for (let i = _pendingCInputs.length - 1; i >= 0; i--) {
+      if (_pendingCInputs[i].slot === slot) _pendingCInputs.splice(i, 1);
     }
 
     // Stall tracking — if we were stalled waiting on this slot's apply
@@ -10871,27 +8304,15 @@
 
   // -- Peer disconnect (drop handling) ---------------------------------------
 
-  // `lostAttempt`: the attempt of the connection found lost (observing only).
   const handlePeerDisconnect = (remoteSid, lostAttempt = _peers[remoteSid]?.pc?._knAttempt) => {
     const peer = _peers[remoteSid];
     if (!peer) return;
+    void lostAttempt;
     if (peer.slot === 0 && _playerSlot !== 0 && (_awaitingLateJoinState || _isApplyingLateJoinState)) {
       _lateJoinLostHost = true;
       _syncLog('late-join: lost the channel to the host before loading; a resync follows the load');
     }
-    // The machine does not cover a late joiner: that player is left alone.
-    if (_isPeerPendingLateJoin(remoteSid, peer)) _peerDriver()?.stopWatching(peer.slot, remoteSid, 'a late joiner');
-    const frame = _peerDriver()?.open(peer.slot, remoteSid);
-    try {
-      _handlePeerDisconnect(remoteSid, peer);
-    } finally {
-      _peerDriver()?.close(
-        frame,
-        peer._intentionalLeave
-          ? { type: 'left' }
-          : { type: 'lost', page: lostAttempt?.page ?? '', attempt: lostAttempt?.attempt ?? 0 },
-      );
-    }
+    _handlePeerDisconnect(remoteSid, peer);
     // A guest that lost its channel to the host before its match runs: its
     // deadline on the host runs again (specs/start_group.qnt,
     // GUEST_DEADLINE_ON_LOSS).
@@ -10904,28 +8325,13 @@
       peer._disconnectTimer = null;
     }
 
-    // Observing: what the proved rule would do with this lost connection,
-    // compared with the branch taken below.
-    const provedDisposition = _meshCore()?.disconnectDisposition(
-      _inStartupConnect(),
-      !!peer.isInitiator,
-      !!peer._intentionalLeave,
-      _isPeerPendingLateJoin(remoteSid, peer),
-      _phase === PHASE_RUNNING,
-    );
-    const observeDisposition = (taken) => {
-      if (provedDisposition !== undefined) _meshCompare('disconnect', taken, provedDisposition);
-    };
-
     if (_inStartupConnect() && peer.isInitiator && !peer._intentionalLeave) {
-      observeDisposition('retryStartup');
       _syncLog(`startup peer ${remoteSid} disconnected before the match runs — retrying`);
       retryStartupConnection(remoteSid);
       return;
     }
 
     if (_isPeerPendingLateJoin(remoteSid, peer)) {
-      observeDisposition('hardDisconnect');
       _syncLog(`pending late-join peer ${remoteSid} disconnected before activation`);
       // A player the host left out of the start whose page restarts to join
       // late has not gone: nobody is told it dropped.
@@ -10935,7 +8341,9 @@
 
     // If game is running and not an intentional leave, attempt reconnect
     if (_phase === PHASE_RUNNING && !peer._intentionalLeave) {
-      observeDisposition('reconnect');
+      // H16: Prevent double-entry when pc.failed and dc.close fire back-to-back
+      // (would overwrite peer._reconnectTimeout and launch duplicate reconnects).
+      if (peer.reconnecting) return;
       _syncLog(`peer ${remoteSid} DC died — attempting reconnect`);
 
       // Zero their input but keep peer in _peers
@@ -10959,18 +8367,17 @@
       }
 
       // 45-second timeout — give up and hard disconnect (allows up to 3 retry attempts)
+      if (peer._reconnectTimeout) clearTimeout(peer._reconnectTimeout);
       peer._reconnectTimeout = setTimeout(() => {
+        peer._reconnectTimeout = null;
         if (!_peers[remoteSid] || !_peers[remoteSid].reconnecting) return;
         _syncLog(`reconnect timeout for ${remoteSid} after ${peer._reconnectAttempts || 1} attempts`);
-        const frame = _peerDriver()?.open(peer.slot, remoteSid);
         hardDisconnectPeer(remoteSid);
-        _peerDriver()?.close(frame, { type: 'deadline', deadline: 'giveUpAfter' });
       }, 45000);
 
       return;
     }
 
-    observeDisposition('hardDisconnect');
     hardDisconnectPeer(remoteSid);
   };
 
@@ -10988,10 +8395,7 @@
       } catch (_) {}
     }
     clearStartupConnectWatchdog(peer);
-    if (peer._reconnectTimeout) {
-      clearTimeout(peer._reconnectTimeout);
-      peer._reconnectTimeout = null;
-    }
+    clearPeerReconnectTimers(peer);
 
     if (peer.slot !== null && peer.slot !== undefined) {
       try {
@@ -11008,6 +8412,8 @@
         resetPeerState(peer.slot, 'hard-disconnect-non-host', { peer, sid: remoteSid });
         if (startedBefore) _peerInputStarted[peer.slot] = startedBefore;
       }
+    } else {
+      resetPeerState(null, 'hard-disconnect', { peer, sid: remoteSid });
     }
 
     const _leftSlot = peer.slot;
@@ -11057,6 +8463,14 @@
     const peer = _peers[remoteSid];
     if (!peer || !peer.reconnecting) return;
     peer._reconnectAttempts = attempt;
+    if (peer._reconnectAttemptTimer) {
+      clearTimeout(peer._reconnectAttemptTimer);
+      peer._reconnectAttemptTimer = null;
+    }
+    if (peer._reconnectRetryDelayTimer) {
+      clearTimeout(peer._reconnectRetryDelayTimer);
+      peer._reconnectRetryDelayTimer = null;
+    }
 
     _syncLog(`initiating reconnect to ${remoteSid} (attempt ${attempt}/${_MAX_RECONNECT_ATTEMPTS})`);
     const known = _knownPlayers[remoteSid];
@@ -11069,30 +8483,29 @@
     peer._knNextAttempt = null;
     const peerGuard = (p) => _peers[remoteSid] === p;
     KNShared.resetPeerConnection(peer, _getIceServers(), remoteSid, _signalSocket, peerGuard);
-    peer.pc._knAttempt = attemptId;
+    const attemptPc = peer.pc;
+    attemptPc._knAttempt = attemptId;
     peer.ready = false;
 
+    let attemptSettled = false;
     const retryOrGiveUp = () => {
-      if (!_peers[remoteSid] || !_peers[remoteSid].reconnecting) return;
-      const frame = _peerDriver()?.open(peer.slot, remoteSid);
-      try {
-        _retryOrGiveUp();
-      } finally {
-        _peerDriver()?.close(frame, { type: 'deadline', deadline: 'attemptAfter' });
+      if (attemptSettled) return;
+      attemptSettled = true;
+      if (peer._reconnectAttemptTimer) {
+        clearTimeout(peer._reconnectAttemptTimer);
+        peer._reconnectAttemptTimer = null;
       }
-    };
-    const _retryOrGiveUp = () => {
-      _meshCompare(
-        'reconnect-attempt-left',
-        attempt < _MAX_RECONNECT_ATTEMPTS,
-        _meshCore()?.hasAttemptLeft(attempt, _MAX_RECONNECT_ATTEMPTS) ?? attempt < _MAX_RECONNECT_ATTEMPTS,
-      );
+      if (!_peers[remoteSid] || !_peers[remoteSid].reconnecting) return;
       if (attempt < _MAX_RECONNECT_ATTEMPTS) {
         _syncLog(`reconnect attempt ${attempt} failed — retrying in ${_RECONNECT_RETRY_DELAY}ms`);
         setStatus(`${name} disconnected — retry in ${Math.round(_RECONNECT_RETRY_DELAY / 1000)}s...`);
         const next = _nextAttemptId(peer.slot, remoteSid);
         peer._knNextAttempt = next;
-        setTimeout(() => attemptReconnect(remoteSid, attempt + 1), _RECONNECT_RETRY_DELAY);
+        if (peer._reconnectRetryDelayTimer) clearTimeout(peer._reconnectRetryDelayTimer);
+        peer._reconnectRetryDelayTimer = setTimeout(() => {
+          peer._reconnectRetryDelayTimer = null;
+          attemptReconnect(remoteSid, attempt + 1);
+        }, _RECONNECT_RETRY_DELAY);
       } else {
         _syncLog(`reconnect failed after ${_MAX_RECONNECT_ATTEMPTS} attempts — hard disconnect ${remoteSid}`);
         hardDisconnectPeer(remoteSid);
@@ -11100,25 +8513,20 @@
     };
 
     // Timeout: if this attempt doesn't reach 'connected' in time, retry
-    let _reconnectTimer2 = setTimeout(() => {
-      const state = peer.pc.connectionState;
+    peer._reconnectAttemptTimer = setTimeout(() => {
+      peer._reconnectAttemptTimer = null;
+      if (_peers[remoteSid] !== peer || peer.pc !== attemptPc) return;
+      const state = attemptPc.connectionState;
       if (state !== 'connected') {
         _syncLog(`reconnect attempt ${attempt} timeout (state=${state}) for ${remoteSid}`);
         retryOrGiveUp();
       }
     }, _RECONNECT_ATTEMPT_TIMEOUT);
-    peer.pc.onconnectionstatechange = () => {
-      const s = peer.pc.connectionState;
-      _syncLog(`reconnect peer ${remoteSid} connection-state: ${s} (attempt ${attempt})`);
-      if (s === 'connected' || s === 'closed') {
-        clearTimeout(_reconnectTimer2);
-      }
-      if (s === 'failed') {
-        clearTimeout(_reconnectTimer2);
-        _syncLog(`reconnect PC failed for ${remoteSid} (attempt ${attempt})`);
-        retryOrGiveUp();
-      }
-    };
+    attachConnectionStateHandler(remoteSid, peer, {
+      label: 'reconnect peer',
+      attempt,
+      onReconnectFailed: retryOrGiveUp,
+    });
 
     peer.pc.ondatachannel = (e) => {
       if (e.channel.label === 'lockstep') {
@@ -12395,58 +9803,13 @@
       _syncLog(`IndexedDB state cache check failed: ${e.message || e}`);
     }
 
-    // 2. Fall back to server cache
-    const url = `/api/cached-state/${encodeURIComponent(romHash)}`;
-    try {
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 30000);
-      const resp = await fetch(url, { signal: ac.signal });
-      clearTimeout(timer);
-      if (!resp.ok) throw new Error('no cached state');
-      const raw = await resp.arrayBuffer();
-      const bytes = new Uint8Array(raw);
-      if (bytes.length < 1000) throw new Error(`cached state too small: ${bytes.length}`);
-      if (_playerSlot !== 0 && _phase >= PHASE_LOCKSTEP_READY) return;
-      _syncLog(`cached state loaded from server (${bytes.length} bytes)`);
-      _guestStateBytes = bytes;
-      _guestStateKind = 'savestate';
-      _guestStateHiddenWords = null;
-      _guestStateAudioFifo = null;
-      _guestStateSaveRam = null;
-      _guestStateCapturedLocally = false;
-
-      // Persist to local IDB for next time
-      _putStateToIDB(romHash, new Uint8Array(bytes)).catch(() => {});
-
-      if (_playerSlot === 0) {
-        compressAndEncode(new Uint8Array(bytes))
-          .then(async (encoded) => {
-            const saveRam = await _encodeSaveRam(window.EJS_emulator?.gameManager?.Module);
-            _syncLog(
-              `sending cached state to guests via Socket.IO (${Math.round(encoded.compressedSize / 1024)}KB gzip)`,
-            );
-            _emitSaveStateToPlayers({
-              type: 'save-state',
-              frame: 0,
-              stateFormat: 'savestate',
-              sourceRuntimeFamily: _getRuntimeFamily(),
-              data: encoded.data,
-              saveRam,
-            });
-          })
-          .catch((e) => _syncLog(`cached state relay failed: ${e.message || e}`));
-      }
-
-      _cachedInitialStateReady('server cache');
-    } catch (e) {
-      const reason = e?.name === 'AbortError' ? 'fetch timed out' : e?.message || 'unknown';
-      _syncLog(`no cached state — ${reason}, using live capture`);
-      if (_playerSlot === 0 && !_cacheAttempted) {
-        _cacheAttempted = true;
-        sendInitialState();
-      }
-      // Guests: wait for save state via handleSaveStateMsg
+    // 2. Local IDB miss — use live capture / host relay (no cross-room server cache).
+    _syncLog('no local cached state — using live capture');
+    if (_playerSlot === 0 && !_cacheAttempted) {
+      _cacheAttempted = true;
+      sendInitialState();
     }
+    // Guests: wait for save state via handleSaveStateMsg
   };
 
   async function sendInitialState() {
@@ -12500,19 +9863,10 @@
       }
       checkAllLockstepReady();
 
-      // Background: cache for future games (fire-and-forget)
+      // Background: cache locally in IndexedDB for future games (fire-and-forget)
       const romHash = _config?.romHash;
       if (romHash && !_isSmashRemix()) {
-        // Local IDB cache — persists across deploys, no server needed
         _putStateToIDB(romHash, new Uint8Array(cacheBytes)).catch(() => {});
-        // Server cache — helps other players who haven't played this ROM
-        const cacheParams = new URLSearchParams({ room: _config.sessionId, token: _config.uploadToken || '' });
-        fetch(`/api/cache-state/${encodeURIComponent(romHash)}?${cacheParams}`, {
-          method: 'POST',
-          body: cacheBytes,
-        })
-          .then(() => _syncLog('state cached in background'))
-          .catch((e) => _syncLog(`background cache failed: ${e.message || e}`));
       }
     } catch (err) {
       if (err?.name === 'AbortError') return;
@@ -12634,7 +9988,7 @@
 
   const _snapshotLateJoinBridgeSources = (joiningSid) => {
     const ownSid = socket?.id; // The targeted signaling wrapper only forwards emits.
-    if (!_useCRollback || RB_WORKER_COPROC || _isSmashRemix() || !_activeRoster || !ownSid) return null;
+    if (!_useCRollback || _isSmashRemix() || !_activeRoster || !ownSid) return null;
     const own = { slot: _playerSlot, sid: ownSid, peer: null, history: _localInputs };
     const originals = [own];
     for (const [sid, peer] of Object.entries(_peers)) {
@@ -12717,7 +10071,6 @@
       c.ownSid !== socket?.id ||
       c.mod !== mod ||
       !_useCRollback ||
-      RB_WORKER_COPROC ||
       _isSmashRemix() ||
       _lateJoinLostHost ||
       _activeRoster?.size !== c.sources.length + 1 ||
@@ -12739,7 +10092,7 @@
   };
   const _beginLateJoinOriginalWait = (msg, mod, bridgePeers) => {
     _lateJoinBootContinuation = null;
-    if (!mod?._kn_pre_tick || RB_WORKER_COPROC || _isSmashRemix() || !Object.hasOwn(msg, 'inputBridge')) return null;
+    if (!mod?._kn_pre_tick || _isSmashRemix() || !Object.hasOwn(msg, 'inputBridge')) return null;
     const sources = window.KNCore.decodeLateJoinInputBridge(msg.inputBridge, msg.frame, DELAY_FRAMES, _playerSlot);
     const slots = new Map(sources.map(({ slot, sid }) => [slot, sid]));
     if (!slots.has(0)) slots.clear(); // malformed new handoff; no ownership to infer
@@ -12971,36 +10324,11 @@
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 
       // Read game-specific RNG/settings values from RDRAM (while paused)
-      let rngValues = null;
       let hiddenWords = null;
       let audioFifo = null;
       const hMod = gm.Module;
       hiddenWords = _captureHiddenStateWords(hMod);
       audioFifo = _captureAudioFifoState(hMod);
-      if (hMod?.HEAPU32 && hMod?._get_memory_data) {
-        try {
-          const rk = hMod.stringToNewUTF8('RETRO_MEMORY_SYSTEM_RAM');
-          const rr = hMod._get_memory_data(rk);
-          hMod._free(rk);
-          if (rr) {
-            const [rs, rp] = hMod.UTF8ToString(rr).split('|').map(Number);
-            const u32 = rp >> 2;
-            if (_isSmashRemix()) {
-              // Smash Remix RNG addresses (from source code analysis)
-              const vsBytes = Array.from(hMod.HEAPU8.slice(rp + 0x000a4d08, rp + 0x000a4d28));
-              rngValues = {
-                seed: hMod.HEAPU32[u32 + (KN_RNG_SEED_RDRAM >> 2)] >>> 0,
-                altSeed: hMod.HEAPU32[u32 + (KN_RNG_ALT_SEED_RDRAM >> 2)] >>> 0,
-                frameCounter: hMod.HEAPU32[u32 + (KN_FRAME_COUNTER_RDRAM >> 2)] >>> 0,
-                screenFC: hMod.HEAPU32[u32 + (0x0003b6e4 >> 2)] >>> 0,
-                vsBytes,
-                matchCopy: hMod.HEAPU32[u32 + (0x0013bdac >> 2)] >>> 0,
-                globalGameMode: hMod.HEAPU32[u32 + (0x004f756c >> 2)] >>> 0,
-              };
-            }
-          }
-        } catch (_) {}
-      }
       const saveRamBytes = _captureSaveRam(hMod);
 
       // Async compression is safe now — tick loop is frozen
@@ -13036,7 +10364,6 @@
         // A host from before that ran a delay of 0 on the old JS path.
         cEngine: _useCRollback,
         rbTransport: _rbTransport,
-        rngValues,
         saveRam,
         hiddenWords,
         audioFifo,
@@ -13131,7 +10458,7 @@
     _isApplyingLateJoinState = true;
     const bridgeEpoch = _syncQueueEpoch;
     const bridgePeers =
-      Array.isArray(msg.inputBridge) && !RB_WORKER_COPROC && !_isSmashRemix()
+      Array.isArray(msg.inputBridge) && !_isSmashRemix()
         ? new Map(Object.entries(_peers).map(([sid, peer]) => [sid, { peer, gen: _syncQueueGen[sid] || 0 }]))
         : null;
 
@@ -13229,8 +10556,6 @@
         'late-join-state',
       );
 
-      _setLastSyncState(bytes.slice(), 'late-join');
-
       // Re-apply cheats after state load — loadState can clear the cheat
       // table, losing cheats applied during boot. Only for vanilla SSB64.
       if (_config?.disableStandardCheats === true) {
@@ -13240,28 +10565,6 @@
       }
 
       enterManualMode();
-
-      // Write game-specific RNG/settings values (gated to Smash Remix)
-      if (msg.rngValues && _isSmashRemix() && mod?.HEAPU32 && mod?._get_memory_data) {
-        try {
-          const rk = mod.stringToNewUTF8('RETRO_MEMORY_SYSTEM_RAM');
-          const rr = mod._get_memory_data(rk);
-          mod._free(rk);
-          if (rr) {
-            const [, rp] = mod.UTF8ToString(rr).split('|').map(Number);
-            const u32 = rp >> 2;
-            mod.HEAPU32[u32 + (KN_RNG_SEED_RDRAM >> 2)] = msg.rngValues.seed >>> 0;
-            mod.HEAPU32[u32 + (KN_RNG_ALT_SEED_RDRAM >> 2)] = msg.rngValues.altSeed >>> 0;
-            mod.HEAPU32[u32 + (KN_FRAME_COUNTER_RDRAM >> 2)] = msg.rngValues.frameCounter >>> 0;
-            mod.HEAPU32[u32 + (0x0003b6e4 >> 2)] = msg.rngValues.screenFC >>> 0;
-            if (msg.rngValues.vsBytes) mod.HEAPU8.set(new Uint8Array(msg.rngValues.vsBytes), rp + 0x000a4d08);
-            if (msg.rngValues.matchCopy !== undefined)
-              mod.HEAPU32[u32 + (0x0013bdac >> 2)] = msg.rngValues.matchCopy >>> 0;
-            if (msg.rngValues.globalGameMode !== undefined)
-              mod.HEAPU32[u32 + (0x004f756c >> 2)] = msg.rngValues.globalGameMode >>> 0;
-          }
-        } catch (_) {}
-      }
 
       // Write SAVE_RAM again after loadState (in case loadState overwrote it)
       if (_writeSaveRam(mod, saveRam, 'late-join-state')) {
@@ -13741,7 +11044,6 @@
 
     _manualMode = true;
     _syncLog('entered manual mode');
-    _shadowMaybeStart('manual-mode');
   };
 
   const recaptureManualRunner = (mod, reason) => {
@@ -14258,18 +11560,10 @@
     _setReplayFullHeadless(tickMod, false, 'finish');
     _setReplayRdpSkip(tickMod, false, 'finish');
     _setReplayAudioOutputSkip(tickMod, false, 'finish');
-    // Let the shadow overlay remain alive through its hold window. The
-    // main-rAF pump keeps producing visible worker frames while replay
-    // finishes, and the post-replay resync below is deferred until hide
-    // when the overlay is still covering the live canvas.
     _hideRollbackVisualFreeze();
-    _shadowScheduleResync('post-replay');
-    // Replay finished — broadcast the gameplay hash so the peer can
-    // verify the rollback restoration produced identical game state.
-    // gameplay_hash hashes ONLY game-relevant RDRAM addresses (damage,
-    // stocks, timer, RNG) — immune to audio/video/heap noise.
+    // Replay finished — log telemetry and schedule post-rollback hash broadcast
+    // for the next tick (after the deferred endpoint save writes the real hash).
     const hashFrame = _frameNum;
-    const checkFrame = hashFrame;
     const gpHash = tickMod._kn_gameplay_hash?.(hashFrame) ?? 0;
     const gameHash = _knDeepDiagnostics ? (tickMod._kn_game_state_hash?.(hashFrame) ?? 0) : 0;
     const fullHash = _knDeepDiagnostics ? (tickMod._kn_full_state_hash?.(hashFrame) ?? 0) : 0;
@@ -14308,19 +11602,9 @@
       }
     }
     _rollbackPreHashFrame = -1;
-    if (rbCheckGameplay) {
-      for (const p of getActivePeers()) {
-        if (p.dc?.readyState === 'open') {
-          try {
-            p.dc.send(`rb-check:${checkFrame}:${gpHash}:${gameHash}`);
-          } catch (_) {}
-        }
-      }
-    }
-    // Schedule one more hash broadcast on the NEXT tick so we capture
-    // the state of the FIRST frame after replay completes — that's the
-    // frame most likely to expose "rollback restoration was lossy"
-    // bugs because it's the first divergence point.
+    // Schedule hash broadcast on the NEXT tick (after deferred endpoint save
+    // populates the ring hash for this frame — sending immediately here would
+    // ship gpHash=0 or a stale pre-replay hash).
     _rbPendingPostRollbackHash = rbCheckGameplay;
     _rbReplayLogged = false;
     _lastRollbackDoneFrame = _frameNum;
@@ -14397,10 +11681,6 @@
       clearInterval(_tickInterval);
       _tickInterval = null;
     }
-    // A replay the worker coprocessor is still running would otherwise be
-    // applied to the trapped core when its result arrives; with nothing
-    // pending, the result handler drops it as stale.
-    _workerCoprocAbort(`core fatal (${branch})`);
     _notifyCoreFatal();
   };
 
@@ -14432,7 +11712,6 @@
       clearInterval(_tickInterval);
       _tickInterval = null;
     }
-    _workerCoprocAbort(`start failed (${reason})`);
     _notifyCoreFatal(message);
   };
 
@@ -14752,7 +12031,6 @@
     _endStartLoadWait(true);
     _endHostStateRetry();
     _clearStartSteps();
-    _peerDriver()?.matchStarted();
     window._knPreventRetroArchVisibilityPause = true;
     _checkStateTransition();
 
@@ -14771,7 +12049,11 @@
       // aborted before the 30s interval fires) still leave a DB row. This
       // caught a real bug where room 4A2NMSLS was completely invisible
       // after a match froze and the tab was closed before 30s elapsed.
-      setTimeout(() => _flushSyncLog(), 5000);
+      if (_earlyFlushTimeout) clearTimeout(_earlyFlushTimeout);
+      _earlyFlushTimeout = setTimeout(() => {
+        _earlyFlushTimeout = null;
+        _flushSyncLog();
+      }, 5000);
       _startTime = _startTime || performance.now();
     }
 
@@ -14838,12 +12120,7 @@
         mapFor?.(_config?.romHash) ??
         (forced ? mapFor?.(_urlParams.get('desyncMap') ?? window.KNShared?.SSB64_HASH) : null) ??
         null;
-      if (RB_WORKER_COPROC) {
-        // Mode 2 adopts the worker's corrected state without re-simulating
-        // those frames here, so the registry's history for them keeps the
-        // mispredicted hashes and a healthy match would be flagged.
-        _syncLog('KNDesync off: worker replay (Mode 2) does not rewrite field history');
-      } else if (rom) {
+      if (rom) {
         const desyncMode = desyncParam === 'b' ? 'B' : 'C';
         KNDesync.init(lsMod, desyncMode, rom);
       } else {
@@ -15019,32 +12296,6 @@
         _syncLog(
           `C-ROLLBACK init: max=${rollbackMax} delay=${effectiveDelay} slot=${_playerSlot} players=${numPlayers} heapMB=${heapMB}`,
         );
-        // Mirror the init to the shadow worker if it's ready. The
-        // worker's rollback engine MUST be initialized with identical
-        // params so its state ring populates in lockstep with main's,
-        // which is the prerequisite for using worker state as a replay
-        // coprocessor source. If worker isn't booted yet, _shadowMaybeStart
-        // (called on every normal-tick) will eventually fire boot and
-        // _shadowOnReady can re-trigger the init then.
-        if (RB_SHADOW_EMU && _rbShadowReady && _rbShadowWorker) {
-          try {
-            _rbShadowWorker.postMessage({
-              type: 'rollback-init',
-              rollbackMax,
-              delayFrames: effectiveDelay,
-              localSlot: _playerSlot,
-              numPlayers,
-              initFrame,
-              trueRollback: localCaps.trueRollback ? 1 : 0,
-              stateBackend: RB_ROLLBACK_STATE_BACKEND === 'split-rdram' ? 1 : 0,
-            });
-            _syncLog(
-              `SHADOW-ROLLBACK-INIT sent: max=${rollbackMax} delay=${effectiveDelay} slot=${_playerSlot} players=${numPlayers}`,
-            );
-          } catch (e) {
-            _syncLog(`SHADOW-ROLLBACK-INIT failed: ${e?.message || e}`);
-          }
-        }
 
         // The host tells every guest its delay and start frame, together:
         // `rb-delay:` went out at "GO" too, but a channel that closed since
@@ -15086,12 +12337,6 @@
           const rngAltPtr = _rdramBase + KN_RNG_ALT_SEED_RDRAM;
           rngMod._kn_set_rng_sync(_rngSeed, rngPtr, rngAltPtr);
           _syncLog(`C-ROLLBACK RNG sync configured: seed=0x${_rngSeed.toString(16)}`);
-        }
-        // Configure non-tainted RDRAM preservation — must be AFTER
-        // kn_rollback_init which sets up the taint bitmap.
-        if (_rdramBase && rngMod?._kn_set_rdram_preserve) {
-          rngMod._kn_set_rdram_preserve(_rdramBase);
-          _syncLog(`C-ROLLBACK non-tainted RDRAM preservation configured`);
         }
         // Input dedup can hide pre-init frames from C; init is its only chance to see them.
         _backfillCInputsFromJs(detMod, 'rollback-init');
@@ -15288,12 +12533,6 @@
     _cachedMatchId = KNState.matchId;
     _cachedRoom = KNState.room;
     _cachedUploadToken = KNState.uploadToken;
-    _socketFlushFails = 0;
-    _syncLogAckedSeq = -1;
-    _flushInterval = setInterval(_flushSyncLog, SYNC_LOG_FLUSH_MS);
-    // Early flush at 5s so short matches (freeze/crash/abort before 30s)
-    // still leave a DB row. See also the lockstep-ready path above.
-    setTimeout(() => _flushSyncLog(), 5000);
 
     // Page-unload safety net: force-flush via HTTP keepalive on pagehide.
     // Without this, a tab crash / user closing the tab / mobile Safari
@@ -15449,6 +12688,11 @@
       } else {
         const bgDuration = _backgroundAt ? Date.now() - _backgroundAt : 0;
         _backgroundAt = 0;
+        // M4: reset MF6 watchdog clock on tab return so background time doesn't
+        // trigger a false-positive TICK-STUCK alert on the first foreground tick.
+        _tickStuckLastAdvanceAt = performance.now();
+        _tickStuckWarnFired = false;
+        _tickStuckErrorFired = false;
         _releaseLocalFocusInput();
         _clearEjsPauseFlagWithRetries('tab visible');
         _syncLog(`tab visible (was background ${bgDuration} ms)`);
@@ -15515,6 +12759,7 @@
         }
         return;
       }
+      if (!_controlsFocusLost && !window.EJS_emulator?.paused) return;
       _restoreControlsFocus(event?.type || 'pointer');
       _clearEjsPauseFlagWithRetries(event?.type || 'pointer');
     };
@@ -15532,6 +12777,9 @@
       if (_phase !== PHASE_RUNNING) return;
       const bgDuration = _backgroundAt ? Date.now() - _backgroundAt : 0;
       _backgroundAt = 0;
+      _tickStuckLastAdvanceAt = performance.now();
+      _tickStuckWarnFired = false;
+      _tickStuckErrorFired = false;
       _releaseLocalFocusInput();
       _clearEjsPauseFlagWithRetries('pageshow');
       _syncLog(`pageshow at frame ${_frameNum} persisted=${!!event?.persisted} backgroundMs=${bgDuration}`);
@@ -15643,9 +12891,11 @@
 
   const stopSync = () => {
     _phase = PHASE_STOPPED;
+    _tickStuckLastFrame = -1;
+    _tickStuckLastAdvanceAt = 0;
+    _tickStuckWarnFired = false;
+    _tickStuckErrorFired = false;
     _endCatchUp(window.EJS_emulator?.gameManager?.Module ?? {}, 'the match stopped');
-    // Every connection is about to close; each machine is told, and its per-match state goes.
-    _peerDriver()?.sessionEnded();
     _runSubstate = RUN_NORMAL;
     _checkStateTransition();
     window._lockstepActive = false;
@@ -15696,7 +12946,6 @@
 
     // Shutdown C-level rollback
     if (_useCRollback) {
-      if (stopMod?._kn_set_deferred_rollback) stopMod._kn_set_deferred_rollback(0);
       if (stopMod?._kn_rollback_shutdown) stopMod._kn_rollback_shutdown();
       if (_rbInputPtr && stopMod?._free) {
         stopMod._free(_rbInputPtr);
@@ -15718,10 +12967,6 @@
         stopMod._free(_rbFatalBuf);
         _rbFatalBuf = 0;
       }
-      if (_rbLiveMismatchBuf) {
-        stopMod._free(_rbLiveMismatchBuf);
-        _rbLiveMismatchBuf = 0;
-      }
       if (_rbHashBufPtr) {
         stopMod._free(_rbHashBufPtr);
         _rbHashBufPtr = 0;
@@ -15741,7 +12986,6 @@
       // No WASM module available (already destroyed) — drop the JS-side
       // offsets so we don't reuse them against a future fresh heap.
       _rbFatalBuf = 0;
-      _rbLiveMismatchBuf = 0;
       _rbHashBufPtr = 0;
       _rbTaintBufPtr = 0;
       window._rbMispredBuf = 0;
@@ -16273,6 +13517,13 @@
     for (const s of Object.keys(_peerLastAdvanceTime)) {
       _peerLastAdvanceTime[s] = Math.min(now, _peerLastAdvanceTime[s] + gap);
     }
+    // M5: credit each peer's DC ack clock so a local hitch does not trip
+    // DC-FALLBACK reason=ack-stale on healthy peers.
+    for (const peer of Object.values(_peers)) {
+      if (peer.lastAckAdvanceTime > 0) peer.lastAckAdvanceTime = Math.min(now, peer.lastAckAdvanceTime + gap);
+    }
+    // M4: credit MF6 watchdog clock so a local freeze does not immediately fire TICK-STUCK.
+    if (_tickStuckLastAdvanceAt > 0) _tickStuckLastAdvanceAt = Math.min(now, _tickStuckLastAdvanceAt + gap);
     if (_rbInputStallStartTime > 0) _rbInputStallStartTime = Math.min(now, _rbInputStallStartTime + gap);
     // The lockstep wait drops a player at its deadline too (specs/tick_deadlines.qnt).
     if (_lockstepWaitStart > 0) _lockstepWaitStart = Math.min(now, _lockstepWaitStart + gap);
@@ -16502,7 +13753,7 @@
     // Pacing decisions (stall, safety freeze, soft throttle) skip frame
     // advance but must NOT skip input send — otherwise both peers starve
     // each other and deadlock. Set this flag, send inputs, then check it.
-    let _skipFrameAdvance = false;
+    let _skipFrameAdvance = _runSubstate === RUN_AWAITING_RESYNC;
     const activePeers = getActivePeers();
     const menuStartBarrier = updateMenuStartBarrier(activePeers, _tickNow);
     const menuStartBarrierPending = _isSmashRemix() && !_menuStartBarrierReleased;
@@ -16803,9 +14054,9 @@
       // A resend at the switch to the reliable channel that a send cut short.
       if (_resendAtSwitch[peer.slot]) _sendResendAtSwitch(peer);
       try {
-        // Use unreliable rb-input DC when available, fall back to primary DC
+        // Use unreliable rb-input DC when available for this peer, fall back to primary DC
         const inputDc =
-          _rbTransport === 'unreliable' && peer.rbDc?.readyState === 'open' && peer.rbDcUnreliable
+          _effectivePeerTransport(peer) === 'unreliable' && peer.rbDc?.readyState === 'open' && peer.rbDcUnreliable
             ? peer.rbDc
             : peer.dc;
         // The same frame's input goes out again at most once every
@@ -16882,6 +14133,7 @@
       const nowDc = performance.now();
       for (const [sid, peer] of Object.entries(_peers)) {
         if (_isPeerPendingLateJoin(sid, peer)) continue;
+        if (_effectivePeerTransport(peer) !== 'unreliable') continue;
         if (!peer.rbDc || peer.rbDc.readyState !== 'open') continue;
 
         let shouldFallback = false;
@@ -16911,7 +14163,7 @@
         if (shouldFallback) {
           // Reset ack tracking so peer isn't immediately marked phantom
           peer.lastAckAdvanceTime = nowDc;
-          if (_rbTransport === 'unreliable') _switchInputsToReliable('health');
+          _switchPeerInputsToReliable(sid, peer, 'health');
         }
       }
     }
@@ -16931,7 +14183,13 @@
     // ── Pacing gate: skip frame advance but inputs were sent above ──────
     if (_skipFrameAdvance && ownerGate !== 'replay') {
       _markTickReturn(
-        _runSubstate === RUN_RB_STALL ? 'skip:rb-stall' : _runSubstate === RUN_PACING ? 'skip:pacing' : 'skip:other',
+        _runSubstate === RUN_AWAITING_RESYNC
+          ? 'skip:awaiting-resync'
+          : _runSubstate === RUN_RB_STALL
+            ? 'skip:rb-stall'
+            : _runSubstate === RUN_PACING
+              ? 'skip:pacing'
+              : 'skip:other',
       );
       return;
     }
@@ -16961,25 +14219,6 @@
           return;
         }
         _chk('cr:have-tickmod');
-
-        // ── Worker-coproc wait gate ──────────────────────────────────────
-        // While a worker-coprocessor replay is in flight, the C engine has
-        // already rewound to (targetFrame - replayDepth) and main has cleared
-        // its replay state. We must NOT advance the emulator forward (no
-        // input drain, no kn_pre_tick, no step) until the worker replies
-        // with corrected state at applyFrame=targetFrame. The visual freeze
-        // overlay covers the canvas during this brief wait. If the wait
-        // exceeds RB_WORKER_COPROC_TIMEOUT_MS the dispatch's setTimeout
-        // calls _workerCoprocAbort which clears pending and falls back to
-        // local-replay for subsequent rollbacks.
-        if (_workerCoprocPending && !_workerCoprocPending.parallel && !_workerCoprocPending.deferred) {
-          // Legacy wait-gate path. Parallel mode lets main continue its
-          // local Mode 1 replay; worker reply applies opportunistically
-          // via the rollback-replay-result handler.
-          _markTickReturn('skip:coproc-pending');
-          return;
-        }
-        _chk('cr:past-coproc-gate');
 
         // ── Input stall ──────────────────────────────────────────────────
         // Rollback predicts missing remote input on every screen, menus
@@ -17303,121 +14542,6 @@
           _rollbackPreHash = (tickMod._kn_live_gameplay_hash?.() ?? 0) >>> 0;
           _rollbackPreHashFrame = _frameNum;
         }
-
-        // ── Deferred-mode cascade fallback ──
-        // If a deferred dispatch is in flight AND a NEW pending_rollback
-        // (different target) has appeared, the worker's in-flight reply
-        // is computing for inputs that don't include the new misprediction.
-        // Cancel deferred mode so pre_tick rewinds synchronously for the
-        // cascade. The in-flight reply will be discarded as stale via the
-        // epoch check.
-        if (
-          _workerCoprocPending?.deferred &&
-          _rbAboutToFire &&
-          _rbPendingFrameNow !== _workerCoprocPending.rollbackStartFrame &&
-          tickMod._kn_set_deferred_rollback
-        ) {
-          tickMod._kn_set_deferred_rollback(0);
-          _workerCoprocEpoch++;
-          _syncLog(
-            `DEFERRED-CASCADE-FALLBACK: oldStart=${_workerCoprocPending.rollbackStartFrame} newPending=${_rbPendingFrameNow} mainFrame=${_frameNum} (deferred OFF; pre_tick will rewind synchronously; in-flight reply will be discarded)`,
-          );
-        }
-
-        // ── Deferred-rollback dispatch (Mode 2 deferred / "true GGPO with worker") ──
-        // If a rollback is about to fire AND deferred mode is enabled AND we
-        // have a worker available AND no other dispatch is in flight, send
-        // the corrected inputs to the worker and tell C to NOT rewind. Main
-        // keeps predicting forward; when the worker reply arrives, JS
-        // applies the corrected state and runs a local fast-forward replay
-        // to converge.
-        //
-        // Cascade safety: only one deferred dispatch in flight (gated by
-        // !_workerCoprocPending). If a new pending_rollback fires while a
-        // deferred dispatch is active, we DON'T defer this one — let
-        // pre_tick rewind synchronously (Mode 1 fallback) and the existing
-        // epoch logic discards the in-flight worker reply when it lands.
-        if (
-          _rbAboutToFire &&
-          RB_WORKER_COPROC_DEFERRED &&
-          RB_WORKER_COPROC &&
-          !_workerCoprocAborted &&
-          _rbShadowReady &&
-          _rbShadowWorker &&
-          !_rbShadowFailed &&
-          !_workerCoprocPending &&
-          tickMod._kn_set_deferred_rollback &&
-          tickMod._kn_apply_split_state_partial_with_aux
-        ) {
-          const pendingFrame = tickMod._kn_peek_pending_rollback();
-          const targetFrame = _frameNum;
-          const replayDepth = targetFrame - pendingFrame;
-          if (replayDepth > 0 && replayDepth <= KN_MAX_VISIBLE_ROLLBACK_DEPTH) {
-            const inputsForWorker = [];
-            for (let f = pendingFrame; f < targetFrame; f++) {
-              if (f < 0) continue;
-              for (let s = 0; s < rb_numPlayers; s++) {
-                let inp;
-                if (s === _playerSlot) {
-                  inp = _localInputs[f] || KNShared.ZERO_INPUT;
-                } else {
-                  inp = _rbGetInput(tickMod, s, f) || _remoteInputs[s]?.[f] || KNShared.ZERO_INPUT;
-                }
-                inputsForWorker.push({
-                  slot: s,
-                  frame: f,
-                  buttons: inp.buttons | 0,
-                  lx: inp.lx | 0,
-                  ly: inp.ly | 0,
-                  cx: inp.cx | 0,
-                  cy: inp.cy | 0,
-                });
-              }
-            }
-            const seq = ++_workerCoprocSeq;
-            _workerCoprocEpoch++;
-            try {
-              _rbShadowWorker.postMessage({
-                type: 'rollback-replay',
-                seq,
-                targetFrame, // worker replays from pendingFrame to this frame
-                depth: replayDepth,
-                inputs: inputsForWorker,
-              });
-              const dispatchedAt = performance.now();
-              const timeoutId = setTimeout(() => {
-                if (_workerCoprocPending?.seq !== seq) return;
-                _workerCoprocStats.timeouts++;
-                _workerCoprocAbort(`deferred reply timeout seq=${seq} after ${RB_WORKER_COPROC_TIMEOUT_MS}ms`);
-                // Defensive: clear deferred mode so pre_tick resumes normal rewind.
-                if (tickMod._kn_set_deferred_rollback) tickMod._kn_set_deferred_rollback(0);
-              }, RB_WORKER_COPROC_TIMEOUT_MS);
-              _workerCoprocPending = {
-                seq,
-                targetFrame,
-                rollbackStartFrame: pendingFrame,
-                depth: replayDepth,
-                dispatchedAt,
-                timeoutId,
-                deferred: true,
-                epoch: _workerCoprocEpoch,
-                mainFrameAtDispatch: _frameNum,
-              };
-              _workerCoprocStats.dispatched++;
-              // Tell C engine to skip the rewind on next pre_tick.
-              tickMod._kn_set_deferred_rollback(1);
-              if (!_workerCoprocWatchdogId) _startWorkerCoprocWatchdog();
-              _syncLog(
-                `WORKER-COPROC dispatched seq=${seq} deferred startFrame=${pendingFrame} targetFrame=${targetFrame} depth=${replayDepth} mainFrame=${_frameNum} (main keeps predicting)`,
-              );
-            } catch (e) {
-              _syncLog(`WORKER-COPROC deferred dispatch failed: ${e?.message || e} — falling back to local replay`);
-              _workerCoprocPending = null;
-              _workerCoprocStats.dispatchFailures++;
-              // Don't engage deferred mode; let pre_tick rewind synchronously.
-            }
-          }
-        }
         const _frameBeforePreTick = _frameNum;
         // _kn_pre_tick stores the supplied local input under the C engine's
         // rb.frame. Host-authoritative deferred init can set rb.frame behind
@@ -17475,7 +14599,6 @@
         // and continues. No resync recovery.
         // See docs/netplay-invariants.md §R3.
         if (!_rbFatalBuf && tickMod._malloc) _rbFatalBuf = tickMod._malloc(12);
-        if (!_rbLiveMismatchBuf && tickMod._malloc) _rbLiveMismatchBuf = tickMod._malloc(12);
         if (tickMod._kn_get_fatal_stale && _rbFatalBuf) {
           const hit = tickMod._kn_get_fatal_stale(_rbFatalBuf, _rbFatalBuf + 4, _rbFatalBuf + 8);
           if (hit) {
@@ -17490,32 +14613,6 @@
             );
             if (window.KN_DEV_BUILD) {
               throw new Error(`FATAL-RING-STALE: ring[${staleIdx}]=${staleActual} but needed frame ${staleF}`);
-            }
-          }
-        }
-        // ── R4: Post-replay live-state mismatch poll ─────────────────────
-        // kn_post_tick compares the live emulator state hash to what the
-        // ring claims for the just-completed replay frame. If they differ,
-        // the replay introduced drift and the run is corrupted. Per §Core
-        // principle: dev throws, prod logs and continues. No resync.
-        // See docs/netplay-invariants.md §R4.
-        if (tickMod._kn_get_live_mismatch && _rbLiveMismatchBuf) {
-          const hit = tickMod._kn_get_live_mismatch(_rbLiveMismatchBuf, _rbLiveMismatchBuf + 4, _rbLiveMismatchBuf + 8);
-          if (hit) {
-            const heap32 = tickMod.HEAP32;
-            const heapU32 = tickMod.HEAPU32;
-            const base = _rbLiveMismatchBuf >> 2;
-            const mf = heap32[base];
-            const ringHash = heapU32[base + 1];
-            const liveHash = heapU32[base + 2];
-            _syncLog(
-              `RB-LIVE-MISMATCH f=${mf} ring=0x${ringHash.toString(16)} ` +
-                `live=0x${liveHash.toString(16)} curF=${_frameNum}`,
-            );
-            if (window.KN_DEV_BUILD) {
-              throw new Error(
-                `RB-LIVE-MISMATCH: ring=0x${ringHash.toString(16)} live=0x${liveHash.toString(16)} at f=${mf}`,
-              );
             }
           }
         }
@@ -17543,10 +14640,6 @@
           catchingUp = 2;
         }
         if (replayDepth > 0 && catchingUp === 2 && !_rbReplayLogged) {
-          // Bump cascade epoch — any in-flight worker reply for the
-          // PRIOR rollback is now stale and will be discarded by the
-          // reply handler instead of overwriting this cascade's state.
-          _workerCoprocEpoch++;
           const hudNow = performance.now();
           _hudRollbackEvents++;
           _hudEventTimestamps.push(hudNow);
@@ -17556,7 +14649,7 @@
           _hudRollbackDepthSamples.push(replayDepth);
           if (_hudRollbackDepthSamples.length > HUD_DEPTH_WINDOW) _hudRollbackDepthSamples.shift();
           _syncLog(`C-REPLAY start: depth=${replayDepth} took=${(_tPreTick - _t0).toFixed(1)}ms`);
-          _showRollbackVisualFreeze(replayDepth, localInput);
+          _showRollbackVisualFreeze(replayDepth);
           _setReplayRdpSkip(tickMod, true, `depth=${replayDepth}`);
           _setReplayFullHeadless(tickMod, true, `depth=${replayDepth}`);
           _setReplayAudioOutputSkip(tickMod, true, `depth=${replayDepth}`);
@@ -17641,151 +14734,6 @@
 
         _chk(`cr:catching-up-${catchingUp}`);
         if (catchingUp === 2) {
-          // ── Worker-as-replay-coprocessor branch (option D) ─────────────
-          // When ?workerCoproc=1, hand the replay off to the shadow
-          // worker instead of doing it on main. The worker has its own
-          // rb engine + state ring (initialized in lockstep via
-          // 'rollback-init' message), so it can perform the same replay
-          // and ship back the corrected state at the target frame.
-          // Main meanwhile clears its own replay state so subsequent
-          // ticks don't re-enter this branch, then waits for the
-          // worker's reply (visible as a brief freeze, hopefully shorter
-          // than main's own replay because the worker isn't constrained
-          // by main's rAF cadence).
-          const workerCoprocHasAuxApply = typeof tickMod._kn_apply_split_state_partial_with_aux === 'function';
-          const workerCoprocHasLegacySidecarApply =
-            typeof tickMod._kn_apply_split_state_partial === 'function' &&
-            typeof tickMod._kn_restore_hidden_state_impl === 'function' &&
-            typeof tickMod._kn_hle_restore_from === 'function';
-          if (
-            RB_WORKER_COPROC &&
-            !_workerCoprocAborted &&
-            _rbShadowReady &&
-            _rbShadowWorker &&
-            !_rbShadowFailed &&
-            !_workerCoprocPending &&
-            tickMod._kn_clear_replay_state &&
-            (workerCoprocHasAuxApply || workerCoprocHasLegacySidecarApply)
-          ) {
-            const targetFrame = _frameBeforePreTick;
-            const rollbackStartFrame = _frameNum;
-            // Build the full set of confirmed inputs spanning the
-            // rollback window so worker can advance its ring forward
-            // with corrected values. Walk back from targetFrame; for
-            // each frame in [targetFrame-replayDepth, targetFrame), pull
-            // the input each slot recorded then.
-            const inputsForWorker = [];
-            for (let f = rollbackStartFrame; f < targetFrame; f++) {
-              if (f < 0) continue;
-              for (let s = 0; s < rb_numPlayers; s++) {
-                let inp;
-                if (s === _playerSlot) {
-                  inp = _localInputs[f] || KNShared.ZERO_INPUT;
-                } else {
-                  inp = _rbGetInput(tickMod, s, f) || _remoteInputs[s]?.[f] || KNShared.ZERO_INPUT;
-                }
-                inputsForWorker.push({
-                  slot: s,
-                  frame: f,
-                  buttons: inp.buttons | 0,
-                  lx: inp.lx | 0,
-                  ly: inp.ly | 0,
-                  cx: inp.cx | 0,
-                  cy: inp.cy | 0,
-                });
-              }
-            }
-            const seq = ++_workerCoprocSeq;
-            try {
-              _rbShadowWorker.postMessage({
-                type: 'rollback-replay',
-                seq,
-                targetFrame,
-                depth: replayDepth,
-                inputs: inputsForWorker,
-              });
-              const dispatchedAt = performance.now();
-              // Schedule a timeout so a lost/slow worker reply doesn't
-              // wedge the demo forever. On fire: auto-disable workerCoproc
-              // and clear pending so the next tick can advance again. The
-              // emulator state at this moment is rewound to
-              // (targetFrame - replayDepth) — abort just lets it run
-              // forward from there with the (now-correct) input ring,
-              // converging back to the same frame the worker would have
-              // produced. _frameNum still equals targetFrame, so we
-              // realign it to rb.frame on abort.
-              const timeoutId = setTimeout(() => {
-                if (_workerCoprocPending?.seq !== seq) return;
-                _workerCoprocStats.timeouts++;
-                _workerCoprocAbort(`reply timeout seq=${seq} after ${RB_WORKER_COPROC_TIMEOUT_MS}ms`);
-                const mod = window.EJS_emulator?.gameManager?.Module;
-                if (mod?._kn_get_frame) {
-                  _frameNum = mod._kn_get_frame();
-                  KNState.frameNum = _frameNum;
-                }
-                _hideRollbackVisualFreeze();
-              }, RB_WORKER_COPROC_TIMEOUT_MS);
-              _workerCoprocPending = {
-                seq,
-                targetFrame,
-                rollbackStartFrame,
-                depth: replayDepth,
-                dispatchedAt,
-                timeoutId,
-                parallel: RB_WORKER_COPROC_PARALLEL,
-                epoch: _workerCoprocEpoch,
-              };
-              _workerCoprocStats.dispatched++;
-              _syncLog(
-                `WORKER-COPROC dispatched seq=${seq} startFrame=${rollbackStartFrame} targetFrame=${targetFrame} depth=${replayDepth} inputs=${inputsForWorker.length}${RB_WORKER_COPROC_PARALLEL ? ' parallel' : ''}`,
-              );
-              if (!RB_WORKER_COPROC_PARALLEL) {
-                // ── Legacy wait-gate path ──
-                // Clear main's own replay state so kn_pre_tick on next
-                // tick doesn't re-trigger replay branch. The worker-coproc
-                // wait gate at the top of the C-rollback path will then
-                // freeze the emulator at the rewound state until the worker
-                // reply arrives (or timeout fires).
-                tickMod._kn_clear_replay_state();
-                // Visual freeze overlay covers the canvas during the
-                // ~20-30ms wait. We deliberately do NOT enable headless
-                // mode: the emulator isn't ticking forward (gate blocks
-                // it), so there's nothing to suppress paints from. Keeping
-                // headless off means if the gate or worker fails open,
-                // recovery paints land naturally.
-                _showRollbackVisualFreeze(replayDepth, localInput);
-                // Lazy-start the frame-advance watchdog. Catches "demo
-                // hangs" cases the dispatch timeout can't (e.g., reply
-                // arrived but apply threw, leaving runner dead).
-                if (!_workerCoprocWatchdogId) _startWorkerCoprocWatchdog();
-                _pushTickProfile({
-                  f: _frameNum,
-                  path: 'replay',
-                  total: performance.now() - _t0,
-                  preTick: _tPreTick - _t0,
-                  burstMs: 0,
-                  burstSteps: 0,
-                  workerCoproc: true,
-                });
-                _pushRbProbe('replay');
-                _markTickReturn('skip:coproc-dispatched');
-                return;
-              }
-              // ── Parallel path ──
-              // Worker dispatched; main's replay state is INTACT. Fall
-              // through to the Mode 1 replay loop below. Main runs its
-              // own local replay; worker computes in parallel. Reply is
-              // handled in the rollback-replay-result message handler.
-              // No visual freeze overlay, no early return — main proceeds
-              // through the existing Mode 1 burst loop.
-            } catch (e) {
-              _syncLog(`WORKER-COPROC dispatch failed: ${e?.message || e} — falling back to main replay`);
-              _workerCoprocPending = null;
-              _workerCoprocStats.dispatchFailures++;
-              // fall through to main's local replay
-            }
-          }
-
           const burstStart = performance.now();
           let burstSteps = 0;
           let replayDone = false;
@@ -17913,60 +14861,40 @@
           }
         }
         const localApplied = _writeRingInputs(tickMod, applyFrame);
-        if (RB_TRUE_ROLLBACK) {
-          // Defer log-string allocation until we actually log. Per-tick at
-          // 60 Hz we'd otherwise build N+1 template-literal strings + a
-          // regex-tested array even though only ~1% of ticks log
-          // (anyNonZero short-circuits and 60-frame heartbeat).
-          let anyNonZero = !!(localApplied.buttons || localApplied.lx || localApplied.ly);
-          if (applyFrame >= 0) {
+        if (_knDeepDiagnostics) {
+          if (RB_TRUE_ROLLBACK) {
+            let anyNonZero = !!(localApplied.buttons || localApplied.lx || localApplied.ly);
+            if (applyFrame >= 0) {
+              for (let s = 0; s < rb_numPlayers && !anyNonZero; s++) {
+                if (s === _playerSlot) continue;
+                const inp = _rbGetInput(tickMod, s, applyFrame);
+                if (inp.buttons || inp.lx || inp.ly) anyNonZero = true;
+              }
+            }
+            if (anyNonZero || _frameNum % 60 === 0) {
+              let line = `NORMAL-INPUT-TR f=${_frameNum} apply=${applyFrame} L${_playerSlot}@${applyFrame}[${localApplied.buttons},${localApplied.lx},${localApplied.ly}]`;
+              if (applyFrame >= 0) {
+                for (let s = 0; s < rb_numPlayers; s++) {
+                  if (s === _playerSlot) continue;
+                  const inp = _rbGetInput(tickMod, s, applyFrame);
+                  line += ` R${s}@${applyFrame}[${inp.buttons},${inp.lx},${inp.ly}]`;
+                }
+              }
+              _syncLog(line);
+            }
+          } else if (applyFrame >= 0) {
+            let anyNonZero = false;
             for (let s = 0; s < rb_numPlayers && !anyNonZero; s++) {
-              if (s === _playerSlot) continue;
               const inp = _rbGetInput(tickMod, s, applyFrame);
               if (inp.buttons || inp.lx || inp.ly) anyNonZero = true;
             }
-          }
-          if (anyNonZero || _frameNum % 60 === 0) {
-            let line = `NORMAL-INPUT-TR f=${_frameNum} apply=${applyFrame} L${_playerSlot}@${applyFrame}[${localApplied.buttons},${localApplied.lx},${localApplied.ly}]`;
-            if (applyFrame >= 0) {
+            if (anyNonZero || _frameNum % 60 === 0) {
+              let line = `NORMAL-INPUT f=${applyFrame}`;
               for (let s = 0; s < rb_numPlayers; s++) {
-                if (s === _playerSlot) continue;
                 const inp = _rbGetInput(tickMod, s, applyFrame);
-                line += ` R${s}@${applyFrame}[${inp.buttons},${inp.lx},${inp.ly}]`;
+                line += ` s${s}[${inp.buttons},${inp.lx},${inp.ly}]`;
               }
-            }
-            _syncLog(line);
-          }
-        } else if (applyFrame >= 0) {
-          // Same deferral pattern: only build the log string once we know
-          // we'll actually log it.
-          let anyNonZero = false;
-          for (let s = 0; s < rb_numPlayers && !anyNonZero; s++) {
-            const inp = _rbGetInput(tickMod, s, applyFrame);
-            if (inp.buttons || inp.lx || inp.ly) anyNonZero = true;
-          }
-          if (anyNonZero || _frameNum % 60 === 0) {
-            let line = `NORMAL-INPUT f=${applyFrame}`;
-            for (let s = 0; s < rb_numPlayers; s++) {
-              const inp = _rbGetInput(tickMod, s, applyFrame);
-              line += ` s${s}[${inp.buttons},${inp.lx},${inp.ly}]`;
-            }
-            _syncLog(line);
-          }
-        }
-
-        if (RB_SHADOW_EMU) {
-          if (!_rbShadowReady && !_rbShadowBooting && !_rbShadowFailed) _shadowMaybeStart('normal-tick');
-          if (_rbShadowReady) {
-            const shadowInputs = _shadowBuildInputs(tickMod, localInput, applyFrame);
-            if (_rbShadowVisible) {
-              _shadowShowPersistentOverlay();
-            } else if (RB_SHADOW_LEAD_FRAMES > 0) {
-              const targetFrame = _frameNum + RB_SHADOW_LEAD_FRAMES;
-              _shadowPostLead(targetFrame, shadowInputs, 'normal-lead', 2, false);
-            } else {
-              _shadowPostStep(_frameNum, shadowInputs, 'normal', 1);
-              _shadowShowPersistentOverlay();
+              _syncLog(line);
             }
           }
         }
@@ -18345,7 +15273,7 @@
           // the rollback). The peer's hash IS the canonical "what did this frame
           // look like at the moment of broadcast" — so the right comparison is
           // "what we broadcast" vs "what they broadcast" at the same instant.
-          if (_isRbCheckGameplayPhase()) {
+          if (gpHash !== 0 && _isRbCheckGameplayPhase()) {
             if (!window._rbLocalGameHashes) window._rbLocalGameHashes = {};
             window._rbLocalGameHashes[checkFrame] = gpHash;
             // Trim — keep only the most recent ~16 frames to bound memory.
@@ -18414,8 +15342,10 @@
         // ring entry for that frame, since rollback endpoint saves can replace
         // the earlier predicted hash.
         if (window._rbPendingChecks) {
-          for (const fStr of Object.keys(window._rbPendingChecks)) {
-            const f = parseInt(fStr);
+          for (const checkKey of Object.keys(window._rbPendingChecks)) {
+            const colonIdx = checkKey.indexOf(':');
+            const peerSlotLabel = colonIdx >= 0 ? checkKey.slice(0, colonIdx) : '?';
+            const f = parseInt(colonIdx >= 0 ? checkKey.slice(colonIdx + 1) : checkKey, 10);
             const checkAge = _frameNum - f;
             // Match the stall threshold's depth budget so we wait long enough
             // for rollback-driven hash corrections to finalize before treating
@@ -18424,23 +15354,25 @@
             const _checkAgeBudget = RB_TRUE_ROLLBACK ? Math.min(DELAY_FRAMES + 10, 12) : DELAY_FRAMES + 4;
             const minCheckAge = Math.min(Math.max(_checkAgeBudget, 4), Math.max(_rbRollbackMax - 1, 4));
             if (checkAge > _rbRollbackMax) {
-              delete window._rbPendingChecks[fStr];
-              delete window._rbPendingGameChecks?.[fStr];
-              _syncLog(`RB-CHECK f=${f} STALE (missed finalized window age=${checkAge})`);
+              delete window._rbPendingChecks[checkKey];
+              delete window._rbPendingGameChecks?.[checkKey];
+              _syncLog(`RB-CHECK f=${f} slot=${peerSlotLabel} STALE (missed finalized window age=${checkAge})`);
               continue;
             }
             if (checkAge >= minCheckAge) {
-              const peerHash = window._rbPendingChecks[fStr];
-              delete window._rbPendingChecks[fStr];
+              const peerHash = window._rbPendingChecks[checkKey];
+              delete window._rbPendingChecks[checkKey];
               const localHash = tickMod._kn_gameplay_hash?.(f) ?? window._rbLocalGameHashes?.[f] ?? 0;
               if (localHash === 0) {
-                _syncLog(`RB-CHECK f=${f} STALE (frame not in ring) peer=0x${peerHash.toString(16)}`);
+                _syncLog(
+                  `RB-CHECK f=${f} slot=${peerSlotLabel} STALE (frame not in ring) peer=0x${peerHash.toString(16)}`,
+                );
               } else if (localHash === peerHash) {
                 // Gameplay hash matches — also check game_state_hash for
                 // broader divergence (player positions, animation, objects).
-                const peerGameHash = window._rbPendingGameChecks?.[fStr];
+                const peerGameHash = window._rbPendingGameChecks?.[checkKey];
                 if (peerGameHash != null) {
-                  delete window._rbPendingGameChecks[fStr];
+                  delete window._rbPendingGameChecks[checkKey];
                   const localGameHash = tickMod._kn_game_state_hash?.(f) ?? 0;
                   if (localGameHash !== 0 && peerGameHash !== 0 && localGameHash !== peerGameHash) {
                     // Throttle STATE-DRIFT logging: first + every 300 frames on prod
@@ -18449,7 +15381,7 @@
                     const shouldLog = _isLocalDev || window._stateDriftCount <= 3 || window._stateDriftCount % 10 === 0;
                     if (shouldLog) {
                       _syncLog(
-                        `RB-STATE-DRIFT f=${f} gp=MATCH game=DIFFER peer=0x${peerGameHash.toString(16)} local=0x${localGameHash.toString(16)} — non-gameplay RDRAM diverged (#${window._stateDriftCount})`,
+                        `RB-STATE-DRIFT f=${f} slot=${peerSlotLabel} gp=MATCH game=DIFFER peer=0x${peerGameHash.toString(16)} local=0x${localGameHash.toString(16)} — non-gameplay RDRAM diverged (#${window._stateDriftCount})`,
                       );
                     }
                     // Fire GP-DUMP for context (first 3 + every 10th)
@@ -18567,7 +15499,7 @@
                 // — no temporal skew. If peer hasn't arrived yet, the diff
                 // will run when the message comes in (see rb-blocks handler).
                 if (_knDeepDiagnostics) {
-                  const peerBlocksHex = window._rbPendingBlocks?.[fStr];
+                  const peerBlocksHex = window._rbPendingBlocks?.[checkKey];
                   const localSnap = window._rbLocalBlocks?.[f];
                   const localTaint = window._rbLocalTaint?.[f];
                   if (peerBlocksHex && localSnap && localTaint) {
@@ -18626,7 +15558,7 @@
                   // exactly which 1/32-of-state slice diverged so we can map
                   // the divergence to a subsystem and decide whether to taint
                   // or fix it at the C level.
-                  const peerRegionsCsv = window._rbPendingRegions?.[fStr];
+                  const peerRegionsCsv = window._rbPendingRegions?.[checkKey];
                   const localRegionsCsv = window._rbLocalRegions?.[f];
                   if (peerRegionsCsv && localRegionsCsv) {
                     const peerRegions = peerRegionsCsv.split(',');
@@ -18737,7 +15669,7 @@
                                 // Compare against peer sub-hashes if we have them
                                 // — usually we don't yet on first detection, but
                                 // the peer's response will correlate post-mortem.
-                                const peerSubCsv = window._rbPendingSubHashes?.[key];
+                                const peerSubCsv = window._rbPendingSubHashes?.[`${peerSlotLabel}:${key}`];
                                 const divergingSubs = [];
                                 if (peerSubCsv) {
                                   const peerSubHashes = peerSubCsv.split(',');
@@ -18796,29 +15728,46 @@
                   }
                 }
               }
-              if (window._rbPendingBlocks) delete window._rbPendingBlocks[fStr];
-              if (window._rbPendingRegions) delete window._rbPendingRegions[fStr];
+              if (window._rbPendingBlocks) delete window._rbPendingBlocks[checkKey];
+              if (window._rbPendingRegions) delete window._rbPendingRegions[checkKey];
             }
           }
         }
-        // Clean up old pending checks (older than 60 frames)
-        if (window._rbPendingChecks && _frameNum % 300 === 0) {
-          for (const f of Object.keys(window._rbPendingChecks)) {
-            if (parseInt(f) < _frameNum - 60) delete window._rbPendingChecks[f];
+        // Clean up old pending checks & prune old input maps every 300 frames (M1/M2).
+        if (_frameNum > 0 && _frameNum % 300 === 0) {
+          const checkFrameOfKey = (k) => {
+            const ci = k.indexOf(':');
+            return parseInt(ci >= 0 ? k.slice(ci + 1) : k, 10);
+          };
+          const staleBefore = _frameNum - 60;
+          if (window._rbPendingChecks) {
+            for (const k of Object.keys(window._rbPendingChecks)) {
+              if (checkFrameOfKey(k) < staleBefore) {
+                delete window._rbPendingChecks[k];
+                if (window._rbPendingGameChecks) delete window._rbPendingGameChecks[k];
+              }
+            }
           }
           if (window._rbPendingBlocks) {
-            for (const f of Object.keys(window._rbPendingBlocks)) {
-              if (parseInt(f) < _frameNum - 60) delete window._rbPendingBlocks[f];
+            for (const k of Object.keys(window._rbPendingBlocks)) {
+              if (checkFrameOfKey(k) < staleBefore) delete window._rbPendingBlocks[k];
             }
           }
           if (window._rbPendingRegions) {
-            for (const f of Object.keys(window._rbPendingRegions)) {
-              if (parseInt(f) < _frameNum - 60) delete window._rbPendingRegions[f];
+            for (const k of Object.keys(window._rbPendingRegions)) {
+              if (checkFrameOfKey(k) < staleBefore) delete window._rbPendingRegions[k];
+            }
+          }
+          if (window._rbPendingSubHashes) {
+            for (const k of Object.keys(window._rbPendingSubHashes)) {
+              const p = k.split(':');
+              const sf = parseInt(p.length >= 3 ? p[1] : p[0], 10);
+              if (sf < staleBefore) delete window._rbPendingSubHashes[k];
             }
           }
           if (window._rbLocalBlocks) {
             for (const f of Object.keys(window._rbLocalBlocks)) {
-              if (parseInt(f) < _frameNum - 60) {
+              if (parseInt(f, 10) < staleBefore) {
                 delete window._rbLocalBlocks[f];
                 delete window._rbLocalTaint[f];
               }
@@ -18826,7 +15775,27 @@
           }
           if (window._rbLocalRegions) {
             for (const f of Object.keys(window._rbLocalRegions)) {
-              if (parseInt(f) < _frameNum - 60) delete window._rbLocalRegions[f];
+              if (parseInt(f, 10) < staleBefore) delete window._rbLocalRegions[f];
+            }
+          }
+          if (window._rbLocalSubHashes) {
+            for (const k of Object.keys(window._rbLocalSubHashes)) {
+              if (parseInt(k.split(':')[0], 10) < staleBefore) delete window._rbLocalSubHashes[k];
+            }
+          }
+          // M2: Bound _localInputs and _remoteInputs memory over long matches.
+          // Retain enough history for MAX_CATCH_UP_FRAMES + rollback/resend margin.
+          const inputPruneBefore = _frameNum - Math.max(MAX_CATCH_UP_FRAMES + 120, INPUT_PAST_WINDOW_FRAMES + 120);
+          if (inputPruneBefore > 0) {
+            for (const k of Object.keys(_localInputs)) {
+              if (parseInt(k, 10) < inputPruneBefore) delete _localInputs[k];
+            }
+            for (const slot of Object.keys(_remoteInputs)) {
+              const ring = _remoteInputs[slot];
+              if (!ring) continue;
+              for (const k of Object.keys(ring)) {
+                if (parseInt(k, 10) < inputPruneBefore) delete ring[k];
+              }
             }
           }
         }
@@ -18899,9 +15868,6 @@
               rbFrame: m?._kn_get_frame?.() ?? -1,
               rollbackCount: m?._kn_get_rollback_count?.() ?? -1,
               failedRollbacks: m?._kn_get_failed_rollbacks?.() ?? -1,
-              diagPhase: m?._kn_get_diag_rb_phase?.() ?? -1,
-              diagSlot: m?._kn_get_diag_rb_save_slot?.() ?? -1,
-              diagSerCount: m?._kn_get_diag_rb_serialize_count?.() ?? -1,
               wasmMemSize: m?.HEAPU8?.byteLength ?? -1,
               cDebugTail,
             });
@@ -18969,10 +15935,12 @@
   // to a dedicated thread so the main thread tick loop isn't blocked.
 
   let _syncWorker = null;
+  let _syncWorkerFailed = false;
   let _syncWorkerCallbacks = {}; // id -> callback
   let _syncWorkerNextId = 0;
 
   const getSyncWorker = () => {
+    if (_syncWorkerFailed) return null;
     if (_syncWorker) return _syncWorker;
     const code = [
       'function fnv1a(bytes) {',
@@ -19039,9 +16007,19 @@
       '  } catch(err) { postMessage({id:id, error: err.message}); }',
       '};',
     ].join('\n');
-    const blob = new Blob([code], { type: 'application/javascript' });
-    _syncWorkerUrl = URL.createObjectURL(blob);
-    _syncWorker = new Worker(_syncWorkerUrl);
+    try {
+      const blob = new Blob([code], { type: 'application/javascript' });
+      _syncWorkerUrl = URL.createObjectURL(blob);
+      _syncWorker = new Worker(_syncWorkerUrl);
+    } catch (err) {
+      _syncWorkerFailed = true;
+      if (_syncWorkerUrl) {
+        URL.revokeObjectURL(_syncWorkerUrl);
+        _syncWorkerUrl = null;
+      }
+      _syncLog(`sync worker creation failed: ${err?.message || err} — using main-thread fallback`);
+      return null;
+    }
     _syncWorker.onmessage = (e) => {
       const cb = _syncWorkerCallbacks[e.data.id];
       if (cb) {
@@ -19049,11 +16027,38 @@
         cb(e.data);
       }
     };
+    _syncWorker.onerror = (err) => {
+      const msg = err?.message || 'Sync worker error';
+      _syncLog(`sync worker error: ${msg} — falling back to main thread`);
+      _syncWorkerFailed = true;
+      if (_syncWorker) {
+        try {
+          _syncWorker.terminate();
+        } catch (_) {}
+        _syncWorker = null;
+      }
+      if (_syncWorkerUrl) {
+        URL.revokeObjectURL(_syncWorkerUrl);
+        _syncWorkerUrl = null;
+      }
+      const failed = _syncWorkerCallbacks;
+      _syncWorkerCallbacks = {};
+      for (const cb of Object.values(failed)) cb({ error: msg });
+    };
     return _syncWorker;
   };
 
-  const workerPost = (msg) =>
+  const workerPost = (msg, opts) =>
     new Promise((resolve, reject) => {
+      if (typeof _syncWorkerFailed !== 'undefined' && _syncWorkerFailed) {
+        reject(new Error('Sync worker unavailable'));
+        return;
+      }
+      const worker = getSyncWorker();
+      if (!worker) {
+        reject(new Error('Sync worker unavailable'));
+        return;
+      }
       const id = _syncWorkerNextId++;
       msg.id = id;
       _syncWorkerCallbacks[id] = (result) => {
@@ -19061,18 +16066,27 @@
         else if (result.error) reject(new Error(result.error));
         else resolve(result);
       };
-      // Transfer ArrayBuffers zero-copy to worker (detaches on main thread)
+      // Transfer ArrayBuffers zero-copy only when caller allows detaching.
+      // Compress/decompress paths pass transfer:false so main retains an intact
+      // buffer for main-thread fallback if the worker errors or crashes.
       const transfer = [];
-      if (msg.data?.buffer) transfer.push(msg.data.buffer);
-      if (msg.base?.buffer) transfer.push(msg.base.buffer);
-      getSyncWorker().postMessage(msg, transfer);
+      if (opts?.transfer !== false) {
+        if (msg.data?.buffer) transfer.push(msg.data.buffer);
+        if (msg.base?.buffer) transfer.push(msg.base.buffer);
+      }
+      try {
+        worker.postMessage(msg, transfer);
+      } catch (err) {
+        delete _syncWorkerCallbacks[id];
+        reject(err);
+      }
     });
 
   // -- Compression helpers (delegate to worker when available) ---------------
 
   async function compressState(bytes) {
     try {
-      const result = await workerPost({ type: 'compress', data: bytes });
+      const result = await workerPost({ type: 'compress', data: bytes }, { transfer: false });
       return result.data;
     } catch (e) {
       if (e?.name === 'AbortError') throw e;
@@ -19104,7 +16118,7 @@
 
   async function decompressState(bytes) {
     try {
-      const result = await workerPost({ type: 'decompress', data: bytes });
+      const result = await workerPost({ type: 'decompress', data: bytes }, { transfer: false });
       return result.data;
     } catch (e) {
       if (e?.name === 'AbortError') throw e;
@@ -19151,7 +16165,7 @@
 
   async function compressAndEncode(bytes) {
     try {
-      const result = await workerPost({ type: 'compress-and-encode', data: bytes });
+      const result = await workerPost({ type: 'compress-and-encode', data: bytes }, { transfer: false });
       return result;
     } catch (e) {
       if (e?.name === 'AbortError') throw e;
@@ -19220,7 +16234,6 @@
     if (
       !_useCRollback ||
       !_hasKnSync ||
-      RB_WORKER_COPROC ||
       _isSmashRemix() ||
       _playerSlot !== 0 ||
       _phase !== PHASE_RUNNING ||
@@ -19268,7 +16281,6 @@
     _phase === PHASE_RUNNING &&
     _useCRollback &&
     _hasKnSync &&
-    !RB_WORKER_COPROC &&
     !_isSmashRemix() &&
     !_isSpectator &&
     !_demoMode &&
@@ -19728,7 +16740,7 @@
             window.KNCore.syncFollowUp.correctionOwed(
               owedMod?._kn_get_replay_depth?.() ?? -1,
               owedMod?._kn_peek_pending_rollback?.() ?? -1,
-              !!_workerCoprocPending?.deferred,
+              false,
             );
           for (const sid of watchFor) {
             _followUpWatches.set(sid, { frame, delay, changed: owed, delivered: false });
@@ -20198,10 +17210,13 @@
         }
         return;
       }
-      // XOR in worker (off main thread) — 8MB byte loop would spike 5-15ms on mobile.
-      // Transfer both buffers zero-copy; _lastSyncState is overwritten by _setLastSyncState
-      // below anyway so detaching it here is safe.
-      const xorResult = await workerPost({ type: 'xor', data: decompressed, base: _lastSyncState });
+      const xorBase = _lastSyncState;
+      const xorResult = await workerPost({ type: 'xor', data: decompressed, base: xorBase });
+      if (typeof _lastSyncState !== 'undefined' && _lastSyncState === xorBase) {
+        try {
+          _lastSyncState = null;
+        } catch (_) {}
+      }
       fullBytes = xorResult.data;
     }
 
@@ -20498,12 +17513,6 @@
       // below does this explicitly; the kn-sync branch was missing it.
       recaptureManualRunner(mod, 'kn-sync-write');
 
-      // Cache applied state as delta base for next resync.
-      // Proactive states must NOT update the delta base — the host's delta base only
-      // advances on explicit syncs, so applying a proactive state here would cause
-      // host/guest delta bases to diverge, producing XOR-garbage on the next delta.
-      if (!fromProactive) _setLastSyncState(bytes.slice(), 'applySyncC');
-
       _resyncCount++;
       _consecutiveResyncs++;
       _syncLog(`kn_sync_write: ${Math.round(bytes.length / 1024)}KB, ${(lt1 - lt0).toFixed(1)}ms`);
@@ -20602,9 +17611,6 @@
         mod._emscripten_notify_memory_growth(0);
       }
 
-      // Cache applied state as delta base (same proactive guard as C path above)
-      if (!fromProactive) _setLastSyncState(new Uint8Array(bytes), 'applySyncFallback');
-
       _resyncCount++;
       _consecutiveResyncs++;
       _syncLog(`loadState: ${Math.round(bytes.length / 1024)}KB, ${(lt1 - lt0).toFixed(1)}ms`);
@@ -20684,7 +17690,6 @@
     _clearLifecycleResyncGuard('sync apply');
     const syncMsg = `sync #${_resyncCount} applied (frame ${frame} -> ${_frameNum}, next in ${_syncCheckInterval}f)`;
     _syncLog(syncMsg);
-    _shadowScheduleResync('sync-apply');
     if (now - _lastResyncToastTime > 5000) {
       _lastResyncToastTime = now;
       _config?.onSyncStatus?.('Desync corrected');
@@ -20788,6 +17793,10 @@
       clearInterval(_flushInterval);
       _flushInterval = null;
     }
+    if (_earlyFlushTimeout) {
+      clearTimeout(_earlyFlushTimeout);
+      _earlyFlushTimeout = null;
+    }
     // Drop the unload/hidden flush listeners so their closure (which retains
     // _drainCDebugLog, _buildFlushPayload, _flushViaHttp) can be GC'd between
     // game cycles. The window flag is what guards re-registration in
@@ -20828,14 +17837,7 @@
     // Close all peer connections and clear reconnect timers
     for (const [sid, p] of Object.entries(_peers)) {
       clearStartupConnectWatchdog(p);
-      if (p._reconnectTimeout) {
-        clearTimeout(p._reconnectTimeout);
-        p._reconnectTimeout = null;
-      }
-      if (p._disconnectTimer) {
-        clearTimeout(p._disconnectTimer);
-        p._disconnectTimer = null;
-      }
+      clearPeerReconnectTimers(p);
       if (p.dc)
         try {
           p.dc.close();
@@ -20981,6 +17983,8 @@
       _syncWorker.terminate();
       _syncWorker = null;
     }
+    _syncWorkerFailed = false;
+    _lastSyncState = null;
     if (_syncWorkerUrl) {
       URL.revokeObjectURL(_syncWorkerUrl);
       _syncWorkerUrl = null;
@@ -21069,10 +18073,24 @@
     // Clear debug log between sessions
     _debugLog.length = 0;
 
-    // Clear boot/CSS sync flags so they re-trigger on next match.
-    // Without this, subsequent matches skip the state-push that
-    // aligns frame_counter (used by get_random_int_safe_ for RNG).
+    // Clear boot/CSS sync flags & rollback check caches so Match 2 starts clean (M2).
     window._knBootSyncDone = undefined;
+    window._rbPendingChecks = {};
+    window._rbPendingGameChecks = {};
+    window._rbPendingBlocks = {};
+    window._rbPendingRegions = {};
+    window._rbPendingSubHashes = {};
+    window._rbLocalGameHashes = {};
+    window._rbLocalBlocks = {};
+    window._rbLocalTaint = {};
+    window._rbLocalRegions = {};
+    window._rbLocalSubHashes = {};
+    window._stateDriftCount = 0;
+    window._knLastGpCssFrame = 0;
+    window._knPostSyncDiagFrames = 0;
+    window._knLastCInputAlignFrame = undefined;
+    window._knLastSoloPretickFrame = undefined;
+    window._knLastCPhantomReleaseFrame = undefined;
 
     _config = null;
   };
@@ -21422,7 +18440,6 @@
         debugLog: m._kn_get_debug_log ? window.UTF8ToString(m._kn_get_debug_log()) : null,
       };
     },
-    getShadowStats: () => _shadowStatsSnapshot(),
     isCRollback: () => _useCRollback,
     isInGameplay: () => _inGameplay,
     // Raw scene + game_status from RDRAM, for both SSB64 and Smash Remix.
