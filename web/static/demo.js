@@ -125,6 +125,9 @@
   // Throttle HUD text rewrites to ~5Hz so values stay legible.
   let _lastHudRenderAt = 0;
   const HUD_RENDER_INTERVAL_MS = 200;
+  // Edge-trigger match transitions (H21) instead of dispatching 60 Hz frame events.
+  let _lastInMatchStrict = false;
+  let _lastInMatchInclusive = false;
 
   // Funnel state — counts every rollback ON/OFF transition (manual + auto).
   // Once the user has seen the contrast a few times, the play CTA promotes
@@ -747,11 +750,13 @@
     const inMatchStrict = !!window.NetplayRollback?.isInMatch?.();
     const inMatch = !!window.NetplayRollback?.isInMatchOrPaused?.();
     _checkAutopilot(counters);
-    // The run state finds the edges: the strict one (`fakePeerActive`) fires
-    // on every pause/unpause so fake-peer silences immediately, while the UI
-    // edge (`matchEntered`, `matchLeft`) only fires on real match boundaries
-    // (battle entry / battle exit).
-    _run.send({ type: 'frame', strict: inMatchStrict, inclusive: inMatch });
+    // Edge-trigger match transitions so the run state only processes actual
+    // strict/inclusive boundary changes instead of running every rAF tick.
+    if (inMatchStrict !== _lastInMatchStrict || inMatch !== _lastInMatchInclusive) {
+      _lastInMatchStrict = inMatchStrict;
+      _lastInMatchInclusive = inMatch;
+      _run.send({ type: 'frame', strict: inMatchStrict, inclusive: inMatch });
+    }
 
     _nativeRAF(_updateHud);
   };

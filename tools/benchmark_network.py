@@ -129,7 +129,6 @@ ENGINE_SCRIPTS = (
     "/static/play.js",
     "/static/core-redirector.js",
     "/static/rollback-tick-worker.js",
-    "/static/rollback-shadow-worker.js",
 )
 CORE_MEMBERS = ("mupen64plus_next_libretro.js", "mupen64plus_next_libretro.wasm")
 

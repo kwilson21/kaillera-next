@@ -40,16 +40,9 @@ export interface KnownPlayer {
  * The index of a live connection belonging to `persistentId` in `slot`, filed
  * under some id other than `sid`; -1 only if there is none.
  */
-//@ requires persistentId.length > 0
-//@ ensures -1 <= \result && \result < connections.length
-//@ ensures \result >= 0 ==> connections[\result].persistentId === persistentId && connections[\result].slot === slot && connections[\result].live && connections[\result].key !== sid
-//@ ensures \result === -1 ==> forall(k: nat, k < connections.length ==> !(connections[k].persistentId === persistentId && connections[k].slot === slot && connections[k].live && connections[k].key !== sid))
 export function liveConnectionOf(connections: Connection[], persistentId: string, slot: number, sid: string): number {
   let i = 0;
   while (i < connections.length) {
-    //@ invariant 0 <= i && i <= connections.length
-    //@ invariant forall(k: nat, k < i ==> !(connections[k].persistentId === persistentId && connections[k].slot === slot && connections[k].live && connections[k].key !== sid))
-    //@ decreases connections.length - i
     const c = connections[i]!;
     if (c.persistentId === persistentId && c.slot === slot && c.live && c.key !== sid) {
       return i;
@@ -73,7 +66,6 @@ export interface RosterPlayer {
  * `isOwn` is true for this page's own roster entry, which never has a
  * connection.
  */
-//@ ensures isOwn ==> \result === player.socketId
 export function rosterKey(
   player: RosterPlayer,
   isOwn: boolean,

@@ -11,8 +11,9 @@ import pytest
 
 @pytest.fixture
 def analyze(tmp_path, monkeypatch, capsys):
-    # This JSONL report runs independently of the CLI's optional SQL engine.
+    # This JSONL report runs independently of the CLI's optional SQL/dataframe engines.
     monkeypatch.setitem(sys.modules, "duckdb", ModuleType("duckdb"))
+    monkeypatch.setitem(sys.modules, "polars", ModuleType("polars"))
     script = Path(__file__).resolve().parents[1] / "tools" / "analyze_match.py"
     query = runpy.run_path(str(script))["query_tick_performance"]
 

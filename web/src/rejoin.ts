@@ -25,11 +25,6 @@ export type RejoinVerdict = 'keep' | 'gameEnded' | 'matchReplaced';
  * @param roomPlaying   the server says the room is playing
  * @param roomMatchId   the match the server is running; empty if none or unknown
  */
-//@ ensures !inGame ==> \result === "keep"
-//@ ensures inGame && !roomPlaying ==> \result === "gameEnded"
-//@ ensures \result === "matchReplaced" ==> inGame && roomPlaying && pageMatchId !== roomMatchId
-//@ ensures inGame && roomPlaying && pageMatchId === roomMatchId ==> \result === "keep"
-//@ ensures inGame && roomPlaying && pageMatchId.length > 0 && roomMatchId.length > 0 && pageMatchId !== roomMatchId ==> \result === "matchReplaced"
 export function reconcileRejoin(
   inGame: boolean,
   pageMatchId: string,
@@ -56,9 +51,6 @@ export function reconcileRejoin(
  */
 export type RejoinAnswer = 'resumed' | 'retry' | 'dropped';
 
-//@ ensures error.length === 0 ==> \result === "resumed"
-//@ ensures error === "Rate limited" ==> \result === "retry"
-//@ ensures error.length > 0 && error !== "Rate limited" ==> \result === "dropped"
 export function rejoinAnswer(error: string): string {
   if (error.length === 0) return 'resumed';
   if (error === 'Rate limited') return 'retry';

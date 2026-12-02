@@ -19,9 +19,6 @@
  * @param inCohort    the player's slot was one of those that began that sync
  * @param slotActive  the player's slot is already playing in the running match
  */
-//@ ensures running ==> \result === !slotActive
-//@ ensures !running && !syncBegun ==> \result === false
-//@ ensures !running && syncBegun ==> \result === !inCohort
 export function heldAsLateJoiner(
   running: boolean,
   syncBegun: boolean,

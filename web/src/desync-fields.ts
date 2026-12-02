@@ -28,9 +28,6 @@ export const MATCH_PHASE_FIELD = 17;
  * whole game. Fields 0-15 are four groups of four: stocks, character id,
  * character-select cursor and character-select choice, one per slot.
  */
-//@ requires 0 <= fid
-//@ ensures fid <= 15 ==> \result !== null
-//@ ensures fid > 15 ==> \result === null
 export function slotForField(fid: number): number | null {
   if (fid <= 3) return fid;
   if (fid <= 7) return fid - 4;
@@ -75,11 +72,6 @@ export function fieldEligibleInPhase(fid: number, phase: number, battleScene: nu
  * @param battleScene, cssScene   the game's own scene numbers for a match
  *                      and for character select (web/src/address-maps.ts)
  */
-//@ requires ha.length >= 21 && hb.length >= 21 && lastFlagged.length >= 21
-//@ ensures \result.length <= 21
-//@ ensures forall(j: nat, j < \result.length ==> 0 <= \result[j] && \result[j] < 21 && ha[\result[j]] !== hb[\result[j]])
-//@ ensures ha[17] !== hb[17] ==> \result.length === 1 && \result[0] === 17
-//@ ensures ha[17] === hb[17] ==> forall(j: nat, j < \result.length ==> 0 <= \result[j] && \result[j] < 21 && \result[j] !== 17 && fieldEligibleInPhase(\result[j], phase, battleScene, cssScene) && frame - lastFlagged[\result[j]] >= dedupWindow)
 export function fieldsToFlag(
   ha: number[],
   hb: number[],
@@ -94,10 +86,6 @@ export function fieldsToFlag(
   const flagged: number[] = [];
   let fid = 0;
   while (fid < 21) {
-    //@ invariant 0 <= fid && fid <= 21
-    //@ invariant flagged.length <= fid
-    //@ invariant forall(j: nat, j < flagged.length ==> 0 <= flagged[j] && flagged[j] < 21 && ha[flagged[j]] !== hb[flagged[j]] && flagged[j] !== 17 && fieldEligibleInPhase(flagged[j], phase, battleScene, cssScene) && frame - lastFlagged[flagged[j]] >= dedupWindow)
-    //@ decreases 21 - fid
     if (
       fid !== 17 &&
       ha[fid] !== hb[fid] &&

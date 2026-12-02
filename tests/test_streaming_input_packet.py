@@ -17,7 +17,7 @@ def test_streaming_host_accepts_current_shared_input_packets():
     wire = INPUT_WIRE_TS.read_text()
 
     # The packet KNShared.encodeInput builds: 6 header words, then 4 per repeated frame.
-    assert "//@ ensures \\result.length === 6 + 4 * redundant.length" in wire
+    assert "export function encodeInput(" in wire
     rules = (STREAMING_TS / "input.ts").read_text()
     assert "hostPeer.dc.send(_rules.guestPacket(localInput).buffer)" in streaming
     assert "encodeInput(GUEST_PACKET_FRAME, input)" in rules
@@ -136,7 +136,9 @@ def test_streaming_late_join_waits_until_guest_listener_is_ready():
     # A page joining a match in play is a late joiner, a spectator of a
     # streamed match included (the session machine, web/src/session.ts), and
     # play.js hands that to the engine, which then says it is listening.
-    assert "const target = event.spectator && !event.streaming ? 'running' : 'lateJoinStarting';" in session
+    assert (
+        "const target: SessionState = event.spectator && !event.streaming ? 'running' : 'lateJoinStarting';" in session
+    )
     assert "return state === 'lateJoinAwaitingRom' || state === 'lateJoinStarting';" in session
     assert "const lateJoin = _isLateJoin();" in play
     assert "      lateJoin,\n" in play

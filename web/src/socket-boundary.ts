@@ -1,23 +1,18 @@
 /**
  * The socket boundary: what the server and peers send this page is decoded
  * before any handler sees it (`createBoundary`). Every message the server
- * authors is decoded against the schema generated from the server's own
+ * authors is decoded against the validator generated from the server's own
  * models (protocol.gen.ts); a relay of what a peer sent, and a string a
  * DataChannel delivers (the rollback engine's `lockstep` and `sync-state`
  * channels, play.js's ROM transfer channel), against peer-protocol.ts. A
  * message that does not match is dropped, and logged once: no handler runs
  * on it.
- *
- * The server holds every message it builds to the same model on the way out
- * (payloads.py `checked`, `extra="forbid"`), so a decoded server message is
- * the message as sent; the schemas transform nothing.
  */
-import { Result, Schema } from 'effect';
 import { checkPeerText, checkRelay, type PeerChannel } from './peer-protocol.ts';
 import { JoinRoomAck, serverEvents, SessionLogAck, type ServerEventName, UsersUpdated } from './protocol.ts';
-import { issueFinder, redactPath, type WirePayload } from './wire.ts';
+import { issueFinder, s, type FieldValidator, type Validator, type WirePayload } from './wire.ts';
 
-export { redactPath, type WirePayload } from './wire.ts';
+export { type WirePayload } from './wire.ts';
 
 /** Acks the server builds itself, by the event they answer. */
 const serverAcks = {
@@ -44,15 +39,12 @@ const LOG_ISSUE_MAX = 300;
 /** A server message, decoded against its schema: its value, or why it was not taken. */
 export type Taken<A> = { readonly ok: true; readonly value: A } | { readonly ok: false; readonly issue: string };
 
-const decoder = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) => {
-  const decode = Schema.decodeUnknownResult(schema);
-  return (data: WirePayload): Taken<S['Type']> => {
-    const result = decode(data);
-    return Result.isSuccess(result)
-      ? { ok: true, value: result.success }
-      : { ok: false, issue: redactPath(result.failure.message, schema.ast).slice(0, LOG_ISSUE_MAX) };
+const decoder =
+  <A>(schema: Validator<A>) =>
+  (data: WirePayload): Taken<A> => {
+    const result = schema.parse(data, '');
+    return result.ok ? result : { ok: false, issue: result.issue.slice(0, LOG_ISSUE_MAX) };
   };
-};
 
 // A page loaded before a deploy keeps running against the new server until
 // version-guard reloads it: within a minute while no match is on, at the end of
@@ -67,10 +59,14 @@ const decoder = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) => {
 //   reloads it into the new code.
 // A field the server removes or retypes drops the message on an old page, so
 // payloads.py changes a field a page reads only by adding a new one.
-const newerServer = <F extends Pick<typeof UsersUpdated.fields, 'mode' | 'status'>>(fields: F) => ({
+const newerServer = <
+  F extends Readonly<Record<string, FieldValidator>> & Pick<typeof UsersUpdated.fields, 'mode' | 'status'>,
+>(
+  fields: F,
+) => ({
   ...fields,
-  mode: Schema.NullOr(Schema.String),
-  status: Schema.String,
+  mode: s.nullOr(s.string()),
+  status: s.string(),
 });
 const roomFromNewerServer = UsersUpdated.mapFields(newerServer);
 const joinAckFromNewerServer = JoinRoomAck.mapFields(newerServer);

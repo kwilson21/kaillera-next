@@ -256,7 +256,6 @@ def test_host_has_the_same_return_deadline_with_or_without_other_players(server,
         events = AsyncMock(wraps=server.emit)
         monkeypatch.setattr(server, "emit", events)
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         room, guest = await lobby(server)
         if not with_guest:
             await server._handle_eio_disconnect("guest-transport", "transport close")
@@ -377,7 +376,6 @@ def test_host_rejoins_just_before_deadline_and_cancels_closure(server, monkeypat
         now = 0
         monkeypatch.setattr(signaling, "_now_ms", lambda: now)
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         room, _ = await lobby(server)
         room.status, room.match_id = "playing", "current"
         await server._handle_eio_disconnect("host-transport", "transport close")
@@ -420,7 +418,6 @@ def test_native_authority_leaves_before_another_player_joins(server, monkeypatch
             room.owner = guest
         room.status, room.mode, room.match_id = "playing", mode, "old"
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         events = AsyncMock(wraps=server.emit)
         monkeypatch.setattr(server, "emit", events)
 
@@ -473,7 +470,6 @@ def test_slow_departure_history_allows_another_host_to_return_and_keeps_log_orde
             recorded.append(reason)
 
         monkeypatch.setattr(signaling.db, "set_session_ended", record)
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         leave = asyncio.create_task(signaling.leave_room("leaving"))
         await asyncio.wait_for(writing.wait(), 2)
         if cancel_leave:
@@ -512,7 +508,6 @@ def test_promoted_owner_starts_the_rematch_in_p1(server, monkeypatch, occupied_p
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
         monkeypatch.setattr(signaling.db, "register_match", AsyncMock())
         monkeypatch.setattr(signaling.stats, "record_match", AsyncMock())
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         room.rom_ready.update((room.owner, guest))
         assert await signaling.start_game(room.owner, {"mode": "rollback"}) is None
         first_match = room.match_id
@@ -561,7 +556,6 @@ def test_a_departure_log_failure_cannot_strand_the_remaining_owner(server, monke
         if restoring:
             room.match_participants = room.slots.copy()
             room.resume_deadline = signaling._now_ms() + 120_000
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
         monkeypatch.setattr(signaling.db, failed_write, AsyncMock(side_effect=BackendError("database unavailable")))
         assert await signaling.leave_room(original) is None
@@ -644,7 +638,6 @@ def test_original_host_emulator_only_keeps_a_fight_with_its_original_players(ser
         monkeypatch.setattr(signaling.db, "register_match", AsyncMock())
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
         monkeypatch.setattr(signaling.stats, "record_match", AsyncMock())
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         room.rom_ready = {room.owner, guest}
         assert await signaling.start_game(room.owner, {"mode": "rollback"}) is None
         match = room.match_id
@@ -716,7 +709,6 @@ def test_recovered_fight_requires_every_original_socket_before_release(server, m
         monkeypatch.setattr(signaling.db, "register_match", AsyncMock())
         monkeypatch.setattr(signaling.db, "set_session_ended", AsyncMock())
         monkeypatch.setattr(signaling.stats, "record_match", AsyncMock())
-        monkeypatch.setattr(signaling.desync_vision, "run_postmortem", AsyncMock())
         events = AsyncMock(wraps=server.emit)
         monkeypatch.setattr(server, "emit", events)
         for member in room.players.values():

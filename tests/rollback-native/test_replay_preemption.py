@@ -8,8 +8,6 @@ import pytest
 def arm(lib):
     lib.kn_rollback_init(8, 1, 0, 3)
     lib.kn_set_true_rollback(1)
-    lib.kn_get_rdram_ptr.restype = ctypes.c_void_p
-    lib.kn_set_rdram_preserve(ctypes.c_void_p(lib.kn_get_rdram_ptr()))
     lib.kn_test_set_live(1, 0)
 
 

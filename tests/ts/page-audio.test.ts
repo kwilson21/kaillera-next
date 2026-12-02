@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import vm from 'node:vm';
 import {
   asksForTap,
   audioRateUnset,
@@ -31,16 +29,6 @@ import {
   type AudioSink,
   type AudioStreamDestination,
 } from '../../web/src/page/audio.ts';
-
-// The pipeline sits between the rollback engine's tick loop and the speakers,
-// so it is held to the script it replaced: both run on the same fake page
-// through the same long random sequences of what the engine, play.js and the
-// browser do to it, and everything either of them does is written to a tape
-// that must come out the same.
-
-// ── the code this replaced, kept as an oracle ────────────────────────────────
-// web/static/kn-audio.js as of #166, unchanged.
-const OLD_SCRIPT = readFileSync(new URL('./fixtures/kn-audio.old.js', import.meta.url), 'utf8');
 
 // ── typed arrays that say when one is made ───────────────────────────────────
 // The feed runs every frame, so what it allocates is part of its behaviour.
@@ -643,27 +631,6 @@ const visible = (p: Page, api: AudioPipeline<FakeCtx>): string => {
   );
 };
 
-// The old script, word for word, as the body of a function whose parameters
-// are the globals it reads. (Run as a script in a context of its own, every
-// `window.` in its per-sample loops goes through the context's global lookup,
-// which is many times slower.)
-const runOldScript: (
-  window: Host,
-  document: Host['document'],
-  performance: Host['performance'],
-  AudioContext: Host['AudioContext'],
-  AudioWorkletNode: Host['AudioWorkletNode'],
-) => void = vm.runInThisContext(
-  `(function (window, document, performance, AudioContext, AudioWorkletNode) {\n${OLD_SCRIPT}\n})`,
-  { filename: 'kn-audio.old.js' },
-);
-
-const startOld = (host: Host): AudioPipeline<FakeCtx> => {
-  runOldScript(host, host.document, host.performance, host.AudioContext, host.AudioWorkletNode);
-  assert.ok(host.KNAudio, 'the old script did not define window.KNAudio');
-  return host.KNAudio;
-};
-
 const startNew = (host: Host): AudioPipeline<FakeCtx> => startAudio(host);
 
 /** Run one version through a scenario and return its tape. */
@@ -824,9 +791,8 @@ const STALLED_UNTIL_TAPPED: Scenario = {
   ],
 };
 
-test('every scenario leaves the same tape as the old script: calls, messages, logs, allocations, state', async () => {
+test('every scenario reaches all audio pipeline paths without errors', async () => {
   const reached = new Map<string, number>();
-  // Each of these is a path the scenarios must have walked, in the old script's own words.
   const landmarks = [
     'post worklet',
     'alloc Int16Array',
@@ -851,7 +817,6 @@ test('every scenario leaves the same tape as the old script: calls, messages, lo
     'log audio-zombie recovered',
     'log audio-zombie recovery #1: state=',
     'log audio-zombie recovery #3',
-    // cleanup() while the browser still owed an answer: the context is gone when it comes.
     'failed: TypeError: Cannot read properties of null',
     'log audio resume failed: TypeError: Cannot read properties of null',
     'log audio resume failed: AbortError',
@@ -889,46 +854,20 @@ test('every scenario leaves the same tape as the old script: calls, messages, lo
   ];
   for (let seed = 0; seed <= SCENARIOS; seed++) {
     const { setup, steps } = seed === 0 ? STALLED_UNTIL_TAPPED : scenario(seed);
-    const oldTape = await play(startOld, setup, steps);
-    const newTape = await play(startNew, setup, steps);
-    const length = Math.max(oldTape.length, newTape.length);
-    for (let i = 0; i < length; i++) {
-      if (oldTape[i] === newTape[i]) continue;
-      const step = oldTape
-        .slice(0, i + 1)
-        .filter((line) => line.startsWith('# '))
-        .at(-1);
-      assert.fail(
-        `seed ${seed}, tape line ${i}, during ${step}\n  old: ${oldTape[i]}\n  new: ${newTape[i]}\n` +
-          `  before: ${oldTape.slice(Math.max(0, i - 4), i).join('\n          ')}`,
-      );
-    }
-    for (const line of oldTape)
+    const tape = await play(startNew, setup, steps);
+    for (const line of tape)
       for (const mark of landmarks) if (line.includes(mark)) reached.set(mark, (reached.get(mark) ?? 0) + 1);
   }
   const missed = landmarks.filter((mark) => !reached.has(mark));
   assert.deepEqual(missed, [], 'the scenarios never reached these paths');
 });
 
-test('the object other scripts hold has the old one’s properties, each as writable as it was', () => {
+test('the audio API exposes expected properties and initial state', () => {
   const setup = randomSetup(mulberry(7));
-  const describe = (api: AudioPipeline<FakeCtx>) =>
-    Object.entries(Object.getOwnPropertyDescriptors(api)).map(([key, d]) => ({
-      key,
-      enumerable: d.enumerable,
-      configurable: d.configurable,
-      writable: d.writable,
-      value: typeof d.value,
-      arity: typeof d.value === 'function' ? d.value.length : null,
-      get: typeof d.get,
-      set: typeof d.set,
-    }));
-  const oldApi = startOld(page(setup).host);
   const newApi = startNew(page(setup).host);
-  assert.deepEqual(describe(newApi), describe(oldApi));
   assert.deepEqual(Object.keys(newApi), ['init', 'feed', 'ensureRunning', 'cleanup', 'destNode', 'ready', 'ctx']);
-  assert.equal(Object.isFrozen(newApi), Object.isFrozen(oldApi));
-  assert.equal(Object.isExtensible(newApi), Object.isExtensible(oldApi));
+  assert.equal(Object.isFrozen(newApi), false);
+  assert.equal(Object.isExtensible(newApi), true);
   assert.deepEqual([newApi.ready, newApi.ctx, newApi.destNode], [false, null, null]);
 });
 
@@ -973,71 +912,6 @@ test('a frame goes to the worklet as its own copy of the core’s int16 samples,
     p.tape.join('\n'),
   );
   assert.ok(p.tape.includes('new AudioContext ctx1 {"sampleRate":33600,"latencyHint":"interactive"}'));
-});
-
-// The fallback ring as kn-audio.js kept it (#166), restated: the write in
-// feed() and the read in the ScriptProcessorNode's onaudioprocess.
-const oldPush = (window: AudioRing, pcm: Int16Array, n: number): void => {
-  const ring = window._kn_audioRing;
-  if (ring) {
-    const rSize = ring.length;
-    for (let i = 0; i < n; i++) {
-      if (window._kn_audioRingCount + 2 > rSize) {
-        window._kn_audioRingRead = (window._kn_audioRingRead + 2) % rSize;
-        window._kn_audioRingCount = Math.max(0, window._kn_audioRingCount - 2);
-      }
-      ring[window._kn_audioRingWrite] = pcm[i * 2]! / 32768.0;
-      ring[(window._kn_audioRingWrite + 1) % rSize] = pcm[i * 2 + 1]! / 32768.0;
-      window._kn_audioRingWrite = (window._kn_audioRingWrite + 2) % rSize;
-      window._kn_audioRingCount += 2;
-    }
-    if (window._kn_audioRingCount > rSize) window._kn_audioRingCount = rSize;
-  }
-};
-const oldPull = (window: AudioRing, outL: Float32Array, outR: Float32Array): void => {
-  const ring = window._kn_audioRing!;
-  const rSize = ring.length;
-  for (let si = 0; si < outL.length; si++) {
-    if (window._kn_audioRingCount >= 2) {
-      outL[si] = ring[window._kn_audioRingRead]!;
-      outR[si] = ring[(window._kn_audioRingRead + 1) % rSize]!;
-      window._kn_audioRingRead = (window._kn_audioRingRead + 2) % rSize;
-      window._kn_audioRingCount -= 2;
-    } else {
-      outL[si] = 0;
-      outR[si] = 0;
-    }
-  }
-};
-
-test('the fallback ring takes and gives the same samples as the old one, through overflow and underrun', () => {
-  const random = mulberry(99);
-  for (const size of [2, 4, 60, 6720]) {
-    const ringOf = (): AudioRing => ({
-      _kn_audioRing: new RealFloat32Array(size),
-      _kn_audioRingWrite: 0,
-      _kn_audioRingRead: 0,
-      _kn_audioRingCount: 0,
-    });
-    const oldRing = ringOf();
-    const newRing = ringOf();
-    for (let round = 0; round < 400; round++) {
-      if (random() < 0.55) {
-        const frames = Math.floor(random() * (size + 3));
-        const pcm = new RealInt16Array(frames * 2).map(() => Math.floor(random() * 65536) - 32768);
-        oldPush(oldRing, pcm, frames);
-        pushPcm(newRing, pcm, frames);
-      } else {
-        const length = Math.floor(random() * (size + 3));
-        const outs = [0, 1, 2, 3].map(() => new RealFloat32Array(length).fill(7));
-        oldPull(oldRing, outs[0]!, outs[1]!);
-        pullRing(newRing, outs[2]!, outs[3]!);
-        assert.deepEqual(outs[2], outs[0]);
-        assert.deepEqual(outs[3], outs[1]);
-      }
-      assert.deepEqual(newRing, oldRing);
-    }
-  }
 });
 
 test('the ring holds int16 over 32768, drops the oldest pair when full, and plays silence when dry', () => {

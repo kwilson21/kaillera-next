@@ -28,8 +28,10 @@ RUN pip install --no-cache-dir uv==0.13.9 \
     && pip install --no-cache-dir -r /tmp/requirements.txt \
     && pip uninstall -y uv && rm /tmp/requirements.txt
 
-# Copy application code
-COPY server/ server/
+# Copy application code (explicit subdirectories only — never leak local .env/certs/data/.venv)
+COPY server/src server/src
+COPY server/migrations server/migrations
+COPY server/config server/config
 COPY web/ web/
 COPY --from=web /build/web/static/dist web/static/dist
 

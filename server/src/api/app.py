@@ -11,8 +11,6 @@ V1 endpoints:
   GET  /play.html               play page with injected OG meta tags
   GET  /                        homepage with injected OG meta tags
   GET  /api/landing-build       landing build id (landing Worker staleness check)
-  GET  /api/cached-state/{h}    download cached save state
-  POST /api/cache-state/{h}     upload save state to cache
   POST /api/session-log          HTTP fallback for session log flush
   POST /api/client-event        submit client error/diagnostic event
   POST /api/wake-event          submit landing-page wake timing
@@ -52,15 +50,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import ColumnElement, Select, func, or_, select
 from starlette.middleware.gzip import GZipMiddleware
 
-from src import db, known_roms, landing_build, retention, state, state_cache, stats, training_consent
+from src import db, known_roms, landing_build, retention, state, stats, training_consent
 from src.api import og_card, turn
 from src.api.og import (
-    _ROM_SHARING_RAW,
     GAME_INFO,
     _inject_kn_config,
     build_og_tags,
     feature_enabled_for_host,
     inject_og_tags,
+    rom_sharing_raw,
 )
 from src.api.payloads import FeedbackPayload, canonical_game_mode
 from src.api.signaling import (
@@ -79,6 +77,7 @@ from src.api.signaling import (
     room_is_live,
     rooms,
     verify_upload_token,
+    verify_upload_token_claims,
 )
 from src.log_archive import ArchiveUnreadable
 from src.ratelimit import check_ip, extract_ip, ip_hash
@@ -246,9 +245,6 @@ def _client_ip(request: Request) -> str:
     return extract_ip(request)
 
 
-_STATE_MAX_SIZE = 20 * 1024 * 1024  # 20MB raw save state
-
-
 # ── Security headers middleware ───────────────────────────────────────────────
 
 
@@ -281,6 +277,7 @@ class SecurityHeadersMiddleware:
         "font-src 'self' data: https://fonts.gstatic.com; "
         "object-src 'none'; "
         "base-uri 'none'; "
+        "form-action 'self'; "
         "frame-ancestors 'self'"
     )
     # The front page adds one thing: its click-to-play videos
@@ -298,7 +295,7 @@ class SecurityHeadersMiddleware:
     def _csp_for(cls, path: str) -> bytes:
         # EmulatorJS pages need eval/inline/blob:. Every other route gets the
         # strict policy by default.
-        if path in {"/play.html", "/demo.html", "/static/rollback-shadow-worker.js"}:
+        if path in {"/play.html", "/demo.html"}:
             return cls._CSP_PLAY.encode()
         if path.startswith("/static/ejs/cores/"):
             return cls._CSP_PLAY.encode()
@@ -317,6 +314,8 @@ class SecurityHeadersMiddleware:
 
         async def send_with_headers(message: dict) -> None:
             if message["type"] == "http.response.start":
+                existing = list(message.get("headers", []))
+                existing_names = {k.lower() for k, _ in existing}
                 extra: list[tuple[bytes, bytes]] = [
                     (b"content-security-policy", self._csp_for(path)),
                     (b"x-frame-options", b"SAMEORIGIN"),
@@ -324,15 +323,16 @@ class SecurityHeadersMiddleware:
                     (b"strict-transport-security", b"max-age=63072000; includeSubDomains"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
                     (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
-                    (b"cache-control", self._cache_control(path, query, message["status"]).encode()),
                 ]
+                if b"cache-control" not in existing_names:
+                    extra.append((b"cache-control", self._cache_control(path, query, message["status"]).encode()))
                 # COOP/COEP breaks OG image fetches by crawlers. The front page
                 # doesn't need cross-origin isolation (only the game does), and
                 # COEP would block its click-to-play video.
                 if not path.startswith("/static/og/") and path not in self._LANDING_PATHS:
                     extra.append((b"cross-origin-opener-policy", b"same-origin"))
                     extra.append((b"cross-origin-embedder-policy", b"require-corp"))
-                message["headers"] = list(message.get("headers", [])) + extra
+                message["headers"] = existing + extra
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
@@ -424,7 +424,11 @@ class PublicCorsMiddleware:
 
 
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "web", "static")
-_VERSION_CACHE: dict = {"key": None, "value": "dev"}
+_VERSION_CACHE: dict = {"key": None, "value": "dev", "prod_locked": False}
+
+
+def _is_production() -> bool:
+    return os.environ.get("ALLOWED_ORIGIN", "*") != "*"
 
 
 def _git_head_version() -> str:
@@ -488,12 +492,18 @@ def _asset_version() -> str:
       3. Pure mtime/count signature when git is unavailable.
       4. "dev" fallback.
 
-    Cached by mtime signature so the cost of repeated calls is just a
-    handful of stat() syscalls per request — no file reads.
+    Cached once in production (static files are immutable in a deployed
+    container, avoiding per-request os.walk and git subprocess calls on the
+    event loop), and cached by mtime signature in dev for hot reloads.
     """
-    sig = _static_mtime_signature()
     cached = _VERSION_CACHE
+    if _is_production() and cached.get("prod_locked"):
+        return cached["value"]
+
+    sig = _static_mtime_signature()
     if cached["key"] == sig:
+        if _is_production():
+            cached["prod_locked"] = True
         return cached["value"]
 
     git = _git_head_version()
@@ -508,6 +518,8 @@ def _asset_version() -> str:
 
     _VERSION_CACHE["key"] = sig
     _VERSION_CACHE["value"] = version
+    if _is_production():
+        _VERSION_CACHE["prod_locked"] = True
     return version
 
 
@@ -597,8 +609,11 @@ def _compute_core_info() -> dict:
 
 
 def _get_core_info() -> dict:
-    """Returns cached core info, recomputing if any core file's mtime changes."""
+    """Returns cached core info. Frozen after first compute in production;
+    recomputes on mtime change in dev."""
     global _core_info_cache, _core_info_mtime
+    if _core_info_cache is not None and _is_production():
+        return _core_info_cache
     mtime = tuple(os.stat(p).st_mtime if os.path.exists(p) else 0.0 for p in _WORKER_CORE_PATHS)
     if _core_info_cache is None or mtime != _core_info_mtime:
         _core_info_cache = _compute_core_info()
@@ -722,7 +737,7 @@ class ErrorPageMiddleware:
 
         # Only intercept browser navigation (Accept: text/html)
         headers = dict(scope.get("headers", []))
-        accept = headers.get(b"accept", b"").decode()
+        accept = headers.get(b"accept", b"").decode("latin-1")
         if "text/html" not in accept:
             await self.app(scope, receive, send)
             return
@@ -790,13 +805,25 @@ def create_app(lifespan=None) -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
-    production = os.environ.get("ALLOWED_ORIGIN", "*") != "*"
+    production = _is_production()
     version = _asset_version()
-    # Pass the function (not the value) so the middleware re-evaluates
-    # per-request — file edits propagate without a server restart.
-    # CacheBust must wrap the app BEFORE GZip so it sees uncompressed HTML.
-    # add_middleware wraps inside-out: the first add is the innermost layer,
-    # so CacheBust modifies the body first, then GZip compresses the result.
+    if production:
+        _get_core_info()
+        with contextlib.suppress(OSError, ValueError):
+            _get_landing_build_id()
+
+    # add_middleware wraps inside-out: the first add is the innermost layer.
+    # Register ErrorPageMiddleware innermost so intercepted 404/429/500 pages
+    # still pass through CacheBustMiddleware, GZipMiddleware, and
+    # SecurityHeadersMiddleware (preserving CSP and security headers).
+    _error_html_path = Path(os.path.dirname(__file__)).parent.parent.parent / "web" / "error.html"
+    if _error_html_path.exists():
+        _error_html = _error_html_path.read_text()
+        app.add_middleware(ErrorPageMiddleware, error_html=_error_html)
+        log.info("Custom error pages loaded")
+    else:
+        log.warning("web/error.html not found — using default error responses")
+
     app.add_middleware(CacheBustMiddleware, version_fn=_asset_version)
     app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(SecurityHeadersMiddleware, allow_cache=production)
@@ -807,15 +834,6 @@ def create_app(lifespan=None) -> FastAPI:
         # An evicted match's chunks are no longer in the database, so an
         # archive that can't be read is an error, not an empty log.
         return JSONResponse(status_code=502, content={"detail": str(exc)})
-
-    # Load error page template
-    _error_html_path = Path(os.path.dirname(__file__)).parent.parent.parent / "web" / "error.html"
-    if _error_html_path.exists():
-        _error_html = _error_html_path.read_text()
-        app.add_middleware(ErrorPageMiddleware, error_html=_error_html)
-        log.info("Custom error pages loaded")
-    else:
-        log.warning("web/error.html not found — using default error responses")
 
     log.info("Cache bust version: %s", version)
 
@@ -1214,49 +1232,6 @@ def create_app(lifespan=None) -> FastAPI:
             "people_playing_now": sum(connected_players(r) for r in rooms.values() if r.status == "playing"),
         }
 
-    _ROM_HASH_RE = re.compile(r"^[SF]?[0-9a-fA-F]{16,64}$")
-
-    def _validate_rom_hash(rom_hash: str) -> None:
-        """Ensure rom_hash is a valid hex string, optionally prefixed with S (SHA-256) or F (FNV)."""
-        if not _ROM_HASH_RE.match(rom_hash):
-            raise HTTPException(status_code=400, detail="Invalid ROM hash format")
-
-    @app.get("/api/cached-state/{rom_hash}")
-    async def get_cached_state(rom_hash: str, request: Request) -> Response:
-        if not check_ip(_client_ip(request), "cache-state"):
-            raise HTTPException(status_code=429, detail="Rate limited")
-        _validate_rom_hash(rom_hash)
-        blob = await state_cache.get(rom_hash)
-        if blob is None:
-            raise HTTPException(status_code=404, detail="No cached state")
-        return Response(content=blob, media_type="application/octet-stream")
-
-    @app.post("/api/cache-state/{rom_hash}")
-    async def cache_state(rom_hash: str, request: Request) -> dict:
-        if not check_ip(_client_ip(request), "cache-state"):
-            raise HTTPException(status_code=429, detail="Rate limited")
-        _validate_rom_hash(rom_hash)
-        token = request.query_params.get("token", "")
-        room_id = request.query_params.get("room", "")
-        if not room_id or not verify_upload_token(room_id, token):
-            raise HTTPException(status_code=403, detail="Invalid upload token")
-        # Token-bound room must currently advertise the ROM hash being cached;
-        # this prevents a token from room A from overwriting an unrelated rom hash B.
-        room = rooms.get(room_id)
-        if room is None or room.rom_hash != rom_hash:
-            raise HTTPException(status_code=403, detail="ROM hash does not match active room")
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > _STATE_MAX_SIZE:
-                raise HTTPException(status_code=413, detail="State too large")
-            chunks.append(chunk)
-        body = b"".join(chunks)
-        if not await state_cache.put(rom_hash, body):
-            raise HTTPException(status_code=503, detail="State cache unavailable")
-        return {"status": "cached", "size": len(body)}
-
     # ── Auth dependencies ─────────────────────────────────────────────
 
     def _require_upload_token(request: Request) -> None:
@@ -1283,17 +1258,22 @@ def create_app(lifespan=None) -> FastAPI:
     # exists to catch flushes the socket path couldn't deliver.
     _SESSION_LOG_HTTP_MAX = 2 * 1024 * 1024
 
-    def _require_upload_token_relaxed(request: Request) -> None:
+    def _require_upload_token_relaxed(request: Request) -> dict:
         """Verify upload token HMAC without requiring the room to still exist."""
         if not check_ip(_client_ip(request), "session-log"):
             raise HTTPException(status_code=429, detail="Rate limited")
         token = request.query_params.get("token", "")
         room_id = request.query_params.get("room", "")
-        if not token or not room_id or not verify_upload_token(room_id, token):
+        claims = verify_upload_token_claims(room_id, token) if token and room_id else None
+        if claims is None:
             raise HTTPException(status_code=403, detail="Invalid token")
+        return claims
 
     @app.post("/api/session-log")
-    async def session_log_http(request: Request, _auth: None = Depends(_require_upload_token_relaxed)) -> dict:
+    async def session_log_http(request: Request) -> dict:
+        claims = _require_upload_token_relaxed(request)
+        if claims.get("role") == "spectator":
+            raise HTTPException(status_code=403, detail="Spectators cannot upload session logs")
         body = await _read_limited_body(request, _SESSION_LOG_HTTP_MAX, "Payload too large")
         if len(body) == 0:
             raise HTTPException(status_code=400, detail="Empty payload")
@@ -1301,6 +1281,8 @@ def create_app(lifespan=None) -> FastAPI:
             data = json.loads(body)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON")
 
         match_id = data.get("matchId", "")
         # Match ids are server-issued UUIDs; anything else (it becomes a cache key) is refused.
@@ -1314,6 +1296,9 @@ def create_app(lifespan=None) -> FastAPI:
         slot = data.get("slot")
         if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= 3:
             raise HTTPException(status_code=400, detail="Invalid slot")
+        token_slot = claims.get("slot")
+        if token_slot is not None and token_slot != slot:
+            raise HTTPException(status_code=403, detail="Slot does not match token")
         # The room's live match is accepted in memory (covers matches running
         # across a deploy, or whose registration failed); otherwise the match
         # must be registered and within its upload window.
@@ -1386,6 +1371,8 @@ def create_app(lifespan=None) -> FastAPI:
             data = json.loads(body)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON")
         evt_type = data.get("type", "")
         if evt_type not in _VALID_EVENT_TYPES:
             raise HTTPException(status_code=400, detail="Invalid event type")
@@ -1393,7 +1380,9 @@ def create_app(lifespan=None) -> FastAPI:
         meta = data.get("meta", {})
         if not isinstance(meta, dict) or len(json.dumps(meta)) > 2048:
             raise HTTPException(status_code=400, detail="Meta too large")
-        room = str(data.get("room", ""))[:32]
+        # Always bind stored room to the token-authenticated query param, never
+        # the unvalidated JSON body (prevents cross-room timeline poisoning).
+        room = request.query_params.get("room", "")[:32]
         hashed_ip = ip_hash(_client_ip(request))
         row_id = await db.insert_client_event(
             {
@@ -1409,12 +1398,11 @@ def create_app(lifespan=None) -> FastAPI:
         log.info("Client event: %s room=%s msg=%s id=%d", evt_type, room, msg[:100], row_id)
         # A crash report keeps its match until someone resolves it (retention).
         match_id = meta.get("match_id")
-        event_room = request.query_params.get("room", "")[:32]
         if (
             evt_type in _CRASH_EVENT_TYPES
             and isinstance(match_id, str)
             and 0 < len(match_id) <= 64
-            and await db.match_accepts_uploads(match_id, event_room)
+            and await db.match_accepts_uploads(match_id, room)
         ):
             slot = data.get("slot")
             reason = {
@@ -1505,14 +1493,37 @@ def create_app(lifespan=None) -> FastAPI:
         # most recent match.
         ctx = payload.context if isinstance(payload.context, dict) else {}
         match_id = ctx.get("matchId")
+        room_code = ctx.get("roomCode")
+        looked_up_room: str | None = None
         try:
             if not (isinstance(match_id, str) and 0 < len(match_id) <= 64):
                 # Only a bug report is assumed to be about the room's latest match.
-                room_code = ctx.get("roomCode") if payload.category == "bug" else None
-                valid_room = isinstance(room_code, str) and _PUBLIC_ROOM_ID_RE.match(room_code)
-                match_id = await db.find_recent_match(room_code) if valid_room else None
+                cand_room = room_code if payload.category == "bug" else None
+                valid_room = isinstance(cand_room, str) and _PUBLIC_ROOM_ID_RE.match(cand_room)
+                if valid_room:
+                    match_id = await db.find_recent_match(cand_room)
+                    looked_up_room = cand_room
+                else:
+                    match_id = None
             if match_id:
-                await db.flag_match(match_id, [{"signal": "feedback", "count": 1, "feedback_id": row_id}], auto=False)
+                token = request.query_params.get("token", "")
+                q_room = request.query_params.get("room", "")
+                auth_room = q_room or (room_code if isinstance(room_code, str) else "")
+                pinned = False
+                if token and auth_room and verify_upload_token(auth_room, token):
+                    if looked_up_room is not None:
+                        pinned = auth_room == looked_up_room
+                    else:
+                        live = rooms.get(auth_room)
+                        pinned = bool(
+                            (live is not None and live.match_id == match_id)
+                            or await db.match_accepts_uploads(match_id, auth_room)
+                        )
+                await db.flag_match(
+                    match_id,
+                    [{"signal": "feedback", "count": 1, "feedback_id": row_id}],
+                    auto=not pinned,
+                )
         except Exception as exc:
             log.warning("Flagging the match for feedback %d failed: %s", row_id, exc)
         return {"status": "saved", "id": row_id}
@@ -1600,6 +1611,17 @@ def create_app(lifespan=None) -> FastAPI:
 
     # ── Admin session logs API ───────────────────────────────────────────
 
+    def _parse_admin_paging(
+        request: Request, *, default_days: int = 30, default_limit: int = 50, max_limit: int = 200
+    ) -> tuple[int, int, int]:
+        try:
+            days = int(request.query_params.get("days", str(default_days)))
+            limit = int(request.query_params.get("limit", str(default_limit)))
+            offset = int(request.query_params.get("offset", "0"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid pagination parameter") from exc
+        return max(1, min(days, 3650)), max(1, min(limit, max_limit)), max(0, offset)
+
     @app.get("/admin/api/session-logs")
     async def admin_session_logs_list(request: Request, _auth: None = Depends(_require_admin)) -> dict:
         search = request.query_params.get("q", "").strip()
@@ -1608,9 +1630,7 @@ def create_app(lifespan=None) -> FastAPI:
         mode = canonical_game_mode(request.query_params.get("mode"))
         has_desyncs = request.query_params.get("has_desyncs")
         player_name = request.query_params.get("player_name")
-        days = int(request.query_params.get("days", "30"))
-        limit = min(int(request.query_params.get("limit", "50")), 200)
-        offset = int(request.query_params.get("offset", "0"))
+        days, limit, offset = _parse_admin_paging(request)
 
         reported_mode = reported_session_mode()
         matching = select(
@@ -1841,25 +1861,15 @@ def create_app(lifespan=None) -> FastAPI:
             },
         )
 
-    # ── Admin match metrics (precomputed by src.match_rotation) ─────────
-    # These endpoints read from the `match_metrics` table, which is
-    # populated by the background rotation sweeper (see match_rotation.py).
-    # They exist to keep listings/detail cheap — no JSON blob re-parsing
-    # on every request. If a match hasn't been rotated yet (e.g. sweep
-    # hasn't fired since game-end), the listing simply won't include it;
-    # the detail endpoint returns 404 and the caller can retry shortly.
+    # ── Admin match metrics ───────────────────────────────────────────────
+    # These endpoints read precomputed rows from the `match_metrics` table
+    # so listings/detail stay cheap without re-parsing JSON log blobs on
+    # every request.
 
     @app.get("/admin/api/matches")
     async def admin_matches_list(request: Request, _auth: None = Depends(_require_admin)) -> dict:
         """List recently-rotated matches with their precomputed metrics."""
-        try:
-            days = int(request.query_params.get("days", "7"))
-        except ValueError:
-            days = 7
-        try:
-            limit = min(int(request.query_params.get("limit", "50")), 500)
-        except ValueError:
-            limit = 50
+        days, limit, _ = _parse_admin_paging(request, default_days=7, default_limit=50, max_limit=200)
 
         rows = await db.fetch(
             select(MatchMetrics)
@@ -2046,9 +2056,7 @@ def create_app(lifespan=None) -> FastAPI:
     async def admin_client_events_list(request: Request, _auth: None = Depends(_require_admin)) -> dict:
         evt_type = request.query_params.get("type")
         room = request.query_params.get("room")
-        days = int(request.query_params.get("days", "30"))
-        limit = min(int(request.query_params.get("limit", "50")), 200)
-        offset = int(request.query_params.get("offset", "0"))
+        days, limit, offset = _parse_admin_paging(request)
 
         matching = select(ClientEvent).where(ClientEvent.created_at > db.ago(f"-{days} days"))
         if evt_type and evt_type in _ADMIN_EVENT_TYPES:
@@ -2080,9 +2088,7 @@ def create_app(lifespan=None) -> FastAPI:
     @app.get("/admin/api/feedback")
     async def admin_feedback_list(request: Request, _auth: None = Depends(_require_admin)) -> dict:
         category = request.query_params.get("category")
-        days = int(request.query_params.get("days", "30"))
-        limit = min(int(request.query_params.get("limit", "50")), 200)
-        offset = int(request.query_params.get("offset", "0"))
+        days, limit, offset = _parse_admin_paging(request)
 
         matching = select(Feedback).where(Feedback.created_at > db.ago(f"-{days} days"))
         if category and category in ("bug", "feature", "general"):
@@ -2215,15 +2221,10 @@ def create_app(lifespan=None) -> FastAPI:
         }
 
     @app.get("/admin/api/screenshots/img/{screenshot_id}")
-    async def admin_screenshot_image(request: Request, screenshot_id: int, key: str = "") -> Response:
-        """Serve a single screenshot JPEG from the database.
-        Accepts admin key via header OR ?key= query param (for <img src>)."""
-        admin_key = os.environ.get("ADMIN_KEY")
-        if not admin_key:
-            raise HTTPException(status_code=403, detail="Admin access disabled")
-        provided = request.headers.get("x-admin-key") or key
-        if not provided or not hmac.compare_digest(admin_key, provided):
-            raise HTTPException(status_code=401, detail="Invalid admin key")
+    async def admin_screenshot_image(
+        request: Request, screenshot_id: int, _auth: None = Depends(_require_admin)
+    ) -> Response:
+        """Serve a single screenshot JPEG from the database (header auth only)."""
         data = await db.get_screenshot_data(screenshot_id)
         if not data:
             raise HTTPException(status_code=404, detail="Screenshot not found")
@@ -2292,7 +2293,7 @@ def create_app(lifespan=None) -> FastAPI:
         html = inject_og_tags(_get_play_html(), tags)
         html = _inject_kn_config(
             html,
-            rom_sharing_enabled=feature_enabled_for_host(_ROM_SHARING_RAW, host),
+            rom_sharing_enabled=feature_enabled_for_host(rom_sharing_raw(), host),
             training_notice_version=training_consent.NOTICE_VERSION if training_consent.enabled() else 0,
             neural_predictor=None if spectate else _neural_predictor_model(),
         )
@@ -2329,12 +2330,5 @@ def create_app(lifespan=None) -> FastAPI:
         html = inject_og_tags(_get_index_html(), tags)
         html = html.replace("https://__KN_HOST__/", f"https://{html_lib.escape(host, quote=True)}/")
         return Response(content=html, media_type="text/html")
-
-    # ── Vision desync verdict endpoint ────────────────────────────────────
-    # POST /api/desync-vision — Claude vision verdicts for desync suspects.
-    # Self-contained APIRouter (see desync_vision.py).
-    from .desync_vision import router as desync_vision_router
-
-    app.include_router(desync_vision_router, prefix="/api")
 
     return app

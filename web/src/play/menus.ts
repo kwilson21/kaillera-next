@@ -73,6 +73,7 @@ export const shareOrCopy = async (link: ShareLink, mobile: boolean): Promise<voi
 // ── the invite menu beside the room code ─────────────────────────────────────
 
 const INVITE_MENU_ID = 'kn-invite-dropdown';
+let inviteMenuCleanup: (() => void) | null = null;
 
 /**
  * Open the Play / Watch invite menu under the copy-link button, or close it
@@ -82,9 +83,11 @@ const INVITE_MENU_ID = 'kn-invite-dropdown';
 export const toggleInviteMenu = (playUrl: string, watchUrl: string, mobile: boolean): void => {
   const existing = document.getElementById(INVITE_MENU_ID);
   if (existing) {
+    inviteMenuCleanup?.();
     existing.remove();
     return;
   }
+  inviteMenuCleanup?.();
   const button = document.getElementById('copy-link');
   if (!button) return;
   const rect = button.getBoundingClientRect();
@@ -106,13 +109,29 @@ export const toggleInviteMenu = (playUrl: string, watchUrl: string, mobile: bool
     zIndex: '99999',
   });
 
+  let outsideClick: ((event: MouseEvent) => void) | null = null;
+  let attachTimer: ReturnType<typeof setTimeout> | null = null;
+  const dismissMenu = (): void => {
+    if (attachTimer !== null) {
+      clearTimeout(attachTimer);
+      attachTimer = null;
+    }
+    if (outsideClick !== null) {
+      document.removeEventListener('click', outsideClick);
+      outsideClick = null;
+    }
+    inviteMenuCleanup = null;
+    menu.remove();
+  };
+  inviteMenuCleanup = dismissMenu;
+
   const option = (text: string, link: ShareLink) => {
     const item = document.createElement('button');
     item.textContent = text;
     item.className = 'share-option';
     item.addEventListener('click', () => {
       void shareOrCopy(link, mobile);
-      menu.remove();
+      dismissMenu();
     });
     return item;
   };
@@ -122,14 +141,15 @@ export const toggleInviteMenu = (playUrl: string, watchUrl: string, mobile: bool
 
   // Close on a click outside. Registered on the next task, so the click that
   // opened the menu does not close it.
-  setTimeout(() => {
-    const close = (event: MouseEvent) => {
+  attachTimer = setTimeout(() => {
+    attachTimer = null;
+    if (!menu.isConnected) return;
+    outsideClick = (event: MouseEvent) => {
       const target = event.target;
       if (target instanceof Node && (menu.contains(target) || target === button)) return;
-      menu.remove();
-      document.removeEventListener('click', close);
+      dismissMenu();
     };
-    document.addEventListener('click', close);
+    document.addEventListener('click', outsideClick);
   }, 0);
 };
 

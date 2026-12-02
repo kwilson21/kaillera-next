@@ -73,7 +73,7 @@ from itertools import chain
 import socketio
 
 from src import db, known_roms, state, stats, training_capture, training_consent, training_trace
-from src.api import desync_vision, og_card
+from src.api import og_card
 from src.api.og import feature_enabled_for_host
 from src.api.payloads import (
     RELAY_SENDER_KEY,
@@ -130,6 +130,7 @@ log = logging.getLogger(__name__)
 _ALNUM_RE = re.compile(r"^[A-Za-z0-9]+$")
 _ALNUM_HYPHEN_RE = re.compile(r"^[A-Za-z0-9\-]+$")
 _ANGLE_RE = re.compile(r"[<>]")
+_FORBIDDEN_PERSISTENT_IDS = frozenset({"__proto__", "constructor", "prototype"})
 _VALID_MODES = {"rollback", "lockstep", "streaming"}
 MAX_ROOMS = int(os.environ.get("MAX_ROOMS", "100"))
 MAX_SPECTATORS = int(os.environ.get("MAX_SPECTATORS", "20"))
@@ -198,28 +199,44 @@ def _verify_token(token: str) -> dict | None:
     return payload
 
 
-def make_upload_token(room_id: str) -> str:
-    """HMAC token that authorizes sync-log + cache-state uploads for a room.
+def make_upload_token(
+    room_id: str,
+    *,
+    persistent_id: str | None = None,
+    role: str = "player",
+    slot: int | None = None,
+) -> str:
+    """HMAC token that authorizes session-log / client-event / TURN / feedback requests for a room.
 
-    Bound to (room_id, expiry). The cache-state route additionally checks
-    that the room's actual rom_hash matches the requested one — a token
-    from room A cannot overwrite cache for an unrelated ROM hash.
+    Bound to (room_id, role, expiry) and, when supplied, (persistent_id, slot) so
+    spectators cannot overwrite player logs and players cannot forge another slot's logs.
     """
-    return _make_token(
-        {
-            "k": "upload",
-            "room": room_id,
-            "exp": int(time.time()) + _UPLOAD_TOKEN_TTL_S,
-        }
-    )
+    payload: dict[str, object] = {
+        "k": "upload",
+        "room": room_id,
+        "role": role,
+        "exp": int(time.time()) + _UPLOAD_TOKEN_TTL_S,
+    }
+    if persistent_id is not None:
+        payload["pid"] = persistent_id
+    if slot is not None:
+        payload["slot"] = slot
+    return _make_token(payload)
+
+
+def verify_upload_token_claims(room_id: str, token: str) -> dict | None:
+    """Verify an upload token and return its decoded claims, or None."""
+    payload = _verify_token(token)
+    if payload is None or payload.get("k") != "upload":
+        return None
+    if payload.get("room") != room_id:
+        return None
+    return payload
 
 
 def verify_upload_token(room_id: str, token: str) -> bool:
     """Verify an upload token: signature, expiry, and room binding."""
-    payload = _verify_token(token)
-    if payload is None or payload.get("k") != "upload":
-        return False
-    return payload.get("room") == room_id
+    return verify_upload_token_claims(room_id, token) is not None
 
 
 def make_reconnect_token(room_id: str, persistent_id: str) -> str:
@@ -464,7 +481,7 @@ async def _room_transition(*, wait_for_history: bool = True):
 
 async def _after_room_change(code: str, write: Awaitable[object]) -> None:
     if (history := _transition_history.get(asyncio.current_task())) is None:
-        await write
+        _bg_db(write, f"room_history({code})")
     else:
         history.append((code, write))
 
@@ -481,6 +498,29 @@ _ROOM_FRAME_MAX_W, _ROOM_FRAME_MAX_H = 640, 480  # captures are 320x240
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+# Strong references to background DB tasks so they aren't GC'd mid-flight.
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _bg_db(coro, label: str) -> asyncio.Task:
+    """Run a non-critical DB write outside _room_lock with exception guarding."""
+
+    async def _run() -> None:
+        try:
+            await coro
+        except Exception as exc:
+            log.warning("Background DB %s failed: %s", label, exc)
+
+    task = asyncio.create_task(_run())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+
+
+def _player_slot(room: Room, persistent_id: str) -> int | None:
+    """Return the player's current slot index in room, or None."""
+    return next((s for s, pid in room.slots.items() if pid == persistent_id), None)
+
 
 async def _emit(event: str, data: dict, **kwargs) -> None:
     """Send an event the server builds itself, held to its model on the way out.
@@ -492,8 +532,19 @@ async def _emit(event: str, data: dict, **kwargs) -> None:
     await sio.emit(event, checked(SERVER_EVENTS[event], data, event), **kwargs)
 
 
-async def _send_member_tokens(sid: str, session_id: str, persistent_id: str) -> None:
-    await _emit("upload-token", {"token": make_upload_token(session_id)}, to=sid)
+async def _send_member_tokens(
+    sid: str,
+    session_id: str,
+    persistent_id: str,
+    *,
+    role: str = "player",
+    slot: int | None = None,
+) -> None:
+    await _emit(
+        "upload-token",
+        {"token": make_upload_token(session_id, persistent_id=persistent_id, role=role, slot=slot)},
+        to=sid,
+    )
     await _emit("reconnect-token", {"token": make_reconnect_token(session_id, persistent_id)}, to=sid)
 
 
@@ -504,9 +555,12 @@ async def renew_member_tokens() -> None:
             entry = _sid_to_room.get(sid)
             if entry is None or sid not in _sid_host:
                 continue
-            session_id, player_id, _ = entry
+            session_id, player_id, is_spectator = entry
+            room = rooms.get(session_id)
+            role = "spectator" if is_spectator else "player"
+            slot = None if is_spectator or room is None else _player_slot(room, player_id)
             try:
-                await _send_member_tokens(sid, session_id, player_id)
+                await _send_member_tokens(sid, session_id, player_id, role=role, slot=slot)
             except Exception:
                 log.exception("Could not renew room tokens for socket %s", sid)
 
@@ -898,7 +952,7 @@ async def _leave(sid: str, reason: str = "disconnect") -> None:
 async def _record_room_history(session_id: str, action: str, write: Awaitable[object]) -> None:
     try:
         await write
-    except BackendError:
+    except Exception:
         log.exception("Could not record %s for room %s", action, session_id)
 
 
@@ -918,6 +972,7 @@ async def _remove_member(sid: str, entry: tuple[str, str, bool], reason: str) ->
     if room.owner == sid:
         room.host_return_deadline = None
     rm_slot = None  # referenced unconditionally below; spectator path leaves it None
+    rm_match_id = room.match_id
     if is_spectator:
         room.spectators.pop(player_id, None)
     else:
@@ -925,11 +980,11 @@ async def _remove_member(sid: str, entry: tuple[str, str, bool], reason: str) ->
             if pid == player_id:
                 rm_slot = s
                 break
-        if room.match_id and rm_slot is not None:
+        if rm_match_id and rm_slot is not None:
             await _after_room_change(
                 session_id,
                 _record_room_history(
-                    session_id, "departing player session", db.set_session_ended(room.match_id, rm_slot, reason)
+                    session_id, "departing player session", db.set_session_ended(rm_match_id, rm_slot, reason)
                 ),
             )
 
@@ -946,8 +1001,8 @@ async def _remove_member(sid: str, entry: tuple[str, str, bool], reason: str) ->
     await sio.leave_room(sid, session_id)
     log.info("SIO %s left room %s (playerId=%s, spectator=%s)", sid, session_id, player_id, is_spectator)
 
-    # Log server-side disconnect to client_events so the session log
-    # shows the full picture (previously only went to stdout).
+    # Log server-side disconnect to client_events outside _room_lock so D1
+    # stalls or errors cannot freeze rooms or abort ownership transfer.
     event = {
         "type": "server_disconnect",
         "message": reason,
@@ -956,7 +1011,7 @@ async def _remove_member(sid: str, entry: tuple[str, str, bool], reason: str) ->
                 "playerId": player_id,
                 "sid": sid,
                 "spectator": is_spectator,
-                "match_id": room.match_id,
+                "match_id": rm_match_id,
                 "slot": rm_slot,
             }
         ),
@@ -996,8 +1051,18 @@ async def _remove_member(sid: str, entry: tuple[str, str, bool], reason: str) ->
         room.rom_sharing = False
         if room.status != "playing" or ends_native_match:
             _clear_host_rom(room)
+        prev_slots = dict(room.slots)
         room.arrange_lobby_seats()
         log.info("Room %s ownership transferred to %s", session_id, new_owner_sid)
+        if room.status != "playing":
+            for s, pid in room.slots.items():
+                if prev_slots.get(s) != pid:
+                    member_sid = room.players[pid]["socketId"]
+                    await _emit(
+                        "upload-token",
+                        {"token": make_upload_token(session_id, persistent_id=pid, role="player", slot=s)},
+                        to=member_sid,
+                    )
     if ends_native_match:
         await _end_match(session_id, room, "host-left")
     if owner_left and room.players:
@@ -1064,6 +1129,8 @@ async def _cleanup_empty_rooms() -> None:
         try:
             offline = await _expire_rooms(offline)
             cleanup()
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception("Room cleanup sweep failed")
 
@@ -1107,6 +1174,9 @@ async def _reconnect_member(
         return None  # Retried admission after a lost acknowledgement.
     if fresh and (old_sid == room.owner or room.host_return_deadline is not None) and old_sid in _sid_host:
         return "Host tab is still connected" if old_sid == room.owner else "Player tab is still connected"
+    prev = _sid_to_room.get(sid)
+    if prev is not None and prev[0] != session_id:
+        await _leave(sid)
     if room.resume_deadline is not None and not spectator and persistent_id in room.match_participants.values():
         await _end_match(session_id, room, "recovery-failed")
     host_was_away = room.host_return_deadline is not None or room.owner not in _sid_host
@@ -1166,7 +1236,9 @@ async def _reconnect_member(
             room.waiting_for_state.add(persistent_id)
         await _emit("users-updated", _players_payload(room), room=session_id)
         await state.save_room(session_id, room)
-    await _send_member_tokens(sid, session_id, persistent_id)
+    role = "spectator" if spectator else "player"
+    slot = None if spectator else _player_slot(room, persistent_id)
+    await _send_member_tokens(sid, session_id, persistent_id, role=role, slot=slot)
     log.info("SIO %s reconnected to room %s (persistentId=%s)", sid, session_id, persistent_id)
     await _end_match_if_abandoned(session_id, room)
     return None
@@ -1185,6 +1257,8 @@ async def _open_room_locked(sid: str, payload: OpenRoomPayload) -> str | None:
         return "Missing sessionid"
     if not _ALNUM_RE.match(session_id) or not (3 <= len(session_id) <= 16):
         return "Invalid room code"
+    if persistent_id in _FORBIDDEN_PERSISTENT_IDS:
+        return "Invalid persistentId"
 
     # Reconnect detection — BEFORE _leave
     existing = rooms.get(session_id)
@@ -1260,7 +1334,7 @@ async def _open_room_locked(sid: str, payload: OpenRoomPayload) -> str | None:
 
     await sio.enter_room(sid, session_id)
     await _emit("users-updated", _players_payload(room), room=session_id)
-    await _send_member_tokens(sid, session_id, persistent_id)
+    await _send_member_tokens(sid, session_id, persistent_id, role="player", slot=0)
     log.info("SIO %s opened room %s (game=%s, persistentId=%s)", sid, session_id, game_id, persistent_id)
     return None  # success
 
@@ -1303,11 +1377,13 @@ async def _readmit_dropped_player(
     _sid_to_room[sid] = (session_id, persistent_id, False)
     await sio.enter_room(sid, session_id)
     await _emit("users-updated", _players_payload(room), room=session_id)
-    await _send_member_tokens(sid, session_id, persistent_id)
+    await _send_member_tokens(sid, session_id, persistent_id, role="player", slot=slot)
     await state.save_room(session_id, room)
     # Its session was marked ended when the room dropped it.
     if room.match_id:
-        await _after_room_change(session_id, db.reopen_session(room.match_id, slot))
+        await _after_room_change(
+            session_id, _record_room_history(session_id, "reopened session", db.reopen_session(room.match_id, slot))
+        )
     log.info(
         "SIO %s taken back into room %s after its grace ran out (slot %d, persistentId=%s)",
         sid,
@@ -1336,6 +1412,8 @@ async def _join_room_locked(sid: str, payload: JoinRoomPayload) -> tuple[str | N
 
     if not session_id or not _ALNUM_RE.match(session_id) or not (3 <= len(session_id) <= 16):
         return ("Invalid room code", None)
+    if persistent_id in _FORBIDDEN_PERSISTENT_IDS:
+        return ("Invalid persistentId", None)
 
     room = rooms.get(session_id)
     return_host = payload.extra.returnHost
@@ -1416,6 +1494,7 @@ async def _join_room_locked(sid: str, payload: JoinRoomPayload) -> tuple[str | N
 
     await _leave(sid)  # clean up if already in another room
 
+    assigned_slot: int | None = None
     if spectate:
         if len(room.spectators) >= MAX_SPECTATORS:
             return ("Room spectator limit reached", None)
@@ -1436,6 +1515,7 @@ async def _join_room_locked(sid: str, payload: JoinRoomPayload) -> tuple[str | N
         slot = room.next_slot()
         if slot is None:
             return ("Room is full", None)
+        assigned_slot = slot
         room.players[persistent_id] = {
             "socketId": sid,
             "playerName": player_name,
@@ -1449,7 +1529,13 @@ async def _join_room_locked(sid: str, payload: JoinRoomPayload) -> tuple[str | N
 
     await sio.enter_room(sid, session_id)
     await _emit("users-updated", _players_payload(room), room=session_id)
-    await _send_member_tokens(sid, session_id, persistent_id)
+    await _send_member_tokens(
+        sid,
+        session_id,
+        persistent_id,
+        role="spectator" if spectate else "player",
+        slot=assigned_slot,
+    )
     await state.save_room(session_id, room)
     log.info(
         "SIO %s %s room %s (persistentId=%s)", sid, "spectating" if spectate else "joined", session_id, persistent_id
@@ -1510,6 +1596,11 @@ async def _claim_slot_locked(sid: str, payload: ClaimSlotPayload) -> str | None:
     _sid_to_room[sid] = (session_id, player_id, False)
 
     await _emit("users-updated", _players_payload(room), room=session_id)
+    await _emit(
+        "upload-token",
+        {"token": make_upload_token(session_id, persistent_id=player_id, role="player", slot=slot)},
+        to=sid,
+    )
     await state.save_room(session_id, room)
     log.info("SIO %s claimed slot %d in room %s", sid, slot, session_id)
     return None
@@ -1565,6 +1656,11 @@ async def _release_slot_locked(sid: str) -> str | None:
     _sid_to_room[sid] = (session_id, player_id, True)
 
     await _emit("users-updated", _players_payload(room), room=session_id)
+    await _emit(
+        "upload-token",
+        {"token": make_upload_token(session_id, persistent_id=player_id, role="spectator", slot=None)},
+        to=sid,
+    )
     await state.save_room(session_id, room)
     log.info("SIO %s released slot to spectate in room %s", sid, session_id)
     return None
@@ -1602,6 +1698,8 @@ async def set_name(sid: str, payload: SetNamePayload) -> str | None:
 @sio.on("start-game")
 @validated(StartGamePayload)
 async def start_game(sid: str, payload: StartGamePayload) -> str | None:
+    if not check(sid, "start-game"):
+        return "Rate limited"
     async with _room_transition():
         return await _start_game_locked(sid, payload)
 
@@ -2018,6 +2116,8 @@ async def match_recovery_unverified(sid: str, payload: MatchRecoveryUnverifiedPa
 @sio.on("end-game")
 @validated(EndGamePayload)
 async def end_game(sid: str, payload: EndGamePayload) -> str | None:
+    if not check(sid, "end-game"):
+        return "Rate limited"
     async with _room_transition():
         return await _end_game_locked(sid, payload)
 
@@ -2112,10 +2212,6 @@ async def _record_match_end(session_id: str, ended_match_id: str | None, reason:
             }
         ),
     )
-    # Kick off vision post-mortem for unverified desync_events. Async —
-    # does not block the client end-game return.
-    if ended_match_id:
-        asyncio.create_task(desync_vision.run_postmortem(ended_match_id))
 
 
 @sio.on("set-mode")
@@ -2345,6 +2441,8 @@ async def _relay_signal(sid: str, data: dict, event: str, keys: tuple[str, ...])
         return
     if sender_entry[0] != target_entry[0]:
         return
+    if event == "webrtc-signal" and sender_entry[2] and data.get("requestRenegotiate") is not None:
+        return
     payload = {"sender": sid, "target": target}
     for key in keys:
         value = data.get(key)
@@ -2389,9 +2487,12 @@ async def rom_signal(sid: str, data: dict) -> None:
     # Relay only while the sender's room is actually sharing (host enabled it
     # on a host this server allows). Keyed on the room, not the sender, so a
     # guest on another hostname can still answer the host's offer.
+    # Only the room owner may originate a ROM transfer offer.
     entry = _sid_to_room.get(sid)
     room = rooms.get(entry[0]) if entry else None
     if room is None or not _room_rom_sharing(room):
+        return
+    if isinstance(data, dict) and data.get("offer") is not None and room.owner != sid:
         return
     await _relay_signal(sid, data, "rom-signal", _ROM_SIGNAL_KEYS)
 
@@ -2445,6 +2546,15 @@ async def _relay(sid: str, data: dict, event: str, rate_key: str, max_bytes: int
         return
     if not _check_byte_budget(sid, event, payload_size):
         log.warning("Relay %s throttled: byte budget exhausted (sid=%s, %d bytes)", event, sid, payload_size)
+        return
+    sender_entry = _sid_to_room.get(sid)
+    if sender_entry is None:
+        return
+    if sender_entry[2] and (
+        event != "data-message" or data.get("type") != "streaming-late-join-ready" or payload_size > 1024
+    ):
+        # Spectators may only announce streaming late-join readiness (tiny control
+        # message), never relay save states, snapshots, or controller inputs.
         return
     # Everything else in the message is whatever the sender wrote, and any
     # member of the room, spectators included, can send one. The stamp is the
@@ -2544,6 +2654,8 @@ async def debug_sync(sid: str, data: dict) -> None:
     Only active when DEBUG_MODE=1 env var is set."""
     if not os.environ.get("DEBUG_MODE"):
         return
+    if not isinstance(data, dict):
+        return
     if not check(sid, "debug-sync"):
         return
     from pathlib import Path
@@ -2565,14 +2677,25 @@ async def debug_sync(sid: str, data: dict) -> None:
 async def debug_logs(sid: str, data: dict) -> None:
     """Receive debug logs from a client and log to stdout.
     In DEBUG_MODE, also writes to local file."""
+    if not isinstance(data, dict):
+        return
     if not check(sid, "debug-logs"):
         return
 
     entry = _sid_to_room.get(sid)
-    room_id = entry[0] if entry else "unknown"
-    info = data.get("info", {})
+    if not entry:
+        return
+    room_id = entry[0]
+    raw_info = data.get("info", {})
+    info = raw_info if isinstance(raw_info, dict) else {}
     logs = data.get("logs", [])
     if not isinstance(logs, list) or len(logs) > 5000:
+        return
+    try:
+        info_json = json.dumps(info)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if len(info_json) > 4096:
         return
 
     # Always log summary + entries to stdout (captured by docker logs)
@@ -2581,7 +2704,7 @@ async def debug_logs(sid: str, data: dict) -> None:
         slot = str(int(slot))
     except (TypeError, ValueError):
         slot = "x"
-    log.info("DEBUG-DUMP room=%s slot=%s entries=%d info=%s", room_id, slot, len(logs), json.dumps(info))
+    log.info("DEBUG-DUMP room=%s slot=%s entries=%d info=%s", room_id, slot, len(logs), info_json)
     for line in logs[:5000]:
         log.info("[P%s] %s", slot, str(line)[:500])
 
@@ -2606,10 +2729,9 @@ async def debug_logs(sid: str, data: dict) -> None:
 
 @sio.on("game-screenshot")
 async def game_screenshot(sid: str, data: dict) -> None:
-    """Receive periodic gameplay screenshot from client. Stored as ground-truth
-    for the vision-based desync pipeline (see desync_vision.py / KNDesync); the
-    actual NEQ verdict is produced by Claude vision when KNDesync flags a
-    suspect frame, not by this handler."""
+    """Receive periodic gameplay screenshot from client."""
+    if not isinstance(data, dict):
+        return
     if not check(sid, "game-screenshot"):
         return
     entry = _sid_to_room.get(sid)
@@ -2806,6 +2928,8 @@ async def session_log_handler(sid: str, payload: SessionLogPayload) -> dict | No
 
     pid_to_slot = {pid: s for s, pid in room.slots.items()}
     slot = pid_to_slot.get(player_id)
+    if slot is None:
+        return None
     # Turned away before sanitizing: the client resends unacked entries.
     # Nothing awaits between here and append_session_log taking its place, so
     # a burst can't pile up past this check holding decoded flushes.

@@ -296,15 +296,39 @@ typedef struct {
     uint32_t hash;
 } kn_ring_entry_t;
 
-/* Ring storage and head pointers added per-field in subsequent tasks. */
+static int s_rings_initialized = 0;
+static void rings_reset(void);
+
+static inline void ensure_rings_initialized(void) {
+    if (!s_rings_initialized) rings_reset();
+}
+
+static inline void ring_push(kn_ring_entry_t* ring, uint32_t* head, int32_t frame, uint32_t hash) {
+    ring[*head] = (kn_ring_entry_t){ .frame = frame, .hash = hash };
+    *head = (*head + 1) % KN_RING_SIZE;
+}
 
 static uint32_t ring_find_frame(const kn_ring_entry_t* ring, uint32_t head, int32_t frame) {
+    ensure_rings_initialized();
     for (uint32_t i = 0; i < KN_RING_SIZE; i++) {
         uint32_t idx = (head + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
         const kn_ring_entry_t* e = &ring[idx];
         if (e->frame == frame) return e->hash;
     }
     return 0;
+}
+
+static size_t ring_read_history(const kn_ring_entry_t* ring, uint32_t head,
+                                uint32_t count, uint32_t* out_pairs) {
+    ensure_rings_initialized();
+    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = (head + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
+        const kn_ring_entry_t* e = &ring[idx];
+        out_pairs[i*2 + 0] = (uint32_t)e->frame;
+        out_pairs[i*2 + 1] = e->hash;
+    }
+    return n;
 }
 
 /* ── kn_hash_stocks ──────────────────────────────────────────────────
@@ -325,24 +349,7 @@ uint32_t kn_hash_stocks(uint8_t player_idx, int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_stocks(uint8_t player_idx, uint32_t count, uint32_t* out_pairs) {
     if (player_idx >= 4 || !out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    /* Walk backwards from head, most-recent-first. */
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_stocks[player_idx] + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_stocks[player_idx][idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-/* Append-to-ring helper: called from kn_hash_registry_post_tick. */
-static void ring_append_stocks(int32_t frame) {
-    for (uint8_t p = 0; p < 4; p++) {
-        uint32_t h = hash_stocks_now(p);
-        s_ring_stocks[p][s_head_stocks[p]] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-        s_head_stocks[p] = (s_head_stocks[p] + 1) % KN_RING_SIZE;
-    }
+    return ring_read_history(s_ring_stocks[player_idx], s_head_stocks[player_idx], count, out_pairs);
 }
 
 /* ── kn_hash_character_id ────────────────────────────────────────────
@@ -363,23 +370,7 @@ uint32_t kn_hash_character_id(uint8_t player_idx, int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_character_id(uint8_t player_idx, uint32_t count, uint32_t* out_pairs) {
     if (player_idx >= 4 || !out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_character_id[player_idx] + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_character_id[player_idx][idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_character_id(int32_t frame) {
-    for (uint8_t p = 0; p < 4; p++) {
-        uint32_t off = MAP(CSS_BASE) + (uint32_t)p * MAP(CSS_STRIDE) + MAP(CSS_OFF_CHAR_ID);
-        uint32_t h = hash_rdram_slice(off, 4);
-        s_ring_character_id[p][s_head_character_id[p]] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-        s_head_character_id[p] = (s_head_character_id[p] + 1) % KN_RING_SIZE;
-    }
+    return ring_read_history(s_ring_character_id[player_idx], s_head_character_id[player_idx], count, out_pairs);
 }
 
 /* ── kn_hash_css_cursor ──────────────────────────────────────────────
@@ -400,23 +391,7 @@ uint32_t kn_hash_css_cursor(uint8_t player_idx, int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_css_cursor(uint8_t player_idx, uint32_t count, uint32_t* out_pairs) {
     if (player_idx >= 4 || !out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_css_cursor[player_idx] + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_css_cursor[player_idx][idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_css_cursor(int32_t frame) {
-    for (uint8_t p = 0; p < 4; p++) {
-        uint32_t off = MAP(CSS_BASE) + (uint32_t)p * MAP(CSS_STRIDE) + MAP(CSS_OFF_CURSOR_STATE);
-        uint32_t h = hash_rdram_slice(off, 4);
-        s_ring_css_cursor[p][s_head_css_cursor[p]] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-        s_head_css_cursor[p] = (s_head_css_cursor[p] + 1) % KN_RING_SIZE;
-    }
+    return ring_read_history(s_ring_css_cursor[player_idx], s_head_css_cursor[player_idx], count, out_pairs);
 }
 
 /* ── kn_hash_css_selected ────────────────────────────────────────────
@@ -437,23 +412,7 @@ uint32_t kn_hash_css_selected(uint8_t player_idx, int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_css_selected(uint8_t player_idx, uint32_t count, uint32_t* out_pairs) {
     if (player_idx >= 4 || !out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_css_selected[player_idx] + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_css_selected[player_idx][idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_css_selected(int32_t frame) {
-    for (uint8_t p = 0; p < 4; p++) {
-        uint32_t off = MAP(CSS_BASE) + (uint32_t)p * MAP(CSS_STRIDE) + MAP(CSS_OFF_SELECTED_FLAG);
-        uint32_t h = hash_rdram_slice(off, 4);
-        s_ring_css_selected[p][s_head_css_selected[p]] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-        s_head_css_selected[p] = (s_head_css_selected[p] + 1) % KN_RING_SIZE;
-    }
+    return ring_read_history(s_ring_css_selected[player_idx], s_head_css_selected[player_idx], count, out_pairs);
 }
 
 /* ── kn_hash_rng ─────────────────────────────────────────────────────
@@ -472,20 +431,7 @@ uint32_t kn_hash_rng(int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_rng(uint32_t count, uint32_t* out_pairs) {
     if (!out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_rng + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_rng[idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_rng(int32_t frame) {
-    uint32_t h = hash_rdram_slice(MAP(RNG_SEED), 4);
-    s_ring_rng[s_head_rng] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-    s_head_rng = (s_head_rng + 1) % KN_RING_SIZE;
+    return ring_read_history(s_ring_rng, s_head_rng, count, out_pairs);
 }
 
 /* ── kn_hash_match_phase ─────────────────────────────────────────────
@@ -504,20 +450,7 @@ uint32_t kn_hash_match_phase(int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_match_phase(uint32_t count, uint32_t* out_pairs) {
     if (!out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_match_phase + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_match_phase[idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_match_phase(int32_t frame) {
-    uint32_t h = hash_rdram_u8(MAP(SCENE_CURR));
-    s_ring_match_phase[s_head_match_phase] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-    s_head_match_phase = (s_head_match_phase + 1) % KN_RING_SIZE;
+    return ring_read_history(s_ring_match_phase, s_head_match_phase, count, out_pairs);
 }
 
 /* ── kn_hash_vs_battle_hdr ───────────────────────────────────────────
@@ -536,20 +469,7 @@ uint32_t kn_hash_vs_battle_hdr(int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_vs_battle_hdr(uint32_t count, uint32_t* out_pairs) {
     if (!out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_vs_battle_hdr + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_vs_battle_hdr[idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_vs_battle_hdr(int32_t frame) {
-    uint32_t h = hash_battle_header_now();
-    s_ring_vs_battle_hdr[s_head_vs_battle_hdr] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-    s_head_vs_battle_hdr = (s_head_vs_battle_hdr + 1) % KN_RING_SIZE;
+    return ring_read_history(s_ring_vs_battle_hdr, s_head_vs_battle_hdr, count, out_pairs);
 }
 
 /* ── kn_hash_physics_motion ──────────────────────────────────────────
@@ -568,20 +488,7 @@ uint32_t kn_hash_physics_motion(int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_physics_motion(uint32_t count, uint32_t* out_pairs) {
     if (!out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_physics_motion + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_physics_motion[idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_physics_motion(int32_t frame) {
-    uint32_t h = hash_rdram_slice(MAP(FT_MOTION_COUNT), 4);
-    s_ring_physics_motion[s_head_physics_motion] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-    s_head_physics_motion = (s_head_physics_motion + 1) % KN_RING_SIZE;
+    return ring_read_history(s_ring_physics_motion, s_head_physics_motion, count, out_pairs);
 }
 
 /* ── kn_hash_ft_buffer ──────────────────────────────────────────────
@@ -618,20 +525,7 @@ uint32_t kn_hash_ft_buffer(int32_t frame) {
 KN_KEEPALIVE
 size_t kn_hash_history_ft_buffer(uint32_t count, uint32_t* out_pairs) {
     if (!out_pairs) return 0;
-    uint32_t n = count > KN_RING_SIZE ? KN_RING_SIZE : count;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (s_head_ft_buffer + KN_RING_SIZE - 1 - i) % KN_RING_SIZE;
-        const kn_ring_entry_t* e = &s_ring_ft_buffer[idx];
-        out_pairs[i*2 + 0] = (uint32_t)e->frame;
-        out_pairs[i*2 + 1] = e->hash;
-    }
-    return n;
-}
-
-static void ring_append_ft_buffer(int32_t frame) {
-    uint32_t h = hash_ft_buffer_live();
-    s_ring_ft_buffer[s_head_ft_buffer] = (kn_ring_entry_t){ .frame = frame, .hash = h };
-    s_head_ft_buffer = (s_head_ft_buffer + 1) % KN_RING_SIZE;
+    return ring_read_history(s_ring_ft_buffer, s_head_ft_buffer, count, out_pairs);
 }
 
 /* ── Replay trajectory storage ───────────────────────────────────── */
@@ -641,38 +535,40 @@ static uint32_t s_replay_length = 0;
  * in_replay flag is passed through the post-tick signature instead.) */
 
 /* Forward declaration: snapshot_all_fields is defined below alongside
- * the rollback-event snapshot helpers (Task 8). post_tick uses it for
- * the replay trajectory ring writes. */
+ * the rollback-event snapshot helpers (Task 8). post_tick uses it to
+ * hash every field once and populate both the replay trajectory and
+ * the per-field history rings. */
 static void snapshot_all_fields(uint32_t* out);
 
 /* Internal post-tick hook. */
 KN_KEEPALIVE
 int kn_hash_registry_post_tick(int32_t frame, int in_replay) {
+    ensure_rings_initialized();
+    uint32_t snap[KN_FIELD_COUNT];
+    snapshot_all_fields(snap);
     if (in_replay && s_replay_length < KN_MAX_REPLAY_FRAMES) {
-        uint32_t snap[KN_FIELD_COUNT];
-        snapshot_all_fields(snap);
         for (int f = 0; f < KN_FIELD_COUNT; f++) {
             s_replay_ring[f][s_replay_length] = snap[f];
         }
         s_replay_length++;
     }
-    {
-        /* History rings, on forward and replay frames alike. A replay
-         * re-simulates frames the forward pass ran on a mispredicted input;
-         * appending again makes the corrected hash the newest entry for that
-         * frame, and ring_find_frame returns the newest. Without this the
-         * rings kept the mispredicted hash and two healthy peers could
-         * report different hashes for the same confirmed frame. */
-        ring_append_stocks(frame);
-        ring_append_character_id(frame);
-        ring_append_css_cursor(frame);
-        ring_append_css_selected(frame);
-        ring_append_rng(frame);
-        ring_append_match_phase(frame);
-        ring_append_vs_battle_hdr(frame);
-        ring_append_physics_motion(frame);
-        ring_append_ft_buffer(frame);
+    /* History rings, on forward and replay frames alike. A replay
+     * re-simulates frames the forward pass ran on a mispredicted input;
+     * appending again makes the corrected hash the newest entry for that
+     * frame, and ring_find_frame returns the newest. Without this the
+     * rings kept the mispredicted hash and two healthy peers could
+     * report different hashes for the same confirmed frame. */
+    for (uint8_t p = 0; p < 4; p++) {
+        ring_push(s_ring_stocks[p],       &s_head_stocks[p],       frame, snap[KN_FIELD_STOCKS_P0 + p]);
+        ring_push(s_ring_character_id[p], &s_head_character_id[p], frame, snap[KN_FIELD_CHARACTER_ID_P0 + p]);
+        ring_push(s_ring_css_cursor[p],   &s_head_css_cursor[p],   frame, snap[KN_FIELD_CSS_CURSOR_P0 + p]);
+        ring_push(s_ring_css_selected[p], &s_head_css_selected[p], frame, snap[KN_FIELD_CSS_SELECTED_P0 + p]);
     }
+    ring_push(s_ring_rng,            &s_head_rng,            frame, snap[KN_FIELD_RNG]);
+    ring_push(s_ring_match_phase,    &s_head_match_phase,    frame, snap[KN_FIELD_MATCH_PHASE]);
+    ring_push(s_ring_vs_battle_hdr,  &s_head_vs_battle_hdr,  frame, snap[KN_FIELD_VS_BATTLE_HDR]);
+    ring_push(s_ring_physics_motion, &s_head_physics_motion, frame, snap[KN_FIELD_PHYSICS_MOTION]);
+    ring_push(s_ring_ft_buffer,      &s_head_ft_buffer,      frame, snap[KN_FIELD_FT_BUFFER]);
     return 0;
 }
 
@@ -772,27 +668,37 @@ static int map_entry_is_span(uint32_t index) {
            index == KN_MAP_FT_BUFFER_SIZE;
 }
 
+static void ring_clear(kn_ring_entry_t* ring, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ring[i].frame = -1;
+        ring[i].hash = 0;
+    }
+}
+
 static void rings_reset(void) {
-    memset(s_ring_stocks, 0, sizeof(s_ring_stocks));
+    for (uint8_t p = 0; p < 4; p++) {
+        ring_clear(s_ring_stocks[p], KN_RING_SIZE);
+        ring_clear(s_ring_character_id[p], KN_RING_SIZE);
+        ring_clear(s_ring_css_cursor[p], KN_RING_SIZE);
+        ring_clear(s_ring_css_selected[p], KN_RING_SIZE);
+    }
     memset(s_head_stocks, 0, sizeof(s_head_stocks));
-    memset(s_ring_character_id, 0, sizeof(s_ring_character_id));
     memset(s_head_character_id, 0, sizeof(s_head_character_id));
-    memset(s_ring_css_cursor, 0, sizeof(s_ring_css_cursor));
     memset(s_head_css_cursor, 0, sizeof(s_head_css_cursor));
-    memset(s_ring_css_selected, 0, sizeof(s_ring_css_selected));
     memset(s_head_css_selected, 0, sizeof(s_head_css_selected));
-    memset(s_ring_rng, 0, sizeof(s_ring_rng));
+    ring_clear(s_ring_rng, KN_RING_SIZE);
     s_head_rng = 0;
-    memset(s_ring_match_phase, 0, sizeof(s_ring_match_phase));
+    ring_clear(s_ring_match_phase, KN_RING_SIZE);
     s_head_match_phase = 0;
-    memset(s_ring_vs_battle_hdr, 0, sizeof(s_ring_vs_battle_hdr));
+    ring_clear(s_ring_vs_battle_hdr, KN_RING_SIZE);
     s_head_vs_battle_hdr = 0;
-    memset(s_ring_physics_motion, 0, sizeof(s_ring_physics_motion));
+    ring_clear(s_ring_physics_motion, KN_RING_SIZE);
     s_head_physics_motion = 0;
-    memset(s_ring_ft_buffer, 0, sizeof(s_ring_ft_buffer));
+    ring_clear(s_ring_ft_buffer, KN_RING_SIZE);
     s_head_ft_buffer = 0;
     memset(s_replay_ring, 0, sizeof(s_replay_ring));
     s_replay_length = 0;
+    s_rings_initialized = 1;
 }
 
 KN_KEEPALIVE

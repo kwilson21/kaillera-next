@@ -1,36 +1,35 @@
-import { Effect, Result, Schema } from 'effect';
-import type { Input } from './owner-proof.ts';
 import { digestBytes, sameInput } from './checkpoint-journal.ts';
-import { GameMode, type RoomPlayer } from './protocol.ts';
+import type { Input } from './owner-proof.ts';
 import { canonicalMode } from './play/mode.ts';
+import { GameMode, type RoomPlayer } from './protocol.ts';
+import { makeDecoder, s, type Infer, type WirePayload } from './wire.ts';
 
 const cadence = 3000;
 const maxAge = 120_000 + cadence * 3;
-const id = Schema.String.check(Schema.isBetweenLength(1, 160));
-const slot = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }));
-const axis = Schema.Int.check(Schema.isBetween({ minimum: -128, maximum: 127 }));
-const input = Schema.Tuple([Schema.Int, axis, axis, axis, axis]);
-const scopeSchema = Schema.Struct({
+const id = s.string({ minLength: 1, maxLength: 160 });
+const slot = s.int({ min: 0, max: 3 });
+const axis = s.int({ min: -128, max: 127 });
+const input = s.tuple([s.int(), axis, axis, axis, axis]);
+const scopeSchema = s.struct({
   room: id,
   matchId: id,
   hostId: id,
   mode: GameMode,
   romHash: id,
   coreHash: id,
-  roster: Schema.Array(Schema.NullOr(id)).check(Schema.isBetweenLength(2, 4)),
+  roster: s.array(s.nullOr(id), { minLength: 2, maxLength: 4 }),
 });
-export const MatchSaveMeta = Schema.Struct({
+export const MatchSaveMeta = s.struct({
   scope: scopeSchema,
-  capturedAt: Schema.Int,
-  rngSeed: Schema.optional(Schema.Int),
-  inputRuntime: Schema.optional(id),
-  frame: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 0x7fffffff })),
-  delay: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 16 })),
-  rows: Schema.Array(Schema.Tuple([slot, Schema.Array(input).check(Schema.isBetweenLength(1, 17))])).check(
-    Schema.isMaxLength(4),
-  ),
+  capturedAt: s.int(),
+  rngSeed: s.optional(s.int()),
+  inputRuntime: s.optional(id),
+  frame: s.int({ min: 1, max: 0x7fffffff }),
+  delay: s.int({ min: 0, max: 16 }),
+  rows: s.array(s.tuple([slot, s.array(input, { minLength: 1, maxLength: 17 })]), { maxLength: 4 }),
 });
-type Meta = typeof MatchSaveMeta.Type;
+const decodeMatchSaveMeta = makeDecoder(MatchSaveMeta);
+type Meta = Infer<typeof MatchSaveMeta>;
 type Scope = Meta['scope'];
 type Query = Pick<Scope, 'room' | 'matchId' | 'hostId' | 'romHash' | 'mode'> & { remainingMs?: number };
 type Config = {
@@ -71,9 +70,19 @@ function scope(config: Config, coreHash: string, matchId = config.matchId): Scop
   };
 }
 const fresh = (stamp: number) => stamp <= Date.now() + 1000 && Date.now() - stamp <= maxAge;
-function valid(s: Save, query: Query | Scope, checkTime: boolean): boolean {
-  if (!s || !Result.isSuccess(Schema.decodeUnknownResult(MatchSaveMeta)(s))) return false;
-  const { scope: p, snapshot: b } = s;
+function valid(save: Save, query: Query | Scope, checkTime: boolean): boolean {
+  if (!save || typeof save !== 'object') return false;
+  const meta: WirePayload = {
+    scope: save.scope,
+    capturedAt: save.capturedAt,
+    rngSeed: save.rngSeed,
+    inputRuntime: save.inputRuntime,
+    frame: save.frame,
+    delay: save.delay,
+    rows: save.rows,
+  };
+  if (!decodeMatchSaveMeta(meta).ok) return false;
+  const { scope: p, snapshot: b } = save;
   if (
     p.hostId !== p.roster[0] ||
     p.room !== query.room ||
@@ -81,7 +90,7 @@ function valid(s: Save, query: Query | Scope, checkTime: boolean): boolean {
     p.hostId !== query.hostId ||
     canonicalMode(p.mode) !== canonicalMode(query.mode) ||
     p.romHash !== query.romHash ||
-    (checkTime && !fresh(s.capturedAt))
+    (checkTime && !fresh(save.capturedAt))
   )
     return false;
   if (
@@ -102,13 +111,15 @@ function valid(s: Save, query: Query | Scope, checkTime: boolean): boolean {
   )
     return false;
   if (p.mode === 'streaming')
-    return s.rows.length === 0 && b.lib instanceof Uint8Array && b.lib.length > 0 && b.lib.length <= 32 * 1024 * 1024;
+    return (
+      save.rows.length === 0 && b.lib instanceof Uint8Array && b.lib.length > 0 && b.lib.length <= 32 * 1024 * 1024
+    );
   return (
-    s.rngSeed !== undefined &&
-    !!s.inputRuntime &&
+    save.rngSeed !== undefined &&
+    !!save.inputRuntime &&
     !b.lib &&
-    s.rows.length === slots.length &&
-    s.rows.every(([n, row], i) => n === slots[i] && row.length === Math.min(s.frame, s.delay + 1))
+    save.rows.length === slots.length &&
+    save.rows.every(([n, row], i) => n === slots[i] && row.length === Math.min(save.frame, save.delay + 1))
   );
 }
 async function seal(s: Save): Promise<string> {
@@ -159,29 +170,29 @@ function open(): Promise<IDBDatabase> {
     };
   });
 }
-function transaction<T>(
+async function transaction<T>(
   write: boolean,
   initial: T,
   fn: (store: IDBObjectStore, result: (value: T) => void) => void,
 ): Promise<T> {
-  const use = (db: IDBDatabase) =>
-    Effect.tryPromise(
-      () =>
-        new Promise<T>((resolve, reject) => {
-          let result = initial;
-          const tx = db.transaction(STORE, write ? 'readwrite' : 'readonly');
-          const store = tx.objectStore(STORE);
-          tx.oncomplete = () => resolve(result);
-          tx.onerror = tx.onabort = () => reject(tx.error);
-          fn(store, (v) => {
-            result = v;
-          });
-        }),
-    );
-  return Effect.acquireUseRelease(Effect.tryPromise(open), use, (db) => Effect.sync(() => db.close())).pipe(
-    Effect.orElseSucceed(() => initial),
-    Effect.runPromise,
-  );
+  let db: IDBDatabase | null = null;
+  try {
+    db = await open();
+    return await new Promise<T>((resolve, reject) => {
+      let result = initial;
+      const tx = db!.transaction(STORE, write ? 'readwrite' : 'readonly');
+      const store = tx.objectStore(STORE);
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = tx.onabort = () => reject(tx.error);
+      fn(store, (v) => {
+        result = v;
+      });
+    });
+  } catch {
+    return initial;
+  } finally {
+    db?.close();
+  }
 }
 // Check the time inside the same transaction as put: an older capture can finish hashing last.
 async function write(s: Save, current = () => true): Promise<boolean> {

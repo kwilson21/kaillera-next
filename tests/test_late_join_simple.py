@@ -212,7 +212,7 @@ def test_a_joiner_that_lost_the_host_resyncs_after_loading():
     # Its "ready" then made the joiner a player frames behind the host.
     src = (Path(__file__).resolve().parent.parent / "web/static/netplay-rollback.js").read_text()
 
-    disconnect = src[src.index("const handlePeerDisconnect = (remoteSid, lostAttempt") :]
+    disconnect = src[src.index("const handlePeerDisconnect = (remoteSid") :]
     disconnect = disconnect[: disconnect.index("\n  };\n")]
     assert (
         "peer.slot === 0 && _playerSlot !== 0 && (_awaitingLateJoinState || _isApplyingLateJoinState)"

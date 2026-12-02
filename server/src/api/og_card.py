@@ -69,19 +69,26 @@ def compose(frame_jpeg: bytes, game: str, host_name: str) -> bytes:
     return out.getvalue()
 
 
+_forget_gen = 0
+
+
 def card_for(code: str, frame: tuple[bytes, float], game: str, host_name: str) -> bytes:
     # Called from the threadpool (sync endpoint): guard the shared cache.
     with _lock:
         cached = _cache.get(code)
+        gen = _forget_gen
     if cached and cached[0] == frame[1]:
         return cached[1]
     jpeg = compose(frame[0], game, host_name)
     with _lock:
-        _cache[code] = (frame[1], jpeg)
+        if _forget_gen == gen:
+            _cache[code] = (frame[1], jpeg)
     return jpeg
 
 
 def forget(code: str) -> None:
     """Drop a room's cached card (it closed, unlisted or ended its match)."""
+    global _forget_gen
     with _lock:
+        _forget_gen += 1
         _cache.pop(code, None)

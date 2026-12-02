@@ -29,18 +29,41 @@
 
   const headers = () => (adminKey ? { 'X-Admin-Key': adminKey } : {});
 
-  const checkAuth = async () => {
+  const checkAuth = async ({ showUnauthorizedError = false } = {}) => {
+    const authPrompt = $('#auth-prompt');
+    const adminPanel = $('#admin-panel');
+    const authError = $('#auth-error');
     try {
       const res = await fetch('/admin/api/stats', { headers: headers() });
       if (res.status === 401) {
-        $('#auth-prompt').classList.remove('hidden');
-        $('#admin-panel').classList.add('hidden');
+        authPrompt.classList.remove('hidden');
+        adminPanel.classList.add('hidden');
+        if (authError) {
+          authError.textContent = 'Invalid key';
+          authError.classList.toggle('hidden', !showUnauthorizedError);
+        }
         return false;
       }
-      $('#auth-prompt').classList.add('hidden');
-      $('#admin-panel').classList.remove('hidden');
+      if (!res.ok) {
+        authPrompt.classList.remove('hidden');
+        adminPanel.classList.add('hidden');
+        if (authError) {
+          authError.textContent = `Server error (HTTP ${res.status})`;
+          authError.classList.remove('hidden');
+        }
+        return false;
+      }
+      authPrompt.classList.add('hidden');
+      adminPanel.classList.remove('hidden');
+      if (authError) authError.classList.add('hidden');
       return true;
     } catch {
+      authPrompt.classList.remove('hidden');
+      adminPanel.classList.add('hidden');
+      if (authError) {
+        authError.textContent = 'Could not reach server';
+        authError.classList.remove('hidden');
+      }
       return false;
     }
   };
@@ -48,13 +71,11 @@
   $('#auth-btn').addEventListener('click', async () => {
     adminKey = $('#admin-key-input').value.trim();
     KNStorage.set('sessionStorage', 'kn-admin-key', adminKey);
-    const ok = await checkAuth();
+    const ok = await checkAuth({ showUnauthorizedError: true });
     if (!ok) {
-      $('#auth-error').classList.remove('hidden');
       KNStorage.remove('sessionStorage', 'kn-admin-key');
       adminKey = '';
     } else {
-      $('#auth-error').classList.add('hidden');
       loadAll();
     }
   });
@@ -105,6 +126,7 @@
   // -- Helpers ---------------------------------------------------------------
 
   const timeAgo = (ts) => {
+    if (!Number.isFinite(ts)) return '-';
     const diff = Date.now() / 1000 - ts;
     if (diff < 60) return 'just now';
     if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
@@ -113,12 +135,16 @@
   };
 
   const escapeHtml = (str) =>
-    str
+    String(str ?? '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+
+  const positiveInt = (val) => (Number.isInteger(val) && val > 0 ? val : 0);
+
+  const nonNegInt = (val) => (Number.isInteger(val) && val >= 0 ? val : null);
 
   const showToast = (msg) => {
     let toast = $('#toast');
@@ -181,22 +207,30 @@
         const rows = logs
           .map((l) => {
             const s = l.summary || {};
-            const duration = s.duration_sec ? `${Math.floor(s.duration_sec / 60)}m${s.duration_sec % 60}s` : '-';
+            const durationSec =
+              typeof s.duration_sec === 'number' && Number.isFinite(s.duration_sec) && s.duration_sec > 0
+                ? Math.floor(s.duration_sec)
+                : 0;
+            const duration = durationSec ? `${Math.floor(durationSec / 60)}m${durationSec % 60}s` : '-';
+            const desyncs = positiveInt(s.desyncs);
+            const stalls = positiveInt(s.stalls);
+            const reconnects = positiveInt(s.reconnects);
             const issues =
               [
-                s.desyncs ? `${s.desyncs} desync${s.desyncs > 1 ? 's' : ''}` : '',
-                s.stalls ? `${s.stalls} stall${s.stalls > 1 ? 's' : ''}` : '',
-                s.reconnects ? `${s.reconnects} reconnect${s.reconnects > 1 ? 's' : ''}` : '',
+                desyncs ? `${desyncs} desync${desyncs > 1 ? 's' : ''}` : '',
+                stalls ? `${stalls} stall${stalls > 1 ? 's' : ''}` : '',
+                reconnects ? `${reconnects} reconnect${reconnects > 1 ? 's' : ''}` : '',
               ]
                 .filter(Boolean)
                 .join(', ') || 'No issues recorded';
-            const endedColor = { 'game-end': '#2ecc71', disconnect: '#e74c3c', leave: '#f39c12' }[l.ended_by] || '#888';
+            const endedColors = { 'game-end': '#2ecc71', disconnect: '#e74c3c', leave: '#f39c12' };
+            const endedColor = Object.hasOwn(endedColors, l.ended_by) ? endedColors[l.ended_by] : '#888';
             return `<tr data-session-log-id="${escapeHtml(String(l.id))}">
             <td>P${escapeHtml(String(l.slot ?? '?'))}</td>
             <td>${escapeHtml(l.player_name || '-')}</td>
-            <td>${duration}</td>
+            <td>${escapeHtml(duration)}</td>
             <td>${s.gameplayQuality?.version === 1 && Number.isFinite(s.gameplayQuality.score) ? Math.round(s.gameplayQuality.score) : '—'}</td>
-            <td>${issues}</td>
+            <td>${escapeHtml(issues)}</td>
             <td><span style="color:${endedColor}">${escapeHtml(String(l.ended_by || 'active'))}</span></td>
             <td title="${escapeHtml(String(l.updated_at || ''))}">${l.updated_at ? timeAgo(new Date(l.updated_at + 'Z').getTime() / 1000) : '-'}</td>
           </tr>`;
@@ -522,7 +556,7 @@
 
     container.innerHTML = currentClientEvents
       .map((e) => {
-        const color = _typeColors[e.type] || '#999';
+        const color = Object.hasOwn(_typeColors, e.type) ? _typeColors[e.type] : '#999';
         return `<div class="feedback-card" data-event-id="${escapeHtml(String(e.id))}">
         <div class="feedback-header">
           <span class="source-badge" style="border-color:${color};color:${color}">${escapeHtml(e.type)}</span>
@@ -590,8 +624,8 @@
 
     container.innerHTML = currentFeedback
       .map((fb) => {
-        const color = _categoryColors[fb.category] || '#999';
-        const emoji = _categoryEmoji[fb.category] || '';
+        const color = Object.hasOwn(_categoryColors, fb.category) ? _categoryColors[fb.category] : '#999';
+        const emoji = Object.hasOwn(_categoryEmoji, fb.category) ? _categoryEmoji[fb.category] : '';
         const ctx = fb.context || {};
         const metaParts = [];
         if (ctx.playerName) metaParts.push(escapeHtml(ctx.playerName));
@@ -608,14 +642,12 @@
         const sessionStats = ctx.sessionStats;
         const statsParts = [];
         if (sessionStats) {
-          if (sessionStats.desyncs)
-            statsParts.push(`${escapeHtml(String(sessionStats.desyncs))} desync${sessionStats.desyncs > 1 ? 's' : ''}`);
-          if (sessionStats.stalls)
-            statsParts.push(`${escapeHtml(String(sessionStats.stalls))} stall${sessionStats.stalls > 1 ? 's' : ''}`);
-          if (sessionStats.reconnects)
-            statsParts.push(
-              `${escapeHtml(String(sessionStats.reconnects))} reconnect${sessionStats.reconnects > 1 ? 's' : ''}`,
-            );
+          const desyncs = positiveInt(sessionStats.desyncs);
+          const stalls = positiveInt(sessionStats.stalls);
+          const reconnects = positiveInt(sessionStats.reconnects);
+          if (desyncs) statsParts.push(`${desyncs} desync${desyncs > 1 ? 's' : ''}`);
+          if (stalls) statsParts.push(`${stalls} stall${stalls > 1 ? 's' : ''}`);
+          if (reconnects) statsParts.push(`${reconnects} reconnect${reconnects > 1 ? 's' : ''}`);
         }
 
         const created = fb.created_at ? new Date(fb.created_at + 'Z').toLocaleString() : '';
@@ -687,7 +719,7 @@
     const marker = e.target.closest('.tl-marker');
     if (!marker) return;
     const ts = marker.dataset.ts;
-    if (!ts) return;
+    if (!ts || !/^\d+$/.test(ts)) return;
     const row = document.querySelector(`.tl-row[data-ts="${ts}"]`);
     if (!row) return;
     const container = document.getElementById('tl-scroll-container');
@@ -748,9 +780,10 @@
   // Slot colorization — stable per-slot color for the slot badge and row tint.
   const SLOT_COLORS = ['#4a9eff', '#2ecc71', '#f39c12', '#e74c3c'];
   const SLOT_ROW_TINTS = ['#10233a', '#0f2a1a', '#2a200f', '#2a0f15'];
-  const slotColor = (slot) => (slot != null && slot >= 0 && slot < SLOT_COLORS.length ? SLOT_COLORS[slot] : '#888');
+  const slotColor = (slot) =>
+    Number.isInteger(slot) && slot >= 0 && slot < SLOT_COLORS.length ? SLOT_COLORS[slot] : '#888';
   const slotRowTint = (slot) =>
-    slot != null && slot >= 0 && slot < SLOT_ROW_TINTS.length ? SLOT_ROW_TINTS[slot] : 'transparent';
+    Number.isInteger(slot) && slot >= 0 && slot < SLOT_ROW_TINTS.length ? SLOT_ROW_TINTS[slot] : 'transparent';
 
   // Determine the participant slot a given event should be attributed to.
   // Most events use `slot` directly. Lifecycle events are emitted by the host
@@ -758,9 +791,9 @@
   // `meta.peer_slot` for those.
   const attributedSlot = (ev) => {
     if (LIFECYCLE_EVENTS.has(ev.type)) {
-      return ev.meta?.peer_slot ?? null;
+      return nonNegInt(ev.meta?.peer_slot);
     }
-    return ev.slot != null && ev.slot !== -1 ? ev.slot : null;
+    return nonNegInt(ev.slot);
   };
 
   const fetchSessionTimeline = async (matchId, room, signal) => {
@@ -813,7 +846,7 @@
       .sort((a, b) => a - b)
       .map(
         (s) =>
-          `<span style="display:inline-block; padding:2px 8px; background:${slotColor(s)}; color:#000; border-radius:3px; font-weight:bold; font-size:11px; margin-right:4px">P${s}</span>`,
+          `<span style="display:inline-block; padding:2px 8px; background:${slotColor(s)}; color:#000; border-radius:3px; font-weight:bold; font-size:11px; margin-right:4px">P${escapeHtml(String(s))}</span>`,
       )
       .join('');
 
@@ -1046,7 +1079,7 @@
 
         const slotBadge =
           slot != null
-            ? `<span style="display:inline-block; padding:1px 6px; background:${slotColor(slot)}; color:#000; border-radius:3px; font-weight:bold; font-size:11px">P${slot}</span>`
+            ? `<span style="display:inline-block; padding:1px 6px; background:${slotColor(slot)}; color:#000; border-radius:3px; font-weight:bold; font-size:11px">P${escapeHtml(String(slot))}</span>`
             : '';
 
         // Meta preview: show key fields inline (bytes, peer_slot, frame, etc.)
@@ -1264,10 +1297,7 @@
   // -- Init ------------------------------------------------------------------
 
   const loadAll = async () => {
-    await loadStats();
-    await loadSessionLogs();
-    await loadClientEvents();
-    await loadFeedback();
+    await Promise.allSettled([loadStats(), loadSessionLogs(), loadClientEvents(), loadFeedback()]);
   };
 
   const init = async () => {

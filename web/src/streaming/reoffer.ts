@@ -2,13 +2,12 @@
  * The streaming host's deadline to offer again (`reoffer` in
  * specs/streaming_connection.qnt, HOST_REOFFERS).
  *
- * Each listed member has at most one Effect deadline. With no open data
+ * Each listed member has at most one deadline timer. With no open data
  * channel the host replaces the connection and offers again. If the channel
  * is open but its media offer still has no answer, the host resends that
- * offer on the same connection. Removal, completion and stop interrupt the
+ * offer on the same connection. Removal, completion and stop cancel the
  * pending wait. Retries back off from REOFFER_FIRST_MS to REOFFER_MAX_MS.
  */
-import { Duration, Effect, Fiber } from 'effect';
 
 export const REOFFER_FIRST_MS = 10_000;
 export const REOFFER_MAX_MS = 30_000;
@@ -42,63 +41,52 @@ export interface ReofferDeadlines {
 
 export const startReofferDeadlines = (options: ReofferOptions): ReofferDeadlines => {
   const delayMs = options.delayMs ?? reofferDelayMs;
-  const running = new Map<string, Fiber.Fiber<void>>();
+  const running = new Map<string, ReturnType<typeof setTimeout>>();
   const tries = new Map<string, number>();
 
-  // Wait, and offer again while the member is due; stop when it is not (an
-  // open channel or a roster without it arms nothing more).
-  const waitFor = (sid: string): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      for (;;) {
-        const done = tries.get(sid) ?? 0;
-        yield* Effect.sleep(Duration.millis(delayMs(done)));
-        const again = yield* Effect.sync(() => {
-          if (!options.due(sid)) return false;
+  const cancel = (sid: string): void => {
+    const timer = running.get(sid);
+    if (timer === undefined) return;
+    running.delete(sid);
+    clearTimeout(timer);
+  };
+
+  const scheduleNext = (sid: string): void => {
+    const done = tries.get(sid) ?? 0;
+    const timer = setTimeout(() => {
+      if (running.get(sid) !== timer) return;
+      let again = false;
+      try {
+        if (options.due(sid)) {
           tries.set(sid, done + 1);
           options.reoffer(sid, done + 1);
-          return true;
-        });
-        if (!again) return;
+          again = true;
+        }
+      } catch {
+        again = false;
       }
-    });
-
-  const interrupt = (sid: string): void => {
-    const fiber = running.get(sid);
-    if (!fiber) return;
-    running.delete(sid);
-    Effect.runFork(Fiber.interrupt(fiber));
+      if (running.get(sid) !== timer) return;
+      if (again) scheduleNext(sid);
+      else running.delete(sid);
+    }, delayMs(done));
+    running.set(sid, timer);
   };
 
   return {
     arm: (sid) => {
       if (running.has(sid)) return;
-      // Whatever ends the wait (the member was not due, or `due` or
-      // `reoffer` threw), the member has no deadline running any more, and
-      // the next `arm` starts one.
-      let finished = false;
-      let fiber: Fiber.Fiber<void> | undefined;
-      const program = waitFor(sid).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            finished = true;
-            if (fiber !== undefined && running.get(sid) === fiber) running.delete(sid);
-          }),
-        ),
-      );
-      fiber = Effect.runFork(program);
-      if (!finished) running.set(sid, fiber);
+      scheduleNext(sid);
     },
     opened: (sid) => {
-      interrupt(sid);
+      cancel(sid);
       tries.delete(sid);
     },
     forget: (sid) => {
-      interrupt(sid);
+      cancel(sid);
       tries.delete(sid);
     },
     stop: () => {
-      // Deleting the entry being visited is safe while iterating a Map.
-      for (const sid of running.keys()) interrupt(sid);
+      for (const sid of running.keys()) cancel(sid);
       tries.clear();
     },
     armed: () => [...running.keys()],

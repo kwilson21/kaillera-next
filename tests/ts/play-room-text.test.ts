@@ -50,7 +50,9 @@ test('moving between playing and watching is not a join or a leave', () => {
   assert.deepEqual(rosterToasts(host, guest, { ...host, ...guest }, {}), []);
 });
 
-test('several roster notices are returned in order as plain text', () => {
+test('several changes in one update come out in a fixed order as plain text for textContent toasts', () => {
   const toasts = rosterToasts(named('Host', 'Old'), named('Gone'), named('Host', '<b>New</b>'), named('Eye'));
   assert.deepEqual(toasts, ['<b>New</b> joined', 'Old left', 'Eye is watching', 'Gone left']);
+  const apostrophe = rosterToasts(named('Host'), {}, named('Host', "O'Brien"), {});
+  assert.deepEqual(apostrophe, ["O'Brien joined"]);
 });

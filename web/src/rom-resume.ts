@@ -8,24 +8,25 @@
  * early is kept and answered when the channel opens; dropping it left the
  * receiver waiting for a ROM for ever.
  */
-
-import { Option, Schema } from 'effect';
+import { isPlainRecord, type WirePayload } from './wire.ts';
 
 /** What a DataChannel delivers: text, or binary in either of its forms. */
 export type ChannelData = string | ArrayBuffer | Blob;
 
-const RomResume = Schema.fromJsonString(
-  Schema.Struct({
-    type: Schema.Literal('rom-resume'),
-    offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  }),
-);
-const decodeRomResume = Schema.decodeUnknownOption(RomResume);
-
 /** The offset a `rom-resume` message asks for, or null for anything else. */
 export function romResumeOffset(data: ChannelData): number | null {
   if (typeof data !== 'string') return null;
-  return Option.match(decodeRomResume(data), { onNone: () => null, onSome: (message) => message.offset });
+  let parsed: WirePayload;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed)) return null;
+  if (parsed.type !== 'rom-resume') return null;
+  const offset = parsed.offset;
+  if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) return null;
+  return offset;
 }
 
 export interface RomResumeAnswerer {

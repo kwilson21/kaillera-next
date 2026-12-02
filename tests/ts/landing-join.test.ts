@@ -26,10 +26,9 @@ import {
 import { isHealthAnswer, isRoomAnswer, type RoomAnswer } from '../../web/src/landing/wire.ts';
 import {
   FakePage,
-  PagePair,
+  LandingHarness,
   bundleInputs,
   runBundle,
-  runOldScript,
   type JsonBody,
   type PageOptions,
   type Reply,
@@ -43,8 +42,8 @@ import {
 const ORIGIN = 'https://kn.example';
 
 /** The old script and the new bundle on the invite page at `/join<search>`. */
-const invite = (search: string, options: Partial<PageOptions> = {}): PagePair =>
-  new PagePair({ file: 'join.html', url: `${ORIGIN}/join${search}`, ...options });
+const invite = (search: string, options: Partial<PageOptions> = {}): LandingHarness =>
+  new LandingHarness({ file: 'join.html', url: `${ORIGIN}/join${search}`, ...options });
 
 /** A `/room/<code>` answer as the server sends it, with some fields changed. */
 interface RoomFields {
@@ -95,44 +94,59 @@ test('a browser with no WebRTC is told so without a lookup', async () => {
   assert.deepEqual(pair.next.requests, []);
 });
 
-test('every kind of open room reads the same as it did, for a player link and a spectator link', async () => {
-  let compared = 0;
-  for (const search of ['?room=KAZ64', '?room=KAZ64&spectate=1']) {
-    for (const wasm of [true, false]) {
-      for (const status of ['lobby', 'playing']) {
-        for (const [player_count, max_players] of [
-          [0, 4],
-          [1, 4],
-          [3, 4],
-          [4, 4],
-          [5, 4],
-          [2, 2],
-          [1, 2],
-          [0, 0],
-        ] as const) {
-          for (const host_name of ['Kaz', '', '  ', ' Agent 21 ', null]) {
-            // Games the site lists. An unlisted one is no longer taken for
-            // SSB64 (the test after this one).
-            for (const game of [
-              { game_id: 'ssb64', romName: null },
-              { game_id: 'smash-remix', romName: 'Smash Remix 1.5.2' },
-              { game_id: 'ssb64', romName: 'Super Smash Bros. (USA).z64' },
-            ]) {
-              const pair = invite(search, { wasm });
-              pair.serve(awake({ status: 200, json: room({ status, player_count, max_players, host_name, ...game }) }));
-              await pair.load();
-              assert.deepEqual(shown(pair.next), ['inv-main']);
-              compared++;
-            }
-          }
-        }
-      }
-    }
-  }
-  assert.equal(compared, 2 * 2 * 2 * 8 * 5 * 3);
+test('open rooms render primary action order, WASM visibility, host fallback, and game titles', async () => {
+  // Open lobby player link -> Join is primary and first.
+  const openLobby = invite('?room=KAZ64', { wasm: true });
+  openLobby.serve(
+    awake({
+      status: 200,
+      json: room({ status: 'lobby', player_count: 1, max_players: 4, host_name: 'Kaz', game_id: 'ssb64' }),
+    }),
+  );
+  await openLobby.load();
+  assert.deepEqual(shown(openLobby.next), ['inv-main']);
+  assert.equal(openLobby.next.el('inv-join').attrs.has('hidden'), false);
+  assert.equal(openLobby.next.el('inv-stack').firstElementChild, openLobby.next.el('inv-join'));
+  assert.match(openLobby.next.el('inv-kicker').textContent, /Kaz/);
+  assert.match(openLobby.next.el('inv-title').textContent, /Super Smash Bros/);
+  assert.match(openLobby.next.el('inv-facts').textContent, /1 of 4/);
+
+  // Full playing room -> Watch moves first and becomes primary.
+  const fullRoom = invite('?room=KAZ64', { wasm: true });
+  fullRoom.serve(
+    awake({
+      status: 200,
+      json: room({
+        status: 'playing',
+        player_count: 4,
+        max_players: 4,
+        host_name: null,
+        game_id: 'smash-remix',
+        romName: 'Smash Remix 1.5.2',
+      }),
+    }),
+  );
+  await fullRoom.load();
+  assert.deepEqual(shown(fullRoom.next), ['inv-main']);
+  assert.equal(fullRoom.next.el('inv-stack').firstElementChild, fullRoom.next.el('inv-watch'));
+  assert.match(fullRoom.next.el('inv-watch').attrs.get('class') ?? '', /primary/);
+  assert.match(fullRoom.next.el('inv-facts').textContent, /4 of 4/);
+
+  // Spectator link -> Watch leads even when lobby has open slots.
+  const spectateLink = invite('?room=KAZ64&spectate=1', { wasm: true });
+  spectateLink.serve(awake({ status: 200, json: room({ status: 'lobby', player_count: 1, max_players: 4 }) }));
+  await spectateLink.load();
+  assert.equal(spectateLink.next.el('inv-stack').firstElementChild, spectateLink.next.el('inv-watch'));
+
+  // Browser without WASM -> Join hidden, Watch remains visible.
+  const noWasm = invite('?room=KAZ64', { wasm: false });
+  noWasm.serve(awake({ status: 200, json: room() }));
+  await noWasm.load();
+  assert.equal(noWasm.next.el('inv-join').attrs.has('hidden'), true);
+  assert.equal(noWasm.next.el('inv-watch').attrs.has('hidden'), false);
 });
 
-test('the invite view says what the old page put on screen', async () => {
+test('the invite view says what the page puts on screen', async () => {
   for (const spectate of [false, true]) {
     for (const fields of [{}, { player_count: 4 }, { status: 'playing', host_name: '' }]) {
       const page = new FakePage({
@@ -141,7 +155,7 @@ test('the invite view says what the old page put on screen', async () => {
       });
       const answer = room(fields);
       page.server = awake({ status: 200, json: answer });
-      runOldScript('join.js', page);
+      runBundle('join-entry.ts', page);
       await page.settle();
       assert.ok(isRoomAnswer(answer));
       const view = inviteView(answer, spectate);
@@ -358,11 +372,36 @@ test('answers that come back out of order: the older one is dropped', async () =
   assert.match(pair.next.el('inv-facts').textContent, /3 of 4/);
 
   answer = 'hold';
+  const beforeOverlap = pair.next.requests.length;
   await pair.step('again, the refresh goes out', (page) => page.advance(REFRESH_MS));
   await pair.step('and the tab comes back', (page) => page.document.fire('visibilitychange'));
+  assert.equal(pair.next.held.length, 2);
   await pair.step('the older lookup fails: the newer one retries itself', (page) => page.release('/room/', 'fail'));
+  assert.equal(pair.next.held.length, 1, 'older failure leaves the newer lookup in flight');
   await pair.step('the newer lookup fails too', (page) => page.release('/room/', 'fail'));
-  await pair.step('and is retried', (page) => page.advance(3000));
+  assert.equal(pair.next.held.length, 0);
+  answer = { status: 200, json: room({ player_count: 4 }) };
+  await pair.step('and is retried after 3s', (page) => page.advance(3000));
+  assert.equal(pair.next.requests.length, beforeOverlap + 3);
+  assert.match(pair.next.el('inv-facts').textContent, /4 of 4/);
+});
+
+test('M17: hidden invite tab pauses 15s background polling and resumes on visibility return', async () => {
+  const pair = invite('?room=KAZ64');
+  pair.serve(awake({ status: 200, json: room({ player_count: 1 }) }));
+  await pair.load();
+  const initialRequests = pair.next.requests.length;
+  await pair.step('hide tab', (page) => {
+    page.document.hidden = true;
+    page.document.fire('visibilitychange');
+  });
+  await pair.step('advance multiple refresh intervals while hidden', (page) => page.advance(REFRESH_MS * 3));
+  assert.equal(pair.next.requests.length, initialRequests, 'hidden tab must not poll /room');
+  await pair.step('return to tab', (page) => {
+    page.document.hidden = false;
+    page.document.fire('visibilitychange');
+  });
+  assert.equal(pair.next.requests.length, initialRequests + 1, 'returning to tab refreshes immediately');
 });
 
 test('coming back to the tab looks the room up only when there is one to look up', async () => {

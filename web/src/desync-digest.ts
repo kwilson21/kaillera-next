@@ -3,49 +3,43 @@
  * per game-state field for one frame, plus what the sender's last rollback
  * replay looked like. web/src/page/desync-detector.ts builds and compares
  * them; which fields get flagged is decided in desync-fields.ts.
- *
- * A digest arrives as JSON from another player's browser, so it is decoded
- * here before the detector reads it. One that does not fit is dropped: the
- * comparison indexes `hashes` by field id and the replay data is forwarded
- * to the server with a desync report, so neither may be whatever a peer
- * chose to send.
  */
-import { flow, Option, Schema } from 'effect';
 import { FIELD_COUNT } from './desync-fields.ts';
+import { makeOptionDecoder, s, type Infer } from './wire.ts';
 
 /** One hash per field id; at least `FIELD_COUNT` of them. */
-const FieldHashes = Schema.Array(Schema.Finite).check(Schema.isMinLength(FIELD_COUNT));
+const FieldHashes = s.array(s.finite(), { minLength: FIELD_COUNT });
 
 /** The first frame of a replay where a field differed from the forward pass. */
-const TrajectoryDivergence = Schema.Struct({
-  offset: Schema.Int,
-  absoluteFrame: Schema.Int,
-  fieldId: Schema.Int,
-  field: Schema.String,
-  slot: Schema.NullOr(Schema.Int),
-  replayHash: Schema.Finite,
-  forwardHash: Schema.Finite,
+const TrajectoryDivergence = s.struct({
+  offset: s.int(),
+  absoluteFrame: s.int(),
+  fieldId: s.int(),
+  field: s.string(),
+  slot: s.nullOr(s.int()),
+  replayHash: s.finite(),
+  forwardHash: s.finite(),
 });
 
 /** The sender's last rollback replay: where it ran and the field hashes around it. */
-const ReplayMeta = Schema.Struct({
-  target: Schema.Int,
-  final: Schema.Int,
-  length: Schema.Int,
-  pre: Schema.Array(Schema.Finite),
-  post: Schema.Array(Schema.Finite),
-  firstTrajectoryDivergence: Schema.NullOr(TrajectoryDivergence),
+const ReplayMeta = s.struct({
+  target: s.int(),
+  final: s.int(),
+  length: s.int(),
+  pre: s.array(s.finite()),
+  post: s.array(s.finite()),
+  firstTrajectoryDivergence: s.nullOr(TrajectoryDivergence),
 });
 
-export const DesyncDigest = Schema.Struct({
-  frame: Schema.Int,
+export const DesyncDigest = s.struct({
+  frame: s.int(),
   hashes: FieldHashes,
-  replayMeta: Schema.optional(Schema.NullOr(ReplayMeta)),
+  replayMeta: s.optional(s.nullOr(ReplayMeta)),
 });
-export type DesyncDigest = typeof DesyncDigest.Type;
+export type DesyncDigest = Infer<typeof DesyncDigest>;
 
 /** The digest in a received message, or null if the message is not one. */
-export const decodeDesyncDigest = flow(Schema.decodeUnknownOption(DesyncDigest), Option.getOrNull);
+export const decodeDesyncDigest = makeOptionDecoder(DesyncDigest);
 
 export const PACKED_DIGEST_TYPE = 'digest-packed-v1';
 const DIGEST_WORDS = 1 + FIELD_COUNT;
@@ -53,14 +47,15 @@ const REPLAY_HEADER_WORDS = 3;
 const MAX_WORDS = DIGEST_WORDS + REPLAY_HEADER_WORDS + 2 * (1 + FIELD_COUNT);
 const WORD_BYTES = 4;
 const packedLength = (words: number) => 4 * Math.ceil((words * WORD_BYTES) / 3);
-export const PackedDesyncDigest = Schema.Struct({
-  type: Schema.Literal(PACKED_DIGEST_TYPE),
-  data: Schema.String.check(
-    Schema.isBetweenLength(packedLength(DIGEST_WORDS), packedLength(MAX_WORDS)),
-    Schema.isPattern(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
-  ),
+export const PackedDesyncDigest = s.struct({
+  type: s.literal(PACKED_DIGEST_TYPE),
+  data: s.string({
+    minLength: packedLength(DIGEST_WORDS),
+    maxLength: packedLength(MAX_WORDS),
+    pattern: /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/,
+  }),
 });
-export type PackedDesyncDigest = typeof PackedDesyncDigest.Type;
+export type PackedDesyncDigest = Infer<typeof PackedDesyncDigest>;
 const isWord = (word: number) => Number.isInteger(word) && word >= 0 && word <= 0xffffffff;
 
 const appendChanges = (words: number[], base: readonly number[], values: readonly number[]) => {

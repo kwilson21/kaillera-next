@@ -191,6 +191,7 @@ def test_endpoint_falls_back_to_hmac_turn_when_cloudflare_fails(monkeypatch):
     monkeypatch.setattr(appmod.turn, "ice_servers", no_cf_turn)
     monkeypatch.setattr(appmod, "verify_upload_token", lambda room, token: True)
     monkeypatch.setitem(rooms, "TURNFB", object())
+    monkeypatch.delenv("ICE_SERVERS", raising=False)
     monkeypatch.setenv("TURN_SECRET", "s")
     monkeypatch.setenv("TURN_SERVERS", "turn:turn.example:3478")
     response = TestClient(appmod.create_app()).get(

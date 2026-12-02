@@ -192,17 +192,14 @@ def test_failed_configured_restore_cannot_become_ephemeral(monkeypatch, error, e
 
 @pytest.mark.parametrize("failure", [None, "migration", "restore"])
 def test_lifespan_restores_after_database_startup_and_closes_storage(monkeypatch, tmp_path, failure):
-    from src import main, state_cache
+    from src import main
     from src.blobstore import LocalBlobStore
     from src.dbbackend import BackendError
     from src.dbbackend.sqlite import SqliteBackend
 
-    cache, store = AsyncMock(), AsyncMock()
-    if failure == "restore":
-        cache.ping.side_effect = AuthenticationError("cannot connect")
+    store = AsyncMock()
     monkeypatch.setenv("REDIS_URL", "redis://localhost")
-    monkeypatch.setattr(aioredis, "from_url", lambda url, *, decode_responses: store if decode_responses else cache)
-    monkeypatch.setattr(state_cache, "_redis", None)
+    monkeypatch.setattr(aioredis, "from_url", lambda url, *, decode_responses: store)
     monkeypatch.setattr(state, "_redis", None)
     monkeypatch.setattr(main, "rooms", {})
     monkeypatch.setattr(main, "restore_member_reservations", AsyncMock())
@@ -240,8 +237,7 @@ def test_lifespan_restores_after_database_startup_and_closes_storage(monkeypatch
             assert visible
         assert bool(records) == (failure != "migration")
         assert backend._conn is None
-        assert not state.enabled() and state_cache._redis is None
-        cache.aclose.assert_awaited_once()
+        assert not state.enabled()
         if failure == "migration":
             store.aclose.assert_not_awaited()
         else:

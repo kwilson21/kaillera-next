@@ -106,18 +106,21 @@ class LocalBlobStore:
         path = self._path(key)
 
         def write() -> bool:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=path.parent) as tmp_dir:
-                tmp = Path(tmp_dir) / "data"
-                tmp.write_bytes(data)
-                if create_only:
-                    try:
-                        os.link(tmp, path)
-                    except FileExistsError:
-                        return False
-                else:
-                    os.replace(tmp, path)
-            return True
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=path.parent) as tmp_dir:
+                    tmp = Path(tmp_dir) / "data"
+                    tmp.write_bytes(data)
+                    if create_only:
+                        try:
+                            os.link(tmp, path)
+                        except FileExistsError:
+                            return False
+                    else:
+                        os.replace(tmp, path)
+                return True
+            except OSError as exc:
+                raise BlobStoreError(f"local put {key}: {exc}") from exc
 
         return await asyncio.to_thread(write)
 

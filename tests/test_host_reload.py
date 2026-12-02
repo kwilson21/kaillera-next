@@ -68,7 +68,6 @@ def _reopen(pid: str, new_sid: str, *, fresh: bool):
         stack.enter_context(patch.object(signaling.state, "save_room", new=AsyncMock()))
         stack.enter_context(patch.object(signaling.db, "set_session_ended", new=AsyncMock()))
         stack.enter_context(patch.object(signaling.db, "insert_client_event", new=AsyncMock()))
-        stack.enter_context(patch.object(signaling.desync_vision, "run_postmortem", new=AsyncMock()))
         err = _run(_open_room_locked(new_sid, payload))
     return err, [call.args[0] for call in emit.call_args_list]
 

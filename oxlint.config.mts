@@ -24,16 +24,12 @@ export default defineConfig({
     'anti-slop/no-object-parameters': 'error',
     'anti-slop/no-reflect-apply': 'error',
     'anti-slop/no-reflect-get': 'error',
-    // Off: plain JS has no types, so `typeof` is the only runtime guard there is.
-    'anti-slop/no-runtime-typeof': 'off',
     'anti-slop/no-shape-in-symbol-names': 'error',
     'anti-slop/no-unknown-parameters': 'error',
     'anti-slop/no-unknown-returns': 'error',
     'anti-slop/no-unknown-type-aliases': 'error',
     'anti-slop/no-unsafe-dictionary-type': 'error',
     'anti-slop/no-widen-then-assert': 'error',
-    // Off: blank-line style belongs to the formatter (oxfmt), and this flags ~6,900 lines.
-    'anti-slop/require-readable-spacing': 'off',
     'anti-slop/require-safety-comment-for-type-assertion': 'error',
   },
 });

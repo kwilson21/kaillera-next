@@ -6,13 +6,13 @@ import ipaddress
 import logging
 import os
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 log = logging.getLogger(__name__)
 
 _disabled = os.environ.get("DISABLE_RATE_LIMIT") == "1"
 
-_counters: dict[str, dict[str, deque[float]]] = defaultdict(lambda: defaultdict(deque))
+_counters: OrderedDict[str, dict[str, deque[float]]] = OrderedDict()
 _connections: dict[str, int] = defaultdict(int)
 _sid_ip: dict[str, str] = {}
 
@@ -21,6 +21,8 @@ _LIMITS: dict[str, tuple[int, float]] = {
     "open-room": (5, 60),
     "join-room": (20, 60),
     "leave-room": (10, 10),
+    "start-game": (10, 60),
+    "end-game": (10, 60),
     "claim-slot": (5, 10),
     "release-slot": (5, 10),
     "set-name": (5, 10),
@@ -44,23 +46,13 @@ _LIMITS: dict[str, tuple[int, float]] = {
     # at once. Four players may share this IP.
     "checkpoint-journal": (192, 1),
     "room-lookup": (30, 60),
-    # 404s on /room/{id} are tracked separately so an enumerator hitting
-    # unknown room codes burns through the miss budget fast, while
-    # legitimate polling of an existing room stays under "room-lookup".
     "room-lookup-miss": (5, 60),
-    # Front-page board: each open tab polls /list every 10 s (6/min) and the
-    # stats about once a minute. 240/min leaves room for ~30 tabs behind one
-    # household or carrier NAT. Frames are fetched per listed room.
     "board": (240, 60),
     "room-frame": (240, 60),
-    # A page fetches ICE servers once per room join. Generous because players
-    # can share an IP (LAN, carrier NAT); Cloudflare calls are bounded by
-    # turn.py's cache and failure backoff, not by this.
     "ice-servers": (60, 60),
     "webrtc-signal": (60, 1),
     "input": (120, 1),
     "rom-signal": (60, 1),
-    "cache-state": (5, 60),
     "session-log": (16, 30),  # 4 players × 1 flush per 30s + late-join bursts
     "input-training-consent": (30, 60),
     "training-segment": (60, 60),
@@ -70,7 +62,7 @@ _LIMITS: dict[str, tuple[int, float]] = {
     "wake-event": (6, 3600),
     "debug-sync": (5, 1),
     "debug-logs": (5, 60),
-    "game-screenshot": (12, 5),  # 4 players burst simultaneously every 5s; headroom for spectators/jitter/local dev
+    "game-screenshot": (12, 5),
     "feedback": (5, 3600),  # 5 per hour per IP
     "admin": (30, 60),
 }
@@ -201,18 +193,22 @@ def extract_ip(source: object) -> str:
 
     if _ON_RENDER:
         for name in ("true-client-ip", "cf-connecting-ip"):
-            if header(name):
-                result = header(name).strip()
+            val = _valid_ip(header(name)) if header(name) else None
+            if val:
+                result = val
                 break
         else:
             result = "unknown"
-    else:
-        cf_ip = header("cf-connecting-ip")
+    elif _trusted_proxy(peer):
+        trust_cf = os.environ.get("TRUST_CF_CONNECTING_IP", "").strip().lower() in {"1", "true", "yes"}
+        cf_ip = _valid_ip(header("cf-connecting-ip")) if (trust_cf and header("cf-connecting-ip")) else None
         if cf_ip:
-            result = cf_ip.strip()
+            result = cf_ip
         else:
             forwarded = header("x-forwarded-for")
-            result = forwarded.split(",")[0].strip() if forwarded else peer
+            result = _extract_xff_client_ip(forwarded) or peer
+    else:
+        result = peer
 
     # No X-KN-Client-IP at all, but the server expects one from the landing
     # Worker and the normal rule resolved to the Worker's own address: the
@@ -232,8 +228,9 @@ _MAX_TRACKED_IPS = 10_000
 
 
 def register_sid(sid: str, ip: str) -> None:
-    _sid_ip[sid] = ip
-    _connections[ip] += 1
+    bucket = _bucket_key(ip)
+    _sid_ip[sid] = bucket
+    _connections[bucket] += 1
 
 
 def unregister_sid(sid: str) -> None:
@@ -244,16 +241,78 @@ def unregister_sid(sid: str) -> None:
             del _connections[ip]
 
 
-def _check_key(key: str, event: str) -> bool:
+def _bucket_key(ip: str) -> str:
+    """Normalize IPv6 addresses to their /64 prefix (unwrapping IPv4-mapped IPv6 first)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        if isinstance(addr, ipaddress.IPv6Address):
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
+            return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+        return str(addr)
+    except ValueError:
+        return ip
+
+
+def _is_explicit_trusted_proxy(ip: str) -> bool:
+    """True if *ip* is a configured (non-wildcard) trusted proxy hop."""
+    raw = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
+    if raw == "*":
+        return False
+    if not raw:
+        try:
+            return ipaddress.ip_address(ip).is_loopback
+        except ValueError:
+            return False
+    allowed = {entry.strip() for entry in raw.split(",") if entry.strip()}
+    return ip in allowed
+
+
+def _extract_xff_client_ip(forwarded: str) -> str | None:
+    """Walk X-Forwarded-For right-to-left and return the rightmost untrusted client IP."""
+    if not forwarded:
+        return None
+    for part in reversed(forwarded.split(",")):
+        ip = _valid_ip(part)
+        if ip is None:
+            continue
+        if _is_explicit_trusted_proxy(ip):
+            continue
+        return ip
+    return None
+
+
+def _trusted_proxy(peer: str) -> bool:
+    raw = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
+    if raw == "*":
+        return True
+    return _is_explicit_trusted_proxy(peer)
+
+
+def _valid_ip(candidate: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(candidate.strip()))
+    except ValueError:
+        return None
+
+
+def _check_key(raw_key: str, event: str) -> bool:
     """Shared rate-limit check for a given key (IP address) and event."""
     limit = _LIMITS.get(event)
     if not limit:
         return True
-    if key not in _counters and len(_counters) >= _MAX_TRACKED_IPS:
-        return False
+    key = _bucket_key(raw_key)
     max_count, window = limit
     now = time.monotonic()
-    timestamps = _counters[key][event]
+    events = _counters.get(key)
+    if events is None:
+        while len(_counters) >= _MAX_TRACKED_IPS:
+            _counters.popitem(last=False)
+        events = defaultdict(deque)
+        _counters[key] = events
+    else:
+        _counters.move_to_end(key)
+    timestamps = events[event]
     cutoff = now - window
     while timestamps and timestamps[0] < cutoff:
         timestamps.popleft()
@@ -283,16 +342,16 @@ def check_ip(ip: str, event: str) -> bool:
 def connection_allowed(ip: str) -> bool:
     if _disabled:
         return True
-    return _connections.get(ip, 0) < MAX_CONNECTIONS_PER_IP
+    return _connections.get(_bucket_key(ip), 0) < MAX_CONNECTIONS_PER_IP
 
 
 def cleanup() -> None:
     now = time.monotonic()
-    max_window = max(w for _, w in _LIMITS.values())
     stale_ips = []
     for ip, events in list(_counters.items()):
         for event, timestamps in list(events.items()):
-            fresh = deque(t for t in timestamps if now - t < max_window)
+            _, window = _LIMITS.get(event, (0, 60.0))
+            fresh = deque(t for t in timestamps if now - t < window)
             if fresh:
                 events[event] = fresh
             else:
@@ -300,20 +359,15 @@ def cleanup() -> None:
         if not events:
             stale_ips.append(ip)
     for ip in stale_ips:
-        del _counters[ip]
-    # Also clean stale connection entries (defensive — unregister_sid should handle this)
+        _counters.pop(ip, None)
     stale_conns = [ip for ip, count in _connections.items() if count <= 0]
     for ip in stale_conns:
         del _connections[ip]
-    # Prune stale rate-limit warning timestamps
     stale_warns = [k for k, t in _warned.items() if now - t > _WARN_INTERVAL * 2]
     for k in stale_warns:
         del _warned[k]
-    # Evict least-active IPs if tracking too many
-    if len(_counters) > _MAX_TRACKED_IPS:
-        sorted_ips = sorted(_counters.keys(), key=lambda ip: sum(len(q) for q in _counters[ip].values()))
-        for ip in sorted_ips[: len(_counters) - _MAX_TRACKED_IPS]:
-            del _counters[ip]
+    while len(_counters) > _MAX_TRACKED_IPS:
+        _counters.popitem(last=False)
     if len(_warned) > _MAX_TRACKED_IPS:
         sorted_warns = sorted(_warned.keys(), key=lambda k: _warned[k])
         for k in sorted_warns[: len(_warned) - _MAX_TRACKED_IPS]:

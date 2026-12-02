@@ -33,9 +33,6 @@
  * @param newest       the number of the newest request this page sent
  * @param hostNumbers  the host has numbered an answer since its peer state was reset
  */
-//@ ensures answerFor > 0 ==> \result === (answerFor === newest)
-//@ ensures answerFor <= 0 ==> \result === !hostNumbers
-//@ ensures answerFor > 0 && answerFor !== newest ==> !\result
 export function endsRequest(answerFor: number, newest: number, hostNumbers: boolean): boolean {
   if (answerFor > 0) return answerFor === newest;
   return !hostNumbers;
@@ -49,9 +46,6 @@ export function endsRequest(answerFor: number, newest: number, hostNumbers: bool
  * @param answerFor  the number of the request the state answers; 0 for none
  * @param newest     the number of the newest request this page sent
  */
-//@ ensures \result === (answerFor > 0 && answerFor !== newest)
-//@ ensures \result ==> answerFor !== newest
-//@ ensures answerFor <= 0 ==> !\result
 export function answersAnOlderRequest(answerFor: number, newest: number): boolean {
   return answerFor > 0 && answerFor !== newest;
 }
@@ -76,13 +70,6 @@ export function answersAnOlderRequest(answerFor: number, newest: number): boolea
  * @param askedAt     the frame the newest request named; 0 or less when it named none
  * @param guestFrame  the frame this page is on
  */
-//@ ensures \result === (answerFor > 0 && answerFor !== newest && (frame < guestFrame || (askedAt > 0 && frame < askedAt)))
-//@ ensures \result ==> frame < guestFrame || frame < askedAt
-//@ ensures answerFor > 0 && answerFor !== newest && frame < guestFrame ==> \result
-//@ ensures answerFor === newest ==> !\result
-//@ ensures answerFor <= 0 ==> !\result
-//@ ensures frame >= guestFrame && askedAt <= 0 ==> !\result
-//@ ensures frame >= guestFrame && frame >= askedAt ==> !\result
 export function isLateAnswerBehind(
   answerFor: number,
   frame: number,
@@ -104,12 +91,6 @@ export function isLateAnswerBehind(
  * @param newest         the number of the newest request this page sent
  * @param heldAnswerFor  the number the held state answers; -1 when no state is held
  */
-//@ ensures \result === (answerFor > 0 && answerFor !== newest && heldAnswerFor === newest)
-//@ ensures answerFor > 0 && answerFor !== newest && heldAnswerFor === newest ==> \result
-//@ ensures \result ==> heldAnswerFor === newest
-//@ ensures answerFor === newest ==> !\result
-//@ ensures answerFor <= 0 ==> !\result
-//@ ensures newest >= 0 && heldAnswerFor < 0 ==> !\result
 export function keepsAwaitedAnswer(answerFor: number, newest: number, heldAnswerFor: number): boolean {
   if (answerFor <= 0 || answerFor === newest) return false;
   return heldAnswerFor === newest;
@@ -141,14 +122,6 @@ export type LostHostStep = 'idle' | 'waitForChannel' | 'inFlight' | 'giveUp' | '
  * @param asks         requests sent since the marker was set
  * @param maxAsks      the most requests it sends
  */
-//@ requires asks >= 0 && maxAsks >= 1
-//@ ensures !marked || isHost || !running ==> \result === "idle"
-//@ ensures marked && !isHost && running && !channelOpen ==> \result === "waitForChannel"
-//@ ensures marked && !isHost && running && channelOpen && requestOut ==> \result === "inFlight"
-//@ ensures marked && !isHost && running && channelOpen && !requestOut && asks >= maxAsks ==> \result === "giveUp"
-//@ ensures marked && !isHost && running && channelOpen && !requestOut && asks < maxAsks ==> \result === "ask"
-//@ ensures \result === "ask" ==> channelOpen && !requestOut && asks < maxAsks
-//@ ensures \result === "giveUp" ==> asks >= maxAsks
 export function lateJoinLostHostStep(
   marked: boolean,
   isHost: boolean,
@@ -202,16 +175,6 @@ export type DeadlineStep = 'noRequest' | 'wait' | 'lostHost' | 'askAgain' | 'sto
  * @param asksAgain      asks sent again for it
  * @param maxAsksAgain   the most asks sent again
  */
-//@ requires asksAgain >= 0 && maxAsksAgain >= 1
-//@ ensures !requestOut ==> \result === "noRequest"
-//@ ensures requestOut && answerComing ==> \result === "wait"
-//@ ensures requestOut && decoding && decodingForMs < graceMs ==> \result === "wait"
-//@ ensures requestOut && waitedMs < timeoutMs ==> \result === "wait"
-//@ ensures \result === "lostHost" ==> lostHostOwed
-//@ ensures \result === "askAgain" ==> owed && !lostHostOwed && asksAgain < maxAsksAgain
-//@ ensures \result === "stopAsking" ==> owed && !lostHostOwed && asksAgain >= maxAsksAgain
-//@ ensures \result === "letGo" ==> !owed && !lostHostOwed
-//@ ensures requestOut && !answerComing && !(decoding && decodingForMs < graceMs) && waitedMs >= timeoutMs ==> \result !== "wait" && \result !== "noRequest"
 export function resyncDeadlineStep(
   requestOut: boolean,
   answerComing: boolean,
@@ -256,10 +219,6 @@ export function resyncDeadlineStep(
  * @param resyncOut      a push or a coordinated request is out already
  */
 export type OverdueAskStep = 'wait' | 'push' | 'ask';
-//@ requires minAsks >= 1 && minAgeMs >= 0
-//@ ensures (resyncOut || asksSent < minAsks || firstAskAgeMs < minAgeMs) ==> \result === "wait"
-//@ ensures \result === "push" <==> !resyncOut && asksSent >= minAsks && firstAskAgeMs >= minAgeMs && isHost
-//@ ensures \result === "ask" <==> !resyncOut && asksSent >= minAsks && firstAskAgeMs >= minAgeMs && !isHost
 export function overdueAskStep(
   isHost: boolean,
   asksSent: number,
@@ -304,15 +263,6 @@ export function overdueAskStep(
  * @param maxPushes     the most pushes
  */
 export type PushDeadlineStep = 'noPush' | 'ended' | 'done' | 'sending' | 'letGo' | 'wait' | 'pushAgain' | 'giveUp';
-//@ requires pushes >= 1 && maxPushes >= 1
-//@ ensures !pushOut ==> \result === "noPush"
-//@ ensures pushOut && guestAway ==> \result === "ended"
-//@ ensures pushOut && !guestAway && settled ==> \result === "done"
-//@ ensures \result === "sending" <==> pushOut && !guestAway && !settled && !handedOver && !sendFailed && quietMs < quietLimitMs
-//@ ensures \result === "letGo" <==> pushOut && !guestAway && !settled && !handedOver && (sendFailed || quietMs >= quietLimitMs)
-//@ ensures \result === "wait" <==> pushOut && !guestAway && !settled && handedOver && waitedMs < timeoutMs
-//@ ensures \result === "pushAgain" <==> pushOut && !guestAway && !settled && handedOver && waitedMs >= timeoutMs && pushes < maxPushes
-//@ ensures \result === "giveUp" <==> pushOut && !guestAway && !settled && handedOver && waitedMs >= timeoutMs && pushes >= maxPushes
 export function pushDeadlineStep(
   pushOut: boolean,
   guestAway: boolean,
@@ -348,10 +298,6 @@ export function pushDeadlineStep(
  * @param maxPushes   the most pushes
  */
 export type EscalationForHole = 'wait' | 'push' | 'exhausted';
-//@ requires maxPushes >= 1 && holePushes >= 0
-//@ ensures pushOut ==> \result === "wait"
-//@ ensures \result === "push" <==> !pushOut && holePushes < maxPushes
-//@ ensures \result === "exhausted" <==> !pushOut && holePushes >= maxPushes
 export function escalationForHole(pushOut: boolean, holePushes: number, maxPushes: number): EscalationForHole {
   if (pushOut) return 'wait';
   return holePushes < maxPushes ? 'push' : 'exhausted';
@@ -367,7 +313,6 @@ export function escalationForHole(pushOut: boolean, holePushes: number, maxPushe
  * @param forThisGuest      the outcome is for the push's guest (or for every guest)
  * @param decided           the attempt was already handed over or failed
  */
-//@ ensures \result <==> pushIsCurrent && attemptIsCurrent && forThisGuest && !decided
 export function transferReportApplies(
   pushIsCurrent: boolean,
   attemptIsCurrent: boolean,
@@ -381,7 +326,6 @@ export function transferReportApplies(
  * Pre-delivery high-water marks cannot acknowledge a future transfer.
  * specs/recovery_delivery.qnt prematureAckTest.
  */
-//@ ensures \result <==> handedOver && deliveredBefore >= 0 && acknowledgedBefore === deliveredBefore
 export function acknowledgesDeliveredPush(
   handedOver: boolean,
   deliveredBefore: number,
@@ -393,10 +337,6 @@ export function acknowledgesDeliveredPush(
 /** A missing hand-over remains owed, with bounded retries and backoff.
  * Call only after pushDeadlineStep returns letGo. */
 export type MissedDeliveryStep = 'wait' | 'pushAgain' | 'giveUp';
-//@ requires pushes >= 1 && maxPushes >= 1
-//@ ensures failed && failedForMs < backoffMs ==> \result === "wait"
-//@ ensures \result === "pushAgain" <==> !(failed && failedForMs < backoffMs) && pushes < maxPushes
-//@ ensures \result === "giveUp" <==> !(failed && failedForMs < backoffMs) && pushes >= maxPushes
 export function missedDeliveryStep(
   failed: boolean,
   failedForMs: number,
@@ -410,8 +350,6 @@ export function missedDeliveryStep(
 
 /** Cumulative per-source capture admission, independent of per-hole ACKs.
  * A rejection triggers source-only eviction rather than indefinite prediction. */
-//@ ensures \result === (used < limit)
-//@ ensures used >= limit ==> !\result
 export function sourceCaptureAllowed(used: number, limit: number): boolean {
   return used < limit;
 }

@@ -321,6 +321,8 @@
   let _romTransferDC = null; // active rom-transfer DataChannel (receiver side)
   let _romTransferDCs = {}; // active rom-transfer DataChannels (sender side, keyed by sid)
   let _romAcceptPollInterval = null; // polling interval for mid-game accept signaling
+  let _romAcceptTimeout = null; // 15s fallback timeout for mid-game accept polling
+  let _connectTimeout = null; // 30s handshake/boot watchdog in initEngine
   const ROM_MAX_SIZE = _romRules.ROM_MAX_SIZE; // the largest ROM a guest accepts (rom-transfer.ts)
   const _GFX_RECOVERY_PROFILES = ['texrect', 'texrect-unopt', 'webgl1', 'angrylion'];
   let _gfxRecoveryAttempt = 0;
@@ -884,7 +886,8 @@
         _uploadToken = data?.token || '';
         KNState.uploadToken = _uploadToken;
         try {
-          if (_uploadTokenKey) _safeSet('localStorage', _uploadTokenKey, _uploadToken);
+          const key = roomCode ? `kn-upload-token:${roomCode}` : _uploadTokenKey;
+          if (key) _safeSet('localStorage', key, _uploadToken);
         } catch (_) {}
         _roomIceAuth = { room: roomCode, token: _uploadToken, socketId: socket.id };
         _roomIce.refresh(roomCode, loadRoomIce(roomCode, _uploadToken), roomIceRetry.publish);
@@ -1225,6 +1228,7 @@
             `[play] auto-spectate: player_count=${roomData.player_count} >= max_players=${roomData.max_players}`,
           );
           isSpectator = true;
+          window._isSpectator = true;
           _autoSpectated = true;
         }
 
@@ -1285,6 +1289,214 @@
         }
         if (admission.signal.aborted) return;
         if (recoverMatchId) _returningSeat = { ...hostProof, role: 'host', remembered: true };
+
+        const handleJoinAck = (joinAck, { autoSpectate = false } = {}) => {
+          // The ack's data, decoded; one off its schema is dropped, and the page
+          // goes on from the room it looked up and the users-updated that follows.
+          const joinData = _boundary.ack('join-room', joinAck);
+          if (!autoSpectate) {
+            if (recoverMatchId && !returning) _returningSeat = null;
+            if (joinData) showHostWait(joinData);
+            if (returning) {
+              if (!_identity.acceptReturnFromRoster(returning, joinData, sid)) {
+                showError('The server could not confirm your seat.');
+                return;
+              }
+              _returningSeat = null;
+            } else if (joinData?.owner && joinData.owner !== sid && savedHost?.persistentId === joiner.persistentId) {
+              _identity.discardRefused(savedHost.token);
+            }
+          } else if (joinData) {
+            showHostWait(joinData);
+          }
+          const joinedStatus = joinData?.status ?? roomData.status;
+          if (joinedStatus === 'playing' && joinData) _gameDualInputEnabled = joinData.dualInputEnabled === true;
+          keepRoomAddress();
+          const hostShares = joinData?.romSharing ?? roomData.rom_sharing;
+          mode = normalizeMode(joinData?.mode ?? roomData.mode ?? mode);
+          renderModeControls();
+          _takeRoomGameId(joinData?.gameId ?? joinData?.game_id);
+          applyHostRomFromData(joinData || roomData);
+
+          if (!isSpectator && joinData?.players) {
+            for (const entry of Object.values(joinData.players)) {
+              if (entry.socketId === socket.id) {
+                mySlot = entry.slot;
+                KNState.slot = mySlot;
+                if (mySlot !== null) window.GamepadManager?.setPlayerSlot(mySlot);
+                break;
+              }
+            }
+          } else if (isSpectator) {
+            mySlot = null;
+            KNState.slot = null;
+            if (_autoSpectated) showRoomFullNotice();
+          }
+
+          sendDeviceType();
+          KNEvent('peer_joined', '', {
+            slot: mySlot ?? -1,
+            is_spectator: !!isSpectator,
+          });
+          crumb('join-ack', {
+            host: isHost,
+            spectator: isSpectator,
+            status: joinedStatus,
+            sharing: !!hostShares,
+            hasRom: !!(_romBlob || _romBlobUrl),
+            romHash: _romHash?.substring(0, 12),
+            hostHash: (_hostRom?.hash ?? '').substring(0, 12),
+          });
+          // If ROM was already loaded from cache, notify server immediately.
+          // Skip for guests if host's ROM hash is known and doesn't match —
+          // onUsersUpdated will handle activation once the host hash is verified.
+          if (localRomLoaded() && (isHost || !hostRomMismatch())) {
+            if (isReconnect) tellRomAfterRejoin();
+            else notifyRomReady();
+          } else if (!isHost && !_romSharingEnabled && !hostShares && hostRomMismatch()) {
+            // Cached ROM doesn't match host's — clear it now (skip when ROM sharing handles it)
+            console.log('[play] join: cached ROM mismatch — clearing');
+            clearLoadedRom();
+          } else if (isReconnect) {
+            tellRomAfterRejoin();
+          }
+          if (isReconnect) resumeRomTransferAfterReconnect();
+
+          if (joinedStatus === 'playing' && joinData?.resumePending && joinData.resumeFromMatchId) {
+            lastUsersData = joinData;
+            onGameStarted(joinData);
+            return;
+          }
+          if (joinedStatus === 'playing' && joinData?.hostReturnDeadline != null && !isHost) {
+            if (joinData) lastUsersData = joinData;
+            _session?.send({ type: 'waitForHost' });
+            showOverlay();
+            return;
+          }
+          if (joinedStatus !== 'playing') {
+            if (joinData) lastUsersData = joinData;
+            _session?.send({
+              type: 'joined',
+              status: 'lobby',
+              matchId: null,
+              spectator: !!isSpectator,
+              streaming: mode === 'streaming',
+            });
+          }
+          // Mid-game join handling
+          if (joinedStatus === 'playing') {
+            crumb('mid-game-join', {
+              spectator: isSpectator,
+              mode,
+              sharing: !!hostShares,
+              hasRom: !!(_romBlob || _romBlobUrl),
+              romHash: _romHash?.substring(0, 12),
+              hostHash: (_hostRom?.hash ?? '').substring(0, 12),
+            });
+            console.log(
+              `[play] mid-game join: isSpectator=${isSpectator}, mode=${mode}, player_count=${roomData.player_count}, max_players=${roomData.max_players}`,
+            );
+            // Set matchId for late joiners — game-started event doesn't fire
+            // for them, so session logging would silently fail without this.
+            // roomData (REST) doesn't include matchId — use joinData (Socket.IO ack).
+            const joinedMatchId = joinData?.matchId || roomData.matchId;
+            if (joinedMatchId && joinedMatchId !== KNState.matchId) {
+              _clearMatchIntegrity();
+              KNState.matchId = joinedMatchId;
+              setNoticeMatch(joinedMatchId);
+            }
+            // The machine needs the mode, which is only known here.
+            _session?.send({
+              type: 'joined',
+              status: 'playing',
+              matchId: joinData?.matchId ?? null,
+              spectator: !!isSpectator,
+              streaming: mode === 'streaming',
+            });
+            // A page that runs an emulator is in the game once it advances
+            // frames. Streaming guests and spectators have no frame counter:
+            // for them the engine start is the whole late join.
+            if (!isSpectator && mode !== 'streaming') _sessionWatchLateJoin();
+            _acceptRemoteIntegrity(lastUsersData);
+            _acceptRemoteIntegrity(joinData);
+            // Use joinData directly — the users-updated socket event may not
+            // have arrived yet (ack returns before broadcast is delivered)
+            if (joinData) lastUsersData = joinData;
+
+            // Store host ROM metadata for verification
+            applyHostRomFromData(joinData || roomData);
+
+            // How this page gets into the match is join-plan.ts (proved). A
+            // ROM still being hashed is none yet: the page waits for a ROM,
+            // and the hash landing joins the match or refuses it
+            // (rom-identity.ts, specs/rom_identity.qnt).
+            const verdict = romVerdictNow();
+            const hasRom = romIdentity.romDecided(verdict);
+            const lateJoinPlan = _joinPlan.lateJoinPlan(
+              !!isSpectator || mode === 'streaming',
+              hasRom,
+              romIdentity.offersHostsRom(verdict, !!hostShares),
+              verdict === 'mismatch',
+              _romSharingDecision === 'accepted',
+            );
+
+            // Spectators and streaming guests don't need a ROM — they
+            // receive a video stream. Skip ROM checks and go to engine init.
+            if (lateJoinPlan === 'watch') {
+              hideOverlay();
+              showToolbar();
+              showGameLoading();
+              initEngine();
+              return;
+            }
+
+            // No ROM, or one that isn't the host's, and the host is sharing
+            // theirs: show the accept/decline prompt instead of a ROM drop.
+            if (lateJoinPlan === 'askForSharedRom') {
+              if (!hasRom) crumb('late-join-sharing-prompt', { sharing: true });
+              _romSharingEnabled = true;
+              _setPendingLateJoin(true);
+              showLateJoinRomPrompt();
+              updateRomSharingUI();
+              return;
+            }
+            if (lateJoinPlan === 'askForRom') {
+              crumb('late-join-rom-prompt', { sharing: false });
+              _setPendingLateJoin(true);
+              showLateJoinRomPrompt();
+              return;
+            }
+            // The ROM's hash isn't the host's (one that came from the host by
+            // sharing is believed), and the host isn't sharing.
+            if (lateJoinPlan === 'wrongRom') {
+              showError("Your ROM doesn't match the host's game. Drop the correct ROM.");
+              return;
+            }
+
+            // A page that was in the lobby (it has just caught up with a
+            // match that replaced the one it was in) still has the lobby
+            // overlay up; a fresh page does not.
+            hideOverlay();
+            showToolbar();
+            initEngine();
+            return;
+          }
+
+          showOverlay();
+          // Sync ROM sharing state and refresh UI unconditionally.
+          // users-updated may arrive before or after the ack, and only calls
+          // updateRomSharingUI() when the value changes. If it already set
+          // _romSharingEnabled=true before the ack, the change-guard skips it
+          // a second time — so we call it here after showOverlay() to ensure
+          // the prompt appears regardless of event ordering.
+          if (!isHost && !isSpectator) {
+            if (hostShares !== undefined) {
+              _romSharingEnabled = !!hostShares;
+            }
+            updateRomSharingUI();
+          }
+        };
+
         socket.emit(
           'join-room',
           _connect.joinRoomRequest(joiner, isSpectator, null, _returningSeat?.role, recoverMatchId),
@@ -1313,20 +1525,16 @@
               // Room filled between REST check and join — auto-spectate
               if (refusal.kind === 'watch-instead') {
                 isSpectator = true;
+                window._isSpectator = true;
                 _autoSpectated = true;
                 socket.emit('join-room', _connect.joinRoomRequest(joinerNow(), true, null), (err2, joinAck2) => {
                   if (admission.signal.aborted) return;
                   if (err2) {
-                    showError(`Failed to join: ${err2}`);
+                    const refusal2 = _connect.joinRefusal(err2, roomClosedMessage(roomData?.host_name));
+                    showError(refusal2.message);
                     return;
                   }
-                  const joinData2 = _boundary.ack('join-room', joinAck2);
-                  mySlot = null;
-                  if (joinData2) lastUsersData = joinData2;
-                  sendDeviceType();
-                  KNEvent('peer_joined', '', { slot: -1, is_spectator: true });
-                  showRoomFullNotice();
-                  showOverlay();
+                  handleJoinAck(joinAck2, { autoSpectate: true });
                 });
                 return;
               }
@@ -1334,201 +1542,7 @@
               return;
             }
 
-            // The ack's data, decoded; one off its schema is dropped, and the page
-            // goes on from the room it looked up and the users-updated that follows.
-            const joinData = _boundary.ack('join-room', joinAck);
-            if (recoverMatchId && !returning) _returningSeat = null;
-            if (joinData) showHostWait(joinData);
-            if (returning) {
-              if (!_identity.acceptReturnFromRoster(returning, joinData, sid)) {
-                showError('The server could not confirm your seat.');
-                return;
-              }
-              _returningSeat = null;
-            } else if (joinData?.owner && joinData.owner !== sid && savedHost?.persistentId === joiner.persistentId) {
-              _identity.discardRefused(savedHost.token);
-            }
-            const joinedStatus = joinData?.status ?? roomData.status;
-            if (joinedStatus === 'playing' && joinData) _gameDualInputEnabled = joinData.dualInputEnabled === true;
-            keepRoomAddress();
-            const hostShares = joinData?.romSharing ?? roomData.rom_sharing;
-            mode = normalizeMode(joinData?.mode ?? roomData.mode ?? mode);
-            renderModeControls();
-            _takeRoomGameId(joinData?.gameId ?? joinData?.game_id);
-            applyHostRomFromData(joinData || roomData);
-
-            if (!isSpectator && joinData?.players) {
-              for (const entry of Object.values(joinData.players)) {
-                if (entry.socketId === socket.id) {
-                  mySlot = entry.slot;
-                  break;
-                }
-              }
-            } else if (isSpectator) {
-              mySlot = null;
-              if (_autoSpectated) showRoomFullNotice();
-            }
-
-            sendDeviceType();
-            KNEvent('peer_joined', '', {
-              slot: mySlot ?? -1,
-              is_spectator: !!isSpectator,
-            });
-            crumb('join-ack', {
-              host: isHost,
-              spectator: isSpectator,
-              status: joinedStatus,
-              sharing: !!hostShares,
-              hasRom: !!(_romBlob || _romBlobUrl),
-              romHash: _romHash?.substring(0, 12),
-              hostHash: (_hostRom?.hash ?? '').substring(0, 12),
-            });
-            // If ROM was already loaded from cache, notify server immediately.
-            // Skip for guests if host's ROM hash is known and doesn't match —
-            // onUsersUpdated will handle activation once the host hash is verified.
-            if (localRomLoaded() && (isHost || !hostRomMismatch())) {
-              if (isReconnect) tellRomAfterRejoin();
-              else notifyRomReady();
-            } else if (!isHost && !_romSharingEnabled && !hostShares && hostRomMismatch()) {
-              // Cached ROM doesn't match host's — clear it now (skip when ROM sharing handles it)
-              console.log('[play] join: cached ROM mismatch — clearing');
-              clearLoadedRom();
-            } else if (isReconnect) {
-              tellRomAfterRejoin();
-            }
-            if (isReconnect) resumeRomTransferAfterReconnect();
-
-            if (joinedStatus === 'playing' && joinData?.resumePending && joinData.resumeFromMatchId) {
-              lastUsersData = joinData;
-              onGameStarted(joinData);
-              return;
-            }
-            if (joinedStatus === 'playing' && joinData?.hostReturnDeadline != null && !isHost) {
-              _session?.send({ type: 'waitForHost' });
-              showOverlay();
-              return;
-            }
-            if (joinedStatus !== 'playing') {
-              _session?.send({
-                type: 'joined',
-                status: 'lobby',
-                matchId: null,
-                spectator: !!isSpectator,
-                streaming: mode === 'streaming',
-              });
-            }
-            // Mid-game join handling
-            if (joinedStatus === 'playing') {
-              crumb('mid-game-join', {
-                spectator: isSpectator,
-                mode,
-                sharing: !!hostShares,
-                hasRom: !!(_romBlob || _romBlobUrl),
-                romHash: _romHash?.substring(0, 12),
-                hostHash: (_hostRom?.hash ?? '').substring(0, 12),
-              });
-              console.log(
-                `[play] mid-game join: isSpectator=${isSpectator}, mode=${mode}, player_count=${roomData.player_count}, max_players=${roomData.max_players}`,
-              );
-              // Set matchId for late joiners — game-started event doesn't fire
-              // for them, so session logging would silently fail without this.
-              // roomData (REST) doesn't include matchId — use joinData (Socket.IO ack).
-              const joinedMatchId = joinData?.matchId || roomData.matchId;
-              if (joinedMatchId && joinedMatchId !== KNState.matchId) {
-                _clearMatchIntegrity();
-                KNState.matchId = joinedMatchId;
-                setNoticeMatch(joinedMatchId);
-              }
-              // The machine needs the mode, which is only known here.
-              _session?.send({
-                type: 'joined',
-                status: 'playing',
-                matchId: joinData?.matchId ?? null,
-                spectator: !!isSpectator,
-                streaming: mode === 'streaming',
-              });
-              // A page that runs an emulator is in the game once it advances
-              // frames. Streaming guests and spectators have no frame counter:
-              // for them the engine start is the whole late join.
-              if (!isSpectator && mode !== 'streaming') _sessionWatchLateJoin();
-              _acceptRemoteIntegrity(lastUsersData);
-              _acceptRemoteIntegrity(joinData);
-              // Use joinData directly — the users-updated socket event may not
-              // have arrived yet (ack returns before broadcast is delivered)
-              if (joinData) lastUsersData = joinData;
-
-              // Store host ROM metadata for verification
-              applyHostRomFromData(joinData || roomData);
-
-              // How this page gets into the match is join-plan.ts (proved). A
-              // ROM still being hashed is none yet: the page waits for a ROM,
-              // and the hash landing joins the match or refuses it
-              // (rom-identity.ts, specs/rom_identity.qnt).
-              const verdict = romVerdictNow();
-              const hasRom = romIdentity.romDecided(verdict);
-              const lateJoinPlan = _joinPlan.lateJoinPlan(
-                !!isSpectator || mode === 'streaming',
-                hasRom,
-                romIdentity.offersHostsRom(verdict, !!hostShares),
-                verdict === 'mismatch',
-                _romSharingDecision === 'accepted',
-              );
-
-              // Spectators and streaming guests don't need a ROM — they
-              // receive a video stream. Skip ROM checks and go to engine init.
-              if (lateJoinPlan === 'watch') {
-                hideOverlay();
-                showToolbar();
-                showGameLoading();
-                initEngine();
-                return;
-              }
-
-              // No ROM, or one that isn't the host's, and the host is sharing
-              // theirs: show the accept/decline prompt instead of a ROM drop.
-              if (lateJoinPlan === 'askForSharedRom') {
-                if (!hasRom) crumb('late-join-sharing-prompt', { sharing: true });
-                _romSharingEnabled = true;
-                _setPendingLateJoin(true);
-                showLateJoinRomPrompt();
-                updateRomSharingUI();
-                return;
-              }
-              if (lateJoinPlan === 'askForRom') {
-                crumb('late-join-rom-prompt', { sharing: false });
-                _setPendingLateJoin(true);
-                showLateJoinRomPrompt();
-                return;
-              }
-              // The ROM's hash isn't the host's (one that came from the host by
-              // sharing is believed), and the host isn't sharing.
-              if (lateJoinPlan === 'wrongRom') {
-                showError("Your ROM doesn't match the host's game. Drop the correct ROM.");
-                return;
-              }
-
-              // A page that was in the lobby (it has just caught up with a
-              // match that replaced the one it was in) still has the lobby
-              // overlay up; a fresh page does not.
-              hideOverlay();
-              showToolbar();
-              initEngine();
-              return;
-            }
-
-            showOverlay();
-            // Sync ROM sharing state and refresh UI unconditionally.
-            // users-updated may arrive before or after the ack, and only calls
-            // updateRomSharingUI() when the value changes. If it already set
-            // _romSharingEnabled=true before the ack, the change-guard skips it
-            // a second time — so we call it here after showOverlay() to ensure
-            // the prompt appears regardless of event ordering.
-            if (!isHost && !isSpectator) {
-              if (hostShares !== undefined) {
-                _romSharingEnabled = !!hostShares;
-              }
-              updateRomSharingUI();
-            }
+            handleJoinAck(joinAck);
           },
         );
       } catch (_) {
@@ -1691,8 +1705,7 @@
     previousSpectators = structuredClone(spectators);
 
     // Always keep the player list current (fixes stale input/device type
-    // indicators when a mobile player late-joins — the corrected users-updated
-    // arrives after gameRunning is set to true)
+    // indicators when a player late-joins after gameRunning is already true)
     updatePlayerList(players, spectators, ownerSid);
 
     // Update overlay UI if in pre-game
@@ -1941,6 +1954,10 @@
       `romBlobUrl=${!!_romBlobUrl}`,
       `matchId=${endedMatchId || 'none'}`,
     );
+    if (_connectTimeout) {
+      clearTimeout(_connectTimeout);
+      _connectTimeout = null;
+    }
     _sessionStopLateJoinPoll();
     _session?.send({ type: 'gameEnded' });
     setNoticeMatch(null);
@@ -1995,6 +2012,10 @@
     _clearMatchIntegrity();
     _endGameRequest?.cancel();
     _endGameRequest = null;
+    if (_connectTimeout) {
+      clearTimeout(_connectTimeout);
+      _connectTimeout = null;
+    }
     _sessionStopLateJoinPoll();
     _session?.send({ type: 'roomClosed' });
     guardHostNavigation(false);
@@ -2261,6 +2282,7 @@
 
   const waitForDCAndSendRomAccepted = () => {
     if (_romAcceptPollInterval) clearInterval(_romAcceptPollInterval);
+    if (_romAcceptTimeout) clearTimeout(_romAcceptTimeout);
     _romAcceptPollInterval = setInterval(() => {
       const hostSid = findHostSid();
       if (!hostSid) return;
@@ -2269,12 +2291,15 @@
       if (hostPeer?.dc?.readyState === 'open') {
         clearInterval(_romAcceptPollInterval);
         _romAcceptPollInterval = null;
+        clearTimeout(_romAcceptTimeout);
+        _romAcceptTimeout = null;
         console.log('[play] DC open to host — sending rom-accepted');
         hostPeer.dc.send(JSON.stringify({ type: 'rom-accepted' }));
         armResumeDeadline();
       }
     }, 200);
-    setTimeout(() => {
+    _romAcceptTimeout = setTimeout(() => {
+      _romAcceptTimeout = null;
       if (_romAcceptPollInterval) {
         clearInterval(_romAcceptPollInterval);
         _romAcceptPollInterval = null;
@@ -2302,6 +2327,10 @@
     if (_romAcceptPollInterval) {
       clearInterval(_romAcceptPollInterval);
       _romAcceptPollInterval = null;
+    }
+    if (_romAcceptTimeout) {
+      clearTimeout(_romAcceptTimeout);
+      _romAcceptTimeout = null;
     }
     _romTransferChunks = [];
     cleanupPreGameConnections();
@@ -2339,6 +2368,10 @@
       clearInterval(_romAcceptPollInterval);
       _romAcceptPollInterval = null;
     }
+    if (_romAcceptTimeout) {
+      clearTimeout(_romAcceptTimeout);
+      _romAcceptTimeout = null;
+    }
     _romTransferChunks = [];
   };
 
@@ -2352,7 +2385,9 @@
       if (!remoteSid) return;
 
       if (data.offer && !isHost) {
-        // Guest: received offer from host for ROM preload
+        // Guest: accept pre-game ROM offers only from the room's host
+        const hostSid = findHostSid();
+        if (!hostSid || remoteSid !== hostSid) return;
         const ICE = window._iceServers || KNState.DEFAULT_ICE_SERVERS;
         if (_preGamePC) {
           try {
@@ -2387,6 +2422,10 @@
       }
 
       if (data.candidate) {
+        if (!isHost) {
+          const hostSid = findHostSid();
+          if (!hostSid || remoteSid !== hostSid) return;
+        }
         const targetPC = isHost ? _preGamePCs[remoteSid] : _preGamePC;
         if (targetPC) {
           try {
@@ -2892,46 +2931,95 @@
     const displayName = _romReceiver.header?.name ?? 'rom.z64';
     const expectedHash = _romReceiver.header?.hash ?? null;
 
-    _emulatorBoot.cancel();
-    const load = ++_romLoad;
-    _romBlob = blob;
-    _romName = displayName;
-    _romDroppedName = null;
-    _romSize = blob.size;
-    if (_romBlobUrl) URL.revokeObjectURL(_romBlobUrl);
-    _romBlobUrl = URL.createObjectURL(blob);
-    window.EJS_gameUrl = _romBlobUrl;
-    // Cache received ROM so guests auto-load on future joins without re-downloading
-    _safeSet('localStorage', 'kaillera-rom-name', displayName);
-    cacheRom(blob, { name: displayName, source: 'p2p' });
-
     _romTransferChunks = [];
     _romTransferDC = null;
 
-    // Use the host's hash directly — the bytes are verified identical (size check
-    // passed) and recomputing locally can produce a different hash if the host
-    // uses SHA-256 (HTTPS/localhost) while the guest uses FNV-1a (HTTP LAN IP).
-    if (expectedHash) {
-      takeRomHash(load, expectedHash);
-      afterRomTransferComplete(displayName);
-    } else {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        let hash = null;
-        try {
-          hash = await hashArrayBuffer(reader.result);
-        } catch (_) {}
-        // Another ROM was loaded or cleared meanwhile: this hash is not the
-        // loaded ROM's (specs/rom_identity.qnt), but the transfer still ends.
-        if (!romIdentity.hashIsTheLoadedRoms(load, _romLoad)) {
-          endRomTransfer();
-          return;
-        }
-        takeRomHash(load, hash);
-        afterRomTransferComplete(displayName);
+    const load = ++_romLoad;
+    const verifyAndAccept = async () => {
+      let buf = null;
+      let actualHash = null;
+      try {
+        buf = await blob.arrayBuffer();
+        actualHash = await hashArrayBuffer(buf);
+      } catch (err) {
+        console.log('[play] P2P ROM hash failed:', err);
+      }
+      // Another ROM was loaded or cleared meanwhile: discard this transfer.
+      if (!romIdentity.hashIsTheLoadedRoms(load, _romLoad)) {
+        endRomTransfer();
+        return;
+      }
+      // Verify received bytes against the authoritative signaling hash (_hostRom.hash)
+      // rather than trusting a self-attested DataChannel header hash. Also handle 'F'
+      // (FNV-1a) references explicitly so a sender cannot bypass SHA-256 via prefix downgrade.
+      const hostHash = _hostRom?.hash || null;
+      const rejectTransfer = (reason, expectedLabel, actualLabel) => {
+        console.warn(
+          '[play] P2P ROM integrity check failed:',
+          reason,
+          'expected:',
+          expectedLabel,
+          'actual:',
+          actualLabel,
+        );
+        KNEvent('compat', 'P2P ROM hash mismatch', {
+          reason,
+          expected: expectedLabel,
+          actual: actualLabel,
+        });
+        setRomTransferState('failed', 'ROM transfer integrity check failed — load manually');
+        cleanupPreGameConnections();
+        updateRomSharingUI();
       };
-      reader.readAsArrayBuffer(blob);
-    }
+      const verifyAgainst = (ref) => {
+        if (!ref) return true;
+        const prefix = ref[0];
+        if (prefix === 'S') {
+          if (!actualHash) return false;
+          if (actualHash[0] === 'S') return actualHash === ref;
+          // Plain-HTTP LAN guest without WebCrypto cannot verify SHA-256 locally.
+          return !globalThis.crypto?.subtle && actualHash[0] === 'F';
+        }
+        if (prefix === 'F') {
+          if (!buf) return false;
+          const actualFnv = window.KNCore?.play?.fnvRomHash
+            ? window.KNCore.play.fnvRomHash(new Uint8Array(buf))
+            : actualHash;
+          return actualFnv === ref;
+        }
+        // Unknown algorithm prefix — fail closed.
+        return false;
+      };
+      if (hostHash && expectedHash && romHashMismatch(hostHash, expectedHash)) {
+        rejectTransfer('header-vs-host-mismatch', hostHash.substring(0, 16), expectedHash.substring(0, 16));
+        return;
+      }
+      const referenceHash = hostHash || expectedHash || null;
+      if (referenceHash && (!verifyAgainst(referenceHash) || (expectedHash && !verifyAgainst(expectedHash)))) {
+        rejectTransfer('digest-mismatch', referenceHash.substring(0, 16), actualHash?.substring(0, 16) || 'none');
+        return;
+      }
+
+      // Preserve the authoritative hash when algorithms match or when an HTTP guest
+      // could only compute FNV-1a against a SHA-256 host hash.
+      const acceptedHash =
+        actualHash && (!referenceHash || actualHash[0] === referenceHash[0]) ? actualHash : referenceHash || actualHash;
+
+      _emulatorBoot.cancel();
+      _romBlob = blob;
+      _romName = displayName;
+      _romDroppedName = null;
+      _romSize = blob.size;
+      if (_romBlobUrl) URL.revokeObjectURL(_romBlobUrl);
+      _romBlobUrl = URL.createObjectURL(blob);
+      window.EJS_gameUrl = _romBlobUrl;
+      // Cache received ROM only after integrity verification succeeds
+      _safeSet('localStorage', 'kaillera-rom-name', displayName);
+      cacheRom(blob, { name: displayName, source: 'p2p' });
+      takeRomHash(load, acceptedHash);
+      afterRomTransferComplete(displayName);
+    };
+    void verifyAndAccept();
   };
 
   const afterRomTransferComplete = (displayName) => {
@@ -3484,6 +3572,10 @@
     if (isZip) {
       if (statusEl) statusEl.textContent = 'Extracting ROM from zip\u2026';
       const reader = new FileReader();
+      reader.onerror = () => {
+        console.log('[play] zip FileReader error:', reader.error);
+        if (statusEl) statusEl.textContent = 'Failed to read zip file';
+      };
       reader.onload = async () => {
         try {
           const result = await extractRomFromZip(reader.result);
@@ -3496,7 +3588,7 @@
           loadRomData(romFile, result.name);
         } catch (err) {
           console.log('[play] zip extraction failed:', err);
-          if (statusEl) statusEl.textContent = 'Failed to extract ROM from zip';
+          if (statusEl) statusEl.textContent = err?.message || 'Failed to extract ROM from zip';
         }
       };
       reader.readAsArrayBuffer(file);
@@ -3619,8 +3711,103 @@
 
   // ── ZIP extraction ────────────────────────────────────────────────────
 
-  const extractRomFromZip = async (arrayBuffer) =>
-    window.KNCore.play.romFromArchive(fflate.unzipSync(new Uint8Array(arrayBuffer)));
+  const _ROM_ZIP_EXTS = ['.z64', '.n64', '.v64', '.ndd'];
+
+  const extractRomFromZip = (arrayBuffer) =>
+    new Promise((resolve, reject) => {
+      const limitMb = Math.round(ROM_MAX_SIZE / (1024 * 1024));
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      const succeed = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+
+      let pickedName = null;
+      let oversized = false;
+      let totalBytes = 0;
+      const chunks = [];
+      let romDone = false;
+
+      const unzipper = new fflate.Unzip((file) => {
+        if (settled || pickedName !== null) return;
+        const lower = file.name.toLowerCase();
+        if (!_ROM_ZIP_EXTS.some((ext) => lower.endsWith(ext))) return;
+        if (file.originalSize > ROM_MAX_SIZE) {
+          oversized = true;
+          return;
+        }
+        pickedName = file.name;
+        file.ondata = (err, chunk, final) => {
+          if (settled) return;
+          if (err) {
+            fail(err);
+            return;
+          }
+          if (chunk && chunk.byteLength > 0) {
+            totalBytes += chunk.byteLength;
+            if (totalBytes > ROM_MAX_SIZE) {
+              chunks.length = 0;
+              fail(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
+              return;
+            }
+            chunks.push(chunk);
+          }
+          if (final) {
+            romDone = true;
+            if (totalBytes === 0) {
+              succeed(null);
+              return;
+            }
+            const data = new Uint8Array(totalBytes);
+            let offset = 0;
+            for (const c of chunks) {
+              data.set(c, offset);
+              offset += c.byteLength;
+            }
+            chunks.length = 0;
+            succeed({ name: pickedName.split('/').pop() || pickedName, data });
+          }
+        };
+        file.start();
+      });
+      unzipper.register(fflate.UnzipPassThrough);
+      unzipper.register(fflate.UnzipInflate);
+
+      // Push in bounded slices via macrotasks so decompression does not block a single frame
+      // and aborts immediately if a spoofed-header ZIP stream exceeds ROM_MAX_SIZE.
+      const input = new Uint8Array(arrayBuffer);
+      const SLICE = 256 * 1024;
+      let pos = 0;
+      const pump = () => {
+        if (settled || romDone) return;
+        const end = Math.min(pos + SLICE, input.byteLength);
+        const isFinal = end >= input.byteLength;
+        try {
+          unzipper.push(input.subarray(pos, end), isFinal);
+        } catch (err) {
+          fail(err);
+          return;
+        }
+        pos = end;
+        if (settled || romDone) return;
+        if (isFinal) {
+          if (oversized && !pickedName) {
+            fail(new Error(`ROM in zip exceeds ${limitMb} MB limit`));
+          } else {
+            succeed(null);
+          }
+          return;
+        }
+        setTimeout(pump, 0);
+      };
+      setTimeout(pump, 0);
+    });
 
   const hashArrayBuffer = (buf) => window.KNCore.play.hashRom(buf);
 
@@ -4012,9 +4199,11 @@
         }
       },
       onPeerReconnected: (sid) => {
-        // Resume ROM transfer if paused — mark DC to wait for receiver's rom-resume
-        if (_romReceiver.phase === 'paused' && engine?.getPeerConnection) {
-          startRomTransferTo(sid);
+        // Guest: if ROM transfer paused on disconnect, trigger immediate resume on reconnect
+        if (!isHost && _romReceiver.phase === 'paused' && sid === findHostSid()) {
+          clearTimeout(_romTransferResumeTimer);
+          _romTransferResumeTimer = null;
+          romBackoffElapsed();
         }
       },
       initialPlayers: lastUsersData,
@@ -4051,7 +4240,9 @@
     // failure message so the operator (and the user) can tell whether it was
     // NAT traversal failure (state=failed), peer never started (state=new),
     // or signaling stalled (no peers in KNState at all).
-    setTimeout(() => {
+    if (_connectTimeout) clearTimeout(_connectTimeout);
+    _connectTimeout = setTimeout(() => {
+      _connectTimeout = null;
       if (coreFatal || spectatorRelayUnavailable || lastUsersData?.hostReturnDeadline != null) return;
       const loadingEl = document.getElementById('game-loading');
       if (loadingEl && !loadingEl.classList.contains('hidden') && isGameRunning()) {
@@ -4493,6 +4684,10 @@
   window.knShowGameLoading = showGameLoading;
 
   const dismissGameLoading = () => {
+    if (_connectTimeout) {
+      clearTimeout(_connectTimeout);
+      _connectTimeout = null;
+    }
     if (_loadingTimeoutId) {
       clearTimeout(_loadingTimeoutId);
       _loadingTimeoutId = null;
@@ -4886,18 +5081,6 @@
     if (window.ControllerSettings?._refreshGrid) ControllerSettings._refreshGrid();
   };
 
-  const resetMappings = () => {
-    const detected = window.GamepadManager ? GamepadManager.getDetected() : [];
-    if (detected.length > 0 && window.GamepadManager) {
-      GamepadManager.clearGamepadProfile(detected[0].id);
-    }
-    try {
-      _safeRemove('localStorage', 'keyboard-mapping');
-    } catch (_) {}
-    KNShared.refreshKeyMap();
-    updateGamepadUI();
-  };
-
   const wizardPromptElements = () => {
     const prefix = _wizardInGame ? 'ingame-remap' : 'remap';
     return {
@@ -5064,20 +5247,6 @@
     updateAdvancedSummaryStatuses();
   };
 
-  const directAdvancedOptions = (parent) =>
-    Array.from(parent?.children || []).find((el) => el.classList?.contains('advanced-options')) || null;
-
-  const createAdvancedOptions = () => {
-    const details = document.createElement('details');
-    details.className = 'advanced-options';
-    const summary = document.createElement('summary');
-    const status = document.createElement('span');
-    status.className = 'summary-status';
-    summary.append(document.createTextNode('Advanced '), status);
-    details.appendChild(summary);
-    return details;
-  };
-
   const syncDelaySelectSoloOption = () => {
     const selectEl = document.getElementById('delay-select');
     if (!selectEl) return;
@@ -5153,65 +5322,6 @@
     updateDelayEffectiveHintFromPicker();
   };
 
-  const ensureAdvancedSummary = (details) => {
-    if (!details) return null;
-    let summary = Array.from(details.children).find((el) => el.tagName === 'SUMMARY');
-    if (!summary) {
-      summary = document.createElement('summary');
-      details.prepend(summary);
-    }
-    if (!summary.textContent.trim().startsWith('Advanced')) {
-      summary.prepend(document.createTextNode('Advanced'));
-    }
-    let status = summary.querySelector('.summary-status');
-    if (!status) {
-      status = document.createElement('span');
-      status.className = 'summary-status';
-      summary.appendChild(status);
-    }
-    return status;
-  };
-
-  const normalizeAdvancedOptionsMarkup = () => {
-    const hostControls = document.getElementById('host-controls');
-    if (hostControls) {
-      let hostDetails = directAdvancedOptions(hostControls);
-      const startBtn = document.getElementById('start-btn');
-      if (!hostDetails) {
-        hostDetails = createAdvancedOptions();
-        hostControls.insertBefore(hostDetails, startBtn || null);
-      }
-      ensureAdvancedSummary(hostDetails);
-      for (const id of ['rollback-options', 'rom-sharing-options', 'rom-sharing-disclaimer']) {
-        const el = document.getElementById(id);
-        if (el && el.parentElement !== hostDetails) hostDetails.appendChild(el);
-      }
-      if (startBtn?.parentElement === hostControls && startBtn.previousElementSibling !== hostDetails) {
-        hostControls.insertBefore(hostDetails, startBtn);
-      }
-    }
-
-    const playerControls = document.getElementById('player-controls');
-    if (playerControls) {
-      let delayDetails = directAdvancedOptions(playerControls);
-      if (!delayDetails) {
-        delayDetails = createAdvancedOptions();
-        playerControls.appendChild(delayDetails);
-      }
-      ensureAdvancedSummary(delayDetails);
-    }
-    normalizeDelaySelectOptions();
-    syncAdvancedPlayerOptions();
-  };
-
-  const normalizeGamepadControlsMarkup = () => {
-    document.getElementById('remap-btn')?.remove();
-    document.getElementById('reset-mapping-btn')?.remove();
-
-    const overlaySettingsBtn = document.getElementById('overlay-settings-btn');
-    if (overlaySettingsBtn) overlaySettingsBtn.textContent = 'Configure Controller';
-  };
-
   const updateAdvancedSummaryStatuses = () => {
     const delayText = getDelaySummaryText();
     const hostStatus = document.querySelector('#host-controls .advanced-options .summary-status');
@@ -5268,34 +5378,6 @@
   };
 
   window.showEffectiveDelay = showEffectiveDelay;
-
-  const normalizeRomSharingMarkup = () => {
-    const prompt = document.getElementById('rom-sharing-prompt');
-    if (prompt) {
-      prompt.hidden = prompt.hidden || prompt.style.display === 'none';
-      prompt.style.display = '';
-      const promptText = prompt.querySelector('.rom-sharing-prompt-text');
-      if (promptText) promptText.removeAttribute('style');
-      const legal =
-        prompt.querySelector('.rom-sharing-prompt-legal') || prompt.querySelector('.rom-sharing-prompt-text span');
-      if (legal) {
-        legal.classList.add('rom-sharing-prompt-legal');
-        legal.removeAttribute('style');
-      }
-    }
-
-    const progress = document.getElementById('rom-transfer-progress');
-    if (progress) {
-      progress.hidden = progress.hidden || progress.style.display === 'none';
-      progress.style.display = '';
-    }
-
-    const retryBtn = document.getElementById('rom-transfer-retry');
-    if (retryBtn) {
-      retryBtn.hidden = retryBtn.hidden || retryBtn.style.display === 'none';
-      retryBtn.style.display = '';
-    }
-  };
 
   // ── Room overlay restyle (docs/landing-design.md §7.2 M3) ───────────────
 
@@ -5454,9 +5536,8 @@
     parseParams();
     const initialModeSelect = document.getElementById('mode-select');
     if (initialModeSelect) initialModeSelect.value = mode;
-    normalizeRomSharingMarkup();
-    normalizeAdvancedOptionsMarkup();
-    normalizeGamepadControlsMarkup();
+    normalizeDelaySelectOptions();
+    syncAdvancedPlayerOptions();
     // Agent 21 badge — gold jersey number for the creator's handle
     const _a21style = document.createElement('style');
     _a21style.textContent =
@@ -5745,13 +5826,7 @@
     setupInputTypeDetection();
     setupRomDrop();
 
-    // Remap wizard buttons
-    const remapBtn = document.getElementById('remap-btn');
-    if (remapBtn) remapBtn.addEventListener('click', startWizard);
-
-    const resetBtn = document.getElementById('reset-mapping-btn');
-    if (resetBtn) resetBtn.addEventListener('click', resetMappings);
-
+    // Controller settings and remap wizard buttons
     const overlaySettingsBtn = document.getElementById('overlay-settings-btn');
     if (overlaySettingsBtn) overlaySettingsBtn.addEventListener('click', () => window.ControllerSettings?.toggle());
 

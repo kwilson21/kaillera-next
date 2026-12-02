@@ -632,7 +632,17 @@ const browserEnv = (): GamepadEnv => ({
   getGamepads: () => APISandbox.nativeGetGamepads(),
   state: () => window.KNState,
   now: () => performance.now(),
-  setItem: (key, value) => localStorage.setItem(key, value),
+  setItem: (key, value) => {
+    if (window.KNStorage) {
+      window.KNStorage.set('localStorage', key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      /* privacy browser or storage quota exceeded */
+    }
+  },
   listen: (poll) => {
     window.addEventListener('gamepadconnected', poll);
     window.addEventListener('gamepaddisconnected', poll);

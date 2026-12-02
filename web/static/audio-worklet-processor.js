@@ -48,8 +48,10 @@ class LockstepAudioProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
-    const outL = outputs[0][0];
-    const outR = outputs[0][1];
+    const out0 = outputs[0];
+    if (!out0) return true;
+    const outL = out0[0];
+    const outR = out0[1];
     if (!outL) return true;
 
     // Adaptive bleed: when the ring has more than _target queued, drop a
@@ -68,14 +70,20 @@ class LockstepAudioProcessor extends AudioWorkletProcessor {
     const frames = outL.length; // typically 128
     for (let i = 0; i < frames; i++) {
       if (this._count >= 2) {
-        outL[i] = this._buf[this._readPos];
-        outR[i] = this._buf[(this._readPos + 1) % this._bufSize];
+        const l = this._buf[this._readPos];
+        const r = this._buf[(this._readPos + 1) % this._bufSize];
+        if (outR) {
+          outL[i] = l;
+          outR[i] = r;
+        } else {
+          outL[i] = (l + r) * 0.5;
+        }
         this._readPos = (this._readPos + 2) % this._bufSize;
         this._count -= 2;
       } else {
         // Underrun: silence
         outL[i] = 0;
-        outR[i] = 0;
+        if (outR) outR[i] = 0;
       }
     }
     return true;

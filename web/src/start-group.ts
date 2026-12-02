@@ -28,9 +28,6 @@ export const HOST_SLOT = 0;
  * the page holds that player as a late joiner. `leftOut`: the host left that
  * player out of this start.
  */
-//@ ensures leftOut ==> !\result
-//@ ensures heldAsLateJoiner ==> !\result
-//@ ensures \result <==> isPlayer && !heldAsLateJoiner && !leftOut
 export function countedByStartGates(isPlayer: boolean, heldAsLateJoiner: boolean, leftOut: boolean): boolean {
   return isPlayer && !heldAsLateJoiner && !leftOut;
 }
@@ -47,9 +44,6 @@ export function countedByStartGates(isPlayer: boolean, heldAsLateJoiner: boolean
  * `alreadyOut`: it was left out already. A player that answered is left out
  * only when it cannot play.
  */
-//@ ensures \result ==> isHost && !running && otherPlayer && !alreadyOut
-//@ ensures \result && channelOpen ==> cannotPlay
-//@ ensures isHost && !running && otherPlayer && !alreadyOut && (!channelOpen || cannotPlay) ==> \result
 export function leavesOut(
   isHost: boolean,
   running: boolean,
@@ -71,8 +65,6 @@ export function leavesOut(
  * once the host is ready and it is not: while the host is still syncing
  * itself, the player waits on the host.
  */
-//@ ensures !emuReady ==> \result
-//@ ensures \result <==> !emuReady || (hostReady && !readyThisSync)
 export function behindTheStart(emuReady: boolean, hostReady: boolean, readyThisSync: boolean): boolean {
   return !emuReady || (hostReady && !readyThisSync);
 }
@@ -87,9 +79,6 @@ export function behindTheStart(emuReady: boolean, hostReady: boolean, readyThisS
  * still loading, or still taking the host's state in, keeps making steps and
  * is never left out (specs/start_group.qnt, aPlayerMakingProgressStays).
  */
-//@ requires sinceStepMs >= 0 && deadlineMs > 0
-//@ ensures \result ==> behind
-//@ ensures \result <==> behind && sinceStepMs >= deadlineMs
 export function missedLoadDeadline(behind: boolean, sinceStepMs: number, deadlineMs: number): boolean {
   return behind && sinceStepMs >= deadlineMs;
 }
@@ -100,8 +89,6 @@ export function missedLoadDeadline(behind: boolean, sinceStepMs: number, deadlin
  * `sequenceStarted`: the game sequence has started (a channel opened).
  * `waitingFor`: the players still in the start group, connecting or open.
  */
-//@ requires waitingFor >= 0
-//@ ensures \result <==> isHost && !sequenceStarted && waitingFor === 0
 export function startsAlone(isHost: boolean, sequenceStarted: boolean, waitingFor: number): boolean {
   return isHost && !sequenceStarted && waitingFor === 0;
 }
@@ -114,9 +101,6 @@ export function startsAlone(isHost: boolean, sequenceStarted: boolean, waitingFo
  * other than its own and not already left out: the host never leaves itself
  * out.
  */
-//@ ensures \result ==> fromSlot === 0 && mySlot > 0 && mySlot < 4
-//@ ensures \result ==> !running && !alreadyOut && slot > 0 && slot < 4 && slot !== mySlot
-//@ ensures fromSlot !== 0 ==> !\result
 export function takesLeftOut(
   fromSlot: number,
   mySlot: number,
@@ -145,9 +129,6 @@ export function takesLeftOut(
  * any player unreachable to get it left out; that player joins late, and the
  * wait stops a claim made at once. The one that reported plays.
  */
-//@ requires sinceStartMs >= 0 && giveUpMs >= 0
-//@ ensures \result ==> isHost && !running && reporterInStart && namedInStart && sinceStartMs >= giveUpMs
-//@ ensures \result ==> fromSlot > 0 && fromSlot < 4 && slot > 0 && slot < 4 && fromSlot !== slot
 export function leavesOutUnreachable(
   isHost: boolean,
   running: boolean,
@@ -178,9 +159,6 @@ export function leavesOutUnreachable(
  * RUNNING_TAKES_LEFT_OUT). A guest that has had the host's input is in the
  * host's match: the word is stale.
  */
-//@ ensures \result ==> fromSlot === 0 && mySlot > 0 && mySlot < 4 && slot === mySlot && !lateJoin
-//@ ensures \result ==> !running || !hostInputSeen
-//@ ensures fromSlot !== 0 ==> !\result
 export function leftOutItself(
   fromSlot: number,
   mySlot: number,
@@ -203,7 +181,6 @@ export function leftOutItself(
  * if the channel does not come back. `isHost`: this page is the host.
  * `hostChannelOpen`: its channel to the host is open.
  */
-//@ ensures \result <==> isHost || hostChannelOpen
 export function startHasItsHost(isHost: boolean, hostChannelOpen: boolean): boolean {
   return isHost || hostChannelOpen;
 }
@@ -216,7 +193,6 @@ export function startHasItsHost(isHost: boolean, hostChannelOpen: boolean): bool
  * `lateJoin`: it is joining late already. `hostChannelOpen`: its channel to
  * the host is open.
  */
-//@ ensures \result <==> !isHost && !running && !lateJoin && !hostChannelOpen
 export function rejoinsLate(isHost: boolean, running: boolean, lateJoin: boolean, hostChannelOpen: boolean): boolean {
   return !isHost && !running && !lateJoin && !hostChannelOpen;
 }

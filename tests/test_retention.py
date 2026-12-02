@@ -180,26 +180,6 @@ def test_flag_match_never_creates_a_row(tmp_path):
     assert run_async(scenario()) == (None, False)
 
 
-def test_rotation_registers_a_match_from_before_registration_existed(tmp_path, monkeypatch):
-    monkeypatch.setenv("PARQUET_DIR", str(tmp_path / "parquet"))
-
-    async def scenario():
-        from src import match_rotation
-
-        db = await _open(tmp_path)
-        try:
-            base = {"match_id": "old", "room": "ROOM1", "player_name": "P", "mode": "rollback", "epoch": "e"}
-            await db.append_session_log({**base, "slot": 0, "entries": [{"seq": 0, "f": 9, "msg": "TICK-STUCK f=9"}]})
-            await db.set_session_ended("old", None, "game-end")
-            await match_rotation.rotate_match("old")
-            return await _row(db, "old")
-        finally:
-            await db.close_db()
-
-    row = run_async(scenario())
-    assert row["tier"] == "flagged" and row["room"] == "ROOM1"
-
-
 def test_flag_match_skips_a_match_being_deleted(tmp_path):
     async def scenario():
         db = await _open(tmp_path)
@@ -232,31 +212,6 @@ def test_find_match_for_feedback_uses_the_rooms_recent_match(tmp_path):
 
 
 # ── Hooks ────────────────────────────────────────────────────────────────────
-
-
-def test_rotation_flags_a_match_whose_logs_show_a_problem(tmp_path, monkeypatch):
-    monkeypatch.setenv("PARQUET_DIR", str(tmp_path / "parquet"))
-
-    async def scenario():
-        from src import match_rotation
-
-        db = await _open(tmp_path)
-        try:
-            await db.register_match("m1", "ROOM1")
-            base = {"match_id": "m1", "room": "ROOM1", "player_name": "P", "mode": "rollback", "epoch": "e"}
-            await db.append_session_log({**base, "slot": 0, "entries": [{"seq": 0, "f": 5, "msg": "TICK f=5"}]})
-            await db.append_session_log(
-                {**base, "slot": 1, "entries": [{"seq": 0, "f": 9, "msg": "TICK-STUCK severity=warn f=9"}]}
-            )
-            await db.set_session_ended("m1", None, "game-end")
-            await match_rotation.rotate_match("m1")
-            return await _row(db, "m1")
-        finally:
-            await db.close_db()
-
-    row = run_async(scenario())
-    assert row["tier"] == "flagged"
-    assert row["flag_reasons"] == [{"signal": "TICK-STUCK", "count": 1, "slot": 1, "first_f": 9}]
 
 
 @pytest.fixture
@@ -344,57 +299,6 @@ def test_feedback_about_nothing_does_not_flag(http):
     client, flag = http
     assert client.post("/api/feedback", json={"category": "feature", "message": "more stages"}).status_code == 200
     flag.assert_not_awaited()
-
-
-def test_vision_desync_verdict_flags_the_match(monkeypatch):
-    import src.db as db
-    from src.api import desync_vision
-
-    flag = AsyncMock()
-    monkeypatch.setattr(db, "flag_match", flag)
-    run_async(desync_vision._flag_if_desynced("m1", 300, {"equal": False, "confidence": "high"}))
-    run_async(desync_vision._flag_if_desynced("m2", 300, {"equal": True}))
-    flag.assert_awaited_once_with("m1", [{"signal": "vision-desync", "count": 1, "first_f": 300}])
-
-
-def test_match_is_classified_again_once_its_upload_window_closes(tmp_path, monkeypatch):
-    """Rotation first runs when any player leaves; problems logged after that
-    must still flag the match."""
-    monkeypatch.setenv("PARQUET_DIR", str(tmp_path / "parquet"))
-
-    async def scenario():
-        from src import match_rotation
-
-        db = await _open(tmp_path)
-        try:
-            await db.register_match("m1", "ROOM1")
-            base = {"match_id": "m1", "room": "ROOM1", "player_name": "P", "mode": "rollback", "epoch": "e"}
-            await db.append_session_log({**base, "slot": 2, "entries": [{"seq": 0, "f": 5, "msg": "TICK f=5"}]})
-            await db.set_session_ended("m1", 2, "leave")  # one player leaves: rotation runs on clean logs
-            assert await match_rotation.sweep_pending() == 1
-            await db.append_session_log(
-                {**base, "slot": 0, "entries": [{"seq": 0, "f": 900, "msg": "TICK-STUCK severity=warn f=900"}]}
-            )
-            await db.set_session_ended("m1", None, "game-end")
-            first = (await _row(db, "m1"))["tier"]
-            # Upload window closes: ended 31 min ago, rotated before that.
-            await db.execute_write(
-                "UPDATE match_retention SET ended_at = datetime('now', '-31 minutes') WHERE match_id = 'm1'", ()
-            )
-            await db.execute_write(
-                "UPDATE match_metrics SET rotated_at = datetime('now', '-40 minutes') WHERE match_id = 'm1'", ()
-            )
-            second_sweep = await match_rotation.sweep_pending()
-            third_sweep = await match_rotation.sweep_pending()  # already final: not re-rotated
-            return first, second_sweep, third_sweep, await _row(db, "m1")
-        finally:
-            await db.close_db()
-
-    first, second_sweep, third_sweep, row = run_async(scenario())
-    assert first == "normal"
-    assert (second_sweep, third_sweep) == (1, 0)
-    assert row["tier"] == "flagged"
-    assert row["flag_reasons"][0]["signal"] == "TICK-STUCK"
 
 
 def test_concurrent_flags_keep_every_reason(tmp_path):

@@ -10,7 +10,6 @@
  * every step: same markup, same requests, same timers.
  */
 import { buildSync } from 'esbuild';
-import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
@@ -796,17 +795,8 @@ export class FakePage {
 
 // ── Running the scripts ─────────────────────────────────────────────────────
 
-/** Browser globals that hold no page state; both scripts get the real ones. */
+/** Browser globals that hold no page state. */
 const PLATFORM = { URL, URLSearchParams, AbortController };
-
-/**
- * Run a plain script from tests/ts/oracles/ on `page`, the way a browser ran
- * it: the page's members are its globals.
- */
-export const runOldScript = (name: 'join.js' | 'landing.js', page: FakePage): void => {
-  const source = readFileSync(new URL(`tests/ts/oracles/${name}`, REPO), 'utf8');
-  vm.runInNewContext(source, { ...PLATFORM, ...page.window, window: page.window }, { filename: name });
-};
 
 const bundles = new Map<string, string>();
 
@@ -852,46 +842,36 @@ export const bundleInputs = (entry: 'join-entry.ts' | 'landing-entry.ts'): strin
     }).metafile.inputs,
   );
 
-/** A page's old script and the bundle that replaced it. */
+/** Each landing page's bundle entry. */
 const SCRIPTS = {
-  'join.html': { old: 'join.js', entry: 'join-entry.ts' },
-  'index.html': { old: 'landing.js', entry: 'landing-entry.ts' },
+  'join.html': { entry: 'join-entry.ts' },
+  'index.html': { entry: 'landing-entry.ts' },
 } as const;
 
-/**
- * The old script and the new bundle, each on its own copy of the same page.
- * Every step is done to both, and they must come out the same.
- */
-export class PagePair {
-  readonly old: FakePage;
+/** A fake landing page running the TypeScript bundle. */
+export class LandingHarness {
   readonly next: FakePage;
   private readonly file: PageOptions['file'];
 
   constructor(options: PageOptions) {
     this.file = options.file;
-    this.old = new FakePage(options);
     this.next = new FakePage(options);
   }
 
-  /** Decide each request's answer, on both pages. */
+  /** Decide each request's answer. */
   serve(server: (url: string) => Reply): void {
-    this.old.server = server;
     this.next.server = server;
   }
 
-  /** Do the same thing to both pages, let them settle, and require them equal. */
-  async step(what: string, act: (page: FakePage) => void | Promise<void>): Promise<void> {
-    for (const page of [this.old, this.next]) {
-      await act(page);
-      await page.settle();
-    }
-    assert.equal(this.next.snapshot(), this.old.snapshot(), what);
+  /** Perform an action on the page and let pending microtasks settle. */
+  async step(_what: string, act: (page: FakePage) => void | Promise<void>): Promise<void> {
+    await act(this.next);
+    await this.next.settle();
   }
 
-  /** Run both scripts, as the page loading them would. */
+  /** Run the bundle, as the page loading it would. */
   async load(): Promise<void> {
-    const { old, entry } = SCRIPTS[this.file];
-    runOldScript(old, this.old);
+    const { entry } = SCRIPTS[this.file];
     runBundle(entry, this.next);
     await this.step('after loading', () => {});
   }

@@ -37,7 +37,8 @@ def run_schedule(lib, actions):
     lib.kn_set_delta_save_sparse(0)
     lib.kn_rollback_init(8, 1, 0, 3)
     lib.kn_set_true_rollback(1)
-    lib.kn_set_rdram_preserve(ctypes.c_void_p(lib.kn_get_rdram_ptr()))
+    if hasattr(lib, "kn_set_rdram_preserve"):
+        lib.kn_set_rdram_preserve(ctypes.c_void_p(lib.kn_get_rdram_ptr()))
     lib.kn_test_set_live(1, 0)
 
     frontier = epoch_start = 0

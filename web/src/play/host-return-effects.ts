@@ -1,4 +1,3 @@
-import { Duration, Effect, Fiber } from 'effect';
 import { getJSONIfThere, isRoomAnswer, isSeatAnswer, type RoomAnswer } from '../landing/wire.ts';
 import { startEvery } from '../poll.ts';
 import {
@@ -10,16 +9,51 @@ import {
   type RoomIdentity,
 } from './host-return.ts';
 
-const lookupRoom = <T>(room: string, accepts: (body: unknown) => body is T, token?: string) =>
-  Effect.tryPromise((signal) =>
-    getJSONIfThere(window, '/room/' + encodeURIComponent(room), signal, accepts, token),
-  ).pipe(Effect.timeout(Duration.seconds(8)));
+const LOOKUP_TIMEOUT_MS = 8_000;
+const POLL_INTERVAL_MS = 3_000;
 
-export const roomForJoin = (room: string, signal: AbortSignal) =>
-  Effect.runPromise(lookupRoom(room, isRoomAnswer), { signal });
+const lookupRoom = async <T>(
+  room: string,
+  accepts: (body: unknown) => body is T,
+  signal?: AbortSignal,
+  token?: string,
+): Promise<T | null> => {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
+  try {
+    return await getJSONIfThere(window, '/room/' + encodeURIComponent(room), controller.signal, accepts, token);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+};
+
+const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+export const roomForJoin = (room: string, signal: AbortSignal) => lookupRoom(room, isRoomAnswer, signal);
 
 export const seatForJoin = (room: string, token: string, signal: AbortSignal) =>
-  Effect.runPromise(lookupRoom(room, isSeatAnswer, token), { signal });
+  lookupRoom(room, isSeatAnswer, signal, token);
 
 /** A connected guest keeps its game while the room waits for the host's socket. */
 export function hostWaitNotice(
@@ -87,13 +121,18 @@ export function chooseHostReturn(
     if (clock !== null && !seconds) message.textContent = 'The time to return has ended.';
     if (released) message.textContent = 'This browser no longer has that host seat.';
   };
-  const check = lookupRoom(room, isRoomAnswer).pipe(
-    Effect.match({
-      onFailure: () => {
-        if (dialog.open) message.textContent = 'Could not check the room. Trying again…';
-      },
-      onSuccess: (record) => {
-        if (!dialog.open) return;
+
+  retry.hidden = guest.hidden = timer.hidden = true;
+  message.textContent = 'Checking your room…';
+  dialog.returnValue = '';
+  dialog.showModal();
+
+  const pollController = new AbortController();
+  void (async () => {
+    while (!pollController.signal.aborted && dialog.open) {
+      try {
+        const record = await lookupRoom(room, isRoomAnswer, pollController.signal);
+        if (pollController.signal.aborted || !dialog.open) return;
         if (!record) {
           dialog.close('gone');
           return;
@@ -110,21 +149,20 @@ export function chooseHostReturn(
             : 'The room is active. If your host tab just closed, keep this page open while it disconnects.';
         if (!refused && clock === null && error === 'Host tab is still connected')
           message.textContent = 'Your host tab is still connected. This page will check again.';
-      },
-    }),
-    Effect.andThen(Effect.sync(tick)),
-    Effect.andThen(Effect.sleep(Duration.seconds(3))),
-  );
-  retry.hidden = guest.hidden = timer.hidden = true;
-  message.textContent = 'Checking your room…';
-  dialog.returnValue = '';
-  dialog.showModal();
-  const poll = Effect.runFork(Effect.forever(check));
+      } catch {
+        if (pollController.signal.aborted || !dialog.open) return;
+        message.textContent = 'Could not check the room. Trying again…';
+      }
+      tick();
+      await sleep(POLL_INTERVAL_MS, pollController.signal);
+    }
+  })();
+
   const stopClock = startEvery(tick, 500);
   dialog.addEventListener(
     'close',
     () => {
-      Effect.runFork(Fiber.interrupt(poll));
+      pollController.abort();
       stopClock();
       const selected = currentProof();
       if (dialog.returnValue === 'gone') gone();

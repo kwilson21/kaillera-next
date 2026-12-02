@@ -41,12 +41,6 @@ export type OfferForConnection = 'create' | 'renegotiate' | 'replace' | 'drop';
  * @param page         the page the offer names; empty when it names none
  * @param attempt      the attempt the offer names; 0 when it names none
  */
-//@ ensures !hasEntry ==> \result === "create"
-//@ ensures hasEntry && attempt < 1 ==> \result === "renegotiate"
-//@ ensures hasEntry && attempt >= 1 && (heldAttempt < 1 || page !== heldPage) ==> \result === "replace"
-//@ ensures hasEntry && attempt >= 1 && heldAttempt >= 1 && page === heldPage && attempt === heldAttempt ==> \result === "renegotiate"
-//@ ensures hasEntry && attempt >= 1 && heldAttempt >= 1 && page === heldPage && attempt > heldAttempt ==> \result === "replace"
-//@ ensures hasEntry && attempt >= 1 && heldAttempt >= 1 && page === heldPage && attempt < heldAttempt ==> \result === "drop"
 export function offerForConnection(
   hasEntry: boolean,
   heldPage: string,
@@ -73,8 +67,6 @@ export function offerForConnection(
  * @param page         the page the signal names; empty when it names none
  * @param attempt      the attempt the signal names; 0 when it names none
  */
-//@ ensures attempt < 1 ==> \result === true
-//@ ensures attempt >= 1 ==> \result === (heldAttempt >= 1 && page === heldPage && attempt === heldAttempt)
 export function signalForConnection(heldPage: string, heldAttempt: number, page: string, attempt: number): boolean {
   if (attempt < 1) return true;
   return heldAttempt >= 1 && page === heldPage && attempt === heldAttempt;
@@ -90,9 +82,6 @@ export function signalForConnection(heldPage: string, heldAttempt: number, page:
  *
  * @param awaitingAnswer  the connection held waits for an answer
  */
-//@ ensures !awaitingAnswer ==> \result === false
-//@ ensures awaitingAnswer && attempt < 1 ==> \result === true
-//@ ensures awaitingAnswer && attempt >= 1 ==> \result === (heldAttempt >= 1 && page === heldPage && attempt === heldAttempt)
 export function answerApplies(
   awaitingAnswer: boolean,
   heldPage: string,
@@ -115,7 +104,6 @@ export function answerApplies(
  * @param listed       the latest roster lists the member, as a player or a spectator
  * @param channelOpen  the member's data channel to the host is open
  */
-//@ ensures \result === (host && listed && !channelOpen)
 export function reofferDue(host: boolean, listed: boolean, channelOpen: boolean): boolean {
   return host && listed && !channelOpen;
 }

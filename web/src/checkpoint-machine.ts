@@ -1,15 +1,33 @@
-import { createMachine } from 'xstate';
+export type CheckpointPhase =
+  | 'playing'
+  | 'approaching'
+  | 'frozen'
+  | 'replaying'
+  | 'installed'
+  | 'committed'
+  | 'unresolved';
 
-export const checkpointMachine = createMachine({
-  id: 'checkpointRecovery',
-  initial: 'playing',
-  states: {
-    playing: { on: { FREEZE: () => ({ target: 'approaching' }) } },
-    approaching: { on: { STOP: () => ({ target: 'frozen' }), FAIL: () => ({ target: 'unresolved' }) } },
-    frozen: { on: { INSTALL: () => ({ target: 'replaying' }), FAIL: () => ({ target: 'unresolved' }) } },
-    replaying: { on: { VERIFY: () => ({ target: 'installed' }), FAIL: () => ({ target: 'unresolved' }) } },
-    installed: { on: { COMMIT: () => ({ target: 'committed' }), FAIL: () => ({ target: 'unresolved' }) } },
-    committed: { on: { RUN: () => ({ target: 'playing' }) } },
-    unresolved: {},
-  },
-});
+export type CheckpointEvent = 'FREEZE' | 'STOP' | 'INSTALL' | 'VERIFY' | 'COMMIT' | 'RUN' | 'FAIL';
+
+export const transitionCheckpoint = (phase: CheckpointPhase, event: CheckpointEvent): CheckpointPhase => {
+  switch (phase) {
+    case 'playing':
+      return event === 'FREEZE' ? 'approaching' : phase;
+    case 'approaching':
+      if (event === 'STOP') return 'frozen';
+      return event === 'FAIL' ? 'unresolved' : phase;
+    case 'frozen':
+      if (event === 'INSTALL') return 'replaying';
+      return event === 'FAIL' ? 'unresolved' : phase;
+    case 'replaying':
+      if (event === 'VERIFY') return 'installed';
+      return event === 'FAIL' ? 'unresolved' : phase;
+    case 'installed':
+      if (event === 'COMMIT') return 'committed';
+      return event === 'FAIL' ? 'unresolved' : phase;
+    case 'committed':
+      return event === 'RUN' ? 'playing' : phase;
+    case 'unresolved':
+      return phase;
+  }
+};

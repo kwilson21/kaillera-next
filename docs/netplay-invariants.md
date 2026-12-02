@@ -295,21 +295,19 @@ and `RESYNC_ONE_BACK=1` and `RESYNC_SAME_FRAME=1` in
 ### R4 — A replay reproduces the timeline it corrects
 
 A replay must leave the emulator in the state the peers reach with the
-same inputs. **Nothing checks this at run time.** The engine never logs
-`RB-LIVE-MISMATCH`: `kn_get_live_mismatch` always returns 0 (pages still
-poll it), so the absence of `RB-LIVE-MISMATCH` from a log is not
-evidence that R4 held.
+same inputs. After a replay completes at frame N, the endpoint state is
+saved to the ring at the start of the next `kn_pre_tick`
+(`endpoint_save_pending`), `kn_hash_on_replay_exit(N)` snapshots all
+field-granular hashes in `kn_hash_registry`, and JS logs
+`kn_live_gameplay_hash()` (`postLiveH`) alongside cross-peer `rb-check`
+gameplay hash verification on confirmed frames.
 
-RF5's check (April 2026) hashed the live state in `kn_post_tick` at the
-end of a replay and compared it with the ring copy of the last replayed
-frame. It was dropped in f322745, when the replay endpoint save moved to
-the next `kn_pre_tick`, and was not sound before that: the ring copy was
-saved at the start of that frame and the live state is its end, one frame
-apart, and both come from the replay itself, so it could not see the
-replay drift from the original or from the other peers. Compared at the
-endpoint the two are now equal by construction. A check worth having
-compares against something the replay did not produce; today that is the
-cross-peer comparisons: the desync detector, and the gameplay and
+RF5's C-side live-vs-ring check (April 2026) was dropped in f322745 when
+the replay endpoint save moved to the next `kn_pre_tick`, and the former
+`live_mismatch_pending` / `kn_get_live_mismatch` polling path has been
+removed (`RB-LIVE-MISMATCH` is retired and never emitted). A check worth
+having compares against something the replay did not produce; today that
+is the cross-peer comparisons: the desync detector, and the gameplay and
 game-state hashes in `tests/rb-two-player.mjs` (see "Which hash to trust"
 in CLAUDE.md for what each covers). The replay's inputs are checked
 natively: `tests/rollback-native/test_stale_prediction_flag.py`

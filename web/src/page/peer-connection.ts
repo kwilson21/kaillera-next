@@ -3,10 +3,9 @@
  * and the offer/answer exchange. Both engines use them, so the same WebRTC
  * plumbing is not written twice.
  */
+import { reofferDelayMs } from '../streaming/reoffer.ts';
 import { clientEvent } from './client-event.ts';
 import { page } from './shared-globals.ts';
-import { Duration, Effect, Fiber, Result } from 'effect';
-import { reofferDelayMs } from '../streaming/reoffer.ts';
 
 /** The Socket.IO client, as far as these helpers use it. */
 export interface SignalSocket {
@@ -181,35 +180,60 @@ export const startSpectatorOffer = (
   delayMs: (tries: number) => number = reofferDelayMs,
 ) => {
   let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let wake: (() => void) | null = null;
   const owns = () => !cancelled && current();
-  const program = Effect.gen(function* () {
+
+  const wait = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (cancelled) {
+        resolve();
+        return;
+      }
+      wake = resolve;
+      timer = setTimeout(() => {
+        timer = null;
+        wake = null;
+        resolve();
+      }, ms);
+    });
+
+  void (async () => {
     let offer: RTCSessionDescriptionInit | undefined;
     for (let tries = 0; owns(); tries++) {
-      const result = yield* Effect.result(
-        Effect.tryPromise(async () => {
-          if (!offer) {
-            const made = await pc.createOffer();
-            if (!owns()) return;
-            await pc.setLocalDescription(made);
-            if (!owns()) return;
-            offer = made;
-          }
-          if (owns() && pc.signalingState === 'have-local-offer') {
-            socket.emit('webrtc-signal', { target: targetSid, offer });
-          }
-        }),
-      );
+      try {
+        if (!offer) {
+          const made = await pc.createOffer();
+          if (!owns()) return;
+          await pc.setLocalDescription(made);
+          if (!owns()) return;
+          offer = made;
+        }
+        if (owns() && pc.signalingState === 'have-local-offer') {
+          socket.emit('webrtc-signal', { target: targetSid, offer });
+        }
+      } catch (err) {
+        if (!owns()) return;
+        onError(err instanceof Error ? err : new Error(String(err)));
+      }
       if (!owns()) return;
-      if (Result.isFailure(result)) onError(result.failure);
       if (offer && pc.signalingState !== 'have-local-offer') return;
-      yield* Effect.sleep(Duration.millis(delayMs(tries)));
+      await wait(delayMs(tries));
     }
-  });
-  const fiber = Effect.runFork(program);
+  })();
+
   return {
     cancel: () => {
       cancelled = true;
-      Effect.runFork(Fiber.interrupt(fiber));
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (wake) {
+        const resolve = wake;
+        wake = null;
+        resolve();
+      }
     },
   };
 };

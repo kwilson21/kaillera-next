@@ -66,7 +66,6 @@ def _call(coro_fn, *args):
         stack.enter_context(patch.object(signaling.state, "delete_room", new=AsyncMock()))
         stack.enter_context(patch.object(signaling.db, "set_session_ended", new=AsyncMock()))
         stack.enter_context(patch.object(signaling.db, "insert_client_event", new=AsyncMock()))
-        stack.enter_context(patch.object(signaling.desync_vision, "run_postmortem", new=AsyncMock()))
         stack.enter_context(patch.object(signaling, "room_is_live", new=lambda room: True))
         stack.enter_context(patch.object(signaling, "check", new=lambda *a, **k: True))
         result = _run(coro_fn(*args))

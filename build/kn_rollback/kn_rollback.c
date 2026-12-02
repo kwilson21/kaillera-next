@@ -82,6 +82,8 @@ extern uint32_t kn_sync_hash(void);
 
 /* Forward declaration: live gameplay hash (defined later). */
 uint32_t kn_live_gameplay_hash(void);
+
+/* Forward declaration: debug log writer (defined after rb_restore_slot_aux). */
 static void rb_log(const char *fmt, ...);
 
 /* Hidden emulator/plugin state that retro_serialize does not fully cover.
@@ -148,62 +150,17 @@ static int kn_requested_state_backend = KN_STATE_BACKEND_RETRO;
  *   slot — slot becomes a sparse store. baseline_rdram backstops blocks not
  *   in the chain. Hash funcs + Mode 2 worker exposure use a reconstructor.
  *   Default OFF until validated. */
-/* 2026-05-07: User reports visual glitches after ~280 rollbacks in real
- * demo even with sparse OFF (i.e., delta restore + full saves). The
- * Phase A2 validation harness reported 0 byte-mismatches in shorter
- * runs, but real gameplay surfaces issues at longer time horizons —
- * same lesson as feedback_validation_passes_glitches_remain.md applies
- * to delta RESTORE too, not just sparse SAVE. Defaulting delta_restore
- * OFF until the cause is properly understood. */
+/* Delta-save toggles default OFF: dirty-block memcmp and the 24 MB of
+ * delta/sparse scratch buffers are only allocated and run when a caller
+ * opts into delta stats (kn_set_delta_phase), restore, validation, or
+ * sparse save.
+ *
+ * 2026-05-07: User reports visual glitches after ~280 rollbacks in real
+ * demo even with sparse OFF (i.e., delta restore + full saves). Defaulting
+ * delta_restore OFF until the cause is properly understood. */
 static int kn_user_delta_restore_enabled = 0;
 static int kn_user_delta_validate_enabled = 0;
-/* Phase A3 sparse-save: OFF by default. Validation harness reported 0
- * mismatches in 2-min Playwright runs at anchor_interval=2, but real
- * gameplay surfaced visual glitches the harness didn't catch — the
- * harness only verifies bit-equivalent RDRAM after restore, not the
- * downstream renderer/audio invariants that depend on save-time state.
- * Likely a similar class of issue to the original taint-skip dead end:
- * tainted regions need to be RESTORE-consistent with non-tainted ones,
- * and sparse save + chain-walk reconstruction can leave them in mixed
- * states that pass byte-equality but break GLideN64 / RSP HLE assumptions.
- * Keep the toggle for future experimentation; don't default ON. */
 static int kn_user_delta_save_sparse_enabled = 0;
-
-/* Mode 2 apply experiment (2026-05-07). Toggle controlling whether
- * kn_apply_split_state_partial_with_aux skips tainted blocks.
- *
- * 1 = legacy skip-all-tainted (DEFAULT). Preserves audio FIFO timing AND
- *     OS-critical state (thread stacks at 0x20000, OS kernel at 0x40000).
- *     But leaves renderer-relevant bytes inconsistent → vertex buffer
- *     flood + freeze on Mode 2 dispatch.
- *
- * 0 = apply EVERYTHING. Tested 2026-05-07: causes emulator reset because
- *     overwriting OS thread stacks with worker's slightly-different values
- *     corrupts kernel state. Confirms the "narrow apply_skip subset"
- *     approach (Option 3) is the only viable path: skip OS/audio-critical
- *     blocks, apply renderer-relevant blocks. Requires per-block decomp
- *     classification — multi-day work. Toggle stays for future iteration. */
-static int kn_user_apply_skip_tainted = 1;
-
-/* Deferred-rollback mode flag (Mode 2 deferred / "true GGPO with worker").
- * When set, kn_pre_tick observes pending_rollback but does NOT execute the
- * rewind+replay branch; main keeps predicting forward while JS dispatches
- * the replay to the shadow worker. The flag is global (not in rb struct)
- * so that kn_rollback_shutdown / kn_rollback_init don't reset it; JS owns
- * the lifecycle (set on dispatch, clear after apply+converge). */
-static int rb_deferred_rollback_flag = 0;
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-void kn_set_deferred_rollback(int enable) {
-    rb_deferred_rollback_flag = enable ? 1 : 0;
-}
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-int kn_get_deferred_rollback(void) {
-    return rb_deferred_rollback_flag;
-}
 
 static uint32_t kn_fnv1a_stride(uint32_t hash, const uint8_t *data, size_t len, size_t stride) {
     if (!data || stride == 0) return hash;
@@ -430,7 +387,8 @@ static struct {
     uint32_t *rng_alt_ptr;  /* pointer to alternate RNG RDRAM address */
     uint32_t *rng_netplay_ptr; /* pointer to Smash Remix netplay seed (0x3CB3C) */
 
-    uint8_t *rdram_base; /* live RDRAM shared with the core */
+    /* Cached pointer to live RDRAM base (from kn_get_rdram_ptr). */
+    uint8_t *rdram_base;
 
     /* Dirty-input gate: skip retro_serialize when no predictions are
      * active (all remote inputs arrived on time). Inspired by RetroArch's
@@ -1038,6 +996,74 @@ static void write_frame_inputs_logged(int frame, int is_replay) {
     }
 }
 
+/* ── Lazy delta buffers & allocation cleanup ───────────────────────── */
+static void rb_ensure_delta_buffers(void) {
+    if (!rb.initialized || !rb_using_split_state() || rb.split_rdram_size == 0) return;
+    if (rb.delta_validate_enabled && !rb.delta_validation_buf) {
+        rb.delta_validation_buf = (uint8_t *)malloc(rb.split_rdram_size);
+    }
+    if (rb.delta_save_sparse_enabled) {
+        if (!rb.baseline_rdram) {
+            rb.baseline_rdram = (uint8_t *)malloc(rb.split_rdram_size);
+        }
+        if (!rb.reconstructed_slot_buf) {
+            rb.reconstructed_slot_buf = (uint8_t *)malloc(rb.split_rdram_size);
+        }
+    }
+}
+
+static void rb_free_allocations(void) {
+    int i;
+    if (rb.ring_bufs) {
+        for (i = 0; i < rb.ring_size; i++) {
+            free(rb.ring_bufs[i]);
+        }
+        free(rb.ring_bufs);
+    }
+    if (rb.ring_cpu_bufs) {
+        for (i = 0; i < rb.ring_size; i++) {
+            free(rb.ring_cpu_bufs[i]);
+        }
+        free(rb.ring_cpu_bufs);
+    }
+    if (rb.ring_rdram_bufs) {
+        for (i = 0; i < rb.ring_size; i++) {
+            free(rb.ring_rdram_bufs[i]);
+        }
+        free(rb.ring_rdram_bufs);
+    }
+    free(rb.ring_cpu_sizes);
+    free(rb.ring_rdram_dirty_mask);
+    free(rb.ring_slot_is_anchor);
+    free(rb.delta_validation_buf);
+    free(rb.baseline_rdram);
+    free(rb.reconstructed_slot_buf);
+    if (rb.ring_hle_state) {
+        for (i = 0; i < rb.ring_size; i++) {
+            free(rb.ring_hle_state[i]);
+        }
+        free(rb.ring_hle_state);
+    }
+    free(rb.ring_frames);
+    free(rb.ring_sf_state);
+    free(rb.ring_hidden_state);
+    rb.ring_bufs = NULL;
+    rb.ring_cpu_bufs = NULL;
+    rb.ring_rdram_bufs = NULL;
+    rb.ring_cpu_sizes = NULL;
+    rb.ring_rdram_dirty_mask = NULL;
+    rb.ring_slot_is_anchor = NULL;
+    rb.delta_validation_buf = NULL;
+    rb.baseline_rdram = NULL;
+    rb.reconstructed_slot_buf = NULL;
+    rb.ring_hle_state = NULL;
+    rb.ring_frames = NULL;
+    rb.ring_sf_state = NULL;
+    rb.ring_hidden_state = NULL;
+    rb.baseline_initialized = 0;
+    rb.initialized = 0;
+}
+
 /* ── Init / Shutdown ───────────────────────────────────────────────── */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
@@ -1079,9 +1105,6 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
         rb.ring_cpu_sizes = (uint32_t *)calloc(rb.ring_size, sizeof(uint32_t));
         rb.ring_rdram_dirty_mask = calloc(rb.ring_size, sizeof(*rb.ring_rdram_dirty_mask));
         rb.ring_slot_is_anchor = (uint8_t *)calloc(rb.ring_size, sizeof(uint8_t));
-        rb.delta_validation_buf = (uint8_t *)malloc(rb.split_rdram_size);
-        rb.baseline_rdram = (uint8_t *)malloc(rb.split_rdram_size);
-        rb.reconstructed_slot_buf = (uint8_t *)malloc(rb.split_rdram_size);
         rb.baseline_initialized = 0;
         rb.delta_min_dirty_blocks[0] = KN_TAINT_BLOCKS + 1;
         rb.delta_min_dirty_blocks[1] = KN_TAINT_BLOCKS + 1;
@@ -1104,6 +1127,7 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
         !rb.ring_hidden_state || !rb.ring_hle_state || rb.hle_state_size <= 0) {
         rb_log("FATAL: failed to allocate rollback ring metadata (hle=%d)",
             rb.hle_state_size);
+        rb_free_allocations();
         return;
     }
     for (i = 0; i < rb.ring_size; i++) {
@@ -1121,6 +1145,7 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
             rb_log("FATAL: failed to allocate ring slot %d (backend=%d state=%zu rdram=%u cpuCap=%u hle=%d)",
                 i, rb.state_backend, rb.state_size, rb.split_rdram_size,
                 rb.split_cpu_capacity, rb.hle_state_size);
+            rb_free_allocations();
             return;
         }
     }
@@ -1130,6 +1155,8 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
     }
 
     rb.initialized = 1;
+    /* Lazily allocate 8 MB delta buffers only if delta features are enabled. */
+    rb_ensure_delta_buffers();
     rb_log("kn_rollback_init: max=%d delay=%d slot=%d players=%d stateSize=%zu ringSlots=%d",
         max_frames, delay_frames, local_slot, num_players, rb.state_size, rb.ring_size);
     rb_log("kn_rollback_init: state_backend=%s rdram=%u cpuCap=%u",
@@ -1283,58 +1310,11 @@ void kn_rollback_init(int max_frames, int delay_frames, int local_slot, int num_
 EMSCRIPTEN_KEEPALIVE
 #endif
 void kn_rollback_shutdown(void) {
-    int i;
     if (!rb.initialized) return;
 #ifdef __EMSCRIPTEN__
     memset(rb.stick_prediction, 0, sizeof(rb.stick_prediction));
 #endif
-    if (rb.ring_bufs) {
-        for (i = 0; i < rb.ring_size; i++) {
-            free(rb.ring_bufs[i]);
-        }
-        free(rb.ring_bufs);
-    }
-    if (rb.ring_cpu_bufs) {
-        for (i = 0; i < rb.ring_size; i++) {
-            free(rb.ring_cpu_bufs[i]);
-        }
-        free(rb.ring_cpu_bufs);
-    }
-    if (rb.ring_rdram_bufs) {
-        for (i = 0; i < rb.ring_size; i++) {
-            free(rb.ring_rdram_bufs[i]);
-        }
-        free(rb.ring_rdram_bufs);
-    }
-    free(rb.ring_cpu_sizes);
-    free(rb.ring_rdram_dirty_mask);
-    free(rb.ring_slot_is_anchor);
-    free(rb.delta_validation_buf);
-    free(rb.baseline_rdram);
-    free(rb.reconstructed_slot_buf);
-    if (rb.ring_hle_state) {
-        for (i = 0; i < rb.ring_size; i++) {
-            free(rb.ring_hle_state[i]);
-        }
-        free(rb.ring_hle_state);
-    }
-    free(rb.ring_frames);
-    free(rb.ring_sf_state);
-    free(rb.ring_hidden_state);
-    rb.ring_bufs = NULL;
-    rb.ring_cpu_bufs = NULL;
-    rb.ring_rdram_bufs = NULL;
-    rb.ring_cpu_sizes = NULL;
-    rb.ring_rdram_dirty_mask = NULL;
-    rb.ring_slot_is_anchor = NULL;
-    rb.delta_validation_buf = NULL;
-    rb.baseline_rdram = NULL;
-    rb.reconstructed_slot_buf = NULL;
-    rb.ring_hle_state = NULL;
-    rb.ring_frames = NULL;
-    rb.ring_sf_state = NULL;
-    rb.ring_hidden_state = NULL;
-    rb.initialized = 0;
+    rb_free_allocations();
     rb_log("kn_rollback_shutdown");
 }
 
@@ -1478,7 +1458,7 @@ static int rb_live_frontier(void) {
 
 int kn_feed_input(int slot, int frame, int buttons, int lx, int ly, int cx, int cy) {
     int misprediction = 0;
-    if (!rb.initialized || slot < 0 || slot >= KN_MAX_PLAYERS) return 0;
+    if (!rb.initialized || slot < 0 || slot >= KN_MAX_PLAYERS || frame < 0) return 0;
 
     int idx = frame % KN_INPUT_RING_SIZE;
     kn_input_t real_input = {buttons, lx, ly, cx, cy, 1, frame};
@@ -1547,12 +1527,8 @@ int kn_feed_input(int slot, int frame, int buttons, int lx, int ly, int cx, int 
              * cap of 7 silently dropped every single rollback.
              *
              * True rollback netcode (rb.true_rollback=1): rollback depth is
-             * determined by network RTT/2 + jitter, NOT by delay_frames any
-             * more. With delay=1 and 80ms RTT, depth still runs 5-7 frames
-             * per the demo's measured distribution. The +4 margin was sized
-             * for delay≥4; under true rollback we bump to +10 (capped at
-             * KN_MAX_VISIBLE_ROLLBACK_DEPTH=12) so the same headroom exists
-             * across the new low-delay range without dropping mispredicts. */
+             * determined by network RTT/2 + jitter, NOT by delay_frames.
+             * Cap visible rewind at KN_MAX_VISIBLE_ROLLBACK_DEPTH (7 frames). */
             #ifndef KN_MAX_VISIBLE_ROLLBACK_DEPTH
             /* 7 = matches Skullgirls / Mortal Kombat 11; one frame
              * tighter than GGPO's default of 8. Capping deeper means
@@ -1566,15 +1542,9 @@ int kn_feed_input(int slot, int frame, int buttons, int lx, int ly, int cx, int 
              * frames) crosses 7 and rollbacks would silently drop. */
             #define KN_MAX_VISIBLE_ROLLBACK_DEPTH 7
             #endif
-            int visible_rb_max;
-            if (rb.true_rollback) {
-                int proposed = rb.delay_frames + 10;
-                visible_rb_max = (proposed < KN_MAX_VISIBLE_ROLLBACK_DEPTH)
-                               ? proposed
-                               : KN_MAX_VISIBLE_ROLLBACK_DEPTH;
-            } else {
-                visible_rb_max = rb.delay_frames + 4;
-            }
+            int visible_rb_max = rb.true_rollback
+                ? KN_MAX_VISIBLE_ROLLBACK_DEPTH
+                : (rb.delay_frames + 4);
             int rb_target = rb_rollback_target(frame, rb.frame);
             int depth = rb_live_frontier() - rb_target;
             if (rb_target < 0) {
@@ -1707,28 +1677,6 @@ int kn_pre_tick(int buttons, int lx, int ly, int cx, int cy, int frame_adv) {
         return 3; /* ring maintained, skip frame advance */
     }
 
-    /* ── Deferred-rollback bypass ──
-     * When kn_set_deferred_rollback(1) was called by JS, the engine
-     * leaves pending_rollback set BUT does not execute the rewind+replay
-     * branch. JS reads pending_rollback via kn_peek_pending_rollback,
-     * dispatches the replay to the shadow worker, and lets main continue
-     * predicting forward. When the worker reply lands, JS applies the
-     * corrected state via kn_apply_split_state_partial_with_aux (which
-     * clears pending_rollback) and runs a local fast-forward replay to
-     * converge from the apply frame to where main was when the apply
-     * landed.
-     *
-     * If pending_rollback is set but deferred mode is on AND we're already
-     * mid-replay (replay_remaining > 0), do NOT skip — finish the current
-     * replay first. New cascade rollbacks during a deferred dispatch
-     * should be handled synchronously by JS turning deferred mode OFF
-     * before pre_tick fires (see _workerCoprocPending check). */
-    if (rb_deferred_rollback_flag && rb.pending_rollback >= 0 && rb.replay_remaining == 0) {
-        rb_log("C-PRETICK-DEFERRED pending=%d frame=%d (skipping rewind; JS will apply via worker)",
-            rb.pending_rollback, rb.frame);
-        /* Fall through to normal forward processing below. pending_rollback
-         * stays set so kn_peek_pending_rollback returns it. */
-    } else
     /* An earlier correction can restart an active replay. Commit the new
      * cursor and depth only after restoring its state: a rejected restore
      * leaves the existing replay responsible for reaching the frontier. */
@@ -2286,7 +2234,6 @@ int kn_post_tick(void) {
              * of the next kn_pre_tick, matching the normal save timing and
              * avoiding an extra post-render retro_serialize in WebKit. */
             rb.endpoint_save_pending = 1;
-            KN_HASH_REGISTRY_POST_TICK(rb.frame, 0);
             rb_log("C-REPLAY-ENDPOINT-SAVE-DEFERRED f=%d", rb.frame);
             KN_HASH_ON_REPLAY_EXIT(rb.frame);
             rb_log("C-REPLAY-DONE f=%d", rb.frame);
@@ -2313,14 +2260,6 @@ EMSCRIPTEN_KEEPALIVE
 void kn_set_rng_netplay_ptr(uint32_t *ptr) {
     rb.rng_netplay_ptr = ptr;
     rb_log("RNG netplay ptr configured: %p", ptr);
-}
-
-/* Bind live RDRAM. The export name is part of the browser/core ABI. */
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-void kn_set_rdram_preserve(uint8_t *rdram_base) {
-    rb.rdram_base = rdram_base;
 }
 
 /* ── Query: pending rollback frame (legacy — use kn_get_replay_depth) */
@@ -2386,27 +2325,6 @@ int kn_get_fatal_stale(int *out_f, int *out_idx, int *out_actual) {
     return 1;
 }
 
-/* ── Retired RF5 (R4) signal: always 0 ────────────────────────────────
- * kn_post_tick no longer checks the live state against the ring at the end
- * of a replay (the check was dropped in f322745), so there is never a
- * mismatch to report and RB-LIVE-MISMATCH is never logged. The check it
- * reported compared the ring copy of the last replayed frame, saved at
- * that frame's start, with the live state at its end: one frame apart.
- * And both come from the replay itself, so even aligned it could not see
- * the replay drift from the original timeline; today the replay endpoint
- * is saved from the live state on the next kn_pre_tick, which makes a
- * live-vs-ring comparison there equal by construction. Kept, returning 0,
- * because pages poll it (docs/netplay-invariants.md §R4). */
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-int kn_get_live_mismatch(int *out_f, uint32_t *out_ring, uint32_t *out_live) {
-    (void)out_f;
-    (void)out_ring;
-    (void)out_live;
-    return 0;
-}
-
 /* ── Query: replay start frame ─────────────────────────────────────── */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
@@ -2420,7 +2338,7 @@ int kn_get_replay_start(void) {
 EMSCRIPTEN_KEEPALIVE
 #endif
 uint8_t* kn_get_state_for_frame(int frame) {
-    if (!rb.initialized) return NULL;
+    if (!rb.initialized || frame < 0 || rb.ring_size <= 0) return NULL;
     int ring_idx = frame % rb.ring_size;
     if (rb.ring_frames[ring_idx] != frame) return NULL;
     if (rb_using_split_state()) return NULL;
@@ -2432,7 +2350,7 @@ uint8_t* kn_get_state_for_frame(int frame) {
 EMSCRIPTEN_KEEPALIVE
 #endif
 int kn_restore_frame(int frame) {
-    if (!rb.initialized) return 0;
+    if (!rb.initialized || frame < 0 || rb.ring_size <= 0) return 0;
     int ring_idx = frame % rb.ring_size;
     if (rb.ring_frames[ring_idx] != frame) return 0;
     return rb_restore_slot_state(ring_idx);
@@ -2452,7 +2370,7 @@ EMSCRIPTEN_KEEPALIVE
 #endif
 int kn_get_input(int slot, int frame, int *out_buttons,
                  int *out_lx, int *out_ly, int *out_cx, int *out_cy) {
-    if (!rb.initialized || slot < 0 || slot >= KN_MAX_PLAYERS) return 0;
+    if (!rb.initialized || slot < 0 || slot >= KN_MAX_PLAYERS || frame < 0) return 0;
     if (!out_buttons || !out_lx || !out_ly || !out_cx || !out_cy) return 0;
     int idx = frame % KN_INPUT_RING_SIZE;
     kn_input_t *inp = &rb.inputs[slot][idx];
@@ -2472,8 +2390,9 @@ int kn_get_input(int slot, int frame, int *out_buttons,
 EMSCRIPTEN_KEEPALIVE
 #endif
 uint32_t kn_full_state_hash(int frame) {
-    if (!rb.initialized || rb.frame == 0) return 0;
+    if (!rb.initialized || rb.frame <= 0 || rb.ring_size <= 0) return 0;
     int target = (frame < 0) ? (rb.frame - 1) : frame;
+    if (target < 0) return 0;
     int idx = target % rb.ring_size;
     if (rb.ring_frames[idx] != target) return 0;
     uint32_t hash = KN_FNV1A_OFFSET;
@@ -2499,8 +2418,9 @@ uint32_t kn_full_state_hash(int frame) {
 EMSCRIPTEN_KEEPALIVE
 #endif
 uint32_t kn_game_state_hash(int frame) {
-    if (!rb.initialized || rb.frame == 0) return 0;
+    if (!rb.initialized || rb.frame <= 0 || rb.ring_size <= 0) return 0;
     int target = (frame < 0) ? (rb.frame - 1) : frame;
+    if (target < 0) return 0;
     int idx = target % rb.ring_size;
     if (rb.ring_frames[idx] != target) return 0;
     if (rb_using_split_state()) {
@@ -2584,13 +2504,27 @@ uint32_t kn_game_state_hash(int frame) {
 EMSCRIPTEN_KEEPALIVE
 #endif
 uint32_t kn_gameplay_hash(int frame) {
-    if (!rb.initialized || rb.frame == 0) return 0;
+    if (!rb.initialized || rb.frame <= 0 || rb.ring_size <= 0) return 0;
     if (!rb_using_split_state() && kn_rdram_offset_in_state == 0) return 0;
     int target = (frame < 0) ? (rb.frame - 1) : frame;
+    if (target < 0) return 0;
     int idx = target % rb.ring_size;
     if (rb.ring_frames[idx] != target) return 0;
 
-    const uint8_t *state = rb_using_split_state() ? rb.ring_rdram_bufs[idx] : rb.ring_bufs[idx];
+    const uint8_t *state = NULL;
+    if (rb_using_split_state()) {
+        if (!rb.ring_rdram_bufs || !rb.ring_rdram_bufs[idx]) return 0;
+        state = rb.ring_rdram_bufs[idx];
+        if (rb.delta_save_sparse_enabled && rb.reconstructed_slot_buf
+            && rb.baseline_initialized) {
+            if (kn_reconstruct_slot_full_into(idx, rb.reconstructed_slot_buf,
+                                              rb.split_rdram_size) > 0) {
+                state = rb.reconstructed_slot_buf;
+            }
+        }
+    } else {
+        state = rb.ring_bufs ? rb.ring_bufs[idx] : NULL;
+    }
     size_t state_base = rb_using_split_state() ? 0 : kn_rdram_offset_in_state;
     size_t state_limit = rb_using_split_state() ? rb.split_rdram_size : rb.state_size;
     if (!state) return 0;
@@ -2720,7 +2654,7 @@ int kn_state_region_hashes(uint32_t *out_hashes, int count) {
 EMSCRIPTEN_KEEPALIVE
 #endif
 int kn_state_region_hashes_frame(int frame, uint32_t *out_hashes, int count) {
-    if (!rb.initialized || !out_hashes || count <= 0) return 0;
+    if (!rb.initialized || frame < 0 || rb.ring_size <= 0 || !out_hashes || count <= 0) return 0;
     int idx = frame % rb.ring_size;
     if (rb.ring_frames[idx] != frame) return 0;
     if (rb_using_split_state()) {
@@ -2887,6 +2821,9 @@ void kn_set_delta_save_sparse(int enabled) {
     const int prev = rb.delta_save_sparse_enabled;
     kn_user_delta_save_sparse_enabled = enabled ? 1 : 0;
     rb.delta_save_sparse_enabled = kn_user_delta_save_sparse_enabled;
+    if (rb.delta_save_sparse_enabled) {
+        rb_ensure_delta_buffers();
+    }
     if (!prev && rb.delta_save_sparse_enabled) {
         rb.baseline_initialized = 0;
         if (rb.ring_frames) {
@@ -2906,22 +2843,6 @@ int kn_get_delta_save_sparse(void) {
     return kn_user_delta_save_sparse_enabled;
 }
 
-/* Mode 2 apply experiment toggle. 0 = apply everything (default),
- * 1 = skip tainted blocks (legacy, preserves audio timing). */
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-void kn_set_apply_skip_tainted(int enabled) {
-    kn_user_apply_skip_tainted = enabled ? 1 : 0;
-}
-
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-int kn_get_apply_skip_tainted(void) {
-    return kn_user_apply_skip_tainted;
-}
-
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
 #endif
@@ -2935,6 +2856,9 @@ EMSCRIPTEN_KEEPALIVE
 void kn_set_delta_validate(int enabled) {
     kn_user_delta_validate_enabled = enabled ? 1 : 0;
     rb.delta_validate_enabled = kn_user_delta_validate_enabled;
+    if (rb.delta_validate_enabled) {
+        rb_ensure_delta_buffers();
+    }
 }
 
 #ifdef __EMSCRIPTEN__
@@ -3073,153 +2997,8 @@ int kn_get_split_state_for_shadow(int frame, uint32_t *out, int count) {
     return 9;
 }
 
-/* ── Selective state adoption (worker-as-replay-coprocessor) ───────────
- *
- * Loads a split-state snapshot produced by another instance (typically
- * the shadow worker via kn_get_split_state_for_shadow), but copies only
- * the deterministic RDRAM blocks — those NOT marked tainted in this
- * instance's kn_rdram_taint map. Tainted blocks (renderer/audio/kernel
- * spillover that legitimately differs between workers running different
- * RDP plugins) are left as-is so the local renderer's pending GL state
- * stays consistent with its own framebuffer regions.
- *
- * CPU state is loaded in full because it's deterministic across renderer
- * choices (R4300 + RSP register state, scheduler state, etc. — none of
- * the rendering plugins touch CPU state).
- *
- * The aux-aware entry point also restores the per-slot sidecars that
- * rb_restore_slot_state() restores on the local replay path: SoftFloat,
- * hidden Remix state, and HLE state. Worker coproc must use that entry
- * point; CPU/RDRAM alone is not a complete rollback state.
- *
- * Returns 0 on success, negative error codes on failure:
- *   -1: rollback engine not initialized
- *   -2: not using split-rdram backend (this function is split-state only)
- *   -3: kn_sync_write_cpu rejected the CPU buffer
- *   -4: RDRAM buffer size mismatch (caller's size != engine's split_rdram_size)
- *   -5: rdram_base unavailable (rb_ensure_rdram_base failed)
- *   -6: KN_TAINT_BLOCKS does not evenly divide split_rdram_size — refuse
- *       the apply rather than do a full memcpy that would clobber renderer-
- *       private blocks. JS recovers via local replay.
- *   -7: hidden-state sidecar missing or wrong size
- *   -8: HLE-state sidecar missing or wrong size
- *
- * After success, rb.frame is set to `frame` and rb.did_restore is raised
- * so JS can call _refreshRunnerAfterRollbackRestore to re-capture the
- * Emscripten rAF runner (retro_unserialize equivalent invalidation).
- */
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-int kn_apply_split_state_partial_with_aux(
-    const uint8_t *cpu_bytes, uint32_t cpu_size,
-    const uint8_t *rdram_bytes, uint32_t rdram_size,
-    int frame,
-    int softfloat_state,
-    const uint32_t *hidden_state, uint32_t hidden_size,
-    const uint8_t *hle_state, uint32_t hle_size
-) {
-    if (!rb.initialized) return -1;
-    if (!rb_using_split_state()) return -2;
-    if (!cpu_bytes || cpu_size == 0) return -3;
-    if (!rdram_bytes || rdram_size == 0) return -4;
-    if (rdram_size != rb.split_rdram_size) return -4;
-    if (!rb_ensure_rdram_base() || !rb.rdram_base) return -5;
-    if (!hidden_state || hidden_size != (uint32_t)(KN_HIDDEN_STATE_WORDS * sizeof(uint32_t))) {
-        rb_log("FATAL kn_apply_split_state_partial_with_aux: hidden sidecar invalid ptr=%p size=%u expected=%u",
-            (const void *)hidden_state, hidden_size, (uint32_t)(KN_HIDDEN_STATE_WORDS * sizeof(uint32_t)));
-        return -7;
-    }
-    if (!hle_state || hle_size == 0 || rb.hle_state_size <= 0 || hle_size != (uint32_t)rb.hle_state_size) {
-        rb_log("FATAL kn_apply_split_state_partial_with_aux: hle sidecar invalid ptr=%p size=%u expected=%d",
-            (const void *)hle_state, hle_size, rb.hle_state_size);
-        return -8;
-    }
-
-    /* RDRAM: copy only non-tainted blocks. KN_TAINT_BLOCKS divides the
-     * 8 MB RDRAM into 128 × 64 KB blocks; the taint map flags blocks
-     * touched by audio/RSP/renderer code that legitimately diverges
-     * across worker/main. Blocks NOT flagged are deterministic game
-     * state and SHOULD be adopted. */
-    const uint32_t block_size = rdram_size / KN_TAINT_BLOCKS;
-    if (block_size == 0 || (block_size * KN_TAINT_BLOCKS) != rdram_size) {
-        /* split_rdram_size MUST divide evenly into KN_TAINT_BLOCKS or the
-         * taint map can't address per-block ranges. A full memcpy here
-         * would clobber renderer-private blocks (e.g. GLideN64's pending
-         * GL state) with the worker's ANGRYLION bytes — exactly the
-         * corruption split-state exists to prevent. Refuse the apply so
-         * JS can fall back to local replay (_coprocRecover). */
-        rb_log("FATAL kn_apply_split_state_partial_with_aux: rdram_size=%u not divisible by KN_TAINT_BLOCKS=%d (block_size=%u) — refusing apply",
-            rdram_size, (int)KN_TAINT_BLOCKS, block_size);
-        return -6;
-    }
-
-    /* CPU state: full adoption. Worker's CPU state at frame F is bit-
-     * identical to what main's would be at the same frame (verified
-     * by gp/game hash matches in the determinism check). Validate all
-     * sidecars and taint geometry first so error returns do not leave a
-     * half-applied state behind. */
-    if (kn_sync_write_cpu(cpu_bytes, cpu_size) != 0) return -3;
-    if (kn_user_apply_skip_tainted) {
-        /* Legacy: skip tainted blocks (preserves main's audio FIFO timing
-         * but leaves renderer-relevant bytes inconsistent). */
-        for (int b = 0; b < KN_TAINT_BLOCKS; b++) {
-            if (kn_rdram_taint[b]) continue;
-            const uint32_t offset = (uint32_t)b * block_size;
-            memcpy(rb.rdram_base + offset, rdram_bytes + offset, block_size);
-        }
-    } else {
-        /* Experimental (default): apply EVERYTHING from worker's reply.
-         * Renderer state stays consistent. Audio may pop briefly. */
-        memcpy(rb.rdram_base, rdram_bytes, rdram_size);
-    }
-    sf_restore(softfloat_state);
-    if (rb.ring_hidden_state) kn_restore_hidden_state_impl(hidden_state);
-    if (rb.ring_hle_state) kn_hle_restore_from(hle_state);
-
-    rb.frame = frame;
-    rb.did_restore = 1;
-    /* Clear any in-flight rollback state. The caller (worker
-     * coprocessor) just delivered the corrected state at `frame`, so
-     * any pending_rollback or replay_remaining values from earlier
-     * pre_tick calls on this instance are stale. */
-    rb.pending_rollback = -1;
-    rb.replay_remaining = 0;
-    rb.replay_depth = 0;
-    /* Phase A3: external state apply invalidates baseline_rdram (we
-     * don't know what just got written) — force re-init on next save. */
-    rb.baseline_initialized = 0;
-    rb_log("kn_apply_split_state_partial_with_aux: frame=%d cpu_size=%u rdram_size=%u hidden=%u hle=%u sf=0x%x tainted_blocks_skipped=%d",
-        frame, cpu_size, rdram_size, hidden_size, hle_size, softfloat_state, kn_get_tainted_block_count());
-    return 0;
-}
-
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-int kn_apply_split_state_partial(
-    const uint8_t *cpu_bytes, uint32_t cpu_size,
-    const uint8_t *rdram_bytes, uint32_t rdram_size,
-    int frame
-) {
-    (void)cpu_bytes;
-    (void)cpu_size;
-    (void)rdram_bytes;
-    (void)rdram_size;
-    (void)frame;
-    rb_log("kn_apply_split_state_partial: refused legacy CPU/RDRAM-only apply; use kn_apply_split_state_partial_with_aux");
-    return -7;
-}
-
 /* Clear pending rollback / active replay without applying any state.
- * Used by the worker-coprocessor JS path: when main detects catchingUp
- * and decides to delegate the replay to the worker, it calls this to
- * tell the C engine "stop trying to do the replay yourself; corrected
- * state will arrive shortly via kn_apply_split_state_partial_with_aux."
- *
- * Without this, the next kn_pre_tick re-enters the replay branch
- * because replay_remaining > 0, which would cause main to do the work
- * we're trying to off-load to the worker. */
+ * Used when an authoritative resync state must supersede an in-flight replay. */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
 #endif
@@ -3234,37 +3013,6 @@ void kn_clear_replay_state(void) {
         old_pending, old_remaining, old_depth);
 }
 
-/* Save the current emulator state into the ring at rb.frame.
- *
- * Used by the shadow worker after its replay loop completes. The loop
- * runs depth iterations of pre_tick + step + post_tick, ending with
- * rb.frame = targetFrame and the live state = "entering-targetFrame"
- * (i.e., post-frame-(targetFrame-1)). Pre_tick saves BEFORE stepping,
- * so the most recently saved ring slot is targetFrame-1; the slot at
- * targetFrame has not yet been written.
- *
- * Without this call, kn_get_split_state_for_shadow can only return
- * state-entering-(targetFrame-1) — main applies that and the next
- * stepOneFrame paints frame targetFrame-1, which is the SAME frame the
- * user already saw before the rollback. Calling kn_save_endpoint_state
- * after the loop populates ring[targetFrame] = state-entering-target,
- * so the next stepOneFrame in main paints frame targetFrame for the
- * first time — eliminating the one-frame skip in the visible output.
- *
- * Returns 0 on success, -1 if not initialized.
- */
-#ifdef __EMSCRIPTEN__
-EMSCRIPTEN_KEEPALIVE
-#endif
-int kn_save_endpoint_state(void) {
-    if (!rb.initialized) return -1;
-    if (rb.ring_size <= 0) return -2;
-    int idx = rb.frame % rb.ring_size;
-    int rc = rb_save_slot(idx, rb.frame, 1);
-    rb_log("kn_save_endpoint_state: frame=%d idx=%d rc=%d", rb.frame, idx, rc);
-    return rc == 1 ? 0 : -3;
-}
-
 /* ── Stat getters ──────────────────────────────────────────────────── */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
@@ -3275,6 +3023,7 @@ int kn_get_frame(void) { return rb.frame; }
 EMSCRIPTEN_KEEPALIVE
 #endif
 void kn_set_frame(int frame) {
+    if (frame < 0) return;
     if (rb.replay_remaining != 0 || rb.pending_rollback >= 0) {
         rb_log("kn_set_frame rejected during replay/rollback: requested=%d frame=%d replay_remaining=%d pending_rollback=%d",
             frame, rb.frame, rb.replay_remaining, rb.pending_rollback);

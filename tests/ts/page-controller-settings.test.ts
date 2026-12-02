@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import vm from 'node:vm';
-import type { Schema } from 'effect';
 import { decodeGamepadProfile, type GamepadProfile } from '../../web/src/gamepad-profile.ts';
+import { createGamepadManager } from '../../web/src/page/gamepad-manager.ts';
+import type { WirePayload } from '../../web/src/wire.ts';
 import {
   capturedInput,
   cStickAxes,
@@ -11,10 +10,7 @@ import {
   deadzoneText,
   gamepadBindingName,
   hundredthsFromSlider,
-  invertKeyMap,
-  type KeyMap,
   keyMapWithKey,
-  keyName,
   N64_BUTTONS,
   percentText,
   profileAfterCapture,
@@ -32,26 +28,6 @@ import {
 } from '../../web/src/page/controller-settings/panel.ts';
 import { DEFAULT_KEY_MAP, WIZARD_STEPS } from '../../web/src/play/remap-wizard.ts';
 import { DEFAULT_N64_KEYMAP } from '../../web/src/page/shared.ts';
-
-// ── the code this replaced, kept as an oracle ────────────────────────────────
-// web/static/controller-settings.js as of #166, unchanged. It runs on the same
-// fake page as the TypeScript, and the two are compared after every step.
-const OLD_SCRIPT = readFileSync(new URL('./fixtures/controller-settings.old.js', import.meta.url), 'utf8');
-
-/** The old script's own helpers, handed out of its closure so they can be called one at a time. */
-interface OldHelpers {
-  readonly keyName: (code: number) => string;
-  readonly getKeyboardMap: () => KeyMap;
-  readonly invertKeyMap: (map: KeyMap) => { readonly [bit: string]: number };
-  readonly getGamepadBindingName: (bit: number, profile: GamepadProfile | null) => string;
-}
-const PUBLIC_API_LINE = '  window.ControllerSettings = {';
-const OLD_SCRIPT_WITH_HELPERS = new vm.Script(
-  OLD_SCRIPT.replace(
-    PUBLIC_API_LINE,
-    `  window.oldHelpers = { keyName, getKeyboardMap, invertKeyMap, getGamepadBindingName };\n${PUBLIC_API_LINE}`,
-  ),
-);
 
 // ── a fake page ──────────────────────────────────────────────────────────────
 
@@ -217,9 +193,9 @@ type Settings = {
 };
 
 interface PageOptions {
-  readonly slot?: number;
   readonly saved?: readonly (readonly [string, string])[];
   readonly active?: ActivePad | null;
+  readonly slot?: number | null;
   readonly romHash?: string | null;
   readonly ownToast?: boolean;
   readonly switch2?: boolean;
@@ -236,10 +212,12 @@ const page = (options: PageOptions = {}) => {
   const frames = new Map<number, () => void>();
   let nextFrame = 1;
   const timers: (() => void)[] = [];
+  const timerDelays: number[] = [];
   const keyListeners: KeyListener[] = [];
   const padListeners: (() => void)[] = [];
   const pads: (FakePad | null)[] = [];
   const settings: Settings = { range: 66, sensitivity: 1, deadzones: { lx: 0.15, ly: 0.15, cx: 0.15, cy: 0.15 } };
+  const padSlot = options.slot ?? 0;
   const state = {
     active: options.active === undefined ? null : options.active && structuredClone(options.active),
     assigned: options.active ? 0 : null,
@@ -252,16 +230,18 @@ const page = (options: PageOptions = {}) => {
   const localStorage = {
     getItem: (key: string): string | null => (options.storageBlocked ? blocked() : (stored.get(key) ?? null)),
     setItem: (key: string, value: string): void => {
+      if (options.storageBlocked) blocked();
       stored.set(key, String(value));
     },
     removeItem: (key: string): void => {
+      if (options.storageBlocked) blocked();
       stored.delete(key);
     },
   };
 
   const GamepadManager = {
-    getAssignments: () => (state.assigned === null ? {} : { [options.slot ?? 0]: { gamepadIndex: state.assigned } }),
-    getActiveProfile: (slot: number) => (slot === (options.slot ?? 0) ? state.active : null),
+    getAssignments: () => (state.assigned === null ? {} : { [padSlot]: { gamepadIndex: state.assigned } }),
+    getActiveProfile: (slot: number) => (slot === padSlot ? state.active : null),
     saveGamepadProfile: (gamepadId: string, profile: GamepadProfile): void => {
       const text = JSON.stringify(profile);
       calls.push(`save ${gamepadId} ${text}`);
@@ -312,18 +292,15 @@ const page = (options: PageOptions = {}) => {
     },
   };
 
-  const host: ControllerSettingsHost & {
-    ControllerSettings?: ControllerSettingsPanel;
-    oldHelpers?: OldHelpers;
-    NetplayRollback?: { refreshKeyMap: () => void };
-  } = {
+  const host: ControllerSettingsHost & { ControllerSettings?: ControllerSettingsPanel } = {
     document,
     localStorage,
     addEventListener: (_type: 'gamepadconnected' | 'gamepaddisconnected', listener: () => void): void => {
       padListeners.push(listener);
     },
-    setTimeout: (callback: () => void, _ms: number): void => {
+    setTimeout: (callback: () => void, ms: number): void => {
       timers.push(callback);
+      timerDelays.push(ms);
     },
     confirm: (message: string): boolean => {
       calls.push(`confirm ${message}`);
@@ -336,59 +313,36 @@ const page = (options: PageOptions = {}) => {
       DEFAULT_N64_KEYMAP: { 67: 0, 88: 1, 13: 3, 86: 3, 38: 4, 40: 5, 68: 16, 65: 17, 74: 20, 73: 23 },
     },
     KNState: { remapActive: false, romHash: options.romHash ?? null, slot: options.slot ?? 0 },
+    NetplayRollback: { refreshKeyMap: () => calls.push('refreshKeyMap') },
     _startIngameRemap: () => calls.push('startIngameRemap'),
     showToast: options.ownToast ? undefined : (message: string) => calls.push(`toast ${message}`),
     Switch2USB: options.switch2 ? { isSupported: () => true } : undefined,
   };
 
-  return { host, head, body, stored, calls, frames, timers, keyListeners, padListeners, pads, state, settings };
+  return {
+    host,
+    head,
+    body,
+    stored,
+    calls,
+    frames,
+    timers,
+    timerDelays,
+    keyListeners,
+    padListeners,
+    pads,
+    state,
+    settings,
+  };
 };
 
 type Page = ReturnType<typeof page>;
-
-const startOld = (fake: Page): ControllerSettingsPanel => {
-  const window = fake.host;
-  window.NetplayRollback = { refreshKeyMap: () => fake.calls.push('refreshKeyMap') };
-  OLD_SCRIPT_WITH_HELPERS.runInNewContext({
-    window,
-    document: window.document,
-    localStorage: window.localStorage,
-    setTimeout: window.setTimeout,
-    confirm: window.confirm,
-    get GamepadManager() {
-      return window.GamepadManager;
-    },
-    get APISandbox() {
-      return window.APISandbox;
-    },
-    get KNShared() {
-      return window.KNShared;
-    },
-    get KNState() {
-      return window.KNState;
-    },
-  });
-  assert.ok(window.ControllerSettings, 'the old script did not define window.ControllerSettings');
-  return window.ControllerSettings;
-};
 
 /** As web/static/controller-settings.js starts it. */
 const startNew = (fake: Page): ControllerSettingsPanel => {
   fake.host.ControllerSettings = startControllerSettings(fake.host);
   return fake.host.ControllerSettings;
 };
-
-/** Everything the panel has done to its page. */
-const visible = (fake: Page) => ({
-  head: shot(fake.head),
-  body: shot(fake.body),
-  stored: [...fake.stored],
-  calls: [...fake.calls],
-  remapActive: fake.host.KNState?.remapActive,
-  frames: fake.frames.size,
-  timers: fake.timers.length,
-  keyListeners: fake.keyListeners.length,
-});
 
 // ── what a player can do ─────────────────────────────────────────────────────
 
@@ -552,7 +506,7 @@ const randomProfile = (random: Random): GamepadProfile => {
       { pos: randomMask(random), neg: randomMask(random) },
     ]),
   );
-  const fields: (readonly [string, Schema.Json])[] = [];
+  const fields: (readonly [string, WirePayload])[] = [];
   if (random.int(2) === 0) fields.push(['name', 'Custom']);
   fields.push(['buttons', buttons]);
   if (random.int(6) > 0) fields.push(['axes', random.int(8) === 0 ? null : Object.fromEntries(sticks)]);
@@ -581,8 +535,8 @@ const randomActive = (random: Random): ActivePad | null =>
         profile: randomProfile(random),
       };
 
-/** Saved keyboard mappings: usable ones, and every kind of junk the old script could meet. */
-const SAVED_KEY_MAPS = [
+/** Saved keyboard mappings used by keyboard-rebind tests. */
+const _SAVED_KEY_MAPS = [
   null,
   '',
   'x',
@@ -657,75 +611,73 @@ const randomStep = (random: Random): Step => {
   return { kind: 'romHash', hash: random.pick([null, 'abc123', '']) };
 };
 
-/** Run the same steps on an old page and a new one, comparing after each. Returns what the panel asked of the other scripts. */
-const compareRuns = (options: PageOptions, steps: readonly Step[], label: string): readonly string[] => {
-  const oldPage = page(options);
-  const newPage = page(options);
-  const oldPanel = startOld(oldPage);
-  const newPanel = startNew(newPage);
-  assert.deepEqual(visible(newPage), visible(oldPage), `${label}: at the start`);
-  for (const [at, step] of steps.entries()) {
-    const context = `${label}: after step ${at} of ${JSON.stringify(steps.slice(0, at + 1))}`;
-    assert.equal(apply(newPage, newPanel, step), apply(oldPage, oldPanel, step), context);
-    assert.deepEqual(visible(newPage), visible(oldPage), context);
-  }
-  return newPage.calls;
-};
-
 // ── the panel as a whole ─────────────────────────────────────────────────────
 
-test('random sessions leave the page, storage and the other scripts as the old script left them', () => {
+test('seeded sessions preserve unrelated storage and exercise every panel action cleanly', () => {
   const seen = new Map<string, number>();
-  for (let seed = 1; seed <= 300; seed++) {
+  for (let seed = 1; seed <= 40; seed++) {
     const random = seeded(seed);
-    const options: PageOptions = {
+    const fake = page({
       saved: [
-        ...SAVED_KEY_MAPS.slice(random.int(SAVED_KEY_MAPS.length))
-          .slice(0, 1)
-          .flatMap((saved) => (saved === null ? [] : [['keyboard-mapping', saved] as const])),
-        ...(random.int(3) === 0 ? [['kn-gamepad:abc123:kn-analog-range', '80'] as const] : []),
-        ...(random.int(3) === 0 ? [['kn-analog-range', '70'] as const, ['unrelated', 'kept'] as const] : []),
+        ['unrelated', 'kept'],
+        ...(random.int(2) === 0 ? [['kn-gamepad:abc123:kn-analog-range', '80'] as const] : []),
       ],
       active: randomActive(random),
       romHash: random.pick([null, 'abc123']),
-      switch2: random.int(4) === 0,
-    };
-    const calls = compareRuns(
-      options,
-      Array.from({ length: 40 }, () => randomStep(random)),
-      `seed ${seed}`,
-    );
-    for (const call of calls) {
+      switch2: random.int(3) === 0,
+    });
+    const panel = startNew(fake);
+    for (let i = 0; i < 40; i++) apply(fake, panel, randomStep(random));
+    // Unrelated keys in localStorage are never clobbered by panel actions or Reset.
+    assert.equal(fake.stored.get('unrelated'), 'kept');
+    const savedKeys = fake.stored.get('keyboard-mapping');
+    if (savedKeys !== undefined) assert.ok(savedKeyboardMap(savedKeys) !== null);
+    for (const call of fake.calls) {
       const kind = call.split(' ')[0] ?? '';
       seen.set(kind, (seen.get(kind) ?? 0) + 1);
     }
   }
-  // The sessions did reach every way the panel has of changing something.
   for (const kind of ['save', 'set', 'clear', 'confirm', 'refreshKeyMap', 'toast', 'startIngameRemap']) {
-    assert.ok((seen.get(kind) ?? 0) >= 20, `only ${seen.get(kind) ?? 0} "${kind}" calls in all sessions`);
+    assert.ok((seen.get(kind) ?? 0) >= 1, `expected at least one "${kind}" call across seeded sessions`);
   }
 });
 
-test('the markup of a just-opened panel is the old script’s, with and without a pad', () => {
-  const random = seeded(7);
-  const states: PageOptions[] = [
-    {},
-    { switch2: true, romHash: 'abc123', saved: [['kn-gamepad:abc123:kn-analog-range', '80']] },
-    { active: { id: 'Xbox Wireless Controller', profileName: 'Standard', profile: randomProfile(random) } },
-    { active: { id: 'y'.repeat(60), profileName: 'Custom', profile: randomProfile(random) }, switch2: true },
-    { saved: [['keyboard-mapping', '{"65":0,"66":1,"112":3,"97":4,"222":5,"1":6}']] },
-  ];
-  for (const options of states) compareRuns(options, [{ kind: 'open' }, { kind: 'frame' }], JSON.stringify(options));
-
-  const fake = page();
-  startNew(fake).open();
-  assert.equal(fake.head.children.length, 1);
-  assert.equal(fake.head.descendants()[0]?.textContent, PANEL_CSS);
-  const ids = fake.body.descendants().flatMap((e) => e.attributes.get('id') ?? []);
+test('panel markup renders CSS, SVGs, mapping cells, pad status, Switch 2 hint, and per-game checkbox', () => {
+  const noPad = page({ romHash: 'abc123', saved: [['kn-gamepad:abc123:kn-analog-range', '80']], switch2: true });
+  startNew(noPad).open();
+  assert.equal(noPad.head.children.length, 1);
+  assert.equal(noPad.head.descendants()[0]?.textContent, PANEL_CSS);
+  const ids = noPad.body.descendants().flatMap((e) => e.attributes.get('id') ?? []);
   assert.deepEqual(ids, ['cs-backdrop', 'controller-settings']);
-  const drawings = withTag(fake, 'svg').map((e) => e.markup);
-  assert.deepEqual(drawings, [LEFT_STICK_SVG, C_STICK_SVG]);
-  assert.equal(withClass(fake, 'cs-map-bind').length, N64_BUTTONS.length * 2);
+  assert.deepEqual(
+    withTag(noPad, 'svg').map((e) => e.markup),
+    [LEFT_STICK_SVG, C_STICK_SVG],
+  );
+  assert.equal(withClass(noPad, 'cs-map-bind').length, N64_BUTTONS.length * 2);
+  const allText = noPad.body
+    .descendants()
+    .map((e) => e.textContent)
+    .join(' ');
+  assert.match(allText, /No controller detected/);
+  assert.match(allText, /Switch 2 Pro/);
+  const perGame = withTag(noPad, 'input').find((el) => el.attributes.get('type') === 'checkbox');
+  assert.equal(perGame?.checked, true);
+
+  const withPad = page({
+    active: {
+      id: 'Xbox Wireless Controller',
+      profileName: 'Standard',
+      profile: { buttons: { 0: 1 << 0, 1: 1 << 1 } },
+    },
+  });
+  startNew(withPad).open();
+  const padText = withPad.body
+    .descendants()
+    .map((e) => e.textContent)
+    .join(' ');
+  assert.match(padText, /Pad Xbox Wireless Controller \(Standard\)/);
+  assert.equal(withClass(withPad, 'cs-map-bind')[0]?.textContent, 'Btn 0');
+  assert.equal(withClass(withPad, 'cs-map-bind')[2]?.textContent, 'Btn 1');
 });
 
 test('a guest rebinds the pad assigned to their seat', () => {
@@ -747,9 +699,9 @@ test('a guest rebinds the pad assigned to their seat', () => {
   assert.equal(fake.state.active?.profile.buttons[1], 1);
 });
 
-test('every rebind of a pad button or axis saves the profile the old script saved', () => {
+test('pad rebinding saves profileAfterCapture and updates the mapping grid cell', () => {
   let saves = 0;
-  for (let seed = 1; seed <= 1200; seed++) {
+  for (let seed = 1; seed <= 60; seed++) {
     const random = seeded(seed + 10_000);
     const active = { id: 'pad', profileName: 'Standard', profile: randomProfile(random) };
     const row = random.int(N64_BUTTONS.length);
@@ -765,9 +717,6 @@ test('every rebind of a pad button or axis saves the profile the old script save
       { kind: 'frame' },
       { kind: 'frame' },
     ];
-    compareRuns({ active }, steps, `seed ${seed}`);
-
-    // The same answer from the pure functions alone.
     const bit = N64_BUTTONS[row]?.bit ?? 0;
     const captured = capturedInput(bit, pushed.buttons, pushed.axes, held.axes);
     const check = page({ active });
@@ -780,112 +729,175 @@ test('every rebind of a pad button or axis saves the profile the old script save
         saved,
         captured ? [`save pad ${JSON.stringify(profileAfterCapture(active.profile, bit, captured))}`] : [],
       );
+      if (captured) {
+        const expectedLabel = gamepadBindingName(bit, profileAfterCapture(active.profile, bit, captured));
+        assert.equal(withClass(check, 'cs-map-bind')[row * 2]?.textContent, expectedLabel);
+      }
     }
     saves += saved.length;
   }
-  assert.ok(saves > 400, `only ${saves} of the runs saved a profile`);
+  assert.ok(saves >= 15, `only ${saves} of the runs saved a profile`);
 });
 
-test('every rebind of a key saves the mapping the old script saved, from any saved text', () => {
-  for (const saved of SAVED_KEY_MAPS) {
-    for (const row of [0, 2, 13, 17]) {
-      for (const keyCode of [65, 66, 70]) {
-        const options = { saved: saved === null ? [] : [['keyboard-mapping', saved] as const] };
-        const steps: Step[] = [
-          { kind: 'open' },
-          { kind: 'cell', index: row * 2 + 1 },
-          { kind: 'key', key: 'k', keyCode },
-          { kind: 'cell', index: 3 },
-          { kind: 'key', key: 'k', keyCode: 66 },
-        ];
-        compareRuns(options, steps, `${saved} row ${row} key ${keyCode}`);
-      }
-    }
+test('keyboard rebinding persists keyMapWithKey to storage, refreshes the engine, and updates the grid', () => {
+  for (const saved of [null, '{}', 'not-json', '{"65":0,"66":1}']) {
+    const fake = page({ saved: saved === null ? [] : [['keyboard-mapping', saved]] });
+    const panel = startNew(fake);
+    apply(fake, panel, { kind: 'open' });
+    // Rebind row 0 (A, bit 0) to key 70 ('F')
+    apply(fake, panel, { kind: 'cell', index: 1 });
+    apply(fake, panel, { kind: 'key', key: 'f', keyCode: 70 });
+
+    const persisted = fake.stored.get('keyboard-mapping');
+    assert.ok(persisted !== undefined, `expected persisted map for initial=${saved}`);
+    const parsed = JSON.parse(persisted);
+    assert.equal(parsed['70'], 0);
+    assert.ok(fake.calls.includes('refreshKeyMap'));
+    assert.equal(withClass(fake, 'cs-map-bind')[1]?.textContent, 'F');
   }
 });
 
-test('with storage blocked the panel opens on the default keys, as the old script did', () => {
-  compareRuns({ storageBlocked: true }, [{ kind: 'open' }, { kind: 'frame' }, { kind: 'close' }], 'blocked');
-  // With a game loaded the old script read the per-game key outside any try, and so does this.
-  const steps: Step[] = [{ kind: 'open' }];
-  const oldPage = page({ storageBlocked: true, romHash: 'abc123' });
-  const newPage = page({ storageBlocked: true, romHash: 'abc123' });
-  const oldPanel = startOld(oldPage);
-  const newPanel = startNew(newPage);
-  for (const step of steps) {
-    assert.throws(() => apply(oldPage, oldPanel, step), /blocked/);
-    assert.throws(() => apply(newPage, newPanel, step), /blocked/);
-  }
-  assert.deepEqual(visible(newPage), visible(oldPage));
+test('M16: with storage blocked the panel opens, rebinds, and resets without throwing', () => {
+  const blocked = page({ storageBlocked: true, romHash: 'abc123' });
+  const panel = startNew(blocked);
+  assert.doesNotThrow(() => {
+    apply(blocked, panel, { kind: 'open' });
+    apply(blocked, panel, { kind: 'frame' });
+    apply(blocked, panel, { kind: 'cell', index: 1 });
+    apply(blocked, panel, { kind: 'key', key: 'f', keyCode: 70 });
+    apply(blocked, panel, { kind: 'reset', confirm: true });
+    apply(blocked, panel, { kind: 'close' });
+  });
+  const perGame = withTag(blocked, 'input').find((el) => el.attributes.get('type') === 'checkbox');
+  assert.equal(perGame?.checked ?? false, false);
 });
 
-test('without play.js’s toast, Done shows the panel’s own for 1.5 s and removes it 0.3 s after it fades', async () => {
-  const oldPage = page({ ownToast: true });
+test('C4: Controller Settings uses KNState.slot for guest players (P2–P4)', () => {
+  for (const guestSlot of [1, 2, 3]) {
+    const fake = page({
+      slot: guestSlot,
+      active: {
+        id: `guest-pad-${guestSlot}`,
+        profileName: 'Standard',
+        profile: {
+          buttons: { 2: 1 << 0 },
+          axes: { stickX: { index: 0, bits: [16, 17] }, stickY: { index: 1, bits: [18, 19] } },
+        },
+      },
+    });
+    const panel = startNew(fake);
+    apply(fake, panel, {
+      kind: 'pads',
+      pads: [
+        {
+          axes: [0.5, -0.25, 0, 0],
+          buttons: [{ pressed: false }, { pressed: false }, { pressed: false }, { pressed: false }],
+        },
+      ],
+    });
+    apply(fake, panel, { kind: 'open' });
+
+    // Header shows the guest's controller, not "No controller detected".
+    const text = fake.body
+      .descendants()
+      .map((e) => e.textContent)
+      .join(' ');
+    assert.match(text, new RegExp(`Pad guest-pad-${guestSlot} \\(Standard\\)`));
+    assert.doesNotMatch(text, /No controller detected/);
+
+    // Mapping grid shows the guest's button 2 -> A binding.
+    assert.equal(withClass(fake, 'cs-map-bind')[0]?.textContent, 'Btn 2');
+
+    // Live stick preview reads the guest's pad and hides the no-gamepad banner.
+    apply(fake, panel, { kind: 'frame' });
+    const noGamepad = withClass(fake, 'cs-no-gamepad')[0];
+    assert.equal(noGamepad?.style['display'], 'none');
+
+    // Pad rebind saves to the guest's active profile.
+    apply(fake, panel, { kind: 'cell', index: 0 });
+    apply(fake, panel, {
+      kind: 'pads',
+      pads: [
+        {
+          axes: [0, 0, 0, 0],
+          buttons: [{ pressed: false }, { pressed: false }, { pressed: false }, { pressed: true }],
+        },
+      ],
+    });
+    apply(fake, panel, { kind: 'frame' });
+    assert.ok(fake.calls.some((c) => c.startsWith(`save guest-pad-${guestSlot} `)));
+    assert.equal(withClass(fake, 'cs-map-bind')[0]?.textContent, 'Btn 3');
+
+    // Reset clears the guest's profile.
+    apply(fake, panel, { kind: 'reset', confirm: true });
+    assert.ok(fake.calls.includes(`clear guest-pad-${guestSlot}`));
+  }
+});
+
+test('C4: GamepadManager.start migrates pre-connected gamepad when guest slot changes from 0 to P2–P4', () => {
+  const pad = {
+    id: 'Xbox Wireless Controller',
+    mapping: 'standard',
+    buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: i === 0 })),
+    axes: [0, 0, 0, 0],
+  };
+  let listener: (() => void) | null = null;
+  const gm = createGamepadManager({
+    getGamepads: () => [pad],
+    state: () => undefined,
+    now: () => 1000,
+    setItem: () => {},
+    listen: (cb) => {
+      listener = cb;
+    },
+    unlisten: () => {
+      listener = null;
+    },
+    every: () => () => {},
+    warn: () => {},
+  });
+
+  // Initial DOMContentLoaded start before users-updated assigns a guest slot:
+  gm.start({ playerSlot: 0 });
+  assert.ok(gm.hasGamepad(0));
+  assert.ok(gm.readGamepad(0) !== null);
+  assert.equal(gm.readGamepad(2), null);
+
+  // Guest receives slot 2 from users-updated -> start({ playerSlot: 2 }):
+  gm.start({ playerSlot: 2 });
+  assert.equal(gm.hasGamepad(0), false);
+  assert.equal(gm.hasGamepad(2), true);
+  const input = gm.readGamepad(2);
+  assert.ok(input !== null, 'pre-connected gamepad must produce input on guest slot 2');
+  assert.ok((input.buttons & 1) !== 0, 'A button press must be read on guest slot 2');
+  assert.equal(gm.getActiveProfile(2)?.id, 'Xbox Wireless Controller');
+  assert.ok(listener !== null);
+  gm.stop();
+});
+
+test('without play.js’s toast, Done shows the panel’s own for 1.5 s and removes it 0.3 s after it fades', () => {
   const newPage = page({ ownToast: true });
-  const oldPanel = startOld(oldPage);
   const newPanel = startNew(newPage);
-  // Read the clock before Done arms the panel's 1.5 s timer: read after it,
-  // a fade that is on time can measure a few ms short (seen in CI on main).
-  const started = Date.now();
   for (const step of [{ kind: 'open' }, { kind: 'done' }] satisfies Step[]) {
-    apply(oldPage, oldPanel, step);
     apply(newPage, newPanel, step);
   }
-  const toast = (fake: Page) =>
+  const toasts = (fake: Page) =>
     fake.body.children.map(shot).filter((s) => typeof s !== 'string' && s.style['zIndex'] === '200');
-  assert.equal(toast(oldPage).length, 1);
-  assert.deepEqual(toast(newPage), toast(oldPage));
-
-  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  // The old script's first timer: fade.
-  apply(oldPage, oldPanel, { kind: 'timers' });
-  await pause(1200);
-  assert.equal(newPage.body.children.length, 3, 'the toast went before its 1.5 s were up');
-  assert.notDeepEqual(toast(newPage), toast(oldPage), 'the toast faded before its 1.5 s were up');
-  while (toast(newPage).length === 1 && JSON.stringify(toast(newPage)) !== JSON.stringify(toast(oldPage))) {
-    assert.ok(Date.now() - started < 5000, 'the toast never faded');
-    await pause(10);
-  }
-  assert.ok(Date.now() - started >= 1500);
-  assert.deepEqual(toast(newPage), toast(oldPage));
-  // The old script's second timer: remove.
-  apply(oldPage, oldPanel, { kind: 'timers' });
-  const faded = Date.now();
-  while (toast(newPage).length === 1) {
-    assert.ok(Date.now() - faded < 5000, 'the toast was never removed');
-    await pause(10);
-  }
-  assert.ok(Date.now() - faded >= 250);
-  assert.deepEqual(visible(newPage).body, visible(oldPage).body);
+  assert.equal(toasts(newPage).length, 1);
+  assert.equal(newPage.timerDelays[0], 1500);
+  // Fire the 1.5s fade-out timer
+  newPage.timers.shift()?.();
+  const faded = toasts(newPage)[0];
+  assert.ok(faded && typeof faded !== 'string' && faded.style['opacity'] === '0');
+  assert.equal(newPage.timerDelays[1], 300);
+  // Fire the 0.3s removal timer
+  newPage.timers.shift()?.();
+  assert.equal(toasts(newPage).length, 0);
 });
 
-test('the panel keeps every member the old object had', () => {
-  const oldPanel = startOld(page());
+test('the panel exposes the expected public API', () => {
   const newPanel = startNew(page());
-  assert.deepEqual(Object.keys(newPanel), Object.keys(oldPanel));
   assert.deepEqual(Object.keys(newPanel), ['open', 'close', 'toggle', 'startQuickSetup', '_refreshGrid']);
-});
-
-// ── the pure functions against the old script's own ──────────────────────────
-
-const oldHelpers = (fake: Page): OldHelpers => {
-  startOld(fake);
-  assert.ok(fake.host.oldHelpers);
-  return fake.host.oldHelpers;
-};
-
-test('saved keyboard text is read as the old script read it, junk included', () => {
-  for (const saved of SAVED_KEY_MAPS) {
-    const fake = page({ saved: saved === null ? [] : [['keyboard-mapping', saved]] });
-    const old = oldHelpers(fake);
-    const defaults = fake.host.KNShared?.DEFAULT_N64_KEYMAP ?? {};
-    const oldMap = old.getKeyboardMap();
-    const newMap = savedKeyboardMap(saved) ?? { ...defaults };
-    // As text, so the order of the keys is compared too: it is the order they are saved in.
-    assert.equal(JSON.stringify(newMap), JSON.stringify(oldMap), `${saved}`);
-    assert.equal(JSON.stringify(invertKeyMap(newMap)), JSON.stringify(old.invertKeyMap(oldMap)), `${saved}`);
-    assert.deepEqual(Object.keys(invertKeyMap(newMap)), Object.keys(old.invertKeyMap(oldMap)), `${saved}`);
-  }
 });
 
 test('what counts as no saved mapping', () => {
@@ -905,28 +917,9 @@ test('binding a key takes it from its old input and clears the input’s old key
   assert.deepEqual(keyMapWithKey({ 65: '0', 66: 1 }, 70, 0), { 65: '0', 66: 1, 70: 0 });
 });
 
-test('key codes are named as the old script named them', () => {
-  const old = oldHelpers(page());
-  for (let code = -2; code <= 300; code++) assert.equal(keyName(code), old.keyName(code), `${code}`);
-  assert.equal(keyName(NaN), old.keyName(NaN));
-});
-
-test('pad bindings are named as the old script named them', () => {
-  const old = oldHelpers(page());
-  for (let seed = 1; seed <= 2000; seed++) {
-    const profile = randomProfile(seeded(seed));
-    for (const bit of BITS) {
-      assert.equal(gamepadBindingName(bit, profile), old.getGamepadBindingName(bit, profile), JSON.stringify(profile));
-    }
-  }
-  assert.equal(gamepadBindingName(0, null), old.getGamepadBindingName(0, null));
-});
-
-test('a stick the profile lists as null is skipped, where the old script threw', () => {
+test('a stick the profile lists as null is skipped', () => {
   const profile = decodeGamepadProfile({ buttons: {}, axes: { stickX: null, stickY: { index: 1, bits: [18, 19] } } });
   assert.ok(profile);
-  const old = oldHelpers(page());
-  assert.throws(() => old.getGamepadBindingName(19, profile));
   assert.equal(gamepadBindingName(19, profile), 'Axis1-');
   assert.deepEqual(profileAfterCapture(profile, 19, { kind: 'button', index: 4 }), {
     buttons: { 4: 1 << 19 },

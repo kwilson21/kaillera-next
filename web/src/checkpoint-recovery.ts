@@ -1,6 +1,5 @@
 import { canCommitCheckpoint } from './checkpoint-commit.ts';
-import { createActor } from 'xstate';
-import { checkpointMachine } from './checkpoint-machine.ts';
+import { transitionCheckpoint, type CheckpointEvent, type CheckpointPhase } from './checkpoint-machine.ts';
 import { checkRelayed } from './relay.ts';
 import { startEvery } from './poll.ts';
 import type { WirePayload } from './wire.ts';
@@ -81,7 +80,7 @@ const stateDigest = async (s: Snapshot) => {
 export class CheckpointRecovery {
   readonly journal: CheckpointJournal;
   readonly slots: number[];
-  private readonly actor = createActor(checkpointMachine).start();
+  private _phase: CheckpointPhase = 'playing';
   private readonly identity: string;
   private roster = '';
   private epoch = 0;
@@ -128,8 +127,11 @@ export class CheckpointRecovery {
       this.roster = h;
     });
   }
-  get phase() {
-    return this.actor.getSnapshot().value;
+  get phase(): CheckpointPhase {
+    return this._phase;
+  }
+  private stepPhase(event: CheckpointEvent) {
+    if (!this.closed) this._phase = transitionCheckpoint(this._phase, event);
   }
   get blocksInput() {
     return this.busy && this.phase !== 'approaching';
@@ -164,7 +166,6 @@ export class CheckpointRecovery {
   close() {
     this.closed = true;
     this.cancelClock();
-    this.actor.stop();
     this.candidates.clear();
     this.anchor = null;
     this.previous = null;
@@ -296,7 +297,7 @@ export class CheckpointRecovery {
     this.journalSent = 0;
     this.nextJournalAt = 0;
     this.cursor = run.c;
-    this.actor.send({ type: 'FREEZE' });
+    this.stepPhase('FREEZE');
     this.armClock();
     this.port.recovering();
     this.port.log(`CHECKPOINT-FREEZE c=${run.c} r=${run.r} request=${run.request}`);
@@ -309,7 +310,7 @@ export class CheckpointRecovery {
       this.waitingForDecision = true;
       return;
     }
-    this.actor.send({ type: 'FAIL' });
+    this.stepPhase('FAIL');
     this.cancelClock();
     this.send('abort', {}, this.run);
     this.port.log(`CHECKPOINT-UNRESOLVED ${reason}`);
@@ -385,7 +386,7 @@ export class CheckpointRecovery {
         !this.slots.includes(m.returning)
       )
         return;
-      const anchor = [this.anchor, this.previous].find((a) => a?.seal === m.anchor && a.frame === m.c);
+      const anchor = [this.anchor, this.previous].find((a) => a !== null && a.seal === m.anchor && a.frame === m.c);
       if (!anchor || (this.self === m.returning && !this.port.canReturn(m.request))) return;
       this.begin({ id: m.id, c: m.c, r: m.r, request: m.request, returning: m.returning, anchor: m.anchor }, anchor);
       return;
@@ -439,7 +440,7 @@ export class CheckpointRecovery {
     rows.set(tag, v);
   }
   private freeze(run: Run) {
-    this.actor.send({ type: 'STOP' });
+    this.stepPhase('STOP');
     this.stopped.add(this.self);
     this.send('frozen', {}, run);
   }
@@ -503,7 +504,7 @@ export class CheckpointRecovery {
       this.stopped.size === this.slots.length &&
       this.slots.every((s) => this.ownerRows.get(s)?.size === run.r - this.minTag)
     ) {
-      this.actor.send({ type: 'INSTALL' });
+      this.stepPhase('INSTALL');
       if (!this.chosen || !this.port.install(this.chosen.snapshot)) {
         this.fail('native restore');
         return;
@@ -527,7 +528,7 @@ export class CheckpointRecovery {
           return;
         }
         this.installedState = state;
-        this.actor.send({ type: 'VERIFY' });
+        this.stepPhase('VERIFY');
         this.lastDecisionAsk = performance.now();
         const history = Array.from({ length: run.r - run.c }, (_, i) => this.replayFrame(run.c + i));
         void Promise.all([stateDigest(state), digestRecord([this.port.delay(), history])])
@@ -562,7 +563,7 @@ export class CheckpointRecovery {
       this.candidates.clear();
       this.ownerRows.clear();
       this.baselineFailures = this.port.failed();
-      this.actor.send({ type: 'RUN' });
+      this.stepPhase('RUN');
       this.cancelClock();
       this.port.log(`CHECKPOINT-RELEASE r=${run.r} epoch=${this.epoch}`);
     }
@@ -588,7 +589,7 @@ export class CheckpointRecovery {
   }
   private commit(state: string, history: string) {
     if (!this.run || !this.receipts.has(this.self) || !this.current() || !this.port.currentRoute()) return;
-    this.actor.send({ type: 'COMMIT' });
+    this.stepPhase('COMMIT');
     const value = this.port.first();
     this.lastCommit = { run: this.run, state, history, epoch: this.epoch, first: value };
     this.firstInputs.set(this.self, value);

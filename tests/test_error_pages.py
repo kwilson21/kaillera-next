@@ -50,14 +50,14 @@ def test_health_still_works(server_url):
 
 
 
-def test_cache_state_rejected_with_bad_token(server_url):
-    """Cache state upload with invalid HMAC token is rejected."""
+def test_cache_state_routes_removed(server_url):
+    """Global save-state cache endpoints are removed (H2)."""
     r = requests.post(
         f"{server_url}/api/cache-state/abcdef1234567890?room=FAKROOM&token=forged",
         data=b"fake state data",
         timeout=5,
     )
-    assert r.status_code == 403
+    assert r.status_code == 404
 
 
 _skip_ratelimit = pytest.mark.skipif(

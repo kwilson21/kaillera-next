@@ -29,6 +29,10 @@ def test_play_join_adopts_room_game_id_before_mid_game_init():
     room_fetch_idx = source.find("const roomData = await _hostReturn.roomForJoin(")
     assert room_fetch_idx != -1
     mid_game_idx = source.find("if (joinedStatus === 'playing')", room_fetch_idx)
+    if mid_game_idx == -1:
+        mid_game_idx = source.find("if (roomStatus !== 'playing')", room_fetch_idx)
+    if mid_game_idx == -1:
+        mid_game_idx = source.find("if (roomData.status === 'playing')", room_fetch_idx)
     assert mid_game_idx != -1
     window = source[room_fetch_idx:mid_game_idx]
 

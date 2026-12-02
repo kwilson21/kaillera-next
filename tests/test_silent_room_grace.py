@@ -49,7 +49,6 @@ def _stubbed(stack: ExitStack) -> None:
         (signaling.state, "delete_room"),
         (signaling.db, "set_session_ended"),
         (signaling.db, "insert_client_event"),
-        (signaling.desync_vision, "run_postmortem"),
     ):
         stack.enter_context(patch.object(target, name, new=AsyncMock()))
 

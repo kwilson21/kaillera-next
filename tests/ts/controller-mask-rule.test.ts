@@ -28,7 +28,7 @@ const guestHandler = part(
 
 const hostLaneOpened = part(
   '    const onOpen = () => {\n      const peer = _peers[remoteSid];',
-  '      const openedAttempt = ch._knPc?._knAttempt;',
+  '      const known = _knownPlayers[remoteSid];',
 );
 
 interface Page {
