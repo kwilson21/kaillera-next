@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Replace kn_sync_read/write v1 with v4 (complete state capture) in main.c."""
+"""Upgrade kn_sync_read/write to v4 (with upfront bounds checks) and
+kn_sync_read_cpu/write_cpu (with PIF channel table save/restore and PC safety)
+in main.c.
+
+Fails fast (exit 1) if any of the 4 anchors fails to match exactly once.
+"""
 import sys
 
 MAIN_C = sys.argv[1] if len(sys.argv) > 1 else "src/mupen64plus-libretro-nx/mupen64plus-core/src/main/main.c"
@@ -7,7 +12,7 @@ MAIN_C = sys.argv[1] if len(sys.argv) > 1 else "src/mupen64plus-libretro-nx/mupe
 with open(MAIN_C, 'r') as f:
     lines = f.readlines()
 
-KN_SYNC_READ_V3 = '''EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read(uint8_t *buf, uint32_t max_size) {
+KN_SYNC_READ_V4 = '''EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read(uint8_t *buf, uint32_t max_size) {
     struct device *dev = &g_dev; uint8_t *p = buf; uint32_t *header; int i; char queue[1024];
     if (!buf || max_size < RDRAM_MAX_SIZE + 32768) return 0;
     header = (uint32_t *)p; header[0] = 0x4B4E5334; header[1] = 4; header[2] = 0; header[3] = 0; p += 16;
@@ -57,14 +62,32 @@ KN_SYNC_READ_V3 = '''EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read(uint8_t *buf, ui
 }
 '''
 
-KN_SYNC_WRITE_V3 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
-    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0;
+KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
+    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t min_size;
     if (!buf || size < 16) return -1;
     header = (const uint32_t *)p;
     if (header[0] == 0x4B4E5334 && header[1] == 4) version = 4;
     else if (header[0] == 0x4B4E5333 && header[1] == 3) version = 3;
     else if (header[0] == 0x4B4E5331 && header[1] == 1) version = 1;
     else return -1;
+    /* Upfront full payload size check so truncated resync payloads return -1
+     * cleanly before mutating any emulator state or trapping OOB. */
+    min_size = 16u + (size_t)RDRAM_MAX_SIZE + (32u * 8u) + ((size_t)CP0_REGS_COUNT * 4u) + 8u + (32u * sizeof(cp1_reg)) + 8u + 24u + (32u * sizeof(dev->r4300.cp0.tlb.entries[0])) + sizeof(queue) + (size_t)SP_MEM_SIZE + (size_t)PIF_RAM_SIZE;
+    if (version >= 4) min_size += 8u;
+    if (version >= 3) {
+        min_size += ((size_t)RDRAM_MAX_MODULES_COUNT * (size_t)RDRAM_REGS_COUNT * 4u)
+            + ((size_t)MI_REGS_COUNT * 4u) + ((size_t)PI_REGS_COUNT * 4u)
+            + ((size_t)SP_REGS_COUNT * 4u) + ((size_t)SP_REGS2_COUNT * 4u)
+            + ((size_t)SI_REGS_COUNT * 4u) + 1u
+            + ((size_t)VI_REGS_COUNT * 4u) + 12u
+            + ((size_t)RI_REGS_COUNT * 4u) + ((size_t)AI_REGS_COUNT * 4u)
+            + sizeof(dev->ai.fifo[0]) + sizeof(dev->ai.fifo[1]) + 8u
+            + ((size_t)DPC_REGS_COUNT * 4u) + ((size_t)DPS_REGS_COUNT * 4u) + 1u + 4u
+            + (size_t)PIF_CHANNELS_COUNT + 4u + 128u + 8u + 4u + 2u + 1u;
+    } else {
+        min_size += 8u;
+    }
+    if ((size_t)size < min_size) return -1;
     p += 16;
     memcpy(dev->rdram.dram, p, RDRAM_MAX_SIZE); p += RDRAM_MAX_SIZE;
     if (version >= 3) { for (i = 0; i < RDRAM_MAX_MODULES_COUNT; i++) { memcpy(dev->rdram.regs[i], p, RDRAM_REGS_COUNT*4); p += RDRAM_REGS_COUNT*4; } }
@@ -102,7 +125,7 @@ KN_SYNC_WRITE_V3 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
     memcpy(dev->sp.mem, p, SP_MEM_SIZE); p += SP_MEM_SIZE;
     memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE;
     if (version >= 3) {
-        for (i = 0; i < PIF_CHANNELS_COUNT; i++) { int8_t off = (int8_t)*p++; if (off >= 0) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off); else disable_pif_channel(&dev->pif.channels[i]); }
+        for (i = 0; i < PIF_CHANNELS_COUNT; i++) { int8_t off = (int8_t)*p++; if (off >= 0 && off < PIF_RAM_SIZE) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off); else disable_pif_channel(&dev->pif.channels[i]); }
         { int32_t uf; memcpy(&uf,p,4); p+=4; dev->cart.use_flashram=uf; }
         memcpy(dev->cart.flashram.page_buf, p, 128); p += 128;
         memcpy(dev->cart.flashram.silicon_id, p, 8); p += 8;
@@ -129,17 +152,133 @@ KN_SYNC_WRITE_V3 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
 }
 '''
 
+KN_SYNC_READ_CPU = '''EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read_cpu(uint8_t *buf, uint32_t max_size) {
+    struct device *dev = &g_dev; uint8_t *p = buf; int i; char queue[1024];
+    if (!buf || max_size < 16384) return 0;
+    memcpy(p, r4300_regs(&dev->r4300), 32*8); p += 32*8;
+    memcpy(p, r4300_cp0_regs(&dev->r4300.cp0), CP0_REGS_COUNT*4); p += CP0_REGS_COUNT*4;
+    { unsigned int ni = *r4300_cp0_next_interrupt(&dev->r4300.cp0); uint32_t cnt = dev->r4300.cp0.regs[CP0_COUNT_REG]; memcpy(p,&ni,4); p+=4; memcpy(p,&cnt,4); p+=4; }
+    memcpy(p, r4300_cp1_regs(&dev->r4300.cp1), 32*sizeof(cp1_reg)); p += 32*sizeof(cp1_reg);
+    { uint32_t f0=*r4300_cp1_fcr0(&dev->r4300.cp1), f31=*r4300_cp1_fcr31(&dev->r4300.cp1); memcpy(p,&f0,4); p+=4; memcpy(p,&f31,4); p+=4; }
+    { unsigned int lb=*r4300_llbit(&dev->r4300); int64_t hi=*r4300_mult_hi(&dev->r4300), lo=*r4300_mult_lo(&dev->r4300); uint32_t pc=*r4300_pc(&dev->r4300); memcpy(p,&lb,4); p+=4; memcpy(p,&hi,8); p+=8; memcpy(p,&lo,8); p+=8; memcpy(p,&pc,4); p+=4; }
+    { unsigned int vf=dev->vi.field, vd=dev->vi.delay; memcpy(p,&vf,4); p+=4; memcpy(p,&vd,4); p+=4; }
+    for (i=0; i<32; i++) { memcpy(p, &dev->r4300.cp0.tlb.entries[i], sizeof(dev->r4300.cp0.tlb.entries[i])); p += sizeof(dev->r4300.cp0.tlb.entries[i]); }
+    save_eventqueue_infos(&dev->r4300.cp0, queue); memcpy(p, queue, sizeof(queue)); p += sizeof(queue);
+    memcpy(p, dev->sp.mem, SP_MEM_SIZE); p += SP_MEM_SIZE;
+    memcpy(p, dev->pif.ram, PIF_RAM_SIZE); p += PIF_RAM_SIZE;
+    { uint8_t sf_rm = (uint8_t)softfloat_roundingMode; uint8_t sf_ef = (uint8_t)softfloat_exceptionFlags; *p++ = sf_rm; *p++ = sf_ef; }
+    /* RCP peripheral state */
+    memcpy(p, dev->ai.regs, sizeof(dev->ai.regs)); p += sizeof(dev->ai.regs);
+    memcpy(p, dev->ai.fifo, sizeof(dev->ai.fifo)); p += sizeof(dev->ai.fifo);
+    { uint32_t ai_sfc = dev->ai.samples_format_changed; uint32_t ai_lr = dev->ai.last_read; uint32_t ai_dc = dev->ai.delayed_carry; memcpy(p,&ai_sfc,4); p+=4; memcpy(p,&ai_lr,4); p+=4; memcpy(p,&ai_dc,4); p+=4; }
+    memcpy(p, dev->mi.regs, sizeof(dev->mi.regs)); p += sizeof(dev->mi.regs);
+    memcpy(p, dev->si.regs, sizeof(dev->si.regs)); p += sizeof(dev->si.regs);
+    { uint8_t si_dir = dev->si.dma_dir; uint32_t si_dur = dev->si.dma_duration; *p++ = si_dir; memcpy(p,&si_dur,4); p+=4; }
+    memcpy(p, dev->pi.regs, sizeof(dev->pi.regs)); p += sizeof(dev->pi.regs);
+    memcpy(p, dev->sp.regs, sizeof(dev->sp.regs)); p += sizeof(dev->sp.regs);
+    memcpy(p, dev->sp.regs2, sizeof(dev->sp.regs2)); p += sizeof(dev->sp.regs2);
+    { uint32_t sp_lock = dev->sp.rsp_task_locked; memcpy(p,&sp_lock,4); p+=4; }
+    memcpy(p, dev->dp.dpc_regs, sizeof(dev->dp.dpc_regs)); p += sizeof(dev->dp.dpc_regs);
+    memcpy(p, dev->dp.dps_regs, sizeof(dev->dp.dps_regs)); p += sizeof(dev->dp.dps_regs);
+    { uint8_t dp_unf = dev->dp.do_on_unfreeze; *p++ = dp_unf; }
+    /* PIF channel table (tx offset into pif.ram per channel, -1 = off),
+     * required for 4P rollback determinism so ports 3-4 are not dropped
+     * when restoring a split-RDRAM snapshot. */
+    for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
+        *p++ = (uint8_t)((dev->pif.channels[i].tx == NULL) ? (int8_t)-1 : (int8_t)(dev->pif.channels[i].tx - dev->pif.ram));
+    }
+    return (uint32_t)(p - buf);
+}
+'''
+
+KN_SYNC_WRITE_CPU = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write_cpu(const uint8_t *buf, uint32_t size) {
+    struct device *dev = &g_dev; const uint8_t *p = buf; int i; char queue[1024]; uint32_t pc_val;
+    size_t min_size = (32u * 8u) + ((size_t)CP0_REGS_COUNT * 4u) + 8u + (32u * sizeof(cp1_reg)) + 8u + 24u + 8u + (32u * sizeof(dev->r4300.cp0.tlb.entries[0])) + sizeof(queue) + (size_t)SP_MEM_SIZE + (size_t)PIF_RAM_SIZE;
+    size_t rcp_size = sizeof(dev->ai.regs) + sizeof(dev->ai.fifo) + 12u + sizeof(dev->mi.regs) + sizeof(dev->si.regs) + 1u + 4u + sizeof(dev->pi.regs) + sizeof(dev->sp.regs) + sizeof(dev->sp.regs2) + 4u + sizeof(dev->dp.dpc_regs) + sizeof(dev->dp.dps_regs) + 1u;
+    if (!buf || (size_t)size < min_size) return -1;
+    memcpy(r4300_regs(&dev->r4300), p, 32*8); p += 32*8;
+    memcpy(r4300_cp0_regs(&dev->r4300.cp0), p, CP0_REGS_COUNT*4); p += CP0_REGS_COUNT*4;
+    { unsigned int ni; uint32_t cnt; memcpy(&ni,p,4); p+=4; memcpy(&cnt,p,4); p+=4; *r4300_cp0_next_interrupt(&dev->r4300.cp0)=ni; dev->r4300.cp0.regs[CP0_COUNT_REG]=cnt; }
+    memcpy(r4300_cp1_regs(&dev->r4300.cp1), p, 32*sizeof(cp1_reg)); p += 32*sizeof(cp1_reg);
+    { uint32_t f0,f31; memcpy(&f0,p,4); p+=4; memcpy(&f31,p,4); p+=4; *r4300_cp1_fcr0(&dev->r4300.cp1)=f0; *r4300_cp1_fcr31(&dev->r4300.cp1)=f31; }
+    { unsigned int lb; int64_t hi,lo; memcpy(&lb,p,4); p+=4; memcpy(&hi,p,8); p+=8; memcpy(&lo,p,8); p+=8; memcpy(&pc_val,p,4); p+=4; *r4300_llbit(&dev->r4300)=lb; *r4300_mult_hi(&dev->r4300)=hi; *r4300_mult_lo(&dev->r4300)=lo; }
+    { unsigned int vf,vd; memcpy(&vf,p,4); p+=4; memcpy(&vd,p,4); p+=4; dev->vi.field=vf; dev->vi.delay=vd; }
+    memset(dev->r4300.cp0.tlb.LUT_r, 0, 0x400000); memset(dev->r4300.cp0.tlb.LUT_w, 0, 0x400000);
+    for (i=0; i<32; i++) { memcpy(&dev->r4300.cp0.tlb.entries[i], p, sizeof(dev->r4300.cp0.tlb.entries[i])); p += sizeof(dev->r4300.cp0.tlb.entries[i]); tlb_map(&dev->r4300.cp0.tlb, i); }
+    memcpy(queue, p, sizeof(queue)); p += sizeof(queue); load_eventqueue_infos(&dev->r4300.cp0, queue);
+    memcpy(dev->sp.mem, p, SP_MEM_SIZE); p += SP_MEM_SIZE;
+    memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE;
+    if (p + 2 <= buf + size) { softfloat_roundingMode = *p++; softfloat_exceptionFlags = *p++; }
+    /* RCP peripheral state */
+    if (p + rcp_size <= buf + size) {
+        memcpy(dev->ai.regs, p, sizeof(dev->ai.regs)); p += sizeof(dev->ai.regs);
+        memcpy(dev->ai.fifo, p, sizeof(dev->ai.fifo)); p += sizeof(dev->ai.fifo);
+        { uint32_t ai_sfc, ai_lr, ai_dc; memcpy(&ai_sfc,p,4); p+=4; memcpy(&ai_lr,p,4); p+=4; memcpy(&ai_dc,p,4); p+=4; dev->ai.samples_format_changed = ai_sfc; dev->ai.last_read = ai_lr; dev->ai.delayed_carry = ai_dc; }
+        memcpy(dev->mi.regs, p, sizeof(dev->mi.regs)); p += sizeof(dev->mi.regs);
+        memcpy(dev->si.regs, p, sizeof(dev->si.regs)); p += sizeof(dev->si.regs);
+        { uint32_t si_dur; dev->si.dma_dir = *p++; memcpy(&si_dur,p,4); p+=4; dev->si.dma_duration = si_dur; }
+        memcpy(dev->pi.regs, p, sizeof(dev->pi.regs)); p += sizeof(dev->pi.regs);
+        memcpy(dev->sp.regs, p, sizeof(dev->sp.regs)); p += sizeof(dev->sp.regs);
+        memcpy(dev->sp.regs2, p, sizeof(dev->sp.regs2)); p += sizeof(dev->sp.regs2);
+        { uint32_t sp_lock; memcpy(&sp_lock,p,4); p+=4; dev->sp.rsp_task_locked = sp_lock; }
+        memcpy(dev->dp.dpc_regs, p, sizeof(dev->dp.dpc_regs)); p += sizeof(dev->dp.dpc_regs);
+        memcpy(dev->dp.dps_regs, p, sizeof(dev->dp.dps_regs)); p += sizeof(dev->dp.dps_regs);
+        { dev->dp.do_on_unfreeze = *p++; }
+    }
+    setup_channels_format(&dev->pif);
+    /* Restore saved PIF channel table (written by kn_sync_read_cpu after
+     * do_on_unfreeze) instead of the one re-parsed from PIF RAM. */
+    if (p + PIF_CHANNELS_COUNT <= buf + size) {
+        for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
+            int8_t off = (int8_t)*p++;
+            if (off >= 0 && off < PIF_RAM_SIZE) setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + off);
+            else disable_pif_channel(&dev->pif.channels[i]);
+        }
+    }
+    {
+        uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0);
+        set_fpr_pointers(&dev->r4300.cp1, cp0[CP0_STATUS_REG]);
+        update_x86_rounding_mode(&dev->r4300.cp1);
+        dev->r4300.skip_jump = 0;
+        dev->r4300.delay_slot = 0;
+        savestates_load_set_pc(&dev->r4300, pc_val);
+        if ((uintptr_t)dev->r4300.pc >= 0x80000000u) {
+            dev->r4300.interp_PC.addr = pc_val;
+            dev->r4300.interp_PC.ops = dev->r4300.cached_interp.not_compiled;
+            dev->r4300.pc = &dev->r4300.interp_PC;
+        }
+    }
+    return 0;
+}
+'''
+
+REPLACEMENTS = [
+    ('EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read(uint8_t *buf, uint32_t max_size) {', KN_SYNC_READ_V4, 'kn_sync_read'),
+    ('EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {', KN_SYNC_WRITE_V4, 'kn_sync_write'),
+    ('EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read_cpu(uint8_t *buf, uint32_t max_size) {', KN_SYNC_READ_CPU, 'kn_sync_read_cpu'),
+    ('EMSCRIPTEN_KEEPALIVE int kn_sync_write_cpu(const uint8_t *buf, uint32_t size) {', KN_SYNC_WRITE_CPU, 'kn_sync_write_cpu'),
+]
+
+counts = {name: 0 for _, _, name in REPLACEMENTS}
 new_lines = []
 for line in lines:
-    if line.strip().startswith('EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read(uint8_t *buf, uint32_t max_size) {'):
-        new_lines.append(KN_SYNC_READ_V3)
-        continue
-    if line.strip().startswith('EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {'):
-        new_lines.append(KN_SYNC_WRITE_V3)
-        continue
-    new_lines.append(line)
+    stripped = line.strip()
+    replaced = False
+    for prefix, body, name in REPLACEMENTS:
+        if stripped.startswith(prefix):
+            new_lines.append(body)
+            counts[name] += 1
+            replaced = True
+            break
+    if not replaced:
+        new_lines.append(line)
+
+for name, count in counts.items():
+    if count != 1:
+        print(f"FATAL: patch-sync-v3.py expected 1 match for {name} in {MAIN_C}, got {count}", file=sys.stderr)
+        sys.exit(1)
 
 with open(MAIN_C, 'w') as f:
     f.writelines(new_lines)
 
-print(f"Replaced kn_sync_read/write with v4 in {MAIN_C}")
+print(f"Replaced kn_sync_read/write (v4) and kn_sync_read_cpu/write_cpu in {MAIN_C}")
