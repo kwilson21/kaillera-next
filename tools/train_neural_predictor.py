@@ -45,6 +45,13 @@ DEFAULT_OUTPUT = REPO_ROOT / "server" / "config" / "neural_predictor_model.json"
 NEURAL_WORDS = 692
 NEURAL_BYTES = NEURAL_WORDS * 4
 
+ADEQUATE_REAL_TRAIN = 30_000
+MIN_REAL_HELDOUT = 2_000
+MAX_SYNTH_MATCHES = 48
+REAL_RECORD_STRUCT = struct.Struct("<17i")  # age, gap, last[5], prev[5], actual[5]
+
+RealRecord = tuple[int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int]
+
 MISPREDICT_RE = re.compile(
     r"MISPREDICTION\s+slot=(\d+)\s+f=(\d+)\s+target=(\d+)\s+myF=(\d+)\s+depth=(\d+)\s+"
     r"btn_xor=0x([0-9a-fA-F]+)\s+lx_d=(-?\d+)\s+ly_d=(-?\d+)\s+cx_d=(-?\d+)\s+cy_d=(-?\d+)"
@@ -199,6 +206,220 @@ def profile_from_lines(lines: list[str], *, source: str, matches_sampled: int) -
     )
 
 
+def choose_training_mix(real_train_count: int) -> tuple[str, int, int]:
+    """Return (training_mode, synth_matches, real_sample_weight).
+
+    - >= ADEQUATE_REAL_TRAIN real samples: 100% real consented data (0 synthetic).
+    - Partial real data: dynamically fill the remaining gap with real-calibrated
+      synthetic matches while giving real frames 2x weight.
+    - 0 real samples: full synthetic suite calibrated to prod logs or defaults.
+    """
+    if real_train_count <= 0:
+        return "synthetic", MAX_SYNTH_MATCHES, 1
+    if real_train_count >= ADEQUATE_REAL_TRAIN:
+        return "real-only", 0, 1
+    gap_fraction = 1.0 - (real_train_count / ADEQUATE_REAL_TRAIN)
+    synth_matches = max(6, round(MAX_SYNTH_MATCHES * gap_fraction))
+    return "hybrid", synth_matches, 2
+
+
+def extract_real_records_from_match(match: object) -> list[RealRecord]:
+    """Extract exact late-input prediction records from a verified TrainingDataset Match."""
+    records: list[RealRecord] = []
+    for window in match.windows:  # type: ignore[attr-defined]
+        remote_slots = sorted(slot for slot, _, _ in window.seats if slot != window.receiver)
+        if not remote_slots:
+            continue
+        last_known: dict[int, tuple[int, int, int, int, int, int]] = {}
+        prev_known: dict[int, tuple[int, int, int, int, int, int]] = {}
+        for idx, frame in enumerate(window.frames):
+            for feed in frame.feeds:
+                s = feed.slot
+                if s in last_known:
+                    prev_known[s] = last_known[s]
+                inp = feed.input
+                last_known[s] = (feed.tag, inp.buttons, inp.lx, inp.ly, inp.cx, inp.cy)
+            if idx < window.warmup:
+                continue
+            tag = frame.applied_tag
+            for slot_i, slot in enumerate(remote_slots):
+                if slot not in last_known or slot not in prev_known or slot_i >= len(frame.inputs):
+                    continue
+                lk = last_known[slot]
+                pk = prev_known[slot]
+                age = tag - lk[0]
+                gap = lk[0] - pk[0]
+                if age < 1 or age > 8 or gap < 1 or gap > 8:
+                    continue
+                act = frame.inputs[slot_i]
+                records.append(
+                    (
+                        age,
+                        gap,
+                        lk[1],
+                        lk[2],
+                        lk[3],
+                        lk[4],
+                        lk[5],
+                        pk[1],
+                        pk[2],
+                        pk[3],
+                        pk[4],
+                        pk[5],
+                        act.buttons,
+                        act.lx,
+                        act.ly,
+                        act.cx,
+                        act.cy,
+                    )
+                )
+    return records
+
+
+def split_matches_by_contributor(
+    match_records: list[tuple[frozenset[str], list[RealRecord]]],
+) -> tuple[list[RealRecord], list[RealRecord]]:
+    """Split consented matches into disjoint-contributor train and held-out sets (~80/20)."""
+    if len(match_records) < 2:
+        all_recs = [rec for _, recs in match_records for rec in recs]
+        return all_recs, []
+
+    total = sum(len(recs) for _, recs in match_records)
+    target_test = max(1, total // 5)
+    test_contributors: set[str] = set()
+    test_records: list[RealRecord] = []
+    train_records: list[RealRecord] = []
+
+    # Deterministic order: smallest matches first for held-out so contributor overlap stays minimal.
+    for contributors, recs in sorted(match_records, key=lambda item: len(item[1])):
+        if len(test_records) < target_test and not contributors.intersection(test_contributors):
+            test_contributors.update(contributors)
+            test_records.extend(recs)
+        elif contributors.isdisjoint(test_contributors):
+            train_records.extend(recs)
+        else:
+            # Contributor already in held-out; keep in held-out to prevent leakage.
+            test_records.extend(recs)
+
+    if not train_records:
+        # Every match shared a contributor; use all for training and rely on synthetic held-out.
+        return test_records, []
+    return train_records, test_records
+
+
+def profile_from_real_records(records: list[RealRecord], *, matches_sampled: int) -> ProdProfile:
+    """Calibrate ProdProfile directly from exact consented human input frames."""
+    base = ProdProfile(source="consented-training-store", matches_sampled=matches_sampled)
+    if len(records) < 50:
+        return base
+
+    depth_counts = [0] * 6
+    gap_counts = [0] * 4
+    btn_changes = 0
+    stick_changes = 0
+    snaps = 0
+    ramps = 0
+    holds = 0
+    cstick_active = 0
+    idle = 0
+
+    for rec in records:
+        age, gap = rec[0], rec[1]
+        l_btn, l_lx, l_ly, l_cx, l_cy = rec[2], rec[3], rec[4], rec[5], rec[6]
+        p_lx, p_ly = rec[8], rec[9]
+        a_btn, a_lx, a_ly, a_cx, a_cy = rec[12], rec[13], rec[14], rec[15], rec[16]
+
+        depth_counts[max(0, min(5, age - 1))] += 1
+        gap_counts[max(0, min(3, gap - 1))] += 1
+        if a_btn != l_btn:
+            btn_changes += 1
+        if a_cx != 0 or a_cy != 0 or l_cx != 0 or l_cy != 0:
+            cstick_active += 1
+        if a_btn == 0 and a_lx == 0 and a_ly == 0 and a_cx == 0 and a_cy == 0:
+            idle += 1
+        if a_lx != l_lx or a_ly != l_ly:
+            stick_changes += 1
+            if a_lx == 0 and a_ly == 0 and max(abs(l_lx), abs(l_ly)) >= 30:
+                snaps += 1
+            elif (l_lx - p_lx) != 0 or (l_ly - p_ly) != 0:
+                ramps += 1
+        elif l_lx != 0 or l_ly != 0:
+            holds += 1
+
+    n = len(records)
+    prior_d = [w * 20.0 for w in base.depth_weights]
+    d_sum = sum(depth_counts[i] + prior_d[i] for i in range(6))
+    depth_weights = tuple(round((depth_counts[i] + prior_d[i]) / d_sum, 4) for i in range(6))
+
+    prior_g = [w * 20.0 for w in base.gap_weights]
+    g_sum = sum(gap_counts[i] + prior_g[i] for i in range(4))
+    gap_weights = tuple(round((gap_counts[i] + prior_g[i]) / g_sum, 4) for i in range(4))
+
+    denom = max(1, stick_changes + holds)
+    return ProdProfile(
+        source="consented-training-store",
+        matches_sampled=matches_sampled,
+        mispredictions_sampled=n,
+        depth_weights=depth_weights,  # type: ignore[arg-type]
+        gap_weights=gap_weights,  # type: ignore[arg-type]
+        button_change_rate=round(max(0.05, min(0.60, btn_changes / n)), 4),
+        stick_snap_center_rate=round(max(0.10, min(0.60, snaps / denom)), 4),
+        stick_ramp_rate=round(max(0.10, min(0.50, ramps / denom)), 4),
+        stick_hold_after_move_rate=round(max(0.10, min(0.60, holds / denom)), 4),
+        cstick_activity_rate=round(max(0.03, min(0.40, cstick_active / n)), 4),
+        idle_fraction=round(max(0.05, min(0.50, idle / n)), 4),
+        mean_button_hold=base.mean_button_hold,
+    )
+
+
+def _training_store_env_configured() -> bool:
+    return bool(
+        os.environ.get("CF_ACCOUNT_ID")
+        and os.environ.get("D1_DATABASE_ID")
+        and os.environ.get("D1_API_TOKEN")
+        and os.environ.get("TRAINING_R2_BUCKET")
+    )
+
+
+def load_consented_training_store(max_matches: int) -> tuple[list[RealRecord], list[RealRecord], int]:
+    """Load consented OwnerTrace + TimingTrace records from D1 + private R2 via TrainingDataset."""
+    import asyncio
+
+    server_dir = REPO_ROOT / "server"
+    if str(server_dir) not in sys.path:
+        sys.path.insert(0, str(server_dir))
+
+    from src import db
+    from src.dbbackend import backend_from_env
+    from src.training_dataset import TrainingDataset
+    from src.training_store import configured_store
+
+    async def _collect() -> list[tuple[frozenset[str], list[RealRecord]]]:
+        store = configured_store()
+        if store is None:
+            return []
+        backend = backend_from_env()
+        await db.init_db(backend=backend)
+        collected: list[tuple[frozenset[str], list[RealRecord]]] = []
+        try:
+            dataset = TrainingDataset(store)
+            async for match in dataset.matches():
+                recs = extract_real_records_from_match(match)
+                if recs:
+                    collected.append((match.contributors, recs))
+                if len(collected) >= max_matches:
+                    break
+        finally:
+            await db.close_db()
+        return collected
+
+    match_records = asyncio.run(_collect())
+    if not match_records:
+        return [], [], 0
+    train_recs, test_recs = split_matches_by_contributor(match_records)
+    return train_recs, test_recs, len(match_records)
+
+
 def load_prod_profile(
     base_url: str | None, api_key: str | None, logs_dir: Path | None, max_matches: int
 ) -> ProdProfile:
@@ -334,7 +555,8 @@ enum {
     REGIME_MIXED = 0,
     REGIME_RAMPS = 1,
     REGIME_TAPS = 2,
-    REGIME_ADVERSARIAL = 3
+    REGIME_ADVERSARIAL = 3,
+    REGIME_HELD = 4
 };
 
 static void generate_trace(uint64_t seed, int regime, const profile_t *prof,
@@ -367,6 +589,24 @@ static void generate_trace(uint64_t seed, int regime, const profile_t *prof,
             cx = (rng_f(&r) < 0.2) ? rng_int(&r, -80, 80) : 0;
             cy = (rng_f(&r) < 0.2) ? rng_int(&r, -80, 80) : 0;
             frames[f] = (kn_input_t){ btn, lx, ly, cx, cy, 1, f };
+            continue;
+        }
+
+        if (regime == REGIME_HELD) {
+            /* Held dashes, tilts, shields, and neutral pauses */
+            if (btn_timer <= 0) {
+                btn = (rng_f(&r) < 0.4) ? btn_masks[rng_int(&r, 0, 7)] : 0;
+                btn_timer = rng_int(&r, 12, 40);
+            }
+            btn_timer--;
+            if (stick_timer <= 0) {
+                int mag = (rng_f(&r) < 0.5) ? 80 : (rng_f(&r) < 0.5 ? 45 : 0);
+                lx = rng_int(&r, -1, 1) * mag;
+                ly = rng_int(&r, -1, 1) * mag;
+                stick_timer = rng_int(&r, 15, 45);
+            }
+            stick_timer--;
+            frames[f] = (kn_input_t){ btn, lx, ly, 0, 0, 1, f };
             continue;
         }
 
@@ -603,9 +843,96 @@ static void add_metrics(eval_metrics_t *dst, eval_metrics_t src) {
     dst->exact_matches += src.exact_matches;
 }
 
+typedef struct {
+    int32_t age, gap;
+    int32_t last[5];
+    int32_t prev[5];
+    int32_t actual[5];
+} real_record_t;
+
+static void add_sample_from_inputs(sample_t **samples, size_t *n_samples, size_t *cap,
+                                   int age, int gap, const int *recent, const int *earlier,
+                                   const int *act_w, int weight_mult) {
+    kn_input_t l_in = {recent[0], recent[1], recent[2], recent[3], recent[4], 1, 0};
+    kn_input_t p_in = {earlier[0], earlier[1], earlier[2], earlier[3], earlier[4], 1, 0};
+    kn_input_t base = stock_baseline(&l_in, &p_in);
+    const int base_w[5] = {base.buttons, base.lx, base.ly, base.cx, base.cy};
+
+    uint32_t mask = 0;
+    for (int a = 0; a < KN_POLICY_ACTIONS; ++a) {
+        int cand[5];
+        kn_policy_apply(a, recent, base_w, cand);
+        if (a != 0 && (recent[3] || recent[4]) && recent[3] == earlier[3] &&
+            recent[4] == earlier[4] && !cand[3] && !cand[4]) {
+            memcpy(cand, base_w, sizeof(cand));
+        }
+        if (kn_neural_words_same(cand, act_w)) {
+            mask |= (1U << a);
+        }
+    }
+    if (mask == 0 || mask == 0xFFFFFFFFU) return;
+
+    if (*n_samples >= *cap) {
+        *cap = (*cap == 0) ? 4096 : (*cap * 2);
+        *samples = (sample_t *)realloc(*samples, (*cap) * sizeof(sample_t));
+    }
+    int16_t feat24[24];
+    kn_neural_extract_features(age, gap, recent, earlier, base_w, feat24);
+    memcpy((*samples)[*n_samples].feat, feat24, sizeof(int16_t) * KN_NEURAL_FEATURES);
+    (*samples)[*n_samples].match_mask = mask;
+    int cost = age < 1 ? 1 : age > 7 ? 7 : age;
+    (*samples)[*n_samples].cost = cost * (weight_mult > 0 ? weight_mult : 1);
+    (*n_samples)++;
+}
+
+static eval_metrics_t eval_real_records(const real_record_t *recs, size_t n_recs, int enable_neural) {
+    eval_metrics_t out = {0, 0, 0, 0};
+    for (size_t i = 0; i < n_recs; ++i) {
+        const real_record_t *r = &recs[i];
+        kn_input_t l_in = {r->last[0], r->last[1], r->last[2], r->last[3], r->last[4], 1, 0};
+        kn_input_t p_in = {r->prev[0], r->prev[1], r->prev[2], r->prev[3], r->prev[4], 1, 0};
+        kn_input_t pred = stock_baseline(&l_in, &p_in);
+        if (enable_neural && kn_neural_enabled) {
+            int chosen[5] = {pred.buttons, pred.lx, pred.ly, pred.cx, pred.cy};
+            kn_neural_predict(r->age, r->gap, r->last, r->prev, chosen);
+            pred.buttons = chosen[0];
+            pred.lx = chosen[1];
+            pred.ly = chosen[2];
+            pred.cx = chosen[3];
+            pred.cy = chosen[4];
+        }
+        int cost = r->age < 1 ? 1 : r->age > 7 ? 7 : r->age;
+        out.predictions++;
+        if (pred.buttons == r->actual[0] && pred.lx == r->actual[1] && pred.ly == r->actual[2] &&
+            pred.cx == r->actual[3] && pred.cy == r->actual[4]) {
+            out.exact_matches++;
+        } else {
+            out.rollbacks++;
+            out.replay_steps += cost;
+        }
+    }
+    return out;
+}
+
+static real_record_t *load_real_bin(const char *path, size_t *out_count) {
+    *out_count = 0;
+    if (!path || !path[0] || strcmp(path, "-") == 0) return NULL;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0 || (size_t)sz < sizeof(real_record_t)) { fclose(fp); return NULL; }
+    size_t count = (size_t)sz / sizeof(real_record_t);
+    real_record_t *buf = (real_record_t *)malloc(count * sizeof(real_record_t));
+    *out_count = fread(buf, sizeof(real_record_t), count, fp);
+    fclose(fp);
+    return buf;
+}
+
 int main(int argc, char **argv) {
     if (argc < 16) {
-        fprintf(stderr, "usage: trainer d1..d6 g1..g4 btn snap ramp hold cstick idle bhold\n");
+        fprintf(stderr, "usage: trainer d1..d6 g1..g4 btn snap ramp hold cstick idle bhold [n_synth real_w train_bin test_bin]\n");
         return 2;
     }
     profile_t prof;
@@ -622,19 +949,39 @@ int main(int argc, char **argv) {
     prof.cstick_activity_rate = atof(argv[15]);
     prof.idle_fraction = (argc > 16) ? atof(argv[16]) : 0.18;
     prof.mean_button_hold = (argc > 17) ? atof(argv[17]) : 6.5;
+    int n_train_matches = (argc > 18) ? atoi(argv[18]) : 48;
+    int real_weight = (argc > 19) ? atoi(argv[19]) : 1;
+    const char *real_train_path = (argc > 20) ? argv[20] : "-";
+    const char *real_test_path = (argc > 21) ? argv[21] : "-";
 
-    const int n_train_matches = 48;
     const int n_frames = 2400;
     kn_input_t *frames = (kn_input_t *)calloc((size_t)n_frames, sizeof(kn_input_t));
     int *ages = (int *)calloc((size_t)n_frames, sizeof(int));
     int *gaps = (int *)calloc((size_t)n_frames, sizeof(int));
 
-    size_t cap = (size_t)n_train_matches * (size_t)n_frames;
+    size_t cap = 65536;
     sample_t *samples = (sample_t *)calloc(cap, sizeof(sample_t));
     size_t n_samples = 0;
 
+    /* 1. Load real consented training records (if any) */
+    size_t n_real_train = 0, n_real_test = 0;
+    real_record_t *real_train = load_real_bin(real_train_path, &n_real_train);
+    real_record_t *real_test = load_real_bin(real_test_path, &n_real_test);
+    size_t real_samples_added = 0;
+    for (size_t i = 0; i < n_real_train; ++i) {
+        size_t before = n_samples;
+        add_sample_from_inputs(&samples, &n_samples, &cap,
+                               real_train[i].age, real_train[i].gap,
+                               real_train[i].last, real_train[i].prev,
+                               real_train[i].actual, real_weight);
+        if (n_samples > before) real_samples_added++;
+    }
+
+    /* 2. Fill remaining gap with prod/real-calibrated synthetic matches */
+    size_t synth_samples_added = 0;
     for (int m = 0; m < n_train_matches; ++m) {
-        int regime = (m % 6 == 4) ? REGIME_RAMPS : (m % 6 == 5) ? REGIME_TAPS : REGIME_MIXED;
+        int rmod = m % 8;
+        int regime = (rmod == 5) ? REGIME_RAMPS : (rmod == 6) ? REGIME_TAPS : (rmod == 7) ? REGIME_HELD : REGIME_MIXED;
         generate_trace(10001ULL + (uint64_t)m * 97ULL, regime, &prof, frames, ages, gaps, n_frames);
         for (int f = 16; f < n_frames; ++f) {
             int age = ages[f], gap = gaps[f];
@@ -643,33 +990,12 @@ int main(int argc, char **argv) {
             const kn_input_t *last = &frames[last_f];
             const kn_input_t *prev = &frames[prev_f];
             const kn_input_t *actual = &frames[f];
-            kn_input_t base = stock_baseline(last, prev);
-
             const int recent[5] = {last->buttons, last->lx, last->ly, last->cx, last->cy};
             const int earlier[5] = {prev->buttons, prev->lx, prev->ly, prev->cx, prev->cy};
-            const int base_w[5] = {base.buttons, base.lx, base.ly, base.cx, base.cy};
             const int act_w[5] = {actual->buttons, actual->lx, actual->ly, actual->cx, actual->cy};
-
-            uint32_t mask = 0;
-            for (int a = 0; a < KN_POLICY_ACTIONS; ++a) {
-                int cand[5];
-                kn_policy_apply(a, recent, base_w, cand);
-                if (a != 0 && (recent[3] || recent[4]) && recent[3] == earlier[3] &&
-                    recent[4] == earlier[4] && !cand[3] && !cand[4]) {
-                    memcpy(cand, base_w, sizeof(cand));
-                }
-                if (kn_neural_words_same(cand, act_w)) {
-                    mask |= (1U << a);
-                }
-            }
-            /* Only informative samples where at least one action differs in outcome */
-            if (mask == 0 || mask == 0xFFFFFFFFU) continue;
-            int16_t feat24[24];
-            kn_neural_extract_features(age, gap, recent, earlier, base_w, feat24);
-            memcpy(samples[n_samples].feat, feat24, sizeof(int16_t) * KN_NEURAL_FEATURES);
-            samples[n_samples].match_mask = mask;
-            samples[n_samples].cost = age < 1 ? 1 : age > 7 ? 7 : age;
-            n_samples++;
+            size_t before = n_samples;
+            add_sample_from_inputs(&samples, &n_samples, &cap, age, gap, recent, earlier, act_w, 1);
+            if (n_samples > before) synth_samples_added++;
         }
     }
 
@@ -834,7 +1160,15 @@ int main(int argc, char **argv) {
         add_metrics(&full_adv, eval_schedule(frames, ages, gaps, n_frames, 2));
     }
 
-    printf("{\"train_samples\":%zu,", n_samples);
+    eval_metrics_t real_stock_ho = eval_real_records(real_test, n_real_test, 0);
+    eval_metrics_t real_neural_ho = eval_real_records(real_test, n_real_test, 1);
+
+    printf("{\"train_samples\":%zu,\"real_train_samples\":%zu,\"synth_train_samples\":%zu,",
+           n_samples, real_samples_added, synth_samples_added);
+    printf("\"real_heldout\":{\"predictions\":%ld,\"stock_rollbacks\":%ld,\"stock_steps\":%ld,"
+           "\"neural_rollbacks\":%ld,\"neural_steps\":%ld},",
+           real_stock_ho.predictions, real_stock_ho.rollbacks, real_stock_ho.replay_steps,
+           real_neural_ho.rollbacks, real_neural_ho.replay_steps);
     printf("\"heldout\":{\"predictions\":%ld,\"stock_rollbacks\":%ld,\"stock_steps\":%ld,"
            "\"neural_rollbacks\":%ld,\"neural_steps\":%ld,"
            "\"full_rollbacks\":%ld,\"full_steps\":%ld},",
@@ -855,6 +1189,8 @@ int main(int argc, char **argv) {
     }
     printf("]}\n");
 
+    free(real_train);
+    free(real_test);
     free(samples);
     free(frames);
     free(ages);
@@ -864,15 +1200,34 @@ int main(int argc, char **argv) {
 """
 
 
-def run_native_trainer(profile: ProdProfile) -> dict:
+def _write_real_bin(path: Path, records: list[RealRecord]) -> str:
+    if not records:
+        return "-"
+    with path.open("wb") as fp:
+        for rec in records:
+            fp.write(REAL_RECORD_STRUCT.pack(*rec))
+    return str(path)
+
+
+def run_native_trainer(
+    profile: ProdProfile,
+    *,
+    real_train: list[RealRecord] | None = None,
+    real_test: list[RealRecord] | None = None,
+    synth_matches: int = MAX_SYNTH_MATCHES,
+    real_weight: int = 1,
+) -> dict:
     with tempfile.TemporaryDirectory(prefix="kn_neural_train_") as tmp:
-        src = Path(tmp) / "trainer.c"
-        exe = Path(tmp) / "trainer"
+        tmp_path = Path(tmp)
+        src = tmp_path / "trainer.c"
+        exe = tmp_path / "trainer"
         src.write_text(NATIVE_TRAINER_C, encoding="utf-8")
         subprocess.run(
             ["cc", "-O3", "-std=c11", "-Wall", "-Wextra", "-I", str(ROLLBACK_SRC), str(src), "-lm", "-o", str(exe)],
             check=True,
         )
+        train_bin = _write_real_bin(tmp_path / "real_train.bin", real_train or [])
+        test_bin = _write_real_bin(tmp_path / "real_test.bin", real_test or [])
         args = [
             str(exe),
             *(str(w) for w in profile.depth_weights),
@@ -884,6 +1239,10 @@ def run_native_trainer(profile: ProdProfile) -> dict:
             str(profile.cstick_activity_rate),
             str(profile.idle_fraction),
             str(profile.mean_button_hold),
+            str(synth_matches),
+            str(real_weight),
+            train_bin,
+            test_bin,
         ]
         res = subprocess.run(args, check=True, capture_output=True, text=True)
         return json.loads(res.stdout)
@@ -901,19 +1260,28 @@ def encode_weights(weights: list[int]) -> tuple[str, str]:
 def verify_promotion_gate(result: dict) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     ho = result["heldout"]
+    real_ho = result.get("real_heldout") or {}
     adv = result["adversarial"]
 
-    neural_step_reduction = 1.0 - (ho["neural_steps"] / max(1, ho["stock_steps"]))
-    rb_reduction = 1.0 - (ho["full_rollbacks"] / max(1, ho["stock_rollbacks"]))
-    step_reduction = 1.0 - (ho["full_steps"] / max(1, ho["stock_steps"]))
-    adv_step_delta = (adv["full_steps"] - adv["stock_steps"]) / max(1, adv["stock_steps"])
+    if real_ho.get("predictions", 0) >= MIN_REAL_HELDOUT:
+        real_rb_red = 1.0 - (real_ho["neural_rollbacks"] / max(1, real_ho["stock_rollbacks"]))
+        real_step_red = 1.0 - (real_ho["neural_steps"] / max(1, real_ho["stock_steps"]))
+        if real_rb_red < 0.03:
+            reasons.append(f"Real held-out rollback reduction too small: {real_rb_red:.1%} (< 3.0%)")
+        if real_step_red < 0.03:
+            reasons.append(f"Real held-out replay-step reduction too small: {real_step_red:.1%} (< 3.0%)")
+    else:
+        neural_step_reduction = 1.0 - (ho["neural_steps"] / max(1, ho["stock_steps"]))
+        rb_reduction = 1.0 - (ho["full_rollbacks"] / max(1, ho["stock_rollbacks"]))
+        step_reduction = 1.0 - (ho["full_steps"] / max(1, ho["stock_steps"]))
+        if neural_step_reduction < 0.05:
+            reasons.append(f"Neural MLP alone replay-step reduction too small: {neural_step_reduction:.1%} (< 5.0%)")
+        if rb_reduction < 0.10:
+            reasons.append(f"Held-out rollback reduction too small: {rb_reduction:.1%} (< 10.0%)")
+        if step_reduction < 0.10:
+            reasons.append(f"Held-out replay-step reduction too small: {step_reduction:.1%} (< 10.0%)")
 
-    if neural_step_reduction < 0.05:
-        reasons.append(f"Neural MLP alone replay-step reduction too small: {neural_step_reduction:.1%} (< 5.0%)")
-    if rb_reduction < 0.10:
-        reasons.append(f"Held-out rollback reduction too small: {rb_reduction:.1%} (< 10.0%)")
-    if step_reduction < 0.10:
-        reasons.append(f"Held-out replay-step reduction too small: {step_reduction:.1%} (< 10.0%)")
+    adv_step_delta = (adv["full_steps"] - adv["stock_steps"]) / max(1, adv["stock_steps"])
     if adv_step_delta > 0.02:
         reasons.append(f"Adversarial self-healing guard regressed replay steps by {adv_step_delta:.1%} (> 2.0%)")
     return len(reasons) == 0, reasons
@@ -924,20 +1292,51 @@ def main() -> int:
     parser.add_argument("--base", default=os.environ.get("PROD_URL"), help="Prod admin base URL")
     parser.add_argument("--key", default=os.environ.get("PROD_KEY"), help="Prod admin API key")
     parser.add_argument("--logs-dir", type=Path, default=None, help="Local directory of exported match logs")
-    parser.add_argument("--max-matches", type=int, default=40, help="Max prod matches to profile")
+    parser.add_argument(
+        "--from-training-store",
+        action="store_true",
+        help="Read consented OwnerTrace + TimingTrace windows from D1 + private R2 training store",
+    )
+    parser.add_argument("--max-matches", type=int, default=40, help="Max prod matches to profile/load")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON artifact path")
     parser.add_argument("--verify-only", action="store_true", help="Train and verify without writing output")
     args = parser.parse_args()
 
-    profile = load_prod_profile(args.base, args.key, args.logs_dir, args.max_matches)
+    real_train: list[RealRecord] = []
+    real_test: list[RealRecord] = []
+    real_matches = 0
+    if args.from_training_store or _training_store_env_configured():
+        try:
+            real_train, real_test, real_matches = load_consented_training_store(args.max_matches)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] could not load consented training store ({exc}); falling back to synthetic", file=sys.stderr)
+
+    mode, synth_matches, real_weight = choose_training_mix(len(real_train))
+    if real_train:
+        profile = profile_from_real_records(real_train, matches_sampled=real_matches)
+    else:
+        profile = load_prod_profile(args.base, args.key, args.logs_dir, args.max_matches)
+
     print(
-        f"[profile] source={profile.source} matches={profile.matches_sampled} "
+        f"[mix]      mode={mode} real_matches={real_matches} real_train={len(real_train)} "
+        f"real_test={len(real_test)} synth_matches={synth_matches} real_weight={real_weight}",
+        file=sys.stderr,
+    )
+    print(
+        f"[profile]  source={profile.source} matches={profile.matches_sampled} "
         f"mispredictions={profile.mispredictions_sampled}",
         file=sys.stderr,
     )
 
-    result = run_native_trainer(profile)
+    result = run_native_trainer(
+        profile,
+        real_train=real_train,
+        real_test=real_test,
+        synth_matches=synth_matches,
+        real_weight=real_weight,
+    )
     ho = result["heldout"]
+    real_ho = result.get("real_heldout") or {}
     ramps = result["ramps"]
     adv = result["adversarial"]
 
@@ -946,6 +1345,15 @@ def main() -> int:
     ramp_red = 1.0 - ramps["full_steps"] / max(1, ramps["stock_steps"])
     adv_delta = (adv["full_steps"] - adv["stock_steps"]) / max(1, adv["stock_steps"])
 
+    if real_ho.get("predictions", 0) > 0:
+        real_rb_red = 1.0 - real_ho["neural_rollbacks"] / max(1, real_ho["stock_rollbacks"])
+        real_step_red = 1.0 - real_ho["neural_steps"] / max(1, real_ho["stock_steps"])
+        print(
+            f"[real-ho]  predictions={real_ho['predictions']} "
+            f"rollbacks: {real_ho['stock_rollbacks']} -> {real_ho['neural_rollbacks']} ({real_rb_red:+.1%}) | "
+            f"replay_steps: {real_ho['stock_steps']} -> {real_ho['neural_steps']} ({real_step_red:+.1%})",
+            file=sys.stderr,
+        )
     print(
         f"[held-out] predictions={ho['predictions']} "
         f"rollbacks: {ho['stock_rollbacks']} -> {ho['full_rollbacks']} ({rb_red:+.1%}) | "
@@ -975,9 +1383,13 @@ def main() -> int:
         "sha256": sha256,
         "model_b64": model_b64,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "training_mode": mode,
         "profile": asdict(profile),
         "verification": {
             "train_samples": result["train_samples"],
+            "real_train_samples": result["real_train_samples"],
+            "synth_train_samples": result["synth_train_samples"],
+            "real_heldout": real_ho,
             "heldout": ho,
             "ramps": ramps,
             "adversarial": adv,

@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Paired A/B benchmark on the actual C rollback engine (`build/kn_rollback/kn_rollback.c`).
+"""Head-to-head A/B/C benchmark on the actual C rollback engine (`build/kn_rollback/kn_rollback.c`).
 
 Compiles the real `kn_rollback.c` against a deterministic checksummed stand-in
-core (so every finalized frame's applied controller inputs are hashed into RDRAM
-state) and runs paired matches comparing:
-  - Arm A (Stock):  dead-reckoning (`kn_neural_enabled = 0`)
-  - Arm B (Neural): committed `server/config/neural_predictor_model.json` +
-                    self-healing online guard + cost-aware stick specialist
+core (hashing every finalized frame's applied controller inputs into state) and
+compares three predictors on identical seeds & WAN arrival schedules:
+  1. Repeat-Last: original GGPO repeat-last (`p = last_known`, no stick extrapolation)
+  2. Stock:       current default dead-reckoning (`2*last - prev` clamped to [-83, 83])
+  3. Neural+Cost: committed `server/config/neural_predictor_model.json` +
+                  `kn_neural_prediction.h` + `kn_cost_prediction.h`
 
-Verifies 100% finalized-state determinism against an on-time zero-lag oracle
-and prints real rollback counts, actual replay steps executed, exact prediction
-accuracy, max rollback depth, and per-match overhead.
+Verifies 100% finalized-state determinism against a zero-lag on-time oracle.
 """
 
 from __future__ import annotations
@@ -34,7 +33,6 @@ BENCH_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "kn_rollback.h"
 
@@ -62,7 +60,6 @@ bool retro_unserialize(const void *data, size_t size) {
     return true;
 }
 void retro_run(void) {
-    /* Mix all 2 players' applied inputs into the deterministic state hash */
     uint64_t h = g_state.state_hash ^ 0x9e3779b97f4a7c15ULL;
     h = (h ^ (uint64_t)(uint32_t)g_state.frame) * 1099511628211ULL;
     for (int s = 0; s < 2; ++s) {
@@ -110,7 +107,6 @@ void kn_normalize_event_queue(void) {}
 uint_fast8_t softfloat_roundingMode = 0;
 uint_fast8_t softfloat_exceptionFlags = 0;
 
-/* External symbols from kn_rollback.c / kn_neural_prediction.h */
 extern int32_t *kn_neural_predictor_buffer(void);
 extern int kn_configure_neural_predictor(int words);
 extern int kn_get_rollback_count(void);
@@ -142,8 +138,6 @@ static void gen_workload(uint64_t seed, int regime, frame_in_t *in, int *arrive_
     static const int masks[] = { 1, 2, 4, 8, 16, 32, 3, 5 };
 
     for (int f = 0; f < n; ++f) {
-        /* Frame 0 activates the remote slot on-time; last 10 frames are zeroed on-time
-         * so all arms finalize the exact same inputs by the end of the match. */
         if (f == 0) {
             arrive_frame[0] = delay;
         } else if (f >= n - 10) {
@@ -159,7 +153,7 @@ static void gen_workload(uint64_t seed, int regime, frame_in_t *in, int *arrive_
             if (arrive_frame[f] > f + delay + 5) arrive_frame[f] = f + delay + 5;
         }
 
-        if (regime == 3) {
+        if (regime == 4) {
             /* Adversarial erratic direction-flipping stick */
             if (f % 2 == 0) {
                 lx = clamp83(lx + rng_int(&r, -25, 25));
@@ -172,6 +166,24 @@ static void gen_workload(uint64_t seed, int regime, frame_in_t *in, int *arrive_
             cx = rng_f(&r) < 0.2 ? rng_int(&r, -80, 80) : 0;
             cy = rng_f(&r) < 0.2 ? rng_int(&r, -80, 80) : 0;
             in[f] = (frame_in_t){ btn, lx, ly, cx, cy };
+            continue;
+        }
+
+        if (regime == 3) {
+            /* Held inputs + neutral pauses + occasional dash/shield changes */
+            if (bt <= 0) {
+                btn = (rng_f(&r) < 0.4) ? masks[rng_int(&r, 0, 7)] : 0;
+                bt = rng_int(&r, 12, 40);
+            }
+            bt--;
+            if (st <= 0) {
+                int mag = (rng_f(&r) < 0.5) ? 80 : (rng_f(&r) < 0.5 ? 45 : 0);
+                lx = rng_int(&r, -1, 1) * mag;
+                ly = rng_int(&r, -1, 1) * mag;
+                st = rng_int(&r, 15, 45);
+            }
+            st--;
+            in[f] = (frame_in_t){ btn, lx, ly, 0, 0 };
             continue;
         }
 
@@ -235,14 +247,12 @@ typedef struct {
     long replay_steps;
     long predictions;
     long correct;
-    int max_depth;
-    long failed;
     uint64_t final_hash;
-    double elapsed_ms;
 } run_res_t;
 
+/* mode: 0 = stock dead-reckoning, 1 = neural+cost (committed model), 2 = pure repeat-last */
 static run_res_t run_match(const frame_in_t *remote, const int *arrive, int n_frames, int delay,
-                           const int32_t *weights, int enable_neural, int oracle_on_time) {
+                           const int32_t *weights, int mode, int oracle_on_time) {
     g_state.state_hash = 14695981039346656037ULL;
     g_state.frame = 0;
     memset(g_cur_ctrl, 0, sizeof(g_cur_ctrl));
@@ -251,17 +261,22 @@ static run_res_t run_match(const frame_in_t *remote, const int *arrive, int n_fr
 
     kn_rollback_init(12, delay, 0, 2);
     kn_set_true_rollback(1);
-    if (enable_neural && weights) {
+    if (mode == 1 && weights) {
         memcpy(kn_neural_predictor_buffer(), weights, 692 * sizeof(int32_t));
+        kn_configure_neural_predictor(692);
+    } else if (mode == 2) {
+        /* Pure repeat-last policy: force action 5 (main=hold-last [1], C-stick=hold-last [1<<2], buttons=keep [0]).
+         * Note: in origin/main kn_rollback.c, kn_neural_predict runs before kn_cost_predict; here we disable
+         * cost motion by setting action 5 bias = 50000 and running with a separate repeat-last binary below. */
+        int32_t rl[692] = {0};
+        rl[12 * 23 + 32 * 12 + 5] = 50000;
+        memcpy(kn_neural_predictor_buffer(), rl, sizeof(rl));
         kn_configure_neural_predictor(692);
     } else {
         kn_configure_neural_predictor(0);
     }
 
     int next_feed = 0;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
     int total_ticks = n_frames + delay;
     for (int f = 0; f < total_ticks; ++f) {
         if (oracle_on_time) {
@@ -276,7 +291,6 @@ static run_res_t run_match(const frame_in_t *remote, const int *arrive, int n_fr
                 next_feed++;
             }
         }
-        /* Flush any pending rollback replay */
         int safety = 0;
         while (safety++ < 32) {
             g_in_replay = 1;
@@ -302,16 +316,12 @@ static run_res_t run_match(const frame_in_t *remote, const int *arrive, int n_fr
         }
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &t1);
     run_res_t r = {
         kn_get_rollback_count(),
         g_replay_steps_executed,
         kn_get_prediction_count(),
         kn_get_correct_predictions(),
-        kn_get_max_depth(),
-        kn_get_failed_rollbacks(),
         g_state.state_hash,
-        (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6,
     };
     kn_rollback_shutdown();
     return r;
@@ -330,38 +340,39 @@ int main(int argc, char **argv) {
     frame_in_t *remote = calloc(n_frames, sizeof(frame_in_t));
     int *arrive = calloc(n_frames, sizeof(int));
 
-    const char *names[] = { "mixed_smash", "smooth_ramps", "button_taps", "adversarial" };
-    const int counts[] = { 12, 6, 6, 6 };
+    const char *names[] = { "mixed_smash", "smooth_ramps", "button_taps", "held_inputs", "adversarial" };
+    const int counts[] = { 12, 6, 6, 6, 6 };
 
     printf("{\"workloads\":{");
-    for (int reg = 0; reg < 4; ++reg) {
-        long s_rb = 0, s_st = 0, s_pr = 0, s_co = 0, s_fa = 0;
-        long n_rb = 0, n_st = 0, n_pr = 0, n_co = 0, n_fa = 0;
-        int s_md = 0, n_md = 0, det_ok = 0;
-        double s_ms = 0, n_ms = 0;
+    for (int reg = 0; reg < 5; ++reg) {
+        long rl_rb = 0, rl_st = 0, rl_pr = 0, rl_co = 0;
+        long st_rb = 0, st_st = 0, st_pr = 0, st_co = 0;
+        long nn_rb = 0, nn_st = 0, nn_pr = 0, nn_co = 0;
+        int det_ok = 0;
 
         for (int i = 0; i < counts[reg]; ++i) {
             uint64_t seed = 50001ULL + (uint64_t)reg * 1000ULL + (uint64_t)i * 37ULL;
             gen_workload(seed, reg, remote, arrive, n_frames, delay);
             run_res_t oracle = run_match(remote, arrive, n_frames, delay, NULL, 0, 1);
+            run_res_t rlast  = run_match(remote, arrive, n_frames, delay, NULL, 2, 0);
             run_res_t stock  = run_match(remote, arrive, n_frames, delay, NULL, 0, 0);
             run_res_t neural = run_match(remote, arrive, n_frames, delay, weights, 1, 0);
 
-            if (stock.final_hash == oracle.final_hash && neural.final_hash == oracle.final_hash) det_ok++;
-            else if (i == 0) fprintf(stderr, "  [det reg=%d] oracle=%llx stock=%llx(fail=%ld) neural=%llx(fail=%ld)\n",
-                reg, (unsigned long long)oracle.final_hash, (unsigned long long)stock.final_hash, stock.failed,
-                (unsigned long long)neural.final_hash, neural.failed);
-            s_rb += stock.rollbacks; s_st += stock.replay_steps; s_pr += stock.predictions; s_co += stock.correct; s_fa += stock.failed; s_ms += stock.elapsed_ms;
-            if (stock.max_depth > s_md) s_md = stock.max_depth;
-            n_rb += neural.rollbacks; n_st += neural.replay_steps; n_pr += neural.predictions; n_co += neural.correct; n_fa += neural.failed; n_ms += neural.elapsed_ms;
-            if (neural.max_depth > n_md) n_md = neural.max_depth;
+            if (rlast.final_hash == oracle.final_hash &&
+                stock.final_hash == oracle.final_hash &&
+                neural.final_hash == oracle.final_hash) det_ok++;
+            rl_rb += rlast.rollbacks; rl_st += rlast.replay_steps; rl_pr += rlast.predictions; rl_co += rlast.correct;
+            st_rb += stock.rollbacks; st_st += stock.replay_steps; st_pr += stock.predictions; st_co += stock.correct;
+            nn_rb += neural.rollbacks; nn_st += neural.replay_steps; nn_pr += neural.predictions; nn_co += neural.correct;
         }
         printf("%s\"%s\":{\"matches\":%d,\"determinism_ok\":%d,"
-               "\"stock\":{\"rollbacks\":%ld,\"replay_steps\":%ld,\"predictions\":%ld,\"correct\":%ld,\"max_depth\":%d,\"failed\":%ld,\"ms\":%.2f},"
-               "\"neural\":{\"rollbacks\":%ld,\"replay_steps\":%ld,\"predictions\":%ld,\"correct\":%ld,\"max_depth\":%d,\"failed\":%ld,\"ms\":%.2f}}",
+               "\"repeat_last\":{\"rollbacks\":%ld,\"replay_steps\":%ld,\"predictions\":%ld,\"correct\":%ld},"
+               "\"stock\":{\"rollbacks\":%ld,\"replay_steps\":%ld,\"predictions\":%ld,\"correct\":%ld},"
+               "\"neural\":{\"rollbacks\":%ld,\"replay_steps\":%ld,\"predictions\":%ld,\"correct\":%ld}}",
                reg ? "," : "", names[reg], counts[reg], det_ok,
-               s_rb, s_st, s_pr, s_co, s_md, s_fa, s_ms,
-               n_rb, n_st, n_pr, n_co, n_md, n_fa, n_ms);
+               rl_rb, rl_st, rl_pr, rl_co,
+               st_rb, st_st, st_pr, st_co,
+               nn_rb, nn_st, nn_pr, nn_co);
     }
     printf("}}\n");
     free(remote);
@@ -371,12 +382,7 @@ int main(int argc, char **argv) {
 """
 
 
-def main() -> int:
-    artifact = json.loads(MODEL_PATH.read_text(encoding="utf-8"))
-    raw = base64.b64decode(artifact["model_b64"], validate=True)
-    if len(raw) != 692 * 4:
-        raise RuntimeError(f"Invalid model byte length: {len(raw)}")
-
+def _compile_and_run(raw_weights: bytes, *, strip_cost: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix="kn_bench_") as tmp:
         tmp_path = Path(tmp)
         src_dir = tmp_path / "src"
@@ -391,7 +397,28 @@ def main() -> int:
         ):
             shutil.copy(ROLLBACK_SRC / name, src_dir / name)
 
-        # inject-rb-probes.py declares rb_log before first use (same as build.sh)
+        # Enable the __EMSCRIPTEN__ predictor hooks natively by defining a stub EMSCRIPTEN_KEEPALIVE
+        rb_c = (src_dir / "kn_rollback.c").read_text(encoding="utf-8")
+        rb_c = "#define EMSCRIPTEN_KEEPALIVE\n" + rb_c
+        rb_c = rb_c.replace("#ifdef __EMSCRIPTEN__\n#include <emscripten.h>", "#if 1")
+        rb_c = rb_c.replace("#elif defined(__EMSCRIPTEN__)", "#elif 1")
+        rb_c = rb_c.replace(
+            '#ifdef __EMSCRIPTEN__\n#include "kn_cost_prediction.h"', '#if 1\n#include "kn_cost_prediction.h"'
+        )
+        rb_c = rb_c.replace("#ifdef __EMSCRIPTEN__\n    kn_cost_history", "#if 1\n    kn_cost_history")
+        rb_c = rb_c.replace(
+            "#ifdef __EMSCRIPTEN__\n    memset(rb.stick_prediction", "#if 1\n    memset(rb.stick_prediction"
+        )
+        rb_c = rb_c.replace(
+            "#ifdef __EMSCRIPTEN__\n    memset(&rb.stick_prediction", "#if 1\n    memset(&rb.stick_prediction"
+        )
+        rb_c = rb_c.replace(
+            "#ifdef __EMSCRIPTEN__\n        if (kn_neural_enabled)", "#if 1\n        if (kn_neural_enabled)"
+        )
+        if strip_cost:
+            rb_c = rb_c.replace("kn_cost_predict(&rb.stick_prediction[s], tag, last, previous, old, &p);", "")
+        (src_dir / "kn_rollback.c").write_text(rb_c, encoding="utf-8")
+
         subprocess.run(
             ["python3", str(REPO_ROOT / "build" / "inject-rb-probes.py"), str(src_dir)],
             check=True,
@@ -400,43 +427,48 @@ def main() -> int:
         bench_c = tmp_path / "bench.c"
         bench_c.write_text(BENCH_C, encoding="utf-8")
         weights_bin = tmp_path / "weights.bin"
-        weights_bin.write_bytes(raw)
+        weights_bin.write_bytes(raw_weights)
         exe = tmp_path / "bench"
 
         subprocess.run(
-            [
-                "cc",
-                "-O2",
-                "-I",
-                str(src_dir),
-                str(src_dir / "kn_rollback.c"),
-                str(bench_c),
-                "-o",
-                str(exe),
-            ],
+            ["cc", "-O2", "-I", str(src_dir), str(src_dir / "kn_rollback.c"), str(bench_c), "-o", str(exe)],
             check=True,
         )
         res = subprocess.run([str(exe), str(weights_bin)], check=True, capture_output=True, text=True)
-        if res.stderr:
-            sys.stderr.write(res.stderr)
-        data = json.loads(res.stdout)
+        return json.loads(res.stdout)
+
+
+def main() -> int:
+    artifact = json.loads(MODEL_PATH.read_text(encoding="utf-8"))
+    raw = base64.b64decode(artifact["model_b64"], validate=True)
+    if len(raw) != 692 * 4:
+        raise RuntimeError(f"Invalid model byte length: {len(raw)}")
+
+    # Run once with cost specialist stripped to get pure Repeat-Last (no cost specialist),
+    # and once with the full shipped runtime (Neural + Cost-Aware).
+    pure_rl = _compile_and_run(raw, strip_cost=True)
+    full = _compile_and_run(raw, strip_cost=False)
 
     print(f"Model: {artifact['sha256'][:16]}... ({artifact['profile']['source']})")
     print(
-        f"{'Workload':<14} {'Det':<6} {'Rollbacks (Stock -> Neural)':<30} {'Replay Steps (Stock -> Neural)':<32} {'Accuracy'}"
+        f"{'Workload':<13} {'Det':<6} {'Repeat-Last':>11} {'Stock(DR)':>11} {'Neural+Cost':>11} "
+        f"{'vs R-Last':>10} {'vs Stock':>10}   {'Acc (RL / Stk / N+C)'}"
     )
-    print("-" * 105)
-    for name, w in data["workloads"].items():
-        s, n = w["stock"], w["neural"]
-        rb_pct = (n["rollbacks"] - s["rollbacks"]) / max(1, s["rollbacks"]) * 100.0
-        st_pct = (n["replay_steps"] - s["replay_steps"]) / max(1, s["replay_steps"]) * 100.0
-        s_acc = s["correct"] / max(1, s["predictions"]) * 100.0
-        n_acc = n["correct"] / max(1, n["predictions"]) * 100.0
+    print("-" * 108)
+    for name, w in full["workloads"].items():
+        rl = pure_rl["workloads"][name]["repeat_last"]
+        st = w["stock"]
+        nn = w["neural"]
+        vs_rl = (nn["replay_steps"] - rl["replay_steps"]) / max(1, rl["replay_steps"]) * 100.0
+        vs_st = (nn["replay_steps"] - st["replay_steps"]) / max(1, st["replay_steps"]) * 100.0
+        rl_acc = rl["correct"] / max(1, rl["predictions"]) * 100.0
+        st_acc = st["correct"] / max(1, st["predictions"]) * 100.0
+        nn_acc = nn["correct"] / max(1, nn["predictions"]) * 100.0
         print(
-            f"{name:<14} {w['determinism_ok']}/{w['matches']:<4} "
-            f"{s['rollbacks']:>6} -> {n['rollbacks']:<6} ({rb_pct:+5.1f}%)   "
-            f"{s['replay_steps']:>7} -> {n['replay_steps']:<7} ({st_pct:+5.1f}%)   "
-            f"{s_acc:4.1f}% -> {n_acc:4.1f}%"
+            f"{name:<13} {w['determinism_ok']}/{w['matches']:<4} "
+            f"{rl['replay_steps']:>11} {st['replay_steps']:>11} {nn['replay_steps']:>11} "
+            f"{vs_rl:+9.1f}% {vs_st:+9.1f}%   "
+            f"{rl_acc:4.1f}% / {st_acc:4.1f}% / {nn_acc:4.1f}%"
         )
         if w["determinism_ok"] != w["matches"]:
             print(f"FAIL: determinism mismatch in {name}!", file=sys.stderr)

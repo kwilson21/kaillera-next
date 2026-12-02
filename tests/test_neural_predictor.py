@@ -167,3 +167,48 @@ def test_prod_profiler_parses_misprediction_lines() -> None:
     assert abs(sum(prof.gap_weights) - 1.0) < 0.01
     assert 0.15 < prof.button_change_rate < 0.35
     assert prof.cstick_activity_rate > 0.10
+
+
+def test_dynamic_real_synthetic_mix_and_contributor_split() -> None:
+    from train_neural_predictor import (
+        ADEQUATE_REAL_TRAIN,
+        MAX_SYNTH_MATCHES,
+        ProdProfile,
+        choose_training_mix,
+        profile_from_real_records,
+        run_native_trainer,
+        split_matches_by_contributor,
+    )
+
+    # 0 real -> pure synthetic
+    assert choose_training_mix(0) == ("synthetic", MAX_SYNTH_MATCHES, 1)
+    # Partial real -> dynamic hybrid blend filling remaining gap with 2x real weight
+    mode, synth, weight = choose_training_mix(ADEQUATE_REAL_TRAIN // 2)
+    assert mode == "hybrid"
+    assert 18 <= synth <= 30
+    assert weight == 2
+    # Adequate real -> 100% real (0 synthetic)
+    assert choose_training_mix(ADEQUATE_REAL_TRAIN) == ("real-only", 0, 1)
+
+    # Contributor split keeps train and held-out strictly disjoint
+    dummy_rec = (2, 1, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0)
+    matches = [
+        (frozenset({"p1", "p2"}), [dummy_rec] * 100),
+        (frozenset({"p3", "p4"}), [dummy_rec] * 100),
+        (frozenset({"p5", "p6"}), [dummy_rec] * 200),
+    ]
+    tr, te = split_matches_by_contributor(matches)
+    assert len(tr) == 300 and len(te) == 100
+
+    # End-to-end hybrid native C training with real held-out evaluation:
+    # Real records represent a held-dash transition (0 -> 80 -> 80) where stock dead-reckoning
+    # overshoots to 83 while hold-last (action 1) gets 80 exact.
+    real_recs = [(1, 1, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0)] * 2500
+    prof = profile_from_real_records(real_recs, matches_sampled=3)
+    assert prof.source == "consented-training-store"
+    assert isinstance(prof, ProdProfile)
+    res = run_native_trainer(prof, real_train=real_recs, real_test=real_recs[:500], synth_matches=8, real_weight=2)
+    assert res["real_train_samples"] > 0
+    assert res["synth_train_samples"] > 0
+    assert res["real_heldout"]["predictions"] == 500
+    assert res["real_heldout"]["neural_steps"] < res["real_heldout"]["stock_steps"]
