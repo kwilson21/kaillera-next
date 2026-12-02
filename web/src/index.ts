@@ -72,6 +72,7 @@ import * as romIdentity from './play/rom-identity.ts';
 import { newStoredRom, openRomLibrary, romLibraryHtml } from './play/rom-library.ts';
 import * as romTransfer from './play/rom-transfer.ts';
 import {
+  fnvRomHash,
   formatRomSize,
   hashRom,
   hostRomFromData,
@@ -414,6 +415,7 @@ export const KNCore = {
     roomClosedMessage,
     rosterToasts,
     formatRomSize,
+    fnvRomHash,
     hashRom,
     hostRomFromData,
     hostRomIdentityKey,
