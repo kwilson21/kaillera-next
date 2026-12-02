@@ -42,10 +42,16 @@ const PAGES = {
   '/privacy': '/privacy.html',
   '/privacy.html': '/privacy.html',
 };
-const ROBOTS =
-  'User-agent: *\nAllow: /\nDisallow: /play.html\nDisallow: /demo.html\nDisallow: /room/\nDisallow: /api/\nDisallow: /admin\nDisallow: /socket.io/\nDisallow: /list\nDisallow: /health\nDisallow: /ice-servers\nSitemap: https://kaillera-next.thesuperhuman.us/sitemap.xml\n';
-const SITEMAP =
-  '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://kaillera-next.thesuperhuman.us/</loc></url></urlset>\n';
+function robotsTxt(origin) {
+  return (
+    'User-agent: *\nAllow: /\nDisallow: /play.html\nDisallow: /demo.html\nDisallow: /room/\n' +
+    'Disallow: /api/\nDisallow: /admin\nDisallow: /socket.io/\nDisallow: /list\nDisallow: /health\n' +
+    `Disallow: /ice-servers\nSitemap: ${origin}/sitemap.xml\n`
+  );
+}
+function sitemapXml(origin) {
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/</loc></url></urlset>\n`;
+}
 const ASSET_PREFIXES = ['/static/fonts/', '/static/shots/'];
 const ASSET_FILES = new Set([
   '/static/landing.css',
@@ -67,17 +73,18 @@ const ASSET_FILES = new Set([
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
   "connect-src 'self'; img-src 'self' data:; font-src 'self' data: https://fonts.gstatic.com; " +
-  "object-src 'none'; base-uri 'none'; frame-ancestors 'self'; frame-src https://www.youtube-nocookie.com";
+  "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'; frame-src https://www.youtube-nocookie.com";
 
 const CRAWLER =
   /Discordbot|Twitterbot|facebookexternalhit|Facebot|Slackbot|WhatsApp|TelegramBot|LinkedInBot|SkypeUriPreview|Applebot|redditbot|Embedly|Iframely/i;
 const PREVIEW_TIMEOUT_MS = 1500;
 
 function withHeaders(res, isPage, connectOrigin = '') {
-  const out = new Response(res.body, res);
+  const out = new Response(res.status === 304 || res.status === 204 ? null : res.body, res);
   out.headers.set('X-Content-Type-Options', 'nosniff');
   out.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   out.headers.set('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+  out.headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   if (isPage) {
     const csp = connectOrigin ? CSP.replace("connect-src 'self';", `connect-src 'self' ${connectOrigin};`) : CSP;
     out.headers.set('Content-Security-Policy', csp);
@@ -118,7 +125,9 @@ async function staticPage(res, url, env) {
       `property="og:url" content="https://${url.host}/join?room=${room}${spectate}"`,
     );
   }
-  return withHeaders(new Response(html, res), true, connectOrigin);
+  const rewritten = new Response(html, res);
+  rewritten.headers.delete('Content-Length');
+  return withHeaders(rewritten, true, connectOrigin);
 }
 
 async function previewPage(request, env, url) {
@@ -139,7 +148,9 @@ async function previewPage(request, env, url) {
       // (the origin's); point them at the public host so the card and the
       // link go through this Worker.
       const html = (await res.text()).replaceAll(`https://${new URL(env.ORIGIN).host}`, `https://${url.host}`);
-      return withHeaders(new Response(html, res), true);
+      const rewritten = new Response(html, res);
+      rewritten.headers.delete('Content-Length');
+      return withHeaders(rewritten, true);
     }
   } catch {
     /* napping or slow: the static page's generic card is fine */
@@ -202,7 +213,7 @@ function forwardedHeaders(request, env, headers) {
 // declared. Don't strip Content-Encoding here; that's what makes the
 // rewrite correct rather than accidentally serving mislabeled bytes.
 async function rewriteOriginHost(res, env, url, method) {
-  if (res.status === 101 || method === 'HEAD') return res;
+  if (res.status === 101 || res.status === 304 || method === 'HEAD') return res;
   const contentType = res.headers.get('Content-Type') || '';
   if (!contentType.toLowerCase().includes('text/html')) return res;
   const originHost = new URL(env.ORIGIN).host;
@@ -390,8 +401,12 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'GET' || request.method === 'HEAD') {
-      if (url.pathname === '/robots.txt') return metadataResponse(request, ROBOTS, 'text/plain; charset=utf-8');
-      if (url.pathname === '/sitemap.xml') return metadataResponse(request, SITEMAP, 'application/xml; charset=utf-8');
+      if (url.pathname === '/robots.txt') {
+        return metadataResponse(request, robotsTxt(url.origin), 'text/plain; charset=utf-8');
+      }
+      if (url.pathname === '/sitemap.xml') {
+        return metadataResponse(request, sitemapXml(url.origin), 'application/xml; charset=utf-8');
+      }
     }
     const page = PAGES[url.pathname];
     const method = request.method;
@@ -408,9 +423,13 @@ export default {
       const verdict = await currentVerdict(env, ctx, true);
       if (verdict === 'stale' && !previewFailed) {
         const proxied = await proxyLanding(request, env, url);
-        if (proxied) return staticPage(proxied, url, env);
+        if (proxied) {
+          if (proxied.status === 304) return withHeaders(proxied, true);
+          return staticPage(proxied, url, env);
+        }
       }
       const res = await env.ASSETS.fetch(new Request(new URL(page, url), request));
+      if (res.status === 304) return withHeaders(res, true);
       return staticPage(res, url, env);
     }
     if (isAsset) {

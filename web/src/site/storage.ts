@@ -35,6 +35,8 @@ export const createSafeStorage = (host: StorageHost): SafeStorage => {
   };
   return {
     get: (store, key) => {
+      const memKey = `${store}:${key}`;
+      if (memory.has(memKey)) return memory.get(memKey) ?? null;
       if (ok[store]) {
         try {
           return host[store].getItem(key);
@@ -42,20 +44,22 @@ export const createSafeStorage = (host: StorageHost): SafeStorage => {
           ok[store] = false;
         }
       }
-      return memory.get(`${store}:${key}`) ?? null;
+      return null;
     },
     set: (store, key, value) => {
+      const memKey = `${store}:${key}`;
       if (ok[store]) {
         try {
           host[store].setItem(key, value);
+          memory.delete(memKey);
           return;
         } catch {
           // QuotaExceededError or late block: fall back to memory without crashing.
-          memory.set(`${store}:${key}`, value);
+          memory.set(memKey, value);
           return;
         }
       }
-      memory.set(`${store}:${key}`, value);
+      memory.set(memKey, value);
     },
     remove: (store, key) => {
       memory.delete(`${store}:${key}`);

@@ -156,7 +156,10 @@ async def load_all_rooms() -> dict:
             session_id = key[len(_KEY_PREFIX) :]
             raw = await _redis.get(key)
             if raw:
-                result[session_id] = _deserialize_room(json.loads(raw))
+                try:
+                    result[session_id] = _deserialize_room(json.loads(raw))
+                except Exception:
+                    log.warning("Skipping malformed room state in Redis for %s", session_id)
         log.info("Hydrated %d room(s) from Redis", len(result))
         return result
     except Exception:
