@@ -179,10 +179,10 @@ def test_robots_and_sitemap_are_deliberate_static_metadata():
     assert "Disallow: /join" not in robots and "Disallow: /play.html" in robots
     assert "Disallow: /admin\n" in robots
     assert "Disallow: /room/" in robots and "Disallow: /api/" in robots
-    assert "Sitemap: https://kaillera-next.thesuperhuman.us/sitemap.xml" in robots
+    assert "Sitemap: https://kn.example/sitemap.xml" in robots
     sitemap = _body(r, "/sitemap.xml")
     assert r[("/sitemap.xml", "GET", "")]["contentType"] == "application/xml; charset=utf-8"
-    assert "<loc>https://kaillera-next.thesuperhuman.us/</loc>" in sitemap
+    assert "<loc>https://kn.example/</loc>" in sitemap
     assert "/join" not in sitemap and "/play.html" not in sitemap
     assert _body(r, "/robots.txt", "HEAD") == ""
 

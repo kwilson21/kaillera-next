@@ -107,6 +107,7 @@ def test_render_uses_cloudflare_set_headers_never_forwarded_for(monkeypatch):
 
 def test_default_order_unchanged(monkeypatch):
     monkeypatch.setattr(ratelimit, "_ON_RENDER", False)
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "10.0.0.1")
     assert (
         ratelimit.extract_ip(
             request({"cf-connecting-ip": "5.6.7.8", "x-forwarded-for": "1.2.3.4"})
