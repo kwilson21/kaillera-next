@@ -186,15 +186,13 @@ def extract_ip(source: object) -> str:
         else:
             result = "unknown"
     elif _trusted_proxy(peer):
-        cf_ip = _valid_ip(header("cf-connecting-ip")) if header("cf-connecting-ip") else None
+        trust_cf = os.environ.get("TRUST_CF_CONNECTING_IP", "").strip().lower() in {"1", "true", "yes"}
+        cf_ip = _valid_ip(header("cf-connecting-ip")) if (trust_cf and header("cf-connecting-ip")) else None
         if cf_ip:
             result = cf_ip
         else:
             forwarded = header("x-forwarded-for")
-            candidate = forwarded.split(",")[0] if forwarded else ""
-            result = _valid_ip(candidate) if candidate else peer
-            if result is None:
-                result = peer
+            result = _extract_xff_client_ip(forwarded) or peer
     else:
         result = peer
 
@@ -230,27 +228,51 @@ def unregister_sid(sid: str) -> None:
 
 
 def _bucket_key(ip: str) -> str:
-    """Normalize IPv6 addresses to their /64 prefix so one /64 cannot evade limits."""
+    """Normalize IPv6 addresses to their /64 prefix (unwrapping IPv4-mapped IPv6 first)."""
     try:
         addr = ipaddress.ip_address(ip)
         if isinstance(addr, ipaddress.IPv6Address):
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
             return str(ipaddress.ip_network(f"{addr}/64", strict=False))
         return str(addr)
     except ValueError:
         return ip
 
 
+def _is_explicit_trusted_proxy(ip: str) -> bool:
+    """True if *ip* is a configured (non-wildcard) trusted proxy hop."""
+    raw = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
+    if raw == "*":
+        return False
+    if not raw:
+        try:
+            return ipaddress.ip_address(ip).is_loopback
+        except ValueError:
+            return False
+    allowed = {entry.strip() for entry in raw.split(",") if entry.strip()}
+    return ip in allowed
+
+
+def _extract_xff_client_ip(forwarded: str) -> str | None:
+    """Walk X-Forwarded-For right-to-left and return the rightmost untrusted client IP."""
+    if not forwarded:
+        return None
+    for part in reversed(forwarded.split(",")):
+        ip = _valid_ip(part)
+        if ip is None:
+            continue
+        if _is_explicit_trusted_proxy(ip):
+            continue
+        return ip
+    return None
+
+
 def _trusted_proxy(peer: str) -> bool:
     raw = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
     if raw == "*":
         return True
-    if not raw:
-        try:
-            return ipaddress.ip_address(peer).is_loopback
-        except ValueError:
-            return False
-    allowed = {entry.strip() for entry in raw.split(",") if entry.strip()}
-    return peer in allowed
+    return _is_explicit_trusted_proxy(peer)
 
 
 def _valid_ip(candidate: str) -> str | None:

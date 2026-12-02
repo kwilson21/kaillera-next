@@ -117,6 +117,7 @@ log = logging.getLogger(__name__)
 _ALNUM_RE = re.compile(r"^[A-Za-z0-9]+$")
 _ALNUM_HYPHEN_RE = re.compile(r"^[A-Za-z0-9\-]+$")
 _ANGLE_RE = re.compile(r"[<>]")
+_FORBIDDEN_PERSISTENT_IDS = frozenset({"__proto__", "constructor", "prototype"})
 _VALID_MODES = {"rollback", "lockstep", "streaming"}
 MAX_ROOMS = int(os.environ.get("MAX_ROOMS", "100"))
 MAX_SPECTATORS = int(os.environ.get("MAX_SPECTATORS", "20"))
@@ -851,6 +852,8 @@ async def _open_room_locked(sid: str, payload: OpenRoomPayload) -> str | None:
         return "Missing sessionid"
     if not _ALNUM_RE.match(session_id) or not (3 <= len(session_id) <= 16):
         return "Invalid room code"
+    if persistent_id in _FORBIDDEN_PERSISTENT_IDS:
+        return "Invalid persistentId"
 
     # Reconnect detection — BEFORE _leave
     existing = rooms.get(session_id)
@@ -1018,6 +1021,8 @@ async def _join_room_locked(sid: str, payload: JoinRoomPayload) -> tuple[str | N
 
     if not session_id or not _ALNUM_RE.match(session_id) or not (3 <= len(session_id) <= 16):
         return ("Invalid room code", None)
+    if persistent_id in _FORBIDDEN_PERSISTENT_IDS:
+        return ("Invalid persistentId", None)
 
     room = rooms.get(session_id)
     if room is None:
@@ -1770,9 +1775,12 @@ async def rom_signal(sid: str, data: dict) -> None:
     # Relay only while the sender's room is actually sharing (host enabled it
     # on a host this server allows). Keyed on the room, not the sender, so a
     # guest on another hostname can still answer the host's offer.
+    # Only the room owner may originate a ROM transfer offer.
     entry = _sid_to_room.get(sid)
     room = rooms.get(entry[0]) if entry else None
     if room is None or not _room_rom_sharing(room):
+        return
+    if isinstance(data, dict) and data.get("offer") is not None and room.owner != sid:
         return
     await _relay_signal(sid, data, "rom-signal", _ROM_SIGNAL_KEYS)
 
