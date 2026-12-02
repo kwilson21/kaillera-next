@@ -17,15 +17,11 @@ def test_key_tracking_releases_held_keys_on_focus_loss():
     assert "function ensureKeyTrackingListeners()" in source
     assert "window.addEventListener('keydown', _keydownHandler, true)" in source
     assert "window.addEventListener('keyup', _keyupHandler, true)" in source
-    assert "document.addEventListener('keydown', _keydownHandler, true)" in source
-    assert "document.addEventListener('keyup', _keyupHandler, true)" in source
     assert "window.addEventListener('blur', _blurHandler, true)" in source
     assert "document.addEventListener('visibilitychange', _visibilityHandler, true)" in source
     assert "if (document.hidden) clearHeldKeysOnFocusLoss()" in source
     assert "window.removeEventListener('keydown', _keydownHandler, true)" in source
     assert "window.removeEventListener('keyup', _keyupHandler, true)" in source
-    assert "document.removeEventListener('keydown', _keydownHandler, true)" in source
-    assert "document.removeEventListener('keyup', _keyupHandler, true)" in source
     assert "window.removeEventListener('blur', _blurHandler, true)" in source
     assert "document.removeEventListener('visibilitychange', _visibilityHandler, true)" in source
 
@@ -75,12 +71,13 @@ def test_key_tracking_cached_keymap_captures_after_teardown_behavior():
           KNState: { safeGet: () => null },
           addEventListener: (type, fn) => add('window', type, fn),
           removeEventListener: (type, fn) => remove('window', type, fn),
+          dispatchEvent: (evt) => dispatch('window', evt),
         };
         (await import('./web/src/page/shared.ts')).installShared();
 
         const firstHeld = new Set();
         const cachedKeymap = window.KNShared.setupKeyTracking({ 65: 0 }, firstHeld);
-        document.dispatchEvent({ type: 'keydown', keyCode: 65 });
+        window.dispatchEvent({ type: 'keydown', keyCode: 65 });
         if (!firstHeld.has(65)) throw new Error('initial keydown was not captured');
 
         window.KNShared.teardownKeyTracking();
@@ -88,9 +85,9 @@ def test_key_tracking_cached_keymap_captures_after_teardown_behavior():
         const reusedKeymap = window.KNShared.setupKeyTracking(cachedKeymap, secondHeld);
         if (reusedKeymap !== cachedKeymap) throw new Error('cached keymap was not reused');
 
-        document.dispatchEvent({ type: 'keydown', keyCode: 65 });
+        window.dispatchEvent({ type: 'keydown', keyCode: 65 });
         if (!secondHeld.has(65)) throw new Error('reused keymap did not recapture keydown');
-        document.dispatchEvent({ type: 'keyup', keyCode: 65 });
+        window.dispatchEvent({ type: 'keyup', keyCode: 65 });
         if (secondHeld.has(65)) throw new Error('keyup did not release reused keymap input');
         """
     )
@@ -213,7 +210,7 @@ def test_lockstep_surfaces_and_recovers_browser_focus_loss():
     stop_idx = source.find("const stopSync = () => {")
     assert start_idx != -1
     assert stop_idx != -1
-    start_window = source[start_idx : start_idx + 1100]
+    start_window = source[start_idx : start_idx + 1400]
     stop_window = source[stop_idx : source.index("\n  };", stop_idx)]
 
     assert "event?.target?.closest?.('#virtual-gamepad')" in start_window
