@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.78.0",
+    "date": "2026-12-02",
+    "changes": [
+      {
+        "type": "feat",
+        "message": "Improved neural input prediction for held inputs and simplified the play-page setting (enabled by default)."
+      }
+    ]
+  },
+  {
     "version": "0.77.0",
     "date": "2026-12-01",
     "changes": [
