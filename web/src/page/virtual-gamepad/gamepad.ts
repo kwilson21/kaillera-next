@@ -108,6 +108,14 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   let stickKnob: PadElement | null = null;
   /** The buttons in the order a touch is tested against them, as found when the controls were built. */
   let buttons: readonly PadElement[] | null = null;
+  /** Cached button boxes & corner radii refreshed on touchstart to avoid per-touchmove layout thrashing. */
+  interface CachedButton {
+    readonly button: PadElement;
+    readonly index: number | undefined;
+    readonly box: Box;
+    readonly radius: number;
+  }
+  let buttonGeomCache: CachedButton[] | null = null;
   /** The finger on the stick and the origin it set; a later finger landing on the stick takes it over. */
   let stickTouch: number | null = null;
   let stickCenter: Point | null = null;
@@ -123,13 +131,31 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   /** A button with no size is the copy the stylesheet hides; its style is not read on a touch. */
   const isHidden = (box: Box): boolean => box.width === 0 || box.height === 0;
 
-  /** The first button the point is on, exactly. */
-  const buttonAt = (x: number, y: number): PadElement | null => {
+  const refreshButtonGeomCache = (): CachedButton[] => {
+    const entries: CachedButton[] = [];
     for (const button of allButtons()) {
       const box = button.getBoundingClientRect();
       if (isHidden(box)) continue;
       const radius = cornerRadius(host.getComputedStyle(button).borderTopLeftRadius);
-      if (pointOnButton(box, radius, x, y)) return button;
+      entries.push({ button, index: buttonIndex(button.dataset.idx), box, radius });
+    }
+    buttonGeomCache = entries;
+    return entries;
+  };
+
+  const cachedButtons = (): readonly CachedButton[] => buttonGeomCache ?? refreshButtonGeomCache();
+
+  const isHeldByAnyTouch = (index: number): boolean => {
+    for (const held of buttonTouches.values()) {
+      if (held.has(index)) return true;
+    }
+    return false;
+  };
+
+  /** The first button the point is on, exactly. */
+  const buttonAt = (x: number, y: number): PadElement | null => {
+    for (const entry of cachedButtons()) {
+      if (pointOnButton(entry.box, entry.radius, x, y)) return entry.button;
     }
     return null;
   };
@@ -137,13 +163,9 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   /** The input indices of every button the point is on or within the slop of. */
   const indicesNear = (x: number, y: number): Set<number> => {
     const found = new Set<number>();
-    for (const button of allButtons()) {
-      const index = buttonIndex(button.dataset.idx);
-      if (index === undefined) continue;
-      const box = button.getBoundingClientRect();
-      if (isHidden(box)) continue;
-      const radius = cornerRadius(host.getComputedStyle(button).borderTopLeftRadius);
-      if (pointNearButton(box, radius, x, y, SLOP_PX)) found.add(index);
+    for (const entry of cachedButtons()) {
+      if (entry.index === undefined) continue;
+      if (pointNearButton(entry.box, entry.radius, x, y, SLOP_PX)) found.add(entry.index);
     }
     return found;
   };
@@ -169,6 +191,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
 
   const onTouchStart = (event: PadTouchEvent): void => {
     event.preventDefault();
+    refreshButtonGeomCache();
     for (const touch of event.changedTouches) {
       const target = doc.elementFromPoint(touch.clientX, touch.clientY);
 
@@ -211,8 +234,10 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       if (held === undefined) continue;
       const under = indicesNear(touch.clientX, touch.clientY);
       const change = slideChange(held, under);
-      // Release buttons the finger has slid off.
+      buttonTouches.set(touch.identifier, under);
+      // Release buttons the finger has slid off, unless another finger still holds them.
       for (const index of change.released) {
+        if (isHeldByAnyTouch(index)) continue;
         if (values) values[index] = 0;
         setButtonActive(index, false);
       }
@@ -221,7 +246,6 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
         if (values) values[index] = 1;
         setButtonActive(index, true);
       }
-      buttonTouches.set(touch.identifier, under);
     }
   };
 
@@ -247,6 +271,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       buttonTouches.delete(touch.identifier);
       const values = touchValues();
       for (const index of held) {
+        if (isHeldByAnyTouch(index)) continue;
         if (values) values[index] = 0;
         setButtonActive(index, false);
       }
@@ -344,6 +369,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
         overlay = null;
       }
       buttons = null;
+      buttonGeomCache = null;
       clearState();
       stickTouch = null;
       stickCenter = null;
@@ -354,6 +380,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     },
 
     setVisible: (visible) => {
+      buttonGeomCache = null;
       if (overlay) {
         overlay.style.display = visible ? '' : 'none';
         if (!visible) clearState();

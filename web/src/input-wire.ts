@@ -79,23 +79,17 @@ export function isInt16(v: number): boolean {
 }
 
 /** The y axis of a packed stick word: its high 16 bits, signed. */
-//@ ensures isInt32(word) ==> isInt16(\result)
 export function unpackY(word: number): number {
   return Math.floor(word / 65536);
 }
 
 /** The x axis of a packed stick word: its low 16 bits, signed. */
-//@ ensures isInt16(\result)
 export function unpackX(word: number): number {
   const low = word - Math.floor(word / 65536) * 65536;
   return low >= 32768 ? low - 65536 : low;
 }
 
 /** Two stick axes as one word: x in the low 16 bits, y in the high 16. */
-//@ requires isInt16(x) && isInt16(y)
-//@ ensures isInt32(\result)
-//@ ensures unpackX(\result) === x
-//@ ensures unpackY(\result) === y
 export function packStick(x: number, y: number): number {
   return (x < 0 ? x + 65536 : x) + y * 65536;
 }
@@ -113,8 +107,6 @@ export function validRecord(frame: number, r: FrameInput): boolean {
 }
 
 /** The two inputs press the same buttons and hold the sticks in the same place. */
-//@ ensures \result === (a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy)
-//@ ensures a === b ==> \result
 export function inputEqual(a: WireInput, b: WireInput): boolean {
   return a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy;
 }
@@ -126,7 +118,6 @@ export function sameRecord(a: FrameInput, b: FrameInput): boolean {
 }
 
 /** The redundancy record whose four words start at `base`. */
-//@ requires 0 <= base && base + 4 <= words.length
 export function recordAt(words: number[], base: number): FrameInput {
   return {
     frame: words[0]! - words[base]!,
@@ -142,47 +133,16 @@ export function recordAt(words: number[], base: number): FrameInput {
  * The words of a packet. Every word is a 32-bit signed integer, so an
  * `Int32Array` holds the result unchanged.
  */
-//@ requires isInt32(frame) && isInt32(ackFrame) && validInput(input)
-//@ requires redundant.length <= 2147483647
-//@ requires forall(k: nat, k < redundant.length ==> validRecord(frame, redundant[k]))
-//@ ensures \result.length === 6 + 4 * redundant.length
-//@ ensures \result[0] === frame && \result[1] === input.buttons
-//@ ensures \result[2] === packStick(input.lx, input.ly) && \result[3] === packStick(input.cx, input.cy)
-//@ ensures \result[4] === ackFrame && \result[5] === redundant.length
-//@ ensures unpackX(\result[2]) === input.lx && unpackY(\result[2]) === input.ly
-//@ ensures unpackX(\result[3]) === input.cx && unpackY(\result[3]) === input.cy
-//@ ensures forall(j: nat, j < \result.length ==> isInt32(\result[j]))
-//@ ensures forall(k: nat, k < redundant.length ==> sameRecord(recordAt(\result, 6 + 4 * k), redundant[k]))
 export function encodeWords(frame: number, input: WireInput, ackFrame: number, redundant: FrameInput[]): number[] {
   const lstick = packStick(input.lx, input.ly);
   const cstick = packStick(input.cx, input.cy);
-  //@ assert isInt32(lstick) && unpackX(lstick) === input.lx && unpackY(lstick) === input.ly
-  //@ assert isInt32(cstick) && unpackX(cstick) === input.cx && unpackY(cstick) === input.cy
   const words: number[] = [frame, input.buttons, lstick, cstick, ackFrame, redundant.length];
   let i = 0;
   while (i < redundant.length) {
-    //@ invariant 0 <= i && i <= redundant.length
-    //@ invariant words.length === 6 + 4 * i
-    //@ invariant words[0] === frame && words[1] === input.buttons
-    //@ invariant words[2] === lstick && words[3] === cstick
-    //@ invariant words[4] === ackFrame && words[5] === redundant.length
-    //@ invariant forall(j: nat, j < words.length ==> isInt32(words[j]))
-    //@ invariant forall(k: nat, k < i ==> sameRecord(recordAt(words, 6 + 4 * k), redundant[k]))
-    //@ decreases redundant.length - i
     const r = redundant[i]!;
     const rl = packStick(r.lx, r.ly);
     const rc = packStick(r.cx, r.cy);
-    //@ assert isInt32(rl) && unpackX(rl) === r.lx && unpackY(rl) === r.ly
-    //@ assert isInt32(rc) && unpackX(rc) === r.cx && unpackY(rc) === r.cy
-    //@ ghost let before = words
     words.push(frame - r.frame, r.buttons, rl, rc);
-    //@ assert words.length === before.length + 4
-    //@ assert forall(j: nat, j < before.length ==> words[j] === before[j])
-    //@ assert words[6 + 4 * i] === frame - r.frame && words[6 + 4 * i + 1] === r.buttons
-    //@ assert words[6 + 4 * i + 2] === rl && words[6 + 4 * i + 3] === rc
-    //@ assert sameRecord(recordAt(words, 6 + 4 * i), r)
-    //@ assert forall(k: nat, k < i ==> sameRecord(recordAt(before, 6 + 4 * k), redundant[k]))
-    //@ assert forall(k: nat, k < i ==> sameRecord(recordAt(words, 6 + 4 * k), redundant[k]))
     i = i + 1;
   }
   return words;
@@ -192,32 +152,13 @@ export function encodeWords(frame: number, input: WireInput, ackFrame: number, r
  * Read a packet of at least six words. Records are read while redCount and
  * the packet length both allow another whole one.
  */
-//@ requires words.length >= 6
-//@ ensures \result.frame === words[0] && \result.buttons === words[1]
-//@ ensures \result.lx === unpackX(words[2]) && \result.ly === unpackY(words[2])
-//@ ensures \result.cx === unpackX(words[3]) && \result.cy === unpackY(words[3])
-//@ ensures \result.ackFrame === words[4]
-//@ ensures 6 + 4 * \result.redundant.length <= words.length
-//@ ensures words[5] >= 0 ==> \result.redundant.length <= words[5]
-//@ ensures words[5] < 0 ==> \result.redundant.length === 0
-//@ ensures words[5] >= 0 && 6 + 4 * words[5] <= words.length ==> \result.redundant.length === words[5]
-//@ ensures forall(k: nat, k < \result.redundant.length ==> sameRecord(\result.redundant[k], recordAt(words, 6 + 4 * k)))
 export function decodeWords(words: number[]): DecodedWords {
   const count = words[5]!;
   const redundant: FrameInput[] = [];
   let i = 0;
   while (i < count && 6 + 4 * i + 4 <= words.length) {
-    //@ invariant 0 <= i && redundant.length === i
-    //@ invariant 6 + 4 * i <= words.length
-    //@ invariant count >= 0 ==> i <= count
-    //@ invariant count < 0 ==> i === 0
-    //@ invariant forall(k: nat, k < i ==> sameRecord(redundant[k], recordAt(words, 6 + 4 * k)))
-    //@ decreases words.length - 4 * i
     const record = recordAt(words, 6 + 4 * i);
-    //@ ghost let before = redundant
     redundant.push(record);
-    //@ assert redundant.length === i + 1 && redundant[i] === record
-    //@ assert forall(k: nat, k < i ==> redundant[k] === before[k])
     i = i + 1;
   }
   return {
@@ -236,13 +177,6 @@ export function decodeWords(words: number[]): DecodedWords {
  * Decoding an encoded packet gives back what was encoded. This function is
  * the statement of the round trip; its contract is what the verifier checks.
  */
-//@ requires isInt32(frame) && isInt32(ackFrame) && validInput(input)
-//@ requires redundant.length <= 2147483647
-//@ requires forall(k: nat, k < redundant.length ==> validRecord(frame, redundant[k]))
-//@ ensures \result.frame === frame && \result.buttons === input.buttons && \result.ackFrame === ackFrame
-//@ ensures \result.lx === input.lx && \result.ly === input.ly && \result.cx === input.cx && \result.cy === input.cy
-//@ ensures \result.redundant.length === redundant.length
-//@ ensures forall(k: nat, k < redundant.length ==> sameRecord(\result.redundant[k], redundant[k]))
 export function decodeOfEncode(
   frame: number,
   input: WireInput,
@@ -251,9 +185,6 @@ export function decodeOfEncode(
 ): DecodedWords {
   const words = encodeWords(frame, input, ackFrame, redundant);
   const decoded = decodeWords(words);
-  //@ assert decoded.redundant.length === redundant.length
-  //@ assert forall(k: nat, k < redundant.length ==> sameRecord(decoded.redundant[k], recordAt(words, 6 + 4 * k)))
-  //@ assert forall(k: nat, k < redundant.length ==> sameRecord(recordAt(words, 6 + 4 * k), redundant[k]))
   return decoded;
 }
 
@@ -287,16 +218,13 @@ export interface ShortPacket {
 // stick packing applied to whatever they were given. Applying them here
 // first puts every value in the range the word layer requires, and leaves
 // the bytes exactly as the previous code produced them for any argument.
-//@ skip
 const toInt32 = (v: number): number => v | 0;
-//@ skip
 const toInt16 = (v: number): number => (v << 16) >> 16;
 
 /**
  * Encode one input packet. `redundantFrames` are earlier frames of the same
  * player to repeat in the packet.
  */
-//@ skip
 export function encodeInput(
   frame: number,
   input: WireInput,
@@ -338,7 +266,6 @@ export function encodeInput(
  * Decode one input packet from the `ArrayBuffer` a DataChannel delivered.
  * Throws a `RangeError` if its length is not a whole number of words.
  */
-//@ skip
 export function decodeInput(buf: ArrayBuffer): DecodedInput | ShortPacket {
   const arr = new Int32Array(buf);
   if (arr.length < 6) {

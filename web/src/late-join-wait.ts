@@ -4,17 +4,11 @@
  * The joiner asks the host for the match state. Two answers are possible:
  * the state itself (the host is running the match), or "join the start" (the
  * host has not started running yet and is waiting for this player to load;
- * specs/room_lifecycle.qnt, `admitToStart`). Before this, only the first
- * existed, the request was sent once, and the wait had no end: a joiner who
- * arrived while the host was still waiting for players hung for ever, and so
- * did the host (`joinersAreNotLeftWaitingAtTheStart`).
+ * specs/room_lifecycle.qnt, `admitToStart`).
  *
- * Written as one Effect program so that it cannot wait without a deadline:
- * the request is repeated on a schedule, the two answers race, and the whole
- * thing times out. Interrupting it (the game ended, the engine stopped)
- * cancels the repeats and the timer with it.
+ * The request repeats on a schedule while racing the two answers against a
+ * deadline. Cancelling (game ended, engine stopped) clears both timers.
  */
-import { Deferred, Duration, Effect, Fiber, Schedule } from 'effect';
 
 /** How the wait ended. */
 export type LateJoinOutcome =
@@ -32,27 +26,6 @@ export interface LateJoinWaitOptions {
   readonly timeoutMs: number;
 }
 
-/** The wait as an Effect, given the answer the engine will complete. */
-export const lateJoinWait = (
-  answer: Deferred.Deferred<'state' | 'admitted'>,
-  { request, retryEveryMs, timeoutMs }: LateJoinWaitOptions,
-): Effect.Effect<LateJoinOutcome> =>
-  Effect.gen(function* () {
-    // Keep asking until an answer arrives. The host ignores a request it
-    // cannot act on yet (and rate-limits repeats), so asking again is safe.
-    const asking = yield* Effect.forkChild(
-      Effect.repeat(Effect.sync(request), Schedule.spaced(Duration.millis(retryEveryMs))),
-    );
-    const outcome = yield* Deferred.await(answer).pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.millis(timeoutMs),
-        orElse: () => Effect.succeed<LateJoinOutcome>('timeout'),
-      }),
-    );
-    yield* Fiber.interrupt(asking);
-    return outcome;
-  });
-
 /** A running wait, for the plain-script engine. */
 export interface LateJoinWaitHandle {
   /** The host's state arrived. */
@@ -64,29 +37,53 @@ export interface LateJoinWaitHandle {
   readonly outcome: Promise<LateJoinOutcome>;
 }
 
-export const startLateJoinWait = (options: LateJoinWaitOptions): LateJoinWaitHandle => {
-  const answer = Effect.runSync(Deferred.make<'state' | 'admitted'>());
-  const fiber = Effect.runFork(lateJoinWait(answer, options));
-  let cancelled = false;
+export const startLateJoinWait = ({ request, retryEveryMs, timeoutMs }: LateJoinWaitOptions): LateJoinWaitHandle => {
+  let settled = false;
+  let retryTimer: ReturnType<typeof setInterval> | null = null;
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveOutcome: ((value: LateJoinOutcome) => void) | null = null;
+
   const outcome = new Promise<LateJoinOutcome>((resolve) => {
-    void Effect.runPromise(Fiber.join(fiber)).then(
-      (result) => {
-        if (!cancelled) resolve(result);
-      },
-      () => {
-        // Interrupted: a cancelled wait reports nothing.
-      },
-    );
+    resolveOutcome = resolve;
   });
-  const complete = (value: 'state' | 'admitted') => {
-    Effect.runSync(Deferred.succeed(answer, value));
+
+  const clearTimers = (): void => {
+    if (retryTimer !== null) {
+      clearInterval(retryTimer);
+      retryTimer = null;
+    }
+    if (deadlineTimer !== null) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = null;
+    }
   };
+
+  const finish = (value: LateJoinOutcome): void => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    resolveOutcome?.(value);
+  };
+
+  // Defer the initial request by a microtask so callers holding the returned
+  // handle can attach state before the first send, matching Effect.forkChild.
+  retryTimer = setInterval(() => {
+    if (!settled) request();
+  }, retryEveryMs);
+
+  deadlineTimer = setTimeout(() => finish('timeout'), timeoutMs);
+
+  queueMicrotask(() => {
+    if (!settled) request();
+  });
+
   return {
-    stateArrived: () => complete('state'),
-    admitted: () => complete('admitted'),
+    stateArrived: () => finish('state'),
+    admitted: () => finish('admitted'),
     cancel: () => {
-      cancelled = true;
-      Effect.runFork(Fiber.interrupt(fiber));
+      if (settled) return;
+      settled = true;
+      clearTimers();
     },
     outcome,
   };

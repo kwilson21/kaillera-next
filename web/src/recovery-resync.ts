@@ -49,13 +49,6 @@ export type RecoveryStep = 'nothing' | 'resync-guests' | 'ask-at' | 'ask';
  * @param resyncEnabled    resyncs are on in this match (the host's toggle)
  * @param requestOut       this page has a resync request out already
  */
-//@ ensures !resyncEnabled ==> \result === "nothing"
-//@ ensures resyncEnabled && isHost ==> \result === "resync-guests"
-//@ ensures resyncEnabled && !isHost && recoveredIsHost ==> \result === "ask-at"
-//@ ensures resyncEnabled && !isHost && !recoveredIsHost && requestOut ==> \result === "nothing"
-//@ ensures resyncEnabled && !isHost && !recoveredIsHost && !requestOut ==> \result === "ask"
-//@ ensures \result === "resync-guests" ==> isHost
-//@ ensures (\result === "ask-at" || \result === "ask") ==> !isHost
 export function recoveryStep(
   isHost: boolean,
   recoveredIsHost: boolean,

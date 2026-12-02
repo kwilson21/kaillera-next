@@ -9,10 +9,9 @@
  * any page that loads it. What it decides is in logic.ts; this file reads the
  * page, the pads and storage, and writes what was decided.
  */
-import { Duration, Effect } from 'effect';
 import type { AxisName } from '../../gamepad-axes.ts';
 import type { GamepadProfile } from '../../gamepad-profile.ts';
-import type { PageState } from '../../kn-state.ts';
+import type { PageState, SafeStorage } from '../../kn-state.ts';
 import {
   capturedInput,
   cStickAxes,
@@ -201,7 +200,8 @@ export interface ControllerSettingsHost {
   /** web/src/page/shared.ts: the keys a player with no saved mapping has. */
   readonly KNShared?: { readonly DEFAULT_N64_KEYMAP: KeyMap } | undefined;
   /** The panel sets `remapActive` while it is open, so the engine does not read the keys pressed in it. */
-  readonly KNState?: Pick<PageState, 'remapActive' | 'romHash'> | undefined;
+  readonly KNState?: Partial<Pick<PageState, 'remapActive' | 'romHash' | 'slot'>> | undefined;
+  readonly KNStorage?: SafeStorage | undefined;
   /** The engine, once loaded: told to read the key map again after the panel changes it. */
   readonly NetplayRollback?: { readonly refreshKeyMap?: () => void } | undefined;
   /** play.js's toast, on the play page. */
@@ -242,6 +242,44 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
   const document = host.document;
   const gamepads = (): PanelGamepads => defined(host.GamepadManager, 'GamepadManager');
   const sandbox = (): PanelSandbox => defined(host.APISandbox, 'APISandbox');
+
+  const localSlot = (): number => {
+    const s = host.KNState?.slot;
+    return typeof s === 'number' && Number.isInteger(s) && s >= 0 ? s : 0;
+  };
+
+  const storageGet = (key: string): string | null => {
+    if (host.KNStorage) return host.KNStorage.get('localStorage', key);
+    try {
+      return host.localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  };
+
+  const storageSet = (key: string, value: string): void => {
+    if (host.KNStorage) {
+      host.KNStorage.set('localStorage', key, value);
+      return;
+    }
+    try {
+      host.localStorage.setItem(key, value);
+    } catch {
+      /* storage is blocked */
+    }
+  };
+
+  const storageRemove = (key: string): void => {
+    if (host.KNStorage) {
+      host.KNStorage.remove('localStorage', key);
+      return;
+    }
+    try {
+      host.localStorage.removeItem(key);
+    } catch {
+      /* storage is blocked */
+    }
+  };
 
   const style = document.createElement('style');
   style.textContent = PANEL_CSS;
@@ -299,29 +337,20 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
     );
     document.body.appendChild(toast);
     // Shown for a second and a half, then faded out over the 0.3 s of its transition and removed.
-    Effect.runFork(
-      Effect.gen(function* () {
-        yield* Effect.sleep(Duration.millis(1500));
-        toast.style.opacity = '0';
-        yield* Effect.sleep(Duration.millis(300));
+    host.setTimeout(() => {
+      toast.style.opacity = '0';
+      host.setTimeout(() => {
         toast.remove();
-      }),
-    );
+      }, 300);
+    }, 1500);
   };
 
   // ── Keyboard map ───────────────────────────────────────────────────────────
-  const getKeyboardMap = (): KeyMap => {
-    let saved: string | null = null;
-    try {
-      saved = host.localStorage.getItem(KEYBOARD_MAP_KEY);
-    } catch {
-      /* storage is blocked: the default keys apply */
-    }
-    return savedKeyboardMap(saved) ?? { ...defined(host.KNShared, 'KNShared').DEFAULT_N64_KEYMAP };
-  };
+  const getKeyboardMap = (): KeyMap =>
+    savedKeyboardMap(storageGet(KEYBOARD_MAP_KEY)) ?? { ...defined(host.KNShared, 'KNShared').DEFAULT_N64_KEYMAP };
 
   const saveKeyboardMap = (map: KeyMap): void => {
-    host.localStorage.setItem(KEYBOARD_MAP_KEY, JSON.stringify(map));
+    storageSet(KEYBOARD_MAP_KEY, JSON.stringify(map));
     // The engine keeps the key map it read when the emulator became ready;
     // without this the new mapping would not reach the input it reads.
     host.NetplayRollback?.refreshKeyMap?.();
@@ -375,7 +404,8 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
     }
 
     // Where the axes are now, so a stick already held does not bind at once.
-    const assignedIndex = gamepads().getAssignments()[0]?.gamepadIndex;
+    const slot = localSlot();
+    const assignedIndex = gamepads().getAssignments()[slot]?.gamepadIndex;
     const assignedPad = assignedIndex === undefined ? undefined : sandbox().nativeGetGamepads()[assignedIndex];
     const baseline = assignedPad ? [...assignedPad.axes] : [];
 
@@ -384,18 +414,22 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
       if (!rebindCell) return;
       rebindPollId = sandbox().nativeRAF(pollRebind);
       const pads = sandbox().nativeGetGamepads();
-      let pad: PanelPad | null = null;
-      for (let i = 0; i < pads.length; i++) {
-        const candidate = pads[i];
-        if (candidate) {
-          pad = candidate;
-          break;
+      const currentSlot = localSlot();
+      const idx = gamepads().getAssignments()[currentSlot]?.gamepadIndex;
+      let pad: PanelPad | null = idx === undefined ? null : (pads[idx] ?? null);
+      if (!pad) {
+        for (let i = 0; i < pads.length; i++) {
+          const candidate = pads[i];
+          if (candidate) {
+            pad = candidate;
+            break;
+          }
         }
       }
       if (!pad) return;
       const captured = capturedInput(bit, pad.buttons, pad.axes, baseline);
       if (!captured) return;
-      const active = gamepads().getActiveProfile(0);
+      const active = gamepads().getActiveProfile(currentSlot);
       if (active) gamepads().saveGamepadProfile(active.id, profileAfterCapture(active.profile, bit, captured));
       refreshMappingGrid();
       cancelRebind();
@@ -418,7 +452,7 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
     );
 
     const keyByBit = invertKeyMap(getKeyboardMap());
-    const profile = gamepads().getActiveProfile(0)?.profile || null;
+    const profile = gamepads().getActiveProfile(localSlot())?.profile || null;
 
     let lastGroup: string | null = null;
     for (const button of N64_BUTTONS) {
@@ -546,9 +580,10 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
    * sensitivity, so the dot moves the way the stick does. Null without a pad.
    */
   const readRawAxes = (): { lx: number; ly: number; cx: number; cy: number } | null => {
-    const active = gamepads().getActiveProfile(0);
+    const slot = localSlot();
+    const active = gamepads().getActiveProfile(slot);
     if (!active) return null;
-    const padIndex = gamepads().getAssignments()[0]?.gamepadIndex;
+    const padIndex = gamepads().getAssignments()[slot]?.gamepadIndex;
     if (padIndex === undefined) return null;
     const pad = sandbox().nativeGetGamepads()[padIndex];
     if (!pad) return null;
@@ -754,10 +789,10 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
 
   const onReset = (): void => {
     if (!host.confirm('Reset all controller settings to defaults?')) return;
-    for (const key of resetStorageKeys(host.KNState?.romHash)) host.localStorage.removeItem(key);
+    for (const key of resetStorageKeys(host.KNState?.romHash)) storageRemove(key);
     // The engine keeps its own copy of the key map, so it is told as well.
     host.NetplayRollback?.refreshKeyMap?.();
-    const active = gamepads().getActiveProfile(0);
+    const active = gamepads().getActiveProfile(localSlot());
     if (active) gamepads().clearGamepadProfile(active.id);
     rebuildPanel();
   };
@@ -766,7 +801,7 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
     const checkbox = el('input', { type: 'checkbox' });
     perGameCheckbox = checkbox;
     const romHash = host.KNState?.romHash;
-    if (romHash) checkbox.checked = host.localStorage.getItem(gameSettingKey(romHash, RANGE_KEY)) !== null;
+    if (romHash) checkbox.checked = storageGet(gameSettingKey(romHash, RANGE_KEY)) !== null;
 
     parent.appendChild(
       el(
@@ -812,7 +847,7 @@ export const startControllerSettings = (host: ControllerSettingsHost): Controlle
       ),
     );
 
-    const active = gamepads().getActiveProfile(0);
+    const active = gamepads().getActiveProfile(localSlot());
     newPanel.appendChild(
       el(
         'div',

@@ -240,7 +240,8 @@ export interface AudioGlobals<C extends AudioCtx> extends AudioRing {
   /** A context the page made inside a click, while the browser still trusted it. */
   _kn_preloadedAudioCtx?: C | null | undefined;
   /** Where that context plays through an <audio> element (iOS). */
-  readonly _kn_gestureAudioDest?: AudioSink | null | undefined;
+  _kn_gestureAudioDest?: AudioSink | null | undefined;
+  _kn_gestureAudioEl?: { pause(): void; srcObject: object | null } | null | undefined;
   /** A silent oscillator that keeps that context's audio session alive. */
   _kn_keepAliveOsc?: { stop(): void } | null | undefined;
   _kn_scriptProcessor?: { disconnect(): void } | null | undefined;
@@ -766,6 +767,14 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
       host._kn_audioEl.pause();
       host._kn_audioEl.srcObject = null;
       host._kn_audioEl = null;
+    }
+    if (host._kn_gestureAudioEl) {
+      host._kn_gestureAudioEl.pause();
+      host._kn_gestureAudioEl.srcObject = null;
+      host._kn_gestureAudioEl = null;
+    }
+    if (host._kn_gestureAudioDest) {
+      host._kn_gestureAudioDest = null;
     }
     if (host._kn_keepAliveOsc) {
       try {

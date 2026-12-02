@@ -1,7 +1,7 @@
-"""Generate the client's Effect Schemas from the server's Pydantic models.
+"""Generate the client's zero-dependency TypeScript validators from the server's Pydantic models.
 
 server/src/api/payloads.py is the one description of every Socket.IO
-payload. This writes web/src/protocol.gen.ts from it: one Effect Schema, one
+payload. This writes web/src/protocol.gen.ts from it: one validator, one
 type and one decode helper per model, so the client cannot drift from what
 the server validates and sends.
 
@@ -38,7 +38,7 @@ HEADER = f"""\
  * Server-to-client payloads list every key the server sends; unknown keys are
  * ignored on decode, so a newer server does not break an older page.
  */
-import {{ Schema }} from 'effect';
+import {{ makeDecoder, s, type Infer }} from './wire.ts';
 """
 
 
@@ -72,8 +72,8 @@ def _ts_key(name: str) -> str:
     return name if name.isidentifier() else _ts_string(name)
 
 
-def _checks(base: type, metadata: list[Any], where: str) -> str:
-    """The `.check(...)` suffix for a field's constraints, or ''."""
+def _primitive(base: type, metadata: list[Any], where: str) -> str:
+    """Emit a primitive validator call with optional constraint options."""
     low = high = min_len = max_len = None
     for m in metadata:
         if isinstance(m, at.Ge):
@@ -86,33 +86,36 @@ def _checks(base: type, metadata: list[Any], where: str) -> str:
             max_len = m.max_length
         else:
             raise Unsupported(f"{where}: constraint {m!r}")
-    checks: list[str] = []
     if base is str:
-        # Pydantic counts code points, not UTF-16 units.
-        if min_len is not None:
-            checks.append(f"Schema.isMinCodePoints({min_len})")
-        if max_len is not None:
-            checks.append(f"Schema.isMaxCodePoints({max_len})")
         if low is not None or high is not None:
             raise Unsupported(f"{where}: numeric bound on a string")
-    elif base in (int, float):
-        if low is not None and high is not None:
-            checks.append(f"Schema.isBetween({{ minimum: {low}, maximum: {high} }})")
-        elif low is not None:
-            checks.append(f"Schema.isGreaterThanOrEqualTo({low})")
-        elif high is not None:
-            checks.append(f"Schema.isLessThanOrEqualTo({high})")
+        opts: list[str] = []
+        if min_len is not None:
+            opts.append(f"minCodePoints: {min_len}")
+        if max_len is not None:
+            opts.append(f"maxCodePoints: {max_len}")
+        return f"s.string({{ {', '.join(opts)} }})" if opts else "s.string()"
+    if base in (int, float):
         if min_len is not None or max_len is not None:
             raise Unsupported(f"{where}: length bound on a number")
-    elif metadata:
-        raise Unsupported(f"{where}: constraints on {base!r}")
-    return f".check({', '.join(checks)})" if checks else ""
+        opts = []
+        if low is not None:
+            opts.append(f"min: {low}")
+        if high is not None:
+            opts.append(f"max: {high}")
+        fn = "s.int" if base is int else "s.number"
+        return f"{fn}({{ {', '.join(opts)} }})" if opts else f"{fn}()"
+    if base is bool:
+        if metadata:
+            raise Unsupported(f"{where}: constraints on {base!r}")
+        return "s.boolean"
+    raise Unsupported(f"{where}: constraints on {base!r}")
 
 
 class Generator:
     def __init__(self, module: types.ModuleType):
         self.module = module
-        # Named Literal aliases (RoomStatus = Literal[...]) become named schemas.
+        # Named Literal aliases (RoomStatus = Literal[...]) become named validators.
         self.literals: dict[str, Any] = {
             name: value
             for name, value in vars(module).items()
@@ -135,7 +138,7 @@ class Generator:
             rest = [a for a in args if a is not type(None)]
             if len(rest) != 1 or len(rest) == len(args):
                 raise Unsupported(f"{where}: union {tp!r} (only `X | None` is supported)")
-            return f"Schema.NullOr({self._type(rest[0], metadata, where)})"
+            return f"s.nullOr({self._type(rest[0], metadata, where)})"
         if origin is Literal:
             if metadata:
                 raise Unsupported(f"{where}: constraints on a Literal")
@@ -143,26 +146,20 @@ class Generator:
                 if alias == tp:
                     return name
             return self._literal(tp)
-        if tp is str:
-            return "Schema.String" + _checks(str, metadata, where)
-        if tp is bool:
-            return "Schema.Boolean" + _checks(bool, metadata, where)
-        if tp is int:
-            return "Schema.Int" + _checks(int, metadata, where)
-        if tp is float:
-            return "Schema.Number" + _checks(float, metadata, where)
+        if tp in (str, bool, int, float):
+            return _primitive(tp, metadata, where)
         if metadata:
             raise Unsupported(f"{where}: constraints on {tp!r}")
         if tp is Any:
-            return "Schema.Unknown"
+            return "s.unknown"
         if tp is list or origin is list:
             (item,) = get_args(tp) or (Any,)
-            return f"Schema.Array({self._type(item, [], where)})"
+            return f"s.array({self._type(item, [], where)})"
         if tp is dict or origin is dict:
             key, value = get_args(tp) or (str, Any)
             if key is not str:
                 raise Unsupported(f"{where}: dict key {key!r} (JSON object keys are strings)")
-            return f"Schema.Record(Schema.String, {self._type(value, [], where)})"
+            return f"s.record({self._type(value, [], where)})"
         if isinstance(tp, type) and issubclass(tp, BaseModel):
             if tp.__name__ not in self.emitted:
                 raise Unsupported(f"{where}: {tp.__name__} is not a model defined earlier in {SOURCE}")
@@ -172,15 +169,13 @@ class Generator:
     @staticmethod
     def _literal(tp: Any) -> str:
         values = [_ts_literal(v) for v in get_args(tp)]
-        if len(values) == 1:
-            return f"Schema.Literal({values[0]})"
-        return f"Schema.Literals([{', '.join(values)}])"
+        return f"s.literal({', '.join(values)})"
 
     def _field(self, model: type[BaseModel], name: str, field: FieldInfo) -> str:
         where = f"{model.__name__}.{name}"
         schema = self._type(field.annotation, list(field.metadata), where)
         if not field.is_required():
-            schema = f"Schema.optional({schema})"
+            schema = f"s.optional({schema})"
         return f"  {_ts_key(field.alias or name)}: {schema},"
 
     @staticmethod
@@ -207,15 +202,15 @@ class Generator:
                 lines += ["/**", *[f" * {line.strip()}".rstrip() for line in body], " */"]
         fields = [self._field(model, n, f) for n, f in model.model_fields.items()]
         if fields:
-            lines += [f"export const {name} = Schema.Struct({{", *fields, "});"]
+            lines += [f"export const {name} = s.struct({{", *fields, "});"]
         else:
-            lines.append(f"export const {name} = Schema.Struct({{}});")
-        lines.append(f"export type {name} = typeof {name}.Type;")
+            lines.append(f"export const {name} = s.struct({{}});")
+        lines.append(f"export type {name} = Infer<typeof {name}>;")
         self.emitted.add(name)
         return "\n".join(lines)
 
     def _server_events(self) -> str:
-        """The event-name-to-schema map for events only the server authors."""
+        """The event-name-to-validator map for events only the server authors."""
         events = getattr(self.module, "SERVER_EVENTS", {})
         relayed = getattr(self.module, "RELAYED_EVENTS", frozenset())
         rows = [f"  {_ts_key(e)}: {m.__name__}," for e, m in events.items() if e not in relayed]
@@ -237,14 +232,10 @@ class Generator:
     def render(self) -> str:
         blocks = [HEADER.rstrip("\n")]
         for name, alias in self.literals.items():
-            blocks.append(f"export const {name} = {self._literal(alias)};\nexport type {name} = typeof {name}.Type;")
+            blocks.append(f"export const {name} = {self._literal(alias)};\nexport type {name} = Infer<typeof {name}>;")
             self.emitted.add(name)
         blocks += [self._model(m) for m in self.models]
-        blocks.append(
-            "\n".join(
-                f"export const decode{m.__name__} = Schema.decodeUnknownResult({m.__name__});" for m in self.models
-            )
-        )
+        blocks.append("\n".join(f"export const decode{m.__name__} = makeDecoder({m.__name__});" for m in self.models))
         events = self._server_events()
         if events:
             blocks.append(events)

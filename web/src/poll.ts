@@ -1,20 +1,12 @@
 /**
  * Waiting for something on the page by looking again at intervals.
  *
- * Two shapes, both Effect programs so that a wait has an end and stopping it
- * cancels its timer with it:
- *
  * - `startPolling`: look now, then every `everyMs`, for at most `attempts`
  *   looks. It ends with what was found, or with nothing once the looks run
  *   out. Used for the emulator coming up (web/src/page/shared.ts).
  * - `startEvery`: run something every `everyMs` until stopped. Used for the
  *   gamepad manager's hot-plug poll (web/src/page/gamepad-manager.ts).
- *
- * The first look of `startPolling` is made by the caller's own call, before
- * it returns: the code this replaced did that, and callers rely on it (a
- * running emulator resolves without a timer).
  */
-import { Duration, Effect, Fiber } from 'effect';
 
 export interface PollOptions {
   readonly everyMs: number;
@@ -30,21 +22,6 @@ export interface Polling<A> {
   readonly cancel: () => void;
 }
 
-/** The looks after the first: each one `everyMs` after the one before. */
-export const pollFrom = <A>(
-  look: (attempt: number) => A | undefined,
-  first: number,
-  { everyMs, attempts }: PollOptions,
-): Effect.Effect<A | undefined> =>
-  Effect.gen(function* () {
-    for (let attempt = first; attempt < attempts; attempt++) {
-      yield* Effect.sleep(Duration.millis(everyMs));
-      const found = look(attempt);
-      if (found !== undefined) return found;
-    }
-    return undefined;
-  });
-
 /**
  * Look now and then at intervals. `look` is given the number of the look,
  * from 0, and returns what it found or `undefined` to look again.
@@ -54,31 +31,46 @@ export const startPolling = <A>(look: (attempt: number) => A | undefined, option
   if (found !== undefined || options.attempts <= 1) {
     return { result: Promise.resolve(found), cancel: () => {} };
   }
-  const fiber = Effect.runFork(pollFrom(look, 1, options));
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
   let cancelled = false;
+  let attempt = 1;
+
   const result = new Promise<A | undefined>((resolve) => {
-    void Effect.runPromise(Fiber.join(fiber)).then(
-      (value) => {
-        if (!cancelled) resolve(value);
-      },
-      () => {
-        // Interrupted: a cancelled poll reports nothing.
-      },
-    );
+    const step = (): void => {
+      timer = null;
+      if (cancelled) return;
+      const value = look(attempt);
+      if (value !== undefined) {
+        resolve(value);
+        return;
+      }
+      attempt += 1;
+      if (attempt >= options.attempts) {
+        resolve(undefined);
+        return;
+      }
+      timer = setTimeout(step, options.everyMs);
+    };
+    timer = setTimeout(step, options.everyMs);
   });
+
   return {
     result,
     cancel: () => {
       cancelled = true;
-      Effect.runFork(Fiber.interrupt(fiber));
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
     },
   };
 };
 
 /** Run `run` every `everyMs`, first after one interval. Returns how to stop it. */
 export const startEvery = (run: () => void, everyMs: number): (() => void) => {
-  const fiber = Effect.runFork(Effect.forever(Effect.delay(Effect.sync(run), Duration.millis(everyMs))));
+  const timer = setInterval(run, everyMs);
   return () => {
-    Effect.runFork(Fiber.interrupt(fiber));
+    clearInterval(timer);
   };
 };

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { initialTransition, transition } from 'xstate';
-import { contextualResetMachine } from '../../web/src/contextual-reset-machine.ts';
+import {
+  initialContextualReset,
+  transitionContextualReset,
+  type ContextualResetEvent,
+} from '../../web/src/contextual-reset-machine.ts';
 import {
   contextualResetIntent,
   readNativePause,
@@ -10,9 +13,9 @@ import {
 } from '../../web/src/contextual-reset.ts';
 
 test('contextual reset requires delay and rearms for a same-owner 12CB request', () => {
-  let [s] = initialTransition(contextualResetMachine);
-  const send = (event: Parameters<typeof transition<typeof contextualResetMachine>>[2]) => {
-    [s] = transition(contextualResetMachine, s, event);
+  let s = initialContextualReset();
+  const send = (event: ContextualResetEvent) => {
+    s = transitionContextualReset(s, event);
   };
   send({ type: 'observe', scope: 'match/0/request' });
   send({ type: 'press' });
@@ -99,9 +102,9 @@ test('sudden-death pause uses the active battle pointer and rejects malformed ow
 });
 
 test('cancel, unpause and a new match invalidate stale delay callbacks and held input', () => {
-  let [s] = initialTransition(contextualResetMachine);
-  const send = (event: Parameters<typeof transition<typeof contextualResetMachine>>[2]) => {
-    [s] = transition(contextualResetMachine, s, event);
+  let s = initialContextualReset();
+  const send = (event: ContextualResetEvent) => {
+    s = transitionContextualReset(s, event);
   };
   send({ type: 'observe', scope: 'match-A/owner-0' });
   send({ type: 'cancel' });

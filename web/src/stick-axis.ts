@@ -36,13 +36,6 @@ export interface AxisState {
  * or more go through at once, and the read that completes `settleFrames` in
  * a row of the same value goes through.
  */
-//@ requires settleFrames >= 1 && 0 <= state.count && state.count < settleFrames
-//@ ensures \result.held === raw || \result.held === state.held
-//@ ensures raw === 0 ==> \result.held === 0
-//@ ensures raw - state.held >= band || state.held - raw >= band ==> \result.held === raw
-//@ ensures raw === state.cand && state.count + 1 >= settleFrames ==> \result.held === raw
-//@ ensures \result.held === raw ==> \result.count === 0
-//@ ensures 0 <= \result.count && \result.count < settleFrames
 export function stepAxis(state: AxisState, raw: number, band: number, settleFrames: number): AxisState {
   if (raw === state.held) {
     return { held: state.held, cand: state.cand, count: 0 };

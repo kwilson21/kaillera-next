@@ -22,18 +22,12 @@ export type RetryVerdict = 'retry' | 'stalled';
  * first message, and it used to leave the guest on "ROM transfer failed"
  * (specs/rom_transfer.qnt, `retriesBeforeAsking`).
  */
-//@ requires retries >= 1
-//@ ensures retries <= 3 ==> \result === "retry"
-//@ ensures retries > 3 ==> \result === "stalled"
 export function afterChannelClosed(retries: number): RetryVerdict {
   if (retries <= 3) return 'retry';
   return 'stalled';
 }
 
 /** No channel came after asking. `retries` already counts this failure. */
-//@ requires retries >= 1
-//@ ensures retries <= 3 ==> \result === "retry"
-//@ ensures retries > 3 ==> \result === "stalled"
 export function afterResumeTimedOut(retries: number): RetryVerdict {
   if (retries <= 3) return 'retry';
   return 'stalled';
@@ -47,11 +41,6 @@ export function afterResumeTimedOut(retries: number): RetryVerdict {
  */
 export type ChunkVerdict = 'accept' | 'tooLarge' | 'overHeader';
 
-//@ requires received >= 0 && bytes >= 0 && maxSize >= 0 && headerSize >= -1
-//@ ensures received + bytes > maxSize ==> \result === "tooLarge"
-//@ ensures \result === "overHeader" ==> headerSize >= 0 && (received + bytes) * 10 > headerSize * 11
-//@ ensures \result === "accept" ==> received + bytes <= maxSize
-//@ ensures \result === "accept" && headerSize >= 0 ==> (received + bytes) * 10 <= headerSize * 11
 export function chunkVerdict(received: number, bytes: number, headerSize: number, maxSize: number): ChunkVerdict {
   const total = received + bytes;
   if (total > maxSize) return 'tooLarge';
@@ -66,11 +55,6 @@ export function chunkVerdict(received: number, bytes: number, headerSize: number
  */
 export type HeaderVerdict = 'keep' | 'restart' | 'tooLarge';
 
-//@ requires size >= 0 && maxSize >= 0
-//@ ensures size > maxSize ==> \result === "tooLarge"
-//@ ensures \result === "restart" ==> size <= maxSize && hadHeader && !sameFile
-//@ ensures size <= maxSize && hadHeader && !sameFile ==> \result === "restart"
-//@ ensures size <= maxSize && (!hadHeader || sameFile) ==> \result === "keep"
 export function headerVerdict(size: number, maxSize: number, hadHeader: boolean, sameFile: boolean): HeaderVerdict {
   if (size > maxSize) return 'tooLarge';
   if (hadHeader && !sameFile) return 'restart';

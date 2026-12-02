@@ -6,11 +6,9 @@ import {
   DROP_LOG_LIMIT,
   takeAck,
   takeServerMessage,
-  redactPath,
   type WirePayload,
 } from '../../web/src/socket-boundary.ts';
 import { KNCore } from '../../web/src/index.ts';
-import { UsersUpdated } from '../../web/src/protocol.ts';
 
 const token = { token: '1762992000.9f8e7d' };
 
@@ -46,13 +44,17 @@ test('a record key in the path is payload data and is starred out, whatever it l
   }
 });
 
-test('field names survive at every depth, and array positions are starred', () => {
-  const ast = UsersUpdated.ast;
-  assert.equal(redactPath('at ["hostRom"]["game_id"]', ast), 'at ["hostRom"]["game_id"]');
-  assert.equal(redactPath('at ["players"]["Alice"]["slot"]', ast), 'at ["players"]["*"]["slot"]');
-  // A key that is not in the schema at all tells nothing about where to go next.
-  assert.equal(redactPath('at ["nope"]["slot"]', ast), 'at ["*"]["*"]');
-  assert.equal(redactPath('no path here', ast), 'no path here');
+test('field names survive at every depth, and record keys are starred', () => {
+  const nested = checkServerMessage('users-updated', { ...room, hostRom: { ...hostRom, game_id: 99 } }) ?? '';
+  assert.ok(nested.includes('["hostRom"]["game_id"]'), nested);
+  assert.ok(!nested.includes('99'), nested);
+  const rec =
+    checkServerMessage('users-updated', {
+      ...room,
+      players: { Alice: { ...room.players['pid-host'], slot: 'bad' } },
+    }) ?? '';
+  assert.ok(rec.includes('["players"]["*"]["slot"]'), rec);
+  assert.ok(!rec.includes('Alice') && !rec.includes('bad'), rec);
 });
 
 test('relays and unknown events are not judged', () => {

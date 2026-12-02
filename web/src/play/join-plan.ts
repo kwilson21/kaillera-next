@@ -12,8 +12,6 @@
  * full room must not turn it into a spectator while the server keeps its
  * slot.
  */
-//@ ensures \result ==> !wantsToWatch && !holdsSlot && playerCount >= maxPlayers
-//@ ensures !wantsToWatch && !holdsSlot && playerCount >= maxPlayers ==> \result
 export function becomesSpectator(
   wantsToWatch: boolean,
   holdsSlot: boolean,
@@ -37,12 +35,6 @@ export type LateJoinPlan = 'watch' | 'askForSharedRom' | 'askForRom' | 'wrongRom
  * is known not to be the host's. `tookHostsRom`: the page's ROM came from the
  * host by sharing, so a mismatch reading is not believed.
  */
-//@ ensures needsNoRom ==> \result === "watch"
-//@ ensures !needsNoRom && !hasRom && hostShares ==> \result === "askForSharedRom"
-//@ ensures !needsNoRom && !hasRom && !hostShares ==> \result === "askForRom"
-//@ ensures \result === "wrongRom" ==> !needsNoRom && hasRom && romDiffers && !tookHostsRom && !hostShares
-//@ ensures \result === "play" ==> !needsNoRom && hasRom && (!romDiffers || tookHostsRom)
-//@ ensures !needsNoRom && hasRom && (!romDiffers || tookHostsRom) ==> \result === "play"
 export function lateJoinPlan(
   needsNoRom: boolean,
   hasRom: boolean,

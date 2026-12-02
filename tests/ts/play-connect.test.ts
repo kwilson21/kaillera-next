@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Result } from 'effect';
 import {
   joinRefusal,
   joinRoomRequest,
@@ -70,9 +69,9 @@ test('a guest joins to play or to watch, and resumes the same way as a host', ()
 
 test("every request is one the server's models accept", () => {
   for (const resume of [null, { slot: 3, matchId: 'm1' }, { slot: null, matchId: '' }]) {
-    assert.ok(Result.isSuccess(decodeOpenRoomPayload(openRoomRequest(JOINER, 'ssb64', resume))));
+    assert.equal(decodeOpenRoomPayload(openRoomRequest(JOINER, 'ssb64', resume)).ok, true);
     for (const spectate of [true, false]) {
-      assert.ok(Result.isSuccess(decodeJoinRoomPayload(joinRoomRequest(JOINER, spectate, resume))));
+      assert.equal(decodeJoinRoomPayload(joinRoomRequest(JOINER, spectate, resume)).ok, true);
     }
   }
 });

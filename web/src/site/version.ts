@@ -261,8 +261,11 @@ export const startVersion = <E extends SiteElement<E>>(host: VersionHost<E>): vo
     return created;
   };
 
+  const activeDismiss = new Map<string, () => void>();
+
   /** A window over the page: a dimmed backdrop, a card, and a header with a title and a close button. */
   const openWindow = (id: string, heading: E) => {
+    activeDismiss.get(id)?.();
     document.getElementById(id)?.remove();
     const backdrop = element('div', {
       position: 'fixed',
@@ -299,7 +302,11 @@ export const startVersion = <E extends SiteElement<E>>(host: VersionHost<E>): vo
       { background: 'none', border: 'none', color: '#888', fontSize: '24px', cursor: 'pointer', padding: '0 4px' },
       '×',
     );
-    close.addEventListener('click', () => backdrop.remove());
+    close.addEventListener('click', () => {
+      const fn = activeDismiss.get(id);
+      if (fn) fn();
+      else backdrop.remove();
+    });
     header.append(heading, close);
     card.appendChild(header);
     return { backdrop, card };
@@ -309,15 +316,19 @@ export const startVersion = <E extends SiteElement<E>>(host: VersionHost<E>): vo
   const show = (backdrop: E, card: E): void => {
     backdrop.appendChild(card);
     document.body.appendChild(backdrop);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) backdrop.remove();
-    });
+    const id = backdrop.id;
     const onKey = (event: SiteKey): void => {
-      if (event.key === 'Escape') {
-        backdrop.remove();
-        document.removeEventListener('keydown', onKey);
-      }
+      if (event.key === 'Escape') dismiss();
     };
+    const dismiss = (): void => {
+      activeDismiss.delete(id);
+      backdrop.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    activeDismiss.set(id, dismiss);
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) dismiss();
+    });
     document.addEventListener('keydown', onKey);
   };
 

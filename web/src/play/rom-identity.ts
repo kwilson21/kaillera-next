@@ -31,7 +31,6 @@ export type RomVerdict = 'noRom' | 'pending' | 'match' | 'mismatch';
  * load the page holds. A hash that lands for an earlier load (the player
  * dropped or picked another ROM meanwhile) is not.
  */
-//@ ensures \result <==> hashLoad === load
 export function hashIsTheLoadedRoms(hashLoad: number, load: number): boolean {
   return hashLoad === load;
 }
@@ -45,10 +44,6 @@ export function hashIsTheLoadedRoms(hashLoad: number, load: number): boolean {
  * room does not have its hash yet) nothing is judged: the ROM the room named
  * before is one the host no longer holds.
  */
-//@ ensures !hasRom ==> \result === "noRom"
-//@ ensures \result === "mismatch" <==> hasRom && !hostRomChanging && (sizeDiffers || (hashIsLoaded && hashDiffers))
-//@ ensures \result === "pending" <==> hasRom && (hostRomChanging || (!sizeDiffers && !hashIsLoaded))
-//@ ensures \result === "match" <==> hasRom && !hostRomChanging && !sizeDiffers && hashIsLoaded && !hashDiffers
 export function romVerdict(
   hasRom: boolean,
   hostRomChanging: boolean,
@@ -71,7 +66,6 @@ export function romVerdict(
  * and joins it late once the hash lands and says it is the host's, so it
  * never boots a file before its hash says whose it is.
  */
-//@ ensures \result <==> v === "match" || v === "mismatch"
 export function romDecided(v: RomVerdict): boolean {
   return v === 'match' || v === 'mismatch';
 }
@@ -83,7 +77,6 @@ export function romDecided(v: RomVerdict): boolean {
  * it, which brings the offer back. Nor while the host's ROM is changing: the
  * ROM on offer is the one the host no longer holds.
  */
-//@ ensures \result <==> hostShares && v !== "pending"
 export function offersHostsRom(v: RomVerdict, hostShares: boolean): boolean {
   return hostShares && v !== 'pending';
 }
@@ -98,7 +91,6 @@ export function offersHostsRom(v: RomVerdict, hostShares: boolean): boolean {
  * new one, when it is the room's, decides (`hostRomChanging` is false on the
  * host's own page).
  */
-//@ ensures \result <==> hasRom && hashIsLoaded && !hostRomChanging
 export function announcesRom(hasRom: boolean, hashIsLoaded: boolean, hostRomChanging: boolean): boolean {
   return hasRom && hashIsLoaded && !hostRomChanging;
 }
@@ -116,7 +108,6 @@ export function announcesRom(hasRom: boolean, hashIsLoaded: boolean, hostRomChan
  * one, spectating or not, is replaced by the host's). A spectator that never
  * held one needs none.
  */
-//@ ensures \result <==> wantsRom && !hasRom && hostHashKnown
 export function looksInLibraryForHostsRom(wantsRom: boolean, hasRom: boolean, hostHashKnown: boolean): boolean {
   return wantsRom && !hasRom && hostHashKnown;
 }

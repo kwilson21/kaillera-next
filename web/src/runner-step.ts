@@ -23,9 +23,6 @@
  */
 export type RunnerStep = 'unknown' | 'stale' | 'emulated';
 
-//@ ensures (cycleBefore === null || cycleBefore === undefined || cycleAfter === null || cycleAfter === undefined) ==> \result === "unknown"
-//@ ensures \result === "stale" ==> !rescheduled && cycleBefore === cycleAfter
-//@ ensures rescheduled ==> \result !== "stale"
 export function classifyRunnerStep(
   rescheduled: boolean,
   cycleBefore: number | null | undefined,

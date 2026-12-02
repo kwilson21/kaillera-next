@@ -6,71 +6,71 @@
  * Server-to-client payloads list every key the server sends; unknown keys are
  * ignored on decode, so a newer server does not break an older page.
  */
-import { Schema } from 'effect';
+import { makeDecoder, s, type Infer } from './wire.ts';
 
-export const GameMode = Schema.Literals(['rollback', 'lockstep', 'streaming']);
-export type GameMode = typeof GameMode.Type;
+export const GameMode = s.literal('rollback', 'lockstep', 'streaming');
+export type GameMode = Infer<typeof GameMode>;
 
-export const RoomStatus = Schema.Literals(['lobby', 'playing']);
-export type RoomStatus = typeof RoomStatus.Type;
+export const RoomStatus = s.literal('lobby', 'playing');
+export type RoomStatus = Infer<typeof RoomStatus>;
 
-export const OpenRoomExtra = Schema.Struct({
-  sessionid: Schema.optional(Schema.String),
-  persistentId: Schema.optional(Schema.String),
-  reconnectToken: Schema.optional(Schema.String),
-  player_name: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(32))),
-  room_name: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(64))),
-  game_id: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(32))),
-  room_password: Schema.optional(Schema.NullOr(Schema.String)),
-  fresh: Schema.optional(Schema.Boolean),
-  resume: Schema.optional(Schema.Boolean),
-  slot: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 })))),
-  matchId: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(64))),
+export const OpenRoomExtra = s.struct({
+  sessionid: s.optional(s.string({ maxCodePoints: 64 })),
+  persistentId: s.optional(s.string({ maxCodePoints: 128 })),
+  reconnectToken: s.optional(s.string({ maxCodePoints: 512 })),
+  player_name: s.optional(s.string({ maxCodePoints: 32 })),
+  room_name: s.optional(s.string({ maxCodePoints: 64 })),
+  game_id: s.optional(s.string({ maxCodePoints: 32 })),
+  room_password: s.optional(s.nullOr(s.string({ maxCodePoints: 128 }))),
+  fresh: s.optional(s.boolean),
+  resume: s.optional(s.boolean),
+  slot: s.optional(s.nullOr(s.int({ min: 0, max: 3 }))),
+  matchId: s.optional(s.string({ maxCodePoints: 64 })),
 });
-export type OpenRoomExtra = typeof OpenRoomExtra.Type;
+export type OpenRoomExtra = Infer<typeof OpenRoomExtra>;
 
-export const OpenRoomPayload = Schema.Struct({
-  extra: Schema.optional(OpenRoomExtra),
-  password: Schema.optional(Schema.NullOr(Schema.String)),
-  maxPlayers: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 }))),
+export const OpenRoomPayload = s.struct({
+  extra: s.optional(OpenRoomExtra),
+  password: s.optional(s.nullOr(s.string({ maxCodePoints: 128 }))),
+  maxPlayers: s.optional(s.int({ min: 1, max: 4 })),
 });
-export type OpenRoomPayload = typeof OpenRoomPayload.Type;
+export type OpenRoomPayload = Infer<typeof OpenRoomPayload>;
 
-export const JoinRoomExtra = Schema.Struct({
-  sessionid: Schema.optional(Schema.String),
-  persistentId: Schema.optional(Schema.String),
-  reconnectToken: Schema.optional(Schema.String),
-  player_name: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(32))),
-  spectate: Schema.optional(Schema.Boolean),
-  resume: Schema.optional(Schema.Boolean),
-  slot: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 })))),
-  matchId: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(64))),
+export const JoinRoomExtra = s.struct({
+  sessionid: s.optional(s.string({ maxCodePoints: 64 })),
+  persistentId: s.optional(s.string({ maxCodePoints: 128 })),
+  reconnectToken: s.optional(s.string({ maxCodePoints: 512 })),
+  player_name: s.optional(s.string({ maxCodePoints: 32 })),
+  spectate: s.optional(s.boolean),
+  resume: s.optional(s.boolean),
+  slot: s.optional(s.nullOr(s.int({ min: 0, max: 3 }))),
+  matchId: s.optional(s.string({ maxCodePoints: 64 })),
 });
-export type JoinRoomExtra = typeof JoinRoomExtra.Type;
+export type JoinRoomExtra = Infer<typeof JoinRoomExtra>;
 
-export const JoinRoomPayload = Schema.Struct({
-  extra: Schema.optional(JoinRoomExtra),
-  password: Schema.optional(Schema.NullOr(Schema.String)),
+export const JoinRoomPayload = s.struct({
+  extra: s.optional(JoinRoomExtra),
+  password: s.optional(s.nullOr(s.string({ maxCodePoints: 128 }))),
 });
-export type JoinRoomPayload = typeof JoinRoomPayload.Type;
+export type JoinRoomPayload = Infer<typeof JoinRoomPayload>;
 
-export const ClaimSlotPayload = Schema.Struct({
-  slot: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 })))),
+export const ClaimSlotPayload = s.struct({
+  slot: s.optional(s.nullOr(s.int({ min: 0, max: 3 }))),
 });
-export type ClaimSlotPayload = typeof ClaimSlotPayload.Type;
+export type ClaimSlotPayload = Infer<typeof ClaimSlotPayload>;
 
-export const SetNamePayload = Schema.Struct({
-  name: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(24))),
+export const SetNamePayload = s.struct({
+  name: s.optional(s.string({ maxCodePoints: 24 })),
 });
-export type SetNamePayload = typeof SetNamePayload.Type;
+export type SetNamePayload = Infer<typeof SetNamePayload>;
 
-export const StartGamePayload = Schema.Struct({
-  mode: Schema.optional(GameMode),
-  resyncEnabled: Schema.optional(Schema.Boolean),
-  romHash: Schema.optional(Schema.NullOr(Schema.String)),
-  gameId: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxCodePoints(32)))),
+export const StartGamePayload = s.struct({
+  mode: s.optional(GameMode),
+  resyncEnabled: s.optional(s.boolean),
+  romHash: s.optional(s.nullOr(s.string({ maxCodePoints: 128 }))),
+  gameId: s.optional(s.nullOr(s.string({ maxCodePoints: 32 }))),
 });
-export type StartGamePayload = typeof StartGamePayload.Type;
+export type StartGamePayload = Infer<typeof StartGamePayload>;
 
 /**
  * A player who joined a match in play says it is now in it.
@@ -78,200 +78,200 @@ export type StartGamePayload = typeof StartGamePayload.Type;
  * Until then the server counts it as waiting, and ends a match in which
  * every player left is waiting (signaling.match_is_abandoned).
  */
-export const MatchJoinedPayload = Schema.Struct({
-  matchId: Schema.String.check(Schema.isMaxCodePoints(64)),
+export const MatchJoinedPayload = s.struct({
+  matchId: s.string({ maxCodePoints: 64 }),
 });
-export type MatchJoinedPayload = typeof MatchJoinedPayload.Type;
+export type MatchJoinedPayload = Infer<typeof MatchJoinedPayload>;
 
-export const EndGamePayload = Schema.Struct({
-  matchId: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxCodePoints(64)))),
+export const EndGamePayload = s.struct({
+  matchId: s.optional(s.nullOr(s.string({ maxCodePoints: 64 }))),
 });
-export type EndGamePayload = typeof EndGamePayload.Type;
+export type EndGamePayload = Infer<typeof EndGamePayload>;
 
-export const SetModePayload = Schema.Struct({
-  mode: Schema.optional(GameMode),
+export const SetModePayload = s.struct({
+  mode: s.optional(GameMode),
 });
-export type SetModePayload = typeof SetModePayload.Type;
+export type SetModePayload = Infer<typeof SetModePayload>;
 
-export const SetGameIdPayload = Schema.Struct({
-  game_id: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(32))),
+export const SetGameIdPayload = s.struct({
+  game_id: s.optional(s.string({ maxCodePoints: 32 })),
 });
-export type SetGameIdPayload = typeof SetGameIdPayload.Type;
+export type SetGameIdPayload = Infer<typeof SetGameIdPayload>;
 
-export const RomSharingTogglePayload = Schema.Struct({
-  enabled: Schema.optional(Schema.Boolean),
+export const RomSharingTogglePayload = s.struct({
+  enabled: s.optional(s.boolean),
 });
-export type RomSharingTogglePayload = typeof RomSharingTogglePayload.Type;
+export type RomSharingTogglePayload = Infer<typeof RomSharingTogglePayload>;
 
-export const SetListedPayload = Schema.Struct({
-  listed: Schema.optional(Schema.Boolean),
+export const SetListedPayload = s.struct({
+  listed: s.optional(s.boolean),
 });
-export type SetListedPayload = typeof SetListedPayload.Type;
+export type SetListedPayload = Infer<typeof SetListedPayload>;
 
-export const RomReadyPayload = Schema.Struct({
-  ready: Schema.optional(Schema.Boolean),
-  prompt: Schema.optional(Schema.Boolean),
-  pending: Schema.optional(Schema.Boolean),
-  hash: Schema.optional(Schema.NullOr(Schema.String)),
-  name: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxCodePoints(128)))),
-  size: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 536870912 })))),
+export const RomReadyPayload = s.struct({
+  ready: s.optional(s.boolean),
+  prompt: s.optional(s.boolean),
+  pending: s.optional(s.boolean),
+  hash: s.optional(s.nullOr(s.string({ maxCodePoints: 128 }))),
+  name: s.optional(s.nullOr(s.string({ maxCodePoints: 128 }))),
+  size: s.optional(s.nullOr(s.int({ min: 0, max: 536870912 }))),
 });
-export type RomReadyPayload = typeof RomReadyPayload.Type;
+export type RomReadyPayload = Infer<typeof RomReadyPayload>;
 
-export const InputTypePayload = Schema.Struct({
-  type: Schema.optional(Schema.String),
+export const InputTypePayload = s.struct({
+  type: s.optional(s.string()),
 });
-export type InputTypePayload = typeof InputTypePayload.Type;
+export type InputTypePayload = Infer<typeof InputTypePayload>;
 
-export const DeviceTypePayload = Schema.Struct({
-  type: Schema.optional(Schema.String),
+export const DeviceTypePayload = s.struct({
+  type: s.optional(s.string()),
 });
-export type DeviceTypePayload = typeof DeviceTypePayload.Type;
+export type DeviceTypePayload = Infer<typeof DeviceTypePayload>;
 
-export const SessionLogPayload = Schema.Struct({
-  matchId: Schema.optional(Schema.String),
-  entries: Schema.optional(Schema.Array(Schema.Unknown)),
-  epoch: Schema.optional(Schema.String.check(Schema.isMaxCodePoints(64))),
-  summary: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-  context: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-  inputAudit: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-  audit: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+export const SessionLogPayload = s.struct({
+  matchId: s.optional(s.string()),
+  entries: s.optional(s.array(s.unknown)),
+  epoch: s.optional(s.string({ maxCodePoints: 64 })),
+  summary: s.optional(s.record(s.unknown)),
+  context: s.optional(s.record(s.unknown)),
+  inputAudit: s.optional(s.record(s.unknown)),
+  audit: s.optional(s.record(s.unknown)),
 });
-export type SessionLogPayload = typeof SessionLogPayload.Type;
+export type SessionLogPayload = Infer<typeof SessionLogPayload>;
 
-export const FeedbackPayload = Schema.Struct({
-  category: Schema.Literals(['bug', 'feature', 'general']),
-  message: Schema.String.check(Schema.isMinCodePoints(1), Schema.isMaxCodePoints(2000)),
-  email: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxCodePoints(254)))),
-  company_fax: Schema.optional(Schema.NullOr(Schema.String)),
-  page: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxCodePoints(20)))),
-  context: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
+export const FeedbackPayload = s.struct({
+  category: s.literal('bug', 'feature', 'general'),
+  message: s.string({ minCodePoints: 1, maxCodePoints: 2000 }),
+  email: s.optional(s.nullOr(s.string({ maxCodePoints: 254 }))),
+  company_fax: s.optional(s.nullOr(s.string())),
+  page: s.optional(s.nullOr(s.string({ maxCodePoints: 20 }))),
+  context: s.optional(s.nullOr(s.record(s.unknown))),
 });
-export type FeedbackPayload = typeof FeedbackPayload.Type;
+export type FeedbackPayload = Infer<typeof FeedbackPayload>;
 
-export const RoomPlayer = Schema.Struct({
-  socketId: Schema.String,
-  playerName: Schema.String,
-  slot: Schema.NullOr(Schema.Int),
-  romReady: Schema.Boolean,
-  romPrompt: Schema.optional(Schema.Boolean),
-  inputType: Schema.String,
-  deviceType: Schema.String,
+export const RoomPlayer = s.struct({
+  socketId: s.string(),
+  playerName: s.string(),
+  slot: s.nullOr(s.int()),
+  romReady: s.boolean,
+  romPrompt: s.optional(s.boolean),
+  inputType: s.string(),
+  deviceType: s.string(),
 });
-export type RoomPlayer = typeof RoomPlayer.Type;
+export type RoomPlayer = Infer<typeof RoomPlayer>;
 
-export const RoomSpectator = Schema.Struct({
-  socketId: Schema.String,
-  playerName: Schema.String,
+export const RoomSpectator = s.struct({
+  socketId: s.string(),
+  playerName: s.string(),
 });
-export type RoomSpectator = typeof RoomSpectator.Type;
+export type RoomSpectator = Infer<typeof RoomSpectator>;
 
-export const HostRom = Schema.Struct({
-  hash: Schema.NullOr(Schema.String),
-  name: Schema.NullOr(Schema.String),
-  size: Schema.NullOr(Schema.Int),
-  gameId: Schema.String,
-  game_id: Schema.String,
-  changing: Schema.optional(Schema.Boolean),
+export const HostRom = s.struct({
+  hash: s.nullOr(s.string()),
+  name: s.nullOr(s.string()),
+  size: s.nullOr(s.int()),
+  gameId: s.string(),
+  game_id: s.string(),
+  changing: s.optional(s.boolean),
 });
-export type HostRom = typeof HostRom.Type;
+export type HostRom = Infer<typeof HostRom>;
 
 /** `users-updated`: the room as every member should see it. */
-export const UsersUpdated = Schema.Struct({
-  players: Schema.Record(Schema.String, RoomPlayer),
-  spectators: Schema.Record(Schema.String, RoomSpectator),
-  owner: Schema.String,
-  romSharing: Schema.Boolean,
-  romHash: Schema.NullOr(Schema.String),
-  romName: Schema.NullOr(Schema.String),
-  rom_name: Schema.NullOr(Schema.String),
-  romSize: Schema.NullOr(Schema.Int),
-  rom_size: Schema.NullOr(Schema.Int),
+export const UsersUpdated = s.struct({
+  players: s.record(RoomPlayer),
+  spectators: s.record(RoomSpectator),
+  owner: s.string(),
+  romSharing: s.boolean,
+  romHash: s.nullOr(s.string()),
+  romName: s.nullOr(s.string()),
+  rom_name: s.nullOr(s.string()),
+  romSize: s.nullOr(s.int()),
+  rom_size: s.nullOr(s.int()),
   hostRom: HostRom,
-  gameId: Schema.String,
-  game_id: Schema.String,
-  mode: Schema.NullOr(GameMode),
+  gameId: s.string(),
+  game_id: s.string(),
+  mode: s.nullOr(GameMode),
   status: RoomStatus,
-  listed: Schema.Boolean,
+  listed: s.boolean,
 });
-export type UsersUpdated = typeof UsersUpdated.Type;
+export type UsersUpdated = Infer<typeof UsersUpdated>;
 
 /** The second value of the `join-room` ack (the first is an error or null). */
-export const JoinRoomAck = Schema.Struct({
-  players: Schema.Record(Schema.String, RoomPlayer),
-  spectators: Schema.Record(Schema.String, RoomSpectator),
-  owner: Schema.String,
-  romSharing: Schema.Boolean,
-  romHash: Schema.NullOr(Schema.String),
-  romName: Schema.NullOr(Schema.String),
-  rom_name: Schema.NullOr(Schema.String),
-  romSize: Schema.NullOr(Schema.Int),
-  rom_size: Schema.NullOr(Schema.Int),
+export const JoinRoomAck = s.struct({
+  players: s.record(RoomPlayer),
+  spectators: s.record(RoomSpectator),
+  owner: s.string(),
+  romSharing: s.boolean,
+  romHash: s.nullOr(s.string()),
+  romName: s.nullOr(s.string()),
+  rom_name: s.nullOr(s.string()),
+  romSize: s.nullOr(s.int()),
+  rom_size: s.nullOr(s.int()),
   hostRom: HostRom,
-  gameId: Schema.String,
-  game_id: Schema.String,
-  mode: Schema.NullOr(GameMode),
+  gameId: s.string(),
+  game_id: s.string(),
+  mode: s.nullOr(GameMode),
   status: RoomStatus,
-  listed: Schema.Boolean,
-  rom_hash: Schema.NullOr(Schema.String),
-  rom_sharing: Schema.Boolean,
-  matchId: Schema.NullOr(Schema.String),
+  listed: s.boolean,
+  rom_hash: s.nullOr(s.string()),
+  rom_sharing: s.boolean,
+  matchId: s.nullOr(s.string()),
 });
-export type JoinRoomAck = typeof JoinRoomAck.Type;
+export type JoinRoomAck = Infer<typeof JoinRoomAck>;
 
 /** `game-started`. */
-export const GameStarted = Schema.Struct({
+export const GameStarted = s.struct({
   mode: GameMode,
-  resyncEnabled: Schema.Boolean,
-  romHash: Schema.NullOr(Schema.String),
-  romName: Schema.NullOr(Schema.String),
-  rom_name: Schema.NullOr(Schema.String),
-  romSize: Schema.NullOr(Schema.Int),
-  rom_size: Schema.NullOr(Schema.Int),
+  resyncEnabled: s.boolean,
+  romHash: s.nullOr(s.string()),
+  romName: s.nullOr(s.string()),
+  rom_name: s.nullOr(s.string()),
+  romSize: s.nullOr(s.int()),
+  rom_size: s.nullOr(s.int()),
   hostRom: HostRom,
-  gameId: Schema.String,
-  matchId: Schema.String,
+  gameId: s.string(),
+  matchId: s.string(),
 });
-export type GameStarted = typeof GameStarted.Type;
+export type GameStarted = Infer<typeof GameStarted>;
 
 /** `game-ended`. */
-export const GameEnded = Schema.Struct({
-  matchId: Schema.NullOr(Schema.String),
+export const GameEnded = s.struct({
+  matchId: s.nullOr(s.string()),
 });
-export type GameEnded = typeof GameEnded.Type;
+export type GameEnded = Infer<typeof GameEnded>;
 
 /** `rom-sharing-updated`. */
-export const RomSharingUpdated = Schema.Struct({
-  romSharing: Schema.Boolean,
+export const RomSharingUpdated = s.struct({
+  romSharing: s.boolean,
 });
-export type RomSharingUpdated = typeof RomSharingUpdated.Type;
+export type RomSharingUpdated = Infer<typeof RomSharingUpdated>;
 
 /**
  * `webrtc-signal` as the server itself sends it, to a room's new owner.
  *
  * Every other `webrtc-signal` is a relay of what a peer sent.
  */
-export const RenegotiateRequest = Schema.Struct({
-  requestRenegotiate: Schema.Literal(true),
+export const RenegotiateRequest = s.struct({
+  requestRenegotiate: s.literal(true),
 });
-export type RenegotiateRequest = typeof RenegotiateRequest.Type;
+export type RenegotiateRequest = Infer<typeof RenegotiateRequest>;
 
 /**
  * The `session-log` ack: the last log and audit seq the server has stored.
  *
  * A flush the server turns away is acked with no data at all.
  */
-export const SessionLogAck = Schema.Struct({
-  lastSeq: Schema.Int,
-  auditLastSeq: Schema.Int,
+export const SessionLogAck = s.struct({
+  lastSeq: s.int(),
+  auditLastSeq: s.int(),
 });
-export type SessionLogAck = typeof SessionLogAck.Type;
+export type SessionLogAck = Infer<typeof SessionLogAck>;
 
 /** `upload-token` and `reconnect-token`. */
-export const TokenMessage = Schema.Struct({
-  token: Schema.String,
+export const TokenMessage = s.struct({
+  token: s.string(),
 });
-export type TokenMessage = typeof TokenMessage.Type;
+export type TokenMessage = Infer<typeof TokenMessage>;
 
 /**
  * Who sent a relayed `data-message`, `snapshot` or `input`, as the server knows it.
@@ -280,43 +280,43 @@ export type TokenMessage = typeof TokenMessage.Type;
  * (`RELAY_SENDER_KEY`), replacing anything the sender put there. The rest
  * of a relayed message is the sender's own words.
  */
-export const RelaySender = Schema.Struct({
-  sid: Schema.String,
-  slot: Schema.NullOr(Schema.Int),
-  owner: Schema.Boolean,
+export const RelaySender = s.struct({
+  sid: s.string(),
+  slot: s.nullOr(s.int()),
+  owner: s.boolean,
 });
-export type RelaySender = typeof RelaySender.Type;
+export type RelaySender = Infer<typeof RelaySender>;
 
-export const decodeOpenRoomExtra = Schema.decodeUnknownResult(OpenRoomExtra);
-export const decodeOpenRoomPayload = Schema.decodeUnknownResult(OpenRoomPayload);
-export const decodeJoinRoomExtra = Schema.decodeUnknownResult(JoinRoomExtra);
-export const decodeJoinRoomPayload = Schema.decodeUnknownResult(JoinRoomPayload);
-export const decodeClaimSlotPayload = Schema.decodeUnknownResult(ClaimSlotPayload);
-export const decodeSetNamePayload = Schema.decodeUnknownResult(SetNamePayload);
-export const decodeStartGamePayload = Schema.decodeUnknownResult(StartGamePayload);
-export const decodeMatchJoinedPayload = Schema.decodeUnknownResult(MatchJoinedPayload);
-export const decodeEndGamePayload = Schema.decodeUnknownResult(EndGamePayload);
-export const decodeSetModePayload = Schema.decodeUnknownResult(SetModePayload);
-export const decodeSetGameIdPayload = Schema.decodeUnknownResult(SetGameIdPayload);
-export const decodeRomSharingTogglePayload = Schema.decodeUnknownResult(RomSharingTogglePayload);
-export const decodeSetListedPayload = Schema.decodeUnknownResult(SetListedPayload);
-export const decodeRomReadyPayload = Schema.decodeUnknownResult(RomReadyPayload);
-export const decodeInputTypePayload = Schema.decodeUnknownResult(InputTypePayload);
-export const decodeDeviceTypePayload = Schema.decodeUnknownResult(DeviceTypePayload);
-export const decodeSessionLogPayload = Schema.decodeUnknownResult(SessionLogPayload);
-export const decodeFeedbackPayload = Schema.decodeUnknownResult(FeedbackPayload);
-export const decodeRoomPlayer = Schema.decodeUnknownResult(RoomPlayer);
-export const decodeRoomSpectator = Schema.decodeUnknownResult(RoomSpectator);
-export const decodeHostRom = Schema.decodeUnknownResult(HostRom);
-export const decodeUsersUpdated = Schema.decodeUnknownResult(UsersUpdated);
-export const decodeJoinRoomAck = Schema.decodeUnknownResult(JoinRoomAck);
-export const decodeGameStarted = Schema.decodeUnknownResult(GameStarted);
-export const decodeGameEnded = Schema.decodeUnknownResult(GameEnded);
-export const decodeRomSharingUpdated = Schema.decodeUnknownResult(RomSharingUpdated);
-export const decodeRenegotiateRequest = Schema.decodeUnknownResult(RenegotiateRequest);
-export const decodeSessionLogAck = Schema.decodeUnknownResult(SessionLogAck);
-export const decodeTokenMessage = Schema.decodeUnknownResult(TokenMessage);
-export const decodeRelaySender = Schema.decodeUnknownResult(RelaySender);
+export const decodeOpenRoomExtra = makeDecoder(OpenRoomExtra);
+export const decodeOpenRoomPayload = makeDecoder(OpenRoomPayload);
+export const decodeJoinRoomExtra = makeDecoder(JoinRoomExtra);
+export const decodeJoinRoomPayload = makeDecoder(JoinRoomPayload);
+export const decodeClaimSlotPayload = makeDecoder(ClaimSlotPayload);
+export const decodeSetNamePayload = makeDecoder(SetNamePayload);
+export const decodeStartGamePayload = makeDecoder(StartGamePayload);
+export const decodeMatchJoinedPayload = makeDecoder(MatchJoinedPayload);
+export const decodeEndGamePayload = makeDecoder(EndGamePayload);
+export const decodeSetModePayload = makeDecoder(SetModePayload);
+export const decodeSetGameIdPayload = makeDecoder(SetGameIdPayload);
+export const decodeRomSharingTogglePayload = makeDecoder(RomSharingTogglePayload);
+export const decodeSetListedPayload = makeDecoder(SetListedPayload);
+export const decodeRomReadyPayload = makeDecoder(RomReadyPayload);
+export const decodeInputTypePayload = makeDecoder(InputTypePayload);
+export const decodeDeviceTypePayload = makeDecoder(DeviceTypePayload);
+export const decodeSessionLogPayload = makeDecoder(SessionLogPayload);
+export const decodeFeedbackPayload = makeDecoder(FeedbackPayload);
+export const decodeRoomPlayer = makeDecoder(RoomPlayer);
+export const decodeRoomSpectator = makeDecoder(RoomSpectator);
+export const decodeHostRom = makeDecoder(HostRom);
+export const decodeUsersUpdated = makeDecoder(UsersUpdated);
+export const decodeJoinRoomAck = makeDecoder(JoinRoomAck);
+export const decodeGameStarted = makeDecoder(GameStarted);
+export const decodeGameEnded = makeDecoder(GameEnded);
+export const decodeRomSharingUpdated = makeDecoder(RomSharingUpdated);
+export const decodeRenegotiateRequest = makeDecoder(RenegotiateRequest);
+export const decodeSessionLogAck = makeDecoder(SessionLogAck);
+export const decodeTokenMessage = makeDecoder(TokenMessage);
+export const decodeRelaySender = makeDecoder(RelaySender);
 
 /**
  * Server-authored events by name. Events that also relay what another

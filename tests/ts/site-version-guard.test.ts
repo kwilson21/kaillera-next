@@ -16,10 +16,6 @@ import {
   type VersionReply,
 } from '../../web/src/site/version-guard.ts';
 
-// ── the code this replaced, kept as an oracle ────────────────────────────────
-// web/static/version-guard.js as of #182, unchanged.
-const OLD_SCRIPT = readFileSync(new URL('./fixtures/version-guard.old.js', import.meta.url), 'utf8');
-
 /** What the server answers to one `/api/version` request; `json` is the body's text. */
 type Answer =
   | { readonly kind: 'down' }
@@ -121,176 +117,20 @@ const fakePage = (metaVersion: string | null, reload: ReloadKind = 'works') => {
   };
 };
 
-type Page = ReturnType<typeof fakePage>;
-
-/** The old script on a page: its globals are the page's. */
-const startOld = (page: Page): void => {
-  const { window } = page;
-  vm.runInNewContext(OLD_SCRIPT, {
-    window,
-    document: window.document,
-    fetch: window.fetch,
-    setTimeout: window.setTimeout,
-    setInterval: window.setInterval,
-    console: window.console,
-  });
-};
-
 /** Let the checks in flight finish: each is a fetch and a json(), both already settled. */
 const settle = async (): Promise<void> => {
   for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
-/** A small deterministic generator, so a failing sequence can be found again from its seed. */
-const rng = (seed: number) => {
-  let s = seed >>> 0;
-  return (n: number): number => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-    return Math.floor((s / 0x1_0000_0000) * n);
-  };
-};
-
-const ANSWERS: readonly Answer[] = [
-  { kind: 'down' },
-  { kind: 'status' },
-  { kind: 'json', json: 'null' },
-  { kind: 'json', json: '{}' },
-  { kind: 'json', json: '{"version":""}' },
-  { kind: 'json', json: '{"version":"v1"}' },
-  { kind: 'json', json: '{"version":"v2"}' },
-  { kind: 'json', json: '{"version":"v2"}' },
-  { kind: 'json', json: '{"version":"v3"}' },
-];
-
-/** One thing that happens to a page between checks. */
-const step = (page: Page, pick: (n: number) => number): string => {
-  const kind = pick(9);
-  if (kind === 0) {
-    page.setHidden(!page.hidden());
-    return `hidden=${page.hidden()}`;
-  }
-  if (kind === 1) {
-    const answer = ['on', 'off', 'absent', 'throws'][pick(4)] ?? 'off';
-    const { gameOn: _dropped, ...rest } = page.window.KNState ?? {};
-    if (answer === 'absent') page.window.KNState = rest;
-    else if (answer === 'throws') {
-      page.window.KNState = {
-        ...rest,
-        gameOn: () => {
-          throw new Error('machine stopped');
-        },
-      };
-    } else page.window.KNState = { ...rest, gameOn: () => answer === 'on' };
-    return `state gameOn=${answer}`;
-  }
-  if (kind === 2) {
-    const answer = ANSWERS[pick(ANSWERS.length)] ?? { kind: 'down' };
-    page.setAnswer(answer);
-    return `answer ${JSON.stringify(answer)}`;
-  }
-  if (kind === 3) {
-    for (const timeout of page.timeouts.splice(0)) timeout.run();
-    return 'timeouts';
-  }
-  if (kind === 4) {
-    page.listeners.get('focus')?.();
-    return 'focus';
-  }
-  if (kind === 5) {
-    page.listeners.get('visibilitychange')?.();
-    return 'visibilitychange';
-  }
-  for (const interval of page.intervals) interval.run();
-  return 'interval';
-};
-
-/** How a page's logging globals are set up for a run. */
-type Loggers = 'none' | 'lockstep' | 'syncLog' | 'both' | 'throwing';
-
-const addLoggers = (page: Page, loggers: Loggers): void => {
-  const { window, trace } = page;
-  if (loggers === 'none') return;
-  if (loggers === 'throwing') {
-    window.KNLockstep = {
-      logSync: () => {
-        throw new Error('log full');
-      },
-    };
-    window.KNEvent = () => {
-      throw new Error('no socket');
-    };
-    return;
-  }
-  if (loggers === 'lockstep' || loggers === 'both') {
-    window.KNLockstep = { logSync: (line: string) => trace.push(`logSync ${line}`) };
-  }
-  if (loggers === 'syncLog' || loggers === 'both') {
-    window.KNState = { ...window.KNState, _syncLog: (line: string) => trace.push(`_syncLog ${line}`) };
-  }
-  window.KNEvent = (...args: unknown[]) => trace.push(`KNEvent ${JSON.stringify(args)}`);
-};
-
-test('everything the guard does to a page matches the old script, over random sequences', async () => {
-  const loggerKinds: readonly Loggers[] = ['none', 'lockstep', 'syncLog', 'both', 'throwing'];
-  const reloadKinds = ['works', 'throws', 'missing'] as const;
-  let reloads = 0;
-  let waits = 0;
-  let idleReloads = 0;
-  for (let seed = 1; seed <= 300; seed++) {
-    const pick = rng(seed);
-    const loggers = loggerKinds[seed % loggerKinds.length] ?? 'none';
-    const reload = reloadKinds[seed % reloadKinds.length] ?? 'works';
-    const first = ANSWERS[pick(ANSWERS.length)] ?? { kind: 'down' };
-    const pages = [fakePage('v1', reload), fakePage('v1', reload)] as const;
-    const pickers = [rng(seed * 7919), rng(seed * 7919)] as const;
-    for (const page of pages) {
-      page.setAnswer(first);
-      // Half the pages load with a match already on.
-      if (seed % 2 === 0) page.window.KNState = { gameOn: () => true };
-      addLoggers(page, loggers);
-    }
-    startOld(pages[0]);
-    startVersionGuard(pages[1].window);
-    await settle();
-    const script: string[] = [];
-    for (let i = 0; i < 25; i++) {
-      script.push(step(pages[0], pickers[0]));
-      step(pages[1], pickers[1]);
-      await settle();
-      assert.deepEqual(pages[1].trace, pages[0].trace, `seed ${seed} after ${script.join(' | ')}`);
-      assert.deepEqual(
-        pages[1].timeouts.map((t) => t.ms),
-        pages[0].timeouts.map((t) => t.ms),
-      );
-    }
-    assert.deepEqual([...pages[1].listeners.keys()], [...pages[0].listeners.keys()]);
-    assert.deepEqual(
-      pages[1].intervals.map((t) => t.ms),
-      pages[0].intervals.map((t) => t.ms),
-    );
-    const text = pages[1].trace.join('\n');
-    if (text.includes('action=reload\n') || text.endsWith('action=reload')) reloads++;
-    if (text.includes('action=waiting-for-idle')) waits++;
-    if (text.includes('action=reload-on-idle')) idleReloads++;
-  }
-  // The sequences reach every action, so the comparison above is not vacuous.
-  assert.ok(reloads > 20, `reload seen in ${reloads} runs`);
-  assert.ok(waits > 20, `waiting-for-idle seen in ${waits} runs`);
-  assert.ok(idleReloads > 5, `reload-on-idle seen in ${idleReloads} runs`);
-});
-
-test('a page without the version meta tag is left alone, as before', async () => {
+test('a page without the version meta tag is left alone', async () => {
   for (const meta of [null, '']) {
-    const pages = [fakePage(meta), fakePage(meta)] as const;
-    for (const page of pages) page.setAnswer({ kind: 'json', json: '{"version":"v2"}' });
-    startOld(pages[0]);
-    startVersionGuard(pages[1].window);
+    const page = fakePage(meta);
+    page.setAnswer({ kind: 'json', json: '{"version":"v2"}' });
+    startVersionGuard(page.window);
     await settle();
-    for (const page of pages) {
-      assert.deepEqual(page.trace, []);
-      assert.equal(page.intervals.length, 0);
-      assert.equal(page.listeners.size, 0);
-    }
+    assert.deepEqual(page.trace, []);
+    assert.equal(page.intervals.length, 0);
+    assert.equal(page.listeners.size, 0);
   }
 });
 

@@ -2,33 +2,9 @@
  * Messages peers send each other: over the WebRTC DataChannels, and through
  * the Socket.IO events the server only forwards (`data-message`,
  * `webrtc-signal`, `rom-signal`).
- *
- * The server never builds these, so they have no Pydantic model: this file is
- * their one description. `checkPeerText` and `checkRelay` say whether a
- * message matches, and handlers get only the messages that do
- * (socket-boundary.ts `createBoundary` drops the rest): play.js's relays and
- * ROM transfer strings, and the rollback engine's `lockstep` and `sync-state`
- * channel strings.
- *
- * A page loaded before a deploy can share a match with one loaded after it (a
- * late joiner, a reload), so what a page drops is part of the protocol:
- * - A JSON message may carry fields its schema does not name. They are not
- *   checked, and the handler reads the message as it was sent, so a newer
- *   page may add a field to a JSON message and an older page still reads it.
- * - A control string must match its pattern whole. Several handlers read
- *   everything after the prefix, and would misread a longer string, so a
- *   newer page that needs a new field sends it as a message of its own
- *   beside the old one, as `sync-request-id` and `sync-answer-id` do.
- * - A kind this page does not know, a control string or a JSON `type`, is
- *   dropped and logged once. The handlers had nothing to do with one either.
- *   A kind a current page no longer sends stays here while an older page
- *   might still send it ("Read but no longer sent").
- *
- * The per-frame input packet is binary and has its own codec, input-wire.ts.
  */
-import { Result, Schema } from 'effect';
 import { GameMode, RenegotiateRequest } from './protocol.ts';
-import { issueFinder, type WirePayload } from './wire.ts';
+import { issueFinder, makeDecoder, s, type WirePayload } from './wire.ts';
 import { decodeOwnerProof, OWNER_PROOF_REPLY, OWNER_PROOF_REQUEST } from './owner-proof-wire.ts';
 
 // ── control strings ─────────────────────────────────────────────────────────
@@ -47,46 +23,28 @@ const TEXT_GRAMMAR = {
     'late-join-pause': '',
     'late-join-resume': '',
     'late-join-ready': '',
-    // A waiting late joiner says so on its own channels; the host answers a
-    // too-early state request by letting it into the start (#125).
     'late-joiner': '',
     'join-the-start': '',
     leaving: '',
     'peer-resumed': '',
-    // roster:<frame>:<slot>,<slot>,...   (no slots: the part after the colon is empty)
     roster: `:${INT}:(?:\\d+(?:,\\d+)*)?`,
-    // left-out:<slot>  the host left that player out of the start; it joins late (specs/start_group.qnt)
     'left-out': ':\\d+',
-    // unreachable:<slot>  a guest cannot reach that player; the host decides who plays
     unreachable: ':\\d+',
-    // menu-ready:<frame>:<scene>
     'menu-ready': `:${INT}:${INT}`,
     resend: `:${INT}`,
-    // A guest moved forward by a resync: its inputs before this frame are settled.
     'inputs-settled': `:${INT}`,
     'recovery-settled': `:${INT}:\\d+`,
-    // dropped:<reason>  the host dropped this player from the match (desync:
-    // its pushes went unanswered; host: any other drop); taken only from the
-    // host (specs/drop_is_final.qnt).
     dropped: ':(?:desync|host)',
-    // rb-check:<frame>:<gameplay hash>[:<game state hash>]
     'rb-check': `:${INT}:${INT}(?::${INT})?`,
-    // rb-blocks:<frame>:<8 hex digits per block, no separator>
     'rb-blocks': `:${INT}:(?:${HEX}{8})*`,
-    // rb-regions:<frame>:<hex>,<hex>,...
     'rb-regions': `:${INT}:(?:${HEX}+(?:,${HEX}+)*)?`,
-    // rb-subhash:<frame>:<region>:<hex>,<hex>,...
     'rb-subhash': `:${INT}:${INT}:(?:${HEX}+(?:,${HEX}+)*)?`,
     'rb-delay': `:${INT}`,
     'rb-transport': ':(?:reliable|unreliable)',
     'rb-init-frame': `:${INT}`,
     'sync-request-full': '',
     'sync-request-full-at': `:${INT}`,
-    // The number of the request that follows on the same channel. A message
-    // of its own, so a host that does not know it still reads the request.
     'sync-request-id': ':\\d+',
-    // Read but no longer sent by a current page.
-    // phase:<frame>:<scene>:<game status>
     phase: `:${INT}:${INT}:${INT}`,
     'sync-hash': `:${INT}:${INT}`,
     'sync-request': '',
@@ -94,17 +52,10 @@ const TEXT_GRAMMAR = {
     'sync-request-at': `:${INT}`,
   },
   'sync-state': {
-    // sync-start:<frame>:<chunks>:<full 0|1>:<proactive 0|1>
     'sync-start': `:${INT}:\\d+:[01]:[01]`,
     'sync-regions-start': `:${INT}:\\d+`,
-    // The request the state that follows on the same channel answers; a state
-    // the host sent for its own reasons has none.
     'sync-answer-id': ':\\d+',
     'sync-recovery-id': ':\\d+',
-    // The rest of the state that follows on the same channel, beside
-    // kn_sync_read's bytes: sync-extras:<hidden word>,...:<RSP HLE state, base64>.
-    // Either part may be empty; the base64 is whole quartets. A page that
-    // does not know it drops it.
     'sync-extras': `:(?:\\d+(?:,\\d+)*)?:(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?`,
     'sync-request-full': '',
     'sync-request-id': ':\\d+',
@@ -127,76 +78,72 @@ export const textKind = (text: string): string => {
 
 // ── JSON messages on a DataChannel ──────────────────────────────────────────
 
-const DelayProbe = Schema.Struct({ ts: Schema.Number });
+const DelayProbe = s.struct({ ts: s.number() });
 
-const LockstepReady = Schema.Struct({
-  delay: Schema.Number,
-  extraDelay: Schema.optional(Schema.Number),
-  caps: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+const LockstepReady = s.struct({
+  delay: s.number(),
+  extraDelay: s.optional(s.number()),
+  caps: s.optional(s.record(s.unknown)),
 });
 
-const Digest = Schema.Struct({
-  frame: Schema.Number,
-  hashes: Schema.Array(Schema.Number),
-  replayMeta: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
+const Digest = s.struct({
+  frame: s.number(),
+  hashes: s.array(s.number()),
+  replayMeta: s.optional(s.nullOr(s.record(s.unknown))),
 });
 
-const Empty = Schema.Struct({});
+const Empty = s.struct({});
 
-const RomResume = Schema.Struct({ offset: Schema.Number });
+const RomResume = s.struct({ offset: s.number() });
 
-const RomHeader = Schema.Struct({
-  name: Schema.String,
-  size: Schema.Number,
-  hash: Schema.optional(Schema.NullOr(Schema.String)),
+const RomHeader = s.struct({
+  name: s.string(),
+  size: s.number(),
+  hash: s.optional(s.nullOr(s.string())),
 });
 
 // ── data-message: relayed by the server, built by a peer ────────────────────
 
-const Encoded = Schema.String;
-const Sidecar = Schema.optional(Schema.NullOr(Schema.Unknown));
+const Encoded = s.string();
+const Sidecar = s.optional(s.nullOr(s.unknown));
 
-const SaveState = Schema.Struct({
-  frame: Schema.Number,
+const SaveState = s.struct({
+  frame: s.number(),
   data: Encoded,
-  stateFormat: Schema.optional(Schema.String),
-  sourceRuntimeFamily: Schema.optional(Schema.String),
-  saveRam: Schema.optional(Schema.NullOr(Encoded)),
+  stateFormat: s.optional(s.string()),
+  sourceRuntimeFamily: s.optional(s.string()),
+  saveRam: s.optional(s.nullOr(Encoded)),
   hiddenWords: Sidecar,
   audioFifo: Sidecar,
 });
 
-const LateJoinState = Schema.Struct({
-  targetSid: Schema.String,
-  frame: Schema.Number,
+const LateJoinState = s.struct({
+  targetSid: s.string(),
+  frame: s.number(),
   data: Encoded,
-  effectiveDelay: Schema.optional(Schema.Number),
-  // The host runs every frame on the C engine, a delay of 0 included.
-  cEngine: Schema.optional(Schema.Boolean),
-  rbTransport: Schema.optional(Schema.String),
+  effectiveDelay: s.optional(s.number()),
+  cEngine: s.optional(s.boolean),
+  rbTransport: s.optional(s.string()),
   rngValues: Sidecar,
-  saveRam: Schema.optional(Schema.NullOr(Encoded)),
+  saveRam: s.optional(s.nullOr(Encoded)),
   hiddenWords: Sidecar,
   audioFifo: Sidecar,
   inputBridge: Sidecar,
 });
 
-const SyncStateSocket = Schema.Struct({
-  targetSid: Schema.String,
-  senderSid: Schema.String,
-  frame: Schema.Number,
-  full: Schema.Boolean,
-  proactive: Schema.Boolean,
-  reason: Schema.String,
-  rawSize: Schema.Number,
-  compressedSize: Schema.Number,
+const SyncStateSocket = s.struct({
+  targetSid: s.string(),
+  senderSid: s.string(),
+  frame: s.number(),
+  full: s.boolean,
+  proactive: s.boolean,
+  reason: s.string(),
+  rawSize: s.number(),
+  compressedSize: s.number(),
   data: Encoded,
-  // The request this state answers; absent when it answers none.
-  requestId: Schema.optional(Schema.Number),
-  // The hidden words and RSP HLE state (base64) taken with it; absent from an
-  // older host, and from a core without the exports.
-  hiddenWords: Schema.optional(Schema.Array(Schema.Number)),
-  hle: Schema.optional(Schema.String),
+  requestId: s.optional(s.number()),
+  hiddenWords: s.optional(s.array(s.number())),
+  hle: s.optional(s.string()),
 });
 
 /** JSON messages by where they travel and their `type`. */
@@ -207,7 +154,6 @@ const JSON_MESSAGES = {
     'lockstep-ready': LockstepReady,
     digest: Digest,
     'rom-accepted': Empty,
-    // Sent over Socket.IO today; the channel still reads them.
     'save-state': SaveState,
     'late-join-state': LateJoinState,
   },
@@ -217,23 +163,21 @@ const JSON_MESSAGES = {
     'rom-complete': Empty,
   },
   'data-message': {
-    'mode-select': Schema.Struct({ mode: GameMode }),
-    'rom-accepted': Schema.Struct({ sender: Schema.String }),
+    'mode-select': s.struct({ mode: GameMode }),
+    'rom-accepted': s.struct({ sender: s.string() }),
     'save-state': SaveState,
     'late-join-state': LateJoinState,
-    // delay: the joiner's delay from its RTT samples to the host, for a match at 0 its join moves to a match delay.
-    'request-late-join': Schema.Struct({ requesterSid: Schema.String, delay: Schema.optional(Schema.Number) }),
-    'sync-request-full-socket': Schema.Struct({
-      targetSid: Schema.String,
-      requesterSid: Schema.String,
-      reason: Schema.String,
-      frame: Schema.Number,
-      // The request's number; absent from a page that does not number them.
-      requestId: Schema.optional(Schema.Number),
+    'request-late-join': s.struct({ requesterSid: s.string(), delay: s.optional(s.number()) }),
+    'sync-request-full-socket': s.struct({
+      targetSid: s.string(),
+      requesterSid: s.string(),
+      reason: s.string(),
+      frame: s.number(),
+      requestId: s.optional(s.number()),
     }),
     'sync-state-socket': SyncStateSocket,
-    'late-join-ready': Schema.Struct({ senderSid: Schema.String }),
-    'streaming-late-join-ready': Schema.Struct({ senderSid: Schema.String, isSpectator: Schema.Boolean }),
+    'late-join-ready': s.struct({ senderSid: s.string() }),
+    'streaming-late-join-ready': s.struct({ senderSid: s.string(), isSpectator: s.boolean }),
   },
 } as const;
 
@@ -252,11 +196,11 @@ export type PeerVerdict = {
   readonly issue: string | null;
 };
 
-const decodeTyped = Schema.decodeUnknownResult(Schema.Struct({ type: Schema.String }));
+const decodeTyped = makeDecoder(s.struct({ type: s.string() }));
 
 const typeOf = (message: WirePayload): string | null => {
   const typed = decodeTyped(message);
-  return Result.isSuccess(typed) ? typed.success.type : null;
+  return typed.ok ? typed.value.type : null;
 };
 
 /** A parsed JSON message that travelled on `route`. */
@@ -266,7 +210,6 @@ export const checkPeerJson = (route: JsonRoute, message: WirePayload): PeerVerdi
   if (route === 'data-message' && (type === OWNER_PROOF_REQUEST || type === OWNER_PROOF_REPLY))
     return { kind: `${route} ${type}`, issue: decodeOwnerProof(message) ? null : 'Invalid bounded owner proof' };
   const find = jsonFinders.get(`${route} ${type}`);
-  // The type came off the wire: it names the report only when it is a known one.
   if (find === undefined) return { kind: `${route} (unknown type)`, issue: 'Unknown message type' };
   return { kind: `${route} ${type}`, issue: find(message) };
 };
@@ -292,26 +235,22 @@ export const checkPeerText = (channel: PeerChannel | 'rom-transfer', text: strin
 
 // ── webrtc-signal and rom-signal: rebuilt by the server from a peer's keys ───
 
-const SessionDescription = Schema.Struct({ type: Schema.String, sdp: Schema.optional(Schema.String) });
+const SessionDescription = s.struct({ type: s.string(), sdp: s.optional(s.string()) });
 
-const SignalRelay = Schema.Struct({
-  sender: Schema.String,
-  target: Schema.String,
-  offer: Schema.optional(SessionDescription),
-  answer: Schema.optional(SessionDescription),
-  // An ICE candidate object, or null for end-of-candidates.
-  candidate: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
-  reconnect: Schema.optional(Schema.Boolean),
-  // A reconnect offer that is a startup retry, from a page whose game has not started.
-  startupReconnect: Schema.optional(Schema.Boolean),
-  // Which attempt the signal belongs to: the page that made the offer and that
-  // page's count of its offers (attempt-id.ts). Pages from before it send none.
-  attemptId: Schema.optional(Schema.Struct({ page: Schema.String, attempt: Schema.Number })),
+const SignalRelay = s.struct({
+  sender: s.string(),
+  target: s.string(),
+  offer: s.optional(SessionDescription),
+  answer: s.optional(SessionDescription),
+  candidate: s.optional(s.nullOr(s.record(s.unknown))),
+  reconnect: s.optional(s.boolean),
+  startupReconnect: s.optional(s.boolean),
+  attemptId: s.optional(s.struct({ page: s.string(), attempt: s.number() })),
 });
 
 const signalRelayIssue = issueFinder(SignalRelay);
 const renegotiateIssue = issueFinder(RenegotiateRequest);
-const senderIssue = issueFinder(Schema.Struct({ sender: Schema.String }));
+const senderIssue = issueFinder(s.struct({ sender: s.string() }));
 
 /**
  * A relayed Socket.IO event. Null for an event that is not a relay.
@@ -322,8 +261,6 @@ export const checkRelay = (event: string, data: WirePayload): PeerVerdict | null
   if (event === 'data-message') return checkPeerJson('data-message', data);
   if (event === 'rom-signal') return { kind: event, issue: signalRelayIssue(data) };
   if (event === 'webrtc-signal') {
-    // A peer may relay `requestRenegotiate` too, and the server adds `sender`
-    // to everything it relays: only a message without one is the server's own.
     const fromServer = senderIssue(data) !== null && renegotiateIssue(data) === null;
     return fromServer
       ? { kind: `${event} (renegotiate)`, issue: null }

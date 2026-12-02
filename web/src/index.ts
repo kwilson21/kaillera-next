@@ -1,38 +1,87 @@
-import { createOwnerProofRelay } from './owner-proof-relay.ts';
-import { openProof as openOwnerInputProof, captureAllowed as ownerInputCaptureAllowed } from './owner-proof.ts';
-import { createRecoveryManager } from './recovery-delivery.ts';
-import { createRecoveryTransferPool } from './recovery-transfer.ts';
 /**
  * Entry point of the TypeScript core, bundled to web/static/dist/kn-core.js
  * and exposed to the plain-script pages as `window.KNCore`.
  */
-import { Effect, Exit, Scope } from 'effect';
-import { createEffectActor } from '@xstate/effect';
-import { initialTransition, transition } from 'xstate';
 import { addressMapFor } from './address-maps.ts';
+import {
+  answerApplies,
+  candidateApplies,
+  newPageId,
+  offerApplies,
+  readAttemptId,
+  shouldOfferOnHeal,
+  signalApplies,
+} from './attempt-id.ts';
 import { bootTimedOut } from './boot.ts';
+import { cLogDrain, cLogDroppedSince, cLogTail } from './c-log-tail.ts';
+import { catchUpStep, tooOldStep } from './catch-up.ts';
 import { demo } from './demo/index.ts';
+import { captureFrame } from './desync-capture.ts';
+import { digestFrame } from './desync-confirm.ts';
 import { decodeDesyncDigest } from './desync-digest.ts';
 import { fieldsToFlag } from './desync-fields.ts';
-import { lockstepStep } from './lockstep-wait.ts';
-import { delayAtJoin, guestStartStep } from './engine-start.ts';
-import { cLogDrain, cLogDroppedSince, cLogTail } from './c-log-tail.ts';
 import { audioTransition, hashPixels, measureCanvasHealth, screenshotCrop } from './diagnostics.ts';
-import { installDiagnostics } from './page/diagnostics.ts';
-import { decodeGamepadProfile } from './gamepad-profile.ts';
-import { installGamepadManager } from './page/gamepad-manager.ts';
+import { delayAtJoin, guestStartStep } from './engine-start.ts';
 import { analogScale, axisSign, digitalSnap, gamepadDisplayName, normalizeAxis } from './gamepad-axes.ts';
-import { captureFrame } from './desync-capture.ts';
+import { decodeGamepadProfile } from './gamepad-profile.ts';
 import { framesToAskFor } from './input-ask.ts';
-import { catchUpStep, tooOldStep } from './catch-up.ts';
 import { framesToSendAgain } from './input-resend.ts';
+import { decodeInput, encodeInput, inputEqual } from './input-wire.ts';
+import { installKNState } from './kn-state.ts';
 import {
   collectLateJoinInputBridge,
   decodeLateJoinInputBridge,
   lateJoinBootProgress,
 } from './late-join-input-bridge.ts';
-import { digestFrame } from './desync-confirm.ts';
-import { decodeInput, encodeInput, inputEqual } from './input-wire.ts';
+import { startLateJoinWait } from './late-join-wait.ts';
+import { lockstepStep } from './lockstep-wait.ts';
+import { createOwnerProofRelay } from './owner-proof-relay.ts';
+import { captureAllowed as ownerInputCaptureAllowed, openProof as openOwnerInputProof } from './owner-proof.ts';
+import { startAudio } from './page/audio.ts';
+import { startCapture } from './page/capture.ts';
+import { startContextualReset } from './page/contextual-reset.ts';
+import { startControllerSettings } from './page/controller-settings/panel.ts';
+import { installDesyncDetector } from './page/desync-detector.ts';
+import { installDiagnostics } from './page/diagnostics.ts';
+import { startFakePeer } from './page/fake-peer.ts';
+import { installGamepadManager } from './page/gamepad-manager.ts';
+import { menuAutopilot } from './page/menu-autopilot.ts';
+import { rollbackTimeline } from './page/rollback-timeline.ts';
+import { installShared } from './page/shared.ts';
+import { startSwitch2Usb } from './page/switch2-usb.ts';
+import { startVirtualGamepad } from './page/virtual-gamepad/gamepad.ts';
+import { rosterKey } from './peer-identity.ts';
+import { checkPeerText, checkRelay } from './peer-protocol.ts';
+import {
+  disconnectDisposition,
+  hasAttemptLeft,
+  shouldInitiate,
+  signalDisposition,
+  staleHoldersOf,
+} from './peer-signaling.ts';
+import * as connect from './play/connect.ts';
+import * as connectionNotices from './play/connection-notices.ts';
+import * as delay from './play/delay.ts';
+import * as gameStart from './play/game-start.ts';
+import * as joinPlan from './play/join-plan.ts';
+import * as menus from './play/menus.ts';
+import * as mode from './play/mode.ts';
+import * as notices from './play/notices.ts';
+import * as remapWizard from './play/remap-wizard.ts';
+import * as romIdentity from './play/rom-identity.ts';
+import { newStoredRom, openRomLibrary, romLibraryHtml } from './play/rom-library.ts';
+import * as romTransfer from './play/rom-transfer.ts';
+import {
+  fnvRomHash,
+  formatRomSize,
+  hashRom,
+  hostRomFromData,
+  hostRomIdentityKey,
+  romFromArchive,
+  romHashMismatch,
+} from './play/rom.ts';
+import { escapeHtml, inviteUrl, roomClosedMessage, rosterToasts } from './play/room-text.ts';
+import * as roomView from './play/room-view.ts';
 import {
   decodeGameEnded,
   decodeGameStarted,
@@ -41,46 +90,65 @@ import {
   decodeTokenMessage,
   decodeUsersUpdated,
 } from './protocol.ts';
-import { startAudio } from './page/audio.ts';
-import { startCapture } from './page/capture.ts';
-import { startFakePeer } from './page/fake-peer.ts';
-import { menuAutopilot } from './page/menu-autopilot.ts';
-import { rollbackTimeline } from './page/rollback-timeline.ts';
-import { startSwitch2Usb } from './page/switch2-usb.ts';
-import { startControllerSettings } from './page/controller-settings/panel.ts';
-import { startVisionClient } from './page/vision-client.ts';
-import { startContextualReset } from './page/contextual-reset.ts';
-import { startResetCombo } from './page/reset-combo.ts';
-import { startVirtualGamepad } from './page/virtual-gamepad/gamepad.ts';
-import { checkPeerText, checkRelay } from './peer-protocol.ts';
-import * as connect from './play/connect.ts';
-import * as connectionNotices from './play/connection-notices.ts';
-import { installShared } from './page/shared.ts';
-import * as delay from './play/delay.ts';
-import * as gameStart from './play/game-start.ts';
-import * as joinPlan from './play/join-plan.ts';
-import * as mode from './play/mode.ts';
-import * as menus from './play/menus.ts';
-import * as notices from './play/notices.ts';
-import * as observe from './play/observe.ts';
-import * as remapWizard from './play/remap-wizard.ts';
-import * as romTransfer from './play/rom-transfer.ts';
-import * as roomView from './play/room-view.ts';
-import { newStoredRom, openRomLibrary, romLibraryHtml } from './play/rom-library.ts';
-import * as romIdentity from './play/rom-identity.ts';
-import { escapeHtml, inviteUrl, roomClosedMessage, rosterToasts } from './play/room-text.ts';
-import {
-  formatRomSize,
-  hashRom,
-  hostRomFromData,
-  hostRomIdentityKey,
-  romFromArchive,
-  romHashMismatch,
-} from './play/rom.ts';
 import { createConnectTracker, shouldResumeRomTransfer } from './reconnect.ts';
+import { createRecoveryManager } from './recovery-delivery.ts';
+import { recoveryStep } from './recovery-resync.ts';
+import { createRecoveryTransferPool } from './recovery-transfer.ts';
+import { startRejoin, type RejoinOptions, type RejoinOutcome } from './rejoin-attempt.ts';
+import { createRejoinController, type RejoinedRoom } from './rejoin-machine.ts';
+import { reconcileRejoin, type RejoinVerdict } from './rejoin.ts';
+import { checkRelayed } from './relay.ts';
+import {
+  acknowledgesDeliveredPush,
+  answersAnOlderRequest,
+  endsRequest,
+  escalationForHole,
+  isLateAnswerBehind,
+  keepsAwaitedAnswer,
+  lateJoinLostHostStep,
+  missedDeliveryStep,
+  overdueAskStep,
+  pushDeadlineStep,
+  resyncDeadlineStep,
+  transferReportApplies,
+} from './resync-request.ts';
+import { createRomResumeAnswerer } from './rom-resume.ts';
+import { meshHealTargets, rosterPeers } from './roster.ts';
+import { classifyRunnerStep } from './runner-step.ts';
+import {
+  initialSessionSnapshot,
+  LATE_JOIN_REPORT_AFTER_MS,
+  sessionFlag,
+  transitionSession,
+  type SessionCheck,
+  type SessionEvent,
+  type SessionReport,
+  type SessionState,
+} from './session.ts';
+import { installSite, KNSite } from './site/index.ts';
+import { installSafeStorage } from './site/storage.ts';
 import { checkServerMessage, createBoundary, takeAck, takeServerMessage } from './socket-boundary.ts';
-import { startLateJoinWait } from './late-join-wait.ts';
-import { mayHandChunk, mayReceiveState, sendPaced, transferStillFor } from './sync-send.ts';
+import { heldAsLateJoiner } from './start-cohort.ts';
+import { sayUntilHeard, startDeadline } from './start-deadline.ts';
+import {
+  behindTheStart,
+  countedByStartGates,
+  leavesOut,
+  leavesOutUnreachable,
+  leftOutItself,
+  missedLoadDeadline,
+  rejoinsLate,
+  startHasItsHost,
+  startsAlone,
+  takesLeftOut,
+} from './start-group.ts';
+import { createStickDeadband } from './stick-deadband.ts';
+import * as streamingAttempt from './streaming/attempt.ts';
+import * as streamingInput from './streaming/input.ts';
+import * as streamingReoffer from './streaming/reoffer.ts';
+import * as streamingRoster from './streaming/roster.ts';
+import * as streamingSignal from './streaming/signal.ts';
+import * as streamingVideo from './streaming/video.ts';
 import {
   changesWatchedFrame,
   correctionOwed,
@@ -89,174 +157,76 @@ import {
   directWatchIsStale,
   followUpIsUnneeded,
 } from './sync-follow-up.ts';
-import { recoveryStep } from './recovery-resync.ts';
-import { rosterKey } from './peer-identity.ts';
-import { createPeerConnection, PEER_TIMING, peerFacts } from './peer-connection.ts';
-import { newPageId, readAttemptId } from './attempt-id.ts';
-import { createPeerDriver } from './peer-driver.ts';
-import {
-  disconnectDisposition,
-  hasAttemptLeft,
-  shouldInitiate,
-  signalDisposition,
-  staleHoldersOf,
-} from './peer-signaling.ts';
-import { installKNState } from './kn-state.ts';
-import { reconcileRejoin, type RejoinVerdict } from './rejoin.ts';
-import { startRejoin, type RejoinOptions, type RejoinOutcome } from './rejoin-attempt.ts';
-import { rejoinMachine, RejoinResults, RejoinTransport, type RejoinedRoom } from './rejoin-machine.ts';
-import { checkRelayed } from './relay.ts';
-import {
-  answersAnOlderRequest,
-  endsRequest,
-  isLateAnswerBehind,
-  keepsAwaitedAnswer,
-  lateJoinLostHostStep,
-  overdueAskStep,
-  pushDeadlineStep,
-  escalationForHole,
-  transferReportApplies,
-  acknowledgesDeliveredPush,
-  missedDeliveryStep,
-  resyncDeadlineStep,
-} from './resync-request.ts';
-import { meshHealTargets, rosterPeers } from './roster.ts';
-import { classifyRunnerStep } from './runner-step.ts';
-import { installSite, KNSite } from './site/index.ts';
-import { installSafeStorage } from './site/storage.ts';
-import { createStickDeadband } from './stick-deadband.ts';
-import * as streamingAttempt from './streaming/attempt.ts';
-import * as streamingInput from './streaming/input.ts';
-import * as streamingReoffer from './streaming/reoffer.ts';
-import * as streamingRoster from './streaming/roster.ts';
-import * as streamingSignal from './streaming/signal.ts';
-import * as streamingVideo from './streaming/video.ts';
 import { createSyncLogRing } from './sync-log-ring.ts';
-import { createRomResumeAnswerer } from './rom-resume.ts';
-import { heldAsLateJoiner } from './start-cohort.ts';
-import {
-  countedByStartGates,
-  leavesOut,
-  leavesOutUnreachable,
-  behindTheStart,
-  leftOutItself,
-  missedLoadDeadline,
-  rejoinsLate,
-  startHasItsHost,
-  startsAlone,
-  takesLeftOut,
-} from './start-group.ts';
-import { sayUntilHeard, startDeadline } from './start-deadline.ts';
-import { installDesyncDetector } from './page/desync-detector.ts';
-import {
-  LATE_JOIN_REPORT_AFTER_MS,
-  sessionFlag,
-  sessionMachine,
-  Telemetry,
-  type SessionCheck,
-  type SessionReport,
-  type SessionState,
-} from './session.ts';
+import { mayHandChunk, mayReceiveState, sendPaced, transferStillFor } from './sync-send.ts';
 
 type ReportSink = (report: SessionReport) => void;
-type SessionEvent = Parameters<Awaited<ReturnType<typeof startActor>>['send']>[0];
-
-const startActor = (sink: ReportSink, scope: Scope.Scope, lateJoinReportAfterMs: number) =>
-  Effect.runPromise(
-    createEffectActor(sessionMachine, { input: { lateJoinReportAfterMs } }).pipe(
-      Effect.provideService(Scope.Scope, scope),
-      Effect.provideService(Telemetry, {
-        report: (report) => Effect.sync(() => sink(report)),
-      }),
-    ),
-  );
 
 /**
- * The page's session: the lifecycle machine the page reads its state from.
- *
- * The page needs the state in the same tick as the event that changed it, and
- * the Effect actor processes events on a later one. So the state is kept
- * here with XState's pure `transition`, and the actor receives the same
- * events in the same order only to run the machine's effects (the stranded
- * late-joiner timer and its report). Events sent before the actor is up are
- * held for it and delivered in order.
+ * The page's session: synchronous lifecycle machine plus one timer for the
+ * stranded late-joiner report and the rejoin controller.
  */
 export const createSession = (
   sink: ReportSink,
   lateJoinReportAfterMs: number = LATE_JOIN_REPORT_AFTER_MS,
-  /**
-   * Called when a page that joined a match in play gets into it (running,
-   * or let into its start). The page tells the server, which until then
-   * counts this player as waiting and ends a match only waiting players
-   * are left in (`match-joined`; specs/room_lifecycle.qnt,
-   * anAbandonedMatchIsEnded).
-   */
   onMatchJoined: (matchId: string) => void = () => undefined,
 ) => {
-  const scope = Effect.runSync(Scope.make());
-  const ready = startActor(sink, scope, lateJoinReportAfterMs);
-  let actor: Awaited<typeof ready> | undefined;
-  const held: SessionEvent[] = [];
-  void ready.then((a) => {
-    actor = a;
-    for (const event of held.splice(0)) a.send(event);
-  });
+  let snapshot = initialSessionSnapshot(lateJoinReportAfterMs);
+  let stopped = false;
+  let strandedTimer: ReturnType<typeof setTimeout> | null = null;
 
-  let [snapshot] = initialTransition(sessionMachine, { lateJoinReportAfterMs });
-  const state = (): SessionState => snapshot.value;
-  // The rejoin is its own machine (rejoin-machine.ts), run by an actor in
-  // this session's scope. The session gives it the request of the current
-  // connection, sends it the events it shares with the lifecycle machine,
-  // and hears each finished rejoin's outcome.
-  let rejoinOptions: RejoinOptions<RejoinedRoom> | null = null;
-  let rejoinListener: ((outcome: RejoinOutcome<RejoinedRoom>) => void) | null = null;
-  type RejoinEvent = Parameters<Awaited<typeof rejoinReady>['send']>[0];
-  const rejoinReady = Effect.runPromise(
-    createEffectActor(rejoinMachine).pipe(
-      Effect.provideService(Scope.Scope, scope),
-      Effect.provideService(RejoinTransport, {
-        options: () => {
-          if (rejoinOptions === null) throw new Error('rejoin started with no request');
-          return rejoinOptions;
-        },
-      }),
-      Effect.provideService(RejoinResults, {
-        deliver: (outcome) =>
-          Effect.sync(() => {
-            // A refusal ends the game in the lifecycle machine before the page hears of it.
-            if (outcome.kind === 'dropped') send({ type: 'rejoinRefused' });
-            rejoinListener?.(outcome);
-          }),
-      }),
-    ),
-  );
-  let rejoinActor: Awaited<typeof rejoinReady> | undefined;
-  const rejoinHeld: RejoinEvent[] = [];
-  void rejoinReady.then((a) => {
-    rejoinActor = a;
-    for (const event of rejoinHeld.splice(0)) a.send(event);
-  });
-  const sendRejoin = (event: RejoinEvent): void => {
-    if (rejoinActor) rejoinActor.send(event);
-    else rejoinHeld.push(event);
+  const clearStrandedTimer = (): void => {
+    if (strandedTimer !== null) {
+      clearTimeout(strandedTimer);
+      strandedTimer = null;
+    }
   };
 
-  // This page came into its match by joining one already in play.
+  const state = (): SessionState => snapshot.value;
+
+  let rejoinOptions: RejoinOptions<RejoinedRoom> | null = null;
+  let rejoinListener: ((outcome: RejoinOutcome<RejoinedRoom>) => void) | null = null;
+
+  const rejoinController = createRejoinController({
+    options: () => {
+      if (rejoinOptions === null) throw new Error('rejoin started with no request');
+      return rejoinOptions;
+    },
+    deliver: (outcome) => {
+      if (stopped) return;
+      if (outcome.kind === 'dropped') send({ type: 'rejoinRefused' });
+      rejoinListener?.(outcome);
+    },
+  });
+
   let joinedMidMatch = false;
-  /** The match this page joined in play and is now in; null otherwise. */
   const joinedMatch = (): string | null =>
     joinedMidMatch && snapshot.value === 'running' ? snapshot.context.matchId : null;
+
   const send = (event: SessionEvent): void => {
+    if (stopped) return;
     const before = joinedMatch();
-    [snapshot] = transition(sessionMachine, snapshot, event);
+    const prevValue = snapshot.value;
+    snapshot = transitionSession(snapshot, event);
+
+    if (prevValue !== 'lateJoinSyncing' && snapshot.value === 'lateJoinSyncing') {
+      clearStrandedTimer();
+      strandedTimer = setTimeout(() => {
+        strandedTimer = null;
+        if (!stopped && snapshot.value === 'lateJoinSyncing') {
+          sink({ type: 'late-join-stranded', matchId: snapshot.context.matchId });
+        }
+      }, snapshot.context.lateJoinReportAfterMs);
+    } else if (prevValue === 'lateJoinSyncing' && snapshot.value !== 'lateJoinSyncing') {
+      clearStrandedTimer();
+    }
+
     if (snapshot.value === 'lobby') joinedMidMatch = false;
     else if (event.type === 'joined') joinedMidMatch = true;
-    // A rejoin in flight belongs to the socket and the game it started
-    // under; its machine leaves `rejoining` when either goes.
-    if (event.type === 'socketDown') sendRejoin({ type: 'socketDown' });
-    else if (snapshot.value === 'lobby') sendRejoin({ type: 'gameOver' });
-    if (actor) actor.send(event);
-    else held.push(event);
+
+    if (event.type === 'socketDown') rejoinController.send({ type: 'socketDown' });
+    else if (snapshot.value === 'lobby') rejoinController.send({ type: 'gameOver' });
+
     const now = joinedMatch();
     if (now !== null && now !== before) onMatchJoined(now);
   };
@@ -267,25 +237,11 @@ export const createSession = (
     joinedMatch,
     /** A game is on for this page: it is anywhere but the lobby. */
     gameOn: (): boolean => sessionFlag(state(), 'gameRunning'),
-    /**
-     * One of the page's late-join questions, answered by the machine: is the
-     * next engine start a late join (`lateJoin`), is the page waiting for a
-     * ROM before it can late-join (`pendingLateJoin`).
-     */
+    /** One of the page's late-join questions, answered by the machine. */
     flag: (name: SessionCheck): boolean => sessionFlag(state(), name),
     /** The signaling socket came back. */
     socketUp: (): void => send({ type: 'socketUp' }),
-    /**
-     * Take this page's place in the room back after its socket returned:
-     * starts the rejoin machine (rejoin-machine.ts) with this connection's
-     * request. Does nothing in the lobby, where there is no game to resume.
-     * A newer call, a socket that drops again, or a game that ends takes the
-     * machine out of `rejoining`, and that rejoin's outcome is then never
-     * delivered. A refusal moves the lifecycle machine to the lobby
-     * (`rejoinRefused`) before `onOutcome` hears of it, so the page only has
-     * to clean up and join again; on `resumed` the page reports what the
-     * room is doing with `rejoined`.
-     */
+    /** Take this page's place in the room back after its socket returned. */
     startRejoin: (
       options: RejoinOptions<RejoinedRoom>,
       onOutcome: (outcome: RejoinOutcome<RejoinedRoom>) => void,
@@ -295,13 +251,10 @@ export const createSession = (
         rejoinOptions = options;
         rejoinListener = onOutcome;
       }
-      sendRejoin({ type: 'socketUp', gameOn });
+      rejoinController.send({ type: 'socketUp', gameOn });
       return gameOn;
     },
-    /**
-     * The server acknowledged a rejoin after a socket drop. Moves the machine
-     * if the page is out of step and says what the page must do about it.
-     */
+    /** The server acknowledged a rejoin after a socket drop. */
     rejoined: (room: { playing: boolean; matchId: string | null }): RejoinVerdict => {
       const verdict = reconcileRejoin(
         state() !== 'lobby',
@@ -312,7 +265,12 @@ export const createSession = (
       send({ type: 'rejoined', playing: room.playing, matchId: room.matchId });
       return verdict === 'gameEnded' || verdict === 'matchReplaced' ? verdict : 'keep';
     },
-    stop: (): Promise<void> => Effect.runPromise(Scope.close(scope, Exit.void)),
+    stop: (): Promise<void> => {
+      stopped = true;
+      clearStrandedTimer();
+      rejoinController.stop();
+      return Promise.resolve();
+    },
   };
 };
 
@@ -333,8 +291,6 @@ export const KNCore = {
   decodeLateJoinInputBridge,
   checkRelayed,
   createConnectTracker,
-  /** The per-peer connection machine (peer-connection.ts). The engine drives it, through `peerDriver`. */
-  createPeerConnection,
   createSession,
   createStickDeadband,
   createSyncLogRing,
@@ -377,7 +333,6 @@ export const KNCore = {
     missedLoadDeadline,
     rejoinsLate,
     startHasItsHost,
-    /** A start wait with a deadline, an Effect program (web/src/start-deadline.ts). */
     startDeadline,
     sayUntilHeard,
   },
@@ -385,13 +340,17 @@ export const KNCore = {
   /** Which roster entries are this page's peers: never its own, by socket id, slot or player id (roster.ts, proved). */
   rosterPeers,
   normalizeAxis,
-  peerFacts,
-  peerTiming: PEER_TIMING,
-  /** Which connection attempt a WebRTC signal belongs to (attempt-id.ts); both engines use it. */
-  attemptId: { newPageId, readAttemptId },
-  /** The per-peer machine, driven from the rollback engine's events (peer-driver.ts). */
-  peerDriver: { createPeerDriver },
-  /** The guest's resync request rules (resync-request.ts); the rollback engine runs them observing. */
+  /** Pure `attemptId` guard for WebRTC signaling (attempt-id.ts); both engines use it. */
+  attemptId: {
+    newPageId,
+    readAttemptId,
+    offerApplies,
+    answerApplies,
+    candidateApplies,
+    signalApplies,
+    shouldOfferOnHeal,
+  },
+  /** The guest's resync request rules (resync-request.ts). */
   recovery: {
     createRecoveryManager,
     createRecoveryTransferPool,
@@ -435,7 +394,7 @@ export const KNCore = {
   shouldResumeRomTransfer,
   /** The demo page's own logic, moving here from web/static/demo.js piece by piece. */
   demo,
-  /** The play and demo pages' own scripts (Stage 6); each is started by a small caller in web/static. */
+  /** The play and demo pages' own scripts; each is started by a small caller in web/static. */
   page: {
     menuAutopilot,
     rollbackTimeline,
@@ -443,9 +402,7 @@ export const KNCore = {
     startCapture,
     startSwitch2Usb,
     startControllerSettings,
-    startVisionClient,
     startVirtualGamepad,
-    startResetCombo,
     startContextualReset,
     startFakePeer,
   },
@@ -458,6 +415,7 @@ export const KNCore = {
     roomClosedMessage,
     rosterToasts,
     formatRomSize,
+    fnvRomHash,
     hashRom,
     hostRomFromData,
     hostRomIdentityKey,
@@ -473,18 +431,13 @@ export const KNCore = {
     joinPlan,
     mode,
     gameStart,
-    observe,
     remapWizard,
     romTransfer,
     roomView,
     notices,
     menus,
   },
-  /**
-   * The streaming engine's decisions: web/static/netplay-streaming.js asks
-   * these at each one and carries out the answer (the roster, signals, open
-   * channels, input, capture, the encoder, the host's deadline to offer again).
-   */
+  /** The streaming engine's decisions. */
   streaming: {
     ...streamingRoster,
     ...streamingSignal,

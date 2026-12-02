@@ -4,9 +4,9 @@
  * event and use `sid` wherever they used a socket id the message declared
  * about itself (`requesterSid`, `senderSid`, `sender`).
  */
-import { Result } from 'effect';
 import { decodeRelaySender } from './protocol.ts';
 import { relayAllowed } from './relay-sender.ts';
+import type { WirePayload } from './wire.ts';
 
 /** The key the server stamps under (RELAY_SENDER_KEY in server/src/api/payloads.py). */
 export const RELAY_SENDER_KEY = 'knFrom';
@@ -33,8 +33,8 @@ const verdict = (allowed: boolean, stamped: boolean): RelayVerdict => ({
 
 /** A relayed message as it arrives: the sender's own fields, plus the server's stamp. */
 export interface Relayed {
-  readonly type?: unknown;
-  readonly knFrom?: unknown;
+  readonly type?: WirePayload;
+  readonly knFrom?: WirePayload;
 }
 
 export const checkRelayed = (msg: Relayed): RelayVerdict => {
@@ -42,8 +42,8 @@ export const checkRelayed = (msg: Relayed): RelayVerdict => {
   if (!Object.hasOwn(msg, RELAY_SENDER_KEY)) return verdict(relayAllowed('', false, -1, false), false);
   const stamp = decodeRelaySender(msg.knFrom);
   // A stamp this page cannot read says nothing about the sender: refused.
-  if (Result.isFailure(stamp)) return verdict(false, true);
-  const { sid, slot, owner } = stamp.success;
+  if (!stamp.ok) return verdict(false, true);
+  const { sid, slot, owner } = stamp.value;
   const type = typeof msg.type === 'string' ? msg.type : '';
   return { allowed: relayAllowed(type, true, slot ?? -1, owner), stamped: true, sid, slot, owner };
 };

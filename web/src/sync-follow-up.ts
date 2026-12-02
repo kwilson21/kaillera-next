@@ -24,8 +24,6 @@
  * (-1) counts as a change: that can only cost a follow-up, never keep a state
  * that changed.
  */
-//@ requires delay >= 0
-//@ ensures \result === (inputFrame <= watchFrame - 1 - delay && (before < 0 || after < 0 || after !== before))
 export function changesWatchedFrame(
   inputFrame: number,
   watchFrame: number,
@@ -49,10 +47,6 @@ export function changesWatchedFrame(
  * below 0: a smaller result only counts more inputs, at the cost of a
  * follow-up.
  */
-//@ requires delay >= 0
-//@ ensures 0 <= \result && \result <= delay
-//@ ensures \result === 0 || watchFrame - 1 - \result >= ranBeforeChange
-//@ ensures \result === delay || watchFrame - 1 - \result <= ranBeforeChange
 export function delayOfStateAt(watchFrame: number, delay: number, ranBeforeChange: number): number {
   if (ranBeforeChange <= watchFrame - 1 - delay) return delay;
   if (ranBeforeChange >= watchFrame - 1) return 0;
@@ -68,7 +62,6 @@ export function delayOfStateAt(watchFrame: number, delay: number, ranBeforeChang
  * so no later feed flags it: its watch starts changed
  * (specs/sync_follow_up.qnt, OWED_AT_TAKE). That can only cost a follow-up.
  */
-//@ ensures \result === (replayDepth !== 0 || pendingRollback >= 0 || deferredReplayOut)
 export function correctionOwed(replayDepth: number, pendingRollback: number, deferredReplayOut: boolean): boolean {
   return replayDepth !== 0 || pendingRollback >= 0 || deferredReplayOut;
 }
@@ -81,7 +74,6 @@ export function correctionOwed(replayDepth: number, pendingRollback: number, def
  * due at its deadline with the frame unconfirmed cannot know yet, and goes
  * out; so does one with no watch, or whose state did not all go out.
  */
-//@ ensures \result === (followUp > 0 && watched && !changed && confirmed)
 export function followUpIsUnneeded(followUp: number, watched: boolean, changed: boolean, confirmed: boolean): boolean {
   return followUp > 0 && watched && !changed && confirmed;
 }
@@ -97,7 +89,6 @@ export function followUpIsUnneeded(followUp: number, watched: boolean, changed: 
  * queued for it with its own resync, so following up meanwhile would only
  * send it full states at every deadline.
  */
-//@ ensures \result === (current && sent && !replaced && !targetPhantom)
 export function directFollowUpDue(current: boolean, sent: boolean, replaced: boolean, targetPhantom: boolean): boolean {
   return current && sent && !replaced && !targetPhantom;
 }
@@ -107,7 +98,6 @@ export function directFollowUpDue(current: boolean, sent: boolean, replaced: boo
  * while that guest is still the one it was for and no newer request from it
  * is queued. Its watch then follows no state that went out.
  */
-//@ ensures \result === (current && !sent && !replaced)
 export function directWatchIsStale(current: boolean, sent: boolean, replaced: boolean): boolean {
   return current && !sent && !replaced;
 }

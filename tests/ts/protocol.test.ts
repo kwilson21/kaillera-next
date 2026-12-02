@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Result } from 'effect';
 import {
   decodeClaimSlotPayload,
   decodeEndGamePayload,
@@ -25,10 +24,6 @@ import {
 } from '../../web/src/protocol.ts';
 import { KNCore } from '../../web/src/index.ts';
 
-// Payloads as server/src/api/signaling.py builds them (`_players_payload`,
-// the `game-started` emit, the `join-room` ack), duplicate snake_case keys
-// included. tests/test_protocol_payloads.py holds the real ones to the models
-// these schemas are generated from.
 const ROM_HASH = `S${'ab'.repeat(32)}`;
 const MATCH_ID = '5b0c9a4e-7f1d-4c55-9a53-0e6f1f2f7a10';
 
@@ -107,102 +102,125 @@ const without = <T extends object, K extends keyof T>(payload: T, key: K): Omit<
 
 test('users-updated as the server sends it decodes', () => {
   const decoded = decodeUsersUpdated(usersUpdated);
-  assert.ok(Result.isSuccess(decoded));
-  if (Result.isSuccess(decoded)) {
-    assert.equal(decoded.success.players['pid-host']?.slot, 0);
-    assert.equal(decoded.success.spectators['pid-spec']?.playerName, 'Watcher');
-    assert.equal(decoded.success.hostRom.size, 16777216);
+  assert.equal(decoded.ok, true);
+  if (decoded.ok) {
+    assert.equal(decoded.value.players['pid-host']?.slot, 0);
+    assert.equal(decoded.value.spectators['pid-spec']?.playerName, 'Watcher');
+    assert.equal(decoded.value.hostRom.size, 16777216);
   }
 });
 
 test('users-updated for a room with no ROM and no mode decodes', () => {
-  assert.ok(Result.isSuccess(decodeUsersUpdated(freshRoom)));
+  assert.equal(decodeUsersUpdated(freshRoom).ok, true);
 });
 
 test('a player with no slot decodes', () => {
   const guest = { ...usersUpdated.players['pid-guest'], slot: null };
-  assert.ok(Result.isSuccess(decodeUsersUpdated({ ...usersUpdated, players: { 'pid-guest': guest } })));
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, players: { 'pid-guest': guest } }).ok, true);
 });
 
 test('an unknown status is a decode failure, not a silent pass-through', () => {
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, status: 'paused' })));
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, status: 'paused' }).ok, false);
 });
 
 test('users-updated of the wrong shape is rejected', () => {
-  assert.ok(Result.isFailure(decodeUsersUpdated(null)));
-  assert.ok(Result.isFailure(decodeUsersUpdated('lobby')));
-  assert.ok(Result.isFailure(decodeUsersUpdated(without(usersUpdated, 'owner'))));
-  assert.ok(Result.isFailure(decodeUsersUpdated(without(usersUpdated, 'hostRom'))));
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, players: [] })));
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, romSize: '16777216' })));
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, romSize: 1.5 })));
+  assert.equal(decodeUsersUpdated(null).ok, false);
+  assert.equal(decodeUsersUpdated('lobby').ok, false);
+  assert.equal(decodeUsersUpdated(without(usersUpdated, 'owner')).ok, false);
+  assert.equal(decodeUsersUpdated(without(usersUpdated, 'hostRom')).ok, false);
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, players: [] }).ok, false);
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, romSize: '16777216' }).ok, false);
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, romSize: 1.5 }).ok, false);
   const noSocket = without(usersUpdated.players['pid-host'], 'socketId');
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, players: { 'pid-host': noSocket } })));
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, players: { 'pid-host': noSocket } }).ok, false);
   const slotAsString = { ...usersUpdated.players['pid-host'], slot: '0' };
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, players: { 'pid-host': slotAsString } })));
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, players: { 'pid-host': slotAsString } }).ok, false);
 });
 
 test('a key a newer server adds does not break an older page', () => {
-  assert.ok(Result.isSuccess(decodeUsersUpdated({ ...usersUpdated, addedLater: { anything: 1 } })));
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, addedLater: { anything: 1 } }).ok, true);
+});
+
+test('recordValidator stores __proto__ as an own property without mutating the object prototype', () => {
+  const players = JSON.parse(
+    JSON.stringify({
+      placeholder: {
+        socketId: 'sid-x',
+        playerName: 'Sneaky',
+        slot: 1,
+        romReady: false,
+        romPrompt: false,
+        inputType: 'keyboard',
+        deviceType: 'desktop',
+      },
+    }).replace('"placeholder"', '"__proto__"'),
+  );
+  const raw = { ...usersUpdated, players };
+  const decoded = decodeUsersUpdated(raw);
+  assert.equal(decoded.ok, true);
+  if (decoded.ok) {
+    assert.equal(Object.getPrototypeOf(decoded.value.players), Object.prototype);
+    assert.ok(Object.hasOwn(decoded.value.players, '__proto__'));
+    assert.deepEqual(Object.keys(decoded.value.players), ['__proto__']);
+  }
 });
 
 test('game-started decodes, and only with a known mode and a match id', () => {
   const decoded = decodeGameStarted(gameStarted);
-  assert.ok(Result.isSuccess(decoded));
-  if (Result.isSuccess(decoded)) assert.equal(decoded.success.matchId, MATCH_ID);
-  assert.ok(Result.isSuccess(decodeGameStarted({ ...gameStarted, mode: 'streaming' })));
-  assert.ok(Result.isSuccess(decodeGameStarted({ ...gameStarted, mode: 'lockstep' })));
-  assert.ok(Result.isFailure(decodeGameStarted({ ...gameStarted, mode: 'turbo' })));
-  assert.ok(Result.isFailure(decodeGameStarted({ ...gameStarted, matchId: null })));
-  assert.ok(Result.isFailure(decodeGameStarted(without(gameStarted, 'matchId'))));
-  assert.ok(Result.isFailure(decodeGameStarted({ ...gameStarted, resyncEnabled: 'yes' })));
+  assert.equal(decoded.ok, true);
+  if (decoded.ok) assert.equal(decoded.value.matchId, MATCH_ID);
+  assert.equal(decodeGameStarted({ ...gameStarted, mode: 'streaming' }).ok, true);
+  assert.equal(decodeGameStarted({ ...gameStarted, mode: 'lockstep' }).ok, true);
+  assert.equal(decodeGameStarted({ ...gameStarted, mode: 'turbo' }).ok, false);
+  assert.equal(decodeGameStarted({ ...gameStarted, matchId: null }).ok, false);
+  assert.equal(decodeGameStarted(without(gameStarted, 'matchId')).ok, false);
+  assert.equal(decodeGameStarted({ ...gameStarted, resyncEnabled: 'yes' }).ok, false);
 });
 
 test('game-ended decodes with and without a match id, and rejects a missing key', () => {
-  assert.ok(Result.isSuccess(decodeGameEnded({ matchId: MATCH_ID })));
-  assert.ok(Result.isSuccess(decodeGameEnded({ matchId: null })));
-  assert.ok(Result.isFailure(decodeGameEnded({})));
-  assert.ok(Result.isFailure(decodeGameEnded({ matchId: 7 })));
+  assert.equal(decodeGameEnded({ matchId: MATCH_ID }).ok, true);
+  assert.equal(decodeGameEnded({ matchId: null }).ok, true);
+  assert.equal(decodeGameEnded({}).ok, false);
+  assert.equal(decodeGameEnded({ matchId: 7 }).ok, false);
 });
 
 test('the join-room ack decodes in the lobby (null matchId) and mid-match', () => {
   const lobby = decodeJoinRoomAck(joinAck);
-  assert.ok(Result.isSuccess(lobby));
-  if (Result.isSuccess(lobby)) assert.equal(lobby.success.matchId, null);
-  assert.ok(Result.isFailure(decodeJoinRoomAck(without(joinAck, 'matchId'))));
+  assert.equal(lobby.ok, true);
+  if (lobby.ok) assert.equal(lobby.value.matchId, null);
+  assert.equal(decodeJoinRoomAck(without(joinAck, 'matchId')).ok, false);
   const playing = decodeJoinRoomAck({ ...joinAck, status: 'playing', matchId: MATCH_ID });
-  assert.ok(Result.isSuccess(playing));
-  if (Result.isSuccess(playing)) assert.equal(playing.success.matchId, MATCH_ID);
+  assert.equal(playing.ok, true);
+  if (playing.ok) assert.equal(playing.value.matchId, MATCH_ID);
 });
 
 test('a users-updated payload is not a join-room ack', () => {
-  assert.ok(Result.isFailure(decodeJoinRoomAck(usersUpdated)));
-  assert.ok(Result.isFailure(decodeJoinRoomAck({ ...joinAck, rom_sharing: null })));
-  assert.ok(Result.isFailure(decodeJoinRoomAck({ ...joinAck, matchId: 12 })));
+  assert.equal(decodeJoinRoomAck(usersUpdated).ok, false);
+  assert.equal(decodeJoinRoomAck({ ...joinAck, rom_sharing: null }).ok, false);
+  assert.equal(decodeJoinRoomAck({ ...joinAck, matchId: 12 }).ok, false);
 });
 
 test('rom-sharing-updated and the token messages decode', () => {
-  assert.ok(Result.isSuccess(decodeRomSharingUpdated({ romSharing: true })));
-  assert.ok(Result.isFailure(decodeRomSharingUpdated({ romSharing: 'true' })));
-  assert.ok(Result.isSuccess(decodeTokenMessage({ token: '1762992000.9f8e7d' })));
-  assert.ok(Result.isFailure(decodeTokenMessage({})));
+  assert.equal(decodeRomSharingUpdated({ romSharing: true }).ok, true);
+  assert.equal(decodeRomSharingUpdated({ romSharing: 'true' }).ok, false);
+  assert.equal(decodeTokenMessage({ token: '1762992000.9f8e7d' }).ok, true);
+  assert.equal(decodeTokenMessage({}).ok, false);
 });
 
 test("the server's own webrtc-signal and the session-log ack decode", () => {
-  assert.ok(Result.isSuccess(decodeRenegotiateRequest({ requestRenegotiate: true })));
-  assert.ok(Result.isFailure(decodeRenegotiateRequest({ requestRenegotiate: false })));
-  // A relayed signal from a peer is another message.
-  assert.ok(Result.isFailure(decodeRenegotiateRequest({ sender: 'sid-guest', target: 'sid-host', offer: {} })));
-  assert.ok(Result.isSuccess(decodeSessionLogAck({ lastSeq: 41, auditLastSeq: -1 })));
-  assert.ok(Result.isFailure(decodeSessionLogAck({ lastSeq: 41 })));
-  assert.ok(Result.isFailure(decodeSessionLogAck(null)));
+  assert.equal(decodeRenegotiateRequest({ requestRenegotiate: true }).ok, true);
+  assert.equal(decodeRenegotiateRequest({ requestRenegotiate: false }).ok, false);
+  assert.equal(decodeRenegotiateRequest({ sender: 'sid-guest', target: 'sid-host', offer: {} }).ok, false);
+  assert.equal(decodeSessionLogAck({ lastSeq: 41, auditLastSeq: -1 }).ok, true);
+  assert.equal(decodeSessionLogAck({ lastSeq: 41 }).ok, false);
+  assert.equal(decodeSessionLogAck(null).ok, false);
 });
 
 test('a room mode is one of the three modes, or null before one is picked', () => {
-  assert.ok(Result.isSuccess(decodeUsersUpdated({ ...usersUpdated, mode: 'streaming' })));
-  assert.ok(Result.isSuccess(decodeUsersUpdated({ ...usersUpdated, mode: 'lockstep' })));
-  assert.ok(Result.isSuccess(decodeUsersUpdated({ ...usersUpdated, mode: null })));
-  assert.ok(Result.isFailure(decodeUsersUpdated({ ...usersUpdated, mode: 'turbo' })));
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, mode: 'streaming' }).ok, true);
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, mode: 'lockstep' }).ok, true);
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, mode: null }).ok, true);
+  assert.equal(decodeUsersUpdated({ ...usersUpdated, mode: 'turbo' }).ok, false);
   assert.deepEqual(GameMode.literals, ['rollback', 'lockstep', 'streaming']);
 });
 
@@ -228,49 +246,44 @@ test('RoomStatus keeps its two values for the lifecycle machine', () => {
 test('open-room and join-room as play.js sends them decode', () => {
   const extra = { sessionid: 'ABC123', persistentId: 'pid-host', reconnectToken: '', player_name: 'Host' };
   const open = { extra: { ...extra, room_name: "Host's room", game_id: 'ssb64', fresh: true }, maxPlayers: 4 };
-  assert.ok(Result.isSuccess(decodeOpenRoomPayload(open)));
-  assert.ok(Result.isSuccess(decodeOpenRoomPayload({ ...open, password: null })));
-  assert.ok(Result.isSuccess(decodeJoinRoomPayload({ extra: { ...extra, spectate: true }, password: 'hunter2' })));
-  // Every field has a server default, so the empty payload is valid too.
-  assert.ok(Result.isSuccess(decodeOpenRoomPayload({})));
-  assert.ok(Result.isSuccess(decodeEndGamePayload({})));
+  assert.equal(decodeOpenRoomPayload(open).ok, true);
+  assert.equal(decodeOpenRoomPayload({ ...open, password: null }).ok, true);
+  assert.equal(decodeJoinRoomPayload({ extra: { ...extra, spectate: true }, password: 'hunter2' }).ok, true);
+  assert.equal(decodeOpenRoomPayload({}).ok, true);
+  assert.equal(decodeEndGamePayload({}).ok, true);
 });
 
 test("the server's bounds are the client's bounds", () => {
-  assert.ok(Result.isFailure(decodeOpenRoomPayload({ maxPlayers: 5 })));
-  assert.ok(Result.isFailure(decodeOpenRoomPayload({ maxPlayers: 0 })));
-  assert.ok(Result.isFailure(decodeOpenRoomPayload({ maxPlayers: 2.5 })));
-  assert.ok(Result.isFailure(decodeOpenRoomPayload({ extra: { player_name: 'x'.repeat(33) } })));
-  assert.ok(Result.isSuccess(decodeClaimSlotPayload({ slot: 3 })));
-  assert.ok(Result.isSuccess(decodeClaimSlotPayload({ slot: null })));
-  assert.ok(Result.isFailure(decodeClaimSlotPayload({ slot: 4 })));
-  assert.ok(Result.isFailure(decodeClaimSlotPayload({ slot: -1 })));
-  assert.ok(
-    Result.isSuccess(decodeRomReadyPayload({ ready: true, hash: ROM_HASH, name: 'Smash.z64', size: 16777216 })),
-  );
-  assert.ok(Result.isFailure(decodeRomReadyPayload({ size: 512 * 1024 * 1024 + 1 })));
-  assert.ok(Result.isFailure(decodeStartGamePayload({ mode: 'turbo' })));
-  assert.ok(Result.isSuccess(decodeStartGamePayload({ mode: 'streaming', resyncEnabled: false, romHash: null })));
+  assert.equal(decodeOpenRoomPayload({ maxPlayers: 5 }).ok, false);
+  assert.equal(decodeOpenRoomPayload({ maxPlayers: 0 }).ok, false);
+  assert.equal(decodeOpenRoomPayload({ maxPlayers: 2.5 }).ok, false);
+  assert.equal(decodeOpenRoomPayload({ extra: { player_name: 'x'.repeat(33) } }).ok, false);
+  assert.equal(decodeClaimSlotPayload({ slot: 3 }).ok, true);
+  assert.equal(decodeClaimSlotPayload({ slot: null }).ok, true);
+  assert.equal(decodeClaimSlotPayload({ slot: 4 }).ok, false);
+  assert.equal(decodeClaimSlotPayload({ slot: -1 }).ok, false);
+  assert.equal(decodeRomReadyPayload({ ready: true, hash: ROM_HASH, name: 'Smash.z64', size: 16777216 }).ok, true);
+  assert.equal(decodeRomReadyPayload({ size: 512 * 1024 * 1024 + 1 }).ok, false);
+  assert.equal(decodeStartGamePayload({ mode: 'turbo' }).ok, false);
+  assert.equal(decodeStartGamePayload({ mode: 'streaming', resyncEnabled: false, romHash: null }).ok, true);
 });
 
 test('a host can start or pick any of the three modes, and nothing else', () => {
-  // "lockstep" was once the old name of rollback; it is its own mode now.
   for (const mode of ['rollback', 'lockstep', 'streaming']) {
-    assert.ok(Result.isSuccess(decodeStartGamePayload({ mode })));
-    assert.ok(Result.isSuccess(decodeSetModePayload({ mode })));
+    assert.equal(decodeStartGamePayload({ mode }).ok, true);
+    assert.equal(decodeSetModePayload({ mode }).ok, true);
   }
-  assert.ok(Result.isFailure(decodeStartGamePayload({ mode: 'turbo' })));
-  assert.ok(Result.isFailure(decodeSetModePayload({ mode: 'turbo' })));
+  assert.equal(decodeStartGamePayload({ mode: 'turbo' }).ok, false);
+  assert.equal(decodeSetModePayload({ mode: 'turbo' }).ok, false);
 });
 
 test('a name is measured in code points, as the server measures it', () => {
-  // 24 emoji are 48 UTF-16 units; Pydantic's max_length=24 accepts them.
-  assert.ok(Result.isSuccess(decodeSetNamePayload({ name: '🎮'.repeat(24) })));
-  assert.ok(Result.isFailure(decodeSetNamePayload({ name: '🎮'.repeat(25) })));
+  assert.equal(decodeSetNamePayload({ name: '🎮'.repeat(24) }).ok, true);
+  assert.equal(decodeSetNamePayload({ name: '🎮'.repeat(25) }).ok, false);
 });
 
 test('KNCore exposes the decoders to the plain-script pages', () => {
   assert.equal(KNCore.protocol.decodeUsersUpdated, decodeUsersUpdated);
   assert.equal(KNCore.protocol.decodeJoinRoomAck, decodeJoinRoomAck);
-  assert.ok(Result.isSuccess(KNCore.protocol.decodeGameStarted(gameStarted)));
+  assert.equal(KNCore.protocol.decodeGameStarted(gameStarted).ok, true);
 });

@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { initialTransition, transition, type SnapshotFrom } from 'xstate';
 import {
   RUN_REGIONS,
   createRunState,
-  demoRunMachine,
-  issuedCommands,
+  initialRunState,
   region,
   runStateName,
+  transitionRunState,
   type RunCommand,
   type RunEvent,
   type RunHandlers,
+  type RunSnapshot,
 } from '../../web/src/demo/run-state.ts';
 
 // The demo page's run-state machine (web/src/demo/run-state.ts). Its
@@ -18,7 +18,7 @@ import {
 // take there: the state space is small enough to walk whole, with and without
 // ?autoCompare=0, over every event and every value an event can carry.
 
-type Snapshot = SnapshotFrom<typeof demoRunMachine>;
+type Snapshot = RunSnapshot;
 
 const EVENTS: readonly RunEvent[] = [
   { type: 'engineStarted' },
@@ -51,7 +51,7 @@ type Step = {
 
 /** Every transition from every reachable state, for one setting of ?autoCompare=0. */
 const walk = (autoCompareDisabled: boolean) => {
-  const [first] = initialTransition(demoRunMachine, { autoCompareDisabled });
+  const first = initialRunState(autoCompareDisabled);
   const seen = new Map([[runStateName(first.value), first]]);
   const queue = [first];
   const steps: Step[] = [];
@@ -59,8 +59,8 @@ const walk = (autoCompareDisabled: boolean) => {
     const from = queue.shift();
     if (!from) break;
     for (const event of EVENTS) {
-      const [to, effects] = transition(demoRunMachine, from, event);
-      steps.push({ from, event, to, commands: issuedCommands(effects), disabled: autoCompareDisabled });
+      const [to, commands] = transitionRunState(from, event);
+      steps.push({ from, event, to, commands, disabled: autoCompareDisabled });
       const name = runStateName(to.value);
       if (!seen.has(name)) {
         seen.set(name, to);
@@ -185,10 +185,7 @@ test('Stop leaves once the loader or EmulatorJS is on the page; Reset always lea
 // button ("Stop auto-compare") restarted it with the pause mark left set.
 test('a paused auto-compare stops on leaving the match, the rollback button and its own button', () => {
   const run = (events: readonly RunEvent[]): Snapshot =>
-    events.reduce(
-      (snapshot, event) => transition(demoRunMachine, snapshot, event)[0],
-      initialTransition(demoRunMachine, { autoCompareDisabled: false })[0],
-    );
+    events.reduce((snapshot, event) => transitionRunState(snapshot, event)[0], initialRunState(false));
   const pausedInMatch: RunEvent[] = [
     { type: 'engineStarted' },
     { type: 'frame', strict: true, inclusive: true },

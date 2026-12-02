@@ -9,8 +9,8 @@
  * and the engine reads the saved values back, so each one is held to the
  * script it replaced in tests/ts/page-controller-settings.test.ts.
  */
-import { Option, Schema } from 'effect';
 import type { GamepadProfile } from '../../gamepad-profile.ts';
+import type { WirePayload } from '../../wire.ts';
 
 // ── keyboard ────────────────────────────────────────────────────────────────
 
@@ -23,15 +23,7 @@ export const KEYBOARD_MAP_KEY = 'keyboard-mapping';
  * text (web/src/page/shared.ts) without checking the values either, so the
  * panel shows and rewrites exactly what the engine is using.
  */
-export type KeyMap = Schema.JsonObject;
-
-/**
- * Saved text the panel takes as a key map: a JSON object, and also a JSON
- * array or string, whose positions the old script read as key codes. A
- * number, a boolean, null or text that is not JSON is not a mapping.
- */
-const SavedKeyMap = Schema.fromJsonString(Schema.Union([Schema.JsonObject, Schema.Array(Schema.Json), Schema.String]));
-const decodeSavedKeyMap = Schema.decodeUnknownOption(SavedKeyMap);
+export type KeyMap = { readonly [key: string]: WirePayload };
 
 /**
  * The key map in the saved text, or null when nothing usable is saved
@@ -41,10 +33,15 @@ const decodeSavedKeyMap = Schema.decodeUnknownOption(SavedKeyMap);
  * key "NaN".
  */
 export const savedKeyboardMap = (saved: string | null): KeyMap | null => {
-  const entries = Option.match(decodeSavedKeyMap(saved), {
-    onNone: () => [],
-    onSome: (stored) => Object.entries(stored),
-  });
+  if (typeof saved !== 'string' || saved.length === 0) return null;
+  let parsed: WirePayload;
+  try {
+    parsed = JSON.parse(saved);
+  } catch {
+    return null;
+  }
+  if (parsed === null || (typeof parsed !== 'object' && typeof parsed !== 'string')) return null;
+  const entries = Object.entries(parsed);
   if (entries.length === 0) return null;
   return Object.fromEntries(entries.map(([key, bit]) => [parseInt(key, 10), bit]));
 };

@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { initialTransition, transition } from 'xstate';
-import { rejoinMachine } from '../../web/src/rejoin-machine.ts';
+import {
+  createRejoinController,
+  stepRejoin,
+  type RejoinEvent,
+  type RejoinState,
+} from '../../web/src/rejoin-machine.ts';
+import type { RejoinOutcome } from '../../web/src/rejoin-attempt.ts';
 
-type Event = Parameters<typeof transition<typeof rejoinMachine>>[2];
-const after = (...events: Event[]) => {
-  let [snapshot] = initialTransition(rejoinMachine);
-  for (const event of events) [snapshot] = transition(rejoinMachine, snapshot, event);
-  return snapshot.value;
+const after = (...events: RejoinEvent[]): RejoinState => {
+  let state: RejoinState = 'idle';
+  for (const event of events) state = stepRejoin(state, event).state;
+  return state;
 };
-const up = { type: 'socketUp', gameOn: true } as const;
+const up: RejoinEvent = { type: 'socketUp', gameOn: true };
 
 test('a socket that connects in the lobby starts no rejoin', () => {
   assert.equal(after(), 'idle');
@@ -26,16 +30,45 @@ test('the rejoin ends with the socket, with the game, and with its own program',
   assert.equal(after(up, { type: 'socketUp', gameOn: false }), 'idle');
 });
 
-test('a newer connection while rejoining asks again and stays rejoining', () => {
-  assert.equal(after(up, up), 'rejoining');
+test('a newer connection while rejoining cancels the old attempt and starts a new one', () => {
+  const step = stepRejoin('rejoining', up);
+  assert.equal(step.state, 'rejoining');
+  assert.equal(step.cancel, true);
+  assert.equal(step.start, true);
 });
 
-test('the rejoin program is invoked in `rejoining` and nowhere else', () => {
-  const [idle] = initialTransition(rejoinMachine);
-  const [rejoining, actions] = transition(rejoinMachine, idle, up);
-  assert.deepEqual(Object.keys(rejoining.children), ['attempt']);
-  assert.ok(actions.length > 0, 'entering `rejoining` starts the invoked program');
-  const [back, stopping] = transition(rejoinMachine, rejoining, { type: 'socketDown' });
-  assert.deepEqual(Object.keys(back.children), []);
-  assert.ok(stopping.length > 0, 'leaving `rejoining` stops it');
+test('rejoin controller starts on socketUp(gameOn), cancels on socketDown, and delivers only current outcomes', async () => {
+  const pendingAnswers: Array<(err: string | null) => void> = [];
+  const delivered: RejoinOutcome<{ status?: string }>[] = [];
+  const ctl = createRejoinController({
+    options: () => ({
+      send: (answer) => {
+        pendingAnswers.push((err) => answer(err, { status: 'playing' }));
+      },
+      answerWithinMs: 5000,
+      retryAfterMs: 100,
+      attempts: 1,
+    }),
+    deliver: (outcome) => delivered.push(outcome),
+  });
+
+  ctl.send(up);
+  assert.equal(ctl.state(), 'rejoining');
+  assert.equal(pendingAnswers.length, 1);
+
+  // Drop cancels the first attempt; late answer must not be delivered.
+  ctl.send({ type: 'socketDown' });
+  assert.equal(ctl.state(), 'idle');
+  pendingAnswers[0]!(null);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(delivered, []);
+
+  // A fresh socketUp completes normally and delivers once.
+  ctl.send(up);
+  assert.equal(pendingAnswers.length, 2);
+  pendingAnswers[1]!(null);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctl.state(), 'idle');
+  assert.deepEqual(delivered, [{ kind: 'resumed', room: { status: 'playing' } }]);
+  ctl.stop();
 });
