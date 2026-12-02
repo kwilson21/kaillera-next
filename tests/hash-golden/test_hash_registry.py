@@ -464,3 +464,21 @@ def test_a_stock_count_that_differs_only_in_the_sudden_death_copy_changes_the_fi
         assert lib.kn_hash_vs_battle_hdr(-1) != header_before
     finally:
         lib.kn_test_set_rdram(rdram_fixture, len(rdram_fixture))
+
+
+def test_empty_ring_slots_have_frame_minus_one(rdram_fixture):
+    """M3: unpopulated ring slots must have frame == -1 (0xFFFFFFFF), not 0."""
+    lib = _map_lib()
+    lib.kn_hash_history_rng.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    lib.kn_hash_history_rng.restype = ctypes.c_size_t
+    lib.kn_test_set_rdram(rdram_fixture, len(rdram_fixture))
+    # Reset rings via kn_field_map_set
+    assert _set_map(lib, SSB64_MAP) == 1
+    out = (ctypes.c_uint32 * 8)()
+    n = lib.kn_hash_history_rng(4, out)
+    assert n == 4
+    for i in range(4):
+        assert out[i * 2] == 0xFFFFFFFF
+        assert out[i * 2 + 1] == 0
+    # Frame 0 was never recorded, so querying frame 0 must return 0.
+    assert lib.kn_hash_rng(0) == 0
