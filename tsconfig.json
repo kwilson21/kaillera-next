@@ -15,5 +15,21 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["web/src/**/*.ts", "tests/ts/**/*.ts", "scripts/**/*.ts", "shared/**/*.ts", "worker/src/**/*.ts"]
+  "include": [
+    "web/src/**/*.ts",
+    "web/netcode/**/*.ts",
+    "web/input/**/*.ts",
+    "web/audio/**/*.ts",
+    "web/workers/**/*.ts",
+    "web/demo/**/*.ts",
+    "web/transport/**/*.ts",
+    "web/play/**/*.ts",
+    "shared/**/*.ts",
+    "worker/src/**/*.ts",
+    "scripts/**/*.ts",
+    "tools/training/**/*.ts",
+    "tests/ts/**/*.ts",
+    "tests/dst/**/*.ts",
+    "tests/worker/**/*.ts"
+  ]
 }

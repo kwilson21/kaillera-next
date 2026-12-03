@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "description": "Fixed historical counterexample seed corpus (ADR v3.1 D20). Never remove seeds.",
+  "seeds": [
+    { "seed": 10001, "scenario": "packet_loss", "note": "8% burst loss across 12-slot ring wrap" },
+    { "seed": 10002, "scenario": "jitter", "note": "3-frame out-of-order jitter at MAX_VISIBLE_RB boundary" },
+    { "seed": 10003, "scenario": "disconnect_reconnect", "note": "Reconnect within 30s grace via unified admission" },
+    { "seed": 10004, "scenario": "late_join", "note": "3rd player late join with applied_tag_frame seeding" },
+    {
+      "seed": 10005,
+      "scenario": "dual_path_switch",
+      "note": "1v1 direct -> SFU fallback mid-battle with duplicate packets"
+    },
+    { "seed": 10006, "scenario": "solo_to_2p", "note": "Solo delay=0 transitioning to 2P attempt delay=2" },
+    {
+      "seed": 10007,
+      "scenario": "departed_slot_seal",
+      "note": "3P -> 2P departed-slot sealFrame = max(reported)+1 + pre-seal tail"
+    },
+    { "seed": 10008, "scenario": "packet_loss", "note": "4-player rollback with asymmetric latency and stick extrema" }
+  ]
+}
