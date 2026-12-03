@@ -70,7 +70,14 @@ def browser_files() -> list[tuple[str, int]]:
 def unit_files() -> list[str]:
     """Every other test file, relative to the repository: the server unit job's."""
     browser = {name for name, _ in browser_files()}
-    return [f"tests/{path.name}" for path in sorted(TESTS.glob("test_*.py")) if f"tests/{path.name}" not in browser]
+    top_level = [f"tests/{path.name}" for path in sorted(TESTS.glob("test_*.py")) if f"tests/{path.name}" not in browser]
+    training_dir = TESTS / "training"
+    training = (
+        [f"tests/training/{path.name}" for path in sorted(training_dir.glob("test_*.py"))]
+        if training_dir.is_dir()
+        else []
+    )
+    return top_level + training
 
 
 def shard(index: int, count: int) -> list[str]:
