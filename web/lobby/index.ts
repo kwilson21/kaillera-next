@@ -5,6 +5,7 @@ import {
   LobbyListResponseSchema,
   PlayerNameSchema,
   RoomIdSchema,
+  RoomViewSchema,
   type GameMode,
 } from '../../shared/protocol/room-schemas.ts';
 
@@ -27,15 +28,20 @@ export const CreateRoomRequestSchema = z
 
 export type CreateRoomRequest = z.infer<typeof CreateRoomRequestSchema>;
 
-export const CreateRoomResponseSchema = z
+export const WorkerCreateRoomResponseSchema = z
   .object({
     roomId: RoomIdSchema,
-    engineVersion: EngineVersionSchema,
-    playUrl: z.string().min(1).optional(),
+    roomVersion: z.number().int().min(1),
+    view: RoomViewSchema,
   })
   .strict();
 
-export type CreateRoomResponse = z.infer<typeof CreateRoomResponseSchema>;
+export interface CreateRoomResponse {
+  readonly roomId: string;
+  readonly engineVersion: EngineVersion;
+  readonly roomVersion?: number;
+  readonly resolvedPlayUrl: string;
+}
 
 export interface PlayUrlIdentity {
   readonly name?: string;
@@ -62,6 +68,23 @@ function generateCreatorPid(): string {
   return `p-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+function generateV1RoomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let code = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    code += alphabet[bytes[i]! % alphabet.length]!;
+  }
+  return code;
+}
+
 export interface LobbyClientOptions {
   readonly baseUrl?: string;
   readonly fetchImpl?: typeof fetch;
@@ -70,7 +93,7 @@ export interface LobbyClientOptions {
 /**
  * Pure-ESM V2 Lobby API client (ADR v3.1 D3, D10, Phase 2 coexistence).
  * - Lists rooms via backward-compatible `GET /list`
- * - Creates rooms via `POST /api/v2/rooms` carrying `engineVersion: 'v1' | 'v2'`
+ * - Allocates v2 rooms via `POST /api/v2/rooms` (strict Worker schema) and routes v1 coexistence directly to `/play.html`
  * - Strictly zero Encore queue or lobby chat endpoints
  */
 export class LobbyClient {
@@ -94,29 +117,44 @@ export class LobbyClient {
     return LobbyListResponseSchema.parse(raw);
   }
 
-  async createRoom(
-    request: CreateRoomRequest,
-    creatorPid: string = generateCreatorPid(),
-  ): Promise<CreateRoomResponse & { readonly resolvedPlayUrl: string }> {
+  async createRoom(request: CreateRoomRequest, creatorPid: string = generateCreatorPid()): Promise<CreateRoomResponse> {
     const validated = CreateRoomRequestSchema.parse(request);
+    if (validated.engineVersion === 'v1') {
+      const roomId = generateV1RoomCode();
+      return {
+        roomId,
+        engineVersion: 'v1',
+        resolvedPlayUrl: resolvePlayUrl(roomId, 'v1', { name: validated.hostName, pid: creatorPid }),
+      };
+    }
+
     const res = await this.fetchImpl(`${this.baseUrl}/api/v2/rooms`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify(validated),
+      body: JSON.stringify({
+        roomName: validated.roomName,
+        mode: validated.mode,
+        listed: validated.listed,
+        hasPassword: validated.hasPassword ?? false,
+        captureAllowed: validated.captureAllowed,
+      }),
     });
     if (!res.ok) {
       throw new Error(`Failed to create room (HTTP ${res.status})`);
     }
     const raw: unknown = await res.json();
-    const parsed = CreateRoomResponseSchema.parse(raw);
+    const parsed = WorkerCreateRoomResponseSchema.parse(raw);
     return {
-      ...parsed,
-      resolvedPlayUrl:
-        parsed.playUrl ??
-        resolvePlayUrl(parsed.roomId, parsed.engineVersion, { name: validated.hostName, pid: creatorPid }),
+      roomId: parsed.roomId,
+      engineVersion: parsed.view.engineVersion,
+      roomVersion: parsed.roomVersion,
+      resolvedPlayUrl: resolvePlayUrl(parsed.roomId, parsed.view.engineVersion, {
+        name: validated.hostName,
+        pid: creatorPid,
+      }),
     };
   }
 }

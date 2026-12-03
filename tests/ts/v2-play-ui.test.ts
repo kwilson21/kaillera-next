@@ -306,7 +306,7 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
 });
 
 describe('LobbyClient (GET /list + POST /api/v2/rooms Phase 2 v1/v2 coexistence)', () => {
-  it('fetches room list from GET /list and creates both v1 and v2 rooms via POST /api/v2/rooms', async () => {
+  it('fetches room list from GET /list, allocates v2 rooms via POST /api/v2/rooms, and routes v1 directly', async () => {
     const requests: Array<{ readonly url: string; readonly method: string; readonly body: string | null }> = [];
 
     const client = new LobbyClient({
@@ -337,11 +337,14 @@ describe('LobbyClient (GET /list + POST /api/v2/rooms Phase 2 v1/v2 coexistence)
 
         if (url.endsWith('/api/v2/rooms') && method === 'POST' && body) {
           const parsed = JSON.parse(body);
-          const roomId = parsed.engineVersion === 'v2' ? 'V2ROOM' : 'V1ROOM';
+          assert.equal('hostName' in parsed, false, 'Worker CreateRoomBodySchema rejects hostName');
+          assert.equal('engineVersion' in parsed, false, 'Worker CreateRoomBodySchema rejects engineVersion');
+          const view = { ...makeRoomView(0, 2), roomId: 'V2ROOM', roomVersion: 1, state: 'lobby' as const };
           return new Response(
             JSON.stringify({
-              roomId,
-              engineVersion: parsed.engineVersion,
+              roomId: 'V2ROOM',
+              roomVersion: 1,
+              view,
             }),
             { status: 201, headers: { 'Content-Type': 'application/json' } },
           );
@@ -368,6 +371,7 @@ describe('LobbyClient (GET /list + POST /api/v2/rooms Phase 2 v1/v2 coexistence)
     );
     assert.equal(createdV2.roomId, 'V2ROOM');
     assert.equal(createdV2.engineVersion, 'v2');
+    assert.equal(createdV2.roomVersion, 1);
     assert.equal(createdV2.resolvedPlayUrl, '/play/play-v2.html?room=V2ROOM&name=Alice&pid=p-alice-1');
 
     const createdV1 = await client.createRoom(
@@ -381,13 +385,14 @@ describe('LobbyClient (GET /list + POST /api/v2/rooms Phase 2 v1/v2 coexistence)
       },
       'p-bob-2',
     );
-    assert.equal(createdV1.roomId, 'V1ROOM');
+    assert.match(createdV1.roomId, /^[A-Z2-9]{6}$/);
     assert.equal(createdV1.engineVersion, 'v1');
-    assert.equal(createdV1.resolvedPlayUrl, '/play.html?room=V1ROOM&name=Bob&pid=p-bob-2');
+    assert.equal(createdV1.resolvedPlayUrl, `/play.html?room=${createdV1.roomId}&name=Bob&pid=p-bob-2`);
 
     assert.equal(resolvePlayUrl('ABC123', 'v2'), '/play/play-v2.html?room=ABC123');
     assert.equal(resolvePlayUrl('ABC123', 'v1'), '/play.html?room=ABC123');
     assert.equal(resolveJoinUrl('FRI64'), '/join?room=FRI64');
-    assert.equal(requests.length, 3);
+    // Only GET /list + POST /api/v2/rooms (v1 does not allocate a v2 RoomDO)
+    assert.equal(requests.length, 2);
   });
 });

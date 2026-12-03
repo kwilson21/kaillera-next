@@ -12,14 +12,16 @@ import { PlaySessionController } from './session-controller.ts';
 
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 
-const SfuCredentialsResponseSchema = z
+const SfuGrantResponseSchema = z
   .object({
     provider: z.enum(['cloudflare-realtime', 'livekit']),
+    roomId: z.string().min(1),
+    attemptId: z.number().int().min(0),
+    slot: z.number().int().min(0).max(3),
+    canPublishMedia: z.boolean(),
+    canSendInputs: z.boolean(),
     endpointUrl: z.string().min(1),
-    sessionId: z.string().min(1),
     token: z.string().min(1),
-    role: z.enum(['player', 'watcher']),
-    expiresAtMs: z.number().int().min(0),
   })
   .strict();
 
@@ -222,29 +224,50 @@ export interface MountPlayV2Options {
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
 
-async function fetchSfuCredentials(
+export async function fetchSfuCredentials(
   fetchImpl: typeof fetch,
   params: {
     readonly roomId: string;
-    readonly pid: string;
-    readonly role: 'player' | 'spectator';
+    readonly reconnectToken?: string;
+    readonly spectatorPid?: string;
     readonly provider: SfuProviderKind;
   },
 ): Promise<SfuSessionCredentials> {
+  const payload =
+    params.reconnectToken !== undefined
+      ? {
+          roomId: params.roomId,
+          reconnectToken: params.reconnectToken,
+          preferredProvider: params.provider,
+        }
+      : params.spectatorPid !== undefined
+        ? {
+            roomId: params.roomId,
+            spectatorPid: params.spectatorPid,
+            preferredProvider: params.provider,
+          }
+        : {
+            roomId: params.roomId,
+            preferredProvider: params.provider,
+          };
+
   const res = await fetchImpl('/api/v2/sfu/credentials', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      roomId: params.roomId,
-      pid: params.pid,
-      role: params.role,
-      preferredProvider: params.provider,
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     throw new Error(`SFU credential request failed (HTTP ${res.status})`);
   }
-  return SfuCredentialsResponseSchema.parse(await res.json());
+  const grant = SfuGrantResponseSchema.parse(await res.json());
+  return {
+    provider: grant.provider,
+    endpointUrl: grant.endpointUrl,
+    sessionId: `${grant.roomId}:${grant.attemptId}`,
+    token: grant.token,
+    role: grant.canSendInputs ? 'player' : 'watcher',
+    expiresAtMs: Date.now() + 3_600_000,
+  };
 }
 
 export async function mountPlayV2Dom(
@@ -275,23 +298,39 @@ export async function mountPlayV2Dom(
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let viewModel: PlayUiViewModel | null = null;
   let controllerRef: PlaySessionController | null = null;
+  let wsClientRef: RoomWsClient | null = null;
 
   const ensureSfuConnected = (view: RoomView): void => {
     const mySeat = view.seats.find((s) => s.pid === launch.pid);
     const assignedSlot = mySeat ? mySeat.slot : launch.role === 'spectator' ? 0 : null;
     if (assignedSlot === null || assignedSlot === connectedSlot) return;
+
+    const reconnectToken = wsClientRef?.getReconnectToken() ?? null;
+    if (mySeat && !reconnectToken) {
+      // Wait for authenticated RoomDO `joined` reply carrying HMAC reconnectToken.
+      return;
+    }
+
     connectedSlot = assignedSlot;
     void (async () => {
       try {
-        const creds = await fetchSfuCredentials(fetchImpl, {
-          roomId: launch.roomId,
-          pid: launch.pid,
-          role: mySeat ? 'player' : 'spectator',
-          provider: launch.sfuProvider,
-        });
+        const creds = await fetchSfuCredentials(
+          fetchImpl,
+          mySeat && reconnectToken
+            ? {
+                roomId: launch.roomId,
+                reconnectToken,
+                provider: launch.sfuProvider,
+              }
+            : {
+                roomId: launch.roomId,
+                spectatorPid: launch.pid,
+                provider: launch.sfuProvider,
+              },
+        );
         const connected = await transport.attachAndConnect(assignedSlot, creds, createSfuTransport);
         if (connected) {
-          viewModel?.setStatusMessage(`Connected to ${launch.sfuProvider} SFU on P${assignedSlot + 1}.`);
+          viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
         }
       } catch (err) {
         connectedSlot = null;
@@ -324,6 +363,7 @@ export async function mountPlayV2Dom(
       viewModel?.setStatusMessage(`Room error (${code}): ${message}`);
     },
   });
+  wsClientRef = wsClient;
 
   const controller = new PlaySessionController({
     localPid: launch.pid,
