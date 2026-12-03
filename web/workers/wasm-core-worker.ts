@@ -1,5 +1,6 @@
 import { REDUNDANCY_K } from '../../shared/constants.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { InputSabReader } from '../input/input-sab.ts';
 
 interface WasmGlRegisterAttrs {
@@ -10,6 +11,7 @@ interface WasmGlRegisterAttrs {
 
 interface WasmCoreModule {
   readonly HEAPU8: Uint8Array;
+  readonly HEAP16: Int16Array;
   readonly GL: {
     registerContext(ctx: WebGL2RenderingContext, attrs: WasmGlRegisterAttrs): number;
     makeContextCurrent(handle: number): boolean;
@@ -19,6 +21,10 @@ interface WasmCoreModule {
   _kn_host_bootstrap_init(): number;
   _kn_host_load_rom(ptr: number, size: number): number;
   _kn_host_step_frame(headless: number): number;
+  _kn_host_audio_get_ptr?: () => number;
+  _kn_host_audio_get_frames?: () => number;
+  _kn_host_audio_clear?: () => void;
+  _kn_host_audio_get_rate?: () => number;
   _kn_host_rb_init(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number): number;
   _kn_host_rb_feed(
     slot: number,
@@ -44,6 +50,8 @@ export type WasmWorkerInMessage =
       readonly kind: 'boot';
       readonly canvas: OffscreenCanvas;
       readonly inputSab: SharedArrayBuffer;
+      readonly audioSab: SharedArrayBuffer;
+      readonly audioSampleRate: number;
       readonly romBuffer: ArrayBuffer;
       readonly attemptId: number;
       readonly localSlot: number;
@@ -101,6 +109,9 @@ const KN_RB_STALLED_TIMEOUT = -6;
 
 let mod: WasmCoreModule | null = null;
 let inputReader: InputSabReader | null = null;
+let audioRing: SabAudioRing | null = null;
+let targetAudioRate = 48000;
+let pcmScratch = new Float32Array(4096);
 let running = false;
 let timerId: ReturnType<typeof setTimeout> | null = null;
 let attemptId = 1;
@@ -124,6 +135,48 @@ function computeAckFrame(): number {
     minRemote = Math.min(minRemote, remoteMaxFrame[s] ?? 0);
   }
   return minRemote === Number.MAX_SAFE_INTEGER ? simFrame : minRemote;
+}
+
+function drainCoreAudioToSab(): void {
+  if (!mod || !audioRing) return;
+  if (!mod._kn_host_audio_get_ptr || !mod._kn_host_audio_get_frames || !mod._kn_host_audio_clear) return;
+  const srcFrames = mod._kn_host_audio_get_frames();
+  if (srcFrames <= 0) return;
+
+  const srcRate = mod._kn_host_audio_get_rate ? mod._kn_host_audio_get_rate() : 44100;
+  const ptr = mod._kn_host_audio_get_ptr();
+  const baseIdx = ptr >> 1;
+  const heap16 = mod.HEAP16;
+  const inv16 = 1 / 32768;
+
+  const ratio = srcRate > 0 && targetAudioRate > 0 ? srcRate / targetAudioRate : 1;
+  const dstFrames = Math.max(1, Math.round(srcFrames / ratio));
+  if (pcmScratch.length < dstFrames * 2) {
+    pcmScratch = new Float32Array(dstFrames * 2);
+  }
+  const out = pcmScratch.subarray(0, dstFrames * 2);
+  if (Math.abs(ratio - 1) < 0.0005) {
+    for (let i = 0; i < srcFrames; i += 1) {
+      out[i * 2] = (heap16[baseIdx + i * 2] ?? 0) * inv16;
+      out[i * 2 + 1] = (heap16[baseIdx + i * 2 + 1] ?? 0) * inv16;
+    }
+  } else {
+    const lastSrc = srcFrames - 1;
+    for (let i = 0; i < dstFrames; i += 1) {
+      const pos = i * ratio;
+      const idx0 = Math.min(lastSrc, Math.floor(pos));
+      const idx1 = Math.min(lastSrc, idx0 + 1);
+      const frac = pos - idx0;
+      const l0 = (heap16[baseIdx + idx0 * 2] ?? 0) * inv16;
+      const r0 = (heap16[baseIdx + idx0 * 2 + 1] ?? 0) * inv16;
+      const l1 = (heap16[baseIdx + idx1 * 2] ?? 0) * inv16;
+      const r1 = (heap16[baseIdx + idx1 * 2 + 1] ?? 0) * inv16;
+      out[i * 2] = l0 + (l1 - l0) * frac;
+      out[i * 2 + 1] = r0 + (r1 - r0) * frac;
+    }
+  }
+  audioRing.writeInterleaved(out, false);
+  mod._kn_host_audio_clear();
 }
 
 function stopLoop(): void {
@@ -185,6 +238,7 @@ function stepLoop(): void {
     }
 
     stalledInput = null;
+    drainCoreAudioToSab();
     simFrame += 1;
     fpsWindowFrames += 1;
     steps += 1;
@@ -267,6 +321,9 @@ async function handleBoot(msg: Extract<WasmWorkerInMessage, { readonly kind: 'bo
 
   mod = core;
   inputReader = new InputSabReader(msg.inputSab);
+  audioRing = new SabAudioRing(msg.audioSab);
+  targetAudioRate = msg.audioSampleRate > 0 ? msg.audioSampleRate : 48000;
+  core._kn_host_audio_clear?.();
   simFrame = 0;
   stalledInput = null;
   recentLocalInputs.length = 0;

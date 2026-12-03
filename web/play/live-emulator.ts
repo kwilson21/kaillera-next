@@ -18,6 +18,7 @@ export interface LiveEmulatorOptions {
   readonly doc: Document;
   readonly canvas: HTMLCanvasElement;
   readonly inputSab: SharedArrayBuffer;
+  readonly audioSab: SharedArrayBuffer;
   readonly controller: PlaySessionController;
   readonly transport: DeferredSfuTransport;
   readonly roomId: string;
@@ -27,6 +28,7 @@ export interface LiveEmulatorOptions {
 
 export interface LiveEmulatorHandle {
   applyRoomView(view: RoomView): void;
+  setAudioMuted(muted: boolean): void;
   dispose(): void;
 }
 
@@ -46,7 +48,7 @@ function requiredSlotSpan(view: RoomView | null): number {
  * dedicated WebGL2 WASM Worker (`/static/dist/v2-core-worker.js`), and live SFU transport.
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
-  const { doc, canvas, inputSab, controller, transport, roomId, soloRequested, onStatus } = opts;
+  const { doc, canvas, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
   const rawRomInput = doc.getElementById('v2-rom-file-input');
   const romInput = rawRomInput instanceof HTMLInputElement ? rawRomInput : null;
   const dropZone = doc.getElementById('v2-rom-dropzone');
@@ -58,6 +60,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
   const rawCopyInviteBtn = doc.getElementById('v2-copy-invite-btn');
   const copyInviteBtn = rawCopyInviteBtn instanceof HTMLButtonElement ? rawCopyInviteBtn : null;
+  const rawVolSlider = doc.getElementById('v2-audio-volume');
+  const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
+  const rawDelaySelect = doc.getElementById('v2-delay-select');
+  const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
   const perfReadout = doc.getElementById('v2-perf-readout');
   const romOverlay = doc.getElementById('v2-rom-overlay');
 
@@ -66,6 +72,52 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   let loadedRom: LoadedRomRecord | null = null;
   let latestView: RoomView | null = null;
   let activeAttemptId = 0;
+  let audioCtx: AudioContext | null = null;
+  let audioGain: GainNode | null = null;
+  let audioMuted = false;
+  let audioVolume = 0.8;
+
+  const ensureAudioStarted = async (): Promise<number> => {
+    if (typeof AudioContext !== 'function') return 48000;
+    if (!audioCtx) {
+      const ctx = new AudioContext({ latencyHint: 'interactive' });
+      await ctx.audioWorklet.addModule('/audio/sab-worklet-processor.js');
+      const node = new AudioWorkletNode(ctx, 'kn-sab-audio-processor', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: { sab: audioSab, targetFillFrames: 2048 },
+      });
+      const gain = ctx.createGain();
+      gain.gain.value = audioMuted ? 0 : audioVolume;
+      node.connect(gain);
+      gain.connect(ctx.destination);
+      audioCtx = ctx;
+      audioGain = gain;
+    }
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+    return audioCtx.sampleRate;
+  };
+
+  volSlider?.addEventListener('input', () => {
+    const parsed = Number(volSlider.value);
+    if (Number.isFinite(parsed)) {
+      audioVolume = Math.max(0, Math.min(1, parsed));
+      if (audioGain && !audioMuted) {
+        audioGain.gain.value = audioVolume;
+      }
+    }
+  });
+
+  const resumeAudioOnGesture = (): void => {
+    if (audioCtx && audioCtx.state === 'suspended') {
+      void audioCtx.resume();
+    }
+  };
+  doc.addEventListener('pointerdown', resumeAudioOnGesture);
+  doc.addEventListener('keydown', resumeAudioOnGesture);
 
   const controls: LiveInputBinding = bindLiveInputControls(inputSab, doc);
 
@@ -106,16 +158,26 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     }
   });
 
-  const bootWorkerWithRom = (rom: LoadedRomRecord): void => {
+  const bootWorkerWithRom = async (rom: LoadedRomRecord): Promise<void> => {
     if (typeof Worker !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') {
       onStatus('This browser does not support OffscreenCanvas WebGL2 Workers.');
       return;
+    }
+    let audioSampleRate = 48000;
+    try {
+      audioSampleRate = await ensureAudioStarted();
+    } catch {
+      // Keep video/emulation running even if browser blocks AudioContext before gesture.
     }
     const isPlaying = !soloRequested && latestView?.state === 'playing';
     const players = isPlaying ? requiredSlotSpan(latestView) : 1;
     const localSlot = isPlaying ? (controller.getLocalSlot() ?? 0) : 0;
     const attemptId = isPlaying ? (latestView?.attemptId ?? 1) : 0;
-    const delayFrames = players === 1 ? 0 : Math.max(1, latestView?.delay ?? 2);
+    const selectedDelay = delaySelect ? Number(delaySelect.value) : 2;
+    const delayFrames =
+      players === 1
+        ? 0
+        : Math.max(1, Math.min(12, latestView?.delay ?? (Number.isFinite(selectedDelay) ? selectedDelay : 2)));
     activeAttemptId = attemptId;
 
     if (worker) {
@@ -170,6 +232,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       kind: 'boot',
       canvas: offscreen,
       inputSab,
+      audioSab,
+      audioSampleRate,
       romBuffer: romCopy,
       attemptId,
       localSlot,
@@ -185,7 +249,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     loadedRom = record;
     await refreshCachedRomSelect();
     if (startMatchBtn) startMatchBtn.disabled = false;
-    bootWorkerWithRom(record);
+    await bootWorkerWithRom(record);
   };
 
   const refreshCachedRomSelect = async (): Promise<void> => {
@@ -243,7 +307,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       }
       loadedRom = rec;
       if (startMatchBtn) startMatchBtn.disabled = false;
-      bootWorkerWithRom(rec);
+      void bootWorkerWithRom(rec);
     });
   });
 
@@ -254,7 +318,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     }
     const mode = latestView?.mode ?? 'rollback';
     const players = requiredSlotSpan(latestView);
-    const delay = players === 1 ? 0 : Math.max(1, latestView?.delay ?? 2);
+    const chosenDelay = delaySelect && delaySelect.value !== 'auto' ? Number(delaySelect.value) : 2;
+    const delay = players === 1 ? 0 : Math.max(1, Math.min(12, Number.isFinite(chosenDelay) ? chosenDelay : 2));
     controller.startAttempt({
       mode,
       delay,
@@ -292,9 +357,24 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         worker.postMessage(msg);
       }
     },
+    setAudioMuted(muted: boolean): void {
+      audioMuted = muted;
+      if (audioGain) {
+        audioGain.gain.value = muted ? 0 : audioVolume;
+      }
+    },
     dispose(): void {
+      doc.removeEventListener('pointerdown', resumeAudioOnGesture);
+      doc.removeEventListener('keydown', resumeAudioOnGesture);
       unsubInputs();
       controls.dispose();
+      if (audioCtx) {
+        void audioCtx.close().catch(() => {
+          // Ignore already-closed AudioContext errors.
+        });
+        audioCtx = null;
+        audioGain = null;
+      }
       if (worker) {
         worker.postMessage({ kind: 'stop' } satisfies WasmWorkerInMessage);
         worker.terminate();

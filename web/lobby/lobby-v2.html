@@ -1,99 +1,137 @@
 <!doctype html>
+<!-- kaillera-next: continuing the legacy of Kaillera (2001) by Christophe Thibault -->
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>kaillera-next — N64 Rollback Netplay</title>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>kaillera-next</title>
+    <meta
+      name="description"
+      content="Super Smash Bros. 64 online with friends. In your browser. No install. Free and open source."
+    />
+    <meta name="theme-color" content="#0e1218" />
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+    <link rel="preload" href="/static/fonts/barlow-condensed-700-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/static/fonts/ibm-plex-sans-var-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/static/landing.css" />
     <link rel="stylesheet" href="./lobby-v2.css" />
   </head>
   <body>
-    <main class="v2-lobby-shell">
-      <header class="v2-hero">
-        <div>
-          <div class="v2-hero-badges">
-            <span class="v2-pill">Deterministic Rollback</span>
-            <span class="v2-pill v2-pill-subtle">Zero-Install WebGL2</span>
-          </div>
-          <h1>kaillera-next</h1>
-          <p class="v2-status">
-            Zero-install N64 netplay in your browser. Drop your ROM locally and play on any device.
-          </p>
-        </div>
-        <div class="v2-hero-actions">
-          <a class="v2-btn v2-btn-primary" href="/play/play-v2.html?solo=1">Play Solo Now</a>
-        </div>
-      </header>
+    <a class="skip" href="#board">Skip to open rooms</a>
+    <header class="hero">
+      <div class="wrap">
+        <h1 class="name" id="name" aria-label="kaillera-next">
+          <span class="letters" aria-hidden="true"
+            ><span class="L v2-c1">k</span><span class="L v2-c2">a</span><span class="L v2-c3">i</span
+            ><span class="L v2-c4">l</span><span class="L v2-c1">l</span><span class="L v2-c2">e</span
+            ><span class="L v2-c3">r</span><span class="L v2-c4">a</span><span class="L hy v2-ca">-</span
+            ><span class="L v2-c1">n</span><span class="L v2-c2">e</span><span class="L v2-c3">x</span
+            ><span class="L v2-c4">t</span></span
+          >
+        </h1>
+        <p class="line">Super Smash Bros. 64 online with friends. In your browser. No install.</p>
+        <p class="sub">Free and open source. Continuing Kaillera, 2001.</p>
 
-      <div class="v2-lobby-grid">
-        <section class="v2-card" aria-label="Active rooms">
-          <div class="v2-card-header">
-            <h2>Active Rooms</h2>
-            <button id="v2-lobby-refresh-btn" class="v2-btn" type="button">Refresh</button>
+        <section class="board" id="board" aria-labelledby="board-title">
+          <div class="board-h">
+            <h2 id="board-title">Open rooms</h2>
+            <button id="v2-lobby-refresh-btn" class="btn v2-refresh-btn" type="button">Refresh</button>
           </div>
           <ul id="v2-lobby-rooms" class="v2-room-list"></ul>
-          <p id="v2-lobby-status" class="v2-status">Loading rooms…</p>
+          <p id="v2-lobby-status" class="m v2-lobby-status">Loading rooms…</p>
         </section>
 
-        <section class="v2-card" aria-label="Create room">
-          <h2>Create Room</h2>
-          <form id="v2-create-room-form" class="v2-form">
-            <label class="v2-field">
-              <span>Room Name</span>
-              <input
-                id="v2-create-room-name"
-                name="roomName"
-                type="text"
-                maxlength="64"
-                placeholder="Dream Land Friendlies"
-                required
-              />
-            </label>
-
-            <label class="v2-field">
-              <span>Player Name</span>
-              <input
-                id="v2-create-player-name"
-                name="hostName"
-                type="text"
-                maxlength="24"
-                placeholder="Player 1"
-                required
-              />
-            </label>
-
-            <label class="v2-field">
-              <span>Netplay Mode</span>
-              <select id="v2-create-mode" name="mode">
-                <option value="rollback">Rollback (Recommended)</option>
-                <option value="lockstep">Classic</option>
-                <option value="streaming">Streaming</option>
-              </select>
-            </label>
-
-            <label class="v2-field">
-              <span>Engine</span>
-              <select id="v2-create-engine" name="engineVersion">
-                <option value="v2">v2 (Edge Rollback + SFU)</option>
-                <option value="v1">v1 (Legacy)</option>
-              </select>
-            </label>
-
-            <label class="v2-checkbox">
-              <input id="v2-create-listed" name="listed" type="checkbox" checked />
-              <span>List room in public directory</span>
-            </label>
-
-            <label class="v2-checkbox">
-              <input id="v2-create-capture-allowed" name="captureAllowed" type="checkbox" />
-              <span>Allow room preview card</span>
-            </label>
-
-            <button id="v2-create-submit-btn" class="v2-btn v2-btn-primary" type="submit">
-              Create &amp; Join Room
-            </button>
-          </form>
-        </section>
+        <div class="cta" id="cta">
+          <a class="btn primary big" href="/play/play-v2.html?solo=1">Play solo now</a>
+          <a class="btn big" href="#create-room-sec">Create a room</a>
+        </div>
+        <p class="need"><b>Playing needs your own SSB64 or Smash Remix ROM.</b> Watching doesn't.</p>
       </div>
+    </header>
+
+    <main>
+      <section class="sec" id="create-room-sec" aria-labelledby="h-create">
+        <div class="wrap two">
+          <div>
+            <h2 id="h-create">Create a room</h2>
+            <form id="v2-create-room-form" class="v2-create-form">
+              <label class="v2-field">
+                <span>Room Name</span>
+                <input
+                  id="v2-create-room-name"
+                  name="roomName"
+                  type="text"
+                  maxlength="64"
+                  placeholder="Dream Land Friendlies"
+                  required
+                />
+              </label>
+
+              <label class="v2-field">
+                <span>Player Name</span>
+                <input
+                  id="v2-create-player-name"
+                  name="hostName"
+                  type="text"
+                  maxlength="24"
+                  placeholder="Player 1"
+                  required
+                />
+              </label>
+
+              <div class="v2-field-row">
+                <label class="v2-field">
+                  <span>Mode</span>
+                  <select id="v2-create-mode" name="mode">
+                    <option value="rollback">Rollback</option>
+                    <option value="lockstep">Classic</option>
+                    <option value="streaming">Streaming</option>
+                  </select>
+                </label>
+
+                <label class="v2-field">
+                  <span>Engine</span>
+                  <select id="v2-create-engine" name="engineVersion">
+                    <option value="v2">v2 (Rollback + Edge)</option>
+                    <option value="v1">v1 (Legacy)</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="v2-checkbox">
+                <input id="v2-create-listed" name="listed" type="checkbox" checked />
+                <span>List this room on the front page</span>
+              </label>
+
+              <label class="v2-checkbox">
+                <input id="v2-create-capture-allowed" name="captureAllowed" type="checkbox" />
+                <span>Allow live preview card</span>
+              </label>
+
+              <button id="v2-create-submit-btn" class="btn primary big" type="submit">Create a room</button>
+            </form>
+          </div>
+
+          <div>
+            <h2>You bring the game</h2>
+            <p>
+              kaillera-next doesn't host, share or link to ROMs. You drop your own copy of Super Smash Bros. 64 onto the
+              page. It's read in your browser and never uploaded anywhere.
+            </p>
+            <div class="supported-roms">
+              Works right now:
+              <ul>
+                <li>Super Smash Bros. <span class="rom-region">(US)</span></li>
+                <li>Smash Remix 2.0.0 <span class="rom-region">(US)</span></li>
+                <li>Smash Remix 2.0.1 <span class="rom-region">(US)</span></li>
+              </ul>
+              Files: .z64, .n64, .v64.
+            </div>
+            <p class="m">Up to 4 players. Spectators welcome. Keyboard, gamepad or on-screen controls.</p>
+          </div>
+        </div>
+      </section>
     </main>
     <script type="module" src="/static/dist/v2-lobby.js"></script>
   </body>

@@ -282,7 +282,7 @@ export async function mountPlayV2Dom(
   const wsUrl = `${protocol}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
 
   const inputSab = createInputSab();
-  const audioSab = createAudioRingSab(4096);
+  const audioSab = createAudioRingSab(8192);
   const audioRing = new SabAudioRing(audioSab);
   const transport = new DeferredSfuTransport();
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
@@ -392,6 +392,7 @@ export async function mountPlayV2Dom(
     controller,
     onAudioMuteChange: (muted) => {
       audioMuted = muted;
+      liveEmulator?.setAudioMuted(muted);
       if (muted) {
         audioRing.flush();
       }
@@ -469,6 +470,7 @@ export async function mountPlayV2Dom(
       doc,
       canvas: playCanvas,
       inputSab,
+      audioSab,
       controller,
       transport,
       roomId: launch.roomId,
