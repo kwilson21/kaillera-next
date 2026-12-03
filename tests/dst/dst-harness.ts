@@ -1,4 +1,5 @@
-import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
+import type { AdmissionBundle } from '../../web/netcode/admission.ts';
 import { LocalFakeNetwork, SeededRng } from '../../web/netcode/local-fake-transport.ts';
 import {
   RollbackSession,
@@ -37,8 +38,7 @@ export class DeterministicFakeCore implements SimulationCore {
     let h0 = (this.s0 ^ Math.imul(this.frame + 1, 0x9e3779b1)) >>> 0;
     let h1 = (this.s1 + Math.imul(this.frame + 7, 0x85ebca77)) >>> 0;
     for (let slot = 0; slot < 4; slot += 1) {
-      const inp = inputsBySlot.get(slot);
-      if (!inp) continue;
+      const inp = inputsBySlot.get(slot) ?? NEUTRAL_INPUT;
       const packed = ((inp.buttons & 0xffff) | ((inp.lx & 0xff) << 16) | ((inp.ly & 0xff) << 24)) >>> 0;
       const cStick = (((inp.cx & 0xff) << 8) | (inp.cy & 0xff) | (slot << 20)) >>> 0;
       h0 = Math.imul(h0 ^ packed, 0x01000193) >>> 0;
@@ -174,9 +174,9 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
           };
         }
       }
-    } else if ((scenario === 'late_join' || scenario === 'solo_to_2p') && tick === 100 && !admittedGuest) {
+    } else if (scenario === 'late_join' && tick === 100 && !admittedGuest) {
       admittedGuest = true;
-      const targetSlot = scenario === 'solo_to_2p' ? 1 : 2;
+      const targetSlot = 2;
       const bundle = sessions.get(0)?.exportAdmissionBundle();
       if (bundle) {
         const core = new DeterministicFakeCore();
@@ -192,16 +192,8 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             desyncTriggered = true;
           },
         });
-        const installed = sess.installAdmission(bundle);
-        if (!installed) {
-          return {
-            ok: false,
-            reason: 'Late-join/solo->2P admission failed',
-            seed,
-            scenario,
-            finalFrame: tick,
-            rollbacks: 0,
-          };
+        if (!sess.installAdmission(bundle)) {
+          return { ok: false, reason: 'Late-join admission failed', seed, scenario, finalFrame: tick, rollbacks: 0 };
         }
         if (sess.getAppliedTagFrame(bundle.snapshotFrame) === undefined) {
           return {
@@ -213,7 +205,6 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             rollbacks: 0,
           };
         }
-        // Verify admitted guest matches host bit-identically at bundle.admissionFrame
         const hostSnap = sessions.get(0)?.getRingSnapshot(bundle.admissionFrame);
         const guestSnap = core.saveSnapshot();
         if (!hostSnap || hostSnap.rdramHash !== guestSnap.rdramHash || hostSnap.cpuHash !== guestSnap.cpuHash) {
@@ -226,8 +217,91 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             rollbacks: 0,
           };
         }
-        sess.destroy();
+        // Keep admitted guest in simulation and notify existing slots of slot 2's admission.
+        for (const existingSlot of activeSlots) {
+          sessions.get(existingSlot)?.admitRemoteSlot(targetSlot, bundle.admissionFrame);
+        }
+        cores.set(targetSlot, core);
+        sessions.set(targetSlot, sess);
+        activeSlots.push(targetSlot);
       }
+    } else if (scenario === 'solo_to_2p' && tick === 100 && !admittedGuest) {
+      admittedGuest = true;
+      // ADR D13/D18: solo (delay=0) -> 2P starts a NEW attempt (attemptId=2, delay=2).
+      const soloCore = cores.get(0)!;
+      const soloSnap = soloCore.saveSnapshot();
+      const newAttemptId = 2;
+      const newDelay = 2;
+      const mpBundle: AdmissionBundle = {
+        attemptId: newAttemptId,
+        coreBuildId: soloCore.coreBuildId,
+        snapshotFrame: soloSnap.frame,
+        admissionFrame: soloSnap.frame,
+        delay: newDelay,
+        activeSlots: [0, 1],
+        snapshotBytes: soloSnap.bytes,
+        appliedTagFrames: [[soloSnap.frame, soloSnap.frame]],
+        inputTail: [],
+      };
+      sessions.get(0)?.destroy();
+      const tr0 = net.createPeer(0);
+      const tr1 = net.createPeer(1);
+      const core0 = new DeterministicFakeCore();
+      const core1 = new DeterministicFakeCore();
+      const s0 = new RollbackSession(core0, tr0, {
+        attemptId: newAttemptId,
+        localSlot: 0,
+        activeSlots: [0, 1],
+        delay: newDelay,
+        hashCadenceFrames: 60,
+        mutantSkipTagSeed: opts.mutantSkipTagSeed ?? false,
+        onDesyncNotice: () => {
+          desyncTriggered = true;
+        },
+      });
+      const s1 = new RollbackSession(core1, tr1, {
+        attemptId: newAttemptId,
+        localSlot: 1,
+        activeSlots: [0, 1],
+        delay: newDelay,
+        hashCadenceFrames: 60,
+        mutantSkipTagSeed: opts.mutantSkipTagSeed ?? false,
+        onDesyncNotice: () => {
+          desyncTriggered = true;
+        },
+      });
+      if (!s0.installAdmission(mpBundle) || !s1.installAdmission(mpBundle)) {
+        return {
+          ok: false,
+          reason: 'solo->2P new attempt admission failed',
+          seed,
+          scenario,
+          finalFrame: tick,
+          rollbacks: 0,
+        };
+      }
+      if (s1.getAppliedTagFrame(mpBundle.snapshotFrame) === undefined) {
+        return {
+          ok: false,
+          reason: 'Missing seeded applied_tag_frame on solo->2P transition',
+          seed,
+          scenario,
+          finalFrame: tick,
+          rollbacks: 0,
+        };
+      }
+      // Seed neutral initial delay window for both slots on the new attempt
+      for (let f = soloSnap.frame; f < soloSnap.frame + newDelay; f += 1) {
+        s0.tracker.recordInput(0, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        s0.tracker.recordInput(1, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        s1.tracker.recordInput(0, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        s1.tracker.recordInput(1, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      }
+      cores.set(0, core0);
+      cores.set(1, core1);
+      sessions.set(0, s0);
+      sessions.set(1, s1);
+      activeSlots = [0, 1];
     } else if (scenario === 'departed_slot_seal' && tick === 120 && departedSlot === null) {
       departedSlot = 2;
       net.disconnectPeer(2);
