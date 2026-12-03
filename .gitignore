@@ -90,3 +90,6 @@ dist-landing/
 
 # Apalache working files from `quint verify`
 _apalache-out/
+
+# Local agent memory cache
+.jolli/

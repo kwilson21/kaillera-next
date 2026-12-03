@@ -1,0 +1,126 @@
+import { z } from 'zod';
+import { MAX_DELAY, MAX_PLAYERS, WIRE_VERSION } from '../constants.ts';
+import { AttemptIdSchema, FrameSchema, Sha256HexSchema, SlotSchema } from './control-schemas.ts';
+
+export const GameModeSchema = z.enum(['rollback', 'lockstep', 'streaming']);
+export type GameMode = z.infer<typeof GameModeSchema>;
+
+export const RoomIdSchema = z.string().regex(/^[A-Za-z0-9]{3,16}$/);
+export const PlayerIdSchema = z.string().min(1).max(64);
+export const PlayerNameSchema = z.string().min(1).max(24);
+
+export const SeatViewSchema = z
+  .object({
+    slot: SlotSchema,
+    pid: PlayerIdSchema.nullable(),
+    name: PlayerNameSchema.nullable(),
+    seatGeneration: z.number().int().min(0),
+    connected: z.boolean(),
+    disconnectedAtMs: z.number().int().nullable(),
+    sfuOnlyPreferred: z.boolean(),
+    romReady: z.boolean(),
+    sealedAtFrame: FrameSchema.nullable(),
+  })
+  .strict();
+
+export type SeatView = z.infer<typeof SeatViewSchema>;
+
+export const RoomViewSchema = z
+  .object({
+    roomId: RoomIdSchema,
+    roomVersion: z.number().int().min(0),
+    engineVersion: z.enum(['v1', 'v2']),
+    mode: GameModeSchema,
+    listed: z.boolean(),
+    hasPassword: z.boolean(),
+    captureAllowed: z.boolean(),
+    roomOwnerId: PlayerIdSchema.nullable(),
+    matchHostSlot: SlotSchema.nullable(),
+    attemptId: AttemptIdSchema,
+    delay: z.number().int().min(0).max(MAX_DELAY),
+    gameId: z.string().max(64).nullable(),
+    romSha256: Sha256HexSchema.nullable(),
+    sessionSaveHash: Sha256HexSchema.nullable(),
+    seats: z.array(SeatViewSchema).length(MAX_PLAYERS),
+    spectatorCount: z.number().int().min(0),
+    state: z.enum(['lobby', 'playing', 'closed']),
+  })
+  .strict();
+
+export type RoomView = z.infer<typeof RoomViewSchema>;
+
+/** Preserves v1 GET /list response schema compatibility (ADR D10). */
+export const LobbyListItemSchema = z
+  .object({
+    room: RoomIdSchema,
+    room_name: z.string().max(64),
+    game: z.string().max(64),
+    game_id: z.string().max(64).nullable(),
+    mode: GameModeSchema,
+    players: z.number().int().min(0).max(MAX_PLAYERS),
+    max_players: z.number().int().min(1).max(MAX_PLAYERS),
+    spectators: z.number().int().min(0),
+    has_password: z.boolean(),
+    engine: z.enum(['v1', 'v2']),
+    status: z.enum(['lobby', 'playing']),
+  })
+  .strict();
+
+export const LobbyListResponseSchema = z
+  .object({
+    rooms: z.array(LobbyListItemSchema),
+  })
+  .strict();
+
+export const ClientWsMessageSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('join'),
+      wireVersion: z.literal(WIRE_VERSION),
+      pid: PlayerIdSchema,
+      name: PlayerNameSchema,
+      role: z.enum(['player', 'spectator']),
+      sfuOnlyPreferred: z.boolean(),
+      reconnectToken: z.string().min(1).max(512).optional(),
+      capabilities: z.array(z.string().min(1)).max(32),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('claim-slot'),
+      slot: SlotSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('start-attempt'),
+      mode: GameModeSchema,
+      delay: z.number().int().min(0).max(MAX_DELAY),
+      romSha256: Sha256HexSchema,
+      sessionSaveHash: Sha256HexSchema.nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('seal-report'),
+      attemptId: AttemptIdSchema,
+      departedSlot: SlotSchema,
+      highestContiguousFrame: z.number().int().min(-1).max(0x7fffffff),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('match-result'),
+      attemptId: AttemptIdSchema,
+      winnerSlot: SlotSchema.nullable(),
+      finalFrame: FrameSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('leave'),
+    })
+    .strict(),
+]);
+
+export type ClientWsMessage = z.infer<typeof ClientWsMessageSchema>;

@@ -1,0 +1,319 @@
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { LocalFakeNetwork, SeededRng } from '../../web/netcode/local-fake-transport.ts';
+import {
+  RollbackSession,
+  type ConfirmedHashes,
+  type CoreSnapshot,
+  type SimulationCore,
+} from '../../web/netcode/rollback-session.ts';
+
+export type DstScenario =
+  | 'packet_loss'
+  | 'jitter'
+  | 'disconnect_reconnect'
+  | 'late_join'
+  | 'dual_path_switch'
+  | 'solo_to_2p'
+  | 'departed_slot_seal';
+
+const CORE_BUILD_ID = 'a'.repeat(64);
+
+/**
+ * Lightweight bit-exact deterministic state core for 10,000-match DST (<5s budget).
+ * Captures exact sensitivity to frame number, every player's buttons & analog axes,
+ * snapshot save/restore, and rollback replay.
+ */
+export class DeterministicFakeCore implements SimulationCore {
+  readonly coreBuildId = CORE_BUILD_ID;
+  private frame = 0;
+  private s0 = 0x13579bdf;
+  private s1 = 0x2468ace0;
+
+  getFrame(): number {
+    return this.frame;
+  }
+
+  stepFrame(inputsBySlot: ReadonlyMap<number, N64Input>, _headless: boolean): void {
+    let h0 = (this.s0 ^ Math.imul(this.frame + 1, 0x9e3779b1)) >>> 0;
+    let h1 = (this.s1 + Math.imul(this.frame + 7, 0x85ebca77)) >>> 0;
+    for (let slot = 0; slot < 4; slot += 1) {
+      const inp = inputsBySlot.get(slot);
+      if (!inp) continue;
+      const packed = ((inp.buttons & 0xffff) | ((inp.lx & 0xff) << 16) | ((inp.ly & 0xff) << 24)) >>> 0;
+      const cStick = (((inp.cx & 0xff) << 8) | (inp.cy & 0xff) | (slot << 20)) >>> 0;
+      h0 = Math.imul(h0 ^ packed, 0x01000193) >>> 0;
+      h1 = Math.imul((h1 + cStick) >>> 0, 0x27d4eb2d) >>> 0;
+    }
+    this.s0 = h0;
+    this.s1 = h1;
+    this.frame += 1;
+  }
+
+  saveSnapshot(): CoreSnapshot {
+    const bytes = new Uint8Array(12);
+    const dv = new DataView(bytes.buffer);
+    dv.setUint32(0, this.frame, false);
+    dv.setUint32(4, this.s0, false);
+    dv.setUint32(8, this.s1, false);
+    return { frame: this.frame, bytes, rdramHash: this.s0, cpuHash: this.s1 };
+  }
+
+  loadSnapshot(bytes: Uint8Array, frame: number): void {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.frame = frame;
+    this.s0 = dv.getUint32(4, false);
+    this.s1 = dv.getUint32(8, false);
+  }
+
+  getConfirmedHashes(): ConfirmedHashes {
+    return { rdramHash: this.s0, cpuHash: this.s1 };
+  }
+}
+
+export interface DstMatchOptions {
+  readonly frames?: number;
+  readonly mutantSkipTagSeed?: boolean;
+  readonly mutantCorruptSealFrame?: boolean;
+}
+
+export interface DstMatchOutcome {
+  readonly ok: boolean;
+  readonly reason: string | null;
+  readonly seed: number;
+  readonly scenario: DstScenario;
+  readonly finalFrame: number;
+  readonly rollbacks: number;
+}
+
+function sampleInput(rng: SeededRng, prev: N64Input): N64Input {
+  // 80% hold previous input (realistic RLE & gameplay bursts), 20% new stick/buttons
+  if ((rng.nextUint32() & 7) !== 0) return prev;
+  const r = rng.nextUint32();
+  return {
+    buttons: r & 0x3fff,
+    lx: ((r >>> 14) & 0xff) - 128,
+    ly: ((r >>> 22) & 0xff) - 128,
+    cx: 0,
+    cy: 0,
+  };
+}
+
+export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchOptions = {}): DstMatchOutcome {
+  const totalFrames = opts.frames ?? 300;
+  const rng = new SeededRng(seed);
+  const lossRate = scenario === 'packet_loss' ? 0.01 + rng.nextFloat() * 0.07 : 0.02;
+  const jitterFrames = scenario === 'jitter' ? 1 + rng.nextInt(3) : rng.nextInt(2);
+  const baseLatencyFrames = 1 + rng.nextInt(2);
+  const delay = scenario === 'solo_to_2p' ? 0 : 2;
+  const slots = scenario === 'departed_slot_seal' ? [0, 1, 2] : [0, 1];
+
+  const net = new LocalFakeNetwork(seed ^ 0x55aa55aa, { baseLatencyFrames, jitterFrames, lossRate });
+  const cores = new Map<number, DeterministicFakeCore>();
+  const sessions = new Map<number, RollbackSession>();
+  const transports = new Map<number, ReturnType<LocalFakeNetwork['createPeer']>>();
+  const prevInputs = new Map<number, N64Input>();
+
+  let desyncTriggered = false;
+  const initialSlots = scenario === 'solo_to_2p' ? [0] : slots;
+
+  for (const slot of initialSlots) {
+    const core = new DeterministicFakeCore();
+    const tr = net.createPeer(slot);
+    const sess = new RollbackSession(core, tr, {
+      attemptId: 1,
+      localSlot: slot,
+      activeSlots: initialSlots,
+      delay,
+      hashCadenceFrames: 60,
+      mutantSkipTagSeed: opts.mutantSkipTagSeed ?? false,
+      onDesyncNotice: () => {
+        desyncTriggered = true;
+      },
+    });
+    cores.set(slot, core);
+    transports.set(slot, tr);
+    sessions.set(slot, sess);
+    prevInputs.set(slot, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+  }
+
+  let activeSlots = [...initialSlots];
+  let departedSlot: number | null = null;
+  let admittedGuest = false;
+
+  for (let tick = 0; tick < totalFrames + 40; tick += 1) {
+    // Scenario events at deterministic mid-match points
+    if (scenario === 'dual_path_switch' && tick === 80) {
+      for (const tr of transports.values()) tr.switchPath('direct-1v1');
+    } else if (scenario === 'dual_path_switch' && tick === 160) {
+      for (const tr of transports.values()) tr.switchPath('sfu');
+    } else if (scenario === 'disconnect_reconnect' && tick === 90) {
+      net.disconnectPeer(1);
+    } else if (scenario === 'disconnect_reconnect' && tick === 120) {
+      net.reconnectPeer(1);
+      const bundle = sessions.get(0)?.exportAdmissionBundle();
+      if (bundle) {
+        const installed = sessions.get(1)?.installAdmission(bundle) ?? false;
+        if (!installed) {
+          return {
+            ok: false,
+            reason: 'Reconnect admission install failed',
+            seed,
+            scenario,
+            finalFrame: tick,
+            rollbacks: 0,
+          };
+        }
+        if (sessions.get(1)?.getAppliedTagFrame(bundle.snapshotFrame) === undefined) {
+          return {
+            ok: false,
+            reason: 'Missing seeded applied_tag_frame after admission',
+            seed,
+            scenario,
+            finalFrame: tick,
+            rollbacks: 0,
+          };
+        }
+      }
+    } else if ((scenario === 'late_join' || scenario === 'solo_to_2p') && tick === 100 && !admittedGuest) {
+      admittedGuest = true;
+      const targetSlot = scenario === 'solo_to_2p' ? 1 : 2;
+      const bundle = sessions.get(0)?.exportAdmissionBundle();
+      if (bundle) {
+        const core = new DeterministicFakeCore();
+        const tr = net.createPeer(targetSlot);
+        const sess = new RollbackSession(core, tr, {
+          attemptId: 1,
+          localSlot: targetSlot,
+          activeSlots: [...activeSlots, targetSlot],
+          delay: bundle.delay,
+          hashCadenceFrames: 60,
+          mutantSkipTagSeed: opts.mutantSkipTagSeed ?? false,
+          onDesyncNotice: () => {
+            desyncTriggered = true;
+          },
+        });
+        const installed = sess.installAdmission(bundle);
+        if (!installed) {
+          return {
+            ok: false,
+            reason: 'Late-join/solo->2P admission failed',
+            seed,
+            scenario,
+            finalFrame: tick,
+            rollbacks: 0,
+          };
+        }
+        if (sess.getAppliedTagFrame(bundle.snapshotFrame) === undefined) {
+          return {
+            ok: false,
+            reason: 'Missing seeded applied_tag_frame on late join',
+            seed,
+            scenario,
+            finalFrame: tick,
+            rollbacks: 0,
+          };
+        }
+        // Verify admitted guest matches host bit-identically at bundle.admissionFrame
+        const hostSnap = sessions.get(0)?.getRingSnapshot(bundle.admissionFrame);
+        const guestSnap = core.saveSnapshot();
+        if (!hostSnap || hostSnap.rdramHash !== guestSnap.rdramHash || hostSnap.cpuHash !== guestSnap.cpuHash) {
+          return {
+            ok: false,
+            reason: 'Admitted guest state diverged from host at admissionFrame',
+            seed,
+            scenario,
+            finalFrame: tick,
+            rollbacks: 0,
+          };
+        }
+        sess.destroy();
+      }
+    } else if (scenario === 'departed_slot_seal' && tick === 120 && departedSlot === null) {
+      departedSlot = 2;
+      net.disconnectPeer(2);
+      // RoomDO computes sealFrame = max(reported highest contiguous) + 1 across remaining peers [0, 1]
+      const rep0 = sessions.get(0)?.tracker.getHighestContiguous(2) ?? -1;
+      const rep1 = sessions.get(1)?.tracker.getHighestContiguous(2) ?? -1;
+      const computedSeal = Math.max(rep0, rep1) + 1;
+      const sealFrame = opts.mutantCorruptSealFrame ? Math.max(0, computedSeal - 2) : computedSeal;
+      sessions.get(0)?.applySealFrame(2, sealFrame);
+      sessions.get(1)?.applySealFrame(2, opts.mutantCorruptSealFrame ? computedSeal : sealFrame);
+      activeSlots = [0, 1];
+    }
+
+    for (const slot of activeSlots) {
+      const sess = sessions.get(slot);
+      if (!sess) continue;
+      if ((cores.get(slot)?.getFrame() ?? 0) >= totalFrames) continue;
+      const inp = sampleInput(rng, prevInputs.get(slot) ?? { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      prevInputs.set(slot, inp);
+      sess.tick(inp);
+    }
+    net.stepNetwork();
+  }
+
+  // Drain remaining in-flight packets with zero loss so all surviving peers settle to totalFrames
+  net.setProfile({ baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
+  for (let drain = 0; drain < 40; drain += 1) {
+    net.stepNetwork();
+    for (const slot of activeSlots) {
+      const sess = sessions.get(slot);
+      const core = cores.get(slot);
+      if (!sess || !core) continue;
+      if (core.getFrame() < totalFrames) {
+        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      } else {
+        // Trigger any pending rollback replay even at final frame
+        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      }
+    }
+  }
+
+  // Compare hashes of all surviving peers at identical frame (use confirmed snapshot or final state)
+  if (desyncTriggered) {
+    return {
+      ok: false,
+      reason: 'Confirmed-frame desync notice fired',
+      seed,
+      scenario,
+      finalFrame: totalFrames,
+      rollbacks: 0,
+    };
+  }
+
+  const refSlot = activeSlots[0]!;
+  const refCore = cores.get(refSlot)!;
+  const refHash = refCore.getConfirmedHashes();
+  let totalRollbacks = 0;
+
+  for (const slot of activeSlots) {
+    const sess = sessions.get(slot);
+    const core = cores.get(slot);
+    if (!sess || !core) continue;
+    totalRollbacks += sess.stats.rollbacks;
+    // Align frames if one peer stepped 1 ahead during drain
+    if (core.getFrame() === refCore.getFrame()) {
+      const h = core.getConfirmedHashes();
+      if (h.rdramHash !== refHash.rdramHash || h.cpuHash !== refHash.cpuHash) {
+        return {
+          ok: false,
+          reason: `Final state hash mismatch slot ${slot} vs slot ${refSlot} at frame ${core.getFrame()}`,
+          seed,
+          scenario,
+          finalFrame: core.getFrame(),
+          rollbacks: totalRollbacks,
+        };
+      }
+    }
+    sess.destroy();
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    seed,
+    scenario,
+    finalFrame: refCore.getFrame(),
+    rollbacks: totalRollbacks,
+  };
+}

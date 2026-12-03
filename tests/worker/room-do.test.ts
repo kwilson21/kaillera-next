@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DISCONNECT_GRACE_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import { RoomDomain } from '../../worker/src/domain/room-state.ts';
+
+const ROM_SHA = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
+
+test('D5 RoomDO stale socket close never clears a reconnected or reclaimed seat', () => {
+  const room = new RoomDomain({
+    roomId: 'ROOM1',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: 1000,
+  });
+
+  const j1 = room.joinPlayer('p1', 'Alice', 'conn-1', false, 1000);
+  assert.equal(j1.ok, true);
+  assert.equal(j1.seat?.slot, 0);
+  const gen1 = j1.seat!.seatGeneration;
+
+  // Player reconnects on new socket conn-2 BEFORE old socket conn-1 close arrives
+  const j2 = room.joinPlayer('p1', 'Alice', 'conn-2', false, 1500);
+  assert.equal(j2.ok, true);
+
+  // Stale close from conn-1 MUST be ignored
+  const stale = room.handleSocketClose(0, gen1, 'conn-1', 1600);
+  assert.equal(stale.ignoredStale, true);
+  assert.equal(room.seats[0]?.connected, true);
+
+  // Real close from conn-2 takes effect
+  const live = room.handleSocketClose(0, gen1, 'conn-2', 1700);
+  assert.equal(live.ignoredStale, false);
+  assert.equal(room.seats[0]?.connected, false);
+});
+
+test('D5 RoomDO conflicting match results never rotate winners (settles unconfirmed-conflict)', () => {
+  const room = new RoomDomain({
+    roomId: 'ROOM2',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  room.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  room.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  const started = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
+  assert.equal(started.ok, true);
+
+  const r1 = room.reportMatchResult(started.attemptId, 0, 0);
+  assert.equal(r1.status, 'pending');
+  const r2 = room.reportMatchResult(started.attemptId, 1, 1);
+  assert.equal(r2.status, 'unconfirmed-conflict');
+  assert.equal(r2.winnerSlot, null);
+
+  // OG preview privacy gate enforces listed && !password && captureAllowed (D16)
+  assert.equal(room.isOgPreviewAllowed(), false);
+});
+
+test('D7 RoomDO departed-slot sealFrame computes max(reported)+1 and excludes non-reporters after 3s', () => {
+  const room = new RoomDomain({
+    roomId: 'ROOM3',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: 1000,
+  });
+  room.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  room.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  room.joinPlayer('p3', 'Carol', 'c3', false, 1000);
+  const started = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
+  assert.equal(started.ok, true);
+
+  // P3 disconnects at t=5000 and stays gone past 30s grace
+  room.handleSocketClose(2, room.seats[2]!.seatGeneration, 'c3', 5000);
+  const graceExpiry = 5000 + DISCONNECT_GRACE_S * 1000;
+  room.sweepDeadlines(graceExpiry);
+  assert.equal(room.activeSeals.has(2), true);
+
+  // Only P1 reports within 3s (frame 420); P2 fails to report before deadline
+  const early = room.submitSealReport(started.attemptId, 2, 0, 420, graceExpiry + 1000);
+  assert.equal(early, null);
+
+  const afterDeadline = room.sweepDeadlines(graceExpiry + SEAL_REPORT_DEADLINE_S * 1000);
+  assert.deepEqual(afterDeadline.finalizedSeals, [{ slot: 2, sealFrame: 421 }]);
+  assert.equal(room.seats[2]?.sealedAtFrame, 421);
+});
+
+test('K4 mutant: disabling connectionId guard causes stale close to wrongly drop reconnected seat', () => {
+  const mutantRoom = new RoomDomain({
+    roomId: 'MUT1',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+    mutantIgnoreConnectionId: true,
+  });
+  const j1 = mutantRoom.joinPlayer('p1', 'Alice', 'conn-1', false, 1000);
+  mutantRoom.joinPlayer('p1', 'Alice', 'conn-2', false, 1500);
+  const stale = mutantRoom.handleSocketClose(0, j1.seat!.seatGeneration, 'conn-1', 1600);
+  // Mutant proves the stale-close assertion catches regressions!
+  assert.equal(stale.ignoredStale, false);
+  assert.equal(mutantRoom.seats[0]?.connected, false);
+});
