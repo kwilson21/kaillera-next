@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kaillera-next v2 Lobby</title>
+    <link rel="stylesheet" href="./lobby-v2.css" />
+  </head>
+  <body>
+    <main class="v2-lobby-shell">
+      <header>
+        <h1>kaillera-next v2 Room Directory</h1>
+        <p class="v2-status">Pure-ESM lobby supporting Phase 2 v1/v2 room creation coexistence.</p>
+      </header>
+
+      <div class="v2-lobby-grid">
+        <section class="v2-card" aria-label="Active rooms">
+          <div class="v2-card-header">
+            <h2>Active Rooms</h2>
+            <button id="v2-lobby-refresh-btn" class="v2-btn" type="button">Refresh</button>
+          </div>
+          <ul id="v2-lobby-rooms" class="v2-room-list"></ul>
+          <p id="v2-lobby-status" class="v2-status">Loading rooms…</p>
+        </section>
+
+        <section class="v2-card" aria-label="Create room">
+          <h2>Create Room</h2>
+          <form id="v2-create-room-form" class="v2-form">
+            <label class="v2-field">
+              <span>Room Name</span>
+              <input id="v2-create-room-name" name="roomName" type="text" maxlength="64" required />
+            </label>
+
+            <label class="v2-field">
+              <span>Player Name</span>
+              <input id="v2-create-player-name" name="hostName" type="text" maxlength="24" required />
+            </label>
+
+            <label class="v2-field">
+              <span>Netplay Mode</span>
+              <select id="v2-create-mode" name="mode">
+                <option value="rollback">Rollback</option>
+                <option value="lockstep">Lockstep</option>
+                <option value="streaming">Streaming</option>
+              </select>
+            </label>
+
+            <label class="v2-field">
+              <span>Engine Version (Phase 2)</span>
+              <select id="v2-create-engine" name="engineVersion">
+                <option value="v2">v2 (Pure-ESM Rollback / SFU)</option>
+                <option value="v1">v1 (Legacy Coexistence)</option>
+              </select>
+            </label>
+
+            <label class="v2-checkbox">
+              <input id="v2-create-listed" name="listed" type="checkbox" checked />
+              <span>List room in public directory</span>
+            </label>
+
+            <label class="v2-checkbox">
+              <input id="v2-create-capture-allowed" name="captureAllowed" type="checkbox" />
+              <span>Allow OG preview capture (listed, no password)</span>
+            </label>
+
+            <button id="v2-create-submit-btn" class="v2-btn v2-btn-primary" type="submit">Create Room</button>
+          </form>
+        </section>
+      </div>
+    </main>
+    <script type="module" src="/static/dist/v2-lobby.js"></script>
+  </body>
+</html>

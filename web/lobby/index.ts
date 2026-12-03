@@ -1,0 +1,241 @@
+import { z } from 'zod';
+import {
+  GameModeSchema,
+  LobbyListItemSchema,
+  LobbyListResponseSchema,
+  PlayerNameSchema,
+  RoomIdSchema,
+  type GameMode,
+} from '../../shared/protocol/room-schemas.ts';
+
+export const EngineVersionSchema = z.enum(['v1', 'v2']);
+export type EngineVersion = z.infer<typeof EngineVersionSchema>;
+
+export type LobbyListItem = z.infer<typeof LobbyListItemSchema>;
+
+export const CreateRoomRequestSchema = z
+  .object({
+    roomName: z.string().trim().min(1).max(64),
+    hostName: PlayerNameSchema,
+    mode: GameModeSchema,
+    engineVersion: EngineVersionSchema,
+    listed: z.boolean(),
+    captureAllowed: z.boolean(),
+    hasPassword: z.boolean().optional(),
+  })
+  .strict();
+
+export type CreateRoomRequest = z.infer<typeof CreateRoomRequestSchema>;
+
+export const CreateRoomResponseSchema = z
+  .object({
+    roomId: RoomIdSchema,
+    engineVersion: EngineVersionSchema,
+    playUrl: z.string().min(1).optional(),
+  })
+  .strict();
+
+export type CreateRoomResponse = z.infer<typeof CreateRoomResponseSchema>;
+
+export function resolvePlayUrl(roomId: string, engineVersion: EngineVersion): string {
+  const encoded = encodeURIComponent(roomId);
+  return engineVersion === 'v2' ? `/play/play-v2.html?room=${encoded}` : `/play.html?room=${encoded}`;
+}
+
+export interface LobbyClientOptions {
+  readonly baseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
+/**
+ * Pure-ESM V2 Lobby API client (ADR v3.1 D3, D10, Phase 2 coexistence).
+ * - Lists rooms via backward-compatible `GET /list`
+ * - Creates rooms via `POST /api/v2/rooms` carrying `engineVersion: 'v1' | 'v2'`
+ * - Strictly zero Encore queue or lobby chat endpoints
+ */
+export class LobbyClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(opts: LobbyClientOptions = {}) {
+    this.baseUrl = (opts.baseUrl ?? '').replace(/\/$/, '');
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  async listRooms(): Promise<LobbyListItem[]> {
+    const res = await this.fetchImpl(`${this.baseUrl}/list`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch room list (HTTP ${res.status})`);
+    }
+    const raw: unknown = await res.json();
+    return LobbyListResponseSchema.parse(raw);
+  }
+
+  async createRoom(request: CreateRoomRequest): Promise<CreateRoomResponse & { readonly resolvedPlayUrl: string }> {
+    const validated = CreateRoomRequestSchema.parse(request);
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v2/rooms`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(validated),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to create room (HTTP ${res.status})`);
+    }
+    const raw: unknown = await res.json();
+    const parsed = CreateRoomResponseSchema.parse(raw);
+    return {
+      ...parsed,
+      resolvedPlayUrl: parsed.playUrl ?? resolvePlayUrl(parsed.roomId, parsed.engineVersion),
+    };
+  }
+}
+
+export interface LobbyDomMountOptions {
+  readonly client?: LobbyClient;
+  readonly onNavigate?: (url: string) => void;
+}
+
+function parseGameMode(raw: string): GameMode {
+  if (raw === 'lockstep' || raw === 'streaming') return raw;
+  return 'rollback';
+}
+
+function parseEngineVersion(raw: string): EngineVersion {
+  return raw === 'v1' ? 'v1' : 'v2';
+}
+
+function renderRoomList(doc: Document, listEl: HTMLUListElement, rooms: readonly LobbyListItem[]): void {
+  listEl.replaceChildren();
+  if (rooms.length === 0) {
+    const empty = doc.createElement('li');
+    empty.className = 'v2-room-item';
+    empty.textContent = 'No public rooms active right now.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const room of rooms) {
+    const li = doc.createElement('li');
+    li.className = 'v2-room-item';
+
+    const info = doc.createElement('div');
+    const title = doc.createElement('strong');
+    title.textContent = room.room_name;
+    const meta = doc.createElement('div');
+    meta.className = 'v2-room-meta';
+    meta.textContent =
+      `Host: ${room.host_name} · ${room.player_count}/${room.max_players} players · ${room.status}` +
+      (room.has_password ? ' · Password' : '');
+    info.appendChild(title);
+    info.appendChild(meta);
+
+    li.appendChild(info);
+
+    if (room.room_code) {
+      const link = doc.createElement('a');
+      link.className = 'v2-btn';
+      link.href = resolvePlayUrl(room.room_code, 'v2');
+      link.textContent = 'Join';
+      li.appendChild(link);
+    }
+
+    listEl.appendChild(li);
+  }
+}
+
+export function mountLobbyDom(
+  doc: Document = globalThis.document,
+  opts: LobbyDomMountOptions = {},
+): (() => void) | null {
+  const listEl = doc.querySelector<HTMLUListElement>('#v2-lobby-rooms');
+  const statusEl = doc.querySelector<HTMLElement>('#v2-lobby-status');
+  const refreshBtn = doc.querySelector<HTMLButtonElement>('#v2-lobby-refresh-btn');
+  const formEl = doc.querySelector<HTMLFormElement>('#v2-create-room-form');
+  const roomNameInput = doc.querySelector<HTMLInputElement>('#v2-create-room-name');
+  const playerNameInput = doc.querySelector<HTMLInputElement>('#v2-create-player-name');
+  const modeSelect = doc.querySelector<HTMLSelectElement>('#v2-create-mode');
+  const engineSelect = doc.querySelector<HTMLSelectElement>('#v2-create-engine');
+  const listedCheckbox = doc.querySelector<HTMLInputElement>('#v2-create-listed');
+  const captureCheckbox = doc.querySelector<HTMLInputElement>('#v2-create-capture-allowed');
+
+  if (
+    !listEl ||
+    !statusEl ||
+    !refreshBtn ||
+    !formEl ||
+    !roomNameInput ||
+    !playerNameInput ||
+    !modeSelect ||
+    !engineSelect ||
+    !listedCheckbox ||
+    !captureCheckbox
+  ) {
+    return null;
+  }
+
+  const client = opts.client ?? new LobbyClient();
+  const navigate =
+    opts.onNavigate ??
+    ((url: string) => {
+      globalThis.location.assign(url);
+    });
+
+  const refresh = async (): Promise<void> => {
+    statusEl.textContent = 'Refreshing room list…';
+    try {
+      const rooms = await client.listRooms();
+      renderRoomList(doc, listEl, rooms);
+      statusEl.textContent = `Showing ${rooms.length} room(s).`;
+    } catch (err) {
+      statusEl.textContent = err instanceof Error ? err.message : 'Unable to load room list.';
+    }
+  };
+
+  const onRefreshClick = (): void => {
+    void refresh();
+  };
+
+  const onFormSubmit = (event: SubmitEvent): void => {
+    event.preventDefault();
+    const request: CreateRoomRequest = {
+      roomName: roomNameInput.value.trim(),
+      hostName: playerNameInput.value.trim(),
+      mode: parseGameMode(modeSelect.value),
+      engineVersion: parseEngineVersion(engineSelect.value),
+      listed: listedCheckbox.checked,
+      captureAllowed: captureCheckbox.checked,
+    };
+
+    statusEl.textContent = `Creating ${request.engineVersion} room…`;
+    void client
+      .createRoom(request)
+      .then((created) => {
+        statusEl.textContent = `Created room ${created.roomId} (${created.engineVersion}).`;
+        navigate(created.resolvedPlayUrl);
+      })
+      .catch((err) => {
+        statusEl.textContent = err instanceof Error ? err.message : 'Unable to create room.';
+      });
+  };
+
+  refreshBtn.addEventListener('click', onRefreshClick);
+  formEl.addEventListener('submit', onFormSubmit);
+  void refresh();
+
+  return () => {
+    refreshBtn.removeEventListener('click', onRefreshClick);
+    formEl.removeEventListener('submit', onFormSubmit);
+  };
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('DOMContentLoaded', () => {
+    mountLobbyDom(document);
+  });
+}

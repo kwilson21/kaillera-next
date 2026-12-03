@@ -1,0 +1,131 @@
+:root {
+  color-scheme: dark;
+  --v2-bg: #0c0f16;
+  --v2-surface: #151b26;
+  --v2-border: #273247;
+  --v2-text: #e6edf7;
+  --v2-muted: #93a4bd;
+  --v2-accent: #4c9aff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: var(--v2-bg);
+  color: var(--v2-text);
+  line-height: 1.45;
+}
+
+.v2-lobby-shell {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 1.25rem;
+  display: grid;
+  gap: 1.25rem;
+}
+
+.v2-lobby-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 1rem;
+}
+
+@media (max-width: 780px) {
+  .v2-lobby-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.v2-card {
+  background: var(--v2-surface);
+  border: 1px solid var(--v2-border);
+  border-radius: 8px;
+  padding: 1rem;
+}
+
+.v2-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.v2-room-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.v2-room-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--v2-border);
+  border-radius: 6px;
+}
+
+.v2-room-meta {
+  font-size: 0.85rem;
+  color: var(--v2-muted);
+}
+
+.v2-form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.v2-field {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.9rem;
+}
+
+.v2-field input[type='text'],
+.v2-field select {
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--v2-border);
+  background: #0f141e;
+  color: var(--v2-text);
+  font-size: 0.9rem;
+}
+
+.v2-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.v2-btn {
+  padding: 0.5rem 0.9rem;
+  border-radius: 6px;
+  border: 1px solid var(--v2-border);
+  background: #1f293b;
+  color: var(--v2-text);
+  font-size: 0.9rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.v2-btn-primary {
+  background: var(--v2-accent);
+  border-color: var(--v2-accent);
+  color: #06101f;
+  font-weight: 600;
+}
+
+.v2-status {
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+  color: var(--v2-muted);
+}

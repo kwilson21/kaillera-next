@@ -1,9 +1,12 @@
+import { gunzipSync, gzipSync } from 'fflate';
 import { z } from 'zod';
 import { KrecHeaderSchema, TrainingArrivalSampleSchema, type KrecHeader } from '../../shared/protocol/krec-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { SimulationCore } from '../netcode/rollback-types.ts';
 
 const MAGIC = new Uint8Array([0x4b, 0x52, 0x45, 0x43, 0x32, 0x00, 0x00, 0x02]); // "KREC2\0\0\x02"
+const GZIP_ID1 = 0x1f;
+const GZIP_ID2 = 0x8b;
 const RECORD_BYTES = 11; // uint32 frame + uint8 slot + uint16 buttons + int8 lx,ly,cx,cy
 const CHECKPOINT_BYTES = 12; // uint32 frame + uint32 rdramHash + uint32 cpuHash
 const ArrivalSamplesSchema = z.array(TrainingArrivalSampleSchema);
@@ -216,6 +219,29 @@ export function decodeKrec(bytes: Uint8Array): DecodedKrecFile {
   }
 
   return { header, records, checkpoints, arrivalSamples };
+}
+
+export type KrecCompressionLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+
+/**
+ * Encodes a `.krec` v2 recording and compresses it with gzip (`fflate.gzipSync`).
+ * Keeps uncompressed `KrecRecorder.encode()` fully intact for direct binary callers.
+ */
+export function encodeCompressedKrec(recorder: KrecRecorder, level: KrecCompressionLevel = 6): Uint8Array {
+  const raw = recorder.encode();
+  return gzipSync(raw, { level });
+}
+
+/**
+ * Decompresses a gzip-encoded `.krec` v2 payload (`fflate.gunzipSync`) and validates
+ * it through `decodeKrec()`. Rejects non-gzip or corrupted payloads cleanly.
+ */
+export function decodeCompressedKrec(gzipBytes: Uint8Array): DecodedKrecFile {
+  if (gzipBytes.byteLength < 10 || gzipBytes[0] !== GZIP_ID1 || gzipBytes[1] !== GZIP_ID2) {
+    throw new Error('Invalid gzip header for compressed .krec v2 file');
+  }
+  const raw = gunzipSync(gzipBytes);
+  return decodeKrec(raw);
 }
 
 /**
