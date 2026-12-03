@@ -218,6 +218,7 @@ compile_softfloat_lib() {
 
 if [[ "${MODE}" == "--webgl2" ]]; then
   require_cmd emcc
+  require_cmd em++
   require_cmd emar
   require_cmd emmake
   WASM_OPT="$(resolve_wasm_opt)"
@@ -278,16 +279,17 @@ if [[ "${MODE}" == "--webgl2" ]]; then
     require_nonempty_file "${patch_file}"
     git -C "${MUPEN_DIR}" apply --exclude='mupen64plus-core/src/main/main.c' "${patch_file}"
   done
+  require_cmd python3
+  python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
   if [[ -f "${SCRIPT_DIR}/../build/patch-sync-v3.py" ]]; then
-    require_cmd python3
-    python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}"
+    python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}/mupen64plus-core/src/main/main.c"
   fi
 
   # 3. Build mupen64plus-libretro-nx WebGL2 core bitcode (no Asyncify, no taint maps).
   echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."
   (
     cd "${MUPEN_DIR}"
-    emmake make -j"${JOBS}" -f Makefile platform=emscripten HAVE_OPENGLES3=1 LTO=0
+    emmake make -j"${JOBS}" -f Makefile platform=emscripten HAVE_OPENGLES3=1 LTO=0 SOFTFLOAT_DIR="${SF_SRC_DIR}"
   )
   MUPEN_BC="${MUPEN_DIR}/mupen64plus_next_libretro_emscripten.bc"
   require_nonempty_file "${MUPEN_BC}"
@@ -315,26 +317,44 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   done
 
   # 5. Link clean WebGL2 + OffscreenCanvas Worker ES module (zero Asyncify, zero RetroArch).
+  # mupen64plus-libretro-nx's Makefile packs objects via `emar rcs` into a `!<arch>` archive named `.bc`.
+  # Stage with `.a` extension and link via `em++` (GLideN64 C++ runtime + zlib).
+  MUPEN_LIB="${WORK_DIR}/libmupen64plus_next_libretro.a"
+  cp "${MUPEN_BC}" "${MUPEN_LIB}"
+  require_nonempty_file "${MUPEN_LIB}"
+
   echo "==> Linking kn_core_webgl2.{mjs,wasm}..."
-  emcc -O3 \
-    -sUSE_WEBGL2=1 -sFULL_ES3=1 -sOFFSCREENCANVAS_SUPPORT=1 \
+  em++ -O3 \
+    -sUSE_WEBGL2=1 -sFULL_ES3=1 -sOFFSCREENCANVAS_SUPPORT=1 -sUSE_ZLIB=1 \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 -sSTACK_SIZE=8388608 \
     -sEXPORTED_FUNCTIONS="${CORE_WEBGL2_EXPORTED_FNS}" \
+    -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAPU32","HEAP32","HEAP16","GL"]' \
     "${V2_OBJS[@]}" \
-    "${MUPEN_BC}" \
+    "${MUPEN_LIB}" \
     "${SF_LIB}" \
     -o "${DIST_DIR}/kn_core_webgl2.mjs"
 
   require_nonempty_file "${DIST_DIR}/kn_core_webgl2.mjs"
   require_nonempty_file "${DIST_DIR}/kn_core_webgl2.wasm"
 
-  # 6. Canonicalize NaNs via wasm-opt --denan -O3 (D14).
-  echo "==> Running wasm-opt --denan -O3 on kn_core_webgl2.wasm..."
-  "${WASM_OPT}" --denan -O3 \
+  # 6. Optimize (-O3), then canonicalize NaNs via wasm-opt --denan + fix-denan.py (D14).
+  # Running --denan in a second pass after -O3 keeps the Binaryen f32/f64 helper bodies intact
+  # so fix-denan.py can replace 0.0 fallback constants with IEEE 754 canonical quiet NaNs.
+  WASM_FEATURES="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int"
+  echo "==> Running wasm-opt -O3 + --denan on kn_core_webgl2.wasm..."
+  # shellcheck disable=SC2086
+  "${WASM_OPT}" ${WASM_FEATURES} -O3 \
+    "${DIST_DIR}/kn_core_webgl2.wasm" \
+    -o "${DIST_DIR}/kn_core_webgl2.wasm"
+  # shellcheck disable=SC2086
+  "${WASM_OPT}" ${WASM_FEATURES} --denan \
     "${DIST_DIR}/kn_core_webgl2.wasm" \
     -o "${DIST_DIR}/kn_core_webgl2.wasm"
   require_nonempty_file "${DIST_DIR}/kn_core_webgl2.wasm"
+  if [[ -f "${SCRIPT_DIR}/../build/fix-denan.py" ]]; then
+    python3 "${SCRIPT_DIR}/../build/fix-denan.py" "${DIST_DIR}/kn_core_webgl2.wasm"
+  fi
 
   # 7. Emit content-addressed core-manifest.json.
   CORE_BUILD_ID="$(compute_build_id "${DIST_DIR}/kn_core_webgl2.wasm" "${DIST_DIR}/kn_core_webgl2.mjs")"

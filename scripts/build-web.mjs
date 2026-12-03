@@ -1,5 +1,7 @@
-// Build the TypeScript bundles into web/static/dist/ (gitignored).
+// Build the TypeScript bundles into web/static/dist/ (gitignored) and stage Worker assets in web/dist/.
 // Run `npm run build` after fresh checkout or changes to web/src/ or v2 web/ modules.
+import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
@@ -50,3 +52,42 @@ await Promise.all([
     logLevel: 'info',
   }),
 ]);
+
+// Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
+const workerAssetsDir = resolve(root, 'web/dist');
+rmSync(workerAssetsDir, { recursive: true, force: true });
+mkdirSync(resolve(workerAssetsDir, 'static'), { recursive: true });
+cpSync(resolve(root, 'web/static/dist'), resolve(workerAssetsDir, 'static/dist'), { recursive: true });
+
+for (const [srcRel, dstRel] of [
+  ['web/play/play-v2.html', 'play/play-v2.html'],
+  ['web/play/play-v2.css', 'play/play-v2.css'],
+  ['web/lobby/lobby-v2.html', 'lobby/lobby-v2.html'],
+  ['web/lobby/lobby-v2.css', 'lobby/lobby-v2.css'],
+  ['web/demo/lab.html', 'demo/lab.html'],
+]) {
+  const srcAbs = resolve(root, srcRel);
+  const dstAbs = resolve(workerAssetsDir, dstRel);
+  if (existsSync(srcAbs)) {
+    mkdirSync(resolve(dstAbs, '..'), { recursive: true });
+    cpSync(srcAbs, dstAbs);
+  }
+}
+
+const coreDistDir = resolve(root, 'core/dist');
+if (existsSync(coreDistDir)) {
+  const coreFiles = [
+    'kn_core_webgl2.mjs',
+    'kn_core_webgl2.wasm',
+    'kn_core_null_video.mjs',
+    'kn_core_null_video.wasm',
+    'core-manifest.json',
+  ];
+  for (const name of coreFiles) {
+    const srcAbs = resolve(coreDistDir, name);
+    if (existsSync(srcAbs)) {
+      mkdirSync(resolve(workerAssetsDir, 'core'), { recursive: true });
+      cpSync(srcAbs, resolve(workerAssetsDir, 'core', name));
+    }
+  }
+}

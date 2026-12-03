@@ -199,15 +199,15 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   // Global D3 & D17 security headers middleware (COOP/COEP/CORP/strict CSP on isolated paths)
   app.use('*', async (c, next) => {
     await next();
+    if (c.res.status === 101) return;
     const url = new URL(c.req.url);
-    const contentType = c.res.headers.get('content-type');
-    const htmlPage = isHtmlPagePath(url.pathname, contentType);
-    const secHeaders = buildResponseHeaders(url.pathname, htmlPage);
-    for (const [key, value] of Object.entries(secHeaders)) {
-      if (value !== undefined) {
-        c.res.headers.set(key, value);
-      }
-    }
+    const secHeaders = buildResponseHeaders(
+      url.pathname,
+      isHtmlPagePath(url.pathname, c.res.headers.get('content-type')),
+    );
+    const headers = new Headers(c.res.headers);
+    for (const [k, v] of Object.entries(secHeaders)) if (v !== undefined) headers.set(k, v);
+    c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
   });
 
   app.get('/health', (c) => c.json({ ok: true, engine: 'v2' }, 200));
