@@ -14,8 +14,8 @@ export class ConfirmedTracker {
   readonly localSlot: number;
   private readonly activeMask = new Uint8Array(MAX_PLAYERS);
   private readonly activeList: number[] = [];
-  private readonly ringFrames: Int32Array[];
-  private readonly ringInputs: Array<Array<N64Input | undefined>>;
+  private readonly ringFrames: Int32Array;
+  private readonly ringInputs: Array<N64Input | undefined>;
   private readonly highestContiguous = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly peerAckFrame = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly sealFrames = new Int32Array(MAX_PLAYERS).fill(-1);
@@ -23,8 +23,10 @@ export class ConfirmedTracker {
   constructor(attemptId: number, localSlot: number, activeSlots: readonly number[], seedFrame = -1) {
     this.attemptId = attemptId;
     this.localSlot = localSlot;
-    this.ringFrames = Array.from({ length: MAX_PLAYERS }, () => new Int32Array(INPUT_RING_CAP).fill(-1));
-    this.ringInputs = Array.from({ length: MAX_PLAYERS }, () => Array.from({ length: INPUT_RING_CAP }));
+    this.ringFrames = new Int32Array(MAX_PLAYERS * INPUT_RING_CAP).fill(-1);
+    const inputs: Array<N64Input | undefined> = [];
+    inputs.length = MAX_PLAYERS * INPUT_RING_CAP;
+    this.ringInputs = inputs;
     for (const slot of activeSlots) {
       this.activeMask[slot] = 1;
       this.activeList.push(slot);
@@ -53,16 +55,15 @@ export class ConfirmedTracker {
     const seal = this.sealFrames[slot] ?? -1;
     if (seal >= 0 && frame >= seal) return false;
 
-    const tags = this.ringFrames[slot]!;
-    const vals = this.ringInputs[slot]!;
-    const idx = frame & INPUT_RING_MASK;
-    if (tags[idx] === frame) return false;
+    const base = slot * INPUT_RING_CAP;
+    const idx = base + (frame & INPUT_RING_MASK);
+    if (this.ringFrames[idx] === frame) return false;
 
-    tags[idx] = frame;
-    vals[idx] = input;
+    this.ringFrames[idx] = frame;
+    this.ringInputs[idx] = input;
 
     let contig = this.highestContiguous[slot] ?? -1;
-    while (tags[(contig + 1) & INPUT_RING_MASK] === contig + 1) {
+    while (this.ringFrames[base + ((contig + 1) & INPUT_RING_MASK)] === contig + 1) {
       contig += 1;
     }
     this.highestContiguous[slot] = contig;
@@ -80,12 +81,12 @@ export class ConfirmedTracker {
   /** Apply RoomDO-authoritative sealFrame for a departed slot (frames >= sealFrame become neutral). */
   applySealFrame(departedSlot: number, sealFrame: number): void {
     this.sealFrames[departedSlot] = sealFrame;
-    const tags = this.ringFrames[departedSlot]!;
-    const vals = this.ringInputs[departedSlot]!;
+    const base = departedSlot * INPUT_RING_CAP;
     for (let i = 0; i < INPUT_RING_CAP; i += 1) {
-      if ((tags[i] ?? -1) >= sealFrame) {
-        tags[i] = -1;
-        vals[i] = undefined;
+      const idx = base + i;
+      if ((this.ringFrames[idx] ?? -1) >= sealFrame) {
+        this.ringFrames[idx] = -1;
+        this.ringInputs[idx] = undefined;
       }
     }
     if ((this.highestContiguous[departedSlot] ?? -1) >= sealFrame) {
@@ -104,15 +105,15 @@ export class ConfirmedTracker {
   getInput(slot: number, frame: number): N64Input | null {
     const seal = this.sealFrames[slot] ?? -1;
     if (seal >= 0 && frame >= seal) return NEUTRAL_INPUT;
-    const idx = frame & INPUT_RING_MASK;
-    if (this.ringFrames[slot]?.[idx] !== frame) return null;
-    return this.ringInputs[slot]?.[idx] ?? null;
+    const idx = slot * INPUT_RING_CAP + (frame & INPUT_RING_MASK);
+    if (this.ringFrames[idx] !== frame) return null;
+    return this.ringInputs[idx] ?? null;
   }
 
   hasRealOrSealedInput(slot: number, frame: number): boolean {
     const seal = this.sealFrames[slot] ?? -1;
     if (seal >= 0 && frame >= seal) return true;
-    return this.ringFrames[slot]?.[frame & INPUT_RING_MASK] === frame;
+    return this.ringFrames[slot * INPUT_RING_CAP + (frame & INPUT_RING_MASK)] === frame;
   }
 
   getLocalConfirmedFrame(): number {
