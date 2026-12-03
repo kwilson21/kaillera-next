@@ -30,13 +30,18 @@ def test_the_browser_files_are_the_ones_that_take_a_playwright_fixture():
 def test_every_test_file_is_in_exactly_one_job():
     browser = [name for name, _ in browser_shard.browser_files()]
     unit = browser_shard.unit_files()
-    every = sorted(f"tests/{path.name}" for path in browser_shard.TESTS.glob("test_*.py"))
+    training_dir = browser_shard.TESTS / "training"
+    every = sorted(
+        [f"tests/{path.name}" for path in browser_shard.TESTS.glob("test_*.py")]
+        + ([f"tests/training/{path.name}" for path in training_dir.glob("test_*.py")] if training_dir.is_dir() else [])
+    )
     assert sorted(browser + unit) == every
     assert not set(browser) & set(unit)
     # It ran in no job, and a break on main went unseen (#274).
     assert "tests/test_late_join_simple.py" in unit
     # A helper's `room` parameter is not conftest's fixture.
     assert "tests/test_retention.py" in unit
+    assert "tests/training/test_schema_contract.py" in unit
 
 
 def test_no_unit_file_needs_conftest():
