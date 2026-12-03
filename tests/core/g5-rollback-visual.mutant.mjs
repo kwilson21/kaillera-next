@@ -69,7 +69,7 @@ static void render_presented_fb(const kn_rb_engine_t *eng, int32_t frame, uint8_
   for (int y = 0; y < FB_H; y += 1) {
     for (int x = 0; x < FB_W; x += 1) {
       int off = (y * FB_W + x) * 4;
-      uint32_t mix = (rdram_h ^ (uint32_t)(x * 73856093)) + (cpu_h ^ (uint32_t)(y * 19349663));
+      uint32_t mix = (rdram_h ^ ((uint32_t)x * 73856093u)) + (cpu_h ^ ((uint32_t)y * 19349663u));
       out_rgba[off] = (uint8_t)(mix & 0xffu);
       out_rgba[off + 1] = (uint8_t)((mix >> 8) & 0xffu);
       out_rgba[off + 2] = (uint8_t)((mix >> 16) & 0xffu);
