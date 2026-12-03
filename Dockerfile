@@ -7,7 +7,15 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev
 COPY tsconfig.json ./
 COPY scripts/build-web.mjs scripts/build-web.mjs
+COPY shared shared
 COPY web/src web/src
+COPY web/audio web/audio
+COPY web/demo web/demo
+COPY web/input web/input
+COPY web/netcode web/netcode
+COPY web/play web/play
+COPY web/transport web/transport
+COPY web/workers web/workers
 RUN node scripts/build-web.mjs
 
 FROM python:3.13.18-slim-bookworm
