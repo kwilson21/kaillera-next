@@ -7,7 +7,7 @@ Thanks for contributing! Bug reports, testing across devices/browsers, gamepad p
 ### Prerequisites
 
 - Python 3.11+ and [uv](https://docs.astral.sh/uv/)
-- Node.js 22+
+- Node.js 24+
 - [just](https://github.com/casey/just) (command runner)
 - Optional: Docker (for local Redis)
 
