@@ -1,0 +1,84 @@
+import {
+  buildRoomControllerOptions,
+  type DurableObjectNamespaceLike,
+  type RoomDurableObjectStateLike,
+  type WorkerWebSocketLike,
+} from './room-do-storage.ts';
+import { RoomDOController } from './room-do.ts';
+
+export interface RoomDoEnv {
+  readonly TOKEN_SIGNING_SECRET?: string;
+  readonly LOBBY_DO?: DurableObjectNamespaceLike;
+}
+
+/** Cloudflare Durable Object runtime wrapper for `RoomDO` (ADR v3.1 D4, D5, D7). */
+export class RoomDO {
+  private readonly state: RoomDurableObjectStateLike;
+  private readonly controller: RoomDOController;
+
+  constructor(state: RoomDurableObjectStateLike, env: RoomDoEnv) {
+    this.state = state;
+    const opts = buildRoomControllerOptions(env.TOKEN_SIGNING_SECRET ?? '', state.storage, env.LOBBY_DO);
+    this.controller = new RoomDOController(opts);
+    void state.blockConcurrencyWhile(async () => {
+      this.controller.ensureMigrated();
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    return this.controller.handleFetch(request);
+  }
+
+  async alarm(): Promise<void> {
+    const res = await this.controller.handleAlarm();
+    const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
+    for (const req of res.sealRequests) this.broadcastRaw(sockets, JSON.stringify(req));
+    for (const s of res.finalizedSeals) {
+      this.broadcastRaw(
+        sockets,
+        JSON.stringify({
+          type: 'seal-finalized',
+          attemptId: res.view?.attemptId ?? 0,
+          departedSlot: s.slot,
+          sealFrame: s.sealFrame,
+        }),
+      );
+    }
+    if (res.view) this.broadcastRaw(sockets, JSON.stringify({ type: 'room-view', view: res.view }));
+  }
+
+  async webSocketMessage(ws: WorkerWebSocketLike, message: string | ArrayBuffer): Promise<void> {
+    const raw = typeof message === 'string' ? message : new TextDecoder().decode(message);
+    const existing = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
+    const connectionId = existing?.connectionId ?? crypto.randomUUID();
+    const outcome = await this.controller.handleWsMessage(connectionId, raw);
+    ws.send(JSON.stringify(outcome.reply));
+    if (outcome.ok && outcome.reply.type === 'joined' && ws.serializeAttachment) {
+      const slot = typeof outcome.reply.slot === 'number' ? outcome.reply.slot : null;
+      const seatGeneration = typeof outcome.reply.seatGeneration === 'number' ? outcome.reply.seatGeneration : 0;
+      const role = outcome.reply.role === 'spectator' ? 'spectator' : 'player';
+      const pid = slot !== null ? (this.controller.getDomain()?.seats[slot]?.pid ?? '') : '';
+      ws.serializeAttachment({ connectionId, pid, role, slot, seatGeneration });
+    }
+    const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
+    for (const event of outcome.broadcasts) this.broadcastRaw(sockets, JSON.stringify(event));
+  }
+
+  async webSocketClose(ws: WorkerWebSocketLike, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
+    const existing = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
+    if (!existing) return;
+    const outcome = await this.controller.handleSocketClose(existing.connectionId);
+    const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
+    for (const event of outcome.broadcasts) this.broadcastRaw(sockets, JSON.stringify(event));
+  }
+
+  private broadcastRaw(sockets: readonly WorkerWebSocketLike[], payload: string): void {
+    for (const sock of sockets) {
+      try {
+        sock.send(payload);
+      } catch {
+        // Ignore already-closed hibernated socket (e.g. 1012 restart)
+      }
+    }
+  }
+}
