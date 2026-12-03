@@ -1,4 +1,4 @@
-import { MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
+import { DISCONNECT_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
 import type { GameMode, RoomView, SeatView } from '../../../shared/protocol/room-schemas.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
 import { evaluateSealDeadline, recordSealReport, startSealCollection, type SealCollection } from './seal-frame.ts';
@@ -121,9 +121,20 @@ export class RoomDomain {
     }
     this.lastActivityMs = nowMs;
 
-    // Reconnect to existing seat owned by pid
+    // Reconnect to existing seat owned by pid (refuse once sealing has begun or grace expired during play)
     const existing = this.seats.find((s) => s.pid === pid);
     if (existing) {
+      const graceExpired =
+        this.state === 'playing' &&
+        existing.disconnectedAtMs !== null &&
+        nowMs - existing.disconnectedAtMs >= DISCONNECT_GRACE_S * 1000;
+      if (existing.sealedAtFrame !== null || this.activeSeals.has(existing.slot) || graceExpired) {
+        return {
+          ok: false,
+          seat: null,
+          reason: 'Seat has been sealed or expired; rejoin requires a new admission',
+        };
+      }
       existing.connectionId = connectionId;
       existing.connected = true;
       existing.disconnectedAtMs = null;
@@ -185,7 +196,13 @@ export class RoomDomain {
   validateReconnectClaims(pid: string, seatGeneration: number, attemptId: number): number | null {
     if (this.state === 'closed') return null;
     if (this.state === 'playing' && attemptId !== this.attemptId) return null;
-    const seat = this.seats.find((s) => s.pid === pid && s.seatGeneration === seatGeneration);
+    const seat = this.seats.find(
+      (s) =>
+        s.pid === pid &&
+        s.seatGeneration === seatGeneration &&
+        s.sealedAtFrame === null &&
+        !this.activeSeals.has(s.slot),
+    );
     return seat ? seat.slot : null;
   }
 
@@ -207,6 +224,9 @@ export class RoomDomain {
     const occupied = this.seats.filter((s) => s.pid !== null && s.connected);
     if (occupied.length === 0) {
       return { ok: false, attemptId: this.attemptId, reason: 'No connected players' };
+    }
+    if (occupied.length === 1 && delay !== 0) {
+      return { ok: false, attemptId: this.attemptId, reason: 'Solo attempt delay must be 0' };
     }
     if (occupied.length > 1 && delay < 1) {
       return { ok: false, attemptId: this.attemptId, reason: 'Multiplayer delay must be >= 1' };
@@ -299,9 +319,19 @@ export class RoomDomain {
         }
         this.roomVersion += 1;
       } else if (this.state === 'lobby') {
+        const expiredPid = seat.pid;
         seat.pid = null;
         seat.name = null;
         seat.disconnectedAtMs = null;
+        if (expiredPid !== null && this.roomOwnerId === expiredPid) {
+          const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
+          this.roomOwnerId = nextOwner ? nextOwner.pid : null;
+          this.ownerDisconnectedAtMs = null;
+        }
+        if (this.matchHostSlot === slot) {
+          const nextHost = this.seats.find((s) => s.pid !== null && s.connected);
+          this.matchHostSlot = nextHost ? nextHost.slot : null;
+        }
         this.roomVersion += 1;
       }
     }

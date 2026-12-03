@@ -60,10 +60,11 @@ export class LockstepSession {
       }
     }
 
-    this.unsubInputs = this.transport.onInputs((_fromSlot, payload) => {
+    this.unsubInputs = this.transport.onInputs((fromSlot, payload) => {
       const decoded = decodeInputPacket(payload);
       if (!decoded.ok || decoded.packet.attemptId !== this.attemptId) return;
       const pkt = decoded.packet;
+      if (pkt.slot !== fromSlot) return;
       this.tracker.recordPeerAck(pkt.slot, pkt.ackFrame);
       for (let i = 0; i < pkt.frames.length; i += 1) {
         const frame = pkt.startFrame - i;

@@ -74,42 +74,45 @@ export class LobbyViewStore {
     return this.entries.get(roomId) ?? null;
   }
 
-  /** Serialize public `GET /list` payload validated against v1-compatible schema. */
+  /** Serialize public `GET /list` bare-array payload matching v1 `server/src/api/app.py:1216-1268` (ADR D10). */
   toLobbyListResponse(): ReturnType<typeof LobbyListResponseSchema.parse> {
     const rooms: Array<{
-      room: string;
       room_name: string;
-      game: string;
+      room_code: string;
       game_id: string | null;
-      mode: RoomView['mode'];
-      players: number;
+      game: string;
+      host_name: string;
+      player_count: number;
       max_players: number;
-      spectators: number;
-      has_password: boolean;
-      engine: RoomView['engineVersion'];
+      spectator_count: number;
+      max_spectators: number;
       status: 'lobby' | 'playing';
+      has_password: boolean;
+      listed: boolean;
     }> = [];
 
     for (const entry of this.entries.values()) {
       const { view } = entry;
       if (!view.listed || view.state === 'closed') continue;
-      const seatedCount = view.seats.filter((s) => s.pid !== null).length;
+      const seated = view.seats.filter((s) => s.pid !== null);
+      const hostSeat = (view.matchHostSlot !== null ? view.seats[view.matchHostSlot] : undefined) ?? seated[0];
       rooms.push({
-        room: view.roomId,
         room_name: entry.roomName,
-        game: entry.gameTitle,
+        room_code: view.roomId,
         game_id: view.gameId,
-        mode: view.mode,
-        players: seatedCount,
+        game: entry.gameTitle,
+        host_name: hostSeat?.name ?? '',
+        player_count: seated.length,
         max_players: MAX_PLAYERS,
-        spectators: view.spectatorCount,
-        has_password: view.hasPassword,
-        engine: view.engineVersion,
+        spectator_count: view.spectatorCount,
+        max_spectators: 16,
         status: view.state,
+        has_password: view.hasPassword,
+        listed: view.listed,
       });
     }
 
-    rooms.sort((a, b) => a.room.localeCompare(b.room));
-    return LobbyListResponseSchema.parse({ rooms });
+    rooms.sort((a, b) => a.room_code.localeCompare(b.room_code));
+    return LobbyListResponseSchema.parse(rooms);
   }
 }

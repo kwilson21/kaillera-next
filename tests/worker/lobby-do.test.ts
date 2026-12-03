@@ -123,13 +123,13 @@ describe('LobbyViewStore (D10 monotonic roomVersion + v1 GET /list compat)', () 
     });
 
     const list = store.toLobbyListResponse();
-    assert.equal(list.rooms.length, 1);
-    const first = list.rooms[0];
+    assert.equal(list.length, 1);
+    const first = list[0];
     assert.ok(first);
-    assert.equal(first.room, 'PUB01');
-    assert.equal(first.players, 1);
+    assert.equal(first.room_code, 'PUB01');
+    assert.equal(first.player_count, 1);
     assert.equal(first.max_players, 4);
-    assert.equal(first.engine, 'v2');
+    assert.equal(first.host_name, 'Alice');
 
     // Closed room removes entry
     const closed = store.upsertRoom({
@@ -139,7 +139,7 @@ describe('LobbyViewStore (D10 monotonic roomVersion + v1 GET /list compat)', () 
       nowMs: 2000,
     });
     assert.equal(closed.reason, 'removed-closed');
-    assert.equal(store.toLobbyListResponse().rooms.length, 0);
+    assert.equal(store.toLobbyListResponse().length, 0);
 
     // Prune stale PRIV1
     assert.equal(store.pruneExpired(200_000, 60_000), 1);

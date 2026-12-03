@@ -117,6 +117,12 @@ def _validate_node(value: Any, schema: dict[str, Any], path: str, errors: list[s
 def validate_krec_header(payload: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     _validate_node(payload, load_schema(KREC_HEADER_SCHEMA_PATH), "krecHeader", errors)
+    if not errors:
+        lifecycle = payload.get("lifecycle")
+        if lifecycle in ("training", "shared") and payload.get("allPlayersConsented") is not True:
+            errors.append(f"krecHeader.allPlayersConsented: lifecycle {lifecycle!r} requires allPlayersConsented=True")
+        if lifecycle == "shared" and payload.get("coldBoot") is not True:
+            errors.append("krecHeader.coldBoot: lifecycle 'shared' requires coldBoot=True")
     return errors
 
 

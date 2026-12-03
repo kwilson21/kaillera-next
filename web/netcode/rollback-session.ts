@@ -18,7 +18,6 @@ import {
 import { validateAdmissionBundle, type AdmissionBundle } from './admission.ts';
 import { ConfirmedTracker } from './confirmed-tracker.ts';
 import type {
-  ConfirmedHashes,
   CoreSnapshot,
   DesyncNotice,
   RollbackSessionConfig,
@@ -27,16 +26,7 @@ import type {
   TickAction,
 } from './rollback-types.ts';
 import type { TransportAdapter } from './transport-iface.ts';
-
-export type {
-  ConfirmedHashes,
-  CoreSnapshot,
-  DesyncNotice,
-  RollbackSessionConfig,
-  RollbackStats,
-  SimulationCore,
-  TickAction,
-};
+export type * from './rollback-types.ts';
 
 /**
  * DOM-free Rollback Netcode Coordinator (ADR v3.1 D7, D13, D14, D18).
@@ -116,6 +106,7 @@ export class RollbackSession {
    * strictly BEFORE resuming live stepping.
    */
   installAdmission(bundle: AdmissionBundle): boolean {
+    if (bundle.attemptId !== this.attemptId || bundle.delay !== this.delay) return false;
     const check = validateAdmissionBundle(bundle, this.core.coreBuildId);
     if (!check.ok) return false;
 
@@ -222,32 +213,17 @@ export class RollbackSession {
     const frameAdv = currentFrame - confirmed;
     if (frameAdv > MAX_VISIBLE_RB || inputTagEdge(currentFrame, this.delay) > confirmed) {
       this.stats.edgeStalls += 1;
-      // Request missing inputs past REDUNDANCY_K over reliable control channel (D7).
-      for (const slot of this.activeSlots) {
-        if (slot === this.localSlot || this.tracker.getSealFrame(slot) >= 0) continue;
-        const missingFrom = this.tracker.getHighestContiguous(slot) + 1;
-        if (missingFrom <= currentFrame) {
-          this.transport.sendControl(
-            {
-              type: 'gap-ask',
-              attemptId: this.attemptId,
-              targetSlot: slot,
-              fromFrame: missingFrom,
-              toFrame: Math.min(missingFrom + REDUNDANCY_K - 1, currentFrame + this.delay),
-            },
-            slot,
-          );
-        }
-      }
+      this.requestMissingGaps(currentFrame);
       return 'stalled-edge';
     }
 
-    // 3. GGPO throttle: hard throttle when frameAdv >= delay + 2 (multiplayer only).
-    if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_HARD_THROTTLE_OFFSET + MAX_VISIBLE_RB) {
+    // 3. GGPO throttle at locked offsets: hard throttle >= delay + 2, soft hint >= delay + 1 (multiplayer only).
+    if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_HARD_THROTTLE_OFFSET) {
       this.stats.hardThrottles += 1;
+      this.requestMissingGaps(currentFrame);
       return 'throttled-hard';
     }
-    if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_SOFT_THROTTLE_OFFSET + MAX_VISIBLE_RB) {
+    if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_SOFT_THROTTLE_OFFSET) {
       // Soft pacing hint: caller may sleep 1-2ms; simulation still steps cleanly.
     }
 
@@ -275,7 +251,7 @@ export class RollbackSession {
       }
     }
     if (prevContig >= 0) {
-      const tail = this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 32));
+      const tail = this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 512));
       if (tail.length > 0) {
         this.transport.sendControl({
           type: 'seal-tail',
@@ -334,6 +310,20 @@ export class RollbackSession {
     this.stats.replayFrames += depth;
     if (depth > this.stats.maxRollbackDepth) this.stats.maxRollbackDepth = depth;
 
+    // Rebuild per-slot prediction state as of fromFrame - 1 so future inputs never leak backward.
+    for (let i = 0; i < this.activeSlots.length; i += 1) {
+      const slot = this.activeSlots[i]!;
+      let pred: N64Input = NEUTRAL_INPUT;
+      for (let k = fromFrame - 1; k >= Math.max(0, fromFrame - 32); k -= 1) {
+        const prev = this.tracker.getInput(slot, k) ?? this.getAppliedInput(k, slot);
+        if (prev) {
+          pred = prev;
+          break;
+        }
+      }
+      this.lastPredicted[slot] = pred;
+    }
+
     this.core.loadSnapshot(snap.bytes, fromFrame);
     for (let f = fromFrame; f < toFrame; f += 1) {
       const inputs = this.resolveInputsForFrame(f);
@@ -343,20 +333,39 @@ export class RollbackSession {
     }
   }
 
+  private requestMissingGaps(currentFrame: number): void {
+    for (const slot of this.activeSlots) {
+      if (slot === this.localSlot || this.tracker.getSealFrame(slot) >= 0) continue;
+      const missingFrom = this.tracker.getHighestContiguous(slot) + 1;
+      if (missingFrom <= currentFrame) {
+        this.transport.sendControl(
+          {
+            type: 'gap-ask',
+            attemptId: this.attemptId,
+            targetSlot: slot,
+            fromFrame: missingFrom,
+            toFrame: Math.min(missingFrom + REDUNDANCY_K - 1, currentFrame + this.delay),
+          },
+          slot,
+        );
+      }
+    }
+  }
+
   private scheduleRollback(frame: number): void {
     if (this.pendingRollbackFrame === null || frame < this.pendingRollbackFrame) {
       this.pendingRollbackFrame = frame;
     }
   }
 
-  private handleInputPacket(_fromSlot: number, payload: Uint8Array): void {
+  private handleInputPacket(fromSlot: number, payload: Uint8Array): void {
     const decoded = decodeInputPacket(payload);
     if (!decoded.ok) {
       this.stats.packetsRejected += 1;
       return;
     }
     const pkt = decoded.packet;
-    if (pkt.attemptId !== this.attemptId) {
+    if (pkt.attemptId !== this.attemptId || pkt.slot !== fromSlot) {
       this.stats.packetsRejected += 1;
       return;
     }
@@ -367,15 +376,14 @@ export class RollbackSession {
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
-      if (!input || frame < 0) continue;
-      const inserted = this.tracker.recordInput(pkt.slot, frame, input);
-      if (inserted && frame < current) {
-        const applied = this.getAppliedInput(frame, pkt.slot);
-        if (applied && !inputsEqual(applied, input)) {
-          this.scheduleRollback(frame);
-        }
-      }
+      if (input && frame >= 0) this.ingestRemoteInput(pkt.slot, frame, input, current);
     }
+  }
+
+  private ingestRemoteInput(slot: number, frame: number, input: N64Input, current: number): void {
+    if (!this.tracker.recordInput(slot, frame, input) || frame >= current) return;
+    const applied = this.getAppliedInput(frame, slot);
+    if (applied && !inputsEqual(applied, input)) this.scheduleRollback(frame);
   }
 
   private handleControlMessage(fromSlot: number, msg: ControlMessage): void {
@@ -418,13 +426,7 @@ export class RollbackSession {
       const current = this.core.getFrame();
       for (const [frame, tuple] of msg.inputs) {
         const inp: N64Input = { buttons: tuple[0], lx: tuple[1], ly: tuple[2], cx: tuple[3], cy: tuple[4] };
-        const inserted = this.tracker.recordInput(msg.departedSlot, frame, inp);
-        if (inserted && frame < current) {
-          const applied = this.getAppliedInput(frame, msg.departedSlot);
-          if (applied && !inputsEqual(applied, inp)) {
-            this.scheduleRollback(frame);
-          }
-        }
+        this.ingestRemoteInput(msg.departedSlot, frame, inp, current);
       }
     }
   }

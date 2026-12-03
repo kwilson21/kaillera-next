@@ -49,28 +49,28 @@ export const RoomViewSchema = z
 
 export type RoomView = z.infer<typeof RoomViewSchema>;
 
-/** Preserves v1 GET /list response schema compatibility (ADR D10). */
+/** Preserves exact v1 `GET /list` bare-array contract (`server/src/api/app.py:1216-1268`, ADR D10). */
 export const LobbyListItemSchema = z
   .object({
-    room: RoomIdSchema,
     room_name: z.string().max(64),
-    game: z.string().max(64),
+    room_code: RoomIdSchema.optional(),
     game_id: z.string().max(64).nullable(),
-    mode: GameModeSchema,
-    players: z.number().int().min(0).max(MAX_PLAYERS),
+    game: z.string().max(64).optional(),
+    host_name: z.string().max(24),
+    player_count: z.number().int().min(0).max(MAX_PLAYERS),
     max_players: z.number().int().min(1).max(MAX_PLAYERS),
-    spectators: z.number().int().min(0),
-    has_password: z.boolean(),
-    engine: z.enum(['v1', 'v2']),
+    spectator_count: z.number().int().min(0).optional(),
+    max_spectators: z.number().int().min(0).optional(),
     status: z.enum(['lobby', 'playing']),
+    has_password: z.boolean(),
+    listed: z.boolean().optional(),
+    started_at: z.number().nullable().optional(),
+    frame_url: z.string().nullable().optional(),
+    frame_age_s: z.number().nullable().optional(),
   })
   .strict();
 
-export const LobbyListResponseSchema = z
-  .object({
-    rooms: z.array(LobbyListItemSchema),
-  })
-  .strict();
+export const LobbyListResponseSchema = z.array(LobbyListItemSchema);
 
 export const ClientWsMessageSchema = z.discriminatedUnion('type', [
   z

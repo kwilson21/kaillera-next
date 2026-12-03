@@ -87,6 +87,64 @@ test('D7 RoomDO departed-slot sealFrame computes max(reported)+1 and excludes no
   const afterDeadline = room.sweepDeadlines(graceExpiry + SEAL_REPORT_DEADLINE_S * 1000);
   assert.deepEqual(afterDeadline.finalizedSeals, [{ slot: 2, sealFrame: 421 }]);
   assert.equal(room.seats[2]?.sealedAtFrame, 421);
+
+  // Reconnect to a sealed seat must be rejected (Codex P1)
+  const rejoinSealed = room.joinPlayer('p3', 'Carol', 'c3-late', false, graceExpiry + 5000);
+  assert.equal(rejoinSealed.ok, false);
+});
+
+test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last lobby owner expiry', () => {
+  // 1. Solo attempt must require delay === 0
+  const solo = new RoomDomain({
+    roomId: 'SOLO1',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  solo.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  assert.equal(solo.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000).ok, false);
+  assert.equal(solo.startAttempt('p1', 'rollback', 0, ROM_SHA, null, 2000).ok, true);
+
+  // 2. Last lobby owner expiry clears roomOwnerId so next joiner can own & start
+  const lobby = new RoomDomain({
+    roomId: 'LOB01',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  const ownerJoin = lobby.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  lobby.handleSocketClose(0, ownerJoin.seat!.seatGeneration, 'c1', 2000);
+  lobby.sweepDeadlines(2000 + DISCONNECT_GRACE_S * 1000);
+  assert.equal(lobby.roomOwnerId, null);
+  const nextJoin = lobby.joinPlayer('p2', 'Bob', 'c2', false, 2000 + DISCONNECT_GRACE_S * 1000 + 100);
+  assert.equal(nextJoin.ok, true);
+  assert.equal(lobby.roomOwnerId, 'p2');
+  assert.equal(lobby.startAttempt('p2', 'rollback', 0, ROM_SHA, null, 40_000).ok, true);
+
+  // 3. Late seal report arriving at/after deadlineAtMs must be excluded from max(reported)+1
+  const late = new RoomDomain({
+    roomId: 'LATE1',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  late.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  late.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  late.joinPlayer('p3', 'Carol', 'c3', false, 1000);
+  const att = late.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
+  late.handleSocketClose(2, late.seats[2]!.seatGeneration, 'c3', 5000);
+  const graceEnd = 5000 + DISCONNECT_GRACE_S * 1000;
+  late.sweepDeadlines(graceEnd);
+  // P1 reports 100 on time; P2 reports 999 AFTER deadline before sweep ran
+  assert.equal(late.submitSealReport(att.attemptId, 2, 0, 100, graceEnd + 500), null);
+  const finalized = late.submitSealReport(att.attemptId, 2, 1, 999, graceEnd + SEAL_REPORT_DEADLINE_S * 1000);
+  assert.equal(finalized, 101);
 });
 
 test('K4 mutant: disabling connectionId guard causes stale close to wrongly drop reconnected seat', () => {

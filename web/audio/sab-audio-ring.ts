@@ -85,16 +85,23 @@ export class SabAudioRing {
     return toWrite;
   }
 
-  /** Consumer (AudioWorklet): fills planar left/right output buffers; tracks underruns strictly. */
+  /**
+   * Consumer (AudioWorklet): fills planar left/right output buffers; tracks underruns strictly.
+   * Uses `W_EPOCH` + `Atomics.compareExchange` so a concurrent `flush()` from the worker
+   * never lets a stale read overwrite `W_READ` backward or replay pre-flush samples.
+   */
   readPlanar(leftOut: Float32Array, rightOut: Float32Array): number {
     const requested = Math.min(leftOut.length, rightOut.length);
-    const write = Atomics.load(this.ctrl, W_WRITE);
+    const epochBefore = Atomics.load(this.ctrl, W_EPOCH);
+    if ((epochBefore & 1) !== 0) {
+      leftOut.fill(0, 0, requested);
+      rightOut.fill(0, 0, requested);
+      return 0;
+    }
     const read = Atomics.load(this.ctrl, W_READ);
+    const write = Atomics.load(this.ctrl, W_WRITE);
     const available = (write - read) >>> 0;
 
-    if (available < requested) {
-      Atomics.add(this.ctrl, W_UNDERRUNS, 1);
-    }
     const toRead = Math.min(requested, available);
     for (let i = 0; i < toRead; i += 1) {
       const src = ((read + i) & this.mask) * 2;
@@ -105,12 +112,25 @@ export class SabAudioRing {
       leftOut[i] = 0;
       rightOut[i] = 0;
     }
-    Atomics.store(this.ctrl, W_READ, (read + toRead) | 0);
+
+    const nextRead = (read + toRead) | 0;
+    const epochAfter = Atomics.load(this.ctrl, W_EPOCH);
+    if (epochAfter !== epochBefore || Atomics.compareExchange(this.ctrl, W_READ, read, nextRead) !== read) {
+      // Concurrent attempt-change flush won: discard pre-flush audio without rewinding W_READ.
+      leftOut.fill(0, 0, requested);
+      rightOut.fill(0, 0, requested);
+      return 0;
+    }
+
+    if (available < requested) {
+      Atomics.add(this.ctrl, W_UNDERRUNS, 1);
+    }
     return toRead;
   }
 
-  /** Atomic flush on attempt change (D12). */
+  /** Atomic seqlock flush on attempt change (D12): odd epoch while updating W_READ, even when done. */
   flush(): void {
+    Atomics.add(this.ctrl, W_EPOCH, 1);
     const write = Atomics.load(this.ctrl, W_WRITE);
     Atomics.store(this.ctrl, W_READ, write);
     Atomics.add(this.ctrl, W_EPOCH, 1);
@@ -124,7 +144,7 @@ export class SabAudioRing {
       capacityFrames: this.capacity,
       underruns: Atomics.load(this.ctrl, W_UNDERRUNS),
       overruns: Atomics.load(this.ctrl, W_OVERRUNS),
-      flushEpoch: Atomics.load(this.ctrl, W_EPOCH),
+      flushEpoch: Atomics.load(this.ctrl, W_EPOCH) >>> 1,
     };
   }
 }

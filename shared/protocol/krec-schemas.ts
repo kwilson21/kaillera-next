@@ -36,7 +36,23 @@ export const KrecHeaderSchema = z
     allPlayersConsented: z.boolean(),
     createdAtIso: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    if ((val.lifecycle === 'training' || val.lifecycle === 'shared') && !val.allPlayersConsented) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['allPlayersConsented'],
+        message: `Lifecycle "${val.lifecycle}" requires allPlayersConsented=true (D15)`,
+      });
+    }
+    if (val.lifecycle === 'shared' && !val.coldBoot) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['coldBoot'],
+        message: 'Lifecycle "shared" requires coldBoot=true (D15)',
+      });
+    }
+  });
 
 export const TrainingChunkManifestSchema = z
   .object({

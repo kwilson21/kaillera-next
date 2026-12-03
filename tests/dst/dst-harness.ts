@@ -252,24 +252,35 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     net.stepNetwork();
   }
 
-  // Drain remaining in-flight packets with zero loss so all surviving peers settle to totalFrames
+  // Drain remaining in-flight packets with zero loss so all surviving peers settle to >= totalFrames
   net.setProfile({ baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
-  for (let drain = 0; drain < 40; drain += 1) {
+  for (let drain = 0; drain < 80; drain += 1) {
     net.stepNetwork();
+    let maxFrame = 0;
+    for (const slot of activeSlots) {
+      const f = cores.get(slot)?.getFrame() ?? 0;
+      if (f > maxFrame) maxFrame = f;
+    }
+    const targetFrame = Math.max(totalFrames, maxFrame);
     for (const slot of activeSlots) {
       const sess = sessions.get(slot);
       const core = cores.get(slot);
       if (!sess || !core) continue;
-      if (core.getFrame() < totalFrames) {
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-      } else {
-        // Trigger any pending rollback replay even at final frame
+      if (core.getFrame() < targetFrame) {
         sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
       }
     }
   }
+  // Finalize any last-tick pending rollback replays on all surviving peers without advancing unevenly
+  for (let settle = 0; settle < 12; settle += 1) {
+    net.stepNetwork();
+    for (const slot of activeSlots) {
+      const sess = sessions.get(slot);
+      if (sess) sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    }
+  }
 
-  // Compare hashes of all surviving peers at identical frame (use confirmed snapshot or final state)
+  // Compare hashes of all surviving peers at identical frame (>= totalFrames required!)
   if (desyncTriggered) {
     return {
       ok: false,
@@ -283,27 +294,49 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
 
   const refSlot = activeSlots[0]!;
   const refCore = cores.get(refSlot)!;
+  const refFrame = refCore.getFrame();
   const refHash = refCore.getConfirmedHashes();
   let totalRollbacks = 0;
+
+  if (refFrame < totalFrames) {
+    for (const slot of activeSlots) sessions.get(slot)?.destroy();
+    return {
+      ok: false,
+      reason: `Survivor slot ${refSlot} stalled below totalFrames (${refFrame} < ${totalFrames})`,
+      seed,
+      scenario,
+      finalFrame: refFrame,
+      rollbacks: 0,
+    };
+  }
 
   for (const slot of activeSlots) {
     const sess = sessions.get(slot);
     const core = cores.get(slot);
     if (!sess || !core) continue;
     totalRollbacks += sess.stats.rollbacks;
-    // Align frames if one peer stepped 1 ahead during drain
-    if (core.getFrame() === refCore.getFrame()) {
-      const h = core.getConfirmedHashes();
-      if (h.rdramHash !== refHash.rdramHash || h.cpuHash !== refHash.cpuHash) {
-        return {
-          ok: false,
-          reason: `Final state hash mismatch slot ${slot} vs slot ${refSlot} at frame ${core.getFrame()}`,
-          seed,
-          scenario,
-          finalFrame: core.getFrame(),
-          rollbacks: totalRollbacks,
-        };
-      }
+    if (core.getFrame() < totalFrames || core.getFrame() !== refFrame) {
+      for (const s of activeSlots) sessions.get(s)?.destroy();
+      return {
+        ok: false,
+        reason: `Survivor frame divergence: slot ${slot} at ${core.getFrame()} vs slot ${refSlot} at ${refFrame} (min ${totalFrames})`,
+        seed,
+        scenario,
+        finalFrame: core.getFrame(),
+        rollbacks: totalRollbacks,
+      };
+    }
+    const h = core.getConfirmedHashes();
+    if (h.rdramHash !== refHash.rdramHash || h.cpuHash !== refHash.cpuHash) {
+      for (const s of activeSlots) sessions.get(s)?.destroy();
+      return {
+        ok: false,
+        reason: `Final state hash mismatch slot ${slot} vs slot ${refSlot} at frame ${core.getFrame()}`,
+        seed,
+        scenario,
+        finalFrame: core.getFrame(),
+        rollbacks: totalRollbacks,
+      };
     }
     sess.destroy();
   }
@@ -313,7 +346,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     reason: null,
     seed,
     scenario,
-    finalFrame: refCore.getFrame(),
+    finalFrame: refFrame,
     rollbacks: totalRollbacks,
   };
 }

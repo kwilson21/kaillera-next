@@ -39,6 +39,10 @@ export function recordSealReport(
   nowMs: number,
 ): SealCollection {
   if (collection.finalizedSealFrame !== null) return collection;
+  // Exclude late reports received at or after the 3s deadline before mutating collection (D7).
+  if (nowMs >= collection.deadlineAtMs) {
+    return finalizeSeal(collection);
+  }
   if (!collection.expectedReporters.includes(reporterSlot)) return collection;
   if (!Number.isInteger(highestContiguousFrame) || highestContiguousFrame < -1) return collection;
 
@@ -48,7 +52,7 @@ export function recordSealReport(
   }
 
   const allReported = collection.expectedReporters.every((slot) => nextReports.has(slot));
-  if (allReported || nowMs >= collection.deadlineAtMs) {
+  if (allReported) {
     return finalizeSeal({ ...collection, reports: nextReports });
   }
   return { ...collection, reports: nextReports };
