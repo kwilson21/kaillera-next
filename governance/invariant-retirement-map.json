@@ -1,0 +1,1227 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "f8822ca1cce048e725b2532b17655002c2079a22",
+  "summary": {
+    "quintCount": 82,
+    "dafnyCount": 41,
+    "netplayInvariantCount": 12,
+    "totalMapped": 135
+  },
+  "entries": [
+    {
+      "source": "specs/adaptive_network_start.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant adaptive_network_start exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/ask_escalation.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mid-match auto-resync escalation; unified admission + opt-in manual resync only"
+    },
+    {
+      "source": "specs/capture_consent.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D16",
+      "targetTest": "tests/worker/og-preview-privacy.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/og-preview-privacy.test.ts"
+    },
+    {
+      "source": "specs/catch_up_wait.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant catch_up_wait exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/checkpoint_recovery.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mid-match verified checkpoint recovery replaced by unified admission + opt-in manual resync"
+    },
+    {
+      "source": "specs/contextual_reset.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D19",
+      "targetTest": "tests/browser/v2-unified-admission.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-unified-admission.mjs"
+    },
+    {
+      "source": "specs/controller_mask.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant controller_mask exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/core_archive.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D13",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/r2-lifecycles.test.ts"
+    },
+    {
+      "source": "specs/desync_capture.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant desync_capture exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/desync_digest.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant desync_digest exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/drop_is_final.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant drop_is_final exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/early_video_presentation.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D12,D13",
+      "targetTest": "tests/browser/g1-offscreen-render.mjs",
+      "duePhase": "1A",
+      "rationale": "Replaced by Core Worker OffscreenCanvas WebGL2 + Path 1 vi_frame_done"
+    },
+    {
+      "source": "specs/emulator_boot.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D13,D14",
+      "targetTest": "tests/browser/g1-offscreen-render.mjs",
+      "duePhase": "1A",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/g1-offscreen-render.mjs"
+    },
+    {
+      "source": "specs/engine_start.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant engine_start exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/escalation_push.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No host escalation snapshot broadcast; unified admission handles recovery"
+    },
+    {
+      "source": "specs/game_end.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant game_end exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/input_placeholder.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant input_placeholder exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/input_transport.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant input_transport exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/kept_slot_recovery.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant kept_slot_recovery exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/late_join_boot_continuation.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D18",
+      "targetTest": "tests/browser/v2-unified-admission.mjs",
+      "duePhase": "2",
+      "rationale": "Unified admission primitive loads confirmed snapshot + tail before stepping"
+    },
+    {
+      "source": "specs/late_join_drop_ready.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D5,D18",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "RoomDO owns seat admission cleanly; no legacy late-join pause/drop race"
+    },
+    {
+      "source": "specs/late_join_input_admission.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant late_join_input_admission exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/late_join_input_agreement.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant late_join_input_agreement exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/late_join_input_bootstrap.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant late_join_input_bootstrap exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/late_join_input_bridge.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Replaced by contiguous input tail [H..head] + seeded applied_tag_frame"
+    },
+    {
+      "source": "specs/late_join_pause.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D18",
+      "targetTest": "tests/browser/v2-unified-admission.mjs",
+      "duePhase": "2",
+      "rationale": "Admission runs pre-step with confirmed snapshot; no global tick pause hold"
+    },
+    {
+      "source": "specs/local_input.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant local_input exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/log_archive.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D16",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "log_archive.py retired; clients upload gzipped NDJSON directly to R2 via uploadToken"
+    },
+    {
+      "source": "specs/manual_scheduler_handoff.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D12,D13",
+      "targetTest": "tests/browser/g7-hidden-tab.mjs",
+      "duePhase": "1A",
+      "rationale": "RetroArch/EJS rAF scheduler eliminated; Core Worker owns 60 Hz clock"
+    },
+    {
+      "source": "specs/mesh_heal.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7",
+      "targetTest": "tests/browser/v2-dual-path.mjs",
+      "duePhase": "2",
+      "rationale": "Mesh P2P healing eliminated by Star/SFU transport + 1v1 direct fallback to SFU"
+    },
+    {
+      "source": "specs/network_quality_shadow.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D13,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Delay is fixed per attempt (D13/D18); shadow delay recommender eliminated"
+    },
+    {
+      "source": "specs/owner_input_receipt.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7,D14",
+      "targetTest": "tests/worker/seal-frame.test.ts",
+      "duePhase": "1B",
+      "rationale": "Replaced by per-peer explicit acks + RoomDO 3s sealFrame protocol"
+    },
+    {
+      "source": "specs/peer_connection.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7",
+      "targetTest": "tests/browser/v2-dual-path.mjs",
+      "duePhase": "2",
+      "rationale": "3 WebRTC mesh stacks replaced by single SfuAdapter + optional 1v1 direct"
+    },
+    {
+      "source": "specs/peer_identity.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant peer_identity exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/play_notices.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D14,D19",
+      "targetTest": "tests/browser/v2-cross-engine-5min.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-cross-engine-5min.mjs"
+    },
+    {
+      "source": "specs/rb_check.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D14",
+      "targetTest": "tests/rollback-native/test_rb_check_frame.py",
+      "duePhase": "1A",
+      "rationale": "Verified directly against C rollback engine in tests/rollback-native/test_rb_check_frame.py"
+    },
+    {
+      "source": "specs/reconnect_answer_debt.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7",
+      "targetTest": "tests/browser/v2-dual-path.mjs",
+      "duePhase": "2",
+      "rationale": "Mesh offer/answer debt eliminated by SFU star topology"
+    },
+    {
+      "source": "specs/reconnect_attempt.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant reconnect_attempt exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/reconnect_inputs.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant reconnect_inputs exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/reconnect_integrity.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant reconnect_integrity exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/reconnect_proof.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D5,D17",
+      "targetTest": "tests/worker/security.test.ts",
+      "duePhase": "1B",
+      "rationale": "Replaced by RoomDO-validated stateless HMAC reconnectToken (seatGeneration, attemptId)"
+    },
+    {
+      "source": "specs/reconnect_settle.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Replaced by unified admission primitive on reconnect within 30s grace"
+    },
+    {
+      "source": "specs/recovery_ack.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mid-match auto-resync ack choreography; unified admission only"
+    },
+    {
+      "source": "specs/recovery_apply_boundary.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Admission installs pre-step; no mid-replay preemption boundary"
+    },
+    {
+      "source": "specs/recovery_bystander.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No broadcast resync bystander choreography"
+    },
+    {
+      "source": "specs/recovery_delivery.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No host-pushed resync retry matrix; unified admission on control DC"
+    },
+    {
+      "source": "specs/recovery_lifecycle.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mid-match auto-resync actor lifecycle"
+    },
+    {
+      "source": "specs/recovery_review.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mid-match auto-resync review step"
+    },
+    {
+      "source": "specs/removed_input.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant removed_input exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/replay_preemption.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D13,D14",
+      "targetTest": "tests/rollback-native/test_replay_preemption.py",
+      "duePhase": "1A",
+      "rationale": "No snapshot write preempting active replay; replay always completes cleanly"
+    },
+    {
+      "source": "specs/reset_combo.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D19",
+      "targetTest": "tests/browser/v2-unified-admission.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-unified-admission.mjs"
+    },
+    {
+      "source": "specs/resync_flow.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mid-match auto-resync; opt-in manual resync reuses unified admission"
+    },
+    {
+      "source": "specs/resync_inputs.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Contiguous input tail [H..head] + applied_tag_frame seed in admission"
+    },
+    {
+      "source": "specs/resync_mesh.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7,D14",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mesh resync fanout under Star/SFU"
+    },
+    {
+      "source": "specs/resync_reask.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No mid-match auto-resync re-ask loop"
+    },
+    {
+      "source": "specs/ring_after_resync.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13,D18",
+      "targetTest": "tests/rollback-native/test_ring_after_resync.py",
+      "duePhase": "1A",
+      "rationale": "Verified directly against C rollback engine in tests/rollback-native/test_ring_after_resync.py"
+    },
+    {
+      "source": "specs/rollback_tick_pacing.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant rollback_tick_pacing exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/rom_at_start.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D6,D9",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-resumable-transfer.mjs"
+    },
+    {
+      "source": "specs/rom_identity.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D6,D9",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-resumable-transfer.mjs"
+    },
+    {
+      "source": "specs/rom_transfer.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D9",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-resumable-transfer.mjs"
+    },
+    {
+      "source": "specs/room_departure_log.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D5,D7",
+      "targetTest": "tests/worker/seal-frame.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/seal-frame.test.ts"
+    },
+    {
+      "source": "specs/room_disconnect_cleanup.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D5,D18",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/room-do.test.ts"
+    },
+    {
+      "source": "specs/room_expiry.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D4,D5,D18",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/room-do.test.ts"
+    },
+    {
+      "source": "specs/room_hydration.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D4,D5",
+      "targetTest": "tests/worker/lobby-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/lobby-do.test.ts"
+    },
+    {
+      "source": "specs/room_lifecycle.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D5",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/room-do.test.ts"
+    },
+    {
+      "source": "specs/room_member_return.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D5,D17",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/room-do.test.ts"
+    },
+    {
+      "source": "specs/room_owner_seat.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D5",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/room-do.test.ts"
+    },
+    {
+      "source": "specs/session_log_store.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D16,D17",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/r2-lifecycles.test.ts"
+    },
+    {
+      "source": "specs/solo_save.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13,D18",
+      "targetTest": "tests/rollback-native/test_solo_save.py",
+      "duePhase": "1A",
+      "rationale": "Verified directly against C rollback engine in tests/rollback-native/test_solo_save.py"
+    },
+    {
+      "source": "specs/spectator_publication.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D8",
+      "targetTest": "tests/browser/v2-streaming-spectator.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-streaming-spectator.mjs"
+    },
+    {
+      "source": "specs/stale_prediction_flag.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13",
+      "targetTest": "tests/rollback-native/test_stale_prediction_flag.py",
+      "duePhase": "1A",
+      "rationale": "Verified directly against C rollback engine in tests/rollback-native/test_stale_prediction_flag.py"
+    },
+    {
+      "source": "specs/start_group.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant start_group exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/streaming_connection.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D8,D19",
+      "targetTest": "tests/browser/v2-streaming-reconnect.mjs",
+      "duePhase": "2",
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-streaming-reconnect.mjs"
+    },
+    {
+      "source": "specs/sync_channel_owner.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "Dedicated ordered control DataChannel per SFU session owns all control/snapshot traffic"
+    },
+    {
+      "source": "specs/sync_follow_up.qnt",
+      "sourceKind": "quint",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "No multi-recipient resync follow-up push queue"
+    },
+    {
+      "source": "specs/tick_deadlines.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_dst",
+      "adrRef": "D7,D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Protocol/state-machine invariant tick_deadlines exercised across 10,000-match DST corpus"
+    },
+    {
+      "source": "specs/training_capture_consent.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/r2-lifecycles.test.ts"
+    },
+    {
+      "source": "specs/training_capture_quality.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15",
+      "targetTest": "tests/training/test_schema_contract.py",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/training/test_schema_contract.py"
+    },
+    {
+      "source": "specs/training_consent_prompt.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/r2-lifecycles.test.ts"
+    },
+    {
+      "source": "specs/training_replay.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15",
+      "targetTest": "tests/training/test_neural_predictor.py",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/training/test_neural_predictor.py"
+    },
+    {
+      "source": "specs/training_schedule.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15,K6",
+      "targetTest": "tests/training/test_neural_predictor.py",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/training/test_neural_predictor.py"
+    },
+    {
+      "source": "specs/training_storage.qnt",
+      "sourceKind": "quint",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "Enforced by v2 backend/training test tests/worker/r2-lifecycles.test.ts"
+    },
+    {
+      "source": "web/src/catch-up.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mid-match catch-up slices eliminated; unified admission runs pre-step"
+    },
+    {
+      "source": "web/src/checkpoint-commit.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mid-match verified checkpoint commit eliminated"
+    },
+    {
+      "source": "web/src/contextual-reset-intent.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D9,D19",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "User-facing state transition verified in Phase 2 parity suite"
+    },
+    {
+      "source": "web/src/controller-mask.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/controller-mask.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/desync-capture.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D14,D16",
+      "targetTest": "tests/rollback-native/test_rb_check_frame.py",
+      "duePhase": "1A",
+      "rationale": "Confirmed-frame hash & desync notice invariant verified in native + DST tests"
+    },
+    {
+      "source": "web/src/desync-confirm.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D14,D16",
+      "targetTest": "tests/rollback-native/test_rb_check_frame.py",
+      "duePhase": "1A",
+      "rationale": "Confirmed-frame hash & desync notice invariant verified in native + DST tests"
+    },
+    {
+      "source": "web/src/desync-fields.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D14,D16",
+      "targetTest": "tests/rollback-native/test_rb_check_frame.py",
+      "duePhase": "1A",
+      "rationale": "Confirmed-frame hash & desync notice invariant verified in native + DST tests"
+    },
+    {
+      "source": "web/src/diagnostics.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D14,D16",
+      "targetTest": "tests/rollback-native/test_rb_check_frame.py",
+      "duePhase": "1A",
+      "rationale": "Confirmed-frame hash & desync notice invariant verified in native + DST tests"
+    },
+    {
+      "source": "web/src/engine-start.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/engine-start.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/flush-fit.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18",
+      "targetTest": "tests/ts/v2-wire-codec.test.ts",
+      "duePhase": "1A",
+      "rationale": "Exact binary wire / axis / framing invariant ported to literal-fixture unit + DST tests"
+    },
+    {
+      "source": "web/src/input-ask.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/input-ask.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/input-resend.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/input-resend.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/input-wire.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18",
+      "targetTest": "tests/ts/v2-wire-codec.test.ts",
+      "duePhase": "1A",
+      "rationale": "Exact binary wire / axis / framing invariant ported to literal-fixture unit + DST tests"
+    },
+    {
+      "source": "web/src/late-join-input-rule.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/late-join-input-rule.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/lockstep-wait.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/lockstep-wait.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/peer-identity.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/peer-identity.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/peer-reset.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D5,D7",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Peer reset cascade eliminated by RoomDO seatGeneration + SFU star"
+    },
+    {
+      "source": "web/src/peer-signaling.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mesh offer/answer signaling replaced by SfuAdapter + single 1v1 fast-path"
+    },
+    {
+      "source": "web/src/play/game-start.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/play/game-start.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/play/join-plan.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/play/join-plan.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/play/remap-step.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D9,D19",
+      "targetTest": "tests/browser/v2-remap-wizard.mjs",
+      "duePhase": "2",
+      "rationale": "User-facing state transition verified in Phase 2 parity suite"
+    },
+    {
+      "source": "web/src/play/rom-identity.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D9,D19",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "User-facing state transition verified in Phase 2 parity suite"
+    },
+    {
+      "source": "web/src/play/rom-transfer-step.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D9,D19",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "User-facing state transition verified in Phase 2 parity suite"
+    },
+    {
+      "source": "web/src/rb-check.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D14,D16",
+      "targetTest": "tests/rollback-native/test_rb_check_frame.py",
+      "duePhase": "1A",
+      "rationale": "Confirmed-frame hash & desync notice invariant verified in native + DST tests"
+    },
+    {
+      "source": "web/src/recovery-resync.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mid-match auto-resync eliminated"
+    },
+    {
+      "source": "web/src/rejoin.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/rejoin.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/relay-sender.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/relay-sender.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/removed-input.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/removed-input.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/reset-combo.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D9,D19",
+      "targetTest": "tests/browser/v2-resumable-transfer.mjs",
+      "duePhase": "2",
+      "rationale": "User-facing state transition verified in Phase 2 parity suite"
+    },
+    {
+      "source": "web/src/resync-request.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mid-match auto-resync request state machine eliminated"
+    },
+    {
+      "source": "web/src/rollback-tick-pacing.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/rollback-tick-pacing.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/roster.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/roster.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/runner-step.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D12,D13",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "RetroArch rAF runner replaced by Core Worker 60 Hz clock"
+    },
+    {
+      "source": "web/src/start-cohort.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/start-cohort.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/start-group.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/start-group.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/stick-axis.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18",
+      "targetTest": "tests/ts/v2-wire-codec.test.ts",
+      "duePhase": "1A",
+      "rationale": "Exact binary wire / axis / framing invariant ported to literal-fixture unit + DST tests"
+    },
+    {
+      "source": "web/src/streaming/attempt.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_dst",
+      "adrRef": "D10,D18,D20",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Pure netcode/session transition from web/src/streaming/attempt.dfy verified in 10,000-match DST suite"
+    },
+    {
+      "source": "web/src/streaming/offer-gate.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D8",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Host-to-N direct streaming offer gate replaced by SFU MediaStream fanout"
+    },
+    {
+      "source": "web/src/sync-chunk-room.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D9",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Replaced by ordered control DC resumable-transfer with bufferedAmount pacing"
+    },
+    {
+      "source": "web/src/sync-follow-up.dfy",
+      "sourceKind": "dafny",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Multi-recipient resync follow-up eliminated"
+    },
+    {
+      "source": "web/src/training-capture-rule.dfy",
+      "sourceKind": "dafny",
+      "disposition": "ported_to_worker_test",
+      "adrRef": "D15",
+      "targetTest": "tests/worker/r2-lifecycles.test.ts",
+      "duePhase": "1B",
+      "rationale": "All-player consent + withdrawal re-check enforced in R2 training lifecycle"
+    },
+    {
+      "source": "docs/netplay-invariants.md#I1-bounded-stalls",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_dst",
+      "adrRef": "D4,D10,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Every external wait has a bounded wall-clock deadline (Lockstep 5s, Disconnect grace 30s, Seal deadline 3s, Silent room 300s)"
+    },
+    {
+      "source": "docs/netplay-invariants.md#I2-clean-reconnect",
+      "sourceKind": "netplay-invariants",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D5,D17,D18",
+      "targetTest": "tests/worker/room-do.test.ts",
+      "duePhase": "1B",
+      "rationale": "RoomDO (seatGeneration, connectionId) + unified admission primitive eliminate partial per-peer reset leaks"
+    },
+    {
+      "source": "docs/netplay-invariants.md#MF6-passive-watchdog",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D12,D14",
+      "targetTest": "tests/browser/g7-hidden-tab.mjs",
+      "duePhase": "1A",
+      "rationale": "Detection-only stall telemetry retained without auto-recovery side effects"
+    },
+    {
+      "source": "docs/netplay-invariants.md#R1-runner-continuity",
+      "sourceKind": "netplay-invariants",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D12,D13",
+      "targetTest": "tests/core/g5-rollback-visual.mjs",
+      "duePhase": "1A",
+      "rationale": "RetroArch/EJS rAF runner eliminated; Core Worker owns 60 Hz clock and Path 1 vi_frame_done returns synchronously"
+    },
+    {
+      "source": "docs/netplay-invariants.md#R2-no-silent-replay-noop",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13",
+      "targetTest": "tests/rollback-native/test_ring_12_slots.py",
+      "duePhase": "1A",
+      "rationale": "Every replay frame steps synchronously through kn_host.c vi_frame_done"
+    },
+    {
+      "source": "docs/netplay-invariants.md#R3-ring-coverage",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13,D18",
+      "targetTest": "tests/rollback-native/test_ring_12_slots.py",
+      "duePhase": "1A",
+      "rationale": "12-slot full-copy split-rdram ring covers 7f edge stall + 1 endpoint + 4 confirmed headroom"
+    },
+    {
+      "source": "docs/netplay-invariants.md#R4-replay-reproduces-timeline",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D13,D14",
+      "targetTest": "tests/core/g5-rollback-visual.mjs",
+      "duePhase": "1A",
+      "rationale": "G5 proves pixel-identical framebuffers across 1,000+ forced rollbacks + G4 proves headless == rendered"
+    },
+    {
+      "source": "docs/netplay-invariants.md#R5-pre-tick-consistency",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13",
+      "targetTest": "tests/rollback-native/test_init_bounds.py",
+      "duePhase": "1A",
+      "rationale": "C rollback pre-tick return invariants verified in rollback-native"
+    },
+    {
+      "source": "docs/netplay-invariants.md#R6-audio-video-survives-restore",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_browser_test",
+      "adrRef": "D12",
+      "targetTest": "tests/browser/g8-audio-ring.mjs",
+      "duePhase": "1A",
+      "rationale": "G8 enforces 0 SAB audio ring underruns/overruns across 10-min rollback match; G5 verifies video"
+    },
+    {
+      "source": "docs/netplay-invariants.md#catch-up-after-resync",
+      "sourceKind": "netplay-invariants",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Mid-match sliced catch-up eliminated by unified pre-step admission primitive"
+    },
+    {
+      "source": "docs/netplay-invariants.md#detection-events-no-fallback",
+      "sourceKind": "netplay-invariants",
+      "disposition": "ported_to_native_test",
+      "adrRef": "D13,D14",
+      "targetTest": "tests/rollback-native/test_negative_frame_safety.py",
+      "duePhase": "1A",
+      "rationale": "Legacy true_rollback=0 fallback deleted; core traps fail loud with zero silent downgrade"
+    },
+    {
+      "source": "docs/netplay-invariants.md#recovery-delivery-obligations",
+      "sourceKind": "netplay-invariants",
+      "disposition": "eliminated_by_construction",
+      "adrRef": "D7,D14,D18",
+      "targetTest": "tests/dst/netcode-dst.test.ts",
+      "duePhase": "1A",
+      "rationale": "Per-recipient broadcast recovery queue eliminated by Star/SFU + unified admission + RoomDO sealFrame"
+    }
+  ]
+}

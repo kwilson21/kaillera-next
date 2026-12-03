@@ -1,0 +1,331 @@
+{
+  "schemaVersion": 1,
+  "paths": [
+    {
+      "path": "docs/superpowers",
+      "retirePhase": "0",
+      "reason": "Stale pre-redesign plans/specs (already pruned in PR #533; guard prevents resurrection)"
+    },
+    {
+      "path": "specs",
+      "retirePhase": "0",
+      "reason": "82 Quint specs retired in PR #533; mapped in governance/invariant-retirement-map.json"
+    },
+    {
+      "path": "LemmaScript-files.txt",
+      "retirePhase": "0",
+      "reason": "Dead LemmaScript reference"
+    },
+    {
+      "path": "server",
+      "retirePhase": "3",
+      "reason": "Live Python FastAPI + Socket.IO + Redis + log_archive.py + Pillow server replaced by worker/ + tools/training/"
+    },
+    {
+      "path": "render.yaml",
+      "retirePhase": "3",
+      "reason": "Render hosting replaced by Cloudflare Workers Paid + OpenOrange escape hatch"
+    },
+    {
+      "path": "Dockerfile",
+      "retirePhase": "3",
+      "reason": "Render Python server container retired"
+    },
+    {
+      "path": "Dockerfile.training",
+      "retirePhase": "3",
+      "reason": "Replaced by tools/training/ container & GitHub Actions workflow"
+    },
+    {
+      "path": "Dockerfile.training.dockerignore",
+      "retirePhase": "3",
+      "reason": "Replaced by tools/training/"
+    },
+    {
+      "path": "docker-compose.dev.yml",
+      "retirePhase": "3",
+      "reason": "Legacy Redis+Python dev compose replaced by wrangler dev + deploy/openorange/"
+    },
+    {
+      "path": "docker-compose.prod.yml",
+      "retirePhase": "3",
+      "reason": "Legacy Redis+Python prod compose replaced by deploy/openorange/"
+    },
+    {
+      "path": "deploy/render",
+      "retirePhase": "3",
+      "reason": "Render deployment retired"
+    },
+    {
+      "path": "deploy/vps",
+      "retirePhase": "3",
+      "reason": "Legacy VPS compose retired in favor of deploy/openorange/"
+    },
+    {
+      "path": "deploy/static/worker.js",
+      "retirePhase": "3",
+      "reason": "Landing proxy Worker replaced by unified worker/ with run_worker_first"
+    },
+    {
+      "path": "deploy/static/README.md",
+      "retirePhase": "3",
+      "reason": "Landing proxy Worker retired"
+    },
+    {
+      "path": "wrangler.landing.jsonc",
+      "retirePhase": "3",
+      "reason": "Replaced by unified worker/wrangler.jsonc"
+    },
+    {
+      "path": "build",
+      "retirePhase": "3",
+      "reason": "Legacy EmulatorJS/RetroArch/Asyncify/taint-map builder replaced by core/"
+    },
+    {
+      "path": "web/static/ejs",
+      "retirePhase": "3",
+      "reason": "EmulatorJS + RetroArch cores retired (K3 requires G1-G5 pass before deletion)"
+    },
+    {
+      "path": "web/static/ejs-loader.js",
+      "retirePhase": "3",
+      "reason": "EmulatorJS loader retired"
+    },
+    {
+      "path": "web/static/core-redirector.js",
+      "retirePhase": "3",
+      "reason": "EmulatorJS global interceptor retired"
+    },
+    {
+      "path": "web/static/socket.io.min.js",
+      "retirePhase": "3",
+      "reason": "Socket.IO client retired"
+    },
+    {
+      "path": "web/static/netplay-rollback.js",
+      "retirePhase": "3",
+      "reason": "21k-LOC v1 monolith replaced by web/netcode/ + web/transport/"
+    },
+    {
+      "path": "web/static/netplay-streaming.js",
+      "retirePhase": "3",
+      "reason": "v1 streaming WebRTC stack replaced by unified SfuAdapter"
+    },
+    {
+      "path": "web/static/play.js",
+      "retirePhase": "3",
+      "reason": "6k-LOC v1 monolith replaced by pure ESM web/play/"
+    },
+    {
+      "path": "web/static/demo.js",
+      "retirePhase": "3",
+      "reason": "v1 demo IIFE replaced by pure ESM web/demo/"
+    },
+    {
+      "path": "web/static/admin.js",
+      "retirePhase": "3",
+      "reason": "v1 admin script replaced by pure ESM web/admin/"
+    },
+    {
+      "path": "web/static/rollback-tick-worker.js",
+      "retirePhase": "3",
+      "reason": "Replaced by Core Worker owned 60 Hz clock"
+    },
+    {
+      "path": "web/static/kn-audio.js",
+      "retirePhase": "3",
+      "reason": "Replaced by SAB AudioWorklet pipeline"
+    },
+    {
+      "path": "web/static/kn-capture.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM capture module"
+    },
+    {
+      "path": "web/static/controller-settings.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/ui/controller-settings/"
+    },
+    {
+      "path": "web/static/virtual-gamepad.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/ui/virtual-gamepad/"
+    },
+    {
+      "path": "web/static/switch2-usb.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/input/switch2-usb.ts"
+    },
+    {
+      "path": "web/static/ssb64-menu-autopilot.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/demo/menu-autopilot.ts"
+    },
+    {
+      "path": "web/static/rollback-timeline.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/demo/timeline.ts"
+    },
+    {
+      "path": "web/static/fake-peer.js",
+      "retirePhase": "3",
+      "reason": "Replaced by LocalFakeTransport"
+    },
+    {
+      "path": "web/static/feedback.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/ui/feedback.ts"
+    },
+    {
+      "path": "web/static/version.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/site/version.ts"
+    },
+    {
+      "path": "web/static/version-guard.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/site/version-guard.ts"
+    },
+    {
+      "path": "web/static/api-sandbox.js",
+      "retirePhase": "3",
+      "reason": "Replaced by pure ESM web/admin/api-sandbox.ts"
+    },
+    {
+      "path": "web/static/audio-worklet-processor.js",
+      "retirePhase": "3",
+      "reason": "Replaced by web/audio/sab-audio-worklet.ts"
+    },
+    {
+      "path": "web/static/vendor/fflate.min.js",
+      "retirePhase": "3",
+      "reason": "Replaced by npm fflate ESM bundle"
+    },
+    {
+      "path": "web/src",
+      "retirePhase": "3",
+      "reason": "Legacy IIFE TS bundle tree (window.KNCore/KNState/KNSite) replaced by flat pure-ESM web/ + shared/"
+    },
+    {
+      "path": "scripts/gen_protocol.py",
+      "retirePhase": "3",
+      "reason": "Python payloads.py codegen replaced by shared/protocol/ Zod v4 SSoT"
+    },
+    {
+      "path": "scripts/build_landing.py",
+      "retirePhase": "3",
+      "reason": "Landing Worker Python builder replaced by unified esbuild + wrangler"
+    },
+    {
+      "path": "scripts/generate_og_cards.py",
+      "retirePhase": "3",
+      "reason": "Pillow OG card script retired"
+    },
+    {
+      "path": "scripts/browser_shard.py",
+      "retirePhase": "3",
+      "reason": "Legacy pytest browser sharder retired with Python tests"
+    },
+    {
+      "path": "scripts/pytest_browser_shard.py",
+      "retirePhase": "3",
+      "reason": "Legacy pytest browser sharder retired with Python tests"
+    },
+    {
+      "path": "scripts/web_bundles.py",
+      "retirePhase": "3",
+      "reason": "Legacy Python bundle helper retired"
+    },
+    {
+      "path": "tests/conftest.py",
+      "retirePhase": "3",
+      "reason": "Legacy Python server pytest suite retired"
+    },
+    {
+      "path": "tests/db_test_support.py",
+      "retirePhase": "3",
+      "reason": "Legacy Python DB test support retired"
+    },
+    {
+      "path": "tests/netplay_steps.py",
+      "retirePhase": "3",
+      "reason": "Legacy Python Playwright helpers retired"
+    }
+  ],
+  "workflows": [
+    {
+      "file": ".github/workflows/refresh-neural-predictor.yml",
+      "action": "migrate_off_server",
+      "duePhase": "1B",
+      "forbiddenPattern": "--directory server|server/config/neural_predictor_model\\.json"
+    },
+    {
+      "file": ".github/workflows/version-bump.yml",
+      "action": "migrate_off_render_and_landing_worker",
+      "duePhase": "3",
+      "forbiddenPattern": "RENDER_DEPLOY_HOOK_URL|wrangler\\.landing\\.jsonc|build_landing\\.py"
+    },
+    {
+      "file": ".github/workflows/lint.yml",
+      "action": "remove_python_server_unit_and_docker",
+      "duePhase": "3",
+      "forbiddenPattern": "server/uv\\.lock|protocol:check|docker build -t kaillera-next:ci"
+    },
+    {
+      "file": ".github/workflows/browser.yml",
+      "action": "remove_python_server_playwright",
+      "duePhase": "3",
+      "forbiddenPattern": "kaillera-server|pytest_browser_shard"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "SYM-TAINT-MAP",
+      "retirePhase": "3",
+      "files": ["core"],
+      "extensions": [".c", ".h"],
+      "forbiddenRegex": "KN_TAINT_BLOCKS|gliden64-rdram-taint|mupen64plus-rsp-taint",
+      "reason": "Taint map retired in favor of full-copy 12-slot split-rdram ring"
+    },
+    {
+      "id": "SYM-DEAD-DELTA-SPARSE",
+      "retirePhase": "3",
+      "files": ["core"],
+      "extensions": [".c", ".h"],
+      "forbiddenRegex": "delta_restore_enabled|delta_save_sparse_enabled|reconstructed_slot_buf",
+      "reason": "Dead delta/sparse/overflow paths deleted from kn_rollback.c"
+    },
+    {
+      "id": "SYM-LEGACY-TRUE-ROLLBACK-ZERO",
+      "retirePhase": "3",
+      "files": ["core"],
+      "extensions": [".c", ".h"],
+      "forbiddenRegex": "kn_set_true_rollback|true_rollback\\s*==\\s*0",
+      "reason": "Legacy true_rollback=0 path deleted from kn_rollback.c"
+    },
+    {
+      "id": "SYM-ASYNCIFY",
+      "retirePhase": "3",
+      "files": ["core"],
+      "extensions": [".c", ".h", ".sh"],
+      "forbiddenRegex": "ASYNCIFY|--asyncify",
+      "reason": "Asyncify eliminated via Path 1 vi_frame_done"
+    },
+    {
+      "id": "SYM-WINDOW-GLOBALS",
+      "retirePhase": "3",
+      "files": ["web"],
+      "extensions": [".ts", ".js", ".mjs"],
+      "forbiddenRegex": "window\\.(KNCore|KNState|KNSite|KNShared|KNRoom|EJS_|kn_)",
+      "reason": "All window.* globals retired in pure ESM v2"
+    },
+    {
+      "id": "SYM-LEGACY-IIFE-REFS",
+      "retirePhase": "0",
+      "files": ["AGENTS.md", "CLAUDE.md"],
+      "extensions": [".md"],
+      "forbiddenRegex": "payloads\\.py|plain scripts in `web/static/` use IIFEs|window\\.KNCore",
+      "reason": "K5: Remove legacy IIFE/payloads.py mandates from agent instructions"
+    }
+  ]
+}

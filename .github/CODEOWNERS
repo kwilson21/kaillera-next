@@ -1,0 +1,8 @@
+# Owner-locked architecture, governance ledgers, CI workflows, and dependency allowlist (ADR v3.1 K1).
+# Normal application/test code merges on green without owner review.
+/docs/adr.md @kwilson21
+/governance/*.json @kwilson21
+/.github/workflows/ @kwilson21
+/.github/CODEOWNERS @kwilson21
+/package.json @kwilson21
+/package-lock.json @kwilson21

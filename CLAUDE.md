@@ -1,39 +1,48 @@
-# kaillera-next
+# `kaillera-next` Agent Instructions (`CLAUDE.md`)
 
-Browser-based N64 netplay (SSB64 & Smash Remix) built on EmulatorJS (`mupen64plus-next` patched WASM core), WebRTC P2P data/media channels, and a Python FastAPI + Socket.IO signaling server.
+> [!IMPORTANT]
+> **Active Redesign Phase:** `0` *(must match `activePhase` in `governance/gates.json` — verified by CI K5).*
+> **Locked Architecture:** [docs/adr.md](docs/adr.md) (ADR v3.1). Code, schemas, and executable tests are the Single Source of Truth for what the system does; `docs/adr.md` records locked decisions and why.
 
-## Architecture
+## Architecture Overview (Transitioning from V1 to V2)
 
-- **`server/src/`** — Python FastAPI + python-socketio + uvloop signaling/room server (`:27888`). Ephemeral rooms in memory (optional Redis via `state.py`); persistent diagnostics, session logs, feedback, and retention in SQLite or Cloudflare D1 (`db.py`, `dbbackend/`, `migrations/`, `blobstore.py`).
-- **`web/`** — Static HTML pages (`index.html`, `join.html`, `play.html`, `demo.html`, `admin.html`, `privacy.html`, `error.html`), plain JS engines in `web/static/` (`netplay-rollback.js`, `netplay-streaming.js`, `play.js`, `demo.js`, `admin.js`), and strict TypeScript modules in `web/src/` bundled via `esbuild` into `web/static/dist/*.js` (gitignored; exposed as `window.KNCore`, `window.KNState`, `window.KNSite`, etc.).
-- **`build/`** — Patched `mupen64plus-next` WASM core build (`build.sh`, SoftFloat FPU, C rollback engine in `build/kn_rollback/`).
-- **`deploy/`** — Render, VPS, and Cloudflare landing Worker (`deploy/static/worker.js`, `wrangler.landing.jsonc`).
+- **Governance & Ledgers (`governance/`):** Owner-locked `gates.json`, `contracts.json`, `retire.json`, `design-matrix.json`, and `invariant-retirement-map.json` drive every phase boundary and CI check.
+- **V2 Target Layout (Phases 1A–3):** Flat pure-ESM layout across `shared/` (Zod v4 + binary wire codec), `core/` (C11 `kn_host.c` + `kn_rollback.c` 12-slot full-copy ring + `SoftFloat 3e`, zero RetroArch/Asyncify/EmulatorJS), `worker/` (Cloudflare Workers Paid + `RoomDO`/`LobbyDO` + Hono + Zod v4 + Drizzle D1/DO SQLite + R2 3-lifecycle storage + SFU), `web/` (pure ESM client, zero `window.*` globals, Hybrid SAB Worker + `AudioWorklet`), and `tools/training/` (isolated offline Python ML validated via `z.toJSONSchema()`).
+- **Frozen V1 Production (Retired in Phase 3):** `server/`, `build/`, `deploy/static/worker.js`, `web/static/*.js`, and `web/src/` remain frozen until `v1` rooms drain to zero after Phase 2 cutover. Any edit to frozen v1 monoliths requires the `v1-fix` PR label (K3).
+
+## Non-Negotiable Rules (ADR v3.1 K1–K6)
+
+1. **Stop on Red Ledger or Failed Gate:** Treat every decision, threshold, and exit gate in `docs/adr.md` and `governance/gates.json` as immutable. **If any measurement, ledger check, or exit gate fails, stop immediately and return the decision to the owner (`@kwilson21`)** — never bypass, weaken, delete a test, or self-authorize a fallback.
+2. **Owner-Locked Paths (K1):** `.github/CODEOWNERS` requires owner review on `docs/adr.md`, `governance/*.json`, `.github/workflows/`, `package.json`, `package-lock.json`, and `.github/CODEOWNERS`. Never add npm dependencies outside the allowlist in `governance/gates.json`.
+3. **Path Guards (K3):**
+   - **No Encore work before completion:** Encore UI, 7-slot FIFO queue, lobby/room chat UI, and Smash Remix Encore ROM patch are strictly blocked until `activePhase === "complete"` (see [docs/encore.md](docs/encore.md)).
+   - **Frozen v1 monoliths:** Do not edit frozen v1 files (`web/static/netplay-rollback.js`, `web/static/netplay-streaming.js`, `web/static/play.js`, `server/src/**`, `build/**`) unless the PR explicitly carries the `v1-fix` label.
+   - **EmulatorJS deletion gate:** Deleting `web/static/ejs/**` is blocked until gates `G1`–`G5` are `"pass"` in `governance/gates.json`.
+4. **Zero Silent Skips & Negative Controls (K4):** Required ROM and secret suites fail red when `KN_ROM` or secrets are missing — never skip green. Every major gate ships a seeded negative-control mutant proving the test turns red on a bug. Self-hosted Mac ROM runner jobs run strictly on branches of this repository (never fork PRs).
+5. **V2 Code Architecture & Boundaries (D11, D20):**
+   - Pure ES Modules, strict TypeScript 7, zero `window.*` globals, zero explicit `any` in v2 paths.
+   - Named import boundaries enforced by CI (`npm run boundaries:check`): `shared/` imports zero browser/provider code; `web/netcode/` imports zero DOM; `worker/domain/` imports zero Hono/CF bindings.
+   - No non-test source file >500 LOC outside the frozen `loc500Allowlist` in `governance/gates.json`.
+6. **Netplay & Determinism Invariants:**
+   - Exact stick matching (zero stick tolerance); no mid-match auto-resync (non-blocking notice + opt-in manual resync only).
+   - Fixed input delay per attempt (`MIN_DELAY=1`, `MAX_DELAY=12`, solo=`0`); 12-slot full-copy `split-rdram` ring.
+   - Real two-player ROM verification (`tests/rb-two-player.mjs` on Mac ROM runner) runs automatically when netplay/core paths change.
+7. **Scheduled-Job Health (K6):** Keep scheduled job health stamps (`governance/job-health/*.json`) green; PRs fail if any active scheduled job failed or is overdue.
 
 ## Commands
 
 ```bash
-just serve          # Start local server (HTTP, no Redis) at http://localhost:27888
-just dev            # Start Redis + server
-just build          # Typecheck + TS tests + build web/static/dist/*.js bundles
-just fmt            # Format Python (ruff) + JS/TS/CSS/HTML/JSON/YAML (oxfmt)
-just lint           # Lint Python (ruff) + JS/TS (oxlint) + format check (oxfmt)
-just test-unit      # Run server Python unit tests (non-Playwright)
-npm run protocol    # Regenerate web/src/protocol.gen.ts from server/src/api/payloads.py
-just two-player-test rom=/path/to/ssb64.z64   # Real 2-player rollback verification
+npm run gov:check            # K2 governance ledgers (gates, contracts, retire, allowlists, 500-LOC, invariant map)
+npm run design-matrix:check  # Axiomatic design-matrix SCC & import-boundary citation check
+npm run boundaries:check     # D20 import-graph boundaries, zero window.* & zero explicit any in v2
+npm run sql:check            # D4 portable SQL subset check
+npm run instructions:check   # K5 AGENTS.md <-> CLAUDE.md <-> governance/gates.json sync check
+npm run jobs:check           # K6 scheduled-job health check
+npm run check                # Format, lint (oxlint + anti-slop), typecheck, TS unit tests, build
+just serve                   # Frozen v1 local server (http://localhost:27888)
+just test-unit               # Frozen v1 server Python unit tests
 ```
 
-Server unit tests: `just test-unit` (runs `scripts/browser_shard.py --unit` with `--noconftest -p no:playwright`).
-TS tests: `npm run test:ts`.
+## Instruction Sync Rule (K5)
 
-## Critical Rules & Invariants
-
-1. **Always build bundles after editing `web/src/`:** `web/static/dist/*.js` is gitignored. Run `npm run build` after fresh checkout or `web/src/` edits before starting the server or running browser tests.
-2. **Netplay invariants ([docs/netplay-invariants.md](docs/netplay-invariants.md)):**
-   - **I1 (No stall without a timeout):** Every tick-loop early-return waiting on external events must have a wall-clock deadline and recovery action.
-   - **I2 (Reconnect starts clean):** All per-peer cleanup routes through `resetPeerState(slot, reason)`.
-   - **R1–R6 (Rollback integrity):** Never tolerate prediction mismatches (exact stick matching; jitter is filtered at source via `KNShared.createStickDeadband`) and never auto-resync mid-match on invariant failures — fix root causes.
-   - **Tick watchdog (`TICK-STUCK`):** Detection-only by design; do not add auto-recovery actions to it.
-3. **Real two-player verification for netplay changes:** Any change touching the tick loop, sync, input, or WASM core must pass `tests/rb-two-player.mjs` with `JITTER=20`. Do not edit served files while a browser test is running (`version-guard.js` reloads pages on change).
-4. **Core artifacts ship together:** `mupen64plus_next-wasm.data` and standalone `mupen64plus_next_libretro.{js,wasm}` must come from the same build.
-5. **Frontend conventions:** `web/src/` uses strict TypeScript (`npm run protocol:check` keeps `protocol.gen.ts` synced with `server/src/api/payloads.py`). Plain scripts in `web/static/` use IIFEs + `window.*` globals (no ES modules — EmulatorJS patches browser globals).
-6. **Versioning & deploy:** PRs are squash-merged using [conventional commits](https://www.conventionalcommits.org/) (`feat:` → minor, `fix:` → patch). Verified batches ship via `.github/workflows/version-bump.yml` (Tuesday schedule or manual dispatch), which bumps version/changelog, deploys Render, and deploys the Cloudflare landing Worker.
+`AGENTS.md` and `CLAUDE.md` must stay in sync with `docs/adr.md` and `governance/gates.json` (`activePhase`). Always update both files together when advancing phases.

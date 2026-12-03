@@ -1,0 +1,110 @@
+name: Mac ROM Runner (K3/K4)
+
+on:
+  push:
+    branches: [main]
+  merge_group:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: detect-netplay-paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      netplay_touched: ${{ steps.guard.outputs.netplay_touched }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Check whether netplay or core paths changed
+        id: guard
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-path-guards.ts --base origin/main --github-output "$GITHUB_OUTPUT"
+          else
+            echo "netplay_touched=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # K4 security rule: self-hosted Mac runner runs STRICTLY on branches of this
+  # repository — NEVER on fork PRs. If the Mac runner is offline, this job
+  # stays queued/pending (never silently green).
+  rom-two-player:
+    name: mac-rom-runner
+    needs: detect
+    if: >-
+      needs.detect.outputs.netplay_touched == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, ARM64, rom-runner]
+    timeout-minutes: 25
+    env:
+      KN_REQUIRE_ROM: '1'
+      KN_TEST_PORT: '27888'
+      DISABLE_RATE_LIMIT: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify KN_ROM is provisioned (K4 zero silent skips)
+        run: |
+          if [ -z "${KN_ROM:-}" ] || [ ! -f "${KN_ROM}" ]; then
+            echo "::error::KN_ROM is missing or unreadable on Mac ROM runner (K4 forbids silent skips)."
+            exit 1
+          fi
+      - name: Install locked Node & Python deps and build bundles
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          uv sync --directory server --frozen --extra dev
+      - name: Start local server for two-player verification
+        run: |
+          cd server
+          DISABLE_HTTPS=1 PORT="$KN_TEST_PORT" DB_PATH="$RUNNER_TEMP/kn-rom.db" \
+            nohup uv run --frozen kaillera-server > "$RUNNER_TEMP/server.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf "http://localhost:$KN_TEST_PORT/health" > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::Server did not start within 60s"
+          exit 1
+      - name: Run 2-player real ROM verification (JITTER=20)
+        run: JITTER=20 node tests/rb-two-player.mjs
+      - name: K4 negative-control mutant (DESYNC_GUEST=1 must detect injected RDRAM corruption)
+        run: JITTER=20 DESYNC_GUEST=1 node tests/rb-two-player.mjs
+
+  # Always-reporting gate job required by GitHub branch ruleset:
+  # - Passes when netplay paths were untouched.
+  # - Fails if a fork PR touches netplay paths (never runs self-hosted on forks).
+  # - Mirrors rom-two-player conclusion (stays pending if Mac is offline).
+  rom-runner-gate:
+    name: rom-runner-gate
+    needs: [detect, rom-two-player]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate Mac ROM runner requirement
+        run: |
+          if [ "${{ needs.detect.outputs.netplay_touched }}" != "true" ]; then
+            echo "Netplay/core paths untouched; Mac ROM runner not required."
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "::error::Fork PR touched netplay/core paths; self-hosted Mac ROM runner is forbidden on fork PRs (K4)."
+            exit 1
+          fi
+          if [ "${{ needs.rom-two-player.result }}" != "success" ]; then
+            echo "::error::Mac ROM runner result was '${{ needs.rom-two-player.result }}' (required: success)."
+            exit 1
+          fi
+          echo "Mac ROM runner passed."

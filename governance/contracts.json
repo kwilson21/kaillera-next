@@ -1,0 +1,340 @@
+{
+  "schemaVersion": 1,
+  "contracts": [
+    {
+      "id": "C-CORE-ABI",
+      "adrRef": "D13",
+      "description": "Pluggable C11 core ABI links against mupen64plus-libretro-nx, fake_core.c, and null-video target",
+      "duePhase": "1A",
+      "kind": "native",
+      "testFiles": ["tests/rollback-native/build_native.sh", "tests/core/test_null_video_build.mjs"],
+      "negativeControl": "tests/core/g4-null-video-parity.mutant.mjs",
+      "status": "pending"
+    },
+    {
+      "id": "C-RING-12-SLOTS",
+      "adrRef": "D13,D18",
+      "description": "12-slot full-copy split-rdram ring (~102 MiB) covers 7 emulated-frame edge stall + 1 endpoint save + 4 confirmed headroom; MAX_DELAY=12; fixed delay per attempt",
+      "duePhase": "1A",
+      "kind": "native",
+      "testFiles": ["tests/rollback-native/test_init_bounds.py", "tests/rollback-native/test_ring_12_slots.py"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PREDICTOR-DEFAULT-ON",
+      "adrRef": "D15",
+      "description": "Neural input predictor ON by default behind kn_predict_input() using committed/R2 weights",
+      "duePhase": "1A",
+      "kind": "unit",
+      "testFiles": ["tests/core/neural-predictor-default.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-TELEMETRY-CONFIRMED",
+      "adrRef": "D6",
+      "description": "RAM watch table keyed by verified ROM SHA-256 and scene_curr; published strictly from confirmed history; unknown ROMs run normally",
+      "duePhase": "1A",
+      "kind": "unit",
+      "testFiles": ["tests/ts/v2-telemetry-confirmed.test.ts", "tests/hash-golden/test_hash_registry.py"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-AUDIO-SPSC-SAB",
+      "adrRef": "D12",
+      "description": "Lock-free SPSC SAB ring Core Worker -> AudioWorklet; step audio during replay, suppress SAB writes during replay, flush on attempt change, zero underruns/overruns (G8)",
+      "duePhase": "1A",
+      "kind": "browser",
+      "testFiles": ["tests/browser/g8-audio-ring.mjs"],
+      "negativeControl": "tests/browser/g8-audio-ring.mutant.mjs",
+      "status": "pending"
+    },
+    {
+      "id": "C-INPUT-LATCH-SEQLOCK",
+      "adrRef": "D12",
+      "description": "Atomic seqlock + latched button-press bitmask (heldMask | latchedPressMask) cleared via Atomics.exchange on forward consume and on blur/attempt change",
+      "duePhase": "1A",
+      "kind": "unit",
+      "testFiles": ["tests/ts/v2-input-sab.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-WIRE-CODEC-FIXTURES",
+      "adrRef": "D10",
+      "description": "Zod v4 JSON + DataView Bit-Packed+RLE binary codec with literal byte fixtures for extrema, multi-player, truncation, bad versions, bounded decode failure",
+      "duePhase": "1A",
+      "kind": "unit",
+      "testFiles": ["tests/ts/v2-wire-codec.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-DST-10K",
+      "adrRef": "D20",
+      "description": ">=10,000 matches in <5s, >=300f/match covering loss, jitter, reconnect, late join, dual-path switch, solo->2P, sealFrame, historical counterexamples",
+      "duePhase": "1A",
+      "kind": "dst",
+      "testFiles": ["tests/dst/netcode-dst.test.ts"],
+      "negativeControl": "tests/dst/mutant-check.test.ts",
+      "status": "pending"
+    },
+    {
+      "id": "C-DEMO-LAB",
+      "adrRef": "D6,D19",
+      "description": "Rewired /demo.html with ring seek-to-frame lab, raw live RAM inspection, menu-autopilot, strict CSP",
+      "duePhase": "1A",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-demo-lab.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-ROOMDO-AUTHORITY",
+      "adrRef": "D5,D18",
+      "description": "RoomDO sole authoritative writer for seats, roomOwnerId vs matchHostSlot, immutable attemptId, result settlement, sealFrame (3s deadline), (seatGeneration, connectionId) stale-close immunity",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/room-do.test.ts", "tests/worker/seal-frame.test.ts"],
+      "negativeControl": "tests/worker/room-do.mutant.test.ts",
+      "status": "pending"
+    },
+    {
+      "id": "C-LOBBYDO-REPUBLISH",
+      "adrRef": "D5,D10",
+      "description": "Monotonically versioned roomVersion++ views pushed to LobbyDO; republish after LobbyDO restart; GET /list schema compatibility",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/lobby-do.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-HEADERS-COOP-COEP-CSP",
+      "adrRef": "D3,D17",
+      "description": "run_worker_first applies COOP/COEP/strict CSP (no unsafe-eval/unsafe-inline, wasm-unsafe-eval only) to /play.html, /demo.html, workers; landing /, /join, /privacy free of COEP",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/headers-csp.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-SECURITY-TOKENS-AUTH",
+      "adrRef": "D17",
+      "description": "Split TOKEN_SIGNING_SECRET & IP_HASH_SALT (>=32B fail-closed prod), HMAC reconnectToken, idempotent uploadToken rejected on seat change/attempt close, WS Origin check, Bearer ADMIN_KEY constant-time + lockout, NFKC+bidi sanitize",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/security.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-DB-PORTABLE-AND-UPGRADE",
+      "adrRef": "D4",
+      "description": "Drizzle D1 + DO SQLite blockConcurrencyWhile (<30s) lazy upgrade, portable SQL subset check, D1 schema_migrations adoption runbook verified on DB copy",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/db-migrations.test.ts", "tests/worker/d1-adopt-copy.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-R2-3-LIFECYCLES-RETENTION",
+      "adrRef": "D15,D16",
+      "description": "diagnostics/ (7d/180d, never ML), training/ (all-player consent + withdrawal re-check), shared/ (30d, cold-boot only), session save bytes co-uploaded, delete R2 BEFORE D1 + retry queue + orphan sweep",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/r2-lifecycles.test.ts", "tests/worker/retention-delete-order.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-OG-PREVIEW-GATE",
+      "adrRef": "D16",
+      "description": "Host-rendered OG preview JPEGs enforce listed && !password && captureAllowed at upload AND serve with generic card fallback",
+      "duePhase": "1B",
+      "kind": "worker",
+      "testFiles": ["tests/worker/og-preview-privacy.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-ORANGE-SMOKE",
+      "adrRef": "D2",
+      "description": "Pinned-SHA OpenOrange + LiveKit Docker Compose smoke passes full room/match/SFU lifecycle in CI",
+      "duePhase": "1B",
+      "kind": "integration",
+      "testFiles": ["tests/integration/orange-smoke.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-TRAINING-OFFLINE-SCHEMA",
+      "adrRef": "D15",
+      "description": "tools/training/ isolated Python training validated via z.toJSONSchema(); Monday weights refresh runs off server/ and updates K6 health",
+      "duePhase": "1B",
+      "kind": "unit",
+      "testFiles": ["tests/training/test_schema_contract.py", "tests/training/test_neural_predictor.py"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-LIVEKIT-LAZY-SPLIT",
+      "adrRef": "D7",
+      "description": "livekit-client is lazy code-split dynamic import ONLY when sfuProvider === 'livekit', verified by tests/bundle-check.mjs",
+      "duePhase": "2",
+      "kind": "unit",
+      "testFiles": ["tests/bundle-check.test.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-MODES-RB-LS-STREAM",
+      "adrRef": "D8,D10,D14",
+      "description": "All 3 modes functional: 2P/4P Rollback (5-min Chrome<->WebKit<->Firefox 0-mismatch), Lockstep (5s absent-peer bound), Streaming (unified SFU MediaStream video+audio + separate watcher vs player permissions)",
+      "duePhase": "2",
+      "kind": "mac_runner",
+      "testFiles": [
+        "tests/browser/v2-cross-engine-5min.mjs",
+        "tests/browser/v2-4p-rollback.mjs",
+        "tests/browser/v2-lockstep.mjs",
+        "tests/browser/v2-streaming-spectator.mjs"
+      ],
+      "negativeControl": "tests/browser/v2-cross-engine-5min.mutant.mjs",
+      "status": "pending"
+    },
+    {
+      "id": "C-DUAL-PATH-AND-PRIVACY",
+      "adrRef": "D7",
+      "description": "1v1 direct P2P fast-path opens only after both peers resolve SFU-only preference; fallback to SFU on ICE fail, network change, 3rd player join, or opt-in",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-dual-path.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-UNIFIED-ADMISSION",
+      "adrRef": "D14,D18",
+      "description": "Single admission primitive covers late join, reconnect within 30s grace, frozen-tab return, solo->2P, and host ephemeral session-save cold boot (never flushed to personal IDB)",
+      "duePhase": "2",
+      "kind": "mac_runner",
+      "testFiles": ["tests/browser/v2-unified-admission.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-RESUMABLE-TRANSFERS",
+      "adrRef": "D9",
+      "description": "Self-hosted ROM sharing (disabled in prod) & large snapshots over control DC with bufferedAmount backpressure, cancel on ROM change, resume on disconnect",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-resumable-transfer.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-VGP-AND-DESIGN",
+      "adrRef": "D19",
+      "description": "Virtual Gamepad + VGP design mode (layout persistence + edit input isolation)",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-vgp-design-mode.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-REMAP-WIZARD",
+      "adrRef": "D19",
+      "description": "Controller Remap Wizard survives page reload",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-remap-wizard.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-SWITCH2-USB",
+      "adrRef": "D19",
+      "description": "Switch 2 Pro WebUSB controller support (unit + manual hardware entry in gates.json)",
+      "duePhase": "2",
+      "kind": "unit_plus_manual",
+      "testFiles": ["tests/ts/v2-switch2-usb.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-EASTER-EGGS",
+      "adrRef": "D19",
+      "description": "Kaillera Easter eggs preserved in v2 UI",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-easter-eggs.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-STREAMING-RECONNECT",
+      "adrRef": "D19",
+      "description": "Real streaming guest reconnect preserves slot and resumes video+audio+input",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-streaming-reconnect.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-MATCH-SAVE-2MIN",
+      "adrRef": "D18,D19",
+      "description": "2-minute match-save return from homepage restores fight cleanly",
+      "duePhase": "2",
+      "kind": "mac_runner",
+      "testFiles": ["tests/browser/v2-match-save-return.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-JOIN-INVITES",
+      "adrRef": "D19",
+      "description": "Legacy /join?room= invite links route cleanly to v1 or v2 rooms",
+      "duePhase": "2",
+      "kind": "browser",
+      "testFiles": ["tests/browser/v2-join-invites.mjs"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-PARITY-NETSIM-DEV",
+      "adrRef": "D19",
+      "description": "Extracted dev _knNetsim transport wrapper (strictly opt-in/dev, zero window.* pollution in prod)",
+      "duePhase": "2",
+      "kind": "unit",
+      "testFiles": ["tests/ts/v2-netsim-wrapper.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-CUTOVER-DRAIN-REVERT-COEXIST",
+      "adrRef": "D4,D5",
+      "description": "v1/v2 room routing flag, live v1 drain drill, instant revert-routing drill, DO V/V+1 deferred-update coexistence",
+      "duePhase": "2",
+      "kind": "integration",
+      "testFiles": ["tests/integration/v2-cutover-drain-revert.mjs", "tests/worker/do-version-coexistence.test.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    },
+    {
+      "id": "C-ZERO-WINDOW-GLOBALS",
+      "adrRef": "D11,D20",
+      "description": "Zero window.* globals across all v2 web/ modules (and entire web/ after Phase 3)",
+      "duePhase": "2",
+      "kind": "static",
+      "testFiles": ["scripts/check-import-boundaries.ts"],
+      "negativeControl": null,
+      "status": "pending"
+    }
+  ]
+}
