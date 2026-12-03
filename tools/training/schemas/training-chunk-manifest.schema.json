@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "number",
+      "const": 2
+    },
+    "matchId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "attemptId": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "segment": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "slot": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "romSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "contributorIds": {
+      "minItems": 1,
+      "maxItems": 4,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    },
+    "samples": {
+      "minItems": 1,
+      "maxItems": 36000,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3
+          },
+          "frame": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "input": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              {
+                "type": "integer",
+                "minimum": -128,
+                "maximum": 127
+              },
+              {
+                "type": "integer",
+                "minimum": -128,
+                "maximum": 127
+              },
+              {
+                "type": "integer",
+                "minimum": -128,
+                "maximum": 127
+              },
+              {
+                "type": "integer",
+                "minimum": -128,
+                "maximum": 127
+              }
+            ],
+            "items": false,
+            "minItems": 5,
+            "maxItems": 5
+          },
+          "receivedAtMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "emulatedFrameAtArrival": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "required": ["slot", "frame", "input", "receivedAtMs", "emulatedFrameAtArrival"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["schemaVersion", "matchId", "attemptId", "segment", "slot", "romSha256", "contributorIds", "samples"],
+  "additionalProperties": false
+}
