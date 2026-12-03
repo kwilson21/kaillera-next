@@ -69,14 +69,34 @@ typedef struct {
   uint32_t session_save_size;
 } kn_host_ctx_t;
 
+static int kn_host_replay_depth = 0;
+static bool kn_host_fb_rdram_copy = false;
+static int16_t kn_host_input_state[4][24];
+size_t kn_rdram_offset_in_state = 0u;
+int kn_deterministic_mode = 0;
+int16_t kn_audio_buffer[48000 * 2];
+int kn_audio_sample_count = 0;
+int kn_audio_rate = 44100;
+
+int kn_get_replay_depth(void) {
+  return kn_host_replay_depth;
+}
+
+void simulate_input(int user, int key, int down) {
+  if (user < 0 || user >= 4 || key < 0 || key >= 24) return;
+  kn_host_input_state[user][key] = (int16_t)down;
+}
+
 static int host_step_frame(void *raw_ctx, bool headless) {
   kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
   if (!ctx) return -1;
   ctx->headless = headless;
+  kn_host_replay_depth = headless ? 1 : 0;
 #ifdef KN_LIBRETRO_LINKED
   kn_set_headless(headless ? 1 : 0);
   retro_run(); /* Path 1: returns synchronously on vi_frame_done (zero Asyncify). */
 #endif
+  kn_host_replay_depth = 0;
   return 0;
 }
 
@@ -213,6 +233,7 @@ static void host_set_fb_rdram_copy(void *raw_ctx, bool enabled) {
   kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
   if (!ctx) return;
   ctx->fb_rdram_copy_enabled = enabled;
+  kn_host_fb_rdram_copy = enabled;
 #ifdef KN_LIBRETRO_LINKED
   kn_set_fb_rdram_copy(enabled ? 1 : 0);
 #endif
@@ -290,9 +311,25 @@ static kn_core_vtbl_t kn_host_singleton_vtbl;
 static bool kn_host_singleton_active = false;
 
 #ifdef KN_LIBRETRO_LINKED
+typedef struct {
+  const char *key;
+  const char *value;
+} retro_variable_t;
+
 static bool host_retro_env(unsigned cmd, void *data) {
-  (void)cmd;
-  (void)data;
+  if (cmd == 15u && data != NULL) { /* RETRO_ENVIRONMENT_GET_VARIABLE */
+    retro_variable_t *var = (retro_variable_t *)data;
+    if (var->key != NULL) {
+      if (strstr(var->key, "EnableCopyColorToRDRAM") != NULL) {
+        var->value = kn_host_fb_rdram_copy ? "Async" : "Off";
+        return true;
+      }
+      if (strstr(var->key, "EnableCopyDepthToRDRAM") != NULL) {
+        var->value = kn_host_fb_rdram_copy ? "FromMem" : "Off";
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -319,10 +356,16 @@ static size_t host_retro_audio_batch(const int16_t *data, size_t frames) {
 static void host_retro_input_poll(void) {}
 
 static int16_t host_retro_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
-  (void)port;
-  (void)device;
-  (void)index;
-  (void)id;
+  if (port >= 4u) return 0;
+  if (device == 1u && id < 16u) { /* RETRO_DEVICE_JOYPAD */
+    return kn_host_input_state[port][id];
+  }
+  if (device == 5u) { /* RETRO_DEVICE_ANALOG */
+    if (index == 0u && id == 0u) return (int16_t)(kn_host_input_state[port][16] - kn_host_input_state[port][17]);
+    if (index == 0u && id == 1u) return (int16_t)(kn_host_input_state[port][18] - kn_host_input_state[port][19]);
+    if (index == 1u && id == 0u) return (int16_t)(kn_host_input_state[port][20] - kn_host_input_state[port][21]);
+    if (index == 1u && id == 1u) return (int16_t)(kn_host_input_state[port][22] - kn_host_input_state[port][23]);
+  }
   return 0;
 }
 #endif

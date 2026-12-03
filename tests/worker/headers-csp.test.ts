@@ -103,4 +103,39 @@ describe('C-HEADERS-COOP-COEP-CSP (D3, D17 run_worker_first isolation & strict C
     assert.equal(workerDirect['Cross-Origin-Embedder-Policy'], 'require-corp');
     assert.equal(workerDirect['Content-Security-Policy'], STRICT_V2_PLAY_CSP);
   });
+
+  it('clones immutable ASSETS responses without throwing in workerd', async () => {
+    const harness = createLocalWorkerHarness(SIGN_SECRET);
+    const sfuBroker = new SfuCredentialBroker({
+      cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
+      signingSecret: SIGN_SECRET,
+    });
+    const app = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: 'admin-key-0123456789abcdef012345',
+      isProd: false,
+      rooms: harness.roomAdapter,
+      lobby: harness.lobbyAdapter,
+      sfuBroker,
+      assetsFetcher: async () => {
+        const res = new Response('<!doctype html><html><body>play</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+        Object.defineProperty(res.headers, 'set', {
+          value() {
+            throw new TypeError("Can't modify immutable headers.");
+          },
+        });
+        return res;
+      },
+    });
+
+    const res = await app.request('https://kaillera.test/play/play-v2.html');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
+    assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');
+    assert.equal(res.headers.get('content-security-policy'), STRICT_V2_PLAY_CSP);
+  });
 });
