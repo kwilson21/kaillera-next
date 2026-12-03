@@ -163,6 +163,11 @@ bool kn_rb_init(
     eng->core.set_fb_rdram_copy(eng->core.ctx, num_players == 1);
   }
 
+  kn_neural_predictor_init(&eng->neural_predictor);
+  kn_neural_predictor_set_active(&eng->neural_predictor);
+  eng->predictor = kn_neural_predictor_callback;
+  eng->predictor_ctx = &eng->neural_predictor;
+
   kn_page_hash_ring_init(&eng->page_hashes);
   kn_telemetry_init(&eng->telemetry, rom_sha256, attempt_id, allow_raw_live_reads);
   return save_ring_slot(eng, 0);
@@ -170,6 +175,7 @@ bool kn_rb_init(
 
 void kn_rb_destroy(kn_rb_engine_t *eng) {
   if (!eng) return;
+  kn_neural_predictor_clear_active(&eng->neural_predictor);
   for (int i = 0; i < KN_RING_SLOTS; i += 1) {
     free(eng->ring[i].rdram_copy);
     free(eng->ring[i].cpu_copy);
@@ -189,6 +195,16 @@ void kn_rb_set_predictor(kn_rb_engine_t *eng, kn_predictor_fn fn, void *ctx) {
   eng->predictor_ctx = ctx;
 }
 
+bool kn_rb_load_neural_weights(kn_rb_engine_t *eng, const int32_t *words, size_t word_count) {
+  if (!eng) return false;
+  return kn_neural_predictor_load_weights(&eng->neural_predictor, words, word_count);
+}
+
+void kn_rb_set_neural_enabled(kn_rb_engine_t *eng, bool enabled) {
+  if (!eng) return;
+  kn_neural_predictor_set_enabled(&eng->neural_predictor, enabled);
+}
+
 int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t input) {
   if (!eng || slot < 0 || slot >= eng->num_players || frame < 0) return 0;
   int idx = frame % KN_INPUT_RING_SIZE;
@@ -200,6 +216,7 @@ int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t in
   if (frame > eng->last_real_frame[slot]) {
     eng->last_real_frame[slot] = frame;
     eng->last_real_input[slot] = input;
+    kn_neural_predictor_observe(&eng->neural_predictor, slot, frame, input);
   }
   advance_contiguous(eng, slot);
 
@@ -252,6 +269,7 @@ bool kn_rb_admission_install(
   }
 
   /* Clear ALL pre-admission ring slots, input history, predictor state, and applied tags. */
+  kn_neural_predictor_reset_history(&eng->neural_predictor);
   for (int i = 0; i < KN_RING_SLOTS; i += 1) eng->ring[i].frame = -1;
   for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
     eng->last_real_input[p] = KN_NEUTRAL_INPUT;
@@ -312,6 +330,7 @@ int kn_rb_step(kn_rb_engine_t *eng, kn_input_t local_input) {
     if (input_frame > eng->last_real_frame[eng->local_slot]) {
       eng->last_real_frame[eng->local_slot] = input_frame;
       eng->last_real_input[eng->local_slot] = local_input;
+      kn_neural_predictor_observe(&eng->neural_predictor, eng->local_slot, input_frame, local_input);
     }
     advance_contiguous(eng, eng->local_slot);
   }

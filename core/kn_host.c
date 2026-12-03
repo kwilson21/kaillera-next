@@ -15,8 +15,30 @@
 #include <string.h>
 
 #ifdef KN_LIBRETRO_LINKED
+typedef bool (*retro_environment_t)(unsigned cmd, void *data);
+typedef void (*retro_video_refresh_t)(const void *data, unsigned width, unsigned height, size_t pitch);
+typedef void (*retro_audio_sample_t)(int16_t left, int16_t right);
+typedef size_t (*retro_audio_sample_batch_t)(const int16_t *data, size_t frames);
+typedef void (*retro_input_poll_t)(void);
+typedef int16_t (*retro_input_state_t)(unsigned port, unsigned device, unsigned index, unsigned id);
+
+typedef struct {
+  const char *path;
+  const void *data;
+  size_t size;
+  const char *meta;
+} retro_game_info_t;
+
+extern void retro_set_environment(retro_environment_t cb);
+extern void retro_set_video_refresh(retro_video_refresh_t cb);
+extern void retro_set_audio_sample(retro_audio_sample_t cb);
+extern void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb);
+extern void retro_set_input_poll(retro_input_poll_t cb);
+extern void retro_set_input_state(retro_input_state_t cb);
 extern void retro_init(void);
 extern void retro_deinit(void);
+extern bool retro_load_game(const retro_game_info_t *info);
+extern void retro_unload_game(void);
 extern void retro_run(void);
 extern uint8_t *kn_get_rdram_ptr(void);
 extern uint32_t kn_get_rdram_size(void);
@@ -258,4 +280,118 @@ void kn_host_destroy_vtbl(kn_core_vtbl_t *vtbl) {
   free(ctx->session_save_ram);
   free(ctx);
   vtbl->ctx = NULL;
+}
+
+static bool kn_host_initialized = false;
+static bool kn_host_game_loaded = false;
+static uint32_t kn_host_video_frames = 0u;
+static uint32_t kn_host_audio_frames = 0u;
+static kn_core_vtbl_t kn_host_singleton_vtbl;
+static bool kn_host_singleton_active = false;
+
+#ifdef KN_LIBRETRO_LINKED
+static bool host_retro_env(unsigned cmd, void *data) {
+  (void)cmd;
+  (void)data;
+  return false;
+}
+
+static void host_retro_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch) {
+  (void)data;
+  (void)width;
+  (void)height;
+  (void)pitch;
+  kn_host_video_frames += 1u;
+}
+
+static void host_retro_audio_sample(int16_t left, int16_t right) {
+  (void)left;
+  (void)right;
+  kn_host_audio_frames += 1u;
+}
+
+static size_t host_retro_audio_batch(const int16_t *data, size_t frames) {
+  (void)data;
+  kn_host_audio_frames += (uint32_t)frames;
+  return frames;
+}
+
+static void host_retro_input_poll(void) {}
+
+static int16_t host_retro_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
+  (void)port;
+  (void)device;
+  (void)index;
+  (void)id;
+  return 0;
+}
+#endif
+
+/** Register libretro callbacks and initialize the emulator core (exported for WASM & native hosts). */
+int kn_host_bootstrap_init(void) {
+  if (kn_host_initialized) return 0;
+  kn_host_video_frames = 0u;
+  kn_host_audio_frames = 0u;
+#ifdef KN_LIBRETRO_LINKED
+  retro_set_environment(host_retro_env);
+  retro_set_video_refresh(host_retro_video_refresh);
+  retro_set_audio_sample(host_retro_audio_sample);
+  retro_set_audio_sample_batch(host_retro_audio_batch);
+  retro_set_input_poll(host_retro_input_poll);
+  retro_set_input_state(host_retro_input_state);
+  retro_init();
+#endif
+  kn_host_initialized = true;
+  return 0;
+}
+
+/** Load an in-memory N64 ROM buffer into the initialized libretro core. */
+int kn_host_load_rom(const uint8_t *rom_data, size_t rom_size) {
+  if (!rom_data || rom_size == 0u) return -1;
+  if (!kn_host_initialized && kn_host_bootstrap_init() != 0) return -1;
+#ifdef KN_LIBRETRO_LINKED
+  retro_game_info_t info;
+  info.path = "rom.z64";
+  info.data = rom_data;
+  info.size = rom_size;
+  info.meta = NULL;
+  if (!retro_load_game(&info)) return -2;
+#endif
+  kn_host_game_loaded = true;
+  return 0;
+}
+
+/** Return pointer to the host's ABI v2 vtable for WASM consumers. */
+kn_core_vtbl_t *kn_host_get_default_vtbl(void) {
+  if (!kn_host_singleton_active) {
+    kn_host_singleton_vtbl = kn_host_create_vtbl();
+    kn_host_singleton_active = true;
+  }
+  return &kn_host_singleton_vtbl;
+}
+
+uint32_t kn_host_get_video_frame_count(void) {
+  return kn_host_video_frames;
+}
+
+uint32_t kn_host_get_audio_frame_count(void) {
+  return kn_host_audio_frames;
+}
+
+/** Unload any active ROM and tear down the libretro core cleanly. */
+void kn_host_deinit(void) {
+#ifdef KN_LIBRETRO_LINKED
+  if (kn_host_game_loaded) {
+    retro_unload_game();
+  }
+  if (kn_host_initialized) {
+    retro_deinit();
+  }
+#endif
+  if (kn_host_singleton_active) {
+    kn_host_destroy_vtbl(&kn_host_singleton_vtbl);
+    kn_host_singleton_active = false;
+  }
+  kn_host_game_loaded = false;
+  kn_host_initialized = false;
 }

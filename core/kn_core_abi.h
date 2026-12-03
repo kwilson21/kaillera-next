@@ -21,6 +21,15 @@ extern "C" {
 #define KN_EDGE_STALL_MAX_TICKS 600u /* 10s @ 60 Hz bounded recovery deadline */
 #define KN_INPUT_RING_SIZE 256
 
+/* Neural input predictor ABI constants (ADR v3.1 D15, C-PREDICTOR-DEFAULT-ON). */
+#define KN_NEURAL_PREDICTOR_DEFAULT_ON 1
+#define KN_NEURAL_FEATURES 22
+#define KN_NEURAL_HIDDEN 12
+#define KN_NEURAL_ACTIONS 32
+#define KN_NEURAL_WEIGHT_WORDS \
+  (KN_NEURAL_HIDDEN * (KN_NEURAL_FEATURES + 1) + KN_NEURAL_ACTIONS * (KN_NEURAL_HIDDEN + 1))
+#define KN_NEURAL_SCORE_MARGIN 1311
+
 #define KN_RB_STALLED_EDGE (-5)
 #define KN_RB_STALLED_TIMEOUT (-6)
 
