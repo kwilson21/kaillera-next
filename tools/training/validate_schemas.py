@@ -7,6 +7,7 @@ Reads the generated JSON Schemas in `tools/training/schemas/` (exported from
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,22 @@ TRAINING_MANIFEST_SCHEMA_PATH = SCHEMAS_DIR / "training-chunk-manifest.schema.js
 
 def load_schema(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _ecma_regex_matches(pattern: str, value: str) -> bool:
+    """Match ECMAScript regex semantics where `$` never matches before a trailing newline."""
+    py_pattern = pattern[:-1] + r"\Z" if pattern.endswith("$") and not pattern.endswith(r"\$") else pattern
+    return re.search(py_pattern, value) is not None
+
+
+def _is_json_integer(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value) and value.is_integer()
+    return False
 
 
 def _validate_node(value: Any, schema: dict[str, Any], path: str, errors: list[str]) -> None:
@@ -50,12 +67,12 @@ def _validate_node(value: Any, schema: dict[str, Any], path: str, errors: list[s
             errors.append(f"{path}: expected boolean, got {type(value).__name__}")
         return
     if expected_type == "integer":
-        if isinstance(value, bool) or not isinstance(value, int):
+        if not _is_json_integer(value):
             errors.append(f"{path}: expected integer, got {type(value).__name__}")
             return
     elif expected_type == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            errors.append(f"{path}: expected number, got {type(value).__name__}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            errors.append(f"{path}: expected finite number, got {type(value).__name__}")
             return
     elif expected_type == "string":
         if not isinstance(value, str):
@@ -81,7 +98,7 @@ def _validate_node(value: Any, schema: dict[str, Any], path: str, errors: list[s
             errors.append(f"{path}: length {len(value)} < minLength {schema['minLength']}")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errors.append(f"{path}: length {len(value)} > maxLength {schema['maxLength']}")
-        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+        if "pattern" in schema and not _ecma_regex_matches(schema["pattern"], value):
             errors.append(f"{path}: value {value!r} does not match pattern {schema['pattern']!r}")
 
     if isinstance(value, dict):
