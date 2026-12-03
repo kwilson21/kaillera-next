@@ -22,6 +22,14 @@ export interface ResultSettlement {
   readonly winnerSlot: number | null;
 }
 
+export const MAX_SPECTATORS = 16;
+
+export interface JoinSpectatorResult {
+  readonly ok: boolean;
+  readonly code: string | null;
+  readonly reason: string | null;
+}
+
 export interface JoinPlayerResult {
   readonly ok: boolean;
   readonly seat: SeatRecord | null;
@@ -201,10 +209,28 @@ export class RoomDomain {
     return { ignoredStale: false };
   }
 
+  /** Join or reconnect a spectator enforcing the hard 16-spectator capacity limit. */
+  joinSpectator(pid: string, connectionId: string, nowMs: number): JoinSpectatorResult {
+    if (this.state === 'closed') {
+      return { ok: false, code: 'JOIN_REJECTED', reason: 'Room is closed' };
+    }
+    if (!this.spectators.has(pid) && this.spectators.size >= MAX_SPECTATORS) {
+      return {
+        ok: false,
+        code: 'spectator_capacity_reached',
+        reason: `Room spectator capacity (${MAX_SPECTATORS}) reached`,
+      };
+    }
+    this.spectators.set(pid, { pid, connectionId });
+    this.lastActivityMs = nowMs;
+    this.roomVersion += 1;
+    return { ok: true, code: null, reason: null };
+  }
+
   /** Validate stateless reconnectToken claims `(pid, seatGeneration, attemptId)` (D5, D17). */
   validateReconnectClaims(pid: string, seatGeneration: number, attemptId: number): number | null {
     if (this.state === 'closed') return null;
-    if (this.state === 'playing' && attemptId !== this.attemptId) return null;
+    if (this.state === 'playing' && attemptId !== 0 && attemptId !== this.attemptId) return null;
     const seat = this.seats.find(
       (s) =>
         s.pid === pid &&

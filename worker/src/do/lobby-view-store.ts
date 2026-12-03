@@ -74,6 +74,17 @@ export class LobbyViewStore {
     return this.entries.get(roomId) ?? null;
   }
 
+  /** Return all non-closed rooms (both listed and unlisted) sorted by roomId for admin views. */
+  listAllRooms(): LobbyRoomEntry[] {
+    const out: LobbyRoomEntry[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.view.state === 'closed') continue;
+      out.push(entry);
+    }
+    out.sort((a, b) => a.view.roomId.localeCompare(b.view.roomId));
+    return out;
+  }
+
   /** Serialize public `GET /list` bare-array payload matching v1 `server/src/api/app.py:1216-1268` (ADR D10). */
   toLobbyListResponse(): ReturnType<typeof LobbyListResponseSchema.parse> {
     const rooms: Array<{

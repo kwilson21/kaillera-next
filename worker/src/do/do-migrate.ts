@@ -82,12 +82,12 @@ export function migrateDoStorage(
 
   if (version < 2 && target >= 2) {
     const alterStmt = DO_V2_STATEMENTS[0];
-    const sealTableStmt = DO_V2_STATEMENTS[1];
     if (alterStmt && !columnExists(sql, 'room_meta', 'engine_version')) {
       sql.exec(alterStmt);
     }
-    if (sealTableStmt) {
-      sql.exec(sealTableStmt);
+    for (let i = 1; i < DO_V2_STATEMENTS.length; i += 1) {
+      const stmt = DO_V2_STATEMENTS[i];
+      if (stmt) sql.exec(stmt);
     }
     sql.exec(`UPDATE schema_meta SET schema_version = 2, updated_at_ms = ? WHERE id = 1`, now());
     version = 2;

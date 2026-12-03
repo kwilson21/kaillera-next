@@ -1,0 +1,240 @@
+import { z } from 'zod';
+import type { SqlRow, SqlValue } from '../do/do-schema.ts';
+import {
+  NeuralPredictorWeightsSchema,
+  runR2OrphanSweep,
+  runRefreshNeuralPredictor,
+  type CronDispatchDeps,
+  type ExpiredMatchBatch,
+  type JobHealthStamp,
+  type R2ObjectSummary,
+  type R2OrphanSweepDeps,
+  type RefreshNeuralPredictorDeps,
+  type RetryDeleteItem,
+} from './handlers.ts';
+
+export interface R2ObjectLike {
+  readonly key: string;
+  readonly uploaded?: Date;
+  readonly size?: number;
+  text?(): Promise<string>;
+  arrayBuffer?(): Promise<ArrayBuffer>;
+}
+
+export interface R2ListResultLike {
+  readonly objects: readonly R2ObjectLike[];
+  readonly truncated: boolean;
+  readonly cursor?: string;
+}
+
+export interface R2PutOptionsLike {
+  readonly httpMetadata?: { readonly contentType?: string };
+  readonly customMetadata?: Record<string, string>;
+}
+
+export interface R2BucketLike {
+  get(key: string): Promise<R2ObjectLike | null>;
+  put(key: string, value: string | Uint8Array | ArrayBuffer, options?: R2PutOptionsLike): Promise<void>;
+  delete(keys: string | string[]): Promise<void>;
+  list(options?: {
+    readonly prefix?: string;
+    readonly cursor?: string;
+    readonly limit?: number;
+  }): Promise<R2ListResultLike>;
+}
+
+export interface D1PreparedStatementLike {
+  bind(...values: ReadonlyArray<SqlValue>): D1PreparedStatementLike;
+  all(): Promise<{ readonly results: readonly SqlRow[] }>;
+  run(): Promise<{ readonly success: boolean }>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+}
+
+export interface CloudflareCronEnvLike {
+  readonly DB?: D1DatabaseLike;
+  readonly KREC_BUCKET?: R2BucketLike;
+}
+
+const CANDIDATE_WEIGHTS_KEY = 'models/neural-predictor/candidate.json';
+const PUBLISHED_WEIGHTS_KEY = 'models/neural-predictor/published.json';
+const HEALTH_STAMP_PREFIX = 'health-stamps/';
+
+const PublishedVersionSchema = z.object({ modelVersion: z.string().min(1) });
+
+async function writeR2HealthStamp(bucket: R2BucketLike, stamp: JobHealthStamp): Promise<void> {
+  await bucket.put(`${HEALTH_STAMP_PREFIX}${stamp.job}.json`, JSON.stringify(stamp), {
+    httpMetadata: { contentType: 'application/json' },
+  });
+}
+
+async function listAllPrefixObjects(bucket: R2BucketLike, prefix: string): Promise<R2ObjectSummary[]> {
+  const out: R2ObjectSummary[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 1000; page += 1) {
+    const res = await bucket.list(cursor ? { prefix, cursor } : { prefix });
+    for (const obj of res.objects) {
+      out.push({ key: obj.key, uploadedAtMs: obj.uploaded ? obj.uploaded.getTime() : 0 });
+    }
+    if (!res.truncated || !res.cursor) break;
+    cursor = res.cursor;
+  }
+  return out;
+}
+
+async function readR2ParsedJson<T>(bucket: R2BucketLike, key: string, schema: z.ZodType<T>): Promise<T | null> {
+  const obj = await bucket.get(key);
+  if (!obj) return null;
+  let text: string | null = null;
+  if (obj.text) {
+    text = await obj.text();
+  } else if (obj.arrayBuffer) {
+    text = new TextDecoder().decode(await obj.arrayBuffer());
+  }
+  if (text === null) return null;
+  return schema.parse(JSON.parse(text));
+}
+
+function asNonEmptyString(val: SqlValue | undefined): string | null {
+  return typeof val === 'string' && val.length > 0 ? val : null;
+}
+
+/**
+ * Construct live Cloudflare Worker `CronDispatchDeps` backed by `env.KREC_BUCKET` and `env.DB` (ADR v3.1 D15, D16, K6).
+ */
+export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTimeMs: number): CronDispatchDeps {
+  const nowMs = scheduledTimeMs > 0 ? scheduledTimeMs : Date.now();
+  const nextRetryIso = new Date(nowMs + 60 * 60 * 1000).toISOString();
+
+  return {
+    r2OrphanSweep: async () => {
+      const bucket = env.KREC_BUCKET;
+      const db = env.DB;
+      const baseDeps: R2OrphanSweepDeps = {
+        runId: `cf-r2-orphan-sweep-${nowMs}`,
+        nowMs: () => nowMs,
+        listExpiredMatches: async (nowIso: string): Promise<readonly ExpiredMatchBatch[]> => {
+          if (!db) throw new Error('D1 binding DB is not configured');
+          const { results } = await db
+            .prepare('SELECT match_id, object_key FROM krec_artifacts WHERE expires_at <= ?')
+            .bind(nowIso)
+            .all();
+          const grouped = new Map<string, string[]>();
+          for (const row of results) {
+            const matchId = asNonEmptyString(row['match_id']);
+            const objectKey = asNonEmptyString(row['object_key']);
+            if (!matchId || !objectKey) continue;
+            const list = grouped.get(matchId);
+            if (list) list.push(objectKey);
+            else grouped.set(matchId, [objectKey]);
+          }
+          const batches: ExpiredMatchBatch[] = [];
+          for (const [matchId, objectKeys] of grouped.entries()) {
+            batches.push({ matchId, objectKeys });
+          }
+          return batches;
+        },
+        listRetryDeletes: async (nowIso: string): Promise<readonly RetryDeleteItem[]> => {
+          if (!db) throw new Error('D1 binding DB is not configured');
+          const { results } = await db
+            .prepare('SELECT object_key, match_id FROM r2_delete_queue WHERE next_retry_at <= ?')
+            .bind(nowIso)
+            .all();
+          const items: RetryDeleteItem[] = [];
+          for (const row of results) {
+            const objectKey = asNonEmptyString(row['object_key']);
+            const matchId = asNonEmptyString(row['match_id']);
+            if (objectKey && matchId) items.push({ objectKey, matchId });
+          }
+          return items;
+        },
+        markRetrySucceeded: async (objectKey: string): Promise<void> => {
+          if (!db) throw new Error('D1 binding DB is not configured');
+          await db.prepare('DELETE FROM r2_delete_queue WHERE object_key = ?').bind(objectKey).run();
+        },
+        listR2PrefixObjects: async (prefix: string): Promise<readonly R2ObjectSummary[]> => {
+          if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
+          return listAllPrefixObjects(bucket, prefix);
+        },
+        listKnownD1Keys: async (prefix: string): Promise<ReadonlySet<string>> => {
+          if (!db) throw new Error('D1 binding DB is not configured');
+          const { results } = await db
+            .prepare('SELECT object_key, session_save_key FROM krec_artifacts WHERE object_key LIKE ?')
+            .bind(`${prefix}%`)
+            .all();
+          const keys = new Set<string>();
+          for (const row of results) {
+            const objectKey = asNonEmptyString(row['object_key']);
+            const saveKey = asNonEmptyString(row['session_save_key']);
+            if (objectKey) keys.add(objectKey);
+            if (saveKey) keys.add(saveKey);
+          }
+          return keys;
+        },
+        retentionStorage: {
+          async deleteR2Object(key: string): Promise<void> {
+            if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
+            await bucket.delete(key);
+          },
+          async enqueueRetryDelete(key: string, matchId: string, reason: string): Promise<void> {
+            if (!db) throw new Error('D1 binding DB is not configured');
+            await db
+              .prepare(
+                `INSERT INTO r2_delete_queue (object_key, match_id, last_error, attempts, next_retry_at)
+                 VALUES (?, ?, ?, 1, ?)
+                 ON CONFLICT(object_key) DO UPDATE SET
+                   last_error = excluded.last_error,
+                   attempts = r2_delete_queue.attempts + 1,
+                   next_retry_at = excluded.next_retry_at`,
+              )
+              .bind(key, matchId, reason, nextRetryIso)
+              .run();
+          },
+          async deleteD1MatchRows(matchId: string): Promise<void> {
+            if (!db) throw new Error('D1 binding DB is not configured');
+            await db.prepare('DELETE FROM krec_artifacts WHERE match_id = ?').bind(matchId).run();
+          },
+        },
+      };
+      if (bucket) {
+        return runR2OrphanSweep({
+          ...baseDeps,
+          writeHealthStamp: (stamp: JobHealthStamp) => writeR2HealthStamp(bucket, stamp),
+        });
+      }
+      return runR2OrphanSweep(baseDeps);
+    },
+
+    refreshNeuralPredictor: async () => {
+      const bucket = env.KREC_BUCKET;
+      const baseDeps: RefreshNeuralPredictorDeps = {
+        runId: `cf-refresh-neural-${nowMs}`,
+        nowIso: () => new Date(nowMs).toISOString(),
+        fetchCandidateWeights: async () => {
+          if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
+          return readR2ParsedJson(bucket, CANDIDATE_WEIGHTS_KEY, NeuralPredictorWeightsSchema);
+        },
+        getPublishedVersion: async () => {
+          if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
+          const parsed = await readR2ParsedJson(bucket, PUBLISHED_WEIGHTS_KEY, PublishedVersionSchema);
+          return parsed ? parsed.modelVersion : null;
+        },
+        publishWeights: async (weights) => {
+          if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
+          await bucket.put(PUBLISHED_WEIGHTS_KEY, JSON.stringify(weights), {
+            httpMetadata: { contentType: 'application/json' },
+          });
+        },
+      };
+      if (bucket) {
+        return runRefreshNeuralPredictor({
+          ...baseDeps,
+          writeHealthStamp: (stamp: JobHealthStamp) => writeR2HealthStamp(bucket, stamp),
+        });
+      }
+      return runRefreshNeuralPredictor(baseDeps);
+    },
+  };
+}

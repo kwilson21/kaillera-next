@@ -8,7 +8,8 @@
  *     Strict CSP WITHOUT `'unsafe-eval'` or `'unsafe-inline'` (`'wasm-unsafe-eval'` only)
  * - Landing `/`, `/join`, `/privacy` stay FREE of COEP so OG crawlers & embeds work cleanly.
  */
-const ISOLATED_PREFIXES = ['/play.html', '/demo.html', '/v2/', '/workers/', '/core/', '/audio/'];
+const ISOLATED_EXACT_PATHS = new Set(['/play', '/play.html', '/demo', '/demo.html']);
+const ISOLATED_PREFIXES = ['/play/', '/demo/', '/v2/', '/workers/', '/core/', '/audio/'];
 
 export const STRICT_V2_PLAY_CSP =
   "default-src 'self'; " +
@@ -39,13 +40,22 @@ export const LANDING_PAGE_CSP =
   "frame-ancestors 'self'";
 
 export function needsCrossOriginIsolation(pathname: string): boolean {
-  if (pathname === '/' || pathname === '/index.html' || pathname === '/join' || pathname === '/join.html') {
+  if (
+    pathname === '/' ||
+    pathname === '/index.html' ||
+    pathname === '/join' ||
+    pathname === '/join.html' ||
+    pathname.startsWith('/join/') ||
+    pathname === '/privacy' ||
+    pathname === '/privacy.html' ||
+    pathname.startsWith('/privacy/')
+  ) {
     return false;
   }
-  if (pathname === '/privacy' || pathname === '/privacy.html') {
-    return false;
+  if (ISOLATED_EXACT_PATHS.has(pathname)) {
+    return true;
   }
-  return ISOLATED_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(prefix));
+  return ISOLATED_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
 export interface SecurityResponseHeaders {
@@ -72,8 +82,10 @@ export function buildResponseHeaders(pathname: string, isHtmlPage: boolean): Sec
     headers['Cross-Origin-Opener-Policy'] = 'same-origin';
     headers['Cross-Origin-Embedder-Policy'] = 'require-corp';
     headers['Cross-Origin-Resource-Policy'] = 'same-origin';
-    if (isHtmlPage) {
+    if (isHtmlPage || pathname.startsWith('/workers/')) {
       headers['Content-Security-Policy'] = STRICT_V2_PLAY_CSP;
+    }
+    if (isHtmlPage) {
       headers['Cache-Control'] = 'no-store';
     }
   } else if (isHtmlPage) {

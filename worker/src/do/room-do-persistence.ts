@@ -1,0 +1,336 @@
+import { MAX_PLAYERS } from '../../../shared/constants.ts';
+import type { GameMode } from '../../../shared/protocol/room-schemas.ts';
+import { RoomDomain } from '../domain/room-state.ts';
+import type { SealCollection } from '../domain/seal-frame.ts';
+import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
+
+export interface HydratedRoomState {
+  readonly room: RoomDomain;
+  readonly roomName: string;
+  readonly gameTitle: string;
+  readonly lastLobbyPublishMs: number;
+}
+
+function asString(value: SqlValue | undefined): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function asNumber(value: SqlValue | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function asBool(value: SqlValue | undefined): boolean {
+  return value === 1;
+}
+
+function asGameMode(value: SqlValue | undefined): GameMode {
+  if (value === 'lockstep' || value === 'streaming') return value;
+  return 'rollback';
+}
+
+function asRoomState(value: SqlValue | undefined): 'lobby' | 'playing' | 'closed' {
+  if (value === 'playing' || value === 'closed') return value;
+  return 'lobby';
+}
+
+function tableExists(sql: PortableSqlStorage, tableName: string): boolean {
+  const rows = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).toArray();
+  return rows.length > 0;
+}
+
+function parseExpectedReporters(raw: SqlValue | undefined): number[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: number[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && item < MAX_PLAYERS) {
+        out.push(item);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function persistRoomState(
+  sql: PortableSqlStorage,
+  room: RoomDomain,
+  nowMs: number,
+  roomName = room.roomId,
+  gameTitle = '',
+): void {
+  sql.exec(
+    `INSERT INTO room_meta (
+      id, room_id, room_version, mode, listed, has_password, capture_allowed,
+      room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
+      session_save_hash, state, updated_at_ms, engine_version
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2')
+    ON CONFLICT(id) DO UPDATE SET
+      room_id = excluded.room_id,
+      room_version = excluded.room_version,
+      mode = excluded.mode,
+      listed = excluded.listed,
+      has_password = excluded.has_password,
+      capture_allowed = excluded.capture_allowed,
+      room_owner_id = excluded.room_owner_id,
+      match_host_slot = excluded.match_host_slot,
+      attempt_id = excluded.attempt_id,
+      delay = excluded.delay,
+      game_id = excluded.game_id,
+      rom_sha256 = excluded.rom_sha256,
+      session_save_hash = excluded.session_save_hash,
+      state = excluded.state,
+      updated_at_ms = excluded.updated_at_ms`,
+    room.roomId,
+    room.roomVersion,
+    room.mode,
+    room.listed ? 1 : 0,
+    room.hasPassword ? 1 : 0,
+    room.captureAllowed ? 1 : 0,
+    room.roomOwnerId,
+    room.matchHostSlot,
+    room.attemptId,
+    room.delay,
+    room.gameId,
+    room.romSha256,
+    room.sessionSaveHash,
+    room.state,
+    nowMs,
+  );
+
+  if (tableExists(sql, 'room_runtime_meta')) {
+    sql.exec(
+      `INSERT INTO room_runtime_meta (id, room_name, game_title, owner_disconnected_at_ms)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         room_name = excluded.room_name,
+         game_title = excluded.game_title,
+         owner_disconnected_at_ms = excluded.owner_disconnected_at_ms`,
+      roomName,
+      gameTitle,
+      room.ownerDisconnectedAtMs,
+    );
+  }
+
+  for (const s of room.seats) {
+    sql.exec(
+      `INSERT INTO room_seats (
+        slot, pid, name, seat_generation, connected, disconnected_at_ms,
+        sfu_only_preferred, rom_ready, sealed_at_frame
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(slot) DO UPDATE SET
+        pid = excluded.pid,
+        name = excluded.name,
+        seat_generation = excluded.seat_generation,
+        connected = excluded.connected,
+        disconnected_at_ms = excluded.disconnected_at_ms,
+        sfu_only_preferred = excluded.sfu_only_preferred,
+        rom_ready = excluded.rom_ready,
+        sealed_at_frame = excluded.sealed_at_frame`,
+      s.slot,
+      s.pid,
+      s.name,
+      s.seatGeneration,
+      s.connected ? 1 : 0,
+      s.disconnectedAtMs,
+      s.sfuOnlyPreferred ? 1 : 0,
+      s.romReady ? 1 : 0,
+      s.sealedAtFrame,
+    );
+  }
+
+  if (tableExists(sql, 'active_seals')) {
+    sql.exec(`DELETE FROM active_seals WHERE attempt_id != ?`, room.attemptId);
+    for (const [departedSlot, col] of room.activeSeals.entries()) {
+      sql.exec(
+        `INSERT INTO active_seals (
+          attempt_id, departed_slot, expected_reporters_json, started_at_ms, deadline_at_ms, finalized_seal_frame
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(attempt_id, departed_slot) DO UPDATE SET
+          expected_reporters_json = excluded.expected_reporters_json,
+          started_at_ms = excluded.started_at_ms,
+          deadline_at_ms = excluded.deadline_at_ms,
+          finalized_seal_frame = excluded.finalized_seal_frame`,
+        col.attemptId,
+        departedSlot,
+        JSON.stringify(col.expectedReporters),
+        col.startedAtMs,
+        col.deadlineAtMs,
+        col.finalizedSealFrame,
+      );
+    }
+  }
+}
+
+export function persistSealReportRow(
+  sql: PortableSqlStorage,
+  attemptId: number,
+  departedSlot: number,
+  reporterSlot: number,
+  highestContiguousFrame: number,
+  nowMs: number,
+): void {
+  sql.exec(
+    `INSERT OR IGNORE INTO seal_reports (
+      attempt_id, departed_slot, reporter_slot, highest_contiguous_frame, reported_at_ms
+    ) VALUES (?, ?, ?, ?, ?)`,
+    attemptId,
+    departedSlot,
+    reporterSlot,
+    highestContiguousFrame,
+    nowMs,
+  );
+}
+
+/**
+ * Cold-start hydration from DO SQLite (`room_meta`, `room_seats`, `active_seals`, `seal_reports`,
+ * and `room_runtime_meta`) so a recreated RoomDO after eviction restores full authoritative state.
+ */
+export function loadPersistedRoomState(
+  sql: PortableSqlStorage,
+  opts: { readonly mutantIgnoreConnectionId?: boolean } = {},
+): HydratedRoomState | null {
+  if (!tableExists(sql, 'room_meta')) return null;
+
+  const metaRows = sql
+    .exec(
+      `SELECT room_id, room_version, mode, listed, has_password, capture_allowed,
+              room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
+              session_save_hash, state, updated_at_ms
+         FROM room_meta
+        WHERE id = 1`,
+    )
+    .toArray();
+  const meta: SqlRow | undefined = metaRows[0];
+  if (!meta) return null;
+
+  const roomId = asString(meta.room_id);
+  if (!roomId) return null;
+
+  const updatedAtMs = asNumber(meta.updated_at_ms) ?? 0;
+  const domain = new RoomDomain({
+    roomId,
+    mode: asGameMode(meta.mode),
+    listed: asBool(meta.listed),
+    hasPassword: asBool(meta.has_password),
+    captureAllowed: asBool(meta.capture_allowed),
+    nowMs: updatedAtMs,
+    mutantIgnoreConnectionId: opts.mutantIgnoreConnectionId ?? false,
+  });
+
+  domain.roomVersion = asNumber(meta.room_version) ?? 1;
+  domain.roomOwnerId = asString(meta.room_owner_id);
+  domain.matchHostSlot = asNumber(meta.match_host_slot);
+  domain.attemptId = asNumber(meta.attempt_id) ?? 0;
+  domain.delay = asNumber(meta.delay) ?? 2;
+  domain.gameId = asString(meta.game_id);
+  domain.romSha256 = asString(meta.rom_sha256);
+  domain.sessionSaveHash = asString(meta.session_save_hash);
+  domain.state = asRoomState(meta.state);
+  domain.lastActivityMs = updatedAtMs;
+
+  if (tableExists(sql, 'room_seats')) {
+    const seatRows = sql
+      .exec(
+        `SELECT slot, pid, name, seat_generation, connected, disconnected_at_ms,
+                sfu_only_preferred, rom_ready, sealed_at_frame
+           FROM room_seats
+          ORDER BY slot ASC`,
+      )
+      .toArray();
+    for (const row of seatRows) {
+      const slot = asNumber(row.slot);
+      if (slot === null || slot < 0 || slot >= MAX_PLAYERS) continue;
+      const seat = domain.seats[slot];
+      if (!seat) continue;
+      seat.pid = asString(row.pid);
+      seat.name = asString(row.name);
+      seat.seatGeneration = asNumber(row.seat_generation) ?? 0;
+      seat.connected = asBool(row.connected);
+      seat.disconnectedAtMs = asNumber(row.disconnected_at_ms);
+      seat.sfuOnlyPreferred = asBool(row.sfu_only_preferred);
+      seat.romReady = asBool(row.rom_ready);
+      seat.sealedAtFrame = asNumber(row.sealed_at_frame);
+    }
+  }
+
+  let roomName = roomId;
+  let gameTitle = '';
+  if (tableExists(sql, 'room_runtime_meta')) {
+    const rtRows = sql
+      .exec(`SELECT room_name, game_title, owner_disconnected_at_ms FROM room_runtime_meta WHERE id = 1`)
+      .toArray();
+    const rt = rtRows[0];
+    if (rt) {
+      roomName = asString(rt.room_name) || roomId;
+      gameTitle = asString(rt.game_title) ?? '';
+      domain.ownerDisconnectedAtMs = asNumber(rt.owner_disconnected_at_ms);
+    }
+  } else if (domain.roomOwnerId !== null) {
+    const ownerSeat = domain.seats.find((s) => s.pid === domain.roomOwnerId);
+    if (ownerSeat && !ownerSeat.connected) {
+      domain.ownerDisconnectedAtMs = ownerSeat.disconnectedAtMs;
+    }
+  }
+
+  const reportsBySlot = new Map<number, Map<number, number>>();
+  if (tableExists(sql, 'seal_reports')) {
+    const reportRows = sql
+      .exec(
+        `SELECT departed_slot, reporter_slot, highest_contiguous_frame
+           FROM seal_reports
+          WHERE attempt_id = ?`,
+        domain.attemptId,
+      )
+      .toArray();
+    for (const row of reportRows) {
+      const departedSlot = asNumber(row.departed_slot);
+      const reporterSlot = asNumber(row.reporter_slot);
+      const frame = asNumber(row.highest_contiguous_frame);
+      if (departedSlot === null || reporterSlot === null || frame === null) continue;
+      let slotReports = reportsBySlot.get(departedSlot);
+      if (!slotReports) {
+        slotReports = new Map<number, number>();
+        reportsBySlot.set(departedSlot, slotReports);
+      }
+      slotReports.set(reporterSlot, frame);
+    }
+  }
+
+  if (tableExists(sql, 'active_seals')) {
+    const sealRows = sql
+      .exec(
+        `SELECT departed_slot, expected_reporters_json, started_at_ms, deadline_at_ms, finalized_seal_frame
+           FROM active_seals
+          WHERE attempt_id = ?`,
+        domain.attemptId,
+      )
+      .toArray();
+    for (const row of sealRows) {
+      const departedSlot = asNumber(row.departed_slot);
+      const startedAtMs = asNumber(row.started_at_ms);
+      const deadlineAtMs = asNumber(row.deadline_at_ms);
+      if (departedSlot === null || startedAtMs === null || deadlineAtMs === null) continue;
+      const collection: SealCollection = {
+        attemptId: domain.attemptId,
+        departedSlot,
+        expectedReporters: parseExpectedReporters(row.expected_reporters_json),
+        startedAtMs,
+        deadlineAtMs,
+        reports: reportsBySlot.get(departedSlot) ?? new Map<number, number>(),
+        finalizedSealFrame: asNumber(row.finalized_seal_frame),
+      };
+      domain.activeSeals.set(departedSlot, collection);
+    }
+  }
+
+  return {
+    room: domain,
+    roomName,
+    gameTitle,
+    lastLobbyPublishMs: updatedAtMs,
+  };
+}
