@@ -17,7 +17,20 @@ static inline uint64_t kn_read_u64_le(const uint8_t *p) {
   return v;
 }
 
-/* Single-pass 4-way unrolled 64-bit word hash (deterministic across endianness/platforms). */
+static inline uint64_t kn_rotl64(uint64_t x, unsigned int r) {
+  return (x << r) | (x >> (64u - r));
+}
+
+static inline uint64_t kn_mix64(uint64_t x) {
+  x ^= x >> 33;
+  x *= UINT64_C(0xff51afd7ed558ccd);
+  x ^= x >> 33;
+  x *= UINT64_C(0xc4ceb9fe1a85ec53);
+  x ^= x >> 33;
+  return x;
+}
+
+/* Single-pass 4-way unrolled 64-bit word hash with bijective rotations (zero blind bits). */
 static uint32_t kn_hash_fast_32(const uint8_t *data, size_t len) {
   if (!data) return 2166136261u;
   const uint64_t k1 = UINT64_C(0x9e3779b185ebca87);
@@ -31,23 +44,19 @@ static uint32_t kn_hash_fast_32(const uint8_t *data, size_t len) {
 
   size_t i = 0;
   for (; i + 32u <= len; i += 32u) {
-    h0 = (h0 ^ kn_read_u64_le(data + i)) * k1;
-    h1 = (h1 ^ kn_read_u64_le(data + i + 8u)) * k2;
-    h2 = (h2 ^ kn_read_u64_le(data + i + 16u)) * k3;
-    h3 = (h3 ^ kn_read_u64_le(data + i + 24u)) * k4;
+    h0 = kn_rotl64(h0 ^ (kn_read_u64_le(data + i) * k1), 27) * k2;
+    h1 = kn_rotl64(h1 ^ (kn_read_u64_le(data + i + 8u) * k2), 31) * k3;
+    h2 = kn_rotl64(h2 ^ (kn_read_u64_le(data + i + 16u) * k3), 29) * k4;
+    h3 = kn_rotl64(h3 ^ (kn_read_u64_le(data + i + 24u) * k4), 33) * k1;
   }
-  uint64_t h = (h0 ^ (h1 >> 17)) ^ ((h2 << 13) ^ (h3 >> 29));
-  h ^= h >> 33;
-  h *= UINT64_C(0xff51afd7ed558ccd);
+  uint64_t h = kn_mix64(h0) ^ kn_rotl64(kn_mix64(h1), 17) ^ kn_rotl64(kn_mix64(h2), 31) ^ kn_rotl64(kn_mix64(h3), 47);
   for (; i + 8u <= len; i += 8u) {
-    h = (h ^ kn_read_u64_le(data + i)) * k1;
+    h = kn_rotl64(h ^ (kn_read_u64_le(data + i) * k1), 27) * k2;
   }
   for (; i < len; i += 1u) {
-    h = (h ^ (uint64_t)data[i]) * UINT64_C(0x100000001b3);
+    h = kn_rotl64(h ^ ((uint64_t)data[i] * k3), 11) * k4;
   }
-  h ^= h >> 33;
-  h *= UINT64_C(0xc4ceb9fe1a85ec53);
-  h ^= h >> 33;
+  h = kn_mix64(h ^ (uint64_t)len);
   return (uint32_t)(h ^ (h >> 32));
 }
 

@@ -283,10 +283,11 @@ try {
   }
 
   const singleTick7FrameRbP95Ms = Number((res.headless.p95Ms * 7 + res.rendered.p95Ms).toFixed(3));
+  const g3FitsIn16_67MsBudget = singleTick7FrameRbP95Ms <= 16.67;
   console.log(
     JSON.stringify(
       {
-        ok: res.rendered.p95Ms <= 6.0 && rdramMismatches === 0 && cpuMismatches === 0,
+        ok: res.rendered.p95Ms <= 6.0 && g3FitsIn16_67MsBudget && rdramMismatches === 0 && cpuMismatches === 0,
         rom: ROM_PATH,
         framesCompared: TOTAL_FRAMES,
         g4NullVideoBinary: 'core/dist/kn_core_null_video_real.wasm (Node.js, zero WebGL2)',
@@ -302,7 +303,7 @@ try {
         g3DesktopHeadlessReplayP50Ms: res.headless.p50Ms,
         g3DesktopHeadlessReplayP95Ms: res.headless.p95Ms,
         g3SingleTick7FrameRbP95Ms: singleTick7FrameRbP95Ms,
-        g3FitsIn16_67MsBudget: singleTick7FrameRbP95Ms <= 16.67,
+        g3FitsIn16_67MsBudget,
         g9ProdCheckpointHashP50Ms: res.g9.p50Ms,
         g9ProdCheckpointHashP95Ms: res.g9.p95Ms,
         g9ProdCheckpointHashSamples: res.g9.samples,
@@ -323,6 +324,10 @@ try {
     `G4 failed: ${cpuMismatches}/${TOTAL_FRAMES} CPU state hash mismatches vs independent null-video WASM (first at frame ${firstMismatchFrame})`,
   );
   assert.ok(res.rendered.p95Ms <= 6.0, `G3 desktop forward p95 exceeded 6.0ms: got ${res.rendered.p95Ms}ms`);
+  assert.ok(
+    g3FitsIn16_67MsBudget,
+    `G3 single-tick 7-frame rollback p95 exceeded 16.67ms frame budget: got ${singleTick7FrameRbP95Ms}ms (forward=${res.rendered.p95Ms}ms + 7*headless=${res.headless.p95Ms}ms); return replayModel choice (single-tick vs amortized) to owner`,
+  );
 } finally {
   await browser.close();
   server.close();
