@@ -144,6 +144,141 @@ EMSCRIPTEN_KEEPALIVE void kn_hle_restore_from(const uint8_t *buf) {
     path.write_text(src, encoding="utf-8")
 
 
+def inject_path1_sync_frame(mupen_dir: pathlib.Path) -> None:
+    """Path 1 (ADR v3.1 D13): synchronous vi_frame_done exit — zero libco/Asyncify."""
+    # 1. pure_interp.c: exit interpreter loop synchronously when kn_vi_frame_done is set.
+    interp_path = mupen_dir / "mupen64plus-core" / "src" / "device" / "r4300" / "pure_interp.c"
+    interp_src = interp_path.read_text(encoding="utf-8")
+    if "kn_vi_frame_done" not in interp_src:
+        old_loop = """void run_pure_interpreter(struct r4300_core* r4300)
+{
+   *r4300_stop(r4300) = 0;
+   *r4300_pc_struct(r4300) = &r4300->interp_PC;
+   *r4300_pc(r4300) = r4300->cp0.last_addr = r4300->start_address;
+
+   while (!*r4300_stop(r4300))
+   {"""
+        new_loop = """int kn_vi_frame_done = 0;
+
+void kn_run_pure_interpreter_frame(struct r4300_core* r4300)
+{
+   kn_vi_frame_done = 0;
+   while (!*r4300_stop(r4300) && !kn_vi_frame_done)
+   {
+     InterpretOpcode(r4300);
+   }
+}
+
+void run_pure_interpreter(struct r4300_core* r4300)
+{
+   *r4300_stop(r4300) = 0;
+   kn_vi_frame_done = 0;
+   *r4300_pc_struct(r4300) = &r4300->interp_PC;
+   *r4300_pc(r4300) = r4300->cp0.last_addr = r4300->start_address;
+
+   while (!*r4300_stop(r4300) && !kn_vi_frame_done)
+   {"""
+        if old_loop not in interp_src:
+            raise SystemExit(f"FATAL: run_pure_interpreter anchor not found in {interp_path}")
+        interp_src = interp_src.replace(old_loop, new_loop, 1)
+        interp_path.write_text(interp_src, encoding="utf-8")
+
+    # 2. main.c: keep main_run() device-referenced structs static and return after 1 frame.
+    main_path = mupen_dir / "mupen64plus-core" / "src" / "main" / "main.c"
+    main_src = main_path.read_text(encoding="utf-8")
+    if "kn_main_step_one_frame" not in main_src:
+        for decl in [
+            "    struct file_storage eep;\n",
+            "    struct file_storage fla;\n",
+            "    struct file_storage sra;\n",
+            "    struct dd_disk dd_disk;\n",
+            "    struct audio_out_backend_interface audio_out_backend_libretro;\n",
+            "    int control_ids[GAME_CONTROLLERS_COUNT];\n",
+            "    struct controller_input_compat cin_compats[GAME_CONTROLLERS_COUNT];\n",
+            "    struct file_storage mpk_storages[GAME_CONTROLLERS_COUNT];\n",
+            "    struct file_storage mpk;\n",
+            "    void* joybus_devices[PIF_CHANNELS_COUNT];\n",
+            "    const struct joybus_device_interface* ijoybus_devices[PIF_CHANNELS_COUNT];\n",
+        ]:
+            if decl not in main_src:
+                raise SystemExit(f"FATAL: main_run declaration anchor not found: {decl.strip()}")
+            main_src = main_src.replace(decl, "    static " + decl.lstrip(), 1)
+
+        run_anchor = "    run_device(&g_dev);\n"
+        if run_anchor not in main_src:
+            raise SystemExit(f"FATAL: run_device anchor not found in {main_path}")
+        run_replace = """    run_device(&g_dev);
+#ifdef __EMSCRIPTEN__
+    {
+        extern int kn_vi_frame_done;
+        if (kn_vi_frame_done) return M64ERR_SUCCESS;
+    }
+#endif
+"""
+        main_src = main_src.replace(run_anchor, run_replace, 1)
+        main_src = main_src.replace("        co_switch(retro_thread);", "        /* Path 1: synchronous return */", 1)
+
+        main_src += """
+#ifdef __EMSCRIPTEN__
+static int kn_sync_booted = 0;
+
+void kn_main_step_one_frame(void) {
+    extern int kn_vi_frame_done;
+    extern void kn_run_pure_interpreter_frame(struct r4300_core* r4300);
+    if (!kn_sync_booted) {
+        kn_sync_booted = 1;
+        main_run();
+        return;
+    }
+    kn_vi_frame_done = 0;
+    kn_run_pure_interpreter_frame(&g_dev.r4300);
+}
+
+void kn_main_shutdown_sync(void) {
+    if (!kn_sync_booted) return;
+    kn_sync_booted = 0;
+    *r4300_stop(&g_dev.r4300) = 1;
+    close_pif();
+    rsp.romClosed();
+    input.romClosed();
+    audio.romClosed();
+    gfx.romClosed();
+    g_EmulatorRunning = 0;
+    StateChanged(M64CORE_EMU_STATE, M64EMU_STOPPED);
+}
+#endif
+"""
+        main_path.write_text(main_src, encoding="utf-8")
+
+    # 3. libretro.c: replace libco co_create/co_switch with direct Path 1 synchronous calls.
+    lr_path = mupen_dir / "libretro" / "libretro.c"
+    lr_src = lr_path.read_text(encoding="utf-8")
+    if "kn_main_step_one_frame" not in lr_src:
+        lr_replacements = [
+            (
+                "        retro_thread = co_active();\n        game_thread = co_create(65536 * sizeof(void*) * 16, (void (*)(void))EmuThreadFunction);",
+                "        retro_thread = NULL;\n        game_thread = NULL;",
+            ),
+            (
+                "           CoreDoCommand(M64CMD_STOP, 0, NULL);\n           co_switch(game_thread); /* Let the core thread finish */",
+                "           { extern void kn_main_shutdown_sync(void); kn_main_shutdown_sync(); }",
+            ),
+            (
+                "       glsm_ctl(GLSM_CTL_STATE_BIND, NULL);\n    }\n\n    co_switch(game_thread);",
+                "       glsm_ctl(GLSM_CTL_STATE_BIND, NULL);\n    }\n\n    initializing = false;\n    { extern void kn_main_step_one_frame(void); kn_main_step_one_frame(); }",
+            ),
+            (
+                "       co_switch(retro_thread);",
+                "       { extern int kn_vi_frame_done; kn_vi_frame_done = 1; }",
+            ),
+        ]
+        for old_snip, new_snip in lr_replacements:
+            if old_snip not in lr_src:
+                raise SystemExit(f"FATAL: libretro Path 1 anchor not found: {old_snip!r}")
+            lr_src = lr_src.replace(old_snip, new_snip, 1)
+        lr_path.write_text(lr_src, encoding="utf-8")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("Usage: inject_v2_hooks.py <mupen64plus-libretro-nx-dir>")
@@ -151,7 +286,8 @@ def main() -> None:
     inject_libretro_hooks(mupen_dir)
     inject_hidden_state_hooks(mupen_dir)
     inject_hle_hooks(mupen_dir)
-    print(f"Injected v2 deterministic hooks into {mupen_dir}")
+    inject_path1_sync_frame(mupen_dir)
+    print(f"Injected v2 deterministic hooks (including Path 1 vi_frame_done) into {mupen_dir}")
 
 
 if __name__ == "__main__":

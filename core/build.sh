@@ -27,7 +27,7 @@ fi
 
 CORE_COMMON_FNS='"_kn_rb_init","_kn_rb_destroy","_kn_rb_step","_kn_rb_feed_input","_kn_rb_admission_install","_kn_rb_sample_confirmed_hash","_kn_rb_seek_ring_frame","_kn_rb_get_applied_tag","_kn_predict_input","_kn_rb_load_neural_weights","_kn_rb_set_neural_enabled","_kn_neural_predictor_default_on","_kn_neural_predictor_buffer","_kn_configure_neural_predictor","_kn_telemetry_init","_kn_telemetry_read_confirmed","_kn_telemetry_read_raw_live","_malloc","_free"'
 CORE_NULL_VIDEO_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_null_video_create_vtbl\",\"_kn_null_video_destroy_vtbl\"]"
-CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\"]"
+CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_step_frame\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\",\"_kn_host_rb_init\",\"_kn_host_rb_feed\",\"_kn_host_rb_step\",\"_kn_host_rb_get_rollbacks\",\"_kn_host_rb_get_replay_frames\",\"_kn_host_rb_get_frame\",\"_kn_host_rb_rdram_hash\",\"_kn_host_rb_destroy\",\"_kn_get_rdram_ptr\",\"_kn_get_rdram_size\"]"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -229,11 +229,14 @@ if [[ "${MODE}" == "--webgl2" ]]; then
 
   # 1. Clone/verify pinned mupen64plus-libretro-nx (zero RetroArch, zero EmulatorJS).
   MUPEN_DIR="${KN_MUPEN_DIR:-${WORK_DIR}/mupen64plus-libretro-nx}"
+  MUPEN_BC="${MUPEN_DIR}/mupen64plus_next_libretro_emscripten.bc"
   if [[ ! -d "${MUPEN_DIR}" ]]; then
     echo "==> Cloning mupen64plus-libretro-nx @ ${MUPEN_SHA}..."
     git clone -b "${MUPEN_BRANCH}" "${MUPEN_REPO}" "${MUPEN_DIR}"
   fi
-  git -C "${MUPEN_DIR}" checkout -f "${MUPEN_SHA}"
+  if [[ "${KN_REUSE_MUPEN_BC:-0}" != "1" || ! -s "${MUPEN_BC}" ]]; then
+    git -C "${MUPEN_DIR}" checkout -f "${MUPEN_SHA}"
+  fi
   ACTUAL_MUPEN_SHA="$(git -C "${MUPEN_DIR}" rev-parse HEAD)"
   if [[ "${ACTUAL_MUPEN_SHA}" != "${MUPEN_SHA}" ]]; then
     echo "ERROR: mupen64plus-libretro-nx SHA mismatch: expected ${MUPEN_SHA}, got ${ACTUAL_MUPEN_SHA}" >&2
@@ -246,52 +249,56 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   SF_LIB="$(compile_softfloat_lib "${SF_SRC_DIR}")"
   require_nonempty_file "${SF_LIB}"
 
-  # 2b. Apply required non-taint mupen64plus + SoftFloat patches before compiling (fail closed).
-  PATCHES_DIR="${KN_PATCHES_DIR:-${SCRIPT_DIR}/../build/patches}"
-  if [[ ! -d "${PATCHES_DIR}" ]]; then
-    echo "ERROR: Required core patches directory missing: ${PATCHES_DIR}" >&2
-    exit 1
-  fi
-  echo "==> Resetting mupen64plus-libretro-nx working tree and applying core patches..."
-  git -C "${MUPEN_DIR}" reset --hard "${MUPEN_SHA}"
-  git -C "${MUPEN_DIR}" clean -fdx
-  CORE_PATCHES=(
-    "mupen64plus-kn-all.patch"
-    "audio-backend-skip-output.patch"
-    "mupen64plus-ai-determinism.patch"
-    "mupen64plus-cheat-set-overflow.patch"
-    "mupen64plus-headless-tick.patch"
-    "mupen64plus-glsm-uniform-bounds.patch"
-    "mupen64plus-rdp-replay-skip.patch"
-    "mupen64plus-early-video.patch"
-    "mupen64plus-static-save-scratch.patch"
-    "gliden64-pbo-scope.patch"
-    "gliden64-vertex-bounds.patch"
-    "mupen64plus-softfloat.patch"
-  )
-  for patch_name in "${CORE_PATCHES[@]}"; do
-    patch_file="${PATCHES_DIR}/${patch_name}"
-    require_nonempty_file "${patch_file}"
-    git -C "${MUPEN_DIR}" apply "${patch_file}"
-  done
-  for extra_patch in "mupen64plus-deterministic-timing.patch" "mupen64plus-wasm-determinism.patch"; do
-    patch_file="${PATCHES_DIR}/${extra_patch}"
-    require_nonempty_file "${patch_file}"
-    git -C "${MUPEN_DIR}" apply --exclude='mupen64plus-core/src/main/main.c' "${patch_file}"
-  done
-  require_cmd python3
-  python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
-  if [[ -f "${SCRIPT_DIR}/../build/patch-sync-v3.py" ]]; then
-    python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}/mupen64plus-core/src/main/main.c"
-  fi
-
-  # 3. Build mupen64plus-libretro-nx WebGL2 core bitcode (no Asyncify, no taint maps).
-  echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."
-  (
-    cd "${MUPEN_DIR}"
-    emmake make -j"${JOBS}" -f Makefile platform=emscripten HAVE_OPENGLES3=1 LTO=0 SOFTFLOAT_DIR="${SF_SRC_DIR}"
-  )
+  # 2b & 3. Apply required non-taint patches and build mupen64plus-libretro-nx bitcode.
   MUPEN_BC="${MUPEN_DIR}/mupen64plus_next_libretro_emscripten.bc"
+  if [[ "${KN_REUSE_MUPEN_BC:-0}" == "1" && -s "${MUPEN_BC}" ]]; then
+    echo "==> Reusing prebuilt mupen64plus-libretro-nx bitcode (${MUPEN_BC})..."
+  else
+    PATCHES_DIR="${KN_PATCHES_DIR:-${SCRIPT_DIR}/../build/patches}"
+    if [[ ! -d "${PATCHES_DIR}" ]]; then
+      echo "ERROR: Required core patches directory missing: ${PATCHES_DIR}" >&2
+      exit 1
+    fi
+    echo "==> Resetting mupen64plus-libretro-nx working tree and applying core patches..."
+    git -C "${MUPEN_DIR}" reset --hard "${MUPEN_SHA}"
+    git -C "${MUPEN_DIR}" clean -fdx
+    CORE_PATCHES=(
+      "mupen64plus-kn-all.patch"
+      "audio-backend-skip-output.patch"
+      "mupen64plus-ai-determinism.patch"
+      "mupen64plus-cheat-set-overflow.patch"
+      "mupen64plus-headless-tick.patch"
+      "mupen64plus-glsm-uniform-bounds.patch"
+      "mupen64plus-rdp-replay-skip.patch"
+      "mupen64plus-early-video.patch"
+      "mupen64plus-static-save-scratch.patch"
+      "gliden64-pbo-scope.patch"
+      "gliden64-vertex-bounds.patch"
+      "mupen64plus-softfloat.patch"
+    )
+    for patch_name in "${CORE_PATCHES[@]}"; do
+      patch_file="${PATCHES_DIR}/${patch_name}"
+      require_nonempty_file "${patch_file}"
+      git -C "${MUPEN_DIR}" apply "${patch_file}"
+    done
+    for extra_patch in "mupen64plus-deterministic-timing.patch" "mupen64plus-wasm-determinism.patch"; do
+      patch_file="${PATCHES_DIR}/${extra_patch}"
+      require_nonempty_file "${patch_file}"
+      git -C "${MUPEN_DIR}" apply --exclude='mupen64plus-core/src/main/main.c' "${patch_file}"
+    done
+    require_cmd python3
+    python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
+    if [[ -f "${SCRIPT_DIR}/../build/patch-sync-v3.py" ]]; then
+      python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}/mupen64plus-core/src/main/main.c"
+    fi
+
+    # 3. Build mupen64plus-libretro-nx WebGL2 core bitcode (no Asyncify, no taint maps).
+    echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."
+    (
+      cd "${MUPEN_DIR}"
+      emmake make -j"${JOBS}" -f Makefile platform=emscripten HAVE_OPENGLES3=1 LTO=0 SOFTFLOAT_DIR="${SF_SRC_DIR}"
+    )
+  fi
   require_nonempty_file "${MUPEN_BC}"
 
   # 4. Compile v2 C11 core & host modules with strict -std=c11 -O3.
@@ -305,6 +312,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
     "kn_page_hash"
     "kn_telemetry_watch"
     "kn_host"
+    "kn_wasm_bridge"
   )
   V2_OBJS=()
   for mod in "${V2_SOURCES[@]}"; do
