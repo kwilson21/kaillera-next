@@ -13,6 +13,7 @@ extern kn_core_vtbl_t kn_host_create_vtbl(void);
 extern void kn_host_destroy_vtbl(kn_core_vtbl_t *vtbl);
 
 static const char *SSB64_SHA = "15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d";
+static const char *REMIX_200_SHA = "73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130";
 static const char *UNKNOWN_SHA = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 static kn_input_t make_input(int32_t f, int slot) {
@@ -166,15 +167,94 @@ static void test_straight_vs_forced_rollbacks_parity(bool inject_mutant) {
   kn_rb_destroy(&straight);
   kn_rb_destroy(&rollback);
 
-  /* Unknown ROM runs normally with telemetry marked unavailable. */
+  /* Unknown ROM & unverified Smash Remix 2.0.0 run normally with telemetry unavailable. */
   assert(kn_rb_init(&straight, nv_straight, 9, 0, 1, 0, UNKNOWN_SHA, false));
   assert(straight.telemetry.spec == NULL);
   assert(kn_rb_step(&straight, make_input(0, 0)) == 1);
   assert(!kn_telemetry_read_confirmed(&straight.telemetry, 1, 1, &sample));
   kn_rb_destroy(&straight);
 
+  assert(kn_rb_init(&straight, nv_straight, 10, 0, 1, 0, REMIX_200_SHA, false));
+  assert(straight.telemetry.spec == NULL);
+  kn_rb_destroy(&straight);
+
   kn_null_video_destroy_vtbl(&nv_straight);
   kn_null_video_destroy_vtbl(&nv_rollback);
+}
+
+static uint32_t failing_read_cpu(void *ctx, uint8_t *buf, uint32_t max_size) {
+  (void)ctx;
+  (void)buf;
+  (void)max_size;
+  return 0u;
+}
+
+static int failing_write_cpu(void *ctx, const uint8_t *buf, uint32_t size) {
+  (void)ctx;
+  (void)buf;
+  (void)size;
+  return -1;
+}
+
+static void test_codex_core_safety_invariants(void) {
+  kn_core_vtbl_t nv = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng;
+
+  /* 1. Reject failed CPU capture (returns 0) before marking slot valid. */
+  kn_core_vtbl_t bad_read = nv;
+  bad_read.sync_read_cpu = failing_read_cpu;
+  assert(!kn_rb_init(&eng, bad_read, 1, 0, 1, 0, SSB64_SHA, false));
+  kn_rb_destroy(&eng);
+
+  /* 2. Word-swapped (addr ^ 3) N64 RDRAM telemetry read for SSB64 battle & stocks. */
+  assert(kn_rb_init(&eng, nv, 2, 0, 2, 2, SSB64_SHA, false));
+  uint8_t *ram = nv.get_rdram_ptr(nv.ctx);
+  ram[0x0a4ad0u ^ 3u] = 0x16u; /* battle scene */
+  ram[0x0a4d33u ^ 3u] = 4u;    /* P1 4 stocks */
+  kn_telemetry_sample_frame(&eng.telemetry, 5, ram, eng.rdram_size);
+  kn_telemetry_sample_t tsample;
+  assert(kn_telemetry_read_confirmed(&eng.telemetry, 5, 5, &tsample));
+  assert(tsample.in_battle && tsample.scene_curr == 0x16u && tsample.stocks[0] == 4);
+
+  /* 3. Out-of-order input delivery must NOT regress last_real_input predictor history. */
+  kn_input_t newer = {0x8000, 50, 0, 0, 0};
+  kn_input_t older = {0x4000, -50, 0, 0, 0};
+  kn_rb_feed_input(&eng, 1, 10, newer);
+  kn_rb_feed_input(&eng, 1, 5, older);
+  assert(kn_inputs_equal(eng.last_real_input[1], newer));
+
+  /* 4. Reject truncated HLE length & keep failed admission CPU restore from mutating live RDRAM. */
+  const kn_ring_slot_t *snap = &eng.ring[0];
+  uint8_t sentinel_before = ram[128];
+  uint8_t *mutated_rdram = (uint8_t *)calloc(1, eng.rdram_size);
+  mutated_rdram[128] = (uint8_t)(sentinel_before ^ 0xffu);
+  int32_t tf[1] = {0};
+  int32_t tv[1] = {0};
+  assert(!kn_rb_admission_install(
+      &eng, 0, mutated_rdram, eng.rdram_size, snap->cpu_copy, snap->cpu_size,
+      snap->hidden_words, snap->hle_copy, 1u /* wrong HLE length */, tf, tv, 1));
+  assert(ram[128] == sentinel_before);
+
+  eng.core.sync_write_cpu = failing_write_cpu;
+  assert(!kn_rb_admission_install(
+      &eng, 0, mutated_rdram, eng.rdram_size, snap->cpu_copy, snap->cpu_size,
+      snap->hidden_words, snap->hle_copy, snap->hle_size, tf, tv, 1));
+  assert(ram[128] == sentinel_before); /* live RDRAM untouched on failed restore! */
+  eng.core.sync_write_cpu = nv.sync_write_cpu;
+  free(mutated_rdram);
+
+  /* 5. Enforce 7-frame edge stall + bounded recovery timeout without overwriting ring slots. */
+  eng.edge_stall_max_ticks = 3u;
+  int res = 0;
+  for (int i = 0; i < 20; i += 1) {
+    res = kn_rb_step(&eng, make_input(i, 0));
+    if (res == KN_RB_STALLED_TIMEOUT) break;
+  }
+  assert(res == KN_RB_STALLED_TIMEOUT);
+  assert(eng.current_frame <= KN_EDGE_STALL_DEPTH + eng.delay_frames);
+
+  kn_rb_destroy(&eng);
+  kn_null_video_destroy_vtbl(&nv);
 }
 
 int main(int argc, char **argv) {
@@ -182,6 +262,7 @@ int main(int argc, char **argv) {
   test_page_hash_budget_and_diff();
   test_init_bounds_and_host_link();
   test_straight_vs_forced_rollbacks_parity(mutant);
+  test_codex_core_safety_invariants();
   printf("C11 v2 core native verification passed (mutant=%s).\n", mutant ? "true" : "false");
   return 0;
 }

@@ -33,9 +33,16 @@ extern void kn_set_headless(int enable);
 extern void kn_set_fb_rdram_copy(int enable);
 #endif
 
+#ifdef KN_SOFTFLOAT_LINKED
+extern uint_fast8_t softfloat_roundingMode;
+extern uint_fast8_t softfloat_exceptionFlags;
+#endif
+
 typedef struct {
   bool headless;
   bool fb_rdram_copy_enabled;
+  uint8_t sf_rounding_mode;
+  uint8_t sf_exception_flags;
   uint8_t *session_save_ram;
   uint32_t session_save_size;
 } kn_host_ctx_t;
@@ -154,6 +161,32 @@ static void host_hle_restore(void *raw_ctx, const uint8_t *buf) {
 #endif
 }
 
+static void host_read_softfloat(void *raw_ctx, uint8_t *rounding_mode, uint8_t *exception_flags) {
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+#ifdef KN_SOFTFLOAT_LINKED
+  (void)ctx;
+  if (rounding_mode) *rounding_mode = (uint8_t)softfloat_roundingMode;
+  if (exception_flags) *exception_flags = (uint8_t)softfloat_exceptionFlags;
+#else
+  if (!ctx) return;
+  if (rounding_mode) *rounding_mode = ctx->sf_rounding_mode;
+  if (exception_flags) *exception_flags = ctx->sf_exception_flags;
+#endif
+}
+
+static void host_write_softfloat(void *raw_ctx, uint8_t rounding_mode, uint8_t exception_flags) {
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+#ifdef KN_SOFTFLOAT_LINKED
+  (void)ctx;
+  softfloat_roundingMode = rounding_mode;
+  softfloat_exceptionFlags = exception_flags;
+#else
+  if (!ctx) return;
+  ctx->sf_rounding_mode = rounding_mode;
+  ctx->sf_exception_flags = exception_flags;
+#endif
+}
+
 static void host_set_fb_rdram_copy(void *raw_ctx, bool enabled) {
   kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
   if (!ctx) return;
@@ -209,6 +242,8 @@ kn_core_vtbl_t kn_host_create_vtbl(void) {
       .hle_state_size = host_hle_size,
       .hle_save_to = host_hle_save,
       .hle_restore_from = host_hle_restore,
+      .read_softfloat = host_read_softfloat,
+      .write_softfloat = host_write_softfloat,
       .set_fb_rdram_copy = host_set_fb_rdram_copy,
       .set_headless = host_set_headless,
       .read_session_save = host_read_session_save,

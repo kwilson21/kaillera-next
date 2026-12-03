@@ -18,7 +18,11 @@ extern "C" {
 #define KN_SOLO_DELAY 0
 #define KN_MAX_VISIBLE_RB 7
 #define KN_EDGE_STALL_DEPTH 7
+#define KN_EDGE_STALL_MAX_TICKS 600u /* 10s @ 60 Hz bounded recovery deadline */
 #define KN_INPUT_RING_SIZE 256
+
+#define KN_RB_STALLED_EDGE (-5)
+#define KN_RB_STALLED_TIMEOUT (-6)
 
 typedef struct {
   uint16_t buttons;
@@ -54,12 +58,14 @@ typedef struct {
   uint32_t (*sync_read_cpu)(void *ctx, uint8_t *buf, uint32_t max_size);
   int (*sync_write_cpu)(void *ctx, const uint8_t *buf, uint32_t size);
 
-  /** Hidden emulator/plugin words (18 uint32s) + RSP HLE state + SoftFloat flags. */
+  /** Hidden emulator/plugin words (18 uint32s) + RSP HLE state + SoftFloat globals. */
   void (*pack_hidden_state)(void *ctx, uint32_t out_words[KN_HIDDEN_STATE_WORDS]);
   void (*restore_hidden_state)(void *ctx, const uint32_t in_words[KN_HIDDEN_STATE_WORDS]);
   uint32_t (*hle_state_size)(void *ctx);
   void (*hle_save_to)(void *ctx, uint8_t *buf);
   void (*hle_restore_from)(void *ctx, const uint8_t *buf);
+  void (*read_softfloat)(void *ctx, uint8_t *rounding_mode, uint8_t *exception_flags);
+  void (*write_softfloat)(void *ctx, uint8_t rounding_mode, uint8_t exception_flags);
 
   /** Determinism controls (D14): CopyColor/DepthToRDRAM OFF in netplay / ON in solo. */
   void (*set_fb_rdram_copy)(void *ctx, bool enabled);

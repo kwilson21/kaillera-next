@@ -22,6 +22,8 @@ typedef struct {
   bool fb_rdram_copy;
   bool headless;
   uint32_t frame;
+  uint8_t sf_rounding_mode;
+  uint8_t sf_exception_flags;
 } kn_null_video_ctx_t;
 
 static int nv_step(void *raw_ctx, bool headless) {
@@ -30,8 +32,8 @@ static int nv_step(void *raw_ctx, bool headless) {
   ctx->headless = headless;
   ctx->frame += 1u;
 
-  /* Deterministic RDRAM + CPU + HLE update identical whether headless=true or false (G4). */
-  uint32_t mix = ctx->cpu[0] ^ (ctx->frame * 2654435761u);
+  /* Deterministic RDRAM + CPU + HLE + SoftFloat update identical whether headless=true or false (G4). */
+  uint32_t mix = ctx->cpu[0] ^ (ctx->frame * 2654435761u) ^ ((uint32_t)ctx->sf_rounding_mode << 8) ^ ctx->sf_exception_flags;
   for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
     uint32_t w = (uint32_t)ctx->inputs[p].buttons ^
                  ((uint32_t)(uint8_t)ctx->inputs[p].lx << 16) ^
@@ -41,6 +43,8 @@ static int nv_step(void *raw_ctx, bool headless) {
   }
   ctx->cpu[0] = mix;
   ctx->hidden[0] = ctx->frame;
+  ctx->sf_rounding_mode = (uint8_t)(mix & 0x03u);
+  ctx->sf_exception_flags = (uint8_t)((mix >> 4) & 0x1fu);
   ctx->hle[ctx->frame % NULL_VIDEO_HLE_BYTES] ^= (uint8_t)(mix & 0xffu);
 
   uint32_t page_offset = (ctx->frame * 4096u) % NULL_VIDEO_RDRAM_BYTES;
@@ -107,6 +111,20 @@ static void nv_hle_restore(void *raw_ctx, const uint8_t *buf) {
   memcpy(ctx->hle, buf, NULL_VIDEO_HLE_BYTES);
 }
 
+static void nv_read_softfloat(void *raw_ctx, uint8_t *rounding_mode, uint8_t *exception_flags) {
+  kn_null_video_ctx_t *ctx = (kn_null_video_ctx_t *)raw_ctx;
+  if (!ctx) return;
+  if (rounding_mode) *rounding_mode = ctx->sf_rounding_mode;
+  if (exception_flags) *exception_flags = ctx->sf_exception_flags;
+}
+
+static void nv_write_softfloat(void *raw_ctx, uint8_t rounding_mode, uint8_t exception_flags) {
+  kn_null_video_ctx_t *ctx = (kn_null_video_ctx_t *)raw_ctx;
+  if (!ctx) return;
+  ctx->sf_rounding_mode = rounding_mode;
+  ctx->sf_exception_flags = exception_flags;
+}
+
 static void nv_set_fb_copy(void *raw_ctx, bool enabled) {
   kn_null_video_ctx_t *ctx = (kn_null_video_ctx_t *)raw_ctx;
   if (ctx) ctx->fb_rdram_copy = enabled;
@@ -135,6 +153,8 @@ kn_core_vtbl_t kn_null_video_create_vtbl(void) {
       .hle_state_size = nv_hle_size,
       .hle_save_to = nv_hle_save,
       .hle_restore_from = nv_hle_restore,
+      .read_softfloat = nv_read_softfloat,
+      .write_softfloat = nv_write_softfloat,
       .set_fb_rdram_copy = nv_set_fb_copy,
       .set_headless = nv_set_headless,
       .read_session_save = NULL,

@@ -17,14 +17,47 @@ kn_input_t kn_predict_input(const kn_rb_engine_t *eng, int slot, int32_t frame) 
   return last;
 }
 
+static void advance_contiguous(kn_rb_engine_t *eng, int slot) {
+  while (true) {
+    int32_t next = eng->highest_contiguous[slot] + 1;
+    int idx = next % KN_INPUT_RING_SIZE;
+    if (eng->input_frame_tag[slot][idx] == next) {
+      eng->highest_contiguous[slot] = next;
+    } else {
+      break;
+    }
+  }
+}
+
+static int32_t compute_confirmed_frame(const kn_rb_engine_t *eng) {
+  int32_t confirmed = eng->highest_contiguous[0];
+  for (int p = 1; p < eng->num_players; p += 1) {
+    if (eng->highest_contiguous[p] < confirmed) {
+      confirmed = eng->highest_contiguous[p];
+    }
+  }
+  return confirmed;
+}
+
 static bool save_ring_slot(kn_rb_engine_t *eng, int32_t frame) {
   kn_ring_slot_t *slot = &eng->ring[(uint32_t)frame % KN_RING_SLOTS];
   uint8_t *rdram = eng->core.get_rdram_ptr(eng->core.ctx);
-  if (!rdram || !slot->rdram_copy) return false;
+  if (!rdram || !slot->rdram_copy || !slot->cpu_copy) return false;
+
+  /* Validate CPU capture into scratch buffer BEFORE overwriting slot or marking it valid. */
+  uint32_t cpu_sz = eng->core.sync_read_cpu(eng->core.ctx, eng->scratch_cpu_buf, eng->cpu_max_size);
+  if (cpu_sz == 0u || cpu_sz > eng->cpu_max_size) return false;
 
   memcpy(slot->rdram_copy, rdram, eng->rdram_size);
-  slot->cpu_size = eng->core.sync_read_cpu(eng->core.ctx, slot->cpu_copy, eng->cpu_max_size);
+  memcpy(slot->cpu_copy, eng->scratch_cpu_buf, cpu_sz);
+  slot->cpu_size = cpu_sz;
   eng->core.pack_hidden_state(eng->core.ctx, slot->hidden_words);
+  if (eng->core.read_softfloat) {
+    eng->core.read_softfloat(eng->core.ctx, &slot->softfloat_rounding_mode, &slot->softfloat_exception_flags);
+  } else {
+    slot->softfloat_rounding_mode = 0u;
+    slot->softfloat_exception_flags = 0u;
+  }
   if (eng->hle_size > 0 && slot->hle_copy && eng->core.hle_save_to) {
     eng->core.hle_save_to(eng->core.ctx, slot->hle_copy);
     slot->hle_size = eng->hle_size;
@@ -37,14 +70,18 @@ static bool save_ring_slot(kn_rb_engine_t *eng, int32_t frame) {
 
 static bool restore_ring_slot(kn_rb_engine_t *eng, int32_t frame) {
   const kn_ring_slot_t *slot = &eng->ring[(uint32_t)frame % KN_RING_SLOTS];
-  if (slot->frame != frame) return false;
+  if (slot->frame != frame || slot->cpu_size == 0u || slot->cpu_size > eng->cpu_max_size) return false;
   uint8_t *rdram = eng->core.get_rdram_ptr(eng->core.ctx);
   if (!rdram) return false;
 
+  /* Restore CPU first so a failed write leaves live RDRAM/HLE/SoftFloat untouched. */
+  if (eng->core.sync_write_cpu(eng->core.ctx, slot->cpu_copy, slot->cpu_size) != 0) return false;
   memcpy(rdram, slot->rdram_copy, eng->rdram_size);
   if (eng->core.post_rdram_restore) eng->core.post_rdram_restore(eng->core.ctx);
-  if (eng->core.sync_write_cpu(eng->core.ctx, slot->cpu_copy, slot->cpu_size) != 0) return false;
   eng->core.restore_hidden_state(eng->core.ctx, slot->hidden_words);
+  if (eng->core.write_softfloat) {
+    eng->core.write_softfloat(eng->core.ctx, slot->softfloat_rounding_mode, slot->softfloat_exception_flags);
+  }
   if (slot->hle_size > 0 && slot->hle_copy && eng->core.hle_restore_from) {
     eng->core.hle_restore_from(eng->core.ctx, slot->hle_copy);
   }
@@ -74,6 +111,7 @@ bool kn_rb_init(
   eng->delay_frames = delay_frames;
   eng->current_frame = 0;
   eng->pending_rollback_frame = -1;
+  eng->edge_stall_max_ticks = KN_EDGE_STALL_MAX_TICKS;
 
   eng->rdram_size = core.get_rdram_size(core.ctx);
   eng->cpu_max_size = 512u * 1024u;
@@ -98,6 +136,8 @@ bool kn_rb_init(
   }
 
   for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
+    eng->last_real_frame[p] = -1;
+    eng->highest_contiguous[p] = -1;
     for (int f = 0; f < KN_INPUT_RING_SIZE; f += 1) {
       eng->input_frame_tag[p][f] = -1;
     }
@@ -113,6 +153,9 @@ bool kn_rb_init(
       eng->input_frame_tag[p][f % KN_INPUT_RING_SIZE] = f;
       eng->inputs[p][f % KN_INPUT_RING_SIZE] = KN_NEUTRAL_INPUT;
     }
+  }
+  for (int p = 0; p < num_players; p += 1) {
+    advance_contiguous(eng, p);
   }
 
   /* D14: CopyColor/DepthToRDRAM OFF in netplay / ON in solo. */
@@ -153,7 +196,12 @@ int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t in
 
   eng->input_frame_tag[slot][idx] = frame;
   eng->inputs[slot][idx] = input;
-  eng->last_real_input[slot] = input;
+  /* Update predictor history strictly monotonically so out-of-order packets never regress it. */
+  if (frame > eng->last_real_frame[slot]) {
+    eng->last_real_frame[slot] = frame;
+    eng->last_real_input[slot] = input;
+  }
+  advance_contiguous(eng, slot);
 
   if (frame < eng->current_frame && eng->applied_frame_tag[idx] == frame) {
     if (!kn_inputs_equal(eng->applied_inputs[slot][idx], input)) {
@@ -181,19 +229,39 @@ bool kn_rb_admission_install(
     const int32_t *tag_values,
     size_t tag_count) {
   if (!eng || !rdram_bytes || rdram_size != eng->rdram_size || snapshot_frame < 0) return false;
+  if (!cpu_bytes || cpu_size == 0u || cpu_size > eng->cpu_max_size || !hidden_words) return false;
   if (snapshot_frame > 0 && (tag_count == 0 || !tag_frames || !tag_values)) return false;
+  /* Strictly require HLE length to match the core's expected HLE size (prevents OOB reads). */
+  if (hle_size != eng->hle_size) return false;
+  if (hle_size > 0u && !hle_bytes) return false;
 
   uint8_t *rdram = eng->core.get_rdram_ptr(eng->core.ctx);
   if (!rdram) return false;
+
+  /* Apply CPU restore FIRST: if rejected, live RDRAM/HLE/hidden/engine state remain untouched. */
+  if (eng->core.sync_write_cpu(eng->core.ctx, cpu_bytes, cpu_size) != 0) return false;
+
   memcpy(rdram, rdram_bytes, rdram_size);
   if (eng->core.post_rdram_restore) eng->core.post_rdram_restore(eng->core.ctx);
-  if (eng->core.sync_write_cpu(eng->core.ctx, cpu_bytes, cpu_size) != 0) return false;
   eng->core.restore_hidden_state(eng->core.ctx, hidden_words);
-  if (hle_size > 0 && hle_bytes && eng->core.hle_restore_from) {
+  if (eng->core.write_softfloat) {
+    eng->core.write_softfloat(eng->core.ctx, 0u, 0u);
+  }
+  if (hle_size > 0u && eng->core.hle_restore_from) {
     eng->core.hle_restore_from(eng->core.ctx, hle_bytes);
   }
 
+  /* Clear ALL pre-admission ring slots, input history, predictor state, and applied tags. */
   for (int i = 0; i < KN_RING_SLOTS; i += 1) eng->ring[i].frame = -1;
+  for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
+    eng->last_real_input[p] = KN_NEUTRAL_INPUT;
+    eng->last_real_frame[p] = -1;
+    eng->highest_contiguous[p] = snapshot_frame - 1;
+    for (int f = 0; f < KN_INPUT_RING_SIZE; f += 1) {
+      eng->input_frame_tag[p][f] = -1;
+      eng->inputs[p][f] = KN_NEUTRAL_INPUT;
+    }
+  }
   for (int f = 0; f < KN_INPUT_RING_SIZE; f += 1) {
     eng->applied_frame_tag[f] = -1;
     eng->applied_tag_frame[f] = -1;
@@ -208,6 +276,7 @@ bool kn_rb_admission_install(
 
   eng->current_frame = snapshot_frame;
   eng->pending_rollback_frame = -1;
+  eng->edge_stall_ticks = 0u;
   return save_ring_slot(eng, snapshot_frame);
 }
 
@@ -237,9 +306,15 @@ int kn_rb_step(kn_rb_engine_t *eng, kn_input_t local_input) {
   if (!eng) return -1;
   int32_t input_frame = eng->current_frame + eng->delay_frames;
   int in_idx = input_frame % KN_INPUT_RING_SIZE;
-  eng->input_frame_tag[eng->local_slot][in_idx] = input_frame;
-  eng->inputs[eng->local_slot][in_idx] = local_input;
-  eng->last_real_input[eng->local_slot] = local_input;
+  if (eng->input_frame_tag[eng->local_slot][in_idx] != input_frame) {
+    eng->input_frame_tag[eng->local_slot][in_idx] = input_frame;
+    eng->inputs[eng->local_slot][in_idx] = local_input;
+    if (input_frame > eng->last_real_frame[eng->local_slot]) {
+      eng->last_real_frame[eng->local_slot] = input_frame;
+      eng->last_real_input[eng->local_slot] = local_input;
+    }
+    advance_contiguous(eng, eng->local_slot);
+  }
 
   /* 1. Execute pending rollback headlessly (D12/D13: skip presentation & SAB audio writes). */
   if (eng->pending_rollback_frame >= 0 && eng->pending_rollback_frame < eng->current_frame) {
@@ -257,7 +332,20 @@ int kn_rb_step(kn_rb_engine_t *eng, kn_input_t local_input) {
     }
   }
 
-  /* 2. Step current frame forward with presentation + SAB audio writes active. */
+  /* 2. Enforce 7-frame rollback edge stall with bounded recovery deadline before overwriting ring. */
+  if (eng->num_players > 1) {
+    int32_t confirmed = compute_confirmed_frame(eng);
+    if (eng->current_frame - confirmed > KN_EDGE_STALL_DEPTH) {
+      eng->edge_stall_ticks += 1u;
+      if (eng->edge_stall_ticks >= eng->edge_stall_max_ticks) {
+        return KN_RB_STALLED_TIMEOUT;
+      }
+      return KN_RB_STALLED_EDGE;
+    }
+  }
+
+  /* 3. Step current frame forward with presentation + SAB audio writes active. */
+  eng->edge_stall_ticks = 0u;
   if (!step_one(eng, eng->current_frame, false)) return -4;
   eng->current_frame += 1;
   return eng->current_frame;

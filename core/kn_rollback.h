@@ -49,6 +49,10 @@ typedef struct {
   int32_t input_frame_tag[KN_MAX_PLAYERS][KN_INPUT_RING_SIZE];
   kn_input_t inputs[KN_MAX_PLAYERS][KN_INPUT_RING_SIZE];
   kn_input_t last_real_input[KN_MAX_PLAYERS];
+  int32_t last_real_frame[KN_MAX_PLAYERS];
+  int32_t highest_contiguous[KN_MAX_PLAYERS];
+  uint32_t edge_stall_ticks;
+  uint32_t edge_stall_max_ticks;
 
   int32_t applied_frame_tag[KN_INPUT_RING_SIZE];
   kn_input_t applied_inputs[KN_MAX_PLAYERS][KN_INPUT_RING_SIZE];

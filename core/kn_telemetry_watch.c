@@ -1,18 +1,15 @@
 #include "kn_telemetry_watch.h"
 #include <string.h>
 
+/**
+ * Verified ROM telemetry watch specs (D6).
+ * Only independently verified ROM hashes appear here (Smash Remix 2.0.0 is deliberately
+ * omitted until verified, matching `tests/ts/address-maps.test.ts`).
+ */
 static const kn_rom_watch_spec_t KN_KNOWN_WATCH_SPECS[] = {
     {
         /* Super Smash Bros. (US) */
         .rom_sha256 = "15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d",
-        .scene_curr_addr = 0x0a4ad0u,
-        .battle_scene_id = 0x16u,
-        .stocks_base_addr = 0x0a4d33u,
-        .player_stride = 0x74u,
-    },
-    {
-        /* Smash Remix 2.0.0 */
-        .rom_sha256 = "73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130",
         .scene_curr_addr = 0x0a4ad0u,
         .battle_scene_id = 0x16u,
         .stocks_base_addr = 0x0a4d33u,
@@ -27,6 +24,14 @@ static const kn_rom_watch_spec_t KN_KNOWN_WATCH_SPECS[] = {
         .player_stride = 0x74u,
     },
 };
+
+/* Mupen64Plus stores 32-bit N64 RDRAM words in host little-endian order: byte A lives at A ^ 3. */
+static inline bool rdram_u8(const uint8_t *rdram, uint32_t rdram_size, uint32_t addr, uint8_t *out) {
+  uint32_t host_off = addr ^ 3u;
+  if (host_off >= rdram_size) return false;
+  *out = rdram[host_off];
+  return true;
+}
 
 bool kn_telemetry_init(
     kn_telemetry_bridge_t *bridge,
@@ -50,7 +55,7 @@ bool kn_telemetry_init(
       return true;
     }
   }
-  /* Unknown ROM: runs normally with telemetry marked unavailable (D6). */
+  /* Unknown or unverified ROM: runs normally with telemetry marked unavailable (D6). */
   bridge->spec = NULL;
   return false;
 }
@@ -62,16 +67,20 @@ void kn_telemetry_sample_frame(
     uint32_t rdram_size) {
   if (!bridge || !bridge->spec || !rdram || frame < 0) return;
   const kn_rom_watch_spec_t *s = bridge->spec;
-  if (s->scene_curr_addr >= rdram_size) return;
+  uint8_t scene = 0u;
+  if (!rdram_u8(rdram, rdram_size, s->scene_curr_addr, &scene)) return;
 
   kn_telemetry_sample_t *dst = &bridge->history[frame % KN_TELEMETRY_HISTORY];
   dst->attempt_id = bridge->attempt_id;
   dst->frame = frame;
-  dst->scene_curr = rdram[s->scene_curr_addr];
-  dst->in_battle = (dst->scene_curr == s->battle_scene_id);
+  dst->scene_curr = scene;
+  dst->in_battle = (scene == s->battle_scene_id);
   for (uint32_t p = 0; p < 4; p += 1) {
     uint32_t addr = s->stocks_base_addr + p * s->player_stride;
-    dst->stocks[p] = (dst->in_battle && addr < rdram_size) ? (int8_t)rdram[addr] : (int8_t)-1;
+    uint8_t raw_stock = 0u;
+    dst->stocks[p] = (dst->in_battle && rdram_u8(rdram, rdram_size, addr, &raw_stock))
+                         ? (int8_t)raw_stock
+                         : (int8_t)-1;
   }
 }
 
@@ -93,9 +102,8 @@ bool kn_telemetry_read_raw_live(
     uint32_t rdram_size,
     uint32_t addr,
     uint8_t *out_byte) {
-  if (!bridge || !bridge->allow_raw_live_reads || !rdram || !out_byte || addr >= rdram_size) {
+  if (!bridge || !bridge->allow_raw_live_reads || !rdram || !out_byte) {
     return false;
   }
-  *out_byte = rdram[addr];
-  return true;
+  return rdram_u8(rdram, rdram_size, addr, out_byte);
 }
