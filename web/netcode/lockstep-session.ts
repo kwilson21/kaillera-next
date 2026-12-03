@@ -32,6 +32,7 @@ export class LockstepSession {
   private readonly absentSinceMs = new Map<number, number>();
   private lastSentFrame = -1;
   private unsubInputs: (() => void) | null = null;
+  private unsubControl: (() => void) | null = null;
 
   constructor(
     core: SimulationCore,
@@ -70,6 +71,19 @@ export class LockstepSession {
         const frame = pkt.startFrame - i;
         const inp = pkt.frames[i];
         if (inp && frame >= 0) this.tracker.recordInput(pkt.slot, frame, inp);
+      }
+    });
+
+    this.unsubControl = this.transport.onControl((_fromSlot, msg) => {
+      if (msg.attemptId !== this.attemptId || msg.type !== 'seal-tail') return;
+      for (const [frame, tuple] of msg.inputs) {
+        this.tracker.recordInput(msg.departedSlot, frame, {
+          buttons: tuple[0],
+          lx: tuple[1],
+          ly: tuple[2],
+          cx: tuple[3],
+          cy: tuple[4],
+        });
       }
     });
   }
@@ -131,12 +145,27 @@ export class LockstepSession {
   }
 
   applySealFrame(departedSlot: number, sealFrame: number): void {
+    const prevContig = this.tracker.getHighestContiguous(departedSlot);
     this.tracker.applySealFrame(departedSlot, sealFrame);
     this.absentSinceMs.delete(departedSlot);
+    if (prevContig >= 0) {
+      const tail = this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 512));
+      if (tail.length > 0) {
+        this.transport.sendControl({
+          type: 'seal-tail',
+          attemptId: this.attemptId,
+          departedSlot,
+          sealFrame,
+          inputs: tail.map(([f, inp]) => [f, [inp.buttons, inp.lx, inp.ly, inp.cx, inp.cy]]),
+        });
+      }
+    }
   }
 
   destroy(): void {
     this.unsubInputs?.();
+    this.unsubControl?.();
     this.unsubInputs = null;
+    this.unsubControl = null;
   }
 }

@@ -78,18 +78,20 @@ export class InputSabWriter {
 export class InputSabReader {
   private readonly view: Int32Array;
   private lastStable: N64Input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  private lastEpoch = 0;
 
   constructor(sab: SharedArrayBuffer) {
     if (sab.byteLength < INPUT_SAB_BYTES) {
       throw new RangeError(`Input SAB too small (${sab.byteLength} < ${INPUT_SAB_BYTES})`);
     }
     this.view = new Int32Array(sab, 0, 8);
+    this.lastEpoch = Atomics.load(this.view, WORD_EPOCH);
   }
 
   /**
    * Lock-free seqlock consume for one forward frame:
    * returns `heldMask | latchedPressMask` and atomically clears `latchedPressMask` via `Atomics.exchange`
-   * ONLY after observing a consistent even seqlock snapshot (never drops latches on preempted writer).
+   * ONLY after observing a consistent even seqlock + unchanged attempt epoch.
    */
   consumeForward(): N64Input {
     let held = 0;
@@ -97,9 +99,11 @@ export class InputSabReader {
     let ly = 0;
     let cx = 0;
     let cy = 0;
+    let epoch = this.lastEpoch;
     let stable = false;
 
     for (let spins = 0; spins < 1024; spins += 1) {
+      const epoch1 = Atomics.load(this.view, WORD_EPOCH);
       const seq1 = Atomics.load(this.view, WORD_SEQLOCK);
       if ((seq1 & 1) !== 0) continue;
       held = Atomics.load(this.view, WORD_HELD_BUTTONS) & 0xffff;
@@ -108,19 +112,38 @@ export class InputSabReader {
       cx = Atomics.load(this.view, WORD_CX);
       cy = Atomics.load(this.view, WORD_CY);
       const seq2 = Atomics.load(this.view, WORD_SEQLOCK);
-      if (seq1 === seq2) {
+      const epoch2 = Atomics.load(this.view, WORD_EPOCH);
+      if (seq1 === seq2 && epoch1 === epoch2) {
+        epoch = epoch1;
         stable = true;
         break;
       }
     }
 
     if (!stable) {
-      // Writer remained preempted mid-update: preserve latched presses for next tick.
+      const currEpoch = Atomics.load(this.view, WORD_EPOCH);
+      if (currEpoch !== this.lastEpoch) {
+        this.lastEpoch = currEpoch;
+        this.lastStable = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+      }
+      return this.lastStable;
+    }
+
+    if (epoch !== this.lastEpoch) {
+      this.lastEpoch = epoch;
+      this.lastStable = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+    }
+
+    const latched = Atomics.exchange(this.view, WORD_LATCHED_MASK, 0) & 0xffff;
+    const epochAfter = Atomics.load(this.view, WORD_EPOCH);
+    if (epochAfter !== epoch) {
+      // Blur or attempt change happened concurrently: discard pre-transition held/latched input.
+      this.lastEpoch = epochAfter;
+      this.lastStable = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
       return this.lastStable;
     }
 
     this.lastStable = { buttons: held, lx, ly, cx, cy };
-    const latched = Atomics.exchange(this.view, WORD_LATCHED_MASK, 0) & 0xffff;
     return {
       buttons: (held | latched) & 0xffff,
       lx,

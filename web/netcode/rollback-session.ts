@@ -4,7 +4,6 @@ import {
   MAX_DELAY,
   MAX_VISIBLE_RB,
   REDUNDANCY_K,
-  RING_SLOTS,
   inputTagEdge,
 } from '../../shared/constants.ts';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
@@ -17,6 +16,7 @@ import {
 } from '../../shared/protocol/wire-codec.ts';
 import { validateAdmissionBundle, type AdmissionBundle } from './admission.ts';
 import { ConfirmedTracker } from './confirmed-tracker.ts';
+import { SnapshotRing } from './snapshot-ring.ts';
 import type {
   CoreSnapshot,
   DesyncNotice,
@@ -55,21 +55,16 @@ export class RollbackSession {
   private readonly transport: TransportAdapter;
   private readonly activeSlots: number[];
   private readonly hashCadence: number;
+  private readonly edgeStallDeadlineMs: number;
   private readonly onDesyncNotice: ((notice: DesyncNotice) => void) | undefined;
   private readonly mutantSkipTagSeed: boolean;
-
-  private readonly ring = new Map<number, CoreSnapshot>();
-  private readonly ringOrder: number[] = [];
-  private readonly appliedFrameTags = new Int32Array(32).fill(-1);
-  private readonly appliedInputsRing: Array<Array<N64Input | undefined>> = Array.from({ length: 32 }, () =>
-    Array.from({ length: 4 }),
-  );
+  private readonly snapshots = new SnapshotRing();
   private readonly scratchFrameInputs = new Map<number, N64Input>();
-  private readonly appliedTagFrame = new Map<number, number>();
   private readonly lastPredicted: Array<N64Input> = [NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT];
   private readonly confirmedHashes = new Map<number, { readonly rdramHash: number; readonly cpuHash: number }>();
   private readonly publishedHashFrames = new Set<number>();
   private pendingRollbackFrame: number | null = null;
+  private edgeStallStartedAtMs: number | null = null;
   private lastSentInputFrame = -1;
   private unsubInputs: (() => void) | null = null;
   private unsubControl: (() => void) | null = null;
@@ -78,6 +73,12 @@ export class RollbackSession {
     if (!Number.isInteger(config.delay) || config.delay < 0 || config.delay > MAX_DELAY) {
       throw new RangeError(`delay ${config.delay} outside [0, ${MAX_DELAY}]`);
     }
+    if (
+      (config.activeSlots.length === 1 && config.delay !== 0) ||
+      (config.activeSlots.length > 1 && config.delay < 1)
+    ) {
+      throw new RangeError(`Invalid delay ${config.delay} for ${config.activeSlots.length} slot(s)`);
+    }
     this.core = core;
     this.transport = transport;
     this.attemptId = config.attemptId;
@@ -85,6 +86,7 @@ export class RollbackSession {
     this.delay = config.delay;
     this.activeSlots = [...config.activeSlots];
     this.hashCadence = config.hashCadenceFrames ?? 30;
+    this.edgeStallDeadlineMs = Math.max(1000, config.edgeStallDeadlineMs ?? 10_000);
     this.onDesyncNotice = config.onDesyncNotice;
     this.mutantSkipTagSeed = config.mutantSkipTagSeed ?? false;
     this.tracker = new ConfirmedTracker(config.attemptId, config.localSlot, config.activeSlots, -1);
@@ -110,23 +112,34 @@ export class RollbackSession {
     const check = validateAdmissionBundle(bundle, this.core.coreBuildId);
     if (!check.ok) return false;
 
-    this.ring.clear();
-    this.ringOrder.length = 0;
-    this.appliedFrameTags.fill(-1);
-    this.appliedTagFrame.clear();
+    this.snapshots.clear();
     this.pendingRollbackFrame = null;
+    this.edgeStallStartedAtMs = null;
 
     this.core.loadSnapshot(bundle.snapshotBytes, bundle.snapshotFrame);
     this.saveRingSnapshot(bundle.snapshotFrame);
 
     if (!this.mutantSkipTagSeed) {
       for (const [frame, tag] of bundle.appliedTagFrames) {
-        this.appliedTagFrame.set(frame, tag);
+        this.snapshots.setAppliedTag(frame, tag);
       }
     }
 
-    for (const slot of bundle.activeSlots) {
+    const bundleSlotSet = new Set(bundle.activeSlots);
+    for (const slot of this.activeSlots) {
       this.tracker.addSlot(slot, bundle.snapshotFrame - 1);
+      // Seed joining slots not present in bundle up through admissionFrame + delay - 1.
+      if (!bundleSlotSet.has(slot)) {
+        for (let f = bundle.snapshotFrame; f < bundle.admissionFrame + this.delay; f += 1) {
+          this.tracker.recordInput(slot, f, NEUTRAL_INPUT);
+        }
+      }
+    }
+    for (const slot of bundle.activeSlots) {
+      if (!this.activeSlots.includes(slot)) {
+        this.activeSlots.push(slot);
+        this.tracker.addSlot(slot, bundle.snapshotFrame - 1);
+      }
     }
     for (const entry of bundle.inputTail) {
       this.tracker.recordInput(entry.slot, entry.frame, entry.input);
@@ -146,22 +159,34 @@ export class RollbackSession {
     return true;
   }
 
+  /** Admit a newly joined remote slot cleanly at `admissionFrame` with neutral delay seed. */
+  admitRemoteSlot(slot: number, admissionFrame: number): void {
+    if (!this.activeSlots.includes(slot)) this.activeSlots.push(slot);
+    this.tracker.addSlot(slot, admissionFrame - 1);
+    for (let f = admissionFrame; f < admissionFrame + this.delay; f += 1) {
+      this.tracker.recordInput(slot, f, NEUTRAL_INPUT);
+    }
+    if (admissionFrame < this.core.getFrame()) {
+      this.scheduleRollback(admissionFrame);
+    }
+  }
+
   /** Export a unified AdmissionBundle from the latest confirmed ring slot (D18). */
   exportAdmissionBundle(): AdmissionBundle | null {
-    const confirmed = this.tracker.getLocalConfirmedFrame();
     const head = this.core.getFrame();
-    const targetFrame = Math.max(0, Math.min(head, confirmed));
-    let bestSnap: CoreSnapshot | null = null;
-    for (const [frame, snap] of this.ring.entries()) {
-      if (frame <= targetFrame && (!bestSnap || frame > bestSnap.frame)) {
-        bestSnap = snap;
-      }
+    if (this.pendingRollbackFrame !== null) {
+      const target = this.pendingRollbackFrame;
+      this.pendingRollbackFrame = null;
+      if (target < head) this.executeReplay(target, head);
     }
+    const confirmed = this.tracker.getLocalConfirmedFrame();
+    const targetFrame = Math.max(0, Math.min(head, confirmed));
+    const bestSnap = this.snapshots.findLatestAtOrBefore(targetFrame);
     if (!bestSnap) return null;
 
     const appliedTags: Array<readonly [number, number]> = [];
     for (let f = Math.max(0, bestSnap.frame - this.delay); f <= bestSnap.frame; f += 1) {
-      appliedTags.push([f, this.appliedTagFrame.get(f) ?? f]);
+      appliedTags.push([f, this.snapshots.getAppliedTag(f) ?? f]);
     }
 
     const tail: Array<{ slot: number; frame: number; input: N64Input }> = [];
@@ -187,7 +212,7 @@ export class RollbackSession {
   }
 
   /** Author local input for current frame + delay, run any needed rollback replay, and step 1 frame. */
-  tick(localInput: N64Input): TickAction {
+  tick(localInput: N64Input, nowMs: number = Date.now()): TickAction {
     const currentFrame = this.core.getFrame();
     const inputFrame = currentFrame + this.delay;
 
@@ -197,7 +222,6 @@ export class RollbackSession {
       this.sendRedundantInputs(inputFrame);
     }
 
-    // 1. Execute any pending rollback replay before advancing.
     let didReplay = false;
     if (this.pendingRollbackFrame !== null) {
       const target = this.pendingRollbackFrame;
@@ -208,16 +232,18 @@ export class RollbackSession {
       }
     }
 
-    // 2. Enforce edge-stall bound (7 emulated frames; input-tag edge = frame - delay - 7).
     const confirmed = this.tracker.getLocalConfirmedFrame();
     const frameAdv = currentFrame - confirmed;
     if (frameAdv > MAX_VISIBLE_RB || inputTagEdge(currentFrame, this.delay) > confirmed) {
       this.stats.edgeStalls += 1;
+      if (this.edgeStallStartedAtMs === null) this.edgeStallStartedAtMs = nowMs;
+      if (nowMs - this.edgeStallStartedAtMs >= this.edgeStallDeadlineMs) {
+        return 'stalled-timeout';
+      }
       this.requestMissingGaps(currentFrame);
       return 'stalled-edge';
     }
 
-    // 3. GGPO throttle at locked offsets: hard throttle >= delay + 2, soft hint >= delay + 1 (multiplayer only).
     if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_HARD_THROTTLE_OFFSET) {
       this.stats.hardThrottles += 1;
       this.requestMissingGaps(currentFrame);
@@ -227,10 +253,10 @@ export class RollbackSession {
       // Soft pacing hint: caller may sleep 1-2ms; simulation still steps cleanly.
     }
 
-    // 4. Assemble frame inputs (real or exact-last-input predicted) and step forward.
+    this.edgeStallStartedAtMs = null;
     const inputs = this.resolveInputsForFrame(currentFrame);
     this.recordAppliedFrame(currentFrame, inputs);
-    this.appliedTagFrame.set(currentFrame, currentFrame - this.delay);
+    this.snapshots.setAppliedTag(currentFrame, currentFrame - this.delay);
     this.core.stepFrame(inputs, false);
     this.saveRingSnapshot(currentFrame + 1);
     this.publishConfirmedHashes();
@@ -265,12 +291,12 @@ export class RollbackSession {
   }
 
   getAppliedTagFrame(frame: number): number | undefined {
-    return this.appliedTagFrame.get(frame);
+    return this.snapshots.getAppliedTag(frame);
   }
 
   /** Read-only ring lookup for confirmed-frame verification and /demo.html seek lab. */
   getRingSnapshot(frame: number): CoreSnapshot | undefined {
-    return this.ring.get(frame);
+    return this.snapshots.get(frame);
   }
 
   destroy(): void {
@@ -297,13 +323,11 @@ export class RollbackSession {
   }
 
   private getAppliedInput(frame: number, slot: number): N64Input | undefined {
-    const idx = frame & 31;
-    if (this.appliedFrameTags[idx] !== frame) return undefined;
-    return this.appliedInputsRing[idx]?.[slot];
+    return this.snapshots.getApplied(frame, slot);
   }
 
   private executeReplay(fromFrame: number, toFrame: number): void {
-    const snap = this.ring.get(fromFrame);
+    const snap = this.snapshots.get(fromFrame);
     if (!snap) return;
     const depth = toFrame - fromFrame;
     this.stats.rollbacks += 1;
@@ -448,25 +472,11 @@ export class RollbackSession {
   }
 
   private recordAppliedFrame(frame: number, inputs: ReadonlyMap<number, N64Input>): void {
-    const idx = frame & 31;
-    this.appliedFrameTags[idx] = frame;
-    const row = this.appliedInputsRing[idx]!;
-    for (let i = 0; i < this.activeSlots.length; i += 1) {
-      const slot = this.activeSlots[i]!;
-      row[slot] = inputs.get(slot);
-    }
+    this.snapshots.recordApplied(frame, this.activeSlots, inputs);
   }
 
   private saveRingSnapshot(frame: number): void {
-    const snap = this.core.saveSnapshot();
-    if (!this.ring.has(frame)) {
-      this.ringOrder.push(frame);
-    }
-    this.ring.set(frame, snap);
-    while (this.ringOrder.length > RING_SLOTS) {
-      const evicted = this.ringOrder.shift();
-      if (evicted !== undefined) this.ring.delete(evicted);
-    }
+    this.snapshots.save(frame, this.core.saveSnapshot(), this.delay);
   }
 
   private publishConfirmedHashes(): void {
@@ -474,7 +484,7 @@ export class RollbackSession {
     if (confirmed <= 0 || this.hashCadence <= 0) return;
     const bucket = Math.floor(confirmed / this.hashCadence) * this.hashCadence;
     if (bucket <= 0 || this.publishedHashFrames.has(bucket)) return;
-    const snap = this.ring.get(bucket);
+    const snap = this.snapshots.get(bucket);
     if (!snap) return;
     this.publishedHashFrames.add(bucket);
     this.confirmedHashes.set(bucket, { rdramHash: snap.rdramHash, cpuHash: snap.cpuHash });
