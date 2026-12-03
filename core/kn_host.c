@@ -9,10 +9,15 @@
  */
 #include "kn_core_abi.h"
 #include "kn_rollback.h"
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/html5.h>
+#endif
 
 #ifdef KN_LIBRETRO_LINKED
 typedef bool (*retro_environment_t)(unsigned cmd, void *data);
@@ -52,6 +57,8 @@ extern void kn_hle_save_to(uint8_t *buf);
 extern void kn_hle_restore_from(const uint8_t *buf);
 extern void kn_write_controller(int slot, int buttons, int lx, int ly, int cx, int cy);
 extern void kn_set_headless(int enable);
+extern void kn_set_skip_rdp_replay(int enable);
+extern void kn_set_skip_audio_output(int skip);
 extern void kn_set_fb_rdram_copy(int enable);
 #endif
 
@@ -94,24 +101,24 @@ static int host_step_frame(void *raw_ctx, bool headless) {
   kn_host_replay_depth = headless ? 1 : 0;
 #ifdef KN_LIBRETRO_LINKED
   kn_set_headless(headless ? 1 : 0);
+  kn_set_skip_rdp_replay(headless ? 1 : 0);
+  kn_set_skip_audio_output(headless ? 1 : 0);
   retro_run(); /* Path 1: returns synchronously on vi_frame_done (zero Asyncify). */
 #endif
   kn_host_replay_depth = 0;
   return 0;
 }
 
-static void host_write_input(void *raw_ctx, int slot, kn_input_t input) {
-  (void)raw_ctx;
+static void host_write_input(void *c, int slot, kn_input_t in) {
+  (void)c;
 #ifdef KN_LIBRETRO_LINKED
-  kn_write_controller(slot, (int)input.buttons, (int)input.lx, (int)input.ly, (int)input.cx, (int)input.cy);
+  kn_write_controller(slot, (int)in.buttons, (int)in.lx, (int)in.ly, (int)in.cx, (int)in.cy);
 #else
-  (void)slot;
-  (void)input;
+  (void)slot; (void)in;
 #endif
 }
 
-static uint8_t *host_get_rdram_ptr(void *raw_ctx) {
-  (void)raw_ctx;
+static uint8_t *host_get_rdram_ptr(void *c) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
   return kn_get_rdram_ptr();
 #else
@@ -119,8 +126,7 @@ static uint8_t *host_get_rdram_ptr(void *raw_ctx) {
 #endif
 }
 
-static uint32_t host_get_rdram_size(void *raw_ctx) {
-  (void)raw_ctx;
+static uint32_t host_get_rdram_size(void *c) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
   return kn_get_rdram_size();
 #else
@@ -128,58 +134,47 @@ static uint32_t host_get_rdram_size(void *raw_ctx) {
 #endif
 }
 
-static void host_post_rdram_restore(void *raw_ctx) {
-  (void)raw_ctx;
+static void host_post_rdram_restore(void *c) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
   kn_post_rdram_restore();
 #endif
 }
 
-static uint32_t host_sync_read_cpu(void *raw_ctx, uint8_t *buf, uint32_t max_size) {
-  (void)raw_ctx;
+static uint32_t host_sync_read_cpu(void *c, uint8_t *b, uint32_t m) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
-  return kn_sync_read_cpu(buf, max_size);
+  return kn_sync_read_cpu(b, m);
 #else
-  (void)buf;
-  (void)max_size;
-  return 0u;
+  (void)b; (void)m; return 0u;
 #endif
 }
 
-static int host_sync_write_cpu(void *raw_ctx, const uint8_t *buf, uint32_t size) {
-  (void)raw_ctx;
+static int host_sync_write_cpu(void *c, const uint8_t *b, uint32_t s) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
-  return kn_sync_write_cpu(buf, size);
+  return kn_sync_write_cpu(b, s);
 #else
-  (void)buf;
-  (void)size;
-  return 0;
+  (void)b; (void)s; return 0;
 #endif
 }
 
-static void host_pack_hidden(void *raw_ctx, uint32_t out_words[KN_HIDDEN_STATE_WORDS]) {
-  (void)raw_ctx;
+static void host_pack_hidden(void *c, uint32_t out[KN_HIDDEN_STATE_WORDS]) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
-  kn_pack_hidden_state_impl(out_words);
+  kn_pack_hidden_state_impl(out);
 #else
-  memset(out_words, 0, sizeof(uint32_t) * KN_HIDDEN_STATE_WORDS);
+  memset(out, 0, sizeof(uint32_t) * KN_HIDDEN_STATE_WORDS);
 #endif
 }
 
-static void host_restore_hidden(void *raw_ctx, const uint32_t in_words[KN_HIDDEN_STATE_WORDS]) {
-  (void)raw_ctx;
+static void host_restore_hidden(void *c, const uint32_t in[KN_HIDDEN_STATE_WORDS]) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
-  kn_restore_hidden_state_impl(in_words);
+  kn_restore_hidden_state_impl(in);
 #else
-  (void)in_words;
+  (void)in;
 #endif
 }
 
-static uint32_t host_hle_size(void *raw_ctx) {
-  (void)raw_ctx;
+static uint32_t host_hle_size(void *c) { (void)c;
 #ifdef KN_LIBRETRO_LINKED
-  int sz = kn_hle_state_size();
-  return sz > 0 ? (uint32_t)sz : 0u;
+  int sz = kn_hle_state_size(); return sz > 0 ? (uint32_t)sz : 0u;
 #else
   return 0u;
 #endif
@@ -203,61 +198,58 @@ static void host_hle_restore(void *raw_ctx, const uint8_t *buf) {
 #endif
 }
 
-static void host_read_softfloat(void *raw_ctx, uint8_t *rounding_mode, uint8_t *exception_flags) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+static void host_read_softfloat(void *c, uint8_t *rm, uint8_t *ef) {
 #ifdef KN_SOFTFLOAT_LINKED
-  (void)ctx;
-  if (rounding_mode) *rounding_mode = (uint8_t)softfloat_roundingMode;
-  if (exception_flags) *exception_flags = (uint8_t)softfloat_exceptionFlags;
+  (void)c;
+  if (rm) *rm = (uint8_t)softfloat_roundingMode;
+  if (ef) *ef = (uint8_t)softfloat_exceptionFlags;
 #else
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx) return;
-  if (rounding_mode) *rounding_mode = ctx->sf_rounding_mode;
-  if (exception_flags) *exception_flags = ctx->sf_exception_flags;
+  if (rm) *rm = ctx->sf_rounding_mode;
+  if (ef) *ef = ctx->sf_exception_flags;
 #endif
 }
 
-static void host_write_softfloat(void *raw_ctx, uint8_t rounding_mode, uint8_t exception_flags) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+static void host_write_softfloat(void *c, uint8_t rm, uint8_t ef) {
 #ifdef KN_SOFTFLOAT_LINKED
-  (void)ctx;
-  softfloat_roundingMode = rounding_mode;
-  softfloat_exceptionFlags = exception_flags;
+  (void)c; softfloat_roundingMode = rm; softfloat_exceptionFlags = ef;
 #else
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx) return;
-  ctx->sf_rounding_mode = rounding_mode;
-  ctx->sf_exception_flags = exception_flags;
+  ctx->sf_rounding_mode = rm; ctx->sf_exception_flags = ef;
 #endif
 }
 
-static void host_set_fb_rdram_copy(void *raw_ctx, bool enabled) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+static void host_set_fb_rdram_copy(void *c, bool en) {
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx) return;
-  ctx->fb_rdram_copy_enabled = enabled;
-  kn_host_fb_rdram_copy = enabled;
+  ctx->fb_rdram_copy_enabled = en;
+  kn_host_fb_rdram_copy = en;
 #ifdef KN_LIBRETRO_LINKED
-  kn_set_fb_rdram_copy(enabled ? 1 : 0);
+  kn_set_fb_rdram_copy(en ? 1 : 0);
 #endif
 }
 
-static void host_set_headless(void *raw_ctx, bool headless) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+static void host_set_headless(void *c, bool h) {
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx) return;
-  ctx->headless = headless;
+  ctx->headless = h;
 #ifdef KN_LIBRETRO_LINKED
-  kn_set_headless(headless ? 1 : 0);
+  kn_set_headless(h ? 1 : 0);
 #endif
 }
 
-static uint32_t host_read_session_save(void *raw_ctx, uint8_t *buf, uint32_t max_size) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+static uint32_t host_read_session_save(void *c, uint8_t *buf, uint32_t max_size) {
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx || !ctx->session_save_ram || !buf) return 0u;
   uint32_t n = ctx->session_save_size < max_size ? ctx->session_save_size : max_size;
   memcpy(buf, ctx->session_save_ram, n);
   return n;
 }
 
-static int host_write_session_save(void *raw_ctx, const uint8_t *buf, uint32_t size) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)raw_ctx;
+static int host_write_session_save(void *c, const uint8_t *buf, uint32_t size) {
+  kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx || !buf || size == 0u) return -1;
   uint8_t *copy = (uint8_t *)calloc(1, size);
   if (!copy) return -1;
@@ -269,28 +261,18 @@ static int host_write_session_save(void *raw_ctx, const uint8_t *buf, uint32_t s
 }
 
 kn_core_vtbl_t kn_host_create_vtbl(void) {
-  kn_host_ctx_t *ctx = (kn_host_ctx_t *)calloc(1, sizeof(kn_host_ctx_t));
   kn_core_vtbl_t vtbl = {
       .abi_version = KN_CORE_ABI_VERSION,
-      .ctx = ctx,
-      .step_frame = host_step_frame,
-      .write_input = host_write_input,
-      .get_rdram_ptr = host_get_rdram_ptr,
-      .get_rdram_size = host_get_rdram_size,
+      .ctx = calloc(1, sizeof(kn_host_ctx_t)),
+      .step_frame = host_step_frame, .write_input = host_write_input,
+      .get_rdram_ptr = host_get_rdram_ptr, .get_rdram_size = host_get_rdram_size,
       .post_rdram_restore = host_post_rdram_restore,
-      .sync_read_cpu = host_sync_read_cpu,
-      .sync_write_cpu = host_sync_write_cpu,
-      .pack_hidden_state = host_pack_hidden,
-      .restore_hidden_state = host_restore_hidden,
-      .hle_state_size = host_hle_size,
-      .hle_save_to = host_hle_save,
-      .hle_restore_from = host_hle_restore,
-      .read_softfloat = host_read_softfloat,
-      .write_softfloat = host_write_softfloat,
-      .set_fb_rdram_copy = host_set_fb_rdram_copy,
-      .set_headless = host_set_headless,
-      .read_session_save = host_read_session_save,
-      .write_session_save = host_write_session_save,
+      .sync_read_cpu = host_sync_read_cpu, .sync_write_cpu = host_sync_write_cpu,
+      .pack_hidden_state = host_pack_hidden, .restore_hidden_state = host_restore_hidden,
+      .hle_state_size = host_hle_size, .hle_save_to = host_hle_save, .hle_restore_from = host_hle_restore,
+      .read_softfloat = host_read_softfloat, .write_softfloat = host_write_softfloat,
+      .set_fb_rdram_copy = host_set_fb_rdram_copy, .set_headless = host_set_headless,
+      .read_session_save = host_read_session_save, .write_session_save = host_write_session_save,
   };
   return vtbl;
 }
@@ -311,21 +293,101 @@ static kn_core_vtbl_t kn_host_singleton_vtbl;
 static bool kn_host_singleton_active = false;
 
 #ifdef KN_LIBRETRO_LINKED
+typedef struct { const char *key; const char *value; } retro_variable_t;
+
+typedef void (*retro_hw_context_reset_t)(void);
+typedef uintptr_t (*retro_hw_get_current_framebuffer_t)(void);
+typedef void (*retro_proc_address_t)(void);
+typedef retro_proc_address_t (*retro_hw_get_proc_address_t)(const char *sym);
+
 typedef struct {
-  const char *key;
-  const char *value;
-} retro_variable_t;
+  unsigned context_type;
+  retro_hw_context_reset_t context_reset;
+  retro_hw_get_current_framebuffer_t get_current_framebuffer;
+  retro_hw_get_proc_address_t get_proc_address;
+  bool depth;
+  bool stencil;
+  bool bottom_left_origin;
+  unsigned version_major;
+  unsigned version_minor;
+  bool cache_context;
+  retro_hw_context_reset_t context_destroy;
+  bool debug_context;
+} retro_hw_render_callback_t;
+
+static retro_hw_render_callback_t kn_hw_render;
+static bool kn_hw_render_registered = false;
+
+static uintptr_t host_get_current_framebuffer(void) {
+  return 0u;
+}
+
+static retro_proc_address_t host_get_proc_address(const char *sym) {
+#ifdef __EMSCRIPTEN__
+  void *raw = emscripten_webgl_get_proc_address(sym);
+  retro_proc_address_t fn = NULL;
+  if (raw != NULL) {
+    memcpy(&fn, &raw, sizeof(fn));
+  }
+  return fn;
+#else
+  (void)sym;
+  return NULL;
+#endif
+}
+
+typedef void (*retro_log_printf_t)(unsigned level, const char *fmt, ...);
+typedef struct {
+  retro_log_printf_t log;
+} retro_log_callback_t;
+
+static void host_retro_log(unsigned level, const char *fmt, ...) {
+  if (level < 2u || fmt == NULL) return; /* Log warnings & errors only. */
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+}
 
 static bool host_retro_env(unsigned cmd, void *data) {
+  if (cmd == 9u || cmd == 31u) { /* GET_SYSTEM_DIRECTORY / GET_SAVE_DIRECTORY */
+    if (data != NULL) *(const char **)data = "/tmp";
+    return true;
+  }
+  if (cmd == 10u) return true; /* RETRO_ENVIRONMENT_SET_PIXEL_FORMAT */
+  if (cmd == 27u && data != NULL) { /* RETRO_ENVIRONMENT_GET_LOG_INTERFACE */
+    ((retro_log_callback_t *)data)->log = host_retro_log;
+    return true;
+  }
+  if (cmd == 14u && data != NULL) { /* RETRO_ENVIRONMENT_SET_HW_RENDER */
+    retro_hw_render_callback_t *cb = (retro_hw_render_callback_t *)data;
+    cb->get_current_framebuffer = host_get_current_framebuffer;
+    cb->get_proc_address = host_get_proc_address;
+    kn_hw_render = *cb;
+    kn_hw_render_registered = true;
+    return true;
+  }
   if (cmd == 15u && data != NULL) { /* RETRO_ENVIRONMENT_GET_VARIABLE */
     retro_variable_t *var = (retro_variable_t *)data;
-    if (var->key != NULL) {
-      if (strstr(var->key, "EnableCopyColorToRDRAM") != NULL) {
-        var->value = kn_host_fb_rdram_copy ? "Async" : "Off";
-        return true;
-      }
-      if (strstr(var->key, "EnableCopyDepthToRDRAM") != NULL) {
-        var->value = kn_host_fb_rdram_copy ? "FromMem" : "Off";
+    if (var->key == NULL) return false;
+    if (strstr(var->key, "EnableCopyColorToRDRAM") != NULL) {
+      var->value = kn_host_fb_rdram_copy ? "Async" : "Off";
+      return true;
+    }
+    if (strstr(var->key, "EnableCopyDepthToRDRAM") != NULL) {
+      var->value = kn_host_fb_rdram_copy ? "FromMem" : "Off";
+      return true;
+    }
+    static const struct { const char *sub; const char *val; } k_vars[] = {
+      {"cpucore", "pure_interpreter"},
+      {"rdp-plugin", "gliden64"},
+      {"rsp-plugin", "hle"},
+      {"43screensize", "640x480"},
+      {"NativeResFactor", "1"},
+    };
+    for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); i += 1) {
+      if (strstr(var->key, k_vars[i].sub) != NULL) {
+        var->value = k_vars[i].val;
         return true;
       }
     }
@@ -333,26 +395,12 @@ static bool host_retro_env(unsigned cmd, void *data) {
   return false;
 }
 
-static void host_retro_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch) {
-  (void)data;
-  (void)width;
-  (void)height;
-  (void)pitch;
+static void host_retro_video_refresh(const void *d, unsigned w, unsigned h, size_t p) {
+  (void)d; (void)w; (void)h; (void)p;
   kn_host_video_frames += 1u;
 }
-
-static void host_retro_audio_sample(int16_t left, int16_t right) {
-  (void)left;
-  (void)right;
-  kn_host_audio_frames += 1u;
-}
-
-static size_t host_retro_audio_batch(const int16_t *data, size_t frames) {
-  (void)data;
-  kn_host_audio_frames += (uint32_t)frames;
-  return frames;
-}
-
+static void host_retro_audio_sample(int16_t l, int16_t r) { (void)l; (void)r; kn_host_audio_frames += 1u; }
+static size_t host_retro_audio_batch(const int16_t *d, size_t n) { (void)d; kn_host_audio_frames += (uint32_t)n; return n; }
 static void host_retro_input_poll(void) {}
 
 static int16_t host_retro_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
@@ -399,6 +447,9 @@ int kn_host_load_rom(const uint8_t *rom_data, size_t rom_size) {
   info.size = rom_size;
   info.meta = NULL;
   if (!retro_load_game(&info)) return -2;
+  if (kn_hw_render_registered && kn_hw_render.context_reset != NULL) {
+    kn_hw_render.context_reset();
+  }
 #endif
   kn_host_game_loaded = true;
   return 0;
@@ -413,23 +464,20 @@ kn_core_vtbl_t *kn_host_get_default_vtbl(void) {
   return &kn_host_singleton_vtbl;
 }
 
-uint32_t kn_host_get_video_frame_count(void) {
-  return kn_host_video_frames;
+int kn_host_step_frame(int headless) {
+  return host_step_frame(kn_host_get_default_vtbl()->ctx, headless != 0);
 }
 
-uint32_t kn_host_get_audio_frame_count(void) {
-  return kn_host_audio_frames;
-}
+uint32_t kn_host_get_video_frame_count(void) { return kn_host_video_frames; }
+uint32_t kn_host_get_audio_frame_count(void) { return kn_host_audio_frames; }
 
 /** Unload any active ROM and tear down the libretro core cleanly. */
 void kn_host_deinit(void) {
 #ifdef KN_LIBRETRO_LINKED
-  if (kn_host_game_loaded) {
-    retro_unload_game();
-  }
-  if (kn_host_initialized) {
-    retro_deinit();
-  }
+  if (kn_hw_render_registered && kn_hw_render.context_destroy != NULL) kn_hw_render.context_destroy();
+  kn_hw_render_registered = false;
+  if (kn_host_game_loaded) retro_unload_game();
+  if (kn_host_initialized) retro_deinit();
 #endif
   if (kn_host_singleton_active) {
     kn_host_destroy_vtbl(&kn_host_singleton_vtbl);

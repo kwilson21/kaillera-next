@@ -168,6 +168,8 @@ void kn_write_controller(int slot, int buttons, int lx, int ly, int cx, int cy) 
 }
 
 void kn_set_headless(int enable) { g_headless = enable != 0; }
+void kn_set_skip_rdp_replay(int enable) { (void)enable; }
+void kn_set_skip_audio_output(int skip) { (void)skip; }
 void kn_set_fb_rdram_copy(int enable) { g_fb_copy = enable != 0; }
 
 /* SoftFloat globals synced directly by kn_host.c when KN_SOFTFLOAT_LINKED=1. */

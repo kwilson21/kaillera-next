@@ -1,0 +1,96 @@
+/**
+ * core/kn_wasm_bridge.c — Flat-scalar WASM bridge for kn_rollback + kn_host (ADR v3.1 D13, D14).
+ *
+ * Avoids passing C structs by value across the JS<->WASM boundary so Web Workers
+ * can directly drive the 12-slot full-copy split-RDRAM rollback engine and sample
+ * confirmed/full RDRAM hashes without manual struct layout marshalling.
+ */
+#include "kn_core_abi.h"
+#include "kn_rollback.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+extern kn_core_vtbl_t *kn_host_get_default_vtbl(void);
+
+static kn_rb_engine_t *g_rb_eng = NULL;
+static bool g_rb_active = false;
+
+int kn_host_rb_init(uint32_t attempt_id, int local_slot, int num_players, int delay_frames) {
+  if (g_rb_active && g_rb_eng != NULL) {
+    kn_rb_destroy(g_rb_eng);
+    g_rb_active = false;
+  }
+  if (g_rb_eng == NULL) {
+    g_rb_eng = (kn_rb_engine_t *)calloc(1, sizeof(kn_rb_engine_t));
+    if (g_rb_eng == NULL) return -1;
+  }
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl == NULL) return -2;
+  if (!kn_rb_init(g_rb_eng, *vtbl, attempt_id, local_slot, num_players, delay_frames, NULL, false)) {
+    return -3;
+  }
+  g_rb_active = true;
+  return 0;
+}
+
+int kn_host_rb_feed(int slot, int32_t frame, int buttons, int lx, int ly, int cx, int cy) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  kn_input_t in;
+  in.buttons = (uint16_t)(buttons & 0xffff);
+  in.lx = (int8_t)lx;
+  in.ly = (int8_t)ly;
+  in.cx = (int8_t)cx;
+  in.cy = (int8_t)cy;
+  return kn_rb_feed_input(g_rb_eng, slot, frame, in);
+}
+
+int kn_host_rb_step(int buttons, int lx, int ly, int cx, int cy) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  kn_input_t in;
+  in.buttons = (uint16_t)(buttons & 0xffff);
+  in.lx = (int8_t)lx;
+  in.ly = (int8_t)ly;
+  in.cx = (int8_t)cx;
+  in.cy = (int8_t)cy;
+  return kn_rb_step(g_rb_eng, in);
+}
+
+uint32_t kn_host_rb_get_rollbacks(void) {
+  return (g_rb_active && g_rb_eng != NULL) ? g_rb_eng->rollback_count : 0u;
+}
+
+uint32_t kn_host_rb_get_replay_frames(void) {
+  return (g_rb_active && g_rb_eng != NULL) ? g_rb_eng->replay_frames : 0u;
+}
+
+uint32_t kn_host_rb_get_frame(void) {
+  return (g_rb_active && g_rb_eng != NULL && g_rb_eng->current_frame >= 0) ? (uint32_t)g_rb_eng->current_frame : 0u;
+}
+
+uint32_t kn_host_rb_rdram_hash(void) {
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl == NULL || vtbl->get_rdram_ptr == NULL || vtbl->get_rdram_size == NULL) return 0u;
+  const uint8_t *rdram = vtbl->get_rdram_ptr(vtbl->ctx);
+  uint32_t sz = vtbl->get_rdram_size(vtbl->ctx);
+  if (rdram == NULL || sz == 0u) return 0u;
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < sz; i += 4u) {
+    uint32_t word = ((uint32_t)rdram[i]) | ((uint32_t)rdram[i + 1u] << 8) |
+                    ((uint32_t)rdram[i + 2u] << 16) | ((uint32_t)rdram[i + 3u] << 24);
+    h ^= word;
+    h *= 16777619u;
+  }
+  return h;
+}
+
+void kn_host_rb_destroy(void) {
+  if (g_rb_active && g_rb_eng != NULL) {
+    kn_rb_destroy(g_rb_eng);
+    g_rb_active = false;
+  }
+  if (g_rb_eng != NULL) {
+    free(g_rb_eng);
+    g_rb_eng = NULL;
+  }
+}
