@@ -1,7 +1,7 @@
 /**
  * Real-ROM G4 (3,600-frame Independent Null-Video WASM vs WebGL2 Rendered Parity),
- * G3 (Desktop 60 Hz Paced Forward + Headless Replay Cost), and G9 (Production WASM
- * `kn_rb_sample_confirmed_hash` / `kn_page_hash_sample` Checkpoint Cost) Runner.
+ * G3 (Desktop 60 Hz Paced Forward + Forced 7-Frame Rollback via production `kn_rb_step`),
+ * and G9 (Production WASM `kn_rb_sample_confirmed_hash` / `kn_page_hash_sample` Cost) Runner.
  *
  * Strictly fail-closed per K4: fails red if KN_ROM, kn_core_webgl2.{mjs,wasm},
  * or independently linked kn_core_null_video_real.{mjs,wasm} is missing.
@@ -70,63 +70,108 @@ self.onmessage = async (ev) => {
     // Boot 1 frame so g_dev & RDRAM are initialized.
     if (mod._kn_host_step_frame(0) !== 0) throw new Error('initial boot frame failed');
 
-    if (mode === 'g9-prod-hash') {
-      // Benchmark the EXACT production WASM checkpoint sampler (kn_rb_sample_confirmed_hash -> kn_page_hash_sample).
-      if (mod._kn_host_rb_init(1, 0, 1, 0) !== 0) throw new Error('kn_host_rb_init failed');
-      const prodHashTimesMs = [];
-      for (let f = 0; f < 360; f += 1) {
-        const stepRc = mod._kn_host_rb_step(0, 0, 0, 0, 0);
-        if (stepRc < 0) throw new Error('kn_host_rb_step failed at ' + f + ': ' + stepRc);
-        if (f >= 60 && f % 10 === 0) {
+    const pct = (arr, q) => {
+      const s = [...arr].sort((a, b) => a - b);
+      return Number((s[Math.floor(s.length * q)] ?? 0).toFixed(3));
+    };
+
+    if (mode === 'g3-g9-rb-bench') {
+      // Measure G3 forward frames, forced 7-frame single-tick rollbacks, and G9 checkpoint hashing
+      // ALL through the full production kn_rb_step path (including save_ring_slot, restore_ring_slot,
+      // telemetry sampling, and kn_rb_sample_confirmed_hash -> kn_page_hash_sample).
+      if (mod._kn_host_rb_init(1, 0, 2, 2) !== 0) throw new Error('kn_host_rb_init failed');
+      const forwardRbMs = [];
+      const sevenFrameRbMs = [];
+      const prodHashMs = [];
+
+      // Phase A: 240-frame warmup past N64 boot logo with confirmed inputs (0 rollbacks).
+      for (let f = 0; f < 240; f += 1) {
+        mod._kn_host_rb_feed(1, f, 0, 0, 0, 0, 0);
+        if (mod._kn_host_rb_step(0, 0, 0, 0, 0) < 0) throw new Error('G3 warmup rb_step failed at ' + f);
+      }
+
+      // Phase B: 240 real 60 Hz paced live forward frames through kn_rb_step + G9 checkpoint sampling.
+      for (let f = 240; f < 480; f += 1) {
+        mod._kn_host_rb_feed(1, f, 0, 0, 0, 0, 0);
+        const t0 = performance.now();
+        const rc = mod._kn_host_rb_step(0, 0, 0, 0, 0);
+        forwardRbMs.push(performance.now() - t0);
+        if (rc < 0) throw new Error('G3 forward rb_step failed at ' + f + ': ' + rc);
+        if (f % 10 === 0) {
           const h0 = performance.now();
           const h = mod._kn_host_rb_sample_confirmed_hash(f + 1);
-          prodHashTimesMs.push(performance.now() - h0);
-          if (h === 0) throw new Error('kn_host_rb_sample_confirmed_hash returned 0 at frame ' + (f + 1));
+          prodHashMs.push(performance.now() - h0);
+          if (h === 0) throw new Error('G9 sample_confirmed_hash returned 0 at frame ' + (f + 1));
         }
+        await new Promise((r) => setTimeout(r, 12));
       }
+
+      // Phase C: 40 forced 7-frame single-tick rollback bursts through production kn_rb_step
+      // (restore slot f-7 + 7 headless replays with 7 ring saves + 1 live frame with 1 ring save).
+      let cur = 480;
+      for (let burst = 0; burst < 40; burst += 1) {
+        const mispredictFrame = cur;
+        for (let j = 0; j < 7; j += 1) {
+          const rc = mod._kn_host_rb_step(0, 0, 0, 0, 0);
+          if (rc < 0) throw new Error('G3 spec step failed at ' + (cur + j) + ': ' + rc);
+        }
+        cur += 7;
+        const lx = ((burst % 2) === 0 ? 50 : -50);
+        for (let j = 0; j < 7; j += 1) {
+          mod._kn_host_rb_feed(1, mispredictFrame + j, 0, lx, 0, 0, 0);
+        }
+        mod._kn_host_rb_feed(1, cur, 0, lx, 0, 0, 0);
+        const rbBefore = mod._kn_host_rb_get_rollbacks();
+        const rfBefore = mod._kn_host_rb_get_replay_frames();
+        const t0 = performance.now();
+        const rc = mod._kn_host_rb_step(0, 0, 0, 0, 0);
+        sevenFrameRbMs.push(performance.now() - t0);
+        if (rc < 0) throw new Error('G3 7-frame rollback rb_step failed at ' + cur + ': ' + rc);
+        if (mod._kn_host_rb_get_rollbacks() !== rbBefore + 1 || mod._kn_host_rb_get_replay_frames() - rfBefore !== 7) {
+          throw new Error(
+            'G3 expected exact depth-7 rollback at burst ' +
+              burst +
+              ' (got rbDelta=' +
+              (mod._kn_host_rb_get_rollbacks() - rbBefore) +
+              ', rfDelta=' +
+              (mod._kn_host_rb_get_replay_frames() - rfBefore) +
+              ')',
+          );
+        }
+        cur += 1;
+        await new Promise((r) => setTimeout(r, 12));
+      }
+
       mod._kn_host_rb_destroy();
       mod._kn_host_deinit();
-      const sorted = [...prodHashTimesMs].sort((a, b) => a - b);
-      const pct = (q) => Number((sorted[Math.floor(sorted.length * q)] ?? 0).toFixed(3));
-      self.postMessage({ ok: true, mode, p50Ms: pct(0.5), p95Ms: pct(0.95), samples: sorted.length });
+      self.postMessage({
+        ok: true,
+        mode,
+        forwardP50Ms: pct(forwardRbMs, 0.5),
+        forwardP95Ms: pct(forwardRbMs, 0.95),
+        forwardP99Ms: pct(forwardRbMs, 0.99),
+        sevenFrameRbP50Ms: pct(sevenFrameRbMs, 0.5),
+        sevenFrameRbP95Ms: pct(sevenFrameRbMs, 0.95),
+        sevenFrameRbSamples: sevenFrameRbMs.length,
+        prodHashP50Ms: pct(prodHashMs, 0.5),
+        prodHashP95Ms: pct(prodHashMs, 0.95),
+        prodHashSamples: prodHashMs.length,
+      });
       return;
     }
 
+    // Mode 'g4-rendered': run full 3,600 frames via WebGL2 GLideN64 and capture RDRAM + CPU hashes.
     const rdramHashes = new Uint32Array(totalFrames);
     const cpuHashes = new Uint32Array(totalFrames);
-    const pacedForwardMs = [];
-    const headlessStepMs = [];
-
     for (let f = 0; f < totalFrames; f += 1) {
-      const t0 = performance.now();
-      const rc = mod._kn_host_step_frame(mode === 'headless' ? 1 : 0);
-      const dt = performance.now() - t0;
+      const rc = mod._kn_host_step_frame(0);
       if (rc !== 0) throw new Error('kn_host_step_frame failed at ' + f + ': ' + rc);
-      if (mode === 'headless') {
-        headlessStepMs.push(dt);
-      } else if (f >= 300 && f < 600) {
-        pacedForwardMs.push(dt);
-        await new Promise((r) => setTimeout(r, 12));
-      }
       rdramHashes[f] = mod._kn_host_rb_rdram_hash() >>> 0;
       cpuHashes[f] = mod._kn_host_rb_cpu_hash() >>> 0;
     }
-
-    const sortedSteps = [...(mode === 'headless' ? headlessStepMs : pacedForwardMs)].sort((a, b) => a - b);
-    const pct = (q) => Number((sortedSteps[Math.floor(sortedSteps.length * q)] ?? 0).toFixed(3));
-
     mod._kn_host_deinit();
     self.postMessage(
-      {
-        ok: true,
-        mode,
-        totalFrames,
-        p50Ms: pct(0.5),
-        p95Ms: pct(0.95),
-        p99Ms: pct(0.99),
-        rdramHashes,
-        cpuHashes,
-      },
+      { ok: true, mode, totalFrames, rdramHashes, cpuHashes },
       [rdramHashes.buffer, cpuHashes.buffer],
     );
   } catch (err) {
@@ -139,9 +184,8 @@ const INDEX_HTML = `<!doctype html>
 <html>
   <head><meta charset="utf-8" /><title>V2 Real-ROM G4 + G3 + G9</title></head>
   <body>
-    <canvas id="c-webgl2" width="640" height="480"></canvas>
-    <canvas id="c-headless" width="640" height="480"></canvas>
-    <canvas id="c-g9" width="640" height="480"></canvas>
+    <canvas id="c-g4" width="640" height="480"></canvas>
+    <canvas id="c-g3" width="640" height="480"></canvas>
     <script type="module">
       globalThis.runWebGL2Bench = async (totalFrames, watchdogMs) => {
         const runOne = (id, mode) => new Promise((resolve) => {
@@ -165,21 +209,13 @@ const INDEX_HTML = `<!doctype html>
           w.onerror = (ev) => finish({ ok: false, mode, error: ev.message });
           w.postMessage({ canvas: off, totalFrames, mode }, [off]);
         });
-        const rendered = await runOne('c-webgl2', 'rendered');
-        const headless = await runOne('c-headless', 'headless');
-        const g9 = await runOne('c-g9', 'g9-prod-hash');
+        const g4 = await runOne('c-g4', 'g4-rendered');
+        const g3g9 = await runOne('c-g3', 'g3-g9-rb-bench');
         return {
-          rendered: rendered.ok
-            ? {
-                ...rendered,
-                rdramHashes: Array.from(rendered.rdramHashes),
-                cpuHashes: Array.from(rendered.cpuHashes),
-              }
-            : rendered,
-          headless: headless.ok
-            ? { ...headless, rdramHashes: undefined, cpuHashes: undefined }
-            : headless,
-          g9,
+          g4: g4.ok
+            ? { ...g4, rdramHashes: Array.from(g4.rdramHashes), cpuHashes: Array.from(g4.cpuHashes) }
+            : g4,
+          g3g9,
         };
       };
     </script>
@@ -258,7 +294,7 @@ try {
   // 1. Independently linked null-video WASM target running in pure Node.js (zero WebGL2, zero browser).
   const nullVideo = await runIndependentNullVideoNode(TOTAL_FRAMES);
 
-  // 2. Full WebGL2 GLideN64 browser Worker target + headless replay + production G9 checkpoint sampler.
+  // 2. Full WebGL2 GLideN64 browser Worker target + production kn_rb_step G3/G9 benchmark.
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
   const res = await page.evaluate(
@@ -266,28 +302,27 @@ try {
     [TOTAL_FRAMES, WORKER_WATCHDOG_MS],
   );
 
-  assert.equal(res.rendered.ok, true, `WebGL2 run failed: ${res.rendered.error ?? 'unknown'}`);
-  assert.equal(res.headless.ok, true, `Headless replay run failed: ${res.headless.error ?? 'unknown'}`);
-  assert.equal(res.g9.ok, true, `G9 production checkpoint hash benchmark failed: ${res.g9.error ?? 'unknown'}`);
+  assert.equal(res.g4.ok, true, `G4 WebGL2 run failed: ${res.g4.error ?? 'unknown'}`);
+  assert.equal(res.g3g9.ok, true, `G3/G9 kn_rb_step benchmark failed: ${res.g3g9.error ?? 'unknown'}`);
   assert.ok(TOTAL_FRAMES >= 3600, `G4 requires >=3600 frames (got ${TOTAL_FRAMES})`);
 
   let rdramMismatches = 0;
   let cpuMismatches = 0;
   let firstMismatchFrame = -1;
   for (let i = 0; i < TOTAL_FRAMES; i += 1) {
-    const rDiff = res.rendered.rdramHashes[i] >>> 0 !== nullVideo.rdramHashes[i] >>> 0;
-    const cDiff = res.rendered.cpuHashes[i] >>> 0 !== nullVideo.cpuHashes[i] >>> 0;
+    const rDiff = res.g4.rdramHashes[i] >>> 0 !== nullVideo.rdramHashes[i] >>> 0;
+    const cDiff = res.g4.cpuHashes[i] >>> 0 !== nullVideo.cpuHashes[i] >>> 0;
     if (rDiff) rdramMismatches += 1;
     if (cDiff) cpuMismatches += 1;
     if ((rDiff || cDiff) && firstMismatchFrame < 0) firstMismatchFrame = i;
   }
 
-  const singleTick7FrameRbP95Ms = Number((res.headless.p95Ms * 7 + res.rendered.p95Ms).toFixed(3));
-  const g3FitsIn16_67MsBudget = singleTick7FrameRbP95Ms <= 16.67;
+  const g3ForwardPass = res.g3g9.forwardP95Ms <= 6.0;
+  const g3FitsIn16_67MsBudget = res.g3g9.sevenFrameRbP95Ms <= 16.67;
   console.log(
     JSON.stringify(
       {
-        ok: res.rendered.p95Ms <= 6.0 && g3FitsIn16_67MsBudget && rdramMismatches === 0 && cpuMismatches === 0,
+        ok: g3ForwardPass && g3FitsIn16_67MsBudget && rdramMismatches === 0 && cpuMismatches === 0,
         rom: ROM_PATH,
         framesCompared: TOTAL_FRAMES,
         g4NullVideoBinary: 'core/dist/kn_core_null_video_real.wasm (Node.js, zero WebGL2)',
@@ -297,16 +332,16 @@ try {
         g4FirstMismatchFrame: firstMismatchFrame,
         g4NullVideoNodeP50Ms: nullVideo.p50Ms,
         g4NullVideoNodeP95Ms: nullVideo.p95Ms,
-        g3DesktopForwardP50Ms: res.rendered.p50Ms,
-        g3DesktopForwardP95Ms: res.rendered.p95Ms,
-        g3DesktopForwardP99Ms: res.rendered.p99Ms,
-        g3DesktopHeadlessReplayP50Ms: res.headless.p50Ms,
-        g3DesktopHeadlessReplayP95Ms: res.headless.p95Ms,
-        g3SingleTick7FrameRbP95Ms: singleTick7FrameRbP95Ms,
+        g3RbForwardP50Ms: res.g3g9.forwardP50Ms,
+        g3RbForwardP95Ms: res.g3g9.forwardP95Ms,
+        g3RbForwardP99Ms: res.g3g9.forwardP99Ms,
+        g3Rb7FrameSingleTickP50Ms: res.g3g9.sevenFrameRbP50Ms,
+        g3Rb7FrameSingleTickP95Ms: res.g3g9.sevenFrameRbP95Ms,
+        g3Rb7FrameSamples: res.g3g9.sevenFrameRbSamples,
         g3FitsIn16_67MsBudget,
-        g9ProdCheckpointHashP50Ms: res.g9.p50Ms,
-        g9ProdCheckpointHashP95Ms: res.g9.p95Ms,
-        g9ProdCheckpointHashSamples: res.g9.samples,
+        g9ProdCheckpointHashP50Ms: res.g3g9.prodHashP50Ms,
+        g9ProdCheckpointHashP95Ms: res.g3g9.prodHashP95Ms,
+        g9ProdCheckpointHashSamples: res.g3g9.prodHashSamples,
       },
       null,
       2,
@@ -323,10 +358,10 @@ try {
     0,
     `G4 failed: ${cpuMismatches}/${TOTAL_FRAMES} CPU state hash mismatches vs independent null-video WASM (first at frame ${firstMismatchFrame})`,
   );
-  assert.ok(res.rendered.p95Ms <= 6.0, `G3 desktop forward p95 exceeded 6.0ms: got ${res.rendered.p95Ms}ms`);
+  assert.ok(g3ForwardPass, `G3 desktop forward kn_rb_step p95 exceeded 6.0ms: got ${res.g3g9.forwardP95Ms}ms`);
   assert.ok(
     g3FitsIn16_67MsBudget,
-    `G3 single-tick 7-frame rollback p95 exceeded 16.67ms frame budget: got ${singleTick7FrameRbP95Ms}ms (forward=${res.rendered.p95Ms}ms + 7*headless=${res.headless.p95Ms}ms); return replayModel choice (single-tick vs amortized) to owner`,
+    `G3 single-tick 7-frame kn_rb_step rollback p95 exceeded 16.67ms frame budget: got ${res.g3g9.sevenFrameRbP95Ms}ms; return replayModel choice (single-tick vs amortized) to owner`,
   );
 } finally {
   await browser.close();
