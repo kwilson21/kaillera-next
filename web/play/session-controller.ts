@@ -125,6 +125,11 @@ export class PlaySessionController {
     this.inputWriter.clearOnBlurOrAttemptChange();
   }
 
+  leave(): void {
+    this.wsClient.sendLeave();
+    this.close();
+  }
+
   close(): void {
     this.phase = 'closed';
     this.inputWriter.clearOnBlurOrAttemptChange();

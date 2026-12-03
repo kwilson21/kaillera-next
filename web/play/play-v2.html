@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kaillera-next v2 Play</title>
+    <link rel="stylesheet" href="./play-v2.css" />
+  </head>
+  <body>
+    <main class="v2-play-shell">
+      <header class="v2-header">
+        <h1>kaillera-next v2</h1>
+        <div class="v2-meta-group">
+          <span>Room: <strong id="v2-room-id">—</strong></span>
+          <span>Phase: <strong id="v2-phase">lobby</strong></span>
+          <span>Mode: <strong id="v2-mode">rollback</strong></span>
+          <span>Delay: <strong id="v2-delay-readout">0f</strong></span>
+          <span>Attempt: <strong id="v2-attempt-id">0</strong></span>
+        </div>
+      </header>
+
+      <section id="v2-desync-banner" class="v2-banner v2-banner-desync" role="status" aria-live="polite" hidden>
+        <div>
+          <strong>Desync detected (non-blocking).</strong>
+          <span id="v2-desync-detail">Gameplay continues until you choose manual resync.</span>
+        </div>
+        <div class="v2-banner-actions">
+          <button id="v2-manual-resync-btn" class="v2-btn v2-btn-primary" type="button">Request Manual Resync</button>
+          <button id="v2-desync-dismiss-btn" class="v2-btn" type="button">Dismiss</button>
+        </div>
+      </section>
+
+      <section
+        id="v2-match-save-banner"
+        class="v2-banner v2-banner-save"
+        role="region"
+        aria-label="Saved match return"
+        hidden
+      >
+        <div>
+          <strong>Recent match snapshot available.</strong>
+          <span id="v2-match-save-detail">Available within the 2-minute return window.</span>
+        </div>
+        <div class="v2-banner-actions">
+          <button id="v2-match-save-resume-btn" class="v2-btn v2-btn-primary" type="button">Resume Saved Match</button>
+          <button id="v2-match-save-discard-btn" class="v2-btn" type="button">Discard</button>
+        </div>
+      </section>
+
+      <div class="v2-stage-grid">
+        <section class="v2-stage-card" aria-label="Game viewport">
+          <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
+          <div class="v2-controls">
+            <button id="v2-audio-mute-btn" class="v2-btn" type="button" aria-pressed="false">Mute Audio</button>
+            <button id="v2-audio-flush-btn" class="v2-btn" type="button">Flush Audio Ring</button>
+            <button id="v2-leave-btn" class="v2-btn" type="button">Leave Room</button>
+          </div>
+          <p id="v2-status-line" class="v2-status-line">Ready.</p>
+        </section>
+
+        <aside class="v2-sidebar-card" aria-label="Room seats">
+          <h2>Room Seats</h2>
+          <ul id="v2-seats-list" class="v2-seats-list"></ul>
+          <p class="v2-status-line">Spectators: <strong id="v2-spectator-count">0</strong></p>
+        </aside>
+      </div>
+    </main>
+    <script type="module" src="/static/dist/v2-play.js"></script>
+  </body>
+</html>

@@ -14,6 +14,16 @@ export const MAX_RECONNECT_ATTEMPTS = 8;
 const ServerWsMessageSchema = z.discriminatedUnion('type', [
   z
     .object({
+      type: z.literal('joined'),
+      role: z.enum(['player', 'spectator']),
+      slot: z.number().int().min(0).max(3).nullable(),
+      seatGeneration: z.number().int().min(0),
+      reconnectToken: z.string().min(1).max(512).nullable(),
+      view: RoomViewSchema,
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal('room-view'),
       view: RoomViewSchema,
       reconnectToken: z.string().min(1).max(512).optional(),
@@ -21,10 +31,46 @@ const ServerWsMessageSchema = z.discriminatedUnion('type', [
     .strict(),
   z
     .object({
+      type: z.literal('attempt-started'),
+      attemptId: z.number().int().min(0),
+      view: RoomViewSchema,
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal('seal-request'),
       attemptId: z.number().int().min(0),
       departedSlot: z.number().int().min(0).max(3),
-      deadlineMs: z.number().int().min(0),
+      deadlineAtMs: z.number().int().min(0).optional(),
+      deadlineMs: z.number().int().min(0).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('seal-finalized'),
+      attemptId: z.number().int().min(0),
+      departedSlot: z.number().int().min(0).max(3),
+      sealFrame: z.number().int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('match-result-settled'),
+      attemptId: z.number().int().min(0),
+      status: z.enum(['settled', 'unconfirmed-conflict']),
+      winnerSlot: z.number().int().min(0).max(3).nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('left'),
+      ignoredStale: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('seal-reported'),
+      finalized: z.number().int().min(0).nullable(),
     })
     .strict(),
   z
@@ -114,6 +160,10 @@ export class RoomWsClient {
     });
   }
 
+  sendLeave(): boolean {
+    return this.send({ type: 'leave' });
+  }
+
   close(): void {
     this.closedByClient = true;
     this.ws?.close(WS_CLOSE_NORMAL, 'client-close');
@@ -146,23 +196,34 @@ export class RoomWsClient {
         const parsed = ServerWsMessageSchema.safeParse(JSON.parse(event.data));
         if (!parsed.success) return;
         const msg = parsed.data;
-        if (msg.type === 'room-view') {
-          if (msg.view.roomVersion > this.lastRoomVersion) {
-            this.lastRoomVersion = msg.view.roomVersion;
+        if (msg.type === 'joined' || msg.type === 'room-view' || msg.type === 'attempt-started') {
+          const tokenUpdated =
+            msg.type === 'joined' &&
+            msg.reconnectToken !== null &&
+            msg.reconnectToken !== this.reconnectToken &&
+            msg.view.roomVersion >= this.lastRoomVersion;
+          if (tokenUpdated && msg.reconnectToken) {
+            this.reconnectToken = msg.reconnectToken;
+          }
+          if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
+            this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
             // Reset backoff & update reconnectToken ONLY on an accepted higher-version room-view.
             this.reconnectAttempts = 0;
-            if (msg.reconnectToken) {
+            if ('reconnectToken' in msg && msg.reconnectToken) {
               this.reconnectToken = msg.reconnectToken;
             }
             this.opts.onRoomView(msg.view);
           }
         } else if (msg.type === 'seal-request') {
-          this.opts.onSealRequest?.({
-            attemptId: msg.attemptId,
-            departedSlot: msg.departedSlot,
-            deadlineMs: msg.deadlineMs,
-          });
-        } else {
+          const deadlineMs = msg.deadlineAtMs ?? msg.deadlineMs;
+          if (deadlineMs !== undefined) {
+            this.opts.onSealRequest?.({
+              attemptId: msg.attemptId,
+              departedSlot: msg.departedSlot,
+              deadlineMs,
+            });
+          }
+        } else if (msg.type === 'error') {
           this.opts.onError?.(msg.code, msg.message);
         }
       } catch {
