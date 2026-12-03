@@ -76,7 +76,8 @@ self.onmessage = async (ev) => {
 
     const rdramPtr = mod._kn_get_rdram_ptr();
     const rdramSize = mod._kn_get_rdram_size();
-    const hashes = new Uint32Array(totalFrames);
+    const rdramHashes = new Uint32Array(totalFrames);
+    const cpuHashes = new Uint32Array(totalFrames);
     const pacedForwardMs = [];
     const headlessStepMs = [];
     const pageHashTimesMs = [];
@@ -94,7 +95,8 @@ self.onmessage = async (ev) => {
         await new Promise((r) => setTimeout(r, 12));
       }
 
-      hashes[f] = mod._kn_host_rb_rdram_hash() >>> 0;
+      rdramHashes[f] = mod._kn_host_rb_rdram_hash() >>> 0;
+      cpuHashes[f] = mod._kn_host_rb_cpu_hash() >>> 0;
 
       if (!nullVideo && f >= 60 && f % 30 === 0) {
         const h0 = performance.now();
@@ -118,9 +120,10 @@ self.onmessage = async (ev) => {
         p99Ms: pct(sortedSteps, 0.99),
         pageHashP50Ms: pct(sortedHash, 0.5),
         pageHashP95Ms: pct(sortedHash, 0.95),
-        hashes,
+        rdramHashes,
+        cpuHashes,
       },
-      [hashes.buffer],
+      [rdramHashes.buffer, cpuHashes.buffer],
     );
   } catch (err) {
     self.postMessage({ ok: false, nullVideo, error: err instanceof Error ? err.message : String(err) });
@@ -137,27 +140,44 @@ const INDEX_HTML = `<!doctype html>
     <script type="module">
       globalThis.runG4AndG3 = async (totalFrames) => {
         const runOne = (id, nullVideo) => new Promise((resolve) => {
+          let settled = false;
           const off = document.getElementById(id).transferControlToOffscreen();
           const w = new Worker('/worker.mjs', { type: 'module' });
-          w.onmessage = (ev) => { w.terminate(); resolve(ev.data); };
-          w.onerror = (ev) => { w.terminate(); resolve({ ok: false, nullVideo, error: ev.message }); };
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            w.terminate();
+            resolve({ ok: false, nullVideo, error: 'Wall-clock watchdog timeout (120000ms)' });
+          }, 120000);
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            w.terminate();
+            resolve(val);
+          };
+          w.onmessage = (ev) => finish(ev.data);
+          w.onerror = (ev) => finish({ ok: false, nullVideo, error: ev.message });
           w.postMessage({ canvas: off, totalFrames, nullVideo }, [off]);
         });
         const rendered = await runOne('c-webgl2', false);
         const nullVid = await runOne('c-null', true);
         if (!rendered.ok || !nullVid.ok) return { rendered, nullVid };
-        let mismatches = 0;
+        let rdramMismatches = 0;
+        let cpuMismatches = 0;
         let firstMismatchFrame = -1;
         for (let i = 0; i < totalFrames; i += 1) {
-          if (rendered.hashes[i] !== nullVid.hashes[i]) {
-            mismatches += 1;
-            if (firstMismatchFrame < 0) firstMismatchFrame = i;
-          }
+          const rDiff = rendered.rdramHashes[i] !== nullVid.rdramHashes[i];
+          const cDiff = rendered.cpuHashes[i] !== nullVid.cpuHashes[i];
+          if (rDiff) rdramMismatches += 1;
+          if (cDiff) cpuMismatches += 1;
+          if ((rDiff || cDiff) && firstMismatchFrame < 0) firstMismatchFrame = i;
         }
         return {
-          rendered: { ...rendered, hashes: undefined },
-          nullVid: { ...nullVid, hashes: undefined },
-          mismatches,
+          rendered: { ...rendered, rdramHashes: undefined, cpuHashes: undefined },
+          nullVid: { ...nullVid, rdramHashes: undefined, cpuHashes: undefined },
+          rdramMismatches,
+          cpuMismatches,
           firstMismatchFrame,
         };
       };
@@ -214,18 +234,24 @@ try {
   assert.equal(res.nullVid.ok, true, `Null-video run failed: ${res.nullVid.error ?? 'unknown'}`);
   assert.ok(TOTAL_FRAMES >= 3600, `G4 requires >=3600 frames (got ${TOTAL_FRAMES})`);
   assert.equal(
-    res.mismatches,
+    res.rdramMismatches,
     0,
-    `G4 failed: ${res.mismatches}/${TOTAL_FRAMES} RDRAM hash mismatches (first at frame ${res.firstMismatchFrame})`,
+    `G4 failed: ${res.rdramMismatches}/${TOTAL_FRAMES} RDRAM hash mismatches (first at frame ${res.firstMismatchFrame})`,
+  );
+  assert.equal(
+    res.cpuMismatches,
+    0,
+    `G4 failed: ${res.cpuMismatches}/${TOTAL_FRAMES} CPU state hash mismatches (first at frame ${res.firstMismatchFrame})`,
   );
   const singleTick7FrameRbP95Ms = Number((res.nullVid.p95Ms * 7 + res.rendered.p95Ms).toFixed(3));
   console.log(
     JSON.stringify(
       {
-        ok: res.rendered.p95Ms <= 6.0 && res.mismatches === 0,
+        ok: res.rendered.p95Ms <= 6.0 && res.rdramMismatches === 0 && res.cpuMismatches === 0,
         rom: ROM_PATH,
         framesCompared: TOTAL_FRAMES,
-        g4HashMismatches: res.mismatches,
+        g4RdramHashMismatches: res.rdramMismatches,
+        g4CpuHashMismatches: res.cpuMismatches,
         g3DesktopForwardP50Ms: res.rendered.p50Ms,
         g3DesktopForwardP95Ms: res.rendered.p95Ms,
         g3DesktopForwardP99Ms: res.rendered.p99Ms,

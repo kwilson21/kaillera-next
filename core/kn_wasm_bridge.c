@@ -84,6 +84,28 @@ uint32_t kn_host_rb_rdram_hash(void) {
   return h;
 }
 
+uint32_t kn_host_rb_cpu_hash(void) {
+  static uint8_t scratch[512u * 1024u];
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl == NULL || vtbl->sync_read_cpu == NULL) return 0u;
+  uint32_t sz = vtbl->sync_read_cpu(vtbl->ctx, scratch, (uint32_t)sizeof(scratch));
+  if (sz == 0u || sz > (uint32_t)sizeof(scratch)) return 0u;
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < sz; i += 1u) {
+    h ^= (uint32_t)scratch[i];
+    h *= 16777619u;
+  }
+  if (vtbl->pack_hidden_state != NULL) {
+    uint32_t hidden[KN_HIDDEN_STATE_WORDS];
+    vtbl->pack_hidden_state(vtbl->ctx, hidden);
+    for (int i = 0; i < KN_HIDDEN_STATE_WORDS; i += 1) {
+      h ^= hidden[i];
+      h *= 16777619u;
+    }
+  }
+  return h;
+}
+
 void kn_host_rb_destroy(void) {
   if (g_rb_active && g_rb_eng != NULL) {
     kn_rb_destroy(g_rb_eng);
