@@ -145,6 +145,39 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   assert.equal(late.submitSealReport(att.attemptId, 2, 0, 100, graceEnd + 500), null);
   const finalized = late.submitSealReport(att.attemptId, 2, 1, 999, graceEnd + SEAL_REPORT_DEADLINE_S * 1000);
   assert.equal(finalized, 101);
+  // Duplicate post-finalization report must NOT increment roomVersion
+  const verAfterFinalize = late.roomVersion;
+  assert.equal(late.submitSealReport(att.attemptId, 2, 0, 100, graceEnd + 5000), null);
+  assert.equal(late.roomVersion, verAfterFinalize);
+
+  // 4. Connected room stays open past 5-min silent timeout; conflicting results stay terminal; host seal reassigns host
+  const active = new RoomDomain({
+    roomId: 'ACT01',
+    mode: 'streaming',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  active.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  active.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  const a1 = active.startAttempt('p1', 'streaming', 2, ROM_SHA, null, 2000);
+  // Past 10 minutes with connected players: room MUST stay playing (never silent-closed)
+  active.sweepDeadlines(2000 + 600_000);
+  assert.equal(active.state, 'playing');
+
+  // Disconnected P2 in 30s grace still blocks early settlement
+  active.handleSocketClose(1, active.seats[1]!.seatGeneration, 'c2', 700_000);
+  assert.equal(active.reportMatchResult(a1.attemptId, 0, 0).status, 'pending');
+  // Conflict stays terminal even if P2 retries with matching winner
+  assert.equal(active.reportMatchResult(a1.attemptId, 1, 1).status, 'unconfirmed-conflict');
+  assert.equal(active.reportMatchResult(a1.attemptId, 1, 0).status, 'unconfirmed-conflict');
+
+  // Host (slot 0) disconnects & seals -> matchHostSlot reassigns to connected slot 1
+  active.joinPlayer('p2', 'Bob', 'c2-re', false, 705_000);
+  active.handleSocketClose(0, active.seats[0]!.seatGeneration, 'c1', 710_000);
+  active.sweepDeadlines(710_000 + DISCONNECT_GRACE_S * 1000);
+  assert.equal(active.matchHostSlot, 1);
 });
 
 test('K4 mutant: disabling connectionId guard causes stale close to wrongly drop reconnected seat', () => {

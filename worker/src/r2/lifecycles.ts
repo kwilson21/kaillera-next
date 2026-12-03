@@ -19,10 +19,17 @@ export interface LifecycleGateDecision {
   readonly retentionDays: number;
 }
 
-export function evaluateKrecUpload(
-  header: KrecHeader,
-  opts: { readonly hasMismatch: boolean; readonly anyContributorWithdrawn: boolean },
-): LifecycleGateDecision {
+export interface EvaluateKrecUploadOptions {
+  readonly hasMismatch: boolean;
+  readonly anyContributorWithdrawn: boolean;
+  /** Diagnostics retention class: false/omitted = 7d ordinary; true = 180d unresolved flagged. */
+  readonly unresolvedFlagged?: boolean;
+  /** Required for `training` lifecycle: receiver slot (0..3) and segment ID prevent key collisions. */
+  readonly receiverSlot?: number;
+  readonly segment?: string;
+}
+
+export function evaluateKrecUpload(header: KrecHeader, opts: EvaluateKrecUploadOptions): LifecycleGateDecision {
   if (header.lifecycle === 'diagnostics') {
     if (!opts.hasMismatch) {
       return {
@@ -36,7 +43,7 @@ export function evaluateKrecUpload(
       allowed: true,
       reason: null,
       objectKey: `diagnostics/${header.matchId}/${header.attemptId}/krec.gz`,
-      retentionDays: DIAGNOSTICS_UNRESOLVED_DAYS,
+      retentionDays: opts.unresolvedFlagged ? DIAGNOSTICS_UNRESOLVED_DAYS : DIAGNOSTICS_NORMAL_DAYS,
     };
   }
 
@@ -49,10 +56,25 @@ export function evaluateKrecUpload(
         retentionDays: 0,
       };
     }
+    if (
+      opts.receiverSlot === undefined ||
+      !Number.isInteger(opts.receiverSlot) ||
+      opts.receiverSlot < 0 ||
+      opts.receiverSlot > 3 ||
+      !opts.segment ||
+      !/^[A-Za-z0-9._-]{1,64}$/.test(opts.segment)
+    ) {
+      return {
+        allowed: false,
+        reason: 'training/ requires receiverSlot (0..3) and safe segment identifier (D15)',
+        objectKey: null,
+        retentionDays: 0,
+      };
+    }
     return {
       allowed: true,
       reason: null,
-      objectKey: `training/${header.matchId}/${header.attemptId}/trace.gz`,
+      objectKey: `training/${header.matchId}/${header.attemptId}/slot-${opts.receiverSlot}/${opts.segment}.gz`,
       retentionDays: 90,
     };
   }

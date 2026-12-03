@@ -84,6 +84,7 @@ export class RoomDomain {
   readonly spectators = new Map<string, { pid: string; connectionId: string }>();
   readonly activeSeals = new Map<number, SealCollection>();
   private readonly resultVotes = new Map<number, number | null>();
+  private resultConflictLocked = false;
   private readonly mutantIgnoreConnectionId: boolean;
 
   constructor(opts: RoomDomainOptions) {
@@ -142,6 +143,14 @@ export class RoomDomain {
       if (this.roomOwnerId === pid) this.ownerDisconnectedAtMs = null;
       this.roomVersion += 1;
       return { ok: true, seat: existing, reason: null };
+    }
+
+    if (this.state === 'playing' && this.delay === 0) {
+      return {
+        ok: false,
+        seat: null,
+        reason: 'Solo-to-2P join requires starting a new attempt with multiplayer delay >= 1',
+      };
     }
 
     const open = this.seats.find((s) => s.pid === null);
@@ -241,6 +250,7 @@ export class RoomDomain {
     this.matchHostSlot = occupied[0]!.slot;
     this.activeSeals.clear();
     this.resultVotes.clear();
+    this.resultConflictLocked = false;
     for (const s of this.seats) s.sealedAtFrame = null;
     this.lastActivityMs = nowMs;
     this.roomVersion += 1;
@@ -252,7 +262,7 @@ export class RoomDomain {
    * Conflicting results NEVER trigger winner rotation — settles as `unconfirmed-conflict` for retry.
    */
   reportMatchResult(attemptId: number, reporterSlot: number, winnerSlot: number | null): ResultSettlement {
-    if (attemptId !== this.attemptId) {
+    if (attemptId !== this.attemptId || this.resultConflictLocked) {
       return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
     }
     const seat = this.seats[reporterSlot];
@@ -260,14 +270,25 @@ export class RoomDomain {
       return { attemptId, status: 'pending', winnerSlot: null };
     }
 
-    this.resultVotes.set(reporterSlot, winnerSlot);
-    const activeVoters = this.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
+    // Preserve first vote per slot; changing a vote to a different winner locks terminal conflict.
+    if (this.resultVotes.has(reporterSlot)) {
+      if (this.resultVotes.get(reporterSlot) !== winnerSlot) {
+        this.resultConflictLocked = true;
+        return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
+      }
+    } else {
+      this.resultVotes.set(reporterSlot, winnerSlot);
+    }
+
+    // Wait for ALL occupied unsealed seats (including transiently disconnected seats within 30s grace).
+    const requiredVoters = this.seats.filter((s) => s.pid !== null && s.sealedAtFrame === null);
 
     const distinctWinners = new Set<number | null>(this.resultVotes.values());
     if (distinctWinners.size > 1) {
+      this.resultConflictLocked = true;
       return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
     }
-    if (activeVoters.every((s) => this.resultVotes.has(s.slot))) {
+    if (requiredVoters.every((s) => this.resultVotes.has(s.slot))) {
       return { attemptId, status: 'settled', winnerSlot };
     }
     return { attemptId, status: 'pending', winnerSlot: null };
@@ -278,10 +299,12 @@ export class RoomDomain {
    * Expands departed slots past 30s grace into 3s sealFrame collections and finalizes expired seals.
    */
   sweepDeadlines(nowMs: number): SweepDeadlinesResult {
+    const connectedParticipants = this.seats.filter((s) => s.pid !== null && s.connected).length + this.spectators.size;
     const expired = evaluateRoomDeadlines(
       {
         roomState: this.state,
         lastActivityMs: this.lastActivityMs,
+        connectedParticipants,
         ownerDisconnectedAtMs: this.ownerDisconnectedAtMs,
         seatDisconnectedAtMs: this.seats.map((s) => s.disconnectedAtMs),
       },
@@ -316,6 +339,23 @@ export class RoomDomain {
         if (col.finalizedSealFrame !== null) {
           seat.sealedAtFrame = col.finalizedSealFrame;
           finalizedSeals.push({ slot, sealFrame: col.finalizedSealFrame });
+        }
+        // Reassign matchHostSlot when the host seals/expires, or end attempt if no connected peers remain.
+        if (this.matchHostSlot === slot) {
+          const nextHost = this.seats.find(
+            (s) =>
+              s.slot !== slot &&
+              s.pid !== null &&
+              s.connected &&
+              s.sealedAtFrame === null &&
+              !this.activeSeals.has(s.slot),
+          );
+          if (nextHost) {
+            this.matchHostSlot = nextHost.slot;
+          } else {
+            this.matchHostSlot = null;
+            this.state = 'lobby';
+          }
         }
         this.roomVersion += 1;
       } else if (this.state === 'lobby') {
@@ -361,7 +401,7 @@ export class RoomDomain {
   ): number | null {
     if (attemptId !== this.attemptId) return null;
     const col = this.activeSeals.get(departedSlot);
-    if (!col) return null;
+    if (!col || col.finalizedSealFrame !== null) return null;
     const updated = recordSealReport(col, reporterSlot, highestContiguousFrame, nowMs);
     this.activeSeals.set(departedSlot, updated);
     if (updated.finalizedSealFrame !== null) {

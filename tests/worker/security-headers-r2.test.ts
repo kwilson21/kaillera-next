@@ -69,7 +69,7 @@ test('D17 admin auth lockout, NFKC+bidi sanitize, WS Origin, and rate limiter', 
   assert.equal(await guard.authorize('Bearer super-secret-admin-key', 'ip1', 3000), 'locked');
   assert.equal(await guard.authorize('Bearer super-secret-admin-key', 'ip1', 65_000), 'ok');
 
-  assert.equal(sanitizeUserText('  Ｆｏｘ\u202e\u0007  ', 16), 'Fox');
+  assert.equal(sanitizeUserText('  Ｆｏｘ\u061c\u202e\u0007  ', 16), 'Fox');
   assert.equal(
     isAllowedWsOrigin('https://kaillera-next.thesuperhuman.us', ['https://kaillera-next.thesuperhuman.us']),
     true,
@@ -124,16 +124,36 @@ test('D15 & D16 R2 3-lifecycle gates and strict delete-R2-before-D1 ordering', a
     ).allowed,
     false,
   );
+  const ordinaryDiag = evaluateKrecUpload(
+    { ...baseHeader, lifecycle: 'diagnostics' },
+    { hasMismatch: true, anyContributorWithdrawn: false },
+  );
+  assert.equal(ordinaryDiag.allowed, true);
+  assert.equal(ordinaryDiag.retentionDays, 7);
+
+  const unresolvedDiag = evaluateKrecUpload(
+    { ...baseHeader, lifecycle: 'diagnostics' },
+    { hasMismatch: true, anyContributorWithdrawn: false, unresolvedFlagged: true },
+  );
+  assert.equal(unresolvedDiag.retentionDays, 180);
+
+  const trainOk = evaluateKrecUpload(
+    { ...baseHeader, lifecycle: 'training' },
+    { hasMismatch: false, anyContributorWithdrawn: false, receiverSlot: 1, segment: 'seg-001' },
+  );
+  assert.equal(trainOk.allowed, true);
+  assert.equal(trainOk.objectKey, 'training/match-9/1/slot-1/seg-001.gz');
+
   assert.equal(
-    evaluateKrecUpload(
-      { ...baseHeader, lifecycle: 'diagnostics' },
-      { hasMismatch: true, anyContributorWithdrawn: false },
-    ).allowed,
-    true,
+    evaluateKrecUpload({ ...baseHeader, lifecycle: 'training' }, { hasMismatch: false, anyContributorWithdrawn: false })
+      .allowed,
+    false,
   );
   assert.equal(
-    evaluateKrecUpload({ ...baseHeader, lifecycle: 'training' }, { hasMismatch: false, anyContributorWithdrawn: true })
-      .allowed,
+    evaluateKrecUpload(
+      { ...baseHeader, lifecycle: 'training' },
+      { hasMismatch: false, anyContributorWithdrawn: true, receiverSlot: 0, segment: 'seg-001' },
+    ).allowed,
     false,
   );
   assert.equal(

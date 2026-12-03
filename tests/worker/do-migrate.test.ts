@@ -81,6 +81,9 @@ describe('DO SQLite lazy migrations (D10)', () => {
     assert.equal(rollbackCheck.currentVersion, 2);
     assert.deepEqual(rollbackCheck.appliedVersions, []);
 
+    // Beyond V+1 (v2 opened by v0 worker) must fail closed!
+    assert.throws(() => migrateDoStorage(sql, { targetVersion: 0 }), /exceeds rolling-deploy V\+1 window/);
+
     db.close();
   });
 

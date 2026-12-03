@@ -3,8 +3,8 @@
  * NFKC + Bidi/Control Sanitization, WS Origin Check, and Portable Token-Bucket Rate Limiter.
  */
 
-// oxlint-disable-next-line no-control-regex -- intentionally stripping ASCII/C1 control and bidi chars (D17)
-const BIDI_AND_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// oxlint-disable-next-line no-control-regex -- intentionally stripping ASCII/C1 control and Unicode Bidi_Control (incl. U+061C) (D17)
+const BIDI_AND_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 /** Constant-time string comparison via SHA-256 digest XOR (prevents timing leaks). */
 export async function constantTimeEquals(a: string, b: string): Promise<boolean> {

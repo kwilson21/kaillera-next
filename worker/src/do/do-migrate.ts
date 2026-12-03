@@ -46,8 +46,13 @@ export function migrateDoStorage(
   const previousVersion = readSchemaVersion(sql);
   const appliedVersions: number[] = [];
 
-  if (previousVersion > target) {
-    // Rolling deploy safety: V+1 DO storage opened by V worker still works when columns are additive.
+  if (previousVersion > target + 1) {
+    throw new Error(
+      `Unsupported DO schema version v${previousVersion} exceeds rolling-deploy V+1 window (target v${target})`,
+    );
+  }
+  if (previousVersion === target + 1) {
+    // Rolling deploy safety: V+1 additive DO storage opened by V worker coexists cleanly.
     return {
       previousVersion,
       currentVersion: previousVersion,
