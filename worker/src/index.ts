@@ -42,21 +42,17 @@ export type {
   WorkerAppDeps,
 };
 
+interface MutableAdminGuardOptions {
+  maxFailures?: number;
+  lockoutMs?: number;
+}
+
 function buildAdminGuard(deps: WorkerAppDeps): AdminAuthGuard {
   if (deps.adminGuard) return deps.adminGuard;
-  if (deps.adminMaxFailures !== undefined && deps.adminLockoutMs !== undefined) {
-    return new AdminAuthGuard(deps.adminKey, {
-      maxFailures: deps.adminMaxFailures,
-      lockoutMs: deps.adminLockoutMs,
-    });
-  }
-  if (deps.adminMaxFailures !== undefined) {
-    return new AdminAuthGuard(deps.adminKey, { maxFailures: deps.adminMaxFailures });
-  }
-  if (deps.adminLockoutMs !== undefined) {
-    return new AdminAuthGuard(deps.adminKey, { lockoutMs: deps.adminLockoutMs });
-  }
-  return new AdminAuthGuard(deps.adminKey);
+  const opts: MutableAdminGuardOptions = {};
+  if (deps.adminMaxFailures !== undefined) opts.maxFailures = deps.adminMaxFailures;
+  if (deps.adminLockoutMs !== undefined) opts.lockoutMs = deps.adminLockoutMs;
+  return new AdminAuthGuard(deps.adminKey, opts);
 }
 
 function extractBearerToken(authHeader: string | undefined): string | null {
@@ -455,11 +451,21 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     return c.json({ rooms }, 200);
   });
 
-  app.all('*', async (c) => {
-    if (deps.assetsFetcher && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
-      return deps.assetsFetcher(c.req.raw);
+  app.post('/api/v2/sfu/cf/:subpath{.+}', async (c) => {
+    const raw = extractBearerToken(c.req.header('authorization'));
+    if (!raw || !(await verifyReconnectToken(raw, deps.tokenSigningSecret, Math.floor(nowMs() / 1000)))) {
+      return c.json({ error: 'Valid reconnectToken required' }, 401);
     }
-    return c.json({ error: 'Not found' }, 404);
+    return deps.sfuBroker.proxyCloudflareRealtime(c.req.param('subpath'), await c.req.text());
+  });
+  app.all('*', async (c) => {
+    if (!deps.assetsFetcher || (c.req.method !== 'GET' && c.req.method !== 'HEAD'))
+      return c.json({ error: 'Not found' }, 404);
+    const url = new URL(c.req.url);
+    if (url.pathname === '/') url.pathname = '/lobby/lobby-v2.html';
+    return deps.assetsFetcher(
+      url.pathname === '/lobby/lobby-v2.html' ? new Request(url.toString(), c.req.raw) : c.req.raw,
+    );
   });
 
   return app;

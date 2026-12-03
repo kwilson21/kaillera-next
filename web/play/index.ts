@@ -6,6 +6,7 @@ import { CfRealtimeAdapter } from '../transport/cf-realtime-adapter.ts';
 import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import { RoomWsClient, type MinimalWebSocket } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiDomElements } from './play-ui.ts';
 import { PlaySessionController } from './session-controller.ts';
@@ -224,6 +225,13 @@ export interface MountPlayV2Options {
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
 
+interface SfuCredsRequestPayload {
+  readonly roomId: string;
+  readonly preferredProvider: SfuProviderKind;
+  reconnectToken?: string;
+  spectatorPid?: string;
+}
+
 export async function fetchSfuCredentials(
   fetchImpl: typeof fetch,
   params: {
@@ -233,23 +241,9 @@ export async function fetchSfuCredentials(
     readonly provider: SfuProviderKind;
   },
 ): Promise<SfuSessionCredentials> {
-  const payload =
-    params.reconnectToken !== undefined
-      ? {
-          roomId: params.roomId,
-          reconnectToken: params.reconnectToken,
-          preferredProvider: params.provider,
-        }
-      : params.spectatorPid !== undefined
-        ? {
-            roomId: params.roomId,
-            spectatorPid: params.spectatorPid,
-            preferredProvider: params.provider,
-          }
-        : {
-            roomId: params.roomId,
-            preferredProvider: params.provider,
-          };
+  const payload: SfuCredsRequestPayload = { roomId: params.roomId, preferredProvider: params.provider };
+  if (params.reconnectToken !== undefined) payload.reconnectToken = params.reconnectToken;
+  else if (params.spectatorPid !== undefined) payload.spectatorPid = params.spectatorPid;
 
   const res = await fetchImpl('/api/v2/sfu/credentials', {
     method: 'POST',
@@ -299,6 +293,8 @@ export async function mountPlayV2Dom(
   let viewModel: PlayUiViewModel | null = null;
   let controllerRef: PlaySessionController | null = null;
   let wsClientRef: RoomWsClient | null = null;
+  let liveEmulator: LiveEmulatorHandle | null = null;
+  const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
   const ensureSfuConnected = (view: RoomView): void => {
     const mySeat = view.seats.find((s) => s.pid === launch.pid);
@@ -314,20 +310,16 @@ export async function mountPlayV2Dom(
     connectedSlot = assignedSlot;
     void (async () => {
       try {
-        const creds = await fetchSfuCredentials(
+        const rawCreds = await fetchSfuCredentials(
           fetchImpl,
           mySeat && reconnectToken
-            ? {
-                roomId: launch.roomId,
-                reconnectToken,
-                provider: launch.sfuProvider,
-              }
-            : {
-                roomId: launch.roomId,
-                spectatorPid: launch.pid,
-                provider: launch.sfuProvider,
-              },
+            ? { roomId: launch.roomId, reconnectToken, provider: launch.sfuProvider }
+            : { roomId: launch.roomId, spectatorPid: launch.pid, provider: launch.sfuProvider },
         );
+        const creds =
+          rawCreds.provider === 'cloudflare-realtime' && reconnectToken
+            ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
+            : rawCreds;
         const connected = await transport.attachAndConnect(assignedSlot, creds, createSfuTransport);
         if (connected) {
           viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
@@ -353,6 +345,7 @@ export async function mountPlayV2Dom(
     },
     onRoomView: (view) => {
       viewModel?.applyRoomView(view);
+      liveEmulator?.applyRoomView(view);
       ensureSfuConnected(view);
     },
     onSealRequest: (req) => {
@@ -468,7 +461,27 @@ export async function mountPlayV2Dom(
     }
   }
 
-  wsClient.connect();
+  const playCanvas = doc.getElementById('v2-play-canvas');
+  if (typeof HTMLCanvasElement !== 'undefined' && playCanvas instanceof HTMLCanvasElement) {
+    liveEmulator = mountLiveEmulator({
+      doc,
+      canvas: playCanvas,
+      inputSab,
+      controller,
+      transport,
+      roomId: launch.roomId,
+      soloRequested,
+      onStatus: (msg) => {
+        viewModel?.setStatusMessage(msg);
+      },
+    });
+  }
+
+  if (soloRequested) {
+    viewModel.setStatusMessage('Solo mode ready — drop a .z64 ROM or pick a saved ROM to start.');
+  } else {
+    wsClient.connect();
+  }
 
   return {
     viewModel,
@@ -480,6 +493,7 @@ export async function mountPlayV2Dom(
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
+      liveEmulator?.dispose();
       unbindDom();
       controller.close();
     },

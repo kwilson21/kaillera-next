@@ -3,14 +3,25 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>kaillera-next v2 Lobby</title>
+    <title>kaillera-next — N64 Rollback Netplay</title>
     <link rel="stylesheet" href="./lobby-v2.css" />
   </head>
   <body>
     <main class="v2-lobby-shell">
-      <header>
-        <h1>kaillera-next v2 Room Directory</h1>
-        <p class="v2-status">Pure-ESM lobby supporting Phase 2 v1/v2 room creation coexistence.</p>
+      <header class="v2-hero">
+        <div>
+          <div class="v2-hero-badges">
+            <span class="v2-pill">Deterministic Rollback</span>
+            <span class="v2-pill v2-pill-subtle">Zero-Install WebGL2</span>
+          </div>
+          <h1>kaillera-next</h1>
+          <p class="v2-status">
+            Zero-install N64 netplay in your browser. Drop your ROM locally and play on any device.
+          </p>
+        </div>
+        <div class="v2-hero-actions">
+          <a class="v2-btn v2-btn-primary" href="/play/play-v2.html?solo=1">Play Solo Now</a>
+        </div>
       </header>
 
       <div class="v2-lobby-grid">
@@ -28,28 +39,42 @@
           <form id="v2-create-room-form" class="v2-form">
             <label class="v2-field">
               <span>Room Name</span>
-              <input id="v2-create-room-name" name="roomName" type="text" maxlength="64" required />
+              <input
+                id="v2-create-room-name"
+                name="roomName"
+                type="text"
+                maxlength="64"
+                placeholder="Dream Land Friendlies"
+                required
+              />
             </label>
 
             <label class="v2-field">
               <span>Player Name</span>
-              <input id="v2-create-player-name" name="hostName" type="text" maxlength="24" required />
+              <input
+                id="v2-create-player-name"
+                name="hostName"
+                type="text"
+                maxlength="24"
+                placeholder="Player 1"
+                required
+              />
             </label>
 
             <label class="v2-field">
               <span>Netplay Mode</span>
               <select id="v2-create-mode" name="mode">
-                <option value="rollback">Rollback</option>
+                <option value="rollback">Rollback (Recommended)</option>
                 <option value="lockstep">Lockstep</option>
                 <option value="streaming">Streaming</option>
               </select>
             </label>
 
             <label class="v2-field">
-              <span>Engine Version (Phase 2)</span>
+              <span>Engine</span>
               <select id="v2-create-engine" name="engineVersion">
-                <option value="v2">v2 (Pure-ESM Rollback / SFU)</option>
-                <option value="v1">v1 (Legacy Coexistence)</option>
+                <option value="v2">v2 (Edge Rollback + SFU)</option>
+                <option value="v1">v1 (Legacy)</option>
               </select>
             </label>
 
@@ -60,10 +85,12 @@
 
             <label class="v2-checkbox">
               <input id="v2-create-capture-allowed" name="captureAllowed" type="checkbox" />
-              <span>Allow OG preview capture (listed, no password)</span>
+              <span>Allow room preview card</span>
             </label>
 
-            <button id="v2-create-submit-btn" class="v2-btn v2-btn-primary" type="submit">Create Room</button>
+            <button id="v2-create-submit-btn" class="v2-btn v2-btn-primary" type="submit">
+              Create &amp; Join Room
+            </button>
           </form>
         </section>
       </div>

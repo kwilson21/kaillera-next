@@ -3,19 +3,22 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>kaillera-next v2 Play</title>
+    <title>kaillera-next — Play</title>
     <link rel="stylesheet" href="./play-v2.css" />
   </head>
   <body>
     <main class="v2-play-shell">
       <header class="v2-header">
-        <h1>kaillera-next v2</h1>
+        <div class="v2-brand">
+          <a class="v2-brand-link" href="/lobby/lobby-v2.html">kaillera-next</a>
+          <span class="v2-pill">Rollback Netplay</span>
+        </div>
         <div class="v2-meta-group">
-          <span>Room: <strong id="v2-room-id">—</strong></span>
-          <span>Phase: <strong id="v2-phase">lobby</strong></span>
-          <span>Mode: <strong id="v2-mode">rollback</strong></span>
-          <span>Delay: <strong id="v2-delay-readout">0f</strong></span>
-          <span>Attempt: <strong id="v2-attempt-id">0</strong></span>
+          <span>Room <strong id="v2-room-id">—</strong></span>
+          <span>Phase <strong id="v2-phase">lobby</strong></span>
+          <span>Mode <strong id="v2-mode">rollback</strong></span>
+          <span>Delay <strong id="v2-delay-readout">0f</strong></span>
+          <span>Attempt <strong id="v2-attempt-id">0</strong></span>
         </div>
       </header>
 
@@ -49,19 +52,67 @@
 
       <div class="v2-stage-grid">
         <section class="v2-stage-card" aria-label="Game viewport">
-          <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
-          <div class="v2-controls">
-            <button id="v2-audio-mute-btn" class="v2-btn" type="button" aria-pressed="false">Mute Audio</button>
-            <button id="v2-audio-flush-btn" class="v2-btn" type="button">Flush Audio Ring</button>
-            <button id="v2-leave-btn" class="v2-btn" type="button">Leave Room</button>
+          <div class="v2-viewport-wrap" id="v2-rom-dropzone">
+            <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
+            <div id="v2-rom-overlay" class="v2-rom-overlay">
+              <div class="v2-rom-card">
+                <h2>Load Your N64 ROM</h2>
+                <p>
+                  Drop a <code>.z64</code>, <code>.n64</code>, or <code>.v64</code> file here. ROMs stay strictly on
+                  your device.
+                </p>
+                <label class="v2-btn v2-btn-primary v2-file-label">
+                  Choose ROM File
+                  <input id="v2-rom-file-input" type="file" accept=".z64,.n64,.v64" hidden />
+                </label>
+                <div class="v2-cached-row">
+                  <select id="v2-cached-rom-select" class="v2-select" aria-label="Saved ROMs"></select>
+                  <button id="v2-cached-rom-load-btn" class="v2-btn" type="button" disabled>Load Saved</button>
+                </div>
+              </div>
+            </div>
           </div>
-          <p id="v2-status-line" class="v2-status-line">Ready.</p>
+
+          <div class="v2-controls">
+            <button id="v2-start-match-btn" class="v2-btn v2-btn-primary" type="button" disabled>Start Match</button>
+            <button id="v2-copy-invite-btn" class="v2-btn" type="button">Copy Invite Link</button>
+            <button id="v2-audio-mute-btn" class="v2-btn" type="button" aria-pressed="false">Mute Audio</button>
+            <button id="v2-audio-flush-btn" class="v2-btn" type="button">Flush Audio</button>
+            <button id="v2-leave-btn" class="v2-btn v2-btn-danger" type="button">Leave Room</button>
+          </div>
+
+          <div class="v2-touch-bar" aria-label="Touch buttons">
+            <button id="v2-touch-a" class="v2-btn" type="button">A</button>
+            <button id="v2-touch-b" class="v2-btn" type="button">B</button>
+            <button id="v2-touch-z" class="v2-btn" type="button">Z</button>
+            <button id="v2-touch-start" class="v2-btn" type="button">Start</button>
+          </div>
+
+          <div class="v2-status-bar">
+            <p id="v2-status-line" class="v2-status-line">Ready.</p>
+            <span id="v2-perf-readout" class="v2-perf-readout">Idle</span>
+          </div>
         </section>
 
-        <aside class="v2-sidebar-card" aria-label="Room seats">
+        <aside class="v2-sidebar-card" aria-label="Room seats and controls">
           <h2>Room Seats</h2>
           <ul id="v2-seats-list" class="v2-seats-list"></ul>
           <p class="v2-status-line">Spectators: <strong id="v2-spectator-count">0</strong></p>
+
+          <hr class="v2-divider" />
+          <h3>Controls</h3>
+          <dl class="v2-keymap">
+            <dt>Stick</dt>
+            <dd>WASD / Arrows / Gamepad</dd>
+            <dt>A / B</dt>
+            <dd>Z / X (or K / J)</dd>
+            <dt>Start</dt>
+            <dd>Enter</dd>
+            <dt>Z / L / R</dt>
+            <dd>Shift / Q / E</dd>
+            <dt>C-Buttons</dt>
+            <dd>T / G / F / H</dd>
+          </dl>
         </aside>
       </div>
     </main>

@@ -225,21 +225,12 @@ export class SfuCredentialBroker {
       throw new Error('Cloudflare Realtime credentials (CF_REALTIME_APP_ID, CF_REALTIME_API_TOKEN) are not configured');
     }
     const sessionUrl = buildCfRealtimeSessionUrl(this.cfRealtimeEndpoint, this.cfRealtimeAppId);
+    // Cloudflare Realtime SFU `/sessions/new` (DataChannel-only) requires an empty POST with no JSON body.
     const resp = await this.fetchFn(sessionUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.cfRealtimeApiToken}`,
-        'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        roomId: req.roomId,
-        attemptId: req.attemptId,
-        slot: req.slot,
-        role: req.role,
-        canPublishMedia: perms.canPublishMedia,
-        canSendInputs: perms.canSendInputs,
-        expiresAtSec: expSec,
-      }),
     });
     if (!resp.ok) {
       throw new Error(`Cloudflare Realtime API error: HTTP ${resp.status}`);
@@ -250,6 +241,46 @@ export class SfuCredentialBroker {
       throw new Error('Cloudflare Realtime API response missing token or sessionId');
     }
     return buildSfuGrant('cloudflare-realtime', sessionUrl, token, req);
+  }
+
+  /**
+   * Proxies scoped Cloudflare Realtime SFU signaling calls from authenticated room members
+   * without exposing `CF_REALTIME_API_TOKEN` to browsers.
+   */
+  async proxyCloudflareRealtime(subpath: string, bodyText: string): Promise<Response> {
+    if (!this.cfRealtimeAppId || !this.cfRealtimeApiToken) {
+      return Response.json({ error: 'Cloudflare Realtime SFU not configured' }, { status: 503 });
+    }
+    const clean = subpath.replace(/^\/+/, '');
+    const allowed =
+      clean === 'sessions/new' ||
+      /^sessions\/[A-Za-z0-9_-]{4,128}\/(datachannels\/(new|establish)|tracks\/new|renegotiate)$/.test(clean);
+    if (!allowed) {
+      return Response.json({ error: 'Forbidden Cloudflare Realtime proxy path' }, { status: 403 });
+    }
+    const trimmed = this.cfRealtimeEndpoint.replace(/\/+$/, '');
+    const appBase =
+      trimmed.endsWith(`/apps/${this.cfRealtimeAppId}`) || /\/apps\/[^/]+$/.test(trimmed)
+        ? trimmed
+        : `${trimmed}/apps/${this.cfRealtimeAppId}`;
+    const trimmedBody = bodyText.trim();
+    const isNoBodySessionNew = clean === 'sessions/new' && (trimmedBody.length === 0 || trimmedBody === '{}');
+    const init: RequestInit = isNoBodySessionNew
+      ? { method: 'POST', headers: { Authorization: `Bearer ${this.cfRealtimeApiToken}` } }
+      : {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.cfRealtimeApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: trimmedBody,
+        };
+    const upstream = await this.fetchFn(`${appBase}/${clean}`, init);
+    const text = await upstream.text();
+    return new Response(text, {
+      status: upstream.status,
+      headers: { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' },
+    });
   }
 
   private async issueLiveKit(

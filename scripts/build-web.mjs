@@ -51,13 +51,27 @@ await Promise.all([
     legalComments: 'none',
     logLevel: 'info',
   }),
+  build({
+    absWorkingDir: root,
+    entryPoints: ['web/workers/wasm-core-worker.ts'],
+    outfile: 'web/static/dist/v2-core-worker.js',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    minify: true,
+    legalComments: 'none',
+    logLevel: 'info',
+  }),
 ]);
 
 // Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
 const workerAssetsDir = resolve(root, 'web/dist');
 rmSync(workerAssetsDir, { recursive: true, force: true });
 mkdirSync(resolve(workerAssetsDir, 'static'), { recursive: true });
+mkdirSync(resolve(workerAssetsDir, 'workers'), { recursive: true });
 cpSync(resolve(root, 'web/static/dist'), resolve(workerAssetsDir, 'static/dist'), { recursive: true });
+cpSync(resolve(root, 'web/static/dist/v2-core-worker.js'), resolve(workerAssetsDir, 'workers/v2-core-worker.js'));
 
 for (const [srcRel, dstRel] of [
   ['web/play/play-v2.html', 'play/play-v2.html'],
