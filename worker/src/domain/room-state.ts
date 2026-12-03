@@ -1,0 +1,454 @@
+import { DISCONNECT_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
+import type { GameMode, RoomView, SeatView } from '../../../shared/protocol/room-schemas.ts';
+import { evaluateRoomDeadlines } from './deadlines.ts';
+import { evaluateSealDeadline, recordSealReport, startSealCollection, type SealCollection } from './seal-frame.ts';
+
+export interface SeatRecord {
+  readonly slot: number;
+  pid: string | null;
+  name: string | null;
+  seatGeneration: number;
+  connectionId: string | null;
+  connected: boolean;
+  disconnectedAtMs: number | null;
+  sfuOnlyPreferred: boolean;
+  romReady: boolean;
+  sealedAtFrame: number | null;
+}
+
+export interface ResultSettlement {
+  readonly attemptId: number;
+  readonly status: 'pending' | 'settled' | 'unconfirmed-conflict';
+  readonly winnerSlot: number | null;
+}
+
+export interface JoinPlayerResult {
+  readonly ok: boolean;
+  readonly seat: SeatRecord | null;
+  readonly reason: string | null;
+}
+
+export interface SocketCloseResult {
+  readonly ignoredStale: boolean;
+}
+
+export interface StartAttemptResult {
+  readonly ok: boolean;
+  readonly attemptId: number;
+  readonly reason: string | null;
+}
+
+export interface FinalizedSeal {
+  readonly slot: number;
+  readonly sealFrame: number;
+}
+
+export interface SweepDeadlinesResult {
+  readonly finalizedSeals: ReadonlyArray<FinalizedSeal>;
+}
+
+export interface RoomDomainOptions {
+  readonly roomId: string;
+  readonly mode: GameMode;
+  readonly listed: boolean;
+  readonly hasPassword: boolean;
+  readonly captureAllowed: boolean;
+  readonly nowMs: number;
+  /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
+  readonly mutantIgnoreConnectionId?: boolean;
+}
+
+/**
+ * Pure RoomDO Authoritative Domain Model (ADR v3.1 D5, D7, D18).
+ * Zero Hono/Cloudflare/DO imports (enforced by boundary:worker-domain-no-cf-or-hono).
+ */
+export class RoomDomain {
+  readonly roomId: string;
+  roomVersion = 1;
+  mode: GameMode;
+  listed: boolean;
+  hasPassword: boolean;
+  captureAllowed: boolean;
+  roomOwnerId: string | null = null;
+  matchHostSlot: number | null = null;
+  attemptId = 0;
+  delay = 2;
+  gameId: string | null = null;
+  romSha256: string | null = null;
+  sessionSaveHash: string | null = null;
+  state: 'lobby' | 'playing' | 'closed' = 'lobby';
+  lastActivityMs: number;
+  ownerDisconnectedAtMs: number | null = null;
+
+  readonly seats: SeatRecord[];
+  readonly spectators = new Map<string, { pid: string; connectionId: string }>();
+  readonly activeSeals = new Map<number, SealCollection>();
+  private readonly resultVotes = new Map<number, number | null>();
+  private resultConflictLocked = false;
+  private readonly mutantIgnoreConnectionId: boolean;
+
+  constructor(opts: RoomDomainOptions) {
+    this.roomId = opts.roomId;
+    this.mode = opts.mode;
+    this.listed = opts.listed;
+    this.hasPassword = opts.hasPassword;
+    this.captureAllowed = opts.captureAllowed;
+    this.lastActivityMs = opts.nowMs;
+    this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
+    this.seats = Array.from({ length: MAX_PLAYERS }, (_, slot) => ({
+      slot,
+      pid: null,
+      name: null,
+      seatGeneration: 0,
+      connectionId: null,
+      connected: false,
+      disconnectedAtMs: null,
+      sfuOnlyPreferred: false,
+      romReady: false,
+      sealedAtFrame: null,
+    }));
+  }
+
+  /** Join or reclaim a player seat. Increments roomVersion++ on any authoritative state change. */
+  joinPlayer(
+    pid: string,
+    name: string,
+    connectionId: string,
+    sfuOnlyPreferred: boolean,
+    nowMs: number,
+  ): JoinPlayerResult {
+    if (this.state === 'closed') {
+      return { ok: false, seat: null, reason: 'Room is closed' };
+    }
+    this.lastActivityMs = nowMs;
+
+    // Reconnect to existing seat owned by pid (refuse once sealing has begun or grace expired during play)
+    const existing = this.seats.find((s) => s.pid === pid);
+    if (existing) {
+      const graceExpired =
+        this.state === 'playing' &&
+        existing.disconnectedAtMs !== null &&
+        nowMs - existing.disconnectedAtMs >= DISCONNECT_GRACE_S * 1000;
+      if (existing.sealedAtFrame !== null || this.activeSeals.has(existing.slot) || graceExpired) {
+        return {
+          ok: false,
+          seat: null,
+          reason: 'Seat has been sealed or expired; rejoin requires a new admission',
+        };
+      }
+      existing.connectionId = connectionId;
+      existing.connected = true;
+      existing.disconnectedAtMs = null;
+      existing.sfuOnlyPreferred = sfuOnlyPreferred;
+      if (this.roomOwnerId === pid) this.ownerDisconnectedAtMs = null;
+      this.roomVersion += 1;
+      return { ok: true, seat: existing, reason: null };
+    }
+
+    if (this.state === 'playing' && this.delay === 0) {
+      return {
+        ok: false,
+        seat: null,
+        reason: 'Solo-to-2P join requires starting a new attempt with multiplayer delay >= 1',
+      };
+    }
+
+    const open = this.seats.find((s) => s.pid === null);
+    if (!open) {
+      return { ok: false, seat: null, reason: 'All 4 player seats are occupied' };
+    }
+
+    open.pid = pid;
+    open.name = name;
+    open.seatGeneration += 1;
+    open.connectionId = connectionId;
+    open.connected = true;
+    open.disconnectedAtMs = null;
+    open.sfuOnlyPreferred = sfuOnlyPreferred;
+    open.romReady = false;
+    open.sealedAtFrame = null;
+
+    if (this.roomOwnerId === null) {
+      this.roomOwnerId = pid;
+      this.ownerDisconnectedAtMs = null;
+    }
+    if (this.matchHostSlot === null) {
+      this.matchHostSlot = open.slot;
+    }
+    this.roomVersion += 1;
+    return { ok: true, seat: open, reason: null };
+  }
+
+  /**
+   * Handle socket close carrying `(seatGeneration, connectionId)` (D5).
+   * Stale closes from superseded sockets NEVER clear a reclaimed or reconnected seat.
+   */
+  handleSocketClose(slot: number, seatGeneration: number, connectionId: string, nowMs: number): SocketCloseResult {
+    const seat = this.seats[slot];
+    if (!seat || seat.pid === null) return { ignoredStale: true };
+    if (!this.mutantIgnoreConnectionId) {
+      if (seat.seatGeneration !== seatGeneration || seat.connectionId !== connectionId) {
+        return { ignoredStale: true };
+      }
+    }
+    seat.connected = false;
+    seat.connectionId = null;
+    seat.disconnectedAtMs = nowMs;
+    if (this.roomOwnerId === seat.pid) {
+      this.ownerDisconnectedAtMs = nowMs;
+    }
+    this.roomVersion += 1;
+    return { ignoredStale: false };
+  }
+
+  /** Validate stateless reconnectToken claims `(pid, seatGeneration, attemptId)` (D5, D17). */
+  validateReconnectClaims(pid: string, seatGeneration: number, attemptId: number): number | null {
+    if (this.state === 'closed') return null;
+    if (this.state === 'playing' && attemptId !== this.attemptId) return null;
+    const seat = this.seats.find(
+      (s) =>
+        s.pid === pid &&
+        s.seatGeneration === seatGeneration &&
+        s.sealedAtFrame === null &&
+        !this.activeSeals.has(s.slot),
+    );
+    return seat ? seat.slot : null;
+  }
+
+  /** Start a new immutable attemptId epoch with fixed delay (D5, D13, D18). */
+  startAttempt(
+    requesterPid: string,
+    mode: GameMode,
+    delay: number,
+    romSha256: string,
+    sessionSaveHash: string | null,
+    nowMs: number,
+  ): StartAttemptResult {
+    if (this.roomOwnerId !== requesterPid) {
+      return { ok: false, attemptId: this.attemptId, reason: 'Only roomOwnerId can start an attempt' };
+    }
+    if (!Number.isInteger(delay) || delay < 0 || delay > MAX_DELAY) {
+      return { ok: false, attemptId: this.attemptId, reason: `Invalid delay ${delay}` };
+    }
+    const occupied = this.seats.filter((s) => s.pid !== null && s.connected);
+    if (occupied.length === 0) {
+      return { ok: false, attemptId: this.attemptId, reason: 'No connected players' };
+    }
+    if (occupied.length === 1 && delay !== 0) {
+      return { ok: false, attemptId: this.attemptId, reason: 'Solo attempt delay must be 0' };
+    }
+    if (occupied.length > 1 && delay < 1) {
+      return { ok: false, attemptId: this.attemptId, reason: 'Multiplayer delay must be >= 1' };
+    }
+
+    this.attemptId += 1;
+    this.mode = mode;
+    this.delay = delay;
+    this.romSha256 = romSha256;
+    this.sessionSaveHash = sessionSaveHash;
+    this.state = 'playing';
+    this.matchHostSlot = occupied[0]!.slot;
+    this.activeSeals.clear();
+    this.resultVotes.clear();
+    this.resultConflictLocked = false;
+    for (const s of this.seats) s.sealedAtFrame = null;
+    this.lastActivityMs = nowMs;
+    this.roomVersion += 1;
+    return { ok: true, attemptId: this.attemptId, reason: null };
+  }
+
+  /**
+   * Conflict-safe result settlement (D5):
+   * Conflicting results NEVER trigger winner rotation — settles as `unconfirmed-conflict` for retry.
+   */
+  reportMatchResult(attemptId: number, reporterSlot: number, winnerSlot: number | null): ResultSettlement {
+    if (attemptId !== this.attemptId || this.resultConflictLocked) {
+      return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
+    }
+    const seat = this.seats[reporterSlot];
+    if (!seat || seat.pid === null || seat.sealedAtFrame !== null) {
+      return { attemptId, status: 'pending', winnerSlot: null };
+    }
+
+    // Preserve first vote per slot; changing a vote to a different winner locks terminal conflict.
+    if (this.resultVotes.has(reporterSlot)) {
+      if (this.resultVotes.get(reporterSlot) !== winnerSlot) {
+        this.resultConflictLocked = true;
+        return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
+      }
+    } else {
+      this.resultVotes.set(reporterSlot, winnerSlot);
+    }
+
+    // Wait for ALL occupied unsealed seats (including transiently disconnected seats within 30s grace).
+    const requiredVoters = this.seats.filter((s) => s.pid !== null && s.sealedAtFrame === null);
+
+    const distinctWinners = new Set<number | null>(this.resultVotes.values());
+    if (distinctWinners.size > 1) {
+      this.resultConflictLocked = true;
+      return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
+    }
+    if (requiredVoters.every((s) => this.resultVotes.has(s.slot))) {
+      return { attemptId, status: 'settled', winnerSlot };
+    }
+    return { attemptId, status: 'pending', winnerSlot: null };
+  }
+
+  /**
+   * Wake-time deadline sweep (D4, D5, D7):
+   * Expands departed slots past 30s grace into 3s sealFrame collections and finalizes expired seals.
+   */
+  sweepDeadlines(nowMs: number): SweepDeadlinesResult {
+    const connectedParticipants = this.seats.filter((s) => s.pid !== null && s.connected).length + this.spectators.size;
+    const expired = evaluateRoomDeadlines(
+      {
+        roomState: this.state,
+        lastActivityMs: this.lastActivityMs,
+        connectedParticipants,
+        ownerDisconnectedAtMs: this.ownerDisconnectedAtMs,
+        seatDisconnectedAtMs: this.seats.map((s) => s.disconnectedAtMs),
+      },
+      nowMs,
+    );
+
+    if (expired.closeSilentRoom) {
+      this.state = 'closed';
+      this.roomVersion += 1;
+      return { finalizedSeals: [] };
+    }
+
+    if (expired.transferOwnerFromGrace) {
+      const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
+      if (nextOwner) {
+        this.roomOwnerId = nextOwner.pid;
+        this.ownerDisconnectedAtMs = null;
+        this.roomVersion += 1;
+      }
+    }
+
+    const finalizedSeals: Array<{ readonly slot: number; readonly sealFrame: number }> = [];
+
+    for (const slot of expired.expiredSeatSlots) {
+      const seat = this.seats[slot]!;
+      if (this.state === 'playing' && seat.sealedAtFrame === null && !this.activeSeals.has(slot)) {
+        const remaining = this.seats
+          .filter((s) => s.slot !== slot && s.pid !== null && s.connected && s.sealedAtFrame === null)
+          .map((s) => s.slot);
+        const col = startSealCollection(this.attemptId, slot, remaining, nowMs);
+        this.activeSeals.set(slot, col);
+        if (col.finalizedSealFrame !== null) {
+          seat.sealedAtFrame = col.finalizedSealFrame;
+          finalizedSeals.push({ slot, sealFrame: col.finalizedSealFrame });
+        }
+        // Reassign matchHostSlot when the host seals/expires, or end attempt if no connected peers remain.
+        if (this.matchHostSlot === slot) {
+          const nextHost = this.seats.find(
+            (s) =>
+              s.slot !== slot &&
+              s.pid !== null &&
+              s.connected &&
+              s.sealedAtFrame === null &&
+              !this.activeSeals.has(s.slot),
+          );
+          if (nextHost) {
+            this.matchHostSlot = nextHost.slot;
+          } else {
+            this.matchHostSlot = null;
+            this.state = 'lobby';
+          }
+        }
+        this.roomVersion += 1;
+      } else if (this.state === 'lobby') {
+        const expiredPid = seat.pid;
+        seat.pid = null;
+        seat.name = null;
+        seat.disconnectedAtMs = null;
+        if (expiredPid !== null && this.roomOwnerId === expiredPid) {
+          const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
+          this.roomOwnerId = nextOwner ? nextOwner.pid : null;
+          this.ownerDisconnectedAtMs = null;
+        }
+        if (this.matchHostSlot === slot) {
+          const nextHost = this.seats.find((s) => s.pid !== null && s.connected);
+          this.matchHostSlot = nextHost ? nextHost.slot : null;
+        }
+        this.roomVersion += 1;
+      }
+    }
+
+    for (const [slot, col] of this.activeSeals.entries()) {
+      const updated = evaluateSealDeadline(col, nowMs);
+      if (updated !== col) {
+        this.activeSeals.set(slot, updated);
+        if (updated.finalizedSealFrame !== null) {
+          const seat = this.seats[slot]!;
+          seat.sealedAtFrame = updated.finalizedSealFrame;
+          finalizedSeals.push({ slot, sealFrame: updated.finalizedSealFrame });
+          this.roomVersion += 1;
+        }
+      }
+    }
+
+    return { finalizedSeals };
+  }
+
+  submitSealReport(
+    attemptId: number,
+    departedSlot: number,
+    reporterSlot: number,
+    highestContiguousFrame: number,
+    nowMs: number,
+  ): number | null {
+    if (attemptId !== this.attemptId) return null;
+    const col = this.activeSeals.get(departedSlot);
+    if (!col || col.finalizedSealFrame !== null) return null;
+    const updated = recordSealReport(col, reporterSlot, highestContiguousFrame, nowMs);
+    this.activeSeals.set(departedSlot, updated);
+    if (updated.finalizedSealFrame !== null) {
+      const seat = this.seats[departedSlot]!;
+      seat.sealedAtFrame = updated.finalizedSealFrame;
+      this.roomVersion += 1;
+      return updated.finalizedSealFrame;
+    }
+    return null;
+  }
+
+  /** Host-rendered OG preview privacy gate (D16). */
+  isOgPreviewAllowed(): boolean {
+    return this.listed && !this.hasPassword && this.captureAllowed;
+  }
+
+  /** Monotonically versioned view pushed to LobbyDO (D5). */
+  toView(): RoomView {
+    const seatViews: SeatView[] = this.seats.map((s) => ({
+      slot: s.slot,
+      pid: s.pid,
+      name: s.name,
+      seatGeneration: s.seatGeneration,
+      connected: s.connected,
+      disconnectedAtMs: s.disconnectedAtMs,
+      sfuOnlyPreferred: s.sfuOnlyPreferred,
+      romReady: s.romReady,
+      sealedAtFrame: s.sealedAtFrame,
+    }));
+    return {
+      roomId: this.roomId,
+      roomVersion: this.roomVersion,
+      engineVersion: 'v2',
+      mode: this.mode,
+      listed: this.listed,
+      hasPassword: this.hasPassword,
+      captureAllowed: this.captureAllowed,
+      roomOwnerId: this.roomOwnerId,
+      matchHostSlot: this.matchHostSlot,
+      attemptId: this.attemptId,
+      delay: this.delay,
+      gameId: this.gameId,
+      romSha256: this.romSha256,
+      sessionSaveHash: this.sessionSaveHash,
+      seats: seatViews,
+      spectatorCount: this.spectators.size,
+      state: this.state,
+    };
+  }
+}
