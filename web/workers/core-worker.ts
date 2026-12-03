@@ -1,3 +1,4 @@
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { RingSeekLab, type SeekLabEntry } from '../demo/seek-lab.ts';
 import { RollbackTimelineBuffer, type TimelinePoint } from '../demo/timeline.ts';
@@ -108,6 +109,9 @@ export class CoreWorkerController {
 
   private running = false;
   private disposed = false;
+  private seekedInspectOnly = false;
+  private pendingStalledInput: N64Input | null = null;
+  private lastAuthoredInputFrame: number;
 
   constructor(deps: CoreWorkerDeps) {
     this.core = deps.core;
@@ -122,6 +126,7 @@ export class CoreWorkerController {
         this.emit({ kind: 'desync', notice });
       },
     });
+    this.lastAuthoredInputFrame = this.session.delay - 1;
     this.seekLab = new RingSeekLab(this.session);
     this.timeline = new RollbackTimelineBuffer(deps.timelineCapacity ?? 300);
   }
@@ -134,6 +139,13 @@ export class CoreWorkerController {
 
     switch (msg.kind) {
       case 'start':
+        if (this.seekedInspectOnly) {
+          this.emit({
+            kind: 'error',
+            message: 'Cannot resume live stepping after ring seek without re-admission',
+          });
+          return;
+        }
         this.running = true;
         this.clock.reset(msg.nowMs);
         break;
@@ -193,11 +205,31 @@ export class CoreWorkerController {
 
     for (let i = 0; i < dueSteps; i += 1) {
       const prevReplays = this.session.stats.replayFrames;
-      const localInput = this.inputReader.consumeForward();
+      const freshInput = this.inputReader.consumeForward();
+      const localInput: N64Input = this.pendingStalledInput
+        ? {
+            buttons: (freshInput.buttons | this.pendingStalledInput.buttons) & 0xffff,
+            lx: freshInput.lx,
+            ly: freshInput.ly,
+            cx: freshInput.cx,
+            cy: freshInput.cy,
+          }
+        : freshInput;
 
-      const action = this.session.tick(localInput);
+      const inputFrame = this.core.getFrame() + this.session.delay;
+      const willAuthorInput = inputFrame > this.lastAuthoredInputFrame;
+      const action = this.session.tick(localInput, nowMs);
       lastAction = action;
       executed += 1;
+
+      const stepped = action === 'stepped' || action === 'replayed-and-stepped';
+      if (willAuthorInput) {
+        this.lastAuthoredInputFrame = inputFrame;
+        this.pendingStalledInput = null;
+      } else {
+        // Retain latched button presses until RollbackSession actually authors a new input frame.
+        this.pendingStalledInput = localInput;
+      }
 
       const replayDelta = this.session.stats.replayFrames - prevReplays;
       const frame = this.core.getFrame();
@@ -205,14 +237,14 @@ export class CoreWorkerController {
       this.timeline.push({ frame, action, rollbackDepth: replayDelta });
 
       // D12: suppress audio writes during replay; push forward PCM directly to SAB ring.
-      if (this.audioSource && (action === 'stepped' || action === 'replayed-and-stepped')) {
+      if (this.audioSource && stepped) {
         const pcm = this.audioSource.drainInterleavedPcm();
         if (pcm && pcm.length > 0) {
           this.audioRing.writeInterleaved(pcm, false);
         }
       }
 
-      if (action === 'stalled-edge' || action === 'throttled-hard') {
+      if (!stepped) {
         break;
       }
     }
@@ -233,6 +265,8 @@ export class CoreWorkerController {
       return;
     }
     this.running = false;
+    this.seekedInspectOnly = true;
+    this.pendingStalledInput = null;
     this.audioRing.flush();
     this.core.loadSnapshot(snap.bytes, snap.frame);
     this.emit({ kind: 'seek-result', frame: snap.frame, ok: true });

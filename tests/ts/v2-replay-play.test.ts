@@ -123,6 +123,46 @@ describe('.krec v2 container & deterministic replay verification (D15)', () => {
     assert.equal(report.framesReplayed, 30);
     assert.equal(report.checkpointsChecked, 3);
     assert.equal(report.firstMismatchFrame, null);
+
+    // Corrupted checkpoint beyond maxRecordFrame must still be checked and fail verification
+    const corrupted = {
+      ...decoded,
+      checkpoints: [...decoded.checkpoints, { frame: 35, rdramHash: 0xdeadbeef, cpuHash: 0xbadc0ffe }],
+    };
+    const badReport = verifyKrecReplay(corrupted, new DeterministicSim());
+    assert.equal(badReport.ok, false);
+    assert.equal(badReport.firstMismatchFrame, 35);
+    assert.equal(badReport.checkpointsChecked, 4);
+  });
+
+  it('requires and round-trips arrival samples for training lifecycle .krec files (D15)', () => {
+    const trainingRec = new KrecRecorder({
+      schemaVersion: 2,
+      lifecycle: 'training',
+      matchId: 'match-train-1',
+      attemptId: 1,
+      coreBuildId: SHA_CORE,
+      romSha256: SHA_ROM,
+      sessionSaveHash: null,
+      delay: 2,
+      playerCount: 2,
+      coldBoot: true,
+      allPlayersConsented: true,
+      createdAtIso: '2026-12-02T20:00:00Z',
+    });
+    assert.throws(() => trainingRec.encode(), /arrival samples/);
+
+    trainingRec.recordArrivalSample({
+      slot: 1,
+      frame: 12,
+      input: [0x8000, 10, -5, 0, 0],
+      receivedAtMs: 123456,
+      emulatedFrameAtArrival: 11,
+    });
+    const decoded = decodeKrec(trainingRec.encode());
+    assert.equal(decoded.arrivalSamples.length, 1);
+    assert.equal(decoded.arrivalSamples[0]?.receivedAtMs, 123456);
+    assert.equal(decoded.arrivalSamples[0]?.emulatedFrameAtArrival, 11);
   });
 
   it('K4 consent & cold-boot guard rejects unconsented training or warm-boot shared recordings', () => {
@@ -225,6 +265,16 @@ describe('PlaySessionController (D5, D12, D14)', () => {
     assert.equal(ctrl.getLocalSlot(), 0);
     assert.equal(reader.consumeForward().buttons, 0);
     assert.equal(audioRing.getStats().bufferedFrames, 0);
+
+    // Stale desync notice from an inactive attempt MUST be ignored
+    ctrl.handleDesyncNotice({
+      attemptId: 99,
+      frame: 120,
+      localRdramHash: 0x1111,
+      remoteRdramHash: 0x2222,
+      remoteSlot: 1,
+    });
+    assert.equal(bannerCount, 0);
 
     // Non-blocking desync notice MUST NOT send any resync message automatically
     ctrl.handleDesyncNotice({

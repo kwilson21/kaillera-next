@@ -3,9 +3,28 @@ import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import type { SfuConnectionState, SfuDiagnostics, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
 
-const CfSessionResponseSchema = z
+const CfNewSessionResponseSchema = z
   .object({
     sessionId: z.string().min(1),
+  })
+  .strict();
+
+const CfDataChannelAllocationSchema = z
+  .object({
+    location: z.enum(['local', 'remote']),
+    dataChannelName: z.string().min(1),
+    id: z.number().int().min(0).max(65_534),
+  })
+  .strict();
+
+const CfNewDataChannelsResponseSchema = z
+  .object({
+    dataChannels: z.array(CfDataChannelAllocationSchema).min(2),
+  })
+  .strict();
+
+const CfEstablishResponseSchema = z
+  .object({
     sessionDescription: z
       .object({
         type: z.enum(['offer', 'answer']),
@@ -36,8 +55,15 @@ export interface MinimalDataChannel {
   close(): void;
 }
 
+export interface MinimalDataChannelInit {
+  readonly ordered?: boolean;
+  readonly maxRetransmits?: number;
+  readonly negotiated?: boolean;
+  readonly id?: number;
+}
+
 export interface MinimalPeerConnection {
-  createDataChannel(label: string, init?: { ordered?: boolean; maxRetransmits?: number }): MinimalDataChannel;
+  createDataChannel(label: string, init?: MinimalDataChannelInit): MinimalDataChannel;
   createOffer(): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
   setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
@@ -177,44 +203,100 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       throw new Error(`CfRealtimeAdapter cannot connect to provider "${credentials.provider}"`);
     }
     this.state = 'connecting';
-    const pc = this.createPeerConnection();
-    this.pc = pc;
-
-    this.inputsDc = pc.createDataChannel('inputs', { ordered: false, maxRetransmits: 0 });
-    this.inputsDc.binaryType = 'arraybuffer';
-    this.inputsDc.onmessage = (ev) => {
-      this.handleInputsMessage(ev.data);
+    const baseUrl = credentials.endpointUrl.replace(/\/$/, '');
+    const authHeaders = {
+      Authorization: `Bearer ${credentials.token}`,
+      'Content-Type': 'application/json',
     };
 
-    this.controlDc = pc.createDataChannel('control', { ordered: true });
-    this.controlDc.onmessage = (ev) => {
-      this.handleControlMessage(ev.data);
-    };
+    try {
+      // Step 1: Allocate Realtime session ID.
+      const sessionRes = await this.fetchImpl(`${baseUrl}/sessions/new`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      if (!sessionRes.ok) {
+        throw new Error(`Cloudflare Realtime session creation failed (HTTP ${sessionRes.status})`);
+      }
+      const { sessionId } = CfNewSessionResponseSchema.parse(await sessionRes.json());
+      this.sessionId = sessionId;
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
+      // Step 2: Allocate server-assigned negotiated DataChannel IDs for inputs and control.
+      const dcRes = await this.fetchImpl(`${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/new`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          dataChannels: [
+            { location: 'local', dataChannelName: 'inputs' },
+            { location: 'local', dataChannelName: 'control' },
+          ],
+        }),
+      });
+      if (!dcRes.ok) {
+        throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
+      }
+      const { dataChannels } = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
+      const inputsAlloc = dataChannels.find((ch) => ch.dataChannelName === 'inputs');
+      const controlAlloc = dataChannels.find((ch) => ch.dataChannelName === 'control');
+      if (!inputsAlloc || !controlAlloc) {
+        throw new Error('Cloudflare Realtime response omitted required inputs/control DataChannel IDs');
+      }
 
-    const url = `${credentials.endpointUrl.replace(/\/$/, '')}/sessions/new`;
-    const response = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${credentials.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' },
-      }),
-    });
+      // Step 3: Create negotiated local DataChannels using server-assigned IDs, then establish SDP.
+      const pc = this.createPeerConnection();
+      this.pc = pc;
 
-    if (!response.ok) {
+      this.inputsDc = pc.createDataChannel('inputs', {
+        negotiated: true,
+        id: inputsAlloc.id,
+        ordered: false,
+        maxRetransmits: 0,
+      });
+      this.inputsDc.binaryType = 'arraybuffer';
+      this.inputsDc.onmessage = (ev) => {
+        this.handleInputsMessage(ev.data);
+      };
+
+      this.controlDc = pc.createDataChannel('control', {
+        negotiated: true,
+        id: controlAlloc.id,
+        ordered: true,
+      });
+      this.controlDc.onmessage = (ev) => {
+        this.handleControlMessage(ev.data);
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      const establishRes = await this.fetchImpl(
+        `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/establish`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' },
+          }),
+        },
+      );
+      if (!establishRes.ok) {
+        throw new Error(`Cloudflare Realtime DataChannel establish failed (HTTP ${establishRes.status})`);
+      }
+
+      const established = CfEstablishResponseSchema.parse(await establishRes.json());
+      await pc.setRemoteDescription(established.sessionDescription);
+      this.state = 'connected';
+    } catch (err) {
+      this.inputsDc?.close();
+      this.controlDc?.close();
+      this.pc?.close();
+      this.inputsDc = null;
+      this.controlDc = null;
+      this.pc = null;
       this.state = 'disconnected';
-      throw new Error(`Cloudflare Realtime session negotiation failed (HTTP ${response.status})`);
+      throw err;
     }
-
-    const parsed = CfSessionResponseSchema.parse(await response.json());
-    this.sessionId = parsed.sessionId;
-    await pc.setRemoteDescription(parsed.sessionDescription);
-    this.state = 'connected';
   }
 
   disconnect(): void {

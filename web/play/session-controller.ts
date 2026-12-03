@@ -95,8 +95,9 @@ export class PlaySessionController {
     this.callbacks.onRoomView?.(view);
   }
 
-  /** Surface non-blocking desync banner without interrupting stepping or triggering auto-resync. */
+  /** Surface non-blocking desync banner for active attempt only (ignore stale attempts; zero auto-resync). */
   handleDesyncNotice(notice: DesyncNotice): void {
+    if (notice.attemptId !== this.activeAttemptId) return;
     this.activeDesyncNotice = notice;
     this.callbacks.onDesyncBanner?.(notice);
   }

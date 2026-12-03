@@ -100,6 +100,47 @@ describe('DualPathTransport (D8/D9 SFU-only privacy gate & bounded fallback)', (
     assert.equal(dual.beginDirectProbe(5000), true);
     assert.equal(dual.evaluateHealth(5000 + DIRECT_CONNECT_DEADLINE_MS + 1, 1), 'sfu');
     assert.equal(fallbacks[fallbacks.length - 1], 'direct-connect-timeout');
+
+    // Late markDirectConnected callback after probe timeout MUST be rejected
+    assert.equal(dual.markDirectConnected(5000 + DIRECT_CONNECT_DEADLINE_MS + 50), false);
+    assert.equal(dual.getActivePath(), 'sfu');
+    dual.close();
+  });
+
+  it('keeps reliable control traffic pinned to SFU while routing inputs over direct-1v1', () => {
+    const sfuNet = new LocalFakeNetwork(1, { baseLatencyFrames: 0, jitterFrames: 0, lossRate: 0 });
+    const directNet = new LocalFakeNetwork(2, { baseLatencyFrames: 0, jitterFrames: 0, lossRate: 0 });
+    const sfuPeer0 = sfuNet.createPeer(0);
+    const sfuPeer1 = sfuNet.createPeer(1);
+    const directPeer0 = directNet.createPeer(0);
+    const directPeer1 = directNet.createPeer(1);
+
+    const sfuControls: ControlMessage[] = [];
+    const directControls: ControlMessage[] = [];
+    const directInputs: Uint8Array[] = [];
+    sfuPeer1.onControl((_slot, msg) => sfuControls.push(msg));
+    directPeer1.onControl((_slot, msg) => directControls.push(msg));
+    directPeer1.onInputs((_slot, payload) => directInputs.push(payload));
+
+    const dual = new DualPathTransport({
+      localSlot: 0,
+      sfu: sfuPeer0,
+      direct: directPeer0,
+      policy: { activeSlotCount: 2, localSfuOnlyPreferred: false, remoteSfuOnlyPreferred: false },
+    });
+
+    assert.equal(dual.beginDirectProbe(100), true);
+    assert.equal(dual.markDirectConnected(200), true);
+    assert.equal(dual.getActivePath(), 'direct-1v1');
+
+    dual.sendInputs(new Uint8Array([1, 2, 3]), 1);
+    dual.sendControl({ type: 'manual-resync-request', attemptId: 1, requesterSlot: 0, reason: 'user-opt-in' }, 1);
+    sfuNet.stepNetwork();
+    directNet.stepNetwork();
+
+    assert.equal(directInputs.length, 1);
+    assert.equal(sfuControls.length, 1);
+    assert.equal(directControls.length, 0);
     dual.close();
   });
 });
@@ -219,13 +260,26 @@ describe('ResumableTransferSender & Receiver (D9/D18)', () => {
     assert.ok(badChunk);
     const badRes = await rxBad.ingest(badChunk);
     assert.equal(badRes.status, 'hash-mismatch');
+
+    // Wall-clock stall deadline cancels incomplete transfers
+    const rxStalled = new ResumableTransferReceiver({
+      transferId: 'xfer-stall',
+      totalBytes: 8192,
+      expectedSha256: '0'.repeat(64),
+      stallDeadlineMs: 5000,
+      startedAtMs: 1000,
+    });
+    assert.equal(rxStalled.checkDeadline(5999).status, 'in-progress');
+    const timedOut = rxStalled.checkDeadline(6001);
+    assert.equal(timedOut.status, 'cancelled');
+    assert.equal(timedOut.cancelReason, 'error');
   });
 });
 
 describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', () => {
   it('reconnects on 1012 with stored reconnectToken and ignores stale roomVersion', () => {
     const sockets: Array<MinimalWebSocket & { sent: string[]; readyState: number }> = [];
-    const scheduled: Array<() => void> = [];
+    const scheduled: Array<{ delayMs: number; fn: () => void }> = [];
     const views: RoomView[] = [];
 
     const client = new RoomWsClient({
@@ -253,7 +307,7 @@ describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', (
         sockets.push(sock);
         return sock;
       },
-      scheduleReconnect: (_delayMs, fn) => scheduled.push(fn),
+      scheduleReconnect: (delayMs, fn) => scheduled.push({ delayMs, fn }),
       onRoomView: (v) => views.push(v),
     });
 
@@ -270,16 +324,19 @@ describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', (
     assert.equal(views.length, 1);
     assert.equal(client.getReconnectToken(), 'hmac-tok-1');
 
-    // Stale roomVersion=2 ignored
+    // Stale roomVersion=2 ignored AND must not overwrite reconnectToken
     sock0.onmessage?.({
-      data: JSON.stringify({ type: 'room-view', view: makeRoomView(2) }),
+      data: JSON.stringify({ type: 'room-view', view: makeRoomView(2), reconnectToken: 'stale-tok' }),
     });
     assert.equal(views.length, 1);
+    assert.equal(client.getReconnectToken(), 'hmac-tok-1');
 
     // DO restarts with 1012 -> schedules reconnect and sends join WITH reconnectToken
     sock0.onclose?.({ code: WS_CLOSE_SERVICE_RESTART, reason: 'do-restart' });
     assert.equal(scheduled.length, 1);
-    scheduled.shift()?.();
+    const firstBackoff = scheduled.shift();
+    assert.ok(firstBackoff);
+    firstBackoff.fn();
     const sock1 = sockets[1];
     assert.ok(sock1);
     sock1.onopen?.();
@@ -290,6 +347,16 @@ describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', (
     assert.equal(secondJoin.type, 'join');
     assert.equal(secondJoin.reconnectToken, 'hmac-tok-1');
 
+    // Closing sock1 before any accepted room-view MUST increase backoff (not reset on onopen)
+    sock1.onclose?.({ code: WS_CLOSE_SERVICE_RESTART, reason: 'still-restarting' });
+    const secondBackoff = scheduled.shift();
+    assert.ok(secondBackoff);
+    assert.ok(secondBackoff.delayMs > firstBackoff.delayMs);
+    secondBackoff.fn();
+    const sock2 = sockets[2];
+    assert.ok(sock2);
+    sock2.onopen?.();
+
     // seal-report sends cleanly
     assert.equal(client.reportSealFrame(1, 2, 145), true);
     client.close();
@@ -297,12 +364,22 @@ describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', (
 });
 
 describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () => {
-  it('negotiates SDP session via Realtime HTTP API and routes binary inputs', async () => {
+  it('negotiates 3-step Realtime DataChannels via HTTP API and routes binary inputs', async () => {
     const channels = new Map<string, MinimalDataChannel>();
+    const channelInits = new Map<
+      string,
+      { negotiated: boolean | undefined; id: number | undefined; ordered: boolean | undefined }
+    >();
     const sentInputs: Uint8Array[] = [];
+    const fetchUrls: string[] = [];
 
     const mockPc: MinimalPeerConnection = {
-      createDataChannel(label) {
+      createDataChannel(label, init) {
+        channelInits.set(label, {
+          negotiated: init?.negotiated,
+          id: init?.id,
+          ordered: init?.ordered,
+        });
         const dc: MinimalDataChannel = {
           label,
           readyState: 'open',
@@ -330,14 +407,33 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
     const adapter = new CfRealtimeAdapter({
       localSlot: 1,
       createPeerConnection: () => mockPc,
-      fetchImpl: async () =>
-        new Response(
-          JSON.stringify({
-            sessionId: 'cf-sess-99',
-            sessionDescription: { type: 'answer', sdp: 'v=0-remote-answer' },
-          }),
-          { status: 200 },
-        ),
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        fetchUrls.push(url);
+        if (url.endsWith('/sessions/new')) {
+          return new Response(JSON.stringify({ sessionId: 'cf-sess-99' }), { status: 200 });
+        }
+        if (url.endsWith('/sessions/cf-sess-99/datachannels/new')) {
+          return new Response(
+            JSON.stringify({
+              dataChannels: [
+                { location: 'local', dataChannelName: 'inputs', id: 10 },
+                { location: 'local', dataChannelName: 'control', id: 11 },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/sessions/cf-sess-99/datachannels/establish')) {
+          return new Response(
+            JSON.stringify({
+              sessionDescription: { type: 'answer', sdp: 'v=0-remote-answer' },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('unexpected url', { status: 404 });
+      },
     });
 
     await adapter.connect({
@@ -351,6 +447,13 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
 
     assert.equal(adapter.getState(), 'connected');
     assert.equal(adapter.getDiagnostics().sessionId, 'cf-sess-99');
+    assert.deepEqual(fetchUrls, [
+      'https://rtc.live.cloudflare.com/v1/apps/demo/sessions/new',
+      'https://rtc.live.cloudflare.com/v1/apps/demo/sessions/cf-sess-99/datachannels/new',
+      'https://rtc.live.cloudflare.com/v1/apps/demo/sessions/cf-sess-99/datachannels/establish',
+    ]);
+    assert.deepEqual(channelInits.get('inputs'), { negotiated: true, id: 10, ordered: false });
+    assert.deepEqual(channelInits.get('control'), { negotiated: true, id: 11, ordered: true });
 
     const received: Array<{ slot: number; len: number }> = [];
     adapter.onInputs((slot, payload) => received.push({ slot, len: payload.byteLength }));

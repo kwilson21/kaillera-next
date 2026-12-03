@@ -65,11 +65,24 @@ describe('MonotonicFrameClock (D12 refresh-rate invariance)', () => {
     }
   });
 
-  it('bounds catch-up burst to MAX_STEPS_PER_WAKE=4 after a 2-second freeze', () => {
+  it('drains short hiccups without dropping frames and flags freezes >= 1000 ms for recovery', () => {
     const clock = new MonotonicFrameClock();
+    clock.reset(0);
+
+    // 200 ms hiccup (~12 frames): stays below FREEZE_RECOVERY_MS, drains across multiple wakes
+    assert.equal(clock.advance(200), 4);
+    assert.equal(clock.getSnapshot().needsFreezeRecovery, false);
+    assert.equal(clock.advance(200 + TARGET_FRAME_MS), 4);
+    assert.equal(clock.advance(200 + 2 * TARGET_FRAME_MS), 4);
+    assert.equal(clock.getSnapshot().needsFreezeRecovery, false);
+
+    // 2-second freeze: bounds burst to 4 steps and triggers freeze recovery flag
     clock.reset(0);
     const burst = clock.advance(2000);
     assert.equal(burst, 4);
+    assert.equal(clock.getSnapshot().needsFreezeRecovery, true);
+    assert.equal(clock.consumeFreezeRecovery(), true);
+    assert.equal(clock.getSnapshot().needsFreezeRecovery, false);
     assert.equal(clock.advance(2000 + TARGET_FRAME_MS), 1);
   });
 });
@@ -131,12 +144,19 @@ describe('MenuAutopilot & RollbackTimelineBuffer', () => {
     assert.equal(s5.input.buttons, 0);
   });
 
-  it('fails closed to timed_out when scene never advances past deadline', () => {
+  it('fails closed to timed_out when scene never advances past frame or wall-clock deadline', () => {
     const pilot = new MenuAutopilot({ deadlineFrames: 60 });
-    pilot.start(0);
-    const out = pilot.step(60, SMASH64_SCENES.title);
+    pilot.start(0, 1000);
+    const out = pilot.step(60, SMASH64_SCENES.title, 2000);
     assert.equal(out.phase, 'timed_out');
     assert.equal(out.input.buttons, 0);
+
+    // Wall-clock deadline still times out when frame counter is completely stalled
+    const stalledPilot = new MenuAutopilot({ deadlineFrames: 600, deadlineWallMs: 5000 });
+    stalledPilot.start(0, 1000);
+    const wallOut = stalledPilot.step(0, SMASH64_SCENES.title, 6000);
+    assert.equal(wallOut.phase, 'timed_out');
+    assert.equal(wallOut.input.buttons, 0);
   });
 
   it('caps timeline points to configured capacity', () => {
@@ -193,6 +213,74 @@ describe('CoreWorkerController & DemoLabApp', () => {
     assert.equal(controller.getMetrics().frame, targetFrame);
     assert.equal(controller.getMetrics().audioBufferedFrames, 0);
 
+    // seek-ring is terminal for the live attempt; resuming without re-admission fails closed
+    controller.handleMessage({ kind: 'start', nowMs: 1000 });
+    const errEv = events.find((e) => e.kind === 'error');
+    assert.ok(errEv && errEv.kind === 'error');
+
+    controller.dispose();
+  });
+
+  it('retains latched button taps across stalled-edge ticks until simulation advances', () => {
+    const net = new LocalFakeNetwork(1, { baseLatencyFrames: 0, jitterFrames: 0, lossRate: 0 });
+    const peer0 = net.createPeer(0);
+    const peer1 = net.createPeer(1);
+    const inputSab = createInputSab();
+    const audioSab = createAudioRingSab(1024);
+    const writer = new InputSabWriter(inputSab);
+    const recordedButtons: number[] = [];
+
+    class RecordingCore extends ToyCore {
+      override stepFrame(inputsBySlot: ReadonlyMap<number, N64Input>, headless: boolean): void {
+        recordedButtons.push(inputsBySlot.get(0)?.buttons ?? 0);
+        super.stepFrame(inputsBySlot, headless);
+      }
+    }
+
+    const controller = new CoreWorkerController({
+      core: new RecordingCore(),
+      transport: peer0,
+      sessionConfig: { attemptId: 1, localSlot: 0, activeSlots: [0, 1], delay: 1 },
+      inputSab,
+      audioSab,
+      emit: () => {},
+    });
+
+    controller.handleMessage({ kind: 'start', nowMs: 0 });
+    // Advance until rollback window fills and stalls on missing peer 1 inputs
+    for (let step = 1; step <= 25; step += 1) {
+      controller.handleMessage({ kind: 'wake', nowMs: step * TARGET_FRAME_MS + 0.1 });
+    }
+    const frameWhileStalled = controller.getMetrics().frame;
+
+    // Publish a 1-frame button tap while stalled, then release before next unblocked tick
+    writer.publish({ buttons: 0x8000, lx: 0, ly: 0, cx: 0, cy: 0 });
+    writer.publish({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    controller.handleMessage({ kind: 'wake', nowMs: 26 * TARGET_FRAME_MS + 0.1 });
+    assert.equal(controller.getMetrics().frame, frameWhileStalled);
+
+    // Feed peer 1 inputs via a real peer session so peer 0 advances and consumes the retained tap
+    const peer1Controller = new CoreWorkerController({
+      core: new ToyCore(),
+      transport: peer1,
+      sessionConfig: { attemptId: 1, localSlot: 1, activeSlots: [0, 1], delay: 1 },
+      inputSab: createInputSab(),
+      audioSab: createAudioRingSab(1024),
+      emit: () => {},
+    });
+    peer1Controller.handleMessage({ kind: 'start', nowMs: 0 });
+    for (let step = 1; step <= 18; step += 1) {
+      peer1Controller.handleMessage({ kind: 'wake', nowMs: step * TARGET_FRAME_MS + 0.1 });
+      net.stepNetwork();
+    }
+    // Step ticks so the stalled frame clears, the retained tap is authored, and delay=1 executes it
+    controller.handleMessage({ kind: 'wake', nowMs: 27 * TARGET_FRAME_MS + 0.1 });
+    controller.handleMessage({ kind: 'wake', nowMs: 28 * TARGET_FRAME_MS + 0.1 });
+    controller.handleMessage({ kind: 'wake', nowMs: 29 * TARGET_FRAME_MS + 0.1 });
+    assert.ok(controller.getMetrics().frame > frameWhileStalled);
+    assert.ok(recordedButtons.includes(0x8000), 'Expected latched button tap to be retained across stall');
+
+    peer1Controller.dispose();
     controller.dispose();
   });
 

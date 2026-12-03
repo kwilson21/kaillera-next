@@ -125,7 +125,6 @@ export class RoomWsClient {
     this.ws = ws;
 
     ws.onopen = () => {
-      this.reconnectAttempts = 0;
       const joinMsg: Extract<ClientWsMessage, { readonly type: 'join' }> = {
         type: 'join',
         wireVersion: WIRE_VERSION,
@@ -148,11 +147,13 @@ export class RoomWsClient {
         if (!parsed.success) return;
         const msg = parsed.data;
         if (msg.type === 'room-view') {
-          if (msg.reconnectToken) {
-            this.reconnectToken = msg.reconnectToken;
-          }
           if (msg.view.roomVersion > this.lastRoomVersion) {
             this.lastRoomVersion = msg.view.roomVersion;
+            // Reset backoff & update reconnectToken ONLY on an accepted higher-version room-view.
+            this.reconnectAttempts = 0;
+            if (msg.reconnectToken) {
+              this.reconnectToken = msg.reconnectToken;
+            }
             this.opts.onRoomView(msg.view);
           }
         } else if (msg.type === 'seal-request') {

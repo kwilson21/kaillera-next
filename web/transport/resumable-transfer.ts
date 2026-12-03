@@ -3,6 +3,7 @@ import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 export const DEFAULT_TRANSFER_CHUNK_BYTES = 16_384;
 export const DEFAULT_HIGH_WATER_BYTES = 256 * 1024;
 export const DEFAULT_LOW_WATER_BYTES = 64 * 1024;
+export const DEFAULT_TRANSFER_STALL_DEADLINE_MS = 15_000;
 
 export type TransferCancelReason = 'rom-changed' | 'attempt-closed' | 'recipient-departed' | 'error';
 
@@ -164,24 +165,36 @@ export interface ReceiverResult {
 }
 
 /**
- * Resumable transfer reassembler verifying final SHA-256 before delivering payload.
+ * Resumable transfer reassembler verifying final SHA-256 before delivering payload,
+ * with a bounded wall-clock stall deadline so dropped transfers cancel and free memory.
  */
 export class ResumableTransferReceiver {
   readonly transferId: string;
   readonly expectedSha256: string;
   readonly totalBytes: number;
+  readonly stallDeadlineMs: number;
 
-  private readonly buffer: Uint8Array;
+  private buffer: Uint8Array | null;
   private receivedBytes = 0;
   private cancelReason: TransferCancelReason | null = null;
+  private completed = false;
+  private lastProgressAtMs: number;
 
-  constructor(opts: { readonly transferId: string; readonly totalBytes: number; readonly expectedSha256: string }) {
+  constructor(opts: {
+    readonly transferId: string;
+    readonly totalBytes: number;
+    readonly expectedSha256: string;
+    readonly stallDeadlineMs?: number;
+    readonly startedAtMs?: number;
+  }) {
     if (!Number.isInteger(opts.totalBytes) || opts.totalBytes < 1) {
       throw new RangeError(`Invalid totalBytes ${opts.totalBytes}`);
     }
     this.transferId = opts.transferId;
     this.totalBytes = opts.totalBytes;
     this.expectedSha256 = opts.expectedSha256;
+    this.stallDeadlineMs = Math.max(1, opts.stallDeadlineMs ?? DEFAULT_TRANSFER_STALL_DEADLINE_MS);
+    this.lastProgressAtMs = opts.startedAtMs ?? Date.now();
     this.buffer = new Uint8Array(opts.totalBytes);
   }
 
@@ -189,7 +202,47 @@ export class ResumableTransferReceiver {
     return this.receivedBytes;
   }
 
-  async ingest(message: ControlMessage): Promise<ReceiverResult> {
+  /** Enforce wall-clock stall deadline; cancels transfer and releases buffer when exceeded. */
+  checkDeadline(nowMs: number): ReceiverResult {
+    if (this.cancelReason !== null) {
+      return {
+        status: 'cancelled',
+        receivedBytes: this.receivedBytes,
+        totalBytes: this.totalBytes,
+        payload: null,
+        cancelReason: this.cancelReason,
+      };
+    }
+    if (this.completed) {
+      return {
+        status: 'complete',
+        receivedBytes: this.receivedBytes,
+        totalBytes: this.totalBytes,
+        payload: null,
+        cancelReason: null,
+      };
+    }
+    if (nowMs - this.lastProgressAtMs > this.stallDeadlineMs) {
+      this.cancelReason = 'error';
+      this.buffer = null;
+      return {
+        status: 'cancelled',
+        receivedBytes: this.receivedBytes,
+        totalBytes: this.totalBytes,
+        payload: null,
+        cancelReason: 'error',
+      };
+    }
+    return {
+      status: 'in-progress',
+      receivedBytes: this.receivedBytes,
+      totalBytes: this.totalBytes,
+      payload: null,
+      cancelReason: null,
+    };
+  }
+
+  async ingest(message: ControlMessage, nowMs?: number): Promise<ReceiverResult> {
     if (this.cancelReason !== null) {
       return {
         status: 'cancelled',
@@ -200,8 +253,16 @@ export class ResumableTransferReceiver {
       };
     }
 
+    if (nowMs !== undefined) {
+      const deadlineCheck = this.checkDeadline(nowMs);
+      if (deadlineCheck.status === 'cancelled') {
+        return deadlineCheck;
+      }
+    }
+
     if (message.type === 'transfer-cancel' && message.transferId === this.transferId) {
       this.cancelReason = message.reason;
+      this.buffer = null;
       return {
         status: 'cancelled',
         receivedBytes: this.receivedBytes,
@@ -211,7 +272,7 @@ export class ResumableTransferReceiver {
       };
     }
 
-    if (message.type !== 'transfer-chunk' || message.transferId !== this.transferId) {
+    if (message.type !== 'transfer-chunk' || message.transferId !== this.transferId || this.buffer === null) {
       return {
         status: 'in-progress',
         receivedBytes: this.receivedBytes,
@@ -235,6 +296,7 @@ export class ResumableTransferReceiver {
     const chunk = base64ToBytes(message.dataB64);
     if (this.receivedBytes + chunk.byteLength > this.totalBytes) {
       this.cancelReason = 'error';
+      this.buffer = null;
       return {
         status: 'cancelled',
         receivedBytes: this.receivedBytes,
@@ -246,6 +308,7 @@ export class ResumableTransferReceiver {
 
     this.buffer.set(chunk, this.receivedBytes);
     this.receivedBytes += chunk.byteLength;
+    this.lastProgressAtMs = nowMs ?? Date.now();
 
     if (this.receivedBytes < this.totalBytes) {
       return {
@@ -257,7 +320,9 @@ export class ResumableTransferReceiver {
       };
     }
 
-    const actualSha = await computeSha256Hex(this.buffer);
+    const assembled = this.buffer;
+    this.buffer = null;
+    const actualSha = await computeSha256Hex(assembled);
     if (actualSha !== this.expectedSha256) {
       return {
         status: 'hash-mismatch',
@@ -268,11 +333,12 @@ export class ResumableTransferReceiver {
       };
     }
 
+    this.completed = true;
     return {
       status: 'complete',
       receivedBytes: this.receivedBytes,
       totalBytes: this.totalBytes,
-      payload: this.buffer.slice(),
+      payload: assembled.slice(),
       cancelReason: null,
     };
   }

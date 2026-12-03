@@ -52,6 +52,8 @@ export class DualPathTransport implements TransportAdapter {
   private policy: DualPathPolicy;
   private activePath: TransportPath = 'sfu';
   private directProbeStartedAtMs: number | null = null;
+  private nextProbeGeneration = 0;
+  private activeProbeGeneration: number | null = null;
   private directReady = false;
   private lastFallbackReason: FallbackReason | null = null;
   private unsubFns: Array<() => void> = [];
@@ -69,6 +71,8 @@ export class DualPathTransport implements TransportAdapter {
           for (const h of this.inputHandlers) h(fromSlot, payload);
         }
       }),
+      // Reliable ordered control messages stay pinned to the primary SFU channel so
+      // path switches never reorder in-flight control frames or resumable transfer chunks.
       this.sfu.onControl((fromSlot, msg) => {
         for (const h of this.controlHandlers) h(fromSlot, msg);
       }),
@@ -81,11 +85,6 @@ export class DualPathTransport implements TransportAdapter {
             for (const h of this.inputHandlers) h(fromSlot, payload);
           }
         }),
-        this.direct.onControl((fromSlot, msg) => {
-          if (this.activePath === 'direct-1v1') {
-            for (const h of this.controlHandlers) h(fromSlot, msg);
-          }
-        }),
       );
     }
   }
@@ -94,13 +93,17 @@ export class DualPathTransport implements TransportAdapter {
     return this.activePath;
   }
 
+  getActiveProbeGeneration(): number | null {
+    return this.activeProbeGeneration;
+  }
+
   getLastFallbackReason(): FallbackReason | null {
     return this.lastFallbackReason;
   }
 
   updatePolicy(next: DualPathPolicy): void {
     this.policy = next;
-    if (!isDirectFastPathAllowed(next) && this.activePath === 'direct-1v1') {
+    if (!isDirectFastPathAllowed(next) && (this.activePath === 'direct-1v1' || this.activeProbeGeneration !== null)) {
       const reason: FallbackReason = next.activeSlotCount !== 2 ? 'multi-party-sfu' : 'policy-sfu-only';
       this.fallbackToSfu(reason);
     }
@@ -112,15 +115,24 @@ export class DualPathTransport implements TransportAdapter {
       this.lastFallbackReason = this.policy.activeSlotCount !== 2 ? 'multi-party-sfu' : 'policy-sfu-only';
       return false;
     }
+    this.nextProbeGeneration += 1;
+    this.activeProbeGeneration = this.nextProbeGeneration;
     this.directProbeStartedAtMs = nowMs;
     this.directReady = false;
     return true;
   }
 
-  /** Promote to direct-1v1 once ICE/DTLS opens within the bounded probe deadline. */
-  markDirectConnected(nowMs: number): boolean {
+  /** Promote to direct-1v1 once ICE/DTLS opens within the active probe's bounded deadline. */
+  markDirectConnected(nowMs: number, probeGeneration?: number): boolean {
     if (!this.direct || !isDirectFastPathAllowed(this.policy)) {
       this.fallbackToSfu('policy-sfu-only');
+      return false;
+    }
+    // Reject late or stale callbacks once a probe has timed out, been cancelled, or never started.
+    if (this.activeProbeGeneration === null) {
+      return false;
+    }
+    if (probeGeneration !== undefined && probeGeneration !== this.activeProbeGeneration) {
       return false;
     }
     if (this.directProbeStartedAtMs !== null && nowMs - this.directProbeStartedAtMs > DIRECT_CONNECT_DEADLINE_MS) {
@@ -134,6 +146,8 @@ export class DualPathTransport implements TransportAdapter {
 
   markDirectDisconnected(): void {
     this.directReady = false;
+    this.activeProbeGeneration = null;
+    this.directProbeStartedAtMs = null;
     if (this.activePath === 'direct-1v1') {
       this.fallbackToSfu('direct-disconnected');
     }
@@ -146,7 +160,6 @@ export class DualPathTransport implements TransportAdapter {
       !this.directReady &&
       nowMs - this.directProbeStartedAtMs > DIRECT_CONNECT_DEADLINE_MS
     ) {
-      this.directProbeStartedAtMs = null;
       this.fallbackToSfu('direct-connect-timeout');
       return this.activePath;
     }
@@ -177,10 +190,7 @@ export class DualPathTransport implements TransportAdapter {
   }
 
   sendControl(message: ControlMessage, targetSlot?: number): void {
-    if (this.activePath === 'direct-1v1' && this.direct) {
-      this.direct.sendControl(message, targetSlot);
-      return;
-    }
+    // Pin reliable ordered control traffic to the single SFU path to preserve strict ordering.
     this.sfu.sendControl(message, targetSlot);
   }
 
@@ -219,6 +229,8 @@ export class DualPathTransport implements TransportAdapter {
     this.activePath = 'sfu';
     this.lastFallbackReason = reason;
     this.directProbeStartedAtMs = null;
+    this.activeProbeGeneration = null;
+    this.directReady = false;
     this.onFallback?.(reason);
   }
 }
