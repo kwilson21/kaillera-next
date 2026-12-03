@@ -1,0 +1,105 @@
+import { sql } from 'drizzle-orm';
+import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+
+/**
+ * Portable Drizzle D1 / OpenOrange SQLite schema matching `worker/migrations/0001_v2_expand.sql`
+ * (ADR v3.1 D4, D13, D15, D16).
+ * Strictly portable SQLite subset: zero SQL math functions, zero DELETE/UPDATE ... LIMIT.
+ */
+
+export const coreBuilds = sqliteTable('core_builds', {
+  coreBuildId: text('core_build_id').primaryKey(),
+  mupenSha: text('mupen_sha').notNull(),
+  abiVersion: integer('abi_version').notNull(),
+  r2KeyWebgl2: text('r2_key_webgl2').notNull(),
+  r2KeyNullVideo: text('r2_key_null_video').notNull(),
+  createdAt: text('created_at')
+    .notNull()
+    .default(sql`(datetime('now'))`),
+  retainUntil: text('retain_until').notNull(),
+});
+
+export type CoreBuildRow = typeof coreBuilds.$inferSelect;
+export type NewCoreBuildRow = typeof coreBuilds.$inferInsert;
+
+export const krecArtifacts = sqliteTable(
+  'krec_artifacts',
+  {
+    artifactId: text('artifact_id').primaryKey(),
+    matchId: text('match_id').notNull(),
+    attemptId: integer('attempt_id').notNull(),
+    lifecycle: text('lifecycle', { enum: ['diagnostics', 'training', 'shared'] }).notNull(),
+    objectKey: text('object_key').notNull().unique(),
+    sessionSaveKey: text('session_save_key'),
+    coreBuildId: text('core_build_id').notNull(),
+    romSha256: text('rom_sha256').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    coldBoot: integer('cold_boot').notNull(),
+    allPlayersConsented: integer('all_players_consented').notNull(),
+    createdAt: text('created_at')
+      .notNull()
+      .default(sql`(datetime('now'))`),
+    expiresAt: text('expires_at').notNull(),
+  },
+  (t) => [
+    index('idx_krec_artifacts_match').on(t.matchId, t.attemptId),
+    index('idx_krec_artifacts_lifecycle_expiry').on(t.lifecycle, t.expiresAt),
+    check('chk_krec_lifecycle', sql`${t.lifecycle} IN ('diagnostics', 'training', 'shared')`),
+    check('chk_krec_size_positive', sql`${t.sizeBytes} > 0`),
+    check('chk_krec_cold_boot_bool', sql`${t.coldBoot} IN (0, 1)`),
+    check('chk_krec_consent_bool', sql`${t.allPlayersConsented} IN (0, 1)`),
+  ],
+);
+
+export type KrecArtifactRow = typeof krecArtifacts.$inferSelect;
+export type NewKrecArtifactRow = typeof krecArtifacts.$inferInsert;
+
+export const r2DeleteQueue = sqliteTable(
+  'r2_delete_queue',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    objectKey: text('object_key').notNull().unique(),
+    matchId: text('match_id').notNull(),
+    lastError: text('last_error'),
+    attempts: integer('attempts').notNull().default(1),
+    createdAt: text('created_at')
+      .notNull()
+      .default(sql`(datetime('now'))`),
+    nextRetryAt: text('next_retry_at')
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (t) => [index('idx_r2_delete_queue_retry').on(t.nextRetryAt)],
+);
+
+export type R2DeleteQueueRow = typeof r2DeleteQueue.$inferSelect;
+export type NewR2DeleteQueueRow = typeof r2DeleteQueue.$inferInsert;
+
+export const ogPreviews = sqliteTable(
+  'og_previews',
+  {
+    roomId: text('room_id').primaryKey(),
+    objectKey: text('object_key').notNull(),
+    listed: integer('listed').notNull(),
+    hasPassword: integer('has_password').notNull(),
+    captureAllowed: integer('capture_allowed').notNull(),
+    updatedAt: text('updated_at')
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (t) => [
+    check('chk_og_listed_bool', sql`${t.listed} IN (0, 1)`),
+    check('chk_og_has_password_bool', sql`${t.hasPassword} IN (0, 1)`),
+    check('chk_og_capture_allowed_bool', sql`${t.captureAllowed} IN (0, 1)`),
+  ],
+);
+
+export type OgPreviewRow = typeof ogPreviews.$inferSelect;
+export type NewOgPreviewRow = typeof ogPreviews.$inferInsert;
+
+export const v2Schema = {
+  coreBuilds,
+  krecArtifacts,
+  r2DeleteQueue,
+  ogPreviews,
+} as const;

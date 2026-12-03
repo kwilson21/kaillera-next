@@ -65,4 +65,19 @@ export const DO_V2_STATEMENTS: readonly string[] = [
     reported_at_ms INTEGER NOT NULL,
     PRIMARY KEY (attempt_id, departed_slot, reporter_slot)
   )`,
+  `CREATE TABLE IF NOT EXISTS active_seals (
+    attempt_id INTEGER NOT NULL,
+    departed_slot INTEGER NOT NULL,
+    expected_reporters_json TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    deadline_at_ms INTEGER NOT NULL,
+    finalized_seal_frame INTEGER,
+    PRIMARY KEY (attempt_id, departed_slot)
+  )`,
+  `CREATE TABLE IF NOT EXISTS room_runtime_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    room_name TEXT NOT NULL,
+    game_title TEXT NOT NULL,
+    owner_disconnected_at_ms INTEGER
+  )`,
 ];
