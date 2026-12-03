@@ -56,7 +56,7 @@ export const LobbyListItemSchema = z
     room_code: RoomIdSchema.optional(),
     game_id: z.string().max(64).nullable(),
     game: z.string().max(64).optional(),
-    host_name: z.string().max(24),
+    host_name: z.string().max(32),
     player_count: z.number().int().min(0).max(MAX_PLAYERS),
     max_players: z.number().int().min(1).max(MAX_PLAYERS),
     spectator_count: z.number().int().min(0).optional(),

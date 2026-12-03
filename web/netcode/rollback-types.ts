@@ -39,12 +39,14 @@ export interface RollbackSessionConfig {
   /** Fixed for the entire attempt (0 for solo, 1..12 for multiplayer; changing starts a new attempt). */
   readonly delay: number;
   readonly hashCadenceFrames?: number;
+  /** Wall-clock deadline (ms) for continuous edge-stall before returning `'stalled-timeout'`. */
+  readonly edgeStallDeadlineMs?: number;
   readonly onDesyncNotice?: (notice: DesyncNotice) => void;
   /** Test-only mutant hook (K4): skips applied_tag_frame seeding on admission when true. */
   readonly mutantSkipTagSeed?: boolean;
 }
 
-export type TickAction = 'stepped' | 'throttled-hard' | 'stalled-edge' | 'replayed-and-stepped';
+export type TickAction = 'stepped' | 'throttled-hard' | 'stalled-edge' | 'stalled-timeout' | 'replayed-and-stepped';
 
 export interface RollbackStats {
   rollbacks: number;

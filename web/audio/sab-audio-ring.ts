@@ -128,11 +128,13 @@ export class SabAudioRing {
     return toRead;
   }
 
-  /** Atomic seqlock flush on attempt change (D12): odd epoch while updating W_READ, even when done. */
+  /** Atomic seqlock flush on attempt change (D12): odd epoch while resetting readIndex and per-attempt counters. */
   flush(): void {
     Atomics.add(this.ctrl, W_EPOCH, 1);
     const write = Atomics.load(this.ctrl, W_WRITE);
     Atomics.store(this.ctrl, W_READ, write);
+    Atomics.store(this.ctrl, W_UNDERRUNS, 0);
+    Atomics.store(this.ctrl, W_OVERRUNS, 0);
     Atomics.add(this.ctrl, W_EPOCH, 1);
   }
 
