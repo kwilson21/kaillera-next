@@ -89,8 +89,12 @@ export function bindLiveInputControls(inputSab: SharedArrayBuffer, target: Docum
 
   const isTypingTarget = (evTarget: EventTarget | null): boolean => {
     if (!(evTarget instanceof HTMLElement)) return false;
-    const tag = evTarget.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || evTarget.isContentEditable;
+    if (evTarget.isContentEditable || evTarget.tagName === 'TEXTAREA') return true;
+    if (evTarget instanceof HTMLInputElement) {
+      const t = evTarget.type.toLowerCase();
+      return t === 'text' || t === 'search' || t === 'email' || t === 'password' || t === 'url' || t === 'number';
+    }
+    return false;
   };
 
   const computeAndPublish = (): void => {

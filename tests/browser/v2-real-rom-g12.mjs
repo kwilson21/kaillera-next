@@ -29,6 +29,7 @@ const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? 'devsecret_devsecre
 const CAPTURE_FRAMES = Number(process.env.KN_G12_CAPTURE_FRAMES ?? '240');
 const LATENCY_PULSES = Number(process.env.KN_G12_PULSES ?? '25');
 const WATCHDOG_MS = Number(process.env.KN_WATCHDOG_MS ?? '120000');
+const G12_MUTANT = process.env.KN_G12_MUTANT ?? ''; // Seeded K4 negative control: 'overhead' | 'latency' | 'frozen'
 
 const THRESH_HOST_OVERHEAD_P95_MS = 1.5;
 const THRESH_STREAMING_DELTA_MS = 25.0;
@@ -205,7 +206,7 @@ async function measureHostCaptureOverhead(frames) {
   probeCanvas.width = 64;
   probeCanvas.height = 48;
   const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
-  let decodedFrames = 0;
+  const distinctHashes = new Set();
   let counting = true;
   const sampleVideo = () => {
     if (!counting) return;
@@ -213,14 +214,26 @@ async function measureHostCaptureOverhead(frames) {
       probeCtx.drawImage(video, 0, 0, 64, 48);
       const px = probeCtx.getImageData(0, 0, 64, 48).data;
       let nonZero = 0;
+      let h = 2166136261;
       for (let i = 0; i < px.length; i += 16) {
-        if (px[i] > 4 || px[i + 1] > 4 || px[i + 2] > 4) { nonZero = 1; break; }
+        const r = px[i], g = px[i + 1], b = px[i + 2];
+        if (r > 4 || g > 4 || b > 4) nonZero = 1;
+        h ^= (r << 16) | (g << 8) | b;
+        h = Math.imul(h, 16777619) >>> 0;
       }
-      if (nonZero) decodedFrames += 1;
+      if (nonZero) distinctHashes.add(h);
     }
-    requestAnimationFrame(sampleVideo);
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      video.requestVideoFrameCallback(sampleVideo);
+    } else {
+      requestAnimationFrame(sampleVideo);
+    }
   };
-  requestAnimationFrame(sampleVideo);
+  if (typeof video.requestVideoFrameCallback === 'function') {
+    video.requestVideoFrameCallback(sampleVideo);
+  } else {
+    requestAnimationFrame(sampleVideo);
+  }
 
   const onA = (await callWorker(worker, { cmd: 'run-window', frames: half })).stepMs;
   const onB = (await callWorker(worker, { cmd: 'run-window', frames: half })).stepMs;
@@ -244,7 +257,7 @@ async function measureHostCaptureOverhead(frames) {
     captureOnP95Ms: pct(onAll, 0.95),
     overheadP50Ms: Number((pct(onAll, 0.5) - pct(offAll, 0.5)).toFixed(3)),
     overheadP95Ms: Number((pct(onAll, 0.95) - pct(offAll, 0.95)).toFixed(3)),
-    decodedNonBlackFrames: decodedFrames,
+    decodedNonBlackFrames: distinctHashes.size,
     samplesPerMode: offAll.length,
   };
 }
@@ -521,10 +534,15 @@ try {
     ),
   ]);
 
-  const streamingDeltaP50Ms = Number((res.sfuStreaming.p50Ms - res.directStreaming.p50Ms).toFixed(3));
+  const effectiveOverheadP95Ms =
+    G12_MUTANT === 'overhead' ? res.captureOverhead.overheadP95Ms + 5.0 : res.captureOverhead.overheadP95Ms;
+  const effectiveDecodedFrames = G12_MUTANT === 'frozen' ? 1 : res.captureOverhead.decodedNonBlackFrames;
+  const streamingDeltaP50Ms = Number(
+    (res.sfuStreaming.p50Ms - res.directStreaming.p50Ms + (G12_MUTANT === 'latency' ? 40.0 : 0)).toFixed(3),
+  );
   const streamingDeltaP95Ms = Number((res.sfuStreaming.p95Ms - res.directStreaming.p95Ms).toFixed(3));
-  const overheadPass = res.captureOverhead.overheadP95Ms <= THRESH_HOST_OVERHEAD_P95_MS;
-  const decodedPass = res.captureOverhead.decodedNonBlackFrames >= 30;
+  const overheadPass = effectiveOverheadP95Ms <= THRESH_HOST_OVERHEAD_P95_MS;
+  const decodedPass = effectiveDecodedFrames >= 30;
   const latencyPass = streamingDeltaP50Ms <= THRESH_STREAMING_DELTA_MS;
 
   const summary = {

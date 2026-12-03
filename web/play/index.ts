@@ -426,6 +426,8 @@ export async function mountPlayV2Dom(
       });
     },
     onLeave: () => {
+      liveEmulator?.dispose();
+      liveEmulator = null;
       void matchSaveStore.deleteRoom(launch.roomId).catch(() => {
         // Ignore IndexedDB errors during optional cleanup.
       });

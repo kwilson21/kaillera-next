@@ -96,6 +96,9 @@ interface DedicatedWorkerHost {
 // SAFETY: This module is bundled strictly as a Dedicated Web Worker entrypoint (`v2-core-worker.js`).
 const workerScope = globalThis satisfies object as DedicatedWorkerHost;
 
+const KN_RB_STALLED_EDGE = -5;
+const KN_RB_STALLED_TIMEOUT = -6;
+
 let mod: WasmCoreModule | null = null;
 let inputReader: InputSabReader | null = null;
 let running = false;
@@ -109,6 +112,7 @@ let nextTickMs = 0;
 let fpsWindowStart = 0;
 let fpsWindowFrames = 0;
 let lastFps = 60;
+let stalledInput: N64Input | null = null;
 const recentLocalInputs: N64Input[] = [];
 const remoteMaxFrame = [0, 0, 0, 0];
 
@@ -138,12 +142,15 @@ function stepLoop(): void {
   // Bounded catch-up (max 2 frames per wake) prevents spiral-of-death after tab backgrounding.
   let steps = 0;
   while (now >= nextTickMs && steps < 2) {
-    const input = inputReader.consumeForward();
+    const isRetry = stalledInput !== null;
+    const input = stalledInput ?? inputReader.consumeForward();
     const targetFrame = simFrame + delayFrames;
 
-    recentLocalInputs.unshift(input);
-    if (recentLocalInputs.length > REDUNDANCY_K) {
-      recentLocalInputs.length = REDUNDANCY_K;
+    if (!isRetry) {
+      recentLocalInputs.unshift(input);
+      if (recentLocalInputs.length > REDUNDANCY_K) {
+        recentLocalInputs.length = REDUNDANCY_K;
+      }
     }
 
     if (numPlayers > 1) {
@@ -158,12 +165,26 @@ function stepLoop(): void {
     }
 
     const rc = mod._kn_host_rb_step(input.buttons, input.lx, input.ly, input.cx, input.cy);
-    if (rc < 0) {
-      // Wait for missing remote input if rollback depth limit reached; do not advance frame clock blindly.
+    if (rc === KN_RB_STALLED_EDGE) {
+      // Preserve sampled input & redundancy history until missing remote input arrives.
+      stalledInput = input;
       nextTickMs = now + 4;
       break;
     }
+    if (rc === KN_RB_STALLED_TIMEOUT || rc < 0) {
+      stalledInput = null;
+      stopLoop();
+      workerScope.postMessage({
+        kind: 'error',
+        message:
+          rc === KN_RB_STALLED_TIMEOUT
+            ? 'Match paused: timed out waiting for remote peer inputs.'
+            : `Rollback step failed (code ${rc}).`,
+      });
+      return;
+    }
 
+    stalledInput = null;
     simFrame += 1;
     fpsWindowFrames += 1;
     steps += 1;
@@ -247,6 +268,7 @@ async function handleBoot(msg: Extract<WasmWorkerInMessage, { readonly kind: 'bo
   mod = core;
   inputReader = new InputSabReader(msg.inputSab);
   simFrame = 0;
+  stalledInput = null;
   recentLocalInputs.length = 0;
   remoteMaxFrame.fill(0);
   fpsWindowStart = performance.now();
@@ -289,10 +311,16 @@ workerScope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) 
     localSlot = msg.localSlot;
     numPlayers = Math.max(1, Math.min(4, msg.numPlayers));
     delayFrames = numPlayers === 1 ? 0 : Math.max(1, Math.min(12, msg.delayFrames));
+    stalledInput = null;
     recentLocalInputs.length = 0;
     remoteMaxFrame.fill(0);
     simFrame = 0;
     mod._kn_host_rb_init(attemptId, localSlot, numPlayers, delayFrames);
+    if (!running) {
+      running = true;
+      nextTickMs = performance.now();
+      stepLoop();
+    }
     return;
   }
   if (msg.kind === 'pause') {

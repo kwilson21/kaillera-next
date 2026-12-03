@@ -211,14 +211,20 @@ self.onmessage = async (ev) => {
 
       // Active local stick input keeps the menu/game session active during the 10-minute soak.
       const localLx = (i >> 4) & 1 ? 40 : -40;
+      const audioBeforeStep = mod._kn_host_get_audio_frame_count();
       const rc = mod._kn_host_rb_step(0, localLx, 0, 0, 0);
       if (rc < 0) throw new Error('kn_host_rb_step failed at frame ' + simFrame + ': ' + rc);
+      const audioAfterStep = mod._kn_host_get_audio_frame_count();
+      const stepAudioDelta = (audioAfterStep - audioBeforeStep) >>> 0;
       simFrame += 1;
 
       const stepElapsed = performance.now() - stepT0;
       if (stepElapsed > maxStepMs) maxStepMs = stepElapsed;
 
-      ring.writeInterleaved(forwardPcm, false);
+      // Only push audio to SAB when the emulated core actively emitted audio frames on this forward tick.
+      if (stepAudioDelta > 0) {
+        ring.writeInterleaved(forwardPcm, false);
+      }
       const st = ring.getStats();
       if (st.bufferedFrames < minFill) minFill = st.bufferedFrames;
       if (st.bufferedFrames > maxFill) maxFill = st.bufferedFrames;

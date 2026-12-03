@@ -30,10 +30,15 @@ export interface LiveEmulatorHandle {
   dispose(): void;
 }
 
-function activePlayerCount(view: RoomView | null): number {
+function requiredSlotSpan(view: RoomView | null): number {
   if (!view) return 1;
-  const count = view.seats.filter((s) => s.pid !== null && s.connected).length;
-  return Math.max(1, Math.min(4, count));
+  let maxSlot = -1;
+  for (const seat of view.seats) {
+    if (seat.pid !== null && seat.connected && seat.slot > maxSlot) {
+      maxSlot = seat.slot;
+    }
+  }
+  return Math.max(1, Math.min(4, maxSlot + 1));
 }
 
 /**
@@ -90,6 +95,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const decoded = decodeInputPacket(payload);
     if (!decoded.ok) return;
     const pkt = decoded.packet;
+    if (pkt.attemptId !== activeAttemptId) return;
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
@@ -105,9 +111,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       onStatus('This browser does not support OffscreenCanvas WebGL2 Workers.');
       return;
     }
-    const players = soloRequested ? 1 : activePlayerCount(latestView);
-    const localSlot = controller.getLocalSlot() ?? 0;
-    const attemptId = Math.max(1, latestView?.attemptId ?? 1);
+    const isPlaying = !soloRequested && latestView?.state === 'playing';
+    const players = isPlaying ? requiredSlotSpan(latestView) : 1;
+    const localSlot = isPlaying ? (controller.getLocalSlot() ?? 0) : 0;
+    const attemptId = isPlaying ? (latestView?.attemptId ?? 1) : 0;
     const delayFrames = players === 1 ? 0 : Math.max(1, latestView?.delay ?? 2);
     activeAttemptId = attemptId;
 
@@ -131,6 +138,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       const msg = ev.data;
       if (msg.kind === 'ready') {
         if (romOverlay) romOverlay.hidden = true;
+        if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
+        canvas.tabIndex = 0;
+        canvas.focus();
         onStatus(`Running ${rom.name} (${players === 1 ? 'Solo 0f' : `${players}P Rollback ${delayFrames}f`})`);
       } else if (msg.kind === 'local-input') {
         const encoded = encodeInputPacket({
@@ -243,7 +253,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       return;
     }
     const mode = latestView?.mode ?? 'rollback';
-    const players = activePlayerCount(latestView);
+    const players = requiredSlotSpan(latestView);
     const delay = players === 1 ? 0 : Math.max(1, latestView?.delay ?? 2);
     controller.startAttempt({
       mode,
@@ -251,7 +261,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       romSha256: loadedRom.sha256,
       sessionSaveHash: null,
     });
-    onStatus(`Starting ${players}P ${mode} match (delay ${delay}f)…`);
+    const modeLabel = mode === 'lockstep' ? 'classic' : mode;
+    onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
   });
 
   copyInviteBtn?.addEventListener('click', () => {
@@ -269,7 +280,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       latestView = view;
       if (worker && view.state === 'playing' && view.attemptId > activeAttemptId) {
         activeAttemptId = view.attemptId;
-        const players = activePlayerCount(view);
+        const players = requiredSlotSpan(view);
         const localSlot = controller.getLocalSlot() ?? 0;
         const msg: WasmWorkerInMessage = {
           kind: 'reconfigure',

@@ -354,7 +354,7 @@ export function bindPlayUiDom(vm: PlayUiViewModel, el: PlayUiDomElements): () =>
   const unsubscribe = vm.subscribe((state) => {
     el.roomId.textContent = state.roomId ?? '—';
     el.phase.textContent = state.phase;
-    el.mode.textContent = state.mode;
+    el.mode.textContent = state.mode === 'lockstep' ? 'classic' : state.mode;
     el.delayReadout.textContent = `${state.delay}f`;
     el.attemptId.textContent = String(state.attemptId);
     el.spectatorCount.textContent = String(state.spectatorCount);

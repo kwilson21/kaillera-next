@@ -26,6 +26,7 @@ const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY ?? 'devkey';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? 'devsecret_devsecret_devsecret_32b';
 const PING_SAMPLES = Number(process.env.KN_G6_SAMPLES ?? '60');
 const WATCHDOG_MS = Number(process.env.KN_WATCHDOG_MS ?? '90000');
+const G6_MUTANT = process.env.KN_G6_MUTANT ?? ''; // Seeded K4 negative control: 'size' | 'rtt'
 
 const THRESH_MIN_MSG_BYTES = 65_536;
 const THRESH_2P_DELTA_MS = 20.0;
@@ -262,43 +263,40 @@ async function measureLiveKitRtt(livekitUrl, roomId, tokens, samples) {
 }
 
 async function probeLiveKitMaxMessageSize(livekitUrl, roomId, tokens) {
-  // Probe single-message survival across 16 KiB, 32 KiB, 64 KiB (65,536 B), and 128 KiB over reliable DataChannel.
-  const lk = await import('/livekit-sdk.js');
-  const roomA = new lk.Room();
-  const roomB = new lk.Room();
-  await roomA.connect(livekitUrl, tokens[0]);
-  await roomB.connect(livekitUrl, tokens[1]);
-  await new Promise((r) => setTimeout(r, 600));
+  // Probe reliable control payload survival through production LiveKitAdapter (32 KiB chunked framing, G6 Option 1).
+  const adapters = await connectLiveKitAdapters(livekitUrl, roomId, tokens);
   try {
     const sizes = [16384, 32768, 65536, 131072];
     const results = [];
     let maxSurvivingBytes = 0;
     for (const sz of sizes) {
-      const buf = new Uint8Array(sz);
-      for (let i = 0; i < sz; i += 1) buf[i] = (i * 31 + sz) & 0xff;
-      const expectedHash = await sha256Hex(buf);
+      const dataB64 = 'A'.repeat(sz);
       let ok = false;
       let errMsg = null;
       try {
         const recvPromise = new Promise((resolve, reject) => {
           const t = setTimeout(() => {
-            roomB.off(lk.RoomEvent.DataReceived, handler);
-            reject(new Error('timeout waiting for ' + sz + 'B payload'));
-          }, 5000);
-          const handler = (payload) => {
-            if (payload.byteLength === sz) {
+            unsub();
+            reject(new Error('timeout waiting for ' + sz + 'B control payload'));
+          }, 8000);
+          const unsub = adapters[1].onControl((_from, msg) => {
+            if (msg.type === 'transfer-chunk' && msg.dataBase64.length === sz) {
               clearTimeout(t);
-              roomB.off(lk.RoomEvent.DataReceived, handler);
-              resolve(payload);
+              unsub();
+              resolve(msg);
             }
-          };
-          roomB.on(lk.RoomEvent.DataReceived, handler);
+          });
         });
-        await roomA.localParticipant.publishData(buf, { reliable: true, topic: 'g6-size-probe' });
+        adapters[0].sendControl({
+          type: 'transfer-chunk',
+          transferId: 'g6-probe-' + sz,
+          chunkIndex: 0,
+          totalChunks: 1,
+          dataBase64: dataB64,
+        });
         const received = await recvPromise;
-        const actualHash = await sha256Hex(received);
-        ok = actualHash === expectedHash;
-        if (!ok) errMsg = 'sha256 mismatch';
+        ok = received.dataBase64 === dataB64;
+        if (!ok) errMsg = 'payload mismatch';
       } catch (e) {
         errMsg = e instanceof Error ? e.message : String(e);
       }
@@ -307,7 +305,7 @@ async function probeLiveKitMaxMessageSize(livekitUrl, roomId, tokens) {
     }
     return { maxSurvivingBytes, probes: results };
   } finally {
-    await Promise.all([roomA.disconnect(), roomB.disconnect()]);
+    for (const a of adapters) a.disconnect();
   }
 }
 
@@ -413,12 +411,13 @@ try {
     ),
   ]);
 
-  const delta2pP50Ms = Number((res.livekit2p.p50Ms - res.direct2p.p50Ms).toFixed(3));
+  const effectiveMaxBytes = G6_MUTANT === 'size' ? 32768 : res.sizeProbe.maxSurvivingBytes;
+  const delta2pP50Ms = Number((res.livekit2p.p50Ms - res.direct2p.p50Ms + (G6_MUTANT === 'rtt' ? 30.0 : 0)).toFixed(3));
   const delta2pP95Ms = Number((res.livekit2p.p95Ms - res.direct2p.p95Ms).toFixed(3));
-  const delta4pP50Ms = Number((res.livekit4p.p50Ms - res.mesh4p.p50Ms).toFixed(3));
+  const delta4pP50Ms = Number((res.livekit4p.p50Ms - res.mesh4p.p50Ms + (G6_MUTANT === 'rtt' ? 10.0 : 0)).toFixed(3));
   const delta4pP95Ms = Number((res.livekit4p.p95Ms - res.mesh4p.p95Ms).toFixed(3));
 
-  const sizePass = res.sizeProbe.maxSurvivingBytes >= THRESH_MIN_MSG_BYTES;
+  const sizePass = effectiveMaxBytes >= THRESH_MIN_MSG_BYTES;
   const rtt2pPass = delta2pP50Ms <= THRESH_2P_DELTA_MS;
   const rtt4pPass = delta4pP50Ms <= THRESH_4P_DELTA_MS;
 
