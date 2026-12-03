@@ -36,8 +36,9 @@ export class MonotonicFrameClock {
     this.accumulatorMs = Math.min(maxAccum, this.accumulatorMs + deltaMs);
 
     let steps = 0;
-    while (this.accumulatorMs >= TARGET_FRAME_MS && steps < MAX_STEPS_PER_WAKE) {
-      this.accumulatorMs -= TARGET_FRAME_MS;
+    const epsilon = 1e-9;
+    while (this.accumulatorMs + epsilon >= TARGET_FRAME_MS && steps < MAX_STEPS_PER_WAKE) {
+      this.accumulatorMs = Math.max(0, this.accumulatorMs - TARGET_FRAME_MS);
       steps += 1;
       this.totalTicksEmitted += 1;
     }
