@@ -287,10 +287,10 @@ if [[ "${MODE}" == "--webgl2" ]]; then
       git -C "${MUPEN_DIR}" apply --exclude='mupen64plus-core/src/main/main.c' "${patch_file}"
     done
     require_cmd python3
-    python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
     if [[ -f "${SCRIPT_DIR}/../build/patch-sync-v3.py" ]]; then
       python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}/mupen64plus-core/src/main/main.c"
     fi
+    python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
 
     # 3. Build mupen64plus-libretro-nx WebGL2 core bitcode (no Asyncify, no taint maps).
     echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."

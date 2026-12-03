@@ -92,6 +92,7 @@ self.onmessage = async (ev) => {
     const checkpoints = [];
     const distinctPixelHashes = new Set();
     let nonBlackFrames = 0;
+    let yieldedCaptureFrames = 0;
 
     for (let f = 0; f < totalFrames; f += 1) {
       const p0 = scriptedInput(0, f);
@@ -117,10 +118,6 @@ self.onmessage = async (ev) => {
       stepTimesMs.push(performance.now() - t0);
       if (rc < 0) throw new Error('kn_host_rb_step failed at frame ' + f + ': ' + rc);
 
-      if (mode === 'straight' && f >= 50 && f < 110) {
-        await new Promise((r) => setTimeout(r, 16));
-      }
-
       gl.finish();
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
       const nb = countNonBlack(rgba);
@@ -128,9 +125,13 @@ self.onmessage = async (ev) => {
       if (nb > 100) {
         nonBlackFrames += 1;
         distinctPixelHashes.add(pxHash);
+        if (mode === 'straight' && yieldedCaptureFrames < 60) {
+          yieldedCaptureFrames += 1;
+          await new Promise((r) => setTimeout(r, 16));
+        }
       }
       if (f >= 60 && f % 10 === 0) {
-        checkpoints.push({ frame: f, pxHash, nonBlack: nb });
+        checkpoints.push({ frame: f, rdramHash: mod._kn_host_rb_rdram_hash() >>> 0, pxHash, nonBlack: nb });
       }
     }
 
@@ -259,13 +260,18 @@ try {
     `G5 failed: expected >=${MIN_ROLLBACKS} forced rollbacks, got ${res.rollback.rollbacks}`,
   );
 
+  let rdramMismatches = 0;
   let pixelMismatches = 0;
   const count = Math.min(res.straight.checkpoints.length, res.rollback.checkpoints.length);
   for (let i = 0; i < count; i += 1) {
+    if (res.straight.checkpoints[i].rdramHash !== res.rollback.checkpoints[i].rdramHash) {
+      rdramMismatches += 1;
+    }
     if (res.straight.checkpoints[i].pxHash !== res.rollback.checkpoints[i].pxHash) {
       pixelMismatches += 1;
     }
   }
+  assert.equal(rdramMismatches, 0, `G5 failed: ${rdramMismatches}/${count} 8 MiB RDRAM checkpoints differed`);
   assert.equal(pixelMismatches, 0, `G5 failed: ${pixelMismatches}/${count} framebuffer checkpoints differed`);
   assert.equal(res.g11.captureStreamError, null, `G11 captureStream error: ${res.g11.captureStreamError}`);
   assert.ok(
@@ -282,9 +288,12 @@ try {
         forcedRollbacks: res.rollback.rollbacks,
         replayFrames: res.rollback.replayFrames,
         checkpointsCompared: count,
+        rdramMismatches,
         pixelMismatches,
         straightP50Ms: res.straight.p50Ms,
+        straightP95Ms: res.straight.p95Ms,
         rollbackP50Ms: res.rollback.p50Ms,
+        rollbackP95Ms: res.rollback.p95Ms,
         g11CapturedFrames: res.g11.capturedVideoFrames,
       },
       null,

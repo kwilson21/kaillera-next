@@ -279,6 +279,122 @@ void kn_main_shutdown_sync(void) {
         lr_path.write_text(lr_src, encoding="utf-8")
 
 
+def inject_v2_cpu_ext_state(mupen_dir: pathlib.Path) -> None:
+    """Append v2 cartridge SRAM/EEPROM/FlashRAM + SP FIFO + CP0/CP2 latch + controller status
+    to kn_sync_read_cpu/kn_sync_write_cpu so rollbacks crossing cartridge save writes or SP DMA
+    remain 100% bit-identical across all 8 MiB RDRAM (ADR v3.1 D14, G5)."""
+    main_path = mupen_dir / "mupen64plus-core" / "src" / "main" / "main.c"
+    src = main_path.read_text(encoding="utf-8")
+    if "0x4B4E5632u" in src:
+        return
+
+    read_size_anchor = (
+        "    size_t needed_size = base_size + 2u + rcp_size + (size_t)PIF_CHANNELS_COUNT + ext_size;\n"
+    )
+    read_size_replace = """    uint8_t *v2_sram_ptr = (dev->cart.sram.storage && dev->cart.sram.istorage && dev->cart.sram.istorage->data && dev->cart.sram.istorage->size) ? dev->cart.sram.istorage->data(dev->cart.sram.storage) : NULL;
+    size_t v2_sram_sz = v2_sram_ptr ? dev->cart.sram.istorage->size(dev->cart.sram.storage) : 0u;
+    uint8_t *v2_eep_ptr = (dev->cart.eeprom.storage && dev->cart.eeprom.istorage && dev->cart.eeprom.istorage->data && dev->cart.eeprom.istorage->size) ? dev->cart.eeprom.istorage->data(dev->cart.eeprom.storage) : NULL;
+    size_t v2_eep_sz = v2_eep_ptr ? dev->cart.eeprom.istorage->size(dev->cart.eeprom.storage) : 0u;
+    uint8_t *v2_fla_ptr = (dev->cart.flashram.storage && dev->cart.flashram.istorage && dev->cart.flashram.istorage->data && dev->cart.flashram.istorage->size) ? dev->cart.flashram.istorage->data(dev->cart.flashram.storage) : NULL;
+    size_t v2_fla_sz = v2_fla_ptr ? dev->cart.flashram.istorage->size(dev->cart.flashram.storage) : 0u;
+    size_t v2_ext_size = 4u + 8u + 8u + sizeof(dev->sp.fifo) + (size_t)GAME_CONTROLLERS_COUNT + 12u + v2_sram_sz + v2_eep_sz + v2_fla_sz;
+    size_t needed_size = base_size + 2u + rcp_size + (size_t)PIF_CHANNELS_COUNT + ext_size + v2_ext_size;
+"""
+    if src.count(read_size_anchor) != 1:
+        raise SystemExit(f"FATAL: kn_sync_read_cpu needed_size anchor count != 1 in {main_path}")
+    src = src.replace(read_size_anchor, read_size_replace, 1)
+
+    read_tail_anchor = (
+        "    { uint8_t fm = dev->cart.flashram.mode; *p++ = fm; }\n"
+        "    return (uint32_t)(p - buf);\n"
+    )
+    read_tail_replace = """    { uint8_t fm = dev->cart.flashram.mode; *p++ = fm; }
+    {
+        uint32_t v2_magic = 0x4B4E5632u;
+        uint64_t l0 = dev->r4300.cp0.latch;
+        uint64_t l2 = dev->r4300.cp2.latch;
+        uint32_t sram_u32 = (uint32_t)v2_sram_sz;
+        uint32_t eep_u32 = (uint32_t)v2_eep_sz;
+        uint32_t fla_u32 = (uint32_t)v2_fla_sz;
+        memcpy(p, &v2_magic, 4); p += 4;
+        memcpy(p, &l0, 8); p += 8;
+        memcpy(p, &l2, 8); p += 8;
+        memcpy(p, dev->sp.fifo, sizeof(dev->sp.fifo)); p += sizeof(dev->sp.fifo);
+        for (i = 0; i < GAME_CONTROLLERS_COUNT; i++) { *p++ = dev->controllers[i].status; }
+        memcpy(p, &sram_u32, 4); p += 4;
+        if (v2_sram_sz > 0u) { memcpy(p, v2_sram_ptr, v2_sram_sz); p += v2_sram_sz; }
+        memcpy(p, &eep_u32, 4); p += 4;
+        if (v2_eep_sz > 0u) { memcpy(p, v2_eep_ptr, v2_eep_sz); p += v2_eep_sz; }
+        memcpy(p, &fla_u32, 4); p += 4;
+        if (v2_fla_sz > 0u) { memcpy(p, v2_fla_ptr, v2_fla_sz); p += v2_fla_sz; }
+    }
+    return (uint32_t)(p - buf);
+"""
+    if src.count(read_tail_anchor) != 1:
+        raise SystemExit(f"FATAL: kn_sync_read_cpu tail anchor count != 1 in {main_path}")
+    src = src.replace(read_tail_anchor, read_tail_replace, 1)
+
+    write_tail_anchor = (
+        "        { dev->cart.flashram.mode = *p++; }\n"
+        "    }\n"
+        "    {\n"
+        "        uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0);\n"
+    )
+    write_tail_replace = """        { dev->cart.flashram.mode = *p++; }
+    }
+    if ((size_t)(buf + size - p) >= 4u + 8u + 8u + sizeof(dev->sp.fifo) + (size_t)GAME_CONTROLLERS_COUNT + 12u) {
+        uint32_t v2_magic = 0u;
+        memcpy(&v2_magic, p, 4);
+        if (v2_magic == 0x4B4E5632u) {
+            uint64_t l0 = 0u, l2 = 0u;
+            uint32_t sram_u32 = 0u, eep_u32 = 0u, fla_u32 = 0u;
+            p += 4;
+            memcpy(&l0, p, 8); p += 8;
+            memcpy(&l2, p, 8); p += 8;
+            dev->r4300.cp0.latch = l0;
+            dev->r4300.cp2.latch = l2;
+            memcpy(dev->sp.fifo, p, sizeof(dev->sp.fifo)); p += sizeof(dev->sp.fifo);
+            for (i = 0; i < GAME_CONTROLLERS_COUNT; i++) { dev->controllers[i].status = *p++; }
+            memcpy(&sram_u32, p, 4); p += 4;
+            if ((size_t)sram_u32 <= (size_t)(buf + size - p)) {
+                if (sram_u32 > 0u && dev->cart.sram.storage && dev->cart.sram.istorage && dev->cart.sram.istorage->data && dev->cart.sram.istorage->size && dev->cart.sram.istorage->size(dev->cart.sram.storage) == (size_t)sram_u32) {
+                    uint8_t *dst = dev->cart.sram.istorage->data(dev->cart.sram.storage);
+                    if (dst) memcpy(dst, p, (size_t)sram_u32);
+                }
+                p += sram_u32;
+                if ((size_t)(buf + size - p) >= 4u) {
+                    memcpy(&eep_u32, p, 4); p += 4;
+                    if ((size_t)eep_u32 <= (size_t)(buf + size - p)) {
+                        if (eep_u32 > 0u && dev->cart.eeprom.storage && dev->cart.eeprom.istorage && dev->cart.eeprom.istorage->data && dev->cart.eeprom.istorage->size && dev->cart.eeprom.istorage->size(dev->cart.eeprom.storage) == (size_t)eep_u32) {
+                            uint8_t *dst = dev->cart.eeprom.istorage->data(dev->cart.eeprom.storage);
+                            if (dst) memcpy(dst, p, (size_t)eep_u32);
+                        }
+                        p += eep_u32;
+                        if ((size_t)(buf + size - p) >= 4u) {
+                            memcpy(&fla_u32, p, 4); p += 4;
+                            if ((size_t)fla_u32 <= (size_t)(buf + size - p)) {
+                                if (fla_u32 > 0u && dev->cart.flashram.storage && dev->cart.flashram.istorage && dev->cart.flashram.istorage->data && dev->cart.flashram.istorage->size && dev->cart.flashram.istorage->size(dev->cart.flashram.storage) == (size_t)fla_u32) {
+                                    uint8_t *dst = dev->cart.flashram.istorage->data(dev->cart.flashram.storage);
+                                    if (dst) memcpy(dst, p, (size_t)fla_u32);
+                                }
+                                p += fla_u32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0);
+"""
+    if src.count(write_tail_anchor) != 1:
+        raise SystemExit(f"FATAL: kn_sync_write_cpu tail anchor count != 1 in {main_path}")
+    src = src.replace(write_tail_anchor, write_tail_replace, 1)
+
+    main_path.write_text(src, encoding="utf-8")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("Usage: inject_v2_hooks.py <mupen64plus-libretro-nx-dir>")
@@ -287,7 +403,8 @@ def main() -> None:
     inject_hidden_state_hooks(mupen_dir)
     inject_hle_hooks(mupen_dir)
     inject_path1_sync_frame(mupen_dir)
-    print(f"Injected v2 deterministic hooks (including Path 1 vi_frame_done) into {mupen_dir}")
+    inject_v2_cpu_ext_state(mupen_dir)
+    print(f"Injected v2 deterministic hooks (including Path 1 + KNV2 cart/ext state) into {mupen_dir}")
 
 
 if __name__ == "__main__":
