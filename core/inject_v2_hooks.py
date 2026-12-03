@@ -428,6 +428,57 @@ def inject_v2_cpu_ext_state(mupen_dir: pathlib.Path) -> None:
     main_path.write_text(src, encoding="utf-8")
 
 
+def inject_null_video_plugin(mupen_dir: pathlib.Path) -> None:
+    """Allow independently linked null-video real-ROM builds (kn_null_video_mode == 1)
+    to run mupen64plus-core with zero GL/WebGL2 calls for ADR v3.1 G4 parity."""
+    plugin_path = mupen_dir / "mupen64plus-core" / "src" / "plugin" / "plugin.c"
+    src = plugin_path.read_text(encoding="utf-8")
+    if "kn_null_video_mode" in src:
+        return
+
+    rdp_anchor = "void plugin_connect_rdp_api(enum rdp_plugin_type type)\n{\n"
+    rdp_replace = """extern int kn_null_video_mode;
+static GFX_INFO kn_nv_gfx_info;
+static m64p_error CALL kn_nv_ver(m64p_plugin_type *t, int *v, int *a, const char **n, int *c) {
+    if (t) *t = M64PLUGIN_GFX; if (v) *v = 0x10000; if (a) *a = GFX_API_VERSION;
+    if (n) *n = "Mupen64Plus-KN-NullVideo"; if (c) *c = 0; return M64ERR_SUCCESS;
+}
+static void CALL kn_nv_noop(void) {}
+static void CALL kn_nv_move(int x, int y) { (void)x; (void)y; }
+static int CALL kn_nv_init(GFX_INFO info) { kn_nv_gfx_info = info; return 1; }
+static int CALL kn_nv_open(void) { return 1; }
+static void CALL kn_nv_dlist(void) {
+    if (kn_nv_gfx_info.MI_INTR_REG) *kn_nv_gfx_info.MI_INTR_REG |= 0x20u;
+    if (kn_nv_gfx_info.DPC_STATUS_REG) *kn_nv_gfx_info.DPC_STATUS_REG &= ~0x68u;
+    if (kn_nv_gfx_info.CheckInterrupts) kn_nv_gfx_info.CheckInterrupts();
+}
+static void CALL kn_nv_read2(void *d, int *w, int *h, int f) { (void)d; (void)w; (void)h; (void)f; }
+static void CALL kn_nv_rendcb(void (*cb)(int)) { (void)cb; }
+static void CALL kn_nv_fbr(unsigned int a) { (void)a; }
+static void CALL kn_nv_fbw(unsigned int a, unsigned int s) { (void)a; (void)s; }
+static void CALL kn_nv_fbi(void *p) { (void)p; }
+static gfx_plugin_functions kn_nv_gfx = {
+    kn_nv_ver, kn_nv_noop, kn_nv_init, kn_nv_move, kn_nv_dlist, kn_nv_dlist,
+    kn_nv_noop, kn_nv_open, kn_nv_noop, kn_nv_noop, kn_nv_noop, kn_nv_noop,
+    kn_nv_read2, kn_nv_rendcb, ResizeVideoOutput, kn_nv_fbr, kn_nv_fbw, kn_nv_fbi
+};
+
+void plugin_connect_rdp_api(enum rdp_plugin_type type)
+{
+   if (kn_null_video_mode) { current_rdp_type = RDP_PLUGIN_NONE; return; }
+"""
+    if src.count(rdp_anchor) != 1:
+        raise SystemExit(f"FATAL: plugin_connect_rdp_api anchor count != 1 in {plugin_path}")
+    src = src.replace(rdp_anchor, rdp_replace, 1)
+
+    connect_anchor = "      case RDP_PLUGIN_NONE:\n      default:\n         break;\n"
+    connect_replace = "      case RDP_PLUGIN_NONE:\n         if (kn_null_video_mode) gfx = kn_nv_gfx;\n         break;\n      default:\n         break;\n"
+    if src.count(connect_anchor) != 1:
+        raise SystemExit(f"FATAL: RDP_PLUGIN_NONE anchor count != 1 in {plugin_path}")
+    src = src.replace(connect_anchor, connect_replace, 1)
+    plugin_path.write_text(src, encoding="utf-8")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("Usage: inject_v2_hooks.py <mupen64plus-libretro-nx-dir>")
@@ -437,7 +488,8 @@ def main() -> None:
     inject_hle_hooks(mupen_dir)
     inject_path1_sync_frame(mupen_dir)
     inject_v2_cpu_ext_state(mupen_dir)
-    print(f"Injected v2 deterministic hooks (including Path 1 + KNV2 cart/ext state) into {mupen_dir}")
+    inject_null_video_plugin(mupen_dir)
+    print(f"Injected v2 deterministic hooks (Path 1 + KNV2 cart/ext + null-video) into {mupen_dir}")
 
 
 if __name__ == "__main__":

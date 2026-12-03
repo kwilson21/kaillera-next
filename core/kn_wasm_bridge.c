@@ -13,6 +13,11 @@
 
 extern kn_core_vtbl_t *kn_host_get_default_vtbl(void);
 
+#ifndef KN_NULL_VIDEO_HOST
+#define KN_NULL_VIDEO_HOST 0
+#endif
+int kn_null_video_mode = KN_NULL_VIDEO_HOST;
+
 static kn_rb_engine_t *g_rb_eng = NULL;
 static bool g_rb_active = false;
 
@@ -104,6 +109,12 @@ uint32_t kn_host_rb_cpu_hash(void) {
     }
   }
   return h;
+}
+
+uint32_t kn_host_rb_sample_confirmed_hash(int32_t confirmed_frame) {
+  if (!g_rb_active || g_rb_eng == NULL) return 0u;
+  const kn_page_checkpoint_t *cp = kn_rb_sample_confirmed_hash(g_rb_eng, confirmed_frame);
+  return cp != NULL ? (cp->rdram_hash ^ cp->cpu_hash) : 0u;
 }
 
 void kn_host_rb_destroy(void) {

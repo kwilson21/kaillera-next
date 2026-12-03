@@ -603,9 +603,9 @@ try {
         direct.g1.blackFramesInMeasuredWindow === 0;
       const g7Pass = g7.ok && g7.receivedPackets >= 60 && g7.hz >= 30 && g7.maxGapMs >= 0 && g7.maxGapMs <= 250;
       const g11Mode =
-        direct.g11DirectError === null && direct.g11DirectFrames >= 30
+        direct.g1.ok === true && direct.g11DirectError === null && direct.g11DirectFrames >= 30
           ? 'direct'
-          : fallback && fallback.captureError === null && fallback.distinctDecodedFrames >= 30
+          : fallback && fallback.ok === true && fallback.captureError === null && fallback.distinctDecodedFrames >= 30
             ? 'fallback-blit'
             : 'fail';
       const g11Pass = g11Mode !== 'fail';
