@@ -20,9 +20,12 @@
     "web/netcode/**/*.ts",
     "web/input/**/*.ts",
     "web/audio/**/*.ts",
+    "web/workers/**/*.ts",
+    "web/demo/**/*.ts",
     "shared/**/*.ts",
     "worker/src/**/*.ts",
     "scripts/**/*.ts",
+    "tools/training/**/*.ts",
     "tests/ts/**/*.ts",
     "tests/dst/**/*.ts",
     "tests/worker/**/*.ts"

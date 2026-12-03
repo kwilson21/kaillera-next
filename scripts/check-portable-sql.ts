@@ -14,7 +14,7 @@ const FORBIDDEN_PATTERNS: ReadonlyArray<{ id: string; regex: RegExp; message: st
   },
   {
     id: 'SQL-NO-MATH-FUNCS',
-    regex: /\b(?:SIN|COS|TAN|ASIN|ACOS|ATAN|POW|POWER|SQRT|EXP|LN|LOG10|CEIL|FLOOR|MOD)\s*\(/i,
+    regex: /(?<!Math\.)\b(?:SIN|COS|TAN|ASIN|ACOS|ATAN|POW|POWER|SQRT|EXP|LN|LOG10|CEIL|FLOOR|MOD)\s*\(/i,
     message: 'SQLite math extension functions are non-portable across D1/OpenOrange builds',
   },
   {
