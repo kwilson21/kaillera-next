@@ -21,6 +21,7 @@ test('C11 v2 core compiles cleanly (-std=c11 -Wall -Wextra -Werror) and passes p
         '-Wextra',
         '-Werror',
         resolve(ROOT, 'core/kn_rollback.c'),
+        resolve(ROOT, 'core/kn_neural_predictor.c'),
         resolve(ROOT, 'core/kn_page_hash.c'),
         resolve(ROOT, 'core/kn_telemetry_watch.c'),
         resolve(ROOT, 'core/kn_host.c'),

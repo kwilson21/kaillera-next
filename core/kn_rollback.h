@@ -2,6 +2,7 @@
 #define KN_V2_ROLLBACK_H
 
 #include "kn_core_abi.h"
+#include "kn_neural_predictor.h"
 #include "kn_page_hash.h"
 #include "kn_telemetry_watch.h"
 #include <stdbool.h>
@@ -59,7 +60,8 @@ typedef struct {
   int32_t applied_tag_frame[KN_INPUT_RING_SIZE];
   int32_t applied_tag_value[KN_INPUT_RING_SIZE];
 
-  /* Pluggable predictor (defaults to neural predictor when provided, exact hold fallback). */
+  /* Pluggable predictor (defaults ON to built-in fixed-point neural predictor, D15). */
+  kn_neural_predictor_t neural_predictor;
   kn_predictor_fn predictor;
   void *predictor_ctx;
 
@@ -88,6 +90,12 @@ bool kn_rb_init(
 void kn_rb_destroy(kn_rb_engine_t *eng);
 
 void kn_rb_set_predictor(kn_rb_engine_t *eng, kn_predictor_fn fn, void *ctx);
+
+/** Load 692-word fixed-point weights into the default-ON neural predictor (D15). */
+bool kn_rb_load_neural_weights(kn_rb_engine_t *eng, const int32_t *words, size_t word_count);
+
+/** Toggle the default-ON neural predictor (when disabled, falls back to repeat-last-input). */
+void kn_rb_set_neural_enabled(kn_rb_engine_t *eng, bool enabled);
 
 /** Exact-match stick + button comparison (zero stick tolerance, D18). */
 bool kn_inputs_equal(kn_input_t a, kn_input_t b);
