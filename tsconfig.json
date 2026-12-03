@@ -23,6 +23,7 @@
     "web/workers/**/*.ts",
     "web/demo/**/*.ts",
     "web/transport/**/*.ts",
+    "web/play/**/*.ts",
     "shared/**/*.ts",
     "worker/src/**/*.ts",
     "scripts/**/*.ts",
