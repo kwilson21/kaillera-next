@@ -56,8 +56,9 @@ export class LocalFakeNetwork {
   readonly rng: SeededRng;
   private tick = 0;
   private profile: FakeLinkProfile;
-  private readonly peers = new Map<number, FakePeerEndpoint>();
-  private readonly disconnectedSlots = new Set<number>();
+  private readonly peers: Array<FakePeerEndpoint | undefined> = Array.from({ length: 8 });
+  private readonly peerSlots: number[] = [];
+  private readonly disconnectedMask = new Uint8Array(8);
   private readonly inputQueue: QueuedInput[] = [];
   private readonly controlQueue: QueuedControl[] = [];
 
@@ -72,39 +73,46 @@ export class LocalFakeNetwork {
 
   createPeer(slot: number): TransportAdapter {
     const peer = new FakePeerEndpoint(this, slot);
-    this.peers.set(slot, peer);
+    if (!this.peers[slot]) this.peerSlots.push(slot);
+    this.peers[slot] = peer;
     return peer;
   }
 
   disconnectPeer(slot: number): void {
-    this.disconnectedSlots.add(slot);
+    this.disconnectedMask[slot] = 1;
   }
 
   reconnectPeer(slot: number): void {
-    this.disconnectedSlots.delete(slot);
+    this.disconnectedMask[slot] = 0;
   }
 
   enqueueInput(fromSlot: number, payload: Uint8Array, targetSlot?: number): void {
-    if (this.disconnectedSlots.has(fromSlot)) return;
-    for (const toSlot of this.peers.keys()) {
+    if (this.disconnectedMask[fromSlot] === 1) return;
+    const lossRate = this.profile.lossRate;
+    const jitterFrames = this.profile.jitterFrames;
+    const baseLatency = this.profile.baseLatencyFrames;
+    for (let i = 0; i < this.peerSlots.length; i += 1) {
+      const toSlot = this.peerSlots[i]!;
       if (toSlot === fromSlot) continue;
       if (targetSlot !== undefined && toSlot !== targetSlot) continue;
-      if (this.disconnectedSlots.has(toSlot)) continue;
-      if (this.profile.lossRate > 0 && this.rng.nextFloat() < this.profile.lossRate) continue;
-      const jitter = this.profile.jitterFrames > 0 ? this.rng.nextInt(this.profile.jitterFrames + 1) : 0;
-      const deliverAtTick = this.tick + this.profile.baseLatencyFrames + jitter;
+      if (this.disconnectedMask[toSlot] === 1) continue;
+      if (lossRate > 0 && this.rng.nextFloat() < lossRate) continue;
+      const jitter = jitterFrames > 0 ? this.rng.nextInt(jitterFrames + 1) : 0;
+      const deliverAtTick = this.tick + baseLatency + jitter;
       this.inputQueue.push({ deliverAtTick, fromSlot, toSlot, payload });
     }
   }
 
   enqueueControl(fromSlot: number, message: ControlMessage, targetSlot?: number): void {
-    if (this.disconnectedSlots.has(fromSlot)) return;
-    for (const toSlot of this.peers.keys()) {
+    if (this.disconnectedMask[fromSlot] === 1) return;
+    const latency = Math.max(1, this.profile.baseLatencyFrames);
+    for (let i = 0; i < this.peerSlots.length; i += 1) {
+      const toSlot = this.peerSlots[i]!;
       if (toSlot === fromSlot) continue;
       if (targetSlot !== undefined && toSlot !== targetSlot) continue;
-      if (this.disconnectedSlots.has(toSlot)) continue;
+      if (this.disconnectedMask[toSlot] === 1) continue;
       // Control channel is reliable & ordered: never drops while connected.
-      const deliverAtTick = this.tick + Math.max(1, this.profile.baseLatencyFrames);
+      const deliverAtTick = this.tick + latency;
       this.controlQueue.push({ deliverAtTick, fromSlot, toSlot, message });
     }
   }
@@ -117,8 +125,8 @@ export class LocalFakeNetwork {
     for (let i = 0; i < this.inputQueue.length; i += 1) {
       const item = this.inputQueue[i]!;
       if (item.deliverAtTick <= this.tick) {
-        if (!this.disconnectedSlots.has(item.toSlot)) {
-          this.peers.get(item.toSlot)?.deliverInput(item.fromSlot, item.payload);
+        if (this.disconnectedMask[item.toSlot] !== 1) {
+          this.peers[item.toSlot]?.deliverInput(item.fromSlot, item.payload);
         }
       } else {
         this.inputQueue[remainingInputs++] = item;
@@ -130,8 +138,8 @@ export class LocalFakeNetwork {
     for (let i = 0; i < this.controlQueue.length; i += 1) {
       const item = this.controlQueue[i]!;
       if (item.deliverAtTick <= this.tick) {
-        if (!this.disconnectedSlots.has(item.toSlot)) {
-          this.peers.get(item.toSlot)?.deliverControl(item.fromSlot, item.message);
+        if (this.disconnectedMask[item.toSlot] !== 1) {
+          this.peers[item.toSlot]?.deliverControl(item.fromSlot, item.message);
         }
       } else {
         this.controlQueue[remainingControl++] = item;
@@ -149,8 +157,8 @@ class FakePeerEndpoint implements TransportAdapter {
   readonly localSlot: number;
   private readonly net: LocalFakeNetwork;
   private activePath: TransportPath = 'sfu';
-  private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
-  private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
+  private readonly inputHandlers: Array<(fromSlot: number, payload: Uint8Array) => void> = [];
+  private readonly controlHandlers: Array<(fromSlot: number, message: ControlMessage) => void> = [];
 
   constructor(net: LocalFakeNetwork, slot: number) {
     this.net = net;
@@ -174,16 +182,18 @@ class FakePeerEndpoint implements TransportAdapter {
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
-    this.inputHandlers.add(handler);
+    if (!this.inputHandlers.includes(handler)) this.inputHandlers.push(handler);
     return () => {
-      this.inputHandlers.delete(handler);
+      const idx = this.inputHandlers.indexOf(handler);
+      if (idx >= 0) this.inputHandlers.splice(idx, 1);
     };
   }
 
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
-    this.controlHandlers.add(handler);
+    if (!this.controlHandlers.includes(handler)) this.controlHandlers.push(handler);
     return () => {
-      this.controlHandlers.delete(handler);
+      const idx = this.controlHandlers.indexOf(handler);
+      if (idx >= 0) this.controlHandlers.splice(idx, 1);
     };
   }
 
@@ -192,15 +202,19 @@ class FakePeerEndpoint implements TransportAdapter {
   }
 
   close(): void {
-    this.inputHandlers.clear();
-    this.controlHandlers.clear();
+    this.inputHandlers.length = 0;
+    this.controlHandlers.length = 0;
   }
 
   deliverInput(fromSlot: number, payload: Uint8Array): void {
-    for (const h of this.inputHandlers) h(fromSlot, payload);
+    for (let i = 0; i < this.inputHandlers.length; i += 1) {
+      this.inputHandlers[i]!(fromSlot, payload);
+    }
   }
 
   deliverControl(fromSlot: number, message: ControlMessage): void {
-    for (const h of this.controlHandlers) h(fromSlot, message);
+    for (let i = 0; i < this.controlHandlers.length; i += 1) {
+      this.controlHandlers[i]!(fromSlot, message);
+    }
   }
 }

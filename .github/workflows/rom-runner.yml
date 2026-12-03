@@ -77,6 +77,8 @@ jobs:
           done
           echo "::error::Server did not start within 60s"
           exit 1
+      - name: Ensure Playwright Chromium binary is present
+        run: npx playwright install chromium
       - name: Run 2-player real ROM verification (JITTER=20)
         run: JITTER=20 node tests/rb-two-player.mjs
       - name: K4 negative-control mutant (DESYNC_GUEST=1 must detect injected RDRAM corruption)

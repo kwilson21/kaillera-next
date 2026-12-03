@@ -68,18 +68,34 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (>=300 frames each) i
     passed += 1;
   }
 
-  // 2. Shard remaining matches deterministically across worker threads.
+  // 2. Shard remaining matches deterministically across background workers + warmed main thread.
   const targetMatches = 10_000;
   const remaining = targetMatches - passed;
   const workers = Math.max(1, Math.min(8, availableParallelism()));
   const chunkSize = Math.ceil(remaining / workers);
   const promises: Array<Promise<WorkerReply>> = [];
+  let mainStart = targetMatches;
+  let mainEnd = targetMatches;
+
   for (let w = 0; w < workers; w += 1) {
     const start = passed + w * chunkSize;
     const end = Math.min(targetMatches, start + chunkSize);
-    if (start < end) {
+    if (start >= end) continue;
+    if (w === workers - 1) {
+      mainStart = start;
+      mainEnd = end;
+    } else {
       promises.push(runWorkerSlice(start, end, 20_000, 300));
     }
+  }
+
+  // Execute the final slice immediately on the already-parsed, JIT-warmed main thread.
+  for (let idx = mainStart; idx < mainEnd; idx += 1) {
+    const scenario = SCENARIOS[idx % SCENARIOS.length]!;
+    const seed = 20_000 + idx;
+    const res = runDstMatch(seed, scenario, { frames: 300 });
+    assert.equal(res.ok, true, `DST seed ${seed} (${scenario}) failed: ${res.reason}`);
+    passed += 1;
   }
 
   const replies = await Promise.all(promises);

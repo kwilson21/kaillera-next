@@ -276,8 +276,17 @@
     }
   },
   "dependencyAllowlist": {
-    "dependencies": ["esbuild", "zod"],
-    "devDependencies": ["@oxlint/plugins", "@types/node", "oxfmt", "oxlint", "playwright", "typescript", "wrangler"],
+    "dependencies": ["drizzle-orm", "esbuild", "fflate", "hono", "livekit-client", "zod"],
+    "devDependencies": [
+      "@oxlint/plugins",
+      "@types/node",
+      "drizzle-kit",
+      "oxfmt",
+      "oxlint",
+      "playwright",
+      "typescript",
+      "wrangler"
+    ],
     "phaseApprovedAdditions": {
       "0": ["zod"],
       "1A": ["fflate"],

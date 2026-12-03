@@ -7,6 +7,9 @@ on:
     paths:
       - '.github/workflows/lint.yml'
       - 'web/**'
+      - 'shared/**'
+      - 'worker/**'
+      - 'core/**'
       - 'deploy/static/**'
       - 'tests/**'
       - 'tools/oxlint/**'
@@ -49,6 +52,12 @@ jobs:
         run: npm run typecheck
       - name: TypeScript tests
         run: npm run test:ts
+      - name: Worker unit tests
+        run: npm run test:worker
+      - name: Netcode DST & K4 negative-control mutants
+        run: npm run test:dst
+      - name: Clean C11 core ABI native tests
+        run: npm run test:core
       - name: Bundles build from web/src
         run: npm run build
       - name: Pure Node unit tests (auto-discovered)

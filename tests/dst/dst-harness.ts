@@ -51,18 +51,28 @@ export class DeterministicFakeCore implements SimulationCore {
 
   saveSnapshot(): CoreSnapshot {
     const bytes = new Uint8Array(12);
-    const dv = new DataView(bytes.buffer);
-    dv.setUint32(0, this.frame, false);
-    dv.setUint32(4, this.s0, false);
-    dv.setUint32(8, this.s1, false);
+    const f = this.frame >>> 0;
+    const s0 = this.s0 >>> 0;
+    const s1 = this.s1 >>> 0;
+    bytes[0] = (f >>> 24) & 0xff;
+    bytes[1] = (f >>> 16) & 0xff;
+    bytes[2] = (f >>> 8) & 0xff;
+    bytes[3] = f & 0xff;
+    bytes[4] = (s0 >>> 24) & 0xff;
+    bytes[5] = (s0 >>> 16) & 0xff;
+    bytes[6] = (s0 >>> 8) & 0xff;
+    bytes[7] = s0 & 0xff;
+    bytes[8] = (s1 >>> 24) & 0xff;
+    bytes[9] = (s1 >>> 16) & 0xff;
+    bytes[10] = (s1 >>> 8) & 0xff;
+    bytes[11] = s1 & 0xff;
     return { frame: this.frame, bytes, rdramHash: this.s0, cpuHash: this.s1 };
   }
 
   loadSnapshot(bytes: Uint8Array, frame: number): void {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     this.frame = frame;
-    this.s0 = dv.getUint32(4, false);
-    this.s1 = dv.getUint32(8, false);
+    this.s0 = ((bytes[4]! << 24) | (bytes[5]! << 16) | (bytes[6]! << 8) | bytes[7]!) >>> 0;
+    this.s1 = ((bytes[8]! << 24) | (bytes[9]! << 16) | (bytes[10]! << 8) | bytes[11]!) >>> 0;
   }
 
   getConfirmedHashes(): ConfirmedHashes {
