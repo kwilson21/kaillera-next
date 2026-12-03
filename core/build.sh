@@ -27,7 +27,7 @@ fi
 
 CORE_COMMON_FNS='"_kn_rb_init","_kn_rb_destroy","_kn_rb_step","_kn_rb_feed_input","_kn_rb_admission_install","_kn_rb_sample_confirmed_hash","_kn_rb_seek_ring_frame","_kn_rb_get_applied_tag","_kn_predict_input","_kn_rb_load_neural_weights","_kn_rb_set_neural_enabled","_kn_neural_predictor_default_on","_kn_neural_predictor_buffer","_kn_configure_neural_predictor","_kn_telemetry_init","_kn_telemetry_read_confirmed","_kn_telemetry_read_raw_live","_malloc","_free"'
 CORE_NULL_VIDEO_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_null_video_create_vtbl\",\"_kn_null_video_destroy_vtbl\"]"
-CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_step_frame\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\",\"_kn_host_rb_init\",\"_kn_host_rb_feed\",\"_kn_host_rb_step\",\"_kn_host_rb_get_rollbacks\",\"_kn_host_rb_get_replay_frames\",\"_kn_host_rb_get_frame\",\"_kn_host_rb_rdram_hash\",\"_kn_host_rb_destroy\",\"_kn_get_rdram_ptr\",\"_kn_get_rdram_size\"]"
+CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_step_frame\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\",\"_kn_host_rb_init\",\"_kn_host_rb_feed\",\"_kn_host_rb_step\",\"_kn_host_rb_get_rollbacks\",\"_kn_host_rb_get_replay_frames\",\"_kn_host_rb_get_frame\",\"_kn_host_rb_rdram_hash\",\"_kn_host_rb_cpu_hash\",\"_kn_host_rb_sample_confirmed_hash\",\"_kn_host_rb_destroy\",\"_kn_get_rdram_ptr\",\"_kn_get_rdram_size\"]"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -287,10 +287,10 @@ if [[ "${MODE}" == "--webgl2" ]]; then
       git -C "${MUPEN_DIR}" apply --exclude='mupen64plus-core/src/main/main.c' "${patch_file}"
     done
     require_cmd python3
-    python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
     if [[ -f "${SCRIPT_DIR}/../build/patch-sync-v3.py" ]]; then
       python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}/mupen64plus-core/src/main/main.c"
     fi
+    python3 "${SCRIPT_DIR}/inject_v2_hooks.py" "${MUPEN_DIR}"
 
     # 3. Build mupen64plus-libretro-nx WebGL2 core bitcode (no Asyncify, no taint maps).
     echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."
@@ -362,6 +362,46 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   require_nonempty_file "${DIST_DIR}/kn_core_webgl2.wasm"
   if [[ -f "${SCRIPT_DIR}/../build/fix-denan.py" ]]; then
     python3 "${SCRIPT_DIR}/../build/fix-denan.py" "${DIST_DIR}/kn_core_webgl2.wasm"
+  fi
+
+  # 6b. Independently link real-ROM null-video target (zero WebGL2 context, runnable in Node/Worker for G4).
+  echo "==> Linking kn_core_null_video_real.{mjs,wasm}..."
+  emcc -std=c11 -O3 -Wall -Wextra -Werror \
+    -DKN_LIBRETRO_LINKED=1 -DKN_SOFTFLOAT_LINKED=1 -DKN_NULL_VIDEO_HOST=1 \
+    -I"${SCRIPT_DIR}" -I"${SF_SRC_DIR}/include" -I"${SF_SRC_DIR}/8086-SSE" -I"${SF_SRC_DIR}" \
+    -c "${SCRIPT_DIR}/kn_wasm_bridge.c" -o "${OBJ_DIR}/kn_wasm_bridge_nv.o"
+  require_nonempty_file "${OBJ_DIR}/kn_wasm_bridge_nv.o"
+
+  V2_NV_OBJS=(
+    "${OBJ_DIR}/kn_rollback.o"
+    "${OBJ_DIR}/kn_neural_predictor.o"
+    "${OBJ_DIR}/kn_page_hash.o"
+    "${OBJ_DIR}/kn_telemetry_watch.o"
+    "${OBJ_DIR}/kn_host.o"
+    "${OBJ_DIR}/kn_wasm_bridge_nv.o"
+  )
+  em++ -O3 \
+    -sUSE_WEBGL2=1 -sFULL_ES3=1 -sUSE_ZLIB=1 \
+    -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=node,worker \
+    -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 -sSTACK_SIZE=8388608 \
+    -sEXPORTED_FUNCTIONS="${CORE_WEBGL2_EXPORTED_FNS}" \
+    -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAPU32","HEAP32","HEAP16"]' \
+    "${V2_NV_OBJS[@]}" \
+    "${MUPEN_LIB}" \
+    "${SF_LIB}" \
+    -o "${DIST_DIR}/kn_core_null_video_real.mjs"
+  require_nonempty_file "${DIST_DIR}/kn_core_null_video_real.mjs"
+  require_nonempty_file "${DIST_DIR}/kn_core_null_video_real.wasm"
+  # shellcheck disable=SC2086
+  "${WASM_OPT}" ${WASM_FEATURES} -O3 \
+    "${DIST_DIR}/kn_core_null_video_real.wasm" \
+    -o "${DIST_DIR}/kn_core_null_video_real.wasm"
+  # shellcheck disable=SC2086
+  "${WASM_OPT}" ${WASM_FEATURES} --denan \
+    "${DIST_DIR}/kn_core_null_video_real.wasm" \
+    -o "${DIST_DIR}/kn_core_null_video_real.wasm"
+  if [[ -f "${SCRIPT_DIR}/../build/fix-denan.py" ]]; then
+    python3 "${SCRIPT_DIR}/../build/fix-denan.py" "${DIST_DIR}/kn_core_null_video_real.wasm"
   fi
 
   # 7. Emit content-addressed core-manifest.json.

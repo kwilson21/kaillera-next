@@ -257,9 +257,53 @@ static void test_codex_core_safety_invariants(void) {
   kn_null_video_destroy_vtbl(&nv);
 }
 
+static void test_page_hash_zero_blind_bits(void) {
+  kn_page_hash_ring_t ring_base, ring_mut;
+  kn_page_hash_ring_init(&ring_base);
+  kn_page_hash_ring_init(&ring_mut);
+
+  uint8_t page_base[4096];
+  uint8_t page_mut[4096];
+  uint8_t cpu_base[32];
+  uint8_t cpu_mut[32];
+  memset(page_base, 0x5a, sizeof(page_base));
+  memset(cpu_base, 0x3c, sizeof(cpu_base));
+
+  const kn_page_checkpoint_t *base =
+      kn_page_hash_sample(&ring_base, 1, page_base, sizeof(page_base), cpu_base, sizeof(cpu_base));
+  assert(base != NULL);
+
+  /* Every single bit across two full 32-byte SIMD/unrolled stripes (bytes 0..63) must affect RDRAM + page hash. */
+  for (size_t byte_idx = 0; byte_idx < 64u; byte_idx += 1) {
+    for (unsigned int bit = 0; bit < 8u; bit += 1) {
+      memcpy(page_mut, page_base, sizeof(page_base));
+      page_mut[byte_idx] ^= (uint8_t)(1u << bit);
+      const kn_page_checkpoint_t *mut =
+          kn_page_hash_sample(&ring_mut, 1, page_mut, sizeof(page_mut), cpu_base, sizeof(cpu_base));
+      assert(mut != NULL);
+      assert(mut->page_hashes[0] != base->page_hashes[0]);
+      assert(mut->rdram_hash != base->rdram_hash);
+      assert(kn_page_hash_first_diff(base, mut) == 0);
+    }
+  }
+
+  /* Every single bit across a 32-byte CPU buffer (including byte 23 bit 7) must affect cpu_hash. */
+  for (size_t byte_idx = 0; byte_idx < sizeof(cpu_base); byte_idx += 1) {
+    for (unsigned int bit = 0; bit < 8u; bit += 1) {
+      memcpy(cpu_mut, cpu_base, sizeof(cpu_base));
+      cpu_mut[byte_idx] ^= (uint8_t)(1u << bit);
+      const kn_page_checkpoint_t *mut =
+          kn_page_hash_sample(&ring_mut, 1, page_base, sizeof(page_base), cpu_mut, sizeof(cpu_mut));
+      assert(mut != NULL);
+      assert(mut->cpu_hash != base->cpu_hash);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   bool mutant = (argc > 1 && strcmp(argv[1], "--mutant") == 0);
   test_page_hash_budget_and_diff();
+  test_page_hash_zero_blind_bits();
   test_init_bounds_and_host_link();
   test_straight_vs_forced_rollbacks_parity(mutant);
   test_codex_core_safety_invariants();

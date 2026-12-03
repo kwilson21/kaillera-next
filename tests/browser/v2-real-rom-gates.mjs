@@ -92,6 +92,7 @@ self.onmessage = async (ev) => {
     const checkpoints = [];
     const distinctPixelHashes = new Set();
     let nonBlackFrames = 0;
+    let yieldedCaptureFrames = 0;
 
     for (let f = 0; f < totalFrames; f += 1) {
       const p0 = scriptedInput(0, f);
@@ -117,10 +118,6 @@ self.onmessage = async (ev) => {
       stepTimesMs.push(performance.now() - t0);
       if (rc < 0) throw new Error('kn_host_rb_step failed at frame ' + f + ': ' + rc);
 
-      if (mode === 'straight' && f >= 50 && f < 110) {
-        await new Promise((r) => setTimeout(r, 16));
-      }
-
       gl.finish();
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
       const nb = countNonBlack(rgba);
@@ -128,9 +125,19 @@ self.onmessage = async (ev) => {
       if (nb > 100) {
         nonBlackFrames += 1;
         distinctPixelHashes.add(pxHash);
+        if (mode === 'straight' && yieldedCaptureFrames < 60) {
+          yieldedCaptureFrames += 1;
+          await new Promise((r) => setTimeout(r, 16));
+        }
       }
       if (f >= 60 && f % 10 === 0) {
-        checkpoints.push({ frame: f, pxHash, nonBlack: nb });
+        checkpoints.push({
+          frame: f,
+          rdramHash: mod._kn_host_rb_rdram_hash() >>> 0,
+          cpuHash: mod._kn_host_rb_cpu_hash() >>> 0,
+          pxHash,
+          nonBlack: nb,
+        });
       }
     }
 
@@ -164,18 +171,41 @@ const INDEX_HTML = `<!doctype html>
         const cStraight = document.getElementById('c-straight');
         const cRollback = document.getElementById('c-rollback');
         const video = document.getElementById('v-capture');
-        let capturedVideoFrames = 0;
+        const distinctVideoHashes = new Set();
+        const probeCanvas = document.createElement('canvas');
+        probeCanvas.width = 64; probeCanvas.height = 48;
+        const pctx = probeCanvas.getContext('2d', { willReadFrequently: true });
         let captureStreamError = null;
         let stream = null;
+        let captureActive = true;
+
+        const hashVideoFrame = () => {
+          if (!pctx || video.readyState < 2) return;
+          pctx.drawImage(video, 0, 0, 64, 48);
+          const d = pctx.getImageData(0, 0, 64, 48).data;
+          let nb = 0;
+          let h = 2166136261 >>> 0;
+          for (let i = 0; i < d.length; i += 4) {
+            if (d[i] > 4 || d[i + 1] > 4 || d[i + 2] > 4) nb += 1;
+            h ^= d[i]; h = Math.imul(h, 16777619) >>> 0;
+            h ^= d[i + 1]; h = Math.imul(h, 16777619) >>> 0;
+            h ^= d[i + 2]; h = Math.imul(h, 16777619) >>> 0;
+          }
+          if (nb > 10) distinctVideoHashes.add(h >>> 0);
+        };
 
         const runWorker = (canvas, mode, capture) => new Promise((resolve) => {
+          let settled = false;
           const off = canvas.transferControlToOffscreen();
           if (capture) {
             try {
               stream = canvas.captureStream(60);
               video.srcObject = stream;
               if (typeof video.requestVideoFrameCallback === 'function') {
-                const tick = () => { capturedVideoFrames += 1; video.requestVideoFrameCallback(tick); };
+                const tick = () => {
+                  hashVideoFrame();
+                  if (captureActive) video.requestVideoFrameCallback(tick);
+                };
                 video.requestVideoFrameCallback(tick);
               }
               void video.play().catch(() => {});
@@ -184,17 +214,31 @@ const INDEX_HTML = `<!doctype html>
             }
           }
           const w = new Worker('/worker.mjs', { type: 'module' });
-          w.onmessage = (ev) => { w.terminate(); resolve(ev.data); };
-          w.onerror = (ev) => { w.terminate(); resolve({ ok: false, mode, error: ev.message }); };
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            w.terminate();
+            resolve({ ok: false, mode, error: 'Wall-clock watchdog timeout (120000ms)' });
+          }, 120000);
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            w.terminate();
+            resolve(val);
+          };
+          w.onmessage = (ev) => finish(ev.data);
+          w.onerror = (ev) => finish({ ok: false, mode, error: ev.message });
           w.postMessage({ canvas: off, totalFrames, mode, rollbackLatency }, [off]);
         });
 
         const straight = await runWorker(cStraight, 'straight', true);
+        captureActive = false;
         const rollback = await runWorker(cRollback, 'rollback', false);
         if (stream) {
           for (const t of stream.getTracks()) t.stop();
         }
-        return { straight, rollback, g11: { captureStreamError, capturedVideoFrames } };
+        return { straight, rollback, g11: { captureStreamError, capturedVideoFrames: distinctVideoHashes.size } };
       };
     </script>
   </body>
@@ -259,18 +303,28 @@ try {
     `G5 failed: expected >=${MIN_ROLLBACKS} forced rollbacks, got ${res.rollback.rollbacks}`,
   );
 
+  let rdramMismatches = 0;
+  let cpuMismatches = 0;
   let pixelMismatches = 0;
   const count = Math.min(res.straight.checkpoints.length, res.rollback.checkpoints.length);
   for (let i = 0; i < count; i += 1) {
+    if (res.straight.checkpoints[i].rdramHash !== res.rollback.checkpoints[i].rdramHash) {
+      rdramMismatches += 1;
+    }
+    if (res.straight.checkpoints[i].cpuHash !== res.rollback.checkpoints[i].cpuHash) {
+      cpuMismatches += 1;
+    }
     if (res.straight.checkpoints[i].pxHash !== res.rollback.checkpoints[i].pxHash) {
       pixelMismatches += 1;
     }
   }
+  assert.equal(rdramMismatches, 0, `G5 failed: ${rdramMismatches}/${count} 8 MiB RDRAM checkpoints differed`);
+  assert.equal(cpuMismatches, 0, `G5 failed: ${cpuMismatches}/${count} CPU state checkpoints differed`);
   assert.equal(pixelMismatches, 0, `G5 failed: ${pixelMismatches}/${count} framebuffer checkpoints differed`);
   assert.equal(res.g11.captureStreamError, null, `G11 captureStream error: ${res.g11.captureStreamError}`);
   assert.ok(
     res.g11.capturedVideoFrames >= 30,
-    `G11 failed: expected >=30 captured video frames, got ${res.g11.capturedVideoFrames}`,
+    `G11 failed: expected >=30 distinct decoded video frames, got ${res.g11.capturedVideoFrames}`,
   );
 
   console.log(
@@ -282,10 +336,14 @@ try {
         forcedRollbacks: res.rollback.rollbacks,
         replayFrames: res.rollback.replayFrames,
         checkpointsCompared: count,
+        rdramMismatches,
+        cpuMismatches,
         pixelMismatches,
         straightP50Ms: res.straight.p50Ms,
+        straightP95Ms: res.straight.p95Ms,
         rollbackP50Ms: res.rollback.p50Ms,
-        g11CapturedFrames: res.g11.capturedVideoFrames,
+        rollbackP95Ms: res.rollback.p95Ms,
+        g11DistinctDecodedFrames: res.g11.capturedVideoFrames,
       },
       null,
       2,
