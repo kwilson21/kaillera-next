@@ -29,6 +29,10 @@ const MAX_FRAMES = Number(process.env.KN_G1_MAX_FRAMES ?? '900');
 const TARGET_DISTINCT = Number(process.env.KN_G1_MIN_DISTINCT ?? '60');
 const WORKER_WATCHDOG_MS = Number(process.env.KN_WATCHDOG_MS ?? '90000');
 
+if (BROWSERS.length === 0) {
+  console.error('K4 FAIL-CLOSED: KN_BROWSERS must specify at least one browser (chromium, firefox, webkit).');
+  process.exit(1);
+}
 if (!ROM_PATH || !existsSync(ROM_PATH)) {
   console.error(`K4 FAIL-CLOSED: KN_ROM is required and must exist (got "${ROM_PATH}").`);
   process.exit(1);
@@ -570,23 +574,29 @@ try {
         [`ws://127.0.0.1:${port}/g7-ws`, 2500, WORKER_WATCHDOG_MS],
       );
       let g7WorkerResult = prep;
+      let windowStartMs = 0;
+      let windowEndMs = 0;
       if (prep.ok) {
         const coverPage = await context.newPage();
         await coverPage.setContent('<h1>Foreground Cover Tab</h1>');
         await coverPage.bringToFront();
+        windowStartMs = performance.now();
         g7WorkerResult = await page.evaluate(() => globalThis.runPreparedG7CoreWorker());
+        windowEndMs = performance.now();
         await coverPage.close();
       }
       let maxGapMs = Infinity;
       let hz = 0;
-      if (g7ArrivalTimestamps.length >= 2) {
-        maxGapMs = 0;
+      const totalWindowSec = windowEndMs > windowStartMs ? (windowEndMs - windowStartMs) / 1000 : 0;
+      if (g7ArrivalTimestamps.length >= 2 && totalWindowSec > 0) {
+        const firstGap = Math.max(0, g7ArrivalTimestamps[0] - windowStartMs);
+        const lastGap = Math.max(0, windowEndMs - g7ArrivalTimestamps[g7ArrivalTimestamps.length - 1]);
+        maxGapMs = Math.max(firstGap, lastGap);
         for (let i = 1; i < g7ArrivalTimestamps.length; i += 1) {
           const g = g7ArrivalTimestamps[i] - g7ArrivalTimestamps[i - 1];
           if (g > maxGapMs) maxGapMs = g;
         }
-        const elapsedSec = (g7ArrivalTimestamps[g7ArrivalTimestamps.length - 1] - g7ArrivalTimestamps[0]) / 1000;
-        hz = elapsedSec > 0 ? (g7ArrivalTimestamps.length - 1) / elapsedSec : 0;
+        hz = g7ArrivalTimestamps.length / totalWindowSec;
       }
       const g7 = {
         ok: Boolean(g7WorkerResult.ok),
