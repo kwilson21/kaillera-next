@@ -1,11 +1,27 @@
+import { z } from 'zod';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
 import { CfRealtimeAdapter } from '../transport/cf-realtime-adapter.ts';
+import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import { RoomWsClient, type MinimalWebSocket } from '../transport/room-ws-client.ts';
-import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
-import { IndexedDbMatchSaveBackend, MatchSaveStore } from './match-save-v2.ts';
+import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiDomElements } from './play-ui.ts';
 import { PlaySessionController } from './session-controller.ts';
+
+export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
+
+const SfuCredentialsResponseSchema = z
+  .object({
+    provider: z.enum(['cloudflare-realtime', 'livekit']),
+    endpointUrl: z.string().min(1),
+    sessionId: z.string().min(1),
+    token: z.string().min(1),
+    role: z.enum(['player', 'watcher']),
+    expiresAtMs: z.number().int().min(0),
+  })
+  .strict();
 
 export interface PlayLaunchParams {
   readonly roomId: string;
@@ -194,10 +210,47 @@ export interface MountedPlayApp {
   readonly viewModel: PlayUiViewModel;
   readonly controller: PlaySessionController;
   readonly matchSaveStore: MatchSaveStore;
+  readonly transport: DeferredSfuTransport;
+  isAudioMuted(): boolean;
+  saveMatchCheckpoint(frame: number, snapshotBytes: Uint8Array): Promise<boolean>;
   dispose(): void;
 }
 
-export async function mountPlayV2Dom(doc: Document = globalThis.document): Promise<MountedPlayApp | null> {
+export interface MountPlayV2Options {
+  readonly fetchImpl?: typeof fetch;
+  readonly onRestoredSnapshot?: (record: VerifiedMatchSave) => void;
+  readonly getHighestContiguousFrame?: (departedSlot: number) => number;
+}
+
+async function fetchSfuCredentials(
+  fetchImpl: typeof fetch,
+  params: {
+    readonly roomId: string;
+    readonly pid: string;
+    readonly role: 'player' | 'spectator';
+    readonly provider: SfuProviderKind;
+  },
+): Promise<SfuSessionCredentials> {
+  const res = await fetchImpl('/api/v2/sfu/credentials', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      roomId: params.roomId,
+      pid: params.pid,
+      role: params.role,
+      preferredProvider: params.provider,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`SFU credential request failed (HTTP ${res.status})`);
+  }
+  return SfuCredentialsResponseSchema.parse(await res.json());
+}
+
+export async function mountPlayV2Dom(
+  doc: Document = globalThis.document,
+  opts: MountPlayV2Options = {},
+): Promise<MountedPlayApp | null> {
   const elements = queryDomElements(doc);
   if (!elements) return null;
 
@@ -206,6 +259,7 @@ export async function mountPlayV2Dom(doc: Document = globalThis.document): Promi
     return null;
   }
 
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const launch = parsePlayLaunchParams(globalThis.location.search);
   const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
@@ -213,10 +267,40 @@ export async function mountPlayV2Dom(doc: Document = globalThis.document): Promi
   const inputSab = createInputSab();
   const audioSab = createAudioRingSab(4096);
   const audioRing = new SabAudioRing(audioSab);
-  const transport = await createSfuTransport(launch.sfuProvider, 0);
+  const transport = new DeferredSfuTransport();
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
 
+  let audioMuted = false;
+  let connectedSlot: number | null = null;
+  let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let viewModel: PlayUiViewModel | null = null;
+  let controllerRef: PlaySessionController | null = null;
+
+  const ensureSfuConnected = (view: RoomView): void => {
+    const mySeat = view.seats.find((s) => s.pid === launch.pid);
+    const assignedSlot = mySeat ? mySeat.slot : launch.role === 'spectator' ? 0 : null;
+    if (assignedSlot === null || assignedSlot === connectedSlot) return;
+    connectedSlot = assignedSlot;
+    void (async () => {
+      try {
+        const creds = await fetchSfuCredentials(fetchImpl, {
+          roomId: launch.roomId,
+          pid: launch.pid,
+          role: mySeat ? 'player' : 'spectator',
+          provider: launch.sfuProvider,
+        });
+        const connected = await transport.attachAndConnect(assignedSlot, creds, createSfuTransport);
+        if (connected) {
+          viewModel?.setStatusMessage(`Connected to ${launch.sfuProvider} SFU on P${assignedSlot + 1}.`);
+        }
+      } catch (err) {
+        connectedSlot = null;
+        const msg = err instanceof Error ? err.message : 'SFU connect failed';
+        viewModel?.setStatusMessage(`SFU error: ${msg}`);
+      }
+    })();
+  };
+
   const wsClient = new RoomWsClient({
     url: wsUrl,
     pid: launch.pid,
@@ -230,6 +314,11 @@ export async function mountPlayV2Dom(doc: Document = globalThis.document): Promi
     },
     onRoomView: (view) => {
       viewModel?.applyRoomView(view);
+      ensureSfuConnected(view);
+    },
+    onSealRequest: (req) => {
+      const frontier = Math.max(0, opts.getHighestContiguousFrame?.(req.departedSlot) ?? lastSnapshot?.frame ?? 0);
+      controllerRef?.reportDepartedSlotSeal(req.attemptId, req.departedSlot, frontier);
     },
     onError: (code, message) => {
       viewModel?.setStatusMessage(`Room error (${code}): ${message}`);
@@ -243,11 +332,60 @@ export async function mountPlayV2Dom(doc: Document = globalThis.document): Promi
     inputSab,
     audioSab,
   });
+  controllerRef = controller;
+
+  const saveMatchCheckpoint = async (frame: number, snapshotBytes: Uint8Array): Promise<boolean> => {
+    lastSnapshot = { frame, bytes: snapshotBytes };
+    const latestView = controller.getLatestView();
+    const romSha = latestView?.romSha256 ?? launch.romSha256;
+    const coreId = launch.coreBuildId;
+    if (!romSha || !coreId) return false;
+    await matchSaveStore.save({
+      roomId: launch.roomId,
+      matchId: `${launch.roomId}-${latestView?.attemptId ?? 0}`,
+      attemptId: latestView?.attemptId ?? 0,
+      mode: latestView?.mode ?? 'rollback',
+      delay: latestView?.delay ?? 2,
+      frame,
+      romSha256: romSha,
+      coreBuildId: coreId,
+      sessionSaveHash: latestView?.sessionSaveHash ?? null,
+      snapshotBytes,
+    });
+    return true;
+  };
 
   viewModel = new PlayUiViewModel({
     controller,
+    onAudioMuteChange: (muted) => {
+      audioMuted = muted;
+      if (muted) {
+        audioRing.flush();
+      }
+    },
     onAudioFlush: () => {
       audioRing.flush();
+    },
+    onResumeSavedMatch: (meta) => {
+      void matchSaveStore
+        .load({
+          roomId: meta.roomId,
+          romSha256: meta.romSha256,
+          coreBuildId: meta.coreBuildId,
+        })
+        .then((record) => {
+          if (!record) {
+            viewModel?.setStatusMessage('Saved match expired before restore.');
+            return;
+          }
+          audioRing.flush();
+          lastSnapshot = { frame: record.meta.frame, bytes: record.snapshotBytes };
+          opts.onRestoredSnapshot?.(record);
+          viewModel?.setStatusMessage(`Restored saved match snapshot at frame ${record.meta.frame}.`);
+        })
+        .catch(() => {
+          viewModel?.setStatusMessage('Unable to load saved match snapshot.');
+        });
     },
     onDiscardSavedMatch: (meta) => {
       void matchSaveStore.deleteRoom(meta.roomId).catch(() => {
@@ -265,7 +403,15 @@ export async function mountPlayV2Dom(doc: Document = globalThis.document): Promi
   const onBlur = (): void => {
     controller.handleWindowBlur();
   };
+  const onPageHide = (): void => {
+    if (lastSnapshot) {
+      void saveMatchCheckpoint(lastSnapshot.frame, lastSnapshot.bytes).catch(() => {
+        // Best-effort 2-minute return snapshot on pagehide.
+      });
+    }
+  };
   globalThis.addEventListener('blur', onBlur);
+  globalThis.addEventListener('pagehide', onPageHide);
 
   if (launch.romSha256 && launch.coreBuildId) {
     try {
@@ -288,8 +434,12 @@ export async function mountPlayV2Dom(doc: Document = globalThis.document): Promi
     viewModel,
     controller,
     matchSaveStore,
+    transport,
+    isAudioMuted: () => audioMuted,
+    saveMatchCheckpoint,
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
+      globalThis.removeEventListener('pagehide', onPageHide);
       unbindDom();
       controller.close();
     },

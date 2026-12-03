@@ -253,7 +253,7 @@ export class PlayUiViewModel {
   }
 
   leaveRoom(): void {
-    this.controller.close();
+    this.controller.leave();
     this.opts.onLeave?.();
     this.updateState({
       ...this.state,

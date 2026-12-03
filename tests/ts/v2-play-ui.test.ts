@@ -7,7 +7,7 @@ import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
 import { createInputSab } from '../../web/input/input-sab.ts';
-import { LobbyClient, resolvePlayUrl } from '../../web/lobby/index.ts';
+import { LobbyClient, resolveJoinUrl, resolvePlayUrl } from '../../web/lobby/index.ts';
 import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
 import {
   bindPlayUiDom,
@@ -122,6 +122,7 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
     const sentControls: ControlMessage[] = [];
     peer1.onControl((_slot, msg) => sentControls.push(msg));
 
+    const sentWs: string[] = [];
     const wsClient = new RoomWsClient({
       url: 'wss://example.test/api/v2/rooms/UI0001/ws',
       pid: 'p1',
@@ -135,12 +136,15 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
         onmessage: null,
         onclose: null,
         onerror: null,
-        send: () => {},
+        send: (data) => {
+          sentWs.push(data);
+        },
         close: () => {},
       }),
       scheduleReconnect: () => {},
       onRoomView: () => {},
     });
+    wsClient.connect();
 
     const controller = new PlaySessionController({
       localPid: 'p1',
@@ -277,6 +281,10 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
     assert.equal(dom.desyncBanner.hidden, true);
     assert.equal(dom.delayReadout.textContent, '2f');
 
+    // Clicking Leave Room sends explicit { type: 'leave' } before closing socket
+    leaveBtn.click();
+    assert.ok(sentWs.some((raw) => raw.includes('"type":"leave"')));
+
     unbind();
     controller.close();
   });
@@ -347,32 +355,39 @@ describe('LobbyClient (GET /list + POST /api/v2/rooms Phase 2 v1/v2 coexistence)
     assert.equal(rooms.length, 1);
     assert.equal(rooms[0]?.room_code, 'FRI64');
 
-    const createdV2 = await client.createRoom({
-      roomName: 'V2 Rollback Arena',
-      hostName: 'Alice',
-      mode: 'rollback',
-      engineVersion: 'v2',
-      listed: true,
-      captureAllowed: false,
-    });
+    const createdV2 = await client.createRoom(
+      {
+        roomName: 'V2 Rollback Arena',
+        hostName: 'Alice',
+        mode: 'rollback',
+        engineVersion: 'v2',
+        listed: true,
+        captureAllowed: false,
+      },
+      'p-alice-1',
+    );
     assert.equal(createdV2.roomId, 'V2ROOM');
     assert.equal(createdV2.engineVersion, 'v2');
-    assert.equal(createdV2.resolvedPlayUrl, '/play/play-v2.html?room=V2ROOM');
+    assert.equal(createdV2.resolvedPlayUrl, '/play/play-v2.html?room=V2ROOM&name=Alice&pid=p-alice-1');
 
-    const createdV1 = await client.createRoom({
-      roomName: 'Legacy Coexistence Room',
-      hostName: 'Bob',
-      mode: 'rollback',
-      engineVersion: 'v1',
-      listed: true,
-      captureAllowed: false,
-    });
+    const createdV1 = await client.createRoom(
+      {
+        roomName: 'Legacy Coexistence Room',
+        hostName: 'Bob',
+        mode: 'rollback',
+        engineVersion: 'v1',
+        listed: true,
+        captureAllowed: false,
+      },
+      'p-bob-2',
+    );
     assert.equal(createdV1.roomId, 'V1ROOM');
     assert.equal(createdV1.engineVersion, 'v1');
-    assert.equal(createdV1.resolvedPlayUrl, '/play.html?room=V1ROOM');
+    assert.equal(createdV1.resolvedPlayUrl, '/play.html?room=V1ROOM&name=Bob&pid=p-bob-2');
 
     assert.equal(resolvePlayUrl('ABC123', 'v2'), '/play/play-v2.html?room=ABC123');
     assert.equal(resolvePlayUrl('ABC123', 'v1'), '/play.html?room=ABC123');
+    assert.equal(resolveJoinUrl('FRI64'), '/join?room=FRI64');
     assert.equal(requests.length, 3);
   });
 });

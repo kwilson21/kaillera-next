@@ -114,6 +114,10 @@ export class RoomWsClient {
     });
   }
 
+  sendLeave(): boolean {
+    return this.send({ type: 'leave' });
+  }
+
   close(): void {
     this.closedByClient = true;
     this.ws?.close(WS_CLOSE_NORMAL, 'client-close');

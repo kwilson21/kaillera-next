@@ -37,9 +37,29 @@ export const CreateRoomResponseSchema = z
 
 export type CreateRoomResponse = z.infer<typeof CreateRoomResponseSchema>;
 
-export function resolvePlayUrl(roomId: string, engineVersion: EngineVersion): string {
-  const encoded = encodeURIComponent(roomId);
-  return engineVersion === 'v2' ? `/play/play-v2.html?room=${encoded}` : `/play.html?room=${encoded}`;
+export interface PlayUrlIdentity {
+  readonly name?: string;
+  readonly pid?: string;
+}
+
+export function resolvePlayUrl(roomId: string, engineVersion: EngineVersion, identity?: PlayUrlIdentity): string {
+  const params = new URLSearchParams();
+  params.set('room', roomId);
+  if (identity?.name) params.set('name', identity.name);
+  if (identity?.pid) params.set('pid', identity.pid);
+  const query = params.toString();
+  return engineVersion === 'v2' ? `/play/play-v2.html?${query}` : `/play.html?${query}`;
+}
+
+export function resolveJoinUrl(roomId: string): string {
+  return `/join?room=${encodeURIComponent(roomId)}`;
+}
+
+function generateCreatorPid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `p-${globalThis.crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `p-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 export interface LobbyClientOptions {
@@ -74,7 +94,10 @@ export class LobbyClient {
     return LobbyListResponseSchema.parse(raw);
   }
 
-  async createRoom(request: CreateRoomRequest): Promise<CreateRoomResponse & { readonly resolvedPlayUrl: string }> {
+  async createRoom(
+    request: CreateRoomRequest,
+    creatorPid: string = generateCreatorPid(),
+  ): Promise<CreateRoomResponse & { readonly resolvedPlayUrl: string }> {
     const validated = CreateRoomRequestSchema.parse(request);
     const res = await this.fetchImpl(`${this.baseUrl}/api/v2/rooms`, {
       method: 'POST',
@@ -91,7 +114,9 @@ export class LobbyClient {
     const parsed = CreateRoomResponseSchema.parse(raw);
     return {
       ...parsed,
-      resolvedPlayUrl: parsed.playUrl ?? resolvePlayUrl(parsed.roomId, parsed.engineVersion),
+      resolvedPlayUrl:
+        parsed.playUrl ??
+        resolvePlayUrl(parsed.roomId, parsed.engineVersion, { name: validated.hostName, pid: creatorPid }),
     };
   }
 }
@@ -140,7 +165,8 @@ function renderRoomList(doc: Document, listEl: HTMLUListElement, rooms: readonly
     if (room.room_code) {
       const link = doc.createElement('a');
       link.className = 'v2-btn';
-      link.href = resolvePlayUrl(room.room_code, 'v2');
+      // Preserve v1/v2 coexistence routing: /list omits engineVersion so /join resolves the room version.
+      link.href = resolveJoinUrl(room.room_code);
       link.textContent = 'Join';
       li.appendChild(link);
     }

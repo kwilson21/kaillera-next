@@ -124,6 +124,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private sessionId: string | null = null;
   private room: LiveKitRoomLike | null = null;
   private unsubscribers: Array<() => void> = [];
+  private connectGeneration = 0;
   private bytesSent = 0;
   private bytesReceived = 0;
 
@@ -140,12 +141,17 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       this.teardownRoom();
     }
 
+    const gen = ++this.connectGeneration;
     this.state = 'connecting';
     this.sessionId = credentials.sessionId;
 
     let room: LiveKitRoomLike | null = null;
     try {
       const loader = await this.loadLiveKit();
+      if (this.connectGeneration !== gen) {
+        return;
+      }
+
       room = loader.createRoom();
       this.room = room;
 
@@ -171,15 +177,22 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       ];
 
       await room.connect(credentials.endpointUrl, credentials.token);
+      if (this.connectGeneration !== gen) {
+        this.teardownRoom();
+        return;
+      }
       this.state = 'connected';
     } catch (err) {
-      this.teardownRoom();
-      this.state = 'disconnected';
+      if (this.connectGeneration === gen) {
+        this.teardownRoom();
+        this.state = 'disconnected';
+      }
       throw err;
     }
   }
 
   disconnect(): void {
+    this.connectGeneration += 1;
     this.teardownRoom();
     this.state = 'closed';
   }

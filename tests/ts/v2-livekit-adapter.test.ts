@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
 import {
   LIVEKIT_TOPIC_CONTROL,
   LIVEKIT_TOPIC_INPUTS,
@@ -246,5 +247,60 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     adapter.sendInputs(new Uint8Array([1, 2]));
     adapter.sendControl(resyncMsg);
     assert.equal(fakeRoom.published.length, 2);
+  });
+
+  it('cancels pending LiveKit connect cleanly if closed mid-connection and binds DeferredSfuTransport to assigned slot', async () => {
+    const fakeRoom = new FakeLiveKitRoom();
+    let resolveLoader!: (loader: LiveKitLoader) => void;
+    const loaderPromise = new Promise<LiveKitLoader>((r) => {
+      resolveLoader = r;
+    });
+
+    const adapter = new LiveKitAdapter({
+      localSlot: 2,
+      loadLiveKit: () => loaderPromise,
+    });
+
+    const pendingConnect = adapter.connect({
+      provider: 'livekit',
+      endpointUrl: 'wss://livekit.example.test',
+      sessionId: 'lk-cancel',
+      token: 'tok-cancel',
+      role: 'player',
+      expiresAtMs: Date.now() + 60_000,
+    });
+
+    // Close before loader resolves -> continuation must NOT flip back to connected or create room
+    adapter.close();
+    resolveLoader({ createRoom: () => fakeRoom });
+    await pendingConnect;
+    assert.equal(adapter.getState(), 'closed');
+    assert.equal(fakeRoom.connectCalls.length, 0);
+
+    // DeferredSfuTransport binds concrete adapter to authoritative seat slot (e.g. slot 3)
+    const deferred = new DeferredSfuTransport();
+    const roomSlot3 = new FakeLiveKitRoom();
+    const connected = await deferred.attachAndConnect(
+      3,
+      {
+        provider: 'livekit',
+        endpointUrl: 'wss://livekit.example.test',
+        sessionId: 'lk-slot-3',
+        token: 'tok-3',
+        role: 'player',
+        expiresAtMs: Date.now() + 60_000,
+      },
+      async (_provider, slot) =>
+        new LiveKitAdapter({
+          localSlot: slot,
+          loadLiveKit: async () => ({ createRoom: () => roomSlot3 }),
+        }),
+    );
+    assert.equal(connected, true);
+    assert.equal(deferred.localSlot, 3);
+    assert.equal(deferred.isConnected(), true);
+    deferred.sendInputs(new Uint8Array([0xde, 0xad]));
+    assert.equal(roomSlot3.published[0]?.payload[0], 3);
+    deferred.close();
   });
 });
