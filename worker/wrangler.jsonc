@@ -1,0 +1,55 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kaillera-next-v2",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "run_worker_first": true,
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM_DO",
+        "class_name": "RoomDO",
+      },
+      {
+        "name": "LOBBY_DO",
+        "class_name": "LobbyDO",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RoomDO", "LobbyDO"],
+    },
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kaillera-next-logs",
+      "database_id": "bc41c2a9-7453-4482-a8f2-9302819a6c3e",
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "KREC_BUCKET",
+      "bucket_name": "kaillera-next-krec",
+    },
+    {
+      "binding": "OG_PREVIEWS_BUCKET",
+      "bucket_name": "kaillera-next-og-previews",
+    },
+  ],
+  "triggers": {
+    "crons": ["15 4 * * *"],
+  },
+  "vars": {
+    "ENGINE_VERSION": "v2",
+    "PRIMARY_SFU_PROVIDER": "cloudflare-realtime",
+  },
+}

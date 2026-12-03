@@ -1,0 +1,103 @@
+import { DO_SCHEMA_VERSION, DO_V1_STATEMENTS, DO_V2_STATEMENTS, type PortableSqlStorage } from './do-schema.ts';
+
+export const DO_MIGRATION_BUDGET_MS = 25_000;
+
+export interface DoMigrationResult {
+  readonly previousVersion: number;
+  readonly currentVersion: number;
+  readonly appliedVersions: readonly number[];
+  readonly elapsedMs: number;
+}
+
+function readSchemaVersion(sql: PortableSqlStorage): number {
+  const tables = sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").toArray();
+  if (tables.length === 0) return 0;
+
+  const rows = sql.exec('SELECT schema_version FROM schema_meta WHERE id = 1').toArray();
+  const first = rows[0];
+  if (!first) return 0;
+  const raw = first.schema_version;
+  return typeof raw === 'number' && Number.isInteger(raw) ? raw : 0;
+}
+
+function columnExists(sql: PortableSqlStorage, table: string, column: string): boolean {
+  const rows = sql.exec(`PRAGMA table_info(${table})`).toArray();
+  return rows.some((row) => row.name === column);
+}
+
+/**
+ * Lazy per-DO SQLite schema upgrade designed to run inside `ctx.blockConcurrencyWhile(...)`
+ * on DO wake (ADR v3.1 D10). Enforces `< 25 s` wall-clock budget (under CF 30 s DO limit)
+ * and only applies strictly additive V / V+1 compatible migrations.
+ */
+export function migrateDoStorage(
+  sql: PortableSqlStorage,
+  opts: {
+    readonly targetVersion?: number;
+    readonly nowMs?: () => number;
+    readonly budgetMs?: number;
+  } = {},
+): DoMigrationResult {
+  const target = opts.targetVersion ?? DO_SCHEMA_VERSION;
+  const now = opts.nowMs ?? (() => Date.now());
+  const budgetMs = opts.budgetMs ?? DO_MIGRATION_BUDGET_MS;
+  const startMs = now();
+
+  const previousVersion = readSchemaVersion(sql);
+  const appliedVersions: number[] = [];
+
+  if (previousVersion > target) {
+    // Rolling deploy safety: V+1 DO storage opened by V worker still works when columns are additive.
+    return {
+      previousVersion,
+      currentVersion: previousVersion,
+      appliedVersions,
+      elapsedMs: Math.max(0, now() - startMs),
+    };
+  }
+
+  let version = previousVersion;
+
+  if (version < 1 && target >= 1) {
+    for (const stmt of DO_V1_STATEMENTS) {
+      sql.exec(stmt);
+    }
+    sql.exec(
+      `INSERT INTO schema_meta (id, schema_version, updated_at_ms) VALUES (1, 1, ?)
+       ON CONFLICT(id) DO UPDATE SET schema_version = excluded.schema_version, updated_at_ms = excluded.updated_at_ms`,
+      now(),
+    );
+    version = 1;
+    appliedVersions.push(1);
+  }
+
+  if (now() - startMs > budgetMs) {
+    throw new Error(`DO migration exceeded budget (${budgetMs} ms) after v${version}`);
+  }
+
+  if (version < 2 && target >= 2) {
+    const alterStmt = DO_V2_STATEMENTS[0];
+    const sealTableStmt = DO_V2_STATEMENTS[1];
+    if (alterStmt && !columnExists(sql, 'room_meta', 'engine_version')) {
+      sql.exec(alterStmt);
+    }
+    if (sealTableStmt) {
+      sql.exec(sealTableStmt);
+    }
+    sql.exec(`UPDATE schema_meta SET schema_version = 2, updated_at_ms = ? WHERE id = 1`, now());
+    version = 2;
+    appliedVersions.push(2);
+  }
+
+  const elapsedMs = Math.max(0, now() - startMs);
+  if (elapsedMs > budgetMs) {
+    throw new Error(`DO migration exceeded budget (${elapsedMs} ms > ${budgetMs} ms)`);
+  }
+
+  return {
+    previousVersion,
+    currentVersion: version,
+    appliedVersions,
+    elapsedMs,
+  };
+}
