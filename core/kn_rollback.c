@@ -164,6 +164,7 @@ bool kn_rb_init(
   }
 
   kn_neural_predictor_init(&eng->neural_predictor);
+  kn_neural_predictor_set_active(&eng->neural_predictor);
   eng->predictor = kn_neural_predictor_callback;
   eng->predictor_ctx = &eng->neural_predictor;
 
@@ -174,6 +175,7 @@ bool kn_rb_init(
 
 void kn_rb_destroy(kn_rb_engine_t *eng) {
   if (!eng) return;
+  kn_neural_predictor_clear_active(&eng->neural_predictor);
   for (int i = 0; i < KN_RING_SLOTS; i += 1) {
     free(eng->ring[i].rdram_copy);
     free(eng->ring[i].cpu_copy);

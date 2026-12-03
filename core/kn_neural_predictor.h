@@ -85,8 +85,17 @@ int kn_neural_predictor_default_on(void);
 /** Shared upload staging buffer for WASM weight configuration (692 int32 words). */
 int32_t *kn_neural_predictor_buffer(void);
 
-/** Validate staged upload buffer into a predictor instance (returns 1 on success, 0 on reject). */
-int kn_configure_neural_predictor(kn_neural_predictor_t *pred, int words);
+/** Bind the active predictor used by the 1-arg WASM ABI `_kn_configure_neural_predictor(words)`. */
+void kn_neural_predictor_set_active(kn_neural_predictor_t *pred);
+
+/** Clear active predictor binding if it matches `pred` (called on engine destroy). */
+void kn_neural_predictor_clear_active(const kn_neural_predictor_t *pred);
+
+/** Validate staged upload buffer into an explicit predictor instance (returns 1 on success, 0 on reject). */
+int kn_configure_neural_predictor_for(kn_neural_predictor_t *pred, int words);
+
+/** 1-argument WASM ABI matching `web/src/play/input-predictor.ts` (`_kn_configure_neural_predictor(692)`). */
+int kn_configure_neural_predictor(int words);
 
 #ifdef __cplusplus
 }

@@ -25,7 +25,9 @@ else
   JOBS="${KN_BUILD_JOBS:-4}"
 fi
 
-CORE_EXPORTED_FNS='["_kn_rb_init","_kn_rb_destroy","_kn_rb_step","_kn_rb_feed_input","_kn_rb_admission_install","_kn_rb_sample_confirmed_hash","_kn_rb_seek_ring_frame","_kn_rb_get_applied_tag","_kn_predict_input","_kn_rb_load_neural_weights","_kn_rb_set_neural_enabled","_kn_neural_predictor_default_on","_kn_neural_predictor_buffer","_kn_configure_neural_predictor","_kn_telemetry_init","_kn_telemetry_read_confirmed","_kn_telemetry_read_raw_live","_malloc","_free"]'
+CORE_COMMON_FNS='"_kn_rb_init","_kn_rb_destroy","_kn_rb_step","_kn_rb_feed_input","_kn_rb_admission_install","_kn_rb_sample_confirmed_hash","_kn_rb_seek_ring_frame","_kn_rb_get_applied_tag","_kn_predict_input","_kn_rb_load_neural_weights","_kn_rb_set_neural_enabled","_kn_neural_predictor_default_on","_kn_neural_predictor_buffer","_kn_configure_neural_predictor","_kn_telemetry_init","_kn_telemetry_read_confirmed","_kn_telemetry_read_raw_live","_malloc","_free"'
+CORE_NULL_VIDEO_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_null_video_create_vtbl\",\"_kn_null_video_destroy_vtbl\"]"
+CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\"]"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -57,10 +59,11 @@ require_nonempty_file() {
 }
 
 compute_build_id() {
+  # Strip filenames so byte-identical artifacts from any checkout path yield identical coreBuildId.
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@" | sha256sum | awk '{print $1}'
+    sha256sum "$@" | awk '{print $1}' | sha256sum | awk '{print $1}'
   else
-    shasum -a 256 "$@" | shasum -a 256 | awk '{print $1}'
+    shasum -a 256 "$@" | awk '{print $1}' | shasum -a 256 | awk '{print $1}'
   fi
 }
 
@@ -108,7 +111,7 @@ if [[ "${MODE}" == "--null-video-wasm" ]]; then
   emcc -std=c11 -O3 -Wall -Wextra -Werror \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 \
-    -sEXPORTED_FUNCTIONS="${CORE_EXPORTED_FNS}" \
+    -sEXPORTED_FUNCTIONS="${CORE_NULL_VIDEO_EXPORTED_FNS}" \
     "${SCRIPT_DIR}/kn_rollback.c" \
     "${SCRIPT_DIR}/kn_neural_predictor.c" \
     "${SCRIPT_DIR}/kn_page_hash.c" \
@@ -242,6 +245,44 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   SF_LIB="$(compile_softfloat_lib "${SF_SRC_DIR}")"
   require_nonempty_file "${SF_LIB}"
 
+  # 2b. Apply required non-taint mupen64plus + SoftFloat patches before compiling (fail closed).
+  PATCHES_DIR="${KN_PATCHES_DIR:-${SCRIPT_DIR}/../build/patches}"
+  if [[ ! -d "${PATCHES_DIR}" ]]; then
+    echo "ERROR: Required core patches directory missing: ${PATCHES_DIR}" >&2
+    exit 1
+  fi
+  echo "==> Resetting mupen64plus-libretro-nx working tree and applying core patches..."
+  git -C "${MUPEN_DIR}" reset --hard "${MUPEN_SHA}"
+  git -C "${MUPEN_DIR}" clean -fdx
+  CORE_PATCHES=(
+    "mupen64plus-kn-all.patch"
+    "audio-backend-skip-output.patch"
+    "mupen64plus-ai-determinism.patch"
+    "mupen64plus-cheat-set-overflow.patch"
+    "mupen64plus-headless-tick.patch"
+    "mupen64plus-glsm-uniform-bounds.patch"
+    "mupen64plus-rdp-replay-skip.patch"
+    "mupen64plus-early-video.patch"
+    "mupen64plus-static-save-scratch.patch"
+    "gliden64-pbo-scope.patch"
+    "gliden64-vertex-bounds.patch"
+    "mupen64plus-softfloat.patch"
+  )
+  for patch_name in "${CORE_PATCHES[@]}"; do
+    patch_file="${PATCHES_DIR}/${patch_name}"
+    require_nonempty_file "${patch_file}"
+    git -C "${MUPEN_DIR}" apply "${patch_file}"
+  done
+  for extra_patch in "mupen64plus-deterministic-timing.patch" "mupen64plus-wasm-determinism.patch"; do
+    patch_file="${PATCHES_DIR}/${extra_patch}"
+    require_nonempty_file "${patch_file}"
+    git -C "${MUPEN_DIR}" apply --exclude='mupen64plus-core/src/main/main.c' "${patch_file}"
+  done
+  if [[ -f "${SCRIPT_DIR}/../build/patch-sync-v3.py" ]]; then
+    require_cmd python3
+    python3 "${SCRIPT_DIR}/../build/patch-sync-v3.py" "${MUPEN_DIR}"
+  fi
+
   # 3. Build mupen64plus-libretro-nx WebGL2 core bitcode (no Asyncify, no taint maps).
   echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."
   (
@@ -279,7 +320,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
     -sUSE_WEBGL2=1 -sFULL_ES3=1 -sOFFSCREENCANVAS_SUPPORT=1 \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 -sSTACK_SIZE=8388608 \
-    -sEXPORTED_FUNCTIONS="${CORE_EXPORTED_FNS}" \
+    -sEXPORTED_FUNCTIONS="${CORE_WEBGL2_EXPORTED_FNS}" \
     "${V2_OBJS[@]}" \
     "${MUPEN_BC}" \
     "${SF_LIB}" \

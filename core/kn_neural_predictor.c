@@ -252,6 +252,8 @@ kn_input_t kn_neural_predictor_callback(
       last_real_input);
 }
 
+static kn_neural_predictor_t *kn_active_neural_predictor = NULL;
+
 int kn_neural_predictor_default_on(void) {
   return KN_NEURAL_PREDICTOR_DEFAULT_ON;
 }
@@ -260,7 +262,21 @@ int32_t *kn_neural_predictor_buffer(void) {
   return kn_neural_upload_buf;
 }
 
-int kn_configure_neural_predictor(kn_neural_predictor_t *pred, int words) {
+void kn_neural_predictor_set_active(kn_neural_predictor_t *pred) {
+  kn_active_neural_predictor = pred;
+}
+
+void kn_neural_predictor_clear_active(const kn_neural_predictor_t *pred) {
+  if (kn_active_neural_predictor == pred) {
+    kn_active_neural_predictor = NULL;
+  }
+}
+
+int kn_configure_neural_predictor_for(kn_neural_predictor_t *pred, int words) {
   if (!pred || words < 0) return 0;
   return kn_neural_predictor_load_weights(pred, kn_neural_upload_buf, (size_t)words) ? 1 : 0;
+}
+
+int kn_configure_neural_predictor(int words) {
+  return kn_configure_neural_predictor_for(kn_active_neural_predictor, words);
 }

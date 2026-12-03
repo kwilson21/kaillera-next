@@ -75,8 +75,9 @@ int main(void) {
 
   int32_t *upload = kn_neural_predictor_buffer();
   memcpy(upload, weights, sizeof(weights));
-  assert(kn_configure_neural_predictor(&eng_a.neural_predictor, KN_NEURAL_WEIGHT_WORDS) == 1);
-  assert(kn_rb_load_neural_weights(&eng_b, weights, KN_NEURAL_WEIGHT_WORDS));
+  /* Verify explicit helper on eng_a AND exact 1-arg WASM ABI targeting auto-bound active eng_b. */
+  assert(kn_configure_neural_predictor_for(&eng_a.neural_predictor, KN_NEURAL_WEIGHT_WORDS) == 1);
+  assert(kn_configure_neural_predictor(KN_NEURAL_WEIGHT_WORDS) == 1);
   assert(kn_neural_predictor_has_weights(&eng_a.neural_predictor));
   assert(kn_neural_predictor_has_weights(&eng_b.neural_predictor));
 
