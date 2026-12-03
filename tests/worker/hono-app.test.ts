@@ -54,10 +54,15 @@ function setupApp(opts: { readonly cfPrimaryFail?: boolean } = {}) {
   const harness = createLocalWorkerHarness(SIGN_SECRET, { nowMs: () => clockMs });
   const baseBrokerCfg = {
     primaryProvider: 'cloudflare-realtime' as const,
-    cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1/apps/v2-test',
+    cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
+    cfRealtimeAppId: 'v2-test-app',
+    cfRealtimeApiToken: 'cf-realtime-api-token-test',
     livekitEndpoint: 'wss://livekit.local.test',
-    signingSecret: SIGN_SECRET,
+    livekitApiKey: 'lk-test-api-key',
+    livekitApiSecret: 'lk-test-api-secret-at-least-32-bytes!!',
     nowSec: () => Math.floor(clockMs / 1000),
+    fetchFn: async () =>
+      Response.json({ sessionId: 'cf-sess-12345', token: 'cf-tok-header.cf-tok-payload' }, { status: 200 }),
   };
   const brokerCfg: SfuBrokerConfig = opts.cfPrimaryFail
     ? {
@@ -77,6 +82,7 @@ function setupApp(opts: { readonly cfPrimaryFail?: boolean } = {}) {
     rooms: harness.roomAdapter,
     lobby: harness.lobbyAdapter,
     sfuBroker,
+    krecBucket: harness.krecBucket,
     allowedWsOrigins: ['https://kaillera-next.thesuperhuman.us'],
     nowMs: () => clockMs,
     adminMaxFailures: 2,
@@ -168,17 +174,40 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
   });
 
   it('issues scoped SFU credentials (CF Realtime primary, LiveKit secondary + failover) with strict D8 permissions', async () => {
-    const { app } = setupApp();
+    const { app, harness } = setupApp();
     await app.request('https://worker.test/api/v2/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ roomId: 'SFU01', roomName: 'SFU Room', mode: 'streaming' }),
     });
+    const roomCtrl = harness.rooms.get('SFU01')!;
+    const hostJoin = await roomCtrl.handleWsMessage('c-host', {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid: 'p-host',
+      name: 'Host',
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    });
+    assert.equal(hostJoin.ok, true);
+    const hostToken = String(hostJoin.reply.reconnectToken);
+
+    const specJoin = await roomCtrl.handleWsMessage('c-spec', {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid: 'p-spec',
+      name: 'Watcher',
+      role: 'spectator',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    });
+    assert.equal(specJoin.ok, true);
 
     const hostRes = await app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roomId: 'SFU01', attemptId: 1, slot: 0, role: 'host' }),
+      body: JSON.stringify({ roomId: 'SFU01', reconnectToken: hostToken }),
     });
     assert.equal(hostRes.status, 200);
     const hostGrant = SfuGrantResponseSchema.parse(await hostRes.json());
@@ -187,15 +216,13 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     assert.equal(hostGrant.canSendInputs, true);
     assert.ok(hostGrant.token.includes('.'));
 
-    // Spectator strictly cannot publish media or send inputs; explicit LiveKit secondary works
+    // Spectator strictly cannot publish media or send inputs; explicit LiveKit secondary issues HS256 JWT
     const specRes = await app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         roomId: 'SFU01',
-        attemptId: 1,
-        slot: 0,
-        role: 'spectator',
+        spectatorPid: 'p-spec',
         preferredProvider: 'livekit',
       }),
     });
@@ -204,6 +231,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     assert.equal(specGrant.provider, 'livekit');
     assert.equal(specGrant.canPublishMedia, false);
     assert.equal(specGrant.canSendInputs, false);
+    assert.equal(specGrant.token.split('.').length, 3);
 
     // Automatic failover to LiveKit when CF Realtime primary fails
     const failover = setupApp({ cfPrimaryFail: true });
@@ -212,15 +240,37 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ roomId: 'SFU02', roomName: 'Failover', mode: 'rollback' }),
     });
+    const fbRoom = failover.harness.rooms.get('SFU02')!;
+    await fbRoom.handleWsMessage('c1', {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid: 'p1',
+      name: 'Alice',
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    });
+    const p2Join = await fbRoom.handleWsMessage('c2', {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid: 'p2',
+      name: 'Bob',
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    });
+    const p2Token = String(p2Join.reply.reconnectToken);
     const fbRes = await failover.app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roomId: 'SFU02', attemptId: 0, slot: 1, role: 'player' }),
+      body: JSON.stringify({ roomId: 'SFU02', reconnectToken: p2Token }),
     });
     assert.equal(fbRes.status, 200);
     const fbGrant = SfuGrantResponseSchema.parse(await fbRes.json());
     assert.equal(fbGrant.provider, 'livekit');
+    assert.equal(fbGrant.canPublishMedia, false);
     assert.equal(fbGrant.canSendInputs, true);
+    assert.equal(fbGrant.slot, 1);
   });
 
   it('issues idempotent HMAC upload tokens enforcing D15 3-lifecycle rules and D17 seat/attempt scoping', async () => {
@@ -228,7 +278,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     await app.request('https://worker.test/api/v2/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roomId: 'UPL01', roomName: 'Upload Room', mode: 'rollback' }),
+      body: JSON.stringify({ roomId: 'UPL01', roomName: 'Upload Room', mode: 'rollback', captureAllowed: true }),
     });
     const roomCtrl = harness.rooms.get('UPL01')!;
     const join = await roomCtrl.handleWsMessage('c1', {
@@ -241,6 +291,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       capabilities: [],
     });
     assert.equal(join.ok, true);
+    const reconnectToken = String(join.reply.reconnectToken);
     const start = await roomCtrl.handleWsMessage('c1', {
       type: 'start-attempt',
       mode: 'rollback',
@@ -270,6 +321,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         roomId: 'UPL01',
+        reconnectToken,
         slot: 0,
         seatGeneration: 1,
         idempotencyKey: 'idem-diag-001',
@@ -284,6 +336,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     // diagnostics WITH mismatch -> 200 HMAC-signed token + idempotent retry returns identical token
     const diagPayload = JSON.stringify({
       roomId: 'UPL01',
+      reconnectToken,
       slot: 0,
       seatGeneration: 1,
       idempotencyKey: 'idem-diag-002',
@@ -304,6 +357,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     assert.equal(tok1.sessionSaveKey, `diagnostics/session-saves/${SHA}.bin.gz`);
     const verified = await verifyUploadToken(tok1.token, SIGN_SECRET, 1_700_000_000);
     assert.equal(verified?.idempotencyKey, 'idem-diag-002');
+    assert.equal(verified?.r2Key, 'diagnostics/match-upl-1/1/krec.gz');
 
     // Idempotent retry returns exact same token
     const ok2 = await app.request('https://worker.test/api/v2/uploads/token', {
@@ -321,6 +375,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         roomId: 'UPL01',
+        reconnectToken,
         slot: 0,
         seatGeneration: 1,
         idempotencyKey: 'idem-diag-002',
@@ -338,6 +393,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         roomId: 'UPL01',
+        reconnectToken,
         slot: 0,
         seatGeneration: 99,
         idempotencyKey: 'idem-diag-003',

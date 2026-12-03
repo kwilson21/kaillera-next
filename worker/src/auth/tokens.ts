@@ -31,6 +31,7 @@ const UploadClaimsSchema = z
     slot: z.number().int().min(0).max(3),
     artifactKind: z.enum(['session-log', 'screenshot', 'og-preview', 'diagnostics', 'training', 'shared']),
     lifecycle: KrecLifecycleSchema.optional(),
+    r2Key: z.string().min(1).max(256).optional(),
     idempotencyKey: z.string().min(8).max(128),
     maxBytes: z
       .number()

@@ -1,54 +1,45 @@
-import { ClientWsMessageSchema, type ClientWsMessage, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import type { ClientWsMessage, RoomView } from '../../../shared/protocol/room-schemas.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
-import { issueReconnectToken, verifyReconnectToken } from '../auth/tokens.ts';
+import { issueReconnectToken } from '../auth/tokens.ts';
 import { RoomDomain } from '../domain/room-state.ts';
-import { parseStrictJson, validationErrorResponse } from '../http/zod-middleware.ts';
 import { migrateDoStorage } from './do-migrate.ts';
 import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
 import {
-  AllocateRoomRequestSchema,
-  ValidateUploadScopeSchema,
+  collectUnbroadcastedSealRequests,
+  evaluateRoomMember,
+  evaluateUploadScope,
+  handleRoomDoHttpFetch,
+  isSocketConnectionSuperseded,
+  parseClientWsMessage,
+  validateJoinReconnectToken,
+} from './room-do-http.ts';
+import {
+  LOBBY_HEARTBEAT_INTERVAL_MS,
+  RoomAlreadyExistsError,
   computeNextRoomAlarmMs,
+  loadPersistedRoomState,
   persistRoomState,
   persistSealReportRow,
   type AllocateRoomInput,
-  type DurableObjectNamespaceLike,
   type LobbyPublisher,
   type RoomAlarmOutcome,
   type RoomBroadcastEvent,
   type RoomCloseOutcome,
   type RoomDOControllerOptions,
-  type RoomDurableObjectStateLike,
   type RoomSocketAttachment,
   type RoomWsOutcome,
-  type SealFinalizedEvent,
-  type SealRequestEvent,
   type UploadScopeCheck,
-  type WorkerWebSocketLike,
+  type UploadScopeResult,
+  type VerifyMemberInput,
+  type VerifyMemberResult,
 } from './room-do-storage.ts';
 
-export type {
-  AllocateRoomInput,
-  DurableObjectNamespaceLike,
-  LobbyPublisher,
-  RoomAlarmOutcome,
-  RoomBroadcastEvent,
-  RoomCloseOutcome,
-  RoomDOControllerOptions,
-  RoomDurableObjectStateLike,
-  RoomSocketAttachment,
-  RoomWsOutcome,
-  SealFinalizedEvent,
-  SealRequestEvent,
-  UploadScopeCheck,
-  WorkerWebSocketLike,
-};
+export { LOBBY_HEARTBEAT_INTERVAL_MS, RoomAlreadyExistsError };
+export type * from './room-do-storage.ts';
 
-/**
- * Authoritative RoomDO controller (ADR v3.1 D4, D5, D7, D17, D18).
- */
+/** Authoritative RoomDO controller (ADR v3.1 D4, D5, D7, D17, D18). */
 export class RoomDOController {
   private readonly tokenSigningSecret: string;
   private readonly sql: PortableSqlStorage | null;
@@ -62,6 +53,8 @@ export class RoomDOController {
   private roomName = '';
   private gameTitle = '';
   private migrated = false;
+  private hydrated = false;
+  private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
   private readonly activeSealBroadcasted = new Set<string>();
 
@@ -75,23 +68,76 @@ export class RoomDOController {
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
   }
 
+  ensureInitialized(): void {
+    if (!this.sql) return;
+    if (!this.migrated) {
+      migrateDoStorage(this.sql, { nowMs: this.nowMsFn });
+      this.migrated = true;
+    }
+    if (!this.hydrated) {
+      this.hydrated = true;
+      if (this.room === null) {
+        const loaded = loadPersistedRoomState(this.sql, {
+          mutantIgnoreConnectionId: this.mutantIgnoreConnectionId,
+        });
+        if (loaded) {
+          this.room = loaded.room;
+          this.roomName = loaded.roomName;
+          this.gameTitle = loaded.gameTitle;
+          this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
+          this.activeSealBroadcasted.clear();
+          for (const [slot, col] of loaded.room.activeSeals.entries()) {
+            if (col.finalizedSealFrame === null) {
+              this.activeSealBroadcasted.add(`${col.attemptId}:${slot}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
   ensureMigrated(): void {
-    if (this.migrated || !this.sql) return;
-    migrateDoStorage(this.sql, { nowMs: this.nowMsFn });
-    this.migrated = true;
+    this.ensureInitialized();
   }
 
   isAllocated(): boolean {
+    this.ensureInitialized();
     return this.room !== null;
   }
 
   getDomain(): RoomDomain | null {
+    this.ensureInitialized();
     return this.room;
   }
 
+  getAttachment(connectionId: string): RoomSocketAttachment | null {
+    return this.attachments.get(connectionId) ?? null;
+  }
+
+  /** Restore a hibernated socket attachment after DO cold wake. */
+  restoreSocketAttachment(att: RoomSocketAttachment): void {
+    this.ensureInitialized();
+    this.attachments.set(att.connectionId, att);
+    if (!this.room || !att.joined) return;
+    if (att.role === 'player' && att.slot !== null) {
+      const seat = this.room.seats[att.slot];
+      if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected) {
+        seat.connectionId = att.connectionId;
+      }
+    } else if (att.role === 'spectator' && att.pid) {
+      this.room.spectators.set(att.pid, { pid: att.pid, connectionId: att.connectionId });
+    }
+  }
+
   async allocateRoom(input: AllocateRoomInput): Promise<RoomView> {
-    this.ensureMigrated();
+    this.ensureInitialized();
     const nowMs = input.nowMs ?? this.nowMsFn();
+    if (this.room !== null) {
+      await this.handleAlarm(nowMs);
+      if (this.room.toView().state !== 'closed') {
+        throw new RoomAlreadyExistsError(input.roomId);
+      }
+    }
     const domain = new RoomDomain({
       roomId: input.roomId,
       mode: input.mode,
@@ -112,29 +158,24 @@ export class RoomDOController {
   }
 
   async getView(nowMs: number = this.nowMsFn()): Promise<RoomView | null> {
-    this.ensureMigrated();
+    this.ensureInitialized();
     if (!this.room) return null;
     await this.handleAlarm(nowMs);
     return this.room.toView();
   }
 
-  async validateUploadScope(
-    check: UploadScopeCheck,
-    nowMs: number = this.nowMsFn(),
-  ): Promise<{ readonly ok: boolean; readonly reason: string | null }> {
-    this.ensureMigrated();
+  async validateUploadScope(check: UploadScopeCheck, nowMs: number = this.nowMsFn()): Promise<UploadScopeResult> {
+    this.ensureInitialized();
     if (!this.room) return { ok: false, reason: 'Room does not exist' };
     await this.handleAlarm(nowMs);
-    if (this.room.state === 'closed') return { ok: false, reason: 'Room is closed' };
-    if (this.room.attemptId !== check.attemptId) return { ok: false, reason: 'Attempt has closed or changed' };
-    const seat = this.room.seats[check.slot];
-    if (!seat || seat.pid === null || seat.sealedAtFrame !== null) {
-      return { ok: false, reason: 'Seat is empty or sealed' };
-    }
-    if (check.seatGeneration !== undefined && seat.seatGeneration !== check.seatGeneration) {
-      return { ok: false, reason: 'Seat has been reassigned' };
-    }
-    return { ok: true, reason: null };
+    return evaluateUploadScope(this.room, check);
+  }
+
+  async verifyMember(input: VerifyMemberInput, nowMs: number = this.nowMsFn()): Promise<VerifyMemberResult> {
+    this.ensureInitialized();
+    if (!this.room) return { ok: false, reason: 'Room not found' };
+    await this.handleAlarm(nowMs);
+    return evaluateRoomMember(this.room, input);
   }
 
   async handleWsMessage(
@@ -142,10 +183,8 @@ export class RoomDOController {
     rawMessage: string | ClientWsMessage,
     nowMs: number = this.nowMsFn(),
   ): Promise<RoomWsOutcome> {
-    this.ensureMigrated();
-    if (!this.room) {
-      return this.err('ROOM_NOT_FOUND', 'Room not initialized', []);
-    }
+    this.ensureInitialized();
+    if (!this.room) return this.err('ROOM_NOT_FOUND', 'Room not initialized', []);
 
     const alarmRes = await this.handleAlarm(nowMs);
     const wakeBroadcasts: RoomBroadcastEvent[] = [...alarmRes.sealRequests];
@@ -158,24 +197,19 @@ export class RoomDOController {
       });
     }
 
-    let candidate: unknown = rawMessage;
-    if (typeof rawMessage === 'string') {
-      try {
-        candidate = JSON.parse(rawMessage);
-      } catch {
-        return this.err('BAD_JSON', 'Malformed JSON', wakeBroadcasts);
-      }
-    }
-
-    const parsed = ClientWsMessageSchema.safeParse(candidate);
-    if (!parsed.success) {
-      return this.err('BAD_MESSAGE', 'Schema validation failed', wakeBroadcasts);
-    }
+    const parsed = parseClientWsMessage(rawMessage);
+    if (!parsed.ok) return this.err(parsed.code, parsed.message, wakeBroadcasts);
 
     const msg = parsed.data;
     const room = this.room;
 
     if (msg.type === 'join') return this.handleJoin(room, connectionId, msg, nowMs, wakeBroadcasts);
+
+    const att = this.attachments.get(connectionId);
+    if (att?.joined && isSocketConnectionSuperseded(room, att)) {
+      return this.err('superseded_connection', 'Socket connection has been superseded', wakeBroadcasts);
+    }
+
     if (msg.type === 'leave') {
       const closed = await this.handleSocketClose(connectionId, nowMs);
       return {
@@ -186,9 +220,10 @@ export class RoomDOController {
       };
     }
 
-    const att = this.attachments.get(connectionId);
     if (msg.type === 'start-attempt') {
-      if (!att || att.role !== 'player') return this.err('UNAUTHORIZED', 'Player join required', wakeBroadcasts);
+      if (!att || !att.joined || att.role !== 'player') {
+        return this.err('UNAUTHORIZED', 'Player join required', wakeBroadcasts);
+      }
       const started = room.startAttempt(att.pid, msg.mode, msg.delay, msg.romSha256, msg.sessionSaveHash, nowMs);
       if (!started.ok) return this.err('START_REJECTED', started.reason ?? 'Cannot start attempt', wakeBroadcasts);
       this.activeSealBroadcasted.clear();
@@ -203,7 +238,7 @@ export class RoomDOController {
     }
 
     if (msg.type === 'seal-report') {
-      if (!att || att.role !== 'player' || att.slot === null) {
+      if (!att || !att.joined || att.role !== 'player' || att.slot === null) {
         return this.err('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
       }
       const finalized = room.submitSealReport(
@@ -239,11 +274,20 @@ export class RoomDOController {
     }
 
     if (msg.type === 'match-result') {
-      if (!att || att.role !== 'player' || att.slot === null) {
+      if (!att || !att.joined || att.role !== 'player' || att.slot === null) {
         return this.err('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
       }
       const settlement = room.reportMatchResult(msg.attemptId, att.slot, msg.winnerSlot);
-      return { ok: true, error: null, reply: { type: 'match-result-status', settlement }, broadcasts: wakeBroadcasts };
+      const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
+      if (settlement.status === 'settled' || settlement.status === 'unconfirmed-conflict') {
+        broadcasts.push({
+          type: 'match-result-settled',
+          attemptId: settlement.attemptId,
+          status: settlement.status,
+          winnerSlot: settlement.winnerSlot,
+        });
+      }
+      return { ok: true, error: null, reply: { type: 'match-result-status', settlement }, broadcasts };
     }
 
     return { ok: true, error: null, reply: { type: 'room-view', view: room.toView() }, broadcasts: wakeBroadcasts };
@@ -256,17 +300,23 @@ export class RoomDOController {
     nowMs: number,
     wakeBroadcasts: readonly RoomBroadcastEvent[],
   ): Promise<RoomWsOutcome> {
+    if (this.attachments.get(connectionId)?.joined) {
+      return this.err('already_joined', 'WebSocket connection has already joined this room', wakeBroadcasts);
+    }
+
     const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
     if (msg.role === 'spectator') {
-      room.spectators.set(msg.pid, { pid: msg.pid, connectionId });
-      room.lastActivityMs = nowMs;
-      room.roomVersion += 1;
+      const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
+      if (!specJoin.ok) {
+        return this.err(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
+      }
       this.attachments.set(connectionId, {
         connectionId,
         pid: msg.pid,
         role: 'spectator',
         slot: null,
         seatGeneration: 0,
+        joined: true,
       });
       await this.commitAndPublish(nowMs, false);
       const view = room.toView();
@@ -278,14 +328,15 @@ export class RoomDOController {
       };
     }
 
-    if (msg.reconnectToken !== undefined) {
-      const claims = await verifyReconnectToken(msg.reconnectToken, this.tokenSigningSecret, Math.floor(nowMs / 1000));
-      if (!claims || claims.roomId !== room.roomId || claims.pid !== msg.pid) {
-        return this.err('INVALID_RECONNECT_TOKEN', 'Invalid or expired reconnect token', wakeBroadcasts);
-      }
-      if (room.validateReconnectClaims(claims.pid, claims.seatGeneration, claims.attemptId) === null) {
-        return this.err('STALE_RECONNECT_TOKEN', 'Reconnect token does not match an active seat', wakeBroadcasts);
-      }
+    const tokenCheck = await validateJoinReconnectToken(
+      room,
+      msg.pid,
+      msg.reconnectToken,
+      this.tokenSigningSecret,
+      nowMs,
+    );
+    if (!tokenCheck.ok) {
+      return this.err(tokenCheck.code, tokenCheck.message, wakeBroadcasts);
     }
 
     const joined = room.joinPlayer(msg.pid, cleanName, connectionId, msg.sfuOnlyPreferred, nowMs);
@@ -300,6 +351,7 @@ export class RoomDOController {
       role: 'player',
       slot: seat.slot,
       seatGeneration: seat.seatGeneration,
+      joined: true,
     });
     const reconnectToken = await issueReconnectToken(
       {
@@ -330,10 +382,10 @@ export class RoomDOController {
   }
 
   async handleSocketClose(connectionId: string, nowMs: number = this.nowMsFn()): Promise<RoomCloseOutcome> {
-    this.ensureMigrated();
+    this.ensureInitialized();
     const att = this.attachments.get(connectionId);
     this.attachments.delete(connectionId);
-    if (!this.room || !att) {
+    if (!this.room || !att || !att.joined) {
       return { ignoredStale: true, view: this.room ? this.room.toView() : null, broadcasts: [] };
     }
 
@@ -358,53 +410,60 @@ export class RoomDOController {
   }
 
   async handleAlarm(nowMs: number = this.nowMsFn()): Promise<RoomAlarmOutcome> {
-    this.ensureMigrated();
+    this.ensureInitialized();
     if (!this.room) return { finalizedSeals: [], sealRequests: [], view: null };
 
     const prevVersion = this.room.roomVersion;
     const sweep = this.room.sweepDeadlines(nowMs);
-    const sealRequests: SealRequestEvent[] = [];
+    const sealRequests = collectUnbroadcastedSealRequests(this.room, this.activeSealBroadcasted);
 
-    for (const [slot, col] of this.room.activeSeals.entries()) {
-      const key = `${col.attemptId}:${slot}`;
-      if (col.finalizedSealFrame === null && !this.activeSealBroadcasted.has(key)) {
-        this.activeSealBroadcasted.add(key);
-        sealRequests.push({
-          type: 'seal-request',
-          attemptId: col.attemptId,
-          departedSlot: slot,
-          deadlineAtMs: col.deadlineAtMs,
-        });
-      }
-    }
+    const connectedCount =
+      this.room.seats.filter((s) => s.pid !== null && s.connected).length + this.room.spectators.size;
+    const heartbeatDue =
+      this.room.state !== 'closed' &&
+      connectedCount > 0 &&
+      nowMs - this.lastLobbyPublishMs >= LOBBY_HEARTBEAT_INTERVAL_MS;
+    const stateChanged = this.room.roomVersion !== prevVersion || sealRequests.length > 0;
+    let heartbeatPublished = false;
 
-    if (this.room.roomVersion !== prevVersion || sealRequests.length > 0) {
-      await this.commitAndPublish(nowMs, false);
+    if (stateChanged) {
+      await this.commitAndPublish(nowMs, heartbeatDue);
+      heartbeatPublished = heartbeatDue;
+    } else if (heartbeatDue) {
+      await this.pushToLobby(nowMs, true);
+      heartbeatPublished = true;
+      await this.scheduleNextDeadlineAlarm(nowMs);
     } else {
-      await this.scheduleNextDeadlineAlarm();
+      await this.scheduleNextDeadlineAlarm(nowMs);
     }
-    return { finalizedSeals: sweep.finalizedSeals, sealRequests, view: this.room.toView() };
+    return {
+      finalizedSeals: sweep.finalizedSeals,
+      sealRequests,
+      view: this.room.toView(),
+      stateChanged,
+      heartbeatPublished,
+    };
   }
 
   async republishToLobby(nowMs: number = this.nowMsFn()): Promise<UpsertRoomResult | null> {
-    this.ensureMigrated();
+    this.ensureInitialized();
     if (!this.room || !this.lobby) return null;
     return this.pushToLobby(nowMs, true);
   }
 
-  computeNextAlarmMs(): number | null {
-    return computeNextRoomAlarmMs(this.room);
+  computeNextAlarmMs(nowMs: number = this.nowMsFn()): number | null {
+    return computeNextRoomAlarmMs(this.room, nowMs, this.lastLobbyPublishMs);
   }
 
   private async commitAndPublish(nowMs: number, forceRepublish: boolean): Promise<void> {
-    if (this.sql && this.room) persistRoomState(this.sql, this.room, nowMs);
-    await this.scheduleNextDeadlineAlarm();
+    if (this.sql && this.room) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
     await this.pushToLobby(nowMs, forceRepublish);
+    await this.scheduleNextDeadlineAlarm(nowMs);
   }
 
-  private async scheduleNextDeadlineAlarm(): Promise<void> {
+  private async scheduleNextDeadlineAlarm(nowMs: number): Promise<void> {
     if (!this.storage?.setAlarm) return;
-    const nextMs = computeNextRoomAlarmMs(this.room);
+    const nextMs = computeNextRoomAlarmMs(this.room, nowMs, this.lastLobbyPublishMs);
     if (nextMs !== null) {
       // portable-deadline-reeval: all deadlines are re-evaluated on every wake in handleAlarm()
       await this.storage.setAlarm(nextMs);
@@ -414,7 +473,9 @@ export class RoomDOController {
   }
 
   private async pushToLobby(nowMs: number, forceRepublish: boolean): Promise<UpsertRoomResult | null> {
-    if (!this.room || !this.lobby) return null;
+    if (!this.room) return null;
+    this.lastLobbyPublishMs = nowMs;
+    if (!this.lobby) return null;
     const input: UpsertRoomInput = forceRepublish
       ? { view: this.room.toView(), roomName: this.roomName, gameTitle: this.gameTitle, nowMs, forceRepublish: true }
       : { view: this.room.toView(), roomName: this.roomName, gameTitle: this.gameTitle, nowMs };
@@ -426,43 +487,7 @@ export class RoomDOController {
   }
 
   async handleFetch(request: Request): Promise<Response> {
-    this.ensureMigrated();
-    const url = new URL(request.url);
-    if (request.method === 'POST' && url.pathname === '/allocate') {
-      const parsed = await parseStrictJson(request, AllocateRoomRequestSchema);
-      if (!parsed.ok) return validationErrorResponse(parsed);
-      const d = parsed.data;
-      const view = await this.allocateRoom({
-        roomId: d.roomId,
-        roomName: d.roomName,
-        mode: d.mode,
-        listed: d.listed,
-        hasPassword: d.hasPassword,
-        captureAllowed: d.captureAllowed,
-        gameId: d.gameId ?? null,
-        gameTitle: d.gameTitle ?? '',
-      });
-      return Response.json(view, { status: 201 });
-    }
-    if (request.method === 'GET' && url.pathname === '/view') {
-      const view = await this.getView();
-      return view ? Response.json(view) : Response.json({ error: 'Room not found' }, { status: 404 });
-    }
-    if (request.method === 'POST' && url.pathname === '/validate-upload') {
-      const parsed = await parseStrictJson(request, ValidateUploadScopeSchema);
-      if (!parsed.ok) return validationErrorResponse(parsed);
-      const scope: UploadScopeCheck =
-        parsed.data.seatGeneration !== undefined
-          ? { attemptId: parsed.data.attemptId, slot: parsed.data.slot, seatGeneration: parsed.data.seatGeneration }
-          : { attemptId: parsed.data.attemptId, slot: parsed.data.slot };
-      const check = await this.validateUploadScope(scope);
-      return Response.json(check, { status: check.ok ? 200 : 409 });
-    }
-    if (request.method === 'POST' && url.pathname === '/republish') {
-      const result = await this.republishToLobby();
-      return Response.json({ republished: result !== null, result });
-    }
-    return Response.json({ error: 'Not found' }, { status: 404 });
+    return handleRoomDoHttpFetch(this, request);
   }
 }
 

@@ -104,39 +104,20 @@ export class LobbyDOController {
   }> {
     this.ensureMigrated();
     this.store.pruneExpired(nowMs, this.staleTtlMs);
-    const list = this.store.toLobbyListResponse();
-    const out: Array<{
-      readonly roomId: string;
-      readonly roomName: string;
-      readonly gameTitle: string;
-      readonly roomVersion: number;
-      readonly mode: string;
-      readonly state: string;
-      readonly listed: boolean;
-      readonly hasPassword: boolean;
-      readonly playerCount: number;
-      readonly spectatorCount: number;
-      readonly updatedAtMs: number;
-    }> = [];
-    for (const item of list) {
-      if (!item.room_code) continue;
-      const entry = this.store.getEntry(item.room_code);
-      if (!entry) continue;
-      out.push({
-        roomId: entry.view.roomId,
-        roomName: entry.roomName,
-        gameTitle: entry.gameTitle,
-        roomVersion: entry.view.roomVersion,
-        mode: entry.view.mode,
-        state: entry.view.state,
-        listed: entry.view.listed,
-        hasPassword: entry.view.hasPassword,
-        playerCount: item.player_count,
-        spectatorCount: entry.view.spectatorCount,
-        updatedAtMs: entry.updatedAtMs,
-      });
-    }
-    return out;
+    const entries = this.store.listAllRooms();
+    return entries.map((entry) => ({
+      roomId: entry.view.roomId,
+      roomName: entry.roomName,
+      gameTitle: entry.gameTitle,
+      roomVersion: entry.view.roomVersion,
+      mode: entry.view.mode,
+      state: entry.view.state,
+      listed: entry.view.listed,
+      hasPassword: entry.view.hasPassword,
+      playerCount: entry.view.seats.filter((s) => s.pid !== null).length,
+      spectatorCount: entry.view.spectatorCount,
+      updatedAtMs: entry.updatedAtMs,
+    }));
   }
 
   async handleFetch(request: Request): Promise<Response> {

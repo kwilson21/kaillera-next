@@ -11,6 +11,36 @@ export interface RoomDoEnv {
   readonly LOBBY_DO?: DurableObjectNamespaceLike;
 }
 
+interface WebSocketPairLike {
+  readonly 0: WorkerWebSocketLike;
+  readonly 1: WorkerWebSocketLike;
+}
+
+type WebSocketPairCtor = new () => WebSocketPairLike;
+
+interface CfUpgradeResponseInit extends ResponseInit {
+  readonly webSocket: WorkerWebSocketLike;
+}
+
+interface CloudflareRuntimeGlobals {
+  readonly WebSocketPair?: WebSocketPairCtor;
+  readonly Response?: typeof Response;
+}
+
+function getWebSocketPairCtor(): WebSocketPairCtor | null {
+  const cfGlobal: CloudflareRuntimeGlobals = globalThis;
+  return typeof cfGlobal.WebSocketPair === 'function' ? cfGlobal.WebSocketPair : null;
+}
+
+function createWebSocketUpgradeResponse(clientSocket: WorkerWebSocketLike): Response {
+  const init: CfUpgradeResponseInit = { status: 101, webSocket: clientSocket };
+  return new Response(null, init);
+}
+
+function isRoomWebSocketPath(pathname: string): boolean {
+  return pathname === '/ws' || /^\/api\/v2\/rooms\/[^/]+\/ws$/.test(pathname);
+}
+
 /** Cloudflare Durable Object runtime wrapper for `RoomDO` (ADR v3.1 D4, D5, D7). */
 export class RoomDO {
   private readonly state: RoomDurableObjectStateLike;
@@ -21,11 +51,44 @@ export class RoomDO {
     const opts = buildRoomControllerOptions(env.TOKEN_SIGNING_SECRET ?? '', state.storage, env.LOBBY_DO);
     this.controller = new RoomDOController(opts);
     void state.blockConcurrencyWhile(async () => {
-      this.controller.ensureMigrated();
+      this.controller.ensureInitialized();
+      this.restoreHibernatedSockets();
     });
   }
 
   async fetch(request: Request): Promise<Response> {
+    this.controller.ensureInitialized();
+    const url = new URL(request.url);
+    const upgrade = request.headers.get('Upgrade');
+    if (upgrade && upgrade.toLowerCase() === 'websocket' && isRoomWebSocketPath(url.pathname)) {
+      if (!this.controller.isAllocated()) {
+        return Response.json({ error: 'Room not found' }, { status: 404 });
+      }
+      const view = await this.controller.getView();
+      if (!view || view.state === 'closed') {
+        return Response.json({ error: 'Room is closed' }, { status: 409 });
+      }
+      const PairCtor = getWebSocketPairCtor();
+      if (!PairCtor || !this.state.acceptWebSocket) {
+        return Response.json({ error: 'WebSocket hibernation runtime unavailable' }, { status: 500 });
+      }
+      const pair = new PairCtor();
+      const client = pair[0];
+      const server = pair[1];
+      const connectionId = crypto.randomUUID();
+      this.state.acceptWebSocket(server);
+      const initialAttachment = {
+        connectionId,
+        pid: '',
+        role: 'player' as const,
+        slot: null,
+        seatGeneration: 0,
+        joined: false,
+      };
+      server.serializeAttachment?.(initialAttachment);
+      this.controller.restoreSocketAttachment(initialAttachment);
+      return createWebSocketUpgradeResponse(client);
+    }
     return this.controller.handleFetch(request);
   }
 
@@ -44,21 +107,31 @@ export class RoomDO {
         }),
       );
     }
-    if (res.view) this.broadcastRaw(sockets, JSON.stringify({ type: 'room-view', view: res.view }));
+    if (res.view && (res.stateChanged || res.sealRequests.length > 0 || res.finalizedSeals.length > 0)) {
+      this.broadcastRaw(sockets, JSON.stringify({ type: 'room-view', view: res.view }));
+    }
   }
 
   async webSocketMessage(ws: WorkerWebSocketLike, message: string | ArrayBuffer): Promise<void> {
     const raw = typeof message === 'string' ? message : new TextDecoder().decode(message);
     const existing = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
+    if (existing) {
+      this.controller.restoreSocketAttachment(existing);
+    }
     const connectionId = existing?.connectionId ?? crypto.randomUUID();
     const outcome = await this.controller.handleWsMessage(connectionId, raw);
     ws.send(JSON.stringify(outcome.reply));
     if (outcome.ok && outcome.reply.type === 'joined' && ws.serializeAttachment) {
-      const slot = typeof outcome.reply.slot === 'number' ? outcome.reply.slot : null;
-      const seatGeneration = typeof outcome.reply.seatGeneration === 'number' ? outcome.reply.seatGeneration : 0;
-      const role = outcome.reply.role === 'spectator' ? 'spectator' : 'player';
-      const pid = slot !== null ? (this.controller.getDomain()?.seats[slot]?.pid ?? '') : '';
-      ws.serializeAttachment({ connectionId, pid, role, slot, seatGeneration });
+      const updated = this.controller.getAttachment(connectionId);
+      if (updated) {
+        ws.serializeAttachment(updated);
+      } else {
+        const slot = typeof outcome.reply.slot === 'number' ? outcome.reply.slot : null;
+        const seatGeneration = typeof outcome.reply.seatGeneration === 'number' ? outcome.reply.seatGeneration : 0;
+        const role = outcome.reply.role === 'spectator' ? 'spectator' : 'player';
+        const pid = slot !== null ? (this.controller.getDomain()?.seats[slot]?.pid ?? '') : '';
+        ws.serializeAttachment({ connectionId, pid, role, slot, seatGeneration, joined: true });
+      }
     }
     const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
     for (const event of outcome.broadcasts) this.broadcastRaw(sockets, JSON.stringify(event));
@@ -67,9 +140,20 @@ export class RoomDO {
   async webSocketClose(ws: WorkerWebSocketLike, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
     const existing = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
     if (!existing) return;
+    this.controller.restoreSocketAttachment(existing);
     const outcome = await this.controller.handleSocketClose(existing.connectionId);
     const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
     for (const event of outcome.broadcasts) this.broadcastRaw(sockets, JSON.stringify(event));
+  }
+
+  private restoreHibernatedSockets(): void {
+    if (!this.state.getWebSockets) return;
+    for (const sock of this.state.getWebSockets()) {
+      const att = sock.deserializeAttachment ? sock.deserializeAttachment() : null;
+      if (att) {
+        this.controller.restoreSocketAttachment(att);
+      }
+    }
   }
 
   private broadcastRaw(sockets: readonly WorkerWebSocketLike[], payload: string): void {

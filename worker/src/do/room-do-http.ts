@@ -1,0 +1,255 @@
+import { ClientWsMessageSchema, type ClientWsMessage, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import { verifyReconnectToken } from '../auth/tokens.ts';
+import type { RoomDomain } from '../domain/room-state.ts';
+import { parseStrictJson, validationErrorResponse } from '../http/zod-middleware.ts';
+import type { UpsertRoomResult } from './lobby-view-store.ts';
+import {
+  AllocateRoomRequestSchema,
+  RoomAlreadyExistsError,
+  ValidateUploadScopeSchema,
+  VerifyMemberRequestSchema,
+  type AllocateRoomInput,
+  type RoomSocketAttachment,
+  type SealRequestEvent,
+  type UploadScopeCheck,
+  type UploadScopeResult,
+  type VerifyMemberInput,
+  type VerifyMemberResult,
+} from './room-do-storage.ts';
+
+export function parseClientWsMessage(
+  rawMessage: string | ClientWsMessage,
+):
+  | { readonly ok: true; readonly data: ClientWsMessage }
+  | { readonly ok: false; readonly code: string; readonly message: string } {
+  let candidate: unknown = rawMessage;
+  if (typeof rawMessage === 'string') {
+    try {
+      candidate = JSON.parse(rawMessage);
+    } catch {
+      return { ok: false, code: 'BAD_JSON', message: 'Malformed JSON' };
+    }
+  }
+  const parsed = ClientWsMessageSchema.safeParse(candidate);
+  if (!parsed.success) return { ok: false, code: 'BAD_MESSAGE', message: 'Schema validation failed' };
+  return { ok: true, data: parsed.data };
+}
+
+export function collectUnbroadcastedSealRequests(
+  room: RoomDomain,
+  activeSealBroadcasted: Set<string>,
+): SealRequestEvent[] {
+  const sealRequests: SealRequestEvent[] = [];
+  for (const [slot, col] of room.activeSeals.entries()) {
+    const key = `${col.attemptId}:${slot}`;
+    if (col.finalizedSealFrame === null && !activeSealBroadcasted.has(key)) {
+      activeSealBroadcasted.add(key);
+      sealRequests.push({
+        type: 'seal-request',
+        attemptId: col.attemptId,
+        departedSlot: slot,
+        deadlineAtMs: col.deadlineAtMs,
+      });
+    }
+  }
+  return sealRequests;
+}
+
+export function isSocketConnectionSuperseded(room: RoomDomain, att: RoomSocketAttachment): boolean {
+  if (att.role === 'spectator') {
+    const spec = room.spectators.get(att.pid);
+    return !spec || spec.connectionId !== att.connectionId;
+  }
+  if (att.slot === null) return true;
+  const seat = room.seats[att.slot];
+  return (
+    !seat ||
+    seat.pid !== att.pid ||
+    seat.seatGeneration !== att.seatGeneration ||
+    seat.connectionId !== att.connectionId
+  );
+}
+
+export async function validateJoinReconnectToken(
+  room: RoomDomain,
+  pid: string,
+  reconnectToken: string | undefined,
+  tokenSigningSecret: string,
+  nowMs: number,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }> {
+  const existingSeat = room.seats.find((s) => s.pid === pid);
+  if (existingSeat) {
+    if (reconnectToken === undefined) {
+      return {
+        ok: false,
+        code: 'reconnect_token_required',
+        message: 'Valid reconnect token required to reclaim an occupied seat',
+      };
+    }
+    const claims = await verifyReconnectToken(reconnectToken, tokenSigningSecret, Math.floor(nowMs / 1000));
+    if (!claims || claims.roomId !== room.roomId || claims.pid !== pid) {
+      return { ok: false, code: 'INVALID_RECONNECT_TOKEN', message: 'Invalid or expired reconnect token' };
+    }
+    const matchedSlot = room.validateReconnectClaims(claims.pid, claims.seatGeneration, claims.attemptId);
+    if (matchedSlot === null || matchedSlot !== existingSeat.slot) {
+      return { ok: false, code: 'STALE_RECONNECT_TOKEN', message: 'Reconnect token does not match an active seat' };
+    }
+    return { ok: true };
+  }
+  if (reconnectToken !== undefined) {
+    const claims = await verifyReconnectToken(reconnectToken, tokenSigningSecret, Math.floor(nowMs / 1000));
+    if (!claims || claims.roomId !== room.roomId || claims.pid !== pid) {
+      return { ok: false, code: 'INVALID_RECONNECT_TOKEN', message: 'Invalid or expired reconnect token' };
+    }
+    if (room.validateReconnectClaims(claims.pid, claims.seatGeneration, claims.attemptId) === null) {
+      return { ok: false, code: 'STALE_RECONNECT_TOKEN', message: 'Reconnect token does not match an active seat' };
+    }
+  }
+  return { ok: true };
+}
+
+export interface RoomDoHttpController {
+  ensureInitialized(): void;
+  allocateRoom(input: AllocateRoomInput): Promise<RoomView>;
+  getView(): Promise<RoomView | null>;
+  validateUploadScope(check: UploadScopeCheck): Promise<UploadScopeResult>;
+  verifyMember(input: VerifyMemberInput): Promise<VerifyMemberResult>;
+  republishToLobby(): Promise<UpsertRoomResult | null>;
+}
+
+export function evaluateUploadScope(room: RoomDomain, check: UploadScopeCheck): UploadScopeResult {
+  if (room.state === 'closed') return { ok: false, reason: 'Room is closed' };
+  if (room.attemptId !== check.attemptId) return { ok: false, reason: 'Attempt has closed or changed' };
+  if (check.tokenAttemptId !== undefined && check.tokenAttemptId !== 0 && check.tokenAttemptId !== room.attemptId) {
+    return { ok: false, reason: 'Reconnect token attempt has closed or changed' };
+  }
+  const seat = room.seats.find((s) => s.pid === check.pid && s.sealedAtFrame === null);
+  if (!seat) return { ok: false, reason: 'Seat is empty or sealed' };
+  if (check.slot !== undefined && seat.slot !== check.slot) {
+    return { ok: false, reason: 'Slot does not match authenticated seat' };
+  }
+  if (seat.seatGeneration !== check.seatGeneration) {
+    return { ok: false, reason: 'Seat has been reassigned' };
+  }
+  return {
+    ok: true,
+    reason: null,
+    slot: seat.slot,
+    seatGeneration: seat.seatGeneration,
+    attemptId: room.attemptId,
+    romSha256: room.romSha256,
+    sessionSaveHash: room.sessionSaveHash,
+    captureAllowed: room.captureAllowed,
+  };
+}
+
+export function evaluateRoomMember(room: RoomDomain, input: VerifyMemberInput): VerifyMemberResult {
+  if (room.state === 'closed') return { ok: false, reason: 'Room is closed' };
+  if (input.pid !== undefined && input.seatGeneration !== undefined) {
+    if (input.tokenAttemptId !== undefined && input.tokenAttemptId !== 0 && input.tokenAttemptId !== room.attemptId) {
+      return { ok: false, reason: 'Stale attempt token' };
+    }
+    const seat = room.seats.find(
+      (s) => s.pid === input.pid && s.seatGeneration === input.seatGeneration && s.sealedAtFrame === null,
+    );
+    if (!seat) return { ok: false, reason: 'Authenticated player does not hold an active seat' };
+    return {
+      ok: true,
+      reason: null,
+      role: seat.slot === room.matchHostSlot ? 'host' : 'player',
+      slot: seat.slot,
+      attemptId: room.attemptId,
+    };
+  }
+  if (input.spectatorPid !== undefined) {
+    if (!room.spectators.has(input.spectatorPid)) {
+      return { ok: false, reason: 'Not a member of this room' };
+    }
+    return { ok: true, reason: null, role: 'spectator', slot: 0, attemptId: room.attemptId };
+  }
+  return { ok: false, reason: 'Membership credentials required' };
+}
+
+interface MutableUploadScopeCheck {
+  pid: string;
+  seatGeneration: number;
+  attemptId: number;
+  tokenAttemptId?: number;
+  slot?: number;
+}
+
+interface MutableVerifyMemberInput {
+  pid?: string;
+  seatGeneration?: number;
+  tokenAttemptId?: number;
+  spectatorPid?: string;
+}
+
+export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, request: Request): Promise<Response> {
+  controller.ensureInitialized();
+  const url = new URL(request.url);
+
+  if (request.method === 'POST' && url.pathname === '/allocate') {
+    const parsed = await parseStrictJson(request, AllocateRoomRequestSchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    const d = parsed.data;
+    try {
+      const view = await controller.allocateRoom({
+        roomId: d.roomId,
+        roomName: d.roomName,
+        mode: d.mode,
+        listed: d.listed,
+        hasPassword: d.hasPassword,
+        captureAllowed: d.captureAllowed,
+        gameId: d.gameId ?? null,
+        gameTitle: d.gameTitle ?? '',
+      });
+      return Response.json(view, { status: 201 });
+    } catch (err) {
+      if (err instanceof RoomAlreadyExistsError) {
+        return Response.json({ error: err.code }, { status: 409 });
+      }
+      throw err;
+    }
+  }
+
+  if (request.method === 'GET' && url.pathname === '/view') {
+    const view = await controller.getView();
+    return view ? Response.json(view) : Response.json({ error: 'Room not found' }, { status: 404 });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/validate-upload') {
+    const parsed = await parseStrictJson(request, ValidateUploadScopeSchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    const d = parsed.data;
+    const scope: MutableUploadScopeCheck = {
+      pid: d.pid,
+      seatGeneration: d.seatGeneration,
+      attemptId: d.attemptId,
+    };
+    if (d.tokenAttemptId !== undefined) scope.tokenAttemptId = d.tokenAttemptId;
+    if (d.slot !== undefined) scope.slot = d.slot;
+    const check = await controller.validateUploadScope(scope);
+    return Response.json(check, { status: check.ok ? 200 : 409 });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/verify-member') {
+    const parsed = await parseStrictJson(request, VerifyMemberRequestSchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    const d = parsed.data;
+    const input: MutableVerifyMemberInput = {};
+    if (d.pid !== undefined) input.pid = d.pid;
+    if (d.seatGeneration !== undefined) input.seatGeneration = d.seatGeneration;
+    if (d.tokenAttemptId !== undefined) input.tokenAttemptId = d.tokenAttemptId;
+    if (d.spectatorPid !== undefined) input.spectatorPid = d.spectatorPid;
+    const res = await controller.verifyMember(input);
+    return Response.json(res, { status: res.ok ? 200 : 403 });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/republish') {
+    const result = await controller.republishToLobby();
+    return Response.json({ republished: result !== null, result });
+  }
+
+  return Response.json({ error: 'Not found' }, { status: 404 });
+}

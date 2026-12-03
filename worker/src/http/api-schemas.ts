@@ -1,9 +1,16 @@
 import { z } from 'zod';
 import { KrecHeaderSchema } from '../../../shared/protocol/krec-schemas.ts';
 import { GameModeSchema, RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
-import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
-import type { AllocateRoomInput, UploadScopeCheck } from '../do/room-do-storage.ts';
+import type { R2BucketLike } from '../cron/cf-adapters.ts';
 import type { LobbyDOController } from '../do/lobby-do.ts';
+import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
+import type {
+  AllocateRoomInput,
+  UploadScopeCheck,
+  UploadScopeResult,
+  VerifyMemberInput,
+  VerifyMemberResult,
+} from '../do/room-do-storage.ts';
 import type { RoomDOController } from '../do/room-do.ts';
 import type { SfuProviderKind } from '../sfu/provider.ts';
 
@@ -23,9 +30,8 @@ export const CreateRoomBodySchema = z
 export const SfuCredentialsBodySchema = z
   .object({
     roomId: RoomIdSchema,
-    attemptId: z.number().int().min(0),
-    slot: z.number().int().min(0).max(3),
-    role: z.enum(['host', 'player', 'streaming-guest', 'spectator']),
+    reconnectToken: z.string().min(1).max(512).optional(),
+    spectatorPid: z.string().min(1).max(64).optional(),
     preferredProvider: z.enum(['cloudflare-realtime', 'livekit']).optional(),
   })
   .strict();
@@ -33,7 +39,8 @@ export const SfuCredentialsBodySchema = z
 export const UploadTokenBodySchema = z
   .object({
     roomId: RoomIdSchema,
-    slot: z.number().int().min(0).max(3),
+    reconnectToken: z.string().min(1).max(512).optional(),
+    slot: z.number().int().min(0).max(3).optional(),
     seatGeneration: z.number().int().min(1).optional(),
     idempotencyKey: z.string().min(8).max(128),
     maxBytes: z
@@ -62,10 +69,8 @@ export interface IssuedUploadRecord {
 export interface RoomDirectoryAdapter {
   allocateRoom(input: AllocateRoomInput): Promise<RoomView>;
   getRoomView(roomId: string): Promise<RoomView | null>;
-  validateUploadScope(
-    roomId: string,
-    check: UploadScopeCheck,
-  ): Promise<{ readonly ok: boolean; readonly reason: string | null }>;
+  validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult>;
+  verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
   upgradeWebSocket(roomId: string, request: Request): Promise<Response>;
 }
 
@@ -89,11 +94,23 @@ export interface LobbyDirectoryAdapter {
   getEntry?(roomId: string): LobbyRoomEntry | null;
 }
 
+export interface InMemoryR2StoredObject {
+  readonly bytes: Uint8Array;
+  readonly uploadedAtMs: number;
+  readonly contentType?: string;
+  readonly customMetadata?: Record<string, string>;
+}
+
+export interface InMemoryR2Bucket extends R2BucketLike {
+  readonly objects: Map<string, InMemoryR2StoredObject>;
+}
+
 export interface LocalWorkerHarness {
   readonly lobby: LobbyDOController;
   readonly rooms: Map<string, RoomDOController>;
   readonly roomAdapter: RoomDirectoryAdapter;
   readonly lobbyAdapter: LobbyDirectoryAdapter;
+  readonly krecBucket: InMemoryR2Bucket;
 }
 
 export interface SfuEnvConfig {

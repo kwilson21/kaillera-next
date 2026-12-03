@@ -6,6 +6,25 @@ import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStateLike, DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
 
+export {
+  loadPersistedRoomState,
+  persistRoomState,
+  persistSealReportRow,
+  type HydratedRoomState,
+} from './room-do-persistence.ts';
+
+export const LOBBY_HEARTBEAT_INTERVAL_MS = 60_000;
+
+export class RoomAlreadyExistsError extends Error {
+  readonly code = 'room_already_exists' as const;
+  readonly status = 409 as const;
+
+  constructor(roomId: string) {
+    super(`Room ${roomId} already exists`);
+    this.name = 'RoomAlreadyExistsError';
+  }
+}
+
 export interface AllocateRoomInput {
   readonly roomId: string;
   readonly roomName: string;
@@ -32,10 +51,18 @@ export interface SealFinalizedEvent {
   readonly sealFrame: number;
 }
 
+export interface MatchResultSettledEvent {
+  readonly type: 'match-result-settled';
+  readonly attemptId: number;
+  readonly status: 'settled' | 'unconfirmed-conflict';
+  readonly winnerSlot: number | null;
+}
+
 export type RoomBroadcastEvent =
   | { readonly type: 'room-view'; readonly view: RoomView }
   | SealRequestEvent
-  | SealFinalizedEvent;
+  | SealFinalizedEvent
+  | MatchResultSettledEvent;
 
 export interface RoomWsOutcome {
   readonly ok: boolean;
@@ -54,12 +81,42 @@ export interface RoomAlarmOutcome {
   readonly finalizedSeals: readonly FinalizedSeal[];
   readonly sealRequests: readonly SealRequestEvent[];
   readonly view: RoomView | null;
+  readonly stateChanged?: boolean;
+  readonly heartbeatPublished?: boolean;
 }
 
 export interface UploadScopeCheck {
+  readonly pid: string;
+  readonly seatGeneration: number;
   readonly attemptId: number;
-  readonly slot: number;
+  readonly tokenAttemptId?: number;
+  readonly slot?: number;
+}
+
+export interface UploadScopeResult {
+  readonly ok: boolean;
+  readonly reason: string | null;
+  readonly slot?: number;
   readonly seatGeneration?: number;
+  readonly attemptId?: number;
+  readonly romSha256?: string | null;
+  readonly sessionSaveHash?: string | null;
+  readonly captureAllowed?: boolean;
+}
+
+export interface VerifyMemberInput {
+  readonly pid?: string;
+  readonly seatGeneration?: number;
+  readonly tokenAttemptId?: number;
+  readonly spectatorPid?: string;
+}
+
+export interface VerifyMemberResult {
+  readonly ok: boolean;
+  readonly reason: string | null;
+  readonly role?: 'host' | 'player' | 'spectator';
+  readonly slot?: number;
+  readonly attemptId?: number;
 }
 
 export interface RoomDOControllerOptions {
@@ -88,9 +145,20 @@ export const AllocateRoomRequestSchema = z
 
 export const ValidateUploadScopeSchema = z
   .object({
+    pid: z.string().min(1).max(64),
+    seatGeneration: z.number().int().min(1),
     attemptId: z.number().int().min(0),
-    slot: z.number().int().min(0).max(3),
+    tokenAttemptId: z.number().int().min(0).optional(),
+    slot: z.number().int().min(0).max(3).optional(),
+  })
+  .strict();
+
+export const VerifyMemberRequestSchema = z
+  .object({
+    pid: z.string().min(1).max(64).optional(),
     seatGeneration: z.number().int().min(1).optional(),
+    tokenAttemptId: z.number().int().min(0).optional(),
+    spectatorPid: z.string().min(1).max(64).optional(),
   })
   .strict();
 
@@ -131,6 +199,7 @@ export interface RoomSocketAttachment {
   readonly role: 'player' | 'spectator';
   readonly slot: number | null;
   readonly seatGeneration: number;
+  readonly joined: boolean;
 }
 
 export interface WorkerWebSocketLike {
@@ -176,7 +245,11 @@ export function createNamespaceLobbyPublisher(ns: DurableObjectNamespaceLike): L
   };
 }
 
-export function computeNextRoomAlarmMs(room: RoomDomain | null): number | null {
+export function computeNextRoomAlarmMs(
+  room: RoomDomain | null,
+  nowMs: number = Date.now(),
+  lastLobbyPublishMs: number = 0,
+): number | null {
   if (!room || room.state === 'closed') return null;
   let earliest: number | null = null;
   const consider = (ts: number) => {
@@ -202,100 +275,20 @@ export function computeNextRoomAlarmMs(room: RoomDomain | null): number | null {
   }
 
   if (room.state === 'lobby' && room.ownerDisconnectedAtMs !== null) {
-    consider(room.ownerDisconnectedAtMs + LOBBY_OWNER_GRACE_S * 1000);
+    const ownerDeadline = room.ownerDisconnectedAtMs + LOBBY_OWNER_GRACE_S * 1000;
+    const hasConnectedSuccessor = room.seats.some((s) => s.pid !== null && s.connected);
+    if (ownerDeadline > nowMs || hasConnectedSuccessor) {
+      consider(ownerDeadline);
+    }
   }
 
   const connectedCount = room.seats.filter((s) => s.pid !== null && s.connected).length + room.spectators.size;
   if (connectedCount === 0) {
     consider(room.lastActivityMs + SILENT_ROOM_GRACE_S * 1000);
+  } else {
+    const baseline = lastLobbyPublishMs > 0 ? lastLobbyPublishMs : room.lastActivityMs;
+    consider(Math.max(nowMs + 1000, baseline + LOBBY_HEARTBEAT_INTERVAL_MS));
   }
 
   return earliest;
-}
-
-export function persistRoomState(sql: PortableSqlStorage, room: RoomDomain, nowMs: number): void {
-  sql.exec(
-    `INSERT INTO room_meta (
-      id, room_id, room_version, mode, listed, has_password, capture_allowed,
-      room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
-      session_save_hash, state, updated_at_ms, engine_version
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2')
-    ON CONFLICT(id) DO UPDATE SET
-      room_version = excluded.room_version,
-      mode = excluded.mode,
-      listed = excluded.listed,
-      has_password = excluded.has_password,
-      capture_allowed = excluded.capture_allowed,
-      room_owner_id = excluded.room_owner_id,
-      match_host_slot = excluded.match_host_slot,
-      attempt_id = excluded.attempt_id,
-      delay = excluded.delay,
-      game_id = excluded.game_id,
-      rom_sha256 = excluded.rom_sha256,
-      session_save_hash = excluded.session_save_hash,
-      state = excluded.state,
-      updated_at_ms = excluded.updated_at_ms`,
-    room.roomId,
-    room.roomVersion,
-    room.mode,
-    room.listed ? 1 : 0,
-    room.hasPassword ? 1 : 0,
-    room.captureAllowed ? 1 : 0,
-    room.roomOwnerId,
-    room.matchHostSlot,
-    room.attemptId,
-    room.delay,
-    room.gameId,
-    room.romSha256,
-    room.sessionSaveHash,
-    room.state,
-    nowMs,
-  );
-
-  for (const s of room.seats) {
-    sql.exec(
-      `INSERT INTO room_seats (
-        slot, pid, name, seat_generation, connected, disconnected_at_ms,
-        sfu_only_preferred, rom_ready, sealed_at_frame
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(slot) DO UPDATE SET
-        pid = excluded.pid,
-        name = excluded.name,
-        seat_generation = excluded.seat_generation,
-        connected = excluded.connected,
-        disconnected_at_ms = excluded.disconnected_at_ms,
-        sfu_only_preferred = excluded.sfu_only_preferred,
-        rom_ready = excluded.rom_ready,
-        sealed_at_frame = excluded.sealed_at_frame`,
-      s.slot,
-      s.pid,
-      s.name,
-      s.seatGeneration,
-      s.connected ? 1 : 0,
-      s.disconnectedAtMs,
-      s.sfuOnlyPreferred ? 1 : 0,
-      s.romReady ? 1 : 0,
-      s.sealedAtFrame,
-    );
-  }
-}
-
-export function persistSealReportRow(
-  sql: PortableSqlStorage,
-  attemptId: number,
-  departedSlot: number,
-  reporterSlot: number,
-  highestContiguousFrame: number,
-  nowMs: number,
-): void {
-  sql.exec(
-    `INSERT OR IGNORE INTO seal_reports (
-      attempt_id, departed_slot, reporter_slot, highest_contiguous_frame, reported_at_ms
-    ) VALUES (?, ?, ?, ?, ?)`,
-    attemptId,
-    departedSlot,
-    reporterSlot,
-    highestContiguousFrame,
-    nowMs,
-  );
 }

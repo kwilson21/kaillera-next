@@ -1,14 +1,24 @@
+import { z } from 'zod';
 import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import { AdminAuthGuard } from '../auth/admin.ts';
+import type { D1DatabaseLike, R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
 import { LobbyDOController } from '../do/lobby-do.ts';
 import {
+  RoomAlreadyExistsError,
   RoomDOController,
   type AllocateRoomInput,
   type DurableObjectNamespaceLike,
   type UploadScopeCheck,
+  type UploadScopeResult,
+  type VerifyMemberInput,
+  type VerifyMemberResult,
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import type {
   AdminRoomSummary,
+  InMemoryR2Bucket,
+  InMemoryR2StoredObject,
+  IssuedUploadRecord,
   LobbyDirectoryAdapter,
   LocalWorkerHarness,
   RoomDirectoryAdapter,
@@ -22,12 +32,15 @@ export interface WorkerAppDeps {
   readonly rooms: RoomDirectoryAdapter;
   readonly lobby: LobbyDirectoryAdapter;
   readonly sfuBroker: SfuCredentialBroker;
+  readonly krecBucket?: R2BucketLike;
   readonly allowedWsOrigins?: readonly string[];
   readonly assetsFetcher?: (request: Request) => Promise<Response>;
   readonly nowMs?: () => number;
   readonly uploadTokenTtlSec?: number;
   readonly adminMaxFailures?: number;
   readonly adminLockoutMs?: number;
+  readonly adminGuard?: AdminAuthGuard;
+  readonly uploadIdempotencyCache?: Map<string, IssuedUploadRecord>;
 }
 
 export interface CloudflareWorkerEnv {
@@ -37,10 +50,17 @@ export interface CloudflareWorkerEnv {
   readonly ENVIRONMENT?: string;
   readonly PRIMARY_SFU_PROVIDER?: string;
   readonly CF_REALTIME_ENDPOINT?: string;
+  readonly CF_REALTIME_APP_ID?: string;
+  readonly CF_REALTIME_API_TOKEN?: string;
   readonly LIVEKIT_ENDPOINT?: string;
+  readonly LIVEKIT_API_KEY?: string;
+  readonly LIVEKIT_API_SECRET?: string;
   readonly ALLOWED_WS_ORIGINS?: string;
   readonly ROOM_DO?: DurableObjectNamespaceLike;
   readonly LOBBY_DO?: DurableObjectNamespaceLike;
+  readonly DB?: D1DatabaseLike;
+  readonly KREC_BUCKET?: R2BucketLike;
+  readonly OG_PREVIEWS_BUCKET?: R2BucketLike;
   readonly ASSETS?: { fetch(request: Request): Promise<Response> };
 }
 
@@ -53,8 +73,156 @@ export interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+interface MutableR2StoredObject {
+  bytes: Uint8Array;
+  uploadedAtMs: number;
+  contentType?: string;
+  customMetadata?: Record<string, string>;
+}
+
+interface MutableUploadScopeResult {
+  ok: boolean;
+  reason: string | null;
+  slot?: number;
+  seatGeneration?: number;
+  attemptId?: number;
+  romSha256?: string | null;
+  sessionSaveHash?: string | null;
+  captureAllowed?: boolean;
+}
+
+interface MutableVerifyMemberResult {
+  ok: boolean;
+  reason: string | null;
+  role: 'host' | 'player' | 'spectator';
+  slot?: number;
+  attemptId?: number;
+}
+
+interface MutableSfuBrokerConfig {
+  primaryProvider: SfuProviderKind;
+  cfRealtimeEndpoint: string;
+  cfRealtimeAppId?: string;
+  cfRealtimeApiToken?: string;
+  livekitEndpoint?: string;
+  livekitApiKey?: string;
+  livekitApiSecret?: string;
+}
+
+interface MutableWorkerAppDeps {
+  tokenSigningSecret: string;
+  ipHashSalt: string;
+  adminKey: string;
+  isProd: boolean;
+  rooms: RoomDirectoryAdapter;
+  lobby: LobbyDirectoryAdapter;
+  sfuBroker: SfuCredentialBroker;
+  adminGuard: AdminAuthGuard;
+  uploadIdempotencyCache: Map<string, IssuedUploadRecord>;
+  krecBucket?: R2BucketLike;
+  allowedWsOrigins?: readonly string[];
+  assetsFetcher?: (request: Request) => Promise<Response>;
+}
+
+const UploadScopeResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
+  slot: z.number().int().optional(),
+  seatGeneration: z.number().int().optional(),
+  attemptId: z.number().int().optional(),
+  romSha256: z.string().nullable().optional(),
+  sessionSaveHash: z.string().nullable().optional(),
+  captureAllowed: z.boolean().optional(),
+});
+
+const VerifyMemberResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
+  role: z.enum(['host', 'player', 'spectator']).optional(),
+  slot: z.number().int().optional(),
+  attemptId: z.number().int().optional(),
+});
+
+// Isolate-scoped security & idempotency state preserved across Worker `fetch()` calls.
+const isolateAdminGuards = new Map<string, AdminAuthGuard>();
+const isolateUploadIdempotencyCache = new Map<string, IssuedUploadRecord>();
+
+function getOrCreateIsolateAdminGuard(adminKey: string): AdminAuthGuard {
+  const existing = isolateAdminGuards.get(adminKey);
+  if (existing) return existing;
+  if (isolateAdminGuards.size >= 8) {
+    isolateAdminGuards.clear();
+  }
+  const created = new AdminAuthGuard(adminKey);
+  isolateAdminGuards.set(adminKey, created);
+  return created;
+}
+
+export function resetIsolateCachesForTest(): void {
+  isolateAdminGuards.clear();
+  isolateUploadIdempotencyCache.clear();
+}
+
+export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): InMemoryR2Bucket {
+  const objects = new Map<string, InMemoryR2StoredObject>();
+  return {
+    objects,
+    async get(key: string): Promise<R2ObjectLike | null> {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        uploaded: new Date(entry.uploadedAtMs),
+        size: entry.bytes.byteLength,
+        async text() {
+          return new TextDecoder().decode(entry.bytes);
+        },
+        async arrayBuffer() {
+          const copy = new Uint8Array(entry.bytes.byteLength);
+          copy.set(entry.bytes);
+          return copy.buffer;
+        },
+      };
+    },
+    async put(key: string, value: string | Uint8Array | ArrayBuffer, options?: R2PutOptionsLike): Promise<void> {
+      const bytes =
+        typeof value === 'string'
+          ? new TextEncoder().encode(value)
+          : value instanceof Uint8Array
+            ? new Uint8Array(value)
+            : new Uint8Array(value);
+      const record: MutableR2StoredObject = {
+        bytes,
+        uploadedAtMs: nowMs(),
+      };
+      if (options?.httpMetadata?.contentType) {
+        record.contentType = options.httpMetadata.contentType;
+      }
+      if (options?.customMetadata) {
+        record.customMetadata = { ...options.customMetadata };
+      }
+      objects.set(key, record);
+    },
+    async delete(keys: string | string[]): Promise<void> {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) objects.delete(k);
+    },
+    async list(options?: {
+      readonly prefix?: string;
+    }): Promise<{ readonly objects: readonly R2ObjectLike[]; readonly truncated: boolean }> {
+      const prefix = options?.prefix ?? '';
+      const matched: R2ObjectLike[] = [];
+      for (const [key, entry] of objects.entries()) {
+        if (!key.startsWith(prefix)) continue;
+        matched.push({ key, uploaded: new Date(entry.uploadedAtMs), size: entry.bytes.byteLength });
+      }
+      return { objects: matched, truncated: false };
+    },
+  };
+}
+
 /**
- * Create a portable in-memory `RoomDOController` + `LobbyDOController` harness
+ * Create a portable in-memory `RoomDOController` + `LobbyDOController` + R2 harness
  * for testing `createWorkerApp()` directly without Wrangler.
  */
 export function createLocalWorkerHarness(
@@ -64,6 +232,7 @@ export function createLocalWorkerHarness(
   const nowMs = opts.nowMs ?? (() => Date.now());
   const lobby = new LobbyDOController({ nowMs });
   const rooms = new Map<string, RoomDOController>();
+  const krecBucket = createInMemoryR2Bucket(nowMs);
 
   const getOrCreateRoom = (roomId: string): RoomDOController => {
     const existing = rooms.get(roomId);
@@ -81,10 +250,15 @@ export function createLocalWorkerHarness(
       const controller = rooms.get(roomId);
       return controller ? controller.getView() : null;
     },
-    async validateUploadScope(roomId: string, check: UploadScopeCheck) {
+    async validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult> {
       const controller = rooms.get(roomId);
       if (!controller) return { ok: false, reason: 'Room does not exist' };
       return controller.validateUploadScope(check);
+    },
+    async verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult> {
+      const controller = rooms.get(roomId);
+      if (!controller) return { ok: false, reason: 'Room not found' };
+      return controller.verifyMember(input);
     },
     async upgradeWebSocket(roomId: string, _request: Request): Promise<Response> {
       const controller = rooms.get(roomId);
@@ -108,7 +282,43 @@ export function createLocalWorkerHarness(
     },
   };
 
-  return { lobby, rooms, roomAdapter, lobbyAdapter };
+  return { lobby, rooms, roomAdapter, lobbyAdapter, krecBucket };
+}
+
+function toUploadScopeResult(parsed: z.infer<typeof UploadScopeResponseSchema>): UploadScopeResult {
+  if (!parsed.ok) return { ok: false, reason: parsed.reason ?? null };
+  const result: MutableUploadScopeResult = { ok: true, reason: null };
+  if (parsed.slot !== undefined) result.slot = parsed.slot;
+  if (parsed.seatGeneration !== undefined) result.seatGeneration = parsed.seatGeneration;
+  if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
+  if (parsed.romSha256 !== undefined) result.romSha256 = parsed.romSha256;
+  if (parsed.sessionSaveHash !== undefined) result.sessionSaveHash = parsed.sessionSaveHash;
+  if (parsed.captureAllowed !== undefined) result.captureAllowed = parsed.captureAllowed;
+  return result;
+}
+
+function toVerifyMemberResult(parsed: z.infer<typeof VerifyMemberResponseSchema>): VerifyMemberResult {
+  if (!parsed.ok) return { ok: false, reason: parsed.reason ?? null };
+  if (!parsed.role) return { ok: false, reason: 'Invalid member role from RoomDO' };
+  const result: MutableVerifyMemberResult = { ok: true, reason: null, role: parsed.role };
+  if (parsed.slot !== undefined) result.slot = parsed.slot;
+  if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
+  return result;
+}
+
+function buildSfuBrokerConfig(env: CloudflareWorkerEnv): SfuBrokerConfig {
+  const primaryProvider: SfuProviderKind = env.PRIMARY_SFU_PROVIDER === 'livekit' ? 'livekit' : 'cloudflare-realtime';
+  const cfRealtimeEndpoint = env.CF_REALTIME_ENDPOINT ?? 'https://rtc.live.cloudflare.com/v1';
+  const cfg: MutableSfuBrokerConfig = {
+    primaryProvider,
+    cfRealtimeEndpoint,
+  };
+  if (env.CF_REALTIME_APP_ID) cfg.cfRealtimeAppId = env.CF_REALTIME_APP_ID;
+  if (env.CF_REALTIME_API_TOKEN) cfg.cfRealtimeApiToken = env.CF_REALTIME_API_TOKEN;
+  if (env.LIVEKIT_ENDPOINT) cfg.livekitEndpoint = env.LIVEKIT_ENDPOINT;
+  if (env.LIVEKIT_API_KEY) cfg.livekitApiKey = env.LIVEKIT_API_KEY;
+  if (env.LIVEKIT_API_SECRET) cfg.livekitApiSecret = env.LIVEKIT_API_SECRET;
+  return cfg;
 }
 
 export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
@@ -119,13 +329,21 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     async allocateRoom(input: AllocateRoomInput): Promise<RoomView> {
       if (!roomNs) throw new Error('ROOM_DO binding not configured');
       const stub = roomNs.get(roomNs.idFromName(input.roomId));
+      // Strip optional local `nowMs` before wire serialization so strict RoomDO schema uses authoritative DO clock.
+      const { nowMs: _ignoredNowMs, ...wirePayload } = input;
       const resp = await stub.fetch(
         new Request('https://room.internal/allocate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
+          body: JSON.stringify(wirePayload),
         }),
       );
+      if (resp.status === 409) {
+        throw new RoomAlreadyExistsError(input.roomId);
+      }
+      if (!resp.ok) {
+        throw new Error(`RoomDO /allocate failed with HTTP ${resp.status}`);
+      }
       return RoomViewSchema.parse(await resp.json());
     },
     async getRoomView(roomId: string): Promise<RoomView | null> {
@@ -135,7 +353,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
       if (resp.status === 404) return null;
       return RoomViewSchema.parse(await resp.json());
     },
-    async validateUploadScope(roomId: string, check: UploadScopeCheck) {
+    async validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
       const stub = roomNs.get(roomNs.idFromName(roomId));
       const resp = await stub.fetch(
@@ -145,13 +363,21 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
           body: JSON.stringify(check),
         }),
       );
-      const body = await resp.json();
-      if (typeof body === 'object' && body !== null && 'ok' in body) {
-        const ok = body.ok === true;
-        const reason = 'reason' in body && typeof body.reason === 'string' ? body.reason : null;
-        return { ok, reason };
-      }
-      return { ok: false, reason: 'Invalid RoomDO response' };
+      const parsed = UploadScopeResponseSchema.safeParse(await resp.json());
+      return parsed.success ? toUploadScopeResult(parsed.data) : { ok: false, reason: 'Invalid RoomDO response' };
+    },
+    async verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult> {
+      if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
+      const stub = roomNs.get(roomNs.idFromName(roomId));
+      const resp = await stub.fetch(
+        new Request('https://room.internal/verify-member', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        }),
+      );
+      const parsed = VerifyMemberResponseSchema.safeParse(await resp.json());
+      return parsed.success ? toVerifyMemberResult(parsed.data) : { ok: false, reason: 'Invalid RoomDO response' };
     },
     async upgradeWebSocket(roomId: string, request: Request): Promise<Response> {
       if (!roomNs) return Response.json({ error: 'ROOM_DO binding not configured' }, { status: 503 });
@@ -179,23 +405,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     },
   };
 
-  const primaryProvider: SfuProviderKind = env.PRIMARY_SFU_PROVIDER === 'livekit' ? 'livekit' : 'cloudflare-realtime';
-  const tokenSigningSecret = env.TOKEN_SIGNING_SECRET ?? '';
-  const cfRealtimeEndpoint = env.CF_REALTIME_ENDPOINT ?? 'https://rtc.live.cloudflare.com/v1/apps/default';
-  const brokerCfg: SfuBrokerConfig = env.LIVEKIT_ENDPOINT
-    ? {
-        primaryProvider,
-        cfRealtimeEndpoint,
-        livekitEndpoint: env.LIVEKIT_ENDPOINT,
-        signingSecret: tokenSigningSecret,
-      }
-    : {
-        primaryProvider,
-        cfRealtimeEndpoint,
-        signingSecret: tokenSigningSecret,
-      };
-  const sfuBroker = new SfuCredentialBroker(brokerCfg);
-
+  const sfuBroker = new SfuCredentialBroker(buildSfuBrokerConfig(env));
   const allowedWsOrigins: string[] = [];
   if (env.ALLOWED_WS_ORIGINS) {
     for (const part of env.ALLOWED_WS_ORIGINS.split(',')) {
@@ -204,24 +414,24 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     }
   }
 
+  // Fail closed by default unless explicitly running in local `development` or `test`.
+  const isProd = env.ENVIRONMENT !== 'development' && env.ENVIRONMENT !== 'test';
+  const adminKey = env.ADMIN_KEY ?? '';
   const assets = env.ASSETS;
-  const base = {
-    tokenSigningSecret,
+
+  const deps: MutableWorkerAppDeps = {
+    tokenSigningSecret: env.TOKEN_SIGNING_SECRET ?? '',
     ipHashSalt: env.IP_HASH_SALT ?? '',
-    adminKey: env.ADMIN_KEY ?? '',
-    isProd: env.ENVIRONMENT === 'production',
+    adminKey,
+    isProd,
     rooms,
     lobby,
     sfuBroker,
+    adminGuard: getOrCreateIsolateAdminGuard(adminKey),
+    uploadIdempotencyCache: isolateUploadIdempotencyCache,
   };
-  if (allowedWsOrigins.length > 0 && assets) {
-    return { ...base, allowedWsOrigins, assetsFetcher: (req: Request) => assets.fetch(req) };
-  }
-  if (allowedWsOrigins.length > 0) {
-    return { ...base, allowedWsOrigins };
-  }
-  if (assets) {
-    return { ...base, assetsFetcher: (req: Request) => assets.fetch(req) };
-  }
-  return base;
+  if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
+  if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;
+  if (assets) deps.assetsFetcher = (req: Request) => assets.fetch(req);
+  return deps;
 }

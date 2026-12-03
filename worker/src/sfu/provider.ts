@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /**
  * D7 & D8 Server-Side SFU Session Adapter (Cloudflare Realtime SFU + OpenOrange LiveKit).
  * Selected via `SFU_PROVIDER` (`cloudflare-realtime` | `livekit`).
@@ -67,10 +69,15 @@ export type SfuProviderIssuer = (
 export interface SfuBrokerConfig {
   readonly primaryProvider?: SfuProviderKind;
   readonly cfRealtimeEndpoint: string;
+  readonly cfRealtimeAppId?: string;
+  readonly cfRealtimeApiToken?: string;
   readonly livekitEndpoint?: string;
-  readonly signingSecret: string;
+  readonly livekitApiKey?: string;
+  readonly livekitApiSecret?: string;
+  readonly signingSecret?: string;
   readonly ttlSeconds?: number;
   readonly nowSec?: () => number;
+  readonly fetchFn?: typeof fetch;
   readonly cfRealtimeIssuer?: SfuProviderIssuer;
   readonly livekitIssuer?: SfuProviderIssuer;
 }
@@ -88,60 +95,101 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 }
 
-async function signScopedSfuToken(
-  provider: SfuProviderKind,
-  req: SfuRoleRequest,
-  perms: SfuPermissions,
-  expSec: number,
-  secret: string,
-): Promise<string> {
-  const payload = JSON.stringify({
-    provider,
-    roomId: req.roomId,
-    attemptId: req.attemptId,
-    slot: req.slot,
-    role: req.role,
-    canPublishMedia: perms.canPublishMedia,
-    canSendInputs: perms.canSendInputs,
-    exp: expSec,
-  });
-  const payloadB64 = toBase64Url(new TextEncoder().encode(payload));
+export interface LiveKitJwtInput {
+  readonly apiKey: string;
+  readonly apiSecret: string;
+  readonly req: SfuRoleRequest;
+  readonly perms: SfuPermissions;
+  readonly nowSec: number;
+  readonly expSec: number;
+}
+
+/**
+ * Standard LiveKit HS256 JWT (RFC 7519) with strict `video` room grants.
+ */
+export async function signLiveKitJwt(input: LiveKitJwtInput): Promise<string> {
+  const enc = new TextEncoder();
+  const headerB64 = toBase64Url(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const identity = `${input.req.roomId}:${input.req.attemptId}:${input.req.slot}:${input.req.role}`;
+  const payload = {
+    iss: input.apiKey,
+    sub: identity,
+    jti: identity,
+    iat: input.nowSec,
+    nbf: input.nowSec,
+    exp: input.expSec,
+    video: {
+      room: `${input.req.roomId}:${input.req.attemptId}`,
+      roomJoin: true,
+      canPublish: input.perms.canPublishMedia,
+      canPublishData: input.perms.canSendInputs,
+      canSubscribe: true,
+    },
+  };
+  const payloadB64 = toBase64Url(enc.encode(JSON.stringify(payload)));
+  const signingInput = `${headerB64}.${payloadB64}`;
   const key = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    enc.encode(input.apiSecret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
   );
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64)));
-  return `${payloadB64}.${toBase64Url(sig)}`;
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(signingInput)));
+  return `${signingInput}.${toBase64Url(sig)}`;
 }
+
+export function buildCfRealtimeSessionUrl(endpoint: string, appId: string): string {
+  const trimmed = endpoint.replace(/\/+$/, '');
+  if (trimmed.endsWith(`/apps/${appId}`) || /\/apps\/[^/]+$/.test(trimmed)) {
+    return `${trimmed}/sessions/new`;
+  }
+  return `${trimmed}/apps/${appId}/sessions/new`;
+}
+
+const CfRealtimeSessionResponseSchema = z.object({
+  token: z.string().min(1).optional(),
+  sessionId: z.string().min(1).optional(),
+});
 
 /**
  * Scoped SFU credential broker (ADR v3.1 D7, D8):
- * - Primary: Cloudflare Realtime SFU
- * - Secondary / escape hatch: LiveKit (used when selected or on primary outage when configured)
- * - Strictly separates host / player / streaming-guest / spectator permissions
+ * - Primary: Cloudflare Realtime SFU (calls real API using CF_REALTIME_APP_ID + CF_REALTIME_API_TOKEN)
+ * - Secondary / escape hatch: LiveKit (standard HS256 JWT with LIVEKIT_API_KEY + LIVEKIT_API_SECRET)
+ * - Fails closed when provider credentials are missing; automatically fails over to LiveKit on primary failure.
  */
 export class SfuCredentialBroker {
   private readonly primaryProvider: SfuProviderKind;
   private readonly cfRealtimeEndpoint: string;
+  private readonly cfRealtimeAppId: string | null;
+  private readonly cfRealtimeApiToken: string | null;
   private readonly livekitEndpoint: string | null;
-  private readonly signingSecret: string;
+  private readonly livekitApiKey: string | null;
+  private readonly livekitApiSecret: string | null;
   private readonly ttlSeconds: number;
   private readonly nowSecFn: () => number;
+  private readonly fetchFn: typeof fetch;
   private readonly cfRealtimeIssuer: SfuProviderIssuer | null;
   private readonly livekitIssuer: SfuProviderIssuer | null;
 
   constructor(cfg: SfuBrokerConfig) {
     this.primaryProvider = cfg.primaryProvider ?? 'cloudflare-realtime';
     this.cfRealtimeEndpoint = cfg.cfRealtimeEndpoint;
-    this.livekitEndpoint = cfg.livekitEndpoint ?? null;
-    this.signingSecret = cfg.signingSecret;
+    this.cfRealtimeAppId = cfg.cfRealtimeAppId && cfg.cfRealtimeAppId.length > 0 ? cfg.cfRealtimeAppId : null;
+    this.cfRealtimeApiToken =
+      cfg.cfRealtimeApiToken && cfg.cfRealtimeApiToken.length > 0 ? cfg.cfRealtimeApiToken : null;
+    this.livekitEndpoint = cfg.livekitEndpoint && cfg.livekitEndpoint.length > 0 ? cfg.livekitEndpoint : null;
+    this.livekitApiKey = cfg.livekitApiKey && cfg.livekitApiKey.length > 0 ? cfg.livekitApiKey : null;
+    this.livekitApiSecret = cfg.livekitApiSecret && cfg.livekitApiSecret.length > 0 ? cfg.livekitApiSecret : null;
     this.ttlSeconds = cfg.ttlSeconds ?? 3600;
     this.nowSecFn = cfg.nowSec ?? (() => Math.floor(Date.now() / 1000));
+    this.fetchFn = cfg.fetchFn ?? ((input, init) => fetch(input, init));
     this.cfRealtimeIssuer = cfg.cfRealtimeIssuer ?? null;
     this.livekitIssuer = cfg.livekitIssuer ?? null;
+  }
+
+  private hasLiveKitConfigured(): boolean {
+    return Boolean(this.livekitIssuer || (this.livekitEndpoint && this.livekitApiKey && this.livekitApiSecret));
   }
 
   async issueGrant(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<SfuSessionGrant> {
@@ -151,17 +199,14 @@ export class SfuCredentialBroker {
     const chosen = opts.preferredProvider ?? this.primaryProvider;
 
     if (chosen === 'livekit') {
-      if (!this.livekitEndpoint && !this.livekitIssuer) {
-        throw new Error('LiveKit secondary SFU is not configured');
-      }
-      return this.issueLiveKit(req, perms, expSec);
+      return this.issueLiveKit(req, perms, nowSec, expSec);
     }
 
     try {
       return await this.issueCloudflareRealtime(req, perms, expSec);
     } catch (primaryErr) {
-      if (this.livekitEndpoint || this.livekitIssuer) {
-        return this.issueLiveKit(req, perms, expSec);
+      if (this.hasLiveKitConfigured()) {
+        return this.issueLiveKit(req, perms, nowSec, expSec);
       }
       throw primaryErr;
     }
@@ -176,20 +221,58 @@ export class SfuCredentialBroker {
       const issued = await this.cfRealtimeIssuer(req, perms, expSec);
       return buildSfuGrant('cloudflare-realtime', issued.endpointUrl, issued.token, req);
     }
-    const token = await signScopedSfuToken('cloudflare-realtime', req, perms, expSec, this.signingSecret);
-    return buildSfuGrant('cloudflare-realtime', this.cfRealtimeEndpoint, token, req);
+    if (!this.cfRealtimeAppId || !this.cfRealtimeApiToken) {
+      throw new Error('Cloudflare Realtime credentials (CF_REALTIME_APP_ID, CF_REALTIME_API_TOKEN) are not configured');
+    }
+    const sessionUrl = buildCfRealtimeSessionUrl(this.cfRealtimeEndpoint, this.cfRealtimeAppId);
+    const resp = await this.fetchFn(sessionUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.cfRealtimeApiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        roomId: req.roomId,
+        attemptId: req.attemptId,
+        slot: req.slot,
+        role: req.role,
+        canPublishMedia: perms.canPublishMedia,
+        canSendInputs: perms.canSendInputs,
+        expiresAtSec: expSec,
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error(`Cloudflare Realtime API error: HTTP ${resp.status}`);
+    }
+    const parsed = CfRealtimeSessionResponseSchema.safeParse(await resp.json());
+    const token = parsed.success ? (parsed.data.token ?? parsed.data.sessionId ?? null) : null;
+    if (!token) {
+      throw new Error('Cloudflare Realtime API response missing token or sessionId');
+    }
+    return buildSfuGrant('cloudflare-realtime', sessionUrl, token, req);
   }
 
-  private async issueLiveKit(req: SfuRoleRequest, perms: SfuPermissions, expSec: number): Promise<SfuSessionGrant> {
+  private async issueLiveKit(
+    req: SfuRoleRequest,
+    perms: SfuPermissions,
+    nowSec: number,
+    expSec: number,
+  ): Promise<SfuSessionGrant> {
     if (this.livekitIssuer) {
       const issued = await this.livekitIssuer(req, perms, expSec);
       return buildSfuGrant('livekit', issued.endpointUrl, issued.token, req);
     }
-    const endpoint = this.livekitEndpoint;
-    if (!endpoint) {
-      throw new Error('LiveKit secondary SFU endpoint is missing');
+    if (!this.livekitEndpoint || !this.livekitApiKey || !this.livekitApiSecret) {
+      throw new Error('LiveKit credentials (LIVEKIT_ENDPOINT, LIVEKIT_API_KEY, LIVEKIT_API_SECRET) are not configured');
     }
-    const token = await signScopedSfuToken('livekit', req, perms, expSec, this.signingSecret);
-    return buildSfuGrant('livekit', endpoint, token, req);
+    const token = await signLiveKitJwt({
+      apiKey: this.livekitApiKey,
+      apiSecret: this.livekitApiSecret,
+      req,
+      perms,
+      nowSec,
+      expSec,
+    });
+    return buildSfuGrant('livekit', this.livekitEndpoint, token, req);
   }
 }

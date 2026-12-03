@@ -1,10 +1,11 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { LobbyListResponseSchema, RoomIdSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
 import { AdminAuthGuard, isAllowedWsOrigin, sanitizeUserText } from './auth/admin.ts';
-import { assertValidSecrets, issueUploadToken } from './auth/tokens.ts';
+import { assertValidSecrets, issueUploadToken, verifyReconnectToken, verifyUploadToken } from './auth/tokens.ts';
+import { createCloudflareCronDeps } from './cron/cf-adapters.ts';
 import { dispatchScheduledCron, type CronDispatchDeps } from './cron/handlers.ts';
 import { LobbyDO, LobbyDOController } from './do/lobby-do.ts';
-import { RoomDO, RoomDOController, type UploadScopeCheck } from './do/room-do.ts';
+import { RoomAlreadyExistsError, RoomDO, RoomDOController } from './do/room-do.ts';
 import {
   CreateRoomBodySchema,
   SfuCredentialsBodySchema,
@@ -20,6 +21,7 @@ import { buildResponseHeaders } from './http/headers.ts';
 import {
   createCloudflareDeps,
   createLocalWorkerHarness,
+  resetIsolateCachesForTest,
   type CloudflareWorkerEnv,
   type ExecutionContextLike,
   type ScheduledControllerLike,
@@ -29,7 +31,7 @@ import { parseStrictJson, validationErrorResponse } from './http/zod-middleware.
 import { evaluateKrecUpload, sessionSaveObjectKey, type EvaluateKrecUploadOptions } from './r2/lifecycles.ts';
 import type { IssueSfuGrantOptions } from './sfu/provider.ts';
 
-export { LobbyDO, LobbyDOController, RoomDO, RoomDOController, createLocalWorkerHarness };
+export { LobbyDO, LobbyDOController, RoomDO, RoomDOController, createLocalWorkerHarness, resetIsolateCachesForTest };
 export type {
   CloudflareWorkerEnv,
   ExecutionContextLike,
@@ -41,6 +43,7 @@ export type {
 };
 
 function buildAdminGuard(deps: WorkerAppDeps): AdminAuthGuard {
+  if (deps.adminGuard) return deps.adminGuard;
   if (deps.adminMaxFailures !== undefined && deps.adminLockoutMs !== undefined) {
     return new AdminAuthGuard(deps.adminKey, {
       maxFailures: deps.adminMaxFailures,
@@ -56,6 +59,12 @@ function buildAdminGuard(deps: WorkerAppDeps): AdminAuthGuard {
   return new AdminAuthGuard(deps.adminKey);
 }
 
+function extractBearerToken(authHeader: string | undefined): string | null {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const tok = authHeader.slice('Bearer '.length).trim();
+  return tok.length > 0 ? tok : null;
+}
+
 interface MutableEvalKrecOptions {
   hasMismatch: boolean;
   anyContributorWithdrawn: boolean;
@@ -64,21 +73,109 @@ interface MutableEvalKrecOptions {
   segment?: string;
 }
 
-function buildEvalOptions(body: {
-  readonly hasMismatch: boolean;
-  readonly anyContributorWithdrawn: boolean;
-  readonly unresolvedFlagged?: boolean | undefined;
-  readonly receiverSlot?: number | undefined;
-  readonly segment?: string | undefined;
-}): EvaluateKrecUploadOptions {
+function buildEvalOptions(
+  body: {
+    readonly hasMismatch: boolean;
+    readonly anyContributorWithdrawn: boolean;
+    readonly unresolvedFlagged?: boolean | undefined;
+    readonly receiverSlot?: number | undefined;
+    readonly segment?: string | undefined;
+  },
+  authoritativeSlot: number,
+  lifecycle: 'diagnostics' | 'training' | 'shared',
+): EvaluateKrecUploadOptions {
   const opts: MutableEvalKrecOptions = {
     hasMismatch: body.hasMismatch,
     anyContributorWithdrawn: body.anyContributorWithdrawn,
   };
   if (body.unresolvedFlagged !== undefined) opts.unresolvedFlagged = body.unresolvedFlagged;
-  if (body.receiverSlot !== undefined) opts.receiverSlot = body.receiverSlot;
+  if (lifecycle === 'training') {
+    opts.receiverSlot = authoritativeSlot;
+  } else if (body.receiverSlot !== undefined) {
+    opts.receiverSlot = body.receiverSlot;
+  }
   if (body.segment !== undefined) opts.segment = body.segment;
   return opts;
+}
+
+function pruneExpiredUploadCache(cache: Map<string, IssuedUploadRecord>, nowSec: number): void {
+  if (cache.size < 256) return;
+  for (const [k, v] of cache.entries()) {
+    if (v.expiresAtSec <= nowSec) cache.delete(k);
+  }
+}
+
+async function handleArtifactUpload(
+  c: Context,
+  deps: WorkerAppDeps,
+  nowMs: () => number,
+  pathKeyParam: string | null,
+): Promise<Response> {
+  const rawToken = extractBearerToken(c.req.header('authorization'));
+  if (!rawToken) return c.json({ error: 'Bearer upload token required' }, 401);
+
+  const nowSec = Math.floor(nowMs() / 1000);
+  const claims = await verifyUploadToken(rawToken, deps.tokenSigningSecret, nowSec);
+  if (!claims) return c.json({ error: 'Invalid or expired upload token' }, 401);
+
+  if (!claims.r2Key || !claims.lifecycle) {
+    return c.json({ error: 'Upload token missing r2Key or lifecycle scope' }, 403);
+  }
+  if (!claims.r2Key.startsWith(`${claims.lifecycle}/`) || claims.r2Key.includes('..')) {
+    return c.json({ error: 'Invalid upload token r2Key scope' }, 403);
+  }
+  if (pathKeyParam !== null) {
+    let decodedKey: string;
+    try {
+      decodedKey = decodeURIComponent(pathKeyParam);
+    } catch {
+      return c.json({ error: 'Malformed upload key path' }, 400);
+    }
+    if (decodedKey !== claims.r2Key) {
+      return c.json({ error: 'Upload key does not match signed token' }, 403);
+    }
+  }
+  if (!deps.krecBucket) {
+    return c.json({ error: 'R2 upload bucket not configured' }, 503);
+  }
+
+  const contentLengthHeader = c.req.header('content-length');
+  if (contentLengthHeader !== undefined) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > claims.maxBytes) {
+      return c.json({ error: 'Payload exceeds upload token maxBytes' }, 413);
+    }
+  }
+
+  const rawBytes = new Uint8Array(await c.req.raw.arrayBuffer());
+  if (rawBytes.byteLength === 0) {
+    return c.json({ error: 'Empty upload payload' }, 400);
+  }
+  if (rawBytes.byteLength > claims.maxBytes) {
+    return c.json({ error: 'Payload exceeds upload token maxBytes' }, 413);
+  }
+
+  await deps.krecBucket.put(claims.r2Key, rawBytes, {
+    httpMetadata: { contentType: c.req.header('content-type') ?? 'application/gzip' },
+    customMetadata: {
+      roomId: claims.roomId,
+      matchId: claims.matchId,
+      attemptId: String(claims.attemptId),
+      slot: String(claims.slot),
+      lifecycle: claims.lifecycle,
+      idempotencyKey: claims.idempotencyKey,
+    },
+  });
+
+  return c.json(
+    {
+      ok: true,
+      objectKey: claims.r2Key,
+      sizeBytes: rawBytes.byteLength,
+      lifecycle: claims.lifecycle,
+    },
+    201,
+  );
 }
 
 /**
@@ -95,7 +192,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   const nowMs = deps.nowMs ?? (() => Date.now());
   const uploadTokenTtlSec = deps.uploadTokenTtlSec ?? 900;
   const adminGuard = buildAdminGuard(deps);
-  const uploadIdempotencyCache = new Map<string, IssuedUploadRecord>();
+  const uploadIdempotencyCache = deps.uploadIdempotencyCache ?? new Map<string, IssuedUploadRecord>();
 
   const app = new Hono();
 
@@ -125,18 +222,24 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     if (!parsed.ok) return validationErrorResponse(parsed);
     const data = parsed.data;
     const roomId = data.roomId ?? generateRoomCode();
-    const view = await deps.rooms.allocateRoom({
-      roomId,
-      roomName: sanitizeUserText(data.roomName, 64) || roomId,
-      gameId: data.gameId ?? null,
-      gameTitle: sanitizeUserText(data.gameTitle ?? '', 64),
-      mode: data.mode,
-      listed: data.listed,
-      hasPassword: data.hasPassword,
-      captureAllowed: data.captureAllowed,
-      nowMs: nowMs(),
-    });
-    return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view }, 201);
+    try {
+      const view = await deps.rooms.allocateRoom({
+        roomId,
+        roomName: sanitizeUserText(data.roomName, 64) || roomId,
+        gameId: data.gameId ?? null,
+        gameTitle: sanitizeUserText(data.gameTitle ?? '', 64),
+        mode: data.mode,
+        listed: data.listed,
+        hasPassword: data.hasPassword,
+        captureAllowed: data.captureAllowed,
+      });
+      return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view }, 201);
+    } catch (err) {
+      if (err instanceof RoomAlreadyExistsError) {
+        return c.json({ error: err.code }, 409);
+      }
+      throw err;
+    }
   });
 
   app.get('/api/v2/rooms/:roomId', async (c) => {
@@ -150,11 +253,14 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   app.get('/api/v2/rooms/:roomId/ws', async (c) => {
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
-    if (deps.allowedWsOrigins && deps.allowedWsOrigins.length > 0) {
-      const origin = c.req.header('origin') ?? null;
-      if (!isAllowedWsOrigin(origin, deps.allowedWsOrigins)) {
+    const allowedOrigins = deps.allowedWsOrigins ?? [];
+    const origin = c.req.header('origin') ?? null;
+    if (deps.isProd) {
+      if (allowedOrigins.length === 0 || !isAllowedWsOrigin(origin, allowedOrigins)) {
         return c.json({ error: 'Forbidden WebSocket origin' }, 403);
       }
+    } else if (allowedOrigins.length > 0 && !isAllowedWsOrigin(origin, allowedOrigins)) {
+      return c.json({ error: 'Forbidden WebSocket origin' }, 403);
     }
     const upgrade = c.req.header('upgrade');
     if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
@@ -167,18 +273,39 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     const parsed = await parseStrictJson(c.req.raw, SfuCredentialsBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const body = parsed.data;
-    const view = await deps.rooms.getRoomView(body.roomId);
-    if (!view) return c.json({ error: 'Room not found' }, 404);
-    if (view.state === 'closed') return c.json({ error: 'Room is closed' }, 409);
+    const nowSec = Math.floor(nowMs() / 1000);
+    const rawToken = body.reconnectToken ?? extractBearerToken(c.req.header('authorization'));
+
+    let member;
+    if (rawToken !== null) {
+      const claims = await verifyReconnectToken(rawToken, deps.tokenSigningSecret, nowSec);
+      if (!claims) return c.json({ error: 'Invalid or expired reconnectToken' }, 401);
+      if (claims.roomId !== body.roomId) return c.json({ error: 'Token roomId mismatch' }, 403);
+      member = await deps.rooms.verifyMember(body.roomId, {
+        pid: claims.pid,
+        seatGeneration: claims.seatGeneration,
+        tokenAttemptId: claims.attemptId,
+      });
+    } else if (body.spectatorPid !== undefined) {
+      member = await deps.rooms.verifyMember(body.roomId, { spectatorPid: body.spectatorPid });
+    } else {
+      return c.json({ error: 'Valid reconnectToken or room membership required' }, 401);
+    }
+
+    if (!member.ok || !member.role || member.slot === undefined || member.attemptId === undefined) {
+      if (member.reason === 'Room not found') return c.json({ error: member.reason }, 404);
+      if (member.reason === 'Room is closed' || member.reason === 'Stale attempt token') {
+        return c.json({ error: member.reason }, 409);
+      }
+      return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
+    }
 
     const grantOpts: IssueSfuGrantOptions =
-      body.preferredProvider !== undefined
-        ? { preferredProvider: body.preferredProvider, nowSec: Math.floor(nowMs() / 1000) }
-        : { nowSec: Math.floor(nowMs() / 1000) };
+      body.preferredProvider !== undefined ? { preferredProvider: body.preferredProvider, nowSec } : { nowSec };
 
     try {
       const grant = await deps.sfuBroker.issueGrant(
-        { roomId: body.roomId, attemptId: body.attemptId, slot: body.slot, role: body.role },
+        { roomId: body.roomId, attemptId: member.attemptId, slot: member.slot, role: member.role },
         grantOpts,
       );
       return c.json(grant, 200);
@@ -191,31 +318,74 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     const parsed = await parseStrictJson(c.req.raw, UploadTokenBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const body = parsed.data;
+    const nowSec = Math.floor(nowMs() / 1000);
 
-    const scopeCheck: UploadScopeCheck =
-      body.seatGeneration !== undefined
-        ? { attemptId: body.header.attemptId, slot: body.slot, seatGeneration: body.seatGeneration }
-        : { attemptId: body.header.attemptId, slot: body.slot };
-    const scope = await deps.rooms.validateUploadScope(body.roomId, scopeCheck);
-    if (!scope.ok) return c.json({ error: scope.reason ?? 'Upload scope invalid' }, 409);
+    const rawToken = body.reconnectToken ?? extractBearerToken(c.req.header('authorization'));
+    if (!rawToken) return c.json({ error: 'Valid reconnectToken required' }, 401);
 
-    const decision = evaluateKrecUpload(body.header, buildEvalOptions(body));
+    const claims = await verifyReconnectToken(rawToken, deps.tokenSigningSecret, nowSec);
+    if (!claims) return c.json({ error: 'Invalid or expired reconnectToken' }, 401);
+    if (claims.roomId !== body.roomId) return c.json({ error: 'Token roomId mismatch' }, 403);
+    if (body.seatGeneration !== undefined && body.seatGeneration !== claims.seatGeneration) {
+      return c.json({ error: 'Seat has been reassigned' }, 409);
+    }
+
+    const scope = await deps.rooms.validateUploadScope(
+      body.roomId,
+      body.slot !== undefined
+        ? {
+            pid: claims.pid,
+            seatGeneration: claims.seatGeneration,
+            attemptId: body.header.attemptId,
+            tokenAttemptId: claims.attemptId,
+            slot: body.slot,
+          }
+        : {
+            pid: claims.pid,
+            seatGeneration: claims.seatGeneration,
+            attemptId: body.header.attemptId,
+            tokenAttemptId: claims.attemptId,
+          },
+    );
+    if (!scope.ok || scope.slot === undefined || scope.seatGeneration === undefined || scope.attemptId === undefined) {
+      const status = scope.reason === 'Slot does not match authenticated seat' ? 403 : 409;
+      return c.json({ error: scope.reason ?? 'Upload scope invalid' }, status);
+    }
+
+    if (scope.romSha256 !== null && scope.romSha256 !== undefined && body.header.romSha256 !== scope.romSha256) {
+      return c.json({ error: 'ROM hash does not match active room attempt' }, 409);
+    }
+    if (body.header.lifecycle === 'training' && body.receiverSlot !== undefined && body.receiverSlot !== scope.slot) {
+      return c.json({ error: 'receiverSlot must match authenticated seat' }, 403);
+    }
+
+    const authoritativeHeader = {
+      ...body.header,
+      attemptId: scope.attemptId,
+      romSha256: scope.romSha256 ?? body.header.romSha256,
+      allPlayersConsented: body.header.allPlayersConsented && Boolean(scope.captureAllowed),
+    };
+    const decision = evaluateKrecUpload(
+      authoritativeHeader,
+      buildEvalOptions(body, scope.slot, authoritativeHeader.lifecycle),
+    );
     if (!decision.allowed || !decision.objectKey) {
       return c.json({ error: decision.reason ?? 'Upload lifecycle policy rejected request' }, 403);
     }
 
-    const cacheKey = `${body.roomId}:${body.idempotencyKey}`;
+    const cacheKey = `${body.roomId}:${claims.pid}:${body.idempotencyKey}`;
     const fingerprint = JSON.stringify({
       roomId: body.roomId,
-      matchId: body.header.matchId,
-      attemptId: body.header.attemptId,
-      slot: body.slot,
-      lifecycle: body.header.lifecycle,
+      pid: claims.pid,
+      matchId: authoritativeHeader.matchId,
+      attemptId: scope.attemptId,
+      slot: scope.slot,
+      seatGeneration: scope.seatGeneration,
+      lifecycle: authoritativeHeader.lifecycle,
       objectKey: decision.objectKey,
       maxBytes: body.maxBytes,
     });
     const existing = uploadIdempotencyCache.get(cacheKey);
-    const nowSec = Math.floor(nowMs() / 1000);
     if (existing && existing.expiresAtSec > nowSec) {
       if (existing.fingerprint !== fingerprint) {
         return c.json({ error: 'Idempotency key conflict with different upload parameters' }, 409);
@@ -232,24 +402,26 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       );
     }
 
+    pruneExpiredUploadCache(uploadIdempotencyCache, nowSec);
     const expiresAtSec = nowSec + uploadTokenTtlSec;
     const token = await issueUploadToken(
       {
         kind: 'upload',
         roomId: body.roomId,
-        matchId: body.header.matchId,
-        attemptId: body.header.attemptId,
-        slot: body.slot,
-        artifactKind: body.header.lifecycle,
-        lifecycle: body.header.lifecycle,
+        matchId: authoritativeHeader.matchId,
+        attemptId: scope.attemptId,
+        slot: scope.slot,
+        artifactKind: authoritativeHeader.lifecycle,
+        lifecycle: authoritativeHeader.lifecycle,
+        r2Key: decision.objectKey,
         idempotencyKey: body.idempotencyKey,
         maxBytes: body.maxBytes,
         exp: expiresAtSec,
       },
       deps.tokenSigningSecret,
     );
-    const sessionSaveKey = body.header.sessionSaveHash
-      ? sessionSaveObjectKey(body.header.lifecycle, body.header.sessionSaveHash)
+    const sessionSaveKey = authoritativeHeader.sessionSaveHash
+      ? sessionSaveObjectKey(authoritativeHeader.lifecycle, authoritativeHeader.sessionSaveHash)
       : null;
 
     uploadIdempotencyCache.set(cacheKey, {
@@ -266,6 +438,9 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       200,
     );
   });
+
+  app.put('/api/v2/uploads', async (c) => handleArtifactUpload(c, deps, nowMs, null));
+  app.put('/api/v2/uploads/:key{.+}', async (c) => handleArtifactUpload(c, deps, nowMs, c.req.param('key')));
 
   app.get('/api/v2/admin/rooms', async (c) => {
     const rawAuth = c.req.header('authorization') ?? null;
@@ -298,11 +473,15 @@ const workerEntry = {
 
   async scheduled(
     controller: ScheduledControllerLike,
-    _env: CloudflareWorkerEnv,
+    env: CloudflareWorkerEnv,
     ctx?: ExecutionContextLike,
     cronDeps: CronDispatchDeps = {},
   ): Promise<void> {
-    const task = dispatchScheduledCron(controller.cron, cronDeps);
+    const resolvedDeps: CronDispatchDeps = {
+      ...createCloudflareCronDeps(env, controller.scheduledTime),
+      ...cronDeps,
+    };
+    const task = dispatchScheduledCron(controller.cron, resolvedDeps);
     if (ctx) {
       ctx.waitUntil(task);
     } else {
