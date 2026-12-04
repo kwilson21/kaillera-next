@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -301,6 +301,79 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
         `${relPath} must not contain inline <script> blocks`,
       );
       assert.equal(/encore|fifo|chat-input|room-chat/i.test(html), false, `${relPath} must not include Encore UI`);
+    }
+  });
+});
+
+/** True when the stylesheet has a rule that makes `[hidden]` win over author `display` declarations. */
+function cssForcesHiddenAttribute(css: string): boolean {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const rule of stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = (rule[1] ?? '').split(',').map((sel) => sel.trim());
+    const body = rule[2] ?? '';
+    if (selectors.includes('[hidden]') && /display\s*:\s*none\s*!important/.test(body)) return true;
+  }
+  return false;
+}
+
+describe('play-v2 page shell (hidden banners, persistent stage, absolute asset URLs)', () => {
+  it('keeps [hidden] banners hidden even though .v2-notice sets display (live-site banner bug)', () => {
+    const html = readFileSync(resolve(ROOT, 'web/play/play-v2.html'), 'utf8');
+    const css = readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8');
+    for (const id of ['v2-desync-banner', 'v2-match-save-banner']) {
+      const tag = new RegExp(`<div[^>]*id="${id}"[^>]*>`).exec(html)?.[0] ?? '';
+      assert.match(tag, /class="[^"]*\bv2-notice\b/, `${id} uses .v2-notice`);
+      assert.match(tag, /\bhidden\b/, `${id} starts hidden`);
+    }
+    assert.match(
+      css,
+      /\.v2-notice\s*\{[^}]*display\s*:\s*flex/,
+      'precondition: .v2-notice sets display, which beats the UA [hidden] rule',
+    );
+    assert.equal(cssForcesHiddenAttribute(css), true, 'play-v2.css must force [hidden] to display:none !important');
+
+    // Negative control: the pre-fix stylesheet (no [hidden] override) is detected as broken.
+    const buggy = '.v2-notice { display: flex; }\n.v2-overlay[hidden] { display: none; }';
+    assert.equal(cssForcesHiddenAttribute(buggy), false);
+    assert.equal(
+      cssForcesHiddenAttribute('[hidden] { display: none; }'),
+      false,
+      'without !important a class selector still wins',
+    );
+  });
+
+  it('wraps the game canvas in a persistent #v2-stage container (the canvas is replaced on every boot)', () => {
+    const html = readFileSync(resolve(ROOT, 'web/play/play-v2.html'), 'utf8');
+    assert.match(html, /<div id="v2-stage"[^>]*>\s*<canvas id="v2-play-canvas"[^>]*><\/canvas>\s*<\/div>/);
+    assert.match(readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8'), /\.v2-stage\s*\{/);
+  });
+
+  it('references only absolute asset URLs that exist in the staged Worker Assets layout (lobby is served at "/")', () => {
+    const buildScript = readFileSync(resolve(ROOT, 'scripts/build-web.mjs'), 'utf8');
+    for (const relPath of ['web/play/play-v2.html', 'web/lobby/lobby-v2.html']) {
+      const html = readFileSync(resolve(ROOT, relPath), 'utf8');
+      const urls = [...html.matchAll(/\b(?:href|src)="([^"]*)"/g)].map((m) => m[1] ?? '');
+      assert.ok(urls.length > 0, `${relPath} has asset URLs`);
+      for (const url of urls) {
+        if (url.startsWith('#') || /^https?:\/\//.test(url)) continue;
+        assert.ok(
+          url.startsWith('/'),
+          `${relPath}: "${url}" must be absolute (the Worker serves the lobby at "/", so relative URLs 404)`,
+        );
+        const path = url.split(/[?#]/)[0] ?? '';
+        const staged = path.slice(1);
+        if (path.startsWith('/static/dist/')) {
+          const entry = /^\/static\/dist\/([^/]+)\.js$/.exec(path)?.[1] ?? '';
+          assert.ok(buildScript.includes(`'${entry}'`), `${relPath}: ${path} must be a V2_ESM_ENTRIES bundle`);
+        } else if (path.startsWith('/static/')) {
+          assert.ok(existsSync(resolve(ROOT, 'web', staged)), `${relPath}: ${path} must exist under web/static/`);
+          const top = staged.split('/')[1] ?? '';
+          assert.ok(buildScript.includes(`'${top}'`), `${relPath}: build-web.mjs must stage static/${top}`);
+        } else {
+          assert.ok(existsSync(resolve(ROOT, 'web', staged)), `${relPath}: ${path} must exist in the sources`);
+          assert.ok(buildScript.includes(`'${staged}'`), `${relPath}: build-web.mjs must stage ${staged}`);
+        }
+      }
     }
   });
 });
