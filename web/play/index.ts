@@ -245,11 +245,11 @@ export async function mountPlayV2Dom(
     }
   }
 
-  const playCanvas = doc.getElementById('v2-play-canvas');
-  if (typeof HTMLCanvasElement !== 'undefined' && playCanvas instanceof HTMLCanvasElement) {
+  const stage = doc.getElementById('v2-stage');
+  if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
     liveEmulator = mountLiveEmulator({
       doc,
-      canvas: playCanvas,
+      stage,
       inputSab,
       audioSab,
       controller,
