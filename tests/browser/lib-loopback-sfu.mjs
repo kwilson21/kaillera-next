@@ -222,7 +222,16 @@ export function loopbackLiveKitLoader(maxPacketBytes) {
   return async () => ({ createRoom: () => new LoopbackLiveKitRoom(maxPacketBytes) });
 }
 
-function withTimeout(promise, ms, what) {
+/** Small page-side helpers shared by the G6 and G12 pages (they already import this module). */
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Nearest-rank percentile, rounded to 3 decimals (page side; the Node-side twin is `percentile` in lib-gate-common). */
+export const pct = (arr, q) => {
+  const s = [...arr].sort((a, b) => a - b);
+  return Number((s[Math.min(s.length - 1, Math.floor(s.length * q))] ?? 0).toFixed(3));
+};
+
+export function withTimeout(promise, ms, what) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms}ms`)), ms);

@@ -12,13 +12,8 @@
  *   overhead  ON windows burn 5 ms of CPU per frame inside the timed `_kn_host_rb_step` section
  *   latency   the host's SFU-path input handler really waits 40 ms before applying the input
  */
-import { createLoopbackMediaRelay, LoopbackSfuHub } from '/lib-loopback-sfu.mjs';
+import { createLoopbackMediaRelay, LoopbackSfuHub, pct, sleep } from '/lib-loopback-sfu.mjs';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pct = (arr, q) => {
-  const s = [...arr].sort((a, b) => a - b);
-  return Number((s[Math.min(s.length - 1, Math.floor(s.length * q))] ?? 0).toFixed(3));
-};
 const latencyStats = (latencies) => ({
   p50Ms: pct(latencies, 0.5),
   p95Ms: pct(latencies, 0.95),

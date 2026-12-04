@@ -1,40 +1,29 @@
 /**
  * Real-ROM Phase 1A WebGL2 OffscreenCanvas Gate Runner (ADR v3.1 G1, G3, G5, G11, K4).
  *
- * Strictly fail-closed per K4: fails red if KN_ROM or core/dist/kn_core_webgl2.{mjs,wasm}
- * is missing — never skips green. Run locally on Mac ROM Runner after `core/build.sh --webgl2`:
+ * Strictly fail-closed per K4: fails red if neither KN_ROM (path) nor KN_ROM_URL is set (or it cannot be
+ * read), or core/dist/kn_core_webgl2.{mjs,wasm} is missing — never skips green. Run locally on Mac ROM Runner after `core/build.sh --webgl2`:
  *
- *   KN_ROM=/path/to/ssb64-us.z64 node tests/browser/v2-real-rom-gates.mjs
+ *   KN_ROM=/path/to/ssb64-us.z64 node tests/browser/v2-real-rom-gates.mjs   # or KN_ROM_URL=https://…
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import {
+  HTML_TYPE,
+  JS_TYPE,
+  launchGateChromium,
+  loadCoreDist,
+  loadRomBytes,
+  startGateServer,
+} from './lib-gate-common.mjs';
 
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
-const ROM_PATH = process.env.KN_ROM ?? '';
 const TOTAL_FRAMES = Number(process.env.KN_FRAMES ?? '1600');
 const ROLLBACK_LATENCY = Number(process.env.KN_RB_LATENCY ?? '3');
 const MIN_DISTINCT_FRAMES = Number(process.env.KN_MIN_DISTINCT_FRAMES ?? '300');
 const MIN_ROLLBACKS = Number(process.env.KN_MIN_ROLLBACKS ?? '1000');
 
-if (!ROM_PATH || !existsSync(ROM_PATH)) {
-  console.error(`K4 FAIL-CLOSED: KN_ROM is required and must exist (got "${ROM_PATH}").`);
-  process.exit(1);
-}
-
-const coreMjsPath = resolve(ROOT, 'core/dist/kn_core_webgl2.mjs');
-const coreWasmPath = resolve(ROOT, 'core/dist/kn_core_webgl2.wasm');
-if (!existsSync(coreMjsPath) || !existsSync(coreWasmPath)) {
-  console.error('K4 FAIL-CLOSED: core/dist/kn_core_webgl2.{mjs,wasm} missing. Run core/build.sh --webgl2 first.');
-  process.exit(1);
-}
-
-const romBytes = readFileSync(ROM_PATH);
-const coreMjs = readFileSync(coreMjsPath);
-const coreWasm = readFileSync(coreWasmPath);
+// Fail-closed (K4): a missing ROM or core/dist exits 1 inside these helpers.
+const { bytes: romBytes, source: ROM_PATH } = await loadRomBytes();
+const { mjs: coreMjs, wasm: coreWasm } = loadCoreDist();
 
 const WORKER_JS = `
 import createCore from '/core/kn_core_webgl2.mjs';
@@ -244,49 +233,18 @@ const INDEX_HTML = `<!doctype html>
   </body>
 </html>`;
 
-const server = createServer((req, res) => {
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-  res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  if (req.url === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(INDEX_HTML);
-  } else if (req.url === '/worker.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(WORKER_JS);
-  } else if (req.url === '/core/kn_core_webgl2.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(coreMjs);
-  } else if (req.url === '/core/kn_core_webgl2.wasm') {
-    res.writeHead(200, { 'Content-Type': 'application/wasm' });
-    res.end(coreWasm);
-  } else if (req.url === '/rom.z64') {
-    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-    res.end(romBytes);
-  } else {
-    res.writeHead(404);
-    res.end('not found');
-  }
+const server = await startGateServer({
+  '/': { type: HTML_TYPE, body: INDEX_HTML },
+  '/worker.mjs': { type: JS_TYPE, body: WORKER_JS },
+  '/core/kn_core_webgl2.mjs': { type: JS_TYPE, body: coreMjs },
+  '/core/kn_core_webgl2.wasm': { type: 'application/wasm', body: coreWasm },
+  '/rom.z64': { type: 'application/octet-stream', body: romBytes },
 });
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const addr = server.address();
-const port = typeof addr === 'object' && addr ? addr.port : 0;
-
-const launchOpts = {
-  headless: true,
-  args: ['--use-gl=angle', '--use-angle=metal', '--enable-webgl'],
-};
-if (process.env.KN_CHROME_CHANNEL) {
-  launchOpts.channel = process.env.KN_CHROME_CHANNEL;
-} else if (process.platform === 'darwin' && existsSync('/Applications/Google Chrome.app')) {
-  launchOpts.channel = 'chrome';
-}
-
-const browser = await chromium.launch(launchOpts);
+const browser = await launchGateChromium();
 try {
   const page = await browser.newPage();
-  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+  await page.goto(`${server.baseUrl}/`, { waitUntil: 'load' });
   const res = await page.evaluate(
     ([frames, lat]) => globalThis.runV2RealRomGates(frames, lat),
     [TOTAL_FRAMES, ROLLBACK_LATENCY],
