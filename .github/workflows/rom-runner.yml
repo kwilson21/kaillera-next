@@ -95,6 +95,29 @@ jobs:
         run: JITTER=20 node tests/rb-two-player.mjs
       - name: K4 negative-control mutant (DESYNC_GUEST=1 must detect injected RDRAM corruption)
         run: JITTER=20 DESYNC_GUEST=1 node tests/rb-two-player.mjs
+      - name: Runner diagnostics on failure (v1 server log, load, memory, browsers)
+        if: failure()
+        continue-on-error: true
+        run: |
+          # Evidence for the owner: the harness failure alone ("gameManager" undefined) does not say
+          # whether the emulator page never loaded, the server never answered, or the Mac was starved.
+          echo "::group::v1 server log (last 300 lines)"
+          tail -n 300 "$RUNNER_TEMP/server.log" || true
+          echo "::endgroup::"
+          echo "::group::load, memory, thermal, power"
+          uptime || true
+          vm_stat || true
+          sysctl vm.swapusage || true
+          memory_pressure -Q || true
+          pmset -g therm || true
+          pmset -g batt || true
+          echo "::endgroup::"
+          echo "::group::heaviest processes by CPU (names only)"
+          ps -axo pid,etime,pcpu,pmem,rss,comm -r | head -n 25 || true
+          echo "::endgroup::"
+          echo "::group::Playwright browsers"
+          ls -la "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}" || true
+          echo "::endgroup::"
       - name: Report free disk after the run
         if: always()
         run: df -h "$HOME" || true
