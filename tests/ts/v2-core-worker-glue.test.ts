@@ -151,6 +151,22 @@ async function loadWorker(): Promise<Harness> {
   };
 }
 
+/**
+ * Polls until `cond` holds, failing with `what` after `timeoutMs`. Tests wait for observable progress (a posted
+ * message, a fed input) instead of sleeping and assuming the worker did the work in that time: the driver caps
+ * catch-up at two steps per wake and re-anchors its schedule when it falls behind, so on a starved CI runner a
+ * fixed sleep can end before the engine reaches the state the assertion needs, and correct code would fail.
+ */
+async function waitFor(cond: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!cond()) {
+    if (performance.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+    await new Promise<void>((r) => {
+      setTimeout(r, 5);
+    });
+  }
+}
+
 /** Always stops the worker (even when an assertion throws) so a failing test cannot leave the step loop running. */
 async function withWorker(body: (w: Harness) => Promise<void>): Promise<void> {
   const w = await loadWorker();
@@ -196,7 +212,8 @@ const remote = (generation: number, slot: number, frame: number): WasmWorkerInMe
 test('boot posts ready with the generation and normalized player count, then paces local-input', () =>
   withWorker(async (w) => {
     w.send(bootMessage(7));
-    await w.sleep(120);
+    await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready');
+    await waitFor(() => w.out.some((m) => m.kind === 'local-input'), 'the first paced local-input');
     const ready = w.out.find((m) => m.kind === 'ready');
     assert.deepEqual(ready, { kind: 'ready', generation: 7, frame: 0, numPlayers: 2, activeSlotMask: 3 });
     assert.ok(w.out.some((m) => m.kind === 'local-input' && m.generation === 7 && m.attemptId === 3 && m.slot === 0));
@@ -210,7 +227,7 @@ test('remote inputs that arrive during the async boot are queued, in order, and 
     w.send(remote(7, 1, 3));
     w.send(remote(6, 1, 99)); // stale generation: ignored
     assert.deepEqual(w.fed, [], 'nothing is fed before the engine exists');
-    await w.sleep(120);
+    await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready (the queue is drained before it is posted)');
     assert.deepEqual(w.fed, ['1:2', '1:3']);
     w.send(remote(7, 1, 4)); // after boot: fed directly
     assert.deepEqual(w.fed, ['1:2', '1:3', '1:4']);
@@ -223,17 +240,18 @@ test('remote inputs for slots outside the attempt are ignored (not queued into t
     w.send(bootMessage(7));
     w.send(remote(7, 3, 2)); // slot 3 is not in mask 0b11
     w.send(remote(7, 0, 2)); // local slot is not a remote
-    await w.sleep(120);
+    // The worker feeds its queued inputs before it posts `ready`, so after `ready` there is nothing left to feed.
+    await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready');
     assert.deepEqual(w.fed, []);
   }));
 
 test('stop disposes the core before posting stopped, and is idempotent', () =>
   withWorker(async (w) => {
     w.send(bootMessage(7));
-    await w.sleep(120);
+    await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready');
     w.send({ kind: 'stop', generation: 7 });
     w.send({ kind: 'stop', generation: 7 });
-    await w.sleep(30);
+    await waitFor(() => w.out.some((m) => m.kind === 'stopped'), 'stopped');
     const stopped = w.out.filter((m) => m.kind === 'stopped');
     assert.deepEqual(stopped, [{ kind: 'stopped', generation: 7, contextLost: true }]);
     assert.equal(w.disposed.length, 1, 'the core is disposed exactly once');
@@ -253,7 +271,7 @@ test('a stop that races the in-flight boot waits for it, disposes the core it cr
     w.send(bootMessage(7));
     w.send({ kind: 'stop', generation: 7 });
     w.send(remote(7, 1, 2)); // queued input after stop must not reach an engine
-    await w.sleep(120);
+    await waitFor(() => w.out.some((m) => m.kind === 'stopped'), 'stopped (the stop waits for the in-flight boot)');
     assert.ok(!w.out.some((m) => m.kind === 'ready'));
     assert.deepEqual(
       w.out.filter((m) => m.kind === 'stopped'),
@@ -275,7 +293,7 @@ test('a second boot on the same worker is rejected with boot-failed (workers are
     assert.equal(err?.kind, 'error');
     assert.equal(err?.generation, 8);
     assert.equal(err?.kind === 'error' ? err.code : null, 'boot-failed');
-    await w.sleep(120);
+    await waitFor(() => w.out.some((m) => m.kind === 'ready' && m.generation === 7), 'ready for the first boot');
     assert.ok(
       w.out.some((m) => m.kind === 'ready' && m.generation === 7),
       'the first boot is unaffected',
@@ -295,7 +313,7 @@ test('boot flushes stale PCM from the shared audio ring BEFORE ready and the fir
       if (m.kind === 'ready' || m.kind === 'local-input') seen.push({ kind: m.kind, ...ring.getStats() });
     };
     w.send(msg);
-    await w.sleep(120);
+    await waitFor(() => seen.length >= 2, 'ready and the first local-input');
     const [ready, firstStep] = seen;
     assert.equal(ready?.kind, 'ready');
     assert.equal(ready?.flushEpoch, 1, 'flushed once, before ready');
@@ -317,20 +335,31 @@ test('remote-ack re-anchors the stalled retransmit at the first frame the peer l
       }
       return null;
     };
-    await w.sleep(450);
+    const localInputCount = (): number => w.out.filter((m) => m.kind === 'local-input').length;
+    // An ordinary packet carries startFrame = newest frame (sim frame + delay), so a startFrame of 9 can also be the
+    // ordinary packet of sim frame 7. Wait for the packet of the stalling step (sim frame 12, newest frame 14) first;
+    // the next packet after it can only be a retransmit, because the stalled engine takes no further step.
+    await waitFor(
+      () => w.out.some((m) => m.kind === 'local-input' && m.startFrame === 14),
+      'the packet of the stalling step (newest frame 14)',
+    );
+    await waitFor(() => lastStartFrame() !== 14, 'the first retransmit after the stall');
     assert.equal(
       lastStartFrame(),
       2 + 7,
       'nothing acked yet: retransmit starts at the oldest authored frame (delay 2)',
     );
 
+    // `send` handles a message synchronously, so any packet counted after `before` was built after these acks.
+    const before = localInputCount();
     w.send({ kind: 'remote-ack', generation: 6, slot: 1, ackFrame: 100 }); // stale generation
     w.send({ kind: 'remote-ack', generation: 7, slot: 3, ackFrame: 100 }); // not a participant
     w.send({ kind: 'remote-ack', generation: 7, slot: 0, ackFrame: 100 }); // the local slot
-    await w.sleep(120);
+    await waitFor(() => localInputCount() > before, 'a retransmit after the ignored acks');
     assert.equal(lastStartFrame(), 2 + 7, 'ignored acks do not move the window');
 
+    // Packets already sent still end in 9, so waiting for 12 can only be satisfied by a retransmit sent after the ack.
     w.send({ kind: 'remote-ack', generation: 7, slot: 1, ackFrame: 4 });
-    await w.sleep(120);
+    await waitFor(() => lastStartFrame() === 5 + 7, 'a retransmit restarting at frame 5 after the valid ack');
     assert.equal(lastStartFrame(), 5 + 7, 'the peer holds frames through 4: repair restarts at 5');
   }));
