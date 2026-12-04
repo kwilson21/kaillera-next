@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EDGE_STALL_DEPTH, MAX_DELAY, MIN_DELAY } from '../../shared/constants.ts';
+import { EDGE_STALL_DEPTH, MAX_DELAY, MIN_DELAY, REDUNDANCY_K } from '../../shared/constants.ts';
 import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import {
   EngineDriver,
@@ -606,4 +606,563 @@ test('fatal engine codes fail with step-failed and stop the loop', () => {
   assert.equal(rig.driver.getSimFrame(), sim);
   assert.equal(rig.driver.isStopped(), true);
   assert.equal(rig.cleared.length, 0);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wall-clock stall deadline
+// ---------------------------------------------------------------------------------------------------------------------
+test('stall deadline is wall-clock: -5 and -6 both mean stalled; notices every 1000 ms; fail at 5000 ms, not at 600 ticks', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  runFor(rig, 9000);
+  const t0 = rig.engine.firstStallAtMs;
+  assert.notEqual(t0, null);
+  const start = t0 ?? 0;
+
+  assert.ok(rig.engine.stalledEdgeReturns > 0);
+  assert.ok(
+    rig.engine.stalledTimeoutReturns > 0,
+    'the C -6 tick budget (600 ticks = ~2.4 s) was exceeded without failing',
+  );
+  assert.ok(
+    rig.engine.stepCalls > 1000,
+    `driver kept retrying through the C tick budget (${rig.engine.stepCalls} step calls)`,
+  );
+
+  assert.deepEqual(
+    rig.notices.map((n) => Math.round((n.atMs - start) / 10) * 10),
+    [1000, 2000, 3000, 4000],
+    'first notice at 1000 ms, then every 1000 ms, never after the deadline',
+  );
+  rig.notices.forEach((n, i) => {
+    assert.deepEqual(n.slots, [1]);
+    assert.ok(n.elapsedMs >= (i + 1) * 1000 && n.elapsedMs < (i + 1) * 1000 + 8, `elapsedMs ${n.elapsedMs}`);
+  });
+
+  assert.equal(rig.fails.length, 1);
+  const fail = rig.fails[0];
+  assert.equal(fail?.code, 'stall-timeout');
+  const failAfter = (fail?.atMs ?? 0) - start;
+  assert.ok(failAfter >= 5000 && failAfter < 5008, `fail after ${failAfter} ms of wall-clock stall`);
+  assert.equal(rig.cleared.length, 0);
+  assert.equal(rig.driver.isStopped(), true);
+});
+
+test('a custom stallTimeoutMs is honoured by both modes (wall-clock)', () => {
+  for (const mode of ['rollback', 'lockstep'] as const) {
+    const rig = makeRig({ mode, mask: 0b11, delay: 2, stallTimeoutMs: 2000 });
+    runFor(rig, 6000);
+    assert.equal(rig.fails.length, 1, mode);
+    // Rollback: the C engine reports the first stall. Classic: the stalled attempt sends the packet for frame 2 + delay.
+    const start =
+      mode === 'rollback' ? (rig.engine.firstStallAtMs ?? -1) : (rig.sent.find((p) => p.startFrame === 4)?.atMs ?? -1);
+    assert.ok(start >= 0);
+    const failAfter = (rig.fails[0]?.atMs ?? 0) - start;
+    assert.ok(failAfter >= 2000 && failAfter < 2008, `${mode}: failed after ${failAfter} ms`);
+  }
+});
+
+test('Classic stall (gate, no C call) also emits notices naming the missing slots and fails at the deadline', () => {
+  const rig = makeRig({ mode: 'lockstep', mask: 0b111, delay: 2 });
+  deliver(rig, 1, 80); // slot 1 delivers plenty; slot 2 never does
+  runFor(rig, 6000);
+  assert.ok(rig.notices.length >= 4);
+  assert.deepEqual(rig.notices[0]?.slots, [2]);
+  assert.equal(rig.engine.stalledEdgeReturns, 0);
+  assert.equal(rig.fails[0]?.code, 'stall-timeout');
+});
+
+test('a fast retry loop (5000 ticks inside 100 ms of fake time) must NOT fail the stall deadline', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, edgeStallMaxTicks: 20 });
+  runFor(rig, 400);
+  assert.equal(rig.driver.isStalled(), true);
+  assert.ok(rig.engine.stalledTimeoutReturns > 0, 'the C -6 code is being returned');
+  const t0 = rig.clock.now;
+  for (let i = 0; i < 5000; i += 1) {
+    rig.clock.now = t0 + i * 0.02;
+    rig.driver.tick();
+  }
+  assert.ok(rig.clock.now - t0 < 100);
+  assert.equal(rig.fails.length, 0, 'tick count and -6 codes are not a deadline');
+  assert.equal(rig.driver.isStopped(), false);
+  assert.equal(rig.notices.length, 0, 'under 1000 ms of stall: no notice');
+});
+
+test('-6 is not terminal: delivering input after the C tick budget resumes stepping and resets the stall', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, edgeStallMaxTicks: 10 });
+  runFor(rig, 300);
+  assert.ok(rig.engine.stalledTimeoutReturns > 0);
+  const sim = rig.driver.getSimFrame();
+  deliver(rig, 1, 2 + 5);
+  runFor(rig, 200);
+  assert.equal(rig.driver.getSimFrame(), sim + 6);
+  assert.equal(rig.fails.length, 0);
+});
+
+test('stalled retries run on a 4 ms cadence: earlier tick() calls do not call the engine', () => {
+  const rig = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  runFor(rig, 300);
+  assert.equal(rig.driver.isStalled(), true);
+  assert.equal(rig.driver.tick(), 4, 'next wake is the 4 ms retry cadence');
+  const reads = rig.reads.count;
+  rig.clock.now += 1;
+  assert.equal(rig.driver.tick(), 3);
+  rig.clock.now += 1;
+  assert.equal(rig.driver.tick(), 2);
+  assert.equal(rig.reads.count, reads, 'no new sampling before the retry is due');
+
+  const eng = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  runFor(eng, 300);
+  eng.driver.tick(); // the retry that is due right now
+  const calls = eng.engine.stepCalls;
+  eng.clock.now += 3;
+  eng.driver.tick();
+  assert.equal(eng.engine.stepCalls, calls, 'no C step within the 4 ms retry window');
+  eng.clock.now += 1;
+  eng.driver.tick();
+  assert.equal(eng.engine.stepCalls, calls + 1);
+});
+
+test('stall-cleared is emitted once stepping resumes after a `stalled` notice; micro-stalls stay silent; timing restarts', () => {
+  const rig = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  runFor(rig, 300); // micro stall (< 1000 ms)
+  deliver(rig, 1, 2);
+  runFor(rig, 50);
+  assert.equal(rig.notices.length, 0);
+  assert.equal(rig.cleared.length, 0, 'no `stalled` notice was sent, so nothing to clear');
+
+  runFor(rig, 1500);
+  assert.equal(rig.notices.length, 1);
+  assert.equal(rig.cleared.length, 0);
+  assert.equal(rig.driver.isStalled(), true);
+  const sim = rig.driver.getSimFrame();
+  deliver(rig, 1, 300); // plenty: stepping resumes and does not stall again
+  runFor(rig, 100);
+  assert.equal(rig.cleared.length, 1, 'exactly one stall-cleared, when stepping resumed');
+  assert.equal(rig.driver.isStalled(), false);
+  assert.ok(rig.driver.getSimFrame() > sim);
+  runFor(rig, 500);
+  assert.equal(rig.cleared.length, 1, 'no repeat while running');
+
+  // A second stall measures its deadline from ITS OWN start, not from the first stall.
+  const rig2 = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  runFor(rig2, 1500);
+  assert.equal(rig2.notices.length, 1);
+  deliver(rig2, 1, rig2.driver.getSimFrame() + 2);
+  runFor(rig2, 1200);
+  assert.equal(rig2.cleared.length, 1);
+  assert.equal(rig2.notices.length, 2, 'the second stall raised its own first notice');
+  assert.ok((rig2.notices[1]?.elapsedMs ?? 0) < 1010, `second stall elapsed ${rig2.notices[1]?.elapsedMs}`);
+  assert.equal(rig2.fails.length, 0);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Local input, redundancy, ack, retransmit
+// ---------------------------------------------------------------------------------------------------------------------
+test('redundancy packet: startFrame = simFrame + delay, newest-first last REDUNDANCY_K inputs, ackFrame = min over remotes', () => {
+  const delay = 2;
+  const rig = makeRig({ mode: 'rollback', mask: 0b111, localSlot: 0, delay });
+  for (let f = 2; f <= 10; f += 1) rig.driver.feedRemote(1, f, peerInput(1, f));
+  for (const f of [2, 3, 4, 5, 8, 9]) rig.driver.feedRemote(2, f, peerInput(2, f)); // gap at 6, 7
+  runFor(rig, 150);
+  assert.ok(rig.stepped.length >= 6);
+
+  const firsts = new Map<number, Packet>();
+  for (const p of rig.sent) if (!firsts.has(p.startFrame)) firsts.set(p.startFrame, p);
+  for (const [startFrame, p] of firsts) {
+    const k = startFrame - delay; // sim frame this input belongs to; also the read index of the sampled input
+    assert.equal(p.attemptId, 7);
+    assert.equal(p.slot, 0);
+    assert.equal(p.frames.length, Math.min(REDUNDANCY_K, k + 1), `window size at sim frame ${k}`);
+    p.frames.forEach((inp, i) =>
+      assert.deepEqual(inp, defaultLocalInput(k - i), `frames[${i}] is the input of frame ${k - i}`),
+    );
+    assert.equal(p.ackFrame, 5, 'min(slot1 contiguous 10, slot2 contiguous 5): the gap at 6/7 holds slot 2 back');
+  }
+  assert.deepEqual(
+    [...firsts.keys()].slice(0, 3),
+    [2, 3, 4],
+    'first packet is for frame `delay`, then one per sim frame',
+  );
+
+  rig.driver.feedRemote(2, 6, peerInput(2, 6));
+  rig.driver.feedRemote(2, 7, peerInput(2, 7));
+  runFor(rig, 200);
+  assert.equal(rig.sent.at(-1)?.ackFrame, 9, 'filling the gap lifts slot 2 to 9, ack = min(10, 9)');
+});
+
+test('local input is sampled once per sim frame (cached while stalled) and retransmits are throttled to one per 50 ms', () => {
+  const rig = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  runFor(rig, 1000); // frames 0,1 step; frame 2 stalls for the rest
+  assert.equal(rig.driver.getSimFrame(), 2);
+  assert.equal(rig.reads.count, 3, 'one sample per sim frame (0, 1, and the stalled 2); retries never re-sample');
+
+  const stalledPackets = rig.sent.filter((p) => p.startFrame === 4);
+  const originalAt = stalledPackets[0]?.atMs ?? 0;
+  const resends = stalledPackets.slice(1);
+  assert.ok(resends.length >= 10 && resends.length <= 1000 / 50, `${resends.length} retransmits in ~1000 ms`);
+  for (let i = 1; i < stalledPackets.length; i += 1) {
+    const gap = (stalledPackets[i]?.atMs ?? 0) - (stalledPackets[i - 1]?.atMs ?? 0);
+    assert.ok(gap >= 50, `retransmit gap ${gap} ms must be >= 50`);
+    assert.deepEqual(
+      stalledPackets[i]?.frames,
+      stalledPackets[0]?.frames,
+      'retransmit carries the same cached input window',
+    );
+  }
+  assert.ok(originalAt <= 40, 'the original packet is sent immediately, not throttled');
+  assert.ok(rig.sent.length < 3 + 1000 / 50 + 2, 'total packets are bounded by the throttle, not the 4 ms retry rate');
+});
+
+test('retransmit ackFrame tracks newly received remote frames while stalled', () => {
+  const rig = makeRig({ mode: 'lockstep', mask: 0b11, delay: 4 });
+  runFor(rig, 200);
+  assert.equal(rig.sent.at(-1)?.ackFrame, 3, 'only the bootstrap seed is acked');
+  rig.driver.feedRemote(1, 4, peerInput(1, 4));
+  rig.driver.feedRemote(1, 5, peerInput(1, 5));
+  runFor(rig, 400);
+  assert.equal(rig.driver.getSimFrame() >= 6, true);
+  assert.ok(rig.sent.some((p) => p.ackFrame === 5));
+});
+
+test('solo: no packets are sent, the local slot is remapped to 0 and the engine runs at delay 0', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b0100, localSlot: 2, delay: 7 });
+  assert.equal(rig.engine.numPlayers, 1);
+  assert.equal(rig.engine.localSlot, 0);
+  assert.equal(rig.engine.delay, 0);
+  runFor(rig, 2000);
+  assert.ok(rig.driver.getSimFrame() > 100);
+  assert.equal(rig.sent.length, 0);
+  assert.equal(rig.engine.rollbackCount, 0);
+  assert.equal(rig.driver.isStalled(), false);
+  assert.ok(rig.stats.length >= 3);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pacing, pause/resume, stats
+// ---------------------------------------------------------------------------------------------------------------------
+test('pacing: 60 Hz accumulator, max 2 catch-up steps per tick, resync when more than 250 ms behind', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b1 });
+  runFor(rig, 1000);
+  assert.ok(
+    rig.driver.getSimFrame() >= 59 && rig.driver.getSimFrame() <= 61,
+    `${rig.driver.getSimFrame()} frames in 1 s`,
+  );
+
+  const catchUp = makeRig({ mode: 'rollback', mask: 0b1 });
+  catchUp.clock.now = 100; // ~6 frames behind
+  catchUp.driver.tick();
+  assert.equal(catchUp.driver.getSimFrame(), 2, 'at most 2 catch-up steps per tick');
+  catchUp.driver.tick();
+  assert.equal(catchUp.driver.getSimFrame(), 4);
+
+  const frozen = makeRig({ mode: 'rollback', mask: 0b1 });
+  frozen.clock.now = 5000; // > 250 ms behind
+  frozen.driver.tick();
+  assert.equal(frozen.driver.getSimFrame(), 2);
+  const wake = frozen.driver.tick();
+  assert.equal(frozen.driver.getSimFrame(), 2, 'resynced: no burst of catch-up after a long freeze');
+  assert.ok(wake >= 15 && wake <= 17, `next wake ~16.7 ms, got ${wake}`);
+});
+
+test('pause stops stepping with a long wake; resume resets the accumulator (no burst, no stall-deadline carry-over)', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b1 });
+  runFor(rig, 200);
+  const sim = rig.driver.getSimFrame();
+  rig.driver.pause();
+  rig.clock.now += 5000;
+  assert.ok(rig.driver.tick() >= 100);
+  assert.equal(rig.driver.getSimFrame(), sim);
+  rig.driver.resume();
+  rig.driver.tick();
+  assert.equal(rig.driver.getSimFrame(), sim + 1, 'exactly one step right after resume');
+
+  const stalled = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  runFor(stalled, 900);
+  stalled.driver.pause();
+  stalled.clock.now += 60_000;
+  stalled.driver.resume();
+  runFor(stalled, 500);
+  assert.equal(stalled.fails.length, 0, 'time spent paused does not count against the stall deadline');
+});
+
+test('stats: every 30 sim frames with confirmedFrame clamp, unsigned hash, rollbacks and fps', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  runFor(rig, 6000, autoPeers(5));
+  assert.deepEqual(
+    rig.stats.map((s) => s.frame),
+    rig.stats.map((_, i) => (i + 1) * 30),
+    'one stats message per 30 sim frames, no gaps',
+  );
+  assert.ok(rig.stats.length >= 10);
+  for (const s of rig.stats) {
+    assert.ok(
+      s.confirmedFrame >= 0 && s.confirmedFrame <= s.frame - 1,
+      `confirmedFrame ${s.confirmedFrame} clamped to [0, ${s.frame - 1}]`,
+    );
+    assert.ok(s.confirmedHash >= 0 && Number.isInteger(s.confirmedHash), 'hash is unsigned');
+    assert.equal(s.confirmedHash, s.expectedHash, 'hash is the bridge sample at confirmedFrame, as uint32');
+    assert.notEqual(s.confirmedHash, 0, 'a real snapshot was sampled');
+    assert.equal(s.rollbacks, s.expectedRollbacks);
+    assert.ok(s.fps >= 55 && s.fps <= 66, `fps ${s.fps}`);
+  }
+  assert.ok(
+    rig.stats.some((s) => s.rollbacks > 0),
+    'late inputs cause rollbacks that stats report',
+  );
+});
+
+test('stats: confirmedFrame is clamped to simFrame - 1 even when the tracker is ahead of the sim', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 3 });
+  runFor(rig, 2000, autoPeers(0)); // remote inputs arrive `delay` frames ahead: contiguous frame > simFrame - 1
+  assert.ok(rig.stats.length >= 3);
+  for (const s of rig.stats) assert.equal(s.confirmedFrame, s.frame - 1);
+});
+
+test('stats: the unsigned conversion is exercised by a signed negative bridge hash', () => {
+  const rig = makeRig({
+    mode: 'rollback',
+    mask: 0b1,
+    wrapBridge: (e) => ({
+      step: (i) => e.step(i),
+      feed: (s, f, i) => e.feed(s, f, i),
+      rollbacks: () => e.rollbacks(),
+      sampleConfirmedHash: () => -2,
+    }),
+  });
+  runFor(rig, 700);
+  assert.ok(rig.stats.length >= 1);
+  for (const s of rig.stats) assert.equal(s.confirmedHash, 0xfffffffe);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Two drivers over two fake engines: the fake C model + driver converge to identical confirmed state.
+// ---------------------------------------------------------------------------------------------------------------------
+interface PeerSim {
+  engine: FakeCEngine;
+  driver: EngineDriver;
+  hashes: Map<number, number>;
+  wake: number;
+  lastSim: number;
+  fails: string[];
+}
+
+/** True = the datagram is lost in flight. `sendIndex` counts every packet `slot` has put on the wire (retransmits too). */
+type DropRule = (slot: number, sendIndex: number, atMs: number) => boolean;
+
+interface LinkOptions {
+  drop?: DropRule;
+  mutant?: Mutants & Pick<DriverConfig, 'mutantSkipGapResend'>;
+}
+
+function runTwoPeers(
+  mode: AttemptMode,
+  latencyMs: number,
+  durationMs: number,
+  delay: number,
+  link: LinkOptions = {},
+): PeerSim[] {
+  let now = 0;
+  const flights: Array<{ at: number; to: number; packet: Packet }> = [];
+  const peers: PeerSim[] = [];
+  const sendCounts = [0, 0];
+  for (const slot of [0, 1]) {
+    const attempt = normalizeAttempt(0b11, slot, delay);
+    const engine = new FakeCEngine(attempt, () => now);
+    let reads = 0;
+    const fails: string[] = [];
+    const driver = new EngineDriver(
+      engine,
+      {
+        nowMs: () => now,
+        readLocalInput: () => peerInput(slot, reads++),
+        sendLocalInput: (p) => {
+          const sendIndex = sendCounts[slot] ?? 0;
+          sendCounts[slot] = sendIndex + 1;
+          if (link.drop?.(slot, sendIndex, now) !== true)
+            flights.push({ at: now + latencyMs, to: 1 - slot, packet: p });
+        },
+        onStepped: () => {},
+        emitStats: () => {},
+        emitStalled: () => {},
+        emitStallCleared: () => {},
+        fail: (code) => fails.push(code),
+      },
+      { attemptId: 1, localSlot: slot, activeSlotMask: 0b11, delayFrames: delay, mode, ...link.mutant },
+    );
+    peers.push({ engine, driver, hashes: new Map(), wake: 0, lastSim: 0, fails });
+  }
+  for (now = 0; now < durationMs; now += 1) {
+    for (let i = flights.length - 1; i >= 0; i -= 1) {
+      const fl = at(flights, i);
+      if (fl.at > now) continue;
+      flights.splice(i, 1);
+      const target = at(peers, fl.to);
+      fl.packet.frames.forEach((inp, k) => target.driver.feedRemote(fl.packet.slot, fl.packet.startFrame - k, inp));
+      target.driver.noteRemoteAck(fl.packet.slot, fl.packet.ackFrame); // what live-emulator's onInputs forwards
+    }
+    for (const p of peers) {
+      if (now < p.wake) continue;
+      p.wake = now + p.driver.tick();
+      if (p.driver.getSimFrame() === p.lastSim) continue; // sample only right after a step (pending rollbacks are applied)
+      p.lastSim = p.driver.getSimFrame();
+      const c = p.engine.confirmedFrame();
+      const h = c >= 0 ? p.engine.sampleConfirmedHash(c) : 0;
+      if (h !== 0) p.hashes.set(c, h);
+    }
+  }
+  return peers;
+}
+
+function assertConverged(a: PeerSim, b: PeerSim): void {
+  let common = 0;
+  for (const [frame, hash] of a.hashes) {
+    const other = b.hashes.get(frame);
+    if (other === undefined) continue;
+    common += 1;
+    assert.equal(other, hash, `confirmed state at frame ${frame} must be identical on both peers`);
+  }
+  assert.ok(common >= 20, `only ${common} common confirmed frames compared`);
+}
+
+test('two peers, Classic over a 40 ms link: identical confirmed state, zero rollbacks, no stall failures', () => {
+  const [a, b] = runTwoPeers('lockstep', 40, 4000, 4);
+  assert.ok(a && b);
+  assert.equal(a.fails.length + b.fails.length, 0);
+  assert.equal(a.engine.rollbackCount + b.engine.rollbackCount, 0);
+  assert.ok(a.driver.getSimFrame() > 200 && b.driver.getSimFrame() > 200);
+  assertConverged(a, b);
+});
+
+test('two peers, Classic over a 150 ms link (longer than the delay): still lockstep-correct, just slower', () => {
+  const [a, b] = runTwoPeers('lockstep', 150, 4000, 2);
+  assert.ok(a && b);
+  assert.equal(a.fails.length + b.fails.length, 0);
+  assert.equal(a.engine.rollbackCount + b.engine.rollbackCount, 0);
+  assert.ok(a.driver.getSimFrame() > 40);
+  assertConverged(a, b);
+});
+
+test('two peers, rollback over a 90 ms link: mispredictions roll back and both peers converge to identical confirmed state', () => {
+  const [a, b] = runTwoPeers('rollback', 90, 4000, 2);
+  assert.ok(a && b);
+  assert.equal(a.fails.length + b.fails.length, 0);
+  assert.ok(a.engine.rollbackCount > 0 && b.engine.rollbackCount > 0, 'the late inputs must have caused rollbacks');
+  assert.ok(a.driver.getSimFrame() > 200 && b.driver.getSimFrame() > 200);
+  assertConverged(a, b);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lost-datagram repair: input datagrams are unordered with maxRetransmits 0 (ADR D7), so a burst longer than the
+// K-frame redundancy window used to leave a hole nobody would ever resend, and both peers stalled until the timeout.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Peer 1's datagrams `[from, from + count)` never arrive (a blackout longer than the redundancy window). */
+function dropBurst(from: number, count: number): DropRule {
+  return (slot, sendIndex) => slot === 1 && sendIndex >= from && sendIndex < from + count;
+}
+
+function assertGapRepairOracle(mutant: LinkOptions['mutant'] = {}): void {
+  // Hash convergence is only comparable where the confirmed frame has a live snapshot (rollback, small delay);
+  // Classic is proven by zero rollbacks instead.
+  const cases: Array<[AttemptMode, number, number]> = [
+    ['lockstep', 8, 6],
+    ['lockstep', 12, 6],
+    ['lockstep', 40, 6],
+    ['rollback', 8, 2],
+    ['rollback', 12, 2],
+    ['rollback', 40, 2],
+  ];
+  for (const [mode, burst, delay] of cases) {
+    const [a, b] = runTwoPeers(mode, 30, 9000, delay, { drop: dropBurst(100, burst), mutant });
+    assert.ok(a && b);
+    const label = `${mode} burst ${burst} delay ${delay}`;
+    assert.deepEqual([...a.fails, ...b.fails], [], `${label}: a lost-datagram burst must not end the match`);
+    assert.ok(a.driver.getSimFrame() > 400 && b.driver.getSimFrame() > 400, `${label}: both peers keep playing`);
+    if (mode === 'lockstep') assert.equal(a.engine.rollbackCount + b.engine.rollbackCount, 0, label);
+    else assertConverged(a, b);
+  }
+}
+
+test('lost-datagram bursts longer than the redundancy window are repaired from the peer ack (no stall-timeout)', () => {
+  assertGapRepairOracle();
+});
+
+test('K4 mutantSkipGapResend: real driver passes the gap-repair oracle, mutated driver fails RED (stall-timeout)', () => {
+  assert.throws(() => assertGapRepairOracle({ mutantSkipGapResend: true }), assert.AssertionError);
+  const [a, b] = runTwoPeers('lockstep', 30, 9000, 6, {
+    drop: dropBurst(100, 12),
+    mutant: { mutantSkipGapResend: true },
+  });
+  assert.deepEqual(a?.fails, ['stall-timeout'], 'without the repair both peers deadlock until the 5 s deadline');
+  assert.deepEqual(b?.fails, ['stall-timeout']);
+});
+
+test('short bursts (inside the redundancy window) never needed the repair path and still recover', () => {
+  for (const mode of ['lockstep', 'rollback'] as const) {
+    const [a, b] = runTwoPeers(mode, 30, 4000, 6, { drop: dropBurst(100, 4), mutant: { mutantSkipGapResend: true } });
+    assert.deepEqual([...(a?.fails ?? []), ...(b?.fails ?? [])], [], mode);
+  }
+});
+
+test('stalled retransmit restarts at the oldest unacked local frame and slides forward as acks arrive', () => {
+  const delay = 8;
+  const K = REDUNDANCY_K;
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay });
+  runFor(rig, 600); // rollback runs 7 + delay frames, then the C edge stall holds it (newest local frame = sim + delay)
+  assert.equal(rig.driver.getSimFrame(), EDGE_STALL_DEPTH + delay);
+  const newest = rig.driver.getSimFrame() + delay;
+
+  const lastPacket = (): Packet => {
+    const p = rig.sent.at(-1);
+    assert.ok(p);
+    return p;
+  };
+  const sendFresh = (): Packet => {
+    rig.sent.length = 0;
+    runFor(rig, 120);
+    return lastPacket();
+  };
+
+  const first = sendFresh();
+  assert.equal(first.startFrame, delay + K - 1, 'no ack yet: repair starts at the oldest authored frame');
+  assert.equal(first.frames.length, K);
+  first.frames.forEach((inp, i) =>
+    assert.deepEqual(inp, defaultLocalInput(first.startFrame - i - delay), `frames[${i}] is the real input`),
+  );
+
+  rig.driver.noteRemoteAck(1, delay + 2); // the peer holds everything through frame delay + 2
+  assert.equal(sendFresh().startFrame, delay + 3 + K - 1, 'window re-anchored at ack + 1');
+
+  rig.driver.noteRemoteAck(1, delay + 1); // acks never move backwards
+  assert.equal(sendFresh().startFrame, delay + 3 + K - 1);
+
+  rig.driver.noteRemoteAck(1, newest - K + 1); // oldest hole is now inside the normal newest window
+  const tail = sendFresh();
+  assert.equal(tail.startFrame, newest, 'back to the plain newest-K redundancy window');
+  assert.equal(tail.frames.length, K);
+});
+
+test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends keep the newest-K window', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b101, localSlot: 0, delay: 2 });
+  rig.driver.noteRemoteAck(0, 50); // own slot
+  rig.driver.noteRemoteAck(1, 50); // vacant slot
+  rig.driver.noteRemoteAck(3, 50); // beyond numPlayers
+  runFor(rig, 100); // still stepping, never stalled
+  assert.equal(rig.driver.isStalled(), false);
+  for (const p of rig.sent) {
+    assert.equal(
+      p.frames.length,
+      Math.min(REDUNDANCY_K, p.startFrame - 2 + 1),
+      'newest-K window, never a repair window',
+    );
+  }
+  rig.sent.length = 0;
+  runFor(rig, 400);
+  assert.equal(rig.driver.isStalled(), true);
+  const stalled = rig.sent.at(-1);
+  assert.ok(stalled);
+  assert.ok(
+    stalled.startFrame <= 2 + REDUNDANCY_K - 1,
+    'the ignored acks did not lift the repair anchor for the real remote (slot 2)',
+  );
 });
