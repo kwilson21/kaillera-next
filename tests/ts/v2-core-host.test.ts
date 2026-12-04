@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import type { GameMode, RoomView, SeatView } from '../../shared/protocol/room-schemas.ts';
 import { NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
+import { AttemptMaskRegistry, planEngineBoot, seatMaskOf } from '../../web/play/attempt-plan.ts';
 import {
   CoreHost,
   type CoreBootParams,
@@ -9,6 +11,9 @@ import {
   type CoreStage,
   type CoreWorkerLike,
 } from '../../web/play/core-host.ts';
+import { EngineSession, type EngineHostPort } from '../../web/play/engine-session.ts';
+import { FutureInputBuffer } from '../../web/play/future-input-buffer.ts';
+import type { LoadedRomRecord } from '../../web/play/rom-library.ts';
 import type { WasmWorkerInMessage, WasmWorkerOutMessage } from '../../web/workers/worker-protocol.ts';
 
 type Log = string[];
@@ -513,5 +518,559 @@ describe('CoreHost (fresh Worker + fresh canvas per boot, generation-tagged)', (
     await h.host.boot(bootParams(2));
     assert.equal(h.host.isRunning(), true);
     assert.equal(h.stage.children.length, 1);
+  });
+});
+
+const SHA = 'c'.repeat(64);
+
+interface ViewSpec {
+  readonly attemptId: number;
+  readonly state?: RoomView['state'];
+  readonly mode?: GameMode;
+  readonly delay?: number;
+  /** Pid per slot 0..3 (null/absent = vacant). */
+  readonly pids: ReadonlyArray<string | null>;
+  readonly sealed?: readonly number[];
+  readonly disconnected?: readonly number[];
+}
+
+function roomView(spec: ViewSpec): RoomView {
+  const seats: SeatView[] = [];
+  for (let slot = 0; slot < 4; slot += 1) {
+    const pid = spec.pids[slot] ?? null;
+    seats.push({
+      slot,
+      pid,
+      name: pid,
+      seatGeneration: pid === null ? 0 : 1,
+      connected: pid !== null && !(spec.disconnected ?? []).includes(slot),
+      disconnectedAtMs: null,
+      sfuOnlyPreferred: false,
+      romReady: pid !== null,
+      sealedAtFrame: (spec.sealed ?? []).includes(slot) ? 100 : null,
+    });
+  }
+  return {
+    roomId: 'CORE01',
+    roomVersion: spec.attemptId + 1,
+    engineVersion: 'v2',
+    mode: spec.mode ?? 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    roomOwnerId: 'p0',
+    matchHostSlot: 0,
+    attemptId: spec.attemptId,
+    delay: spec.delay ?? 2,
+    gameId: 'ssb64',
+    romSha256: SHA,
+    sessionSaveHash: null,
+    seats,
+    spectatorCount: 0,
+    state: spec.state ?? 'playing',
+  };
+}
+
+describe('attempt slot masks (frozen per attemptId, not "highest connected slot + 1")', () => {
+  it('seatMaskOf counts occupied, unsealed seats exactly (sparse slots are not padded; disconnected-but-seated counts)', () => {
+    assert.equal(seatMaskOf(roomView({ attemptId: 1, pids: ['a', null, null, 'd'] })), 0b1001);
+    assert.equal(seatMaskOf(roomView({ attemptId: 1, pids: ['a', 'b', 'c', null], sealed: [1] })), 0b0101);
+    assert.equal(seatMaskOf(roomView({ attemptId: 1, pids: ['a', 'b'], disconnected: [1] })), 0b0011);
+  });
+
+  it('freezes the mask the first time an attempt is observed; later seat churn does not change it', () => {
+    const reg = new AttemptMaskRegistry();
+    assert.equal(reg.observe(roomView({ attemptId: 3, pids: ['a', 'b'] })), 0b0011);
+    assert.equal(
+      reg.observe(roomView({ attemptId: 3, pids: ['a', 'b', 'c'] })),
+      0b0011,
+      'late joiner does not widen it',
+    );
+    assert.equal(
+      reg.observe(roomView({ attemptId: 3, pids: ['a', 'b'], sealed: [1] })),
+      0b0011,
+      'seal does not narrow it',
+    );
+    assert.equal(reg.get(3), 0b0011);
+    assert.equal(
+      reg.observe(roomView({ attemptId: 4, pids: ['a', 'b', 'c'] })),
+      0b0111,
+      'a new attempt freezes a new mask',
+    );
+    assert.equal(reg.get(99), undefined);
+  });
+
+  it('plans a solo boot outside a playing attempt or with ?solo=1, and a masked boot inside one', () => {
+    const solo = { kind: 'boot', attemptId: 0, localSlot: 0, activeSlotMask: 1, delayFrames: 0, mode: 'rollback' };
+    assert.deepEqual(
+      planEngineBoot({ view: null, soloRequested: false, localSlot: null, frozenMask: undefined }),
+      solo,
+    );
+    assert.deepEqual(
+      planEngineBoot({
+        view: roomView({ attemptId: 2, state: 'lobby', pids: ['a', 'b'] }),
+        soloRequested: false,
+        localSlot: 1,
+        frozenMask: 0b11,
+      }),
+      solo,
+    );
+    assert.deepEqual(
+      planEngineBoot({
+        view: roomView({ attemptId: 2, pids: ['a', 'b'] }),
+        soloRequested: true,
+        localSlot: 1,
+        frozenMask: 0b11,
+      }),
+      solo,
+    );
+
+    const view = roomView({ attemptId: 2, pids: ['a', null, 'c'], mode: 'lockstep', delay: 4 });
+    assert.deepEqual(planEngineBoot({ view, soloRequested: false, localSlot: 2, frozenMask: 0b101 }), {
+      kind: 'boot',
+      attemptId: 2,
+      localSlot: 2,
+      activeSlotMask: 0b101,
+      delayFrames: 4,
+      mode: 'lockstep',
+    });
+    const streaming = roomView({ attemptId: 2, pids: ['a', 'b'], mode: 'streaming' });
+    assert.equal(
+      planEngineBoot({ view: streaming, soloRequested: false, localSlot: 0, frozenMask: undefined }).kind,
+      'boot',
+    );
+    const plan = planEngineBoot({ view: streaming, soloRequested: false, localSlot: 0, frozenMask: undefined });
+    assert.equal(plan.kind === 'boot' ? plan.mode : null, 'rollback', 'streaming rooms boot as rollback until Stage 6');
+    const lone = planEngineBoot({
+      view: roomView({ attemptId: 2, pids: ['a'], delay: 3 }),
+      soloRequested: false,
+      localSlot: 0,
+      frozenMask: undefined,
+    });
+    assert.equal(lone.kind === 'boot' ? lone.delayFrames : null, 0, 'a one-seat attempt is solo: delay 0');
+  });
+
+  it('reports spectate when this client holds no seat in the frozen mask', () => {
+    const view = roomView({ attemptId: 5, pids: ['a', 'b'] });
+    assert.deepEqual(planEngineBoot({ view, soloRequested: false, localSlot: null, frozenMask: 0b11 }), {
+      kind: 'spectate',
+      attemptId: 5,
+    });
+    assert.deepEqual(planEngineBoot({ view, soloRequested: false, localSlot: 2, frozenMask: 0b11 }), {
+      kind: 'spectate',
+      attemptId: 5,
+    });
+  });
+});
+
+class RecordingHost implements EngineHostPort {
+  readonly events: string[] = [];
+  readonly boots: CoreBootParams[] = [];
+  /** What the Worker would own after the transfer: the ROM bytes as they were at `boot` time. */
+  readonly romBytes: number[][] = [];
+  readonly remote: Array<{ slot: number; frame: number }> = [];
+  readonly acks: Array<{ slot: number; ackFrame: number }> = [];
+  gate: Promise<void> | null = null;
+  failBoot = false;
+
+  async boot(params: CoreBootParams): Promise<void> {
+    this.events.push(`boot:${params.attemptId}`);
+    this.boots.push(params);
+    this.romBytes.push([...new Uint8Array(params.romBuffer)]);
+    // A real `postMessage(..., [romBuffer])` detaches the buffer on this side; mirror it so aliasing bugs bite.
+    structuredClone(params.romBuffer, { transfer: [params.romBuffer] });
+    if (this.gate) await this.gate;
+    if (this.failBoot) throw new Error('boot exploded');
+  }
+
+  async stop(): Promise<void> {
+    this.events.push('stop');
+  }
+
+  postRemoteInput(slot: number, frame: number): void {
+    this.events.push(`remote:${slot}:${frame}`);
+    this.remote.push({ slot, frame });
+  }
+
+  postRemoteAck(slot: number, ackFrame: number): void {
+    this.events.push(`ack:${slot}:${ackFrame}`);
+    this.acks.push({ slot, ackFrame });
+  }
+}
+
+function rom(name = 'Smash.z64'): LoadedRomRecord {
+  return { sha256: SHA, name, sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array([1, 2, 3, 4]) };
+}
+
+function makeSession(opts: { soloRequested?: boolean; localSlot?: number | null } = {}) {
+  const host = new RecordingHost();
+  const notes: string[] = [];
+  const state = { localSlot: opts.localSlot === undefined ? 0 : opts.localSlot };
+  const session = new EngineSession({
+    host,
+    inputSab: new SharedArrayBuffer(16),
+    audioSab: new SharedArrayBuffer(16),
+    soloRequested: opts.soloRequested ?? false,
+    getLocalSlot: () => state.localSlot,
+    ensureAudioStarted: async () => 44100,
+    onSpectating: (attemptId) => {
+      notes.push(`spectating:${attemptId}`);
+    },
+    onBootFailed: (message) => {
+      notes.push(`failed:${message}`);
+    },
+    onTornDown: () => {
+      notes.push('torn-down');
+    },
+  });
+  return { host, notes, session, state };
+}
+
+const settle = async (): Promise<void> => {
+  await tick();
+  await tick();
+};
+
+describe('EngineSession (new attempt = fresh boot, lobby = teardown, frozen masks, attempt-gated remote inputs)', () => {
+  it('boots a local solo engine for a ROM loaded outside a playing attempt (and again as solo for ?solo=1)', async () => {
+    const { host, session } = makeSession();
+    await session.setRom(rom());
+    assert.equal(host.boots.length, 1);
+    assert.deepEqual(
+      {
+        attemptId: host.boots[0]?.attemptId,
+        localSlot: host.boots[0]?.localSlot,
+        mask: host.boots[0]?.activeSlotMask,
+        delay: host.boots[0]?.delayFrames,
+        mode: host.boots[0]?.mode,
+        rate: host.boots[0]?.audioSampleRate,
+      },
+      { attemptId: 0, localSlot: 0, mask: 1, delay: 0, mode: 'rollback', rate: 44100 },
+    );
+    assert.deepEqual(host.romBytes[0], [1, 2, 3, 4]);
+    assert.equal(session.getEngineAttemptId(), 0);
+  });
+
+  it('hands every boot its OWN transferable copy of the ROM, so the library record survives for rematches', async () => {
+    const { host, session } = makeSession({ localSlot: 1 });
+    const record = rom(); // one record for the whole test: the identity of its buffer is what is asserted
+    await session.setRom(record);
+    assert.notEqual(host.boots[0]?.romBuffer, record.bytes.buffer, 'the Worker never receives the library buffer');
+    assert.equal(record.bytes.byteLength, 4, 'transferring the Worker copy did not detach the library record');
+
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    session.applyRoomView(roomView({ attemptId: 2, pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(
+      host.romBytes,
+      [
+        [1, 2, 3, 4],
+        [1, 2, 3, 4],
+        [1, 2, 3, 4],
+      ],
+      'a rematch / new attempt boots with the complete ROM, not a detached 0-byte buffer',
+    );
+    assert.deepEqual([...record.bytes], [1, 2, 3, 4]);
+  });
+
+  it('boots a FRESH engine for every new attemptId while a ROM is loaded, never twice for the same attempt', async () => {
+    const { host, session } = makeSession({ localSlot: 1 });
+    await session.setRom(rom());
+    assert.deepEqual(host.events, ['boot:0']);
+
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'], mode: 'lockstep', delay: 3 }));
+    await settle();
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'], mode: 'lockstep', delay: 3 }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0', 'boot:1'], 'repeated views of attempt 1 do not re-boot');
+    const first = host.boots[1];
+    assert.equal(first?.localSlot, 1);
+    assert.equal(first?.activeSlotMask, 0b11);
+    assert.equal(first?.mode, 'lockstep');
+    assert.equal(first?.delayFrames, 3);
+
+    session.applyRoomView(roomView({ attemptId: 2, pids: ['a', 'b', 'c'], delay: 5 }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0', 'boot:1', 'boot:2']);
+    assert.equal(host.boots[2]?.activeSlotMask, 0b111);
+    assert.equal(host.boots[2]?.mode, 'rollback');
+
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    assert.equal(host.boots.length, 3, 'a stale lower attempt never re-boots');
+  });
+
+  it('freezes the attempt mask at first sight: a ROM loaded after a seat sealed still boots with the original mask', async () => {
+    const { host, session } = makeSession({ localSlot: 0 });
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'], sealed: [1] }));
+    await session.setRom(rom());
+    assert.equal(host.boots.length, 1);
+    assert.equal(host.boots[0]?.attemptId, 1);
+    assert.equal(host.boots[0]?.activeSlotMask, 0b11);
+  });
+
+  it('tears the engine down when a netplay attempt returns to the lobby, but leaves a solo preview alone', async () => {
+    const { host, notes, session } = makeSession();
+    await session.setRom(rom());
+    session.applyRoomView(roomView({ attemptId: 0, state: 'lobby', pids: ['a'] }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0'], 'solo preview survives lobby views');
+    assert.deepEqual(notes, []);
+
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    session.applyRoomView(roomView({ attemptId: 1, state: 'lobby', pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0', 'boot:1', 'stop']);
+    assert.deepEqual(notes, ['torn-down']);
+    assert.equal(session.getEngineAttemptId(), null);
+
+    session.applyRoomView(roomView({ attemptId: 1, state: 'lobby', pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0', 'boot:1', 'stop'], 'a second lobby view does not stop twice');
+
+    session.applyRoomView(roomView({ attemptId: 2, pids: ['a', 'b'] }));
+    await settle();
+    assert.equal(host.boots.at(-1)?.attemptId, 2, 'the next attempt boots a fresh engine');
+  });
+
+  it('does not boot without a ROM; the ROM loaded later boots the current playing attempt', async () => {
+    const { host, session } = makeSession({ localSlot: 1 });
+    session.applyRoomView(roomView({ attemptId: 4, pids: ['a', 'b'] }));
+    await settle();
+    assert.equal(host.boots.length, 0);
+    await session.setRom(rom());
+    assert.equal(host.boots[0]?.attemptId, 4);
+    assert.equal(host.boots[0]?.localSlot, 1);
+  });
+
+  it('stops the engine and reports spectating when this client has no seat in the attempt', async () => {
+    const { host, notes, session } = makeSession({ localSlot: null });
+    await session.setRom(rom());
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0', 'stop']);
+    assert.deepEqual(notes, ['spectating:1']);
+  });
+
+  it('?solo=1 ignores room views entirely', async () => {
+    const { host, session } = makeSession({ soloRequested: true });
+    await session.setRom(rom());
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    session.applyRoomView(roomView({ attemptId: 1, state: 'lobby', pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0']);
+  });
+
+  it('only forwards remote inputs of the booted attempt; early inputs of the new attempt wait for the Worker, in order', async () => {
+    const { host, session } = makeSession({ localSlot: 0 });
+    await session.setRom(rom());
+    session.routeRemoteInput(0, 1, 5, NEUTRAL_INPUT);
+    assert.deepEqual(host.remote, [{ slot: 1, frame: 5 }], 'inputs for the booted (solo) attempt pass');
+
+    let release: () => void = () => {};
+    host.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    assert.equal(host.events.at(-1), 'boot:1', 'boot of attempt 1 is in flight');
+
+    session.routeRemoteInput(0, 1, 6, NEUTRAL_INPUT);
+    session.routeRemoteInput(2, 1, 7, NEUTRAL_INPUT);
+    session.routeRemoteInput(1, 1, 0, NEUTRAL_INPUT);
+    session.routeRemoteInput(1, 1, 1, NEUTRAL_INPUT);
+    assert.equal(host.remote.length, 1, 'nothing is posted while the new Worker does not exist yet');
+
+    release();
+    await settle();
+    assert.deepEqual(host.remote.slice(1), [
+      { slot: 1, frame: 0 },
+      { slot: 1, frame: 1 },
+    ]);
+    session.routeRemoteInput(1, 1, 2, NEUTRAL_INPUT);
+    session.routeRemoteInput(0, 1, 9, NEUTRAL_INPUT);
+    assert.deepEqual(host.remote.at(-1), { slot: 1, frame: 2 });
+    assert.equal(
+      host.remote.length,
+      4,
+      'stale attempt 0 was ignored and future attempt 2 is not delivered to attempt 1',
+    );
+
+    // The held attempt-2 input is delivered to the engine of attempt 2 once that attempt boots.
+    session.applyRoomView(roomView({ attemptId: 2, pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.remote.slice(4), [{ slot: 1, frame: 7 }]);
+  });
+
+  it('holds remote inputs of a not-yet-adopted attempt and replays them, in order and de-duplicated, when it boots', async () => {
+    // The peer authored frames 2..5 of attempt 1 before this client's RoomView/ROM adopted that attempt, and the
+    // sender only repeats the newest K frames: dropping these early packets would deadlock the pair for good.
+    const { host, session } = makeSession({ localSlot: 0 });
+    await session.setRom(rom());
+    for (const frame of [2, 3, 4, 5]) session.routeRemoteInput(1, 1, frame, NEUTRAL_INPUT);
+    for (const frame of [4, 5, 6]) session.routeRemoteInput(1, 1, frame, NEUTRAL_INPUT); // retransmitted overlap
+    session.routeRemoteInput(1, 2, 2, NEUTRAL_INPUT);
+    assert.deepEqual(host.remote, [], 'nothing reaches the solo engine of attempt 0');
+
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b', 'c'] }));
+    await settle();
+    assert.deepEqual(host.remote, [
+      { slot: 1, frame: 2 },
+      { slot: 1, frame: 3 },
+      { slot: 1, frame: 4 },
+      { slot: 1, frame: 5 },
+      { slot: 1, frame: 6 },
+      { slot: 2, frame: 2 },
+    ]);
+    session.routeRemoteInput(1, 1, 7, NEUTRAL_INPUT);
+    assert.deepEqual(host.remote.at(-1), { slot: 1, frame: 7 }, 'live inputs flow straight through afterwards');
+  });
+
+  it('inputs for an attempt that is already over are never held (a torn-down attempt cannot boot again)', async () => {
+    const { host, session } = makeSession({ localSlot: 0 });
+    await session.setRom(rom());
+    session.applyRoomView(roomView({ attemptId: 3, pids: ['a', 'b'] }));
+    await settle();
+    session.applyRoomView(roomView({ attemptId: 3, state: 'lobby', pids: ['a', 'b'] }));
+    await settle();
+    assert.equal(session.getEngineAttemptId(), null);
+    session.routeRemoteInput(3, 1, 4, NEUTRAL_INPUT); // late packet of the finished attempt
+    session.routeRemoteInput(2, 1, 4, NEUTRAL_INPUT);
+    session.routeRemoteInput(0, 1, 4, NEUTRAL_INPUT);
+    session.applyRoomView(roomView({ attemptId: 4, pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.remote, [], 'attempt 4 starts clean: nothing from attempts 0..3 leaks into it');
+  });
+
+  it('forwards remote acks only for the booted attempt and only once its Worker exists', async () => {
+    const { host, session } = makeSession({ localSlot: 0 });
+    await session.setRom(rom());
+    session.routeRemoteAck(0, 1, 9);
+    assert.deepEqual(host.acks, [{ slot: 1, ackFrame: 9 }]);
+
+    let release: () => void = () => {};
+    host.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    session.routeRemoteAck(1, 1, 3); // the new Worker does not exist yet: dropped, a newer ack follows anyway
+    session.routeRemoteAck(2, 1, 3); // other attempt
+    release();
+    await settle();
+    session.routeRemoteAck(1, 1, 5);
+    session.routeRemoteAck(0, 1, 6); // stale attempt
+    assert.deepEqual(host.acks, [
+      { slot: 1, ackFrame: 9 },
+      { slot: 1, ackFrame: 5 },
+    ]);
+  });
+
+  it('a later setRom supersedes an earlier one that has not reached the host yet', async () => {
+    const { host, session } = makeSession();
+    const a = session.setRom(rom('first.z64'));
+    const b = session.setRom(rom('second.z64'));
+    await Promise.all([a, b]);
+    assert.equal(host.boots.length, 1);
+  });
+
+  it('reports a failed boot once and does not retry the same attempt on every RoomView', async () => {
+    const { host, notes, session } = makeSession();
+    host.failBoot = true;
+    await session.setRom(rom());
+    assert.deepEqual(notes, ['failed:boot exploded']);
+    const view = roomView({ attemptId: 1, pids: ['a', 'b'] });
+    session.applyRoomView(view);
+    await settle();
+    session.applyRoomView(view);
+    await settle();
+    assert.equal(host.boots.length, 2, 'attempt 1 was tried exactly once');
+    assert.equal(notes.length, 2);
+  });
+
+  it('is inert after dispose: a ROM load that was still in flight cannot boot a Worker nobody will stop', async () => {
+    const { host, notes, session } = makeSession({ localSlot: 0 });
+    session.dispose();
+    await session.setRom(rom()); // the hashing/caching of a ROM finishing after the user left the room
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    session.routeRemoteInput(1, 1, 2, NEUTRAL_INPUT);
+    session.routeRemoteAck(1, 1, 2);
+    await settle();
+    assert.deepEqual(host.events, ['stop'], 'only the dispose-time stop ever reaches the host');
+    assert.deepEqual(notes, []);
+    assert.equal(session.getEngineAttemptId(), null);
+    assert.equal(session.getRom(), null);
+  });
+
+  it('dispose during an in-flight boot discards it and its queued inputs', async () => {
+    const { host, session } = makeSession({ localSlot: 0 });
+    let release: () => void = () => {};
+    host.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const loading = session.setRom(rom());
+    await settle();
+    session.routeRemoteInput(0, 1, 2, NEUTRAL_INPUT);
+    session.dispose();
+    release();
+    await loading;
+    await settle();
+    assert.deepEqual(host.remote, [], 'queued inputs of the discarded boot are never posted');
+    assert.equal(session.getEngineAttemptId(), null);
+  });
+});
+
+describe('FutureInputBuffer (bounded holding area for inputs of attempts this client has not adopted)', () => {
+  const input = NEUTRAL_INPUT;
+
+  it('keeps arrival order, collapses duplicates and hands an attempt over exactly once', () => {
+    const buf = new FutureInputBuffer();
+    buf.add(5, 1, 10, input);
+    buf.add(5, 2, 10, input);
+    buf.add(5, 1, 9, input);
+    buf.add(5, 1, 10, input);
+    assert.deepEqual(
+      buf.take(5).map((e) => [e.slot, e.frame]),
+      [
+        [1, 10],
+        [2, 10],
+        [1, 9],
+      ],
+    );
+    assert.deepEqual(buf.take(5), []);
+  });
+
+  it('is bounded: per-attempt entries drop the NEWEST on overflow, and only the highest attempt ids are kept', () => {
+    const buf = new FutureInputBuffer(2, 3);
+    for (let f = 0; f < 10; f += 1) buf.add(7, 1, f, input);
+    assert.deepEqual(
+      buf.take(7).map((e) => e.frame),
+      [0, 1, 2],
+      'the earliest frames are the ones contiguity needs',
+    );
+
+    buf.add(10, 1, 0, input);
+    buf.add(11, 1, 0, input);
+    buf.add(9, 1, 0, input); // lower than both held attempts: refused
+    buf.add(12, 1, 0, input); // evicts the lowest held attempt (10)
+    assert.deepEqual(buf.take(9), []);
+    assert.deepEqual(buf.take(10), []);
+    assert.equal(buf.take(11).length, 1);
+    assert.equal(buf.take(12).length, 1);
+  });
+
+  it('discardThrough forgets attempts up to and including the given id; clear forgets everything', () => {
+    const buf = new FutureInputBuffer();
+    buf.add(2, 1, 0, input);
+    buf.add(3, 1, 0, input);
+    buf.discardThrough(2);
+    assert.deepEqual(buf.take(2), []);
+    assert.equal(buf.take(3).length, 1);
+    buf.add(4, 1, 0, input);
+    buf.clear();
+    assert.deepEqual(buf.take(4), []);
   });
 });
