@@ -2,7 +2,9 @@ import { WIRE_VERSION } from '../../shared/constants.ts';
 import { decodeInputPacket, encodeInputPacket } from '../../shared/protocol/wire-codec.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-import type { WasmWorkerInMessage, WasmWorkerOutMessage } from '../workers/wasm-core-worker.ts';
+import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
+import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
+import { createAudioGraph } from './audio-graph.ts';
 import {
   bindLiveInputControls,
   N64_BTN_A,
@@ -11,12 +13,15 @@ import {
   N64_BTN_Z,
   type LiveInputBinding,
 } from './controls.ts';
-import { listCachedRoms, loadCachedRom, saveRomToLibrary, type LoadedRomRecord } from './rom-library.ts';
+import { CoreHost } from './core-host.ts';
+import { EngineSession } from './engine-session.ts';
+import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
 
 export interface LiveEmulatorOptions {
   readonly doc: Document;
-  readonly canvas: HTMLCanvasElement;
+  /** Persistent container (`#v2-stage`) that owns the game canvas; the canvas itself is replaced on every boot. */
+  readonly stage: HTMLElement;
   readonly inputSab: SharedArrayBuffer;
   readonly audioSab: SharedArrayBuffer;
   readonly controller: PlaySessionController;
@@ -24,6 +29,7 @@ export interface LiveEmulatorOptions {
   readonly roomId: string;
   readonly soloRequested: boolean;
   readonly onStatus: (message: string) => void;
+  readonly onCanvasReplaced?: (canvas: HTMLCanvasElement) => void;
 }
 
 export interface LiveEmulatorHandle {
@@ -32,30 +38,18 @@ export interface LiveEmulatorHandle {
   dispose(): void;
 }
 
-function requiredSlotSpan(view: RoomView | null): number {
-  if (!view) return 1;
-  let maxSlot = -1;
-  for (const seat of view.seats) {
-    if (seat.pid !== null && seat.connected && seat.slot > maxSlot) {
-      maxSlot = seat.slot;
-    }
-  }
-  return Math.max(1, Math.min(4, maxSlot + 1));
+const CORE_WORKER_URL = '/workers/v2-core-worker.js';
+
+function slotLabels(slots: readonly number[]): string {
+  return slots.map((s) => `P${s + 1}`).join(', ');
 }
 
 /**
- * Connects the browser `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls,
- * dedicated WebGL2 WASM Worker (`/static/dist/v2-core-worker.js`), and live SFU transport.
+ * Connects the stage `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls, the generation-tagged
+ * WebGL2 WASM Worker (`CoreHost`, fresh Worker + canvas per boot) and the live SFU transport.
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
-  const { doc, canvas, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
-  const rawRomInput = doc.getElementById('v2-rom-file-input');
-  const romInput = rawRomInput instanceof HTMLInputElement ? rawRomInput : null;
-  const dropZone = doc.getElementById('v2-rom-dropzone');
-  const rawCachedSelect = doc.getElementById('v2-cached-rom-select');
-  const cachedSelect = rawCachedSelect instanceof HTMLSelectElement ? rawCachedSelect : null;
-  const rawCachedLoadBtn = doc.getElementById('v2-cached-rom-load-btn');
-  const cachedLoadBtn = rawCachedLoadBtn instanceof HTMLButtonElement ? rawCachedLoadBtn : null;
+  const { doc, stage, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
   const rawStartMatchBtn = doc.getElementById('v2-start-match-btn');
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
   const rawCopyInviteBtn = doc.getElementById('v2-copy-invite-btn');
@@ -67,60 +61,121 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const perfReadout = doc.getElementById('v2-perf-readout');
   const romOverlay = doc.getElementById('v2-rom-overlay');
 
-  let worker: Worker | null = null;
-  let canvasTransferred = false;
-  let loadedRom: LoadedRomRecord | null = null;
-  let latestView: RoomView | null = null;
-  let activeAttemptId = 0;
-  let audioCtx: AudioContext | null = null;
-  let audioGain: GainNode | null = null;
-  let audioMuted = false;
-  let audioVolume = 0.8;
-
-  const ensureAudioStarted = async (): Promise<number> => {
-    if (typeof AudioContext !== 'function') return 48000;
-    if (!audioCtx) {
-      const ctx = new AudioContext({ latencyHint: 'interactive' });
-      await ctx.audioWorklet.addModule('/audio/sab-worklet-processor.js');
-      const node = new AudioWorkletNode(ctx, 'kn-sab-audio-processor', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        processorOptions: { sab: audioSab, targetFillFrames: 2048 },
-      });
-      const gain = ctx.createGain();
-      gain.gain.value = audioMuted ? 0 : audioVolume;
-      node.connect(gain);
-      gain.connect(ctx.destination);
-      audioCtx = ctx;
-      audioGain = gain;
-    }
-    if (audioCtx.state === 'suspended') {
-      await audioCtx.resume();
-    }
-    return audioCtx.sampleRate;
+  const audio = createAudioGraph(audioSab);
+  const showOverlay = (): void => {
+    if (romOverlay) romOverlay.hidden = false;
   };
 
-  volSlider?.addEventListener('input', () => {
-    const parsed = Number(volSlider.value);
-    if (Number.isFinite(parsed)) {
-      audioVolume = Math.max(0, Math.min(1, parsed));
-      if (audioGain && !audioMuted) {
-        audioGain.gain.value = audioVolume;
+  let runningText = '';
+  const describeRunning = (): string => {
+    const info = session.getBootInfo();
+    if (!info) return 'Running';
+    const players = popcount(info.activeSlotMask);
+    const mode = info.mode === 'lockstep' ? 'Classic' : 'Rollback';
+    return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
+  };
+
+  const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
+    switch (msg.kind) {
+      case 'ready': {
+        if (romOverlay) romOverlay.hidden = true;
+        if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
+        const canvas = host.getCanvas();
+        canvas.tabIndex = 0;
+        canvas.focus();
+        runningText = describeRunning();
+        onStatus(runningText);
+        break;
       }
+      case 'local-input':
+        transport.sendInputs(
+          encodeInputPacket({
+            version: WIRE_VERSION,
+            attemptId: msg.attemptId,
+            slot: msg.slot,
+            startFrame: msg.startFrame,
+            ackFrame: msg.ackFrame,
+            frames: msg.frames,
+          }),
+        );
+        break;
+      case 'stats':
+        if (perfReadout) {
+          perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
+        }
+        break;
+      case 'stalled': {
+        // Non-fatal: the status line lives in the (hidden) ROM overlay, so also show it in the toolbar readout.
+        const text = `Waiting for ${slotLabels(msg.waitingSlots)}… (${Math.floor(msg.elapsedMs / 1000)}s)`;
+        if (perfReadout) perfReadout.textContent = text;
+        onStatus(text);
+        break;
+      }
+      case 'stall-cleared':
+        onStatus(runningText || describeRunning());
+        break;
+      case 'error':
+        // Fatal: the Worker stopped its loop. Bring the overlay (and its status line) back so the user sees why.
+        showOverlay();
+        onStatus(`Emulator error (${msg.code}): ${msg.message}`);
+        break;
+      default:
+        break;
     }
+  };
+
+  const host = new CoreHost<HTMLCanvasElement>({
+    doc,
+    stage,
+    workerUrl: CORE_WORKER_URL,
+    onMessage: handleWorkerMessage,
+    onCanvasReplaced: (canvas) => {
+      opts.onCanvasReplaced?.(canvas);
+    },
+    onWorkerError: (message) => {
+      showOverlay();
+      onStatus(`Core worker failed: ${message}`);
+    },
   });
 
-  const resumeAudioOnGesture = (): void => {
-    if (audioCtx && audioCtx.state === 'suspended') {
-      void audioCtx.resume();
-    }
+  const session: EngineSession = new EngineSession({
+    host,
+    inputSab,
+    audioSab,
+    soloRequested,
+    getLocalSlot: () => controller.getLocalSlot(),
+    ensureAudioStarted: () => audio.ensureStarted(),
+    onSpectating: (attemptId) => {
+      showOverlay();
+      onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
+    },
+    onBootFailed: (message) => {
+      showOverlay();
+      onStatus(message);
+    },
+    onTornDown: () => {
+      showOverlay();
+      runningText = '';
+      if (perfReadout) perfReadout.textContent = 'Idle';
+      onStatus('Match ended — back in the lobby.');
+    },
+  });
+
+  // Everything attached to the page's own DOM is detached again by `dispose()` (the page outlives the emulator).
+  let disposed = false;
+  const detach: Array<() => void> = [];
+  const listen = (target: EventTarget, type: string, handler: (ev: Event) => void): void => {
+    target.addEventListener(type, handler);
+    detach.push(() => target.removeEventListener(type, handler));
   };
-  doc.addEventListener('pointerdown', resumeAudioOnGesture);
-  doc.addEventListener('keydown', resumeAudioOnGesture);
+  if (volSlider) listen(volSlider, 'input', () => audio.setVolume(Number(volSlider.value)));
+  const resumeAudioOnGesture = (): void => {
+    audio.resumeOnGesture();
+  };
+  listen(doc, 'pointerdown', resumeAudioOnGesture);
+  listen(doc, 'keydown', resumeAudioOnGesture);
 
   const controls: LiveInputBinding = bindLiveInputControls(inputSab, doc);
-
   const wireTouchBtn = (id: string, mask: number): void => {
     const el = doc.getElementById(id);
     if (!el) return;
@@ -132,10 +187,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       ev.preventDefault();
       controls.setTouchButton(mask, false);
     };
-    el.addEventListener('pointerdown', down);
-    el.addEventListener('pointerup', up);
-    el.addEventListener('pointercancel', up);
-    el.addEventListener('pointerleave', up);
+    listen(el, 'pointerdown', down);
+    listen(el, 'pointerup', up);
+    listen(el, 'pointercancel', up);
+    listen(el, 'pointerleave', up);
   };
   wireTouchBtn('v2-touch-a', N64_BTN_A);
   wireTouchBtn('v2-touch-b', N64_BTN_B);
@@ -143,243 +198,67 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   wireTouchBtn('v2-touch-start', N64_BTN_START);
 
   const unsubInputs = transport.onInputs((_fromSlot, payload) => {
-    if (!worker) return;
     const decoded = decodeInputPacket(payload);
     if (!decoded.ok) return;
     const pkt = decoded.packet;
-    if (pkt.attemptId !== activeAttemptId) return;
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
-      if (frame >= 0 && input) {
-        const msg: WasmWorkerInMessage = { kind: 'remote-input', slot: pkt.slot, frame, input };
-        worker.postMessage(msg);
-      }
+      if (frame >= 0 && input) session.routeRemoteInput(pkt.attemptId, pkt.slot, frame, input);
     }
+    session.routeRemoteAck(pkt.attemptId, pkt.slot, pkt.ackFrame);
   });
 
-  const bootWorkerWithRom = async (rom: LoadedRomRecord): Promise<void> => {
-    if (typeof Worker !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') {
-      onStatus('This browser does not support OffscreenCanvas WebGL2 Workers.');
-      return;
-    }
-    let audioSampleRate = 48000;
-    try {
-      audioSampleRate = await ensureAudioStarted();
-    } catch {
-      // Keep video/emulation running even if browser blocks AudioContext before gesture.
-    }
-    const isPlaying = !soloRequested && latestView?.state === 'playing';
-    const players = isPlaying ? requiredSlotSpan(latestView) : 1;
-    const localSlot = isPlaying ? (controller.getLocalSlot() ?? 0) : 0;
-    const attemptId = isPlaying ? (latestView?.attemptId ?? 1) : 0;
-    const selectedDelay = delaySelect ? Number(delaySelect.value) : 2;
-    const delayFrames =
-      players === 1
-        ? 0
-        : Math.max(1, Math.min(12, latestView?.delay ?? (Number.isFinite(selectedDelay) ? selectedDelay : 2)));
-    activeAttemptId = attemptId;
-
-    if (worker) {
-      worker.postMessage({ kind: 'stop' } satisfies WasmWorkerInMessage);
-      worker.terminate();
-      worker = null;
-    }
-    if (canvasTransferred) {
-      onStatus('Reloading canvas for new ROM…');
-      globalThis.location.reload();
-      return;
-    }
-
-    const offscreen = canvas.transferControlToOffscreen();
-    canvasTransferred = true;
-    const w = new Worker('/workers/v2-core-worker.js', { type: 'module' });
-    worker = w;
-
-    w.onmessage = (ev: MessageEvent<WasmWorkerOutMessage>) => {
-      const msg = ev.data;
-      if (msg.kind === 'ready') {
-        if (romOverlay) romOverlay.hidden = true;
-        if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
-        canvas.tabIndex = 0;
-        canvas.focus();
-        onStatus(`Running ${rom.name} (${players === 1 ? 'Solo 0f' : `${players}P Rollback ${delayFrames}f`})`);
-      } else if (msg.kind === 'local-input') {
-        const encoded = encodeInputPacket({
-          version: WIRE_VERSION,
-          attemptId: msg.attemptId,
-          slot: msg.slot,
-          startFrame: msg.startFrame,
-          ackFrame: msg.ackFrame,
-          frames: msg.frames,
-        });
-        transport.sendInputs(encoded);
-      } else if (msg.kind === 'stats') {
-        if (perfReadout) {
-          perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
-        }
-      } else if (msg.kind === 'error') {
-        onStatus(`Emulator error: ${msg.message}`);
-      }
-    };
-    w.onerror = (err) => {
-      onStatus(`Core worker failed: ${err.message}`);
-    };
-
-    const romCopy = new ArrayBuffer(rom.bytes.byteLength);
-    new Uint8Array(romCopy).set(rom.bytes);
-    const bootMsg: WasmWorkerInMessage = {
-      kind: 'boot',
-      canvas: offscreen,
-      inputSab,
-      audioSab,
-      audioSampleRate,
-      romBuffer: romCopy,
-      attemptId,
-      localSlot,
-      numPlayers: players,
-      delayFrames,
-    };
-    w.postMessage(bootMsg, [offscreen, romCopy]);
-  };
-
-  const handleRomBytes = async (name: string, bytes: Uint8Array): Promise<void> => {
-    onStatus(`Hashing & caching ${name} locally…`);
-    const record = await saveRomToLibrary(name, bytes);
-    loadedRom = record;
-    await refreshCachedRomSelect();
-    if (startMatchBtn) startMatchBtn.disabled = false;
-    await bootWorkerWithRom(record);
-  };
-
-  const refreshCachedRomSelect = async (): Promise<void> => {
-    if (!cachedSelect) return;
-    const metas = await listCachedRoms();
-    cachedSelect.innerHTML = '';
-    if (metas.length === 0) {
-      const opt = doc.createElement('option');
-      opt.value = '';
-      opt.textContent = 'No saved ROMs yet — drop a .z64 file';
-      cachedSelect.appendChild(opt);
-      if (cachedLoadBtn) cachedLoadBtn.disabled = true;
-      return;
-    }
-    for (const meta of metas) {
-      const opt = doc.createElement('option');
-      opt.value = meta.sha256;
-      opt.textContent = `${meta.name} (${(meta.sizeBytes / (1024 * 1024)).toFixed(1)} MiB)`;
-      cachedSelect.appendChild(opt);
-    }
-    if (cachedLoadBtn) cachedLoadBtn.disabled = false;
-  };
-
-  const onFileSelected = async (file: File | undefined): Promise<void> => {
-    if (!file) return;
-    const buf = new Uint8Array(await file.arrayBuffer());
-    await handleRomBytes(file.name, buf);
-  };
-
-  romInput?.addEventListener('change', () => {
-    void onFileSelected(romInput.files?.[0]);
-  });
-
-  dropZone?.addEventListener('dragover', (ev) => {
-    ev.preventDefault();
-    dropZone.classList.add('v2-drop-active');
-  });
-  dropZone?.addEventListener('dragleave', () => {
-    dropZone.classList.remove('v2-drop-active');
-  });
-  dropZone?.addEventListener('drop', (ev) => {
-    ev.preventDefault();
-    dropZone.classList.remove('v2-drop-active');
-    const file = ev.dataTransfer?.files?.[0];
-    void onFileSelected(file);
-  });
-
-  cachedLoadBtn?.addEventListener('click', () => {
-    const sha = cachedSelect?.value ?? '';
-    if (!sha) return;
-    void loadCachedRom(sha).then((rec) => {
-      if (!rec) {
-        onStatus('Saved ROM not found in local storage.');
-        return;
-      }
-      loadedRom = rec;
+  const romLoader = bindRomLoader({
+    doc,
+    onStatus,
+    onRom: (record) => {
+      if (disposed) return; // a load that was still hashing/caching when the user left
       if (startMatchBtn) startMatchBtn.disabled = false;
-      void bootWorkerWithRom(rec);
-    });
+      void session.setRom(record);
+    },
   });
 
-  startMatchBtn?.addEventListener('click', () => {
-    if (!loadedRom) {
+  const onStartMatch = (): void => {
+    const rom = session.getRom();
+    if (!rom) {
       onStatus('Load a ROM first before starting the room match.');
       return;
     }
-    const mode = latestView?.mode ?? 'rollback';
-    const players = requiredSlotSpan(latestView);
-    const chosenDelay = delaySelect && delaySelect.value !== 'auto' ? Number(delaySelect.value) : 2;
-    const delay = players === 1 ? 0 : Math.max(1, Math.min(12, Number.isFinite(chosenDelay) ? chosenDelay : 2));
-    controller.startAttempt({
-      mode,
-      delay,
-      romSha256: loadedRom.sha256,
-      sessionSaveHash: null,
-    });
+    const view = controller.getLatestView();
+    const mode = view?.mode ?? 'rollback';
+    const players = connectedPlayerCount(view);
+    const delay = delayForStart(players, delaySelect?.value);
+    controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
     const modeLabel = mode === 'lockstep' ? 'classic' : mode;
     onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
-  });
+  };
+  if (startMatchBtn) listen(startMatchBtn, 'click', onStartMatch);
 
-  copyInviteBtn?.addEventListener('click', () => {
+  const onCopyInvite = (): void => {
     const inviteUrl = `${globalThis.location.origin}/play/play-v2.html?room=${encodeURIComponent(roomId)}`;
     void globalThis.navigator.clipboard?.writeText(inviteUrl).then(
       () => onStatus(`Invite link copied: ${inviteUrl}`),
       () => onStatus(`Share this URL: ${inviteUrl}`),
     );
-  });
-
-  void refreshCachedRomSelect();
+  };
+  if (copyInviteBtn) listen(copyInviteBtn, 'click', onCopyInvite);
 
   return {
     applyRoomView(view: RoomView): void {
-      latestView = view;
-      if (worker && view.state === 'playing' && view.attemptId > activeAttemptId) {
-        activeAttemptId = view.attemptId;
-        const players = requiredSlotSpan(view);
-        const localSlot = controller.getLocalSlot() ?? 0;
-        const msg: WasmWorkerInMessage = {
-          kind: 'reconfigure',
-          attemptId: view.attemptId,
-          localSlot,
-          numPlayers: players,
-          delayFrames: players === 1 ? 0 : Math.max(1, view.delay),
-        };
-        worker.postMessage(msg);
-      }
+      session.applyRoomView(view);
     },
     setAudioMuted(muted: boolean): void {
-      audioMuted = muted;
-      if (audioGain) {
-        audioGain.gain.value = muted ? 0 : audioVolume;
-      }
+      audio.setMuted(muted);
     },
     dispose(): void {
-      doc.removeEventListener('pointerdown', resumeAudioOnGesture);
-      doc.removeEventListener('keydown', resumeAudioOnGesture);
+      disposed = true;
+      for (const off of detach.splice(0)) off();
       unsubInputs();
       controls.dispose();
-      if (audioCtx) {
-        void audioCtx.close().catch(() => {
-          // Ignore already-closed AudioContext errors.
-        });
-        audioCtx = null;
-        audioGain = null;
-      }
-      if (worker) {
-        worker.postMessage({ kind: 'stop' } satisfies WasmWorkerInMessage);
-        worker.terminate();
-        worker = null;
-      }
+      romLoader.dispose();
+      session.dispose(); // before the audio graph: an in-flight boot must not recreate it
+      audio.dispose();
     },
   };
 }
