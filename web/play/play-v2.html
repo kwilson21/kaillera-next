@@ -9,12 +9,15 @@
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
     <link rel="stylesheet" href="/static/play.css" />
-    <link rel="stylesheet" href="./play-v2.css" />
+    <link rel="stylesheet" href="/play/play-v2.css" />
   </head>
   <body>
     <!-- Full-viewport game canvas (exact original kaillera-next #game stage) -->
     <div id="game" class="v2-game-stage">
-      <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
+      <!-- Persistent stage: owns the canvas, which is replaced on every ROM/attempt boot; fullscreen targets THIS. -->
+      <div id="v2-stage" class="v2-stage">
+        <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
+      </div>
     </div>
 
     <!-- Pre-game / Room overlay card (exact original #overlay + .overlay-card styling) -->
