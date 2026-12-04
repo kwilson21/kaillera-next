@@ -317,16 +317,30 @@ describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', (
     sock0.onopen?.();
     assert.equal(sock0.sent.length, 1);
 
-    // Server sends roomVersion=3 + reconnectToken
+    // Server sends roomVersion=3 + reconnectToken (the token only ever travels in the `joined` reply)
     sock0.onmessage?.({
-      data: JSON.stringify({ type: 'room-view', view: makeRoomView(3), reconnectToken: 'hmac-tok-1' }),
+      data: JSON.stringify({
+        type: 'joined',
+        role: 'player',
+        slot: 0,
+        seatGeneration: 1,
+        reconnectToken: 'hmac-tok-1',
+        view: makeRoomView(3),
+      }),
     });
     assert.equal(views.length, 1);
     assert.equal(client.getReconnectToken(), 'hmac-tok-1');
 
     // Stale roomVersion=2 ignored AND must not overwrite reconnectToken
     sock0.onmessage?.({
-      data: JSON.stringify({ type: 'room-view', view: makeRoomView(2), reconnectToken: 'stale-tok' }),
+      data: JSON.stringify({
+        type: 'joined',
+        role: 'player',
+        slot: 0,
+        seatGeneration: 1,
+        reconnectToken: 'stale-tok',
+        view: makeRoomView(2),
+      }),
     });
     assert.equal(views.length, 1);
     assert.equal(client.getReconnectToken(), 'hmac-tok-1');
