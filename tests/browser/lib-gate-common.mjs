@@ -47,7 +47,11 @@ export function readNumberEnv(name, fallback, min) {
   return value;
 }
 
-/** ROM bytes from `KN_ROM` (path) or, if unset, `KN_ROM_URL` (http/https). Neither present -> fail closed. */
+/**
+ * ROM bytes from `KN_ROM` (path) or, if unset, `KN_ROM_URL` (http/https). Neither present -> fail closed.
+ * The URL path has one wall-clock deadline (`KN_ROM_FETCH_TIMEOUT_SEC`, default 300 s) covering the request AND
+ * the body read, so a server that stalls after its headers or mid-body cannot hang the runner (AGENTS.md:24).
+ */
 export async function loadRomBytes() {
   const romPath = process.env.KN_ROM ?? '';
   const romUrl = process.env.KN_ROM_URL ?? '';
@@ -56,14 +60,19 @@ export async function loadRomBytes() {
     return { bytes: readFileSync(romPath), source: romPath };
   }
   if (romUrl !== '') {
+    const timeoutSec = readNumberEnv('KN_ROM_FETCH_TIMEOUT_SEC', 300, 1);
+    const signal = AbortSignal.timeout(timeoutSec * 1000);
     let response;
+    let bytes;
     try {
-      response = await fetch(romUrl);
+      response = await fetch(romUrl, { signal });
+      if (!response.ok) failClosed(`KN_ROM_URL fetch returned HTTP ${response.status}.`);
+      bytes = Buffer.from(await response.arrayBuffer());
     } catch (err) {
+      if (signal.aborted) failClosed(`KN_ROM_URL fetch timed out after ${timeoutSec} s.`);
       failClosed(`KN_ROM_URL fetch failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (!response.ok) failClosed(`KN_ROM_URL fetch returned HTTP ${response.status}.`);
-    return { bytes: Buffer.from(await response.arrayBuffer()), source: romUrl };
+    return { bytes, source: romUrl };
   }
   return failClosed('KN_ROM (path) or KN_ROM_URL is required and neither is set.');
 }
