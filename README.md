@@ -116,9 +116,8 @@ also stores match diagnostics and feedback.
   resulting `.data`, `.js`, and `.wasm` files from `build/output/` into
   `web/static/ejs/cores/` together. [Build script](build/build.sh) ·
   [C rollback engine](build/kn_rollback/)
-- Quint models cover room and connection behavior.
-  [Models](specs/) · [Netcode diagrams](docs/netcode-diagrams.md) ·
-  [Netplay invariants](docs/netplay-invariants.md)
+- [Netplay invariants](docs/netplay-invariants.md) cover room and
+  connection behavior.
 
 ### Functional design matrix
 
@@ -133,8 +132,7 @@ its behavior.
 ## Contributing
 
 Run `just build` to type-check, run the TypeScript tests, and bundle the
-frontend. Run `just spec` to check the Quint models. For browser
-tests, development conventions, and release history, see
+frontend. For browser tests, development conventions, and release history, see
 [CONTRIBUTING.md](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
 
 ## License
