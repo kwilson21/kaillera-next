@@ -5,327 +5,93 @@
  *   1. 1v1 Direct WebRTC DataChannel (`ordered: false, maxRetransmits: 0`)
  *   2. 4P Full-Mesh WebRTC DataChannels (slot 0 <-> slots 1, 2, 3)
  *   3. OpenOrange + LiveKit SFU (`livekit/livekit-server`, production `LiveKitAdapter` + `signLiveKitJwt`)
- *      - Max surviving message size (asserts >= 65,536 bytes byte-exact via SHA-256)
+ *      - Max surviving control-message size: valid `ControlMessageSchema` messages (`confirmed-hash` carrying a
+ *        64 KiB `pageHashesB64`), byte-exact via SHA-256, asserted >= 65,536 bytes.
+ *      - A real transfer through the production `ResumableTransferSender` / `ResumableTransferReceiver`
+ *        (16 KiB chunks, `bufferedAmount` high/low-water backpressure, final SHA-256) over BOTH the SFU adapter and a
+ *        real reliable DataChannel; every message is validated by `ControlMessageSchema` on send and receive.
  *      - 2P SFU vs 1v1 Direct RTT delta (asserts <= 20 ms)
  *      - 4P SFU vs 4P Mesh RTT delta (asserts <= 5 ms)
  *
- * Strictly fail-closed per K4: fails red if LIVEKIT_URL is unreachable or thresholds fail.
+ * Strictly fail-closed per K4: red if LIVEKIT_URL is unreachable, an input is invalid or any threshold fails.
+ *
+ * `KN_G6_SFU=loopback` swaps ONLY the LiveKit server for an in-page loopback relay of real PeerConnections
+ * (tests/browser/lib-loopback-sfu.mjs) so the runner and its mutants can be exercised where no SFU is reachable.
+ * Its numbers are NOT G6 evidence (see the banner it prints).
+ *
+ * Seeded K4 negative controls (`KN_G6_MUTANT`), each a real logic bug in the measured path (see g6-page.mjs):
+ *   size | rtt | drop-chunk | corrupt-byte | skip-ack
  */
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import esbuild from 'esbuild';
-import { chromium } from 'playwright';
 import { signLiveKitJwt } from '../../worker/src/sfu/provider.ts';
+import {
+  failClosed,
+  HTML_TYPE,
+  JS_TYPE,
+  launchGateChromium,
+  readChoiceEnv,
+  readMutantEnv,
+  readNumberEnv,
+  ROOT,
+  startGateServer,
+  withWatchdog,
+} from './lib-gate-common.mjs';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import esbuild from 'esbuild';
 
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const LIVEKIT_URL = process.env.LIVEKIT_URL ?? 'ws://127.0.0.1:7880';
 const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY ?? 'devkey';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? 'devsecret_devsecret_devsecret_32b';
-const PING_SAMPLES = Number(process.env.KN_G6_SAMPLES ?? '60');
-const WATCHDOG_MS = Number(process.env.KN_WATCHDOG_MS ?? '90000');
-const G6_MUTANT = process.env.KN_G6_MUTANT ?? ''; // Seeded K4 negative control: 'size' | 'rtt'
+const PING_SAMPLES = readNumberEnv('KN_G6_SAMPLES', 60, 1);
+const WATCHDOG_MS = readNumberEnv('KN_WATCHDOG_MS', 90_000, 1000);
+// The floor must sit well above the sender's 256 KiB high-water mark: a payload that never exceeds it can finish
+// without ever pausing, and the transfer check requires at least one backpressure pause.
+const TRANSFER_BYTES = readNumberEnv('KN_G6_TRANSFER_BYTES', 2 * 1024 * 1024, 16 * 65_536);
+const TRANSFER_TIMEOUT_MS = readNumberEnv('KN_G6_TRANSFER_TIMEOUT_MS', 20_000, 1000);
+const SFU_BACKEND = readChoiceEnv('KN_G6_SFU', ['livekit', 'loopback'], 'livekit');
+const MUTANT = readMutantEnv('KN_G6_MUTANT', ['size', 'rtt', 'drop-chunk', 'corrupt-byte', 'skip-ack']);
+const LOOPBACK = SFU_BACKEND === 'loopback';
+const LOOPBACK_MAX_PACKET_BYTES = 64_000; // LiveKit's reliable data packet cap, enforced by the loopback hub
 
 const THRESH_MIN_MSG_BYTES = 65_536;
 const THRESH_2P_DELTA_MS = 20.0;
 const THRESH_4P_DELTA_MS = 5.0;
 
-async function bundleBrowserLiveKit() {
-  const result = await esbuild.build({
-    entryPoints: [resolve(ROOT, 'web/transport/livekit-adapter.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'browser',
-    target: 'es2022',
-    write: false,
-  });
-  return result.outputFiles[0].text;
-}
-
-const livekitBundleJs = await bundleBrowserLiveKit();
-
-// Verify LiveKit HTTP endpoint is reachable before launching browsers (fail-closed K4).
-const httpHealthUrl = LIVEKIT_URL.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
-try {
-  const r = await fetch(httpHealthUrl);
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-} catch (err) {
+if (LOOPBACK) {
   console.error(
-    `K4 FAIL-CLOSED: LiveKit server unreachable at ${LIVEKIT_URL}: ${err instanceof Error ? err.message : String(err)}`,
+    '*** KN_G6_SFU=loopback: NO real SFU is involved. This run exercises the runner and its mutants only; ' +
+      'its numbers are NOT G6 evidence. ***',
   );
-  process.exit(1);
-}
-
-const HTML_PAGE = `<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>G6 SFU DataChannel Bench</title></head>
-<body>
-<script type="module">
-import { LiveKitAdapter } from '/livekit-adapter.js';
-
-const pct = (arr, q) => {
-  const s = [...arr].sort((a, b) => a - b);
-  return Number((s[Math.min(s.length - 1, Math.floor(s.length * q))] ?? 0).toFixed(3));
-};
-
-async function sha256Hex(u8) {
-  const buf = await crypto.subtle.digest('SHA-256', u8);
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function createDirectPair(ordered, maxRetransmits) {
-  const pcA = new RTCPeerConnection();
-  const pcB = new RTCPeerConnection();
-  pcA.onicecandidate = (e) => { if (e.candidate) pcB.addIceCandidate(e.candidate); };
-  pcB.onicecandidate = (e) => { if (e.candidate) pcA.addIceCandidate(e.candidate); };
-
-  const dcInit = ordered ? { ordered: true } : { ordered: false, maxRetransmits };
-  const dcA = pcA.createDataChannel('inputs', dcInit);
-  dcA.binaryType = 'arraybuffer';
-
-  let resolveB;
-  const dcBPromise = new Promise((r) => { resolveB = r; });
-  pcB.ondatachannel = (e) => {
-    e.channel.binaryType = 'arraybuffer';
-    resolveB(e.channel);
-  };
-
-  const offer = await pcA.createOffer();
-  await pcA.setLocalDescription(offer);
-  await pcB.setRemoteDescription(offer);
-  const answer = await pcB.createAnswer();
-  await pcB.setLocalDescription(answer);
-  await pcA.setRemoteDescription(answer);
-
-  const dcB = await dcBPromise;
-  await Promise.all([
-    dcA.readyState === 'open' ? Promise.resolve() : new Promise((r) => { dcA.onopen = r; }),
-    dcB.readyState === 'open' ? Promise.resolve() : new Promise((r) => { dcB.onopen = r; }),
-  ]);
-  return { pcA, pcB, dcA, dcB };
-}
-
-async function measureDirectRtt(samples) {
-  const { pcA, pcB, dcA, dcB } = await createDirectPair(false, 0);
+} else {
+  // Verify the LiveKit HTTP endpoint is reachable before launching browsers (fail-closed K4).
+  const httpHealthUrl = LIVEKIT_URL.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
   try {
-    dcB.onmessage = (ev) => { dcB.send(ev.data); };
-    const rtts = [];
-    for (let i = 0; i < samples; i += 1) {
-      const payload = new Uint8Array(48);
-      new DataView(payload.buffer).setUint32(0, i, true);
-      const t0 = performance.now();
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Direct RTT timeout at sample ' + i)), 5000);
-        dcA.onmessage = (ev) => {
-          const dv = new DataView(ev.data instanceof ArrayBuffer ? ev.data : ev.data.buffer);
-          if (dv.getUint32(0, true) === i) {
-            clearTimeout(timer);
-            resolve();
-          }
-        };
-        dcA.send(payload);
-      });
-      rtts.push(performance.now() - t0);
-    }
-    return { p50Ms: pct(rtts, 0.5), p95Ms: pct(rtts, 0.95), samples: rtts.length };
-  } finally {
-    dcA.close(); dcB.close(); pcA.close(); pcB.close();
+    const r = await fetch(httpHealthUrl);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  } catch (err) {
+    failClosed(`LiveKit server unreachable at ${LIVEKIT_URL}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-async function measureMesh4pRtt(samples) {
-  // 4-player full mesh: slot 0 connected directly to slots 1, 2, 3 (plus background cross-links 1-2, 1-3, 2-3).
-  const pairs = [];
-  const starFrom0 = [];
-  for (let i = 0; i < 4; i += 1) {
-    for (let j = i + 1; j < 4; j += 1) {
-      const p = await createDirectPair(false, 0);
-      pairs.push(p);
-      if (i === 0) {
-        p.dcB.onmessage = (ev) => { p.dcB.send(ev.data); };
-        starFrom0.push(p);
-      }
-    }
-  }
-  try {
-    const rtts = [];
-    for (let s = 0; s < samples; s += 1) {
-      const payload = new Uint8Array(48);
-      new DataView(payload.buffer).setUint32(0, s, true);
-      const t0 = performance.now();
-      await Promise.all(starFrom0.map((p) => new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('4P mesh RTT timeout at sample ' + s)), 5000);
-        p.dcA.onmessage = (ev) => {
-          const dv = new DataView(ev.data instanceof ArrayBuffer ? ev.data : ev.data.buffer);
-          if (dv.getUint32(0, true) === s) {
-            clearTimeout(timer);
-            resolve();
-          }
-        };
-        p.dcA.send(payload);
-      })));
-      rtts.push(performance.now() - t0);
-    }
-    return { p50Ms: pct(rtts, 0.5), p95Ms: pct(rtts, 0.95), samples: rtts.length };
-  } finally {
-    for (const p of pairs) { p.dcA.close(); p.dcB.close(); p.pcA.close(); p.pcB.close(); }
-  }
-}
-
-async function connectLiveKitAdapters(livekitUrl, roomId, tokens) {
-  const adapters = [];
-  for (let slot = 0; slot < tokens.length; slot += 1) {
-    const adapter = new LiveKitAdapter({ localSlot: slot });
-    await adapter.connect({
-      provider: 'livekit',
-      roomId,
-      attemptId: 1,
-      slot,
-      canPublishMedia: slot === 0,
-      canSendInputs: true,
-      endpointUrl: livekitUrl,
-      token: tokens[slot],
-    });
-    adapters.push(adapter);
-  }
-  // Wait briefly for SFU participant discovery / WebRTC DataChannel establishment across peers.
-  await new Promise((r) => setTimeout(r, 800));
-  return adapters;
-}
-
-async function measureLiveKitRtt(livekitUrl, roomId, tokens, samples) {
-  const adapters = await connectLiveKitAdapters(livekitUrl, roomId, tokens);
-  const peerCount = adapters.length - 1;
-  try {
-    for (let slot = 1; slot < adapters.length; slot += 1) {
-      adapters[slot].onInputs((fromSlot, payload) => {
-        // Only echo slot 0's probes; ignore peer echoes to avoid broadcast amplification storms.
-        if (fromSlot !== 0) return;
-        const echo = new Uint8Array(payload.byteLength);
-        echo.set(payload);
-        echo[4] = slot; // Tag responder slot
-        adapters[slot].sendInputs(echo);
-      });
-    }
-
-    // Warmup handshake until all remote slots are receiving and echoing.
-    const warmDeadline = performance.now() + 8000;
-    let warmed = false;
-    while (!warmed && performance.now() < warmDeadline) {
-      const seen = new Set();
-      const unsub = adapters[0].onInputs((_from, data) => {
-        if (data.byteLength >= 8 && new DataView(data.buffer, data.byteOffset).getUint32(0, true) === 0xffffffff) {
-          seen.add(data[4]);
-        }
-      });
-      const probe = new Uint8Array(16);
-      new DataView(probe.buffer).setUint32(0, 0xffffffff, true);
-      adapters[0].sendInputs(probe);
-      await new Promise((r) => setTimeout(r, 250));
-      unsub();
-      if (seen.size >= peerCount) warmed = true;
-    }
-    if (!warmed) throw new Error('LiveKit SFU DataChannel peers did not establish echo within 8s');
-
-    const rtts = [];
-    for (let i = 0; i < samples; i += 1) {
-      const payload = new Uint8Array(48);
-      new DataView(payload.buffer).setUint32(0, i + 1, true);
-      const t0 = performance.now();
-      await new Promise((resolve, reject) => {
-        const seen = new Set();
-        const timer = setTimeout(() => {
-          unsub();
-          reject(new Error('LiveKit RTT timeout at sample ' + i + ' (seen=' + seen.size + '/' + peerCount + ')'));
-        }, 5000);
-        const unsub = adapters[0].onInputs((_from, data) => {
-          if (data.byteLength < 8) return;
-          const seq = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
-          if (seq === i + 1) {
-            seen.add(data[4]);
-            if (seen.size >= peerCount) {
-              clearTimeout(timer);
-              unsub();
-              resolve();
-            }
-          }
-        });
-        adapters[0].sendInputs(payload);
-      });
-      rtts.push(performance.now() - t0);
-    }
-    return { p50Ms: pct(rtts, 0.5), p95Ms: pct(rtts, 0.95), samples: rtts.length };
-  } finally {
-    for (const a of adapters) a.disconnect();
-  }
-}
-
-async function probeLiveKitMaxMessageSize(livekitUrl, roomId, tokens) {
-  // Probe reliable control payload survival through production LiveKitAdapter (32 KiB chunked framing, G6 Option 1).
-  const adapters = await connectLiveKitAdapters(livekitUrl, roomId, tokens);
-  try {
-    const sizes = [16384, 32768, 65536, 131072];
-    const results = [];
-    let maxSurvivingBytes = 0;
-    for (const sz of sizes) {
-      const dataB64 = 'A'.repeat(sz);
-      let ok = false;
-      let errMsg = null;
-      try {
-        const recvPromise = new Promise((resolve, reject) => {
-          const t = setTimeout(() => {
-            unsub();
-            reject(new Error('timeout waiting for ' + sz + 'B control payload'));
-          }, 8000);
-          const unsub = adapters[1].onControl((_from, msg) => {
-            if (msg.type === 'transfer-chunk' && msg.dataBase64.length === sz) {
-              clearTimeout(t);
-              unsub();
-              resolve(msg);
-            }
-          });
-        });
-        adapters[0].sendControl({
-          type: 'transfer-chunk',
-          transferId: 'g6-probe-' + sz,
-          chunkIndex: 0,
-          totalChunks: 1,
-          dataBase64: dataB64,
-        });
-        const received = await recvPromise;
-        ok = received.dataBase64 === dataB64;
-        if (!ok) errMsg = 'payload mismatch';
-      } catch (e) {
-        errMsg = e instanceof Error ? e.message : String(e);
-      }
-      results.push({ bytes: sz, ok, error: errMsg });
-      if (ok && sz > maxSurvivingBytes) maxSurvivingBytes = sz;
-    }
-    return { maxSurvivingBytes, probes: results };
-  } finally {
-    for (const a of adapters) a.disconnect();
-  }
-}
-
-globalThis.runG6Bench = async (cfg) => {
-  const direct2p = await measureDirectRtt(cfg.samples);
-  const mesh4p = await measureMesh4pRtt(cfg.samples);
-  const livekit2p = await measureLiveKitRtt(cfg.livekitUrl, cfg.room2p, cfg.tokens2p, cfg.samples);
-  const livekit4p = await measureLiveKitRtt(cfg.livekitUrl, cfg.room4p, cfg.tokens4p, cfg.samples);
-  const sizeProbe = await probeLiveKitMaxMessageSize(cfg.livekitUrl, cfg.roomSize, cfg.tokensSize);
-  return { direct2p, mesh4p, livekit2p, livekit4p, sizeProbe };
-};
-</script>
-</body>
-</html>`;
-
-const livekitSdkBundle = (
+// One bundle so the page, the adapter and the transfer code share a single `ControlMessageSchema` instance.
+const transportBundleJs = (
   await esbuild.build({
     stdin: {
-      contents: "export * from 'livekit-client';",
+      contents: `
+        export { LiveKitAdapter } from './web/transport/livekit-adapter.ts';
+        export {
+          ResumableTransferReceiver,
+          ResumableTransferSender,
+          computeSha256Hex,
+          DEFAULT_HIGH_WATER_BYTES,
+          DEFAULT_LOW_WATER_BYTES,
+          DEFAULT_TRANSFER_CHUNK_BYTES,
+        } from './web/transport/resumable-transfer.ts';
+        export { ControlMessageSchema } from './shared/protocol/control-schemas.ts';
+      `,
       resolveDir: ROOT,
+      loader: 'ts',
     },
     bundle: true,
     format: 'esm',
@@ -335,29 +101,25 @@ const livekitSdkBundle = (
   })
 ).outputFiles[0].text;
 
-const server = createServer((req, res) => {
-  const url = (req.url ?? '/').split('?')[0];
-  if (url === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(HTML_PAGE);
-  } else if (url === '/livekit-adapter.js') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(livekitBundleJs);
-  } else if (url === '/livekit-sdk.js') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(livekitSdkBundle);
-  } else {
-    res.writeHead(404);
-    res.end('Not found');
-  }
-});
+const HTML_PAGE = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>G6 SFU DataChannel Bench</title></head>
+<body><script type="module" src="/g6-page.mjs"></script></body>
+</html>`;
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const { port } = server.address();
+const read = (rel) => readFileSync(resolve(ROOT, rel), 'utf8');
+const server = await startGateServer(
+  {
+    '/': { type: HTML_TYPE, body: HTML_PAGE },
+    '/kn-transport.js': { type: JS_TYPE, body: transportBundleJs },
+    '/lib-loopback-sfu.mjs': { type: JS_TYPE, body: read('tests/browser/lib-loopback-sfu.mjs') },
+    '/g6-page.mjs': { type: JS_TYPE, body: read('tests/browser/g6-page.mjs') },
+  },
+  { isolation: false },
+);
 
 async function mintTokens(roomId, count) {
   const nowSec = Math.floor(Date.now() / 1000);
-  const expSec = nowSec + 600;
   const out = [];
   for (let slot = 0; slot < count; slot += 1) {
     out.push(
@@ -367,7 +129,7 @@ async function mintTokens(roomId, count) {
         req: { roomId, attemptId: 1, slot, role: slot === 0 ? 'host' : 'player' },
         perms: { canPublishMedia: slot === 0, canSendInputs: true },
         nowSec,
-        expSec,
+        expSec: nowSec + 600,
       }),
     );
   }
@@ -384,21 +146,31 @@ const [tokens2p, tokens4p, tokensSize] = await Promise.all([
   mintTokens(roomSize, 2),
 ]);
 
-const launchOpts = { headless: true };
-if (process.env.KN_CHROME_CHANNEL) {
-  launchOpts.channel = process.env.KN_CHROME_CHANNEL;
-} else if (process.platform === 'darwin' && existsSync('/Applications/Google Chrome.app')) {
-  launchOpts.channel = 'chrome';
-}
+const transferPass = (t) =>
+  t.status === 'complete' &&
+  t.shaOk &&
+  t.byteExact &&
+  t.receivedBytes === t.payloadBytes &&
+  t.pauses >= 1 && // the real sender's bufferedAmount high-water backpressure must have engaged
+  t.maxBufferedObserved <= t.highWaterBytes + 32_768; // ... and held (never more than one max chunk past high-water)
 
-const browser = await chromium.launch(launchOpts);
+let browser;
+let failure = null;
 try {
+  browser = await launchGateChromium();
   const page = await browser.newPage();
-  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
-  const res = await Promise.race([
+  page.on('pageerror', (e) => console.error('[G6 pageerror]', e.message));
+  await page.goto(`${server.baseUrl}/`, { waitUntil: 'load' });
+  await page.waitForFunction(() => typeof globalThis.runG6Bench === 'function', null, { timeout: 15_000 });
+  const res = await withWatchdog(
     page.evaluate((cfg) => globalThis.runG6Bench(cfg), {
       livekitUrl: LIVEKIT_URL,
+      loopback: LOOPBACK,
+      loopbackMaxPacketBytes: LOOPBACK_MAX_PACKET_BYTES,
+      mutant: MUTANT,
       samples: PING_SAMPLES,
+      transferBytes: TRANSFER_BYTES,
+      transferTimeoutMs: TRANSFER_TIMEOUT_MS,
       room2p,
       room4p,
       roomSize,
@@ -406,35 +178,42 @@ try {
       tokens4p,
       tokensSize,
     }),
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`G6 watchdog timed out after ${WATCHDOG_MS}ms`)), WATCHDOG_MS),
-    ),
-  ]);
+    WATCHDOG_MS,
+    'G6',
+  );
 
-  const effectiveMaxBytes = G6_MUTANT === 'size' ? 32768 : res.sizeProbe.maxSurvivingBytes;
-  const delta2pP50Ms = Number((res.livekit2p.p50Ms - res.direct2p.p50Ms + (G6_MUTANT === 'rtt' ? 30.0 : 0)).toFixed(3));
-  const delta2pP95Ms = Number((res.livekit2p.p95Ms - res.direct2p.p95Ms).toFixed(3));
-  const delta4pP50Ms = Number((res.livekit4p.p50Ms - res.mesh4p.p50Ms + (G6_MUTANT === 'rtt' ? 10.0 : 0)).toFixed(3));
-  const delta4pP95Ms = Number((res.livekit4p.p95Ms - res.mesh4p.p95Ms).toFixed(3));
+  const { size, sfuTransfer, directTransfer } = res.control;
+  const delta2pP50Ms = Number((res.sfu2p.p50Ms - res.direct2p.p50Ms).toFixed(3));
+  const delta2pP95Ms = Number((res.sfu2p.p95Ms - res.direct2p.p95Ms).toFixed(3));
+  const delta4pP50Ms = Number((res.sfu4p.p50Ms - res.mesh4p.p50Ms).toFixed(3));
+  const delta4pP95Ms = Number((res.sfu4p.p95Ms - res.mesh4p.p95Ms).toFixed(3));
 
-  const sizePass = effectiveMaxBytes >= THRESH_MIN_MSG_BYTES;
+  const sizePass = size.maxSurvivingMsgBytes >= THRESH_MIN_MSG_BYTES;
   const rtt2pPass = delta2pP50Ms <= THRESH_2P_DELTA_MS;
   const rtt4pPass = delta4pP50Ms <= THRESH_4P_DELTA_MS;
+  const sfuTransferPass = transferPass(sfuTransfer);
+  const directTransferPass = transferPass(directTransfer);
 
   const summary = {
-    ok: sizePass && rtt2pPass && rtt4pPass,
+    ok: sizePass && rtt2pPass && rtt4pPass && sfuTransferPass && directTransferPass,
     provider: 'openorange-livekit',
-    livekitUrl: LIVEKIT_URL,
-    maxSurvivingMsgBytes: res.sizeProbe.maxSurvivingBytes,
-    sizeProbes: res.sizeProbe.probes,
+    sfuBackend: SFU_BACKEND,
+    notGateEvidence: LOOPBACK,
+    mutant: MUTANT || null,
+    livekitUrl: LOOPBACK ? null : LIVEKIT_URL,
+    maxSurvivingMsgBytes: size.maxSurvivingMsgBytes,
+    sizeProbes: size.probes,
+    sfuTransfer,
+    directTransfer,
     direct2pRtt: res.direct2p,
-    livekit2pRtt: res.livekit2p,
+    sfu2pRtt: res.sfu2p,
     delta2pP50Ms,
     delta2pP95Ms,
     mesh4pRtt: res.mesh4p,
-    livekit4pRtt: res.livekit4p,
+    sfu4pRtt: res.sfu4p,
     delta4pP50Ms,
     delta4pP95Ms,
+    loopbackHubs: res.loopbackHubs,
     thresholds: {
       minSurvivingMsgBytes: THRESH_MIN_MSG_BYTES,
       max2pSfuVsDirectRttDeltaMs: THRESH_2P_DELTA_MS,
@@ -445,13 +224,33 @@ try {
   console.log('\n[G6 OPENORANGE + LIVEKIT SFU BENCHMARK RESULT]');
   console.log(JSON.stringify(summary, null, 2));
 
-  assert.ok(sizePass, `G6 FAILED: maxSurvivingMsgBytes=${res.sizeProbe.maxSurvivingBytes} < ${THRESH_MIN_MSG_BYTES}`);
-  assert.ok(rtt2pPass, `G6 FAILED: 2P SFU vs Direct RTT delta=${delta2pP50Ms}ms > ${THRESH_2P_DELTA_MS}ms`);
-  assert.ok(rtt4pPass, `G6 FAILED: 4P SFU vs Mesh RTT delta=${delta4pP50Ms}ms > ${THRESH_4P_DELTA_MS}ms`);
+  // Evaluate every assertion (not just the first) so a red run names each violated threshold.
+  const violations = [];
+  if (!sizePass) violations.push(`maxSurvivingMsgBytes=${size.maxSurvivingMsgBytes} < ${THRESH_MIN_MSG_BYTES}`);
+  for (const [name, t, pass] of [
+    ['SFU', sfuTransfer, sfuTransferPass],
+    ['direct DataChannel', directTransfer, directTransferPass],
+  ]) {
+    if (!pass) {
+      violations.push(
+        `${name} resumable transfer ${t.status} (received ${t.receivedBytes}/${t.payloadBytes} B, shaOk=${t.shaOk}, byteExact=${t.byteExact}, pauses=${t.pauses}, maxBuffered=${t.maxBufferedObserved})`,
+      );
+    }
+  }
+  if (!rtt2pPass) violations.push(`2P SFU vs Direct RTT delta=${delta2pP50Ms}ms > ${THRESH_2P_DELTA_MS}ms`);
+  if (!rtt4pPass) violations.push(`4P SFU vs Mesh RTT delta=${delta4pP50Ms}ms > ${THRESH_4P_DELTA_MS}ms`);
+  assert.equal(violations.length, 0, `G6 FAILED: ${violations.join('; ')}`);
+  const label = LOOPBACK ? 'G6 LOOPBACK STAND-IN, NOT GATE EVIDENCE' : 'G6 OpenOrange+LiveKit';
   console.log(
-    `PASS [G6 OpenOrange+LiveKit]: maxMsg=${res.sizeProbe.maxSurvivingBytes}B (>=65536B), 2P delta=${delta2pP50Ms}ms (<=20ms), 4P delta=${delta4pP50Ms}ms (<=5ms).`,
+    `PASS [${label}]: maxMsg=${size.maxSurvivingMsgBytes}B (>=65536B), transfer ${sfuTransfer.payloadBytes}B sfu=${sfuTransfer.throughputMiBps}MiB/s direct=${directTransfer.throughputMiBps}MiB/s sha-exact, 2P delta=${delta2pP50Ms}ms (<=20ms), 4P delta=${delta4pP50Ms}ms (<=5ms).`,
+  );
+} catch (err) {
+  failure = err;
+  console.error(
+    `G6 FAILED${MUTANT ? ` (seeded mutant "${MUTANT}")` : ''}: ${err instanceof Error ? err.message : String(err)}`,
   );
 } finally {
-  await browser.close();
+  if (browser) await browser.close();
   server.close();
 }
+process.exit(failure ? 1 : 0);
