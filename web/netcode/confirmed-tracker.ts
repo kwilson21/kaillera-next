@@ -78,6 +78,11 @@ export class ConfirmedTracker {
     }
   }
 
+  /** Highest frame `slot` has explicitly acked (seeded with the bootstrap frame); -1 when unknown. */
+  getPeerAck(slot: number): number {
+    return this.peerAckFrame[slot] ?? -1;
+  }
+
   /** Apply RoomDO-authoritative sealFrame for a departed slot (frames >= sealFrame become neutral). */
   applySealFrame(departedSlot: number, sealFrame: number): void {
     this.sealFrames[departedSlot] = sealFrame;

@@ -1,0 +1,146 @@
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { SabAudioRing } from '../audio/sab-audio-ring.ts';
+import { InputSabReader } from '../input/input-sab.ts';
+import { loadCore, type LoadedCore } from './core-bindings.ts';
+import { createAudioDrain } from './core-audio-drain.ts';
+import { EngineDriver, normalizeAttempt, type DriverHost } from './engine-driver.ts';
+import type { WasmWorkerBootMessage, WasmWorkerInMessage, WasmWorkerOutMessage } from './worker-protocol.ts';
+
+/**
+ * Thin glue between the main thread and the pure `EngineDriver`: boots the core, adapts the SABs to
+ * `DriverHost`, owns the `setTimeout` scheduler and the stop/dispose sequence. All logic worth testing
+ * lives in `engine-driver.ts` / `core-audio-drain.ts`. One Worker serves exactly one boot.
+ */
+interface DedicatedWorkerHost {
+  addEventListener(type: 'message', listener: (ev: MessageEvent<WasmWorkerInMessage>) => void): void;
+  postMessage(msg: WasmWorkerOutMessage): void;
+  setTimeout: typeof setTimeout;
+  clearTimeout: typeof clearTimeout;
+}
+
+// SAFETY: This module is bundled strictly as a Dedicated Web Worker entrypoint (`v2-core-worker.js`).
+const scope = globalThis satisfies object as DedicatedWorkerHost;
+const post = (msg: WasmWorkerOutMessage): void => scope.postMessage(msg);
+
+/** Remote inputs that arrive while the (async, multi-second) WASM boot is still running wait here. */
+const MAX_EARLY_REMOTE_INPUTS = 8192;
+type EarlyRemoteInput = { readonly slot: number; readonly frame: number; readonly input: N64Input };
+
+let generation = 0;
+let stopRequested = false;
+let pendingBoot: Promise<void> | null = null;
+let core: LoadedCore | null = null;
+let driver: EngineDriver | null = null;
+let timer: ReturnType<typeof setTimeout> | null = null;
+let earlyRemote: EarlyRemoteInput[] = [];
+
+function cancelTimer(): void {
+  if (timer !== null) scope.clearTimeout(timer);
+  timer = null;
+}
+
+function schedule(ms: number): void {
+  cancelTimer();
+  timer = scope.setTimeout(pump, ms);
+}
+
+function pump(): void {
+  timer = null;
+  const d = driver;
+  if (!d) return;
+  try {
+    const wakeMs = d.tick();
+    if (!d.isStopped()) schedule(wakeMs);
+  } catch (err) {
+    d.stop(); // e.g. a WASM trap inside the step: report it instead of silently dying
+    const message = err instanceof Error ? err.message : String(err);
+    post({ kind: 'error', generation, code: 'step-failed', message });
+  }
+}
+
+function makeHost(gen: number, input: InputSabReader, drain: () => void): DriverHost {
+  return {
+    nowMs: () => performance.now(),
+    readLocalInput: () => input.consumeForward(),
+    sendLocalInput: (p) => post({ kind: 'local-input', generation: gen, ...p }),
+    onStepped: drain,
+    emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
+    emitStalled: (waitingSlots, elapsedMs) => post({ kind: 'stalled', generation: gen, waitingSlots, elapsedMs }),
+    emitStallCleared: () => post({ kind: 'stall-cleared', generation: gen }),
+    fail: (code, message) => {
+      cancelTimer();
+      post({ kind: 'error', generation: gen, code, message });
+    },
+  };
+}
+
+async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
+  const gen = msg.generation;
+  try {
+    const loaded = await loadCore(msg.canvas, msg.romBuffer);
+    core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
+    if (stopRequested) return;
+    const attempt = normalizeAttempt(msg.activeSlotMask, msg.localSlot, msg.delayFrames);
+    loaded.rbInit(msg.attemptId, attempt.localSlot, attempt.numPlayers, attempt.delayFrames);
+    const ring = new SabAudioRing(msg.audioSab);
+    const drain = createAudioDrain(loaded.mod, ring, msg.audioSampleRate > 0 ? msg.audioSampleRate : 48000);
+    const host = makeHost(gen, new InputSabReader(msg.inputSab), drain);
+    const { attemptId, localSlot, activeSlotMask, delayFrames, mode } = msg;
+    const d = new EngineDriver(loaded.bridge, host, { attemptId, localSlot, activeSlotMask, delayFrames, mode });
+    driver = d;
+    for (const q of earlyRemote) d.feedRemote(q.slot, q.frame, q.input);
+    earlyRemote = [];
+    ring.flush(); // drop stale PCM BEFORE the first step
+    post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
+    schedule(0);
+  } catch (err) {
+    earlyRemote = [];
+    const message = err instanceof Error ? err.message : String(err);
+    post({ kind: 'error', generation: gen, code: 'boot-failed', message });
+  }
+}
+
+async function handleStop(gen: number): Promise<void> {
+  if (stopRequested) return;
+  stopRequested = true;
+  cancelTimer();
+  driver?.stop();
+  driver = null;
+  earlyRemote = [];
+  if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
+  const result = core ? core.dispose() : { contextLost: false };
+  core = null;
+  post({ kind: 'stopped', generation: gen, contextLost: result.contextLost });
+}
+
+scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
+  const msg = ev.data;
+  if (msg.kind === 'boot') {
+    if (pendingBoot) {
+      const message = 'Core worker is single-use: it was already booted.';
+      post({ kind: 'error', generation: msg.generation, code: 'boot-failed', message });
+      return;
+    }
+    generation = msg.generation;
+    pendingBoot = bootEngine(msg);
+    return;
+  }
+  if (msg.generation !== generation) return;
+  if (msg.kind === 'remote-input') {
+    if (driver) driver.feedRemote(msg.slot, msg.frame, msg.input);
+    else if (pendingBoot && !stopRequested && earlyRemote.length < MAX_EARLY_REMOTE_INPUTS) {
+      earlyRemote.push({ slot: msg.slot, frame: msg.frame, input: msg.input });
+    }
+  } else if (msg.kind === 'remote-ack') {
+    driver?.noteRemoteAck(msg.slot, msg.ackFrame); // acks that precede the driver carry no news: dropped
+  } else if (msg.kind === 'pause') {
+    driver?.pause();
+  } else if (msg.kind === 'resume') {
+    if (driver && !driver.isStopped()) {
+      driver.resume();
+      schedule(0);
+    }
+  } else {
+    void handleStop(msg.generation);
+  }
+});

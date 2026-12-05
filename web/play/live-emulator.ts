@@ -1,0 +1,264 @@
+import { WIRE_VERSION } from '../../shared/constants.ts';
+import { decodeInputPacket, encodeInputPacket } from '../../shared/protocol/wire-codec.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
+import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
+import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
+import { createAudioGraph } from './audio-graph.ts';
+import {
+  bindLiveInputControls,
+  N64_BTN_A,
+  N64_BTN_B,
+  N64_BTN_START,
+  N64_BTN_Z,
+  type LiveInputBinding,
+} from './controls.ts';
+import { CoreHost } from './core-host.ts';
+import { EngineSession } from './engine-session.ts';
+import { bindRomLoader } from './rom-loader.ts';
+import type { PlaySessionController } from './session-controller.ts';
+
+export interface LiveEmulatorOptions {
+  readonly doc: Document;
+  /** Persistent container (`#v2-stage`) that owns the game canvas; the canvas itself is replaced on every boot. */
+  readonly stage: HTMLElement;
+  readonly inputSab: SharedArrayBuffer;
+  readonly audioSab: SharedArrayBuffer;
+  readonly controller: PlaySessionController;
+  readonly transport: DeferredSfuTransport;
+  readonly roomId: string;
+  readonly soloRequested: boolean;
+  readonly onStatus: (message: string) => void;
+  readonly onCanvasReplaced?: (canvas: HTMLCanvasElement) => void;
+}
+
+export interface LiveEmulatorHandle {
+  applyRoomView(view: RoomView): void;
+  setAudioMuted(muted: boolean): void;
+  dispose(): void;
+}
+
+const CORE_WORKER_URL = '/workers/v2-core-worker.js';
+
+function slotLabels(slots: readonly number[]): string {
+  return slots.map((s) => `P${s + 1}`).join(', ');
+}
+
+/**
+ * Connects the stage `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls, the generation-tagged
+ * WebGL2 WASM Worker (`CoreHost`, fresh Worker + canvas per boot) and the live SFU transport.
+ */
+export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
+  const { doc, stage, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
+  const rawStartMatchBtn = doc.getElementById('v2-start-match-btn');
+  const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
+  const rawCopyInviteBtn = doc.getElementById('v2-copy-invite-btn');
+  const copyInviteBtn = rawCopyInviteBtn instanceof HTMLButtonElement ? rawCopyInviteBtn : null;
+  const rawVolSlider = doc.getElementById('v2-audio-volume');
+  const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
+  const rawDelaySelect = doc.getElementById('v2-delay-select');
+  const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
+  const perfReadout = doc.getElementById('v2-perf-readout');
+  const romOverlay = doc.getElementById('v2-rom-overlay');
+
+  const audio = createAudioGraph(audioSab);
+  const showOverlay = (): void => {
+    if (romOverlay) romOverlay.hidden = false;
+  };
+
+  let runningText = '';
+  const describeRunning = (): string => {
+    const info = session.getBootInfo();
+    if (!info) return 'Running';
+    const players = popcount(info.activeSlotMask);
+    const mode = info.mode === 'lockstep' ? 'Classic' : 'Rollback';
+    return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
+  };
+
+  const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
+    switch (msg.kind) {
+      case 'ready': {
+        if (romOverlay) romOverlay.hidden = true;
+        if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
+        const canvas = host.getCanvas();
+        canvas.tabIndex = 0;
+        canvas.focus();
+        runningText = describeRunning();
+        onStatus(runningText);
+        break;
+      }
+      case 'local-input':
+        transport.sendInputs(
+          encodeInputPacket({
+            version: WIRE_VERSION,
+            attemptId: msg.attemptId,
+            slot: msg.slot,
+            startFrame: msg.startFrame,
+            ackFrame: msg.ackFrame,
+            frames: msg.frames,
+          }),
+        );
+        break;
+      case 'stats':
+        if (perfReadout) {
+          perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
+        }
+        break;
+      case 'stalled': {
+        // Non-fatal: the status line lives in the (hidden) ROM overlay, so also show it in the toolbar readout.
+        const text = `Waiting for ${slotLabels(msg.waitingSlots)}… (${Math.floor(msg.elapsedMs / 1000)}s)`;
+        if (perfReadout) perfReadout.textContent = text;
+        onStatus(text);
+        break;
+      }
+      case 'stall-cleared':
+        onStatus(runningText || describeRunning());
+        break;
+      case 'error':
+        // Fatal: the Worker stopped its loop. Bring the overlay (and its status line) back so the user sees why.
+        showOverlay();
+        onStatus(`Emulator error (${msg.code}): ${msg.message}`);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const host = new CoreHost<HTMLCanvasElement>({
+    doc,
+    stage,
+    workerUrl: CORE_WORKER_URL,
+    onMessage: handleWorkerMessage,
+    onCanvasReplaced: (canvas) => {
+      opts.onCanvasReplaced?.(canvas);
+    },
+    onWorkerError: (message) => {
+      showOverlay();
+      onStatus(`Core worker failed: ${message}`);
+    },
+  });
+
+  const session: EngineSession = new EngineSession({
+    host,
+    inputSab,
+    audioSab,
+    soloRequested,
+    getLocalSlot: () => controller.getLocalSlot(),
+    ensureAudioStarted: () => audio.ensureStarted(),
+    onSpectating: (attemptId) => {
+      showOverlay();
+      onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
+    },
+    onBootFailed: (message) => {
+      showOverlay();
+      onStatus(message);
+    },
+    onTornDown: () => {
+      showOverlay();
+      runningText = '';
+      if (perfReadout) perfReadout.textContent = 'Idle';
+      onStatus('Match ended — back in the lobby.');
+    },
+  });
+
+  // Everything attached to the page's own DOM is detached again by `dispose()` (the page outlives the emulator).
+  let disposed = false;
+  const detach: Array<() => void> = [];
+  const listen = (target: EventTarget, type: string, handler: (ev: Event) => void): void => {
+    target.addEventListener(type, handler);
+    detach.push(() => target.removeEventListener(type, handler));
+  };
+  if (volSlider) listen(volSlider, 'input', () => audio.setVolume(Number(volSlider.value)));
+  const resumeAudioOnGesture = (): void => {
+    audio.resumeOnGesture();
+  };
+  listen(doc, 'pointerdown', resumeAudioOnGesture);
+  listen(doc, 'keydown', resumeAudioOnGesture);
+
+  const controls: LiveInputBinding = bindLiveInputControls(inputSab, doc);
+  const wireTouchBtn = (id: string, mask: number): void => {
+    const el = doc.getElementById(id);
+    if (!el) return;
+    const down = (ev: Event): void => {
+      ev.preventDefault();
+      controls.setTouchButton(mask, true);
+    };
+    const up = (ev: Event): void => {
+      ev.preventDefault();
+      controls.setTouchButton(mask, false);
+    };
+    listen(el, 'pointerdown', down);
+    listen(el, 'pointerup', up);
+    listen(el, 'pointercancel', up);
+    listen(el, 'pointerleave', up);
+  };
+  wireTouchBtn('v2-touch-a', N64_BTN_A);
+  wireTouchBtn('v2-touch-b', N64_BTN_B);
+  wireTouchBtn('v2-touch-z', N64_BTN_Z);
+  wireTouchBtn('v2-touch-start', N64_BTN_START);
+
+  const unsubInputs = transport.onInputs((_fromSlot, payload) => {
+    const decoded = decodeInputPacket(payload);
+    if (!decoded.ok) return;
+    const pkt = decoded.packet;
+    for (let i = 0; i < pkt.frames.length; i += 1) {
+      const frame = pkt.startFrame - i;
+      const input = pkt.frames[i];
+      if (frame >= 0 && input) session.routeRemoteInput(pkt.attemptId, pkt.slot, frame, input);
+    }
+    session.routeRemoteAck(pkt.attemptId, pkt.slot, pkt.ackFrame);
+  });
+
+  const romLoader = bindRomLoader({
+    doc,
+    onStatus,
+    onRom: (record) => {
+      if (disposed) return; // a load that was still hashing/caching when the user left
+      if (startMatchBtn) startMatchBtn.disabled = false;
+      void session.setRom(record);
+    },
+  });
+
+  const onStartMatch = (): void => {
+    const rom = session.getRom();
+    if (!rom) {
+      onStatus('Load a ROM first before starting the room match.');
+      return;
+    }
+    const view = controller.getLatestView();
+    const mode = view?.mode ?? 'rollback';
+    const players = connectedPlayerCount(view);
+    const delay = delayForStart(players, delaySelect?.value);
+    controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
+    const modeLabel = mode === 'lockstep' ? 'classic' : mode;
+    onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
+  };
+  if (startMatchBtn) listen(startMatchBtn, 'click', onStartMatch);
+
+  const onCopyInvite = (): void => {
+    const inviteUrl = `${globalThis.location.origin}/play/play-v2.html?room=${encodeURIComponent(roomId)}`;
+    void globalThis.navigator.clipboard?.writeText(inviteUrl).then(
+      () => onStatus(`Invite link copied: ${inviteUrl}`),
+      () => onStatus(`Share this URL: ${inviteUrl}`),
+    );
+  };
+  if (copyInviteBtn) listen(copyInviteBtn, 'click', onCopyInvite);
+
+  return {
+    applyRoomView(view: RoomView): void {
+      session.applyRoomView(view);
+    },
+    setAudioMuted(muted: boolean): void {
+      audio.setMuted(muted);
+    },
+    dispose(): void {
+      disposed = true;
+      for (const off of detach.splice(0)) off();
+      unsubInputs();
+      controls.dispose();
+      romLoader.dispose();
+      session.dispose(); // before the audio graph: an in-flight boot must not recreate it
+      audio.dispose();
+    },
+  };
+}

@@ -1,0 +1,90 @@
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+
+/**
+ * Main thread <-> WASM core worker message protocol (types only; no runtime code).
+ *
+ * Every message carries the `generation` of the worker boot it belongs to. The main thread drops
+ * out-of-generation worker messages; the worker ignores in-messages whose generation differs from
+ * the one it booted with (`boot` itself sets it). A booted worker is never reconfigured: a new
+ * attempt means a new `boot` on a fresh Worker + fresh canvas.
+ */
+
+/** `streaming` rooms boot as `rollback` until Stage 6. */
+export type AttemptMode = 'rollback' | 'lockstep';
+
+export type WorkerErrorCode = 'stall-timeout' | 'classic-rollback-invariant' | 'step-failed' | 'boot-failed';
+
+export type WasmWorkerBootMessage = {
+  readonly kind: 'boot';
+  readonly generation: number;
+  readonly canvas: OffscreenCanvas;
+  readonly inputSab: SharedArrayBuffer;
+  readonly audioSab: SharedArrayBuffer;
+  readonly audioSampleRate: number;
+  readonly romBuffer: ArrayBuffer;
+  readonly attemptId: number;
+  readonly localSlot: number;
+  /** Bits 0..3 = slots participating in this attempt. */
+  readonly activeSlotMask: number;
+  readonly delayFrames: number;
+  readonly mode: AttemptMode;
+};
+
+export type WasmWorkerInMessage =
+  | WasmWorkerBootMessage
+  | {
+      readonly kind: 'remote-input';
+      readonly generation: number;
+      readonly slot: number;
+      readonly frame: number;
+      readonly input: N64Input;
+    }
+  /** Ack a remote peer reported in an input packet (D7): drives stalled-retransmit gap repair. */
+  | { readonly kind: 'remote-ack'; readonly generation: number; readonly slot: number; readonly ackFrame: number }
+  | { readonly kind: 'pause'; readonly generation: number }
+  | { readonly kind: 'resume'; readonly generation: number }
+  /** Stop loop, destroy engine, `WEBGL_lose_context.loseContext()`, then post `stopped`. */
+  | { readonly kind: 'stop'; readonly generation: number };
+
+export type WasmWorkerOutMessage =
+  | {
+      readonly kind: 'ready';
+      readonly generation: number;
+      readonly frame: number;
+      readonly numPlayers: number;
+      readonly activeSlotMask: number;
+    }
+  | {
+      readonly kind: 'local-input';
+      readonly generation: number;
+      readonly attemptId: number;
+      readonly slot: number;
+      readonly startFrame: number;
+      readonly ackFrame: number;
+      readonly frames: readonly N64Input[];
+    }
+  | {
+      readonly kind: 'stats';
+      readonly generation: number;
+      readonly frame: number;
+      readonly rollbacks: number;
+      readonly fps: number;
+      readonly confirmedFrame: number;
+      readonly confirmedHash: number;
+    }
+  /** Non-fatal and throttled: first at 1000 ms of stall, then every 1000 ms. */
+  | {
+      readonly kind: 'stalled';
+      readonly generation: number;
+      readonly waitingSlots: readonly number[];
+      readonly elapsedMs: number;
+    }
+  | { readonly kind: 'stall-cleared'; readonly generation: number }
+  /** Fatal: the step loop has stopped. */
+  | {
+      readonly kind: 'error';
+      readonly generation: number;
+      readonly code: WorkerErrorCode;
+      readonly message: string;
+    }
+  | { readonly kind: 'stopped'; readonly generation: number; readonly contextLost: boolean };

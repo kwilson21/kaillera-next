@@ -1,62 +1,21 @@
-import { z } from 'zod';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
 import { CfRealtimeAdapter } from '../transport/cf-realtime-adapter.ts';
 import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-import { RoomWsClient, type MinimalWebSocket } from '../transport/room-ws-client.ts';
-import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import { RoomWsClient } from '../transport/room-ws-client.ts';
+import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
+import { parsePlayLaunchParams } from './launch-params.ts';
+import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
-import { bindPlayUiDom, PlayUiViewModel, type PlayUiDomElements } from './play-ui.ts';
+import { bindPlayUiDom, PlayUiViewModel } from './play-ui.ts';
+import { fetchSfuCredentials } from './sfu-credentials.ts';
 import { PlaySessionController } from './session-controller.ts';
 
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-
-const SfuGrantResponseSchema = z
-  .object({
-    provider: z.enum(['cloudflare-realtime', 'livekit']),
-    roomId: z.string().min(1),
-    attemptId: z.number().int().min(0),
-    slot: z.number().int().min(0).max(3),
-    canPublishMedia: z.boolean(),
-    canSendInputs: z.boolean(),
-    endpointUrl: z.string().min(1),
-    token: z.string().min(1),
-  })
-  .strict();
-
-export interface PlayLaunchParams {
-  readonly roomId: string;
-  readonly pid: string;
-  readonly name: string;
-  readonly role: 'player' | 'spectator';
-  readonly sfuProvider: SfuProviderKind;
-  readonly sfuOnlyPreferred: boolean;
-  readonly romSha256: string | null;
-  readonly coreBuildId: string | null;
-}
-
-export function parsePlayLaunchParams(search: string): PlayLaunchParams {
-  const params = new URLSearchParams(search);
-  const rawRoom = params.get('room') ?? 'DEMO01';
-  const rawPid = params.get('pid') ?? `p-${Math.random().toString(36).slice(2, 10)}`;
-  const rawName = params.get('name') ?? 'Player';
-  const rawRole = params.get('role');
-  const rawSfu = params.get('sfu');
-  const rawRom = params.get('romSha256');
-  const rawCore = params.get('coreBuildId');
-
-  return {
-    roomId: rawRoom.slice(0, 16),
-    pid: rawPid.slice(0, 64),
-    name: rawName.slice(0, 24),
-    role: rawRole === 'spectator' ? 'spectator' : 'player',
-    sfuProvider: rawSfu === 'livekit' ? 'livekit' : 'cloudflare-realtime',
-    sfuOnlyPreferred: params.get('sfuOnly') === '1' || params.get('sfuOnly') === 'true',
-    romSha256: rawRom && /^[a-f0-9]{64}$/.test(rawRom) ? rawRom : null,
-    coreBuildId: rawCore && /^[a-f0-9]{64}$/.test(rawCore) ? rawCore : null,
-  };
-}
+export { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
+export { fetchSfuCredentials } from './sfu-credentials.ts';
 
 /**
  * Creates the configured SFU transport adapter.
@@ -68,144 +27,6 @@ export async function createSfuTransport(provider: SfuProviderKind, localSlot: n
     return new mod.LiveKitAdapter({ localSlot });
   }
   return new CfRealtimeAdapter({ localSlot });
-}
-
-function wrapBrowserWebSocket(url: string): MinimalWebSocket {
-  const ws = new WebSocket(url);
-  let openHandler: (() => void) | null = null;
-  let messageHandler: ((event: { readonly data: unknown }) => void) | null = null;
-  let closeHandler: ((event: { readonly code: number; readonly reason: string }) => void) | null = null;
-  let errorHandler: (() => void) | null = null;
-
-  ws.addEventListener('open', () => {
-    openHandler?.();
-  });
-  ws.addEventListener('message', (ev) => {
-    messageHandler?.({ data: ev.data });
-  });
-  ws.addEventListener('close', (ev) => {
-    closeHandler?.({ code: ev.code, reason: ev.reason });
-  });
-  ws.addEventListener('error', () => {
-    errorHandler?.();
-  });
-
-  return {
-    get readyState() {
-      return ws.readyState;
-    },
-    get onopen() {
-      return openHandler;
-    },
-    set onopen(fn) {
-      openHandler = fn;
-    },
-    get onmessage() {
-      return messageHandler;
-    },
-    set onmessage(fn) {
-      messageHandler = fn;
-    },
-    get onclose() {
-      return closeHandler;
-    },
-    set onclose(fn) {
-      closeHandler = fn;
-    },
-    get onerror() {
-      return errorHandler;
-    },
-    set onerror(fn) {
-      errorHandler = fn;
-    },
-    send(data: string) {
-      ws.send(data);
-    },
-    close(code?: number, reason?: string) {
-      ws.close(code, reason);
-    },
-  };
-}
-
-function queryDomElements(doc: Document): PlayUiDomElements | null {
-  const roomId = doc.querySelector<HTMLElement>('#v2-room-id');
-  const phase = doc.querySelector<HTMLElement>('#v2-phase');
-  const mode = doc.querySelector<HTMLElement>('#v2-mode');
-  const delayReadout = doc.querySelector<HTMLElement>('#v2-delay-readout');
-  const attemptId = doc.querySelector<HTMLElement>('#v2-attempt-id');
-  const spectatorCount = doc.querySelector<HTMLElement>('#v2-spectator-count');
-  const statusLine = doc.querySelector<HTMLElement>('#v2-status-line');
-  const desyncBanner = doc.querySelector<HTMLElement>('#v2-desync-banner');
-  const desyncDetail = doc.querySelector<HTMLElement>('#v2-desync-detail');
-  const manualResyncBtn = doc.querySelector<HTMLButtonElement>('#v2-manual-resync-btn');
-  const desyncDismissBtn = doc.querySelector<HTMLButtonElement>('#v2-desync-dismiss-btn');
-  const matchSaveBanner = doc.querySelector<HTMLElement>('#v2-match-save-banner');
-  const matchSaveDetail = doc.querySelector<HTMLElement>('#v2-match-save-detail');
-  const matchSaveResumeBtn = doc.querySelector<HTMLButtonElement>('#v2-match-save-resume-btn');
-  const matchSaveDiscardBtn = doc.querySelector<HTMLButtonElement>('#v2-match-save-discard-btn');
-  const audioMuteBtn = doc.querySelector<HTMLButtonElement>('#v2-audio-mute-btn');
-  const audioFlushBtn = doc.querySelector<HTMLButtonElement>('#v2-audio-flush-btn');
-  const leaveBtn = doc.querySelector<HTMLButtonElement>('#v2-leave-btn');
-  const seatsList = doc.querySelector<HTMLUListElement>('#v2-seats-list');
-
-  if (
-    !roomId ||
-    !phase ||
-    !mode ||
-    !delayReadout ||
-    !attemptId ||
-    !spectatorCount ||
-    !statusLine ||
-    !desyncBanner ||
-    !desyncDetail ||
-    !manualResyncBtn ||
-    !desyncDismissBtn ||
-    !matchSaveBanner ||
-    !matchSaveDetail ||
-    !matchSaveResumeBtn ||
-    !matchSaveDiscardBtn ||
-    !audioMuteBtn ||
-    !audioFlushBtn ||
-    !leaveBtn ||
-    !seatsList
-  ) {
-    return null;
-  }
-
-  return {
-    roomId,
-    phase,
-    mode,
-    delayReadout,
-    attemptId,
-    spectatorCount,
-    statusLine,
-    desyncBanner,
-    desyncDetail,
-    manualResyncBtn,
-    desyncDismissBtn,
-    matchSaveBanner,
-    matchSaveDetail,
-    matchSaveResumeBtn,
-    matchSaveDiscardBtn,
-    audioMuteBtn,
-    audioFlushBtn,
-    leaveBtn,
-    seatsList: {
-      replaceChildren(...nodes) {
-        seatsList.replaceChildren();
-        for (const node of nodes) {
-          const li = doc.createElement('li');
-          li.className = 'v2-seat-item';
-          li.textContent = node.textContent ?? '';
-          seatsList.appendChild(li);
-        }
-      },
-    },
-    createSeatItem(label: string) {
-      return { textContent: label };
-    },
-  };
 }
 
 export interface MountedPlayApp {
@@ -224,57 +45,11 @@ export interface MountPlayV2Options {
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
 
-export async function fetchSfuCredentials(
-  fetchImpl: typeof fetch,
-  params: {
-    readonly roomId: string;
-    readonly reconnectToken?: string;
-    readonly spectatorPid?: string;
-    readonly provider: SfuProviderKind;
-  },
-): Promise<SfuSessionCredentials> {
-  const payload =
-    params.reconnectToken !== undefined
-      ? {
-          roomId: params.roomId,
-          reconnectToken: params.reconnectToken,
-          preferredProvider: params.provider,
-        }
-      : params.spectatorPid !== undefined
-        ? {
-            roomId: params.roomId,
-            spectatorPid: params.spectatorPid,
-            preferredProvider: params.provider,
-          }
-        : {
-            roomId: params.roomId,
-            preferredProvider: params.provider,
-          };
-
-  const res = await fetchImpl('/api/v2/sfu/credentials', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    throw new Error(`SFU credential request failed (HTTP ${res.status})`);
-  }
-  const grant = SfuGrantResponseSchema.parse(await res.json());
-  return {
-    provider: grant.provider,
-    endpointUrl: grant.endpointUrl,
-    sessionId: `${grant.roomId}:${grant.attemptId}`,
-    token: grant.token,
-    role: grant.canSendInputs ? 'player' : 'watcher',
-    expiresAtMs: Date.now() + 3_600_000,
-  };
-}
-
 export async function mountPlayV2Dom(
   doc: Document = globalThis.document,
   opts: MountPlayV2Options = {},
 ): Promise<MountedPlayApp | null> {
-  const elements = queryDomElements(doc);
+  const elements = queryPlayUiDom(doc);
   if (!elements) return null;
 
   if (typeof SharedArrayBuffer === 'undefined') {
@@ -288,7 +63,7 @@ export async function mountPlayV2Dom(
   const wsUrl = `${protocol}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
 
   const inputSab = createInputSab();
-  const audioSab = createAudioRingSab(4096);
+  const audioSab = createAudioRingSab(8192);
   const audioRing = new SabAudioRing(audioSab);
   const transport = new DeferredSfuTransport();
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
@@ -299,6 +74,8 @@ export async function mountPlayV2Dom(
   let viewModel: PlayUiViewModel | null = null;
   let controllerRef: PlaySessionController | null = null;
   let wsClientRef: RoomWsClient | null = null;
+  let liveEmulator: LiveEmulatorHandle | null = null;
+  const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
   const ensureSfuConnected = (view: RoomView): void => {
     const mySeat = view.seats.find((s) => s.pid === launch.pid);
@@ -314,20 +91,16 @@ export async function mountPlayV2Dom(
     connectedSlot = assignedSlot;
     void (async () => {
       try {
-        const creds = await fetchSfuCredentials(
+        const rawCreds = await fetchSfuCredentials(
           fetchImpl,
           mySeat && reconnectToken
-            ? {
-                roomId: launch.roomId,
-                reconnectToken,
-                provider: launch.sfuProvider,
-              }
-            : {
-                roomId: launch.roomId,
-                spectatorPid: launch.pid,
-                provider: launch.sfuProvider,
-              },
+            ? { roomId: launch.roomId, reconnectToken, provider: launch.sfuProvider }
+            : { roomId: launch.roomId, spectatorPid: launch.pid, provider: launch.sfuProvider },
         );
+        const creds =
+          rawCreds.provider === 'cloudflare-realtime' && reconnectToken
+            ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
+            : rawCreds;
         const connected = await transport.attachAndConnect(assignedSlot, creds, createSfuTransport);
         if (connected) {
           viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
@@ -353,6 +126,7 @@ export async function mountPlayV2Dom(
     },
     onRoomView: (view) => {
       viewModel?.applyRoomView(view);
+      liveEmulator?.applyRoomView(view);
       ensureSfuConnected(view);
     },
     onSealRequest: (req) => {
@@ -399,6 +173,7 @@ export async function mountPlayV2Dom(
     controller,
     onAudioMuteChange: (muted) => {
       audioMuted = muted;
+      liveEmulator?.setAudioMuted(muted);
       if (muted) {
         audioRing.flush();
       }
@@ -433,6 +208,8 @@ export async function mountPlayV2Dom(
       });
     },
     onLeave: () => {
+      liveEmulator?.dispose();
+      liveEmulator = null;
       void matchSaveStore.deleteRoom(launch.roomId).catch(() => {
         // Ignore IndexedDB errors during optional cleanup.
       });
@@ -468,7 +245,28 @@ export async function mountPlayV2Dom(
     }
   }
 
-  wsClient.connect();
+  const stage = doc.getElementById('v2-stage');
+  if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
+    liveEmulator = mountLiveEmulator({
+      doc,
+      stage,
+      inputSab,
+      audioSab,
+      controller,
+      transport,
+      roomId: launch.roomId,
+      soloRequested,
+      onStatus: (msg) => {
+        viewModel?.setStatusMessage(msg);
+      },
+    });
+  }
+
+  if (soloRequested) {
+    viewModel.setStatusMessage('Solo mode ready — drop a .z64 ROM or pick a saved ROM to start.');
+  } else {
+    wsClient.connect();
+  }
 
   return {
     viewModel,
@@ -480,6 +278,7 @@ export async function mountPlayV2Dom(
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
+      liveEmulator?.dispose();
       unbindDom();
       controller.close();
     },

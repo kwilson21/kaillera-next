@@ -399,21 +399,30 @@ static void host_retro_video_refresh(const void *d, unsigned w, unsigned h, size
   (void)d; (void)w; (void)h; (void)p;
   kn_host_video_frames += 1u;
 }
-static void host_retro_audio_sample(int16_t l, int16_t r) { (void)l; (void)r; kn_host_audio_frames += 1u; }
-static size_t host_retro_audio_batch(const int16_t *d, size_t n) { (void)d; kn_host_audio_frames += (uint32_t)n; return n; }
+static void host_retro_audio_sample(int16_t l, int16_t r) {
+  kn_host_audio_frames += 1u;
+  if (kn_host_replay_depth == 0 && kn_audio_sample_count < 48000) {
+    kn_audio_buffer[kn_audio_sample_count * 2] = l;
+    kn_audio_buffer[kn_audio_sample_count * 2 + 1] = r;
+    kn_audio_sample_count += 1;
+  }
+}
+static size_t host_retro_audio_batch(const int16_t *d, size_t n) {
+  kn_host_audio_frames += (uint32_t)n;
+  if (kn_host_replay_depth == 0 && d != NULL && kn_audio_sample_count < 48000) {
+    size_t avail = (size_t)(48000 - kn_audio_sample_count);
+    size_t take = n < avail ? n : avail;
+    memcpy(&kn_audio_buffer[kn_audio_sample_count * 2], d, take * 2u * sizeof(int16_t));
+    kn_audio_sample_count += (int)take;
+  }
+  return n;
+}
 static void host_retro_input_poll(void) {}
-
 static int16_t host_retro_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
   if (port >= 4u) return 0;
-  if (device == 1u && id < 16u) { /* RETRO_DEVICE_JOYPAD */
-    return kn_host_input_state[port][id];
-  }
-  if (device == 5u) { /* RETRO_DEVICE_ANALOG */
-    if (index == 0u && id == 0u) return (int16_t)(kn_host_input_state[port][16] - kn_host_input_state[port][17]);
-    if (index == 0u && id == 1u) return (int16_t)(kn_host_input_state[port][18] - kn_host_input_state[port][19]);
-    if (index == 1u && id == 0u) return (int16_t)(kn_host_input_state[port][20] - kn_host_input_state[port][21]);
-    if (index == 1u && id == 1u) return (int16_t)(kn_host_input_state[port][22] - kn_host_input_state[port][23]);
-  }
+  if (device == 1u && id < 16u) return kn_host_input_state[port][id];
+  if (device == 5u && index == 0u) return id == 0u ? (int16_t)(kn_host_input_state[port][16] - kn_host_input_state[port][17]) : (id == 1u ? (int16_t)(kn_host_input_state[port][18] - kn_host_input_state[port][19]) : 0);
+  if (device == 5u && index == 1u) return id == 0u ? (int16_t)(kn_host_input_state[port][20] - kn_host_input_state[port][21]) : (id == 1u ? (int16_t)(kn_host_input_state[port][22] - kn_host_input_state[port][23]) : 0);
   return 0;
 }
 #endif

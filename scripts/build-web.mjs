@@ -51,13 +51,52 @@ await Promise.all([
     legalComments: 'none',
     logLevel: 'info',
   }),
+  build({
+    absWorkingDir: root,
+    entryPoints: ['web/workers/wasm-core-worker.ts'],
+    outfile: 'web/static/dist/v2-core-worker.js',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    minify: true,
+    legalComments: 'none',
+    logLevel: 'info',
+  }),
+  build({
+    absWorkingDir: root,
+    entryPoints: ['web/audio/sab-worklet-processor.ts'],
+    outfile: 'web/static/dist/sab-worklet-processor.js',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    minify: true,
+    legalComments: 'none',
+    logLevel: 'info',
+  }),
 ]);
 
 // Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
 const workerAssetsDir = resolve(root, 'web/dist');
 rmSync(workerAssetsDir, { recursive: true, force: true });
 mkdirSync(resolve(workerAssetsDir, 'static'), { recursive: true });
+mkdirSync(resolve(workerAssetsDir, 'workers'), { recursive: true });
+mkdirSync(resolve(workerAssetsDir, 'audio'), { recursive: true });
 cpSync(resolve(root, 'web/static/dist'), resolve(workerAssetsDir, 'static/dist'), { recursive: true });
+cpSync(resolve(root, 'web/static/dist/v2-core-worker.js'), resolve(workerAssetsDir, 'workers/v2-core-worker.js'));
+cpSync(
+  resolve(root, 'web/static/dist/sab-worklet-processor.js'),
+  resolve(workerAssetsDir, 'audio/sab-worklet-processor.js'),
+);
+
+// Preserve original kaillera-next visual assets (landing.css, play.css, fonts, icons) in Worker Assets.
+for (const staticAsset of ['landing.css', 'play.css', 'favicon.svg', 'apple-touch-icon.png', 'fonts']) {
+  const srcAbs = resolve(root, 'web/static', staticAsset);
+  if (existsSync(srcAbs)) {
+    cpSync(srcAbs, resolve(workerAssetsDir, 'static', staticAsset), { recursive: true });
+  }
+}
 
 for (const [srcRel, dstRel] of [
   ['web/play/play-v2.html', 'play/play-v2.html'],
