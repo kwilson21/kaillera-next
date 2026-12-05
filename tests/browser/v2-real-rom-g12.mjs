@@ -61,6 +61,8 @@ const LOOPBACK = SFU_BACKEND === 'loopback';
 const THRESH_HOST_OVERHEAD_P95_MS = 1.5;
 const THRESH_STREAMING_DELTA_MS = 25.0;
 const THRESH_DECODED_FRAMES = 30;
+// A LiveKit server that accepts the connection but never answers must fail closed, not hang the runner (AGENTS.md:24).
+const LIVEKIT_HEALTH_TIMEOUT_MS = 10_000;
 
 const rom = await loadRomBytes();
 const core = loadCoreDist('webgl2');
@@ -73,11 +75,17 @@ if (LOOPBACK) {
   );
 } else {
   const httpHealthUrl = LIVEKIT_URL.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
+  const healthSignal = AbortSignal.timeout(LIVEKIT_HEALTH_TIMEOUT_MS);
   try {
-    const r = await fetch(httpHealthUrl);
+    const r = await fetch(httpHealthUrl, { signal: healthSignal });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
   } catch (err) {
-    failClosed(`LiveKit server unreachable at ${LIVEKIT_URL}: ${err instanceof Error ? err.message : String(err)}`);
+    const why = healthSignal.aborted
+      ? `no answer within ${LIVEKIT_HEALTH_TIMEOUT_MS} ms`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    failClosed(`LiveKit server unreachable at ${LIVEKIT_URL}: ${why}`);
   }
 }
 
