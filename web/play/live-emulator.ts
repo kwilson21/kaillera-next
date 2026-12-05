@@ -60,10 +60,17 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
   const perfReadout = doc.getElementById('v2-perf-readout');
   const romOverlay = doc.getElementById('v2-rom-overlay');
+  const roomBtn = doc.getElementById('v2-room-btn');
 
   const audio = createAudioGraph(audioSab);
   const showOverlay = (): void => {
     if (romOverlay) romOverlay.hidden = false;
+  };
+  const focusGame = (): void => {
+    if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
+    const canvas = host.getCanvas();
+    canvas.tabIndex = 0;
+    canvas.focus();
   };
 
   let runningText = '';
@@ -79,10 +86,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     switch (msg.kind) {
       case 'ready': {
         if (romOverlay) romOverlay.hidden = true;
-        if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
-        const canvas = host.getCanvas();
-        canvas.tabIndex = 0;
-        canvas.focus();
+        focusGame();
         runningText = describeRunning();
         onStatus(runningText);
         break;
@@ -234,6 +238,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
   };
   if (startMatchBtn) listen(startMatchBtn, 'click', onStartMatch);
+
+  // The lobby preview (attempt 0) hides the overlay on `ready`, and Start Game lives in it: keep a way back.
+  const onToggleRoom = (): void => {
+    if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
+    romOverlay.hidden = !romOverlay.hidden;
+    if (romOverlay.hidden) focusGame();
+  };
+  if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
 
   const onCopyInvite = (): void => {
     const inviteUrl = `${globalThis.location.origin}/play/play-v2.html?room=${encodeURIComponent(roomId)}`;
