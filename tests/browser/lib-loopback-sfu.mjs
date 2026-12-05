@@ -19,73 +19,74 @@ function once(target, type) {
   return new Promise((resolve) => target.addEventListener(type, resolve, { once: true }));
 }
 
-async function waitOpen(dc) {
-  if (dc.readyState === 'open') return;
-  await Promise.race([
-    once(dc, 'open'),
-    new Promise((_, reject) =>
-      setTimeout(
-        () => reject(new Error(`DataChannel "${dc.label}" did not open in ${OPEN_TIMEOUT_MS}ms`)),
-        OPEN_TIMEOUT_MS,
-      ),
-    ),
-  ]);
+/** Resolves when `dc` is open. No timer of its own: `createPcPair`'s single deadline bounds it. */
+function waitOpen(dc) {
+  return dc.readyState === 'open' ? Promise.resolve() : once(dc, 'open');
 }
 
 /**
  * Connects two same-page peers with the given DataChannels (`[{ label, init }]`) and returns both ends:
  * `a[label]` on peer A (creator), `b[label]` on peer B. `configure(pcA, pcB)` runs before negotiation
  * (e.g. to add media tracks). Resolves once every channel is open on both sides.
+ *
+ * Negotiation, channel discovery and channel open share ONE wall-clock deadline (`OPEN_TIMEOUT_MS`). If it expires,
+ * or any step throws, both PeerConnections are closed before the error propagates, so a failed ICE/DTLS setup
+ * rejects instead of hanging and leaves nothing behind (AGENTS.md:24).
  */
 export async function createPcPair(channelSpecs, configure) {
   const pcA = new RTCPeerConnection(NO_ICE);
   const pcB = new RTCPeerConnection(NO_ICE);
-  pcA.onicecandidate = (e) => {
-    if (e.candidate) pcB.addIceCandidate(e.candidate).catch(() => {});
-  };
-  pcB.onicecandidate = (e) => {
-    if (e.candidate) pcA.addIceCandidate(e.candidate).catch(() => {});
-  };
-
   const a = {};
   const b = {};
-  let remaining = channelSpecs.length;
-  const bChannelsReady = new Promise((resolve) => {
-    if (remaining === 0) resolve();
-    pcB.ondatachannel = (e) => {
-      e.channel.binaryType = 'arraybuffer';
-      b[e.channel.label] = e.channel;
-      remaining -= 1;
-      if (remaining === 0) resolve();
-    };
-  });
-  for (const spec of channelSpecs) {
-    const dc = pcA.createDataChannel(spec.label, spec.init);
-    dc.binaryType = 'arraybuffer';
-    a[spec.label] = dc;
-  }
-  if (configure) configure(pcA, pcB);
-
-  const offer = await pcA.createOffer();
-  await pcA.setLocalDescription(offer);
-  await pcB.setRemoteDescription(offer);
-  const answer = await pcB.createAnswer();
-  await pcB.setLocalDescription(answer);
-  await pcA.setRemoteDescription(answer);
-
-  await bChannelsReady;
-  await Promise.all([...Object.values(a), ...Object.values(b)].map(waitOpen));
-  return {
-    pcA,
-    pcB,
-    a,
-    b,
-    close() {
-      for (const dc of [...Object.values(a), ...Object.values(b)]) dc.close();
-      pcA.close();
-      pcB.close();
-    },
+  const close = () => {
+    for (const dc of [...Object.values(a), ...Object.values(b)]) dc.close();
+    pcA.close();
+    pcB.close();
   };
+  try {
+    pcA.onicecandidate = (e) => {
+      if (e.candidate) pcB.addIceCandidate(e.candidate).catch(() => {});
+    };
+    pcB.onicecandidate = (e) => {
+      if (e.candidate) pcA.addIceCandidate(e.candidate).catch(() => {});
+    };
+
+    let remaining = channelSpecs.length;
+    const bChannelsReady = new Promise((resolve) => {
+      if (remaining === 0) resolve();
+      pcB.ondatachannel = (e) => {
+        e.channel.binaryType = 'arraybuffer';
+        b[e.channel.label] = e.channel;
+        remaining -= 1;
+        if (remaining === 0) resolve();
+      };
+    });
+    for (const spec of channelSpecs) {
+      const dc = pcA.createDataChannel(spec.label, spec.init);
+      dc.binaryType = 'arraybuffer';
+      a[spec.label] = dc;
+    }
+    if (configure) configure(pcA, pcB);
+
+    await withTimeout(
+      (async () => {
+        const offer = await pcA.createOffer();
+        await pcA.setLocalDescription(offer);
+        await pcB.setRemoteDescription(offer);
+        const answer = await pcB.createAnswer();
+        await pcB.setLocalDescription(answer);
+        await pcA.setRemoteDescription(answer);
+        await bChannelsReady;
+        await Promise.all([...Object.values(a), ...Object.values(b)].map(waitOpen));
+      })(),
+      OPEN_TIMEOUT_MS,
+      'loopback PeerConnection pair (negotiation, DataChannel discovery and open)',
+    );
+  } catch (err) {
+    close();
+    throw err;
+  }
+  return { pcA, pcB, a, b, close };
 }
 
 export const LOOPBACK_CHANNELS = [
@@ -235,30 +236,40 @@ function withTimeout(promise, ms, what) {
  * guest, i.e. the same media topology as an SFU hop. Returns the guest-side `MediaStreamTrack`.
  */
 export async function createLoopbackMediaRelay(hostTrack) {
-  let onRelayTrack;
-  const relayTrackArrived = new Promise((resolve) => {
-    onRelayTrack = resolve;
-  });
-  const inbound = await createPcPair([], (pcHost, pcRelayIn) => {
-    pcHost.addTrack(hostTrack, new MediaStream([hostTrack]));
-    pcRelayIn.ontrack = (ev) => onRelayTrack(ev.track);
-  });
-  const relayedTrack = await withTimeout(relayTrackArrived, OPEN_TIMEOUT_MS, 'loopback relay inbound track');
+  let inbound = null;
+  let outbound = null;
+  try {
+    let onRelayTrack;
+    const relayTrackArrived = new Promise((resolve) => {
+      onRelayTrack = resolve;
+    });
+    inbound = await createPcPair([], (pcHost, pcRelayIn) => {
+      pcHost.addTrack(hostTrack, new MediaStream([hostTrack]));
+      pcRelayIn.ontrack = (ev) => onRelayTrack(ev.track);
+    });
+    const relayedTrack = await withTimeout(relayTrackArrived, OPEN_TIMEOUT_MS, 'loopback relay inbound track');
 
-  let onGuestTrack;
-  const guestTrackArrived = new Promise((resolve) => {
-    onGuestTrack = resolve;
-  });
-  const outbound = await createPcPair([], (pcRelayOut, pcGuest) => {
-    pcRelayOut.addTrack(relayedTrack, new MediaStream([relayedTrack]));
-    pcGuest.ontrack = (ev) => onGuestTrack(ev.track);
-  });
-  const guestTrack = await withTimeout(guestTrackArrived, OPEN_TIMEOUT_MS, 'loopback relay outbound track');
-  return {
-    guestTrack,
-    close() {
-      inbound.close();
-      outbound.close();
-    },
-  };
+    let onGuestTrack;
+    const guestTrackArrived = new Promise((resolve) => {
+      onGuestTrack = resolve;
+    });
+    outbound = await createPcPair([], (pcRelayOut, pcGuest) => {
+      pcRelayOut.addTrack(relayedTrack, new MediaStream([relayedTrack]));
+      pcGuest.ontrack = (ev) => onGuestTrack(ev.track);
+    });
+    const guestTrack = await withTimeout(guestTrackArrived, OPEN_TIMEOUT_MS, 'loopback relay outbound track');
+    const relayInbound = inbound;
+    const relayOutbound = outbound;
+    return {
+      guestTrack,
+      close() {
+        relayInbound.close();
+        relayOutbound.close();
+      },
+    };
+  } catch (err) {
+    inbound?.close();
+    outbound?.close();
+    throw err;
+  }
 }
