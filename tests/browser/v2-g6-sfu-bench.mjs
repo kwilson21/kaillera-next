@@ -57,6 +57,7 @@ const LOOPBACK_MAX_PACKET_BYTES = 64_000; // LiveKit's reliable data packet cap,
 const THRESH_MIN_MSG_BYTES = 65_536;
 const THRESH_2P_DELTA_MS = 20.0;
 const THRESH_4P_DELTA_MS = 5.0;
+const LIVEKIT_HEALTH_TIMEOUT_MS = 10_000;
 
 if (LOOPBACK) {
   console.error(
@@ -65,12 +66,19 @@ if (LOOPBACK) {
   );
 } else {
   // Verify the LiveKit HTTP endpoint is reachable before launching browsers (fail-closed K4).
+  // A server that accepts the connection but never answers must fail closed, not hang the runner (AGENTS.md:24).
   const httpHealthUrl = LIVEKIT_URL.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
+  const healthSignal = AbortSignal.timeout(LIVEKIT_HEALTH_TIMEOUT_MS);
   try {
-    const r = await fetch(httpHealthUrl);
+    const r = await fetch(httpHealthUrl, { signal: healthSignal });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
   } catch (err) {
-    failClosed(`LiveKit server unreachable at ${LIVEKIT_URL}: ${err instanceof Error ? err.message : String(err)}`);
+    const why = healthSignal.aborted
+      ? `no answer within ${LIVEKIT_HEALTH_TIMEOUT_MS} ms`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    failClosed(`LiveKit server unreachable at ${LIVEKIT_URL}: ${why}`);
   }
 }
 
