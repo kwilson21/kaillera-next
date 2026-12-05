@@ -71,7 +71,14 @@ export function createAudioGraph(audioSab: SharedArrayBuffer): AudioGraphHandle 
       }
       const active = ctx; // dispose() may null `ctx` while `resume()` is pending
       if (!active) return FALLBACK_SAMPLE_RATE;
-      if (active.state === 'suspended') await active.resume();
+      if (active.state === 'suspended') {
+        // Never await this: while autoplay is blocked `resume()` stays pending until a user gesture, which would hold
+        // the boot (and the video) hostage with no deadline (AGENTS.md:24). The context's `sampleRate` is fixed at
+        // construction, so the rate handed to the Worker still matches it; `resumeOnGesture()` starts the sound.
+        active.resume().catch(() => {
+          // A closed context rejects; the next gesture retries.
+        });
+      }
       return active.sampleRate;
     },
     setMuted(next: boolean): void {
