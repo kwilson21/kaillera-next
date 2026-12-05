@@ -25,22 +25,43 @@ const FED = 'knGlueFed';
 const DISPOSED = 'knGlueDisposed';
 const EVENTS = 'knGlueEvents';
 const STALL_AFTER = 'knGlueStallAfter';
+const PCM = 'knGluePcm';
+// Byte address of the stub's kn_audio_buffer inside HEAP16 (non-zero on purpose: the drain must apply ptr >> 1).
+const PCM_PTR_BYTES = 2048;
+// Sample (step k >= 1, frame i >= 0) of the stub core's PCM: L = k * 1000 + i + 1, R = -L (mirrored by the tests).
 export async function loadCore() {
   let steps = 0;
+  // Tests that exercise the audio path install a PCM script on globalThis; otherwise the core is silent.
+  const pcm = Reflect.get(globalThis, PCM) ?? { framesForStep: () => 0, rate: 44100, coreFrames: 0, okSteps: 0, stalledCalls: 0 };
+  const heap = new Int16Array(8192);
   await new Promise((r) => setTimeout(r, 25));
   return {
     mod: {
-      HEAP16: new Int16Array(4),
-      _kn_host_audio_get_ptr: () => 0,
-      _kn_host_audio_get_frames: () => 0,
-      _kn_host_audio_clear: () => {},
-      _kn_host_audio_get_rate: () => 44100,
+      HEAP16: heap,
+      _kn_host_audio_get_ptr: () => PCM_PTR_BYTES,
+      _kn_host_audio_get_frames: () => pcm.coreFrames,
+      _kn_host_audio_clear: () => { pcm.coreFrames = 0; },
+      _kn_host_audio_get_rate: () => pcm.rate,
     },
     glExt: null,
     rbInit() {},
     bridge: {
       // After STALL_AFTER steps the engine reports the C edge stall (-5), like a peer that stopped sending.
-      step: () => { steps += 1; return steps > Reflect.get(globalThis, STALL_AFTER) ? -5 : 0; },
+      step: () => {
+        steps += 1;
+        if (steps > Reflect.get(globalThis, STALL_AFTER)) { pcm.stalledCalls += 1; return -5; }
+        pcm.okSteps += 1;
+        // Like the C host: a forward step APPENDS its PCM to the core buffer until the worker drains and clears it.
+        const n = pcm.framesForStep(pcm.okSteps);
+        for (let i = 0; i < n; i += 1) {
+          const l = pcm.okSteps * 1000 + i + 1;
+          const at = (PCM_PTR_BYTES >> 1) + (pcm.coreFrames + i) * 2;
+          heap[at] = l;
+          heap[at + 1] = -l;
+        }
+        pcm.coreFrames += n;
+        return 0;
+      },
       feed: (slot, frame) => { Reflect.get(globalThis, FED).push(slot + ':' + frame); return 0; },
       rollbacks: () => 0,
       sampleConfirmedHash: () => 0,
@@ -363,3 +384,165 @@ test('remote-ack re-anchors the stalled retransmit at the first frame the peer l
     await waitFor(() => lastStartFrame() === 5 + 7, 'a retransmit restarting at frame 5 after the valid ack');
     assert.equal(lastStartFrame(), 5 + 7, 'the peer holds frames through 4: repair restarts at 5');
   }));
+
+/**
+ * Audio path: `makeHost` wires `onStepped` to the PCM drain, so every forward step moves the core's PCM into the SAB
+ * ring (`wasm-core-worker.ts`: `onStepped: drain`, `createAudioDrain(... msg.audioSampleRate ...)`, `ring.flush()` at
+ * boot). The stub core above appends scripted PCM per successful step exactly like the C host, so the ring's CONSUMER
+ * side (the AudioWorklet's `readPlanar`) is the observation point. The tests pause the engine and then read the step
+ * counter: the tick is synchronous (step, then drain), so after `pause` the observed step count S is final and the
+ * ring must hold exactly the PCM of those S steps, whatever S the scheduler happened to reach.
+ */
+
+interface PcmScript {
+  framesForStep: (step: number) => number;
+  rate: number;
+  /** Frames currently sitting in the stub core's PCM buffer (what `_kn_host_audio_get_frames` reports). */
+  coreFrames: number;
+  /** Successful (non-stalled) steps taken so far; the first step is 1. */
+  okSteps: number;
+  /** Step attempts that returned the C edge stall and therefore produced no PCM. */
+  stalledCalls: number;
+}
+
+/** Stub PCM sample L of (step >= 1, frame >= 0); R is its negation. Mirrors `loadCore` in the stub above. */
+const pcmL = (step: number, frame: number): number => step * 1000 + frame + 1;
+const INT16_UNIT = 1 / 32768;
+
+/** Runs `body` on a fresh worker whose stub core produces `framesForStep(k)` PCM frames at `rate` on step k. */
+async function withPcmWorker(
+  framesForStep: (step: number) => number,
+  rate: number,
+  body: (w: Harness, pcm: PcmScript) => Promise<void>,
+): Promise<void> {
+  const pcm: PcmScript = { framesForStep, rate, coreFrames: 0, okSteps: 0, stalledCalls: 0 };
+  Reflect.set(globalThis, 'knGluePcm', pcm);
+  try {
+    await withWorker((w) => body(w, pcm));
+  } finally {
+    Reflect.deleteProperty(globalThis, 'knGluePcm');
+  }
+}
+
+/** Boots, waits until the engine has taken at least `minSteps`, pauses it (synchronously quiescent) and returns S. */
+async function bootAndPauseAfter(
+  w: Harness,
+  msg: WasmWorkerBootMessage,
+  pcm: PcmScript,
+  minSteps: number,
+): Promise<number> {
+  w.send(msg);
+  await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready');
+  await waitFor(() => pcm.okSteps >= minSteps, `${minSteps} successful steps`);
+  w.send({ kind: 'pause', generation: msg.generation });
+  return pcm.okSteps;
+}
+
+interface PlanarFrames {
+  readonly left: Float32Array;
+  readonly right: Float32Array;
+}
+
+/** Consumes everything buffered in the ring the way the AudioWorklet does, as planar left/right. */
+function consumeAll(ring: SabAudioRing): PlanarFrames {
+  const buffered = ring.getStats().bufferedFrames;
+  const left = new Float32Array(buffered);
+  const right = new Float32Array(buffered);
+  assert.equal(ring.readPlanar(left, right), buffered, 'the consumer reads every buffered frame');
+  return { left, right };
+}
+
+test('audio: every forward step writes the core PCM into the SAB ring, exact and in step order, and drains the core buffer', () =>
+  withPcmWorker(
+    () => 6,
+    48000,
+    async (w, pcm) => {
+      const msg = bootMessage(7);
+      const ring = new SabAudioRing(msg.audioSab);
+      const steps = await bootAndPauseAfter(w, msg, pcm, 3);
+      assert.ok(steps >= 3);
+      assert.equal(pcm.coreFrames, 0, 'the drain cleared the core PCM buffer after the last step');
+      const stats = ring.getStats();
+      assert.equal(stats.bufferedFrames, 6 * steps, 'one step of PCM per forward step, nothing lost');
+      assert.equal(stats.overruns, 0);
+      const { left, right } = consumeAll(ring);
+      for (let k = 1; k <= steps; k += 1) {
+        for (let i = 0; i < 6; i += 1) {
+          const at = (k - 1) * 6 + i;
+          // Core rate == boot rate (48 kHz): no resampling, so the int16 PCM maps exactly to value / 32768.
+          assert.equal(left[at], pcmL(k, i) * INT16_UNIT, `step ${k} frame ${i} left`);
+          assert.equal(right[at], -pcmL(k, i) * INT16_UNIT, `step ${k} frame ${i} right`);
+        }
+      }
+      assert.ok(left.every((v) => v > 0) && right.every((v) => v < 0), 'the audio is non-silent: no zero-fill frames');
+    },
+  ));
+
+test('audio: a step that produced no PCM writes nothing, and a stalled engine writes nothing more', () =>
+  withPcmWorker(
+    (step) => [5, 0, 3][step - 1] ?? 0,
+    48000,
+    async (w, pcm) => {
+      w.stallAfter(3); // steps 1..3 run, then the engine reports the C edge stall like a silent peer
+      const msg = bootMessage(7);
+      const ring = new SabAudioRing(msg.audioSab);
+      w.send(msg);
+      await waitFor(() => pcm.stalledCalls >= 2, 'two stalled step attempts after the three steps');
+      w.send({ kind: 'pause', generation: 7 });
+      assert.equal(pcm.okSteps, 3);
+      assert.equal(ring.getStats().bufferedFrames, 5 + 3, 'the silent step and the stalled attempts add no frames');
+      const { left } = consumeAll(ring);
+      const expected = [...[0, 1, 2, 3, 4].map((i) => pcmL(1, i)), ...[0, 1, 2].map((i) => pcmL(3, i))];
+      assert.deepEqual(
+        [...left],
+        expected.map((l) => l * INT16_UNIT),
+        'step 1 then step 3 back to back: no gap where step 2 was silent',
+      );
+    },
+  ));
+
+for (const c of [
+  { name: 'core 44.1 kHz into a 48 kHz ring resamples 6 frames to 7', bootRate: 48000, perStep: 7 },
+  { name: 'core 44.1 kHz into a 44.1 kHz ring is unity (6 frames stay 6)', bootRate: 44100, perStep: 6 },
+  {
+    name: 'a non-positive boot audioSampleRate falls back to a 48 kHz target (6 frames -> 7)',
+    bootRate: 0,
+    perStep: 7,
+  },
+]) {
+  test(`audio: ${c.name}`, () =>
+    withPcmWorker(
+      () => 6,
+      44100,
+      async (w, pcm) => {
+        const msg = { ...bootMessage(7), audioSampleRate: c.bootRate };
+        const ring = new SabAudioRing(msg.audioSab);
+        const steps = await bootAndPauseAfter(w, msg, pcm, 2);
+        assert.equal(ring.getStats().bufferedFrames, c.perStep * steps, 'resampled frame count per step');
+        const { left, right } = consumeAll(ring);
+        assert.equal(left[0], pcmL(1, 0) * INT16_UNIT, 'interpolation starts on the first source frame');
+        assert.ok(
+          left.every((v) => v > 0) && right.every((v) => v < 0),
+          'resampled audio is non-silent and keeps the channel signs',
+        );
+      },
+    ));
+}
+
+test('audio: PCM a previous attempt left in the shared ring is flushed at boot and never reaches the consumer', () =>
+  withPcmWorker(
+    () => 6,
+    48000,
+    async (w, pcm) => {
+      const msg = bootMessage(7);
+      const ring = new SabAudioRing(msg.audioSab);
+      ring.writeInterleaved(new Float32Array(2 * 512).fill(0.5), false); // stale PCM from the previous worker generation
+      const steps = await bootAndPauseAfter(w, msg, pcm, 2);
+      const stats = ring.getStats();
+      assert.equal(stats.flushEpoch, 1, 'flushed exactly once, at boot');
+      assert.equal(stats.bufferedFrames, 6 * steps, 'only this attempt PCM is buffered: the stale 512 frames are gone');
+      const { left } = consumeAll(ring);
+      assert.equal(left[0], pcmL(1, 0) * INT16_UNIT, 'the first sample the consumer hears is step 1, not stale PCM');
+      assert.ok(!left.includes(0.5), 'no stale sample survives anywhere in the stream');
+    },
+  ));
