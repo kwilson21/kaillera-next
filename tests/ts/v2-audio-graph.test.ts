@@ -9,15 +9,28 @@ import { createAudioGraph } from '../../web/play/audio-graph.ts';
 interface Behavior {
   addModule: () => Promise<void>;
   nodeCtor: () => void;
+  /** State a new context starts in ('suspended' = autoplay blocked until a user gesture). */
+  initialState: string;
+  resume: (ctx: FakeAudioContext) => Promise<void>;
 }
 
-const behavior: Behavior = { addModule: () => Promise.resolve(), nodeCtor: () => {} };
+const defaultResume = (ctx: FakeAudioContext): Promise<void> => {
+  ctx.state = 'running';
+  return Promise.resolve();
+};
+const behavior: Behavior = {
+  addModule: () => Promise.resolve(),
+  nodeCtor: () => {},
+  initialState: 'running',
+  resume: defaultResume,
+};
 const contexts: FakeAudioContext[] = [];
 
 class FakeAudioContext {
-  state = 'running';
+  state = behavior.initialState;
   sampleRate = 44100;
   closed = false;
+  resumeCalls = 0;
   readonly destination = {};
   readonly audioWorklet = { addModule: (_url: string): Promise<void> => behavior.addModule() };
 
@@ -30,8 +43,8 @@ class FakeAudioContext {
   }
 
   resume(): Promise<void> {
-    this.state = 'running';
-    return Promise.resolve();
+    this.resumeCalls += 1;
+    return behavior.resume(this);
   }
 
   close(): Promise<void> {
@@ -55,6 +68,8 @@ beforeEach(() => {
   contexts.length = 0;
   behavior.addModule = () => Promise.resolve();
   behavior.nodeCtor = () => {};
+  behavior.initialState = 'running';
+  behavior.resume = defaultResume;
   for (const [key, value] of Object.entries(GLOBALS)) {
     savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
     Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
@@ -119,5 +134,45 @@ describe('createAudioGraph (no AudioContext may outlive a failed or abandoned cr
     assert.equal(openContexts(), 0, 'the abandoned context was closed');
     assert.equal(await graph.ensureStarted(), 48000, 'a disposed graph never creates another context');
     assert.equal(contexts.length, 1);
+  });
+});
+
+/** Settles with `promise`, or rejects with a bounded-wait error: a regression fails fast instead of hanging the suite. */
+async function withDeadline<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not settle within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+describe('createAudioGraph (autoplay-blocked AudioContext must not hold the boot hostage)', () => {
+  it('does not wait for a resume() that only a user gesture can settle: boots with the context rate, then a gesture resumes it', async () => {
+    behavior.initialState = 'suspended';
+    behavior.resume = () => new Promise<void>(() => {}); // Chromium: pending until user activation
+    const graph = createAudioGraph(new SharedArrayBuffer(16));
+    const rate = await withDeadline(graph.ensureStarted(), 2000, 'ensureStarted with a gesture-blocked AudioContext');
+    assert.equal(rate, 44100, 'the Worker drain rate equals the context rate, never a 48 kHz fallback');
+    const ctx = contexts[0];
+    assert.equal(ctx?.resumeCalls, 1, 'resume() was requested once, without awaiting it');
+    graph.resumeOnGesture(); // the first pointerdown / keydown
+    assert.equal(ctx?.resumeCalls, 2, 'a user gesture retries the resume');
+    graph.dispose();
+    assert.equal(openContexts(), 0);
+  });
+
+  it('a rejected resume() neither fails the boot nor leaves an unhandled rejection, and the context stays usable', async () => {
+    behavior.initialState = 'suspended';
+    behavior.resume = () => Promise.reject(new Error('NotAllowedError'));
+    const graph = createAudioGraph(new SharedArrayBuffer(16));
+    assert.equal(await withDeadline(graph.ensureStarted(), 2000, 'ensureStarted'), 44100);
+    await new Promise<void>((resolve) => setImmediate(resolve)); // let a stray rejection surface (node:test fails on it)
+    assert.equal(openContexts(), 1, 'the context was not closed by the refusal');
+    graph.dispose();
+    assert.equal(openContexts(), 0);
   });
 });
