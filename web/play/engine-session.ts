@@ -152,6 +152,14 @@ export class EngineSession {
       localSlot: this.opts.getLocalSlot(),
       frozenMask: view ? this.masks.get(view.attemptId) : undefined,
     });
+    // Never simulate a different game than the room's attempt: refuse, say which ROM is expected, and let the next
+    // ROM load (or RoomView) retry. Nothing below runs, so no attempt is adopted and no engine state changes.
+    if (plan.kind === 'boot' && plan.attemptId > 0 && view?.romSha256 != null && view.romSha256 !== rom.sha256) {
+      this.opts.onBootFailed(
+        `This match uses ROM ${view.romSha256}, but the loaded ${rom.name} is ${rom.sha256}. Load the matching ROM.`,
+      );
+      return;
+    }
     const seq = ++this.bootSeq;
     // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
     this.pending = plan.kind === 'spectate' ? [] : this.future.take(plan.attemptId);
