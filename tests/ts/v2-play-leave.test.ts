@@ -174,11 +174,31 @@ async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>
   }
 }
 
+/** Wall-clock bound for the one asynchronous step every test starts with (AGENTS.md: no unbounded waits). */
+const MOUNT_DEADLINE_MS = 10_000;
+
+/** Rejects with `what` if `work` has not settled within `ms`; the timer never outlives the race. */
+async function withDeadline<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not settle within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function mount(page: FakePage): Promise<MountedPlayApp> {
   if (!mountPlayV2Dom) throw new Error('play bootstrap bundle was not built');
-  const app = await mountPlayV2Dom(page.doc, {
-    fetchImpl: () => Promise.reject(new Error('the leave tests never reach the network')),
-  });
+  const app = await withDeadline(
+    mountPlayV2Dom(page.doc, {
+      fetchImpl: () => Promise.reject(new Error('the leave tests never reach the network')),
+    }),
+    MOUNT_DEADLINE_MS,
+    'mountPlayV2Dom',
+  );
   if (!app) throw new Error('mountPlayV2Dom refused the fake page');
   return app;
 }
