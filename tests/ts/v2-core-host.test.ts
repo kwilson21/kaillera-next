@@ -1074,3 +1074,49 @@ describe('FutureInputBuffer (bounded holding area for inputs of attempts this cl
     assert.deepEqual(buf.take(4), []);
   });
 });
+
+describe('EngineSession ROM identity guard (a client never simulates a different game than the room)', () => {
+  const OTHER = 'd'.repeat(64);
+  const otherRom = (): LoadedRomRecord => ({ ...rom('Other.z64'), sha256: OTHER });
+
+  it('refuses to boot a mismatching ROM for a playing attempt, names both hashes, and boots once the matching ROM loads', async () => {
+    const { host, notes, session } = makeSession({ localSlot: 1 });
+    await session.setRom(otherRom()); // lobby preview (attempt 0): any ROM may be tried out
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await settle();
+    assert.deepEqual(host.events, ['boot:0'], 'no netplay boot with a mismatching ROM');
+    assert.equal(session.getEngineAttemptId(), 0, 'the attempt was not adopted');
+    assert.equal(notes.length, 1);
+    assert.match(
+      notes[0] ?? '',
+      new RegExp(`failed:.*${SHA}.*${OTHER}`),
+      'both the expected and the loaded hash are shown',
+    );
+    await session.setRom(rom()); // the matching ROM retries
+    assert.deepEqual(host.events, ['boot:0', 'boot:1']);
+    assert.equal(session.getEngineAttemptId(), 1);
+  });
+
+  it('refuses a late ROM load while the room is already playing, and says so again on every retry', async () => {
+    const { host, notes, session } = makeSession({ localSlot: 1 });
+    session.applyRoomView(roomView({ attemptId: 1, pids: ['a', 'b'] }));
+    await session.setRom(otherRom());
+    await session.setRom(otherRom()); // the user picks the same wrong file again: the reason must not go stale
+    assert.deepEqual(host.events, []);
+    assert.equal(notes.length, 2, 'every refusal is reported');
+    assert.equal(session.getEngineAttemptId(), null);
+  });
+
+  it('does not touch a solo preview or a lobby preview: only a playing attempt is checked against the room hash', async () => {
+    const solo = makeSession({ soloRequested: true });
+    solo.session.applyRoomView(roomView({ attemptId: 3, pids: ['a', 'b'] })); // a room hash exists, but solo ignores the room
+    await solo.session.setRom(otherRom());
+    assert.deepEqual(solo.host.events, ['boot:0']);
+    assert.deepEqual(solo.notes, []);
+    const lobby = makeSession({ localSlot: 0 });
+    lobby.session.applyRoomView(roomView({ attemptId: 1, state: 'lobby', pids: ['a'] })); // lobby view carries the last hash
+    await lobby.session.setRom(otherRom());
+    assert.deepEqual(lobby.host.events, ['boot:0']);
+    assert.deepEqual(lobby.notes, []);
+  });
+});
