@@ -84,6 +84,7 @@ function runRunner(sandbox, runner, env) {
     let timedOut = false;
     const killer = setTimeout(() => {
       timedOut = true;
+      // Not detached: the runner stays in this script's process group, so the parent's group kill reaches it too.
       child.kill('SIGKILL');
     }, RUNNER_DEADLINE_MS);
     child.on('close', (code) => {
