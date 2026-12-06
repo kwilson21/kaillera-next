@@ -13,6 +13,7 @@ import {
 } from '../../web/play/core-host.ts';
 import { EngineSession, type EngineHostPort } from '../../web/play/engine-session.ts';
 import { FutureInputBuffer } from '../../web/play/future-input-buffer.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import type { LoadedRomRecord } from '../../web/play/rom-library.ts';
 import type { WasmWorkerInMessage, WasmWorkerOutMessage } from '../../web/workers/worker-protocol.ts';
 
@@ -170,7 +171,7 @@ function makeHarness(
   const doc = new FakeDocument(log);
   const stage = new FakeStage();
   const initial = new FakeCanvas(0, log);
-  initial.id = 'v2-play-canvas';
+  initial.id = PLAY_IDS.playCanvas;
   initial.className = 'v2-canvas';
   initial.width = 640;
   initial.height = 480;
@@ -316,7 +317,7 @@ describe('CoreHost (fresh Worker + fresh canvas per boot, generation-tagged)', (
     await h.host.boot(bootParams(1));
     const fresh = h.host.getCanvas();
     assert.notEqual(fresh, initial, 'the canvas is always replaced, even on the first boot');
-    assert.equal(fresh.id, 'v2-play-canvas');
+    assert.equal(fresh.id, PLAY_IDS.playCanvas);
     assert.equal(fresh.className, 'v2-canvas');
     assert.equal(fresh.width, 640);
     assert.equal(fresh.height, 480);

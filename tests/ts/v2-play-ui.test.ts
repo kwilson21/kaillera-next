@@ -9,6 +9,7 @@ import { createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
 import { createInputSab } from '../../web/input/input-sab.ts';
 import { LobbyClient, resolveJoinUrl, resolvePlayUrl } from '../../web/lobby/index.ts';
 import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import {
   bindPlayUiDom,
   PlayUiViewModel,
@@ -320,7 +321,7 @@ describe('play-v2 page shell (hidden banners, persistent stage, absolute asset U
   it('keeps [hidden] banners hidden even though .v2-notice sets display (live-site banner bug)', () => {
     const html = readFileSync(resolve(ROOT, 'web/play/play-v2.html'), 'utf8');
     const css = readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8');
-    for (const id of ['v2-desync-banner', 'v2-match-save-banner']) {
+    for (const id of [PLAY_IDS.desyncBanner, PLAY_IDS.matchSaveBanner]) {
       const tag = new RegExp(`<div[^>]*id="${id}"[^>]*>`).exec(html)?.[0] ?? '';
       assert.match(tag, /class="[^"]*\bv2-notice\b/, `${id} uses .v2-notice`);
       assert.match(tag, /\bhidden\b/, `${id} starts hidden`);
@@ -342,9 +343,14 @@ describe('play-v2 page shell (hidden banners, persistent stage, absolute asset U
     );
   });
 
-  it('wraps the game canvas in a persistent #v2-stage container (the canvas is replaced on every boot)', () => {
+  it('wraps the game canvas in a persistent stage container (the canvas is replaced on every boot)', () => {
     const html = readFileSync(resolve(ROOT, 'web/play/play-v2.html'), 'utf8');
-    assert.match(html, /<div id="v2-stage"[^>]*>\s*<canvas id="v2-play-canvas"[^>]*><\/canvas>\s*<\/div>/);
+    assert.match(
+      html,
+      new RegExp(
+        `<div id="${PLAY_IDS.stage}"[^>]*>\\s*<canvas id="${PLAY_IDS.playCanvas}"[^>]*><\\/canvas>\\s*<\\/div>`,
+      ),
+    );
     assert.match(readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8'), /\.v2-stage\s*\{/);
   });
 

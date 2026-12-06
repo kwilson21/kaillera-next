@@ -6,6 +6,7 @@ import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import type { MountedPlayApp } from '../../web/play/index.ts';
+import { idSelector, PLAY_IDS } from '../../web/play/play-ids.ts';
 
 /**
  * Leave-room wiring of the real play bootstrap (`web/play/index.ts`, the `onLeave` callback it hands to
@@ -105,25 +106,25 @@ class FakeElement {
 class FakeHtmlElement extends FakeElement {}
 
 const UI_SELECTORS = [
-  '#v2-room-id',
-  '#v2-phase',
-  '#v2-mode',
-  '#v2-delay-readout',
-  '#v2-attempt-id',
-  '#v2-spectator-count',
-  '#v2-status-line',
-  '#v2-desync-banner',
-  '#v2-desync-detail',
-  '#v2-manual-resync-btn',
-  '#v2-desync-dismiss-btn',
-  '#v2-match-save-banner',
-  '#v2-match-save-detail',
-  '#v2-match-save-resume-btn',
-  '#v2-match-save-discard-btn',
-  '#v2-audio-mute-btn',
-  '#v2-audio-flush-btn',
-  '#v2-leave-btn',
-  '#v2-seats-list',
+  idSelector(PLAY_IDS.roomId),
+  idSelector(PLAY_IDS.phase),
+  idSelector(PLAY_IDS.mode),
+  idSelector(PLAY_IDS.delayReadout),
+  idSelector(PLAY_IDS.attemptId),
+  idSelector(PLAY_IDS.spectatorCount),
+  idSelector(PLAY_IDS.statusLine),
+  idSelector(PLAY_IDS.desyncBanner),
+  idSelector(PLAY_IDS.desyncDetail),
+  idSelector(PLAY_IDS.manualResyncBtn),
+  idSelector(PLAY_IDS.desyncDismissBtn),
+  idSelector(PLAY_IDS.matchSaveBanner),
+  idSelector(PLAY_IDS.matchSaveDetail),
+  idSelector(PLAY_IDS.matchSaveResumeBtn),
+  idSelector(PLAY_IDS.matchSaveDiscardBtn),
+  idSelector(PLAY_IDS.audioMuteBtn),
+  idSelector(PLAY_IDS.audioFlushBtn),
+  idSelector(PLAY_IDS.leaveBtn),
+  idSelector(PLAY_IDS.seatsList),
 ] as const;
 
 interface FakePage {
@@ -131,17 +132,17 @@ interface FakePage {
   readonly leaveBtn: FakeElement;
 }
 
-/** A document with every element `queryPlayUiDom` needs; `withStage` adds `#v2-stage` (the live emulator container). */
+/** A document with every element `queryPlayUiDom` needs; `withStage` adds `#${PLAY_IDS.stage}` (the live emulator container). */
 function fakePage(withStage: boolean): FakePage {
   const byId = new Map<string, FakeElement>(UI_SELECTORS.map((sel) => [sel, new FakeElement()]));
-  const leaveBtn = byId.get('#v2-leave-btn');
+  const leaveBtn = byId.get(idSelector(PLAY_IDS.leaveBtn));
   if (!leaveBtn) throw new Error('fake page lost its leave button');
   const stage = withStage ? new FakeHtmlElement() : null;
   // SAFETY: the stand-in starts empty and is given exactly the Document members queryPlayUiDom and mountPlayV2Dom read.
   const bare = Object.create(null) satisfies object as Document;
   const doc = Object.assign(bare, {
     querySelector: (selector: string) => byId.get(selector) ?? null,
-    getElementById: (id: string) => (id === 'v2-stage' ? stage : null),
+    getElementById: (id: string) => (id === PLAY_IDS.stage ? stage : null),
     createElement: () => new FakeElement(),
   });
   return { doc, leaveBtn };

@@ -1,3 +1,4 @@
+import { PLAY_IDS } from './play-ids.ts';
 import { listCachedRoms, loadCachedRom, saveRomToLibrary, type LoadedRomRecord } from './rom-library.ts';
 
 export interface RomLoaderOptions {
@@ -17,12 +18,12 @@ export interface RomLoaderHandle {
  */
 export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   const { doc, onRom, onStatus } = opts;
-  const rawRomInput = doc.getElementById('v2-rom-file-input');
+  const rawRomInput = doc.getElementById(PLAY_IDS.romFileInput);
   const romInput = rawRomInput instanceof HTMLInputElement ? rawRomInput : null;
-  const dropZone = doc.getElementById('v2-rom-dropzone');
-  const rawCachedSelect = doc.getElementById('v2-cached-rom-select');
+  const dropZone = doc.getElementById(PLAY_IDS.romDropzone);
+  const rawCachedSelect = doc.getElementById(PLAY_IDS.cachedRomSelect);
   const cachedSelect = rawCachedSelect instanceof HTMLSelectElement ? rawCachedSelect : null;
-  const rawCachedLoadBtn = doc.getElementById('v2-cached-rom-load-btn');
+  const rawCachedLoadBtn = doc.getElementById(PLAY_IDS.cachedRomLoadBtn);
   const cachedLoadBtn = rawCachedLoadBtn instanceof HTMLButtonElement ? rawCachedLoadBtn : null;
 
   let disposed = false; // a load that is still hashing/caching when the loader is disposed must not reach `onRom`
