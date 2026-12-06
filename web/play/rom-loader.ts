@@ -20,7 +20,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   const { doc, onRom, onStatus } = opts;
   const rawRomInput = doc.getElementById(PLAY_IDS.romFileInput);
   const romInput = rawRomInput instanceof HTMLInputElement ? rawRomInput : null;
-  const dropZone = doc.getElementById(PLAY_IDS.romDropzone);
+  const dropZone = doc.getElementById(PLAY_IDS.romDrop);
   const rawCachedSelect = doc.getElementById(PLAY_IDS.cachedRomSelect);
   const cachedSelect = rawCachedSelect instanceof HTMLSelectElement ? rawCachedSelect : null;
   const rawCachedLoadBtn = doc.getElementById(PLAY_IDS.cachedRomLoadBtn);

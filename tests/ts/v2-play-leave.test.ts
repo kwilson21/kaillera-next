@@ -106,13 +106,13 @@ class FakeElement {
 class FakeHtmlElement extends FakeElement {}
 
 const UI_SELECTORS = [
-  idSelector(PLAY_IDS.roomId),
+  idSelector(PLAY_IDS.roomDisplay),
   idSelector(PLAY_IDS.phase),
   idSelector(PLAY_IDS.mode),
   idSelector(PLAY_IDS.delayReadout),
   idSelector(PLAY_IDS.attemptId),
   idSelector(PLAY_IDS.spectatorCount),
-  idSelector(PLAY_IDS.statusLine),
+  idSelector(PLAY_IDS.engineStatus),
   idSelector(PLAY_IDS.desyncBanner),
   idSelector(PLAY_IDS.desyncDetail),
   idSelector(PLAY_IDS.manualResyncBtn),
@@ -124,7 +124,7 @@ const UI_SELECTORS = [
   idSelector(PLAY_IDS.audioMuteBtn),
   idSelector(PLAY_IDS.audioFlushBtn),
   idSelector(PLAY_IDS.leaveBtn),
-  idSelector(PLAY_IDS.seatsList),
+  idSelector(PLAY_IDS.playerList),
 ] as const;
 
 interface FakePage {

@@ -51,21 +51,37 @@ function slotLabels(slots: readonly number[]): string {
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
-  const rawStartMatchBtn = doc.getElementById(PLAY_IDS.startMatchBtn);
+  const [rawStartMatchBtn, rawCopyInviteBtn, rawVolSlider, rawDelaySelect, rawDelayAuto] = [
+    doc.getElementById(PLAY_IDS.startBtn),
+    doc.getElementById(PLAY_IDS.copyLink),
+    doc.getElementById(PLAY_IDS.audioVolume),
+    doc.getElementById(PLAY_IDS.delaySelect),
+    doc.getElementById(PLAY_IDS.delayAuto),
+  ];
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
-  const rawCopyInviteBtn = doc.getElementById(PLAY_IDS.copyInviteBtn);
   const copyInviteBtn = rawCopyInviteBtn instanceof HTMLButtonElement ? rawCopyInviteBtn : null;
-  const rawVolSlider = doc.getElementById(PLAY_IDS.audioVolume);
   const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
-  const rawDelaySelect = doc.getElementById(PLAY_IDS.delaySelect);
   const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
-  const perfReadout = doc.getElementById(PLAY_IDS.perfReadout);
-  const romOverlay = doc.getElementById(PLAY_IDS.romOverlay);
-  const roomBtn = doc.getElementById(PLAY_IDS.roomBtn);
+  const delayAuto = rawDelayAuto instanceof HTMLInputElement ? rawDelayAuto : null;
+  const [perfReadout, romOverlay, gameScreen, toolbar, hostControls, roomBtn] = [
+    doc.getElementById(PLAY_IDS.perfReadout),
+    doc.getElementById(PLAY_IDS.overlay),
+    doc.getElementById(PLAY_IDS.game),
+    doc.getElementById(PLAY_IDS.toolbar),
+    doc.getElementById(PLAY_IDS.hostControls),
+    doc.getElementById(PLAY_IDS.roomBtn),
+  ];
 
   const audio = createAudioGraph(audioSab);
+  const setElVisible = (el: Element | null, visible: boolean): void => {
+    if (!(el instanceof HTMLElement)) return;
+    el.hidden = !visible;
+    el.classList?.toggle('hidden', !visible);
+  };
   const showOverlay = (): void => {
-    if (romOverlay) romOverlay.hidden = false;
+    setElVisible(romOverlay, true);
+    setElVisible(gameScreen, false);
+    setElVisible(toolbar, false);
   };
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
@@ -86,7 +102,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
     switch (msg.kind) {
       case 'ready': {
-        if (romOverlay) romOverlay.hidden = true;
+        setElVisible(romOverlay, false);
+        setElVisible(gameScreen, true);
+        setElVisible(toolbar, true);
         focusGame();
         runningText = describeRunning();
         onStatus(runningText);
@@ -224,6 +242,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
 
+  const syncDelaySelect = (): void => {
+    if (delaySelect && delayAuto) delaySelect.disabled = delayAuto.checked;
+  };
+  syncDelaySelect();
+  if (delayAuto) listen(delayAuto, 'change', syncDelaySelect);
+
   const onStartMatch = (): void => {
     const rom = session.getRom();
     if (!rom) {
@@ -233,7 +257,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const view = controller.getLatestView();
     const mode = view?.mode ?? 'rollback';
     const players = connectedPlayerCount(view);
-    const delay = delayForStart(players, delaySelect?.value);
+    const delay = delayForStart(players, delayAuto?.checked ? 'auto' : delaySelect?.value);
     controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
     const modeLabel = mode === 'lockstep' ? 'classic' : mode;
     onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
@@ -243,8 +267,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   // The lobby preview (attempt 0) hides the overlay on `ready`, and Start Game lives in it: keep a way back.
   const onToggleRoom = (): void => {
     if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
-    romOverlay.hidden = !romOverlay.hidden;
-    if (romOverlay.hidden) focusGame();
+    const nextOverlayVisible = Boolean(romOverlay.hidden);
+    setElVisible(romOverlay, nextOverlayVisible);
+    setElVisible(gameScreen, !nextOverlayVisible);
+    setElVisible(toolbar, true);
+    if (!nextOverlayVisible) focusGame();
   };
   if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
 
@@ -260,6 +287,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   return {
     applyRoomView(view: RoomView): void {
       session.applyRoomView(view);
+      const localSlot = controller.getLocalSlot();
+      const localPid = localSlot === null ? null : (view.seats.find((s) => s.slot === localSlot)?.pid ?? null);
+      const isHost =
+        (localPid !== null && localPid === view.roomOwnerId) ||
+        (localSlot !== null && localSlot === view.matchHostSlot);
+      setElVisible(hostControls, isHost && view.state !== 'playing');
     },
     setAudioMuted(muted: boolean): void {
       audio.setMuted(muted);
