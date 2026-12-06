@@ -1,4 +1,5 @@
 import type { MinimalWebSocket } from '../transport/room-ws-client.ts';
+import { idSelector, PLAY_IDS } from './play-ids.ts';
 import type { PlayUiDomElements } from './play-ui.ts';
 
 export function wrapBrowserWebSocket(url: string): MinimalWebSocket {
@@ -59,25 +60,25 @@ export function wrapBrowserWebSocket(url: string): MinimalWebSocket {
 }
 
 export function queryPlayUiDom(doc: Document): PlayUiDomElements | null {
-  const roomId = doc.querySelector<HTMLElement>('#v2-room-id');
-  const phase = doc.querySelector<HTMLElement>('#v2-phase');
-  const mode = doc.querySelector<HTMLElement>('#v2-mode');
-  const delayReadout = doc.querySelector<HTMLElement>('#v2-delay-readout');
-  const attemptId = doc.querySelector<HTMLElement>('#v2-attempt-id');
-  const spectatorCount = doc.querySelector<HTMLElement>('#v2-spectator-count');
-  const statusLine = doc.querySelector<HTMLElement>('#v2-status-line');
-  const desyncBanner = doc.querySelector<HTMLElement>('#v2-desync-banner');
-  const desyncDetail = doc.querySelector<HTMLElement>('#v2-desync-detail');
-  const manualResyncBtn = doc.querySelector<HTMLButtonElement>('#v2-manual-resync-btn');
-  const desyncDismissBtn = doc.querySelector<HTMLButtonElement>('#v2-desync-dismiss-btn');
-  const matchSaveBanner = doc.querySelector<HTMLElement>('#v2-match-save-banner');
-  const matchSaveDetail = doc.querySelector<HTMLElement>('#v2-match-save-detail');
-  const matchSaveResumeBtn = doc.querySelector<HTMLButtonElement>('#v2-match-save-resume-btn');
-  const matchSaveDiscardBtn = doc.querySelector<HTMLButtonElement>('#v2-match-save-discard-btn');
-  const audioMuteBtn = doc.querySelector<HTMLButtonElement>('#v2-audio-mute-btn');
-  const audioFlushBtn = doc.querySelector<HTMLButtonElement>('#v2-audio-flush-btn');
-  const leaveBtn = doc.querySelector<HTMLButtonElement>('#v2-leave-btn');
-  const seatsList = doc.querySelector<HTMLUListElement>('#v2-seats-list');
+  const roomId = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.roomId));
+  const phase = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.phase));
+  const mode = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.mode));
+  const delayReadout = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.delayReadout));
+  const attemptId = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.attemptId));
+  const spectatorCount = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.spectatorCount));
+  const statusLine = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.statusLine));
+  const desyncBanner = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.desyncBanner));
+  const desyncDetail = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.desyncDetail));
+  const manualResyncBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.manualResyncBtn));
+  const desyncDismissBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.desyncDismissBtn));
+  const matchSaveBanner = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.matchSaveBanner));
+  const matchSaveDetail = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.matchSaveDetail));
+  const matchSaveResumeBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.matchSaveResumeBtn));
+  const matchSaveDiscardBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.matchSaveDiscardBtn));
+  const audioMuteBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.audioMuteBtn));
+  const audioFlushBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.audioFlushBtn));
+  const leaveBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.leaveBtn));
+  const seatsList = doc.querySelector<HTMLUListElement>(idSelector(PLAY_IDS.seatsList));
 
   if (
     !roomId ||

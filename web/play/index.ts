@@ -9,6 +9,7 @@ import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
+import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel } from './play-ui.ts';
 import { fetchSfuCredentials } from './sfu-credentials.ts';
 import { PlaySessionController } from './session-controller.ts';
@@ -245,7 +246,7 @@ export async function mountPlayV2Dom(
     }
   }
 
-  const stage = doc.getElementById('v2-stage');
+  const stage = doc.getElementById(PLAY_IDS.stage);
   if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
     liveEmulator = mountLiveEmulator({
       doc,

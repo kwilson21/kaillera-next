@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { LiveEmulatorHandle, LiveEmulatorOptions } from '../../web/play/live-emulator.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import type { LoadedRomRecord } from '../../web/play/rom-library.ts';
 import type { PlaySessionController } from '../../web/play/session-controller.ts';
 
@@ -151,9 +152,9 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   startBtn.disabled = true;
   const roomBtn = new FakeEl();
   const byId = new Map<string, FakeEl>([
-    ['v2-rom-overlay', overlay],
-    ['v2-start-match-btn', startBtn],
-    ['v2-room-btn', roomBtn],
+    [PLAY_IDS.romOverlay, overlay],
+    [PLAY_IDS.startMatchBtn, startBtn],
+    [PLAY_IDS.roomBtn, roomBtn],
   ]);
   const doc = Object.assign(Object.create(null), {
     activeElement: null,

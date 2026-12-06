@@ -15,6 +15,7 @@ import {
 } from './controls.ts';
 import { CoreHost } from './core-host.ts';
 import { EngineSession } from './engine-session.ts';
+import { PLAY_IDS } from './play-ids.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
 
@@ -50,17 +51,17 @@ function slotLabels(slots: readonly number[]): string {
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
-  const rawStartMatchBtn = doc.getElementById('v2-start-match-btn');
+  const rawStartMatchBtn = doc.getElementById(PLAY_IDS.startMatchBtn);
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
-  const rawCopyInviteBtn = doc.getElementById('v2-copy-invite-btn');
+  const rawCopyInviteBtn = doc.getElementById(PLAY_IDS.copyInviteBtn);
   const copyInviteBtn = rawCopyInviteBtn instanceof HTMLButtonElement ? rawCopyInviteBtn : null;
-  const rawVolSlider = doc.getElementById('v2-audio-volume');
+  const rawVolSlider = doc.getElementById(PLAY_IDS.audioVolume);
   const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
-  const rawDelaySelect = doc.getElementById('v2-delay-select');
+  const rawDelaySelect = doc.getElementById(PLAY_IDS.delaySelect);
   const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
-  const perfReadout = doc.getElementById('v2-perf-readout');
-  const romOverlay = doc.getElementById('v2-rom-overlay');
-  const roomBtn = doc.getElementById('v2-room-btn');
+  const perfReadout = doc.getElementById(PLAY_IDS.perfReadout);
+  const romOverlay = doc.getElementById(PLAY_IDS.romOverlay);
+  const roomBtn = doc.getElementById(PLAY_IDS.roomBtn);
 
   const audio = createAudioGraph(audioSab);
   const showOverlay = (): void => {
@@ -196,10 +197,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     listen(el, 'pointercancel', up);
     listen(el, 'pointerleave', up);
   };
-  wireTouchBtn('v2-touch-a', N64_BTN_A);
-  wireTouchBtn('v2-touch-b', N64_BTN_B);
-  wireTouchBtn('v2-touch-z', N64_BTN_Z);
-  wireTouchBtn('v2-touch-start', N64_BTN_START);
+  wireTouchBtn(PLAY_IDS.touchA, N64_BTN_A);
+  wireTouchBtn(PLAY_IDS.touchB, N64_BTN_B);
+  wireTouchBtn(PLAY_IDS.touchZ, N64_BTN_Z);
+  wireTouchBtn(PLAY_IDS.touchStart, N64_BTN_START);
 
   const unsubInputs = transport.onInputs((_fromSlot, payload) => {
     const decoded = decodeInputPacket(payload);
