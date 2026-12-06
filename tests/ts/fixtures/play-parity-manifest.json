@@ -207,6 +207,26 @@
       "reason": "Host-return flow is transport-agnostic; the dialog stays for Stage 2 room restore."
     }
   ],
+  "allowedExtras": [
+    {
+      "id": "v2-stage",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "Persistent fullscreen/canvas container inside #game; survives per-boot canvas replacement (CoreHost)."
+    },
+    {
+      "id": "v2-play-canvas",
+      "tag": "canvas",
+      "category": "architectural",
+      "reason": "WebGL2 WASM canvas inside #v2-stage; replaces EmulatorJS dynamic canvas mount."
+    },
+    {
+      "id": "v2-rom-file-input",
+      "tag": "input",
+      "category": "architectural",
+      "reason": "Declarative hidden file input inside #rom-drop replacing play.js dynamic input creation under strict CSP."
+    }
+  ],
   "requiredClasses": [
     "hidden",
     "ub-card",
