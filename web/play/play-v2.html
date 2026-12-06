@@ -1,70 +1,165 @@
 <!doctype html>
+<!-- Netplay powered by the spirit of EmuLinker and SupraClient -->
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>kaillera-next v2 Play</title>
-    <link rel="stylesheet" href="./play-v2.css" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>kaillera-next</title>
+    <meta name="description" content="Play N64 games online with friends in your browser — no download needed." />
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/static/play.css" />
+    <link rel="stylesheet" href="/play/play-v2.css" />
   </head>
   <body>
-    <main class="v2-play-shell">
-      <header class="v2-header">
-        <h1>kaillera-next v2</h1>
-        <div class="v2-meta-group">
-          <span>Room: <strong id="v2-room-id">—</strong></span>
-          <span>Phase: <strong id="v2-phase">lobby</strong></span>
-          <span>Mode: <strong id="v2-mode">rollback</strong></span>
-          <span>Delay: <strong id="v2-delay-readout">0f</strong></span>
-          <span>Attempt: <strong id="v2-attempt-id">0</strong></span>
-        </div>
-      </header>
-
-      <section id="v2-desync-banner" class="v2-banner v2-banner-desync" role="status" aria-live="polite" hidden>
-        <div>
-          <strong>Desync detected (non-blocking).</strong>
-          <span id="v2-desync-detail">Gameplay continues until you choose manual resync.</span>
-        </div>
-        <div class="v2-banner-actions">
-          <button id="v2-manual-resync-btn" class="v2-btn v2-btn-primary" type="button">Request Manual Resync</button>
-          <button id="v2-desync-dismiss-btn" class="v2-btn" type="button">Dismiss</button>
-        </div>
-      </section>
-
-      <section
-        id="v2-match-save-banner"
-        class="v2-banner v2-banner-save"
-        role="region"
-        aria-label="Saved match return"
-        hidden
-      >
-        <div>
-          <strong>Recent match snapshot available.</strong>
-          <span id="v2-match-save-detail">Available within the 2-minute return window.</span>
-        </div>
-        <div class="v2-banner-actions">
-          <button id="v2-match-save-resume-btn" class="v2-btn v2-btn-primary" type="button">Resume Saved Match</button>
-          <button id="v2-match-save-discard-btn" class="v2-btn" type="button">Discard</button>
-        </div>
-      </section>
-
-      <div class="v2-stage-grid">
-        <section class="v2-stage-card" aria-label="Game viewport">
-          <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
-          <div class="v2-controls">
-            <button id="v2-audio-mute-btn" class="v2-btn" type="button" aria-pressed="false">Mute Audio</button>
-            <button id="v2-audio-flush-btn" class="v2-btn" type="button">Flush Audio Ring</button>
-            <button id="v2-leave-btn" class="v2-btn" type="button">Leave Room</button>
-          </div>
-          <p id="v2-status-line" class="v2-status-line">Ready.</p>
-        </section>
-
-        <aside class="v2-sidebar-card" aria-label="Room seats">
-          <h2>Room Seats</h2>
-          <ul id="v2-seats-list" class="v2-seats-list"></ul>
-          <p class="v2-status-line">Spectators: <strong id="v2-spectator-count">0</strong></p>
-        </aside>
+    <!-- Full-viewport game canvas (exact original kaillera-next #game stage) -->
+    <div id="game" class="v2-game-stage">
+      <!-- Persistent stage: owns the canvas, which is replaced on every ROM/attempt boot; fullscreen targets THIS. -->
+      <div id="v2-stage" class="v2-stage">
+        <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
       </div>
-    </main>
+    </div>
+
+    <!-- Pre-game / Room overlay card (exact original #overlay + .overlay-card styling) -->
+    <div id="v2-rom-overlay" class="v2-overlay">
+      <div class="overlay-card" id="v2-rom-dropzone">
+        <div class="card-header">
+          <h2>Room: <span id="v2-room-id">—</span></h2>
+          <button id="v2-copy-invite-btn" class="copy-btn" type="button" title="Invite players">Invite</button>
+        </div>
+
+        <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
+          <div>
+            <strong>Desync detected.</strong>
+            <span id="v2-desync-detail">Gameplay continues until resync.</span>
+          </div>
+          <div class="v2-notice-actions">
+            <button id="v2-manual-resync-btn" class="small-btn" type="button">Resync</button>
+            <button id="v2-desync-dismiss-btn" class="small-btn" type="button">Dismiss</button>
+          </div>
+        </div>
+
+        <div id="v2-match-save-banner" class="v2-notice" role="region" aria-label="Saved match return" hidden>
+          <div>
+            <strong>Recent match snapshot available.</strong>
+            <span id="v2-match-save-detail">Available within the 2-minute return window.</span>
+          </div>
+          <div class="v2-notice-actions">
+            <button id="v2-match-save-resume-btn" class="small-btn" type="button">Resume</button>
+            <button id="v2-match-save-discard-btn" class="small-btn" type="button">Discard</button>
+          </div>
+        </div>
+
+        <div class="card-section">
+          <div class="v2-meta-row">
+            <span>Phase: <strong id="v2-phase">lobby</strong></span>
+            <span>Mode: <strong id="v2-mode">rollback</strong></span>
+            <span>Delay: <strong id="v2-delay-readout">0f</strong></span>
+            <span>Attempt: <strong id="v2-attempt-id">0</strong></span>
+            <span>Spectators: <strong id="v2-spectator-count">0</strong></span>
+          </div>
+          <ul id="v2-seats-list" class="v2-seats-list" aria-label="Players"></ul>
+        </div>
+
+        <div class="card-section">
+          <label class="rom-drop v2-rom-drop-label">
+            <p>Tap or drop ROM file here</p>
+            <p class="rom-hint">.z64 / .n64 / .v64</p>
+            <p class="rom-hint rom-supported">
+              Supported: Super Smash Bros. (US), Smash Remix 2.0.0 (US), Smash Remix 2.0.1 (US)
+            </p>
+            <input id="v2-rom-file-input" type="file" accept=".z64,.n64,.v64" hidden />
+          </label>
+          <div class="v2-cached-row">
+            <select id="v2-cached-rom-select" class="v2-select" aria-label="Saved ROMs"></select>
+            <button id="v2-cached-rom-load-btn" class="small-btn" type="button" disabled>Load Saved</button>
+          </div>
+        </div>
+
+        <div class="card-section">
+          <label class="v2-check-row">
+            <input type="checkbox" id="opt-neural-prediction" checked />
+            <span>Neural input prediction</span>
+          </label>
+          <p class="opt-hint">
+            Smoother online play in Smash 64 and Smash Remix Rollback by better guessing opponent inputs.
+          </p>
+
+          <details class="advanced-options">
+            <summary>Advanced</summary>
+            <div class="host-options-row">
+              <label for="v2-resync-mode">Resync:</label>
+              <select id="v2-resync-mode">
+                <option value="auto" selected>Auto (default)</option>
+                <option value="manual">Manual</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+            <div class="host-options-row">
+              <label for="v2-delay-select">Frame Delay:</label>
+              <select id="v2-delay-select">
+                <option value="auto" selected>Auto</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+                <option value="9">9</option>
+                <option value="10">10</option>
+                <option value="11">11</option>
+                <option value="12">12</option>
+              </select>
+            </div>
+            <div class="host-options-row">
+              <label class="v2-check-row">
+                <input type="checkbox" id="opt-sfu-only" />
+                <span>Private IP (SFU-only)</span>
+              </label>
+            </div>
+            <div class="host-options-row">
+              <label class="v2-check-row">
+                <input type="checkbox" id="opt-diagnostic-images" />
+                <span>Share gameplay images for diagnostics</span>
+              </label>
+            </div>
+          </details>
+
+          <p class="opt-hint v2-controls-hint">
+            Controls: WASD / Arrows (Stick) · Z/K (A) · X/J (B) · Enter (Start) · Shift/U (Z) · Q/E (L/R) · T/G/F/H (C)
+            · Gamepad supported
+          </p>
+        </div>
+
+        <button id="v2-start-match-btn" class="v2-start-btn" type="button" disabled>Start Game</button>
+        <p id="v2-status-line" class="rom-status">Ready.</p>
+      </div>
+    </div>
+
+    <!-- Original-style compact in-flow toolbar below canvas -->
+    <div id="toolbar" class="v2-toolbar">
+      <a class="small-btn v2-toolbar-link" href="/lobby/lobby-v2.html">Lobby</a>
+      <button id="v2-audio-mute-btn" class="small-btn" type="button" aria-pressed="false">Mute Audio</button>
+      <label class="v2-vol-wrap">
+        <span>Vol</span>
+        <input id="v2-audio-volume" type="range" min="0" max="1" step="0.05" value="0.8" />
+      </label>
+      <button id="v2-room-btn" class="small-btn" type="button" aria-controls="v2-rom-overlay">Room</button>
+      <button id="v2-audio-flush-btn" class="small-btn" type="button">Flush Audio</button>
+      <span id="v2-perf-readout" class="v2-perf-readout">Idle</span>
+      <button id="v2-leave-btn" class="small-btn" type="button">Leave Room</button>
+    </div>
+
+    <!-- Touch buttons on coarse/mobile viewports -->
+    <div class="v2-touch-bar" aria-label="Touch buttons">
+      <button id="v2-touch-a" class="small-btn" type="button">A</button>
+      <button id="v2-touch-b" class="small-btn" type="button">B</button>
+      <button id="v2-touch-z" class="small-btn" type="button">Z</button>
+      <button id="v2-touch-start" class="small-btn" type="button">Start</button>
+    </div>
+
     <script type="module" src="/static/dist/v2-play.js"></script>
   </body>
 </html>

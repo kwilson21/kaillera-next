@@ -1,0 +1,387 @@
+import {
+  EDGE_STALL_DEPTH,
+  LOCKSTEP_ABSENT_BOUND_S,
+  MAX_DELAY,
+  MAX_PLAYERS,
+  MIN_DELAY,
+  REDUNDANCY_K,
+  SOLO_DELAY,
+} from '../../shared/constants.ts';
+import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
+import { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
+import type { AttemptMode } from './worker-protocol.ts';
+
+/**
+ * Pure step driver for the C rollback engine. No DOM, no Worker globals, no `performance` global:
+ * time and I/O are injected through `DriverHost`, so the whole loop is unit-testable over a fake bridge.
+ */
+
+export const KN_RB_STALLED_EDGE = -5;
+export const KN_RB_STALLED_TIMEOUT = -6;
+
+const FRAME_MS = 1000 / 60;
+const MAX_CATCHUP_STEPS = 2;
+const RESYNC_BEHIND_MS = 250;
+const STALL_RETRY_MS = 4;
+const STALL_NOTICE_MS = 1000;
+const RETRANSMIT_MS = 50;
+const STATS_EVERY_FRAMES = 30;
+const FPS_WINDOW_MS = 250;
+const PAUSED_WAKE_MS = 250;
+const IDLE_WAKE_MS = 1000;
+const ALL_SLOTS_MASK = (1 << MAX_PLAYERS) - 1;
+
+/** Thin typed view of the `kn_host_rb_*` flat-scalar exports. */
+export interface CoreBridge {
+  /** `>= 0` ok, `-5` STALLED_EDGE, `-6` STALLED_TIMEOUT (C tick budget, not wall-clock), other `< 0` fatal. */
+  step(input: N64Input): number;
+  feed(slot: number, frame: number, input: N64Input): number;
+  rollbacks(): number;
+  sampleConfirmedHash(frame: number): number;
+}
+
+export interface DriverHost {
+  nowMs(): number;
+  readLocalInput(): N64Input;
+  sendLocalInput(p: {
+    attemptId: number;
+    slot: number;
+    startFrame: number;
+    ackFrame: number;
+    frames: readonly N64Input[];
+  }): void;
+  /** Called after every successful step with the number of frames simulated so far (worker drains PCM here). */
+  onStepped(simFrame: number): void;
+  emitStats(s: { frame: number; rollbacks: number; fps: number; confirmedFrame: number; confirmedHash: number }): void;
+  emitStalled(waitingSlots: readonly number[], elapsedMs: number): void;
+  emitStallCleared(): void;
+  fail(code: 'stall-timeout' | 'classic-rollback-invariant' | 'step-failed', message: string): void;
+}
+
+export interface DriverConfig {
+  attemptId: number;
+  localSlot: number;
+  activeSlotMask: number;
+  delayFrames: number;
+  mode: AttemptMode;
+  /** Wall-clock stall deadline (host.nowMs), both modes. Default `LOCKSTEP_ABSENT_BOUND_S * 1000`. */
+  stallTimeoutMs?: number;
+  /** K4 test-only seeded bugs (same idiom as `RollbackSession.mutantSkipTagSeed`). */
+  mutantSkipLockstepGate?: boolean;
+  mutantSkipVacantFeed?: boolean;
+  mutantSkipBootstrapSeed?: boolean;
+  mutantSkipGapResend?: boolean;
+}
+
+export interface NormalizedAttempt {
+  numPlayers: number;
+  localSlot: number;
+  delayFrames: number;
+  activeSlots: readonly number[];
+  vacantSlots: readonly number[];
+}
+
+/**
+ * Maps the room's slot mask onto what the C engine accepts. A single participant is SOLO (1 player,
+ * slot 0, delay 0). Otherwise `numPlayers` = highest set bit + 1, so slots below it with a clear bit
+ * are VACANT (the driver feeds them neutral input), and delay is clamped to [MIN_DELAY, MAX_DELAY].
+ */
+export function normalizeAttempt(mask: number, localSlot: number, delayFrames: number): NormalizedAttempt {
+  if (!Number.isInteger(mask) || mask < 1 || mask > ALL_SLOTS_MASK) {
+    throw new RangeError(`activeSlotMask ${mask} outside 1..${ALL_SLOTS_MASK}`);
+  }
+  if (!Number.isInteger(localSlot) || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0) {
+    throw new RangeError(`local slot ${localSlot} is not in activeSlotMask ${mask}`);
+  }
+  if (Number.isNaN(delayFrames)) throw new RangeError('delayFrames is NaN');
+  const activeSlots: number[] = [];
+  for (let s = 0; s < MAX_PLAYERS; s += 1) {
+    if ((mask & (1 << s)) !== 0) activeSlots.push(s);
+  }
+  if (activeSlots.length === 1) {
+    return { numPlayers: 1, localSlot: 0, delayFrames: SOLO_DELAY, activeSlots: [0], vacantSlots: [] };
+  }
+  const numPlayers = (activeSlots[activeSlots.length - 1] ?? 0) + 1;
+  const vacantSlots: number[] = [];
+  for (let s = 0; s < numPlayers; s += 1) {
+    if ((mask & (1 << s)) === 0) vacantSlots.push(s);
+  }
+  const delay = Math.max(MIN_DELAY, Math.min(MAX_DELAY, Math.trunc(delayFrames)));
+  return { numPlayers, localSlot, delayFrames: delay, activeSlots, vacantSlots };
+}
+
+type StepOutcome = 'ok' | 'stalled' | 'failed';
+
+export class EngineDriver {
+  private readonly bridge: CoreBridge;
+  private readonly host: DriverHost;
+  private readonly cfg: DriverConfig;
+  private readonly attempt: NormalizedAttempt;
+  private readonly tracker: ConfirmedTracker;
+  private readonly remoteSlots: readonly number[];
+  private readonly seedFrame: number;
+  private readonly stallTimeoutMs: number;
+  private readonly recent: N64Input[] = [];
+  private simFrame = 0;
+  private nextTickMs: number;
+  private paused = false;
+  private stopped = false;
+  private pendingInput: N64Input | null = null;
+  private lastSendMs = Number.NEGATIVE_INFINITY;
+  private lastVacantFed: number;
+  private stallStartMs: number | null = null;
+  private nextNoticeMs = STALL_NOTICE_MS;
+  private noticeEmitted = false;
+  private fpsWindowStartMs: number;
+  private fpsWindowFrames = 0;
+  private lastFps = 60;
+
+  constructor(bridge: CoreBridge, host: DriverHost, cfg: DriverConfig) {
+    this.bridge = bridge;
+    this.host = host;
+    this.cfg = cfg;
+    this.attempt = normalizeAttempt(cfg.activeSlotMask, cfg.localSlot, cfg.delayFrames);
+    this.stallTimeoutMs = cfg.stallTimeoutMs ?? LOCKSTEP_ABSENT_BOUND_S * 1000;
+    this.remoteSlots = this.attempt.activeSlots.filter((s) => s !== this.attempt.localSlot);
+    // C kn_rb_init already seeds frames [0, delay) neutral for every slot < numPlayers; mirror it.
+    this.seedFrame = cfg.mutantSkipBootstrapSeed === true ? -1 : this.attempt.delayFrames - 1;
+    this.lastVacantFed = this.attempt.delayFrames - 1;
+    this.tracker = new ConfirmedTracker(
+      cfg.attemptId,
+      this.attempt.localSlot,
+      this.attempt.activeSlots,
+      this.seedFrame,
+    );
+    this.nextTickMs = host.nowMs();
+    this.fpsWindowStartMs = this.nextTickMs;
+  }
+
+  getSimFrame(): number {
+    return this.simFrame;
+  }
+  getBootstrapSeedFrame(): number {
+    return this.seedFrame;
+  }
+  isStalled(): boolean {
+    return this.stallStartMs !== null;
+  }
+  isStopped(): boolean {
+    return this.stopped;
+  }
+
+  /** Records and feeds a remote input; ignores slots that are not active remotes of this attempt. */
+  feedRemote(slot: number, frame: number, input: N64Input): void {
+    if (this.stopped || !this.remoteSlots.includes(slot)) return;
+    if (this.tracker.recordInput(slot, frame, input)) this.bridge.feed(slot, frame, input);
+  }
+
+  /**
+   * Records the ack a remote peer put in its input packet (D7). While stalled, retransmits restart from the
+   * oldest local frame that no remote has acked, so a burst of lost datagrams longer than the K-frame
+   * redundancy window is repaired instead of deadlocking both peers until the stall timeout.
+   */
+  noteRemoteAck(slot: number, ackFrame: number): void {
+    if (this.stopped || !this.remoteSlots.includes(slot)) return;
+    this.tracker.recordPeerAck(slot, ackFrame);
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  resume(): void {
+    if (!this.paused || this.stopped) return;
+    this.paused = false;
+    this.nextTickMs = this.host.nowMs();
+    this.fpsWindowStartMs = this.nextTickMs;
+    this.fpsWindowFrames = 0;
+    this.stallStartMs = null; // paused time must not count against the stall deadline
+  }
+
+  stop(): void {
+    this.stopped = true;
+  }
+
+  /** Runs due frames; returns ms until the next wake (>= 1). */
+  tick(): number {
+    if (this.stopped) return IDLE_WAKE_MS;
+    if (this.paused) return PAUSED_WAKE_MS;
+    const now = this.host.nowMs();
+    let steps = 0;
+    // Bounded catch-up (max 2 frames per wake) prevents spiral-of-death after tab backgrounding.
+    while (!this.stopped && !this.paused && now >= this.nextTickMs && steps < MAX_CATCHUP_STEPS) {
+      const outcome = this.attemptStep(now);
+      if (outcome === 'failed') return IDLE_WAKE_MS;
+      if (outcome === 'stalled') {
+        this.nextTickMs = now + STALL_RETRY_MS;
+        break;
+      }
+      steps += 1;
+      this.nextTickMs += FRAME_MS;
+    }
+    if (now - this.nextTickMs > RESYNC_BEHIND_MS) this.nextTickMs = now + FRAME_MS;
+    return Math.max(1, Math.floor(this.nextTickMs - this.host.nowMs()));
+  }
+
+  private attemptStep(now: number): StepOutcome {
+    const { delayFrames, localSlot } = this.attempt;
+    let input = this.pendingInput;
+    if (input === null) {
+      // Sampled once per sim frame; cached while stalled so retries never re-consume latched presses.
+      input = this.host.readLocalInput();
+      this.pendingInput = input;
+      this.tracker.recordInput(localSlot, this.simFrame + delayFrames, input);
+      this.recent.unshift(input);
+      if (this.recent.length > REDUNDANCY_K) this.recent.length = REDUNDANCY_K;
+      this.sendLocal(now, false);
+    } else if (now - this.lastSendMs >= RETRANSMIT_MS) {
+      this.sendLocal(now, true);
+    }
+
+    this.feedVacantSlots();
+
+    if (this.cfg.mode === 'lockstep' && this.cfg.mutantSkipLockstepGate !== true) {
+      const missing = this.missingRemoteSlots(this.simFrame);
+      if (missing.length > 0) return this.stall(now, missing);
+    }
+
+    const rc = this.bridge.step(input);
+    if (rc === KN_RB_STALLED_EDGE || rc === KN_RB_STALLED_TIMEOUT) {
+      // The C tick counter behind -6 is not wall-clock: both codes mean "still waiting"; the driver owns the deadline.
+      const missing = this.missingRemoteSlots(this.simFrame - EDGE_STALL_DEPTH);
+      return this.stall(now, missing.length > 0 ? missing : this.remoteSlots);
+    }
+    if (rc < 0) {
+      this.failWith('step-failed', `Rollback step failed (code ${rc}).`);
+      return 'failed';
+    }
+    return this.completeStep(now) ? 'ok' : 'failed';
+  }
+
+  private completeStep(now: number): boolean {
+    this.pendingInput = null;
+    this.simFrame += 1;
+    this.fpsWindowFrames += 1;
+    this.clearStall();
+    if (this.cfg.mode === 'lockstep' && this.bridge.rollbacks() !== 0) {
+      this.failWith('classic-rollback-invariant', 'Classic mode must never roll back, but the engine reported one.');
+      return false;
+    }
+    this.host.onStepped(this.simFrame);
+    if (this.simFrame % STATS_EVERY_FRAMES === 0) this.emitStats(now);
+    return true;
+  }
+
+  private emitStats(now: number): void {
+    const elapsed = now - this.fpsWindowStartMs;
+    if (elapsed >= FPS_WINDOW_MS) {
+      this.lastFps = Math.round((this.fpsWindowFrames * 1000) / elapsed);
+      this.fpsWindowStartMs = now;
+      this.fpsWindowFrames = 0;
+    }
+    const confirmedFrame = Math.min(Math.max(this.tracker.getLocalConfirmedFrame(), 0), this.simFrame - 1);
+    this.host.emitStats({
+      frame: this.simFrame,
+      rollbacks: this.bridge.rollbacks() >>> 0,
+      fps: this.lastFps,
+      confirmedFrame,
+      confirmedHash: this.bridge.sampleConfirmedHash(confirmedFrame) >>> 0,
+    });
+  }
+
+  /** Remote slots whose contiguous input frame is below `needed`. */
+  private missingRemoteSlots(needed: number): number[] {
+    return this.remoteSlots.filter((s) => this.tracker.getHighestContiguous(s) < needed);
+  }
+
+  /** Min over remotes of the highest contiguous frame received (explicit ack, D7); simFrame when solo. */
+  private ackFrame(): number {
+    let ack = Number.MAX_SAFE_INTEGER;
+    for (const s of this.remoteSlots) ack = Math.min(ack, this.tracker.getHighestContiguous(s));
+    return this.remoteSlots.length === 0 ? this.simFrame : ack;
+  }
+
+  private sendLocal(now: number, retransmit: boolean): void {
+    if (this.remoteSlots.length === 0) return;
+    this.lastSendMs = now;
+    const newest = this.simFrame + this.attempt.delayFrames;
+    const repair = retransmit ? this.gapRepairWindow(newest) : null;
+    this.host.sendLocalInput({
+      attemptId: this.cfg.attemptId,
+      slot: this.attempt.localSlot,
+      startFrame: repair?.startFrame ?? newest,
+      ackFrame: this.ackFrame(),
+      frames: repair?.frames ?? [...this.recent],
+    });
+  }
+
+  /**
+   * Stalled retransmit window anchored at the oldest local frame some remote has not acked (min peer ack + 1).
+   * Null when that frame is already inside the newest REDUNDANCY_K window (nothing older is missing), or when
+   * it has aged out of the input ring. Packets carry at most K frames, so the window slides forward as acks arrive.
+   */
+  private gapRepairWindow(newest: number): { startFrame: number; frames: N64Input[] } | null {
+    if (this.cfg.mutantSkipGapResend === true) return null;
+    let lowestAck = Number.MAX_SAFE_INTEGER;
+    for (const s of this.remoteSlots) lowestAck = Math.min(lowestAck, this.tracker.getPeerAck(s));
+    const first = lowestAck + 1;
+    if (first >= newest - (REDUNDANCY_K - 1)) return null;
+    const end = first + REDUNDANCY_K - 1;
+    const frames: N64Input[] = [];
+    for (let f = end; f > end - REDUNDANCY_K; f -= 1) {
+      const input = this.tracker.getInput(this.attempt.localSlot, f);
+      if (input === null) return null;
+      frames.push(input);
+    }
+    return { startFrame: end, frames };
+  }
+
+  /**
+   * Vacant slots (mask bit clear but below numPlayers) never author input. The C engine's
+   * compute_confirmed_frame takes the min over ALL slots < numPlayers, so without neutral feeds
+   * its edge stall would never clear.
+   */
+  private feedVacantSlots(): void {
+    if (this.cfg.mutantSkipVacantFeed === true || this.attempt.vacantSlots.length === 0) return;
+    const upTo = this.simFrame + this.attempt.delayFrames;
+    for (const slot of this.attempt.vacantSlots) {
+      for (let f = this.lastVacantFed + 1; f <= upTo; f += 1) this.bridge.feed(slot, f, NEUTRAL_INPUT);
+    }
+    this.lastVacantFed = Math.max(this.lastVacantFed, upTo);
+  }
+
+  private stall(now: number, waitingSlots: readonly number[]): StepOutcome {
+    if (this.stallStartMs === null) {
+      this.stallStartMs = now;
+      this.nextNoticeMs = STALL_NOTICE_MS;
+    }
+    const elapsed = now - this.stallStartMs;
+    if (elapsed >= this.stallTimeoutMs) {
+      const secs = Math.round(elapsed / 100) / 10;
+      this.failWith(
+        'stall-timeout',
+        `Timed out after ${secs}s waiting for input from slot(s) ${waitingSlots.join(', ')}.`,
+      );
+      return 'failed';
+    }
+    if (elapsed >= this.nextNoticeMs) {
+      this.noticeEmitted = true;
+      this.nextNoticeMs = (Math.floor(elapsed / STALL_NOTICE_MS) + 1) * STALL_NOTICE_MS;
+      this.host.emitStalled([...waitingSlots], elapsed);
+    }
+    return 'stalled';
+  }
+
+  /** `stall-cleared` is only emitted when a `stalled` notice is outstanding, so micro-stalls stay silent. */
+  private clearStall(): void {
+    const wasNoticed = this.noticeEmitted;
+    this.stallStartMs = null;
+    this.noticeEmitted = false;
+    if (wasNoticed) this.host.emitStallCleared();
+  }
+
+  private failWith(code: 'stall-timeout' | 'classic-rollback-invariant' | 'step-failed', message: string): void {
+    this.stopped = true;
+    this.host.fail(code, message);
+  }
+}

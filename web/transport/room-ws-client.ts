@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { WIRE_VERSION } from '../../shared/constants.ts';
+import { AttemptIdSchema, SlotSchema } from '../../shared/protocol/control-schemas.ts';
 import {
   ClientWsMessageSchema,
   RoomViewSchema,
@@ -11,12 +12,32 @@ export const WS_CLOSE_SERVICE_RESTART = 1012;
 export const WS_CLOSE_NORMAL = 1000;
 export const MAX_RECONNECT_ATTEMPTS = 8;
 
-const ServerWsMessageSchema = z.discriminatedUnion('type', [
+/**
+ * `sealFrame` is `max(reported) + 1` on the server (`worker/src/domain/seal-frame.ts`) and a `seal-report` may carry
+ * up to `0x7fffffff`, so the legal range is one wider than `FrameSchema`.
+ */
+const SealFrameSchema = z.number().int().min(0).max(0x80000000);
+
+/** `ResultSettlement` from `worker/src/domain/room-state.ts` (`pending` until every seated player has voted). */
+const ResultSettlementSchema = z
+  .object({
+    attemptId: AttemptIdSchema,
+    status: z.enum(['pending', 'settled', 'unconfirmed-conflict']),
+    winnerSlot: SlotSchema.nullable(),
+  })
+  .strict();
+
+/**
+ * EVERY message `RoomDO` sends over the room WebSocket (`worker/src/do/room-do.ts` replies + broadcasts,
+ * `room-do-http.ts` seal requests, `room-do-binding.ts` alarm broadcasts). `tests/ts/v2-room-ws-schema.test.ts`
+ * drives the real server and fails if a server message type is missing here or a type here is never sent.
+ */
+export const ServerWsMessageSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('joined'),
       role: z.enum(['player', 'spectator']),
-      slot: z.number().int().min(0).max(3).nullable(),
+      slot: SlotSchema.nullable(),
       seatGeneration: z.number().int().min(0),
       reconnectToken: z.string().min(1).max(512).nullable(),
       view: RoomViewSchema,
@@ -26,51 +47,60 @@ const ServerWsMessageSchema = z.discriminatedUnion('type', [
     .object({
       type: z.literal('room-view'),
       view: RoomViewSchema,
-      reconnectToken: z.string().min(1).max(512).optional(),
     })
     .strict(),
   z
     .object({
       type: z.literal('attempt-started'),
-      attemptId: z.number().int().min(0),
+      attemptId: AttemptIdSchema,
       view: RoomViewSchema,
     })
     .strict(),
   z
     .object({
       type: z.literal('seal-request'),
-      attemptId: z.number().int().min(0),
-      departedSlot: z.number().int().min(0).max(3),
-      deadlineAtMs: z.number().int().min(0).optional(),
-      deadlineMs: z.number().int().min(0).optional(),
+      attemptId: AttemptIdSchema,
+      departedSlot: SlotSchema,
+      deadlineAtMs: z.number().int().min(0),
     })
     .strict(),
   z
     .object({
       type: z.literal('seal-finalized'),
-      attemptId: z.number().int().min(0),
-      departedSlot: z.number().int().min(0).max(3),
-      sealFrame: z.number().int().min(0),
+      attemptId: AttemptIdSchema,
+      departedSlot: SlotSchema,
+      sealFrame: SealFrameSchema,
     })
     .strict(),
+  /** Reply to `seal-report`: `finalizedSealFrame` is `null` while other reporters are still outstanding. */
+  z
+    .object({
+      type: z.literal('seal-report-ack'),
+      attemptId: AttemptIdSchema,
+      departedSlot: SlotSchema,
+      finalizedSealFrame: SealFrameSchema.nullable(),
+    })
+    .strict(),
+  /** Reply to `match-result`: the caller's own view of the settlement (may still be `pending`). */
+  z
+    .object({
+      type: z.literal('match-result-status'),
+      settlement: ResultSettlementSchema,
+    })
+    .strict(),
+  /** Broadcast once every seated player has voted (`settled`) or votes conflict (`unconfirmed-conflict`). */
   z
     .object({
       type: z.literal('match-result-settled'),
-      attemptId: z.number().int().min(0),
+      attemptId: AttemptIdSchema,
       status: z.enum(['settled', 'unconfirmed-conflict']),
-      winnerSlot: z.number().int().min(0).max(3).nullable(),
+      winnerSlot: SlotSchema.nullable(),
     })
     .strict(),
   z
     .object({
       type: z.literal('left'),
       ignoredStale: z.boolean(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('seal-reported'),
-      finalized: z.number().int().min(0).nullable(),
     })
     .strict(),
   z
@@ -83,6 +113,23 @@ const ServerWsMessageSchema = z.discriminatedUnion('type', [
 ]);
 
 export type ServerWsMessage = z.infer<typeof ServerWsMessageSchema>;
+
+/**
+ * Parse one inbound text frame. Never throws: malformed JSON, unknown `type`s and schema violations all yield
+ * `null` so the caller can ignore them.
+ */
+export function parseServerWsMessage(frame: string): ServerWsMessage | null {
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(frame);
+  } catch {
+    return null;
+  }
+  const parsed = ServerWsMessageSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+function assertExhaustive(_msg: never): void {}
 
 export interface MinimalWebSocket {
   readonly readyState: number;
@@ -104,6 +151,7 @@ export interface RoomWsClientOptions {
   readonly createWebSocket: (url: string) => MinimalWebSocket;
   readonly scheduleReconnect: (delayMs: number, fn: () => void) => void;
   readonly onRoomView: (view: RoomView) => void;
+  /** `deadlineMs` is the absolute epoch-ms report deadline (the server's `deadlineAtMs`). */
   readonly onSealRequest?: (req: {
     readonly attemptId: number;
     readonly departedSlot: number;
@@ -170,6 +218,51 @@ export class RoomWsClient {
     this.ws = null;
   }
 
+  private handleServerMessage(msg: ServerWsMessage): void {
+    switch (msg.type) {
+      case 'joined':
+      case 'room-view':
+      case 'attempt-started':
+        this.acceptRoomView(msg);
+        return;
+      case 'seal-request':
+        this.opts.onSealRequest?.({
+          attemptId: msg.attemptId,
+          departedSlot: msg.departedSlot,
+          deadlineMs: msg.deadlineAtMs,
+        });
+        return;
+      case 'error':
+        this.opts.onError?.(msg.code, msg.message);
+        return;
+      case 'seal-finalized':
+      case 'seal-report-ack':
+      case 'match-result-status':
+      case 'match-result-settled':
+      case 'left':
+        // Validated, but no consumer callback exists yet. State changes they imply (sealed seat, new attempt
+        // state) always arrive as a `room-view` broadcast, which is what the UI follows.
+        return;
+      default:
+        assertExhaustive(msg);
+    }
+  }
+
+  private acceptRoomView(
+    msg: Extract<ServerWsMessage, { readonly type: 'joined' | 'room-view' | 'attempt-started' }>,
+  ): void {
+    const token = msg.type === 'joined' ? msg.reconnectToken : null;
+    const tokenUpdated =
+      token !== null && token !== this.reconnectToken && msg.view.roomVersion >= this.lastRoomVersion;
+    if (tokenUpdated) this.reconnectToken = token;
+    if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
+      this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
+      // Reset backoff ONLY on an accepted higher-version (or token-refreshing) room view.
+      this.reconnectAttempts = 0;
+      this.opts.onRoomView(msg.view);
+    }
+  }
+
   private openSocket(): void {
     const ws = this.opts.createWebSocket(this.opts.url);
     this.ws = ws;
@@ -192,42 +285,12 @@ export class RoomWsClient {
 
     ws.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
+      const msg = parseServerWsMessage(event.data);
+      if (msg === null) return;
       try {
-        const parsed = ServerWsMessageSchema.safeParse(JSON.parse(event.data));
-        if (!parsed.success) return;
-        const msg = parsed.data;
-        if (msg.type === 'joined' || msg.type === 'room-view' || msg.type === 'attempt-started') {
-          const tokenUpdated =
-            msg.type === 'joined' &&
-            msg.reconnectToken !== null &&
-            msg.reconnectToken !== this.reconnectToken &&
-            msg.view.roomVersion >= this.lastRoomVersion;
-          if (tokenUpdated && msg.reconnectToken) {
-            this.reconnectToken = msg.reconnectToken;
-          }
-          if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
-            this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
-            // Reset backoff & update reconnectToken ONLY on an accepted higher-version room-view.
-            this.reconnectAttempts = 0;
-            if ('reconnectToken' in msg && msg.reconnectToken) {
-              this.reconnectToken = msg.reconnectToken;
-            }
-            this.opts.onRoomView(msg.view);
-          }
-        } else if (msg.type === 'seal-request') {
-          const deadlineMs = msg.deadlineAtMs ?? msg.deadlineMs;
-          if (deadlineMs !== undefined) {
-            this.opts.onSealRequest?.({
-              attemptId: msg.attemptId,
-              departedSlot: msg.departedSlot,
-              deadlineMs,
-            });
-          }
-        } else if (msg.type === 'error') {
-          this.opts.onError?.(msg.code, msg.message);
-        }
+        this.handleServerMessage(msg);
       } catch {
-        // Ignore malformed server payload.
+        // A throwing consumer callback must never break the socket handler.
       }
     };
 

@@ -119,6 +119,41 @@ describe('SabAudioConsumer (G8 worklet consumer + adaptive rate)', () => {
     assert.equal(computeAdaptiveRateRatio(5000, 1000), 1.005);
     assert.equal(computeAdaptiveRateRatio(1000, 1000), 1.0);
   });
+
+  it('tracks producer/consumer clock skew via real fractional resampling with 0 underruns and 0 overruns', () => {
+    const sab = createAudioRingSab(8192);
+    const producer = new SabAudioRing(sab);
+    const consumer = new SabAudioConsumer(sab, { targetFillFrames: 3072, adaptiveEnabled: true });
+
+    const pre = new Float32Array(3072 * 2);
+    pre.fill(0.2);
+    producer.writeInterleaved(pre, false);
+
+    // Producer runs 0.25% faster than nominal (802 stereo frames/frame vs 800 nominal).
+    const fastChunk = new Float32Array(802 * 2);
+    for (let i = 0; i < 802; i += 1) {
+      fastChunk[i * 2] = 0.25;
+      fastChunk[i * 2 + 1] = -0.25;
+    }
+    const left = new Float32Array(128);
+    const right = new Float32Array(128);
+    let pending = 0;
+    for (let f = 0; f < 3600; f += 1) {
+      producer.writeInterleaved(fastChunk, false);
+      pending += 800;
+      while (pending >= 128) {
+        consumer.renderQuantum(left, right);
+        pending -= 128;
+      }
+    }
+    const stats = producer.getStats();
+    assert.equal(stats.underruns, 0);
+    assert.equal(stats.overruns, 0);
+    assert.ok(
+      stats.bufferedFrames > 2000 && stats.bufferedFrames < 6500,
+      `Expected bounded fill, got ${stats.bufferedFrames}`,
+    );
+  });
 });
 
 describe('MenuAutopilot & RollbackTimelineBuffer', () => {

@@ -1,0 +1,286 @@
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import type { WasmWorkerInMessage, WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
+
+type BootInMessage = Extract<WasmWorkerInMessage, { kind: 'boot' }>;
+
+/** Everything `boot` needs from the caller; the host adds `kind`, `generation` and the fresh `canvas`. */
+export type CoreBootParams = Omit<BootInMessage, 'kind' | 'generation' | 'canvas'>;
+
+/** Structural subset of `Worker` used by `CoreHost` (lets tests inject a fake without a real Worker). */
+export interface CoreWorkerLike {
+  onmessage: ((ev: { readonly data: WasmWorkerOutMessage }) => void) | null;
+  onerror: ((ev: { readonly message?: string }) => void) | null;
+  postMessage(msg: WasmWorkerInMessage, transfer?: Transferable[]): void;
+  terminate(): void;
+}
+
+/** The `<canvas>` members `CoreHost` touches; `HTMLCanvasElement` satisfies it. */
+export interface CoreCanvas {
+  id: string;
+  className: string;
+  width: number;
+  height: number;
+  tabIndex: number;
+  getAttributeNames(): string[];
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  transferControlToOffscreen(): OffscreenCanvas;
+}
+
+/** The `Document` member `CoreHost` touches; a real `Document` satisfies it. */
+export interface CoreDocument<C extends CoreCanvas> {
+  createElement(tag: 'canvas'): C;
+}
+
+/** The stage members `CoreHost` touches; a real `HTMLElement` satisfies it. */
+export interface CoreStage<C extends CoreCanvas> {
+  querySelector(selector: 'canvas'): C | null;
+  contains(node: C): boolean;
+  appendChild(node: C): void;
+  replaceChild(next: C, prev: C): void;
+}
+
+export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
+  readonly doc: CoreDocument<C>;
+  /** PERSISTENT container that owns the `<canvas>`; fullscreen targets THIS, never the canvas. */
+  readonly stage: CoreStage<C>;
+  /** '/workers/v2-core-worker.js' */
+  readonly workerUrl: string;
+  /** Wall-clock fallback if the old worker never answers `stop` with `stopped` (default 1500 ms). */
+  readonly teardownTimeoutMs?: number;
+  /** Already generation-filtered; never receives `stopped` (consumed internally by teardown). */
+  readonly onMessage: (msg: WasmWorkerOutMessage) => void;
+  /** Called once per boot, after the fresh canvas is attached to the stage and before the Worker exists. */
+  readonly onCanvasReplaced: (canvas: C) => void;
+  readonly onWorkerError: (message: string) => void;
+  /** Test seam: defaults to `new Worker(url, { type: 'module' })`. */
+  readonly createWorker?: (url: string) => CoreWorkerLike;
+}
+
+const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
+
+function createBrowserWorker(url: string): CoreWorkerLike {
+  const real = new Worker(url, { type: 'module' });
+  const adapter: CoreWorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage: (msg, transfer) => {
+      real.postMessage(msg, transfer ?? []);
+    },
+    terminate: () => {
+      real.terminate();
+    },
+  };
+  real.onmessage = (ev: MessageEvent<WasmWorkerOutMessage>) => {
+    adapter.onmessage?.(ev);
+  };
+  real.onerror = (ev: ErrorEvent) => {
+    adapter.onerror?.({ message: ev.message });
+  };
+  return adapter;
+}
+
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(resolve, 0);
+  });
+}
+
+/**
+ * Owns the emulator Worker + `<canvas>` lifecycle on the main thread.
+ *
+ * A canvas can be transferred to an OffscreenCanvas exactly once, and a Worker that loaded the WASM core
+ * cannot be reconfigured, so every boot (new attempt, new ROM) gets a FRESH Worker and a FRESH `<canvas>`.
+ * The old worker is stopped (`stop` -> `stopped`, wall-clock timeout fallback), terminated and dereferenced,
+ * and one macrotask is yielded, BEFORE the next canvas/Worker is created, so at most one WASM heap and one
+ * WebGL context are alive at any time. Never reloads the page.
+ */
+export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
+  private readonly opts: CoreHostOptions<C>;
+  private readonly teardownTimeoutMs: number;
+  private readonly createWorker: (url: string) => CoreWorkerLike;
+  private canvas: C;
+  private worker: CoreWorkerLike | null = null;
+  private generation = 0;
+  private ticket = 0;
+  private chain: Promise<void> = Promise.resolve();
+  private accepting = false;
+  private stopping = false;
+  private onStopped: (() => void) | null = null;
+
+  constructor(opts: CoreHostOptions<C>) {
+    this.opts = opts;
+    this.teardownTimeoutMs = opts.teardownTimeoutMs ?? DEFAULT_TEARDOWN_TIMEOUT_MS;
+    this.createWorker = opts.createWorker ?? createBrowserWorker;
+    const existing = opts.stage.querySelector('canvas');
+    if (existing) {
+      this.canvas = existing;
+    } else {
+      const created = opts.doc.createElement('canvas');
+      created.width = 640;
+      created.height = 480;
+      opts.stage.appendChild(created);
+      this.canvas = created;
+    }
+  }
+
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  getCanvas(): C {
+    return this.canvas;
+  }
+
+  /** True while a Worker for the current generation exists and is not being torn down. */
+  isRunning(): boolean {
+    return this.worker !== null && this.accepting;
+  }
+
+  /**
+   * Replace any running engine with a fresh Worker + canvas. Concurrent calls serialize; a later call (or
+   * `stop()`) supersedes an earlier one that has not created its Worker yet, which then resolves without booting.
+   */
+  boot(params: CoreBootParams): Promise<void> {
+    this.ticket += 1;
+    this.accepting = false;
+    const ticket = this.ticket;
+    return this.enqueue(() => this.runBoot(params, ticket));
+  }
+
+  postRemoteInput(slot: number, frame: number, input: N64Input): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'remote-input', generation: this.generation, slot, frame, input });
+  }
+
+  postRemoteAck(slot: number, ackFrame: number): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'remote-ack', generation: this.generation, slot, ackFrame });
+  }
+
+  pause(): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'pause', generation: this.generation });
+  }
+
+  resume(): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'resume', generation: this.generation });
+  }
+
+  /** `stop` -> await `stopped` (or wall-clock timeout) -> `terminate()` -> drop references. */
+  stop(): Promise<void> {
+    this.ticket += 1;
+    this.accepting = false;
+    return this.enqueue(() => this.teardown());
+  }
+
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const run = this.chain.then(task);
+    this.chain = run.catch(() => {
+      // A failed boot must not poison later boots/stops; the caller of `run` still sees the rejection.
+    });
+    return run;
+  }
+
+  private async runBoot(params: CoreBootParams, ticket: number): Promise<void> {
+    if (ticket !== this.ticket) return;
+    // (1) old engine fully gone (stopped, terminated, dereferenced, one macrotask yielded) ...
+    await this.teardown();
+    if (ticket !== this.ticket) return;
+    if (
+      (this.opts.createWorker === undefined && typeof Worker !== 'function') ||
+      typeof this.canvas.transferControlToOffscreen !== 'function'
+    ) {
+      throw new Error('This browser does not support OffscreenCanvas WebGL2 Workers.');
+    }
+    // (2) ... BEFORE the new canvas exists.
+    const canvas = this.replaceCanvas();
+    this.canvas = canvas;
+    this.opts.onCanvasReplaced(canvas);
+    // (3) new generation, new Worker, canvas + ROM transferred.
+    const offscreen = canvas.transferControlToOffscreen();
+    const generation = this.generation + 1;
+    const worker = this.createWorker(this.opts.workerUrl);
+    worker.onmessage = (ev) => {
+      this.handleWorkerMessage(worker, generation, ev.data);
+    };
+    worker.onerror = (ev) => {
+      if (this.worker !== worker) return;
+      this.opts.onWorkerError(ev.message ?? 'Core worker failed');
+    };
+    const bootMsg: WasmWorkerInMessage = { kind: 'boot', generation, canvas: offscreen, ...params };
+    try {
+      worker.postMessage(bootMsg, [offscreen, params.romBuffer]);
+    } catch (err) {
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
+      throw err;
+    }
+    this.generation = generation;
+    this.worker = worker;
+    this.accepting = true;
+  }
+
+  private handleWorkerMessage(worker: CoreWorkerLike, generation: number, msg: WasmWorkerOutMessage): void {
+    if (this.worker !== worker || msg.generation !== generation) return;
+    if (msg.kind === 'stopped') {
+      if (this.stopping) this.onStopped?.();
+      return;
+    }
+    if (this.stopping) return;
+    this.opts.onMessage(msg);
+  }
+
+  private async teardown(): Promise<void> {
+    const worker = this.worker;
+    if (!worker) return;
+    this.stopping = true;
+    const stopped = new Promise<void>((resolve) => {
+      this.onStopped = resolve;
+    });
+    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    const timedOut = new Promise<void>((resolve) => {
+      timer = globalThis.setTimeout(resolve, this.teardownTimeoutMs);
+    });
+    try {
+      worker.postMessage({ kind: 'stop', generation: this.generation });
+    } catch {
+      // Worker already dead: nothing will answer, fall through to the timeout/terminate path immediately.
+      this.onStopped?.();
+    }
+    await Promise.race([stopped, timedOut]);
+    globalThis.clearTimeout(timer);
+    this.onStopped = null;
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.terminate();
+    this.worker = null;
+    this.stopping = false;
+    await yieldMacrotask();
+  }
+
+  private replaceCanvas(): C {
+    const { doc, stage } = this.opts;
+    const prev = this.canvas;
+    const next = doc.createElement('canvas');
+    if (prev.id) next.id = prev.id;
+    next.className = prev.className;
+    next.width = prev.width;
+    next.height = prev.height;
+    next.tabIndex = prev.tabIndex;
+    for (const name of prev.getAttributeNames()) {
+      if (!name.startsWith('aria-')) continue;
+      const value = prev.getAttribute(name);
+      if (value !== null) next.setAttribute(name, value);
+    }
+    if (stage.contains(prev)) stage.replaceChild(next, prev);
+    else stage.appendChild(next);
+    return next;
+  }
+}

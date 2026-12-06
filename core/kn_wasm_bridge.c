@@ -12,6 +12,9 @@
 #include <stdlib.h>
 
 extern kn_core_vtbl_t *kn_host_get_default_vtbl(void);
+extern int16_t kn_audio_buffer[48000 * 2];
+extern int kn_audio_sample_count;
+extern int kn_audio_rate;
 
 #ifndef KN_NULL_VIDEO_HOST
 #define KN_NULL_VIDEO_HOST 0
@@ -116,6 +119,11 @@ uint32_t kn_host_rb_sample_confirmed_hash(int32_t confirmed_frame) {
   const kn_page_checkpoint_t *cp = kn_rb_sample_confirmed_hash(g_rb_eng, confirmed_frame);
   return cp != NULL ? (cp->rdram_hash ^ cp->cpu_hash) : 0u;
 }
+
+const int16_t *kn_host_audio_get_ptr(void) { return kn_audio_buffer; }
+int kn_host_audio_get_frames(void) { return kn_audio_sample_count; }
+void kn_host_audio_clear(void) { kn_audio_sample_count = 0; }
+int kn_host_audio_get_rate(void) { return kn_audio_rate; }
 
 void kn_host_rb_destroy(void) {
   if (g_rb_active && g_rb_eng != NULL) {

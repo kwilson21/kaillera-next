@@ -6,6 +6,13 @@ import type { SfuConnectionState, SfuDiagnostics, SfuSessionCredentials, SfuTran
 
 export const LIVEKIT_TOPIC_INPUTS = 'inputs';
 export const LIVEKIT_TOPIC_CONTROL = 'control';
+export const LIVEKIT_CONTROL_CHUNK_BYTES = 32_768;
+const CHUNK_HEADER_BYTES = 8;
+const CHUNK_MAGIC_0 = 0x00;
+const CHUNK_MAGIC_1 = 0x4b; // 'K'
+const CHUNK_MAGIC_2 = 0x4e; // 'N'
+const MAX_PENDING_CHUNKS = 32;
+const MAX_CHUNKS_PER_MSG = 64;
 
 const ControlEnvelopeSchema = z
   .object({
@@ -127,6 +134,11 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private connectGeneration = 0;
   private bytesSent = 0;
   private bytesReceived = 0;
+  private nextChunkMsgId = 1;
+  private readonly pendingControlChunks = new Map<
+    string,
+    { readonly total: number; readonly parts: Map<number, Uint8Array>; readonly createdAt: number }
+  >();
 
   constructor(opts: LiveKitAdapterOptions) {
     this.localSlot = opts.localSlot;
@@ -230,12 +242,39 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     if (!this.room || this.state !== 'connected') return;
     const validated = ControlMessageSchema.parse(message);
     const encodedRaw = this.encoder.encode(JSON.stringify({ fromSlot: this.localSlot, message: validated }));
-    const encoded = new Uint8Array(new ArrayBuffer(encodedRaw.byteLength));
-    encoded.set(encodedRaw);
-    this.bytesSent += encoded.byteLength;
-    void this.room.publishData(encoded, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
-      // Ignore transient send errors when room disconnects mid-send.
-    });
+    if (encodedRaw.byteLength <= LIVEKIT_CONTROL_CHUNK_BYTES) {
+      const encoded = new Uint8Array(new ArrayBuffer(encodedRaw.byteLength));
+      encoded.set(encodedRaw);
+      this.bytesSent += encoded.byteLength;
+      void this.room.publishData(encoded, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
+        // Ignore transient send errors when room disconnects mid-send.
+      });
+      return;
+    }
+
+    // Transparently frame >32 KiB reliable control messages so >=64 KiB payloads survive LiveKit's 64,000 B packet cap (G6).
+    const totalChunks = Math.ceil(encodedRaw.byteLength / LIVEKIT_CONTROL_CHUNK_BYTES);
+    if (totalChunks > MAX_CHUNKS_PER_MSG) return;
+    const msgId = this.nextChunkMsgId & 0xffff;
+    this.nextChunkMsgId = (this.nextChunkMsgId + 1) & 0xffff;
+    for (let idx = 0; idx < totalChunks; idx += 1) {
+      const start = idx * LIVEKIT_CONTROL_CHUNK_BYTES;
+      const end = Math.min(encodedRaw.byteLength, start + LIVEKIT_CONTROL_CHUNK_BYTES);
+      const frame = new Uint8Array(new ArrayBuffer(CHUNK_HEADER_BYTES + (end - start)));
+      frame[0] = CHUNK_MAGIC_0;
+      frame[1] = CHUNK_MAGIC_1;
+      frame[2] = CHUNK_MAGIC_2;
+      frame[3] = this.localSlot & 0x03;
+      frame[4] = (msgId >> 8) & 0xff;
+      frame[5] = msgId & 0xff;
+      frame[6] = idx & 0xff;
+      frame[7] = totalChunks & 0xff;
+      frame.set(encodedRaw.subarray(start, end), CHUNK_HEADER_BYTES);
+      this.bytesSent += frame.byteLength;
+      void this.room.publishData(frame, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
+        // Ignore transient send errors when room disconnects mid-send.
+      });
+    }
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
@@ -274,6 +313,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   }
 
   private teardownRoom(): void {
+    this.pendingControlChunks.clear();
     const unsubs = this.unsubscribers;
     this.unsubscribers = [];
     for (const unsub of unsubs) {
@@ -302,8 +342,10 @@ export class LiveKitAdapter implements SfuTransportAdapter {
 
     if (topic === LIVEKIT_TOPIC_CONTROL) {
       this.bytesReceived += payload.byteLength;
+      const assembled = this.reassembleControlPayload(payload);
+      if (!assembled) return;
       try {
-        const text = this.decoder.decode(payload);
+        const text = this.decoder.decode(assembled);
         const checked = ControlEnvelopeSchema.safeParse(JSON.parse(text));
         if (!checked.success) return;
         for (const handler of this.controlHandlers) {
@@ -313,5 +355,49 @@ export class LiveKitAdapter implements SfuTransportAdapter {
         // Ignore malformed control payloads safely.
       }
     }
+  }
+
+  private reassembleControlPayload(payload: Uint8Array): Uint8Array | null {
+    const isChunk =
+      payload.byteLength >= CHUNK_HEADER_BYTES &&
+      payload[0] === CHUNK_MAGIC_0 &&
+      payload[1] === CHUNK_MAGIC_1 &&
+      payload[2] === CHUNK_MAGIC_2;
+    if (!isChunk) return payload;
+
+    const senderSlot = (payload[3] ?? 0) & 0x03;
+    const msgId = ((payload[4] ?? 0) << 8) | (payload[5] ?? 0);
+    const idx = payload[6] ?? 0;
+    const total = payload[7] ?? 0;
+    if (total === 0 || total > MAX_CHUNKS_PER_MSG || idx >= total) return null;
+
+    const key = `${senderSlot}:${msgId}`;
+    let entry = this.pendingControlChunks.get(key);
+    if (!entry) {
+      if (this.pendingControlChunks.size >= MAX_PENDING_CHUNKS) {
+        const oldestKey = this.pendingControlChunks.keys().next().value;
+        if (oldestKey !== undefined) this.pendingControlChunks.delete(oldestKey);
+      }
+      entry = { total, parts: new Map(), createdAt: Date.now() };
+      this.pendingControlChunks.set(key, entry);
+    }
+    if (entry.total !== total) return null;
+    entry.parts.set(idx, payload.slice(CHUNK_HEADER_BYTES));
+    if (entry.parts.size < total) return null;
+
+    this.pendingControlChunks.delete(key);
+    let totalLen = 0;
+    for (let i = 0; i < total; i += 1) {
+      totalLen += entry.parts.get(i)?.byteLength ?? 0;
+    }
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let i = 0; i < total; i += 1) {
+      const part = entry.parts.get(i);
+      if (!part) return null;
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    return merged;
   }
 }

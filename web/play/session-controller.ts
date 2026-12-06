@@ -1,4 +1,4 @@
-import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { GameMode, RoomView } from '../../shared/protocol/room-schemas.ts';
 import { InputSabWriter } from '../input/input-sab.ts';
 import { SabAudioRing } from '../audio/sab-audio-ring.ts';
 import type { DesyncNotice } from '../netcode/rollback-types.ts';
@@ -114,6 +114,22 @@ export class PlaySessionController {
     });
     this.manualResyncRequestsSent += 1;
     return true;
+  }
+
+  /** Host action: start a new attempt with verified ROM SHA-256 and fixed delay. */
+  startAttempt(opts: {
+    readonly mode: GameMode;
+    readonly delay: number;
+    readonly romSha256: string;
+    readonly sessionSaveHash: string | null;
+  }): boolean {
+    return this.wsClient.send({
+      type: 'start-attempt',
+      mode: opts.mode,
+      delay: opts.delay,
+      romSha256: opts.romSha256,
+      sessionSaveHash: opts.sessionSaveHash,
+    });
   }
 
   /** Respond to RoomDO seal-request for a departed slot within the 3 s budget. */

@@ -1,0 +1,232 @@
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { AttemptMaskRegistry, planEngineBoot } from './attempt-plan.ts';
+import type { CoreBootParams } from './core-host.ts';
+import { FutureInputBuffer, type BufferedRemoteInput } from './future-input-buffer.ts';
+import type { LoadedRomRecord } from './rom-library.ts';
+
+/** The subset of `CoreHost` the session drives (lets tests substitute a recording fake). */
+export interface EngineHostPort {
+  boot(params: CoreBootParams): Promise<void>;
+  stop(): Promise<void>;
+  postRemoteInput(slot: number, frame: number, input: N64Input): void;
+  postRemoteAck(slot: number, ackFrame: number): void;
+}
+
+export interface EngineSessionOptions {
+  readonly host: EngineHostPort;
+  readonly inputSab: SharedArrayBuffer;
+  readonly audioSab: SharedArrayBuffer;
+  readonly soloRequested: boolean;
+  readonly getLocalSlot: () => number | null;
+  /** Resolves the AudioContext sample rate; may reject (video/emulation continue at 48 kHz). */
+  readonly ensureAudioStarted: () => Promise<number>;
+  readonly onSpectating: (attemptId: number) => void;
+  /** Human-readable reason; the engine did not start (or could not be stopped). */
+  readonly onBootFailed: (message: string) => void;
+  /** The room left `playing` and the engine of a netplay attempt was stopped. */
+  readonly onTornDown: () => void;
+}
+
+export interface EngineBootInfo {
+  readonly rom: LoadedRomRecord;
+  readonly attemptId: number;
+  readonly mode: CoreBootParams['mode'];
+  readonly delayFrames: number;
+  readonly activeSlotMask: number;
+}
+
+const MAX_PENDING_REMOTE_INPUTS = 8192;
+const FALLBACK_SAMPLE_RATE = 48000;
+
+/**
+ * Decides when the emulator boots or stops. One booted engine serves exactly one attempt: a new attemptId
+ * with a ROM loaded boots a FRESH Worker + canvas (never a reconfigure), and a room view that is no longer
+ * `playing` tears down a netplay engine so the ROM overlay can return. The participating-slot mask of each
+ * attempt is frozen the first time the attempt is seen (see `AttemptMaskRegistry`). Once `dispose()` has run
+ * the session is inert: a ROM load that was still in flight cannot boot a Worker nobody will stop.
+ */
+export class EngineSession {
+  private readonly opts: EngineSessionOptions;
+  private readonly masks = new AttemptMaskRegistry();
+  private loadedRom: LoadedRomRecord | null = null;
+  private latestView: RoomView | null = null;
+  private engineAttemptId: number | null = null;
+  private bootInfo: EngineBootInfo | null = null;
+  private bootSeq = 0;
+  private bootInFlight = false;
+  private disposed = false;
+  private highestBooted = -1;
+  private pending: BufferedRemoteInput[] = [];
+  private readonly future = new FutureInputBuffer();
+
+  constructor(opts: EngineSessionOptions) {
+    this.opts = opts;
+  }
+
+  getRom(): LoadedRomRecord | null {
+    return this.loadedRom;
+  }
+
+  getBootInfo(): EngineBootInfo | null {
+    return this.bootInfo;
+  }
+
+  /** Attempt of the engine that is booted or booting (0 = local solo), or null when none. */
+  getEngineAttemptId(): number | null {
+    return this.engineAttemptId;
+  }
+
+  /** Remember the ROM and boot it for whatever the room is doing right now. */
+  setRom(rom: LoadedRomRecord): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    this.loadedRom = rom;
+    return this.guarded(this.boot());
+  }
+
+  applyRoomView(view: RoomView): void {
+    if (this.disposed) return;
+    this.latestView = view;
+    this.masks.observe(view);
+    if (this.opts.soloRequested) return;
+    const engine = this.engineAttemptId;
+    if (view.state !== 'playing') {
+      if (engine !== null && engine > 0) void this.guarded(this.teardown());
+      return;
+    }
+    if (this.loadedRom && (engine === null || view.attemptId > engine)) void this.guarded(this.boot());
+  }
+
+  /**
+   * Inputs of the booted attempt are forwarded (queued while its Worker is still being created); inputs of an
+   * attempt this client has not adopted yet are held for it, and stale ones are dropped.
+   */
+  routeRemoteInput(attemptId: number, slot: number, frame: number, input: N64Input): void {
+    if (this.disposed) return;
+    if (attemptId !== this.engineAttemptId) {
+      if (attemptId > 0 && attemptId > Math.max(this.engineAttemptId ?? -1, this.highestBooted)) {
+        this.future.add(attemptId, slot, frame, input);
+      }
+      return;
+    }
+    if (this.bootInFlight) {
+      if (this.pending.length < MAX_PENDING_REMOTE_INPUTS) this.pending.push({ slot, frame, input });
+      return;
+    }
+    this.opts.host.postRemoteInput(slot, frame, input);
+  }
+
+  /** A remote peer's ack for the booted attempt; acks that would precede the Worker carry no news and are dropped. */
+  routeRemoteAck(attemptId: number, slot: number, ackFrame: number): void {
+    if (this.disposed || this.bootInFlight || attemptId !== this.engineAttemptId) return;
+    this.opts.host.postRemoteAck(slot, ackFrame);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.bootSeq += 1;
+    this.engineAttemptId = null;
+    this.bootInFlight = false;
+    this.pending = [];
+    this.future.clear();
+    void this.opts.host.stop().catch(() => {
+      // Teardown during page unload is best-effort.
+    });
+  }
+
+  private async guarded(task: Promise<void>): Promise<void> {
+    try {
+      await task;
+    } catch (err) {
+      this.opts.onBootFailed(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async boot(): Promise<void> {
+    const rom = this.loadedRom;
+    if (!rom) return;
+    const view = this.latestView;
+    const plan = planEngineBoot({
+      view,
+      soloRequested: this.opts.soloRequested,
+      localSlot: this.opts.getLocalSlot(),
+      frozenMask: view ? this.masks.get(view.attemptId) : undefined,
+    });
+    // Never simulate a different game than the room's attempt: refuse, say which ROM is expected, and let the next
+    // ROM load (or RoomView) retry. Nothing below runs, so no attempt is adopted and no engine state changes.
+    if (plan.kind === 'boot' && plan.attemptId > 0 && view?.romSha256 != null && view.romSha256 !== rom.sha256) {
+      this.opts.onBootFailed(
+        `This match uses ROM ${view.romSha256}, but the loaded ${rom.name} is ${rom.sha256}. Load the matching ROM.`,
+      );
+      return;
+    }
+    const seq = ++this.bootSeq;
+    // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
+    this.pending = plan.kind === 'spectate' ? [] : this.future.take(plan.attemptId);
+    this.future.discardThrough(plan.attemptId);
+    this.highestBooted = Math.max(this.highestBooted, plan.attemptId);
+    this.engineAttemptId = plan.attemptId;
+    if (plan.kind === 'spectate') {
+      this.bootInFlight = false;
+      this.bootInfo = null;
+      await this.opts.host.stop();
+      if (seq === this.bootSeq) this.opts.onSpectating(plan.attemptId);
+      return;
+    }
+    // From here until the Worker exists, remote inputs for this attempt are buffered, not dropped.
+    this.bootInFlight = true;
+    let audioSampleRate = FALLBACK_SAMPLE_RATE;
+    try {
+      audioSampleRate = await this.opts.ensureAudioStarted();
+    } catch {
+      // Keep video/emulation running even if the browser blocks the AudioContext before a gesture.
+    }
+    if (seq !== this.bootSeq) return;
+    const romBuffer = new ArrayBuffer(rom.bytes.byteLength);
+    new Uint8Array(romBuffer).set(rom.bytes);
+    const params: CoreBootParams = {
+      inputSab: this.opts.inputSab,
+      audioSab: this.opts.audioSab,
+      audioSampleRate,
+      romBuffer,
+      attemptId: plan.attemptId,
+      localSlot: plan.localSlot,
+      activeSlotMask: plan.activeSlotMask,
+      delayFrames: plan.delayFrames,
+      mode: plan.mode,
+    };
+    this.bootInfo = {
+      rom,
+      attemptId: plan.attemptId,
+      mode: plan.mode,
+      delayFrames: plan.delayFrames,
+      activeSlotMask: plan.activeSlotMask,
+    };
+    try {
+      await this.opts.host.boot(params);
+    } catch (err) {
+      if (seq === this.bootSeq) {
+        // Keep engineAttemptId so the same attempt is not retried on every RoomView; reloading the ROM retries.
+        this.bootInFlight = false;
+        this.pending = [];
+        this.opts.onBootFailed(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    if (seq !== this.bootSeq) return;
+    this.bootInFlight = false;
+    const queued = this.pending;
+    this.pending = [];
+    for (const q of queued) this.opts.host.postRemoteInput(q.slot, q.frame, q.input);
+  }
+
+  private async teardown(): Promise<void> {
+    const seq = ++this.bootSeq;
+    this.engineAttemptId = null;
+    this.bootInfo = null;
+    this.bootInFlight = false;
+    this.pending = [];
+    await this.opts.host.stop();
+    if (seq === this.bootSeq) this.opts.onTornDown();
+  }
+}

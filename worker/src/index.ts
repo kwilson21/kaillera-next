@@ -42,26 +42,21 @@ export type {
   WorkerAppDeps,
 };
 
+interface MutableAdminGuardOptions {
+  maxFailures?: number;
+  lockoutMs?: number;
+}
+
 function buildAdminGuard(deps: WorkerAppDeps): AdminAuthGuard {
   if (deps.adminGuard) return deps.adminGuard;
-  if (deps.adminMaxFailures !== undefined && deps.adminLockoutMs !== undefined) {
-    return new AdminAuthGuard(deps.adminKey, {
-      maxFailures: deps.adminMaxFailures,
-      lockoutMs: deps.adminLockoutMs,
-    });
-  }
-  if (deps.adminMaxFailures !== undefined) {
-    return new AdminAuthGuard(deps.adminKey, { maxFailures: deps.adminMaxFailures });
-  }
-  if (deps.adminLockoutMs !== undefined) {
-    return new AdminAuthGuard(deps.adminKey, { lockoutMs: deps.adminLockoutMs });
-  }
-  return new AdminAuthGuard(deps.adminKey);
+  const opts: MutableAdminGuardOptions = {};
+  if (deps.adminMaxFailures !== undefined) opts.maxFailures = deps.adminMaxFailures;
+  if (deps.adminLockoutMs !== undefined) opts.lockoutMs = deps.adminLockoutMs;
+  return new AdminAuthGuard(deps.adminKey, opts);
 }
 
 function extractBearerToken(authHeader: string | undefined): string | null {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const tok = authHeader.slice('Bearer '.length).trim();
+  const tok = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   return tok.length > 0 ? tok : null;
 }
 
@@ -73,14 +68,16 @@ interface MutableEvalKrecOptions {
   segment?: string;
 }
 
+interface EvalKrecBodyInput {
+  readonly hasMismatch: boolean;
+  readonly anyContributorWithdrawn: boolean;
+  readonly unresolvedFlagged?: boolean | undefined;
+  readonly receiverSlot?: number | undefined;
+  readonly segment?: string | undefined;
+}
+
 function buildEvalOptions(
-  body: {
-    readonly hasMismatch: boolean;
-    readonly anyContributorWithdrawn: boolean;
-    readonly unresolvedFlagged?: boolean | undefined;
-    readonly receiverSlot?: number | undefined;
-    readonly segment?: string | undefined;
-  },
+  body: EvalKrecBodyInput,
   authoritativeSlot: number,
   lifecycle: 'diagnostics' | 'training' | 'shared',
 ): EvaluateKrecUploadOptions {
@@ -89,20 +86,15 @@ function buildEvalOptions(
     anyContributorWithdrawn: body.anyContributorWithdrawn,
   };
   if (body.unresolvedFlagged !== undefined) opts.unresolvedFlagged = body.unresolvedFlagged;
-  if (lifecycle === 'training') {
-    opts.receiverSlot = authoritativeSlot;
-  } else if (body.receiverSlot !== undefined) {
-    opts.receiverSlot = body.receiverSlot;
-  }
+  if (lifecycle === 'training') opts.receiverSlot = authoritativeSlot;
+  else if (body.receiverSlot !== undefined) opts.receiverSlot = body.receiverSlot;
   if (body.segment !== undefined) opts.segment = body.segment;
   return opts;
 }
 
 function pruneExpiredUploadCache(cache: Map<string, IssuedUploadRecord>, nowSec: number): void {
   if (cache.size < 256) return;
-  for (const [k, v] of cache.entries()) {
-    if (v.expiresAtSec <= nowSec) cache.delete(k);
-  }
+  for (const [k, v] of cache.entries()) if (v.expiresAtSec <= nowSec) cache.delete(k);
 }
 
 async function handleArtifactUpload(
@@ -455,11 +447,26 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     return c.json({ rooms }, 200);
   });
 
+  app.post('/api/v2/sfu/cf/:subpath{.+}', async (c) => {
+    const raw = extractBearerToken(c.req.header('authorization'));
+    const claims = raw ? await verifyReconnectToken(raw, deps.tokenSigningSecret, Math.floor(nowMs() / 1000)) : null;
+    if (!claims) return c.json({ error: 'Valid reconnectToken required' }, 401);
+    const member = await deps.rooms.verifyMember(claims.roomId, {
+      pid: claims.pid,
+      seatGeneration: claims.seatGeneration,
+      tokenAttemptId: claims.attemptId,
+    });
+    if (!member.ok) return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
+    return deps.sfuBroker.proxyCloudflareRealtime(c.req.param('subpath'), await c.req.text());
+  });
   app.all('*', async (c) => {
-    if (deps.assetsFetcher && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
-      return deps.assetsFetcher(c.req.raw);
-    }
-    return c.json({ error: 'Not found' }, 404);
+    if (!deps.assetsFetcher || (c.req.method !== 'GET' && c.req.method !== 'HEAD'))
+      return c.json({ error: 'Not found' }, 404);
+    const url = new URL(c.req.url);
+    if (url.pathname === '/') url.pathname = '/lobby/lobby-v2.html';
+    return deps.assetsFetcher(
+      url.pathname === '/lobby/lobby-v2.html' ? new Request(url.toString(), c.req.raw) : c.req.raw,
+    );
   });
 
   return app;
@@ -477,16 +484,12 @@ const workerEntry = {
     ctx?: ExecutionContextLike,
     cronDeps: CronDispatchDeps = {},
   ): Promise<void> {
-    const resolvedDeps: CronDispatchDeps = {
+    const task = dispatchScheduledCron(controller.cron, {
       ...createCloudflareCronDeps(env, controller.scheduledTime),
       ...cronDeps,
-    };
-    const task = dispatchScheduledCron(controller.cron, resolvedDeps);
-    if (ctx) {
-      ctx.waitUntil(task);
-    } else {
-      await task;
-    }
+    });
+    if (ctx) ctx.waitUntil(task);
+    else await task;
   },
 };
 

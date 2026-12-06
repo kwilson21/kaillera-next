@@ -210,11 +210,10 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     };
 
     try {
-      // Step 1: Allocate Realtime session ID.
+      // Step 1: Allocate Realtime session ID (empty POST with no body per Cloudflare Realtime SFU API).
       const sessionRes = await this.fetchImpl(`${baseUrl}/sessions/new`, {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({}),
+        headers: { Authorization: `Bearer ${credentials.token}` },
       });
       if (!sessionRes.ok) {
         throw new Error(`Cloudflare Realtime session creation failed (HTTP ${sessionRes.status})`);
