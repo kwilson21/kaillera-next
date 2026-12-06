@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { bindUnsupportedBrowserOverlay, probeBrowserCapabilities } from '../../web/play/browser-probe.ts';
+import { bindPlayerNameDom } from '../../web/play/name-binder.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
+import { bindRosterDom } from '../../web/play/roster-binder.ts';
+import { mountSlice3Binders } from '../../web/play/s3b-binders.ts';
+import { initShellState } from '../../web/play/shell-machine.ts';
+import { bindSiteMetaDom } from '../../web/play/site-meta-binder.ts';
+
+class FakeEl {
+  hidden = false;
+  textContent = '';
+  value = '';
+  className = '';
+  type = '';
+  href = '';
+  target = '';
+  rel = '';
+  readonly classes = new Set<string>();
+  readonly attrs = new Map<string, string>();
+  readonly children: FakeEl[] = [];
+  readonly bySelector = new Map<string, FakeEl>();
+  readonly listeners = new Map<string, Set<(ev: Event) => void>>();
+  readonly classList = {
+    toggle: (token: string, force?: boolean): boolean => {
+      const next = force ?? !this.classes.has(token);
+      if (next) this.classes.add(token);
+      else this.classes.delete(token);
+      return next;
+    },
+    contains: (token: string): boolean => this.classes.has(token),
+  };
+  parent: FakeEl | null = null;
+  readonly tagName: string;
+  constructor(tagName = 'div') {
+    this.tagName = tagName;
+  }
+  addEventListener(type: string, fn: (ev: Event) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(fn);
+  }
+  removeEventListener(type: string, fn: (ev: Event) => void): void {
+    this.listeners.get(type)?.delete(fn);
+  }
+  dispatch(type: string): void {
+    // SAFETY: synthetic Event carries type, target, and preventDefault for binder click/input tests.
+    const ev = Object.assign(Object.create(null), {
+      type,
+      target: this,
+      preventDefault() {},
+    }) satisfies object as Event;
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+  querySelector(sel: string): FakeEl | null {
+    return this.bySelector.get(sel) ?? null;
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, v);
+  }
+  append(...nodes: FakeEl[]): void {
+    for (const node of nodes) node.parent = this;
+    this.children.push(...nodes);
+  }
+  appendChild(node: FakeEl): FakeEl {
+    node.parent = this;
+    this.children.push(node);
+    return node;
+  }
+  remove(): void {
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx >= 0) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
+  showModal(): void {}
+  close(): void {}
+}
+
+function createFakeDoc() {
+  const byId = new Map<string, FakeEl>();
+  const body = new FakeEl('body');
+  const reg = (id: string, el = new FakeEl()): FakeEl => {
+    byId.set(id, el);
+    return el;
+  };
+  reg(PLAY_IDS.unsupportedBrowser).hidden = true;
+  reg(PLAY_IDS.unsupportedDetail);
+  reg(PLAY_IDS.unsupportedCopy);
+  reg(PLAY_IDS.unsupportedWatch).hidden = true;
+  const playerList = reg(PLAY_IDS.playerList);
+  for (let s = 0; s < 4; s += 1) {
+    const slotEl = new FakeEl();
+    for (const cls of ['.name', '.rom-status', '.claim-slot-btn', '.gamepad', '.device']) {
+      slotEl.bySelector.set(cls, new FakeEl());
+    }
+    playerList.bySelector.set(`.player-slot[data-slot="${s}"]`, slotEl);
+  }
+  reg(PLAY_IDS.spectatorList).hidden = true;
+  reg(PLAY_IDS.playerNameInput);
+  reg(PLAY_IDS.nameHint).hidden = true;
+  reg(PLAY_IDS.knAbout);
+  reg(PLAY_IDS.knVersion).hidden = true;
+
+  // SAFETY: fake Document implements only the DOM members our Slice 3B binders touch in unit tests.
+  const doc = Object.assign(Object.create(null), {
+    body,
+    getElementById: (id: string) => byId.get(id) ?? null,
+    createElement: (tag: string) => new FakeEl(tag),
+  }) satisfies object as Document;
+  return { doc, byId, body };
+}
+
+test('browser-probe evaluates capabilities and toggles #unsupported-browser and #unsupported-watch', () => {
+  const caps = probeBrowserCapabilities({
+    RTCPeerConnection: function () {},
+    WebAssembly: {},
+    crossOriginIsolated: false,
+    SharedArrayBuffer: undefined,
+    OffscreenCanvas: undefined,
+  });
+  assert.equal(caps.rtcPeerConnection, true);
+  assert.equal(caps.crossOriginIsolated, false);
+
+  const { doc, byId } = createFakeDoc();
+  let watched = false;
+  let copied = '';
+  const handle = bindUnsupportedBrowserOverlay({
+    doc,
+    capabilities: caps,
+    shareUrl: 'https://example.test/play',
+    onCopyLink: (url) => {
+      copied = url;
+    },
+    onWatchInstead: () => {
+      watched = true;
+    },
+  });
+  assert.equal(handle.verdict.supported, false);
+  assert.equal(byId.get(PLAY_IDS.unsupportedBrowser)?.hidden, false);
+  assert.equal(byId.get(PLAY_IDS.unsupportedWatch)?.hidden, false);
+  assert.match(byId.get(PLAY_IDS.unsupportedDetail)?.textContent ?? '', /SharedArrayBuffer/);
+  byId.get(PLAY_IDS.unsupportedCopy)?.dispatch('click');
+  byId.get(PLAY_IDS.unsupportedWatch)?.dispatch('click');
+  assert.equal(copied, 'https://example.test/play');
+  assert.equal(watched, true);
+  handle.dispose();
+});
+
+test('roster-binder renders all 4 slots (0..3) and spectator line via setShown', () => {
+  const { doc, byId } = createFakeDoc();
+  let claimed = -1;
+  const roster = bindRosterDom({
+    doc,
+    onClaimSlot: (slot) => {
+      claimed = slot;
+    },
+  });
+  const view = roster.render({
+    ownerId: 'p0',
+    selfId: 'p0',
+    players: [
+      { id: 'p0', slot: 0, name: 'Host', romReady: true, inputType: 'keyboard', deviceType: 'desktop' },
+      { id: 'p3', slot: 3, name: 'a21', romReady: false, inputType: 'gamepad', deviceType: 'mobile' },
+    ],
+    spectators: [{ id: 'sp1', name: 'Watcher' }],
+  });
+  assert.equal(view.occupiedCount, 2);
+  const slot0 = byId.get(PLAY_IDS.playerList)?.querySelector('.player-slot[data-slot="0"]');
+  const slot2 = byId.get(PLAY_IDS.playerList)?.querySelector('.player-slot[data-slot="2"]');
+  const slot3 = byId.get(PLAY_IDS.playerList)?.querySelector('.player-slot[data-slot="3"]');
+  assert.equal(slot0?.querySelector('.name')?.textContent, 'Host (host)');
+  assert.equal(slot0?.querySelector('.rom-status')?.classList.contains('ready'), true);
+  assert.equal(slot2?.querySelector('.name')?.textContent, 'Open');
+  assert.equal(slot3?.querySelector('.name')?.textContent, 'a21');
+  assert.equal(slot3?.classes.has('flair'), true);
+  assert.equal(slot3?.querySelector('.gamepad')?.textContent, 'GP');
+  assert.equal(slot3?.querySelector('.device')?.textContent, 'Mob');
+  slot2?.querySelector('.claim-slot-btn')?.dispatch('click');
+  assert.equal(claimed, 2);
+  assert.equal(byId.get(PLAY_IDS.spectatorList)?.hidden, false);
+  assert.equal(byId.get(PLAY_IDS.spectatorList)?.textContent, 'Watching: Watcher');
+  roster.dispose();
+});
+
+test('name-binder normalizes input before commit and drives #name-hint via setShown', () => {
+  const { doc, byId } = createFakeDoc();
+  const committed: string[] = [];
+  const binder = bindPlayerNameDom({
+    doc,
+    initialName: '   ',
+    onNameCommit: (name) => {
+      committed.push(name);
+    },
+  });
+  const input = byId.get(PLAY_IDS.playerNameInput)!;
+  const hint = byId.get(PLAY_IDS.nameHint)!;
+  assert.equal(input.value, 'Player');
+  assert.equal(hint.hidden, false);
+
+  input.value = '  <script>Fox</script>  ';
+  input.dispatch('input');
+  assert.equal(hint.hidden, true);
+  input.dispatch('change');
+  assert.deepEqual(committed, ['scriptFox/script']);
+  assert.equal(input.value, 'scriptFox/script');
+  binder.dispose();
+});
+
+test('site-meta-binder loads version and opens About and Changelog dialogs without inline styles', async () => {
+  const { doc, byId, body } = createFakeDoc();
+  const fetchImpl = (async (url: string | URL | Request) => {
+    const u = String(url);
+    if (u.includes('version.json')) return new Response(JSON.stringify({ version: '0.21.0' }), { status: 200 });
+    return new Response(
+      JSON.stringify([{ version: '0.21.0', date: '2026-12-06', changes: [{ type: 'feat', message: 'v2' }] }]),
+      { status: 200 },
+    );
+  }) satisfies typeof fetch;
+  const siteMeta = bindSiteMetaDom({ doc, fetchImpl });
+  assert.equal(await siteMeta.loadVersion(), 'v0.21.0');
+  assert.equal(byId.get(PLAY_IDS.knVersion)?.hidden, false);
+  byId.get(PLAY_IDS.knAbout)?.dispatch('click');
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0]?.tagName, 'dialog');
+  await siteMeta.openChangelog();
+  assert.equal(body.children[0]?.children[0]?.children.length, 2);
+  siteMeta.dispose();
+});
+
+test('mountSlice3Binders dispatches COMPAT_UNSUPPORTED when probe fails', () => {
+  const { doc } = createFakeDoc();
+  const events: string[] = [];
+  const handle = mountSlice3Binders({
+    doc,
+    probeEnv: { RTCPeerConnection: function () {}, WebAssembly: {}, crossOriginIsolated: false },
+    shellBinder: {
+      dispatch: (ev) => {
+        events.push(ev.type);
+        return initShellState({ compatSupported: false });
+      },
+    },
+  });
+  assert.deepEqual(events, ['COMPAT_UNSUPPORTED']);
+  handle.dispose();
+});
