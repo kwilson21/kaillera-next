@@ -1,0 +1,182 @@
+import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import { DIRECT_CONNECT_DEADLINE_MS } from '../transport/dual-path.ts';
+import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-transfer.ts';
+import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
+import { DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
+
+/** Screens where a bounded wait can be active and fire its recovery event. */
+export type WaitActiveScreen = 'lobby' | 'loading' | 'playing';
+
+export type ShellRecoveryEvent =
+  | 'recovery:teardown-forced'
+  | 'recovery:seal-timeout'
+  | 'recovery:lockstep-absent-abort'
+  | 'recovery:direct-fallback-sfu'
+  | 'recovery:transfer-stall-cancel'
+  | 'recovery:freeze-recover';
+
+export interface ShellWaitSpec {
+  readonly id: string;
+  readonly deadlineConst: string;
+  readonly deadlineMs: number;
+  readonly recoveryEvent: ShellRecoveryEvent;
+  readonly activeScreens: readonly WaitActiveScreen[];
+  readonly owner: string;
+}
+
+export interface ShellWaitGap {
+  readonly id: string;
+  readonly targetPhase: 'Slice 2B' | 'Stage 2';
+  readonly file: string;
+  readonly anchor: string;
+  readonly reason: string;
+}
+
+/**
+ * Closed-world table of bounded waits active during the play-page lifecycle (all normalized to ms).
+ * TTLs (such as `MATCH_SAVE_TTL_MS`) are expiry windows, not active waits, and do not belong here.
+ */
+export const SHELL_WAITS = [
+  {
+    id: 'worker-teardown',
+    deadlineConst: 'DEFAULT_TEARDOWN_TIMEOUT_MS',
+    deadlineMs: DEFAULT_TEARDOWN_TIMEOUT_MS,
+    recoveryEvent: 'recovery:teardown-forced',
+    activeScreens: ['loading', 'playing'],
+    owner: 'web/play/core-host.ts',
+  },
+  {
+    id: 'seal-report',
+    deadlineConst: 'SEAL_REPORT_DEADLINE_S * 1000',
+    deadlineMs: SEAL_REPORT_DEADLINE_S * 1000,
+    recoveryEvent: 'recovery:seal-timeout',
+    activeScreens: ['playing'],
+    owner: 'shared/constants.ts',
+  },
+  {
+    id: 'lockstep-absent-bound',
+    deadlineConst: 'LOCKSTEP_ABSENT_BOUND_S * 1000',
+    deadlineMs: LOCKSTEP_ABSENT_BOUND_S * 1000,
+    recoveryEvent: 'recovery:lockstep-absent-abort',
+    activeScreens: ['playing'],
+    owner: 'shared/constants.ts',
+  },
+  {
+    id: 'direct-connect-probe',
+    deadlineConst: 'DIRECT_CONNECT_DEADLINE_MS',
+    deadlineMs: DIRECT_CONNECT_DEADLINE_MS,
+    recoveryEvent: 'recovery:direct-fallback-sfu',
+    activeScreens: ['loading', 'playing'],
+    owner: 'web/transport/dual-path.ts',
+  },
+  {
+    id: 'transfer-stall',
+    deadlineConst: 'DEFAULT_TRANSFER_STALL_DEADLINE_MS',
+    deadlineMs: DEFAULT_TRANSFER_STALL_DEADLINE_MS,
+    recoveryEvent: 'recovery:transfer-stall-cancel',
+    activeScreens: ['lobby', 'loading'],
+    owner: 'web/transport/resumable-transfer.ts',
+  },
+  {
+    id: 'frame-clock-freeze',
+    deadlineConst: 'FREEZE_RECOVERY_MS',
+    deadlineMs: FREEZE_RECOVERY_MS,
+    recoveryEvent: 'recovery:freeze-recover',
+    activeScreens: ['playing'],
+    owner: 'web/workers/frame-clock.ts',
+  },
+] as const satisfies readonly ShellWaitSpec[];
+
+export type ShellWaitId = (typeof SHELL_WAITS)[number]['id'];
+
+/** Pinned undeadlined wait sites tracked until their owning slice lands wall-clock watchdogs. */
+export const SHELL_WAIT_GAPS = [
+  {
+    id: 'ws-room-connect',
+    targetPhase: 'Stage 2',
+    file: 'web/play/index.ts',
+    anchor: 'scheduleReconnect: (delayMs, fn) =>',
+    reason: 'WS reconnect scheduler and initial connect have no overall wall-clock connect deadline yet.',
+  },
+  {
+    id: 'sfu-attach-connect',
+    targetPhase: 'Stage 2',
+    file: 'web/play/sfu-credentials.ts',
+    anchor: 'await fetchImpl(',
+    reason: 'SFU credential fetch and transport attachAndConnect have no wall-clock timeout yet.',
+  },
+  {
+    id: 'host-return-wait',
+    targetPhase: 'Stage 2',
+    file: 'web/play/index.ts',
+    anchor: 'wsClient.connect()',
+    reason: 'Host-return lobby grace countdown and dialog wait are deferred to Stage 2 transport/room work.',
+  },
+  {
+    id: 'core-worker-boot-ready',
+    targetPhase: 'Slice 2B',
+    file: 'web/play/core-host.ts',
+    anchor: 'boot(params: CoreBootParams)',
+    reason: 'CoreHost.boot waits for Worker ready/error without an overall boot watchdog until Slice 2B.',
+  },
+  {
+    id: 'rom-hash-load',
+    targetPhase: 'Slice 2B',
+    file: 'web/play/rom-loader.ts',
+    anchor: 'await file.arrayBuffer()',
+    reason: 'ROM file read + SHA-256 + IndexedDB cache await has no wall-clock deadline until Slice 2B.',
+  },
+] as const satisfies readonly ShellWaitGap[];
+
+const WAIT_BY_ID: ReadonlyMap<string, ShellWaitSpec> = new Map(SHELL_WAITS.map((w) => [w.id, w]));
+
+/** Looks up a wait in the closed-world `SHELL_WAITS` table; throws on unknown wait IDs. */
+export function getShellWait(id: string): ShellWaitSpec {
+  const spec = WAIT_BY_ID.get(id);
+  if (!spec) throw new Error(`Unknown shell wait id: "${id}"`);
+  if (!Number.isFinite(spec.deadlineMs) || spec.deadlineMs <= 0) {
+    throw new Error(`Invalid deadlineMs for wait "${id}": ${spec.deadlineMs}`);
+  }
+  return spec;
+}
+
+export interface ShellWaitHandle {
+  readonly id: ShellWaitId;
+  readonly deadlineMs: number;
+  readonly done: () => void;
+  readonly cancel: () => void;
+}
+
+/**
+ * Arms a bounded wait strictly from the closed-world `SHELL_WAITS` table (never ad-hoc durations).
+ * Unknown wait IDs throw synchronously before any timer is scheduled.
+ */
+export function startShellWait(
+  id: ShellWaitId,
+  onDeadline: (recoveryEvent: ShellRecoveryEvent) => void,
+): ShellWaitHandle {
+  const spec = getShellWait(id);
+  let settled = false;
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = globalThis.setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    timer = null;
+    onDeadline(spec.recoveryEvent);
+  }, spec.deadlineMs);
+
+  const clear = (): void => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  return {
+    id,
+    deadlineMs: spec.deadlineMs,
+    done: clear,
+    cancel: clear,
+  };
+}

@@ -57,7 +57,7 @@ export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
   readonly createWorker?: (url: string) => CoreWorkerLike;
 }
 
-const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
+export const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
 
 function createBrowserWorker(url: string): CoreWorkerLike {
   const real = new Worker(url, { type: 'module' });

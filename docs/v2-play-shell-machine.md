@@ -1,0 +1,57 @@
+# v2 Play Shell State Machine
+
+Generated directly from `web/play/shell-machine.ts` and `web/play/shell-waits.ts`.
+Do not edit by hand (`tests/ts/v2-play-shell-machine.test.ts` enforces byte equality).
+
+```mermaid
+stateDiagram-v2
+  [*] --> lobby
+  [*] --> loading: "?solo=1"
+  [*] --> unsupported: "compat fail"
+  lobby --> unsupported: "COMPAT_UNSUPPORTED"
+  lobby --> lobby: "SET_ROLE"
+  lobby --> lobby: "SET_MODE"
+  lobby --> lobby: "SET_ROSTER"
+  lobby --> loading: "START_CLICK (host && startEnabled)"
+  lobby --> loading: "MATCH_STARTED (role !== host)"
+  lobby --> lobby: "OPEN_DIALOG (host-return or training-consent)"
+  lobby --> lobby: "CLOSE_DIALOG"
+  lobby --> lobby: "SET_BANNER"
+  lobby --> error: "FATAL_ERROR"
+  lobby --> lobby: "recovery:transfer-stall-cancel"
+  loading --> gesture: "NEED_GESTURE"
+  loading --> playing: "CORE_READY"
+  loading --> lobby: "RETURN_TO_LOBBY"
+  loading --> error: "FATAL_ERROR"
+  loading --> loading: "SET_BANNER"
+  loading --> lobby: "recovery:teardown-forced"
+  loading --> loading: "recovery:direct-fallback-sfu"
+  loading --> lobby: "recovery:transfer-stall-cancel"
+  gesture --> loading: "GESTURE_ACK"
+  gesture --> lobby: "RETURN_TO_LOBBY"
+  gesture --> error: "FATAL_ERROR"
+  playing --> lobby: "RETURN_TO_LOBBY"
+  playing --> error: "FATAL_ERROR"
+  playing --> playing: "SET_ROLE"
+  playing --> playing: "OPEN_DIALOG (host && host-leave-dialog)"
+  playing --> playing: "CLOSE_DIALOG"
+  playing --> playing: "TOGGLE_OVERLAY"
+  playing --> playing: "SET_BANNER"
+  playing --> lobby: "recovery:teardown-forced"
+  playing --> playing: "recovery:seal-timeout"
+  playing --> lobby: "recovery:lockstep-absent-abort"
+  playing --> playing: "recovery:direct-fallback-sfu"
+  playing --> playing: "recovery:freeze-recover"
+  error --> lobby: "RETURN_TO_LOBBY"
+```
+
+## Bounded Waits (`SHELL_WAITS`)
+
+| ID | Constant | Deadline (ms) | Recovery Event | Active Screens | Owner |
+|---|---|---:|---|---|---|
+| `worker-teardown` | `DEFAULT_TEARDOWN_TIMEOUT_MS` | 1500 | `recovery:teardown-forced` | loading, playing | `web/play/core-host.ts` |
+| `seal-report` | `SEAL_REPORT_DEADLINE_S * 1000` | 3000 | `recovery:seal-timeout` | playing | `shared/constants.ts` |
+| `lockstep-absent-bound` | `LOCKSTEP_ABSENT_BOUND_S * 1000` | 5000 | `recovery:lockstep-absent-abort` | playing | `shared/constants.ts` |
+| `direct-connect-probe` | `DIRECT_CONNECT_DEADLINE_MS` | 4000 | `recovery:direct-fallback-sfu` | loading, playing | `web/transport/dual-path.ts` |
+| `transfer-stall` | `DEFAULT_TRANSFER_STALL_DEADLINE_MS` | 15000 | `recovery:transfer-stall-cancel` | lobby, loading | `web/transport/resumable-transfer.ts` |
+| `frame-clock-freeze` | `FREEZE_RECOVERY_MS` | 1000 | `recovery:freeze-recover` | playing | `web/workers/frame-clock.ts` |
