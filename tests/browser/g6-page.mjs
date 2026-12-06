@@ -24,24 +24,18 @@ import {
   ResumableTransferSender,
   computeSha256Hex,
 } from '/kn-transport.js';
-import { createPcPair, getLoopbackHubStats, loopbackLiveKitLoader } from '/lib-loopback-sfu.mjs';
+import {
+  createPcPair,
+  getLoopbackHubStats,
+  loopbackLiveKitLoader,
+  pct,
+  sleep,
+  withTimeout,
+} from '/lib-loopback-sfu.mjs';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const encoder = new TextEncoder();
 
-const pct = (arr, q) => {
-  const s = [...arr].sort((a, b) => a - b);
-  return Number((s[Math.min(s.length - 1, Math.floor(s.length * q))] ?? 0).toFixed(3));
-};
 const rttStats = (rtts) => ({ p50Ms: pct(rtts, 0.5), p95Ms: pct(rtts, 0.95), samples: rtts.length });
-
-function withTimeout(promise, ms, what) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms}ms`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 /** Deterministic PRNG (xorshift32) so payloads are reproducible across runs. */
 function randomBytes(length, seed) {

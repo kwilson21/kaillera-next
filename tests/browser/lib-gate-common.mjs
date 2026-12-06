@@ -1,5 +1,5 @@
 /**
- * Shared plumbing for the real-ROM browser gate runners (G6 / G8 / G12).
+ * Shared plumbing for the real-ROM browser gate runners (G1/G3/G4/G5/G6/G7/G8/G9/G11/G12).
  *
  * Everything here is fail-closed (K4): a missing required input terminates the process with exit code 1
  * and a `K4 FAIL-CLOSED:` line; it never skips green. Seeded negative-control mutants (`KN_G*_MUTANT`)
@@ -143,6 +143,7 @@ export async function launchGateChromium(extraArgs = []) {
  * Same-origin gate server, with COOP/COEP by default (SharedArrayBuffer + crossOriginIsolated); pass
  * `{ isolation: false }` when the page must talk to a cross-origin server (e.g. LiveKit).
  * `routes` maps a path to `{ type, body }`; anything else is a 404.
+ * `server` is the underlying http.Server, for callers that also handle `upgrade` (WebSocket) requests.
  */
 export async function startGateServer(routes, { isolation = true } = {}) {
   const server = createServer((req, res) => {
@@ -163,7 +164,7 @@ export async function startGateServer(routes, { isolation = true } = {}) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
-  return { port, baseUrl: `http://127.0.0.1:${port}`, close: () => server.close() };
+  return { port, baseUrl: `http://127.0.0.1:${port}`, server, close: () => server.close() };
 }
 
 export const JS_TYPE = 'application/javascript; charset=utf-8';

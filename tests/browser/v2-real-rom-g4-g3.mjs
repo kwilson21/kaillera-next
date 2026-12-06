@@ -3,45 +3,31 @@
  * G3 (Desktop 60 Hz Paced Forward + Forced 7-Frame Rollback via production `kn_rb_step`),
  * and G9 (Production WASM `kn_rb_sample_confirmed_hash` / `kn_page_hash_sample` Cost) Runner.
  *
- * Strictly fail-closed per K4: fails red if KN_ROM, kn_core_webgl2.{mjs,wasm},
+ * Strictly fail-closed per K4: fails red if neither KN_ROM (path) nor KN_ROM_URL is usable, kn_core_webgl2.{mjs,wasm},
  * or independently linked kn_core_null_video_real.{mjs,wasm} is missing.
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
+import { pathToFileURL } from 'node:url';
+import {
+  HTML_TYPE,
+  JS_TYPE,
+  launchGateChromium,
+  loadCoreDist,
+  loadRomBytes,
+  ROOT,
+  startGateServer,
+} from './lib-gate-common.mjs';
 
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
-const ROM_PATH = process.env.KN_ROM ?? '';
 const TOTAL_FRAMES = Number(process.env.KN_G4_FRAMES ?? '3600');
 const WORKER_WATCHDOG_MS = Number(process.env.KN_WATCHDOG_MS ?? '120000');
 
-if (!ROM_PATH || !existsSync(ROM_PATH)) {
-  console.error(`K4 FAIL-CLOSED: KN_ROM is required and must exist (got "${ROM_PATH}").`);
-  process.exit(1);
-}
-
-const coreMjsPath = resolve(ROOT, 'core/dist/kn_core_webgl2.mjs');
-const coreWasmPath = resolve(ROOT, 'core/dist/kn_core_webgl2.wasm');
+// Fail-closed (K4): a missing ROM or core/dist exits 1 inside these helpers. The independently linked
+// null-video core is imported by path below, so this call is only its existence check.
+const { bytes: romBytes, source: ROM_PATH } = await loadRomBytes();
+const { mjs: coreMjs, wasm: coreWasm } = loadCoreDist();
+loadCoreDist('null_video');
 const nullVideoMjsPath = resolve(ROOT, 'core/dist/kn_core_null_video_real.mjs');
-const nullVideoWasmPath = resolve(ROOT, 'core/dist/kn_core_null_video_real.wasm');
-
-if (!existsSync(coreMjsPath) || !existsSync(coreWasmPath)) {
-  console.error('K4 FAIL-CLOSED: core/dist/kn_core_webgl2.{mjs,wasm} missing. Run core/build.sh --webgl2 first.');
-  process.exit(1);
-}
-if (!existsSync(nullVideoMjsPath) || !existsSync(nullVideoWasmPath)) {
-  console.error(
-    'K4 FAIL-CLOSED: core/dist/kn_core_null_video_real.{mjs,wasm} missing. Run core/build.sh --webgl2 first.',
-  );
-  process.exit(1);
-}
-
-const romBytes = readFileSync(ROM_PATH);
-const coreMjs = readFileSync(coreMjsPath);
-const coreWasm = readFileSync(coreWasmPath);
 
 const WORKER_JS = `
 import createCore from '/core/kn_core_webgl2.mjs';
@@ -250,53 +236,22 @@ async function runIndependentNullVideoNode(totalFrames) {
   return { ok: true, p50Ms: pct(0.5), p95Ms: pct(0.95), rdramHashes, cpuHashes };
 }
 
-const server = createServer((req, res) => {
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-  res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  if (req.url === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(INDEX_HTML);
-  } else if (req.url === '/worker.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(WORKER_JS);
-  } else if (req.url === '/core/kn_core_webgl2.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(coreMjs);
-  } else if (req.url === '/core/kn_core_webgl2.wasm') {
-    res.writeHead(200, { 'Content-Type': 'application/wasm' });
-    res.end(coreWasm);
-  } else if (req.url === '/rom.z64') {
-    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-    res.end(romBytes);
-  } else {
-    res.writeHead(404);
-    res.end('not found');
-  }
+const server = await startGateServer({
+  '/': { type: HTML_TYPE, body: INDEX_HTML },
+  '/worker.mjs': { type: JS_TYPE, body: WORKER_JS },
+  '/core/kn_core_webgl2.mjs': { type: JS_TYPE, body: coreMjs },
+  '/core/kn_core_webgl2.wasm': { type: 'application/wasm', body: coreWasm },
+  '/rom.z64': { type: 'application/octet-stream', body: romBytes },
 });
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const addr = server.address();
-const port = typeof addr === 'object' && addr ? addr.port : 0;
-
-const launchOpts = {
-  headless: true,
-  args: ['--use-gl=angle', '--use-angle=metal', '--enable-webgl'],
-};
-if (process.env.KN_CHROME_CHANNEL) {
-  launchOpts.channel = process.env.KN_CHROME_CHANNEL;
-} else if (process.platform === 'darwin' && existsSync('/Applications/Google Chrome.app')) {
-  launchOpts.channel = 'chrome';
-}
-
-const browser = await chromium.launch(launchOpts);
+const browser = await launchGateChromium();
 try {
   // 1. Independently linked null-video WASM target running in pure Node.js (zero WebGL2, zero browser).
   const nullVideo = await runIndependentNullVideoNode(TOTAL_FRAMES);
 
   // 2. Full WebGL2 GLideN64 browser Worker target + production kn_rb_step G3/G9 benchmark.
   const page = await browser.newPage();
-  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+  await page.goto(`${server.baseUrl}/`, { waitUntil: 'load' });
   const res = await page.evaluate(
     ([frames, wd]) => globalThis.runWebGL2Bench(frames, wd),
     [TOTAL_FRAMES, WORKER_WATCHDOG_MS],

@@ -9,18 +9,21 @@
  *  - G11: canvas.captureStream(60) on transferred OffscreenCanvas (and ImageBitmap->2D fallback if direct
  *         unsupported), counting >= 30 distinct non-black decoded <video> images via pixel hashing
  *
- * Strictly fail-closed per K4: fails red if KN_ROM or core/dist/kn_core_webgl2.{mjs,wasm} is missing.
+ * Strictly fail-closed per K4: fails red if neither KN_ROM (path) nor KN_ROM_URL is usable, or
+ * core/dist/kn_core_webgl2.{mjs,wasm} is missing.
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { chromium, firefox, webkit } from 'playwright';
+import { firefox, webkit } from 'playwright';
+import {
+  HTML_TYPE,
+  JS_TYPE,
+  launchGateChromium,
+  loadCoreDist,
+  loadRomBytes,
+  startGateServer,
+} from './lib-gate-common.mjs';
 
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
-const ROM_PATH = process.env.KN_ROM ?? '';
 const BROWSERS = (process.env.KN_BROWSERS ?? 'chromium,firefox,webkit')
   .split(',')
   .map((s) => s.trim())
@@ -33,21 +36,9 @@ if (BROWSERS.length === 0) {
   console.error('K4 FAIL-CLOSED: KN_BROWSERS must specify at least one browser (chromium, firefox, webkit).');
   process.exit(1);
 }
-if (!ROM_PATH || !existsSync(ROM_PATH)) {
-  console.error(`K4 FAIL-CLOSED: KN_ROM is required and must exist (got "${ROM_PATH}").`);
-  process.exit(1);
-}
-
-const coreMjsPath = resolve(ROOT, 'core/dist/kn_core_webgl2.mjs');
-const coreWasmPath = resolve(ROOT, 'core/dist/kn_core_webgl2.wasm');
-if (!existsSync(coreMjsPath) || !existsSync(coreWasmPath)) {
-  console.error('K4 FAIL-CLOSED: core/dist/kn_core_webgl2.{mjs,wasm} missing. Run core/build.sh --webgl2 first.');
-  process.exit(1);
-}
-
-const romBytes = readFileSync(ROM_PATH);
-const coreMjs = readFileSync(coreMjsPath);
-const coreWasm = readFileSync(coreWasmPath);
+// Fail-closed (K4): a missing ROM or core/dist exits 1 inside these helpers.
+const { bytes: romBytes, source: ROM_PATH } = await loadRomBytes();
+const { mjs: coreMjs, wasm: coreWasm } = loadCoreDist();
 
 const WORKER_JS = `
 import createCore from '/core/kn_core_webgl2.mjs';
@@ -444,36 +435,18 @@ const INDEX_HTML = `<!doctype html>
 // Receiver-side WebSocket arrival timestamps per active browser G7 measurement window.
 let g7ArrivalTimestamps = [];
 
-const server = createServer((req, res) => {
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-  res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  if (req.url === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(INDEX_HTML);
-  } else if (req.url === '/worker.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(WORKER_JS);
-  } else if (req.url === '/g7-worker.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(G7_WORKER_JS);
-  } else if (req.url === '/core/kn_core_webgl2.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(coreMjs);
-  } else if (req.url === '/core/kn_core_webgl2.wasm') {
-    res.writeHead(200, { 'Content-Type': 'application/wasm' });
-    res.end(coreWasm);
-  } else if (req.url === '/rom.z64') {
-    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-    res.end(romBytes);
-  } else {
-    res.writeHead(404);
-    res.end('not found');
-  }
+const gate = await startGateServer({
+  '/': { type: HTML_TYPE, body: INDEX_HTML },
+  '/worker.mjs': { type: JS_TYPE, body: WORKER_JS },
+  '/g7-worker.mjs': { type: JS_TYPE, body: G7_WORKER_JS },
+  '/core/kn_core_webgl2.mjs': { type: JS_TYPE, body: coreMjs },
+  '/core/kn_core_webgl2.wasm': { type: 'application/wasm', body: coreWasm },
+  '/rom.z64': { type: 'application/octet-stream', body: romBytes },
 });
+const { port } = gate;
 
 // Minimal RFC 6455 WebSocket receiver so G7 measures genuine end-to-end input packets leaving the hidden tab.
-server.on('upgrade', (req, socket) => {
+gate.server.on('upgrade', (req, socket) => {
   if (req.url !== '/g7-ws') {
     socket.destroy();
     return;
@@ -521,20 +494,8 @@ server.on('upgrade', (req, socket) => {
   });
 });
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const addr = server.address();
-const port = typeof addr === 'object' && addr ? addr.port : 0;
-
 async function launchBrowser(name) {
-  if (name === 'chromium') {
-    const opts = { headless: true, args: ['--use-gl=angle', '--use-angle=metal', '--enable-webgl'] };
-    if (process.env.KN_CHROME_CHANNEL) {
-      opts.channel = process.env.KN_CHROME_CHANNEL;
-    } else if (process.platform === 'darwin' && existsSync('/Applications/Google Chrome.app')) {
-      opts.channel = 'chrome';
-    }
-    return chromium.launch(opts);
-  }
+  if (name === 'chromium') return launchGateChromium();
   if (name === 'firefox') return firefox.launch({ headless: true });
   if (name === 'webkit') return webkit.launch({ headless: true });
   throw new Error(`Unsupported browser: ${name}`);
@@ -638,7 +599,7 @@ try {
     }
   }
 } finally {
-  server.close();
+  gate.close();
 }
 
 console.log(JSON.stringify(report, null, 2));

@@ -1,0 +1,40 @@
+{
+  "provenance": "old column: recorded by `node tests/browser/gate-runner-equivalence.mjs --old-dir <dir>` where <dir> holds tests/browser/*.mjs of commit 231519997e744a4a2da6ce9c8b2f976595e11101 (the stack tip, before the lib-gate-common migration). new column: the migrated runners. Re-run both to re-verify; `exit` must be equal in both columns (equivalence), `reason` is the substring of the single K4 FAIL-CLOSED stderr line.",
+  "scenarios": {
+    "no-rom": {
+      "note": "neither KN_ROM nor KN_ROM_URL set; message text differs (new names both variables)",
+      "old": { "exit": 1, "reason": "KN_ROM is required and must exist (got \"\")" },
+      "new": { "exit": 1, "reason": "KN_ROM (path) or KN_ROM_URL is required and neither is set" }
+    },
+    "rom-path-missing": {
+      "note": "KN_ROM points at a missing file",
+      "old": { "exit": 1, "reason": "KN_ROM is required and must exist" },
+      "new": { "exit": 1, "reason": "KN_ROM is set but does not exist" }
+    },
+    "rom-url-unreachable": {
+      "note": "KN_ROM_URL only; old runners ignored it (still fail closed), new ones fetch it and fail closed on a connection error",
+      "old": { "exit": 1, "reason": "KN_ROM is required and must exist (got \"\")" },
+      "new": { "exit": 1, "reason": "KN_ROM_URL fetch failed" }
+    },
+    "rom-url-http-404": {
+      "note": "KN_ROM_URL answers HTTP 404",
+      "old": { "exit": 1, "reason": "KN_ROM is required and must exist (got \"\")" },
+      "new": { "exit": 1, "reason": "KN_ROM_URL fetch returned HTTP 404" }
+    },
+    "rom-url-stalled-body": {
+      "note": "KN_ROM_URL sends headers and a few body bytes and then stalls; the single wall-clock deadline (KN_ROM_FETCH_TIMEOUT_SEC=1) must fail it closed",
+      "old": { "exit": 1, "reason": "KN_ROM is required and must exist (got \"\")" },
+      "new": { "exit": 1, "reason": "KN_ROM_URL fetch timed out after 1 s" }
+    },
+    "rom-ok-core-missing": {
+      "note": "ROM readable, core/dist empty",
+      "old": { "exit": 1, "reason": "core/dist/kn_core_webgl2.{mjs,wasm} missing" },
+      "new": { "exit": 1, "reason": "core/dist/kn_core_webgl2.{mjs,wasm} missing" }
+    },
+    "rom-ok-nullvideo-missing": {
+      "note": "g4-g3 only: webgl2 core present, independently linked null-video core missing",
+      "old": { "exit": 1, "reason": "core/dist/kn_core_null_video_real.{mjs,wasm} missing" },
+      "new": { "exit": 1, "reason": "core/dist/kn_core_null_video_real.{mjs,wasm} missing" }
+    }
+  }
+}
