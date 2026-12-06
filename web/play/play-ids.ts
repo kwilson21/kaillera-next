@@ -5,8 +5,12 @@
  * `debug-diagnostic`, `owner-gated-product`, `to-be-replaced`).
  */
 export const PLAY_IDS = {
-  // Stage & canvas
+  // Stage, screens & canvas
+  unsupportedBrowser: 'unsupported-browser',
+  gameLoading: 'game-loading',
+  gesturePrompt: 'gesture-prompt',
   game: 'game',
+  errorMsg: 'error-msg',
   toolbar: 'toolbar',
   stage: 'v2-stage',
   playCanvas: 'v2-play-canvas',
@@ -14,13 +18,36 @@ export const PLAY_IDS = {
   // Overlay & room controls
   overlay: 'overlay',
   romDrop: 'rom-drop',
+  romStatus: 'rom-status',
   roomDisplay: 'room-display',
   copyLink: 'copy-link',
   hostControls: 'host-controls',
+  modeSelect: 'mode-select',
+  optListed: 'opt-listed',
+  delayPicker: 'delay-picker',
+  rollbackOptions: 'rollback-options',
+  optResync: 'opt-resync',
+  romSharingOptions: 'rom-sharing-options',
+  earlyVideoOption: 'early-video-option',
   startBtn: 'start-btn',
+  playerControls: 'player-controls',
+  guestStatus: 'guest-status',
   leaveBtn: 'leave-btn',
   roomBtn: 'v2-room-btn',
   engineStatus: 'engine-status',
+
+  // Dialogs, overlays & toolbar
+  hostLeaveDialog: 'host-leave-dialog',
+  hostReturnDialog: 'host-return-dialog',
+  trainingConsentDialog: 'training-consent-dialog',
+  infoOverlay: 'info-overlay',
+  ingameRemap: 'ingame-remap',
+  toolbarRoom: 'toolbar-room',
+  toolbarStatus: 'toolbar-status',
+  toolbarLeave: 'toolbar-leave',
+  toolbarMore: 'toolbar-more',
+  moreDropdown: 'more-dropdown',
+  toolbarEnd: 'toolbar-end',
 
   // Room meta & seats
   diagMeta: 'v2-diag-meta',
@@ -30,6 +57,7 @@ export const PLAY_IDS = {
   attemptId: 'v2-attempt-id',
   spectatorCount: 'v2-spectator-count',
   playerList: 'player-list',
+  spectatorList: 'spectator-list',
 
   // ROM picker & library
   romFileInput: 'v2-rom-file-input',
@@ -48,7 +76,11 @@ export const PLAY_IDS = {
   sfuOnlyOption: 'v2-sfu-only-option',
   optSfuOnly: 'opt-sfu-only',
 
-  // Banners (desync + 2-minute match-return)
+  // Banners (recovery, desync + 2-minute match-return)
+  reconnectingBanner: 'reconnecting-banner',
+  matchRecoveryBanner: 'match-recovery-banner',
+  hostWaitBanner: 'host-wait-banner',
+  unmuteBanner: 'unmute-banner',
   desyncBanner: 'v2-desync-banner',
   desyncDetail: 'v2-desync-detail',
   manualResyncBtn: 'v2-manual-resync-btn',

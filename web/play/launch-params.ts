@@ -9,6 +9,7 @@ export interface PlayLaunchParams {
   readonly sfuOnlyPreferred: boolean;
   readonly romSha256: string | null;
   readonly coreBuildId: string | null;
+  readonly debugUi: boolean;
 }
 
 export function parsePlayLaunchParams(search: string): PlayLaunchParams {
@@ -30,5 +31,6 @@ export function parsePlayLaunchParams(search: string): PlayLaunchParams {
     sfuOnlyPreferred: params.get('sfuOnly') === '1' || params.get('sfuOnly') === 'true',
     romSha256: rawRom && /^[a-f0-9]{64}$/.test(rawRom) ? rawRom : null,
     coreBuildId: rawCore && /^[a-f0-9]{64}$/.test(rawCore) ? rawCore : null,
+    debugUi: params.get('debug') === '1',
   };
 }

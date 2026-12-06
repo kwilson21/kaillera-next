@@ -2,10 +2,12 @@ import type { GameMode, RoomView, SeatView } from '../../shared/protocol/room-sc
 import type { DesyncNotice } from '../netcode/rollback-types.ts';
 import type { MatchSaveMeta } from './match-save-v2.ts';
 import type { PlayPhase, PlaySessionController } from './session-controller.ts';
+import { setShown } from './shell-binder.ts';
 
 export interface PlaySeatDisplay {
   readonly slot: number;
   readonly label: string;
+  readonly displayName: string;
   readonly occupied: boolean;
   readonly connected: boolean;
   readonly isLocal: boolean;
@@ -53,6 +55,7 @@ function buildSeatDisplay(seat: SeatView, localSlot: number | null, matchHostSlo
   return {
     slot: seat.slot,
     label: `P${seat.slot + 1}: ${baseName}${suffix}`,
+    displayName: `${baseName}${suffix}`,
     occupied,
     connected: seat.connected,
     isLocal: seat.slot === localSlot,
@@ -68,6 +71,7 @@ function defaultEmptySeats(): readonly PlaySeatDisplay[] {
     seats.push({
       slot,
       label: `P${slot + 1}: Open`,
+      displayName: 'Open',
       occupied: false,
       connected: false,
       isLocal: false,
@@ -313,6 +317,7 @@ export interface PlayUiDomElements {
   readonly leaveBtn: ButtonTarget;
   readonly seatsList: SeatsListTarget;
   readonly createSeatItem: (label: string) => TextTarget;
+  readonly renderSeats?: (seats: readonly PlaySeatDisplay[], spectatorCount: number, roomId: string | null) => void;
 }
 
 /**
@@ -360,7 +365,7 @@ export function bindPlayUiDom(vm: PlayUiViewModel, el: PlayUiDomElements): () =>
     el.spectatorCount.textContent = String(state.spectatorCount);
     el.statusLine.textContent = state.statusMessage;
 
-    el.desyncBanner.hidden = !state.desyncBannerVisible;
+    setShown(el.desyncBanner, state.desyncBannerVisible);
     if (state.desyncNotice) {
       el.desyncDetail.textContent =
         `Frame ${state.desyncNotice.frame} mismatch with P${state.desyncNotice.remoteSlot + 1}. ` +
@@ -368,7 +373,7 @@ export function bindPlayUiDom(vm: PlayUiViewModel, el: PlayUiDomElements): () =>
     }
     el.manualResyncBtn.disabled = state.localSlot === null || state.attemptId < 0;
 
-    el.matchSaveBanner.hidden = state.savedMatchPrompt === null;
+    setShown(el.matchSaveBanner, state.savedMatchPrompt !== null);
     if (state.savedMatchPrompt) {
       el.matchSaveDetail.textContent =
         `Room ${state.savedMatchPrompt.roomId} frame ${state.savedMatchPrompt.frame} ` +
@@ -383,6 +388,7 @@ export function bindPlayUiDom(vm: PlayUiViewModel, el: PlayUiDomElements): () =>
       seatItems.push(el.createSeatItem(seat.label));
     }
     el.seatsList.replaceChildren(...seatItems);
+    el.renderSeats?.(state.seats, state.spectatorCount, state.roomId);
   });
 
   return () => {

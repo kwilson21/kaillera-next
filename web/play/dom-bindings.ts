@@ -79,6 +79,8 @@ export function queryPlayUiDom(doc: Document): PlayUiDomElements | null {
   const audioFlushBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.audioFlushBtn));
   const leaveBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.leaveBtn));
   const seatsList = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.playerList));
+  const spectatorList = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.spectatorList));
+  const toolbarRoom = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.toolbarRoom));
 
   if (
     !roomId ||
@@ -124,18 +126,32 @@ export function queryPlayUiDom(doc: Document): PlayUiDomElements | null {
     audioFlushBtn,
     leaveBtn,
     seatsList: {
-      replaceChildren(...nodes) {
-        seatsList.replaceChildren();
-        for (const node of nodes) {
-          const li = doc.createElement('li');
-          li.className = 'v2-seat-item';
-          li.textContent = node.textContent ?? '';
-          seatsList.appendChild(li);
-        }
+      replaceChildren() {
+        // Seat slots are rendered inside `.player-slot` nodes by `renderSeats`.
       },
     },
     createSeatItem(label: string) {
       return { textContent: label };
+    },
+    renderSeats(seats, spectators, room) {
+      if (typeof seatsList.querySelector !== 'function') return;
+      for (const seat of seats) {
+        const slotEl = seatsList.querySelector<HTMLElement>(`.player-slot[data-slot="${seat.slot}"]`);
+        if (!slotEl) continue;
+        const nameEl = slotEl.querySelector<HTMLElement>('.name');
+        if (nameEl) {
+          nameEl.textContent = seat.displayName;
+          nameEl.classList.toggle('empty', !seat.occupied);
+        }
+        const romEl = slotEl.querySelector<HTMLElement>('.rom-status');
+        if (romEl) {
+          romEl.textContent = seat.occupied ? (seat.romReady ? '✓ ROM' : 'needs ROM') : '';
+          romEl.classList.toggle('ready', seat.occupied && seat.romReady);
+          romEl.classList.toggle('not-ready', seat.occupied && !seat.romReady);
+        }
+      }
+      if (spectatorList) spectatorList.textContent = spectators > 0 ? `Watching: ${spectators}` : '';
+      if (toolbarRoom) toolbarRoom.textContent = room ? `Room: ${room}` : '';
     },
   };
 }
