@@ -11,6 +11,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { connect, createServer as createTcpServer, type Server as NetServer, type Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -120,7 +121,11 @@ async function requestUpgrade(target: UpgradeTarget, path: string, deadlineMs: n
     resolveUp = res;
     rejectUp = rej;
   });
-  const onUpgrade = (req: IncomingMessage): void => resolveUp(req.url ?? '');
+  const serverSockets: Duplex[] = [];
+  const onUpgrade = (req: IncomingMessage, socket: Duplex): void => {
+    serverSockets.push(socket);
+    resolveUp(req.url ?? '');
+  };
   const timer = setTimeout(() => rejectUp(new Error(`no upgrade event within ${deadlineMs}ms`)), deadlineMs);
   const sock = connect(target.port, '127.0.0.1');
   sock.unref(); // a wait that is stuck (or mutated away) must end the process red, never keep it alive
@@ -135,6 +140,7 @@ async function requestUpgrade(target: UpgradeTarget, path: string, deadlineMs: n
     clearTimeout(timer);
     target.server.off('upgrade', onUpgrade);
     sock.destroy();
+    for (const s of serverSockets) s.destroy();
   }
 }
 
@@ -306,6 +312,7 @@ test(
       NET_DEADLINE_MS,
       'startGateServer',
     );
+    const seenUpgradeSockets: Duplex[] = [];
     try {
       const home = await fetchBounded(`${gate.baseUrl}/`);
       assert.equal(home.status, 200);
@@ -322,8 +329,29 @@ test(
       assert.equal(missing.headers.get('cross-origin-embedder-policy'), 'require-corp');
 
       // `server` is the underlying http.Server: the G7 cross-browser runner attaches its WebSocket `upgrade` handler to it.
-      assert.equal(await requestUpgrade(gate, '/g7-ws', NET_DEADLINE_MS), '/g7-ws');
+      const captureUpgradeSocket = (_req: IncomingMessage, socket: Duplex): void => {
+        seenUpgradeSockets.push(socket);
+      };
+      gate.server.on('upgrade', captureUpgradeSocket);
+      try {
+        assert.equal(await requestUpgrade(gate, '/g7-ws', NET_DEADLINE_MS), '/g7-ws');
+      } finally {
+        gate.server.off('upgrade', captureUpgradeSocket);
+      }
+      assert.equal(seenUpgradeSockets.length, 1);
+      const serverUpgradeSocket = seenUpgradeSockets[0];
+      assert.ok(serverUpgradeSocket, 'upgrade handler must receive the server-side socket');
+      assert.equal(serverUpgradeSocket.destroyed, true, 'server-side upgrade socket must be destroyed during cleanup');
+      if (!serverUpgradeSocket.closed) {
+        await withDeadline(
+          new Promise<void>((res) => serverUpgradeSocket.once('close', res)),
+          NET_DEADLINE_MS,
+          'server-side upgrade socket close',
+        );
+      }
+      assert.equal(gate.server.listenerCount('upgrade'), 0, 'upgrade listeners must be removed after cleanup');
     } finally {
+      for (const s of seenUpgradeSockets) s.destroy();
       gate.close();
     }
     const open = await withDeadline(
