@@ -91,7 +91,7 @@ const codePoint = (n: number): string => (n >= 0 && n <= 0x10ffff ? String.fromC
 function decodeCharRefsAndStripControls(raw: string): string {
   const decoded = raw
     .replace(/&#(\d+);?/g, (_, d: string) => codePoint(Number.parseInt(d, 10)))
-    .replace(/&#x([0-9a-fA-F]+);?/g, (_, h: string) => codePoint(Number.parseInt(h, 16)))
+    .replace(/&#[xX]([0-9a-fA-F]+);?/g, (_, h: string) => codePoint(Number.parseInt(h, 16)))
     .replace(/&(colon|tab|newline);/gi, (m, name: string) => {
       const k = name.toLowerCase();
       return k === 'colon' || k === 'tab' || k === 'newline' ? NAMED_REFS[k] : m;
@@ -206,7 +206,7 @@ export function checkPlayHtmlParity(html: string, manifest: ParityManifest, targ
   const unexpectedIds: string[] = [];
   if (target === 'v2') {
     for (const [id, actual] of tagById) {
-      if (id in manifest.ids || removedSet.has(id)) continue;
+      if (Object.hasOwn(manifest.ids, id) || removedSet.has(id)) continue;
       const extra = extraById.get(id);
       if (!extra) unexpectedIds.push(id);
       else if (actual !== extra.tag) tagMismatches.push(`${id}: expected <${extra.tag}>, found <${actual}>`);

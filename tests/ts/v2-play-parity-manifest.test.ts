@@ -162,6 +162,10 @@ test('negative controls: parity mutants and closed-world extras fail the checker
   assert.deepEqual(checkPlayHtmlParity(unlisted, manifest).unexpectedIds, ['v2-unlisted-extra']);
   assert.equal(checkPlayHtmlParity(unlisted, manifest).ok, false);
 
+  const protoPropId = fixture.replace('</body>', '<div id="constructor"></div></body>');
+  assert.deepEqual(checkPlayHtmlParity(protoPropId, manifest).unexpectedIds, ['constructor']);
+  assert.equal(checkPlayHtmlParity(protoPropId, manifest).ok, false);
+
   const wrongExtraTag = fixture.replace('<canvas id="v2-play-canvas"></canvas>', '<div id="v2-play-canvas"></div>');
   assert.deepEqual(checkPlayHtmlParity(wrongExtraTag, manifest).tagMismatches, [
     'v2-play-canvas: expected <canvas>, found <div>',
@@ -206,6 +210,11 @@ test('negative controls: strict-CSP mutants (including URL schemes, entities, sr
     ['javascript: object data', inject('<object data="javascript:go()"></object>'), 'javascript-url'],
     ['decimal entity javascript:', inject('<a href="&#106;avascript:go()">x</a>'), 'javascript-url'],
     ['hex entity + tab javascript:', inject('<a href="&#x6a;ava&#x09;script&#58;go()">x</a>'), 'javascript-url'],
+    [
+      'uppercase hex entity formaction javascript:',
+      inject('<button formaction="&#X6a;avascript:alert(1)">go</button>'),
+      'javascript-url',
+    ],
     ['named colon + tab javascript:', inject('<a href="java\tscript&colon;go()">x</a>'), 'javascript-url'],
     ['iframe srcdoc', inject('<iframe srcdoc="<p>inline</p>"></iframe>'), 'srcdoc-attribute'],
     ['unterminated start tag', inject('<div title="unclosed onclick=boom()>'), 'unterminated-tag'],
