@@ -2,7 +2,8 @@ import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/co
 import { DIRECT_CONNECT_DEADLINE_MS } from '../transport/dual-path.ts';
 import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-transfer.ts';
 import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
-import { DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
+import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
+import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from './rom-loader.ts';
 import { SHELL_TRANSITIONS, type TransitionSpec } from './shell-machine.ts';
 
 /** Screens where a bounded wait can be active and fire its recovery event. */
@@ -86,6 +87,22 @@ export const SHELL_WAITS = [
     activeScreens: ['playing'],
     owner: 'web/workers/frame-clock.ts',
   },
+  {
+    id: 'core-worker-boot-ready',
+    deadlineConst: 'DEFAULT_BOOT_READY_TIMEOUT_MS',
+    deadlineMs: DEFAULT_BOOT_READY_TIMEOUT_MS,
+    recoveryEvent: 'recovery:teardown-forced',
+    activeScreens: ['loading'],
+    owner: 'web/play/core-host.ts',
+  },
+  {
+    id: 'rom-hash-load',
+    deadlineConst: 'DEFAULT_ROM_LOAD_TIMEOUT_MS',
+    deadlineMs: DEFAULT_ROM_LOAD_TIMEOUT_MS,
+    recoveryEvent: 'recovery:transfer-stall-cancel',
+    activeScreens: ['lobby', 'loading'],
+    owner: 'web/play/rom-loader.ts',
+  },
 ] as const satisfies readonly ShellWaitSpec[];
 
 export type ShellWaitId = (typeof SHELL_WAITS)[number]['id'];
@@ -112,20 +129,6 @@ export const SHELL_WAIT_GAPS = [
     file: 'web/play/index.ts',
     anchor: 'wsClient.connect()',
     reason: 'Host-return lobby grace countdown and dialog wait are deferred to Stage 2 transport/room work.',
-  },
-  {
-    id: 'core-worker-boot-ready',
-    targetPhase: 'Slice 2B',
-    file: 'web/play/core-host.ts',
-    anchor: 'boot(params: CoreBootParams)',
-    reason: 'CoreHost.boot waits for Worker ready/error without an overall boot watchdog until Slice 2B.',
-  },
-  {
-    id: 'rom-hash-load',
-    targetPhase: 'Slice 2B',
-    file: 'web/play/rom-loader.ts',
-    anchor: 'await file.arrayBuffer()',
-    reason: 'ROM file read + SHA-256 + IndexedDB cache await has no wall-clock deadline until Slice 2B.',
   },
 ] as const satisfies readonly ShellWaitGap[];
 

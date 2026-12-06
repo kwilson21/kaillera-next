@@ -55,3 +55,5 @@ stateDiagram-v2
 | `direct-connect-probe` | `DIRECT_CONNECT_DEADLINE_MS` | 4000 | `recovery:direct-fallback-sfu` | loading, playing | `web/transport/dual-path.ts` |
 | `transfer-stall` | `DEFAULT_TRANSFER_STALL_DEADLINE_MS` | 15000 | `recovery:transfer-stall-cancel` | lobby, loading | `web/transport/resumable-transfer.ts` |
 | `frame-clock-freeze` | `FREEZE_RECOVERY_MS` | 1000 | `recovery:freeze-recover` | playing | `web/workers/frame-clock.ts` |
+| `core-worker-boot-ready` | `DEFAULT_BOOT_READY_TIMEOUT_MS` | 30000 | `recovery:teardown-forced` | loading | `web/play/core-host.ts` |
+| `rom-hash-load` | `DEFAULT_ROM_LOAD_TIMEOUT_MS` | 15000 | `recovery:transfer-stall-cancel` | lobby, loading | `web/play/rom-loader.ts` |

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import type { GameMode, RoomView, SeatView } from '../../shared/protocol/room-schemas.ts';
 import { NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import { AttemptMaskRegistry, planEngineBoot, seatMaskOf } from '../../web/play/attempt-plan.ts';
 import {
   CoreHost,
+  DEFAULT_BOOT_READY_TIMEOUT_MS,
   type CoreBootParams,
   type CoreCanvas,
   type CoreDocument,
@@ -161,11 +162,27 @@ interface Harness {
   readonly delivered: WasmWorkerOutMessage[];
   readonly replaced: FakeCanvas[];
   readonly workerErrors: string[];
+  readonly bootTimeouts: number[];
   readonly state: { replyToStop: boolean; live: number; maxLive: number };
 }
 
+const createdHosts: Array<{ readonly host: CoreHost<FakeCanvas>; readonly state: Harness['state'] }> = [];
+afterEach(async () => {
+  while (createdHosts.length > 0) {
+    const entry = createdHosts.pop();
+    if (!entry) continue;
+    entry.state.replyToStop = true;
+    await entry.host.stop();
+  }
+});
+
 function makeHarness(
-  opts: { replyToStop?: boolean; teardownTimeoutMs?: number; failCreate?: () => boolean } = {},
+  opts: {
+    replyToStop?: boolean;
+    teardownTimeoutMs?: number;
+    bootReadyTimeoutMs?: number;
+    failCreate?: () => boolean;
+  } = {},
 ): Harness {
   const log: Log = [];
   const doc = new FakeDocument(log);
@@ -184,6 +201,7 @@ function makeHarness(
   const delivered: WasmWorkerOutMessage[] = [];
   const replaced: FakeCanvas[] = [];
   const workerErrors: string[] = [];
+  const bootTimeouts: number[] = [];
   const state = { replyToStop: opts.replyToStop ?? true, live: 0, maxLive: 0 };
 
   const host = new CoreHost<FakeCanvas>({
@@ -191,6 +209,7 @@ function makeHarness(
     stage,
     workerUrl: '/workers/v2-core-worker.js',
     teardownTimeoutMs: opts.teardownTimeoutMs ?? 1500,
+    bootReadyTimeoutMs: opts.bootReadyTimeoutMs ?? DEFAULT_BOOT_READY_TIMEOUT_MS,
     onMessage: (msg) => {
       delivered.push(msg);
     },
@@ -200,6 +219,9 @@ function makeHarness(
     },
     onWorkerError: (message) => {
       workerErrors.push(message);
+    },
+    onBootTimeout: (generation) => {
+      bootTimeouts.push(generation);
     },
     createWorker: (url) => {
       assert.equal(url, '/workers/v2-core-worker.js');
@@ -219,7 +241,8 @@ function makeHarness(
       return w;
     },
   });
-  return { host, stage, doc, log, workers, delivered, replaced, workerErrors, state };
+  createdHosts.push({ host, state });
+  return { host, stage, doc, log, workers, delivered, replaced, workerErrors, bootTimeouts, state };
 }
 
 function bootParams(attemptId = 1, activeSlotMask = 3): CoreBootParams {
@@ -519,6 +542,56 @@ describe('CoreHost (fresh Worker + fresh canvas per boot, generation-tagged)', (
     await h.host.boot(bootParams(2));
     assert.equal(h.host.isRunning(), true);
     assert.equal(h.stage.children.length, 1);
+  });
+
+  it('bootReadyTimeoutMs fires onBootTimeout + onWorkerError and stops a stalled worker, allowing clean recovery', async () => {
+    const h = makeHarness({ bootReadyTimeoutMs: 20, teardownTimeoutMs: 10 });
+    await h.host.boot(bootParams(1));
+    const w0 = h.workers[0];
+    assert.ok(w0);
+    const gen = w0.bootMessage()?.generation;
+    assert.equal(gen, 1);
+    assert.equal(h.host.isRunning(), true);
+
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(h.bootTimeouts, [1]);
+    assert.equal(h.workerErrors.length, 1);
+    assert.match(h.workerErrors[0] ?? '', /Core boot timed out/);
+    assert.equal(h.host.isRunning(), false);
+    assert.equal(w0.terminated, true);
+
+    await h.host.boot(bootParams(2));
+    const w1 = h.workers[1];
+    assert.ok(w1);
+    const nextGen = w1.bootMessage()?.generation;
+    assert.equal(nextGen, 2);
+    assert.equal(h.host.isRunning(), true);
+    w1.emit({ kind: 'ready', generation: 2, frame: 0, numPlayers: 1, activeSlotMask: 1 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.deepEqual(h.bootTimeouts, [1], 'ready clears watchdog on second boot');
+  });
+
+  it('cancels the boot watchdog on worker error, superseding boot(), and explicit stop()', async () => {
+    const hErr = makeHarness({ bootReadyTimeoutMs: 20 });
+    await hErr.host.boot(bootParams(1));
+    const wErr = hErr.workers[0];
+    assert.ok(wErr);
+    const errGen = wErr.bootMessage()?.generation ?? -1;
+    wErr.emit({ kind: 'error', generation: errGen, code: 'boot-failed', message: 'boom' });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.deepEqual(hErr.bootTimeouts, []);
+    assert.deepEqual(
+      hErr.delivered.map((m) => m.kind),
+      ['error'],
+    );
+
+    const hSuper = makeHarness({ bootReadyTimeoutMs: 25 });
+    await hSuper.host.boot(bootParams(1));
+    await hSuper.host.boot(bootParams(2));
+    await hSuper.host.stop();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(hSuper.bootTimeouts, []);
+    assert.equal(hSuper.workers.length, 2);
   });
 });
 

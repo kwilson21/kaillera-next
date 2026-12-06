@@ -48,6 +48,10 @@ export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
   readonly workerUrl: string;
   /** Wall-clock fallback if the old worker never answers `stop` with `stopped` (default 1500 ms). */
   readonly teardownTimeoutMs?: number;
+  /** Wall-clock deadline for a booted Worker to answer `boot` with `ready` or `error` (default 30000 ms). */
+  readonly bootReadyTimeoutMs?: number;
+  /** Invoked before forced teardown when the booted Worker does not reach `ready` before `bootReadyTimeoutMs`. */
+  readonly onBootTimeout?: (generation: number) => void;
   /** Already generation-filtered; never receives `stopped` (consumed internally by teardown). */
   readonly onMessage: (msg: WasmWorkerOutMessage) => void;
   /** Called once per boot, after the fresh canvas is attached to the stage and before the Worker exists. */
@@ -58,6 +62,8 @@ export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
 }
 
 export const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
+/** Wall-clock boot-ready deadline matching v1's 30 s loader/boot ceiling (`emulator-boot.ts`, `play.js`). */
+export const DEFAULT_BOOT_READY_TIMEOUT_MS = 30_000;
 
 function createBrowserWorker(url: string): CoreWorkerLike {
   const real = new Worker(url, { type: 'module' });
@@ -98,6 +104,7 @@ function yieldMacrotask(): Promise<void> {
 export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private readonly opts: CoreHostOptions<C>;
   private readonly teardownTimeoutMs: number;
+  private readonly bootReadyTimeoutMs: number;
   private readonly createWorker: (url: string) => CoreWorkerLike;
   private canvas: C;
   private worker: CoreWorkerLike | null = null;
@@ -107,10 +114,12 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private accepting = false;
   private stopping = false;
   private onStopped: (() => void) | null = null;
+  private bootTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   constructor(opts: CoreHostOptions<C>) {
     this.opts = opts;
     this.teardownTimeoutMs = opts.teardownTimeoutMs ?? DEFAULT_TEARDOWN_TIMEOUT_MS;
+    this.bootReadyTimeoutMs = opts.bootReadyTimeoutMs ?? DEFAULT_BOOT_READY_TIMEOUT_MS;
     this.createWorker = opts.createWorker ?? createBrowserWorker;
     const existing = opts.stage.querySelector('canvas');
     if (existing) {
@@ -211,6 +220,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     };
     worker.onerror = (ev) => {
       if (this.worker !== worker) return;
+      this.clearBootTimer();
       this.opts.onWorkerError(ev.message ?? 'Core worker failed');
     };
     const bootMsg: WasmWorkerInMessage = { kind: 'boot', generation, canvas: offscreen, ...params };
@@ -225,6 +235,25 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     this.generation = generation;
     this.worker = worker;
     this.accepting = true;
+    this.armBootTimer(worker, generation);
+  }
+
+  private armBootTimer(worker: CoreWorkerLike, generation: number): void {
+    this.clearBootTimer();
+    this.bootTimer = globalThis.setTimeout(() => {
+      if (this.worker !== worker || this.generation !== generation || this.stopping) return;
+      this.bootTimer = null;
+      this.opts.onBootTimeout?.(generation);
+      this.opts.onWorkerError(`Core boot timed out after ${this.bootReadyTimeoutMs}ms.`);
+      void this.stop();
+    }, this.bootReadyTimeoutMs);
+  }
+
+  private clearBootTimer(): void {
+    if (this.bootTimer !== null) {
+      globalThis.clearTimeout(this.bootTimer);
+      this.bootTimer = null;
+    }
   }
 
   private handleWorkerMessage(worker: CoreWorkerLike, generation: number, msg: WasmWorkerOutMessage): void {
@@ -234,10 +263,14 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       return;
     }
     if (this.stopping) return;
+    if (msg.kind === 'ready' || msg.kind === 'error') {
+      this.clearBootTimer();
+    }
     this.opts.onMessage(msg);
   }
 
   private async teardown(): Promise<void> {
+    this.clearBootTimer();
     const worker = this.worker;
     if (!worker) return;
     this.stopping = true;

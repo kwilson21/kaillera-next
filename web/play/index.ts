@@ -13,6 +13,13 @@ import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
+import { getShellWait, type ShellWaitId } from './shell-waits.ts';
+
+/** Dispatches the pinned recovery event for `waitId` through `shellBinder` when a deadline trips. */
+export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellWaitId): void {
+  const spec = getShellWait(waitId);
+  shellBinder?.dispatch({ type: spec.recoveryEvent });
+}
 
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 export { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
@@ -315,6 +322,7 @@ export async function mountPlayV2Dom(
         shellBinder?.setPreviewOverlayOpen(open);
       },
       onBootRejected: (attemptId) => {
+        recoverShellWait(shellBinder, 'core-worker-boot-ready');
         shellBinder?.noteBootRejected(attemptId);
       },
     });
