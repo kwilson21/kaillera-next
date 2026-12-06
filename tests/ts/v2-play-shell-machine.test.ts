@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { DEFAULT_TEARDOWN_TIMEOUT_MS } from '../../web/play/core-host.ts';
 import {
   computeStartButton,
   HOST_ONLY_CONTROL_IDS,
   initShellState,
   PRIMARY_SCREEN_ROOT_IDS,
-  renderShellMachineDoc,
   SHELL_TRANSITIONS,
   shellView,
   transitionShell,
@@ -19,12 +19,20 @@ import {
   type ShellState,
 } from '../../web/play/shell-machine.ts';
 import {
+  applyShellView,
+  createShellBinder,
+  DEBUG_DIAGNOSTIC_IDS,
+  HIDDEN_DEFAULT_EXTRA_IDS,
+} from '../../web/play/shell-binder.ts';
+import {
   getShellWait,
+  renderShellMachineDoc,
   SHELL_WAIT_GAPS,
   SHELL_WAITS,
   startShellWait,
   type ShellWaitId,
 } from '../../web/play/shell-waits.ts';
+import { collectIds, type ParityManifest } from './play-parity.ts';
 import { startButton as oracleStartButton } from '../../web/src/play/room-view.ts';
 import { DIRECT_CONNECT_DEADLINE_MS } from '../../web/transport/dual-path.ts';
 import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../../web/transport/resumable-transfer.ts';
@@ -305,4 +313,144 @@ test('docs/v2-play-shell-machine.md matches generated Mermaid stateDiagram-v2 by
   const actual = readRepo('docs/v2-play-shell-machine.md');
   const expected = renderShellMachineDoc();
   assert.equal(actual, expected);
+});
+
+test('binder closed-world: every view-model ID exists in play-v2.html and all state-dependent IDs are controlled', () => {
+  const htmlIds = new Set(collectIds(readRepo('web/play/play-v2.html')));
+  // SAFETY: committed manifest fixture matches ParityManifest shape; asserted in v2-play-parity-manifest.test.ts.
+  const manifest = JSON.parse(readRepo('tests/ts/fixtures/play-parity-manifest.json')) as ParityManifest;
+  const viewIds = Object.keys(shellView(initShellState()).shown);
+
+  for (const id of [...viewIds, ...DEBUG_DIAGNOSTIC_IDS, ...HIDDEN_DEFAULT_EXTRA_IDS]) {
+    assert.equal(htmlIds.has(id), true, `controlled ID #${id} missing from web/play/play-v2.html`);
+  }
+  const viewIdSet = new Set(viewIds);
+  const stateDeps = [
+    ...PRIMARY_SCREEN_ROOT_IDS,
+    ...HOST_ONLY_CONTROL_IDS,
+    'toolbar',
+    'guest-status',
+    'player-controls',
+  ];
+  assert.deepEqual(
+    stateDeps.filter((id) => !viewIdSet.has(id)),
+    [],
+  );
+  assert.deepEqual(
+    [...PRIMARY_SCREEN_ROOT_IDS, ...HOST_ONLY_CONTROL_IDS].filter((id) => !(id in manifest.ids)),
+    [],
+  );
+
+  // Verify applyShellView routes every ID through setShown (toggling both hidden and .hidden) and hides extras.
+  type FakeEl = { hidden: boolean; classes: Set<string>; classList: { toggle(c: string, f?: boolean): boolean } };
+  const els = new Map<string, FakeEl>();
+  for (const id of [...viewIds, ...DEBUG_DIAGNOSTIC_IDS, ...HIDDEN_DEFAULT_EXTRA_IDS]) {
+    const classes = new Set<string>();
+    const toggle = (c: string, f?: boolean) =>
+      (f ?? !classes.has(c)) ? (classes.add(c), true) : (classes.delete(c), false);
+    els.set(id, { hidden: false, classes, classList: { toggle } });
+  }
+  // SAFETY: fake Document supplies only getElementById, which is all applyShellView touches.
+  const fakeDoc = Object.assign(Object.create(null), {
+    getElementById: (id: string) => els.get(id) ?? null,
+  }) satisfies object as Document;
+
+  applyShellView(fakeDoc, shellView(initShellState()), false);
+  assert.deepEqual([els.get('overlay')?.hidden, els.get('overlay')?.classes.has('hidden')], [false, false]);
+  assert.deepEqual([els.get('game')?.hidden, els.get('game')?.classes.has('hidden')], [true, true]);
+  for (const id of [...DEBUG_DIAGNOSTIC_IDS, ...HIDDEN_DEFAULT_EXTRA_IDS]) {
+    assert.equal(els.get(id)?.hidden, true, `#${id} must be hidden when debugUi=false`);
+  }
+  applyShellView(fakeDoc, shellView(initShellState()), true);
+  assert.deepEqual([els.get('v2-diag-meta')?.hidden, els.get('v2-perf-readout')?.hidden], [false, true]);
+
+  const soloBinder = createShellBinder({ doc: fakeDoc, localPid: 'p-solo', soloRequested: true, debugUi: false });
+  assert.deepEqual(
+    [soloBinder.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden],
+    ['lobby', false, true],
+  );
+  soloBinder.noteOwnRom(true, null);
+  assert.deepEqual(
+    [soloBinder.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden],
+    ['loading', true, false],
+  );
+
+  const binder = createShellBinder({ doc: fakeDoc, localPid: 'p0', soloRequested: false, debugUi: false });
+  binder.dispatch({ type: 'SET_BANNER', key: 'matchSavePrompt', open: true });
+  const base = { name: null, seatGeneration: 1, disconnectedAtMs: null, sfuOnlyPreferred: false, sealedAtFrame: null };
+  const viewWithRomReady = (
+    p0: boolean,
+    p1: boolean,
+    state: 'lobby' | 'playing' = 'lobby',
+    attemptId = state === 'playing' ? 1 : 0,
+  ): RoomView => ({
+    roomId: 'RM01',
+    roomVersion: 1,
+    engineVersion: 'v2',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    roomOwnerId: 'p0',
+    matchHostSlot: 0,
+    attemptId,
+    delay: 2,
+    gameId: 'ssb64',
+    romSha256: null,
+    sessionSaveHash: null,
+    spectatorCount: 0,
+    state,
+    seats: [0, 1, 2, 3].map((slot) => ({
+      ...base,
+      slot,
+      pid: slot < 2 ? `p${slot}` : null,
+      connected: slot < 2,
+      romReady: slot === 0 ? p0 : slot === 1 ? p1 : false,
+    })),
+  });
+
+  binder.syncFromRoomView(viewWithRomReady(false, false), true);
+  assert.equal(els.get('v2-match-save-banner')?.hidden, false, 'matchSavePrompt banner survives RoomView sync');
+  assert.equal(computeStartButton(binder.getState()).enabled, true);
+
+  binder.syncFromRoomView(viewWithRomReady(true, false), true);
+  assert.equal(computeStartButton(binder.getState()).enabled, false);
+  assert.equal(computeStartButton(binder.getState()).label, 'Waiting for ROMs (1/2)');
+
+  // P2: lobby preview keeps #game/#toolbar visible across RoomView updates and supports More menu + Room toggle.
+  binder.noteOwnRom(true, viewWithRomReady(true, false));
+  assert.equal(els.get('game-loading')?.hidden, false);
+  binder.dispatch({ type: 'CORE_READY' });
+  assert.deepEqual([els.get('game')?.hidden, els.get('toolbar')?.hidden], [false, false]);
+  binder.syncFromRoomView(viewWithRomReady(true, true), true);
+  assert.equal(els.get('game')?.hidden, false);
+  binder.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
+  assert.equal(els.get('more-dropdown')?.hidden, false);
+  binder.setPreviewOverlayOpen(true);
+  assert.deepEqual([els.get('overlay')?.hidden, els.get('game')?.hidden], [false, true]);
+
+  // P1: guest without ROM or after boot rejection stays on #overlay across syncFromRoomView until new ROM or new attempt.
+  const guest = createShellBinder({ doc: fakeDoc, localPid: 'p1', soloRequested: false, debugUi: false });
+  const playingView = viewWithRomReady(true, false, 'playing', 1);
+  guest.syncFromRoomView(viewWithRomReady(true, false, 'lobby', 0), true);
+  guest.syncFromRoomView(playingView, false);
+  assert.deepEqual([guest.getState().screen, els.get('overlay')?.hidden], ['lobby', false]);
+  guest.noteBootRejected(1);
+  guest.syncFromRoomView(playingView, true);
+  assert.deepEqual(
+    [guest.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden],
+    ['lobby', false, true],
+  );
+  guest.noteOwnRom(true, playingView);
+  assert.deepEqual([guest.getState().screen, els.get('game-loading')?.hidden], ['loading', false]);
+  guest.noteBootRejected(1);
+  guest.syncFromRoomView(viewWithRomReady(true, false, 'playing', 2), true);
+  assert.equal(guest.getState().screen, 'loading');
+  // P2: pre-RoomView preview boot (!solo, latestView=null) -> CORE_READY -> initial RoomView preserves #game/#toolbar.
+  const early = createShellBinder({ doc: fakeDoc, localPid: 'p0', soloRequested: false, debugUi: false });
+  early.noteOwnRom(true, null);
+  assert.equal(els.get('game-loading')?.hidden, false);
+  early.dispatch({ type: 'CORE_READY' });
+  early.syncFromRoomView(viewWithRomReady(true, false, 'lobby', 0), true);
+  assert.deepEqual([els.get('game')?.hidden, els.get('overlay')?.hidden], [false, true]);
 });

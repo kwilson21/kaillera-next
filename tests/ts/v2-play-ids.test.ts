@@ -55,7 +55,7 @@ function findRawIdLiterals(
 test('PLAY_IDS values are unique and every value appears exactly once in web/play/play-v2.html', () => {
   const values = Object.values(PLAY_IDS);
   assert.equal(new Set(values).size, values.length, 'PLAY_IDS values must be unique');
-  assert.ok(values.length >= 35);
+  assert.ok(values.length >= 60);
 
   const htmlIds = collectIds(readRepo('web/play/play-v2.html'));
   const counts = new Map<string, number>();
@@ -91,6 +91,20 @@ test('no raw DOM ID string literals appear in web/play/*.ts or tests/ts/v2-*.tes
     for (const hit of hits) violations.push(`${file}: "${hit}"`);
   }
   assert.deepEqual(violations, [], `Raw DOM ID literals found:\n${violations.join('\n')}`);
+});
+
+test('shell-binder setShown is the sole visibility writer across web/play/*.ts', () => {
+  const playDir = new URL('web/play/', REPO_ROOT);
+  const violations: string[] = [];
+  const forbidden = /\.(?:hidden\s*=|style\.display\b)|(?:setAttribute|removeAttribute)\(\s*['"]hidden['"]/g;
+  for (const file of readdirSync(playDir)) {
+    if (!file.endsWith('.ts') || file === 'shell-binder.ts') continue;
+    const cleaned = stripComments(readRepo(`web/play/${file}`));
+    for (const m of cleaned.matchAll(forbidden)) {
+      violations.push(`web/play/${file}: ${m[0]}`);
+    }
+  }
+  assert.deepEqual(violations, [], `Direct visibility writes outside shell-binder.ts:\n${violations.join('\n')}`);
 });
 
 test('negative controls: duplicate/missing PLAY_IDS and raw ID literals fail the guards', () => {

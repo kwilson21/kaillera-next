@@ -1,33 +1,47 @@
+import './zod-jitless.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
-import { CfRealtimeAdapter } from '../transport/cf-realtime-adapter.ts';
 import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-import { RoomWsClient } from '../transport/room-ws-client.ts';
-import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import type { RoomWsClient } from '../transport/room-ws-client.ts';
+import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
-import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
+import type { MatchSaveStore, VerifiedMatchSave } from './match-save-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
-import { bindPlayUiDom, PlayUiViewModel } from './play-ui.ts';
-import { fetchSfuCredentials } from './sfu-credentials.ts';
-import { PlaySessionController } from './session-controller.ts';
+import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
+import type { PlaySessionController } from './session-controller.ts';
+import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 export { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
-export { fetchSfuCredentials } from './sfu-credentials.ts';
+
+/** Fetches SFU session credentials after Zod jitless mode is configured. */
+export async function fetchSfuCredentials(
+  fetchImpl: typeof fetch,
+  params: {
+    readonly roomId: string;
+    readonly reconnectToken?: string;
+    readonly spectatorPid?: string;
+    readonly provider: SfuProviderKind;
+  },
+): Promise<SfuSessionCredentials> {
+  const mod = await import('./sfu-credentials.ts');
+  return mod.fetchSfuCredentials(fetchImpl, params);
+}
 
 /**
  * Creates the configured SFU transport adapter.
- * LiveKit (`livekit-client`) is dynamically code-split and imported ONLY when `provider === 'livekit'`.
+ * LiveKit (`livekit-client`) and CF Realtime are dynamically imported after Zod jitless setup.
  */
 export async function createSfuTransport(provider: SfuProviderKind, localSlot: number): Promise<SfuTransportAdapter> {
   if (provider === 'livekit') {
     const mod = await import('../transport/livekit-adapter.ts');
     return new mod.LiveKitAdapter({ localSlot });
   }
-  return new CfRealtimeAdapter({ localSlot });
+  const mod = await import('../transport/cf-realtime-adapter.ts');
+  return new mod.CfRealtimeAdapter({ localSlot });
 }
 
 export interface MountedPlayApp {
@@ -58,6 +72,13 @@ export async function mountPlayV2Dom(
     return null;
   }
 
+  const [{ RoomWsClient }, { IndexedDbMatchSaveBackend, MatchSaveStore }, { PlaySessionController }] =
+    await Promise.all([
+      import('../transport/room-ws-client.ts'),
+      import('./match-save-v2.ts'),
+      import('./session-controller.ts'),
+    ]);
+
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const launch = parsePlayLaunchParams(globalThis.location.search);
   const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -76,6 +97,7 @@ export async function mountPlayV2Dom(
   let controllerRef: PlaySessionController | null = null;
   let wsClientRef: RoomWsClient | null = null;
   let liveEmulator: LiveEmulatorHandle | null = null;
+  let shellBinder: ShellBinder | null = null;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
   const ensureSfuConnected = (view: RoomView): void => {
@@ -128,6 +150,7 @@ export async function mountPlayV2Dom(
     onRoomView: (view) => {
       viewModel?.applyRoomView(view);
       liveEmulator?.applyRoomView(view);
+      shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       ensureSfuConnected(view);
     },
     onSealRequest: (req) => {
@@ -246,6 +269,27 @@ export async function mountPlayV2Dom(
     }
   }
 
+  shellBinder = createShellBinder({
+    doc,
+    localPid: launch.pid,
+    soloRequested,
+    debugUi: launch.debugUi,
+    onLeave: () => {
+      viewModel?.leaveRoom();
+    },
+  });
+  const unsubUiBanners = viewModel.subscribe((ui: PlayUiState) => {
+    const cur = shellBinder?.getState();
+    if (!cur) return;
+    if (cur.banners.desyncNotice !== ui.desyncBannerVisible) {
+      shellBinder?.dispatch({ type: 'SET_BANNER', key: 'desyncNotice', open: ui.desyncBannerVisible });
+    }
+    const wantSave = ui.savedMatchPrompt !== null;
+    if (cur.banners.matchSavePrompt !== wantSave) {
+      shellBinder?.dispatch({ type: 'SET_BANNER', key: 'matchSavePrompt', open: wantSave });
+    }
+  });
+
   const stage = doc.getElementById(PLAY_IDS.stage);
   if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
     liveEmulator = mountLiveEmulator({
@@ -259,6 +303,18 @@ export async function mountPlayV2Dom(
       soloRequested,
       onStatus: (msg) => {
         viewModel?.setStatusMessage(msg);
+      },
+      onShellEvent: (event) => {
+        shellBinder?.dispatch(event);
+      },
+      onOwnRomHashed: (hashed) => {
+        shellBinder?.noteOwnRom(hashed, controller.getLatestView());
+      },
+      onPreviewToggle: (open) => {
+        shellBinder?.setPreviewOverlayOpen(open);
+      },
+      onBootRejected: (attemptId) => {
+        shellBinder?.noteBootRejected(attemptId);
       },
     });
   }
@@ -279,6 +335,8 @@ export async function mountPlayV2Dom(
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
+      unsubUiBanners();
+      shellBinder.dispose();
       liveEmulator?.dispose();
       unbindDom();
       controller.close();

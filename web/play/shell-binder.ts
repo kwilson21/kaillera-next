@@ -1,0 +1,252 @@
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { PLAY_IDS } from './play-ids.ts';
+import {
+  initShellState,
+  shellView,
+  transitionShell,
+  type ShellEvent,
+  type ShellMode,
+  type ShellRole,
+  type ShellState,
+  type ShellViewModel,
+} from './shell-machine.ts';
+
+export interface VisibilityTarget {
+  hidden: boolean | string;
+  classList?: {
+    toggle(token: string, force?: boolean): boolean;
+  };
+}
+
+/** Sole visibility writer across `web/play/`: syncs both `[hidden]` and prod `.hidden` class. */
+export function setShown(el: VisibilityTarget | null | undefined, shown: boolean): void {
+  if (!el) return;
+  el.hidden = !shown;
+  el.classList?.toggle('hidden', !shown);
+}
+
+export const DEBUG_DIAGNOSTIC_IDS = [PLAY_IDS.diagMeta, PLAY_IDS.perfReadout, PLAY_IDS.audioFlushBtn] as const;
+
+export const HIDDEN_DEFAULT_EXTRA_IDS = [
+  PLAY_IDS.audioControls,
+  PLAY_IDS.audioMuteBtn,
+  PLAY_IDS.audioVolume,
+  PLAY_IDS.sfuOnlyOption,
+  PLAY_IDS.touchBar,
+  PLAY_IDS.touchA,
+  PLAY_IDS.touchB,
+  PLAY_IDS.touchZ,
+  PLAY_IDS.touchStart,
+  PLAY_IDS.cachedRomRow,
+] as const;
+
+/** Applies a pure `ShellViewModel` to the DOM using `setShown` only (zero inline styles). */
+export function applyShellView(doc: Document, view: ShellViewModel, debugUi: boolean): void {
+  for (const [id, shown] of Object.entries(view.shown)) {
+    setShown(doc.getElementById(id), shown);
+  }
+  for (const id of DEBUG_DIAGNOSTIC_IDS) {
+    setShown(
+      doc.getElementById(id),
+      debugUi && (id === PLAY_IDS.diagMeta ? view.screen === 'lobby' : view.screen === 'playing'),
+    );
+  }
+  for (const id of HIDDEN_DEFAULT_EXTRA_IDS) {
+    setShown(doc.getElementById(id), false);
+  }
+  const startBtn = doc.getElementById(PLAY_IDS.startBtn);
+  if (typeof HTMLButtonElement !== 'undefined' && startBtn instanceof HTMLButtonElement) {
+    startBtn.disabled = !view.startButton.enabled;
+    startBtn.textContent = view.startButton.label;
+  }
+}
+
+export interface ShellBinderOptions {
+  readonly doc: Document;
+  readonly localPid: string;
+  readonly soloRequested: boolean;
+  readonly debugUi: boolean;
+  readonly compatSupported?: boolean;
+  readonly onLeave?: () => void;
+}
+
+export interface ShellBinder {
+  getState(): ShellState;
+  dispatch(event: ShellEvent): ShellState;
+  setPreviewOverlayOpen(open: boolean): void;
+  noteBootRejected(attemptId: number | null): void;
+  noteOwnRom(ownRomHashed: boolean, latestView: RoomView | null): void;
+  syncFromRoomView(view: RoomView, ownRomHashed: boolean): void;
+  dispose(): void;
+}
+
+/** Wires `shell-machine.ts` state transitions and visibility onto the play-v2 DOM. */
+export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
+  const { doc, localPid, soloRequested, debugUi, compatSupported = true, onLeave } = opts;
+  // Solo mode still waits on the ROM picker overlay until a local ROM is supplied/booting starts.
+  let state = initShellState({ soloRequested: false, compatSupported });
+  let previewPhase: 'none' | 'loading' | 'playing' = 'none';
+  let previewOverlayOpen = false;
+  let previewMoreOpen = false;
+  let rejectedAttemptId: number | null = null;
+
+  const render = (): void => {
+    const view = shellView(state);
+    if (state.screen === 'lobby' && previewPhase !== 'none') {
+      const showingPreview = previewPhase === 'playing';
+      const shown = {
+        ...view.shown,
+        [PLAY_IDS.overlay]: showingPreview && previewOverlayOpen,
+        [PLAY_IDS.gameLoading]: previewPhase === 'loading',
+        [PLAY_IDS.game]: showingPreview && !previewOverlayOpen,
+        [PLAY_IDS.toolbar]: showingPreview,
+        [PLAY_IDS.moreDropdown]: showingPreview && previewMoreOpen,
+        [PLAY_IDS.toolbarEnd]: false,
+      };
+      applyShellView(doc, { ...view, screen: previewPhase, shown }, debugUi);
+      return;
+    }
+    applyShellView(doc, view, debugUi);
+  };
+
+  const resetPreview = (): void => {
+    previewPhase = 'none';
+    previewOverlayOpen = false;
+    previewMoreOpen = false;
+  };
+
+  const dispatch = (event: ShellEvent): ShellState => {
+    if (event.type === 'CORE_READY' && state.screen === 'lobby' && previewPhase !== 'none') {
+      previewPhase = 'playing';
+      render();
+      return state;
+    }
+    if (
+      event.type === 'TOGGLE_OVERLAY' &&
+      event.overlay === PLAY_IDS.moreDropdown &&
+      state.screen === 'lobby' &&
+      previewPhase === 'playing'
+    ) {
+      previewMoreOpen = !previewMoreOpen;
+      render();
+      return state;
+    }
+    if (event.type === 'RETURN_TO_LOBBY' || event.type === 'FATAL_ERROR') {
+      resetPreview();
+    }
+    const next = transitionShell(state, event);
+    state = next;
+    render();
+    return next;
+  };
+
+  const detach: Array<() => void> = [];
+  const listenClick = (id: string, fn: () => void): void => {
+    const el = doc.getElementById(id);
+    if (!el || typeof el.addEventListener !== 'function') return;
+    el.addEventListener('click', fn);
+    detach.push(() => el.removeEventListener('click', fn));
+  };
+
+  listenClick(PLAY_IDS.toolbarLeave, () => {
+    onLeave?.();
+  });
+  listenClick(PLAY_IDS.toolbarMore, () => {
+    dispatch({ type: 'TOGGLE_OVERLAY', overlay: PLAY_IDS.moreDropdown });
+  });
+
+  render();
+
+  const syncFromRoomView = (view: RoomView, ownRomHashed: boolean): void => {
+    const role: ShellRole =
+      view.roomOwnerId === localPid ? 'host' : view.seats.some((s) => s.pid === localPid) ? 'guest' : 'spectator';
+    const mode: ShellMode = view.mode === 'lockstep' ? 'classic' : view.mode;
+    const connected = view.seats.filter((s) => s.pid !== null && s.connected);
+    // Until Stage 2 wires the peer ROM-ready WS event, room-state leaves every peer `romReady: false`.
+    const anyPeerSignaledRom = connected.some((s) => s.romReady);
+    const readyCount = anyPeerSignaledRom
+      ? connected.filter((s) => s.romReady || (ownRomHashed && s.pid === localPid)).length
+      : ownRomHashed
+        ? connected.length
+        : 0;
+
+    let next = transitionShell(state, { type: 'SET_ROLE', role });
+    next = transitionShell(next, { type: 'SET_MODE', mode });
+    next = transitionShell(next, {
+      type: 'SET_ROSTER',
+      playerCount: connected.length,
+      readyCount,
+      ownRomHashed,
+      romSharing: false,
+    });
+    if (view.state !== 'playing' || (rejectedAttemptId !== null && view.attemptId !== rejectedAttemptId)) {
+      rejectedAttemptId = null;
+    }
+    if (view.state === 'playing') {
+      if (ownRomHashed && rejectedAttemptId === null) {
+        resetPreview();
+        if (next.screen === 'lobby') {
+          next = transitionShell(next, next.role === 'host' ? { type: 'START_CLICK' } : { type: 'MATCH_STARTED' });
+        }
+      }
+    } else if (next.screen === 'playing' || next.screen === 'loading') {
+      resetPreview();
+      next = transitionShell(next, { type: 'RETURN_TO_LOBBY' });
+    }
+    state = next;
+    render();
+  };
+
+  return {
+    getState: () => state,
+    dispatch,
+    setPreviewOverlayOpen(open: boolean): void {
+      if (state.screen !== 'lobby' || previewPhase !== 'playing') return;
+      previewOverlayOpen = open;
+      render();
+    },
+    noteBootRejected(attemptId: number | null): void {
+      rejectedAttemptId = attemptId;
+      resetPreview();
+      state = transitionShell(state, { type: 'RETURN_TO_LOBBY' });
+      render();
+    },
+    noteOwnRom(ownRomHashed: boolean, latestView: RoomView | null): void {
+      if (!ownRomHashed) return;
+      rejectedAttemptId = null;
+      if (latestView) {
+        if (latestView.state !== 'playing' && ownRomHashed && state.screen === 'lobby' && previewPhase === 'none') {
+          previewPhase = 'loading';
+          previewOverlayOpen = false;
+          previewMoreOpen = false;
+        }
+        syncFromRoomView(latestView, ownRomHashed);
+        return;
+      }
+      if (!soloRequested) {
+        if (state.screen === 'lobby' && previewPhase === 'none') {
+          resetPreview();
+          previewPhase = 'loading';
+          render();
+        }
+        return;
+      }
+      let next = transitionShell(state, {
+        type: 'SET_ROSTER',
+        playerCount: 1,
+        readyCount: 1,
+        ownRomHashed: true,
+        romSharing: false,
+      });
+      if (next.screen === 'lobby') {
+        next = transitionShell(next, { type: 'START_CLICK' });
+      }
+      state = next;
+      render();
+    },
+    syncFromRoomView,
+    dispose(): void {
+      for (const off of detach.splice(0)) off();
+    },
+  };
+}

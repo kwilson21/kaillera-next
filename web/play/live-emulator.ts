@@ -18,6 +18,8 @@ import { EngineSession } from './engine-session.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
+import { setShown } from './shell-binder.ts';
+import type { ShellEvent } from './shell-machine.ts';
 
 export interface LiveEmulatorOptions {
   readonly doc: Document;
@@ -31,11 +33,16 @@ export interface LiveEmulatorOptions {
   readonly soloRequested: boolean;
   readonly onStatus: (message: string) => void;
   readonly onCanvasReplaced?: (canvas: HTMLCanvasElement) => void;
+  readonly onShellEvent?: (event: ShellEvent) => void;
+  readonly onOwnRomHashed?: (hashed: boolean) => void;
+  readonly onPreviewToggle?: (overlayOpen: boolean) => void;
+  readonly onBootRejected?: (attemptId: number | null) => void;
 }
 
 export interface LiveEmulatorHandle {
   applyRoomView(view: RoomView): void;
   setAudioMuted(muted: boolean): void;
+  hasRom(): boolean;
   dispose(): void;
 }
 
@@ -73,15 +80,16 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   ];
 
   const audio = createAudioGraph(audioSab);
-  const setElVisible = (el: Element | null, visible: boolean): void => {
-    if (!(el instanceof HTMLElement)) return;
-    el.hidden = !visible;
-    el.classList?.toggle('hidden', !visible);
-  };
   const showOverlay = (): void => {
-    setElVisible(romOverlay, true);
-    setElVisible(gameScreen, false);
-    setElVisible(toolbar, false);
+    opts.onShellEvent?.({ type: 'RETURN_TO_LOBBY' });
+    setShown(romOverlay, true);
+    setShown(gameScreen, false);
+    setShown(toolbar, false);
+  };
+  const failBoot = (message: string): void => {
+    opts.onBootRejected?.(controller.getLatestView()?.attemptId ?? null);
+    showOverlay();
+    onStatus(message);
   };
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
@@ -102,9 +110,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
     switch (msg.kind) {
       case 'ready': {
-        setElVisible(romOverlay, false);
-        setElVisible(gameScreen, true);
-        setElVisible(toolbar, true);
+        opts.onShellEvent?.({ type: 'CORE_READY' });
+        setShown(romOverlay, false);
+        setShown(gameScreen, true);
+        setShown(toolbar, true);
         focusGame();
         runningText = describeRunning();
         onStatus(runningText);
@@ -139,8 +148,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       case 'error':
         // Fatal: the Worker stopped its loop. Bring the overlay (and its status line) back so the user sees why.
-        showOverlay();
-        onStatus(`Emulator error (${msg.code}): ${msg.message}`);
+        failBoot(`Emulator error (${msg.code}): ${msg.message}`);
         break;
       default:
         break;
@@ -156,8 +164,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       opts.onCanvasReplaced?.(canvas);
     },
     onWorkerError: (message) => {
-      showOverlay();
-      onStatus(`Core worker failed: ${message}`);
+      failBoot(`Core worker failed: ${message}`);
     },
   });
 
@@ -169,12 +176,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     ensureAudioStarted: () => audio.ensureStarted(),
     onSpectating: (attemptId) => {
+      opts.onBootRejected?.(attemptId);
       showOverlay();
       onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
     },
     onBootFailed: (message) => {
-      showOverlay();
-      onStatus(message);
+      failBoot(message);
     },
     onTornDown: () => {
       showOverlay();
@@ -238,6 +245,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onRom: (record) => {
       if (disposed) return; // a load that was still hashing/caching when the user left
       if (startMatchBtn) startMatchBtn.disabled = false;
+      opts.onOwnRomHashed?.(true);
       void session.setRom(record);
     },
   });
@@ -268,9 +276,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const onToggleRoom = (): void => {
     if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
     const nextOverlayVisible = Boolean(romOverlay.hidden);
-    setElVisible(romOverlay, nextOverlayVisible);
-    setElVisible(gameScreen, !nextOverlayVisible);
-    setElVisible(toolbar, true);
+    opts.onPreviewToggle?.(nextOverlayVisible);
+    setShown(romOverlay, nextOverlayVisible);
+    setShown(gameScreen, !nextOverlayVisible);
+    setShown(toolbar, true);
     if (!nextOverlayVisible) focusGame();
   };
   if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
@@ -292,10 +301,13 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       const isHost =
         (localPid !== null && localPid === view.roomOwnerId) ||
         (localSlot !== null && localSlot === view.matchHostSlot);
-      setElVisible(hostControls, isHost && view.state !== 'playing');
+      setShown(hostControls, isHost && view.state !== 'playing');
     },
     setAudioMuted(muted: boolean): void {
       audio.setMuted(muted);
+    },
+    hasRom(): boolean {
+      return session.getRom() !== null;
     },
     dispose(): void {
       disposed = true;
