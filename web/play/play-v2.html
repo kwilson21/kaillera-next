@@ -12,93 +12,223 @@
     <link rel="stylesheet" href="/play/play-v2.css" />
   </head>
   <body>
-    <!-- Full-viewport game canvas (exact original kaillera-next #game stage) -->
-    <div id="game" class="v2-game-stage">
-      <!-- Persistent stage: owns the canvas, which is replaced on every ROM/attempt boot; fullscreen targets THIS. -->
-      <div id="v2-stage" class="v2-stage">
-        <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
+    <div id="unsupported-browser" class="hidden" hidden role="dialog" aria-labelledby="unsupported-title">
+      <div class="ub-card">
+        <h1 id="unsupported-title">This browser can't run the game</h1>
+        <p id="unsupported-detail"></p>
+        <p class="ub-hint">Open this link in Safari or Chrome.</p>
+        <div class="ub-actions">
+          <button id="unsupported-copy" type="button">Copy link</button>
+          <button id="unsupported-watch" type="button" class="small-btn" hidden>or Watch instead</button>
+        </div>
       </div>
     </div>
-
-    <!-- Pre-game / Room overlay card (exact original #overlay + .overlay-card styling) -->
-    <div id="v2-rom-overlay" class="v2-overlay">
-      <div class="overlay-card" id="v2-rom-dropzone">
+    <div id="overlay">
+      <div class="overlay-card">
         <div class="card-header">
-          <h2>Room: <span id="v2-room-id">—</span></h2>
-          <button id="v2-copy-invite-btn" class="copy-btn" type="button" title="Invite players">Invite</button>
+          <h2>Room: <span id="room-display">—</span></h2>
+          <button id="copy-link" class="copy-btn" type="button" title="Invite players">Invite</button>
         </div>
-
-        <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
-          <div>
-            <strong>Desync detected.</strong>
-            <span id="v2-desync-detail">Gameplay continues until resync.</span>
+        <div id="room-notices">
+          <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
+            <div>
+              <strong>Desync detected.</strong>
+              <span id="v2-desync-detail">Gameplay continues until resync.</span>
+            </div>
+            <div class="v2-notice-actions">
+              <button id="v2-manual-resync-btn" class="small-btn" type="button">Resync</button>
+              <button id="v2-desync-dismiss-btn" class="small-btn" type="button">Dismiss</button>
+            </div>
           </div>
-          <div class="v2-notice-actions">
-            <button id="v2-manual-resync-btn" class="small-btn" type="button">Resync</button>
-            <button id="v2-desync-dismiss-btn" class="small-btn" type="button">Dismiss</button>
+          <div id="v2-match-save-banner" class="v2-notice" role="region" aria-label="Saved match return" hidden>
+            <div>
+              <strong>Recent match snapshot available.</strong>
+              <span id="v2-match-save-detail">Available within the 2-minute return window.</span>
+            </div>
+            <div class="v2-notice-actions">
+              <button id="v2-match-save-resume-btn" class="small-btn" type="button">Resume</button>
+              <button id="v2-match-save-discard-btn" class="small-btn" type="button">Discard</button>
+            </div>
           </div>
         </div>
-
-        <div id="v2-match-save-banner" class="v2-notice" role="region" aria-label="Saved match return" hidden>
-          <div>
-            <strong>Recent match snapshot available.</strong>
-            <span id="v2-match-save-detail">Available within the 2-minute return window.</span>
-          </div>
-          <div class="v2-notice-actions">
-            <button id="v2-match-save-resume-btn" class="small-btn" type="button">Resume</button>
-            <button id="v2-match-save-discard-btn" class="small-btn" type="button">Discard</button>
-          </div>
+        <p id="host-reload-notice" role="status" hidden></p>
+        <div class="card-section name-section">
+          <label for="player-name-input" class="name-label">Name:</label>
+          <input id="player-name-input" class="name-input" maxlength="24" autocomplete="off" spellcheck="false" />
         </div>
-
+        <p id="name-hint" class="name-hint" hidden>Pick a name so others in the room know it's you.</p>
         <div class="card-section">
-          <div class="v2-meta-row">
+          <div id="player-list" role="list" aria-label="Players">
+            <div class="player-slot" data-slot="0" role="listitem" aria-label="Player 1 slot">
+              <span class="slot-num" aria-hidden="true">P1</span>
+              <span class="name empty">Open</span>
+              <span class="rom-status" role="status" aria-live="polite"></span>
+              <button class="claim-slot-btn" data-slot="0" type="button" hidden>Join &middot; needs your ROM</button>
+              <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
+              <span class="device" role="img" aria-label="Device type" title="Device"></span>
+            </div>
+            <div class="player-slot" data-slot="1" role="listitem" aria-label="Player 2 slot">
+              <span class="slot-num" aria-hidden="true">P2</span>
+              <span class="name empty">Open</span>
+              <span class="rom-status" role="status" aria-live="polite"></span>
+              <button class="claim-slot-btn" data-slot="1" type="button" hidden>Join &middot; needs your ROM</button>
+              <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
+              <span class="device" role="img" aria-label="Device type" title="Device"></span>
+            </div>
+            <div class="player-slot" data-slot="2" role="listitem" aria-label="Player 3 slot">
+              <span class="slot-num" aria-hidden="true">P3</span>
+              <span class="name empty">Open</span>
+              <span class="rom-status" role="status" aria-live="polite"></span>
+              <button class="claim-slot-btn" data-slot="2" type="button" hidden>Join &middot; needs your ROM</button>
+              <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
+              <span class="device" role="img" aria-label="Device type" title="Device"></span>
+            </div>
+            <div class="player-slot" data-slot="3" role="listitem" aria-label="Player 4 slot">
+              <span class="slot-num" aria-hidden="true">P4</span>
+              <span class="name empty">Open</span>
+              <span class="rom-status" role="status" aria-live="polite"></span>
+              <button class="claim-slot-btn" data-slot="3" type="button" hidden>Join &middot; needs your ROM</button>
+              <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
+              <span class="device" role="img" aria-label="Device type" title="Device"></span>
+            </div>
+          </div>
+          <div id="spectator-list"></div>
+          <div id="v2-diag-meta" class="v2-meta-row" hidden>
             <span>Phase: <strong id="v2-phase">lobby</strong></span>
             <span>Mode: <strong id="v2-mode">rollback</strong></span>
             <span>Delay: <strong id="v2-delay-readout">0f</strong></span>
             <span>Attempt: <strong id="v2-attempt-id">0</strong></span>
             <span>Spectators: <strong id="v2-spectator-count">0</strong></span>
           </div>
-          <ul id="v2-seats-list" class="v2-seats-list" aria-label="Players"></ul>
         </div>
-
         <div class="card-section">
-          <label class="rom-drop v2-rom-drop-label">
-            <p>Tap or drop ROM file here</p>
-            <p class="rom-hint">.z64 / .n64 / .v64</p>
-            <p class="rom-hint rom-supported">
-              Supported: Super Smash Bros. (US), Smash Remix 2.0.0 (US), Smash Remix 2.0.1 (US)
-            </p>
-            <input id="v2-rom-file-input" type="file" accept=".z64,.n64,.v64" hidden />
-          </label>
-          <div class="v2-cached-row">
+          <div id="host-rom-info" class="host-rom-info pending" hidden aria-live="polite"></div>
+          <div id="rom-drop" class="rom-drop">
+            <label class="v2-rom-drop-label">
+              <p>Tap or drop ROM file here</p>
+              <p class="rom-hint">.z64 / .n64 / .v64 / .zip</p>
+              <p class="rom-hint rom-supported">
+                Supported: Super Smash Bros. (US), Smash Remix 2.0.0 (US), Smash Remix 2.0.1 (US)
+              </p>
+              <p id="rom-status" class="rom-status"></p>
+              <div id="rom-mismatch" class="rom-mismatch" hidden role="alert">
+                <span id="rom-mismatch-text"></span>
+                <button id="rom-mismatch-choose" class="small-btn" type="button">Choose another</button>
+              </div>
+              <input id="v2-rom-file-input" type="file" accept=".z64,.n64,.v64" hidden />
+            </label>
+          </div>
+          <div id="rom-library" hidden></div>
+          <div id="v2-cached-rom-row" class="v2-cached-row" hidden>
             <select id="v2-cached-rom-select" class="v2-select" aria-label="Saved ROMs"></select>
             <button id="v2-cached-rom-load-btn" class="small-btn" type="button" disabled>Load Saved</button>
           </div>
-        </div>
-
-        <div class="card-section">
-          <label class="v2-check-row">
-            <input type="checkbox" id="opt-neural-prediction" checked />
-            <span>Neural input prediction</span>
-          </label>
-          <p class="opt-hint">
-            Smoother online play in Smash 64 and Smash Remix Rollback by better guessing opponent inputs.
-          </p>
-
-          <details class="advanced-options">
-            <summary>Advanced</summary>
-            <div class="host-options-row">
-              <label for="v2-resync-mode">Resync:</label>
-              <select id="v2-resync-mode">
-                <option value="auto" selected>Auto (default)</option>
-                <option value="manual">Manual</option>
-                <option value="off">Off</option>
-              </select>
+          <div id="watch-instead-row" class="watch-instead-row" hidden>
+            <span>Don't have it?</span>
+            <button id="watch-instead-btn" class="small-btn" type="button">Watch instead</button>
+            <span class="watch-instead-hint">You stay in the room and see the game when it starts.</span>
+          </div>
+          <div id="rom-sharing-prompt" hidden>
+            <p class="rom-sharing-prompt-text">
+              Or accept ROM from host
+              <span class="rom-sharing-prompt-legal">
+                By accepting, you confirm you own a legal copy. Transferred directly from host.
+              </span>
+            </p>
+            <div class="rom-sharing-prompt-buttons">
+              <button id="rom-accept-btn" class="small-btn" type="button">Accept from Host</button>
             </div>
-            <div class="host-options-row">
-              <label for="v2-delay-select">Frame Delay:</label>
-              <select id="v2-delay-select">
-                <option value="auto" selected>Auto</option>
+          </div>
+          <div id="rom-transfer-progress" hidden>
+            <div class="rom-progress-bar-container">
+              <div id="rom-progress-bar" class="rom-progress-bar"></div>
+            </div>
+            <p id="rom-progress-text" class="rom-status">Waiting for ROM from host...</p>
+            <button id="rom-transfer-retry" class="small-btn" type="button" hidden>Retry</button>
+            <button id="rom-transfer-cancel" class="small-btn" type="button">Cancel</button>
+          </div>
+        </div>
+        <div class="card-section" id="gamepad-area">
+          <div id="gamepad-status">No controller detected</div>
+          <div id="gamepad-controls">
+            <button id="overlay-settings-btn" class="small-btn" type="button">Configure Controller</button>
+            <button id="switch2-connect-btn" class="small-btn" type="button" hidden>Connect Switch 2 Pro</button>
+          </div>
+          <div id="switch2-status" aria-live="polite" hidden></div>
+          <div id="remap-wizard" hidden>
+            <span id="remap-prompt"></span>
+            <span id="remap-progress"></span>
+            <button id="remap-back" class="small-btn" type="button" disabled>Back</button>
+            <button id="remap-skip" class="small-btn" type="button">Skip</button>
+            <button id="remap-cancel" class="small-btn" type="button">Cancel</button>
+          </div>
+        </div>
+        <div class="card-section" id="input-predictor-setting" hidden>
+          <label>
+            <input type="checkbox" id="opt-neural-prediction" checked aria-describedby="input-prediction-hint" />
+            Neural input prediction
+          </label>
+          <p class="opt-hint" id="input-prediction-hint">
+            Smoother online play in Smash 64 and Smash Remix Rollback by better guessing opponent inputs. Uncheck to use
+            basic prediction.
+          </p>
+        </div>
+        <div class="card-section capture-options">
+          <label><input type="checkbox" id="opt-diagnostic-images" /> Share gameplay images for diagnostics</label>
+          <p class="opt-hint">
+            Game canvas only, not your desktop. Off stops new image uploads, including live-preview frames; basic
+            diagnostics and gameplay video continue. Room listing is a separate choice.
+            <a href="/privacy" target="_blank" rel="noopener">Privacy notice</a>
+          </p>
+          <p id="diagnostic-images-status" class="opt-hint" role="status" hidden></p>
+          <button type="button" id="training-consent-setting" class="small-btn" hidden>Share match inputs…</button>
+          <p id="training-consent-status" class="opt-hint" role="status" hidden></p>
+        </div>
+        <div class="card-section" id="host-controls" hidden>
+          <div class="host-options-row">
+            <label for="mode-select" class="mode-label">Mode:</label>
+            <select id="mode-select">
+              <option value="rollback">Rollback</option>
+              <option value="classic">Classic</option>
+              <option value="streaming">Streaming</option>
+            </select>
+          </div>
+          <div class="host-options-row" id="listed-row">
+            <label>
+              <input type="checkbox" id="opt-listed" /> List this room on the front page
+              <span class="opt-hint">(shows a live preview)</span>
+            </label>
+          </div>
+          <details class="advanced-options">
+            <summary>Advanced <span class="summary-status"></span></summary>
+            <div id="rollback-options">
+              <div class="host-options-row">
+                <label for="opt-resync">Resync:</label>
+                <select id="opt-resync">
+                  <option value="auto" selected>Auto (default)</option>
+                  <option value="manual">Manual</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+            </div>
+            <div id="rom-sharing-options" class="host-options-row">
+              <label><input type="checkbox" id="opt-rom-sharing" disabled /> Share ROM with players</label>
+            </div>
+            <p id="rom-sharing-disclaimer" class="opt-hint rom-sharing-disclaimer" hidden>
+              By sharing, you confirm you have the legal right to distribute this file. Recipients must own a legal copy
+              of this game.
+            </p>
+            <div class="host-options-row" id="early-video-option">
+              <label>
+                <input type="checkbox" id="opt-early-video" aria-describedby="early-video-hint" />
+                Faster rendering (experimental)
+              </label>
+              <p class="opt-hint" id="early-video-hint">Shows newer frames sooner on this device.</p>
+            </div>
+            <div class="host-options-row" id="delay-picker">
+              <label>Frame Delay:</label>
+              <label><input type="checkbox" id="delay-auto" checked /> Auto</label>
+              <select id="delay-select" disabled>
                 <option value="1">1</option>
                 <option value="2">2</option>
                 <option value="3">3</option>
@@ -112,54 +242,233 @@
                 <option value="11">11</option>
                 <option value="12">12</option>
               </select>
+              <span id="delay-effective" class="opt-hint"></span>
             </div>
-            <div class="host-options-row">
-              <label class="v2-check-row">
-                <input type="checkbox" id="opt-sfu-only" />
-                <span>Private IP (SFU-only)</span>
-              </label>
-            </div>
-            <div class="host-options-row">
-              <label class="v2-check-row">
-                <input type="checkbox" id="opt-diagnostic-images" />
-                <span>Share gameplay images for diagnostics</span>
-              </label>
+            <div class="host-options-row" id="v2-sfu-only-option" hidden>
+              <label><input type="checkbox" id="opt-sfu-only" /> Private IP (SFU-only)</label>
             </div>
           </details>
-
-          <p class="opt-hint v2-controls-hint">
-            Controls: WASD / Arrows (Stick) · Z/K (A) · X/J (B) · Enter (Start) · Shift/U (Z) · Q/E (L/R) · T/G/F/H (C)
-            · Gamepad supported
-          </p>
+          <button id="start-btn" type="button" disabled>Start Game (need 2+)</button>
         </div>
-
-        <button id="v2-start-match-btn" class="v2-start-btn" type="button" disabled>Start Game</button>
-        <p id="v2-status-line" class="rom-status">Ready.</p>
+        <p id="classic-mode-hint" class="opt-hint" role="status" hidden>
+          <strong>Classic</strong> brings back the original Kaillera feel. Every frame waits for all players’ inputs, so
+          there’s no rollback. Slower connections can add input delay.
+        </p>
+        <div class="card-section" id="player-controls" hidden>
+          <details class="advanced-options">
+            <summary>Advanced <span class="summary-status"></span></summary>
+          </details>
+        </div>
+        <p id="guest-status" hidden>Waiting for players...</p>
+        <div id="engine-status" class="rom-status">Ready.</div>
+        <button id="leave-btn" type="button">Leave</button>
+        <div class="overlay-footer">
+          <a href="https://github.com/kwilson21/kaillera-next" target="_blank" rel="noopener" class="footer-link">
+            <svg class="footer-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.865 8.17 6.839 9.49.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.604-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.464-1.11-1.464-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.831.092-.646.35-1.086.636-1.336-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0 1 12 6.836a9.59 9.59 0 0 1 2.504.337c1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.167 22 16.418 22 12c0-5.523-4.477-10-10-10Z"
+              />
+            </svg>
+            GitHub
+          </a>
+          <span class="footer-dot">&middot;</span>
+          <a href="https://ko-fi.com/kazonwilson" target="_blank" rel="noopener" class="footer-link">
+            <svg class="footer-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M5 12V7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v5a5 5 0 0 1-5 5H10a5 5 0 0 1-5-5Z"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+              <path
+                d="M17 7h1.5A2.5 2.5 0 0 1 21 9.5v0a2.5 2.5 0 0 1-2.5 2.5H17"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+              <path
+                d="M10.5 8.5c-.4-.6-1.2-.8-1.7-.3-.6.5-.6 1.4 0 2l1.7 1.6 1.7-1.6c.6-.6.6-1.5 0-2-.5-.5-1.3-.3-1.7.3Z"
+                fill="currentColor"
+              />
+            </svg>
+            Support
+          </a>
+          <span class="footer-dot">&middot;</span>
+          <span
+            id="kn-about"
+            class="footer-link v2-clickable"
+            role="button"
+            tabindex="0"
+            aria-label="About kaillera-next"
+            >About</span
+          >
+          <span class="footer-dot">&middot;</span>
+          <span id="kn-version" class="footer-link v2-clickable" title="View changelog"></span>
+        </div>
       </div>
     </div>
-
-    <!-- Original-style compact in-flow toolbar below canvas -->
-    <div id="toolbar" class="v2-toolbar">
-      <a class="small-btn v2-toolbar-link" href="/lobby/lobby-v2.html">Lobby</a>
-      <button id="v2-audio-mute-btn" class="small-btn" type="button" aria-pressed="false">Mute Audio</button>
-      <label class="v2-vol-wrap">
-        <span>Vol</span>
-        <input id="v2-audio-volume" type="range" min="0" max="1" step="0.05" value="0.8" />
-      </label>
-      <button id="v2-room-btn" class="small-btn" type="button" aria-controls="v2-rom-overlay">Room</button>
-      <button id="v2-audio-flush-btn" class="small-btn" type="button">Flush Audio</button>
-      <span id="v2-perf-readout" class="v2-perf-readout">Idle</span>
-      <button id="v2-leave-btn" class="small-btn" type="button">Leave Room</button>
+    <dialog id="host-return-dialog" aria-labelledby="host-return-title" aria-describedby="host-return-help">
+      <h2 id="host-return-title">Your hosted room</h2>
+      <p id="host-return-help">
+        This browser hosted this room. A new tab can restore your host controls after the original tab disconnects.
+      </p>
+      <p role="status"></p>
+      <p role="timer" hidden></p>
+      <form method="dialog">
+        <button value="host" hidden>Return as host</button>
+        <button value="guest" hidden>Join separately</button>
+        <button value="back">Back to lobby</button>
+      </form>
+    </dialog>
+    <dialog id="host-leave-dialog" aria-labelledby="host-leave-title" aria-describedby="host-leave-help">
+      <h2 id="host-leave-title">Leave this game?</h2>
+      <p id="host-leave-help">Leaving gives up your place as host.</p>
+      <form method="dialog">
+        <button type="submit">Stay in game</button>
+        <button type="button" id="confirm-host-leave">Leave room</button>
+      </form>
+    </dialog>
+    <dialog
+      id="training-consent-dialog"
+      aria-labelledby="training-consent-title"
+      aria-describedby="training-consent-help"
+    >
+      <h2 id="training-consent-title">Help improve Rollback input prediction?</h2>
+      <p id="training-consent-help">
+        Share button presses, stick movements, and timing from eligible Smash 64 and Smash Remix Rollback matches to
+        help train and test input prediction. You can stop sharing in the game menu.
+        <a href="/privacy" target="_blank" rel="noopener">Privacy notice</a>
+      </p>
+      <form method="dialog">
+        <button value="share">Share match inputs</button>
+        <button value="decline">Play without sharing</button>
+      </form>
+    </dialog>
+    <div id="toolbar" class="hidden" hidden role="toolbar" aria-label="Game controls">
+      <span id="toolbar-room"></span>
+      <span id="toolbar-status" aria-live="polite"></span>
+      <span id="v2-audio-controls" class="v2-audio-controls" hidden>
+        <button id="v2-audio-mute-btn" class="small-btn" type="button" aria-pressed="false" hidden>Mute Audio</button>
+        <label class="v2-vol-wrap">
+          <span>Vol</span>
+          <input id="v2-audio-volume" type="range" min="0" max="1" step="0.05" value="0.8" hidden />
+        </label>
+      </span>
+      <button id="v2-audio-flush-btn" class="small-btn" type="button" hidden>Flush Audio</button>
+      <span id="v2-perf-readout" class="v2-perf-readout" hidden>Idle</span>
+      <div class="toolbar-spacer"></div>
+      <button id="v2-room-btn" class="small-btn" type="button" aria-controls="overlay">Room</button>
+      <button id="toolbar-leave" type="button">Leave</button>
+      <div id="more-wrapper">
+        <button
+          id="toolbar-more"
+          class="toolbar-toggle"
+          type="button"
+          title="More options"
+          aria-label="More options"
+          aria-haspopup="true"
+          aria-expanded="false"
+        >
+          &#x22EF;
+        </button>
+        <div id="more-dropdown" class="more-dropdown hidden" hidden role="menu">
+          <div id="invite-submenu" class="more-submenu">
+            <div class="more-submenu-label">Invite</div>
+            <button id="share-play" class="more-option" type="button" role="menuitem">Play Link</button>
+            <button id="share-watch" class="more-option" type="button" role="menuitem">Watch Link</button>
+          </div>
+          <button id="toolbar-info" class="more-option" type="button" role="menuitem">Info</button>
+          <button id="toolbar-reset-combo" class="more-option" type="button" role="menuitem">Reset paused game</button>
+          <button id="toolbar-remap" class="more-option" type="button" role="menuitem">Remap</button>
+          <button id="toolbar-settings" class="more-option" type="button" role="menuitem">Controller Settings</button>
+          <button
+            id="toolbar-diagnostic-images"
+            class="more-option"
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked="false"
+          >
+            Diagnostic images: Off
+          </button>
+          <button id="toolbar-training-consent" class="more-option" type="button" role="menuitem" hidden>
+            Stop sharing match inputs
+          </button>
+          <a href="/privacy" target="_blank" rel="noopener" class="more-option" role="menuitem">Privacy notice</a>
+          <button id="toolbar-logs" class="more-option" type="button" role="menuitem" hidden>Dump Logs</button>
+          <button id="toolbar-end" class="more-option more-end" type="button" role="menuitem" hidden>End Game</button>
+        </div>
+      </div>
     </div>
-
-    <!-- Touch buttons on coarse/mobile viewports -->
-    <div class="v2-touch-bar" aria-label="Touch buttons">
-      <button id="v2-touch-a" class="small-btn" type="button">A</button>
-      <button id="v2-touch-b" class="small-btn" type="button">B</button>
-      <button id="v2-touch-z" class="small-btn" type="button">Z</button>
-      <button id="v2-touch-start" class="small-btn" type="button">Start</button>
+    <div id="ingame-remap" class="hidden" hidden>
+      <div class="ingame-remap-card">
+        <div id="ingame-remap-prompt"></div>
+        <div id="ingame-remap-progress"></div>
+        <div class="ingame-remap-buttons">
+          <button id="ingame-remap-back" class="small-btn" type="button" disabled>Back</button>
+          <button id="ingame-remap-skip" class="small-btn" type="button">Skip</button>
+          <button id="ingame-remap-cancel" class="small-btn" type="button">Cancel</button>
+        </div>
+      </div>
     </div>
-
+    <div id="info-overlay" class="hidden" hidden>
+      <div id="info-header"></div>
+      <div id="info-stats"></div>
+      <div id="info-peers"></div>
+      <button id="dump-logs-btn" class="v2-dump-logs-btn" type="button" hidden>Dump Logs</button>
+    </div>
+    <div id="gamepad-indicator" class="hidden" hidden>Gamepad connected</div>
+    <div id="unmute-banner" class="hidden" hidden>Tap to unmute</div>
+    <div id="play-notices">
+      <div id="host-wait-banner" hidden>
+        <span role="status">The host disconnected. Waiting for them to return.</span>
+        <span role="timer" aria-label="Time left for the host to return"></span>
+      </div>
+      <div id="reconnecting-banner" class="hidden" hidden role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="reconnecting-text"></span>
+      </div>
+      <div id="match-recovery-banner" role="status" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="match-recovery-text"></span>
+      </div>
+      <div id="floating-notices">
+        <div id="toast-container"></div>
+      </div>
+    </div>
+    <div id="notice-announcer" role="status"></div>
+    <div id="error-msg" class="hidden" hidden>
+      <div class="error-card"></div>
+    </div>
+    <div id="game" class="v2-game-stage hidden" hidden>
+      <div id="v2-stage" class="v2-stage">
+        <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
+      </div>
+    </div>
+    <div id="game-loading" class="hidden" hidden>
+      <div class="game-loading-content">
+        <svg class="ms-boot" id="ms-boot" viewBox="0 0 48 32" aria-hidden="true">
+          <rect class="outline" data-slot="0" x="6" y="6" width="5" height="20" rx="2.2" />
+          <rect class="outline" data-slot="1" x="16" y="6" width="5" height="20" rx="2.2" />
+          <rect class="outline" data-slot="2" x="26" y="6" width="5" height="20" rx="2.2" />
+          <rect class="outline" data-slot="3" x="36" y="6" width="5" height="20" rx="2.2" />
+          <rect class="fill f1" data-slot="0" x="6" y="6" width="5" height="20" rx="2.2" />
+          <rect class="fill f2" data-slot="1" x="16" y="6" width="5" height="20" rx="2.2" />
+          <rect class="fill f3" data-slot="2" x="26" y="6" width="5" height="20" rx="2.2" />
+          <rect class="fill f4" data-slot="3" x="36" y="6" width="5" height="20" rx="2.2" />
+        </svg>
+        <span id="game-loading-text">Loading...</span>
+      </div>
+    </div>
+    <div id="gesture-prompt" class="hidden" hidden>
+      <div class="gesture-prompt-content">
+        <div class="gesture-prompt-icon"></div>
+        <span class="gesture-prompt-text">Tap to start</span>
+      </div>
+    </div>
+    <div id="v2-touch-bar" class="v2-touch-bar" aria-label="Touch buttons" hidden>
+      <button id="v2-touch-a" class="small-btn" type="button" hidden>A</button>
+      <button id="v2-touch-b" class="small-btn" type="button" hidden>B</button>
+      <button id="v2-touch-z" class="small-btn" type="button" hidden>Z</button>
+      <button id="v2-touch-start" class="small-btn" type="button" hidden>Start</button>
+    </div>
     <script type="module" src="/static/dist/v2-play.js"></script>
   </body>
 </html>

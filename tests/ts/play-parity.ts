@@ -13,7 +13,7 @@ export interface RemovedId {
   readonly reason: string;
 }
 
-export type ExtraIdCategory = 'architectural' | 'debug-diagnostic' | 'owner-gated-product';
+export type ExtraIdCategory = 'architectural' | 'debug-diagnostic' | 'owner-gated-product' | 'to-be-replaced';
 
 export interface AllowedExtraId {
   readonly id: string;
@@ -242,4 +242,15 @@ export function collectIds(html: string): string[] {
     const id = t.attrs.get('id');
     return id === undefined ? [] : [id];
   });
+}
+
+/** Extracts `#id` selectors from CSS selector headers (outside comments and `{ ... }` declaration blocks). */
+export function collectCssIdSelectors(css: string): string[] {
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const withoutDecls = withoutComments.replace(/\{[^{}]*\}/g, '{');
+  const ids = new Set<string>();
+  for (const m of withoutDecls.matchAll(/#([a-zA-Z][\w-]*)/g)) {
+    if (m[1]) ids.add(m[1]);
+  }
+  return [...ids];
 }

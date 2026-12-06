@@ -36,28 +36,12 @@
   background: #000;
 }
 
-.v2-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-  background: rgba(14, 18, 24, 0.92);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  overflow-y: auto;
-}
-
-.v2-overlay[hidden] {
-  display: none;
-}
-
 .v2-rom-drop-label {
   display: block;
   cursor: pointer;
 }
 
-.v2-drop-active .rom-drop {
+.v2-drop-active {
   border-color: var(--accent);
 }
 
@@ -84,56 +68,11 @@
   gap: 10px;
   font-size: 12px;
   color: var(--muted);
-  margin-bottom: 8px;
+  margin-top: 8px;
 }
 
 .v2-meta-row strong {
   color: var(--text);
-}
-
-.v2-seats-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.v2-seat-item {
-  font-size: 13px;
-  padding: 6px 8px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-}
-
-.v2-check-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.v2-controls-hint {
-  margin-top: 8px;
-}
-
-.v2-start-btn {
-  width: 100%;
-  margin-top: 10px;
-  padding: 10px 14px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius);
-  background: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.v2-start-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 .v2-notice {
@@ -158,23 +97,10 @@
   gap: 6px;
 }
 
-.v2-toolbar {
-  width: 100%;
-  order: 2;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--bg2);
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-}
-
-.v2-toolbar-link {
-  text-decoration: none;
+.v2-audio-controls {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
 }
 
 .v2-vol-wrap {
@@ -185,15 +111,29 @@
 }
 
 .v2-perf-readout {
-  margin-left: auto;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.v2-clickable {
+  cursor: pointer;
+}
+
+.v2-dump-logs-btn {
+  margin-top: 8px;
+  padding: 4px 10px;
+  font-size: 13px;
+  cursor: pointer;
+  background: #444;
+  color: #ccc;
+  border: 1px solid #666;
+  border-radius: 4px;
 }
 
 .v2-touch-bar {
   display: none;
   width: 100%;
-  order: 3;
+  order: 11;
   gap: 6px;
   padding: 6px 10px;
   background: var(--bg);

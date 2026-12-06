@@ -1,43 +1,52 @@
 /**
  * Single source of truth for Play page DOM element IDs.
  *
- * Stage 1 Slice 2B-i centralizes today's `v2-*` IDs here so Slice 2B-ii can flip them to
- * production `/static/play.css` IDs in one place without hunting string literals across modules.
+ * Production `/static/play.css` IDs sit alongside classified v2 extras (`architectural`,
+ * `debug-diagnostic`, `owner-gated-product`, `to-be-replaced`).
  */
 export const PLAY_IDS = {
   // Stage & canvas
+  game: 'game',
+  toolbar: 'toolbar',
   stage: 'v2-stage',
   playCanvas: 'v2-play-canvas',
 
   // Overlay & room controls
-  romOverlay: 'v2-rom-overlay',
-  romDropzone: 'v2-rom-dropzone',
-  roomId: 'v2-room-id',
-  copyInviteBtn: 'v2-copy-invite-btn',
-  startMatchBtn: 'v2-start-match-btn',
-  leaveBtn: 'v2-leave-btn',
+  overlay: 'overlay',
+  romDrop: 'rom-drop',
+  roomDisplay: 'room-display',
+  copyLink: 'copy-link',
+  hostControls: 'host-controls',
+  startBtn: 'start-btn',
+  leaveBtn: 'leave-btn',
   roomBtn: 'v2-room-btn',
-  statusLine: 'v2-status-line',
+  engineStatus: 'engine-status',
 
   // Room meta & seats
+  diagMeta: 'v2-diag-meta',
   phase: 'v2-phase',
   mode: 'v2-mode',
   delayReadout: 'v2-delay-readout',
   attemptId: 'v2-attempt-id',
   spectatorCount: 'v2-spectator-count',
-  seatsList: 'v2-seats-list',
+  playerList: 'player-list',
 
   // ROM picker & library
   romFileInput: 'v2-rom-file-input',
+  cachedRomRow: 'v2-cached-rom-row',
   cachedRomSelect: 'v2-cached-rom-select',
   cachedRomLoadBtn: 'v2-cached-rom-load-btn',
 
   // Match options & toolbar
-  delaySelect: 'v2-delay-select',
+  delayAuto: 'delay-auto',
+  delaySelect: 'delay-select',
+  audioControls: 'v2-audio-controls',
   audioMuteBtn: 'v2-audio-mute-btn',
   audioVolume: 'v2-audio-volume',
   audioFlushBtn: 'v2-audio-flush-btn',
   perfReadout: 'v2-perf-readout',
+  sfuOnlyOption: 'v2-sfu-only-option',
+  optSfuOnly: 'opt-sfu-only',
 
   // Banners (desync + 2-minute match-return)
   desyncBanner: 'v2-desync-banner',
@@ -50,6 +59,7 @@ export const PLAY_IDS = {
   matchSaveDiscardBtn: 'v2-match-save-discard-btn',
 
   // Mobile touch buttons
+  touchBar: 'v2-touch-bar',
   touchA: 'v2-touch-a',
   touchB: 'v2-touch-b',
   touchZ: 'v2-touch-z',
