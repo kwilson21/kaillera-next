@@ -27,9 +27,12 @@ function truncateCleanly(text: string, maxLen: number): string {
 
 function sanitizeWithoutFallback(raw: string | null | undefined): string {
   if (raw === null || raw === undefined) return '';
-  const nfkc = raw.normalize('NFKC');
-  const stripped = stripControlFormatAndAngles(nfkc);
-  const collapsed = stripped.replace(/\s+/g, ' ').trim();
+  // Strip Cc/Cf/Cs before NFKC so format chars (e.g. ZWSP in `e\u200b\u0301`) cannot block NFC composition,
+  // then strip again after NFKC so fullwidth angle brackets (`＜＞`) or compatibility expansions cannot survive.
+  const preStripped = stripControlFormatAndAngles(raw);
+  const nfkc = preStripped.normalize('NFKC');
+  const postStripped = stripControlFormatAndAngles(nfkc);
+  const collapsed = postStripped.replace(/\s+/g, ' ').trim();
   return truncateCleanly(collapsed, PLAYER_NAME_MAX_LENGTH);
 }
 
