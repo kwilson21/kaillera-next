@@ -1609,6 +1609,8 @@ const chromiumBrowser = async () =>
     args: [
       ...(CHROMIUM_GPU ? ['--enable-gpu'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
       '--autoplay-policy=no-user-gesture-required',
+      // Keep loopback ICE independent of macOS Local Network mDNS multicast permissions/daemons.
+      '--disable-features=WebRtcHideLocalIpsWithMdns',
     ],
   }));
 let _webkitBrowser = null;
@@ -2374,6 +2376,7 @@ if (START_LOST) {
 // (stand-in clock) didn't recover boot on its own.
 const t0 = Date.now();
 let guestBootTaps = 0;
+let bothReady = false;
 while (Date.now() - t0 < 60000) {
   for (const p of [host, guest]) {
     const v = await p.locator('#gesture-prompt:not(.hidden)').count();
@@ -2396,8 +2399,32 @@ while (Date.now() - t0 < 60000) {
       ),
     ),
   );
-  if (ready[0] && ready[1]) break;
+  if (ready[0] && ready[1]) {
+    bothReady = true;
+    break;
+  }
   await host.waitForTimeout(500);
+}
+if (!bothReady) {
+  const diag = await Promise.all(
+    [
+      ['host', host],
+      ['guest', guest],
+    ].map(([role, p]) =>
+      p.evaluate(
+        (r) => ({
+          role: r,
+          currentFrame: window.NetplayRollback?.getHudCounters?.()?.currentFrame ?? null,
+          hasEjs: !!window.EJS_emulator,
+          hasGameManager: !!window.EJS_emulator?.gameManager,
+          hasModule: !!window.EJS_emulator?.gameManager?.Module,
+          events: (window.__knEvents ?? []).slice(-10),
+        }),
+        role,
+      ),
+    ),
+  );
+  throw new Error(`Emulator boot readiness timed out after 60000ms: ${JSON.stringify(diag)}`);
 }
 
 if (FORCE_DELAY !== null) {
