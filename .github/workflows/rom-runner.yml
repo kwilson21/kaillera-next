@@ -61,6 +61,18 @@ jobs:
             echo "::error::KN_ROM is missing or unreadable on Mac ROM runner (K4 forbids silent skips)."
             exit 1
           fi
+      - name: Disk preflight and Playwright browser path (fail fast, never a silent pass)
+        run: |
+          avail_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+          echo "Free space on the runner volume: $((avail_kb / 1024 / 1024)) GiB"
+          df -h "$HOME" "$RUNNER_TEMP" || true
+          if [ "$avail_kb" -lt 5242880 ]; then
+            echo "::error::Mac ROM runner has under 5 GiB free ($((avail_kb / 1024 / 1024)) GiB). Free disk space and re-run; this is a failure, not a pass (K4)."
+            exit 1
+          fi
+          # macOS can evict ~/Library/Caches under disk pressure. Keep the browsers out of it so a
+          # run cannot lose its Chromium between the two verification steps.
+          echo "PLAYWRIGHT_BROWSERS_PATH=$HOME/.kn-playwright-browsers" >> "$GITHUB_ENV"
       - name: Install locked Node & Python deps and build bundles
         run: |
           npm ci --ignore-scripts
@@ -83,6 +95,32 @@ jobs:
         run: JITTER=20 node tests/rb-two-player.mjs
       - name: K4 negative-control mutant (DESYNC_GUEST=1 must detect injected RDRAM corruption)
         run: JITTER=20 DESYNC_GUEST=1 node tests/rb-two-player.mjs
+      - name: Runner diagnostics on failure (v1 server log, load, memory, browsers)
+        if: failure()
+        continue-on-error: true
+        run: |
+          # Evidence for the owner: the harness failure alone ("gameManager" undefined) does not say
+          # whether the emulator page never loaded, the server never answered, or the Mac was starved.
+          echo "::group::v1 server log (last 300 lines)"
+          tail -n 300 "$RUNNER_TEMP/server.log" || true
+          echo "::endgroup::"
+          echo "::group::load, memory, thermal, power"
+          uptime || true
+          vm_stat || true
+          sysctl vm.swapusage || true
+          memory_pressure -Q || true
+          pmset -g therm || true
+          pmset -g batt || true
+          echo "::endgroup::"
+          echo "::group::heaviest processes by CPU (names only)"
+          ps -axo pid,etime,pcpu,pmem,rss,comm -r | head -n 25 || true
+          echo "::endgroup::"
+          echo "::group::Playwright browsers"
+          ls -la "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}" || true
+          echo "::endgroup::"
+      - name: Report free disk after the run
+        if: always()
+        run: df -h "$HOME" || true
 
   # Always-reporting gate job required by GitHub branch ruleset:
   # - Passes when netplay paths were untouched.
