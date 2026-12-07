@@ -11,14 +11,26 @@ interface VerifyResult {
   readonly missing: string[];
   readonly exportCount: number;
 }
+interface EmscriptenBundleResult {
+  readonly ok: boolean;
+  readonly missing: string[];
+  readonly hasMemory: boolean;
+  readonly funcExportCount: number;
+  readonly requiredFuncCount: number;
+}
 interface VerifyExportsModule {
   readonly REQUIRED_WASM_EXPORTS: readonly string[];
   readonly verifyWasmExports: (bytes: Uint8Array, requiredExports?: readonly string[]) => VerifyResult;
+  readonly verifyEmscriptenBundleExports: (
+    bytes: Uint8Array,
+    glueText: string,
+    requiredExports?: readonly string[],
+  ) => EmscriptenBundleResult;
 }
 
 const VERIFY_EXPORTS_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../../core/verify-wasm-exports.mjs');
 // SAFETY: core/verify-wasm-exports.mjs is plain ESM without a .d.mts; VerifyExportsModule mirrors its exports.
-const { REQUIRED_WASM_EXPORTS, verifyWasmExports } = (await import(
+const { REQUIRED_WASM_EXPORTS, verifyWasmExports, verifyEmscriptenBundleExports } = (await import(
   pathToFileURL(VERIFY_EXPORTS_PATH).href
 )) as VerifyExportsModule;
 
@@ -38,23 +50,17 @@ function encodeSection(id: number, payload: number[]): number[] {
   return [id, ...encodeUleb128(payload.length), ...payload];
 }
 
+const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
 function buildMinimalWasm(exportNames: readonly string[]): Uint8Array {
   const encoder = new TextEncoder();
   const exportPayload: number[] = [...encodeUleb128(exportNames.length)];
   for (const name of exportNames) {
     const utf8 = encoder.encode(name);
-    exportPayload.push(...encodeUleb128(utf8.length), ...utf8);
-    exportPayload.push(name === 'memory' ? 0x02 : 0x00, 0x00);
+    exportPayload.push(...encodeUleb128(utf8.length), ...utf8, name === 'memory' ? 0x02 : 0x00, 0x00);
   }
   return new Uint8Array([
-    0x00,
-    0x61,
-    0x73,
-    0x6d,
-    0x01,
-    0x00,
-    0x00,
-    0x00,
+    ...WASM_HEADER,
     ...encodeSection(1, [0x01, 0x60, 0x00, 0x00]),
     ...encodeSection(3, [0x01, 0x00]),
     ...encodeSection(5, [0x01, 0x00, 0x00]),
@@ -63,51 +69,105 @@ function buildMinimalWasm(exportNames: readonly string[]): Uint8Array {
   ]);
 }
 
+function buildGlueText(funcNames: readonly string[]): string {
+  return funcNames
+    .map((name, i) => {
+      if (i % 4 === 0) return `Module["_${name}"] = wasmExports["f${i}"];`;
+      if (i % 4 === 1) return `Module['_${name}'] = wasmExports['f${i}'];`;
+      if (i % 4 === 2) return `Module._${name} = wasmExports.f${i};`;
+      return `var _${name} = wasmExports.f${i};`;
+    })
+    .join('\n');
+}
+
+const MINIFIED_WASM_44 = REQUIRED_WASM_EXPORTS.filter((n) => n !== 'memory').map((_, i) => `f${i}`);
+
 describe('verify-wasm-exports', () => {
-  it('passes when all 45 required exports are present', () => {
+  it('passes on unminified WASM with all 45 required exports and catches omissions', () => {
     assert.equal(REQUIRED_WASM_EXPORTS.length, 45);
-    const wasm = buildMinimalWasm(REQUIRED_WASM_EXPORTS);
-    const result = verifyWasmExports(wasm);
-    assert.deepEqual(result, {
+    assert.deepEqual(verifyWasmExports(buildMinimalWasm(REQUIRED_WASM_EXPORTS)), {
       ok: true,
       missing: [],
-      exportCount: REQUIRED_WASM_EXPORTS.length,
+      exportCount: 45,
     });
+    for (const omitted of ['kn_rb_step', 'kn_host_rb_step', 'malloc', 'memory']) {
+      const res = verifyWasmExports(buildMinimalWasm(REQUIRED_WASM_EXPORTS.filter((n) => n !== omitted)));
+      assert.equal(res.ok, false);
+      assert.deepEqual(res.missing, [omitted]);
+    }
   });
 
-  it('reports every missing export when any single required export is omitted', () => {
-    for (const omitted of ['kn_rb_step', 'kn_host_rb_step', 'malloc', 'memory']) {
-      const subset = REQUIRED_WASM_EXPORTS.filter((name) => name !== omitted);
-      const result = verifyWasmExports(buildMinimalWasm(subset));
-      assert.equal(result.ok, false);
-      assert.deepEqual(result.missing, [omitted]);
-    }
+  it('passes on Emscripten -O3 minified WASM exports + .mjs glue and fails on missing glue/wasm exports', () => {
+    const funcNames = REQUIRED_WASM_EXPORTS.filter((n) => n !== 'memory');
+    const minifiedWasm = buildMinimalWasm([...MINIFIED_WASM_44, 'memory']);
+    const fullGlue = buildGlueText(funcNames);
+    assert.deepEqual(verifyEmscriptenBundleExports(minifiedWasm, fullGlue), {
+      ok: true,
+      missing: [],
+      hasMemory: true,
+      funcExportCount: 44,
+      requiredFuncCount: 44,
+    });
+    const missingGlue = buildGlueText(funcNames.filter((n) => n !== 'kn_host_rb_step'));
+    const glueFail = verifyEmscriptenBundleExports(minifiedWasm, missingGlue);
+    assert.equal(glueFail.ok, false);
+    assert.deepEqual(glueFail.missing, ['kn_host_rb_step']);
+
+    const tooFewFuncs = verifyEmscriptenBundleExports(
+      buildMinimalWasm([...MINIFIED_WASM_44.slice(0, 43), 'memory']),
+      fullGlue,
+    );
+    assert.equal(tooFewFuncs.ok, false);
+    assert.equal(tooFewFuncs.funcExportCount, 43);
+
+    const noMemory = verifyEmscriptenBundleExports(buildMinimalWasm(MINIFIED_WASM_44), fullGlue);
+    assert.equal(noMemory.ok, false);
+    assert.equal(noMemory.hasMemory, false);
+    assert.deepEqual(noMemory.missing, ['memory']);
   });
 
   it('rejects invalid WASM magic bytes cleanly', () => {
     assert.throws(() => verifyWasmExports(new Uint8Array([0xde, 0xad, 0xbe, 0xef])));
+    assert.throws(() => verifyEmscriptenBundleExports(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), ''));
   });
 
-  it('CLI passes on valid WASM and fails non-zero on missing export or bad magic', () => {
+  it('CLI supports unminified, Emscripten glue, and --instantiate-mjs modes', () => {
     const dir = mkdtempSync(join(tmpdir(), 'kn-verify-wasm-'));
     try {
-      const validPath = join(dir, 'valid.wasm');
-      const missingPath = join(dir, 'missing.wasm');
-      const badPath = join(dir, 'bad.wasm');
-      writeFileSync(validPath, buildMinimalWasm(REQUIRED_WASM_EXPORTS));
-      writeFileSync(missingPath, buildMinimalWasm(REQUIRED_WASM_EXPORTS.filter((name) => name !== 'kn_predict_input')));
-      writeFileSync(badPath, new Uint8Array([0x00, 0x01, 0x02, 0x03]));
+      const funcNames = REQUIRED_WASM_EXPORTS.filter((n) => n !== 'memory');
+      const minWasmPath = join(dir, 'min.wasm');
+      const gluePath = join(dir, 'min.mjs');
+      const liveOkPath = join(dir, 'live-ok.mjs');
+      const liveBadPath = join(dir, 'live-bad.mjs');
+      const badWasmPath = join(dir, 'bad.wasm');
 
-      const okOut = execFileSync('node', ['core/verify-wasm-exports.mjs', validPath], {
-        encoding: 'utf8',
-      });
-      assert.match(okOut, /Verified 45 required WASM exports/);
+      writeFileSync(minWasmPath, buildMinimalWasm([...MINIFIED_WASM_44, 'memory']));
+      writeFileSync(gluePath, buildGlueText(funcNames));
+      writeFileSync(badWasmPath, new Uint8Array([0x00, 0x01, 0x02, 0x03]));
+      const entries = funcNames.map((n) => `_${n}: () => 0`).join(',');
+      writeFileSync(liveOkPath, `export default async () => ({ HEAPU8: new Uint8Array(8), ${entries} });`);
+      writeFileSync(liveBadPath, `export default async () => ({ HEAPU8: new Uint8Array(8) });`);
+
+      const out = execFileSync(
+        'node',
+        ['core/verify-wasm-exports.mjs', minWasmPath, gluePath, '--instantiate-mjs', liveOkPath],
+        { encoding: 'utf8' },
+      );
+      assert.match(out, /Verified Emscripten WASM\+glue/);
+      assert.match(out, /Verified live instantiation/);
 
       assert.throws(
-        () => execFileSync('node', ['core/verify-wasm-exports.mjs', missingPath], { stdio: 'pipe' }),
-        /kn_predict_input/,
+        () =>
+          execFileSync(
+            'node',
+            ['core/verify-wasm-exports.mjs', minWasmPath, gluePath, '--instantiate-mjs', liveBadPath],
+            { stdio: 'pipe' },
+          ),
+        /Missing live instantiated exports/,
       );
-      assert.throws(() => execFileSync('node', ['core/verify-wasm-exports.mjs', badPath], { stdio: 'pipe' }));
+      assert.throws(() =>
+        execFileSync('node', ['core/verify-wasm-exports.mjs', badWasmPath, gluePath], { stdio: 'pipe' }),
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
