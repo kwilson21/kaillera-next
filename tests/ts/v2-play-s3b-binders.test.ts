@@ -11,6 +11,7 @@ import { bindSiteMetaDom } from '../../web/play/site-meta-binder.ts';
 
 class FakeEl {
   hidden = false;
+  readOnly = false;
   textContent = '';
   value = '';
   readonly classes = new Set<string>();
@@ -191,8 +192,7 @@ test('name-binder normalizes input before commit and drives #name-hint via setSh
   });
   const input = byId.get(PLAY_IDS.playerNameInput)!;
   const hint = byId.get(PLAY_IDS.nameHint)!;
-  assert.equal(input.value, 'Player');
-  assert.equal(hint.hidden, false);
+  assert.deepEqual([input.value, hint.hidden, input.readOnly], ['Player', false, false]);
 
   input.value = '  <script>Fox</script>  ';
   input.dispatch('input');
@@ -201,6 +201,10 @@ test('name-binder normalizes input before commit and drives #name-hint via setSh
   assert.deepEqual(committed, ['scriptFox/script']);
   assert.equal(input.value, 'scriptFox/script');
   binder.dispose();
+
+  const ro = bindPlayerNameDom({ doc, initialName: 'Alice' });
+  assert.deepEqual([input.value, input.readOnly], ['Alice', true]);
+  ro.dispose();
 });
 
 test('site-meta-binder loads version and opens About and Changelog dialogs without inline styles', async () => {
@@ -258,13 +262,10 @@ test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts 
 
   const indexSrc = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
   const elemIdx = indexSrc.indexOf('if (!elements) return null;');
-  const mountIdx = indexSrc.indexOf('mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl })');
+  const mountIdx = indexSrc.indexOf('mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name })');
   const gateIdx = indexSrc.indexOf('if (!slice3Binders.support.verdict.supported)');
   const sabIdx = indexSrc.indexOf('createInputSab()');
-  assert.ok(
-    elemIdx >= 0 && mountIdx > elemIdx && gateIdx > mountIdx && sabIdx > gateIdx,
-    'Slice 3 gate must precede SAB setup',
-  );
+  assert.ok(elemIdx >= 0 && mountIdx > elemIdx && gateIdx > mountIdx && sabIdx > gateIdx, 'pre-SAB');
   assert.equal(indexSrc.includes("typeof SharedArrayBuffer === 'undefined'"), false);
   assert.ok(indexSrc.includes('compatSupported: slice3Binders.support.verdict.supported'));
   assert.ok(indexSrc.includes('slice3Binders.siteMeta.loadVersion()') && indexSrc.includes('slice3Binders.dispose()'));

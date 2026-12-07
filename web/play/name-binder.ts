@@ -4,6 +4,7 @@ import { setShown, type VisibilityTarget } from './shell-binder.ts';
 
 interface ValueElement extends Element {
   value: string;
+  readOnly?: boolean;
 }
 
 function isValueElement(el: Element | null): el is ValueElement {
@@ -43,6 +44,7 @@ export function bindPlayerNameDom(opts: PlayerNameBinderOptions): PlayerNameBind
 
   if (input) {
     input.value = currentNormalized;
+    input.readOnly = !onNameCommit;
   }
   syncHint(currentNormalized);
 
@@ -64,10 +66,12 @@ export function bindPlayerNameDom(opts: PlayerNameBinderOptions): PlayerNameBind
     if ('key' in ev && ev.key === 'Enter') commitName();
   };
 
-  input?.addEventListener('input', onInput);
-  input?.addEventListener('change', commitName);
-  input?.addEventListener('blur', commitName);
-  input?.addEventListener('keydown', onKeyDown);
+  if (onNameCommit) {
+    input?.addEventListener('input', onInput);
+    input?.addEventListener('change', commitName);
+    input?.addEventListener('blur', commitName);
+    input?.addEventListener('keydown', onKeyDown);
+  }
 
   return {
     getNormalizedName: () => normalizePlayerName(input?.value ?? currentNormalized),

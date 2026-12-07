@@ -75,7 +75,8 @@ export async function mountPlayV2Dom(
   const elements = queryPlayUiDom(doc);
   if (!elements) return null;
 
-  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl });
+  const launch = parsePlayLaunchParams(globalThis.location?.search ?? '');
+  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name });
   void slice3Binders.siteMeta.loadVersion();
 
   if (!slice3Binders.support.verdict.supported) {
@@ -91,7 +92,6 @@ export async function mountPlayV2Dom(
     ]);
 
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const launch = parsePlayLaunchParams(globalThis.location.search);
   const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
 
