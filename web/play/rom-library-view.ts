@@ -15,6 +15,7 @@ export interface RomLibraryViewOptions {
   readonly isSpectator?: boolean | undefined;
   readonly activeHash: string | null;
   readonly hostHash: string | null;
+  readonly persistWarning?: string | null | undefined;
 }
 
 export interface RomLibraryItemView {
@@ -33,6 +34,7 @@ export interface RomLibraryViewModel {
   readonly visible: boolean;
   readonly headerLabel: string;
   readonly countText: string;
+  readonly persistWarning: string | null;
   readonly items: readonly RomLibraryItemView[];
 }
 
@@ -73,7 +75,8 @@ export function buildRomLibraryView(
   opts: RomLibraryViewOptions,
 ): RomLibraryViewModel {
   const sorted = sortRomsByRecency(entries);
-  const visible = !opts.isSpectator && sorted.length > 0;
+  const persistWarning = opts.persistWarning ? opts.persistWarning : null;
+  const visible = !opts.isSpectator && (sorted.length > 0 || persistWarning !== null);
   const headerLabel = opts.isHost ? 'ROM Library' : 'Your ROMs on this device';
   const countText = `${sorted.length} ROM${sorted.length === 1 ? '' : 's'}`;
   const items: RomLibraryItemView[] = sorted.map((entry) => {
@@ -99,7 +102,7 @@ export function buildRomLibraryView(
       fromHost: entry.source === 'p2p',
     };
   });
-  return { visible, headerLabel, countText, items };
+  return { visible, headerLabel, countText, persistWarning, items };
 }
 
 /** Pure ROM mismatch banner view-model comparing local active hash to host hash. */

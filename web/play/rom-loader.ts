@@ -62,6 +62,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   let disposed = false; // a load that is still hashing/caching when the loader is disposed must not reach `onRom`
   let loadSeq = 0;
   let activeHash: string | null = null;
+  let persistWarning: string | null = null;
   let activeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   const clearActiveTimer = (): void => {
@@ -109,6 +110,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
       isSpectator: opts.isSpectator ?? false,
       activeHash,
       hostHash,
+      persistWarning,
     });
     libraryBinder.setMismatch({
       activeHash,
@@ -177,6 +179,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         const record = await saveRom(file.name, bytes);
         if (!isActive()) return null;
         activeHash = record.sha256;
+        persistWarning = record.cached === false ? (record.cacheWarning ?? null) : null;
         if (record.cacheWarning) onStatus(record.cacheWarning);
         await refreshCachedRomSelect();
         return record;

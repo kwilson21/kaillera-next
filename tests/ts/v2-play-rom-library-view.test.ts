@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import {
   deleteCachedRom,
@@ -25,8 +24,6 @@ class FakeLibEl {
   hidden = false;
   textContent = '';
   className = '';
-  type = '';
-  title = '';
   readonly attrs = new Map<string, string>();
   readonly classes = new Set<string>();
   readonly children: FakeLibEl[] = [];
@@ -44,10 +41,6 @@ class FakeLibEl {
   }
   append(...nodes: FakeLibEl[]): void {
     this.children.push(...nodes);
-  }
-  appendChild(node: FakeLibEl): FakeLibEl {
-    this.children.push(node);
-    return node;
   }
   replaceChildren(...nodes: FakeLibEl[]): void {
     this.children.splice(0, this.children.length, ...nodes);
@@ -91,9 +84,10 @@ function makeLibDoc() {
 }
 
 test('rom-library-view formats sizes, sorts by recency, validates filenames, and derives mismatch/items', () => {
-  assert.equal(formatRomSize(512), '512 B');
-  assert.equal(formatRomSize(2048), '2 KB');
-  assert.equal(formatRomSize(16 * 1024 * 1024), '16 MB');
+  assert.deepEqual(
+    [formatRomSize(512), formatRomSize(2048), formatRomSize(16 * 1024 * 1024)],
+    ['512 B', '2 KB', '16 MB'],
+  );
   assert.equal(isSupportedRomFileName('Smash.Z64'), true);
   assert.equal(isSupportedRomFileName('remix.v64'), true);
   assert.equal(isSupportedRomFileName('hack.n64'), true);
@@ -113,9 +107,10 @@ test('rom-library-view formats sizes, sorts by recency, validates filenames, and
     [...sorted, { sha256: 'c', name: 'Peer.z64', sizeBytes: 4096, savedAtMs: 30, source: 'p2p' }],
     { isHost: false, activeHash: 'a', hostHash: 'c' },
   );
-  assert.equal(guestView.visible, true);
-  assert.equal(guestView.headerLabel, 'Your ROMs on this device');
-  assert.equal(guestView.countText, '3 ROMs');
+  assert.deepEqual(
+    [guestView.visible, guestView.headerLabel, guestView.countText],
+    [true, 'Your ROMs on this device', '3 ROMs'],
+  );
   assert.equal(guestView.items[0]?.badgeText, 'Verified — Smash 64');
   assert.equal(guestView.items[1]?.badgeText, "Matches host's game");
   assert.equal(guestView.items[1]?.fromHost, true);
@@ -127,14 +122,8 @@ test('rom-library-view formats sizes, sorts by recency, validates filenames, and
     false,
   );
   assert.equal(buildRomLibraryView([], { isHost: true, activeHash: null, hostHash: null }).visible, false);
-  assert.equal(
-    buildRomLibraryView([sorted[0]!], { isHost: true, activeHash: null, hostHash: null }).headerLabel,
-    'ROM Library',
-  );
-  assert.equal(
-    buildRomLibraryView([sorted[0]!], { isHost: true, activeHash: null, hostHash: null }).countText,
-    '1 ROM',
-  );
+  const hostOne = buildRomLibraryView([sorted[0]!], { isHost: true, activeHash: null, hostHash: null });
+  assert.deepEqual([hostOne.headerLabel, hostOne.countText], ['ROM Library', '1 ROM']);
 
   assert.equal(buildRomMismatchView({ activeHash: 'a', hostHash: 'a' }).mismatch, false);
   assert.match(buildRomMismatchView({ activeHash: 'a', hostHash: 'b', hostGameName: 'Smash' }).message, /Smash/);
@@ -158,7 +147,7 @@ test('saveRomToLibrary handles persist, quota preflight, IDB QuotaExceededError 
   assert.equal(quotaPreflight.cacheWarning, STORAGE_FULL_WARNING);
 
   type FakeEntry = { sha256: string; name: string; sizeBytes: number; savedAtMs: number };
-  const makeFakeDb = (opts: { quotaErr?: boolean; existing?: FakeEntry }) => {
+  const makeFakeDb = (opts: { quotaErr?: boolean; existing?: FakeEntry; stallTx?: boolean }) => {
     let closed = false;
     const tx: RomIdbTx = {
       error: opts.quotaErr ? { name: 'QuotaExceededError' } : null,
@@ -168,21 +157,17 @@ test('saveRomToLibrary handles persist, quota preflight, IDB QuotaExceededError 
       objectStore: () => ({
         put: (val) => {
           if (opts.existing) Object.assign(opts.existing, val);
-          queueMicrotask(() => {
-            if (opts.quotaErr) tx.onerror?.();
-            else tx.oncomplete?.();
-          });
+          if (!opts.stallTx) {
+            queueMicrotask(() => (opts.quotaErr ? tx.onerror?.(new Event('error')) : tx.oncomplete?.(new Event('ok'))));
+          }
           return { error: tx.error };
         },
         delete: () => {
-          queueMicrotask(() => tx.oncomplete?.());
+          if (!opts.stallTx) queueMicrotask(() => tx.oncomplete?.(new Event('ok')));
         },
         get: () => {
-          const req: RomIdbGetReq = {
-            result: opts.existing ?? null,
-            onsuccess: null,
-          };
-          queueMicrotask(() => req.onsuccess?.());
+          const req: RomIdbGetReq = { result: opts.existing ?? null, onsuccess: null };
+          if (!opts.stallTx) queueMicrotask(() => req.onsuccess?.(new Event('ok')));
           return req;
         },
       }),
@@ -212,6 +197,17 @@ test('saveRomToLibrary handles persist, quota preflight, IDB QuotaExceededError 
   const delDb = makeFakeDb({});
   assert.equal(await deleteCachedRom('abc', { openDb: async () => delDb.db }), true);
   assert.equal(await deleteCachedRom('abc', { openDb: async () => null }), false);
+
+  const stalledOpen = await saveRomToLibrary('stalled.z64', bytes, {
+    storage: null,
+    idbTimeoutMs: 15,
+    openDb: () => new Promise<RomDbLike | null>(() => {}),
+  });
+  assert.equal(stalledOpen.cached, false);
+
+  const stalledTxDb = makeFakeDb({ stallTx: true });
+  assert.equal(await deleteCachedRom('abc', { idbTimeoutMs: 15, openDb: async () => stalledTxDb.db }), false);
+  assert.equal(stalledTxDb.isClosed(), true);
 });
 
 test('rom-library-binder renders via createElement/setShown, hides for spectators/empty, wires actions, and fixes #590', () => {
@@ -230,6 +226,12 @@ test('rom-library-binder renders via createElement/setShown, hides for spectator
 
   binder.render([], { isHost: true, activeHash: null, hostHash: null });
   assert.equal(byId.get(PLAY_IDS.romLibrary)?.hidden, true);
+  binder.render([], { isHost: true, activeHash: null, hostHash: null, persistWarning: STORAGE_FULL_WARNING });
+  const warnEl = byId.get(PLAY_IDS.romLibrary)?.findByClass('rom-library-warning')[0];
+  assert.deepEqual(
+    [byId.get(PLAY_IDS.romLibrary)?.hidden, warnEl?.hidden, warnEl?.textContent],
+    [false, false, STORAGE_FULL_WARNING],
+  );
   binder.render([{ sha256: 'h1', name: 'a.z64', sizeBytes: 2048, savedAtMs: 10 }], {
     isHost: false,
     isSpectator: true,
@@ -265,40 +267,11 @@ test('rom-library-binder renders via createElement/setShown, hides for spectator
 
   // Issue #590 regression: choosing a replacement ROM resets previewOverlayOpen = false so #overlay cannot trap preview.
   const shellBinder = createShellBinder({ doc, localPid: 'p0', soloRequested: false, debugUi: false });
-  const lobbyView: RoomView = {
-    roomId: 'RM01',
-    roomVersion: 1,
-    engineVersion: 'v2',
-    mode: 'rollback',
-    listed: true,
-    hasPassword: false,
-    captureAllowed: false,
-    roomOwnerId: 'p0',
-    matchHostSlot: 0,
-    attemptId: 0,
-    delay: 2,
-    gameId: 'ssb64',
-    romSha256: null,
-    sessionSaveHash: null,
-    spectatorCount: 0,
-    state: 'lobby',
-    seats: [0, 1, 2, 3].map((slot) => ({
-      slot,
-      pid: slot === 0 ? 'p0' : null,
-      name: null,
-      seatGeneration: 1,
-      connected: slot === 0,
-      disconnectedAtMs: null,
-      sfuOnlyPreferred: false,
-      romReady: false,
-      sealedAtFrame: null,
-    })),
-  };
-  shellBinder.noteOwnRom(true, lobbyView);
+  shellBinder.noteOwnRom(true, null);
   shellBinder.dispatch({ type: 'CORE_READY' });
   shellBinder.setPreviewOverlayOpen(true);
   assert.deepEqual([byId.get(PLAY_IDS.overlay)?.hidden, byId.get(PLAY_IDS.game)?.hidden], [false, true]);
-  shellBinder.noteOwnRom(true, lobbyView);
+  shellBinder.noteOwnRom(true, null);
   assert.deepEqual([byId.get(PLAY_IDS.overlay)?.hidden, byId.get(PLAY_IDS.game)?.hidden], [true, false]);
   shellBinder.dispose();
 });

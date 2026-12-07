@@ -79,6 +79,16 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
     const list = doc.createElement('div');
     list.className = 'rom-library-list';
 
+    const children: HTMLElement[] = [header];
+    if (view.persistWarning !== null) {
+      const warn = doc.createElement('p');
+      warn.className = 'rom-library-warning';
+      warn.setAttribute('role', 'status');
+      warn.textContent = view.persistWarning;
+      setShown(warn, true);
+      children.push(warn);
+    }
+
     for (const item of view.items) {
       const row = doc.createElement('div');
       row.className = `rom-library-item${item.active ? ' active' : ''}${item.matchesHost ? ' matches-host' : ''}`;
@@ -142,11 +152,11 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
       list.append(row);
     }
 
+    if (view.items.length > 0) children.push(list);
     if (typeof container.replaceChildren === 'function') {
-      container.replaceChildren(header, list);
+      container.replaceChildren(...children);
     } else {
-      container.appendChild(header);
-      container.appendChild(list);
+      for (const child of children) container.appendChild(child);
     }
     return view;
   };
