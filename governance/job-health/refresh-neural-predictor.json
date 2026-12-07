@@ -2,7 +2,6 @@
   "job": "refresh-neural-predictor",
   "workflowFile": ".github/workflows/refresh-neural-predictor.yml",
   "lastConclusion": "success",
-  "lastSuccessAt": "2026-12-02T22:20:00Z",
-  "runId": "bootstrap-phase-0",
-  "note": "Seeded during Phase 0 setup; overwritten automatically by .github/workflows/refresh-neural-predictor.yml on every Monday or manual run."
+  "lastSuccessAt": "2026-12-07T20:26:06Z",
+  "runId": "47911260330"
 }
