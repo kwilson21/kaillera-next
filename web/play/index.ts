@@ -325,6 +325,9 @@ export async function mountPlayV2Dom(
         recoverShellWait(shellBinder, 'core-worker-boot-ready');
         shellBinder?.noteBootRejected(attemptId);
       },
+      onRomLoadTimeout: () => {
+        recoverShellWait(shellBinder, 'rom-hash-load');
+      },
     });
   }
 

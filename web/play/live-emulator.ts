@@ -37,6 +37,7 @@ export interface LiveEmulatorOptions {
   readonly onOwnRomHashed?: (hashed: boolean) => void;
   readonly onPreviewToggle?: (overlayOpen: boolean) => void;
   readonly onBootRejected?: (attemptId: number | null) => void;
+  readonly onRomLoadTimeout?: () => void;
 }
 
 export interface LiveEmulatorHandle {
@@ -242,6 +243,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const romLoader = bindRomLoader({
     doc,
     onStatus,
+    onLoadTimeout: () => {
+      opts.onRomLoadTimeout?.();
+    },
     onRom: (record) => {
       if (disposed) return; // a load that was still hashing/caching when the user left
       if (startMatchBtn) startMatchBtn.disabled = false;

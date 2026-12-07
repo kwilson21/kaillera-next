@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test, { afterEach } from 'node:test';
 import {
   CoreHost,
@@ -204,6 +205,19 @@ test('recoverShellWait dispatches recovery events to return ShellBinder from loa
   assert.equal(binder.getState().screen, 'lobby', 'rom load timeout recovery returns shell to lobby');
 
   assert.doesNotThrow(() => recoverShellWait(null, 'core-worker-boot-ready'));
+});
+
+test('live-emulator and index wire both boot and ROM load deadline recoveries end-to-end', () => {
+  const root = new URL('../../', import.meta.url);
+  const liveEmulatorSrc = readFileSync(new URL('web/play/live-emulator.ts', root), 'utf8');
+  const indexSrc = readFileSync(new URL('web/play/index.ts', root), 'utf8');
+
+  assert.match(liveEmulatorSrc, /onLoadTimeout:\s*\(\)\s*=>\s*\{\s*opts\.onRomLoadTimeout\?\.\(\);/s);
+  assert.match(
+    indexSrc,
+    /onBootRejected:\s*\([^)]*\)\s*=>\s*\{[\s\S]*recoverShellWait\(shellBinder,\s*'core-worker-boot-ready'\)/,
+  );
+  assert.match(indexSrc, /onRomLoadTimeout:\s*\(\)\s*=>\s*\{\s*recoverShellWait\(shellBinder,\s*'rom-hash-load'\);/s);
 });
 
 test('CoreHost bootReadyTimeoutMs fires recovery hooks cleanly on hung worker boot', async () => {
