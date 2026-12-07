@@ -1609,6 +1609,10 @@ const chromiumBrowser = async () =>
     args: [
       ...(CHROMIUM_GPU ? ['--enable-gpu'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
       '--autoplay-policy=no-user-gesture-required',
+      // Keep loopback ICE independent of macOS Local Network mDNS multicast permissions/daemons.
+      '--disable-features=WebRtcHideLocalIpsWithMdns',
+      // Chrome skips 127.0.0.1 loopback ICE candidates by default, forcing peers onto the LAN interface.
+      '--allow-loopback-in-peer-connection',
     ],
   }));
 let _webkitBrowser = null;
@@ -2374,6 +2378,7 @@ if (START_LOST) {
 // (stand-in clock) didn't recover boot on its own.
 const t0 = Date.now();
 let guestBootTaps = 0;
+let bothReady = false;
 while (Date.now() - t0 < 60000) {
   for (const p of [host, guest]) {
     const v = await p.locator('#gesture-prompt:not(.hidden)').count();
@@ -2396,8 +2401,77 @@ while (Date.now() - t0 < 60000) {
       ),
     ),
   );
-  if (ready[0] && ready[1]) break;
+  if (ready[0] && ready[1]) {
+    bothReady = true;
+    break;
+  }
   await host.waitForTimeout(500);
+}
+if (!bothReady) {
+  const diag = await Promise.all(
+    [
+      ['host', host],
+      ['guest', guest],
+    ].map(([role, p]) =>
+      p.evaluate(async (r) => {
+        const candidateEntry = (report) => ({
+          candidateType: report.candidateType,
+          protocol: report.protocol,
+          address: report.address ?? report.ip ?? null,
+          port: report.port ?? null,
+        });
+        const rtcStats = [];
+        try {
+          const peers = Object.values(window.NetplayRollback?._getPeers?.() || window.KNState?.peers || {});
+          for (const peer of peers) {
+            const localCandidates = [];
+            const remoteCandidates = [];
+            const candidatePairs = [];
+            try {
+              const stats = await peer?.pc?.getStats?.();
+              stats?.forEach((report) => {
+                if (report.type === 'local-candidate') {
+                  localCandidates.push(candidateEntry(report));
+                } else if (report.type === 'remote-candidate') {
+                  remoteCandidates.push(candidateEntry(report));
+                } else if (report.type === 'candidate-pair') {
+                  candidatePairs.push({
+                    state: report.state,
+                    nominated: !!report.nominated,
+                    requestsSent: report.requestsSent ?? 0,
+                    responsesReceived: report.responsesReceived ?? 0,
+                  });
+                }
+              });
+            } catch {
+              // Ignore per-peer stats collection errors during timeout diagnostics.
+            }
+            rtcStats.push({
+              slot: peer?.slot ?? null,
+              state: peer?.pc?.connectionState ?? null,
+              iceState: peer?.pc?.iceConnectionState ?? null,
+              dc: peer?.dc?.readyState ?? null,
+              localCandidates,
+              remoteCandidates,
+              candidatePairs,
+            });
+          }
+        } catch {
+          // Ignore peer map lookup errors during timeout diagnostics.
+        }
+        return {
+          role: r,
+          currentFrame: window.NetplayRollback?.getHudCounters?.()?.currentFrame ?? null,
+          hasEjs: !!window.EJS_emulator,
+          hasGameManager: !!window.EJS_emulator?.gameManager,
+          hasModule: !!window.EJS_emulator?.gameManager?.Module,
+          events: (window.__knEvents ?? []).slice(-10),
+          rtcStats,
+        };
+      }, role),
+    ),
+  );
+  throw new Error(`Emulator boot readiness timed out after 60000ms: ${JSON.stringify(diag)}`);
 }
 
 if (FORCE_DELAY !== null) {
