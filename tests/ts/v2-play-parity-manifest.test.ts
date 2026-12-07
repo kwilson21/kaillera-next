@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   checkPlayHtmlParity,
   checkStrictCsp,
+  collectCssIdSelectors,
   collectIds,
   scanTags,
   type ExtraIdCategory,
@@ -15,22 +16,8 @@ const read = (rel: string): string => readFileSync(new URL(`../../${rel}`, impor
 const manifest = JSON.parse(read('tests/ts/fixtures/play-parity-manifest.json')) as ParityManifest;
 const prodHtml = read('web/play.html');
 const v2Html = read('web/play/play-v2.html');
+const v2Css = read('web/play/play-v2.css');
 const prodCss = read('web/static/play.css');
-
-/**
- * Stage 1 base (b30d3431): the only prod IDs play-v2.html already has, and the 35 legacy pre-Slice-2 IDs not yet
- * migrated to prod IDs or owner-approved extras. Slice 2B empties both.
- */
-const V2_PRESENT_PROD_IDS = ['game', 'opt-diagnostic-images', 'opt-neural-prediction', 'toolbar'];
-const V2_MISSING_TODAY_COUNT = 125;
-const V2_LEGACY_UNEXPECTED_TODAY = (
-  'v2-rom-overlay v2-rom-dropzone v2-room-id v2-copy-invite-btn v2-desync-banner v2-desync-detail ' +
-  'v2-manual-resync-btn v2-desync-dismiss-btn v2-match-save-banner v2-match-save-detail v2-match-save-resume-btn ' +
-  'v2-match-save-discard-btn v2-phase v2-mode v2-delay-readout v2-attempt-id v2-spectator-count v2-seats-list ' +
-  'v2-cached-rom-select v2-cached-rom-load-btn v2-resync-mode v2-delay-select opt-sfu-only v2-start-match-btn ' +
-  'v2-status-line v2-audio-mute-btn v2-audio-volume v2-room-btn v2-audio-flush-btn v2-perf-readout v2-leave-btn ' +
-  'v2-touch-a v2-touch-b v2-touch-z v2-touch-start'
-).split(' ');
 
 /** Minimal compliant document: every required ID/class/stylesheet, no inline code. */
 function buildCompliantFixture(m: ParityManifest): string {
@@ -79,7 +66,12 @@ test('every removed ID and allowedExtra entry is valid, reasoned, and disjoint',
     assert.ok(k.id in manifest.ids, `${k.id}: reviewed-and-kept ID must be required`);
     assert.ok(k.reason.length >= 20);
   }
-  const validCategories = new Set<ExtraIdCategory>(['architectural', 'debug-diagnostic', 'owner-gated-product']);
+  const validCategories = new Set<ExtraIdCategory>([
+    'architectural',
+    'debug-diagnostic',
+    'owner-gated-product',
+    'to-be-replaced',
+  ]);
   const removedSet = new Set(manifest.removedIds.map((r) => r.id));
   for (const e of manifest.allowedExtras) {
     assert.ok(validCategories.has(e.category), `${e.id}: invalid category ${e.category}`);
@@ -119,19 +111,16 @@ test('prod play.html is not CSP-clean, so v2 must restructure rather than copy i
   assert.ok(rules.has('inline-script'));
 });
 
-test('current play-v2.html is RED on ID parity (recorded) but GREEN on strict CSP', () => {
+test('web/play/play-v2.html passes full ID parity, closed-world extras/CSS, and strict CSP', () => {
   const report = checkPlayHtmlParity(v2Html, manifest, 'v2');
-  assert.equal(report.ok, false);
-  assert.equal(report.missingIds.length, V2_MISSING_TODAY_COUNT);
-  assert.deepEqual(
-    report.missingIds,
-    Object.keys(manifest.ids).filter((id) => !V2_PRESENT_PROD_IDS.includes(id)),
-  );
-  assert.deepEqual(report.unexpectedIds, V2_LEGACY_UNEXPECTED_TODAY);
-  assert.deepEqual(report.presentRemovedIds, []);
-  assert.deepEqual(report.duplicateIds, []);
-  assert.deepEqual(report.unterminatedTags, []);
+  assert.equal(report.ok, true, JSON.stringify(report));
   assert.deepEqual(checkStrictCsp(v2Html), []);
+
+  // Closed-world CSS #id guard: every #id selector in play-v2.css must be in manifest.ids or allowedExtras.
+  const allowedCssIds = new Set([...Object.keys(manifest.ids), ...manifest.allowedExtras.map((e) => e.id)]);
+  for (const id of collectCssIdSelectors(v2Css)) {
+    assert.ok(allowedCssIds.has(id), `play-v2.css #${id} is not in manifest.ids or allowedExtras`);
+  }
 });
 
 test('compliant fixture passes ID parity and strict CSP across all allowedExtras categories', () => {

@@ -55,7 +55,7 @@ function findRawIdLiterals(
 test('PLAY_IDS values are unique and every value appears exactly once in web/play/play-v2.html', () => {
   const values = Object.values(PLAY_IDS);
   assert.equal(new Set(values).size, values.length, 'PLAY_IDS values must be unique');
-  assert.ok(values.length >= 36);
+  assert.ok(values.length >= 35);
 
   const htmlIds = collectIds(readRepo('web/play/play-v2.html'));
   const counts = new Map<string, number>();

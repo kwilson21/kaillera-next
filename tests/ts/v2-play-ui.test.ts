@@ -362,6 +362,10 @@ describe('play-v2 page shell (hidden banners, persistent stage, absolute asset U
       assert.ok(urls.length > 0, `${relPath} has asset URLs`);
       for (const url of urls) {
         if (url.startsWith('#') || /^https?:\/\//.test(url)) continue;
+        if (url === '/privacy') {
+          assert.ok(existsSync(resolve(ROOT, 'web/privacy.html')), `${relPath}: /privacy target must exist`);
+          continue;
+        }
         assert.ok(
           url.startsWith('/'),
           `${relPath}: "${url}" must be absolute (the Worker serves the lobby at "/", so relative URLs 404)`,

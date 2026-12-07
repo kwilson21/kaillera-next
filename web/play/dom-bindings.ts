@@ -60,13 +60,13 @@ export function wrapBrowserWebSocket(url: string): MinimalWebSocket {
 }
 
 export function queryPlayUiDom(doc: Document): PlayUiDomElements | null {
-  const roomId = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.roomId));
+  const roomId = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.roomDisplay));
   const phase = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.phase));
   const mode = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.mode));
   const delayReadout = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.delayReadout));
   const attemptId = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.attemptId));
   const spectatorCount = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.spectatorCount));
-  const statusLine = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.statusLine));
+  const statusLine = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.engineStatus));
   const desyncBanner = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.desyncBanner));
   const desyncDetail = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.desyncDetail));
   const manualResyncBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.manualResyncBtn));
@@ -78,7 +78,7 @@ export function queryPlayUiDom(doc: Document): PlayUiDomElements | null {
   const audioMuteBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.audioMuteBtn));
   const audioFlushBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.audioFlushBtn));
   const leaveBtn = doc.querySelector<HTMLButtonElement>(idSelector(PLAY_IDS.leaveBtn));
-  const seatsList = doc.querySelector<HTMLUListElement>(idSelector(PLAY_IDS.seatsList));
+  const seatsList = doc.querySelector<HTMLElement>(idSelector(PLAY_IDS.playerList));
 
   if (
     !roomId ||

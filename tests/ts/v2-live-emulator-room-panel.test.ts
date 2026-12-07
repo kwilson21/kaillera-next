@@ -63,6 +63,14 @@ class FakeEl {
 }
 class FakeButton extends FakeEl {}
 
+class FakeInput extends FakeEl {
+  checked = false;
+  type = 'checkbox';
+}
+class FakeSelect extends FakeEl {
+  value = '1';
+}
+
 let tmp = '';
 let mountLiveEmulator: ((opts: LiveEmulatorOptions) => LiveEmulatorHandle) | null = null;
 
@@ -93,8 +101,8 @@ before(async () => {
   });
   Reflect.set(globalThis, 'HTMLButtonElement', FakeButton);
   Reflect.set(globalThis, 'HTMLElement', FakeEl);
-  Reflect.set(globalThis, 'HTMLInputElement', class {});
-  Reflect.set(globalThis, 'HTMLSelectElement', class {});
+  Reflect.set(globalThis, 'HTMLInputElement', FakeInput);
+  Reflect.set(globalThis, 'HTMLSelectElement', FakeSelect);
   const mod: { readonly mountLiveEmulator: (opts: LiveEmulatorOptions) => LiveEmulatorHandle } = await import(
     pathToFileURL(outfile).href
   );
@@ -148,12 +156,19 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   const probe: Probe = { focus: 0, onRom: null };
   Reflect.set(globalThis, 'knRoomProbe', probe);
   const overlay = new FakeEl();
-  const startBtn = new FakeButton();
-  startBtn.disabled = true;
-  const roomBtn = new FakeEl();
+  const startBtn = Object.assign(new FakeButton(), { disabled: true });
+  const [gameScreen, toolbar, hostControls, roomBtn] = [new FakeEl(), new FakeEl(), new FakeEl(), new FakeEl()];
+  gameScreen.hidden = toolbar.hidden = hostControls.hidden = true;
+  const delayAuto = Object.assign(new FakeInput(), { checked: true });
+  const delaySelect = Object.assign(new FakeSelect(), { value: '5' });
   const byId = new Map<string, FakeEl>([
-    [PLAY_IDS.romOverlay, overlay],
-    [PLAY_IDS.startMatchBtn, startBtn],
+    [PLAY_IDS.overlay, overlay],
+    [PLAY_IDS.game, gameScreen],
+    [PLAY_IDS.toolbar, toolbar],
+    [PLAY_IDS.hostControls, hostControls],
+    [PLAY_IDS.delayAuto, delayAuto],
+    [PLAY_IDS.delaySelect, delaySelect],
+    [PLAY_IDS.startBtn, startBtn],
     [PLAY_IDS.roomBtn, roomBtn],
   ]);
   const doc = Object.assign(Object.create(null), {
@@ -185,15 +200,25 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   });
   try {
     handle.applyRoomView(lobby);
+    assert.equal(hostControls.hidden, false, 'host-controls is revealed when the host receives RoomView');
+    assert.equal(delaySelect.disabled, true, 'delay-select stays disabled while delay-auto is checked');
     probe.onRom?.({ sha256: 'a'.repeat(64), name: 'ssb64.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) });
     assert.equal(startBtn.disabled, false, 'Start is enabled as soon as a ROM is loaded');
     await settle();
     assert.equal(overlay.hidden, true, 'the attempt-0 preview is running: its ready hid the overlay (intended)');
+    assert.equal(gameScreen.hidden, false, 'game stage is revealed when ready fires');
+    assert.equal(toolbar.hidden, false, 'toolbar is revealed when ready fires');
 
     roomBtn.click();
     assert.equal(overlay.hidden, false, 'the Room button brings the overlay, and Start Game inside it, back');
     startBtn.click();
     assert.equal(started.length, 1, 'Start Game sends start-attempt for the host');
+    assert.equal(started[0]?.delay, 2, 'checked delay-auto overrides select value with Auto (2f)');
+    delayAuto.checked = false;
+    for (const fn of delayAuto.handlers) fn();
+    assert.equal(delaySelect.disabled, false, 'unchecking delay-auto enables manual delay-select');
+    startBtn.click();
+    assert.equal(started[1]?.delay, 5, 'manual delay-select value is sent when delay-auto is unchecked');
 
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'the same button puts the preview back');

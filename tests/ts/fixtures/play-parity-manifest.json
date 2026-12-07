@@ -225,6 +225,186 @@
       "tag": "input",
       "category": "architectural",
       "reason": "Declarative hidden file input inside #rom-drop replacing play.js dynamic input creation under strict CSP."
+    },
+    {
+      "id": "v2-room-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Toolbar toggle bringing #overlay back during attempt-0 solo preview so host can reach #start-btn."
+    },
+    {
+      "id": "v2-desync-banner",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "Non-blocking ADR D14 desync notice inside #room-notices, hidden until desync detected."
+    },
+    {
+      "id": "v2-desync-detail",
+      "tag": "span",
+      "category": "architectural",
+      "reason": "Desync frame and hash detail text inside #v2-desync-banner."
+    },
+    {
+      "id": "v2-manual-resync-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Opt-in manual resync trigger inside #v2-desync-banner per ADR D14."
+    },
+    {
+      "id": "v2-desync-dismiss-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Dismiss action inside #v2-desync-banner."
+    },
+    {
+      "id": "v2-match-save-banner",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "ADR D15 2-minute match-return resume prompt inside #room-notices, hidden unless snapshot exists."
+    },
+    {
+      "id": "v2-match-save-detail",
+      "tag": "span",
+      "category": "architectural",
+      "reason": "Saved match frame/mode summary inside #v2-match-save-banner."
+    },
+    {
+      "id": "v2-match-save-resume-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Resume action inside #v2-match-save-banner."
+    },
+    {
+      "id": "v2-match-save-discard-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Discard action inside #v2-match-save-banner."
+    },
+    {
+      "id": "v2-diag-meta",
+      "tag": "div",
+      "category": "debug-diagnostic",
+      "reason": "Debug-diagnostic metadata row (phase/mode/delay/attempt/spectators), hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-phase",
+      "tag": "strong",
+      "category": "debug-diagnostic",
+      "reason": "Debug room phase readout inside #v2-diag-meta, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-mode",
+      "tag": "strong",
+      "category": "debug-diagnostic",
+      "reason": "Debug room mode readout inside #v2-diag-meta, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-delay-readout",
+      "tag": "strong",
+      "category": "debug-diagnostic",
+      "reason": "Debug effective delay readout inside #v2-diag-meta, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-attempt-id",
+      "tag": "strong",
+      "category": "debug-diagnostic",
+      "reason": "Debug attempt ID readout inside #v2-diag-meta, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-spectator-count",
+      "tag": "strong",
+      "category": "debug-diagnostic",
+      "reason": "Debug spectator count readout inside #v2-diag-meta, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-perf-readout",
+      "tag": "span",
+      "category": "debug-diagnostic",
+      "reason": "Debug FPS/frame/rollback toolbar readout, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-audio-flush-btn",
+      "tag": "button",
+      "category": "debug-diagnostic",
+      "reason": "Debug audio ring flush toolbar button, hidden unless ?debug=1."
+    },
+    {
+      "id": "v2-audio-controls",
+      "tag": "span",
+      "category": "owner-gated-product",
+      "reason": "Toolbar audio mute/volume controls wrapper, hidden by default pending owner ask."
+    },
+    {
+      "id": "v2-audio-mute-btn",
+      "tag": "button",
+      "category": "owner-gated-product",
+      "reason": "Toolbar audio mute toggle inside #v2-audio-controls, hidden by default pending owner ask."
+    },
+    {
+      "id": "v2-audio-volume",
+      "tag": "input",
+      "category": "owner-gated-product",
+      "reason": "Toolbar audio volume slider inside #v2-audio-controls, hidden by default pending owner ask."
+    },
+    {
+      "id": "v2-sfu-only-option",
+      "tag": "div",
+      "category": "owner-gated-product",
+      "reason": "Private-IP (SFU-only) advanced option row, hidden by default pending owner ask."
+    },
+    {
+      "id": "opt-sfu-only",
+      "tag": "input",
+      "category": "owner-gated-product",
+      "reason": "Private-IP (SFU-only) checkbox inside #v2-sfu-only-option, hidden by default pending owner ask."
+    },
+    {
+      "id": "v2-touch-bar",
+      "tag": "div",
+      "category": "owner-gated-product",
+      "reason": "Temporary touch button bar, hidden by default; replaced by Stage 5 virtual gamepad."
+    },
+    {
+      "id": "v2-touch-a",
+      "tag": "button",
+      "category": "owner-gated-product",
+      "reason": "Temporary touch A button, hidden by default; replaced by Stage 5 virtual gamepad."
+    },
+    {
+      "id": "v2-touch-b",
+      "tag": "button",
+      "category": "owner-gated-product",
+      "reason": "Temporary touch B button, hidden by default; replaced by Stage 5 virtual gamepad."
+    },
+    {
+      "id": "v2-touch-z",
+      "tag": "button",
+      "category": "owner-gated-product",
+      "reason": "Temporary touch Z button, hidden by default; replaced by Stage 5 virtual gamepad."
+    },
+    {
+      "id": "v2-touch-start",
+      "tag": "button",
+      "category": "owner-gated-product",
+      "reason": "Temporary touch Start button, hidden by default; replaced by Stage 5 virtual gamepad."
+    },
+    {
+      "id": "v2-cached-rom-row",
+      "tag": "div",
+      "category": "to-be-replaced",
+      "reason": "Temporary saved-ROM selector row, hidden by default; replaced by #rom-library in Slice 6."
+    },
+    {
+      "id": "v2-cached-rom-select",
+      "tag": "select",
+      "category": "to-be-replaced",
+      "reason": "Temporary saved-ROM select, hidden by default; replaced by #rom-library in Slice 6."
+    },
+    {
+      "id": "v2-cached-rom-load-btn",
+      "tag": "button",
+      "category": "to-be-replaced",
+      "reason": "Temporary saved-ROM load button, hidden by default; replaced by #rom-library in Slice 6."
     }
   ],
   "requiredClasses": [
