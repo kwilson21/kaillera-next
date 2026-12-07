@@ -20,16 +20,7 @@ export interface DialogsBinderHandle {
   dispose(): void;
 }
 
-function isClickOutsideDialogRect(dialog: HTMLDialogElement, ev: Event): boolean {
-  if (ev.target !== dialog || !dialog.open) return false;
-  if (typeof MouseEvent === 'undefined' || !(ev instanceof MouseEvent)) return false;
-  if (ev.clientX === 0 && ev.clientY === 0) return false;
-  const rect = dialog.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return false;
-  return ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom;
-}
-
-/** Binds native `<dialog>` modals strictly via `.showModal()`, Escape (`cancel`), and backdrop click. */
+/** Binds native `<dialog>` modals strictly via `.showModal()`, Escape (`cancel`), and form/action close events (no backdrop dismiss). */
 export function createDialogsBinder(opts: DialogsBinderOptions): DialogsBinderHandle {
   const { doc } = opts;
   let disposed = false;
@@ -64,18 +55,11 @@ export function createDialogsBinder(opts: DialogsBinderOptions): DialogsBinderHa
         opts.onHostReturnChoice?.(result === 'host' ? 'host' : result === 'guest' ? 'guest' : 'back');
       } else opts.onTrainingConsentChoice?.(result === 'share' ? 'share' : 'decline');
     };
-    const onClick = (ev: Event): void => {
-      if (disposed || !isClickOutsideDialogRect(dialog, ev)) return;
-      dialog.returnValue = '';
-      dialog.close();
-    };
     dialog.addEventListener('cancel', onCancel);
     dialog.addEventListener('close', onClose);
-    dialog.addEventListener('click', onClick);
     cleanups.push(() => {
       dialog.removeEventListener('cancel', onCancel);
       dialog.removeEventListener('close', onClose);
-      dialog.removeEventListener('click', onClick);
     });
   }
 

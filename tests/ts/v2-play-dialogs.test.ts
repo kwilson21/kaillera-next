@@ -160,27 +160,32 @@ test('DialogsBinder opens strictly via showModal(), handles Escape/backdrop/acti
   h.trainingConsent.close('share');
   assert.deepEqual([closeEvents, consentChoices], [2, ['share']]);
 
-  binder.openDialog(PLAY_IDS.hostReturnDialog);
-  h.hostReturn.dispatchEvent(new Event('cancel', { cancelable: true }));
-  h.hostReturn.close();
-  assert.deepEqual([closeEvents, returnChoices], [3, ['back']]);
+  const expectedEscapes = [
+    [PLAY_IDS.hostLeaveDialog, h.hostLeave, 'stay', leaveChoices],
+    [PLAY_IDS.hostReturnDialog, h.hostReturn, 'back', returnChoices],
+    [PLAY_IDS.trainingConsentDialog, h.trainingConsent, 'decline', consentChoices],
+  ] as const;
+  for (const [id, dialog, expectedChoice, log] of expectedEscapes) {
+    binder.openDialog(id);
+    // Backdrop outside-click must NOT close any of the 3 dialogs (matches prod native showModal parity).
+    const outsideClick = new FakeMouseEvent('click', 50, 50);
+    Object.defineProperty(outsideClick, 'target', { value: dialog });
+    dialog.dispatchEvent(outsideClick);
+    assert.equal(dialog.open, true, `${id} stays open on backdrop outside-click`);
 
-  binder.openDialog(PLAY_IDS.hostLeaveDialog);
-  for (const [x, y, wantOpen] of [
-    [150, 150, true],
-    [0, 0, true],
-    [50, 50, false],
-  ] as const) {
-    const click = new FakeMouseEvent('click', x, y);
-    Object.defineProperty(click, 'target', { value: h.hostLeave });
-    h.hostLeave.dispatchEvent(click);
-    assert.equal(h.hostLeave.open, wantOpen);
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+    dialog.close();
+    assert.equal(dialog.open, false);
+    assert.equal(log.at(-1), expectedChoice);
   }
-  assert.deepEqual([closeEvents, leaveChoices], [4, ['leave', 'stay']]);
+  assert.deepEqual(
+    [closeEvents, leaveChoices, returnChoices, consentChoices],
+    [5, ['leave', 'stay'], ['back'], ['share', 'decline']],
+  );
 
   binder.openDialog(PLAY_IDS.trainingConsentDialog);
   binder.dispose();
   assert.equal(h.trainingConsent.open, false);
-  assert.equal(closeEvents, 4);
+  assert.equal(closeEvents, 5);
   assert.deepEqual([h.hostLeave.listenerCount, h.confirmHostLeaveBtn.listenerCount], [0, 0]);
 });
