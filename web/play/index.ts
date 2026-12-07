@@ -1,18 +1,19 @@
-import './zod-jitless.ts';
+import '../../shared/zod-jitless.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
 import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-import type { RoomWsClient } from '../transport/room-ws-client.ts';
-import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import { RoomWsClient } from '../transport/room-ws-client.ts';
+import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
-import type { MatchSaveStore, VerifiedMatchSave } from './match-save-v2.ts';
+import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import { mountSlice3Binders } from './s3b-binders.ts';
-import type { PlaySessionController } from './session-controller.ts';
+import { PlaySessionController } from './session-controller.ts';
+import { fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
 
@@ -24,20 +25,7 @@ export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellW
 
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 export { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
-
-/** Fetches SFU session credentials after Zod jitless mode is configured. */
-export async function fetchSfuCredentials(
-  fetchImpl: typeof fetch,
-  params: {
-    readonly roomId: string;
-    readonly reconnectToken?: string;
-    readonly spectatorPid?: string;
-    readonly provider: SfuProviderKind;
-  },
-): Promise<SfuSessionCredentials> {
-  const mod = await import('./sfu-credentials.ts');
-  return mod.fetchSfuCredentials(fetchImpl, params);
-}
+export { fetchSfuCredentials };
 
 /**
  * Creates the configured SFU transport adapter.
@@ -83,13 +71,6 @@ export async function mountPlayV2Dom(
     elements.statusLine.textContent = slice3Binders.support.verdict.detail;
     return null;
   }
-
-  const [{ RoomWsClient }, { IndexedDbMatchSaveBackend, MatchSaveStore }, { PlaySessionController }] =
-    await Promise.all([
-      import('../transport/room-ws-client.ts'),
-      import('./match-save-v2.ts'),
-      import('./session-controller.ts'),
-    ]);
 
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';

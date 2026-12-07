@@ -1,3 +1,4 @@
+import '../../shared/zod-jitless.ts';
 import { Hono, type Context } from 'hono';
 import { LobbyListResponseSchema, RoomIdSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
 import { AdminAuthGuard, isAllowedWsOrigin, sanitizeUserText } from './auth/admin.ts';
