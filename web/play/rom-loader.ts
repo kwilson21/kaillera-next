@@ -81,7 +81,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   };
 
   const runBoundedLoad = async (
-    work: () => Promise<LoadedRomRecord | null>,
+    work: (isActive: () => boolean) => Promise<LoadedRomRecord | null>,
     missingMessage: string,
     errorMessage: string,
   ): Promise<void> => {
@@ -89,6 +89,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     const seq = ++loadSeq;
     clearActiveTimer();
     let timedOut = false;
+    const isActive = (): boolean => seq === loadSeq && !disposed && !timedOut;
     activeTimer = globalThis.setTimeout(() => {
       if (seq !== loadSeq || disposed) return;
       timedOut = true;
@@ -97,15 +98,15 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
       opts.onLoadTimeout?.();
     }, romLoadTimeoutMs);
     try {
-      const record = await work();
-      if (seq !== loadSeq || disposed || timedOut) return;
+      const record = await work(isActive);
+      if (!isActive()) return;
       if (!record) {
         onStatus(missingMessage);
         return;
       }
       onRom(record);
     } catch {
-      if (seq !== loadSeq || disposed || timedOut) return;
+      if (!isActive()) return;
       onStatus(errorMessage);
     } finally {
       if (seq === loadSeq) clearActiveTimer();
@@ -115,11 +116,12 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   const onFileSelected = async (file: File | undefined): Promise<void> => {
     if (!file || disposed) return;
     await runBoundedLoad(
-      async () => {
+      async (isActive) => {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        if (disposed) return null;
+        if (!isActive()) return null;
         onStatus(`Hashing & caching ${file.name} locally…`);
         const record = await saveRom(file.name, bytes);
+        if (!isActive()) return null;
         await refreshCachedRomSelect();
         return record;
       },

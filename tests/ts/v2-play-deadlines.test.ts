@@ -419,3 +419,60 @@ test('bindRomLoader dispose() and superseding load cancel pending romLoadTimeout
   await waitMs(45);
   assert.equal(timeoutCount, 0);
 });
+
+interface PendingBuffer {
+  resolve: ((buf: ArrayBuffer) => void) | null;
+}
+
+test('bindRomLoader skips hashing and preserves timeout status when file.arrayBuffer() resolves late', async () => {
+  const { doc, romInput } = makeFakeRomLoaderDoc();
+  const pending: PendingBuffer = { resolve: null };
+  let saveCalls = 0;
+  let timeoutCount = 0;
+  const statuses: string[] = [];
+
+  const handle = bindRomLoader({
+    doc,
+    romLoadTimeoutMs: 25,
+    listCachedRoms: async () => [],
+    saveRomToLibrary: async (name, bytes) => {
+      saveCalls += 1;
+      return { sha256: 'c'.repeat(64), name, bytes, sizeBytes: bytes.byteLength, savedAtMs: 3 };
+    },
+    onRom: () => {},
+    onStatus: (msg) => {
+      statuses.push(msg);
+    },
+    onLoadTimeout: () => {
+      timeoutCount += 1;
+    },
+  });
+
+  // SAFETY: fake File stub implements name, size, and stalled arrayBuffer() read by bindRomLoader.
+  const slowFile = Object.assign(Object.create(null), {
+    name: 'SlowDisk.z64',
+    size: 4,
+    arrayBuffer: () =>
+      new Promise<ArrayBuffer>((resolve) => {
+        pending.resolve = resolve;
+      }),
+  }) satisfies object as File;
+
+  romInput.files = makeSingleFileList(slowFile);
+  romInput.emit('change');
+
+  await waitMs(45);
+  assert.equal(timeoutCount, 1);
+  assert.deepEqual(statuses, ["Couldn't read the ROM in time — try dropping it again."]);
+
+  pending.resolve?.(new Uint8Array([1, 2, 3, 4]).buffer);
+  await waitMs(10);
+  assert.equal(saveCalls, 0, 'saveRomToLibrary must not run after arrayBuffer() resolves past deadline');
+  assert.deepEqual(
+    statuses,
+    ["Couldn't read the ROM in time — try dropping it again."],
+    'late arrayBuffer() must not overwrite retry status with Hashing & caching',
+  );
+
+  handle.dispose();
+});
