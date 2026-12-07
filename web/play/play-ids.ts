@@ -7,6 +7,9 @@
 export const PLAY_IDS = {
   // Stage, screens & canvas
   unsupportedBrowser: 'unsupported-browser',
+  unsupportedDetail: 'unsupported-detail',
+  unsupportedCopy: 'unsupported-copy',
+  unsupportedWatch: 'unsupported-watch',
   gameLoading: 'game-loading',
   gesturePrompt: 'gesture-prompt',
   game: 'game',
@@ -17,6 +20,8 @@ export const PLAY_IDS = {
 
   // Overlay & room controls
   overlay: 'overlay',
+  playerNameInput: 'player-name-input',
+  nameHint: 'name-hint',
   romDrop: 'rom-drop',
   romStatus: 'rom-status',
   roomDisplay: 'room-display',
@@ -58,6 +63,10 @@ export const PLAY_IDS = {
   spectatorCount: 'v2-spectator-count',
   playerList: 'player-list',
   spectatorList: 'spectator-list',
+
+  // Footer meta & actions
+  knAbout: 'kn-about',
+  knVersion: 'kn-version',
 
   // ROM picker & library
   romFileInput: 'v2-rom-file-input',

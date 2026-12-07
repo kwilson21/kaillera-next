@@ -4,6 +4,7 @@ import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-trans
 import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
 import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from './rom-loader.ts';
+import { DEFAULT_SITE_META_FETCH_TIMEOUT_MS } from './site-meta-binder.ts';
 import { SHELL_TRANSITIONS, type TransitionSpec } from './shell-machine.ts';
 
 /** Screens where a bounded wait can be active and fire its recovery event. */
@@ -102,6 +103,14 @@ export const SHELL_WAITS = [
     recoveryEvent: 'recovery:transfer-stall-cancel',
     activeScreens: ['lobby', 'loading'],
     owner: 'web/play/rom-loader.ts',
+  },
+  {
+    id: 'site-meta-fetch',
+    deadlineConst: 'DEFAULT_SITE_META_FETCH_TIMEOUT_MS',
+    deadlineMs: DEFAULT_SITE_META_FETCH_TIMEOUT_MS,
+    recoveryEvent: 'recovery:transfer-stall-cancel',
+    activeScreens: ['lobby'],
+    owner: 'web/play/site-meta-binder.ts',
   },
 ] as const satisfies readonly ShellWaitSpec[];
 

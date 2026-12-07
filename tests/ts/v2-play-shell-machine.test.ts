@@ -5,6 +5,7 @@ import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/co
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from '../../web/play/core-host.ts';
 import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from '../../web/play/rom-loader.ts';
+import { DEFAULT_SITE_META_FETCH_TIMEOUT_MS } from '../../web/play/site-meta-binder.ts';
 import {
   computeStartButton,
   HOST_ONLY_CONTROL_IDS,
@@ -226,6 +227,7 @@ test('SHELL_WAITS enforces finite ms deadlines, closed-world lookup, and full re
     ['DEFAULT_TEARDOWN_TIMEOUT_MS', DEFAULT_TEARDOWN_TIMEOUT_MS],
     ['DEFAULT_BOOT_READY_TIMEOUT_MS', DEFAULT_BOOT_READY_TIMEOUT_MS],
     ['DEFAULT_ROM_LOAD_TIMEOUT_MS', DEFAULT_ROM_LOAD_TIMEOUT_MS],
+    ['DEFAULT_SITE_META_FETCH_TIMEOUT_MS', DEFAULT_SITE_META_FETCH_TIMEOUT_MS],
     ['SEAL_REPORT_DEADLINE_S * 1000', SEAL_REPORT_DEADLINE_S * 1000],
     ['LOCKSTEP_ABSENT_BOUND_S * 1000', LOCKSTEP_ABSENT_BOUND_S * 1000],
     ['DIRECT_CONNECT_DEADLINE_MS', DIRECT_CONNECT_DEADLINE_MS],
@@ -311,6 +313,10 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       ],
     ],
     ['web/play/rom-loader.ts', [{ waitId: 'rom-hash-load', pattern: 'activeTimer = globalThis.setTimeout(() => {' }]],
+    [
+      'web/play/site-meta-binder.ts',
+      [{ waitId: 'site-meta-fetch', pattern: 'const timer = globalThis.setTimeout(() => {' }],
+    ],
     ['web/play/shell-waits.ts', [{ waitId: null, pattern: 'globalThis.setTimeout(() =>' }]],
   ]);
   const gapTimeoutSites = new Map<string, readonly { readonly gapId: string; readonly pattern: string }[]>([

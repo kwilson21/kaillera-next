@@ -11,6 +11,7 @@ import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import type { MatchSaveStore, VerifiedMatchSave } from './match-save-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
+import { mountSlice3Binders } from './s3b-binders.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
@@ -74,8 +75,12 @@ export async function mountPlayV2Dom(
   const elements = queryPlayUiDom(doc);
   if (!elements) return null;
 
-  if (typeof SharedArrayBuffer === 'undefined') {
-    elements.statusLine.textContent = 'SharedArrayBuffer requires cross-origin isolation (COOP/COEP).';
+  const launch = parsePlayLaunchParams(globalThis.location?.search ?? '');
+  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name });
+  void slice3Binders.siteMeta.loadVersion();
+
+  if (!slice3Binders.support.verdict.supported) {
+    elements.statusLine.textContent = slice3Binders.support.verdict.detail;
     return null;
   }
 
@@ -87,7 +92,6 @@ export async function mountPlayV2Dom(
     ]);
 
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const launch = parsePlayLaunchParams(globalThis.location.search);
   const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
 
@@ -282,6 +286,7 @@ export async function mountPlayV2Dom(
     localPid: launch.pid,
     soloRequested,
     debugUi: launch.debugUi,
+    compatSupported: slice3Binders.support.verdict.supported,
     onLeave: () => {
       viewModel?.leaveRoom();
     },
@@ -348,6 +353,7 @@ export async function mountPlayV2Dom(
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();
+      slice3Binders.dispose();
       shellBinder.dispose();
       liveEmulator?.dispose();
       unbindDom();

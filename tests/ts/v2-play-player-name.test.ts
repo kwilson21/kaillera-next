@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { WIRE_VERSION } from '../../shared/constants.ts';
+import { ClientWsMessageSchema, PlayerNameSchema } from '../../shared/protocol/room-schemas.ts';
 import { sanitizeUserText } from '../../worker/src/auth/admin.ts';
 import {
   DEFAULT_PLAYER_NAME,
@@ -110,4 +112,25 @@ test('player-name.ts is pure (zero DOM references, zero web/src imports)', () =>
   const src = readFileSync(new URL('../../web/play/player-name.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /web\/src\//);
   assert.doesNotMatch(src, /\b(document|window|navigator|HTMLElement)\b/);
+});
+
+test('normalizePlayerName outputs always satisfy shared worker PlayerNameSchema and join ClientWsMessageSchema', () => {
+  for (const input of [null, undefined, ...buildAdversarialPool()]) {
+    const out = normalizePlayerName(input);
+    assert.equal(PlayerNameSchema.safeParse(out).success, true, `PlayerNameSchema rejected ${JSON.stringify(out)}`);
+    const joinMsg = {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid: 'pid-schema-check',
+      name: out,
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: ['rollback-v2'],
+    };
+    assert.equal(
+      ClientWsMessageSchema.safeParse(joinMsg).success,
+      true,
+      `ClientWsMessageSchema rejected ${JSON.stringify(out)}`,
+    );
+  }
 });
