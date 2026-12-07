@@ -18,7 +18,7 @@ fi
 export SOURCE_DATE_EPOCH
 
 bash "${SCRIPT_DIR}/build.sh" --webgl2
-node "${SCRIPT_DIR}/verify-wasm-exports.mjs" "${DIST_DIR}/kn_core_webgl2.wasm"
+node "${SCRIPT_DIR}/verify-wasm-exports.mjs" "${DIST_DIR}/kn_core_webgl2.wasm" "${DIST_DIR}/kn_core_webgl2.mjs" --instantiate-mjs "${DIST_DIR}/kn_core_null_video_real.mjs"
 
 ARTIFACTS=(
   "core-manifest.json"
