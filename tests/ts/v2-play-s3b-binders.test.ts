@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { bindUnsupportedBrowserOverlay, probeBrowserCapabilities } from '../../web/play/browser-probe.ts';
 import { bindPlayerNameDom } from '../../web/play/name-binder.ts';
@@ -247,4 +248,30 @@ test('mountSlice3Binders dispatches COMPAT_UNSUPPORTED when probe fails', () => 
   });
   assert.deepEqual(events, ['COMPAT_UNSUPPORTED']);
   handle.dispose();
+});
+
+test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts mounts Slice 3 before SAB guard', async () => {
+  const { doc, body } = createFakeDoc();
+  const signals: AbortSignal[] = [];
+  const stalledFetch = ((_url: string | URL | Request, init?: RequestInit) => {
+    if (init?.signal) signals.push(init.signal);
+    return new Promise<Response>(() => {});
+  }) satisfies typeof fetch;
+  const siteMeta = bindSiteMetaDom({ doc, fetchImpl: stalledFetch, fetchTimeoutMs: 15 });
+  assert.equal(await siteMeta.loadVersion(), null);
+  await siteMeta.openChangelog();
+  assert.equal(body.children.length, 0);
+  assert.equal(signals.length, 2);
+  assert.equal(
+    signals.every((s) => s.aborted),
+    true,
+  );
+  siteMeta.dispose();
+
+  const indexSrc = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
+  const elemIdx = indexSrc.indexOf('if (!elements) return null;');
+  const mountIdx = indexSrc.indexOf('mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl })');
+  const sabIdx = indexSrc.indexOf("typeof SharedArrayBuffer === 'undefined'");
+  assert.ok(elemIdx >= 0 && mountIdx > elemIdx && sabIdx > mountIdx, 'mountSlice3Binders must run before SAB guard');
+  assert.ok(indexSrc.includes('slice3Binders.siteMeta.loadVersion()') && indexSrc.includes('slice3Binders.dispose()'));
 });

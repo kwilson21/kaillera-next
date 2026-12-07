@@ -11,6 +11,7 @@ import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import type { MatchSaveStore, VerifiedMatchSave } from './match-save-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
+import { mountSlice3Binders } from './s3b-binders.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
@@ -73,6 +74,9 @@ export async function mountPlayV2Dom(
 ): Promise<MountedPlayApp | null> {
   const elements = queryPlayUiDom(doc);
   if (!elements) return null;
+
+  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl });
+  void slice3Binders.siteMeta.loadVersion();
 
   if (typeof SharedArrayBuffer === 'undefined') {
     elements.statusLine.textContent = 'SharedArrayBuffer requires cross-origin isolation (COOP/COEP).';
@@ -348,6 +352,7 @@ export async function mountPlayV2Dom(
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();
+      slice3Binders.dispose();
       shellBinder.dispose();
       liveEmulator?.dispose();
       unbindDom();

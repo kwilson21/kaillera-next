@@ -9,9 +9,12 @@ import {
   type ChangelogRelease,
 } from './site-meta.ts';
 
+export const DEFAULT_SITE_META_FETCH_TIMEOUT_MS = 5_000;
+
 export interface SiteMetaBinderOptions {
   readonly doc: Document;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly fetchTimeoutMs?: number | undefined;
 }
 
 export interface SiteMetaBinderHandle {
@@ -57,12 +60,36 @@ function createDialogCard(doc: Document, title: string, onClose: () => void): Di
 export function bindSiteMetaDom(opts: SiteMetaBinderOptions): SiteMetaBinderHandle {
   const { doc } = opts;
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+  const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_SITE_META_FETCH_TIMEOUT_MS;
   const aboutEl = doc.getElementById(PLAY_IDS.knAbout);
   const versionEl = doc.getElementById(PLAY_IDS.knVersion);
 
   let currentVersion: string | null = null;
   let cachedChangelog: readonly ChangelogRelease[] | null = null;
   let activeDialog: HTMLDialogElement | null = null;
+  const activeControllers = new Set<AbortController>();
+
+  const fetchTextBounded = async (url: string): Promise<string | null> => {
+    if (!fetchImpl) return null;
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    const aborted = new Promise<never>((_resolve, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new Error('site-meta fetch aborted')), { once: true });
+    });
+    const timer = globalThis.setTimeout(() => {
+      controller.abort();
+    }, fetchTimeoutMs);
+    try {
+      const res = await Promise.race([fetchImpl(url, { signal: controller.signal }), aborted]);
+      if (!res.ok) return null;
+      return await Promise.race([res.text(), aborted]);
+    } catch {
+      return null;
+    } finally {
+      globalThis.clearTimeout(timer);
+      activeControllers.delete(controller);
+    }
+  };
 
   const closeActive = (): void => {
     if (!activeDialog) return;
@@ -81,22 +108,17 @@ export function bindSiteMetaDom(opts: SiteMetaBinderOptions): SiteMetaBinderHand
   };
 
   const loadVersion = async (): Promise<string | null> => {
-    if (!fetchImpl) return null;
-    try {
-      const res = await fetchImpl('/static/version.json');
-      if (!res.ok) return null;
-      const parsed = parseVersionJson(await res.text());
-      if (!parsed) return null;
-      currentVersion = parsed.version;
-      const label = formatVersionLabel(parsed.version);
-      if (versionEl) {
-        versionEl.textContent = label;
-        setShown(versionEl, label.length > 0);
-      }
-      return label;
-    } catch {
-      return null;
+    const raw = await fetchTextBounded('/static/version.json');
+    if (raw === null) return null;
+    const parsed = parseVersionJson(raw);
+    if (!parsed) return null;
+    currentVersion = parsed.version;
+    const label = formatVersionLabel(parsed.version);
+    if (versionEl) {
+      versionEl.textContent = label;
+      setShown(versionEl, label.length > 0);
     }
+    return label;
   };
 
   const openAbout = (): void => {
@@ -140,13 +162,9 @@ export function bindSiteMetaDom(opts: SiteMetaBinderOptions): SiteMetaBinderHand
   };
 
   const openChangelog = async (): Promise<void> => {
-    if (!cachedChangelog && fetchImpl) {
-      try {
-        const res = await fetchImpl('/static/changelog.json');
-        if (res.ok) cachedChangelog = parseChangelogJson(await res.text());
-      } catch {
-        return;
-      }
+    if (!cachedChangelog) {
+      const raw = await fetchTextBounded('/static/changelog.json');
+      if (raw !== null) cachedChangelog = parseChangelogJson(raw);
     }
     if (!cachedChangelog) return;
     const releases = buildChangelogView(cachedChangelog);
@@ -191,6 +209,8 @@ export function bindSiteMetaDom(opts: SiteMetaBinderOptions): SiteMetaBinderHand
     openAbout,
     openChangelog,
     dispose(): void {
+      for (const controller of activeControllers) controller.abort();
+      activeControllers.clear();
       aboutEl?.removeEventListener('click', onAboutClick);
       aboutEl?.removeEventListener('keydown', onAboutKey);
       versionEl?.removeEventListener('click', onVersionClick);

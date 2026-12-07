@@ -57,3 +57,4 @@ stateDiagram-v2
 | `frame-clock-freeze` | `FREEZE_RECOVERY_MS` | 1000 | `recovery:freeze-recover` | playing | `web/workers/frame-clock.ts` |
 | `core-worker-boot-ready` | `DEFAULT_BOOT_READY_TIMEOUT_MS` | 30000 | `recovery:teardown-forced` | loading | `web/play/core-host.ts` |
 | `rom-hash-load` | `DEFAULT_ROM_LOAD_TIMEOUT_MS` | 15000 | `recovery:transfer-stall-cancel` | lobby, loading | `web/play/rom-loader.ts` |
+| `site-meta-fetch` | `DEFAULT_SITE_META_FETCH_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/play/site-meta-binder.ts` |
