@@ -150,6 +150,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   listenClick(PLAY_IDS.toolbarLeave, () => {
     onLeave?.();
+    dispatch({ type: 'RETURN_TO_LOBBY' });
   });
   listenClick(PLAY_IDS.toolbarMore, () => {
     dispatch({ type: 'TOGGLE_OVERLAY', overlay: PLAY_IDS.moreDropdown });

@@ -234,6 +234,7 @@ export async function mountPlayV2Dom(
     onLeave: () => {
       liveEmulator?.dispose();
       liveEmulator = null;
+      shellBinder?.dispatch({ type: 'RETURN_TO_LOBBY' });
       void matchSaveStore.deleteRoom(launch.roomId).catch(() => {
         // Ignore IndexedDB errors during optional cleanup.
       });
