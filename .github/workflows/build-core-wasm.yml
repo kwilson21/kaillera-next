@@ -1,0 +1,100 @@
+name: Build Core WASM
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - core/**
+      - .github/workflows/build-core-wasm.yml
+  pull_request:
+    paths:
+      - core/**
+      - .github/workflows/build-core-wasm.yml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    container:
+      image: emscripten/emsdk:4.0.10@sha256:90b757eb11fa9a0e3ce4d2d9f76d932a56018e4accc37b5a28b2783751e60eb7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build deterministic core WASM artifacts
+        run: bash core/build-ci.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kn-core-dist-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            core/dist/kn_core_webgl2.mjs
+            core/dist/kn_core_webgl2.wasm
+            core/dist/kn_core_null_video_real.mjs
+            core/dist/kn_core_null_video_real.wasm
+            core/dist/core-manifest.json
+            core/dist/SHA256SUMS
+
+  repro-check:
+    needs:
+      - build
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    container:
+      image: emscripten/emsdk:4.0.10@sha256:90b757eb11fa9a0e3ce4d2d9f76d932a56018e4accc37b5a28b2783751e60eb7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rebuild core WASM artifacts cleanly
+        run: bash core/build-ci.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: kn-core-dist-${{ github.sha }}
+          path: /tmp/build-1
+      - name: Verify reproducible SHA256SUMS match build 1
+        run: diff -u /tmp/build-1/SHA256SUMS core/dist/SHA256SUMS
+
+  attest:
+    needs:
+      - build
+      - repro-check
+    if: always() && needs.build.result == 'success' && (needs.repro-check.result == 'success' || needs.repro-check.result == 'skipped') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: kn-core-dist-${{ github.sha }}
+          path: dist-attest
+      - name: Verify artifact checksums before attestation
+        run: (cd dist-attest && sha256sum -c SHA256SUMS)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            dist-attest/kn_core_webgl2.wasm
+            dist-attest/kn_core_webgl2.mjs
+            dist-attest/kn_core_null_video_real.wasm
+            dist-attest/kn_core_null_video_real.mjs
+            dist-attest/core-manifest.json
+            dist-attest/SHA256SUMS
