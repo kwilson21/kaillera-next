@@ -1,28 +1,29 @@
-import { SHELL_WAITS, type ShellRecoveryEvent } from './shell-waits.ts';
+import { PLAY_IDS } from './play-ids.ts';
+import type { ShellRecoveryEvent } from './shell-waits.ts';
 
 export const PRIMARY_SCREENS = ['unsupported', 'lobby', 'loading', 'gesture', 'playing', 'error'] as const;
 export type PrimaryScreen = (typeof PRIMARY_SCREENS)[number];
 
 export const PRIMARY_SCREEN_ROOT_IDS = [
-  'unsupported-browser',
-  'overlay',
-  'game-loading',
-  'gesture-prompt',
-  'game',
-  'error-msg',
+  PLAY_IDS.unsupportedBrowser,
+  PLAY_IDS.overlay,
+  PLAY_IDS.gameLoading,
+  PLAY_IDS.gesturePrompt,
+  PLAY_IDS.game,
+  PLAY_IDS.errorMsg,
 ] as const;
 export type PrimaryScreenRootId = (typeof PRIMARY_SCREEN_ROOT_IDS)[number];
 
 export const HOST_ONLY_CONTROL_IDS = [
-  'host-controls',
-  'mode-select',
-  'opt-listed',
-  'delay-picker',
-  'rollback-options',
-  'rom-sharing-options',
-  'early-video-option',
-  'start-btn',
-  'toolbar-end',
+  PLAY_IDS.hostControls,
+  PLAY_IDS.modeSelect,
+  PLAY_IDS.optListed,
+  PLAY_IDS.delayPicker,
+  PLAY_IDS.rollbackOptions,
+  PLAY_IDS.romSharingOptions,
+  PLAY_IDS.earlyVideoOption,
+  PLAY_IDS.startBtn,
+  PLAY_IDS.toolbarEnd,
 ] as const;
 export type HostOnlyControlId = (typeof HOST_ONLY_CONTROL_IDS)[number];
 
@@ -152,7 +153,7 @@ export function computeStartButton(input: {
   return { enabled: true, label: 'Start Game' };
 }
 
-interface TransitionSpec {
+export interface TransitionSpec {
   readonly from: PrimaryScreen;
   readonly event: ShellEventType;
   readonly to: PrimaryScreen;
@@ -306,36 +307,36 @@ function buildShown(state: ShellState, activePrimary: PrimaryScreenRootId) {
   const hostLobby = inLobby && isHost;
 
   return {
-    'unsupported-browser': activePrimary === 'unsupported-browser',
-    overlay: activePrimary === 'overlay',
-    'game-loading': activePrimary === 'game-loading',
-    'gesture-prompt': activePrimary === 'gesture-prompt',
-    game: activePrimary === 'game',
-    'error-msg': activePrimary === 'error-msg',
-    toolbar: inPlaying,
-    'host-controls': hostLobby,
-    'mode-select': hostLobby,
-    'opt-listed': hostLobby,
-    'delay-picker': hostLobby,
-    'rollback-options': hostLobby,
-    'rom-sharing-options': hostLobby,
-    'early-video-option': hostLobby,
-    'start-btn': hostLobby,
-    'toolbar-end': inPlaying && isHost,
-    'guest-status': inLobby && !isHost,
-    'player-controls': inLobby && state.role === 'guest',
-    'host-leave-dialog': inPlaying && state.activeDialog === 'host-leave-dialog',
-    'host-return-dialog': inLobby && state.activeDialog === 'host-return-dialog',
-    'training-consent-dialog': inLobby && state.activeDialog === 'training-consent-dialog',
-    'info-overlay': inPlaying && state.activeOverlay === 'info-overlay',
-    'ingame-remap': inPlaying && state.activeOverlay === 'ingame-remap',
-    'more-dropdown': inPlaying && state.activeOverlay === 'more-dropdown',
-    'reconnecting-banner': state.banners.reconnecting,
-    'match-recovery-banner': inPlaying && state.banners.matchRecovery,
-    'host-wait-banner': inPlaying && state.banners.hostWait,
-    'desync-banner': (inLobby || inPlaying) && state.banners.desyncNotice,
-    'match-save-banner': inLobby && state.banners.matchSavePrompt,
-    'unmute-banner': inPlaying && state.banners.unmutePrompt,
+    [PLAY_IDS.unsupportedBrowser]: activePrimary === PLAY_IDS.unsupportedBrowser,
+    [PLAY_IDS.overlay]: activePrimary === PLAY_IDS.overlay,
+    [PLAY_IDS.gameLoading]: activePrimary === PLAY_IDS.gameLoading,
+    [PLAY_IDS.gesturePrompt]: activePrimary === PLAY_IDS.gesturePrompt,
+    [PLAY_IDS.game]: activePrimary === PLAY_IDS.game,
+    [PLAY_IDS.errorMsg]: activePrimary === PLAY_IDS.errorMsg,
+    [PLAY_IDS.toolbar]: inPlaying,
+    [PLAY_IDS.hostControls]: hostLobby,
+    [PLAY_IDS.modeSelect]: hostLobby,
+    [PLAY_IDS.optListed]: hostLobby,
+    [PLAY_IDS.delayPicker]: hostLobby,
+    [PLAY_IDS.rollbackOptions]: hostLobby,
+    [PLAY_IDS.romSharingOptions]: hostLobby,
+    [PLAY_IDS.earlyVideoOption]: hostLobby,
+    [PLAY_IDS.startBtn]: hostLobby,
+    [PLAY_IDS.toolbarEnd]: inPlaying && isHost,
+    [PLAY_IDS.guestStatus]: inLobby && !isHost,
+    [PLAY_IDS.playerControls]: inLobby && state.role === 'guest',
+    [PLAY_IDS.hostLeaveDialog]: inPlaying && state.activeDialog === PLAY_IDS.hostLeaveDialog,
+    [PLAY_IDS.hostReturnDialog]: inLobby && state.activeDialog === PLAY_IDS.hostReturnDialog,
+    [PLAY_IDS.trainingConsentDialog]: inLobby && state.activeDialog === PLAY_IDS.trainingConsentDialog,
+    [PLAY_IDS.infoOverlay]: inPlaying && state.activeOverlay === PLAY_IDS.infoOverlay,
+    [PLAY_IDS.ingameRemap]: inPlaying && state.activeOverlay === PLAY_IDS.ingameRemap,
+    [PLAY_IDS.moreDropdown]: inPlaying && state.activeOverlay === PLAY_IDS.moreDropdown,
+    [PLAY_IDS.reconnectingBanner]: state.banners.reconnecting,
+    [PLAY_IDS.matchRecoveryBanner]: inPlaying && state.banners.matchRecovery,
+    [PLAY_IDS.hostWaitBanner]: inPlaying && state.banners.hostWait,
+    [PLAY_IDS.desyncBanner]: (inLobby || inPlaying) && state.banners.desyncNotice,
+    [PLAY_IDS.matchSaveBanner]: inLobby && state.banners.matchSavePrompt,
+    [PLAY_IDS.unmuteBanner]: inPlaying && state.banners.unmutePrompt,
   } satisfies Record<string, boolean>;
 }
 
@@ -358,40 +359,4 @@ export function shellView(state: ShellState): ShellViewModel {
     shown: buildShown(state, activePrimary),
     startButton: computeStartButton(state),
   };
-}
-
-/** Deterministic Mermaid `stateDiagram-v2` + waits table generated strictly from code. */
-export function renderShellMachineDoc(): string {
-  const seen = new Set<string>();
-  const lines = [
-    '# v2 Play Shell State Machine',
-    '',
-    'Generated directly from `web/play/shell-machine.ts` and `web/play/shell-waits.ts`.',
-    'Do not edit by hand (`tests/ts/v2-play-shell-machine.test.ts` enforces byte equality).',
-    '',
-    '```mermaid',
-    'stateDiagram-v2',
-    '  [*] --> lobby',
-    '  [*] --> loading: "?solo=1"',
-    '  [*] --> unsupported: "compat fail"',
-  ];
-  for (const t of SHELL_TRANSITIONS) {
-    const spec: TransitionSpec = t;
-    const label = spec.guardLabel ? `${spec.event} (${spec.guardLabel})` : spec.event;
-    const edge = `  ${spec.from} --> ${spec.to}: "${label}"`;
-    if (!seen.has(edge)) {
-      seen.add(edge);
-      lines.push(edge);
-    }
-  }
-  lines.push('```', '', '## Bounded Waits (`SHELL_WAITS`)', '');
-  lines.push('| ID | Constant | Deadline (ms) | Recovery Event | Active Screens | Owner |');
-  lines.push('|---|---|---:|---|---|---|');
-  for (const w of SHELL_WAITS) {
-    lines.push(
-      `| \`${w.id}\` | \`${w.deadlineConst}\` | ${w.deadlineMs} | \`${w.recoveryEvent}\` | ${w.activeScreens.join(', ')} | \`${w.owner}\` |`,
-    );
-  }
-  lines.push('');
-  return lines.join('\n');
 }

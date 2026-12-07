@@ -3,6 +3,7 @@ import { DIRECT_CONNECT_DEADLINE_MS } from '../transport/dual-path.ts';
 import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-transfer.ts';
 import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
 import { DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
+import { SHELL_TRANSITIONS, type TransitionSpec } from './shell-machine.ts';
 
 /** Screens where a bounded wait can be active and fire its recovery event. */
 export type WaitActiveScreen = 'lobby' | 'loading' | 'playing';
@@ -179,4 +180,40 @@ export function startShellWait(
     done: clear,
     cancel: clear,
   };
+}
+
+/** Deterministic Mermaid `stateDiagram-v2` + waits table generated strictly from code. */
+export function renderShellMachineDoc(): string {
+  const seen = new Set<string>();
+  const lines = [
+    '# v2 Play Shell State Machine',
+    '',
+    'Generated directly from `web/play/shell-machine.ts` and `web/play/shell-waits.ts`.',
+    'Do not edit by hand (`tests/ts/v2-play-shell-machine.test.ts` enforces byte equality).',
+    '',
+    '```mermaid',
+    'stateDiagram-v2',
+    '  [*] --> lobby',
+    '  [*] --> loading: "?solo=1"',
+    '  [*] --> unsupported: "compat fail"',
+  ];
+  for (const t of SHELL_TRANSITIONS) {
+    const spec: TransitionSpec = t;
+    const label = spec.guardLabel ? `${spec.event} (${spec.guardLabel})` : spec.event;
+    const edge = `  ${spec.from} --> ${spec.to}: "${label}"`;
+    if (!seen.has(edge)) {
+      seen.add(edge);
+      lines.push(edge);
+    }
+  }
+  lines.push('```', '', '## Bounded Waits (`SHELL_WAITS`)', '');
+  lines.push('| ID | Constant | Deadline (ms) | Recovery Event | Active Screens | Owner |');
+  lines.push('|---|---|---:|---|---|---|');
+  for (const w of SHELL_WAITS) {
+    lines.push(
+      `| \`${w.id}\` | \`${w.deadlineConst}\` | ${w.deadlineMs} | \`${w.recoveryEvent}\` | ${w.activeScreens.join(', ')} | \`${w.owner}\` |`,
+    );
+  }
+  lines.push('');
+  return lines.join('\n');
 }
