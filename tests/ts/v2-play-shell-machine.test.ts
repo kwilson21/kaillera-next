@@ -3,7 +3,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
-import { DEFAULT_TEARDOWN_TIMEOUT_MS } from '../../web/play/core-host.ts';
+import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from '../../web/play/core-host.ts';
+import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from '../../web/play/rom-loader.ts';
 import {
   computeStartButton,
   HOST_ONLY_CONTROL_IDS,
@@ -223,12 +224,15 @@ test('Invariant 3 matches web/src/play/room-view.ts startButton oracle across fu
 test('SHELL_WAITS enforces finite ms deadlines, closed-world lookup, and full recovery handling', async () => {
   const expectedByConst = new Map<string, number>([
     ['DEFAULT_TEARDOWN_TIMEOUT_MS', DEFAULT_TEARDOWN_TIMEOUT_MS],
+    ['DEFAULT_BOOT_READY_TIMEOUT_MS', DEFAULT_BOOT_READY_TIMEOUT_MS],
+    ['DEFAULT_ROM_LOAD_TIMEOUT_MS', DEFAULT_ROM_LOAD_TIMEOUT_MS],
     ['SEAL_REPORT_DEADLINE_S * 1000', SEAL_REPORT_DEADLINE_S * 1000],
     ['LOCKSTEP_ABSENT_BOUND_S * 1000', LOCKSTEP_ABSENT_BOUND_S * 1000],
     ['DIRECT_CONNECT_DEADLINE_MS', DIRECT_CONNECT_DEADLINE_MS],
     ['DEFAULT_TRANSFER_STALL_DEADLINE_MS', DEFAULT_TRANSFER_STALL_DEADLINE_MS],
     ['FREEZE_RECOVERY_MS', FREEZE_RECOVERY_MS],
   ]);
+  const waitsSrc = readRepo('web/play/shell-waits.ts');
   const ids = new Set<string>();
   for (const w of SHELL_WAITS) {
     assert.equal(ids.has(w.id), false, `duplicate wait id ${w.id}`);
@@ -237,6 +241,17 @@ test('SHELL_WAITS enforces finite ms deadlines, closed-world lookup, and full re
     assert.ok(Number.isFinite(w.deadlineMs) && w.deadlineMs > 0, `${w.id}: deadlineMs must be finite > 0`);
     assert.equal(w.deadlineMs, expectedByConst.get(w.deadlineConst), `${w.id}: must match imported constant`);
     assert.equal(getShellWait(w.id).id, w.id);
+
+    const rootConst = w.deadlineConst.split(/\s/)[0];
+    assert.ok(
+      new RegExp(`import\\s*\\{[^}]*\\b${rootConst}\\b`).test(waitsSrc),
+      `${w.id}: shell-waits.ts must import ${rootConst}`,
+    );
+    const escapedExpr = w.deadlineConst.replaceAll('*', '\\*').replaceAll(/\s+/g, '\\s+');
+    assert.ok(
+      new RegExp(`id:\\s*'${w.id}'[\\s\\S]{0,180}?deadlineMs:\\s*${escapedExpr}\\b`).test(waitsSrc),
+      `${w.id}: shell-waits.ts must bind deadlineMs to imported ${w.deadlineConst}, not a numeric literal`,
+    );
 
     for (const activeScreen of w.activeScreens) {
       const hasRule = SHELL_TRANSITIONS.some((t) => t.from === activeScreen && t.event === w.recoveryEvent);
@@ -276,20 +291,27 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
   }
 
   // Forward check: every pinned GAP anchor must still exist in its declared file.
+  assert.equal(SHELL_WAIT_GAPS.length, 3, 'Stage 1 Slice 2B gaps must be retired, leaving 3 Stage 2 gaps');
   const gapAnchoredFiles = new Set<string>();
   for (const gap of SHELL_WAIT_GAPS) {
+    assert.equal(gap.targetPhase, 'Stage 2', `GAP "${gap.id}" should only remain deferred to Stage 2`);
     const src = readRepo(gap.file);
     assert.ok(src.includes(gap.anchor), `GAP "${gap.id}" anchor "${gap.anchor}" missing in ${gap.file}`);
     gapAnchoredFiles.add(gap.file);
   }
 
-  // Reverse check: every setTimeout in web/play & web/transport is either a known bounded site or pinned in SHELL_WAIT_GAPS.
-  const boundedSites = new Map<string, readonly string[]>([
+  // Reverse check: every setTimeout in web/play & web/transport is either a known bounded site backed by SHELL_WAITS or pinned in SHELL_WAIT_GAPS.
+  const boundedSites = new Map<string, readonly { readonly waitId: ShellWaitId | null; readonly pattern: string }[]>([
     [
       'web/play/core-host.ts',
-      ['globalThis.setTimeout(resolve, 0)', 'globalThis.setTimeout(resolve, this.teardownTimeoutMs)'],
+      [
+        { waitId: null, pattern: 'globalThis.setTimeout(resolve, 0)' },
+        { waitId: 'worker-teardown', pattern: 'globalThis.setTimeout(resolve, this.teardownTimeoutMs)' },
+        { waitId: 'core-worker-boot-ready', pattern: 'this.bootTimer = globalThis.setTimeout(() => {' },
+      ],
     ],
-    ['web/play/shell-waits.ts', ['globalThis.setTimeout(() =>']],
+    ['web/play/rom-loader.ts', [{ waitId: 'rom-hash-load', pattern: 'activeTimer = globalThis.setTimeout(() => {' }]],
+    ['web/play/shell-waits.ts', [{ waitId: null, pattern: 'globalThis.setTimeout(() =>' }]],
   ]);
   const gapTimeoutSites = new Map<string, readonly { readonly gapId: string; readonly pattern: string }[]>([
     ['web/play/index.ts', [{ gapId: 'ws-room-connect', pattern: 'globalThis.setTimeout(fn, delayMs)' }]],
@@ -299,14 +321,17 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
     for (const line of src.split('\n')) {
       if (!/\bsetTimeout\s*\(/.test(line)) continue;
       const trimmed = line.trim();
-      const inBounded = (boundedSites.get(file) ?? []).some((pat) => trimmed.includes(pat));
+      const boundedMatch = (boundedSites.get(file) ?? []).find((site) => trimmed.includes(site.pattern));
+      const inBounded =
+        boundedMatch !== undefined &&
+        (boundedMatch.waitId === null || SHELL_WAITS.some((wait) => wait.id === boundedMatch.waitId));
       const inGap = (gapTimeoutSites.get(file) ?? []).some(
         (g) => trimmed.includes(g.pattern) && SHELL_WAIT_GAPS.some((gap) => gap.id === g.gapId),
       );
-      assert.ok(inBounded || inGap, `Unlisted setTimeout in ${file}: ${trimmed}`);
+      assert.ok(inBounded || inGap, `Unlisted or unbacked setTimeout in ${file}: ${trimmed}`);
     }
   }
-  assert.ok(gapAnchoredFiles.size >= 3);
+  assert.ok(gapAnchoredFiles.size >= 2);
 });
 
 test('docs/v2-play-shell-machine.md matches generated Mermaid stateDiagram-v2 byte-for-byte', () => {
