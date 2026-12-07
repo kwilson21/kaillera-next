@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../../shared/zod-jitless.ts';
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, SILENT_ROOM_GRACE_S } from '../../../shared/constants.ts';
 import { GameModeSchema, RoomIdSchema, type GameMode, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import type { FinalizedSeal, ResultSettlement, RoomDomain } from '../domain/room-state.ts';

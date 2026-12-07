@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../../shared/zod-jitless.ts';
 import { KrecHeaderSchema } from '../../../shared/protocol/krec-schemas.ts';
 import { GameModeSchema, RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import type { R2BucketLike } from '../cron/cf-adapters.ts';

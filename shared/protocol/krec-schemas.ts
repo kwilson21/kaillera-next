@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../zod-jitless.ts';
 import { AttemptIdSchema, FrameSchema, N64InputTupleSchema, Sha256HexSchema, SlotSchema } from './control-schemas.ts';
 
 /**

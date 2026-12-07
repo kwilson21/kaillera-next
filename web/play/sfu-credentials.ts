@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../shared/zod-jitless.ts';
 import type { SfuProviderKind, SfuSessionCredentials } from '../transport/sfu-adapter.ts';
 
 const SfuGrantResponseSchema = z

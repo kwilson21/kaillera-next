@@ -1,5 +1,5 @@
 import { gunzipSync, gzipSync } from 'fflate';
-import { z } from 'zod';
+import { z } from '../../shared/zod-jitless.ts';
 import { KrecHeaderSchema, TrainingArrivalSampleSchema, type KrecHeader } from '../../shared/protocol/krec-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { SimulationCore } from '../netcode/rollback-types.ts';

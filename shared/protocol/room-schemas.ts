@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../zod-jitless.ts';
 import { MAX_DELAY, MAX_PLAYERS, WIRE_VERSION } from '../constants.ts';
 import { AttemptIdSchema, FrameSchema, Sha256HexSchema, SlotSchema } from './control-schemas.ts';
 
