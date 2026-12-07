@@ -80,7 +80,7 @@ test(
       csp: [...globalThis.__knCspViolations],
     }));
     assert.ok(snap.detail.length > 0);
-    assert.equal(snap.watchVisible, true);
+    assert.equal(snap.watchVisible, false);
     assert.deepEqual([snap.csp, consoleErrors], [[], []]);
   },
 );

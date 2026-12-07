@@ -157,7 +157,8 @@ const SOLO_ROOM = 'LEAVE1';
 async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>): Promise<void> {
   const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0 };
   const names = ['knLeaveProbe', 'location', 'HTMLElement', 'addEventListener', 'removeEventListener'];
-  for (const name of names) assert.equal(Reflect.has(globalThis, name), false, `unexpected Node global ${name}`);
+  const caps = ['RTCPeerConnection', 'crossOriginIsolated', 'OffscreenCanvas'];
+  for (const name of [...names, ...caps]) assert.equal(Reflect.has(globalThis, name), false, `unexpected ${name}`);
   Reflect.set(globalThis, 'knLeaveProbe', probe);
   Reflect.set(globalThis, 'location', {
     search: `?room=${SOLO_ROOM}&pid=p1&name=Alice&solo=1`,
@@ -168,10 +169,21 @@ async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>
   Reflect.set(globalThis, 'HTMLElement', FakeHtmlElement);
   Reflect.set(globalThis, 'addEventListener', () => {});
   Reflect.set(globalThis, 'removeEventListener', () => {});
+  Reflect.set(globalThis, 'RTCPeerConnection', function () {});
+  Reflect.set(globalThis, 'crossOriginIsolated', true);
+  Reflect.set(
+    globalThis,
+    'OffscreenCanvas',
+    class {
+      getContext() {
+        return {};
+      }
+    },
+  );
   try {
     await body(probe);
   } finally {
-    for (const name of names) Reflect.deleteProperty(globalThis, name);
+    for (const name of [...names, ...caps]) Reflect.deleteProperty(globalThis, name);
   }
 }
 

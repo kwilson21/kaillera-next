@@ -78,8 +78,8 @@ export async function mountPlayV2Dom(
   const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl });
   void slice3Binders.siteMeta.loadVersion();
 
-  if (typeof SharedArrayBuffer === 'undefined') {
-    elements.statusLine.textContent = 'SharedArrayBuffer requires cross-origin isolation (COOP/COEP).';
+  if (!slice3Binders.support.verdict.supported) {
+    elements.statusLine.textContent = slice3Binders.support.verdict.detail;
     return null;
   }
 
@@ -286,6 +286,7 @@ export async function mountPlayV2Dom(
     localPid: launch.pid,
     soloRequested,
     debugUi: launch.debugUi,
+    compatSupported: slice3Binders.support.verdict.supported,
     onLeave: () => {
       viewModel?.leaveRoom();
     },

@@ -60,7 +60,7 @@ export function bindUnsupportedBrowserOverlay(opts: UnsupportedOverlayOptions): 
 
   if (detail) detail.textContent = verdict.detail;
   setShown(root, !verdict.supported);
-  setShown(watchBtn, !verdict.supported && verdict.canWatchInstead);
+  setShown(watchBtn, !verdict.supported && verdict.canWatchInstead && Boolean(opts.onWatchInstead));
 
   const shareUrl = opts.shareUrl ?? globalThis.location?.href ?? '';
   const onCopy = (): void => {

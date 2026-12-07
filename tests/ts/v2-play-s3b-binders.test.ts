@@ -13,11 +13,6 @@ class FakeEl {
   hidden = false;
   textContent = '';
   value = '';
-  className = '';
-  type = '';
-  href = '';
-  target = '';
-  rel = '';
   readonly classes = new Set<string>();
   readonly attrs = new Map<string, string>();
   readonly children: FakeEl[] = [];
@@ -38,12 +33,9 @@ class FakeEl {
     this.tagName = tagName;
   }
   addEventListener(type: string, fn: (ev: Event) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
+    const set = this.listeners.get(type) ?? new Set<(ev: Event) => void>();
     set.add(fn);
+    this.listeners.set(type, set);
   }
   removeEventListener(type: string, fn: (ev: Event) => void): void {
     this.listeners.get(type)?.delete(fn);
@@ -64,8 +56,7 @@ class FakeEl {
     this.attrs.set(k, v);
   }
   append(...nodes: FakeEl[]): void {
-    for (const node of nodes) node.parent = this;
-    this.children.push(...nodes);
+    for (const node of nodes) this.appendChild(node);
   }
   appendChild(node: FakeEl): FakeEl {
     node.parent = this;
@@ -78,8 +69,6 @@ class FakeEl {
     if (idx >= 0) this.parent.children.splice(idx, 1);
     this.parent = null;
   }
-  showModal(): void {}
-  close(): void {}
 }
 
 function createFakeDoc() {
@@ -89,11 +78,15 @@ function createFakeDoc() {
     byId.set(id, el);
     return el;
   };
-  reg(PLAY_IDS.unsupportedBrowser).hidden = true;
-  reg(PLAY_IDS.unsupportedDetail);
-  reg(PLAY_IDS.unsupportedCopy);
-  reg(PLAY_IDS.unsupportedWatch).hidden = true;
-  const playerList = reg(PLAY_IDS.playerList);
+  const hiddenIds = new Set<string>([
+    PLAY_IDS.unsupportedBrowser,
+    PLAY_IDS.unsupportedWatch,
+    PLAY_IDS.spectatorList,
+    PLAY_IDS.nameHint,
+    PLAY_IDS.knVersion,
+  ]);
+  for (const id of Object.values(PLAY_IDS)) reg(id).hidden = hiddenIds.has(id);
+  const playerList = byId.get(PLAY_IDS.playerList)!;
   for (let s = 0; s < 4; s += 1) {
     const slotEl = new FakeEl();
     for (const cls of ['.name', '.rom-status', '.claim-slot-btn', '.gamepad', '.device']) {
@@ -101,11 +94,6 @@ function createFakeDoc() {
     }
     playerList.bySelector.set(`.player-slot[data-slot="${s}"]`, slotEl);
   }
-  reg(PLAY_IDS.spectatorList).hidden = true;
-  reg(PLAY_IDS.playerNameInput);
-  reg(PLAY_IDS.nameHint).hidden = true;
-  reg(PLAY_IDS.knAbout);
-  reg(PLAY_IDS.knVersion).hidden = true;
 
   // SAFETY: fake Document implements only the DOM members our Slice 3B binders touch in unit tests.
   const doc = Object.assign(Object.create(null), {
@@ -130,6 +118,9 @@ test('browser-probe evaluates capabilities and toggles #unsupported-browser and 
   const { doc, byId } = createFakeDoc();
   let watched = false;
   let copied = '';
+  const unwired = bindUnsupportedBrowserOverlay({ doc, capabilities: caps });
+  assert.equal(byId.get(PLAY_IDS.unsupportedWatch)?.hidden, true);
+  unwired.dispose();
   const handle = bindUnsupportedBrowserOverlay({
     doc,
     capabilities: caps,
@@ -262,16 +253,19 @@ test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts 
   await siteMeta.openChangelog();
   assert.equal(body.children.length, 0);
   assert.equal(signals.length, 2);
-  assert.equal(
-    signals.every((s) => s.aborted),
-    true,
-  );
+  assert.equal(signals.filter((s) => s.aborted).length, 2);
   siteMeta.dispose();
 
   const indexSrc = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
   const elemIdx = indexSrc.indexOf('if (!elements) return null;');
   const mountIdx = indexSrc.indexOf('mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl })');
-  const sabIdx = indexSrc.indexOf("typeof SharedArrayBuffer === 'undefined'");
-  assert.ok(elemIdx >= 0 && mountIdx > elemIdx && sabIdx > mountIdx, 'mountSlice3Binders must run before SAB guard');
+  const gateIdx = indexSrc.indexOf('if (!slice3Binders.support.verdict.supported)');
+  const sabIdx = indexSrc.indexOf('createInputSab()');
+  assert.ok(
+    elemIdx >= 0 && mountIdx > elemIdx && gateIdx > mountIdx && sabIdx > gateIdx,
+    'Slice 3 gate must precede SAB setup',
+  );
+  assert.equal(indexSrc.includes("typeof SharedArrayBuffer === 'undefined'"), false);
+  assert.ok(indexSrc.includes('compatSupported: slice3Binders.support.verdict.supported'));
   assert.ok(indexSrc.includes('slice3Binders.siteMeta.loadVersion()') && indexSrc.includes('slice3Binders.dispose()'));
 });
