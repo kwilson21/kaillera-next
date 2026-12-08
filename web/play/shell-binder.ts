@@ -8,6 +8,7 @@ import {
   shellView,
   transitionShell,
   type PrimaryScreen,
+  type ShellDialog,
   type ShellEvent,
   type ShellMode,
   type ShellOverlay,
@@ -82,6 +83,7 @@ export interface ShellBinderOptions {
   readonly clipboard?: ClipboardTarget | null | undefined;
   readonly onCopyStatus?: ((message: string) => void) | undefined;
   readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
+  readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
   readonly onLeave?: () => void;
 }
 
@@ -106,6 +108,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let rejectedAttemptId: number | null = null;
   let lastScreen: PrimaryScreen | null = null;
   let lastInLobby: boolean | null = null;
+  let lastDialog: ShellDialog | null = null;
 
   const applyAndNotify = (effectiveView: ShellViewModel): void => {
     applyShellView(doc, effectiveView, debugUi);
@@ -114,6 +117,12 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       lastScreen = effectiveView.screen;
       lastInLobby = inLobby;
       opts.onScreenChange?.(effectiveView.screen, inLobby);
+    }
+    const activeDialog: ShellDialog =
+      effectiveView.screen === 'lobby' && previewPhase !== 'none' ? 'none' : state.activeDialog;
+    if (activeDialog !== lastDialog) {
+      lastDialog = activeDialog;
+      opts.onDialogChange?.(activeDialog);
     }
   };
 
