@@ -46,6 +46,7 @@ export interface CreateRoomResponse {
 export interface PlayUrlIdentity {
   readonly name?: string;
   readonly pid?: string;
+  readonly sfuProvider?: 'cloudflare-realtime' | 'livekit' | undefined;
 }
 
 export function resolvePlayUrl(roomId: string, engineVersion: EngineVersion, identity?: PlayUrlIdentity): string {
@@ -53,6 +54,7 @@ export function resolvePlayUrl(roomId: string, engineVersion: EngineVersion, ide
   params.set('room', roomId);
   if (identity?.name) params.set('name', identity.name);
   if (identity?.pid) params.set('pid', identity.pid);
+  if (identity?.sfuProvider === 'livekit') params.set('sfu', 'livekit');
   const query = params.toString();
   return engineVersion === 'v2' ? `/play/play-v2.html?${query}` : `/play.html?${query}`;
 }
@@ -154,6 +156,7 @@ export class LobbyClient {
       resolvedPlayUrl: resolvePlayUrl(parsed.roomId, parsed.view.engineVersion, {
         name: validated.hostName,
         pid: creatorPid,
+        sfuProvider: parsed.view.sfuProvider,
       }),
     };
   }

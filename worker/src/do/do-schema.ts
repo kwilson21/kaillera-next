@@ -13,7 +13,7 @@ export interface PortableSqlStorage {
   exec(query: string, ...bindings: SqlValue[]): SqlCursor;
 }
 
-export const DO_SCHEMA_VERSION = 2;
+export const DO_SCHEMA_VERSION = 3;
 
 export const DO_V1_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS schema_meta (
@@ -79,5 +79,21 @@ export const DO_V2_STATEMENTS: readonly string[] = [
     room_name TEXT NOT NULL,
     game_title TEXT NOT NULL,
     owner_disconnected_at_ms INTEGER
+  )`,
+];
+
+/**
+ * V2 -> V3 strictly additive migration (V and V+1 coexist safely during rolling deploy).
+ */
+export const DO_V3_STATEMENTS: readonly string[] = [
+  `ALTER TABLE room_meta ADD COLUMN attempt_slots_json TEXT`,
+  `ALTER TABLE room_meta ADD COLUMN sfu_provider TEXT DEFAULT NULL`,
+  `CREATE TABLE IF NOT EXISTS sfu_sessions (
+    session_id TEXT PRIMARY KEY,
+    slot INTEGER NOT NULL,
+    pid TEXT NOT NULL,
+    seat_generation INTEGER NOT NULL,
+    attempt_id INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
   )`,
 ];

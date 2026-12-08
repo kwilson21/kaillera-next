@@ -1,4 +1,10 @@
-import { DO_SCHEMA_VERSION, DO_V1_STATEMENTS, DO_V2_STATEMENTS, type PortableSqlStorage } from './do-schema.ts';
+import {
+  DO_SCHEMA_VERSION,
+  DO_V1_STATEMENTS,
+  DO_V2_STATEMENTS,
+  DO_V3_STATEMENTS,
+  type PortableSqlStorage,
+} from './do-schema.ts';
 
 export const DO_MIGRATION_BUDGET_MS = 25_000;
 
@@ -92,6 +98,28 @@ export function migrateDoStorage(
     sql.exec(`UPDATE schema_meta SET schema_version = 2, updated_at_ms = ? WHERE id = 1`, now());
     version = 2;
     appliedVersions.push(2);
+  }
+
+  if (now() - startMs > budgetMs) {
+    throw new Error(`DO migration exceeded budget (${budgetMs} ms) after v${version}`);
+  }
+
+  if (version < 3 && target >= 3) {
+    const alterAttemptSlots = DO_V3_STATEMENTS[0];
+    if (alterAttemptSlots && !columnExists(sql, 'room_meta', 'attempt_slots_json')) {
+      sql.exec(alterAttemptSlots);
+    }
+    const alterSfuProvider = DO_V3_STATEMENTS[1];
+    if (alterSfuProvider && !columnExists(sql, 'room_meta', 'sfu_provider')) {
+      sql.exec(alterSfuProvider);
+    }
+    for (let i = 2; i < DO_V3_STATEMENTS.length; i += 1) {
+      const stmt = DO_V3_STATEMENTS[i];
+      if (stmt) sql.exec(stmt);
+    }
+    sql.exec(`UPDATE schema_meta SET schema_version = 3, updated_at_ms = ? WHERE id = 1`, now());
+    version = 3;
+    appliedVersions.push(3);
   }
 
   const elapsedMs = Math.max(0, now() - startMs);

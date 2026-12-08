@@ -1,14 +1,17 @@
 import { MAX_PLAYERS } from '../../../shared/constants.ts';
-import type { GameMode } from '../../../shared/protocol/room-schemas.ts';
+import type { GameMode, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
 import { RoomDomain } from '../domain/room-state.ts';
 import type { SealCollection } from '../domain/seal-frame.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
+import type { SfuSessionRecord } from './room-do-storage.ts';
+import { loadSfuSessionsSql } from './room-sfu-sessions.ts';
 
 export interface HydratedRoomState {
   readonly room: RoomDomain;
   readonly roomName: string;
   readonly gameTitle: string;
   readonly lastLobbyPublishMs: number;
+  readonly sfuSessions: Map<string, SfuSessionRecord>;
 }
 
 function asString(value: SqlValue | undefined): string | null {
@@ -33,16 +36,20 @@ function asRoomState(value: SqlValue | undefined): 'lobby' | 'playing' | 'closed
   return 'lobby';
 }
 
+function asSfuProvider(value: SqlValue | undefined): SfuProvider | null {
+  return value === 'livekit' || value === 'cloudflare-realtime' ? value : null;
+}
+
 function tableExists(sql: PortableSqlStorage, tableName: string): boolean {
   const rows = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).toArray();
   return rows.length > 0;
 }
 
-function parseExpectedReporters(raw: SqlValue | undefined): number[] {
-  if (typeof raw !== 'string') return [];
+function parseNullableSlotArray(raw: SqlValue | undefined): number[] | null {
+  if (typeof raw !== 'string') return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return null;
     const out: number[] = [];
     for (const item of parsed) {
       if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && item < MAX_PLAYERS) {
@@ -51,7 +58,7 @@ function parseExpectedReporters(raw: SqlValue | undefined): number[] {
     }
     return out;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -66,8 +73,8 @@ export function persistRoomState(
     `INSERT INTO room_meta (
       id, room_id, room_version, mode, listed, has_password, capture_allowed,
       room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
-      session_save_hash, state, updated_at_ms, engine_version
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2')
+      session_save_hash, state, updated_at_ms, engine_version, attempt_slots_json, sfu_provider
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2', ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       room_id = excluded.room_id,
       room_version = excluded.room_version,
@@ -83,7 +90,9 @@ export function persistRoomState(
       rom_sha256 = excluded.rom_sha256,
       session_save_hash = excluded.session_save_hash,
       state = excluded.state,
-      updated_at_ms = excluded.updated_at_ms`,
+      updated_at_ms = excluded.updated_at_ms,
+      attempt_slots_json = excluded.attempt_slots_json,
+      sfu_provider = excluded.sfu_provider`,
     room.roomId,
     room.roomVersion,
     room.mode,
@@ -99,6 +108,8 @@ export function persistRoomState(
     room.sessionSaveHash,
     room.state,
     nowMs,
+    room.attemptSlots !== null ? JSON.stringify(room.attemptSlots) : null,
+    room.sfuProvider,
   );
 
   if (tableExists(sql, 'room_runtime_meta')) {
@@ -199,7 +210,7 @@ export function loadPersistedRoomState(
     .exec(
       `SELECT room_id, room_version, mode, listed, has_password, capture_allowed,
               room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
-              session_save_hash, state, updated_at_ms
+              session_save_hash, state, updated_at_ms, attempt_slots_json, sfu_provider
          FROM room_meta
         WHERE id = 1`,
     )
@@ -217,6 +228,7 @@ export function loadPersistedRoomState(
     listed: asBool(meta.listed),
     hasPassword: asBool(meta.has_password),
     captureAllowed: asBool(meta.capture_allowed),
+    sfuProvider: asSfuProvider(meta.sfu_provider),
     nowMs: updatedAtMs,
     mutantIgnoreConnectionId: opts.mutantIgnoreConnectionId ?? false,
   });
@@ -230,6 +242,7 @@ export function loadPersistedRoomState(
   domain.romSha256 = asString(meta.rom_sha256);
   domain.sessionSaveHash = asString(meta.session_save_hash);
   domain.state = asRoomState(meta.state);
+  domain.attemptSlots = parseNullableSlotArray(meta.attempt_slots_json);
   domain.lastActivityMs = updatedAtMs;
 
   if (tableExists(sql, 'room_seats')) {
@@ -317,7 +330,7 @@ export function loadPersistedRoomState(
       const collection: SealCollection = {
         attemptId: domain.attemptId,
         departedSlot,
-        expectedReporters: parseExpectedReporters(row.expected_reporters_json),
+        expectedReporters: parseNullableSlotArray(row.expected_reporters_json) ?? [],
         startedAtMs,
         deadlineAtMs,
         reports: reportsBySlot.get(departedSlot) ?? new Map<number, number>(),
@@ -332,5 +345,6 @@ export function loadPersistedRoomState(
     roomName,
     gameTitle,
     lastLobbyPublishMs: updatedAtMs,
+    sfuSessions: loadSfuSessionsSql(sql),
   };
 }

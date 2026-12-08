@@ -1,5 +1,11 @@
 import { z } from '../../../shared/zod-jitless.ts';
-import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import {
+  LobbyListResponseSchema,
+  RoomViewSchema,
+  SfuProviderSchema,
+  type RoomView,
+  type SfuProvider,
+} from '../../../shared/protocol/room-schemas.ts';
 import { AdminAuthGuard } from '../auth/admin.ts';
 import type { D1DatabaseLike, R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
 import { LobbyDOController } from '../do/lobby-do.ts';
@@ -8,10 +14,13 @@ import {
   RoomDOController,
   type AllocateRoomInput,
   type DurableObjectNamespaceLike,
+  type RegisterSfuSessionInput,
   type UploadScopeCheck,
   type UploadScopeResult,
   type VerifyMemberInput,
   type VerifyMemberResult,
+  type VerifySfuSessionInput,
+  type VerifySfuSessionResult,
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import type {
@@ -97,6 +106,7 @@ interface MutableVerifyMemberResult {
   role: 'host' | 'player' | 'spectator';
   slot?: number;
   attemptId?: number;
+  pinnedSfuProvider?: SfuProvider;
 }
 
 interface MutableSfuBrokerConfig {
@@ -141,6 +151,12 @@ const VerifyMemberResponseSchema = z.object({
   role: z.enum(['host', 'player', 'spectator']).optional(),
   slot: z.number().int().optional(),
   attemptId: z.number().int().optional(),
+  pinnedSfuProvider: SfuProviderSchema.optional(),
+});
+
+const VerifySfuSessionResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
 });
 
 // Isolate-scoped security & idempotency state preserved across Worker `fetch()` calls.
@@ -260,6 +276,15 @@ export function createLocalWorkerHarness(
       if (!controller) return { ok: false, reason: 'Room not found' };
       return controller.verifyMember(input);
     },
+    async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<void> {
+      const controller = rooms.get(roomId);
+      if (controller) await controller.registerSfuSession(input);
+    },
+    async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
+      const controller = rooms.get(roomId);
+      if (!controller) return { ok: false, reason: 'Room not found' };
+      return controller.verifySfuSessionOwner(input);
+    },
     async upgradeWebSocket(roomId: string, _request: Request): Promise<Response> {
       const controller = rooms.get(roomId);
       if (!controller || !controller.isAllocated()) {
@@ -303,6 +328,7 @@ function toVerifyMemberResult(parsed: z.infer<typeof VerifyMemberResponseSchema>
   const result: MutableVerifyMemberResult = { ok: true, reason: null, role: parsed.role };
   if (parsed.slot !== undefined) result.slot = parsed.slot;
   if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
+  if (parsed.pinnedSfuProvider !== undefined) result.pinnedSfuProvider = parsed.pinnedSfuProvider;
   return result;
 }
 
@@ -378,6 +404,33 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
       );
       const parsed = VerifyMemberResponseSchema.safeParse(await resp.json());
       return parsed.success ? toVerifyMemberResult(parsed.data) : { ok: false, reason: 'Invalid RoomDO response' };
+    },
+    async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<void> {
+      if (!roomNs) return;
+      const stub = roomNs.get(roomNs.idFromName(roomId));
+      const resp = await stub.fetch(
+        new Request('https://room.internal/sfu-session/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        }),
+      );
+      if (!resp.ok) throw new Error(`RoomDO /sfu-session/register failed with HTTP ${resp.status}`);
+    },
+    async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
+      if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
+      const stub = roomNs.get(roomNs.idFromName(roomId));
+      const resp = await stub.fetch(
+        new Request('https://room.internal/sfu-session/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        }),
+      );
+      const parsed = VerifySfuSessionResponseSchema.safeParse(await resp.json());
+      return parsed.success
+        ? { ok: parsed.data.ok, reason: parsed.data.reason ?? null }
+        : { ok: false, reason: 'Invalid RoomDO response' };
     },
     async upgradeWebSocket(roomId: string, request: Request): Promise<Response> {
       if (!roomNs) return Response.json({ error: 'ROOM_DO binding not configured' }, { status: 503 });

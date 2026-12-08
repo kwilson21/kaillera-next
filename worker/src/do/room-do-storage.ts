@@ -1,10 +1,19 @@
 import { z } from '../../../shared/zod-jitless.ts';
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, SILENT_ROOM_GRACE_S } from '../../../shared/constants.ts';
-import { GameModeSchema, RoomIdSchema, type GameMode, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import {
+  GameModeSchema,
+  RoomIdSchema,
+  SfuProviderSchema,
+  type GameMode,
+  type RoomView,
+  type SfuProvider,
+} from '../../../shared/protocol/room-schemas.ts';
 import type { FinalizedSeal, ResultSettlement, RoomDomain } from '../domain/room-state.ts';
 import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStateLike, DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
+
+export const CF_SESSION_ID_REGEX = /^[A-Za-z0-9_-]{4,128}$/;
 
 export {
   loadPersistedRoomState,
@@ -34,6 +43,7 @@ export interface AllocateRoomInput {
   readonly listed: boolean;
   readonly hasPassword: boolean;
   readonly captureAllowed: boolean;
+  readonly sfuProvider?: SfuProvider | undefined;
   readonly nowMs?: number;
 }
 
@@ -117,6 +127,7 @@ export interface VerifyMemberResult {
   readonly role?: 'host' | 'player' | 'spectator';
   readonly slot?: number;
   readonly attemptId?: number;
+  readonly pinnedSfuProvider?: SfuProvider | undefined;
 }
 
 export interface RoomDOControllerOptions {
@@ -130,6 +141,35 @@ export interface RoomDOControllerOptions {
   readonly mutantIgnoreConnectionId?: boolean;
 }
 
+export interface SfuSessionRecord {
+  readonly sessionId: string;
+  readonly slot: number;
+  readonly pid: string;
+  readonly seatGeneration: number;
+  readonly attemptId: number;
+  readonly createdAtMs: number;
+}
+
+export interface RegisterSfuSessionInput {
+  readonly sessionId: string;
+  readonly slot: number;
+  readonly pid: string;
+  readonly seatGeneration: number;
+  readonly attemptId: number;
+}
+
+export interface VerifySfuSessionInput {
+  readonly sessionId: string;
+  readonly pid: string;
+  readonly slot: number;
+  readonly seatGeneration: number;
+}
+
+export interface VerifySfuSessionResult {
+  readonly ok: boolean;
+  readonly reason: string | null;
+}
+
 export const AllocateRoomRequestSchema = z
   .object({
     roomId: RoomIdSchema,
@@ -140,6 +180,26 @@ export const AllocateRoomRequestSchema = z
     listed: z.boolean(),
     hasPassword: z.boolean(),
     captureAllowed: z.boolean(),
+    sfuProvider: SfuProviderSchema.optional(),
+  })
+  .strict();
+
+export const RegisterSfuSessionSchema = z
+  .object({
+    sessionId: z.string().regex(CF_SESSION_ID_REGEX),
+    slot: z.number().int().min(0).max(3),
+    pid: z.string().min(1).max(64),
+    seatGeneration: z.number().int().min(1),
+    attemptId: z.number().int().min(0),
+  })
+  .strict();
+
+export const VerifySfuSessionSchema = z
+  .object({
+    sessionId: z.string().regex(CF_SESSION_ID_REGEX),
+    pid: z.string().min(1).max(64),
+    slot: z.number().int().min(0).max(3),
+    seatGeneration: z.number().int().min(1),
   })
   .strict();
 
