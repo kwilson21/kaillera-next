@@ -6,6 +6,8 @@ import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import { RoomWsClient } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
+import type { StorageLike } from './host-settings.ts';
+import { bindHostSettingsDom, type HostSettingsBinderHandle } from './host-settings-binder.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
@@ -69,6 +71,7 @@ export interface MountPlayV2Options {
   readonly fetchImpl?: typeof fetch;
   readonly navigate?: ((url: string) => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
+  readonly storage?: StorageLike | null | undefined;
   readonly onRestoredSnapshot?: (record: VerifiedMatchSave) => void;
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
@@ -111,6 +114,7 @@ export async function mountPlayV2Dom(
   let wsClientRef: RoomWsClient | null = null;
   let liveEmulator: LiveEmulatorHandle | null = null;
   let shellBinder: ShellBinder | null = null;
+  let hostSettingsBinder: HostSettingsBinderHandle | null = null;
   let s6BindersRef: Slice6BindersHandle | null = null;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
@@ -326,6 +330,9 @@ export async function mountPlayV2Dom(
     onScreenChange: (_screen, inLobby) => {
       noticesBinder.placeNotices(inLobby);
     },
+    onHostControlsRender: (hostShown) => {
+      hostSettingsBinder?.syncVisibility(hostShown);
+    },
     onDialogChange: (dialog) => {
       s6Binders.syncDialog(dialog);
     },
@@ -346,6 +353,7 @@ export async function mountPlayV2Dom(
       shellBinder?.dispatch({ type: 'SET_BANNER', key: 'matchSavePrompt', open: wantSave });
     }
   });
+  hostSettingsBinder = bindHostSettingsDom({ doc, storage: opts.storage, shellBinder });
 
   let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
@@ -407,6 +415,7 @@ export async function mountPlayV2Dom(
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();
       slice3Binders.dispose();
+      hostSettingsBinder?.dispose();
       s6Binders.dispose();
       shellBinder.dispose();
       noticesBinder.dispose();

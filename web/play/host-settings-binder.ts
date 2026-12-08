@@ -1,0 +1,138 @@
+import {
+  clampHostDelayFrames,
+  deriveHostControlsView,
+  isHostMode,
+  isHostResyncMode,
+  loadHostSettings,
+  saveHostSettings,
+  type HostSettings,
+  type StorageLike,
+} from './host-settings.ts';
+import { PLAY_IDS } from './play-ids.ts';
+import { setShown, type ShellBinder } from './shell-binder.ts';
+
+export interface HostSettingsBinderOptions {
+  readonly doc: Document;
+  readonly storage?: StorageLike | null | undefined;
+  readonly shellBinder?: Pick<ShellBinder, 'dispatch' | 'getState'> | null | undefined;
+  readonly onChange?: ((settings: HostSettings) => void) | undefined;
+}
+
+export interface HostSettingsBinderHandle {
+  getSettings(): HostSettings;
+  syncVisibility(hostShown?: boolean): void;
+  dispose(): void;
+}
+
+const asInput = (el: HTMLElement | null): HTMLInputElement | null =>
+  typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement ? el : null;
+const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
+  typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement ? el : null;
+
+/** Binds host lobby match settings (`#mode-select`, `#opt-*`, `#delay-*`) to `host-settings.ts` and `setShown`. */
+export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettingsBinderHandle {
+  const { doc, shellBinder, onChange } = opts;
+  let storage: StorageLike | null = opts.storage ?? null;
+  if (opts.storage === undefined) {
+    try {
+      storage = typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+    } catch {
+      storage = null;
+    }
+  }
+
+  const byId = (id: (typeof PLAY_IDS)[keyof typeof PLAY_IDS]): HTMLElement | null => doc.getElementById(id);
+  const modeSelect = asSelect(byId(PLAY_IDS.modeSelect));
+  const optResync = asSelect(byId(PLAY_IDS.optResync));
+  const delaySelect = asSelect(byId(PLAY_IDS.delaySelect));
+  const delayEffective = byId(PLAY_IDS.delayEffective);
+  const classicModeHint = byId(PLAY_IDS.classicModeHint);
+  const rollbackOptions = byId(PLAY_IDS.rollbackOptions);
+  const delayPicker = byId(PLAY_IDS.delayPicker);
+  const toggles = [
+    ['listed', asInput(byId(PLAY_IDS.optListed))],
+    ['earlyVideo', asInput(byId(PLAY_IDS.optEarlyVideo))],
+    ['delayAuto', asInput(byId(PLAY_IDS.delayAuto))],
+    ['sfuOnly', asInput(byId(PLAY_IDS.optSfuOnly))],
+  ] as const;
+
+  let settings = loadHostSettings(storage);
+  let disposed = false;
+
+  const isHostVisible = (): boolean => {
+    const state = shellBinder?.getState();
+    if (state) return state.screen === 'lobby' && state.role === 'host';
+    return byId(PLAY_IDS.hostControls)?.hidden !== true;
+  };
+
+  const syncVisibility = (hostShown = isHostVisible()): void => {
+    if (disposed) return;
+    const view = deriveHostControlsView(settings);
+    setShown(classicModeHint, hostShown && view.showClassicHint);
+    setShown(rollbackOptions, hostShown && view.showRollbackOptions);
+    setShown(delayPicker, hostShown && view.showDelayPicker);
+  };
+
+  const applyControlsDom = (): void => {
+    const view = deriveHostControlsView(settings);
+    if (modeSelect) {
+      modeSelect.value = settings.mode;
+      if (view.showClassicHint && classicModeHint)
+        modeSelect.setAttribute?.('aria-describedby', PLAY_IDS.classicModeHint);
+      else modeSelect.removeAttribute?.('aria-describedby');
+    }
+    if (optResync) optResync.value = settings.resync;
+    for (const [key, input] of toggles) if (input) input.checked = settings[key];
+    if (delaySelect) {
+      delaySelect.value = String(settings.delayFrames);
+      delaySelect.disabled = view.delaySelectDisabled;
+    }
+    if (delayEffective) delayEffective.textContent = view.effectiveDelayText;
+  };
+
+  const update = (patch: Partial<HostSettings>, dispatchMode: boolean): void => {
+    if (disposed) return;
+    settings = { ...settings, ...patch };
+    saveHostSettings(storage, settings);
+    if (dispatchMode) shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
+    applyControlsDom();
+    syncVisibility();
+    onChange?.(settings);
+  };
+
+  const detach: Array<() => void> = [];
+  const listenChange = (el: HTMLElement | null, fn: () => void): void => {
+    if (!el || typeof el.addEventListener !== 'function') return;
+    el.addEventListener('change', fn);
+    detach.push(() => el.removeEventListener('change', fn));
+  };
+
+  listenChange(modeSelect, () => {
+    if (modeSelect && isHostMode(modeSelect.value)) update({ mode: modeSelect.value }, true);
+  });
+  listenChange(optResync, () => {
+    if (optResync && isHostResyncMode(optResync.value)) update({ resync: optResync.value }, false);
+  });
+  listenChange(delaySelect, () => {
+    if (delaySelect) update({ delayFrames: clampHostDelayFrames(delaySelect.value) }, false);
+  });
+  for (const [key, input] of toggles) {
+    listenChange(input, () => {
+      if (input) update({ [key]: input.checked }, false);
+    });
+  }
+
+  if (settings.mode !== 'rollback') shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
+  applyControlsDom();
+  syncVisibility();
+
+  return {
+    getSettings: () => settings,
+    syncVisibility,
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      for (const off of detach.splice(0)) off();
+    },
+  };
+}

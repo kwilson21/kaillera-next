@@ -83,6 +83,7 @@ export interface ShellBinderOptions {
   readonly clipboard?: ClipboardTarget | null | undefined;
   readonly onCopyStatus?: ((message: string) => void) | undefined;
   readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
+  readonly onHostControlsRender?: ((hostShown: boolean) => void) | undefined;
   readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
   readonly navigate?: ((url: string) => void) | undefined;
@@ -126,6 +127,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       lastDialog = activeDialog;
       opts.onDialogChange?.(activeDialog);
     }
+    opts.onHostControlsRender?.(Boolean(effectiveView.shown[PLAY_IDS.hostControls]));
   };
 
   const render = (): void => {
