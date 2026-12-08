@@ -2,8 +2,8 @@ import '../../shared/zod-jitless.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
-import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-import { RoomWsClient } from '../transport/room-ws-client.ts';
+import { DeferredSfuTransport, DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
+import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import type { StorageLike } from './host-settings.ts';
@@ -14,10 +14,11 @@ import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } fro
 import { createNoticesBinder, type NoticesBinderHandle } from './notices-binder.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
+import { createRoomConnectGuards } from './room-connect-guards.ts';
 import { mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
-import { fetchSfuCredentials } from './sfu-credentials.ts';
+import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
@@ -76,8 +77,6 @@ export interface MountPlayV2Options {
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
 
-const FATAL_WS_CODES = new Set(['reconnect-exhausted', 'ROOM_NOT_FOUND', 'ROOM_CLOSED', 'ROOM_FULL', 'JOIN_REJECTED']);
-
 export async function mountPlayV2Dom(
   doc: Document = globalThis.document,
   opts: MountPlayV2Options = {},
@@ -118,7 +117,19 @@ export async function mountPlayV2Dom(
   let s6BindersRef: Slice6BindersHandle | null = null;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
+  const connectGuards = createRoomConnectGuards({
+    localPid: launch.pid,
+    getShellBinder: () => shellBinder,
+    setStatus: (msg) => {
+      viewModel?.setStatusMessage(msg);
+    },
+    onFatalError: (message) => {
+      enterFatalError(message);
+    },
+  });
+
   const enterFatalError = (message: string): void => {
+    connectGuards.dispose();
     liveEmulator?.dispose();
     liveEmulator = null;
     wsClientRef?.close();
@@ -143,21 +154,36 @@ export async function mountPlayV2Dom(
         const rawCreds = await fetchSfuCredentials(
           fetchImpl,
           mySeat && reconnectToken
-            ? { roomId: launch.roomId, reconnectToken, provider: launch.sfuProvider }
-            : { roomId: launch.roomId, spectatorPid: launch.pid, provider: launch.sfuProvider },
+            ? {
+                roomId: launch.roomId,
+                reconnectToken,
+                provider: launch.sfuProvider,
+                timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
+              }
+            : {
+                roomId: launch.roomId,
+                spectatorPid: launch.pid,
+                provider: launch.sfuProvider,
+                timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
+              },
         );
         const creds =
           rawCreds.provider === 'cloudflare-realtime' && reconnectToken
             ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
             : rawCreds;
-        const connected = await transport.attachAndConnect(assignedSlot, creds, createSfuTransport);
+        const connected = await transport.attachAndConnect(
+          assignedSlot,
+          creds,
+          createSfuTransport,
+          DEFAULT_SFU_ATTACH_TIMEOUT_MS,
+        );
         if (connected) {
           viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
         }
       } catch (err) {
         connectedSlot = null;
         const msg = err instanceof Error ? err.message : 'SFU connect failed';
-        viewModel?.setStatusMessage(`SFU error: ${msg}`);
+        connectGuards.handleSfuError(msg);
       }
     })();
   };
@@ -170,10 +196,11 @@ export async function mountPlayV2Dom(
     sfuOnlyPreferred: launch.sfuOnlyPreferred,
     capabilities: ['rollback-v2', 'manual-resync'],
     createWebSocket: wrapBrowserWebSocket,
-    scheduleReconnect: (delayMs, fn) => {
-      globalThis.setTimeout(fn, delayMs);
-    },
+    connectDeadlineMs: WS_CONNECT_DEADLINE_MS,
+    scheduleReconnect: connectGuards.scheduleWsReconnect,
     onRoomView: (view) => {
+      connectGuards.clearWsReconnectTimer();
+      connectGuards.syncOwnerGrace(view);
       viewModel?.applyRoomView(view);
       liveEmulator?.applyRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
@@ -184,10 +211,7 @@ export async function mountPlayV2Dom(
       const frontier = Math.max(0, opts.getHighestContiguousFrame?.(req.departedSlot) ?? lastSnapshot?.frame ?? 0);
       controllerRef?.reportDepartedSlotSeal(req.attemptId, req.departedSlot, frontier);
     },
-    onError: (code, message) => {
-      viewModel?.setStatusMessage(`Room error (${code}): ${message}`);
-      if (FATAL_WS_CODES.has(code)) enterFatalError(message);
-    },
+    onError: connectGuards.handleWsError,
   });
   wsClientRef = wsClient;
 
@@ -411,6 +435,7 @@ export async function mountPlayV2Dom(
     saveMatchCheckpoint,
     showFatalError: enterFatalError,
     dispose() {
+      connectGuards.dispose();
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();

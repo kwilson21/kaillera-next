@@ -20,6 +20,9 @@ stateDiagram-v2
   lobby --> error: "FATAL_ERROR"
   lobby --> lobby: "recovery:transfer-stall-cancel"
   lobby --> lobby: "recovery:clipboard-toast"
+  lobby --> lobby: "recovery:ws-connect-timeout"
+  lobby --> lobby: "recovery:sfu-attach-timeout"
+  lobby --> lobby: "recovery:host-return-timeout"
   loading --> gesture: "NEED_GESTURE"
   loading --> playing: "CORE_READY"
   loading --> lobby: "RETURN_TO_LOBBY"
@@ -28,6 +31,8 @@ stateDiagram-v2
   loading --> lobby: "recovery:teardown-forced"
   loading --> loading: "recovery:direct-fallback-sfu"
   loading --> lobby: "recovery:transfer-stall-cancel"
+  loading --> lobby: "recovery:ws-connect-timeout"
+  loading --> lobby: "recovery:sfu-attach-timeout"
   gesture --> loading: "GESTURE_ACK"
   gesture --> lobby: "RETURN_TO_LOBBY"
   gesture --> error: "FATAL_ERROR"
@@ -45,6 +50,7 @@ stateDiagram-v2
   playing --> lobby: "recovery:lockstep-absent-abort"
   playing --> playing: "recovery:direct-fallback-sfu"
   playing --> playing: "recovery:freeze-recover"
+  playing --> lobby: "recovery:ws-connect-timeout"
   error --> lobby: "RETURN_TO_LOBBY"
 ```
 
@@ -63,3 +69,6 @@ stateDiagram-v2
 | `site-meta-fetch` | `DEFAULT_SITE_META_FETCH_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/play/site-meta-binder.ts` |
 | `clipboard-copy` | `DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS` | 2000 | `recovery:clipboard-toast` | lobby, playing | `web/play/clipboard.ts` |
 | `idb-rom-library` | `DEFAULT_IDB_OP_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/play/rom-library.ts` |
+| `ws-room-connect` | `WS_CONNECT_DEADLINE_MS` | 10000 | `recovery:ws-connect-timeout` | lobby, loading, playing | `web/transport/room-ws-client.ts` |
+| `sfu-attach-connect` | `DEFAULT_SFU_ATTACH_TIMEOUT_MS` | 10000 | `recovery:sfu-attach-timeout` | lobby, loading | `web/transport/deferred-sfu-transport.ts` |
+| `host-return-wait` | `LOBBY_OWNER_GRACE_S * 1000` | 5000 | `recovery:host-return-timeout` | lobby | `web/play/room-connect-guards.ts` |

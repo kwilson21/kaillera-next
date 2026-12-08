@@ -240,6 +240,9 @@ export const SHELL_TRANSITIONS = [
   { from: 'lobby', event: 'FATAL_ERROR', to: 'error', apply: leavePlayingPatches },
   { from: 'lobby', event: 'recovery:transfer-stall-cancel', to: 'lobby', apply: clearBanner('reconnecting') },
   { from: 'lobby', event: 'recovery:clipboard-toast', to: 'lobby' },
+  { from: 'lobby', event: 'recovery:ws-connect-timeout', to: 'lobby', apply: clearBanner('reconnecting') },
+  { from: 'lobby', event: 'recovery:sfu-attach-timeout', to: 'lobby', apply: clearBanner('reconnecting') },
+  { from: 'lobby', event: 'recovery:host-return-timeout', to: 'lobby', apply: clearBanner('reconnecting') },
   { from: 'loading', event: 'NEED_GESTURE', to: 'gesture' },
   { from: 'loading', event: 'CORE_READY', to: 'playing', apply: () => ({ activeDialog: 'none' }) },
   { from: 'loading', event: 'RETURN_TO_LOBBY', to: 'lobby', apply: leavePlayingPatches },
@@ -254,6 +257,8 @@ export const SHELL_TRANSITIONS = [
   { from: 'loading', event: 'recovery:teardown-forced', to: 'lobby', apply: leavePlayingPatches },
   { from: 'loading', event: 'recovery:direct-fallback-sfu', to: 'loading', apply: clearBanner('matchRecovery') },
   { from: 'loading', event: 'recovery:transfer-stall-cancel', to: 'lobby', apply: leavePlayingPatches },
+  { from: 'loading', event: 'recovery:ws-connect-timeout', to: 'lobby', apply: leavePlayingPatches },
+  { from: 'loading', event: 'recovery:sfu-attach-timeout', to: 'lobby', apply: leavePlayingPatches },
   { from: 'gesture', event: 'GESTURE_ACK', to: 'loading' },
   { from: 'gesture', event: 'RETURN_TO_LOBBY', to: 'lobby', apply: leavePlayingPatches },
   { from: 'gesture', event: 'FATAL_ERROR', to: 'error', apply: leavePlayingPatches },
@@ -292,6 +297,7 @@ export const SHELL_TRANSITIONS = [
   { from: 'playing', event: 'recovery:lockstep-absent-abort', to: 'lobby', apply: leavePlayingPatches },
   { from: 'playing', event: 'recovery:direct-fallback-sfu', to: 'playing', apply: clearBanner('matchRecovery') },
   { from: 'playing', event: 'recovery:freeze-recover', to: 'playing', apply: clearBanner('matchRecovery') },
+  { from: 'playing', event: 'recovery:ws-connect-timeout', to: 'lobby', apply: leavePlayingPatches },
   { from: 'error', event: 'RETURN_TO_LOBBY', to: 'lobby', apply: leavePlayingPatches },
 ] as const satisfies readonly TransitionSpec[];
 

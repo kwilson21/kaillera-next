@@ -21,6 +21,8 @@ interface SfuCredsRequestPayload {
   spectatorPid?: string;
 }
 
+export const DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS = 10_000;
+
 export async function fetchSfuCredentials(
   fetchImpl: typeof fetch,
   params: {
@@ -28,21 +30,53 @@ export async function fetchSfuCredentials(
     readonly reconnectToken?: string;
     readonly spectatorPid?: string;
     readonly provider: SfuProviderKind;
+    readonly timeoutMs?: number;
   },
 ): Promise<SfuSessionCredentials> {
   const payload: SfuCredsRequestPayload = { roomId: params.roomId, preferredProvider: params.provider };
   if (params.reconnectToken !== undefined) payload.reconnectToken = params.reconnectToken;
   else if (params.spectatorPid !== undefined) payload.spectatorPid = params.spectatorPid;
 
-  const res = await fetchImpl('/api/v2/sfu/credentials', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(payload),
+  const rawTimeout = params.timeoutMs;
+  const timeoutMs =
+    rawTimeout !== undefined && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? rawTimeout
+      : DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutError = (): Error => new Error(`SFU credential request timed out after ${timeoutMs}ms`);
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener(
+      'abort',
+      () => reject(timedOut ? timeoutError() : new Error('SFU credential request aborted')),
+      { once: true },
+    );
   });
-  if (!res.ok) {
-    throw new Error(`SFU credential request failed (HTTP ${res.status})`);
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let rawJson: unknown;
+  try {
+    const fetchPromise = fetchImpl('/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    fetchPromise.catch(() => {});
+    const res = await Promise.race([fetchPromise, aborted]);
+    if (!res.ok) {
+      throw new Error(`SFU credential request failed (HTTP ${res.status})`);
+    }
+    const jsonPromise = res.json();
+    jsonPromise.catch(() => {});
+    rawJson = await Promise.race([jsonPromise, aborted]);
+  } finally {
+    globalThis.clearTimeout(timer);
   }
-  const grant = SfuGrantResponseSchema.parse(await res.json());
+  const grant = SfuGrantResponseSchema.parse(rawJson);
   return {
     provider: grant.provider,
     endpointUrl: grant.endpointUrl,
