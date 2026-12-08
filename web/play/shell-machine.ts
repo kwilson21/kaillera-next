@@ -31,6 +31,7 @@ export type ShellRole = 'host' | 'guest' | 'spectator';
 export type ShellMode = 'rollback' | 'classic' | 'streaming';
 export type ShellDialog = 'none' | 'host-leave-dialog' | 'host-return-dialog' | 'training-consent-dialog';
 export type ShellOverlay = 'none' | 'info-overlay' | 'ingame-remap' | 'more-dropdown';
+export const SECONDARY_OVERLAY_IDS = [PLAY_IDS.infoOverlay, PLAY_IDS.ingameRemap, PLAY_IDS.moreDropdown] as const;
 export type ShellBannerKey =
   | 'reconnecting'
   | 'matchRecovery'
@@ -80,6 +81,7 @@ export type ShellEvent =
   | { readonly type: 'OPEN_DIALOG'; readonly dialog: Exclude<ShellDialog, 'none'> }
   | { readonly type: 'CLOSE_DIALOG' }
   | { readonly type: 'TOGGLE_OVERLAY'; readonly overlay: Exclude<ShellOverlay, 'none'> }
+  | { readonly type: 'CLOSE_OVERLAY' }
   | { readonly type: 'SET_BANNER'; readonly key: ShellBannerKey; readonly open: boolean }
   | { readonly type: ShellRecoveryEvent };
 
@@ -237,6 +239,7 @@ export const SHELL_TRANSITIONS = [
   },
   { from: 'lobby', event: 'FATAL_ERROR', to: 'error', apply: leavePlayingPatches },
   { from: 'lobby', event: 'recovery:transfer-stall-cancel', to: 'lobby', apply: clearBanner('reconnecting') },
+  { from: 'lobby', event: 'recovery:clipboard-toast', to: 'lobby' },
   { from: 'loading', event: 'NEED_GESTURE', to: 'gesture' },
   { from: 'loading', event: 'CORE_READY', to: 'playing', apply: () => ({ activeDialog: 'none' }) },
   { from: 'loading', event: 'RETURN_TO_LOBBY', to: 'lobby', apply: leavePlayingPatches },
@@ -270,9 +273,13 @@ export const SHELL_TRANSITIONS = [
     from: 'playing',
     event: 'TOGGLE_OVERLAY',
     to: 'playing',
+    guardLabel: 'activeDialog === none',
+    guard: (s) => s.activeDialog === 'none',
     apply: (s, e) =>
       e.type === 'TOGGLE_OVERLAY' ? { activeOverlay: s.activeOverlay === e.overlay ? 'none' : e.overlay } : {},
   },
+  { from: 'playing', event: 'CLOSE_OVERLAY', to: 'playing', apply: () => ({ activeOverlay: 'none' }) },
+  { from: 'playing', event: 'recovery:clipboard-toast', to: 'playing' },
   {
     from: 'playing',
     event: 'SET_BANNER',
@@ -295,7 +302,8 @@ export function transitionShell(state: ShellState, event: ShellEvent): ShellStat
     const rule: TransitionSpec = spec;
     if (rule.guard && !rule.guard(state, event)) continue;
     const patch = rule.apply ? rule.apply(state, event) : {};
-    return { ...state, ...patch, screen: rule.to };
+    const resetOverlay = rule.to !== state.screen ? { activeOverlay: 'none' as const } : {};
+    return { ...state, ...resetOverlay, ...patch, screen: rule.to };
   }
   return state;
 }
@@ -347,6 +355,15 @@ export interface ShellViewModel {
   readonly visiblePrimaryIds: readonly PrimaryScreenRootId[];
   readonly shown: ShellShownMap;
   readonly startButton: StartButtonView;
+}
+
+/** Invariant 5: at most one secondary chrome overlay is open, only in `playing` and never alongside a dialog. */
+export function checkSecondaryChromeInvariant(state: ShellState, shown: ShellShownMap): boolean {
+  const openCount = SECONDARY_OVERLAY_IDS.filter((id) => shown[id]).length;
+  if (openCount > 1) return false;
+  if (state.screen !== 'playing' && (state.activeOverlay !== 'none' || openCount > 0)) return false;
+  if (state.activeDialog !== 'none' && openCount > 0) return false;
+  return true;
 }
 
 /** Pure DOM view-model derived from `ShellState`. */

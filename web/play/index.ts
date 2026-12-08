@@ -268,6 +268,11 @@ export async function mountPlayV2Dom(
     soloRequested,
     debugUi: launch.debugUi,
     compatSupported: slice3Binders.support.verdict.supported,
+    origin: globalThis.location?.origin ?? '',
+    roomCode: launch.roomId,
+    onCopyStatus: (msg) => {
+      viewModel?.setStatusMessage(msg);
+    },
     onLeave: () => {
       viewModel?.leaveRoom();
     },

@@ -2,6 +2,7 @@ import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/co
 import { DIRECT_CONNECT_DEADLINE_MS } from '../transport/dual-path.ts';
 import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-transfer.ts';
 import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
+import { DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS } from './clipboard.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
 import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from './rom-loader.ts';
 import { DEFAULT_SITE_META_FETCH_TIMEOUT_MS } from './site-meta-binder.ts';
@@ -16,7 +17,8 @@ export type ShellRecoveryEvent =
   | 'recovery:lockstep-absent-abort'
   | 'recovery:direct-fallback-sfu'
   | 'recovery:transfer-stall-cancel'
-  | 'recovery:freeze-recover';
+  | 'recovery:freeze-recover'
+  | 'recovery:clipboard-toast';
 
 export interface ShellWaitSpec {
   readonly id: string;
@@ -111,6 +113,14 @@ export const SHELL_WAITS = [
     recoveryEvent: 'recovery:transfer-stall-cancel',
     activeScreens: ['lobby'],
     owner: 'web/play/site-meta-binder.ts',
+  },
+  {
+    id: 'clipboard-copy',
+    deadlineConst: 'DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS',
+    deadlineMs: DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS,
+    recoveryEvent: 'recovery:clipboard-toast',
+    activeScreens: ['lobby', 'playing'],
+    owner: 'web/play/clipboard.ts',
   },
 ] as const satisfies readonly ShellWaitSpec[];
 

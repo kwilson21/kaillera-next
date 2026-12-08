@@ -119,6 +119,11 @@
   cursor: pointer;
 }
 
+/* Keep live-preview #toolbar (including #v2-room-btn and #more-wrapper) accessible above #overlay (z-index: 100). */
+#toolbar {
+  z-index: 110;
+}
+
 .v2-dump-logs-btn {
   margin-top: 8px;
   padding: 4px 10px;

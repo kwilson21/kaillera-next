@@ -3,10 +3,12 @@ import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS } from '../../web/play/clipboard.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from '../../web/play/core-host.ts';
 import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from '../../web/play/rom-loader.ts';
 import { DEFAULT_SITE_META_FETCH_TIMEOUT_MS } from '../../web/play/site-meta-binder.ts';
 import {
+  checkSecondaryChromeInvariant,
   computeStartButton,
   HOST_ONLY_CONTROL_IDS,
   initShellState,
@@ -69,6 +71,9 @@ function assertShellInvariants(state: ShellState, context: string): void {
   if (!state.ownRomHashed || state.role !== 'host' || state.playerCount < 1) {
     assert.equal(view.startButton.enabled, false, `${context}: start must be disabled`);
   }
+
+  // Invariant 5: at most one secondary chrome overlay open at once, only in `playing` without a dialog.
+  assert.equal(checkSecondaryChromeInvariant(state, view.shown), true, `${context}: Invariant 5 violated`);
 }
 
 const ROSTER_CASES: readonly {
@@ -113,6 +118,7 @@ function buildBfsEvents(): ShellEvent[] {
     { type: 'TOGGLE_OVERLAY', overlay: 'info-overlay' },
     { type: 'TOGGLE_OVERLAY', overlay: 'ingame-remap' },
     { type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' },
+    { type: 'CLOSE_OVERLAY' },
   ];
   for (const role of ['host', 'guest', 'spectator'] as const satisfies readonly ShellRole[]) {
     events.push({ type: 'SET_ROLE', role });
@@ -153,6 +159,13 @@ test('exhaustive BFS reachability satisfies Invariants 1, 2, 3 across 100% of re
 
     for (const ev of events) {
       const next = transitionShell(state, ev);
+      if (next.screen !== state.screen) {
+        assert.equal(
+          next.activeOverlay,
+          'none',
+          `screen change ${state.screen}->${next.screen} must reset activeOverlay`,
+        );
+      }
       if (state.screen === 'lobby' && ev.type === 'START_CLICK') {
         assert.equal(next.screen === 'loading', state.role === 'host' && computeStartButton(state).enabled);
       }
@@ -228,6 +241,7 @@ test('SHELL_WAITS enforces finite ms deadlines, closed-world lookup, and full re
     ['DEFAULT_BOOT_READY_TIMEOUT_MS', DEFAULT_BOOT_READY_TIMEOUT_MS],
     ['DEFAULT_ROM_LOAD_TIMEOUT_MS', DEFAULT_ROM_LOAD_TIMEOUT_MS],
     ['DEFAULT_SITE_META_FETCH_TIMEOUT_MS', DEFAULT_SITE_META_FETCH_TIMEOUT_MS],
+    ['DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS', DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS],
     ['SEAL_REPORT_DEADLINE_S * 1000', SEAL_REPORT_DEADLINE_S * 1000],
     ['LOCKSTEP_ABSENT_BOUND_S * 1000', LOCKSTEP_ABSENT_BOUND_S * 1000],
     ['DIRECT_CONNECT_DEADLINE_MS', DIRECT_CONNECT_DEADLINE_MS],
@@ -318,6 +332,7 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       [{ waitId: 'site-meta-fetch', pattern: 'const timer = globalThis.setTimeout(() => {' }],
     ],
     ['web/play/notices-binder.ts', [{ waitId: null, pattern: 'timerId = globalThis.setTimeout(() => {' }]],
+    ['web/play/clipboard.ts', [{ waitId: 'clipboard-copy', pattern: 'timer = globalThis.setTimeout(() => {' }]],
     ['web/play/shell-waits.ts', [{ waitId: null, pattern: 'globalThis.setTimeout(() =>' }]],
   ]);
   const gapTimeoutSites = new Map<string, readonly { readonly gapId: string; readonly pattern: string }[]>([

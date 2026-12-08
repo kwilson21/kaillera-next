@@ -56,6 +56,9 @@ export const PLAY_IDS = {
   toolbarLeave: 'toolbar-leave',
   toolbarMore: 'toolbar-more',
   moreDropdown: 'more-dropdown',
+  toolbarInfo: 'toolbar-info',
+  sharePlay: 'share-play',
+  shareWatch: 'share-watch',
   toolbarEnd: 'toolbar-end',
 
   // Room meta & seats

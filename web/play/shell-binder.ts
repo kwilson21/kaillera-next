@@ -1,4 +1,6 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
+import { buildInviteUrl } from './invite-url.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import {
   initShellState,
@@ -6,6 +8,7 @@ import {
   transitionShell,
   type ShellEvent,
   type ShellMode,
+  type ShellOverlay,
   type ShellRole,
   type ShellState,
   type ShellViewModel,
@@ -59,6 +62,10 @@ export function applyShellView(doc: Document, view: ShellViewModel, debugUi: boo
     startBtn.disabled = !view.startButton.enabled;
     startBtn.textContent = view.startButton.label;
   }
+  const moreBtn = doc.getElementById(PLAY_IDS.toolbarMore);
+  if (moreBtn && typeof moreBtn.setAttribute === 'function') {
+    moreBtn.setAttribute('aria-expanded', String(Boolean(view.shown[PLAY_IDS.moreDropdown])));
+  }
 }
 
 export interface ShellBinderOptions {
@@ -67,6 +74,10 @@ export interface ShellBinderOptions {
   readonly soloRequested: boolean;
   readonly debugUi: boolean;
   readonly compatSupported?: boolean;
+  readonly origin?: string | undefined;
+  readonly roomCode?: string | undefined;
+  readonly clipboard?: ClipboardTarget | null | undefined;
+  readonly onCopyStatus?: ((message: string) => void) | undefined;
   readonly onLeave?: () => void;
 }
 
@@ -87,7 +98,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let state = initShellState({ soloRequested: false, compatSupported });
   let previewPhase: 'none' | 'loading' | 'playing' = 'none';
   let previewOverlayOpen = false;
-  let previewMoreOpen = false;
+  let previewOverlay: ShellOverlay = 'none';
   let rejectedAttemptId: number | null = null;
 
   const render = (): void => {
@@ -100,7 +111,9 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.gameLoading]: previewPhase === 'loading',
         [PLAY_IDS.game]: showingPreview && !previewOverlayOpen,
         [PLAY_IDS.toolbar]: showingPreview,
-        [PLAY_IDS.moreDropdown]: showingPreview && previewMoreOpen,
+        [PLAY_IDS.infoOverlay]: showingPreview && previewOverlay === PLAY_IDS.infoOverlay,
+        [PLAY_IDS.ingameRemap]: showingPreview && previewOverlay === PLAY_IDS.ingameRemap,
+        [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
         [PLAY_IDS.toolbarEnd]: false,
       };
       applyShellView(doc, { ...view, screen: previewPhase, shown }, debugUi);
@@ -112,7 +125,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   const resetPreview = (): void => {
     previewPhase = 'none';
     previewOverlayOpen = false;
-    previewMoreOpen = false;
+    previewOverlay = 'none';
   };
 
   const dispatch = (event: ShellEvent): ShellState => {
@@ -121,15 +134,17 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       render();
       return state;
     }
-    if (
-      event.type === 'TOGGLE_OVERLAY' &&
-      event.overlay === PLAY_IDS.moreDropdown &&
-      state.screen === 'lobby' &&
-      previewPhase === 'playing'
-    ) {
-      previewMoreOpen = !previewMoreOpen;
-      render();
-      return state;
+    if (state.screen === 'lobby' && previewPhase === 'playing') {
+      if (event.type === 'TOGGLE_OVERLAY') {
+        previewOverlay = previewOverlay === event.overlay ? 'none' : event.overlay;
+        render();
+        return state;
+      }
+      if (event.type === 'CLOSE_OVERLAY') {
+        previewOverlay = 'none';
+        render();
+        return state;
+      }
     }
     if (event.type === 'RETURN_TO_LOBBY' || event.type === 'FATAL_ERROR') {
       resetPreview();
@@ -148,6 +163,31 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     detach.push(() => el.removeEventListener('click', fn));
   };
 
+  const isMoreOpen = (): boolean =>
+    state.screen === 'lobby' && previewPhase === 'playing'
+      ? previewOverlay === PLAY_IDS.moreDropdown
+      : state.screen === 'playing' && state.activeOverlay === PLAY_IDS.moreDropdown;
+
+  const copyInvite = (spectate: boolean, closeMore: boolean): void => {
+    if (closeMore) dispatch({ type: 'CLOSE_OVERLAY' });
+    if (!opts.origin || !opts.roomCode) return;
+    let url: string;
+    try {
+      url = buildInviteUrl({ origin: opts.origin, roomCode: opts.roomCode, spectate });
+    } catch {
+      return;
+    }
+    const label = spectate ? 'Watch' : 'Play';
+    void copyTextWithDeadline(url, {
+      clipboard: opts.clipboard,
+      onCopied: (copied) => opts.onCopyStatus?.(`${label} invite copied: ${copied}`),
+      onFallback: (fallbackUrl) => {
+        dispatch({ type: 'recovery:clipboard-toast' });
+        opts.onCopyStatus?.(`Copy ${label.toLowerCase()} invite link: ${fallbackUrl}`);
+      },
+    });
+  };
+
   listenClick(PLAY_IDS.toolbarLeave, () => {
     onLeave?.();
     dispatch({ type: 'RETURN_TO_LOBBY' });
@@ -155,6 +195,42 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   listenClick(PLAY_IDS.toolbarMore, () => {
     dispatch({ type: 'TOGGLE_OVERLAY', overlay: PLAY_IDS.moreDropdown });
   });
+  listenClick(PLAY_IDS.toolbarInfo, () => {
+    dispatch({ type: 'TOGGLE_OVERLAY', overlay: PLAY_IDS.infoOverlay });
+  });
+  listenClick(PLAY_IDS.copyLink, () => copyInvite(false, false));
+  listenClick(PLAY_IDS.sharePlay, () => copyInvite(false, true));
+  listenClick(PLAY_IDS.shareWatch, () => copyInvite(true, true));
+
+  if (typeof doc.addEventListener === 'function') {
+    const onDocKeyDown = (ev: Event): void => {
+      if ('key' in ev && ev.key === 'Escape' && isMoreOpen()) {
+        dispatch({ type: 'CLOSE_OVERLAY' });
+      }
+    };
+    const onDocClick = (ev: Event): void => {
+      if (!isMoreOpen()) return;
+      const target = ev.target;
+      const moreBtn = doc.getElementById(PLAY_IDS.toolbarMore);
+      const moreMenu = doc.getElementById(PLAY_IDS.moreDropdown);
+      const inTarget = (el: HTMLElement | null): boolean =>
+        el !== null &&
+        (target === el ||
+          (typeof Node !== 'undefined' &&
+            target instanceof Node &&
+            typeof el.contains === 'function' &&
+            el.contains(target)));
+      if (!inTarget(moreBtn) && !inTarget(moreMenu)) {
+        dispatch({ type: 'CLOSE_OVERLAY' });
+      }
+    };
+    doc.addEventListener('keydown', onDocKeyDown);
+    doc.addEventListener('click', onDocClick);
+    detach.push(() => {
+      doc.removeEventListener?.('keydown', onDocKeyDown);
+      doc.removeEventListener?.('click', onDocClick);
+    });
+  }
 
   render();
 
@@ -219,7 +295,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         if (latestView.state !== 'playing' && ownRomHashed && state.screen === 'lobby' && previewPhase === 'none') {
           previewPhase = 'loading';
           previewOverlayOpen = false;
-          previewMoreOpen = false;
+          previewOverlay = 'none';
         }
         syncFromRoomView(latestView, ownRomHashed);
         return;
