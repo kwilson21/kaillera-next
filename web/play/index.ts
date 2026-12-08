@@ -355,6 +355,9 @@ export async function mountPlayV2Dom(
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
+      onStats: (stats) => {
+        s6BindersRef?.syncStats(stats);
+      },
     });
   }
 

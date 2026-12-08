@@ -38,6 +38,9 @@ export interface LiveEmulatorOptions {
   readonly onPreviewToggle?: (overlayOpen: boolean) => void;
   readonly onBootRejected?: (attemptId: number | null) => void;
   readonly onRomLoadTimeout?: () => void;
+  readonly onStats?:
+    | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
+    | undefined;
 }
 
 export interface LiveEmulatorHandle {
@@ -134,6 +137,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         if (perfReadout) {
           perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
         }
+        opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks });
         break;
       case 'stalled': {
         // Non-fatal: the status line lives in the (hidden) ROM overlay, so also show it in the toolbar readout.

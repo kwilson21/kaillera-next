@@ -184,6 +184,10 @@ test('formatMatchRecoveryMessage and formatInfoHud match prod copy and readout f
       peersLines: ['P1: 18ms', 'P3: --'],
     },
   );
+  assert.deepEqual(
+    formatInfoHud({ roomId: 'RM01', mode: 'rollback', delay: 2, fps: null, frame: null, rollbacks: null, peers: [] }),
+    { header: 'RM01 | Rollback', stats: 'FPS: -- | Frame: -- | Delay: 2f | Rollbacks: --', peersLines: [] },
+  );
 });
 
 test('NoticesBinder docks, relocates fullscreen, formats banners/cards/HUD, and pauses/cancels timers', async () => {

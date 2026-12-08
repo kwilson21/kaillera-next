@@ -33,13 +33,16 @@ export interface InfoHudPeer {
   readonly rttMs: number | null;
 }
 
-export interface InfoHudInput {
+export interface InfoHudStats {
+  readonly fps: number | null;
+  readonly frame: number | null;
+  readonly rollbacks: number | null;
+}
+
+export interface InfoHudInput extends InfoHudStats {
   readonly roomId: string;
   readonly mode: string;
   readonly delay: number;
-  readonly fps: number;
-  readonly frame: number;
-  readonly rollbacks: number;
   readonly peers: readonly InfoHudPeer[];
 }
 
@@ -142,7 +145,7 @@ export function formatInfoHud(input: InfoHudInput | null): InfoHudView {
     peersLines.push(`P${peer.slot + 1}: ${peer.rttMs === null ? '--' : `${peer.rttMs}ms`}`);
   return {
     header: `${input.roomId} | ${modeLabel}`,
-    stats: `FPS: ${input.fps} | Frame: ${input.frame} | Delay: ${input.delay}f | Rollbacks: ${input.rollbacks}`,
+    stats: `FPS: ${input.fps ?? '--'} | Frame: ${input.frame ?? '--'} | Delay: ${input.delay}f | Rollbacks: ${input.rollbacks ?? '--'}`,
     peersLines,
   };
 }

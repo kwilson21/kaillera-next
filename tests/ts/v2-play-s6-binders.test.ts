@@ -255,7 +255,7 @@ test('fullscreenchange calls placeNoticeLayer() and dispose() removes listener c
   assert.equal(placeCalls, 1);
 });
 
-test('syncRoomMeta updates matchId and #info-header/#info-stats/#info-peers via updateInfoHud', () => {
+test('syncRoomMeta updates matchId, #info-stats --/live/reset, and #info-peers via updateInfoHud', () => {
   const { doc, n } = createHarness();
   const notices = createNoticesBinder({ doc });
   let lastSetMatchId: string | null = null;
@@ -279,8 +279,17 @@ test('syncRoomMeta updates matchId and #info-header/#info-stats/#info-peers via 
   s6.syncRoomMeta(view);
   assert.equal(lastSetMatchId, 'RM61-7');
   assert.equal(n(PLAY_IDS.infoHeader).textContent, 'RM61 | Classic');
-  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: 0 | Frame: 0 | Delay: 4f | Rollbacks: 0');
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Frame: -- | Delay: 4f | Rollbacks: --');
   assert.equal(n(PLAY_IDS.infoPeers).textContent, 'P2: 24ms');
+  s6.syncStats({ fps: 60, frame: 360, rollbacks: 2 });
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: 60 | Frame: 360 | Delay: 4f | Rollbacks: 2');
+  s6.syncRoomMeta({ ...view, state: 'lobby' });
+  s6.syncStats({ fps: 59, frame: 999, rollbacks: 9 });
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Frame: -- | Delay: 4f | Rollbacks: --');
+  s6.syncRoomMeta(view);
+  s6.syncStats({ fps: 60, frame: 400, rollbacks: 1 });
+  s6.syncRoomMeta({ ...view, attemptId: 8 });
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Frame: -- | Delay: 4f | Rollbacks: --');
   assert.deepEqual(buildInfoHudInput(view, 'spectator', 'spec-1').peers, [
     { slot: 0, rttMs: null },
     { slot: 1, rttMs: null },

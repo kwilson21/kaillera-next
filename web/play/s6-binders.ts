@@ -7,7 +7,7 @@ import {
   type TrainingConsentChoice,
 } from './dialogs-binder.ts';
 import type { NoticesBinderHandle } from './notices-binder.ts';
-import type { InfoHudInput, InfoHudPeer } from './notices-model.ts';
+import type { InfoHudInput, InfoHudPeer, InfoHudStats } from './notices-model.ts';
 import type { ShellBinder } from './shell-binder.ts';
 import type { ShellDialog, ShellRole } from './shell-machine.ts';
 
@@ -27,15 +27,17 @@ export interface Slice6BindersHandle {
   readonly dialogs: DialogsBinderHandle;
   syncDialog(dialog: ShellDialog): void;
   syncRoomMeta(view: RoomView): void;
+  syncStats(stats: InfoHudStats): void;
   dispose(): void;
 }
 
-/** Pure projection from authoritative `RoomView` metadata into `InfoHudInput`. */
+/** Pure projection from authoritative `RoomView` metadata and optional live stats into `InfoHudInput`. */
 export function buildInfoHudInput(
   view: RoomView,
   role: ShellRole,
   localPid: string | null,
   getPeerRttMs?: (slot: number) => number | null,
+  stats?: InfoHudStats | null,
 ): InfoHudInput {
   const peers: InfoHudPeer[] = [];
   for (const seat of view.seats) {
@@ -47,9 +49,9 @@ export function buildInfoHudInput(
     roomId: view.roomId,
     mode: view.mode,
     delay: view.delay,
-    fps: 0,
-    frame: 0,
-    rollbacks: 0,
+    fps: stats?.fps ?? null,
+    frame: stats?.frame ?? null,
+    rollbacks: stats?.rollbacks ?? null,
     peers,
   };
 }
@@ -59,6 +61,9 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
   const { doc } = opts;
   let disposed = false;
   let syncingDialog = false;
+  let lastMatchId: string | null = null;
+  let lastView: RoomView | null = null;
+  let lastStats: InfoHudStats | null = null;
 
   const dialogs = createDialogsBinder({
     doc,
@@ -98,9 +103,7 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
     }
   };
 
-  const syncRoomMeta = (view: RoomView): void => {
-    if (disposed) return;
-    opts.notices.setMatchId(`${view.roomId}-${view.attemptId}`);
+  const renderInfoHud = (view: RoomView, stats: InfoHudStats | null): void => {
     const sb = opts.getShellBinder();
     const localPid = opts.localPid ?? null;
     const role: ShellRole = sb
@@ -110,13 +113,32 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
         : view.seats.some((s) => s.pid === localPid)
           ? 'guest'
           : 'spectator';
-    opts.notices.updateInfoHud(buildInfoHudInput(view, role, localPid, opts.getPeerRttMs));
+    opts.notices.updateInfoHud(buildInfoHudInput(view, role, localPid, opts.getPeerRttMs, stats));
+  };
+
+  const syncRoomMeta = (view: RoomView): void => {
+    if (disposed) return;
+    const matchId = `${view.roomId}-${view.attemptId}`;
+    if (matchId !== lastMatchId || view.state !== 'playing') {
+      lastStats = null;
+    }
+    lastMatchId = matchId;
+    lastView = view;
+    opts.notices.setMatchId(matchId);
+    renderInfoHud(view, lastStats);
+  };
+
+  const syncStats = (stats: InfoHudStats): void => {
+    if (disposed || (lastView !== null && lastView.state !== 'playing')) return;
+    lastStats = stats;
+    if (lastView) renderInfoHud(lastView, lastStats);
   };
 
   return {
     dialogs,
     syncDialog,
     syncRoomMeta,
+    syncStats,
     dispose(): void {
       if (disposed) return;
       disposed = true;
