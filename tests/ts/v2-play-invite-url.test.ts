@@ -244,6 +244,11 @@ test('Slice 4 toolbar enforces mutual exclusion, Escape/outside-click on More on
 
   const css = readFileSync(new URL('../../web/play/play-v2.css', import.meta.url), 'utf8');
   assert.match(css, /#toolbar\s*\{[^}]*z-index:\s*110;/);
+  assert.match(css, /\.toast-message\s*\{[^}]*pointer-events:\s*auto;[^}]*user-select:\s*text;/);
+  const html = readFileSync(new URL('../../web/play/play-v2.html', import.meta.url), 'utf8');
+  const playCssIdx = html.indexOf('/static/play.css');
+  const v2CssIdx = html.indexOf('/play/play-v2.css');
+  assert.ok(playCssIdx >= 0 && v2CssIdx > playCssIdx, 'play-v2.html must load play-v2.css after play.css');
 });
 
 test('clipboard confirmation and fallback render visible toasts outside hidden #overlay during active play', async () => {
