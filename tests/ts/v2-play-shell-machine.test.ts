@@ -317,6 +317,7 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       'web/play/site-meta-binder.ts',
       [{ waitId: 'site-meta-fetch', pattern: 'const timer = globalThis.setTimeout(() => {' }],
     ],
+    ['web/play/notices-binder.ts', [{ waitId: null, pattern: 'timerId = globalThis.setTimeout(() => {' }]],
     ['web/play/shell-waits.ts', [{ waitId: null, pattern: 'globalThis.setTimeout(() =>' }]],
   ]);
   const gapTimeoutSites = new Map<string, readonly { readonly gapId: string; readonly pattern: string }[]>([

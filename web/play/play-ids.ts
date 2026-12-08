@@ -43,9 +43,13 @@ export const PLAY_IDS = {
 
   // Dialogs, overlays & toolbar
   hostLeaveDialog: 'host-leave-dialog',
+  confirmHostLeave: 'confirm-host-leave',
   hostReturnDialog: 'host-return-dialog',
   trainingConsentDialog: 'training-consent-dialog',
   infoOverlay: 'info-overlay',
+  infoHeader: 'info-header',
+  infoStats: 'info-stats',
+  infoPeers: 'info-peers',
   ingameRemap: 'ingame-remap',
   toolbarRoom: 'toolbar-room',
   toolbarStatus: 'toolbar-status',
@@ -85,9 +89,16 @@ export const PLAY_IDS = {
   sfuOnlyOption: 'v2-sfu-only-option',
   optSfuOnly: 'opt-sfu-only',
 
-  // Banners (recovery, desync + 2-minute match-return)
+  // Banners (recovery, notices, desync + 2-minute match-return)
+  playNotices: 'play-notices',
+  roomNotices: 'room-notices',
+  floatingNotices: 'floating-notices',
+  toastContainer: 'toast-container',
+  noticeAnnouncer: 'notice-announcer',
   reconnectingBanner: 'reconnecting-banner',
+  reconnectingText: 'reconnecting-text',
   matchRecoveryBanner: 'match-recovery-banner',
+  matchRecoveryText: 'match-recovery-text',
   hostWaitBanner: 'host-wait-banner',
   unmuteBanner: 'unmute-banner',
   desyncBanner: 'v2-desync-banner',
