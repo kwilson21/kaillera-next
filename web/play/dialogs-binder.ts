@@ -24,7 +24,7 @@ export interface DialogsBinderHandle {
 export function createDialogsBinder(opts: DialogsBinderOptions): DialogsBinderHandle {
   const { doc } = opts;
   let disposed = false;
-  let suppressClose = false;
+  const pendingSilentCloses = new Set<HTMLDialogElement>();
   const resolveDialog = (id: string): HTMLDialogElement | null => {
     const el = doc.getElementById(id);
     return el && typeof HTMLDialogElement !== 'undefined' && el instanceof HTMLDialogElement ? el : null;
@@ -46,7 +46,7 @@ export function createDialogsBinder(opts: DialogsBinderOptions): DialogsBinderHa
       if (!disposed) dialog.returnValue = '';
     };
     const onClose = (): void => {
-      if (disposed || suppressClose) return;
+      if (disposed || pendingSilentCloses.delete(dialog)) return;
       const result = dialog.returnValue;
       dialog.returnValue = '';
       opts.onCloseDialog?.();
@@ -75,13 +75,9 @@ export function createDialogsBinder(opts: DialogsBinderOptions): DialogsBinderHa
 
   const silentClose = (dialog: HTMLDialogElement): void => {
     if (!dialog.open) return;
-    suppressClose = true;
-    try {
-      dialog.returnValue = '';
-      dialog.close();
-    } finally {
-      suppressClose = false;
-    }
+    dialog.returnValue = '';
+    pendingSilentCloses.add(dialog);
+    dialog.close();
   };
   const closeAll = (): void => {
     for (const dialog of dialogByKey.values()) if (dialog?.open) silentClose(dialog);
@@ -104,6 +100,7 @@ export function createDialogsBinder(opts: DialogsBinderOptions): DialogsBinderHa
       if (disposed) return;
       disposed = true;
       closeAll();
+      pendingSilentCloses.clear();
       for (const cleanup of cleanups) cleanup();
     },
   };

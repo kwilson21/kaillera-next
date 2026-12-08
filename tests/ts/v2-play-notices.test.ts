@@ -25,7 +25,6 @@ class FakeEl extends EventTarget {
   readonly dataset: Record<string, string> = {};
   readonly attrs = new Map<string, string>();
   readonly classList = { toggle: (_n: string, force?: boolean): boolean => Boolean(force) };
-
   appendChild(c: FakeEl): FakeEl {
     c.remove();
     c.parentElement = this;
@@ -41,10 +40,8 @@ class FakeEl extends EventTarget {
     this.append(...nodes);
   }
   remove(): void {
-    const p = this.parentElement;
-    if (!p) return;
-    const i = p.children.indexOf(this);
-    if (i >= 0) p.children.splice(i, 1);
+    const i = this.parentElement ? this.parentElement.children.indexOf(this) : -1;
+    if (i >= 0) this.parentElement?.children.splice(i, 1);
     this.parentElement = null;
   }
   contains(other: FakeEl | null): boolean {
@@ -93,12 +90,7 @@ class FakeNoticesDoc extends EventTarget {
   }
 }
 
-interface NoticesDocHarness {
-  readonly fakeDoc: FakeNoticesDoc;
-  readonly doc: Document;
-}
-
-function makeHarness(): NoticesDocHarness {
+function makeHarness() {
   const fakeDoc = new FakeNoticesDoc();
   for (const id of Object.values(PLAY_IDS)) fakeDoc.nodes.set(id, Object.assign(new FakeEl(), { id }));
   const n = (id: string): FakeEl => {
@@ -106,9 +98,10 @@ function makeHarness(): NoticesDocHarness {
     if (!el) throw new Error(id);
     return el;
   };
-  const hwS = Object.assign(new FakeEl(), { attrs: new Map([['role', 'status']]) });
-  const hwT = Object.assign(new FakeEl(), { attrs: new Map([['role', 'timer']]) });
-  n(PLAY_IDS.hostWaitBanner).append(hwS, hwT);
+  n(PLAY_IDS.hostWaitBanner).append(
+    Object.assign(new FakeEl(), { attrs: new Map([['role', 'status']]) }),
+    Object.assign(new FakeEl(), { attrs: new Map([['role', 'timer']]) }),
+  );
   n(PLAY_IDS.errorMsg).appendChild(Object.assign(new FakeEl(), { className: 'error-card' }));
   n(PLAY_IDS.floatingNotices).appendChild(n(PLAY_IDS.toastContainer));
   for (const id of [
@@ -244,4 +237,30 @@ test('NoticesBinder docks, relocates fullscreen, formats banners/cards/HUD, and 
   assert.equal(stack?.children.length, 0);
   await waitMs(40);
   assert.equal(fakeDoc.nodes.get(PLAY_IDS.noticeAnnouncer)?.textContent, '');
+});
+
+test('NoticesBinder preserves replaced toasts in queue and keeps recovery banner visible on same matchId', () => {
+  const { fakeDoc, doc } = makeHarness();
+  const binder = createNoticesBinder({ doc, toastDurationMs: () => 500 });
+  const stack = fakeDoc.nodes.get(PLAY_IDS.toastContainer);
+  const banner = fakeDoc.nodes.get(PLAY_IDS.matchRecoveryBanner);
+  binder.setMatchId('m1');
+  binder.showMatchRecovery('recovering', false, 'm1');
+  binder.setMatchId('m1');
+  assert.equal(banner?.hidden, false);
+
+  binder.showToast('First', 'info', 'k1', 'm1');
+  binder.showToast('Updated', 'warn', 'k1', 'm1');
+  assert.equal(stack?.children.length, 1);
+  binder.showToast('Two', 'info', 'k2', 'm1');
+  binder.showToast('Three', 'info', 'k3', 'm1');
+  binder.showToast('Four', 'info', 'k4', 'm1');
+  assert.equal(stack?.children.length, MAX_TOASTS);
+  binder.dismissToast('k1', 'm1');
+  assert.equal(stack?.children.length, MAX_TOASTS - 1);
+  binder.showToast('Stay', 'info', 'k5', 'm1');
+  binder.showToast('Replaced', 'warn', 'k5', 'm1');
+  binder.setMatchId('m2');
+  assert.equal(stack?.children.length, 0);
+  binder.dispose();
 });

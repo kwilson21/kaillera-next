@@ -27,9 +27,9 @@ class FakeDialogElement extends CountedTarget {
   showCalls = 0;
   directOpenAssigns = 0;
   headingId: string | null = null;
+  asyncClose = false;
   private isOpen = false;
   private readonly attrs = new Map<string, string>();
-  private readonly rect = { left: 100, right: 400, top: 100, bottom: 300, width: 300, height: 200 };
   get open(): boolean {
     return this.isOpen;
   }
@@ -42,15 +42,6 @@ class FakeDialogElement extends CountedTarget {
     this.attrs.set(name, value);
   };
   querySelector = (): { id: string } | null => (this.headingId ? { id: this.headingId } : null);
-  getBoundingClientRect(): DOMRect {
-    // SAFETY: test double supplies DOMRect geometry fields read by backdrop check.
-    return Object.assign(Object.create(null), {
-      ...this.rect,
-      x: 100,
-      y: 100,
-      toJSON: () => this.rect,
-    }) satisfies object as DOMRect;
-  }
   show(): void {
     this.showCalls += 1;
     this.isOpen = true;
@@ -63,7 +54,11 @@ class FakeDialogElement extends CountedTarget {
     if (!this.isOpen) return;
     if (returnVal !== undefined) this.returnValue = returnVal;
     this.isOpen = false;
-    this.dispatchEvent(new Event('close'));
+    const fire = (): void => {
+      this.dispatchEvent(new Event('close'));
+    };
+    if (this.asyncClose) queueMicrotask(fire);
+    else fire();
   }
 }
 
@@ -188,4 +183,32 @@ test('DialogsBinder opens strictly via showModal(), handles Escape/backdrop/acti
   assert.equal(h.trainingConsent.open, false);
   assert.equal(closeEvents, 5);
   assert.deepEqual([h.hostLeave.listenerCount, h.confirmHostLeaveBtn.listenerCount], [0, 0]);
+});
+
+test('DialogsBinder suppresses async microtask close events during syncFromShell("none") and switching', async () => {
+  const h = makeHarness();
+  h.hostLeave.asyncClose = h.trainingConsent.asyncClose = true;
+  let closeEvents = 0;
+  const leaveChoices: HostLeaveChoice[] = [];
+  const consentChoices: TrainingConsentChoice[] = [];
+  const binder = createDialogsBinder({
+    doc: h.doc,
+    onCloseDialog: () => {
+      closeEvents += 1;
+    },
+    onHostLeaveChoice: (c) => leaveChoices.push(c),
+    onTrainingConsentChoice: (c) => consentChoices.push(c),
+  });
+  binder.syncFromShell(PLAY_IDS.hostLeaveDialog);
+  binder.syncFromShell(PLAY_IDS.trainingConsentDialog);
+  const flush = (): Promise<void> => new Promise((r) => queueMicrotask(r));
+  await flush();
+  binder.syncFromShell('none');
+  await flush();
+  assert.deepEqual([closeEvents, leaveChoices, consentChoices], [0, [], []]);
+  binder.syncFromShell(PLAY_IDS.trainingConsentDialog);
+  h.trainingConsent.close('share');
+  await flush();
+  assert.deepEqual([closeEvents, consentChoices], [1, ['share']]);
+  binder.dispose();
 });

@@ -44,8 +44,7 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
   let disposed = false;
   const getEl = (id: string): HTMLElement | null => doc.getElementById(id);
 
-  const removeToastById = (id: string): void => {
-    queue.removeById(id);
+  const unmountToastEntry = (id: string): void => {
     const entry = mounted.get(id);
     if (!entry) return;
     mounted.delete(id);
@@ -54,6 +53,10 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
     entry.element.remove();
     const announcer = getEl(PLAY_IDS.noticeAnnouncer);
     if (announcer?.textContent === entry.message) announcer.textContent = '';
+  };
+  const removeToastById = (id: string): void => {
+    queue.removeById(id);
+    unmountToastEntry(id);
   };
   const setText = (id: string, text: string): void => {
     const el = getEl(id);
@@ -78,6 +81,7 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
   };
 
   const setMatchId = (nextMatchId: string | null): void => {
+    if (nextMatchId === queue.getMatchId()) return;
     const evicted = queue.clearForMatchChange(nextMatchId);
     hideRecoveryBanner();
     for (const id of evicted) removeToastById(id);
@@ -102,7 +106,10 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
         return entry !== undefined && doc.activeElement !== null && entry.element.contains(doc.activeElement);
       },
     });
-    for (const evictedId of res.evictedIds) removeToastById(evictedId);
+    for (const evictedId of res.evictedIds) {
+      if (res.toast && evictedId === res.toast.id) unmountToastEntry(evictedId);
+      else removeToastById(evictedId);
+    }
     if (res.action === 'ignored' || res.action === 'unchanged' || !res.toast) return res.action === 'unchanged';
 
     const rec = res.toast;
