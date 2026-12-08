@@ -96,12 +96,12 @@ export class DeferredSfuTransport implements TransportAdapter {
       try {
         await adapter.connect(credentials);
       } catch (err) {
-        if (this.connectGen === gen) this.teardownInner();
+        if (this.connectGen === gen) this.closeAdapterOnly();
         else adapter.close();
         throw err;
       }
       if (isStale()) {
-        if (this.inner === adapter) this.teardownInner();
+        if (this.inner === adapter) this.closeAdapterOnly();
         else adapter.close();
         return false;
       }
@@ -151,15 +151,19 @@ export class DeferredSfuTransport implements TransportAdapter {
     this.teardownInner();
   }
 
-  private teardownInner(): void {
-    const cancel = this.cancelPendingAttach;
-    this.cancelPendingAttach = null;
-    cancel?.();
+  private closeAdapterOnly(): void {
     const unsubs = this.innerUnsubs;
     this.innerUnsubs = [];
     for (const u of unsubs) u();
     const prev = this.inner;
     this.inner = null;
     prev?.close();
+  }
+
+  private teardownInner(): void {
+    const cancel = this.cancelPendingAttach;
+    this.cancelPendingAttach = null;
+    cancel?.();
+    this.closeAdapterOnly();
   }
 }

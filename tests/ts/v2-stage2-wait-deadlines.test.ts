@@ -124,6 +124,7 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
     const sockets: FakeWs[] = [];
     const retries: Array<() => void> = [];
     const errors: string[] = [];
+    const views: unknown[] = [];
     const client = new RoomWsClient({
       url: 'wss://example.test/room/ROOM01/ws',
       pid: 'p-host',
@@ -141,10 +142,10 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
       connectDeadlineMs,
       reconnectDeadlineMs,
       nowMs: () => clockMs,
-      onRoomView: () => {},
+      onRoomView: (v) => views.push(v),
       onError: (code) => errors.push(code),
     });
-    return { client, sockets, retries, errors };
+    return { client, sockets, retries, errors, views };
   };
 
   const h1 = makeHarness(250);
@@ -178,6 +179,40 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
   h2.sockets[1]!.onclose?.({ code: WS_CLOSE_SERVICE_RESTART, reason: 'down' });
   assert.deepEqual([activeTimers.size, h2.retries.length, h2.errors], [0, 0, ['reconnect-deadline']]);
   h2.client.close();
+
+  clockMs = 1_000;
+  const h3 = makeHarness(10_000, 20_000);
+  h3.client.connect();
+  h3.sockets[0]!.onmessage?.({ data: JSON.stringify(joined) });
+  h3.sockets[0]!.onclose?.({ code: WS_CLOSE_SERVICE_RESTART, reason: 'restart' });
+  clockMs = 19_000;
+  h3.retries.shift()!();
+  assert.equal(activeTimers.size, 1);
+  const clamped = [...activeTimers.entries()][0]!;
+  assert.equal(clamped[1].delayMs, 2_000);
+  clockMs = 21_000;
+  activeTimers.delete(clamped[0]);
+  clamped[1].fn();
+  assert.deepEqual(
+    [h3.sockets[1]!.closeCount, activeTimers.size, h3.retries.length, h3.errors],
+    [1, 0, 0, ['reconnect-deadline']],
+  );
+  h3.client.close();
+
+  clockMs = 1_000;
+  const h4 = makeHarness(10_000, 20_000);
+  h4.client.connect();
+  h4.sockets[0]!.onmessage?.({ data: JSON.stringify(joined) });
+  h4.sockets[0]!.onclose?.({ code: WS_CLOSE_SERVICE_RESTART, reason: 'restart' });
+  clockMs = 19_000;
+  h4.retries.shift()!();
+  clockMs = 21_000;
+  h4.sockets[1]!.onmessage?.({ data: JSON.stringify(joined) });
+  assert.deepEqual(
+    [h4.views.length, h4.sockets[1]!.closeCount, activeTimers.size, h4.retries.length, h4.errors],
+    [1, 1, 0, 0, ['reconnect-deadline']],
+  );
+  h4.client.close();
 });
 
 test('fetchSfuCredentials aborts hanging requests via AbortSignal on timeoutMs expiry', async () => {
@@ -211,6 +246,15 @@ test('DeferredSfuTransport times out hanging attachAndConnect and closes late-re
   resolve2(late2);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(late2.closeCount, 1);
+
+  const transport2 = new DeferredSfuTransport();
+  const failAdapter = makeSfuAdapter();
+  failAdapter.connect = async () => {
+    throw new Error('connect-boom');
+  };
+  await assert.rejects(() => transport2.attachAndConnect(1, CREDS, async () => failAdapter, 500), /connect-boom/);
+  assert.equal(failAdapter.closeCount, 1);
+  assert.equal(transport2.isConnected(), false);
 });
 
 test('createRoomConnectGuards arms host-return grace watchdog, cancels on reconnect/dispose, and recovers WS/SFU errors', () => {

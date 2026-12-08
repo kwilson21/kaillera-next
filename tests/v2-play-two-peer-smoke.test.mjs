@@ -53,6 +53,7 @@ function decodeWsFrames(buf) {
 
 function createTwoPeerServer() {
   let now = Date.now();
+  let cfSeq = 0;
   const secret = 'two-peer-smoke-secret-0123456789abcdef';
   const harness = createLocalWorkerHarness(secret, { nowMs: () => now });
   const dcs = {
@@ -74,7 +75,7 @@ function createTwoPeerServer() {
     fetchFn: async (i) =>
       Response.json(
         String(i).endsWith('/sessions/new')
-          ? { sessionId: 'cf-smoke-1' }
+          ? { sessionId: `cf-smoke-${++cfSeq}` }
           : String(i).endsWith('/datachannels/new')
             ? dcs
             : { sessionDescription: { type: 'answer', sdp: 'v=0\r\n' } },
@@ -155,12 +156,12 @@ function createTwoPeerServer() {
         else if (f.opcode === 0x1) {
           const text = f.data.toString('utf8');
           const msg = JSON.parse(text);
-          if (msg.type === 'join') {
-            entry.pid = msg.pid;
-            if (msg.pid === 'p-bob') guestJoins.push(msg.reconnectToken ?? null);
-          }
+          if (msg.type === 'join') entry.pid = msg.pid;
           void enqueueRoom(async () => {
             const out = await roomDo.handleWsMessage(entry.connId, text, (now = Math.max(now + 1, Date.now())));
+            if (msg.type === 'join' && msg.pid === 'p-bob') {
+              guestJoins.push({ token: msg.reconnectToken ?? null, ok: out.ok && out.reply?.type === 'joined' });
+            }
             sendJson(socket, out.reply);
             broadcast(roomId, out.broadcasts);
           });
@@ -182,6 +183,7 @@ function createTwoPeerServer() {
       done({
         baseUrl: `http://127.0.0.1:${addr.port}`,
         guestJoins,
+        getView: (roomId) => harness.rooms.get(roomId)?.getView(now) ?? Promise.resolve(null),
         forceCloseGuest1012: async (roomId) => {
           const target = [...(conns.get(roomId) ?? [])].find((c) => c.pid === 'p-bob');
           assert.ok(target, 'expected active Bob WS before 1012 close');
@@ -268,9 +270,10 @@ test(
       const hcShown = Boolean(
         hc && !hc.hidden && !hc.classList.contains('hidden') && getComputedStyle(hc).display !== 'none',
       );
-      const slots = [0, 1, 2, 3].map(
-        (i) => document.querySelector(`#player-list [data-slot="${i}"] .name`)?.textContent ?? '',
-      );
+      const slots = [0, 1, 2, 3].map((i) => ({
+        name: document.querySelector(`#player-list [data-slot="${i}"] .name`)?.textContent ?? '',
+        text: document.querySelector(`#player-list [data-slot="${i}"]`)?.textContent ?? '',
+      }));
       return {
         room: document.getElementById('room-display')?.textContent ?? '',
         hcShown,
@@ -299,16 +302,24 @@ test(
     await srv.forceCloseGuest1012(roomId);
     for (const end = Date.now() + 8_000; srv.guestJoins.length < 2 && Date.now() < end;)
       await new Promise((r) => setTimeout(r, 50));
-    assert.ok(srv.guestJoins.length >= 2 && typeof srv.guestJoins[1] === 'string' && srv.guestJoins[1].length > 20);
+    const reJoin = srv.guestJoins[1];
+    assert.ok(reJoin?.ok && typeof reJoin.token === 'string' && reJoin.token.length > 20, '1012 reconnect accepted');
+    const serverView = await srv.getView(roomId);
+    assert.equal(serverView?.seats[1]?.pid, 'p-bob');
+    assert.equal(serverView?.seats[1]?.connected, true);
     await waitBoth(
       () =>
         document.querySelector('#player-list [data-slot="1"] .name')?.textContent?.includes('Bob') &&
+        !document.querySelector('#player-list [data-slot="1"]')?.textContent?.includes('Disconnected') &&
         !document.querySelector('#player-list [data-slot="1"]')?.className.includes('disconnected') &&
         !document.querySelector('#player-list [data-slot="2"] .name')?.textContent?.includes('Bob'),
     );
     const [h2, g2] = [await host.page.evaluate(snapPeer), await guest.page.evaluate(snapPeer)];
-    assert.ok(h2.slots[0].includes('Alice') && h2.slots[1].includes('Bob') && g2.slots[1].includes('Bob'));
-    assert.equal(h2.slots[2].includes('Bob') || h2.slots[3].includes('Bob'), false);
+    assert.ok(
+      h2.slots[0].name.includes('Alice') && h2.slots[1].name.includes('Bob') && g2.slots[1].name.includes('Bob'),
+    );
+    assert.equal(h2.slots[1].text.includes('Disconnected') || g2.slots[1].text.includes('Disconnected'), false);
+    assert.equal(h2.slots[2].name.includes('Bob') || h2.slots[3].name.includes('Bob'), false);
     assert.deepEqual([host.errors, guest.errors, h2.csp, g2.csp], [[], [], [], []]);
   },
 );
