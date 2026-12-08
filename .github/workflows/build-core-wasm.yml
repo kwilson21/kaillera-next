@@ -75,7 +75,7 @@ jobs:
     needs:
       - build
       - repro-check
-    if: always() && needs.build.result == 'success' && (needs.repro-check.result == 'success' || needs.repro-check.result == 'skipped') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.build.result == 'success' && needs.repro-check.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
