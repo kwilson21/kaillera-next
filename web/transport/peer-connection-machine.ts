@@ -2,7 +2,7 @@ import type { TransportPath } from '../netcode/transport-iface.ts';
 import { DIRECT_CONNECT_DEADLINE_MS } from './dual-path.ts';
 
 export const SFU_ATTACH_DEADLINE_MS = 10_000;
-export const WS_RECONNECT_DEADLINE_MS = 15_000;
+export const WS_RECONNECT_DEADLINE_MS = 20_000;
 export const HOST_RETURN_WAIT_MS = 5_000;
 export const MAX_TRANSPORT_RETRIES = 6;
 export const FIXED_RETRY_BACKOFF_MS = [150, 400, 800, 1_600, 3_200, 5_000] as const;
@@ -27,6 +27,7 @@ export type PeerTerminalReason = 'sfu-attach-timeout' | 'retry-exhausted' | 'rec
 export type SignalRejectionReason =
   | 'stale-attempt'
   | 'stale-epoch'
+  | 'stale-probe'
   | 'wrong-peer'
   | 'not-probing'
   | 'not-offer-owner'
@@ -46,6 +47,7 @@ export interface PeerConnectionState {
   readonly phase: PeerConnectionPhase;
   readonly activePath: TransportPath;
   readonly policy: PeerPolicy;
+  readonly probeGeneration: number;
   readonly offerSent: boolean;
   readonly remoteOfferAccepted: boolean;
   readonly retryCount: number;
@@ -56,7 +58,12 @@ export interface PeerConnectionState {
   readonly terminalReason: PeerTerminalReason | null;
 }
 
-export type SignalMeta = { readonly attemptId: number; readonly remoteSlot: number; readonly epoch: number };
+export type SignalMeta = {
+  readonly attemptId: number;
+  readonly remoteSlot: number;
+  readonly epoch: number;
+  readonly probeGeneration: number;
+};
 
 export type DirectSignalEvent =
   | ({ readonly type: 'LOCAL_OFFER_SENT' } & SignalMeta)
@@ -110,19 +117,14 @@ export function getRetryBackoffMs(retryIndex: number): number {
   return FIXED_RETRY_BACKOFF_MS[i] ?? 5_000;
 }
 
-export function initPeerConnectionState({
-  localSlot,
-  remoteSlot,
-  attemptId,
-  epoch = 0,
-  policy,
-}: {
+export function initPeerConnectionState(opts: {
   readonly localSlot: number;
   readonly remoteSlot: number;
   readonly attemptId: number;
   readonly epoch?: number;
   readonly policy: PeerPolicy;
 }): PeerConnectionState {
+  const { localSlot, remoteSlot, attemptId, epoch = 0, policy } = opts;
   return {
     localSlot,
     remoteSlot,
@@ -131,6 +133,7 @@ export function initPeerConnectionState({
     phase: 'idle',
     policy,
     ...RESET_SFU,
+    probeGeneration: 0,
     retryCount: 0,
     lastFallbackTrigger: null,
     terminalReason: null,
@@ -159,9 +162,9 @@ function handleDirectSignal(state: PeerConnectionState, event: DirectSignalEvent
   if (event.remoteSlot !== state.remoteSlot) return rejectSignal(state, 'wrong-peer');
   if (event.attemptId !== state.attemptId) return rejectSignal(state, 'stale-attempt');
   if (event.epoch !== state.epoch) return rejectSignal(state, 'stale-epoch');
-  if (event.type === 'SIGNAL_ICE_FAILED') {
+  if (event.probeGeneration !== state.probeGeneration) return rejectSignal(state, 'stale-probe');
+  if (event.type === 'SIGNAL_ICE_FAILED')
     return isDirectPhase(state.phase) ? fallbackToSfu(state, 'ice-failure') : state;
-  }
   if (state.phase !== 'direct-probing') return rejectSignal(state, 'not-probing');
   const initiator = isOfferInitiator(state.localSlot, state.remoteSlot);
 
@@ -190,7 +193,7 @@ function enterWait(
   deadlineAtMs: number,
   extra: Partial<PeerConnectionState> = {},
 ): PeerConnectionState {
-  return { ...s, ...RESET_SFU, phase, deadlineAtMs, ...extra };
+  return { ...s, ...RESET_SFU, phase, deadlineAtMs, retryCount: 0, terminalReason: null, ...extra };
 }
 
 /** Pure deterministic transition step for one per-peer D7 P2P+SFU connection state machine. */
@@ -200,36 +203,37 @@ export function transitionPeerConnection(state: PeerConnectionState, event: Peer
       return initPeerConnectionState({ ...state, ...event, policy: event.policy ?? state.policy });
     case 'SFU_ATTACH_START':
       if (state.phase !== 'idle') return state;
-      return enterWait(state, 'sfu-attaching', event.nowMs + SFU_ATTACH_DEADLINE_MS, {
-        retryCount: 0,
-        terminalReason: null,
-      });
+      return enterWait(state, 'sfu-attaching', event.nowMs + SFU_ATTACH_DEADLINE_MS);
     case 'SFU_OPENED':
       if (state.phase !== 'sfu-attaching' && state.phase !== 'reconnecting') return state;
-      return { ...state, ...RESET_SFU, phase: 'sfu-connected', retryCount: 0 };
+      if (state.deadlineAtMs !== null && event.nowMs >= state.deadlineAtMs) {
+        return failTerminal(state, state.phase === 'sfu-attaching' ? 'sfu-attach-timeout' : 'reconnect-deadline');
+      }
+      return { ...state, ...RESET_SFU, phase: 'sfu-connected', retryCount: 0, terminalReason: null };
     case 'SFU_LOST': {
       if (state.phase === 'idle' || state.phase === 'reconnecting' || state.phase === 'failed') return state;
       return enterWait(state, 'reconnecting', event.nowMs + WS_RECONNECT_DEADLINE_MS, {
-        retryCount: 0,
         nextRetryAtMs: event.nowMs + getRetryBackoffMs(0),
         lastFallbackTrigger: isDirectPhase(state.phase) ? 'sfu-lost' : state.lastFallbackTrigger,
-        terminalReason: null,
       });
     }
     case 'RETRY_ATTEMPT': {
       if (state.phase !== 'reconnecting') return state;
-      if (state.deadlineAtMs !== null && event.nowMs >= state.deadlineAtMs)
+      if (state.deadlineAtMs !== null && event.nowMs >= state.deadlineAtMs) {
         return failTerminal(state, 'reconnect-deadline');
+      }
       if (state.nextRetryAtMs !== null && event.nowMs < state.nextRetryAtMs) return state;
+      if (state.retryCount >= MAX_TRANSPORT_RETRIES) return failTerminal(state, 'retry-exhausted');
       const nextRetryCount = state.retryCount + 1;
-      if (nextRetryCount >= MAX_TRANSPORT_RETRIES) return failTerminal(state, 'retry-exhausted');
       return { ...state, retryCount: nextRetryCount, nextRetryAtMs: event.nowMs + getRetryBackoffMs(nextRetryCount) };
     }
     case 'START_DIRECT_PROBE':
       if (state.phase !== 'sfu-connected' || state.localSlot === state.remoteSlot) return state;
       if (!isDirectPolicyEligible(state.policy))
         return { ...state, lastFallbackTrigger: policyFallbackTrigger(state.policy) };
-      return enterWait(state, 'direct-probing', event.nowMs + DIRECT_CONNECT_DEADLINE_MS);
+      return enterWait(state, 'direct-probing', event.nowMs + DIRECT_CONNECT_DEADLINE_MS, {
+        probeGeneration: state.probeGeneration + 1,
+      });
     case 'NETWORK_CHANGED':
       return isDirectPhase(state.phase) ? fallbackToSfu(state, 'network-change') : state;
     case 'POLICY_UPDATED':

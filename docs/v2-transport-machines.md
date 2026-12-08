@@ -39,20 +39,20 @@ stateDiagram-v2
 stateDiagram-v2
   [*] --> idle: "initPeerConnectionState (activePath=sfu)"
   idle --> sfu_attaching: "SFU_ATTACH_START (deadline 10s)"
-  sfu_attaching --> sfu_connected: "SFU_OPENED"
-  sfu_attaching --> failed: "TICK >= deadline -> sfu-attach-timeout"
-  sfu_connected --> direct_probing: "START_DIRECT_PROBE (activePlayers==2 && !sfuOnly, deadline 4s)"
+  sfu_attaching --> sfu_connected: "SFU_OPENED (nowMs < deadline)"
+  sfu_attaching --> failed: "TICK or SFU_OPENED >= deadline -> sfu-attach-timeout"
+  sfu_connected --> direct_probing: "START_DIRECT_PROBE (activePlayers==2 && !sfuOnly, probeGen++, deadline 4s)"
   direct_probing --> direct_connected: "DIRECT_CHANNEL_OPEN (offer owner localSlot < remoteSlot)"
   direct_probing --> sfu_connected: "SIGNAL_ICE_FAILED / NETWORK_CHANGED / POLICY_UPDATED / TICK >= 4s"
   direct_connected --> sfu_connected: "SIGNAL_ICE_FAILED / NETWORK_CHANGED / POLICY_UPDATED (>2P or sfuOnly)"
-  sfu_attaching --> reconnecting: "SFU_LOST (deadline 15s, retry=0)"
-  sfu_connected --> reconnecting: "SFU_LOST (deadline 15s, retry=0)"
-  direct_probing --> reconnecting: "SFU_LOST (fallback sfu-lost, deadline 15s)"
-  direct_connected --> reconnecting: "SFU_LOST (fallback sfu-lost, deadline 15s)"
-  reconnecting --> sfu_connected: "SFU_OPENED"
-  reconnecting --> reconnecting: "RETRY_ATTEMPT (fixed backoff 150..5000ms, retry < 6)"
-  reconnecting --> failed: "RETRY_ATTEMPT >= 6 (retry-exhausted) or TICK >= 15s (reconnect-deadline)"
-  failed --> idle: "SESSION_RESET (new attemptId/epoch)"
+  sfu_attaching --> reconnecting: "SFU_LOST (deadline 20s, retry=0)"
+  sfu_connected --> reconnecting: "SFU_LOST (deadline 20s, retry=0)"
+  direct_probing --> reconnecting: "SFU_LOST (fallback sfu-lost, deadline 20s)"
+  direct_connected --> reconnecting: "SFU_LOST (fallback sfu-lost, deadline 20s)"
+  reconnecting --> sfu_connected: "SFU_OPENED (nowMs < deadline, incl. retry 1..6)"
+  reconnecting --> reconnecting: "RETRY_ATTEMPT (fixed backoff 150..5000ms, retries 1..6)"
+  reconnecting --> failed: "RETRY_ATTEMPT after retry 6 (retry-exhausted) or TICK/SFU_OPENED >= 20s"
+  failed --> idle: "SESSION_RESET (new attemptId/epoch, probeGen=0)"
 ```
 
 ## 3. Dual DataChannel & Bounded Wait Contracts (D7, D9, `SHELL_WAIT_GAPS`)
@@ -62,5 +62,5 @@ stateDiagram-v2
 | `inputs` DataChannel | `ordered: false`, `maxRetransmits: 0`, binary Bit-Packed+RLE (`REDUNDANCY_K = 8`); routed exclusively through `activePath` (`sfu` or `direct-1v1`, never split simultaneously). | `cf-realtime-adapter.ts`, `livekit-adapter.ts`, `dual-path.ts` |
 | `control` DataChannel | `ordered: true` pinned to primary `sfu` (`DualPathTransport.sendControl`) so path switches never reorder `hello`, `gap-ask`, hashes, `seal-tail`, or chunks. | `dual-path.ts`, `control-schemas.ts` |
 | Chunked transfer & pacing | `DEFAULT_TRANSFER_CHUNK_BYTES = 16_384` (LiveKit `32_768`), `bufferedAmount` pause at `DEFAULT_HIGH_WATER_BYTES = 262_144` / resume at `65_536`, cancellation on `rom-changed` / `attempt-closed` / `recipient-departed`, disconnect resume via `rewindToOffset(offset)` bounded by `DEFAULT_TRANSFER_STALL_DEADLINE_MS = 15_000`. | `resumable-transfer.ts` |
-| Offer & signal guards | Strictly `localSlot < remoteSlot` sends offers; glare rejects higher-slot `SIGNAL_OFFER`. Signals drop with `stale-attempt`, `stale-epoch`, or `wrong-peer` on mismatch. | `peer-connection-machine.ts` |
-| Bounded waits (`SHELL_WAIT_GAPS`) | `sfu-attach-connect` (`SFU_ATTACH_DEADLINE_MS = 10000`), `direct-connect-probe` (`DIRECT_CONNECT_DEADLINE_MS = 4000`), `ws-room-connect` (`WS_RECONNECT_DEADLINE_MS = 15000`, `FIXED_RETRY_BACKOFF_MS = [150, 400, 800, 1600, 3200, 5000]`, max `6` retries), `host-return-wait` (`HOST_RETURN_WAIT_MS = 5000`). | `peer-connection-machine.ts`, `shell-waits.ts` |
+| Offer & signal guards | Strictly `localSlot < remoteSlot` sends offers; glare rejects higher-slot `SIGNAL_OFFER`. Every direct signal carries `(attemptId, remoteSlot, epoch, probeGeneration)` and drops with `stale-attempt`, `stale-epoch`, `stale-probe`, or `wrong-peer` on mismatch. | `peer-connection-machine.ts` |
+| Bounded waits (`SHELL_WAIT_GAPS`) | `sfu-attach-connect` (`SFU_ATTACH_DEADLINE_MS = 10000`), `direct-connect-probe` (`DIRECT_CONNECT_DEADLINE_MS = 4000`), `ws-room-connect` (`WS_RECONNECT_DEADLINE_MS = 20000`, `FIXED_RETRY_BACKOFF_MS = [150, 400, 800, 1600, 3200, 5000]`, `6` full retries), `host-return-wait` (`HOST_RETURN_WAIT_MS = 5000`). | `peer-connection-machine.ts`, `shell-waits.ts` |
