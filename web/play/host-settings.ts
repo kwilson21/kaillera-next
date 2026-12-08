@@ -1,4 +1,5 @@
 import { MAX_DELAY, MIN_DELAY } from '../../shared/constants.ts';
+import type { GameMode } from '../../shared/protocol/room-schemas.ts';
 import { z } from '../../shared/zod-jitless.ts';
 
 export const HOST_SETTINGS_STORAGE_KEY = 'kn-v2:host-settings';
@@ -63,6 +64,19 @@ export function isHostMode(value: string): value is HostMode {
 
 export function isHostResyncMode(value: string): value is HostResyncMode {
   return value === 'auto' || value === 'manual' || value === 'off';
+}
+
+/** Maps a UI/host mode string (`'rollback' | 'classic' | 'streaming'`) to wire `GameMode`. */
+export function hostModeToGameMode(mode: string | undefined, fallback: GameMode = 'rollback'): GameMode {
+  if (mode === 'classic' || mode === 'lockstep') return 'lockstep';
+  if (mode === 'streaming') return 'streaming';
+  if (mode === 'rollback') return 'rollback';
+  return fallback;
+}
+
+/** Maps wire `GameMode` (`'lockstep'` -> `'classic'`) to the host settings / shell mode label. */
+export function gameModeToHostMode(mode: GameMode): HostMode {
+  return mode === 'lockstep' ? 'classic' : mode;
 }
 
 const HostSettingsSchema = z.object({

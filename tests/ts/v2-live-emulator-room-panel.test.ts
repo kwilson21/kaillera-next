@@ -167,11 +167,13 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   gameScreen.hidden = toolbar.hidden = hostControls.hidden = true;
   const delayAuto = Object.assign(new FakeInput(), { checked: true });
   const delaySelect = Object.assign(new FakeSelect(), { value: '5' });
+  const modeSelect = Object.assign(new FakeSelect(), { value: 'rollback' });
   const byId = new Map<string, FakeEl>([
     [PLAY_IDS.overlay, overlay],
     [PLAY_IDS.game, gameScreen],
     [PLAY_IDS.toolbar, toolbar],
     [PLAY_IDS.hostControls, hostControls],
+    [PLAY_IDS.modeSelect, modeSelect],
     [PLAY_IDS.delayAuto, delayAuto],
     [PLAY_IDS.delaySelect, delaySelect],
     [PLAY_IDS.startBtn, startBtn],
@@ -225,12 +227,18 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     assert.equal(overlay.hidden, false, 'the Room button brings the overlay, and Start Game inside it, back');
     startBtn.click();
     assert.equal(started.length, 1, 'Start Game sends start-attempt for the host');
+    assert.equal(started[0]?.mode, 'rollback', 'default mode-select sends rollback');
     assert.equal(started[0]?.delay, 2, 'checked delay-auto overrides select value with Auto (2f)');
     delayAuto.checked = false;
     for (const fn of delayAuto.handlers) fn();
     assert.equal(delaySelect.disabled, false, 'unchecking delay-auto enables manual delay-select');
+    modeSelect.value = 'classic';
     startBtn.click();
+    assert.equal(started[1]?.mode, 'lockstep', 'classic mode-select maps to lockstep on start-attempt');
     assert.equal(started[1]?.delay, 5, 'manual delay-select value is sent when delay-auto is unchecked');
+    modeSelect.value = 'streaming';
+    startBtn.click();
+    assert.equal(started[2]?.mode, 'streaming', 'streaming mode-select sends streaming on start-attempt');
 
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'the same button puts the preview back');

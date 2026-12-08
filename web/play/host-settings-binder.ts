@@ -5,6 +5,7 @@ import {
   isHostResyncMode,
   loadHostSettings,
   saveHostSettings,
+  type HostMode,
   type HostSettings,
   type StorageLike,
 } from './host-settings.ts';
@@ -20,10 +21,17 @@ export interface HostSettingsBinderOptions {
 
 export interface HostSettingsBinderHandle {
   getSettings(): HostSettings;
-  syncVisibility(hostShown?: boolean): void;
+  syncVisibility(hostShown?: boolean, mode?: HostMode, authoritative?: boolean): void;
   dispose(): void;
 }
 
+const readDefaultStorage = (): StorageLike | null => {
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+};
 const asInput = (el: HTMLElement | null): HTMLInputElement | null =>
   typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement ? el : null;
 const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
@@ -32,15 +40,7 @@ const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
 /** Binds host lobby match settings (`#mode-select`, `#opt-*`, `#delay-*`) to `host-settings.ts` and `setShown`. */
 export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettingsBinderHandle {
   const { doc, shellBinder, onChange } = opts;
-  let storage: StorageLike | null = opts.storage ?? null;
-  if (opts.storage === undefined) {
-    try {
-      storage = typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
-    } catch {
-      storage = null;
-    }
-  }
-
+  const storage = opts.storage === undefined ? readDefaultStorage() : opts.storage;
   const byId = (id: (typeof PLAY_IDS)[keyof typeof PLAY_IDS]): HTMLElement | null => doc.getElementById(id);
   const modeSelect = asSelect(byId(PLAY_IDS.modeSelect));
   const optResync = asSelect(byId(PLAY_IDS.optResync));
@@ -65,8 +65,12 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
     return byId(PLAY_IDS.hostControls)?.hidden !== true;
   };
 
-  const syncVisibility = (hostShown = isHostVisible()): void => {
+  const syncVisibility = (hostShown = isHostVisible(), mode?: HostMode, authoritative = false): void => {
     if (disposed) return;
+    if (authoritative && mode && mode !== settings.mode) {
+      settings = { ...settings, mode };
+      applyControlsDom();
+    }
     const view = deriveHostControlsView(settings);
     setShown(classicModeHint, hostShown && view.showClassicHint);
     setShown(rollbackOptions, hostShown && view.showRollbackOptions);
@@ -116,11 +120,7 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
   listenChange(delaySelect, () => {
     if (delaySelect) update({ delayFrames: clampHostDelayFrames(delaySelect.value) }, false);
   });
-  for (const [key, input] of toggles) {
-    listenChange(input, () => {
-      if (input) update({ [key]: input.checked }, false);
-    });
-  }
+  for (const [key, input] of toggles) listenChange(input, () => input && update({ [key]: input.checked }, false));
 
   if (settings.mode !== 'rollback') shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
   applyControlsDom();

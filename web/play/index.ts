@@ -330,8 +330,8 @@ export async function mountPlayV2Dom(
     onScreenChange: (_screen, inLobby) => {
       noticesBinder.placeNotices(inLobby);
     },
-    onHostControlsRender: (hostShown) => {
-      hostSettingsBinder?.syncVisibility(hostShown);
+    onHostControlsRender: (hostShown, mode, authoritative) => {
+      hostSettingsBinder?.syncVisibility(hostShown, mode, authoritative);
     },
     onDialogChange: (dialog) => {
       s6Binders.syncDialog(dialog);

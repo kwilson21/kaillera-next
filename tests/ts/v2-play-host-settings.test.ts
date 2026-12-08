@@ -4,7 +4,9 @@ import {
   clampHostDelayFrames,
   DEFAULT_HOST_SETTINGS,
   deriveHostControlsView,
+  gameModeToHostMode,
   HOST_SETTINGS_STORAGE_KEY,
+  hostModeToGameMode,
   loadHostSettings,
   normalizeHostSettings,
   saveHostSettings,
@@ -56,20 +58,32 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
   assert.deepEqual(loadHostSettings(null), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(loadHostSettings(createMemoryStorage('{not-json')), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(normalizeHostSettings(['bad']), DEFAULT_HOST_SETTINGS);
-  assert.equal(clampHostDelayFrames(0), 1);
-  assert.equal(clampHostDelayFrames(99), 12);
-  assert.equal(clampHostDelayFrames('7.9'), 7);
-  assert.equal(clampHostDelayFrames('nope'), 2);
-  assert.equal(clampHostDelayFrames(Number.NaN), 2);
+  assert.deepEqual(
+    [0, 99, '7.9', 'nope', Number.NaN].map((v) => clampHostDelayFrames(v)),
+    [1, 12, 7, 2, 2],
+  );
+  assert.deepEqual(
+    [
+      hostModeToGameMode('classic'),
+      hostModeToGameMode('streaming'),
+      hostModeToGameMode('nope', 'lockstep'),
+      gameModeToHostMode('lockstep'),
+    ],
+    ['lockstep', 'streaming', 'lockstep', 'classic'],
+  );
   assert.deepEqual(
     normalizeHostSettings({ mode: 'bogus', resync: 'unknown', earlyVideo: true, delayAuto: false, delayFrames: 42 }),
     { ...DEFAULT_HOST_SETTINGS, earlyVideo: true, delayAuto: false, delayFrames: 12 },
   );
 
-  const throwErr = (): never => {
-    throw new Error('blocked');
+  const throwingStorage: StorageLike = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('blocked');
+    },
   };
-  const throwingStorage: StorageLike = { getItem: throwErr, setItem: throwErr };
   assert.deepEqual(loadHostSettings(throwingStorage), DEFAULT_HOST_SETTINGS);
   assert.equal(saveHostSettings(throwingStorage, DEFAULT_HOST_SETTINGS), false);
 
@@ -137,26 +151,21 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     onChange: (next) => changes.push(next),
   });
 
+  const vis = () => [classicHint.hidden, rollbackOpts.hidden, delayPicker.hidden];
   try {
     assert.deepEqual(dispatches, [{ type: 'SET_MODE', mode: 'classic' }]);
-    assert.equal(modeSelect.value, 'classic');
-    assert.equal(optListed.checked, true);
-    assert.equal(optResync.value, 'manual');
-    assert.equal(delaySelect.value, '6');
-    assert.equal(delaySelect.disabled, false);
-    assert.equal(classicHint.hidden, false);
-    assert.equal(rollbackOpts.hidden, true);
-    assert.equal(delayPicker.hidden, false);
+    assert.deepEqual(
+      [modeSelect.value, optListed.checked, optResync.value, delaySelect.value, delaySelect.disabled],
+      ['classic', true, 'manual', '6', false],
+    );
+    assert.deepEqual(vis(), [false, true, false]);
     assert.equal(delayEffective.textContent, 'Fixed (6f)');
     assert.equal(modeSelect.attrs.get('aria-describedby'), PLAY_IDS.classicModeHint);
 
     modeSelect.value = 'streaming';
     modeSelect.emitChange();
-    assert.equal(classicHint.hidden, true);
-    assert.equal(rollbackOpts.hidden, true);
-    assert.equal(delayPicker.hidden, true);
-    assert.equal(delayEffective.textContent, '');
-    assert.equal(changes.at(-1)?.mode, 'streaming');
+    assert.deepEqual(vis(), [true, true, true]);
+    assert.deepEqual([delayEffective.textContent, changes.at(-1)?.mode], ['', 'streaming']);
 
     modeSelect.value = 'rollback';
     modeSelect.emitChange();
@@ -164,17 +173,17 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     delayAuto.emitChange();
     optEarlyVideo.checked = true;
     optEarlyVideo.emitChange();
-    assert.equal(rollbackOpts.hidden, false);
-    assert.equal(delayPicker.hidden, false);
-    assert.equal(delaySelect.disabled, true);
-    assert.equal(delayEffective.textContent, 'Auto (2f)');
-    assert.equal(loadHostSettings(storage).mode, 'rollback');
-    assert.equal(loadHostSettings(storage).earlyVideo, true);
+    assert.deepEqual(vis(), [true, false, false]);
+    assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (2f)']);
+    assert.deepEqual([loadHostSettings(storage).mode, loadHostSettings(storage).earlyVideo], ['rollback', true]);
 
     shellState = { ...shellState, role: 'guest' };
     binder.syncVisibility(false);
-    assert.equal(classicHint.hidden, true);
-    assert.equal(rollbackOpts.hidden, true);
+    assert.deepEqual(vis(), [true, true, true]);
+
+    binder.syncVisibility(true, 'streaming', true);
+    assert.equal(modeSelect.value, 'streaming');
+    assert.equal(binder.getSettings().mode, 'streaming');
     assert.equal(delayPicker.hidden, true);
   } finally {
     binder.dispose();
