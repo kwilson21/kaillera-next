@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../shared/zod-jitless.ts';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { AttemptIdSchema, SlotSchema } from '../../shared/protocol/control-schemas.ts';
 import {

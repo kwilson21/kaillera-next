@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../shared/zod-jitless.ts';
 import { MAX_DELAY, SAVED_MATCH_RETURN_S } from '../../shared/constants.ts';
 import { AttemptIdSchema, FrameSchema, Sha256HexSchema } from '../../shared/protocol/control-schemas.ts';
 import { GameModeSchema, RoomIdSchema, type GameMode } from '../../shared/protocol/room-schemas.ts';

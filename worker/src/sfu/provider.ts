@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../../shared/zod-jitless.ts';
 
 /**
  * D7 & D8 Server-Side SFU Session Adapter (Cloudflare Realtime SFU + OpenOrange LiveKit).

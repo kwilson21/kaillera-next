@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../../shared/zod-jitless.ts';
 import { RoomIdSchema, RoomViewSchema } from '../../../shared/protocol/room-schemas.ts';
 import { parseStrictJson, validationErrorResponse } from '../http/zod-middleware.ts';
 import { migrateDoStorage } from './do-migrate.ts';

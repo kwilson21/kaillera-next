@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../../shared/zod-jitless.ts';
 import { KrecLifecycleSchema } from '../../../shared/protocol/krec-schemas.ts';
 
 /**

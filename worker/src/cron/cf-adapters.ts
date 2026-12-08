@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '../../../shared/zod-jitless.ts';
 import type { SqlRow, SqlValue } from '../do/do-schema.ts';
 import {
   NeuralPredictorWeightsSchema,
