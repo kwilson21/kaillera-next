@@ -1,6 +1,7 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
 import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
+import { gameModeToHostMode } from './host-settings.ts';
 import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import {
@@ -83,6 +84,7 @@ export interface ShellBinderOptions {
   readonly clipboard?: ClipboardTarget | null | undefined;
   readonly onCopyStatus?: ((message: string) => void) | undefined;
   readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
+  readonly onHostControlsRender?: ((hostShown: boolean, mode: ShellMode, authoritative: boolean) => void) | undefined;
   readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
   readonly navigate?: ((url: string) => void) | undefined;
@@ -112,7 +114,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let lastInLobby: boolean | null = null;
   let lastDialog: ShellDialog | null = null;
 
-  const applyAndNotify = (effectiveView: ShellViewModel): void => {
+  const applyAndNotify = (effectiveView: ShellViewModel, authoritativeMode?: ShellMode): void => {
     applyShellView(doc, effectiveView, debugUi);
     const inLobby = Boolean(effectiveView.shown[PLAY_IDS.overlay]);
     if (effectiveView.screen !== lastScreen || inLobby !== lastInLobby) {
@@ -126,9 +128,14 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       lastDialog = activeDialog;
       opts.onDialogChange?.(activeDialog);
     }
+    opts.onHostControlsRender?.(
+      Boolean(effectiveView.shown[PLAY_IDS.hostControls]),
+      authoritativeMode ?? state.mode,
+      authoritativeMode !== undefined,
+    );
   };
 
-  const render = (): void => {
+  const render = (authoritativeMode?: ShellMode): void => {
     const view = shellView(state);
     if (state.screen === 'lobby' && previewPhase !== 'none') {
       const showingPreview = previewPhase === 'playing';
@@ -143,10 +150,10 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
         [PLAY_IDS.toolbarEnd]: false,
       };
-      applyAndNotify({ ...view, screen: previewPhase, shown });
+      applyAndNotify({ ...view, screen: previewPhase, shown }, authoritativeMode);
       return;
     }
-    applyAndNotify(view);
+    applyAndNotify(view, authoritativeMode);
   };
 
   const resetPreview = (): void => {
@@ -295,7 +302,8 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   const syncFromRoomView = (view: RoomView, ownRomHashed: boolean): void => {
     const role: ShellRole =
       view.roomOwnerId === localPid ? 'host' : view.seats.some((s) => s.pid === localPid) ? 'guest' : 'spectator';
-    const mode: ShellMode = view.mode === 'lockstep' ? 'classic' : view.mode;
+    const viewMode: ShellMode = gameModeToHostMode(view.mode);
+    const preserveHostLobbyMode = role === 'host' && view.state === 'lobby' && state.screen === 'lobby';
     const connected = view.seats.filter((s) => s.pid !== null && s.connected);
     // Until Stage 2 wires the peer ROM-ready WS event, room-state leaves every peer `romReady: false`.
     const anyPeerSignaledRom = connected.some((s) => s.romReady);
@@ -306,7 +314,6 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         : 0;
 
     let next = transitionShell(state, { type: 'SET_ROLE', role });
-    next = transitionShell(next, { type: 'SET_MODE', mode });
     next = transitionShell(next, {
       type: 'SET_ROSTER',
       playerCount: connected.length,
@@ -317,19 +324,21 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     if (view.state !== 'playing' || (rejectedAttemptId !== null && view.attemptId !== rejectedAttemptId)) {
       rejectedAttemptId = null;
     }
-    if (view.state === 'playing') {
-      if (ownRomHashed && rejectedAttemptId === null) {
-        resetPreview();
-        if (next.screen === 'lobby') {
-          next = transitionShell(next, next.role === 'host' ? { type: 'START_CLICK' } : { type: 'MATCH_STARTED' });
-        }
-      }
-    } else if (next.screen === 'playing' || next.screen === 'loading') {
+    if (view.state !== 'playing' && (next.screen === 'playing' || next.screen === 'loading')) {
       resetPreview();
       next = transitionShell(next, { type: 'RETURN_TO_LOBBY' });
     }
+    if (!preserveHostLobbyMode) {
+      next = transitionShell(next, { type: 'SET_MODE', mode: viewMode });
+    }
+    if (view.state === 'playing' && ownRomHashed && rejectedAttemptId === null) {
+      resetPreview();
+      if (next.screen === 'lobby') {
+        next = transitionShell(next, next.role === 'host' ? { type: 'START_CLICK' } : { type: 'MATCH_STARTED' });
+      }
+    }
     state = next;
-    render();
+    render(preserveHostLobbyMode ? undefined : viewMode);
   };
 
   return {

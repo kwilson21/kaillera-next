@@ -428,7 +428,14 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
     ['loading', true, false],
   );
 
-  const binder = createShellBinder({ doc: fakeDoc, localPid: 'p0', soloRequested: false, debugUi: false });
+  const hostRenders: Array<readonly [boolean, ShellMode, boolean]> = [];
+  const binder = createShellBinder({
+    doc: fakeDoc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+    onHostControlsRender: (hostShown, mode, auth) => hostRenders.push([hostShown, mode, auth]),
+  });
   binder.dispatch({ type: 'SET_BANNER', key: 'matchSavePrompt', open: true });
   const base = { name: null, seatGeneration: 1, disconnectedAtMs: null, sfuOnlyPreferred: false, sealedAtFrame: null };
   const viewWithRomReady = (
@@ -436,11 +443,12 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
     p1: boolean,
     state: 'lobby' | 'playing' = 'lobby',
     attemptId = state === 'playing' ? 1 : 0,
+    mode: 'rollback' | 'lockstep' | 'streaming' = 'rollback',
   ): RoomView => ({
     roomId: 'RM01',
     roomVersion: 1,
     engineVersion: 'v2',
-    mode: 'rollback',
+    mode,
     listed: true,
     hasPassword: false,
     captureAllowed: false,
@@ -465,6 +473,14 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   binder.syncFromRoomView(viewWithRomReady(false, false), true);
   assert.equal(els.get('v2-match-save-banner')?.hidden, false, 'matchSavePrompt banner survives RoomView sync');
   assert.equal(computeStartButton(binder.getState()).enabled, true);
+
+  binder.dispatch({ type: 'SET_MODE', mode: 'classic' });
+  binder.syncFromRoomView(viewWithRomReady(true, true, 'lobby', 0, 'rollback'), true);
+  assert.deepEqual([binder.getState().mode, hostRenders.at(-1)], ['classic', [true, 'classic', false]]);
+  binder.syncFromRoomView(viewWithRomReady(true, true, 'playing', 1, 'streaming'), true);
+  assert.deepEqual([binder.getState().mode, hostRenders.at(-1)], ['streaming', [false, 'streaming', true]]);
+  binder.syncFromRoomView(viewWithRomReady(true, true, 'lobby', 0, 'rollback'), true);
+  assert.deepEqual([binder.getState().mode, hostRenders.at(-1)], ['rollback', [true, 'rollback', true]]);
 
   binder.syncFromRoomView(viewWithRomReady(true, false), true);
   assert.equal(computeStartButton(binder.getState()).enabled, false);

@@ -15,6 +15,7 @@ import {
 } from './controls.ts';
 import { CoreHost } from './core-host.ts';
 import { EngineSession } from './engine-session.ts';
+import { hostModeToGameMode } from './host-settings.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
@@ -62,14 +63,16 @@ function slotLabels(slots: readonly number[]): string {
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
-  const [rawStartMatchBtn, rawVolSlider, rawDelaySelect, rawDelayAuto] = [
+  const [rawStartMatchBtn, rawVolSlider, rawModeSelect, rawDelaySelect, rawDelayAuto] = [
     doc.getElementById(PLAY_IDS.startBtn),
     doc.getElementById(PLAY_IDS.audioVolume),
+    doc.getElementById(PLAY_IDS.modeSelect),
     doc.getElementById(PLAY_IDS.delaySelect),
     doc.getElementById(PLAY_IDS.delayAuto),
   ];
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
   const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
+  const modeSelect = rawModeSelect instanceof HTMLSelectElement ? rawModeSelect : null;
   const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
   const delayAuto = rawDelayAuto instanceof HTMLInputElement ? rawDelayAuto : null;
   const [perfReadout, romOverlay, gameScreen, toolbar, hostControls, roomBtn] = [
@@ -284,7 +287,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       return;
     }
     const view = controller.getLatestView();
-    const mode = view?.mode ?? 'rollback';
+    const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
     const players = connectedPlayerCount(view);
     const delay = delayForStart(players, delayAuto?.checked ? 'auto' : delaySelect?.value);
     controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
