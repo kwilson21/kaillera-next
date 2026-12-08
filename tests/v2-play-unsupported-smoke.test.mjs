@@ -12,9 +12,27 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
 };
 
+function withTimeout(promise, ms, onTimeout) {
+  let timer;
+  const deadline = new Promise((resolveDeadline) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolveDeadline();
+    }, ms);
+    timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), deadline]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
 function startNonIsolatedServer() {
+  const sockets = new Set();
   const server = createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     const rel = pathname.startsWith('/workers/') ? `web/static/dist/${pathname.slice(9)}` : `web${pathname}`;
@@ -34,13 +52,21 @@ function startNonIsolatedServer() {
       res.writeHead(404).end('not found');
     }
   });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
   return new Promise((resolveStart) => {
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
       if (!addr || typeof addr === 'string') throw new Error('bad server address');
       resolveStart({
         baseUrl: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () => {
+          for (const s of sockets) s.destroy();
+          server.closeAllConnections?.();
+          return withTimeout(new Promise((r) => server.close(() => r())), 3_000);
+        },
       });
     });
   });
@@ -50,13 +76,54 @@ test(
   'play-v2.html without COOP/COEP renders #unsupported-browser with zero console/CSP errors',
   { timeout: 25_000 },
   async (t) => {
-    const srv = await startNonIsolatedServer();
-    t.after(() => srv.close());
+    let srv = null;
+    let browserServer = null;
+    let browser = null;
+    let context = null;
+    t.after(async () => {
+      if (context) {
+        const currentContext = context;
+        context = null;
+        await withTimeout(currentContext.close(), 3_000);
+      }
+      if (browser || browserServer) {
+        const currentBrowser = browser;
+        const currentBrowserServer = browserServer;
+        browser = null;
+        browserServer = null;
+        const closeBrowserPhase = async () => {
+          if (currentBrowser) await currentBrowser.close();
+          if (currentBrowserServer) await currentBrowserServer.close();
+        };
+        await withTimeout(closeBrowserPhase(), 5_000, () => {
+          console.error('[v2-play-unsupported-smoke] Browser close exceeded 5000ms; sending SIGKILL');
+          try {
+            currentBrowserServer?.process()?.kill('SIGKILL');
+          } catch {
+            // Process already exited.
+          }
+        });
+      }
+      if (srv) {
+        const currentSrv = srv;
+        srv = null;
+        await currentSrv.close();
+      }
+    });
+
+    srv = await startNonIsolatedServer();
     const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     const executablePath = process.env.KN_CHROMIUM || (existsSync(macChrome) ? macChrome : undefined);
-    const browser = await chromium.launch(executablePath ? { headless: true, executablePath } : { headless: true });
-    t.after(() => browser.close());
-    const page = await browser.newPage();
+    const launchOpts = {
+      headless: true,
+      timeout: 15_000,
+      args: process.platform === 'linux' ? ['--disable-dev-shm-usage'] : [],
+    };
+    if (executablePath) launchOpts.executablePath = executablePath;
+    browserServer = await chromium.launchServer(launchOpts);
+    browser = await chromium.connect(browserServer.wsEndpoint(), { timeout: 15_000 });
+    context = await browser.newContext();
+    const page = await context.newPage();
     const consoleErrors = [];
     page.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
@@ -69,11 +136,15 @@ test(
       });
     });
 
-    await page.goto(`${srv.baseUrl}/play/play-v2.html?room=UNSUP1&pid=p1`, { waitUntil: 'networkidle' });
-    await page.waitForFunction(() => {
-      const el = document.getElementById('unsupported-browser');
-      return Boolean(el && !el.hidden && !el.classList.contains('hidden') && getComputedStyle(el).display !== 'none');
-    });
+    await page.goto(`${srv.baseUrl}/play/play-v2.html?room=UNSUP1&pid=p1`, { waitUntil: 'load', timeout: 10_000 });
+    await page.waitForFunction(
+      () => {
+        const el = document.getElementById('unsupported-browser');
+        return Boolean(el && !el.hidden && !el.classList.contains('hidden') && getComputedStyle(el).display !== 'none');
+      },
+      undefined,
+      { timeout: 10_000 },
+    );
     const snap = await page.evaluate(() => ({
       detail: document.getElementById('unsupported-detail')?.textContent ?? '',
       watchVisible: !document.getElementById('unsupported-watch')?.hidden,

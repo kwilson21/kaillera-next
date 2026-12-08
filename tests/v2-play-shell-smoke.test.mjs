@@ -15,9 +15,24 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
 };
+
+function withTimeout(promise, ms, onTimeout) {
+  let timer;
+  const deadline = new Promise((resolveDeadline) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolveDeadline();
+    }, ms);
+    timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), deadline]).finally(() => {
+    clearTimeout(timer);
+  });
+}
 
 function startSmokeServer() {
   const sockets = new Set();
@@ -36,6 +51,10 @@ function startSmokeServer() {
     } catch {
       res.writeHead(404).end('not found');
     }
+  });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
   });
 
   server.on('upgrade', (req, socket) => {
@@ -101,7 +120,8 @@ function startSmokeServer() {
         baseUrl: `http://127.0.0.1:${addr.port}`,
         close: () => {
           for (const s of sockets) s.destroy();
-          return new Promise((r) => server.close(() => r()));
+          server.closeAllConnections?.();
+          return withTimeout(new Promise((r) => server.close(() => r())), 3_000);
         },
       });
     });
@@ -112,13 +132,53 @@ test(
   'play-v2.html smoke: zero CSP/console errors and manifest class/attribute parity in lobby and ?solo=1',
   { timeout: 25_000 },
   async (t) => {
-    const srv = await startSmokeServer();
-    t.after(() => srv.close());
+    let srv = null;
+    let browserServer = null;
+    let browser = null;
+    let context = null;
+    t.after(async () => {
+      if (context) {
+        const currentContext = context;
+        context = null;
+        await withTimeout(currentContext.close(), 3_000);
+      }
+      if (browser || browserServer) {
+        const currentBrowser = browser;
+        const currentBrowserServer = browserServer;
+        browser = null;
+        browserServer = null;
+        const closeBrowserPhase = async () => {
+          if (currentBrowser) await currentBrowser.close();
+          if (currentBrowserServer) await currentBrowserServer.close();
+        };
+        await withTimeout(closeBrowserPhase(), 5_000, () => {
+          console.error('[v2-play-shell-smoke] Browser close exceeded 5000ms; sending SIGKILL');
+          try {
+            currentBrowserServer?.process()?.kill('SIGKILL');
+          } catch {
+            // Process already exited.
+          }
+        });
+      }
+      if (srv) {
+        const currentSrv = srv;
+        srv = null;
+        await currentSrv.close();
+      }
+    });
+
+    srv = await startSmokeServer();
     const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     const executablePath = process.env.KN_CHROMIUM || (existsSync(macChrome) ? macChrome : undefined);
-    const browser = await chromium.launch(executablePath ? { headless: true, executablePath } : { headless: true });
-    t.after(() => browser.close());
-    const context = await browser.newContext();
+    const launchOpts = {
+      headless: true,
+      timeout: 15_000,
+      args: process.platform === 'linux' ? ['--disable-dev-shm-usage'] : [],
+    };
+    if (executablePath) launchOpts.executablePath = executablePath;
+    browserServer = await chromium.launchServer(launchOpts);
+    browser = await chromium.connect(browserServer.wsEndpoint(), { timeout: 15_000 });
+    context = await browser.newContext();
     const page = await context.newPage();
     const consoleErrors = [];
     page.on('console', (msg) => {
@@ -165,9 +225,12 @@ test(
       };
     }
 
-    await page.goto(`${srv.baseUrl}/play/play-v2.html?room=SMK001&pid=p-host&name=Alice`, { waitUntil: 'networkidle' });
-    await page.waitForFunction(() => document.getElementById('room-display')?.textContent === 'SMK001', {
-      timeout: 5000,
+    await page.goto(`${srv.baseUrl}/play/play-v2.html?room=SMK001&pid=p-host&name=Alice`, {
+      waitUntil: 'load',
+      timeout: 10_000,
+    });
+    await page.waitForFunction(() => document.getElementById('room-display')?.textContent === 'SMK001', undefined, {
+      timeout: 10_000,
     });
     const lobby = await page.evaluate(snapDom, [prodIds, hiddenExtraIds, hostIds, hiddenLobbyIds]);
     assert.deepEqual(
@@ -177,17 +240,18 @@ test(
     assert.match(lobby.slot0, /Alice/);
 
     await page.goto(`${srv.baseUrl}/play/play-v2.html?room=SOLO01&pid=p-solo&name=Alice&solo=1`, {
-      waitUntil: 'networkidle',
+      waitUntil: 'load',
+      timeout: 10_000,
     });
     await page.waitForFunction(
       () => document.getElementById('engine-status')?.textContent?.includes('Solo mode ready'),
-      { timeout: 5000 },
+      undefined,
+      { timeout: 10_000 },
     );
     const solo = await page.evaluate(snapDom, [prodIds, hiddenExtraIds, [], ['game-loading', 'game', 'toolbar']]);
     assert.deepEqual(
       [solo.overlayOk, solo.pickerOk, solo.notHidden, solo.badExtras, [...lobby.csp, ...solo.csp], consoleErrors],
       [true, true, [], [], [], []],
     );
-    await context.close();
   },
 );
