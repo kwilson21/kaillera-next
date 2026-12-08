@@ -43,6 +43,17 @@ export interface RomIdbGetReq {
   onsuccess: ((ev: Event) => void) | null;
 }
 
+export interface RomIdbCursor {
+  readonly value?: Partial<StoredRomMeta> | undefined;
+  continue(): void;
+}
+
+export interface RomIdbListReq<T> {
+  readonly result?: T | undefined;
+  onsuccess: ((ev: Event) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+}
+
 export interface RomIdbStore {
   put(value: {
     readonly sha256: string;
@@ -54,6 +65,8 @@ export interface RomIdbStore {
   }): RomIdbPutReq;
   delete(key: string): void;
   get(key: string): RomIdbGetReq;
+  openCursor?(): RomIdbListReq<RomIdbCursor | null>;
+  getAll?(): RomIdbListReq<readonly Partial<StoredRomMeta>[]>;
 }
 
 export interface RomIdbTx {
@@ -84,29 +97,16 @@ function withIdbDeadline<T>(work: Promise<T>, fallback: T, timeoutMs: number): P
   const expired = new Promise<T>((resolve) => {
     timer = globalThis.setTimeout(() => resolve(fallback), timeoutMs);
   });
-  return Promise.race([work.catch(() => fallback), expired]).finally(() => {
-    if (timer !== null) {
-      globalThis.clearTimeout(timer);
-      timer = null;
-    }
-  });
+  return Promise.race([work.catch(() => fallback), expired]).finally(() => globalThis.clearTimeout(timer ?? undefined));
 }
 
 export const STORAGE_FULL_WARNING = 'Storage full — ROM loaded for this session only.';
 
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
 export async function sha256RomBytes(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', copy);
-  return bytesToHex(new Uint8Array(digest));
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', copy));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function openRomDb(timeoutMs = DEFAULT_IDB_OP_TIMEOUT_MS): Promise<IDBDatabase | null> {
@@ -140,10 +140,6 @@ function isQuotaName(name: string | undefined): boolean {
   return name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED';
 }
 
-function isCaughtQuotaError(err: Error | DOMException | null): boolean {
-  return err !== null && isQuotaName(err.name);
-}
-
 export async function saveRomToLibrary(
   name: string,
   bytes: Uint8Array,
@@ -160,29 +156,23 @@ export async function saveRomToLibrary(
   };
   const storage = deps.storage === undefined ? globalThis.navigator?.storage : deps.storage;
   const storageTimeoutMs = deps.storageTimeoutMs ?? DEFAULT_STORAGE_CHECK_TIMEOUT_MS;
-  const persistFn = storage?.persist;
-  if (typeof persistFn === 'function') {
-    await withIdbDeadline(
-      Promise.resolve().then(() => persistFn.call(storage)),
-      false,
-      storageTimeoutMs,
-    );
-  }
-  const estimateFn = storage?.estimate;
-  if (typeof estimateFn === 'function') {
-    const est = await withIdbDeadline(
-      Promise.resolve().then(() => estimateFn.call(storage)),
-      null,
-      storageTimeoutMs,
-    );
-    if (
-      est &&
-      typeof est.quota === 'number' &&
-      typeof est.usage === 'number' &&
-      est.quota - est.usage < bytes.byteLength
-    ) {
-      return { ...record, cached: false, cacheWarning: STORAGE_FULL_WARNING };
-    }
+  const callStorage = <T>(fn: (() => Promise<T>) | undefined, fallback: T): Promise<T> =>
+    typeof fn === 'function'
+      ? withIdbDeadline(
+          Promise.resolve().then(() => fn.call(storage)),
+          fallback,
+          storageTimeoutMs,
+        )
+      : Promise.resolve(fallback);
+  await callStorage(storage?.persist, false);
+  const est = await callStorage(storage?.estimate, null);
+  if (
+    est &&
+    typeof est.quota === 'number' &&
+    typeof est.usage === 'number' &&
+    est.quota - est.usage < bytes.byteLength
+  ) {
+    return { ...record, cached: false, cacheWarning: STORAGE_FULL_WARNING };
   }
 
   const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;
@@ -207,8 +197,7 @@ export async function saveRomToLibrary(
         tx.onerror = () => resolve(isQuotaName(tx.error?.name) || isQuotaName(req.error?.name) ? 'quota' : 'error');
         tx.onabort = () => resolve(isQuotaName(tx.error?.name) || isQuotaName(req.error?.name) ? 'quota' : 'error');
       } catch (err) {
-        const domErr = err instanceof Error ? err : null;
-        resolve(isCaughtQuotaError(domErr) ? 'quota' : 'error');
+        resolve(err instanceof Error && isQuotaName(err.name) ? 'quota' : 'error');
       }
     }),
     'error',
@@ -219,50 +208,68 @@ export async function saveRomToLibrary(
   return { ...record, cached: false };
 }
 
-export async function listCachedRoms(deps: RomLibraryDeps = {}): Promise<StoredRomMeta[]> {
+function projectRomMeta(row: Partial<StoredRomMeta> | null | undefined): StoredRomMeta | null {
+  if (!row || typeof row !== 'object') return null;
+  if (typeof row.sha256 !== 'string' || typeof row.name !== 'string' || typeof row.sizeBytes !== 'number') return null;
+  return {
+    sha256: row.sha256,
+    name: row.name,
+    sizeBytes: row.sizeBytes,
+    savedAtMs: typeof row.savedAtMs === 'number' ? row.savedAtMs : 0,
+    source: row.source === 'p2p' ? 'p2p' : 'local',
+    verified: row.verified === true,
+    gameName: typeof row.gameName === 'string' ? row.gameName : null,
+  };
+}
+
+async function runLibTx<T>(
+  deps: RomLibraryDeps,
+  mode: 'readonly' | 'readwrite',
+  fallback: T,
+  fn: (store: RomIdbStore, tx: RomIdbTx, done: (val: T) => void) => void,
+): Promise<T> {
   const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;
-  const db = await openRomDb(timeoutMs);
-  if (!db) return [];
-  const work = new Promise<StoredRomMeta[]>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).getAll();
-      req.onsuccess = () => {
-        const rows = Array.isArray(req.result) ? req.result : [];
-        const metas: StoredRomMeta[] = [];
-        for (const row of rows) {
-          if (
-            row &&
-            typeof row === 'object' &&
-            typeof row.sha256 === 'string' &&
-            typeof row.name === 'string' &&
-            typeof row.sizeBytes === 'number'
-          ) {
-            metas.push({
-              sha256: row.sha256,
-              name: row.name,
-              sizeBytes: row.sizeBytes,
-              savedAtMs: typeof row.savedAtMs === 'number' ? row.savedAtMs : 0,
-              source: row.source === 'p2p' ? 'p2p' : 'local',
-              verified: row.verified === true,
-              gameName: typeof row.gameName === 'string' ? row.gameName : null,
-            });
-          }
-        }
-        metas.sort((a, b) => b.savedAtMs - a.savedAtMs);
-        db.close();
-        resolve(metas);
-      };
-      req.onerror = () => {
-        db.close();
-        resolve([]);
-      };
-    } catch {
+  const db = await openLibDb(deps, timeoutMs);
+  if (!db) return fallback;
+  const work = new Promise<T>((resolve) => {
+    const done = (val: T) => {
       db.close();
-      resolve([]);
+      resolve(val);
+    };
+    try {
+      const tx = db.transaction(STORE_NAME, mode);
+      tx.onerror = () => done(fallback);
+      tx.onabort = () => done(fallback);
+      fn(tx.objectStore(STORE_NAME), tx, done);
+    } catch {
+      done(fallback);
     }
   });
-  return withIdbDeadline(work, [], timeoutMs).finally(() => db.close());
+  return withIdbDeadline(work, fallback, timeoutMs).finally(() => db.close());
+}
+
+export function listCachedRoms(deps: RomLibraryDeps = {}): Promise<StoredRomMeta[]> {
+  return runLibTx<StoredRomMeta[]>(deps, 'readonly', [], (store, _tx, done) => {
+    const metas: StoredRomMeta[] = [];
+    const finish = (out: StoredRomMeta[]) => done(out.sort((a, b) => b.savedAtMs - a.savedAtMs));
+    const push = (row: Partial<StoredRomMeta> | null | undefined) => {
+      const m = projectRomMeta(row);
+      if (m) metas.push(m);
+    };
+    const cur = store.openCursor?.();
+    if (cur) {
+      cur.onsuccess = () => (cur.result ? (push(cur.result.value), cur.result.continue()) : finish(metas));
+      cur.onerror = () => done([]);
+      return;
+    }
+    const all = store.getAll?.();
+    if (!all) return done([]);
+    all.onsuccess = () => {
+      if (Array.isArray(all.result)) all.result.forEach(push);
+      finish(metas);
+    };
+    all.onerror = () => done([]);
+  });
 }
 
 export async function loadCachedRom(sha256: string, deps: RomLibraryDeps = {}): Promise<LoadedRomRecord | null> {
@@ -308,77 +315,28 @@ export async function loadCachedRom(sha256: string, deps: RomLibraryDeps = {}): 
   return withIdbDeadline(work, null, timeoutMs).finally(() => db.close());
 }
 
-export async function deleteCachedRom(sha256: string, deps: RomLibraryDeps = {}): Promise<boolean> {
-  const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;
-  const db = await openLibDb(deps, timeoutMs);
-  if (!db) return false;
-  const work = new Promise<boolean>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(sha256);
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve(false);
-      };
-      tx.onabort = () => {
-        db.close();
-        resolve(false);
-      };
-    } catch {
-      db.close();
-      resolve(false);
-    }
+export function deleteCachedRom(sha256: string, deps: RomLibraryDeps = {}): Promise<boolean> {
+  return runLibTx(deps, 'readwrite', false, (store, tx, done) => {
+    store.delete(sha256);
+    tx.oncomplete = () => done(true);
   });
-  return withIdbDeadline(work, false, timeoutMs).finally(() => db.close());
 }
 
 export async function touchCachedRom(sha256: string, nowMs = Date.now(), deps: RomLibraryDeps = {}): Promise<void> {
-  const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;
-  const db = await openLibDb(deps, timeoutMs);
-  if (!db) return;
-  const work = new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(sha256);
-      req.onsuccess = () => {
-        const raw = req.result;
-        if (
-          raw &&
-          typeof raw === 'object' &&
-          typeof raw.sha256 === 'string' &&
-          typeof raw.name === 'string' &&
-          typeof raw.sizeBytes === 'number'
-        ) {
-          store.put({
-            ...raw,
-            sha256: raw.sha256,
-            name: raw.name,
-            sizeBytes: raw.sizeBytes,
-            savedAtMs: nowMs,
-          });
-        }
-      };
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-      tx.onabort = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
+  await runLibTx<void>(deps, 'readwrite', undefined, (store, tx, done) => {
+    const req = store.get(sha256);
+    req.onsuccess = () => {
+      const raw = req.result;
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        typeof raw.sha256 === 'string' &&
+        typeof raw.name === 'string' &&
+        typeof raw.sizeBytes === 'number'
+      ) {
+        store.put({ ...raw, sha256: raw.sha256, name: raw.name, sizeBytes: raw.sizeBytes, savedAtMs: nowMs });
+      }
+    };
+    tx.oncomplete = () => done(undefined);
   });
-  await withIdbDeadline<void>(work, undefined, timeoutMs).finally(() => db.close());
 }

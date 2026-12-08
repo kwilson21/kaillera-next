@@ -25,12 +25,7 @@ export interface RomLibraryBinderHandle {
 
 function isInsideDeleteBtn(target: EventTarget | null, delBtn: HTMLElement): boolean {
   if (target === delBtn) return true;
-  return (
-    typeof Element !== 'undefined' &&
-    target instanceof Element &&
-    typeof target.closest === 'function' &&
-    target.closest('.rom-delete') !== null
-  );
+  return typeof Element !== 'undefined' && target instanceof Element && target.closest?.('.rom-delete') !== null;
 }
 
 /**
@@ -48,11 +43,15 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
   const clearRenderListeners = (): void => {
     for (const off of renderDetach.splice(0)) off();
   };
-
-  const onChoose = (): void => {
-    opts.onChooseAnother?.();
-  };
+  const onChoose = (): void => opts.onChooseAnother?.();
   mismatchChooseBtn?.addEventListener('click', onChoose);
+
+  const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
+    const node = doc.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
 
   const render = (entries: readonly RomLibraryEntryInput[], viewOpts: RomLibraryViewOptions): RomLibraryViewModel => {
     clearRenderListeners();
@@ -67,110 +66,63 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
     container.className = PLAY_IDS.romLibrary;
     setShown(container, true);
 
-    const header = doc.createElement('div');
-    header.className = 'rom-library-header';
-    const titleSpan = doc.createElement('span');
-    titleSpan.textContent = view.headerLabel;
-    const countSpan = doc.createElement('span');
-    countSpan.className = 'rom-count';
-    countSpan.textContent = view.countText;
-    header.append(titleSpan, countSpan);
-
-    const list = doc.createElement('div');
-    list.className = 'rom-library-list';
-
-    const children: HTMLElement[] = [header];
+    const header = el('div', 'rom-library-header');
+    header.append(el('span', undefined, view.headerLabel), el('span', 'rom-count', view.countText));
+    const list = el('div', 'rom-library-list'),
+      children: HTMLElement[] = [header];
     if (view.persistWarning !== null) {
-      const warn = doc.createElement('p');
-      warn.className = 'rom-library-warning';
+      const warn = el('p', 'rom-library-warning', view.persistWarning);
       warn.setAttribute('role', 'status');
-      warn.textContent = view.persistWarning;
       setShown(warn, true);
       children.push(warn);
     }
 
+    const btn = (cls: string, text: string) => {
+      const b = el('button', cls, text);
+      b.type = 'button';
+      return b;
+    };
     for (const item of view.items) {
-      const row = doc.createElement('div');
-      row.className = `rom-library-item${item.active ? ' active' : ''}${item.matchesHost ? ' matches-host' : ''}`;
+      const cls = `rom-library-item${item.active ? ' active' : ''}${item.matchesHost ? ' matches-host' : ''}`;
+      const row = el('div', cls);
       row.setAttribute('data-hash', item.sha256);
 
-      const check = doc.createElement('span');
-      check.className = 'rom-check';
-      check.textContent = '✓';
-
-      const info = doc.createElement('div');
-      info.className = 'rom-info';
-      const nameEl = doc.createElement('div');
-      nameEl.className = 'rom-name';
-      nameEl.textContent = item.name;
-      const metaEl = doc.createElement('div');
-      metaEl.className = 'rom-meta';
-      const badgeEl = doc.createElement('span');
-      badgeEl.className = item.verified ? 'verified' : 'unverified';
-      badgeEl.textContent = item.badgeText;
-      const sizeEl = doc.createElement('span');
-      sizeEl.textContent = item.sizeText;
-      metaEl.append(badgeEl, sizeEl);
-      if (item.fromHost) {
-        const hostEl = doc.createElement('span');
-        hostEl.textContent = 'From host';
-        metaEl.append(hostEl);
-      }
-      info.append(nameEl, metaEl);
-      row.append(check, info);
-
-      if (item.showUseButton) {
-        const useBtn = doc.createElement('button');
-        useBtn.type = 'button';
-        useBtn.className = 'rom-use small-btn';
-        useBtn.textContent = 'Use';
-        row.append(useBtn);
-      }
-
-      const delBtn = doc.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'rom-delete';
+      const metaEl = el('div', 'rom-meta'),
+        verCls = item.verified ? 'verified' : 'unverified';
+      metaEl.append(el('span', verCls, item.badgeText), el('span', undefined, item.sizeText));
+      if (item.fromHost) metaEl.append(el('span', undefined, 'From host'));
+      const info = el('div', 'rom-info');
+      info.append(el('div', 'rom-name', item.name), metaEl);
+      row.append(el('span', 'rom-check', '✓'), info);
+      if (item.showUseButton) row.append(btn('rom-use small-btn', 'Use'));
+      const delBtn = btn('rom-delete', '✕');
       delBtn.title = 'Remove from library';
-      delBtn.textContent = '✕';
 
-      const onDelete = (ev: Event): void => {
-        ev.stopPropagation();
-        opts.onDeleteRom(item.sha256);
+      const onDel = (ev: Event): void => (ev.stopPropagation(), opts.onDeleteRom(item.sha256));
+      const onSel = (ev: Event): void => {
+        if (!item.active && !isInsideDeleteBtn(ev.target, delBtn)) opts.onSelectRom(item.sha256);
       };
-      const onSelect = (ev: Event): void => {
-        if (item.active || isInsideDeleteBtn(ev.target, delBtn)) return;
-        opts.onSelectRom(item.sha256);
-      };
-      delBtn.addEventListener('click', onDelete);
-      row.addEventListener('click', onSelect);
-      renderDetach.push(() => {
-        delBtn.removeEventListener('click', onDelete);
-        row.removeEventListener('click', onSelect);
-      });
-
+      delBtn.addEventListener('click', onDel);
+      row.addEventListener('click', onSel);
+      renderDetach.push(() => (delBtn.removeEventListener('click', onDel), row.removeEventListener('click', onSel)));
       row.append(delBtn);
       list.append(row);
     }
 
     if (view.items.length > 0) children.push(list);
-    if (typeof container.replaceChildren === 'function') {
-      container.replaceChildren(...children);
-    } else {
-      for (const child of children) container.appendChild(child);
-    }
-    return view;
-  };
-
-  const setMismatch = (mismatchOpts: RomMismatchViewOptions): RomMismatchView => {
-    const view = buildRomMismatchView(mismatchOpts);
-    if (mismatchTextEl) mismatchTextEl.textContent = view.message;
-    setShown(mismatchEl, view.mismatch);
+    if (typeof container.replaceChildren === 'function') container.replaceChildren(...children);
+    else for (const child of children) container.appendChild(child);
     return view;
   };
 
   return {
     render,
-    setMismatch,
+    setMismatch: (mismatchOpts: RomMismatchViewOptions): RomMismatchView => {
+      const view = buildRomMismatchView(mismatchOpts);
+      if (mismatchTextEl) mismatchTextEl.textContent = view.message;
+      setShown(mismatchEl, view.mismatch);
+      return view;
+    },
     dispose(): void {
       clearRenderListeners();
       mismatchChooseBtn?.removeEventListener('click', onChoose);

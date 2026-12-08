@@ -242,6 +242,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     session.routeRemoteAck(pkt.attemptId, pkt.slot, pkt.ackFrame);
   });
 
+  let lastLibraryKey = '';
   const resolveLibraryRole = () => {
     if (soloRequested) return { isHost: true, isSpectator: false };
     const view = controller.getLatestView();
@@ -313,7 +314,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         (localPid !== null && localPid === view.roomOwnerId) ||
         (localSlot !== null && localSlot === view.matchHostSlot);
       setShown(hostControls, isHost && view.state !== 'playing');
-      void romLoader.refreshLibrary?.();
+      const libraryKey = `${soloRequested || isHost}:${!soloRequested && localSlot === null}:${view.romSha256 ?? ''}`;
+      if (libraryKey !== lastLibraryKey) {
+        lastLibraryKey = libraryKey;
+        void romLoader.refreshLibrary?.();
+      }
     },
     setAudioMuted(muted: boolean): void {
       audio.setMuted(muted);

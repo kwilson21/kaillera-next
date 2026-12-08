@@ -86,7 +86,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
           await touchRom(sha);
           if (!isActive()) return null;
           activeHash = rec.sha256;
-          await refreshCachedRomSelect();
+          await refreshCachedRomSelect(true);
           if (!isActive()) return null;
           return rec;
         },
@@ -96,9 +96,8 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     },
     onDeleteRom: (sha) => {
       if (disposed) return;
-      if (activeHash === sha) activeHash = null;
       void deleteRom(sha)
-        .then(() => refreshCachedRomSelect())
+        .then((deleted) => (deleted ? refreshCachedRomSelect(true) : undefined))
         .catch(() => {});
     },
     onChooseAnother: () => {
@@ -106,8 +105,32 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     },
   });
 
-  const refreshCachedRomSelect = async (): Promise<void> => {
-    const metas = await listRoms();
+  let cachedMetas: readonly StoredRomMeta[] | null = null;
+  let listEpoch = 0;
+  let pendingList: Promise<readonly StoredRomMeta[]> | null = null;
+
+  const readMetas = (forceReload: boolean): Promise<readonly StoredRomMeta[]> => {
+    if (!forceReload && cachedMetas) return Promise.resolve(cachedMetas);
+    if (!forceReload && pendingList) return pendingList;
+    const epoch = (listEpoch += 1);
+    const req = listRoms()
+      .then((metas) => {
+        if (epoch === listEpoch) {
+          cachedMetas = metas;
+          pendingList = null;
+          return metas;
+        }
+        return !disposed && pendingList ? pendingList : (cachedMetas ?? []);
+      })
+      .catch((err) => {
+        if (epoch === listEpoch) pendingList = null;
+        throw err;
+      });
+    return (pendingList = req);
+  };
+
+  const refreshCachedRomSelect = async (forceReload = false): Promise<void> => {
+    const metas = await readMetas(forceReload);
     if (disposed) return;
     const hostHash = opts.getHostHash?.() ?? null;
     const isHost = typeof opts.isHost === 'function' ? opts.isHost() : (opts.isHost ?? true);
@@ -188,7 +211,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         activeHash = record.sha256;
         persistWarning = record.cached === false ? (record.cacheWarning ?? null) : null;
         if (record.cacheWarning) onStatus(record.cacheWarning);
-        await refreshCachedRomSelect();
+        await refreshCachedRomSelect(true);
         if (!isActive()) return null;
         return record;
       },
@@ -238,10 +261,12 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   void refreshCachedRomSelect();
 
   return {
-    refreshLibrary: refreshCachedRomSelect,
+    refreshLibrary: () => refreshCachedRomSelect(false),
     dispose(): void {
       disposed = true;
       loadSeq += 1;
+      listEpoch += 1;
+      pendingList = null;
       clearActiveTimer();
       libraryBinder.dispose();
       romInput?.removeEventListener('change', onInputChange);

@@ -241,21 +241,20 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     );
 
     handle.applyRoomView(roomView('playing', 1));
+    assert.equal(probe.refreshes, 1, 'unchanged role and romSha256 must not re-refresh ROM library');
     await settle();
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'during a real attempt the Room button does not cover the match');
     localSlot = 1;
     currentView = { ...lobby, romSha256: 'b'.repeat(64) };
     handle.applyRoomView(currentView);
-    assert.equal(
-      `${probe.refreshes}|${probe.loaderOpts?.isHost?.()}|${probe.loaderOpts?.isSpectator?.()}|${probe.loaderOpts?.getHostHash?.()}`,
-      `3|false|false|${'b'.repeat(64)}`,
-    );
+    const guestState = `${probe.refreshes}|${probe.loaderOpts?.isHost?.()}|${probe.loaderOpts?.isSpectator?.()}|${probe.loaderOpts?.getHostHash?.()}`;
+    assert.equal(guestState, `2|false|false|${'b'.repeat(64)}`);
     localSlot = null;
     handle.applyRoomView(currentView);
     assert.equal(
       `${probe.refreshes}|${probe.loaderOpts?.isHost?.()}|${probe.loaderOpts?.isSpectator?.()}`,
-      '4|false|true',
+      '3|false|true',
     );
   } finally {
     handle.dispose();

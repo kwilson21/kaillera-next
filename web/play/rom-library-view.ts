@@ -1,14 +1,6 @@
-export type RomOrigin = 'local' | 'p2p';
+import type { StoredRomMeta } from './rom-library.ts';
 
-export interface RomLibraryEntryInput {
-  readonly sha256: string;
-  readonly name: string;
-  readonly sizeBytes: number;
-  readonly savedAtMs: number;
-  readonly source?: RomOrigin | undefined;
-  readonly verified?: boolean | undefined;
-  readonly gameName?: string | null | undefined;
-}
+export type RomLibraryEntryInput = StoredRomMeta;
 
 export interface RomLibraryViewOptions {
   readonly isHost: boolean;
@@ -55,8 +47,7 @@ const SUPPORTED_ROM_EXT_RE = /\.(z64|n64|v64|zip)$/i;
 export function formatRomSize(bytes: number): string {
   const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
   if (safe >= 1024 * 1024) return `${(safe / (1024 * 1024)).toFixed(0)} MB`;
-  if (safe >= 1024) return `${(safe / 1024).toFixed(0)} KB`;
-  return `${Math.trunc(safe)} B`;
+  return safe >= 1024 ? `${(safe / 1024).toFixed(0)} KB` : `${Math.trunc(safe)} B`;
 }
 
 /** Sorts ROM entries most-recently-used first without mutating the input array. */
@@ -75,21 +66,11 @@ export function buildRomLibraryView(
   opts: RomLibraryViewOptions,
 ): RomLibraryViewModel {
   const sorted = sortRomsByRecency(entries);
-  const persistWarning = opts.persistWarning ? opts.persistWarning : null;
-  const visible = !opts.isSpectator && (sorted.length > 0 || persistWarning !== null);
-  const headerLabel = opts.isHost ? 'ROM Library' : 'Your ROMs on this device';
-  const countText = `${sorted.length} ROM${sorted.length === 1 ? '' : 's'}`;
+  const persistWarning = opts.persistWarning || null;
   const items: RomLibraryItemView[] = sorted.map((entry) => {
-    const active = opts.activeHash !== null && opts.activeHash !== '' && entry.sha256 === opts.activeHash;
-    const matchesHost =
-      !opts.isHost && opts.hostHash !== null && opts.hostHash !== '' && entry.sha256 === opts.hostHash;
+    const active = Boolean(opts.activeHash && entry.sha256 === opts.activeHash);
+    const matchesHost = Boolean(!opts.isHost && opts.hostHash && entry.sha256 === opts.hostHash);
     const verified = matchesHost || Boolean(entry.verified);
-    let badgeText = 'Unverified';
-    if (matchesHost) {
-      badgeText = "Matches host's game";
-    } else if (entry.verified) {
-      badgeText = `Verified — ${entry.gameName ?? ''}`;
-    }
     return {
       sha256: entry.sha256,
       name: entry.name,
@@ -97,21 +78,27 @@ export function buildRomLibraryView(
       active,
       matchesHost,
       verified,
-      badgeText,
+      badgeText: matchesHost
+        ? "Matches host's game"
+        : entry.verified
+          ? `Verified — ${entry.gameName ?? ''}`
+          : 'Unverified',
       showUseButton: !active,
       fromHost: entry.source === 'p2p',
     };
   });
-  return { visible, headerLabel, countText, persistWarning, items };
+  return {
+    visible: !opts.isSpectator && (sorted.length > 0 || persistWarning !== null),
+    headerLabel: opts.isHost ? 'ROM Library' : 'Your ROMs on this device',
+    countText: `${sorted.length} ROM${sorted.length === 1 ? '' : 's'}`,
+    persistWarning,
+    items,
+  };
 }
 
 /** Pure ROM mismatch banner view-model comparing local active hash to host hash. */
 export function buildRomMismatchView(opts: RomMismatchViewOptions): RomMismatchView {
-  const hasHost = opts.hostHash !== null && opts.hostHash !== '';
-  const hasActive = opts.activeHash !== null && opts.activeHash !== '';
-  if (!hasHost || !hasActive || opts.activeHash === opts.hostHash) {
-    return { mismatch: false, message: '' };
-  }
+  if (!opts.hostHash || !opts.activeHash || opts.activeHash === opts.hostHash) return { mismatch: false, message: '' };
   const message = opts.hostGameName
     ? `ROM mismatch — host is running ${opts.hostGameName}. Choose a matching ROM or watch instead.`
     : "ROM mismatch — this doesn't match the host's ROM. Choose another or watch instead.";
