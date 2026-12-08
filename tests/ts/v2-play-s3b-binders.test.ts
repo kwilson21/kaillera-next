@@ -243,6 +243,26 @@ test('mountSlice3Binders dispatches COMPAT_UNSUPPORTED when probe fails', () => 
   });
   assert.deepEqual(events, ['COMPAT_UNSUPPORTED']);
   handle.dispose();
+  const { doc: wDoc, byId: wById } = createFakeDoc();
+  let watched = false;
+  const unwiredWatch = mountSlice3Binders({
+    doc: wDoc,
+    probeEnv: { RTCPeerConnection: function () {}, WebAssembly: {}, crossOriginIsolated: false },
+  });
+  assert.equal(wById.get(PLAY_IDS.unsupportedWatch)?.hidden, true);
+  unwiredWatch.dispose();
+
+  const wiredWatch = mountSlice3Binders({
+    doc: wDoc,
+    probeEnv: { RTCPeerConnection: function () {}, WebAssembly: {}, crossOriginIsolated: false },
+    onWatchInstead: () => {
+      watched = true;
+    },
+  });
+  assert.equal(wById.get(PLAY_IDS.unsupportedWatch)?.hidden, false);
+  wById.get(PLAY_IDS.unsupportedWatch)?.dispatch('click');
+  assert.equal(watched, true);
+  wiredWatch.dispose();
 });
 
 test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts mounts Slice 3 before SAB guard', async () => {

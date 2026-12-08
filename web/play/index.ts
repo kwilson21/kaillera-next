@@ -61,14 +61,19 @@ export interface MountedPlayApp {
   readonly transport: DeferredSfuTransport;
   isAudioMuted(): boolean;
   saveMatchCheckpoint(frame: number, snapshotBytes: Uint8Array): Promise<boolean>;
+  showFatalError(message: string): void;
   dispose(): void;
 }
 
 export interface MountPlayV2Options {
   readonly fetchImpl?: typeof fetch;
+  readonly navigate?: ((url: string) => void) | undefined;
+  readonly onGestureAck?: (() => void) | undefined;
   readonly onRestoredSnapshot?: (record: VerifiedMatchSave) => void;
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
+
+const FATAL_WS_CODES = new Set(['reconnect-exhausted', 'ROOM_NOT_FOUND', 'ROOM_CLOSED', 'ROOM_FULL', 'JOIN_REJECTED']);
 
 export async function mountPlayV2Dom(
   doc: Document = globalThis.document,
@@ -78,6 +83,8 @@ export async function mountPlayV2Dom(
   if (!elements) return null;
 
   const launch = parsePlayLaunchParams(globalThis.location?.search ?? '');
+  const origin = globalThis.location?.origin ?? '';
+  // Stage 1 has no spectator streaming path yet (Stage 6); keep `#unsupported-watch` unwired & hidden.
   const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name });
   void slice3Binders.siteMeta.loadVersion();
 
@@ -106,6 +113,14 @@ export async function mountPlayV2Dom(
   let shellBinder: ShellBinder | null = null;
   let s6BindersRef: Slice6BindersHandle | null = null;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
+
+  const enterFatalError = (message: string): void => {
+    liveEmulator?.dispose();
+    liveEmulator = null;
+    wsClientRef?.close();
+    controllerRef?.close();
+    s6BindersRef?.showFatalError(message);
+  };
 
   const ensureSfuConnected = (view: RoomView): void => {
     const mySeat = view.seats.find((s) => s.pid === launch.pid);
@@ -167,6 +182,7 @@ export async function mountPlayV2Dom(
     },
     onError: (code, message) => {
       viewModel?.setStatusMessage(`Room error (${code}): ${message}`);
+      if (FATAL_WS_CODES.has(code)) enterFatalError(message);
     },
   });
   wsClientRef = wsClient;
@@ -285,6 +301,9 @@ export async function mountPlayV2Dom(
     notices: noticesBinder,
     getShellBinder: () => shellBinder,
     localPid: launch.pid,
+    origin,
+    roomCode: launch.roomId,
+    sfuProvider: launch.sfuProvider,
     getPeerRttMs: (slot) => transport.getRttMs(slot),
     onLeaveRoom: () => {
       viewModel?.leaveRoom();
@@ -298,7 +317,7 @@ export async function mountPlayV2Dom(
     soloRequested,
     debugUi: launch.debugUi,
     compatSupported: slice3Binders.support.verdict.supported,
-    origin: globalThis.location?.origin ?? '',
+    origin,
     roomCode: launch.roomId,
     sfuProvider: launch.sfuProvider,
     onCopyStatus: (msg) => {
@@ -310,6 +329,8 @@ export async function mountPlayV2Dom(
     onDialogChange: (dialog) => {
       s6Binders.syncDialog(dialog);
     },
+    onGestureAck: opts.onGestureAck,
+    navigate: opts.navigate,
     onLeave: () => {
       viewModel?.leaveRoom();
     },
@@ -380,6 +401,7 @@ export async function mountPlayV2Dom(
     transport,
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint,
+    showFatalError: enterFatalError,
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);

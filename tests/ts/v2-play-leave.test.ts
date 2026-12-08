@@ -75,11 +75,14 @@ after(() => {
 
 class FakeElement {
   textContent: string | null = '';
+  href = '';
   hidden = true;
   disabled = false;
   className = '';
+  children: FakeElement[] = [];
   readonly attrs = new Map<string, string>();
   readonly handlers = new Set<() => void>();
+  errorCard: FakeElement | null = null;
 
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, value);
@@ -93,9 +96,15 @@ class FakeElement {
     this.handlers.delete(listener);
   }
 
+  querySelector(selector: string): FakeElement | null {
+    return selector === '.error-card' ? this.errorCard : null;
+  }
+
   appendChild(): void {}
 
-  replaceChildren(): void {}
+  replaceChildren(...nodes: FakeElement[]): void {
+    this.children = nodes;
+  }
 
   click(): void {
     for (const h of this.handlers) h();
@@ -130,6 +139,7 @@ const UI_SELECTORS = [
 interface FakePage {
   readonly doc: Document;
   readonly leaveBtn: FakeElement;
+  readonly errorMsg: FakeElement;
 }
 
 /** A document with every element `queryPlayUiDom` needs; `withStage` adds `#${PLAY_IDS.stage}` (the live emulator container). */
@@ -138,14 +148,16 @@ function fakePage(withStage: boolean): FakePage {
   const leaveBtn = byId.get(idSelector(PLAY_IDS.leaveBtn));
   if (!leaveBtn) throw new Error('fake page lost its leave button');
   const stage = withStage ? new FakeHtmlElement() : null;
+  const errorMsg = new FakeElement();
+  errorMsg.errorCard = new FakeElement();
   // SAFETY: the stand-in starts empty and is given exactly the Document members queryPlayUiDom and mountPlayV2Dom read.
   const bare = Object.create(null) satisfies object as Document;
   const doc = Object.assign(bare, {
     querySelector: (selector: string) => byId.get(selector) ?? null,
-    getElementById: (id: string) => (id === PLAY_IDS.stage ? stage : null),
+    getElementById: (id: string) => (id === PLAY_IDS.stage ? stage : id === PLAY_IDS.errorMsg ? errorMsg : null),
     createElement: () => new FakeElement(),
   });
-  return { doc, leaveBtn };
+  return { doc, leaveBtn, errorMsg };
 }
 
 const SOLO_ROOM = 'LEAVE1';
@@ -302,6 +314,29 @@ test('Leave swallows a failing match-save cleanup (no IndexedDB): it neither thr
       });
       await settle(); // an unhandled rejection surfaces here and fails the run
       assert.equal(probe.disposed, 1, 'the emulator is still disposed when the cleanup fails');
+    } finally {
+      app.dispose();
+    }
+  }));
+
+test('showFatalError disposes the live emulator, closes controller/wsClient, and renders #error-msg card', () =>
+  withPlayGlobals(async (probe) => {
+    const page = fakePage(true);
+    const app = await mount(page);
+    try {
+      assert.equal(probe.disposed, 0);
+      assert.equal(app.controller.getPhase(), 'lobby');
+      app.showFatalError('Fatal room failure');
+      assert.equal(probe.disposed, 1, 'enterFatalError must dispose liveEmulator before rendering error');
+      assert.equal(app.controller.getPhase(), 'closed', 'enterFatalError must close controller/wsClient');
+      assert.equal(page.errorMsg.hidden, false);
+      assert.equal(page.errorMsg.errorCard?.children[1]?.textContent, 'Fatal room failure');
+      assert.equal(
+        page.errorMsg.errorCard?.children[2]?.href,
+        `https://example.test/play/play-v2.html?room=${SOLO_ROOM}`,
+      );
+      app.dispose();
+      assert.equal(probe.disposed, 1, 'dispose after showFatalError must remain idempotent');
     } finally {
       app.dispose();
     }

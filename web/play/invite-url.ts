@@ -40,6 +40,44 @@ export function buildInviteUrl(opts: BuildInviteUrlOptions): string {
   return url.toString();
 }
 
+export interface OptionalInviteUrlOptions {
+  readonly origin?: string | undefined;
+  readonly roomCode?: string | undefined;
+  readonly spectate?: boolean | undefined;
+  readonly sfuProvider?: SfuProviderKind | undefined;
+}
+
+/** Builds an invite URL or returns `null` when `origin`/`roomCode` is missing or invalid. */
+export function tryBuildInviteUrl(opts: OptionalInviteUrlOptions): string | null {
+  if (!opts.origin || !opts.roomCode) return null;
+  try {
+    return buildInviteUrl({
+      origin: opts.origin,
+      roomCode: opts.roomCode,
+      spectate: opts.spectate,
+      sfuProvider: opts.sfuProvider,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Navigates to the spectator invite URL when `origin`/`roomCode` is valid; otherwise a no-op. */
+export function navigateToSpectate(
+  opts: OptionalInviteUrlOptions & { readonly navigate?: ((url: string) => void) | undefined },
+): boolean {
+  const url = tryBuildInviteUrl({
+    origin: opts.origin,
+    roomCode: opts.roomCode,
+    spectate: true,
+    sfuProvider: opts.sfuProvider,
+  });
+  if (!url) return false;
+  const go = opts.navigate ?? ((target: string) => globalThis.location?.assign?.(target));
+  go(url);
+  return true;
+}
+
 /** Returns Play and Watch invite entries matching production copy labels and share titles. */
 export function buildInviteLinks(origin: string, roomCode: string, sfuProvider?: SfuProviderKind): InviteLinks {
   return {

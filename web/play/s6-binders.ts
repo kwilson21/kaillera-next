@@ -1,4 +1,5 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
 import {
   createDialogsBinder,
   type DialogsBinderHandle,
@@ -6,6 +7,7 @@ import {
   type HostReturnChoice,
   type TrainingConsentChoice,
 } from './dialogs-binder.ts';
+import { tryBuildInviteUrl } from './invite-url.ts';
 import type { NoticesBinderHandle } from './notices-binder.ts';
 import type { InfoHudInput, InfoHudPeer, InfoHudStats } from './notices-model.ts';
 import type { ShellBinder } from './shell-binder.ts';
@@ -13,9 +15,12 @@ import type { ShellDialog, ShellRole } from './shell-machine.ts';
 
 export interface Slice6BindersOptions {
   readonly doc: Document;
-  readonly notices: Pick<NoticesBinderHandle, 'placeNoticeLayer' | 'setMatchId' | 'updateInfoHud'>;
+  readonly notices: Pick<NoticesBinderHandle, 'placeNoticeLayer' | 'setMatchId' | 'updateInfoHud' | 'showErrorCard'>;
   readonly getShellBinder: () => Pick<ShellBinder, 'getState' | 'dispatch'> | null;
   readonly localPid?: string | null | undefined;
+  readonly origin?: string | undefined;
+  readonly roomCode?: string | undefined;
+  readonly sfuProvider?: SfuProviderKind | undefined;
   readonly getPeerRttMs?: ((slot: number) => number | null) | undefined;
   readonly onLeaveRoom?: (() => void) | undefined;
   readonly onHostLeaveChoice?: ((choice: HostLeaveChoice) => void) | undefined;
@@ -28,6 +33,7 @@ export interface Slice6BindersHandle {
   syncDialog(dialog: ShellDialog): void;
   syncRoomMeta(view: RoomView): void;
   syncStats(stats: InfoHudStats): void;
+  showFatalError(message: string): void;
   dispose(): void;
 }
 
@@ -134,11 +140,24 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
     if (lastView) renderInfoHud(lastView, lastStats);
   };
 
+  const showFatalError = (message: string): void => {
+    if (disposed) return;
+    opts.getShellBinder()?.dispatch({ type: 'FATAL_ERROR' });
+    const joinUrl = tryBuildInviteUrl({
+      origin: opts.origin,
+      roomCode: opts.roomCode,
+      spectate: false,
+      sfuProvider: opts.sfuProvider,
+    });
+    opts.notices.showErrorCard(message, joinUrl);
+  };
+
   return {
     dialogs,
     syncDialog,
     syncRoomMeta,
     syncStats,
+    showFatalError,
     dispose(): void {
       if (disposed) return;
       disposed = true;
