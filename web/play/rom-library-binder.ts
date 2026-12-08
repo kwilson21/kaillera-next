@@ -40,9 +40,6 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
   const mismatchChooseBtn = doc.getElementById(PLAY_IDS.romMismatchChoose);
 
   const renderDetach: Array<() => void> = [];
-  const clearRenderListeners = (): void => {
-    for (const off of renderDetach.splice(0)) off();
-  };
   const onChoose = (): void => opts.onChooseAnother?.();
   mismatchChooseBtn?.addEventListener('click', onChoose);
 
@@ -54,7 +51,7 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
   };
 
   const render = (entries: readonly RomLibraryEntryInput[], viewOpts: RomLibraryViewOptions): RomLibraryViewModel => {
-    clearRenderListeners();
+    for (const off of renderDetach.splice(0)) off();
     const view = buildRomLibraryView(entries, viewOpts);
     if (!container) return view;
     if (!view.visible) {
@@ -124,7 +121,7 @@ export function bindRomLibraryDom(opts: RomLibraryBinderOptions): RomLibraryBind
       return view;
     },
     dispose(): void {
-      clearRenderListeners();
+      for (const off of renderDetach.splice(0)) off();
       mismatchChooseBtn?.removeEventListener('click', onChoose);
     },
   };

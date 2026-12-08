@@ -84,14 +84,11 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
           const rec = await loadRom(sha);
           if (!isActive() || !rec) return rec;
           await touchRom(sha);
-          if (!isActive()) return null;
-          activeHash = rec.sha256;
-          await refreshCachedRomSelect(true);
-          if (!isActive()) return null;
-          return rec;
+          return isActive() ? rec : null;
         },
         'Saved ROM not found in local storage.',
         'Could not load saved ROM from local storage.',
+        true,
       );
     },
     onDeleteRom: (sha) => {
@@ -170,6 +167,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     work: (isActive: () => boolean) => Promise<LoadedRomRecord | null>,
     missingMessage: string,
     errorMessage: string,
+    forceRefresh = false,
   ): Promise<void> => {
     if (disposed) return;
     const seq = ++loadSeq;
@@ -190,7 +188,13 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         onStatus(missingMessage);
         return;
       }
+      clearActiveTimer();
+      activeHash = record.sha256;
+      if (forceRefresh && record.cached !== undefined)
+        persistWarning = record.cached ? null : (record.cacheWarning ?? null);
+      if (record.cacheWarning) onStatus(record.cacheWarning);
       onRom(record);
+      await refreshCachedRomSelect(forceRefresh).catch(() => {});
     } catch {
       if (!isActive()) return;
       onStatus(errorMessage);
@@ -206,17 +210,11 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (!isActive()) return null;
         onStatus(`Hashing & caching ${file.name} locally…`);
-        const record = await saveRom(file.name, bytes);
-        if (!isActive()) return null;
-        activeHash = record.sha256;
-        persistWarning = record.cached === false ? (record.cacheWarning ?? null) : null;
-        if (record.cacheWarning) onStatus(record.cacheWarning);
-        await refreshCachedRomSelect(true);
-        if (!isActive()) return null;
-        return record;
+        return await saveRom(file.name, bytes);
       },
       'Could not read ROM file — try dropping it again.',
       'Could not read ROM file — try dropping it again.',
+      true,
     );
   };
 
@@ -240,14 +238,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     const sha = cachedSelect?.value ?? '';
     if (!sha || disposed) return;
     void runBoundedLoad(
-      async (isActive) => {
-        const rec = await loadRom(sha);
-        if (!isActive() || !rec) return rec;
-        activeHash = rec.sha256;
-        await refreshCachedRomSelect();
-        if (!isActive()) return null;
-        return rec;
-      },
+      () => loadRom(sha),
       'Saved ROM not found in local storage.',
       'Could not load saved ROM from local storage.',
     );

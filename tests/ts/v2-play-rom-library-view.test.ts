@@ -45,36 +45,31 @@ const clk = async (el?: LibEl) => (el?.click(), tick());
 const mk = (sha: string, ms = 10, x = {}) => ({ sha256: sha, name: `${sha}.z64`, sizeBytes: 4, savedAtMs: ms, ...x });
 
 test('rom-library-view formats sizes, sorts by recency, validates filenames, and derives mismatch/items', () => {
-  const bv = romView.buildRomLibraryView;
+  const { buildRomLibraryView: bv, buildRomMismatchView: mmv } = romView;
   eq('512 B|2 KB|16 MB', ...[512, 2048, 16 << 20].map(romView.formatRomSize));
-  const exts = 'Smash.Z64,r.v64,h.n64,r.zip,r.txt'.split(',').map(romView.isSupportedRomFileName).join(',');
-  eq('true,true,true,true,false', exts);
+  const ext = 'Smash.Z64,r.v64,h.n64,r.zip,r.txt'.split(',').map(romView.isSupportedRomFileName).join(',');
+  eq('true,true,true,true,false', ext);
   const base = { isHost: true, activeHash: null, hostHash: null };
   const s = romView.sortRomsByRecency([mk('a', 10), mk('b', 50, { verified: true, gameName: 'Smash 64' })]);
   const gv = bv([...s, mk('c', 30, { source: 'p2p' })], { isHost: false, activeHash: 'a', hostHash: 'c' });
-  const h1 = bv([s[0]!], base);
-  const sp = bv(s, { ...base, isSpectator: true });
-  const em = bv([], base);
+  const [h1, sp, em] = [bv([s[0]!], base), bv(s, { ...base, isSpectator: true }), bv([], base)];
   const ids = s.map((e) => e.sha256).join(',');
   eq('b,a|true|Your ROMs on this device|3 ROMs', ids, gv.visible, gv.headerLabel, gv.countText);
   eq('false|false|ROM Library|1 ROM', sp.visible, em.visible, h1.headerLabel, h1.countText);
   const badges = gv.items.map((x) => `${x.badgeText}:${x.fromHost}:${x.active}:${x.showUseButton}`).join(',');
   eq("Verified — Smash 64:false:false:true,Matches host's game:true:false:true,Unverified:false:true:false", badges);
-  assert.equal(romView.buildRomMismatchView({ activeHash: 'a', hostHash: 'a' }).mismatch, false);
-  assert.match(
-    romView.buildRomMismatchView({ activeHash: 'a', hostHash: 'b', hostGameName: 'Smash' }).message,
-    /Smash/,
-  );
+  const m2 = mmv({ activeHash: 'a', hostHash: 'b', hostGameName: 'Smash' });
+  eq('false|true', mmv({ activeHash: 'a', hostHash: 'a' }).mismatch, /Smash/.test(m2.message));
 });
 
 test('rom-library storage preflight, timeouts, cursor projection, and getAll fallback', async () => {
   let persisted = false;
-  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const bytes = new Uint8Array([1, 2, 3, 4]),
+    noDb = async () => null;
   const qSt = { persist: async () => ((persisted = true), true), estimate: async () => ({ quota: 100, usage: 99 }) };
   const hSt = { persist: () => new Promise<boolean>(() => {}), estimate: () => new Promise<never>(() => {}) };
-  const qPre = await romLib.saveRomToLibrary('ssb.z64', bytes, { storage: qSt, openDb: async () => null });
-  const hungOpt = { storageTimeoutMs: 15, storage: hSt, openDb: async () => null };
-  const hung = await romLib.saveRomToLibrary('h.z64', bytes, hungOpt);
+  const qPre = await romLib.saveRomToLibrary('ssb.z64', bytes, { storage: qSt, openDb: noDb });
+  const hung = await romLib.saveRomToLibrary('h.z64', bytes, { storageTimeoutMs: 15, storage: hSt, openDb: noDb });
   eq(`true|false|${w}|h.z64|false`, persisted, qPre.cached, qPre.cacheWarning, hung.name, hung.cached);
 
   type Row = romLib.StoredRomMeta & { buffer?: ArrayBuffer | undefined };
@@ -91,8 +86,7 @@ test('rom-library storage preflight, timeouts, cursor projection, and getAll fal
       onsuccess: null,
       onerror: null,
     };
-    fire(() => r.onsuccess?.(ev), stall);
-    return r;
+    return (fire(() => r.onsuccess?.(ev), stall), r);
   };
   const mkDb = (o: DbOpt) => {
     const closed = { v: false },
@@ -127,17 +121,17 @@ test('rom-library storage preflight, timeouts, cursor projection, and getAll fal
     romLib.saveRomToLibrary('r.z64', bytes, { storage: null, openDb: async () => qDb.db }),
     romLib.touchCachedRom('abc', 999, { openDb: op({ row }) }),
     romLib.deleteCachedRom('abc', { openDb: op({}) }),
-    romLib.deleteCachedRom('abc', { openDb: async () => null }),
+    romLib.deleteCachedRom('abc', { openDb: noDb }),
     romLib.saveRomToLibrary('s.z64', bytes, { storage: null, idbTimeoutMs: 15, openDb: hungDb }),
     romLib.deleteCachedRom('abc', { idbTimeoutMs: 15, openDb: async () => sDb.db }),
   ]);
   eq(`false|${w}|true|999`, qRes.cached, qRes.cacheWarning, qDb.closed.v, row.savedAtMs);
   eq('true|false|false|false|true', d1, d0, sOpen.cached, dStall, sDb.closed.v);
-  const buf = new ArrayBuffer(32);
-  const newMeta = mk('new', 50, { sizeBytes: 8, source: 'p2p', verified: true, gameName: 'Remix' });
+  const b = bytes.buffer,
+    newMeta = mk('new', 50, { sizeBytes: 8, source: 'p2p', verified: true, gameName: 'Remix' });
   const raw: Row[] = [
-    { ...mk('old', 10), buffer: buf },
-    { ...newMeta, buffer: buf },
+    { ...mk('old', 10), buffer: b },
+    { ...newMeta, buffer: b },
   ];
   const curM = await romLib.listCachedRoms({ openDb: op({ rows: raw, cur: true }) });
   const allM = await romLib.listCachedRoms({ openDb: op({ rows: raw, cur: false }) });
@@ -146,12 +140,15 @@ test('rom-library storage preflight, timeouts, cursor projection, and getAll fal
 
 test('rom-library-binder & loader handle DOM actions, touchRom race, cache coalescing, and activeHash delete', async () => {
   const { doc, byId } = makeDoc();
-  const [sel, del]: [string[], string[]] = [[], []];
+  const [sel, del]: [string[], string[]] = [[], []],
+    el = (id: string) => byId.get(id)!;
   let chose = 0;
-  const el = (id: string) => byId.get(id)!;
-  const onSelectRom = (s: string) => sel.push(s);
-  const onDeleteRom = (s: string) => del.push(s);
-  const binder = bindRomLibraryDom({ doc, onSelectRom, onDeleteRom, onChooseAnother: () => (chose += 1) });
+  const binder = bindRomLibraryDom({
+    doc,
+    onSelectRom: (s) => sel.push(s),
+    onDeleteRom: (s) => del.push(s),
+    onChooseAnother: () => (chose += 1),
+  });
   const [lib, mm] = [el(PLAY_IDS.romLibrary), el(PLAY_IDS.romMismatch)];
   const base = { isHost: true, activeHash: null, hostHash: null };
   const r = (xs: romLib.StoredRomMeta[], o = {}) => binder.render(xs, { ...base, ...o });
@@ -177,36 +174,40 @@ test('rom-library-binder & loader handle DOM actions, touchRom race, cache coale
   shell.noteOwnRom(true, null);
   shell.dispatch({ type: 'CORE_READY' });
   shell.setPreviewOverlayOpen(true);
-  const [ov, gm] = [el(PLAY_IDS.overlay), el(PLAY_IDS.game)];
-  const openState = `${ov.hidden}|${gm.hidden}`;
+  eq('false|true', el(PLAY_IDS.overlay).hidden, el(PLAY_IDS.game).hidden);
   shell.noteOwnRom(true, null);
-  eq('false|true|true|false', openState, ov.hidden, gm.hidden);
+  eq('true|false', el(PLAY_IDS.overlay).hidden, el(PLAY_IDS.game).hidden);
   shell.dispose();
 
   const loaded: string[] = [];
+  const act = () => lib.find('active')[0]?.attrs.get('data-hash');
   let resA = () => {},
     res1 = (_v: romLib.StoredRomMeta[]) => {},
     hostHash: string | null = 'hA';
-  const st = { spec: false, calls: 0, delB: false, delOk: false };
+  const st = { spec: false, calls: 0, delB: false, delOk: false, slowList: false, slowTouch: false, out: 0 };
+  const waitMs = (ms: number) => new Promise<void>((x) => setTimeout(x, ms));
   const pair = () => (st.delB ? [mk('hA', 20)] : [mk('hA', 20), mk('hB', 10)]);
-  const ls = () =>
-    (st.calls += 1) === 1 ? new Promise<romLib.StoredRomMeta[]>((x) => (res1 = x)) : Promise.resolve(pair());
-  const ld = async (s: string) => ({ ...mk(s), bytes: new Uint8Array(4) });
-  const dl = async () => ((st.delB = st.delOk), st.delOk);
-  const tc = (s: string) => (s === 'hA' ? new Promise<void>((x) => (resA = x)) : Promise.resolve());
-  const onStatus = () => {},
-    onRom = (r2: romLib.LoadedRomRecord) => loaded.push(r2.sha256);
+  const listCachedRoms = async () =>
+    (st.calls += 1) === 1
+      ? new Promise<romLib.StoredRomMeta[]>((x) => (res1 = x))
+      : (st.slowList && (await waitMs(55)), pair());
+  const touchCachedRom = (id: string) =>
+    id === 'hA' && !st.slowList ? new Promise<void>((x) => (resA = x)) : st.slowTouch ? waitMs(55) : Promise.resolve();
+  const loadCachedRom = async (id: string) => ({ ...mk(id), bytes: new Uint8Array(4) });
+  const deleteCachedRom = async () => ((st.delB = st.delOk), st.delOk);
   const loader = bindRomLoader({
     doc,
-    onStatus,
-    onRom,
+    romLoadTimeoutMs: 30,
+    onStatus: () => {},
+    onLoadTimeout: () => (st.out += 1),
+    onRom: (r2) => loaded.push(r2.sha256),
     isHost: () => false,
     isSpectator: () => st.spec,
     getHostHash: () => hostHash,
-    listCachedRoms: ls,
-    loadCachedRom: ld,
-    deleteCachedRom: dl,
-    touchCachedRom: tc,
+    listCachedRoms,
+    loadCachedRom,
+    deleteCachedRom,
+    touchCachedRom,
   });
   const concurrentRefresh = loader.refreshLibrary();
   assert.equal(st.calls, 1);
@@ -217,7 +218,7 @@ test('rom-library-binder & loader handle DOM actions, touchRom race, cache coale
   await clk(raceRows[1]);
   resA();
   await tick();
-  eq('hB|hB|false|2', loaded.join(','), lib.find('active')[0]?.attrs.get('data-hash'), mm.hidden, st.calls);
+  eq('hB|hB|false|2', loaded.join(','), act(), mm.hidden, st.calls);
   await clk(lib.find('rom-delete')[1]);
   eq('2|false', st.calls, mm.hidden);
   st.delOk = true;
@@ -226,8 +227,16 @@ test('rom-library-binder & loader handle DOM actions, touchRom race, cache coale
   hostHash = 'hB';
   await loader.refreshLibrary();
   eq('3|true', st.calls, mm.hidden);
+  [st.delB, st.slowList] = [false, true];
+  await clk(lib.find('rom-library-item')[0]);
+  await waitMs(60);
+  eq('hB,hA|0|hA', loaded.join(','), st.out, act());
+  [st.slowList, st.slowTouch] = [false, true];
+  await clk(lib.find('rom-library-item')[1]);
+  await waitMs(60);
+  eq('hB,hA|1|hA', loaded.join(','), st.out, act());
   st.spec = true;
   await loader.refreshLibrary();
-  eq('3|true', st.calls, lib.hidden);
+  eq('4|true', st.calls, lib.hidden);
   loader.dispose();
 });
