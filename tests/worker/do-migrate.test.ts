@@ -35,14 +35,14 @@ function wrapNodeSqlite(db: DatabaseSync): PortableSqlStorage {
 }
 
 describe('DO SQLite lazy migrations (D10)', () => {
-  it('upgrades empty DO storage cleanly from v0 -> v2 and stays idempotent on repeat wake', () => {
+  it('upgrades empty DO storage cleanly from v0 -> v3 and stays idempotent on repeat wake', () => {
     const db = new DatabaseSync(':memory:');
     const sql = wrapNodeSqlite(db);
 
     const first = migrateDoStorage(sql);
     assert.equal(first.previousVersion, 0);
     assert.equal(first.currentVersion, DO_SCHEMA_VERSION);
-    assert.deepEqual(first.appliedVersions, [1, 2]);
+    assert.deepEqual(first.appliedVersions, [1, 2, 3]);
 
     const second = migrateDoStorage(sql);
     assert.equal(second.previousVersion, DO_SCHEMA_VERSION);
@@ -83,6 +83,46 @@ describe('DO SQLite lazy migrations (D10)', () => {
 
     // Beyond V+1 (v2 opened by v0 worker) must fail closed!
     assert.throws(() => migrateDoStorage(sql, { targetVersion: 0 }), /exceeds rolling-deploy V\+1 window/);
+
+    db.close();
+  });
+
+  it('upgrades live v2 DO to v3 additively, preserves v2 V+1 coexistence, and fails closed on v1', () => {
+    const db = new DatabaseSync(':memory:');
+    const sql = wrapNodeSqlite(db);
+
+    const v2 = migrateDoStorage(sql, { targetVersion: 2 });
+    assert.equal(v2.currentVersion, 2);
+    sql.exec(
+      `INSERT INTO room_meta (id, room_id, room_version, mode, updated_at_ms) VALUES (1, 'V2TOV3', 4, 'rollback', 1000)`,
+    );
+
+    const v3 = migrateDoStorage(sql);
+    assert.equal(v3.previousVersion, 2);
+    assert.equal(v3.currentVersion, 3);
+    assert.deepEqual(v3.appliedVersions, [3]);
+
+    const rows = sql
+      .exec('SELECT room_id, room_version, attempt_slots_json, sfu_provider FROM room_meta WHERE id = 1')
+      .toArray();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.room_id, 'V2TOV3');
+    assert.equal(rows[0]?.room_version, 4);
+    assert.equal(rows[0]?.attempt_slots_json, null);
+    assert.equal(rows[0]?.sfu_provider, 'cloudflare-realtime');
+
+    const sfuTable = sql
+      .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sfu_sessions'`)
+      .toArray();
+    assert.equal(sfuTable.length, 1);
+
+    // V+1 coexistence: v3 opened by v2 worker must not fail or downgrade.
+    const rollbackCheck = migrateDoStorage(sql, { targetVersion: 2 });
+    assert.equal(rollbackCheck.currentVersion, 3);
+    assert.deepEqual(rollbackCheck.appliedVersions, []);
+
+    // Beyond V+1: v3 opened by v1 worker must fail closed.
+    assert.throws(() => migrateDoStorage(sql, { targetVersion: 1 }), /exceeds rolling-deploy V\+1 window/);
 
     db.close();
   });

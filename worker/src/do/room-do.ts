@@ -7,12 +7,15 @@ import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
 import {
+  buildJoinedOutcome,
   collectUnbroadcastedSealRequests,
+  collectWakeBroadcasts,
   evaluateRoomMember,
   evaluateUploadScope,
   handleRoomDoHttpFetch,
   isSocketConnectionSuperseded,
   parseClientWsMessage,
+  seedActiveSealBroadcasts,
   validateJoinReconnectToken,
 } from './room-do-http.ts';
 import {
@@ -24,17 +27,22 @@ import {
   persistSealReportRow,
   type AllocateRoomInput,
   type LobbyPublisher,
+  type RegisterSfuSessionInput,
   type RoomAlarmOutcome,
   type RoomBroadcastEvent,
   type RoomCloseOutcome,
   type RoomDOControllerOptions,
   type RoomSocketAttachment,
   type RoomWsOutcome,
+  type SfuSessionRecord,
   type UploadScopeCheck,
   type UploadScopeResult,
   type VerifyMemberInput,
   type VerifyMemberResult,
+  type VerifySfuSessionInput,
+  type VerifySfuSessionResult,
 } from './room-do-storage.ts';
+import { clearSfuSessions, registerSfuSession, verifySfuSessionOwner } from './room-sfu-sessions.ts';
 
 export { LOBBY_HEARTBEAT_INTERVAL_MS, RoomAlreadyExistsError };
 export type * from './room-do-storage.ts';
@@ -57,6 +65,7 @@ export class RoomDOController {
   private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
   private readonly activeSealBroadcasted = new Set<string>();
+  private sfuSessions = new Map<string, SfuSessionRecord>();
 
   constructor(opts: RoomDOControllerOptions) {
     this.tokenSigningSecret = opts.tokenSigningSecret;
@@ -85,12 +94,8 @@ export class RoomDOController {
           this.roomName = loaded.roomName;
           this.gameTitle = loaded.gameTitle;
           this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
-          this.activeSealBroadcasted.clear();
-          for (const [slot, col] of loaded.room.activeSeals.entries()) {
-            if (col.finalizedSealFrame === null) {
-              this.activeSealBroadcasted.add(`${col.attemptId}:${slot}`);
-            }
-          }
+          this.sfuSessions = loaded.sfuSessions;
+          seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
         }
       }
     }
@@ -144,6 +149,7 @@ export class RoomDOController {
       listed: input.listed,
       hasPassword: input.hasPassword,
       captureAllowed: input.captureAllowed,
+      sfuProvider: input.sfuProvider ?? 'cloudflare-realtime',
       nowMs,
       mutantIgnoreConnectionId: this.mutantIgnoreConnectionId,
     });
@@ -153,6 +159,7 @@ export class RoomDOController {
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.attachments.clear();
     this.activeSealBroadcasted.clear();
+    clearSfuSessions(this.sfuSessions, this.sql);
     await this.commitAndPublish(nowMs, false);
     return domain.toView();
   }
@@ -178,6 +185,21 @@ export class RoomDOController {
     return evaluateRoomMember(this.room, input);
   }
 
+  async registerSfuSession(input: RegisterSfuSessionInput, nowMs: number = this.nowMsFn()): Promise<void> {
+    this.ensureInitialized();
+    registerSfuSession(this.sfuSessions, this.sql, input, nowMs);
+  }
+
+  async verifySfuSessionOwner(
+    input: VerifySfuSessionInput,
+    nowMs: number = this.nowMsFn(),
+  ): Promise<VerifySfuSessionResult> {
+    this.ensureInitialized();
+    if (!this.room) return { ok: false, reason: 'Room not found' };
+    await this.handleAlarm(nowMs);
+    return verifySfuSessionOwner(this.room, this.sfuSessions, this.sql, input);
+  }
+
   async handleWsMessage(
     connectionId: string,
     rawMessage: string | ClientWsMessage,
@@ -187,15 +209,7 @@ export class RoomDOController {
     if (!this.room) return this.err('ROOM_NOT_FOUND', 'Room not initialized', []);
 
     const alarmRes = await this.handleAlarm(nowMs);
-    const wakeBroadcasts: RoomBroadcastEvent[] = [...alarmRes.sealRequests];
-    for (const sealed of alarmRes.finalizedSeals) {
-      wakeBroadcasts.push({
-        type: 'seal-finalized',
-        attemptId: this.room.attemptId,
-        departedSlot: sealed.slot,
-        sealFrame: sealed.sealFrame,
-      });
-    }
+    const wakeBroadcasts = collectWakeBroadcasts(this.room.attemptId, alarmRes);
 
     const parsed = parseClientWsMessage(rawMessage);
     if (!parsed.ok) return this.err(parsed.code, parsed.message, wakeBroadcasts);
@@ -319,13 +333,7 @@ export class RoomDOController {
         joined: true,
       });
       await this.commitAndPublish(nowMs, false);
-      const view = room.toView();
-      return {
-        ok: true,
-        error: null,
-        reply: { type: 'joined', role: 'spectator', slot: null, seatGeneration: 0, reconnectToken: null, view },
-        broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
-      };
+      return buildJoinedOutcome(room.toView(), wakeBroadcasts, 'spectator', null, 0, null);
     }
 
     const tokenCheck = await validateJoinReconnectToken(
@@ -365,20 +373,7 @@ export class RoomDOController {
       this.tokenSigningSecret,
     );
     await this.commitAndPublish(nowMs, false);
-    const view = room.toView();
-    return {
-      ok: true,
-      error: null,
-      reply: {
-        type: 'joined',
-        role: 'player',
-        slot: seat.slot,
-        seatGeneration: seat.seatGeneration,
-        reconnectToken,
-        view,
-      },
-      broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
-    };
+    return buildJoinedOutcome(room.toView(), wakeBroadcasts, 'player', seat.slot, seat.seatGeneration, reconnectToken);
   }
 
   async handleSocketClose(connectionId: string, nowMs: number = this.nowMsFn()): Promise<RoomCloseOutcome> {

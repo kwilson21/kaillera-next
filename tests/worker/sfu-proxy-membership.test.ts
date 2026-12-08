@@ -152,6 +152,10 @@ async function proxy(env: Env, subpath: string, authorization: string | null, bo
   return await env.app.request(`https://worker.test/api/v2/sfu/cf/${subpath}`, { method: 'POST', headers, body });
 }
 
+async function registerSession(env: Env, sessionId: string, pid: string = 'p1'): Promise<void> {
+  await controller(env).registerSfuSession({ sessionId, slot: 0, pid, seatGeneration: 1, attemptId: 0 }, env.clock.ms);
+}
+
 function bearer(token: string): string {
   return `Bearer ${token}`;
 }
@@ -311,6 +315,8 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
     ];
     for (const path of paths) {
       env.calls.length = 0;
+      const sid = path.split('/')[1];
+      if (sid) await registerSession(env, sid);
       const res = await proxy(env, path, bearer(token), '  {"sessionDescription":{"type":"offer"}}\n');
       assert.equal(res.status, 200, path);
       const call = onlyCall(env);
@@ -361,6 +367,7 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
       const env = createEnv(credentials);
       await createRoom(env);
       const token = await join(env, 'c1', 'p1');
+      await registerSession(env, 'abcd');
       for (const path of SIGNALLING_PATHS) {
         const res = await proxy(env, path, bearer(token), '{}');
         assert.equal(res.status, 503, `${credentials} ${path}`);
@@ -379,6 +386,7 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
     const env = createEnv();
     await createRoom(env);
     const token = await join(env, 'c1', 'p1');
+    await registerSession(env, 'abcd');
     for (const [status, contentType, body] of replies) {
       Object.assign(env.upstream, { status, contentType, body });
       for (const path of ['sessions/new', 'sessions/abcd/tracks/new']) {
@@ -560,6 +568,7 @@ describe('POST /api/v2/sfu/cf/* path allowlist (provider.ts proxyCloudflareRealt
     const env = createEnv();
     await createRoom(env);
     const token = await join(env, 'c1', 'p1');
+    await registerSession(env, 'abcd');
     for (const [path, forwarded] of [
       ['/sessions/new', 'sessions/new'],
       ['//sessions/new', 'sessions/new'],

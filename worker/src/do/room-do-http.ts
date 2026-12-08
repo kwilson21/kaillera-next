@@ -5,16 +5,23 @@ import { parseStrictJson, validationErrorResponse } from '../http/zod-middleware
 import type { UpsertRoomResult } from './lobby-view-store.ts';
 import {
   AllocateRoomRequestSchema,
+  RegisterSfuSessionSchema,
   RoomAlreadyExistsError,
   ValidateUploadScopeSchema,
   VerifyMemberRequestSchema,
+  VerifySfuSessionSchema,
   type AllocateRoomInput,
+  type RegisterSfuSessionInput,
+  type RoomAlarmOutcome,
+  type RoomBroadcastEvent,
   type RoomSocketAttachment,
   type SealRequestEvent,
   type UploadScopeCheck,
   type UploadScopeResult,
   type VerifyMemberInput,
   type VerifyMemberResult,
+  type VerifySfuSessionInput,
+  type VerifySfuSessionResult,
 } from './room-do-storage.ts';
 
 export function parseClientWsMessage(
@@ -108,12 +115,52 @@ export async function validateJoinReconnectToken(
   return { ok: true };
 }
 
+export function seedActiveSealBroadcasts(room: RoomDomain, activeSealBroadcasted: Set<string>): void {
+  activeSealBroadcasted.clear();
+  for (const [slot, col] of room.activeSeals.entries()) {
+    if (col.finalizedSealFrame === null) {
+      activeSealBroadcasted.add(`${col.attemptId}:${slot}`);
+    }
+  }
+}
+
+export function collectWakeBroadcasts(attemptId: number, alarmRes: RoomAlarmOutcome): RoomBroadcastEvent[] {
+  const wakeBroadcasts: RoomBroadcastEvent[] = [...alarmRes.sealRequests];
+  for (const sealed of alarmRes.finalizedSeals) {
+    wakeBroadcasts.push({
+      type: 'seal-finalized',
+      attemptId,
+      departedSlot: sealed.slot,
+      sealFrame: sealed.sealFrame,
+    });
+  }
+  return wakeBroadcasts;
+}
+
+export function buildJoinedOutcome(
+  view: RoomView,
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+  role: 'player' | 'spectator',
+  slot: number | null,
+  seatGeneration: number,
+  reconnectToken: string | null,
+) {
+  return {
+    ok: true,
+    error: null,
+    reply: { type: 'joined', role, slot, seatGeneration, reconnectToken, view },
+    broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
+  } as const;
+}
+
 export interface RoomDoHttpController {
   ensureInitialized(): void;
   allocateRoom(input: AllocateRoomInput): Promise<RoomView>;
   getView(): Promise<RoomView | null>;
   validateUploadScope(check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(input: VerifyMemberInput): Promise<VerifyMemberResult>;
+  registerSfuSession(input: RegisterSfuSessionInput): Promise<void>;
+  verifySfuSessionOwner(input: VerifySfuSessionInput): Promise<VerifySfuSessionResult>;
   republishToLobby(): Promise<UpsertRoomResult | null>;
 }
 
@@ -203,6 +250,7 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
         captureAllowed: d.captureAllowed,
         gameId: d.gameId ?? null,
         gameTitle: d.gameTitle ?? '',
+        sfuProvider: d.sfuProvider,
       });
       return Response.json(view, { status: 201 });
     } catch (err) {
@@ -243,6 +291,20 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     if (d.tokenAttemptId !== undefined) input.tokenAttemptId = d.tokenAttemptId;
     if (d.spectatorPid !== undefined) input.spectatorPid = d.spectatorPid;
     const res = await controller.verifyMember(input);
+    return Response.json(res, { status: res.ok ? 200 : 403 });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/sfu-session/register') {
+    const parsed = await parseStrictJson(request, RegisterSfuSessionSchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    await controller.registerSfuSession(parsed.data);
+    return Response.json({ ok: true }, { status: 201 });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/sfu-session/verify') {
+    const parsed = await parseStrictJson(request, VerifySfuSessionSchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    const res = await controller.verifySfuSessionOwner(parsed.data);
     return Response.json(res, { status: res.ok ? 200 : 403 });
   }
 

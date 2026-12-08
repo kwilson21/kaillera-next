@@ -1,15 +1,23 @@
 import { z } from '../../../shared/zod-jitless.ts';
 import { KrecHeaderSchema } from '../../../shared/protocol/krec-schemas.ts';
-import { GameModeSchema, RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import {
+  GameModeSchema,
+  RoomIdSchema,
+  SfuProviderSchema,
+  type RoomView,
+} from '../../../shared/protocol/room-schemas.ts';
 import type { R2BucketLike } from '../cron/cf-adapters.ts';
 import type { LobbyDOController } from '../do/lobby-do.ts';
 import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
 import type {
   AllocateRoomInput,
+  RegisterSfuSessionInput,
   UploadScopeCheck,
   UploadScopeResult,
   VerifyMemberInput,
   VerifyMemberResult,
+  VerifySfuSessionInput,
+  VerifySfuSessionResult,
 } from '../do/room-do-storage.ts';
 import type { RoomDOController } from '../do/room-do.ts';
 import type { SfuProviderKind } from '../sfu/provider.ts';
@@ -24,6 +32,7 @@ export const CreateRoomBodySchema = z
     listed: z.boolean().default(true),
     hasPassword: z.boolean().default(false),
     captureAllowed: z.boolean().default(false),
+    sfuProvider: SfuProviderSchema.optional(),
   })
   .strict();
 
@@ -71,6 +80,8 @@ export interface RoomDirectoryAdapter {
   getRoomView(roomId: string): Promise<RoomView | null>;
   validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
+  registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<void>;
+  verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult>;
   upgradeWebSocket(roomId: string, request: Request): Promise<Response>;
 }
 

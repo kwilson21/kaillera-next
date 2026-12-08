@@ -5,6 +5,9 @@ import { AttemptIdSchema, FrameSchema, Sha256HexSchema, SlotSchema } from './con
 export const GameModeSchema = z.enum(['rollback', 'lockstep', 'streaming']);
 export type GameMode = z.infer<typeof GameModeSchema>;
 
+export const SfuProviderSchema = z.enum(['cloudflare-realtime', 'livekit']);
+export type SfuProvider = z.infer<typeof SfuProviderSchema>;
+
 export const RoomIdSchema = z.string().regex(/^[A-Za-z0-9]{3,16}$/);
 export const PlayerIdSchema = z.string().min(1).max(64);
 export const PlayerNameSchema = z.string().min(1).max(24);
@@ -42,6 +45,8 @@ export const RoomViewSchema = z
     romSha256: Sha256HexSchema.nullable(),
     sessionSaveHash: Sha256HexSchema.nullable(),
     seats: z.array(SeatViewSchema).length(MAX_PLAYERS),
+    attemptSlots: z.array(SlotSchema).max(MAX_PLAYERS).optional(),
+    sfuProvider: SfuProviderSchema.optional(),
     spectatorCount: z.number().int().min(0),
     state: z.enum(['lobby', 'playing', 'closed']),
   })

@@ -7,6 +7,7 @@ import { createCloudflareCronDeps } from './cron/cf-adapters.ts';
 import { dispatchScheduledCron, type CronDispatchDeps } from './cron/handlers.ts';
 import { LobbyDO, LobbyDOController } from './do/lobby-do.ts';
 import { RoomAlreadyExistsError, RoomDO, RoomDOController } from './do/room-do.ts';
+import { extractCfSessionId, parseCfSessionIdFromResponse } from './do/room-sfu-sessions.ts';
 import {
   CreateRoomBodySchema,
   SfuCredentialsBodySchema,
@@ -109,6 +110,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         listed: data.listed,
         hasPassword: data.hasPassword,
         captureAllowed: data.captureAllowed,
+        sfuProvider: data.sfuProvider,
       });
       return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view }, 201);
     } catch (err) {
@@ -215,8 +217,36 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       seatGeneration: claims.seatGeneration,
       tokenAttemptId: claims.attemptId,
     });
-    if (!member.ok) return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
-    return deps.sfuBroker.proxyCloudflareRealtime(c.req.param('subpath'), await c.req.text());
+    if (!member.ok || member.slot === undefined) {
+      return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
+    }
+    const subpath = c.req.param('subpath');
+    const sessionId = extractCfSessionId(subpath);
+    if (sessionId !== null) {
+      const owner = await deps.rooms.verifySfuSessionOwner(claims.roomId, {
+        sessionId,
+        pid: claims.pid,
+        slot: member.slot,
+        seatGeneration: claims.seatGeneration,
+      });
+      if (!owner.ok) return c.json({ error: owner.reason ?? 'Forbidden SFU session' }, 403);
+    }
+    const upstreamResp = await deps.sfuBroker.proxyCloudflareRealtime(subpath, await c.req.text());
+    if (subpath.replace(/^\/+/, '') === 'sessions/new' && upstreamResp.ok) {
+      const bodyText = await upstreamResp.text();
+      const createdSessionId = parseCfSessionIdFromResponse(bodyText);
+      if (createdSessionId !== null) {
+        await deps.rooms.registerSfuSession(claims.roomId, {
+          sessionId: createdSessionId,
+          slot: member.slot,
+          pid: claims.pid,
+          seatGeneration: claims.seatGeneration,
+          attemptId: member.attemptId ?? claims.attemptId,
+        });
+      }
+      return new Response(bodyText, { status: upstreamResp.status, headers: upstreamResp.headers });
+    }
+    return upstreamResp;
   });
   app.all('*', async (c) => {
     if (!deps.assetsFetcher || (c.req.method !== 'GET' && c.req.method !== 'HEAD'))

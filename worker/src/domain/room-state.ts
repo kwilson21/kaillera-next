@@ -1,5 +1,5 @@
 import { DISCONNECT_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
-import type { GameMode, RoomView, SeatView } from '../../../shared/protocol/room-schemas.ts';
+import type { GameMode, RoomView, SeatView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
 import { evaluateSealDeadline, recordSealReport, startSealCollection, type SealCollection } from './seal-frame.ts';
 
@@ -62,6 +62,7 @@ export interface RoomDomainOptions {
   readonly hasPassword: boolean;
   readonly captureAllowed: boolean;
   readonly nowMs: number;
+  readonly sfuProvider?: SfuProvider | undefined;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -85,6 +86,8 @@ export class RoomDomain {
   romSha256: string | null = null;
   sessionSaveHash: string | null = null;
   state: 'lobby' | 'playing' | 'closed' = 'lobby';
+  sfuProvider: SfuProvider;
+  attemptSlots: number[] = [];
   lastActivityMs: number;
   ownerDisconnectedAtMs: number | null = null;
 
@@ -101,6 +104,7 @@ export class RoomDomain {
     this.listed = opts.listed;
     this.hasPassword = opts.hasPassword;
     this.captureAllowed = opts.captureAllowed;
+    this.sfuProvider = opts.sfuProvider ?? 'cloudflare-realtime';
     this.lastActivityMs = opts.nowMs;
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
     this.seats = Array.from({ length: MAX_PLAYERS }, (_, slot) => ({
@@ -256,7 +260,7 @@ export class RoomDomain {
     if (!Number.isInteger(delay) || delay < 0 || delay > MAX_DELAY) {
       return { ok: false, attemptId: this.attemptId, reason: `Invalid delay ${delay}` };
     }
-    const occupied = this.seats.filter((s) => s.pid !== null && s.connected);
+    const occupied = this.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
     if (occupied.length === 0) {
       return { ok: false, attemptId: this.attemptId, reason: 'No connected players' };
     }
@@ -273,6 +277,7 @@ export class RoomDomain {
     this.romSha256 = romSha256;
     this.sessionSaveHash = sessionSaveHash;
     this.state = 'playing';
+    this.attemptSlots = occupied.map((s) => s.slot);
     this.matchHostSlot = occupied[0]!.slot;
     this.activeSeals.clear();
     this.resultVotes.clear();
@@ -339,6 +344,7 @@ export class RoomDomain {
 
     if (expired.closeSilentRoom) {
       this.state = 'closed';
+      this.attemptSlots = [];
       this.roomVersion += 1;
       return { finalizedSeals: [] };
     }
@@ -381,6 +387,7 @@ export class RoomDomain {
           } else {
             this.matchHostSlot = null;
             this.state = 'lobby';
+            this.attemptSlots = [];
           }
         }
         this.roomVersion += 1;
@@ -473,6 +480,8 @@ export class RoomDomain {
       romSha256: this.romSha256,
       sessionSaveHash: this.sessionSaveHash,
       seats: seatViews,
+      attemptSlots: [...this.attemptSlots],
+      sfuProvider: this.sfuProvider,
       spectatorCount: this.spectators.size,
       state: this.state,
     };
