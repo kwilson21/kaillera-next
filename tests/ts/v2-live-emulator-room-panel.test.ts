@@ -37,11 +37,17 @@ export function createAudioGraph() {
 export const N64_BTN_A = 1, N64_BTN_B = 2, N64_BTN_START = 4, N64_BTN_Z = 8;
 export function bindLiveInputControls() { return { setTouchButton() {}, setTouchStick() {}, dispose() {} }; }`,
   'rom-loader': `
-export function bindRomLoader(o) { globalThis.knRoomProbe.onRom = o.onRom; return { dispose() {} }; }`,
+export function bindRomLoader(o) {
+  globalThis.knRoomProbe.onRom = o.onRom;
+  globalThis.knRoomProbe.loaderOpts = o;
+  return { refreshLibrary() { globalThis.knRoomProbe.refreshes = (globalThis.knRoomProbe.refreshes ?? 0) + 1; }, dispose() {} };
+}`,
 } satisfies Record<string, string>;
 
 interface Probe {
   focus: number;
+  refreshes?: number;
+  loaderOpts?: { isHost?: () => boolean; isSpectator?: () => boolean; getHostHash?: () => string | null };
   onRom: ((record: LoadedRomRecord) => void) | null;
 }
 
@@ -179,6 +185,8 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     removeEventListener() {},
   });
   const lobby = roomView('lobby', 0);
+  let localSlot: number | null = 0;
+  let currentView = lobby;
   const started: Array<Parameters<PlaySessionController['startAttempt']>[0]> = [];
   const handle = mountLiveEmulator({
     doc,
@@ -186,8 +194,8 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     inputSab: Object.create(null),
     audioSab: Object.create(null),
     controller: Object.assign(Object.create(null), {
-      getLocalSlot: () => 0,
-      getLatestView: () => lobby,
+      getLocalSlot: () => localSlot,
+      getLatestView: () => currentView,
       startAttempt: (o: Parameters<PlaySessionController['startAttempt']>[0]) => {
         started.push(o);
         return true;
@@ -200,6 +208,10 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   });
   try {
     handle.applyRoomView(lobby);
+    assert.equal(
+      `${probe.refreshes}|${probe.loaderOpts?.isHost?.()}|${probe.loaderOpts?.isSpectator?.()}|${probe.loaderOpts?.getHostHash?.()}`,
+      `1|true|false|${'a'.repeat(64)}`,
+    );
     assert.equal(hostControls.hidden, false, 'host-controls is revealed when the host receives RoomView');
     assert.equal(delaySelect.disabled, true, 'delay-select stays disabled while delay-auto is checked');
     probe.onRom?.({ sha256: 'a'.repeat(64), name: 'ssb64.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) });
@@ -229,9 +241,21 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     );
 
     handle.applyRoomView(roomView('playing', 1));
+    assert.equal(probe.refreshes, 1, 'unchanged role and romSha256 must not re-refresh ROM library');
     await settle();
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'during a real attempt the Room button does not cover the match');
+    localSlot = 1;
+    currentView = { ...lobby, romSha256: 'b'.repeat(64) };
+    handle.applyRoomView(currentView);
+    const guestState = `${probe.refreshes}|${probe.loaderOpts?.isHost?.()}|${probe.loaderOpts?.isSpectator?.()}|${probe.loaderOpts?.getHostHash?.()}`;
+    assert.equal(guestState, `2|false|false|${'b'.repeat(64)}`);
+    localSlot = null;
+    handle.applyRoomView(currentView);
+    assert.equal(
+      `${probe.refreshes}|${probe.loaderOpts?.isHost?.()}|${probe.loaderOpts?.isSpectator?.()}`,
+      '3|false|true',
+    );
   } finally {
     handle.dispose();
   }

@@ -4,6 +4,7 @@ import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-trans
 import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
 import { DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS } from './clipboard.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
+import { DEFAULT_IDB_OP_TIMEOUT_MS } from './rom-library.ts';
 import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from './rom-loader.ts';
 import { DEFAULT_SITE_META_FETCH_TIMEOUT_MS } from './site-meta-binder.ts';
 import { SHELL_TRANSITIONS, type TransitionSpec } from './shell-machine.ts';
@@ -121,6 +122,14 @@ export const SHELL_WAITS = [
     recoveryEvent: 'recovery:clipboard-toast',
     activeScreens: ['lobby', 'playing'],
     owner: 'web/play/clipboard.ts',
+  },
+  {
+    id: 'idb-rom-library',
+    deadlineConst: 'DEFAULT_IDB_OP_TIMEOUT_MS',
+    deadlineMs: DEFAULT_IDB_OP_TIMEOUT_MS,
+    recoveryEvent: 'recovery:transfer-stall-cancel',
+    activeScreens: ['lobby'],
+    owner: 'web/play/rom-library.ts',
   },
 ] as const satisfies readonly ShellWaitSpec[];
 

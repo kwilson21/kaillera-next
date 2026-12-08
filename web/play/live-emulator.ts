@@ -242,9 +242,24 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     session.routeRemoteAck(pkt.attemptId, pkt.slot, pkt.ackFrame);
   });
 
+  let lastLibraryKey = '';
+  const resolveLibraryRole = () => {
+    if (soloRequested) return { isHost: true, isSpectator: false };
+    const view = controller.getLatestView();
+    if (!view) return { isHost: true, isSpectator: false };
+    const localSlot = controller.getLocalSlot();
+    if (localSlot === null) return { isHost: false, isSpectator: true };
+    const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
+    const isHost = (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
+    return { isHost, isSpectator: false };
+  };
+
   const romLoader = bindRomLoader({
     doc,
     onStatus,
+    isHost: () => resolveLibraryRole().isHost,
+    isSpectator: () => resolveLibraryRole().isSpectator,
+    getHostHash: () => controller.getLatestView()?.romSha256 ?? null,
     onLoadTimeout: () => {
       opts.onRomLoadTimeout?.();
     },
@@ -299,6 +314,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         (localPid !== null && localPid === view.roomOwnerId) ||
         (localSlot !== null && localSlot === view.matchHostSlot);
       setShown(hostControls, isHost && view.state !== 'playing');
+      const libraryKey = `${soloRequested || isHost}:${!soloRequested && localSlot === null}:${view.romSha256 ?? ''}`;
+      if (libraryKey !== lastLibraryKey) {
+        lastLibraryKey = libraryKey;
+        void romLoader.refreshLibrary?.();
+      }
     },
     setAudioMuted(muted: boolean): void {
       audio.setMuted(muted);

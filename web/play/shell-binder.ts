@@ -322,8 +322,8 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       if (!ownRomHashed) return;
       rejectedAttemptId = null;
       if (latestView) {
-        if (latestView.state !== 'playing' && ownRomHashed && state.screen === 'lobby' && previewPhase === 'none') {
-          previewPhase = 'loading';
+        if (latestView.state !== 'playing' && ownRomHashed && state.screen === 'lobby') {
+          if (previewPhase === 'none') previewPhase = 'loading';
           previewOverlayOpen = false;
           previewOverlay = 'none';
         }
@@ -331,9 +331,10 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         return;
       }
       if (!soloRequested) {
-        if (state.screen === 'lobby' && previewPhase === 'none') {
-          resetPreview();
-          previewPhase = 'loading';
+        if (state.screen === 'lobby') {
+          if (previewPhase === 'none') previewPhase = 'loading';
+          previewOverlayOpen = false;
+          previewOverlay = 'none';
           render();
         }
         return;
