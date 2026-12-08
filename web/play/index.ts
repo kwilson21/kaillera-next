@@ -13,6 +13,7 @@ import { createNoticesBinder, type NoticesBinderHandle } from './notices-binder.
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import { mountSlice3Binders } from './s3b-binders.ts';
+import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
 import { fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
@@ -102,6 +103,7 @@ export async function mountPlayV2Dom(
   let wsClientRef: RoomWsClient | null = null;
   let liveEmulator: LiveEmulatorHandle | null = null;
   let shellBinder: ShellBinder | null = null;
+  let s6BindersRef: Slice6BindersHandle | null = null;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
   const ensureSfuConnected = (view: RoomView): void => {
@@ -155,6 +157,7 @@ export async function mountPlayV2Dom(
       viewModel?.applyRoomView(view);
       liveEmulator?.applyRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
+      s6BindersRef?.syncRoomMeta(view);
       ensureSfuConnected(view);
     },
     onSealRequest: (req) => {
@@ -276,6 +279,17 @@ export async function mountPlayV2Dom(
 
   const noticesBinder = createNoticesBinder({ doc });
   noticesBinder.placeNotices(true);
+  const s6Binders = mountSlice6Binders({
+    doc,
+    notices: noticesBinder,
+    getShellBinder: () => shellBinder,
+    localPid: launch.pid,
+    getPeerRttMs: (slot) => transport.getRttMs(slot),
+    onLeaveRoom: () => {
+      viewModel?.leaveRoom();
+    },
+  });
+  s6BindersRef = s6Binders;
 
   shellBinder = createShellBinder({
     doc,
@@ -291,6 +305,9 @@ export async function mountPlayV2Dom(
     },
     onScreenChange: (_screen, inLobby) => {
       noticesBinder.placeNotices(inLobby);
+    },
+    onDialogChange: (dialog) => {
+      s6Binders.syncDialog(dialog);
     },
     onLeave: () => {
       viewModel?.leaveRoom();
@@ -338,6 +355,9 @@ export async function mountPlayV2Dom(
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
+      onStats: (stats) => {
+        s6BindersRef?.syncStats(stats);
+      },
     });
   }
 
@@ -359,6 +379,7 @@ export async function mountPlayV2Dom(
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();
       slice3Binders.dispose();
+      s6Binders.dispose();
       shellBinder.dispose();
       noticesBinder.dispose();
       liveEmulator?.dispose();
