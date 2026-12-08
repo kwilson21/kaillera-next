@@ -70,11 +70,13 @@ export interface RomDbLike {
 }
 
 export const DEFAULT_IDB_OP_TIMEOUT_MS = 5_000;
+export const DEFAULT_STORAGE_CHECK_TIMEOUT_MS = 1_500;
 
 export interface RomLibraryDeps {
   readonly openDb?: (() => Promise<RomDbLike | null>) | undefined;
   readonly storage?: StorageEstimator | null | undefined;
   readonly idbTimeoutMs?: number | undefined;
+  readonly storageTimeoutMs?: number | undefined;
 }
 
 function withIdbDeadline<T>(work: Promise<T>, fallback: T, timeoutMs: number): Promise<T> {
@@ -82,7 +84,7 @@ function withIdbDeadline<T>(work: Promise<T>, fallback: T, timeoutMs: number): P
   const expired = new Promise<T>((resolve) => {
     timer = globalThis.setTimeout(() => resolve(fallback), timeoutMs);
   });
-  return Promise.race([work, expired]).finally(() => {
+  return Promise.race([work.catch(() => fallback), expired]).finally(() => {
     if (timer !== null) {
       globalThis.clearTimeout(timer);
       timer = null;
@@ -157,13 +159,22 @@ export async function saveRomToLibrary(
     bytes,
   };
   const storage = deps.storage === undefined ? globalThis.navigator?.storage : deps.storage;
-  try {
-    await storage?.persist?.();
-  } catch {
-    // Storage persistence request is best-effort.
+  const storageTimeoutMs = deps.storageTimeoutMs ?? DEFAULT_STORAGE_CHECK_TIMEOUT_MS;
+  const persistFn = storage?.persist;
+  if (typeof persistFn === 'function') {
+    await withIdbDeadline(
+      Promise.resolve().then(() => persistFn.call(storage)),
+      false,
+      storageTimeoutMs,
+    );
   }
-  try {
-    const est = await storage?.estimate?.();
+  const estimateFn = storage?.estimate;
+  if (typeof estimateFn === 'function') {
+    const est = await withIdbDeadline(
+      Promise.resolve().then(() => estimateFn.call(storage)),
+      null,
+      storageTimeoutMs,
+    );
     if (
       est &&
       typeof est.quota === 'number' &&
@@ -172,8 +183,6 @@ export async function saveRomToLibrary(
     ) {
       return { ...record, cached: false, cacheWarning: STORAGE_FULL_WARNING };
     }
-  } catch {
-    // Storage estimate may be unavailable in restricted contexts.
   }
 
   const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;

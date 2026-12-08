@@ -27,8 +27,8 @@ export interface RomLoaderOptions {
   readonly listCachedRoms?: () => Promise<readonly StoredRomMeta[]>;
   readonly deleteCachedRom?: ((sha256: string) => Promise<boolean>) | undefined;
   readonly touchCachedRom?: ((sha256: string) => Promise<void>) | undefined;
-  readonly isHost?: boolean | undefined;
-  readonly isSpectator?: boolean | undefined;
+  readonly isHost?: boolean | (() => boolean) | undefined;
+  readonly isSpectator?: boolean | (() => boolean) | undefined;
   readonly getHostHash?: (() => string | null) | undefined;
   readonly getHostGameName?: (() => string | null) | undefined;
 }
@@ -52,12 +52,15 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   const touchRom = opts.touchCachedRom ?? touchCachedRom;
 
   const rawRomInput = doc.getElementById(PLAY_IDS.romFileInput);
-  const romInput = rawRomInput instanceof HTMLInputElement ? rawRomInput : null;
+  const romInput =
+    typeof HTMLInputElement !== 'undefined' && rawRomInput instanceof HTMLInputElement ? rawRomInput : null;
   const dropZone = doc.getElementById(PLAY_IDS.romDrop);
   const rawCachedSelect = doc.getElementById(PLAY_IDS.cachedRomSelect);
-  const cachedSelect = rawCachedSelect instanceof HTMLSelectElement ? rawCachedSelect : null;
+  const cachedSelect =
+    typeof HTMLSelectElement !== 'undefined' && rawCachedSelect instanceof HTMLSelectElement ? rawCachedSelect : null;
   const rawCachedLoadBtn = doc.getElementById(PLAY_IDS.cachedRomLoadBtn);
-  const cachedLoadBtn = rawCachedLoadBtn instanceof HTMLButtonElement ? rawCachedLoadBtn : null;
+  const cachedLoadBtn =
+    typeof HTMLButtonElement !== 'undefined' && rawCachedLoadBtn instanceof HTMLButtonElement ? rawCachedLoadBtn : null;
 
   let disposed = false; // a load that is still hashing/caching when the loader is disposed must not reach `onRom`
   let loadSeq = 0;
@@ -81,8 +84,10 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
           const rec = await loadRom(sha);
           if (!isActive() || !rec) return rec;
           await touchRom(sha);
+          if (!isActive()) return null;
           activeHash = rec.sha256;
           await refreshCachedRomSelect();
+          if (!isActive()) return null;
           return rec;
         },
         'Saved ROM not found in local storage.',
@@ -105,9 +110,11 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     const metas = await listRoms();
     if (disposed) return;
     const hostHash = opts.getHostHash?.() ?? null;
+    const isHost = typeof opts.isHost === 'function' ? opts.isHost() : (opts.isHost ?? true);
+    const isSpectator = typeof opts.isSpectator === 'function' ? opts.isSpectator() : (opts.isSpectator ?? false);
     libraryBinder.render(metas, {
-      isHost: opts.isHost ?? true,
-      isSpectator: opts.isSpectator ?? false,
+      isHost,
+      isSpectator,
       activeHash,
       hostHash,
       persistWarning,
@@ -182,6 +189,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         persistWarning = record.cached === false ? (record.cacheWarning ?? null) : null;
         if (record.cacheWarning) onStatus(record.cacheWarning);
         await refreshCachedRomSelect();
+        if (!isActive()) return null;
         return record;
       },
       'Could not read ROM file — try dropping it again.',
@@ -214,6 +222,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         if (!isActive() || !rec) return rec;
         activeHash = rec.sha256;
         await refreshCachedRomSelect();
+        if (!isActive()) return null;
         return rec;
       },
       'Saved ROM not found in local storage.',
