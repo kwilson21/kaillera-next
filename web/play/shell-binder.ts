@@ -1,4 +1,5 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
 import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
 import { buildInviteUrl } from './invite-url.ts';
 import { PLAY_IDS } from './play-ids.ts';
@@ -6,6 +7,7 @@ import {
   initShellState,
   shellView,
   transitionShell,
+  type PrimaryScreen,
   type ShellEvent,
   type ShellMode,
   type ShellOverlay,
@@ -76,8 +78,10 @@ export interface ShellBinderOptions {
   readonly compatSupported?: boolean;
   readonly origin?: string | undefined;
   readonly roomCode?: string | undefined;
+  readonly sfuProvider?: SfuProviderKind | undefined;
   readonly clipboard?: ClipboardTarget | null | undefined;
   readonly onCopyStatus?: ((message: string) => void) | undefined;
+  readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
   readonly onLeave?: () => void;
 }
 
@@ -100,6 +104,18 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let previewOverlayOpen = false;
   let previewOverlay: ShellOverlay = 'none';
   let rejectedAttemptId: number | null = null;
+  let lastScreen: PrimaryScreen | null = null;
+  let lastInLobby: boolean | null = null;
+
+  const applyAndNotify = (effectiveView: ShellViewModel): void => {
+    applyShellView(doc, effectiveView, debugUi);
+    const inLobby = Boolean(effectiveView.shown[PLAY_IDS.overlay]);
+    if (effectiveView.screen !== lastScreen || inLobby !== lastInLobby) {
+      lastScreen = effectiveView.screen;
+      lastInLobby = inLobby;
+      opts.onScreenChange?.(effectiveView.screen, inLobby);
+    }
+  };
 
   const render = (): void => {
     const view = shellView(state);
@@ -116,10 +132,10 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
         [PLAY_IDS.toolbarEnd]: false,
       };
-      applyShellView(doc, { ...view, screen: previewPhase, shown }, debugUi);
+      applyAndNotify({ ...view, screen: previewPhase, shown });
       return;
     }
-    applyShellView(doc, view, debugUi);
+    applyAndNotify(view);
   };
 
   const resetPreview = (): void => {
@@ -173,7 +189,12 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     if (!opts.origin || !opts.roomCode) return;
     let url: string;
     try {
-      url = buildInviteUrl({ origin: opts.origin, roomCode: opts.roomCode, spectate });
+      url = buildInviteUrl({
+        origin: opts.origin,
+        roomCode: opts.roomCode,
+        spectate,
+        sfuProvider: opts.sfuProvider,
+      });
     } catch {
       return;
     }

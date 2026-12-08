@@ -9,6 +9,7 @@ import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
+import { createNoticesBinder, type NoticesBinderHandle } from './notices-binder.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import { mountSlice3Binders } from './s3b-binders.ts';
@@ -21,6 +22,17 @@ import { getShellWait, type ShellWaitId } from './shell-waits.ts';
 export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellWaitId): void {
   const spec = getShellWait(waitId);
   shellBinder?.dispatch({ type: spec.recoveryEvent });
+}
+
+/** Reports clipboard confirmation or fallback URL to both `#status-line` and a visible `#toast-container` toast. */
+export function reportCopyStatusToast(
+  msg: string,
+  setStatus: (text: string) => void,
+  noticesBinder: Pick<NoticesBinderHandle, 'showToast'>,
+): void {
+  setStatus(msg);
+  const tone = msg.includes('Copy manually') || msg.includes('failed') || msg.startsWith('Copy ') ? 'warn' : 'info';
+  noticesBinder.showToast(msg, tone, 'clipboard');
 }
 
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
@@ -262,6 +274,9 @@ export async function mountPlayV2Dom(
     }
   }
 
+  const noticesBinder = createNoticesBinder({ doc });
+  noticesBinder.placeNotices(true);
+
   shellBinder = createShellBinder({
     doc,
     localPid: launch.pid,
@@ -270,8 +285,12 @@ export async function mountPlayV2Dom(
     compatSupported: slice3Binders.support.verdict.supported,
     origin: globalThis.location?.origin ?? '',
     roomCode: launch.roomId,
+    sfuProvider: launch.sfuProvider,
     onCopyStatus: (msg) => {
-      viewModel?.setStatusMessage(msg);
+      reportCopyStatusToast(msg, (text) => viewModel?.setStatusMessage(text), noticesBinder);
+    },
+    onScreenChange: (_screen, inLobby) => {
+      noticesBinder.placeNotices(inLobby);
     },
     onLeave: () => {
       viewModel?.leaveRoom();
@@ -341,6 +360,7 @@ export async function mountPlayV2Dom(
       unsubUiBanners();
       slice3Binders.dispose();
       shellBinder.dispose();
+      noticesBinder.dispose();
       liveEmulator?.dispose();
       unbindDom();
       controller.close();

@@ -3,33 +3,56 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { copyTextWithDeadline, DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS } from '../../web/play/clipboard.ts';
 import { buildInviteLinks, buildInviteUrl } from '../../web/play/invite-url.ts';
+import { parsePlayLaunchParams } from '../../web/play/launch-params.ts';
+import { createNoticesBinder } from '../../web/play/notices-binder.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { createShellBinder } from '../../web/play/shell-binder.ts';
+import { reportCopyStatusToast } from '../../web/play/index.ts';
 
-test('buildInviteUrl and buildInviteLinks match /join?room=CODE[&spectate=1] with no game param', () => {
-  assert.equal(
-    buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9' }),
-    'https://kaillera.example/join?room=Ab3Z9',
-  );
-  assert.equal(
-    buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9', spectate: true }),
-    'https://kaillera.example/join?room=Ab3Z9&spectate=1',
-  );
-  assert.equal(
-    buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9', spectate: false }).includes('spectate'),
-    false,
-  );
-  assert.equal(buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9' }).includes('game='), false);
+test('buildInviteUrl and buildInviteLinks target /play/play-v2.html and round-trip via parsePlayLaunchParams', () => {
+  const playDefault = buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9' });
+  const watchDefault = buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9', spectate: true });
+  const playLivekit = buildInviteUrl({
+    origin: 'https://kaillera.example',
+    roomCode: 'Ab3Z9',
+    sfuProvider: 'livekit',
+  });
+  const watchLivekit = buildInviteUrl({
+    origin: 'https://kaillera.example',
+    roomCode: 'Ab3Z9',
+    spectate: true,
+    sfuProvider: 'livekit',
+  });
 
-  const links = buildInviteLinks('https://kaillera.example', 'RM42');
+  assert.equal(playDefault, 'https://kaillera.example/play/play-v2.html?room=Ab3Z9');
+  assert.equal(watchDefault, 'https://kaillera.example/play/play-v2.html?room=Ab3Z9&role=spectator');
+  assert.equal(playLivekit, 'https://kaillera.example/play/play-v2.html?room=Ab3Z9&sfu=livekit');
+  assert.equal(watchLivekit, 'https://kaillera.example/play/play-v2.html?room=Ab3Z9&role=spectator&sfu=livekit');
+  assert.equal(
+    buildInviteUrl({ origin: 'https://kaillera.example', roomCode: 'Ab3Z9', sfuProvider: 'cloudflare-realtime' }),
+    playDefault,
+  );
+  assert.equal(playDefault.includes('spectate='), false);
+  assert.equal(playDefault.includes('game='), false);
+
+  const parsedPlay = parsePlayLaunchParams(new URL(playDefault).search);
+  const parsedWatch = parsePlayLaunchParams(new URL(watchLivekit).search);
+  assert.equal(parsedPlay.roomId, 'Ab3Z9');
+  assert.equal(parsedPlay.role, 'player');
+  assert.equal(parsedPlay.sfuProvider, 'cloudflare-realtime');
+  assert.equal(parsedWatch.roomId, 'Ab3Z9');
+  assert.equal(parsedWatch.role, 'spectator');
+  assert.equal(parsedWatch.sfuProvider, 'livekit');
+
+  const links = buildInviteLinks('https://kaillera.example', 'RM42', 'livekit');
   assert.deepEqual(links, {
     play: {
-      url: 'https://kaillera.example/join?room=RM42',
+      url: 'https://kaillera.example/play/play-v2.html?room=RM42&sfu=livekit',
       label: 'Play link',
       shareTitle: 'Join my game on Kaillera Next',
     },
     watch: {
-      url: 'https://kaillera.example/join?room=RM42&spectate=1',
+      url: 'https://kaillera.example/play/play-v2.html?room=RM42&role=spectator&sfu=livekit',
       label: 'Watch link',
       shareTitle: 'Watch my game on Kaillera Next',
     },
@@ -206,9 +229,9 @@ test('Slice 4 toolbar enforces mutual exclusion, Escape/outside-click on More on
   els.get(PLAY_IDS.toolbarMore)?.dispatch('click');
   els.get(PLAY_IDS.shareWatch)?.dispatch('click');
   assert.deepEqual(copied, [
-    'https://kaillera.example/join?room=RM42',
-    'https://kaillera.example/join?room=RM42',
-    'https://kaillera.example/join?room=RM42&spectate=1',
+    'https://kaillera.example/play/play-v2.html?room=RM42',
+    'https://kaillera.example/play/play-v2.html?room=RM42',
+    'https://kaillera.example/play/play-v2.html?room=RM42&role=spectator',
   ]);
   await Promise.resolve();
   assert.equal(statuses.length, 3);
@@ -221,4 +244,159 @@ test('Slice 4 toolbar enforces mutual exclusion, Escape/outside-click on More on
 
   const css = readFileSync(new URL('../../web/play/play-v2.css', import.meta.url), 'utf8');
   assert.match(css, /#toolbar\s*\{[^}]*z-index:\s*110;/);
+});
+
+test('clipboard confirmation and fallback render visible toasts outside hidden #overlay during active play', async () => {
+  interface DomNode {
+    hidden: boolean;
+    className: string;
+    type: string;
+    textContent: string;
+    parentElement: DomNode | null;
+    children: DomNode[];
+    dataset: Record<string, string>;
+    attrs: Map<string, string>;
+    listeners: Map<string, Set<(ev: Event) => void>>;
+    classList: { toggle(t: string, f?: boolean): boolean };
+    setAttribute(k: string, v: string): void;
+    append(...nodes: DomNode[]): void;
+    appendChild(node: DomNode): DomNode;
+    remove(): void;
+    contains(other: DomNode | Node | null): boolean;
+    addEventListener(t: string, fn: (ev: Event) => void): void;
+    removeEventListener(t: string, fn: (ev: Event) => void): void;
+    dispatch(t: string): void;
+  }
+  const els = new Map<string, DomNode>();
+  const mkNode = (): DomNode => {
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, Set<(ev: Event) => void>>();
+    const node: DomNode = {
+      hidden: false,
+      className: '',
+      type: '',
+      textContent: '',
+      parentElement: null,
+      children: [],
+      dataset: {},
+      attrs,
+      listeners,
+      classList: { toggle: (t, f) => ((f ?? !classes.has(t)) ? (classes.add(t), true) : (classes.delete(t), false)) },
+      setAttribute: (k, v) => attrs.set(k, v),
+      append: (...nodes) => {
+        for (const child of nodes) node.appendChild(child);
+      },
+      appendChild: (child) => {
+        child.remove();
+        child.parentElement = node;
+        node.children.push(child);
+        return child;
+      },
+      remove: () => {
+        if (!node.parentElement) return;
+        const idx = node.parentElement.children.indexOf(node);
+        if (idx >= 0) node.parentElement.children.splice(idx, 1);
+        node.parentElement = null;
+      },
+      contains: (other) => node === other || node.children.some((c) => c.contains(other)),
+      addEventListener: (t, fn) => {
+        const s = listeners.get(t) ?? new Set<(ev: Event) => void>();
+        s.add(fn);
+        listeners.set(t, s);
+      },
+      removeEventListener: (t, fn) => listeners.get(t)?.delete(fn),
+      dispatch: (t) => {
+        // SAFETY: synthetic click Event for toast/toolbar trigger verification.
+        const ev = Object.assign(Object.create(null), { type: t, target: node }) satisfies object as Event;
+        for (const fn of listeners.get(t) ?? []) fn(ev);
+      },
+    };
+    return node;
+  };
+  for (const id of Object.values(PLAY_IDS)) els.set(id, mkNode());
+  const overlayEl = els.get(PLAY_IDS.overlay);
+  const roomNoticesEl = els.get(PLAY_IDS.roomNotices);
+  const floatingNoticesEl = els.get(PLAY_IDS.floatingNotices);
+  const toastStackEl = els.get(PLAY_IDS.toastContainer);
+  assert.ok(overlayEl && roomNoticesEl && floatingNoticesEl && toastStackEl);
+  overlayEl.appendChild(roomNoticesEl);
+  roomNoticesEl.appendChild(toastStackEl);
+
+  // SAFETY: synthetic Document backing noticesBinder + shellBinder DOM integration test.
+  const doc = Object.assign(Object.create(null), {
+    body: mkNode(),
+    activeElement: null,
+    fullscreenElement: null,
+    getElementById: (id: string) => els.get(id) ?? null,
+    createElement: () => mkNode(),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }) satisfies object as Document;
+
+  const noticesBinder = createNoticesBinder({ doc, toastDurationMs: () => 5_000 });
+  noticesBinder.placeNotices(true);
+  assert.equal(toastStackEl.parentElement, roomNoticesEl);
+
+  const statusMessages: string[] = [];
+  const okBinder = createShellBinder({
+    doc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+    origin: 'https://kaillera.example',
+    roomCode: 'RM42',
+    sfuProvider: 'livekit',
+    clipboard: { writeText: () => Promise.resolve() },
+    onCopyStatus: (msg) => reportCopyStatusToast(msg, (s) => statusMessages.push(s), noticesBinder),
+    onScreenChange: (_screen, inLobby) => noticesBinder.placeNotices(inLobby),
+  });
+
+  okBinder.dispatch({ type: 'SET_ROSTER', playerCount: 1, readyCount: 1, ownRomHashed: true, romSharing: false });
+  okBinder.dispatch({ type: 'START_CLICK' });
+  okBinder.dispatch({ type: 'CORE_READY' });
+  assert.equal(overlayEl.hidden, true, '#overlay must be hidden during active play');
+  assert.equal(toastStackEl.parentElement, floatingNoticesEl, '#toast-container must dock outside hidden #overlay');
+
+  els.get(PLAY_IDS.copyLink)?.dispatch('click');
+  await Promise.resolve();
+  assert.equal(toastStackEl.children.length, 1);
+  assert.equal(toastStackEl.children[0]?.dataset.tone, 'info');
+  assert.match(
+    toastStackEl.children[0]?.children[0]?.textContent ?? '',
+    /https:\/\/kaillera\.example\/play\/play-v2\.html\?room=RM42&sfu=livekit/,
+  );
+
+  okBinder.dispose();
+  const fallbackBinder = createShellBinder({
+    doc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+    origin: 'https://kaillera.example',
+    roomCode: 'RM42',
+    sfuProvider: 'livekit',
+    clipboard: null,
+    onCopyStatus: (msg) => reportCopyStatusToast(msg, (s) => statusMessages.push(s), noticesBinder),
+    onScreenChange: (_screen, inLobby) => noticesBinder.placeNotices(inLobby),
+  });
+  fallbackBinder.dispatch({ type: 'SET_ROSTER', playerCount: 1, readyCount: 1, ownRomHashed: true, romSharing: false });
+  fallbackBinder.dispatch({ type: 'START_CLICK' });
+  fallbackBinder.dispatch({ type: 'CORE_READY' });
+  els.get(PLAY_IDS.toolbarMore)?.dispatch('click');
+  els.get(PLAY_IDS.shareWatch)?.dispatch('click');
+  await Promise.resolve();
+
+  assert.equal(overlayEl.hidden, true);
+  assert.equal(toastStackEl.parentElement, floatingNoticesEl);
+  assert.equal(toastStackEl.children.length, 1);
+  assert.equal(toastStackEl.children[0]?.dataset.tone, 'warn');
+  assert.match(
+    toastStackEl.children[0]?.children[0]?.textContent ?? '',
+    /https:\/\/kaillera\.example\/play\/play-v2\.html\?room=RM42&role=spectator&sfu=livekit/,
+  );
+  assert.equal(statusMessages.length, 2);
+
+  fallbackBinder.dispose();
+  noticesBinder.dispose();
 });

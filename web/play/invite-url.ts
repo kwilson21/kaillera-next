@@ -1,9 +1,12 @@
+import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
+
 const ROOM_CODE_RE = /^[A-Za-z0-9]{3,16}$/;
 
 export interface BuildInviteUrlOptions {
   readonly origin: string;
   readonly roomCode: string;
   readonly spectate?: boolean | undefined;
+  readonly sfuProvider?: SfuProviderKind | undefined;
 }
 
 export interface InviteLinkEntry {
@@ -18,32 +21,35 @@ export interface InviteLinks {
 }
 
 /**
- * Pure invite URL builder matching prod `/join?room=CODE[&spectate=1]` (`web/src/landing/join.ts`).
- * Never emits a `game` query parameter and injects `origin` cleanly without touching globals.
+ * Pure invite URL builder targeting `/play/play-v2.html?room=CODE[&role=spectator][&sfu=livekit]`
+ * so invitees parse cleanly via `parsePlayLaunchParams` without hitting the v1 `/join` shell before Stage 3.
  */
 export function buildInviteUrl(opts: BuildInviteUrlOptions): string {
   const roomCode = opts.roomCode.trim();
   if (!ROOM_CODE_RE.test(roomCode)) {
     throw new Error(`Invalid room code for invite URL: "${opts.roomCode}"`);
   }
-  const url = new URL('/join', opts.origin);
+  const url = new URL('/play/play-v2.html', opts.origin);
   url.searchParams.set('room', roomCode);
   if (opts.spectate === true) {
-    url.searchParams.set('spectate', '1');
+    url.searchParams.set('role', 'spectator');
+  }
+  if (opts.sfuProvider === 'livekit') {
+    url.searchParams.set('sfu', 'livekit');
   }
   return url.toString();
 }
 
 /** Returns Play and Watch invite entries matching production copy labels and share titles. */
-export function buildInviteLinks(origin: string, roomCode: string): InviteLinks {
+export function buildInviteLinks(origin: string, roomCode: string, sfuProvider?: SfuProviderKind): InviteLinks {
   return {
     play: {
-      url: buildInviteUrl({ origin, roomCode }),
+      url: buildInviteUrl({ origin, roomCode, sfuProvider }),
       label: 'Play link',
       shareTitle: 'Join my game on Kaillera Next',
     },
     watch: {
-      url: buildInviteUrl({ origin, roomCode, spectate: true }),
+      url: buildInviteUrl({ origin, roomCode, spectate: true, sfuProvider }),
       label: 'Watch link',
       shareTitle: 'Watch my game on Kaillera Next',
     },
