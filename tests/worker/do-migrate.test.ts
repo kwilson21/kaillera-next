@@ -109,7 +109,7 @@ describe('DO SQLite lazy migrations (D10)', () => {
     assert.equal(rows[0]?.room_id, 'V2TOV3');
     assert.equal(rows[0]?.room_version, 4);
     assert.equal(rows[0]?.attempt_slots_json, null);
-    assert.equal(rows[0]?.sfu_provider, 'cloudflare-realtime');
+    assert.equal(rows[0]?.sfu_provider, null);
 
     const sfuTable = sql
       .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sfu_sessions'`)

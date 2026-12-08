@@ -87,7 +87,7 @@ export const DO_V2_STATEMENTS: readonly string[] = [
  */
 export const DO_V3_STATEMENTS: readonly string[] = [
   `ALTER TABLE room_meta ADD COLUMN attempt_slots_json TEXT`,
-  `ALTER TABLE room_meta ADD COLUMN sfu_provider TEXT NOT NULL DEFAULT 'cloudflare-realtime'`,
+  `ALTER TABLE room_meta ADD COLUMN sfu_provider TEXT DEFAULT NULL`,
   `CREATE TABLE IF NOT EXISTS sfu_sessions (
     session_id TEXT PRIMARY KEY,
     slot INTEGER NOT NULL,

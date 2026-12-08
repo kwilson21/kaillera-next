@@ -127,6 +127,7 @@ export interface VerifyMemberResult {
   readonly role?: 'host' | 'player' | 'spectator';
   readonly slot?: number;
   readonly attemptId?: number;
+  readonly pinnedSfuProvider?: SfuProvider | undefined;
 }
 
 export interface RoomDOControllerOptions {

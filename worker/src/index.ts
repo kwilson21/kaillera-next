@@ -179,8 +179,9 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
     }
 
+    const effectivePreferredProvider = member.pinnedSfuProvider ?? body.preferredProvider;
     const grantOpts: IssueSfuGrantOptions =
-      body.preferredProvider !== undefined ? { preferredProvider: body.preferredProvider, nowSec } : { nowSec };
+      effectivePreferredProvider !== undefined ? { preferredProvider: effectivePreferredProvider, nowSec } : { nowSec };
 
     try {
       const grant = await deps.sfuBroker.issueGrant(

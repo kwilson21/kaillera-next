@@ -62,7 +62,7 @@ export interface RoomDomainOptions {
   readonly hasPassword: boolean;
   readonly captureAllowed: boolean;
   readonly nowMs: number;
-  readonly sfuProvider?: SfuProvider | undefined;
+  readonly sfuProvider?: SfuProvider | null | undefined;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -86,8 +86,8 @@ export class RoomDomain {
   romSha256: string | null = null;
   sessionSaveHash: string | null = null;
   state: 'lobby' | 'playing' | 'closed' = 'lobby';
-  sfuProvider: SfuProvider;
-  attemptSlots: number[] = [];
+  sfuProvider: SfuProvider | null;
+  attemptSlots: number[] | null = null;
   lastActivityMs: number;
   ownerDisconnectedAtMs: number | null = null;
 
@@ -104,7 +104,7 @@ export class RoomDomain {
     this.listed = opts.listed;
     this.hasPassword = opts.hasPassword;
     this.captureAllowed = opts.captureAllowed;
-    this.sfuProvider = opts.sfuProvider ?? 'cloudflare-realtime';
+    this.sfuProvider = opts.sfuProvider ?? null;
     this.lastActivityMs = opts.nowMs;
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
     this.seats = Array.from({ length: MAX_PLAYERS }, (_, slot) => ({
@@ -296,6 +296,9 @@ export class RoomDomain {
     if (attemptId !== this.attemptId || this.resultConflictLocked) {
       return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
     }
+    if (this.attemptSlots !== null && !this.attemptSlots.includes(reporterSlot)) {
+      return { attemptId, status: 'pending', winnerSlot: null };
+    }
     const seat = this.seats[reporterSlot];
     if (!seat || seat.pid === null || seat.sealedAtFrame !== null) {
       return { attemptId, status: 'pending', winnerSlot: null };
@@ -311,8 +314,11 @@ export class RoomDomain {
       this.resultVotes.set(reporterSlot, winnerSlot);
     }
 
-    // Wait for ALL occupied unsealed seats (including transiently disconnected seats within 30s grace).
-    const requiredVoters = this.seats.filter((s) => s.pid !== null && s.sealedAtFrame === null);
+    // Wait for participating unsealed seats frozen in attemptSlots (or all occupied unsealed seats if legacy null).
+    const activeSet = this.attemptSlots;
+    const requiredVoters = this.seats.filter(
+      (s) => s.pid !== null && s.sealedAtFrame === null && (activeSet === null || activeSet.includes(s.slot)),
+    );
 
     const distinctWinners = new Set<number | null>(this.resultVotes.values());
     if (distinctWinners.size > 1) {
@@ -344,7 +350,7 @@ export class RoomDomain {
 
     if (expired.closeSilentRoom) {
       this.state = 'closed';
-      this.attemptSlots = [];
+      this.attemptSlots = null;
       this.roomVersion += 1;
       return { finalizedSeals: [] };
     }
@@ -387,7 +393,7 @@ export class RoomDomain {
           } else {
             this.matchHostSlot = null;
             this.state = 'lobby';
-            this.attemptSlots = [];
+            this.attemptSlots = null;
           }
         }
         this.roomVersion += 1;
@@ -464,7 +470,7 @@ export class RoomDomain {
       romReady: s.romReady,
       sealedAtFrame: s.sealedAtFrame,
     }));
-    return {
+    const view: RoomView = {
       roomId: this.roomId,
       roomVersion: this.roomVersion,
       engineVersion: 'v2',
@@ -480,10 +486,11 @@ export class RoomDomain {
       romSha256: this.romSha256,
       sessionSaveHash: this.sessionSaveHash,
       seats: seatViews,
-      attemptSlots: [...this.attemptSlots],
-      sfuProvider: this.sfuProvider,
+      sfuProvider: this.sfuProvider ?? 'cloudflare-realtime',
       spectatorCount: this.spectators.size,
       state: this.state,
     };
+    if (this.attemptSlots !== null) view.attemptSlots = [...this.attemptSlots];
+    return view;
   }
 }

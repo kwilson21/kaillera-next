@@ -42,6 +42,9 @@ function makeEnv() {
     cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
     cfRealtimeAppId: 'cf-app-scope',
     cfRealtimeApiToken: 'cf-token-scope',
+    livekitEndpoint: 'wss://livekit.kaillera.test',
+    livekitApiKey: 'lk-key-test',
+    livekitApiSecret: 'lk-secret-test-at-least-32-bytes-long!!',
     nowSec: () => Math.floor(clock.ms / 1000),
     fetchFn: async (input) => {
       const url = String(input);
@@ -174,5 +177,38 @@ describe('CF SFU session-id room & seat scoping (#565)', () => {
     assert.equal(cross.ok, false);
     assert.equal(cross.reason, 'SFU session does not belong to member');
     db.close();
+  });
+
+  it('enforces pinned room sfuProvider on POST /api/v2/sfu/credentials while unpinned rooms honor preferredProvider', async () => {
+    const env = makeEnv();
+    const resPin = await env.app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        roomId: 'LKPIN1',
+        roomName: 'Pinned LK',
+        mode: 'streaming',
+        captureAllowed: false,
+        sfuProvider: 'livekit',
+      }),
+    });
+    assert.equal(resPin.status, 201);
+    const pinTok = await createAndJoin(env, 'LKPIN1', 'p1', 'c1');
+    const overrideRes = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'LKPIN1', reconnectToken: pinTok, preferredProvider: 'cloudflare-realtime' }),
+    });
+    assert.equal(overrideRes.status, 200);
+    assert.equal((await overrideRes.json()).provider, 'livekit');
+
+    const unpinTok = await createAndJoin(env, 'UNPIN1', 'p1', 'c2');
+    const unpinLk = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'UNPIN1', reconnectToken: unpinTok, preferredProvider: 'livekit' }),
+    });
+    assert.equal(unpinLk.status, 200);
+    assert.equal((await unpinLk.json()).provider, 'livekit');
   });
 });

@@ -1,5 +1,11 @@
 import { z } from '../../../shared/zod-jitless.ts';
-import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import {
+  LobbyListResponseSchema,
+  RoomViewSchema,
+  SfuProviderSchema,
+  type RoomView,
+  type SfuProvider,
+} from '../../../shared/protocol/room-schemas.ts';
 import { AdminAuthGuard } from '../auth/admin.ts';
 import type { D1DatabaseLike, R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
 import { LobbyDOController } from '../do/lobby-do.ts';
@@ -100,6 +106,7 @@ interface MutableVerifyMemberResult {
   role: 'host' | 'player' | 'spectator';
   slot?: number;
   attemptId?: number;
+  pinnedSfuProvider?: SfuProvider;
 }
 
 interface MutableSfuBrokerConfig {
@@ -144,6 +151,7 @@ const VerifyMemberResponseSchema = z.object({
   role: z.enum(['host', 'player', 'spectator']).optional(),
   slot: z.number().int().optional(),
   attemptId: z.number().int().optional(),
+  pinnedSfuProvider: SfuProviderSchema.optional(),
 });
 
 const VerifySfuSessionResponseSchema = z.object({
@@ -320,6 +328,7 @@ function toVerifyMemberResult(parsed: z.infer<typeof VerifyMemberResponseSchema>
   const result: MutableVerifyMemberResult = { ok: true, reason: null, role: parsed.role };
   if (parsed.slot !== undefined) result.slot = parsed.slot;
   if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
+  if (parsed.pinnedSfuProvider !== undefined) result.pinnedSfuProvider = parsed.pinnedSfuProvider;
   return result;
 }
 

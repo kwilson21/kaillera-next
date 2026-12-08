@@ -190,6 +190,11 @@ export function evaluateUploadScope(room: RoomDomain, check: UploadScopeCheck): 
   };
 }
 
+function memberOk(room: RoomDomain, role: 'host' | 'player' | 'spectator', slot: number): VerifyMemberResult {
+  const base: VerifyMemberResult = { ok: true, reason: null, role, slot, attemptId: room.attemptId };
+  return room.sfuProvider !== null ? { ...base, pinnedSfuProvider: room.sfuProvider } : base;
+}
+
 export function evaluateRoomMember(room: RoomDomain, input: VerifyMemberInput): VerifyMemberResult {
   if (room.state === 'closed') return { ok: false, reason: 'Room is closed' };
   if (input.pid !== undefined && input.seatGeneration !== undefined) {
@@ -200,19 +205,13 @@ export function evaluateRoomMember(room: RoomDomain, input: VerifyMemberInput): 
       (s) => s.pid === input.pid && s.seatGeneration === input.seatGeneration && s.sealedAtFrame === null,
     );
     if (!seat) return { ok: false, reason: 'Authenticated player does not hold an active seat' };
-    return {
-      ok: true,
-      reason: null,
-      role: seat.slot === room.matchHostSlot ? 'host' : 'player',
-      slot: seat.slot,
-      attemptId: room.attemptId,
-    };
+    return memberOk(room, seat.slot === room.matchHostSlot ? 'host' : 'player', seat.slot);
   }
   if (input.spectatorPid !== undefined) {
     if (!room.spectators.has(input.spectatorPid)) {
       return { ok: false, reason: 'Not a member of this room' };
     }
-    return { ok: true, reason: null, role: 'spectator', slot: 0, attemptId: room.attemptId };
+    return memberOk(room, 'spectator', 0);
   }
   return { ok: false, reason: 'Membership credentials required' };
 }

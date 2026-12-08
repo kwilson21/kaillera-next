@@ -149,7 +149,7 @@ export class RoomDOController {
       listed: input.listed,
       hasPassword: input.hasPassword,
       captureAllowed: input.captureAllowed,
-      sfuProvider: input.sfuProvider ?? 'cloudflare-realtime',
+      sfuProvider: input.sfuProvider ?? null,
       nowMs,
       mutantIgnoreConnectionId: this.mutantIgnoreConnectionId,
     });

@@ -69,7 +69,43 @@ describe('attemptSlots freeze on RoomDomain + seatMaskOf (#566)', () => {
     room.handleSocketClose(0, 1, 'c1', now);
     room.sweepDeadlines(now + 120_000);
     assert.equal(room.state, 'closed');
-    assert.deepEqual(room.toView().attemptSlots, []);
+    assert.equal(room.toView().attemptSlots, undefined);
+  });
+
+  it('ignores non-participant votes and settles immediately on frozen attemptSlots when disconnected P2 reconnects mid-attempt', () => {
+    const now = 15_000;
+    const room = new RoomDomain({ ...ROOM_DEFAULTS, roomId: 'RESL01', nowMs: now });
+    room.joinPlayer('p1', 'Alice', 'c1', false, now);
+    room.joinPlayer('p2', 'Bob', 'c2', false, now);
+    room.handleSocketClose(1, 1, 'c2', now + 100);
+    assert.equal(room.startAttempt('p1', 'rollback', 0, SHA, null, now + 200).ok, true);
+    assert.deepEqual(room.toView().attemptSlots, [0]);
+
+    // P2 reconnects mid-attempt (held seat in 30s grace, excluded from attemptSlots).
+    assert.equal(room.joinPlayer('p2', 'Bob', 'c2b', false, now + 300).ok, true);
+    assert.deepEqual(room.reportMatchResult(1, 1, 1), { attemptId: 1, status: 'pending', winnerSlot: null });
+    assert.deepEqual(room.reportMatchResult(1, 0, 0), { attemptId: 1, status: 'settled', winnerSlot: 0 });
+  });
+
+  it('preserves legacy seatMaskOf for v2 -> v3 migrated playing rooms with attempt_slots_json = NULL', async () => {
+    const db = new DatabaseSync(':memory:');
+    const sql = wrapSqlite(db);
+    const { migrateDoStorage } = await import('../../worker/src/do/do-migrate.ts');
+    migrateDoStorage(sql, { targetVersion: 2 });
+    sql.exec(
+      `INSERT INTO room_meta (id, room_id, room_version, mode, attempt_id, delay, state, updated_at_ms)
+       VALUES (1, 'LEGACY1', 3, 'rollback', 1, 2, 'playing', 5000)`,
+    );
+    sql.exec(`INSERT INTO room_seats (slot, pid, name, seat_generation, connected) VALUES (0, 'p1', 'A', 1, 1)`);
+    sql.exec(`INSERT INTO room_seats (slot, pid, name, seat_generation, connected) VALUES (1, 'p2', 'B', 1, 1)`);
+
+    const wake = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql, nowMs: () => 6000 });
+    const view = await wake.getView(6000);
+    assert.ok(view);
+    assert.equal(view.state, 'playing');
+    assert.equal(view.attemptSlots, undefined);
+    assert.equal(seatMaskOf(view), 0b0011);
+    db.close();
   });
 
   it('skips any subsequently sealed slot in attemptSlots and rehydrates attemptSlots + sfuProvider from DO v3 SQLite', async () => {

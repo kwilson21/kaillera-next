@@ -36,8 +36,8 @@ function asRoomState(value: SqlValue | undefined): 'lobby' | 'playing' | 'closed
   return 'lobby';
 }
 
-function asSfuProvider(value: SqlValue | undefined): SfuProvider {
-  return value === 'livekit' ? 'livekit' : 'cloudflare-realtime';
+function asSfuProvider(value: SqlValue | undefined): SfuProvider | null {
+  return value === 'livekit' || value === 'cloudflare-realtime' ? value : null;
 }
 
 function tableExists(sql: PortableSqlStorage, tableName: string): boolean {
@@ -45,11 +45,11 @@ function tableExists(sql: PortableSqlStorage, tableName: string): boolean {
   return rows.length > 0;
 }
 
-function parseSlotArray(raw: SqlValue | undefined): number[] {
-  if (typeof raw !== 'string') return [];
+function parseNullableSlotArray(raw: SqlValue | undefined): number[] | null {
+  if (typeof raw !== 'string') return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return null;
     const out: number[] = [];
     for (const item of parsed) {
       if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && item < MAX_PLAYERS) {
@@ -58,7 +58,7 @@ function parseSlotArray(raw: SqlValue | undefined): number[] {
     }
     return out;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -108,7 +108,7 @@ export function persistRoomState(
     room.sessionSaveHash,
     room.state,
     nowMs,
-    room.attemptSlots.length > 0 ? JSON.stringify(room.attemptSlots) : null,
+    room.attemptSlots !== null ? JSON.stringify(room.attemptSlots) : null,
     room.sfuProvider,
   );
 
@@ -242,7 +242,7 @@ export function loadPersistedRoomState(
   domain.romSha256 = asString(meta.rom_sha256);
   domain.sessionSaveHash = asString(meta.session_save_hash);
   domain.state = asRoomState(meta.state);
-  domain.attemptSlots = parseSlotArray(meta.attempt_slots_json);
+  domain.attemptSlots = parseNullableSlotArray(meta.attempt_slots_json);
   domain.lastActivityMs = updatedAtMs;
 
   if (tableExists(sql, 'room_seats')) {
@@ -330,7 +330,7 @@ export function loadPersistedRoomState(
       const collection: SealCollection = {
         attemptId: domain.attemptId,
         departedSlot,
-        expectedReporters: parseSlotArray(row.expected_reporters_json),
+        expectedReporters: parseNullableSlotArray(row.expected_reporters_json) ?? [],
         startedAtMs,
         deadlineAtMs,
         reports: reportsBySlot.get(departedSlot) ?? new Map<number, number>(),
