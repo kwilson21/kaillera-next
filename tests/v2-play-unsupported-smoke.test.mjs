@@ -151,7 +151,8 @@ test(
       csp: [...globalThis.__knCspViolations],
     }));
     assert.ok(snap.detail.length > 0);
-    assert.equal(snap.watchVisible, false);
+    // `?room=UNSUP1` + RTCPeerConnection wires `#unsupported-watch` to spectator navigation.
+    assert.equal(snap.watchVisible, true);
     assert.deepEqual([snap.csp, consoleErrors], [[], []]);
   },
 );

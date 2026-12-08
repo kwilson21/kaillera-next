@@ -13,6 +13,7 @@ class FakeNode extends EventTarget {
   hidden = false;
   type = '';
   textContent = '';
+  href = '';
   returnValue = '';
   open = false;
   showModalCalls = 0;
@@ -25,7 +26,8 @@ class FakeNode extends EventTarget {
   setAttribute = (name: string, value: string): void => {
     this.attrs.set(name, value);
   };
-  querySelector = (): FakeNode | null => null;
+  querySelector = (selector: string): FakeNode | null =>
+    selector === '.error-card' ? (this.children.find((c) => c.className === 'error-card') ?? null) : null;
   appendChild(child: FakeNode): FakeNode {
     child.remove();
     child.parentElement = this;
@@ -33,6 +35,10 @@ class FakeNode extends EventTarget {
     return child;
   }
   append(...nodes: FakeNode[]): void {
+    for (const node of nodes) this.appendChild(node);
+  }
+  replaceChildren(...nodes: FakeNode[]): void {
+    for (const child of [...this.children]) child.remove();
     for (const node of nodes) this.appendChild(node);
   }
   remove(): void {
@@ -111,6 +117,7 @@ function createHarness() {
     if (!el) throw new Error(id);
     return el;
   };
+  n(PLAY_IDS.errorMsg).appendChild(Object.assign(new FakeNode(), { className: 'error-card' }));
   n(PLAY_IDS.floatingNotices).appendChild(n(PLAY_IDS.toastContainer));
   n(PLAY_IDS.playNotices).append(
     n(PLAY_IDS.hostWaitBanner),
@@ -237,6 +244,7 @@ test('fullscreenchange calls placeNoticeLayer() and dispose() removes listener c
       setMatchId: (id) => {
         activeMatchId = id;
       },
+      showErrorCard: () => {},
       updateInfoHud: () => {},
     },
     getShellBinder: () => null,
@@ -268,6 +276,7 @@ test('syncRoomMeta updates matchId, #info-stats --/live/reset, and #info-peers v
         lastSetMatchId = id;
         origSetMatchId(id);
       },
+      showErrorCard: notices.showErrorCard,
       updateInfoHud: notices.updateInfoHud,
     },
     getShellBinder: () => null,
@@ -296,5 +305,142 @@ test('syncRoomMeta updates matchId, #info-stats --/live/reset, and #info-peers v
   ]);
 
   s6.dispose();
+  notices.dispose();
+});
+
+test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #watch-instead-btn, and showFatalError', () => {
+  const { doc, n } = createHarness();
+  let acks = 0;
+  let leaves = 0;
+  let leaveRoomCalls = 0;
+  const navUrls: string[] = [];
+  let shellBinder: ShellBinder | null = null;
+
+  const notices = createNoticesBinder({ doc });
+  const s6 = mountSlice6Binders({
+    doc,
+    notices,
+    getShellBinder: () => shellBinder,
+    localPid: 'p0',
+    origin: 'https://kaillera.example',
+    roomCode: 'RM80',
+    sfuProvider: 'livekit',
+    onLeaveRoom: () => {
+      leaveRoomCalls += 1;
+    },
+  });
+  shellBinder = createShellBinder({
+    doc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+    origin: 'https://kaillera.example',
+    roomCode: 'RM80',
+    sfuProvider: 'livekit',
+    onDialogChange: (dialog) => s6.syncDialog(dialog),
+    onGestureAck: () => {
+      acks += 1;
+    },
+    navigate: (url) => navUrls.push(url),
+    onLeave: () => {
+      leaves += 1;
+    },
+  });
+
+  // 1. #gesture-prompt click and Enter/Space while on gesture screen + dispose cleanup.
+  const gp = n(PLAY_IDS.gesturePrompt);
+  gp.dispatchEvent(new Event('click'));
+  assert.deepEqual([shellBinder.getState().screen, acks], ['lobby', 0]);
+  shellBinder.dispatch({ type: 'SET_ROSTER', playerCount: 1, readyCount: 1, ownRomHashed: true, romSharing: false });
+  shellBinder.dispatch({ type: 'START_CLICK' });
+  shellBinder.dispatch({ type: 'NEED_GESTURE' });
+  gp.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+  assert.deepEqual([shellBinder.getState().screen, acks], ['gesture', 0]);
+  gp.dispatchEvent(new Event('click'));
+  assert.deepEqual([shellBinder.getState().screen, acks], ['loading', 1]);
+
+  shellBinder.dispatch({ type: 'NEED_GESTURE' });
+  const enterEv = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter' });
+  gp.dispatchEvent(enterEv);
+  assert.deepEqual([shellBinder.getState().screen, acks, enterEv.defaultPrevented], ['loading', 2, true]);
+
+  shellBinder.dispatch({ type: 'NEED_GESTURE' });
+  const spaceEv = Object.assign(new Event('keydown', { cancelable: true }), { key: ' ' });
+  gp.dispatchEvent(spaceEv);
+  assert.deepEqual([shellBinder.getState().screen, acks, spaceEv.defaultPrevented], ['loading', 3, true]);
+
+  // 2. Host playing #toolbar-end and #toolbar-leave open host-leave-dialog; confirm invokes onLeaveRoom.
+  shellBinder.dispatch({ type: 'CORE_READY' });
+  n(PLAY_IDS.toolbarEnd).dispatchEvent(new Event('click'));
+  assert.deepEqual(
+    [shellBinder.getState().activeDialog, n(PLAY_IDS.hostLeaveDialog).open, leaves],
+    [PLAY_IDS.hostLeaveDialog, true, 0],
+  );
+  n(PLAY_IDS.hostLeaveDialog).close('stay');
+  n(PLAY_IDS.toolbarLeave).dispatchEvent(new Event('click'));
+  assert.deepEqual(
+    [shellBinder.getState().activeDialog, n(PLAY_IDS.hostLeaveDialog).open, leaves],
+    [PLAY_IDS.hostLeaveDialog, true, 0],
+  );
+  n(PLAY_IDS.confirmHostLeave).dispatchEvent(new Event('click'));
+  assert.deepEqual([n(PLAY_IDS.hostLeaveDialog).open, leaveRoomCalls], [false, 1]);
+
+  // Guest #toolbar-leave leaves immediately without opening host-leave-dialog.
+  shellBinder.dispatch({ type: 'SET_ROLE', role: 'guest' });
+  n(PLAY_IDS.toolbarLeave).dispatchEvent(new Event('click'));
+  assert.deepEqual([shellBinder.getState().screen, shellBinder.getState().activeDialog, leaves], ['lobby', 'none', 1]);
+
+  // 3. #watch-instead-btn navigates to spectator URL when valid.
+  n(PLAY_IDS.watchInsteadBtn).dispatchEvent(new Event('click'));
+  assert.deepEqual(navUrls, ['https://kaillera.example/play/play-v2.html?room=RM80&role=spectator&sfu=livekit']);
+
+  // 4. showFatalError transitions to error screen and renders #error-msg .error-card with joinUrl.
+  s6.showFatalError('Room closed by host');
+  const card = n(PLAY_IDS.errorMsg).querySelector('.error-card');
+  const links = card?.children.filter((c) => c.href.length > 0).map((c) => c.href) ?? [];
+  assert.equal(shellBinder.getState().screen, 'error');
+  assert.equal(n(PLAY_IDS.errorMsg).hidden, false);
+  assert.equal(card?.children[1]?.textContent, 'Room closed by host');
+  assert.deepEqual(links, ['https://kaillera.example/play/play-v2.html?room=RM80&sfu=livekit', '/']);
+
+  // Dispose removes #gesture-prompt listeners cleanly.
+  shellBinder.dispatch({ type: 'RETURN_TO_LOBBY' });
+  shellBinder.dispatch({ type: 'SET_ROLE', role: 'host' });
+  shellBinder.dispatch({ type: 'SET_ROSTER', playerCount: 1, readyCount: 1, ownRomHashed: true, romSharing: false });
+  shellBinder.dispatch({ type: 'START_CLICK' });
+  shellBinder.dispatch({ type: 'NEED_GESTURE' });
+  shellBinder.dispose();
+  s6.dispose();
+  gp.dispatchEvent(new Event('click'));
+  gp.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Enter' }));
+  assert.deepEqual([shellBinder.getState().screen, acks], ['gesture', 3]);
+
+  // Solo #toolbar-leave leaves immediately; invalid origin/roomCode makes watch navigation and joinUrl no-op/null.
+  const soloShell = createShellBinder({
+    doc,
+    localPid: 'p0',
+    soloRequested: true,
+    debugUi: false,
+    onLeave: () => (leaves += 1),
+  });
+  soloShell.dispatch({ type: 'SET_ROSTER', playerCount: 1, readyCount: 1, ownRomHashed: true, romSharing: false });
+  soloShell.dispatch({ type: 'START_CLICK' });
+  soloShell.dispatch({ type: 'CORE_READY' });
+  n(PLAY_IDS.toolbarLeave).dispatchEvent(new Event('click'));
+  assert.deepEqual([soloShell.getState().screen, leaves], ['lobby', 2]);
+  n(PLAY_IDS.watchInsteadBtn).dispatchEvent(new Event('click'));
+  assert.equal(navUrls.length, 1);
+
+  const s6NoOrigin = mountSlice6Binders({ doc, notices, getShellBinder: () => soloShell, roomCode: '' });
+  s6NoOrigin.showFatalError('Socket failed');
+  const card2Links =
+    n(PLAY_IDS.errorMsg)
+      .querySelector('.error-card')
+      ?.children.filter((c) => c.href.length > 0)
+      .map((c) => c.href) ?? [];
+  assert.deepEqual([soloShell.getState().screen, card2Links], ['error', ['/']]);
+
+  s6NoOrigin.dispose();
+  soloShell.dispose();
   notices.dispose();
 });

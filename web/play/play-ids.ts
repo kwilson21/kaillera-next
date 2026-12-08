@@ -42,6 +42,7 @@ export const PLAY_IDS = {
   playerControls: 'player-controls',
   guestStatus: 'guest-status',
   leaveBtn: 'leave-btn',
+  watchInsteadBtn: 'watch-instead-btn',
   roomBtn: 'v2-room-btn',
   engineStatus: 'engine-status',
 

@@ -61,14 +61,19 @@ export interface MountedPlayApp {
   readonly transport: DeferredSfuTransport;
   isAudioMuted(): boolean;
   saveMatchCheckpoint(frame: number, snapshotBytes: Uint8Array): Promise<boolean>;
+  showFatalError(message: string): void;
   dispose(): void;
 }
 
 export interface MountPlayV2Options {
   readonly fetchImpl?: typeof fetch;
+  readonly navigate?: ((url: string) => void) | undefined;
+  readonly onGestureAck?: (() => void) | undefined;
   readonly onRestoredSnapshot?: (record: VerifiedMatchSave) => void;
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
 }
+
+const FATAL_WS_CODES = new Set(['reconnect-exhausted', 'ROOM_NOT_FOUND', 'ROOM_CLOSED', 'ROOM_FULL', 'JOIN_REJECTED']);
 
 export async function mountPlayV2Dom(
   doc: Document = globalThis.document,
@@ -78,7 +83,16 @@ export async function mountPlayV2Dom(
   if (!elements) return null;
 
   const launch = parsePlayLaunchParams(globalThis.location?.search ?? '');
-  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name });
+  const origin = globalThis.location?.origin ?? '';
+  const slice3Binders = mountSlice3Binders({
+    doc,
+    fetchImpl: opts.fetchImpl,
+    initialName: launch.name,
+    origin,
+    roomCode: launch.roomId,
+    sfuProvider: launch.sfuProvider,
+    navigate: opts.navigate,
+  });
   void slice3Binders.siteMeta.loadVersion();
 
   if (!slice3Binders.support.verdict.supported) {
@@ -167,6 +181,7 @@ export async function mountPlayV2Dom(
     },
     onError: (code, message) => {
       viewModel?.setStatusMessage(`Room error (${code}): ${message}`);
+      if (FATAL_WS_CODES.has(code)) s6BindersRef?.showFatalError(message);
     },
   });
   wsClientRef = wsClient;
@@ -285,6 +300,9 @@ export async function mountPlayV2Dom(
     notices: noticesBinder,
     getShellBinder: () => shellBinder,
     localPid: launch.pid,
+    origin,
+    roomCode: launch.roomId,
+    sfuProvider: launch.sfuProvider,
     getPeerRttMs: (slot) => transport.getRttMs(slot),
     onLeaveRoom: () => {
       viewModel?.leaveRoom();
@@ -298,7 +316,7 @@ export async function mountPlayV2Dom(
     soloRequested,
     debugUi: launch.debugUi,
     compatSupported: slice3Binders.support.verdict.supported,
-    origin: globalThis.location?.origin ?? '',
+    origin,
     roomCode: launch.roomId,
     sfuProvider: launch.sfuProvider,
     onCopyStatus: (msg) => {
@@ -310,6 +328,8 @@ export async function mountPlayV2Dom(
     onDialogChange: (dialog) => {
       s6Binders.syncDialog(dialog);
     },
+    onGestureAck: opts.onGestureAck,
+    navigate: opts.navigate,
     onLeave: () => {
       viewModel?.leaveRoom();
     },
@@ -380,6 +400,7 @@ export async function mountPlayV2Dom(
     transport,
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint,
+    showFatalError: (message: string) => s6Binders.showFatalError(message),
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);

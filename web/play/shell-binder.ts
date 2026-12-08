@@ -1,7 +1,7 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
 import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
-import { buildInviteUrl } from './invite-url.ts';
+import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import {
   initShellState,
@@ -84,6 +84,8 @@ export interface ShellBinderOptions {
   readonly onCopyStatus?: ((message: string) => void) | undefined;
   readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
   readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
+  readonly onGestureAck?: (() => void) | undefined;
+  readonly navigate?: ((url: string) => void) | undefined;
   readonly onLeave?: () => void;
 }
 
@@ -195,18 +197,13 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   const copyInvite = (spectate: boolean, closeMore: boolean): void => {
     if (closeMore) dispatch({ type: 'CLOSE_OVERLAY' });
-    if (!opts.origin || !opts.roomCode) return;
-    let url: string;
-    try {
-      url = buildInviteUrl({
-        origin: opts.origin,
-        roomCode: opts.roomCode,
-        spectate,
-        sfuProvider: opts.sfuProvider,
-      });
-    } catch {
-      return;
-    }
+    const url = tryBuildInviteUrl({
+      origin: opts.origin,
+      roomCode: opts.roomCode,
+      spectate,
+      sfuProvider: opts.sfuProvider,
+    });
+    if (!url) return;
     const label = spectate ? 'Watch' : 'Play';
     void copyTextWithDeadline(url, {
       clipboard: opts.clipboard,
@@ -218,10 +215,41 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     });
   };
 
-  listenClick(PLAY_IDS.toolbarLeave, () => {
+  const requestHostLeave = (): void => {
+    if (state.screen === 'playing' && state.role === 'host' && !soloRequested) {
+      dispatch({ type: 'OPEN_DIALOG', dialog: PLAY_IDS.hostLeaveDialog });
+      return;
+    }
     onLeave?.();
     dispatch({ type: 'RETURN_TO_LOBBY' });
+  };
+  listenClick(PLAY_IDS.toolbarLeave, requestHostLeave);
+  listenClick(PLAY_IDS.toolbarEnd, requestHostLeave);
+  listenClick(PLAY_IDS.watchInsteadBtn, () => {
+    navigateToSpectate({
+      origin: opts.origin,
+      roomCode: opts.roomCode,
+      sfuProvider: opts.sfuProvider,
+      navigate: opts.navigate,
+    });
   });
+
+  const ackGesture = (): void => {
+    if (state.screen !== 'gesture') return;
+    dispatch({ type: 'GESTURE_ACK' });
+    opts.onGestureAck?.();
+  };
+  listenClick(PLAY_IDS.gesturePrompt, ackGesture);
+  const gestureEl = doc.getElementById(PLAY_IDS.gesturePrompt);
+  if (gestureEl && typeof gestureEl.addEventListener === 'function') {
+    const onGestureKeyDown = (ev: Event): void => {
+      if (!('key' in ev) || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+      if ('preventDefault' in ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      ackGesture();
+    };
+    gestureEl.addEventListener('keydown', onGestureKeyDown);
+    detach.push(() => gestureEl.removeEventListener('keydown', onGestureKeyDown));
+  }
   listenClick(PLAY_IDS.toolbarMore, () => {
     dispatch({ type: 'TOGGLE_OVERLAY', overlay: PLAY_IDS.moreDropdown });
   });

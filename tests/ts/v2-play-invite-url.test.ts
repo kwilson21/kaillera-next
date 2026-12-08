@@ -236,7 +236,14 @@ test('Slice 4 toolbar enforces mutual exclusion, Escape/outside-click on More on
   await Promise.resolve();
   assert.equal(statuses.length, 3);
 
-  // Leave transitions back to lobby.
+  // Host Leave opens host-leave-dialog; guest Leave transitions back to lobby immediately.
+  els.get(PLAY_IDS.toolbarLeave)?.dispatch('click');
+  assert.deepEqual(
+    [left, binder.getState().screen, binder.getState().activeDialog],
+    [0, 'playing', PLAY_IDS.hostLeaveDialog],
+  );
+  binder.dispatch({ type: 'CLOSE_DIALOG' });
+  binder.dispatch({ type: 'SET_ROLE', role: 'guest' });
   els.get(PLAY_IDS.toolbarLeave)?.dispatch('click');
   assert.equal(left, 1);
   assert.equal(binder.getState().screen, 'lobby');
