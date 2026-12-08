@@ -58,16 +58,14 @@ function slotLabels(slots: readonly number[]): string {
  * WebGL2 WASM Worker (`CoreHost`, fresh Worker + canvas per boot) and the live SFU transport.
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
-  const { doc, stage, inputSab, audioSab, controller, transport, roomId, soloRequested, onStatus } = opts;
-  const [rawStartMatchBtn, rawCopyInviteBtn, rawVolSlider, rawDelaySelect, rawDelayAuto] = [
+  const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
+  const [rawStartMatchBtn, rawVolSlider, rawDelaySelect, rawDelayAuto] = [
     doc.getElementById(PLAY_IDS.startBtn),
-    doc.getElementById(PLAY_IDS.copyLink),
     doc.getElementById(PLAY_IDS.audioVolume),
     doc.getElementById(PLAY_IDS.delaySelect),
     doc.getElementById(PLAY_IDS.delayAuto),
   ];
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
-  const copyInviteBtn = rawCopyInviteBtn instanceof HTMLButtonElement ? rawCopyInviteBtn : null;
   const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
   const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
   const delayAuto = rawDelayAuto instanceof HTMLInputElement ? rawDelayAuto : null;
@@ -287,15 +285,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     if (!nextOverlayVisible) focusGame();
   };
   if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
-
-  const onCopyInvite = (): void => {
-    const inviteUrl = `${globalThis.location.origin}/play/play-v2.html?room=${encodeURIComponent(roomId)}`;
-    void globalThis.navigator.clipboard?.writeText(inviteUrl).then(
-      () => onStatus(`Invite link copied: ${inviteUrl}`),
-      () => onStatus(`Share this URL: ${inviteUrl}`),
-    );
-  };
-  if (copyInviteBtn) listen(copyInviteBtn, 'click', onCopyInvite);
 
   return {
     applyRoomView(view: RoomView): void {

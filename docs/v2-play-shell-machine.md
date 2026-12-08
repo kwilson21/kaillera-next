@@ -19,6 +19,7 @@ stateDiagram-v2
   lobby --> lobby: "SET_BANNER"
   lobby --> error: "FATAL_ERROR"
   lobby --> lobby: "recovery:transfer-stall-cancel"
+  lobby --> lobby: "recovery:clipboard-toast"
   loading --> gesture: "NEED_GESTURE"
   loading --> playing: "CORE_READY"
   loading --> lobby: "RETURN_TO_LOBBY"
@@ -35,7 +36,9 @@ stateDiagram-v2
   playing --> playing: "SET_ROLE"
   playing --> playing: "OPEN_DIALOG (host && host-leave-dialog)"
   playing --> playing: "CLOSE_DIALOG"
-  playing --> playing: "TOGGLE_OVERLAY"
+  playing --> playing: "TOGGLE_OVERLAY (activeDialog === none)"
+  playing --> playing: "CLOSE_OVERLAY"
+  playing --> playing: "recovery:clipboard-toast"
   playing --> playing: "SET_BANNER"
   playing --> lobby: "recovery:teardown-forced"
   playing --> playing: "recovery:seal-timeout"
@@ -58,3 +61,4 @@ stateDiagram-v2
 | `core-worker-boot-ready` | `DEFAULT_BOOT_READY_TIMEOUT_MS` | 30000 | `recovery:teardown-forced` | loading | `web/play/core-host.ts` |
 | `rom-hash-load` | `DEFAULT_ROM_LOAD_TIMEOUT_MS` | 15000 | `recovery:transfer-stall-cancel` | lobby, loading | `web/play/rom-loader.ts` |
 | `site-meta-fetch` | `DEFAULT_SITE_META_FETCH_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/play/site-meta-binder.ts` |
+| `clipboard-copy` | `DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS` | 2000 | `recovery:clipboard-toast` | lobby, playing | `web/play/clipboard.ts` |

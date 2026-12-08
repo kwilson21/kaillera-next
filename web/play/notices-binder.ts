@@ -168,7 +168,9 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
   };
 
   const onFullscreenChange = (): void => placeNoticeLayer();
-  doc.addEventListener('fullscreenchange', onFullscreenChange);
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener('fullscreenchange', onFullscreenChange);
+  }
 
   return {
     placeNotices,
@@ -236,7 +238,9 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      doc.removeEventListener('fullscreenchange', onFullscreenChange);
+      if (typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('fullscreenchange', onFullscreenChange);
+      }
       clearNotices();
     },
   };
