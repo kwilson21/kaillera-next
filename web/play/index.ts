@@ -84,15 +84,8 @@ export async function mountPlayV2Dom(
 
   const launch = parsePlayLaunchParams(globalThis.location?.search ?? '');
   const origin = globalThis.location?.origin ?? '';
-  const slice3Binders = mountSlice3Binders({
-    doc,
-    fetchImpl: opts.fetchImpl,
-    initialName: launch.name,
-    origin,
-    roomCode: launch.roomId,
-    sfuProvider: launch.sfuProvider,
-    navigate: opts.navigate,
-  });
+  // Stage 1 has no spectator streaming path yet (Stage 6); keep `#unsupported-watch` unwired & hidden.
+  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name });
   void slice3Binders.siteMeta.loadVersion();
 
   if (!slice3Binders.support.verdict.supported) {
@@ -120,6 +113,14 @@ export async function mountPlayV2Dom(
   let shellBinder: ShellBinder | null = null;
   let s6BindersRef: Slice6BindersHandle | null = null;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
+
+  const enterFatalError = (message: string): void => {
+    liveEmulator?.dispose();
+    liveEmulator = null;
+    wsClientRef?.close();
+    controllerRef?.close();
+    s6BindersRef?.showFatalError(message);
+  };
 
   const ensureSfuConnected = (view: RoomView): void => {
     const mySeat = view.seats.find((s) => s.pid === launch.pid);
@@ -181,7 +182,7 @@ export async function mountPlayV2Dom(
     },
     onError: (code, message) => {
       viewModel?.setStatusMessage(`Room error (${code}): ${message}`);
-      if (FATAL_WS_CODES.has(code)) s6BindersRef?.showFatalError(message);
+      if (FATAL_WS_CODES.has(code)) enterFatalError(message);
     },
   });
   wsClientRef = wsClient;
@@ -400,7 +401,7 @@ export async function mountPlayV2Dom(
     transport,
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint,
-    showFatalError: (message: string) => s6Binders.showFatalError(message),
+    showFatalError: enterFatalError,
     dispose() {
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);

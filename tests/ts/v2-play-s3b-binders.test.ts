@@ -244,13 +244,10 @@ test('mountSlice3Binders dispatches COMPAT_UNSUPPORTED when probe fails', () => 
   assert.deepEqual(events, ['COMPAT_UNSUPPORTED']);
   handle.dispose();
   const { doc: wDoc, byId: wById } = createFakeDoc();
-  const navUrls: string[] = [];
+  let watched = false;
   const unwiredWatch = mountSlice3Binders({
     doc: wDoc,
     probeEnv: { RTCPeerConnection: function () {}, WebAssembly: {}, crossOriginIsolated: false },
-    origin: 'https://kaillera.example',
-    roomCode: 'bad/code',
-    navigate: (url) => navUrls.push(url),
   });
   assert.equal(wById.get(PLAY_IDS.unsupportedWatch)?.hidden, true);
   unwiredWatch.dispose();
@@ -258,14 +255,13 @@ test('mountSlice3Binders dispatches COMPAT_UNSUPPORTED when probe fails', () => 
   const wiredWatch = mountSlice3Binders({
     doc: wDoc,
     probeEnv: { RTCPeerConnection: function () {}, WebAssembly: {}, crossOriginIsolated: false },
-    origin: 'https://kaillera.example',
-    roomCode: 'RM08',
-    sfuProvider: 'livekit',
-    navigate: (url) => navUrls.push(url),
+    onWatchInstead: () => {
+      watched = true;
+    },
   });
   assert.equal(wById.get(PLAY_IDS.unsupportedWatch)?.hidden, false);
   wById.get(PLAY_IDS.unsupportedWatch)?.dispatch('click');
-  assert.deepEqual(navUrls, ['https://kaillera.example/play/play-v2.html?room=RM08&role=spectator&sfu=livekit']);
+  assert.equal(watched, true);
   wiredWatch.dispose();
 });
 
@@ -286,7 +282,7 @@ test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts 
 
   const indexSrc = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
   const elemIdx = indexSrc.indexOf('if (!elements) return null;');
-  const mountIdx = indexSrc.indexOf('mountSlice3Binders(');
+  const mountIdx = indexSrc.indexOf('mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name })');
   const gateIdx = indexSrc.indexOf('if (!slice3Binders.support.verdict.supported)');
   const sabIdx = indexSrc.indexOf('createInputSab()');
   assert.ok(elemIdx >= 0 && mountIdx > elemIdx && gateIdx > mountIdx && sabIdx > gateIdx, 'pre-SAB');
