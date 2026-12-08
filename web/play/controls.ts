@@ -1,17 +1,18 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { InputSabWriter } from '../input/input-sab.ts';
+import { createKeyboardInputTracker, DEFAULT_V2_KEYMAP, isMappedGameCode } from './keyboard-input.ts';
 
 /**
- * Libretro N64 Joypad bit positions matching `kn_write_controller` (`core/kn_host.c`):
- *   0: B, 3: START, 4..7: D-Pad U/D/L/R, 8: A, 10: L, 11: R, 12: Z (L2).
+ * Libretro N64 Joypad bit positions matching `kn_write_controller` (`core/kn_host.c:421-426`):
+ *   0: A (JOYPAD_B), 1: B (JOYPAD_Y), 3: START, 4..7: D-Pad U/D/L/R, 10: L, 11: R, 12: Z (L2).
  */
-export const N64_BTN_B = 1 << 0;
+export const N64_BTN_A = 1 << 0;
+export const N64_BTN_B = 1 << 1;
 export const N64_BTN_START = 1 << 3;
 export const N64_BTN_DUP = 1 << 4;
 export const N64_BTN_DDOWN = 1 << 5;
 export const N64_BTN_DLEFT = 1 << 6;
 export const N64_BTN_DRIGHT = 1 << 7;
-export const N64_BTN_A = 1 << 8;
 export const N64_BTN_L = 1 << 10;
 export const N64_BTN_R = 1 << 11;
 export const N64_BTN_Z = 1 << 12;
@@ -19,22 +20,19 @@ export const N64_BTN_Z = 1 << 12;
 const STICK_RANGE = 83;
 const STICK_DEADZONE = 0.14;
 
-const KEY_BUTTON_MAP = new Map<string, number>([
-  ['KeyZ', N64_BTN_A],
-  ['KeyK', N64_BTN_A],
-  ['KeyX', N64_BTN_B],
-  ['KeyJ', N64_BTN_B],
-  ['Enter', N64_BTN_START],
-  ['KeyQ', N64_BTN_L],
-  ['KeyE', N64_BTN_R],
-  ['ShiftLeft', N64_BTN_Z],
-  ['ShiftRight', N64_BTN_Z],
-  ['KeyU', N64_BTN_Z],
-  ['Digit1', N64_BTN_DUP],
-  ['Digit2', N64_BTN_DDOWN],
-  ['Digit3', N64_BTN_DLEFT],
-  ['Digit4', N64_BTN_DRIGHT],
-]);
+export interface GamepadButtonLike {
+  readonly pressed: boolean;
+}
+
+export interface GamepadLike {
+  readonly connected: boolean;
+  readonly buttons: readonly (GamepadButtonLike | null | undefined)[];
+  readonly axes: readonly number[];
+}
+
+export interface LiveInputOptions {
+  readonly getGamepads?: (() => readonly (GamepadLike | null | undefined)[]) | undefined;
+}
 
 function scaleAxis(raw: number): number {
   if (!Number.isFinite(raw) || Math.abs(raw) < STICK_DEADZONE) return 0;
@@ -42,9 +40,13 @@ function scaleAxis(raw: number): number {
   return Math.round(clamped * STICK_RANGE);
 }
 
-function readFirstGamepad(): N64Input | null {
-  if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return null;
-  const pads = navigator.getGamepads();
+function readFirstGamepad(getGamepads?: () => readonly (GamepadLike | null | undefined)[]): N64Input | null {
+  const pads = getGamepads
+    ? getGamepads()
+    : typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+      ? navigator.getGamepads()
+      : null;
+  if (!pads) return null;
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
     let buttons = 0;
@@ -76,51 +78,49 @@ export interface LiveInputBinding {
 }
 
 /**
- * Binds keyboard, Gamepad API, and optional touch buttons directly to `InputSabWriter` (D12).
- * Clears held & latched inputs automatically on window blur.
+ * Binds keyboard (`createKeyboardInputTracker`), Gamepad API, and optional touch buttons to `InputSabWriter` (D12).
+ * Suppresses game keys while typing or when a `<dialog open>` is visible, and clears held & latched state on
+ * `blur` or hidden `visibilitychange`.
  */
-export function bindLiveInputControls(inputSab: SharedArrayBuffer, target: Document): LiveInputBinding {
+export function bindLiveInputControls(
+  inputSab: SharedArrayBuffer,
+  target: Document,
+  opts: LiveInputOptions = {},
+): LiveInputBinding {
   const writer = new InputSabWriter(inputSab);
-  const heldKeys = new Set<string>();
+  const tracker = createKeyboardInputTracker(DEFAULT_V2_KEYMAP);
   let touchButtons = 0;
   let touchLx = 0;
   let touchLy = 0;
   let rafId: number | null = null;
 
   const isTypingTarget = (evTarget: EventTarget | null): boolean => {
-    if (!(evTarget instanceof HTMLElement)) return false;
+    if (!evTarget || typeof HTMLElement === 'undefined' || !(evTarget instanceof HTMLElement)) return false;
     if (evTarget.isContentEditable || evTarget.tagName === 'TEXTAREA') return true;
-    if (evTarget instanceof HTMLInputElement) {
+    if (typeof HTMLInputElement !== 'undefined' && evTarget instanceof HTMLInputElement) {
       const t = evTarget.type.toLowerCase();
       return t === 'text' || t === 'search' || t === 'email' || t === 'password' || t === 'url' || t === 'number';
     }
     return false;
   };
 
+  const isDialogOpen = (): boolean => (target.querySelector?.('dialog[open]') ?? null) !== null;
+  const isSuppressed = (evTarget: EventTarget | null): boolean => isTypingTarget(evTarget) || isDialogOpen();
+
   const computeAndPublish = (): void => {
-    let buttons = touchButtons;
-    let lx = touchLx;
-    let ly = touchLy;
-    let cx = 0;
-    let cy = 0;
+    const kb = tracker.handleFocusState({
+      focused: true,
+      visible: !target.hidden,
+      suppressed: isSuppressed(target.activeElement ?? null),
+    });
 
-    for (const code of heldKeys) {
-      const bit = KEY_BUTTON_MAP.get(code);
-      if (bit !== undefined) buttons |= bit;
-    }
+    let buttons = touchButtons | kb.buttons;
+    let lx = kb.lx !== 0 ? kb.lx : touchLx;
+    let ly = kb.ly !== 0 ? kb.ly : touchLy;
+    let cx = kb.cx;
+    let cy = kb.cy;
 
-    if (heldKeys.has('ArrowLeft') || heldKeys.has('KeyA')) lx = -STICK_RANGE;
-    else if (heldKeys.has('ArrowRight') || heldKeys.has('KeyD')) lx = STICK_RANGE;
-
-    if (heldKeys.has('ArrowUp') || heldKeys.has('KeyW')) ly = -STICK_RANGE;
-    else if (heldKeys.has('ArrowDown') || heldKeys.has('KeyS')) ly = STICK_RANGE;
-
-    if (heldKeys.has('KeyF')) cx = -STICK_RANGE;
-    else if (heldKeys.has('KeyH')) cx = STICK_RANGE;
-    if (heldKeys.has('KeyT')) cy = -STICK_RANGE;
-    else if (heldKeys.has('KeyG')) cy = STICK_RANGE;
-
-    const pad = readFirstGamepad();
+    const pad = readFirstGamepad(opts.getGamepads);
     if (pad) {
       buttons |= pad.buttons;
       if (pad.lx !== 0) lx = pad.lx;
@@ -132,33 +132,39 @@ export function bindLiveInputControls(inputSab: SharedArrayBuffer, target: Docum
     writer.publish({ buttons, lx, ly, cx, cy });
   };
 
-  const onKeyDown = (ev: KeyboardEvent): void => {
-    if (isTypingTarget(ev.target)) return;
-    if (
-      KEY_BUTTON_MAP.has(ev.code) ||
-      ev.code.startsWith('Arrow') ||
-      ev.code === 'KeyW' ||
-      ev.code === 'KeyA' ||
-      ev.code === 'KeyS' ||
-      ev.code === 'KeyD'
-    ) {
-      ev.preventDefault();
-    }
-    heldKeys.add(ev.code);
-    computeAndPublish();
-  };
-
-  const onKeyUp = (ev: KeyboardEvent): void => {
-    heldKeys.delete(ev.code);
-    computeAndPublish();
-  };
-
-  const onBlur = (): void => {
-    heldKeys.clear();
+  const clearTouchAndSab = (): void => {
     touchButtons = 0;
     touchLx = 0;
     touchLy = 0;
     writer.clearOnBlurOrAttemptChange();
+  };
+
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (isSuppressed(ev.target)) return;
+    if (!isMappedGameCode(ev.code)) return;
+    ev.preventDefault();
+    tracker.keyDown(ev.code);
+    computeAndPublish();
+  };
+
+  const onKeyUp = (ev: KeyboardEvent): void => {
+    tracker.keyUp(ev.code);
+    if (isMappedGameCode(ev.code)) {
+      computeAndPublish();
+    }
+  };
+
+  const onBlur = (): void => {
+    tracker.handleBlur();
+    clearTouchAndSab();
+  };
+
+  const onVisibilityChange = (): void => {
+    const hidden = Boolean(target.hidden);
+    tracker.handleVisibilityChange(hidden);
+    if (hidden) {
+      clearTouchAndSab();
+    }
   };
 
   const pollLoop = (): void => {
@@ -168,6 +174,7 @@ export function bindLiveInputControls(inputSab: SharedArrayBuffer, target: Docum
 
   target.addEventListener('keydown', onKeyDown);
   target.addEventListener('keyup', onKeyUp);
+  target.addEventListener('visibilitychange', onVisibilityChange);
   globalThis.addEventListener('blur', onBlur);
   if (typeof globalThis.requestAnimationFrame === 'function') {
     rafId = globalThis.requestAnimationFrame(pollLoop);
@@ -190,8 +197,10 @@ export function bindLiveInputControls(inputSab: SharedArrayBuffer, target: Docum
       }
       target.removeEventListener('keydown', onKeyDown);
       target.removeEventListener('keyup', onKeyUp);
+      target.removeEventListener('visibilitychange', onVisibilityChange);
       globalThis.removeEventListener('blur', onBlur);
-      writer.clearOnBlurOrAttemptChange();
+      tracker.handleBlur();
+      clearTouchAndSab();
     },
   };
 }

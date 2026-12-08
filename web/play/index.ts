@@ -18,6 +18,7 @@ import { PlaySessionController } from './session-controller.ts';
 import { fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
+import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
 
 /** Dispatches the pinned recovery event for `waitId` through `shellBinder` when a deadline trips. */
 export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellWaitId): void {
@@ -325,8 +326,10 @@ export async function mountPlayV2Dom(
     }
   });
 
+  let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
   if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
+    viewportBinder = bindViewportDom({ doc, stage });
     liveEmulator = mountLiveEmulator({
       doc,
       stage,
@@ -338,6 +341,9 @@ export async function mountPlayV2Dom(
       soloRequested,
       onStatus: (msg) => {
         viewModel?.setStatusMessage(msg);
+      },
+      onCanvasReplaced: () => {
+        viewportBinder?.refresh();
       },
       onShellEvent: (event) => {
         shellBinder?.dispatch(event);
@@ -383,6 +389,7 @@ export async function mountPlayV2Dom(
       shellBinder.dispose();
       noticesBinder.dispose();
       liveEmulator?.dispose();
+      viewportBinder?.dispose();
       unbindDom();
       controller.close();
     },
