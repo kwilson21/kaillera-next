@@ -191,13 +191,22 @@ export function evaluateUploadScope(room: RoomDomain, check: UploadScopeCheck): 
   };
 }
 
-function memberOk(room: RoomDomain, role: 'host' | 'player' | 'spectator', slot: number): VerifyMemberResult {
+function memberOk(
+  room: RoomDomain,
+  role: 'host' | 'player' | 'spectator',
+  slot: number,
+  turnEligible: boolean,
+): VerifyMemberResult {
   const base: VerifyMemberResult = { ok: true, reason: null, role, slot, attemptId: room.attemptId };
-  return room.sfuProvider !== null ? { ...base, pinnedSfuProvider: room.sfuProvider } : base;
+  const withProvider = room.sfuProvider !== null ? { ...base, pinnedSfuProvider: room.sfuProvider } : base;
+  return turnEligible ? { ...withProvider, turnEligible: true } : withProvider;
 }
 
 export function evaluateRoomMember(room: RoomDomain, input: VerifyMemberInput): VerifyMemberResult {
   if (room.state === 'closed') return { ok: false, reason: 'Room is closed' };
+  const activeConnected = room.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
+  const canMintTurn =
+    room.state === 'playing' && activeConnected.length >= 2 && !activeConnected.some((s) => s.sfuOnlyPreferred);
   if (input.pid !== undefined && input.seatGeneration !== undefined) {
     if (input.tokenAttemptId !== undefined && input.tokenAttemptId !== 0 && input.tokenAttemptId !== room.attemptId) {
       return { ok: false, reason: 'Stale attempt token' };
@@ -206,13 +215,13 @@ export function evaluateRoomMember(room: RoomDomain, input: VerifyMemberInput): 
       (s) => s.pid === input.pid && s.seatGeneration === input.seatGeneration && s.sealedAtFrame === null,
     );
     if (!seat) return { ok: false, reason: 'Authenticated player does not hold an active seat' };
-    return memberOk(room, seat.slot === room.matchHostSlot ? 'host' : 'player', seat.slot);
+    return memberOk(room, seat.slot === room.matchHostSlot ? 'host' : 'player', seat.slot, canMintTurn);
   }
   if (input.spectatorPid !== undefined) {
     if (!room.spectators.has(input.spectatorPid)) {
       return { ok: false, reason: 'Not a member of this room' };
     }
-    return memberOk(room, 'spectator', 0);
+    return memberOk(room, 'spectator', 0, false);
   }
   return { ok: false, reason: 'Membership credentials required' };
 }
@@ -231,6 +240,7 @@ interface MutableVerifyMemberInput {
   tokenAttemptId?: number;
   spectatorPid?: string;
   forNewSfuSession?: boolean;
+  forSfuCredentials?: boolean;
 }
 
 export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, request: Request): Promise<Response> {
@@ -292,6 +302,7 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     if (d.tokenAttemptId !== undefined) input.tokenAttemptId = d.tokenAttemptId;
     if (d.spectatorPid !== undefined) input.spectatorPid = d.spectatorPid;
     if (d.forNewSfuSession !== undefined) input.forNewSfuSession = d.forNewSfuSession;
+    if (d.forSfuCredentials !== undefined) input.forSfuCredentials = d.forSfuCredentials;
     const res = await controller.verifyMember(input);
     return Response.json(res, { status: res.ok ? 200 : res.rateLimited ? 429 : 403 });
   }

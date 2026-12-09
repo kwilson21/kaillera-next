@@ -31,6 +31,7 @@ import {
 } from './http/worker-bindings.ts';
 import { parseStrictJson, validationErrorResponse } from './http/zod-middleware.ts';
 import type { IssueSfuGrantOptions } from './sfu/provider.ts';
+import { SfuCredentialLimiter } from './sfu/turn.ts';
 
 export { LobbyDO, LobbyDOController, RoomDO, RoomDOController, createLocalWorkerHarness, resetIsolateCachesForTest };
 export type {
@@ -71,6 +72,10 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   const uploadTokenTtlSec = deps.uploadTokenTtlSec ?? 900;
   const adminGuard = buildAdminGuard(deps);
   const uploadIdempotencyCache = deps.uploadIdempotencyCache ?? new Map<string, IssuedUploadRecord>();
+  const sfuCredentialLimiter = deps.sfuCredentialLimiter ?? new SfuCredentialLimiter();
+
+  const extractClientIp = (rawCfIp: string | undefined, rawXff: string | undefined): string =>
+    sanitizeUserText(rawCfIp ?? rawXff ?? 'unknown', 128) || 'unknown';
 
   const app = new Hono();
 
@@ -149,6 +154,10 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   });
 
   app.post('/api/v2/sfu/credentials', async (c) => {
+    const clientIp = extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
+    if (!sfuCredentialLimiter.allowCredentialRequest(clientIp, nowMs())) {
+      return c.json({ error: 'SFU credential issuance rate-limited' }, 429);
+    }
     const parsed = await parseStrictJson(c.req.raw, SfuCredentialsBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const body = parsed.data;
@@ -164,6 +173,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         pid: claims.pid,
         seatGeneration: claims.seatGeneration,
         tokenAttemptId: claims.attemptId,
+        forSfuCredentials: true,
       });
     } else if (body.spectatorPid !== undefined) {
       member = await deps.rooms.verifyMember(body.roomId, { spectatorPid: body.spectatorPid });
@@ -172,6 +182,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     }
 
     if (!member.ok || !member.role || member.slot === undefined || member.attemptId === undefined) {
+      if (member.rateLimited) return c.json({ error: member.reason ?? 'SFU credential issuance rate-limited' }, 429);
       if (member.reason === 'Room not found') return c.json({ error: member.reason }, 404);
       if (member.reason === 'Room is closed' || member.reason === 'Stale attempt token') {
         return c.json({ error: member.reason }, 409);
@@ -180,8 +191,11 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     }
 
     const effectivePreferredProvider = member.pinnedSfuProvider ?? body.preferredProvider;
+    const allowTurnMint = Boolean(member.turnEligible);
     const grantOpts: IssueSfuGrantOptions =
-      effectivePreferredProvider !== undefined ? { preferredProvider: effectivePreferredProvider, nowSec } : { nowSec };
+      effectivePreferredProvider !== undefined
+        ? { preferredProvider: effectivePreferredProvider, nowSec, allowTurnMint, clientIpKey: clientIp }
+        : { nowSec, allowTurnMint, clientIpKey: clientIp };
 
     try {
       const grant = await deps.sfuBroker.issueGrant(
@@ -199,9 +213,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   app.get('/api/v2/admin/rooms', async (c) => {
     const rawAuth = c.req.header('authorization') ?? null;
     const sanitizedAuth = rawAuth !== null ? sanitizeUserText(rawAuth, 512) : null;
-    const clientIp =
-      sanitizeUserText(c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? 'unknown', 128) ||
-      'unknown';
+    const clientIp = extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
     const verdict = await adminGuard.authorize(sanitizedAuth, clientIp, nowMs());
     if (verdict === 'locked') return c.json({ error: 'Admin access temporarily locked' }, 429);
     if (verdict === 'unauthorized') return c.json({ error: 'Unauthorized' }, 401);

@@ -95,6 +95,8 @@ export interface SfuBrokerConfig {
 export interface IssueSfuGrantOptions {
   readonly preferredProvider?: SfuProviderKind;
   readonly nowSec?: number;
+  readonly allowTurnMint?: boolean;
+  readonly clientIpKey?: string;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -241,15 +243,23 @@ export class SfuCredentialBroker {
     }
 
     if (req.role !== 'spectator' && this.turnBroker?.hasIceConfig()) {
-      try {
-        const turnNowMs =
-          opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
-        const iceServers = await this.turnBroker.getIceServers(`${req.roomId}:${req.slot}`, turnNowMs);
-        if (iceServers.length > 0) {
-          return { ...grant, iceServers };
+      if (opts.allowTurnMint === true) {
+        try {
+          const turnNowMs =
+            opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
+          const iceServers = await this.turnBroker.getIceServers(
+            `${req.roomId}:${req.slot}`,
+            turnNowMs,
+            opts.clientIpKey,
+          );
+          if (iceServers.length > 0) return { ...grant, iceServers };
+        } catch {
+          const fallback = this.turnBroker.getStunFallback();
+          if (fallback.length > 0) return { ...grant, iceServers: fallback };
         }
-      } catch {
-        // Fail open: TURN/ICE mint errors or timeouts must never block SFU grant issuance.
+      } else {
+        const fallback = this.turnBroker.getStunFallback();
+        if (fallback.length > 0) return { ...grant, iceServers: fallback };
       }
     }
     return grant;

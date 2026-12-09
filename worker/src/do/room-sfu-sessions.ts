@@ -15,6 +15,9 @@ import {
 export const SFU_SESSION_REPLACE_COOLDOWN_MS = 2_000;
 export const SFU_SESSION_MAX_PER_WINDOW = 4;
 export const SFU_SESSION_WINDOW_MS = 30_000;
+export const SFU_CREDENTIAL_SEAT_MAX_PER_WINDOW = 6;
+export const SFU_CREDENTIAL_SEAT_WINDOW_MS = 60_000;
+const CREDENTIAL_RATE_KEY_OFFSET = 100;
 export type { RegisterSfuSessionResult };
 
 const CF_SCOPED_SESSION_PATH_REGEX =
@@ -101,22 +104,28 @@ export function applySfuVerifyRateLimit(
   input: VerifyMemberInput,
   nowMs: number,
 ): VerifyMemberResult {
-  if (
-    !res.ok ||
-    !input.forNewSfuSession ||
-    res.slot === undefined ||
-    !input.pid ||
-    input.seatGeneration === undefined
-  ) {
-    return res;
+  if (!res.ok || res.slot === undefined) return res;
+  if (input.forNewSfuSession) {
+    if (!input.pid || input.seatGeneration === undefined) return res;
+    const limit = checkSfuSessionRateLimit(
+      sessions,
+      rateLog,
+      { slot: res.slot, pid: input.pid, seatGeneration: input.seatGeneration },
+      nowMs,
+    );
+    return limit.ok ? res : { ok: false, reason: limit.reason, rateLimited: true };
   }
-  const limit = checkSfuSessionRateLimit(
-    sessions,
-    rateLog,
-    { slot: res.slot, pid: input.pid, seatGeneration: input.seatGeneration },
-    nowMs,
-  );
-  return limit.ok ? res : { ok: false, reason: limit.reason, rateLimited: true };
+  if (input.forSfuCredentials) {
+    const key = CREDENTIAL_RATE_KEY_OFFSET + res.slot;
+    const fresh = (rateLog.get(key) ?? []).filter((ts) => nowMs - ts < SFU_CREDENTIAL_SEAT_WINDOW_MS);
+    if (fresh.length >= SFU_CREDENTIAL_SEAT_MAX_PER_WINDOW) {
+      rateLog.set(key, fresh);
+      return { ok: false, reason: 'SFU credential issuance rate-limited', rateLimited: true };
+    }
+    fresh.push(nowMs);
+    rateLog.set(key, fresh);
+  }
+  return res;
 }
 
 /** Persist a room-scoped SFU session row into SQLite and mirror it in memory, evicting prior sessions for the seat. */

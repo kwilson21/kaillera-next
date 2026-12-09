@@ -7,11 +7,15 @@ export interface IceServerConfig {
 }
 
 export const DEFAULT_TURN_ENDPOINT = 'https://rtc.live.cloudflare.com/v1';
-export const DEFAULT_TURN_TTL_SEC = 3600;
+export const DEFAULT_TURN_TTL_SEC = 600;
 export const DEFAULT_TURN_MINT_TIMEOUT_MS = 5_000;
 export const DEFAULT_TURN_CACHE_MAX_TTL_SEC = 300;
 export const MAX_TURN_CACHE_ENTRIES = 256;
 export const MAX_ICE_SERVERS = 8;
+export const SFU_CREDENTIAL_IP_MAX_PER_WINDOW = 12;
+export const TURN_MINT_IP_MAX_PER_WINDOW = 4;
+export const TURN_LIMITER_WINDOW_MS = 60_000;
+export const MAX_LIMITER_IPS = 512;
 
 const ICE_URL_RE = /^(?:stun|turn|turns):[^\s]+$/i;
 const STUN_ONLY_URL_RE = /^stun:[^\s]+$/i;
@@ -35,6 +39,50 @@ export interface TurnBrokerConfig {
   readonly timeoutMs?: number | undefined;
   readonly nowMs?: (() => number) | undefined;
   readonly fetchFn?: typeof fetch | undefined;
+  readonly ipLimiter?: SfuCredentialLimiter | undefined;
+}
+
+/** Bounded per-IP sliding-window limiter for SFU credentials and metered TURN mints. */
+export class SfuCredentialLimiter {
+  private readonly credentialLog = new Map<string, number[]>();
+  private readonly turnLog = new Map<string, number[]>();
+
+  allowCredentialRequest(ip: string, nowMs: number = Date.now()): boolean {
+    return this.recordAttempt(this.credentialLog, ip, SFU_CREDENTIAL_IP_MAX_PER_WINDOW, nowMs);
+  }
+
+  allowTurnMint(ip: string, nowMs: number = Date.now()): boolean {
+    return this.recordAttempt(this.turnLog, ip, TURN_MINT_IP_MAX_PER_WINDOW, nowMs);
+  }
+
+  reset(): void {
+    this.credentialLog.clear();
+    this.turnLog.clear();
+  }
+
+  private recordAttempt(map: Map<string, number[]>, ip: string, max: number, nowMs: number): boolean {
+    const existing = map.get(ip);
+    const fresh = existing ? existing.filter((ts) => nowMs - ts < TURN_LIMITER_WINDOW_MS) : [];
+    if (fresh.length >= max) {
+      map.delete(ip);
+      map.set(ip, fresh);
+      return false;
+    }
+    if (existing) map.delete(ip);
+    else if (map.size >= MAX_LIMITER_IPS) {
+      for (const [k, stamps] of map.entries()) {
+        if (stamps.every((ts) => nowMs - ts >= TURN_LIMITER_WINDOW_MS)) map.delete(k);
+      }
+      while (map.size >= MAX_LIMITER_IPS) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+    }
+    fresh.push(nowMs);
+    map.set(ip, fresh);
+    return true;
+  }
 }
 
 interface CachedTurnEntry {
@@ -82,7 +130,9 @@ export class TurnCredentialBroker {
   private readonly cacheTtlMs: number;
   private readonly nowMsFn: () => number;
   private readonly fetchFn: typeof fetch;
+  private readonly ipLimiter: SfuCredentialLimiter;
   private readonly cache = new Map<string, CachedTurnEntry>();
+  private readonly inFlightMints = new Map<string, Promise<readonly IceServerConfig[]>>();
 
   constructor(cfg: TurnBrokerConfig) {
     const rawEndpoint = cfg.cfTurnEndpoint?.trim();
@@ -103,6 +153,7 @@ export class TurnCredentialBroker {
     this.cacheTtlMs = Math.max(0, cacheTtlSec) * 1000;
     this.nowMsFn = cfg.nowMs ?? (() => Date.now());
     this.fetchFn = cfg.fetchFn ?? ((input, init) => fetch(input, init));
+    this.ipLimiter = cfg.ipLimiter ?? new SfuCredentialLimiter();
   }
 
   hasIceConfig(): boolean {
@@ -113,14 +164,20 @@ export class TurnCredentialBroker {
     return this.cfTurnKeyId !== null && this.cfTurnApiToken !== null;
   }
 
+  getStunFallback(): readonly IceServerConfig[] {
+    return this.stunFallback;
+  }
+
   getCacheSize(): number {
     return this.cache.size;
   }
 
-  async getIceServers(customIdentifier: string, nowMs: number = this.nowMsFn()): Promise<readonly IceServerConfig[]> {
-    if (!this.isTurnConfigured()) {
-      return this.stunFallback;
-    }
+  async getIceServers(
+    customIdentifier: string,
+    nowMs: number = this.nowMsFn(),
+    clientKey?: string,
+  ): Promise<readonly IceServerConfig[]> {
+    if (!this.isTurnConfigured()) return this.stunFallback;
 
     const cached = this.cache.get(customIdentifier);
     if (cached) {
@@ -132,11 +189,26 @@ export class TurnCredentialBroker {
       this.cache.delete(customIdentifier);
     }
 
-    const minted = await this.mintFromCloudflareTurn(customIdentifier);
-    if (this.cacheTtlMs > 0 && minted.length > 0) {
-      this.storeInCache(customIdentifier, minted, nowMs + this.cacheTtlMs, nowMs);
+    const inflight = this.inFlightMints.get(customIdentifier);
+    if (inflight) return inflight;
+
+    if (clientKey && !this.ipLimiter.allowTurnMint(clientKey, nowMs)) {
+      return this.stunFallback;
     }
-    return minted;
+
+    const mintPromise = (async () => {
+      try {
+        const minted = await this.mintFromCloudflareTurn(customIdentifier);
+        if (this.cacheTtlMs > 0 && minted.length > 0) {
+          this.storeInCache(customIdentifier, minted, nowMs + this.cacheTtlMs, nowMs);
+        }
+        return minted;
+      } finally {
+        this.inFlightMints.delete(customIdentifier);
+      }
+    })();
+    this.inFlightMints.set(customIdentifier, mintPromise);
+    return mintPromise;
   }
 
   private storeInCache(key: string, iceServers: readonly IceServerConfig[], expiresAtMs: number, nowMs: number): void {
