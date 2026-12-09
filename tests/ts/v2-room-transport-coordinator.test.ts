@@ -856,6 +856,34 @@ describe('RoomTransportCoordinator ICE refresh (Stage 2 S7)', () => {
     assert.deepEqual(a.iceArgs.at(-1), [{ urls: 'turns:b.example:5349', username: 'u2', credential: 'c2' }]);
   });
 
+  it('preserves refreshed TURN ICE when updateIceServers arrives before onSfuConnected, then resets on disconnect', () => {
+    const clock = { ms: 1_000 };
+    const p = makePeer(0, clock);
+    const stunOnly: IceServerLike[] = [{ urls: 'stun:stun.example:3478' }];
+    p.sfu.connected = false;
+    p.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
+    assert.equal(p.pcs.length, 0);
+
+    // /api/v2/sfu/ice completes while transport.attachAndConnect is still in flight
+    p.coord.updateIceServers(turnA, clock.ms + 1);
+    p.sfu.connected = true;
+    p.coord.onSfuConnected(stunOnly, clock.ms + 2);
+
+    assert.equal(p.pcs.length, 1);
+    assert.deepEqual(p.coord.getAdapterIceServers(), turnA);
+    assert.deepEqual(p.iceArgs.at(-1), [
+      { urls: ['turn:a.example:3478?transport=udp'], username: 'u', credential: 'c' },
+    ]);
+
+    // Disconnect clears the stale refresh flag so a fresh SFU session adopts its new grant cleanly
+    p.sfu.connected = false;
+    p.coord.onSfuDisconnected();
+    p.sfu.connected = true;
+    p.coord.onSfuConnected(stunOnly, clock.ms + 3);
+    assert.deepEqual(p.coord.getAdapterIceServers(), stunOnly);
+    assert.deepEqual(p.iceArgs.at(-1), [{ urls: 'stun:stun.example:3478' }]);
+  });
+
   it('detects a real CfRealtimeAdapter as a monitored control buffer', () => {
     const clock = { ms: 1_000 };
     const coord = makePeer(0, clock).coord;

@@ -143,6 +143,7 @@ export class RoomTransportCoordinator implements TransportAdapter {
   private view: RoomView | null = null;
   private localPid: string | null = null;
   private iceServers: readonly IceServerLike[] = [];
+  private hasRefreshedIce = false;
   private controller: DirectPathController | null = null;
   private controllerKey: string | null = null;
   private unsubDirectInputs: (() => void) | null = null;
@@ -210,11 +211,12 @@ export class RoomTransportCoordinator implements TransportAdapter {
   }
 
   onSfuConnected(iceServers?: readonly IceServerLike[], nowMs: number = this.nowMsFn()): void {
-    if (iceServers) this.iceServers = iceServers;
+    if (iceServers && !this.hasRefreshedIce) this.iceServers = iceServers;
     this.reconcile(nowMs);
   }
 
   onSfuDisconnected(): void {
+    this.hasRefreshedIce = false;
     this.dropController();
   }
 
@@ -223,7 +225,9 @@ export class RoomTransportCoordinator implements TransportAdapter {
    * controller is rebuilt so the next probe uses the new servers. Identical servers are a no-op.
    */
   updateIceServers(servers: readonly IceServerLike[], nowMs: number = this.nowMsFn()): void {
-    if (this.closed || sameIceServers(this.iceServers, servers)) return;
+    if (this.closed) return;
+    this.hasRefreshedIce = true;
+    if (sameIceServers(this.iceServers, servers)) return;
     this.iceServers = servers;
     if (!this.controller) return;
     if (this.controller.getState().phase === 'direct-connected') {
