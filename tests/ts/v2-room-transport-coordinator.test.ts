@@ -43,7 +43,7 @@ interface SeatSpec {
 
 function makeView(
   seats: readonly (SeatSpec | null)[],
-  opts: { readonly attemptId?: number; readonly romSha256?: string | null } = {},
+  opts: { readonly attemptId?: number; readonly romSha256?: string | null; readonly spectatorCount?: number } = {},
 ): RoomView {
   return {
     roomId: 'RM01',
@@ -60,7 +60,7 @@ function makeView(
     gameId: 'ssb64',
     romSha256: opts.romSha256 ?? null,
     sessionSaveHash: null,
-    spectatorCount: 0,
+    spectatorCount: opts.spectatorCount ?? 0,
     state: 'playing',
     seats: [0, 1, 2, 3].map((slot) => {
       const s = seats[slot] ?? null;
@@ -766,9 +766,11 @@ describe('ControlTransferManager review fixes (Stage 2 S7)', () => {
 
 class DeferredLiveKitRoom implements LiveKitRoomLike {
   readonly pending: Array<() => void> = [];
+  readonly published: Array<LiveKitPublishOptions> = [];
   async connect(): Promise<void> {}
   async disconnect(): Promise<void> {}
-  publishData(_payload: Uint8Array<ArrayBuffer>, _options: LiveKitPublishOptions): Promise<void> {
+  publishData(_payload: Uint8Array<ArrayBuffer>, options: LiveKitPublishOptions): Promise<void> {
+    this.published.push(options);
     return new Promise<void>((resolve) => this.pending.push(resolve));
   }
   onDataReceived(_h: LiveKitDataHandler): () => void {
@@ -1066,5 +1068,93 @@ describe('RoomTransportCoordinator early-signal & initiator-first recovery (PRRT
     b.pcs[1]!.ondatachannel?.({ channel: dc1 });
     a.pcs[0]!.createdDc!.openPair(dc1);
     assert.deepEqual([a.coord.getActivePath(), b.coord.getActivePath()], ['direct-1v1', 'direct-1v1']);
+  });
+
+  it('propagates initial TURN ICE via onSfuConnected to an already-started probing PC (PRRT_kwDORqx_Dc7B_1Hh)', () => {
+    const clock = { ms: 1_000 };
+    const p = makePeer(0, clock);
+    const turnInit: IceServerLike[] = [{ urls: 'turns:init.example:5349', username: 'u', credential: 'c' }];
+
+    // SFU connection transitions connected while attachAndConnect is still syncing remote peers,
+    // so reconcile() starts the probing PC before onSfuConnected(turnInit) runs.
+    p.sfu.connected = true;
+    p.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
+    assert.deepEqual([p.pcs.length, p.pcs[0]!.configs.length], [1, 0]);
+
+    p.coord.onSfuConnected(turnInit, clock.ms + 5);
+    assert.deepEqual([p.pcs.length, p.pcs[0]!.closed], [1, false]);
+    assert.deepEqual(p.pcs[0]!.configs, [[{ urls: 'turns:init.example:5349', username: 'u', credential: 'c' }]]);
+    assert.deepEqual(p.coord.getAdapterIceServers(), turnInit);
+  });
+
+  it('gates direct probing on zero spectators and restricts LiveKit rtc-signal to destinationIdentities (PRRT_kwDORqx_Dc7B_8W0)', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    assert.equal(planDirectPath(makeView([P0, P1], { spectatorCount: 1 }), 'p0'), null);
+
+    // Zero PCs & zero rtc-signal emitted when spectator is already present.
+    a.coord.syncRoomView(makeView([P0, P1], { spectatorCount: 1 }), 'p0', clock.ms);
+    await flush();
+    assert.deepEqual([a.pcs.length, a.sfu.sentControls.length], [0, 0]);
+
+    // Spectator joins mid-direct-match: direct path tears down immediately to protect player IPs.
+    await promote(a, b, makeView([P0, P1], { spectatorCount: 0 }), clock);
+    assert.equal(a.coord.getActivePath(), 'direct-1v1');
+    a.coord.syncRoomView(makeView([P0, P1], { spectatorCount: 1 }), 'p0', clock.ms + 10);
+    assert.deepEqual([a.coord.getActivePath(), a.pcs[0]!.closed, a.coord.getDirectState()], ['sfu', true, null]);
+
+    // LiveKitAdapter routes targeted rtc-signal strictly to `<roomId>:<attemptId>:<slot>:player` and fails closed without a valid JWT sub.
+    const lkJwt = (sub: string) => {
+      const b64url = (v: Record<string, string>) => Buffer.from(JSON.stringify(v)).toString('base64url');
+      return `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({ sub })}.sig`;
+    };
+    const room = new DeferredLiveKitRoom();
+    const lk = new LiveKitAdapter({ localSlot: 0, loadLiveKit: async () => ({ createRoom: () => room }) });
+    await lk.connect({
+      provider: 'livekit',
+      endpointUrl: 'wss://lk.example.test',
+      sessionId: 'lk-s1',
+      token: lkJwt('RM01:2:0:player'),
+      role: 'player',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    lk.sendControl(
+      {
+        type: 'rtc-signal',
+        attemptId: 2,
+        epoch: 1,
+        probeGeneration: 1,
+        fromSlot: 0,
+        targetSlot: 1,
+        signal: { kind: 'offer', sdp: 'v=0' },
+      },
+      1,
+    );
+    assert.deepEqual(room.published.at(-1)?.destinationIdentities, ['RM01:2:1:player']);
+
+    // Without a valid identity prefix, raw rtc-signal MUST NOT broadcast untargeted (fail closed).
+    const badRoom = new DeferredLiveKitRoom();
+    const badLk = new LiveKitAdapter({ localSlot: 0, loadLiveKit: async () => ({ createRoom: () => badRoom }) });
+    await badLk.connect({
+      provider: 'livekit',
+      endpointUrl: 'wss://lk.example.test',
+      sessionId: 'lk-bad',
+      token: 'opaque-non-jwt-token',
+      role: 'player',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    badLk.sendControl(
+      {
+        type: 'rtc-signal',
+        attemptId: 2,
+        epoch: 1,
+        probeGeneration: 1,
+        fromSlot: 0,
+        targetSlot: 1,
+        signal: { kind: 'offer', sdp: 'v=0' },
+      },
+      1,
+    );
+    assert.equal(badRoom.published.length, 0);
   });
 });

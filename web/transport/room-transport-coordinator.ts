@@ -55,11 +55,11 @@ export interface RoomTransportCoordinatorOptions {
 
 /**
  * Pure D7/D8 gate: a direct 1v1 plan exists only when the local user holds an unsealed seat, exactly two
- * connected unsealed players are active, and neither prefers SFU-only. `epoch` is derived from the shared
- * `seatGeneration`s so both peers compute identical signalling metadata.
+ * connected unsealed players are active, no spectator is subscribed (prevents IP disclosure over shared SFU
+ * control channels), and neither prefers SFU-only.
  */
 export function planDirectPath(view: RoomView | null, localPid: string | null): DirectPlan | null {
-  if (!view || localPid === null) return null;
+  if (!view || localPid === null || view.spectatorCount > 0) return null;
   const active = view.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
   const local = active.find((s) => s.pid === localPid);
   const remote = active.find((s) => s !== local);
@@ -221,7 +221,17 @@ export class RoomTransportCoordinator implements TransportAdapter {
   }
 
   onSfuConnected(iceServers?: readonly IceServerLike[], nowMs: number = this.nowMsFn()): void {
-    if (iceServers && !this.hasRefreshedIce) this.iceServers = iceServers;
+    if (iceServers && !this.hasRefreshedIce && !sameIceServers(this.iceServers, iceServers)) {
+      this.iceServers = iceServers;
+      if (this.controller) {
+        const phase = this.controller.getState().phase;
+        if (phase === 'direct-connected' || phase === 'direct-probing') {
+          this.controller.updateIceServers(toRtcIceServers(iceServers));
+        } else {
+          this.dropController();
+        }
+      }
+    }
     this.reconcile(nowMs);
   }
 
