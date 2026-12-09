@@ -18,7 +18,8 @@ import { createRoomConnectGuards } from './room-connect-guards.ts';
 import { mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
-import { createTurnIceRefresher, DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
+import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
+import { createTurnIceRefresher } from './turn-ice-refresher.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
@@ -162,7 +163,6 @@ export async function mountPlayV2Dom(
     const now = Date.now();
     if (lastSfuAttempt && lastSfuAttempt.slot === assignedSlot && now - lastSfuAttempt.atMs < 2_000) return;
     lastSfuAttempt = { slot: assignedSlot, atMs: now };
-
     connectedSlot = assignedSlot;
     void (async () => {
       try {
@@ -182,7 +182,7 @@ export async function mountPlayV2Dom(
                 timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
               },
         );
-        turnIceRefresher.noteInitialIceServers(view.attemptId, rawCreds.iceServers);
+        turnIceRefresher.noteInitialIceServers(view.attemptId, rawCreds.iceServers, rawCreds.iceServersTtlSec);
         const creds =
           rawCreds.provider === 'cloudflare-realtime' && reconnectToken
             ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }

@@ -23,6 +23,7 @@ export interface SfuSessionCredentials {
   readonly role: 'player' | 'watcher';
   readonly expiresAtMs: number;
   readonly iceServers?: readonly IceServerConfig[];
+  readonly iceServersTtlSec?: number;
 }
 
 export interface SfuDiagnostics {

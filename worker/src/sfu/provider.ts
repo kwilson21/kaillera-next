@@ -1,7 +1,7 @@
 import { z } from '../../../shared/zod-jitless.ts';
-import { TurnCredentialBroker, type IceServerConfig } from './turn.ts';
+import { TurnCredentialBroker, type IceServerConfig, type IceServersWithTtlResult } from './turn.ts';
 
-export type { IceServerConfig };
+export type { IceServerConfig, IceServersWithTtlResult };
 
 /**
  * D7 & D8 Server-Side SFU Session Adapter (Cloudflare Realtime SFU + OpenOrange LiveKit).
@@ -19,6 +19,7 @@ export interface SfuSessionGrant {
   readonly endpointUrl: string;
   readonly token: string;
   readonly iceServers?: readonly IceServerConfig[];
+  readonly iceServersTtlSec?: number;
 }
 
 export interface SfuRoleRequest {
@@ -221,16 +222,20 @@ export class SfuCredentialBroker {
     return Boolean(this.livekitIssuer || (this.livekitEndpoint && this.livekitApiKey && this.livekitApiSecret));
   }
 
-  async issueIceServers(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<readonly IceServerConfig[]> {
-    if (req.role === 'spectator' || !this.turnBroker?.hasIceConfig()) return [];
-    if (opts.allowTurnMint !== true) return this.turnBroker.getStunFallback();
+  async issueIceServersWithTtl(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<IceServersWithTtlResult> {
+    if (req.role === 'spectator' || !this.turnBroker?.hasIceConfig()) return { iceServers: [] };
+    if (opts.allowTurnMint !== true) return { iceServers: this.turnBroker.getStunFallback() };
     try {
       const turnNowMs =
         opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
-      return await this.turnBroker.getIceServers(`${req.roomId}:${req.slot}`, turnNowMs, opts.clientIpKey);
+      return await this.turnBroker.getIceServersWithTtl(`${req.roomId}:${req.slot}`, turnNowMs, opts.clientIpKey);
     } catch {
-      return this.turnBroker.getStunFallback();
+      return { iceServers: this.turnBroker.getStunFallback() };
     }
+  }
+
+  async issueIceServers(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<readonly IceServerConfig[]> {
+    return (await this.issueIceServersWithTtl(req, opts)).iceServers;
   }
 
   async issueGrant(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<SfuSessionGrant> {
@@ -254,8 +259,11 @@ export class SfuCredentialBroker {
       }
     }
 
-    const iceServers = await this.issueIceServers(req, opts);
-    return iceServers.length > 0 ? { ...grant, iceServers } : grant;
+    const ice = await this.issueIceServersWithTtl(req, opts);
+    if (ice.iceServers.length === 0) return grant;
+    return ice.ttlSec !== undefined
+      ? { ...grant, iceServers: ice.iceServers, iceServersTtlSec: ice.ttlSec }
+      : { ...grant, iceServers: ice.iceServers };
   }
 
   private async issueCloudflareRealtime(

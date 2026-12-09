@@ -85,9 +85,15 @@ export class SfuCredentialLimiter {
   }
 }
 
+export interface IceServersWithTtlResult {
+  readonly iceServers: readonly IceServerConfig[];
+  readonly ttlSec?: number;
+}
+
 interface CachedTurnEntry {
   readonly iceServers: readonly IceServerConfig[];
   readonly expiresAtMs: number;
+  readonly credentialExpiresAtMs: number;
 }
 
 interface MutableIceServerConfig {
@@ -132,7 +138,7 @@ export class TurnCredentialBroker {
   private readonly fetchFn: typeof fetch;
   private readonly ipLimiter: SfuCredentialLimiter;
   private readonly cache = new Map<string, CachedTurnEntry>();
-  private readonly inFlightMints = new Map<string, Promise<readonly IceServerConfig[]>>();
+  private readonly inFlightMints = new Map<string, Promise<IceServersWithTtlResult>>();
 
   constructor(cfg: TurnBrokerConfig) {
     const rawEndpoint = cfg.cfTurnEndpoint?.trim();
@@ -172,19 +178,20 @@ export class TurnCredentialBroker {
     return this.cache.size;
   }
 
-  async getIceServers(
+  async getIceServersWithTtl(
     customIdentifier: string,
     nowMs: number = this.nowMsFn(),
     clientKey?: string,
-  ): Promise<readonly IceServerConfig[]> {
-    if (!this.isTurnConfigured()) return this.stunFallback;
+  ): Promise<IceServersWithTtlResult> {
+    if (!this.isTurnConfigured()) return { iceServers: this.stunFallback };
 
     const cached = this.cache.get(customIdentifier);
     if (cached) {
       if (nowMs < cached.expiresAtMs) {
         this.cache.delete(customIdentifier);
         this.cache.set(customIdentifier, cached);
-        return cached.iceServers;
+        const ttlSec = Math.max(1, Math.floor((cached.credentialExpiresAtMs - nowMs) / 1000));
+        return { iceServers: cached.iceServers, ttlSec };
       }
       this.cache.delete(customIdentifier);
     }
@@ -193,16 +200,18 @@ export class TurnCredentialBroker {
     if (inflight) return inflight;
 
     if (clientKey && !this.ipLimiter.allowTurnMint(clientKey, nowMs)) {
-      return this.stunFallback;
+      return { iceServers: this.stunFallback };
     }
 
-    const mintPromise = (async () => {
+    const mintPromise = (async (): Promise<IceServersWithTtlResult> => {
       try {
         const minted = await this.mintFromCloudflareTurn(customIdentifier);
-        if (this.cacheTtlMs > 0 && minted.length > 0) {
-          this.storeInCache(customIdentifier, minted, nowMs + this.cacheTtlMs, nowMs);
+        if (minted.length === 0) return { iceServers: minted };
+        const credentialExpiresAtMs = nowMs + this.ttlSec * 1000;
+        if (this.cacheTtlMs > 0) {
+          this.storeInCache(customIdentifier, minted, nowMs + this.cacheTtlMs, credentialExpiresAtMs, nowMs);
         }
-        return minted;
+        return { iceServers: minted, ttlSec: Math.max(1, this.ttlSec) };
       } finally {
         this.inFlightMints.delete(customIdentifier);
       }
@@ -211,7 +220,21 @@ export class TurnCredentialBroker {
     return mintPromise;
   }
 
-  private storeInCache(key: string, iceServers: readonly IceServerConfig[], expiresAtMs: number, nowMs: number): void {
+  async getIceServers(
+    customIdentifier: string,
+    nowMs: number = this.nowMsFn(),
+    clientKey?: string,
+  ): Promise<readonly IceServerConfig[]> {
+    return (await this.getIceServersWithTtl(customIdentifier, nowMs, clientKey)).iceServers;
+  }
+
+  private storeInCache(
+    key: string,
+    iceServers: readonly IceServerConfig[],
+    expiresAtMs: number,
+    credentialExpiresAtMs: number,
+    nowMs: number,
+  ): void {
     this.cache.delete(key);
     if (this.cache.size >= MAX_TURN_CACHE_ENTRIES) {
       for (const [entryKey, entryVal] of this.cache.entries()) {
@@ -225,7 +248,7 @@ export class TurnCredentialBroker {
         this.cache.delete(oldestKey);
       }
     }
-    this.cache.set(key, { iceServers, expiresAtMs });
+    this.cache.set(key, { iceServers, expiresAtMs, credentialExpiresAtMs });
   }
 
   private async mintFromCloudflareTurn(customIdentifier: string): Promise<readonly IceServerConfig[]> {

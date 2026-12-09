@@ -24,32 +24,68 @@ const SfuGrantResponseSchema = z
     endpointUrl: z.string().min(1),
     token: z.string().min(1),
     iceServers: z.array(IceServerEntrySchema).max(8).optional(),
+    iceServersTtlSec: z.number().int().min(1).max(86_400).optional(),
   })
   .strict();
 
-const SfuIceResponseSchema = z.object({ iceServers: z.array(IceServerEntrySchema).max(8) }).strict();
+const SfuIceResponseSchema = z
+  .object({ iceServers: z.array(IceServerEntrySchema).max(8), ttlSec: z.number().int().min(1).max(86_400).optional() })
+  .strict();
 
-interface SfuCredsRequestPayload {
+interface SfuCredsReq {
   readonly roomId: string;
   readonly preferredProvider: SfuProviderKind;
   reconnectToken?: string;
   spectatorPid?: string;
 }
-interface SfuIceRequestPayload {
+
+interface SfuIceReq {
   readonly roomId: string;
   readonly reconnectToken: string;
 }
-interface MutableIceServerConfig {
+
+interface MutableIce {
   urls: string | readonly string[];
   username?: string;
   credential?: string;
 }
 
+interface MutableCreds {
+  readonly provider: SfuProviderKind;
+  readonly endpointUrl: string;
+  readonly sessionId: string;
+  readonly token: string;
+  readonly role: 'player' | 'watcher';
+  readonly expiresAtMs: number;
+  iceServers?: readonly IceServerConfig[];
+  iceServersTtlSec?: number;
+}
+
+export interface FetchTurnIceResult {
+  readonly iceServers: readonly IceServerConfig[];
+  readonly ttlSec?: number;
+}
+
 export const DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS = 10_000;
+export const DEFAULT_TURN_RENEW_TTL_SEC = 600;
+export const MIN_TURN_RENEW_DELAY_MS = 30_000;
+export const TURN_RENEW_POLL_INTERVAL_MS = 15_000;
+export const TURN_RENEW_ERROR_BACKOFF_MS = 60_000;
+export const MAX_TURN_RENEW_FAILURES = 3;
+
+export function computeTurnRenewDelayMs(ttlSec?: number): number {
+  return Math.max(MIN_TURN_RENEW_DELAY_MS, Math.floor((ttlSec ?? DEFAULT_TURN_RENEW_TTL_SEC) * 750));
+}
+
+export function hasTurnUrl(servers?: readonly IceServerConfig[]): boolean {
+  return Boolean(
+    servers?.some((s) => (typeof s.urls === 'string' ? [s.urls] : s.urls).some((u) => TURN_URL_RE.test(u))),
+  );
+}
 
 function normalizeIceServers(rawServers: readonly z.infer<typeof IceServerEntrySchema>[]): IceServerConfig[] {
   return rawServers.map((s) => {
-    const entry: MutableIceServerConfig = { urls: s.urls };
+    const entry: MutableIce = { urls: s.urls };
     if (s.username !== undefined) entry.username = s.username;
     if (s.credential !== undefined) entry.credential = s.credential;
     return entry;
@@ -59,7 +95,7 @@ function normalizeIceServers(rawServers: readonly z.infer<typeof IceServerEntryS
 async function postJsonWithTimeout<T>(
   fetchImpl: typeof fetch,
   url: string,
-  payload: SfuCredsRequestPayload | SfuIceRequestPayload,
+  payload: SfuCredsReq | SfuIceReq,
   schema: z.ZodType<T>,
   label: string,
   rawTimeout?: number,
@@ -81,7 +117,6 @@ async function postJsonWithTimeout<T>(
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-
   try {
     const fetchPromise = fetchImpl(url, {
       method: 'POST',
@@ -110,10 +145,9 @@ export async function fetchSfuCredentials(
     readonly timeoutMs?: number;
   },
 ): Promise<SfuSessionCredentials> {
-  const payload: SfuCredsRequestPayload = { roomId: params.roomId, preferredProvider: params.provider };
+  const payload: SfuCredsReq = { roomId: params.roomId, preferredProvider: params.provider };
   if (params.reconnectToken !== undefined) payload.reconnectToken = params.reconnectToken;
   else if (params.spectatorPid !== undefined) payload.spectatorPid = params.spectatorPid;
-
   const grant = await postJsonWithTimeout(
     fetchImpl,
     '/api/v2/sfu/credentials',
@@ -122,7 +156,7 @@ export async function fetchSfuCredentials(
     'SFU credential request',
     params.timeoutMs,
   );
-  const creds: SfuSessionCredentials = {
+  const creds: MutableCreds = {
     provider: grant.provider,
     endpointUrl: grant.endpointUrl,
     sessionId: `${grant.roomId}:${grant.attemptId}`,
@@ -130,23 +164,21 @@ export async function fetchSfuCredentials(
     role: grant.canSendInputs ? 'player' : 'watcher',
     expiresAtMs: Date.now() + 3_600_000,
   };
-  if (grant.iceServers && grant.iceServers.length > 0) {
-    return { ...creds, iceServers: normalizeIceServers(grant.iceServers) };
-  }
+  if (grant.iceServers && grant.iceServers.length > 0) creds.iceServers = normalizeIceServers(grant.iceServers);
+  if (grant.iceServersTtlSec !== undefined) creds.iceServersTtlSec = grant.iceServersTtlSec;
   return creds;
 }
 
 export function isRoomTurnEligible(view: RoomView, localPid: string): boolean {
   if (view.state !== 'playing') return false;
-  const activeConnected = view.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
-  if (activeConnected.length < 2 || activeConnected.some((s) => s.sfuOnlyPreferred)) return false;
-  return activeConnected.some((s) => s.pid === localPid);
+  const active = view.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
+  return active.length >= 2 && !active.some((s) => s.sfuOnlyPreferred) && active.some((s) => s.pid === localPid);
 }
 
-export async function fetchTurnIceServers(
+export async function fetchTurnIceServersWithTtl(
   fetchImpl: typeof fetch,
   params: { readonly roomId: string; readonly reconnectToken: string; readonly timeoutMs?: number | undefined },
-): Promise<readonly IceServerConfig[]> {
+): Promise<FetchTurnIceResult> {
   const parsed = await postJsonWithTimeout(
     fetchImpl,
     '/api/v2/sfu/ice',
@@ -155,55 +187,13 @@ export async function fetchTurnIceServers(
     'SFU ICE refresh request',
     params.timeoutMs,
   );
-  return parsed.iceServers.length > 0 ? normalizeIceServers(parsed.iceServers) : [];
+  const iceServers = parsed.iceServers.length > 0 ? normalizeIceServers(parsed.iceServers) : [];
+  return parsed.ttlSec !== undefined ? { iceServers, ttlSec: parsed.ttlSec } : { iceServers };
 }
 
-export interface TurnIceRefresher {
-  noteInitialIceServers(attemptId: number, iceServers?: readonly IceServerConfig[]): void;
-  syncRoomView(view: RoomView): void;
-  dispose(): void;
-}
-
-export function createTurnIceRefresher(opts: {
-  readonly fetchImpl: typeof fetch;
-  readonly roomId: string;
-  readonly localPid: string;
-  readonly getReconnectToken: () => string | null;
-  readonly onIceServers: (iceServers: readonly IceServerConfig[]) => void;
-  readonly timeoutMs?: number;
-}): TurnIceRefresher {
-  const handledAttempts = new Set<number>();
-  let latestAttemptId: number | null = null;
-  let disposed = false;
-  const hasTurnUrl = (servers?: readonly IceServerConfig[]): boolean =>
-    Boolean(servers?.some((s) => (typeof s.urls === 'string' ? [s.urls] : s.urls).some((u) => TURN_URL_RE.test(u))));
-
-  return {
-    noteInitialIceServers(attemptId: number, iceServers?: readonly IceServerConfig[]): void {
-      if (hasTurnUrl(iceServers)) handledAttempts.add(attemptId);
-    },
-    syncRoomView(view: RoomView): void {
-      latestAttemptId = view.attemptId;
-      if (disposed || !isRoomTurnEligible(view, opts.localPid) || handledAttempts.has(view.attemptId)) return;
-      const reconnectToken = opts.getReconnectToken();
-      if (!reconnectToken) return;
-      const targetAttempt = view.attemptId;
-      handledAttempts.add(targetAttempt);
-      void (async () => {
-        try {
-          const iceServers = await fetchTurnIceServers(opts.fetchImpl, {
-            roomId: opts.roomId,
-            reconnectToken,
-            timeoutMs: opts.timeoutMs,
-          });
-          if (!disposed && latestAttemptId === targetAttempt && iceServers.length > 0) opts.onIceServers(iceServers);
-        } catch {
-          // Fail open without retrying in a loop when TURN refresh is unavailable or rate-limited.
-        }
-      })();
-    },
-    dispose(): void {
-      disposed = true;
-    },
-  };
+export async function fetchTurnIceServers(
+  fetchImpl: typeof fetch,
+  params: { readonly roomId: string; readonly reconnectToken: string; readonly timeoutMs?: number | undefined },
+): Promise<readonly IceServerConfig[]> {
+  return (await fetchTurnIceServersWithTtl(fetchImpl, params)).iceServers;
 }

@@ -237,11 +237,12 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       }
       return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
     }
-    const iceServers = await deps.sfuBroker.issueIceServers(
+    const ice = await deps.sfuBroker.issueIceServersWithTtl(
       { roomId: body.roomId, attemptId: member.attemptId, slot: member.slot, role: member.role },
       { allowTurnMint: Boolean(member.turnEligible), clientIpKey: clientIp, nowSec },
     );
-    return c.json({ iceServers }, 200);
+    if (ice.ttlSec !== undefined) return c.json({ iceServers: ice.iceServers, ttlSec: ice.ttlSec }, 200);
+    return c.json({ iceServers: ice.iceServers }, 200);
   });
 
   registerUploadRoutes({ app, deps, nowMs, uploadTokenTtlSec, uploadIdempotencyCache });

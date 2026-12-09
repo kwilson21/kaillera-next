@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RoomView, SeatView } from '../../shared/protocol/room-schemas.ts';
-import { createTurnIceRefresher, fetchSfuCredentials } from '../../web/play/sfu-credentials.ts';
+import {
+  computeTurnRenewDelayMs,
+  DEFAULT_TURN_RENEW_TTL_SEC,
+  fetchSfuCredentials,
+  MAX_TURN_RENEW_FAILURES,
+  TURN_RENEW_ERROR_BACKOFF_MS,
+} from '../../web/play/sfu-credentials.ts';
+import { createTurnIceRefresher } from '../../web/play/turn-ice-refresher.ts';
 import { CfRealtimeAdapter } from '../../web/transport/cf-realtime-adapter.ts';
 import {
   DEFAULT_LOW_WATER_BYTES,
@@ -143,12 +150,16 @@ test('fetchSfuCredentials validates ICE URL schemes and forwards non-empty iceSe
     { urls: ['turn:turn.example:3478?transport=udp', 'turns:turn.example:5349'], username: 'u', credential: 'p' },
   ];
 
-  const withIce = await fetchSfuCredentials(async () => Response.json(makeGrantBody(validIce)), {
-    roomId: 'room-ice',
-    reconnectToken: 'rt',
-    provider: 'cloudflare-realtime',
-  });
+  const withIce = await fetchSfuCredentials(
+    async () => Response.json({ ...makeGrantBody(validIce), iceServersTtlSec: 600 }),
+    {
+      roomId: 'room-ice',
+      reconnectToken: 'rt',
+      provider: 'cloudflare-realtime',
+    },
+  );
   assert.deepEqual(withIce.iceServers, validIce);
+  assert.equal(withIce.iceServersTtlSec, 600);
 
   const withoutIce = await fetchSfuCredentials(async () => Response.json(makeGrantBody()), {
     roomId: 'room-ice',
@@ -408,6 +419,116 @@ test('createTurnIceRefresher refreshes ICE once on playing transition, restarts 
   refresher.dispose();
   deferred.close();
   deferred2.close();
+});
+
+test('createTurnIceRefresher renews TURN before TTL expiry, skips initial TURN until 75% TTL, backs off errors, and stops on 3 failures/empty/lobby/dispose', async () => {
+  assert.equal(computeTurnRenewDelayMs(DEFAULT_TURN_RENEW_TTL_SEC), 450_000);
+  let clockMs = 1_700_000_000_000;
+  let seq = 0;
+  let mode: 'turn' | 'error' | 'empty' = 'turn';
+  const harness = makeCfControlHarness();
+  const deferred = new DeferredSfuTransport();
+  const iceCalls: number[] = [];
+
+  await deferred.attachAndConnect(
+    0,
+    {
+      provider: 'cloudflare-realtime',
+      endpointUrl: 'https://edge.test/api/v2/sfu/cf',
+      sessionId: 'RMICE9:1',
+      token: 'tok-ice',
+      role: 'player',
+      expiresAtMs: clockMs + 60_000,
+    },
+    async () => harness.adapter,
+  );
+
+  const refresher = createTurnIceRefresher({
+    fetchImpl: async () => {
+      seq += 1;
+      iceCalls.push(clockMs);
+      if (mode === 'error') return new Response('err', { status: 500 });
+      if (mode === 'empty') return Response.json({ iceServers: [] });
+      return Response.json({
+        iceServers: [{ urls: `turn:renew-${seq}.test:3478`, username: `u-${seq}`, credential: `c-${seq}` }],
+        ttlSec: 600,
+      });
+    },
+    roomId: 'RMICE9',
+    localPid: 'p0',
+    getReconnectToken: () => 'tok-reconnect',
+    onIceServers: (servers) => deferred.updateIceServers(servers),
+    nowMs: () => clockMs,
+  });
+
+  // Playing transition fetches 1st TURN grant (ttlSec 600 -> renew at +450_000ms).
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 1 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 15));
+  assert.equal(iceCalls.length, 1);
+  assert.equal(harness.renegotiateRequests.length, 1);
+
+  // Before 450_000ms elapses, tick makes 0 calls; at +450_000ms it renews & restarts ICE.
+  clockMs += 449_999;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 1);
+
+  clockMs += 1;
+  await refresher.tick(clockMs);
+  await new Promise<void>((r) => globalThis.setTimeout(r, 10));
+  assert.equal(iceCalls.length, 2);
+  assert.equal(harness.updatedCfgs.at(-1)?.iceServers?.[0]?.urls, 'turn:renew-2.test:3478');
+  assert.equal(harness.renegotiateRequests.length, 2);
+
+  // Error backoff: backs off 60_000ms per failure and stops permanently after MAX_TURN_RENEW_FAILURES (3).
+  mode = 'error';
+  clockMs += 450_000;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 3);
+  clockMs += TURN_RENEW_ERROR_BACKOFF_MS - 1;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 3);
+
+  clockMs += 1;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 4);
+  clockMs += TURN_RENEW_ERROR_BACKOFF_MS;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 5);
+  assert.equal(MAX_TURN_RENEW_FAILURES, 3);
+  clockMs += TURN_RENEW_ERROR_BACKOFF_MS * 10;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 5);
+
+  // New attempt with initial TURN + ttlSec=600 skips immediate fetch and renews at +450_000ms.
+  mode = 'turn';
+  refresher.noteInitialIceServers(2, [{ urls: 'turns:init.test:5349', username: 'i', credential: 'p' }], 600);
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 2 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 10));
+  assert.equal(iceCalls.length, 5);
+  clockMs += 450_000;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 6);
+
+  // Non-TURN / empty response stops polling for that attempt.
+  mode = 'empty';
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 3 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 10));
+  assert.equal(iceCalls.length, 7);
+  clockMs += 500_000;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 7);
+
+  // Lobby & dispose stop polling cleanly.
+  mode = 'turn';
+  refresher.syncRoomView(makeRoomView({ state: 'lobby', attemptId: 4 }));
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 7);
+  refresher.dispose();
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 5 }));
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls.length, 7);
+
+  deferred.close();
 });
 
 test('CfRealtimeAdapter updateIceServers aborts stalled /renegotiate at subscribeTimeoutMs and on disconnect', async () => {

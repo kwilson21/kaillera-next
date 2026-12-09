@@ -499,19 +499,24 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
         body: JSON.stringify(token !== null ? { roomId, reconnectToken: token } : { roomId }),
       });
 
-    const IceOnlySchema = z.object({ iceServers: z.array(z.object({ urls: z.string() })) });
+    const IceOnlySchema = z.object({
+      iceServers: z.array(z.object({ urls: z.string() })),
+      ttlSec: z.number().int().optional(),
+    });
 
     // Unauthenticated rejected (401).
     assert.equal((await reqIce('RMICE1', null, '10.30.0.1')).status, 401);
 
-    // Lobby returns { iceServers: [] } with 0 TURN calls & 0 SFU calls.
+    // Lobby returns { iceServers: [] } with 0 TURN calls, 0 SFU calls, and omits ttlSec.
     const tok0 = await allocateAndJoin(env, 'RMICE1', 'p0', 'c0', false, clock);
     const rLobby = await reqIce('RMICE1', tok0, '10.30.0.2');
     assert.equal(rLobby.status, 200);
-    assert.deepEqual(IceOnlySchema.parse(await rLobby.json()).iceServers, []);
+    const lobbyBody = IceOnlySchema.parse(await rLobby.json());
+    assert.deepEqual(lobbyBody.iceServers, []);
+    assert.equal(lobbyBody.ttlSec, undefined);
     assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 0 });
 
-    // Playing 2P !sfuOnly mints TURN iceServers with 0 SFU calls.
+    // Playing 2P !sfuOnly mints TURN iceServers with ttlSec=600 and decrements ttlSec cleanly on cache hits.
     await allocateAndJoin(env, 'RMICE1', 'p1', 'c1', false, clock);
     await env.harness.rooms
       .get('RMICE1')!
@@ -522,7 +527,15 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
       );
     const rPlay = await reqIce('RMICE1', tok0, '10.30.0.3');
     assert.equal(rPlay.status, 200);
-    assert.equal(IceOnlySchema.parse(await rPlay.json()).iceServers[0]?.urls, 'turn:worker.test:3478');
+    const playBody = IceOnlySchema.parse(await rPlay.json());
+    assert.equal(playBody.iceServers[0]?.urls, 'turn:worker.test:3478');
+    assert.equal(playBody.ttlSec, 600);
+    assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
+
+    clock.ms += 120_000;
+    const rCached = await reqIce('RMICE1', tok0, '10.30.0.5');
+    assert.equal(rCached.status, 200);
+    assert.equal(IceOnlySchema.parse(await rCached.json()).ttlSec, 480);
     assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
 
     // sfuOnlyPreferred skips TURN minting with 0 additional TURN/SFU calls.
@@ -540,8 +553,8 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
     assert.deepEqual(IceOnlySchema.parse(await rSfuOnly.json()).iceServers, []);
     assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
 
-    // > 6/60s per seat (rLobby + rPlay = 2 already on RMICE1 slot 0; 4 more = 6; 7th returns 429).
-    for (let i = 0; i < 4; i += 1) {
+    // > 6/60s per seat (clock jumped +120s so rCached is #1 in current window; 5 more = 6; 7th returns 429).
+    for (let i = 0; i < 5; i += 1) {
       assert.equal((await reqIce('RMICE1', tok0, `10.30.1.${i}`)).status, 200);
     }
     assert.equal((await reqIce('RMICE1', tok0, '10.30.1.99')).status, 429);
