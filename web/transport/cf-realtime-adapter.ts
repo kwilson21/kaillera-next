@@ -189,6 +189,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private pc: MinimalPeerConnection | null = null;
   private inputsDc: MinimalDataChannel | null = null;
   private controlDc: MinimalDataChannel | null = null;
+  private connectGeneration = 0;
+  private connectAbort: AbortController | null = null;
   private bytesSent = 0;
   private bytesReceived = 0;
 
@@ -198,10 +200,29 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.createPeerConnection = opts.createPeerConnection ?? createDefaultPeerConnection;
   }
 
+  private isAbortedConnect(gen: number): boolean {
+    return this.connectGeneration !== gen || this.state === 'closed';
+  }
+
+  private cleanupResources(): void {
+    this.inputsDc?.close();
+    this.controlDc?.close();
+    this.pc?.close();
+    this.inputsDc = null;
+    this.controlDc = null;
+    this.pc = null;
+  }
+
   async connect(credentials: SfuSessionCredentials): Promise<void> {
     if (credentials.provider !== 'cloudflare-realtime') {
       throw new Error(`CfRealtimeAdapter cannot connect to provider "${credentials.provider}"`);
     }
+    if (this.state === 'closed') return;
+    const gen = ++this.connectGeneration;
+    this.connectAbort?.abort();
+    const ac = new AbortController();
+    this.connectAbort = ac;
+    this.cleanupResources();
     this.state = 'connecting';
     const baseUrl = credentials.endpointUrl.replace(/\/$/, '');
     const authHeaders = {
@@ -214,17 +235,22 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       const sessionRes = await this.fetchImpl(`${baseUrl}/sessions/new`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${credentials.token}` },
+        signal: ac.signal,
       });
+      if (this.isAbortedConnect(gen)) return;
       if (!sessionRes.ok) {
         throw new Error(`Cloudflare Realtime session creation failed (HTTP ${sessionRes.status})`);
       }
-      const { sessionId } = CfNewSessionResponseSchema.parse(await sessionRes.json());
+      const parsedSession = CfNewSessionResponseSchema.parse(await sessionRes.json());
+      if (this.isAbortedConnect(gen)) return;
+      const { sessionId } = parsedSession;
       this.sessionId = sessionId;
 
       // Step 2: Allocate server-assigned negotiated DataChannel IDs for inputs and control.
       const dcRes = await this.fetchImpl(`${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/new`, {
         method: 'POST',
         headers: authHeaders,
+        signal: ac.signal,
         body: JSON.stringify({
           dataChannels: [
             { location: 'local', dataChannelName: 'inputs' },
@@ -232,10 +258,13 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
           ],
         }),
       });
+      if (this.isAbortedConnect(gen)) return;
       if (!dcRes.ok) {
         throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
       }
-      const { dataChannels } = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
+      const parsedDc = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
+      if (this.isAbortedConnect(gen)) return;
+      const { dataChannels } = parsedDc;
       const inputsAlloc = dataChannels.find((ch) => ch.dataChannelName === 'inputs');
       const controlAlloc = dataChannels.find((ch) => ch.dataChannelName === 'control');
       if (!inputsAlloc || !controlAlloc) {
@@ -267,44 +296,47 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       };
 
       const offer = await pc.createOffer();
+      if (this.isAbortedConnect(gen)) return this.cleanupResources();
       await pc.setLocalDescription(offer);
+      if (this.isAbortedConnect(gen)) return this.cleanupResources();
 
       const establishRes = await this.fetchImpl(
         `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/establish`,
         {
           method: 'POST',
           headers: authHeaders,
+          signal: ac.signal,
           body: JSON.stringify({
             sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' },
           }),
         },
       );
+      if (this.isAbortedConnect(gen)) return this.cleanupResources();
       if (!establishRes.ok) {
         throw new Error(`Cloudflare Realtime DataChannel establish failed (HTTP ${establishRes.status})`);
       }
 
       const established = CfEstablishResponseSchema.parse(await establishRes.json());
+      if (this.isAbortedConnect(gen)) return this.cleanupResources();
       await pc.setRemoteDescription(established.sessionDescription);
+      if (this.isAbortedConnect(gen)) return this.cleanupResources();
       this.state = 'connected';
     } catch (err) {
-      this.inputsDc?.close();
-      this.controlDc?.close();
-      this.pc?.close();
-      this.inputsDc = null;
-      this.controlDc = null;
-      this.pc = null;
-      this.state = 'disconnected';
+      if (this.connectGeneration === gen) {
+        this.cleanupResources();
+        this.state = 'disconnected';
+      }
       throw err;
+    } finally {
+      if (this.connectAbort === ac) this.connectAbort = null;
     }
   }
 
   disconnect(): void {
-    this.inputsDc?.close();
-    this.controlDc?.close();
-    this.pc?.close();
-    this.inputsDc = null;
-    this.controlDc = null;
-    this.pc = null;
+    this.connectGeneration += 1;
+    this.connectAbort?.abort();
+    this.connectAbort = null;
+    this.cleanupResources();
     this.state = 'closed';
   }
 

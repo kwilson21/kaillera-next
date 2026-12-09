@@ -6,6 +6,7 @@ import { createRoomConnectGuards } from '../../web/play/room-connect-guards.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from '../../web/play/sfu-credentials.ts';
 import { getShellWait, SHELL_WAIT_GAPS, SHELL_WAITS, type ShellWaitHandle } from '../../web/play/shell-waits.ts';
 import { DEFAULT_SFU_ATTACH_TIMEOUT_MS, DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
+import { CfRealtimeAdapter } from '../../web/transport/cf-realtime-adapter.ts';
 import {
   RoomWsClient,
   WS_CLOSE_SERVICE_RESTART,
@@ -123,6 +124,7 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
   const makeHarness = (connectDeadlineMs: number, reconnectDeadlineMs = 20_000) => {
     const sockets: FakeWs[] = [];
     const retries: Array<() => void> = [];
+    const retryDelays: number[] = [];
     const errors: string[] = [];
     const views: unknown[] = [];
     const client = new RoomWsClient({
@@ -133,7 +135,10 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
       sfuOnlyPreferred: false,
       capabilities: ['rollback-v2'],
       createWebSocket: () => fakeSock(sockets),
-      scheduleReconnect: (_d, fn) => retries.push(fn),
+      scheduleReconnect: (delayMs, fn) => {
+        retryDelays.push(delayMs);
+        retries.push(fn);
+      },
       scheduleTimeout: (delayMs, fn) => {
         const id = nextTimerId++;
         activeTimers.set(id, { fn, delayMs });
@@ -145,7 +150,7 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
       onRoomView: (v) => views.push(v),
       onError: (code) => errors.push(code),
     });
-    return { client, sockets, retries, errors, views };
+    return { client, sockets, retries, retryDelays, errors, views };
   };
 
   const h1 = makeHarness(250);
@@ -213,6 +218,22 @@ test('RoomWsClient enforces connect deadline, clears timers on joined or close()
     [1, 1, 0, 0, ['reconnect-deadline']],
   );
   h4.client.close();
+
+  clockMs = 1_000;
+  const h5 = makeHarness(10_000, 20_000);
+  h5.client.connect();
+  h5.sockets[0]!.onmessage?.({ data: JSON.stringify(joined) });
+  for (let i = 0; i < 4; i += 1) {
+    h5.sockets[i]!.onclose?.({ code: 1006, reason: 'drop' });
+    h5.retries.shift()!();
+  }
+  clockMs = 19_000;
+  h5.sockets[4]!.onclose?.({ code: 1006, reason: 'drop' });
+  assert.equal(h5.retryDelays.at(-1), 2_000);
+  clockMs = 21_000;
+  h5.retries.shift()!();
+  assert.deepEqual([h5.sockets.length, h5.errors], [5, ['reconnect-deadline']]);
+  h5.client.close();
 });
 
 test('fetchSfuCredentials aborts hanging requests via AbortSignal on timeoutMs expiry', async () => {
@@ -255,6 +276,33 @@ test('DeferredSfuTransport times out hanging attachAndConnect and closes late-re
   await assert.rejects(() => transport2.attachAndConnect(1, CREDS, async () => failAdapter, 500), /connect-boom/);
   assert.equal(failAdapter.closeCount, 1);
   assert.equal(transport2.isConnected(), false);
+
+  let createPcCount = 0;
+  let capturedSignal: AbortSignal | null | undefined;
+  let resolveSessionFetch!: (r: Response) => void;
+  const cf = new CfRealtimeAdapter({
+    localSlot: 1,
+    fetchImpl: async (url, init) => {
+      capturedSignal = init?.signal;
+      if (String(url).endsWith('/sessions/new')) return new Promise<Response>((r) => (resolveSessionFetch = r));
+      return Response.json({
+        dataChannels: [
+          { location: 'local', dataChannelName: 'inputs', id: 1 },
+          { location: 'local', dataChannelName: 'control', id: 2 },
+        ],
+      });
+    },
+    createPeerConnection: () => {
+      createPcCount += 1;
+      throw new Error('must-not-create-pc');
+    },
+  });
+  const transport3 = new DeferredSfuTransport();
+  await assert.rejects(() => transport3.attachAndConnect(1, CREDS, async () => cf, 25), /timed out after 25ms/);
+  assert.equal(capturedSignal?.aborted, true);
+  resolveSessionFetch(Response.json({ sessionId: 'cf-late' }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual([createPcCount, cf.getState()], [0, 'closed']);
 });
 
 test('createRoomConnectGuards arms host-return grace watchdog, cancels on reconnect/dispose, and recovers WS/SFU errors', () => {
