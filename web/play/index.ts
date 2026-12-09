@@ -19,6 +19,7 @@ import { mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
+import { createTurnIceRefresher } from './turn-ice-refresher.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
@@ -108,6 +109,13 @@ export async function mountPlayV2Dom(
   const audioRing = new SabAudioRing(audioSab);
   const transport = new DeferredSfuTransport();
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
+  const turnIceRefresher = createTurnIceRefresher({
+    fetchImpl,
+    roomId: launch.roomId,
+    localPid: launch.pid,
+    getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
+    onIceServers: (servers) => transport.updateIceServers(servers),
+  });
 
   let audioMuted = false;
   let connectedSlot: number | null = null;
@@ -155,7 +163,6 @@ export async function mountPlayV2Dom(
     const now = Date.now();
     if (lastSfuAttempt && lastSfuAttempt.slot === assignedSlot && now - lastSfuAttempt.atMs < 2_000) return;
     lastSfuAttempt = { slot: assignedSlot, atMs: now };
-
     connectedSlot = assignedSlot;
     void (async () => {
       try {
@@ -175,6 +182,7 @@ export async function mountPlayV2Dom(
                 timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
               },
         );
+        turnIceRefresher.noteInitialIceServers(view.attemptId, rawCreds.iceServers, rawCreds.iceServersTtlSec);
         const creds =
           rawCreds.provider === 'cloudflare-realtime' && reconnectToken
             ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
@@ -214,6 +222,7 @@ export async function mountPlayV2Dom(
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
       ensureSfuConnected(view);
+      turnIceRefresher.syncRoomView(view);
       if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
     },
     onSealRequest: (req) => {
@@ -444,6 +453,7 @@ export async function mountPlayV2Dom(
     saveMatchCheckpoint,
     showFatalError: enterFatalError,
     dispose() {
+      turnIceRefresher.dispose();
       connectGuards.dispose();
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);

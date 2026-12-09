@@ -1,4 +1,7 @@
 import { z } from '../../../shared/zod-jitless.ts';
+import { TurnCredentialBroker, type IceServerConfig, type IceServersWithTtlResult } from './turn.ts';
+
+export type { IceServerConfig, IceServersWithTtlResult };
 
 /**
  * D7 & D8 Server-Side SFU Session Adapter (Cloudflare Realtime SFU + OpenOrange LiveKit).
@@ -15,6 +18,8 @@ export interface SfuSessionGrant {
   readonly canSendInputs: boolean;
   readonly endpointUrl: string;
   readonly token: string;
+  readonly iceServers?: readonly IceServerConfig[];
+  readonly iceServersTtlSec?: number;
 }
 
 export interface SfuRoleRequest {
@@ -58,6 +63,7 @@ export function buildSfuGrant(
 export interface SfuProviderIssuerResult {
   readonly endpointUrl: string;
   readonly token: string;
+  readonly iceServers?: readonly IceServerConfig[];
 }
 
 export type SfuProviderIssuer = (
@@ -80,11 +86,18 @@ export interface SfuBrokerConfig {
   readonly fetchFn?: typeof fetch;
   readonly cfRealtimeIssuer?: SfuProviderIssuer;
   readonly livekitIssuer?: SfuProviderIssuer;
+  readonly cfTurnEndpoint?: string;
+  readonly cfTurnKeyId?: string;
+  readonly cfTurnApiToken?: string;
+  readonly stunUrls?: readonly string[];
+  readonly turnBroker?: TurnCredentialBroker;
 }
 
 export interface IssueSfuGrantOptions {
   readonly preferredProvider?: SfuProviderKind;
   readonly nowSec?: number;
+  readonly allowTurnMint?: boolean;
+  readonly clientIpKey?: string;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -167,10 +180,12 @@ export class SfuCredentialBroker {
   private readonly livekitApiKey: string | null;
   private readonly livekitApiSecret: string | null;
   private readonly ttlSeconds: number;
+  private readonly customNowSec: boolean;
   private readonly nowSecFn: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly cfRealtimeIssuer: SfuProviderIssuer | null;
   private readonly livekitIssuer: SfuProviderIssuer | null;
+  private readonly turnBroker: TurnCredentialBroker | null;
 
   constructor(cfg: SfuBrokerConfig) {
     this.primaryProvider = cfg.primaryProvider ?? 'cloudflare-realtime';
@@ -182,14 +197,47 @@ export class SfuCredentialBroker {
     this.livekitApiKey = cfg.livekitApiKey && cfg.livekitApiKey.length > 0 ? cfg.livekitApiKey : null;
     this.livekitApiSecret = cfg.livekitApiSecret && cfg.livekitApiSecret.length > 0 ? cfg.livekitApiSecret : null;
     this.ttlSeconds = cfg.ttlSeconds ?? 3600;
+    this.customNowSec = cfg.nowSec !== undefined;
     this.nowSecFn = cfg.nowSec ?? (() => Math.floor(Date.now() / 1000));
     this.fetchFn = cfg.fetchFn ?? ((input, init) => fetch(input, init));
     this.cfRealtimeIssuer = cfg.cfRealtimeIssuer ?? null;
     this.livekitIssuer = cfg.livekitIssuer ?? null;
+    const hasIceConfig = Boolean((cfg.cfTurnKeyId && cfg.cfTurnApiToken) || (cfg.stunUrls && cfg.stunUrls.length > 0));
+    this.turnBroker =
+      cfg.turnBroker ??
+      (hasIceConfig
+        ? new TurnCredentialBroker({
+            cfTurnEndpoint: cfg.cfTurnEndpoint,
+            cfTurnKeyId: cfg.cfTurnKeyId,
+            cfTurnApiToken: cfg.cfTurnApiToken,
+            stunUrls: cfg.stunUrls,
+            ttlSec: this.ttlSeconds,
+            nowMs: () => this.nowSecFn() * 1000,
+            fetchFn: this.fetchFn,
+          })
+        : null);
   }
 
   private hasLiveKitConfigured(): boolean {
     return Boolean(this.livekitIssuer || (this.livekitEndpoint && this.livekitApiKey && this.livekitApiSecret));
+  }
+
+  async issueIceServersWithTtl(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<IceServersWithTtlResult> {
+    if (req.role === 'spectator' || !this.turnBroker?.hasIceConfig()) return { iceServers: [] };
+    if (opts.allowTurnMint !== true) return { iceServers: this.turnBroker.getStunFallback() };
+    try {
+      const turnNowMs =
+        opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
+      return await this.turnBroker.getIceServersWithTtl(`${req.roomId}:${req.slot}`, turnNowMs, opts.clientIpKey);
+    } catch {
+      return this.turnBroker.isTurnConfigured()
+        ? { iceServers: this.turnBroker.getStunFallback(), turnDegraded: true }
+        : { iceServers: this.turnBroker.getStunFallback() };
+    }
+  }
+
+  async issueIceServers(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<readonly IceServerConfig[]> {
+    return (await this.issueIceServersWithTtl(req, opts)).iceServers;
   }
 
   async issueGrant(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<SfuSessionGrant> {
@@ -198,18 +246,26 @@ export class SfuCredentialBroker {
     const perms = resolveSfuPermissions(req.role);
     const chosen = opts.preferredProvider ?? this.primaryProvider;
 
+    let grant: SfuSessionGrant;
     if (chosen === 'livekit') {
-      return this.issueLiveKit(req, perms, nowSec, expSec);
+      grant = await this.issueLiveKit(req, perms, nowSec, expSec);
+    } else {
+      try {
+        grant = await this.issueCloudflareRealtime(req, perms, expSec);
+      } catch (primaryErr) {
+        if (this.hasLiveKitConfigured()) {
+          grant = await this.issueLiveKit(req, perms, nowSec, expSec);
+        } else {
+          throw primaryErr;
+        }
+      }
     }
 
-    try {
-      return await this.issueCloudflareRealtime(req, perms, expSec);
-    } catch (primaryErr) {
-      if (this.hasLiveKitConfigured()) {
-        return this.issueLiveKit(req, perms, nowSec, expSec);
-      }
-      throw primaryErr;
-    }
+    const ice = await this.issueIceServersWithTtl(req, opts);
+    if (ice.iceServers.length === 0) return grant;
+    return ice.ttlSec !== undefined
+      ? { ...grant, iceServers: ice.iceServers, iceServersTtlSec: ice.ttlSec }
+      : { ...grant, iceServers: ice.iceServers };
   }
 
   private async issueCloudflareRealtime(
@@ -265,10 +321,11 @@ export class SfuCredentialBroker {
         : `${trimmed}/apps/${this.cfRealtimeAppId}`;
     const trimmedBody = bodyText.trim();
     const isNoBodySessionNew = clean === 'sessions/new' && (trimmedBody.length === 0 || trimmedBody === '{}');
+    const method = clean.endsWith('/renegotiate') ? 'PUT' : 'POST';
     const init: RequestInit = isNoBodySessionNew
-      ? { method: 'POST', headers: { Authorization: `Bearer ${this.cfRealtimeApiToken}` } }
+      ? { method, headers: { Authorization: `Bearer ${this.cfRealtimeApiToken}` } }
       : {
-          method: 'POST',
+          method,
           headers: {
             Authorization: `Bearer ${this.cfRealtimeApiToken}`,
             'Content-Type': 'application/json',

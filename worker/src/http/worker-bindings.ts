@@ -26,6 +26,7 @@ import {
   type VerifySfuSessionResult,
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
+import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import type {
   AdminRoomSummary,
   InMemoryR2Bucket,
@@ -53,6 +54,7 @@ export interface WorkerAppDeps {
   readonly adminLockoutMs?: number;
   readonly adminGuard?: AdminAuthGuard;
   readonly uploadIdempotencyCache?: Map<string, IssuedUploadRecord>;
+  readonly sfuCredentialLimiter?: SfuCredentialLimiter;
 }
 
 export interface CloudflareWorkerEnv {
@@ -64,6 +66,10 @@ export interface CloudflareWorkerEnv {
   readonly CF_REALTIME_ENDPOINT?: string;
   readonly CF_REALTIME_APP_ID?: string;
   readonly CF_REALTIME_API_TOKEN?: string;
+  readonly CF_TURN_ENDPOINT?: string;
+  readonly CF_TURN_KEY_ID?: string;
+  readonly CF_TURN_API_TOKEN?: string;
+  readonly STUN_URLS?: string;
   readonly LIVEKIT_ENDPOINT?: string;
   readonly LIVEKIT_API_KEY?: string;
   readonly LIVEKIT_API_SECRET?: string;
@@ -97,6 +103,7 @@ interface MutableSfuBrokerConfig {
   cfRealtimeEndpoint: string;
   cfRealtimeAppId?: string;
   cfRealtimeApiToken?: string;
+  turnBroker?: TurnCredentialBroker;
   livekitEndpoint?: string;
   livekitApiKey?: string;
   livekitApiSecret?: string;
@@ -115,26 +122,71 @@ interface MutableWorkerAppDeps {
   krecBucket?: R2BucketLike;
   allowedWsOrigins?: readonly string[];
   assetsFetcher?: (request: Request) => Promise<Response>;
+  sfuCredentialLimiter?: SfuCredentialLimiter;
 }
 
 // Isolate-scoped security & idempotency state preserved across Worker `fetch()` calls.
 const isolateAdminGuards = new Map<string, AdminAuthGuard>();
 const isolateUploadIdempotencyCache = new Map<string, IssuedUploadRecord>();
+const isolateTurnBrokers = new Map<string, TurnCredentialBroker>();
+export const isolateSfuCredentialLimiter = new SfuCredentialLimiter();
 
 function getOrCreateIsolateAdminGuard(adminKey: string): AdminAuthGuard {
   const existing = isolateAdminGuards.get(adminKey);
   if (existing) return existing;
-  if (isolateAdminGuards.size >= 8) {
-    isolateAdminGuards.clear();
-  }
+  if (isolateAdminGuards.size >= 8) isolateAdminGuards.clear();
   const created = new AdminAuthGuard(adminKey);
   isolateAdminGuards.set(adminKey, created);
   return created;
 }
 
+function parseCommaList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0) out.push(trimmed);
+  }
+  return out;
+}
+
 export function resetIsolateCachesForTest(): void {
   isolateAdminGuards.clear();
   isolateUploadIdempotencyCache.clear();
+  isolateTurnBrokers.clear();
+  isolateSfuCredentialLimiter.reset();
+}
+
+function getOrCreateIsolateTurnBroker(
+  env: CloudflareWorkerEnv,
+  stunUrls: readonly string[],
+): TurnCredentialBroker | undefined {
+  if (!(env.CF_TURN_KEY_ID && env.CF_TURN_API_TOKEN) && stunUrls.length === 0) return undefined;
+  const key = JSON.stringify([
+    env.CF_TURN_ENDPOINT ?? '',
+    env.CF_TURN_KEY_ID ?? '',
+    env.CF_TURN_API_TOKEN ?? '',
+    stunUrls,
+  ]);
+  const existing = isolateTurnBrokers.get(key);
+  if (existing) {
+    isolateTurnBrokers.delete(key);
+    isolateTurnBrokers.set(key, existing);
+    return existing;
+  }
+  if (isolateTurnBrokers.size >= 8) {
+    const oldest = isolateTurnBrokers.keys().next().value;
+    if (oldest !== undefined) isolateTurnBrokers.delete(oldest);
+  }
+  const created = new TurnCredentialBroker({
+    cfTurnEndpoint: env.CF_TURN_ENDPOINT,
+    cfTurnKeyId: env.CF_TURN_KEY_ID,
+    cfTurnApiToken: env.CF_TURN_API_TOKEN,
+    stunUrls: stunUrls.length > 0 ? stunUrls : undefined,
+    ipLimiter: isolateSfuCredentialLimiter,
+  });
+  isolateTurnBrokers.set(key, created);
+  return created;
 }
 
 export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): InMemoryR2Bucket {
@@ -165,16 +217,9 @@ export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): 
           : value instanceof Uint8Array
             ? new Uint8Array(value)
             : new Uint8Array(value);
-      const record: MutableR2StoredObject = {
-        bytes,
-        uploadedAtMs: nowMs(),
-      };
-      if (options?.httpMetadata?.contentType) {
-        record.contentType = options.httpMetadata.contentType;
-      }
-      if (options?.customMetadata) {
-        record.customMetadata = { ...options.customMetadata };
-      }
+      const record: MutableR2StoredObject = { bytes, uploadedAtMs: nowMs() };
+      if (options?.httpMetadata?.contentType) record.contentType = options.httpMetadata.contentType;
+      if (options?.customMetadata) record.customMetadata = { ...options.customMetadata };
       objects.set(key, record);
     },
     async delete(keys: string | string[]): Promise<void> {
@@ -277,12 +322,11 @@ export function createLocalWorkerHarness(
 function buildSfuBrokerConfig(env: CloudflareWorkerEnv): SfuBrokerConfig {
   const primaryProvider: SfuProviderKind = env.PRIMARY_SFU_PROVIDER === 'livekit' ? 'livekit' : 'cloudflare-realtime';
   const cfRealtimeEndpoint = env.CF_REALTIME_ENDPOINT ?? 'https://rtc.live.cloudflare.com/v1';
-  const cfg: MutableSfuBrokerConfig = {
-    primaryProvider,
-    cfRealtimeEndpoint,
-  };
+  const cfg: MutableSfuBrokerConfig = { primaryProvider, cfRealtimeEndpoint };
   if (env.CF_REALTIME_APP_ID) cfg.cfRealtimeAppId = env.CF_REALTIME_APP_ID;
   if (env.CF_REALTIME_API_TOKEN) cfg.cfRealtimeApiToken = env.CF_REALTIME_API_TOKEN;
+  const turnBroker = getOrCreateIsolateTurnBroker(env, parseCommaList(env.STUN_URLS));
+  if (turnBroker) cfg.turnBroker = turnBroker;
   if (env.LIVEKIT_ENDPOINT) cfg.livekitEndpoint = env.LIVEKIT_ENDPOINT;
   if (env.LIVEKIT_API_KEY) cfg.livekitApiKey = env.LIVEKIT_API_KEY;
   if (env.LIVEKIT_API_SECRET) cfg.livekitApiSecret = env.LIVEKIT_API_SECRET;
@@ -411,13 +455,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
   };
 
   const sfuBroker = new SfuCredentialBroker(buildSfuBrokerConfig(env));
-  const allowedWsOrigins: string[] = [];
-  if (env.ALLOWED_WS_ORIGINS) {
-    for (const part of env.ALLOWED_WS_ORIGINS.split(',')) {
-      const trimmed = part.trim();
-      if (trimmed.length > 0) allowedWsOrigins.push(trimmed);
-    }
-  }
+  const allowedWsOrigins = parseCommaList(env.ALLOWED_WS_ORIGINS);
 
   // Fail closed by default unless explicitly running in local `development` or `test`.
   const isProd = env.ENVIRONMENT !== 'development' && env.ENVIRONMENT !== 'test';
@@ -434,6 +472,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     sfuBroker,
     adminGuard: getOrCreateIsolateAdminGuard(adminKey),
     uploadIdempotencyCache: isolateUploadIdempotencyCache,
+    sfuCredentialLimiter: isolateSfuCredentialLimiter,
   };
   if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
   if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;

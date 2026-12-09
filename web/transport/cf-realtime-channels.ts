@@ -1,5 +1,9 @@
 import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
+import type { IceServerConfig } from './sfu-adapter.ts';
+
+export { DEFAULT_LOW_WATER_BYTES };
 
 export const CfNewSessionResponseSchema = z.object({ sessionId: z.string().min(1) }).strict();
 
@@ -32,6 +36,8 @@ export interface MinimalDataChannel {
   readonly label: string;
   readonly readyState: 'connecting' | 'open' | 'closing' | 'closed';
   readonly bufferedAmount: number;
+  bufferedAmountLowThreshold?: number;
+  onbufferedamountlow?: (() => void) | null;
   binaryType: string;
   onopen: (() => void) | null;
   onclose: (() => void) | null;
@@ -49,10 +55,132 @@ export interface MinimalDataChannelInit {
 
 export interface MinimalPeerConnection {
   createDataChannel(label: string, init?: MinimalDataChannelInit): MinimalDataChannel;
-  createOffer(): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
+  createOffer(options?: { readonly iceRestart?: boolean }): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
   setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
+  setConfiguration?(cfg: RTCConfiguration): void;
+  restartIce?(): void;
   close(): void;
+}
+
+export interface BrowserRtcDataChannelLike {
+  readonly label: string;
+  readonly readyState: 'connecting' | 'open' | 'closing' | 'closed';
+  readonly bufferedAmount: number;
+  bufferedAmountLowThreshold: number;
+  onbufferedamountlow: ((ev: Event) => void) | null;
+  binaryType: string;
+  onopen: ((ev: Event) => void) | null;
+  onclose: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  send(data: string): void;
+  send(data: Uint8Array<ArrayBuffer>): void;
+  close(): void;
+}
+
+export function wrapBrowserDataChannel(dc: BrowserRtcDataChannelLike): MinimalDataChannel {
+  let openHandler: (() => void) | null = null;
+  let closeHandler: (() => void) | null = null;
+  let msgHandler: ((event: { readonly data: DataChannelPayload }) => void) | null = null;
+  let bufferLowHandler: (() => void) | null = null;
+  dc.onopen = () => openHandler?.();
+  dc.onclose = () => closeHandler?.();
+  dc.onbufferedamountlow = () => bufferLowHandler?.();
+  dc.onmessage = (ev: MessageEvent) => {
+    const raw: unknown = ev.data;
+    if (typeof raw === 'string' || raw instanceof ArrayBuffer || raw instanceof Uint8Array) msgHandler?.({ data: raw });
+  };
+  return {
+    get label() {
+      return dc.label;
+    },
+    get readyState() {
+      return dc.readyState;
+    },
+    get bufferedAmount() {
+      return dc.bufferedAmount;
+    },
+    get bufferedAmountLowThreshold() {
+      return dc.bufferedAmountLowThreshold;
+    },
+    set bufferedAmountLowThreshold(val: number) {
+      dc.bufferedAmountLowThreshold = val;
+    },
+    get onbufferedamountlow() {
+      return bufferLowHandler;
+    },
+    set onbufferedamountlow(fn) {
+      bufferLowHandler = fn;
+    },
+    get binaryType() {
+      return dc.binaryType;
+    },
+    set binaryType(val: string) {
+      dc.binaryType = val === 'blob' ? 'blob' : 'arraybuffer';
+    },
+    get onopen() {
+      return openHandler;
+    },
+    set onopen(fn) {
+      openHandler = fn;
+    },
+    get onclose() {
+      return closeHandler;
+    },
+    set onclose(fn) {
+      closeHandler = fn;
+    },
+    get onmessage() {
+      return msgHandler;
+    },
+    set onmessage(fn) {
+      msgHandler = fn;
+    },
+    send(data: string | Uint8Array) {
+      if (typeof data === 'string') return void dc.send(data);
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      dc.send(copy);
+    },
+    close() {
+      dc.close();
+    },
+  };
+}
+
+export function toRtcIceServers(iceServers: readonly IceServerConfig[]): RTCIceServer[] {
+  return iceServers.map((server) => {
+    const entry: RTCIceServer = { urls: typeof server.urls === 'string' ? server.urls : [...server.urls] };
+    if (server.username !== undefined) entry.username = server.username;
+    if (server.credential !== undefined) entry.credential = server.credential;
+    return entry;
+  });
+}
+
+export function createDefaultPeerConnection(iceServers: readonly IceServerConfig[] = []): MinimalPeerConnection {
+  const pc = new RTCPeerConnection({ iceServers: toRtcIceServers(iceServers) });
+  return {
+    createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
+    async createOffer(options) {
+      const offer = await pc.createOffer(options);
+      return offer.sdp !== undefined ? { type: 'offer' as const, sdp: offer.sdp } : { type: 'offer' as const };
+    },
+    async setLocalDescription(desc) {
+      await pc.setLocalDescription(desc);
+    },
+    async setRemoteDescription(desc) {
+      await pc.setRemoteDescription(desc);
+    },
+    setConfiguration(cfg) {
+      pc.setConfiguration?.(cfg);
+    },
+    restartIce() {
+      pc.restartIce?.();
+    },
+    close() {
+      pc.close();
+    },
+  };
 }
 
 export interface RemotePeerChannels {
@@ -119,18 +247,20 @@ export function scheduleRemoteRetry(delayMs: number, fn: () => void): () => void
   };
 }
 
-export async function subscribeRemotePeerChannels(
-  p: SubscribeRemoteChannelsParams,
-): Promise<RemotePeerChannels | null> {
+function createTimedRequestScope(
+  rawTimeoutMs: number | undefined,
+  parentSignal: AbortSignal | undefined,
+  label: string,
+) {
   const deadlineMs =
-    p.timeoutMs !== undefined && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
-      ? p.timeoutMs
+    rawTimeoutMs !== undefined && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+      ? rawTimeoutMs
       : DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS;
   const reqAbort = new AbortController();
   const onParentAbort = () => reqAbort.abort();
-  if (p.signal) {
-    if (p.signal.aborted) reqAbort.abort();
-    else p.signal.addEventListener('abort', onParentAbort, { once: true });
+  if (parentSignal) {
+    if (parentSignal.aborted) reqAbort.abort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
   let timedOut = false;
   const timer = globalThis.setTimeout(() => {
@@ -138,29 +268,46 @@ export async function subscribeRemotePeerChannels(
     reqAbort.abort();
   }, deadlineMs);
   const abortPromise = new Promise<never>((_resolve, reject) => {
-    const fail = () => reject(new Error('Cloudflare Realtime remote subscribe aborted'));
+    const fail = () => reject(new Error(`${label} aborted`));
     if (reqAbort.signal.aborted) return fail();
     reqAbort.signal.addEventListener('abort', fail, { once: true });
   });
   abortPromise.catch(() => {});
+  return {
+    deadlineMs,
+    reqAbort,
+    abortPromise,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+export async function subscribeRemotePeerChannels(
+  p: SubscribeRemoteChannelsParams,
+): Promise<RemotePeerChannels | null> {
+  const scope = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime remote subscribe');
   try {
-    const res = await Promise.race([
-      p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.localSessionId)}/datachannels/new`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' },
-        signal: reqAbort.signal,
-        body: JSON.stringify({
-          dataChannels: [
-            { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'inputs' },
-            { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'control' },
-          ],
-        }),
+    const fetchPromise = p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.localSessionId)}/datachannels/new`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' },
+      signal: scope.reqAbort.signal,
+      body: JSON.stringify({
+        dataChannels: [
+          { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'inputs' },
+          { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'control' },
+        ],
       }),
-      abortPromise,
-    ]);
+    });
+    fetchPromise.catch(() => {});
+    const res = await Promise.race([fetchPromise, scope.abortPromise]);
     if (!p.shouldContinue()) return null;
     if (!res.ok) throw new Error(`Cloudflare Realtime remote DataChannel subscribe failed (HTTP ${res.status})`);
-    const parsed = CfNewDataChannelsResponseSchema.parse(await Promise.race([res.json(), abortPromise]));
+    const jsonPromise = res.json();
+    jsonPromise.catch(() => {});
+    const parsed = CfNewDataChannelsResponseSchema.parse(await Promise.race([jsonPromise, scope.abortPromise]));
     if (!p.shouldContinue()) return null;
     const inputsAlloc = parsed.dataChannels.find((ch) => ch.dataChannelName === 'inputs');
     const controlAlloc = parsed.dataChannels.find((ch) => ch.dataChannelName === 'control');
@@ -182,12 +329,57 @@ export async function subscribeRemotePeerChannels(
     controlDc.onmessage = (ev) => p.onControl(ev.data);
     return { slot: p.slot, sessionId: p.peerSessionId, inputsDc, controlDc };
   } catch (err) {
-    if (timedOut) {
-      throw new Error(`Cloudflare Realtime remote DataChannel subscribe timed out after ${deadlineMs}ms`);
+    if (scope.isTimedOut()) {
+      throw new Error(`Cloudflare Realtime remote DataChannel subscribe timed out after ${scope.deadlineMs}ms`);
     }
     throw err;
   } finally {
-    globalThis.clearTimeout(timer);
-    p.signal?.removeEventListener('abort', onParentAbort);
+    scope.cleanup();
+  }
+}
+
+export interface RenegotiateIceRestartParams {
+  readonly pc: MinimalPeerConnection;
+  readonly fetchImpl: typeof fetch;
+  readonly baseUrl: string;
+  readonly sessionId: string;
+  readonly authToken: string;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly isAborted: () => boolean;
+}
+
+export async function renegotiateIceRestart(p: RenegotiateIceRestartParams): Promise<boolean> {
+  const scope = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime ICE restart');
+  try {
+    if (p.isAborted()) return false;
+    p.pc.restartIce?.();
+    const offerPromise = p.pc.createOffer({ iceRestart: true });
+    offerPromise.catch(() => {});
+    const offer = await Promise.race([offerPromise, scope.abortPromise]);
+    if (p.isAborted()) return false;
+    const setLocalPromise = p.pc.setLocalDescription(offer);
+    setLocalPromise.catch(() => {});
+    await Promise.race([setLocalPromise, scope.abortPromise]);
+    if (p.isAborted()) return false;
+    const fetchPromise = p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.sessionId)}/renegotiate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p.authToken}`, 'Content-Type': 'application/json' },
+      signal: scope.reqAbort.signal,
+      body: JSON.stringify({ sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' } }),
+    });
+    fetchPromise.catch(() => {});
+    const res = await Promise.race([fetchPromise, scope.abortPromise]);
+    if (p.isAborted() || !res.ok) return false;
+    const jsonPromise = res.json();
+    jsonPromise.catch(() => {});
+    const parsed = CfEstablishResponseSchema.safeParse(await Promise.race([jsonPromise, scope.abortPromise]));
+    if (p.isAborted() || !parsed.success) return false;
+    const setRemotePromise = p.pc.setRemoteDescription(parsed.data.sessionDescription);
+    setRemotePromise.catch(() => {});
+    await Promise.race([setRemotePromise, scope.abortPromise]);
+    return !p.isAborted();
+  } finally {
+    scope.cleanup();
   }
 }

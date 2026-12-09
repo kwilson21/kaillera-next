@@ -9,6 +9,12 @@ export interface SfuRemotePeer {
   readonly sessionId: string;
 }
 
+export interface IceServerConfig {
+  readonly urls: string | readonly string[];
+  readonly username?: string;
+  readonly credential?: string;
+}
+
 export interface SfuSessionCredentials {
   readonly provider: SfuProviderKind;
   readonly endpointUrl: string;
@@ -16,6 +22,8 @@ export interface SfuSessionCredentials {
   readonly token: string;
   readonly role: 'player' | 'watcher';
   readonly expiresAtMs: number;
+  readonly iceServers?: readonly IceServerConfig[];
+  readonly iceServersTtlSec?: number;
 }
 
 export interface SfuDiagnostics {
@@ -37,6 +45,9 @@ export interface SfuTransportAdapter extends TransportAdapter {
   readonly provider: SfuProviderKind;
   connect(credentials: SfuSessionCredentials): Promise<void>;
   syncRemotePeers?(peers: readonly SfuRemotePeer[]): Promise<void> | void;
+  updateIceServers?(iceServers: readonly IceServerConfig[]): Promise<boolean> | boolean | void;
+  getControlBufferedAmount?(): number;
+  onControlBufferLow?(handler: () => void): () => void;
   disconnect(): void;
   getState(): SfuConnectionState;
   getDiagnostics(): SfuDiagnostics;

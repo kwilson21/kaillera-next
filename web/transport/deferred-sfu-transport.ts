@@ -1,6 +1,12 @@
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportAdapter, TransportPath } from '../netcode/transport-iface.ts';
-import type { SfuProviderKind, SfuRemotePeer, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import type {
+  IceServerConfig,
+  SfuProviderKind,
+  SfuRemotePeer,
+  SfuSessionCredentials,
+  SfuTransportAdapter,
+} from './sfu-adapter.ts';
 
 export type SfuTransportFactory = (provider: SfuProviderKind, localSlot: number) => Promise<SfuTransportAdapter>;
 
@@ -20,6 +26,7 @@ export class DeferredSfuTransport implements TransportAdapter {
   private closed = false;
   private cancelPendingAttach: (() => void) | null = null;
   private latestRemotePeers: readonly SfuRemotePeer[] | null = null;
+  private latestIceServers: readonly IceServerConfig[] | null = null;
 
   get localSlot(): number {
     return this.boundSlot;
@@ -106,6 +113,9 @@ export class DeferredSfuTransport implements TransportAdapter {
         else adapter.close();
         return false;
       }
+      if (this.latestIceServers && adapter.updateIceServers) {
+        void adapter.updateIceServers(this.latestIceServers);
+      }
       if (this.latestRemotePeers && adapter.syncRemotePeers) {
         await adapter.syncRemotePeers(this.latestRemotePeers);
         if (isStale()) {
@@ -161,10 +171,22 @@ export class DeferredSfuTransport implements TransportAdapter {
     }
   }
 
+  async updateIceServers(iceServers: readonly IceServerConfig[]): Promise<boolean> {
+    this.latestIceServers = iceServers;
+    if (!this.inner?.updateIceServers) return true;
+    try {
+      const res = await this.inner.updateIceServers(iceServers);
+      return res !== false;
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     this.closed = true;
     this.connectGen += 1;
     this.latestRemotePeers = null;
+    this.latestIceServers = null;
     this.teardownInner();
   }
 

@@ -4,20 +4,25 @@ import {
   CfEstablishResponseSchema,
   CfNewDataChannelsResponseSchema,
   CfNewSessionResponseSchema,
+  DEFAULT_LOW_WATER_BYTES,
   DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS,
   MAX_REMOTE_SYNC_RETRIES,
   REMOTE_SYNC_BACKOFF_MS,
   closeRemotePeerChannels,
+  createDefaultPeerConnection,
   parseControlPayload,
   parseInputsPayload,
+  renegotiateIceRestart,
   scheduleRemoteRetry,
   subscribeRemotePeerChannels,
+  toRtcIceServers,
   type DataChannelPayload,
   type MinimalDataChannel,
   type MinimalPeerConnection,
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
 import type {
+  IceServerConfig,
   SfuConnectionState,
   SfuDiagnostics,
   SfuRemotePeer,
@@ -32,86 +37,10 @@ export type {
   MinimalPeerConnection,
 } from './cf-realtime-channels.ts';
 
-function wrapBrowserDataChannel(dc: RTCDataChannel): MinimalDataChannel {
-  let openHandler: (() => void) | null = null;
-  let closeHandler: (() => void) | null = null;
-  let msgHandler: ((event: { readonly data: DataChannelPayload }) => void) | null = null;
-  dc.onopen = () => openHandler?.();
-  dc.onclose = () => closeHandler?.();
-  dc.onmessage = (ev: MessageEvent) => {
-    const raw: unknown = ev.data;
-    if (typeof raw === 'string' || raw instanceof ArrayBuffer || raw instanceof Uint8Array) msgHandler?.({ data: raw });
-  };
-  return {
-    get label() {
-      return dc.label;
-    },
-    get readyState() {
-      return dc.readyState;
-    },
-    get bufferedAmount() {
-      return dc.bufferedAmount;
-    },
-    get binaryType() {
-      return dc.binaryType;
-    },
-    set binaryType(val: string) {
-      dc.binaryType = val === 'blob' ? 'blob' : 'arraybuffer';
-    },
-    get onopen() {
-      return openHandler;
-    },
-    set onopen(fn) {
-      openHandler = fn;
-    },
-    get onclose() {
-      return closeHandler;
-    },
-    set onclose(fn) {
-      closeHandler = fn;
-    },
-    get onmessage() {
-      return msgHandler;
-    },
-    set onmessage(fn) {
-      msgHandler = fn;
-    },
-    send(data: string | Uint8Array) {
-      if (typeof data === 'string') return void dc.send(data);
-      const copy = new Uint8Array(data.byteLength);
-      copy.set(data);
-      dc.send(copy);
-    },
-    close() {
-      dc.close();
-    },
-  };
-}
-
-function createDefaultPeerConnection(): MinimalPeerConnection {
-  const pc = new RTCPeerConnection({ iceServers: [] });
-  return {
-    createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
-    async createOffer() {
-      const offer = await pc.createOffer();
-      return offer.sdp !== undefined ? { type: 'offer' as const, sdp: offer.sdp } : { type: 'offer' as const };
-    },
-    async setLocalDescription(desc) {
-      await pc.setLocalDescription(desc);
-    },
-    async setRemoteDescription(desc) {
-      await pc.setRemoteDescription(desc);
-    },
-    close() {
-      pc.close();
-    },
-  };
-}
-
 export interface CfRealtimeAdapterOptions {
   readonly localSlot: number;
   readonly fetchImpl?: typeof fetch;
-  readonly createPeerConnection?: () => MinimalPeerConnection;
+  readonly createPeerConnection?: (iceServers: readonly IceServerConfig[]) => MinimalPeerConnection;
   readonly subscribeTimeoutMs?: number | undefined;
   readonly onRemoteSyncError?: ((message: string) => void) | undefined;
   readonly scheduleRetry?: ((delayMs: number, fn: () => void) => () => void) | undefined;
@@ -126,12 +55,13 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   readonly localSlot: number;
 
   private readonly fetchImpl: typeof fetch;
-  private readonly createPeerConnection: () => MinimalPeerConnection;
+  private readonly createPeerConnection: (iceServers: readonly IceServerConfig[]) => MinimalPeerConnection;
   private readonly subscribeTimeoutMs: number;
   private readonly onRemoteSyncError: ((message: string) => void) | null;
   private readonly scheduleRetry: (delayMs: number, fn: () => void) => () => void;
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
+  private readonly controlLowHandlers = new Set<() => void>();
   private readonly rttBySlot = new Map<number, number>();
   private readonly remoteChannels = new Map<number, RemotePeerChannels>();
   private readonly inFlightRemote = new Set<string>();
@@ -141,11 +71,14 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private baseUrl: string | null = null;
   private authToken: string | null = null;
   private pc: MinimalPeerConnection | null = null;
+  private iceServers: readonly IceServerConfig[] = [];
   private inputsDc: MinimalDataChannel | null = null;
   private controlDc: MinimalDataChannel | null = null;
   private desiredRemotePeers = new Map<number, string>();
   private connectGeneration = 0;
   private connectAbort: AbortController | null = null;
+  private iceRestartGen = 0;
+  private iceRestartAbort: AbortController | null = null;
   private cancelRemoteRetry: (() => void) | null = null;
   private remoteRetryAttempt = 0;
   private bytesSent = 0;
@@ -181,7 +114,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   private cleanupResources(): void {
     this.clearRemoteRetryTimer();
+    this.iceRestartGen += 1;
+    this.iceRestartAbort?.abort();
+    this.iceRestartAbort = null;
     this.remoteRetryAttempt = 0;
+    if (this.inputsDc) this.inputsDc.onmessage = null;
+    if (this.controlDc) {
+      this.controlDc.onbufferedamountlow = null;
+      this.controlDc.onmessage = null;
+    }
     this.inputsDc?.close();
     this.controlDc?.close();
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
@@ -246,7 +187,12 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       }
 
       // Step 3: Create negotiated local DataChannels using server-assigned IDs, then establish SDP.
-      const pc = this.createPeerConnection();
+      if (this.iceServers.length === 0 && credentials.iceServers) {
+        this.iceServers = credentials.iceServers;
+      }
+      const pc = this.createPeerConnection(
+        this.iceServers.length > 0 ? this.iceServers : (credentials.iceServers ?? []),
+      );
       this.pc = pc;
       this.inputsDc = pc.createDataChannel('inputs', {
         negotiated: true,
@@ -258,6 +204,10 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       this.inputsDc.onmessage = (ev) => this.handleInputsMessage(ev.data);
 
       this.controlDc = pc.createDataChannel('control', { negotiated: true, id: controlAlloc.id, ordered: true });
+      this.controlDc.bufferedAmountLowThreshold = DEFAULT_LOW_WATER_BYTES;
+      this.controlDc.onbufferedamountlow = () => {
+        for (const handler of Array.from(this.controlLowHandlers)) handler();
+      };
       this.controlDc.onmessage = (ev) => this.handleControlMessage(ev.data);
 
       const offer = await pc.createOffer();
@@ -388,7 +338,11 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.connectGeneration += 1;
     this.connectAbort?.abort();
     this.connectAbort = null;
+    this.iceRestartGen += 1;
+    this.iceRestartAbort?.abort();
+    this.iceRestartAbort = null;
     this.desiredRemotePeers.clear();
+    this.controlLowHandlers.clear();
     this.cleanupResources();
     this.state = 'closed';
   }
@@ -430,10 +384,52 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     };
   }
 
+  async updateIceServers(iceServers: readonly IceServerConfig[]): Promise<boolean> {
+    this.iceServers = iceServers;
+    if (!this.pc) return true;
+    try {
+      this.pc.setConfiguration?.({ iceServers: toRtcIceServers(iceServers) });
+    } catch {
+      return false;
+    }
+    if (this.state !== 'connected' || !this.sessionId || !this.baseUrl || !this.authToken) return true;
+    this.iceRestartAbort?.abort();
+    const ac = new AbortController();
+    this.iceRestartAbort = ac;
+    const connGen = this.connectGeneration;
+    const restartGen = ++this.iceRestartGen;
+    try {
+      return await renegotiateIceRestart({
+        pc: this.pc,
+        fetchImpl: this.fetchImpl,
+        baseUrl: this.baseUrl,
+        sessionId: this.sessionId,
+        authToken: this.authToken,
+        timeoutMs: this.subscribeTimeoutMs,
+        signal: ac.signal,
+        isAborted: () =>
+          this.connectGeneration !== connGen || this.iceRestartGen !== restartGen || this.state !== 'connected',
+      });
+    } catch {
+      return false;
+    }
+  }
+
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
     this.controlHandlers.add(handler);
     return () => {
       this.controlHandlers.delete(handler);
+    };
+  }
+
+  getControlBufferedAmount(): number {
+    return this.controlDc?.bufferedAmount ?? 0;
+  }
+
+  onControlBufferLow(handler: () => void): () => void {
+    this.controlLowHandlers.add(handler);
+    return () => {
+      this.controlLowHandlers.delete(handler);
     };
   }
 

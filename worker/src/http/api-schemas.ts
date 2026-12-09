@@ -46,6 +46,13 @@ export const SfuCredentialsBodySchema = z
   })
   .strict();
 
+export const SfuIceBodySchema = z
+  .object({
+    roomId: RoomIdSchema,
+    reconnectToken: z.string().min(1).optional(),
+  })
+  .strict();
+
 export const UploadTokenBodySchema = z
   .object({
     roomId: RoomIdSchema,

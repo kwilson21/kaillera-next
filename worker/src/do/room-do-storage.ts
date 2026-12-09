@@ -120,6 +120,7 @@ export interface VerifyMemberInput {
   readonly tokenAttemptId?: number;
   readonly spectatorPid?: string;
   readonly forNewSfuSession?: boolean | undefined;
+  readonly forSfuCredentials?: boolean | undefined;
 }
 
 export interface VerifyMemberResult {
@@ -130,6 +131,7 @@ export interface VerifyMemberResult {
   readonly attemptId?: number;
   readonly pinnedSfuProvider?: SfuProvider | undefined;
   readonly rateLimited?: boolean | undefined;
+  readonly turnEligible?: boolean | undefined;
 }
 
 export interface RoomDOControllerOptions {
@@ -232,6 +234,7 @@ export const VerifyMemberRequestSchema = z
     tokenAttemptId: z.number().int().min(0).optional(),
     spectatorPid: z.string().min(1).max(64).optional(),
     forNewSfuSession: z.boolean().optional(),
+    forSfuCredentials: z.boolean().optional(),
   })
   .strict();
 
@@ -254,6 +257,7 @@ export const VerifyMemberResponseSchema = z.object({
   attemptId: z.number().int().optional(),
   pinnedSfuProvider: SfuProviderSchema.optional(),
   rateLimited: z.boolean().optional(),
+  turnEligible: z.boolean().optional(),
 });
 
 export const VerifySfuSessionResponseSchema = z.object({
@@ -287,6 +291,7 @@ interface MutableVerifyMemberRes {
   attemptId?: number;
   pinnedSfuProvider?: SfuProvider;
   rateLimited?: boolean;
+  turnEligible?: boolean;
 }
 
 export function toUploadScopeResult(parsed: z.infer<typeof UploadScopeResponseSchema>): UploadScopeResult {
@@ -312,6 +317,7 @@ export function toVerifyMemberResult(parsed: z.infer<typeof VerifyMemberResponse
   if (parsed.slot !== undefined) result.slot = parsed.slot;
   if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
   if (parsed.pinnedSfuProvider !== undefined) result.pinnedSfuProvider = parsed.pinnedSfuProvider;
+  if (parsed.turnEligible !== undefined) result.turnEligible = parsed.turnEligible;
   return result;
 }
 
