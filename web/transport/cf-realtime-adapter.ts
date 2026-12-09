@@ -4,9 +4,13 @@ import {
   CfEstablishResponseSchema,
   CfNewDataChannelsResponseSchema,
   CfNewSessionResponseSchema,
+  DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS,
+  MAX_REMOTE_SYNC_RETRIES,
+  REMOTE_SYNC_BACKOFF_MS,
   closeRemotePeerChannels,
   parseControlPayload,
   parseInputsPayload,
+  scheduleRemoteRetry,
   subscribeRemotePeerChannels,
   type DataChannelPayload,
   type MinimalDataChannel,
@@ -108,6 +112,9 @@ export interface CfRealtimeAdapterOptions {
   readonly localSlot: number;
   readonly fetchImpl?: typeof fetch;
   readonly createPeerConnection?: () => MinimalPeerConnection;
+  readonly subscribeTimeoutMs?: number | undefined;
+  readonly onRemoteSyncError?: ((message: string) => void) | undefined;
+  readonly scheduleRetry?: ((delayMs: number, fn: () => void) => () => void) | undefined;
 }
 
 /**
@@ -120,6 +127,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   private readonly fetchImpl: typeof fetch;
   private readonly createPeerConnection: () => MinimalPeerConnection;
+  private readonly subscribeTimeoutMs: number;
+  private readonly onRemoteSyncError: ((message: string) => void) | null;
+  private readonly scheduleRetry: (delayMs: number, fn: () => void) => () => void;
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
   private readonly rttBySlot = new Map<number, number>();
@@ -136,6 +146,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private desiredRemotePeers = new Map<number, string>();
   private connectGeneration = 0;
   private connectAbort: AbortController | null = null;
+  private cancelRemoteRetry: (() => void) | null = null;
+  private remoteRetryAttempt = 0;
   private bytesSent = 0;
   private bytesReceived = 0;
 
@@ -143,13 +155,33 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.localSlot = opts.localSlot;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.createPeerConnection = opts.createPeerConnection ?? createDefaultPeerConnection;
+    this.subscribeTimeoutMs =
+      opts.subscribeTimeoutMs !== undefined && Number.isFinite(opts.subscribeTimeoutMs) && opts.subscribeTimeoutMs > 0
+        ? opts.subscribeTimeoutMs
+        : DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS;
+    this.onRemoteSyncError = opts.onRemoteSyncError ?? null;
+    this.scheduleRetry = opts.scheduleRetry ?? scheduleRemoteRetry;
   }
 
   private isAbortedConnect(gen: number): boolean {
     return this.connectGeneration !== gen || this.state === 'closed';
   }
 
+  private clearRemoteRetryTimer(): void {
+    this.cancelRemoteRetry?.();
+    this.cancelRemoteRetry = null;
+  }
+
+  private hasMissingDesiredPeers(): boolean {
+    for (const [slot, sid] of this.desiredRemotePeers.entries()) {
+      if (this.remoteChannels.get(slot)?.sessionId !== sid) return true;
+    }
+    return false;
+  }
+
   private cleanupResources(): void {
+    this.clearRemoteRetryTimer();
+    this.remoteRetryAttempt = 0;
     this.inputsDc?.close();
     this.controlDc?.close();
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
@@ -271,6 +303,12 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         this.remoteChannels.delete(slot);
       }
     }
+    if (!this.hasMissingDesiredPeers()) {
+      this.clearRemoteRetryTimer();
+      this.remoteRetryAttempt = 0;
+      return;
+    }
+    this.clearRemoteRetryTimer();
     await this.syncDesiredRemotePeers();
   }
 
@@ -283,6 +321,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       this.baseUrl,
       this.authToken,
     ];
+    let lastErrorMsg: string | null = null;
     const tasks: Promise<void>[] = [];
     for (const [slot, peerSessionId] of this.desiredRemotePeers.entries()) {
       const key = `${slot}:${peerSessionId}`;
@@ -300,6 +339,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
               slot,
               peerSessionId,
               signal: this.connectAbort?.signal,
+              timeoutMs: this.subscribeTimeoutMs,
               shouldContinue: () =>
                 !this.isAbortedConnect(gen) && this.pc === pc && this.desiredRemotePeers.get(slot) === peerSessionId,
               onInputs: (data) => this.handleInputsMessage(data, slot),
@@ -307,14 +347,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
             });
             if (!entry) return;
             if (this.isAbortedConnect(gen) || this.pc !== pc || this.desiredRemotePeers.get(slot) !== peerSessionId) {
-              closeRemotePeerChannels(entry);
-              return;
+              return closeRemotePeerChannels(entry);
             }
             const prev = this.remoteChannels.get(slot);
             if (prev) closeRemotePeerChannels(prev);
             this.remoteChannels.set(slot, entry);
           } catch (err) {
-            if (!this.isAbortedConnect(gen)) throw err;
+            if (!this.isAbortedConnect(gen)) {
+              lastErrorMsg = err instanceof Error ? err.message : 'Remote SFU peer subscription failed';
+            }
           } finally {
             this.inFlightRemote.delete(key);
           }
@@ -322,6 +363,25 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       );
     }
     await Promise.all(tasks);
+    if (this.isAbortedConnect(gen) || this.state !== 'connected' || this.pc !== pc) return;
+    if (!this.hasMissingDesiredPeers()) {
+      this.clearRemoteRetryTimer();
+      this.remoteRetryAttempt = 0;
+      return;
+    }
+    if (lastErrorMsg === null) return;
+    if (this.remoteRetryAttempt < MAX_REMOTE_SYNC_RETRIES) {
+      const delayMs = REMOTE_SYNC_BACKOFF_MS[this.remoteRetryAttempt] ?? 2000;
+      this.remoteRetryAttempt += 1;
+      this.clearRemoteRetryTimer();
+      this.cancelRemoteRetry = this.scheduleRetry(delayMs, () => {
+        this.cancelRemoteRetry = null;
+        if (!this.isAbortedConnect(gen) && this.hasMissingDesiredPeers()) void this.syncDesiredRemotePeers();
+      });
+      return;
+    }
+    this.clearRemoteRetryTimer();
+    this.onRemoteSyncError?.(lastErrorMsg);
   }
 
   disconnect(): void {

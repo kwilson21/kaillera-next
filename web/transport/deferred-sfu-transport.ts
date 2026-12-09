@@ -107,11 +107,7 @@ export class DeferredSfuTransport implements TransportAdapter {
         return false;
       }
       if (this.latestRemotePeers && adapter.syncRemotePeers) {
-        try {
-          await adapter.syncRemotePeers(this.latestRemotePeers);
-        } catch {
-          // Transient remote-peer sync errors must not tear down an established local session.
-        }
+        await adapter.syncRemotePeers(this.latestRemotePeers);
         if (isStale()) {
           if (this.inner === adapter) this.closeAdapterOnly();
           else adapter.close();

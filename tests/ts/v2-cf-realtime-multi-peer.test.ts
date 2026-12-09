@@ -196,3 +196,138 @@ test('CfRealtimeAdapter aborts in-flight remote sync on close() and DeferredSfuT
   assert.equal(pc.created.length, countBeforeClose);
   assert.equal(adapter.getState(), 'closed');
 });
+
+test('CfRealtimeAdapter aborts stalled remote subscribe at subscribeTimeoutMs, removes inFlightRemote, and retries cleanly', async () => {
+  let remoteAttempt = 0;
+  let stalledSignal: AbortSignal | null | undefined;
+  const errors: string[] = [];
+  const pc = makeMockPcHarness();
+  const baseFetch = makeCfFetch('cf-sess-0', []);
+  const scheduled: Array<{ delayMs: number; fn: () => void }> = [];
+  const adapter = new CfRealtimeAdapter({
+    localSlot: 0,
+    subscribeTimeoutMs: 25,
+    onRemoteSyncError: (msg) => errors.push(msg),
+    scheduleRetry: (delayMs, fn) => {
+      scheduled.push({ delayMs, fn });
+      return () => {};
+    },
+    createPeerConnection: () => pc.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        remoteAttempt += 1;
+        if (remoteAttempt === 1) {
+          stalledSignal = init?.signal;
+          return new Promise<Response>(() => {});
+        }
+      }
+      return baseFetch(input, init);
+    },
+  });
+  await adapter.connect(makeCreds(0));
+  await adapter.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  assert.equal(stalledSignal?.aborted, true);
+  assert.deepEqual([remoteAttempt, scheduled.length, scheduled[0]?.delayMs], [1, 1, 250]);
+  scheduled.shift()!.fn();
+  for (let i = 0; i < 20 && !pc.created.some((c) => c.label === 'inputs-p1'); i += 1) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.ok(pc.created.some((c) => c.label === 'inputs-p1'));
+  assert.deepEqual([remoteAttempt, errors.length], [2, 0]);
+  adapter.close();
+});
+
+test('CfRealtimeAdapter recovers via bounded backoff in idle room, triggers onRemoteSyncError on exhaustion, and cancels timer on close', async () => {
+  // 1) Transient 500s recover via [250, 500] backoff without a second syncRemotePeers call.
+  let attempt1 = 0;
+  const delays1: number[] = [];
+  const errors1: string[] = [];
+  const retries1: Array<() => void> = [];
+  const pc1 = makeMockPcHarness();
+  const baseFetch1 = makeCfFetch('cf-sess-0', []);
+  const a1 = new CfRealtimeAdapter({
+    localSlot: 0,
+    onRemoteSyncError: (m) => errors1.push(m),
+    scheduleRetry: (d, fn) => {
+      delays1.push(d);
+      retries1.push(fn);
+      return () => {};
+    },
+    createPeerConnection: () => pc1.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        attempt1 += 1;
+        if (attempt1 <= 2) return new Response('err', { status: 500 });
+      }
+      return baseFetch1(input, init);
+    },
+  });
+  await a1.connect(makeCreds(0));
+  await a1.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  assert.equal(retries1.length, 1);
+  retries1.shift()!();
+  for (let i = 0; i < 20 && delays1.length < 2; i += 1) await new Promise((r) => setTimeout(r, 2));
+  retries1.shift()!();
+  for (let i = 0; i < 20 && !pc1.created.some((c) => c.label === 'inputs-p1'); i += 1) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.deepEqual([delays1, attempt1, errors1.length], [[250, 500], 3, 0]);
+  a1.close();
+
+  // 2) Exhaustion after [250, 500, 1000, 2000] calls onRemoteSyncError; close() cancels pending retry timer.
+  const delays2: number[] = [];
+  const errors2: string[] = [];
+  const retries2: Array<() => void> = [];
+  let cancelCount = 0;
+  const pc2 = makeMockPcHarness();
+  const baseFetch2 = makeCfFetch('cf-sess-0', []);
+  const a2 = new CfRealtimeAdapter({
+    localSlot: 0,
+    onRemoteSyncError: (m) => errors2.push(m),
+    scheduleRetry: (d, fn) => {
+      delays2.push(d);
+      retries2.push(fn);
+      return () => {
+        cancelCount += 1;
+      };
+    },
+    createPeerConnection: () => pc2.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        return new Response('down', { status: 503 });
+      }
+      return baseFetch2(input, init);
+    },
+  });
+  await a2.connect(makeCreds(0));
+  await a2.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  for (let step = 0; step < 4; step += 1) {
+    assert.equal(errors2.length, 0);
+    retries2.shift()!();
+    for (let i = 0; i < 20 && delays2.length < step + 2 && errors2.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  }
+  assert.deepEqual(delays2, [250, 500, 1000, 2000]);
+  assert.equal(errors2.length, 1);
+
+  // Verify close() cancels an active pending retry timer.
+  const a3 = new CfRealtimeAdapter({
+    localSlot: 0,
+    scheduleRetry: (_d, _fn) => () => {
+      cancelCount += 1;
+    },
+    createPeerConnection: () => makeMockPcHarness().pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        return new Response('down', { status: 503 });
+      }
+      return baseFetch2(input, init);
+    },
+  });
+  await a3.connect(makeCreds(0));
+  const beforeCloseCancel = cancelCount;
+  await a3.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  a3.close();
+  assert.equal(cancelCount, beforeCloseCancel + 1);
+});

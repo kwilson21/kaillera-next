@@ -48,13 +48,17 @@ export { fetchSfuCredentials };
  * Creates the configured SFU transport adapter.
  * LiveKit (`livekit-client`) and CF Realtime are dynamically imported after Zod jitless setup.
  */
-export async function createSfuTransport(provider: SfuProviderKind, localSlot: number): Promise<SfuTransportAdapter> {
+export async function createSfuTransport(
+  provider: SfuProviderKind,
+  localSlot: number,
+  onRemoteSyncError?: (message: string) => void,
+): Promise<SfuTransportAdapter> {
   if (provider === 'livekit') {
     const mod = await import('../transport/livekit-adapter.ts');
     return new mod.LiveKitAdapter({ localSlot });
   }
   const mod = await import('../transport/cf-realtime-adapter.ts');
-  return new mod.CfRealtimeAdapter({ localSlot });
+  return new mod.CfRealtimeAdapter({ localSlot, onRemoteSyncError });
 }
 
 export interface MountedPlayApp {
@@ -174,7 +178,7 @@ export async function mountPlayV2Dom(
         const connected = await transport.attachAndConnect(
           assignedSlot,
           creds,
-          createSfuTransport,
+          (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
           DEFAULT_SFU_ATTACH_TIMEOUT_MS,
         );
         if (connected) {
@@ -206,7 +210,7 @@ export async function mountPlayV2Dom(
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
       ensureSfuConnected(view);
-      if (view.sfuPeers) void Promise.resolve(transport.syncRemotePeers(view.sfuPeers)).catch(() => {});
+      if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
     },
     onSealRequest: (req) => {
       const frontier = Math.max(0, opts.getHighestContiguousFrame?.(req.departedSlot) ?? lastSnapshot?.frame ?? 0);

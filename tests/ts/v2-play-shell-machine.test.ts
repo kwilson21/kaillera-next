@@ -354,6 +354,13 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       'web/transport/deferred-sfu-transport.ts',
       [{ waitId: 'sfu-attach-connect', pattern: 'timer = globalThis.setTimeout(() => {' }],
     ],
+    [
+      'web/transport/cf-realtime-channels.ts',
+      [
+        { waitId: 'sfu-attach-connect', pattern: 'const timer = globalThis.setTimeout(() => {' },
+        { waitId: 'sfu-attach-connect', pattern: 'const timer = globalThis.setTimeout(() => {' },
+      ],
+    ],
   ]);
   for (const file of tsFiles) {
     const src = readRepo(file);
