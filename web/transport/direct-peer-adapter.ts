@@ -4,25 +4,23 @@ import {
   createDefaultPeerConnection,
   type DirectDataChannelLike,
   type DirectIceCandidateInit,
+  type DirectPeerAdapterOptions,
   type DirectPeerConnectionLike,
   type DirectStatsEntry,
 } from './direct-rtc-shim.ts';
 import { isOfferInitiator } from './peer-connection-machine.ts';
 
-export type { DirectDataChannelLike, DirectIceCandidateInit, DirectPeerConnectionLike, DirectStatsEntry };
+export type {
+  DirectDataChannelLike,
+  DirectIceCandidateInit,
+  DirectPeerAdapterOptions,
+  DirectPeerConnectionLike,
+  DirectStatsEntry,
+};
 export { createDefaultPeerConnection };
 
 export const MAX_INPUT_DC_BUFFERED_BYTES = 16_384;
-
-export interface DirectPeerAdapterOptions {
-  readonly localSlot: number;
-  readonly remoteSlot: number;
-  readonly iceServers?: readonly RTCIceServer[] | undefined;
-  readonly createPeerConnection?: ((iceServers: readonly RTCIceServer[]) => DirectPeerConnectionLike) | undefined;
-  readonly onSignal?: ((probeGeneration: number, signal: RtcSignalPayload) => void) | undefined;
-  readonly onChannelOpen?: ((probeGeneration: number) => void) | undefined;
-  readonly onIceFailed?: ((probeGeneration: number) => void) | undefined;
-}
+export const DIRECT_DISCONNECT_GRACE_MS = 1_500;
 
 /** Unordered/unreliable 1v1 direct WebRTC `inputs` adapter (zero PC allocation until `startProbe`). */
 export class DirectPeerAdapter implements TransportAdapter {
@@ -30,6 +28,7 @@ export class DirectPeerAdapter implements TransportAdapter {
   readonly remoteSlot: number;
   private readonly iceServers: readonly RTCIceServer[];
   private readonly createPcFn: (iceServers: readonly RTCIceServer[]) => DirectPeerConnectionLike;
+  private readonly nowMsFn: () => number;
   private readonly onSignalFn: ((probeGeneration: number, signal: RtcSignalPayload) => void) | undefined;
   private readonly onChannelOpenFn: ((probeGeneration: number) => void) | undefined;
   private readonly onIceFailedFn: ((probeGeneration: number) => void) | undefined;
@@ -42,6 +41,7 @@ export class DirectPeerAdapter implements TransportAdapter {
   private opSeq = 0;
   private remoteDescSet = false;
   private pendingIce: DirectIceCandidateInit[] = [];
+  private disconnectedSinceMs: number | null = null;
   private lastRttMs = 0;
 
   constructor(opts: DirectPeerAdapterOptions) {
@@ -49,6 +49,7 @@ export class DirectPeerAdapter implements TransportAdapter {
     this.remoteSlot = opts.remoteSlot;
     this.iceServers = opts.iceServers ?? [];
     this.createPcFn = opts.createPeerConnection ?? createDefaultPeerConnection;
+    this.nowMsFn = opts.nowMs ?? (() => Date.now());
     this.onSignalFn = opts.onSignal;
     this.onChannelOpenFn = opts.onChannelOpen;
     this.onIceFailedFn = opts.onIceFailed;
@@ -77,11 +78,11 @@ export class DirectPeerAdapter implements TransportAdapter {
         sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
       });
     };
-    pc.oniceconnectionstatechange = () => {
-      if (this.opSeq === op && (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed')) {
-        this.onIceFailedFn?.(probeGeneration);
-      }
+    const onStateChange = () => {
+      if (this.opSeq === op) this.evaluateConnectionState(pc, probeGeneration, this.nowMsFn());
     };
+    pc.oniceconnectionstatechange = onStateChange;
+    pc.onconnectionstatechange = onStateChange;
     if (isOfferInitiator(this.localSlot, this.remoteSlot)) {
       this.bindInputsChannel(
         pc.createDataChannel('inputs', { ordered: false, maxRetransmits: 0 }),
@@ -137,6 +138,31 @@ export class DirectPeerAdapter implements TransportAdapter {
       await pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
       if (this.opSeq === op) await this.flushPendingIce(pc, op);
     });
+  }
+
+  checkConnectionHealth(nowMs: number = this.nowMsFn()): void {
+    if (this.pc && this.activeGen !== null) {
+      this.evaluateConnectionState(this.pc, this.activeGen, nowMs);
+    }
+  }
+
+  private evaluateConnectionState(pc: DirectPeerConnectionLike, probeGeneration: number, nowMs: number): void {
+    const ice = pc.iceConnectionState;
+    const conn = pc.connectionState;
+    if (ice === 'failed' || ice === 'closed' || conn === 'failed' || conn === 'closed') {
+      this.disconnectedSinceMs = null;
+      this.onIceFailedFn?.(probeGeneration);
+      return;
+    }
+    if (ice === 'disconnected' || conn === 'disconnected') {
+      this.disconnectedSinceMs ??= nowMs;
+      if (nowMs - this.disconnectedSinceMs >= DIRECT_DISCONNECT_GRACE_MS) {
+        this.disconnectedSinceMs = null;
+        this.onIceFailedFn?.(probeGeneration);
+      }
+      return;
+    }
+    this.disconnectedSinceMs = null;
   }
 
   async pollStatsRtt(): Promise<number | null> {
@@ -196,6 +222,7 @@ export class DirectPeerAdapter implements TransportAdapter {
     this.activeGen = null;
     this.remoteDescSet = false;
     this.pendingIce = [];
+    this.disconnectedSinceMs = null;
     this.lastRttMs = 0;
     const dc = this.inputsDc;
     this.inputsDc = null;
@@ -210,7 +237,7 @@ export class DirectPeerAdapter implements TransportAdapter {
     const pc = this.pc;
     this.pc = null;
     if (pc) {
-      pc.onicecandidate = pc.oniceconnectionstatechange = pc.ondatachannel = null;
+      pc.onicecandidate = pc.oniceconnectionstatechange = pc.onconnectionstatechange = pc.ondatachannel = null;
       try {
         pc.close();
       } catch {

@@ -1,6 +1,18 @@
+import type { RtcSignalPayload } from '../../shared/protocol/control-schemas.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { FallbackReason } from './dual-path.ts';
 import type { PeerConnectionState, PeerPolicy } from './peer-connection-machine.ts';
+
+export interface DirectPeerAdapterOptions {
+  readonly localSlot: number;
+  readonly remoteSlot: number;
+  readonly iceServers?: readonly RTCIceServer[] | undefined;
+  readonly createPeerConnection?: ((iceServers: readonly RTCIceServer[]) => DirectPeerConnectionLike) | undefined;
+  readonly nowMs?: (() => number) | undefined;
+  readonly onSignal?: ((probeGeneration: number, signal: RtcSignalPayload) => void) | undefined;
+  readonly onChannelOpen?: ((probeGeneration: number) => void) | undefined;
+  readonly onIceFailed?: ((probeGeneration: number) => void) | undefined;
+}
 
 export interface DirectDataChannelLike {
   readonly label?: string;
@@ -40,6 +52,7 @@ export interface DirectPeerConnectionLike {
       }) => void)
     | null;
   oniceconnectionstatechange: (() => void) | null;
+  onconnectionstatechange?: (() => void) | null;
   ondatachannel: ((event: { readonly channel: DirectDataChannelLike }) => void) | null;
   createDataChannel(
     label: string,
@@ -105,6 +118,7 @@ export function createDefaultPeerConnection(iceServers: readonly RTCIceServer[])
     },
     onicecandidate: null,
     oniceconnectionstatechange: null,
+    onconnectionstatechange: null,
     ondatachannel: null,
     createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
     createOffer: async () => {
@@ -123,6 +137,7 @@ export function createDefaultPeerConnection(iceServers: readonly RTCIceServer[])
   };
   pc.onicecandidate = (ev) => wrapped.onicecandidate?.({ candidate: ev.candidate });
   pc.oniceconnectionstatechange = () => wrapped.oniceconnectionstatechange?.();
+  pc.onconnectionstatechange = () => wrapped.onconnectionstatechange?.();
   pc.ondatachannel = (ev) => wrapped.ondatachannel?.({ channel: wrapBrowserDataChannel(ev.channel) });
   return wrapped;
 }

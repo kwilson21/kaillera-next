@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { ControlMessage, ControlRtcSignal } from '../../shared/protocol/control-schemas.ts';
+import {
+  ControlMessageSchema,
+  type ControlMessage,
+  type ControlRtcSignal,
+} from '../../shared/protocol/control-schemas.ts';
 import type { TransportAdapter, TransportPath } from '../../web/netcode/transport-iface.ts';
 import { DirectPathController } from '../../web/transport/direct-path-controller.ts';
 import {
+  DIRECT_DISCONNECT_GRACE_MS,
   MAX_INPUT_DC_BUFFERED_BYTES,
   type DirectDataChannelLike,
   type DirectIceCandidateInit,
@@ -38,10 +43,11 @@ function createFakeSfu(localSlot: number): FakeSfu {
     getRttMs: () => sfu.rttMs,
     sendInputs: (p) => void sentInputs.push(p),
     sendControl(m) {
-      sentControls.push(m);
+      const validated = ControlMessageSchema.parse(m);
+      sentControls.push(validated);
       if (sfu.peer) {
-        sfu.peer.peerControls.push({ from: localSlot, msg: m });
-        sfu.peer.deliverControl(localSlot, m);
+        sfu.peer.peerControls.push({ from: localSlot, msg: validated });
+        sfu.peer.deliverControl(localSlot, validated);
       }
     },
     deliverControl(from, m) {
@@ -224,7 +230,9 @@ describe('DirectPathController + DirectPeerAdapter (#5)', () => {
       createPeerConnection: () => (activePc = new FakePc()),
     });
     c0.onSfuOpened(100);
-    c0.startDirectProbe(100);
+    assert.equal(c0.startDirectProbe(100), true);
+    assert.equal(c0.startDirectProbe(100), false, 'repeated startDirectProbe during direct-probing must return false');
+    assert.equal(c0.getState().probeGeneration, 1);
     await flush();
 
     const from1 = (pg: number, signal: ControlRtcSignal['signal']): ControlRtcSignal => ({
@@ -277,6 +285,44 @@ describe('DirectPathController + DirectPeerAdapter (#5)', () => {
     await ctrl.pollRtt(clock.ms);
     assert.equal(ctrl.getTransport().getActivePath(), 'sfu');
     assert.equal(pcs[2]!.closed, true);
+
+    // tick() RTT fallback when SFU RTT improves below directRtt - 25.
+    sfu.rttMs = 60;
+    ctrl.startDirectProbe(clock.ms);
+    await flush();
+    pcs[3]!.createdDc!.openPair(new FakeDc('inputs'));
+    pcs[3]!.statsRttSec = 0.05; // 50ms <= 60 + 25
+    await ctrl.pollRtt(clock.ms);
+    assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+    sfu.rttMs = 10; // now 50ms > 10 + 25
+    ctrl.tick(clock.ms);
+    assert.equal(ctrl.getState().phase, 'sfu-connected');
+    assert.equal(ctrl.getTransport().getActivePath(), 'sfu');
+    assert.equal(pcs[3]!.closed, true);
+
+    // ICE 'disconnected' recovery < 1500ms stays direct; >= 1500ms falls back via tick().
+    sfu.rttMs = 60;
+    ctrl.startDirectProbe(clock.ms);
+    await flush();
+    pcs[4]!.createdDc!.openPair(new FakeDc('inputs'));
+    pcs[4]!.iceConnectionState = 'disconnected';
+    pcs[4]!.oniceconnectionstatechange?.();
+    clock.ms += DIRECT_DISCONNECT_GRACE_MS - 200;
+    ctrl.tick(clock.ms);
+    assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+    pcs[4]!.iceConnectionState = 'connected';
+    pcs[4]!.oniceconnectionstatechange?.();
+    clock.ms += 2_000;
+    ctrl.tick(clock.ms);
+    assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+
+    pcs[4]!.iceConnectionState = 'disconnected';
+    pcs[4]!.oniceconnectionstatechange?.();
+    clock.ms += DIRECT_DISCONNECT_GRACE_MS;
+    ctrl.tick(clock.ms);
+    assert.equal(ctrl.getState().phase, 'sfu-connected');
+    assert.equal(ctrl.getTransport().getActivePath(), 'sfu');
+    assert.equal(pcs[4]!.closed, true);
 
     for (const action of [
       () => ctrl.onNetworkChanged(clock.ms),

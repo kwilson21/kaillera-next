@@ -48,6 +48,7 @@ export class DirectPathController {
       remoteSlot: opts.remoteSlot,
       iceServers: opts.iceServers ?? [],
       createPeerConnection: opts.createPeerConnection,
+      nowMs: this.nowMsFn,
       onSignal: (probeGen, signal) => this.handleLocalSignal(probeGen, signal),
       onChannelOpen: (probeGen) => this.handleChannelOpen(probeGen),
       onIceFailed: (probeGen) => this.handleIceFailed(probeGen),
@@ -94,9 +95,11 @@ export class DirectPathController {
   }
 
   startDirectProbe(nowMs: number = this.nowMsFn()): boolean {
-    if (this.closed) return false;
+    if (this.closed || this.machine.phase !== 'sfu-connected') return false;
     this.apply({ type: 'START_DIRECT_PROBE', nowMs });
-    if (!isDirectPolicyEligible(this.machine.policy) || this.machine.phase !== 'direct-probing') return false;
+    if (!isDirectPolicyEligible(this.machine.policy) || this.machine.localSlot === this.machine.remoteSlot) {
+      return false;
+    }
     this.dual.beginDirectProbe(nowMs);
     this.direct.startProbe(this.machine.probeGeneration);
     return true;
@@ -106,28 +109,11 @@ export class DirectPathController {
     if (wasDirect && this.machine.phase === 'sfu-connected') this.teardownDirectPath();
   }
 
-  onNetworkChanged(nowMs: number = this.nowMsFn()): void {
-    if (this.closed) return;
-    const wasDirect = isDirect(this.machine.phase);
-    this.apply({ type: 'NETWORK_CHANGED', nowMs });
-    this.fallbackIfLeftDirect(wasDirect);
-  }
-
-  tick(nowMs: number = this.nowMsFn()): void {
-    if (this.closed) return;
-    const wasDirect = isDirect(this.machine.phase);
-    this.apply({ type: 'TICK', nowMs });
-    this.dual.evaluateHealth(nowMs, this.machine.remoteSlot);
-    this.fallbackIfLeftDirect(wasDirect);
-  }
-
-  async pollRtt(nowMs: number = this.nowMsFn()): Promise<number | null> {
-    if (this.closed) return null;
-    const rtt = await this.direct.pollStatsRtt();
-    if (this.closed || rtt === null || this.dual.getActivePath() !== 'direct-1v1') return rtt;
-    if (this.dual.evaluateHealth(nowMs, this.machine.remoteSlot) === 'sfu') {
+  private syncEvaluateHealth(nowMs: number): void {
+    const wasDirectDual = this.dual.getActivePath() === 'direct-1v1' || this.dual.getActiveProbeGeneration() !== null;
+    if (this.dual.evaluateHealth(nowMs, this.machine.remoteSlot) === 'sfu' && wasDirectDual) {
       this.direct.teardownProbe();
-      if (this.machine.phase === 'direct-connected') {
+      if (isDirect(this.machine.phase)) {
         const next: PeerConnectionState = {
           ...this.machine,
           phase: 'sfu-connected',
@@ -141,6 +127,28 @@ export class DirectPathController {
         this.onStateChangeFn?.(next);
       }
     }
+  }
+
+  onNetworkChanged(nowMs: number = this.nowMsFn()): void {
+    if (this.closed) return;
+    const wasDirect = isDirect(this.machine.phase);
+    this.apply({ type: 'NETWORK_CHANGED', nowMs });
+    this.fallbackIfLeftDirect(wasDirect);
+  }
+
+  tick(nowMs: number = this.nowMsFn()): void {
+    if (this.closed) return;
+    this.direct.checkConnectionHealth(nowMs);
+    const wasDirect = isDirect(this.machine.phase);
+    this.apply({ type: 'TICK', nowMs });
+    this.fallbackIfLeftDirect(wasDirect);
+    this.syncEvaluateHealth(nowMs);
+  }
+
+  async pollRtt(nowMs: number = this.nowMsFn()): Promise<number | null> {
+    if (this.closed) return null;
+    const rtt = await this.direct.pollStatsRtt();
+    if (!this.closed && rtt !== null) this.syncEvaluateHealth(nowMs);
     return rtt;
   }
 
@@ -173,15 +181,18 @@ export class DirectPathController {
       this.apply({ type: 'LOCAL_OFFER_SENT', ...this.meta(probeGen) });
       if (this.machine.lastRejection !== null) return;
     }
+    const { attemptId, epoch, localSlot, remoteSlot } = this.machine;
     this.sfu.sendControl(
       {
         type: 'rtc-signal',
-        ...this.meta(probeGen),
-        fromSlot: this.machine.localSlot,
-        targetSlot: this.machine.remoteSlot,
+        attemptId,
+        epoch,
+        probeGeneration: probeGen,
+        fromSlot: localSlot,
+        targetSlot: remoteSlot,
         signal,
       },
-      this.machine.remoteSlot,
+      remoteSlot,
     );
   }
 

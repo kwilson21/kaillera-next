@@ -7,7 +7,7 @@ import esbuild from 'esbuild';
 import { chromium } from 'playwright';
 import { buildResponseHeaders } from '../worker/src/http/headers.ts';
 
-const ENTRY = fileURLToPath(new URL('../web/transport/direct-path-controller.ts', import.meta.url));
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const withTimeout = (promise, ms, onTimeout) => {
   let timer;
   const deadline = new Promise((r) => ((timer = setTimeout(() => (onTimeout?.(), r()), ms)), timer.unref()));
@@ -15,8 +15,9 @@ const withTimeout = (promise, ms, onTimeout) => {
 };
 
 async function startBundleServer() {
+  const contents = `export * from './web/transport/direct-path-controller.ts'; export { ControlMessageSchema } from './shared/protocol/control-schemas.ts';`;
   const built = await esbuild.build({
-    entryPoints: [ENTRY],
+    stdin: { contents, resolveDir: ROOT, loader: 'ts' },
     bundle: true,
     write: false,
     format: 'esm',
@@ -102,7 +103,7 @@ test(
 
     await page.goto(`${srv.baseUrl}/`, { waitUntil: 'load', timeout: 10_000 });
     const r = await page.evaluate(async () => {
-      const { DirectPathController } = await import('/direct.js');
+      const { DirectPathController, ControlMessageSchema } = await import('/direct.js');
       let pcConstructed = 0;
       const RealPc = globalThis.RTCPeerConnection;
       globalThis.RTCPeerConnection = function CountingPc(cfg) {
@@ -125,9 +126,10 @@ test(
           getRttMs: () => 25,
           sendInputs() {},
           sendControl(msg) {
-            sentControls.push(msg.type);
+            const valid = ControlMessageSchema.parse(msg);
+            sentControls.push(valid.type);
             queueMicrotask(() => {
-              for (const h of peer.ctrlH) h(slot, msg);
+              for (const h of peer.ctrlH) h(slot, valid);
             });
           },
           onInputs(h) {
