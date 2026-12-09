@@ -762,3 +762,43 @@ test('failed or timed-out /renegotiate makes updateIceServers resolve false and 
   refresher.dispose();
   deferred.close();
 });
+
+test('noteInitialIceServers ignores stale attemptId without rewinding activeAttemptId or blocking subsequent ticks', async () => {
+  let clockMs = 1_700_000_000_000;
+  let seq = 0;
+  const delivered: Array<readonly IceServerConfig[]> = [];
+
+  const refresher = createTurnIceRefresher({
+    fetchImpl: async () => {
+      seq += 1;
+      return Response.json({
+        iceServers: [{ urls: `turn:attempt2-${seq}.test:3478`, username: 'u', credential: 'c' }],
+        ttlSec: 600,
+      });
+    },
+    roomId: 'RMSTALE',
+    localPid: 'p0',
+    getReconnectToken: () => 'tok-stale',
+    onIceServers: (servers) => {
+      delivered.push(servers);
+    },
+    nowMs: () => clockMs,
+  });
+
+  // Advance directly to attempt 2, then deliver late noteInitialIceServers for stale attempt 1.
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 2 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 15));
+  assert.equal(seq, 1);
+  assert.equal(delivered.length, 1);
+
+  refresher.noteInitialIceServers(1, [{ urls: 'turn:stale-init.test:3478', username: 's', credential: 'p' }], 600);
+
+  // Subsequent TTL renewal for attempt 2 must still fire at +450_000ms and apply attempt 2's response cleanly.
+  clockMs += 450_000;
+  await refresher.tick(clockMs);
+  assert.equal(seq, 2);
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1]?.[0]?.urls, 'turn:attempt2-2.test:3478');
+
+  refresher.dispose();
+});

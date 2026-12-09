@@ -128,7 +128,9 @@ export function createTurnIceRefresher(opts: {
 
   return {
     noteInitialIceServers(attemptId: number, iceServers?: readonly IceServerConfig[], ttlSec?: number): void {
-      if (!hasTurnUrl(iceServers)) return;
+      if (disposed || !hasTurnUrl(iceServers)) return;
+      if (activeView !== null && attemptId < activeView.attemptId) return;
+      if (activeAttemptId !== null && attemptId < activeAttemptId) return;
       activeAttemptId = attemptId;
       nextRefreshAtMs = nowMsFn() + computeTurnRenewDelayMs(ttlSec);
       consecutiveFailures = 0;
