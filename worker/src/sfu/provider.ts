@@ -1,4 +1,7 @@
 import { z } from '../../../shared/zod-jitless.ts';
+import { TurnCredentialBroker, type IceServerConfig } from './turn.ts';
+
+export type { IceServerConfig };
 
 /**
  * D7 & D8 Server-Side SFU Session Adapter (Cloudflare Realtime SFU + OpenOrange LiveKit).
@@ -15,6 +18,7 @@ export interface SfuSessionGrant {
   readonly canSendInputs: boolean;
   readonly endpointUrl: string;
   readonly token: string;
+  readonly iceServers?: readonly IceServerConfig[];
 }
 
 export interface SfuRoleRequest {
@@ -58,6 +62,7 @@ export function buildSfuGrant(
 export interface SfuProviderIssuerResult {
   readonly endpointUrl: string;
   readonly token: string;
+  readonly iceServers?: readonly IceServerConfig[];
 }
 
 export type SfuProviderIssuer = (
@@ -80,6 +85,11 @@ export interface SfuBrokerConfig {
   readonly fetchFn?: typeof fetch;
   readonly cfRealtimeIssuer?: SfuProviderIssuer;
   readonly livekitIssuer?: SfuProviderIssuer;
+  readonly cfTurnEndpoint?: string;
+  readonly cfTurnKeyId?: string;
+  readonly cfTurnApiToken?: string;
+  readonly stunUrls?: readonly string[];
+  readonly turnBroker?: TurnCredentialBroker;
 }
 
 export interface IssueSfuGrantOptions {
@@ -167,10 +177,12 @@ export class SfuCredentialBroker {
   private readonly livekitApiKey: string | null;
   private readonly livekitApiSecret: string | null;
   private readonly ttlSeconds: number;
+  private readonly customNowSec: boolean;
   private readonly nowSecFn: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly cfRealtimeIssuer: SfuProviderIssuer | null;
   private readonly livekitIssuer: SfuProviderIssuer | null;
+  private readonly turnBroker: TurnCredentialBroker | null;
 
   constructor(cfg: SfuBrokerConfig) {
     this.primaryProvider = cfg.primaryProvider ?? 'cloudflare-realtime';
@@ -182,10 +194,25 @@ export class SfuCredentialBroker {
     this.livekitApiKey = cfg.livekitApiKey && cfg.livekitApiKey.length > 0 ? cfg.livekitApiKey : null;
     this.livekitApiSecret = cfg.livekitApiSecret && cfg.livekitApiSecret.length > 0 ? cfg.livekitApiSecret : null;
     this.ttlSeconds = cfg.ttlSeconds ?? 3600;
+    this.customNowSec = cfg.nowSec !== undefined;
     this.nowSecFn = cfg.nowSec ?? (() => Math.floor(Date.now() / 1000));
     this.fetchFn = cfg.fetchFn ?? ((input, init) => fetch(input, init));
     this.cfRealtimeIssuer = cfg.cfRealtimeIssuer ?? null;
     this.livekitIssuer = cfg.livekitIssuer ?? null;
+    const hasIceConfig = Boolean((cfg.cfTurnKeyId && cfg.cfTurnApiToken) || (cfg.stunUrls && cfg.stunUrls.length > 0));
+    this.turnBroker =
+      cfg.turnBroker ??
+      (hasIceConfig
+        ? new TurnCredentialBroker({
+            cfTurnEndpoint: cfg.cfTurnEndpoint,
+            cfTurnKeyId: cfg.cfTurnKeyId,
+            cfTurnApiToken: cfg.cfTurnApiToken,
+            stunUrls: cfg.stunUrls,
+            ttlSec: this.ttlSeconds,
+            nowMs: () => this.nowSecFn() * 1000,
+            fetchFn: this.fetchFn,
+          })
+        : null);
   }
 
   private hasLiveKitConfigured(): boolean {
@@ -198,18 +225,34 @@ export class SfuCredentialBroker {
     const perms = resolveSfuPermissions(req.role);
     const chosen = opts.preferredProvider ?? this.primaryProvider;
 
+    let grant: SfuSessionGrant;
     if (chosen === 'livekit') {
-      return this.issueLiveKit(req, perms, nowSec, expSec);
+      grant = await this.issueLiveKit(req, perms, nowSec, expSec);
+    } else {
+      try {
+        grant = await this.issueCloudflareRealtime(req, perms, expSec);
+      } catch (primaryErr) {
+        if (this.hasLiveKitConfigured()) {
+          grant = await this.issueLiveKit(req, perms, nowSec, expSec);
+        } else {
+          throw primaryErr;
+        }
+      }
     }
 
-    try {
-      return await this.issueCloudflareRealtime(req, perms, expSec);
-    } catch (primaryErr) {
-      if (this.hasLiveKitConfigured()) {
-        return this.issueLiveKit(req, perms, nowSec, expSec);
+    if (req.role !== 'spectator' && this.turnBroker?.hasIceConfig()) {
+      try {
+        const turnNowMs =
+          opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
+        const iceServers = await this.turnBroker.getIceServers(`${req.roomId}:${req.slot}`, turnNowMs);
+        if (iceServers.length > 0) {
+          return { ...grant, iceServers };
+        }
+      } catch {
+        // Fail open: TURN/ICE mint errors or timeouts must never block SFU grant issuance.
       }
-      throw primaryErr;
     }
+    return grant;
   }
 
   private async issueCloudflareRealtime(

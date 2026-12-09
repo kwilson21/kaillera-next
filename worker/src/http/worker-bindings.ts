@@ -64,6 +64,10 @@ export interface CloudflareWorkerEnv {
   readonly CF_REALTIME_ENDPOINT?: string;
   readonly CF_REALTIME_APP_ID?: string;
   readonly CF_REALTIME_API_TOKEN?: string;
+  readonly CF_TURN_ENDPOINT?: string;
+  readonly CF_TURN_KEY_ID?: string;
+  readonly CF_TURN_API_TOKEN?: string;
+  readonly STUN_URLS?: string;
   readonly LIVEKIT_ENDPOINT?: string;
   readonly LIVEKIT_API_KEY?: string;
   readonly LIVEKIT_API_SECRET?: string;
@@ -97,6 +101,10 @@ interface MutableSfuBrokerConfig {
   cfRealtimeEndpoint: string;
   cfRealtimeAppId?: string;
   cfRealtimeApiToken?: string;
+  cfTurnEndpoint?: string;
+  cfTurnKeyId?: string;
+  cfTurnApiToken?: string;
+  stunUrls?: readonly string[];
   livekitEndpoint?: string;
   livekitApiKey?: string;
   livekitApiSecret?: string;
@@ -283,6 +291,15 @@ function buildSfuBrokerConfig(env: CloudflareWorkerEnv): SfuBrokerConfig {
   };
   if (env.CF_REALTIME_APP_ID) cfg.cfRealtimeAppId = env.CF_REALTIME_APP_ID;
   if (env.CF_REALTIME_API_TOKEN) cfg.cfRealtimeApiToken = env.CF_REALTIME_API_TOKEN;
+  if (env.CF_TURN_ENDPOINT) cfg.cfTurnEndpoint = env.CF_TURN_ENDPOINT;
+  if (env.CF_TURN_KEY_ID) cfg.cfTurnKeyId = env.CF_TURN_KEY_ID;
+  if (env.CF_TURN_API_TOKEN) cfg.cfTurnApiToken = env.CF_TURN_API_TOKEN;
+  if (env.STUN_URLS) {
+    const stunUrls = env.STUN_URLS.split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (stunUrls.length > 0) cfg.stunUrls = stunUrls;
+  }
   if (env.LIVEKIT_ENDPOINT) cfg.livekitEndpoint = env.LIVEKIT_ENDPOINT;
   if (env.LIVEKIT_API_KEY) cfg.livekitApiKey = env.LIVEKIT_API_KEY;
   if (env.LIVEKIT_API_SECRET) cfg.livekitApiSecret = env.LIVEKIT_API_SECRET;

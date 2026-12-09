@@ -1,5 +1,9 @@
 import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
+import type { IceServerConfig } from './sfu-adapter.ts';
+
+export { DEFAULT_LOW_WATER_BYTES };
 
 export const CfNewSessionResponseSchema = z.object({ sessionId: z.string().min(1) }).strict();
 
@@ -32,6 +36,8 @@ export interface MinimalDataChannel {
   readonly label: string;
   readonly readyState: 'connecting' | 'open' | 'closing' | 'closed';
   readonly bufferedAmount: number;
+  bufferedAmountLowThreshold?: number;
+  onbufferedamountlow?: (() => void) | null;
   binaryType: string;
   onopen: (() => void) | null;
   onclose: (() => void) | null;
@@ -53,6 +59,120 @@ export interface MinimalPeerConnection {
   setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
   close(): void;
+}
+
+export interface BrowserRtcDataChannelLike {
+  readonly label: string;
+  readonly readyState: 'connecting' | 'open' | 'closing' | 'closed';
+  readonly bufferedAmount: number;
+  bufferedAmountLowThreshold: number;
+  onbufferedamountlow: ((ev: Event) => void) | null;
+  binaryType: string;
+  onopen: ((ev: Event) => void) | null;
+  onclose: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  send(data: string): void;
+  send(data: Uint8Array<ArrayBuffer>): void;
+  close(): void;
+}
+
+export function wrapBrowserDataChannel(dc: BrowserRtcDataChannelLike): MinimalDataChannel {
+  let openHandler: (() => void) | null = null;
+  let closeHandler: (() => void) | null = null;
+  let msgHandler: ((event: { readonly data: DataChannelPayload }) => void) | null = null;
+  let bufferLowHandler: (() => void) | null = null;
+  dc.onopen = () => openHandler?.();
+  dc.onclose = () => closeHandler?.();
+  dc.onbufferedamountlow = () => bufferLowHandler?.();
+  dc.onmessage = (ev: MessageEvent) => {
+    const raw: unknown = ev.data;
+    if (typeof raw === 'string' || raw instanceof ArrayBuffer || raw instanceof Uint8Array) msgHandler?.({ data: raw });
+  };
+  return {
+    get label() {
+      return dc.label;
+    },
+    get readyState() {
+      return dc.readyState;
+    },
+    get bufferedAmount() {
+      return dc.bufferedAmount;
+    },
+    get bufferedAmountLowThreshold() {
+      return dc.bufferedAmountLowThreshold;
+    },
+    set bufferedAmountLowThreshold(val: number) {
+      dc.bufferedAmountLowThreshold = val;
+    },
+    get onbufferedamountlow() {
+      return bufferLowHandler;
+    },
+    set onbufferedamountlow(fn) {
+      bufferLowHandler = fn;
+    },
+    get binaryType() {
+      return dc.binaryType;
+    },
+    set binaryType(val: string) {
+      dc.binaryType = val === 'blob' ? 'blob' : 'arraybuffer';
+    },
+    get onopen() {
+      return openHandler;
+    },
+    set onopen(fn) {
+      openHandler = fn;
+    },
+    get onclose() {
+      return closeHandler;
+    },
+    set onclose(fn) {
+      closeHandler = fn;
+    },
+    get onmessage() {
+      return msgHandler;
+    },
+    set onmessage(fn) {
+      msgHandler = fn;
+    },
+    send(data: string | Uint8Array) {
+      if (typeof data === 'string') return void dc.send(data);
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      dc.send(copy);
+    },
+    close() {
+      dc.close();
+    },
+  };
+}
+
+export function toRtcIceServers(iceServers: readonly IceServerConfig[]): RTCIceServer[] {
+  return iceServers.map((server) => {
+    const entry: RTCIceServer = { urls: typeof server.urls === 'string' ? server.urls : [...server.urls] };
+    if (server.username !== undefined) entry.username = server.username;
+    if (server.credential !== undefined) entry.credential = server.credential;
+    return entry;
+  });
+}
+
+export function createDefaultPeerConnection(iceServers: readonly IceServerConfig[] = []): MinimalPeerConnection {
+  const pc = new RTCPeerConnection({ iceServers: toRtcIceServers(iceServers) });
+  return {
+    createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
+    async createOffer() {
+      const offer = await pc.createOffer();
+      return offer.sdp !== undefined ? { type: 'offer' as const, sdp: offer.sdp } : { type: 'offer' as const };
+    },
+    async setLocalDescription(desc) {
+      await pc.setLocalDescription(desc);
+    },
+    async setRemoteDescription(desc) {
+      await pc.setRemoteDescription(desc);
+    },
+    close() {
+      pc.close();
+    },
+  };
 }
 
 export interface RemotePeerChannels {

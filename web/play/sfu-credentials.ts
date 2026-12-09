@@ -1,5 +1,15 @@
 import { z } from '../../shared/zod-jitless.ts';
-import type { SfuProviderKind, SfuSessionCredentials } from '../transport/sfu-adapter.ts';
+import type { IceServerConfig, SfuProviderKind, SfuSessionCredentials } from '../transport/sfu-adapter.ts';
+
+const ICE_URL_RE = /^(?:stun|turn|turns):[^\s]+$/i;
+
+const IceServerEntrySchema = z
+  .object({
+    urls: z.union([z.string().regex(ICE_URL_RE), z.array(z.string().regex(ICE_URL_RE)).min(1).max(8)]),
+    username: z.string().optional(),
+    credential: z.string().optional(),
+  })
+  .strict();
 
 const SfuGrantResponseSchema = z
   .object({
@@ -11,6 +21,7 @@ const SfuGrantResponseSchema = z
     canSendInputs: z.boolean(),
     endpointUrl: z.string().min(1),
     token: z.string().min(1),
+    iceServers: z.array(IceServerEntrySchema).max(8).optional(),
   })
   .strict();
 
@@ -19,6 +30,12 @@ interface SfuCredsRequestPayload {
   readonly preferredProvider: SfuProviderKind;
   reconnectToken?: string;
   spectatorPid?: string;
+}
+
+interface MutableIceServerConfig {
+  urls: string | readonly string[];
+  username?: string;
+  credential?: string;
 }
 
 export const DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS = 10_000;
@@ -77,7 +94,7 @@ export async function fetchSfuCredentials(
     globalThis.clearTimeout(timer);
   }
   const grant = SfuGrantResponseSchema.parse(rawJson);
-  return {
+  const creds: SfuSessionCredentials = {
     provider: grant.provider,
     endpointUrl: grant.endpointUrl,
     sessionId: `${grant.roomId}:${grant.attemptId}`,
@@ -85,4 +102,14 @@ export async function fetchSfuCredentials(
     role: grant.canSendInputs ? 'player' : 'watcher',
     expiresAtMs: Date.now() + 3_600_000,
   };
+  if (grant.iceServers && grant.iceServers.length > 0) {
+    const normalized: IceServerConfig[] = grant.iceServers.map((s) => {
+      const entry: MutableIceServerConfig = { urls: s.urls };
+      if (s.username !== undefined) entry.username = s.username;
+      if (s.credential !== undefined) entry.credential = s.credential;
+      return entry;
+    });
+    return { ...creds, iceServers: normalized };
+  }
+  return creds;
 }
