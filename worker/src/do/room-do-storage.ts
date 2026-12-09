@@ -1,3 +1,4 @@
+import type { ControlRtcSignal } from '../../../shared/protocol/control-schemas.ts';
 import { z } from '../../../shared/zod-jitless.ts';
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, SILENT_ROOM_GRACE_S } from '../../../shared/constants.ts';
 import {
@@ -74,11 +75,17 @@ export type RoomBroadcastEvent =
   | SealFinalizedEvent
   | MatchResultSettledEvent;
 
+export interface RoomUnicastEvent {
+  readonly connectionId: string;
+  readonly payload: ControlRtcSignal;
+}
+
 export interface RoomWsOutcome {
   readonly ok: boolean;
   readonly error: string | null;
   readonly reply: Record<string, string | number | boolean | null | RoomView | ResultSettlement>;
   readonly broadcasts: readonly RoomBroadcastEvent[];
+  readonly unicasts?: readonly RoomUnicastEvent[];
 }
 
 export interface RoomCloseOutcome {

@@ -1,3 +1,4 @@
+import type { ControlRtcSignal } from '../../../shared/protocol/control-schemas.ts';
 import { ClientWsMessageSchema, type ClientWsMessage, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { RoomDomain } from '../domain/room-state.ts';
@@ -16,6 +17,7 @@ import {
   type RoomAlarmOutcome,
   type RoomBroadcastEvent,
   type RoomSocketAttachment,
+  type RoomWsOutcome,
   type SealRequestEvent,
   type UploadScopeCheck,
   type UploadScopeResult,
@@ -241,6 +243,54 @@ interface MutableVerifyMemberInput {
   spectatorPid?: string;
   forNewSfuSession?: boolean;
   forSfuCredentials?: boolean;
+}
+
+export function evaluateRtcSignalRelay(
+  room: RoomDomain,
+  att: RoomSocketAttachment | undefined,
+  msg: ControlRtcSignal,
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+): RoomWsOutcome {
+  if (!att || !att.joined || att.role !== 'player' || att.slot === null || att.slot !== msg.fromSlot) {
+    return {
+      ok: false,
+      error: 'UNAUTHORIZED',
+      reply: { type: 'error', code: 'UNAUTHORIZED', message: 'Seated player required' },
+      broadcasts: wakeBroadcasts,
+    };
+  }
+  const sender = room.seats[att.slot];
+  const target = room.seats[msg.targetSlot];
+  const active = room.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
+  const expectedEpoch = sender && target ? (sender.seatGeneration + target.seatGeneration) % 0x1_0000_0000 : -1;
+  const eligible =
+    sender !== undefined &&
+    target !== undefined &&
+    msg.targetSlot !== att.slot &&
+    msg.attemptId === room.attemptId &&
+    room.spectators.size === 0 &&
+    active.length === 2 &&
+    sender.pid === att.pid &&
+    sender.seatGeneration === att.seatGeneration &&
+    sender.connected &&
+    sender.sealedAtFrame === null &&
+    !sender.sfuOnlyPreferred &&
+    target.pid !== null &&
+    target.connected &&
+    target.sealedAtFrame === null &&
+    !target.sfuOnlyPreferred &&
+    target.connectionId !== null &&
+    msg.epoch === expectedEpoch;
+  if (!eligible || target?.connectionId === null || target === undefined) {
+    return { ok: true, error: null, reply: { type: 'rtc-signal-ack', accepted: false }, broadcasts: wakeBroadcasts };
+  }
+  return {
+    ok: true,
+    error: null,
+    reply: { type: 'rtc-signal-ack', accepted: true },
+    broadcasts: wakeBroadcasts,
+    unicasts: [{ connectionId: target.connectionId, payload: { ...msg, type: 'rtc-signal' } }],
+  };
 }
 
 export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, request: Request): Promise<Response> {

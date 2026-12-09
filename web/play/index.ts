@@ -238,6 +238,7 @@ export async function mountPlayV2Dom(
     onError: connectGuards.handleWsError,
   });
   wsClientRef = wsClient;
+  coordinator.attachSignalPort(wsClient);
 
   const controller = new PlaySessionController({
     localPid: launch.pid,

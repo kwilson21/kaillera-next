@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { before, describe, it, mock } from 'node:test';
 import { z } from 'zod';
 import { DISCONNECT_GRACE_S, SEAL_REPORT_DEADLINE_S, WIRE_VERSION } from '../../shared/constants.ts';
+import type { ControlRtcSignal } from '../../shared/protocol/control-schemas.ts';
 import { ClientWsMessageSchema, type ClientWsMessage, type RoomView } from '../../shared/protocol/room-schemas.ts';
 import {
   RoomWsClient,
@@ -286,6 +287,37 @@ async function runMainScenario(): Promise<MainScenario> {
   await h.alarm('seal deadline alarm (seal-finalized)');
 
   await h.send(STEP.leaveSpectator, sS, { type: 'leave' });
+  // Unicast rtc-signal relay: A -> B2 succeeds (unicast strictly to B2; departed C/D and stale B receive zero frames),
+  // while A -> sealed slot 2 returns rtc-signal-ack accepted=false.
+  const b2View = pick(await h.send('B2 view check', sB2, { type: 'claim-slot', slot: 1 }), 'room-view').view;
+  const epochAb = ((b2View.seats[0]?.seatGeneration ?? 0) + (b2View.seats[1]?.seatGeneration ?? 0)) % 0x1_0000_0000;
+  const bSentBefore = sB.sent.length;
+  const cSentBefore = sC.sent.length;
+  const dSentBefore = sD.sent.length;
+  const sSentBefore = sS.sent.length;
+  const offerSig: ControlRtcSignal = {
+    type: 'rtc-signal',
+    attemptId: 1,
+    epoch: epochAb,
+    probeGeneration: 1,
+    fromSlot: 0,
+    targetSlot: 1,
+    signal: { kind: 'offer', sdp: 'v=0-unicast' },
+  };
+  await h.send('A sends unicast rtc-signal to B', sA, offerSig);
+  const badTargetSig: ControlRtcSignal = { ...offerSig, targetSlot: 2, signal: { kind: 'offer', sdp: 'v=0-nope' } };
+  await h.send('A sends rtc-signal to departed C (rejected)', sA, badTargetSig);
+  assert.equal(
+    sB2.sent.some((raw) => rawType(raw) === 'rtc-signal'),
+    true,
+    'target socket receives unicast rtc-signal',
+  );
+  assert.deepEqual(
+    [sB.sent.length, sC.sent.length, sD.sent.length, sS.sent.length],
+    [bSentBefore, cSentBefore, dSentBefore, sSentBefore],
+    'non-recipient sockets (stale B, departed C/D, left spectator) receive ZERO rtc-signal frames',
+  );
+
   await h.send(STEP.leaveUnjoined, h.connect(), { type: 'leave' });
 
   return { harness: h, aliceFrames: sA.sent, aliceToken: joinedA.reconnectToken, sealAlarmAtMs };
@@ -371,7 +403,7 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     const seen = new Set(all.frames.map((f) => rawType(f.raw)));
     const schemaTypes = ServerWsMessageSchema.options.map((o) => o.shape.type.value);
     assert.deepEqual([...seen].sort(), [...schemaTypes].sort());
-    assert.equal(schemaTypes.length, 10);
+    assert.equal(schemaTypes.length, 12);
   });
 
   it('matches the message types the worker sources emit (drift guard for newly added server messages)', () => {
@@ -380,7 +412,7 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     for (const url of WS_EMITTER_SOURCES) {
       for (const match of readFileSync(url, 'utf8').matchAll(/\btype: '([a-z][a-z-]*)'/g)) {
         const type = match[1];
-        if (type !== undefined && !clientTypes.has(type)) emitted.add(type);
+        if (type !== undefined && (!clientTypes.has(type) || type === 'rtc-signal')) emitted.add(type);
       }
     }
     const schemaTypes = ServerWsMessageSchema.options.map((o) => o.shape.type.value);
@@ -662,7 +694,16 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     });
     client.connect();
     sock.onopen?.();
+    const b2Frames = harness.frames.filter((f) => rawType(f.raw) === 'rtc-signal').map((f) => f.raw);
+    assert.equal(b2Frames.length, 1);
+    const sigs: Array<readonly [number, string]> = [];
+    const offSig = client.onRtcSignal((fromSlot, sig) => sigs.push([fromSlot, sig.signal.kind]));
+    sock.onmessage?.({ data: b2Frames[0]! });
+    assert.deepEqual(sigs, [[0, 'offer']]);
+    offSig();
+
     const quiet: ReadonlySet<string> = new Set([
+      'rtc-signal-ack',
       'seal-report-ack',
       'match-result-status',
       'seal-finalized',

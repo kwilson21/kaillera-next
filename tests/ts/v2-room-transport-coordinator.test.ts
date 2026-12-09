@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import {
+  ControlMessageSchema,
+  type ControlMessage,
+  type ControlRtcSignal,
+} from '../../shared/protocol/control-schemas.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { TransportAdapter, TransportPath } from '../../web/netcode/transport-iface.ts';
 import {
@@ -31,6 +35,7 @@ import {
   sameIceServers,
   RoomTransportCoordinator,
   type CoordinatedSfu,
+  type DirectSignalPort,
   type IceServerLike,
 } from '../../web/transport/room-transport-coordinator.ts';
 
@@ -1156,5 +1161,105 @@ describe('RoomTransportCoordinator early-signal & initiator-first recovery (PRRT
       1,
     );
     assert.equal(badRoom.published.length, 0);
+  });
+
+  it('routes direct rtc-signal solely via unicast DirectSignalPort and blocks rtc-signal on CfRealtimeAdapter (PRRT_kwDORqx_Dc7CAXJQ)', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    const view = makeView([P0, P1]);
+
+    const portHandlers: [
+      Set<(from: number, m: ControlRtcSignal) => void>,
+      Set<(from: number, m: ControlRtcSignal) => void>,
+    ] = [new Set(), new Set()];
+    const relayed: ControlRtcSignal[] = [];
+    const makePort = (slot: 0 | 1): DirectSignalPort => ({
+      sendRtcSignal(msg) {
+        relayed.push(msg);
+        for (const h of portHandlers[1 - slot]!) h(slot, msg);
+      },
+      onRtcSignal(h) {
+        portHandlers[slot]!.add(h);
+        return () => void portHandlers[slot]!.delete(h);
+      },
+    });
+    a.coord.attachSignalPort(makePort(0));
+    b.coord.attachSignalPort(makePort(1));
+
+    a.coord.syncRoomView(view, 'p0', clock.ms);
+    b.coord.syncRoomView(view, 'p1', clock.ms);
+    await flush();
+
+    // All direct SDP offers/answers traverse the private unicast DirectSignalPort, ZERO via broadcast SFU control.
+    assert.ok(relayed.some((m) => m.signal.kind === 'offer'));
+    assert.ok(relayed.some((m) => m.signal.kind === 'answer'));
+    assert.equal(a.sfu.sentControls.filter((m) => m.type === 'rtc-signal').length, 0);
+    assert.equal(b.sfu.sentControls.filter((m) => m.type === 'rtc-signal').length, 0);
+
+    // CfRealtimeAdapter drops both outbound and inbound `rtc-signal` even if called directly.
+    const sentFrames: Array<string | Uint8Array> = [];
+    const makeFakeDc = (label: string) => ({
+      label,
+      readyState: 'open' as const,
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      onbufferedamountlow: null,
+      binaryType: 'arraybuffer',
+      onopen: null,
+      onclose: null,
+      onmessage: null,
+      send(data: string | Uint8Array) {
+        sentFrames.push(data);
+      },
+      close() {},
+    });
+    let step = 0;
+    const cf = new CfRealtimeAdapter({
+      localSlot: 0,
+      fetchImpl: async () => {
+        step += 1;
+        if (step === 1) return Response.json({ sessionId: 'cf-sess-0' });
+        if (step === 2) {
+          return Response.json({
+            dataChannels: [
+              { location: 'local', dataChannelName: 'inputs', id: 1 },
+              { location: 'local', dataChannelName: 'control', id: 2 },
+            ],
+          });
+        }
+        return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0' } });
+      },
+      createPeerConnection: () => ({
+        createDataChannel: (label) => makeFakeDc(label),
+        createOffer: async () => ({ type: 'offer' as const, sdp: 'v=0' }),
+        setLocalDescription: async () => {},
+        setRemoteDescription: async () => {},
+        close: () => {},
+      }),
+    });
+    await cf.connect({
+      provider: 'cloudflare-realtime',
+      endpointUrl: 'https://cf.example.test',
+      sessionId: 'req-0',
+      token: 'tok-0',
+      role: 'player',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    cf.sendControl(
+      {
+        type: 'rtc-signal',
+        attemptId: 1,
+        epoch: 2,
+        probeGeneration: 1,
+        fromSlot: 0,
+        targetSlot: 1,
+        signal: { kind: 'offer', sdp: 'v=0-secret' },
+      },
+      1,
+    );
+    assert.equal(sentFrames.length, 0, 'CfRealtimeAdapter MUST NOT transmit rtc-signal on shared broadcast control');
+    cf.sendControl({ type: 'manual-resync-request', attemptId: 1, requesterSlot: 0, reason: 'user-opt-in' }, 1);
+    assert.equal(sentFrames.length, 1, 'non-signal control messages still transmit over CfRealtimeAdapter');
+    cf.close();
   });
 });

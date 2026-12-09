@@ -46,8 +46,15 @@ export interface DirectPlan {
   readonly policy: PeerPolicy;
 }
 
+/** Unicast WebSocket control-plane port for private P2P signaling (`RoomWsClient` satisfies this). */
+export interface DirectSignalPort {
+  sendRtcSignal(message: ControlRtcSignal): void;
+  onRtcSignal(handler: (fromSlot: number, message: ControlRtcSignal) => void): () => void;
+}
+
 export interface RoomTransportCoordinatorOptions {
   readonly sfu: CoordinatedSfu;
+  readonly signalPort?: DirectSignalPort;
   readonly nowMs?: () => number;
   readonly createPeerConnection?: (iceServers: readonly RTCIceServer[]) => DirectPeerConnectionLike;
   readonly onDirectStateChange?: (state: PeerConnectionState | null) => void;
@@ -141,9 +148,12 @@ export class RoomTransportCoordinator implements TransportAdapter {
   private readonly opts: RoomTransportCoordinatorOptions;
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
+  private readonly signalHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
   private readonly lowHandlers = new Set<() => void>();
   private readonly sfuView: TransportAdapter;
   private readonly unsubSfu: Array<() => void>;
+  private signalPort: DirectSignalPort | null = null;
+  private signalPortUnsub: (() => void) | null = null;
   private view: RoomView | null = null;
   private localPid: string | null = null;
   private iceServers: readonly IceServerLike[] = [];
@@ -172,9 +182,15 @@ export class RoomTransportCoordinator implements TransportAdapter {
       getActivePath: (): TransportPath => 'sfu',
       getRttMs: (slot) => sfu.getRttMs(slot),
       sendInputs: (payload, target) => sfu.sendInputs(payload, target),
-      sendControl: (message, target) => sfu.sendControl(message, target),
+      sendControl: (message, target) =>
+        message.type === 'rtc-signal' && this.signalPort
+          ? this.signalPort.sendRtcSignal(message)
+          : sfu.sendControl(message, target),
       onInputs: (h) => sfu.onInputs(h),
-      onControl: (h) => sfu.onControl(h),
+      onControl: (h) => {
+        this.signalHandlers.add(h);
+        return () => void this.signalHandlers.delete(h);
+      },
       switchPath() {},
       close() {},
     };
@@ -183,10 +199,28 @@ export class RoomTransportCoordinator implements TransportAdapter {
         if (!this.controller) for (const h of this.inputHandlers) h(from, payload);
       }),
       sfu.onControl((from, msg) => {
-        if (!this.controller && msg.type === 'rtc-signal') this.bufferPendingSignal(from, msg);
+        if (msg.type === 'rtc-signal') {
+          if (!this.signalPort) this.dispatchIncomingSignal(from, msg);
+          return;
+        }
         for (const h of this.controlHandlers) h(from, msg);
       }),
     ];
+    if (opts.signalPort) this.attachSignalPort(opts.signalPort);
+  }
+
+  /** Attaches a private unicast `rtc-signal` port (RoomDO WS) so P2P offers/ICE bypass shared SFU pub-sub. */
+  attachSignalPort(port: DirectSignalPort): void {
+    if (this.closed) return;
+    this.signalPortUnsub?.();
+    this.signalPort = port;
+    this.signalPortUnsub = port.onRtcSignal((from, msg) => this.dispatchIncomingSignal(from, msg));
+  }
+
+  private dispatchIncomingSignal(from: number, msg: ControlRtcSignal): void {
+    if (this.closed) return;
+    if (!this.controller) this.bufferPendingSignal(from, msg);
+    for (const h of this.signalHandlers) h(from, msg);
   }
 
   get localSlot(): number {
@@ -354,6 +388,9 @@ export class RoomTransportCoordinator implements TransportAdapter {
     this.pendingSignals = [];
     this.resetRetryState();
     this.dropController();
+    this.signalPortUnsub?.();
+    this.signalPortUnsub = null;
+    this.signalHandlers.clear();
     this.bufferUnsub?.();
     this.bufferUnsub = null;
     for (const off of this.unsubSfu) off();
