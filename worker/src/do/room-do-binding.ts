@@ -49,7 +49,13 @@ export class RoomDO {
   constructor(state: RoomDurableObjectStateLike, env: RoomDoEnv) {
     this.state = state;
     const opts = buildRoomControllerOptions(env.TOKEN_SIGNING_SECRET ?? '', state.storage, env.LOBBY_DO);
-    this.controller = new RoomDOController(opts);
+    this.controller = new RoomDOController({
+      ...opts,
+      onBroadcast: (ev) => {
+        const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
+        this.broadcastRaw(sockets, JSON.stringify(ev));
+      },
+    });
     void state.blockConcurrencyWhile(async () => {
       this.controller.ensureInitialized();
       this.restoreHibernatedSockets();

@@ -15,6 +15,7 @@ import {
   type AllocateRoomInput,
   type DurableObjectNamespaceLike,
   type RegisterSfuSessionInput,
+  type RoomBroadcastEvent,
   type UploadScopeCheck,
   type UploadScopeResult,
   type VerifyMemberInput,
@@ -243,7 +244,10 @@ export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): 
  */
 export function createLocalWorkerHarness(
   tokenSigningSecret: string,
-  opts: { readonly nowMs?: () => number } = {},
+  opts: {
+    readonly nowMs?: () => number;
+    readonly onRoomBroadcast?: (roomId: string, event: RoomBroadcastEvent) => void;
+  } = {},
 ): LocalWorkerHarness {
   const nowMs = opts.nowMs ?? (() => Date.now());
   const lobby = new LobbyDOController({ nowMs });
@@ -253,7 +257,10 @@ export function createLocalWorkerHarness(
   const getOrCreateRoom = (roomId: string): RoomDOController => {
     const existing = rooms.get(roomId);
     if (existing) return existing;
-    const created = new RoomDOController({ tokenSigningSecret, lobby, nowMs });
+    const baseOpts = { tokenSigningSecret, lobby, nowMs };
+    const created = new RoomDOController(
+      opts.onRoomBroadcast ? { ...baseOpts, onBroadcast: (ev) => opts.onRoomBroadcast?.(roomId, ev) } : baseOpts,
+    );
     rooms.set(roomId, created);
     return created;
   };

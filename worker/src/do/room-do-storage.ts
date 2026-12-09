@@ -137,6 +137,7 @@ export interface RoomDOControllerOptions {
   readonly lobby?: LobbyPublisher;
   readonly nowMs?: () => number;
   readonly reconnectTokenTtlSec?: number;
+  readonly onBroadcast?: (event: RoomBroadcastEvent) => void;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -163,6 +164,7 @@ export interface VerifySfuSessionInput {
   readonly pid: string;
   readonly slot: number;
   readonly seatGeneration: number;
+  readonly remoteSessionIds?: readonly string[] | undefined;
 }
 
 export interface VerifySfuSessionResult {
@@ -200,6 +202,7 @@ export const VerifySfuSessionSchema = z
     pid: z.string().min(1).max(64),
     slot: z.number().int().min(0).max(3),
     seatGeneration: z.number().int().min(1),
+    remoteSessionIds: z.array(z.string().regex(CF_SESSION_ID_REGEX)).max(8).optional(),
   })
   .strict();
 

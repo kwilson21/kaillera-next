@@ -206,6 +206,7 @@ export async function mountPlayV2Dom(
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
       ensureSfuConnected(view);
+      if (view.sfuPeers) void Promise.resolve(transport.syncRemotePeers(view.sfuPeers)).catch(() => {});
     },
     onSealRequest: (req) => {
       const frontier = Math.max(0, opts.getHighestContiguousFrame?.(req.departedSlot) ?? lastSnapshot?.frame ?? 0);

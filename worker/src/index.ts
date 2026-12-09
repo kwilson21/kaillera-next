@@ -7,7 +7,7 @@ import { createCloudflareCronDeps } from './cron/cf-adapters.ts';
 import { dispatchScheduledCron, type CronDispatchDeps } from './cron/handlers.ts';
 import { LobbyDO, LobbyDOController } from './do/lobby-do.ts';
 import { RoomAlreadyExistsError, RoomDO, RoomDOController } from './do/room-do.ts';
-import { extractCfSessionId, parseCfSessionIdFromResponse } from './do/room-sfu-sessions.ts';
+import { extractCfSessionId, extractRemoteCfSessionIds, parseCfSessionIdFromResponse } from './do/room-sfu-sessions.ts';
 import {
   CreateRoomBodySchema,
   SfuCredentialsBodySchema,
@@ -222,20 +222,27 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
     }
     const subpath = c.req.param('subpath');
+    const cleanSubpath = subpath.replace(/^\/+/, '');
     const sessionId = extractCfSessionId(subpath);
+    const bodyText = await c.req.text();
+    let remoteSessionIds: readonly string[] | undefined;
+    if (cleanSubpath.endsWith('/datachannels/new')) {
+      const remoteCheck = extractRemoteCfSessionIds(bodyText);
+      if (!remoteCheck.ok) return c.json({ error: remoteCheck.reason ?? 'Forbidden SFU remote session' }, 403);
+      if (remoteCheck.remoteSessionIds.length > 0) remoteSessionIds = remoteCheck.remoteSessionIds;
+    }
     if (sessionId !== null) {
-      const owner = await deps.rooms.verifySfuSessionOwner(claims.roomId, {
-        sessionId,
-        pid: claims.pid,
-        slot: member.slot,
-        seatGeneration: claims.seatGeneration,
-      });
+      const verifyInput =
+        remoteSessionIds !== undefined
+          ? { sessionId, pid: claims.pid, slot: member.slot, seatGeneration: claims.seatGeneration, remoteSessionIds }
+          : { sessionId, pid: claims.pid, slot: member.slot, seatGeneration: claims.seatGeneration };
+      const owner = await deps.rooms.verifySfuSessionOwner(claims.roomId, verifyInput);
       if (!owner.ok) return c.json({ error: owner.reason ?? 'Forbidden SFU session' }, 403);
     }
-    const upstreamResp = await deps.sfuBroker.proxyCloudflareRealtime(subpath, await c.req.text());
-    if (subpath.replace(/^\/+/, '') === 'sessions/new' && upstreamResp.ok) {
-      const bodyText = await upstreamResp.text();
-      const createdSessionId = parseCfSessionIdFromResponse(bodyText);
+    const upstreamResp = await deps.sfuBroker.proxyCloudflareRealtime(subpath, bodyText);
+    if (cleanSubpath === 'sessions/new' && upstreamResp.ok) {
+      const respText = await upstreamResp.text();
+      const createdSessionId = parseCfSessionIdFromResponse(respText);
       if (createdSessionId !== null) {
         await deps.rooms.registerSfuSession(claims.roomId, {
           sessionId: createdSessionId,
@@ -245,7 +252,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
           attemptId: member.attemptId ?? claims.attemptId,
         });
       }
-      return new Response(bodyText, { status: upstreamResp.status, headers: upstreamResp.headers });
+      return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
     }
     return upstreamResp;
   });

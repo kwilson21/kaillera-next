@@ -54,14 +54,17 @@ function decodeWsFrames(buf) {
 function createTwoPeerServer() {
   let now = Date.now();
   let cfSeq = 0;
+  let dcSeq = 10;
   const secret = 'two-peer-smoke-secret-0123456789abcdef';
-  const harness = createLocalWorkerHarness(secret, { nowMs: () => now });
-  const dcs = {
-    dataChannels: [
-      { location: 'local', dataChannelName: 'inputs', id: 10 },
-      { location: 'local', dataChannelName: 'control', id: 11 },
-    ],
-  };
+  const conns = new Map();
+  const guestJoins = [];
+  const sendJson = (sock, msg) =>
+    !sock.destroyed && sock.writable && sock.write(wsFrame(0x1, Buffer.from(JSON.stringify(msg))));
+  const broadcast = (roomId, msgs) => msgs.forEach((m) => conns.get(roomId)?.forEach((c) => sendJson(c.socket, m)));
+  const harness = createLocalWorkerHarness(secret, {
+    nowMs: () => now,
+    onRoomBroadcast: (roomId, ev) => broadcast(roomId, [ev]),
+  });
   const sfuBroker = new SfuCredentialBroker({
     primaryProvider: 'cloudflare-realtime',
     cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
@@ -72,14 +75,20 @@ function createTwoPeerServer() {
       endpointUrl: 'https://rtc.live.cloudflare.com/v1/apps/app-smoke/sessions/new',
       token: `cf-${r.roomId}-${r.slot}`,
     }),
-    fetchFn: async (i) =>
-      Response.json(
-        String(i).endsWith('/sessions/new')
-          ? { sessionId: `cf-smoke-${++cfSeq}` }
-          : String(i).endsWith('/datachannels/new')
-            ? dcs
-            : { sessionDescription: { type: 'answer', sdp: 'v=0\r\n' } },
-      ),
+    fetchFn: async (i, init) => {
+      if (String(i).endsWith('/sessions/new')) return Response.json({ sessionId: `cf-smoke-${++cfSeq}` });
+      if (String(i).endsWith('/datachannels/new')) {
+        const reqDcs = JSON.parse(String(init?.body ?? '{}')).dataChannels ?? [];
+        return Response.json({
+          dataChannels: reqDcs.map((ch) => {
+            const row = { location: ch.location, dataChannelName: ch.dataChannelName, id: dcSeq++ };
+            if (ch.sessionId) row.sessionId = ch.sessionId;
+            return row;
+          }),
+        });
+      }
+      return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0\r\n' } });
+    },
   });
   const app = createWorkerApp({
     tokenSigningSecret: secret,
@@ -93,14 +102,9 @@ function createTwoPeerServer() {
     sfuBroker,
   });
 
-  const conns = new Map();
-  const guestJoins = [];
   let seq = Promise.resolve();
   let nextConnId = 1;
   const enqueueRoom = (fn) => ((seq = seq.then(fn, fn).catch(() => {})), seq);
-  const sendJson = (sock, msg) =>
-    !sock.destroyed && sock.writable && sock.write(wsFrame(0x1, Buffer.from(JSON.stringify(msg))));
-  const broadcast = (roomId, msgs) => msgs.forEach((m) => conns.get(roomId)?.forEach((c) => sendJson(c.socket, m)));
   const closeConn = (roomId, connId) =>
     enqueueRoom(async () => {
       const roomDo = harness.rooms.get(roomId);

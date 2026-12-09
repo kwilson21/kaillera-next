@@ -1,3 +1,4 @@
+import type { RoomView, SfuPeer } from '../../../shared/protocol/room-schemas.ts';
 import type { RoomDomain } from '../domain/room-state.ts';
 import type { PortableSqlStorage, SqlRow } from './do-schema.ts';
 import {
@@ -80,7 +81,99 @@ export function registerSfuSession(
   return record;
 }
 
-/** Verify that `sessionId` was created inside this room by the same active `(pid, slot, seatGeneration)`. */
+export interface ExtractedRemoteSessions {
+  readonly ok: boolean;
+  readonly reason: string | null;
+  readonly remoteSessionIds: readonly string[];
+}
+
+/** Parse CF `/datachannels/new` JSON and extract validated `location: 'remote'` sessionIds; fail-closed on malformed payloads. */
+export function extractRemoteCfSessionIds(bodyText: string): ExtractedRemoteSessions {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return { ok: false, reason: 'Malformed JSON in DataChannel allocation body', remoteSessionIds: [] };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: 'Invalid DataChannel allocation payload', remoteSessionIds: [] };
+  }
+  if (!('dataChannels' in parsed) || parsed.dataChannels === undefined) {
+    return { ok: true, reason: null, remoteSessionIds: [] };
+  }
+  if (!Array.isArray(parsed.dataChannels) || parsed.dataChannels.length > 16) {
+    return { ok: false, reason: 'Invalid dataChannels array', remoteSessionIds: [] };
+  }
+  const ids = new Set<string>();
+  for (const item of parsed.dataChannels) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return { ok: false, reason: 'Invalid DataChannel descriptor', remoteSessionIds: [] };
+    }
+    const loc = 'location' in item ? item.location : undefined;
+    if (loc !== undefined && loc !== 'local' && loc !== 'remote') {
+      return { ok: false, reason: 'Invalid DataChannel location', remoteSessionIds: [] };
+    }
+    if (loc === 'remote') {
+      const sid = 'sessionId' in item ? item.sessionId : undefined;
+      if (typeof sid !== 'string' || !CF_SESSION_ID_REGEX.test(sid)) {
+        return { ok: false, reason: 'Invalid remote SFU sessionId', remoteSessionIds: [] };
+      }
+      ids.add(sid);
+    }
+  }
+  return { ok: true, reason: null, remoteSessionIds: [...ids] };
+}
+
+/** Return sorted `{ slot, sessionId }` pairs for occupied unsealed seats using each seat's latest SFU session. */
+export function listActiveSfuPeers(room: RoomDomain, sessions: Map<string, SfuSessionRecord>): SfuPeer[] {
+  if (room.state === 'closed') return [];
+  const out: SfuPeer[] = [];
+  for (const seat of room.seats) {
+    if (seat.pid === null || seat.sealedAtFrame !== null) continue;
+    let best: SfuSessionRecord | null = null;
+    for (const rec of sessions.values()) {
+      if (rec.slot !== seat.slot || rec.pid !== seat.pid || rec.seatGeneration !== seat.seatGeneration) continue;
+      if (!best || rec.createdAtMs >= best.createdAtMs) best = rec;
+    }
+    if (best) out.push({ slot: seat.slot, sessionId: best.sessionId });
+  }
+  return out;
+}
+
+/** Build `RoomView` attaching `sfuPeers` once any SFU session has been registered for the room. */
+export function attachSfuPeers(room: RoomDomain, sessions: Map<string, SfuSessionRecord>): RoomView {
+  const view = room.toView();
+  if (sessions.size === 0) return view;
+  return { ...view, sfuPeers: listActiveSfuPeers(room, sessions) };
+}
+
+function lookupSfuSession(
+  sessions: Map<string, SfuSessionRecord>,
+  sql: PortableSqlStorage | null,
+  sessionId: string,
+): SfuSessionRecord | null {
+  let record = sessions.get(sessionId) ?? null;
+  if (!record && sql && hasSfuSessionsTable(sql)) {
+    const row = sql
+      .exec(
+        `SELECT session_id, slot, pid, seat_generation, attempt_id, created_at_ms FROM sfu_sessions WHERE session_id = ?`,
+        sessionId,
+      )
+      .toArray()[0];
+    record = row ? rowToSessionRecord(row) : null;
+    if (record) sessions.set(record.sessionId, record);
+  }
+  return record;
+}
+
+function hasActiveSeatForRecord(room: RoomDomain, record: SfuSessionRecord): boolean {
+  const seat = room.seats[record.slot];
+  return Boolean(
+    seat && seat.pid === record.pid && seat.seatGeneration === record.seatGeneration && seat.sealedAtFrame === null,
+  );
+}
+
+/** Verify that `sessionId` (and optional `remoteSessionIds`) belong to active unsealed seats in this room. */
 export function verifySfuSessionOwner(
   room: RoomDomain | null,
   sessions: Map<string, SfuSessionRecord>,
@@ -88,24 +181,21 @@ export function verifySfuSessionOwner(
   input: VerifySfuSessionInput,
 ): VerifySfuSessionResult {
   if (!room || room.state === 'closed') return { ok: false, reason: 'Room is closed' };
-  let record = sessions.get(input.sessionId) ?? null;
-  if (!record && sql && hasSfuSessionsTable(sql)) {
-    const row = sql
-      .exec(
-        `SELECT session_id, slot, pid, seat_generation, attempt_id, created_at_ms FROM sfu_sessions WHERE session_id = ?`,
-        input.sessionId,
-      )
-      .toArray()[0];
-    record = row ? rowToSessionRecord(row) : null;
-    if (record) sessions.set(record.sessionId, record);
-  }
+  const record = lookupSfuSession(sessions, sql, input.sessionId);
   if (!record) return { ok: false, reason: 'Unknown SFU session' };
   if (record.pid !== input.pid || record.slot !== input.slot || record.seatGeneration !== input.seatGeneration) {
     return { ok: false, reason: 'SFU session does not belong to member' };
   }
-  const seat = room.seats[input.slot];
-  if (!seat || seat.pid !== input.pid || seat.seatGeneration !== input.seatGeneration || seat.sealedAtFrame !== null) {
+  if (!hasActiveSeatForRecord(room, record)) {
     return { ok: false, reason: 'SFU session seat is no longer active' };
+  }
+  if (input.remoteSessionIds) {
+    for (const remoteId of input.remoteSessionIds) {
+      const remoteRec = lookupSfuSession(sessions, sql, remoteId);
+      if (!remoteRec || !hasActiveSeatForRecord(room, remoteRec)) {
+        return { ok: false, reason: 'Remote SFU session not in room' };
+      }
+    }
   }
   return { ok: true, reason: null };
 }
