@@ -24,6 +24,8 @@ import {
   type LiveKitRoomLike,
 } from '../../web/transport/livekit-adapter.ts';
 import {
+  DIRECT_PROBE_RETRY_COOLDOWN_MS,
+  MAX_DIRECT_PROBE_TIMEOUT_RETRIES,
   extractIceServers,
   planDirectPath,
   sameIceServers,
@@ -168,6 +170,7 @@ class FakePc implements DirectPeerConnectionLike {
   createdDc: FakeDc | null = null;
   closed = false;
   statsRttSec = 0.012;
+  remoteDescCalls = 0;
   readonly configs: Array<readonly RTCIceServer[]> = [];
   setConfiguration = (config: { readonly iceServers: RTCIceServer[] }): void =>
     void this.configs.push(config.iceServers);
@@ -175,7 +178,9 @@ class FakePc implements DirectPeerConnectionLike {
   createOffer = async () => ({ type: 'offer' as const, sdp: 'v=0-offer' });
   createAnswer = async () => ({ type: 'answer' as const, sdp: 'v=0-answer' });
   setLocalDescription = async () => {};
-  setRemoteDescription = async () => {};
+  setRemoteDescription = async () => {
+    this.remoteDescCalls += 1;
+  };
   addIceCandidate = async (_c: DirectIceCandidateInit) => {};
   getStats = async (): Promise<{ values(): Iterable<DirectStatsEntry> }> => [
     { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: this.statsRttSec },
@@ -728,6 +733,35 @@ describe('ControlTransferManager review fixes (Stage 2 S7)', () => {
     assert.equal(chunkOffsets(n0).length, 38, 'monitored + buffered=0: the remainder is enqueued in one pump');
     assert.equal(n1.sent.length, 0);
   });
+
+  it('ignores stale-attempt transfer-cancel on pending sends, active senders, and active receivers (PRRT_kwDORqx_Dc7B_HdZ)', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, n1, m0, m1 } = setupTransfer(clock);
+    const v2 = transferView({ attemptId: 2 });
+    m0.syncRoomView(v2);
+    m1.syncRoomView(v2);
+    const payload = payloadOf(64 * 1024);
+    const sha = await computeSha256Hex(payload);
+
+    // 1) Stale attempt=1 cancel must NOT cancel an attempt=2 pendingSend during async SHA-256 hashing.
+    const pendingRes = m0.startSend({ transferId: 'same-id', recipientSlot: 1, payload });
+    for (const h of n0.ctrlH) h(1, { type: 'transfer-cancel', transferId: 'same-id', attemptId: 1, reason: 'error' });
+    const sent = await pendingRes;
+    assert.deepEqual([sent.cancelled, sent.bytesSent > 0], [false, true]);
+
+    // 2) Stale attempt=1 cancel must NOT cancel an active attempt=2 sender or receiver; matching attempt=2 does.
+    m1.expectReceive({ transferId: 'x', senderSlot: 0, totalBytes: payload.length, expectedSha256: sha });
+    await m0.startSend({ transferId: 'x', recipientSlot: 1, payload, payloadSha256: sha });
+    assert.deepEqual([m0.hasTransfer('x'), m1.hasTransfer('x')], [true, true]);
+
+    for (const h of n0.ctrlH) h(1, { type: 'transfer-cancel', transferId: 'x', attemptId: 1, reason: 'error' });
+    for (const h of n1.ctrlH) h(0, { type: 'transfer-cancel', transferId: 'x', attemptId: 1, reason: 'error' });
+    assert.deepEqual([m0.hasTransfer('x'), m1.hasTransfer('x')], [true, true]);
+
+    for (const h of n0.ctrlH) h(1, { type: 'transfer-cancel', transferId: 'x', attemptId: 2, reason: 'error' });
+    for (const h of n1.ctrlH) h(0, { type: 'transfer-cancel', transferId: 'x', attemptId: 2, reason: 'error' });
+    assert.deepEqual([m0.hasTransfer('x'), m1.hasTransfer('x')], [false, false]);
+  });
 });
 
 class DeferredLiveKitRoom implements LiveKitRoomLike {
@@ -900,5 +934,106 @@ describe('RoomTransportCoordinator ICE refresh (Stage 2 S7)', () => {
     assert.equal(coord.getControlBufferedAmount(), adapter.getControlBufferedAmount());
     assert.equal(subscriptions, 1, 'coordinator subscribed to the adapter low-water event');
     adapter.close();
+  });
+});
+
+describe('RoomTransportCoordinator early-signal & initiator-first recovery (PRRT_kwDORqx_Dc7B_HdR)', () => {
+  it('buffers early rtc-signal on initiator-first RoomView order and promotes once responder syncs', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    const view = makeView([P0, P1]);
+
+    // Initiator (slot 0) starts and emits its offer BEFORE responder has a DirectPathController.
+    a.coord.syncRoomView(view, 'p0', clock.ms);
+    await flush();
+    assert.deepEqual([a.pcs.length, b.pcs.length], [1, 0]);
+    assert.equal(a.coord.getDirectState()?.offerSent, true);
+
+    // Responder catches up later: buffered offer drains immediately upon reconcile().
+    b.coord.syncRoomView(view, 'p1', clock.ms);
+    await flush();
+    assert.equal(b.coord.getDirectState()?.remoteOfferAccepted, true);
+    const dc1 = new FakeDc('inputs');
+    b.pcs[0]!.ondatachannel?.({ channel: dc1 });
+    a.pcs[0]!.createdDc!.openPair(dc1);
+    assert.deepEqual([a.coord.getActivePath(), b.coord.getActivePath()], ['direct-1v1', 'direct-1v1']);
+  });
+
+  it('replays offer/ICE on tick when responder missed the initial SFU broadcast and dedupes duplicate offers', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    const view = makeView([P0, P1]);
+    a.sfu.peer = null; // Responder not subscribed on SFU when initiator sends initial offer.
+
+    a.coord.syncRoomView(view, 'p0', clock.ms);
+    await flush();
+    assert.equal(
+      a.sfu.sentControls.some((m) => m.type === 'rtc-signal' && m.signal.kind === 'offer'),
+      true,
+    );
+
+    // Responder attaches later, missing the first broadcast.
+    a.sfu.peer = b.sfu;
+    b.coord.syncRoomView(view, 'p1', clock.ms);
+    await flush();
+    assert.equal(b.coord.getDirectState()?.remoteOfferAccepted, false);
+
+    // Initiator tick replays offer/ICE cleanly after DIRECT_OFFER_REPLAY_INTERVAL_MS.
+    clock.ms += 600;
+    a.coord.tick(clock.ms);
+    await flush();
+    assert.equal(b.coord.getDirectState()?.remoteOfferAccepted, true);
+    assert.equal(b.pcs[0]!.remoteDescCalls, 1);
+
+    // A duplicate replayed offer never re-invokes setRemoteDescription on the responder PC.
+    clock.ms += 600;
+    const offerMsg = a.sfu.sentControls.find((m) => m.type === 'rtc-signal' && m.signal.kind === 'offer')!;
+    for (const h of b.sfu.ctrlH) h(0, offerMsg);
+    await flush();
+    assert.equal(b.pcs[0]!.remoteDescCalls, 1);
+
+    const dc1 = new FakeDc('inputs');
+    b.pcs[0]!.ondatachannel?.({ channel: dc1 });
+    a.pcs[0]!.createdDc!.openPair(dc1);
+    assert.deepEqual([a.coord.getActivePath(), b.coord.getActivePath()], ['direct-1v1', 'direct-1v1']);
+  });
+
+  it('performs bounded retries on direct-probe-timeout across >4s join skew without retrying forever', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    const view = makeView([P0, P1]);
+    a.sfu.peer = null;
+
+    // Initiator times out after 4s before responder connects.
+    a.coord.syncRoomView(view, 'p0', clock.ms);
+    await flush();
+    clock.ms += 4_001;
+    a.coord.tick(clock.ms);
+    assert.deepEqual([a.coord.getDirectState()?.phase, a.pcs[0]!.closed], ['sfu-connected', true]);
+
+    // Responder arrives late; after cooldown, initiator rebuilds and both promote to direct-1v1.
+    a.sfu.peer = b.sfu;
+    b.coord.syncRoomView(view, 'p1', clock.ms);
+    await flush();
+    clock.ms += DIRECT_PROBE_RETRY_COOLDOWN_MS;
+    a.coord.tick(clock.ms);
+    await flush();
+    assert.equal(a.pcs.length, 2);
+    const dc1 = new FakeDc('inputs');
+    b.pcs[0]!.ondatachannel?.({ channel: dc1 });
+    a.pcs[1]!.createdDc!.openPair(dc1);
+    assert.deepEqual([a.coord.getActivePath(), b.coord.getActivePath()], ['direct-1v1', 'direct-1v1']);
+
+    // Isolated initiator without responder stops strictly after MAX_DIRECT_PROBE_TIMEOUT_RETRIES.
+    const loneClock = { ms: 1_000 };
+    const lone = makePeer(0, loneClock);
+    lone.coord.syncRoomView(view, 'p0', loneClock.ms);
+    for (let i = 0; i < MAX_DIRECT_PROBE_TIMEOUT_RETRIES + 2; i += 1) {
+      loneClock.ms += 4_001;
+      lone.coord.tick(loneClock.ms);
+      loneClock.ms += DIRECT_PROBE_RETRY_COOLDOWN_MS;
+      lone.coord.tick(loneClock.ms);
+    }
+    assert.equal(lone.pcs.length, 1 + MAX_DIRECT_PROBE_TIMEOUT_RETRIES);
   });
 });

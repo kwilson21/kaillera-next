@@ -1,4 +1,4 @@
-import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { ControlMessage, ControlRtcSignal } from '../../shared/protocol/control-schemas.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import type { TransportAdapter, TransportPath } from '../netcode/transport-iface.ts';
@@ -19,6 +19,10 @@ export interface SfuControlBufferSource {
   getControlBufferedAmount?(): number;
   onControlBufferLow?(handler: () => void): () => void;
 }
+
+export const MAX_DIRECT_PROBE_TIMEOUT_RETRIES = 2;
+export const DIRECT_PROBE_RETRY_COOLDOWN_MS = 2_000;
+const MAX_PENDING_EARLY_SIGNALS = 32;
 
 const IceServerSchema = z.object({
   urls: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]),
@@ -146,6 +150,10 @@ export class RoomTransportCoordinator implements TransportAdapter {
   private hasRefreshedIce = false;
   private controller: DirectPathController | null = null;
   private controllerKey: string | null = null;
+  private pendingSignals: Array<{ readonly from: number; readonly msg: ControlRtcSignal }> = [];
+  private retryKey: string | null = null;
+  private timeoutRetryCount = 0;
+  private timeoutRetryAtMs: number | null = null;
   private unsubDirectInputs: (() => void) | null = null;
   private bufferSource: BufferAdapter | null = null;
   private bufferUnsub: (() => void) | null = null;
@@ -175,6 +183,7 @@ export class RoomTransportCoordinator implements TransportAdapter {
         if (!this.controller) for (const h of this.inputHandlers) h(from, payload);
       }),
       sfu.onControl((from, msg) => {
+        if (!this.controller && msg.type === 'rtc-signal') this.bufferPendingSignal(from, msg);
         for (const h of this.controlHandlers) h(from, msg);
       }),
     ];
@@ -207,6 +216,7 @@ export class RoomTransportCoordinator implements TransportAdapter {
   syncRoomView(view: RoomView, localPid: string, nowMs: number = this.nowMsFn()): void {
     this.view = view;
     this.localPid = localPid;
+    this.pendingSignals = this.pendingSignals.filter((s) => s.msg.attemptId >= view.attemptId);
     this.reconcile(nowMs);
   }
 
@@ -217,6 +227,8 @@ export class RoomTransportCoordinator implements TransportAdapter {
 
   onSfuDisconnected(): void {
     this.hasRefreshedIce = false;
+    this.pendingSignals = [];
+    this.resetRetryState();
     this.dropController();
   }
 
@@ -242,11 +254,29 @@ export class RoomTransportCoordinator implements TransportAdapter {
     this.controller?.onNetworkChanged(nowMs);
   }
 
-  /** Deterministic deadline driver: re-reconciles (SFU up/down) then advances the direct state machine. */
+  /** Deterministic deadline driver: re-reconciles, drives direct/replay timers, and retries timed-out probes. */
   tick(nowMs: number = this.nowMsFn()): void {
     if (this.closed) return;
     this.reconcile(nowMs);
     this.controller?.tick(nowMs);
+    const st = this.controller?.getState();
+    if (
+      st &&
+      st.phase === 'sfu-connected' &&
+      st.lastFallbackTrigger === 'direct-probe-timeout' &&
+      this.timeoutRetryCount < MAX_DIRECT_PROBE_TIMEOUT_RETRIES
+    ) {
+      if (this.timeoutRetryAtMs === null) {
+        this.timeoutRetryAtMs = nowMs + DIRECT_PROBE_RETRY_COOLDOWN_MS;
+      } else if (nowMs >= this.timeoutRetryAtMs) {
+        this.timeoutRetryCount += 1;
+        this.timeoutRetryAtMs = null;
+        this.dropController();
+        this.reconcile(nowMs);
+      }
+      return;
+    }
+    this.timeoutRetryAtMs = null;
   }
 
   async pollRtt(nowMs: number = this.nowMsFn()): Promise<number | null> {
@@ -310,6 +340,8 @@ export class RoomTransportCoordinator implements TransportAdapter {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingSignals = [];
+    this.resetRetryState();
     this.dropController();
     this.bufferUnsub?.();
     this.bufferUnsub = null;
@@ -317,12 +349,56 @@ export class RoomTransportCoordinator implements TransportAdapter {
     this.sfu.close();
   }
 
+  private resetRetryState(): void {
+    this.retryKey = null;
+    this.timeoutRetryCount = 0;
+    this.timeoutRetryAtMs = null;
+  }
+
+  private bufferPendingSignal(from: number, msg: ControlRtcSignal): void {
+    if (this.pendingSignals.length >= MAX_PENDING_EARLY_SIGNALS) {
+      const iceIdx = this.pendingSignals.findIndex((s) => s.msg.signal.kind === 'ice');
+      if (iceIdx >= 0) this.pendingSignals.splice(iceIdx, 1);
+      else if (msg.signal.kind === 'ice') return;
+      else this.pendingSignals.shift();
+    }
+    this.pendingSignals.push({ from, msg });
+  }
+
+  private drainPendingSignals(controller: DirectPathController, plan: DirectPlan): void {
+    if (this.pendingSignals.length === 0) return;
+    const replay: Array<{ readonly from: number; readonly msg: ControlRtcSignal }> = [];
+    const keep: Array<{ readonly from: number; readonly msg: ControlRtcSignal }> = [];
+    for (const entry of this.pendingSignals) {
+      const m = entry.msg;
+      if (
+        m.attemptId === plan.attemptId &&
+        m.epoch === plan.epoch &&
+        entry.from === plan.remoteSlot &&
+        m.targetSlot === plan.localSlot
+      ) {
+        replay.push(entry);
+      } else if (m.attemptId >= plan.attemptId) {
+        keep.push(entry);
+      }
+    }
+    this.pendingSignals = keep;
+    for (const e of replay) if (e.msg.signal.kind !== 'ice') controller.handleSignal(e.from, e.msg);
+    for (const e of replay) if (e.msg.signal.kind === 'ice') controller.handleSignal(e.from, e.msg);
+  }
+
   private reconcile(nowMs: number): void {
     if (this.closed) return;
     const plan = this.sfu.isConnected() ? planDirectPath(this.view, this.localPid) : null;
     if (!plan) {
+      this.resetRetryState();
       this.dropController();
       return;
+    }
+    if (plan.key !== this.retryKey) {
+      this.retryKey = plan.key;
+      this.timeoutRetryCount = 0;
+      this.timeoutRetryAtMs = null;
     }
     if (this.controller && this.controllerKey === plan.key) return;
     this.dropController();
@@ -346,6 +422,7 @@ export class RoomTransportCoordinator implements TransportAdapter {
     });
     controller.onSfuOpened(nowMs);
     controller.startDirectProbe(nowMs);
+    this.drainPendingSignals(controller, plan);
   }
 
   private dropController(): void {

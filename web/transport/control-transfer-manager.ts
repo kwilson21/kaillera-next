@@ -285,14 +285,18 @@ export class ControlTransferManager {
     if (this.disposed) return;
     if (msg.type === 'transfer-cancel') {
       const pending = this.pendingSends.get(msg.transferId);
-      if (pending && pending.recipientSlot === fromSlot) {
+      if (pending && pending.recipientSlot === fromSlot && pending.attemptId === msg.attemptId) {
         pending.cancelledReason ??= msg.reason;
         pending.remoteCancel = true;
       }
       const send = this.senders.get(msg.transferId);
-      if (send && send.sender.recipientSlot === fromSlot) this.cancelSender(msg.transferId, msg.reason, true);
+      if (send && send.sender.recipientSlot === fromSlot && send.sender.attemptId === msg.attemptId) {
+        this.cancelSender(msg.transferId, msg.reason, true);
+      }
       const recv = this.receivers.get(msg.transferId);
-      if (recv && recv.senderSlot === fromSlot) this.cancelReceiver(msg.transferId, msg.reason, false);
+      if (recv && recv.senderSlot === fromSlot && recv.attemptId === msg.attemptId) {
+        this.cancelReceiver(msg.transferId, msg.reason, false);
+      }
       return;
     }
     if (msg.type !== 'transfer-chunk') return;

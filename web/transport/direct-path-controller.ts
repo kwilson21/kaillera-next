@@ -21,6 +21,9 @@ const isDirect = (p: PeerConnectionState['phase']) => p === 'direct-probing' || 
 
 type EventArg = Parameters<typeof transitionPeerConnection>[1];
 
+export const DIRECT_OFFER_REPLAY_INTERVAL_MS = 500;
+const MAX_CACHED_SIGNALS = 32;
+
 /** Coordinates `PeerConnectionMachine` + `DualPathTransport` + `DirectPeerAdapter` over SFU signaling. */
 export class DirectPathController {
   private readonly sfu: DirectPathControllerOptions['sfu'];
@@ -31,6 +34,10 @@ export class DirectPathController {
   private readonly unsubControl: () => void;
   private machine: PeerConnectionState;
   private closed = false;
+  private outboundSignals: ControlRtcSignal[] = [];
+  private seenRemoteKeys = new Set<string>();
+  private lastReplayAtMs: number | null = null;
+  private remoteAnswerAccepted = false;
 
   constructor(opts: DirectPathControllerOptions) {
     this.sfu = opts.sfu;
@@ -96,6 +103,7 @@ export class DirectPathController {
 
   startDirectProbe(nowMs: number = this.nowMsFn()): boolean {
     if (this.closed || this.machine.phase !== 'sfu-connected') return false;
+    this.resetSignalCache();
     this.apply({ type: 'START_DIRECT_PROBE', nowMs });
     if (!isDirectPolicyEligible(this.machine.policy) || this.machine.localSlot === this.machine.remoteSlot) {
       return false;
@@ -103,6 +111,11 @@ export class DirectPathController {
     this.dual.beginDirectProbe(nowMs);
     this.direct.startProbe(this.machine.probeGeneration);
     return true;
+  }
+
+  /** Delivers an early SFU `rtc-signal` captured by the coordinator before this controller was mounted. */
+  handleSignal(fromSlot: number, msg: ControlRtcSignal): void {
+    this.handleIncomingRtcSignal(fromSlot, msg);
   }
 
   private fallbackIfLeftDirect(wasDirect: boolean): void {
@@ -142,6 +155,19 @@ export class DirectPathController {
   tick(nowMs: number = this.nowMsFn()): void {
     if (this.closed) return;
     this.direct.checkConnectionHealth(nowMs);
+    if (
+      this.machine.phase === 'direct-probing' &&
+      this.machine.offerSent &&
+      !this.remoteAnswerAccepted &&
+      this.outboundSignals.length > 0 &&
+      (this.machine.deadlineAtMs === null || nowMs < this.machine.deadlineAtMs) &&
+      (this.lastReplayAtMs === null || nowMs - this.lastReplayAtMs >= DIRECT_OFFER_REPLAY_INTERVAL_MS)
+    ) {
+      this.lastReplayAtMs = nowMs;
+      for (const msg of this.outboundSignals) {
+        this.sfu.sendControl(msg, this.machine.remoteSlot);
+      }
+    }
     const wasDirect = isDirect(this.machine.phase);
     this.apply({ type: 'TICK', nowMs });
     this.fallbackIfLeftDirect(wasDirect);
@@ -163,15 +189,34 @@ export class DirectPathController {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.resetSignalCache();
     this.unsubControl();
     this.dual.close();
   }
 
   private teardownDirectPath(): void {
+    this.resetSignalCache();
     this.direct.teardownProbe();
     if (this.dual.getActivePath() === 'direct-1v1' || this.dual.getActiveProbeGeneration() !== null) {
       this.dual.markDirectDisconnected();
     }
+  }
+
+  private resetSignalCache(): void {
+    this.outboundSignals = [];
+    this.seenRemoteKeys.clear();
+    this.lastReplayAtMs = null;
+    this.remoteAnswerAccepted = false;
+  }
+
+  private pushOutboundSignal(msg: ControlRtcSignal): void {
+    if (this.outboundSignals.length >= MAX_CACHED_SIGNALS) {
+      const iceIdx = this.outboundSignals.findIndex((s) => s.signal.kind === 'ice');
+      if (iceIdx >= 0) this.outboundSignals.splice(iceIdx, 1);
+      else if (msg.signal.kind === 'ice') return;
+      else this.outboundSignals.shift();
+    }
+    this.outboundSignals.push(msg);
   }
 
   private meta(probeGeneration: number) {
@@ -190,18 +235,18 @@ export class DirectPathController {
       if (this.machine.lastRejection !== null) return;
     }
     const { attemptId, epoch, localSlot, remoteSlot } = this.machine;
-    this.sfu.sendControl(
-      {
-        type: 'rtc-signal',
-        attemptId,
-        epoch,
-        probeGeneration: probeGen,
-        fromSlot: localSlot,
-        targetSlot: remoteSlot,
-        signal,
-      },
-      remoteSlot,
-    );
+    const msg: ControlRtcSignal = {
+      type: 'rtc-signal',
+      attemptId,
+      epoch,
+      probeGeneration: probeGen,
+      fromSlot: localSlot,
+      targetSlot: remoteSlot,
+      signal,
+    };
+    this.pushOutboundSignal(msg);
+    if (signal.kind === 'offer') this.lastReplayAtMs = this.nowMsFn();
+    this.sfu.sendControl(msg, remoteSlot);
   }
 
   private handleChannelOpen(probeGen: number): void {
@@ -225,6 +270,11 @@ export class DirectPathController {
   private handleIncomingRtcSignal(fromSlot: number, msg: ControlRtcSignal): void {
     if (this.closed || msg.targetSlot !== this.machine.localSlot || msg.fromSlot !== fromSlot) return;
     const m = this.machine;
+    const dedupeKey = `${msg.attemptId}:${msg.epoch}:${msg.probeGeneration}:${msg.signal.kind}:${
+      msg.signal.kind === 'ice'
+        ? `${msg.signal.sdpMid ?? ''}:${msg.signal.sdpMLineIndex ?? ''}:${msg.signal.candidate}`
+        : 'sdp'
+    }`;
     if (msg.signal.kind === 'ice') {
       if (
         isDirect(m.phase) &&
@@ -233,8 +283,32 @@ export class DirectPathController {
         msg.epoch === m.epoch &&
         msg.probeGeneration === m.probeGeneration
       ) {
+        if (this.seenRemoteKeys.has(dedupeKey)) return;
+        this.seenRemoteKeys.add(dedupeKey);
         this.direct.handleRemoteSignal(msg.probeGeneration, msg.signal);
       }
+      return;
+    }
+    if (
+      msg.signal.kind === 'offer' &&
+      m.phase === 'direct-probing' &&
+      m.remoteOfferAccepted &&
+      msg.fromSlot === m.remoteSlot &&
+      msg.attemptId === m.attemptId &&
+      msg.epoch === m.epoch &&
+      msg.probeGeneration === m.probeGeneration
+    ) {
+      for (const out of this.outboundSignals) this.sfu.sendControl(out, m.remoteSlot);
+      return;
+    }
+    if (
+      msg.signal.kind === 'answer' &&
+      this.remoteAnswerAccepted &&
+      msg.fromSlot === m.remoteSlot &&
+      msg.attemptId === m.attemptId &&
+      msg.epoch === m.epoch &&
+      msg.probeGeneration === m.probeGeneration
+    ) {
       return;
     }
     this.apply({
@@ -244,7 +318,13 @@ export class DirectPathController {
       epoch: msg.epoch,
       probeGeneration: msg.probeGeneration,
     });
-    if (this.machine.lastRejection === null) this.direct.handleRemoteSignal(msg.probeGeneration, msg.signal);
+    if (this.machine.lastRejection === null) {
+      if (msg.signal.kind === 'answer') {
+        this.remoteAnswerAccepted = true;
+        this.outboundSignals = [];
+      }
+      this.direct.handleRemoteSignal(msg.probeGeneration, msg.signal);
+    }
   }
 
   private apply(event: EventArg): void {
