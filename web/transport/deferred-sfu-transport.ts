@@ -114,7 +114,7 @@ export class DeferredSfuTransport implements TransportAdapter {
         return false;
       }
       if (this.latestIceServers && adapter.updateIceServers) {
-        adapter.updateIceServers(this.latestIceServers);
+        void adapter.updateIceServers(this.latestIceServers);
       }
       if (this.latestRemotePeers && adapter.syncRemotePeers) {
         await adapter.syncRemotePeers(this.latestRemotePeers);
@@ -171,9 +171,15 @@ export class DeferredSfuTransport implements TransportAdapter {
     }
   }
 
-  updateIceServers(iceServers: readonly IceServerConfig[]): void {
+  async updateIceServers(iceServers: readonly IceServerConfig[]): Promise<boolean> {
     this.latestIceServers = iceServers;
-    this.inner?.updateIceServers?.(iceServers);
+    if (!this.inner?.updateIceServers) return true;
+    try {
+      const res = await this.inner.updateIceServers(iceServers);
+      return res !== false;
+    } catch {
+      return false;
+    }
   }
 
   close(): void {

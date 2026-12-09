@@ -45,7 +45,7 @@ export interface SfuTransportAdapter extends TransportAdapter {
   readonly provider: SfuProviderKind;
   connect(credentials: SfuSessionCredentials): Promise<void>;
   syncRemotePeers?(peers: readonly SfuRemotePeer[]): Promise<void> | void;
-  updateIceServers?(iceServers: readonly IceServerConfig[]): void;
+  updateIceServers?(iceServers: readonly IceServerConfig[]): Promise<boolean> | boolean | void;
   getControlBufferedAmount?(): number;
   onControlBufferLow?(handler: () => void): () => void;
   disconnect(): void;

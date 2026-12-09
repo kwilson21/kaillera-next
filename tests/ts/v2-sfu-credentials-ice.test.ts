@@ -616,7 +616,9 @@ test('createTurnIceRefresher retries turnDegraded after backoff and queues new a
     roomId: 'RMDEG2',
     localPid: 'p0',
     getReconnectToken: () => 'tok-deg',
-    onIceServers: (servers) => delivered.push(servers),
+    onIceServers: (servers) => {
+      delivered.push(servers);
+    },
     nowMs: () => clockMs,
   });
 
@@ -657,7 +659,9 @@ test('createTurnIceRefresher retries turnDegraded after backoff and queues new a
     roomId: 'RMRACE',
     localPid: 'p0',
     getReconnectToken: () => 'tok-race',
-    onIceServers: (servers) => raceDelivered.push(servers),
+    onIceServers: (servers) => {
+      raceDelivered.push(servers);
+    },
     nowMs: () => clockMs,
   });
 
@@ -678,4 +682,83 @@ test('createTurnIceRefresher retries turnDegraded after backoff and queues new a
   assert.equal(raceDelivered.length, 1);
   assert.equal(raceDelivered[0]?.[0]?.urls, 'turn:attempt2.test:3478');
   raceRefresher.dispose();
+});
+
+test('failed or timed-out /renegotiate makes updateIceServers resolve false and keeps TurnIceRefresher on 60s backoff until recovery', async () => {
+  let clockMs = 1_700_000_000_000;
+  let renegMode: 'http500' | 'timeout' | 'ok' = 'http500';
+  const harness = makeCfControlHarness({
+    subscribeTimeoutMs: 15,
+    onRenegotiate: (init) => {
+      if (renegMode === 'http500') return new Response('fail', { status: 500 });
+      if (renegMode === 'timeout') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      }
+      return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-recovered-answer' } });
+    },
+  });
+  const deferred = new DeferredSfuTransport();
+  await deferred.attachAndConnect(
+    0,
+    {
+      provider: 'cloudflare-realtime',
+      endpointUrl: 'https://edge.test/api/v2/sfu/cf',
+      sessionId: 'RMRETRY:1',
+      token: 'tok-retry',
+      role: 'player',
+      expiresAtMs: clockMs + 60_000,
+    },
+    async () => harness.adapter,
+  );
+
+  // Direct adapter/deferred false contract on HTTP 500 and timeout.
+  assert.equal(await deferred.updateIceServers([{ urls: 'turn:retry-0.test:3478' }]), false);
+  renegMode = 'timeout';
+  assert.equal(await deferred.updateIceServers([{ urls: 'turn:retry-timeout.test:3478' }]), false);
+
+  let iceCalls = 0;
+  renegMode = 'http500';
+  const refresher = createTurnIceRefresher({
+    fetchImpl: async () => {
+      iceCalls += 1;
+      return Response.json({
+        iceServers: [{ urls: `turn:retry-${iceCalls}.test:3478`, username: 'u', credential: 'c' }],
+        ttlSec: 600,
+      });
+    },
+    roomId: 'RMRETRY',
+    localPid: 'p0',
+    getReconnectToken: () => 'tok-retry',
+    onIceServers: (servers) => deferred.updateIceServers(servers),
+    nowMs: () => clockMs,
+  });
+
+  // Initial playing refresh fails /renegotiate (HTTP 500) -> stays on 60s backoff (NOT 450s).
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 1 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 20));
+  assert.equal(iceCalls, 1);
+
+  clockMs += TURN_RENEW_ERROR_BACKOFF_MS - 1;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls, 1);
+
+  // At +60_000ms, retry succeeds and then advances nextRefreshAtMs by 450_000ms.
+  renegMode = 'ok';
+  clockMs += 1;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls, 2);
+  assert.equal(harness.remoteDescs.at(-1)?.sdp, 'v=0-recovered-answer');
+
+  clockMs += 449_999;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls, 2);
+
+  clockMs += 1;
+  await refresher.tick(clockMs);
+  assert.equal(iceCalls, 3);
+
+  refresher.dispose();
+  deferred.close();
 });

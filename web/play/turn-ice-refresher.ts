@@ -22,7 +22,7 @@ export function createTurnIceRefresher(opts: {
   readonly roomId: string;
   readonly localPid: string;
   readonly getReconnectToken: () => string | null;
-  readonly onIceServers: (iceServers: readonly IceServerConfig[]) => void;
+  readonly onIceServers: (iceServers: readonly IceServerConfig[]) => boolean | void | Promise<boolean | void>;
   readonly timeoutMs?: number;
   readonly nowMs?: () => number;
 }): TurnIceRefresher {
@@ -90,10 +90,22 @@ export function createTurnIceRefresher(opts: {
         return;
       }
       if (hasTurnUrl(res.iceServers)) {
-        consecutiveFailures = 0;
-        nextRefreshAtMs = nowMsFn() + computeTurnRenewDelayMs(res.ttlSec);
-        ensurePolling();
-        opts.onIceServers(res.iceServers);
+        const applied = await opts.onIceServers(res.iceServers);
+        if (
+          disposed ||
+          activeAttemptId !== targetAttempt ||
+          !activeView ||
+          !isRoomTurnEligible(activeView, opts.localPid)
+        ) {
+          return;
+        }
+        if (applied === false) {
+          scheduleFailureRetry();
+        } else {
+          consecutiveFailures = 0;
+          nextRefreshAtMs = nowMsFn() + computeTurnRenewDelayMs(res.ttlSec);
+          ensurePolling();
+        }
       } else if (res.turnDegraded === true) {
         scheduleFailureRetry();
         if (res.iceServers.length > 0) opts.onIceServers(res.iceServers);

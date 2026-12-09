@@ -384,31 +384,35 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     };
   }
 
-  updateIceServers(iceServers: readonly IceServerConfig[]): void {
+  async updateIceServers(iceServers: readonly IceServerConfig[]): Promise<boolean> {
     this.iceServers = iceServers;
-    if (!this.pc) return;
+    if (!this.pc) return true;
     try {
       this.pc.setConfiguration?.({ iceServers: toRtcIceServers(iceServers) });
     } catch {
-      // Ignore environments/mocks rejecting runtime ICE reconfiguration.
+      return false;
     }
-    if (this.state !== 'connected' || !this.sessionId || !this.baseUrl || !this.authToken) return;
+    if (this.state !== 'connected' || !this.sessionId || !this.baseUrl || !this.authToken) return true;
     this.iceRestartAbort?.abort();
     const ac = new AbortController();
     this.iceRestartAbort = ac;
     const connGen = this.connectGeneration;
     const restartGen = ++this.iceRestartGen;
-    void renegotiateIceRestart({
-      pc: this.pc,
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      sessionId: this.sessionId,
-      authToken: this.authToken,
-      timeoutMs: this.subscribeTimeoutMs,
-      signal: ac.signal,
-      isAborted: () =>
-        this.connectGeneration !== connGen || this.iceRestartGen !== restartGen || this.state !== 'connected',
-    }).catch(() => {});
+    try {
+      return await renegotiateIceRestart({
+        pc: this.pc,
+        fetchImpl: this.fetchImpl,
+        baseUrl: this.baseUrl,
+        sessionId: this.sessionId,
+        authToken: this.authToken,
+        timeoutMs: this.subscribeTimeoutMs,
+        signal: ac.signal,
+        isAborted: () =>
+          this.connectGeneration !== connGen || this.iceRestartGen !== restartGen || this.state !== 'connected',
+      });
+    } catch {
+      return false;
+    }
   }
 
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
