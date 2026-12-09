@@ -8,9 +8,12 @@ import {
   type RoomView,
 } from '../../shared/protocol/room-schemas.ts';
 
+import { WS_RECONNECT_DEADLINE_MS } from './peer-connection-machine.ts';
+
 export const WS_CLOSE_SERVICE_RESTART = 1012;
 export const WS_CLOSE_NORMAL = 1000;
 export const MAX_RECONNECT_ATTEMPTS = 8;
+export const WS_CONNECT_DEADLINE_MS = 10_000;
 
 /**
  * `sealFrame` is `max(reported) + 1` on the server (`worker/src/domain/seal-frame.ts`) and a `seal-report` may carry
@@ -158,6 +161,10 @@ export interface RoomWsClientOptions {
     readonly deadlineMs: number;
   }) => void;
   readonly onError?: (code: string, message: string) => void;
+  readonly nowMs?: () => number;
+  readonly scheduleTimeout?: (delayMs: number, fn: () => void) => () => void;
+  readonly connectDeadlineMs?: number;
+  readonly reconnectDeadlineMs?: number;
 }
 
 /**
@@ -174,6 +181,10 @@ export class RoomWsClient {
   private lastRoomVersion = -1;
   private reconnectAttempts = 0;
   private closedByClient = false;
+  private socketGen = 0;
+  private cancelConnectTimer: (() => void) | null = null;
+  private cancelReconnectTimer: (() => void) | null = null;
+  private reconnectStartedAtMs: number | null = null;
 
   constructor(opts: RoomWsClientOptions) {
     this.opts = opts;
@@ -181,6 +192,7 @@ export class RoomWsClient {
 
   connect(): void {
     this.closedByClient = false;
+    this.reconnectStartedAtMs = null;
     this.openSocket();
   }
 
@@ -214,8 +226,10 @@ export class RoomWsClient {
 
   close(): void {
     this.closedByClient = true;
-    this.ws?.close(WS_CLOSE_NORMAL, 'client-close');
-    this.ws = null;
+    this.socketGen += 1;
+    this.clearTimers();
+    this.reconnectStartedAtMs = null;
+    this.detachAndCloseSocket(this.ws, 'client-close');
   }
 
   private handleServerMessage(msg: ServerWsMessage): void {
@@ -248,9 +262,67 @@ export class RoomWsClient {
     }
   }
 
+  private resolveNowMs(): number {
+    return this.opts.nowMs ? this.opts.nowMs() : Date.now();
+  }
+
+  private resolvePositiveMs(raw: number | undefined, fallback: number): number {
+    return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : fallback;
+  }
+
+  private clearTimers(): void {
+    const cancelConnect = this.cancelConnectTimer;
+    this.cancelConnectTimer = null;
+    cancelConnect?.();
+    const cancelReconnect = this.cancelReconnectTimer;
+    this.cancelReconnectTimer = null;
+    cancelReconnect?.();
+  }
+
+  private armTimeout(delayMs: number, fn: () => void): () => void {
+    if (this.opts.scheduleTimeout) return this.opts.scheduleTimeout(delayMs, fn);
+    const timer = globalThis.setTimeout(fn, delayMs);
+    return () => globalThis.clearTimeout(timer);
+  }
+
+  private remainingReconnectMs(reconnectDeadlineMs: number): number {
+    return this.reconnectStartedAtMs === null
+      ? reconnectDeadlineMs
+      : Math.max(0, reconnectDeadlineMs - (this.resolveNowMs() - this.reconnectStartedAtMs));
+  }
+
+  private detachAndCloseSocket(ws: MinimalWebSocket | null, reason: string): void {
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    if (this.ws === ws) this.ws = null;
+    try {
+      ws.close(WS_CLOSE_NORMAL, reason);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private emitReconnectDeadline(reconnectDeadlineMs: number, ws: MinimalWebSocket | null = this.ws): void {
+    this.clearTimers();
+    this.detachAndCloseSocket(ws, 'reconnect-deadline');
+    this.opts.onError?.('reconnect-deadline', `WebSocket reconnect exceeded ${reconnectDeadlineMs}ms deadline`);
+  }
+
   private acceptRoomView(
     msg: Extract<ServerWsMessage, { readonly type: 'joined' | 'room-view' | 'attempt-started' }>,
   ): void {
+    const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
+    if (this.reconnectStartedAtMs !== null && this.remainingReconnectMs(reconnectDeadlineMs) <= 0) {
+      this.emitReconnectDeadline(reconnectDeadlineMs);
+      return;
+    }
+    if (msg.view.roomVersion >= this.lastRoomVersion) {
+      this.clearTimers();
+      this.reconnectStartedAtMs = null;
+    }
     const token = msg.type === 'joined' ? msg.reconnectToken : null;
     const tokenUpdated =
       token !== null && token !== this.reconnectToken && msg.view.roomVersion >= this.lastRoomVersion;
@@ -264,10 +336,35 @@ export class RoomWsClient {
   }
 
   private openSocket(): void {
+    const gen = ++this.socketGen;
+    this.clearTimers();
+
+    const connectDeadlineMs = this.resolvePositiveMs(this.opts.connectDeadlineMs, WS_CONNECT_DEADLINE_MS);
+    const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
+    const remainingMs = this.remainingReconnectMs(reconnectDeadlineMs);
+    if (this.reconnectStartedAtMs !== null && remainingMs <= 0) {
+      this.emitReconnectDeadline(reconnectDeadlineMs, null);
+      return;
+    }
     const ws = this.opts.createWebSocket(this.opts.url);
     this.ws = ws;
+    const cappedByReconnect = this.reconnectStartedAtMs !== null && remainingMs <= connectDeadlineMs;
+    this.cancelConnectTimer = this.armTimeout(cappedByReconnect ? remainingMs : connectDeadlineMs, () => {
+      this.cancelConnectTimer = null;
+      if (this.closedByClient || this.socketGen !== gen || this.ws !== ws) return;
+      const expired =
+        cappedByReconnect ||
+        (this.reconnectStartedAtMs !== null && this.remainingReconnectMs(reconnectDeadlineMs) <= 0);
+      if (expired) {
+        this.emitReconnectDeadline(reconnectDeadlineMs, ws);
+        return;
+      }
+      this.detachAndCloseSocket(ws, 'connect-timeout');
+      this.opts.onError?.('ws-connect-timeout', `WebSocket connection timed out after ${connectDeadlineMs}ms`);
+    });
 
     ws.onopen = () => {
+      if (this.closedByClient || this.socketGen !== gen || this.ws !== ws) return;
       const joinMsg: Extract<ClientWsMessage, { readonly type: 'join' }> = {
         type: 'join',
         wireVersion: WIRE_VERSION,
@@ -277,13 +374,12 @@ export class RoomWsClient {
         sfuOnlyPreferred: this.opts.sfuOnlyPreferred,
         capabilities: [...this.opts.capabilities],
       };
-      if (this.reconnectToken) {
-        joinMsg.reconnectToken = this.reconnectToken;
-      }
+      if (this.reconnectToken) joinMsg.reconnectToken = this.reconnectToken;
       this.send(joinMsg);
     };
 
     ws.onmessage = (event) => {
+      if (this.closedByClient || this.socketGen !== gen || this.ws !== ws) return;
       if (typeof event.data !== 'string') return;
       const msg = parseServerWsMessage(event.data);
       if (msg === null) return;
@@ -295,7 +391,17 @@ export class RoomWsClient {
     };
 
     ws.onclose = (event) => {
+      if (this.socketGen !== gen || this.ws !== ws) return;
+      this.clearTimers();
+      this.ws = null;
       if (this.closedByClient || event.code === WS_CLOSE_NORMAL) return;
+      if (this.reconnectStartedAtMs === null) this.reconnectStartedAtMs = this.resolveNowMs();
+      const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
+      const remaining = this.remainingReconnectMs(reconnectDeadlineMs);
+      if (remaining <= 0) {
+        this.emitReconnectDeadline(reconnectDeadlineMs, null);
+        return;
+      }
       if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
         this.opts.onError?.('reconnect-exhausted', `Failed to reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts`);
         return;
@@ -303,10 +409,23 @@ export class RoomWsClient {
       // Fast first retry on 1012 (DO hibernation/restart), capped exponential backoff otherwise.
       const baseMs = event.code === WS_CLOSE_SERVICE_RESTART ? 150 : 400;
       const delayMs = Math.min(5000, baseMs * Math.pow(2, this.reconnectAttempts));
+      const clampedDelay = Math.min(delayMs, remaining);
       this.reconnectAttempts += 1;
-      this.opts.scheduleReconnect(delayMs, () => {
-        if (!this.closedByClient) this.openSocket();
+      const retryGen = ++this.socketGen;
+      const maybeCancel: unknown = this.opts.scheduleReconnect(clampedDelay, () => {
+        this.cancelReconnectTimer = null;
+        if (this.closedByClient || this.socketGen !== retryGen) return;
+        if (this.reconnectStartedAtMs !== null && this.remainingReconnectMs(reconnectDeadlineMs) <= 0) {
+          this.emitReconnectDeadline(reconnectDeadlineMs, null);
+          return;
+        }
+        this.openSocket();
       });
+      if (typeof maybeCancel === 'function') {
+        this.cancelReconnectTimer = () => {
+          maybeCancel();
+        };
+      }
     };
   }
 }

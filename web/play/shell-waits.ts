@@ -1,6 +1,8 @@
-import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import { LOBBY_OWNER_GRACE_S, LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import { DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
 import { DIRECT_CONNECT_DEADLINE_MS } from '../transport/dual-path.ts';
 import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../transport/resumable-transfer.ts';
+import { WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import { FREEZE_RECOVERY_MS } from '../workers/frame-clock.ts';
 import { DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS } from './clipboard.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from './core-host.ts';
@@ -19,7 +21,10 @@ export type ShellRecoveryEvent =
   | 'recovery:direct-fallback-sfu'
   | 'recovery:transfer-stall-cancel'
   | 'recovery:freeze-recover'
-  | 'recovery:clipboard-toast';
+  | 'recovery:clipboard-toast'
+  | 'recovery:ws-connect-timeout'
+  | 'recovery:sfu-attach-timeout'
+  | 'recovery:host-return-timeout';
 
 export interface ShellWaitSpec {
   readonly id: string;
@@ -131,34 +136,36 @@ export const SHELL_WAITS = [
     activeScreens: ['lobby'],
     owner: 'web/play/rom-library.ts',
   },
+  {
+    id: 'ws-room-connect',
+    deadlineConst: 'WS_CONNECT_DEADLINE_MS',
+    deadlineMs: WS_CONNECT_DEADLINE_MS,
+    recoveryEvent: 'recovery:ws-connect-timeout',
+    activeScreens: ['lobby', 'loading', 'playing'],
+    owner: 'web/transport/room-ws-client.ts',
+  },
+  {
+    id: 'sfu-attach-connect',
+    deadlineConst: 'DEFAULT_SFU_ATTACH_TIMEOUT_MS',
+    deadlineMs: DEFAULT_SFU_ATTACH_TIMEOUT_MS,
+    recoveryEvent: 'recovery:sfu-attach-timeout',
+    activeScreens: ['lobby', 'loading'],
+    owner: 'web/transport/deferred-sfu-transport.ts',
+  },
+  {
+    id: 'host-return-wait',
+    deadlineConst: 'LOBBY_OWNER_GRACE_S * 1000',
+    deadlineMs: LOBBY_OWNER_GRACE_S * 1000,
+    recoveryEvent: 'recovery:host-return-timeout',
+    activeScreens: ['lobby'],
+    owner: 'web/play/room-connect-guards.ts',
+  },
 ] as const satisfies readonly ShellWaitSpec[];
 
 export type ShellWaitId = (typeof SHELL_WAITS)[number]['id'];
 
-/** Pinned undeadlined wait sites tracked until their owning slice lands wall-clock watchdogs. */
-export const SHELL_WAIT_GAPS = [
-  {
-    id: 'ws-room-connect',
-    targetPhase: 'Stage 2',
-    file: 'web/play/index.ts',
-    anchor: 'scheduleReconnect: (delayMs, fn) =>',
-    reason: 'WS reconnect scheduler and initial connect have no overall wall-clock connect deadline yet.',
-  },
-  {
-    id: 'sfu-attach-connect',
-    targetPhase: 'Stage 2',
-    file: 'web/play/sfu-credentials.ts',
-    anchor: 'await fetchImpl(',
-    reason: 'SFU credential fetch and transport attachAndConnect have no wall-clock timeout yet.',
-  },
-  {
-    id: 'host-return-wait',
-    targetPhase: 'Stage 2',
-    file: 'web/play/index.ts',
-    anchor: 'wsClient.connect()',
-    reason: 'Host-return lobby grace countdown and dialog wait are deferred to Stage 2 transport/room work.',
-  },
-] as const satisfies readonly ShellWaitGap[];
+/** All Stage 1 & Stage 2 wait gaps are retired; remaining unbounded waits fail tests. */
+export const SHELL_WAIT_GAPS = [] as const satisfies readonly ShellWaitGap[];
 
 const WAIT_BY_ID: ReadonlyMap<string, ShellWaitSpec> = new Map(SHELL_WAITS.map((w) => [w.id, w]));
 

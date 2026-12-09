@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import { LOBBY_OWNER_GRACE_S, LOCKSTEP_ABSENT_BOUND_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS } from '../../web/play/clipboard.ts';
 import { DEFAULT_BOOT_READY_TIMEOUT_MS, DEFAULT_TEARDOWN_TIMEOUT_MS } from '../../web/play/core-host.ts';
 import { DEFAULT_IDB_OP_TIMEOUT_MS } from '../../web/play/rom-library.ts';
 import { DEFAULT_ROM_LOAD_TIMEOUT_MS } from '../../web/play/rom-loader.ts';
 import { DEFAULT_SITE_META_FETCH_TIMEOUT_MS } from '../../web/play/site-meta-binder.ts';
+import { DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../../web/transport/deferred-sfu-transport.ts';
+import { DIRECT_CONNECT_DEADLINE_MS } from '../../web/transport/dual-path.ts';
+import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../../web/transport/resumable-transfer.ts';
+import { WS_CONNECT_DEADLINE_MS } from '../../web/transport/room-ws-client.ts';
+import { FREEZE_RECOVERY_MS } from '../../web/workers/frame-clock.ts';
 import {
   checkSecondaryChromeInvariant,
   computeStartButton,
@@ -39,9 +44,6 @@ import {
 } from '../../web/play/shell-waits.ts';
 import { collectIds, type ParityManifest } from './play-parity.ts';
 import { startButton as oracleStartButton } from '../../web/src/play/room-view.ts';
-import { DIRECT_CONNECT_DEADLINE_MS } from '../../web/transport/dual-path.ts';
-import { DEFAULT_TRANSFER_STALL_DEADLINE_MS } from '../../web/transport/resumable-transfer.ts';
-import { FREEZE_RECOVERY_MS } from '../../web/workers/frame-clock.ts';
 
 const REPO_ROOT = new URL('../../', import.meta.url);
 const readRepo = (rel: string): string => readFileSync(new URL(rel, REPO_ROOT), 'utf8');
@@ -249,6 +251,9 @@ test('SHELL_WAITS enforces finite ms deadlines, closed-world lookup, and full re
     ['DIRECT_CONNECT_DEADLINE_MS', DIRECT_CONNECT_DEADLINE_MS],
     ['DEFAULT_TRANSFER_STALL_DEADLINE_MS', DEFAULT_TRANSFER_STALL_DEADLINE_MS],
     ['FREEZE_RECOVERY_MS', FREEZE_RECOVERY_MS],
+    ['WS_CONNECT_DEADLINE_MS', WS_CONNECT_DEADLINE_MS],
+    ['DEFAULT_SFU_ATTACH_TIMEOUT_MS', DEFAULT_SFU_ATTACH_TIMEOUT_MS],
+    ['LOBBY_OWNER_GRACE_S * 1000', LOBBY_OWNER_GRACE_S * 1000],
   ]);
   const waitsSrc = readRepo('web/play/shell-waits.ts');
   const ids = new Set<string>();
@@ -308,17 +313,10 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
     assert.equal(/\bfrom\s+['"][^'"]*\/src\//.test(src), false, `${file} must not import web/src/`);
   }
 
-  // Forward check: every pinned GAP anchor must still exist in its declared file.
-  assert.equal(SHELL_WAIT_GAPS.length, 3, 'Stage 1 Slice 2B gaps must be retired, leaving 3 Stage 2 gaps');
-  const gapAnchoredFiles = new Set<string>();
-  for (const gap of SHELL_WAIT_GAPS) {
-    assert.equal(gap.targetPhase, 'Stage 2', `GAP "${gap.id}" should only remain deferred to Stage 2`);
-    const src = readRepo(gap.file);
-    assert.ok(src.includes(gap.anchor), `GAP "${gap.id}" anchor "${gap.anchor}" missing in ${gap.file}`);
-    gapAnchoredFiles.add(gap.file);
-  }
+  // Forward check: every remaining wait gap is retired in Stage 2.
+  assert.equal(SHELL_WAIT_GAPS.length, 0, 'All Stage 1 & Stage 2 wait gaps must be retired');
 
-  // Reverse check: every setTimeout in web/play & web/transport is either a known bounded site backed by SHELL_WAITS or pinned in SHELL_WAIT_GAPS.
+  // Reverse check: every setTimeout in web/play & web/transport is a known bounded site backed by SHELL_WAITS.
   const boundedSites = new Map<string, readonly { readonly waitId: ShellWaitId | null; readonly pattern: string }[]>([
     [
       'web/play/core-host.ts',
@@ -340,9 +338,22 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       [{ waitId: 'idb-rom-library', pattern: 'timer = globalThis.setTimeout(() => resolve(fallback), timeoutMs);' }],
     ],
     ['web/play/shell-waits.ts', [{ waitId: null, pattern: 'globalThis.setTimeout(() =>' }]],
-  ]);
-  const gapTimeoutSites = new Map<string, readonly { readonly gapId: string; readonly pattern: string }[]>([
-    ['web/play/index.ts', [{ gapId: 'ws-room-connect', pattern: 'globalThis.setTimeout(fn, delayMs)' }]],
+    [
+      'web/play/room-connect-guards.ts',
+      [{ waitId: 'ws-room-connect', pattern: 'wsReconnectTimer = globalThis.setTimeout(() => {' }],
+    ],
+    [
+      'web/play/sfu-credentials.ts',
+      [{ waitId: 'sfu-attach-connect', pattern: 'const timer = globalThis.setTimeout(() => {' }],
+    ],
+    [
+      'web/transport/room-ws-client.ts',
+      [{ waitId: 'ws-room-connect', pattern: 'const timer = globalThis.setTimeout(fn, delayMs);' }],
+    ],
+    [
+      'web/transport/deferred-sfu-transport.ts',
+      [{ waitId: 'sfu-attach-connect', pattern: 'timer = globalThis.setTimeout(() => {' }],
+    ],
   ]);
   for (const file of tsFiles) {
     const src = readRepo(file);
@@ -353,13 +364,9 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       const inBounded =
         boundedMatch !== undefined &&
         (boundedMatch.waitId === null || SHELL_WAITS.some((wait) => wait.id === boundedMatch.waitId));
-      const inGap = (gapTimeoutSites.get(file) ?? []).some(
-        (g) => trimmed.includes(g.pattern) && SHELL_WAIT_GAPS.some((gap) => gap.id === g.gapId),
-      );
-      assert.ok(inBounded || inGap, `Unlisted or unbacked setTimeout in ${file}: ${trimmed}`);
+      assert.ok(inBounded, `Unlisted or unbacked setTimeout in ${file}: ${trimmed}`);
     }
   }
-  assert.ok(gapAnchoredFiles.size >= 2);
 });
 
 test('docs/v2-play-shell-machine.md matches generated Mermaid stateDiagram-v2 byte-for-byte', () => {

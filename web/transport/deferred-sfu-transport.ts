@@ -4,6 +4,8 @@ import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from
 
 export type SfuTransportFactory = (provider: SfuProviderKind, localSlot: number) => Promise<SfuTransportAdapter>;
 
+export const DEFAULT_SFU_ATTACH_TIMEOUT_MS = 10_000;
+
 /**
  * Slot-aware SFU transport proxy that defers concrete adapter creation and connection
  * until RoomDO assigns an authoritative `localSlot` in `RoomView`.
@@ -16,6 +18,7 @@ export class DeferredSfuTransport implements TransportAdapter {
   private boundSlot = 0;
   private connectGen = 0;
   private closed = false;
+  private cancelPendingAttach: (() => void) | null = null;
 
   get localSlot(): number {
     return this.boundSlot;
@@ -37,42 +40,83 @@ export class DeferredSfuTransport implements TransportAdapter {
     slot: number,
     credentials: SfuSessionCredentials,
     factory: SfuTransportFactory,
+    timeoutMs: number = DEFAULT_SFU_ATTACH_TIMEOUT_MS,
   ): Promise<boolean> {
     if (this.closed) return false;
+    const deadlineMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_SFU_ATTACH_TIMEOUT_MS;
     const gen = ++this.connectGen;
     this.teardownInner();
     this.boundSlot = slot;
 
-    const adapter = await factory(credentials.provider, slot);
-    if (this.closed || this.connectGen !== gen) {
-      adapter.close();
-      return false;
-    }
+    let timedOut = false;
+    let settled = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    let cancelAttach = (): void => {};
+    const clearDeadline = (): void => {
+      if (timer !== null) globalThis.clearTimeout(timer);
+      timer = null;
+      if (this.cancelPendingAttach === cancelAttach) this.cancelPendingAttach = null;
+    };
+    const deadlineRace = new Promise<boolean>((resolve, reject) => {
+      cancelAttach = () => {
+        if (settled) return;
+        settled = true;
+        clearDeadline();
+        resolve(false);
+      };
+      this.cancelPendingAttach = cancelAttach;
+      timer = globalThis.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        timer = null;
+        if (this.cancelPendingAttach === cancelAttach) this.cancelPendingAttach = null;
+        timedOut = true;
+        if (this.connectGen === gen) this.connectGen += 1;
+        this.teardownInner();
+        reject(new Error(`SFU transport attach timed out after ${deadlineMs}ms`));
+      }, deadlineMs);
+    });
 
-    this.inner = adapter;
-    this.innerUnsubs = [
-      adapter.onInputs((fromSlot, payload) => {
-        for (const h of this.inputHandlers) h(fromSlot, payload);
-      }),
-      adapter.onControl((fromSlot, msg) => {
-        for (const h of this.controlHandlers) h(fromSlot, msg);
-      }),
-    ];
+    const isStale = (): boolean => this.closed || timedOut || this.connectGen !== gen;
+    const connectWork = (async (): Promise<boolean> => {
+      const adapter = await factory(credentials.provider, slot);
+      if (isStale()) {
+        adapter.close();
+        return false;
+      }
+      this.inner = adapter;
+      this.innerUnsubs = [
+        adapter.onInputs((fromSlot, payload) => {
+          for (const h of this.inputHandlers) h(fromSlot, payload);
+        }),
+        adapter.onControl((fromSlot, msg) => {
+          for (const h of this.controlHandlers) h(fromSlot, msg);
+        }),
+      ];
+      try {
+        await adapter.connect(credentials);
+      } catch (err) {
+        if (this.connectGen === gen) this.closeAdapterOnly();
+        else adapter.close();
+        throw err;
+      }
+      if (isStale()) {
+        if (this.inner === adapter) this.closeAdapterOnly();
+        else adapter.close();
+        return false;
+      }
+      return true;
+    })();
+    connectWork.catch(() => {});
 
     try {
-      await adapter.connect(credentials);
-    } catch (err) {
-      if (this.connectGen === gen) {
-        this.teardownInner();
-      }
-      throw err;
+      const ok = await Promise.race([connectWork, deadlineRace]);
+      settled = true;
+      return ok;
+    } finally {
+      settled = true;
+      clearDeadline();
     }
-
-    if (this.closed || this.connectGen !== gen) {
-      this.teardownInner();
-      return false;
-    }
-    return true;
   }
 
   sendInputs(payload: Uint8Array, targetSlot?: number): void {
@@ -107,12 +151,19 @@ export class DeferredSfuTransport implements TransportAdapter {
     this.teardownInner();
   }
 
-  private teardownInner(): void {
+  private closeAdapterOnly(): void {
     const unsubs = this.innerUnsubs;
     this.innerUnsubs = [];
     for (const u of unsubs) u();
     const prev = this.inner;
     this.inner = null;
     prev?.close();
+  }
+
+  private teardownInner(): void {
+    const cancel = this.cancelPendingAttach;
+    this.cancelPendingAttach = null;
+    cancel?.();
+    this.closeAdapterOnly();
   }
 }
