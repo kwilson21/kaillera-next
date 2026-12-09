@@ -12,6 +12,7 @@ import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
 import type {
   AllocateRoomInput,
   RegisterSfuSessionInput,
+  RegisterSfuSessionResult,
   UploadScopeCheck,
   UploadScopeResult,
   VerifyMemberInput,
@@ -80,7 +81,7 @@ export interface RoomDirectoryAdapter {
   getRoomView(roomId: string): Promise<RoomView | null>;
   validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
-  registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<void>;
+  registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult>;
   verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult>;
   upgradeWebSocket(roomId: string, request: Request): Promise<Response>;
 }

@@ -1,6 +1,6 @@
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportAdapter, TransportPath } from '../netcode/transport-iface.ts';
-import type { SfuProviderKind, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import type { SfuProviderKind, SfuRemotePeer, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
 
 export type SfuTransportFactory = (provider: SfuProviderKind, localSlot: number) => Promise<SfuTransportAdapter>;
 
@@ -19,6 +19,7 @@ export class DeferredSfuTransport implements TransportAdapter {
   private connectGen = 0;
   private closed = false;
   private cancelPendingAttach: (() => void) | null = null;
+  private latestRemotePeers: readonly SfuRemotePeer[] | null = null;
 
   get localSlot(): number {
     return this.boundSlot;
@@ -105,6 +106,14 @@ export class DeferredSfuTransport implements TransportAdapter {
         else adapter.close();
         return false;
       }
+      if (this.latestRemotePeers && adapter.syncRemotePeers) {
+        await adapter.syncRemotePeers(this.latestRemotePeers);
+        if (isStale()) {
+          if (this.inner === adapter) this.closeAdapterOnly();
+          else adapter.close();
+          return false;
+        }
+      }
       return true;
     })();
     connectWork.catch(() => {});
@@ -145,9 +154,17 @@ export class DeferredSfuTransport implements TransportAdapter {
     this.inner?.switchPath(path);
   }
 
+  syncRemotePeers(peers: readonly SfuRemotePeer[]): Promise<void> | void {
+    this.latestRemotePeers = peers;
+    if (this.inner?.syncRemotePeers && this.inner.getState() === 'connected') {
+      return this.inner.syncRemotePeers(peers);
+    }
+  }
+
   close(): void {
     this.closed = true;
     this.connectGen += 1;
+    this.latestRemotePeers = null;
     this.teardownInner();
   }
 

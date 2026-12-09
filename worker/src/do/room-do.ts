@@ -5,7 +5,7 @@ import { RoomDomain } from '../domain/room-state.ts';
 import { migrateDoStorage } from './do-migrate.ts';
 import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStorageLike } from './lobby-do.ts';
-import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
+import type { UpsertRoomResult } from './lobby-view-store.ts';
 import {
   buildJoinedOutcome,
   collectUnbroadcastedSealRequests,
@@ -28,6 +28,7 @@ import {
   type AllocateRoomInput,
   type LobbyPublisher,
   type RegisterSfuSessionInput,
+  type RegisterSfuSessionResult,
   type RoomAlarmOutcome,
   type RoomBroadcastEvent,
   type RoomCloseOutcome,
@@ -42,7 +43,13 @@ import {
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
 } from './room-do-storage.ts';
-import { clearSfuSessions, registerSfuSession, verifySfuSessionOwner } from './room-sfu-sessions.ts';
+import {
+  applySfuVerifyRateLimit,
+  attachSfuPeers,
+  clearSfuSessions,
+  registerSfuSession,
+  verifySfuSessionOwner,
+} from './room-sfu-sessions.ts';
 
 export { LOBBY_HEARTBEAT_INTERVAL_MS, RoomAlreadyExistsError };
 export type * from './room-do-storage.ts';
@@ -56,6 +63,7 @@ export class RoomDOController {
   private readonly nowMsFn: () => number;
   private readonly reconnectTokenTtlSec: number;
   private readonly mutantIgnoreConnectionId: boolean;
+  private readonly onBroadcast: ((event: RoomBroadcastEvent) => void) | null;
 
   private room: RoomDomain | null = null;
   private roomName = '';
@@ -65,6 +73,7 @@ export class RoomDOController {
   private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
   private readonly activeSealBroadcasted = new Set<string>();
+  private readonly sfuSessionRateLog = new Map<number, number[]>();
   private sfuSessions = new Map<string, SfuSessionRecord>();
 
   constructor(opts: RoomDOControllerOptions) {
@@ -75,6 +84,11 @@ export class RoomDOController {
     this.nowMsFn = opts.nowMs ?? (() => Date.now());
     this.reconnectTokenTtlSec = opts.reconnectTokenTtlSec ?? 3600;
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
+    this.onBroadcast = opts.onBroadcast ?? null;
+  }
+
+  private viewOf(room: RoomDomain): RoomView {
+    return attachSfuPeers(room, this.sfuSessions);
   }
 
   ensureInitialized(): void {
@@ -83,22 +97,17 @@ export class RoomDOController {
       migrateDoStorage(this.sql, { nowMs: this.nowMsFn });
       this.migrated = true;
     }
-    if (!this.hydrated) {
-      this.hydrated = true;
-      if (this.room === null) {
-        const loaded = loadPersistedRoomState(this.sql, {
-          mutantIgnoreConnectionId: this.mutantIgnoreConnectionId,
-        });
-        if (loaded) {
-          this.room = loaded.room;
-          this.roomName = loaded.roomName;
-          this.gameTitle = loaded.gameTitle;
-          this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
-          this.sfuSessions = loaded.sfuSessions;
-          seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
-        }
-      }
-    }
+    if (this.hydrated) return;
+    this.hydrated = true;
+    if (this.room !== null) return;
+    const loaded = loadPersistedRoomState(this.sql, { mutantIgnoreConnectionId: this.mutantIgnoreConnectionId });
+    if (!loaded) return;
+    this.room = loaded.room;
+    this.roomName = loaded.roomName;
+    this.gameTitle = loaded.gameTitle;
+    this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
+    this.sfuSessions = loaded.sfuSessions;
+    seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
   }
 
   ensureMigrated(): void {
@@ -126,12 +135,10 @@ export class RoomDOController {
     if (!this.room || !att.joined) return;
     if (att.role === 'player' && att.slot !== null) {
       const seat = this.room.seats[att.slot];
-      if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected) {
+      if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected)
         seat.connectionId = att.connectionId;
-      }
-    } else if (att.role === 'spectator' && att.pid) {
+    } else if (att.role === 'spectator' && att.pid)
       this.room.spectators.set(att.pid, { pid: att.pid, connectionId: att.connectionId });
-    }
   }
 
   async allocateRoom(input: AllocateRoomInput): Promise<RoomView> {
@@ -139,9 +146,7 @@ export class RoomDOController {
     const nowMs = input.nowMs ?? this.nowMsFn();
     if (this.room !== null) {
       await this.handleAlarm(nowMs);
-      if (this.room.toView().state !== 'closed') {
-        throw new RoomAlreadyExistsError(input.roomId);
-      }
+      if (this.viewOf(this.room).state !== 'closed') throw new RoomAlreadyExistsError(input.roomId);
     }
     const domain = new RoomDomain({
       roomId: input.roomId,
@@ -159,16 +164,16 @@ export class RoomDOController {
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.attachments.clear();
     this.activeSealBroadcasted.clear();
-    clearSfuSessions(this.sfuSessions, this.sql);
+    clearSfuSessions(this.sfuSessions, this.sfuSessionRateLog, this.sql);
     await this.commitAndPublish(nowMs, false);
-    return domain.toView();
+    return this.viewOf(domain);
   }
 
   async getView(nowMs: number = this.nowMsFn()): Promise<RoomView | null> {
     this.ensureInitialized();
     if (!this.room) return null;
     await this.handleAlarm(nowMs);
-    return this.room.toView();
+    return this.viewOf(this.room);
   }
 
   async validateUploadScope(check: UploadScopeCheck, nowMs: number = this.nowMsFn()): Promise<UploadScopeResult> {
@@ -182,12 +187,22 @@ export class RoomDOController {
     this.ensureInitialized();
     if (!this.room) return { ok: false, reason: 'Room not found' };
     await this.handleAlarm(nowMs);
-    return evaluateRoomMember(this.room, input);
+    const evaluated = evaluateRoomMember(this.room, input);
+    return applySfuVerifyRateLimit(this.sfuSessions, this.sfuSessionRateLog, evaluated, input, nowMs);
   }
 
-  async registerSfuSession(input: RegisterSfuSessionInput, nowMs: number = this.nowMsFn()): Promise<void> {
+  async registerSfuSession(
+    input: RegisterSfuSessionInput,
+    nowMs: number = this.nowMsFn(),
+  ): Promise<RegisterSfuSessionResult> {
     this.ensureInitialized();
-    registerSfuSession(this.sfuSessions, this.sql, input, nowMs);
+    if (!this.room || this.room.state === 'closed') return { ok: false, changed: false, rateLimited: false };
+    const res = registerSfuSession(this.sfuSessions, this.sfuSessionRateLog, this.sql, input, nowMs);
+    if (!res.ok || !res.changed) return res;
+    this.room.roomVersion += 1;
+    if (this.sql) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
+    this.onBroadcast?.({ type: 'room-view', view: this.viewOf(this.room) });
+    return res;
   }
 
   async verifySfuSessionOwner(
@@ -242,7 +257,7 @@ export class RoomDOController {
       if (!started.ok) return this.err('START_REJECTED', started.reason ?? 'Cannot start attempt', wakeBroadcasts);
       this.activeSealBroadcasted.clear();
       await this.commitAndPublish(nowMs, false);
-      const view = room.toView();
+      const view = this.viewOf(room);
       return {
         ok: true,
         error: null,
@@ -268,7 +283,7 @@ export class RoomDOController {
       const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
       if (finalized !== null) {
         await this.commitAndPublish(nowMs, false);
-        const view = room.toView();
+        const view = this.viewOf(room);
         broadcasts.push(
           { type: 'seal-finalized', attemptId: msg.attemptId, departedSlot: msg.departedSlot, sealFrame: finalized },
           { type: 'room-view', view },
@@ -304,7 +319,7 @@ export class RoomDOController {
       return { ok: true, error: null, reply: { type: 'match-result-status', settlement }, broadcasts };
     }
 
-    return { ok: true, error: null, reply: { type: 'room-view', view: room.toView() }, broadcasts: wakeBroadcasts };
+    return { ok: true, error: null, reply: { type: 'room-view', view: this.viewOf(room) }, broadcasts: wakeBroadcasts };
   }
 
   private async handleJoin(
@@ -321,9 +336,8 @@ export class RoomDOController {
     const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
     if (msg.role === 'spectator') {
       const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
-      if (!specJoin.ok) {
+      if (!specJoin.ok)
         return this.err(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
-      }
       this.attachments.set(connectionId, {
         connectionId,
         pid: msg.pid,
@@ -333,7 +347,7 @@ export class RoomDOController {
         joined: true,
       });
       await this.commitAndPublish(nowMs, false);
-      return buildJoinedOutcome(room.toView(), wakeBroadcasts, 'spectator', null, 0, null);
+      return buildJoinedOutcome(this.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null);
     }
 
     const tokenCheck = await validateJoinReconnectToken(
@@ -343,14 +357,10 @@ export class RoomDOController {
       this.tokenSigningSecret,
       nowMs,
     );
-    if (!tokenCheck.ok) {
-      return this.err(tokenCheck.code, tokenCheck.message, wakeBroadcasts);
-    }
+    if (!tokenCheck.ok) return this.err(tokenCheck.code, tokenCheck.message, wakeBroadcasts);
 
     const joined = room.joinPlayer(msg.pid, cleanName, connectionId, msg.sfuOnlyPreferred, nowMs);
-    if (!joined.ok || !joined.seat) {
-      return this.err('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
-    }
+    if (!joined.ok || !joined.seat) return this.err('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
 
     const seat = joined.seat;
     this.attachments.set(connectionId, {
@@ -361,6 +371,7 @@ export class RoomDOController {
       seatGeneration: seat.seatGeneration,
       joined: true,
     });
+    const exp = Math.floor(nowMs / 1000) + this.reconnectTokenTtlSec;
     const reconnectToken = await issueReconnectToken(
       {
         kind: 'reconnect',
@@ -368,12 +379,19 @@ export class RoomDOController {
         pid: msg.pid,
         seatGeneration: seat.seatGeneration,
         attemptId: room.attemptId,
-        exp: Math.floor(nowMs / 1000) + this.reconnectTokenTtlSec,
+        exp,
       },
       this.tokenSigningSecret,
     );
     await this.commitAndPublish(nowMs, false);
-    return buildJoinedOutcome(room.toView(), wakeBroadcasts, 'player', seat.slot, seat.seatGeneration, reconnectToken);
+    return buildJoinedOutcome(
+      this.viewOf(room),
+      wakeBroadcasts,
+      'player',
+      seat.slot,
+      seat.seatGeneration,
+      reconnectToken,
+    );
   }
 
   async handleSocketClose(connectionId: string, nowMs: number = this.nowMsFn()): Promise<RoomCloseOutcome> {
@@ -381,26 +399,26 @@ export class RoomDOController {
     const att = this.attachments.get(connectionId);
     this.attachments.delete(connectionId);
     if (!this.room || !att || !att.joined) {
-      return { ignoredStale: true, view: this.room ? this.room.toView() : null, broadcasts: [] };
+      return { ignoredStale: true, view: this.room ? this.viewOf(this.room) : null, broadcasts: [] };
     }
 
     if (att.role === 'spectator') {
       const existing = this.room.spectators.get(att.pid);
       if (!existing || existing.connectionId !== connectionId) {
-        return { ignoredStale: true, view: this.room.toView(), broadcasts: [] };
+        return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
       }
       this.room.spectators.delete(att.pid);
       this.room.roomVersion += 1;
       await this.commitAndPublish(nowMs, false);
-      const view = this.room.toView();
+      const view = this.viewOf(this.room);
       return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };
     }
 
-    if (att.slot === null) return { ignoredStale: true, view: this.room.toView(), broadcasts: [] };
+    if (att.slot === null) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
     const res = this.room.handleSocketClose(att.slot, att.seatGeneration, att.connectionId, nowMs);
-    if (res.ignoredStale) return { ignoredStale: true, view: this.room.toView(), broadcasts: [] };
+    if (res.ignoredStale) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
     await this.commitAndPublish(nowMs, false);
-    const view = this.room.toView();
+    const view = this.viewOf(this.room);
     return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };
   }
 
@@ -431,13 +449,8 @@ export class RoomDOController {
     } else {
       await this.scheduleNextDeadlineAlarm(nowMs);
     }
-    return {
-      finalizedSeals: sweep.finalizedSeals,
-      sealRequests,
-      view: this.room.toView(),
-      stateChanged,
-      heartbeatPublished,
-    };
+    const view = this.viewOf(this.room);
+    return { finalizedSeals: sweep.finalizedSeals, sealRequests, view, stateChanged, heartbeatPublished };
   }
 
   async republishToLobby(nowMs: number = this.nowMsFn()): Promise<UpsertRoomResult | null> {
@@ -459,22 +472,16 @@ export class RoomDOController {
   private async scheduleNextDeadlineAlarm(nowMs: number): Promise<void> {
     if (!this.storage?.setAlarm) return;
     const nextMs = computeNextRoomAlarmMs(this.room, nowMs, this.lastLobbyPublishMs);
-    if (nextMs !== null) {
-      // portable-deadline-reeval: all deadlines are re-evaluated on every wake in handleAlarm()
-      await this.storage.setAlarm(nextMs);
-    } else if (this.storage.deleteAlarm) {
-      await this.storage.deleteAlarm();
-    }
+    if (nextMs !== null) await this.storage.setAlarm(nextMs); // portable-deadline-reeval: re-evaluated on every wake
+    else if (this.storage.deleteAlarm) await this.storage.deleteAlarm();
   }
 
   private async pushToLobby(nowMs: number, forceRepublish: boolean): Promise<UpsertRoomResult | null> {
     if (!this.room) return null;
     this.lastLobbyPublishMs = nowMs;
     if (!this.lobby) return null;
-    const input: UpsertRoomInput = forceRepublish
-      ? { view: this.room.toView(), roomName: this.roomName, gameTitle: this.gameTitle, nowMs, forceRepublish: true }
-      : { view: this.room.toView(), roomName: this.roomName, gameTitle: this.gameTitle, nowMs };
-    return await this.lobby.upsertRoom(input);
+    const base = { view: this.viewOf(this.room), roomName: this.roomName, gameTitle: this.gameTitle, nowMs };
+    return await this.lobby.upsertRoom(forceRepublish ? { ...base, forceRepublish: true } : base);
   }
 
   private err(code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome {

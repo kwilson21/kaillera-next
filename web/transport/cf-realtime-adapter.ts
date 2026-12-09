@@ -1,93 +1,47 @@
-import { z } from '../../shared/zod-jitless.ts';
-import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
-import type { SfuConnectionState, SfuDiagnostics, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import {
+  CfEstablishResponseSchema,
+  CfNewDataChannelsResponseSchema,
+  CfNewSessionResponseSchema,
+  DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS,
+  MAX_REMOTE_SYNC_RETRIES,
+  REMOTE_SYNC_BACKOFF_MS,
+  closeRemotePeerChannels,
+  parseControlPayload,
+  parseInputsPayload,
+  scheduleRemoteRetry,
+  subscribeRemotePeerChannels,
+  type DataChannelPayload,
+  type MinimalDataChannel,
+  type MinimalPeerConnection,
+  type RemotePeerChannels,
+} from './cf-realtime-channels.ts';
+import type {
+  SfuConnectionState,
+  SfuDiagnostics,
+  SfuRemotePeer,
+  SfuSessionCredentials,
+  SfuTransportAdapter,
+} from './sfu-adapter.ts';
 
-const CfNewSessionResponseSchema = z
-  .object({
-    sessionId: z.string().min(1),
-  })
-  .strict();
-
-const CfDataChannelAllocationSchema = z
-  .object({
-    location: z.enum(['local', 'remote']),
-    dataChannelName: z.string().min(1),
-    id: z.number().int().min(0).max(65_534),
-  })
-  .strict();
-
-const CfNewDataChannelsResponseSchema = z
-  .object({
-    dataChannels: z.array(CfDataChannelAllocationSchema).min(2),
-  })
-  .strict();
-
-const CfEstablishResponseSchema = z
-  .object({
-    sessionDescription: z
-      .object({
-        type: z.enum(['offer', 'answer']),
-        sdp: z.string().min(1),
-      })
-      .strict(),
-  })
-  .strict();
-
-const ControlEnvelopeSchema = z
-  .object({
-    fromSlot: z.number().int().min(0).max(3),
-    message: ControlMessageSchema,
-  })
-  .strict();
-
-export type DataChannelPayload = string | ArrayBuffer | Uint8Array;
-
-export interface MinimalDataChannel {
-  readonly label: string;
-  readonly readyState: 'connecting' | 'open' | 'closing' | 'closed';
-  readonly bufferedAmount: number;
-  binaryType: string;
-  onopen: (() => void) | null;
-  onclose: (() => void) | null;
-  onmessage: ((event: { readonly data: DataChannelPayload }) => void) | null;
-  send(data: string | Uint8Array): void;
-  close(): void;
-}
-
-export interface MinimalDataChannelInit {
-  readonly ordered?: boolean;
-  readonly maxRetransmits?: number;
-  readonly negotiated?: boolean;
-  readonly id?: number;
-}
-
-export interface MinimalPeerConnection {
-  createDataChannel(label: string, init?: MinimalDataChannelInit): MinimalDataChannel;
-  createOffer(): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
-  setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
-  setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
-  close(): void;
-}
+export type {
+  DataChannelPayload,
+  MinimalDataChannel,
+  MinimalDataChannelInit,
+  MinimalPeerConnection,
+} from './cf-realtime-channels.ts';
 
 function wrapBrowserDataChannel(dc: RTCDataChannel): MinimalDataChannel {
   let openHandler: (() => void) | null = null;
   let closeHandler: (() => void) | null = null;
   let msgHandler: ((event: { readonly data: DataChannelPayload }) => void) | null = null;
-
-  dc.onopen = () => {
-    openHandler?.();
-  };
-  dc.onclose = () => {
-    closeHandler?.();
-  };
+  dc.onopen = () => openHandler?.();
+  dc.onclose = () => closeHandler?.();
   dc.onmessage = (ev: MessageEvent) => {
     const raw: unknown = ev.data;
-    if (typeof raw === 'string' || raw instanceof ArrayBuffer || raw instanceof Uint8Array) {
-      msgHandler?.({ data: raw });
-    }
+    if (typeof raw === 'string' || raw instanceof ArrayBuffer || raw instanceof Uint8Array) msgHandler?.({ data: raw });
   };
-
   return {
     get label() {
       return dc.label;
@@ -123,10 +77,7 @@ function wrapBrowserDataChannel(dc: RTCDataChannel): MinimalDataChannel {
       msgHandler = fn;
     },
     send(data: string | Uint8Array) {
-      if (typeof data === 'string') {
-        dc.send(data);
-        return;
-      }
+      if (typeof data === 'string') return void dc.send(data);
       const copy = new Uint8Array(data.byteLength);
       copy.set(data);
       dc.send(copy);
@@ -140,15 +91,10 @@ function wrapBrowserDataChannel(dc: RTCDataChannel): MinimalDataChannel {
 function createDefaultPeerConnection(): MinimalPeerConnection {
   const pc = new RTCPeerConnection({ iceServers: [] });
   return {
-    createDataChannel(label, init) {
-      return wrapBrowserDataChannel(pc.createDataChannel(label, init));
-    },
+    createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
     async createOffer() {
       const offer = await pc.createOffer();
-      if (offer.sdp !== undefined) {
-        return { type: 'offer' as const, sdp: offer.sdp };
-      }
-      return { type: 'offer' as const };
+      return offer.sdp !== undefined ? { type: 'offer' as const, sdp: offer.sdp } : { type: 'offer' as const };
     },
     async setLocalDescription(desc) {
       await pc.setLocalDescription(desc);
@@ -166,13 +112,14 @@ export interface CfRealtimeAdapterOptions {
   readonly localSlot: number;
   readonly fetchImpl?: typeof fetch;
   readonly createPeerConnection?: () => MinimalPeerConnection;
+  readonly subscribeTimeoutMs?: number | undefined;
+  readonly onRemoteSyncError?: ((message: string) => void) | undefined;
+  readonly scheduleRetry?: ((delayMs: number, fn: () => void) => () => void) | undefined;
 }
 
 /**
  * Zero-SDK Cloudflare Realtime SFU WebRTC Adapter (ADR v3.1 D8).
- * Uses standard `RTCPeerConnection` + two DataChannels:
- * - `inputs`: unordered, `maxRetransmits: 0` (binary wire-codec packets)
- * - `control`: reliable, ordered (Zod-validated JSON ControlMessages)
+ * Uses `RTCPeerConnection` + negotiated `inputs`/`control` channels for local publish and remote peer subscriptions.
  */
 export class CfRealtimeAdapter implements SfuTransportAdapter {
   readonly provider = 'cloudflare-realtime' as const;
@@ -180,17 +127,27 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   private readonly fetchImpl: typeof fetch;
   private readonly createPeerConnection: () => MinimalPeerConnection;
+  private readonly subscribeTimeoutMs: number;
+  private readonly onRemoteSyncError: ((message: string) => void) | null;
+  private readonly scheduleRetry: (delayMs: number, fn: () => void) => () => void;
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
   private readonly rttBySlot = new Map<number, number>();
+  private readonly remoteChannels = new Map<number, RemotePeerChannels>();
+  private readonly inFlightRemote = new Set<string>();
 
   private state: SfuConnectionState = 'disconnected';
   private sessionId: string | null = null;
+  private baseUrl: string | null = null;
+  private authToken: string | null = null;
   private pc: MinimalPeerConnection | null = null;
   private inputsDc: MinimalDataChannel | null = null;
   private controlDc: MinimalDataChannel | null = null;
+  private desiredRemotePeers = new Map<number, string>();
   private connectGeneration = 0;
   private connectAbort: AbortController | null = null;
+  private cancelRemoteRetry: (() => void) | null = null;
+  private remoteRetryAttempt = 0;
   private bytesSent = 0;
   private bytesReceived = 0;
 
@@ -198,15 +155,38 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.localSlot = opts.localSlot;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.createPeerConnection = opts.createPeerConnection ?? createDefaultPeerConnection;
+    this.subscribeTimeoutMs =
+      opts.subscribeTimeoutMs !== undefined && Number.isFinite(opts.subscribeTimeoutMs) && opts.subscribeTimeoutMs > 0
+        ? opts.subscribeTimeoutMs
+        : DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS;
+    this.onRemoteSyncError = opts.onRemoteSyncError ?? null;
+    this.scheduleRetry = opts.scheduleRetry ?? scheduleRemoteRetry;
   }
 
   private isAbortedConnect(gen: number): boolean {
     return this.connectGeneration !== gen || this.state === 'closed';
   }
 
+  private clearRemoteRetryTimer(): void {
+    this.cancelRemoteRetry?.();
+    this.cancelRemoteRetry = null;
+  }
+
+  private hasMissingDesiredPeers(): boolean {
+    for (const [slot, sid] of this.desiredRemotePeers.entries()) {
+      if (this.remoteChannels.get(slot)?.sessionId !== sid) return true;
+    }
+    return false;
+  }
+
   private cleanupResources(): void {
+    this.clearRemoteRetryTimer();
+    this.remoteRetryAttempt = 0;
     this.inputsDc?.close();
     this.controlDc?.close();
+    for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
+    this.remoteChannels.clear();
+    this.inFlightRemote.clear();
     this.pc?.close();
     this.inputsDc = null;
     this.controlDc = null;
@@ -225,10 +205,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.cleanupResources();
     this.state = 'connecting';
     const baseUrl = credentials.endpointUrl.replace(/\/$/, '');
-    const authHeaders = {
-      Authorization: `Bearer ${credentials.token}`,
-      'Content-Type': 'application/json',
-    };
+    this.baseUrl = baseUrl;
+    this.authToken = credentials.token;
+    const authHeaders = { Authorization: `Bearer ${credentials.token}`, 'Content-Type': 'application/json' };
 
     try {
       // Step 1: Allocate Realtime session ID (empty POST with no body per Cloudflare Realtime SFU API).
@@ -238,9 +217,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         signal: ac.signal,
       });
       if (this.isAbortedConnect(gen)) return;
-      if (!sessionRes.ok) {
-        throw new Error(`Cloudflare Realtime session creation failed (HTTP ${sessionRes.status})`);
-      }
+      if (!sessionRes.ok) throw new Error(`Cloudflare Realtime session creation failed (HTTP ${sessionRes.status})`);
       const parsedSession = CfNewSessionResponseSchema.parse(await sessionRes.json());
       if (this.isAbortedConnect(gen)) return;
       const { sessionId } = parsedSession;
@@ -259,12 +236,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         }),
       });
       if (this.isAbortedConnect(gen)) return;
-      if (!dcRes.ok) {
-        throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
-      }
-      const parsedDc = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
+      if (!dcRes.ok) throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
+      const { dataChannels } = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
       if (this.isAbortedConnect(gen)) return;
-      const { dataChannels } = parsedDc;
       const inputsAlloc = dataChannels.find((ch) => ch.dataChannelName === 'inputs');
       const controlAlloc = dataChannels.find((ch) => ch.dataChannelName === 'control');
       if (!inputsAlloc || !controlAlloc) {
@@ -274,7 +248,6 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       // Step 3: Create negotiated local DataChannels using server-assigned IDs, then establish SDP.
       const pc = this.createPeerConnection();
       this.pc = pc;
-
       this.inputsDc = pc.createDataChannel('inputs', {
         negotiated: true,
         id: inputsAlloc.id,
@@ -282,18 +255,10 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         maxRetransmits: 0,
       });
       this.inputsDc.binaryType = 'arraybuffer';
-      this.inputsDc.onmessage = (ev) => {
-        this.handleInputsMessage(ev.data);
-      };
+      this.inputsDc.onmessage = (ev) => this.handleInputsMessage(ev.data);
 
-      this.controlDc = pc.createDataChannel('control', {
-        negotiated: true,
-        id: controlAlloc.id,
-        ordered: true,
-      });
-      this.controlDc.onmessage = (ev) => {
-        this.handleControlMessage(ev.data);
-      };
+      this.controlDc = pc.createDataChannel('control', { negotiated: true, id: controlAlloc.id, ordered: true });
+      this.controlDc.onmessage = (ev) => this.handleControlMessage(ev.data);
 
       const offer = await pc.createOffer();
       if (this.isAbortedConnect(gen)) return this.cleanupResources();
@@ -306,36 +271,124 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
           method: 'POST',
           headers: authHeaders,
           signal: ac.signal,
-          body: JSON.stringify({
-            sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' },
-          }),
+          body: JSON.stringify({ sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' } }),
         },
       );
       if (this.isAbortedConnect(gen)) return this.cleanupResources();
-      if (!establishRes.ok) {
-        throw new Error(`Cloudflare Realtime DataChannel establish failed (HTTP ${establishRes.status})`);
-      }
-
+      if (!establishRes.ok) throw new Error(`Cloudflare Realtime establish failed (HTTP ${establishRes.status})`);
       const established = CfEstablishResponseSchema.parse(await establishRes.json());
       if (this.isAbortedConnect(gen)) return this.cleanupResources();
       await pc.setRemoteDescription(established.sessionDescription);
       if (this.isAbortedConnect(gen)) return this.cleanupResources();
       this.state = 'connected';
+      if (this.desiredRemotePeers.size > 0) await this.syncDesiredRemotePeers();
     } catch (err) {
       if (this.connectGeneration === gen) {
         this.cleanupResources();
         this.state = 'disconnected';
       }
       throw err;
-    } finally {
-      if (this.connectAbort === ac) this.connectAbort = null;
     }
+  }
+
+  async syncRemotePeers(peers: readonly SfuRemotePeer[]): Promise<void> {
+    const next = new Map<number, string>();
+    for (const peer of peers) {
+      if (peer.slot !== this.localSlot && peer.sessionId !== this.sessionId) next.set(peer.slot, peer.sessionId);
+    }
+    this.desiredRemotePeers = next;
+    for (const [slot, entry] of this.remoteChannels.entries()) {
+      if (next.get(slot) !== entry.sessionId) {
+        closeRemotePeerChannels(entry);
+        this.remoteChannels.delete(slot);
+      }
+    }
+    if (!this.hasMissingDesiredPeers()) {
+      this.clearRemoteRetryTimer();
+      this.remoteRetryAttempt = 0;
+      return;
+    }
+    this.clearRemoteRetryTimer();
+    await this.syncDesiredRemotePeers();
+  }
+
+  private async syncDesiredRemotePeers(): Promise<void> {
+    if (this.state !== 'connected' || !this.pc || !this.sessionId || !this.baseUrl || !this.authToken) return;
+    const [gen, pc, localSessionId, baseUrl, token] = [
+      this.connectGeneration,
+      this.pc,
+      this.sessionId,
+      this.baseUrl,
+      this.authToken,
+    ];
+    let lastErrorMsg: string | null = null;
+    const tasks: Promise<void>[] = [];
+    for (const [slot, peerSessionId] of this.desiredRemotePeers.entries()) {
+      const key = `${slot}:${peerSessionId}`;
+      if (this.remoteChannels.get(slot)?.sessionId === peerSessionId || this.inFlightRemote.has(key)) continue;
+      this.inFlightRemote.add(key);
+      tasks.push(
+        (async () => {
+          try {
+            const entry = await subscribeRemotePeerChannels({
+              fetchImpl: this.fetchImpl,
+              baseUrl,
+              localSessionId,
+              token,
+              pc,
+              slot,
+              peerSessionId,
+              signal: this.connectAbort?.signal,
+              timeoutMs: this.subscribeTimeoutMs,
+              shouldContinue: () =>
+                !this.isAbortedConnect(gen) && this.pc === pc && this.desiredRemotePeers.get(slot) === peerSessionId,
+              onInputs: (data) => this.handleInputsMessage(data, slot),
+              onControl: (data) => this.handleControlMessage(data, slot),
+            });
+            if (!entry) return;
+            if (this.isAbortedConnect(gen) || this.pc !== pc || this.desiredRemotePeers.get(slot) !== peerSessionId) {
+              return closeRemotePeerChannels(entry);
+            }
+            const prev = this.remoteChannels.get(slot);
+            if (prev) closeRemotePeerChannels(prev);
+            this.remoteChannels.set(slot, entry);
+          } catch (err) {
+            if (!this.isAbortedConnect(gen)) {
+              lastErrorMsg = err instanceof Error ? err.message : 'Remote SFU peer subscription failed';
+            }
+          } finally {
+            this.inFlightRemote.delete(key);
+          }
+        })(),
+      );
+    }
+    await Promise.all(tasks);
+    if (this.isAbortedConnect(gen) || this.state !== 'connected' || this.pc !== pc) return;
+    if (!this.hasMissingDesiredPeers()) {
+      this.clearRemoteRetryTimer();
+      this.remoteRetryAttempt = 0;
+      return;
+    }
+    if (lastErrorMsg === null) return;
+    if (this.remoteRetryAttempt < MAX_REMOTE_SYNC_RETRIES) {
+      const delayMs = REMOTE_SYNC_BACKOFF_MS[this.remoteRetryAttempt] ?? 2000;
+      this.remoteRetryAttempt += 1;
+      this.clearRemoteRetryTimer();
+      this.cancelRemoteRetry = this.scheduleRetry(delayMs, () => {
+        this.cancelRemoteRetry = null;
+        if (!this.isAbortedConnect(gen) && this.hasMissingDesiredPeers()) void this.syncDesiredRemotePeers();
+      });
+      return;
+    }
+    this.clearRemoteRetryTimer();
+    this.onRemoteSyncError?.(lastErrorMsg);
   }
 
   disconnect(): void {
     this.connectGeneration += 1;
     this.connectAbort?.abort();
     this.connectAbort = null;
+    this.desiredRemotePeers.clear();
     this.cleanupResources();
     this.state = 'closed';
   }
@@ -343,19 +396,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   getState(): SfuConnectionState {
     return this.state;
   }
-
   getActivePath(): TransportPath {
     return 'sfu';
   }
-
   getRttMs(remoteSlot: number): number {
     return this.rttBySlot.get(remoteSlot) ?? 40;
   }
 
   updateRttMs(remoteSlot: number, rttMs: number): void {
-    if (Number.isFinite(rttMs) && rttMs >= 0) {
-      this.rttBySlot.set(remoteSlot, rttMs);
-    }
+    if (Number.isFinite(rttMs) && rttMs >= 0) this.rttBySlot.set(remoteSlot, rttMs);
   }
 
   sendInputs(payload: Uint8Array, _targetSlot?: number): void {
@@ -388,10 +437,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     };
   }
 
-  switchPath(_path: TransportPath): void {
-    // Concrete SFU adapter always routes via SFU; DualPathTransport manages switching.
-  }
-
+  switchPath(_path: TransportPath): void {}
   close(): void {
     this.disconnect();
   }
@@ -408,33 +454,29 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     };
   }
 
-  private handleInputsMessage(data: DataChannelPayload): void {
-    let bytes: Uint8Array | null = null;
-    if (data instanceof Uint8Array) {
-      bytes = data;
-    } else if (data instanceof ArrayBuffer) {
-      bytes = new Uint8Array(data);
+  private handleInputsMessage(data: DataChannelPayload, fallbackSlot?: number): void {
+    const parsed = parseInputsPayload(data);
+    if (!parsed) return;
+    if (
+      fallbackSlot !== undefined &&
+      parsed.payload.byteLength >= 16 &&
+      parsed.payload[0] === 0x4b &&
+      parsed.payload[1] === 0x4e &&
+      ((parsed.payload[3] ?? 0) & 0x03) !== fallbackSlot
+    ) {
+      return;
     }
-    if (!bytes || bytes.byteLength < 2) return;
-    this.bytesReceived += bytes.byteLength;
-    const fromSlot = (bytes[0] ?? 0) & 0x03;
-    const payload = bytes.subarray(1);
-    for (const handler of this.inputHandlers) {
-      handler(fromSlot, payload);
-    }
+    this.bytesReceived += parsed.byteLength;
+    const fromSlot = fallbackSlot ?? parsed.fromSlot;
+    for (const handler of this.inputHandlers) handler(fromSlot, parsed.payload);
   }
 
-  private handleControlMessage(data: DataChannelPayload): void {
-    if (typeof data !== 'string') return;
-    this.bytesReceived += data.length;
-    try {
-      const checked = ControlEnvelopeSchema.safeParse(JSON.parse(data));
-      if (!checked.success) return;
-      for (const handler of this.controlHandlers) {
-        handler(checked.data.fromSlot, checked.data.message);
-      }
-    } catch {
-      // Ignore malformed control frames safely.
-    }
+  private handleControlMessage(data: DataChannelPayload, fallbackSlot?: number): void {
+    const parsed = parseControlPayload(data);
+    if (!parsed) return;
+    if (fallbackSlot !== undefined && parsed.fromSlot !== fallbackSlot) return;
+    this.bytesReceived += parsed.length;
+    const fromSlot = fallbackSlot ?? parsed.fromSlot;
+    for (const handler of this.controlHandlers) handler(fromSlot, parsed.message);
   }
 }

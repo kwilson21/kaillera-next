@@ -1,11 +1,13 @@
-import { z } from '../../../shared/zod-jitless.ts';
+import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import {
-  LobbyListResponseSchema,
-  RoomViewSchema,
-  SfuProviderSchema,
-  type RoomView,
-  type SfuProvider,
-} from '../../../shared/protocol/room-schemas.ts';
+  RegisterSfuSessionResponseSchema,
+  UploadScopeResponseSchema,
+  VerifyMemberResponseSchema,
+  VerifySfuSessionResponseSchema,
+  toUploadScopeResult,
+  toVerifyMemberResult,
+  type RegisterSfuSessionResult,
+} from '../do/room-do-storage.ts';
 import { AdminAuthGuard } from '../auth/admin.ts';
 import type { D1DatabaseLike, R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
 import { LobbyDOController } from '../do/lobby-do.ts';
@@ -15,6 +17,7 @@ import {
   type AllocateRoomInput,
   type DurableObjectNamespaceLike,
   type RegisterSfuSessionInput,
+  type RoomBroadcastEvent,
   type UploadScopeCheck,
   type UploadScopeResult,
   type VerifyMemberInput,
@@ -89,26 +92,6 @@ interface MutableR2StoredObject {
   customMetadata?: Record<string, string>;
 }
 
-interface MutableUploadScopeResult {
-  ok: boolean;
-  reason: string | null;
-  slot?: number;
-  seatGeneration?: number;
-  attemptId?: number;
-  romSha256?: string | null;
-  sessionSaveHash?: string | null;
-  captureAllowed?: boolean;
-}
-
-interface MutableVerifyMemberResult {
-  ok: boolean;
-  reason: string | null;
-  role: 'host' | 'player' | 'spectator';
-  slot?: number;
-  attemptId?: number;
-  pinnedSfuProvider?: SfuProvider;
-}
-
 interface MutableSfuBrokerConfig {
   primaryProvider: SfuProviderKind;
   cfRealtimeEndpoint: string;
@@ -133,31 +116,6 @@ interface MutableWorkerAppDeps {
   allowedWsOrigins?: readonly string[];
   assetsFetcher?: (request: Request) => Promise<Response>;
 }
-
-const UploadScopeResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-  slot: z.number().int().optional(),
-  seatGeneration: z.number().int().optional(),
-  attemptId: z.number().int().optional(),
-  romSha256: z.string().nullable().optional(),
-  sessionSaveHash: z.string().nullable().optional(),
-  captureAllowed: z.boolean().optional(),
-});
-
-const VerifyMemberResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-  role: z.enum(['host', 'player', 'spectator']).optional(),
-  slot: z.number().int().optional(),
-  attemptId: z.number().int().optional(),
-  pinnedSfuProvider: SfuProviderSchema.optional(),
-});
-
-const VerifySfuSessionResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-});
 
 // Isolate-scoped security & idempotency state preserved across Worker `fetch()` calls.
 const isolateAdminGuards = new Map<string, AdminAuthGuard>();
@@ -243,7 +201,10 @@ export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): 
  */
 export function createLocalWorkerHarness(
   tokenSigningSecret: string,
-  opts: { readonly nowMs?: () => number } = {},
+  opts: {
+    readonly nowMs?: () => number;
+    readonly onRoomBroadcast?: (roomId: string, event: RoomBroadcastEvent) => void;
+  } = {},
 ): LocalWorkerHarness {
   const nowMs = opts.nowMs ?? (() => Date.now());
   const lobby = new LobbyDOController({ nowMs });
@@ -253,7 +214,10 @@ export function createLocalWorkerHarness(
   const getOrCreateRoom = (roomId: string): RoomDOController => {
     const existing = rooms.get(roomId);
     if (existing) return existing;
-    const created = new RoomDOController({ tokenSigningSecret, lobby, nowMs });
+    const baseOpts = { tokenSigningSecret, lobby, nowMs };
+    const created = new RoomDOController(
+      opts.onRoomBroadcast ? { ...baseOpts, onBroadcast: (ev) => opts.onRoomBroadcast?.(roomId, ev) } : baseOpts,
+    );
     rooms.set(roomId, created);
     return created;
   };
@@ -276,9 +240,9 @@ export function createLocalWorkerHarness(
       if (!controller) return { ok: false, reason: 'Room not found' };
       return controller.verifyMember(input);
     },
-    async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<void> {
+    async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult> {
       const controller = rooms.get(roomId);
-      if (controller) await controller.registerSfuSession(input);
+      return controller ? controller.registerSfuSession(input) : { ok: false, changed: false, rateLimited: false };
     },
     async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
       const controller = rooms.get(roomId);
@@ -308,28 +272,6 @@ export function createLocalWorkerHarness(
   };
 
   return { lobby, rooms, roomAdapter, lobbyAdapter, krecBucket };
-}
-
-function toUploadScopeResult(parsed: z.infer<typeof UploadScopeResponseSchema>): UploadScopeResult {
-  if (!parsed.ok) return { ok: false, reason: parsed.reason ?? null };
-  const result: MutableUploadScopeResult = { ok: true, reason: null };
-  if (parsed.slot !== undefined) result.slot = parsed.slot;
-  if (parsed.seatGeneration !== undefined) result.seatGeneration = parsed.seatGeneration;
-  if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
-  if (parsed.romSha256 !== undefined) result.romSha256 = parsed.romSha256;
-  if (parsed.sessionSaveHash !== undefined) result.sessionSaveHash = parsed.sessionSaveHash;
-  if (parsed.captureAllowed !== undefined) result.captureAllowed = parsed.captureAllowed;
-  return result;
-}
-
-function toVerifyMemberResult(parsed: z.infer<typeof VerifyMemberResponseSchema>): VerifyMemberResult {
-  if (!parsed.ok) return { ok: false, reason: parsed.reason ?? null };
-  if (!parsed.role) return { ok: false, reason: 'Invalid member role from RoomDO' };
-  const result: MutableVerifyMemberResult = { ok: true, reason: null, role: parsed.role };
-  if (parsed.slot !== undefined) result.slot = parsed.slot;
-  if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
-  if (parsed.pinnedSfuProvider !== undefined) result.pinnedSfuProvider = parsed.pinnedSfuProvider;
-  return result;
 }
 
 function buildSfuBrokerConfig(env: CloudflareWorkerEnv): SfuBrokerConfig {
@@ -405,8 +347,8 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
       const parsed = VerifyMemberResponseSchema.safeParse(await resp.json());
       return parsed.success ? toVerifyMemberResult(parsed.data) : { ok: false, reason: 'Invalid RoomDO response' };
     },
-    async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<void> {
-      if (!roomNs) return;
+    async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult> {
+      if (!roomNs) return { ok: false, changed: false, rateLimited: false };
       const stub = roomNs.get(roomNs.idFromName(roomId));
       const resp = await stub.fetch(
         new Request('https://room.internal/sfu-session/register', {
@@ -415,7 +357,17 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
           body: JSON.stringify(input),
         }),
       );
+      const parsed = RegisterSfuSessionResponseSchema.safeParse(await resp.json());
+      if (resp.status === 429) {
+        return {
+          ok: false,
+          changed: false,
+          rateLimited: true,
+          reason: parsed.success ? (parsed.data.reason ?? null) : null,
+        };
+      }
       if (!resp.ok) throw new Error(`RoomDO /sfu-session/register failed with HTTP ${resp.status}`);
+      return { ok: true, changed: parsed.success ? (parsed.data.changed ?? true) : true, rateLimited: false };
     },
     async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };

@@ -4,6 +4,11 @@ export type SfuProviderKind = 'cloudflare-realtime' | 'livekit';
 
 export type SfuConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'closed';
 
+export interface SfuRemotePeer {
+  readonly slot: number;
+  readonly sessionId: string;
+}
+
 export interface SfuSessionCredentials {
   readonly provider: SfuProviderKind;
   readonly endpointUrl: string;
@@ -31,6 +36,7 @@ export interface SfuDiagnostics {
 export interface SfuTransportAdapter extends TransportAdapter {
   readonly provider: SfuProviderKind;
   connect(credentials: SfuSessionCredentials): Promise<void>;
+  syncRemotePeers?(peers: readonly SfuRemotePeer[]): Promise<void> | void;
   disconnect(): void;
   getState(): SfuConnectionState;
   getDiagnostics(): SfuDiagnostics;

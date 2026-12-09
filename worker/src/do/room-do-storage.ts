@@ -119,6 +119,7 @@ export interface VerifyMemberInput {
   readonly seatGeneration?: number;
   readonly tokenAttemptId?: number;
   readonly spectatorPid?: string;
+  readonly forNewSfuSession?: boolean | undefined;
 }
 
 export interface VerifyMemberResult {
@@ -128,6 +129,7 @@ export interface VerifyMemberResult {
   readonly slot?: number;
   readonly attemptId?: number;
   readonly pinnedSfuProvider?: SfuProvider | undefined;
+  readonly rateLimited?: boolean | undefined;
 }
 
 export interface RoomDOControllerOptions {
@@ -137,6 +139,7 @@ export interface RoomDOControllerOptions {
   readonly lobby?: LobbyPublisher;
   readonly nowMs?: () => number;
   readonly reconnectTokenTtlSec?: number;
+  readonly onBroadcast?: (event: RoomBroadcastEvent) => void;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -158,11 +161,19 @@ export interface RegisterSfuSessionInput {
   readonly attemptId: number;
 }
 
+export interface RegisterSfuSessionResult {
+  readonly ok: boolean;
+  readonly changed: boolean;
+  readonly rateLimited: boolean;
+  readonly reason?: string | null | undefined;
+}
+
 export interface VerifySfuSessionInput {
   readonly sessionId: string;
   readonly pid: string;
   readonly slot: number;
   readonly seatGeneration: number;
+  readonly remoteSessionIds?: readonly string[] | undefined;
 }
 
 export interface VerifySfuSessionResult {
@@ -200,6 +211,7 @@ export const VerifySfuSessionSchema = z
     pid: z.string().min(1).max(64),
     slot: z.number().int().min(0).max(3),
     seatGeneration: z.number().int().min(1),
+    remoteSessionIds: z.array(z.string().regex(CF_SESSION_ID_REGEX)).max(8).optional(),
   })
   .strict();
 
@@ -219,8 +231,89 @@ export const VerifyMemberRequestSchema = z
     seatGeneration: z.number().int().min(1).optional(),
     tokenAttemptId: z.number().int().min(0).optional(),
     spectatorPid: z.string().min(1).max(64).optional(),
+    forNewSfuSession: z.boolean().optional(),
   })
   .strict();
+
+export const UploadScopeResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
+  slot: z.number().int().optional(),
+  seatGeneration: z.number().int().optional(),
+  attemptId: z.number().int().optional(),
+  romSha256: z.string().nullable().optional(),
+  sessionSaveHash: z.string().nullable().optional(),
+  captureAllowed: z.boolean().optional(),
+});
+
+export const VerifyMemberResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
+  role: z.enum(['host', 'player', 'spectator']).optional(),
+  slot: z.number().int().optional(),
+  attemptId: z.number().int().optional(),
+  pinnedSfuProvider: SfuProviderSchema.optional(),
+  rateLimited: z.boolean().optional(),
+});
+
+export const VerifySfuSessionResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
+});
+
+export const RegisterSfuSessionResponseSchema = z.object({
+  ok: z.boolean(),
+  changed: z.boolean().optional(),
+  rateLimited: z.boolean().optional(),
+  reason: z.string().nullable().optional(),
+});
+
+interface MutableUploadScopeRes {
+  ok: boolean;
+  reason: string | null;
+  slot?: number;
+  seatGeneration?: number;
+  attemptId?: number;
+  romSha256?: string | null;
+  sessionSaveHash?: string | null;
+  captureAllowed?: boolean;
+}
+
+interface MutableVerifyMemberRes {
+  ok: boolean;
+  reason: string | null;
+  role?: 'host' | 'player' | 'spectator';
+  slot?: number;
+  attemptId?: number;
+  pinnedSfuProvider?: SfuProvider;
+  rateLimited?: boolean;
+}
+
+export function toUploadScopeResult(parsed: z.infer<typeof UploadScopeResponseSchema>): UploadScopeResult {
+  if (!parsed.ok) return { ok: false, reason: parsed.reason ?? null };
+  const result: MutableUploadScopeRes = { ok: true, reason: null };
+  if (parsed.slot !== undefined) result.slot = parsed.slot;
+  if (parsed.seatGeneration !== undefined) result.seatGeneration = parsed.seatGeneration;
+  if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
+  if (parsed.romSha256 !== undefined) result.romSha256 = parsed.romSha256;
+  if (parsed.sessionSaveHash !== undefined) result.sessionSaveHash = parsed.sessionSaveHash;
+  if (parsed.captureAllowed !== undefined) result.captureAllowed = parsed.captureAllowed;
+  return result;
+}
+
+export function toVerifyMemberResult(parsed: z.infer<typeof VerifyMemberResponseSchema>): VerifyMemberResult {
+  if (!parsed.ok) {
+    const denied: MutableVerifyMemberRes = { ok: false, reason: parsed.reason ?? null };
+    if (parsed.rateLimited !== undefined) denied.rateLimited = parsed.rateLimited;
+    return denied;
+  }
+  if (!parsed.role) return { ok: false, reason: 'Invalid member role from RoomDO' };
+  const result: MutableVerifyMemberRes = { ok: true, reason: null, role: parsed.role };
+  if (parsed.slot !== undefined) result.slot = parsed.slot;
+  if (parsed.attemptId !== undefined) result.attemptId = parsed.attemptId;
+  if (parsed.pinnedSfuProvider !== undefined) result.pinnedSfuProvider = parsed.pinnedSfuProvider;
+  return result;
+}
 
 export function buildRoomControllerOptions(
   tokenSigningSecret: string,

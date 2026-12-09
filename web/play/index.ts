@@ -48,13 +48,17 @@ export { fetchSfuCredentials };
  * Creates the configured SFU transport adapter.
  * LiveKit (`livekit-client`) and CF Realtime are dynamically imported after Zod jitless setup.
  */
-export async function createSfuTransport(provider: SfuProviderKind, localSlot: number): Promise<SfuTransportAdapter> {
+export async function createSfuTransport(
+  provider: SfuProviderKind,
+  localSlot: number,
+  onRemoteSyncError?: (message: string) => void,
+): Promise<SfuTransportAdapter> {
   if (provider === 'livekit') {
     const mod = await import('../transport/livekit-adapter.ts');
     return new mod.LiveKitAdapter({ localSlot });
   }
   const mod = await import('../transport/cf-realtime-adapter.ts');
-  return new mod.CfRealtimeAdapter({ localSlot });
+  return new mod.CfRealtimeAdapter({ localSlot, onRemoteSyncError });
 }
 
 export interface MountedPlayApp {
@@ -107,6 +111,7 @@ export async function mountPlayV2Dom(
 
   let audioMuted = false;
   let connectedSlot: number | null = null;
+  let lastSfuAttempt: { readonly slot: number; readonly atMs: number } | null = null;
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let viewModel: PlayUiViewModel | null = null;
   let controllerRef: PlaySessionController | null = null;
@@ -147,6 +152,9 @@ export async function mountPlayV2Dom(
       // Wait for authenticated RoomDO `joined` reply carrying HMAC reconnectToken.
       return;
     }
+    const now = Date.now();
+    if (lastSfuAttempt && lastSfuAttempt.slot === assignedSlot && now - lastSfuAttempt.atMs < 2_000) return;
+    lastSfuAttempt = { slot: assignedSlot, atMs: now };
 
     connectedSlot = assignedSlot;
     void (async () => {
@@ -174,7 +182,7 @@ export async function mountPlayV2Dom(
         const connected = await transport.attachAndConnect(
           assignedSlot,
           creds,
-          createSfuTransport,
+          (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
           DEFAULT_SFU_ATTACH_TIMEOUT_MS,
         );
         if (connected) {
@@ -206,6 +214,7 @@ export async function mountPlayV2Dom(
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
       ensureSfuConnected(view);
+      if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
     },
     onSealRequest: (req) => {
       const frontier = Math.max(0, opts.getHighestContiguousFrame?.(req.departedSlot) ?? lastSnapshot?.frame ?? 0);
