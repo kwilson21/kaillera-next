@@ -41,9 +41,21 @@ function makeGrantBody(iceServers?: readonly IceServerConfig[]): TestGrantPayloa
   return base;
 }
 
-function makeCfControlHarness() {
+function makeCfControlHarness(opts?: {
+  readonly subscribeTimeoutMs?: number;
+  readonly onRenegotiate?: (init?: RequestInit) => Promise<Response> | Response;
+}) {
   const passedIce: Array<readonly IceServerConfig[]> = [];
   const updatedCfgs: Array<RTCConfiguration> = [];
+  const offerOptions: Array<{ readonly iceRestart?: boolean } | undefined> = [];
+  const localDescs: Array<{ readonly type: 'offer' | 'answer'; readonly sdp?: string }> = [];
+  const remoteDescs: Array<{ readonly type: 'offer' | 'answer'; readonly sdp: string }> = [];
+  const renegotiateRequests: Array<{
+    readonly url: string;
+    readonly method: string | undefined;
+    readonly body: string;
+  }> = [];
+  let restartCalls = 0;
   const dcs = new Map<string, MinimalDataChannel>();
   const pc: MinimalPeerConnection = {
     createDataChannel(label) {
@@ -61,18 +73,26 @@ function makeCfControlHarness() {
       dcs.set(label, dc);
       return dc;
     },
-    async createOffer() {
-      return { type: 'offer', sdp: 'v=0-offer' };
+    async createOffer(offerOpts) {
+      offerOptions.push(offerOpts);
+      return { type: 'offer', sdp: offerOpts?.iceRestart ? 'v=0-ice-restart-offer' : 'v=0-offer' };
     },
-    async setLocalDescription() {},
-    async setRemoteDescription() {},
+    async setLocalDescription(desc) {
+      localDescs.push(desc);
+    },
+    async setRemoteDescription(desc) {
+      remoteDescs.push(desc);
+    },
     setConfiguration(cfg) {
       updatedCfgs.push(cfg);
+    },
+    restartIce() {
+      restartCalls += 1;
     },
     close() {},
   };
 
-  const fetchImpl: typeof fetch = async (input) => {
+  const fetchImpl: typeof fetch = async (input, init) => {
     const url = String(input);
     if (url.endsWith('/sessions/new')) return Response.json({ sessionId: 'cf-sess-ice' });
     if (url.endsWith('/datachannels/new')) {
@@ -86,19 +106,35 @@ function makeCfControlHarness() {
     if (url.endsWith('/datachannels/establish')) {
       return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-answer' } });
     }
+    if (url.endsWith('/renegotiate')) {
+      renegotiateRequests.push({ url, method: init?.method, body: String(init?.body ?? '') });
+      if (opts?.onRenegotiate) return opts.onRenegotiate(init);
+      return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-renegotiated-answer' } });
+    }
     return new Response('not found', { status: 404 });
   };
 
   const adapter = new CfRealtimeAdapter({
     localSlot: 1,
     fetchImpl,
+    subscribeTimeoutMs: opts?.subscribeTimeoutMs,
     createPeerConnection: (iceServers) => {
       passedIce.push(iceServers);
       return pc;
     },
   });
 
-  return { adapter, dcs, passedIce, updatedCfgs };
+  return {
+    adapter,
+    dcs,
+    passedIce,
+    updatedCfgs,
+    offerOptions,
+    localDescs,
+    remoteDescs,
+    renegotiateRequests,
+    getRestartCalls: () => restartCalls,
+  };
 }
 
 test('fetchSfuCredentials validates ICE URL schemes and forwards non-empty iceServers only', async () => {
@@ -269,8 +305,9 @@ function makeRoomView(opts: {
   };
 }
 
-test('createTurnIceRefresher refreshes ICE once on playing transition, calls setConfiguration, and ignores stale/disposed results', async () => {
-  const { adapter, updatedCfgs } = makeCfControlHarness();
+test('createTurnIceRefresher refreshes ICE once on playing transition, restarts ICE via /renegotiate, and ignores stale/disposed results', async () => {
+  const harness = makeCfControlHarness();
+  const { adapter, updatedCfgs, offerOptions, localDescs, remoteDescs, renegotiateRequests } = harness;
   const deferred = new DeferredSfuTransport();
   let resolveSlowFetch!: (r: Response) => void;
   let fetchMode: 'normal' | 'slow' = 'normal';
@@ -319,13 +356,23 @@ test('createTurnIceRefresher refreshes ICE once on playing transition, calls set
   refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 2 }));
   assert.equal(iceFetchUrls.length, 0);
 
-  // Eligible playing transition triggers 1 /api/v2/sfu/ice call & live setConfiguration without reconnect.
+  // Eligible playing transition triggers 1 /api/v2/sfu/ice call, setConfiguration, restartIce, offer({iceRestart:true}), & /renegotiate.
   refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 3 }));
-  await new Promise<void>((r) => globalThis.setTimeout(r, 15));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 20));
   assert.deepEqual(iceFetchUrls, ['/api/v2/sfu/ice']);
   assert.equal(adapter.getState(), 'connected');
   assert.equal(updatedCfgs.length, 1);
   assert.equal(updatedCfgs[0]?.iceServers?.[0]?.urls, 'turn:turn.edge.test:3478?transport=udp');
+  assert.equal(harness.getRestartCalls(), 1);
+  assert.deepEqual(offerOptions.at(-1), { iceRestart: true });
+  assert.equal(localDescs.at(-1)?.sdp, 'v=0-ice-restart-offer');
+  assert.equal(renegotiateRequests.length, 1);
+  assert.equal(renegotiateRequests[0]?.url, 'https://edge.test/api/v2/sfu/cf/sessions/cf-sess-ice/renegotiate');
+  assert.equal(renegotiateRequests[0]?.method, 'POST');
+  assert.deepEqual(JSON.parse(renegotiateRequests[0]?.body ?? '{}'), {
+    sessionDescription: { type: 'offer', sdp: 'v=0-ice-restart-offer' },
+  });
+  assert.deepEqual(remoteDescs.at(-1), { type: 'answer', sdp: 'v=0-renegotiated-answer' });
 
   // Repeat syncRoomView on same attemptId does not re-fetch.
   refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 3 }));
@@ -361,4 +408,69 @@ test('createTurnIceRefresher refreshes ICE once on playing transition, calls set
   refresher.dispose();
   deferred.close();
   deferred2.close();
+});
+
+test('CfRealtimeAdapter updateIceServers aborts stalled /renegotiate at subscribeTimeoutMs and on disconnect', async () => {
+  let stalledAborted = false;
+  const stalledHarness = makeCfControlHarness({
+    subscribeTimeoutMs: 25,
+    onRenegotiate: (init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            stalledAborted = true;
+            reject(new Error('aborted'));
+          },
+          { once: true },
+        );
+      }),
+  });
+  await stalledHarness.adapter.connect({
+    provider: 'cloudflare-realtime',
+    endpointUrl: 'https://edge.test/api/v2/sfu/cf',
+    sessionId: 'RMICE:0',
+    token: 'tok-ice',
+    role: 'player',
+    expiresAtMs: Date.now() + 60_000,
+  });
+  const initialRemoteCount = stalledHarness.remoteDescs.length;
+  stalledHarness.adapter.updateIceServers([{ urls: 'turn:timeout.test:3478' }]);
+  await new Promise<void>((r) => globalThis.setTimeout(r, 50));
+  assert.equal(stalledAborted, true);
+  assert.equal(stalledHarness.remoteDescs.length, initialRemoteCount);
+  assert.equal(stalledHarness.adapter.getState(), 'connected');
+  stalledHarness.adapter.disconnect();
+
+  let resolveHung!: (r: Response) => void;
+  let disconnectAborted = false;
+  const disconnectHarness = makeCfControlHarness({
+    onRenegotiate: (init) =>
+      new Promise<Response>((resolve) => {
+        resolveHung = resolve;
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            disconnectAborted = true;
+          },
+          { once: true },
+        );
+      }),
+  });
+  await disconnectHarness.adapter.connect({
+    provider: 'cloudflare-realtime',
+    endpointUrl: 'https://edge.test/api/v2/sfu/cf',
+    sessionId: 'RMICE:1',
+    token: 'tok-ice',
+    role: 'player',
+    expiresAtMs: Date.now() + 60_000,
+  });
+  const countBeforeDisconnect = disconnectHarness.remoteDescs.length;
+  disconnectHarness.adapter.updateIceServers([{ urls: 'turn:disconnect.test:3478' }]);
+  await new Promise<void>((r) => globalThis.setTimeout(r, 5));
+  disconnectHarness.adapter.disconnect();
+  assert.equal(disconnectAborted, true);
+  resolveHung(Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-stale-answer' } }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 10));
+  assert.equal(disconnectHarness.remoteDescs.length, countBeforeDisconnect);
 });

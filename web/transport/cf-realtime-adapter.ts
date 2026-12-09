@@ -12,6 +12,7 @@ import {
   createDefaultPeerConnection,
   parseControlPayload,
   parseInputsPayload,
+  renegotiateIceRestart,
   scheduleRemoteRetry,
   subscribeRemotePeerChannels,
   toRtcIceServers,
@@ -76,6 +77,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private desiredRemotePeers = new Map<number, string>();
   private connectGeneration = 0;
   private connectAbort: AbortController | null = null;
+  private iceRestartGen = 0;
+  private iceRestartAbort: AbortController | null = null;
   private cancelRemoteRetry: (() => void) | null = null;
   private remoteRetryAttempt = 0;
   private bytesSent = 0;
@@ -111,6 +114,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   private cleanupResources(): void {
     this.clearRemoteRetryTimer();
+    this.iceRestartGen += 1;
+    this.iceRestartAbort?.abort();
+    this.iceRestartAbort = null;
     this.remoteRetryAttempt = 0;
     if (this.inputsDc) this.inputsDc.onmessage = null;
     if (this.controlDc) {
@@ -332,6 +338,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.connectGeneration += 1;
     this.connectAbort?.abort();
     this.connectAbort = null;
+    this.iceRestartGen += 1;
+    this.iceRestartAbort?.abort();
+    this.iceRestartAbort = null;
     this.desiredRemotePeers.clear();
     this.controlLowHandlers.clear();
     this.cleanupResources();
@@ -377,11 +386,29 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   updateIceServers(iceServers: readonly IceServerConfig[]): void {
     this.iceServers = iceServers;
+    if (!this.pc) return;
     try {
-      this.pc?.setConfiguration?.({ iceServers: toRtcIceServers(iceServers) });
+      this.pc.setConfiguration?.({ iceServers: toRtcIceServers(iceServers) });
     } catch {
       // Ignore environments/mocks rejecting runtime ICE reconfiguration.
     }
+    if (this.state !== 'connected' || !this.sessionId || !this.baseUrl || !this.authToken) return;
+    this.iceRestartAbort?.abort();
+    const ac = new AbortController();
+    this.iceRestartAbort = ac;
+    const connGen = this.connectGeneration;
+    const restartGen = ++this.iceRestartGen;
+    void renegotiateIceRestart({
+      pc: this.pc,
+      fetchImpl: this.fetchImpl,
+      baseUrl: this.baseUrl,
+      sessionId: this.sessionId,
+      authToken: this.authToken,
+      timeoutMs: this.subscribeTimeoutMs,
+      signal: ac.signal,
+      isAborted: () =>
+        this.connectGeneration !== connGen || this.iceRestartGen !== restartGen || this.state !== 'connected',
+    }).catch(() => {});
   }
 
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {

@@ -311,10 +311,11 @@ export class SfuCredentialBroker {
         : `${trimmed}/apps/${this.cfRealtimeAppId}`;
     const trimmedBody = bodyText.trim();
     const isNoBodySessionNew = clean === 'sessions/new' && (trimmedBody.length === 0 || trimmedBody === '{}');
+    const method = clean.endsWith('/renegotiate') ? 'PUT' : 'POST';
     const init: RequestInit = isNoBodySessionNew
-      ? { method: 'POST', headers: { Authorization: `Bearer ${this.cfRealtimeApiToken}` } }
+      ? { method, headers: { Authorization: `Bearer ${this.cfRealtimeApiToken}` } }
       : {
-          method: 'POST',
+          method,
           headers: {
             Authorization: `Bearer ${this.cfRealtimeApiToken}`,
             'Content-Type': 'application/json',

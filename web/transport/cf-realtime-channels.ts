@@ -55,10 +55,11 @@ export interface MinimalDataChannelInit {
 
 export interface MinimalPeerConnection {
   createDataChannel(label: string, init?: MinimalDataChannelInit): MinimalDataChannel;
-  createOffer(): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
+  createOffer(options?: { readonly iceRestart?: boolean }): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
   setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
   setConfiguration?(cfg: RTCConfiguration): void;
+  restartIce?(): void;
   close(): void;
 }
 
@@ -160,8 +161,8 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
   const pc = new RTCPeerConnection({ iceServers: toRtcIceServers(iceServers) });
   return {
     createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
-    async createOffer() {
-      const offer = await pc.createOffer();
+    async createOffer(options) {
+      const offer = await pc.createOffer(options);
       return offer.sdp !== undefined ? { type: 'offer' as const, sdp: offer.sdp } : { type: 'offer' as const };
     },
     async setLocalDescription(desc) {
@@ -172,6 +173,9 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
     },
     setConfiguration(cfg) {
       pc.setConfiguration?.(cfg);
+    },
+    restartIce() {
+      pc.restartIce?.();
     },
     close() {
       pc.close();
@@ -243,18 +247,20 @@ export function scheduleRemoteRetry(delayMs: number, fn: () => void): () => void
   };
 }
 
-export async function subscribeRemotePeerChannels(
-  p: SubscribeRemoteChannelsParams,
-): Promise<RemotePeerChannels | null> {
+function createTimedRequestScope(
+  rawTimeoutMs: number | undefined,
+  parentSignal: AbortSignal | undefined,
+  label: string,
+) {
   const deadlineMs =
-    p.timeoutMs !== undefined && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
-      ? p.timeoutMs
+    rawTimeoutMs !== undefined && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+      ? rawTimeoutMs
       : DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS;
   const reqAbort = new AbortController();
   const onParentAbort = () => reqAbort.abort();
-  if (p.signal) {
-    if (p.signal.aborted) reqAbort.abort();
-    else p.signal.addEventListener('abort', onParentAbort, { once: true });
+  if (parentSignal) {
+    if (parentSignal.aborted) reqAbort.abort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
   let timedOut = false;
   const timer = globalThis.setTimeout(() => {
@@ -262,29 +268,46 @@ export async function subscribeRemotePeerChannels(
     reqAbort.abort();
   }, deadlineMs);
   const abortPromise = new Promise<never>((_resolve, reject) => {
-    const fail = () => reject(new Error('Cloudflare Realtime remote subscribe aborted'));
+    const fail = () => reject(new Error(`${label} aborted`));
     if (reqAbort.signal.aborted) return fail();
     reqAbort.signal.addEventListener('abort', fail, { once: true });
   });
   abortPromise.catch(() => {});
+  return {
+    deadlineMs,
+    reqAbort,
+    abortPromise,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+export async function subscribeRemotePeerChannels(
+  p: SubscribeRemoteChannelsParams,
+): Promise<RemotePeerChannels | null> {
+  const scope = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime remote subscribe');
   try {
-    const res = await Promise.race([
-      p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.localSessionId)}/datachannels/new`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' },
-        signal: reqAbort.signal,
-        body: JSON.stringify({
-          dataChannels: [
-            { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'inputs' },
-            { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'control' },
-          ],
-        }),
+    const fetchPromise = p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.localSessionId)}/datachannels/new`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' },
+      signal: scope.reqAbort.signal,
+      body: JSON.stringify({
+        dataChannels: [
+          { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'inputs' },
+          { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'control' },
+        ],
       }),
-      abortPromise,
-    ]);
+    });
+    fetchPromise.catch(() => {});
+    const res = await Promise.race([fetchPromise, scope.abortPromise]);
     if (!p.shouldContinue()) return null;
     if (!res.ok) throw new Error(`Cloudflare Realtime remote DataChannel subscribe failed (HTTP ${res.status})`);
-    const parsed = CfNewDataChannelsResponseSchema.parse(await Promise.race([res.json(), abortPromise]));
+    const jsonPromise = res.json();
+    jsonPromise.catch(() => {});
+    const parsed = CfNewDataChannelsResponseSchema.parse(await Promise.race([jsonPromise, scope.abortPromise]));
     if (!p.shouldContinue()) return null;
     const inputsAlloc = parsed.dataChannels.find((ch) => ch.dataChannelName === 'inputs');
     const controlAlloc = parsed.dataChannels.find((ch) => ch.dataChannelName === 'control');
@@ -306,12 +329,57 @@ export async function subscribeRemotePeerChannels(
     controlDc.onmessage = (ev) => p.onControl(ev.data);
     return { slot: p.slot, sessionId: p.peerSessionId, inputsDc, controlDc };
   } catch (err) {
-    if (timedOut) {
-      throw new Error(`Cloudflare Realtime remote DataChannel subscribe timed out after ${deadlineMs}ms`);
+    if (scope.isTimedOut()) {
+      throw new Error(`Cloudflare Realtime remote DataChannel subscribe timed out after ${scope.deadlineMs}ms`);
     }
     throw err;
   } finally {
-    globalThis.clearTimeout(timer);
-    p.signal?.removeEventListener('abort', onParentAbort);
+    scope.cleanup();
+  }
+}
+
+export interface RenegotiateIceRestartParams {
+  readonly pc: MinimalPeerConnection;
+  readonly fetchImpl: typeof fetch;
+  readonly baseUrl: string;
+  readonly sessionId: string;
+  readonly authToken: string;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly isAborted: () => boolean;
+}
+
+export async function renegotiateIceRestart(p: RenegotiateIceRestartParams): Promise<boolean> {
+  const scope = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime ICE restart');
+  try {
+    if (p.isAborted()) return false;
+    p.pc.restartIce?.();
+    const offerPromise = p.pc.createOffer({ iceRestart: true });
+    offerPromise.catch(() => {});
+    const offer = await Promise.race([offerPromise, scope.abortPromise]);
+    if (p.isAborted()) return false;
+    const setLocalPromise = p.pc.setLocalDescription(offer);
+    setLocalPromise.catch(() => {});
+    await Promise.race([setLocalPromise, scope.abortPromise]);
+    if (p.isAborted()) return false;
+    const fetchPromise = p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.sessionId)}/renegotiate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p.authToken}`, 'Content-Type': 'application/json' },
+      signal: scope.reqAbort.signal,
+      body: JSON.stringify({ sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' } }),
+    });
+    fetchPromise.catch(() => {});
+    const res = await Promise.race([fetchPromise, scope.abortPromise]);
+    if (p.isAborted() || !res.ok) return false;
+    const jsonPromise = res.json();
+    jsonPromise.catch(() => {});
+    const parsed = CfEstablishResponseSchema.safeParse(await Promise.race([jsonPromise, scope.abortPromise]));
+    if (p.isAborted() || !parsed.success) return false;
+    const setRemotePromise = p.pc.setRemoteDescription(parsed.data.sessionDescription);
+    setRemotePromise.catch(() => {});
+    await Promise.race([setRemotePromise, scope.abortPromise]);
+    return !p.isAborted();
+  } finally {
+    scope.cleanup();
   }
 }

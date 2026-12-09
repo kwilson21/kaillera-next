@@ -554,4 +554,35 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
     assert.equal((await reqIce('RMICE3', tokIp, '10.40.0.1')).status, 429);
     assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
   });
+
+  it('proxyCloudflareRealtime forwards upstream PUT for sessions/*/renegotiate and POST for other paths', async () => {
+    const upstreamCalls: Array<{ url: string; method: string | undefined; body: string }> = [];
+    const broker = new SfuCredentialBroker({
+      primaryProvider: 'cloudflare-realtime',
+      cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
+      cfRealtimeAppId: 'cf-app-reneg',
+      cfRealtimeApiToken: 'cf-tok-reneg',
+      fetchFn: async (input, init) => {
+        upstreamCalls.push({ url: String(input), method: init?.method, body: String(init?.body ?? '') });
+        return new Response(JSON.stringify({ sessionDescription: { type: 'answer', sdp: 'v=0-ans' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    const offerBody = JSON.stringify({ sessionDescription: { type: 'offer', sdp: 'v=0-off' } });
+    const renegResp = await broker.proxyCloudflareRealtime('sessions/abcd1234/renegotiate', offerBody);
+    assert.equal(renegResp.status, 200);
+    const dcResp = await broker.proxyCloudflareRealtime('sessions/abcd1234/datachannels/new', '{"dataChannels":[]}');
+    assert.equal(dcResp.status, 200);
+
+    assert.equal(upstreamCalls[0]?.method, 'PUT');
+    assert.equal(
+      upstreamCalls[0]?.url,
+      'https://rtc.live.cloudflare.com/v1/apps/cf-app-reneg/sessions/abcd1234/renegotiate',
+    );
+    assert.equal(upstreamCalls[0]?.body, offerBody);
+    assert.equal(upstreamCalls[1]?.method, 'POST');
+  });
 });
