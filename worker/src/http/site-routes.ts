@@ -25,17 +25,34 @@ const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
   ]),
 );
 
-export const FeedbackBodySchema = z.object({
-  category: z.enum(['bug', 'feature', 'general']),
-  message: z.string().min(1).max(2000),
-  email: z.string().max(254).nullable().optional(),
-  company_fax: z.string().nullable().optional(),
-  page: z.string().max(20).nullable().optional(),
-  context: z.record(z.string(), JsonValueSchema).nullable().optional(),
-  roomCode: z.string().max(16).optional(),
-  matchId: z.string().max(128).optional(),
-  userAgent: z.string().max(256).optional(),
-});
+export const FEEDBACK_MAX_JSON_DEPTH = 8;
+
+/** Iterative depth check (never recurses), so hostile nesting cannot overflow the stack in Zod. */
+export function jsonDepthWithin(root: JsonValue, maxDepth: number): boolean {
+  const stack: Array<{ readonly value: JsonValue; readonly depth: number }> = [{ value: root, depth: 0 }];
+  for (let item = stack.pop(); item !== undefined; item = stack.pop()) {
+    const { value, depth } = item;
+    if (typeof value !== 'object' || value === null) continue;
+    if (depth >= maxDepth) return false;
+    for (const child of Array.isArray(value) ? value : Object.values(value))
+      stack.push({ value: child, depth: depth + 1 });
+  }
+  return true;
+}
+
+export const FeedbackBodySchema = z
+  .object({
+    category: z.enum(['bug', 'feature', 'general']),
+    message: z.string().min(1).max(2000),
+    email: z.string().max(254).nullable().optional(),
+    company_fax: z.string().nullable().optional(),
+    page: z.string().max(20).nullable().optional(),
+    context: z.record(z.string(), JsonValueSchema).nullable().optional(),
+    roomCode: z.string().max(16).optional(),
+    matchId: z.string().max(128).optional(),
+    userAgent: z.string().max(256).optional(),
+  })
+  .strict();
 
 export interface FeedbackSubmission {
   readonly id: string;
@@ -213,6 +230,7 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
     } catch {
       return c.json({ error: 'Invalid JSON' }, 400);
     }
+    if (!jsonDepthWithin(json, FEEDBACK_MAX_JSON_DEPTH)) return c.json({ error: 'Invalid feedback data' }, 400);
     const parsed = FeedbackBodySchema.safeParse(json);
     if (!parsed.success) return c.json({ error: 'Invalid feedback data' }, 400);
     const body = parsed.data;

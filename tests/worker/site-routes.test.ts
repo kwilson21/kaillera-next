@@ -11,6 +11,7 @@ import { isHealthAnswer, isPublicStats, isRoomAnswer } from '../../web/src/landi
 import { createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
 import {
   FEEDBACK_MAX_BODY_BYTES,
+  FEEDBACK_MAX_JSON_DEPTH,
   FeedbackRateLimiter,
   projectRoomAnswer,
   type FeedbackSubmission,
@@ -117,6 +118,11 @@ const validFeedback = (message = 'Great game') =>
     page: 'home',
     context: { page: 'home' },
   });
+
+interface Nested {
+  readonly n: Nested | null;
+}
+const nest = (levels: number): Nested => ({ n: levels <= 1 ? null : nest(levels - 1) });
 
 describe('Worker public site endpoints', () => {
   it('GET /health satisfies isHealthAnswer', async () => {
@@ -279,6 +285,39 @@ describe('Worker public site endpoints', () => {
     const bigContext = JSON.stringify({ category: 'bug', message: 'ctx', context: { blob: 'z'.repeat(5000) } });
     assert.equal((await postFeedback(env, bigContext, '10.0.0.5')).status, 201);
     assert.equal(env.feedback.at(-1)?.context, null);
+
+    // Real client payload shape (web/src/site/feedback.ts) with nested context is accepted.
+    const clientPayload = JSON.stringify({
+      category: 'bug',
+      message: 'desync at frame 120',
+      email: 'a@b.test',
+      company_fax: '',
+      page: 'game',
+      context: {
+        page: 'game',
+        roomCode: 'ABC123',
+        peerStates: { p1: 'connected' },
+        sessionStats: { rtt: { p50: 12 } },
+      },
+    });
+    assert.equal((await postFeedback(env, clientPayload, '10.0.0.6')).status, 201);
+
+    // Unknown keys and hostile nesting are 400, never 500.
+    const acceptedBefore = env.feedback.length;
+    assert.equal(
+      (await postFeedback(env, JSON.stringify({ category: 'bug', message: 'x', extra: 1 }), '10.0.0.7')).status,
+      400,
+    );
+    const deepContext = JSON.stringify({
+      category: 'bug',
+      message: 'x',
+      context: { a: nest(FEEDBACK_MAX_JSON_DEPTH + 2) },
+    });
+    assert.equal((await postFeedback(env, deepContext, '10.0.0.7')).status, 400);
+    const hostile = `{"category":"bug","message":"x","context":{"a":${'['.repeat(7000)}${']'.repeat(7000)}}}`;
+    assert.ok(hostile.length < FEEDBACK_MAX_BODY_BYTES);
+    assert.equal((await postFeedback(env, hostile, '10.0.0.7')).status, 400);
+    assert.equal(env.feedback.length, acceptedBefore);
 
     // Rate limit: FEEDBACK_MAX_PER_HOUR per IP, 429 afterwards with no sink call, recovers after the window.
     const limited = makeEnv();
