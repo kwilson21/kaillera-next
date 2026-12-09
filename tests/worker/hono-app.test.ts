@@ -104,7 +104,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
 
     const health = await app.request('https://worker.test/health');
     assert.equal(health.status, 200);
-    assert.deepEqual(await health.json(), { ok: true, engine: 'v2' });
+    assert.deepEqual(await health.json(), { ok: true, engine: 'v2', status: 'ok' });
 
     // Strict Zod validation rejects unknown injected fields
     const badCreate = await app.request('https://worker.test/api/v2/rooms', {

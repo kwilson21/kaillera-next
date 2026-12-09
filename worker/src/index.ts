@@ -20,6 +20,7 @@ import {
   type RoomDirectoryAdapter,
 } from './http/api-schemas.ts';
 import { buildResponseHeaders } from './http/headers.ts';
+import { registerSiteRoutes } from './http/site-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
 import {
   createCloudflareDeps,
@@ -94,7 +95,9 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
   });
 
-  app.get('/health', (c) => c.json({ ok: true, engine: 'v2' }, 200));
+  app.get('/health', (c) => c.json({ ok: true, engine: 'v2', status: 'ok' }, 200));
+
+  registerSiteRoutes(app, deps, nowMs);
 
   app.get('/list', async (c) => {
     const rooms = await deps.lobby.getList();
@@ -319,10 +322,10 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     if (!deps.assetsFetcher || (c.req.method !== 'GET' && c.req.method !== 'HEAD'))
       return c.json({ error: 'Not found' }, 404);
     const url = new URL(c.req.url);
+    const original = url.pathname;
     if (url.pathname === '/') url.pathname = '/lobby/lobby-v2.html';
-    return deps.assetsFetcher(
-      url.pathname === '/lobby/lobby-v2.html' ? new Request(url.toString(), c.req.raw) : c.req.raw,
-    );
+    else if (url.pathname === '/privacy' || url.pathname === '/privacy/') url.pathname = '/privacy.html';
+    return deps.assetsFetcher(url.pathname !== original ? new Request(url.toString(), c.req.raw) : c.req.raw);
   });
 
   return app;

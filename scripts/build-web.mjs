@@ -78,7 +78,7 @@ await Promise.all([
 ]);
 
 // Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
-const workerAssetsDir = resolve(root, 'web/dist');
+const workerAssetsDir = resolve(root, process.env.KN_WORKER_ASSETS_DIR ?? 'web/dist');
 rmSync(workerAssetsDir, { recursive: true, force: true });
 mkdirSync(resolve(workerAssetsDir, 'static'), { recursive: true });
 mkdirSync(resolve(workerAssetsDir, 'workers'), { recursive: true });
@@ -91,7 +91,16 @@ cpSync(
 );
 
 // Preserve original kaillera-next visual assets (landing.css, play.css, fonts, icons) in Worker Assets.
-for (const staticAsset of ['landing.css', 'play.css', 'favicon.svg', 'apple-touch-icon.png', 'fonts']) {
+for (const staticAsset of [
+  'landing.css',
+  'play.css',
+  'favicon.svg',
+  'apple-touch-icon.png',
+  'fonts',
+  'version.json',
+  'changelog.json',
+  'og',
+]) {
   const srcAbs = resolve(root, 'web/static', staticAsset);
   if (existsSync(srcAbs)) {
     cpSync(srcAbs, resolve(workerAssetsDir, 'static', staticAsset), { recursive: true });
@@ -104,6 +113,7 @@ for (const [srcRel, dstRel] of [
   ['web/lobby/lobby-v2.html', 'lobby/lobby-v2.html'],
   ['web/lobby/lobby-v2.css', 'lobby/lobby-v2.css'],
   ['web/demo/lab.html', 'demo/lab.html'],
+  ['web/privacy.html', 'privacy.html'],
 ]) {
   const srcAbs = resolve(root, srcRel);
   const dstAbs = resolve(workerAssetsDir, dstRel);
@@ -113,7 +123,13 @@ for (const [srcRel, dstRel] of [
   }
 }
 
-const coreDistDir = resolve(root, 'core/dist');
+const coreDistDir = resolve(root, process.env.KN_CORE_DIST ?? 'core/dist');
+if (process.env.KN_REQUIRE_CORE === '1') {
+  const missing = ['kn_core_webgl2.mjs', 'kn_core_webgl2.wasm'].filter((n) => !existsSync(resolve(coreDistDir, n)));
+  if (missing.length > 0) {
+    throw new Error(`KN_REQUIRE_CORE=1 but ${missing.join(', ')} missing from ${coreDistDir}`);
+  }
+}
 if (existsSync(coreDistDir)) {
   const coreFiles = [
     'kn_core_webgl2.mjs',

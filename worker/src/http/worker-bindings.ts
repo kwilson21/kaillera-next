@@ -27,6 +27,7 @@ import {
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
+import type { SiteRouteDeps } from './site-routes.ts';
 import type {
   AdminRoomSummary,
   InMemoryR2Bucket,
@@ -37,7 +38,7 @@ import type {
   RoomDirectoryAdapter,
 } from './api-schemas.ts';
 
-export interface WorkerAppDeps {
+export interface WorkerAppDeps extends SiteRouteDeps {
   readonly tokenSigningSecret: string;
   readonly ipHashSalt: string;
   readonly adminKey: string;
