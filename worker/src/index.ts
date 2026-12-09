@@ -242,6 +242,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       { allowTurnMint: Boolean(member.turnEligible), clientIpKey: clientIp, nowSec },
     );
     if (ice.ttlSec !== undefined) return c.json({ iceServers: ice.iceServers, ttlSec: ice.ttlSec }, 200);
+    if (ice.turnDegraded) return c.json({ iceServers: ice.iceServers, turnDegraded: true }, 200);
     return c.json({ iceServers: ice.iceServers }, 200);
   });
 

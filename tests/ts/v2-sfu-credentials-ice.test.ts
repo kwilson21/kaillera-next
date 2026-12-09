@@ -595,3 +595,87 @@ test('CfRealtimeAdapter updateIceServers aborts stalled /renegotiate at subscrib
   await new Promise<void>((r) => globalThis.setTimeout(r, 10));
   assert.equal(disconnectHarness.remoteDescs.length, countBeforeDisconnect);
 });
+
+test('createTurnIceRefresher retries turnDegraded after backoff and queues new attempt while prior fetch is inFlight', async () => {
+  let clockMs = 1_700_000_000_000;
+  let phase: 'degraded' | 'recovered' = 'degraded';
+  const delivered: Array<readonly IceServerConfig[]> = [];
+  let calls = 0;
+
+  const refresher = createTurnIceRefresher({
+    fetchImpl: async () => {
+      calls += 1;
+      if (phase === 'degraded') {
+        return Response.json({ iceServers: [{ urls: 'stun:fallback.test:3478' }], turnDegraded: true });
+      }
+      return Response.json({
+        iceServers: [{ urls: 'turn:recovered.test:3478', username: 'rec', credential: 'sec' }],
+        ttlSec: 600,
+      });
+    },
+    roomId: 'RMDEG2',
+    localPid: 'p0',
+    getReconnectToken: () => 'tok-deg',
+    onIceServers: (servers) => delivered.push(servers),
+    nowMs: () => clockMs,
+  });
+
+  // Degraded TURN response triggers backoff retry (not permanent disable) and recovers cleanly.
+  refresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 1 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 15));
+  assert.equal(calls, 1);
+  assert.deepEqual(delivered.at(-1), [{ urls: 'stun:fallback.test:3478' }]);
+
+  phase = 'recovered';
+  clockMs += TURN_RENEW_ERROR_BACKOFF_MS - 1;
+  await refresher.tick(clockMs);
+  assert.equal(calls, 1);
+
+  clockMs += 1;
+  await refresher.tick(clockMs);
+  assert.equal(calls, 2);
+  assert.deepEqual(delivered.at(-1), [{ urls: 'turn:recovered.test:3478', username: 'rec', credential: 'sec' }]);
+  refresher.dispose();
+
+  // Attempt 2 arriving while Attempt 1 fetch is still pending discards Attempt 1 and auto-triggers Attempt 2 in finally.
+  let resolveAttempt1!: (r: Response) => void;
+  let raceCalls = 0;
+  const raceDelivered: Array<readonly IceServerConfig[]> = [];
+  const raceRefresher = createTurnIceRefresher({
+    fetchImpl: async () => {
+      raceCalls += 1;
+      if (raceCalls === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveAttempt1 = resolve;
+        });
+      }
+      return Response.json({
+        iceServers: [{ urls: 'turn:attempt2.test:3478', username: 'u2', credential: 'c2' }],
+        ttlSec: 600,
+      });
+    },
+    roomId: 'RMRACE',
+    localPid: 'p0',
+    getReconnectToken: () => 'tok-race',
+    onIceServers: (servers) => raceDelivered.push(servers),
+    nowMs: () => clockMs,
+  });
+
+  raceRefresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 1 }));
+  await new Promise<void>((r) => globalThis.setTimeout(r, 5));
+  assert.equal(raceCalls, 1);
+
+  // Start Attempt 2 while Attempt 1 is still inFlight -> queues pendingResync instead of dropping Attempt 2.
+  raceRefresher.syncRoomView(makeRoomView({ state: 'playing', attemptId: 2 }));
+  resolveAttempt1(
+    Response.json({
+      iceServers: [{ urls: 'turn:attempt1-stale.test:3478', username: 'u1', credential: 'c1' }],
+      ttlSec: 600,
+    }),
+  );
+  await new Promise<void>((r) => globalThis.setTimeout(r, 20));
+  assert.equal(raceCalls, 2);
+  assert.equal(raceDelivered.length, 1);
+  assert.equal(raceDelivered[0]?.[0]?.urls, 'turn:attempt2.test:3478');
+  raceRefresher.dispose();
+});

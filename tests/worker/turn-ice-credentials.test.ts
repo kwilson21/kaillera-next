@@ -598,4 +598,140 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
     assert.equal(upstreamCalls[0]?.body, offerBody);
     assert.equal(upstreamCalls[1]?.method, 'POST');
   });
+
+  it('POST /api/v2/sfu/ice sets turnDegraded on transient TURN failure/timeout/quota and omits it when unconfigured', async () => {
+    const IceResSchema = z.object({
+      iceServers: z.array(z.object({ urls: z.string() })),
+      ttlSec: z.number().int().optional(),
+      turnDegraded: z.boolean().optional(),
+    });
+    const clock = { ms: 1_700_000_000_000 };
+
+    const makeCustomApp = async (turnBroker: TurnCredentialBroker, limiter = new SfuCredentialLimiter()) => {
+      const harness = createLocalWorkerHarness(SIGN_SECRET, { nowMs: () => clock.ms });
+      const sfuBroker = new SfuCredentialBroker({
+        primaryProvider: 'cloudflare-realtime',
+        cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
+        cfRealtimeAppId: 'app-deg',
+        cfRealtimeApiToken: 'tok-deg',
+        turnBroker,
+        nowSec: () => Math.floor(clock.ms / 1000),
+        fetchFn: async () => new Response(JSON.stringify({ sessionId: 'sfu-deg' }), { status: 200 }),
+      });
+      const app = createWorkerApp({
+        tokenSigningSecret: SIGN_SECRET,
+        ipHashSalt: IP_SALT,
+        adminKey: ADMIN_KEY,
+        isProd: true,
+        rooms: harness.roomAdapter,
+        lobby: harness.lobbyAdapter,
+        sfuBroker,
+        sfuCredentialLimiter: limiter,
+        allowedWsOrigins: ['https://kaillera.test'],
+        nowMs: () => clock.ms,
+      });
+      const res = await app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ roomId: 'RMDEG1', roomName: 'RMDEG1', mode: 'streaming', captureAllowed: false }),
+      });
+      assert.equal(res.status, 201);
+      const ctrl = harness.rooms.get('RMDEG1')!;
+      const j0 = await ctrl.handleWsMessage(
+        'c0',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p0',
+          name: 'p0',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+        },
+        clock.ms,
+      );
+      await ctrl.handleWsMessage(
+        'c1',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p1',
+          name: 'p1',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+        },
+        clock.ms,
+      );
+      await ctrl.handleWsMessage(
+        'c0',
+        { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: TEST_SHA, sessionSaveHash: null },
+        clock.ms,
+      );
+      return { app, tok0: String(j0.reply.reconnectToken) };
+    };
+
+    const callIce = async (app: ReturnType<typeof createWorkerApp>, tok: string, ip = '10.50.0.1') =>
+      IceResSchema.parse(
+        await (
+          await app.request('https://worker.test/api/v2/sfu/ice', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip },
+            body: JSON.stringify({ roomId: 'RMDEG1', reconnectToken: tok }),
+          })
+        ).json(),
+      );
+
+    // HTTP 500 -> turnDegraded: true (with STUN fallback).
+    const http500 = await makeCustomApp(
+      new TurnCredentialBroker({
+        cfTurnKeyId: 'k-deg',
+        cfTurnApiToken: 't-deg',
+        stunUrls: ['stun:stun.fallback.test:3478'],
+        fetchFn: async () => new Response('err', { status: 500 }),
+      }),
+    );
+    const b500 = await callIce(http500.app, http500.tok0);
+    assert.equal(b500.turnDegraded, true);
+    assert.deepEqual(b500.iceServers, [{ urls: 'stun:stun.fallback.test:3478' }]);
+
+    // Timeout -> turnDegraded: true.
+    const timeoutApp = await makeCustomApp(
+      new TurnCredentialBroker({
+        cfTurnKeyId: 'k-to',
+        cfTurnApiToken: 't-to',
+        timeoutMs: 15,
+        fetchFn: async (_u, init) =>
+          new Promise<Response>((_r, reject) =>
+            init?.signal?.addEventListener('abort', () => reject(new Error('abort'))),
+          ),
+      }),
+    );
+    const bTo = await callIce(timeoutApp.app, timeoutApp.tok0);
+    assert.equal(bTo.turnDegraded, true);
+    assert.deepEqual(bTo.iceServers, []);
+
+    // TURN IP quota exceeded -> turnDegraded: true.
+    const quotaLimiter = new SfuCredentialLimiter();
+    for (let i = 0; i < 4; i += 1) assert.equal(quotaLimiter.allowTurnMint('10.60.0.1', clock.ms), true);
+    const quotaApp = await makeCustomApp(
+      new TurnCredentialBroker({
+        cfTurnKeyId: 'k-q',
+        cfTurnApiToken: 't-q',
+        ipLimiter: quotaLimiter,
+        nowMs: () => clock.ms,
+        fetchFn: async () => makeTurnResponse([{ urls: 'turn:unused.test:3478' }]),
+      }),
+      quotaLimiter,
+    );
+    const bQuota = await callIce(quotaApp.app, quotaApp.tok0, '10.60.0.1');
+    assert.equal(bQuota.turnDegraded, true);
+    assert.deepEqual(bQuota.iceServers, []);
+
+    // Genuinely unconfigured TURN -> omits turnDegraded.
+    const unconf = await makeCustomApp(new TurnCredentialBroker({ stunUrls: ['stun:only.test:3478'] }));
+    const bUnconf = await callIce(unconf.app, unconf.tok0);
+    assert.equal(bUnconf.turnDegraded, undefined);
+    assert.deepEqual(bUnconf.iceServers, [{ urls: 'stun:only.test:3478' }]);
+  });
 });

@@ -230,7 +230,9 @@ export class SfuCredentialBroker {
         opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
       return await this.turnBroker.getIceServersWithTtl(`${req.roomId}:${req.slot}`, turnNowMs, opts.clientIpKey);
     } catch {
-      return { iceServers: this.turnBroker.getStunFallback() };
+      return this.turnBroker.isTurnConfigured()
+        ? { iceServers: this.turnBroker.getStunFallback(), turnDegraded: true }
+        : { iceServers: this.turnBroker.getStunFallback() };
     }
   }
 

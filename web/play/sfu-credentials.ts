@@ -29,7 +29,11 @@ const SfuGrantResponseSchema = z
   .strict();
 
 const SfuIceResponseSchema = z
-  .object({ iceServers: z.array(IceServerEntrySchema).max(8), ttlSec: z.number().int().min(1).max(86_400).optional() })
+  .object({
+    iceServers: z.array(IceServerEntrySchema).max(8),
+    ttlSec: z.number().int().min(1).max(86_400).optional(),
+    turnDegraded: z.boolean().optional(),
+  })
   .strict();
 
 interface SfuCredsReq {
@@ -38,18 +42,15 @@ interface SfuCredsReq {
   reconnectToken?: string;
   spectatorPid?: string;
 }
-
 interface SfuIceReq {
   readonly roomId: string;
   readonly reconnectToken: string;
 }
-
 interface MutableIce {
   urls: string | readonly string[];
   username?: string;
   credential?: string;
 }
-
 interface MutableCreds {
   readonly provider: SfuProviderKind;
   readonly endpointUrl: string;
@@ -60,10 +61,15 @@ interface MutableCreds {
   iceServers?: readonly IceServerConfig[];
   iceServersTtlSec?: number;
 }
-
 export interface FetchTurnIceResult {
   readonly iceServers: readonly IceServerConfig[];
   readonly ttlSec?: number;
+  readonly turnDegraded?: boolean;
+}
+interface MutableTurnIceResult {
+  readonly iceServers: readonly IceServerConfig[];
+  ttlSec?: number;
+  turnDegraded?: boolean;
 }
 
 export const DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS = 10_000;
@@ -188,7 +194,10 @@ export async function fetchTurnIceServersWithTtl(
     params.timeoutMs,
   );
   const iceServers = parsed.iceServers.length > 0 ? normalizeIceServers(parsed.iceServers) : [];
-  return parsed.ttlSec !== undefined ? { iceServers, ttlSec: parsed.ttlSec } : { iceServers };
+  const out: MutableTurnIceResult = { iceServers };
+  if (parsed.ttlSec !== undefined) out.ttlSec = parsed.ttlSec;
+  if (parsed.turnDegraded === true) out.turnDegraded = true;
+  return out;
 }
 
 export async function fetchTurnIceServers(

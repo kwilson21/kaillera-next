@@ -88,6 +88,7 @@ export class SfuCredentialLimiter {
 export interface IceServersWithTtlResult {
   readonly iceServers: readonly IceServerConfig[];
   readonly ttlSec?: number;
+  readonly turnDegraded?: boolean;
 }
 
 interface CachedTurnEntry {
@@ -200,13 +201,13 @@ export class TurnCredentialBroker {
     if (inflight) return inflight;
 
     if (clientKey && !this.ipLimiter.allowTurnMint(clientKey, nowMs)) {
-      return { iceServers: this.stunFallback };
+      return { iceServers: this.stunFallback, turnDegraded: true };
     }
 
     const mintPromise = (async (): Promise<IceServersWithTtlResult> => {
       try {
         const minted = await this.mintFromCloudflareTurn(customIdentifier);
-        if (minted.length === 0) return { iceServers: minted };
+        if (minted.length === 0) return { iceServers: this.stunFallback, turnDegraded: true };
         const credentialExpiresAtMs = nowMs + this.ttlSec * 1000;
         if (this.cacheTtlMs > 0) {
           this.storeInCache(customIdentifier, minted, nowMs + this.cacheTtlMs, credentialExpiresAtMs, nowMs);

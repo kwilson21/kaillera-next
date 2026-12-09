@@ -31,6 +31,7 @@ export function createTurnIceRefresher(opts: {
   let activeAttemptId: number | null = null;
   let nextRefreshAtMs: number | null = null;
   let inFlight = false;
+  let pendingResync = false;
   let consecutiveFailures = 0;
   let disposed = false;
   let pollTimer: ReturnType<typeof globalThis.setInterval> | null = null;
@@ -52,12 +53,26 @@ export function createTurnIceRefresher(opts: {
       pollTimer.unref();
     }
   };
+  const scheduleFailureRetry = (): void => {
+    consecutiveFailures += 1;
+    if (consecutiveFailures < MAX_TURN_RENEW_FAILURES) {
+      nextRefreshAtMs = nowMsFn() + TURN_RENEW_ERROR_BACKOFF_MS;
+      ensurePolling();
+    } else {
+      stopPolling();
+      nextRefreshAtMs = Number.POSITIVE_INFINITY;
+    }
+  };
 
   const tick = async (nowMs: number = nowMsFn()): Promise<void> => {
-    if (disposed || inFlight || !activeView || !isRoomTurnEligible(activeView, opts.localPid)) return;
+    if (disposed || !activeView || !isRoomTurnEligible(activeView, opts.localPid)) return;
     if (nextRefreshAtMs !== null && nowMs < nextRefreshAtMs) return;
     const reconnectToken = opts.getReconnectToken();
     if (!reconnectToken) return;
+    if (inFlight) {
+      pendingResync = true;
+      return;
+    }
     const targetAttempt = activeView.attemptId;
     inFlight = true;
     try {
@@ -79,6 +94,9 @@ export function createTurnIceRefresher(opts: {
         nextRefreshAtMs = nowMsFn() + computeTurnRenewDelayMs(res.ttlSec);
         ensurePolling();
         opts.onIceServers(res.iceServers);
+      } else if (res.turnDegraded === true) {
+        scheduleFailureRetry();
+        if (res.iceServers.length > 0) opts.onIceServers(res.iceServers);
       } else {
         stopPolling();
         nextRefreshAtMs = Number.POSITIVE_INFINITY;
@@ -86,16 +104,13 @@ export function createTurnIceRefresher(opts: {
       }
     } catch {
       if (disposed || activeAttemptId !== targetAttempt) return;
-      consecutiveFailures += 1;
-      if (consecutiveFailures < MAX_TURN_RENEW_FAILURES) {
-        nextRefreshAtMs = nowMsFn() + TURN_RENEW_ERROR_BACKOFF_MS;
-        ensurePolling();
-      } else {
-        stopPolling();
-        nextRefreshAtMs = Number.POSITIVE_INFINITY;
-      }
+      scheduleFailureRetry();
     } finally {
       inFlight = false;
+      if (pendingResync && !disposed) {
+        pendingResync = false;
+        void tick();
+      }
     }
   };
 
@@ -110,6 +125,7 @@ export function createTurnIceRefresher(opts: {
     syncRoomView(view: RoomView): void {
       activeView = view;
       if (!isRoomTurnEligible(view, opts.localPid)) {
+        pendingResync = false;
         stopPolling();
         nextRefreshAtMs = null;
         return;
@@ -124,6 +140,7 @@ export function createTurnIceRefresher(opts: {
     tick,
     dispose(): void {
       disposed = true;
+      pendingResync = false;
       stopPolling();
       activeView = null;
     },
