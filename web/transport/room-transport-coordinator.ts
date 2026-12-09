@@ -233,8 +233,8 @@ export class RoomTransportCoordinator implements TransportAdapter {
   }
 
   /**
-   * Applies refreshed (e.g. TURN) ICE servers: a live direct path is updated in place, while a probing or fallen-back
-   * controller is rebuilt so the next probe uses the new servers. Identical servers are a no-op.
+   * Applies refreshed (e.g. TURN) ICE servers: active direct/probing paths update `setConfiguration` in place so
+   * signaling stays aligned, while a fallen-back controller is rebuilt to re-probe with the new servers.
    */
   updateIceServers(servers: readonly IceServerLike[], nowMs: number = this.nowMsFn()): void {
     if (this.closed) return;
@@ -242,7 +242,8 @@ export class RoomTransportCoordinator implements TransportAdapter {
     if (sameIceServers(this.iceServers, servers)) return;
     this.iceServers = servers;
     if (!this.controller) return;
-    if (this.controller.getState().phase === 'direct-connected') {
+    const phase = this.controller.getState().phase;
+    if (phase === 'direct-connected' || phase === 'direct-probing') {
       this.controller.updateIceServers(toRtcIceServers(servers));
       return;
     }

@@ -38,6 +38,7 @@ export class DirectPathController {
   private seenRemoteKeys = new Set<string>();
   private lastReplayAtMs: number | null = null;
   private remoteAnswerAccepted = false;
+  private lastAcceptedOfferSdp: string | null = null;
 
   constructor(opts: DirectPathControllerOptions) {
     this.sfu = opts.sfu;
@@ -207,6 +208,7 @@ export class DirectPathController {
     this.seenRemoteKeys.clear();
     this.lastReplayAtMs = null;
     this.remoteAnswerAccepted = false;
+    this.lastAcceptedOfferSdp = null;
   }
 
   private pushOutboundSignal(msg: ControlRtcSignal): void {
@@ -298,7 +300,16 @@ export class DirectPathController {
       msg.epoch === m.epoch &&
       msg.probeGeneration === m.probeGeneration
     ) {
-      for (const out of this.outboundSignals) this.sfu.sendControl(out, m.remoteSlot);
+      if (msg.signal.sdp === this.lastAcceptedOfferSdp) {
+        for (const out of this.outboundSignals) this.sfu.sendControl(out, m.remoteSlot);
+        return;
+      }
+      // Initiator rebuilt its PC cleanly (e.g. post-timeout retry) with a fresh SDP: allocate a fresh responder PC.
+      this.outboundSignals = [];
+      this.seenRemoteKeys.clear();
+      this.lastAcceptedOfferSdp = msg.signal.sdp;
+      this.direct.startProbe(m.probeGeneration);
+      this.direct.handleRemoteSignal(msg.probeGeneration, msg.signal);
       return;
     }
     if (
@@ -319,6 +330,7 @@ export class DirectPathController {
       probeGeneration: msg.probeGeneration,
     });
     if (this.machine.lastRejection === null) {
+      if (msg.signal.kind === 'offer') this.lastAcceptedOfferSdp = msg.signal.sdp;
       if (msg.signal.kind === 'answer') {
         this.remoteAnswerAccepted = true;
         this.outboundSignals = [];

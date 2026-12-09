@@ -849,7 +849,7 @@ describe('RoomTransportCoordinator ICE refresh (Stage 2 S7)', () => {
     assert.equal(sameIceServers(turnA, []), false);
   });
 
-  it('is a no-op when unchanged and re-probes with the new servers while probing', () => {
+  it('is a no-op when unchanged and updates an active probe in place via setConfiguration without signaling drift', () => {
     const clock = { ms: 1_000 };
     const p = makePeer(0, clock);
     p.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
@@ -857,13 +857,13 @@ describe('RoomTransportCoordinator ICE refresh (Stage 2 S7)', () => {
     p.coord.updateIceServers([], clock.ms);
     assert.deepEqual([p.pcs.length, p.pcs[0]!.closed], [1, false], 'identical servers never disturb the probe');
     p.coord.updateIceServers(turnA, clock.ms);
-    assert.deepEqual([p.pcs.length, p.pcs[0]!.closed], [2, true], 'probing: rebuilt with the refreshed servers');
-    assert.deepEqual(p.iceArgs.at(-1), [
-      { urls: ['turn:a.example:3478?transport=udp'], username: 'u', credential: 'c' },
+    assert.deepEqual([p.pcs.length, p.pcs[0]!.closed], [1, false], 'probing: updated in place via setConfiguration');
+    assert.deepEqual(p.pcs[0]!.configs, [
+      [{ urls: ['turn:a.example:3478?transport=udp'], username: 'u', credential: 'c' }],
     ]);
     assert.deepEqual(p.coord.getAdapterIceServers(), turnA);
     p.coord.updateIceServers([{ ...turnA[0]! }], clock.ms);
-    assert.equal(p.pcs.length, 2, 'structurally equal refresh is a no-op');
+    assert.equal(p.pcs[0]!.configs.length, 1, 'structurally equal refresh is a no-op');
   });
 
   it('applies in place (setConfiguration) without dropping a live direct path', async () => {
@@ -1035,5 +1035,36 @@ describe('RoomTransportCoordinator early-signal & initiator-first recovery (PRRT
       lone.coord.tick(loneClock.ms);
     }
     assert.equal(lone.pcs.length, 1 + MAX_DIRECT_PROBE_TIMEOUT_RETRIES);
+  });
+
+  it('keeps unilateral mid-probe TURN refresh in place and restarts responder PC if a peer sends a new offer SDP (PRRT_kwDORqx_Dc7B_hJy)', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    const view = makeView([P0, P1]);
+    a.coord.syncRoomView(view, 'p0', clock.ms);
+    b.coord.syncRoomView(view, 'p1', clock.ms);
+    await flush();
+    assert.equal(b.pcs[0]!.remoteDescCalls, 1);
+
+    // Unilateral TURN refresh mid-probe updates PC in place without emitting a mismatched second offer.
+    const turnMidProbe: IceServerLike[] = [{ urls: 'turns:mid.example:5349', username: 'u', credential: 'c' }];
+    const offersBefore = a.sfu.sentControls.filter((m) => m.type === 'rtc-signal' && m.signal.kind === 'offer').length;
+    a.coord.updateIceServers(turnMidProbe, clock.ms + 10);
+    await flush();
+    const offersAfter = a.sfu.sentControls.filter((m) => m.type === 'rtc-signal' && m.signal.kind === 'offer').length;
+    assert.deepEqual([a.pcs.length, a.pcs[0]!.closed, offersAfter], [1, false, offersBefore]);
+
+    // And if a peer sends a genuinely new offer SDP at the same probeGeneration (e.g. post-timeout rebuild),
+    // the responder restarts its PC and applies the new SDP cleanly.
+    const offer2 = a.sfu.sentControls.find((m) => m.type === 'rtc-signal' && m.signal.kind === 'offer')!;
+    assert.equal(offer2.type, 'rtc-signal');
+    for (const h of b.sfu.ctrlH) h(0, { ...offer2, signal: { kind: 'offer', sdp: 'v=0-offer-rebuilt' } });
+    await flush();
+    assert.deepEqual([b.pcs.length, b.pcs[0]!.closed, b.pcs[1]!.remoteDescCalls], [2, true, 1]);
+
+    const dc1 = new FakeDc('inputs');
+    b.pcs[1]!.ondatachannel?.({ channel: dc1 });
+    a.pcs[0]!.createdDc!.openPair(dc1);
+    assert.deepEqual([a.coord.getActivePath(), b.coord.getActivePath()], ['direct-1v1', 'direct-1v1']);
   });
 });
