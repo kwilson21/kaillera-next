@@ -488,4 +488,70 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
       }
     }
   });
+
+  it('POST /api/v2/sfu/ice refreshes TURN ICE without SFU calls and respects eligibility & rate limits', async () => {
+    const clock = { ms: 1_700_000_000_000 };
+    const env = await setupApp(clock);
+    const reqIce = (roomId: string, token: string | null, ip: string) =>
+      env.app.request('https://worker.test/api/v2/sfu/ice', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip },
+        body: JSON.stringify(token !== null ? { roomId, reconnectToken: token } : { roomId }),
+      });
+
+    const IceOnlySchema = z.object({ iceServers: z.array(z.object({ urls: z.string() })) });
+
+    // Unauthenticated rejected (401).
+    assert.equal((await reqIce('RMICE1', null, '10.30.0.1')).status, 401);
+
+    // Lobby returns { iceServers: [] } with 0 TURN calls & 0 SFU calls.
+    const tok0 = await allocateAndJoin(env, 'RMICE1', 'p0', 'c0', false, clock);
+    const rLobby = await reqIce('RMICE1', tok0, '10.30.0.2');
+    assert.equal(rLobby.status, 200);
+    assert.deepEqual(IceOnlySchema.parse(await rLobby.json()).iceServers, []);
+    assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 0 });
+
+    // Playing 2P !sfuOnly mints TURN iceServers with 0 SFU calls.
+    await allocateAndJoin(env, 'RMICE1', 'p1', 'c1', false, clock);
+    await env.harness.rooms
+      .get('RMICE1')!
+      .handleWsMessage(
+        'c0',
+        { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: TEST_SHA, sessionSaveHash: null },
+        clock.ms,
+      );
+    const rPlay = await reqIce('RMICE1', tok0, '10.30.0.3');
+    assert.equal(rPlay.status, 200);
+    assert.equal(IceOnlySchema.parse(await rPlay.json()).iceServers[0]?.urls, 'turn:worker.test:3478');
+    assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
+
+    // sfuOnlyPreferred skips TURN minting with 0 additional TURN/SFU calls.
+    const tokS0 = await allocateAndJoin(env, 'RMICE2', 'ps0', 'cs0', false, clock);
+    await allocateAndJoin(env, 'RMICE2', 'ps1', 'cs1', true, clock);
+    await env.harness.rooms
+      .get('RMICE2')!
+      .handleWsMessage(
+        'cs0',
+        { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: TEST_SHA, sessionSaveHash: null },
+        clock.ms,
+      );
+    const rSfuOnly = await reqIce('RMICE2', tokS0, '10.30.0.4');
+    assert.equal(rSfuOnly.status, 200);
+    assert.deepEqual(IceOnlySchema.parse(await rSfuOnly.json()).iceServers, []);
+    assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
+
+    // > 6/60s per seat (rLobby + rPlay = 2 already on RMICE1 slot 0; 4 more = 6; 7th returns 429).
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal((await reqIce('RMICE1', tok0, `10.30.1.${i}`)).status, 200);
+    }
+    assert.equal((await reqIce('RMICE1', tok0, '10.30.1.99')).status, 429);
+
+    // > 12/60s per IP returns 429.
+    const tokIp = await allocateAndJoin(env, 'RMICE3', 'pip', 'cip', false, clock);
+    for (let i = 0; i < 12; i += 1) {
+      await reqIce('RMICE3', tokIp, '10.40.0.1');
+    }
+    assert.equal((await reqIce('RMICE3', tokIp, '10.40.0.1')).status, 429);
+    assert.deepEqual(env.getCounts(), { sfuCalls: 0, turnCalls: 1 });
+  });
 });

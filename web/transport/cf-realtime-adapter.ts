@@ -14,6 +14,7 @@ import {
   parseInputsPayload,
   scheduleRemoteRetry,
   subscribeRemotePeerChannels,
+  toRtcIceServers,
   type DataChannelPayload,
   type MinimalDataChannel,
   type MinimalPeerConnection,
@@ -69,6 +70,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private baseUrl: string | null = null;
   private authToken: string | null = null;
   private pc: MinimalPeerConnection | null = null;
+  private iceServers: readonly IceServerConfig[] = [];
   private inputsDc: MinimalDataChannel | null = null;
   private controlDc: MinimalDataChannel | null = null;
   private desiredRemotePeers = new Map<number, string>();
@@ -179,7 +181,12 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       }
 
       // Step 3: Create negotiated local DataChannels using server-assigned IDs, then establish SDP.
-      const pc = this.createPeerConnection(credentials.iceServers ?? []);
+      if (this.iceServers.length === 0 && credentials.iceServers) {
+        this.iceServers = credentials.iceServers;
+      }
+      const pc = this.createPeerConnection(
+        this.iceServers.length > 0 ? this.iceServers : (credentials.iceServers ?? []),
+      );
       this.pc = pc;
       this.inputsDc = pc.createDataChannel('inputs', {
         negotiated: true,
@@ -366,6 +373,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     return () => {
       this.inputHandlers.delete(handler);
     };
+  }
+
+  updateIceServers(iceServers: readonly IceServerConfig[]): void {
+    this.iceServers = iceServers;
+    try {
+      this.pc?.setConfiguration?.({ iceServers: toRtcIceServers(iceServers) });
+    } catch {
+      // Ignore environments/mocks rejecting runtime ICE reconfiguration.
+    }
   }
 
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {

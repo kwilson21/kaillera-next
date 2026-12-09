@@ -58,6 +58,7 @@ export interface MinimalPeerConnection {
   createOffer(): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
   setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
+  setConfiguration?(cfg: RTCConfiguration): void;
   close(): void;
 }
 
@@ -168,6 +169,9 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
     },
     async setRemoteDescription(desc) {
       await pc.setRemoteDescription(desc);
+    },
+    setConfiguration(cfg) {
+      pc.setConfiguration?.(cfg);
     },
     close() {
       pc.close();

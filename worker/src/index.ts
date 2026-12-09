@@ -11,6 +11,7 @@ import { extractCfSessionId, extractRemoteCfSessionIds, parseCfSessionIdFromResp
 import {
   CreateRoomBodySchema,
   SfuCredentialsBodySchema,
+  SfuIceBodySchema,
   generateRoomCode,
   isHtmlPagePath,
   type IssuedUploadRecord,
@@ -206,6 +207,41 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : 'SFU credential issuance failed' }, 503);
     }
+  });
+
+  app.post('/api/v2/sfu/ice', async (c) => {
+    const clientIp = extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
+    if (!sfuCredentialLimiter.allowCredentialRequest(clientIp, nowMs())) {
+      return c.json({ error: 'SFU credential issuance rate-limited' }, 429);
+    }
+    const parsed = await parseStrictJson(c.req.raw, SfuIceBodySchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    const body = parsed.data;
+    const nowSec = Math.floor(nowMs() / 1000);
+    const rawToken = body.reconnectToken ?? extractBearerToken(c.req.header('authorization'));
+    if (rawToken === null) return c.json({ error: 'Valid reconnectToken required' }, 401);
+    const claims = await verifyReconnectToken(rawToken, deps.tokenSigningSecret, nowSec);
+    if (!claims) return c.json({ error: 'Invalid or expired reconnectToken' }, 401);
+    if (claims.roomId !== body.roomId) return c.json({ error: 'Token roomId mismatch' }, 403);
+    const member = await deps.rooms.verifyMember(body.roomId, {
+      pid: claims.pid,
+      seatGeneration: claims.seatGeneration,
+      tokenAttemptId: claims.attemptId,
+      forSfuCredentials: true,
+    });
+    if (!member.ok || !member.role || member.slot === undefined || member.attemptId === undefined) {
+      if (member.rateLimited) return c.json({ error: member.reason ?? 'SFU credential issuance rate-limited' }, 429);
+      if (member.reason === 'Room not found') return c.json({ error: member.reason }, 404);
+      if (member.reason === 'Room is closed' || member.reason === 'Stale attempt token') {
+        return c.json({ error: member.reason }, 409);
+      }
+      return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
+    }
+    const iceServers = await deps.sfuBroker.issueIceServers(
+      { roomId: body.roomId, attemptId: member.attemptId, slot: member.slot, role: member.role },
+      { allowTurnMint: Boolean(member.turnEligible), clientIpKey: clientIp, nowSec },
+    );
+    return c.json({ iceServers }, 200);
   });
 
   registerUploadRoutes({ app, deps, nowMs, uploadTokenTtlSec, uploadIdempotencyCache });

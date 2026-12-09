@@ -221,6 +221,18 @@ export class SfuCredentialBroker {
     return Boolean(this.livekitIssuer || (this.livekitEndpoint && this.livekitApiKey && this.livekitApiSecret));
   }
 
+  async issueIceServers(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<readonly IceServerConfig[]> {
+    if (req.role === 'spectator' || !this.turnBroker?.hasIceConfig()) return [];
+    if (opts.allowTurnMint !== true) return this.turnBroker.getStunFallback();
+    try {
+      const turnNowMs =
+        opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
+      return await this.turnBroker.getIceServers(`${req.roomId}:${req.slot}`, turnNowMs, opts.clientIpKey);
+    } catch {
+      return this.turnBroker.getStunFallback();
+    }
+  }
+
   async issueGrant(req: SfuRoleRequest, opts: IssueSfuGrantOptions = {}): Promise<SfuSessionGrant> {
     const nowSec = opts.nowSec ?? this.nowSecFn();
     const expSec = nowSec + this.ttlSeconds;
@@ -242,27 +254,8 @@ export class SfuCredentialBroker {
       }
     }
 
-    if (req.role !== 'spectator' && this.turnBroker?.hasIceConfig()) {
-      if (opts.allowTurnMint === true) {
-        try {
-          const turnNowMs =
-            opts.nowSec !== undefined ? opts.nowSec * 1000 : this.customNowSec ? this.nowSecFn() * 1000 : undefined;
-          const iceServers = await this.turnBroker.getIceServers(
-            `${req.roomId}:${req.slot}`,
-            turnNowMs,
-            opts.clientIpKey,
-          );
-          if (iceServers.length > 0) return { ...grant, iceServers };
-        } catch {
-          const fallback = this.turnBroker.getStunFallback();
-          if (fallback.length > 0) return { ...grant, iceServers: fallback };
-        }
-      } else {
-        const fallback = this.turnBroker.getStunFallback();
-        if (fallback.length > 0) return { ...grant, iceServers: fallback };
-      }
-    }
-    return grant;
+    const iceServers = await this.issueIceServers(req, opts);
+    return iceServers.length > 0 ? { ...grant, iceServers } : grant;
   }
 
   private async issueCloudflareRealtime(
