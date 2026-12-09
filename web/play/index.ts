@@ -111,6 +111,7 @@ export async function mountPlayV2Dom(
 
   let audioMuted = false;
   let connectedSlot: number | null = null;
+  let lastSfuAttempt: { readonly slot: number; readonly atMs: number } | null = null;
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let viewModel: PlayUiViewModel | null = null;
   let controllerRef: PlaySessionController | null = null;
@@ -151,6 +152,9 @@ export async function mountPlayV2Dom(
       // Wait for authenticated RoomDO `joined` reply carrying HMAC reconnectToken.
       return;
     }
+    const now = Date.now();
+    if (lastSfuAttempt && lastSfuAttempt.slot === assignedSlot && now - lastSfuAttempt.atMs < 2_000) return;
+    lastSfuAttempt = { slot: assignedSlot, atMs: now };
 
     connectedSlot = assignedSlot;
     void (async () => {

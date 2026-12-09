@@ -153,6 +153,7 @@ async function proxy(env: Env, subpath: string, authorization: string | null, bo
 }
 
 async function registerSession(env: Env, sessionId: string, pid: string = 'p1'): Promise<void> {
+  env.clock.ms += 31_000;
   await controller(env).registerSfuSession({ sessionId, slot: 0, pid, seatGeneration: 1, attemptId: 0 }, env.clock.ms);
 }
 
@@ -334,6 +335,7 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
 
     for (const body of ['', '   ', '{}', ' {} \n']) {
       env.calls.length = 0;
+      env.clock.ms += 31_000;
       const res = await proxy(env, 'sessions/new', bearer(token), body);
       assert.equal(res.status, 200, JSON.stringify(body));
       const call = onlyCall(env);
@@ -343,6 +345,7 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
     }
 
     env.calls.length = 0;
+    env.clock.ms += 31_000;
     const withBody = await proxy(env, 'sessions/new', bearer(token), '{"thirdParty":true}');
     assert.equal(withBody.status, 200);
     const call = onlyCall(env);
@@ -369,6 +372,7 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
       const token = await join(env, 'c1', 'p1');
       await registerSession(env, 'abcd');
       for (const path of SIGNALLING_PATHS) {
+        if (path === 'sessions/new') env.clock.ms += 31_000;
         const res = await proxy(env, path, bearer(token), '{}');
         assert.equal(res.status, 503, `${credentials} ${path}`);
         assert.equal(await errorOf(res), 'Cloudflare Realtime SFU not configured', `${credentials} ${path}`);
@@ -390,6 +394,7 @@ describe('POST /api/v2/sfu/cf/* seat holders are proxied with the server-side Cl
     for (const [status, contentType, body] of replies) {
       Object.assign(env.upstream, { status, contentType, body });
       for (const path of ['sessions/new', 'sessions/abcd/tracks/new']) {
+        if (path === 'sessions/new') env.clock.ms += 31_000;
         const res = await proxy(env, path, bearer(token), '{"a":1}');
         assert.equal(res.status, status, `${path}: upstream ${status} is relayed, not turned into 200`);
         assert.equal(res.headers.get('content-type'), contentType, `${path}: upstream content-type is relayed`);
@@ -570,11 +575,12 @@ describe('POST /api/v2/sfu/cf/* path allowlist (provider.ts proxyCloudflareRealt
     const token = await join(env, 'c1', 'p1');
     await registerSession(env, 'abcd');
     for (const [path, forwarded] of [
+      ['/sessions/abcd/tracks/new', 'sessions/abcd/tracks/new'],
       ['/sessions/new', 'sessions/new'],
       ['//sessions/new', 'sessions/new'],
-      ['/sessions/abcd/tracks/new', 'sessions/abcd/tracks/new'],
     ] as const) {
       env.calls.length = 0;
+      if (forwarded === 'sessions/new') env.clock.ms += 31_000;
       const res = await proxy(env, path, bearer(token), '{}');
       assert.equal(res.status, 200, path);
       assert.equal(onlyCall(env).url, `${CF_BASE}/${forwarded}`, `${path}: forwarded without the leading slash`);

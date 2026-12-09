@@ -213,16 +213,22 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     const raw = extractBearerToken(c.req.header('authorization'));
     const claims = raw ? await verifyReconnectToken(raw, deps.tokenSigningSecret, Math.floor(nowMs() / 1000)) : null;
     if (!claims) return c.json({ error: 'Valid reconnectToken required' }, 401);
-    const member = await deps.rooms.verifyMember(claims.roomId, {
-      pid: claims.pid,
-      seatGeneration: claims.seatGeneration,
-      tokenAttemptId: claims.attemptId,
-    });
-    if (!member.ok || member.slot === undefined) {
-      return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, 403);
-    }
     const subpath = c.req.param('subpath');
     const cleanSubpath = subpath.replace(/^\/+/, '');
+    const member = await deps.rooms.verifyMember(
+      claims.roomId,
+      cleanSubpath === 'sessions/new'
+        ? {
+            pid: claims.pid,
+            seatGeneration: claims.seatGeneration,
+            tokenAttemptId: claims.attemptId,
+            forNewSfuSession: true,
+          }
+        : { pid: claims.pid, seatGeneration: claims.seatGeneration, tokenAttemptId: claims.attemptId },
+    );
+    if (!member.ok || member.slot === undefined) {
+      return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, member.rateLimited ? 429 : 403);
+    }
     const sessionId = extractCfSessionId(subpath);
     const bodyText = await c.req.text();
     let remoteSessionIds: readonly string[] | undefined;
@@ -244,13 +250,16 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       const respText = await upstreamResp.text();
       const createdSessionId = parseCfSessionIdFromResponse(respText);
       if (createdSessionId !== null) {
-        await deps.rooms.registerSfuSession(claims.roomId, {
+        const regRes = await deps.rooms.registerSfuSession(claims.roomId, {
           sessionId: createdSessionId,
           slot: member.slot,
           pid: claims.pid,
           seatGeneration: claims.seatGeneration,
           attemptId: member.attemptId ?? claims.attemptId,
         });
+        if (!regRes.ok && regRes.rateLimited) {
+          return c.json({ error: regRes.reason ?? 'SFU session allocation rate-limited' }, 429);
+        }
       }
       return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
     }

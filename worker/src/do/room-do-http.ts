@@ -12,6 +12,7 @@ import {
   VerifySfuSessionSchema,
   type AllocateRoomInput,
   type RegisterSfuSessionInput,
+  type RegisterSfuSessionResult,
   type RoomAlarmOutcome,
   type RoomBroadcastEvent,
   type RoomSocketAttachment,
@@ -159,7 +160,7 @@ export interface RoomDoHttpController {
   getView(): Promise<RoomView | null>;
   validateUploadScope(check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(input: VerifyMemberInput): Promise<VerifyMemberResult>;
-  registerSfuSession(input: RegisterSfuSessionInput): Promise<void>;
+  registerSfuSession(input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult>;
   verifySfuSessionOwner(input: VerifySfuSessionInput): Promise<VerifySfuSessionResult>;
   republishToLobby(): Promise<UpsertRoomResult | null>;
 }
@@ -229,6 +230,7 @@ interface MutableVerifyMemberInput {
   seatGeneration?: number;
   tokenAttemptId?: number;
   spectatorPid?: string;
+  forNewSfuSession?: boolean;
 }
 
 export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, request: Request): Promise<Response> {
@@ -289,15 +291,17 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     if (d.seatGeneration !== undefined) input.seatGeneration = d.seatGeneration;
     if (d.tokenAttemptId !== undefined) input.tokenAttemptId = d.tokenAttemptId;
     if (d.spectatorPid !== undefined) input.spectatorPid = d.spectatorPid;
+    if (d.forNewSfuSession !== undefined) input.forNewSfuSession = d.forNewSfuSession;
     const res = await controller.verifyMember(input);
-    return Response.json(res, { status: res.ok ? 200 : 403 });
+    return Response.json(res, { status: res.ok ? 200 : res.rateLimited ? 429 : 403 });
   }
 
   if (request.method === 'POST' && url.pathname === '/sfu-session/register') {
     const parsed = await parseStrictJson(request, RegisterSfuSessionSchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
-    await controller.registerSfuSession(parsed.data);
-    return Response.json({ ok: true }, { status: 201 });
+    const res = await controller.registerSfuSession(parsed.data);
+    if (!res.ok && res.rateLimited) return Response.json(res, { status: 429 });
+    return Response.json({ ok: true, changed: res.changed, rateLimited: false }, { status: 201 });
   }
 
   if (request.method === 'POST' && url.pathname === '/sfu-session/verify') {

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { RoomDOController } from '../../worker/src/do/room-do.ts';
+import { SFU_SESSION_WINDOW_MS } from '../../worker/src/do/room-sfu-sessions.ts';
 import { createLocalWorkerHarness, createWorkerApp } from '../../worker/src/index.ts';
 import { SfuCredentialBroker } from '../../worker/src/sfu/provider.ts';
 
@@ -172,5 +176,142 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     });
     assert.equal(staleRemote.status, 403);
     assert.equal(env.calls.length, 0);
+  });
+
+  it('rate-limits rapid /sessions/new fanout, isolates per seat, evicts old sessions, skips global-lobby upserts, and stays idempotent', async () => {
+    const env = makeEnv();
+    const tok0 = await createAndJoin(env, 'RATE1', 'p-0', 'c-0');
+    const tok1 = await createAndJoin(env, 'RATE1', 'p-1', 'c-1');
+    const lobbyVerBefore = env.harness.lobby.getEntry('RATE1')?.view.roomVersion ?? 0;
+
+    // 1) Initial session for seat 0 succeeds; rapid repeat within <2s fails 429 with 0 upstream calls & 0 extra broadcasts.
+    assert.equal((await postCf(env, 'sessions/new', tok0, {})).status, 200);
+    const bCountAfterFirst = env.broadcasts.length;
+    env.calls.length = 0;
+    env.clock.ms += 500;
+    const rapid = await postCf(env, 'sessions/new', tok0, {});
+    assert.equal(rapid.status, 429);
+    assert.deepEqual([env.calls.length, env.broadcasts.length], [0, bCountAfterFirst]);
+    assert.equal(env.harness.lobby.getEntry('RATE1')?.view.roomVersion, lobbyVerBefore);
+
+    // 2) Seat 1 allocates normally while seat 0 is rate-limited.
+    assert.equal((await postCf(env, 'sessions/new', tok1, {})).status, 200);
+    assert.equal(env.calls.length, 1);
+
+    // 3) Replacement after >=2_000ms succeeds, evicts cf-sess-1 from sfuPeers & direct/remote access, 0 lobby upserts.
+    env.calls.length = 0;
+    env.clock.ms += 2_000;
+    const replaceRes = await postCf(env, 'sessions/new', tok0, {});
+    assert.equal(replaceRes.status, 200);
+    assert.deepEqual(
+      (await env.harness.rooms.get('RATE1')!.getView(env.clock.ms))?.sfuPeers,
+      [
+        { slot: 1, sessionId: 'cf-sess-2' },
+        { slot: 0, sessionId: 'cf-sess-3' },
+      ].sort((a, b) => a.slot - b.slot),
+    );
+    env.calls.length = 0;
+    assert.equal((await postCf(env, 'sessions/cf-sess-1/tracks/new', tok0, {})).status, 403);
+    const evictedRemote = await postCf(env, 'sessions/cf-sess-2/datachannels/new', tok1, {
+      dataChannels: [{ location: 'remote', sessionId: 'cf-sess-1', dataChannelName: 'inputs' }],
+    });
+    assert.equal(evictedRemote.status, 403);
+    assert.equal(env.calls.length, 0);
+    assert.equal(env.harness.lobby.getEntry('RATE1')?.view.roomVersion, lobbyVerBefore);
+
+    // 4) >4 allocations in 30s sliding window -> 5th returns 429 with 0 upstream calls.
+    for (let i = 0; i < 2; i += 1) {
+      env.clock.ms += 2_500;
+      assert.equal((await postCf(env, 'sessions/new', tok0, {})).status, 200);
+    }
+    env.calls.length = 0;
+    env.clock.ms += 2_500;
+    assert.equal((await postCf(env, 'sessions/new', tok0, {})).status, 429);
+    assert.equal(env.calls.length, 0);
+
+    // After sliding window passes, seat 0 can allocate again.
+    env.clock.ms += SFU_SESSION_WINDOW_MS + 1;
+    assert.equal((await postCf(env, 'sessions/new', tok0, {})).status, 200);
+  });
+
+  it('idempotent registerSfuSession keeps version/broadcast unchanged and skips global-lobby upsert with SQLite spy', async () => {
+    const db = new DatabaseSync(':memory:');
+    const sql: PortableSqlStorage = {
+      exec(query: string, ...bindings: SqlValue[]) {
+        const stmt = db.prepare(query);
+        const upper = query.trim().toUpperCase();
+        if (!upper.startsWith('SELECT') && !upper.startsWith('PRAGMA')) {
+          stmt.run(...bindings);
+          return { toArray: () => [] };
+        }
+        return {
+          toArray: () =>
+            stmt.all(...bindings).map((raw: Record<string, SQLOutputValue>) => {
+              const out: SqlRow = {};
+              for (const [k, v] of Object.entries(raw)) {
+                if (typeof v === 'string' || typeof v === 'number' || v === null || v instanceof Uint8Array) out[k] = v;
+              }
+              return out;
+            }),
+        };
+      },
+    };
+    let now = 1_700_000_000_000;
+    let lobbyUpserts = 0;
+    const broadcasts: RoomView[] = [];
+    const ctrl = new RoomDOController({
+      tokenSigningSecret: SIGN_SECRET,
+      sql,
+      nowMs: () => now,
+      lobby: {
+        upsertRoom: () => {
+          lobbyUpserts += 1;
+          return { accepted: true, reason: 'accepted' };
+        },
+      },
+      onBroadcast: (ev) => {
+        if (ev.type === 'room-view') broadcasts.push(ev.view);
+      },
+    });
+    await ctrl.allocateRoom({
+      roomId: 'SPY1',
+      roomName: 'Spy',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: now,
+    });
+    await ctrl.handleWsMessage(
+      'c0',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p0',
+        name: 'A',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      },
+      now,
+    );
+    const upsertsBeforeReg = lobbyUpserts;
+    const r1 = await ctrl.registerSfuSession(
+      { sessionId: 'cf-dup-1', slot: 0, pid: 'p0', seatGeneration: 1, attemptId: 0 },
+      now,
+    );
+    assert.deepEqual(r1, { ok: true, changed: true, rateLimited: false });
+    const verAfterFirst = (await ctrl.getView(now))!.roomVersion;
+    assert.deepEqual([lobbyUpserts, broadcasts.length], [upsertsBeforeReg, 1]);
+
+    // Idempotent duplicate same sessionId returns changed:false without bumping roomVersion, broadcasting, or upserting lobby.
+    const r2 = await ctrl.registerSfuSession(
+      { sessionId: 'cf-dup-1', slot: 0, pid: 'p0', seatGeneration: 1, attemptId: 0 },
+      now + 100,
+    );
+    assert.deepEqual(r2, { ok: true, changed: false, rateLimited: false });
+    assert.equal((await ctrl.getView(now + 100))!.roomVersion, verAfterFirst);
+    assert.deepEqual([lobbyUpserts, broadcasts.length], [upsertsBeforeReg, 1]);
+    db.close();
   });
 });

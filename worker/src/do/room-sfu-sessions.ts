@@ -4,10 +4,18 @@ import type { PortableSqlStorage, SqlRow } from './do-schema.ts';
 import {
   CF_SESSION_ID_REGEX,
   type RegisterSfuSessionInput,
+  type RegisterSfuSessionResult,
   type SfuSessionRecord,
+  type VerifyMemberInput,
+  type VerifyMemberResult,
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
 } from './room-do-storage.ts';
+
+export const SFU_SESSION_REPLACE_COOLDOWN_MS = 2_000;
+export const SFU_SESSION_MAX_PER_WINDOW = 4;
+export const SFU_SESSION_WINDOW_MS = 30_000;
+export type { RegisterSfuSessionResult };
 
 const CF_SCOPED_SESSION_PATH_REGEX =
   /^sessions\/([A-Za-z0-9_-]{4,128})\/(?:datachannels\/(?:new|establish)|tracks\/new|renegotiate)$/;
@@ -54,15 +62,96 @@ function hasSfuSessionsTable(sql: PortableSqlStorage): boolean {
   return sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sfu_sessions'`).toArray().length > 0;
 }
 
-/** Persist a room-scoped SFU session row into SQLite and mirror it in memory. */
+export interface SfuRateLimitResult {
+  readonly ok: boolean;
+  readonly rateLimited: boolean;
+  readonly reason: string | null;
+}
+
+/** Enforce per-seat SFU registration cooldown (2s) and sliding window limit (4 per 30s). */
+export function checkSfuSessionRateLimit(
+  sessions: Map<string, SfuSessionRecord>,
+  rateLog: Map<number, number[]>,
+  member: { readonly slot: number; readonly pid: string; readonly seatGeneration: number },
+  nowMs: number,
+): SfuRateLimitResult {
+  for (const rec of sessions.values()) {
+    if (
+      rec.slot === member.slot &&
+      rec.pid === member.pid &&
+      rec.seatGeneration === member.seatGeneration &&
+      nowMs - rec.createdAtMs < SFU_SESSION_REPLACE_COOLDOWN_MS
+    ) {
+      return { ok: false, rateLimited: true, reason: 'SFU session allocation rate-limited' };
+    }
+  }
+  const fresh = (rateLog.get(member.slot) ?? []).filter((ts) => nowMs - ts < SFU_SESSION_WINDOW_MS);
+  rateLog.set(member.slot, fresh);
+  if (fresh.length >= SFU_SESSION_MAX_PER_WINDOW) {
+    return { ok: false, rateLimited: true, reason: 'SFU session allocation rate-limited' };
+  }
+  return { ok: true, rateLimited: false, reason: null };
+}
+
+/** Apply new-session rate limiting on top of `evaluateRoomMember` when `input.forNewSfuSession` is true. */
+export function applySfuVerifyRateLimit(
+  sessions: Map<string, SfuSessionRecord>,
+  rateLog: Map<number, number[]>,
+  res: VerifyMemberResult,
+  input: VerifyMemberInput,
+  nowMs: number,
+): VerifyMemberResult {
+  if (
+    !res.ok ||
+    !input.forNewSfuSession ||
+    res.slot === undefined ||
+    !input.pid ||
+    input.seatGeneration === undefined
+  ) {
+    return res;
+  }
+  const limit = checkSfuSessionRateLimit(
+    sessions,
+    rateLog,
+    { slot: res.slot, pid: input.pid, seatGeneration: input.seatGeneration },
+    nowMs,
+  );
+  return limit.ok ? res : { ok: false, reason: limit.reason, rateLimited: true };
+}
+
+/** Persist a room-scoped SFU session row into SQLite and mirror it in memory, evicting prior sessions for the seat. */
 export function registerSfuSession(
   sessions: Map<string, SfuSessionRecord>,
+  rateLog: Map<number, number[]>,
   sql: PortableSqlStorage | null,
   input: RegisterSfuSessionInput,
   nowMs: number,
-): SfuSessionRecord {
+): RegisterSfuSessionResult {
+  const existing = sessions.get(input.sessionId);
+  if (
+    existing &&
+    existing.slot === input.slot &&
+    existing.pid === input.pid &&
+    existing.seatGeneration === input.seatGeneration &&
+    existing.attemptId === input.attemptId
+  ) {
+    return { ok: true, changed: false, rateLimited: false };
+  }
+  const limit = checkSfuSessionRateLimit(sessions, rateLog, input, nowMs);
+  if (!limit.ok) return { ok: false, changed: false, rateLimited: true, reason: limit.reason };
+
+  for (const [sid, rec] of sessions.entries()) {
+    if (rec.slot === input.slot && sid !== input.sessionId) sessions.delete(sid);
+  }
+  if (sql && hasSfuSessionsTable(sql)) {
+    sql.exec(`DELETE FROM sfu_sessions WHERE slot = ? AND session_id != ?`, input.slot, input.sessionId);
+  }
+
   const record: SfuSessionRecord = { ...input, createdAtMs: nowMs };
   sessions.set(record.sessionId, record);
+  const windowLog = rateLog.get(input.slot) ?? [];
+  windowLog.push(nowMs);
+  rateLog.set(input.slot, windowLog);
   if (sql && hasSfuSessionsTable(sql)) {
     sql.exec(
       `INSERT INTO sfu_sessions (session_id, slot, pid, seat_generation, attempt_id, created_at_ms)
@@ -78,7 +167,7 @@ export function registerSfuSession(
       record.createdAtMs,
     );
   }
-  return record;
+  return { ok: true, changed: true, rateLimited: false };
 }
 
 export interface ExtractedRemoteSessions {
@@ -212,7 +301,12 @@ export function loadSfuSessionsSql(sql: PortableSqlStorage): Map<string, SfuSess
   return out;
 }
 
-export function clearSfuSessions(sessions: Map<string, SfuSessionRecord>, sql: PortableSqlStorage | null): void {
+export function clearSfuSessions(
+  sessions: Map<string, SfuSessionRecord>,
+  rateLog: Map<number, number[]>,
+  sql: PortableSqlStorage | null,
+): void {
   sessions.clear();
+  rateLog.clear();
   if (sql && hasSfuSessionsTable(sql)) sql.exec(`DELETE FROM sfu_sessions`);
 }

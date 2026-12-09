@@ -28,6 +28,7 @@ import {
   type AllocateRoomInput,
   type LobbyPublisher,
   type RegisterSfuSessionInput,
+  type RegisterSfuSessionResult,
   type RoomAlarmOutcome,
   type RoomBroadcastEvent,
   type RoomCloseOutcome,
@@ -42,7 +43,13 @@ import {
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
 } from './room-do-storage.ts';
-import { attachSfuPeers, clearSfuSessions, registerSfuSession, verifySfuSessionOwner } from './room-sfu-sessions.ts';
+import {
+  applySfuVerifyRateLimit,
+  attachSfuPeers,
+  clearSfuSessions,
+  registerSfuSession,
+  verifySfuSessionOwner,
+} from './room-sfu-sessions.ts';
 
 export { LOBBY_HEARTBEAT_INTERVAL_MS, RoomAlreadyExistsError };
 export type * from './room-do-storage.ts';
@@ -66,6 +73,7 @@ export class RoomDOController {
   private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
   private readonly activeSealBroadcasted = new Set<string>();
+  private readonly sfuSessionRateLog = new Map<number, number[]>();
   private sfuSessions = new Map<string, SfuSessionRecord>();
 
   constructor(opts: RoomDOControllerOptions) {
@@ -89,22 +97,17 @@ export class RoomDOController {
       migrateDoStorage(this.sql, { nowMs: this.nowMsFn });
       this.migrated = true;
     }
-    if (!this.hydrated) {
-      this.hydrated = true;
-      if (this.room === null) {
-        const loaded = loadPersistedRoomState(this.sql, {
-          mutantIgnoreConnectionId: this.mutantIgnoreConnectionId,
-        });
-        if (loaded) {
-          this.room = loaded.room;
-          this.roomName = loaded.roomName;
-          this.gameTitle = loaded.gameTitle;
-          this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
-          this.sfuSessions = loaded.sfuSessions;
-          seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
-        }
-      }
-    }
+    if (this.hydrated) return;
+    this.hydrated = true;
+    if (this.room !== null) return;
+    const loaded = loadPersistedRoomState(this.sql, { mutantIgnoreConnectionId: this.mutantIgnoreConnectionId });
+    if (!loaded) return;
+    this.room = loaded.room;
+    this.roomName = loaded.roomName;
+    this.gameTitle = loaded.gameTitle;
+    this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
+    this.sfuSessions = loaded.sfuSessions;
+    seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
   }
 
   ensureMigrated(): void {
@@ -132,12 +135,10 @@ export class RoomDOController {
     if (!this.room || !att.joined) return;
     if (att.role === 'player' && att.slot !== null) {
       const seat = this.room.seats[att.slot];
-      if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected) {
+      if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected)
         seat.connectionId = att.connectionId;
-      }
-    } else if (att.role === 'spectator' && att.pid) {
+    } else if (att.role === 'spectator' && att.pid)
       this.room.spectators.set(att.pid, { pid: att.pid, connectionId: att.connectionId });
-    }
   }
 
   async allocateRoom(input: AllocateRoomInput): Promise<RoomView> {
@@ -163,7 +164,7 @@ export class RoomDOController {
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.attachments.clear();
     this.activeSealBroadcasted.clear();
-    clearSfuSessions(this.sfuSessions, this.sql);
+    clearSfuSessions(this.sfuSessions, this.sfuSessionRateLog, this.sql);
     await this.commitAndPublish(nowMs, false);
     return this.viewOf(domain);
   }
@@ -186,16 +187,22 @@ export class RoomDOController {
     this.ensureInitialized();
     if (!this.room) return { ok: false, reason: 'Room not found' };
     await this.handleAlarm(nowMs);
-    return evaluateRoomMember(this.room, input);
+    const evaluated = evaluateRoomMember(this.room, input);
+    return applySfuVerifyRateLimit(this.sfuSessions, this.sfuSessionRateLog, evaluated, input, nowMs);
   }
 
-  async registerSfuSession(input: RegisterSfuSessionInput, nowMs: number = this.nowMsFn()): Promise<void> {
+  async registerSfuSession(
+    input: RegisterSfuSessionInput,
+    nowMs: number = this.nowMsFn(),
+  ): Promise<RegisterSfuSessionResult> {
     this.ensureInitialized();
-    registerSfuSession(this.sfuSessions, this.sql, input, nowMs);
-    if (!this.room || this.room.state === 'closed') return;
+    if (!this.room || this.room.state === 'closed') return { ok: false, changed: false, rateLimited: false };
+    const res = registerSfuSession(this.sfuSessions, this.sfuSessionRateLog, this.sql, input, nowMs);
+    if (!res.ok || !res.changed) return res;
     this.room.roomVersion += 1;
-    await this.commitAndPublish(nowMs, false);
+    if (this.sql) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
     this.onBroadcast?.({ type: 'room-view', view: this.viewOf(this.room) });
+    return res;
   }
 
   async verifySfuSessionOwner(
@@ -329,9 +336,8 @@ export class RoomDOController {
     const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
     if (msg.role === 'spectator') {
       const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
-      if (!specJoin.ok) {
+      if (!specJoin.ok)
         return this.err(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
-      }
       this.attachments.set(connectionId, {
         connectionId,
         pid: msg.pid,
@@ -351,14 +357,10 @@ export class RoomDOController {
       this.tokenSigningSecret,
       nowMs,
     );
-    if (!tokenCheck.ok) {
-      return this.err(tokenCheck.code, tokenCheck.message, wakeBroadcasts);
-    }
+    if (!tokenCheck.ok) return this.err(tokenCheck.code, tokenCheck.message, wakeBroadcasts);
 
     const joined = room.joinPlayer(msg.pid, cleanName, connectionId, msg.sfuOnlyPreferred, nowMs);
-    if (!joined.ok || !joined.seat) {
-      return this.err('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
-    }
+    if (!joined.ok || !joined.seat) return this.err('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
 
     const seat = joined.seat;
     this.attachments.set(connectionId, {
@@ -369,6 +371,7 @@ export class RoomDOController {
       seatGeneration: seat.seatGeneration,
       joined: true,
     });
+    const exp = Math.floor(nowMs / 1000) + this.reconnectTokenTtlSec;
     const reconnectToken = await issueReconnectToken(
       {
         kind: 'reconnect',
@@ -376,7 +379,7 @@ export class RoomDOController {
         pid: msg.pid,
         seatGeneration: seat.seatGeneration,
         attemptId: room.attemptId,
-        exp: Math.floor(nowMs / 1000) + this.reconnectTokenTtlSec,
+        exp,
       },
       this.tokenSigningSecret,
     );
