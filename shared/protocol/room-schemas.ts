@@ -1,6 +1,12 @@
 import { z } from '../zod-jitless.ts';
 import { MAX_DELAY, MAX_PLAYERS, WIRE_VERSION } from '../constants.ts';
-import { AttemptIdSchema, FrameSchema, Sha256HexSchema, SlotSchema } from './control-schemas.ts';
+import {
+  AttemptIdSchema,
+  ControlRtcSignalSchema,
+  FrameSchema,
+  Sha256HexSchema,
+  SlotSchema,
+} from './control-schemas.ts';
 
 export const GameModeSchema = z.enum(['rollback', 'lockstep', 'streaming']);
 export type GameMode = z.infer<typeof GameModeSchema>;
@@ -136,6 +142,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
       type: z.literal('leave'),
     })
     .strict(),
+  ControlRtcSignalSchema,
 ]);
 
 export type ClientWsMessage = z.infer<typeof ClientWsMessageSchema>;

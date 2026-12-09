@@ -11,6 +11,7 @@ import {
   collectUnbroadcastedSealRequests,
   collectWakeBroadcasts,
   evaluateRoomMember,
+  evaluateRtcSignalRelay,
   evaluateUploadScope,
   handleRoomDoHttpFetch,
   isSocketConnectionSuperseded,
@@ -248,6 +249,8 @@ export class RoomDOController {
         broadcasts: [...wakeBroadcasts, ...closed.broadcasts],
       };
     }
+
+    if (msg.type === 'rtc-signal') return evaluateRtcSignalRelay(room, att, msg, wakeBroadcasts);
 
     if (msg.type === 'start-attempt') {
       if (!att || !att.joined || att.role !== 'player') {

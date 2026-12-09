@@ -1,6 +1,11 @@
 import { z } from '../../shared/zod-jitless.ts';
 import { WIRE_VERSION } from '../../shared/constants.ts';
-import { AttemptIdSchema, SlotSchema } from '../../shared/protocol/control-schemas.ts';
+import {
+  AttemptIdSchema,
+  ControlRtcSignalSchema,
+  SlotSchema,
+  type ControlRtcSignal,
+} from '../../shared/protocol/control-schemas.ts';
 import {
   ClientWsMessageSchema,
   RoomViewSchema,
@@ -106,6 +111,13 @@ export const ServerWsMessageSchema = z.discriminatedUnion('type', [
       ignoredStale: z.boolean(),
     })
     .strict(),
+  ControlRtcSignalSchema,
+  z
+    .object({
+      type: z.literal('rtc-signal-ack'),
+      accepted: z.boolean(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal('error'),
@@ -176,6 +188,7 @@ export interface RoomWsClientOptions {
  */
 export class RoomWsClient {
   private readonly opts: RoomWsClientOptions;
+  private readonly rtcSignalHandlers = new Set<(fromSlot: number, msg: ControlRtcSignal) => void>();
   private ws: MinimalWebSocket | null = null;
   private reconnectToken: string | null = null;
   private lastRoomVersion = -1;
@@ -224,11 +237,23 @@ export class RoomWsClient {
     return this.send({ type: 'leave' });
   }
 
+  sendRtcSignal(msg: ControlRtcSignal): boolean {
+    return this.send(ControlRtcSignalSchema.parse(msg));
+  }
+
+  onRtcSignal(handler: (fromSlot: number, msg: ControlRtcSignal) => void): () => void {
+    this.rtcSignalHandlers.add(handler);
+    return () => {
+      this.rtcSignalHandlers.delete(handler);
+    };
+  }
+
   close(): void {
     this.closedByClient = true;
     this.socketGen += 1;
     this.clearTimers();
     this.reconnectStartedAtMs = null;
+    this.rtcSignalHandlers.clear();
     this.detachAndCloseSocket(this.ws, 'client-close');
   }
 
@@ -246,9 +271,13 @@ export class RoomWsClient {
           deadlineMs: msg.deadlineAtMs,
         });
         return;
+      case 'rtc-signal':
+        for (const h of this.rtcSignalHandlers) h(msg.fromSlot, msg);
+        return;
       case 'error':
         this.opts.onError?.(msg.code, msg.message);
         return;
+      case 'rtc-signal-ack':
       case 'seal-finalized':
       case 'seal-report-ack':
       case 'match-result-status':

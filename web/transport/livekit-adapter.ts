@@ -3,6 +3,7 @@ import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import type { SfuConnectionState, SfuDiagnostics, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 
 export const LIVEKIT_TOPIC_INPUTS = 'inputs';
 export const LIVEKIT_TOPIC_CONTROL = 'control';
@@ -24,6 +25,24 @@ const ControlEnvelopeSchema = z
 export interface LiveKitPublishOptions {
   readonly reliable: boolean;
   readonly topic: string;
+  readonly destinationIdentities?: readonly string[];
+}
+
+function extractLiveKitIdentityPrefix(token: string): string | null {
+  const rawPayload = token.split('.')[1];
+  if (!rawPayload) return null;
+  try {
+    const b64 = rawPayload.replaceAll('-', '+').replaceAll('_', '/');
+    const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+    const parsed: unknown = JSON.parse(globalThis.atob(padded));
+    if (typeof parsed !== 'object' || parsed === null || !('sub' in parsed) || typeof parsed.sub !== 'string') {
+      return null;
+    }
+    const match = /^([A-Za-z0-9]{3,16}:\d+):[0-3]:(?:player|spectator)$/.exec(parsed.sub);
+    return match ? `${match[1]}:` : null;
+  } catch {
+    return null;
+  }
 }
 
 export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined) => void;
@@ -61,10 +80,15 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
           await room.disconnect();
         },
         async publishData(payload: Uint8Array<ArrayBuffer>, options: LiveKitPublishOptions): Promise<void> {
-          await room.localParticipant.publishData(payload, {
-            reliable: options.reliable,
-            topic: options.topic,
-          });
+          const publishOpts =
+            options.destinationIdentities && options.destinationIdentities.length > 0
+              ? {
+                  reliable: options.reliable,
+                  topic: options.topic,
+                  destinationIdentities: [...options.destinationIdentities],
+                }
+              : { reliable: options.reliable, topic: options.topic };
+          await room.localParticipant.publishData(payload, publishOpts);
         },
         onDataReceived(handler: LiveKitDataHandler): () => void {
           const listener = (
@@ -129,12 +153,15 @@ export class LiveKitAdapter implements SfuTransportAdapter {
 
   private state: SfuConnectionState = 'disconnected';
   private sessionId: string | null = null;
+  private identityPrefix: string | null = null;
   private room: LiveKitRoomLike | null = null;
   private unsubscribers: Array<() => void> = [];
   private connectGeneration = 0;
   private bytesSent = 0;
   private bytesReceived = 0;
   private nextChunkMsgId = 1;
+  private controlInFlightBytes = 0;
+  private readonly controlLowHandlers = new Set<() => void>();
   private readonly pendingControlChunks = new Map<
     string,
     { readonly total: number; readonly parts: Map<number, Uint8Array>; readonly createdAt: number }
@@ -156,6 +183,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     const gen = ++this.connectGeneration;
     this.state = 'connecting';
     this.sessionId = credentials.sessionId;
+    this.identityPrefix = extractLiveKitIdentityPrefix(credentials.token);
 
     let room: LiveKitRoomLike | null = null;
     try {
@@ -206,7 +234,22 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   disconnect(): void {
     this.connectGeneration += 1;
     this.teardownRoom();
+    this.controlInFlightBytes = 0;
+    this.controlLowHandlers.clear();
     this.state = 'closed';
+  }
+
+  /** Bytes of reliable control data handed to LiveKit whose `publishData` has not settled yet. */
+  getControlBufferedAmount(): number {
+    return this.controlInFlightBytes;
+  }
+
+  /** Fires whenever in-flight control bytes settle at or below the low-water mark (`DEFAULT_LOW_WATER_BYTES`). */
+  onControlBufferLow(handler: () => void): () => void {
+    this.controlLowHandlers.add(handler);
+    return () => {
+      this.controlLowHandlers.delete(handler);
+    };
   }
 
   getState(): SfuConnectionState {
@@ -238,17 +281,23 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     });
   }
 
-  sendControl(message: ControlMessage, _targetSlot?: number): void {
+  sendControl(message: ControlMessage, targetSlot?: number): void {
     if (!this.room || this.state !== 'connected') return;
     const validated = ControlMessageSchema.parse(message);
+    const effectiveSlot = targetSlot ?? (validated.type === 'rtc-signal' ? validated.targetSlot : undefined);
+    if (validated.type === 'rtc-signal' && (this.identityPrefix === null || effectiveSlot === undefined)) {
+      return;
+    }
+    const destinationIdentities =
+      effectiveSlot !== undefined && this.identityPrefix !== null
+        ? [`${this.identityPrefix}${effectiveSlot}:player`]
+        : undefined;
     const encodedRaw = this.encoder.encode(JSON.stringify({ fromSlot: this.localSlot, message: validated }));
     if (encodedRaw.byteLength <= LIVEKIT_CONTROL_CHUNK_BYTES) {
       const encoded = new Uint8Array(new ArrayBuffer(encodedRaw.byteLength));
       encoded.set(encodedRaw);
       this.bytesSent += encoded.byteLength;
-      void this.room.publishData(encoded, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
-        // Ignore transient send errors when room disconnects mid-send.
-      });
+      this.publishControl(this.room, encoded, destinationIdentities);
       return;
     }
 
@@ -271,10 +320,31 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       frame[7] = totalChunks & 0xff;
       frame.set(encodedRaw.subarray(start, end), CHUNK_HEADER_BYTES);
       this.bytesSent += frame.byteLength;
-      void this.room.publishData(frame, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
-        // Ignore transient send errors when room disconnects mid-send.
-      });
+      this.publishControl(this.room, frame, destinationIdentities);
     }
+  }
+
+  private publishControl(
+    room: LiveKitRoomLike,
+    frame: Uint8Array<ArrayBuffer>,
+    destinationIdentities?: readonly string[],
+  ): void {
+    const size = frame.byteLength;
+    this.controlInFlightBytes += size;
+    const publishOpts: LiveKitPublishOptions =
+      destinationIdentities && destinationIdentities.length > 0
+        ? { reliable: true, topic: LIVEKIT_TOPIC_CONTROL, destinationIdentities }
+        : { reliable: true, topic: LIVEKIT_TOPIC_CONTROL };
+    void room
+      .publishData(frame, publishOpts)
+      .catch(() => {
+        // Ignore transient send errors when room disconnects mid-send.
+      })
+      .finally(() => {
+        this.controlInFlightBytes = Math.max(0, this.controlInFlightBytes - size);
+        if (this.controlInFlightBytes > DEFAULT_LOW_WATER_BYTES) return;
+        for (const h of [...this.controlLowHandlers]) h();
+      });
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
@@ -313,6 +383,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   }
 
   private teardownRoom(): void {
+    this.identityPrefix = null;
     this.pendingControlChunks.clear();
     const unsubs = this.unsubscribers;
     this.unsubscribers = [];

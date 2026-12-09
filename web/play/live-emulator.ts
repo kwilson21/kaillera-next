@@ -1,7 +1,7 @@
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { decodeInputPacket, encodeInputPacket } from '../../shared/protocol/wire-codec.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
-import type { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
+import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { createAudioGraph } from './audio-graph.ts';
@@ -29,7 +29,7 @@ export interface LiveEmulatorOptions {
   readonly inputSab: SharedArrayBuffer;
   readonly audioSab: SharedArrayBuffer;
   readonly controller: PlaySessionController;
-  readonly transport: DeferredSfuTransport;
+  readonly transport: TransportAdapter;
   readonly roomId: string;
   readonly soloRequested: boolean;
   readonly onStatus: (message: string) => void;

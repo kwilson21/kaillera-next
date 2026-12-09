@@ -141,6 +141,7 @@ export class RoomDO {
     }
     const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
     for (const event of outcome.broadcasts) this.broadcastRaw(sockets, JSON.stringify(event));
+    for (const u of outcome.unicasts ?? []) this.unicastRaw(sockets, u.connectionId, JSON.stringify(u.payload));
   }
 
   async webSocketClose(ws: WorkerWebSocketLike, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
@@ -168,6 +169,17 @@ export class RoomDO {
         sock.send(payload);
       } catch {
         // Ignore already-closed hibernated socket (e.g. 1012 restart)
+      }
+    }
+  }
+
+  private unicastRaw(sockets: readonly WorkerWebSocketLike[], connectionId: string, payload: string): void {
+    for (const sock of sockets) {
+      if (sock.deserializeAttachment?.()?.connectionId !== connectionId) continue;
+      try {
+        sock.send(payload);
+      } catch {
+        // Ignore already-closed hibernated socket
       }
     }
   }

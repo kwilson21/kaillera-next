@@ -1,4 +1,4 @@
-import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import {
   CfEstablishResponseSchema,
@@ -371,8 +371,10 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   sendControl(message: ControlMessage, _targetSlot?: number): void {
+    const validated = ControlMessageSchema.parse(message);
+    if (validated.type === 'rtc-signal') return;
     if (!this.controlDc || this.controlDc.readyState !== 'open') return;
-    const raw = JSON.stringify({ fromSlot: this.localSlot, message });
+    const raw = JSON.stringify({ fromSlot: this.localSlot, message: validated });
     this.controlDc.send(raw);
     this.bytesSent += raw.length;
   }
@@ -471,6 +473,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     const parsed = parseControlPayload(data);
     if (!parsed) return;
     if (fallbackSlot !== undefined && parsed.fromSlot !== fallbackSlot) return;
+    if (parsed.message.type === 'rtc-signal') return;
     this.bytesReceived += parsed.length;
     const fromSlot = fallbackSlot ?? parsed.fromSlot;
     for (const handler of this.controlHandlers) handler(fromSlot, parsed.message);
