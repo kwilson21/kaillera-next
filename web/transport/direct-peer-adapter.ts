@@ -26,7 +26,7 @@ export const DIRECT_DISCONNECT_GRACE_MS = 1_500;
 export class DirectPeerAdapter implements TransportAdapter {
   readonly localSlot: number;
   readonly remoteSlot: number;
-  private readonly iceServers: readonly RTCIceServer[];
+  private iceServers: readonly RTCIceServer[];
   private readonly createPcFn: (iceServers: readonly RTCIceServer[]) => DirectPeerConnectionLike;
   private readonly nowMsFn: () => number;
   private readonly onSignalFn: ((probeGeneration: number, signal: RtcSignalPayload) => void) | undefined;
@@ -250,6 +250,16 @@ export class DirectPeerAdapter implements TransportAdapter {
     this.teardownProbe();
     this.inputHandlers.clear();
     this.controlHandlers.clear();
+  }
+
+  /** Stores refreshed ICE servers for future probes and applies them in place to a live peer connection. */
+  updateIceServers(iceServers: readonly RTCIceServer[]): void {
+    this.iceServers = iceServers;
+    try {
+      this.pc?.setConfiguration?.({ iceServers: [...iceServers] });
+    } catch {
+      // Ignore browsers that reject an in-place configuration change; the next probe uses the stored servers.
+    }
   }
 
   private bindInputsChannel(dc: DirectDataChannelLike, probeGeneration: number, op: number): void {

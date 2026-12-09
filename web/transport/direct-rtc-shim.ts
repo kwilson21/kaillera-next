@@ -64,6 +64,7 @@ export interface DirectPeerConnectionLike {
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
   addIceCandidate(candidate: DirectIceCandidateInit): Promise<void>;
   getStats(): Promise<{ values(): Iterable<DirectStatsEntry> }>;
+  setConfiguration?(config: { readonly iceServers: RTCIceServer[] }): void;
   close(): void;
 }
 
@@ -133,6 +134,7 @@ export function createDefaultPeerConnection(iceServers: readonly RTCIceServer[])
     setRemoteDescription: (d) => pc.setRemoteDescription(d),
     addIceCandidate: (c) => pc.addIceCandidate(c),
     getStats: () => pc.getStats(),
+    setConfiguration: (config) => pc.setConfiguration(config),
     close: () => pc.close(),
   };
   pc.onicecandidate = (ev) => wrapped.onicecandidate?.({ candidate: ev.candidate });

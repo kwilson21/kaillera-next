@@ -4,7 +4,7 @@ import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
 import { DeferredSfuTransport, DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
 import type { ControlTransferManager } from '../transport/control-transfer-manager.ts';
-import { extractIceServers, type RoomTransportCoordinator } from '../transport/room-transport-coordinator.ts';
+import type { RoomTransportCoordinator } from '../transport/room-transport-coordinator.ts';
 import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
@@ -21,7 +21,6 @@ import { mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
-import { createTurnIceRefresher } from './turn-ice-refresher.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
 import { mountPlayTransport } from './transport-runtime.ts';
@@ -113,16 +112,15 @@ export async function mountPlayV2Dom(
   const audioSab = createAudioRingSab(8192);
   const audioRing = new SabAudioRing(audioSab);
   const transport = new DeferredSfuTransport();
-  const playTransport = mountPlayTransport(transport);
-  const { coordinator, transfers } = playTransport;
-  const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
-  const turnIceRefresher = createTurnIceRefresher({
+  const playTransport = mountPlayTransport({
+    sfu: transport,
     fetchImpl,
     roomId: launch.roomId,
     localPid: launch.pid,
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
-    onIceServers: (servers) => transport.updateIceServers(servers),
   });
+  const { coordinator, transfers } = playTransport;
+  const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
 
   let audioMuted = false;
   let connectedSlot: number | null = null;
@@ -164,10 +162,7 @@ export async function mountPlayV2Dom(
     if (assignedSlot === null || assignedSlot === connectedSlot) return;
 
     const reconnectToken = wsClientRef?.getReconnectToken() ?? null;
-    if (mySeat && !reconnectToken) {
-      // Wait for authenticated RoomDO `joined` reply carrying HMAC reconnectToken.
-      return;
-    }
+    if (mySeat && !reconnectToken) return; // wait for the RoomDO `joined` reply carrying the HMAC reconnectToken
     const now = Date.now();
     if (lastSfuAttempt && lastSfuAttempt.slot === assignedSlot && now - lastSfuAttempt.atMs < 2_000) return;
     lastSfuAttempt = { slot: assignedSlot, atMs: now };
@@ -190,7 +185,7 @@ export async function mountPlayV2Dom(
                 timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
               },
         );
-        turnIceRefresher.noteInitialIceServers(view.attemptId, rawCreds.iceServers, rawCreds.iceServersTtlSec);
+        playTransport.turnIce.noteInitialIceServers(view.attemptId, rawCreds.iceServers, rawCreds.iceServersTtlSec);
         const creds =
           rawCreds.provider === 'cloudflare-realtime' && reconnectToken
             ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
@@ -198,15 +193,12 @@ export async function mountPlayV2Dom(
         const connected = await transport.attachAndConnect(
           assignedSlot,
           creds,
-          async (provider, slot) => {
-            const adapter = await createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg));
-            coordinator.attachSfuAdapter(adapter);
-            return adapter;
-          },
+          (provider, slot) =>
+            playTransport.track(createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg))),
           DEFAULT_SFU_ATTACH_TIMEOUT_MS,
         );
         if (connected) {
-          coordinator.onSfuConnected(extractIceServers(creds));
+          playTransport.onSfuConnected(creds);
           viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
         }
       } catch (err) {
@@ -231,13 +223,12 @@ export async function mountPlayV2Dom(
       connectGuards.clearWsReconnectTimer();
       connectGuards.syncOwnerGrace(view);
       viewModel?.applyRoomView(view);
-      coordinator.syncRoomView(view, launch.pid);
-      transfers.syncRoomView(view);
+      playTransport.syncRoomView(view);
       liveEmulator?.applyRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
       ensureSfuConnected(view);
-      turnIceRefresher.syncRoomView(view);
+      playTransport.turnIce.syncRoomView(view);
       if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
     },
     onSealRequest: (req) => {
@@ -470,7 +461,6 @@ export async function mountPlayV2Dom(
     saveMatchCheckpoint,
     showFatalError: enterFatalError,
     dispose() {
-      turnIceRefresher.dispose();
       connectGuards.dispose();
       playTransport.dispose();
       globalThis.removeEventListener('blur', onBlur);

@@ -5,7 +5,7 @@ import type { TransportAdapter, TransportPath } from '../netcode/transport-iface
 import { DirectPathController } from './direct-path-controller.ts';
 import type { DirectPathControllerOptions, DirectPeerConnectionLike } from './direct-rtc-shim.ts';
 import { isDirectPolicyEligible, type PeerConnectionState, type PeerPolicy } from './peer-connection-machine.ts';
-import type { SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import type { IceServerConfig, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
 
 /** Structural ICE server shape (no DOM `RTCIceServer` dependency, so SFU grants can forward it as plain data). */
 export interface IceServerLike {
@@ -29,6 +29,8 @@ const IceServerSchema = z.object({
 /** The SFU transport the coordinator wraps (`DeferredSfuTransport` satisfies this structurally). */
 export interface CoordinatedSfu extends TransportAdapter {
   isConnected(): boolean;
+  /** Optional hook (`DeferredSfuTransport`) that applies refreshed ICE servers to the SFU peer connection. */
+  updateIceServers?(iceServers: readonly IceServerConfig[]): Promise<boolean> | boolean | void;
 }
 
 export interface DirectPlan {
@@ -97,6 +99,20 @@ const toRtcIceServers = (servers: readonly IceServerLike[]): RTCIceServer[] =>
   });
 
 type BufferAdapter = SfuTransportAdapter | SfuControlBufferSource;
+
+const sameUrls = (a: IceServerLike['urls'], b: IceServerLike['urls']): boolean =>
+  JSON.stringify(typeof a === 'string' ? [a] : a) === JSON.stringify(typeof b === 'string' ? [b] : b);
+
+/** Deterministic, order-sensitive equality so an identical refresh never disturbs an active probe. */
+export function sameIceServers(a: readonly IceServerLike[], b: readonly IceServerLike[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((s, i) => {
+      const t = b[i];
+      return t !== undefined && sameUrls(s.urls, t.urls) && s.username === t.username && s.credential === t.credential;
+    })
+  );
+}
 
 function readBufferedAmount(adapter: BufferAdapter | null): number {
   if (!adapter || !('getControlBufferedAmount' in adapter)) return 0;
@@ -200,6 +216,22 @@ export class RoomTransportCoordinator implements TransportAdapter {
 
   onSfuDisconnected(): void {
     this.dropController();
+  }
+
+  /**
+   * Applies refreshed (e.g. TURN) ICE servers: a live direct path is updated in place, while a probing or fallen-back
+   * controller is rebuilt so the next probe uses the new servers. Identical servers are a no-op.
+   */
+  updateIceServers(servers: readonly IceServerLike[], nowMs: number = this.nowMsFn()): void {
+    if (this.closed || sameIceServers(this.iceServers, servers)) return;
+    this.iceServers = servers;
+    if (!this.controller) return;
+    if (this.controller.getState().phase === 'direct-connected') {
+      this.controller.updateIceServers(toRtcIceServers(servers));
+      return;
+    }
+    this.dropController();
+    this.reconcile(nowMs);
   }
 
   onNetworkChanged(nowMs: number = this.nowMsFn()): void {

@@ -155,6 +155,11 @@ export class DirectPathController {
     return rtt;
   }
 
+  /** Applies refreshed ICE servers to the live direct peer connection and to future probes. */
+  updateIceServers(iceServers: readonly RTCIceServer[]): void {
+    if (!this.closed) this.direct.updateIceServers(iceServers);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

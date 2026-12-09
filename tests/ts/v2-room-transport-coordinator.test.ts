@@ -16,6 +16,7 @@ import type {
   DirectStatsEntry,
 } from '../../web/transport/direct-peer-adapter.ts';
 import { DEFAULT_LOW_WATER_BYTES, computeSha256Hex } from '../../web/transport/resumable-transfer.ts';
+import { CfRealtimeAdapter } from '../../web/transport/cf-realtime-adapter.ts';
 import {
   LiveKitAdapter,
   type LiveKitDataHandler,
@@ -25,8 +26,10 @@ import {
 import {
   extractIceServers,
   planDirectPath,
+  sameIceServers,
   RoomTransportCoordinator,
   type CoordinatedSfu,
+  type IceServerLike,
 } from '../../web/transport/room-transport-coordinator.ts';
 
 interface SeatSpec {
@@ -165,6 +168,9 @@ class FakePc implements DirectPeerConnectionLike {
   createdDc: FakeDc | null = null;
   closed = false;
   statsRttSec = 0.012;
+  readonly configs: Array<readonly RTCIceServer[]> = [];
+  setConfiguration = (config: { readonly iceServers: RTCIceServer[] }): void =>
+    void this.configs.push(config.iceServers);
   createDataChannel = (label: string) => (this.createdDc = new FakeDc(label));
   createOffer = async () => ({ type: 'offer' as const, sdp: 'v=0-offer' });
   createAnswer = async () => ({ type: 'answer' as const, sdp: 'v=0-answer' });
@@ -793,5 +799,78 @@ describe('LiveKitAdapter control buffering (Stage 2 S7)', () => {
     await flush();
     assert.equal(adapter.getControlBufferedAmount(), 0);
     assert.equal(fired, before + 0, 'handlers are cleared on close(): no events after disconnect');
+  });
+});
+
+describe('RoomTransportCoordinator ICE refresh (Stage 2 S7)', () => {
+  const turnA: IceServerLike[] = [{ urls: ['turn:a.example:3478?transport=udp'], username: 'u', credential: 'c' }];
+  const turnB: IceServerLike[] = [{ urls: 'turns:b.example:5349', username: 'u2', credential: 'c2' }];
+
+  it('sameIceServers is deterministic and order/credential sensitive', () => {
+    assert.equal(sameIceServers([], []), true);
+    assert.equal(sameIceServers(turnA, [{ ...turnA[0]! }]), true);
+    assert.equal(sameIceServers([{ urls: 'stun:s' }], [{ urls: ['stun:s'] }]), true);
+    assert.equal(sameIceServers(turnA, turnB), false);
+    assert.equal(sameIceServers(turnA, [{ ...turnA[0]!, credential: 'other' }]), false);
+    assert.equal(sameIceServers(turnA, []), false);
+  });
+
+  it('is a no-op when unchanged and re-probes with the new servers while probing', () => {
+    const clock = { ms: 1_000 };
+    const p = makePeer(0, clock);
+    p.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
+    assert.equal(p.pcs.length, 1);
+    p.coord.updateIceServers([], clock.ms);
+    assert.deepEqual([p.pcs.length, p.pcs[0]!.closed], [1, false], 'identical servers never disturb the probe');
+    p.coord.updateIceServers(turnA, clock.ms);
+    assert.deepEqual([p.pcs.length, p.pcs[0]!.closed], [2, true], 'probing: rebuilt with the refreshed servers');
+    assert.deepEqual(p.iceArgs.at(-1), [
+      { urls: ['turn:a.example:3478?transport=udp'], username: 'u', credential: 'c' },
+    ]);
+    assert.deepEqual(p.coord.getAdapterIceServers(), turnA);
+    p.coord.updateIceServers([{ ...turnA[0]! }], clock.ms);
+    assert.equal(p.pcs.length, 2, 'structurally equal refresh is a no-op');
+  });
+
+  it('applies in place (setConfiguration) without dropping a live direct path', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    await promote(a, b, makeView([P0, P1]), clock);
+    assert.equal(a.coord.getActivePath(), 'direct-1v1');
+    a.coord.updateIceServers(turnA, clock.ms);
+    assert.deepEqual([a.pcs.length, a.pcs[0]!.closed, a.coord.getActivePath()], [1, false, 'direct-1v1']);
+    assert.deepEqual(a.pcs[0]!.configs, [
+      [{ urls: ['turn:a.example:3478?transport=udp'], username: 'u', credential: 'c' }],
+    ]);
+    assert.equal(a.coord.getDirectState()?.phase, 'direct-connected');
+  });
+
+  it('re-probes with the new servers after a fallback to the SFU', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    await promote(a, b, makeView([P0, P1]), clock);
+    a.coord.onNetworkChanged(clock.ms + 1);
+    assert.equal(a.coord.getDirectState()?.phase, 'sfu-connected');
+    a.coord.updateIceServers(turnB, clock.ms + 2);
+    assert.deepEqual([a.pcs.length, a.coord.getDirectState()?.phase], [2, 'direct-probing']);
+    assert.deepEqual(a.iceArgs.at(-1), [{ urls: 'turns:b.example:5349', username: 'u2', credential: 'c2' }]);
+  });
+
+  it('detects a real CfRealtimeAdapter as a monitored control buffer', () => {
+    const clock = { ms: 1_000 };
+    const coord = makePeer(0, clock).coord;
+    const adapter = new CfRealtimeAdapter({ localSlot: 0, fetchImpl: async () => new Response('nf', { status: 404 }) });
+    let subscriptions = 0;
+    const subscribe = adapter.onControlBufferLow.bind(adapter);
+    adapter.onControlBufferLow = (h) => {
+      subscriptions += 1;
+      return subscribe(h);
+    };
+    assert.equal(coord.hasControlBufferMonitor(), false);
+    coord.attachSfuAdapter(adapter);
+    assert.equal(coord.hasControlBufferMonitor(), true);
+    assert.equal(coord.getControlBufferedAmount(), adapter.getControlBufferedAmount());
+    assert.equal(subscriptions, 1, 'coordinator subscribed to the adapter low-water event');
+    adapter.close();
   });
 });

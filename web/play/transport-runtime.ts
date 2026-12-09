@@ -1,6 +1,12 @@
-import type { CoordinatedSfu } from '../transport/room-transport-coordinator.ts';
-import { RoomTransportCoordinator } from '../transport/room-transport-coordinator.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { ControlTransferManager } from '../transport/control-transfer-manager.ts';
+import type { SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import {
+  extractIceServers,
+  RoomTransportCoordinator,
+  type CoordinatedSfu,
+} from '../transport/room-transport-coordinator.ts';
+import { createTurnIceRefresher, type TurnIceRefresher } from './turn-ice-refresher.ts';
 
 export const TRANSPORT_RUNTIME_INTERVAL_MS = 1_000;
 
@@ -56,23 +62,61 @@ export function createPlayTransportRuntime(opts: PlayTransportRuntimeOptions): P
   };
 }
 
+export interface MountPlayTransportOptions {
+  readonly sfu: CoordinatedSfu;
+  readonly fetchImpl: typeof fetch;
+  readonly roomId: string;
+  readonly localPid: string;
+  readonly getReconnectToken: () => string | null;
+}
+
 export interface MountedPlayTransport {
   readonly coordinator: RoomTransportCoordinator;
   readonly transfers: ControlTransferManager;
   readonly runtime: PlayTransportRuntime;
+  readonly turnIce: TurnIceRefresher;
+  /** Syncs the direct-path coordinator and transfer manager (the TURN refresher is synced separately). */
+  syncRoomView(view: RoomView): void;
+  /** Binds the SFU adapter once it exists so control `bufferedAmount` / low-water events are monitored. */
+  track(adapter: Promise<SfuTransportAdapter>): Promise<SfuTransportAdapter>;
+  onSfuConnected(creds: Parameters<typeof extractIceServers>[0]): void;
   dispose(): void;
 }
 
-/** Composes coordinator + transfer manager + runtime over the deferred SFU transport. */
-export function mountPlayTransport(sfu: CoordinatedSfu): MountedPlayTransport {
-  const coordinator = new RoomTransportCoordinator({ sfu });
+/** Composes coordinator + transfer manager + runtime + TURN ICE refresh over the deferred SFU transport. */
+export function mountPlayTransport(opts: MountPlayTransportOptions): MountedPlayTransport {
+  const coordinator = new RoomTransportCoordinator({ sfu: opts.sfu });
   const transfers = new ControlTransferManager({ transport: coordinator, buffer: coordinator });
   const runtime = createPlayTransportRuntime({ coordinator, transfers });
+  const turnIce = createTurnIceRefresher({
+    fetchImpl: opts.fetchImpl,
+    roomId: opts.roomId,
+    localPid: opts.localPid,
+    getReconnectToken: opts.getReconnectToken,
+    onIceServers: (servers) => {
+      coordinator.updateIceServers(servers);
+      return opts.sfu.updateIceServers?.(servers);
+    },
+  });
   return {
     coordinator,
     transfers,
     runtime,
+    turnIce,
+    syncRoomView(view): void {
+      coordinator.syncRoomView(view, opts.localPid);
+      transfers.syncRoomView(view);
+    },
+    async track(adapter): Promise<SfuTransportAdapter> {
+      const ready = await adapter;
+      coordinator.attachSfuAdapter(ready);
+      return ready;
+    },
+    onSfuConnected(creds): void {
+      coordinator.onSfuConnected(extractIceServers(creds));
+    },
     dispose(): void {
+      turnIce.dispose();
       runtime.dispose();
       transfers.dispose();
     },
