@@ -3,6 +3,7 @@ import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import type { SfuConnectionState, SfuDiagnostics, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 
 export const LIVEKIT_TOPIC_INPUTS = 'inputs';
 export const LIVEKIT_TOPIC_CONTROL = 'control';
@@ -135,6 +136,8 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private bytesSent = 0;
   private bytesReceived = 0;
   private nextChunkMsgId = 1;
+  private controlInFlightBytes = 0;
+  private readonly controlLowHandlers = new Set<() => void>();
   private readonly pendingControlChunks = new Map<
     string,
     { readonly total: number; readonly parts: Map<number, Uint8Array>; readonly createdAt: number }
@@ -206,7 +209,22 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   disconnect(): void {
     this.connectGeneration += 1;
     this.teardownRoom();
+    this.controlInFlightBytes = 0;
+    this.controlLowHandlers.clear();
     this.state = 'closed';
+  }
+
+  /** Bytes of reliable control data handed to LiveKit whose `publishData` has not settled yet. */
+  getControlBufferedAmount(): number {
+    return this.controlInFlightBytes;
+  }
+
+  /** Fires whenever in-flight control bytes settle at or below the low-water mark (`DEFAULT_LOW_WATER_BYTES`). */
+  onControlBufferLow(handler: () => void): () => void {
+    this.controlLowHandlers.add(handler);
+    return () => {
+      this.controlLowHandlers.delete(handler);
+    };
   }
 
   getState(): SfuConnectionState {
@@ -246,9 +264,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       const encoded = new Uint8Array(new ArrayBuffer(encodedRaw.byteLength));
       encoded.set(encodedRaw);
       this.bytesSent += encoded.byteLength;
-      void this.room.publishData(encoded, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
-        // Ignore transient send errors when room disconnects mid-send.
-      });
+      this.publishControl(this.room, encoded);
       return;
     }
 
@@ -271,10 +287,23 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       frame[7] = totalChunks & 0xff;
       frame.set(encodedRaw.subarray(start, end), CHUNK_HEADER_BYTES);
       this.bytesSent += frame.byteLength;
-      void this.room.publishData(frame, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL }).catch(() => {
-        // Ignore transient send errors when room disconnects mid-send.
-      });
+      this.publishControl(this.room, frame);
     }
+  }
+
+  private publishControl(room: LiveKitRoomLike, frame: Uint8Array<ArrayBuffer>): void {
+    const size = frame.byteLength;
+    this.controlInFlightBytes += size;
+    void room
+      .publishData(frame, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL })
+      .catch(() => {
+        // Ignore transient send errors when room disconnects mid-send.
+      })
+      .finally(() => {
+        this.controlInFlightBytes = Math.max(0, this.controlInFlightBytes - size);
+        if (this.controlInFlightBytes > DEFAULT_LOW_WATER_BYTES) return;
+        for (const h of [...this.controlLowHandlers]) h();
+      });
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {

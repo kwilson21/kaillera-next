@@ -254,6 +254,18 @@ export class RoomTransportCoordinator implements TransportAdapter {
     return readBufferedAmount(this.bufferSource);
   }
 
+  /** `true` when the attached SFU adapter exposes both a real `bufferedAmount` read and a low-water event. */
+  hasControlBufferMonitor(): boolean {
+    const a = this.bufferSource;
+    return (
+      a !== null &&
+      'getControlBufferedAmount' in a &&
+      typeof a.getControlBufferedAmount === 'function' &&
+      'onControlBufferLow' in a &&
+      typeof a.onControlBufferLow === 'function'
+    );
+  }
+
   onControlBufferLow(handler: () => void): () => void {
     this.lowHandlers.add(handler);
     return () => void this.lowHandlers.delete(handler);

@@ -1,9 +1,17 @@
-import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
+import {
+  DEFAULT_UNMONITORED_BURST_BYTES,
+  transferCancelReason,
+  type ControlBufferPort,
+  type PendingSend,
+  type TransferEvent,
+} from './control-transfer-policy.ts';
 import {
   computeSha256Hex,
   DEFAULT_HIGH_WATER_BYTES,
+  DEFAULT_TRANSFER_CHUNK_BYTES,
   DEFAULT_TRANSFER_STALL_DEADLINE_MS,
   ResumableTransferReceiver,
   ResumableTransferSender,
@@ -12,25 +20,8 @@ import {
   type TransferCancelReason,
 } from './resumable-transfer.ts';
 
-export { DEFAULT_TRANSFER_STALL_DEADLINE_MS };
-
-/** Structural control-channel backpressure port (`RoomTransportCoordinator` satisfies it). */
-export interface ControlBufferPort {
-  getControlBufferedAmount(): number;
-  onControlBufferLow(handler: () => void): () => void;
-}
-
-export type TransferEvent =
-  | { readonly type: 'received'; readonly transferId: string; readonly fromSlot: number; readonly payload: Uint8Array }
-  | { readonly type: 'sent'; readonly transferId: string; readonly recipientSlot: number }
-  | { readonly type: 'hash-mismatch'; readonly transferId: string; readonly fromSlot: number }
-  | {
-      readonly type: 'cancelled';
-      readonly role: 'sender' | 'receiver';
-      readonly transferId: string;
-      readonly reason: TransferCancelReason;
-      readonly remote: boolean;
-    };
+export { DEFAULT_TRANSFER_STALL_DEADLINE_MS, DEFAULT_UNMONITORED_BURST_BYTES, transferCancelReason };
+export type { ControlBufferPort, TransferEvent };
 
 export interface ControlTransferManagerOptions {
   readonly transport: TransportAdapter;
@@ -45,6 +36,11 @@ interface SendRec {
   readonly sender: ResumableTransferSender;
   readonly romSha256: string | null;
   lastProgressAtMs: number;
+  /** Bytes enqueued during the current unmonitored `pumpOne` (bounded pacing). */
+  burstBytes: number;
+  /** Set once local enqueue hit 100%: the sender is retained (resumable) until confirmed or expired. */
+  completedAtMs: number | null;
+  sentEmitted: boolean;
 }
 
 interface RecvRec {
@@ -52,22 +48,6 @@ interface RecvRec {
   readonly senderSlot: number;
   readonly attemptId: number;
   readonly romSha256: string | null;
-}
-
-/**
- * Pure cancel policy for an in-flight transfer against the latest authoritative `RoomView`:
- * attempt change -> `attempt-closed`, ROM change -> `rom-changed`, peer seat freed/sealed -> `recipient-departed`.
- */
-export function transferCancelReason(
-  view: RoomView,
-  attemptId: number,
-  romSha256: string | null,
-  peerSlot: number,
-): TransferCancelReason | null {
-  if (view.attemptId !== attemptId) return 'attempt-closed';
-  if (romSha256 !== null && view.romSha256 !== romSha256) return 'rom-changed';
-  const seat = view.seats.find((s) => s.slot === peerSlot);
-  return !seat || seat.pid === null || seat.sealedAtFrame !== null ? 'recipient-departed' : null;
 }
 
 /**
@@ -80,6 +60,7 @@ export class ControlTransferManager {
   private readonly nowMsFn: () => number;
   private readonly stallMs: number;
   private readonly senders = new Map<string, SendRec>();
+  private readonly pendingSends = new Map<string, PendingSend>();
   private readonly receivers = new Map<string, RecvRec>();
   private readonly unsubs: Array<() => void>;
   private view: RoomView | null = null;
@@ -103,24 +84,70 @@ export class ControlTransferManager {
     readonly attemptId?: number;
   }): Promise<SenderProgress> {
     if (this.disposed) throw new Error('ControlTransferManager disposed');
-    if (this.senders.has(opts.transferId)) throw new Error(`Duplicate transfer ${opts.transferId}`);
-    const payloadSha256 = opts.payloadSha256 ?? (await computeSha256Hex(opts.payload));
+    const id = opts.transferId;
+    if (this.senders.has(id) || this.pendingSends.has(id)) throw new Error(`Duplicate transfer ${id}`);
+    // Snapshot the initiating room context BEFORE the async hash so a room change during it cancels the send.
+    const attemptId = opts.attemptId ?? this.view?.attemptId ?? 0;
+    const romSha256 = this.view?.romSha256 ?? null;
+    let payloadSha256 = opts.payloadSha256;
+    if (payloadSha256 === undefined) {
+      const pending: PendingSend = {
+        recipientSlot: opts.recipientSlot,
+        attemptId,
+        romSha256,
+        cancelledReason: null,
+        remoteCancel: false,
+      };
+      this.pendingSends.set(id, pending);
+      try {
+        payloadSha256 = await computeSha256Hex(opts.payload);
+      } finally {
+        this.pendingSends.delete(id);
+      }
+      const live = this.view ? transferCancelReason(this.view, attemptId, romSha256, opts.recipientSlot) : null;
+      const reason = pending.cancelledReason ?? live ?? (this.disposed ? 'error' : null);
+      if (reason) {
+        this.o.onEvent?.({ type: 'cancelled', role: 'sender', transferId: id, reason, remote: pending.remoteCancel });
+        return {
+          transferId: id,
+          bytesSent: 0,
+          totalBytes: opts.payload.byteLength,
+          pausedForBackpressure: false,
+          cancelled: true,
+          complete: false,
+        };
+      }
+    }
     const buffer = this.o.buffer;
+    const highWater = this.o.highWaterBytes ?? DEFAULT_HIGH_WATER_BYTES;
     const sender = new ResumableTransferSender({
-      transferId: opts.transferId,
-      attemptId: opts.attemptId ?? this.view?.attemptId ?? 0,
+      transferId: id,
+      attemptId,
       recipientSlot: opts.recipientSlot,
       payload: opts.payload,
       payloadSha256,
-      highWaterBytes: this.o.highWaterBytes ?? DEFAULT_HIGH_WATER_BYTES,
+      highWaterBytes: highWater,
       sink: {
-        getBufferedAmount: () => buffer.getControlBufferedAmount(),
-        sendControl: (message, target) => this.o.transport.sendControl(message, target),
+        getBufferedAmount: () => {
+          if (buffer.hasControlBufferMonitor?.() ?? true) return buffer.getControlBufferedAmount();
+          return rec.burstBytes >= DEFAULT_UNMONITORED_BURST_BYTES ? highWater : 0;
+        },
+        sendControl: (message, target) => {
+          if (message.type === 'transfer-chunk') rec.burstBytes += DEFAULT_TRANSFER_CHUNK_BYTES;
+          this.o.transport.sendControl(message, target);
+        },
       },
     });
-    const rec: SendRec = { sender, romSha256: this.view?.romSha256 ?? null, lastProgressAtMs: this.nowMsFn() };
-    this.senders.set(opts.transferId, rec);
-    return this.pumpOne(opts.transferId, rec, this.nowMsFn());
+    const rec: SendRec = {
+      sender,
+      romSha256,
+      lastProgressAtMs: this.nowMsFn(),
+      burstBytes: 0,
+      completedAtMs: null,
+      sentEmitted: false,
+    };
+    this.senders.set(id, rec);
+    return this.pumpOne(id, rec, this.nowMsFn());
   }
 
   expectReceive(opts: {
@@ -150,8 +177,16 @@ export class ControlTransferManager {
     const rec = this.senders.get(transferId);
     if (!rec) return null;
     rec.sender.rewindToOffset(offset);
+    rec.sentEmitted = false;
+    rec.completedAtMs = null;
     rec.lastProgressAtMs = this.nowMsFn();
     return this.pumpOne(transferId, rec, rec.lastProgressAtMs);
+  }
+
+  /** Drops a retained, fully-enqueued sender once the recipient confirmed delivery. */
+  confirmDelivery(transferId: string): boolean {
+    const rec = this.senders.get(transferId);
+    return rec !== undefined && rec.completedAtMs !== null && this.senders.delete(transferId);
   }
 
   getNextExpectedOffset(transferId: string): number | null {
@@ -169,6 +204,9 @@ export class ControlTransferManager {
   /** Cancels in-flight transfers invalidated by the authoritative room state. */
   syncRoomView(view: RoomView): void {
     this.view = view;
+    for (const p of this.pendingSends.values()) {
+      p.cancelledReason ??= transferCancelReason(view, p.attemptId, p.romSha256, p.recipientSlot);
+    }
     for (const [id, rec] of [...this.senders]) {
       const why = transferCancelReason(view, rec.sender.attemptId, rec.romSha256, rec.sender.recipientSlot);
       if (why) this.cancelSender(id, why);
@@ -183,7 +221,9 @@ export class ControlTransferManager {
   tick(nowMs: number = this.nowMsFn()): void {
     if (this.disposed) return;
     for (const [id, rec] of [...this.senders]) {
-      if (nowMs - rec.lastProgressAtMs > this.stallMs) this.cancelSender(id, 'error');
+      if (rec.completedAtMs !== null) {
+        if (nowMs - rec.completedAtMs > this.stallMs) this.senders.delete(id);
+      } else if (nowMs - rec.lastProgressAtMs > this.stallMs) this.cancelSender(id, 'error');
       else this.pumpOne(id, rec, nowMs);
     }
     for (const [id, rec] of [...this.receivers]) {
@@ -194,6 +234,7 @@ export class ControlTransferManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const p of this.pendingSends.values()) p.cancelledReason ??= 'error';
     for (const off of this.unsubs) off();
     this.senders.clear();
     this.receivers.clear();
@@ -205,11 +246,15 @@ export class ControlTransferManager {
   }
 
   private pumpOne(id: string, rec: SendRec, nowMs: number): SenderProgress {
+    if (rec.completedAtMs !== null) return rec.sender.getProgress();
+    rec.burstBytes = 0;
     const before = rec.sender.getProgress().bytesSent;
     const progress = rec.sender.pump();
     if (progress.bytesSent > before) rec.lastProgressAtMs = nowMs;
-    if (progress.complete && this.senders.get(id) === rec) {
-      this.senders.delete(id);
+    if (progress.complete && !rec.sentEmitted) {
+      // Retain the sender (resumable after a tail drop) until `confirmDelivery` or the bounded expiry in `tick`.
+      rec.sentEmitted = true;
+      rec.completedAtMs = nowMs;
       this.o.onEvent?.({ type: 'sent', transferId: id, recipientSlot: rec.sender.recipientSlot });
     }
     return progress;
@@ -239,6 +284,11 @@ export class ControlTransferManager {
   private handleControl(fromSlot: number, msg: ControlMessage): void {
     if (this.disposed) return;
     if (msg.type === 'transfer-cancel') {
+      const pending = this.pendingSends.get(msg.transferId);
+      if (pending && pending.recipientSlot === fromSlot) {
+        pending.cancelledReason ??= msg.reason;
+        pending.remoteCancel = true;
+      }
       const send = this.senders.get(msg.transferId);
       if (send && send.sender.recipientSlot === fromSlot) this.cancelSender(msg.transferId, msg.reason, true);
       const recv = this.receivers.get(msg.transferId);

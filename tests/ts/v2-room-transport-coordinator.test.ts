@@ -15,7 +15,13 @@ import type {
   DirectPeerConnectionLike,
   DirectStatsEntry,
 } from '../../web/transport/direct-peer-adapter.ts';
-import { computeSha256Hex } from '../../web/transport/resumable-transfer.ts';
+import { DEFAULT_LOW_WATER_BYTES, computeSha256Hex } from '../../web/transport/resumable-transfer.ts';
+import {
+  LiveKitAdapter,
+  type LiveKitDataHandler,
+  type LiveKitPublishOptions,
+  type LiveKitRoomLike,
+} from '../../web/transport/livekit-adapter.ts';
 import {
   extractIceServers,
   planDirectPath,
@@ -487,10 +493,12 @@ describe('ControlTransferManager (Stage 2 S7)', () => {
     m1.expectReceive({ transferId: 't1', senderSlot: 0, totalBytes: payload.length, expectedSha256: sha });
     const first = await m0.startSend({ transferId: 't1', recipientSlot: 1, payload, payloadSha256: sha });
     assert.deepEqual([first.pausedForBackpressure, first.bytesSent], [true, 256 * 1024]);
-    for (let i = 0; i < 10 && m0.getSenderProgress('t1'); i += 1) n0.drain();
+    for (let i = 0; i < 10 && !m0.getSenderProgress('t1')?.complete; i += 1) n0.drain();
     await settle(() => ev1.some((e) => e.type === 'received'));
-    assert.equal(m0.getSenderProgress('t1'), null);
+    assert.equal(m0.getSenderProgress('t1')?.complete, true, 'fully enqueued sender is retained until confirmed');
     assert.deepEqual(ev0.at(-1), { type: 'sent', transferId: 't1', recipientSlot: 1 });
+    assert.equal(m0.confirmDelivery('t1'), true);
+    assert.equal(m0.getSenderProgress('t1'), null);
     const done = ev1.find((e) => e.type === 'received');
     assert.ok(done && done.type === 'received');
     assert.equal(Buffer.compare(Buffer.from(done.payload), Buffer.from(payload)), 0);
@@ -602,5 +610,188 @@ describe('ControlTransferManager (Stage 2 S7)', () => {
     assert.equal(m0.resumeTransfer('missing', 0), null);
     m0.dispose();
     assert.equal(m0.hasTransfer('p'), false);
+  });
+});
+
+const chunkOffsets = (n: Node) => n.sent.flatMap((m) => (m.type === 'transfer-chunk' ? [m.offset] : []));
+
+describe('ControlTransferManager review fixes (Stage 2 S7)', () => {
+  it('retains a fully-enqueued sender for resume after a tail drop, then clears on confirmDelivery or bounded expiry', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, m0, ev0 } = setupTransfer(clock);
+    const payload = payloadOf(40_000);
+    const sha = await computeSha256Hex(payload);
+    const done = await m0.startSend({ transferId: 'tail', recipientSlot: 1, payload, payloadSha256: sha });
+    assert.equal(done.complete, true);
+    assert.deepEqual(chunkOffsets(n0), [0, 16_384, 32_768]);
+    assert.equal(ev0.filter((e) => e.type === 'sent').length, 1);
+    assert.equal(m0.hasTransfer('tail'), true, 'retained after local enqueue hit 100%');
+
+    // Tail dropped after local enqueue: the receiver's last contiguous byte is 16384 -> resume re-sends the tail.
+    const resumed = m0.resumeTransfer('tail', 16_384);
+    assert.equal(resumed?.complete, true);
+    assert.deepEqual(chunkOffsets(n0).slice(3), [16_384, 32_768]);
+    assert.equal(ev0.filter((e) => e.type === 'sent').length, 2, 'completion is re-emitted after a resume');
+    m0.tick(clock.ms + 10);
+    assert.deepEqual(chunkOffsets(n0).length, 5, 'tick never re-pumps a completed sender');
+    assert.equal(m0.confirmDelivery('tail'), true);
+    assert.deepEqual([m0.hasTransfer('tail'), m0.confirmDelivery('tail')], [false, false]);
+
+    await m0.startSend({ transferId: 'exp', recipientSlot: 1, payload, payloadSha256: sha });
+    m0.tick(clock.ms + DEFAULT_TRANSFER_STALL_DEADLINE_MS);
+    assert.equal(m0.hasTransfer('exp'), true, 'exactly at the deadline is still retained');
+    const eventsBefore = ev0.length;
+    m0.tick(clock.ms + DEFAULT_TRANSFER_STALL_DEADLINE_MS + 1);
+    assert.equal(m0.hasTransfer('exp'), false);
+    assert.equal(ev0.length, eventsBefore, 'bounded expiry is silent (no error cancel)');
+
+    await m0.startSend({ transferId: 'cx', recipientSlot: 1, payload, payloadSha256: sha });
+    m0.syncRoomView(transferView({ attemptId: 2 }));
+    assert.deepEqual(ev0.at(-1), {
+      type: 'cancelled',
+      role: 'sender',
+      transferId: 'cx',
+      reason: 'attempt-closed',
+      remote: false,
+    });
+  });
+
+  it('cancels a startSend whose room changes during the async payload hash before sending any chunk', async () => {
+    for (const [name, next, reason] of [
+      ['attempt change', transferView({ attemptId: 2 }), 'attempt-closed'],
+      ['ROM change', transferView({ romSha256: 'b'.repeat(64) }), 'rom-changed'],
+      ['recipient departed', transferView({ recipient: { pid: null } }), 'recipient-departed'],
+    ] as const) {
+      const clock = { ms: 1_000 };
+      const { n0, m0, ev0 } = setupTransfer(clock);
+      const pending = m0.startSend({ transferId: 'p', recipientSlot: 1, payload: payloadOf(50_000) });
+      await assert.rejects(
+        () => m0.startSend({ transferId: 'p', recipientSlot: 1, payload: payloadOf(8) }),
+        /Duplicate/,
+      );
+      m0.syncRoomView(next);
+      const res = await pending;
+      assert.deepEqual([res.cancelled, res.bytesSent, res.complete], [true, 0, false], name);
+      assert.equal(n0.sent.length, 0, `${name}: no chunk or cancel is ever sent under the new room`);
+      assert.deepEqual(ev0.at(-1), { type: 'cancelled', role: 'sender', transferId: 'p', reason, remote: false });
+      assert.equal(m0.hasTransfer('p'), false);
+    }
+
+    const clock = { ms: 1_000 };
+    const { n0, m0, ev0 } = setupTransfer(clock);
+    const remote = m0.startSend({ transferId: 'r', recipientSlot: 1, payload: payloadOf(50_000) });
+    for (const h of n0.ctrlH) h(1, { type: 'transfer-cancel', transferId: 'r', attemptId: 1, reason: 'error' });
+    assert.equal((await remote).cancelled, true);
+    assert.deepEqual(ev0.at(-1), { type: 'cancelled', role: 'sender', transferId: 'r', reason: 'error', remote: true });
+
+    const { m0: m2, ev0: ev2 } = setupTransfer(clock);
+    const disposed = m2.startSend({ transferId: 'd', recipientSlot: 1, payload: payloadOf(50_000) });
+    m2.dispose();
+    assert.equal((await disposed).cancelled, true);
+    assert.equal(ev2.at(-1)?.type, 'cancelled');
+  });
+
+  it('paces unmonitored transports in bounded 64 KiB bursts per pump and leaves the rest to tick()', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, n1 } = setupTransfer(clock);
+    const lows = new Set<() => void>();
+    const buffer = { monitored: false };
+    const m0 = new ControlTransferManager({
+      transport: n0.transport,
+      buffer: {
+        getControlBufferedAmount: () => 0,
+        onControlBufferLow: (h) => (lows.add(h), () => lows.delete(h)),
+        hasControlBufferMonitor: () => buffer.monitored,
+      },
+      nowMs: () => clock.ms,
+    });
+    m0.syncRoomView(transferView());
+    const payload = payloadOf(600 * 1024);
+    const sha = await computeSha256Hex(payload);
+    const first = await m0.startSend({ transferId: 'u', recipientSlot: 1, payload, payloadSha256: sha });
+    assert.deepEqual([chunkOffsets(n0).length, first.bytesSent, first.pausedForBackpressure], [4, 64 * 1024, true]);
+    for (const expected of [8, 12]) {
+      clock.ms += 1_000;
+      m0.tick(clock.ms);
+      assert.equal(chunkOffsets(n0).length, expected);
+    }
+    // Once the adapter reports real buffering, native high-water pacing (256 KiB) applies instead.
+    buffer.monitored = true;
+    clock.ms += 1_000;
+    m0.tick(clock.ms);
+    assert.equal(chunkOffsets(n0).length, 38, 'monitored + buffered=0: the remainder is enqueued in one pump');
+    assert.equal(n1.sent.length, 0);
+  });
+});
+
+class DeferredLiveKitRoom implements LiveKitRoomLike {
+  readonly pending: Array<() => void> = [];
+  async connect(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+  publishData(_payload: Uint8Array<ArrayBuffer>, _options: LiveKitPublishOptions): Promise<void> {
+    return new Promise<void>((resolve) => this.pending.push(resolve));
+  }
+  onDataReceived(_h: LiveKitDataHandler): () => void {
+    return () => {};
+  }
+  onReconnecting = (_h: () => void) => () => {};
+  onReconnected = (_h: () => void) => () => {};
+  onDisconnected = (_h: () => void) => () => {};
+}
+
+describe('LiveKitAdapter control buffering (Stage 2 S7)', () => {
+  it('tracks in-flight control bytes, fires low-water when they settle, and is detected by the coordinator', async () => {
+    const room = new DeferredLiveKitRoom();
+    const adapter = new LiveKitAdapter({ localSlot: 0, loadLiveKit: async () => ({ createRoom: () => room }) });
+    await adapter.connect({
+      provider: 'livekit',
+      endpointUrl: 'wss://lk.example.test',
+      sessionId: 'lk-1',
+      token: 'tok',
+      role: 'player',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    const clock = { ms: 1_000 };
+    const coord = makePeer(0, clock).coord;
+    assert.equal(coord.hasControlBufferMonitor(), false, 'no adapter attached -> unmonitored');
+    coord.attachSfuAdapter(adapter);
+    assert.equal(coord.hasControlBufferMonitor(), true);
+    let fired = 0;
+    coord.onControlBufferLow(() => void (fired += 1));
+
+    const chunk = (offset: number): ControlMessage => ({
+      type: 'transfer-chunk',
+      transferId: 'lk',
+      attemptId: 1,
+      recipient: 1,
+      offset,
+      sha256: 'c'.repeat(64),
+      dataB64: 'A'.repeat(20_000),
+    });
+    for (let i = 0; i < 5; i += 1) adapter.sendControl(chunk(i));
+    assert.equal(room.pending.length, 5);
+    assert.ok(adapter.getControlBufferedAmount() > DEFAULT_LOW_WATER_BYTES);
+    assert.equal(coord.getControlBufferedAmount(), adapter.getControlBufferedAmount());
+    assert.equal(fired, 0, 'no low-water event while above the mark');
+    let settled = 0;
+    while (adapter.getControlBufferedAmount() > DEFAULT_LOW_WATER_BYTES) {
+      room.pending[settled]!();
+      settled += 1;
+      await flush();
+    }
+    assert.ok(settled >= 1 && settled < 5);
+    assert.ok(fired >= 1, 'low-water fires once in-flight bytes settle at or below the mark');
+    assert.ok(adapter.getControlBufferedAmount() <= DEFAULT_LOW_WATER_BYTES);
+    for (const resolve of room.pending.slice(settled)) resolve();
+    await flush();
+    assert.equal(adapter.getControlBufferedAmount(), 0);
+
+    const before = fired;
+    adapter.sendControl(chunk(9));
+    adapter.close();
+    for (const resolve of room.pending) resolve();
+    await flush();
+    assert.equal(adapter.getControlBufferedAmount(), 0);
+    assert.equal(fired, before + 0, 'handlers are cleared on close(): no events after disconnect');
   });
 });
