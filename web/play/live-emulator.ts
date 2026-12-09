@@ -233,10 +233,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   wireTouchBtn(PLAY_IDS.touchZ, N64_BTN_Z);
   wireTouchBtn(PLAY_IDS.touchStart, N64_BTN_START);
 
-  const unsubInputs = transport.onInputs((_fromSlot, payload) => {
+  const unsubInputs = transport.onInputs((fromSlot, payload) => {
     const decoded = decodeInputPacket(payload);
     if (!decoded.ok) return;
     const pkt = decoded.packet;
+    if (pkt.slot !== fromSlot) return;
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];

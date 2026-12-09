@@ -5,7 +5,9 @@ import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import type { LiveEmulatorHandle, LiveEmulatorOptions } from '../../web/play/live-emulator.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import type { LoadedRomRecord } from '../../web/play/rom-library.ts';
@@ -26,8 +28,8 @@ export class CoreHost {
     queueMicrotask(() => this.o.onMessage({ kind: 'ready', generation: 1, frame: 0, numPlayers: 1, activeSlotMask: p.activeSlotMask }));
   }
   async stop() {}
-  postRemoteInput() {}
-  postRemoteAck() {}
+  postRemoteInput(slot, frame) { globalThis.knRoomProbe.remoteInputs.push({ slot, frame }); }
+  postRemoteAck(slot, ackFrame) { globalThis.knRoomProbe.remoteAcks.push({ slot, ackFrame }); }
 }`,
   'audio-graph': `
 export function createAudioGraph() {
@@ -49,6 +51,8 @@ interface Probe {
   refreshes?: number;
   loaderOpts?: { isHost?: () => boolean; isSpectator?: () => boolean; getHostHash?: () => string | null };
   onRom: ((record: LoadedRomRecord) => void) | null;
+  remoteInputs: Array<{ slot: number; frame: number }>;
+  remoteAcks: Array<{ slot: number; ackFrame: number }>;
 }
 
 class FakeEl {
@@ -159,7 +163,7 @@ const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve,
 
 test('host flow: the lobby preview hides the overlay, the toolbar Room button brings Start Game back, a real attempt owns the screen', async () => {
   if (!mountLiveEmulator) throw new Error('live-emulator bundle was not built');
-  const probe: Probe = { focus: 0, onRom: null };
+  const probe: Probe = { focus: 0, onRom: null, remoteInputs: [], remoteAcks: [] };
   Reflect.set(globalThis, 'knRoomProbe', probe);
   const overlay = new FakeEl();
   const startBtn = Object.assign(new FakeButton(), { disabled: true });
@@ -190,6 +194,7 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   let localSlot: number | null = 0;
   let currentView = lobby;
   const started: Array<Parameters<PlaySessionController['startAttempt']>[0]> = [];
+  const inputListeners: Array<(fromSlot: number, payload: Uint8Array) => void> = [];
   const handle = mountLiveEmulator({
     doc,
     stage: Object.create(null),
@@ -203,7 +208,13 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
         return true;
       },
     }),
-    transport: Object.assign(Object.create(null), { onInputs: () => () => {}, sendInputs() {} }),
+    transport: Object.assign(Object.create(null), {
+      onInputs: (cb: (fromSlot: number, payload: Uint8Array) => void) => {
+        inputListeners.push(cb);
+        return () => {};
+      },
+      sendInputs() {},
+    }),
     roomId: 'R',
     soloRequested: false,
     onStatus: () => {},
@@ -251,6 +262,33 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     handle.applyRoomView(roomView('playing', 1));
     assert.equal(probe.refreshes, 1, 'unchanged role and romSha256 must not re-refresh ROM library');
     await settle();
+    const onInputsCb = inputListeners[0];
+    assert.ok(onInputsCb);
+    const forged = new Uint8Array(
+      encodeInputPacket({
+        version: WIRE_VERSION,
+        attemptId: 1,
+        slot: 2,
+        startFrame: 0,
+        ackFrame: 0,
+        frames: [NEUTRAL_INPUT],
+      }),
+    );
+    onInputsCb(1, forged);
+    assert.deepEqual([probe.remoteInputs.length, probe.remoteAcks.length], [0, 0]);
+    const matched = new Uint8Array(
+      encodeInputPacket({
+        version: WIRE_VERSION,
+        attemptId: 1,
+        slot: 1,
+        startFrame: 0,
+        ackFrame: 0,
+        frames: [NEUTRAL_INPUT],
+      }),
+    );
+    onInputsCb(1, matched);
+    assert.deepEqual(probe.remoteInputs, [{ slot: 1, frame: 0 }]);
+    assert.deepEqual(probe.remoteAcks, [{ slot: 1, ackFrame: 0 }]);
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'during a real attempt the Room button does not cover the match');
     localSlot = 1;

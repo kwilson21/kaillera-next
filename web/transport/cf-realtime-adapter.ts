@@ -454,19 +454,29 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     };
   }
 
-  private handleInputsMessage(data: DataChannelPayload, authoritativeSlot?: number): void {
+  private handleInputsMessage(data: DataChannelPayload, fallbackSlot?: number): void {
     const parsed = parseInputsPayload(data);
     if (!parsed) return;
+    if (
+      fallbackSlot !== undefined &&
+      parsed.payload.byteLength >= 16 &&
+      parsed.payload[0] === 0x4b &&
+      parsed.payload[1] === 0x4e &&
+      ((parsed.payload[3] ?? 0) & 0x03) !== fallbackSlot
+    ) {
+      return;
+    }
     this.bytesReceived += parsed.byteLength;
-    const fromSlot = authoritativeSlot ?? parsed.fromSlot;
+    const fromSlot = fallbackSlot ?? parsed.fromSlot;
     for (const handler of this.inputHandlers) handler(fromSlot, parsed.payload);
   }
 
-  private handleControlMessage(data: DataChannelPayload, authoritativeSlot?: number): void {
+  private handleControlMessage(data: DataChannelPayload, fallbackSlot?: number): void {
     const parsed = parseControlPayload(data);
     if (!parsed) return;
+    if (fallbackSlot !== undefined && parsed.fromSlot !== fallbackSlot) return;
     this.bytesReceived += parsed.length;
-    const fromSlot = authoritativeSlot ?? parsed.fromSlot;
+    const fromSlot = fallbackSlot ?? parsed.fromSlot;
     for (const handler of this.controlHandlers) handler(fromSlot, parsed.message);
   }
 }

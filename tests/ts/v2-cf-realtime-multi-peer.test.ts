@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { z } from '../../shared/zod-jitless.ts';
+import { WIRE_VERSION } from '../../shared/constants.ts';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import { CfRealtimeAdapter } from '../../web/transport/cf-realtime-adapter.ts';
 import type {
   MinimalDataChannel,
@@ -137,13 +139,46 @@ test('CfRealtimeAdapter syncRemotePeers delivers bidirectional inputs/control, d
   assert.equal(remoteIn0.init?.negotiated, true);
   assert.equal(remoteCtrl0.init?.negotiated, true);
 
-  // Even if wire slot byte is mismatched, authoritative peer.slot overrides on remote channels.
+  // Even if wire slot byte differs on raw test payloads, fallbackSlot sets slot; KN packets & control envelopes must match peer.slot.
   remoteIn0.dc.onmessage?.({ data: new Uint8Array([3, 42, 43]) });
   const ctrlMsg: ControlMessage = { type: 'gap-ask', attemptId: 1, targetSlot: 0, fromFrame: 4, toFrame: 8 };
-  remoteCtrl0.dc.onmessage?.({ data: JSON.stringify({ fromSlot: 3, message: ctrlMsg }) });
+  const forgedKn = new Uint8Array(
+    encodeInputPacket({
+      version: WIRE_VERSION,
+      attemptId: 1,
+      slot: 2,
+      startFrame: 5,
+      ackFrame: -1,
+      frames: [NEUTRAL_INPUT],
+    }),
+  );
+  const forgedFramed = new Uint8Array(1 + forgedKn.byteLength);
+  forgedFramed[0] = 1;
+  forgedFramed.set(forgedKn, 1);
+  remoteIn0.dc.onmessage?.({ data: forgedFramed });
+  const validKn = new Uint8Array(
+    encodeInputPacket({
+      version: WIRE_VERSION,
+      attemptId: 1,
+      slot: 1,
+      startFrame: 5,
+      ackFrame: -1,
+      frames: [NEUTRAL_INPUT],
+    }),
+  );
+  const validFramed = new Uint8Array(1 + validKn.byteLength);
+  validFramed[0] = 1;
+  validFramed.set(validKn, 1);
+  remoteIn0.dc.onmessage?.({ data: validFramed });
+
+  remoteCtrl0.dc.onmessage?.({ data: JSON.stringify({ fromSlot: 2, message: ctrlMsg }) });
+  remoteCtrl0.dc.onmessage?.({ data: JSON.stringify({ fromSlot: 1, message: ctrlMsg }) });
   remoteIn1.dc.onmessage?.({ data: new Uint8Array([0, 99]) });
 
-  assert.deepEqual(rxInputs0, [{ slot: 1, payload: [42, 43] }]);
+  assert.deepEqual(rxInputs0, [
+    { slot: 1, payload: [42, 43] },
+    { slot: 1, payload: [...validKn] },
+  ]);
   assert.deepEqual(rxCtrl0, [{ slot: 1, msg: ctrlMsg }]);
   assert.deepEqual(rxInputs1, [{ slot: 0, payload: [99] }]);
 
