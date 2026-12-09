@@ -110,8 +110,11 @@ export class DirectPathController {
   }
 
   private syncEvaluateHealth(nowMs: number): void {
-    const wasDirectDual = this.dual.getActivePath() === 'direct-1v1' || this.dual.getActiveProbeGeneration() !== null;
-    if (this.dual.evaluateHealth(nowMs, this.machine.remoteSlot) === 'sfu' && wasDirectDual) {
+    const hadDirectOrProbe =
+      this.dual.getActivePath() === 'direct-1v1' || this.dual.getActiveProbeGeneration() !== null;
+    const nextPath = this.dual.evaluateHealth(nowMs, this.machine.remoteSlot);
+    // An in-flight probe legitimately stays on 'sfu' with a non-null probeGeneration until open or deadline.
+    if (hadDirectOrProbe && nextPath === 'sfu' && this.dual.getActiveProbeGeneration() === null) {
       this.direct.teardownProbe();
       if (isDirect(this.machine.phase)) {
         const next: PeerConnectionState = {

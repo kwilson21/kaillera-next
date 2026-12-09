@@ -198,6 +198,54 @@ describe('DirectPathController + DirectPeerAdapter (#5)', () => {
     c1.close();
   });
 
+  it('keeps an in-progress probe alive across tick() before deadline and promotes cleanly', async () => {
+    const clock = { ms: 1_000 };
+    const [sfu0, sfu1] = [createFakeSfu(0), createFakeSfu(1)];
+    sfu0.peer = sfu1;
+    sfu1.peer = sfu0;
+    const pcs: FakePc[] = [];
+    const mk = (localSlot: number, remoteSlot: number, sfu: FakeSfu) =>
+      new DirectPathController({
+        localSlot,
+        remoteSlot,
+        attemptId: 9,
+        epoch: 1,
+        sfu,
+        policy: ELIGIBLE,
+        nowMs: () => clock.ms,
+        createPeerConnection: () => (pcs.push(new FakePc()), pcs.at(-1)!),
+      });
+    const c0 = mk(0, 1, sfu0);
+    const c1 = mk(1, 0, sfu1);
+    c0.onSfuOpened(clock.ms);
+    c1.onSfuOpened(clock.ms);
+    assert.equal(c0.startDirectProbe(clock.ms), true);
+    assert.equal(c1.startDirectProbe(clock.ms), true);
+
+    for (const nextMs of [1_001, 2_500]) {
+      clock.ms = nextMs;
+      c0.tick(clock.ms);
+      c1.tick(clock.ms);
+      assert.equal(c0.getState().phase, 'direct-probing');
+      assert.notEqual(c0.getTransport().getActiveProbeGeneration(), null);
+      assert.equal(c1.getState().phase, 'direct-probing');
+      assert.notEqual(c1.getTransport().getActiveProbeGeneration(), null);
+      assert.equal(pcs[0]!.closed, false);
+      assert.equal(pcs[1]!.closed, false);
+    }
+
+    await flush();
+    const dc1 = new FakeDc('inputs');
+    pcs[1]!.ondatachannel?.({ channel: dc1 });
+    pcs[0]!.createdDc!.openPair(dc1);
+    assert.equal(c0.getState().phase, 'direct-connected');
+    assert.equal(c0.getTransport().getActivePath(), 'direct-1v1');
+    assert.equal(c1.getState().phase, 'direct-connected');
+    assert.equal(c1.getTransport().getActivePath(), 'direct-1v1');
+    c0.close();
+    c1.close();
+  });
+
   it('allocates zero PCs when sfuOnlyPreferred or non-2P, and rejects glare/stale signaling before DirectPeerAdapter', async () => {
     let pcCount = 0;
     const sfu = createFakeSfu(0);
