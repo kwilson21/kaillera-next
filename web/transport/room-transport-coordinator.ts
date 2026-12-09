@@ -1,0 +1,313 @@
+import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { z } from '../../shared/zod-jitless.ts';
+import type { TransportAdapter, TransportPath } from '../netcode/transport-iface.ts';
+import { DirectPathController } from './direct-path-controller.ts';
+import type { DirectPathControllerOptions, DirectPeerConnectionLike } from './direct-rtc-shim.ts';
+import { isDirectPolicyEligible, type PeerConnectionState, type PeerPolicy } from './peer-connection-machine.ts';
+import type { SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+
+/** Structural ICE server shape (no DOM `RTCIceServer` dependency, so SFU grants can forward it as plain data). */
+export interface IceServerLike {
+  readonly urls: string | readonly string[];
+  readonly username?: string | undefined;
+  readonly credential?: string | undefined;
+}
+
+/** Optional control-channel backpressure surface an SFU adapter may expose (absent on adapters without it). */
+export interface SfuControlBufferSource {
+  getControlBufferedAmount?(): number;
+  onControlBufferLow?(handler: () => void): () => void;
+}
+
+const IceServerSchema = z.object({
+  urls: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]),
+  username: z.string().optional(),
+  credential: z.string().optional(),
+});
+
+/** The SFU transport the coordinator wraps (`DeferredSfuTransport` satisfies this structurally). */
+export interface CoordinatedSfu extends TransportAdapter {
+  isConnected(): boolean;
+}
+
+export interface DirectPlan {
+  readonly key: string;
+  readonly localSlot: number;
+  readonly remoteSlot: number;
+  readonly attemptId: number;
+  readonly epoch: number;
+  readonly policy: PeerPolicy;
+}
+
+export interface RoomTransportCoordinatorOptions {
+  readonly sfu: CoordinatedSfu;
+  readonly nowMs?: () => number;
+  readonly createPeerConnection?: (iceServers: readonly RTCIceServer[]) => DirectPeerConnectionLike;
+  readonly onDirectStateChange?: (state: PeerConnectionState | null) => void;
+}
+
+/**
+ * Pure D7/D8 gate: a direct 1v1 plan exists only when the local user holds an unsealed seat, exactly two
+ * connected unsealed players are active, and neither prefers SFU-only. `epoch` is derived from the shared
+ * `seatGeneration`s so both peers compute identical signalling metadata.
+ */
+export function planDirectPath(view: RoomView | null, localPid: string | null): DirectPlan | null {
+  if (!view || localPid === null) return null;
+  const active = view.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
+  const local = active.find((s) => s.pid === localPid);
+  const remote = active.find((s) => s !== local);
+  if (!local || !remote || active.length !== 2) return null;
+  const policy: PeerPolicy = {
+    activePlayers: active.length,
+    localSfuOnlyPreferred: local.sfuOnlyPreferred,
+    remoteSfuOnlyPreferred: remote.sfuOnlyPreferred,
+  };
+  if (!isDirectPolicyEligible(policy)) return null;
+  const epoch = (local.seatGeneration + remote.seatGeneration) % 0x1_0000_0000;
+  return {
+    key: `${view.attemptId}:${local.slot}.${local.seatGeneration}>${remote.slot}.${remote.seatGeneration}`,
+    localSlot: local.slot,
+    remoteSlot: remote.slot,
+    attemptId: view.attemptId,
+    epoch,
+    policy,
+  };
+}
+
+/** Reads optional `iceServers` off an SFU grant (absent until the TURN/ICE slice lands); invalid entries are skipped. */
+export function extractIceServers(
+  creds: SfuSessionCredentials | { readonly iceServers?: unknown },
+): readonly IceServerLike[] | undefined {
+  if (!('iceServers' in creds) || !Array.isArray(creds.iceServers)) return undefined;
+  const out: IceServerLike[] = [];
+  for (const entry of creds.iceServers) {
+    const parsed = IceServerSchema.safeParse(entry);
+    if (parsed.success) out.push(parsed.data);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const toRtcIceServers = (servers: readonly IceServerLike[]): RTCIceServer[] =>
+  servers.map((s) => {
+    const out: RTCIceServer = { urls: typeof s.urls === 'string' ? s.urls : [...s.urls] };
+    if (s.username !== undefined) out.username = s.username;
+    if (s.credential !== undefined) out.credential = s.credential;
+    return out;
+  });
+
+type BufferAdapter = SfuTransportAdapter | SfuControlBufferSource;
+
+function readBufferedAmount(adapter: BufferAdapter | null): number {
+  if (!adapter || !('getControlBufferedAmount' in adapter)) return 0;
+  if (typeof adapter.getControlBufferedAmount !== 'function') return 0;
+  const value: unknown = adapter.getControlBufferedAmount();
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function subscribeBufferLow(adapter: BufferAdapter, handler: () => void): (() => void) | null {
+  if (!('onControlBufferLow' in adapter) || typeof adapter.onControlBufferLow !== 'function') return null;
+  const off: unknown = adapter.onControlBufferLow(handler);
+  return typeof off === 'function' ? () => void off() : null;
+}
+
+/**
+ * Room-level transport (ADR D7/D8): wraps the SFU transport and dynamically builds/tears down one
+ * `DirectPathController` for the 2P direct fast path. Inputs ride exactly one path; control stays on the SFU.
+ */
+export class RoomTransportCoordinator implements TransportAdapter {
+  private readonly sfu: CoordinatedSfu;
+  private readonly nowMsFn: () => number;
+  private readonly opts: RoomTransportCoordinatorOptions;
+  private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
+  private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
+  private readonly lowHandlers = new Set<() => void>();
+  private readonly sfuView: TransportAdapter;
+  private readonly unsubSfu: Array<() => void>;
+  private view: RoomView | null = null;
+  private localPid: string | null = null;
+  private iceServers: readonly IceServerLike[] = [];
+  private controller: DirectPathController | null = null;
+  private controllerKey: string | null = null;
+  private unsubDirectInputs: (() => void) | null = null;
+  private bufferSource: BufferAdapter | null = null;
+  private bufferUnsub: (() => void) | null = null;
+  private closed = false;
+
+  constructor(opts: RoomTransportCoordinatorOptions) {
+    this.opts = opts;
+    this.sfu = opts.sfu;
+    this.nowMsFn = opts.nowMs ?? (() => Date.now());
+    const sfu = this.sfu;
+    // `DualPathTransport.close()` closes its SFU; hand the controller a view whose `close()` is a no-op.
+    this.sfuView = {
+      get localSlot() {
+        return sfu.localSlot;
+      },
+      getActivePath: (): TransportPath => 'sfu',
+      getRttMs: (slot) => sfu.getRttMs(slot),
+      sendInputs: (payload, target) => sfu.sendInputs(payload, target),
+      sendControl: (message, target) => sfu.sendControl(message, target),
+      onInputs: (h) => sfu.onInputs(h),
+      onControl: (h) => sfu.onControl(h),
+      switchPath() {},
+      close() {},
+    };
+    this.unsubSfu = [
+      sfu.onInputs((from, payload) => {
+        if (!this.controller) for (const h of this.inputHandlers) h(from, payload);
+      }),
+      sfu.onControl((from, msg) => {
+        for (const h of this.controlHandlers) h(from, msg);
+      }),
+    ];
+  }
+
+  get localSlot(): number {
+    return this.sfu.localSlot;
+  }
+
+  isConnected(): boolean {
+    return this.sfu.isConnected();
+  }
+
+  getDirectState(): PeerConnectionState | null {
+    return this.controller?.getState() ?? null;
+  }
+
+  getAdapterIceServers(): readonly IceServerLike[] {
+    return this.iceServers;
+  }
+
+  getActivePath(): TransportPath {
+    return this.controller ? this.controller.getTransport().getActivePath() : this.sfu.getActivePath();
+  }
+
+  getRttMs(remoteSlot: number): number {
+    return this.controller ? this.controller.getTransport().getRttMs(remoteSlot) : this.sfu.getRttMs(remoteSlot);
+  }
+
+  syncRoomView(view: RoomView, localPid: string, nowMs: number = this.nowMsFn()): void {
+    this.view = view;
+    this.localPid = localPid;
+    this.reconcile(nowMs);
+  }
+
+  onSfuConnected(iceServers?: readonly IceServerLike[], nowMs: number = this.nowMsFn()): void {
+    if (iceServers) this.iceServers = iceServers;
+    this.reconcile(nowMs);
+  }
+
+  onSfuDisconnected(): void {
+    this.dropController();
+  }
+
+  onNetworkChanged(nowMs: number = this.nowMsFn()): void {
+    this.controller?.onNetworkChanged(nowMs);
+  }
+
+  /** Deterministic deadline driver: re-reconciles (SFU up/down) then advances the direct state machine. */
+  tick(nowMs: number = this.nowMsFn()): void {
+    if (this.closed) return;
+    this.reconcile(nowMs);
+    this.controller?.tick(nowMs);
+  }
+
+  async pollRtt(nowMs: number = this.nowMsFn()): Promise<number | null> {
+    return this.controller ? this.controller.pollRtt(nowMs) : null;
+  }
+
+  /** Inputs ride exactly one path (never split): the direct transport when a controller exists, else the SFU. */
+  sendInputs(payload: Uint8Array, targetSlot?: number): void {
+    (this.controller ? this.controller.getTransport() : this.sfu).sendInputs(payload, targetSlot);
+  }
+
+  /** Reliable ordered control stays pinned to the SFU regardless of the active input path. */
+  sendControl(message: ControlMessage, targetSlot?: number): void {
+    this.sfu.sendControl(message, targetSlot);
+  }
+
+  onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
+    this.inputHandlers.add(handler);
+    return () => void this.inputHandlers.delete(handler);
+  }
+
+  onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
+    this.controlHandlers.add(handler);
+    return () => void this.controlHandlers.delete(handler);
+  }
+
+  switchPath(path: TransportPath): void {
+    (this.controller ? this.controller.getTransport() : this.sfu).switchPath(path);
+  }
+
+  /** Binds the live SFU adapter so control `bufferedAmount` / low-water events can be read structurally. */
+  attachSfuAdapter(adapter: BufferAdapter): void {
+    this.bufferUnsub?.();
+    this.bufferSource = adapter;
+    this.bufferUnsub = subscribeBufferLow(adapter, () => {
+      for (const h of [...this.lowHandlers]) h();
+    });
+  }
+
+  getControlBufferedAmount(): number {
+    return readBufferedAmount(this.bufferSource);
+  }
+
+  onControlBufferLow(handler: () => void): () => void {
+    this.lowHandlers.add(handler);
+    return () => void this.lowHandlers.delete(handler);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.dropController();
+    this.bufferUnsub?.();
+    this.bufferUnsub = null;
+    for (const off of this.unsubSfu) off();
+    this.sfu.close();
+  }
+
+  private reconcile(nowMs: number): void {
+    if (this.closed) return;
+    const plan = this.sfu.isConnected() ? planDirectPath(this.view, this.localPid) : null;
+    if (!plan) {
+      this.dropController();
+      return;
+    }
+    if (this.controller && this.controllerKey === plan.key) return;
+    this.dropController();
+    const { createPeerConnection, onDirectStateChange } = this.opts;
+    const base: DirectPathControllerOptions = {
+      localSlot: plan.localSlot,
+      remoteSlot: plan.remoteSlot,
+      attemptId: plan.attemptId,
+      epoch: plan.epoch,
+      sfu: this.sfuView,
+      policy: plan.policy,
+      iceServers: toRtcIceServers(this.iceServers),
+      nowMs: this.nowMsFn,
+      onStateChange: (state) => onDirectStateChange?.(state),
+    };
+    const controller = new DirectPathController(createPeerConnection ? { ...base, createPeerConnection } : base);
+    this.controller = controller;
+    this.controllerKey = plan.key;
+    this.unsubDirectInputs = controller.getTransport().onInputs((from, payload) => {
+      for (const h of this.inputHandlers) h(from, payload);
+    });
+    controller.onSfuOpened(nowMs);
+    controller.startDirectProbe(nowMs);
+  }
+
+  private dropController(): void {
+    const controller = this.controller;
+    if (!controller) return;
+    this.controller = null;
+    this.controllerKey = null;
+    this.unsubDirectInputs?.();
+    this.unsubDirectInputs = null;
+    controller.close();
+    this.opts.onDirectStateChange?.(null);
+  }
+}

@@ -3,6 +3,8 @@ import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
 import { DeferredSfuTransport, DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
+import type { ControlTransferManager } from '../transport/control-transfer-manager.ts';
+import { extractIceServers, type RoomTransportCoordinator } from '../transport/room-transport-coordinator.ts';
 import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
@@ -22,6 +24,7 @@ import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-cr
 import { createTurnIceRefresher } from './turn-ice-refresher.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, type ShellWaitId } from './shell-waits.ts';
+import { mountPlayTransport } from './transport-runtime.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
 
 /** Dispatches the pinned recovery event for `waitId` through `shellBinder` when a deadline trips. */
@@ -67,6 +70,8 @@ export interface MountedPlayApp {
   readonly controller: PlaySessionController;
   readonly matchSaveStore: MatchSaveStore;
   readonly transport: DeferredSfuTransport;
+  readonly coordinator: RoomTransportCoordinator;
+  readonly transfers: ControlTransferManager;
   isAudioMuted(): boolean;
   saveMatchCheckpoint(frame: number, snapshotBytes: Uint8Array): Promise<boolean>;
   showFatalError(message: string): void;
@@ -108,6 +113,8 @@ export async function mountPlayV2Dom(
   const audioSab = createAudioRingSab(8192);
   const audioRing = new SabAudioRing(audioSab);
   const transport = new DeferredSfuTransport();
+  const playTransport = mountPlayTransport(transport);
+  const { coordinator, transfers } = playTransport;
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
   const turnIceRefresher = createTurnIceRefresher({
     fetchImpl,
@@ -145,6 +152,7 @@ export async function mountPlayV2Dom(
     connectGuards.dispose();
     liveEmulator?.dispose();
     liveEmulator = null;
+    playTransport.dispose();
     wsClientRef?.close();
     controllerRef?.close();
     s6BindersRef?.showFatalError(message);
@@ -190,10 +198,15 @@ export async function mountPlayV2Dom(
         const connected = await transport.attachAndConnect(
           assignedSlot,
           creds,
-          (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
+          async (provider, slot) => {
+            const adapter = await createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg));
+            coordinator.attachSfuAdapter(adapter);
+            return adapter;
+          },
           DEFAULT_SFU_ATTACH_TIMEOUT_MS,
         );
         if (connected) {
+          coordinator.onSfuConnected(extractIceServers(creds));
           viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
         }
       } catch (err) {
@@ -218,6 +231,8 @@ export async function mountPlayV2Dom(
       connectGuards.clearWsReconnectTimer();
       connectGuards.syncOwnerGrace(view);
       viewModel?.applyRoomView(view);
+      coordinator.syncRoomView(view, launch.pid);
+      transfers.syncRoomView(view);
       liveEmulator?.applyRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
@@ -236,7 +251,7 @@ export async function mountPlayV2Dom(
   const controller = new PlaySessionController({
     localPid: launch.pid,
     wsClient,
-    transport,
+    transport: coordinator,
     inputSab,
     audioSab,
   });
@@ -350,7 +365,7 @@ export async function mountPlayV2Dom(
     origin,
     roomCode: launch.roomId,
     sfuProvider: launch.sfuProvider,
-    getPeerRttMs: (slot) => transport.getRttMs(slot),
+    getPeerRttMs: (slot) => coordinator.getRttMs(slot),
     onLeaveRoom: () => {
       viewModel?.leaveRoom();
     },
@@ -407,7 +422,7 @@ export async function mountPlayV2Dom(
       inputSab,
       audioSab,
       controller,
-      transport,
+      transport: coordinator,
       roomId: launch.roomId,
       soloRequested,
       onStatus: (msg) => {
@@ -449,12 +464,15 @@ export async function mountPlayV2Dom(
     controller,
     matchSaveStore,
     transport,
+    coordinator,
+    transfers,
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint,
     showFatalError: enterFatalError,
     dispose() {
       turnIceRefresher.dispose();
       connectGuards.dispose();
+      playTransport.dispose();
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();

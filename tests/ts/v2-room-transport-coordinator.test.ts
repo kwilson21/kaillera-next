@@ -1,0 +1,606 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { TransportAdapter, TransportPath } from '../../web/netcode/transport-iface.ts';
+import {
+  ControlTransferManager,
+  DEFAULT_TRANSFER_STALL_DEADLINE_MS,
+  type ControlBufferPort,
+  type TransferEvent,
+} from '../../web/transport/control-transfer-manager.ts';
+import type {
+  DirectDataChannelLike,
+  DirectIceCandidateInit,
+  DirectPeerConnectionLike,
+  DirectStatsEntry,
+} from '../../web/transport/direct-peer-adapter.ts';
+import { computeSha256Hex } from '../../web/transport/resumable-transfer.ts';
+import {
+  extractIceServers,
+  planDirectPath,
+  RoomTransportCoordinator,
+  type CoordinatedSfu,
+} from '../../web/transport/room-transport-coordinator.ts';
+
+interface SeatSpec {
+  readonly pid: string | null;
+  readonly connected?: boolean;
+  readonly sfuOnly?: boolean;
+  readonly sealed?: number | null;
+}
+
+function makeView(
+  seats: readonly (SeatSpec | null)[],
+  opts: { readonly attemptId?: number; readonly romSha256?: string | null } = {},
+): RoomView {
+  return {
+    roomId: 'RM01',
+    roomVersion: 1,
+    engineVersion: 'v2',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    roomOwnerId: 'p0',
+    matchHostSlot: 0,
+    attemptId: opts.attemptId ?? 1,
+    delay: 2,
+    gameId: 'ssb64',
+    romSha256: opts.romSha256 ?? null,
+    sessionSaveHash: null,
+    spectatorCount: 0,
+    state: 'playing',
+    seats: [0, 1, 2, 3].map((slot) => {
+      const s = seats[slot] ?? null;
+      return {
+        slot,
+        pid: s?.pid ?? null,
+        name: null,
+        seatGeneration: 1,
+        connected: s ? (s.connected ?? true) : false,
+        disconnectedAtMs: null,
+        sfuOnlyPreferred: s?.sfuOnly ?? false,
+        romReady: true,
+        sealedAtFrame: s?.sealed ?? null,
+      };
+    }),
+  };
+}
+
+const P0: SeatSpec = { pid: 'p0' };
+const P1: SeatSpec = { pid: 'p1' };
+const P2: SeatSpec = { pid: 'p2' };
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+/** Bounded poll for async SHA-256 completion (subtle.digest resolves off the microtask queue). */
+async function settle(cond: () => boolean, limit = 400): Promise<void> {
+  for (let i = 0; i < limit && !cond(); i += 1) await new Promise<void>((r) => setTimeout(r, 5));
+}
+
+interface FakeSfu extends CoordinatedSfu {
+  connected: boolean;
+  closed: boolean;
+  rttMs: number;
+  peer: FakeSfu | null;
+  readonly sentControls: ControlMessage[];
+  readonly sentInputs: Uint8Array[];
+  readonly ctrlH: Set<(from: number, m: ControlMessage) => void>;
+  deliverInputs(from: number, payload: Uint8Array): void;
+}
+
+function createFakeSfu(localSlot: number): FakeSfu {
+  const inH = new Set<(from: number, p: Uint8Array) => void>();
+  const ctrlH = new Set<(from: number, m: ControlMessage) => void>();
+  const sfu: FakeSfu = {
+    localSlot,
+    connected: true,
+    closed: false,
+    rttMs: 15,
+    peer: null,
+    sentControls: [],
+    sentInputs: [],
+    ctrlH,
+    isConnected: () => sfu.connected,
+    getActivePath: (): TransportPath => 'sfu',
+    getRttMs: () => sfu.rttMs,
+    sendInputs(p) {
+      sfu.sentInputs.push(p);
+      sfu.peer?.deliverInputs(localSlot, p);
+    },
+    sendControl(m) {
+      const validated = ControlMessageSchema.parse(m);
+      sfu.sentControls.push(validated);
+      for (const h of sfu.peer?.ctrlH ?? []) h(localSlot, validated);
+    },
+    deliverInputs(from, p) {
+      for (const h of inH) h(from, p);
+    },
+    onInputs: (h) => (inH.add(h), () => inH.delete(h)),
+    onControl: (h) => (ctrlH.add(h), () => ctrlH.delete(h)),
+    switchPath() {},
+    close: () => void (sfu.closed = true),
+  };
+  return sfu;
+}
+
+class FakeDc implements DirectDataChannelLike {
+  readonly label: string;
+  readyState: 'connecting' | 'open' | 'closing' | 'closed' = 'connecting';
+  bufferedAmount = 0;
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onmessage: ((ev: { readonly data: string | ArrayBuffer | Uint8Array }) => void) | null = null;
+  remote: FakeDc | null = null;
+  constructor(label: string) {
+    this.label = label;
+  }
+  openPair(other: FakeDc) {
+    this.remote = other;
+    other.remote = this;
+    this.readyState = other.readyState = 'open';
+    this.onopen?.();
+    other.onopen?.();
+  }
+  send(data: Uint8Array | ArrayBuffer | string) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(typeof data === 'string' ? [] : data);
+    this.remote?.onmessage?.({ data: bytes });
+  }
+  close() {
+    this.readyState = 'closed';
+    this.onclose?.();
+  }
+}
+
+class FakePc implements DirectPeerConnectionLike {
+  iceConnectionState = 'new';
+  onicecandidate: DirectPeerConnectionLike['onicecandidate'] = null;
+  oniceconnectionstatechange: (() => void) | null = null;
+  ondatachannel: DirectPeerConnectionLike['ondatachannel'] = null;
+  createdDc: FakeDc | null = null;
+  closed = false;
+  statsRttSec = 0.012;
+  createDataChannel = (label: string) => (this.createdDc = new FakeDc(label));
+  createOffer = async () => ({ type: 'offer' as const, sdp: 'v=0-offer' });
+  createAnswer = async () => ({ type: 'answer' as const, sdp: 'v=0-answer' });
+  setLocalDescription = async () => {};
+  setRemoteDescription = async () => {};
+  addIceCandidate = async (_c: DirectIceCandidateInit) => {};
+  getStats = async (): Promise<{ values(): Iterable<DirectStatsEntry> }> => [
+    { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: this.statsRttSec },
+  ];
+  close() {
+    this.closed = true;
+    this.iceConnectionState = 'closed';
+  }
+}
+
+interface Peer {
+  readonly sfu: FakeSfu;
+  readonly pcs: FakePc[];
+  readonly iceArgs: Array<readonly RTCIceServer[]>;
+  readonly coord: RoomTransportCoordinator;
+}
+
+function makePeer(localSlot: number, clock: { ms: number }): Peer {
+  const sfu = createFakeSfu(localSlot);
+  const pcs: FakePc[] = [];
+  const iceArgs: Array<readonly RTCIceServer[]> = [];
+  const coord = new RoomTransportCoordinator({
+    sfu,
+    nowMs: () => clock.ms,
+    createPeerConnection: (ice) => {
+      iceArgs.push(ice);
+      const pc = new FakePc();
+      pcs.push(pc);
+      return pc;
+    },
+  });
+  return { sfu, pcs, iceArgs, coord };
+}
+
+function makePair(clock: { ms: number }): readonly [Peer, Peer] {
+  const [a, b] = [makePeer(0, clock), makePeer(1, clock)];
+  a.sfu.peer = b.sfu;
+  b.sfu.peer = a.sfu;
+  return [a, b];
+}
+
+async function promote(a: Peer, b: Peer, view: RoomView, clock: { ms: number }): Promise<void> {
+  a.coord.syncRoomView(view, 'p0', clock.ms);
+  b.coord.syncRoomView(view, 'p1', clock.ms);
+  await flush();
+  const dc1 = new FakeDc('inputs');
+  b.pcs[0]!.ondatachannel?.({ channel: dc1 });
+  a.pcs[0]!.createdDc!.openPair(dc1);
+}
+
+describe('RoomTransportCoordinator (Stage 2 S7)', () => {
+  it('planDirectPath gates on 2 unsealed connected players, no sfuOnly, and shares an epoch; extractIceServers validates', () => {
+    assert.equal(planDirectPath(makeView([P0, P1]), 'p0')?.remoteSlot, 1);
+    assert.equal(planDirectPath(makeView([P0, P1]), 'p1')?.remoteSlot, 0);
+    assert.equal(planDirectPath(makeView([P0, P1]), 'p0')?.epoch, planDirectPath(makeView([P0, P1]), 'p1')?.epoch);
+    for (const [seats, pid] of [
+      [[P0, P1, P2], 'p0'],
+      [[P0, { ...P1, sfuOnly: true }], 'p0'],
+      [[{ ...P0, sfuOnly: true }, P1], 'p0'],
+      [[P0, { ...P1, sealed: 100 }], 'p0'],
+      [[P0, { ...P1, connected: false }], 'p0'],
+      [[P0, P1], 'spectator'],
+    ] as const) {
+      assert.equal(planDirectPath(makeView(seats), pid), null, `${pid} ${JSON.stringify(seats)}`);
+    }
+    assert.equal(planDirectPath(null, 'p0'), null);
+    assert.deepEqual(
+      extractIceServers({
+        iceServers: [
+          { urls: ['turn:t.example:3478'], username: 'u', credential: 'c' },
+          { urls: 5 },
+          null,
+          { urls: 'stun:s.example' },
+        ],
+      }),
+      [{ urls: ['turn:t.example:3478'], username: 'u', credential: 'c' }, { urls: 'stun:s.example' }],
+    );
+    assert.equal(extractIceServers({ iceServers: [{ urls: 5 }] }), undefined);
+    assert.equal(extractIceServers({}), undefined);
+  });
+
+  it('promotes sfu -> direct-probing -> direct-1v1, routes inputs on exactly one path, and pins control to the SFU', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    const view = makeView([P0, P1]);
+    assert.equal(a.pcs.length, 0);
+    await promote(a, b, view, clock);
+    assert.equal(a.coord.getDirectState()?.phase, 'direct-connected');
+    assert.deepEqual([a.coord.getActivePath(), b.coord.getActivePath()], ['direct-1v1', 'direct-1v1']);
+
+    const rx: Uint8Array[] = [];
+    b.coord.onInputs((_s, p) => rx.push(p));
+    a.coord.sendInputs(new Uint8Array([1, 2, 3]), 1);
+    assert.deepEqual(rx, [new Uint8Array([1, 2, 3])]);
+    assert.equal(a.sfu.sentInputs.length, 0, 'direct path: SFU carries no inputs');
+    b.sfu.deliverInputs(0, new Uint8Array([9]));
+    assert.equal(rx.length, 1, 'SFU inputs are ignored while direct is the active path (never split)');
+
+    a.coord.sendControl({ type: 'manual-resync-request', attemptId: 1, requesterSlot: 0, reason: 'user-opt-in' }, 1);
+    assert.equal(
+      a.sfu.sentControls.some((m) => m.type === 'manual-resync-request'),
+      true,
+    );
+    a.coord.close();
+    assert.equal(a.sfu.closed, true);
+    assert.equal(a.pcs[0]!.closed, true);
+  });
+
+  it('allocates zero RTCPeerConnections for sfuOnlyPreferred, 3P, sealed, disconnected, spectator, and SFU-down views', () => {
+    const clock = { ms: 1_000 };
+    const cases: Array<readonly [RoomView, string, boolean]> = [
+      [makeView([P0, { ...P1, sfuOnly: true }]), 'p0', true],
+      [makeView([{ ...P0, sfuOnly: true }, P1]), 'p0', true],
+      [makeView([P0, P1, P2]), 'p0', true],
+      [makeView([P0, { ...P1, sealed: 5 }]), 'p0', true],
+      [makeView([P0, P1]), 'watcher', true],
+      [makeView([P0, P1]), 'p0', false],
+    ];
+    for (const [view, pid, sfuUp] of cases) {
+      const p = makePeer(0, clock);
+      p.sfu.connected = sfuUp;
+      p.coord.syncRoomView(view, pid, clock.ms);
+      p.coord.tick(clock.ms + 10);
+      assert.equal(p.pcs.length, 0, `${pid} sfuUp=${sfuUp}`);
+      assert.equal(p.coord.getDirectState(), null);
+    }
+  });
+
+  it('tears down on 3rd player, sfuOnly toggle, attempt change, SFU drop, network change, and RTT degradation', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    await promote(a, b, makeView([P0, P1]), clock);
+    const rx: Uint8Array[] = [];
+    a.coord.onInputs((_s, p) => rx.push(p));
+
+    // 3rd player joins: immediate teardown, inputs flow over the SFU again, SFU stays open.
+    a.coord.syncRoomView(makeView([P0, P1, P2]), 'p0', clock.ms);
+    assert.deepEqual([a.coord.getDirectState(), a.coord.getActivePath(), a.pcs[0]!.closed], [null, 'sfu', true]);
+    assert.equal(a.sfu.closed, false);
+    a.sfu.deliverInputs(1, new Uint8Array([7]));
+    assert.deepEqual(rx, [new Uint8Array([7])]);
+
+    // Back to 2P: a fresh controller/PC; then a peer toggles sfuOnlyPreferred mid-probe.
+    a.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
+    assert.equal(a.pcs.length, 2);
+    a.coord.syncRoomView(makeView([P0, { ...P1, sfuOnly: true }]), 'p0', clock.ms);
+    assert.deepEqual([a.coord.getDirectState(), a.pcs[1]!.closed], [null, true]);
+
+    // attemptId change rebuilds (old PC closed, new PC created).
+    a.coord.syncRoomView(makeView([P0, P1], { attemptId: 2 }), 'p0', clock.ms);
+    assert.equal(a.pcs.length, 3);
+    a.coord.syncRoomView(makeView([P0, P1], { attemptId: 3 }), 'p0', clock.ms);
+    assert.deepEqual([a.pcs.length, a.pcs[2]!.closed], [4, true]);
+
+    // SFU drop tears down on the next tick; recovery re-probes.
+    a.sfu.connected = false;
+    a.coord.tick(clock.ms + 1);
+    assert.deepEqual([a.coord.getDirectState(), a.pcs[3]!.closed], [null, true]);
+    a.sfu.connected = true;
+    a.coord.tick(clock.ms + 2);
+    assert.equal(a.pcs.length, 5);
+
+    // Network change falls back to SFU, closes the PC, and does not auto re-probe the same plan.
+    a.coord.onNetworkChanged(clock.ms + 3);
+    assert.deepEqual(
+      [a.coord.getDirectState()?.phase, a.coord.getActivePath(), a.pcs[4]!.closed],
+      ['sfu-connected', 'sfu', true],
+    );
+    a.coord.tick(clock.ms + 4);
+    assert.equal(a.pcs.length, 5);
+  });
+
+  it('degrades to SFU on RTT regression via pollRtt and keeps an in-flight probe alive across tick() before its deadline', async () => {
+    const clock = { ms: 1_000 };
+    const [a, b] = makePair(clock);
+    a.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
+    for (const t of [1_001, 2_500]) {
+      a.coord.tick(t);
+      assert.equal(a.coord.getDirectState()?.phase, 'direct-probing');
+      assert.equal(a.pcs[0]!.closed, false);
+    }
+    b.coord.syncRoomView(makeView([P0, P1]), 'p1', clock.ms);
+    await flush();
+    const dc1 = new FakeDc('inputs');
+    b.pcs[0]!.ondatachannel?.({ channel: dc1 });
+    a.pcs[0]!.createdDc!.openPair(dc1);
+    assert.equal(a.coord.getActivePath(), 'direct-1v1');
+    a.sfu.rttMs = 10;
+    a.pcs[0]!.statsRttSec = 0.06;
+    assert.equal(await a.coord.pollRtt(clock.ms), 60);
+    assert.deepEqual(
+      [a.coord.getActivePath(), a.pcs[0]!.closed, a.coord.getDirectState()?.phase],
+      ['sfu', true, 'sfu-connected'],
+    );
+  });
+
+  it('defers the probe until the SFU connects and forwards structural ICE servers to the peer connection', () => {
+    const clock = { ms: 1_000 };
+    const p = makePeer(0, clock);
+    p.sfu.connected = false;
+    p.coord.syncRoomView(makeView([P0, P1]), 'p0', clock.ms);
+    assert.equal(p.pcs.length, 0);
+    p.sfu.connected = true;
+    p.coord.onSfuConnected([{ urls: ['turn:t.example:3478'], username: 'u', credential: 'c' }], clock.ms);
+    assert.equal(p.pcs.length, 1);
+    assert.deepEqual(p.iceArgs[0], [{ urls: ['turn:t.example:3478'], username: 'u', credential: 'c' }]);
+    assert.equal(p.coord.getAdapterIceServers().length, 1);
+    p.coord.onSfuDisconnected();
+    assert.equal(p.pcs[0]!.closed, true);
+  });
+
+  it('reads control bufferedAmount and low-water events structurally from the attached SFU adapter', () => {
+    const clock = { ms: 1_000 };
+    const p = makePeer(0, clock);
+    assert.equal(p.coord.getControlBufferedAmount(), 0);
+    const lows = new Set<() => void>();
+    const adapter = {
+      amount: 123,
+      getControlBufferedAmount() {
+        return this.amount;
+      },
+      onControlBufferLow(h: () => void) {
+        lows.add(h);
+        return () => void lows.delete(h);
+      },
+    };
+    p.coord.attachSfuAdapter(adapter);
+    let fired = 0;
+    const off = p.coord.onControlBufferLow(() => void (fired += 1));
+    assert.equal(p.coord.getControlBufferedAmount(), 123);
+    for (const h of lows) h();
+    assert.equal(fired, 1);
+    p.coord.attachSfuAdapter({});
+    assert.deepEqual([lows.size, p.coord.getControlBufferedAmount()], [0, 0]);
+    off();
+  });
+});
+
+const CHUNK = 16_384;
+interface Node {
+  peer: Node | null;
+  amount: number;
+  readonly sent: ControlMessage[];
+  readonly ctrlH: Set<(from: number, m: ControlMessage) => void>;
+  readonly transport: TransportAdapter;
+  readonly buffer: ControlBufferPort;
+  drain(fireLow?: boolean): void;
+}
+
+function makeNode(localSlot: number): Node {
+  const ctrlH = new Set<(from: number, m: ControlMessage) => void>();
+  const lowH = new Set<() => void>();
+  const node: Node = {
+    peer: null,
+    amount: 0,
+    sent: [],
+    ctrlH,
+    transport: {
+      localSlot,
+      getActivePath: (): TransportPath => 'sfu',
+      getRttMs: () => 0,
+      sendInputs() {},
+      sendControl(m) {
+        const v = ControlMessageSchema.parse(m);
+        node.sent.push(v);
+        if (v.type === 'transfer-chunk') node.amount += CHUNK;
+        for (const h of node.peer?.ctrlH ?? []) h(localSlot, v);
+      },
+      onInputs: () => () => {},
+      onControl: (h) => (ctrlH.add(h), () => ctrlH.delete(h)),
+      switchPath() {},
+      close() {},
+    },
+    buffer: {
+      getControlBufferedAmount: () => node.amount,
+      onControlBufferLow: (h) => (lowH.add(h), () => lowH.delete(h)),
+    },
+    drain(fireLow = true) {
+      node.amount = 0;
+      if (fireLow) for (const h of [...lowH]) h();
+    },
+  };
+  return node;
+}
+
+const ROM = 'a'.repeat(64);
+const transferView = (opts: { attemptId?: number; romSha256?: string | null; recipient?: SeatSpec } = {}) =>
+  makeView([P0, opts.recipient ?? P1], { attemptId: opts.attemptId ?? 1, romSha256: opts.romSha256 ?? ROM });
+
+function setupTransfer(clock: { ms: number }) {
+  const [n0, n1] = [makeNode(0), makeNode(1)];
+  n0.peer = n1;
+  n1.peer = n0;
+  const ev0: TransferEvent[] = [];
+  const ev1: TransferEvent[] = [];
+  const m0 = new ControlTransferManager({
+    transport: n0.transport,
+    buffer: n0.buffer,
+    nowMs: () => clock.ms,
+    onEvent: (e) => ev0.push(e),
+  });
+  const m1 = new ControlTransferManager({
+    transport: n1.transport,
+    buffer: n1.buffer,
+    nowMs: () => clock.ms,
+    onEvent: (e) => ev1.push(e),
+  });
+  m0.syncRoomView(transferView());
+  m1.syncRoomView(transferView());
+  return { n0, n1, m0, m1, ev0, ev1 };
+}
+
+const payloadOf = (len: number) => new Uint8Array(len).map((_, i) => (i * 31 + 7) & 0xff);
+
+describe('ControlTransferManager (Stage 2 S7)', () => {
+  it('pauses at the 256 KiB high-water mark, resumes on low-water events, and delivers a SHA-256-verified payload', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, m0, m1, ev0, ev1 } = setupTransfer(clock);
+    const payload = payloadOf(600 * 1024);
+    const sha = await computeSha256Hex(payload);
+    m1.expectReceive({ transferId: 't1', senderSlot: 0, totalBytes: payload.length, expectedSha256: sha });
+    const first = await m0.startSend({ transferId: 't1', recipientSlot: 1, payload, payloadSha256: sha });
+    assert.deepEqual([first.pausedForBackpressure, first.bytesSent], [true, 256 * 1024]);
+    for (let i = 0; i < 10 && m0.getSenderProgress('t1'); i += 1) n0.drain();
+    await settle(() => ev1.some((e) => e.type === 'received'));
+    assert.equal(m0.getSenderProgress('t1'), null);
+    assert.deepEqual(ev0.at(-1), { type: 'sent', transferId: 't1', recipientSlot: 1 });
+    const done = ev1.find((e) => e.type === 'received');
+    assert.ok(done && done.type === 'received');
+    assert.equal(Buffer.compare(Buffer.from(done.payload), Buffer.from(payload)), 0);
+    assert.equal(m1.hasTransfer('t1'), false);
+  });
+
+  it('rejects a corrupted payload (hash-mismatch) and forged chunks from the wrong sender, recipient, or attempt', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, n1, m0, m1, ev1 } = setupTransfer(clock);
+    const payload = payloadOf(20_000);
+    const wrongSha = await computeSha256Hex(payloadOf(20_001));
+    m1.expectReceive({ transferId: 'bad', senderSlot: 0, totalBytes: payload.length, expectedSha256: wrongSha });
+    const forge = (over: { recipient?: number; attemptId?: number }) =>
+      ControlMessageSchema.parse({
+        type: 'transfer-chunk',
+        transferId: 'bad',
+        attemptId: over.attemptId ?? 1,
+        recipient: over.recipient ?? 1,
+        offset: 0,
+        sha256: wrongSha,
+        dataB64: 'AAAA',
+      });
+    for (const [from, msg] of [
+      [2, forge({})],
+      [0, forge({ recipient: 3 })],
+      [0, forge({ attemptId: 9 })],
+    ] as const) {
+      for (const h of n1.ctrlH) h(from, msg);
+      assert.equal(m1.getNextExpectedOffset('bad'), 0);
+    }
+    await m0.startSend({ transferId: 'bad', recipientSlot: 1, payload, payloadSha256: wrongSha });
+    await settle(() => ev1.some((e) => e.type === 'hash-mismatch'));
+    assert.equal(
+      ev1.some((e) => e.type === 'hash-mismatch'),
+      true,
+    );
+    assert.equal(m1.hasTransfer('bad'), false);
+    assert.equal(n0.sent.at(-1)?.type, 'transfer-chunk');
+  });
+
+  for (const [name, next, reason] of [
+    ['attempt change', transferView({ attemptId: 2 }), 'attempt-closed'],
+    ['ROM change', transferView({ romSha256: 'b'.repeat(64) }), 'rom-changed'],
+    ['recipient seat freed', transferView({ recipient: { pid: null } }), 'recipient-departed'],
+    ['recipient seat sealed', transferView({ recipient: { pid: 'p1', sealed: 40 } }), 'recipient-departed'],
+  ] as const) {
+    it(`cancels an in-flight transfer on ${name} and notifies the peer (${reason})`, async () => {
+      const clock = { ms: 1_000 };
+      const { n0, m0, m1, ev0, ev1 } = setupTransfer(clock);
+      const payload = payloadOf(600 * 1024);
+      const sha = await computeSha256Hex(payload);
+      m1.expectReceive({ transferId: 'x', senderSlot: 0, totalBytes: payload.length, expectedSha256: sha });
+      await m0.startSend({ transferId: 'x', recipientSlot: 1, payload, payloadSha256: sha });
+      m0.syncRoomView(next);
+      assert.deepEqual(ev0.at(-1), { type: 'cancelled', role: 'sender', transferId: 'x', reason, remote: false });
+      assert.equal(m0.hasTransfer('x'), false);
+      assert.equal(n0.sent.at(-1)?.type, 'transfer-cancel');
+      assert.deepEqual(ev1.at(-1), { type: 'cancelled', role: 'receiver', transferId: 'x', reason, remote: true });
+      n0.drain();
+      assert.equal(n0.sent.filter((m) => m.type === 'transfer-chunk').length, 16, 'no chunks after cancel');
+    });
+  }
+
+  it('enforces the 15 s stall deadline for senders and receivers on tick(nowMs) with zero timers', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, n1, m0, m1, ev0, ev1 } = setupTransfer(clock);
+    const payload = payloadOf(600 * 1024);
+    const sha = await computeSha256Hex(payload);
+    await m0.startSend({ transferId: 's', recipientSlot: 1, payload, payloadSha256: sha });
+    m1.expectReceive({ transferId: 'r', senderSlot: 0, totalBytes: 10, expectedSha256: sha });
+    m0.tick(1_000 + DEFAULT_TRANSFER_STALL_DEADLINE_MS);
+    assert.equal(m0.hasTransfer('s'), true, 'exactly at the deadline is still alive');
+    m0.tick(1_000 + DEFAULT_TRANSFER_STALL_DEADLINE_MS + 1);
+    assert.deepEqual(ev0.at(-1), {
+      type: 'cancelled',
+      role: 'sender',
+      transferId: 's',
+      reason: 'error',
+      remote: false,
+    });
+    m1.tick(1_000 + DEFAULT_TRANSFER_STALL_DEADLINE_MS + 1);
+    assert.deepEqual(ev1.at(-1), {
+      type: 'cancelled',
+      role: 'receiver',
+      transferId: 'r',
+      reason: 'error',
+      remote: false,
+    });
+    assert.deepEqual(n1.sent.at(-1), { type: 'transfer-cancel', transferId: 'r', attemptId: 1, reason: 'error' });
+    assert.equal(n0.sent.at(-1)?.type, 'transfer-cancel');
+  });
+
+  it('tick() safety-pumps a missed low-water event; resumeTransfer rewinds to the receiver offset and validates it', async () => {
+    const clock = { ms: 1_000 };
+    const { n0, m0 } = setupTransfer(clock);
+    const payload = payloadOf(600 * 1024);
+    const sha = await computeSha256Hex(payload);
+    await m0.startSend({ transferId: 'p', recipientSlot: 1, payload, payloadSha256: sha });
+    n0.drain(false);
+    clock.ms += 500;
+    m0.tick(clock.ms);
+    assert.equal(m0.getSenderProgress('p')?.bytesSent, 512 * 1024, 'tick pumped the next window');
+    n0.drain(false);
+    const resumed = m0.resumeTransfer('p', 32_768);
+    assert.equal(resumed?.bytesSent, 32_768 + 256 * 1024);
+    const resends = n0.sent.filter((m) => m.type === 'transfer-chunk' && m.offset === 32_768);
+    assert.equal(resends.length, 2);
+    assert.throws(() => m0.resumeTransfer('p', payload.length + 1), RangeError);
+    assert.equal(m0.resumeTransfer('missing', 0), null);
+    m0.dispose();
+    assert.equal(m0.hasTransfer('p'), false);
+  });
+});
