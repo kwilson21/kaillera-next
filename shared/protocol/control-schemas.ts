@@ -138,6 +138,35 @@ export const ControlManualResyncRequestSchema = z
   })
   .strict();
 
+export const RtcSignalPayloadSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('offer'), sdp: z.string().min(1).max(65_536) }).strict(),
+  z.object({ kind: z.literal('answer'), sdp: z.string().min(1).max(65_536) }).strict(),
+  z
+    .object({
+      kind: z.literal('ice'),
+      candidate: z.string().min(1).max(8192),
+      sdpMid: z.string().max(128).nullable(),
+      sdpMLineIndex: z.number().int().min(0).max(64).nullable(),
+    })
+    .strict(),
+]);
+
+export type RtcSignalPayload = z.infer<typeof RtcSignalPayloadSchema>;
+
+export const ControlRtcSignalSchema = z
+  .object({
+    type: z.literal('rtc-signal'),
+    attemptId: AttemptIdSchema,
+    epoch: z.number().int().min(0).max(0xffffffff),
+    probeGeneration: z.number().int().min(1).max(0xffffffff),
+    fromSlot: SlotSchema,
+    targetSlot: SlotSchema,
+    signal: RtcSignalPayloadSchema,
+  })
+  .strict();
+
+export type ControlRtcSignal = z.infer<typeof ControlRtcSignalSchema>;
+
 export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlHelloSchema,
   ControlGapAskSchema,
@@ -148,6 +177,7 @@ export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlSealTailSchema,
   ControlTelemetrySnapshotSchema,
   ControlManualResyncRequestSchema,
+  ControlRtcSignalSchema,
 ]);
 
 export type ControlMessage = z.infer<typeof ControlMessageSchema>;
