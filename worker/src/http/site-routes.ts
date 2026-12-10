@@ -5,12 +5,12 @@ import { KNOWN_ROMS } from '../../../shared/roms/known-roms.ts';
 import { z } from '../../../shared/zod-jitless.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
-import { FeedbackRateLimiter, SlidingWindowLimiter } from './rate-limit.ts';
+import { FeedbackRateLimiter, ROOM_LOOKUP_MAX_PER_MINUTE, SlidingWindowLimiter } from './rate-limit.ts';
 
 export { FeedbackRateLimiter, SlidingWindowLimiter };
 export const FEEDBACK_MAX_BODY_BYTES = 16 * 1024;
 export const FEEDBACK_CONTEXT_MAX_CHARS = 4096;
-export const ROOM_LOOKUP_MAX_PER_MINUTE = 120;
+export const FEEDBACK_READ_DEADLINE_MS = 5_000;
 const VERSION_CACHE_MS = 60_000;
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -80,6 +80,8 @@ export interface SiteRouteDeps {
   readonly statsProvider?: () => Promise<SiteStatsExtras | null> | SiteStatsExtras | null;
   readonly feedbackSink?: (submission: FeedbackSubmission) => Promise<void> | void;
   readonly feedbackLimiter?: FeedbackRateLimiter;
+  readonly roomLookupLimiter?: SlidingWindowLimiter;
+  readonly feedbackReadDeadlineMs?: number;
 }
 export interface SiteRouteContext extends SiteRouteDeps {
   readonly rooms: Pick<RoomDirectoryAdapter, 'getRoomView'>;
@@ -102,24 +104,41 @@ async function sha256Hex(text: string): Promise<string> {
   return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** Reads at most `maxBytes` of the body; `null` when it is larger (declared or streamed). */
-async function readLimitedText(req: Request, maxBytes: number): Promise<string | null> {
+type BodyRead =
+  | { readonly kind: 'ok'; readonly text: string }
+  | { readonly kind: 'too-large' }
+  | { readonly kind: 'timeout' };
+
+/** Reads at most `maxBytes` of the body within a wall-clock deadline; the reader is cancelled on either failure. */
+async function readLimitedText(req: Request, maxBytes: number, deadlineMs: number): Promise<BodyRead> {
   const declared = Number(req.headers.get('content-length') ?? '0');
-  if (Number.isFinite(declared) && declared > maxBytes) return null;
-  if (!req.body) return '';
+  if (Number.isFinite(declared) && declared > maxBytes) return { kind: 'too-large' };
+  if (!req.body) return { kind: 'ok', text: '' };
   const reader = req.body.getReader();
   const decoder = new TextDecoder();
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const deadline = new Promise<'timeout'>((resolve) => {
+    timer = globalThis.setTimeout(() => resolve('timeout'), deadlineMs);
+  });
   let text = '';
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return text + decoder.decode();
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return null;
+  try {
+    for (;;) {
+      const next = await Promise.race([reader.read(), deadline]);
+      if (next === 'timeout') {
+        void reader.cancel().catch(() => {});
+        return { kind: 'timeout' };
+      }
+      if (next.done) return { kind: 'ok', text: text + decoder.decode() };
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return { kind: 'too-large' };
+      }
+      text += decoder.decode(next.value, { stream: true });
     }
-    text += decoder.decode(value, { stream: true });
+  } finally {
+    globalThis.clearTimeout(timer);
   }
 }
 
@@ -145,7 +164,7 @@ export function projectRoomAnswer(view: RoomView, hostFallback: string | null, r
 
 export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () => number): void {
   const feedbackLimiter = deps.feedbackLimiter ?? new FeedbackRateLimiter();
-  const roomLookupLimiter = new SlidingWindowLimiter(ROOM_LOOKUP_MAX_PER_MINUTE, 60_000);
+  const roomLookupLimiter = deps.roomLookupLimiter ?? new SlidingWindowLimiter(ROOM_LOOKUP_MAX_PER_MINUTE, 60_000);
   let cachedVersion: { readonly info: VersionInfo; readonly atMs: number } | null = null;
 
   const resolveVersion = async (): Promise<VersionInfo> => {
@@ -222,11 +241,16 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
     const ip = clientIp(c.req.raw.headers);
     const now = nowMs();
     if (!feedbackLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
-    const text = await readLimitedText(c.req.raw, FEEDBACK_MAX_BODY_BYTES);
-    if (text === null) return c.json({ error: 'Payload too large' }, 400);
+    const read = await readLimitedText(
+      c.req.raw,
+      FEEDBACK_MAX_BODY_BYTES,
+      deps.feedbackReadDeadlineMs ?? FEEDBACK_READ_DEADLINE_MS,
+    );
+    if (read.kind === 'timeout') return c.json({ error: 'Feedback body read timed out' }, 408);
+    if (read.kind === 'too-large') return c.json({ error: 'Payload too large' }, 400);
     let json: JsonValue;
     try {
-      json = JSON.parse(text);
+      json = JSON.parse(read.text);
     } catch {
       return c.json({ error: 'Invalid JSON' }, 400);
     }

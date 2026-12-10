@@ -12,13 +12,18 @@ import { createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.
 import {
   FEEDBACK_MAX_BODY_BYTES,
   FEEDBACK_MAX_JSON_DEPTH,
+  FEEDBACK_READ_DEADLINE_MS,
   FeedbackRateLimiter,
   projectRoomAnswer,
   type FeedbackSubmission,
   type VersionInfo,
 } from '../../worker/src/http/site-routes.ts';
-import { FEEDBACK_MAX_PER_HOUR } from '../../worker/src/http/rate-limit.ts';
-import { createWorkerApp } from '../../worker/src/index.ts';
+import { FEEDBACK_MAX_PER_HOUR, ROOM_LOOKUP_MAX_PER_MINUTE } from '../../worker/src/http/rate-limit.ts';
+import workerEntry, {
+  createWorkerApp,
+  resetIsolateCachesForTest,
+  type CloudflareWorkerEnv,
+} from '../../worker/src/index.ts';
 import { SfuCredentialBroker } from '../../worker/src/sfu/provider.ts';
 
 const SIGN_SECRET = 'site-routes-signing-secret-32-bytes!!!';
@@ -30,6 +35,7 @@ interface EnvOptions {
   readonly versionInfo?: VersionInfo;
   readonly withAssets?: boolean;
   readonly matchesThisWeek?: number | null;
+  readonly feedbackReadDeadlineMs?: number;
 }
 
 function makeEnv(opts: EnvOptions = {}) {
@@ -50,6 +56,7 @@ function makeEnv(opts: EnvOptions = {}) {
       feedback.push(s);
     },
     statsProvider: () => ({ matches_this_week: opts.matchesThisWeek ?? null }),
+    feedbackReadDeadlineMs: opts.feedbackReadDeadlineMs ?? FEEDBACK_READ_DEADLINE_MS,
   };
   const assetsFetcher = async (req: Request): Promise<Response> => {
     const pathname = new URL(req.url).pathname;
@@ -330,6 +337,66 @@ describe('Worker public site endpoints', () => {
     assert.equal((await postFeedback(limited, validFeedback('other ip'), '10.9.9.10')).status, 201);
     limited.clock.ms += 3_600_001;
     assert.equal((await postFeedback(limited, validFeedback('after window'), '10.9.9.9')).status, 201);
+  });
+
+  it('POST /api/feedback answers 408 and cancels the reader when the body stalls past the read deadline', async () => {
+    const env = makeEnv({ feedbackReadDeadlineMs: 40 });
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"category":"bug",'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.7.7.7' },
+      body: stalled,
+      duplex: 'half',
+    };
+    const started = Date.now();
+    const res = await env.app.request(new Request('https://worker.test/api/feedback', init));
+    assert.equal(res.status, 408);
+    assert.ok(Date.now() - started < 2_000, 'must answer promptly, not wait on the stalled body');
+    await new Promise<void>((r) => globalThis.setTimeout(r, 10));
+    assert.equal(cancelled, true);
+    assert.equal(env.feedback.length, 0);
+  });
+
+  it('enforces feedback and room-lookup limits across separate workerEntry.fetch calls (isolate-scoped limiters)', async () => {
+    resetIsolateCachesForTest();
+    try {
+      const wenv: CloudflareWorkerEnv = {
+        TOKEN_SIGNING_SECRET: SIGN_SECRET,
+        IP_HASH_SALT: IP_SALT,
+        ADMIN_KEY: 'site-routes-admin-key-2026',
+        ENVIRONMENT: 'test',
+      };
+      const headers = { 'content-type': 'application/json', 'cf-connecting-ip': '10.8.8.8' };
+      const feedbackStatuses: number[] = [];
+      for (let i = 0; i <= FEEDBACK_MAX_PER_HOUR; i += 1) {
+        const req = new Request('https://worker.test/api/feedback', {
+          method: 'POST',
+          headers,
+          body: validFeedback(`m${i}`),
+        });
+        feedbackStatuses.push((await workerEntry.fetch(req, wenv)).status);
+      }
+      assert.deepEqual(feedbackStatuses, [...Array(FEEDBACK_MAX_PER_HOUR).fill(201), 429]);
+
+      const lookupStatuses = new Set<number>();
+      for (let i = 0; i < ROOM_LOOKUP_MAX_PER_MINUTE; i += 1) {
+        const req = new Request('https://worker.test/room/NOROOM1', { headers });
+        lookupStatuses.add((await workerEntry.fetch(req, wenv)).status);
+      }
+      assert.deepEqual([...lookupStatuses], [404]);
+      const over = await workerEntry.fetch(new Request('https://worker.test/room/NOROOM1', { headers }), wenv);
+      assert.equal(over.status, 429);
+    } finally {
+      resetIsolateCachesForTest();
+    }
   });
 
   it('FeedbackRateLimiter bounds tracked keys', () => {

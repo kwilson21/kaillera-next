@@ -53,3 +53,17 @@ export class FeedbackRateLimiter extends SlidingWindowLimiter {
     super(max, windowMs, maxKeys);
   }
 }
+
+export const ROOM_LOOKUP_MAX_PER_MINUTE = 120;
+
+// Isolate-scoped: `workerEntry.fetch` builds a fresh app per request, so per-app limiters would never accumulate.
+const isolateFeedbackLimiter = new FeedbackRateLimiter();
+const isolateRoomLookupLimiter = new SlidingWindowLimiter(ROOM_LOOKUP_MAX_PER_MINUTE, 60_000);
+
+export const getIsolateFeedbackLimiter = (): FeedbackRateLimiter => isolateFeedbackLimiter;
+export const getIsolateRoomLookupLimiter = (): SlidingWindowLimiter => isolateRoomLookupLimiter;
+
+export function resetSiteLimitersForTest(): void {
+  isolateFeedbackLimiter.reset();
+  isolateRoomLookupLimiter.reset();
+}

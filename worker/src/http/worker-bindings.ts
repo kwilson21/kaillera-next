@@ -27,6 +27,7 @@ import {
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
+import { getIsolateFeedbackLimiter, getIsolateRoomLookupLimiter, resetSiteLimitersForTest } from './rate-limit.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import type {
   AdminRoomSummary,
@@ -110,7 +111,7 @@ interface MutableSfuBrokerConfig {
   livekitApiSecret?: string;
 }
 
-interface MutableWorkerAppDeps {
+interface MutableWorkerAppDeps extends Pick<SiteRouteDeps, 'feedbackLimiter' | 'roomLookupLimiter'> {
   tokenSigningSecret: string;
   ipHashSalt: string;
   adminKey: string;
@@ -156,6 +157,7 @@ export function resetIsolateCachesForTest(): void {
   isolateUploadIdempotencyCache.clear();
   isolateTurnBrokers.clear();
   isolateSfuCredentialLimiter.reset();
+  resetSiteLimitersForTest();
 }
 
 function getOrCreateIsolateTurnBroker(
@@ -474,6 +476,8 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     adminGuard: getOrCreateIsolateAdminGuard(adminKey),
     uploadIdempotencyCache: isolateUploadIdempotencyCache,
     sfuCredentialLimiter: isolateSfuCredentialLimiter,
+    feedbackLimiter: getIsolateFeedbackLimiter(),
+    roomLookupLimiter: getIsolateRoomLookupLimiter(),
   };
   if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
   if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;
