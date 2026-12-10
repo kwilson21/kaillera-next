@@ -35,6 +35,7 @@ const V2_DIRS = [
   'web/input',
   'web/demo',
   'web/play',
+  'web/streaming',
   'web/ui',
   'web/admin',
   'web/landing',

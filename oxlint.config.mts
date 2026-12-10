@@ -49,6 +49,7 @@ export default defineConfig({
         'web/landing/**/*.ts',
         'web/play/**/*.ts',
         'web/site/**/*.ts',
+        'web/streaming/**/*.ts',
         'web/ui/**/*.ts',
       ],
       rules: {
