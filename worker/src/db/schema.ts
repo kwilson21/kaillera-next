@@ -97,9 +97,38 @@ export const ogPreviews = sqliteTable(
 export type OgPreviewRow = typeof ogPreviews.$inferSelect;
 export type NewOgPreviewRow = typeof ogPreviews.$inferInsert;
 
+export const v2Feedback = sqliteTable(
+  'v2_feedback',
+  {
+    id: text('id').primaryKey(),
+    category: text('category', { enum: ['bug', 'feature', 'general'] }).notNull(),
+    message: text('message').notNull(),
+    email: text('email'),
+    page: text('page'),
+    contextJson: text('context_json'),
+    roomCode: text('room_code'),
+    matchId: text('match_id'),
+    userAgent: text('user_agent'),
+    ipHash: text('ip_hash').notNull(),
+    receivedAtMs: integer('received_at_ms').notNull(),
+    createdAt: text('created_at')
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (t) => [
+    index('idx_v2_feedback_received_at').on(t.receivedAtMs),
+    index('idx_v2_feedback_category_received_at').on(t.category, t.receivedAtMs),
+    check('chk_v2_feedback_category', sql`${t.category} IN ('bug', 'feature', 'general')`),
+  ],
+);
+
+export type V2FeedbackRow = typeof v2Feedback.$inferSelect;
+export type NewV2FeedbackRow = typeof v2Feedback.$inferInsert;
+
 export const v2Schema = {
   coreBuilds,
   krecArtifacts,
   r2DeleteQueue,
   ogPreviews,
+  v2Feedback,
 } as const;
