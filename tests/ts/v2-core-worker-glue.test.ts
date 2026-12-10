@@ -347,8 +347,9 @@ test('boot flushes stale PCM from the shared audio ring BEFORE ready and the fir
 
 test('remote-ack re-anchors the stalled retransmit at the first frame the peer lacks (generation-filtered)', () =>
   withWorker(async (w) => {
-    w.stallAfter(12); // sim frame 12 (newest local frame 14), then the engine edge-stalls like a silent peer
+    w.stallAfter(12); // sim frame 12 (newest local frame 14), then the engine edge-stalls
     w.send(bootMessage(7));
+    for (let f = 2; f <= 10; f += 1) w.send(remote(7, 1, f)); // keep GGPO pacing unblocked up to step 12
     w.send({ kind: 'remote-ack', generation: 7, slot: 1, ackFrame: 100 }); // precedes the driver: carries no news
     const lastStartFrame = (): number | null => {
       for (let i = w.out.length - 1; i >= 0; i -= 1) {
@@ -557,8 +558,8 @@ test('query-frontier responds immediately even while stalled, and seal-slot post
     w.send(remote(7, 1, 3));
     w.send(remote(7, 1, 4));
     await waitFor(
-      () => w.out.some((m) => m.kind === 'local-input' && m.startFrame === 12),
-      'engine reaches edge stall',
+      () => w.out.some((m) => m.kind === 'gap-ask' && m.targetSlot === 1),
+      'engine reaches GGPO hard-throttle stall and emits gap-ask',
     );
     w.send({ kind: 'query-frontier', generation: 7, requestId: 42, departedSlot: 1 });
     await waitFor(() => w.out.some((m) => m.kind === 'frontier' && m.requestId === 42), 'immediate frontier reply');

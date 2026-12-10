@@ -479,9 +479,9 @@ test('rollback, local slot 2: only active remote slot 0 is accepted by feedRemot
 });
 
 test('rollback, local slot 2: when remote slot 0 goes silent the stall names slot 0 only, never the vacant slot 1', () => {
-  const rig = makeRig({ mode: 'rollback', mask: MASK_SLOTS_0_AND_2, localSlot: LOCAL_SLOT, delay: 2 });
+  const rig = makeRig({ mode: 'rollback', mask: MASK_SLOTS_0_AND_2, localSlot: LOCAL_SLOT, delay: 6 });
   runFor(rig, 6500); // no remote input at all; default 5 s wall-clock stall deadline
-  assert.equal(rig.driver.getSimFrame(), EDGE_STALL_DEPTH + 2, 'frames 0..6+delay step, then the C edge stall holds');
+  assert.equal(rig.driver.getSimFrame(), EDGE_STALL_DEPTH + 6, 'frames 0..6+delay step, then the C edge stall holds');
   assert.ok(rig.notices.length >= 3);
   for (const n of rig.notices) assert.deepEqual(n.slots, [REMOTE_SLOT], 'every stall notice names slot 0 only');
   assert.equal(rig.fails.length, 1);
@@ -490,8 +490,8 @@ test('rollback, local slot 2: when remote slot 0 goes silent the stall names slo
 });
 
 test('rollback, local slot 2: stalled on slot 0, gap repair retransmits slot 2 inputs by slot id (not active index)', () => {
-  const delay = 2;
-  const held = EDGE_STALL_DEPTH + delay; // 9: the sim holds here; the stalled frame's input is frame 11
+  const delay = 6;
+  const held = EDGE_STALL_DEPTH + delay; // 13: the sim holds here; the stalled frame's input is frame 19
   const rig = makeRig({ mode: 'rollback', mask: MASK_SLOTS_0_AND_2, localSlot: LOCAL_SLOT, delay });
   runUntilFrame(rig, held, 5_000); // slot 0 is withheld: the sim runs into the C edge stall
   const sentBefore = rig.sent.length;
@@ -508,10 +508,10 @@ test('rollback, local slot 2: stalled on slot 0, gap repair retransmits slot 2 i
   for (const p of repairs) {
     assert.equal(p.slot, LOCAL_SLOT);
     assert.equal(p.ackFrame, delay - 1, 'nothing received from slot 0 yet: the ack is the bootstrap seed');
-    assert.equal(p.startFrame, held, 'oldest unacked local frame is `delay`: the window is [2, 9]');
-    assert.deepEqual(p.frames, win(held), 'frames 9..2 carry the slot 2 inputs of exactly those frames');
+    assert.equal(p.startFrame, held, 'oldest unacked local frame is `delay`: the window is [6, 13]');
+    assert.deepEqual(p.frames, win(held), 'frames 13..6 carry the slot 2 inputs of exactly those frames');
   }
-  rig.driver.noteRemoteAck(REMOTE_SLOT, delay); // slot 0 acks through frame 2: the window slides to [3, 10]
+  rig.driver.noteRemoteAck(REMOTE_SLOT, delay); // slot 0 acks through frame 6: the window slides to [7, 14]
   const sentAfterAck = rig.sent.length;
   runFor(rig, 200);
   const slid = rig.sent.slice(sentAfterAck);
@@ -519,7 +519,7 @@ test('rollback, local slot 2: stalled on slot 0, gap repair retransmits slot 2 i
   for (const p of slid) {
     assert.equal(p.slot, LOCAL_SLOT);
     assert.equal(p.startFrame, held + 1);
-    assert.deepEqual(p.frames, win(held + 1), 'frames 10..3');
+    assert.deepEqual(p.frames, win(held + 1), 'frames 14..7');
   }
 });
 

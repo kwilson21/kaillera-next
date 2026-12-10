@@ -243,8 +243,19 @@ class FakeCEngine implements CoreBridge {
 // ---------------------------------------------------------------------------------------------------------------------
 // Rig: fake clock + fake engine + EngineDriver wired through a recording DriverHost.
 // ---------------------------------------------------------------------------------------------------------------------
-type Mutants = Pick<DriverConfig, 'mutantSkipLockstepGate' | 'mutantSkipVacantFeed' | 'mutantSkipBootstrapSeed'>;
-type Packet = { attemptId: number; slot: number; startFrame: number; ackFrame: number; frames: readonly N64Input[] };
+type Mutants = Pick<
+  DriverConfig,
+  'mutantSkipLockstepGate' | 'mutantSkipVacantFeed' | 'mutantSkipBootstrapSeed' | 'mutantSkipGgpoThrottle'
+>;
+type Packet = {
+  attemptId: number;
+  slot: number;
+  startFrame: number;
+  ackFrame: number;
+  frames: readonly N64Input[];
+  targetSlot?: number;
+};
+type GapAskMsg = { attemptId: number; targetSlot: number; fromFrame: number; toFrame: number; atMs: number };
 type StatsMsg = { frame: number; rollbacks: number; fps: number; confirmedFrame: number; confirmedHash: number };
 
 interface RigOptions {
@@ -267,6 +278,7 @@ interface Rig {
   attempt: NormalizedAttempt;
   delay: number;
   sent: Array<Packet & { atMs: number }>;
+  gapAsks: GapAskMsg[];
   stats: Array<StatsMsg & { expectedHash: number; expectedRollbacks: number }>;
   notices: Array<{ slots: readonly number[]; elapsedMs: number; atMs: number }>;
   cleared: number[];
@@ -297,8 +309,12 @@ function makeRig(opts: RigOptions): Rig {
   const delay = opts.delay ?? 2;
   const attempt = normalizeAttempt(opts.mask, localSlot, delay);
   const engine = new FakeCEngine(attempt, () => clock.now, opts.edgeStallMaxTicks);
-  const rec: Pick<Rig, 'sent' | 'stats' | 'notices' | 'cleared' | 'fails' | 'stepped' | 'reads' | 'hooks' | 'fed'> = {
+  const rec: Pick<
+    Rig,
+    'sent' | 'gapAsks' | 'stats' | 'notices' | 'cleared' | 'fails' | 'stepped' | 'reads' | 'hooks' | 'fed'
+  > = {
     sent: [],
+    gapAsks: [],
     stats: [],
     notices: [],
     cleared: [],
@@ -336,6 +352,7 @@ function makeRig(opts: RigOptions): Rig {
           expectedHash: engine.sampleConfirmedHash(s.confirmedFrame) >>> 0,
           expectedRollbacks: engine.rollbackCount,
         }),
+      emitGapAsk: (p) => rec.gapAsks.push({ ...p, atMs: clock.now }),
       emitStalled: (slots, elapsedMs) => rec.notices.push({ slots, elapsedMs, atMs: clock.now }),
       emitStallCleared: () => rec.cleared.push(clock.now),
       fail: (code, message) => rec.fails.push({ code, message, atMs: clock.now }),
@@ -571,7 +588,7 @@ test('Classic invariant: a bridge that reports a rollback fails with classic-rol
 });
 
 test('rollback mode: steps through the C edge-stall boundary (7 + delay frames), then each remote frame buys one step', () => {
-  const delay = 2;
+  const delay = 6; // delay + 2 = 8 > EDGE_STALL_DEPTH (7), so C edge stall triggers before GGPO hard throttle
   const rig = makeRig({ mode: 'rollback', mask: 0b11, delay });
   runFor(rig, 400);
   assert.equal(rig.driver.getSimFrame(), EDGE_STALL_DEPTH + delay, 'frames 0..6+delay step, frame 7+delay stalls');
@@ -638,7 +655,7 @@ test('fatal engine codes fail with step-failed and stop the loop', () => {
 // Wall-clock stall deadline
 // ---------------------------------------------------------------------------------------------------------------------
 test('stall deadline is wall-clock: -5 and -6 both mean stalled; notices every 1000 ms; fail at 5000 ms, not at 600 ticks', () => {
-  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 6 });
   runFor(rig, 9000);
   const t0 = rig.engine.firstStallAtMs;
   assert.notEqual(t0, null);
@@ -675,12 +692,12 @@ test('stall deadline is wall-clock: -5 and -6 both mean stalled; notices every 1
 
 test('a custom stallTimeoutMs is honoured by both modes (wall-clock)', () => {
   for (const mode of ['rollback', 'lockstep'] as const) {
-    const rig = makeRig({ mode, mask: 0b11, delay: 2, stallTimeoutMs: 2000 });
+    const rig = makeRig({ mode, mask: 0b11, delay: 6, stallTimeoutMs: 2000 });
     runFor(rig, 6000);
     assert.equal(rig.fails.length, 1, mode);
-    // Rollback: the C engine reports the first stall. Classic: the stalled attempt sends the packet for frame 2 + delay.
+    // Rollback: the C engine reports the first stall. Classic: the stalled attempt sends the packet for frame 6 + delay.
     const start =
-      mode === 'rollback' ? (rig.engine.firstStallAtMs ?? -1) : (rig.sent.find((p) => p.startFrame === 4)?.atMs ?? -1);
+      mode === 'rollback' ? (rig.engine.firstStallAtMs ?? -1) : (rig.sent.find((p) => p.startFrame === 12)?.atMs ?? -1);
     assert.ok(start >= 0);
     const failAfter = (rig.fails[0]?.atMs ?? 0) - start;
     assert.ok(failAfter >= 2000 && failAfter < 2008, `${mode}: failed after ${failAfter} ms`);
@@ -698,7 +715,7 @@ test('Classic stall (gate, no C call) also emits notices naming the missing slot
 });
 
 test('a fast retry loop (5000 ticks inside 100 ms of fake time) must NOT fail the stall deadline', () => {
-  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, edgeStallMaxTicks: 20 });
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 6, edgeStallMaxTicks: 20 });
   runFor(rig, 400);
   assert.equal(rig.driver.isStalled(), true);
   assert.ok(rig.engine.stalledTimeoutReturns > 0, 'the C -6 code is being returned');
@@ -714,11 +731,11 @@ test('a fast retry loop (5000 ticks inside 100 ms of fake time) must NOT fail th
 });
 
 test('-6 is not terminal: delivering input after the C tick budget resumes stepping and resets the stall', () => {
-  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, edgeStallMaxTicks: 10 });
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 6, edgeStallMaxTicks: 10 });
   runFor(rig, 300);
   assert.ok(rig.engine.stalledTimeoutReturns > 0);
   const sim = rig.driver.getSimFrame();
-  deliver(rig, 1, 2 + 5);
+  deliver(rig, 1, 6 + 5);
   runFor(rig, 200);
   assert.equal(rig.driver.getSimFrame(), sim + 6);
   assert.equal(rig.fails.length, 0);
@@ -736,7 +753,7 @@ test('stalled retries run on a 4 ms cadence: earlier tick() calls do not call th
   assert.equal(rig.driver.tick(), 2);
   assert.equal(rig.reads.count, reads, 'no new sampling before the retry is due');
 
-  const eng = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  const eng = makeRig({ mode: 'rollback', mask: 0b11, delay: 6 });
   runFor(eng, 300);
   eng.driver.tick(); // the retry that is due right now
   const calls = eng.engine.stepCalls;
@@ -1169,16 +1186,16 @@ test('stalled retransmit restarts at the oldest unacked local frame and slides f
 });
 
 test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends keep the newest-K window', () => {
-  const rig = makeRig({ mode: 'rollback', mask: 0b101, localSlot: 0, delay: 2 });
+  const rig = makeRig({ mode: 'rollback', mask: 0b101, localSlot: 0, delay: 6 });
   rig.driver.noteRemoteAck(0, 50); // own slot
   rig.driver.noteRemoteAck(1, 50); // vacant slot
   rig.driver.noteRemoteAck(3, 50); // beyond numPlayers
-  runFor(rig, 100); // still stepping, never stalled
+  runFor(rig, 180); // still stepping (< EDGE_STALL_DEPTH + 6), never stalled
   assert.equal(rig.driver.isStalled(), false);
   for (const p of rig.sent) {
     assert.equal(
       p.frames.length,
-      Math.min(REDUNDANCY_K, p.startFrame - 2 + 1),
+      Math.min(REDUNDANCY_K, p.startFrame - 6 + 1),
       'newest-K window, never a repair window',
     );
   }
@@ -1188,7 +1205,7 @@ test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends
   const stalled = rig.sent.at(-1);
   assert.ok(stalled);
   assert.ok(
-    stalled.startFrame <= 2 + REDUNDANCY_K - 1,
+    stalled.startFrame <= 6 + REDUNDANCY_K - 1,
     'the ignored acks did not lift the repair anchor for the real remote (slot 2)',
   );
 });
@@ -1223,4 +1240,95 @@ test('departed-slot seal: extends stall deadline for pre-seal holes, bounds tail
   lockstep.driver.applySealFrame(1, 4);
   runFor(lockstep, 400);
   assert.ok(lockstep.driver.getSimFrame() > 10, 'lockstep advances past sealed slot once pre-seal frames are complete');
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GGPO drift pacing & gap-ask repair
+// ---------------------------------------------------------------------------------------------------------------------
+function assertGgpoHardThrottleOracle(mutant: Mutants = {}): void {
+  const delay = 2; // hard throttle holds at frameAdv = delay + 2 = 4 (simFrame = 5, before EDGE_STALL_DEPTH)
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay, mutant });
+  runFor(rig, 300);
+  assert.equal(rig.driver.getSimFrame(), 5, 'hard throttle must hold at simFrame = confirmed + delay + 2');
+  assert.equal(rig.engine.stalledEdgeReturns, 0, 'hard throttle holds before C engine edge stall');
+  assert.ok(rig.gapAsks.length >= 1, 'hard throttle emits bounded gap-ask requests');
+}
+
+test('K4 mutantSkipGgpoThrottle: real driver passes hard-throttle oracle, mutated driver overruns RED', () => {
+  assertGgpoHardThrottleOracle();
+  assert.throws(() => assertGgpoHardThrottleOracle({ mutantSkipGgpoThrottle: true }), assert.AssertionError);
+});
+
+test('GGPO soft throttle extends wake by 1 ms without holding forward step', () => {
+  const normal = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  const throttled = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  for (let f = 2; f <= 5; f += 1) deliver(normal, 1, f);
+  for (let i = 0; i < 4; i += 1) {
+    normal.clock.now = i * 17;
+    throttled.clock.now = i * 17;
+    normal.driver.tick();
+    throttled.driver.tick();
+  }
+  assert.equal(throttled.driver.getSimFrame(), 4);
+  normal.clock.now = 4 * 17;
+  throttled.clock.now = 4 * 17;
+  const wakeNormal = normal.driver.tick();
+  const wakeThrottled = throttled.driver.tick(); // steps frame 4 (frameAdv = 3 -> soft throttle!)
+  assert.equal(throttled.driver.getSimFrame(), 5);
+  assert.equal(wakeThrottled - wakeNormal, 1, 'soft throttle adds 1 ms pacing wake');
+});
+
+test('GGPO hard throttle holds until remote advances, refreshes stall deadline on active progress, and repairs gap-ask', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, stallTimeoutMs: 500 });
+  runFor(rig, 400);
+  assert.equal(rig.driver.getSimFrame(), 5);
+  assert.equal(rig.fails.length, 0);
+
+  // Actively progressing remote: delivering 1 frame every 200 ms keeps clearing/advancing past 500 ms without stall-timeout.
+  for (let f = 2; f <= 8; f += 1) {
+    deliver(rig, 1, f);
+    runFor(rig, 200);
+  }
+  assert.equal(rig.fails.length, 0, 'actively progressing remote must not trip stall-timeout');
+  assert.ok(rig.driver.getSimFrame() >= 10);
+
+  // Dead remote: trips stall-timeout after 500 ms.
+  runFor(rig, 1000);
+  assert.deepEqual(
+    rig.fails.map((f) => f.code),
+    ['stall-timeout'],
+  );
+
+  // handleGapAsk replies with cached local inputs targeted to requester slot.
+  const responder = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  deliver(responder, 1, 10);
+  runFor(responder, 200);
+  responder.sent.length = 0;
+  responder.driver.handleGapAsk(1, 0, 2, 5);
+  assert.equal(responder.sent.length, 1);
+  assert.equal(responder.sent[0]?.targetSlot, 1);
+  assert.equal(responder.sent[0]?.startFrame, 5);
+  assert.equal(responder.sent[0]?.frames.length, 4);
+
+  // Forged requester / non-local target / out-of-range are ignored.
+  responder.driver.handleGapAsk(0, 0, 2, 5);
+  responder.driver.handleGapAsk(2, 0, 2, 5);
+  responder.driver.handleGapAsk(1, 1, 2, 5);
+  assert.equal(responder.sent.length, 1);
+});
+
+test('3P mixed-peer stall: P1 active and P2 silent causes stall-timeout naming waiting slot 2 only', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b111, delay: 2, stallTimeoutMs: 1500 });
+  // P1 advances continuously while P2 never sends a single remote input after bootstrap.
+  for (let f = 2; f <= 30; f += 1) deliver(rig, 1, f);
+  runFor(rig, 1700);
+  assert.deepEqual(
+    rig.fails.map((f) => f.code),
+    ['stall-timeout'],
+  );
+  assert.match(rig.fails[0]?.message ?? '', /slot\(s\) 2\b/);
+  assert.ok(rig.notices.length >= 1);
+  for (const n of rig.notices) {
+    assert.deepEqual(n.slots, [2]);
+  }
 });

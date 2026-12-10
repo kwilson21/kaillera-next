@@ -37,6 +37,8 @@ let driver: EngineDriver | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let earlyRemote: EarlyRemoteInput[] = [];
 let earlySeals: EarlySeal[] = [];
+let earlyNeuralEnabled: boolean | null = null;
+let earlyNeuralModelB64: string | null = null;
 
 function cancelTimer(): void {
   if (timer !== null) scope.clearTimeout(timer);
@@ -66,11 +68,25 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
   return {
     nowMs: () => performance.now(),
     readLocalInput: () => input.consumeForward(),
-    sendLocalInput: (p) => post({ kind: 'local-input', generation: gen, ...p }),
+    sendLocalInput: (p) =>
+      post(
+        p.targetSlot !== undefined
+          ? { kind: 'local-input', generation: gen, ...p }
+          : {
+              kind: 'local-input',
+              generation: gen,
+              attemptId: p.attemptId,
+              slot: p.slot,
+              startFrame: p.startFrame,
+              ackFrame: p.ackFrame,
+              frames: p.frames,
+            },
+      ),
     onStepped: drain,
     emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
     emitConfirmedHash: (attemptId, frame, hash) =>
       post({ kind: 'confirmed-hash', generation: gen, attemptId, frame, hash }),
+    emitGapAsk: (p) => post({ kind: 'gap-ask', generation: gen, ...p }),
     emitStalled: (waitingSlots, elapsedMs) => post({ kind: 'stalled', generation: gen, waitingSlots, elapsedMs }),
     emitStallCleared: () => post({ kind: 'stall-cleared', generation: gen }),
     fail: (code, message) => {
@@ -102,6 +118,12 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     if (stopRequested) return;
     const attempt = normalizeAttempt(msg.activeSlotMask, msg.localSlot, msg.delayFrames);
     loaded.rbInit(msg.attemptId, attempt.localSlot, attempt.numPlayers, attempt.delayFrames);
+    const modelB64 = earlyNeuralModelB64 ?? msg.neuralModelB64 ?? null;
+    if (modelB64) loaded.loadNeuralWeights?.(modelB64);
+    const neuralEnabled = earlyNeuralEnabled ?? msg.neuralEnabled;
+    if (neuralEnabled !== undefined) loaded.setNeuralEnabled?.(neuralEnabled);
+    earlyNeuralModelB64 = null;
+    earlyNeuralEnabled = null;
     const ring = new SabAudioRing(msg.audioSab);
     const drain = createAudioDrain(loaded.mod, ring, msg.audioSampleRate > 0 ? msg.audioSampleRate : 48000);
     const host = makeHost(gen, new InputSabReader(msg.inputSab), drain);
@@ -118,6 +140,8 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
   } catch (err) {
     earlyRemote = [];
     earlySeals = [];
+    earlyNeuralEnabled = null;
+    earlyNeuralModelB64 = null;
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
   }
@@ -131,6 +155,8 @@ async function handleStop(gen: number): Promise<void> {
   driver = null;
   earlyRemote = [];
   earlySeals = [];
+  earlyNeuralEnabled = null;
+  earlyNeuralModelB64 = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
   core = null;
@@ -157,6 +183,14 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     }
   } else if (msg.kind === 'remote-ack') {
     driver?.noteRemoteAck(msg.slot, msg.ackFrame); // acks that precede the driver carry no news: dropped
+  } else if (msg.kind === 'gap-ask') {
+    driver?.handleGapAsk(msg.fromSlot, msg.targetSlot, msg.fromFrame, msg.toFrame);
+  } else if (msg.kind === 'set-neural-enabled') {
+    if (core) core.setNeuralEnabled?.(msg.enabled);
+    else if (pendingBoot && !stopRequested) earlyNeuralEnabled = msg.enabled;
+  } else if (msg.kind === 'load-neural-weights') {
+    if (core) core.loadNeuralWeights?.(msg.modelB64);
+    else if (pendingBoot && !stopRequested) earlyNeuralModelB64 = msg.modelB64;
   } else if (msg.kind === 'query-frontier') {
     post({
       kind: 'frontier',

@@ -397,6 +397,38 @@ static void test_departed_slot_seals(bool inject_mutant) {
   kn_null_video_destroy_vtbl(&nv_ref);
 }
 
+static void test_classic_lockstep_zero_rollbacks_parity(void) {
+  kn_core_vtbl_t nv_a = kn_null_video_create_vtbl();
+  kn_core_vtbl_t nv_b = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng_a;
+  kn_rb_engine_t eng_b;
+
+  assert(kn_rb_init(&eng_a, nv_a, 31, 0, 2, 2, SSB64_SHA, false));
+  assert(kn_rb_init(&eng_b, nv_b, 31, 1, 2, 2, SSB64_SHA, false));
+
+  for (int32_t f = 0; f < 120; f += 1) {
+    kn_input_t p0 = make_input(f, 0);
+    kn_input_t p1 = make_input(f, 1);
+    assert(kn_rb_feed_input(&eng_a, 1, f + 2, p1) == 0);
+    assert(kn_rb_feed_input(&eng_b, 0, f + 2, p0) == 0);
+    assert(kn_rb_step(&eng_a, p0) == f + 1);
+    assert(kn_rb_step(&eng_b, p1) == f + 1);
+    assert(eng_a.rollback_count == 0u && eng_b.rollback_count == 0u);
+    assert(eng_a.mispredict_count == 0u && eng_b.mispredict_count == 0u);
+  }
+
+  const kn_page_checkpoint_t *ca = kn_rb_sample_confirmed_hash(&eng_a, 118);
+  const kn_page_checkpoint_t *cb = kn_rb_sample_confirmed_hash(&eng_b, 118);
+  assert(ca != NULL && cb != NULL);
+  assert(ca->rdram_hash == cb->rdram_hash && ca->cpu_hash == cb->cpu_hash);
+  assert(kn_page_hash_first_diff(ca, cb) == -1);
+
+  kn_rb_destroy(&eng_a);
+  kn_rb_destroy(&eng_b);
+  kn_null_video_destroy_vtbl(&nv_a);
+  kn_null_video_destroy_vtbl(&nv_b);
+}
+
 int main(int argc, char **argv) {
   bool mutant = (argc > 1 && strcmp(argv[1], "--mutant") == 0);
   test_page_hash_budget_and_diff();
@@ -405,6 +437,7 @@ int main(int argc, char **argv) {
   test_straight_vs_forced_rollbacks_parity(mutant);
   test_codex_core_safety_invariants();
   test_departed_slot_seals(mutant);
+  test_classic_lockstep_zero_rollbacks_parity();
   printf("C11 v2 core native verification passed (mutant=%s).\n", mutant ? "true" : "false");
   return 0;
 }
