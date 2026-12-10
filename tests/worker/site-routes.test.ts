@@ -414,8 +414,14 @@ describe('Worker public site endpoints', () => {
       assert.equal(await res.text(), 'asset:/privacy.html');
       assert.equal(res.headers.get('cross-origin-embedder-policy'), null);
     }
-    const root = await env.app.request('https://worker.test/');
-    assert.equal(await root.text(), 'asset:/lobby/lobby-v2.html');
+    for (const path of ['/', '/index.html']) {
+      const root = await env.app.request(`https://worker.test${path}`);
+      assert.equal(root.status, 200, path);
+      assert.equal(await root.text(), 'asset:/landing/landing-v2.html', path);
+      assert.equal(root.headers.get('cross-origin-embedder-policy'), null, path);
+      const csp = root.headers.get('content-security-policy') ?? '';
+      assert.doesNotMatch(csp, /'unsafe-inline'|'unsafe-eval'/, path);
+    }
   });
 
   it('/join and /join/ serve join.html without COEP and keep the landing CSP script-src strict', async () => {
@@ -446,11 +452,17 @@ describe('Worker public site endpoints', () => {
         'privacy.html',
         'join.html',
         'static/dist/v2-join.js',
+        'landing/landing-v2.html',
+        'landing/landing-v2.css',
+        'static/dist/v2-landing.js',
+        'static/shots/s1-room.webp',
       ]) {
         assert.equal(existsSync(join(outDir, rel)), true, `${rel} must be staged`);
       }
       assert.match(readFileSync(join(outDir, 'static/version.json'), 'utf8'), /"version"/);
-      assert.match(readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8'), /^COPY web\/join web\/join$/m);
+      const dockerfile = readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8');
+      assert.match(dockerfile, /^COPY web\/join web\/join$/m);
+      assert.match(dockerfile, /^COPY web\/landing web\/landing$/m);
 
       assert.throws(
         () =>

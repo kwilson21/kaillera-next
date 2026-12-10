@@ -20,6 +20,7 @@ const V2_ESM_ENTRIES = {
   'v2-play': 'web/play/index.ts',
   'v2-lobby': 'web/lobby/index.ts',
   'v2-join': 'web/join/index.ts',
+  'v2-landing': 'web/landing/index.ts',
 };
 
 await Promise.all([
@@ -102,6 +103,7 @@ for (const staticAsset of [
   'changelog.json',
   'neural_predictor_model.json',
   'og',
+  'shots',
 ]) {
   const srcAbs = resolve(root, 'web/static', staticAsset);
   if (existsSync(srcAbs)) {
@@ -117,6 +119,8 @@ for (const [srcRel, dstRel] of [
   ['web/demo/lab.html', 'demo/lab.html'],
   ['web/privacy.html', 'privacy.html'],
   ['web/join/join-v2.html', 'join.html'],
+  ['web/landing/landing-v2.html', 'landing/landing-v2.html'],
+  ['web/landing/landing-v2.css', 'landing/landing-v2.css'],
 ]) {
   const srcAbs = resolve(root, srcRel);
   const dstAbs = resolve(workerAssetsDir, dstRel);

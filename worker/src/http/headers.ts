@@ -25,12 +25,11 @@ export const STRICT_V2_PLAY_CSP =
   "form-action 'self'; " +
   "frame-ancestors 'self'";
 
-/* Transitional landing CSP: keeps script-src strictly 'self', allows style-src-attr for legacy web/index.html logo CSS vars until Phase 2 landing rewrite. */
+/* Strict landing CSP: landing-v2.html, join-v2.html, and privacy.html have zero inline scripts or styles. */
 export const LANDING_PAGE_CSP =
   "default-src 'self'; " +
   "script-src 'self'; " +
   "style-src 'self'; " +
-  "style-src-attr 'unsafe-inline'; " +
   "connect-src 'self'; " +
   "img-src 'self' data:; " +
   "font-src 'self'; " +
