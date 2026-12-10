@@ -225,7 +225,7 @@ export class ControlTransferManager {
     for (const id of Array.from(this.senders.keys())) this.cancelSender(id, reason);
   }
 
-  /** Cancels an active or paused receiver, releases its buffer, and notifies the sender. */
+  /** Cancels an active or paused receiver, optionally preserving partial bytes on transient errors. */
   cancelReceive(transferId: string, reason: TransferCancelReason = 'error', preservePartial = false): boolean {
     if (this.receivers.has(transferId)) {
       this.cancelReceiver(transferId, reason, true, preservePartial);
@@ -233,6 +233,7 @@ export class ControlTransferManager {
     }
     const paused = this.pausedReceivers.get(transferId);
     if (!paused) return false;
+    if (preservePartial && reason === 'error') return true;
     this.pausedReceivers.delete(transferId);
     this.o.transport.sendControl(
       { type: 'transfer-cancel', transferId, attemptId: paused.attemptId, reason },

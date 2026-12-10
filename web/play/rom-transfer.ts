@@ -269,9 +269,10 @@ export class RomTransferCoordinator {
   setSharingEnabled(enabled: boolean): void {
     this.sharingEnabled = enabled;
     if (!enabled) {
-      this.transfers.cancelAllSends('rom-changed');
+      this.transfers.cancelAllSends('error');
       if (this.receiver.phase !== 'idle' && this.receiver.phase !== 'complete') {
         this.applyReceiverEvent({ kind: 'sharing-off' });
+        if (this.activeTransferId) this.transfers.cancelReceive(this.activeTransferId, 'error', true);
       }
     } else if (enabled && this.acceptedOffer && this.receiver.phase === 'paused') {
       this.applyReceiverEvent({ kind: 'sharing-on' });
