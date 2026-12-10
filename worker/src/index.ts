@@ -325,6 +325,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     const original = url.pathname;
     if (url.pathname === '/') url.pathname = '/lobby/lobby-v2.html';
     else if (url.pathname === '/privacy' || url.pathname === '/privacy/') url.pathname = '/privacy.html';
+    else if (url.pathname === '/join' || url.pathname === '/join/') url.pathname = '/join.html';
     return deps.assetsFetcher(url.pathname !== original ? new Request(url.toString(), c.req.raw) : c.req.raw);
   });
 
