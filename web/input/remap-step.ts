@@ -145,11 +145,11 @@ export function wizardProfileFromPadProfile(current: PadProfile): WizardPadProfi
   const axesEntries: [string, StickAxis][] = [];
   const sx = current.axes?.stickX;
   const sy = current.axes?.stickY;
-  if (sx && sx.bits && sx.bits.length >= 2) {
-    axesEntries.push(['stickX', { index: sx.index, bits: [sx.bits[0] ?? 16, sx.bits[1] ?? 17] }]);
+  if (sx) {
+    axesEntries.push(['stickX', { index: sx.index, bits: [sx.bits?.[0] ?? 16, sx.bits?.[1] ?? 17] }]);
   }
-  if (sy && sy.bits && sy.bits.length >= 2) {
-    axesEntries.push(['stickY', { index: sy.index, bits: [sy.bits[0] ?? 18, sy.bits[1] ?? 19] }]);
+  if (sy) {
+    axesEntries.push(['stickY', { index: sy.index, bits: [sy.bits?.[0] ?? 18, sy.bits?.[1] ?? 19] }]);
   }
   const axisButtonsEntries: [number, AxisButtons][] = [];
   for (const [k, v] of Object.entries(current.axisButtons ?? {})) {

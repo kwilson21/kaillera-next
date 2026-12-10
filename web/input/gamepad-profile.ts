@@ -171,8 +171,7 @@ export function createSafeGamepadStorage(rawStorage?: StorageBackingLike | null)
       const backing = resolveBacking();
       if (backing) {
         try {
-          const val = backing.getItem(key);
-          if (val !== null) return val;
+          return backing.getItem(key);
         } catch {
           /* fall through to in-memory store */
         }
