@@ -5,13 +5,16 @@ import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
+import type { DesyncNotice } from '../../web/netcode/rollback-types.ts';
 import type { LiveEmulatorHandle, LiveEmulatorOptions } from '../../web/play/live-emulator.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import type { LoadedRomRecord } from '../../web/play/rom-library.ts';
 import type { PlaySessionController } from '../../web/play/session-controller.ts';
+import type { WasmWorkerOutMessage } from '../../web/workers/worker-protocol.ts';
 
 /**
  * The real `live-emulator.ts`, `EngineSession` and `attempt-plan.ts` run as shipped. Only the browser-bound modules
@@ -25,6 +28,7 @@ export class CoreHost {
   constructor(o) { this.o = o; this.canvas = { tabIndex: -1, focus() { globalThis.knRoomProbe.focus += 1; } }; }
   getCanvas() { return this.canvas; }
   async boot(p) {
+    globalThis.knRoomProbe.onWorkerMessage = this.o.onMessage;
     queueMicrotask(() => this.o.onMessage({ kind: 'ready', generation: 1, frame: 0, numPlayers: 1, activeSlotMask: p.activeSlotMask }));
   }
   async stop() {}
@@ -53,6 +57,7 @@ interface Probe {
   onRom: ((record: LoadedRomRecord) => void) | null;
   remoteInputs: Array<{ slot: number; frame: number }>;
   remoteAcks: Array<{ slot: number; ackFrame: number }>;
+  onWorkerMessage?: (msg: WasmWorkerOutMessage) => void;
 }
 
 class FakeEl {
@@ -194,7 +199,10 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
   let localSlot: number | null = 0;
   let currentView = lobby;
   const started: Array<Parameters<PlaySessionController['startAttempt']>[0]> = [];
+  const desyncNotices: DesyncNotice[] = [];
+  const sentControls: ControlMessage[] = [];
   const inputListeners: Array<(fromSlot: number, payload: Uint8Array) => void> = [];
+  const controlListeners: Array<(fromSlot: number, msg: ControlMessage) => void> = [];
   const handle = mountLiveEmulator({
     doc,
     stage: Object.create(null),
@@ -203,6 +211,9 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     controller: Object.assign(Object.create(null), {
       getLocalSlot: () => localSlot,
       getLatestView: () => currentView,
+      handleDesyncNotice: (notice: DesyncNotice) => {
+        desyncNotices.push(notice);
+      },
       startAttempt: (o: Parameters<PlaySessionController['startAttempt']>[0]) => {
         started.push(o);
         return true;
@@ -212,6 +223,13 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
       onInputs: (cb: (fromSlot: number, payload: Uint8Array) => void) => {
         inputListeners.push(cb);
         return () => {};
+      },
+      onControl: (cb: (fromSlot: number, msg: ControlMessage) => void) => {
+        controlListeners.push(cb);
+        return () => {};
+      },
+      sendControl(msg: ControlMessage) {
+        sentControls.push(msg);
       },
       sendInputs() {},
     }),
@@ -289,6 +307,21 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     onInputsCb(1, matched);
     assert.deepEqual(probe.remoteInputs, [{ slot: 1, frame: 0 }]);
     assert.deepEqual(probe.remoteAcks, [{ slot: 1, ackFrame: 0 }]);
+    probe.onWorkerMessage?.({ kind: 'confirmed-hash', generation: 1, attemptId: 1, frame: 30, hash: 0x12345678 });
+    assert.deepEqual(sentControls, [
+      { type: 'confirmed-hash', attemptId: 1, slot: 0, frame: 30, rdramHash: 0x12345678, cpuHash: 0 },
+    ]);
+    controlListeners[0]?.(1, {
+      type: 'confirmed-hash',
+      attemptId: 1,
+      slot: 1,
+      frame: 30,
+      rdramHash: 0xdeadbeef,
+      cpuHash: 0,
+    });
+    assert.deepEqual(desyncNotices, [
+      { attemptId: 1, frame: 30, localRdramHash: 0x12345678, remoteRdramHash: 0xdeadbeef, remoteSlot: 1 },
+    ]);
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'during a real attempt the Room button does not cover the match');
     localSlot = 1;

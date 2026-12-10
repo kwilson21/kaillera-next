@@ -16,6 +16,7 @@ import {
 import { CoreHost } from './core-host.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
+import { LiveNetplaySync } from './live-netplay-sync.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
@@ -112,6 +113,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
   };
 
+  const sync = new LiveNetplaySync({
+    transport,
+    getLocalSlot: () => controller.getLocalSlot(),
+    onDesyncNotice: (notice) => {
+      controller.handleDesyncNotice(notice);
+    },
+  });
+
   const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
     switch (msg.kind) {
       case 'ready': {
@@ -141,6 +150,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
           perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
         }
         opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks });
+        break;
+      case 'confirmed-hash':
+        sync.handleWorkerConfirmedHash(msg.attemptId, controller.getLocalSlot() ?? 0, msg.frame, msg.hash);
         break;
       case 'stalled': {
         // Non-fatal: the status line lives in the (hidden) ROM overlay, so also show it in the toolbar readout.
@@ -311,6 +323,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
 
   return {
     applyRoomView(view: RoomView): void {
+      sync.syncRoomView(view);
       session.applyRoomView(view);
       const localSlot = controller.getLocalSlot();
       const localPid = localSlot === null ? null : (view.seats.find((s) => s.slot === localSlot)?.pid ?? null);
@@ -334,6 +347,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       disposed = true;
       for (const off of detach.splice(0)) off();
       unsubInputs();
+      sync.dispose();
       controls.dispose();
       romLoader.dispose();
       session.dispose(); // before the audio graph: an in-flight boot must not recreate it

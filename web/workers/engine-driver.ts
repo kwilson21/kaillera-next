@@ -53,6 +53,7 @@ export interface DriverHost {
   /** Called after every successful step with the number of frames simulated so far (worker drains PCM here). */
   onStepped(simFrame: number): void;
   emitStats(s: { frame: number; rollbacks: number; fps: number; confirmedFrame: number; confirmedHash: number }): void;
+  emitConfirmedHash?(attemptId: number, frame: number, hash: number): void;
   emitStalled(waitingSlots: readonly number[], elapsedMs: number): void;
   emitStallCleared(): void;
   fail(code: 'stall-timeout' | 'classic-rollback-invariant' | 'step-failed', message: string): void;
@@ -135,6 +136,7 @@ export class EngineDriver {
   private fpsWindowStartMs: number;
   private fpsWindowFrames = 0;
   private lastFps = 60;
+  private nextHashCheckpointFrame = STATS_EVERY_FRAMES;
 
   constructor(bridge: CoreBridge, host: DriverHost, cfg: DriverConfig) {
     this.bridge = bridge;
@@ -268,6 +270,16 @@ export class EngineDriver {
       return false;
     }
     this.host.onStepped(this.simFrame);
+    if (this.remoteSlots.length > 0) {
+      while (
+        this.tracker.getLocalConfirmedFrame() >= this.nextHashCheckpointFrame &&
+        this.nextHashCheckpointFrame < this.simFrame
+      ) {
+        const h = this.bridge.sampleConfirmedHash(this.nextHashCheckpointFrame) >>> 0;
+        if (h !== 0) this.host.emitConfirmedHash?.(this.cfg.attemptId, this.nextHashCheckpointFrame, h);
+        this.nextHashCheckpointFrame += STATS_EVERY_FRAMES;
+      }
+    }
     if (this.simFrame % STATS_EVERY_FRAMES === 0) this.emitStats(now);
     return true;
   }
