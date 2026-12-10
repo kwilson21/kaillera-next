@@ -100,6 +100,7 @@ for (const staticAsset of [
   'fonts',
   'version.json',
   'changelog.json',
+  'neural_predictor_model.json',
   'og',
 ]) {
   const srcAbs = resolve(root, 'web/static', staticAsset);

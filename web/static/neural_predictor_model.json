@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "weights_count": 692,
+  "sha256": "ec2c87e658a8610df2b1f913365b32b738e5bd8e236dbc889fb24c2fc9aee84e",
+  "model_b64": "AgAAAAoAAAABAAAA/f///wAAAAABAAAACAAAAAcAAAD9////+////wAAAAABAAAAHwAAAOj///8AAAAAAAAAAAAAAAD/////yv///9L///8XAAAA/Pf//wUCAACE+v//bwAAAN7///+I////3AEAAEUBAADD////Ifz//3EAAAAYAAAAAwEAAE8EAAAY/f//y////6r///9w////GQAAAA3////LAAAA9Q0AAIz///+uAQAAdPv//4QAAABQAAAAzv///3kAAABwAAAAJwEAAPUMAAAP8v//lf///xAAAABx/v//nwIAAHb///9n/f//ff7//zz+//+u/v//mf7//9L///+/AQAA/////1D9//8AAAAAAAAAAP////8AAAAA6////8v///8t8v//ywoAAPL///8TAAAAfvH//2kRAABb////qgAAAAAAAAAAAAAAI////yv///9rHAAAtgAAABP1//+JAwAAogAAADgBAAAKAAAA4f///4L///8BAAAAPP///4YAAAAQAQAA9f7//4f8///9AQAA0f7//zIAAAC7////RgAAAKL9//+H/f//cPv//4kBAAB+AAAA1v////n/////////BQAAAAsAAAD9////2v///xIAAADv////5////5AAAADj////GgAAAP/////RCQAA7f///+b///8gAAAAFQAAAAkAAAATCAAAWvr//7MBAABkAAAArQAAAF3///9D////0P///+3///8A+///swAAAEUAAABl////3QEAABIBAACP////EQAAAK35//8W+P//Fv///zr////o+P//twAAAM4DAAAw9v//bf////v///+XAAAA5v///78AAAD0AAAAdAMAAEANAACN////YP///9n8///uAAAAAAEAAID///9s/v//5P///3oAAACOAAAAEv///wIAAAC68///bgEAAGQGAACeAgAAXAAAAAwAAACZ/v//VAAAAKr///+z////IAAAANwAAAAOAAAA3f///zgAAAD3/v//rf///6T///8S/v//Lfz//48AAACrAQAA6/j//wX6//+q////ef///wgAAAD1////dgAAAHH///+LBwAAc/j//53///+T////Tg0AAKjy///T////FAAAAOn////o////DP///2H+///gAwAAlAAAAPn///9+////2////y4AAAD0////9v///0kAAACs////JgAAAAgAAABsBQAApvv//9b///8XAAAA1QIAAGz+///Q////7f////L///8JAAAATwAAANABAAAgBQAA+fn///7////Z////cf///zv////S////Cv7//070///y/P//jQAAAPUAAAAH/f//WQIAAHoAAADa/v//2v///6T////R////HAAAAHj9//+h////sv///7BV///xmv//lRUAAKORAQAh7f//0soAAKya//8Njv//ecYAAEP7///mI///8v////X////o////CQAAAAYAAADv////9////+7///8IAAAADQAAAPv////t////8////xEAAAAcAAAA9////wQAAADw////+f///xcAAAAJAAAA9v////v///8VAAAA8////wEAAAAGAAAABgAAAPL////y////FQAAAAkAAAAKAAAAAQAAAPv///8JAAAA9P////r////0////+v///wUAAADy////9/////D///8JAAAA+/////v////y////DwAAAPX////p////CQAAAAcAAAAMAAAA9////+////8IAAAADQAAAAUAAADu////DgAAABEAAAAcAAAA9////wQAAAAKAAAA+f///xcAAAAJAAAA9v///wYAAAAVAAAADQAAAAEAAAAGAAAABgAAAPP///8KAAAAFQAAAAoAAAAKAAAAAQAAAAYAAAAJAAAADgAAAPr////z////+v///wYAAAALAAAA9/////D///8JAAAA/P///wYAAADx////DgAAAPT////q////CQAAAAYAAAARAAAA9////+////8IAAAADAAAAAYAAADu////DQAAABEAAAAcAAAA9////wQAAAARAAAA+f///xcAAAAJAAAA9v///wcAAAAVAAAADAAAAAIAAAAGAAAABgAAAPP///8PAAAAFQAAAAkAAAAJAAAAAQAAAAkAAAAIAAAADQAAAPr////z////+v///wUAAAARAAAA9/////H///8JAAAA/P///wgAAADx////8f////X////p////CQAAAAYAAADx////9////+////8IAAAADQAAAPr////u////8f///xEAAAAcAAAA9////wQAAADw////+f///xcAAAAJAAAA9v////r///8VAAAA8////wEAAAAGAAAABgAAAPL////y////FQAAAAkAAAAKAAAAAQAAAPv///8JAAAA8/////r////0////+v///wUAAADy////9/////D///8JAAAA+/////r////y////9P////n////p////CQAAAAYAAADx////+v///+7////2////DQAAAPv////u////8////xEAAAAcAAAA9////wQAAADw////+v///xcAAAD3////9v////r///8VAAAA8/////////8GAAAABwAAAPH////y////FQAAAAoAAAD7////AgAAAPv///8JAAAA9P////r////0////+v///wUAAADy////+v////H////1/////P////v////y////DwAAAPj////q////CQAAAAYAAAAMAAAA+v///+7////2////DQAAAAUAAADu////DgAAABEAAAAcAAAA9////wQAAAALAAAA+f///xcAAAD2////9v///wUAAAAVAAAADgAAAP////8FAAAACAAAAPH///8JAAAAFQAAAAoAAAD6////AgAAAAYAAAAIAAAADwAAAPr////z////+////wYAAAAMAAAA+v////D////1/////P///wUAAADx////DgAAAPj////q////CQAAAAYAAAARAAAA+v///+7////2////DQAAAAcAAADu////DQAAABEAAAAcAAAA9////wQAAAARAAAA+f///xcAAAD3////9v///wcAAAAVAAAADAAAAP////8FAAAABwAAAPH///8PAAAAFQAAAAoAAAD7////AQAAAAkAAAAJAAAADgAAAPr////z////+////wUAAAARAAAA+v////H////2/////P///wgAAADx////8v////n////p////CQAAAAYAAADy////+v///+7////2////DQAAAPr////u////8f///xEAAAAcAAAA9////wQAAADw////+v///xcAAAD3////9v////n///8VAAAA8/////////8GAAAABwAAAPH////y////FQAAAAoAAAD7////AgAAAPv///8JAAAA8/////r////0////+v///wUAAADy////+v////H////1/////P////r////y////HAMAAOn///+vAQAAf/7//wj+//+o////bgEAADb+//+e/v//+f///48BAADR/v//Tf7//+b///+uAQAAfP7//0f+//8+AAAA8gIAAGr+//8k/v//JAAAAO0CAABR/v//oP7//1kAAADoAgAA0v7//0T+//87AAAA8gIAAGf+//8=",
+  "generated_at": "2026-12-07T20:25:57+00:00",
+  "training_mode": "synthetic",
+  "profile": {
+    "source": "default-smash64-calibrated",
+    "matches_sampled": 0,
+    "mispredictions_sampled": 0,
+    "depth_weights": [0.34, 0.28, 0.18, 0.1, 0.06, 0.04],
+    "gap_weights": [0.68, 0.2, 0.08, 0.04],
+    "button_change_rate": 0.24,
+    "stick_snap_center_rate": 0.36,
+    "stick_ramp_rate": 0.22,
+    "stick_hold_after_move_rate": 0.28,
+    "cstick_activity_rate": 0.16,
+    "idle_fraction": 0.18,
+    "mean_button_hold": 6.5
+  },
+  "verification": {
+    "train_samples": 60756,
+    "real_train_samples": 0,
+    "synth_train_samples": 60756,
+    "real_heldout": {
+      "predictions": 0,
+      "stock_rollbacks": 0,
+      "stock_steps": 0,
+      "neural_rollbacks": 0,
+      "neural_steps": 0
+    },
+    "heldout": {
+      "predictions": 57216,
+      "stock_rollbacks": 29408,
+      "stock_steps": 79884,
+      "neural_rollbacks": 25541,
+      "neural_steps": 71393,
+      "full_rollbacks": 22937,
+      "full_steps": 64636
+    },
+    "ramps": {
+      "stock_rollbacks": 5732,
+      "stock_steps": 15825,
+      "full_rollbacks": 4161,
+      "full_steps": 11719
+    },
+    "adversarial": {
+      "stock_rollbacks": 19071,
+      "stock_steps": 45283,
+      "neural_rollbacks": 19071,
+      "neural_steps": 45283,
+      "full_rollbacks": 19071,
+      "full_steps": 45283
+    },
+    "heldout_rollback_reduction": 0.22,
+    "heldout_replay_step_reduction": 0.1909,
+    "ramp_replay_step_reduction": 0.2595,
+    "adversarial_replay_step_delta": 0.0
+  }
+}

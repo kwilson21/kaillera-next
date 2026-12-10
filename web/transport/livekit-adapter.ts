@@ -264,6 +264,10 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     return this.rttBySlot.get(remoteSlot) ?? 40;
   }
 
+  getMeasuredRttMs(remoteSlot: number): number | null {
+    return this.rttBySlot.get(remoteSlot) ?? null;
+  }
+
   updateRttMs(remoteSlot: number, rttMs: number): void {
     if (Number.isFinite(rttMs) && rttMs >= 0) {
       this.rttBySlot.set(remoteSlot, rttMs);

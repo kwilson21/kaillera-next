@@ -1,0 +1,53 @@
+import { MAX_DELAY, MIN_DELAY, SOLO_DELAY } from '../../shared/constants.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+
+export const DEFAULT_AUTO_DELAY_FRAMES = 2;
+const AUTO_DELAY_FRAME_MS = 16.67;
+
+/**
+ * Computes optimal fixed delay from live peer RTTs:
+ * - Solo (<= 1 connected player): 0 (`SOLO_DELAY`)
+ * - Unknown / unmeasured RTT across active remotes: fallback `2`
+ * - Otherwise: `clamp(round(maxPeerRttMs / (2 * 16.67)), MIN_DELAY, MAX_DELAY)`
+ */
+export function computeAutoDelayFrames(
+  view: RoomView | null,
+  localSlot: number | null,
+  getPeerRttMs?: ((slot: number) => number | null | undefined) | undefined,
+): number {
+  if (!view) return SOLO_DELAY;
+  let connectedCount = 0;
+  const remoteSlots: number[] = [];
+  for (const seat of view.seats) {
+    if (seat.pid === null || !seat.connected) continue;
+    connectedCount += 1;
+    if (seat.slot !== localSlot) remoteSlots.push(seat.slot);
+  }
+  if (connectedCount <= 1 || remoteSlots.length === 0) return SOLO_DELAY;
+
+  let maxRttMs = 0;
+  let hasMeasured = false;
+  if (getPeerRttMs) {
+    for (const slot of remoteSlots) {
+      const rtt = getPeerRttMs(slot);
+      if (typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
+        hasMeasured = true;
+        if (rtt > maxRttMs) maxRttMs = rtt;
+      }
+    }
+  }
+  if (!hasMeasured) return DEFAULT_AUTO_DELAY_FRAMES;
+  const computed = Math.round(maxRttMs / (2 * AUTO_DELAY_FRAME_MS));
+  return Math.max(MIN_DELAY, Math.min(MAX_DELAY, computed));
+}
+
+/** Formats the `#delay-effective` readout string consistently across host-settings and live-emulator. */
+export function formatEffectiveDelayText(
+  delayAuto: boolean,
+  autoDelayFrames: number,
+  fixedDelayFrames: number,
+  mode: string,
+): string {
+  if (mode === 'streaming') return '';
+  return delayAuto ? `Auto (${autoDelayFrames}f)` : `Fixed (${fixedDelayFrames}f)`;
+}

@@ -42,6 +42,7 @@ export class DirectPeerAdapter implements TransportAdapter {
   private remoteDescSet = false;
   private pendingIce: DirectIceCandidateInit[] = [];
   private disconnectedSinceMs: number | null = null;
+  private hasMeasuredRtt = false;
   private lastRttMs = 0;
 
   constructor(opts: DirectPeerAdapterOptions) {
@@ -61,6 +62,10 @@ export class DirectPeerAdapter implements TransportAdapter {
 
   getRttMs(remoteSlot: number): number {
     return remoteSlot === this.remoteSlot ? this.lastRttMs : 0;
+  }
+
+  getMeasuredRttMs(remoteSlot: number): number | null {
+    return this.hasMeasuredRtt && remoteSlot === this.remoteSlot ? this.lastRttMs : null;
   }
 
   startProbe(probeGeneration: number): void {
@@ -183,13 +188,17 @@ export class DirectPeerAdapter implements TransportAdapter {
         ) {
           const rttMs = e.currentRoundTripTime * 1000;
           if (e.nominated === true) {
+            this.hasMeasuredRtt = true;
             this.lastRttMs = rttMs;
             return rttMs;
           }
           fallbackRtt ??= rttMs;
         }
       }
-      if (fallbackRtt !== null) this.lastRttMs = fallbackRtt;
+      if (fallbackRtt !== null) {
+        this.hasMeasuredRtt = true;
+        this.lastRttMs = fallbackRtt;
+      }
       return fallbackRtt;
     } catch {
       return null;
@@ -223,6 +232,7 @@ export class DirectPeerAdapter implements TransportAdapter {
     this.remoteDescSet = false;
     this.pendingIce = [];
     this.disconnectedSinceMs = null;
+    this.hasMeasuredRtt = false;
     this.lastRttMs = 0;
     const dc = this.inputsDc;
     this.inputsDc = null;
