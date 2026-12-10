@@ -2,7 +2,6 @@ import type { RoomView, SfuPeer } from '../../../shared/protocol/room-schemas.ts
 import type { RoomDomain } from '../domain/room-state.ts';
 import type { PortableSqlStorage, SqlRow } from './do-schema.ts';
 import {
-  CF_SESSION_ID_REGEX,
   type RegisterSfuSessionInput,
   type RegisterSfuSessionResult,
   type SfuSessionRecord,
@@ -11,6 +10,15 @@ import {
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
 } from './room-do-storage.ts';
+export {
+  extractCfSessionId,
+  extractRemoteCfSessionIds,
+  extractRemoteTrackChecks,
+  parseCfSessionIdFromResponse,
+  validateSpectatorRenegotiateSdp,
+  type ExtractedRemoteSessions,
+  type ExtractedRemoteTracks,
+} from './sfu-payload-checks.ts';
 
 export const SFU_SESSION_REPLACE_COOLDOWN_MS = 2_000;
 export const SFU_SESSION_MAX_PER_WINDOW = 4;
@@ -19,26 +27,6 @@ export const SFU_CREDENTIAL_SEAT_MAX_PER_WINDOW = 6;
 export const SFU_CREDENTIAL_SEAT_WINDOW_MS = 60_000;
 const CREDENTIAL_RATE_KEY_OFFSET = 100;
 export type { RegisterSfuSessionResult };
-
-const CF_SCOPED_SESSION_PATH_REGEX =
-  /^sessions\/([A-Za-z0-9_-]{4,128})\/(?:datachannels\/(?:new|establish)|tracks\/new|renegotiate)$/;
-
-/** Extract Cloudflare Realtime `sessionId` from session-scoped signalling subpaths; `null` for `sessions/new`. */
-export function extractCfSessionId(subpath: string): string | null {
-  return CF_SCOPED_SESSION_PATH_REGEX.exec(subpath.replace(/^\/+/, ''))?.[1] ?? null;
-}
-
-/** Parse and validate `sessionId` from a 2xx Cloudflare Realtime `/sessions/new` JSON response. */
-export function parseCfSessionIdFromResponse(bodyText: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(bodyText);
-    if (typeof parsed !== 'object' || parsed === null || !('sessionId' in parsed)) return null;
-    const raw = parsed.sessionId;
-    return typeof raw === 'string' && CF_SESSION_ID_REGEX.test(raw) ? raw : null;
-  } catch {
-    return null;
-  }
-}
 
 function rowToSessionRecord(row: SqlRow): SfuSessionRecord | null {
   if (
@@ -71,10 +59,24 @@ export interface SfuRateLimitResult {
   readonly reason: string | null;
 }
 
-/** Enforce per-seat SFU registration cooldown (2s) and sliding window limit (4 per 30s). */
+export type SfuRateLog = Map<number | string, number[]>;
+
+function sessionRateKey(slot: number, pid: string): number | string {
+  return slot < 0 ? `spec:${pid}` : slot;
+}
+
+function credentialRateKey(role: VerifyMemberResult['role'], slot: number, input: VerifyMemberInput): number | string {
+  return role === 'spectator' ? `spec-cred:${input.spectatorPid ?? ''}` : CREDENTIAL_RATE_KEY_OFFSET + slot;
+}
+
+function isValidSessionScope(slot: number, seatGeneration: number): boolean {
+  return (slot === -1 && seatGeneration === 0) || (slot >= 0 && slot <= 3 && seatGeneration >= 1);
+}
+
+/** Enforce per-seat (or per-spectator) SFU registration cooldown (2s) and sliding window limit (4 per 30s). */
 export function checkSfuSessionRateLimit(
   sessions: Map<string, SfuSessionRecord>,
-  rateLog: Map<number, number[]>,
+  rateLog: SfuRateLog,
   member: { readonly slot: number; readonly pid: string; readonly seatGeneration: number },
   nowMs: number,
 ): SfuRateLimitResult {
@@ -88,8 +90,9 @@ export function checkSfuSessionRateLimit(
       return { ok: false, rateLimited: true, reason: 'SFU session allocation rate-limited' };
     }
   }
-  const fresh = (rateLog.get(member.slot) ?? []).filter((ts) => nowMs - ts < SFU_SESSION_WINDOW_MS);
-  rateLog.set(member.slot, fresh);
+  const key = sessionRateKey(member.slot, member.pid);
+  const fresh = (rateLog.get(key) ?? []).filter((ts) => nowMs - ts < SFU_SESSION_WINDOW_MS);
+  rateLog.set(key, fresh);
   if (fresh.length >= SFU_SESSION_MAX_PER_WINDOW) {
     return { ok: false, rateLimited: true, reason: 'SFU session allocation rate-limited' };
   }
@@ -99,13 +102,23 @@ export function checkSfuSessionRateLimit(
 /** Apply new-session rate limiting on top of `evaluateRoomMember` when `input.forNewSfuSession` is true. */
 export function applySfuVerifyRateLimit(
   sessions: Map<string, SfuSessionRecord>,
-  rateLog: Map<number, number[]>,
+  rateLog: SfuRateLog,
   res: VerifyMemberResult,
   input: VerifyMemberInput,
   nowMs: number,
 ): VerifyMemberResult {
   if (!res.ok || res.slot === undefined) return res;
   if (input.forNewSfuSession) {
+    if (res.role === 'spectator') {
+      if (!input.spectatorPid) return res;
+      const limit = checkSfuSessionRateLimit(
+        sessions,
+        rateLog,
+        { slot: -1, pid: input.spectatorPid, seatGeneration: 0 },
+        nowMs,
+      );
+      return limit.ok ? res : { ok: false, reason: limit.reason, rateLimited: true };
+    }
     if (!input.pid || input.seatGeneration === undefined) return res;
     const limit = checkSfuSessionRateLimit(
       sessions,
@@ -116,7 +129,7 @@ export function applySfuVerifyRateLimit(
     return limit.ok ? res : { ok: false, reason: limit.reason, rateLimited: true };
   }
   if (input.forSfuCredentials) {
-    const key = CREDENTIAL_RATE_KEY_OFFSET + res.slot;
+    const key = credentialRateKey(res.role, res.slot, input);
     const fresh = (rateLog.get(key) ?? []).filter((ts) => nowMs - ts < SFU_CREDENTIAL_SEAT_WINDOW_MS);
     if (fresh.length >= SFU_CREDENTIAL_SEAT_MAX_PER_WINDOW) {
       rateLog.set(key, fresh);
@@ -128,14 +141,17 @@ export function applySfuVerifyRateLimit(
   return res;
 }
 
-/** Persist a room-scoped SFU session row into SQLite and mirror it in memory, evicting prior sessions for the seat. */
+/** Persist a room-scoped SFU session row into SQLite and mirror it in memory, evicting prior sessions for the seat/spectator. */
 export function registerSfuSession(
   sessions: Map<string, SfuSessionRecord>,
-  rateLog: Map<number, number[]>,
+  rateLog: SfuRateLog,
   sql: PortableSqlStorage | null,
   input: RegisterSfuSessionInput,
   nowMs: number,
 ): RegisterSfuSessionResult {
+  if (!isValidSessionScope(input.slot, input.seatGeneration)) {
+    return { ok: false, changed: false, rateLimited: false, reason: 'Invalid SFU session scope' };
+  }
   const existing = sessions.get(input.sessionId);
   if (
     existing &&
@@ -150,17 +166,25 @@ export function registerSfuSession(
   if (!limit.ok) return { ok: false, changed: false, rateLimited: true, reason: limit.reason };
 
   for (const [sid, rec] of sessions.entries()) {
-    if (rec.slot === input.slot && sid !== input.sessionId) sessions.delete(sid);
+    if (sid === input.sessionId) continue;
+    if (input.slot < 0 ? rec.slot < 0 && rec.pid === input.pid : rec.slot === input.slot) {
+      sessions.delete(sid);
+    }
   }
   if (sql && hasSfuSessionsTable(sql)) {
-    sql.exec(`DELETE FROM sfu_sessions WHERE slot = ? AND session_id != ?`, input.slot, input.sessionId);
+    if (input.slot < 0) {
+      sql.exec(`DELETE FROM sfu_sessions WHERE slot < 0 AND pid = ? AND session_id != ?`, input.pid, input.sessionId);
+    } else {
+      sql.exec(`DELETE FROM sfu_sessions WHERE slot = ? AND session_id != ?`, input.slot, input.sessionId);
+    }
   }
 
   const record: SfuSessionRecord = { ...input, createdAtMs: nowMs };
   sessions.set(record.sessionId, record);
-  const windowLog = rateLog.get(input.slot) ?? [];
+  const key = sessionRateKey(input.slot, input.pid);
+  const windowLog = rateLog.get(key) ?? [];
   windowLog.push(nowMs);
-  rateLog.set(input.slot, windowLog);
+  rateLog.set(key, windowLog);
   if (sql && hasSfuSessionsTable(sql)) {
     sql.exec(
       `INSERT INTO sfu_sessions (session_id, slot, pid, seat_generation, attempt_id, created_at_ms)
@@ -177,49 +201,6 @@ export function registerSfuSession(
     );
   }
   return { ok: true, changed: true, rateLimited: false };
-}
-
-export interface ExtractedRemoteSessions {
-  readonly ok: boolean;
-  readonly reason: string | null;
-  readonly remoteSessionIds: readonly string[];
-}
-
-/** Parse CF `/datachannels/new` JSON and extract validated `location: 'remote'` sessionIds; fail-closed on malformed payloads. */
-export function extractRemoteCfSessionIds(bodyText: string): ExtractedRemoteSessions {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(bodyText);
-  } catch {
-    return { ok: false, reason: 'Malformed JSON in DataChannel allocation body', remoteSessionIds: [] };
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { ok: false, reason: 'Invalid DataChannel allocation payload', remoteSessionIds: [] };
-  }
-  if (!('dataChannels' in parsed) || parsed.dataChannels === undefined) {
-    return { ok: true, reason: null, remoteSessionIds: [] };
-  }
-  if (!Array.isArray(parsed.dataChannels) || parsed.dataChannels.length > 16) {
-    return { ok: false, reason: 'Invalid dataChannels array', remoteSessionIds: [] };
-  }
-  const ids = new Set<string>();
-  for (const item of parsed.dataChannels) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      return { ok: false, reason: 'Invalid DataChannel descriptor', remoteSessionIds: [] };
-    }
-    const loc = 'location' in item ? item.location : undefined;
-    if (loc !== undefined && loc !== 'local' && loc !== 'remote') {
-      return { ok: false, reason: 'Invalid DataChannel location', remoteSessionIds: [] };
-    }
-    if (loc === 'remote') {
-      const sid = 'sessionId' in item ? item.sessionId : undefined;
-      if (typeof sid !== 'string' || !CF_SESSION_ID_REGEX.test(sid)) {
-        return { ok: false, reason: 'Invalid remote SFU sessionId', remoteSessionIds: [] };
-      }
-      ids.add(sid);
-    }
-  }
-  return { ok: true, reason: null, remoteSessionIds: [...ids] };
 }
 
 /** Return sorted `{ slot, sessionId }` pairs for occupied unsealed seats using each seat's latest SFU session. */
@@ -271,7 +252,7 @@ function hasActiveSeatForRecord(room: RoomDomain, record: SfuSessionRecord): boo
   );
 }
 
-/** Verify that `sessionId` (and optional `remoteSessionIds`) belong to active unsealed seats in this room. */
+/** Verify that `sessionId` (and optional `remoteSessionIds`) belong to active members/seats in this room/attempt. */
 export function verifySfuSessionOwner(
   room: RoomDomain | null,
   sessions: Map<string, SfuSessionRecord>,
@@ -281,11 +262,26 @@ export function verifySfuSessionOwner(
   if (!room || room.state === 'closed') return { ok: false, reason: 'Room is closed' };
   const record = lookupSfuSession(sessions, sql, input.sessionId);
   if (!record) return { ok: false, reason: 'Unknown SFU session' };
-  if (record.pid !== input.pid || record.slot !== input.slot || record.seatGeneration !== input.seatGeneration) {
-    return { ok: false, reason: 'SFU session does not belong to member' };
-  }
-  if (!hasActiveSeatForRecord(room, record)) {
-    return { ok: false, reason: 'SFU session seat is no longer active' };
+  if (input.slot < 0) {
+    if (
+      input.slot !== -1 ||
+      input.seatGeneration !== 0 ||
+      record.slot !== -1 ||
+      record.seatGeneration !== 0 ||
+      record.pid !== input.pid
+    ) {
+      return { ok: false, reason: 'SFU session does not belong to member' };
+    }
+    if (!room.spectators.has(input.pid)) {
+      return { ok: false, reason: 'Spectator SFU session is no longer active' };
+    }
+  } else {
+    if (record.pid !== input.pid || record.slot !== input.slot || record.seatGeneration !== input.seatGeneration) {
+      return { ok: false, reason: 'SFU session does not belong to member' };
+    }
+    if (!hasActiveSeatForRecord(room, record)) {
+      return { ok: false, reason: 'SFU session seat is no longer active' };
+    }
   }
   if (input.remoteSessionIds) {
     for (const remoteId of input.remoteSessionIds) {
@@ -310,9 +306,41 @@ export function loadSfuSessionsSql(sql: PortableSqlStorage): Map<string, SfuSess
   return out;
 }
 
+export function evictSpectatorSfuSessions(
+  sessions: Map<string, SfuSessionRecord>,
+  rateLog: SfuRateLog,
+  sql: PortableSqlStorage | null,
+  pid: string,
+): void {
+  for (const [sid, rec] of sessions.entries()) {
+    if (rec.slot < 0 && rec.pid === pid) sessions.delete(sid);
+  }
+  rateLog.delete(`spec:${pid}`);
+  rateLog.delete(`spec-cred:${pid}`);
+  if (sql && hasSfuSessionsTable(sql)) {
+    sql.exec(`DELETE FROM sfu_sessions WHERE slot < 0 AND pid = ?`, pid);
+  }
+}
+
+export function disconnectSpectator(
+  room: RoomDomain,
+  sessions: Map<string, SfuSessionRecord>,
+  rateLog: SfuRateLog,
+  sql: PortableSqlStorage | null,
+  pid: string,
+  connectionId: string,
+): boolean {
+  const existing = room.spectators.get(pid);
+  if (!existing || existing.connectionId !== connectionId) return false;
+  room.spectators.delete(pid);
+  evictSpectatorSfuSessions(sessions, rateLog, sql, pid);
+  room.roomVersion += 1;
+  return true;
+}
+
 export function clearSfuSessions(
   sessions: Map<string, SfuSessionRecord>,
-  rateLog: Map<number, number[]>,
+  rateLog: SfuRateLog,
   sql: PortableSqlStorage | null,
 ): void {
   sessions.clear();

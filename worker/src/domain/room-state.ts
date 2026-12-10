@@ -378,22 +378,16 @@ export class RoomDomain {
           seat.sealedAtFrame = col.finalizedSealFrame;
           finalizedSeals.push({ slot, sealFrame: col.finalizedSealFrame });
         }
-        // Reassign matchHostSlot when the host seals/expires, or end attempt if no connected peers remain.
+        // Reassign matchHostSlot in rollback/classic when host seals/expires; in streaming, end match cleanly.
         if (this.matchHostSlot === slot) {
-          const nextHost = this.seats.find(
-            (s) =>
-              s.slot !== slot &&
-              s.pid !== null &&
-              s.connected &&
-              s.sealedAtFrame === null &&
-              !this.activeSeals.has(s.slot),
-          );
-          if (nextHost) {
-            this.matchHostSlot = nextHost.slot;
+          const nextSlot = this.mode === 'streaming' ? undefined : remaining.find((r) => !this.activeSeals.has(r));
+          if (nextSlot !== undefined) {
+            this.matchHostSlot = nextSlot;
           } else {
             this.matchHostSlot = null;
             this.state = 'lobby';
             this.attemptSlots = null;
+            if (this.mode === 'streaming') this.activeSeals.clear();
           }
         }
         this.roomVersion += 1;

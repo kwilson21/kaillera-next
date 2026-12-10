@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { describe, it } from 'node:test';
+import { z } from 'zod';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
@@ -13,9 +14,10 @@ const SIGN_SECRET = 'sfu-remote-sub-signing-secret-32-bytes!!';
 const IP_SALT = 'sfu-remote-sub-ip-hash-salt-32-bytes!!!!';
 const ADMIN_KEY = 'sfu-remote-sub-admin-key-2026';
 
-function makeEnv() {
+function makeEnv(opts: { readonly cfTurnConfigured?: boolean } = {}) {
   const clock = { ms: 1_700_000_000_000 };
   const calls: string[] = [];
+  const upstreamCalls: Array<{ readonly url: string; readonly method: string | undefined }> = [];
   const broadcasts: Array<{ roomId: string; view: RoomView }> = [];
   let seq = 0;
   const harness = createLocalWorkerHarness(SIGN_SECRET, {
@@ -24,19 +26,24 @@ function makeEnv() {
       if (ev.type === 'room-view') broadcasts.push({ roomId, view: ev.view });
     },
   });
-  const sfuBroker = new SfuCredentialBroker({
+  const brokerCfg: ConstructorParameters<typeof SfuCredentialBroker>[0] = {
     primaryProvider: 'cloudflare-realtime',
     cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
     cfRealtimeAppId: 'cf-app-remote',
     cfRealtimeApiToken: 'cf-token-remote',
     nowSec: () => Math.floor(clock.ms / 1000),
-    fetchFn: async (input) => {
+    fetchFn: async (input, init) => {
       const url = String(input);
       calls.push(url);
+      upstreamCalls.push({ url, method: init?.method });
       const body = url.endsWith('/sessions/new') ? { sessionId: `cf-sess-${++seq}` } : { ok: true };
       return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     },
-  });
+  };
+  if (opts.cfTurnConfigured) {
+    Object.assign(brokerCfg, { cfTurnKeyId: 'turn-key', cfTurnApiToken: 'turn-tok' });
+  }
+  const sfuBroker = new SfuCredentialBroker(brokerCfg);
   const app = createWorkerApp({
     tokenSigningSecret: SIGN_SECRET,
     ipHashSalt: IP_SALT,
@@ -49,7 +56,7 @@ function makeEnv() {
     allowedWsOrigins: ['https://kaillera.test'],
     nowMs: () => clock.ms,
   });
-  return { clock, calls, broadcasts, harness, app };
+  return { clock, calls, upstreamCalls, broadcasts, harness, app };
 }
 
 async function createAndJoin(env: ReturnType<typeof makeEnv>, roomId: string, pid: string, connId: string) {
@@ -313,5 +320,310 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     assert.equal((await ctrl.getView(now + 100))!.roomVersion, verAfterFirst);
     assert.deepEqual([lobbyUpserts, broadcasts.length], [upsertsBeforeReg, 1]);
     db.close();
+  });
+
+  it('validates remoteSessionIds on /tracks/new, supports PUT /renegotiate only on renegotiate paths, and scopes spectator read-only SFU sessions', async () => {
+    const env = makeEnv({ cfTurnConfigured: true });
+    const hostTok = await createAndJoin(env, 'STRM01', 'p-host', 'c-host');
+    const guestTok = await createAndJoin(env, 'STRM01', 'p-guest', 'c-guest');
+    const otherRoomTok = await createAndJoin(env, 'OTHR01', 'p-other', 'c-other');
+    const ctrl = env.harness.rooms.get('STRM01')!;
+
+    assert.equal(
+      (
+        await ctrl.handleWsMessage(
+          'c-host',
+          { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: 'a'.repeat(64), sessionSaveHash: null },
+          env.clock.ms,
+        )
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await ctrl.handleWsMessage(
+          'c-spec',
+          {
+            type: 'join',
+            wireVersion: WIRE_VERSION,
+            pid: 'spec-1',
+            name: 'Watcher',
+            role: 'spectator',
+            sfuOnlyPreferred: false,
+            capabilities: [],
+          },
+          env.clock.ms,
+        )
+      ).ok,
+      true,
+    );
+
+    // Host, guest, and foreign room create SFU sessions.
+    assert.equal((await postCf(env, 'sessions/new', hostTok, {})).status, 200); // cf-sess-1
+    env.clock.ms += 10;
+    assert.equal((await postCf(env, 'sessions/new', guestTok, {})).status, 200); // cf-sess-2
+    env.clock.ms += 10;
+    assert.equal((await postCf(env, 'sessions/new', otherRoomTok, {})).status, 200); // cf-sess-3
+
+    // Spectator obtains CF credentials with role:'spectator' (no publish, no inputs, no TURN minting).
+    env.calls.length = 0;
+    const specCredRes = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'STRM01', spectatorPid: 'spec-1', preferredProvider: 'cloudflare-realtime' }),
+    });
+    assert.equal(specCredRes.status, 200);
+    const specGrant = z
+      .object({
+        provider: z.string(),
+        canPublishMedia: z.boolean(),
+        canSendInputs: z.boolean(),
+        token: z.string(),
+        iceServers: z.unknown().optional(),
+      })
+      .parse(await specCredRes.json());
+    assert.equal(specGrant.provider, 'cloudflare-realtime');
+    assert.equal(specGrant.canPublishMedia, false);
+    assert.equal(specGrant.canSendInputs, false);
+    assert.equal(specGrant.iceServers, undefined);
+
+    // Spectator token cannot be reused on player-only routes (/api/v2/sfu/ice or /api/v2/sfu/credentials).
+    assert.equal(
+      (
+        await env.app.request('https://worker.test/api/v2/sfu/ice', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ roomId: 'STRM01', reconnectToken: specGrant.token }),
+        })
+      ).status,
+      401,
+    );
+
+    // Spectator allocates its own SFU session (cf-sess-5: note issueGrant consumed cf-sess-4 upstream) without evicting host cf-sess-1.
+    env.calls.length = 0;
+    env.upstreamCalls.length = 0;
+    const specSessRes = await postCf(env, 'sessions/new', specGrant.token, {});
+    assert.equal(specSessRes.status, 200);
+    const specSessJson = z.object({ sessionId: z.string() }).parse(await specSessRes.json());
+    const viewAfterSpec = await ctrl.getView(env.clock.ms);
+    assert.deepEqual(viewAfterSpec?.sfuPeers, [
+      { slot: 0, sessionId: 'cf-sess-1' },
+      { slot: 1, sessionId: 'cf-sess-2' },
+    ]);
+
+    // Spectator can subscribe to same-room host video/audio tracks via /tracks/new and renegotiate via PUT.
+    env.calls.length = 0;
+    env.upstreamCalls.length = 0;
+    const specTrackOk = await env.app.request(
+      `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/tracks/new`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+        body: JSON.stringify({
+          tracks: [
+            { location: 'remote', sessionId: 'cf-sess-1', trackName: 'video' },
+            { location: 'remote', sessionId: 'cf-sess-1', trackName: 'audio' },
+          ],
+        }),
+      },
+    );
+    assert.equal(specTrackOk.status, 200);
+    const putRenegOk = await env.app.request(
+      `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/renegotiate`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+        body: JSON.stringify({
+          sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n' },
+        }),
+      },
+    );
+    assert.equal(putRenegOk.status, 200);
+    assert.equal(env.upstreamCalls.at(-1)?.method, 'PUT');
+    const sessionDirOk = await env.app.request(
+      `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/renegotiate`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+        body: JSON.stringify({
+          sessionDescription: {
+            type: 'answer',
+            sdp: 'v=0\r\na=recvonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n',
+          },
+        }),
+      },
+    );
+    assert.equal(sessionDirOk.status, 200);
+
+    // PUT on non-renegotiate paths is rejected 403 with 0 upstream calls (for both players and spectators).
+    env.calls.length = 0;
+    for (const badPutPath of [
+      'sessions/new',
+      `sessions/${specSessJson.sessionId}/tracks/new`,
+      'sessions/cf-sess-1/datachannels/new',
+    ]) {
+      const badPut = await env.app.request(`https://worker.test/api/v2/sfu/cf/${badPutPath}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${hostTok}` },
+        body: '{}',
+      });
+      assert.equal(badPut.status, 403, badPutPath);
+    }
+    assert.equal(env.calls.length, 0);
+
+    // Spectator write/publish paths are blocked with 403 and 0 upstream calls.
+    for (const [subpath, body] of [
+      [
+        `sessions/${specSessJson.sessionId}/datachannels/new`,
+        { dataChannels: [{ location: 'local', dataChannelName: 'inputs' }] },
+      ],
+      [
+        `sessions/${specSessJson.sessionId}/datachannels/establish`,
+        { sessionDescription: { type: 'offer', sdp: 'v=0' } },
+      ],
+      [
+        `sessions/${specSessJson.sessionId}/tracks/new`,
+        {
+          sessionDescription: { type: 'offer', sdp: 'v=0' },
+          tracks: [{ location: 'local', trackName: 'v', mid: '0' }],
+        },
+      ],
+      [
+        `sessions/${specSessJson.sessionId}/tracks/new`,
+        {
+          sessionDescription: { type: 'offer', sdp: 'v=0\r\na=recvonly' },
+          tracks: [{ location: 'remote', sessionId: 'cf-sess-1', trackName: 'video' }],
+        },
+      ],
+      [`sessions/${specSessJson.sessionId}/tracks/new`, { tracks: [] }],
+      [`sessions/${specSessJson.sessionId}/tracks/new`, { tracks: [{ trackName: 'v', mid: '0' }] }],
+      [`sessions/${specSessJson.sessionId}/tracks/new`, { sessionDescription: { type: 'offer', sdp: 'v=0' } }],
+    ] as const) {
+      const denied = await env.app.request(`https://worker.test/api/v2/sfu/cf/${subpath}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+        body: JSON.stringify(body),
+      });
+      assert.equal(denied.status, 403, `${subpath}: ${JSON.stringify(body)}`);
+    }
+
+    // Spectator /renegotiate (PUT and POST) rejects send-capable or malformed SDP with 403 and 0 upstream calls.
+    for (const method of ['PUT', 'POST'] as const) {
+      for (const badSdpBody of [
+        { sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n' } },
+        { sessionDescription: { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n' } },
+        { sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' } },
+        {
+          sessionDescription: {
+            type: 'answer',
+            sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+          },
+        },
+        { sessionDescription: { type: 'answer', sdp: 'v=0' } },
+        { sessionDescription: { type: 'pranswer', sdp: 'v=0' } },
+        { sessionDescription: { type: 'answer', sdp: '   ' } },
+        {},
+        '{bad-json',
+      ]) {
+        const badSdp = await env.app.request(
+          `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/renegotiate`,
+          {
+            method,
+            headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+            body: typeof badSdpBody === 'string' ? badSdpBody : JSON.stringify(badSdpBody),
+          },
+        );
+        assert.equal(badSdp.status, 403, `${method} renegotiate: ${JSON.stringify(badSdpBody)}`);
+      }
+    }
+    assert.equal(env.calls.length, 0);
+
+    // /tracks/new validates remoteSessionIds against active members of the same room (blocks cross-room, unknown, spectator).
+    for (const [tok, sessId, remoteId] of [
+      [specGrant.token, specSessJson.sessionId, 'cf-sess-3'],
+      [specGrant.token, specSessJson.sessionId, 'cf-sess-missing'],
+      [hostTok, 'cf-sess-1', specSessJson.sessionId],
+      [guestTok, 'cf-sess-2', 'cf-sess-3'],
+    ] as const) {
+      const badRemoteTrack = await env.app.request(`https://worker.test/api/v2/sfu/cf/sessions/${sessId}/tracks/new`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ tracks: [{ location: 'remote', sessionId: remoteId, trackName: 'video' }] }),
+      });
+      assert.equal(badRemoteTrack.status, 403, `remote=${remoteId}`);
+    }
+    assert.equal(env.calls.length, 0);
+
+    // Attempt 2+: player CF sessions created in Attempt 1 remain valid remote targets; old attempt-1 spectator token is stale.
+    env.clock.ms += 2_500;
+    const attempt1HostRes = await postCf(env, 'sessions/new', hostTok, {}); // cf-sess-6 with attemptId 1
+    assert.equal(attempt1HostRes.status, 200);
+    const attempt1HostSess = z.object({ sessionId: z.string() }).parse(await attempt1HostRes.json()).sessionId;
+
+    assert.equal(
+      (
+        await ctrl.handleWsMessage(
+          'c-host',
+          { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: 'a'.repeat(64), sessionSaveHash: null },
+          env.clock.ms + 100,
+        )
+      ).ok,
+      true,
+    );
+    env.calls.length = 0;
+    const staleSpecRes = await env.app.request(
+      `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/renegotiate`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+        body: JSON.stringify({ sessionDescription: { type: 'answer', sdp: 'v=0' } }),
+      },
+    );
+    assert.equal(staleSpecRes.status, 403);
+    assert.equal(env.calls.length, 0);
+
+    // Fresh Attempt 2 spectator can subscribe to Attempt 1 host session (cf-sess-6).
+    const freshSpecCredRes = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'STRM01', spectatorPid: 'spec-1', preferredProvider: 'cloudflare-realtime' }),
+    });
+    assert.equal(freshSpecCredRes.status, 200);
+    const freshSpecTok = z.object({ token: z.string() }).parse(await freshSpecCredRes.json()).token;
+    const reuseTrackOk = await env.app.request(
+      `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/tracks/new`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${freshSpecTok}` },
+        body: JSON.stringify({ tracks: [{ location: 'remote', sessionId: attempt1HostSess, trackName: 'video' }] }),
+      },
+    );
+    assert.equal(reuseTrackOk.status, 200);
+
+    // Spectator disconnect revokes SFU proxy access and evicts spectator sfuSession from DO memory/verification.
+    await ctrl.handleSocketClose('c-spec', env.clock.ms + 200);
+    const freshSpecCredDenied = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'STRM01', spectatorPid: 'spec-1' }),
+    });
+    assert.equal(freshSpecCredDenied.status, 403);
+    const evictedSpecVerify = await ctrl.verifySfuSessionOwner(
+      { sessionId: specSessJson.sessionId, pid: 'spec-1', slot: -1, seatGeneration: 0 },
+      env.clock.ms + 250,
+    );
+    assert.equal(evictedSpecVerify.ok, false);
+    assert.equal(evictedSpecVerify.reason, 'Unknown SFU session');
+
+    // DO HTTP /sfu-session/register returns 409 when registration fails (non-rate-limited, e.g. closed room).
+    const closedCtrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, nowMs: () => env.clock.ms });
+    const regFailResp = await closedCtrl.handleFetch(
+      new Request('https://do.internal/sfu-session/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'cf-closed-1', slot: 0, pid: 'p1', seatGeneration: 1, attemptId: 0 }),
+      }),
+    );
+    assert.equal(regFailResp.status, 409);
   });
 });

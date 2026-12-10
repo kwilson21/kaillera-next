@@ -220,6 +220,9 @@ export function evaluateRoomMember(room: RoomDomain, input: VerifyMemberInput): 
     return memberOk(room, seat.slot === room.matchHostSlot ? 'host' : 'player', seat.slot, canMintTurn);
   }
   if (input.spectatorPid !== undefined) {
+    if (input.tokenAttemptId !== undefined && input.tokenAttemptId !== 0 && input.tokenAttemptId !== room.attemptId) {
+      return { ok: false, reason: 'Stale attempt token' };
+    }
     if (!room.spectators.has(input.spectatorPid)) {
       return { ok: false, reason: 'Not a member of this room' };
     }
@@ -361,7 +364,7 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     const parsed = await parseStrictJson(request, RegisterSfuSessionSchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const res = await controller.registerSfuSession(parsed.data);
-    if (!res.ok && res.rateLimited) return Response.json(res, { status: 429 });
+    if (!res.ok) return Response.json(res, { status: res.rateLimited ? 429 : 409 });
     return Response.json({ ok: true, changed: res.changed, rateLimited: false }, { status: 201 });
   }
 
