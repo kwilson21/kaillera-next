@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  N64_BTN_A as CTRL_A,
+  N64_BTN_B as CTRL_B,
+  N64_BTN_DDOWN as CTRL_DDOWN,
+  N64_BTN_DLEFT as CTRL_DLEFT,
+  N64_BTN_DRIGHT as CTRL_DRIGHT,
+  N64_BTN_DUP as CTRL_DUP,
+  N64_BTN_L as CTRL_L,
+  N64_BTN_R as CTRL_R,
+  N64_BTN_START as CTRL_START,
+  N64_BTN_Z as CTRL_Z,
+} from '../../web/play/controls.ts';
+import {
+  buttonIndex,
+  buttonPlace,
+  computeButtonsAndCStick,
+  cornerRadius,
+  N64_BTN_A,
+  N64_BTN_B,
+  N64_BTN_DDOWN,
+  N64_BTN_DLEFT,
+  N64_BTN_DRIGHT,
+  N64_BTN_DUP,
+  N64_BTN_L,
+  N64_BTN_R,
+  N64_BTN_START,
+  N64_BTN_Z,
+  pointNearButton,
+  pointOnButton,
+  slideChange,
+  SLOP_PX,
+  VGP_BUTTONS,
+  VGP_C_AXIS_MAX,
+  type VgpRect,
+} from '../../web/ui/virtual-gamepad/vgp-buttons.ts';
+import {
+  DEADZONE,
+  MAX_AXIS,
+  N64_STICK_MAX,
+  originOffset,
+  STICK_RADIUS,
+  stickOrigin,
+  stickReading,
+  SVG_KNOB_AT_REST,
+  SVG_STICK_CENTER,
+  svgKnobPosition,
+} from '../../web/ui/virtual-gamepad/vgp-stick.ts';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+function makeRect(left: number, top: number, width: number, height: number): VgpRect {
+  return { left, top, right: left + width, bottom: top + height, width, height };
+}
+
+test('vgp-buttons bitmasks match controls.ts and C-buttons resolve with opposing cancellation', () => {
+  assert.equal(N64_BTN_A, CTRL_A);
+  assert.equal(N64_BTN_B, CTRL_B);
+  assert.equal(N64_BTN_START, CTRL_START);
+  assert.equal(N64_BTN_DUP, CTRL_DUP);
+  assert.equal(N64_BTN_DDOWN, CTRL_DDOWN);
+  assert.equal(N64_BTN_DLEFT, CTRL_DLEFT);
+  assert.equal(N64_BTN_DRIGHT, CTRL_DRIGHT);
+  assert.equal(N64_BTN_L, CTRL_L);
+  assert.equal(N64_BTN_R, CTRL_R);
+  assert.equal(N64_BTN_Z, CTRL_Z);
+
+  assert.equal(VGP_BUTTONS.length, 14);
+  assert.equal(buttonPlace('vgp-l'), 'shoulders');
+  assert.equal(buttonPlace('vgp-z'), 'z');
+  assert.equal(buttonPlace('vgp-start'), 'start');
+  assert.equal(buttonPlace('vgp-du'), 'dpad');
+  assert.equal(buttonPlace('vgp-a'), 'ab');
+  assert.equal(buttonPlace('vgp-cu'), 'cbuttons');
+  assert.equal(buttonPlace('vgp-unknown'), 'none');
+
+  assert.equal(cornerRadius('50%'), 50);
+  assert.equal(cornerRadius(''), 0);
+  assert.equal(buttonIndex('12'), 12);
+  assert.equal(buttonIndex(undefined), undefined);
+
+  assert.deepEqual(computeButtonsAndCStick(new Set([0, 12, 20, 23])), {
+    buttons: N64_BTN_A | N64_BTN_Z,
+    cx: VGP_C_AXIS_MAX,
+    cy: -VGP_C_AXIS_MAX,
+  });
+  assert.deepEqual(computeButtonsAndCStick(new Set([20, 21])), { buttons: 0, cx: 0, cy: 0 });
+  assert.deepEqual(computeButtonsAndCStick(new Set([22, 23])), { buttons: 0, cx: 0, cy: 0 });
+
+  const round = makeRect(100, 100, 60, 60);
+  assert.equal(pointOnButton(round, 30, 130, 130), true);
+  assert.equal(pointOnButton(round, 30, 102, 102), false);
+  assert.equal(pointNearButton(round, 30, 165, 130, SLOP_PX), true);
+  assert.equal(pointOnButton(makeRect(0, 0, 0, 0), 30, 0, 0), false);
+  assert.deepEqual(slideChange(new Set([0]), new Set([0, 12])), { released: [], pressed: [12] });
+});
+
+test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob coords', () => {
+  const origin = { x: 200, y: 300 };
+  const insideDz = stickReading(origin, origin.x + STICK_RADIUS * DEADZONE, origin.y);
+  assert.equal(insideDz.right, 0);
+  assert.equal(insideDz.lx, 0);
+  assert.equal(insideDz.ly, 0);
+
+  const half = stickReading(origin, origin.x + 25, origin.y);
+  assert.equal(half.right, 10998);
+  assert.equal(half.lx, Math.round((10998 / MAX_AXIS) * N64_STICK_MAX));
+
+  const full = stickReading(origin, origin.x + 500, origin.y);
+  assert.equal(full.right, MAX_AXIS);
+  assert.equal(full.lx, N64_STICK_MAX);
+  assert.equal(full.knobX, STICK_RADIUS);
+
+  const sensitive = stickReading(origin, origin.x + 25, origin.y, { sensitivity: 1.5 });
+  assert.ok(sensitive.lx > half.lx);
+
+  const svgAtRest = svgKnobPosition(0, 0);
+  assert.deepEqual(svgAtRest, SVG_KNOB_AT_REST);
+  const svgRight = svgKnobPosition(500, 0);
+  assert.ok(svgRight.cx > SVG_STICK_CENTER && svgRight.cx <= 94);
+  assert.equal(svgRight.cy, SVG_STICK_CENTER);
+
+  const zone = makeRect(20, 500, 128, 128);
+  const clampedOrigin = stickOrigin(zone, 21, 501);
+  assert.deepEqual(clampedOrigin, { x: 34, y: 514 });
+  assert.deepEqual(originOffset(zone, clampedOrigin), { x: -50, y: -50 });
+});
+
+test('vgp-buttons and vgp-stick satisfy CSP, hygiene, and 500-LOC invariants', () => {
+  for (const relPath of ['web/ui/virtual-gamepad/vgp-buttons.ts', 'web/ui/virtual-gamepad/vgp-stick.ts']) {
+    const content = readFileSync(resolve(ROOT, relPath), 'utf8');
+    assert.ok(content.split('\n').length <= 500, `${relPath} must be <= 500 LOC`);
+    assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false, `${relPath} window.*`);
+    assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(content), false, `${relPath} innerHTML`);
+    assert.equal(/\.style\b|style\s*=/.test(content), false, `${relPath} inline style`);
+    assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(content), false, `${relPath} explicit any`);
+    assert.equal(/\bsetTimeout\s*\(/.test(content), false, `${relPath} setTimeout`);
+  }
+});
