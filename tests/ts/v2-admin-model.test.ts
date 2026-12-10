@@ -41,6 +41,17 @@ describe('v2 /admin model', () => {
       1,
     );
     assert.equal(am.parseAdminStats('bad'), null);
+    const fb = am.parseFeedbackResponse({
+      entries: [
+        { id: 1, category: 'bug', context: { userAgent: 123, peerCount: 'bad', page: 'play' } },
+        { id: 2, category: 'general', context: 'not-an-object' },
+      ],
+    });
+    assert.equal(fb?.length, 2);
+    assert.equal(fb?.[0]?.context?.userAgent ?? null, null);
+    assert.equal(fb?.[0]?.context?.page, 'play');
+    assert.equal(am.formatUserAgent(fb?.[0]?.context?.userAgent), '');
+    assert.equal(fb?.[1]?.context ?? null, null);
     assert.equal(am.parseDesyncEventsResponse({ match_id: 'M1', events: [] })?.matchId, 'M1');
     assert.equal(
       am.parseCaptureFrameResponse({ frame: 10, previous_frame: null, next_frame: 20, slots: [0, 1], screenshots: [] })

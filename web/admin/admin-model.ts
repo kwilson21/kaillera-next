@@ -14,7 +14,27 @@ const SumS = z.object({ duration_sec: nOpt, desyncs: nOpt, stalls: nOpt, reconne
 const StatsS = z.object({ rooms: n0, max_rooms: n0, players: n0, spectators: n0, retention_days: n0 }).loose();
 const LogS = z.object({ id: idS, match_id: sOpt, room: sOpt, slot: nOpt, player_name: sOpt, mode: sOpt }).loose();
 const EvtS = z.object({ id: idS, type: z.string(), message: sOpt, room: sOpt, slot: nOpt, created_at: sOpt }).loose();
-const FbS = z.object({ id: idS, category: z.string(), message: sOpt, email: sOpt, created_at: sOpt }).loose();
+const FbContextS = z
+  .object({
+    playerName: sOpt.catch(null),
+    page: sOpt.catch(null),
+    roomCode: sOpt.catch(null),
+    mode: sOpt.catch(null),
+    peerCount: nOpt.catch(null),
+    userAgent: sOpt.catch(null),
+    sessionStats: SumS.nullable().optional().catch(null),
+  })
+  .loose();
+const FbS = z
+  .object({
+    id: idS,
+    category: z.string(),
+    message: sOpt,
+    email: sOpt,
+    created_at: sOpt,
+    context: FbContextS.nullable().optional().catch(null),
+  })
+  .loose();
 const DesyncS = z
   .object({ frame: nOpt, captured_frame: nOpt, vision_equal: z.boolean().nullable().optional() })
   .loose();
@@ -46,16 +66,8 @@ export type SessionLogEntry = z.infer<typeof LogS> & {
   readonly updated_at?: string | null;
 };
 export type ClientEventEntry = z.infer<typeof EvtS> & { readonly meta?: Record<string, JsonValue> | null };
-export type FeedbackContext = {
-  readonly playerName?: string | null;
-  readonly page?: string | null;
-  readonly roomCode?: string | null;
-  readonly mode?: string | null;
-  readonly peerCount?: number | null;
-  readonly userAgent?: string | null;
-  readonly sessionStats?: SessionSummary | null;
-};
-export type FeedbackEntry = z.infer<typeof FbS> & { readonly context?: FeedbackContext | null };
+export type FeedbackContext = z.infer<typeof FbContextS>;
+export type FeedbackEntry = z.infer<typeof FbS>;
 export type DesyncEventEntry = z.infer<typeof DesyncS> & {
   readonly vision_confidence?: number | null;
   readonly capture_slots?: readonly number[] | null;
