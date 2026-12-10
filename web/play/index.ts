@@ -17,12 +17,13 @@ import { createNoticesBinder, type NoticesBinderHandle } from './notices-binder.
 import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import { createRoomConnectGuards } from './room-connect-guards.ts';
+import { resolveSealFrontier } from './seal-sync.ts';
 import { mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
-import { getShellWait, type ShellWaitId } from './shell-waits.ts';
+import { getShellWait, startShellWait, type ShellWaitId } from './shell-waits.ts';
 import { mountPlayTransport } from './transport-runtime.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
 
@@ -232,8 +233,15 @@ export async function mountPlayV2Dom(
       if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
     },
     onSealRequest: (req) => {
-      const frontier = Math.max(0, opts.getHighestContiguousFrame?.(req.departedSlot) ?? lastSnapshot?.frame ?? 0);
-      controllerRef?.reportDepartedSlotSeal(req.attemptId, req.departedSlot, frontier);
+      void resolveSealFrontier({
+        req,
+        queryLiveFrontier: liveEmulator ? (slot, attemptId) => liveEmulator!.queryFrontier(slot, attemptId) : null,
+        getFallbackFrontier: opts.getHighestContiguousFrame,
+        getSnapshotFrame: () => lastSnapshot?.frame ?? null,
+        reportSeal: (attemptId, departedSlot, frontier) => {
+          controllerRef?.reportDepartedSlotSeal(attemptId, departedSlot, frontier);
+        },
+      });
     },
     onError: connectGuards.handleWsError,
   });
@@ -439,6 +447,7 @@ export async function mountPlayV2Dom(
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
+      startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
       onStats: (stats) => {
         s6BindersRef?.syncStats(stats);
       },

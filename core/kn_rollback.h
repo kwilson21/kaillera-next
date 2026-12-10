@@ -52,6 +52,7 @@ typedef struct {
   kn_input_t last_real_input[KN_MAX_PLAYERS];
   int32_t last_real_frame[KN_MAX_PLAYERS];
   int32_t highest_contiguous[KN_MAX_PLAYERS];
+  int32_t sealed_at_frame[KN_MAX_PLAYERS];
   uint32_t edge_stall_ticks;
   uint32_t edge_stall_max_ticks;
 
@@ -108,6 +109,13 @@ kn_input_t kn_predict_input(const kn_rb_engine_t *eng, int slot, int32_t frame);
  * Returns 1 if an exact-match misprediction occurred and rollback was scheduled, 0 otherwise.
  */
 int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t input);
+
+/**
+ * Apply RoomDO-authoritative sealFrame for a departed slot:
+ * purges out-of-order inputs >= seal_frame, forces neutral >= seal_frame,
+ * preserves pre-seal holes < seal_frame, and schedules rollback if needed.
+ */
+bool kn_rb_seal_slot(kn_rb_engine_t *eng, int slot, int32_t seal_frame);
 
 /**
  * D18 Unified Admission Install: restores confirmed snapshot `(frame H)` + seeds

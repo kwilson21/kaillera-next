@@ -63,6 +63,7 @@ export async function loadCore() {
         return 0;
       },
       feed: (slot, frame) => { Reflect.get(globalThis, FED).push(slot + ':' + frame); return 0; },
+      sealSlot: (slot, sealFrame) => { Reflect.get(globalThis, FED).push('seal:' + slot + ':' + sealFrame); return 0; },
       rollbacks: () => 0,
       sampleConfirmedHash: () => 0,
     },
@@ -546,3 +547,38 @@ test('audio: PCM a previous attempt left in the shared ring is flushed at boot a
       assert.ok(!left.includes(0.5), 'no stale sample survives anywhere in the stream');
     },
   ));
+
+test('query-frontier responds immediately even while stalled, and seal-slot posts bounded seal-tail', () =>
+  withWorker(async (w) => {
+    w.stallAfter(10);
+    w.send(bootMessage(7));
+    await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready');
+    w.send(remote(7, 1, 2));
+    w.send(remote(7, 1, 3));
+    w.send(remote(7, 1, 4));
+    await waitFor(
+      () => w.out.some((m) => m.kind === 'local-input' && m.startFrame === 12),
+      'engine reaches edge stall',
+    );
+    w.send({ kind: 'query-frontier', generation: 7, requestId: 42, departedSlot: 1 });
+    await waitFor(() => w.out.some((m) => m.kind === 'frontier' && m.requestId === 42), 'immediate frontier reply');
+    const frontier = w.out.find((m) => m.kind === 'frontier' && m.requestId === 42);
+    assert.deepEqual(frontier, {
+      kind: 'frontier',
+      generation: 7,
+      requestId: 42,
+      departedSlot: 1,
+      highestContiguousFrame: 4,
+    });
+
+    w.send({ kind: 'seal-slot', generation: 7, departedSlot: 1, sealFrame: 6 });
+    await waitFor(() => w.out.some((m) => m.kind === 'seal-tail'), 'seal-tail emission');
+    const tailMsg = w.out.find((m) => m.kind === 'seal-tail');
+    assert.equal(tailMsg?.kind, 'seal-tail');
+    if (tailMsg?.kind === 'seal-tail') {
+      assert.equal(tailMsg.attemptId, 3);
+      assert.equal(tailMsg.departedSlot, 1);
+      assert.equal(tailMsg.sealFrame, 6);
+      assert.ok(tailMsg.inputs.every(([f]) => f >= 0 && f < 6));
+    }
+  }));

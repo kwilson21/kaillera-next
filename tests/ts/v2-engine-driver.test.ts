@@ -78,6 +78,7 @@ class FakeCEngine implements CoreBridge {
   private readonly appliedTag = new Int32Array(C_INPUT_RING).fill(-1);
   private readonly highest = new Int32Array(C_MAX_PLAYERS).fill(-1);
   private readonly lastRealFrame = new Int32Array(C_MAX_PLAYERS).fill(-1);
+  private readonly sealedAt = new Int32Array(C_MAX_PLAYERS).fill(-1);
   private readonly lastRealInput: N64Input[] = [NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT];
   private readonly snaps: Array<{ frame: number; state: number }> = [];
 
@@ -110,11 +111,31 @@ class FakeCEngine implements CoreBridge {
     return this.highest[slot] ?? -1;
   }
 
-  /** compute_confirmed_frame: min over ALL slots < num_players (vacant slots included). */
+  getHighestContiguous(slot: number): number {
+    return this.contiguous(slot);
+  }
+
+  sealSlot(slot: number, sealFrame: number): number {
+    if (slot < 0 || slot >= this.numPlayers || sealFrame < 0) return -2;
+    if ((this.sealedAt[slot] ?? -1) >= 0) return this.sealedAt[slot] === sealFrame ? 0 : -2;
+    this.sealedAt[slot] = sealFrame;
+    for (let i = 0; i < C_INPUT_RING; i += 1) {
+      if ((at(this.tag, slot)[i] ?? -1) >= sealFrame) at(this.tag, slot)[i] = -1;
+    }
+    if ((this.highest[slot] ?? -1) >= sealFrame) this.highest[slot] = sealFrame - 1;
+    return 0;
+  }
+
+  /** compute_confirmed_frame: min over ALL unsealed/incomplete slots < num_players. */
   confirmedFrame(): number {
-    let c = this.contiguous(0);
-    for (let p = 1; p < this.numPlayers; p += 1) c = Math.min(c, this.contiguous(p));
-    return c;
+    let c = Number.MAX_SAFE_INTEGER;
+    for (let p = 0; p < this.numPlayers; p += 1) {
+      const seal = this.sealedAt[p] ?? -1;
+      const contig = this.contiguous(p);
+      if (seal >= 0 && contig >= seal - 1) continue;
+      c = Math.min(c, contig);
+    }
+    return c === Number.MAX_SAFE_INTEGER ? this.contiguous(this.localSlot) : c;
   }
 
   private advance(slot: number): void {
@@ -133,8 +154,10 @@ class FakeCEngine implements CoreBridge {
     const idx = frame % C_INPUT_RING;
     this.appliedTag[idx] = frame;
     for (let p = 0; p < this.numPlayers; p += 1) {
+      const seal = this.sealedAt[p] ?? -1;
       const real = at(this.tag, p)[idx] === frame;
-      const inp = real ? at(at(this.inputs, p), idx) : at(this.lastRealInput, p);
+      const inp =
+        seal >= 0 && frame >= seal ? NEUTRAL_INPUT : real ? at(at(this.inputs, p), idx) : at(this.lastRealInput, p);
       at(this.applied, p)[idx] = inp;
       this.state = mix(this.state, frame, p, inp);
     }
@@ -144,6 +167,7 @@ class FakeCEngine implements CoreBridge {
   feed(slot: number, frame: number, input: N64Input): number {
     this.feedLog.push({ slot, frame });
     if (slot < 0 || slot >= this.numPlayers || frame < 0) return 0;
+    if ((this.sealedAt[slot] ?? -1) >= 0 && frame >= (this.sealedAt[slot] ?? -1)) return 0;
     const idx = frame % C_INPUT_RING;
     if (at(this.tag, slot)[idx] === frame) return 0;
     const inp = toC(input);
@@ -229,6 +253,7 @@ interface RigOptions {
   localSlot?: number;
   delay?: number;
   stallTimeoutMs?: number;
+  tailWaitTimeoutMs?: number;
   edgeStallMaxTicks?: number;
   mutant?: Mutants;
   wrapBridge?: (engine: FakeCEngine) => CoreBridge;
@@ -293,6 +318,7 @@ function makeRig(opts: RigOptions): Rig {
     ...opts.mutant,
   };
   if (opts.stallTimeoutMs !== undefined) cfg.stallTimeoutMs = opts.stallTimeoutMs;
+  if (opts.tailWaitTimeoutMs !== undefined) cfg.tailWaitTimeoutMs = opts.tailWaitTimeoutMs;
   const bridge: CoreBridge = opts.wrapBridge ? opts.wrapBridge(engine) : engine;
   const driver = new EngineDriver(
     bridge,
@@ -1165,4 +1191,36 @@ test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends
     stalled.startFrame <= 2 + REDUNDANCY_K - 1,
     'the ignored acks did not lift the repair anchor for the real remote (slot 2)',
   );
+});
+
+test('departed-slot seal: extends stall deadline for pre-seal holes, bounds tail-wait, and unblocks lockstep', () => {
+  for (const deliverTail of [true, false]) {
+    const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, stallTimeoutMs: 5000, tailWaitTimeoutMs: 3000 });
+    deliver(rig, 1, 5);
+    runFor(rig, 4800);
+    assert.equal(rig.driver.isStalled(), true);
+    assert.equal(rig.driver.getHighestContiguous(1), 5);
+    assert.equal(rig.driver.applySealFrame(1, 8).length, 4);
+    runFor(rig, 600); // crosses 5000ms initial deadline (now = 5400ms)
+    assert.equal(rig.driver.isStopped(), false, 'post-seal tail-wait keeps attempt alive past initial 5s timer');
+    if (deliverTail) {
+      deliver(rig, 1, 7);
+      runFor(rig, 200);
+      assert.ok(
+        !rig.driver.isStalled() && rig.cleared.length >= 1 && rig.driver.getSimFrame() > 15 && rig.fails.length === 0,
+      );
+    } else {
+      runFor(rig, 2500); // crosses 4800 + 3000 = 7800ms
+      assert.equal(rig.driver.isStopped(), true);
+      assert.deepEqual(
+        rig.fails.map((f) => f.code),
+        ['stall-timeout'],
+      );
+    }
+  }
+  const lockstep = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  deliver(lockstep, 1, 3);
+  lockstep.driver.applySealFrame(1, 4);
+  runFor(lockstep, 400);
+  assert.ok(lockstep.driver.getSimFrame() > 10, 'lockstep advances past sealed slot once pre-seal frames are complete');
 });

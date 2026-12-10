@@ -300,6 +300,103 @@ static void test_page_hash_zero_blind_bits(void) {
   }
 }
 
+static void test_departed_slot_seals(bool inject_mutant) {
+  kn_core_vtbl_t nv = kn_null_video_create_vtbl(), nv_ref = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng, ref;
+  kn_input_t neutral = {0, 0, 0, 0, 0}, post_seal_in = {0x4000, 77, -33, 0, 0};
+
+  /* 1. Validation, idempotence, out-of-order purge, predictor re-derive, rollback, neutral force, K4 mutant. */
+  assert(kn_rb_init(&eng, nv, 20, 0, 2, 2, SSB64_SHA, false));
+  assert(kn_rb_init(&ref, nv_ref, 20, 0, 2, 2, SSB64_SHA, false));
+  assert(!kn_rb_seal_slot(NULL, 1, 5) && !kn_rb_seal_slot(&eng, -1, 5) && !kn_rb_seal_slot(&eng, 2, 5) && !kn_rb_seal_slot(&eng, 1, -1));
+  for (int32_t f = 0; f < 6; f += 1) {
+    if (f < 4) {
+      kn_rb_feed_input(&eng, 1, f + 2, make_input(f, 1));
+      kn_rb_feed_input(&ref, 1, f + 2, make_input(f, 1));
+    } else {
+      kn_rb_feed_input(&ref, 1, f + 2, neutral);
+    }
+    assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1 && kn_rb_step(&ref, make_input(f, 0)) == f + 1);
+  }
+  kn_rb_feed_input(&eng, 1, 8, post_seal_in); /* out-of-order >= seal_frame 6 */
+  assert(eng.last_real_frame[1] == 8 && eng.neural_predictor.last_frame[1] == 8);
+  for (int32_t f = 6; f < 8; f += 1) {
+    kn_rb_feed_input(&ref, 1, f + 2, neutral);
+    assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1 && kn_rb_step(&ref, make_input(f, 0)) == f + 1);
+  }
+  assert(kn_rb_seal_slot(&eng, 1, 6) && eng.sealed_at_frame[1] == 6 && kn_rb_seal_slot(&eng, 1, 6) && !kn_rb_seal_slot(&eng, 1, 7));
+  assert(eng.input_frame_tag[1][8 % KN_INPUT_RING_SIZE] == -1 && eng.last_real_frame[1] == 5 && eng.neural_predictor.last_frame[1] == 5);
+  assert(eng.pending_rollback_frame == 6 && eng.highest_contiguous[1] == 5);
+  assert(kn_rb_feed_input(&eng, 1, 6, post_seal_in) == 0 && kn_rb_feed_input(&eng, 1, 9, post_seal_in) == 0);
+  assert(eng.input_frame_tag[1][6 % KN_INPUT_RING_SIZE] == -1 && eng.input_frame_tag[1][9 % KN_INPUT_RING_SIZE] == -1);
+  if (inject_mutant) {
+    eng.sealed_at_frame[1] = -1;
+    kn_rb_feed_input(&eng, 1, 6, neutral);
+    kn_rb_feed_input(&eng, 1, 7, neutral);
+    kn_rb_feed_input(&eng, 1, 8, post_seal_in);
+    for (int32_t f = 9; f < 16; f += 1) kn_rb_feed_input(&eng, 1, f, neutral);
+  }
+  for (int32_t f = 8; f < 16; f += 1) {
+    kn_rb_feed_input(&ref, 1, f + 2, neutral);
+    assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1 && kn_rb_step(&ref, make_input(f, 0)) == f + 1);
+  }
+  const kn_page_checkpoint_t *ce = kn_rb_sample_confirmed_hash(&eng, 14);
+  const kn_page_checkpoint_t *cr = kn_rb_sample_confirmed_hash(&ref, 14);
+  assert(ce != NULL && cr != NULL);
+  if (inject_mutant) {
+    if (ce->rdram_hash == cr->rdram_hash && ce->cpu_hash == cr->cpu_hash) {
+      fprintf(stderr, "K4 MUTANT FAILURE: post-seal non-neutral input was NOT detected!\n");
+      exit(2);
+    }
+  } else {
+    assert(ce->rdram_hash == cr->rdram_hash && ce->cpu_hash == cr->cpu_hash && kn_page_hash_first_diff(ce, cr) == -1);
+  }
+  kn_rb_destroy(&eng);
+  kn_rb_destroy(&ref);
+  if (inject_mutant) {
+    kn_null_video_destroy_vtbl(&nv);
+    kn_null_video_destroy_vtbl(&nv_ref);
+    return;
+  }
+
+  /* 2. Slot-0 sealed confirmed advancement + pre-seal hole preservation until seal-tail fills it. */
+  assert(kn_rb_init(&eng, nv, 21, 1, 2, 2, SSB64_SHA, false));
+  for (int32_t f = 0; f < 6; f += 1) {
+    if (f != 3) kn_rb_feed_input(&eng, 0, f + 2, make_input(f, 0)); /* leave hole at frame 5 */
+    assert(kn_rb_step(&eng, make_input(f, 1)) == f + 1);
+  }
+  assert(kn_rb_seal_slot(&eng, 0, 7) && eng.highest_contiguous[0] == 4);
+  int res = 0;
+  for (int32_t f = 6; f < 16; f += 1) {
+    res = kn_rb_step(&eng, make_input(f, 1));
+    if (res == KN_RB_STALLED_EDGE) break;
+  }
+  assert(res == KN_RB_STALLED_EDGE);
+  kn_rb_feed_input(&eng, 0, 5, make_input(3, 0));
+  assert(eng.highest_contiguous[0] == 6);
+  for (int32_t f = eng.current_frame; f < 22; f += 1) assert(kn_rb_step(&eng, make_input(f, 1)) == f + 1);
+  kn_rb_destroy(&eng);
+
+  /* 3. Ring-wrap seal behavior (frame > 300): clamp highest_contiguous without scanning from -1. */
+  assert(kn_rb_init(&eng, nv, 22, 0, 2, 2, SSB64_SHA, false));
+  for (int32_t f = 0; f < 305; f += 1) {
+    kn_rb_feed_input(&eng, 1, f + 2, make_input(f, 1));
+    assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1);
+  }
+  kn_rb_feed_input(&eng, 1, 309, make_input(307, 1));
+  kn_rb_feed_input(&eng, 1, 312, make_input(310, 1));
+  assert(eng.highest_contiguous[1] == 306 && kn_rb_seal_slot(&eng, 1, 310) && eng.highest_contiguous[1] == 306);
+  assert(eng.input_frame_tag[1][312 % KN_INPUT_RING_SIZE] == -1);
+  kn_rb_feed_input(&eng, 1, 307, make_input(305, 1));
+  kn_rb_feed_input(&eng, 1, 308, make_input(306, 1));
+  assert(eng.highest_contiguous[1] == 309);
+  for (int32_t f = 305; f < 325; f += 1) assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1);
+  kn_rb_destroy(&eng);
+
+  kn_null_video_destroy_vtbl(&nv);
+  kn_null_video_destroy_vtbl(&nv_ref);
+}
+
 int main(int argc, char **argv) {
   bool mutant = (argc > 1 && strcmp(argv[1], "--mutant") == 0);
   test_page_hash_budget_and_diff();
@@ -307,6 +404,7 @@ int main(int argc, char **argv) {
   test_init_bounds_and_host_link();
   test_straight_vs_forced_rollbacks_parity(mutant);
   test_codex_core_safety_invariants();
+  test_departed_slot_seals(mutant);
   printf("C11 v2 core native verification passed (mutant=%s).\n", mutant ? "true" : "false");
   return 0;
 }

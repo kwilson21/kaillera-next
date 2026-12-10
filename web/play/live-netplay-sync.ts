@@ -1,7 +1,10 @@
+import { MAX_PLAYERS } from '../../shared/constants.ts';
 import { ControlConfirmedHashSchema } from '../../shared/protocol/control-schemas.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { DesyncNotice } from '../netcode/rollback-types.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
+import { SealTailReceiver, sendSealTailMessages } from './seal-sync.ts';
 
 const HASH_RING_CAP = 64;
 const HASH_RING_MASK = HASH_RING_CAP - 1;
@@ -12,9 +15,10 @@ export class ConfirmedHashComparator {
   private readonly localFrames = new Int32Array(HASH_RING_CAP).fill(-1);
   private readonly localHashes = new Uint32Array(HASH_RING_CAP);
   private readonly remoteFrames = new Int32Array(HASH_RING_CAP).fill(-1);
-  private readonly remoteHashes = new Uint32Array(HASH_RING_CAP);
-  private readonly remoteSlots = new Int32Array(HASH_RING_CAP).fill(-1);
+  private readonly remoteHashes = new Uint32Array(HASH_RING_CAP * MAX_PLAYERS);
+  private readonly remotePresentMask = new Uint8Array(HASH_RING_CAP);
   private readonly reportedFrames = new Int32Array(HASH_RING_CAP).fill(-1);
+  private readonly reportedMask = new Uint8Array(HASH_RING_CAP);
 
   constructor(attemptId = -1) {
     this.activeAttemptId = attemptId;
@@ -24,8 +28,9 @@ export class ConfirmedHashComparator {
     this.activeAttemptId = attemptId;
     this.localFrames.fill(-1);
     this.remoteFrames.fill(-1);
-    this.remoteSlots.fill(-1);
+    this.remotePresentMask.fill(0);
     this.reportedFrames.fill(-1);
+    this.reportedMask.fill(0);
   }
 
   recordLocal(attemptId: number, frame: number, hash: number): DesyncNotice | null {
@@ -35,20 +40,46 @@ export class ConfirmedHashComparator {
     this.localFrames[idx] = frame;
     this.localHashes[idx] = h;
     if (this.remoteFrames[idx] !== frame) return null;
-    return this.reportIfMismatch(idx, attemptId, frame, h, this.remoteHashes[idx] ?? 0, this.remoteSlots[idx] ?? -1);
+    const mask = this.remotePresentMask[idx] ?? 0;
+    for (let slot = 0; slot < MAX_PLAYERS; slot += 1) {
+      if ((mask & (1 << slot)) === 0) continue;
+      const notice = this.reportIfMismatch(
+        idx,
+        attemptId,
+        frame,
+        h,
+        this.remoteHashes[idx * MAX_PLAYERS + slot] ?? 0,
+        slot,
+      );
+      if (notice) return notice;
+    }
+    return null;
   }
 
   recordRemote(attemptId: number, remoteSlot: number, frame: number, hash: number): DesyncNotice | null {
     const h = hash >>> 0;
-    if (!Number.isInteger(remoteSlot) || remoteSlot < 0 || !this.acceptSample(attemptId, frame, h)) return null;
+    if (
+      !Number.isInteger(remoteSlot) ||
+      remoteSlot < 0 ||
+      remoteSlot >= MAX_PLAYERS ||
+      !this.acceptSample(attemptId, frame, h)
+    ) {
+      return null;
+    }
     const idx = frame & HASH_RING_MASK;
     if (this.localFrames[idx] === frame) {
       return this.reportIfMismatch(idx, attemptId, frame, this.localHashes[idx] ?? 0, h, remoteSlot);
     }
-    if (this.remoteFrames[idx] !== frame) {
+    const prevRemoteFrame = this.remoteFrames[idx] ?? -1;
+    if (prevRemoteFrame > frame) return null;
+    if (prevRemoteFrame !== frame) {
       this.remoteFrames[idx] = frame;
-      this.remoteHashes[idx] = h;
-      this.remoteSlots[idx] = remoteSlot;
+      this.remotePresentMask[idx] = 0;
+    }
+    const bit = 1 << remoteSlot;
+    if (((this.remotePresentMask[idx] ?? 0) & bit) === 0) {
+      this.remotePresentMask[idx] = (this.remotePresentMask[idx] ?? 0) | bit;
+      this.remoteHashes[idx * MAX_PLAYERS + remoteSlot] = h;
     }
     return null;
   }
@@ -61,8 +92,14 @@ export class ConfirmedHashComparator {
     remoteRdramHash: number,
     remoteSlot: number,
   ): DesyncNotice | null {
-    if (remoteSlot < 0 || localRdramHash === remoteRdramHash || this.reportedFrames[idx] === frame) return null;
-    this.reportedFrames[idx] = frame;
+    if (remoteSlot < 0 || remoteSlot >= MAX_PLAYERS || localRdramHash === remoteRdramHash) return null;
+    if (this.reportedFrames[idx] !== frame) {
+      this.reportedFrames[idx] = frame;
+      this.reportedMask[idx] = 0;
+    }
+    const bit = 1 << remoteSlot;
+    if (((this.reportedMask[idx] ?? 0) & bit) !== 0) return null;
+    this.reportedMask[idx] = (this.reportedMask[idx] ?? 0) | bit;
     return { attemptId, frame, localRdramHash, remoteRdramHash, remoteSlot };
   }
 
@@ -80,12 +117,14 @@ export interface LiveNetplaySyncOptions {
   readonly transport: TransportAdapter;
   readonly getLocalSlot?: () => number | null;
   readonly onDesyncNotice: (notice: DesyncNotice) => void;
+  readonly onSealTailInput?: (attemptId: number, slot: number, frame: number, input: N64Input) => void;
 }
 
-/** Coordinates live confirmed-hash exchange and non-blocking desync detection for `mountLiveEmulator`. */
+/** Coordinates live confirmed-hash exchange, seal-tail relays, and non-blocking desync detection. */
 export class LiveNetplaySync {
   private readonly opts: LiveNetplaySyncOptions;
   private readonly comparator = new ConfirmedHashComparator();
+  private readonly sealReceiver = new SealTailReceiver();
   private readonly unsubControl: () => void;
   private latestView: RoomView | null = null;
   private activeAttemptId = -1;
@@ -96,8 +135,16 @@ export class LiveNetplaySync {
   constructor(opts: LiveNetplaySyncOptions) {
     this.opts = opts;
     this.unsubControl = opts.transport.onControl((fromSlot, msg) => {
-      if (this.disposed || msg.type !== 'confirmed-hash') return;
+      if (this.disposed) return;
       const localSlot = this.opts.getLocalSlot?.() ?? this.opts.transport.localSlot;
+      if (msg.type === 'seal-tail') {
+        const accepted = this.sealReceiver.handleSealTail(fromSlot, msg, localSlot);
+        for (const entry of accepted) {
+          this.opts.onSealTailInput?.(entry.attemptId, entry.slot, entry.frame, entry.input);
+        }
+        return;
+      }
+      if (msg.type !== 'confirmed-hash') return;
       if (msg.attemptId !== this.activeAttemptId || msg.slot !== fromSlot || msg.slot === localSlot) return;
       const notice = this.comparator.recordRemote(msg.attemptId, msg.slot, msg.frame, msg.rdramHash);
       if (notice) this.opts.onDesyncNotice(notice);
@@ -113,6 +160,21 @@ export class LiveNetplaySync {
       this.sentFrame = -1;
       this.comparator.reset(view.attemptId);
     }
+    const localSlot = this.opts.getLocalSlot?.() ?? this.opts.transport.localSlot;
+    const flushed = this.sealReceiver.syncRoomView(view, localSlot);
+    for (const entry of flushed) {
+      this.opts.onSealTailInput?.(entry.attemptId, entry.slot, entry.frame, entry.input);
+    }
+  }
+
+  sendSealTail(
+    attemptId: number,
+    departedSlot: number,
+    sealFrame: number,
+    inputs: readonly (readonly [number, N64Input])[],
+  ): void {
+    if (this.disposed || attemptId <= 0 || attemptId !== this.activeAttemptId) return;
+    sendSealTailMessages(this.opts.transport, attemptId, departedSlot, sealFrame, inputs);
   }
 
   handleWorkerConfirmedHash(attemptId: number, localSlot: number, frame: number, hash: number): void {
@@ -144,6 +206,7 @@ export class LiveNetplaySync {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.sealReceiver.clear();
     this.unsubControl();
   }
 }

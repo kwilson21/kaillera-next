@@ -1,4 +1,5 @@
 #include "kn_rollback.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,13 +31,16 @@ static void advance_contiguous(kn_rb_engine_t *eng, int slot) {
 }
 
 static int32_t compute_confirmed_frame(const kn_rb_engine_t *eng) {
-  int32_t confirmed = eng->highest_contiguous[0];
-  for (int p = 1; p < eng->num_players; p += 1) {
+  int32_t confirmed = INT32_MAX;
+  for (int p = 0; p < eng->num_players; p += 1) {
+    if (eng->sealed_at_frame[p] >= 0 && eng->highest_contiguous[p] >= eng->sealed_at_frame[p] - 1) {
+      continue;
+    }
     if (eng->highest_contiguous[p] < confirmed) {
       confirmed = eng->highest_contiguous[p];
     }
   }
-  return confirmed;
+  return confirmed == INT32_MAX ? eng->highest_contiguous[eng->local_slot] : confirmed;
 }
 
 static bool save_ring_slot(kn_rb_engine_t *eng, int32_t frame) {
@@ -138,6 +142,7 @@ bool kn_rb_init(
   for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
     eng->last_real_frame[p] = -1;
     eng->highest_contiguous[p] = -1;
+    eng->sealed_at_frame[p] = -1;
     for (int f = 0; f < KN_INPUT_RING_SIZE; f += 1) {
       eng->input_frame_tag[p][f] = -1;
     }
@@ -207,6 +212,8 @@ void kn_rb_set_neural_enabled(kn_rb_engine_t *eng, bool enabled) {
 
 int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t input) {
   if (!eng || slot < 0 || slot >= eng->num_players || frame < 0) return 0;
+  if (eng->sealed_at_frame[slot] >= 0 && frame >= eng->sealed_at_frame[slot]) return 0;
+  if (frame <= eng->highest_contiguous[slot]) return 0;
   int idx = frame % KN_INPUT_RING_SIZE;
   if (eng->input_frame_tag[slot][idx] == frame) return 0;
 
@@ -275,6 +282,7 @@ bool kn_rb_admission_install(
     eng->last_real_input[p] = KN_NEUTRAL_INPUT;
     eng->last_real_frame[p] = -1;
     eng->highest_contiguous[p] = snapshot_frame - 1;
+    eng->sealed_at_frame[p] = -1;
     for (int f = 0; f < KN_INPUT_RING_SIZE; f += 1) {
       eng->input_frame_tag[p][f] = -1;
       eng->inputs[p][f] = KN_NEUTRAL_INPUT;
@@ -305,9 +313,14 @@ static bool step_one(kn_rb_engine_t *eng, int32_t frame, bool headless) {
   eng->applied_tag_value[idx] = frame - eng->delay_frames;
 
   for (int p = 0; p < eng->num_players; p += 1) {
-    kn_input_t inp = (eng->input_frame_tag[p][idx] == frame)
-                         ? eng->inputs[p][idx]
-                         : kn_predict_input(eng, p, frame);
+    kn_input_t inp;
+    if (eng->sealed_at_frame[p] >= 0 && frame >= eng->sealed_at_frame[p]) {
+      inp = KN_NEUTRAL_INPUT;
+    } else if (eng->input_frame_tag[p][idx] == frame) {
+      inp = eng->inputs[p][idx];
+    } else {
+      inp = kn_predict_input(eng, p, frame);
+    }
     eng->applied_inputs[p][idx] = inp;
     eng->core.write_input(eng->core.ctx, p, inp);
   }
@@ -396,5 +409,62 @@ bool kn_rb_get_applied_tag(const kn_rb_engine_t *eng, int32_t frame, int32_t *ou
   int idx = frame % KN_INPUT_RING_SIZE;
   if (eng->applied_tag_frame[idx] != frame) return false;
   *out_tag = eng->applied_tag_value[idx];
+  return true;
+}
+
+static void recompute_slot_history(kn_rb_engine_t *eng, int slot, int32_t seal_frame) {
+  int32_t best_f = -1, prev_f = -1;
+  kn_input_t best_in = KN_NEUTRAL_INPUT, prev_in = KN_NEUTRAL_INPUT;
+  for (int i = 0; i < KN_INPUT_RING_SIZE; i += 1) {
+    int32_t f = eng->input_frame_tag[slot][i];
+    if (f < 0 || f >= seal_frame) continue;
+    if (f > best_f) {
+      prev_f = best_f;
+      prev_in = best_in;
+      best_f = f;
+      best_in = eng->inputs[slot][i];
+    } else if (f > prev_f) {
+      prev_f = f;
+      prev_in = eng->inputs[slot][i];
+    }
+  }
+  eng->last_real_frame[slot] = best_f;
+  eng->last_real_input[slot] = best_in;
+  eng->neural_predictor.prev_frame[slot] = -1;
+  eng->neural_predictor.last_frame[slot] = -1;
+  eng->neural_predictor.prev_input[slot] = KN_NEUTRAL_INPUT;
+  eng->neural_predictor.last_input[slot] = KN_NEUTRAL_INPUT;
+  if (prev_f >= 0) kn_neural_predictor_observe(&eng->neural_predictor, slot, prev_f, prev_in);
+  if (best_f >= 0) kn_neural_predictor_observe(&eng->neural_predictor, slot, best_f, best_in);
+}
+
+bool kn_rb_seal_slot(kn_rb_engine_t *eng, int slot, int32_t seal_frame) {
+  if (!eng || slot < 0 || slot >= eng->num_players || seal_frame < 0) return false;
+  if (eng->sealed_at_frame[slot] >= 0) return eng->sealed_at_frame[slot] == seal_frame;
+
+  eng->sealed_at_frame[slot] = seal_frame;
+  for (int i = 0; i < KN_INPUT_RING_SIZE; i += 1) {
+    if (eng->input_frame_tag[slot][i] >= seal_frame) {
+      eng->input_frame_tag[slot][i] = -1;
+      eng->inputs[slot][i] = KN_NEUTRAL_INPUT;
+    }
+  }
+  if (eng->last_real_frame[slot] >= seal_frame || eng->neural_predictor.last_frame[slot] >= seal_frame) {
+    recompute_slot_history(eng, slot, seal_frame);
+  }
+  if (eng->highest_contiguous[slot] >= seal_frame) {
+    eng->highest_contiguous[slot] = seal_frame - 1;
+  }
+  for (int32_t f = seal_frame; f < eng->current_frame; f += 1) {
+    int idx = f % KN_INPUT_RING_SIZE;
+    if (eng->applied_frame_tag[idx] == f &&
+        !kn_inputs_equal(eng->applied_inputs[slot][idx], KN_NEUTRAL_INPUT)) {
+      eng->mispredict_count += 1;
+      if (eng->pending_rollback_frame < 0 || f < eng->pending_rollback_frame) {
+        eng->pending_rollback_frame = f;
+      }
+      break;
+    }
+  }
   return true;
 }

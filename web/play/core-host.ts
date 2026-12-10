@@ -1,6 +1,11 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { WasmWorkerInMessage, WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 
+export interface FrontierWaitHandle {
+  done(): void;
+  cancel(): void;
+}
+
 type BootInMessage = Extract<WasmWorkerInMessage, { kind: 'boot' }>;
 
 /** Everything `boot` needs from the caller; the host adds `kind`, `generation` and the fresh `canvas`. */
@@ -57,6 +62,8 @@ export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
   /** Called once per boot, after the fresh canvas is attached to the stage and before the Worker exists. */
   readonly onCanvasReplaced: (canvas: C) => void;
   readonly onWorkerError: (message: string) => void;
+  /** Test/lifecycle seam: arms the bounded seal-report wait for `queryFrontier`. */
+  readonly startSealWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
   /** Test seam: defaults to `new Worker(url, { type: 'module' })`. */
   readonly createWorker?: (url: string) => CoreWorkerLike;
 }
@@ -64,6 +71,7 @@ export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
 export const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
 /** Wall-clock boot-ready deadline matching v1's 30 s loader/boot ceiling (`emulator-boot.ts`, `play.js`). */
 export const DEFAULT_BOOT_READY_TIMEOUT_MS = 30_000;
+export const DEFAULT_FRONTIER_QUERY_TIMEOUT_MS = 1000;
 
 function createBrowserWorker(url: string): CoreWorkerLike {
   const real = new Worker(url, { type: 'module' });
@@ -115,6 +123,11 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private stopping = false;
   private onStopped: (() => void) | null = null;
   private bootTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private nextFrontierRequestId = 1;
+  private readonly pendingFrontiers = new Map<
+    number,
+    { readonly resolve: (frame: number | null) => void; readonly wait: FrontierWaitHandle }
+  >();
 
   constructor(opts: CoreHostOptions<C>) {
     this.opts = opts;
@@ -169,6 +182,49 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     worker.postMessage({ kind: 'remote-ack', generation: this.generation, slot, ackFrame });
   }
 
+  postSealSlot(departedSlot: number, sealFrame: number): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'seal-slot', generation: this.generation, departedSlot, sealFrame });
+  }
+
+  queryFrontier(departedSlot: number, timeoutMs = DEFAULT_FRONTIER_QUERY_TIMEOUT_MS): Promise<number | null> {
+    const worker = this.worker;
+    if (!worker || !this.accepting || this.stopping) return Promise.resolve(null);
+    const requestId = this.nextFrontierRequestId++;
+    return new Promise<number | null>((resolve) => {
+      let settled = false;
+      const finish = (value: number | null): void => {
+        if (settled) return;
+        settled = true;
+        this.pendingFrontiers.delete(requestId);
+        resolve(value);
+      };
+      const wait: FrontierWaitHandle = this.opts.startSealWait
+        ? this.opts.startSealWait(() => finish(null), timeoutMs)
+        : (() => {
+            const signal = AbortSignal.timeout(timeoutMs);
+            const onAbort = (): void => finish(null);
+            signal.addEventListener('abort', onAbort, { once: true });
+            const cleanup = (): void => signal.removeEventListener('abort', onAbort);
+            return { done: cleanup, cancel: cleanup };
+          })();
+      this.pendingFrontiers.set(requestId, {
+        resolve: (value) => {
+          wait.done();
+          finish(value);
+        },
+        wait,
+      });
+      try {
+        worker.postMessage({ kind: 'query-frontier', generation: this.generation, requestId, departedSlot });
+      } catch {
+        wait.cancel();
+        finish(null);
+      }
+    });
+  }
+
   pause(): void {
     const worker = this.worker;
     if (!worker || !this.accepting) return;
@@ -221,6 +277,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     worker.onerror = (ev) => {
       if (this.worker !== worker) return;
       this.clearBootTimer();
+      this.clearPendingFrontiers();
       this.opts.onWorkerError(ev.message ?? 'Core worker failed');
     };
     const bootMsg: WasmWorkerInMessage = { kind: 'boot', generation, canvas: offscreen, ...params };
@@ -263,14 +320,28 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       return;
     }
     if (this.stopping) return;
+    if (msg.kind === 'frontier') {
+      const pending = this.pendingFrontiers.get(msg.requestId);
+      if (pending) pending.resolve(msg.highestContiguousFrame);
+      return;
+    }
     if (msg.kind === 'ready' || msg.kind === 'error') {
       this.clearBootTimer();
     }
     this.opts.onMessage(msg);
   }
 
+  private clearPendingFrontiers(): void {
+    for (const entry of this.pendingFrontiers.values()) {
+      entry.wait.cancel();
+      entry.resolve(null);
+    }
+    this.pendingFrontiers.clear();
+  }
+
   private async teardown(): Promise<void> {
     this.clearBootTimer();
+    this.clearPendingFrontiers();
     const worker = this.worker;
     if (!worker) return;
     this.stopping = true;

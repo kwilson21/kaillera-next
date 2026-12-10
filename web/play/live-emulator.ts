@@ -13,7 +13,7 @@ import {
   N64_BTN_Z,
   type LiveInputBinding,
 } from './controls.ts';
-import { CoreHost } from './core-host.ts';
+import { CoreHost, type FrontierWaitHandle } from './core-host.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
@@ -40,6 +40,7 @@ export interface LiveEmulatorOptions {
   readonly onPreviewToggle?: (overlayOpen: boolean) => void;
   readonly onBootRejected?: (attemptId: number | null) => void;
   readonly onRomLoadTimeout?: () => void;
+  readonly startSealWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
   readonly onStats?:
     | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
     | undefined;
@@ -49,6 +50,7 @@ export interface LiveEmulatorHandle {
   applyRoomView(view: RoomView): void;
   setAudioMuted(muted: boolean): void;
   hasRom(): boolean;
+  queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
   dispose(): void;
 }
 
@@ -119,6 +121,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onDesyncNotice: (notice) => {
       controller.handleDesyncNotice(notice);
     },
+    onSealTailInput: (attemptId, slot, frame, input) => {
+      session.routeRemoteInput(attemptId, slot, frame, input);
+    },
   });
 
   const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
@@ -154,6 +159,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       case 'confirmed-hash':
         sync.handleWorkerConfirmedHash(msg.attemptId, controller.getLocalSlot() ?? 0, msg.frame, msg.hash);
         break;
+      case 'seal-tail':
+        sync.sendSealTail(msg.attemptId, msg.departedSlot, msg.sealFrame, msg.inputs);
+        break;
       case 'stalled': {
         // Non-fatal: the status line lives in the (hidden) ROM overlay, so also show it in the toolbar readout.
         const text = `Waiting for ${slotLabels(msg.waitingSlots)}… (${Math.floor(msg.elapsedMs / 1000)}s)`;
@@ -177,6 +185,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     doc,
     stage,
     workerUrl: CORE_WORKER_URL,
+    startSealWait: opts.startSealWait,
     onMessage: handleWorkerMessage,
     onCanvasReplaced: (canvas) => {
       opts.onCanvasReplaced?.(canvas);
@@ -342,6 +351,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
     hasRom(): boolean {
       return session.getRom() !== null;
+    },
+    queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null> {
+      if (disposed) return Promise.resolve(null);
+      if (attemptId !== undefined && session.getEngineAttemptId() !== attemptId) return Promise.resolve(null);
+      return host.queryFrontier(departedSlot);
     },
     dispose(): void {
       disposed = true;

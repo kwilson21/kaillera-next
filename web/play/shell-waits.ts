@@ -193,15 +193,20 @@ export interface ShellWaitHandle {
 export function startShellWait(
   id: ShellWaitId,
   onDeadline: (recoveryEvent: ShellRecoveryEvent) => void,
+  maxWaitMs?: number,
 ): ShellWaitHandle {
   const spec = getShellWait(id);
+  const effectiveMs =
+    maxWaitMs !== undefined && Number.isFinite(maxWaitMs) && maxWaitMs > 0
+      ? Math.min(spec.deadlineMs, maxWaitMs)
+      : spec.deadlineMs;
   let settled = false;
   let timer: ReturnType<typeof globalThis.setTimeout> | null = globalThis.setTimeout(() => {
     if (settled) return;
     settled = true;
     timer = null;
     onDeadline(spec.recoveryEvent);
-  }, spec.deadlineMs);
+  }, effectiveMs);
 
   const clear = (): void => {
     if (settled) return;
@@ -214,7 +219,7 @@ export function startShellWait(
 
   return {
     id,
-    deadlineMs: spec.deadlineMs,
+    deadlineMs: effectiveMs,
     done: clear,
     cancel: clear,
   };
