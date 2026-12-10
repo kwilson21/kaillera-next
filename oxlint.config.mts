@@ -45,6 +45,8 @@ export default defineConfig({
         'web/audio/**/*.ts',
         'web/input/**/*.ts',
         'web/demo/**/*.ts',
+        'web/join/**/*.ts',
+        'web/landing/**/*.ts',
         'web/play/**/*.ts',
         'web/ui/**/*.ts',
       ],
