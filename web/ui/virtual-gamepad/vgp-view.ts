@@ -43,6 +43,7 @@ export interface VgpInputSink {
   setTouchButton(mask: number, pressed: boolean): void;
   setTouchStick(lx: number, ly: number): void;
   setTouchCStick?(cx: number, cy: number): void;
+  clearLatches?(): void;
 }
 
 export interface VgpPointerEventLike extends Event {
@@ -83,38 +84,41 @@ export interface VgpViewHandle {
   dispose(): void;
 }
 
-function createPublishedSink(publish: (input: N64Input) => void): VgpInputSink {
-  let buttons = 0;
-  let lx = 0;
-  let ly = 0;
-  let cx = 0;
-  let cy = 0;
-  const emit = (): void => publish({ buttons, lx, ly, cx, cy });
+function createPublishedSink(publish: (input: N64Input) => void, onClear?: () => void): VgpInputSink {
+  const cur = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  const emit = (): void => publish({ ...cur });
   return {
     setTouchButton(mask: number, pressed: boolean): void {
-      const next = pressed ? buttons | mask : buttons & ~mask;
-      if (next === buttons) return;
-      buttons = next;
+      const next = pressed ? cur.buttons | mask : cur.buttons & ~mask;
+      if (next === cur.buttons) return;
+      cur.buttons = next;
       emit();
     },
     setTouchStick(nextLx: number, nextLy: number): void {
-      if (nextLx === lx && nextLy === ly) return;
-      lx = nextLx;
-      ly = nextLy;
+      if (nextLx === cur.lx && nextLy === cur.ly) return;
+      cur.lx = nextLx;
+      cur.ly = nextLy;
       emit();
     },
     setTouchCStick(nextCx: number, nextCy: number): void {
-      if (nextCx === cx && nextCy === cy) return;
-      cx = nextCx;
-      cy = nextCy;
+      if (nextCx === cur.cx && nextCy === cur.cy) return;
+      cur.cx = nextCx;
+      cur.cy = nextCy;
       emit();
+    },
+    clearLatches(): void {
+      cur.buttons = cur.lx = cur.ly = cur.cx = cur.cy = 0;
+      onClear?.();
     },
   };
 }
 
 /** Creates a `VgpInputSink` backed directly by `InputSabWriter` (D12 seqlock SAB). */
 export function createSabInputSink(writer: InputSabWriter): VgpInputSink {
-  return createPublishedSink((input) => writer.publish(input));
+  return createPublishedSink(
+    (input) => writer.publish(input),
+    () => writer.clearOnBlurOrAttemptChange(),
+  );
 }
 
 /** Creates a callback-driven `VgpInputSink` for standalone wiring and testing. */
@@ -301,6 +305,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       buttonPointers.clear();
       reconcileHeldButtons();
     }
+    sink.clearLatches?.();
   };
 
   const refreshButtonGeomCache = (): CachedButton[] => {

@@ -325,6 +325,11 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
       assert.equal(reader.consumeForward().buttons, 0);
     }
 
+    // ADR D12: an unconsumed button press followed by blur must clear the SAB press latch too.
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 10, 325, 565));
+    env.emitWinEvent('blur');
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+
     // Landscape getVisibleGroupElement switches to the visible landscape copy of Z/Start.
     zCopies[0]!.rect = makeRect(0, 0, 0, 0);
     zCopies[1]!.rect = makeRect(700, 220, 48, 32);
