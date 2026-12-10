@@ -500,8 +500,9 @@ test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask re
     assert.equal(delayEffective.textContent, 'Auto (4f)');
     assert.equal(predictorSetting.hidden, false);
 
-    // Booted preview worker received neural weights fetch.
+    // Booted preview worker received neural weights fetch and replayed on ready.
     assert.equal(probe.bootParams[0]?.neuralModelB64, validB64);
+    assert.equal(probe.neuralWeights.includes(validB64), true);
 
     // Toggling neural prediction persists preference and posts worker command.
     optNeural.checked = false;
@@ -593,6 +594,7 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
   const overlay = new FakeEl();
   const gameScreen = new FakeEl();
   const toolbar = new FakeEl();
+  const hostControls = new FakeEl();
   byId.set(PLAY_IDS.startBtn, startBtn);
   byId.set(PLAY_IDS.modeSelect, modeSelect);
   byId.set(PLAY_IDS.delaySelect, delaySelect);
@@ -606,6 +608,7 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
   byId.set(PLAY_IDS.overlay, overlay);
   byId.set(PLAY_IDS.game, gameScreen);
   byId.set(PLAY_IDS.toolbar, toolbar);
+  byId.set(PLAY_IDS.hostControls, hostControls);
 
   const doc = Object.assign(Object.create(null), {
     activeElement: null,
@@ -623,10 +626,11 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
 
   let localSlot = 0;
   let currentView = roomView('lobby', 0);
+  const startedAttempts: Array<{ mode: string; delay: number }> = [];
   const controller = Object.assign(Object.create(null), {
     getLocalSlot: () => localSlot,
     getLatestView: () => currentView,
-    startAttempt() {},
+    startAttempt: (p: { mode: string; delay: number }) => startedAttempts.push(p),
     handleDesyncNotice() {},
   });
 
@@ -655,6 +659,7 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     onShellEvent: (ev) => shellBinder.dispatch(ev),
     onBootRejected: (attemptId) => shellBinder.noteBootRejected(attemptId),
     onBootRetry: () => shellBinder.noteBootRetry?.(controller.getLatestView()),
+    onReturnToLobby: () => shellBinder.noteBootRejected(controller.getLatestView()?.attemptId ?? null),
     onStatus() {},
   });
 
@@ -696,41 +701,42 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     assert.equal(shellBinder.getState().screen, 'playing');
     const bootsBeforeStall = probe.bootParams.length;
 
-    // Stall-timeout occurs during active attempt #1 -> shell reverts to lobby and banner shows.
-    probe.onWorkerMessage?.({
-      kind: 'error',
-      generation: 1,
-      code: 'stall-timeout',
-      message: 'Peer P2 unresponsive',
-    });
+    // Stall-timeout in multiplayer playing -> host Retry calls startAttempt (new attemptId), NOT solo retryBoot!
+    probe.onWorkerMessage?.({ kind: 'error', generation: 1, code: 'stall-timeout', message: 'Peer P2 unresponsive' });
     assert.equal(shellBinder.getState().screen, 'lobby');
     assert.equal(stallBanner.hidden, false);
-
-    // Rapid double-click on Retry while playing re-boots once and transitions ShellBinder lobby -> loading -> playing.
-    stallRetryBtn.click();
     stallRetryBtn.click();
     assert.equal(stallBanner.hidden, true);
+    assert.equal(startedAttempts.length, 1);
+    assert.equal(probe.bootParams.length, bootsBeforeStall, 'multiplayer retry must not cold-boot frame 0 alone');
+
+    // Solo / 1-player playing -> rapid double-click Retry calls retryBoot once and restores playing screen.
+    currentView = {
+      ...currentView,
+      seats: currentView.seats.map((s) => (s.slot === 1 ? { ...s, pid: null, connected: false } : s)),
+    };
+    probe.onWorkerMessage?.({ kind: 'error', generation: 1, code: 'stall-timeout', message: 'Solo stall' });
+    stallRetryBtn.click();
+    stallRetryBtn.click();
     assert.equal(shellBinder.getState().screen, 'loading');
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(probe.bootParams.length, bootsBeforeStall + 1);
     assert.equal(shellBinder.getState().screen, 'playing');
 
-    // Stall-timeout again -> clicking Return to Lobby aborts attempt #1 and prevents subsequent RoomView from phantom rebooting!
-    probe.onWorkerMessage?.({
-      kind: 'error',
-      generation: 1,
-      code: 'stall-timeout',
-      message: 'Peer P2 timed out',
-    });
+    // Return to Lobby aborts attempt #1, keeps hostControls visible across RoomView updates, and blocks phantom reboot.
+    currentView = roomView('playing', 1);
+    probe.onWorkerMessage?.({ kind: 'error', generation: 1, code: 'stall-timeout', message: 'Peer P2 timed out' });
     assert.equal(stallBanner.hidden, false);
     stallLobbyBtn.click();
     assert.equal(stallBanner.hidden, true);
     assert.equal(shellBinder.getState().screen, 'lobby');
+    assert.equal(hostControls.hidden, false, 'hostControls must stay visible for host after Return to Lobby');
     await new Promise((r) => setTimeout(r, 15));
     const bootsAfterAbort = probe.bootParams.length;
     handle.applyRoomView(roomView('playing', 1));
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(probe.bootParams.length, bootsAfterAbort, 'aborted attempt must not auto-reboot on next RoomView');
+    assert.equal(hostControls.hidden, false, 'aborted playing view must keep hostControls visible');
 
     // A newer attempt (#2) resumes normally, and onTornDown clears any stale stall banner when RoomDO ends match.
     currentView = roomView('playing', 2);

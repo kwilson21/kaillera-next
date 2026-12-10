@@ -73,6 +73,12 @@ function slotLabels(slots: readonly number[]): string {
   return slots.map((s) => `P${s + 1}`).join(', ');
 }
 
+function isRoomHost(view: RoomView | null, localSlot: number | null): boolean {
+  if (!view || localSlot === null) return false;
+  const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
+  return (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
+}
+
 /**
  * Connects the stage `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls, the generation-tagged
  * WebGL2 WASM Worker (`CoreHost`, fresh Worker + canvas per boot) and the live SFU transport.
@@ -167,6 +173,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       case 'ready': {
         retryInFlight = false;
         syncStallClear();
+        if (neuralModelB64) host.postLoadNeuralWeights(neuralModelB64);
         opts.onShellEvent?.({ type: 'CORE_READY' });
         setShown(romOverlay, false);
         setShown(gameScreen, true);
@@ -320,9 +327,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     if (!view) return { isHost: true, isSpectator: false };
     const localSlot = controller.getLocalSlot();
     if (localSlot === null) return { isHost: false, isSpectator: true };
-    const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
-    const isHost = (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
-    return { isHost, isSpectator: false };
+    return { isHost: isRoomHost(view, localSlot), isSpectator: false };
   };
 
   const romLoader = bindRomLoader({
@@ -358,11 +363,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const syncPredictorVisibility = (): void => {
     const view = controller.getLatestView();
     const localSlot = controller.getLocalSlot();
-    const localPid = localSlot === null || !view ? null : (view.seats.find((s) => s.slot === localSlot)?.pid ?? null);
-    const isHost =
-      view !== null &&
-      ((localPid !== null && localPid === view.roomOwnerId) ||
-        (localSlot !== null && localSlot === view.matchHostSlot));
+    const isHost = isRoomHost(view, localSlot);
     const effectiveMode = view ? (isHost ? hostModeToGameMode(modeSelect?.value, view.mode) : view.mode) : 'rollback';
     setShown(predictorSetting, !soloRequested && localSlot !== null && effectiveMode === 'rollback');
   };
@@ -411,21 +412,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       if (retryInFlight) return;
       stallRecovery.clear();
       const view = controller.getLatestView();
-      if (view?.state === 'playing') {
+      if (view?.state === 'playing' ? soloRequested || connectedPlayerCount(view) <= 1 : soloRequested && !view) {
         retryInFlight = true;
-        opts.onBootRetry?.(view.attemptId);
+        opts.onBootRetry?.(view?.attemptId ?? null);
         void session.retryBoot();
         onStatus('Retrying match connection…');
         return;
       }
-      const localSlot = controller.getLocalSlot();
-      const localPid = localSlot === null || !view ? null : (view.seats.find((s) => s.slot === localSlot)?.pid ?? null);
-      const isHost =
-        soloRequested ||
-        (view !== null &&
-          ((localPid !== null && localPid === view.roomOwnerId) ||
-            (localSlot !== null && localSlot === view.matchHostSlot)));
-      if (isHost) onStartMatch();
+      if (soloRequested || isRoomHost(view, controller.getLocalSlot())) onStartMatch();
       else onStatus('Waiting for the host to start a new match.');
     },
     onReturnToLobby: () => {
@@ -434,6 +428,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       void session.abortAttempt();
       showOverlay();
       opts.onReturnToLobby?.();
+      const view = controller.getLatestView();
+      if (view) setShown(hostControls, isRoomHost(view, controller.getLocalSlot()));
       onStatus('Returned to lobby.');
     },
   });
@@ -459,11 +455,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       sync.syncRoomView(view);
       session.applyRoomView(view);
       const localSlot = controller.getLocalSlot();
-      const localPid = localSlot === null ? null : (view.seats.find((s) => s.slot === localSlot)?.pid ?? null);
-      const isHost =
-        (localPid !== null && localPid === view.roomOwnerId) ||
-        (localSlot !== null && localSlot === view.matchHostSlot);
-      setShown(hostControls, isHost && view.state !== 'playing');
+      const isHost = isRoomHost(view, localSlot);
+      setShown(hostControls, isHost && (view.state !== 'playing' || session.getEngineAttemptId() === null));
       syncPredictorVisibility();
       syncDelayEffective();
       const libraryKey = `${soloRequested || isHost}:${!soloRequested && localSlot === null}:${view.romSha256 ?? ''}`;

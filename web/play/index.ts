@@ -440,6 +440,10 @@ export async function mountPlayV2Dom(
       onBootRetry: () => {
         shellBinder?.noteBootRetry?.(controller.getLatestView());
       },
+      onReturnToLobby: () => {
+        recoverShellWait(shellBinder, 'core-worker-boot-ready');
+        shellBinder?.noteBootRejected(controller.getLatestView()?.attemptId ?? null);
+      },
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
