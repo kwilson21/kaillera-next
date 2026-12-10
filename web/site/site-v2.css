@@ -1,0 +1,440 @@
+/* CSP-clean v2 Site Chrome styles: About modal, Changelog modal, Feedback FAB & modal, Toast */
+
+dialog.kn-site-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  max-width: min(520px, calc(100vw - 32px));
+  width: 100%;
+  margin: auto;
+  color: #ccc;
+}
+dialog.kn-site-dialog[hidden],
+.kn-fb-fab[hidden],
+.kn-fb-backdrop[hidden],
+.kn-fb-toolbar-item[hidden] {
+  display: none;
+}
+dialog.kn-site-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.kn-site-dialog-card {
+  background: #1a1a2e;
+  border: 1px solid #333;
+  border-radius: 12px;
+  max-height: 80vh;
+  overflow: auto;
+  padding: 24px;
+  color: #ccc;
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+}
+.kn-site-dialog-header,
+.kn-fb-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 16px;
+}
+.kn-site-dialog-title {
+  margin: 0;
+  color: #fff;
+  font-size: 18px;
+}
+.kn-about-title {
+  margin: 0;
+  color: #c9a227;
+  font-size: 20px;
+}
+button.kn-site-dialog-close,
+button.kn-fb-close {
+  background: none;
+  border: none;
+  min-height: auto;
+  line-height: 1;
+  cursor: pointer;
+}
+button.kn-site-dialog-close {
+  color: #888;
+  font-size: 24px;
+  padding: 0 4px;
+}
+button.kn-fb-close {
+  color: #666;
+  font-size: 20px;
+  padding: 4px 8px;
+}
+button.kn-site-dialog-close:hover,
+button.kn-fb-close:hover {
+  background: none;
+  color: #fff;
+}
+
+.kn-about-dedication {
+  color: #c9a227;
+  font-size: 13px;
+  margin: 0 0 16px;
+  font-style: italic;
+}
+.kn-about-lineage,
+.kn-about-links {
+  margin-bottom: 16px;
+}
+.kn-about-lineage-row {
+  margin-bottom: 4px;
+}
+.kn-about-project,
+.kn-changelog-version {
+  color: #fff;
+}
+.kn-about-author {
+  color: #888;
+}
+.kn-about-footnote {
+  color: #666;
+  font-style: italic;
+  margin-top: 8px;
+}
+.kn-about-links {
+  display: flex;
+  gap: 16px;
+}
+.kn-about-link {
+  color: #c9a227;
+  text-decoration: none;
+  font-size: 13px;
+}
+.kn-about-link:hover {
+  text-decoration: underline;
+}
+.kn-about-story {
+  border-top: 1px solid #333;
+  padding-top: 8px;
+}
+.kn-about-story-summary {
+  cursor: pointer;
+  color: #fff;
+  padding: 4px 0 8px;
+}
+.kn-about-story-p {
+  margin: 0 0 10px;
+  line-height: 1.5;
+  color: #aaa;
+}
+
+.kn-changelog-release {
+  margin-bottom: 12px;
+}
+.kn-changelog-summary {
+  cursor: pointer;
+  padding: 8px 0;
+  border-bottom: 1px solid #333;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.kn-changelog-date {
+  color: #666;
+}
+.kn-changelog-list {
+  margin: 8px 0 0;
+  padding: 0 0 0 20px;
+}
+.kn-changelog-item {
+  margin-bottom: 4px;
+  list-style: none;
+}
+.kn-changelog-badge {
+  margin-right: 6px;
+  font-weight: 600;
+}
+.kn-changelog-badge-feat {
+  color: #4ade80;
+}
+.kn-changelog-badge-other {
+  color: #f59e0b;
+}
+
+/* Feedback floating action button & modal */
+button.kn-fb-fab {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 150;
+  width: 48px;
+  height: 48px;
+  min-height: 48px;
+  padding: 0;
+  border-radius: 50%;
+  background: #e94560;
+  color: #fff;
+  border: none;
+  cursor: pointer;
+  font-size: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 16px rgba(233, 69, 96, 0.4);
+  transition:
+    transform 0.15s,
+    box-shadow 0.15s;
+}
+button.kn-fb-fab.kn-fb-fab-play {
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 120;
+}
+button.kn-fb-fab:hover {
+  background: #e94560;
+  transform: scale(1.1);
+  box-shadow: 0 6px 20px rgba(233, 69, 96, 0.5);
+}
+.kn-fb-fab-tooltip,
+.kn-fb-callout {
+  position: absolute;
+  bottom: 56px;
+  right: 0;
+  background: #0f0f23;
+  border-radius: 8px;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+}
+.kn-fb-fab-tooltip {
+  border: 1px solid #333;
+  padding: 6px 10px;
+  color: #aaa;
+  font-size: 11px;
+  transition: opacity 0.15s;
+}
+button.kn-fb-fab:hover .kn-fb-fab-tooltip,
+.kn-fb-callout.show {
+  opacity: 1;
+}
+@keyframes kn-fb-pulse {
+  0%,
+  100% {
+    box-shadow: 0 4px 16px rgba(233, 69, 96, 0.4);
+  }
+  50% {
+    box-shadow: 0 0 24px rgba(233, 69, 96, 0.8);
+  }
+}
+button.kn-fb-fab.intro {
+  animation: kn-fb-pulse 1.5s ease-in-out 3;
+}
+.kn-fb-callout {
+  border: 1px solid #e94560;
+  padding: 8px 12px;
+  color: #eee;
+  font-size: 12px;
+  transition: opacity 0.3s;
+}
+
+.kn-fb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 301;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.kn-fb-backdrop.open {
+  opacity: 1;
+}
+.kn-fb-modal {
+  background: #0f0f23;
+  border: 1px solid #333;
+  border-radius: 12px;
+  width: 90%;
+  max-width: 440px;
+  padding: 24px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+.kn-fb-header {
+  margin-bottom: 20px;
+}
+.kn-fb-header h3 {
+  color: #fff;
+  font-size: 18px;
+  margin: 0;
+}
+.kn-fb-categories {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+button.kn-fb-cat {
+  flex: 1;
+  min-height: auto;
+  padding: 10px;
+  text-align: center;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  background: #16213e;
+  color: #aaa;
+  border: 1px solid #333;
+  transition:
+    background 0.1s,
+    color 0.1s;
+}
+button.kn-fb-cat:hover {
+  background: #16213e;
+  border-color: #e94560;
+}
+button.kn-fb-cat.active,
+button.kn-fb-cat.active:hover {
+  background: #e94560;
+  color: #fff;
+  border-color: #e94560;
+}
+.kn-fb-label {
+  display: block;
+  color: #888;
+  font-size: 12px;
+  margin-bottom: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.kn-fb-textarea,
+.kn-fb-email {
+  width: 100%;
+  background: #16213e;
+  border: 1px solid #333;
+  border-radius: 8px;
+  color: #eee;
+  font-size: 14px;
+  font-family: inherit;
+  margin-bottom: 16px;
+  box-sizing: border-box;
+}
+.kn-fb-textarea {
+  min-height: 100px;
+  padding: 12px;
+  resize: vertical;
+}
+.kn-fb-email {
+  padding: 10px 12px;
+}
+.kn-fb-textarea:focus,
+.kn-fb-email:focus {
+  outline: none;
+  border-color: #e94560;
+}
+.kn-fb-context-hint {
+  background: #16213e;
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.kn-fb-context-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #4ecca3;
+  flex-shrink: 0;
+}
+.kn-fb-context-text {
+  color: #888;
+  font-size: 12px;
+}
+button.kn-fb-submit {
+  width: 100%;
+  min-height: 44px;
+  padding: 12px;
+  border-radius: 8px;
+  border: none;
+  background: #e94560;
+  color: #fff;
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+button.kn-fb-submit:disabled,
+button.kn-fb-submit:disabled:hover {
+  background: #e94560;
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+button.kn-fb-submit:not(:disabled):hover {
+  background: #e94560;
+  opacity: 0.9;
+}
+.kn-fb-hp {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+}
+
+.kn-fb-session-prompt,
+.kn-site-toast {
+  position: fixed;
+  bottom: 80px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #0f0f23;
+  border: 1px solid #333;
+  border-radius: 8px;
+  padding: 10px 20px;
+  color: #eee;
+  font-size: 14px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+.kn-fb-session-prompt {
+  bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+  z-index: 151;
+  max-width: calc(100vw - 24px);
+  text-align: center;
+  white-space: nowrap;
+}
+.kn-fb-session-prompt-lobby {
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+button.kn-fb-prompt-link,
+button.kn-fb-prompt-link:hover {
+  background: none;
+  border: none;
+  min-height: auto;
+  padding: 0;
+  color: #e94560;
+  text-decoration: underline;
+  font: inherit;
+  cursor: pointer;
+  margin-left: 4px;
+}
+.kn-site-toast {
+  z-index: 100001;
+}
+.kn-site-toast-success {
+  border-color: #3fb950;
+}
+.kn-site-toast-error {
+  border-color: #e5484d;
+}
+
+@media (max-width: 600px) {
+  button.kn-fb-fab.kn-fb-fab-play {
+    right: calc(16px + env(safe-area-inset-right, 0px));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+  .kn-fb-session-prompt {
+    padding: 8px 12px;
+    font-size: 13px;
+    white-space: normal;
+  }
+}
