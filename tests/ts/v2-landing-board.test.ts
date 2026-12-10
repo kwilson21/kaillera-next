@@ -204,10 +204,13 @@ describe('v2 landing-board', () => {
     await sleep(10);
     assert.equal(doc.el('host-returns').hidden, false);
     assert.match(doc.el('host-returns').querySelector('[role="timer"]')?.textContent ?? '', /Room closes in/);
-    assert.equal(
-      doc.el('host-returns').querySelector('a')?.getAttribute('href'),
-      '/play/play-v2.html?room=RM77&returnHost=1&sfu=livekit',
-    );
+    const firstAnchor = doc.el('host-returns').querySelector('a');
+    assert.equal(firstAnchor?.getAttribute('href'), '/play/play-v2.html?room=RM77&returnHost=1&sfu=livekit');
+    firstAnchor?.focus();
+    ctrl.check();
+    await sleep(10);
+    assert.equal(doc.el('host-returns').querySelector('a'), firstAnchor);
+    assert.equal(doc.activeElement, firstAnchor);
     assert.doesNotMatch(
       readFileSync(`${ROOT}web/landing/landing-board.ts`, 'utf8'),
       /\.style\.|\.cssText|\bwindow\.|\binnerHTML\b|:\s*any\b|\bas\s+any\b/,

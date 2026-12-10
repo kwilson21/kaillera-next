@@ -353,9 +353,18 @@ export interface HostReturnController {
   stopTimer(): void;
 }
 
+interface RenderedReturn {
+  readonly row: LandingEl;
+  readonly label: LandingEl;
+  readonly anchor: LandingEl;
+  readonly clock: LandingEl;
+}
+
 export function createHostReturnController(deps: HostReturnsDeps): HostReturnController {
   const entries = new Map<string, ReturnEntry>();
   const pending = new Map<string, string>();
+  const rendered = new Map<string, RenderedReturn>();
+  let nextIdx = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   const stopTimer = (): void => {
     if (timer !== null) clearInterval(timer);
@@ -371,27 +380,39 @@ export function createHostReturnController(deps: HostReturnsDeps): HostReturnCon
     }
     const links = buildHostReturnLinks(sources, { api: deps.api, sfu: deps.sfu });
     deps.container.hidden = links.length === 0;
-    const nodes: LandingEl[] = [];
-    let idx = 0;
-    for (const link of links) {
-      const row = deps.doc.createElement('div');
-      row.className = 'host-return';
-      const label = deps.doc.createElement('span');
-      label.setAttribute('id', `return-seat-${++idx}`);
-      label.textContent = link.caption;
-      label.hidden = !link.caption;
-      const anchor = deps.doc.createElement('a');
-      anchor.className = 'btn primary big';
-      anchor.textContent = 'Return to room';
-      anchor.setAttribute('href', link.href);
-      anchor.setAttribute('aria-describedby', `return-seat-${idx}`);
-      const clock = deps.doc.createElement('span');
-      clock.textContent = link.timerText;
-      clock.setAttribute('role', 'timer');
-      row.append(label, anchor, clock);
-      nodes.push(row);
+    const seen = new Set(links.map((link) => link.key));
+    for (const [key, item] of rendered) {
+      if (!seen.has(key)) {
+        item.row.remove();
+        rendered.delete(key);
+      }
     }
-    deps.container.replaceChildren(...nodes);
+    links.forEach((link, i) => {
+      let item = rendered.get(link.key);
+      if (!item) {
+        const seatId = `return-seat-${++nextIdx}`;
+        const row = deps.doc.createElement('div');
+        row.className = 'host-return';
+        const label = deps.doc.createElement('span');
+        label.setAttribute('id', seatId);
+        const anchor = deps.doc.createElement('a');
+        anchor.className = 'btn primary big';
+        anchor.textContent = 'Return to room';
+        anchor.setAttribute('aria-describedby', seatId);
+        const clock = deps.doc.createElement('span');
+        clock.setAttribute('role', 'timer');
+        row.append(label, anchor, clock);
+        item = { row, label, anchor, clock };
+        rendered.set(link.key, item);
+      }
+      if (item.label.textContent !== link.caption) item.label.textContent = link.caption;
+      item.label.hidden = !link.caption;
+      if (item.anchor.getAttribute('href') !== link.href) item.anchor.setAttribute('href', link.href);
+      if (item.clock.textContent !== link.timerText) item.clock.textContent = link.timerText;
+      if (deps.container.children[i] !== item.row) {
+        deps.container.insertBefore(item.row, deps.container.children[i] ?? null);
+      }
+    });
     if (deps.container.hidden) stopTimer();
     else if (timer === null) timer = setInterval(render, 1000);
   };
