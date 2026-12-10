@@ -315,6 +315,7 @@ export function bindSiteMeta(opts: SiteMetaOptions): SiteMetaHandle {
   const loadVersionAttempt = async (attempt: number): Promise<string | null> => {
     if (disposed) return null;
     const res = await fetchTextBounded(fetchImpl, '/static/version.json', fetchTimeoutMs, controllers);
+    if (disposed) return null;
     const parsed = res?.ok ? parseVersionJson(res.text) : null;
     if (!parsed) {
       if (!disposed && opts.retryOnFailure && attempt < VERSION_ATTEMPTS) {

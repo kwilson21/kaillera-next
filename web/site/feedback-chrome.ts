@@ -38,6 +38,12 @@ import {
 
 const FEEDBACK_SUBMIT_TIMEOUT_MS = 8_000;
 
+export interface MediaQueryListLike {
+  readonly matches: boolean;
+  addEventListener?(type: 'change', listener: () => void): void;
+  removeEventListener?(type: 'change', listener: () => void): void;
+}
+
 export interface FeedbackChromeOptions {
   readonly doc: Document;
   readonly location?: { readonly href: string; readonly pathname: string; readonly search: string } | undefined;
@@ -48,7 +54,7 @@ export interface FeedbackChromeOptions {
   readonly getSessionContext?: (() => SessionReportView | null) | undefined;
   readonly onToast?: ((message: string, tone: 'info' | 'success' | 'error') => void) | undefined;
   readonly onCloseMoreDropdown?: (() => void) | undefined;
-  readonly matchMedia?: ((query: string) => { readonly matches: boolean }) | undefined;
+  readonly matchMedia?: ((query: string) => MediaQueryListLike) | undefined;
 }
 
 export interface FeedbackChromeHandle {
@@ -252,14 +258,13 @@ export function bindFeedbackChrome(opts: FeedbackChromeOptions): FeedbackChromeH
     return el !== null && !el.hidden && !hasClass(el, 'hidden');
   };
 
-  const isNarrow = (): boolean => {
-    const mm =
-      opts.matchMedia ?? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null);
-    return mm ? mm('(max-width: 600px)').matches : false;
-  };
+  const mm =
+    opts.matchMedia ?? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null);
+  const narrowMql = mm ? mm('(max-width: 600px)') : null;
+  const isNarrow = (): boolean => (narrowMql ? narrowMql.matches : false);
 
   const syncVisibility = (): void => {
-    if (!gamePage) return;
+    if (!gamePage || disposed) return;
     const gameActive = isShownEl('toolbar');
     const setupActive = isShownEl('overlay');
     fab.hidden = fabHidden(gameActive, setupActive, isNarrow());
@@ -337,8 +342,12 @@ export function bindFeedbackChrome(opts: FeedbackChromeOptions): FeedbackChromeH
 
   appendChildren(doc.body, fab, backdrop);
 
+  let viewportBound = false;
   if (gamePage) {
     syncVisibility();
+    narrowMql?.addEventListener?.('change', syncVisibility);
+    globalThis.addEventListener?.('resize', syncVisibility);
+    viewportBound = true;
     if (typeof MutationObserver === 'function') {
       for (const id of ['toolbar', 'overlay']) {
         const el = doc.getElementById(id);
@@ -384,6 +393,10 @@ export function bindFeedbackChrome(opts: FeedbackChromeOptions): FeedbackChromeH
       timers.clear();
       for (const c of controllers) c.abort();
       controllers.clear();
+      if (viewportBound) {
+        narrowMql?.removeEventListener?.('change', syncVisibility);
+        globalThis.removeEventListener?.('resize', syncVisibility);
+      }
       for (const o of observers) o.disconnect();
       observers.length = 0;
       promptObserver?.disconnect();
