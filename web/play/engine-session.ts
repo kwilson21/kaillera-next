@@ -11,6 +11,7 @@ export interface EngineHostPort {
   stop(): Promise<void>;
   postRemoteInput(slot: number, frame: number, input: N64Input): void;
   postRemoteAck(slot: number, ackFrame: number): void;
+  postSealSlot?(departedSlot: number, sealFrame: number): void;
 }
 
 export interface EngineSessionOptions {
@@ -59,6 +60,7 @@ export class EngineSession {
   private highestBooted = -1;
   private pending: BufferedRemoteInput[] = [];
   private readonly future = new FutureInputBuffer();
+  private readonly sealedSeatsSent = new Map<number, number>();
 
   constructor(opts: EngineSessionOptions) {
     this.opts = opts;
@@ -94,7 +96,11 @@ export class EngineSession {
       if (engine !== null && engine > 0) void this.guarded(this.teardown());
       return;
     }
-    if (this.loadedRom && (engine === null || view.attemptId > engine)) void this.guarded(this.boot());
+    if (this.loadedRom && (engine === null || view.attemptId > engine)) {
+      void this.guarded(this.boot());
+      return;
+    }
+    if (engine === view.attemptId) this.syncSealedSeats(view);
   }
 
   /**
@@ -129,6 +135,7 @@ export class EngineSession {
     this.bootInFlight = false;
     this.pending = [];
     this.future.clear();
+    this.sealedSeatsSent.clear();
     void this.opts.host.stop().catch(() => {
       // Teardown during page unload is best-effort.
     });
@@ -161,6 +168,7 @@ export class EngineSession {
       return;
     }
     const seq = ++this.bootSeq;
+    this.sealedSeatsSent.clear();
     // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
     this.pending = plan.kind === 'spectate' ? [] : this.future.take(plan.attemptId);
     this.future.discardThrough(plan.attemptId);
@@ -218,6 +226,18 @@ export class EngineSession {
     const queued = this.pending;
     this.pending = [];
     for (const q of queued) this.opts.host.postRemoteInput(q.slot, q.frame, q.input);
+    if (this.latestView) this.syncSealedSeats(this.latestView);
+  }
+
+  private syncSealedSeats(view: RoomView): void {
+    if (this.bootInFlight || view.state !== 'playing' || view.attemptId !== this.engineAttemptId) return;
+    const localSlot = this.opts.getLocalSlot();
+    for (const seat of view.seats) {
+      if (seat.sealedAtFrame === null || seat.slot === localSlot) continue;
+      if (this.sealedSeatsSent.get(seat.slot) === seat.sealedAtFrame) continue;
+      this.sealedSeatsSent.set(seat.slot, seat.sealedAtFrame);
+      this.opts.host.postSealSlot?.(seat.slot, seat.sealedAtFrame);
+    }
   }
 
   private async teardown(): Promise<void> {
@@ -226,6 +246,7 @@ export class EngineSession {
     this.bootInfo = null;
     this.bootInFlight = false;
     this.pending = [];
+    this.sealedSeatsSent.clear();
     await this.opts.host.stop();
     if (seq === this.bootSeq) this.opts.onTornDown();
   }

@@ -24,7 +24,10 @@ const post = (msg: WasmWorkerOutMessage): void => scope.postMessage(msg);
 
 /** Remote inputs that arrive while the (async, multi-second) WASM boot is still running wait here. */
 const MAX_EARLY_REMOTE_INPUTS = 8192;
+const MAX_EARLY_SEALS = 16;
+const SEAL_TAIL_CHUNK_MAX = 512;
 type EarlyRemoteInput = { readonly slot: number; readonly frame: number; readonly input: N64Input };
+type EarlySeal = { readonly departedSlot: number; readonly sealFrame: number };
 
 let generation = 0;
 let stopRequested = false;
@@ -33,6 +36,7 @@ let core: LoadedCore | null = null;
 let driver: EngineDriver | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let earlyRemote: EarlyRemoteInput[] = [];
+let earlySeals: EarlySeal[] = [];
 
 function cancelTimer(): void {
   if (timer !== null) scope.clearTimeout(timer);
@@ -76,6 +80,20 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
   };
 }
 
+function applySealAndPostTail(d: EngineDriver, gen: number, departedSlot: number, sealFrame: number): void {
+  const tail = d.applySealFrame(departedSlot, sealFrame);
+  for (let i = 0; i < tail.length; i += SEAL_TAIL_CHUNK_MAX) {
+    post({
+      kind: 'seal-tail',
+      generation: gen,
+      attemptId: d.getAttemptId(),
+      departedSlot,
+      sealFrame,
+      inputs: tail.slice(i, i + SEAL_TAIL_CHUNK_MAX),
+    });
+  }
+}
+
 async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
   const gen = msg.generation;
   try {
@@ -92,11 +110,14 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     driver = d;
     for (const q of earlyRemote) d.feedRemote(q.slot, q.frame, q.input);
     earlyRemote = [];
+    for (const s of earlySeals) applySealAndPostTail(d, gen, s.departedSlot, s.sealFrame);
+    earlySeals = [];
     ring.flush(); // drop stale PCM BEFORE the first step
     post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
     schedule(0);
   } catch (err) {
     earlyRemote = [];
+    earlySeals = [];
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
   }
@@ -109,6 +130,7 @@ async function handleStop(gen: number): Promise<void> {
   driver?.stop();
   driver = null;
   earlyRemote = [];
+  earlySeals = [];
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
   core = null;
@@ -135,6 +157,19 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     }
   } else if (msg.kind === 'remote-ack') {
     driver?.noteRemoteAck(msg.slot, msg.ackFrame); // acks that precede the driver carry no news: dropped
+  } else if (msg.kind === 'query-frontier') {
+    post({
+      kind: 'frontier',
+      generation: msg.generation,
+      requestId: msg.requestId,
+      departedSlot: msg.departedSlot,
+      highestContiguousFrame: driver ? driver.getHighestContiguous(msg.departedSlot) : -1,
+    });
+  } else if (msg.kind === 'seal-slot') {
+    if (driver) applySealAndPostTail(driver, msg.generation, msg.departedSlot, msg.sealFrame);
+    else if (pendingBoot && !stopRequested && earlySeals.length < MAX_EARLY_SEALS) {
+      earlySeals.push({ departedSlot: msg.departedSlot, sealFrame: msg.sealFrame });
+    }
   } else if (msg.kind === 'pause') {
     driver?.pause();
   } else if (msg.kind === 'resume') {

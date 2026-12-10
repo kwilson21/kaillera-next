@@ -8,6 +8,7 @@ import { createInputSab } from '../../web/input/input-sab.ts';
 import type { DesyncNotice } from '../../web/netcode/rollback-types.ts';
 import type { TransportAdapter } from '../../web/netcode/transport-iface.ts';
 import { ConfirmedHashComparator, LiveNetplaySync } from '../../web/play/live-netplay-sync.ts';
+import { resolveSealFrontier } from '../../web/play/seal-sync.ts';
 import { PlaySessionController } from '../../web/play/session-controller.ts';
 import { RoomWsClient, type MinimalWebSocket } from '../../web/transport/room-ws-client.ts';
 import { EngineDriver, type CoreBridge, type DriverHost } from '../../web/workers/engine-driver.ts';
@@ -277,4 +278,100 @@ test('EngineDriver: emits identical 30f confirmed-hash checkpoints across 2P pee
     ['7:30', '7:60'],
   );
   assert.ok(p0.checkpoints.every((c) => c.hash !== 0));
+});
+
+test('#620 + #619: 3P/4P multi-slot pending hashes, seal-tail auth + WS/DC race, chunking, frontier', async () => {
+  const cmp = new ConfirmedHashComparator(1);
+  assert.equal(cmp.recordRemote(1, 1, 30, 0xaaaa0001), null);
+  assert.equal(cmp.recordRemote(1, 2, 30, 0xbad00002), null);
+  assert.equal(cmp.recordRemote(1, 3, 30, 0xaaaa0001), null);
+  assert.deepEqual(cmp.recordLocal(1, 30, 0xaaaa0001), {
+    attemptId: 1,
+    frame: 30,
+    localRdramHash: 0xaaaa0001,
+    remoteRdramHash: 0xbad00002,
+    remoteSlot: 2,
+  });
+  assert.equal(cmp.recordRemote(1, 2, 30, 0xdeadbeef), null);
+  assert.equal(cmp.recordLocal(1, 60, 0x11112222), null);
+  assert.equal(cmp.recordRemote(1, 1, 60, 0x11112222), null);
+  assert.equal(cmp.recordRemote(1, 3, 60, 0x33334444)?.remoteSlot, 3);
+  assert.equal(cmp.recordRemote(1, 1, 95, 0x12340001), null);
+  assert.equal(cmp.recordRemote(1, 2, 95, 0xbad95002), null);
+  assert.equal(cmp.recordRemote(1, 1, 31, 0xdead0031), null);
+  assert.equal(cmp.recordLocal(1, 95, 0x12340001)?.remoteSlot, 2);
+
+  const { transport, sentControls, deliver } = makeHarness(0);
+  const received: Array<{ attemptId: number; slot: number; frame: number; input: N64Input }> = [];
+  const sync = new LiveNetplaySync({
+    transport,
+    getLocalSlot: () => 0,
+    onDesyncNotice: () => {},
+    onSealTailInput: (attemptId, slot, frame, input) => received.push({ attemptId, slot, frame, input }),
+  });
+  const make3p = (attemptId: number, sealed2: number | null, p1Conn = true): RoomView => {
+    const v = makeRoomView(attemptId);
+    v.seats[1] = { ...v.seats[1]!, connected: p1Conn };
+    v.seats[2] = { ...v.seats[2]!, pid: 'p2', sealedAtFrame: sealed2 };
+    return v;
+  };
+  const tail = (attemptId: number, sealFrame: number, frames: number[]): ControlMessage => ({
+    type: 'seal-tail',
+    attemptId,
+    departedSlot: 2,
+    sealFrame,
+    inputs: frames.map((f) => [f, [0x8000, 10, -20, 0, 0]]),
+  });
+
+  sync.syncRoomView(make3p(1, null));
+  deliver(1, tail(1, 50, [48]));
+  assert.equal(received.length, 0);
+  sync.syncRoomView(make3p(1, 50));
+  assert.deepEqual(received, [
+    { attemptId: 1, slot: 2, frame: 48, input: { buttons: 0x8000, lx: 10, ly: -20, cx: 0, cy: 0 } },
+  ]);
+
+  deliver(1, tail(1, 51, [49]));
+  deliver(2, tail(1, 50, [49]));
+  deliver(3, tail(1, 50, [49]));
+  deliver(0, tail(1, 50, [49]));
+  deliver(1, tail(1, 50, [49, 50]));
+  sync.syncRoomView(make3p(1, 50, false));
+  deliver(1, tail(1, 50, [49]));
+  assert.equal(received.length, 1);
+
+  sync.syncRoomView(make3p(2, null));
+  for (let a = 3; a <= 10; a += 1) deliver(3, tail(a, 10, [9]));
+  deliver(1, tail(2, 80, [79]));
+  sync.syncRoomView(make3p(2, 80));
+  assert.equal(received.length, 2);
+  sync.syncRoomView(make3p(3, null));
+  deliver(1, tail(3, 80, [79]));
+  sync.syncRoomView(make3p(3, 81));
+  assert.equal(received.length, 2);
+
+  sync.sendSealTail(
+    3,
+    2,
+    600,
+    Array.from({ length: 600 }, (_, f): readonly [number, N64Input] => [f, NEUTRAL_INPUT]),
+  );
+  assert.deepEqual(
+    sentControls.map((m) => (m.type === 'seal-tail' ? m.inputs.length : 0)),
+    [512, 88],
+  );
+  sync.dispose();
+
+  const reports: number[] = [];
+  const run = (live: number | null) =>
+    resolveSealFrontier({
+      req: { attemptId: 3, departedSlot: 1, deadlineMs: 5000 },
+      queryLiveFrontier: async () => live,
+      getFallbackFrontier: () => 99,
+      getSnapshotFrame: () => 5,
+      reportSeal: (_a, _s, f) => reports.push(f),
+    });
+  assert.equal(await run(142), 142);
+  assert.equal(await run(null), 99);
+  assert.deepEqual(reports, [142, 99]);
 });

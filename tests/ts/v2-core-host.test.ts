@@ -744,6 +744,7 @@ class RecordingHost implements EngineHostPort {
   readonly romBytes: number[][] = [];
   readonly remote: Array<{ slot: number; frame: number }> = [];
   readonly acks: Array<{ slot: number; ackFrame: number }> = [];
+  readonly seals: Array<{ slot: number; sealFrame: number }> = [];
   gate: Promise<void> | null = null;
   failBoot = false;
 
@@ -769,6 +770,11 @@ class RecordingHost implements EngineHostPort {
   postRemoteAck(slot: number, ackFrame: number): void {
     this.events.push(`ack:${slot}:${ackFrame}`);
     this.acks.push({ slot, ackFrame });
+  }
+
+  postSealSlot(slot: number, sealFrame: number): void {
+    this.events.push(`seal:${slot}:${sealFrame}`);
+    this.seals.push({ slot, sealFrame });
   }
 }
 
@@ -1192,5 +1198,40 @@ describe('EngineSession ROM identity guard (a client never simulates a different
     await lobby.session.setRom(otherRom());
     assert.deepEqual(lobby.host.events, ['boot:0']);
     assert.deepEqual(lobby.notes, []);
+  });
+
+  it('CoreHost.queryFrontier + postSealSlot and EngineSession sealed seat forwarding', async () => {
+    const h = makeHarness();
+    await h.host.boot(bootParams(4));
+    const qPromise = h.host.queryFrontier(1, 500);
+    const qm = h.workers[0]?.posted.find((m) => m.kind === 'query-frontier');
+    assert.equal(qm?.kind, 'query-frontier');
+    if (qm?.kind === 'query-frontier') {
+      h.workers[0]?.emit({
+        kind: 'frontier',
+        generation: qm.generation,
+        requestId: qm.requestId,
+        departedSlot: 1,
+        highestContiguousFrame: 88,
+      });
+    }
+    assert.equal(await qPromise, 88);
+    assert.equal(await h.host.queryFrontier(1, 15), null);
+    h.host.postSealSlot(1, 100);
+    assert.deepEqual(h.workers[0]?.posted.at(-1), {
+      kind: 'seal-slot',
+      generation: 1,
+      departedSlot: 1,
+      sealFrame: 100,
+    });
+    await h.host.stop();
+
+    const { host, session } = makeSession({ localSlot: 0 });
+    await session.setRom(rom());
+    session.applyRoomView(roomView({ attemptId: 4, pids: ['a', 'b'] }));
+    await settle();
+    session.applyRoomView(roomView({ attemptId: 4, pids: ['a', 'b'], sealed: [1] }));
+    session.applyRoomView(roomView({ attemptId: 4, pids: ['a', 'b'], sealed: [1] }));
+    assert.deepEqual(host.seals, [{ slot: 1, sealFrame: 100 }]);
   });
 });

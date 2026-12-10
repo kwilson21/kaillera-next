@@ -41,6 +41,18 @@ export type WasmWorkerInMessage =
     }
   /** Ack a remote peer reported in an input packet (D7): drives stalled-retransmit gap repair. */
   | { readonly kind: 'remote-ack'; readonly generation: number; readonly slot: number; readonly ackFrame: number }
+  | {
+      readonly kind: 'query-frontier';
+      readonly generation: number;
+      readonly requestId: number;
+      readonly departedSlot: number;
+    }
+  | {
+      readonly kind: 'seal-slot';
+      readonly generation: number;
+      readonly departedSlot: number;
+      readonly sealFrame: number;
+    }
   | { readonly kind: 'pause'; readonly generation: number }
   | { readonly kind: 'resume'; readonly generation: number }
   /** Stop loop, destroy engine, `WEBGL_lose_context.loseContext()`, then post `stopped`. */
@@ -78,6 +90,21 @@ export type WasmWorkerOutMessage =
       readonly attemptId: number;
       readonly frame: number;
       readonly hash: number;
+    }
+  | {
+      readonly kind: 'frontier';
+      readonly generation: number;
+      readonly requestId: number;
+      readonly departedSlot: number;
+      readonly highestContiguousFrame: number;
+    }
+  | {
+      readonly kind: 'seal-tail';
+      readonly generation: number;
+      readonly attemptId: number;
+      readonly departedSlot: number;
+      readonly sealFrame: number;
+      readonly inputs: readonly (readonly [number, N64Input])[];
     }
   /** Non-fatal and throttled: first at 1000 ms of stall, then every 1000 ms. */
   | {

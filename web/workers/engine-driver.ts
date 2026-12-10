@@ -5,6 +5,7 @@ import {
   MAX_PLAYERS,
   MIN_DELAY,
   REDUNDANCY_K,
+  SEAL_REPORT_DEADLINE_S,
   SOLO_DELAY,
 } from '../../shared/constants.ts';
 import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
@@ -36,6 +37,8 @@ export interface CoreBridge {
   /** `>= 0` ok, `-5` STALLED_EDGE, `-6` STALLED_TIMEOUT (C tick budget, not wall-clock), other `< 0` fatal. */
   step(input: N64Input): number;
   feed(slot: number, frame: number, input: N64Input): number;
+  sealSlot?(slot: number, sealFrame: number): number;
+  getHighestContiguous?(slot: number): number;
   rollbacks(): number;
   sampleConfirmedHash(frame: number): number;
 }
@@ -67,6 +70,8 @@ export interface DriverConfig {
   mode: AttemptMode;
   /** Wall-clock stall deadline (host.nowMs), both modes. Default `LOCKSTEP_ABSENT_BOUND_S * 1000`. */
   stallTimeoutMs?: number;
+  /** Bounded post-seal tail-wait deadline from seal time when awaiting `seal-tail`. */
+  tailWaitTimeoutMs?: number;
   /** K4 test-only seeded bugs (same idiom as `RollbackSession.mutantSkipTagSeed`). */
   mutantSkipLockstepGate?: boolean;
   mutantSkipVacantFeed?: boolean;
@@ -122,6 +127,7 @@ export class EngineDriver {
   private readonly remoteSlots: readonly number[];
   private readonly seedFrame: number;
   private readonly stallTimeoutMs: number;
+  private readonly tailWaitTimeoutMs: number;
   private readonly recent: N64Input[] = [];
   private simFrame = 0;
   private nextTickMs: number;
@@ -131,6 +137,8 @@ export class EngineDriver {
   private lastSendMs = Number.NEGATIVE_INFINITY;
   private lastVacantFed: number;
   private stallStartMs: number | null = null;
+  private stallDeadlineMs = 0;
+  private tailWaitDeadlineMs: number | null = null;
   private nextNoticeMs = STALL_NOTICE_MS;
   private noticeEmitted = false;
   private fpsWindowStartMs: number;
@@ -144,6 +152,7 @@ export class EngineDriver {
     this.cfg = cfg;
     this.attempt = normalizeAttempt(cfg.activeSlotMask, cfg.localSlot, cfg.delayFrames);
     this.stallTimeoutMs = cfg.stallTimeoutMs ?? LOCKSTEP_ABSENT_BOUND_S * 1000;
+    this.tailWaitTimeoutMs = cfg.tailWaitTimeoutMs ?? Math.min(this.stallTimeoutMs, SEAL_REPORT_DEADLINE_S * 1000);
     this.remoteSlots = this.attempt.activeSlots.filter((s) => s !== this.attempt.localSlot);
     // C kn_rb_init already seeds frames [0, delay) neutral for every slot < numPlayers; mirror it.
     this.seedFrame = cfg.mutantSkipBootstrapSeed === true ? -1 : this.attempt.delayFrames - 1;
@@ -161,14 +170,41 @@ export class EngineDriver {
   getSimFrame(): number {
     return this.simFrame;
   }
+  getAttemptId(): number {
+    return this.cfg.attemptId;
+  }
   getBootstrapSeedFrame(): number {
     return this.seedFrame;
+  }
+  getHighestContiguous(slot: number): number {
+    if (!this.attempt.activeSlots.includes(slot)) return -1;
+    return this.bridge.getHighestContiguous
+      ? this.bridge.getHighestContiguous(slot)
+      : this.tracker.getHighestContiguous(slot);
   }
   isStalled(): boolean {
     return this.stallStartMs !== null;
   }
   isStopped(): boolean {
     return this.stopped;
+  }
+
+  /** Apply RoomDO-authoritative sealFrame for a departed remote slot and export bounded pre-seal tail. */
+  applySealFrame(departedSlot: number, sealFrame: number): Array<readonly [number, N64Input]> {
+    if (this.stopped || !this.remoteSlots.includes(departedSlot) || !Number.isInteger(sealFrame) || sealFrame < 0) {
+      return [];
+    }
+    if (this.tracker.getSealFrame(departedSlot) >= 0) return [];
+    this.tracker.applySealFrame(departedSlot, sealFrame);
+    this.bridge.sealSlot?.(departedSlot, sealFrame);
+    if (this.stallStartMs !== null || this.tracker.getHighestContiguous(departedSlot) < sealFrame - 1) {
+      const deadline = this.host.nowMs() + this.tailWaitTimeoutMs;
+      this.tailWaitDeadlineMs = Math.max(this.tailWaitDeadlineMs ?? 0, deadline);
+      if (this.stallStartMs !== null) {
+        this.stallDeadlineMs = Math.max(this.stallDeadlineMs, deadline);
+      }
+    }
+    return this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 512));
   }
 
   /** Records and feeds a remote input; ignores slots that are not active remotes of this attempt. */
@@ -198,6 +234,8 @@ export class EngineDriver {
     this.fpsWindowStartMs = this.nextTickMs;
     this.fpsWindowFrames = 0;
     this.stallStartMs = null; // paused time must not count against the stall deadline
+    this.stallDeadlineMs = 0;
+    this.tailWaitDeadlineMs = null;
   }
 
   stop(): void {
@@ -301,16 +339,25 @@ export class EngineDriver {
     });
   }
 
-  /** Remote slots whose contiguous input frame is below `needed`. */
+  /** Remote slots whose contiguous input frame is below `needed` (skipping complete sealed slots). */
   private missingRemoteSlots(needed: number): number[] {
-    return this.remoteSlots.filter((s) => this.tracker.getHighestContiguous(s) < needed);
+    return this.remoteSlots.filter((s) => {
+      const seal = this.tracker.getSealFrame(s);
+      const contig = this.tracker.getHighestContiguous(s);
+      if (seal >= 0 && contig >= seal - 1) return false;
+      return contig < needed;
+    });
   }
 
-  /** Min over remotes of the highest contiguous frame received (explicit ack, D7); simFrame when solo. */
+  /** Min over active unsealed/incomplete remotes of highest contiguous frame received (D7); simFrame when none. */
   private ackFrame(): number {
     let ack = Number.MAX_SAFE_INTEGER;
-    for (const s of this.remoteSlots) ack = Math.min(ack, this.tracker.getHighestContiguous(s));
-    return this.remoteSlots.length === 0 ? this.simFrame : ack;
+    for (const s of this.remoteSlots) {
+      const seal = this.tracker.getSealFrame(s);
+      if (seal >= 0 && this.tracker.getHighestContiguous(s) >= seal - 1) continue;
+      ack = Math.min(ack, this.tracker.getHighestContiguous(s));
+    }
+    return ack === Number.MAX_SAFE_INTEGER ? this.simFrame : ack;
   }
 
   private sendLocal(now: number, retransmit: boolean): void {
@@ -335,7 +382,11 @@ export class EngineDriver {
   private gapRepairWindow(newest: number): { startFrame: number; frames: N64Input[] } | null {
     if (this.cfg.mutantSkipGapResend === true) return null;
     let lowestAck = Number.MAX_SAFE_INTEGER;
-    for (const s of this.remoteSlots) lowestAck = Math.min(lowestAck, this.tracker.getPeerAck(s));
+    for (const s of this.remoteSlots) {
+      if (this.tracker.getSealFrame(s) >= 0) continue;
+      lowestAck = Math.min(lowestAck, this.tracker.getPeerAck(s));
+    }
+    if (lowestAck === Number.MAX_SAFE_INTEGER) return null;
     const first = lowestAck + 1;
     if (first >= newest - (REDUNDANCY_K - 1)) return null;
     const end = first + REDUNDANCY_K - 1;
@@ -365,10 +416,11 @@ export class EngineDriver {
   private stall(now: number, waitingSlots: readonly number[]): StepOutcome {
     if (this.stallStartMs === null) {
       this.stallStartMs = now;
+      this.stallDeadlineMs = Math.max(now + this.stallTimeoutMs, this.tailWaitDeadlineMs ?? 0);
       this.nextNoticeMs = STALL_NOTICE_MS;
     }
     const elapsed = now - this.stallStartMs;
-    if (elapsed >= this.stallTimeoutMs) {
+    if (now >= this.stallDeadlineMs) {
       const secs = Math.round(elapsed / 100) / 10;
       this.failWith(
         'stall-timeout',
@@ -388,6 +440,8 @@ export class EngineDriver {
   private clearStall(): void {
     const wasNoticed = this.noticeEmitted;
     this.stallStartMs = null;
+    this.stallDeadlineMs = 0;
+    this.tailWaitDeadlineMs = null;
     this.noticeEmitted = false;
     if (wasNoticed) this.host.emitStallCleared();
   }

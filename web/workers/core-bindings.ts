@@ -30,6 +30,8 @@ export interface WasmCoreModule extends AudioCoreView {
     cx: number,
     cy: number,
   ): number;
+  _kn_host_rb_seal(slot: number, sealFrame: number): number;
+  _kn_host_rb_get_highest_contiguous(slot: number): number;
   _kn_host_rb_step(buttons: number, lx: number, ly: number, cx: number, cy: number): number;
   _kn_host_rb_get_rollbacks(): number;
   _kn_host_rb_get_frame(): number;
@@ -105,6 +107,8 @@ function buildBridge(core: WasmCoreModule): CoreBridge {
     step: (i: N64Input) => core._kn_host_rb_step(i.buttons, i.lx, i.ly, i.cx, i.cy),
     feed: (slot: number, frame: number, i: N64Input) =>
       core._kn_host_rb_feed(slot, frame, i.buttons, i.lx, i.ly, i.cx, i.cy),
+    sealSlot: (slot: number, sealFrame: number) => core._kn_host_rb_seal(slot, sealFrame),
+    getHighestContiguous: (slot: number) => core._kn_host_rb_get_highest_contiguous(slot),
     rollbacks: () => core._kn_host_rb_get_rollbacks() >>> 0,
     sampleConfirmedHash: (frame: number) => core._kn_host_rb_sample_confirmed_hash(frame),
   };

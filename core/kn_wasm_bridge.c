@@ -53,6 +53,17 @@ int kn_host_rb_feed(int slot, int32_t frame, int buttons, int lx, int ly, int cx
   return kn_rb_feed_input(g_rb_eng, slot, frame, in);
 }
 
+int kn_host_rb_seal(int slot, int32_t seal_frame) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  return kn_rb_seal_slot(g_rb_eng, slot, seal_frame) ? 0 : -2;
+}
+
+int32_t kn_host_rb_get_highest_contiguous(int slot) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  if (slot < 0 || slot >= g_rb_eng->num_players) return -1;
+  return g_rb_eng->highest_contiguous[slot];
+}
+
 int kn_host_rb_step(int buttons, int lx, int ly, int cx, int cy) {
   if (!g_rb_active || g_rb_eng == NULL) return -1;
   kn_input_t in;
