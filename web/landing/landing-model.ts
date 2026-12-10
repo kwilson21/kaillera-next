@@ -148,7 +148,7 @@ export function buildPlayUrl(code: string, opts: PlayUrlOptions = {}): string {
   if (opts.returnHost === true) params.set('returnHost', '1');
   if (opts.sfu === 'cloudflare-realtime' || opts.sfu === 'livekit') params.set('sfu', opts.sfu);
   const hash = opts.returnPlayer ? `#returnPlayer=${encodeURIComponent(opts.returnPlayer)}` : '';
-  return `${opts.api ?? ''}/play.html?${params.toString()}${hash}`;
+  return `${opts.api ?? ''}/play/play-v2.html?${params.toString()}${hash}`;
 }
 
 export const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
@@ -286,17 +286,18 @@ export interface ReconnectClaims {
 }
 
 export function parseReconnectClaims(room: string, token: string | null, nowMs: number): ReconnectClaims | null {
-  const body = token && /^([A-Za-z0-9_-]+)\.[a-f0-9]{64}$/.exec(token)?.[1];
+  const body = token && /^([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}$/.exec(token)?.[1];
   if (!body || !token || !room) return null;
   try {
-    const parsed: unknown = JSON.parse(atob(body.replace(/-/g, '+').replace(/_/g, '/')));
+    const b64 = body.replace(/-/g, '+').replace(/_/g, '/');
+    const parsed: unknown = JSON.parse(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)));
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
-      !('k' in parsed) ||
-      parsed.k !== 'reconnect' ||
-      !('room' in parsed) ||
-      parsed.room !== room ||
+      !('kind' in parsed) ||
+      parsed.kind !== 'reconnect' ||
+      !('roomId' in parsed) ||
+      parsed.roomId !== room ||
       !('exp' in parsed) ||
       typeof parsed.exp !== 'number' ||
       !Number.isSafeInteger(parsed.exp) ||

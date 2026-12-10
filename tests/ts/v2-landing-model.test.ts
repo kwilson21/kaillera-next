@@ -68,11 +68,14 @@ describe('v2 landing-model & landing-io', () => {
   });
 
   it('builds play URLs preserving ?sfu=, computes marks/stick pose, and decodes wire payloads', () => {
-    assert.equal(lm.buildPlayUrl('RM1', { role: 'host' }), '/play.html?room=RM1&role=host');
-    assert.equal(lm.buildPlayUrl('RM1', { role: 'host', sfu: 'livekit' }), '/play.html?room=RM1&role=host&sfu=livekit');
-    assert.equal(lm.buildPlayUrl('RM1', { spectate: true, sfu: 'evil' }), '/play.html?room=RM1&role=spectator');
+    assert.equal(lm.buildPlayUrl('RM1', { role: 'host' }), '/play/play-v2.html?room=RM1&role=host');
+    assert.equal(
+      lm.buildPlayUrl('RM1', { role: 'host', sfu: 'livekit' }),
+      '/play/play-v2.html?room=RM1&role=host&sfu=livekit',
+    );
+    assert.equal(lm.buildPlayUrl('RM1', { spectate: true, sfu: 'evil' }), '/play/play-v2.html?room=RM1&role=spectator');
     const ret = lm.buildPlayUrl('RM1', { returnPlayer: 'p1', sfu: 'livekit' });
-    assert.equal(ret, '/play.html?room=RM1&sfu=livekit#returnPlayer=p1');
+    assert.equal(ret, '/play/play-v2.html?room=RM1&sfu=livekit#returnPlayer=p1');
     assert.equal(lm.parseSfuChoice('?sfu=cloudflare-realtime'), 'cloudflare-realtime');
     assert.equal(
       `${lm.parseSfuChoice('?sfu=evil')}|${lm.MARKS.length}:${lm.nextMarkIndex(6)}:${lm.stillAt('seats')}`,
@@ -96,7 +99,14 @@ describe('v2 landing-model & landing-io', () => {
       sfu: 'livekit',
     });
     assert.equal(links[0]?.timerText, 'Room closes in 1:05');
-    assert.equal(links[0]?.href, '/play.html?room=RM1&returnHost=1&sfu=livekit');
+    assert.equal(links[0]?.href, '/play/play-v2.html?room=RM1&returnHost=1&sfu=livekit');
+    const claimsB64 = btoa(JSON.stringify({ kind: 'reconnect', roomId: 'RM1', pid: 'p1', exp: 2000 }))
+      .replaceAll('+', '-')
+      .replaceAll('/', '_')
+      .replaceAll('=', '');
+    const tok = `${claimsB64}.${'A'.repeat(43)}`;
+    assert.deepEqual(lm.parseReconnectClaims('RM1', tok, 1000), { persistentId: 'p1', token: tok });
+    assert.equal(lm.parseReconnectClaims('RM2', tok, 1000), null);
   });
 
   it('handles createRoom (?sfu=), bounded fetchJson deadline, safe storage fallback, and source hygiene', async () => {
@@ -106,7 +116,7 @@ describe('v2 landing-model & landing-io', () => {
       return { ok: true, status: 201, json: async () => ({ roomId: 'RM99' }) };
     };
     const url = await io.createRoom(fetchImpl, '', 'livekit', 1_000, new AbortController().signal);
-    assert.equal(url, '/play.html?room=RM99&role=host&sfu=livekit');
+    assert.equal(url, '/play/play-v2.html?room=RM99&role=host&sfu=livekit');
     assert.match(seenBody, /"sfuProvider":"livekit"/);
     let aborted = false;
     const stall: io.LandingFetch = (_u, init) =>
