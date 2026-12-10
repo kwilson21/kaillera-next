@@ -450,6 +450,7 @@ describe('Worker public site endpoints', () => {
         assert.equal(existsSync(join(outDir, rel)), true, `${rel} must be staged`);
       }
       assert.match(readFileSync(join(outDir, 'static/version.json'), 'utf8'), /"version"/);
+      assert.match(readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8'), /^COPY web\/join web\/join$/m);
 
       assert.throws(
         () =>

@@ -13,7 +13,6 @@ import {
   type RoomLookup,
 } from './join-io.ts';
 
-export type { JoinHandle, JoinOptions, PageTarget } from './join-io.ts';
 import {
   buildPlayLink,
   detectInAppBrowser,
@@ -24,6 +23,14 @@ import {
 } from './join-model.ts';
 
 const COPY_LABEL_MS = 2_000;
+const JSON_HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json' };
+const OPEN_OWN_BODY = JSON.stringify({
+  roomName: 'Open room',
+  mode: 'rollback',
+  listed: false,
+  hasPassword: false,
+  captureAllowed: false,
+});
 
 const browserSupported = (): boolean =>
   typeof globalThis.RTCPeerConnection === 'function' && typeof globalThis.WebAssembly === 'object';
@@ -47,11 +54,12 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   const deadlineMs = opts.deadlineMs ?? REQUEST_DEADLINE_MS;
   const invite = parseInviteParams(loc.search);
   const supported = opts.supported ?? browserSupported();
-  const life = new AbortController();
+  let life = new AbortController();
   const labelTimers = new Set<ReturnType<typeof setTimeout>>();
   let poll: ReturnType<typeof setInterval> | null = null;
   let seq = 0;
   let shown = false;
+  let disposed = false;
 
   const stopPolling = (): void => {
     if (poll !== null) clearInterval(poll);
@@ -95,19 +103,27 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     watch.textContent = state.watchLabel;
     watch.href = state.watchHref;
     watch.className = state.watchFirst ? 'btn primary big' : 'btn big';
-    const pair = state.watchFirst
-      ? [watch, $('inv-watch-hint'), join, $('inv-join-hint')]
-      : [join, $('inv-join-hint'), watch, $('inv-watch-hint')];
-    $('inv-stack').replaceChildren(...pair);
+    const stack = $('inv-stack');
+    const first = state.watchFirst ? watch : join;
+    if (stack.firstElementChild !== first) {
+      // Moving a node drops focus, so only reorder when needed and restore focus if inside the stack.
+      const focused = doc.activeElement === join ? join : doc.activeElement === watch ? watch : null;
+      const pair = state.watchFirst
+        ? [watch, $('inv-watch-hint'), join, $('inv-join-hint')]
+        : [join, $('inv-join-hint'), watch, $('inv-watch-hint')];
+      stack.replaceChildren(...pair);
+      focused?.focus?.({ preventScroll: true });
+    }
     $('inv-next').textContent = state.next;
   };
 
   const refresh = async (): Promise<void> => {
     const mine = ++seq;
+    const signal = life.signal;
     let room: RoomLookup | null = null;
     let failed = false;
     try {
-      const answer = await requestJson(fetchImpl, `/room/${invite.code}`, {}, deadlineMs, life.signal);
+      const answer = await requestJson(fetchImpl, `/room/${invite.code}`, {}, deadlineMs, signal);
       if (answer.status !== 404) {
         room = answer.ok ? parseRoomLookup(answer.body) : null;
         failed = room === null;
@@ -115,7 +131,7 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     } catch {
       failed = true;
     }
-    if (life.signal.aborted || mine !== seq) return;
+    if (signal.aborted || disposed || mine !== seq) return;
     if (failed && shown) return; // keep what the visitor already sees until the server answers again
     const state = evaluateJoinState({ invite, room, supported, lookupFailed: failed });
     render(state);
@@ -123,70 +139,67 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     if (!state.polling) stopPolling();
   };
 
-  const wireCopy = (button: E): void => {
+  const wireCopy = (button: E): void =>
     button.addEventListener('click', () => {
       const original = button.textContent;
       const flash = (label: string): void => {
         button.textContent = label;
-        const timer = setTimeout(() => {
-          labelTimers.delete(timer);
-          button.textContent = original;
-        }, COPY_LABEL_MS);
-        labelTimers.add(timer);
+        const t = setTimeout(() => (labelTimers.delete(t), (button.textContent = original)), COPY_LABEL_MS);
+        labelTimers.add(t);
       };
-      const clipboard = nav.clipboard;
-      if (clipboard === undefined) return flash('Copy failed');
-      clipboard.writeText(loc.href).then(
-        () => flash('Copied'),
-        () => flash('Copy failed'),
-      );
+      if (nav.clipboard === undefined) return flash('Copy failed');
+      nav.clipboard
+        .writeText(loc.href)
+        .then(() => flash('Copied'))
+        .catch(() => flash('Copy failed'));
     });
-  };
 
   const openOwn = async (): Promise<void> => {
     const button = $('open-own');
+    const signal = life.signal;
     button.disabled = true;
     try {
-      const body = JSON.stringify({
-        roomName: 'Open room',
-        mode: 'rollback',
-        listed: false,
-        hasPassword: false,
-        captureAllowed: false,
-      });
-      const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
-      const answer = await requestJson(
-        fetchImpl,
-        '/api/v2/rooms',
-        { method: 'POST', headers, body },
-        deadlineMs,
-        life.signal,
-      );
+      const init = { method: 'POST', headers: JSON_HEADERS, body: OPEN_OWN_BODY };
+      const answer = await requestJson(fetchImpl, '/api/v2/rooms', init, deadlineMs, signal);
       const roomId = answer.ok ? parseCreatedRoom(answer.body) : null;
       if (roomId === null) throw new Error('room not created');
-      navigate(buildPlayLink(roomId, { sfu: invite.sfu }));
+      if (!signal.aborted && !disposed) navigate(buildPlayLink(roomId, { sfu: invite.sfu }));
     } catch {
-      if (life.signal.aborted) return;
+      if (signal.aborted || disposed) return;
       button.disabled = false;
       $('closed-line').textContent = "Couldn't open a room just now. Try again in a moment.";
     }
   };
 
-  const target =
-    opts.pageTarget === undefined
-      ? typeof globalThis.addEventListener === 'function'
-        ? globalThis
-        : null
-      : opts.pageTarget;
-  const onPageHide = (): void => handle.dispose();
+  const pause = (): void => {
+    life.abort();
+    stopPolling();
+    for (const timer of labelTimers) clearTimeout(timer);
+    labelTimers.clear();
+  };
+  const startPolling = (): void => {
+    if (disposed || invite.code === '' || !supported) return;
+    stopPolling();
+    void refresh();
+    poll = setInterval(() => void refresh(), opts.pollMs ?? POLL_INTERVAL_MS);
+  };
+  const winTarget = typeof globalThis.addEventListener === 'function' ? globalThis : null;
+  const target = opts.pageTarget === undefined ? winTarget : opts.pageTarget;
+  const onPageShow = (ev: { readonly persisted?: boolean }): void => {
+    if (disposed || ev.persisted !== true) return;
+    pause();
+    life = new AbortController();
+    $('open-own').disabled = false;
+    startPolling();
+  };
   const handle: JoinHandle = {
     refresh,
     dispose(): void {
-      life.abort();
-      stopPolling();
-      for (const timer of labelTimers) clearTimeout(timer);
-      labelTimers.clear();
-      target?.removeEventListener('pagehide', onPageHide);
+      if (disposed) return;
+      disposed = true;
+      pause();
+      target?.removeEventListener('pagehide', pause);
+      target?.removeEventListener('pageshow', onPageShow);
     },
   };
 
@@ -198,14 +211,14 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   wireCopy($('inapp-copy'));
   wireCopy($('unsup-copy'));
   $('open-own').addEventListener('click', () => void openOwn());
-  target?.addEventListener('pagehide', onPageHide);
+  target?.addEventListener('pagehide', pause);
+  target?.addEventListener('pageshow', onPageShow);
 
   if (invite.code === '' || !supported) {
     render(evaluateJoinState({ invite, room: null, supported, lookupFailed: false }));
     return handle;
   }
-  void refresh();
-  poll = setInterval(() => void refresh(), opts.pollMs ?? POLL_INTERVAL_MS);
+  startPolling();
   return handle;
 }
 

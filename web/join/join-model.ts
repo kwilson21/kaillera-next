@@ -45,10 +45,7 @@ export interface PlayLinkOptions {
   readonly sfu?: string | null;
 }
 
-/**
- * The v2 room page link. Spectators use `role=spectator` (what `parsePlayLaunchParams` reads, not the
- * legacy `spectate=1`), and the provider choice is kept: `?sfu=` survives the hop (#574).
- */
+/** The v2 room link (`role=spectator` matches `parsePlayLaunchParams`, `?sfu=` kept). */
 export function buildPlayLink(code: string, opts: PlayLinkOptions = {}): string {
   const params = new URLSearchParams({ room: code });
   if (opts.spectate === true) params.set('role', 'spectator');
@@ -128,6 +125,7 @@ export function evaluateJoinState(input: JoinInput): JoinState {
       host
         ? `Rooms live only while someone's in them. Ask ${host} for a new link, or open your own.`
         : "Rooms live only while someone's in them. Ask for a new link, or open your own.",
+      room !== null && room.status !== 'closed',
     );
   }
   const [gameName, rom] = GAMES.get(room.game_id ?? '') ?? [room.romName || 'A retro game', "copy of the host's"];

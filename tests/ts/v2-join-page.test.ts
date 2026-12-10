@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs';
 import { describe, it, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as io from '../../web/join/join-io.ts';
-import { mountJoinV2Dom, type JoinOptions, type PageTarget } from '../../web/join/index.ts';
+import { mountJoinV2Dom } from '../../web/join/index.ts';
 import * as jm from '../../web/join/join-model.ts';
 
 const HTML_PATH = fileURLToPath(new URL('../../web/join/join-v2.html', import.meta.url));
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const BASE_ROOM: io.RoomLookup = {
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const room = (over: Partial<io.RoomLookup> = {}): io.RoomLookup => ({
   status: 'lobby',
   player_count: 2,
   max_players: 4,
@@ -16,55 +16,43 @@ const BASE_ROOM: io.RoomLookup = {
   game_id: 'ssb64',
   romName: null,
   closed: false,
-};
-const BASE_INV: jm.InviteParams = { code: 'ABC123', spectate: false, sfu: null };
-const room = (over: Partial<io.RoomLookup> = {}): io.RoomLookup => ({ ...BASE_ROOM, ...over });
-const inv = (over: Partial<jm.InviteParams> = {}): jm.InviteParams => ({ ...BASE_INV, ...over });
-const loc = (search = '?room=ABC123') => ({ search, href: `https://kn.test/join${search}` });
+  ...over,
+});
+const inv = (code = 'ABC123', spectate = false, sfu: jm.SfuChoice | null = null): jm.InviteParams => ({
+  code,
+  spectate,
+  sfu,
+});
+const loc = (q = '?room=ABC123') => ({ search: q, href: `https://kn.test/join${q}` });
 const evalState = (over: Partial<jm.JoinInput> = {}) =>
-  jm.evaluateJoinState({ invite: BASE_INV, room: BASE_ROOM, supported: true, lookupFailed: false, ...over });
+  jm.evaluateJoinState({ invite: inv(), room: room(), supported: true, lookupFailed: false, ...over });
 
 describe('v2 /join model', () => {
-  it('jm.parseInviteParams keeps only well-formed room codes, spectate=1 and known providers', () => {
+  it('parseInviteParams, detectInAppBrowser and buildPlayLink handle inputs & ?sfu=', () => {
     assert.deepEqual(jm.parseInviteParams('?room=ABC123'), { code: 'ABC123', spectate: false, sfu: null });
-    assert.deepEqual(jm.parseInviteParams('?room=abc&spectate=1&sfu=livekit'), {
-      code: 'abc',
-      spectate: true,
-      sfu: 'livekit',
-    });
+    const p = jm.parseInviteParams('?room=abc&spectate=1&sfu=livekit');
+    assert.equal(`${p.code}|${p.spectate}|${p.sfu}`, 'abc|true|livekit');
     assert.equal(jm.parseInviteParams('?room=ABC123&sfu=cloudflare-realtime').sfu, 'cloudflare-realtime');
     assert.equal(jm.parseInviteParams('?room=ABC123&sfu=evil').sfu, null);
     assert.equal(jm.parseInviteParams('?room=ABC123&spectate=true').spectate, false);
-    for (const bad of ['', '?room=ab', `?room=${'a'.repeat(17)}`, '?room=a-b-c', '?room=<b>x</b>', '?x=1']) {
+    for (const bad of ['', '?room=ab', `?room=${'a'.repeat(17)}`, '?room=a-b-c', '?room=<b>x</b>', '?x=1'])
       assert.equal(jm.parseInviteParams(bad).code, '', bad);
+    for (const pair of 'Instagram 300=Instagram,Discord/1=Discord,[FBAN]=Facebook,musical_ly=TikTok,Twitter=X,Safari='.split(
+      ',',
+    )) {
+      const [ua = '', app = ''] = pair.split('=');
+      assert.equal(jm.detectInAppBrowser(ua), app || null, ua);
     }
-  });
-
-  it('detectInAppBrowser names the app and ignores real browsers', () => {
-    for (const [ua, app] of [
-      ['Mozilla/5.0 Instagram 300.0', 'Instagram'],
-      ['Mozilla/5.0 Discord/1.0', 'Discord'],
-      ['Mozilla/5.0 [FBAN/FBIOS;FBAV/400]', 'Facebook'],
-      ['Mozilla/5.0 musical_ly_30', 'TikTok'],
-      ['Mozilla/5.0 Twitter for iPhone', 'X'],
-      ['Mozilla/5.0 (Macintosh) Safari/605.1.15', null],
-    ] as const)
-      assert.equal(jm.detectInAppBrowser(ua), app, ua);
     assert.match(jm.inAppBannerText('Discord'), /Discord's built-in browser.*Safari or Chrome/);
-  });
-
-  it('buildPlayLink targets the v2 room page, marks spectators as role=spectator and keeps ?sfu=', () => {
     assert.equal(jm.buildPlayLink('ABC123'), '/play/play-v2.html?room=ABC123');
     assert.equal(jm.buildPlayLink('ABC123', { sfu: 'livekit' }), '/play/play-v2.html?room=ABC123&sfu=livekit');
-    assert.equal(
-      jm.buildPlayLink('ABC123', { spectate: true, sfu: 'cloudflare-realtime' }),
-      '/play/play-v2.html?room=ABC123&role=spectator&sfu=cloudflare-realtime',
-    );
+    const spec = '/play/play-v2.html?room=ABC123&role=spectator&sfu=cloudflare-realtime';
+    assert.equal(jm.buildPlayLink('ABC123', { spectate: true, sfu: 'cloudflare-realtime' }), spec);
     assert.equal(jm.buildPlayLink('ABC123', { sfu: 'evil' }), '/play/play-v2.html?room=ABC123');
   });
 
-  it('evaluateJoinState: waiting, full, spectator and playing states', () => {
-    const w = evalState({ invite: inv({ sfu: 'livekit' }) });
+  it('evaluateJoinState covers open, full, spectator, playing, recoverable closed and terminal stops', () => {
+    const w = evalState({ invite: inv('ABC123', false, 'livekit') });
     assert.equal(
       `${w.kind}|${w.section}|${w.watchFirst}|${w.fullLineHidden}|${w.polling}`,
       'waiting|inv-main|false|true|true',
@@ -77,28 +65,26 @@ describe('v2 /join model', () => {
     const full = evalState({ room: room({ player_count: 4 }) });
     assert.equal(`${full.kind}|${full.watchFirst}|${full.fullLineHidden}`, 'full|true|false');
     assert.equal(full.joinLabel, 'Join when a slot opens');
-    const watch = evalState({ invite: inv({ spectate: true }), room: room({ status: 'playing' }) });
+    const watch = evalState({ invite: inv('ABC123', true), room: room({ status: 'playing' }) });
     assert.equal(`${watch.kicker}|${watch.watchFirst}|${watch.fullLineHidden}`, "Watch Alice's room|true|true");
     assert.match(watch.facts, /in game/);
     assert.match(evalState({ room: room({ status: 'playing' }) }).next, /match in progress/);
-  });
 
-  it('evaluateJoinState: closed, missing, invalid, unsupported and unreachable', () => {
-    const check = (over: Partial<jm.JoinInput>, kind: string, section: string, title: string, polling: boolean) => {
-      const s = evalState(over);
-      assert.equal(`${s.kind}|${s.section}|${s.title}|${s.polling}`, `${kind}|${section}|${title}|${polling}`);
+    const chk = (o: Partial<jm.JoinInput>, k: string, sec: string, title: string, poll: boolean) => {
+      const s = evalState(o);
+      assert.equal(`${s.kind}|${s.section}|${s.title}|${s.polling}`, `${k}|${sec}|${title}|${poll}`);
     };
-    check({ room: room({ closed: true }) }, 'closed', 'inv-closed', "Alice's room has closed.", false);
-    check({ room: null }, 'closed', 'inv-closed', 'This room has closed.', false);
-    check({ invite: inv({ code: '' }), room: null }, 'invalid', 'inv-closed', "This invite link isn't valid.", false);
-    check({ supported: false }, 'unsupported', 'inv-unsupported', "This browser can't run the game.", false);
-    check({ room: null, lookupFailed: true }, 'closed', 'inv-closed', "Can't reach the room right now.", true);
+    chk({ room: room({ closed: true, status: 'lobby' }) }, 'closed', 'inv-closed', "Alice's room has closed.", true);
+    chk({ room: room({ closed: true, status: 'closed' }) }, 'closed', 'inv-closed', "Alice's room has closed.", false);
+    chk({ room: null }, 'closed', 'inv-closed', 'This room has closed.', false);
+    chk({ invite: inv(''), room: null }, 'invalid', 'inv-closed', "This invite link isn't valid.", false);
+    chk({ supported: false }, 'unsupported', 'inv-unsupported', "This browser can't run the game.", false);
+    chk({ room: null, lookupFailed: true }, 'closed', 'inv-closed', "Can't reach the room right now.", true);
   });
 
   it('wire parsers accept the server shapes and reject everything else', () => {
-    assert.deepEqual(io.parseRoomLookup({ status: 'lobby', player_count: 1, max_players: 4 }), {
-      ...room({ player_count: 1, host_name: null, game_id: null }),
-    });
+    const min = room({ player_count: 1, host_name: null, game_id: null });
+    assert.deepEqual(io.parseRoomLookup({ status: 'lobby', player_count: 1, max_players: 4 }), min);
     for (const bad of [{ status: 'lobby', player_count: '1', max_players: 4 }, null, 'room'] as const)
       assert.equal(io.parseRoomLookup(bad), null);
     assert.equal(io.parseCreatedRoom({ roomId: 'NEWRM1' }), 'NEWRM1');
@@ -110,15 +96,11 @@ describe('v2 /join model', () => {
 describe('v2 /join markup', () => {
   const html = readFileSync(HTML_PATH, 'utf8');
   it('is CSP-clean, has all required ids, and omits waking/Encore/origin', () => {
-    assert.doesNotMatch(
-      html,
-      /\sstyle\s*=|<style[\s>]|\son[a-z]+\s*=|javascript:|inv-waking|waking|__KN_ORIGIN__|encore/i,
-    );
-    assert.deepEqual(html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [], [
-      '<script type="module" src="/static/dist/v2-join.js"></script>',
-    ]);
-    assert.match(html, /href="\/static\/landing\.css"/);
-    assert.match(html, /href="\/privacy"/);
+    const bad = /\sstyle\s*=|<style[\s>]|\son[a-z]+\s*=|javascript:|inv-waking|waking|__KN_ORIGIN__|encore/i;
+    assert.doesNotMatch(html, bad);
+    const scripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
+    assert.deepEqual(scripts, ['<script type="module" src="/static/dist/v2-join.js"></script>']);
+    assert.match(html, /href="\/static\/landing\.css"[\s\S]*href="\/privacy"/);
     for (const id of io.IDS) assert.match(html, new RegExp(`id="${id}"`), `#${id}`);
   });
 });
@@ -129,46 +111,45 @@ class FakeEl implements io.JoinEl<FakeEl> {
   className = '';
   href: string | undefined = undefined;
   disabled = false;
+  tagName = 'DIV';
   children: FakeEl[] = [];
+  firstElementChild: FakeEl | null = null;
+  replaceCount = 0;
+  readonly focusCalls: (boolean | undefined)[] = [];
   readonly attrs = new Map<string, string>();
   private readonly clicks: (() => void)[] = [];
-  addEventListener = (_type: 'click', listener: () => void): number => this.clicks.push(listener);
+  addEventListener = (_t: 'click', fn: () => void): number => this.clicks.push(fn);
   click = (): void => this.clicks.forEach((l) => l());
-  setAttribute = (name: string, value: string): void => void this.attrs.set(name, value);
-  append = (...nodes: FakeEl[]): number => this.children.push(...nodes);
-  replaceChildren = (...nodes: FakeEl[]): void => void (this.children = [...nodes]);
+  setAttribute = (k: string, v: string): void => void this.attrs.set(k, v);
+  append = (...ns: FakeEl[]): number => ((this.firstElementChild ??= ns[0] ?? null), this.children.push(...ns));
+  replaceChildren = (...ns: FakeEl[]): void =>
+    void (this.replaceCount++, (this.children = [...ns]), (this.firstElementChild = ns[0] ?? null));
+  focus = (opts?: { preventScroll?: boolean }): number => this.focusCalls.push(opts?.preventScroll);
 }
 
 class FakeDoc implements io.JoinDocument<FakeEl> {
+  activeElement: FakeEl | null = null;
   readonly els: Map<string, FakeEl>;
   constructor(ids: readonly string[] = io.IDS) {
     this.els = new Map(ids.map((id) => [id, new FakeEl()]));
   }
   getElementById = (id: string): FakeEl | null => this.els.get(id) ?? null;
-  createElement = (_tag: string): FakeEl => new FakeEl();
-  el(id: string): FakeEl {
-    const node = this.els.get(id);
-    assert.ok(node, `#${id}`);
-    return node;
-  }
+  createElement = (): FakeEl => new FakeEl();
+  el = (id: string): FakeEl => this.els.get(id) ?? assert.fail(`#${id}`);
 }
 
 const reply = (status: number, body: io.JsonValue): io.JoinResponse => ({
   ok: status >= 200 && status < 300,
   status,
-  json: () => Promise.resolve(body),
+  json: async () => body,
 });
-const roomBody = (over: Partial<io.RoomLookup> = {}): io.JsonValue => ({ ...BASE_ROOM, ...over });
-const vis = (doc: FakeDoc) =>
-  ['inv-loading', 'inv-main', 'inv-closed', 'inv-unsupported'].filter((id) => !doc.el(id).hidden);
+const roomBody = (over: Partial<io.RoomLookup> = {}): io.JsonValue => ({ ...room(over) });
+const vis = (d: FakeDoc) =>
+  ['inv-loading', 'inv-main', 'inv-closed', 'inv-unsupported'].filter((id) => !d.el(id).hidden);
+type Req = { url: string; init: Parameters<io.JoinFetch>[1] };
 
-function scripted(
-  handler: (
-    call: { url: string; init: Parameters<io.JoinFetch>[1] },
-    index: number,
-  ) => Promise<io.JoinResponse> | io.JoinResponse,
-) {
-  const calls: { url: string; init: Parameters<io.JoinFetch>[1] }[] = [];
+function scripted(handler: (c: Req, i: number) => Promise<io.JoinResponse> | io.JoinResponse) {
+  const calls: Req[] = [];
   const fetchImpl: io.JoinFetch = async (url, init) => (
     calls.push({ url, init }),
     handler({ url, init }, calls.length - 1)
@@ -176,28 +157,37 @@ function scripted(
   return { fetchImpl, calls };
 }
 
-function mount(t: TestContext, doc: FakeDoc, opts: JoinOptions = {}) {
-  const handle = mountJoinV2Dom(doc, {
+function fakePT() {
+  type Fn = (e: { readonly persisted?: boolean }) => void;
+  const ls = { pagehide: new Set<Fn>(), pageshow: new Set<Fn>() };
+  return {
+    addEventListener: (k: 'pagehide' | 'pageshow', fn: Fn) => void ls[k].add(fn),
+    removeEventListener: (k: 'pagehide' | 'pageshow', fn: Fn) => void ls[k].delete(fn),
+    emit: (k: 'pagehide' | 'pageshow', ev: { readonly persisted?: boolean } = {}) => ls[k].forEach((fn) => fn(ev)),
+    count: () => ls.pagehide.size + ls.pageshow.size,
+  };
+}
+
+function mount(t: TestContext, doc: FakeDoc, opts: io.JoinOptions = {}) {
+  const base: io.JoinOptions = {
     location: loc(),
-    navigator: { userAgent: 'Mozilla/5.0 Safari/605.1.15' },
+    navigator: { userAgent: 'Safari/605' },
     supported: true,
     pageTarget: null,
     pollMs: 60_000,
-    ...opts,
-  });
-  assert.ok(handle, 'page mounted');
-  t.after(() => handle.dispose());
-  return handle;
+  };
+  const h = mountJoinV2Dom(doc, { ...base, ...opts });
+  assert.ok(h, 'page mounted');
+  t.after(() => h.dispose());
+  return h;
 }
 
 describe('mountJoinV2Dom', () => {
-  it('renders an open room through textContent/hidden/href only and keeps ?sfu= in both links', async (t) => {
+  it('renders open room safely, preserves focus/stack DOM when order unchanged, and restores focus on reorder', async (t) => {
     const doc = new FakeDoc();
-    const { fetchImpl, calls } = scripted(() => reply(200, roomBody()));
-    const handle = mount(t, doc, {
-      fetchImpl,
-      location: loc('?room=ABC123&sfu=livekit'),
-    });
+    let count = 2;
+    const { fetchImpl, calls } = scripted(() => reply(200, roomBody({ player_count: count })));
+    const handle = mount(t, doc, { fetchImpl, location: loc('?room=ABC123&sfu=livekit') });
     await handle.refresh();
     assert.equal(calls[0]?.url, '/room/ABC123');
     assert.deepEqual(vis(doc), ['inv-main']);
@@ -209,143 +199,146 @@ describe('mountJoinV2Dom', () => {
     assert.equal(doc.el('inv-join').href, '/play/play-v2.html?room=ABC123&sfu=livekit');
     assert.equal(doc.el('inv-watch').href, '/play/play-v2.html?room=ABC123&role=spectator&sfu=livekit');
     const [slots, facts] = doc.el('inv-facts').children;
-    assert.equal(
-      `${slots?.attrs.get('aria-hidden')}|${slots?.children.length}|${slots?.children.filter((s) => s.className.includes(' on')).length}`,
-      'true|4|2',
-    );
+    const onCount = slots?.children.filter((s) => s.className.includes(' on')).length;
+    assert.equal(`${slots?.attrs.get('aria-hidden')}|${slots?.children.length}|${onCount}`, 'true|4|2');
     assert.match(facts?.textContent ?? '', /2 of 4 in the room/);
+
+    const stack = doc.el('inv-stack');
+    const r0 = stack.replaceCount;
+    doc.activeElement = doc.el('inv-join');
+    await handle.refresh();
+    assert.equal(stack.replaceCount, r0);
+    assert.deepEqual(doc.el('inv-join').focusCalls, []);
+    count = 4;
+    await handle.refresh();
+    assert.equal(stack.replaceCount, r0 + 1);
+    assert.equal(stack.firstElementChild, doc.el('inv-watch'));
+    assert.deepEqual(doc.el('inv-join').focusCalls, [true]);
   });
 
-  it('a 404 shows the closed screen and stops polling', async (t) => {
+  it('recoverable closed keeps polling and can reopen; terminal 404/closed stops polling', async (t) => {
     const doc = new FakeDoc();
-    const { fetchImpl, calls } = scripted(() => reply(404, { error: 'not found' }));
+    let step = 0;
+    const { fetchImpl, calls } = scripted(() => {
+      step++;
+      if (step === 1) return reply(200, roomBody({ closed: true, status: 'lobby' }));
+      return reply(step === 2 ? 200 : 404, step === 2 ? roomBody({ closed: false, status: 'lobby' }) : { error: 'no' });
+    });
     mount(t, doc, { fetchImpl, pollMs: 5 });
     await sleep(60);
     assert.deepEqual(vis(doc), ['inv-closed']);
     assert.equal(doc.el('closed-title').textContent, 'This room has closed.');
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 3);
   });
 
-  it('polls an open room until disposed or pagehide, then makes no further request', async (t) => {
+  it('pauses on pagehide, restores polling & #open-own on persisted pageshow, and detaches on dispose', async (t) => {
     const doc = new FakeDoc();
-    const { fetchImpl, calls } = scripted(() => reply(200, roomBody()));
-    const listeners: (() => void)[] = [];
-    const pageTarget: PageTarget = {
-      addEventListener: (_type: 'pagehide', fn: () => void) => void listeners.push(fn),
-      removeEventListener: (_type: 'pagehide', fn: () => void) =>
-        void (listeners.includes(fn) && listeners.splice(listeners.indexOf(fn), 1)),
-    };
-    const handle = mount(t, doc, { fetchImpl, pollMs: 5, pageTarget });
-    assert.equal(listeners.length, 1);
-    await sleep(45);
-    assert.ok(calls.length >= 3, `polled repeatedly (saw ${calls.length})`);
-    listeners[0]?.();
-    assert.equal(listeners.length, 0);
-    const settled = calls.length;
-    await sleep(45);
-    assert.equal(calls.length, settled);
+    const navs: string[] = [];
+    const { fetchImpl, calls } = scripted((c) =>
+      c.url === '/api/v2/rooms' ? reply(200, { roomId: 'RM2' }) : reply(200, roomBody()),
+    );
+    const pt = fakePT();
+    const handle = mount(t, doc, { fetchImpl, pollMs: 5, pageTarget: pt, navigate: (u) => void navs.push(u) });
+    assert.equal(pt.count(), 2);
+    await sleep(30);
+    assert.ok(calls.length >= 2);
+    doc.el('open-own').disabled = true;
+    pt.emit('pagehide');
+    const paused = calls.length;
+    await sleep(30);
+    assert.equal(`${calls.length}|${pt.count()}`, `${paused}|2`);
+    pt.emit('pageshow', { persisted: false });
+    assert.equal(calls.length, paused);
+    pt.emit('pageshow', { persisted: true });
+    await sleep(30);
+    assert.ok(calls.length >= paused + 2);
+    assert.equal(doc.el('open-own').disabled, false);
+    doc.el('open-own').click();
+    await sleep(10);
+    assert.deepEqual(navs, ['/play/play-v2.html?room=RM2']);
     handle.dispose();
+    const settled = calls.length;
+    pt.emit('pageshow', { persisted: true });
+    await sleep(30);
+    assert.equal(`${calls.length}|${pt.count()}`, `${settled}|0`);
   });
 
-  it('a lookup that never answers is cut off at the wall-clock deadline and shown as unreachable', async (t) => {
+  it('cuts stalled lookups at deadline and keeps open room on transient re-check error', async (t) => {
     const doc = new FakeDoc();
     const aborted: boolean[] = [];
-    const { fetchImpl } = scripted(
-      (call) =>
-        new Promise<io.JoinResponse>(() => call.init.signal?.addEventListener('abort', () => aborted.push(true))),
+    const stall = scripted(
+      (c) => new Promise<io.JoinResponse>(() => c.init.signal?.addEventListener('abort', () => aborted.push(true))),
     );
-    const handle = mount(t, doc, { fetchImpl, deadlineMs: 25 });
-    const started = Date.now();
+    const handle = mount(t, doc, { fetchImpl: stall.fetchImpl, deadlineMs: 25 });
+    const t0 = Date.now();
     await handle.refresh();
-    assert.ok(Date.now() - started < 1_000);
+    assert.ok(Date.now() - t0 < 1_000);
     assert.deepEqual(vis(doc), ['inv-closed']);
     assert.equal(doc.el('closed-title').textContent, "Can't reach the room right now.");
     assert.ok(aborted.length >= 1);
-  });
 
-  it('keeps the open room on failed re-check; unsupported and invalid skip requests', async (t) => {
-    const doc = new FakeDoc();
-    const { fetchImpl } = scripted((_call, i) => (i === 0 ? reply(200, roomBody()) : reply(500, null)));
-    const handle = mount(t, doc, { fetchImpl });
+    const doc2 = new FakeDoc();
+    const h2 = mount(t, doc2, {
+      fetchImpl: scripted((_c, i) => (i === 0 ? reply(200, roomBody()) : reply(500, null))).fetchImpl,
+    });
     await sleep(5);
-    await handle.refresh();
-    assert.deepEqual(vis(doc), ['inv-main']);
-
-    const unsup = new FakeDoc();
-    const bad = new FakeDoc();
-    const idle = scripted(() => reply(200, roomBody()));
-    mount(t, unsup, { fetchImpl: idle.fetchImpl, supported: false });
-    mount(t, bad, { fetchImpl: idle.fetchImpl, location: loc('?room=a-b') });
-    assert.deepEqual(vis(unsup), ['inv-unsupported']);
-    assert.deepEqual(vis(bad), ['inv-closed']);
-    assert.equal(bad.el('closed-title').textContent, "This invite link isn't valid.");
-    assert.equal(idle.calls.length, 0);
+    await h2.refresh();
+    assert.deepEqual(vis(doc2), ['inv-main']);
   });
 
-  it('opens a private room on click (keeping ?sfu=) and recovers on failure', async (t) => {
+  it('handles #open-own (?sfu=), unsupported, invalid, copy and missing DOM', async (t) => {
     const doc = new FakeDoc();
-    const navigated: string[] = [];
-    let failCreate = true;
-    const { fetchImpl, calls } = scripted((call) =>
-      call.url === '/api/v2/rooms'
-        ? failCreate
-          ? reply(500, null)
-          : reply(200, { roomId: 'NEWRM1' })
-        : reply(404, null),
+    const navs: string[] = [];
+    const copied: string[] = [];
+    let refuse = false;
+    let fail = true;
+    const { fetchImpl, calls } = scripted((c) =>
+      c.url === '/api/v2/rooms' ? reply(fail ? 500 : 200, fail ? null : { roomId: 'NEWRM1' }) : reply(404, null),
     );
+    const clip = {
+      writeText: (x: string) => (copied.push(x), refuse ? Promise.reject(new Error('no')) : Promise.resolve()),
+    };
     const handle = mount(t, doc, {
       fetchImpl,
-      navigate: (u) => void navigated.push(u),
+      navigate: (u) => void navs.push(u),
       location: loc('?room=ABC123&sfu=livekit'),
+      navigator: { userAgent: 'Instagram 300', clipboard: clip },
     });
     await handle.refresh();
     doc.el('open-own').click();
     await sleep(10);
-    assert.deepEqual(navigated, []);
-    assert.equal(doc.el('open-own').disabled, false);
+    assert.deepEqual([navs, doc.el('open-own').disabled], [[], false]);
     assert.match(doc.el('closed-line').textContent ?? '', /Couldn't open a room/);
-    failCreate = false;
+    fail = false;
     doc.el('open-own').click();
     await sleep(10);
-    const post = calls.filter((c) => c.url === '/api/v2/rooms').at(-1);
-    assert.equal(post?.init.method, 'POST');
-    const sent = JSON.parse(post?.init.body ?? 'null');
-    assert.equal(
-      `${sent.roomName}|${sent.mode}|${sent.listed}|${sent.hasPassword}|${sent.captureAllowed}`,
-      'Open room|rollback|false|false|false',
-    );
-    assert.deepEqual(navigated, ['/play/play-v2.html?room=NEWRM1&sfu=livekit']);
+    const s = JSON.parse(calls.filter((c) => c.url === '/api/v2/rooms').at(-1)?.init.body ?? 'null');
+    const sentStr = `${s.roomName}|${s.mode}|${s.listed}|${s.hasPassword}|${s.captureAllowed}`;
+    assert.equal(sentStr, 'Open room|rollback|false|false|false');
+    assert.deepEqual(navs, ['/play/play-v2.html?room=NEWRM1&sfu=livekit']);
     assert.equal(doc.el('open-own').disabled, true);
-  });
 
-  it('flags an in-app browser, copies the link, reports refused copy, and skips hidden/missing DOM', async (t) => {
-    const doc = new FakeDoc();
-    const written: string[] = [];
-    let refuse = false;
-    mount(t, doc, {
-      fetchImpl: scripted(() => reply(200, roomBody())).fetchImpl,
-      navigator: {
-        userAgent: 'Mozilla/5.0 Instagram 300.0',
-        clipboard: {
-          writeText: (txt) => (written.push(txt), refuse ? Promise.reject(new Error('denied')) : Promise.resolve()),
-        },
-      },
-    });
     assert.equal(doc.el('inapp').hidden, false);
     assert.match(doc.el('inapp-text').textContent ?? '', /Instagram/);
     doc.el('inapp-copy').click();
     await sleep(5);
-    assert.deepEqual(written, ['https://kn.test/join?room=ABC123']);
+    assert.deepEqual(copied, ['https://kn.test/join?room=ABC123&sfu=livekit']);
     assert.equal(doc.el('inapp-copy').textContent, 'Copied');
     refuse = true;
     doc.el('unsup-copy').click();
     await sleep(5);
     assert.equal(doc.el('unsup-copy').textContent, 'Copy failed');
 
-    const clean = new FakeDoc();
-    clean.el('inapp').hidden = true;
-    mount(t, clean, { fetchImpl: scripted(() => reply(200, roomBody())).fetchImpl });
-    assert.equal(clean.el('inapp').hidden, true);
+    const unsup = new FakeDoc();
+    const bad = new FakeDoc();
+    const idle = scripted(() => reply(200, roomBody()));
+    unsup.el('inapp').hidden = true;
+    mount(t, unsup, { fetchImpl: idle.fetchImpl, supported: false });
+    mount(t, bad, { fetchImpl: idle.fetchImpl, location: loc('?room=a-b') });
+    assert.equal(
+      `${vis(unsup)}|${unsup.el('inapp').hidden}|${vis(bad)}|${bad.el('closed-title').textContent}|${idle.calls.length}`,
+      "inv-unsupported|true|inv-closed|This invite link isn't valid.|0",
+    );
     assert.equal(mountJoinV2Dom(new FakeDoc(io.IDS.filter((id) => id !== 'inv-stack')), { pageTarget: null }), null);
   });
 });

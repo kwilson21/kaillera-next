@@ -43,20 +43,23 @@ export function parseCreatedRoom(body: JsonValue): string | null {
 export const REQUEST_DEADLINE_MS = 8_000;
 export const POLL_INTERVAL_MS = 15_000;
 
-/** The slice of an element the page touches; a real `HTMLElement` satisfies it, so do test fakes. */
 export interface JoinEl<E> {
   hidden: boolean | string;
   textContent: string | null;
   className: string;
   href?: string | undefined;
   disabled?: boolean;
+  readonly firstElementChild?: { readonly tagName: string } | null;
+  readonly tagName?: string;
   addEventListener(type: 'click', listener: () => void): void;
   setAttribute(name: string, value: string): void;
   append(...nodes: E[]): void;
   replaceChildren(...nodes: E[]): void;
+  focus?(opts?: { preventScroll?: boolean }): void;
 }
 
 export interface JoinDocument<E extends JoinEl<E>> {
+  readonly activeElement?: { readonly tagName: string } | null;
   getElementById(id: string): E | null;
   createElement(tag: string): E;
 }
@@ -73,8 +76,8 @@ export type JoinFetch = (
 ) => Promise<JoinResponse>;
 
 export interface PageTarget {
-  addEventListener(type: 'pagehide', listener: () => void): void;
-  removeEventListener(type: 'pagehide', listener: () => void): void;
+  addEventListener(type: 'pagehide' | 'pageshow', listener: (ev: { readonly persisted?: boolean }) => void): void;
+  removeEventListener(type: 'pagehide' | 'pageshow', listener: (ev: { readonly persisted?: boolean }) => void): void;
 }
 
 export interface JoinOptions {
@@ -90,9 +93,7 @@ export interface JoinOptions {
 }
 
 export interface JoinHandle {
-  /** Ask the server again now. */
   refresh(): Promise<void>;
-  /** Stop polling, abort what is in flight, and detach from the page. */
   dispose(): void;
 }
 
