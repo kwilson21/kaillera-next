@@ -99,6 +99,8 @@ export const PLAY_IDS = {
   perfReadout: 'v2-perf-readout',
   sfuOnlyOption: 'v2-sfu-only-option',
   optSfuOnly: 'opt-sfu-only',
+  switch2ConnectBtn: 'switch2-connect-btn',
+  switch2Status: 'switch2-status',
 
   // Banners (recovery, notices, desync + 2-minute match-return)
   playNotices: 'play-notices',
