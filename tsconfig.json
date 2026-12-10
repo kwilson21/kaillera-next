@@ -22,6 +22,8 @@
     "web/audio/**/*.ts",
     "web/workers/**/*.ts",
     "web/demo/**/*.ts",
+    "web/join/**/*.ts",
+    "web/landing/**/*.ts",
     "web/transport/**/*.ts",
     "web/play/**/*.ts",
     "shared/**/*.ts",
