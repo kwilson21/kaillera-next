@@ -88,6 +88,7 @@ export interface Switch2State {
 export interface EnableOptions {
   readonly replyTimeoutMs?: number;
   readonly gapMs?: number;
+  readonly writeTimeoutMs?: number;
 }
 
 export interface Switch2Usb {
@@ -185,6 +186,8 @@ export interface WaitCancelHook {
   track(timer: ReturnType<typeof globalThis.setTimeout>, resolve: () => void): () => void;
 }
 
+const DEFAULT_WRITE_TIMEOUT_MS = 1000;
+
 const waitMs = (ms: number, hook?: WaitCancelHook): Promise<void> =>
   new Promise((resolve) => {
     let untrack: (() => void) | undefined;
@@ -194,7 +197,23 @@ const waitMs = (ms: number, hook?: WaitCancelHook): Promise<void> =>
     }, ms);
     untrack = hook?.track(timer, resolve);
   });
-
+function runBoundedUsb<T>(op: Promise<T>, ms: number, label: string, hook?: WaitCancelHook): Promise<T> {
+  void op.catch(() => undefined);
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  let untrack: (() => void) | undefined;
+  const deadline = new Promise<T>((_, reject) => {
+    const abort = (msg: string): void => {
+      untrack?.();
+      reject(new DOMException(msg, 'TimeoutError'));
+    };
+    timer = globalThis.setTimeout(() => abort(`${label} timed out after ${ms}ms`), ms);
+    untrack = hook?.track(timer, () => abort('disposed'));
+  });
+  return Promise.race([op, deadline]).finally(() => {
+    untrack?.();
+    if (timer !== undefined) globalThis.clearTimeout(timer);
+  });
+}
 export async function replyThenGap(
   device: Pick<UsbDevice, 'transferIn'>,
   inbound: number | undefined,
@@ -202,60 +221,38 @@ export async function replyThenGap(
   gapMs: number,
   hook?: WaitCancelHook,
 ): Promise<void> {
-  if (inbound !== undefined) {
-    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
-    let untrack: (() => void) | undefined;
-    try {
-      await Promise.race([
-        device.transferIn(inbound, 64).catch(() => undefined),
-        new Promise<void>((resolve) => {
-          timer = globalThis.setTimeout(() => {
-            untrack?.();
-            resolve();
-          }, replyTimeoutMs);
-          untrack = hook?.track(timer, resolve);
-        }),
-      ]);
-    } finally {
-      untrack?.();
-      if (timer !== undefined) globalThis.clearTimeout(timer);
-    }
-  }
+  if (inbound !== undefined)
+    await runBoundedUsb(device.transferIn(inbound, 64), replyTimeoutMs, 'transferIn', hook).catch(() => undefined);
   await waitMs(gapMs, hook);
 }
 
 function defaultHost(): Switch2Host {
-  const nav = typeof globalThis.navigator !== 'undefined' ? globalThis.navigator : undefined;
-  const doc = typeof globalThis.document !== 'undefined' ? globalThis.document : undefined;
+  const g = globalThis;
   // SAFETY: globalThis.navigator may expose WebUSB `usb` in Chromium; guarded at runtime by `isSupported()`.
-  const navWithUsb = nav as Switch2Host['navigator'];
-  const wrappedListeners = new Map<(event: { readonly gamepad: ListedGamepad | null }) => void, (ev: Event) => void>();
+  const nav = (typeof g.navigator !== 'undefined' ? g.navigator : undefined) as Switch2Host['navigator'];
+  const doc = typeof g.document !== 'undefined' ? g.document : undefined;
+  const wrapped = new Map<(event: { readonly gamepad: ListedGamepad | null }) => void, (ev: Event) => void>();
   return {
-    navigator: navWithUsb,
+    navigator: nav,
     document: doc,
-    console: globalThis.console,
+    console: g.console,
     addEventListener:
-      typeof globalThis.addEventListener === 'function'
+      typeof g.addEventListener === 'function'
         ? (type, listener) => {
-            let wrapped = wrappedListeners.get(listener);
-            if (!wrapped) {
-              wrapped = (ev: Event): void => {
-                // SAFETY: `gamepadconnected` events are GamepadEvents carrying `.gamepad`.
-                const gpEv = ev as GamepadEvent;
-                listener({ gamepad: gpEv.gamepad ?? null });
-              };
-              wrappedListeners.set(listener, wrapped);
-            }
-            globalThis.addEventListener(type, wrapped);
+            // SAFETY: `gamepadconnected` events are GamepadEvents carrying `.gamepad`.
+            const fn =
+              wrapped.get(listener) ?? ((ev: Event) => listener({ gamepad: (ev as GamepadEvent).gamepad ?? null }));
+            wrapped.set(listener, fn);
+            g.addEventListener(type, fn);
           }
         : undefined,
     removeEventListener:
-      typeof globalThis.removeEventListener === 'function'
+      typeof g.removeEventListener === 'function'
         ? (type, listener) => {
-            const wrapped = wrappedListeners.get(listener);
-            if (wrapped) {
-              globalThis.removeEventListener(type, wrapped);
-              wrappedListeners.delete(listener);
+            const fn = wrapped.get(listener);
+            if (fn) {
+              g.removeEventListener(type, fn);
+              wrapped.delete(listener);
             }
           }
         : undefined,
@@ -344,41 +341,45 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
   };
 
   const errLabel = (e: Error | string): string => (typeof e === 'string' ? e : `${e.name}: ${e.message}`);
-  const cleanup = async (device: UsbDevice, claimed: boolean): Promise<void> => {
-    if (claimed) {
-      try {
-        await device.releaseInterface(INTERFACE);
-      } catch (t) {
-        info(`[switch2-usb] releaseInterface: ${errLabel(t instanceof Error ? t : String(t))}`);
-      }
-    }
-    try {
-      await device.close();
-    } catch (t) {
-      info(`[switch2-usb] close: ${errLabel(t instanceof Error ? t : String(t))}`);
-    }
+  const cleanup = async (device: UsbDevice, claimed: boolean, timeoutMs: number): Promise<void> => {
+    const cleanMs = Math.min(timeoutMs, 250);
+    const ignore = (op: Promise<void>, label: string): Promise<void> =>
+      runBoundedUsb(op, cleanMs, label).catch((t) =>
+        info(`[switch2-usb] ${label}: ${errLabel(t instanceof Error ? t : String(t))}`),
+      );
+    if (claimed) await ignore(device.releaseInterface(INTERFACE), 'releaseInterface');
+    await ignore(device.close(), 'close');
   };
 
   const enable = async (device: UsbDevice, opts?: EnableOptions): Promise<boolean> => {
-    const { replyTimeoutMs = 150, gapMs = 50 } = opts ?? {};
+    const { replyTimeoutMs = 150, gapMs = 50, writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS } = opts ?? {};
     if (disposed || inFlight.has(device)) return false;
     inFlight.add(device);
     setStatus('Enabling Switch 2 controller…');
     let claimed = false;
     try {
-      if (!device.opened) await device.open();
+      if (!device.opened) await runBoundedUsb(device.open(), writeTimeoutMs, 'open', waitHook);
       if (disposed) return false;
-      if (device.configuration === null) await device.selectConfiguration(CONFIGURATION);
+      if (device.configuration === null) {
+        await runBoundedUsb(device.selectConfiguration(CONFIGURATION), writeTimeoutMs, 'selectConfiguration', waitHook);
+      }
       if (disposed) return false;
       const endpoints = findEndpoints(device.configuration);
-      await device.claimInterface(INTERFACE);
+      await runBoundedUsb(device.claimInterface(INTERFACE), writeTimeoutMs, 'claimInterface', waitHook);
       claimed = true;
       if (disposed) return false;
       for (const [n, command] of SWITCH2_COMMANDS.entries()) {
         if (disposed) return false;
-        const result = await device.transferOut(endpoints.out, command);
+        const result = await runBoundedUsb(
+          device.transferOut(endpoints.out, command),
+          writeTimeoutMs,
+          'transferOut',
+          waitHook,
+        );
         if (result.status !== 'ok') {
-          await device.clearHalt('out', endpoints.out).catch(() => undefined);
+          await runBoundedUsb(device.clearHalt('out', endpoints.out), writeTimeoutMs, 'clearHalt', waitHook).catch(
+            () => undefined,
+          );
           throw new Error(`handshake command ${n + 1} of ${SWITCH2_COMMANDS.length}: ${result.status}`);
         }
         await replyThenGap(device, endpoints.in, replyTimeoutMs, gapMs, waitHook);
@@ -390,13 +391,12 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
       awaitGamepad();
       return true;
     } catch (thrown) {
-      if (!disposed) {
-        const err = thrown instanceof Error ? thrown : new Error(String(thrown));
-        setFailure(err, claimHint(err.name));
-      }
+      if (disposed) return false;
+      const err = thrown instanceof Error ? thrown : new Error(String(thrown));
+      setFailure(err, claimHint(err.name));
       throw thrown;
     } finally {
-      await cleanup(device, claimed);
+      await cleanup(device, claimed, writeTimeoutMs);
       inFlight.delete(device);
     }
   };
@@ -482,6 +482,7 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      for (const device of inFlight) void device.close().catch(() => undefined);
       for (const [timer, resolve] of pendingWaits) {
         globalThis.clearTimeout(timer);
         resolve();

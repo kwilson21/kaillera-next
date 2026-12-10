@@ -50,6 +50,7 @@ function createMockUsbDevice(opts?: {
   readonly config?: UsbConfiguration | null;
   readonly claimError?: string;
   readonly stallCommand?: number;
+  readonly hangWrite?: boolean;
   readonly readMode?: 'ok' | 'reject' | 'hang';
 }): MockUsbDeviceHandle {
   const sent: Uint8Array[] = [];
@@ -83,6 +84,7 @@ function createMockUsbDevice(opts?: {
     async transferOut(endpoint: number, data: Uint8Array) {
       writeCount += 1;
       ops.push(`transferOut:${endpoint}:${writeCount}`);
+      if (opts?.hangWrite) return new Promise<{ readonly status: string }>(() => {});
       sent.push(new Uint8Array(data));
       return { status: writeCount === opts?.stallCommand ? 'stall' : 'ok' };
     },
@@ -376,6 +378,42 @@ test('Switch2Usb handles readyState=loading, unsupported browser, immediate Pro2
   for (const resolve of chooserResolvers) resolve(lateMock.device);
   await connectPromise;
   assert.equal(lateMock.sent.length, 0);
+
+  // 5. Hanging transferOut() hits writeTimeoutMs deadline, closes/releases device, frees inFlight for retry,
+  //    and dispose() mid-transferOut aborts immediately and closes the in-flight device.
+  let allowRetrySuccess = false;
+  let retryWriteAttempt = 0;
+  const baseHang = createMockUsbDevice({ hangWrite: true });
+  const retryableDevice: UsbDevice = {
+    ...baseHang.device,
+    transferOut: async (ep, data) => {
+      retryWriteAttempt += 1;
+      if (!allowRetrySuccess) return new Promise<{ readonly status: string }>(() => {});
+      return { status: ep >= 0 && data.length > 0 ? 'ok' : 'stall' };
+    },
+  };
+  const writeTimeoutApi = startSwitch2Usb({ console: { info: () => {} } });
+  await assert.rejects(
+    () => writeTimeoutApi.enable(retryableDevice, { replyTimeoutMs: 5, gapMs: 0, writeTimeoutMs: 25 }),
+    /timed out/,
+  );
+  assert.ok(baseHang.ops.includes('releaseInterface:1'));
+  assert.ok(baseHang.ops.includes('close'));
+  assert.equal(retryWriteAttempt, 1);
+  allowRetrySuccess = true;
+  assert.equal(
+    await writeTimeoutApi.enable(retryableDevice, { replyTimeoutMs: 5, gapMs: 0, writeTimeoutMs: 50 }),
+    true,
+  );
+  writeTimeoutApi.dispose();
+
+  const abortHang = createMockUsbDevice({ hangWrite: true });
+  const abortApi = startSwitch2Usb({ console: { info: () => {} } });
+  const abortPromise = abortApi.enable(abortHang.device, { replyTimeoutMs: 5, gapMs: 0, writeTimeoutMs: 5000 });
+  await new Promise((r) => setTimeout(r, 15));
+  abortApi.dispose();
+  assert.equal(await abortPromise, false);
+  assert.ok(abortHang.ops.includes('close'));
 });
 
 test('web/input/switch2-usb.ts satisfies v2 CSP and zero-window-global hygiene', () => {
