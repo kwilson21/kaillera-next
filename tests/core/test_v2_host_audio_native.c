@@ -46,6 +46,10 @@ extern int kn_configure_neural_predictor(int words);
 extern int kn_host_rb_step(int buttons, int lx, int ly, int cx, int cy);
 extern uint32_t kn_host_rb_get_rollbacks(void);
 extern uint32_t kn_host_rb_get_replay_frames(void);
+extern uint32_t kn_host_rb_export_snapshot(int32_t target_frame, uint8_t *out_buf, uint32_t max_size);
+extern int kn_host_rb_install_snapshot(const uint8_t *buf, uint32_t size);
+extern uint32_t kn_host_read_session_save(uint8_t *buf, uint32_t max_size);
+extern int kn_host_write_session_save(const uint8_t *buf, uint32_t size);
 extern void kn_host_rb_destroy(void);
 
 #define CHECK(cond, ...)                                              \
@@ -77,6 +81,7 @@ typedef struct {
 #define MOCK_RDRAM_BYTES (1024u * 1024u)
 #define MOCK_CPU_BYTES 64u
 #define MOCK_HLE_BYTES 32u
+#define MOCK_SAVE_BYTES 64u
 
 /* One retro_run() delivers 4 frames through the batch callback, then 2 through the single-sample callback. */
 #define RUN_BATCH_FRAMES 4u
@@ -88,6 +93,7 @@ static uint8_t *g_rdram = NULL;
 static uint32_t g_cpu[16];
 static uint32_t g_hidden[KN_HIDDEN_STATE_WORDS];
 static uint8_t g_hle[MOCK_HLE_BYTES];
+static uint8_t g_save_ram[MOCK_SAVE_BYTES];
 static kn_input_t g_inputs[KN_MAX_PLAYERS];
 static uint32_t g_frame = 0u;
 static bool g_inited = false;
@@ -115,6 +121,7 @@ void retro_init(void) {
   memset(g_cpu, 0, sizeof(g_cpu));
   memset(g_hidden, 0, sizeof(g_hidden));
   memset(g_hle, 0, sizeof(g_hle));
+  memset(g_save_ram, 0, sizeof(g_save_ram));
   memset(g_inputs, 0, sizeof(g_inputs));
   g_frame = 0u;
   g_inited = true;
@@ -133,6 +140,9 @@ bool retro_load_game(const retro_game_info_t *info) {
 }
 
 void retro_unload_game(void) { g_loaded = false; }
+
+void *retro_get_memory_data(unsigned id) { return (g_loaded && id == 0u) ? g_save_ram : NULL; }
+size_t retro_get_memory_size(unsigned id) { return (g_loaded && id == 0u) ? MOCK_SAVE_BYTES : 0u; }
 
 void retro_run(void) {
   CHECK(g_inited && g_loaded && g_rdram != NULL, "retro_run before init/load");
@@ -322,7 +332,58 @@ static void test_rollback_engine_replays_are_not_buffered(void) {
     expect_buffered((int)i, seq_before + 2u * RUN_FRAMES + i, "rollback step");
   }
 
+  /* Verify WASM bridge snapshot export + install round-trip while active. */
+  uint32_t snap_sz = kn_host_rb_export_snapshot(-1, NULL, 0u);
+  CHECK(snap_sz > 0u, "kn_host_rb_export_snapshot size query returned 0");
+  uint8_t *snap_buf = (uint8_t *)calloc(1, snap_sz);
+  CHECK(snap_buf != NULL, "calloc snapshot failed");
+  CHECK(kn_host_rb_export_snapshot(-1, snap_buf, snap_sz) == snap_sz, "kn_host_rb_export_snapshot write failed");
+  CHECK(kn_host_rb_install_snapshot(snap_buf, snap_sz) == 0, "kn_host_rb_install_snapshot failed");
+  CHECK(kn_host_rb_install_snapshot(snap_buf, snap_sz - 1u) < 0, "truncated snapshot must fail");
+  free(snap_buf);
+
   kn_host_rb_destroy();
+}
+
+static void test_session_save_pre_load_and_post_load(void) {
+  /* Pre-load staging before ROM load, flushed into RETRO_MEMORY_SAVE_RAM inside kn_host_load_rom. */
+  CHECK(kn_host_read_session_save(NULL, 0u) == 0u, "empty pre-load save must report size 0");
+  uint8_t staged[20];
+  for (uint32_t i = 0u; i < sizeof(staged); i += 1u) staged[i] = (uint8_t)(0x40u + i);
+  CHECK(kn_host_write_session_save(staged, sizeof(staged)) == 0, "pre-load write_session_save failed");
+  CHECK(kn_host_read_session_save(NULL, 0u) == sizeof(staged), "staged size query mismatch");
+  uint8_t read_back[MOCK_SAVE_BYTES];
+  memset(read_back, 0, sizeof(read_back));
+  CHECK(kn_host_read_session_save(read_back, sizeof(read_back)) == sizeof(staged), "pre-load read mismatch");
+  CHECK(memcmp(staged, read_back, sizeof(staged)) == 0, "pre-load staged bytes mismatch");
+
+  /* Fill live save RAM with non-zero sentinel before ROM load to confirm tail zeroing. */
+  memset(g_save_ram, 0xee, sizeof(g_save_ram));
+  uint8_t dummy_rom[64];
+  memset(dummy_rom, 0x80, sizeof(dummy_rom));
+  CHECK(kn_host_bootstrap_init() == 0, "bootstrap_init failed");
+  CHECK(kn_host_load_rom(dummy_rom, sizeof(dummy_rom)) == 0, "load_rom failed");
+
+  CHECK(memcmp(g_save_ram, staged, sizeof(staged)) == 0, "staged save was not flushed to RETRO_MEMORY_SAVE_RAM");
+  for (size_t i = sizeof(staged); i < sizeof(g_save_ram); i += 1) {
+    CHECK(g_save_ram[i] == 0u, "live save RAM tail not zeroed at byte %zu", i);
+  }
+  CHECK(kn_host_read_session_save(NULL, 0u) == MOCK_SAVE_BYTES, "post-load size query must report live save RAM size");
+
+  /* Core mutates live save RAM -> host read sees live mutation. */
+  g_save_ram[10] = 0xaau;
+  CHECK(kn_host_read_session_save(read_back, sizeof(read_back)) == MOCK_SAVE_BYTES, "post-load read length mismatch");
+  CHECK(read_back[10] == 0xaau, "post-load read did not observe live RETRO_MEMORY_SAVE_RAM mutation");
+
+  /* Post-load write mutates live RETRO_MEMORY_SAVE_RAM directly and zeroes tail. */
+  uint8_t updated[12];
+  for (uint32_t i = 0u; i < sizeof(updated); i += 1u) updated[i] = (uint8_t)(0x90u + i);
+  CHECK(kn_host_write_session_save(updated, sizeof(updated)) == 0, "post-load write failed");
+  CHECK(memcmp(g_save_ram, updated, sizeof(updated)) == 0, "post-load write did not update live save RAM");
+  for (size_t i = sizeof(updated); i < sizeof(g_save_ram); i += 1) {
+    CHECK(g_save_ram[i] == 0u, "post-load write did not zero tail at byte %zu", i);
+  }
+  kn_host_deinit();
 }
 
 static void test_bridge_neural_toggle_and_weights(void) {
@@ -348,6 +409,8 @@ static void test_bridge_neural_toggle_and_weights(void) {
 }
 
 int main(void) {
+  test_session_save_pre_load_and_post_load();
+
   uint8_t dummy_rom[64];
   memset(dummy_rom, 0x80, sizeof(dummy_rom));
   CHECK(kn_host_bootstrap_init() == 0, "kn_host_bootstrap_init failed");

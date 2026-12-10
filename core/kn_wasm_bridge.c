@@ -137,6 +137,28 @@ uint32_t kn_host_rb_sample_confirmed_hash(int32_t confirmed_frame) {
   return cp != NULL ? (cp->rdram_hash ^ cp->cpu_hash) : 0u;
 }
 
+uint32_t kn_host_rb_export_snapshot(int32_t target_frame, uint8_t *out_buf, uint32_t max_size) {
+  if (!g_rb_active || g_rb_eng == NULL) return 0u;
+  return kn_rb_export_snapshot(g_rb_eng, target_frame, out_buf, max_size);
+}
+
+int kn_host_rb_install_snapshot(const uint8_t *buf, uint32_t size) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  return kn_rb_install_snapshot(g_rb_eng, buf, size) ? 0 : -2;
+}
+
+uint32_t kn_host_read_session_save(uint8_t *buf, uint32_t max_size) {
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl == NULL || vtbl->read_session_save == NULL) return 0u;
+  return vtbl->read_session_save(vtbl->ctx, buf, max_size);
+}
+
+int kn_host_write_session_save(const uint8_t *buf, uint32_t size) {
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl == NULL || vtbl->write_session_save == NULL) return -1;
+  return vtbl->write_session_save(vtbl->ctx, buf, size);
+}
+
 const int16_t *kn_host_audio_get_ptr(void) { return kn_audio_buffer; }
 int kn_host_audio_get_frames(void) { return kn_audio_sample_count; }
 void kn_host_audio_clear(void) { kn_audio_sample_count = 0; }
