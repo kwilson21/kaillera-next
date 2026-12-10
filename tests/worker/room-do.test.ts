@@ -150,10 +150,10 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   assert.equal(late.submitSealReport(att.attemptId, 2, 0, 100, graceEnd + 5000), null);
   assert.equal(late.roomVersion, verAfterFinalize);
 
-  // 4. Connected room stays open past 5-min silent timeout; conflicting results stay terminal; host seal reassigns host
+  // 4. Connected room stays open past 5-min silent timeout; conflicting results stay terminal; rollback host seal reassigns host
   const active = new RoomDomain({
     roomId: 'ACT01',
-    mode: 'streaming',
+    mode: 'rollback',
     listed: true,
     hasPassword: false,
     captureAllowed: false,
@@ -161,7 +161,7 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   });
   active.joinPlayer('p1', 'Alice', 'c1', false, 1000);
   active.joinPlayer('p2', 'Bob', 'c2', false, 1000);
-  const a1 = active.startAttempt('p1', 'streaming', 2, ROM_SHA, null, 2000);
+  const a1 = active.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
   // Past 10 minutes with connected players: room MUST stay playing (never silent-closed)
   active.sweepDeadlines(2000 + 600_000);
   assert.equal(active.state, 'playing');
@@ -173,11 +173,29 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   assert.equal(active.reportMatchResult(a1.attemptId, 1, 1).status, 'unconfirmed-conflict');
   assert.equal(active.reportMatchResult(a1.attemptId, 1, 0).status, 'unconfirmed-conflict');
 
-  // Host (slot 0) disconnects & seals -> matchHostSlot reassigns to connected slot 1
+  // Rollback host (slot 0) disconnects & seals -> matchHostSlot reassigns to connected slot 1
   active.joinPlayer('p2', 'Bob', 'c2-re', false, 705_000);
   active.handleSocketClose(0, active.seats[0]!.seatGeneration, 'c1', 710_000);
   active.sweepDeadlines(710_000 + DISCONNECT_GRACE_S * 1000);
   assert.equal(active.matchHostSlot, 1);
+
+  // 5. Streaming host departure/seal ends match back to lobby rather than rotating to a ROM-less guest
+  const strm = new RoomDomain({
+    roomId: 'STRMHOST',
+    mode: 'streaming',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  strm.joinPlayer('p1', 'Host', 'c1', false, 1000);
+  strm.joinPlayer('p2', 'Guest', 'c2', false, 1000);
+  strm.startAttempt('p1', 'streaming', 2, ROM_SHA, null, 2000);
+  strm.handleSocketClose(0, strm.seats[0]!.seatGeneration, 'c1', 3000);
+  strm.sweepDeadlines(3000 + DISCONNECT_GRACE_S * 1000);
+  assert.equal(strm.state, 'lobby');
+  assert.equal(strm.matchHostSlot, null);
+  assert.equal(strm.attemptSlots, null);
 });
 
 test('K4 mutant: disabling connectionId guard causes stale close to wrongly drop reconnected seat', () => {

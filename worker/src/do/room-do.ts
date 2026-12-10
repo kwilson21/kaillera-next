@@ -48,6 +48,7 @@ import {
   applySfuVerifyRateLimit,
   attachSfuPeers,
   clearSfuSessions,
+  disconnectSpectator,
   registerSfuSession,
   verifySfuSessionOwner,
 } from './room-sfu-sessions.ts';
@@ -74,7 +75,7 @@ export class RoomDOController {
   private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
   private readonly activeSealBroadcasted = new Set<string>();
-  private readonly sfuSessionRateLog = new Map<number, number[]>();
+  private readonly sfuSessionRateLog = new Map<number | string, number[]>();
   private sfuSessions = new Map<string, SfuSessionRecord>();
 
   constructor(opts: RoomDOControllerOptions) {
@@ -199,7 +200,7 @@ export class RoomDOController {
     this.ensureInitialized();
     if (!this.room || this.room.state === 'closed') return { ok: false, changed: false, rateLimited: false };
     const res = registerSfuSession(this.sfuSessions, this.sfuSessionRateLog, this.sql, input, nowMs);
-    if (!res.ok || !res.changed) return res;
+    if (!res.ok || !res.changed || input.slot < 0) return res;
     this.room.roomVersion += 1;
     if (this.sql) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
     this.onBroadcast?.({ type: 'room-view', view: this.viewOf(this.room) });
@@ -406,12 +407,9 @@ export class RoomDOController {
     }
 
     if (att.role === 'spectator') {
-      const existing = this.room.spectators.get(att.pid);
-      if (!existing || existing.connectionId !== connectionId) {
+      if (!disconnectSpectator(this.room, this.sfuSessions, this.sfuSessionRateLog, this.sql, att.pid, connectionId)) {
         return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
       }
-      this.room.spectators.delete(att.pid);
-      this.room.roomVersion += 1;
       await this.commitAndPublish(nowMs, false);
       const view = this.viewOf(this.room);
       return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };

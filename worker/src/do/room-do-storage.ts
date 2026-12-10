@@ -207,22 +207,28 @@ export const AllocateRoomRequestSchema = z
 export const RegisterSfuSessionSchema = z
   .object({
     sessionId: z.string().regex(CF_SESSION_ID_REGEX),
-    slot: z.number().int().min(0).max(3),
+    slot: z.number().int().min(-1).max(3),
     pid: z.string().min(1).max(64),
-    seatGeneration: z.number().int().min(1),
+    seatGeneration: z.number().int().min(0),
     attemptId: z.number().int().min(0),
   })
-  .strict();
+  .strict()
+  .refine((d) => (d.slot === -1 && d.seatGeneration === 0) || (d.slot >= 0 && d.seatGeneration >= 1), {
+    message: 'Invalid SFU session slot/seatGeneration pairing',
+  });
 
 export const VerifySfuSessionSchema = z
   .object({
     sessionId: z.string().regex(CF_SESSION_ID_REGEX),
     pid: z.string().min(1).max(64),
-    slot: z.number().int().min(0).max(3),
-    seatGeneration: z.number().int().min(1),
+    slot: z.number().int().min(-1).max(3),
+    seatGeneration: z.number().int().min(0),
     remoteSessionIds: z.array(z.string().regex(CF_SESSION_ID_REGEX)).max(8).optional(),
   })
-  .strict();
+  .strict()
+  .refine((d) => (d.slot === -1 && d.seatGeneration === 0) || (d.slot >= 0 && d.seatGeneration >= 1), {
+    message: 'Invalid SFU session slot/seatGeneration pairing',
+  });
 
 export const ValidateUploadScopeSchema = z
   .object({

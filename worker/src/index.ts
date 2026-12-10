@@ -2,12 +2,23 @@ import '../../shared/zod-jitless.ts';
 import { Hono } from 'hono';
 import { LobbyListResponseSchema, RoomIdSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
 import { AdminAuthGuard, isAllowedWsOrigin, sanitizeUserText } from './auth/admin.ts';
-import { assertValidSecrets, verifyReconnectToken } from './auth/tokens.ts';
+import {
+  assertValidSecrets,
+  issueSpectatorSfuToken,
+  verifyReconnectToken,
+  verifySpectatorSfuToken,
+} from './auth/tokens.ts';
 import { createCloudflareCronDeps } from './cron/cf-adapters.ts';
 import { dispatchScheduledCron, type CronDispatchDeps } from './cron/handlers.ts';
 import { LobbyDO, LobbyDOController } from './do/lobby-do.ts';
 import { RoomAlreadyExistsError, RoomDO, RoomDOController } from './do/room-do.ts';
-import { extractCfSessionId, extractRemoteCfSessionIds, parseCfSessionIdFromResponse } from './do/room-sfu-sessions.ts';
+import {
+  extractCfSessionId,
+  extractRemoteCfSessionIds,
+  extractRemoteTrackChecks,
+  parseCfSessionIdFromResponse,
+  validateSpectatorRenegotiateSdp,
+} from './do/room-sfu-sessions.ts';
 import {
   CreateRoomBodySchema,
   SfuCredentialsBodySchema,
@@ -180,7 +191,10 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         forSfuCredentials: true,
       });
     } else if (body.spectatorPid !== undefined) {
-      member = await deps.rooms.verifyMember(body.roomId, { spectatorPid: body.spectatorPid });
+      member = await deps.rooms.verifyMember(body.roomId, {
+        spectatorPid: body.spectatorPid,
+        forSfuCredentials: true,
+      });
     } else {
       return c.json({ error: 'Valid reconnectToken or room membership required' }, 401);
     }
@@ -206,6 +220,19 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         { roomId: body.roomId, attemptId: member.attemptId, slot: member.slot, role: member.role },
         grantOpts,
       );
+      if (member.role === 'spectator' && body.spectatorPid !== undefined && grant.provider === 'cloudflare-realtime') {
+        const spectatorToken = await issueSpectatorSfuToken(
+          {
+            kind: 'spectator-sfu',
+            roomId: body.roomId,
+            pid: body.spectatorPid,
+            attemptId: member.attemptId,
+            exp: nowSec + 3600,
+          },
+          deps.tokenSigningSecret,
+        );
+        return c.json({ ...grant, token: spectatorToken }, 200);
+      }
       return c.json(grant, 200);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : 'SFU credential issuance failed' }, 503);
@@ -262,41 +289,95 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     return c.json({ rooms }, 200);
   });
 
-  app.post('/api/v2/sfu/cf/:subpath{.+}', async (c) => {
-    const raw = extractBearerToken(c.req.header('authorization'));
-    const claims = raw ? await verifyReconnectToken(raw, deps.tokenSigningSecret, Math.floor(nowMs() / 1000)) : null;
-    if (!claims) return c.json({ error: 'Valid reconnectToken required' }, 401);
-    const subpath = c.req.param('subpath');
+  const handleCfSfuProxy = async (
+    method: 'POST' | 'PUT',
+    subpath: string,
+    authHeader: string | undefined,
+    readBody: () => Promise<string>,
+  ): Promise<Response> => {
+    const raw = extractBearerToken(authHeader);
+    const nowSec = Math.floor(nowMs() / 1000);
+    const claims = raw
+      ? ((await verifyReconnectToken(raw, deps.tokenSigningSecret, nowSec)) ??
+        (await verifySpectatorSfuToken(raw, deps.tokenSigningSecret, nowSec)))
+      : null;
+    if (!claims) return Response.json({ error: 'Valid reconnectToken required' }, { status: 401 });
     const cleanSubpath = subpath.replace(/^\/+/, '');
+    if (method === 'PUT' && !/^sessions\/[A-Za-z0-9_-]{4,128}\/renegotiate$/.test(cleanSubpath)) {
+      return Response.json({ error: 'Forbidden Cloudflare Realtime proxy path' }, { status: 403 });
+    }
+    const isSpectator = claims.kind === 'spectator-sfu';
     const member = await deps.rooms.verifyMember(
       claims.roomId,
-      cleanSubpath === 'sessions/new'
-        ? {
-            pid: claims.pid,
-            seatGeneration: claims.seatGeneration,
-            tokenAttemptId: claims.attemptId,
-            forNewSfuSession: true,
-          }
-        : { pid: claims.pid, seatGeneration: claims.seatGeneration, tokenAttemptId: claims.attemptId },
+      isSpectator
+        ? cleanSubpath === 'sessions/new'
+          ? { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId, forNewSfuSession: true }
+          : { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId }
+        : cleanSubpath === 'sessions/new'
+          ? {
+              pid: claims.pid,
+              seatGeneration: claims.seatGeneration,
+              tokenAttemptId: claims.attemptId,
+              forNewSfuSession: true,
+            }
+          : { pid: claims.pid, seatGeneration: claims.seatGeneration, tokenAttemptId: claims.attemptId },
     );
     if (!member.ok || member.slot === undefined) {
-      return c.json({ error: member.reason ?? 'Forbidden SFU membership' }, member.rateLimited ? 429 : 403);
+      return Response.json(
+        { error: member.reason ?? 'Forbidden SFU membership' },
+        { status: member.rateLimited ? 429 : 403 },
+      );
+    }
+    if (
+      isSpectator &&
+      cleanSubpath !== 'sessions/new' &&
+      !/^sessions\/[A-Za-z0-9_-]{4,128}\/(?:tracks\/new|renegotiate)$/.test(cleanSubpath)
+    ) {
+      const reason =
+        cleanSubpath.endsWith('/datachannels/new') || cleanSubpath.endsWith('/datachannels/establish')
+          ? 'Spectators cannot open SFU data channels'
+          : 'Forbidden Cloudflare Realtime proxy path';
+      return Response.json({ error: reason }, { status: 403 });
     }
     const sessionId = extractCfSessionId(subpath);
-    const bodyText = await c.req.text();
+    const bodyText = await readBody();
     let remoteSessionIds: readonly string[] | undefined;
     if (cleanSubpath.endsWith('/datachannels/new')) {
       const remoteCheck = extractRemoteCfSessionIds(bodyText);
-      if (!remoteCheck.ok) return c.json({ error: remoteCheck.reason ?? 'Forbidden SFU remote session' }, 403);
+      if (!remoteCheck.ok) {
+        return Response.json({ error: remoteCheck.reason ?? 'Forbidden SFU remote session' }, { status: 403 });
+      }
       if (remoteCheck.remoteSessionIds.length > 0) remoteSessionIds = remoteCheck.remoteSessionIds;
+    } else if (cleanSubpath.endsWith('/tracks/new')) {
+      const trackCheck = extractRemoteTrackChecks(bodyText);
+      if (!trackCheck.ok) {
+        return Response.json({ error: trackCheck.reason ?? 'Forbidden SFU remote session' }, { status: 403 });
+      }
+      if (isSpectator) {
+        if (
+          trackCheck.hasSessionDescription ||
+          trackCheck.hasPublishTrack ||
+          trackCheck.remoteSessionIds.length === 0
+        ) {
+          return Response.json({ error: 'Spectators cannot publish SFU tracks' }, { status: 403 });
+        }
+      }
+      if (trackCheck.remoteSessionIds.length > 0) remoteSessionIds = trackCheck.remoteSessionIds;
+    } else if (isSpectator && cleanSubpath.endsWith('/renegotiate')) {
+      const sdpCheck = validateSpectatorRenegotiateSdp(bodyText);
+      if (!sdpCheck.ok) {
+        return Response.json({ error: sdpCheck.reason ?? 'Forbidden spectator renegotiate SDP' }, { status: 403 });
+      }
     }
+    const ownerSlot = isSpectator ? -1 : member.slot;
+    const ownerGen = claims.kind === 'reconnect' ? claims.seatGeneration : 0;
     if (sessionId !== null) {
       const verifyInput =
         remoteSessionIds !== undefined
-          ? { sessionId, pid: claims.pid, slot: member.slot, seatGeneration: claims.seatGeneration, remoteSessionIds }
-          : { sessionId, pid: claims.pid, slot: member.slot, seatGeneration: claims.seatGeneration };
+          ? { sessionId, pid: claims.pid, slot: ownerSlot, seatGeneration: ownerGen, remoteSessionIds }
+          : { sessionId, pid: claims.pid, slot: ownerSlot, seatGeneration: ownerGen };
       const owner = await deps.rooms.verifySfuSessionOwner(claims.roomId, verifyInput);
-      if (!owner.ok) return c.json({ error: owner.reason ?? 'Forbidden SFU session' }, 403);
+      if (!owner.ok) return Response.json({ error: owner.reason ?? 'Forbidden SFU session' }, { status: 403 });
     }
     const upstreamResp = await deps.sfuBroker.proxyCloudflareRealtime(subpath, bodyText);
     if (cleanSubpath === 'sessions/new' && upstreamResp.ok) {
@@ -305,19 +386,26 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       if (createdSessionId !== null) {
         const regRes = await deps.rooms.registerSfuSession(claims.roomId, {
           sessionId: createdSessionId,
-          slot: member.slot,
+          slot: ownerSlot,
           pid: claims.pid,
-          seatGeneration: claims.seatGeneration,
+          seatGeneration: ownerGen,
           attemptId: member.attemptId ?? claims.attemptId,
         });
         if (!regRes.ok && regRes.rateLimited) {
-          return c.json({ error: regRes.reason ?? 'SFU session allocation rate-limited' }, 429);
+          return Response.json({ error: regRes.reason ?? 'SFU session allocation rate-limited' }, { status: 429 });
         }
       }
       return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
     }
     return upstreamResp;
-  });
+  };
+
+  app.post('/api/v2/sfu/cf/:subpath{.+}', (c) =>
+    handleCfSfuProxy('POST', c.req.param('subpath'), c.req.header('authorization'), () => c.req.text()),
+  );
+  app.put('/api/v2/sfu/cf/:subpath{.+}', (c) =>
+    handleCfSfuProxy('PUT', c.req.param('subpath'), c.req.header('authorization'), () => c.req.text()),
+  );
   app.all('*', async (c) => {
     if (!deps.assetsFetcher || (c.req.method !== 'GET' && c.req.method !== 'HEAD'))
       return c.json({ error: 'Not found' }, 404);

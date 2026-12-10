@@ -22,6 +22,18 @@ const ReconnectClaimsSchema = z
 
 export type ReconnectClaims = z.infer<typeof ReconnectClaimsSchema>;
 
+const SpectatorSfuClaimsSchema = z
+  .object({
+    kind: z.literal('spectator-sfu'),
+    roomId: z.string().min(3).max(16),
+    pid: z.string().min(1).max(64),
+    attemptId: z.number().int().min(0),
+    exp: z.number().int().min(1),
+  })
+  .strict();
+
+export type SpectatorSfuClaims = z.infer<typeof SpectatorSfuClaimsSchema>;
+
 const UploadClaimsSchema = z
   .object({
     kind: z.literal('upload'),
@@ -142,6 +154,19 @@ export async function verifyReconnectToken(
   nowSec: number = Math.floor(Date.now() / 1000),
 ): Promise<ReconnectClaims | null> {
   return verifyAndParse(token, secret, ReconnectClaimsSchema, nowSec);
+}
+
+export async function issueSpectatorSfuToken(claims: SpectatorSfuClaims, secret: string): Promise<string> {
+  const checked = SpectatorSfuClaimsSchema.parse(claims);
+  return signPayload(JSON.stringify(checked), secret);
+}
+
+export async function verifySpectatorSfuToken(
+  token: string,
+  secret: string,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<SpectatorSfuClaims | null> {
+  return verifyAndParse(token, secret, SpectatorSfuClaimsSchema, nowSec);
 }
 
 export async function issueUploadToken(claims: UploadClaims, secret: string): Promise<string> {
