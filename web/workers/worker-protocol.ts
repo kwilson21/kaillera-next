@@ -72,6 +72,13 @@ export type WasmWorkerOutMessage =
       readonly confirmedFrame: number;
       readonly confirmedHash: number;
     }
+  | {
+      readonly kind: 'confirmed-hash';
+      readonly generation: number;
+      readonly attemptId: number;
+      readonly frame: number;
+      readonly hash: number;
+    }
   /** Non-fatal and throttled: first at 1000 ms of stall, then every 1000 ms. */
   | {
       readonly kind: 'stalled';

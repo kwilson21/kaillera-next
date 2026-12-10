@@ -65,6 +65,8 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
     sendLocalInput: (p) => post({ kind: 'local-input', generation: gen, ...p }),
     onStepped: drain,
     emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
+    emitConfirmedHash: (attemptId, frame, hash) =>
+      post({ kind: 'confirmed-hash', generation: gen, attemptId, frame, hash }),
     emitStalled: (waitingSlots, elapsedMs) => post({ kind: 'stalled', generation: gen, waitingSlots, elapsedMs }),
     emitStallCleared: () => post({ kind: 'stall-cleared', generation: gen }),
     fail: (code, message) => {
