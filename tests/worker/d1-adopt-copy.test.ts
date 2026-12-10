@@ -41,11 +41,15 @@ test('D4 D1 schema_migrations -> Drizzle adoption runbook succeeds on a full 000
   assert.equal(first.verifiedV1Migrations, 14);
   assert.equal(first.drizzleSeeded, true);
   assert.equal(first.expandApplied, true);
+  assert.equal(first.appliedCount, 2);
+  assert.deepEqual(first.appliedMigrations, ['0001_v2_expand.sql', '0002_v2_feedback.sql']);
 
   // Re-running adoption is strictly idempotent
   const second = runD1DrizzleAdoptionOnSqlite(db);
   assert.equal(second.drizzleSeeded, false);
   assert.equal(second.expandApplied, false);
+  assert.equal(second.appliedCount, 0);
+  assert.deepEqual(second.appliedMigrations, []);
 
   // Verify existing v1 rows survived AND new v2 tables exist
   const consentRow = db.prepare("SELECT contributor_id FROM training_consent WHERE receipt_hash = 'rh1'").get();
@@ -53,9 +57,27 @@ test('D4 D1 schema_migrations -> Drizzle adoption runbook succeeds on a full 000
 
   const v2Tables = db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('core_builds', 'krec_artifacts', 'r2_delete_queue', 'og_previews') ORDER BY name",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('core_builds', 'krec_artifacts', 'r2_delete_queue', 'og_previews', 'v2_feedback') ORDER BY name",
     )
     .all();
-  assert.equal(v2Tables.length, 4);
+  assert.equal(v2Tables.length, 5);
+  db.close();
+});
+
+test('D4 D1 Drizzle adoption rejects a SQLite copy missing any required 0001..0014 v1 migration', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE schema_migrations (
+      version TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+  const rec = db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)');
+  for (let i = 1; i <= 14; i += 1) {
+    if (i === 9) continue;
+    rec.run(String(i).padStart(4, '0'), `mig_${i}`);
+  }
+  assert.throws(() => runD1DrizzleAdoptionOnSqlite(db), /missing required v1 migration 0009/);
   db.close();
 });

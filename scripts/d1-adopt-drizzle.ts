@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,8 @@ export interface AdoptionReport {
   readonly drizzleSeeded: boolean;
   readonly expandApplied: boolean;
   readonly expandHash: string;
+  readonly appliedMigrations: readonly string[];
+  readonly appliedCount: number;
 }
 
 /**
@@ -34,7 +36,7 @@ export interface AdoptionReport {
  *
  * 1. Verifies all 14 existing production migrations (`0001..0014`, incl. consent `0009..0012`) are applied.
  * 2. Creates Drizzle's `__drizzle_migrations` tracking table and seeds the baseline without touching existing rows.
- * 3. Applies expand-only `worker/migrations/0001_v2_expand.sql` idempotently and records its SHA-256 hash.
+ * 3. Applies all `worker/migrations/*.sql` files (sorted) idempotently and records their SHA-256 hashes.
  */
 export function runD1DrizzleAdoptionOnSqlite(db: DatabaseSync): AdoptionReport {
   const versionRows = db.prepare('SELECT version FROM schema_migrations ORDER BY version').all();
@@ -63,15 +65,32 @@ export function runD1DrizzleAdoptionOnSqlite(db: DatabaseSync): AdoptionReport {
   const insertBaseline = db.prepare('INSERT OR IGNORE INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)');
   const baselineRes = insertBaseline.run(baselineHash, now);
 
-  const expandSql = readFileSync(resolve(ROOT, 'worker/migrations/0001_v2_expand.sql'), 'utf8');
-  const expandHash = createHash('sha256').update(expandSql).digest('hex');
-  const alreadyExpanded = db.prepare('SELECT 1 FROM __drizzle_migrations WHERE hash = ?').get(expandHash);
+  const migrationsDir = resolve(ROOT, 'worker/migrations');
+  const migrationFiles = readdirSync(migrationsDir)
+    .filter((file) => file.endsWith('.sql'))
+    .sort();
 
+  const checkMigration = db.prepare('SELECT 1 FROM __drizzle_migrations WHERE hash = ?');
+  const recordMigration = db.prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)');
+  const appliedMigrations: string[] = [];
+  let expandHash = '';
   let expandApplied = false;
-  if (!alreadyExpanded) {
-    db.exec(expandSql);
-    db.prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)').run(expandHash, Date.now());
-    expandApplied = true;
+
+  for (const file of migrationFiles) {
+    const migrationSql = readFileSync(resolve(migrationsDir, file), 'utf8');
+    const hash = createHash('sha256').update(migrationSql).digest('hex');
+    if (file === '0001_v2_expand.sql') {
+      expandHash = hash;
+    }
+    const existing = checkMigration.get(hash);
+    if (!existing) {
+      db.exec(migrationSql);
+      recordMigration.run(hash, Date.now());
+      appliedMigrations.push(file);
+      if (file === '0001_v2_expand.sql') {
+        expandApplied = true;
+      }
+    }
   }
 
   return {
@@ -79,5 +98,7 @@ export function runD1DrizzleAdoptionOnSqlite(db: DatabaseSync): AdoptionReport {
     drizzleSeeded: Number(baselineRes.changes) > 0,
     expandApplied,
     expandHash,
+    appliedMigrations,
+    appliedCount: appliedMigrations.length,
   };
 }
