@@ -433,11 +433,27 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
       {
         method: 'PUT',
         headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
-        body: JSON.stringify({ sessionDescription: { type: 'answer', sdp: 'v=0' } }),
+        body: JSON.stringify({
+          sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n' },
+        }),
       },
     );
     assert.equal(putRenegOk.status, 200);
     assert.equal(env.upstreamCalls.at(-1)?.method, 'PUT');
+    const sessionDirOk = await env.app.request(
+      `https://worker.test/api/v2/sfu/cf/sessions/${specSessJson.sessionId}/renegotiate`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${specGrant.token}` },
+        body: JSON.stringify({
+          sessionDescription: {
+            type: 'answer',
+            sdp: 'v=0\r\na=recvonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n',
+          },
+        }),
+      },
+    );
+    assert.equal(sessionDirOk.status, 200);
 
     // PUT on non-renegotiate paths is rejected 403 with 0 upstream calls (for both players and spectators).
     env.calls.length = 0;
@@ -496,6 +512,14 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
       for (const badSdpBody of [
         { sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n' } },
         { sessionDescription: { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n' } },
+        { sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' } },
+        {
+          sessionDescription: {
+            type: 'answer',
+            sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+          },
+        },
+        { sessionDescription: { type: 'answer', sdp: 'v=0' } },
         { sessionDescription: { type: 'pranswer', sdp: 'v=0' } },
         { sessionDescription: { type: 'answer', sdp: '   ' } },
         {},

@@ -3,7 +3,7 @@ import { CF_SESSION_ID_REGEX } from './room-do-storage.ts';
 const CF_SCOPED_SESSION_PATH_REGEX =
   /^sessions\/([A-Za-z0-9_-]{4,128})\/(?:datachannels\/(?:new|establish)|tracks\/new|renegotiate)$/;
 
-const SEND_DIRECTION_SDP_RE = /^a=(?:sendonly|sendrecv)\b/im;
+const SDP_DIRECTION_RE = /^a=(sendrecv|sendonly|recvonly|inactive)\s*$/i;
 
 export interface ExtractedRemoteSessions {
   readonly ok: boolean;
@@ -152,7 +152,45 @@ export interface SpectatorSdpValidation {
   readonly reason: string | null;
 }
 
-/** Validate spectator `/renegotiate` payload: valid `offer`/`answer` SDP with zero send-capable direction lines. */
+type SdpDirection = 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive';
+
+function hasOnlyReadOnlyMediaSections(sdp: string): boolean {
+  let sessionDir: SdpDirection = 'sendrecv';
+  let inMedia = false;
+  let mediaCount = 0;
+  let mediaDir: SdpDirection | null = null;
+  const finishMedia = (): boolean => {
+    const effective = mediaDir ?? sessionDir;
+    return effective === 'recvonly' || effective === 'inactive';
+  };
+  for (const rawLine of sdp.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('m=')) {
+      if (inMedia && !finishMedia()) return false;
+      inMedia = true;
+      mediaCount += 1;
+      mediaDir = null;
+      continue;
+    }
+    const dirMatch = SDP_DIRECTION_RE.exec(line);
+    if (!dirMatch) continue;
+    const rawDir = (dirMatch[1] ?? '').toLowerCase();
+    const dir: SdpDirection =
+      rawDir === 'recvonly' || rawDir === 'inactive' || rawDir === 'sendonly' ? rawDir : 'sendrecv';
+    if (!inMedia) {
+      if (dir === 'sendonly' || dir === 'sendrecv') return false;
+      sessionDir = dir;
+    } else {
+      if (mediaDir !== null) return false;
+      mediaDir = dir;
+    }
+  }
+  if (inMedia && !finishMedia()) return false;
+  return mediaCount > 0;
+}
+
+/** Validate spectator `/renegotiate` payload: valid `offer`/`answer` SDP where every `m=` section resolves to `recvonly` or `inactive` (RFC 8866 §6.7). */
 export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpValidation {
   let parsed: unknown;
   try {
@@ -172,8 +210,8 @@ export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpV
   if ((sdType !== 'offer' && sdType !== 'answer') || typeof sdp !== 'string' || sdp.trim().length === 0) {
     return { ok: false, reason: 'Invalid SDP type or body for spectator renegotiate' };
   }
-  if (SEND_DIRECTION_SDP_RE.test(sdp)) {
-    return { ok: false, reason: 'Spectators cannot negotiate send-capable SDP' };
+  if (!hasOnlyReadOnlyMediaSections(sdp)) {
+    return { ok: false, reason: 'Spectators cannot negotiate send-capable or undirected SDP' };
   }
   return { ok: true, reason: null };
 }
