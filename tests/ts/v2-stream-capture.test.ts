@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  blitCrop,
+  directScaleDownBy,
+  planCanvasCapture,
+  startHostStreamCapture,
+  type BlitCanvas2dContextLike,
+  type BlitCanvasLike,
+  type CaptureCanvasLike,
+  type CaptureStreamLike,
+  type CaptureTrackLike,
+  type MediaSenderLike,
+} from '../../web/streaming/stream-capture.ts';
+
+interface FakeTrack extends CaptureTrackLike {
+  stopped: boolean;
+  requestFrameCount: number;
+  constraintsApplied: number;
+}
+
+function makeTrack(kind: 'video' | 'audio', initialState = 'live'): FakeTrack {
+  let state = initialState;
+  const track: FakeTrack = {
+    id: `${kind}-${Math.random().toString(16).slice(2)}`,
+    kind,
+    get readyState() {
+      return state;
+    },
+    enabled: true,
+    contentHint: '',
+    stopped: false,
+    requestFrameCount: 0,
+    constraintsApplied: 0,
+    requestFrame() {
+      track.requestFrameCount += 1;
+    },
+    async applyConstraints() {
+      track.constraintsApplied += 1;
+    },
+    stop() {
+      track.stopped = true;
+      state = 'ended';
+    },
+  };
+  return track;
+}
+
+function makeStream(initial: CaptureTrackLike[]): CaptureStreamLike & { readonly tracks: CaptureTrackLike[] } {
+  const tracks = [...initial];
+  return {
+    tracks,
+    getTracks: () => [...tracks],
+    getVideoTracks: () => tracks.filter((t) => t.kind === 'video'),
+    getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+    addTrack(track: CaptureTrackLike) {
+      if (!tracks.includes(track)) tracks.push(track);
+    },
+    removeTrack(track: CaptureTrackLike) {
+      const idx = tracks.indexOf(track);
+      if (idx >= 0) tracks.splice(idx, 1);
+    },
+  };
+}
+
+describe('Host stream capture + 2D blit fallback + serialized replaceTrack', () => {
+  it('captures directly at 60fps, serializes concurrent replaceTrack, and falls back to 2D blit on Safari or throw', async () => {
+    assert.equal(directScaleDownBy(1280, 960), 2);
+    assert.deepEqual(blitCrop(1280, 720), { sx: 160, sy: 0, sw: 960, sh: 720 });
+
+    const directTrack = makeTrack('video');
+    const srcCanvas: CaptureCanvasLike = {
+      width: 1280,
+      height: 960,
+      captureStream: () => makeStream([directTrack]),
+    };
+    const audioTrack = makeTrack('audio');
+    const videoReplaced: Array<CaptureTrackLike | null> = [];
+    const audioReplaced: Array<CaptureTrackLike | null> = [];
+    let releaseSlowReplace: () => void = () => {};
+    let slowFirst = true;
+
+    const videoSender: MediaSenderLike = {
+      track: directTrack,
+      replaceTrack: async (t) => {
+        if (slowFirst) {
+          slowFirst = false;
+          await new Promise<void>((resolve) => {
+            releaseSlowReplace = resolve;
+          });
+        }
+        videoReplaced.push(t);
+      },
+    };
+    const audioSender: MediaSenderLike = {
+      track: audioTrack,
+      replaceTrack: async (t) => {
+        audioReplaced.push(t);
+      },
+    };
+
+    const directCap = startHostStreamCapture({
+      sourceCanvas: srcCanvas,
+      audioTrack,
+      search: '',
+      userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+    });
+    assert.equal(directCap.getMode(), 'direct');
+    assert.equal(directCap.getScaleDownBy(), 2);
+    assert.equal(directTrack.contentHint, 'motion');
+    assert.equal(directTrack.constraintsApplied, 1);
+    assert.equal(directCap.getStream()?.getAudioTracks().length, 1);
+
+    directCap.bindVideoSender(videoSender);
+    directCap.bindAudioSender(audioSender);
+    const nextAudio = makeTrack('audio');
+    await directCap.setAudioTrack(nextAudio);
+    assert.deepEqual(audioReplaced, [nextAudio]);
+
+    // Concurrent replaceVideoSource: stale first call is superseded and serialized cleanly.
+    const staleCanvasTrack = makeTrack('video');
+    const latestCanvasTrack = makeTrack('video');
+    const firstReplace = directCap.replaceVideoSource({
+      width: 640,
+      height: 480,
+      captureStream: () => makeStream([staleCanvasTrack]),
+    });
+    const secondReplace = directCap.replaceVideoSource({
+      width: 640,
+      height: 480,
+      captureStream: () => makeStream([latestCanvasTrack]),
+    });
+    await new Promise((r) => setImmediate(r));
+    releaseSlowReplace();
+    await Promise.all([firstReplace, secondReplace]);
+    assert.equal(directTrack.stopped, true);
+    assert.equal(staleCanvasTrack.stopped, true);
+    assert.deepEqual(videoReplaced, [latestCanvasTrack]);
+
+    directCap.stop();
+    assert.equal(latestCanvasTrack.stopped, true);
+    assert.equal(nextAudio.stopped, false, 'external audio tee track is detached, not killed by video stop');
+
+    // Fallback: direct capture throws -> 2D blit loop runs and captures 640x480.
+    const drawCalls: Array<readonly number[]> = [];
+    const blitTrack = makeTrack('video');
+    const rafCbs = new Map<number, (nowMs: number) => void>();
+    let rafSeq = 0;
+    const blitCap = startHostStreamCapture({
+      sourceCanvas: {
+        width: 1280,
+        height: 720,
+        captureStream: () => {
+          throw new Error('OffscreenCanvas capture unsupported');
+        },
+      },
+      search: '',
+      userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+      createBlitCanvas: (): BlitCanvasLike => ({
+        width: 640,
+        height: 480,
+        getContext: (): BlitCanvas2dContextLike => ({
+          drawImage: (_img, sx, sy, sw, sh, dx, dy, dw, dh) => {
+            drawCalls.push([sx, sy, sw, sh, dx, dy, dw, dh]);
+          },
+        }),
+        captureStream: () => makeStream([blitTrack]),
+      }),
+      requestAnimationFrame: (cb) => {
+        const id = ++rafSeq;
+        rafCbs.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame: (id) => {
+        rafCbs.delete(id);
+      },
+      nowMs: () => 1000,
+    });
+    assert.equal(blitCap.getMode(), 'blit');
+    assert.equal(blitCap.getScaleDownBy(), 1);
+    assert.deepEqual(drawCalls[0], [160, 0, 960, 720, 0, 0, 640, 480]);
+    assert.equal(blitTrack.requestFrameCount, 1);
+    blitCap.stop();
+    assert.equal(rafCbs.size, 0, 'stop cancels pending rAF loop');
+    assert.equal(blitTrack.stopped, true);
+
+    const safariPlan = planCanvasCapture({
+      search: '',
+      stored: null,
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+      width: 640,
+      height: 480,
+    });
+    assert.equal(safariPlan.safari, true);
+    assert.equal(safariPlan.mode, 'blit');
+  });
+});
