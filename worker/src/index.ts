@@ -293,8 +293,12 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     method: 'POST' | 'PUT',
     subpath: string,
     authHeader: string | undefined,
+    clientIp: string,
     readBody: () => Promise<string>,
   ): Promise<Response> => {
+    if (!sfuCredentialLimiter.allowSfuProxy(clientIp, nowMs())) {
+      return Response.json({ error: 'SFU proxy rate-limited' }, { status: 429 });
+    }
     const raw = extractBearerToken(authHeader);
     const nowSec = Math.floor(nowMs() / 1000);
     const claims = raw
@@ -306,21 +310,27 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     if (method === 'PUT' && !/^sessions\/[A-Za-z0-9_-]{4,128}\/renegotiate$/.test(cleanSubpath)) {
       return Response.json({ error: 'Forbidden Cloudflare Realtime proxy path' }, { status: 403 });
     }
+    const isNewSession = cleanSubpath === 'sessions/new';
     const isSpectator = claims.kind === 'spectator-sfu';
     const member = await deps.rooms.verifyMember(
       claims.roomId,
       isSpectator
-        ? cleanSubpath === 'sessions/new'
+        ? isNewSession
           ? { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId, forNewSfuSession: true }
-          : { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId }
-        : cleanSubpath === 'sessions/new'
+          : { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId, forSfuProxy: true }
+        : isNewSession
           ? {
               pid: claims.pid,
               seatGeneration: claims.seatGeneration,
               tokenAttemptId: claims.attemptId,
               forNewSfuSession: true,
             }
-          : { pid: claims.pid, seatGeneration: claims.seatGeneration, tokenAttemptId: claims.attemptId },
+          : {
+              pid: claims.pid,
+              seatGeneration: claims.seatGeneration,
+              tokenAttemptId: claims.attemptId,
+              forSfuProxy: true,
+            },
     );
     if (!member.ok || member.slot === undefined) {
       return Response.json(
@@ -391,8 +401,15 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
           seatGeneration: ownerGen,
           attemptId: member.attemptId ?? claims.attemptId,
         });
-        if (!regRes.ok && regRes.rateLimited) {
-          return Response.json({ error: regRes.reason ?? 'SFU session allocation rate-limited' }, { status: 429 });
+        if (!regRes.ok) {
+          await deps.sfuBroker.closeCloudflareRealtimeSession(createdSessionId);
+          const fallbackMsg = regRes.rateLimited
+            ? 'SFU session allocation rate-limited'
+            : 'SFU session registration rejected';
+          return Response.json({ error: regRes.reason ?? fallbackMsg }, { status: regRes.rateLimited ? 429 : 409 });
+        }
+        if (regRes.evictedSessionIds && regRes.evictedSessionIds.length > 0) {
+          await deps.sfuBroker.closeCloudflareRealtimeSessions(regRes.evictedSessionIds);
         }
       }
       return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
@@ -401,10 +418,22 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   };
 
   app.post('/api/v2/sfu/cf/:subpath{.+}', (c) =>
-    handleCfSfuProxy('POST', c.req.param('subpath'), c.req.header('authorization'), () => c.req.text()),
+    handleCfSfuProxy(
+      'POST',
+      c.req.param('subpath'),
+      c.req.header('authorization'),
+      extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for')),
+      () => c.req.text(),
+    ),
   );
   app.put('/api/v2/sfu/cf/:subpath{.+}', (c) =>
-    handleCfSfuProxy('PUT', c.req.param('subpath'), c.req.header('authorization'), () => c.req.text()),
+    handleCfSfuProxy(
+      'PUT',
+      c.req.param('subpath'),
+      c.req.header('authorization'),
+      extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for')),
+      () => c.req.text(),
+    ),
   );
   app.all('*', async (c) => {
     if (!deps.assetsFetcher || (c.req.method !== 'GET' && c.req.method !== 'HEAD'))

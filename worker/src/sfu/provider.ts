@@ -72,11 +72,14 @@ export type SfuProviderIssuer = (
   expSec: number,
 ) => Promise<SfuProviderIssuerResult>;
 
+export type CfRealtimeSessionCloser = (sessionId: string, trackMids: readonly string[]) => Promise<void> | void;
+
 export interface SfuBrokerConfig {
   readonly primaryProvider?: SfuProviderKind;
   readonly cfRealtimeEndpoint: string;
   readonly cfRealtimeAppId?: string;
   readonly cfRealtimeApiToken?: string;
+  readonly cfRealtimeSessionCloser?: CfRealtimeSessionCloser | undefined;
   readonly livekitEndpoint?: string;
   readonly livekitApiKey?: string;
   readonly livekitApiSecret?: string;
@@ -165,6 +168,29 @@ const CfRealtimeSessionResponseSchema = z.object({
   sessionId: z.string().min(1).optional(),
 });
 
+const MAX_TRACKED_SFU_SESSIONS = 512;
+const MAX_TRACKED_MIDS_PER_SESSION = 32;
+const MAX_CLOSE_BATCH = 32;
+const CLOSE_TIMEOUT_MS = 5_000;
+
+export function extractCfTrackMids(bodyText: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return [];
+  }
+  if (typeof parsed !== 'object' || parsed === null || !('tracks' in parsed) || !Array.isArray(parsed.tracks))
+    return [];
+  const mids: string[] = [];
+  for (const item of parsed.tracks) {
+    if (typeof item !== 'object' || item === null || !('mid' in item)) continue;
+    if (typeof item.mid === 'string' && item.mid.trim().length > 0 && item.mid.length <= 64) mids.push(item.mid.trim());
+    if (mids.length >= MAX_TRACKED_MIDS_PER_SESSION) break;
+  }
+  return mids;
+}
+
 /**
  * Scoped SFU credential broker (ADR v3.1 D7, D8):
  * - Primary: Cloudflare Realtime SFU (calls real API using CF_REALTIME_APP_ID + CF_REALTIME_API_TOKEN)
@@ -184,8 +210,11 @@ export class SfuCredentialBroker {
   private readonly nowSecFn: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly cfRealtimeIssuer: SfuProviderIssuer | null;
+  private readonly cfRealtimeSessionCloser: CfRealtimeSessionCloser | null;
   private readonly livekitIssuer: SfuProviderIssuer | null;
   private readonly turnBroker: TurnCredentialBroker | null;
+  private readonly trackedSessionMids = new Map<string, Set<string>>();
+  private readonly closedSessions = new Set<string>();
 
   constructor(cfg: SfuBrokerConfig) {
     this.primaryProvider = cfg.primaryProvider ?? 'cloudflare-realtime';
@@ -201,6 +230,7 @@ export class SfuCredentialBroker {
     this.nowSecFn = cfg.nowSec ?? (() => Math.floor(Date.now() / 1000));
     this.fetchFn = cfg.fetchFn ?? ((input, init) => fetch(input, init));
     this.cfRealtimeIssuer = cfg.cfRealtimeIssuer ?? null;
+    this.cfRealtimeSessionCloser = cfg.cfRealtimeSessionCloser ?? null;
     this.livekitIssuer = cfg.livekitIssuer ?? null;
     const hasIceConfig = Boolean((cfg.cfTurnKeyId && cfg.cfTurnApiToken) || (cfg.stunUrls && cfg.stunUrls.length > 0));
     this.turnBroker =
@@ -314,11 +344,7 @@ export class SfuCredentialBroker {
     if (!allowed) {
       return Response.json({ error: 'Forbidden Cloudflare Realtime proxy path' }, { status: 403 });
     }
-    const trimmed = this.cfRealtimeEndpoint.replace(/\/+$/, '');
-    const appBase =
-      trimmed.endsWith(`/apps/${this.cfRealtimeAppId}`) || /\/apps\/[^/]+$/.test(trimmed)
-        ? trimmed
-        : `${trimmed}/apps/${this.cfRealtimeAppId}`;
+    const appBase = this.getCfRealtimeAppBase();
     const trimmedBody = bodyText.trim();
     const isNoBodySessionNew = clean === 'sessions/new' && (trimmedBody.length === 0 || trimmedBody === '{}');
     const method = clean.endsWith('/renegotiate') ? 'PUT' : 'POST';
@@ -334,10 +360,87 @@ export class SfuCredentialBroker {
         };
     const upstream = await this.fetchFn(`${appBase}/${clean}`, init);
     const text = await upstream.text();
+    const tracksMatch = upstream.ok ? /^sessions\/([A-Za-z0-9_-]{4,128})\/tracks\/new$/.exec(clean) : null;
+    if (tracksMatch?.[1]) this.recordTrackedMids(tracksMatch[1], extractCfTrackMids(text));
     return new Response(text, {
       status: upstream.status,
       headers: { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' },
     });
+  }
+
+  getTrackedTrackMids(sessionId: string): readonly string[] {
+    return [...(this.trackedSessionMids.get(sessionId) ?? [])];
+  }
+
+  /** Best-effort bounded upstream teardown for an evicted/rejected Cloudflare Realtime SFU session. */
+  async closeCloudflareRealtimeSession(sessionId: string, explicitMids: readonly string[] = []): Promise<void> {
+    if (!sessionId || this.closedSessions.has(sessionId)) return;
+    if (this.closedSessions.size >= MAX_TRACKED_SFU_SESSIONS) {
+      const oldest = this.closedSessions.keys().next().value;
+      if (oldest !== undefined) this.closedSessions.delete(oldest);
+    }
+    this.closedSessions.add(sessionId);
+
+    const merged = new Set<string>(this.trackedSessionMids.get(sessionId) ?? []);
+    this.trackedSessionMids.delete(sessionId);
+    for (const mid of explicitMids) {
+      if (merged.size >= MAX_TRACKED_MIDS_PER_SESSION) break;
+      if (mid.trim()) merged.add(mid.trim());
+    }
+    const mids = [...merged];
+    if (this.cfRealtimeSessionCloser) {
+      try {
+        await this.cfRealtimeSessionCloser(sessionId, mids);
+      } catch {
+        // Best-effort closer must never fail caller flow.
+      }
+      return;
+    }
+    if (!this.cfRealtimeAppId || !this.cfRealtimeApiToken || mids.length === 0) return;
+
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), CLOSE_TIMEOUT_MS);
+    try {
+      await this.fetchFn(`${this.getCfRealtimeAppBase()}/sessions/${encodeURIComponent(sessionId)}/tracks/close`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${this.cfRealtimeApiToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tracks: mids.map((mid) => ({ mid })), force: true }),
+        signal: controller.signal,
+      });
+    } catch {
+      // Best-effort upstream cleanup.
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  }
+
+  async closeCloudflareRealtimeSessions(sessionIds: readonly string[]): Promise<void> {
+    if (sessionIds.length === 0) return;
+    await Promise.allSettled(sessionIds.slice(0, MAX_CLOSE_BATCH).map((id) => this.closeCloudflareRealtimeSession(id)));
+  }
+
+  private getCfRealtimeAppBase(): string {
+    const trimmed = this.cfRealtimeEndpoint.replace(/\/+$/, '');
+    if (!this.cfRealtimeAppId) return trimmed;
+    return trimmed.endsWith(`/apps/${this.cfRealtimeAppId}`) || /\/apps\/[^/]+$/.test(trimmed)
+      ? trimmed
+      : `${trimmed}/apps/${this.cfRealtimeAppId}`;
+  }
+
+  private recordTrackedMids(sessionId: string, mids: readonly string[]): void {
+    if (mids.length === 0) return;
+    const existing = this.trackedSessionMids.get(sessionId);
+    if (existing) this.trackedSessionMids.delete(sessionId);
+    else if (this.trackedSessionMids.size >= MAX_TRACKED_SFU_SESSIONS) {
+      const oldest = this.trackedSessionMids.keys().next().value;
+      if (oldest !== undefined) this.trackedSessionMids.delete(oldest);
+    }
+    const set = existing ?? new Set<string>();
+    for (const mid of mids) {
+      if (set.size >= MAX_TRACKED_MIDS_PER_SESSION) break;
+      set.add(mid);
+    }
+    this.trackedSessionMids.set(sessionId, set);
   }
 
   private async issueLiveKit(

@@ -7,9 +7,13 @@ import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomResult } from './lobby-view-store.ts';
 import {
+  buildAttemptStartedOutcome,
   buildJoinedOutcome,
+  buildLeftOutcome,
+  buildSealReportOutcome,
   collectUnbroadcastedSealRequests,
   collectWakeBroadcasts,
+  evaluateMatchResult,
   evaluateRoomMember,
   evaluateRtcSignalRelay,
   evaluateUploadScope,
@@ -49,8 +53,10 @@ import {
   attachSfuPeers,
   clearSfuSessions,
   disconnectSpectator,
+  pruneOrphanedSfuSessions,
   registerSfuSession,
   verifySfuSessionOwner,
+  type SfuSessionsEvictedHook,
 } from './room-sfu-sessions.ts';
 
 export { LOBBY_HEARTBEAT_INTERVAL_MS, RoomAlreadyExistsError };
@@ -66,6 +72,7 @@ export class RoomDOController {
   private readonly reconnectTokenTtlSec: number;
   private readonly mutantIgnoreConnectionId: boolean;
   private readonly onBroadcast: ((event: RoomBroadcastEvent) => void) | null;
+  private readonly onSfuSessionsEvicted: SfuSessionsEvictedHook | null;
 
   private room: RoomDomain | null = null;
   private roomName = '';
@@ -87,6 +94,7 @@ export class RoomDOController {
     this.reconnectTokenTtlSec = opts.reconnectTokenTtlSec ?? 3600;
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
     this.onBroadcast = opts.onBroadcast ?? null;
+    this.onSfuSessionsEvicted = opts.onSfuSessionsEvicted ?? null;
   }
 
   private viewOf(room: RoomDomain): RoomView {
@@ -166,7 +174,7 @@ export class RoomDOController {
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.attachments.clear();
     this.activeSealBroadcasted.clear();
-    clearSfuSessions(this.sfuSessions, this.sfuSessionRateLog, this.sql);
+    clearSfuSessions(this.sfuSessions, this.sfuSessionRateLog, this.sql, this.onSfuSessionsEvicted);
     await this.commitAndPublish(nowMs, false);
     return this.viewOf(domain);
   }
@@ -199,7 +207,14 @@ export class RoomDOController {
   ): Promise<RegisterSfuSessionResult> {
     this.ensureInitialized();
     if (!this.room || this.room.state === 'closed') return { ok: false, changed: false, rateLimited: false };
-    const res = registerSfuSession(this.sfuSessions, this.sfuSessionRateLog, this.sql, input, nowMs);
+    const res = registerSfuSession(
+      this.sfuSessions,
+      this.sfuSessionRateLog,
+      this.sql,
+      input,
+      nowMs,
+      this.onSfuSessionsEvicted,
+    );
     if (!res.ok || !res.changed || input.slot < 0) return res;
     this.room.roomVersion += 1;
     if (this.sql) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
@@ -243,12 +258,7 @@ export class RoomDOController {
 
     if (msg.type === 'leave') {
       const closed = await this.handleSocketClose(connectionId, nowMs);
-      return {
-        ok: true,
-        error: null,
-        reply: { type: 'left', ignoredStale: closed.ignoredStale },
-        broadcasts: [...wakeBroadcasts, ...closed.broadcasts],
-      };
+      return buildLeftOutcome(closed.ignoredStale, closed.broadcasts, wakeBroadcasts);
     }
 
     if (msg.type === 'rtc-signal') return evaluateRtcSignalRelay(room, att, msg, wakeBroadcasts);
@@ -261,13 +271,7 @@ export class RoomDOController {
       if (!started.ok) return this.err('START_REJECTED', started.reason ?? 'Cannot start attempt', wakeBroadcasts);
       this.activeSealBroadcasted.clear();
       await this.commitAndPublish(nowMs, false);
-      const view = this.viewOf(room);
-      return {
-        ok: true,
-        error: null,
-        reply: { type: 'attempt-started', attemptId: started.attemptId, view },
-        broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
-      };
+      return buildAttemptStartedOutcome(started.attemptId, this.viewOf(room), wakeBroadcasts);
     }
 
     if (msg.type === 'seal-report') {
@@ -284,44 +288,11 @@ export class RoomDOController {
       if (this.sql) {
         persistSealReportRow(this.sql, msg.attemptId, msg.departedSlot, att.slot, msg.highestContiguousFrame, nowMs);
       }
-      const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
-      if (finalized !== null) {
-        await this.commitAndPublish(nowMs, false);
-        const view = this.viewOf(room);
-        broadcasts.push(
-          { type: 'seal-finalized', attemptId: msg.attemptId, departedSlot: msg.departedSlot, sealFrame: finalized },
-          { type: 'room-view', view },
-        );
-      }
-      return {
-        ok: true,
-        error: null,
-        reply: {
-          type: 'seal-report-ack',
-          attemptId: msg.attemptId,
-          departedSlot: msg.departedSlot,
-          finalizedSealFrame: finalized,
-        },
-        broadcasts,
-      };
+      if (finalized !== null) await this.commitAndPublish(nowMs, false);
+      return buildSealReportOutcome(msg, finalized, finalized !== null ? this.viewOf(room) : null, wakeBroadcasts);
     }
 
-    if (msg.type === 'match-result') {
-      if (!att || !att.joined || att.role !== 'player' || att.slot === null) {
-        return this.err('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
-      }
-      const settlement = room.reportMatchResult(msg.attemptId, att.slot, msg.winnerSlot);
-      const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
-      if (settlement.status === 'settled' || settlement.status === 'unconfirmed-conflict') {
-        broadcasts.push({
-          type: 'match-result-settled',
-          attemptId: settlement.attemptId,
-          status: settlement.status,
-          winnerSlot: settlement.winnerSlot,
-        });
-      }
-      return { ok: true, error: null, reply: { type: 'match-result-status', settlement }, broadcasts };
-    }
+    if (msg.type === 'match-result') return evaluateMatchResult(room, att, msg, wakeBroadcasts);
 
     return { ok: true, error: null, reply: { type: 'room-view', view: this.viewOf(room) }, broadcasts: wakeBroadcasts };
   }
@@ -407,9 +378,16 @@ export class RoomDOController {
     }
 
     if (att.role === 'spectator') {
-      if (!disconnectSpectator(this.room, this.sfuSessions, this.sfuSessionRateLog, this.sql, att.pid, connectionId)) {
-        return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
-      }
+      const ok = disconnectSpectator(
+        this.room,
+        this.sfuSessions,
+        this.sfuSessionRateLog,
+        this.sql,
+        att.pid,
+        connectionId,
+        this.onSfuSessionsEvicted,
+      );
+      if (!ok) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
       await this.commitAndPublish(nowMs, false);
       const view = this.viewOf(this.room);
       return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };
@@ -429,6 +407,7 @@ export class RoomDOController {
 
     const prevVersion = this.room.roomVersion;
     const sweep = this.room.sweepDeadlines(nowMs);
+    pruneOrphanedSfuSessions(this.room, this.sfuSessions, this.sql, this.onSfuSessionsEvicted);
     const sealRequests = collectUnbroadcastedSealRequests(this.room, this.activeSealBroadcasted);
 
     const connectedCount =

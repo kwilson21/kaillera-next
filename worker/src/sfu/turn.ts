@@ -13,6 +13,7 @@ export const DEFAULT_TURN_CACHE_MAX_TTL_SEC = 300;
 export const MAX_TURN_CACHE_ENTRIES = 256;
 export const MAX_ICE_SERVERS = 8;
 export const SFU_CREDENTIAL_IP_MAX_PER_WINDOW = 12;
+export const SFU_PROXY_IP_MAX_PER_WINDOW = 60;
 export const TURN_MINT_IP_MAX_PER_WINDOW = 4;
 export const TURN_LIMITER_WINDOW_MS = 60_000;
 export const MAX_LIMITER_IPS = 512;
@@ -42,10 +43,11 @@ export interface TurnBrokerConfig {
   readonly ipLimiter?: SfuCredentialLimiter | undefined;
 }
 
-/** Bounded per-IP sliding-window limiter for SFU credentials and metered TURN mints. */
+/** Bounded per-IP sliding-window limiter for SFU credentials, SFU proxy calls, and metered TURN mints. */
 export class SfuCredentialLimiter {
   private readonly credentialLog = new Map<string, number[]>();
   private readonly turnLog = new Map<string, number[]>();
+  private readonly proxyLog = new Map<string, number[]>();
 
   allowCredentialRequest(ip: string, nowMs: number = Date.now()): boolean {
     return this.recordAttempt(this.credentialLog, ip, SFU_CREDENTIAL_IP_MAX_PER_WINDOW, nowMs);
@@ -55,9 +57,14 @@ export class SfuCredentialLimiter {
     return this.recordAttempt(this.turnLog, ip, TURN_MINT_IP_MAX_PER_WINDOW, nowMs);
   }
 
+  allowSfuProxy(ip: string, nowMs: number = Date.now()): boolean {
+    return this.recordAttempt(this.proxyLog, ip, SFU_PROXY_IP_MAX_PER_WINDOW, nowMs);
+  }
+
   reset(): void {
     this.credentialLog.clear();
     this.turnLog.clear();
+    this.proxyLog.clear();
   }
 
   private recordAttempt(map: Map<string, number[]>, ip: string, max: number, nowMs: number): boolean {
