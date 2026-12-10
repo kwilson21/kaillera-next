@@ -339,12 +339,15 @@ export class RomTransferCoordinator {
   }
 
   acceptOffer(offer: RomOfferMeta): ReceiverStep {
+    const prevId = this.activeTransferId;
     if (!isRomSizeWithinLimit(offer.size)) {
+      if (prevId) this.transfers.cancelReceive(prevId, 'error', false);
       this.acceptedOffer = false;
       this.activeTransferId = null;
       this.activeOffer = null;
       return this.commitStep({ state: IDLE, next: 'abandoned', reason: 'tooLarge' });
     }
+    if (prevId && prevId !== offer.transferId) this.transfers.cancelReceive(prevId, 'error', false);
     this.acceptedOffer = true;
     this.activeTransferId = offer.transferId;
     this.activeOffer = offer;
@@ -356,6 +359,7 @@ export class RomTransferCoordinator {
       name: offer.name,
     });
     if (headerStep.next === 'abandoned') {
+      this.transfers.cancelReceive(offer.transferId, 'error', false);
       this.acceptedOffer = false;
       this.activeTransferId = null;
       this.activeOffer = null;
@@ -437,13 +441,16 @@ export class RomTransferCoordinator {
       if (event.reason === 'rom-changed' || event.reason === 'attempt-closed') {
         this.resetReceiver();
       } else {
-        this.applyReceiverEvent({ kind: 'closed' });
+        this.applyReceiverEvent({ kind: this.receiver.phase === 'resuming' ? 'resume-timed-out' : 'closed' });
       }
     }
   }
 
   applyReceiverEvent(event: ReceiverEvent): ReceiverStep {
     const step = receiverStep(this.receiver, event);
+    if ((event.kind === 'backoff-elapsed' || event.kind === 'sharing-on') && step.next === 'ask' && this.activeOffer) {
+      this.rearmExpectedReceive(this.activeOffer);
+    }
     return this.commitStep(step);
   }
 

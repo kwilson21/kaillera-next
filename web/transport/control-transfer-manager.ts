@@ -158,10 +158,10 @@ export class ControlTransferManager {
       completedAtMs: null,
       sentEmitted: false,
     };
-    this.senders.set(id, rec);
     if (opts.initialOffset !== undefined && opts.initialOffset > 0) {
       sender.rewindToOffset(opts.initialOffset);
     }
+    this.senders.set(id, rec);
     return this.pumpOne(id, rec, this.nowMsFn());
   }
 
