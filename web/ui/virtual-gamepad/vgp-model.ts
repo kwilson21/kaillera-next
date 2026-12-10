@@ -435,6 +435,7 @@ export class VgpModel {
 
   enterDesignMode(orientation?: VgpOrientation): void {
     if (this.isSpectator) return;
+    if (this.design.active) return orientation ? this.setOrientation(orientation) : undefined;
     const prev = this.canEmitGameplayInput();
     this.designRollbackSnapshot = this.layout;
     this.design = {

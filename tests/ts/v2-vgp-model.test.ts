@@ -127,6 +127,16 @@ test('vgp-model rolls back unsaved Design Mode edits when transitioning to spect
   model.updateGroupLayout('landscape', 'dpad', { x: -0.5, scale: 0.85 });
   assert.equal(model.getSnapshot().layout.portrait.ab.x, 0.75);
 
+  // Repeated enterDesignMode() while active preserves the original rollback snapshot and dirty flag.
+  model.enterDesignMode('landscape');
+  assert.equal(model.getSnapshot().design.orientation, 'landscape');
+  assert.equal(model.getSnapshot().design.dirty, true);
+  model.exitDesignMode(false);
+  assert.deepEqual(model.getSnapshot().layout, createDefaultVgpLayout());
+  assert.deepEqual(loadVgpLayout(storage), createDefaultVgpLayout());
+
+  model.enterDesignMode('portrait');
+  model.updateGroupLayout('portrait', 'ab', { x: 0.75, y: -0.5, scale: 1.2 });
   model.setSpectator(true);
   const snap = model.getSnapshot();
   assert.equal(snap.design.active, false);
