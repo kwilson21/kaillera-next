@@ -1,3 +1,4 @@
+import { SfuCredentialBroker } from '../sfu/provider.ts';
 import {
   buildRoomControllerOptions,
   type DurableObjectNamespaceLike,
@@ -9,6 +10,9 @@ import { RoomDOController } from './room-do.ts';
 export interface RoomDoEnv {
   readonly TOKEN_SIGNING_SECRET?: string;
   readonly LOBBY_DO?: DurableObjectNamespaceLike;
+  readonly CF_REALTIME_ENDPOINT?: string;
+  readonly CF_REALTIME_APP_ID?: string;
+  readonly CF_REALTIME_API_TOKEN?: string;
 }
 
 interface WebSocketPairLike {
@@ -49,12 +53,27 @@ export class RoomDO {
   constructor(state: RoomDurableObjectStateLike, env: RoomDoEnv) {
     this.state = state;
     const opts = buildRoomControllerOptions(env.TOKEN_SIGNING_SECRET ?? '', state.storage, env.LOBBY_DO);
+    const sfuBroker =
+      env.CF_REALTIME_APP_ID && env.CF_REALTIME_API_TOKEN
+        ? new SfuCredentialBroker({
+            cfRealtimeEndpoint: env.CF_REALTIME_ENDPOINT ?? 'https://rtc.live.cloudflare.com/v1',
+            cfRealtimeAppId: env.CF_REALTIME_APP_ID,
+            cfRealtimeApiToken: env.CF_REALTIME_API_TOKEN,
+          })
+        : null;
     this.controller = new RoomDOController({
       ...opts,
       onBroadcast: (ev) => {
         const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
         this.broadcastRaw(sockets, JSON.stringify(ev));
       },
+      onSfuSessionsEvicted: sfuBroker
+        ? (evicted) => {
+            const task = sfuBroker.closeCloudflareRealtimeSessions(evicted);
+            this.state.waitUntil?.(task);
+            return task;
+          }
+        : undefined,
     });
     void state.blockConcurrencyWhile(async () => {
       this.controller.ensureInitialized();

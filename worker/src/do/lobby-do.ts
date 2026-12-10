@@ -19,6 +19,7 @@ export interface DurableObjectStorageLike {
 
 export interface DurableObjectStateLike {
   blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+  waitUntil?(promise: Promise<unknown>): void;
   readonly storage: DurableObjectStorageLike;
 }
 

@@ -4,7 +4,7 @@ import { RoomDomain } from '../domain/room-state.ts';
 import type { SealCollection } from '../domain/seal-frame.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
 import type { SfuSessionRecord } from './room-do-storage.ts';
-import { loadSfuSessionsSql } from './room-sfu-sessions.ts';
+import { loadSfuSessionMidsSql, loadSfuSessionsSql } from './room-sfu-sessions.ts';
 
 export interface HydratedRoomState {
   readonly room: RoomDomain;
@@ -12,6 +12,7 @@ export interface HydratedRoomState {
   readonly gameTitle: string;
   readonly lastLobbyPublishMs: number;
   readonly sfuSessions: Map<string, SfuSessionRecord>;
+  readonly sfuSessionMids: Map<string, string[]>;
 }
 
 function asString(value: SqlValue | undefined): string | null {
@@ -346,5 +347,6 @@ export function loadPersistedRoomState(
     gameTitle,
     lastLobbyPublishMs: updatedAtMs,
     sfuSessions: loadSfuSessionsSql(sql),
+    sfuSessionMids: loadSfuSessionMidsSql(sql),
   };
 }

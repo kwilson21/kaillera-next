@@ -32,6 +32,8 @@ import {
   persistSealReportRow,
   type AllocateRoomInput,
   type LobbyPublisher,
+  type RecordSfuSessionMidsInput,
+  type RecordSfuSessionMidsResult,
   type RegisterSfuSessionInput,
   type RegisterSfuSessionResult,
   type RoomAlarmOutcome,
@@ -54,6 +56,7 @@ import {
   clearSfuSessions,
   disconnectSpectator,
   pruneOrphanedSfuSessions,
+  recordSfuSessionMids,
   registerSfuSession,
   verifySfuSessionOwner,
   type SfuSessionsEvictedHook,
@@ -84,6 +87,7 @@ export class RoomDOController {
   private readonly activeSealBroadcasted = new Set<string>();
   private readonly sfuSessionRateLog = new Map<number | string, number[]>();
   private sfuSessions = new Map<string, SfuSessionRecord>();
+  private sfuSessionMids = new Map<string, string[]>();
 
   constructor(opts: RoomDOControllerOptions) {
     this.tokenSigningSecret = opts.tokenSigningSecret;
@@ -117,6 +121,7 @@ export class RoomDOController {
     this.gameTitle = loaded.gameTitle;
     this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
     this.sfuSessions = loaded.sfuSessions;
+    this.sfuSessionMids = loaded.sfuSessionMids;
     seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
   }
 
@@ -174,7 +179,13 @@ export class RoomDOController {
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.attachments.clear();
     this.activeSealBroadcasted.clear();
-    clearSfuSessions(this.sfuSessions, this.sfuSessionRateLog, this.sql, this.onSfuSessionsEvicted);
+    clearSfuSessions(
+      this.sfuSessions,
+      this.sfuSessionRateLog,
+      this.sql,
+      this.sfuSessionMids,
+      this.onSfuSessionsEvicted,
+    );
     await this.commitAndPublish(nowMs, false);
     return this.viewOf(domain);
   }
@@ -213,6 +224,7 @@ export class RoomDOController {
       this.sql,
       input,
       nowMs,
+      this.sfuSessionMids,
       this.onSfuSessionsEvicted,
     );
     if (!res.ok || !res.changed || input.slot < 0) return res;
@@ -220,6 +232,11 @@ export class RoomDOController {
     if (this.sql) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
     this.onBroadcast?.({ type: 'room-view', view: this.viewOf(this.room) });
     return res;
+  }
+
+  async recordSfuSessionMids(input: RecordSfuSessionMidsInput): Promise<RecordSfuSessionMidsResult> {
+    this.ensureInitialized();
+    return recordSfuSessionMids(this.room, this.sfuSessions, this.sfuSessionMids, this.sql, input);
   }
 
   async verifySfuSessionOwner(
@@ -385,6 +402,7 @@ export class RoomDOController {
         this.sql,
         att.pid,
         connectionId,
+        this.sfuSessionMids,
         this.onSfuSessionsEvicted,
       );
       if (!ok) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
@@ -407,7 +425,7 @@ export class RoomDOController {
 
     const prevVersion = this.room.roomVersion;
     const sweep = this.room.sweepDeadlines(nowMs);
-    pruneOrphanedSfuSessions(this.room, this.sfuSessions, this.sql, this.onSfuSessionsEvicted);
+    pruneOrphanedSfuSessions(this.room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted);
     const sealRequests = collectUnbroadcastedSealRequests(this.room, this.activeSealBroadcasted);
 
     const connectedCount =

@@ -142,6 +142,24 @@ export interface VerifyMemberResult {
   readonly turnEligible?: boolean | undefined;
 }
 
+export interface EvictedSfuSession {
+  readonly sessionId: string;
+  readonly mids: readonly string[];
+}
+
+export interface RecordSfuSessionMidsInput {
+  readonly sessionId: string;
+  readonly pid: string;
+  readonly slot: number;
+  readonly seatGeneration: number;
+  readonly mids: readonly string[];
+}
+
+export interface RecordSfuSessionMidsResult {
+  readonly ok: boolean;
+  readonly reason?: string | null | undefined;
+}
+
 export interface RoomDOControllerOptions {
   readonly tokenSigningSecret: string;
   readonly sql?: PortableSqlStorage;
@@ -150,7 +168,7 @@ export interface RoomDOControllerOptions {
   readonly nowMs?: () => number;
   readonly reconnectTokenTtlSec?: number;
   readonly onBroadcast?: ((event: RoomBroadcastEvent) => void) | undefined;
-  readonly onSfuSessionsEvicted?: ((sessionIds: readonly string[]) => void | Promise<void>) | undefined;
+  readonly onSfuSessionsEvicted?: ((sessions: readonly EvictedSfuSession[]) => void | Promise<void>) | undefined;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -177,7 +195,7 @@ export interface RegisterSfuSessionResult {
   readonly changed: boolean;
   readonly rateLimited: boolean;
   readonly reason?: string | null | undefined;
-  readonly evictedSessionIds?: readonly string[] | undefined;
+  readonly evictedSessions?: readonly EvictedSfuSession[] | undefined;
 }
 
 export interface VerifySfuSessionInput {
@@ -282,12 +300,32 @@ export const VerifySfuSessionResponseSchema = z.object({
   reason: z.string().nullable().optional(),
 });
 
+export const EvictedSfuSessionSchema = z.object({
+  sessionId: z.string(),
+  mids: z.array(z.string()),
+});
+
+export const RecordSfuSessionMidsSchema = z
+  .object({
+    sessionId: z.string().regex(CF_SESSION_ID_REGEX),
+    pid: z.string().min(1).max(64),
+    slot: z.number().int().min(-1).max(3),
+    seatGeneration: z.number().int().min(0),
+    mids: z.array(z.string().min(1).max(64)).max(32),
+  })
+  .strict();
+
+export const RecordSfuSessionMidsResponseSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable().optional(),
+});
+
 export const RegisterSfuSessionResponseSchema = z.object({
   ok: z.boolean(),
   changed: z.boolean().optional(),
   rateLimited: z.boolean().optional(),
   reason: z.string().nullable().optional(),
-  evictedSessionIds: z.array(z.string()).optional(),
+  evictedSessions: z.array(EvictedSfuSessionSchema).optional(),
 });
 
 interface MutableUploadScopeRes {
@@ -345,15 +383,9 @@ export function buildRoomControllerOptions(
   lobbyNs?: DurableObjectNamespaceLike,
 ): RoomDOControllerOptions {
   const lobby = lobbyNs ? createNamespaceLobbyPublisher(lobbyNs) : undefined;
-  if (storage.sql && lobby) {
-    return { tokenSigningSecret, storage, sql: storage.sql, lobby };
-  }
-  if (storage.sql) {
-    return { tokenSigningSecret, storage, sql: storage.sql };
-  }
-  if (lobby) {
-    return { tokenSigningSecret, storage, lobby };
-  }
+  if (storage.sql && lobby) return { tokenSigningSecret, storage, sql: storage.sql, lobby };
+  if (storage.sql) return { tokenSigningSecret, storage, sql: storage.sql };
+  if (lobby) return { tokenSigningSecret, storage, lobby };
   return { tokenSigningSecret, storage };
 }
 
@@ -432,13 +464,9 @@ export function computeNextRoomAlarmMs(
   const consider = (ts: number) => {
     if (earliest === null || ts < earliest) earliest = ts;
   };
-
   for (const col of room.activeSeals.values()) {
-    if (col.finalizedSealFrame === null) {
-      consider(col.deadlineAtMs);
-    }
+    if (col.finalizedSealFrame === null) consider(col.deadlineAtMs);
   }
-
   const graceMs = DISCONNECT_GRACE_S * 1000;
   for (const seat of room.seats) {
     if (
@@ -450,13 +478,10 @@ export function computeNextRoomAlarmMs(
       consider(seat.disconnectedAtMs + graceMs);
     }
   }
-
   if (room.state === 'lobby' && room.ownerDisconnectedAtMs !== null) {
     const ownerDeadline = room.ownerDisconnectedAtMs + LOBBY_OWNER_GRACE_S * 1000;
     const hasConnectedSuccessor = room.seats.some((s) => s.pid !== null && s.connected);
-    if (ownerDeadline > nowMs || hasConnectedSuccessor) {
-      consider(ownerDeadline);
-    }
+    if (ownerDeadline > nowMs || hasConnectedSuccessor) consider(ownerDeadline);
   }
 
   const connectedCount = room.seats.filter((s) => s.pid !== null && s.connected).length + room.spectators.size;

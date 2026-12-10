@@ -6,11 +6,13 @@ import {
   SfuProviderSchema,
   type RoomView,
 } from '../../../shared/protocol/room-schemas.ts';
-import type { R2BucketLike } from '../cron/cf-adapters.ts';
+import type { R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
 import type { LobbyDOController } from '../do/lobby-do.ts';
 import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
 import type {
   AllocateRoomInput,
+  RecordSfuSessionMidsInput,
+  RecordSfuSessionMidsResult,
   RegisterSfuSessionInput,
   RegisterSfuSessionResult,
   UploadScopeCheck,
@@ -89,6 +91,7 @@ export interface RoomDirectoryAdapter {
   validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
   registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult>;
+  recordSfuSessionMids(roomId: string, input: RecordSfuSessionMidsInput): Promise<RecordSfuSessionMidsResult>;
   verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult>;
   upgradeWebSocket(roomId: string, request: Request): Promise<Response>;
 }
@@ -122,6 +125,52 @@ export interface InMemoryR2StoredObject {
 
 export interface InMemoryR2Bucket extends R2BucketLike {
   readonly objects: Map<string, InMemoryR2StoredObject>;
+}
+
+interface MutableR2StoredObject {
+  bytes: Uint8Array;
+  uploadedAtMs: number;
+  contentType?: string;
+  customMetadata?: Record<string, string>;
+}
+
+export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): InMemoryR2Bucket {
+  const objects = new Map<string, InMemoryR2StoredObject>();
+  return {
+    objects,
+    async get(key: string): Promise<R2ObjectLike | null> {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        uploaded: new Date(entry.uploadedAtMs),
+        size: entry.bytes.byteLength,
+        text: async () => new TextDecoder().decode(entry.bytes),
+        arrayBuffer: async () => new Uint8Array(entry.bytes).buffer,
+      };
+    },
+    async put(key: string, value: string | Uint8Array | ArrayBuffer, options?: R2PutOptionsLike): Promise<void> {
+      const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
+      const record: MutableR2StoredObject = { bytes, uploadedAtMs: nowMs() };
+      if (options?.httpMetadata?.contentType) record.contentType = options.httpMetadata.contentType;
+      if (options?.customMetadata) record.customMetadata = { ...options.customMetadata };
+      objects.set(key, record);
+    },
+    async delete(keys: string | string[]): Promise<void> {
+      for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k);
+    },
+    async list(options?: {
+      readonly prefix?: string;
+    }): Promise<{ readonly objects: readonly R2ObjectLike[]; readonly truncated: boolean }> {
+      const prefix = options?.prefix ?? '';
+      return {
+        objects: [...objects.entries()].flatMap(([k, e]) =>
+          k.startsWith(prefix) ? [{ key: k, uploaded: new Date(e.uploadedAtMs), size: e.bytes.byteLength }] : [],
+        ),
+        truncated: false,
+      };
+    },
+  };
 }
 
 export interface LocalWorkerHarness {

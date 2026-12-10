@@ -6,12 +6,15 @@ import { parseStrictJson, validationErrorResponse } from '../http/zod-middleware
 import type { UpsertRoomResult } from './lobby-view-store.ts';
 import {
   AllocateRoomRequestSchema,
+  RecordSfuSessionMidsSchema,
   RegisterSfuSessionSchema,
   RoomAlreadyExistsError,
   ValidateUploadScopeSchema,
   VerifyMemberRequestSchema,
   VerifySfuSessionSchema,
   type AllocateRoomInput,
+  type RecordSfuSessionMidsInput,
+  type RecordSfuSessionMidsResult,
   type RegisterSfuSessionInput,
   type RegisterSfuSessionResult,
   type RoomAlarmOutcome,
@@ -163,6 +166,7 @@ export interface RoomDoHttpController {
   validateUploadScope(check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(input: VerifyMemberInput): Promise<VerifyMemberResult>;
   registerSfuSession(input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult>;
+  recordSfuSessionMids(input: RecordSfuSessionMidsInput): Promise<RecordSfuSessionMidsResult>;
   verifySfuSessionOwner(input: VerifySfuSessionInput): Promise<VerifySfuSessionResult>;
   republishToLobby(): Promise<UpsertRoomResult | null>;
 }
@@ -446,10 +450,17 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     if (!parsed.ok) return validationErrorResponse(parsed);
     const res = await controller.registerSfuSession(parsed.data);
     if (!res.ok) return Response.json(res, { status: res.rateLimited ? 429 : 409 });
-    const body = res.evictedSessionIds
-      ? { ok: true, changed: res.changed, rateLimited: false, evictedSessionIds: res.evictedSessionIds }
+    const body = res.evictedSessions
+      ? { ok: true, changed: res.changed, rateLimited: false, evictedSessions: res.evictedSessions }
       : { ok: true, changed: res.changed, rateLimited: false };
     return Response.json(body, { status: 201 });
+  }
+
+  if (request.method === 'POST' && url.pathname === '/sfu-session/mids') {
+    const parsed = await parseStrictJson(request, RecordSfuSessionMidsSchema);
+    if (!parsed.ok) return validationErrorResponse(parsed);
+    const res = await controller.recordSfuSessionMids(parsed.data);
+    return Response.json(res, { status: res.ok ? 200 : 403 });
   }
 
   if (request.method === 'POST' && url.pathname === '/sfu-session/verify') {

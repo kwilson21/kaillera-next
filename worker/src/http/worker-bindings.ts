@@ -1,15 +1,19 @@
 import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import {
+  RecordSfuSessionMidsResponseSchema,
   RegisterSfuSessionResponseSchema,
   UploadScopeResponseSchema,
   VerifyMemberResponseSchema,
   VerifySfuSessionResponseSchema,
   toUploadScopeResult,
   toVerifyMemberResult,
+  type EvictedSfuSession,
+  type RecordSfuSessionMidsInput,
+  type RecordSfuSessionMidsResult,
   type RegisterSfuSessionResult,
 } from '../do/room-do-storage.ts';
 import { AdminAuthGuard } from '../auth/admin.ts';
-import type { D1DatabaseLike, R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
+import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import { LobbyDOController } from '../do/lobby-do.ts';
 import {
   RoomAlreadyExistsError,
@@ -29,15 +33,16 @@ import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from 
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import { getIsolateFeedbackLimiter, getIsolateRoomLookupLimiter, resetSiteLimitersForTest } from './rate-limit.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
-import type {
-  AdminRoomSummary,
-  InMemoryR2Bucket,
-  InMemoryR2StoredObject,
-  IssuedUploadRecord,
-  LobbyDirectoryAdapter,
-  LocalWorkerHarness,
-  RoomDirectoryAdapter,
+import {
+  createInMemoryR2Bucket,
+  type AdminRoomSummary,
+  type IssuedUploadRecord,
+  type LobbyDirectoryAdapter,
+  type LocalWorkerHarness,
+  type RoomDirectoryAdapter,
 } from './api-schemas.ts';
+
+export { createInMemoryR2Bucket };
 
 export interface WorkerAppDeps extends SiteRouteDeps {
   readonly tokenSigningSecret: string;
@@ -91,13 +96,6 @@ export interface ScheduledControllerLike {
 
 export interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
-}
-
-interface MutableR2StoredObject {
-  bytes: Uint8Array;
-  uploadedAtMs: number;
-  contentType?: string;
-  customMetadata?: Record<string, string>;
 }
 
 interface MutableSfuBrokerConfig {
@@ -200,57 +198,6 @@ function getOrCreateIsolateSfuBroker(env: CloudflareWorkerEnv): SfuCredentialBro
   );
 }
 
-export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): InMemoryR2Bucket {
-  const objects = new Map<string, InMemoryR2StoredObject>();
-  return {
-    objects,
-    async get(key: string): Promise<R2ObjectLike | null> {
-      const entry = objects.get(key);
-      if (!entry) return null;
-      return {
-        key,
-        uploaded: new Date(entry.uploadedAtMs),
-        size: entry.bytes.byteLength,
-        async text() {
-          return new TextDecoder().decode(entry.bytes);
-        },
-        async arrayBuffer() {
-          const copy = new Uint8Array(entry.bytes.byteLength);
-          copy.set(entry.bytes);
-          return copy.buffer;
-        },
-      };
-    },
-    async put(key: string, value: string | Uint8Array | ArrayBuffer, options?: R2PutOptionsLike): Promise<void> {
-      const bytes =
-        typeof value === 'string'
-          ? new TextEncoder().encode(value)
-          : value instanceof Uint8Array
-            ? new Uint8Array(value)
-            : new Uint8Array(value);
-      const record: MutableR2StoredObject = { bytes, uploadedAtMs: nowMs() };
-      if (options?.httpMetadata?.contentType) record.contentType = options.httpMetadata.contentType;
-      if (options?.customMetadata) record.customMetadata = { ...options.customMetadata };
-      objects.set(key, record);
-    },
-    async delete(keys: string | string[]): Promise<void> {
-      const list = Array.isArray(keys) ? keys : [keys];
-      for (const k of list) objects.delete(k);
-    },
-    async list(options?: {
-      readonly prefix?: string;
-    }): Promise<{ readonly objects: readonly R2ObjectLike[]; readonly truncated: boolean }> {
-      const prefix = options?.prefix ?? '';
-      const matched: R2ObjectLike[] = [];
-      for (const [key, entry] of objects.entries()) {
-        if (!key.startsWith(prefix)) continue;
-        matched.push({ key, uploaded: new Date(entry.uploadedAtMs), size: entry.bytes.byteLength });
-      }
-      return { objects: matched, truncated: false };
-    },
-  };
-}
-
 /**
  * Create a portable in-memory `RoomDOController` + `LobbyDOController` + R2 harness
  * for testing `createWorkerApp()` directly without Wrangler.
@@ -260,7 +207,7 @@ export function createLocalWorkerHarness(
   opts: {
     readonly nowMs?: () => number;
     readonly onRoomBroadcast?: (roomId: string, event: RoomBroadcastEvent) => void;
-    readonly onSfuSessionsEvicted?: (sessionIds: readonly string[]) => void | Promise<void>;
+    readonly onSfuSessionsEvicted?: (evicted: readonly EvictedSfuSession[]) => void | Promise<void>;
   } = {},
 ): LocalWorkerHarness {
   const nowMs = opts.nowMs ?? (() => Date.now());
@@ -303,6 +250,10 @@ export function createLocalWorkerHarness(
     async registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult> {
       const controller = rooms.get(roomId);
       return controller ? controller.registerSfuSession(input) : { ok: false, changed: false, rateLimited: false };
+    },
+    async recordSfuSessionMids(roomId: string, input: RecordSfuSessionMidsInput): Promise<RecordSfuSessionMidsResult> {
+      const controller = rooms.get(roomId);
+      return controller ? controller.recordSfuSessionMids(input) : { ok: false, reason: 'Room not found' };
     },
     async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
       const controller = rooms.get(roomId);
@@ -418,10 +369,24 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
         };
       }
       const changed = parsed.success ? (parsed.data.changed ?? true) : true;
-      const evicted = parsed.success ? parsed.data.evictedSessionIds : undefined;
+      const evicted = parsed.success ? parsed.data.evictedSessions : undefined;
       return evicted?.length
-        ? { ok: true, changed, rateLimited: false, evictedSessionIds: evicted }
+        ? { ok: true, changed, rateLimited: false, evictedSessions: evicted }
         : { ok: true, changed, rateLimited: false };
+    },
+    async recordSfuSessionMids(roomId: string, input: RecordSfuSessionMidsInput): Promise<RecordSfuSessionMidsResult> {
+      if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
+        new Request('https://room.internal/sfu-session/mids', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        }),
+      );
+      const parsed = RecordSfuSessionMidsResponseSchema.safeParse(await resp.json());
+      return parsed.success
+        ? { ok: parsed.data.ok, reason: parsed.data.reason ?? null }
+        : { ok: false, reason: 'Invalid RoomDO response' };
     },
     async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };

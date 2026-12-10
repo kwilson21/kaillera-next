@@ -43,7 +43,7 @@ import {
   type WorkerAppDeps,
 } from './http/worker-bindings.ts';
 import { parseStrictJson, validationErrorResponse } from './http/zod-middleware.ts';
-import type { IssueSfuGrantOptions } from './sfu/provider.ts';
+import { extractCfTrackMids, type IssueSfuGrantOptions } from './sfu/provider.ts';
 import { SfuCredentialLimiter } from './sfu/turn.ts';
 
 export { LobbyDO, LobbyDOController, RoomDO, RoomDOController, createLocalWorkerHarness, resetIsolateCachesForTest };
@@ -408,9 +408,23 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
             : 'SFU session registration rejected';
           return Response.json({ error: regRes.reason ?? fallbackMsg }, { status: regRes.rateLimited ? 429 : 409 });
         }
-        if (regRes.evictedSessionIds && regRes.evictedSessionIds.length > 0) {
-          await deps.sfuBroker.closeCloudflareRealtimeSessions(regRes.evictedSessionIds);
+        if (regRes.evictedSessions && regRes.evictedSessions.length > 0) {
+          await deps.sfuBroker.closeCloudflareRealtimeSessions(regRes.evictedSessions);
         }
+      }
+      return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
+    }
+    if (cleanSubpath.endsWith('/tracks/new') && upstreamResp.ok && sessionId !== null) {
+      const respText = await upstreamResp.text();
+      const mids = extractCfTrackMids(respText);
+      if (mids.length > 0) {
+        await deps.rooms.recordSfuSessionMids(claims.roomId, {
+          sessionId,
+          pid: claims.pid,
+          slot: ownerSlot,
+          seatGeneration: ownerGen,
+          mids,
+        });
       }
       return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
     }

@@ -180,12 +180,17 @@ export function extractCfTrackMids(bodyText: string): string[] {
   } catch {
     return [];
   }
-  if (typeof parsed !== 'object' || parsed === null || !('tracks' in parsed) || !Array.isArray(parsed.tracks))
+  if (typeof parsed !== 'object' || parsed === null || !('tracks' in parsed) || !Array.isArray(parsed.tracks)) {
     return [];
+  }
   const mids: string[] = [];
   for (const item of parsed.tracks) {
     if (typeof item !== 'object' || item === null || !('mid' in item)) continue;
-    if (typeof item.mid === 'string' && item.mid.trim().length > 0 && item.mid.length <= 64) mids.push(item.mid.trim());
+    const mid = item.mid;
+    if (typeof mid === 'string') {
+      const trimmed = mid.trim();
+      if (trimmed.length > 0 && trimmed.length <= 64) mids.push(trimmed);
+    }
     if (mids.length >= MAX_TRACKED_MIDS_PER_SESSION) break;
   }
   return mids;
@@ -414,9 +419,19 @@ export class SfuCredentialBroker {
     }
   }
 
-  async closeCloudflareRealtimeSessions(sessionIds: readonly string[]): Promise<void> {
-    if (sessionIds.length === 0) return;
-    await Promise.allSettled(sessionIds.slice(0, MAX_CLOSE_BATCH).map((id) => this.closeCloudflareRealtimeSession(id)));
+  async closeCloudflareRealtimeSessions(
+    sessions: ReadonlyArray<string | { readonly sessionId: string; readonly mids: readonly string[] }>,
+  ): Promise<void> {
+    if (sessions.length === 0) return;
+    await Promise.allSettled(
+      sessions
+        .slice(0, MAX_CLOSE_BATCH)
+        .map((e) =>
+          typeof e === 'string'
+            ? this.closeCloudflareRealtimeSession(e)
+            : this.closeCloudflareRealtimeSession(e.sessionId, e.mids),
+        ),
+    );
   }
 
   private getCfRealtimeAppBase(): string {

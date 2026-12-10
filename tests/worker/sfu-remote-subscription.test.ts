@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { DISCONNECT_GRACE_S, WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { RoomDO } from '../../worker/src/do/room-do-binding.ts';
 import { RoomDOController } from '../../worker/src/do/room-do.ts';
 import type { RoomDirectoryAdapter } from '../../worker/src/http/api-schemas.ts';
 import { createCloudflareDeps, createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
@@ -47,9 +48,9 @@ function makeEnv(
     onRoomBroadcast: (roomId, ev) => {
       if (ev.type === 'room-view') broadcasts.push({ roomId, view: ev.view });
     },
-    onSfuSessionsEvicted: (sessionIds) => {
-      evictedBatches.push(sessionIds);
-      void brokerRef?.closeCloudflareRealtimeSessions(sessionIds);
+    onSfuSessionsEvicted: (evicted) => {
+      evictedBatches.push(evicted.map((e) => e.sessionId));
+      void brokerRef?.closeCloudflareRealtimeSessions(evicted);
     },
   });
   const brokerCfg: ConstructorParameters<typeof SfuCredentialBroker>[0] = {
@@ -670,26 +671,35 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
   it('preserves spectator rateLog across WS disconnects, enforces cooldown/LRU, and throttles proxy calls (#639)', async () => {
     const db = new DatabaseSync(':memory:');
     db.exec(
-      'CREATE TABLE sfu_sessions (session_id TEXT PRIMARY KEY, slot INTEGER NOT NULL, pid TEXT NOT NULL, seat_gen INTEGER NOT NULL, attempt_id INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)',
+      'CREATE TABLE sfu_sessions (session_id TEXT PRIMARY KEY, slot INTEGER NOT NULL, pid TEXT NOT NULL, seat_generation INTEGER NOT NULL, attempt_id INTEGER NOT NULL, created_at_ms INTEGER NOT NULL); CREATE TABLE sfu_session_mids (session_id TEXT PRIMARY KEY, mids_json TEXT NOT NULL)',
     );
-    // SAFETY: node:sqlite synchronous test adapter returns plain SQLite row objects matching T extends SqlRow.
     const sql: PortableSqlStorage = {
-      exec: <T extends SqlRow = SqlRow>(q: string, ...b: SqlValue[]) => ({
-        toArray: () => (b.length ? db.prepare(q).all(...b) : db.prepare(q).all()) as T[],
-      }),
+      exec: <T extends SqlRow = SqlRow>(q: string, ...b: SqlValue[]) => {
+        // SAFETY: node:sqlite synchronous test adapter returns plain SQLite row objects matching T extends SqlRow.
+        const rows = (b.length ? db.prepare(q).all(...b) : db.prepare(q).all()) as T[];
+        return { toArray: () => rows };
+      },
     };
     const sessions = new Map<string, SfuSessionRecord>([
       ['spec-s1', { sessionId: 'spec-s1', slot: -1, pid: 'sp1', seatGeneration: 0, attemptId: 0, createdAtMs: 10_000 }],
     ]);
     sql.exec('INSERT INTO sfu_sessions VALUES (?, ?, ?, ?, ?, ?)', 'spec-s1', -1, 'sp1', 0, 0, 10_000);
+    sql.exec('INSERT INTO sfu_session_mids VALUES (?, ?)', 'spec-s1', JSON.stringify(['m-ev-1']));
     const rateLog = new Map<string, number[]>([
       ['spec:sp1', [10_000]],
       ['spec-cred:sp1', [10_000]],
       ['spec-proxy:sp1', [10_000]],
     ]);
 
-    assert.deepEqual(evictSpectatorSfuSessions(sessions, rateLog, sql, 'sp1'), ['spec-s1']);
-    assert.equal(sessions.size + sql.exec('SELECT session_id FROM sfu_sessions').toArray().length, 0);
+    assert.deepEqual(evictSpectatorSfuSessions(sessions, rateLog, sql, 'sp1'), [
+      { sessionId: 'spec-s1', mids: ['m-ev-1'] },
+    ]);
+    assert.equal(
+      sessions.size +
+        sql.exec('SELECT session_id FROM sfu_sessions').toArray().length +
+        sql.exec('SELECT session_id FROM sfu_session_mids').toArray().length,
+      0,
+    );
     assert.deepEqual(
       [rateLog.get('spec:sp1'), rateLog.get('spec-cred:sp1'), rateLog.get('spec-proxy:sp1')],
       [[10_000], [10_000], [10_000]],
@@ -845,5 +855,151 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
       LOBBY_DO: doNs,
     };
     assert.equal(createCloudflareDeps(cfEnv).sfuBroker, createCloudflareDeps(cfEnv).sfuBroker);
+  });
+
+  it('persists sfu_session_mids across RoomDO cold wake and triggers waitUntil PUT /tracks/close on alarm()', async () => {
+    const db = new DatabaseSync(':memory:');
+    const sql: PortableSqlStorage = {
+      exec: <T extends SqlRow = SqlRow>(q: string, ...b: SqlValue[]) => {
+        // SAFETY: node:sqlite synchronous test adapter returns plain SQLite row objects matching T extends SqlRow.
+        const rows = (b.length ? db.prepare(q).all(...b) : db.prepare(q).all()) as T[];
+        return { toArray: () => rows };
+      },
+    };
+    const waitUntilPromises: Promise<void>[] = [];
+    const doState: ConstructorParameters<typeof RoomDO>[0] = {
+      blockConcurrencyWhile: async <T>(cb: () => Promise<T>) => cb(),
+      waitUntil: (p: Promise<void>) => {
+        waitUntilPromises.push(p);
+      },
+      storage: {
+        sql,
+        setAlarm: async () => undefined,
+        deleteAlarm: async () => undefined,
+      },
+    };
+    const doEnv = {
+      TOKEN_SIGNING_SECRET: SIGN_SECRET,
+      CF_REALTIME_ENDPOINT: 'https://rtc.live.cloudflare.com/v1',
+      CF_REALTIME_APP_ID: 'do-app-1',
+      CF_REALTIME_API_TOKEN: 'do-tok-1',
+    };
+    const do1 = new RoomDO(doState, doEnv);
+    const postDo = (path: string, body: Record<string, string | number | boolean | readonly string[]>) =>
+      do1.fetch(
+        new Request(`https://room.internal${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      );
+    assert.equal(
+      (
+        await postDo('/allocate', {
+          roomId: 'RDO1',
+          roomName: 'ColdWake',
+          mode: 'rollback',
+          listed: false,
+          hasPassword: false,
+          captureAllowed: false,
+        })
+      ).status,
+      201,
+    );
+    type WsAttach = Parameters<NonNullable<Parameters<RoomDO['webSocketMessage']>[0]['serializeAttachment']>>[0];
+    let attachment: WsAttach = {
+      connectionId: 'ws-do-1',
+      pid: '',
+      role: 'player',
+      slot: null,
+      seatGeneration: 0,
+      joined: false,
+    };
+    const ws: Parameters<RoomDO['webSocketMessage']>[0] = {
+      send: () => undefined,
+      close: () => undefined,
+      serializeAttachment: (data) => {
+        attachment = data;
+      },
+      deserializeAttachment: () => attachment,
+    };
+    await do1.webSocketMessage(
+      ws,
+      JSON.stringify({
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p-do',
+        name: 'p-do',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      }),
+    );
+    assert.equal(
+      (
+        await postDo('/sfu-session/register', {
+          sessionId: 'cf-do-1',
+          slot: 0,
+          pid: 'p-do',
+          seatGeneration: 1,
+          attemptId: 0,
+        })
+      ).status,
+      201,
+    );
+    assert.equal(
+      (
+        await postDo('/sfu-session/mids', {
+          sessionId: 'cf-do-1',
+          pid: 'p-do',
+          slot: 0,
+          seatGeneration: 1,
+          mids: ['mid-cold-1', 'mid-cold-2'],
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await postDo('/sfu-session/mids', {
+          sessionId: 'cf-do-1',
+          pid: 'other-p',
+          slot: 1,
+          seatGeneration: 1,
+          mids: ['mid-evil'],
+        })
+      ).status,
+      403,
+    );
+    assert.equal(sql.exec('SELECT session_id FROM sfu_session_mids').toArray().length, 1);
+
+    await do1.webSocketClose(ws, 1000, 'bye', false);
+    sql.exec(
+      'UPDATE room_seats SET disconnected_at_ms = ? WHERE slot = 0',
+      Date.now() - (DISCONNECT_GRACE_S + 10) * 1000,
+    );
+
+    const fetchCalls: Array<{ readonly url: string; readonly method: string | undefined; readonly body: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      fetchCalls.push({
+        url: String(input),
+        method: init?.method,
+        body: typeof init?.body === 'string' ? init.body : '',
+      });
+      return Response.json({ ok: true }, { status: 200 });
+    };
+    try {
+      const do2 = new RoomDO(doState, doEnv);
+      await do2.alarm();
+      await Promise.all(waitUntilPromises);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    assert.ok(waitUntilPromises.length >= 1);
+    const closeReq = fetchCalls.find((c) => c.method === 'PUT' && c.url.endsWith('/sessions/cf-do-1/tracks/close'));
+    assert.ok(closeReq?.body.includes('mid-cold-1') && closeReq.body.includes('mid-cold-2'));
+    assert.equal(sql.exec('SELECT session_id FROM sfu_session_mids').toArray().length, 0);
   });
 });
