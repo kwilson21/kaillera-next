@@ -410,7 +410,8 @@ export async function mountPlayV2Dom(
       shellBinder?.dispatch({ type: 'SET_BANNER', key: 'matchSavePrompt', open: wantSave });
     }
   });
-  hostSettingsBinder = bindHostSettingsDom({ doc, storage: opts.storage, shellBinder });
+  const getAutoDelayFrames = () => liveEmulator?.getAutoDelayFrames?.() ?? 2;
+  hostSettingsBinder = bindHostSettingsDom({ doc, storage: opts.storage, shellBinder, getAutoDelayFrames });
 
   let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
@@ -425,32 +426,25 @@ export async function mountPlayV2Dom(
       transport: coordinator,
       roomId: launch.roomId,
       soloRequested,
-      onStatus: (msg) => {
-        viewModel?.setStatusMessage(msg);
-      },
-      onCanvasReplaced: () => {
-        viewportBinder?.refresh();
-      },
-      onShellEvent: (event) => {
-        shellBinder?.dispatch(event);
-      },
-      onOwnRomHashed: (hashed) => {
-        shellBinder?.noteOwnRom(hashed, controller.getLatestView());
-      },
-      onPreviewToggle: (open) => {
-        shellBinder?.setPreviewOverlayOpen(open);
-      },
+      storage: opts.storage ?? undefined,
+      fetchImpl: opts.fetchImpl,
+      onStatus: (msg) => viewModel?.setStatusMessage(msg),
+      onCanvasReplaced: () => viewportBinder?.refresh(),
+      onShellEvent: (event) => shellBinder?.dispatch(event),
+      onOwnRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
+      onPreviewToggle: (open) => shellBinder?.setPreviewOverlayOpen(open),
       onBootRejected: (attemptId) => {
         recoverShellWait(shellBinder, 'core-worker-boot-ready');
         shellBinder?.noteBootRejected(attemptId);
+      },
+      onBootRetry: () => {
+        shellBinder?.noteBootRetry?.(controller.getLatestView());
       },
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
       startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
-      onStats: (stats) => {
-        s6BindersRef?.syncStats(stats);
-      },
+      onStats: (stats) => s6BindersRef?.syncStats(stats),
     });
   }
 

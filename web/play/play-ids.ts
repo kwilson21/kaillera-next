@@ -90,6 +90,8 @@ export const PLAY_IDS = {
   cachedRomLoadBtn: 'v2-cached-rom-load-btn',
 
   // Match options & toolbar
+  inputPredictorSetting: 'input-predictor-setting',
+  optNeuralPrediction: 'opt-neural-prediction',
   delayAuto: 'delay-auto',
   delaySelect: 'delay-select',
   audioControls: 'v2-audio-controls',
@@ -122,6 +124,10 @@ export const PLAY_IDS = {
   matchSaveDetail: 'v2-match-save-detail',
   matchSaveResumeBtn: 'v2-match-save-resume-btn',
   matchSaveDiscardBtn: 'v2-match-save-discard-btn',
+  stallBanner: 'v2-stall-banner',
+  stallDetail: 'v2-stall-detail',
+  stallRetryBtn: 'v2-stall-retry-btn',
+  stallLobbyBtn: 'v2-stall-lobby-btn',
 
   // Mobile touch buttons
   touchBar: 'v2-touch-bar',

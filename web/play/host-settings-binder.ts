@@ -1,5 +1,6 @@
 import {
   clampHostDelayFrames,
+  DEFAULT_HOST_DELAY_FRAMES,
   deriveHostControlsView,
   isHostMode,
   isHostResyncMode,
@@ -16,6 +17,7 @@ export interface HostSettingsBinderOptions {
   readonly doc: Document;
   readonly storage?: StorageLike | null | undefined;
   readonly shellBinder?: Pick<ShellBinder, 'dispatch' | 'getState'> | null | undefined;
+  readonly getAutoDelayFrames?: (() => number) | undefined;
   readonly onChange?: ((settings: HostSettings) => void) | undefined;
 }
 
@@ -71,14 +73,17 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
       settings = { ...settings, mode };
       applyControlsDom();
     }
-    const view = deriveHostControlsView(settings);
+    const autoFrames = opts.getAutoDelayFrames?.() ?? DEFAULT_HOST_DELAY_FRAMES;
+    const view = deriveHostControlsView(settings, autoFrames);
     setShown(classicModeHint, hostShown && view.showClassicHint);
     setShown(rollbackOptions, hostShown && view.showRollbackOptions);
     setShown(delayPicker, hostShown && view.showDelayPicker);
+    if (delayEffective) delayEffective.textContent = view.effectiveDelayText;
   };
 
   const applyControlsDom = (): void => {
-    const view = deriveHostControlsView(settings);
+    const autoFrames = opts.getAutoDelayFrames?.() ?? DEFAULT_HOST_DELAY_FRAMES;
+    const view = deriveHostControlsView(settings, autoFrames);
     if (modeSelect) {
       modeSelect.value = settings.mode;
       if (view.showClassicHint && classicModeHint)

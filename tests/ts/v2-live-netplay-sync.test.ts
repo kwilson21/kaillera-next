@@ -375,3 +375,78 @@ test('#620 + #619: 3P/4P multi-slot pending hashes, seal-tail auth + WS/DC race,
   assert.equal(await run(null), 99);
   assert.deepEqual(reports, [142, 99]);
 });
+
+test('LiveNetplaySync authorizes gap-ask messages and forwards sendGapAsk', () => {
+  const sent: ControlMessage[] = [];
+  const sentTargets: Array<number | undefined> = [];
+  const gapAsks: Array<{
+    attemptId: number;
+    fromSlot: number;
+    targetSlot: number;
+    fromFrame: number;
+    toFrame: number;
+  }> = [];
+  const controlListeners: Array<(fromSlot: number, message: ControlMessage) => void> = [];
+  const transport = {
+    localSlot: 0,
+    getActivePath: () => 'sfu' as const,
+    getRttMs: () => 40,
+    sendInputs: () => {},
+    sendControl: (m: ControlMessage, targetSlot?: number) => {
+      sent.push(m);
+      sentTargets.push(targetSlot);
+    },
+    onInputs: () => () => {},
+    onControl: (cb: (fromSlot: number, message: ControlMessage) => void) => {
+      controlListeners.push(cb);
+      return () => {};
+    },
+    switchPath: () => {},
+    close: () => {},
+  };
+  let now = 1000;
+  const sync = new LiveNetplaySync({
+    transport,
+    getLocalSlot: () => 0,
+    nowMs: () => now,
+    onDesyncNotice: () => {},
+    onGapAsk: (attemptId, fromSlot, targetSlot, fromFrame, toFrame) => {
+      gapAsks.push({ attemptId, fromSlot, targetSlot, fromFrame, toFrame });
+    },
+  });
+  const view = makeRoomView(5);
+  sync.syncRoomView(view);
+
+  // Authorized connected peer targeting our slot delivers.
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 5, targetSlot: 0, fromFrame: 10, toFrame: 15 });
+  // Rapid duplicate within cooldown window is rate-limited.
+  now += 10;
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 5, targetSlot: 0, fromFrame: 10, toFrame: 15 });
+  // Wrong target slot, forged fromSlot (local/self), wrong attempt, or inverted range ignored.
+  now += 100;
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 5, targetSlot: 2, fromFrame: 10, toFrame: 15 });
+  controlListeners[0]?.(0, { type: 'gap-ask', attemptId: 5, targetSlot: 0, fromFrame: 10, toFrame: 15 });
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 99, targetSlot: 0, fromFrame: 10, toFrame: 15 });
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 5, targetSlot: 0, fromFrame: 18, toFrame: 15 });
+
+  // Disconnected peer seat gap-ask is rejected; once cooldown passes & peer connected, valid ask succeeds again.
+  const disconnView: RoomView = {
+    ...view,
+    seats: view.seats.map((s) => (s.slot === 1 ? { ...s, connected: false } : s)),
+  };
+  sync.syncRoomView(disconnView);
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 5, targetSlot: 0, fromFrame: 10, toFrame: 15 });
+
+  sync.syncRoomView(view);
+  controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 5, targetSlot: 0, fromFrame: 16, toFrame: 18 });
+
+  assert.deepEqual(gapAsks, [
+    { attemptId: 5, fromSlot: 1, targetSlot: 0, fromFrame: 10, toFrame: 15 },
+    { attemptId: 5, fromSlot: 1, targetSlot: 0, fromFrame: 16, toFrame: 18 },
+  ]);
+
+  sync.sendGapAsk(5, 1, 20, 27);
+  assert.deepEqual(sent, [{ type: 'gap-ask', attemptId: 5, targetSlot: 1, fromFrame: 20, toFrame: 27 }]);
+  assert.deepEqual(sentTargets, [1]);
+  sync.dispose();
+});

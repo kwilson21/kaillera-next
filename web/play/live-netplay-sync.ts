@@ -1,5 +1,5 @@
 import { MAX_PLAYERS } from '../../shared/constants.ts';
-import { ControlConfirmedHashSchema } from '../../shared/protocol/control-schemas.ts';
+import { ControlConfirmedHashSchema, ControlGapAskSchema } from '../../shared/protocol/control-schemas.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { DesyncNotice } from '../netcode/rollback-types.ts';
@@ -8,6 +8,7 @@ import { SealTailReceiver, sendSealTailMessages } from './seal-sync.ts';
 
 const HASH_RING_CAP = 64;
 const HASH_RING_MASK = HASH_RING_CAP - 1;
+const GAP_ASK_INBOUND_COOLDOWN_MS = 40;
 
 /** 64-frame circular comparator for confirmed RDRAM hashes within one attempt (zero auto-resync). */
 export class ConfirmedHashComparator {
@@ -116,8 +117,16 @@ export class ConfirmedHashComparator {
 export interface LiveNetplaySyncOptions {
   readonly transport: TransportAdapter;
   readonly getLocalSlot?: () => number | null;
+  readonly nowMs?: () => number;
   readonly onDesyncNotice: (notice: DesyncNotice) => void;
   readonly onSealTailInput?: (attemptId: number, slot: number, frame: number, input: N64Input) => void;
+  readonly onGapAsk?: (
+    attemptId: number,
+    fromSlot: number,
+    targetSlot: number,
+    fromFrame: number,
+    toFrame: number,
+  ) => void;
 }
 
 /** Coordinates live confirmed-hash exchange, seal-tail relays, and non-blocking desync detection. */
@@ -125,6 +134,7 @@ export class LiveNetplaySync {
   private readonly opts: LiveNetplaySyncOptions;
   private readonly comparator = new ConfirmedHashComparator();
   private readonly sealReceiver = new SealTailReceiver();
+  private readonly lastGapAskMsBySlot = new Float64Array(MAX_PLAYERS).fill(-1e9);
   private readonly unsubControl: () => void;
   private latestView: RoomView | null = null;
   private activeAttemptId = -1;
@@ -144,6 +154,21 @@ export class LiveNetplaySync {
         }
         return;
       }
+      if (msg.type === 'gap-ask') {
+        if (msg.attemptId !== this.activeAttemptId || localSlot === null) return;
+        if (msg.targetSlot !== localSlot || fromSlot === localSlot) return;
+        if (fromSlot < 0 || fromSlot >= MAX_PLAYERS || msg.fromFrame > msg.toFrame) return;
+        if (this.latestView) {
+          const sender = this.latestView.seats.find((s) => s.slot === fromSlot);
+          if (!sender || !sender.connected || sender.pid === null || sender.sealedAtFrame !== null) return;
+        }
+        const now = (this.opts.nowMs ?? (() => performance.now()))();
+        const prevMs = this.lastGapAskMsBySlot[fromSlot] ?? -1e9;
+        if (now - prevMs < GAP_ASK_INBOUND_COOLDOWN_MS) return;
+        this.lastGapAskMsBySlot[fromSlot] = now;
+        this.opts.onGapAsk?.(msg.attemptId, fromSlot, msg.targetSlot, msg.fromFrame, msg.toFrame);
+        return;
+      }
       if (msg.type !== 'confirmed-hash') return;
       if (msg.attemptId !== this.activeAttemptId || msg.slot !== fromSlot || msg.slot === localSlot) return;
       const notice = this.comparator.recordRemote(msg.attemptId, msg.slot, msg.frame, msg.rdramHash);
@@ -158,6 +183,7 @@ export class LiveNetplaySync {
       this.activeAttemptId = view.attemptId;
       this.sentAttemptId = -1;
       this.sentFrame = -1;
+      this.lastGapAskMsBySlot.fill(-1e9);
       this.comparator.reset(view.attemptId);
     }
     const localSlot = this.opts.getLocalSlot?.() ?? this.opts.transport.localSlot;
@@ -175,6 +201,12 @@ export class LiveNetplaySync {
   ): void {
     if (this.disposed || attemptId <= 0 || attemptId !== this.activeAttemptId) return;
     sendSealTailMessages(this.opts.transport, attemptId, departedSlot, sealFrame, inputs);
+  }
+
+  sendGapAsk(attemptId: number, targetSlot: number, fromFrame: number, toFrame: number): void {
+    if (this.disposed || attemptId <= 0 || attemptId !== this.activeAttemptId) return;
+    const parsed = ControlGapAskSchema.safeParse({ type: 'gap-ask', attemptId, targetSlot, fromFrame, toFrame });
+    if (parsed.success) this.opts.transport.sendControl(parsed.data, targetSlot);
   }
 
   handleWorkerConfirmedHash(attemptId: number, localSlot: number, frame: number, hash: number): void {

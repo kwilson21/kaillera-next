@@ -14,6 +14,7 @@ import type { LiveEmulatorHandle, LiveEmulatorOptions } from '../../web/play/liv
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import type { LoadedRomRecord } from '../../web/play/rom-library.ts';
 import type { PlaySessionController } from '../../web/play/session-controller.ts';
+import { createShellBinder } from '../../web/play/shell-binder.ts';
 import type { WasmWorkerOutMessage } from '../../web/workers/worker-protocol.ts';
 
 /**
@@ -24,16 +25,22 @@ import type { WasmWorkerOutMessage } from '../../web/workers/worker-protocol.ts'
  */
 const STUBS = {
   'core-host': `
+export const DEFAULT_BOOT_READY_TIMEOUT_MS = 10000;
+export const DEFAULT_TEARDOWN_TIMEOUT_MS = 2000;
 export class CoreHost {
   constructor(o) { this.o = o; this.canvas = { tabIndex: -1, focus() { globalThis.knRoomProbe.focus += 1; } }; }
   getCanvas() { return this.canvas; }
   async boot(p) {
     globalThis.knRoomProbe.onWorkerMessage = this.o.onMessage;
+    globalThis.knRoomProbe.bootParams.push(p);
     queueMicrotask(() => this.o.onMessage({ kind: 'ready', generation: 1, frame: 0, numPlayers: 1, activeSlotMask: p.activeSlotMask }));
   }
   async stop() {}
   postRemoteInput(slot, frame) { globalThis.knRoomProbe.remoteInputs.push({ slot, frame }); }
   postRemoteAck(slot, ackFrame) { globalThis.knRoomProbe.remoteAcks.push({ slot, ackFrame }); }
+  postGapAsk(fromSlot, targetSlot, fromFrame, toFrame) { globalThis.knRoomProbe.gapAsks.push({ fromSlot, targetSlot, fromFrame, toFrame }); }
+  postSetNeuralEnabled(enabled) { globalThis.knRoomProbe.neuralToggles.push(enabled); }
+  postLoadNeuralWeights(modelB64) { globalThis.knRoomProbe.neuralWeights.push(modelB64); }
 }`,
   'audio-graph': `
 export function createAudioGraph() {
@@ -43,6 +50,7 @@ export function createAudioGraph() {
 export const N64_BTN_A = 1, N64_BTN_B = 2, N64_BTN_START = 4, N64_BTN_Z = 8;
 export function bindLiveInputControls() { return { setTouchButton() {}, setTouchStick() {}, dispose() {} }; }`,
   'rom-loader': `
+export const DEFAULT_ROM_LOAD_TIMEOUT_MS = 10000;
 export function bindRomLoader(o) {
   globalThis.knRoomProbe.onRom = o.onRom;
   globalThis.knRoomProbe.loaderOpts = o;
@@ -57,6 +65,10 @@ interface Probe {
   onRom: ((record: LoadedRomRecord) => void) | null;
   remoteInputs: Array<{ slot: number; frame: number }>;
   remoteAcks: Array<{ slot: number; ackFrame: number }>;
+  gapAsks: Array<{ fromSlot: number; targetSlot: number; fromFrame: number; toFrame: number }>;
+  neuralToggles: boolean[];
+  neuralWeights: string[];
+  bootParams: Array<{ readonly neuralEnabled?: boolean; readonly neuralModelB64?: string }>;
   onWorkerMessage?: (msg: WasmWorkerOutMessage) => void;
 }
 
@@ -168,7 +180,16 @@ const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve,
 
 test('host flow: the lobby preview hides the overlay, the toolbar Room button brings Start Game back, a real attempt owns the screen', async () => {
   if (!mountLiveEmulator) throw new Error('live-emulator bundle was not built');
-  const probe: Probe = { focus: 0, onRom: null, remoteInputs: [], remoteAcks: [] };
+  const probe: Probe = {
+    focus: 0,
+    onRom: null,
+    remoteInputs: [],
+    remoteAcks: [],
+    gapAsks: [],
+    neuralToggles: [],
+    neuralWeights: [],
+    bootParams: [],
+  };
   Reflect.set(globalThis, 'knRoomProbe', probe);
   const overlay = new FakeEl();
   const startBtn = Object.assign(new FakeButton(), { disabled: true });
@@ -336,6 +357,399 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
       '3|false|true',
     );
   } finally {
+    handle.dispose();
+  }
+});
+
+test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask relay, and stall-timeout retry/lobby recovery', async () => {
+  const probe: Probe = {
+    focus: 0,
+    onRom: null,
+    remoteInputs: [],
+    remoteAcks: [],
+    gapAsks: [],
+    neuralToggles: [],
+    neuralWeights: [],
+    bootParams: [],
+  };
+  Reflect.set(globalThis, 'knRoomProbe', probe);
+
+  const stage = new FakeEl();
+  const startBtn = new FakeButton();
+  const modeSelect = new FakeSelect();
+  modeSelect.value = 'rollback';
+  const delaySelect = new FakeSelect();
+  delaySelect.value = '5';
+  const delayAuto = new FakeInput();
+  delayAuto.checked = true;
+  const delayEffective = new FakeEl();
+  const predictorSetting = new FakeEl();
+  const optNeural = new FakeInput();
+  optNeural.checked = true;
+  const stallBanner = new FakeEl();
+  stallBanner.hidden = true;
+  const stallDetail = new FakeEl();
+  const stallRetryBtn = new FakeButton();
+  const stallLobbyBtn = new FakeButton();
+  const overlay = new FakeEl();
+  const gameScreen = new FakeEl();
+  const toolbar = new FakeEl();
+  const els = new Map<string, FakeEl>([
+    [PLAY_IDS.startBtn, startBtn],
+    [PLAY_IDS.modeSelect, modeSelect],
+    [PLAY_IDS.delaySelect, delaySelect],
+    [PLAY_IDS.delayAuto, delayAuto],
+    [PLAY_IDS.delayEffective, delayEffective],
+    [PLAY_IDS.inputPredictorSetting, predictorSetting],
+    [PLAY_IDS.optNeuralPrediction, optNeural],
+    [PLAY_IDS.stallBanner, stallBanner],
+    [PLAY_IDS.stallDetail, stallDetail],
+    [PLAY_IDS.stallRetryBtn, stallRetryBtn],
+    [PLAY_IDS.stallLobbyBtn, stallLobbyBtn],
+    [PLAY_IDS.overlay, overlay],
+    [PLAY_IDS.game, gameScreen],
+    [PLAY_IDS.toolbar, toolbar],
+  ]);
+
+  let rttConnected = true;
+  let rttMs = 134; // round(134 / 33.34) === 4f
+  let currentView = roomView('lobby', 0);
+  const started: Array<{ mode: string; delay: number }> = [];
+  const sentControls: ControlMessage[] = [];
+  const sentControlTargets: Array<number | undefined> = [];
+  const controlListeners: Array<(fromSlot: number, message: ControlMessage) => void> = [];
+  const statusLog: string[] = [];
+  let lobbyReturns = 0;
+
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+  const validB64 = Buffer.alloc(692 * 4, 7).toString('base64');
+  const fetchImpl: typeof fetch = Object.assign(
+    async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ weights_count: 692, model_b64: validB64 }),
+    }),
+    Object.create(null),
+  );
+
+  const controller = Object.assign(Object.create(null), {
+    getLocalSlot: () => 0,
+    getLatestView: () => currentView,
+    startAttempt: (p: { mode: string; delay: number }) => started.push(p),
+    handleDesyncNotice() {},
+  });
+
+  const transport = Object.assign(Object.create(null), {
+    localSlot: 0,
+    isConnected: () => rttConnected,
+    getRttMs: () => rttMs,
+    onInputs: () => () => {},
+    onControl: (fn: (fromSlot: number, message: ControlMessage) => void) => {
+      controlListeners.push(fn);
+      return () => {};
+    },
+    sendControl: (m: ControlMessage, targetSlot?: number) => {
+      sentControls.push(m);
+      sentControlTargets.push(targetSlot);
+    },
+    sendInputs() {},
+  });
+
+  const handle = mountLiveEmulator!({
+    doc: Object.assign(Object.create(null), {
+      activeElement: null,
+      getElementById: (id: string) => els.get(id) ?? null,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    stage: Object.assign(Object.create(null), stage),
+    inputSab: new SharedArrayBuffer(64),
+    audioSab: new SharedArrayBuffer(128),
+    controller,
+    transport,
+    roomId: 'r-b2',
+    soloRequested: false,
+    storage,
+    fetchImpl,
+    onReturnToLobby: () => {
+      lobbyReturns += 1;
+    },
+    onStatus: (m) => statusLog.push(m),
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 15));
+    probe.onRom?.({ sha256: 'a'.repeat(64), name: 'Smash 64', bytes: new Uint8Array([1]), sizeBytes: 1, savedAtMs: 0 });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Disconnected RTT is ignored -> falls back to 2f; connected 134ms RTT -> Auto (4f).
+    rttConnected = false;
+    handle.applyRoomView(currentView);
+    assert.equal(handle.getAutoDelayFrames(), 2);
+    assert.equal(delayEffective.textContent, 'Auto (2f)');
+
+    rttConnected = true;
+    rttMs = 134;
+    handle.applyRoomView(currentView);
+    assert.equal(handle.getAutoDelayFrames(), 4);
+    assert.equal(delayEffective.textContent, 'Auto (4f)');
+    assert.equal(predictorSetting.hidden, false);
+
+    // Booted preview worker received neural weights fetch.
+    assert.equal(probe.bootParams[0]?.neuralModelB64, validB64);
+
+    // Toggling neural prediction persists preference and posts worker command.
+    optNeural.checked = false;
+    for (const fn of optNeural.handlers) fn();
+    assert.deepEqual(probe.neuralToggles, [false]);
+    assert.equal(store.get('kn-neural-prediction'), '0');
+
+    // Auto delay computes 4f on Start Game.
+    startBtn.click();
+    assert.equal(started[0]?.delay, 4);
+
+    // Enter playing state and verify bidirectional gap-ask relay.
+    currentView = roomView('playing', 1);
+    handle.applyRoomView(currentView);
+    await new Promise((r) => setTimeout(r, 15));
+    controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 1, targetSlot: 0, fromFrame: 12, toFrame: 18 });
+    assert.deepEqual(probe.gapAsks, [{ fromSlot: 1, targetSlot: 0, fromFrame: 12, toFrame: 18 }]);
+    probe.onWorkerMessage?.({
+      kind: 'gap-ask',
+      generation: 1,
+      attemptId: 1,
+      targetSlot: 1,
+      fromFrame: 20,
+      toFrame: 25,
+    });
+    assert.deepEqual(sentControls, [{ type: 'gap-ask', attemptId: 1, targetSlot: 1, fromFrame: 20, toFrame: 25 }]);
+    assert.deepEqual(sentControlTargets, [1]);
+
+    // Stall-timeout surfaces banner (#570), Retry restarts/reboots without reload, Return-to-Lobby clears banner cleanly.
+    currentView = roomView('lobby', 0);
+    probe.onWorkerMessage?.({
+      kind: 'error',
+      generation: 1,
+      code: 'stall-timeout',
+      message: 'Peer P2 timed out for 5s',
+    });
+    assert.equal(stallBanner.hidden, false);
+    assert.equal(stallDetail.textContent, 'Peer P2 timed out for 5s');
+
+    stallRetryBtn.click();
+    assert.equal(stallBanner.hidden, true);
+    assert.equal(started.length, 2);
+
+    probe.onWorkerMessage?.({
+      kind: 'error',
+      generation: 1,
+      code: 'stall-timeout',
+      message: 'Peer P2 timed out again',
+    });
+    assert.equal(stallBanner.hidden, false);
+    stallLobbyBtn.click();
+    assert.equal(stallBanner.hidden, true);
+    assert.equal(lobbyReturns, 1);
+    assert.equal(overlay.hidden, false);
+  } finally {
+    handle.dispose();
+  }
+});
+
+test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back to playing, abort blocks phantom reboot, onTornDown clears banner, guest hides predictor', async () => {
+  const probe: Probe = {
+    focus: 0,
+    onRom: null,
+    remoteInputs: [],
+    remoteAcks: [],
+    gapAsks: [],
+    neuralToggles: [],
+    neuralWeights: [],
+    bootParams: [],
+  };
+  Reflect.set(globalThis, 'knRoomProbe', probe);
+
+  const byId = new Map<string, FakeEl>();
+  for (const id of Object.values(PLAY_IDS)) byId.set(id, new FakeEl());
+  const startBtn = new FakeButton();
+  const modeSelect = new FakeSelect();
+  modeSelect.value = 'rollback';
+  const delaySelect = new FakeSelect();
+  delaySelect.value = '3';
+  const delayAuto = new FakeInput();
+  delayAuto.checked = true;
+  const delayEffective = new FakeEl();
+  const predictorSetting = new FakeEl();
+  const stallBanner = new FakeEl();
+  stallBanner.hidden = true;
+  const stallDetail = new FakeEl();
+  const stallRetryBtn = new FakeButton();
+  const stallLobbyBtn = new FakeButton();
+  const overlay = new FakeEl();
+  const gameScreen = new FakeEl();
+  const toolbar = new FakeEl();
+  byId.set(PLAY_IDS.startBtn, startBtn);
+  byId.set(PLAY_IDS.modeSelect, modeSelect);
+  byId.set(PLAY_IDS.delaySelect, delaySelect);
+  byId.set(PLAY_IDS.delayAuto, delayAuto);
+  byId.set(PLAY_IDS.delayEffective, delayEffective);
+  byId.set(PLAY_IDS.inputPredictorSetting, predictorSetting);
+  byId.set(PLAY_IDS.stallBanner, stallBanner);
+  byId.set(PLAY_IDS.stallDetail, stallDetail);
+  byId.set(PLAY_IDS.stallRetryBtn, stallRetryBtn);
+  byId.set(PLAY_IDS.stallLobbyBtn, stallLobbyBtn);
+  byId.set(PLAY_IDS.overlay, overlay);
+  byId.set(PLAY_IDS.game, gameScreen);
+  byId.set(PLAY_IDS.toolbar, toolbar);
+
+  const doc = Object.assign(Object.create(null), {
+    activeElement: null,
+    getElementById: (id: string) => byId.get(id) ?? null,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+
+  const shellBinder = createShellBinder({
+    doc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+  });
+
+  let localSlot = 0;
+  let currentView = roomView('lobby', 0);
+  const controller = Object.assign(Object.create(null), {
+    getLocalSlot: () => localSlot,
+    getLatestView: () => currentView,
+    startAttempt() {},
+    handleDesyncNotice() {},
+  });
+
+  // Transport exposes only getMeasuredRttMs returning null initially (simulating connected SFU without RTT probe yet).
+  let measuredRtt: number | null = null;
+  const transport = Object.assign(Object.create(null), {
+    localSlot: 0,
+    isConnected: () => true,
+    getRttMs: () => 40,
+    getMeasuredRttMs: () => measuredRtt,
+    onInputs: () => () => {},
+    onControl: () => () => {},
+    sendControl() {},
+    sendInputs() {},
+  });
+
+  const handle = mountLiveEmulator!({
+    doc,
+    stage: Object.assign(Object.create(null), new FakeEl()),
+    inputSab: new SharedArrayBuffer(64),
+    audioSab: new SharedArrayBuffer(128),
+    controller,
+    transport,
+    roomId: 'r-playing-retry',
+    soloRequested: false,
+    onShellEvent: (ev) => shellBinder.dispatch(ev),
+    onBootRejected: (attemptId) => shellBinder.noteBootRejected(attemptId),
+    onBootRetry: () => shellBinder.noteBootRetry?.(controller.getLatestView()),
+    onStatus() {},
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 15));
+    probe.onRom?.({ sha256: 'a'.repeat(64), name: 'Smash 64', bytes: new Uint8Array([1]), sizeBytes: 1, savedAtMs: 0 });
+    await new Promise((r) => setTimeout(r, 15));
+    shellBinder.noteOwnRom(true, currentView);
+
+    // Unmeasured SFU RTT lands on fallback 2f instead of synthetic 40ms -> 1f; measured 134ms -> 4f.
+    handle.applyRoomView(currentView);
+    assert.equal(handle.getAutoDelayFrames(), 2);
+    assert.equal(delayEffective.textContent, 'Auto (2f)');
+    measuredRtt = 134;
+    handle.applyRoomView(currentView);
+    assert.equal(handle.getAutoDelayFrames(), 4);
+
+    // Host switching modeSelect hides #input-predictor-setting in classic/streaming and restores in rollback.
+    modeSelect.value = 'classic';
+    for (const fn of modeSelect.handlers) fn();
+    assert.equal(predictorSetting.hidden, true);
+    modeSelect.value = 'rollback';
+    for (const fn of modeSelect.handlers) fn();
+    assert.equal(predictorSetting.hidden, false);
+
+    // Guest in a Classic room does NOT see #input-predictor-setting even when local #mode-select defaults to rollback.
+    localSlot = 1;
+    const guestClassicView: RoomView = { ...roomView('lobby', 0), mode: 'lockstep' };
+    currentView = guestClassicView;
+    handle.applyRoomView(guestClassicView);
+    assert.equal(predictorSetting.hidden, true);
+
+    // Move back to host slot 0 and boot playing attempt #1.
+    localSlot = 0;
+    currentView = roomView('playing', 1);
+    shellBinder.syncFromRoomView(currentView, true);
+    handle.applyRoomView(currentView);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(shellBinder.getState().screen, 'playing');
+    const bootsBeforeStall = probe.bootParams.length;
+
+    // Stall-timeout occurs during active attempt #1 -> shell reverts to lobby and banner shows.
+    probe.onWorkerMessage?.({
+      kind: 'error',
+      generation: 1,
+      code: 'stall-timeout',
+      message: 'Peer P2 unresponsive',
+    });
+    assert.equal(shellBinder.getState().screen, 'lobby');
+    assert.equal(stallBanner.hidden, false);
+
+    // Rapid double-click on Retry while playing re-boots once and transitions ShellBinder lobby -> loading -> playing.
+    stallRetryBtn.click();
+    stallRetryBtn.click();
+    assert.equal(stallBanner.hidden, true);
+    assert.equal(shellBinder.getState().screen, 'loading');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(probe.bootParams.length, bootsBeforeStall + 1);
+    assert.equal(shellBinder.getState().screen, 'playing');
+
+    // Stall-timeout again -> clicking Return to Lobby aborts attempt #1 and prevents subsequent RoomView from phantom rebooting!
+    probe.onWorkerMessage?.({
+      kind: 'error',
+      generation: 1,
+      code: 'stall-timeout',
+      message: 'Peer P2 timed out',
+    });
+    assert.equal(stallBanner.hidden, false);
+    stallLobbyBtn.click();
+    assert.equal(stallBanner.hidden, true);
+    assert.equal(shellBinder.getState().screen, 'lobby');
+    await new Promise((r) => setTimeout(r, 15));
+    const bootsAfterAbort = probe.bootParams.length;
+    handle.applyRoomView(roomView('playing', 1));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(probe.bootParams.length, bootsAfterAbort, 'aborted attempt must not auto-reboot on next RoomView');
+
+    // A newer attempt (#2) resumes normally, and onTornDown clears any stale stall banner when RoomDO ends match.
+    currentView = roomView('playing', 2);
+    handle.applyRoomView(currentView);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(probe.bootParams.length, bootsAfterAbort + 1);
+    probe.onWorkerMessage?.({
+      kind: 'error',
+      generation: 2,
+      code: 'stall-timeout',
+      message: 'Stale banner check',
+    });
+    assert.equal(stallBanner.hidden, false);
+    currentView = roomView('lobby', 2);
+    handle.applyRoomView(currentView);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(stallBanner.hidden, true, 'onTornDown must clear stale stall banner');
+  } finally {
+    shellBinder.dispose();
     handle.dispose();
   }
 });

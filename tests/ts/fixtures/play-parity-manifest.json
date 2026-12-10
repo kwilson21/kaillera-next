@@ -281,6 +281,30 @@
       "reason": "Discard action inside #v2-match-save-banner."
     },
     {
+      "id": "v2-stall-banner",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "Actionable stall-timeout recovery banner inside #room-notices (#570)."
+    },
+    {
+      "id": "v2-stall-detail",
+      "tag": "span",
+      "category": "architectural",
+      "reason": "Stall-timeout detail text inside #v2-stall-banner (#570)."
+    },
+    {
+      "id": "v2-stall-retry-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "User retry action button inside #v2-stall-banner (#570)."
+    },
+    {
+      "id": "v2-stall-lobby-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Return-to-lobby action button inside #v2-stall-banner (#570)."
+    },
+    {
       "id": "v2-diag-meta",
       "tag": "div",
       "category": "debug-diagnostic",
