@@ -127,6 +127,29 @@ function detachMediaElement(el: ViewerMediaElementLike | null, stopTracks: boole
   }
 }
 
+function stopUnusedTracks(
+  prevStream: RemoteMediaStreamLike | null,
+  keepStreams: ReadonlyArray<RemoteMediaStreamLike | null | undefined>,
+  stopTracks: boolean,
+): void {
+  if (!stopTracks || !prevStream) return;
+  const keep = new Set<StreamTrackLike>();
+  for (const s of keepStreams) {
+    if (!s) continue;
+    for (const t of s.getTracks()) {
+      keep.add(t);
+    }
+  }
+  for (const t of prevStream.getTracks()) {
+    if (keep.has(t)) continue;
+    try {
+      t.stop();
+    } catch {
+      // Ignore already-stopped tracks.
+    }
+  }
+}
+
 export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandle {
   const { doc } = opts;
   const stopTracks = opts.stopTracksOnDispose ?? true;
@@ -141,6 +164,8 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
   let audioEl: ViewerMediaElementLike | null = null;
   let attachedStream: RemoteMediaStreamLike | null = null;
   let attachedAudioStream: RemoteMediaStreamLike | null = null;
+  let videoPlayToken = 0;
+  let audioPlayToken = 0;
   let unmuteAbort: AbortController | null = null;
   let mediaAbort: AbortController | null = null;
   let watchAbort: AbortController | null = null;
@@ -191,20 +216,31 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
     doc.addEventListener('touchstart', onGesture, { capture: true, signal: ac.signal });
   };
 
-  const attemptPlay = (media: ViewerMediaElementLike, needsAudioRecovery: boolean): void => {
+  const attemptPlay = (
+    media: ViewerMediaElementLike,
+    kind: 'video' | 'audio',
+    stream: RemoteMediaStreamLike,
+    needsAudioRecovery: boolean,
+  ): void => {
+    const token = kind === 'video' ? ++videoPlayToken : ++audioPlayToken;
+    const isCurrentAttempt = (): boolean =>
+      !disposed &&
+      (kind === 'video' ? token === videoPlayToken : token === audioPlayToken) &&
+      media.srcObject === stream;
+
     if (typeof media.play !== 'function') {
-      if (needsAudioRecovery) armUnmuteBanner();
+      if (needsAudioRecovery && isCurrentAttempt()) armUnmuteBanner();
       return;
     }
     void media
       .play()
       .then(() => {
-        if (!disposed && needsAudioRecovery && media.muted) {
+        if (isCurrentAttempt() && needsAudioRecovery && media.muted) {
           armUnmuteBanner();
         }
       })
       .catch(() => {
-        if (disposed) return;
+        if (!isCurrentAttempt()) return;
         opts.onAutoplayBlocked?.();
         armUnmuteBanner();
       });
@@ -296,31 +332,21 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
   bindUnsupportedWatch();
 
   const detach = (): void => {
+    videoPlayToken += 1;
+    audioPlayToken += 1;
     disarmUnmuteBanner();
     mediaAbort?.abort();
     mediaAbort = null;
-    detachMediaElement(videoEl, stopTracks);
+    const prevVideoSrc = videoEl?.srcObject ?? null;
+    const prevAudioSrc = audioEl?.srcObject ?? null;
+    detachMediaElement(videoEl, false);
     videoEl = null;
-    detachMediaElement(audioEl, stopTracks);
+    detachMediaElement(audioEl, false);
     audioEl = null;
-    if (stopTracks && attachedStream) {
-      for (const t of attachedStream.getTracks()) {
-        try {
-          t.stop();
-        } catch {
-          // Ignore already-stopped tracks.
-        }
-      }
-    }
-    if (stopTracks && attachedAudioStream) {
-      for (const t of attachedAudioStream.getTracks()) {
-        try {
-          t.stop();
-        } catch {
-          // Ignore already-stopped tracks.
-        }
-      }
-    }
+    stopUnusedTracks(prevVideoSrc, [], stopTracks);
+    stopUnusedTracks(prevAudioSrc, [prevVideoSrc], stopTracks);
+    stopUnusedTracks(attachedStream, [prevVideoSrc, prevAudioSrc], stopTracks);
+    stopUnusedTracks(attachedAudioStream, [prevVideoSrc, prevAudioSrc, attachedStream], stopTracks);
     attachedStream = null;
     attachedAudioStream = null;
     if (overlayEl) {
@@ -356,34 +382,53 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
 
     attachStream(stream: RemoteMediaStreamLike): void {
       if (disposed) return;
+      const prevStream = attachedStream;
       attachedStream = stream;
       const hasVideo = stream.getVideoTracks().length > 0;
       const hasAudio = stream.getAudioTracks().length > 0;
       if (hasVideo) {
+        if (!attachedAudioStream && audioEl) {
+          audioPlayToken += 1;
+          detachMediaElement(audioEl, false);
+          audioEl = null;
+        }
         const video = ensureVideoElement();
-        if (!video) return;
-        video.muted = true;
-        if (video.srcObject !== stream) video.srcObject = stream;
-        attemptPlay(video, hasAudio);
-        return;
+        if (video) {
+          video.muted = true;
+          if (video.srcObject !== stream) video.srcObject = stream;
+          attemptPlay(video, 'video', stream, hasAudio);
+        }
+      } else {
+        if (videoEl) {
+          videoPlayToken += 1;
+          mediaAbort?.abort();
+          mediaAbort = null;
+          detachMediaElement(videoEl, false);
+          videoEl = null;
+        }
+        if (hasAudio) {
+          const audio = ensureAudioElement();
+          if (audio) {
+            audio.muted = true;
+            if (audio.srcObject !== stream) audio.srcObject = stream;
+            attemptPlay(audio, 'audio', stream, true);
+          }
+        }
       }
-      if (hasAudio) {
-        const audio = ensureAudioElement();
-        if (!audio) return;
-        audio.muted = true;
-        if (audio.srcObject !== stream) audio.srcObject = stream;
-        attemptPlay(audio, true);
-      }
+      stopUnusedTracks(prevStream, [attachedStream, attachedAudioStream], stopTracks);
     },
 
     attachAudioStream(stream: RemoteMediaStreamLike): void {
       if (disposed) return;
+      const prevAudioStream = attachedAudioStream;
       attachedAudioStream = stream;
       const audio = ensureAudioElement();
-      if (!audio) return;
-      audio.muted = true;
-      if (audio.srcObject !== stream) audio.srcObject = stream;
-      attemptPlay(audio, stream.getAudioTracks().length > 0);
+      if (audio) {
+        audio.muted = true;
+        if (audio.srcObject !== stream) audio.srcObject = stream;
+        attemptPlay(audio, 'audio', stream, stream.getAudioTracks().length > 0);
+      }
+      stopUnusedTracks(prevAudioStream, [attachedAudioStream, attachedStream], stopTracks);
     },
 
     triggerAudioUnmuteGesture(): void {
