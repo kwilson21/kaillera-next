@@ -8,9 +8,10 @@ interface WasmGlRegisterAttrs {
   readonly enableExtensionsByDefault: boolean;
 }
 
-/** Typed view of the Emscripten module exported by `/core/kn_core_webgl2.mjs` (`core/build.sh --webgl2`). */
+/** Typed view of the `kn_core_webgl2.mjs` (`core/build.sh --webgl2`). */
 export interface WasmCoreModule extends AudioCoreView {
   readonly HEAPU8: Uint8Array;
+  readonly HEAP32?: Int32Array;
   readonly GL: {
     registerContext(ctx: WebGL2RenderingContext, attrs: WasmGlRegisterAttrs): number;
     makeContextCurrent(handle: number): boolean;
@@ -31,6 +32,9 @@ export interface WasmCoreModule extends AudioCoreView {
     cy: number,
   ): number;
   _kn_host_rb_seal(slot: number, sealFrame: number): number;
+  _kn_host_rb_set_neural_enabled?(enabled: number): number;
+  _kn_neural_predictor_buffer?(): number;
+  _kn_configure_neural_predictor?(words: number): number;
   _kn_host_rb_get_highest_contiguous(slot: number): number;
   _kn_host_rb_step(buttons: number, lx: number, ly: number, cx: number, cy: number): number;
   _kn_host_rb_get_rollbacks(): number;
@@ -40,6 +44,10 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_deinit(): void;
 }
 
+const NEURAL_WEIGHT_WORDS = 692;
+const NEURAL_WEIGHT_BYTES = NEURAL_WEIGHT_WORDS * Int32Array.BYTES_PER_ELEMENT;
+const NEURAL_MODEL_B64_LEN = 4 * Math.ceil(NEURAL_WEIGHT_BYTES / 3);
+
 type CreateWasmCoreFn = (opts: { locateFile: (path: string) => string }) => Promise<WasmCoreModule>;
 
 export interface LoadedCore {
@@ -48,6 +56,8 @@ export interface LoadedCore {
   readonly glExt: WEBGL_lose_context | null;
   /** Initializes the rollback engine for one attempt; throws on a non-zero C return code. */
   rbInit(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number): void;
+  setNeuralEnabled?(enabled: boolean): void;
+  loadNeuralWeights?(modelB64: string): boolean;
   readonly bridge: CoreBridge;
   /** Idempotent and non-throwing: rb_destroy, deinit, then `loseContext()` so the GPU memory is released. */
   dispose(): { contextLost: boolean };
@@ -114,6 +124,33 @@ function buildBridge(core: WasmCoreModule): CoreBridge {
   };
 }
 
+export function uploadNeuralWeights(core: WasmCoreModule, modelB64: string): boolean {
+  if (
+    modelB64.length !== NEURAL_MODEL_B64_LEN ||
+    !core.HEAP32 ||
+    !core._kn_neural_predictor_buffer ||
+    !core._kn_configure_neural_predictor
+  ) {
+    return false;
+  }
+  try {
+    const raw = atob(modelB64);
+    if (raw.length !== NEURAL_WEIGHT_BYTES) return false;
+    const bytes = new Uint8Array(NEURAL_WEIGHT_BYTES);
+    for (let i = 0; i < NEURAL_WEIGHT_BYTES; i += 1) bytes[i] = raw.charCodeAt(i);
+    const ptr = core._kn_neural_predictor_buffer();
+    const start = ptr / Int32Array.BYTES_PER_ELEMENT;
+    if (!Number.isInteger(start) || start <= 0 || start + NEURAL_WEIGHT_WORDS > core.HEAP32.length) return false;
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < NEURAL_WEIGHT_WORDS; i += 1) {
+      core.HEAP32[start + i] = view.getInt32(i * Int32Array.BYTES_PER_ELEMENT, true);
+    }
+    return core._kn_configure_neural_predictor(NEURAL_WEIGHT_WORDS) === 1;
+  } catch {
+    return false;
+  }
+}
+
 /** Creates the WebGL2 context on `canvas`, instantiates the core, loads the ROM and runs one boot frame. */
 export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer): Promise<LoadedCore> {
   const gl = canvas.getContext('webgl2', {
@@ -148,6 +185,12 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
       if (rc !== 0) throw new Error(`Rollback engine initialization failed (code ${rc}).`);
       // The boot frame produced PCM that must not leak into the first drained frame.
       core._kn_host_audio_clear?.();
+    },
+    setNeuralEnabled(enabled) {
+      core._kn_host_rb_set_neural_enabled?.(enabled ? 1 : 0);
+    },
+    loadNeuralWeights(modelB64) {
+      return uploadNeuralWeights(core, modelB64);
     },
     bridge: buildBridge(core),
     dispose() {

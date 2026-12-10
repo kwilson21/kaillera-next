@@ -58,6 +58,12 @@ int kn_host_rb_seal(int slot, int32_t seal_frame) {
   return kn_rb_seal_slot(g_rb_eng, slot, seal_frame) ? 0 : -2;
 }
 
+int kn_host_rb_set_neural_enabled(int enabled) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  kn_rb_set_neural_enabled(g_rb_eng, enabled != 0);
+  return 0;
+}
+
 int32_t kn_host_rb_get_highest_contiguous(int slot) {
   if (!g_rb_active || g_rb_eng == NULL) return -1;
   if (slot < 0 || slot >= g_rb_eng->num_players) return -1;

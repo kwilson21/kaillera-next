@@ -28,6 +28,8 @@ export type WasmWorkerBootMessage = {
   readonly activeSlotMask: number;
   readonly delayFrames: number;
   readonly mode: AttemptMode;
+  readonly neuralEnabled?: boolean;
+  readonly neuralModelB64?: string;
 };
 
 export type WasmWorkerInMessage =
@@ -41,6 +43,24 @@ export type WasmWorkerInMessage =
     }
   /** Ack a remote peer reported in an input packet (D7): drives stalled-retransmit gap repair. */
   | { readonly kind: 'remote-ack'; readonly generation: number; readonly slot: number; readonly ackFrame: number }
+  | {
+      readonly kind: 'gap-ask';
+      readonly generation: number;
+      readonly fromSlot: number;
+      readonly targetSlot: number;
+      readonly fromFrame: number;
+      readonly toFrame: number;
+    }
+  | {
+      readonly kind: 'set-neural-enabled';
+      readonly generation: number;
+      readonly enabled: boolean;
+    }
+  | {
+      readonly kind: 'load-neural-weights';
+      readonly generation: number;
+      readonly modelB64: string;
+    }
   | {
       readonly kind: 'query-frontier';
       readonly generation: number;
@@ -74,6 +94,15 @@ export type WasmWorkerOutMessage =
       readonly startFrame: number;
       readonly ackFrame: number;
       readonly frames: readonly N64Input[];
+      readonly targetSlot?: number;
+    }
+  | {
+      readonly kind: 'gap-ask';
+      readonly generation: number;
+      readonly attemptId: number;
+      readonly targetSlot: number;
+      readonly fromFrame: number;
+      readonly toFrame: number;
     }
   | {
       readonly kind: 'stats';

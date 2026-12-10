@@ -40,6 +40,9 @@ extern void kn_host_audio_clear(void);
 extern int kn_host_audio_get_rate(void);
 extern int kn_host_rb_init(uint32_t attempt_id, int local_slot, int num_players, int delay_frames);
 extern int kn_host_rb_feed(int slot, int32_t frame, int buttons, int lx, int ly, int cx, int cy);
+extern int kn_host_rb_set_neural_enabled(int enabled);
+extern int32_t *kn_neural_predictor_buffer(void);
+extern int kn_configure_neural_predictor(int words);
 extern int kn_host_rb_step(int buttons, int lx, int ly, int cx, int cy);
 extern uint32_t kn_host_rb_get_rollbacks(void);
 extern uint32_t kn_host_rb_get_replay_frames(void);
@@ -322,6 +325,28 @@ static void test_rollback_engine_replays_are_not_buffered(void) {
   kn_host_rb_destroy();
 }
 
+static void test_bridge_neural_toggle_and_weights(void) {
+  kn_host_audio_clear();
+  CHECK(kn_host_rb_set_neural_enabled(0) == -1, "set_neural_enabled before init must return -1");
+  CHECK(kn_host_rb_init(2u, 0, 2, 2) == 0, "kn_host_rb_init failed");
+
+  int32_t *buf = kn_neural_predictor_buffer();
+  CHECK(buf != NULL, "neural predictor upload buffer missing");
+  memset(buf, 0, sizeof(int32_t) * (size_t)KN_NEURAL_WEIGHT_WORDS);
+  buf[0] = 32;
+  buf[KN_NEURAL_HIDDEN * KN_NEURAL_FEATURES] = 25600;
+  int action_w_off = KN_NEURAL_HIDDEN * KN_NEURAL_FEATURES + KN_NEURAL_HIDDEN;
+  int action_b_off = action_w_off + KN_NEURAL_ACTIONS * KN_NEURAL_HIDDEN;
+  buf[action_w_off + 18 * KN_NEURAL_HIDDEN] = 40;
+  buf[action_b_off + 18] = KN_NEURAL_SCORE_MARGIN + 200;
+  CHECK(kn_configure_neural_predictor(KN_NEURAL_WEIGHT_WORDS) == 1, "kn_configure_neural_predictor(692) failed");
+  CHECK(kn_host_rb_set_neural_enabled(0) == 0, "kn_host_rb_set_neural_enabled(0) failed");
+  CHECK(kn_host_rb_set_neural_enabled(1) == 0, "kn_host_rb_set_neural_enabled(1) failed");
+
+  kn_host_rb_destroy();
+  CHECK(kn_host_rb_set_neural_enabled(1) == -1, "set_neural_enabled after destroy must return -1");
+}
+
 int main(void) {
   uint8_t dummy_rom[64];
   memset(dummy_rom, 0x80, sizeof(dummy_rom));
@@ -331,6 +356,7 @@ int main(void) {
   test_forward_steps_fill_buffer_and_clear_resets();
   test_replay_steps_are_counted_but_not_buffered();
   test_rollback_engine_replays_are_not_buffered();
+  test_bridge_neural_toggle_and_weights();
 
   kn_host_deinit();
   printf("C11 v2 host audio native verification passed (forward PCM buffered, replay PCM counted but not buffered).\n");
