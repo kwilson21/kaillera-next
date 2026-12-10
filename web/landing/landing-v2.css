@@ -1,0 +1,97 @@
+.letters .L:nth-child(1) {
+  --i: 0;
+  --c: var(--p1);
+}
+.letters .L:nth-child(2) {
+  --i: 1;
+  --c: var(--p2);
+}
+.letters .L:nth-child(3) {
+  --i: 2;
+  --c: var(--p3);
+}
+.letters .L:nth-child(4) {
+  --i: 3;
+  --c: var(--p4);
+}
+.letters .L:nth-child(5) {
+  --i: 4;
+  --c: var(--p1);
+}
+.letters .L:nth-child(6) {
+  --i: 5;
+  --c: var(--p2);
+}
+.letters .L:nth-child(7) {
+  --i: 6;
+  --c: var(--p3);
+}
+.letters .L:nth-child(8) {
+  --i: 7;
+  --c: var(--p4);
+}
+.letters .L:nth-child(9) {
+  --i: 8;
+  --c: var(--accent);
+}
+.letters .L:nth-child(10) {
+  --i: 9;
+  --c: var(--p1);
+}
+.letters .L:nth-child(11) {
+  --i: 10;
+  --c: var(--p2);
+}
+.letters .L:nth-child(12) {
+  --i: 11;
+  --c: var(--p3);
+}
+.letters .L:nth-child(13) {
+  --i: 12;
+  --c: var(--p4);
+}
+
+.thumb img.entering,
+.screen-box img.entering {
+  opacity: 0;
+}
+
+.istick.dragging .cap {
+  transition: none;
+}
+
+.lite img.lite-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.lite button {
+  position: relative;
+  z-index: 1;
+}
+.lite .cap {
+  z-index: 1;
+}
+
+.hellod00d-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.95);
+  color: #0f8;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  font:
+    14px/2 'Courier New',
+    monospace;
+  z-index: 99999;
+  cursor: pointer;
+}
+.hellod00d-hero {
+  font-size: 48px;
+  font-weight: bold;
+  letter-spacing: 4px;
+  margin-bottom: 12px;
+}
