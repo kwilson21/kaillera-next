@@ -195,7 +195,14 @@ export interface RomOfferMeta {
 export interface RomTransferCoordinatorOptions {
   readonly transfers: Pick<
     ControlTransferManager,
-    'startSend' | 'expectReceive' | 'resumeTransfer' | 'confirmDelivery' | 'getNextExpectedOffset' | 'syncRoomView'
+    | 'startSend'
+    | 'expectReceive'
+    | 'resumeTransfer'
+    | 'confirmDelivery'
+    | 'cancelAllSends'
+    | 'cancelReceive'
+    | 'getNextExpectedOffset'
+    | 'syncRoomView'
   >;
   readonly onReceiverStep?: ((step: ReceiverStep) => void) | undefined;
   readonly onRomReceived?:
@@ -261,8 +268,11 @@ export class RomTransferCoordinator {
 
   setSharingEnabled(enabled: boolean): void {
     this.sharingEnabled = enabled;
-    if (!enabled && this.receiver.phase !== 'idle' && this.receiver.phase !== 'complete') {
-      this.applyReceiverEvent({ kind: 'sharing-off' });
+    if (!enabled) {
+      this.transfers.cancelAllSends('rom-changed');
+      if (this.receiver.phase !== 'idle' && this.receiver.phase !== 'complete') {
+        this.applyReceiverEvent({ kind: 'sharing-off' });
+      }
     } else if (enabled && this.acceptedOffer && this.receiver.phase === 'paused') {
       this.applyReceiverEvent({ kind: 'sharing-on' });
     }
@@ -274,8 +284,9 @@ export class RomTransferCoordinator {
     }
     const changed = this.hostRom?.sha256 !== rom?.sha256;
     this.hostRom = rom;
-    if (changed && this.receiver.phase !== 'idle') {
-      this.resetReceiver();
+    if (changed) {
+      this.transfers.cancelAllSends('rom-changed');
+      if (this.receiver.phase !== 'idle') this.resetReceiver('rom-changed');
     }
   }
 
@@ -307,6 +318,7 @@ export class RomTransferCoordinator {
     readonly offset: number;
     readonly attemptId?: number | undefined;
   }): Promise<SenderProgress> {
+    if (!this.sharingEnabled) throw new Error('ROM sharing is disabled');
     const existing = this.transfers.resumeTransfer(opts.transferId, opts.offset);
     if (existing) return existing;
     return this.shareRomToSlot({
@@ -318,6 +330,7 @@ export class RomTransferCoordinator {
   }
 
   resumeHostSend(transferId: string, offset: number): SenderProgress | null {
+    if (!this.sharingEnabled) return null;
     return this.transfers.resumeTransfer(transferId, offset);
   }
 
@@ -445,10 +458,12 @@ export class RomTransferCoordinator {
     this.transfers.expectReceive(expectOpts);
   }
 
-  private resetReceiver(): ReceiverStep {
+  private resetReceiver(reason: 'error' | 'rom-changed' = 'error'): ReceiverStep {
+    const id = this.activeTransferId;
     this.acceptedOffer = false;
     this.activeTransferId = null;
     this.activeOffer = null;
+    if (id) this.transfers.cancelReceive(id, reason, false);
     return this.applyReceiverEvent({ kind: 'reset' });
   }
 

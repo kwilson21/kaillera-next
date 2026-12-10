@@ -20,38 +20,63 @@ import {
 import { ControlTransferManager } from '../../web/transport/control-transfer-manager.ts';
 import { computeSha256Hex } from '../../web/transport/resumable-transfer.ts';
 
-function makeRoomView(overrides: Partial<RoomView> = {}): RoomView {
-  return {
-    roomId: 'RM07',
-    roomVersion: 1,
-    engineVersion: 'v2',
-    mode: 'rollback',
-    listed: true,
-    hasPassword: false,
-    captureAllowed: false,
-    roomOwnerId: 'p0',
-    matchHostSlot: 0,
-    attemptId: 1,
-    delay: 2,
-    gameId: 'ssb64',
-    romSha256: null,
-    sessionSaveHash: null,
-    seats: [0, 1, 2, 3].map((slot) => ({
-      slot,
-      pid: slot < 2 ? `p${slot}` : null,
-      name: slot < 2 ? `P${slot + 1}` : null,
-      seatGeneration: slot < 2 ? 1 : 0,
-      connected: slot < 2,
-      disconnectedAtMs: null,
-      sfuOnlyPreferred: false,
-      romReady: slot === 0,
-      sealedAtFrame: null,
-    })),
-    spectatorCount: 0,
-    state: 'lobby',
-    ...overrides,
-  };
+const SEAT = (slot: number) => ({
+  slot,
+  pid: slot < 2 ? `p${slot}` : null,
+  name: slot < 2 ? `P${slot + 1}` : null,
+  seatGeneration: slot < 2 ? 1 : 0,
+  connected: slot < 2,
+  disconnectedAtMs: null,
+  sfuOnlyPreferred: false,
+  romReady: slot === 0,
+  sealedAtFrame: null,
+});
+const makeRoomView = (romSha256: string | null = null, attemptId = 1): RoomView => ({
+  roomId: 'RM07',
+  roomVersion: 1,
+  engineVersion: 'v2',
+  mode: 'rollback',
+  listed: true,
+  hasPassword: false,
+  captureAllowed: false,
+  roomOwnerId: 'p0',
+  matchHostSlot: 0,
+  attemptId,
+  delay: 2,
+  gameId: 'ssb64',
+  romSha256,
+  sessionSaveHash: null,
+  seats: [0, 1, 2, 3].map(SEAT),
+  spectatorCount: 0,
+  state: 'lobby',
+});
+const offer = (transferId: string, sha256: string, size: number, attemptId = 1) => ({
+  transferId,
+  senderSlot: 0,
+  size,
+  sha256,
+  attemptId,
+});
+type FakePeer = ReturnType<LocalFakeNetwork['createPeer']>;
+type TransferEvtCb = NonNullable<ConstructorParameters<typeof ControlTransferManager>[0]['onEvent']>;
+interface MutableMgrCfg {
+  transport: FakePeer;
+  buffer: { getControlBufferedAmount: () => number; onControlBufferLow: () => () => void };
+  onEvent?: TransferEvtCb;
+  nowMs?: () => number;
+  stallDeadlineMs?: number;
 }
+function mkMgr(t: FakePeer, onEvent?: TransferEvtCb, nowMs?: () => number, stallDeadlineMs?: number) {
+  const cfg: MutableMgrCfg = {
+    transport: t,
+    buffer: { getControlBufferedAmount: () => 0, onControlBufferLow: () => () => {} },
+  };
+  if (onEvent) cfg.onEvent = onEvent;
+  if (nowMs) cfg.nowMs = nowMs;
+  if (stallDeadlineMs !== undefined) cfg.stallDeadlineMs = stallDeadlineMs;
+  return new ControlTransferManager(cfg);
+}
+const waitMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe('Stage 7 ROM transfer pure step & state machine', () => {
   it('enforces retry exhaustion -> stalled, <= 128 MiB guard, header mismatch restart, and sizeMismatch', () => {
@@ -120,43 +145,20 @@ describe('Stage 7 RomTransferCoordinator + ControlTransferManager integration', 
     const guestPeer = net.createPeer(1);
 
     let hostBuffered = 0;
-    const hostLow = new Set<() => void>();
-    const guestLow = new Set<() => void>();
     const receivedRoms: Array<{ sha256: string; name: string; bytes: Uint8Array }> = [];
     const progressObserved: number[] = [];
-
-    const hostTransport = {
-      localSlot: hostPeer.localSlot,
-      onInputs: hostPeer.onInputs.bind(hostPeer),
-      onControl: hostPeer.onControl.bind(hostPeer),
-      sendInputs: hostPeer.sendInputs.bind(hostPeer),
-      getActivePath: hostPeer.getActivePath.bind(hostPeer),
-      getRttMs: hostPeer.getRttMs.bind(hostPeer),
-      switchPath: hostPeer.switchPath.bind(hostPeer),
-      close: hostPeer.close.bind(hostPeer),
+    const hostTransport = Object.assign(Object.create(Object.getPrototypeOf(hostPeer)), hostPeer, {
       sendControl(msg: Parameters<typeof hostPeer.sendControl>[0], target?: number) {
         if (msg.type === 'transfer-chunk') hostBuffered += 16_384;
         hostPeer.sendControl(msg, target);
       },
-    };
-
+    });
     const hostMgr = new ControlTransferManager({
       transport: hostTransport,
-      buffer: {
-        getControlBufferedAmount: () => hostBuffered,
-        onControlBufferLow: (h) => (hostLow.add(h), () => hostLow.delete(h)),
-      },
+      buffer: { getControlBufferedAmount: () => hostBuffered, onControlBufferLow: () => () => {} },
       highWaterBytes: 16_384,
     });
-    const guestMgr = new ControlTransferManager({
-      transport: guestPeer,
-      buffer: {
-        getControlBufferedAmount: () => 0,
-        onControlBufferLow: (h) => (guestLow.add(h), () => guestLow.delete(h)),
-      },
-      onEvent: (ev) => guestCoord.handleTransferEvent(ev),
-    });
-
+    const guestMgr = mkMgr(guestPeer, (ev) => guestCoord.handleTransferEvent(ev));
     const hostCoord = new RomTransferCoordinator({ transfers: hostMgr });
     const guestCoord = new RomTransferCoordinator({
       transfers: guestMgr,
@@ -164,56 +166,38 @@ describe('Stage 7 RomTransferCoordinator + ControlTransferManager integration', 
       onRomReceived: (rom) => receivedRoms.push(rom),
     });
 
-    // > 128 MiB rejected on both host and guest
     assert.throws(
       () => hostCoord.setHostRom({ sha256: 'c'.repeat(64), name: 'big.z64', bytes: new Uint8Array(ROM_MAX_SIZE + 1) }),
       RangeError,
     );
-    const oversizeStep = guestCoord.acceptOffer({
-      transferId: 'rom-oversize',
-      senderSlot: 0,
-      size: ROM_MAX_SIZE + 1,
-      sha256: 'c'.repeat(64),
-    });
+    const oversizeStep = guestCoord.acceptOffer(offer('rom-oversize', 'c'.repeat(64), ROM_MAX_SIZE + 1));
     assert.equal(oversizeStep.next, 'abandoned');
     if (oversizeStep.next === 'abandoned') assert.equal(oversizeStep.reason, 'tooLarge');
 
     const payload = new Uint8Array(48 * 1024);
     for (let i = 0; i < payload.byteLength; i += 1) payload[i] = (i * 17) & 0xff;
     const sha = await computeSha256Hex(payload);
-
     hostCoord.setHostRom({ sha256: sha, name: 'ssb64.z64', bytes: payload });
     hostCoord.setSharingEnabled(true);
-    const view1 = makeRoomView({ romSha256: sha });
+    const view1 = makeRoomView(sha);
     hostCoord.syncRoomView(view1);
     guestCoord.syncRoomView(view1);
 
-    // Partial > 0 byte transfer + disconnect + resume from exact offset (16_384)
-    guestCoord.acceptOffer({
-      transferId: 'rom-partial',
-      senderSlot: 0,
-      size: payload.byteLength,
-      sha256: sha,
-      attemptId: 1,
-    });
+    guestCoord.acceptOffer(offer('rom-partial', sha, payload.byteLength));
     hostBuffered = 0;
     const p1 = await hostCoord.shareRomToSlot({ transferId: 'rom-partial', recipientSlot: 1, attemptId: 1 });
     assert.deepEqual([p1.pausedForBackpressure, p1.bytesSent], [true, 16_384]);
     net.stepNetwork();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(guestCoord.getReceiverState().received, 16_384);
-    assert.equal(progressObserved.includes(16_384), true);
+    await waitMs(15);
+    assert.deepEqual([guestCoord.getReceiverState().received, progressObserved.includes(16_384)], [16_384, true]);
 
-    // Simulate transient error cancel -> partial 16_384 bytes preserved across disconnect
     guestMgr.tick(Date.now() + 20_000);
     net.stepNetwork();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(guestCoord.getReceiverState().phase, 'paused');
-    assert.equal(guestCoord.getReceiverState().received, 16_384);
+    await waitMs(10);
+    assert.deepEqual([guestCoord.getReceiverState().phase, guestCoord.getReceiverState().received], ['paused', 16_384]);
 
     const rec = guestCoord.handleReconnect(false, false);
-    assert.equal(rec.step?.next, 'ask');
-    assert.equal(rec.resumeOffset, 16_384);
+    assert.deepEqual([rec.step?.next, rec.resumeOffset], ['ask', 16_384]);
 
     hostBuffered = 0;
     const resumedProgress = await hostCoord.resumeOrShareRomToSlot({
@@ -228,87 +212,107 @@ describe('Stage 7 RomTransferCoordinator + ControlTransferManager integration', 
       net.stepNetwork();
       hostMgr.tick(Date.now() + 100);
     }
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(receivedRoms.length, 1);
-    assert.deepEqual(receivedRoms[0]?.bytes, payload);
-    assert.equal(hostCoord.confirmHostDelivery('rom-partial'), true);
+    await waitMs(20);
+    assert.deepEqual(
+      [receivedRoms.length, receivedRoms[0]?.bytes, hostCoord.confirmHostDelivery('rom-partial')],
+      [1, payload, true],
+    );
 
     hostMgr.dispose();
     guestMgr.dispose();
   });
 
-  it('cancels cleanly on rom-changed, attempt-closed, and hash-mismatch', async () => {
+  it('cancels cleanly on rom-changed, attempt-closed, hash-mismatch, disabled sharing, user cancel, and paused invalidation', async () => {
     const net = new LocalFakeNetwork(8, { baseLatencyFrames: 0, jitterFrames: 0, lossRate: 0 });
     const hostPeer = net.createPeer(0);
     const guestPeer = net.createPeer(1);
     const events: string[] = [];
-
-    const hostMgr = new ControlTransferManager({
-      transport: hostPeer,
-      buffer: { getControlBufferedAmount: () => 0, onControlBufferLow: () => () => {} },
-    });
-    const guestMgr = new ControlTransferManager({
-      transport: guestPeer,
-      buffer: { getControlBufferedAmount: () => 0, onControlBufferLow: () => () => {} },
-      onEvent: (ev) => {
-        events.push(ev.type);
-        guestCoord.handleTransferEvent(ev);
-      },
+    const hostMgr = mkMgr(hostPeer);
+    const guestMgr = mkMgr(guestPeer, (ev) => {
+      events.push(ev.type);
+      guestCoord.handleTransferEvent(ev);
     });
     const hostCoord = new RomTransferCoordinator({ transfers: hostMgr });
     const guestCoord = new RomTransferCoordinator({ transfers: guestMgr });
-
     const payload = new Uint8Array(16_384).fill(0x3a);
     const sha = await computeSha256Hex(payload);
-    const view1 = makeRoomView({ romSha256: sha, attemptId: 1 });
+    const view1 = makeRoomView(sha, 1);
     hostCoord.syncRoomView(view1);
     guestCoord.syncRoomView(view1);
     hostCoord.setHostRom({ sha256: sha, name: 'ssb64.z64', bytes: payload });
     hostCoord.setSharingEnabled(true);
 
-    // 1. rom-changed cancels active transfer
-    guestCoord.acceptOffer({
-      transferId: 'rom-chg',
-      senderSlot: 0,
-      size: payload.byteLength,
-      sha256: sha,
-      attemptId: 1,
-    });
-    guestCoord.syncRoomView(makeRoomView({ romSha256: 'd'.repeat(64), attemptId: 1 }));
-    assert.equal(guestCoord.getReceiverState().phase, 'idle');
-    assert.equal(guestCoord.getActiveTransferId(), null);
+    guestCoord.acceptOffer(offer('rom-chg', sha, payload.byteLength));
+    guestCoord.syncRoomView(makeRoomView('d'.repeat(64), 1));
+    assert.deepEqual([guestCoord.getReceiverState().phase, guestCoord.getActiveTransferId()], ['idle', null]);
 
-    // 2. attempt-closed cancels active transfer
-    guestCoord.acceptOffer({
-      transferId: 'rom-att',
-      senderSlot: 0,
-      size: payload.byteLength,
-      sha256: sha,
-      attemptId: 1,
-    });
-    guestCoord.syncRoomView(makeRoomView({ romSha256: sha, attemptId: 2 }));
-    assert.equal(guestCoord.getReceiverState().phase, 'idle');
-    assert.equal(guestCoord.getActiveTransferId(), null);
+    guestCoord.acceptOffer(offer('rom-att', sha, payload.byteLength));
+    guestCoord.syncRoomView(makeRoomView(sha, 2));
+    assert.deepEqual([guestCoord.getReceiverState().phase, guestCoord.getActiveTransferId()], ['idle', null]);
 
-    // 3. hash-mismatch resets receiver cleanly
     const badSha = 'e'.repeat(64);
-    const v2 = makeRoomView({ romSha256: badSha, attemptId: 2 });
+    const v2 = makeRoomView(badSha, 2);
     hostCoord.syncRoomView(v2);
     guestCoord.syncRoomView(v2);
     hostCoord.setHostRom({ sha256: badSha, name: 'corrupt.z64', bytes: payload });
-    guestCoord.acceptOffer({
-      transferId: 'rom-bad',
-      senderSlot: 0,
-      size: payload.byteLength,
-      sha256: badSha,
-      attemptId: 2,
-    });
+    guestCoord.acceptOffer(offer('rom-bad', badSha, payload.byteLength, 2));
     await hostCoord.shareRomToSlot({ transferId: 'rom-bad', recipientSlot: 1, attemptId: 2 });
     net.stepNetwork();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(events.includes('hash-mismatch'), true);
-    assert.equal(guestCoord.getReceiverState().phase, 'idle');
+    await waitMs(15);
+    assert.deepEqual([events.includes('hash-mismatch'), guestCoord.getReceiverState().phase], [true, 'idle']);
 
+    hostCoord.setHostRom({ sha256: sha, name: 'ssb64.z64', bytes: payload });
+    hostCoord.syncRoomView(view1);
+    guestCoord.syncRoomView(view1);
+    hostCoord.setSharingEnabled(true);
+    await hostCoord.shareRomToSlot({ transferId: 'rom-stop', recipientSlot: 1, attemptId: 1 });
+    assert.ok(hostMgr.getSenderProgress('rom-stop'));
+    hostCoord.setSharingEnabled(false);
+    assert.deepEqual([hostMgr.getSenderProgress('rom-stop'), hostCoord.resumeHostSend('rom-stop', 0)], [null, null]);
+    await assert.rejects(
+      () => hostCoord.resumeOrShareRomToSlot({ transferId: 'rom-stop', recipientSlot: 1, offset: 0, attemptId: 1 }),
+      /disabled/,
+    );
+
+    hostCoord.setSharingEnabled(true);
+    guestCoord.acceptOffer(offer('rom-cancel', sha, payload.byteLength));
+    await hostCoord.shareRomToSlot({ transferId: 'rom-cancel', recipientSlot: 1, attemptId: 1 });
+    assert.deepEqual([guestCoord.cancel().state.phase, guestMgr.getNextExpectedOffset('rom-cancel')], ['idle', null]);
+    net.stepNetwork();
+    assert.equal(hostMgr.getSenderProgress('rom-cancel'), null);
+
+    let fakeNow = 1_000;
+    const dlGuest = mkMgr(
+      guestPeer,
+      (ev) => dlCoord.handleTransferEvent(ev),
+      () => fakeNow,
+      500,
+    );
+    const dlCoord = new RomTransferCoordinator({ transfers: dlGuest });
+    dlCoord.syncRoomView(makeRoomView(sha, 3));
+    dlCoord.acceptOffer(offer('rom-dl', sha, 32_768, 3));
+    const chunk0 = {
+      type: 'transfer-chunk' as const,
+      transferId: 'rom-dl',
+      attemptId: 3,
+      recipient: 1,
+      sha256: sha,
+      offset: 0,
+      totalBytes: 32_768,
+      dataB64: Buffer.from(new Uint8Array(16_384).fill(0x5c)).toString('base64'),
+    };
+    hostPeer.sendControl(chunk0, 1);
+    net.stepNetwork();
+    await waitMs(10);
+    assert.equal(dlGuest.getNextExpectedOffset('rom-dl'), 16_384);
+    fakeNow = 2_000;
+    hostPeer.sendControl({ ...chunk0, offset: 16_384 }, 1);
+    net.stepNetwork();
+    await waitMs(15);
+    assert.deepEqual([dlGuest.getNextExpectedOffset('rom-dl'), dlCoord.getReceiverState().phase], [16_384, 'paused']);
+    dlCoord.syncRoomView(makeRoomView(sha, 4));
+    assert.deepEqual([dlCoord.getReceiverState().phase, dlGuest.getNextExpectedOffset('rom-dl')], ['idle', null]);
+    dlGuest.dispose();
     hostMgr.dispose();
     guestMgr.dispose();
   });
