@@ -112,4 +112,17 @@ test('neural-weights parses committed static model JSON, persists toggle safely,
     true,
   );
   assert.equal(await fetchNeuralWeightsB64(async () => new Response('not-found', { status: 404 })), null);
+
+  let observedSignal: AbortSignal | undefined;
+  let aborted = false;
+  const stalledResult = await fetchNeuralWeightsB64(async (_url, init) => {
+    observedSignal = init?.signal ?? undefined;
+    observedSignal?.addEventListener('abort', () => {
+      aborted = true;
+    });
+    return new Promise<Response>(() => {});
+  }, 15);
+  assert.equal(stalledResult, null);
+  assert.equal(aborted, true);
+  assert.equal(observedSignal?.aborted, true);
 });

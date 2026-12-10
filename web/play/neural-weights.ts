@@ -1,3 +1,5 @@
+import { startShellWait } from './shell-waits.ts';
+
 export const NEURAL_PREDICTION_STORAGE_KEY = 'kn-neural-prediction';
 export const DEFAULT_NEURAL_WEIGHTS_FETCH_TIMEOUT_MS = 3_000;
 export const NEURAL_WEIGHTS_URL = '/static/neural_predictor_model.json';
@@ -69,16 +71,30 @@ export async function fetchNeuralWeightsB64(
   timeoutMs = DEFAULT_NEURAL_WEIGHTS_FETCH_TIMEOUT_MS,
 ): Promise<string | null> {
   const fetcher = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
-  if (!fetcher) return null;
+  if (!fetcher || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let rejectAbort: ((reason?: Error) => void) | null = null;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  const wait = startShellWait(
+    'site-meta-fetch',
+    () => {
+      controller?.abort();
+      rejectAbort?.(new Error('Neural weights fetch timed out'));
+    },
+    timeoutMs,
+  );
   try {
-    const signal =
-      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(timeoutMs)
-        : undefined;
-    const res = await fetcher(NEURAL_WEIGHTS_URL, signal ? { signal } : undefined);
+    const res = await Promise.race([
+      fetcher(NEURAL_WEIGHTS_URL, controller ? { signal: controller.signal } : undefined),
+      aborted,
+    ]);
     if (!res.ok) return null;
-    return parseNeuralModelJson(await res.text());
+    return parseNeuralModelJson(await Promise.race([res.text(), aborted]));
   } catch {
     return null;
+  } finally {
+    wait.cancel();
   }
 }
