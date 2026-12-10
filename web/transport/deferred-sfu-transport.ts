@@ -40,6 +40,11 @@ export class DeferredSfuTransport implements TransportAdapter {
     return this.inner?.getRttMs(remoteSlot) ?? 40;
   }
 
+  getMeasuredRttMs(remoteSlot: number): number | null {
+    if (!this.isConnected() || !this.inner) return null;
+    return this.inner.getMeasuredRttMs ? this.inner.getMeasuredRttMs(remoteSlot) : this.inner.getRttMs(remoteSlot);
+  }
+
   isConnected(): boolean {
     return this.inner?.getState() === 'connected';
   }

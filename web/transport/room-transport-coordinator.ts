@@ -181,6 +181,7 @@ export class RoomTransportCoordinator implements TransportAdapter {
       },
       getActivePath: (): TransportPath => 'sfu',
       getRttMs: (slot) => sfu.getRttMs(slot),
+      getMeasuredRttMs: (slot) => (sfu.getMeasuredRttMs ? sfu.getMeasuredRttMs(slot) : sfu.getRttMs(slot)),
       sendInputs: (payload, target) => sfu.sendInputs(payload, target),
       sendControl: (message, target) =>
         message.type === 'rtc-signal' && this.signalPort
@@ -245,6 +246,11 @@ export class RoomTransportCoordinator implements TransportAdapter {
 
   getRttMs(remoteSlot: number): number {
     return this.controller ? this.controller.getTransport().getRttMs(remoteSlot) : this.sfu.getRttMs(remoteSlot);
+  }
+
+  getMeasuredRttMs(remoteSlot: number): number | null {
+    const active = this.controller ? this.controller.getTransport() : this.sfu;
+    return active.getMeasuredRttMs ? active.getMeasuredRttMs(remoteSlot) : active.getRttMs(remoteSlot);
   }
 
   syncRoomView(view: RoomView, localPid: string, nowMs: number = this.nowMsFn()): void {

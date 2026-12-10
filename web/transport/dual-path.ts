@@ -181,6 +181,13 @@ export class DualPathTransport implements TransportAdapter {
     return this.sfu.getRttMs(remoteSlot);
   }
 
+  getMeasuredRttMs(remoteSlot: number): number | null {
+    if (this.activePath === 'direct-1v1' && this.direct) {
+      return this.direct.getMeasuredRttMs ? this.direct.getMeasuredRttMs(remoteSlot) : this.direct.getRttMs(remoteSlot);
+    }
+    return this.sfu.getMeasuredRttMs ? this.sfu.getMeasuredRttMs(remoteSlot) : this.sfu.getRttMs(remoteSlot);
+  }
+
   sendInputs(payload: Uint8Array, targetSlot?: number): void {
     if (this.activePath === 'direct-1v1' && this.direct) {
       this.direct.sendInputs(payload, targetSlot);
