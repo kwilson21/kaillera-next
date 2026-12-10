@@ -26,6 +26,7 @@
     "web/landing/**/*.ts",
     "web/transport/**/*.ts",
     "web/play/**/*.ts",
+    "web/site/**/*.ts",
     "shared/**/*.ts",
     "worker/src/**/*.ts",
     "scripts/**/*.ts",

@@ -48,6 +48,7 @@ export default defineConfig({
         'web/join/**/*.ts',
         'web/landing/**/*.ts',
         'web/play/**/*.ts',
+        'web/site/**/*.ts',
         'web/ui/**/*.ts',
       ],
       rules: {
