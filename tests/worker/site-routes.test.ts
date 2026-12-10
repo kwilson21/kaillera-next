@@ -418,17 +418,39 @@ describe('Worker public site endpoints', () => {
     assert.equal(await root.text(), 'asset:/lobby/lobby-v2.html');
   });
 
-  it('build-web.mjs stages version.json, changelog.json, og/, privacy.html and gates core only when KN_REQUIRE_CORE=1', () => {
+  it('/join and /join/ serve join.html without COEP and keep the landing CSP script-src strict', async () => {
+    const env = makeEnv();
+    for (const path of ['/join', '/join/', '/join?room=ABC123&sfu=livekit']) {
+      const res = await env.app.request(`https://worker.test${path}`);
+      assert.equal(res.status, 200, path);
+      assert.equal(await res.text(), 'asset:/join.html', path);
+      assert.equal(res.headers.get('cross-origin-embedder-policy'), null, path);
+      const csp = res.headers.get('content-security-policy') ?? '';
+      const scriptSrc = csp.split(';').find((d) => d.trim().startsWith('script-src')) ?? '';
+      assert.match(scriptSrc, /'self'/, path);
+      assert.doesNotMatch(scriptSrc, /unsafe-inline|unsafe-eval/, path);
+    }
+  });
+
+  it('build-web.mjs stages version.json, changelog.json, og/, privacy.html, join.html and gates core only when KN_REQUIRE_CORE=1', () => {
     const outDir = mkdtempSync(join(tmpdir(), 'kn-dist-'));
     const emptyCore = mkdtempSync(join(tmpdir(), 'kn-core-'));
     try {
       const { KN_REQUIRE_CORE: _ignored, ...inherited } = process.env;
       const baseEnv = { ...inherited, KN_WORKER_ASSETS_DIR: outDir, KN_CORE_DIST: emptyCore };
       execFileSync(process.execPath, ['scripts/build-web.mjs'], { cwd: REPO_ROOT, env: baseEnv, stdio: 'pipe' });
-      for (const rel of ['static/version.json', 'static/changelog.json', 'static/og/home.png', 'privacy.html']) {
+      for (const rel of [
+        'static/version.json',
+        'static/changelog.json',
+        'static/og/home.png',
+        'privacy.html',
+        'join.html',
+        'static/dist/v2-join.js',
+      ]) {
         assert.equal(existsSync(join(outDir, rel)), true, `${rel} must be staged`);
       }
       assert.match(readFileSync(join(outDir, 'static/version.json'), 'utf8'), /"version"/);
+      assert.match(readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8'), /^COPY web\/join web\/join$/m);
 
       assert.throws(
         () =>

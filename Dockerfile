@@ -12,6 +12,7 @@ COPY web/src web/src
 COPY web/audio web/audio
 COPY web/demo web/demo
 COPY web/input web/input
+COPY web/join web/join
 COPY web/lobby web/lobby
 COPY web/netcode web/netcode
 COPY web/play web/play
