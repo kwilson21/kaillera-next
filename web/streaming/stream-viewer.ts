@@ -102,24 +102,8 @@ function isMediaElement(el: ViewerElementLike): el is ViewerMediaElementLike {
   return 'muted' in el && 'srcObject' in el;
 }
 
-function detachMediaElement(el: ViewerMediaElementLike | null, stopTracks: boolean): void {
+function removeNode(el: ViewerElementLike | null | undefined): void {
   if (!el) return;
-  try {
-    el.pause?.();
-  } catch {
-    // Ignore pause errors on torn-down media elements.
-  }
-  const stream = el.srcObject;
-  if (stopTracks && stream) {
-    for (const track of stream.getTracks()) {
-      try {
-        track.stop();
-      } catch {
-        // Ignore already-stopped tracks.
-      }
-    }
-  }
-  el.srcObject = null;
   if (typeof el.remove === 'function') {
     el.remove();
   } else if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
@@ -127,25 +111,37 @@ function detachMediaElement(el: ViewerMediaElementLike | null, stopTracks: boole
   }
 }
 
+function detachMediaElement(el: ViewerMediaElementLike | null): void {
+  if (!el) return;
+  try {
+    el.pause?.();
+  } catch {
+    // Ignore pause errors on torn-down media elements.
+  }
+  el.srcObject = null;
+  removeNode(el);
+}
+
 function stopUnusedTracks(
-  prevStream: RemoteMediaStreamLike | null,
+  prevStreams: ReadonlyArray<RemoteMediaStreamLike | null | undefined>,
   keepStreams: ReadonlyArray<RemoteMediaStreamLike | null | undefined>,
   stopTracks: boolean,
 ): void {
-  if (!stopTracks || !prevStream) return;
+  if (!stopTracks) return;
   const keep = new Set<StreamTrackLike>();
   for (const s of keepStreams) {
-    if (!s) continue;
-    for (const t of s.getTracks()) {
-      keep.add(t);
-    }
+    if (s) for (const t of s.getTracks()) keep.add(t);
   }
-  for (const t of prevStream.getTracks()) {
-    if (keep.has(t)) continue;
-    try {
-      t.stop();
-    } catch {
-      // Ignore already-stopped tracks.
+  for (const prev of prevStreams) {
+    if (!prev) continue;
+    for (const t of prev.getTracks()) {
+      if (keep.has(t)) continue;
+      keep.add(t);
+      try {
+        t.stop();
+      } catch {
+        // Ignore already-stopped tracks.
+      }
     }
   }
 }
@@ -159,6 +155,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
   let disposed = false;
   let watchInsteadActive = false;
   let audioGesturePending = false;
+  let audioUnmuted = false;
   let overlayEl: ViewerElementLike | null = null;
   let videoEl: ViewerMediaElementLike | null = null;
   let audioEl: ViewerMediaElementLike | null = null;
@@ -185,6 +182,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
   const applyUnmute = (): void => {
     disarmUnmuteBanner();
     if (disposed) return;
+    audioUnmuted = true;
     if (videoEl) {
       videoEl.muted = false;
       if (videoEl.paused) {
@@ -241,6 +239,8 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
       })
       .catch(() => {
         if (!isCurrentAttempt()) return;
+        media.muted = true;
+        audioUnmuted = false;
         opts.onAutoplayBlocked?.();
         armUnmuteBanner();
       });
@@ -276,7 +276,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
     raw.id = 'guest-video';
     raw.autoplay = true;
     raw.playsInline = true;
-    raw.muted = true;
+    raw.muted = !audioUnmuted;
     raw.disableRemotePlayback = true;
     raw.setAttribute?.('playsinline', '');
     mediaAbort?.abort();
@@ -302,7 +302,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
     if (!isMediaElement(raw)) return null;
     raw.id = 'guest-audio';
     raw.autoplay = true;
-    raw.muted = true;
+    raw.muted = !audioUnmuted;
     overlay.appendChild?.(raw);
     audioEl = raw;
     return raw;
@@ -334,30 +334,35 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
   const detach = (): void => {
     videoPlayToken += 1;
     audioPlayToken += 1;
+    audioUnmuted = false;
     disarmUnmuteBanner();
     mediaAbort?.abort();
     mediaAbort = null;
     const prevVideoSrc = videoEl?.srcObject ?? null;
     const prevAudioSrc = audioEl?.srcObject ?? null;
-    detachMediaElement(videoEl, false);
+    detachMediaElement(videoEl);
     videoEl = null;
-    detachMediaElement(audioEl, false);
+    detachMediaElement(audioEl);
     audioEl = null;
-    stopUnusedTracks(prevVideoSrc, [], stopTracks);
-    stopUnusedTracks(prevAudioSrc, [prevVideoSrc], stopTracks);
-    stopUnusedTracks(attachedStream, [prevVideoSrc, prevAudioSrc], stopTracks);
-    stopUnusedTracks(attachedAudioStream, [prevVideoSrc, prevAudioSrc, attachedStream], stopTracks);
+    stopUnusedTracks([prevVideoSrc, prevAudioSrc, attachedStream, attachedAudioStream], [], stopTracks);
     attachedStream = null;
     attachedAudioStream = null;
-    if (overlayEl) {
-      if (typeof overlayEl.remove === 'function') {
-        overlayEl.remove();
-      } else if (overlayEl.parentNode && typeof overlayEl.parentNode.removeChild === 'function') {
-        overlayEl.parentNode.removeChild(overlayEl);
-      }
-      overlayEl = null;
-    }
+    removeNode(overlayEl);
+    overlayEl = null;
     setElementShown(doc.getElementById(PLAY_IDS.playCanvas), true);
+  };
+
+  const bindMedia = (
+    el: ViewerMediaElementLike | null,
+    kind: 'video' | 'audio',
+    stream: RemoteMediaStreamLike,
+    keepUnmuted: boolean,
+    needsAudio: boolean,
+  ): void => {
+    if (!el) return;
+    el.muted = !keepUnmuted;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    attemptPlay(el, kind, stream, needsAudio);
   };
 
   return {
@@ -389,33 +394,26 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
       if (hasVideo) {
         if (!attachedAudioStream && audioEl) {
           audioPlayToken += 1;
-          detachMediaElement(audioEl, false);
+          detachMediaElement(audioEl);
           audioEl = null;
         }
         const video = ensureVideoElement();
-        if (video) {
-          video.muted = true;
-          if (video.srcObject !== stream) video.srcObject = stream;
-          attemptPlay(video, 'video', stream, hasAudio);
-        }
+        bindMedia(video, 'video', stream, audioUnmuted || (video ? !video.muted : false), hasAudio);
       } else {
+        const wasVideoUnmuted = videoEl ? !videoEl.muted : false;
         if (videoEl) {
           videoPlayToken += 1;
           mediaAbort?.abort();
           mediaAbort = null;
-          detachMediaElement(videoEl, false);
+          detachMediaElement(videoEl);
           videoEl = null;
         }
         if (hasAudio) {
           const audio = ensureAudioElement();
-          if (audio) {
-            audio.muted = true;
-            if (audio.srcObject !== stream) audio.srcObject = stream;
-            attemptPlay(audio, 'audio', stream, true);
-          }
+          bindMedia(audio, 'audio', stream, audioUnmuted || wasVideoUnmuted || (audio ? !audio.muted : false), true);
         }
       }
-      stopUnusedTracks(prevStream, [attachedStream, attachedAudioStream], stopTracks);
+      stopUnusedTracks([prevStream], [attachedStream, attachedAudioStream], stopTracks);
     },
 
     attachAudioStream(stream: RemoteMediaStreamLike): void {
@@ -423,12 +421,9 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
       const prevAudioStream = attachedAudioStream;
       attachedAudioStream = stream;
       const audio = ensureAudioElement();
-      if (audio) {
-        audio.muted = true;
-        if (audio.srcObject !== stream) audio.srcObject = stream;
-        attemptPlay(audio, 'audio', stream, stream.getAudioTracks().length > 0);
-      }
-      stopUnusedTracks(prevAudioStream, [attachedAudioStream, attachedStream], stopTracks);
+      const keep = audioUnmuted || (videoEl ? !videoEl.muted : false) || (audio ? !audio.muted : false);
+      bindMedia(audio, 'audio', stream, keep, stream.getAudioTracks().length > 0);
+      stopUnusedTracks([prevAudioStream], [attachedAudioStream, attachedStream], stopTracks);
     },
 
     triggerAudioUnmuteGesture(): void {
