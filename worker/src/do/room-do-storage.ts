@@ -128,6 +128,7 @@ export interface VerifyMemberInput {
   readonly spectatorPid?: string;
   readonly forNewSfuSession?: boolean | undefined;
   readonly forSfuCredentials?: boolean | undefined;
+  readonly forSfuProxy?: boolean | undefined;
 }
 
 export interface VerifyMemberResult {
@@ -148,7 +149,8 @@ export interface RoomDOControllerOptions {
   readonly lobby?: LobbyPublisher;
   readonly nowMs?: () => number;
   readonly reconnectTokenTtlSec?: number;
-  readonly onBroadcast?: (event: RoomBroadcastEvent) => void;
+  readonly onBroadcast?: ((event: RoomBroadcastEvent) => void) | undefined;
+  readonly onSfuSessionsEvicted?: ((sessionIds: readonly string[]) => void | Promise<void>) | undefined;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -175,6 +177,7 @@ export interface RegisterSfuSessionResult {
   readonly changed: boolean;
   readonly rateLimited: boolean;
   readonly reason?: string | null | undefined;
+  readonly evictedSessionIds?: readonly string[] | undefined;
 }
 
 export interface VerifySfuSessionInput {
@@ -248,6 +251,7 @@ export const VerifyMemberRequestSchema = z
     spectatorPid: z.string().min(1).max(64).optional(),
     forNewSfuSession: z.boolean().optional(),
     forSfuCredentials: z.boolean().optional(),
+    forSfuProxy: z.boolean().optional(),
   })
   .strict();
 
@@ -283,6 +287,7 @@ export const RegisterSfuSessionResponseSchema = z.object({
   changed: z.boolean().optional(),
   rateLimited: z.boolean().optional(),
   reason: z.string().nullable().optional(),
+  evictedSessionIds: z.array(z.string()).optional(),
 });
 
 interface MutableUploadScopeRes {

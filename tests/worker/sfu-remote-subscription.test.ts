@@ -2,28 +2,54 @@ import assert from 'node:assert/strict';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { z } from 'zod';
-import { WIRE_VERSION } from '../../shared/constants.ts';
+import { DISCONNECT_GRACE_S, WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
 import { RoomDOController } from '../../worker/src/do/room-do.ts';
-import { SFU_SESSION_WINDOW_MS } from '../../worker/src/do/room-sfu-sessions.ts';
-import { createLocalWorkerHarness, createWorkerApp } from '../../worker/src/index.ts';
-import { SfuCredentialBroker } from '../../worker/src/sfu/provider.ts';
+import type { RoomDirectoryAdapter } from '../../worker/src/http/api-schemas.ts';
+import { createCloudflareDeps, createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
+import type { SfuSessionRecord } from '../../worker/src/do/room-do-storage.ts';
+import {
+  MAX_SFU_RATE_LOG_KEYS,
+  SFU_PROXY_MAX_PER_WINDOW,
+  SFU_PROXY_WINDOW_MS,
+  SFU_SESSION_REPLACE_COOLDOWN_MS,
+  SFU_SESSION_WINDOW_MS,
+  applySfuVerifyRateLimit,
+  checkSfuSessionRateLimit,
+  evictSpectatorSfuSessions,
+} from '../../worker/src/do/room-sfu-sessions.ts';
+import { createWorkerApp } from '../../worker/src/index.ts';
+import { SfuCredentialBroker, type CfRealtimeSessionCloser } from '../../worker/src/sfu/provider.ts';
+import { SFU_PROXY_IP_MAX_PER_WINDOW, SfuCredentialLimiter } from '../../worker/src/sfu/turn.ts';
 
 const SIGN_SECRET = 'sfu-remote-sub-signing-secret-32-bytes!!';
 const IP_SALT = 'sfu-remote-sub-ip-hash-salt-32-bytes!!!!';
 const ADMIN_KEY = 'sfu-remote-sub-admin-key-2026';
 
-function makeEnv(opts: { readonly cfTurnConfigured?: boolean } = {}) {
+function makeEnv(
+  opts: {
+    readonly cfTurnConfigured?: boolean;
+    readonly tracksNewMids?: readonly string[];
+    readonly cfRealtimeSessionCloser?: CfRealtimeSessionCloser;
+    readonly registerOverride?: RoomDirectoryAdapter['registerSfuSession'];
+  } = {},
+) {
   const clock = { ms: 1_700_000_000_000 };
   const calls: string[] = [];
-  const upstreamCalls: Array<{ readonly url: string; readonly method: string | undefined }> = [];
+  const upstreamCalls: Array<{ readonly url: string; readonly method: string | undefined; readonly body: string }> = [];
   const broadcasts: Array<{ roomId: string; view: RoomView }> = [];
+  const evictedBatches: Array<readonly string[]> = [];
   let seq = 0;
+  let brokerRef: SfuCredentialBroker | undefined;
   const harness = createLocalWorkerHarness(SIGN_SECRET, {
     nowMs: () => clock.ms,
     onRoomBroadcast: (roomId, ev) => {
       if (ev.type === 'room-view') broadcasts.push({ roomId, view: ev.view });
+    },
+    onSfuSessionsEvicted: (sessionIds) => {
+      evictedBatches.push(sessionIds);
+      void brokerRef?.closeCloudflareRealtimeSessions(sessionIds);
     },
   });
   const brokerCfg: ConstructorParameters<typeof SfuCredentialBroker>[0] = {
@@ -35,31 +61,42 @@ function makeEnv(opts: { readonly cfTurnConfigured?: boolean } = {}) {
     fetchFn: async (input, init) => {
       const url = String(input);
       calls.push(url);
-      upstreamCalls.push({ url, method: init?.method });
-      const body = url.endsWith('/sessions/new') ? { sessionId: `cf-sess-${++seq}` } : { ok: true };
-      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      upstreamCalls.push({ url, method: init?.method, body: typeof init?.body === 'string' ? init.body : '' });
+      if (url.endsWith('/sessions/new')) return Response.json({ sessionId: `cf-sess-${++seq}` }, { status: 200 });
+      if (url.endsWith('/tracks/new') && opts.tracksNewMids?.length) {
+        return Response.json({ tracks: opts.tracksNewMids.map((mid) => ({ mid })) }, { status: 200 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
     },
   };
-  if (opts.cfTurnConfigured) {
-    Object.assign(brokerCfg, { cfTurnKeyId: 'turn-key', cfTurnApiToken: 'turn-tok' });
-  }
-  const sfuBroker = new SfuCredentialBroker(brokerCfg);
+  if (opts.cfTurnConfigured) Object.assign(brokerCfg, { cfTurnKeyId: 'turn-key', cfTurnApiToken: 'turn-tok' });
+  if (opts.cfRealtimeSessionCloser) Object.assign(brokerCfg, { cfRealtimeSessionCloser: opts.cfRealtimeSessionCloser });
+  const sfuBroker = (brokerRef = new SfuCredentialBroker(brokerCfg));
+  const rooms = opts.registerOverride
+    ? { ...harness.roomAdapter, registerSfuSession: opts.registerOverride }
+    : harness.roomAdapter;
   const app = createWorkerApp({
     tokenSigningSecret: SIGN_SECRET,
     ipHashSalt: IP_SALT,
     adminKey: ADMIN_KEY,
     isProd: true,
-    rooms: harness.roomAdapter,
+    rooms,
     lobby: harness.lobbyAdapter,
     sfuBroker,
     krecBucket: harness.krecBucket,
     allowedWsOrigins: ['https://kaillera.test'],
     nowMs: () => clock.ms,
   });
-  return { clock, calls, upstreamCalls, broadcasts, harness, app };
+  return { clock, calls, upstreamCalls, broadcasts, evictedBatches, harness, sfuBroker, app };
 }
 
-async function createAndJoin(env: ReturnType<typeof makeEnv>, roomId: string, pid: string, connId: string) {
+async function createAndJoin(
+  env: ReturnType<typeof makeEnv>,
+  roomId: string,
+  pid: string,
+  connId: string,
+  role: 'player' | 'spectator' = 'player',
+) {
   if (!env.harness.rooms.has(roomId)) {
     const res = await env.app.request('https://worker.test/api/v2/rooms', {
       method: 'POST',
@@ -77,7 +114,7 @@ async function createAndJoin(env: ReturnType<typeof makeEnv>, roomId: string, pi
       wireVersion: WIRE_VERSION,
       pid,
       name: pid,
-      role: 'player',
+      role,
       sfuOnlyPreferred: false,
       capabilities: [],
     },
@@ -507,6 +544,9 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
       assert.equal(denied.status, 403, `${subpath}: ${JSON.stringify(body)}`);
     }
 
+    // Advance past proxy rate-limit window accumulated by invalid SDP probes before renegotiate checks.
+    env.clock.ms += SFU_PROXY_WINDOW_MS + 1;
+
     // Spectator /renegotiate (PUT and POST) rejects send-capable or malformed SDP with 403 and 0 upstream calls.
     for (const method of ['PUT', 'POST'] as const) {
       for (const badSdpBody of [
@@ -625,5 +665,185 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
       }),
     );
     assert.equal(regFailResp.status, 409);
+  });
+
+  it('preserves spectator rateLog across WS disconnects, enforces cooldown/LRU, and throttles proxy calls (#639)', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(
+      'CREATE TABLE sfu_sessions (session_id TEXT PRIMARY KEY, slot INTEGER NOT NULL, pid TEXT NOT NULL, seat_gen INTEGER NOT NULL, attempt_id INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)',
+    );
+    // SAFETY: node:sqlite synchronous test adapter returns plain SQLite row objects matching T extends SqlRow.
+    const sql: PortableSqlStorage = {
+      exec: <T extends SqlRow = SqlRow>(q: string, ...b: SqlValue[]) => ({
+        toArray: () => (b.length ? db.prepare(q).all(...b) : db.prepare(q).all()) as T[],
+      }),
+    };
+    const sessions = new Map<string, SfuSessionRecord>([
+      ['spec-s1', { sessionId: 'spec-s1', slot: -1, pid: 'sp1', seatGeneration: 0, attemptId: 0, createdAtMs: 10_000 }],
+    ]);
+    sql.exec('INSERT INTO sfu_sessions VALUES (?, ?, ?, ?, ?, ?)', 'spec-s1', -1, 'sp1', 0, 0, 10_000);
+    const rateLog = new Map<string, number[]>([
+      ['spec:sp1', [10_000]],
+      ['spec-cred:sp1', [10_000]],
+      ['spec-proxy:sp1', [10_000]],
+    ]);
+
+    assert.deepEqual(evictSpectatorSfuSessions(sessions, rateLog, sql, 'sp1'), ['spec-s1']);
+    assert.equal(sessions.size + sql.exec('SELECT session_id FROM sfu_sessions').toArray().length, 0);
+    assert.deepEqual(
+      [rateLog.get('spec:sp1'), rateLog.get('spec-cred:sp1'), rateLog.get('spec-proxy:sp1')],
+      [[10_000], [10_000], [10_000]],
+    );
+    const spScope = { slot: -1, pid: 'sp1', seatGeneration: 0 };
+    assert.equal(
+      checkSfuSessionRateLimit(sessions, rateLog, spScope, 10_000 + SFU_SESSION_REPLACE_COOLDOWN_MS - 1).rateLimited,
+      true,
+    );
+    assert.equal(
+      checkSfuSessionRateLimit(sessions, rateLog, spScope, 10_000 + SFU_SESSION_REPLACE_COOLDOWN_MS).ok,
+      true,
+    );
+
+    const sv = { ok: true, reason: null, role: 'spectator' as const, slot: -1 };
+    for (let i = 0; i < MAX_SFU_RATE_LOG_KEYS; i++)
+      applySfuVerifyRateLimit(sessions, rateLog, sv, { spectatorPid: `old-${i}`, forSfuProxy: true }, 1_000);
+    assert.equal(rateLog.size, MAX_SFU_RATE_LOG_KEYS);
+    applySfuVerifyRateLimit(sessions, rateLog, sv, { spectatorPid: 'live-new', forSfuProxy: true }, 1_500);
+    assert.ok(rateLog.size === MAX_SFU_RATE_LOG_KEYS && rateLog.has('spec-proxy:live-new'));
+    applySfuVerifyRateLimit(sessions, rateLog, sv, { spectatorPid: 'fresh', forSfuProxy: true }, 100_000);
+    assert.ok(rateLog.has('spec-proxy:fresh') && rateLog.size <= MAX_SFU_RATE_LOG_KEYS);
+
+    const Sess = z.object({ sessionId: z.string() });
+    const env = makeEnv({ tracksNewMids: ['mid-spec-1'] });
+    const hostTok = await createAndJoin(env, 'RSPEC1', 'p-host', 'c-host', 'player');
+    const hostSess = Sess.parse(await (await postCf(env, 'sessions/new', hostTok, {})).json());
+    const ctrl = env.harness.rooms.get('RSPEC1')!;
+    const cfCall = (path: string, tok: string, method: 'POST' | 'PUT', body: string, ip?: string) =>
+      env.app.request(`https://worker.test/api/v2/sfu/cf/${path}`, {
+        method,
+        headers: new Headers(
+          ip
+            ? { authorization: `Bearer ${tok}`, 'content-type': 'application/json', 'cf-connecting-ip': ip }
+            : { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
+        ),
+        body,
+      });
+    const joinMint = async (pid: string, connId: string) => {
+      await createAndJoin(env, 'RSPEC1', pid, connId, 'spectator');
+      const r = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ roomId: 'RSPEC1', spectatorPid: pid, preferredProvider: 'cloudflare-realtime' }),
+      });
+      return z.object({ token: z.string() }).parse(await r.json()).token;
+    };
+
+    const specTok = await joinMint('sp-churn', 'c-sp-1');
+    const spS1 = Sess.parse(await (await cfCall('sessions/new', specTok, 'POST', '{}')).json());
+    await ctrl.handleSocketClose('c-sp-1', env.clock.ms);
+    assert.deepEqual(env.evictedBatches.at(-1), [spS1.sessionId]);
+    await createAndJoin(env, 'RSPEC1', 'sp-churn', 'c-sp-2', 'spectator');
+    const beforeBlocked = env.calls.length;
+    assert.equal((await cfCall('sessions/new', specTok, 'POST', '{}')).status, 429);
+    assert.equal(env.calls.length, beforeBlocked);
+
+    for (let i = 0; i < 3; i++) {
+      env.clock.ms += SFU_SESSION_REPLACE_COOLDOWN_MS + 1;
+      assert.equal((await cfCall('sessions/new', specTok, 'POST', '{}')).status, 200);
+      await ctrl.handleSocketClose(`c-sp-${i + 2}`, env.clock.ms);
+      await createAndJoin(env, 'RSPEC1', 'sp-churn', `c-sp-${i + 3}`, 'spectator');
+    }
+    env.clock.ms += SFU_SESSION_REPLACE_COOLDOWN_MS + 1;
+    assert.equal((await cfCall('sessions/new', specTok, 'POST', '{}')).status, 429);
+
+    env.clock.ms += SFU_SESSION_WINDOW_MS + 1;
+    const sess = Sess.parse(await (await cfCall('sessions/new', specTok, 'POST', '{}')).json());
+    const subBody = JSON.stringify({
+      tracks: [{ location: 'remote', sessionId: hostSess.sessionId, trackName: 'audio' }],
+    });
+    const renegBody = JSON.stringify({
+      sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n' },
+    });
+    const putReneg = (sid: string, tok: string, ip?: string) =>
+      cfCall(`sessions/${sid}/renegotiate`, tok, 'PUT', renegBody, ip);
+    assert.equal((await cfCall(`sessions/${sess.sessionId}/tracks/new`, specTok, 'POST', subBody)).status, 200);
+    for (let i = 1; i < SFU_PROXY_MAX_PER_WINDOW; i++)
+      assert.equal((await putReneg(sess.sessionId, specTok)).status, 200);
+    await ctrl.handleSocketClose('c-sp-5', env.clock.ms);
+    await createAndJoin(env, 'RSPEC1', 'sp-churn', 'c-sp-6', 'spectator');
+    assert.equal((await putReneg(sess.sessionId, specTok)).status, 429);
+
+    const limiter = new SfuCredentialLimiter();
+    for (let i = 0; i < SFU_PROXY_IP_MAX_PER_WINDOW; i++)
+      assert.equal(limiter.allowSfuProxy('203.0.113.99', 50_000), true);
+    assert.equal(limiter.allowSfuProxy('203.0.113.99', 50_000), false);
+    env.clock.ms += SFU_PROXY_WINDOW_MS + 1;
+    for (let s = 0; s < 3; s++) {
+      const ipTok = await joinMint(`sp-ip-${s}`, `c-ip-${s}`);
+      env.clock.ms += SFU_SESSION_REPLACE_COOLDOWN_MS + 1;
+      const ipSess = Sess.parse(await (await cfCall('sessions/new', ipTok, 'POST', '{}')).json());
+      for (let i = 0; i < 20; i++) assert.equal((await putReneg(ipSess.sessionId, ipTok, '203.0.113.99')).status, 200);
+      if (s === 2) assert.equal((await putReneg(ipSess.sessionId, ipTok, '203.0.113.99')).status, 429);
+    }
+  });
+
+  it('triggers upstream session teardown on disconnect, alarm close, post-register 429/409, and caches broker (#639)', async () => {
+    const fetchEnv = makeEnv({ tracksNewMids: ['mid-pub-1', 'mid-sub-2'] });
+    const hostTok = await createAndJoin(fetchEnv, 'RTEAR0', 'p1', 'c1');
+    const newSess = async () =>
+      z.object({ sessionId: z.string() }).parse(await (await postCf(fetchEnv, 'sessions/new', hostTok, {})).json())
+        .sessionId;
+    const s1 = await newSess();
+    const offerBody = JSON.stringify({ sessionDescription: { type: 'offer', sdp: 'v=0\r\n' } });
+    await postCf(fetchEnv, `sessions/${s1}/tracks/new`, hostTok, offerBody);
+    fetchEnv.clock.ms += SFU_SESSION_REPLACE_COOLDOWN_MS + 1;
+    const s2 = await newSess();
+    await postCf(fetchEnv, `sessions/${s2}/tracks/new`, hostTok, offerBody);
+    await fetchEnv.harness.rooms.get('RTEAR0')!.handleSocketClose('c1', fetchEnv.clock.ms);
+    fetchEnv.clock.ms += (DISCONNECT_GRACE_S + 5) * 1000;
+    await fetchEnv.harness.rooms.get('RTEAR0')!.handleAlarm(fetchEnv.clock.ms);
+    await Promise.resolve();
+    for (const sid of [s1, s2]) {
+      const c = fetchEnv.upstreamCalls.find(
+        (u) => u.method === 'PUT' && u.url.endsWith(`/sessions/${sid}/tracks/close`),
+      );
+      assert.ok(c?.body.includes('mid-pub-1') && c.body.includes('mid-sub-2'));
+    }
+
+    for (const [roomId, rateLimited, expected] of [
+      ['RTEAR2', true, 429],
+      ['RTEAR3', false, 409],
+    ] as const) {
+      const closed: string[] = [];
+      const regEnv = makeEnv({
+        cfRealtimeSessionCloser: (id) => {
+          closed.push(id);
+        },
+        registerOverride: async () => ({
+          ok: false,
+          changed: false,
+          rateLimited,
+          reason: rateLimited ? 'rate_limited' : 'room_closed',
+        }),
+      });
+      const tok = await createAndJoin(regEnv, roomId, 'p1', 'c1');
+      assert.equal((await postCf(regEnv, 'sessions/new', tok, {})).status, expected);
+      assert.deepEqual(closed, ['cf-sess-1']);
+    }
+
+    const doNs = {
+      idFromName: () => ({ toString: () => 'id' }),
+      get: () => ({ fetch: async () => new Response('not found', { status: 404 }) }),
+    };
+    const cfEnv = {
+      TOKEN_SIGNING_SECRET: SIGN_SECRET,
+      IP_HASH_SALT: IP_SALT,
+      ADMIN_KEY,
+      CF_REALTIME_APP_ID: 'app-c1',
+      CF_REALTIME_API_TOKEN: 'tok-c1',
+      ROOM_DO: doNs,
+      LOBBY_DO: doNs,
+    };
+    assert.equal(createCloudflareDeps(cfEnv).sfuBroker, createCloudflareDeps(cfEnv).sfuBroker);
   });
 });

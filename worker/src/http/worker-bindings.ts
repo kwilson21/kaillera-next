@@ -111,51 +111,44 @@ interface MutableSfuBrokerConfig {
   livekitApiSecret?: string;
 }
 
-interface MutableWorkerAppDeps extends Pick<SiteRouteDeps, 'feedbackLimiter' | 'roomLookupLimiter'> {
-  tokenSigningSecret: string;
-  ipHashSalt: string;
-  adminKey: string;
-  isProd: boolean;
-  rooms: RoomDirectoryAdapter;
-  lobby: LobbyDirectoryAdapter;
-  sfuBroker: SfuCredentialBroker;
-  adminGuard: AdminAuthGuard;
-  uploadIdempotencyCache: Map<string, IssuedUploadRecord>;
-  krecBucket?: R2BucketLike;
-  allowedWsOrigins?: readonly string[];
-  assetsFetcher?: (request: Request) => Promise<Response>;
-  sfuCredentialLimiter?: SfuCredentialLimiter;
-}
+type MutableWorkerAppDeps = { -readonly [K in keyof WorkerAppDeps]: WorkerAppDeps[K] };
 
 // Isolate-scoped security & idempotency state preserved across Worker `fetch()` calls.
 const isolateAdminGuards = new Map<string, AdminAuthGuard>();
 const isolateUploadIdempotencyCache = new Map<string, IssuedUploadRecord>();
 const isolateTurnBrokers = new Map<string, TurnCredentialBroker>();
+const isolateSfuBrokers = new Map<string, SfuCredentialBroker>();
 export const isolateSfuCredentialLimiter = new SfuCredentialLimiter();
 
 function getOrCreateIsolateAdminGuard(adminKey: string): AdminAuthGuard {
-  const existing = isolateAdminGuards.get(adminKey);
-  if (existing) return existing;
-  if (isolateAdminGuards.size >= 8) isolateAdminGuards.clear();
-  const created = new AdminAuthGuard(adminKey);
-  isolateAdminGuards.set(adminKey, created);
+  return lruGetOrCreate(isolateAdminGuards, adminKey, () => new AdminAuthGuard(adminKey));
+}
+
+function lruGetOrCreate<T>(cache: Map<string, T>, key: string, create: () => T, maxSize = 8): T {
+  const existing = cache.get(key);
+  if (existing) {
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
+  if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  const created = create();
+  cache.set(key, created);
   return created;
 }
 
 function parseCommaList(raw: string | undefined): string[] {
-  if (!raw) return [];
-  const out: string[] = [];
-  for (const part of raw.split(',')) {
-    const trimmed = part.trim();
-    if (trimmed.length > 0) out.push(trimmed);
-  }
-  return out;
+  return raw ? raw.split(',').flatMap((s) => (s.trim() ? [s.trim()] : [])) : [];
 }
 
 export function resetIsolateCachesForTest(): void {
   isolateAdminGuards.clear();
   isolateUploadIdempotencyCache.clear();
   isolateTurnBrokers.clear();
+  isolateSfuBrokers.clear();
   isolateSfuCredentialLimiter.reset();
   resetSiteLimitersForTest();
 }
@@ -171,25 +164,40 @@ function getOrCreateIsolateTurnBroker(
     env.CF_TURN_API_TOKEN ?? '',
     stunUrls,
   ]);
-  const existing = isolateTurnBrokers.get(key);
-  if (existing) {
-    isolateTurnBrokers.delete(key);
-    isolateTurnBrokers.set(key, existing);
-    return existing;
-  }
-  if (isolateTurnBrokers.size >= 8) {
-    const oldest = isolateTurnBrokers.keys().next().value;
-    if (oldest !== undefined) isolateTurnBrokers.delete(oldest);
-  }
-  const created = new TurnCredentialBroker({
-    cfTurnEndpoint: env.CF_TURN_ENDPOINT,
-    cfTurnKeyId: env.CF_TURN_KEY_ID,
-    cfTurnApiToken: env.CF_TURN_API_TOKEN,
-    stunUrls: stunUrls.length > 0 ? stunUrls : undefined,
-    ipLimiter: isolateSfuCredentialLimiter,
-  });
-  isolateTurnBrokers.set(key, created);
-  return created;
+  return lruGetOrCreate(
+    isolateTurnBrokers,
+    key,
+    () =>
+      new TurnCredentialBroker({
+        cfTurnEndpoint: env.CF_TURN_ENDPOINT,
+        cfTurnKeyId: env.CF_TURN_KEY_ID,
+        cfTurnApiToken: env.CF_TURN_API_TOKEN,
+        stunUrls: stunUrls.length > 0 ? stunUrls : undefined,
+        ipLimiter: isolateSfuCredentialLimiter,
+      }),
+  );
+}
+
+const SFU_CACHE_KEYS = [
+  'PRIMARY_SFU_PROVIDER',
+  'CF_REALTIME_ENDPOINT',
+  'CF_REALTIME_APP_ID',
+  'CF_REALTIME_API_TOKEN',
+  'LIVEKIT_ENDPOINT',
+  'LIVEKIT_API_KEY',
+  'LIVEKIT_API_SECRET',
+  'CF_TURN_ENDPOINT',
+  'CF_TURN_KEY_ID',
+  'CF_TURN_API_TOKEN',
+  'STUN_URLS',
+] as const;
+
+function getOrCreateIsolateSfuBroker(env: CloudflareWorkerEnv): SfuCredentialBroker {
+  return lruGetOrCreate(
+    isolateSfuBrokers,
+    JSON.stringify(SFU_CACHE_KEYS.map((k) => env[k] ?? '')),
+    () => new SfuCredentialBroker(buildSfuBrokerConfig(env)),
+  );
 }
 
 export function createInMemoryR2Bucket(nowMs: () => number = () => Date.now()): InMemoryR2Bucket {
@@ -252,6 +260,7 @@ export function createLocalWorkerHarness(
   opts: {
     readonly nowMs?: () => number;
     readonly onRoomBroadcast?: (roomId: string, event: RoomBroadcastEvent) => void;
+    readonly onSfuSessionsEvicted?: (sessionIds: readonly string[]) => void | Promise<void>;
   } = {},
 ): LocalWorkerHarness {
   const nowMs = opts.nowMs ?? (() => Date.now());
@@ -262,10 +271,13 @@ export function createLocalWorkerHarness(
   const getOrCreateRoom = (roomId: string): RoomDOController => {
     const existing = rooms.get(roomId);
     if (existing) return existing;
-    const baseOpts = { tokenSigningSecret, lobby, nowMs };
-    const created = new RoomDOController(
-      opts.onRoomBroadcast ? { ...baseOpts, onBroadcast: (ev) => opts.onRoomBroadcast?.(roomId, ev) } : baseOpts,
-    );
+    const created = new RoomDOController({
+      tokenSigningSecret,
+      lobby,
+      nowMs,
+      onBroadcast: opts.onRoomBroadcast ? (ev) => opts.onRoomBroadcast?.(roomId, ev) : undefined,
+      onSfuSessionsEvicted: opts.onSfuSessionsEvicted,
+    });
     rooms.set(roomId, created);
     return created;
   };
@@ -308,15 +320,9 @@ export function createLocalWorkerHarness(
   };
 
   const lobbyAdapter: LobbyDirectoryAdapter = {
-    async getList() {
-      return lobby.getList();
-    },
-    async listAdminRooms() {
-      return lobby.listAdminRooms();
-    },
-    getEntry(roomId: string) {
-      return lobby.getEntry(roomId);
-    },
+    getList: async () => lobby.getList(),
+    listAdminRooms: async () => lobby.listAdminRooms(),
+    getEntry: (roomId: string) => lobby.getEntry(roomId),
   };
 
   return { lobby, rooms, roomAdapter, lobbyAdapter, krecBucket };
@@ -370,8 +376,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     },
     async validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
-      const stub = roomNs.get(roomNs.idFromName(roomId));
-      const resp = await stub.fetch(
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
         new Request('https://room.internal/validate-upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -383,8 +388,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     },
     async verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
-      const stub = roomNs.get(roomNs.idFromName(roomId));
-      const resp = await stub.fetch(
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
         new Request('https://room.internal/verify-member', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -405,21 +409,23 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
         }),
       );
       const parsed = RegisterSfuSessionResponseSchema.safeParse(await resp.json());
-      if (resp.status === 429) {
+      if (!resp.ok) {
         return {
           ok: false,
           changed: false,
-          rateLimited: true,
-          reason: parsed.success ? (parsed.data.reason ?? null) : null,
+          rateLimited: resp.status === 429,
+          reason: parsed.success ? (parsed.data.reason ?? null) : `HTTP ${resp.status}`,
         };
       }
-      if (!resp.ok) throw new Error(`RoomDO /sfu-session/register failed with HTTP ${resp.status}`);
-      return { ok: true, changed: parsed.success ? (parsed.data.changed ?? true) : true, rateLimited: false };
+      const changed = parsed.success ? (parsed.data.changed ?? true) : true;
+      const evicted = parsed.success ? parsed.data.evictedSessionIds : undefined;
+      return evicted?.length
+        ? { ok: true, changed, rateLimited: false, evictedSessionIds: evicted }
+        : { ok: true, changed, rateLimited: false };
     },
     async verifySfuSessionOwner(roomId: string, input: VerifySfuSessionInput): Promise<VerifySfuSessionResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
-      const stub = roomNs.get(roomNs.idFromName(roomId));
-      const resp = await stub.fetch(
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
         new Request('https://room.internal/sfu-session/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -433,46 +439,41 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     },
     async upgradeWebSocket(roomId: string, request: Request): Promise<Response> {
       if (!roomNs) return Response.json({ error: 'ROOM_DO binding not configured' }, { status: 503 });
-      const stub = roomNs.get(roomNs.idFromName(roomId));
-      return stub.fetch(request);
+      return roomNs.get(roomNs.idFromName(roomId)).fetch(request);
     },
   };
 
   const lobby: LobbyDirectoryAdapter = {
     async getList() {
       if (!lobbyNs) return [];
-      const stub = lobbyNs.get(lobbyNs.idFromName('global-lobby'));
-      const resp = await stub.fetch(new Request('https://lobby.internal/list'));
+      const resp = await lobbyNs
+        .get(lobbyNs.idFromName('global-lobby'))
+        .fetch(new Request('https://lobby.internal/list'));
       return LobbyListResponseSchema.parse(await resp.json());
     },
     async listAdminRooms(): Promise<readonly AdminRoomSummary[]> {
       if (!lobbyNs) return [];
-      const stub = lobbyNs.get(lobbyNs.idFromName('global-lobby'));
-      const resp = await stub.fetch(new Request('https://lobby.internal/admin/rooms'));
+      const resp = await lobbyNs
+        .get(lobbyNs.idFromName('global-lobby'))
+        .fetch(new Request('https://lobby.internal/admin/rooms'));
       const body = await resp.json();
-      if (typeof body === 'object' && body !== null && 'rooms' in body && Array.isArray(body.rooms)) {
-        return body.rooms;
-      }
-      return [];
+      return typeof body === 'object' && body !== null && 'rooms' in body && Array.isArray(body.rooms)
+        ? body.rooms
+        : [];
     },
   };
 
-  const sfuBroker = new SfuCredentialBroker(buildSfuBrokerConfig(env));
   const allowedWsOrigins = parseCommaList(env.ALLOWED_WS_ORIGINS);
-
-  // Fail closed by default unless explicitly running in local `development` or `test`.
-  const isProd = env.ENVIRONMENT !== 'development' && env.ENVIRONMENT !== 'test';
   const adminKey = env.ADMIN_KEY ?? '';
-  const assets = env.ASSETS;
-
   const deps: MutableWorkerAppDeps = {
     tokenSigningSecret: env.TOKEN_SIGNING_SECRET ?? '',
     ipHashSalt: env.IP_HASH_SALT ?? '',
     adminKey,
-    isProd,
+    // Fail closed by default unless explicitly running in local `development` or `test`.
+    isProd: env.ENVIRONMENT !== 'development' && env.ENVIRONMENT !== 'test',
     rooms,
     lobby,
-    sfuBroker,
+    sfuBroker: getOrCreateIsolateSfuBroker(env),
     adminGuard: getOrCreateIsolateAdminGuard(adminKey),
     uploadIdempotencyCache: isolateUploadIdempotencyCache,
     sfuCredentialLimiter: isolateSfuCredentialLimiter,
@@ -481,6 +482,6 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
   };
   if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
   if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;
-  if (assets) deps.assetsFetcher = (req: Request) => assets.fetch(req);
+  if (env.ASSETS) deps.assetsFetcher = (req: Request) => env.ASSETS!.fetch(req);
   return deps;
 }

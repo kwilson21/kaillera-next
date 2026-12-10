@@ -246,6 +246,7 @@ interface MutableVerifyMemberInput {
   spectatorPid?: string;
   forNewSfuSession?: boolean;
   forSfuCredentials?: boolean;
+  forSfuProxy?: boolean;
 }
 
 export function evaluateRtcSignalRelay(
@@ -293,6 +294,85 @@ export function evaluateRtcSignalRelay(
     reply: { type: 'rtc-signal-ack', accepted: true },
     broadcasts: wakeBroadcasts,
     unicasts: [{ connectionId: target.connectionId, payload: { ...msg, type: 'rtc-signal' } }],
+  };
+}
+
+export function evaluateMatchResult(
+  room: RoomDomain,
+  att: RoomSocketAttachment | undefined,
+  msg: Extract<ClientWsMessage, { readonly type: 'match-result' }>,
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+): RoomWsOutcome {
+  if (!att || !att.joined || att.role !== 'player' || att.slot === null) {
+    return {
+      ok: false,
+      error: 'Seated player required',
+      reply: { type: 'error', code: 'UNAUTHORIZED', message: 'Seated player required' },
+      broadcasts: wakeBroadcasts,
+    };
+  }
+  const settlement = room.reportMatchResult(msg.attemptId, att.slot, msg.winnerSlot);
+  const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
+  if (settlement.status === 'settled' || settlement.status === 'unconfirmed-conflict') {
+    broadcasts.push({
+      type: 'match-result-settled',
+      attemptId: settlement.attemptId,
+      status: settlement.status,
+      winnerSlot: settlement.winnerSlot,
+    });
+  }
+  return { ok: true, error: null, reply: { type: 'match-result-status', settlement }, broadcasts };
+}
+
+export function buildSealReportOutcome(
+  msg: Extract<ClientWsMessage, { readonly type: 'seal-report' }>,
+  finalized: number | null,
+  view: RoomView | null,
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+): RoomWsOutcome {
+  const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
+  if (finalized !== null && view) {
+    broadcasts.push(
+      { type: 'seal-finalized', attemptId: msg.attemptId, departedSlot: msg.departedSlot, sealFrame: finalized },
+      { type: 'room-view', view },
+    );
+  }
+  return {
+    ok: true,
+    error: null,
+    reply: {
+      type: 'seal-report-ack',
+      attemptId: msg.attemptId,
+      departedSlot: msg.departedSlot,
+      finalizedSealFrame: finalized,
+    },
+    broadcasts,
+  };
+}
+
+export function buildAttemptStartedOutcome(
+  attemptId: number,
+  view: RoomView,
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+): RoomWsOutcome {
+  return {
+    ok: true,
+    error: null,
+    reply: { type: 'attempt-started', attemptId, view },
+    broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
+  };
+}
+
+export function buildLeftOutcome(
+  ignoredStale: boolean,
+  closedBroadcasts: readonly RoomBroadcastEvent[],
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+): RoomWsOutcome {
+  return {
+    ok: true,
+    error: null,
+    reply: { type: 'left', ignoredStale },
+    broadcasts: [...wakeBroadcasts, ...closedBroadcasts],
   };
 }
 
@@ -356,6 +436,7 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     if (d.spectatorPid !== undefined) input.spectatorPid = d.spectatorPid;
     if (d.forNewSfuSession !== undefined) input.forNewSfuSession = d.forNewSfuSession;
     if (d.forSfuCredentials !== undefined) input.forSfuCredentials = d.forSfuCredentials;
+    if (d.forSfuProxy !== undefined) input.forSfuProxy = d.forSfuProxy;
     const res = await controller.verifyMember(input);
     return Response.json(res, { status: res.ok ? 200 : res.rateLimited ? 429 : 403 });
   }
@@ -365,7 +446,10 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     if (!parsed.ok) return validationErrorResponse(parsed);
     const res = await controller.registerSfuSession(parsed.data);
     if (!res.ok) return Response.json(res, { status: res.rateLimited ? 429 : 409 });
-    return Response.json({ ok: true, changed: res.changed, rateLimited: false }, { status: 201 });
+    const body = res.evictedSessionIds
+      ? { ok: true, changed: res.changed, rateLimited: false, evictedSessionIds: res.evictedSessionIds }
+      : { ok: true, changed: res.changed, rateLimited: false };
+    return Response.json(body, { status: 201 });
   }
 
   if (request.method === 'POST' && url.pathname === '/sfu-session/verify') {
