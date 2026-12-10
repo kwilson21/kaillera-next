@@ -222,6 +222,47 @@ describe('mountLandingV2Dom', () => {
     lite.querySelector('button')?.click();
     assert.match(lite.querySelector('iframe')?.getAttribute('src') ?? '', /youtube-nocookie\.com\/embed\/dQw4w9WgXcQ/);
     assert.equal(mountLandingV2Dom(new FakeDoc(io.IDS.filter((id) => id !== 'board')), { pageTarget: null }), null);
+
+    // bfcache pagehide while initial /list fetch is still loading -> persisted pageshow must restart refresh.
+    const slowDoc = new FakeDoc(io.IDS);
+    slowDoc.el('board').setAttribute('data-state', 'loading');
+    const slowLs = new Map<string, Set<(ev: PtEv) => void>>();
+    const slowPt = {
+      addEventListener: (k: string, fn: (ev: PtEv) => void) =>
+        void slowLs.set(k, new Set([...(slowLs.get(k) ?? []), fn])),
+      removeEventListener: (k: string, fn: (ev: PtEv) => void) => void slowLs.get(k)?.delete(fn),
+      emit: (k: string, ev: PtEv = {}) => slowLs.get(k)?.forEach((fn) => fn(ev)),
+    };
+    let listCalls = 0;
+    const resolvers: ((v: Awaited<ReturnType<io.LandingFetch>>) => void)[] = [];
+    const slowFetch: io.LandingFetch = (url) => {
+      if (url === '/list') {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return new Promise((r) => {
+            resolvers.push(r);
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ matches_this_week: 5 }) });
+    };
+    const slowMount = mountLandingV2Dom(slowDoc, {
+      fetchImpl: slowFetch,
+      pageTarget: slowPt,
+      pollMs: 60_000,
+    });
+    assert.ok(slowMount);
+    t.after(() => slowMount.dispose());
+    assert.equal(slowDoc.el('board').getAttribute('data-state'), 'loading');
+    slowPt.emit('pagehide');
+    resolvers[0]?.({ ok: true, status: 200, json: async () => [] });
+    await sleep(10);
+    assert.equal(slowDoc.el('board').getAttribute('data-state'), 'loading');
+    slowPt.emit('pageshow', { persisted: true });
+    await sleep(15);
+    assert.equal(`${listCalls >= 2}|${slowDoc.el('board').getAttribute('data-state')}`, 'true|empty');
+
     assert.doesNotMatch(
       readFileSync(`${ROOT}web/landing/index.ts`, 'utf8'),
       /\.style\.|\.cssText|\bwindow\.|\binnerHTML\b|:\s*any\b|\bas\s+any\b/,

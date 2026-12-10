@@ -183,13 +183,16 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
       void refresh(true);
     }
   };
-  const resumeBoard = (): void => {
-    if (!refreshesOnReturn(Boolean(doc.hidden), board.getState())) return;
+  const resumeBoard = (restartLoading = false): void => {
+    const hidden = Boolean(doc.hidden);
+    const state = board.getState();
+    if (!refreshesOnReturn(hidden, state) && !(restartLoading && !hidden && state === 'loading')) return;
     lastInteraction = now();
     idleStopped = false;
     stopPollTimer();
     void refresh(true);
   };
+  const onVisibilityChange = (): void => resumeBoard();
 
   const createBtn = $('create-btn');
   const joinBtn = $('join-btn');
@@ -388,7 +391,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
     joinBtn.disabled = false;
     watchBtn.disabled = false;
     codeInput.disabled = false;
-    resumeBoard();
+    resumeBoard(true);
   };
   const onStorage = (ev: { readonly key?: string | null }): void => {
     if (ev.key == null || ev.key.startsWith(HOST_RETURN_PREFIX) || ev.key.startsWith(PLAYER_RETURN_PREFIX)) {
@@ -400,7 +403,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
   pageTarget?.addEventListener('pagehide', onPageHide);
   pageTarget?.addEventListener('pageshow', onPageShow);
   pageTarget?.addEventListener('storage', onStorage);
-  doc.addEventListener('visibilitychange', resumeBoard);
+  doc.addEventListener('visibilitychange', onVisibilityChange);
 
   hostReturns.check();
   void refresh(false);
@@ -416,7 +419,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
       pageTarget?.removeEventListener('pagehide', onPageHide);
       pageTarget?.removeEventListener('pageshow', onPageShow);
       pageTarget?.removeEventListener('storage', onStorage);
-      doc.removeEventListener('visibilitychange', resumeBoard);
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
     },
   };
 }
