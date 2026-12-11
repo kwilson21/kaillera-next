@@ -239,7 +239,7 @@ int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t in
   return 0;
 }
 
-bool kn_rb_admission_install(
+bool kn_rb_admission_install_sf(
     kn_rb_engine_t *eng,
     int32_t snapshot_frame,
     const uint8_t *rdram_bytes,
@@ -251,10 +251,13 @@ bool kn_rb_admission_install(
     uint32_t hle_size,
     const int32_t *tag_frames,
     const int32_t *tag_values,
-    size_t tag_count) {
+    size_t tag_count,
+    uint8_t softfloat_rounding_mode,
+    uint8_t softfloat_exception_flags) {
   if (!eng || !rdram_bytes || rdram_size != eng->rdram_size || snapshot_frame < 0) return false;
   if (!cpu_bytes || cpu_size == 0u || cpu_size > eng->cpu_max_size || !hidden_words) return false;
   if (snapshot_frame > 0 && (tag_count == 0 || !tag_frames || !tag_values)) return false;
+  if (tag_count > 0 && (!tag_frames || !tag_values)) return false;
   /* Strictly require HLE length to match the core's expected HLE size (prevents OOB reads). */
   if (hle_size != eng->hle_size) return false;
   if (hle_size > 0u && !hle_bytes) return false;
@@ -269,7 +272,7 @@ bool kn_rb_admission_install(
   if (eng->core.post_rdram_restore) eng->core.post_rdram_restore(eng->core.ctx);
   eng->core.restore_hidden_state(eng->core.ctx, hidden_words);
   if (eng->core.write_softfloat) {
-    eng->core.write_softfloat(eng->core.ctx, 0u, 0u);
+    eng->core.write_softfloat(eng->core.ctx, softfloat_rounding_mode, softfloat_exception_flags);
   }
   if (hle_size > 0u && eng->core.hle_restore_from) {
     eng->core.hle_restore_from(eng->core.ctx, hle_bytes);
@@ -304,6 +307,24 @@ bool kn_rb_admission_install(
   eng->pending_rollback_frame = -1;
   eng->edge_stall_ticks = 0u;
   return save_ring_slot(eng, snapshot_frame);
+}
+
+bool kn_rb_admission_install(
+    kn_rb_engine_t *eng,
+    int32_t snapshot_frame,
+    const uint8_t *rdram_bytes,
+    uint32_t rdram_size,
+    const uint8_t *cpu_bytes,
+    uint32_t cpu_size,
+    const uint32_t hidden_words[KN_HIDDEN_STATE_WORDS],
+    const uint8_t *hle_bytes,
+    uint32_t hle_size,
+    const int32_t *tag_frames,
+    const int32_t *tag_values,
+    size_t tag_count) {
+  return kn_rb_admission_install_sf(
+      eng, snapshot_frame, rdram_bytes, rdram_size, cpu_bytes, cpu_size,
+      hidden_words, hle_bytes, hle_size, tag_frames, tag_values, tag_count, 0u, 0u);
 }
 
 static bool step_one(kn_rb_engine_t *eng, int32_t frame, bool headless) {

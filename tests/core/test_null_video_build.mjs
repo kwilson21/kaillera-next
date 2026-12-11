@@ -53,11 +53,13 @@ typedef struct {
 #define MOCK_RDRAM_BYTES (1024u * 1024u)
 #define MOCK_CPU_BYTES 64u
 #define MOCK_HLE_BYTES 32u
+#define MOCK_SAVE_BYTES 64u
 
 static uint8_t *g_rdram = NULL;
 static uint32_t g_cpu[16];
 static uint32_t g_hidden[KN_HIDDEN_STATE_WORDS];
 static uint8_t g_hle[MOCK_HLE_BYTES];
+static uint8_t g_save_ram[MOCK_SAVE_BYTES];
 static kn_input_t g_inputs[KN_MAX_PLAYERS];
 static uint32_t g_frame = 0u;
 static bool g_headless = false;
@@ -81,6 +83,7 @@ void retro_init(void) {
   memset(g_cpu, 0, sizeof(g_cpu));
   memset(g_hidden, 0, sizeof(g_hidden));
   memset(g_hle, 0, sizeof(g_hle));
+  memset(g_save_ram, 0, sizeof(g_save_ram));
   memset(g_inputs, 0, sizeof(g_inputs));
   g_frame = 0u;
   g_sf_rm = 0u;
@@ -101,6 +104,9 @@ bool retro_load_game(const retro_game_info_t *info) {
 }
 
 void retro_unload_game(void) { g_loaded = false; }
+
+void *retro_get_memory_data(unsigned id) { return (g_loaded && id == 0u) ? g_save_ram : NULL; }
+size_t retro_get_memory_size(unsigned id) { return (g_loaded && id == 0u) ? MOCK_SAVE_BYTES : 0u; }
 
 void retro_run(void) {
   assert(g_inited && g_loaded && g_rdram != NULL);

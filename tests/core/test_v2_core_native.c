@@ -397,6 +397,153 @@ static void test_departed_slot_seals(bool inject_mutant) {
   kn_null_video_destroy_vtbl(&nv_ref);
 }
 
+static void write_u32_le_test(uint8_t *dst, uint32_t v) {
+  dst[0] = (uint8_t)(v & 0xffu);
+  dst[1] = (uint8_t)((v >> 8) & 0xffu);
+  dst[2] = (uint8_t)((v >> 16) & 0xffu);
+  dst[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void write_u16_le_test(uint8_t *dst, uint16_t v) {
+  dst[0] = (uint8_t)(v & 0xffu);
+  dst[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void test_snapshot_export_install_and_softfloat(void) {
+  kn_core_vtbl_t nv_a = kn_null_video_create_vtbl();
+  kn_core_vtbl_t nv_b = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng_a, eng_b;
+  assert(kn_rb_init(&eng_a, nv_a, 30, 0, 2, 2, SSB64_SHA, false));
+  assert(kn_rb_init(&eng_b, nv_b, 30, 0, 2, 2, SSB64_SHA, false));
+
+  /* Step eng_a to frame 40 (until a frame where both SoftFloat rm and ef are non-zero). */
+  int32_t target = 40;
+  for (int32_t f = 0; f < target; f += 1) {
+    kn_rb_feed_input(&eng_a, 1, f + 2, make_input(f, 1));
+    assert(kn_rb_step(&eng_a, make_input(f, 0)) == f + 1);
+  }
+  uint8_t sf_rm = 0u, sf_ef = 0u;
+  nv_a.read_softfloat(nv_a.ctx, &sf_rm, &sf_ef);
+  while (sf_rm == 0u || sf_ef == 0u) {
+    kn_rb_feed_input(&eng_a, 1, target + 2, make_input(target, 1));
+    assert(kn_rb_step(&eng_a, make_input(target, 0)) == target + 1);
+    target += 1;
+    nv_a.read_softfloat(nv_a.ctx, &sf_rm, &sf_ef);
+  }
+
+  /* Verify kn_rb_export_snapshot rejects NULL engine, evicted ring frame, and undersized buffer. */
+  assert(kn_rb_export_snapshot(NULL, -1, NULL, 0u) == 0u);
+  assert(kn_rb_export_snapshot(&eng_a, 0, NULL, 0u) == 0u);
+  uint32_t req_sz = kn_rb_export_snapshot(&eng_a, -1, NULL, 0u);
+  assert(req_sz > 100u);
+  uint8_t *snap = (uint8_t *)calloc(1, req_sz + 16u);
+  assert(snap != NULL);
+  assert(kn_rb_export_snapshot(&eng_a, -1, snap, req_sz - 1u) == 0u);
+  assert(kn_rb_export_snapshot(&eng_a, target, snap, req_sz) == req_sz);
+
+  /* Install snapshot into eng_b and verify SoftFloat + ring slot + applied tags are preserved. */
+  assert(kn_rb_install_snapshot(&eng_b, snap, req_sz));
+  assert(eng_b.current_frame == target);
+  uint8_t b_rm = 0u, b_ef = 0u;
+  nv_b.read_softfloat(nv_b.ctx, &b_rm, &b_ef);
+  assert(b_rm == sf_rm && b_ef == sf_ef);
+  const kn_ring_slot_t *slot_b = &eng_b.ring[(uint32_t)target % KN_RING_SLOTS];
+  assert(slot_b->frame == target);
+  assert(slot_b->softfloat_rounding_mode == sf_rm);
+  assert(slot_b->softfloat_exception_flags == sf_ef);
+  int32_t tag_val = -999;
+  assert(kn_rb_get_applied_tag(&eng_b, target - 1, &tag_val) && tag_val == (target - 1) - eng_a.delay_frames);
+
+  /* Resume both engines for 30 frames (with late-input rollbacks on eng_b) -> bit-exact parity! */
+  kn_rb_feed_input(&eng_b, 0, target, make_input(target - 2, 0));
+  kn_rb_feed_input(&eng_b, 0, target + 1, make_input(target - 1, 0));
+  for (int32_t f = target; f < target + 30; f += 1) {
+    kn_input_t p0 = make_input(f, 0);
+    kn_input_t p1 = make_input(f, 1);
+    kn_rb_feed_input(&eng_a, 1, f + 2, p1);
+    assert(kn_rb_step(&eng_a, p0) == f + 1);
+    if (f >= target + 2) {
+      kn_rb_feed_input(&eng_b, 1, f - 2, make_input(f - 4, 1));
+    }
+    assert(kn_rb_step(&eng_b, p0) == f + 1);
+  }
+  for (int32_t f = target + 28; f <= target + 30; f += 1) {
+    kn_rb_feed_input(&eng_b, 1, f, make_input(f - 2, 1));
+  }
+  assert(eng_b.rollback_count > 0u);
+  kn_rb_feed_input(&eng_a, 1, target + 32, make_input(target + 30, 1));
+  assert(kn_rb_step(&eng_a, make_input(target + 30, 0)) == target + 31);
+  assert(kn_rb_step(&eng_b, make_input(target + 30, 0)) == target + 31);
+  const kn_page_checkpoint_t *ca = kn_rb_sample_confirmed_hash(&eng_a, target + 29);
+  const kn_page_checkpoint_t *cb = kn_rb_sample_confirmed_hash(&eng_b, target + 29);
+  assert(ca != NULL && cb != NULL);
+  assert(ca->rdram_hash == cb->rdram_hash && ca->cpu_hash == cb->cpu_hash);
+  assert(kn_page_hash_first_diff(ca, cb) == -1);
+
+  /* Corrupted & truncated bundles must reject atomically leaving live state untouched. */
+  int32_t live_frame = eng_b.current_frame;
+  uint8_t *live_rdram = nv_b.get_rdram_ptr(nv_b.ctx);
+  uint8_t live_byte = live_rdram[128];
+  nv_b.read_softfloat(nv_b.ctx, &b_rm, &b_ef);
+  uint8_t *bad = (uint8_t *)calloc(1, req_sz + 16u);
+  assert(bad != NULL);
+
+  assert(!kn_rb_install_snapshot(&eng_b, NULL, req_sz));
+  assert(!kn_rb_install_snapshot(&eng_b, snap, 0u));
+  assert(!kn_rb_install_snapshot(&eng_b, snap, 50u));
+  assert(!kn_rb_install_snapshot(&eng_b, snap, req_sz - 1u));
+  assert(!kn_rb_install_snapshot(&eng_b, snap, req_sz + 4u));
+
+  memcpy(bad, snap, req_sz); bad[0] ^= 0x01u; /* bad magic */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  memcpy(bad, snap, req_sz); write_u32_le_test(bad + 4u, 99u); /* bad version */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  memcpy(bad, snap, req_sz); write_u32_le_test(bad + 12u, eng_b.rdram_size - 4u); /* wrong rdram_size */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  memcpy(bad, snap, req_sz); write_u32_le_test(bad + 16u, 0u); /* cpu_size == 0 */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  memcpy(bad, snap, req_sz); write_u32_le_test(bad + 20u, eng_b.hle_size + 1u); /* wrong hle_size */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  memcpy(bad, snap, req_sz); write_u16_le_test(bad + 26u, 0u); /* tag_count == 0 when frame > 0 */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz - (uint32_t)(snap[26] | ((uint16_t)snap[27] << 8)) * 8u));
+  memcpy(bad, snap, req_sz); write_u16_le_test(bad + 26u, KN_INPUT_RING_SIZE + 1u); /* tag_count > max */
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  /* Out-of-range tag frame (> snapshot_frame) must reject. */
+  memcpy(bad, snap, req_sz);
+  uint16_t tcnt = (uint16_t)(snap[26] | ((uint16_t)snap[27] << 8));
+  uint32_t tf_off = 28u + (uint32_t)KN_HIDDEN_STATE_WORDS * 4u + eng_b.rdram_size + (uint32_t)(snap[16] | ((uint32_t)snap[17] << 8) | ((uint32_t)snap[18] << 16) | ((uint32_t)snap[19] << 24)) + eng_b.hle_size;
+  assert(tcnt > 0u);
+  write_u32_le_test(bad + tf_off, (uint32_t)(target + 10));
+  assert(!kn_rb_install_snapshot(&eng_b, bad, req_sz));
+  /* Failing sync_write_cpu keeps live RDRAM/SoftFloat/frame untouched. */
+  eng_b.core.sync_write_cpu = failing_write_cpu;
+  assert(!kn_rb_install_snapshot(&eng_b, snap, req_sz));
+  eng_b.core.sync_write_cpu = nv_b.sync_write_cpu;
+
+  uint8_t after_rm = 0u, after_ef = 0u;
+  nv_b.read_softfloat(nv_b.ctx, &after_rm, &after_ef);
+  assert(eng_b.current_frame == live_frame);
+  assert(live_rdram[128] == live_byte);
+  assert(after_rm == b_rm && after_ef == b_ef);
+
+  /* Direct kn_rb_admission_install_sf preserves arbitrary SoftFloat mode/flags. */
+  const kn_ring_slot_t *s0 = &eng_b.ring[(uint32_t)live_frame % KN_RING_SLOTS];
+  int32_t sf_tf[1] = {live_frame - 1};
+  int32_t sf_tv[1] = {live_frame - 3};
+  assert(kn_rb_admission_install_sf(
+      &eng_b, live_frame, s0->rdram_copy, eng_b.rdram_size, s0->cpu_copy, s0->cpu_size,
+      s0->hidden_words, s0->hle_copy, s0->hle_size, sf_tf, sf_tv, 1u, 3u, 0x1du));
+  nv_b.read_softfloat(nv_b.ctx, &after_rm, &after_ef);
+  assert(after_rm == 3u && after_ef == 0x1du);
+
+  free(bad);
+  free(snap);
+  kn_rb_destroy(&eng_a);
+  kn_rb_destroy(&eng_b);
+  kn_null_video_destroy_vtbl(&nv_a);
+  kn_null_video_destroy_vtbl(&nv_b);
+}
+
 static void test_classic_lockstep_zero_rollbacks_parity(void) {
   kn_core_vtbl_t nv_a = kn_null_video_create_vtbl();
   kn_core_vtbl_t nv_b = kn_null_video_create_vtbl();
@@ -422,7 +569,6 @@ static void test_classic_lockstep_zero_rollbacks_parity(void) {
   assert(ca != NULL && cb != NULL);
   assert(ca->rdram_hash == cb->rdram_hash && ca->cpu_hash == cb->cpu_hash);
   assert(kn_page_hash_first_diff(ca, cb) == -1);
-
   kn_rb_destroy(&eng_a);
   kn_rb_destroy(&eng_b);
   kn_null_video_destroy_vtbl(&nv_a);
@@ -437,6 +583,7 @@ int main(int argc, char **argv) {
   test_straight_vs_forced_rollbacks_parity(mutant);
   test_codex_core_safety_invariants();
   test_departed_slot_seals(mutant);
+  test_snapshot_export_install_and_softfloat();
   test_classic_lockstep_zero_rollbacks_parity();
   printf("C11 v2 core native verification passed (mutant=%s).\n", mutant ? "true" : "false");
   return 0;

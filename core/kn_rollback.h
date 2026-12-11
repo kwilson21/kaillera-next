@@ -119,8 +119,24 @@ bool kn_rb_seal_slot(kn_rb_engine_t *eng, int slot, int32_t seal_frame);
 
 /**
  * D18 Unified Admission Install: restores confirmed snapshot `(frame H)` + seeds
- * `applied_tag_frame` history strictly before resuming live stepping.
+ * `applied_tag_frame` history strictly before resuming live stepping, including SoftFloat state.
  */
+bool kn_rb_admission_install_sf(
+    kn_rb_engine_t *eng,
+    int32_t snapshot_frame,
+    const uint8_t *rdram_bytes,
+    uint32_t rdram_size,
+    const uint8_t *cpu_bytes,
+    uint32_t cpu_size,
+    const uint32_t hidden_words[KN_HIDDEN_STATE_WORDS],
+    const uint8_t *hle_bytes,
+    uint32_t hle_size,
+    const int32_t *tag_frames,
+    const int32_t *tag_values,
+    size_t tag_count,
+    uint8_t softfloat_rounding_mode,
+    uint8_t softfloat_exception_flags);
+
 bool kn_rb_admission_install(
     kn_rb_engine_t *eng,
     int32_t snapshot_frame,
@@ -134,6 +150,23 @@ bool kn_rb_admission_install(
     const int32_t *tag_frames,
     const int32_t *tag_values,
     size_t tag_count);
+
+/**
+ * Versioned binary snapshot export ('KNSS' v1, implemented in kn_snapshot.c).
+ * Targets eng->current_frame if target_frame < 0.
+ * If out_buf == NULL || max_size == 0u, returns the exact required byte size without writing.
+ */
+uint32_t kn_rb_export_snapshot(
+    const kn_rb_engine_t *eng,
+    int32_t target_frame,
+    uint8_t *out_buf,
+    uint32_t max_size);
+
+/**
+ * Atomically validate and install a 'KNSS' v1 binary snapshot via kn_rb_admission_install_sf.
+ * Rejects truncated, corrupted, or mismatched bundles leaving live state untouched.
+ */
+bool kn_rb_install_snapshot(kn_rb_engine_t *eng, const uint8_t *buf, uint32_t size);
 
 /** Step 1 forward frame (replaying any pending rollback headlessly first). */
 int kn_rb_step(kn_rb_engine_t *eng, kn_input_t local_input);

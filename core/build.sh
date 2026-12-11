@@ -25,9 +25,9 @@ else
   JOBS="${KN_BUILD_JOBS:-4}"
 fi
 
-CORE_COMMON_FNS='"_kn_rb_init","_kn_rb_destroy","_kn_rb_step","_kn_rb_feed_input","_kn_rb_seal_slot","_kn_rb_admission_install","_kn_rb_sample_confirmed_hash","_kn_rb_seek_ring_frame","_kn_rb_get_applied_tag","_kn_predict_input","_kn_rb_load_neural_weights","_kn_rb_set_neural_enabled","_kn_neural_predictor_default_on","_kn_neural_predictor_buffer","_kn_configure_neural_predictor","_kn_telemetry_init","_kn_telemetry_read_confirmed","_kn_telemetry_read_raw_live","_malloc","_free"'
+CORE_COMMON_FNS='"_kn_rb_init","_kn_rb_destroy","_kn_rb_step","_kn_rb_feed_input","_kn_rb_seal_slot","_kn_rb_admission_install","_kn_rb_export_snapshot","_kn_rb_install_snapshot","_kn_rb_sample_confirmed_hash","_kn_rb_seek_ring_frame","_kn_rb_get_applied_tag","_kn_predict_input","_kn_rb_load_neural_weights","_kn_rb_set_neural_enabled","_kn_neural_predictor_default_on","_kn_neural_predictor_buffer","_kn_configure_neural_predictor","_kn_telemetry_init","_kn_telemetry_read_confirmed","_kn_telemetry_read_raw_live","_malloc","_free"'
 CORE_NULL_VIDEO_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_null_video_create_vtbl\",\"_kn_null_video_destroy_vtbl\"]"
-CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_step_frame\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_audio_get_ptr\",\"_kn_host_audio_get_frames\",\"_kn_host_audio_clear\",\"_kn_host_audio_get_rate\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\",\"_kn_host_rb_init\",\"_kn_host_rb_feed\",\"_kn_host_rb_seal\",\"_kn_host_rb_set_neural_enabled\",\"_kn_host_rb_get_highest_contiguous\",\"_kn_host_rb_step\",\"_kn_host_rb_get_rollbacks\",\"_kn_host_rb_get_replay_frames\",\"_kn_host_rb_get_frame\",\"_kn_host_rb_rdram_hash\",\"_kn_host_rb_cpu_hash\",\"_kn_host_rb_sample_confirmed_hash\",\"_kn_host_rb_destroy\",\"_kn_get_rdram_ptr\",\"_kn_get_rdram_size\"]"
+CORE_WEBGL2_EXPORTED_FNS="[${CORE_COMMON_FNS},\"_kn_host_bootstrap_init\",\"_kn_host_load_rom\",\"_kn_host_step_frame\",\"_kn_host_get_default_vtbl\",\"_kn_host_get_video_frame_count\",\"_kn_host_get_audio_frame_count\",\"_kn_host_audio_get_ptr\",\"_kn_host_audio_get_frames\",\"_kn_host_audio_clear\",\"_kn_host_audio_get_rate\",\"_kn_host_deinit\",\"_kn_host_create_vtbl\",\"_kn_host_destroy_vtbl\",\"_kn_host_rb_init\",\"_kn_host_rb_feed\",\"_kn_host_rb_seal\",\"_kn_host_rb_set_neural_enabled\",\"_kn_host_rb_get_highest_contiguous\",\"_kn_host_rb_step\",\"_kn_host_rb_get_rollbacks\",\"_kn_host_rb_get_replay_frames\",\"_kn_host_rb_get_frame\",\"_kn_host_rb_rdram_hash\",\"_kn_host_rb_cpu_hash\",\"_kn_host_rb_sample_confirmed_hash\",\"_kn_host_rb_export_snapshot\",\"_kn_host_rb_install_snapshot\",\"_kn_host_read_session_save\",\"_kn_host_write_session_save\",\"_kn_host_rb_destroy\",\"_kn_get_rdram_ptr\",\"_kn_get_rdram_size\"]"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -93,6 +93,7 @@ if [[ "${MODE}" == "--native-only" ]]; then
   require_cmd cc
   cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
     "${SCRIPT_DIR}/kn_rollback.c" \
+    "${SCRIPT_DIR}/kn_snapshot.c" \
     "${SCRIPT_DIR}/kn_neural_predictor.c" \
     "${SCRIPT_DIR}/kn_page_hash.c" \
     "${SCRIPT_DIR}/kn_telemetry_watch.c" \
@@ -113,6 +114,7 @@ if [[ "${MODE}" == "--null-video-wasm" ]]; then
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 \
     -sEXPORTED_FUNCTIONS="${CORE_NULL_VIDEO_EXPORTED_FNS}" \
     "${SCRIPT_DIR}/kn_rollback.c" \
+    "${SCRIPT_DIR}/kn_snapshot.c" \
     "${SCRIPT_DIR}/kn_neural_predictor.c" \
     "${SCRIPT_DIR}/kn_page_hash.c" \
     "${SCRIPT_DIR}/kn_telemetry_watch.c" \
@@ -308,6 +310,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
 
   V2_SOURCES=(
     "kn_rollback"
+    "kn_snapshot"
     "kn_neural_predictor"
     "kn_page_hash"
     "kn_telemetry_watch"
@@ -374,6 +377,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
 
   V2_NV_OBJS=(
     "${OBJ_DIR}/kn_rollback.o"
+    "${OBJ_DIR}/kn_snapshot.o"
     "${OBJ_DIR}/kn_neural_predictor.o"
     "${OBJ_DIR}/kn_page_hash.o"
     "${OBJ_DIR}/kn_telemetry_watch.o"
