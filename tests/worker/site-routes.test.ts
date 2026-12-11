@@ -321,7 +321,8 @@ describe('Worker public site endpoints', () => {
     assert.ok(hostAway);
     assert.equal(hostAway.role, 'host');
     assert.equal(hostAway.slot, 0);
-    assert.equal(hostAway.returnDeadline, env.clock.ms + 5_000);
+    assert.equal(hostAwayBody.hostReturnDeadline, env.clock.ms + 5_000);
+    assert.equal(hostAway.returnDeadline, env.clock.ms + 30_000);
 
     await ctrl.handleWsMessage(
       'c1',
@@ -373,6 +374,33 @@ describe('Worker public site endpoints', () => {
         !('returnDeadline' in wrongRoomJson),
       true,
     );
+
+    const staleAttemptTok = await issueReconnectToken(
+      { kind: 'reconnect', roomId: 'RMSEAT1', pid: 'guest1', seatGeneration: 1, attemptId: 99, exp },
+      SIGN_SECRET,
+    );
+    const staleAttemptJson: unknown = await (
+      await env.app.request('https://worker.test/room/RMSEAT1', {
+        headers: { Authorization: `Bearer ${staleAttemptTok}` },
+      })
+    ).json();
+    assert.equal(
+      typeof staleAttemptJson === 'object' &&
+        staleAttemptJson !== null &&
+        !('role' in staleAttemptJson) &&
+        !('returnDeadline' in staleAttemptJson),
+      true,
+    );
+    const exactAttemptTok = await issueReconnectToken(
+      { kind: 'reconnect', roomId: 'RMSEAT1', pid: 'guest1', seatGeneration: 1, attemptId: 1, exp },
+      SIGN_SECRET,
+    );
+    const exactAttemptBody: unknown = await (
+      await env.app.request('https://worker.test/room/RMSEAT1', {
+        headers: { Authorization: `Bearer ${exactAttemptTok}` },
+      })
+    ).json();
+    assert.equal(isSeatAnswer(exactAttemptBody), true);
   });
 
   it('POST /api/feedback accepts, sanitizes, honeypots, validates, size-limits, and rate-limits (5/hr/IP)', async () => {

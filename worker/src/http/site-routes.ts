@@ -269,7 +269,9 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
     if (bearer !== null && deps.tokenSigningSecret && view.state !== 'closed') {
       const claims = await verifyReconnectToken(bearer, deps.tokenSigningSecret, Math.floor(now / 1000));
       const seat =
-        claims && claims.roomId === view.roomId
+        claims &&
+        claims.roomId === view.roomId &&
+        (view.state !== 'playing' || claims.attemptId === 0 || claims.attemptId === view.attemptId)
           ? view.seats.find(
               (s) => s.pid === claims.pid && s.seatGeneration === claims.seatGeneration && s.sealedAtFrame === null,
             )
@@ -278,12 +280,7 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
         const isHost =
           view.roomOwnerId === claims!.pid || (view.state === 'playing' && seat.slot === view.matchHostSlot);
         const role: 'host' | 'player' = isHost ? 'host' : 'player';
-        const hasOtherConnected = view.seats.some(
-          (s) => s.slot !== seat.slot && s.pid !== null && s.connected && s.sealedAtFrame === null,
-        );
-        const isHostOwnerTransfer =
-          role === 'host' && view.state === 'lobby' && seat.pid === view.roomOwnerId && hasOtherConnected;
-        const returnDeadline = computeReturnDeadlineMs(seat.disconnectedAtMs, isHostOwnerTransfer, now);
+        const returnDeadline = computeReturnDeadlineMs(seat.disconnectedAtMs, false, now);
         return c.json(
           {
             ...base,
