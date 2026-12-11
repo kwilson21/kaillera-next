@@ -42,6 +42,8 @@ uint32_t kn_rb_export_snapshot(
   if (!eng) return 0u;
   int32_t frame = target_frame < 0 ? eng->current_frame : target_frame;
   if (frame < 0) return 0u;
+  /* Issue #677: never export un-replayed mispredicted ring slots as authoritative state. */
+  if (eng->pending_rollback_frame >= 0 && eng->pending_rollback_frame < frame) return 0u;
 
   const kn_ring_slot_t *slot = &eng->ring[(uint32_t)frame % KN_RING_SLOTS];
   if (slot->frame != frame || slot->cpu_size == 0u || slot->cpu_size > eng->cpu_max_size) return 0u;
@@ -177,4 +179,37 @@ bool kn_rb_install_snapshot(kn_rb_engine_t *eng, const uint8_t *buf, uint32_t si
       (size_t)tag_count,
       sf_rm,
       sf_ef);
+}
+
+bool kn_rb_install_resync_snapshot(kn_rb_engine_t *eng, const uint8_t *buf, uint32_t size) {
+  if (!eng) return false;
+  int32_t saved_sealed[KN_MAX_PLAYERS];
+  for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
+    saved_sealed[p] = eng->sealed_at_frame[p];
+  }
+
+  if (!kn_rb_install_snapshot(eng, buf, size)) return false;
+
+  for (int p = 0; p < KN_MAX_PLAYERS; p += 1) {
+    eng->sealed_at_frame[p] = saved_sealed[p];
+  }
+
+  const kn_input_t neutral = {0, 0, 0, 0, 0};
+  int32_t sf = eng->current_frame;
+  for (int p = 0; p < eng->num_players; p += 1) {
+    for (int32_t f = sf; f < sf + eng->delay_frames; f += 1) {
+      if (eng->sealed_at_frame[p] >= 0 && f >= eng->sealed_at_frame[p]) break;
+      int idx = f % KN_INPUT_RING_SIZE;
+      eng->input_frame_tag[p][idx] = f;
+      eng->inputs[p][idx] = neutral;
+      if (eng->highest_contiguous[p] == f - 1) {
+        eng->highest_contiguous[p] = f;
+      }
+    }
+  }
+
+  kn_page_hash_ring_init(&eng->page_hashes);
+  eng->pending_rollback_frame = -1;
+  eng->edge_stall_ticks = 0u;
+  return true;
 }

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define KN_CORE_ABI_VERSION 2
+#define KN_CORE_ABI_VERSION 3
 #define KN_HIDDEN_STATE_WORDS 18
 #define KN_MAX_PLAYERS 4
 #define KN_RING_SLOTS 12
@@ -83,6 +83,10 @@ typedef struct {
   /** Host ephemeral in-memory cartridge save (D14: never flushed to personal IDB). */
   uint32_t (*read_session_save)(void *ctx, uint8_t *buf, uint32_t max_size);
   int (*write_session_save)(void *ctx, const uint8_t *buf, uint32_t size);
+
+  /** Faster rendering (early video presentation) toggle & frame telemetry (Stage 8 ABI 3). */
+  void (*set_early_video)(void *ctx, bool enabled);
+  uint32_t (*get_early_video_frames)(void *ctx);
 } kn_core_vtbl_t;
 
 #ifdef __cplusplus

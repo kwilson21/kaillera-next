@@ -147,6 +147,24 @@ int kn_host_rb_install_snapshot(const uint8_t *buf, uint32_t size) {
   return kn_rb_install_snapshot(g_rb_eng, buf, size) ? 0 : -2;
 }
 
+int kn_host_rb_install_resync_snapshot(const uint8_t *buf, uint32_t size) {
+  if (!g_rb_active || g_rb_eng == NULL) return -1;
+  return kn_rb_install_resync_snapshot(g_rb_eng, buf, size) ? 0 : -2;
+}
+
+void kn_host_set_early_video(int enabled) {
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl != NULL && vtbl->set_early_video != NULL) {
+    vtbl->set_early_video(vtbl->ctx, enabled != 0);
+  }
+}
+
+uint32_t kn_host_get_early_video_frames(void) {
+  kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
+  if (vtbl == NULL || vtbl->get_early_video_frames == NULL) return 0u;
+  return vtbl->get_early_video_frames(vtbl->ctx);
+}
+
 uint32_t kn_host_read_session_save(uint8_t *buf, uint32_t max_size) {
   kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
   if (vtbl == NULL || vtbl->read_session_save == NULL) return 0u;

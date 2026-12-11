@@ -48,6 +48,9 @@ extern uint32_t kn_host_rb_get_rollbacks(void);
 extern uint32_t kn_host_rb_get_replay_frames(void);
 extern uint32_t kn_host_rb_export_snapshot(int32_t target_frame, uint8_t *out_buf, uint32_t max_size);
 extern int kn_host_rb_install_snapshot(const uint8_t *buf, uint32_t size);
+extern int kn_host_rb_install_resync_snapshot(const uint8_t *buf, uint32_t size);
+extern void kn_host_set_early_video(int enabled);
+extern uint32_t kn_host_get_early_video_frames(void);
 extern uint32_t kn_host_read_session_save(uint8_t *buf, uint32_t max_size);
 extern int kn_host_write_session_save(const uint8_t *buf, uint32_t size);
 extern void kn_host_rb_destroy(void);
@@ -339,8 +342,12 @@ static void test_rollback_engine_replays_are_not_buffered(void) {
   CHECK(snap_buf != NULL, "calloc snapshot failed");
   CHECK(kn_host_rb_export_snapshot(-1, snap_buf, snap_sz) == snap_sz, "kn_host_rb_export_snapshot write failed");
   CHECK(kn_host_rb_install_snapshot(snap_buf, snap_sz) == 0, "kn_host_rb_install_snapshot failed");
+  CHECK(kn_host_rb_install_resync_snapshot(snap_buf, snap_sz) == 0, "kn_host_rb_install_resync_snapshot failed");
   CHECK(kn_host_rb_install_snapshot(snap_buf, snap_sz - 1u) < 0, "truncated snapshot must fail");
   free(snap_buf);
+  kn_host_set_early_video(1);
+  CHECK(kn_host_get_early_video_frames() == 0u, "native early_video_frames must be 0");
+  kn_host_set_early_video(0);
 
   kn_host_rb_destroy();
 }
