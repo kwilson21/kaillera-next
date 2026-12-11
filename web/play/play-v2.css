@@ -196,3 +196,67 @@
     grid-template-columns: repeat(4, 1fr);
   }
 }
+
+.rom-progress-pct-0 {
+  width: 0%;
+}
+.rom-progress-pct-5 {
+  width: 5%;
+}
+.rom-progress-pct-10 {
+  width: 10%;
+}
+.rom-progress-pct-15 {
+  width: 15%;
+}
+.rom-progress-pct-20 {
+  width: 20%;
+}
+.rom-progress-pct-25 {
+  width: 25%;
+}
+.rom-progress-pct-30 {
+  width: 30%;
+}
+.rom-progress-pct-35 {
+  width: 35%;
+}
+.rom-progress-pct-40 {
+  width: 40%;
+}
+.rom-progress-pct-45 {
+  width: 45%;
+}
+.rom-progress-pct-50 {
+  width: 50%;
+}
+.rom-progress-pct-55 {
+  width: 55%;
+}
+.rom-progress-pct-60 {
+  width: 60%;
+}
+.rom-progress-pct-65 {
+  width: 65%;
+}
+.rom-progress-pct-70 {
+  width: 70%;
+}
+.rom-progress-pct-75 {
+  width: 75%;
+}
+.rom-progress-pct-80 {
+  width: 80%;
+}
+.rom-progress-pct-85 {
+  width: 85%;
+}
+.rom-progress-pct-90 {
+  width: 90%;
+}
+.rom-progress-pct-95 {
+  width: 95%;
+}
+.rom-progress-pct-100 {
+  width: 100%;
+}
