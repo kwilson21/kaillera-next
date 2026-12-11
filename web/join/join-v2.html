@@ -16,6 +16,7 @@
     <link rel="preload" href="/static/fonts/barlow-condensed-700-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/static/fonts/ibm-plex-sans-var-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/static/landing.css" />
+    <link rel="stylesheet" href="/site/site-v2.css" />
   </head>
   <body class="invite">
     <main class="hero">
@@ -66,7 +67,11 @@
         </section>
 
         <hr class="inv-sep" />
-        <p class="m">First time here? <a href="/">What this is</a> · <a href="/privacy">Privacy</a></p>
+        <p class="m">
+          First time here? <a href="/">What this is</a> · <a href="/privacy">Privacy</a> ·
+          <button type="button" class="linkish" id="kn-about">About</button> ·
+          <button type="button" class="linkish" id="kn-version" aria-label="View changelog" hidden></button>
+        </p>
       </div>
     </main>
 

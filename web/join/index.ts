@@ -1,3 +1,4 @@
+import { mountSiteChrome } from '../site/site-chrome.ts';
 import {
   parseCreatedRoom,
   parseRoomLookup,
@@ -223,7 +224,10 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
 }
 
 if (typeof document !== 'undefined') {
-  const start = (): void => void mountJoinV2Dom(document);
+  const start = (): void => {
+    void mountJoinV2Dom(document);
+    void mountSiteChrome({ doc: document });
+  };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 }

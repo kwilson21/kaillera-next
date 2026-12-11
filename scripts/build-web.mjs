@@ -21,6 +21,7 @@ const V2_ESM_ENTRIES = {
   'v2-lobby': 'web/lobby/index.ts',
   'v2-join': 'web/join/index.ts',
   'v2-landing': 'web/landing/index.ts',
+  'v2-site': 'web/site/index.ts',
 };
 
 await Promise.all([
@@ -121,6 +122,7 @@ for (const [srcRel, dstRel] of [
   ['web/join/join-v2.html', 'join.html'],
   ['web/landing/landing-v2.html', 'landing/landing-v2.html'],
   ['web/landing/landing-v2.css', 'landing/landing-v2.css'],
+  ['web/site/site-v2.css', 'site/site-v2.css'],
 ]) {
   const srcAbs = resolve(root, srcRel);
   const dstAbs = resolve(workerAssetsDir, dstRel);
