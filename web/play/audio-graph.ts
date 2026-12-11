@@ -7,6 +7,10 @@ export interface AudioGraphHandle {
   setVolume(volume: number): void;
   /** Resume a context the browser suspended before the first user gesture. */
   resumeOnGesture(): void;
+  /** Host-authority streaming tee (null before start, after dispose, or if browser lacks MediaStreamAudioDestinationNode). */
+  getMediaStream(): MediaStream | null;
+  /** Primary audio track from the streaming tee, or null when unavailable. */
+  getStreamTrack(): MediaStreamTrack | null;
   dispose(): void;
 }
 
@@ -17,6 +21,8 @@ export interface AudioGraphHandle {
 export function createAudioGraph(audioSab: SharedArrayBuffer): AudioGraphHandle {
   let ctx: AudioContext | null = null;
   let gain: GainNode | null = null;
+  let workletNode: AudioWorkletNode | null = null;
+  let streamDest: MediaStreamAudioDestinationNode | null = null;
   let creating: Promise<AudioContext> | null = null;
   let disposed = false;
   let muted = false;
@@ -46,8 +52,15 @@ export function createAudioGraph(audioSab: SharedArrayBuffer): AudioGraphHandle 
       const gainNode = created.createGain();
       node.connect(gainNode);
       gainNode.connect(created.destination);
+      let destNode: MediaStreamAudioDestinationNode | null = null;
+      if (typeof created.createMediaStreamDestination === 'function') {
+        destNode = created.createMediaStreamDestination();
+        node.connect(destNode);
+      }
       ctx = created;
       gain = gainNode;
+      workletNode = node;
+      streamDest = destNode;
     } catch (err) {
       closeQuietly(created); // a half-built context must not keep running (and leak once per later boot)
       throw err;
@@ -91,13 +104,41 @@ export function createAudioGraph(audioSab: SharedArrayBuffer): AudioGraphHandle 
       applyGain();
     },
     resumeOnGesture(): void {
-      if (ctx && ctx.state === 'suspended') void ctx.resume();
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {
+          // A closed or still-blocked AudioContext rejects; the next user gesture retries.
+        });
+      }
+    },
+    getMediaStream(): MediaStream | null {
+      return disposed ? null : (streamDest?.stream ?? null);
+    },
+    getStreamTrack(): MediaStreamTrack | null {
+      if (disposed || !streamDest) return null;
+      return streamDest.stream.getAudioTracks()[0] ?? null;
     },
     dispose(): void {
       disposed = true; // an in-flight create() sees this after its await and closes its own context
+      try {
+        workletNode?.disconnect();
+      } catch {
+        // Ignore already-disconnected AudioWorkletNode errors.
+      }
+      try {
+        streamDest?.disconnect();
+      } catch {
+        // Ignore already-disconnected MediaStreamAudioDestinationNode errors.
+      }
+      if (streamDest) {
+        for (const track of streamDest.stream.getAudioTracks()) {
+          if (typeof track.stop === 'function') track.stop();
+        }
+      }
       if (ctx) closeQuietly(ctx);
       ctx = null;
       gain = null;
+      workletNode = null;
+      streamDest = null;
       creating = null;
     },
   };
