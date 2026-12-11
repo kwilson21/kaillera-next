@@ -40,6 +40,9 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_rb_get_rollbacks(): number;
   _kn_host_rb_get_frame(): number;
   _kn_host_rb_sample_confirmed_hash(frame: number): number;
+  _kn_host_rb_export_snapshot(targetFrame: number, outBuf: number, maxSize: number): number;
+  _kn_host_rb_install_resync_snapshot(buf: number, size: number): number;
+  _kn_host_set_early_video?(enabled: number): void;
   _kn_host_rb_destroy(): void;
   _kn_host_deinit(): void;
 }
@@ -58,6 +61,9 @@ export interface LoadedCore {
   rbInit(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number): void;
   setNeuralEnabled?(enabled: boolean): void;
   loadNeuralWeights?(modelB64: string): boolean;
+  setEarlyVideo?(enabled: boolean): void;
+  exportSnapshot(targetFrame: number): Uint8Array | null;
+  installResyncSnapshot(bytes: Uint8Array): boolean;
   readonly bridge: CoreBridge;
   /** Idempotent and non-throwing: rb_destroy, deinit, then `loseContext()` so the GPU memory is released. */
   dispose(): { contextLost: boolean };
@@ -191,6 +197,33 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
     },
     loadNeuralWeights(modelB64) {
       return uploadNeuralWeights(core, modelB64);
+    },
+    setEarlyVideo(enabled) {
+      core._kn_host_set_early_video?.(enabled ? 1 : 0);
+    },
+    exportSnapshot(targetFrame) {
+      const reqSize = core._kn_host_rb_export_snapshot(targetFrame, 0, 0) >>> 0;
+      if (reqSize === 0) return null;
+      const ptr = core._malloc(reqSize);
+      if (ptr === 0) return null;
+      try {
+        const written = core._kn_host_rb_export_snapshot(targetFrame, ptr, reqSize) >>> 0;
+        if (written !== reqSize) return null;
+        return core.HEAPU8.slice(ptr, ptr + written);
+      } finally {
+        core._free(ptr);
+      }
+    },
+    installResyncSnapshot(bytes) {
+      if (bytes.byteLength === 0) return false;
+      const ptr = core._malloc(bytes.byteLength);
+      if (ptr === 0) return false;
+      try {
+        core.HEAPU8.set(bytes, ptr);
+        return core._kn_host_rb_install_resync_snapshot(ptr, bytes.byteLength) === 0;
+      } finally {
+        core._free(ptr);
+      }
     },
     bridge: buildBridge(core),
     dispose() {

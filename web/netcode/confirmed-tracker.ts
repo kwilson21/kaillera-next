@@ -155,4 +155,18 @@ export class ConfirmedTracker {
     }
     return out;
   }
+
+  /** Resets input ring and seeds `[snapshotFrame .. snapshotFrame + delayFrames - 1]` baseline while preserving seals. */
+  resetResyncBaseline(snapshotFrame: number, delayFrames: number): void {
+    this.ringFrames.fill(-1);
+    this.ringInputs.fill(undefined);
+    const base = snapshotFrame + delayFrames - 1;
+    for (let i = 0; i < this.activeList.length; i += 1) {
+      const slot = this.activeList[i]!;
+      const seal = this.sealFrames[slot] ?? -1;
+      const clamped = seal >= 0 ? Math.min(base, seal - 1) : base;
+      this.highestContiguous[slot] = clamped;
+      this.peerAckFrame[slot] = clamped;
+    }
+  }
 }

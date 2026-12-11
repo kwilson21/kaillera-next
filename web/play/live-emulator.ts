@@ -25,6 +25,7 @@ import {
   type NeuralStorageLike,
 } from './neural-weights.ts';
 import { PLAY_IDS } from './play-ids.ts';
+import { mountResyncCoordinator } from './resync-coordinator.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import { setShown } from './shell-binder.ts';
@@ -153,12 +154,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   if (optNeural) optNeural.checked = neuralEnabled;
   let neuralModelB64: string | null = null;
   let syncStallClear: () => void = () => {};
+  let resync: ReturnType<typeof mountResyncCoordinator> | null = null;
 
   const sync = new LiveNetplaySync({
     transport,
     getLocalSlot: () => controller.getLocalSlot(),
     onDesyncNotice: (notice) => {
       controller.handleDesyncNotice(notice);
+      void resync?.onDesyncNotice(notice);
     },
     onSealTailInput: (attemptId, slot, frame, input) => {
       session.routeRemoteInput(attemptId, slot, frame, input);
@@ -237,12 +240,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     workerUrl: CORE_WORKER_URL,
     startSealWait: opts.startSealWait,
     onMessage: handleWorkerMessage,
-    onCanvasReplaced: (canvas) => {
-      opts.onCanvasReplaced?.(canvas);
-    },
-    onWorkerError: (message) => {
-      failBoot(`Core worker failed: ${message}`);
-    },
+    onCanvasReplaced: (canvas) => opts.onCanvasReplaced?.(canvas),
+    onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
   const session: EngineSession = new EngineSession({
@@ -258,9 +257,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       showOverlay();
       onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
     },
-    onBootFailed: (message) => {
-      failBoot(message);
-    },
+    onBootFailed: (message) => failBoot(message),
     onTornDown: () => {
       retryInFlight = false;
       syncStallClear();
@@ -271,6 +268,17 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
 
+  resync = mountResyncCoordinator({
+    doc,
+    transport,
+    core: host,
+    getView: () => controller.getLatestView(),
+    getLocalSlot: () => controller.getLocalSlot(),
+    getAttemptId: () => session.getEngineAttemptId(),
+    startWait: opts.startSealWait,
+    onStatus,
+  });
+
   // Everything attached to the page's own DOM is detached again by `dispose()` (the page outlives the emulator).
   let disposed = false;
   const detach: Array<() => void> = [];
@@ -279,28 +287,22 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     detach.push(() => target.removeEventListener(type, handler));
   };
   if (volSlider) listen(volSlider, 'input', () => audio.setVolume(Number(volSlider.value)));
-  const resumeAudioOnGesture = (): void => {
-    audio.resumeOnGesture();
-  };
-  listen(doc, 'pointerdown', resumeAudioOnGesture);
-  listen(doc, 'keydown', resumeAudioOnGesture);
+  listen(doc, 'pointerdown', () => audio.resumeOnGesture());
+  listen(doc, 'keydown', () => audio.resumeOnGesture());
 
   const controls: LiveInputBinding = bindLiveInputControls(inputSab, doc);
   const wireTouchBtn = (id: string, mask: number): void => {
     const el = doc.getElementById(id);
     if (!el) return;
-    const down = (ev: Event): void => {
-      ev.preventDefault();
-      controls.setTouchButton(mask, true);
-    };
-    const up = (ev: Event): void => {
-      ev.preventDefault();
-      controls.setTouchButton(mask, false);
-    };
-    listen(el, 'pointerdown', down);
-    listen(el, 'pointerup', up);
-    listen(el, 'pointercancel', up);
-    listen(el, 'pointerleave', up);
+    const set =
+      (pressed: boolean) =>
+      (ev: Event): void => {
+        ev.preventDefault();
+        controls.setTouchButton(mask, pressed);
+      };
+    const up = set(false);
+    listen(el, 'pointerdown', set(true));
+    for (const evt of ['pointerup', 'pointercancel', 'pointerleave']) listen(el, evt, up);
   };
   wireTouchBtn(PLAY_IDS.touchA, N64_BTN_A);
   wireTouchBtn(PLAY_IDS.touchB, N64_BTN_B);
@@ -370,12 +372,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   syncDelayEffective();
   if (delayAuto) listen(delayAuto, 'change', syncDelayEffective);
   if (delaySelect) listen(delaySelect, 'change', syncDelayEffective);
-  if (modeSelect) {
-    listen(modeSelect, 'change', () => {
-      syncDelayEffective();
-      syncPredictorVisibility();
-    });
-  }
+  if (modeSelect) listen(modeSelect, 'change', () => (syncDelayEffective(), syncPredictorVisibility()));
   if (optNeural) {
     listen(optNeural, 'change', () => {
       neuralEnabled = optNeural.checked;
@@ -453,6 +450,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   return {
     applyRoomView(view: RoomView): void {
       sync.syncRoomView(view);
+      resync?.syncRoomView(view);
       session.applyRoomView(view);
       const localSlot = controller.getLocalSlot();
       const isHost = isRoomHost(view, localSlot);
@@ -482,6 +480,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       for (const off of detach.splice(0)) off();
       unsubInputs();
       stallRecovery.dispose();
+      resync?.dispose();
       sync.dispose();
       controls.dispose();
       romLoader.dispose();

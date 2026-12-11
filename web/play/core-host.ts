@@ -72,6 +72,7 @@ export const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
 /** Wall-clock boot-ready deadline matching v1's 30 s loader/boot ceiling (`emulator-boot.ts`, `play.js`). */
 export const DEFAULT_BOOT_READY_TIMEOUT_MS = 30_000;
 export const DEFAULT_FRONTIER_QUERY_TIMEOUT_MS = 1000;
+export const DEFAULT_RESYNC_RPC_TIMEOUT_MS = 5000;
 
 function createBrowserWorker(url: string): CoreWorkerLike {
   const real = new Worker(url, { type: 'module' });
@@ -127,6 +128,17 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private readonly pendingFrontiers = new Map<
     number,
     { readonly resolve: (frame: number | null) => void; readonly wait: FrontierWaitHandle }
+  >();
+  private readonly pendingExports = new Map<
+    number,
+    {
+      readonly resolve: (res: { readonly frame: number; readonly bytes: Uint8Array } | null) => void;
+      readonly wait: FrontierWaitHandle;
+    }
+  >();
+  private readonly pendingInstalls = new Map<
+    number,
+    { readonly resolve: (ok: boolean) => void; readonly wait: FrontierWaitHandle }
   >();
 
   constructor(opts: CoreHostOptions<C>) {
@@ -207,27 +219,52 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   queryFrontier(departedSlot: number, timeoutMs = DEFAULT_FRONTIER_QUERY_TIMEOUT_MS): Promise<number | null> {
+    return this.runWorkerRpc(this.pendingFrontiers, timeoutMs, null, (requestId, generation) => [
+      { kind: 'query-frontier', generation, requestId, departedSlot },
+    ]);
+  }
+
+  exportResyncSnapshot(
+    targetFrame: number,
+    timeoutMs = DEFAULT_RESYNC_RPC_TIMEOUT_MS,
+  ): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> {
+    return this.runWorkerRpc(this.pendingExports, timeoutMs, null, (requestId, generation) => [
+      { kind: 'export-resync-snapshot', generation, requestId, targetFrame },
+    ]);
+  }
+
+  installResyncSnapshot(
+    targetFrame: number,
+    bytes: Uint8Array,
+    timeoutMs = DEFAULT_RESYNC_RPC_TIMEOUT_MS,
+  ): Promise<boolean> {
+    if (bytes.byteLength === 0) return Promise.resolve(false);
+    return this.runWorkerRpc(this.pendingInstalls, timeoutMs, false, (requestId, generation) => {
+      const snapshotBytes = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(snapshotBytes).set(bytes);
+      return [{ kind: 'install-resync-snapshot', generation, requestId, targetFrame, snapshotBytes }, [snapshotBytes]];
+    });
+  }
+
+  private runWorkerRpc<T>(
+    pending: Map<number, { readonly resolve: (value: T) => void; readonly wait: FrontierWaitHandle }>,
+    timeoutMs: number,
+    fallback: T,
+    build: (requestId: number, generation: number) => readonly [WasmWorkerInMessage, Transferable[]?],
+  ): Promise<T> {
     const worker = this.worker;
-    if (!worker || !this.accepting || this.stopping) return Promise.resolve(null);
+    if (!worker || !this.accepting || this.stopping) return Promise.resolve(fallback);
     const requestId = this.nextFrontierRequestId++;
-    return new Promise<number | null>((resolve) => {
+    return new Promise<T>((resolve) => {
       let settled = false;
-      const finish = (value: number | null): void => {
+      const finish = (value: T): void => {
         if (settled) return;
         settled = true;
-        this.pendingFrontiers.delete(requestId);
+        pending.delete(requestId);
         resolve(value);
       };
-      const wait: FrontierWaitHandle = this.opts.startSealWait
-        ? this.opts.startSealWait(() => finish(null), timeoutMs)
-        : (() => {
-            const signal = AbortSignal.timeout(timeoutMs);
-            const onAbort = (): void => finish(null);
-            signal.addEventListener('abort', onAbort, { once: true });
-            const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-            return { done: cleanup, cancel: cleanup };
-          })();
-      this.pendingFrontiers.set(requestId, {
+      const wait = this.armBoundedWait(timeoutMs, () => finish(fallback));
+      pending.set(requestId, {
         resolve: (value) => {
           wait.done();
           finish(value);
@@ -235,10 +272,11 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
         wait,
       });
       try {
-        worker.postMessage({ kind: 'query-frontier', generation: this.generation, requestId, departedSlot });
+        const [msg, transfer] = build(requestId, this.generation);
+        worker.postMessage(msg, transfer);
       } catch {
         wait.cancel();
-        finish(null);
+        finish(fallback);
       }
     });
   }
@@ -339,8 +377,16 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     }
     if (this.stopping) return;
     if (msg.kind === 'frontier') {
-      const pending = this.pendingFrontiers.get(msg.requestId);
-      if (pending) pending.resolve(msg.highestContiguousFrame);
+      this.pendingFrontiers.get(msg.requestId)?.resolve(msg.highestContiguousFrame);
+      return;
+    }
+    if (msg.kind === 'resync-snapshot-exported') {
+      const bytes = msg.snapshotBytes ? new Uint8Array(msg.snapshotBytes) : null;
+      this.pendingExports.get(msg.requestId)?.resolve(bytes && msg.frame >= 0 ? { frame: msg.frame, bytes } : null);
+      return;
+    }
+    if (msg.kind === 'resync-snapshot-installed') {
+      this.pendingInstalls.get(msg.requestId)?.resolve(msg.ok);
       return;
     }
     if (msg.kind === 'ready' || msg.kind === 'error') {
@@ -349,12 +395,30 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     this.opts.onMessage(msg);
   }
 
+  private armBoundedWait(timeoutMs: number, onTimeout: () => void): FrontierWaitHandle {
+    if (this.opts.startSealWait) return this.opts.startSealWait(onTimeout, timeoutMs);
+    const signal = AbortSignal.timeout(timeoutMs);
+    signal.addEventListener('abort', onTimeout, { once: true });
+    const cleanup = (): void => signal.removeEventListener('abort', onTimeout);
+    return { done: cleanup, cancel: cleanup };
+  }
+
   private clearPendingFrontiers(): void {
     for (const entry of this.pendingFrontiers.values()) {
       entry.wait.cancel();
       entry.resolve(null);
     }
     this.pendingFrontiers.clear();
+    for (const entry of this.pendingExports.values()) {
+      entry.wait.cancel();
+      entry.resolve(null);
+    }
+    this.pendingExports.clear();
+    for (const entry of this.pendingInstalls.values()) {
+      entry.wait.cancel();
+      entry.resolve(false);
+    }
+    this.pendingInstalls.clear();
   }
 
   private async teardown(): Promise<void> {

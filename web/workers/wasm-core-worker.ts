@@ -13,7 +13,7 @@ import type { WasmWorkerBootMessage, WasmWorkerInMessage, WasmWorkerOutMessage }
  */
 interface DedicatedWorkerHost {
   addEventListener(type: 'message', listener: (ev: MessageEvent<WasmWorkerInMessage>) => void): void;
-  postMessage(msg: WasmWorkerOutMessage): void;
+  postMessage(msg: WasmWorkerOutMessage, transfer?: Transferable[]): void;
   setTimeout: typeof setTimeout;
   clearTimeout: typeof clearTimeout;
 }
@@ -206,11 +206,64 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     }
   } else if (msg.kind === 'pause') {
     driver?.pause();
+    cancelTimer();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
       driver.resume();
       schedule(0);
     }
+  } else if (msg.kind === 'export-resync-snapshot') {
+    driver?.pause();
+    cancelTimer();
+    const d = driver;
+    const c = core;
+    if (!c || !d) {
+      post({
+        kind: 'resync-snapshot-exported',
+        generation: msg.generation,
+        requestId: msg.requestId,
+        frame: -1,
+        snapshotBytes: null,
+      });
+      return;
+    }
+    const target = msg.targetFrame >= 0 ? msg.targetFrame : d.getConfirmedFrame();
+    const bytes = (target >= 0 ? c.exportSnapshot(target) : null) ?? c.exportSnapshot(-1);
+    if (!bytes || bytes.byteLength < 12) {
+      post({
+        kind: 'resync-snapshot-exported',
+        generation: msg.generation,
+        requestId: msg.requestId,
+        frame: -1,
+        snapshotBytes: null,
+      });
+      return;
+    }
+    const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true);
+    const ab = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(ab).set(bytes);
+    scope.postMessage(
+      {
+        kind: 'resync-snapshot-exported',
+        generation: msg.generation,
+        requestId: msg.requestId,
+        frame,
+        snapshotBytes: ab,
+      },
+      [ab],
+    );
+  } else if (msg.kind === 'install-resync-snapshot') {
+    driver?.pause();
+    cancelTimer();
+    const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(msg.snapshotBytes)));
+    if (ok) driver?.resetResyncBaseline(msg.targetFrame);
+    post({
+      kind: 'resync-snapshot-installed',
+      generation: msg.generation,
+      requestId: msg.requestId,
+      frame: msg.targetFrame,
+      ok,
+    });
   } else {
     void handleStop(msg.generation);
   }
