@@ -25,6 +25,7 @@ export interface EngineSessionOptions {
   /** Resolves the AudioContext sample rate; may reject (video/emulation continue at 48 kHz). */
   readonly ensureAudioStarted: () => Promise<number>;
   readonly onSpectating: (attemptId: number) => void;
+  readonly onStreamingGuest?: (attemptId: number, localSlot: number, hostSlot: number) => void;
   /** Human-readable reason; the engine did not start (or could not be stopped). */
   readonly onBootFailed: (message: string) => void;
   /** The room left `playing` and the engine of a netplay attempt was stopped. */
@@ -104,7 +105,9 @@ export class EngineSession {
       return;
     }
     this.abortedAttemptId = null;
-    if (this.loadedRom && (engine === null || view.attemptId > engine)) {
+    const streamingNonHost =
+      view.mode === 'streaming' && (view.matchHostSlot === null || this.opts.getLocalSlot() !== view.matchHostSlot);
+    if ((this.loadedRom || streamingNonHost) && (engine === null || view.attemptId > engine)) {
       void this.guarded(this.boot());
       return;
     }
@@ -191,7 +194,6 @@ export class EngineSession {
 
   private async boot(): Promise<void> {
     const rom = this.loadedRom;
-    if (!rom) return;
     const view = this.latestView;
     if (
       !this.opts.soloRequested &&
@@ -207,9 +209,10 @@ export class EngineSession {
       localSlot: this.opts.getLocalSlot(),
       frozenMask: view ? this.masks.get(view.attemptId) : undefined,
     });
+    if (plan.kind === 'boot' && !rom) return;
     // Never simulate a different game than the room's attempt: refuse, say which ROM is expected, and let the next
     // ROM load (or RoomView) retry. Nothing below runs, so no attempt is adopted and no engine state changes.
-    if (plan.kind === 'boot' && plan.attemptId > 0 && view?.romSha256 != null && view.romSha256 !== rom.sha256) {
+    if (plan.kind === 'boot' && rom && plan.attemptId > 0 && view?.romSha256 != null && view.romSha256 !== rom.sha256) {
       this.opts.onBootFailed(
         `This match uses ROM ${view.romSha256}, but the loaded ${rom.name} is ${rom.sha256}. Load the matching ROM.`,
       );
@@ -218,15 +221,21 @@ export class EngineSession {
     const seq = ++this.bootSeq;
     this.sealedSeatsSent.clear();
     // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
-    this.pending = plan.kind === 'spectate' ? [] : this.future.take(plan.attemptId);
+    this.pending = plan.kind !== 'boot' ? [] : this.future.take(plan.attemptId);
     this.future.discardThrough(plan.attemptId);
     this.highestBooted = Math.max(this.highestBooted, plan.attemptId);
     this.engineAttemptId = plan.attemptId;
-    if (plan.kind === 'spectate') {
+    if (plan.kind !== 'boot') {
       this.bootInFlight = false;
       this.bootInfo = null;
       await this.opts.host.stop();
-      if (seq === this.bootSeq) this.opts.onSpectating(plan.attemptId);
+      if (seq === this.bootSeq) {
+        if (plan.kind === 'stream-guest') {
+          this.opts.onStreamingGuest?.(plan.attemptId, plan.localSlot, plan.hostSlot);
+        } else {
+          this.opts.onSpectating(plan.attemptId);
+        }
+      }
       return;
     }
     // From here until the Worker exists, remote inputs for this attempt are buffered, not dropped.
@@ -237,7 +246,7 @@ export class EngineSession {
     } catch {
       // Keep video/emulation running even if the browser blocks the AudioContext before a gesture.
     }
-    if (seq !== this.bootSeq) return;
+    if (seq !== this.bootSeq || !rom) return;
     const romBuffer = new ArrayBuffer(rom.bytes.byteLength);
     new Uint8Array(romBuffer).set(rom.bytes);
     const neural = this.opts.getNeuralConfig?.();
