@@ -218,22 +218,23 @@ export async function resolveSessionContext(
   storedContext: SqlValue | undefined,
   point: EvictionPoint | null,
   krecBucket?: R2BucketLike,
+  createdAt: string | null = null,
 ): Promise<JsonValue | null> {
   const rawStr = asNullableString(storedContext);
   if (rawStr && rawStr.length > 0) return parseJsonOrOriginal(rawStr);
-  if (
-    point &&
-    matchId &&
-    point.archiveToken &&
-    isSafeR2Segment(matchId) &&
-    isSafeR2Segment(point.archiveToken) &&
-    krecBucket
-  ) {
-    const archivedText = await readStrictArchiveGzipText(
-      krecBucket,
-      `matches/${matchId}/sessions/${point.archiveToken}/${slotName(slot)}.context.json.gz`,
-    );
-    if (archivedText) return parseJsonOrOriginal(archivedText);
+  if (point && matchId && point.archiveToken && isSafeR2Segment(matchId) && isSafeR2Segment(point.archiveToken)) {
+    const preArchive = Boolean(point && createdAt && point.archivedAt !== '' && createdAt < point.archivedAt);
+    if (!krecBucket) {
+      if (preArchive) throw new ArchiveUnreadableError('archived context missing: archive bucket unavailable');
+      return null;
+    }
+    const key = `matches/${matchId}/sessions/${point.archiveToken}/${slotName(slot)}.context.json.gz`;
+    const archivedText = await readStrictArchiveGzipText(krecBucket, key);
+    if (archivedText === null) {
+      if (preArchive) throw new ArchiveUnreadableError(`archived context missing: ${key}`);
+      return null;
+    }
+    return archivedText.length > 0 ? parseJsonOrOriginal(archivedText) : null;
   }
   return null;
 }
@@ -305,7 +306,7 @@ export async function querySessionLogDetail(
   const point = await queryEvictionPoint(db, matchId);
 
   const [context, logData, clientEvents, desyncEvents] = await Promise.all([
-    resolveSessionContext(matchId, slot, row['context'], point, krecBucket),
+    resolveSessionContext(matchId, slot, row['context'], point, krecBucket, createdAt),
     assembleSessionLogEntries(db, matchId, slot, row['log_data'], createdAt, point, krecBucket),
     queryClientEventsForSession(db, matchId, room),
     matchId ? queryDesyncEvents(db, matchId, false) : Promise.resolve([]),
@@ -345,7 +346,7 @@ export async function querySessionLogExport(
   const createdAt = asNullableString(row['created_at']);
   const point = await queryEvictionPoint(db, matchId);
   const [context, entries] = await Promise.all([
-    resolveSessionContext(matchId, slot, row['context'], point, krecBucket),
+    resolveSessionContext(matchId, slot, row['context'], point, krecBucket, createdAt),
     assembleSessionLogEntries(db, matchId, slot, row['log_data'], createdAt, point, krecBucket),
   ]);
 

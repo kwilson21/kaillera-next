@@ -241,6 +241,7 @@ describe('Admin D1 media queries and session log detail/export', () => {
     insRet.run('m-page', 'R30', '2026-12-01 00:00:05', '2026-12-01 00:00:05', 1500, 'tok30');
     await assert.rejects(() => querySessionLogDetail(d1, 30, bucket), ArchiveUnreadableError);
     await bucket.put('matches/m-page/sessions/tok30/0.entries.jsonl.gz', gzipSync(Buffer.from('{"seq":0}\n')));
+    await assert.rejects(() => querySessionLogDetail(d1, 30, bucket), ArchiveUnreadableError);
     await bucket.put('matches/m-page/sessions/tok30/0.context.json.gz', Buffer.from('not-gzip'));
     await assert.rejects(() => querySessionLogDetail(d1, 30, bucket), ArchiveUnreadableError);
     await bucket.put('matches/m-page/sessions/tok30/0.context.json.gz', gzipSync(Buffer.from('{"ok":true}')));
@@ -257,6 +258,7 @@ describe('Admin D1 media queries and session log detail/export', () => {
     insChunk.run(250, 'm-page', 1, 'log', 1, 1, JSON.stringify([{ postSlotReusedId: true }]), '2026-12-01 00:07:00');
     const lateSlot = await querySessionLogDetail(d1, 31, bucket);
     assert.ok(lateSlot);
+    assert.equal(lateSlot.context, null);
     assert.deepEqual(lateSlot.log_data, [{ postSlotReusedId: true }]);
     db.close();
   });
