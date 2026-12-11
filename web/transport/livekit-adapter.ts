@@ -9,6 +9,7 @@ import {
   publishLiveKitMediaList,
   reassembleLiveKitControlChunk,
   unpublishLiveKitMediaList,
+  type LiveKitPublishedEntry,
   type PendingControlChunkEntry,
 } from './livekit-control-chunks.ts';
 import type {
@@ -128,7 +129,9 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
               return lt?.mediaStreamTrack ?? track;
             },
             async replaceTrack(withTrack) {
-              if (withTrack === null) return void (await room.localParticipant.unpublishTrack(lt ?? mt));
+              if (withTrack === null) {
+                return void (await room.localParticipant.unpublishTrack(lt?.mediaStreamTrack ?? mt));
+              }
               const next = asMediaTrack(withTrack);
               if (next && lt) await lt.replaceTrack(next);
             },
@@ -172,7 +175,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
   private readonly remoteMediaHandlers = new Set<(event: SfuRemoteMediaEvent) => void>();
-  private readonly publishedTracks: SfuMediaTrackLike[] = [];
+  private readonly publishedTracks: LiveKitPublishedEntry[] = [];
   private readonly rttBySlot = new Map<number, number>();
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder();
@@ -453,7 +456,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     this.room = null;
     if (activeRoom) {
       if (activeRoom.unpublishTrack) {
-        for (const t of staleTracks) void activeRoom.unpublishTrack(t).catch(() => {});
+        for (const t of staleTracks) void activeRoom.unpublishTrack(t.sender?.track ?? t.track).catch(() => {});
       }
       void activeRoom.disconnect().catch(() => {
         // Ignore errors from closing an already disconnected room.
