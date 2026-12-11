@@ -5,7 +5,8 @@ export const TARGET_HEIGHT = 480;
 export const STREAM_CAPTURE_FPS = 60;
 const TARGET_ASPECT = TARGET_WIDTH / TARGET_HEIGHT;
 const ASPECT_SLACK = 0.01;
-const BLIT_FRAME_MIN_MS = 1000 / STREAM_CAPTURE_FPS - 0.5;
+const FRAME_STEP_MS = 1000 / STREAM_CAPTURE_FPS;
+const BLIT_SLOP_MS = 0.5;
 const DEFAULT_MAX_ENDED_RECOVERIES = 2;
 export const DEFAULT_REPLACE_TRACK_DEADLINE_MS = 2_000;
 
@@ -320,14 +321,15 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
     let lastSrcW = srcCanvas.width;
     let lastSrcH = srcCanvas.height;
     let crop = blitCrop(lastSrcW, lastSrcH);
-    let lastDrawAt = -Infinity;
+    let nextDrawAt = -Infinity;
     const drawOnce = (ts: number): void => {
       blitRafId = 0;
       if (stopped || seq !== captureSeq) return;
       if (!isLiveTrack(track)) return onEnded(track);
       blitRafId = requestRaf(drawOnce);
-      if (ts - lastDrawAt < BLIT_FRAME_MIN_MS) return;
-      lastDrawAt = ts;
+      if (nextDrawAt === -Infinity) nextDrawAt = ts;
+      if (ts + BLIT_SLOP_MS < nextDrawAt) return;
+      nextDrawAt = ts - nextDrawAt > 2 * FRAME_STEP_MS ? ts + FRAME_STEP_MS : nextDrawAt + FRAME_STEP_MS;
       if (srcCanvas.width !== lastSrcW || srcCanvas.height !== lastSrcH) {
         lastSrcW = srcCanvas.width;
         lastSrcH = srcCanvas.height;

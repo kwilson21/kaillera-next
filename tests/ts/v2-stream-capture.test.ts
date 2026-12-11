@@ -360,4 +360,62 @@ describe('Host stream capture + 2D blit fallback + serialized replaceTrack', () 
       assert.equal(count, expected + 1);
     }
   });
+
+  it('cleans up late recovery B after A->B->stop() and keeps ~60fps blit cadence on 75Hz rAF', async () => {
+    const [trackA, trackB] = [makeTrack('video'), makeTrack('video')];
+    const vga = (t: CaptureTrackLike): CaptureCanvasLike => ({
+      width: 640,
+      height: 480,
+      captureStream: () => makeStream([t]),
+    });
+    const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+    let attached: CaptureTrackLike | null = null;
+    let resolveA: () => void = () => {};
+    let resolveRecB: () => void = () => {};
+    let bCalls = 0;
+    const cap = startHostStreamCapture({
+      sourceCanvas: vga(makeTrack('video')),
+      replaceTrackDeadlineMs: 25,
+      userAgent: 'Chrome/131',
+    });
+    cap.bindVideoSender({
+      track: null,
+      replaceTrack: async (t) => {
+        if (t === trackA) await new Promise<void>((r) => void (resolveA = r));
+        else if (t === trackB && ++bCalls === 2) await new Promise<void>((r) => void (resolveRecB = r));
+        attached = t;
+      },
+    });
+    await cap.replaceVideoSource(vga(trackA));
+    await cap.replaceVideoSource(vga(trackB));
+    assert.equal(attached, trackB);
+    resolveA();
+    await tick();
+    assert.equal(bCalls, 2);
+    cap.stop();
+    await tick();
+    assert.equal(attached, null);
+    resolveRecB();
+    await tick();
+    assert.equal(attached, null, 'detached recovery B must reconcile back to null');
+
+    let draws = 0;
+    let rafCb: (ts: number) => void = () => {};
+    const bCap = startHostStreamCapture({
+      sourceCanvas: { width: 640, height: 480 },
+      userAgent: 'Chrome/131',
+      createBlitCanvas: () => ({
+        width: 640,
+        height: 480,
+        getContext: () => ({ drawImage: () => void (draws += 1) }),
+        captureStream: () => makeStream([makeTrack('video')]),
+      }),
+      requestAnimationFrame: (cb) => ((rafCb = cb), 1),
+      cancelAnimationFrame: () => {},
+      nowMs: () => 0,
+    });
+    for (let i = 1; i <= 15; i += 1) rafCb(i * (1000 / 75));
+    assert.ok(draws >= 11, `expected >= 11 blit draws over 200ms at 75Hz, got ${draws}`);
+    bCap.stop();
+  });
 });

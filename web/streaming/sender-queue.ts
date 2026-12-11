@@ -24,13 +24,9 @@ export function createSenderQueue<TSender extends QueueSenderLike<TTrack>, TTrac
   let chain: Promise<void> = Promise.resolve();
   const cancelWaiters = new Set<() => void>();
 
-  const replaceWithDeadline = (
-    sender: TSender,
-    track: TTrack | null,
-    callSeq: number,
-    reconcile: boolean,
-  ): Promise<void> =>
-    new Promise<void>((resolve) => {
+  const replaceWithDeadline = (sender: TSender, track: TTrack | null, callSeq: number): Promise<void> => {
+    if ((isStopped() || !senders.has(sender)) && track !== null) return Promise.resolve();
+    return new Promise<void>((resolve) => {
       let timedOut = false;
       const finish = (): void => {
         cancelWaiters.delete(onTimeout);
@@ -47,11 +43,13 @@ export function createSenderQueue<TSender extends QueueSenderLike<TTrack>, TTrac
       cancelWaiters.add(onTimeout);
       void sender.replaceTrack(track).then(
         () => {
+          const wasTimedOut = timedOut;
           finish();
-          if (!timedOut || !reconcile) return;
           const detached = isStopped() || !senders.has(sender);
           const target = detached ? null : latestTrack;
-          if ((detached || callSeq !== seq) && track !== target) void replaceWithDeadline(sender, target, seq, false);
+          if (track !== target && (wasTimedOut || detached || callSeq !== seq)) {
+            void replaceWithDeadline(sender, target, seq);
+          }
         },
         (err) => {
           log(`sender.replaceTrack failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -59,9 +57,10 @@ export function createSenderQueue<TSender extends QueueSenderLike<TTrack>, TTrac
         },
       );
     });
+  };
 
   const clearSenders = (list: readonly TSender[]): Promise<void> =>
-    Promise.all(list.map((s) => replaceWithDeadline(s, null, seq, false))).then(() => undefined);
+    Promise.all(list.map((s) => replaceWithDeadline(s, null, seq))).then(() => undefined);
 
   return {
     stopAndClear(): void {
@@ -82,7 +81,7 @@ export function createSenderQueue<TSender extends QueueSenderLike<TTrack>, TTrac
         if (isStopped() || current !== seq) return;
         inFlight = true;
         try {
-          await Promise.all(Array.from(senders, (s) => replaceWithDeadline(s, nextTrack, current, true)));
+          await Promise.all(Array.from(senders, (s) => replaceWithDeadline(s, nextTrack, current)));
         } finally {
           inFlight = false;
         }
