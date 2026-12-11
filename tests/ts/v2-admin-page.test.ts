@@ -20,8 +20,6 @@ class FakeEl implements io.AdminEl<FakeEl> {
   parent: FakeEl | null = null;
   readonly tag: string;
   readonly namespaceURI: string;
-  readonly scrolled: number[] = [];
-  clicks = 0;
 
   constructor(tag: string, namespaceURI = 'http://www.w3.org/1999/xhtml') {
     this.tag = tag;
@@ -95,28 +93,19 @@ class FakeEl implements io.AdminEl<FakeEl> {
     return this.querySelectorAll(sel)[0] ?? null;
   }
   click() {
-    this.clicks += 1;
     this.dispatch('click');
-  }
-  scrollTo(opts: { top: number }) {
-    this.scrolled.push(opts.top);
   }
   dispatch(type: string, extra: { key?: string } = {}) {
     let stopped = false;
+    const et = { addEventListener: () => undefined, dispatchEvent: () => true, removeEventListener: () => undefined };
     const ev: io.AdminEvent & EventTarget = {
+      ...et,
       key: extra.key,
-      target: Object.assign(this, {
-        addEventListener: () => undefined,
-        dispatchEvent: () => true,
-        removeEventListener: () => undefined,
-      }),
+      target: Object.assign(this, et),
       preventDefault: () => undefined,
       stopPropagation: () => {
         stopped = true;
       },
-      addEventListener: () => undefined,
-      dispatchEvent: () => true,
-      removeEventListener: () => undefined,
     };
     const bubble = (node: FakeEl | null) => {
       if (!node || stopped) return;
@@ -134,6 +123,7 @@ class FakeEl implements io.AdminEl<FakeEl> {
 
 function createFakeDom() {
   const byId = new Map<string, FakeEl>();
+  const imgs: FakeEl[] = [];
   const body = new FakeEl('body');
   const reg = (id: string, tag = 'div', cls?: string, attrs?: Record<string, string>) => {
     const n = new FakeEl(tag);
@@ -159,7 +149,11 @@ function createFakeDom() {
   const doc: io.AdminDocument<FakeEl> = {
     body,
     getElementById: (id) => byId.get(id) ?? null,
-    createElement: (tag) => new FakeEl(tag),
+    createElement: (tag) => {
+      const n = new FakeEl(tag);
+      if (tag === 'img') imgs.push(n);
+      return n;
+    },
     createElementNS: (ns, tag) => new FakeEl(tag, ns),
     querySelector: (sel) => body.querySelector(sel),
     querySelectorAll: (sel) => {
@@ -168,7 +162,7 @@ function createFakeDom() {
       return body.querySelectorAll(sel);
     },
   };
-  return { doc, byId, tabs };
+  return { doc, byId, tabs, imgs };
 }
 
 function mkRes(status: number, body: m.JsonValue | Blob): io.AdminResponse {
@@ -260,8 +254,8 @@ describe('v2 /admin DOM controller & viewer', () => {
     h.dispose();
   });
 
-  it('renders session logs, timeline marker jump, copy, raw export, and revokes every screenshot blob URL', async () => {
-    const { doc, byId, tabs } = createFakeDom();
+  it('renders session logs, timeline marker jump, copy, raw export, and uses data: screenshot URLs', async () => {
+    const { doc, byId, tabs, imgs } = createFakeDom();
     const created: string[] = [],
       revoked = new Set<string>(),
       urls: string[] = [];
@@ -272,24 +266,22 @@ describe('v2 /admin DOM controller & viewer', () => {
       if (url === '/admin/api/stats')
         return mkRes(200, { rooms: 1, max_rooms: 10, players: 2, spectators: 0, retention_days: 30 });
       if (url.startsWith('/admin/api/session-logs?')) {
-        return mkRes(200, {
-          entries: [
-            {
-              id: 42,
-              match_id: 'match-abc',
-              room: 'RM1',
-              mode: 'rollback',
-              player_name: 'Alice',
-              slot: 0,
-              ended_by: 'normal',
-              updated_at: '2026-01-01T00:00:10Z',
-              gameplay_diagnosis: 'Clean',
-              summary: { duration_sec: 12, gameplayQuality: { version: 1, score: 94 } },
-            },
-          ],
-        });
+        const summary = { duration_sec: 12, gameplayQuality: { version: 1, score: 94 } };
+        const entry = {
+          id: 42,
+          match_id: 'match-abc',
+          room: 'RM1',
+          mode: 'rollback',
+          player_name: 'Alice',
+          slot: 0,
+          ended_by: 'normal',
+          updated_at: '2026-01-01T00:00:10Z',
+          gameplay_diagnosis: 'Clean',
+          summary,
+        };
+        return mkRes(200, { entries: [entry] });
       }
-      if (url === '/admin/api/session-logs/42/summary') {
+      if (url === '/admin/api/session-logs/42/summary')
         return mkRes(200, {
           id: 42,
           match_id: 'match-abc',
@@ -301,22 +293,20 @@ describe('v2 /admin DOM controller & viewer', () => {
           created_at: '2026-01-01T00:00:00Z',
           gameplay_diagnosis: 'Clean',
         });
-      }
       if (url === '/admin/api/session-logs/42/export') return mkRes(200, new Blob(['{"a":1}\n']));
       if (url.startsWith('/admin/api/session-timeline')) {
-        return mkRes(200, {
-          events: [
-            { id: 1, type: 'emulator_booted', created_at: '2026-01-01T00:00:00Z', slot: 0, meta: { frames: 0 } },
-            {
-              id: 2,
-              type: 'desync_detected',
-              created_at: '2026-01-01T00:00:05Z',
-              slot: 1,
-              message: 'hash diff',
-              meta: { frame: 300 },
-            },
-          ],
-        });
+        const events = [
+          { id: 1, type: 'emulator_booted', created_at: '2026-01-01T00:00:00Z', slot: 0, meta: { frames: 0 } },
+          {
+            id: 2,
+            type: 'desync_detected',
+            created_at: '2026-01-01T00:00:05Z',
+            slot: 1,
+            message: 'hash diff',
+            meta: { frame: 300 },
+          },
+        ];
+        return mkRes(200, { events });
       }
       if (url.startsWith('/admin/api/desync-events?compact=true')) {
         return mkRes(200, {
@@ -337,7 +327,7 @@ describe('v2 /admin DOM controller & viewer', () => {
           ],
         });
       }
-      if (url.startsWith('/admin/api/screenshots/img/')) return mkRes(200, new Blob(['png']));
+      if (url.startsWith('/admin/api/screenshots/img/')) return mkRes(200, new Blob(['png'], { type: 'image/png' }));
       if (url.startsWith('/admin/api/input-audit/')) return mkRes(200, { frames: [1, 2] });
       if (url.startsWith('/admin/api/client-events'))
         return mkRes(200, {
@@ -418,11 +408,16 @@ describe('v2 /admin DOM controller & viewer', () => {
     byId.get('viewer-download')!.dispatch('click');
     await flush();
 
-    // Captures load, image load, frame advance, seek, close, tab switch, dispose -> 0 leaked URLs
+    // Captures load (data:image/* URLs, zero blob: URLs), image load, frame advance, seek, close, tab switch
     byId.get('captures-show')!.dispatch('click');
     await flush();
     assert.match(byId.get('captures-verdict')!.textContent!, /flagged a mismatch/);
-    for (const img of byId.get('captures-content')!.querySelectorAll('img')) img.dispatch('load');
+    assert.equal(imgs.length, 2);
+    for (const img of imgs) {
+      assert.match(img.getAttribute('src') ?? '', /^data:image\/png;base64,/);
+      img.dispatch('load');
+    }
+    assert.equal(byId.get('captures-content')!.querySelectorAll('img').length, 2);
     byId.get('captures-next')!.dispatch('click');
     await flush();
     byId.get('capture-seek')!.value = '300';
@@ -456,8 +451,8 @@ describe('v2 /admin DOM controller & viewer', () => {
     h.dispose();
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(urls.length, beforeDispose, 'dispose must cancel pending debounced search timer');
-    assert.ok(created.length >= 3);
-    assert.equal(revoked.size, created.length, 'every created objectURL must be revoked');
+    assert.equal(created.length, 1);
+    assert.equal(revoked.size, 1, 'download blob objectURL must be revoked');
   });
 
   it('clears Loading text on invalid schema decode or mismatched match_id', async () => {
