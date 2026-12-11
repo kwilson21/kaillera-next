@@ -1,3 +1,5 @@
+import { createSenderQueue } from './sender-queue.ts';
+
 export const TARGET_WIDTH = 640;
 export const TARGET_HEIGHT = 480;
 export const STREAM_CAPTURE_FPS = 60;
@@ -5,6 +7,7 @@ const TARGET_ASPECT = TARGET_WIDTH / TARGET_HEIGHT;
 const ASPECT_SLACK = 0.01;
 const BLIT_FRAME_MIN_MS = 1000 / STREAM_CAPTURE_FPS - 0.5;
 const DEFAULT_MAX_ENDED_RECOVERIES = 2;
+export const DEFAULT_REPLACE_TRACK_DEADLINE_MS = 2_000;
 
 export type CaptureMode = 'direct' | 'blit';
 
@@ -57,18 +60,19 @@ export interface CaptureCanvasLike {
   captureStream?(frameRate?: number): CaptureStreamLike;
 }
 
+export type BlitDrawArgs = [
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+];
+
 export interface BlitCanvas2dContextLike {
-  drawImage(
-    image: CaptureCanvasLike,
-    sx: number,
-    sy: number,
-    sw: number,
-    sh: number,
-    dx: number,
-    dy: number,
-    dw: number,
-    dh: number,
-  ): void;
+  drawImage(image: CaptureCanvasLike, ...args: BlitDrawArgs): void;
 }
 
 export interface BlitCanvasLike extends CaptureCanvasLike {
@@ -94,6 +98,7 @@ export interface HostStreamCaptureOptions {
   readonly cancelAnimationFrame?: (handle: number) => void;
   readonly nowMs?: () => number;
   readonly maxEndedRecoveries?: number;
+  readonly replaceTrackDeadlineMs?: number;
   readonly onLog?: (message: string) => void;
 }
 
@@ -161,18 +166,16 @@ function defaultCreateBlitCanvas(): BlitCanvasLike {
   return {
     width: TARGET_WIDTH,
     height: TARGET_HEIGHT,
-    getContext: (contextId: '2d'): BlitCanvas2dContextLike | null => {
-      const ctx = canvas.getContext(contextId);
+    getContext: (id: '2d'): BlitCanvas2dContextLike | null => {
+      const ctx = canvas.getContext(id);
       if (!ctx) return null;
       return {
-        drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh): void {
-          if (
-            image instanceof HTMLCanvasElement ||
-            (typeof OffscreenCanvas === 'function' && image instanceof OffscreenCanvas)
-          ) {
-            ctx.drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh);
-          }
-        },
+        drawImage: (img, sx, sy, sw, sh, dx, dy, dw, dh) =>
+          void (
+            (img instanceof HTMLCanvasElement ||
+              (typeof OffscreenCanvas === 'function' && img instanceof OffscreenCanvas)) &&
+            ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh)
+          ),
       };
     },
     captureStream: (frameRate?: number): CaptureStreamLike => canvas.captureStream(frameRate),
@@ -209,12 +212,13 @@ function defaultCreateCompositeStream(tracks: readonly CaptureTrackLike[]): Capt
 const isLiveTrack = (track: CaptureTrackLike | undefined | null): track is CaptureTrackLike =>
   Boolean(track && track.readyState !== 'ended');
 
+const sanitizeInt = (v: number | undefined, fallback: number, min: number): number =>
+  v !== undefined && Number.isFinite(v) ? Math.max(min, Math.floor(v)) : fallback;
+
 function stopTrackSafe(track: CaptureTrackLike | null | undefined): void {
   try {
     track?.stop();
-  } catch {
-    // Ignore already-stopped track errors.
-  }
+  } catch {}
 }
 
 function stopStreamTracks(stream: CaptureStreamLike | null): void {
@@ -234,7 +238,8 @@ function takeLiveVideoTrack(captured: CaptureStreamLike, label: string): Capture
 export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStreamCaptureHandle {
   const requestRaf = opts.requestAnimationFrame ?? ((cb) => globalThis.requestAnimationFrame(cb));
   const cancelRaf = opts.cancelAnimationFrame ?? ((id) => globalThis.cancelAnimationFrame(id));
-  const maxEndedRecoveries = Math.max(0, opts.maxEndedRecoveries ?? DEFAULT_MAX_ENDED_RECOVERIES);
+  const maxEndedRecoveries = sanitizeInt(opts.maxEndedRecoveries, DEFAULT_MAX_ENDED_RECOVERIES, 0);
+  const replaceDeadlineMs = sanitizeInt(opts.replaceTrackDeadlineMs, DEFAULT_REPLACE_TRACK_DEADLINE_MS, 1);
   const log = opts.onLog ?? (() => {});
   const videoSenders = new Set<MediaSenderLike>();
   const audioSenders = new Set<MediaSenderLike>();
@@ -251,54 +256,25 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
   let endedRecoveries = 0;
   let trackEndCleanup: (() => void) | null = null;
 
-  const makeSenderQueue = (senders: Set<MediaSenderLike>) => {
-    let seq = 0;
-    let inFlight = false;
-    let chain: Promise<void> = Promise.resolve();
-    const clearSenders = (list: readonly MediaSenderLike[]): Promise<void> =>
-      Promise.all(list.map((s) => s.replaceTrack(null).catch(() => {}))).then(() => undefined);
-    return {
-      stopAndClear: (): void => {
-        seq += 1;
-        const snapshot = [...senders];
-        senders.clear();
-        if (snapshot.length === 0) return;
-        if (!inFlight) void clearSenders(snapshot);
-        else chain = chain.then(() => clearSenders(snapshot));
-      },
-      replace: async (nextTrack: CaptureTrackLike | null): Promise<void> => {
-        const current = ++seq;
-        const run = chain.then(async () => {
-          if (stopped || current !== seq) return;
-          inFlight = true;
-          try {
-            await Promise.all(
-              Array.from(senders, (sender) =>
-                sender.replaceTrack(nextTrack).catch((err) => {
-                  log(`sender.replaceTrack failed: ${err instanceof Error ? err.message : String(err)}`);
-                }),
-              ),
-            );
-          } finally {
-            inFlight = false;
-          }
-        });
-        chain = run.catch(() => {});
-        await run;
-      },
-    };
-  };
-  const videoQueue = makeSenderQueue(videoSenders);
-  const audioQueue = makeSenderQueue(audioSenders);
+  const videoQueue = createSenderQueue<MediaSenderLike, CaptureTrackLike>({
+    senders: videoSenders,
+    isStopped: () => stopped,
+    deadlineMs: replaceDeadlineMs,
+    log,
+  });
+  const audioQueue = createSenderQueue<MediaSenderLike, CaptureTrackLike>({
+    senders: audioSenders,
+    isStopped: () => stopped,
+    deadlineMs: replaceDeadlineMs,
+    log,
+  });
 
   const stopVideoCaptureOnly = (): void => {
     captureSeq += 1;
     trackEndCleanup?.();
     trackEndCleanup = null;
-    if (blitRafId !== 0) {
-      cancelRaf(blitRafId);
-      blitRafId = 0;
-    }
+    if (blitRafId !== 0) cancelRaf(blitRafId);
+    blitRafId = 0;
     if (videoTrack) {
       stopTrackSafe(videoTrack);
       compositeStream?.removeTrack?.(videoTrack);
@@ -314,9 +290,7 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
     const track = takeLiveVideoTrack(captured, 'direct');
     void track
       .applyConstraints?.({ frameRate: { ideal: STREAM_CAPTURE_FPS, max: STREAM_CAPTURE_FPS } })
-      .catch((err) => {
-        log(`direct capture constraints ignored: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      .catch((err) => log(`direct capture constraints ignored: ${err instanceof Error ? err.message : String(err)}`));
     rawVideoStream = captured;
     videoTrack = track;
     currentMode = 'direct';
@@ -389,8 +363,7 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
     log(`capture video track ended — recovering (${endedRecoveries}/${maxEndedRecoveries})`);
     stopVideoCaptureOnly();
     try {
-      const nextTrack = activateVideoSource(currentSourceCanvas);
-      if (nextTrack) void videoQueue.replace(nextTrack).catch(() => {});
+      void videoQueue.replace(activateVideoSource(currentSourceCanvas)).catch(() => {});
     } catch (err) {
       failVideoCapture(`capture recovery failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -426,12 +399,8 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
     return startBlitCapture(srcCanvas, plan.safari, recoverEndedTrack);
   };
 
-  const activateVideoSource = (srcCanvas: CaptureCanvasLike): CaptureTrackLike | null => {
+  const activateVideoSource = (srcCanvas: CaptureCanvasLike): CaptureTrackLike => {
     const nextTrack = startVideoFromSource(srcCanvas);
-    if (stopped) {
-      stopVideoCaptureOnly();
-      return null;
-    }
     compositeStream?.addTrack?.(nextTrack);
     watchVideoTrack(nextTrack);
     return nextTrack;
@@ -460,15 +429,11 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
       await audioQueue.replace(track);
     },
 
-    bindVideoSender: (sender) => {
-      if (!stopped) videoSenders.add(sender);
-    },
-    bindAudioSender: (sender) => {
-      if (!stopped) audioSenders.add(sender);
-    },
-    unbindSender: (sender) => {
-      videoSenders.delete(sender);
-      audioSenders.delete(sender);
+    bindVideoSender: (s) => void (!stopped && videoSenders.add(s)),
+    bindAudioSender: (s) => void (!stopped && audioSenders.add(s)),
+    unbindSender: (s) => {
+      videoSenders.delete(s);
+      audioSenders.delete(s);
     },
 
     async replaceVideoSource(nextCanvas: CaptureCanvasLike): Promise<CaptureTrackLike | null> {
@@ -477,7 +442,6 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
       endedRecoveries = 0;
       stopVideoCaptureOnly();
       const nextTrack = activateVideoSource(nextCanvas);
-      if (!nextTrack) return null;
       await videoQueue.replace(nextTrack);
       return stopped ? null : nextTrack;
     },
@@ -486,10 +450,8 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
       if (stopped) return;
       stopped = true;
       stopVideoCaptureOnly();
-      if (audioTrack) {
-        compositeStream?.removeTrack?.(audioTrack);
-        audioTrack = null;
-      }
+      if (audioTrack) compositeStream?.removeTrack?.(audioTrack);
+      audioTrack = null;
       videoQueue.stopAndClear();
       audioQueue.stopAndClear();
       compositeStream = null;

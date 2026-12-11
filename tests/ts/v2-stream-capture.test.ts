@@ -298,4 +298,66 @@ describe('Host stream capture + 2D blit fallback + serialized replaceTrack', () 
     assert.equal(raceTrack.stopped, true);
     assert.equal(raceReplaced[raceReplaced.length - 1], null);
   });
+
+  it('bounds hung sender.replaceTrack with deadline, cleans up on late settlement, and sanitizes maxEndedRecoveries', async () => {
+    // 1. Hung replaceTrack times out within deadline; stop() + late resolution clear sender to null.
+    let resolveHung: () => void = () => {};
+    const hungTrack = makeTrack('video');
+    const seen: Array<CaptureTrackLike | null> = [];
+    const logs: string[] = [];
+    const cap = startHostStreamCapture({
+      sourceCanvas: { width: 640, height: 480, captureStream: () => makeStream([makeTrack('video')]) },
+      userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+      replaceTrackDeadlineMs: 25,
+      onLog: (m) => logs.push(m),
+    });
+    cap.bindVideoSender({
+      track: null,
+      replaceTrack: (t) => {
+        seen.push(t);
+        if (t === hungTrack) {
+          return new Promise<void>((resolve) => {
+            resolveHung = resolve;
+          });
+        }
+        return Promise.resolve();
+      },
+    });
+    await cap.replaceVideoSource({
+      width: 640,
+      height: 480,
+      captureStream: () => makeStream([hungTrack]),
+    });
+    assert.ok(logs.some((m) => m.includes('timed out after 25ms')));
+    cap.stop();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(seen[seen.length - 1], null);
+    resolveHung();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(seen[seen.length - 1], null, 'late settlement after stop must clear sender back to null');
+
+    // 2. Non-finite maxEndedRecoveries (NaN / Infinity) fall back to default 2; negative clamps to 0.
+    for (const rawLimit of [Number.NaN, Number.POSITIVE_INFINITY, -3]) {
+      const expected = rawLimit === -3 ? 0 : 2;
+      let count = 0;
+      const spawned: FakeTrack[] = [];
+      const recCap = startHostStreamCapture({
+        sourceCanvas: {
+          width: 640,
+          height: 480,
+          captureStream: () => {
+            const tr = makeTrack('video');
+            spawned.push(tr);
+            count += 1;
+            return makeStream([tr]);
+          },
+        },
+        userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+        maxEndedRecoveries: rawLimit,
+      });
+      for (let i = 0; i <= expected + 1; i += 1) spawned[i]?.endExternally();
+      assert.equal(recCap.isActive(), false);
+      assert.equal(count, expected + 1);
+    }
+  });
 });
