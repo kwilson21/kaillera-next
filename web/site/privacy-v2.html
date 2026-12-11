@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy · kaillera-next</title>
+    <meta
+      name="description"
+      content="How kaillera-next handles gameplay images, diagnostics, feedback, and peer connections."
+    />
+    <meta name="theme-color" content="#0e1218" />
+    <meta name="kn-asset-version" content="__KN_ASSET_VERSION__" />
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+    <link rel="stylesheet" href="/static/landing.css" />
+    <link rel="stylesheet" href="/site/site-v2.css" />
+  </head>
+  <body>
+    <main class="hero">
+      <div class="wrap narrow">
+        <a class="brand-sm" href="/">kaillera<span class="hy">-</span>next</a>
+        <h1 class="name sm">Privacy</h1>
+        <p class="m">Last updated November 24, 2026</p>
+        <p>
+          kaillera-next uses session diagnostics to investigate connection, emulator, and synchronization problems.
+          Gameplay images are enabled by default and can be turned off. This notice explains the app's behavior and the
+          limits of its image controls.
+        </p>
+
+        <section class="sec" aria-labelledby="image-controls">
+          <h2 id="image-controls">Your gameplay-image choice</h2>
+          <p>
+            On the play page, turn off <strong>Share gameplay images for diagnostics</strong> to stop new diagnostic
+            canvas captures and image uploads from this browser. This includes periodic screenshots, images attached to
+            freeze reports, and desync-vision captures. The choice is saved in this browser when browser storage is
+            available. Once images are off during a match, they stay off for that match. You can enable them for future
+            matches in the lobby. Opening the game with <code>screenshots=off</code> or <code>knperf=light</code> in its
+            URL also forces these captures off.
+          </p>
+          <p>
+            Images show the <strong>gameplay canvas, not your desktop</strong>. Turning images off does not turn off
+            non-image session diagnostics, change another participant's settings, or delete images already sent. It also
+            does not stop the gameplay video streams used for streaming play and spectators, or local canvas processing
+            needed to render and repair the game display.
+          </p>
+          <p>
+            Public-room listing is a separate host choice: its checkbox explicitly allows the live gameplay preview on
+            the public room board and invite cards. Password-protected rooms cannot be publicly listed. Turning off
+            diagnostic images also stops new preview-frame uploads from this browser, but does not unlist the room or
+            immediately remove an existing preview. Enabling diagnostic images alone does not list a room.
+          </p>
+        </section>
+
+        <section class="sec" aria-labelledby="diagnostics">
+          <h2 id="diagnostics">What the service receives</h2>
+          <p>
+            Session diagnostics can include your nickname, room and match identifiers, player slot, browser user-agent
+            information, timing and connection statistics, gameplay-input audit records, synchronization hashes, errors,
+            and diagnostic events. The server stores salted IP-address hashes with certain records for correlation and
+            abuse prevention. A hash is not a guarantee of anonymity: records can still be associated with a nickname or
+            session. Servers necessarily receive network addresses when handling requests.
+          </p>
+          <p>
+            When gameplay images are enabled, the service can receive periodic gameplay screenshots and images for
+            freeze or desync investigation. Diagnostic records and images are available to service administrators; the
+            separately enabled public-room preview is public.
+          </p>
+          <p>
+            If you submit feedback, the service receives your category and message, an optional email address, the page
+            you are on, and automatically attached context. That context can include the page URL, browser user-agent,
+            timestamp, nickname, room or match, player slot, peer connection states, and session statistics. Feedback
+            also has a salted IP-address hash. Avoid including secrets or other information you do not want the service
+            operator to receive.
+          </p>
+        </section>
+
+        <section class="sec" aria-labelledby="local-delay-testing">
+          <h2 id="local-delay-testing">Local Rollback delay testing</h2>
+          <p>
+            In a loopback test, a host can turn on a developer tool to compare a delay recommendation with the match's
+            selected delay. It uses the existing connection timing measurements and holds the two frame counts and the
+            rule version in the host browser's memory. The browser clears the result when the match ends, the tool is
+            turned off, or the page is left. The recommendation stays in the browser and gameplay uses the selected
+            match delay.
+          </p>
+        </section>
+
+        <section class="sec" aria-labelledby="input-training">
+          <h2 id="input-training">Optional Rollback input sharing</h2>
+          <p>
+            When offered, you can choose to share button presses, stick positions, and timing from stable gameplay in
+            Smash 64 and Smash Remix Rollback matches. This helps us train and test input prediction. Sharing starts
+            off, and you can play either way. Each player chooses for themselves. Timing traces that include several
+            players require all of their consent.
+          </p>
+          <p>
+            The service uses private storage and random identifiers for training traces, which can be kept for up to 18
+            months from capture. To stop, choose <strong>Stop sharing match inputs</strong> in the lobby or game menu.
+            Recording stops in your browser right away. Once the server confirms the change, your affected traces are
+            excluded from future training runs. Models already released may still use what they learned from past
+            training.
+          </p>
+        </section>
+
+        <section class="sec" aria-labelledby="local-connection-test">
+          <h2 id="local-connection-test">Local Rollback connection testing</h2>
+          <p>
+            A developer can opt in to an experimental connection grade during a two-player Super Smash Bros. or Smash
+            Remix battle in a loopback Rollback test with tick profiling and reliable and unreliable input channels. The
+            page uses existing round-trip timing and emulator step costs, and temporarily keeps input-channel arrival
+            intervals and frame numbers from packet headers. The grade and these measurements stay in the browser. The
+            page discards each observation when it evaluates a new window and expires the grade after twelve seconds
+            without an evaluation. Pauses, recovery, opt-out, leaving the battle, hiding the tab, and changes in the
+            observed connection clear the local result.
+          </p>
+        </section>
+
+        <section class="sec" aria-labelledby="connections">
+          <h2 id="connections">Peer connections and providers</h2>
+          <p>
+            Multiplayer uses WebRTC. Other participants may learn your network address as part of establishing a direct
+            connection. The browser contacts STUN services to discover connectivity; the default list includes
+            Cloudflare and Google. If configured and needed, TURN services relay the connection. Those providers receive
+            network-connection information, including IP addresses. The operator may configure different STUN or TURN
+            services. Disabling gameplay images does not disable these connections.
+          </p>
+          <p>
+            The app includes optional Anthropic Claude image analysis for desync investigations. The server sends
+            selected gameplay images with diagnostic prompts and player-slot labels to Anthropic only when the operator
+            has set both <code>DESYNC_VISION_ENABLED=1</code> and an <code>ANTHROPIC_API_KEY</code>. Its verdict can be
+            stored with the match diagnostics. This describes a conditional feature, not a claim that it is enabled on
+            the current deployment. Turning gameplay images off prevents new images from this browser being submitted
+            for that feature; it does not recall previously uploaded images.
+          </p>
+          <p>
+            The service uses its configured database and image/blob storage, which support local storage or Cloudflare
+            D1 and R2. Hosting, network, storage, and any enabled AI providers process data needed to provide their
+            services. Their own retention practices are not set by the game's image checkbox.
+          </p>
+        </section>
+
+        <section class="sec" aria-labelledby="retention">
+          <h2 id="retention">Storage and retention</h2>
+          <p>
+            The app's automatic match-cleanup defaults are <strong>7 days</strong> after an ordinary match ends (or
+            starts, if no end was recorded), and <strong>7 days</strong> after a flagged match is resolved. Unresolved
+            flagged matches default to cleanup after <strong>180 days without being touched</strong>. Crashes, freezes,
+            desyncs, and feedback can flag a match for investigation. These windows are configurable by the operator;
+            they describe cleanup eligibility, not a promise of immediate deletion.
+          </p>
+          <p>
+            Match cleanup covers associated session logs, stored screenshots, desync records, metrics, and linked client
+            events. Feedback records are not removed by that match-cleanup routine. A retention period for feedback or
+            hosting/provider logs has not been established in this notice, and the match windows should not be read as
+            applying to those records or to provider-held copies.
+          </p>
+          <p>
+            The browser also stores preferences, may cache ROMs locally, and saves a short-lived credential so you can
+            return to your host or player seat from another tab. During a multiplayer fight, the host’s browser
+            periodically saves a copy of the game state locally so the players can resume it during the two-minute
+            return window. Choosing Leave clears that seat’s credential. When a host credential is cleared, the browser
+            remembers up to 32 recent room codes so an old bookmark cannot accidentally create a room with the same
+            code. Clearing site data removes these codes, saved credentials, preferences and caches. Records already
+            sent to the service follow the retention rules above.
+          </p>
+        </section>
+        <p><a href="/">Back to kaillera-next</a></p>
+      </div>
+    </main>
+    <footer class="foot">
+      <div class="wrap narrow">
+        <div>by Kazon Wilson (Agent 21) · Inspired by Kaillera by Christophe Thibault</div>
+        <div>
+          <a href="https://github.com/kwilson21/kaillera-next" rel="noopener" target="_blank">GitHub</a> ·
+          <a href="https://ko-fi.com/kazonwilson" rel="noopener" target="_blank">Support</a> ·
+          <a href="/privacy">Privacy</a> · <button type="button" class="linkish" id="kn-about">About</button> ·
+          <button type="button" class="linkish" id="kn-version" aria-label="View changelog" hidden></button>
+        </div>
+        <div>kaillera-next does not host, distribute or link to ROMs.</div>
+      </div>
+    </footer>
+    <script type="module" src="/static/dist/v2-site.js"></script>
+  </body>
+</html>

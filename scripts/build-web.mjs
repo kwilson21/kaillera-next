@@ -1,6 +1,6 @@
 // Build the TypeScript bundles into web/static/dist/ (gitignored) and stage Worker assets in web/dist/.
 // Run `npm run build` after fresh checkout or changes to web/src/ or v2 web/ modules.
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
@@ -112,13 +112,21 @@ for (const staticAsset of [
   }
 }
 
+let assetVersion = '';
+try {
+  const parsed = JSON.parse(readFileSync(resolve(root, 'web/static/version.json'), 'utf8'));
+  if (parsed && typeof parsed.version === 'string') assetVersion = parsed.version.replace(/[^0-9A-Za-z._-]/g, '');
+} catch {
+  // Missing version.json: leave assetVersion empty.
+}
+
 for (const [srcRel, dstRel] of [
   ['web/play/play-v2.html', 'play/play-v2.html'],
   ['web/play/play-v2.css', 'play/play-v2.css'],
   ['web/lobby/lobby-v2.html', 'lobby/lobby-v2.html'],
   ['web/lobby/lobby-v2.css', 'lobby/lobby-v2.css'],
   ['web/demo/lab.html', 'demo/lab.html'],
-  ['web/privacy.html', 'privacy.html'],
+  ['web/site/privacy-v2.html', 'privacy.html'],
   ['web/join/join-v2.html', 'join.html'],
   ['web/landing/landing-v2.html', 'landing/landing-v2.html'],
   ['web/landing/landing-v2.css', 'landing/landing-v2.css'],
@@ -128,7 +136,11 @@ for (const [srcRel, dstRel] of [
   const dstAbs = resolve(workerAssetsDir, dstRel);
   if (existsSync(srcAbs)) {
     mkdirSync(resolve(dstAbs, '..'), { recursive: true });
-    cpSync(srcAbs, dstAbs);
+    if (dstRel.endsWith('.html')) {
+      writeFileSync(dstAbs, readFileSync(srcAbs, 'utf8').replaceAll('__KN_ASSET_VERSION__', assetVersion));
+    } else {
+      cpSync(srcAbs, dstAbs);
+    }
   }
 }
 

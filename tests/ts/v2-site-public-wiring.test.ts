@@ -65,24 +65,35 @@ describe('CSP, Landing/Join/Privacy site-chrome wiring, and build assets', () =>
       }
     }
 
-    for (const page of ['web/landing/landing-v2.html', 'web/join/join-v2.html', 'web/privacy.html']) {
+    for (const page of ['web/landing/landing-v2.html', 'web/join/join-v2.html', 'web/site/privacy-v2.html']) {
       const html = readRepo(page);
       assert.deepEqual(checkStrictCsp(html), [], `${page} CSP violations`);
       assert.match(html, /href="\/site\/site-v2\.css"/, `${page} missing site-v2.css`);
       assert.match(html, new RegExp(`id="${PLAY_IDS.knAbout}"`), `${page} missing #kn-about`);
       assert.match(html, new RegExp(`id="${PLAY_IDS.knVersion}"`), `${page} missing #kn-version`);
+      assert.match(
+        html,
+        /<meta\s+name="kn-asset-version"\s+content="__KN_ASSET_VERSION__"/,
+        `${page} missing version meta`,
+      );
     }
 
     assert.match(readRepo('web/landing/index.ts'), /mountSiteChrome\s*\(/);
     assert.match(readRepo('web/join/index.ts'), /mountSiteChrome\s*\(/);
-    assert.match(readRepo('web/privacy.html'), /src="\/static\/dist\/v2-site\.js"/);
+    assert.match(readRepo('web/site/privacy-v2.html'), /src="\/static\/dist\/v2-site\.js"/);
+    assert.doesNotMatch(
+      readRepo('web/privacy.html'),
+      /v2-site\.js|site-v2\.css/,
+      'v1 web/privacy.html must stay clean',
+    );
     assert.match(readRepo('scripts/build-web.mjs'), /web\/site\/index\.ts/);
+    assert.match(readRepo('scripts/build-web.mjs'), /web\/site\/privacy-v2\.html/);
     assert.match(readRepo('scripts/build-web.mjs'), /site\/site-v2\.css/);
     assert.match(readRepo('Dockerfile'), /^COPY web\/site web\/site$/m);
   });
 
   it('negative controls: CSP mutants on landing/join/privacy pages fail checkStrictCsp', () => {
-    for (const page of ['web/landing/landing-v2.html', 'web/join/join-v2.html', 'web/privacy.html']) {
+    for (const page of ['web/landing/landing-v2.html', 'web/join/join-v2.html', 'web/site/privacy-v2.html']) {
       const html = readRepo(page);
       assert.ok(checkStrictCsp(html.replace('</body>', '<div style="color:red"></div></body>')).length > 0);
       assert.ok(checkStrictCsp(html.replace('</body>', '<script>alert(1)</script></body>')).length > 0);
