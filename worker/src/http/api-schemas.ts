@@ -205,7 +205,9 @@ export function isHtmlPagePath(pathname: string, contentType: string | null): bo
     pathname === '/join' ||
     pathname === '/privacy' ||
     pathname === '/play' ||
-    pathname === '/demo'
+    pathname === '/demo' ||
+    pathname === '/admin' ||
+    pathname === '/admin/'
   ) {
     return true;
   }

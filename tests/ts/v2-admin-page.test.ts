@@ -36,10 +36,21 @@ class FakeEl implements io.AdminEl<FakeEl> {
     },
     contains: (t: string) => this.classes.has(t),
   };
-  addEventListener(type: string, fn: (ev: io.AdminEvent) => void) {
+  addEventListener(type: string, fn: (ev: io.AdminEvent) => void, opts?: { readonly signal?: AbortSignal }) {
+    if (opts?.signal?.aborted) return;
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
     this.listeners.set(type, list);
+    opts?.signal?.addEventListener(
+      'abort',
+      () => {
+        const cur = this.listeners.get(type);
+        if (!cur) return;
+        const idx = cur.indexOf(fn);
+        if (idx >= 0) cur.splice(idx, 1);
+      },
+      { once: true },
+    );
   }
   setAttribute(n: string, v: string) {
     this.attrs.set(n, v);
@@ -449,8 +460,10 @@ describe('v2 /admin DOM controller & viewer', () => {
     byId.get('session-search')!.value = 'after-dispose';
     byId.get('session-search')!.dispatch('input');
     h.dispose();
+    byId.get('refresh-btn')!.dispatch('click');
+    doc.querySelectorAll('.tab-bar .tab')[1]!.dispatch('click');
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(urls.length, beforeDispose, 'dispose must cancel pending debounced search timer');
+    assert.equal(urls.length, beforeDispose, 'dispose must remove DOM listeners and cancel pending debounce');
     assert.equal(created.length, 1);
     assert.equal(revoked.size, 1, 'download blob objectURL must be revoked');
   });
@@ -498,7 +511,12 @@ describe('v2 /admin DOM controller & viewer', () => {
     await flush();
     assert.equal(byId.get('captures-status')!.textContent, 'Could not load screenshot metadata.');
     assert.equal(byId.get('captures-show')!.classList.contains('hidden'), false);
+    const tables = byId.get('session-log-list')!.querySelectorAll('table');
+    assert.equal(tables.length, 2);
+    for (const tbl of tables) assert.equal(tbl.querySelectorAll('th').length, 7);
     h.dispose();
+    assert.equal(byId.get('refresh-btn')!.listeners.get('click')?.length ?? 0, 0);
+    assert.equal(doc.querySelectorAll('.tab-bar .tab')[0]!.listeners.get('click')?.length ?? 0, 0);
   });
 
   it('enforces strict CSP, no v1 globals, and <= 480 LOC on all Batch B non-test files', () => {

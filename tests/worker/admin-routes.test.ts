@@ -15,6 +15,7 @@ import {
   registerAdminRoutes,
   type AdminRoutesDeps,
 } from '../../worker/src/http/admin-routes.ts';
+import { auditFromRecords } from '../../worker/src/http/admin-d1-audit.ts';
 import type { LobbyDirectoryAdapter } from '../../worker/src/http/api-schemas.ts';
 import { createInMemoryR2Bucket } from '../../worker/src/http/worker-bindings.ts';
 
@@ -243,9 +244,20 @@ describe('Admin D1/R2 HTTP routes (Stage 9 Batch 2C)', () => {
       await env.bucket.put('matches/m-arch/sessions/tok1/0.context.json.gz', gzipSync('{"ok":true}'));
       await env.bucket.put(
         'matches/m-arch/sessions/tok1/0.audit.jsonl.gz',
-        gzipSync(`${JSON.stringify(rec('L', 1, 3))}\n`),
+        gzipSync(`${JSON.stringify(rec('L', 1, 3))}\n${JSON.stringify({ t: 'R', f: 2, s: '__proto__', d: 11 })}\n`),
       );
       assert.equal(await env.st('/admin/api/input-audit/m-arch'), 200);
+      const protoAudit = auditFromRecords([
+        { t: 'R', f: 1, s: '__proto__', d: 11 },
+        { t: 'R', f: 2, s: 'constructor', d: 22 },
+        { t: 'R', f: 3, s: 'prototype', d: 33 },
+        { t: 'R', f: 4, s: 1, d: 44 },
+      ]);
+      assert.ok(protoAudit);
+      assert.deepEqual(Object.keys(protoAudit.remote), ['1']);
+      assert.equal(Object.prototype.hasOwnProperty.call(protoAudit.remote, '__proto__'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(protoAudit.remote, 'constructor'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(protoAudit.remote, 'prototype'), false);
     } finally {
       env.sqlite.close();
     }

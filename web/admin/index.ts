@@ -20,7 +20,8 @@ export function mountAdminV2Dom<E extends io.AdminEl<E>>(
     n.append(...kids);
     return n;
   };
-  const on = (id: string, ev: string, fn: (e: io.AdminEvent) => void) => $(id).addEventListener(ev, fn);
+  const on = (id: string, ev: string, fn: (e: io.AdminEvent) => void) =>
+    $(id).addEventListener(ev, fn, { signal: life.signal });
   const vis = (id: string, show: boolean) => $(id).classList.toggle('hidden', !show);
   const fetchImpl: io.AdminFetch = opts.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
   const storage = opts.storage ?? io.createSafeStorage();
@@ -137,11 +138,11 @@ export function mountAdminV2Dom<E extends io.AdminEl<E>>(
     const entries = await getParsed('logs', `/admin/api/session-logs?${p}`, m.parseSessionLogsResponse);
     if (!entries) return;
     vis('no-session-logs', entries.length === 0);
-    const ths = ['Slot', 'Player', 'Duration', 'GQI v1', 'Issues', 'Ended', 'Updated'].map((l) =>
-      h('th', undefined, l, l === 'GQI v1' ? { title: 'Gameplay Quality Index, version 1' } : undefined),
-    );
     $('session-log-list').replaceChildren(
       ...m.groupSessionLogs(entries).map(({ matchId, room, logs }) => {
+        const ths = ['Slot', 'Player', 'Duration', 'GQI v1', 'Issues', 'Ended', 'Updated'].map((l) =>
+          h('th', undefined, l, l === 'GQI v1' ? { title: 'Gameplay Quality Index, version 1' } : undefined),
+        );
         const meta = h(
           'span',
           'room-meta',
@@ -334,13 +335,17 @@ export function mountAdminV2Dom<E extends io.AdminEl<E>>(
   const tabs = Array.from(doc.querySelectorAll('.tab-bar .tab')),
     tabPanels = Array.from(doc.querySelectorAll('[id^="tab-"]'));
   for (const tab of tabs)
-    tab.addEventListener('click', () => {
-      for (const t of tabs) t.classList.remove('active');
-      tab.classList.add('active');
-      const target = tab.getAttribute('data-tab');
-      for (const p of tabPanels) p.classList.toggle('hidden', p.getAttribute('id') !== `tab-${target}`);
-      if (!$('log-viewer').classList.contains('hidden')) viewer.closeViewer();
-    });
+    tab.addEventListener(
+      'click',
+      () => {
+        for (const t of tabs) t.classList.remove('active');
+        tab.classList.add('active');
+        const target = tab.getAttribute('data-tab');
+        for (const p of tabPanels) p.classList.toggle('hidden', p.getAttribute('id') !== `tab-${target}`);
+        if (!$('log-viewer').classList.contains('hidden')) viewer.closeViewer();
+      },
+      { signal: life.signal },
+    );
 
   on('auth-btn', 'click', () => void submitAuth());
   on('admin-key-input', 'keydown', (e) => {

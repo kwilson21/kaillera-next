@@ -11,6 +11,7 @@ COPY shared shared
 COPY web/src web/src
 COPY web/audio web/audio
 COPY web/demo web/demo
+COPY web/admin web/admin
 COPY web/input web/input
 COPY web/join web/join
 COPY web/landing web/landing

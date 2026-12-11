@@ -39,7 +39,7 @@ export interface AdminEl<E = unknown> {
   readonly offsetTop?: number | undefined;
   readonly offsetHeight?: number | undefined;
   readonly clientHeight?: number | undefined;
-  addEventListener(type: string, listener: (ev: AdminEvent) => void): void;
+  addEventListener(type: string, listener: (ev: AdminEvent) => void, opts?: { readonly signal?: AbortSignal }): void;
   setAttribute(name: string, value: string): void;
   getAttribute(name: string): string | null;
   append(...nodes: (E | string)[]): void;

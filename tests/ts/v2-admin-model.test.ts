@@ -86,7 +86,7 @@ describe('v2 /admin model', () => {
     const model = readAdmin('admin-model.ts');
     assert.doesNotMatch(html, /\sstyle\s*=|<style[\s>]|\son[a-z]+\s*=|javascript:|kn-site\.js/i);
     assert.deepEqual(html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [], [
-      '<script type="module" src="/admin/index.js"></script>',
+      '<script type="module" src="/static/dist/v2-admin.js"></script>',
     ]);
     assert.match(html, /href="\/static\/favicon\.svg"[\s\S]*href="\/admin\/admin-v2\.css"/);
     const ids =

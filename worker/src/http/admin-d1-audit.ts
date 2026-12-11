@@ -129,17 +129,26 @@ function parseEntryList(raw: JsonValue | undefined): AuditEntry[] {
   return out;
 }
 
-function auditFromRecords(records: readonly JsonValue[]): PeerAuditStream | null {
+const FORBIDDEN_STREAM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function auditFromRecords(records: readonly JsonValue[]): PeerAuditStream | null {
   if (records.length === 0) return null;
   const local: AuditEntry[] = [];
-  const remote: Record<string, AuditEntry[]> = {};
+  const remoteMap = new Map<string, AuditEntry[]>();
   for (const r of records) {
     const entry = toAuditEntry(r);
     if (!entry || !isJsonRecord(r)) continue;
-    if (r['s'] === 'L') local.push(entry);
-    else (remote[String(r['s'])] ??= []).push(entry);
+    if (r['s'] === 'L') {
+      local.push(entry);
+    } else {
+      const key = String(r['s']);
+      if (FORBIDDEN_STREAM_KEYS.has(key)) continue;
+      const list = remoteMap.get(key) ?? [];
+      list.push(entry);
+      remoteMap.set(key, list);
+    }
   }
-  return { local, remote };
+  return { local, remote: Object.fromEntries(remoteMap) };
 }
 
 const frameOf = (entry: AuditEntry): number =>
@@ -250,13 +259,13 @@ export async function queryInputAudit(
     for (const item of await queryChunkEntries(db, matchId, slot, ['audit'], point)) records.push(item);
     let audit = auditFromRecords(records);
     if (!audit && isJsonRecord(ctx) && isJsonRecord(ctx['inputAudit'])) {
-      const remote: Record<string, AuditEntry[]> = {};
+      const remoteMap = new Map<string, AuditEntry[]>();
       if (isJsonRecord(ctx['inputAudit']['remote'])) {
         for (const [k, v] of Object.entries(ctx['inputAudit']['remote'])) {
-          if (Array.isArray(v)) remote[k] = parseEntryList(v);
+          if (!FORBIDDEN_STREAM_KEYS.has(k) && Array.isArray(v)) remoteMap.set(k, parseEntryList(v));
         }
       }
-      audit = { local: parseEntryList(ctx['inputAudit']['local']), remote };
+      audit = { local: parseEntryList(ctx['inputAudit']['local']), remote: Object.fromEntries(remoteMap) };
     }
     peers.push({
       slot,
@@ -269,26 +278,25 @@ export async function queryInputAudit(
   const diffs: AuditPairDiff[] = [];
   const peersSummary: Record<string, InputAuditPeerSummary> = {};
   for (const sender of peers) {
-    const remoteEntries: Record<string, number> = {};
+    const remoteEntries = new Map<string, number>();
     if (sender.audit) {
-      for (const [k, v] of Object.entries(sender.audit.remote)) remoteEntries[k] = v.length;
+      for (const [k, v] of Object.entries(sender.audit.remote)) {
+        if (!FORBIDDEN_STREAM_KEYS.has(k)) remoteEntries.set(k, v.length);
+      }
     }
     peersSummary[sender.slotKey] = {
       player_name: sender.playerName,
       local_entries: sender.audit?.local.length ?? 0,
-      remote_entries: remoteEntries,
+      remote_entries: Object.fromEntries(remoteEntries),
     };
     const senderLocal = normalizeAuditStream(sender.audit?.local ?? []);
     for (const receiver of peers) {
       if (receiver.slot === sender.slot) continue;
-      diffs.push(
-        diffPeerStreams(
-          sender.slot,
-          receiver.slot,
-          senderLocal,
-          normalizeAuditStream(receiver.audit?.remote[sender.slotKey] ?? []),
-        ),
-      );
+      const remoteStream =
+        receiver.audit && Object.prototype.hasOwnProperty.call(receiver.audit.remote, sender.slotKey)
+          ? (receiver.audit.remote[sender.slotKey] ?? [])
+          : [];
+      diffs.push(diffPeerStreams(sender.slot, receiver.slot, senderLocal, normalizeAuditStream(remoteStream)));
     }
   }
   return { match_id: matchId, peer_count: peers.length, peers: peersSummary, diffs };
