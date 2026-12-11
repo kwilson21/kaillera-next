@@ -13,6 +13,14 @@ export interface ControlBufferPort {
 }
 
 export type TransferEvent =
+  | {
+      readonly type: 'progress';
+      readonly role: 'receiver';
+      readonly transferId: string;
+      readonly fromSlot: number;
+      readonly receivedBytes: number;
+      readonly totalBytes: number;
+    }
   | { readonly type: 'received'; readonly transferId: string; readonly fromSlot: number; readonly payload: Uint8Array }
   | { readonly type: 'sent'; readonly transferId: string; readonly recipientSlot: number }
   | { readonly type: 'hash-mismatch'; readonly transferId: string; readonly fromSlot: number }

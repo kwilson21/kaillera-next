@@ -48,6 +48,16 @@ interface RecvRec {
   readonly senderSlot: number;
   readonly attemptId: number;
   readonly romSha256: string | null;
+  lastNotifiedBytes: number;
+}
+
+interface PausedRecvRec {
+  readonly senderSlot: number;
+  readonly attemptId: number;
+  readonly romSha256: string | null;
+  readonly totalBytes: number;
+  readonly expectedSha256: string;
+  readonly bytes: Uint8Array;
 }
 
 /**
@@ -62,6 +72,7 @@ export class ControlTransferManager {
   private readonly senders = new Map<string, SendRec>();
   private readonly pendingSends = new Map<string, PendingSend>();
   private readonly receivers = new Map<string, RecvRec>();
+  private readonly pausedReceivers = new Map<string, PausedRecvRec>();
   private readonly unsubs: Array<() => void>;
   private view: RoomView | null = null;
   private disposed = false;
@@ -82,6 +93,7 @@ export class ControlTransferManager {
     readonly payload: Uint8Array;
     readonly payloadSha256?: string;
     readonly attemptId?: number;
+    readonly initialOffset?: number;
   }): Promise<SenderProgress> {
     if (this.disposed) throw new Error('ControlTransferManager disposed');
     const id = opts.transferId;
@@ -146,6 +158,9 @@ export class ControlTransferManager {
       completedAtMs: null,
       sentEmitted: false,
     };
+    if (opts.initialOffset !== undefined && opts.initialOffset > 0) {
+      sender.rewindToOffset(opts.initialOffset);
+    }
     this.senders.set(id, rec);
     return this.pumpOne(id, rec, this.nowMsFn());
   }
@@ -158,6 +173,19 @@ export class ControlTransferManager {
     readonly attemptId?: number;
   }): void {
     if (this.disposed || this.receivers.has(opts.transferId)) return;
+    const attemptId = opts.attemptId ?? this.view?.attemptId ?? 0;
+    const romSha256 = this.view?.romSha256 ?? null;
+    const paused = this.pausedReceivers.get(opts.transferId);
+    this.pausedReceivers.delete(opts.transferId);
+    const initialBytes =
+      paused &&
+      paused.senderSlot === opts.senderSlot &&
+      paused.attemptId === attemptId &&
+      paused.totalBytes === opts.totalBytes &&
+      paused.expectedSha256 === opts.expectedSha256 &&
+      (paused.romSha256 === null || romSha256 === null || paused.romSha256 === romSha256)
+        ? paused.bytes
+        : undefined;
     this.receivers.set(opts.transferId, {
       receiver: new ResumableTransferReceiver({
         transferId: opts.transferId,
@@ -165,10 +193,12 @@ export class ControlTransferManager {
         expectedSha256: opts.expectedSha256,
         stallDeadlineMs: this.stallMs,
         startedAtMs: this.nowMsFn(),
+        initialBytes,
       }),
       senderSlot: opts.senderSlot,
-      attemptId: opts.attemptId ?? this.view?.attemptId ?? 0,
-      romSha256: this.view?.romSha256 ?? null,
+      attemptId,
+      romSha256,
+      lastNotifiedBytes: initialBytes?.byteLength ?? 0,
     });
   }
 
@@ -189,8 +219,36 @@ export class ControlTransferManager {
     return rec !== undefined && rec.completedAtMs !== null && this.senders.delete(transferId);
   }
 
+  /** Cancels all active, pending, and retained senders (e.g., when sharing is disabled). */
+  cancelAllSends(reason: TransferCancelReason = 'error'): void {
+    for (const p of this.pendingSends.values()) p.cancelledReason ??= reason;
+    for (const id of Array.from(this.senders.keys())) this.cancelSender(id, reason);
+  }
+
+  /** Cancels an active or paused receiver, optionally preserving partial bytes on transient errors. */
+  cancelReceive(transferId: string, reason: TransferCancelReason = 'error', preservePartial = false): boolean {
+    if (this.receivers.has(transferId)) {
+      this.cancelReceiver(transferId, reason, true, preservePartial);
+      return true;
+    }
+    const paused = this.pausedReceivers.get(transferId);
+    if (!paused) return false;
+    if (preservePartial && reason === 'error') return true;
+    this.pausedReceivers.delete(transferId);
+    this.o.transport.sendControl(
+      { type: 'transfer-cancel', transferId, attemptId: paused.attemptId, reason },
+      paused.senderSlot,
+    );
+    this.o.onEvent?.({ type: 'cancelled', role: 'receiver', transferId, reason, remote: false });
+    return true;
+  }
+
   getNextExpectedOffset(transferId: string): number | null {
-    return this.receivers.get(transferId)?.receiver.getNextExpectedOffset() ?? null;
+    return (
+      this.receivers.get(transferId)?.receiver.getNextExpectedOffset() ??
+      this.pausedReceivers.get(transferId)?.bytes.byteLength ??
+      null
+    );
   }
 
   getSenderProgress(transferId: string): SenderProgress | null {
@@ -215,6 +273,13 @@ export class ControlTransferManager {
       const why = transferCancelReason(view, rec.attemptId, rec.romSha256, rec.senderSlot);
       if (why) this.cancelReceiver(id, why === 'recipient-departed' ? 'error' : why, true);
     }
+    for (const [id, rec] of [...this.pausedReceivers]) {
+      const why = transferCancelReason(view, rec.attemptId, rec.romSha256, rec.senderSlot);
+      if (why === 'rom-changed' || why === 'attempt-closed') {
+        this.pausedReceivers.delete(id);
+        this.o.onEvent?.({ type: 'cancelled', role: 'receiver', transferId: id, reason: why, remote: false });
+      }
+    }
   }
 
   /** Stall deadlines + safety pump (covers a missed low-water event). */
@@ -227,7 +292,10 @@ export class ControlTransferManager {
       else this.pumpOne(id, rec, nowMs);
     }
     for (const [id, rec] of [...this.receivers]) {
-      if (rec.receiver.checkDeadline(nowMs).status === 'cancelled') this.cancelReceiver(id, 'error', true);
+      const partial = rec.receiver.isDeadlineExceeded(nowMs) ? rec.receiver.exportPartialBytes() : null;
+      if (rec.receiver.checkDeadline(nowMs).status === 'cancelled') {
+        this.cancelReceiver(id, 'error', true, true, partial);
+      }
     }
   }
 
@@ -238,6 +306,7 @@ export class ControlTransferManager {
     for (const off of this.unsubs) off();
     this.senders.clear();
     this.receivers.clear();
+    this.pausedReceivers.clear();
   }
 
   private pumpAll(nowMs: number): void {
@@ -268,10 +337,33 @@ export class ControlTransferManager {
     this.o.onEvent?.({ type: 'cancelled', role: 'sender', transferId: id, reason, remote });
   }
 
-  private cancelReceiver(id: string, reason: TransferCancelReason, notifySender: boolean): void {
+  private cancelReceiver(
+    id: string,
+    reason: TransferCancelReason,
+    notifySender: boolean,
+    preservePartial = reason === 'error',
+    preCapturedPartial?: Uint8Array | null,
+  ): void {
     const rec = this.receivers.get(id);
     if (!rec) return;
+    const partial = preCapturedPartial ?? (preservePartial ? rec.receiver.exportPartialBytes() : null);
     this.receivers.delete(id);
+    if (preservePartial && reason === 'error' && partial && partial.byteLength > 0) {
+      if (this.pausedReceivers.size >= 4) {
+        const oldest = this.pausedReceivers.keys().next().value;
+        if (oldest !== undefined) this.pausedReceivers.delete(oldest);
+      }
+      this.pausedReceivers.set(id, {
+        senderSlot: rec.senderSlot,
+        attemptId: rec.attemptId,
+        romSha256: rec.romSha256,
+        totalBytes: rec.receiver.totalBytes,
+        expectedSha256: rec.receiver.expectedSha256,
+        bytes: partial,
+      });
+    } else {
+      this.pausedReceivers.delete(id);
+    }
     if (notifySender) {
       this.o.transport.sendControl(
         { type: 'transfer-cancel', transferId: id, attemptId: rec.attemptId, reason },
@@ -310,19 +402,37 @@ export class ControlTransferManager {
     ) {
       return;
     }
-    void rec.receiver.ingest(msg, this.nowMsFn()).then((res) => this.afterIngest(msg.transferId, rec, res));
+    const nowMs = this.nowMsFn();
+    const prePartial = rec.receiver.isDeadlineExceeded(nowMs) ? rec.receiver.exportPartialBytes() : null;
+    void rec.receiver.ingest(msg, nowMs).then((res) => this.afterIngest(msg.transferId, rec, res, prePartial));
   }
 
-  private afterIngest(id: string, rec: RecvRec, res: ReceiverResult): void {
-    if (this.receivers.get(id) !== rec || res.status === 'in-progress') return;
+  private afterIngest(id: string, rec: RecvRec, res: ReceiverResult, prePartial: Uint8Array | null = null): void {
+    if (this.receivers.get(id) !== rec) return;
+    if (res.status === 'in-progress') {
+      if (res.receivedBytes > rec.lastNotifiedBytes) {
+        rec.lastNotifiedBytes = res.receivedBytes;
+        this.o.onEvent?.({
+          type: 'progress',
+          role: 'receiver',
+          transferId: id,
+          fromSlot: rec.senderSlot,
+          receivedBytes: res.receivedBytes,
+          totalBytes: res.totalBytes,
+        });
+      }
+      return;
+    }
     if (res.status === 'complete' && res.payload) {
       this.receivers.delete(id);
+      this.pausedReceivers.delete(id);
       this.o.onEvent?.({ type: 'received', transferId: id, fromSlot: rec.senderSlot, payload: res.payload });
     } else if (res.status === 'hash-mismatch') {
-      this.cancelReceiver(id, 'error', true);
+      this.cancelReceiver(id, 'error', true, false);
       this.o.onEvent?.({ type: 'hash-mismatch', transferId: id, fromSlot: rec.senderSlot });
     } else {
-      this.cancelReceiver(id, res.cancelReason ?? 'error', true);
+      const reason = res.cancelReason ?? 'error';
+      this.cancelReceiver(id, reason, true, reason === 'error', prePartial);
     }
   }
 }

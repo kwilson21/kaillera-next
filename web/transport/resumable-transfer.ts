@@ -186,6 +186,7 @@ export class ResumableTransferReceiver {
     readonly expectedSha256: string;
     readonly stallDeadlineMs?: number;
     readonly startedAtMs?: number;
+    readonly initialBytes?: Uint8Array | undefined;
   }) {
     if (!Number.isInteger(opts.totalBytes) || opts.totalBytes < 1) {
       throw new RangeError(`Invalid totalBytes ${opts.totalBytes}`);
@@ -196,10 +197,25 @@ export class ResumableTransferReceiver {
     this.stallDeadlineMs = Math.max(1, opts.stallDeadlineMs ?? DEFAULT_TRANSFER_STALL_DEADLINE_MS);
     this.lastProgressAtMs = opts.startedAtMs ?? Date.now();
     this.buffer = new Uint8Array(opts.totalBytes);
+    if (opts.initialBytes && opts.initialBytes.byteLength > 0 && opts.initialBytes.byteLength < opts.totalBytes) {
+      this.buffer.set(opts.initialBytes, 0);
+      this.receivedBytes = opts.initialBytes.byteLength;
+    }
   }
 
   getNextExpectedOffset(): number {
     return this.receivedBytes;
+  }
+
+  exportPartialBytes(): Uint8Array | null {
+    if (!this.buffer || this.completed || this.receivedBytes <= 0 || this.receivedBytes >= this.totalBytes) {
+      return null;
+    }
+    return this.buffer.subarray(0, this.receivedBytes).slice();
+  }
+
+  isDeadlineExceeded(nowMs: number): boolean {
+    return this.cancelReason === null && !this.completed && nowMs - this.lastProgressAtMs > this.stallDeadlineMs;
   }
 
   /** Enforce wall-clock stall deadline; cancels transfer and releases buffer when exceeded. */
