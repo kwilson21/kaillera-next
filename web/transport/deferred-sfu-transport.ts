@@ -2,7 +2,10 @@ import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportAdapter, TransportPath } from '../netcode/transport-iface.ts';
 import type {
   IceServerConfig,
+  SfuMediaTrackLike,
   SfuProviderKind,
+  SfuPublishedTrack,
+  SfuRemoteMediaEvent,
   SfuRemotePeer,
   SfuSessionCredentials,
   SfuTransportAdapter,
@@ -19,6 +22,7 @@ export const DEFAULT_SFU_ATTACH_TIMEOUT_MS = 10_000;
 export class DeferredSfuTransport implements TransportAdapter {
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
+  private readonly remoteMediaHandlers = new Set<(event: SfuRemoteMediaEvent) => void>();
   private inner: SfuTransportAdapter | null = null;
   private innerUnsubs: Array<() => void> = [];
   private boundSlot = 0;
@@ -106,6 +110,13 @@ export class DeferredSfuTransport implements TransportAdapter {
           for (const h of this.controlHandlers) h(fromSlot, msg);
         }),
       ];
+      if (adapter.onRemoteMedia) {
+        this.innerUnsubs.push(
+          adapter.onRemoteMedia((ev) => {
+            for (const h of this.remoteMediaHandlers) h(ev);
+          }),
+        );
+      }
       try {
         await adapter.connect(credentials);
       } catch (err) {
@@ -165,6 +176,31 @@ export class DeferredSfuTransport implements TransportAdapter {
     };
   }
 
+  async publishMediaTracks(tracks: readonly SfuMediaTrackLike[]): Promise<readonly SfuPublishedTrack[]> {
+    if (!this.inner?.publishMediaTracks || this.inner.getState() !== 'connected') {
+      throw new Error('DeferredSfuTransport is not connected');
+    }
+    return this.inner.publishMediaTracks(tracks);
+  }
+
+  async unpublishMediaTracks(): Promise<void> {
+    if (this.inner?.unpublishMediaTracks) await this.inner.unpublishMediaTracks();
+  }
+
+  async subscribeRemoteMedia(
+    publisherSessionId: string,
+    publisherSlot: number,
+    trackNames: readonly string[],
+  ): Promise<boolean> {
+    if (!this.inner?.subscribeRemoteMedia || this.inner.getState() !== 'connected') return false;
+    return this.inner.subscribeRemoteMedia(publisherSessionId, publisherSlot, trackNames);
+  }
+
+  onRemoteMedia(handler: (event: SfuRemoteMediaEvent) => void): () => void {
+    this.remoteMediaHandlers.add(handler);
+    return () => void this.remoteMediaHandlers.delete(handler);
+  }
+
   switchPath(path: TransportPath): void {
     this.inner?.switchPath(path);
   }
@@ -192,6 +228,7 @@ export class DeferredSfuTransport implements TransportAdapter {
     this.connectGen += 1;
     this.latestRemotePeers = null;
     this.latestIceServers = null;
+    this.remoteMediaHandlers.clear();
     this.teardownInner();
   }
 
