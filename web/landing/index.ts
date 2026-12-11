@@ -1,3 +1,4 @@
+import { mountSiteChrome } from '../site/site-chrome.ts';
 import { createBoardRenderer, createHostReturnController } from './landing-board.ts';
 import {
   buildHelloD00dOverlay,
@@ -425,7 +426,10 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
 }
 
 if (typeof document !== 'undefined') {
-  const start = (): void => void mountLandingV2Dom(wrapBrowserDocument(document));
+  const start = (): void => {
+    void mountLandingV2Dom(wrapBrowserDocument(document));
+    void mountSiteChrome({ doc: document });
+  };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 }
