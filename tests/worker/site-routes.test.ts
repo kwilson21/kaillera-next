@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { z } from '../../shared/zod-jitless.ts';
-import { isHealthAnswer, isPublicStats, isRoomAnswer } from '../../web/src/landing/wire.ts';
+import { parseSeatLookup } from '../../web/landing/landing-model.ts';
+import { isHealthAnswer, isPublicStats, isRoomAnswer, isSeatAnswer } from '../../web/src/landing/wire.ts';
+import { issueReconnectToken } from '../../worker/src/auth/tokens.ts';
 import { createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
 import {
   FEEDBACK_MAX_BODY_BYTES,
@@ -249,6 +251,128 @@ describe('Worker public site endpoints', () => {
 
     assert.equal((await env.app.request('https://worker.test/room/NOPE123')).status, 404);
     assert.equal((await env.app.request('https://worker.test/room/!!')).status, 400);
+  });
+
+  it('GET /room/:roomId verifies Bearer reconnectToken to return authenticated seat-return deadlines (#628)', async () => {
+    const env = makeEnv();
+    await joinRoom(env, 'RMSEAT1', 'Return Room', 'host1', 'c1');
+    await joinRoom(env, 'RMSEAT1', 'Return Room', 'guest1', 'c2');
+    const exp = Math.floor(env.clock.ms / 1000) + 300;
+    const hostTok = await issueReconnectToken(
+      { kind: 'reconnect', roomId: 'RMSEAT1', pid: 'host1', seatGeneration: 1, attemptId: 0, exp },
+      SIGN_SECRET,
+    );
+    const guestTok = await issueReconnectToken(
+      { kind: 'reconnect', roomId: 'RMSEAT1', pid: 'guest1', seatGeneration: 1, attemptId: 0, exp },
+      SIGN_SECRET,
+    );
+
+    const publicRes = await env.app.request('https://worker.test/room/RMSEAT1');
+    const publicJson: unknown = await publicRes.json();
+    assert.equal(publicRes.headers.get('cache-control'), 'no-store');
+    assert.equal(isRoomAnswer(publicJson), true);
+    assert.equal(
+      typeof publicJson === 'object' &&
+        publicJson !== null &&
+        !('role' in publicJson) &&
+        !('returnDeadline' in publicJson),
+      true,
+    );
+
+    const activeGuestRes = await env.app.request('https://worker.test/room/RMSEAT1', {
+      headers: { Authorization: `Bearer ${guestTok}` },
+    });
+    const activeGuest: unknown = await activeGuestRes.json();
+    assert.equal(isSeatAnswer(activeGuest), true);
+    if (!isSeatAnswer(activeGuest)) throw new Error('expected SeatAnswer');
+    const parsedActive = parseSeatLookup({
+      role: activeGuest.role,
+      room_name: activeGuest.room_name ?? null,
+      returnDeadline: activeGuest.returnDeadline,
+      serverTime: activeGuest.serverTime,
+      player_name: activeGuest.player_name,
+      slot: activeGuest.slot,
+    });
+    assert.deepEqual(parsedActive, {
+      role: 'player',
+      room_name: 'Return Room',
+      returnDeadline: null,
+      serverTime: env.clock.ms,
+      player_name: 'guest1',
+      slot: 1,
+    });
+
+    const ctrl = env.harness.rooms.get('RMSEAT1')!;
+    await ctrl.handleSocketClose('c1', env.clock.ms);
+    const hostAwayRes = await env.app.request('https://worker.test/room/RMSEAT1', {
+      headers: { Authorization: `Bearer ${hostTok}` },
+    });
+    const hostAwayBody: unknown = await hostAwayRes.json();
+    assert.equal(isSeatAnswer(hostAwayBody), true);
+    if (!isSeatAnswer(hostAwayBody)) throw new Error('expected SeatAnswer');
+    const hostAway = parseSeatLookup({
+      role: hostAwayBody.role,
+      room_name: hostAwayBody.room_name ?? null,
+      returnDeadline: hostAwayBody.returnDeadline,
+      serverTime: hostAwayBody.serverTime,
+      player_name: hostAwayBody.player_name,
+      slot: hostAwayBody.slot,
+    });
+    assert.ok(hostAway);
+    assert.equal(hostAway.role, 'host');
+    assert.equal(hostAway.slot, 0);
+    assert.equal(hostAway.returnDeadline, env.clock.ms + 5_000);
+
+    await ctrl.handleWsMessage(
+      'c1',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'host1',
+        name: 'host1',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+        reconnectToken: hostTok,
+      },
+      env.clock.ms,
+    );
+    await startMatch(env, 'RMSEAT1', 'c1');
+    await ctrl.handleSocketClose('c2', env.clock.ms);
+    const guestAwayRes = await env.app.request('https://worker.test/room/RMSEAT1', {
+      headers: { Authorization: `Bearer ${guestTok}` },
+    });
+    const guestAwayBody: unknown = await guestAwayRes.json();
+    assert.equal(isSeatAnswer(guestAwayBody), true);
+    if (!isSeatAnswer(guestAwayBody)) throw new Error('expected SeatAnswer');
+    const guestAway = parseSeatLookup({
+      role: guestAwayBody.role,
+      room_name: guestAwayBody.room_name ?? null,
+      returnDeadline: guestAwayBody.returnDeadline,
+      serverTime: guestAwayBody.serverTime,
+      player_name: guestAwayBody.player_name,
+      slot: guestAwayBody.slot,
+    });
+    assert.ok(guestAway);
+    assert.equal(guestAway.returnDeadline, env.clock.ms + 30_000);
+
+    const wrongRoomTok = await issueReconnectToken(
+      { kind: 'reconnect', roomId: 'OTHER1', pid: 'guest1', seatGeneration: 1, attemptId: 0, exp },
+      SIGN_SECRET,
+    );
+    const wrongRoomJson: unknown = await (
+      await env.app.request('https://worker.test/room/RMSEAT1', {
+        headers: { Authorization: `Bearer ${wrongRoomTok}` },
+      })
+    ).json();
+    assert.equal(isRoomAnswer(wrongRoomJson), true);
+    assert.equal(
+      typeof wrongRoomJson === 'object' &&
+        wrongRoomJson !== null &&
+        !('role' in wrongRoomJson) &&
+        !('returnDeadline' in wrongRoomJson),
+      true,
+    );
   });
 
   it('POST /api/feedback accepts, sanitizes, honeypots, validates, size-limits, and rate-limits (5/hr/IP)', async () => {
