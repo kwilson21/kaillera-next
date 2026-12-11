@@ -4,6 +4,7 @@ export const STREAM_CAPTURE_FPS = 60;
 const TARGET_ASPECT = TARGET_WIDTH / TARGET_HEIGHT;
 const ASPECT_SLACK = 0.01;
 const BLIT_FRAME_MIN_MS = 1000 / STREAM_CAPTURE_FPS - 0.5;
+const DEFAULT_MAX_ENDED_RECOVERIES = 2;
 
 export type CaptureMode = 'direct' | 'blit';
 
@@ -37,6 +38,8 @@ export interface CaptureTrackLike {
   contentHint?: string;
   requestFrame?(): void;
   applyConstraints?(constraints: MediaTrackConstraints): Promise<void>;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
   stop(): void;
 }
 
@@ -90,6 +93,7 @@ export interface HostStreamCaptureOptions {
   readonly requestAnimationFrame?: (cb: (nowMs: number) => void) => number;
   readonly cancelAnimationFrame?: (handle: number) => void;
   readonly nowMs?: () => number;
+  readonly maxEndedRecoveries?: number;
   readonly onLog?: (message: string) => void;
 }
 
@@ -119,27 +123,25 @@ export function isSafariUserAgent(userAgent: string): boolean {
 }
 
 export function directScaleDownBy(width: number, height: number): number {
-  const sw = width || 0;
-  const sh = height || 0;
-  if (!sw || !sh) return 1;
-  const aspect = sw / sh;
-  if (aspect > TARGET_ASPECT + ASPECT_SLACK) return Math.max(1, sh / TARGET_HEIGHT);
-  if (aspect < TARGET_ASPECT - ASPECT_SLACK) return Math.max(1, sw / TARGET_WIDTH);
-  return Math.max(1, sw / TARGET_WIDTH, sh / TARGET_HEIGHT);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 1;
+  const aspect = width / height;
+  if (aspect > TARGET_ASPECT + ASPECT_SLACK) return Math.max(1, height / TARGET_HEIGHT);
+  if (aspect < TARGET_ASPECT - ASPECT_SLACK) return Math.max(1, width / TARGET_WIDTH);
+  return Math.max(1, width / TARGET_WIDTH, height / TARGET_HEIGHT);
 }
 
 export function blitCrop(width: number, height: number): CaptureCrop {
-  if (width <= 0 || height <= 0) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     return { sx: 0, sy: 0, sw: TARGET_WIDTH, sh: TARGET_HEIGHT };
   }
   const aspect = width / height;
   if (aspect > TARGET_ASPECT + ASPECT_SLACK) {
-    const cropW = Math.round(height * TARGET_ASPECT);
-    return { sx: Math.round((width - cropW) / 2), sy: 0, sw: cropW, sh: height };
+    const sw = Math.max(1, Math.min(width, Math.round(height * TARGET_ASPECT)));
+    return { sx: Math.max(0, Math.floor((width - sw) / 2)), sy: 0, sw, sh: height };
   }
   if (aspect < TARGET_ASPECT - ASPECT_SLACK) {
-    const cropH = Math.round(width / TARGET_ASPECT);
-    return { sx: 0, sy: Math.round((height - cropH) / 2), sw: width, sh: cropH };
+    const sh = Math.max(1, Math.min(height, Math.round(width / TARGET_ASPECT)));
+    return { sx: 0, sy: Math.max(0, Math.floor((height - sh) / 2)), sw: width, sh };
   }
   return { sx: 0, sy: 0, sw: width, sh: height };
 }
@@ -148,35 +150,18 @@ export function planCanvasCapture(page: CapturePlanInput): CapturePlan {
   const preference = capturePreference(page.search, page.stored);
   const safari = isSafariUserAgent(page.userAgent);
   const mode: CaptureMode = preference === 'direct' && !safari ? 'direct' : 'blit';
-  return {
-    preference,
-    safari,
-    mode,
-    scale: mode === 'direct' ? directScaleDownBy(page.width, page.height) : 1,
-  };
+  return { preference, safari, mode, scale: mode === 'direct' ? directScaleDownBy(page.width, page.height) : 1 };
 }
 
 function defaultCreateBlitCanvas(): BlitCanvasLike {
-  if (typeof document === 'undefined') {
-    throw new Error('Cannot create 2D blit canvas without document');
-  }
+  if (typeof document === 'undefined') throw new Error('Cannot create 2D blit canvas without document');
   const canvas = document.createElement('canvas');
   canvas.width = TARGET_WIDTH;
   canvas.height = TARGET_HEIGHT;
   return {
-    get width(): number {
-      return canvas.width;
-    },
-    set width(value: number) {
-      canvas.width = value;
-    },
-    get height(): number {
-      return canvas.height;
-    },
-    set height(value: number) {
-      canvas.height = value;
-    },
-    getContext(contextId: '2d'): BlitCanvas2dContextLike | null {
+    width: TARGET_WIDTH,
+    height: TARGET_HEIGHT,
+    getContext: (contextId: '2d'): BlitCanvas2dContextLike | null => {
       const ctx = canvas.getContext(contextId);
       if (!ctx) return null;
       return {
@@ -190,30 +175,21 @@ function defaultCreateBlitCanvas(): BlitCanvasLike {
         },
       };
     },
-    captureStream(frameRate?: number): CaptureStreamLike {
-      return canvas.captureStream(frameRate);
-    },
+    captureStream: (frameRate?: number): CaptureStreamLike => canvas.captureStream(frameRate),
   };
 }
 
 function defaultCreateCompositeStream(tracks: readonly CaptureTrackLike[]): CaptureStreamLike {
   if (typeof MediaStream === 'function' && typeof MediaStreamTrack === 'function') {
-    const realTracks: MediaStreamTrack[] = [];
-    for (const t of tracks) {
-      if (t instanceof MediaStreamTrack) realTracks.push(t);
-    }
-    if (realTracks.length === tracks.length) {
-      const ms = new MediaStream(realTracks);
+    const real = tracks.filter((t): t is MediaStreamTrack => t instanceof MediaStreamTrack);
+    if (real.length === tracks.length) {
+      const ms = new MediaStream(real);
       return {
         getTracks: () => ms.getTracks(),
         getVideoTracks: () => ms.getVideoTracks(),
         getAudioTracks: () => ms.getAudioTracks(),
-        addTrack(track: CaptureTrackLike): void {
-          if (track instanceof MediaStreamTrack) ms.addTrack(track);
-        },
-        removeTrack(track: CaptureTrackLike): void {
-          if (track instanceof MediaStreamTrack) ms.removeTrack(track);
-        },
+        addTrack: (t) => void (t instanceof MediaStreamTrack && ms.addTrack(t)),
+        removeTrack: (t) => void (t instanceof MediaStreamTrack && ms.removeTrack(t)),
       };
     }
   }
@@ -222,46 +198,48 @@ function defaultCreateCompositeStream(tracks: readonly CaptureTrackLike[]): Capt
     getTracks: () => [...list],
     getVideoTracks: () => list.filter((t) => t.kind === 'video'),
     getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-    addTrack(track: CaptureTrackLike): void {
-      if (!list.includes(track)) list.push(track);
-    },
-    removeTrack(track: CaptureTrackLike): void {
-      const idx = list.indexOf(track);
-      if (idx >= 0) list.splice(idx, 1);
+    addTrack: (t) => void (!list.includes(t) && list.push(t)),
+    removeTrack: (t) => {
+      const i = list.indexOf(t);
+      if (i >= 0) list.splice(i, 1);
     },
   };
 }
 
-function isLiveTrack(track: CaptureTrackLike | undefined | null): track is CaptureTrackLike {
-  return Boolean(track && track.readyState !== 'ended');
-}
+const isLiveTrack = (track: CaptureTrackLike | undefined | null): track is CaptureTrackLike =>
+  Boolean(track && track.readyState !== 'ended');
 
-function stopStreamTracks(stream: CaptureStreamLike | null): void {
-  if (!stream) return;
-  for (const t of stream.getTracks()) {
-    try {
-      t.stop();
-    } catch {
-      // Ignore already-stopped track errors.
-    }
+function stopTrackSafe(track: CaptureTrackLike | null | undefined): void {
+  try {
+    track?.stop();
+  } catch {
+    // Ignore already-stopped track errors.
   }
 }
 
+function stopStreamTracks(stream: CaptureStreamLike | null): void {
+  if (stream) for (const t of stream.getTracks()) stopTrackSafe(t);
+}
+
+function takeLiveVideoTrack(captured: CaptureStreamLike, label: string): CaptureTrackLike {
+  const track = captured.getVideoTracks()[0];
+  if (!isLiveTrack(track)) {
+    stopStreamTracks(captured);
+    throw new Error(`${label} capture produced no live video track`);
+  }
+  if ('contentHint' in track) track.contentHint = 'motion';
+  return track;
+}
+
 export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStreamCaptureHandle {
-  const search = opts.search ?? globalThis.location?.search ?? '';
-  const storedPreference = opts.storedPreference ?? null;
-  const userAgent = opts.userAgent ?? globalThis.navigator?.userAgent ?? '';
-  const createBlitCanvas = opts.createBlitCanvas ?? defaultCreateBlitCanvas;
-  const createCompositeStream = opts.createCompositeStream ?? defaultCreateCompositeStream;
   const requestRaf = opts.requestAnimationFrame ?? ((cb) => globalThis.requestAnimationFrame(cb));
   const cancelRaf = opts.cancelAnimationFrame ?? ((id) => globalThis.cancelAnimationFrame(id));
-  const nowMs = opts.nowMs ?? (() => performance.now());
+  const maxEndedRecoveries = Math.max(0, opts.maxEndedRecoveries ?? DEFAULT_MAX_ENDED_RECOVERIES);
   const log = opts.onLog ?? (() => {});
-
   const videoSenders = new Set<MediaSenderLike>();
   const audioSenders = new Set<MediaSenderLike>();
-
   let stopped = false;
+  let currentSourceCanvas = opts.sourceCanvas;
   let currentMode: CaptureMode = 'direct';
   let currentScaleDownBy = 1;
   let rawVideoStream: CaptureStreamLike | null = null;
@@ -270,27 +248,40 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
   let compositeStream: CaptureStreamLike | null = null;
   let blitRafId = 0;
   let captureSeq = 0;
+  let endedRecoveries = 0;
+  let trackEndCleanup: (() => void) | null = null;
 
   const makeSenderQueue = (senders: Set<MediaSenderLike>) => {
     let seq = 0;
+    let inFlight = false;
     let chain: Promise<void> = Promise.resolve();
+    const clearSenders = (list: readonly MediaSenderLike[]): Promise<void> =>
+      Promise.all(list.map((s) => s.replaceTrack(null).catch(() => {}))).then(() => undefined);
     return {
-      invalidate: (): void => {
+      stopAndClear: (): void => {
         seq += 1;
+        const snapshot = [...senders];
+        senders.clear();
+        if (snapshot.length === 0) return;
+        if (!inFlight) void clearSenders(snapshot);
+        else chain = chain.then(() => clearSenders(snapshot));
       },
       replace: async (nextTrack: CaptureTrackLike | null): Promise<void> => {
         const current = ++seq;
         const run = chain.then(async () => {
           if (stopped || current !== seq) return;
-          const tasks: Promise<void>[] = [];
-          for (const sender of senders) {
-            tasks.push(
-              sender.replaceTrack(nextTrack).catch((err) => {
-                log(`sender.replaceTrack failed: ${err instanceof Error ? err.message : String(err)}`);
-              }),
+          inFlight = true;
+          try {
+            await Promise.all(
+              Array.from(senders, (sender) =>
+                sender.replaceTrack(nextTrack).catch((err) => {
+                  log(`sender.replaceTrack failed: ${err instanceof Error ? err.message : String(err)}`);
+                }),
+              ),
             );
+          } finally {
+            inFlight = false;
           }
-          await Promise.all(tasks);
         });
         chain = run.catch(() => {});
         await run;
@@ -302,16 +293,14 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
 
   const stopVideoCaptureOnly = (): void => {
     captureSeq += 1;
+    trackEndCleanup?.();
+    trackEndCleanup = null;
     if (blitRafId !== 0) {
       cancelRaf(blitRafId);
       blitRafId = 0;
     }
     if (videoTrack) {
-      try {
-        videoTrack.stop();
-      } catch {
-        // Ignore already-stopped video track errors.
-      }
+      stopTrackSafe(videoTrack);
       compositeStream?.removeTrack?.(videoTrack);
       videoTrack = null;
     }
@@ -319,65 +308,51 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
     rawVideoStream = null;
   };
 
-  const tryDirectCapture = (srcCanvas: CaptureCanvasLike, scaleDownBy: number): boolean => {
-    if (typeof srcCanvas.captureStream !== 'function') {
-      throw new Error('captureStream is not available on source canvas');
-    }
-    const captured = srcCanvas.captureStream(STREAM_CAPTURE_FPS);
-    const track = captured.getVideoTracks()[0];
-    if (!isLiveTrack(track)) {
-      stopStreamTracks(captured);
-      throw new Error('direct capture produced no live video track');
-    }
-    if ('contentHint' in track) track.contentHint = 'motion';
-    if (typeof track.applyConstraints === 'function') {
-      void track
-        .applyConstraints({ frameRate: { ideal: STREAM_CAPTURE_FPS, max: STREAM_CAPTURE_FPS } })
-        .catch((err) => {
-          log(`direct capture constraints ignored: ${err instanceof Error ? err.message : String(err)}`);
-        });
-    }
+  const tryDirectCapture = (srcCanvas: CaptureCanvasLike, scaleDownBy: number): CaptureTrackLike => {
+    const captured = srcCanvas.captureStream?.(STREAM_CAPTURE_FPS);
+    if (!captured) throw new Error('captureStream is not available on source canvas');
+    const track = takeLiveVideoTrack(captured, 'direct');
+    void track
+      .applyConstraints?.({ frameRate: { ideal: STREAM_CAPTURE_FPS, max: STREAM_CAPTURE_FPS } })
+      .catch((err) => {
+        log(`direct capture constraints ignored: ${err instanceof Error ? err.message : String(err)}`);
+      });
     rawVideoStream = captured;
     videoTrack = track;
     currentMode = 'direct';
     currentScaleDownBy = scaleDownBy;
     log(`direct canvas capture started (${srcCanvas.width}x${srcCanvas.height}@${STREAM_CAPTURE_FPS})`);
-    return true;
+    return track;
   };
 
-  const startBlitCapture = (srcCanvas: CaptureCanvasLike, safari: boolean): void => {
-    const blitCanvas = createBlitCanvas();
-    blitCanvas.width = TARGET_WIDTH;
-    blitCanvas.height = TARGET_HEIGHT;
+  const startBlitCapture = (
+    srcCanvas: CaptureCanvasLike,
+    safari: boolean,
+    onEnded: (t: CaptureTrackLike) => void,
+  ): CaptureTrackLike => {
+    const blitCanvas = (opts.createBlitCanvas ?? defaultCreateBlitCanvas)();
+    if (blitCanvas.width !== TARGET_WIDTH) blitCanvas.width = TARGET_WIDTH;
+    if (blitCanvas.height !== TARGET_HEIGHT) blitCanvas.height = TARGET_HEIGHT;
     const ctx = blitCanvas.getContext('2d');
     if (!ctx) throw new Error('2D blit context unavailable');
-    if (typeof blitCanvas.captureStream !== 'function') {
-      throw new Error('captureStream is not available on 2D blit canvas');
-    }
-    const captured = blitCanvas.captureStream(safari ? STREAM_CAPTURE_FPS : 0);
-    const track = captured.getVideoTracks()[0];
-    if (!isLiveTrack(track)) {
-      stopStreamTracks(captured);
-      throw new Error('blit capture produced no live video track');
-    }
-    if ('contentHint' in track) track.contentHint = 'motion';
-
+    const captured = blitCanvas.captureStream?.(safari ? STREAM_CAPTURE_FPS : 0);
+    if (!captured) throw new Error('captureStream is not available on 2D blit canvas');
+    const track = takeLiveVideoTrack(captured, 'blit');
     rawVideoStream = captured;
     videoTrack = track;
     currentMode = 'blit';
     currentScaleDownBy = 1;
-
     const seq = ++captureSeq;
     let lastSrcW = srcCanvas.width;
     let lastSrcH = srcCanvas.height;
     let crop = blitCrop(lastSrcW, lastSrcH);
-    let lastDrawAt = 0;
-
+    let lastDrawAt = -Infinity;
     const drawOnce = (ts: number): void => {
       blitRafId = 0;
       if (stopped || seq !== captureSeq) return;
+      if (!isLiveTrack(track)) return onEnded(track);
       blitRafId = requestRaf(drawOnce);
-      if (lastDrawAt !== 0 && ts - lastDrawAt < BLIT_FRAME_MIN_MS) return;
+      if (ts - lastDrawAt < BLIT_FRAME_MIN_MS) return;
       lastDrawAt = ts;
       if (srcCanvas.width !== lastSrcW || srcCanvas.height !== lastSrcH) {
         lastSrcW = srcCanvas.width;
@@ -391,37 +366,82 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
         log(`blit frame draw failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     };
-    drawOnce(nowMs());
+    drawOnce((opts.nowMs ?? (() => performance.now()))());
     log(`blit capture stream started (${TARGET_WIDTH}x${TARGET_HEIGHT} ${safari ? 'auto' : 'manual'})`);
+    return track;
+  };
+
+  const failVideoCapture = (msg: string): void => {
+    log(msg);
+    stopVideoCaptureOnly();
+    void videoQueue.replace(null).catch(() => {});
+  };
+
+  const recoverEndedTrack = (deadTrack: CaptureTrackLike): void => {
+    if (stopped || videoTrack !== deadTrack) return;
+    trackEndCleanup?.();
+    trackEndCleanup = null;
+    if (endedRecoveries >= maxEndedRecoveries) {
+      failVideoCapture('capture video track ended — recovery limit reached');
+      return;
+    }
+    endedRecoveries += 1;
+    log(`capture video track ended — recovering (${endedRecoveries}/${maxEndedRecoveries})`);
+    stopVideoCaptureOnly();
+    try {
+      const nextTrack = activateVideoSource(currentSourceCanvas);
+      if (nextTrack) void videoQueue.replace(nextTrack).catch(() => {});
+    } catch (err) {
+      failVideoCapture(`capture recovery failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const watchVideoTrack = (track: CaptureTrackLike): void => {
+    trackEndCleanup?.();
+    const onEnded = (): void => recoverEndedTrack(track);
+    if (track.addEventListener) {
+      track.addEventListener('ended', onEnded);
+      trackEndCleanup = () => track.removeEventListener?.('ended', onEnded);
+    }
+    if (!isLiveTrack(track)) onEnded();
   };
 
   const startVideoFromSource = (srcCanvas: CaptureCanvasLike): CaptureTrackLike => {
     const plan = planCanvasCapture({
-      search,
-      stored: storedPreference,
-      userAgent,
+      search: opts.search ?? globalThis.location?.search ?? '',
+      stored: opts.storedPreference ?? null,
+      userAgent: opts.userAgent ?? globalThis.navigator?.userAgent ?? '',
       width: srcCanvas.width,
       height: srcCanvas.height,
     });
     if (plan.mode === 'direct') {
       try {
-        tryDirectCapture(srcCanvas, plan.scale);
-        if (videoTrack) return videoTrack;
+        return tryDirectCapture(srcCanvas, plan.scale);
       } catch (err) {
         log(`direct canvas capture failed, falling back to blit: ${err instanceof Error ? err.message : String(err)}`);
       }
     } else if (plan.preference === 'direct' && plan.safari) {
       log('direct canvas capture disabled on Safari — using blit capture');
     }
-    startBlitCapture(srcCanvas, plan.safari);
-    if (!videoTrack) throw new Error('Failed to start canvas capture');
-    return videoTrack;
+    return startBlitCapture(srcCanvas, plan.safari, recoverEndedTrack);
+  };
+
+  const activateVideoSource = (srcCanvas: CaptureCanvasLike): CaptureTrackLike | null => {
+    const nextTrack = startVideoFromSource(srcCanvas);
+    if (stopped) {
+      stopVideoCaptureOnly();
+      return null;
+    }
+    compositeStream?.addTrack?.(nextTrack);
+    watchVideoTrack(nextTrack);
+    return nextTrack;
   };
 
   const initialVideo = startVideoFromSource(opts.sourceCanvas);
-  const initialTracks: CaptureTrackLike[] = [initialVideo];
-  if (audioTrack) initialTracks.push(audioTrack);
-  compositeStream = createCompositeStream(initialTracks);
+  compositeStream = (opts.createCompositeStream ?? defaultCreateCompositeStream)(
+    audioTrack ? [initialVideo, audioTrack] : [initialVideo],
+  );
+  watchVideoTrack(initialVideo);
 
   return {
     getMode: () => currentMode,
@@ -433,38 +453,31 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
 
     async setAudioTrack(track: CaptureTrackLike | null): Promise<void> {
       if (stopped) return;
-      if (audioTrack && audioTrack !== track) {
-        compositeStream?.removeTrack?.(audioTrack);
-      }
+      if (audioTrack && audioTrack !== track) compositeStream?.removeTrack?.(audioTrack);
       audioTrack = track;
-      if (track && compositeStream && !compositeStream.getAudioTracks().includes(track)) {
+      if (track && compositeStream && !compositeStream.getAudioTracks().includes(track))
         compositeStream.addTrack?.(track);
-      }
       await audioQueue.replace(track);
     },
 
-    bindVideoSender(sender: MediaSenderLike): void {
+    bindVideoSender: (sender) => {
       if (!stopped) videoSenders.add(sender);
     },
-
-    bindAudioSender(sender: MediaSenderLike): void {
+    bindAudioSender: (sender) => {
       if (!stopped) audioSenders.add(sender);
     },
-
-    unbindSender(sender: MediaSenderLike): void {
+    unbindSender: (sender) => {
       videoSenders.delete(sender);
       audioSenders.delete(sender);
     },
 
     async replaceVideoSource(nextCanvas: CaptureCanvasLike): Promise<CaptureTrackLike | null> {
       if (stopped) return null;
+      currentSourceCanvas = nextCanvas;
+      endedRecoveries = 0;
       stopVideoCaptureOnly();
-      const nextTrack = startVideoFromSource(nextCanvas);
-      if (stopped) {
-        stopVideoCaptureOnly();
-        return null;
-      }
-      compositeStream?.addTrack?.(nextTrack);
+      const nextTrack = activateVideoSource(nextCanvas);
+      if (!nextTrack) return null;
       await videoQueue.replace(nextTrack);
       return stopped ? null : nextTrack;
     },
@@ -472,21 +485,13 @@ export function startHostStreamCapture(opts: HostStreamCaptureOptions): HostStre
     stop(): void {
       if (stopped) return;
       stopped = true;
-      videoQueue.invalidate();
-      audioQueue.invalidate();
       stopVideoCaptureOnly();
       if (audioTrack) {
         compositeStream?.removeTrack?.(audioTrack);
         audioTrack = null;
       }
-      for (const sender of videoSenders) {
-        void sender.replaceTrack(null).catch(() => {});
-      }
-      for (const sender of audioSenders) {
-        void sender.replaceTrack(null).catch(() => {});
-      }
-      videoSenders.clear();
-      audioSenders.clear();
+      videoQueue.stopAndClear();
+      audioQueue.stopAndClear();
       compositeStream = null;
     },
   };

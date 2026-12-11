@@ -17,10 +17,12 @@ interface FakeTrack extends CaptureTrackLike {
   stopped: boolean;
   requestFrameCount: number;
   constraintsApplied: number;
+  endExternally(): void;
 }
 
 function makeTrack(kind: 'video' | 'audio', initialState = 'live'): FakeTrack {
   let state = initialState;
+  const endedListeners = new Set<() => void>();
   const track: FakeTrack = {
     id: `${kind}-${Math.random().toString(16).slice(2)}`,
     kind,
@@ -37,6 +39,16 @@ function makeTrack(kind: 'video' | 'audio', initialState = 'live'): FakeTrack {
     },
     async applyConstraints() {
       track.constraintsApplied += 1;
+    },
+    addEventListener(type, listener) {
+      if (type === 'ended') endedListeners.add(listener);
+    },
+    removeEventListener(type, listener) {
+      if (type === 'ended') endedListeners.delete(listener);
+    },
+    endExternally() {
+      state = 'ended';
+      for (const listener of Array.from(endedListeners)) listener();
     },
     stop() {
       track.stopped = true;
@@ -193,5 +205,97 @@ describe('Host stream capture + 2D blit fallback + serialized replaceTrack', () 
     });
     assert.equal(safariPlan.safari, true);
     assert.equal(safariPlan.mode, 'blit');
+  });
+
+  it('handles invalid dimensions, edge aspects, replaceTrack failure/stop race, and bounded ended-track recovery', async () => {
+    const invalidDims: ReadonlyArray<readonly [number, number]> = [
+      [0, 480],
+      [-640, 480],
+      [Number.NaN, 480],
+      [Number.POSITIVE_INFINITY, 480],
+    ];
+    for (const [w, h] of invalidDims) {
+      assert.equal(directScaleDownBy(w, h), 1);
+      assert.deepEqual(blitCrop(w, h), { sx: 0, sy: 0, sw: 640, sh: 480 });
+    }
+    const tall = blitCrop(100, 1000);
+    assert.ok(tall.sw === 100 && tall.sh >= 1 && tall.sy >= 0 && tall.sy + tall.sh <= 1000);
+    const subpixel = blitCrop(100, 0.2);
+    assert.ok(subpixel.sw >= 1 && subpixel.sx >= 0);
+
+    // Bounded recovery on externally ended video tracks (2 recoveries max, then clean stop + null sender).
+    const tracks = [makeTrack('video'), makeTrack('video'), makeTrack('video'), makeTrack('video')];
+    let idx = 0;
+    const senderLog: Array<CaptureTrackLike | null> = [];
+    const logs: string[] = [];
+    let failSenderOnce = true;
+    const cap = startHostStreamCapture({
+      sourceCanvas: {
+        width: 640,
+        height: 480,
+        captureStream: () => makeStream([tracks[idx++] ?? makeTrack('video')]),
+      },
+      userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+      maxEndedRecoveries: 2,
+      onLog: (m) => logs.push(m),
+    });
+    cap.bindVideoSender({
+      track: tracks[0] ?? null,
+      replaceTrack: async (t) => {
+        if (failSenderOnce) {
+          failSenderOnce = false;
+          throw new Error('transient sender error');
+        }
+        senderLog.push(t);
+      },
+    });
+
+    tracks[0]?.endExternally();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cap.getVideoTrack(), tracks[1]);
+    assert.ok(logs.some((m) => m.includes('transient sender error')));
+
+    tracks[1]?.endExternally();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cap.getVideoTrack(), tracks[2]);
+    assert.equal(senderLog[0], tracks[2]);
+
+    tracks[2]?.endExternally();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cap.isActive(), false, 'recovery stops cleanly once budget exhausted');
+    assert.equal(senderLog[senderLog.length - 1], null);
+    assert.equal(idx, 3, 'never loops past maxEndedRecoveries');
+
+    // Race replaceVideoSource with stop() while a prior sender.replaceTrack is pending.
+    let releaseRace: () => void = () => {};
+    const raceTrack = makeTrack('video');
+    const raceReplaced: Array<CaptureTrackLike | null> = [];
+    const raceCap = startHostStreamCapture({
+      sourceCanvas: { width: 640, height: 480, captureStream: () => makeStream([makeTrack('video')]) },
+      userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+    });
+    raceCap.bindVideoSender({
+      track: null,
+      replaceTrack: async (t) => {
+        if (t === raceTrack) {
+          await new Promise<void>((resolve) => {
+            releaseRace = resolve;
+          });
+        }
+        raceReplaced.push(t);
+      },
+    });
+    const pendingReplace = raceCap.replaceVideoSource({
+      width: 640,
+      height: 480,
+      captureStream: () => makeStream([raceTrack]),
+    });
+    await new Promise((r) => setImmediate(r));
+    raceCap.stop();
+    releaseRace();
+    assert.equal(await pendingReplace, null);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(raceTrack.stopped, true);
+    assert.equal(raceReplaced[raceReplaced.length - 1], null);
   });
 });
