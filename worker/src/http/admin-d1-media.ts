@@ -268,6 +268,23 @@ function detectImageContentType(bytes: Uint8Array): 'image/jpeg' | 'image/png' |
   return null;
 }
 
+export function normalizeScreenshotBlob(
+  raw: SqlValue | readonly number[] | ArrayBuffer | undefined,
+): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw.byteLength > 0 ? new Uint8Array(raw) : null;
+  if (raw instanceof ArrayBuffer) return raw.byteLength > 0 ? new Uint8Array(raw) : null;
+  if (Array.isArray(raw) && raw.length > 0) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      const b = raw[i];
+      if (typeof b !== 'number' || !Number.isInteger(b) || b < 0 || b > 255) return null;
+      out[i] = b;
+    }
+    return out;
+  }
+  return null;
+}
+
 export async function queryScreenshotImage(
   db: D1DatabaseLike,
   screenshotId: number,
@@ -291,8 +308,9 @@ export async function queryScreenshotImage(
     }
   }
 
-  if ((!bytes || bytes.byteLength === 0) && row['data'] instanceof Uint8Array && row['data'].byteLength > 0) {
-    bytes = new Uint8Array(row['data']);
+  const blobBytes = normalizeScreenshotBlob(row['data']);
+  if ((!bytes || bytes.byteLength === 0) && blobBytes) {
+    bytes = blobBytes;
   }
 
   if ((!bytes || bytes.byteLength === 0) && !blobKey && krecBucket) {

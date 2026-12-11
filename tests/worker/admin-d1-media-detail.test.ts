@@ -14,6 +14,7 @@ import {
   queryScreenshotImage,
 } from '../../worker/src/http/admin-d1-media.ts';
 import {
+  ArchiveUnreadableError,
   querySessionLogDetail,
   querySessionLogExport,
   slotName,
@@ -37,21 +38,14 @@ function wrapSqliteAsD1(db: DatabaseSync): D1DatabaseLike {
     prepare(query: string): D1PreparedStatementLike {
       let bound: ReadonlyArray<SqlValue> = [];
       const stmt: D1PreparedStatementLike = {
-        bind(...values: ReadonlyArray<SqlValue>) {
-          bound = values;
-          return stmt;
-        },
-        async all() {
-          const rows = db
+        bind: (...values: ReadonlyArray<SqlValue>) => ((bound = values), stmt),
+        all: async () => ({
+          results: db
             .prepare(query)
             .all(...bound)
-            .map((r) => toSqlRow(r));
-          return { results: rows };
-        },
-        async run() {
-          db.prepare(query).run(...bound);
-          return { success: true };
-        },
+            .map((r) => toSqlRow(r)),
+        }),
+        run: async () => (db.prepare(query).run(...bound), { success: true }),
       };
       return stmt;
     },
@@ -61,14 +55,27 @@ function wrapSqliteAsD1(db: DatabaseSync): D1DatabaseLike {
 function openAllMigrationsDb(): DatabaseSync {
   const db = new DatabaseSync(':memory:');
   for (const dir of ['server/migrations', 'worker/migrations']) {
-    const fullDir = resolve(ROOT, dir);
-    for (const f of readdirSync(fullDir)
+    for (const f of readdirSync(resolve(ROOT, dir))
       .filter((n) => n.endsWith('.sql'))
       .sort()) {
-      db.exec(readFileSync(resolve(fullDir, f), 'utf8'));
+      db.exec(readFileSync(resolve(ROOT, dir, f), 'utf8'));
     }
   }
   return db;
+}
+
+function insSession(
+  db: DatabaseSync,
+  id: number,
+  matchId: string,
+  slot: number,
+  name: string,
+  createdAt: string,
+  updatedAt: string,
+): void {
+  db.prepare(
+    'INSERT INTO session_logs (id, match_id, room, slot, player_name, mode, summary, log_data, context, ended_by, ip_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(id, matchId, `R${id}`, slot, name, 'rollback', '{}', '[]', null, 'normal', `iph-${id}`, createdAt, updatedAt);
 }
 
 describe('Admin D1 media queries and session log detail/export', () => {
@@ -85,7 +92,10 @@ describe('Admin D1 media queries and session log detail/export', () => {
         ]),
         120,
       ),
-      { capturedFrame: 125, captureSlots: [0, 1] },
+      {
+        capturedFrame: 125,
+        captureSlots: [0, 1],
+      },
     );
     assert.deepEqual(
       extractVisionCaptureEvidence(
@@ -95,9 +105,11 @@ describe('Admin D1 media queries and session log detail/export', () => {
         ]),
         120,
       ),
-      { capturedFrame: null, captureSlots: [] },
+      {
+        capturedFrame: null,
+        captureSlots: [],
+      },
     );
-
     db.prepare(
       'INSERT INTO desync_events (match_id, frame, field, slot, "trigger", hashes_json, vision_equal, vision_confidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
@@ -121,13 +133,8 @@ describe('Admin D1 media queries and session log detail/export', () => {
 
     await bucket.put('matches/m-vis/screenshots/0-100.png', PNG_MAGIC);
     await bucket.put('matches/m-vis/screenshots/1-200.jpg', JPEG_MAGIC);
-    db.prepare('INSERT INTO screenshots (id, match_id, slot, frame, blob_key) VALUES (?, ?, ?, ?, ?)').run(
-      1,
-      'm-vis',
-      0,
-      100,
-      'matches/m-vis/screenshots/0-100.png',
-    );
+    const insShot = db.prepare('INSERT INTO screenshots (id, match_id, slot, frame, blob_key) VALUES (?, ?, ?, ?, ?)');
+    insShot.run(1, 'm-vis', 0, 100, 'matches/m-vis/screenshots/0-100.png');
     db.prepare('INSERT INTO screenshots (id, match_id, slot, frame, data) VALUES (?, ?, ?, ?, ?)').run(
       2,
       'm-vis',
@@ -135,20 +142,8 @@ describe('Admin D1 media queries and session log detail/export', () => {
       200,
       JPEG_MAGIC,
     );
-    db.prepare('INSERT INTO screenshots (id, match_id, slot, frame, blob_key) VALUES (?, ?, ?, ?, ?)').run(
-      3,
-      'm-vis',
-      1,
-      200,
-      null,
-    );
-    db.prepare('INSERT INTO screenshots (id, match_id, slot, frame, blob_key) VALUES (?, ?, ?, ?, ?)').run(
-      4,
-      'm-vis',
-      1,
-      300,
-      '../forbidden.png',
-    );
+    insShot.run(3, 'm-vis', 1, 200, null);
+    insShot.run(4, 'm-vis', 1, 300, '../forbidden.png');
 
     const frameNull = await queryScreenshotFrame(d1, 'm-vis', null);
     assert.equal(frameNull.frame, 100);
@@ -167,43 +162,27 @@ describe('Admin D1 media queries and session log detail/export', () => {
     db.close();
   });
 
-  it('hydrates R2 archived context/entries + post-eviction chunks and falls back to live DB chunks', async () => {
+  it('hydrates R2 archived context/entries, paginates >200 chunks, normalizes D1 number[] BLOBs, and rejects missing/unreadable archives', async () => {
     const db = openAllMigrationsDb();
     const d1 = wrapSqliteAsD1(db);
     const bucket = createInMemoryR2Bucket(() => 1_796_500_000_000);
     assert.equal(slotName(null), 'slot-none');
     assert.equal(slotName(1), '1');
 
-    db.prepare(
-      'INSERT INTO session_logs (id, match_id, room, slot, player_name, mode, summary, log_data, context, ended_by, ip_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      20,
-      'm-arch',
-      'R20',
-      0,
-      'Link',
-      'rollback',
-      JSON.stringify({ frames: 300 }),
-      '[]',
-      null,
-      'normal',
-      'iph-20',
-      '2026-12-01 00:00:00',
-      '2026-12-01 00:05:00',
+    const insChunk = db.prepare(
+      'INSERT INTO session_log_chunks (id, match_id, slot, kind, first_seq, last_seq, entries, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     );
-    db.prepare(
+    const insRet = db.prepare(
       'INSERT INTO match_retention (match_id, room, evicted_at, archived_at, archived_max_chunk_id, archive_token) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run('m-arch', 'R20', '2026-12-01 00:02:00', '2026-12-01 00:02:00', 5, 'tok20');
-    db.prepare(
-      'INSERT INTO session_log_chunks (id, match_id, slot, first_seq, last_seq, entries, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(4, 'm-arch', 0, 1, 1, JSON.stringify([{ msg: 'old-already-archived' }]), '2026-12-01 00:01:00');
-    db.prepare(
-      'INSERT INTO session_log_chunks (id, match_id, slot, first_seq, last_seq, entries, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(8, 'm-arch', 0, 2, 2, JSON.stringify([{ msg: 'tail-live-entry' }]), '2026-12-01 00:03:00');
+    );
+
+    insSession(db, 20, 'm-arch', 0, 'Link', '2026-12-01 00:00:00', '2026-12-01 00:05:00');
+    insRet.run('m-arch', 'R20', '2026-12-01 00:02:00', '2026-12-01 00:02:00', 5, 'tok20');
+    insChunk.run(4, 'm-arch', 0, 'log', 1, 1, JSON.stringify([{ msg: 'old-already-archived' }]), '2026-12-01 00:01:00');
+    insChunk.run(8, 'm-arch', 0, 'log', 2, 2, JSON.stringify([{ msg: 'tail-live-entry' }]), '2026-12-01 00:03:00');
     db.prepare(
       'INSERT INTO session_log_evictions (match_id, slot, kind, entries, through_seq, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run('m-arch', 0, 'log', 3, 2, '2026-12-01 00:03:00');
-
     await bucket.put('matches/m-arch/sessions/tok20/0.context.json.gz', gzipSync(Buffer.from('{"archived":true}')));
     await bucket.put(
       'matches/m-arch/sessions/tok20/0.entries.jsonl.gz',
@@ -224,6 +203,61 @@ describe('Admin D1 media queries and session log detail/export', () => {
     assert.equal(lines.length, 5);
     assert.match(lines[0] ?? '', /"_kind":"meta"/);
     assert.equal(await querySessionLogDetail(d1, 9999, bucket), null);
+
+    // D1 Workers Binding returns BLOB columns as number[] rather than Uint8Array.
+    const blobRow: SqlRow = { match_id: 'm-blob', slot: 0, frame: 10, blob_key: null, data: null };
+    Reflect.set(blobRow, 'data', Array.from(JPEG_MAGIC));
+    const d1Blob: D1DatabaseLike = {
+      prepare: () => ({
+        bind() {
+          return this;
+        },
+        all: async () => ({ results: [blobRow] }),
+        run: async () => ({ success: true }),
+      }),
+    };
+    assert.equal((await queryScreenshotImage(d1Blob, 77))?.contentType, 'image/jpeg');
+
+    // Paginates >200 live chunks and >200 post-archive chunks in (created_at ASC, id ASC) order.
+    insSession(db, 30, 'm-page', 0, 'Fox', '2026-12-01 00:00:00', '2026-12-01 00:10:00');
+    for (let i = 1; i <= 210; i += 1) {
+      insChunk.run(
+        1000 + i,
+        'm-page',
+        0,
+        i % 2 === 0 ? 'clog' : 'log',
+        i,
+        i,
+        JSON.stringify([{ seq: i }]),
+        `2026-12-01 00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
+      );
+    }
+    const liveDetail = await querySessionLogDetail(d1, 30, bucket);
+    assert.ok(liveDetail);
+    assert.equal(liveDetail.log_data.length, 210);
+    assert.deepEqual(liveDetail.log_data[209], { seq: 210 });
+
+    // Pre-archive missing/corrupt archive fails; valid archive + >200 post-archive chunks paginate cleanly.
+    insRet.run('m-page', 'R30', '2026-12-01 00:00:05', '2026-12-01 00:00:05', 1500, 'tok30');
+    await assert.rejects(() => querySessionLogDetail(d1, 30, bucket), ArchiveUnreadableError);
+    await bucket.put('matches/m-page/sessions/tok30/0.entries.jsonl.gz', gzipSync(Buffer.from('{"seq":0}\n')));
+    await bucket.put('matches/m-page/sessions/tok30/0.context.json.gz', Buffer.from('not-gzip'));
+    await assert.rejects(() => querySessionLogDetail(d1, 30, bucket), ArchiveUnreadableError);
+    await bucket.put('matches/m-page/sessions/tok30/0.context.json.gz', gzipSync(Buffer.from('{"ok":true}')));
+
+    const postEvictDetail = await querySessionLogDetail(d1, 30, bucket);
+    assert.ok(postEvictDetail);
+    assert.equal(postEvictDetail.log_data.length, 206);
+    assert.deepEqual(postEvictDetail.log_data[0], { seq: 0 });
+    assert.deepEqual(postEvictDetail.log_data[1], { seq: 6 });
+    assert.deepEqual(postEvictDetail.log_data[205], { seq: 210 });
+
+    // Slot first written AFTER archive with missing R2 object reads cleanly from D1 (even with reused chunk id <= max).
+    insSession(db, 31, 'm-page', 1, 'Falco', '2026-12-01 00:06:00', '2026-12-01 00:10:00');
+    insChunk.run(250, 'm-page', 1, 'log', 1, 1, JSON.stringify([{ postSlotReusedId: true }]), '2026-12-01 00:07:00');
+    const lateSlot = await querySessionLogDetail(d1, 31, bucket);
+    assert.ok(lateSlot);
+    assert.deepEqual(lateSlot.log_data, [{ postSlotReusedId: true }]);
     db.close();
   });
 });

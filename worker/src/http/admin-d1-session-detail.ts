@@ -6,14 +6,17 @@ import {
   REPORTED_MODE_SQL,
   asInt,
   asNullableString,
+  isAllowedR2Key,
   isSafeR2Segment,
   parseJsonOrOriginal,
-  parseJsonValue,
-  readR2GzipText,
   type AdminClientEventRow,
   type JsonObject,
   type JsonValue,
 } from './admin-d1-shared.ts';
+
+const CHUNK_PAGE_SIZE = 200;
+
+export class ArchiveUnreadableError extends Error {}
 
 export interface EvictionPoint {
   readonly maxChunkId: number;
@@ -116,6 +119,12 @@ async function queryEvictionLines(
   }
 }
 
+function appendChunkRows(rows: readonly SqlRow[], out: JsonValue[]): void {
+  for (const row of rows) {
+    for (const entry of parseJsonArrayEntries(asNullableString(row['entries']))) out.push(entry);
+  }
+}
+
 export async function queryChunkEntries(
   db: D1DatabaseLike,
   matchId: string,
@@ -124,39 +133,81 @@ export async function queryChunkEntries(
   point: EvictionPoint | null,
 ): Promise<JsonValue[]> {
   const slotClause = slot === null ? 'slot IS NULL' : 'slot = ?';
-  const kindPlaceholders = kinds.map(() => '?').join(', ');
-  const binds: SqlValue[] = slot === null ? [matchId, ...kinds] : [matchId, slot, ...kinds];
-  let extra = '';
-  if (point) {
-    extra = ' AND (id > ? OR created_at > ?)';
-    binds.push(point.maxChunkId, point.archivedAt);
-  }
-  const orderBy = point ? 'created_at ASC, id ASC' : 'id ASC';
-  const { results } = await db
-    .prepare(
-      `SELECT entries FROM session_log_chunks WHERE match_id = ? AND ${slotClause} AND kind IN (${kindPlaceholders})${extra} ORDER BY ${orderBy} LIMIT 200`,
-    )
-    .bind(...binds)
-    .all();
-
+  const kindList = kinds.map(() => '?').join(', ');
+  const baseBinds: SqlValue[] = slot === null ? [matchId, ...kinds] : [matchId, slot, ...kinds];
   const out: JsonValue[] = [];
-  for (const row of results) {
-    for (const entry of parseJsonArrayEntries(asNullableString(row['entries']))) {
-      out.push(entry);
+  let cursor = 0;
+
+  for (;;) {
+    const sql = point
+      ? `SELECT entries FROM session_log_chunks WHERE match_id = ? AND ${slotClause} AND kind IN (${kindList}) AND (id > ? OR created_at > ?) ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`
+      : `SELECT id, entries FROM session_log_chunks WHERE match_id = ? AND ${slotClause} AND kind IN (${kindList}) AND id > ? ORDER BY id ASC LIMIT ?`;
+    const binds = point
+      ? [...baseBinds, point.maxChunkId, point.archivedAt, CHUNK_PAGE_SIZE, cursor]
+      : [...baseBinds, cursor, CHUNK_PAGE_SIZE];
+    const { results } = await db
+      .prepare(sql)
+      .bind(...binds)
+      .all();
+    if (results.length === 0) break;
+    appendChunkRows(results, out);
+    if (results.length < CHUNK_PAGE_SIZE) break;
+    if (point) {
+      cursor += results.length;
+    } else {
+      const lastId = asInt(results[results.length - 1]?.['id']);
+      if (lastId === null || lastId <= cursor) break;
+      cursor = lastId;
     }
   }
   return out;
 }
 
-export async function resolveArchivedJsonl(bucket: R2BucketLike, key: string): Promise<JsonValue[]> {
-  const text = await readR2GzipText(bucket, key);
-  if (!text) return [];
+async function readStrictArchiveGzipText(bucket: R2BucketLike, key: string): Promise<string | null> {
+  if (!isAllowedR2Key(key)) throw new ArchiveUnreadableError(`archived object key rejected: ${key}`);
+  let buf: ArrayBuffer | null = null;
+  try {
+    const obj = await bucket.get(key);
+    if (!obj) return null;
+    if (obj.arrayBuffer) buf = await obj.arrayBuffer();
+    else if (obj.text) return await obj.text();
+  } catch (err) {
+    throw new ArchiveUnreadableError(
+      `archived log unreadable: ${key}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!buf) throw new ArchiveUnreadableError(`archived log unreadable: empty body at ${key}`);
+  try {
+    const stream = new Response(buf).body?.pipeThrough(new DecompressionStream('gzip'));
+    if (!stream) throw new Error('missing gzip stream');
+    return await new Response(stream).text();
+  } catch (err) {
+    throw new ArchiveUnreadableError(
+      `corrupt gzip archive: ${key}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+export async function resolveArchivedJsonl(
+  bucket: R2BucketLike,
+  key: string,
+  requireIfMissing = false,
+): Promise<JsonValue[]> {
+  const text = await readStrictArchiveGzipText(bucket, key);
+  if (text === null) {
+    if (requireIfMissing) throw new ArchiveUnreadableError(`archived log missing: ${key}`);
+    return [];
+  }
   const out: JsonValue[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const parsed = parseJsonValue(trimmed);
-    if (parsed !== null) out.push(parsed);
+    try {
+      const parsed: JsonValue = JSON.parse(trimmed);
+      out.push(parsed);
+    } catch {
+      throw new ArchiveUnreadableError(`corrupt JSONL archive: ${key}`);
+    }
   }
   return out;
 }
@@ -178,7 +229,7 @@ export async function resolveSessionContext(
     isSafeR2Segment(point.archiveToken) &&
     krecBucket
   ) {
-    const archivedText = await readR2GzipText(
+    const archivedText = await readStrictArchiveGzipText(
       krecBucket,
       `matches/${matchId}/sessions/${point.archiveToken}/${slotName(slot)}.context.json.gz`,
     );
@@ -192,6 +243,7 @@ async function assembleSessionLogEntries(
   matchId: string | null,
   slot: number | null,
   rawLogData: SqlValue | undefined,
+  createdAt: string | null,
   point: EvictionPoint | null,
   krecBucket?: R2BucketLike,
 ): Promise<JsonValue[]> {
@@ -208,9 +260,14 @@ async function assembleSessionLogEntries(
     return entries;
   }
 
-  if (matchId && point.archiveToken && isSafeR2Segment(matchId) && isSafeR2Segment(point.archiveToken) && krecBucket) {
-    const key = `matches/${matchId}/sessions/${point.archiveToken}/${slotName(slot)}.entries.jsonl.gz`;
-    for (const item of await resolveArchivedJsonl(krecBucket, key)) entries.push(item);
+  const preArchive = createdAt !== null && point.archivedAt !== '' && createdAt < point.archivedAt;
+  if (matchId && point.archiveToken && isSafeR2Segment(matchId) && isSafeR2Segment(point.archiveToken)) {
+    if (!krecBucket) {
+      if (preArchive) throw new ArchiveUnreadableError(`archived log missing: archive bucket unavailable`);
+    } else {
+      const key = `matches/${matchId}/sessions/${point.archiveToken}/${slotName(slot)}.entries.jsonl.gz`;
+      for (const item of await resolveArchivedJsonl(krecBucket, key, preArchive)) entries.push(item);
+    }
   }
   if (matchId) {
     for (const ev of await queryEvictionLines(db, matchId, slot, point.archivedAt)) entries.push(ev);
@@ -244,11 +301,12 @@ export async function querySessionLogDetail(
   const matchId = asNullableString(row['match_id']);
   const room = asNullableString(row['room']);
   const slot = asInt(row['slot']);
+  const createdAt = asNullableString(row['created_at']);
   const point = await queryEvictionPoint(db, matchId);
 
   const [context, logData, clientEvents, desyncEvents] = await Promise.all([
     resolveSessionContext(matchId, slot, row['context'], point, krecBucket),
-    assembleSessionLogEntries(db, matchId, slot, row['log_data'], point, krecBucket),
+    assembleSessionLogEntries(db, matchId, slot, row['log_data'], createdAt, point, krecBucket),
     queryClientEventsForSession(db, matchId, room),
     matchId ? queryDesyncEvents(db, matchId, false) : Promise.resolve([]),
   ]);
@@ -284,10 +342,11 @@ export async function querySessionLogExport(
   const id = asInt(row['id']);
   const matchId = asNullableString(row['match_id']);
   const slot = asInt(row['slot']);
+  const createdAt = asNullableString(row['created_at']);
   const point = await queryEvictionPoint(db, matchId);
   const [context, entries] = await Promise.all([
     resolveSessionContext(matchId, slot, row['context'], point, krecBucket),
-    assembleSessionLogEntries(db, matchId, slot, row['log_data'], point, krecBucket),
+    assembleSessionLogEntries(db, matchId, slot, row['log_data'], createdAt, point, krecBucket),
   ]);
 
   const metaLine = JSON.stringify({
