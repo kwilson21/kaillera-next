@@ -374,4 +374,57 @@ describe('Stage 7 training consent & D15 lifecycle gate', () => {
     );
     c5.dispose();
   });
+
+  it('bounds requests with both timeout and disposal when AbortSignal.any or AbortSignal.timeout is missing', async () => {
+    const h = makeHarness();
+    const runPair = async (timeoutMs: number) => {
+      const signals: AbortSignal[] = [];
+      const hangFetch = (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        if (init?.signal) signals.push(init.signal);
+        return new Promise<Response>(() => {});
+      };
+      const cDisp = startInputTrainingConsent({
+        doc: h.doc,
+        noticeVersion: 2,
+        storage: new MemoryStorage(),
+        storageEventTarget: null,
+        requestTimeoutMs: 5_000,
+        randomUuid: () => 'op-d',
+        randomBytes: (n) => new Uint8Array(n).fill(0x33),
+        fetchImpl: hangFetch,
+      });
+      cDisp.applyChoice('share');
+      assert.equal(signals[0]?.aborted, false);
+      cDisp.dispose();
+      assert.equal(signals[0]?.aborted, true);
+
+      const cTime = startInputTrainingConsent({
+        doc: h.doc,
+        noticeVersion: 2,
+        storage: new MemoryStorage(),
+        storageEventTarget: null,
+        requestTimeoutMs: timeoutMs,
+        randomUuid: () => 'op-t',
+        randomBytes: (n) => new Uint8Array(n).fill(0x44),
+        fetchImpl: hangFetch,
+      });
+      cTime.applyChoice('share');
+      assert.equal(signals[1]?.aborted, false);
+      await new Promise((r) => setTimeout(r, timeoutMs + 25));
+      assert.equal(signals[1]?.aborted, true);
+      cTime.dispose();
+    };
+
+    const anyDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+    const timeoutDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
+    try {
+      Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
+      await runPair(20);
+      Object.defineProperty(AbortSignal, 'timeout', { value: undefined, configurable: true, writable: true });
+      await runPair(20);
+    } finally {
+      if (anyDesc) Object.defineProperty(AbortSignal, 'any', anyDesc);
+      if (timeoutDesc) Object.defineProperty(AbortSignal, 'timeout', timeoutDesc);
+    }
+  });
 });

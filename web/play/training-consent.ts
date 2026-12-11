@@ -3,6 +3,7 @@ import { z } from '../../shared/zod-jitless.ts';
 import { KrecRecorder } from './krec-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { setShown } from './shell-binder.ts';
+import { startShellWait } from './shell-waits.ts';
 
 export const TRAINING_CONSENT_STORAGE_KEY = 'kn-training-consent';
 export const TRAINING_CONSENT_PATH = '/api/input-training/consent';
@@ -126,14 +127,38 @@ function decodePreference(raw: string | null): TrainingPreference | null {
   }
 }
 
-function createBoundedSignal(lifecycleSignal: AbortSignal, timeoutMs: number): AbortSignal {
+function createBoundedRequestSignal(lifecycleSignal: AbortSignal, timeoutMs: number) {
   if (typeof AbortSignal.timeout === 'function' && typeof AbortSignal.any === 'function') {
-    return AbortSignal.any([lifecycleSignal, AbortSignal.timeout(timeoutMs)]);
+    return { signal: AbortSignal.any([lifecycleSignal, AbortSignal.timeout(timeoutMs)]), cleanup: () => {} };
   }
+  const ac = new AbortController();
+  const cleanups: Array<() => void> = [];
+  const forward = (src: AbortSignal): void => {
+    if (src.aborted) {
+      ac.abort(src.reason);
+      return;
+    }
+    const onAbort = (): void => ac.abort(src.reason);
+    src.addEventListener('abort', onAbort, { once: true });
+    cleanups.push(() => src.removeEventListener('abort', onAbort));
+  };
+  forward(lifecycleSignal);
   if (typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(timeoutMs);
+    forward(AbortSignal.timeout(timeoutMs));
+  } else {
+    const wait = startShellWait(
+      'site-meta-fetch',
+      () => ac.abort(new DOMException('Request timed out', 'TimeoutError')),
+      timeoutMs,
+    );
+    cleanups.push(() => wait.cancel());
   }
-  return lifecycleSignal;
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      for (const fn of cleanups.splice(0)) fn();
+    },
+  };
 }
 
 /**
@@ -234,17 +259,22 @@ export function startInputTrainingConsent(opts: TrainingConsentOptions): Trainin
     if (!fetchImpl) throw new Error('Fetch unavailable');
     const headers = new Headers({ Authorization: `Bearer ${receipt}` });
     if (body) headers.set('Content-Type', 'application/json');
-    const response = await fetchImpl(path, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : null,
-      signal: createBoundedSignal(lifecycleAbort.signal, timeoutMs),
-    });
-    if (!response.ok) throw new Error(`Input sharing request failed (${response.status})`);
-    if (method !== 'GET') return null;
-    const parsed = RemoteConsentStatusSchema.safeParse(await response.json());
-    if (!parsed.success) throw new Error('Invalid input sharing response');
-    return parsed.data;
+    const { signal, cleanup } = createBoundedRequestSignal(lifecycleAbort.signal, timeoutMs);
+    try {
+      const response = await fetchImpl(path, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : null,
+        signal,
+      });
+      if (!response.ok) throw new Error(`Input sharing request failed (${response.status})`);
+      if (method !== 'GET') return null;
+      const parsed = RemoteConsentStatusSchema.safeParse(await response.json());
+      if (!parsed.success) throw new Error('Invalid input sharing response');
+      return parsed.data;
+    } finally {
+      cleanup();
+    }
   };
 
   const newOperationId = (): string | undefined => {
