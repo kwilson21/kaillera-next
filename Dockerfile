@@ -18,6 +18,7 @@ COPY web/lobby web/lobby
 COPY web/netcode web/netcode
 COPY web/play web/play
 COPY web/site web/site
+COPY web/streaming web/streaming
 COPY web/transport web/transport
 COPY web/workers web/workers
 RUN node scripts/build-web.mjs
