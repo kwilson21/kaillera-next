@@ -168,6 +168,13 @@ uint32_t kn_rb_export_snapshot(
  */
 bool kn_rb_install_snapshot(kn_rb_engine_t *eng, const uint8_t *buf, uint32_t size);
 
+/**
+ * Mid-match paused resync install: installs snapshot, preserves active slot seals
+ * (`sealed_at_frame`), re-seeds neutral delay window `[snapshot_frame .. +delay_frames - 1]`,
+ * and resets page-hash checkpoints without resetting monotonic rollback stats.
+ */
+bool kn_rb_install_resync_snapshot(kn_rb_engine_t *eng, const uint8_t *buf, uint32_t size);
+
 /** Step 1 forward frame (replaying any pending rollback headlessly first). */
 int kn_rb_step(kn_rb_engine_t *eng, kn_input_t local_input);
 

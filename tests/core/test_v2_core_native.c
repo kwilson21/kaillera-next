@@ -56,6 +56,11 @@ static void test_page_hash_budget_and_diff(void) {
 static void test_init_bounds_and_host_link(void) {
   kn_core_vtbl_t host_vtbl = kn_host_create_vtbl();
   assert(host_vtbl.abi_version == KN_CORE_ABI_VERSION);
+  assert(KN_CORE_ABI_VERSION == 3);
+  assert(host_vtbl.set_early_video != NULL && host_vtbl.get_early_video_frames != NULL);
+  host_vtbl.set_early_video(host_vtbl.ctx, true);
+  assert(host_vtbl.get_early_video_frames(host_vtbl.ctx) == 0u);
+  host_vtbl.set_early_video(host_vtbl.ctx, false);
   uint8_t save_in[16] = {0xde, 0xad, 0xbe, 0xef};
   uint8_t save_out[16] = {0};
   assert(host_vtbl.write_session_save(host_vtbl.ctx, save_in, sizeof(save_in)) == 0);
@@ -64,6 +69,11 @@ static void test_init_bounds_and_host_link(void) {
   kn_host_destroy_vtbl(&host_vtbl);
 
   kn_core_vtbl_t nv = kn_null_video_create_vtbl();
+  assert(nv.abi_version == KN_CORE_ABI_VERSION);
+  assert(nv.set_early_video != NULL && nv.get_early_video_frames != NULL);
+  nv.set_early_video(nv.ctx, true);
+  assert(nv.get_early_video_frames(nv.ctx) == 0u);
+  nv.set_early_video(nv.ctx, false);
   kn_rb_engine_t eng;
 
   /* Reject delay > MAX_DELAY (12), reject multiplayer delay=0, accept solo delay=0 & multiplayer delay=12. */
@@ -198,6 +208,11 @@ static int failing_write_cpu(void *ctx, const uint8_t *buf, uint32_t size) {
 
 static void test_codex_core_safety_invariants(void) {
   kn_core_vtbl_t nv = kn_null_video_create_vtbl();
+  assert(nv.abi_version == KN_CORE_ABI_VERSION);
+  assert(nv.set_early_video != NULL && nv.get_early_video_frames != NULL);
+  nv.set_early_video(nv.ctx, true);
+  assert(nv.get_early_video_frames(nv.ctx) == 0u);
+  nv.set_early_video(nv.ctx, false);
   kn_rb_engine_t eng;
 
   /* 1. Reject failed CPU capture (returns 0) before marking slot valid. */
@@ -575,6 +590,171 @@ static void test_classic_lockstep_zero_rollbacks_parity(void) {
   kn_null_video_destroy_vtbl(&nv_b);
 }
 
+static void test_resync_and_issue_677(bool inject_mutant) {
+  kn_core_vtbl_t nv_h = kn_null_video_create_vtbl();
+  kn_core_vtbl_t nv_g = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng_host, eng_guest;
+  assert(kn_rb_init(&eng_host, nv_h, 40, 0, 3, 2, SSB64_SHA, false));
+  assert(kn_rb_init(&eng_guest, nv_g, 40, 1, 3, 2, SSB64_SHA, false));
+
+  /* 3P match: feed slot 2 pre-seal frames [2, 3], seal slot 2 at frame 4, step to frame 6 with late remote input on host. */
+  for (int32_t f = 0; f < 2; f += 1) {
+    kn_rb_feed_input(&eng_host, 2, f + 2, make_input(f, 2));
+    kn_rb_feed_input(&eng_guest, 2, f + 2, make_input(f, 2));
+  }
+  assert(kn_rb_seal_slot(&eng_host, 2, 4));
+  assert(kn_rb_seal_slot(&eng_guest, 2, 4));
+  for (int32_t f = 0; f < 6; f += 1) {
+    kn_input_t p0 = make_input(f, 0);
+    kn_input_t p1 = make_input(f, 1);
+    if (f < 2) kn_rb_feed_input(&eng_host, 1, f + 2, p1);
+    kn_rb_feed_input(&eng_guest, 0, f + 2, make_input(f + 5, 0)); /* force divergence on guest */
+    kn_rb_feed_input(&eng_guest, 1, f + 2, p1);
+    assert(kn_rb_step(&eng_host, p0) == f + 1);
+    assert(kn_rb_step(&eng_guest, p1) == f + 1);
+  }
+
+  /* Trigger pending rollback at frame 3 < current_frame (6) on eng_host -> Issue #677 MUST block snapshot export! */
+  kn_input_t late_p1 = {0x1234u, 77, -55, 0, 0};
+  assert(kn_rb_feed_input(&eng_host, 1, 4, late_p1) == 1);
+  assert(eng_host.pending_rollback_frame == 4 && eng_host.current_frame == 6);
+  assert(kn_rb_export_snapshot(&eng_host, -1, NULL, 0u) == 0u);
+  assert(kn_rb_export_snapshot(&eng_host, 6, NULL, 0u) == 0u);
+
+  if (inject_mutant) {
+    /* Mutant A: bypass #677 by installing un-replayed dirty slot 6 into guest and compare against replayed host. */
+    const kn_ring_slot_t *dirty = &eng_host.ring[6u % KN_RING_SLOTS];
+    int32_t tf[6] = {0, 1, 2, 3, 4, 5}, tv[6] = {-2, -1, 0, 1, 2, 3};
+    assert(kn_rb_admission_install_sf(
+        &eng_guest, 6, dirty->rdram_copy, eng_host.rdram_size, dirty->cpu_copy, dirty->cpu_size,
+        dirty->hidden_words, dirty->hle_copy, dirty->hle_size, tf, tv, 6u,
+        dirty->softfloat_rounding_mode, dirty->softfloat_exception_flags));
+    assert(kn_rb_feed_input(&eng_host, 1, 5, make_input(3, 1)) >= 0);
+    assert(kn_rb_step(&eng_host, make_input(6, 0)) == 7);
+    assert(kn_rb_step(&eng_guest, make_input(6, 0)) == 7);
+    const kn_page_checkpoint_t *ch = kn_rb_sample_confirmed_hash(&eng_host, 7);
+    const kn_page_checkpoint_t *cg = kn_rb_sample_confirmed_hash(&eng_guest, 7);
+    assert(ch != NULL && cg != NULL);
+    if (ch->rdram_hash == cg->rdram_hash && ch->cpu_hash == cg->cpu_hash) {
+      fprintf(stderr, "K4 MUTANT FAILURE: #677 un-replayed snapshot export did NOT diverge!\n");
+      exit(2);
+    }
+    kn_rb_destroy(&eng_host);
+    kn_rb_destroy(&eng_guest);
+    kn_null_video_destroy_vtbl(&nv_h);
+    kn_null_video_destroy_vtbl(&nv_g);
+    return;
+  }
+
+  /* Drain pending rollback via kn_rb_step -> export snapshot now succeeds! */
+  kn_rb_feed_input(&eng_host, 1, 5, make_input(3, 1));
+  kn_rb_feed_input(&eng_host, 1, 6, make_input(4, 1));
+  kn_rb_feed_input(&eng_host, 1, 7, make_input(5, 1));
+  kn_rb_feed_input(&eng_host, 1, 8, make_input(6, 1));
+  assert(kn_rb_step(&eng_host, make_input(6, 0)) == 7);
+  assert(eng_host.pending_rollback_frame == -1);
+
+  /* Advance to frame 10 with clean confirmed state, then export and install paused-resync snapshot on BOTH. */
+  for (int32_t f = 7; f < 10; f += 1) {
+    kn_rb_feed_input(&eng_host, 1, f + 2, make_input(f, 1));
+    assert(kn_rb_step(&eng_host, make_input(f, 0)) == f + 1);
+  }
+  int32_t F = eng_host.current_frame;
+  assert(F == 10);
+  uint32_t snap_sz = kn_rb_export_snapshot(&eng_host, -1, NULL, 0u);
+  assert(snap_sz > 0u);
+  uint8_t *snap = (uint8_t *)calloc(1, snap_sz);
+  assert(snap != NULL);
+  assert(kn_rb_export_snapshot(&eng_host, -1, snap, snap_sz) == snap_sz);
+
+  /* Rejected resync install leaves guest state untouched. */
+  assert(!kn_rb_install_resync_snapshot(&eng_guest, snap, snap_sz - 1u));
+  assert(eng_guest.current_frame == 6 && eng_guest.sealed_at_frame[2] == 4);
+
+  uint32_t host_rb_before = eng_host.rollback_count;
+  assert(kn_rb_install_resync_snapshot(&eng_host, snap, snap_sz));
+  assert(kn_rb_install_resync_snapshot(&eng_guest, snap, snap_sz));
+  free(snap);
+
+  /* Verify seals preserved, delay window [F .. F+delay-1] seeded neutral, rollback stats monotonic, and post-seal feed rejected. */
+  assert(eng_host.rollback_count == host_rb_before);
+  assert(eng_host.current_frame == F && eng_guest.current_frame == F);
+  assert(eng_host.sealed_at_frame[2] == 4 && eng_guest.sealed_at_frame[2] == 4);
+  assert(eng_host.highest_contiguous[0] == F + 1 && eng_host.highest_contiguous[1] == F + 1);
+  assert(eng_guest.highest_contiguous[0] == F + 1 && eng_guest.highest_contiguous[1] == F + 1);
+  kn_input_t post_seal = {0x4000u, 80, -40, 0, 0};
+  assert(kn_rb_feed_input(&eng_guest, 2, F + 2, post_seal) == 0);
+  assert(eng_guest.input_frame_tag[2][(F + 2) % KN_INPUT_RING_SIZE] == -1);
+
+  /* Step 120 frames forward on BOTH -> bit-identical RDRAM + CPU hashes! */
+  for (int32_t f = F; f < F + 120; f += 1) {
+    kn_input_t p0 = make_input(f, 0);
+    kn_input_t p1 = make_input(f, 1);
+    kn_rb_feed_input(&eng_host, 1, f + 2, p1);
+    kn_rb_feed_input(&eng_guest, 0, f + 2, p0);
+    kn_rb_feed_input(&eng_guest, 2, f + 2, post_seal); /* must be ignored due to preserved seal */
+    assert(kn_rb_step(&eng_host, p0) == f + 1);
+    assert(kn_rb_step(&eng_guest, p1) == f + 1);
+  }
+  const kn_page_checkpoint_t *ch = kn_rb_sample_confirmed_hash(&eng_host, F + 118);
+  const kn_page_checkpoint_t *cg = kn_rb_sample_confirmed_hash(&eng_guest, F + 118);
+  assert(ch != NULL && cg != NULL);
+  assert(ch->rdram_hash == cg->rdram_hash && ch->cpu_hash == cg->cpu_hash);
+  assert(kn_page_hash_first_diff(ch, cg) == -1);
+
+  kn_rb_destroy(&eng_host);
+  kn_rb_destroy(&eng_guest);
+  kn_null_video_destroy_vtbl(&nv_h);
+  kn_null_video_destroy_vtbl(&nv_g);
+}
+
+static void test_resync_seal_wipe_mutant(void) {
+  /* Mutant B: wiping sealed_at_frame across resync allows post-seal input -> MUST diverge! */
+  kn_core_vtbl_t nv_h = kn_null_video_create_vtbl(), nv_g = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng_host, eng_guest;
+  assert(kn_rb_init(&eng_host, nv_h, 41, 0, 3, 2, SSB64_SHA, false));
+  assert(kn_rb_init(&eng_guest, nv_g, 41, 1, 3, 2, SSB64_SHA, false));
+  for (int32_t f = 0; f < 2; f += 1) {
+    kn_rb_feed_input(&eng_host, 2, f + 2, make_input(f, 2));
+    kn_rb_feed_input(&eng_guest, 2, f + 2, make_input(f, 2));
+  }
+  assert(kn_rb_seal_slot(&eng_host, 2, 4) && kn_rb_seal_slot(&eng_guest, 2, 4));
+  for (int32_t f = 0; f < 6; f += 1) {
+    kn_rb_feed_input(&eng_host, 1, f + 2, make_input(f, 1));
+    kn_rb_feed_input(&eng_guest, 0, f + 2, make_input(f, 0));
+    assert(kn_rb_step(&eng_host, make_input(f, 0)) == f + 1);
+    assert(kn_rb_step(&eng_guest, make_input(f, 1)) == f + 1);
+  }
+  uint32_t sz = kn_rb_export_snapshot(&eng_host, -1, NULL, 0u);
+  uint8_t *snap = (uint8_t *)calloc(1, sz);
+  assert(snap != NULL && kn_rb_export_snapshot(&eng_host, -1, snap, sz) == sz);
+  assert(kn_rb_install_resync_snapshot(&eng_host, snap, sz) && kn_rb_install_resync_snapshot(&eng_guest, snap, sz));
+  free(snap);
+
+  eng_guest.sealed_at_frame[2] = -1; /* inject seal-wipe mutant */
+  kn_input_t post_seal = {0x4000u, 80, -40, 0, 0};
+  kn_rb_feed_input(&eng_guest, 2, 6, post_seal);
+  kn_rb_feed_input(&eng_guest, 2, 7, post_seal);
+  for (int32_t f = 6; f < 16; f += 1) {
+    kn_rb_feed_input(&eng_host, 1, f + 2, make_input(f, 1));
+    kn_rb_feed_input(&eng_guest, 0, f + 2, make_input(f, 0));
+    kn_rb_feed_input(&eng_guest, 2, f + 2, post_seal);
+    assert(kn_rb_step(&eng_host, make_input(f, 0)) == f + 1);
+    assert(kn_rb_step(&eng_guest, make_input(f, 1)) == f + 1);
+  }
+  const kn_page_checkpoint_t *ch = kn_rb_sample_confirmed_hash(&eng_host, 14);
+  const kn_page_checkpoint_t *cg = kn_rb_sample_confirmed_hash(&eng_guest, 14);
+  assert(ch != NULL && cg != NULL);
+  if (ch->rdram_hash == cg->rdram_hash && ch->cpu_hash == cg->cpu_hash) {
+    fprintf(stderr, "K4 MUTANT FAILURE: seal-wipe after resync was NOT detected!\n");
+    exit(2);
+  }
+  kn_rb_destroy(&eng_host);
+  kn_rb_destroy(&eng_guest);
+  kn_null_video_destroy_vtbl(&nv_h);
+  kn_null_video_destroy_vtbl(&nv_g);
+}
+
 int main(int argc, char **argv) {
   bool mutant = (argc > 1 && strcmp(argv[1], "--mutant") == 0);
   test_page_hash_budget_and_diff();
@@ -585,6 +765,8 @@ int main(int argc, char **argv) {
   test_departed_slot_seals(mutant);
   test_snapshot_export_install_and_softfloat();
   test_classic_lockstep_zero_rollbacks_parity();
+  test_resync_and_issue_677(mutant);
+  if (mutant) test_resync_seal_wipe_mutant();
   printf("C11 v2 core native verification passed (mutant=%s).\n", mutant ? "true" : "false");
   return 0;
 }

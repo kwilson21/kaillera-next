@@ -21,6 +21,7 @@ typedef struct {
   kn_input_t inputs[KN_MAX_PLAYERS];
   bool fb_rdram_copy;
   bool headless;
+  bool early_video_enabled;
   uint32_t frame;
   uint8_t sf_rounding_mode;
   uint8_t sf_exception_flags;
@@ -135,6 +136,16 @@ static void nv_set_headless(void *raw_ctx, bool headless) {
   if (ctx) ctx->headless = headless;
 }
 
+static void nv_set_early_video(void *raw_ctx, bool enabled) {
+  kn_null_video_ctx_t *ctx = (kn_null_video_ctx_t *)raw_ctx;
+  if (ctx) ctx->early_video_enabled = enabled;
+}
+
+static uint32_t nv_get_early_video_frames(void *raw_ctx) {
+  (void)raw_ctx;
+  return 0u;
+}
+
 kn_core_vtbl_t kn_null_video_create_vtbl(void) {
   kn_null_video_ctx_t *ctx = (kn_null_video_ctx_t *)calloc(1, sizeof(kn_null_video_ctx_t));
   ctx->rdram = (uint8_t *)calloc(1, NULL_VIDEO_RDRAM_BYTES);
@@ -159,6 +170,8 @@ kn_core_vtbl_t kn_null_video_create_vtbl(void) {
       .set_headless = nv_set_headless,
       .read_session_save = NULL,
       .write_session_save = NULL,
+      .set_early_video = nv_set_early_video,
+      .get_early_video_frames = nv_get_early_video_frames,
   };
   return vtbl;
 }

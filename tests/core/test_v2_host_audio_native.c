@@ -48,6 +48,9 @@ extern uint32_t kn_host_rb_get_rollbacks(void);
 extern uint32_t kn_host_rb_get_replay_frames(void);
 extern uint32_t kn_host_rb_export_snapshot(int32_t target_frame, uint8_t *out_buf, uint32_t max_size);
 extern int kn_host_rb_install_snapshot(const uint8_t *buf, uint32_t size);
+extern int kn_host_rb_install_resync_snapshot(const uint8_t *buf, uint32_t size);
+extern void kn_host_set_early_video(int enabled);
+extern uint32_t kn_host_get_early_video_frames(void);
 extern uint32_t kn_host_read_session_save(uint8_t *buf, uint32_t max_size);
 extern int kn_host_write_session_save(const uint8_t *buf, uint32_t size);
 extern void kn_host_rb_destroy(void);
@@ -98,6 +101,7 @@ static kn_input_t g_inputs[KN_MAX_PLAYERS];
 static uint32_t g_frame = 0u;
 static bool g_inited = false;
 static bool g_loaded = false;
+static retro_environment_t g_env_cb = NULL;
 static retro_audio_sample_t g_audio_cb = NULL;
 static retro_audio_sample_batch_t g_audio_batch_cb = NULL;
 
@@ -109,7 +113,7 @@ static int g_run_depth[MAX_LOGGED_RUNS];
 static int16_t pcm_l(uint32_t seq) { return (int16_t)(1000 + (int32_t)seq); }
 static int16_t pcm_r(uint32_t seq) { return (int16_t)(-2000 - (int32_t)seq); }
 
-void retro_set_environment(retro_environment_t cb) { (void)cb; }
+void retro_set_environment(retro_environment_t cb) { g_env_cb = cb; }
 void retro_set_video_refresh(retro_video_refresh_t cb) { (void)cb; }
 void retro_set_audio_sample(retro_audio_sample_t cb) { g_audio_cb = cb; }
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { g_audio_batch_cb = cb; }
@@ -339,8 +343,12 @@ static void test_rollback_engine_replays_are_not_buffered(void) {
   CHECK(snap_buf != NULL, "calloc snapshot failed");
   CHECK(kn_host_rb_export_snapshot(-1, snap_buf, snap_sz) == snap_sz, "kn_host_rb_export_snapshot write failed");
   CHECK(kn_host_rb_install_snapshot(snap_buf, snap_sz) == 0, "kn_host_rb_install_snapshot failed");
+  CHECK(kn_host_rb_install_resync_snapshot(snap_buf, snap_sz) == 0, "kn_host_rb_install_resync_snapshot failed");
   CHECK(kn_host_rb_install_snapshot(snap_buf, snap_sz - 1u) < 0, "truncated snapshot must fail");
   free(snap_buf);
+  kn_host_set_early_video(1);
+  CHECK(kn_host_get_early_video_frames() == 0u, "native early_video_frames must be 0");
+  kn_host_set_early_video(0);
 
   kn_host_rb_destroy();
 }
@@ -408,6 +416,26 @@ static void test_bridge_neural_toggle_and_weights(void) {
   CHECK(kn_host_rb_set_neural_enabled(1) == -1, "set_neural_enabled after destroy must return -1");
 }
 
+static void test_early_video_variable_update(void) {
+  CHECK(g_env_cb != NULL, "g_env_cb not registered");
+  bool dirty = true;
+  /* Drain any prior update flag set by earlier tests before checking toggle behavior. */
+  CHECK(g_env_cb(17u, &dirty), "GET_VARIABLE_UPDATE failed");
+  dirty = true;
+  CHECK(g_env_cb(17u, &dirty) && !dirty, "initial variable update must be clean");
+  kn_host_set_early_video(1);
+  CHECK(g_env_cb(17u, &dirty) && dirty, "set_early_video(1) must mark variable update dirty");
+  CHECK(g_env_cb(17u, &dirty) && !dirty, "GET_VARIABLE_UPDATE must clear dirty bit");
+  struct { const char *key; const char *value; } var = {"mupen64plus-EarlyVideoPresentation", NULL};
+  CHECK(g_env_cb(15u, &var) && var.value != NULL && strcmp(var.value, "True") == 0,
+        "EarlyVideoPresentation must read True after runtime toggle");
+  kn_host_set_early_video(0);
+  CHECK(g_env_cb(17u, &dirty) && dirty, "set_early_video(0) must mark variable update dirty");
+  var.value = NULL;
+  CHECK(g_env_cb(15u, &var) && var.value != NULL && strcmp(var.value, "False") == 0,
+        "EarlyVideoPresentation must read False after runtime toggle");
+}
+
 int main(void) {
   test_session_save_pre_load_and_post_load();
 
@@ -420,6 +448,7 @@ int main(void) {
   test_replay_steps_are_counted_but_not_buffered();
   test_rollback_engine_replays_are_not_buffered();
   test_bridge_neural_toggle_and_weights();
+  test_early_video_variable_update();
 
   kn_host_deinit();
   printf("C11 v2 host audio native verification passed (forward PCM buffered, replay PCM counted but not buffered).\n");
