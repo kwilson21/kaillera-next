@@ -106,7 +106,9 @@ export class EngineSession {
     }
     this.abortedAttemptId = null;
     const streamingNonHost =
-      view.mode === 'streaming' && (view.matchHostSlot === null || this.opts.getLocalSlot() !== view.matchHostSlot);
+      Boolean(this.opts.onStreamingGuest) &&
+      view.mode === 'streaming' &&
+      (view.matchHostSlot === null || this.opts.getLocalSlot() !== view.matchHostSlot);
     if ((this.loadedRom || streamingNonHost) && (engine === null || view.attemptId > engine)) {
       void this.guarded(this.boot());
       return;
@@ -208,6 +210,7 @@ export class EngineSession {
       soloRequested: this.opts.soloRequested,
       localSlot: this.opts.getLocalSlot(),
       frozenMask: view ? this.masks.get(view.attemptId) : undefined,
+      streamingGuestEnabled: Boolean(this.opts.onStreamingGuest),
     });
     if (plan.kind === 'boot' && !rom) return;
     // Never simulate a different game than the room's attempt: refuse, say which ROM is expected, and let the next

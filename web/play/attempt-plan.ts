@@ -101,17 +101,20 @@ export interface PlanInput {
   readonly localSlot: number | null;
   /** Mask frozen by `AttemptMaskRegistry` for `view.attemptId`, if any. */
   readonly frozenMask: number | undefined;
+  /** True only when the caller wires an `onStreamingGuest` viewer consumer (gates D1b routing). */
+  readonly streamingGuestEnabled?: boolean | undefined;
 }
 
 /**
  * Decides what to boot. Outside a playing attempt (or with `?solo=1`) the engine boots as a local solo
  * session (attemptId 0, slot 0, delay 0). Inside a playing attempt:
- * - In `streaming` mode, ONLY `view.matchHostSlot` boots WASM; non-host seated players return `'stream-guest'`,
- *   and clients without a seat in the frozen mask return `'spectate'`.
- * - In `rollback`/`lockstep` modes, seated clients boot with the attempt's frozen mask, and others return `'spectate'`.
+ * - In `streaming` mode with `streamingGuestEnabled: true`, ONLY `view.matchHostSlot` boots WASM (preserving
+ *   all attempt controller slots in `activeSlotMask` at `delayFrames: 0`); non-host seated players return
+ *   `'stream-guest'`, and clients without a seat in the frozen mask (or `matchHostSlot === null`) return `'spectate'`.
+ * - Otherwise seated clients boot rollback/lockstep with the attempt's frozen mask, and others return `'spectate'`.
  */
 export function planEngineBoot(input: PlanInput): EngineBootPlan | EngineStreamGuestPlan | EngineSpectatePlan {
-  const { view, soloRequested, localSlot, frozenMask } = input;
+  const { view, soloRequested, localSlot, frozenMask, streamingGuestEnabled } = input;
   if (soloRequested || !view || view.state !== 'playing' || view.attemptId < 1) {
     return { kind: 'boot', attemptId: 0, localSlot: 0, activeSlotMask: 1, delayFrames: 0, mode: 'rollback' };
   }
@@ -119,7 +122,7 @@ export function planEngineBoot(input: PlanInput): EngineBootPlan | EngineStreamG
   if (localSlot === null || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0) {
     return { kind: 'spectate', attemptId: view.attemptId };
   }
-  if (view.mode === 'streaming') {
+  if (view.mode === 'streaming' && streamingGuestEnabled === true) {
     if (view.matchHostSlot === null) {
       return { kind: 'spectate', attemptId: view.attemptId };
     }
@@ -135,7 +138,7 @@ export function planEngineBoot(input: PlanInput): EngineBootPlan | EngineStreamG
       kind: 'boot',
       attemptId: view.attemptId,
       localSlot,
-      activeSlotMask: 1 << localSlot,
+      activeSlotMask: mask,
       delayFrames: 0,
       mode: 'rollback',
     };

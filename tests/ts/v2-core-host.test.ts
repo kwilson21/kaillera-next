@@ -709,22 +709,55 @@ describe('attempt slot masks (frozen per attemptId, not "highest connected slot 
       mode: 'lockstep',
     });
     const streaming = roomView({ attemptId: 2, pids: ['a', 'b'], mode: 'streaming' });
-    assert.deepEqual(planEngineBoot({ view: streaming, soloRequested: false, localSlot: 0, frozenMask: undefined }), {
+    assert.deepEqual(
+      planEngineBoot({
+        view: streaming,
+        soloRequested: false,
+        localSlot: 0,
+        frozenMask: undefined,
+        streamingGuestEnabled: true,
+      }),
+      {
+        kind: 'boot',
+        attemptId: 2,
+        localSlot: 0,
+        activeSlotMask: 0b11,
+        delayFrames: 0,
+        mode: 'rollback',
+      },
+    );
+    assert.deepEqual(
+      planEngineBoot({
+        view: streaming,
+        soloRequested: false,
+        localSlot: 1,
+        frozenMask: undefined,
+        streamingGuestEnabled: true,
+      }),
+      {
+        kind: 'stream-guest',
+        attemptId: 2,
+        localSlot: 1,
+        hostSlot: 0,
+      },
+    );
+    // Without streamingGuestEnabled (production live-emulator before Wave D2), falls back to legacy rollback boot.
+    assert.deepEqual(planEngineBoot({ view: streaming, soloRequested: false, localSlot: 1, frozenMask: undefined }), {
       kind: 'boot',
       attemptId: 2,
-      localSlot: 0,
-      activeSlotMask: 1,
-      delayFrames: 0,
+      localSlot: 1,
+      activeSlotMask: 0b11,
+      delayFrames: 2,
       mode: 'rollback',
     });
-    assert.deepEqual(planEngineBoot({ view: streaming, soloRequested: false, localSlot: 1, frozenMask: undefined }), {
-      kind: 'stream-guest',
-      attemptId: 2,
-      localSlot: 1,
-      hostSlot: 0,
-    });
     assert.deepEqual(
-      planEngineBoot({ view: streaming, soloRequested: false, localSlot: null, frozenMask: undefined }),
+      planEngineBoot({
+        view: streaming,
+        soloRequested: false,
+        localSlot: null,
+        frozenMask: undefined,
+        streamingGuestEnabled: true,
+      }),
       {
         kind: 'spectate',
         attemptId: 2,
@@ -797,30 +830,39 @@ function rom(name = 'Smash.z64'): LoadedRomRecord {
   return { sha256: SHA, name, sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array([1, 2, 3, 4]) };
 }
 
-function makeSession(opts: { soloRequested?: boolean; localSlot?: number | null } = {}) {
+function makeSession(
+  opts: { soloRequested?: boolean; localSlot?: number | null; enableStreamingGuest?: boolean } = {},
+) {
   const host = new RecordingHost();
   const notes: string[] = [];
   const state = { localSlot: opts.localSlot === undefined ? 0 : opts.localSlot };
-  const session = new EngineSession({
+  const baseOpts = {
     host,
     inputSab: new SharedArrayBuffer(16),
     audioSab: new SharedArrayBuffer(16),
     soloRequested: opts.soloRequested ?? false,
     getLocalSlot: () => state.localSlot,
     ensureAudioStarted: async () => 44100,
-    onSpectating: (attemptId) => {
+    onSpectating: (attemptId: number) => {
       notes.push(`spectating:${attemptId}`);
     },
-    onStreamingGuest: (attemptId, localSlot, hostSlot) => {
-      notes.push(`stream-guest:${attemptId}:${localSlot}:${hostSlot}`);
-    },
-    onBootFailed: (message) => {
+    onBootFailed: (message: string) => {
       notes.push(`failed:${message}`);
     },
     onTornDown: () => {
       notes.push('torn-down');
     },
-  });
+  };
+  const session = new EngineSession(
+    opts.enableStreamingGuest === false
+      ? baseOpts
+      : {
+          ...baseOpts,
+          onStreamingGuest: (attemptId, localSlot, hostSlot) => {
+            notes.push(`stream-guest:${attemptId}:${localSlot}:${hostSlot}`);
+          },
+        },
+  );
   return { host, notes, session, state };
 }
 
@@ -1264,15 +1306,24 @@ describe('EngineSession ROM identity guard (a client never simulates a different
     await guest.session.setRom(rom());
     assert.equal(guest.host.boots.length, 0);
 
-    // Streaming host boots in rollback mode with delay 0 and only its own slot in activeSlotMask.
+    // Streaming host boots in rollback mode with delay 0 and ALL attempt controller slots in activeSlotMask.
     const hostPlayer = makeSession({ localSlot: 0 });
     await hostPlayer.session.setRom(rom());
     hostPlayer.session.applyRoomView(roomView({ attemptId: 7, pids: ['a', 'b'], mode: 'streaming' }));
     await settle();
     const hostBoot = hostPlayer.host.boots.at(-1);
     assert.equal(hostBoot?.attemptId, 7);
-    assert.equal(hostBoot?.activeSlotMask, 1);
+    assert.equal(hostBoot?.activeSlotMask, 0b11);
     assert.equal(hostBoot?.delayFrames, 0);
     assert.equal(hostBoot?.mode, 'rollback');
+
+    // Without onStreamingGuest consumer wired, EngineSession gates stream-guest routing safely.
+    const unconsumed = makeSession({ localSlot: 1, enableStreamingGuest: false });
+    await unconsumed.session.setRom(rom());
+    unconsumed.session.applyRoomView(roomView({ attemptId: 8, pids: ['a', 'b'], mode: 'streaming' }));
+    await settle();
+    assert.equal(unconsumed.host.boots.length, 2);
+    assert.equal(unconsumed.host.boots.at(-1)?.attemptId, 8);
+    assert.deepEqual(unconsumed.notes, []);
   });
 });
