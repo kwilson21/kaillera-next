@@ -82,11 +82,10 @@ describe('C-HEADERS-COOP-COEP-CSP (D3, D17 run_worker_first isolation & strict C
       assert.equal(res.status, 200);
       assert.equal(res.headers.get('cross-origin-embedder-policy'), null, `${fullPath} must NOT set COEP`);
       assert.equal(res.headers.get('cross-origin-opener-policy'), null, `${fullPath} must NOT set COOP`);
-      assert.equal(
-        res.headers.get('content-security-policy'),
-        LANDING_PAGE_CSP,
-        `${fullPath} must emit LANDING_PAGE_CSP`,
-      );
+      const csp = res.headers.get('content-security-policy');
+      assert.equal(csp, LANDING_PAGE_CSP, `${fullPath} must emit LANDING_PAGE_CSP`);
+      assert.equal(csp?.includes("'unsafe-inline'"), false, `${fullPath} CSP must forbid unsafe-inline`);
+      assert.equal(csp?.includes("'unsafe-eval'"), false, `${fullPath} CSP must forbid unsafe-eval`);
       assert.equal(res.headers.get('cache-control'), 'no-store');
     }
   });

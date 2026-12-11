@@ -440,9 +440,13 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       return c.json({ error: 'Not found' }, 404);
     const url = new URL(c.req.url);
     const original = url.pathname;
-    if (url.pathname === '/') url.pathname = '/lobby/lobby-v2.html';
+    if (url.pathname === '/' || url.pathname === '/index.html') url.pathname = '/landing/landing-v2.html';
     else if (url.pathname === '/privacy' || url.pathname === '/privacy/') url.pathname = '/privacy.html';
     else if (url.pathname === '/join' || url.pathname === '/join/') url.pathname = '/join.html';
+    else if (url.pathname === '/play' || url.pathname === '/play/' || url.pathname === '/play.html')
+      url.pathname = '/play/play-v2.html';
+    else if (url.pathname === '/demo' || url.pathname === '/demo/' || url.pathname === '/demo.html')
+      url.pathname = '/demo/lab.html';
     return deps.assetsFetcher(url.pathname !== original ? new Request(url.toString(), c.req.raw) : c.req.raw);
   });
 
