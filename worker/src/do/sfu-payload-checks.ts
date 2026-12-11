@@ -1,4 +1,5 @@
-import { CF_SESSION_ID_REGEX } from './room-do-storage.ts';
+import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
+import { CF_SESSION_ID_REGEX, type EvictedSfuSession, type SfuSessionRecord } from './room-do-storage.ts';
 
 const CF_SCOPED_SESSION_PATH_REGEX =
   /^sessions\/([A-Za-z0-9_-]{4,128})\/(?:datachannels\/(?:new|establish)|tracks\/new|renegotiate)$/;
@@ -214,4 +215,127 @@ export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpV
     return { ok: false, reason: 'Spectators cannot negotiate send-capable or undirected SDP' };
   }
   return { ok: true, reason: null };
+}
+
+const MAX_MIDS_PER_SESSION = 32;
+const MIDS_DDL = `CREATE TABLE IF NOT EXISTS sfu_session_mids (session_id TEXT PRIMARY KEY, mids_json TEXT NOT NULL)`;
+
+function parseMidsJson(raw: SqlValue | undefined): string[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim().length > 0 && item.length <= 64) out.push(item.trim());
+      if (out.length >= MAX_MIDS_PER_SESSION) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function hasSqlTable(sql: PortableSqlStorage, table: string): boolean {
+  return sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).toArray().length > 0;
+}
+
+export function rowToSessionRecord(row: SqlRow): SfuSessionRecord | null {
+  if (
+    typeof row.session_id !== 'string' ||
+    typeof row.slot !== 'number' ||
+    typeof row.pid !== 'string' ||
+    typeof row.seat_generation !== 'number' ||
+    typeof row.attempt_id !== 'number' ||
+    typeof row.created_at_ms !== 'number'
+  )
+    return null;
+  return {
+    sessionId: row.session_id,
+    slot: row.slot,
+    pid: row.pid,
+    seatGeneration: row.seat_generation,
+    attemptId: row.attempt_id,
+    createdAtMs: row.created_at_ms,
+  };
+}
+
+export function loadSfuSessionsSql(sql: PortableSqlStorage): Map<string, SfuSessionRecord> {
+  const out = new Map<string, SfuSessionRecord>();
+  if (!hasSqlTable(sql, 'sfu_sessions')) return out;
+  for (const row of sql
+    .exec(`SELECT session_id, slot, pid, seat_generation, attempt_id, created_at_ms FROM sfu_sessions`)
+    .toArray()) {
+    const rec = rowToSessionRecord(row);
+    if (rec) out.set(rec.sessionId, rec);
+  }
+  return out;
+}
+
+export function loadSfuSessionMidsSql(sql: PortableSqlStorage): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (!hasSqlTable(sql, 'sfu_session_mids')) return out;
+  for (const row of sql.exec(`SELECT session_id, mids_json FROM sfu_session_mids`).toArray()) {
+    if (typeof row.session_id !== 'string') continue;
+    const mids = parseMidsJson(row.mids_json);
+    if (mids.length > 0) out.set(row.session_id, mids);
+  }
+  return out;
+}
+
+export function saveSfuSessionMidsSql(
+  sessionMids: Map<string, string[]>,
+  sql: PortableSqlStorage | null,
+  sessionId: string,
+  newMids: readonly string[],
+): void {
+  const merged = new Set<string>(sessionMids.get(sessionId) ?? []);
+  for (const raw of newMids) {
+    if (merged.size >= MAX_MIDS_PER_SESSION) break;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && trimmed.length <= 64) merged.add(trimmed);
+  }
+  if (merged.size === 0) return;
+  const list = [...merged];
+  sessionMids.set(sessionId, list);
+  if (!sql) return;
+  sql.exec(MIDS_DDL);
+  sql.exec(
+    `INSERT INTO sfu_session_mids (session_id, mids_json) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET mids_json = excluded.mids_json`,
+    sessionId,
+    JSON.stringify(list),
+  );
+}
+
+export function consumeSfuSessionMids(
+  sessionIds: Iterable<string>,
+  sessionMids: Map<string, string[]> | undefined,
+  sql: PortableSqlStorage | null,
+): EvictedSfuSession[] {
+  const hasMidsTable = sql !== null && hasSqlTable(sql, 'sfu_session_mids');
+  const out: EvictedSfuSession[] = [];
+  for (const sessionId of sessionIds) {
+    const merged = new Set<string>(sessionMids?.get(sessionId) ?? []);
+    sessionMids?.delete(sessionId);
+    if (sql && hasMidsTable) {
+      const row = sql.exec(`SELECT mids_json FROM sfu_session_mids WHERE session_id = ?`, sessionId).toArray()[0];
+      if (row) for (const m of parseMidsJson(row.mids_json)) merged.add(m);
+      sql.exec(`DELETE FROM sfu_session_mids WHERE session_id = ?`, sessionId);
+    }
+    out.push({ sessionId, mids: [...merged] });
+  }
+  return out;
+}
+
+export function collectAllSfuSessionIdsFromMids(
+  sessionMids: Map<string, string[]> | undefined,
+  sql: PortableSqlStorage | null,
+  into: Set<string>,
+): void {
+  if (sessionMids) for (const sid of sessionMids.keys()) into.add(sid);
+  if (sql && hasSqlTable(sql, 'sfu_session_mids')) {
+    for (const row of sql.exec(`SELECT session_id FROM sfu_session_mids`).toArray()) {
+      if (typeof row.session_id === 'string') into.add(row.session_id);
+    }
+  }
 }

@@ -1,7 +1,10 @@
 import type { RoomView, SfuPeer } from '../../../shared/protocol/room-schemas.ts';
 import type { RoomDomain } from '../domain/room-state.ts';
-import type { PortableSqlStorage, SqlRow } from './do-schema.ts';
+import type { PortableSqlStorage } from './do-schema.ts';
 import {
+  type EvictedSfuSession,
+  type RecordSfuSessionMidsInput,
+  type RecordSfuSessionMidsResult,
   type RegisterSfuSessionInput,
   type RegisterSfuSessionResult,
   type SfuSessionRecord,
@@ -10,10 +13,19 @@ import {
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
 } from './room-do-storage.ts';
+import {
+  collectAllSfuSessionIdsFromMids,
+  consumeSfuSessionMids,
+  hasSqlTable,
+  rowToSessionRecord,
+  saveSfuSessionMidsSql,
+} from './sfu-payload-checks.ts';
 export {
   extractCfSessionId,
   extractRemoteCfSessionIds,
   extractRemoteTrackChecks,
+  loadSfuSessionMidsSql,
+  loadSfuSessionsSql,
   parseCfSessionIdFromResponse,
   validateSpectatorRenegotiateSdp,
   type ExtractedRemoteSessions,
@@ -30,43 +42,18 @@ export const SFU_PROXY_WINDOW_MS = 30_000;
 export const MAX_SFU_RATE_LOG_KEYS = 512;
 const CREDENTIAL_RATE_KEY_OFFSET = 100;
 export type { RegisterSfuSessionResult };
-export type SfuSessionsEvictedHook = (sessionIds: readonly string[]) => void | Promise<void>;
+export type SfuSessionsEvictedHook = (sessions: readonly EvictedSfuSession[]) => void | Promise<void>;
 
 export function notifyEvictedSfuSessions(
   onEvicted: SfuSessionsEvictedHook | null | undefined,
-  sessionIds: readonly string[],
+  sessions: readonly EvictedSfuSession[],
 ): void {
-  if (!onEvicted || sessionIds.length === 0) return;
+  if (!onEvicted || sessions.length === 0) return;
   try {
-    void Promise.resolve(onEvicted(sessionIds)).catch(() => {});
+    void Promise.resolve(onEvicted(sessions)).catch(() => {});
   } catch {
     // Best-effort upstream cleanup must never disrupt RoomDO state transitions.
   }
-}
-
-function rowToSessionRecord(row: SqlRow): SfuSessionRecord | null {
-  if (
-    typeof row.session_id !== 'string' ||
-    typeof row.slot !== 'number' ||
-    typeof row.pid !== 'string' ||
-    typeof row.seat_generation !== 'number' ||
-    typeof row.attempt_id !== 'number' ||
-    typeof row.created_at_ms !== 'number'
-  ) {
-    return null;
-  }
-  return {
-    sessionId: row.session_id,
-    slot: row.slot,
-    pid: row.pid,
-    seatGeneration: row.seat_generation,
-    attemptId: row.attempt_id,
-    createdAtMs: row.created_at_ms,
-  };
-}
-
-function hasSfuSessionsTable(sql: PortableSqlStorage): boolean {
-  return sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sfu_sessions'`).toArray().length > 0;
 }
 
 export interface SfuRateLimitResult {
@@ -206,6 +193,7 @@ export function registerSfuSession(
   sql: PortableSqlStorage | null,
   input: RegisterSfuSessionInput,
   nowMs: number,
+  sessionMids?: Map<string, string[]>,
   onEvicted?: SfuSessionsEvictedHook | null,
 ): RegisterSfuSessionResult {
   if (!isValidSessionScope(input.slot, input.seatGeneration)) {
@@ -232,7 +220,7 @@ export function registerSfuSession(
       sessions.delete(sid);
     }
   }
-  if (sql && hasSfuSessionsTable(sql)) {
+  if (sql && hasSqlTable(sql, 'sfu_sessions')) {
     const rows =
       input.slot < 0
         ? sql
@@ -245,10 +233,14 @@ export function registerSfuSession(
         : sql
             .exec(`SELECT session_id FROM sfu_sessions WHERE slot = ? AND session_id != ?`, input.slot, input.sessionId)
             .toArray();
-    for (const row of rows) if (typeof row.session_id === 'string') evicted.add(row.session_id);
-    if (input.slot < 0)
+    for (const row of rows) {
+      if (typeof row.session_id === 'string') evicted.add(row.session_id);
+    }
+    if (input.slot < 0) {
       sql.exec(`DELETE FROM sfu_sessions WHERE slot < 0 AND pid = ? AND session_id != ?`, input.pid, input.sessionId);
-    else sql.exec(`DELETE FROM sfu_sessions WHERE slot = ? AND session_id != ?`, input.slot, input.sessionId);
+    } else {
+      sql.exec(`DELETE FROM sfu_sessions WHERE slot = ? AND session_id != ?`, input.slot, input.sessionId);
+    }
   }
 
   const record: SfuSessionRecord = { ...input, createdAtMs: nowMs };
@@ -257,7 +249,7 @@ export function registerSfuSession(
   const windowLog = (rateLog.get(key) ?? []).filter((ts) => nowMs - ts < SFU_SESSION_WINDOW_MS);
   windowLog.push(nowMs);
   touchRateLog(rateLog, key, windowLog, nowMs);
-  if (sql && hasSfuSessionsTable(sql)) {
+  if (sql && hasSqlTable(sql, 'sfu_sessions')) {
     sql.exec(
       `INSERT INTO sfu_sessions (session_id, slot, pid, seat_generation, attempt_id, created_at_ms)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -272,10 +264,10 @@ export function registerSfuSession(
       record.createdAtMs,
     );
   }
-  const evictedSessionIds = [...evicted];
-  notifyEvictedSfuSessions(onEvicted, evictedSessionIds);
-  return evictedSessionIds.length > 0
-    ? { ok: true, changed: true, rateLimited: false, evictedSessionIds }
+  const evictedSessions = consumeSfuSessionMids(evicted, sessionMids, sql);
+  notifyEvictedSfuSessions(onEvicted, evictedSessions);
+  return evictedSessions.length > 0
+    ? { ok: true, changed: true, rateLimited: false, evictedSessions }
     : { ok: true, changed: true, rateLimited: false };
 }
 
@@ -308,7 +300,7 @@ function lookupSfuSession(
   sessionId: string,
 ): SfuSessionRecord | null {
   let record = sessions.get(sessionId) ?? null;
-  if (!record && sql && hasSfuSessionsTable(sql)) {
+  if (!record && sql && hasSqlTable(sql, 'sfu_sessions')) {
     const row = sql
       .exec(
         `SELECT session_id, slot, pid, seat_generation, attempt_id, created_at_ms FROM sfu_sessions WHERE session_id = ?`,
@@ -370,16 +362,22 @@ export function verifySfuSessionOwner(
   return { ok: true, reason: null };
 }
 
-export function loadSfuSessionsSql(sql: PortableSqlStorage): Map<string, SfuSessionRecord> {
-  const out = new Map<string, SfuSessionRecord>();
-  if (!hasSfuSessionsTable(sql)) return out;
-  for (const row of sql
-    .exec(`SELECT session_id, slot, pid, seat_generation, attempt_id, created_at_ms FROM sfu_sessions`)
-    .toArray()) {
-    const rec = rowToSessionRecord(row);
-    if (rec) out.set(rec.sessionId, rec);
-  }
-  return out;
+export function recordSfuSessionMids(
+  room: RoomDomain | null,
+  sessions: Map<string, SfuSessionRecord>,
+  sessionMids: Map<string, string[]>,
+  sql: PortableSqlStorage | null,
+  input: RecordSfuSessionMidsInput,
+): RecordSfuSessionMidsResult {
+  const owner = verifySfuSessionOwner(room, sessions, sql, {
+    sessionId: input.sessionId,
+    pid: input.pid,
+    slot: input.slot,
+    seatGeneration: input.seatGeneration,
+  });
+  if (!owner.ok) return { ok: false, reason: owner.reason };
+  saveSfuSessionMidsSql(sessionMids, sql, input.sessionId, input.mids);
+  return { ok: true };
 }
 
 export function evictSpectatorSfuSessions(
@@ -387,7 +385,8 @@ export function evictSpectatorSfuSessions(
   _rateLog: SfuRateLog,
   sql: PortableSqlStorage | null,
   pid: string,
-): string[] {
+  sessionMids?: Map<string, string[]>,
+): EvictedSfuSession[] {
   const evicted = new Set<string>();
   for (const [sid, rec] of sessions.entries()) {
     if (rec.slot < 0 && rec.pid === pid) {
@@ -395,13 +394,13 @@ export function evictSpectatorSfuSessions(
       sessions.delete(sid);
     }
   }
-  if (sql && hasSfuSessionsTable(sql)) {
+  if (sql && hasSqlTable(sql, 'sfu_sessions')) {
     for (const row of sql.exec(`SELECT session_id FROM sfu_sessions WHERE slot < 0 AND pid = ?`, pid).toArray()) {
       if (typeof row.session_id === 'string') evicted.add(row.session_id);
     }
     sql.exec(`DELETE FROM sfu_sessions WHERE slot < 0 AND pid = ?`, pid);
   }
-  return [...evicted];
+  return consumeSfuSessionMids(evicted, sessionMids, sql);
 }
 
 export function disconnectSpectator(
@@ -411,12 +410,14 @@ export function disconnectSpectator(
   sql: PortableSqlStorage | null,
   pid: string,
   connectionId: string,
+  sessionMids?: Map<string, string[]>,
   onEvicted?: SfuSessionsEvictedHook | null,
 ): boolean {
   const existing = room.spectators.get(pid);
   if (!existing || existing.connectionId !== connectionId) return false;
   room.spectators.delete(pid);
-  notifyEvictedSfuSessions(onEvicted, evictSpectatorSfuSessions(sessions, rateLog, sql, pid));
+  const evicted = evictSpectatorSfuSessions(sessions, rateLog, sql, pid, sessionMids);
+  notifyEvictedSfuSessions(onEvicted, evicted);
   room.roomVersion += 1;
   return true;
 }
@@ -425,18 +426,22 @@ export function clearSfuSessions(
   sessions: Map<string, SfuSessionRecord>,
   rateLog: SfuRateLog,
   sql: PortableSqlStorage | null,
+  sessionMids?: Map<string, string[]>,
   onEvicted?: SfuSessionsEvictedHook | null,
-): string[] {
+): EvictedSfuSession[] {
   const evicted = new Set<string>(sessions.keys());
-  if (sql && hasSfuSessionsTable(sql)) {
+  if (sql && hasSqlTable(sql, 'sfu_sessions')) {
     for (const row of sql.exec(`SELECT session_id FROM sfu_sessions`).toArray()) {
       if (typeof row.session_id === 'string') evicted.add(row.session_id);
     }
     sql.exec(`DELETE FROM sfu_sessions`);
   }
+  collectAllSfuSessionIdsFromMids(sessionMids, sql, evicted);
+  const list = consumeSfuSessionMids(evicted, sessionMids, sql);
   sessions.clear();
   rateLog.clear();
-  const list = [...evicted];
+  sessionMids?.clear();
+  if (sql && hasSqlTable(sql, 'sfu_session_mids')) sql.exec(`DELETE FROM sfu_session_mids`);
   notifyEvictedSfuSessions(onEvicted, list);
   return list;
 }
@@ -446,10 +451,11 @@ export function pruneOrphanedSfuSessions(
   room: RoomDomain,
   sessions: Map<string, SfuSessionRecord>,
   sql: PortableSqlStorage | null,
+  sessionMids?: Map<string, string[]>,
   onEvicted?: SfuSessionsEvictedHook | null,
-): string[] {
+): EvictedSfuSession[] {
   const evicted = new Set<string>();
-  const hasTable = sql !== null && hasSfuSessionsTable(sql);
+  const hasTable = sql !== null && hasSqlTable(sql, 'sfu_sessions');
   if (room.state === 'closed') {
     for (const sid of sessions.keys()) evicted.add(sid);
     sessions.clear();
@@ -459,15 +465,17 @@ export function pruneOrphanedSfuSessions(
       }
       sql.exec(`DELETE FROM sfu_sessions`);
     }
+    collectAllSfuSessionIdsFromMids(sessionMids, sql, evicted);
   } else {
     for (const [sid, rec] of sessions.entries()) {
-      if (rec.slot < 0 ? room.spectators.has(rec.pid) : hasActiveSeatForRecord(room, rec)) continue;
+      const orphaned = rec.slot < 0 ? !room.spectators.has(rec.pid) : !hasActiveSeatForRecord(room, rec);
+      if (!orphaned) continue;
       evicted.add(sid);
       sessions.delete(sid);
       if (sql && hasTable) sql.exec(`DELETE FROM sfu_sessions WHERE session_id = ?`, sid);
     }
   }
-  const list = [...evicted];
+  const list = consumeSfuSessionMids(evicted, sessionMids, sql);
   notifyEvictedSfuSessions(onEvicted, list);
   return list;
 }
