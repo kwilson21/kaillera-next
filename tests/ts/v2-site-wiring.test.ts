@@ -84,6 +84,7 @@ describe('CSP, Play site-chrome integration, architecture boundaries, and <=500 
 
     const playHtml = readRepo('web/play/play-v2.html');
     assert.deepEqual(checkStrictCsp(playHtml), [], 'web/play/play-v2.html CSP violations');
+    assert.match(playHtml, /<meta\s+name="kn-asset-version"\s+content="__KN_ASSET_VERSION__"\s*\/>/);
     assert.match(playHtml, /href="\/site\/site-v2\.css"/);
     assert.match(playHtml, new RegExp(`id="${PLAY_IDS.knVersion}"[\\s\\S]*?role="button"[\\s\\S]*?tabindex="0"`));
     assert.match(readRepo('web/play/index.ts'), /mountPlaySiteChrome\s*\(/);
