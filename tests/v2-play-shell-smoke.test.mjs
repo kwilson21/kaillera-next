@@ -42,14 +42,16 @@ function startSmokeServer() {
     const diskPath = resolve(ROOT, rel);
     if (!diskPath.startsWith(resolve(ROOT, 'web'))) return res.writeHead(403).end();
     try {
+      const body = readFileSync(diskPath);
       const ext = extname(diskPath);
       res.writeHead(200, {
         'Content-Type': MIME[ext] ?? 'application/octet-stream',
         ...buildResponseHeaders(pathname, ext === '.html'),
       });
-      res.end(readFileSync(diskPath));
+      return res.end(body);
     } catch {
-      res.writeHead(404).end('not found');
+      if (!res.headersSent) res.writeHead(404);
+      return res.end('not found');
     }
   });
   server.on('connection', (socket) => {

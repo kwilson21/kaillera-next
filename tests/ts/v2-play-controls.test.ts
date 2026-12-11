@@ -5,6 +5,7 @@ import {
   bindLiveInputControls,
   N64_BTN_A,
   N64_BTN_B,
+  N64_BTN_DRIGHT,
   N64_BTN_START,
   N64_BTN_Z,
   type GamepadLike,
@@ -15,6 +16,24 @@ type Listener = (ev: Event) => void;
 class FakeEl extends EventTarget {
   tagName = 'DIV';
   isContentEditable = false;
+  hidden = false;
+  open = false;
+  parentElement: FakeEl | null = null;
+  readonly classes = new Set<string>();
+  readonly attrs = new Map<string, string>();
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+  closest(selector: string): FakeEl | null {
+    for (let cur: FakeEl | null = this; cur; cur = cur.parentElement) {
+      if (selector.includes('[hidden]') && cur.hidden) return cur;
+      if (selector.includes('.hidden') && cur.classes.has('hidden')) return cur;
+    }
+    return null;
+  }
 }
 
 class FakeInput extends FakeEl {
@@ -54,6 +73,33 @@ function createFakeDomEnv() {
   let dialogOpen = false;
   let activeElement: FakeEl | null = null;
   let hidden = false;
+  const roleDialogs: FakeEl[] = [];
+
+  const matchesDialogSelector = (el: FakeEl, selector: string): boolean => {
+    if (selector.includes('dialog[open]') && el.tagName === 'DIALOG' && el.open) return true;
+    if (
+      selector.includes('[role="dialog"]:not(.hidden):not([hidden])') &&
+      el.getAttribute('role') === 'dialog' &&
+      !el.classes.has('hidden') &&
+      !el.hidden
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const queryMatchingDialogs = (selector: string): FakeEl[] => {
+    const out: FakeEl[] = [];
+    if (dialogOpen && selector.includes('dialog[open]')) {
+      const dlg = new FakeEl();
+      dlg.tagName = 'DIALOG';
+      dlg.open = true;
+      out.push(dlg);
+    }
+    for (const el of roleDialogs) {
+      if (matchesDialogSelector(el, selector)) out.push(el);
+    }
+    return out;
+  };
 
   // SAFETY: bare object populated with the exact Document members read by bindLiveInputControls.
   const bareDoc = Object.create(null) satisfies object as Document;
@@ -72,7 +118,8 @@ function createFakeDomEnv() {
       set activeElement(el: FakeEl | null) {
         activeElement = el;
       },
-      querySelector: (selector: string) => (selector === 'dialog[open]' && dialogOpen ? new FakeEl() : null),
+      querySelector: (selector: string) => queryMatchingDialogs(selector)[0] ?? null,
+      querySelectorAll: (selector: string) => queryMatchingDialogs(selector),
       addEventListener: (type: string, fn: Listener) => {
         let set = docListeners.get(type);
         if (!set) {
@@ -128,6 +175,9 @@ function createFakeDomEnv() {
     },
     setDialogOpen(next: boolean): void {
       dialogOpen = next;
+    },
+    addRoleDialog(el: FakeEl): void {
+      roleDialogs.push(el);
     },
     setActiveElement(next: FakeEl | null): void {
       activeElement = next;
@@ -303,6 +353,48 @@ test('controls suppresses typing targets and open dialogs, maps gamepad buttons,
     assert.equal(env.listenerCount('doc', 'keyup'), 0);
     assert.equal(env.listenerCount('doc', 'visibilitychange'), 0);
     assert.equal(env.listenerCount('win', 'blur'), 0);
+    env.restore();
+  }
+});
+
+test('controls suppresses mapped game keys when role="dialog" is visible and allows them when hidden', () => {
+  const env = createFakeDomEnv();
+  const sab = createInputSab();
+  const reader = new InputSabReader(sab);
+  const binding = bindLiveInputControls(sab, env.doc, { getGamepads: () => [] });
+  try {
+    const backdrop = new FakeEl();
+    backdrop.hidden = true;
+    const modal = new FakeEl();
+    modal.setAttribute('role', 'dialog');
+    modal.parentElement = backdrop;
+    modal.hidden = true;
+    modal.classes.add('hidden');
+    env.addRoleDialog(modal);
+
+    // Hidden role="dialog" (and hidden ancestor) does NOT suppress mapped game keys.
+    assert.equal(env.emitKey('keydown', 'ArrowRight').preventDefaultCount, 1);
+    assert.equal(reader.consumeForward().buttons, N64_BTN_DRIGHT);
+    env.emitKey('keyup', 'ArrowRight');
+    assert.equal(env.emitKey('keydown', 'Enter').preventDefaultCount, 1);
+    assert.equal(reader.consumeForward().buttons, N64_BTN_START);
+    env.emitKey('keyup', 'Enter');
+
+    // Visible role="dialog" (neither hidden nor .hidden on itself or ancestor) suppresses game keys.
+    backdrop.hidden = false;
+    modal.hidden = false;
+    modal.classes.delete('hidden');
+    assert.equal(env.emitKey('keydown', 'ArrowRight').preventDefaultCount, 0);
+    assert.equal(env.emitKey('keydown', 'Enter').preventDefaultCount, 0);
+    assert.equal(reader.consumeForward().buttons, 0);
+
+    // Hidden ancestor alone also keeps role="dialog" non-suppressing.
+    backdrop.hidden = true;
+    assert.equal(env.emitKey('keydown', 'ArrowRight').preventDefaultCount, 1);
+    assert.equal(reader.consumeForward().buttons, N64_BTN_DRIGHT);
+    env.emitKey('keyup', 'ArrowRight');
+  } finally {
+    binding.dispose();
     env.restore();
   }
 });

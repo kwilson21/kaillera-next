@@ -9,6 +9,7 @@ export const RELOAD_DELAY_MS = 200;
 export const DEFAULT_VERSION_GUARD_FETCH_TIMEOUT_MS = 5_000;
 const VERSION_ENDPOINT = '/api/version';
 const LOG_PREFIX = '[version-guard]';
+const UNSTAMPED_VERSION_PLACEHOLDER = '__KN_ASSET_VERSION__';
 
 export type GuardAction = 'nothing' | 'reload' | 'waiting-for-idle' | 'reload-on-idle';
 
@@ -83,7 +84,7 @@ function safeIsMatchActive(fn: (() => boolean) | undefined): boolean {
 export function startVersionGuard(opts: VersionGuardOptions): VersionGuardHandle {
   const { doc } = opts;
   const pageVersion = doc.querySelector?.('meta[name="kn-asset-version"]')?.getAttribute('content')?.trim() ?? '';
-  if (!pageVersion) {
+  if (!pageVersion || pageVersion === UNSTAMPED_VERSION_PLACEHOLDER) {
     return {
       async checkNow() {
         return 'nothing';

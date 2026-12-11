@@ -18,7 +18,7 @@ import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import { createRoomConnectGuards } from './room-connect-guards.ts';
 import { resolveSealFrontier } from './seal-sync.ts';
-import { mountSlice3Binders } from './s3b-binders.ts';
+import { mountPlaySiteChrome, mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
@@ -139,12 +139,8 @@ export async function mountPlayV2Dom(
   const connectGuards = createRoomConnectGuards({
     localPid: launch.pid,
     getShellBinder: () => shellBinder,
-    setStatus: (msg) => {
-      viewModel?.setStatusMessage(msg);
-    },
-    onFatalError: (message) => {
-      enterFatalError(message);
-    },
+    setStatus: (msg) => viewModel?.setStatusMessage(msg),
+    onFatalError: (message) => enterFatalError(message),
   });
 
   const enterFatalError = (message: string): void => {
@@ -312,17 +308,14 @@ export async function mountPlayV2Dom(
         });
     },
     onDiscardSavedMatch: (meta) => {
-      void matchSaveStore.deleteRoom(meta.roomId).catch(() => {
-        // Ignore IndexedDB errors during optional cleanup.
-      });
+      void matchSaveStore.deleteRoom(meta.roomId).catch(() => undefined);
     },
     onLeave: () => {
       liveEmulator?.dispose();
       liveEmulator = null;
       shellBinder?.dispatch({ type: 'RETURN_TO_LOBBY' });
-      void matchSaveStore.deleteRoom(launch.roomId).catch(() => {
-        // Ignore IndexedDB errors during optional cleanup.
-      });
+      playSiteChrome?.feedback.prompt();
+      void matchSaveStore.deleteRoom(launch.roomId).catch(() => undefined);
     },
   });
 
@@ -355,6 +348,7 @@ export async function mountPlayV2Dom(
     }
   }
 
+  let playSiteChrome: ReturnType<typeof mountPlaySiteChrome> | null = null;
   const noticesBinder = createNoticesBinder({ doc });
   noticesBinder.placeNotices(true);
   const s6Binders = mountSlice6Binders({
@@ -386,6 +380,7 @@ export async function mountPlayV2Dom(
     },
     onScreenChange: (_screen, inLobby) => {
       noticesBinder.placeNotices(inLobby);
+      playSiteChrome?.feedback.syncVisibility();
     },
     onHostControlsRender: (hostShown, mode, authoritative) => {
       hostSettingsBinder?.syncVisibility(hostShown, mode, authoritative);
@@ -412,6 +407,14 @@ export async function mountPlayV2Dom(
   });
   const getAutoDelayFrames = () => liveEmulator?.getAutoDelayFrames?.() ?? 2;
   hostSettingsBinder = bindHostSettingsDom({ doc, storage: opts.storage, shellBinder, getAutoDelayFrames });
+  playSiteChrome = mountPlaySiteChrome({
+    doc,
+    fetchImpl: opts.fetchImpl,
+    localPid: launch.pid,
+    getShellBinder: () => shellBinder,
+    getLatestView: () => controller.getLatestView(),
+    notices: noticesBinder,
+  });
 
   let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
@@ -474,6 +477,7 @@ export async function mountPlayV2Dom(
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();
+      playSiteChrome?.dispose();
       slice3Binders.dispose();
       hostSettingsBinder?.dispose();
       s6Binders.dispose();

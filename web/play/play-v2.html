@@ -6,10 +6,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
     <title>kaillera-next</title>
     <meta name="description" content="Play N64 games online with friends in your browser — no download needed." />
+    <meta name="kn-asset-version" content="__KN_ASSET_VERSION__" />
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
     <link rel="stylesheet" href="/static/play.css" />
     <link rel="stylesheet" href="/play/play-v2.css" />
+    <link rel="stylesheet" href="/site/site-v2.css" />
   </head>
   <body>
     <div id="unsupported-browser" class="hidden" hidden role="dialog" aria-labelledby="unsupported-title">
@@ -311,7 +313,14 @@
             >About</span
           >
           <span class="footer-dot">&middot;</span>
-          <span id="kn-version" class="footer-link v2-clickable" title="View changelog"></span>
+          <span
+            id="kn-version"
+            class="footer-link v2-clickable"
+            role="button"
+            tabindex="0"
+            aria-label="View changelog"
+            title="View changelog"
+          ></span>
         </div>
       </div>
     </div>
