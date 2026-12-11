@@ -118,7 +118,7 @@ export const SHELL_WAITS = [
     deadlineMs: DEFAULT_SITE_META_FETCH_TIMEOUT_MS,
     recoveryEvent: 'recovery:transfer-stall-cancel',
     activeScreens: ['lobby'],
-    owner: 'web/play/site-meta-binder.ts',
+    owner: 'web/site/site-chrome.ts',
   },
   {
     id: 'clipboard-copy',
