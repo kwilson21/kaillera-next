@@ -1,19 +1,31 @@
-import type { DataPacket_Kind, RemoteParticipant } from 'livekit-client';
+import type { DataPacket_Kind, RemoteParticipant, RemoteTrack, RemoteTrackPublication } from 'livekit-client';
 import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
-import type { SfuConnectionState, SfuDiagnostics, SfuSessionCredentials, SfuTransportAdapter } from './sfu-adapter.ts';
+import {
+  LIVEKIT_CONTROL_CHUNK_BYTES,
+  emitLiveKitSubscribedTrack,
+  encodeLiveKitControlFrames,
+  publishLiveKitMediaList,
+  reassembleLiveKitControlChunk,
+  unpublishLiveKitMediaList,
+  type PendingControlChunkEntry,
+} from './livekit-control-chunks.ts';
+import type {
+  SfuConnectionState,
+  SfuDiagnostics,
+  SfuMediaSenderLike,
+  SfuMediaTrackLike,
+  SfuPublishedTrack,
+  SfuRemoteMediaEvent,
+  SfuSessionCredentials,
+  SfuTransportAdapter,
+} from './sfu-adapter.ts';
 import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 
 export const LIVEKIT_TOPIC_INPUTS = 'inputs';
 export const LIVEKIT_TOPIC_CONTROL = 'control';
-export const LIVEKIT_CONTROL_CHUNK_BYTES = 32_768;
-const CHUNK_HEADER_BYTES = 8;
-const CHUNK_MAGIC_0 = 0x00;
-const CHUNK_MAGIC_1 = 0x4b; // 'K'
-const CHUNK_MAGIC_2 = 0x4e; // 'N'
-const MAX_PENDING_CHUNKS = 32;
-const MAX_CHUNKS_PER_MSG = 64;
+export { LIVEKIT_CONTROL_CHUNK_BYTES };
 
 const ControlEnvelopeSchema = z
   .object({
@@ -45,6 +57,10 @@ function extractLiveKitIdentityPrefix(token: string): string | null {
   }
 }
 
+function asMediaTrack(track: SfuMediaTrackLike): MediaStreamTrack | null {
+  return typeof MediaStreamTrack !== 'undefined' && track instanceof MediaStreamTrack ? track : null;
+}
+
 export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined) => void;
 
 export interface LiveKitRoomLike {
@@ -55,6 +71,9 @@ export interface LiveKitRoomLike {
   onReconnecting(handler: () => void): () => void;
   onReconnected(handler: () => void): () => void;
   onDisconnected(handler: () => void): () => void;
+  publishTrack?(track: SfuMediaTrackLike, opts?: { readonly name?: string }): Promise<SfuMediaSenderLike | null>;
+  unpublishTrack?(track: SfuMediaTrackLike): Promise<void>;
+  onTrackSubscribed?(handler: (track: SfuMediaTrackLike, participantIdentity: string) => void): () => void;
 }
 
 export interface LiveKitLoader {
@@ -72,13 +91,13 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
   return {
     createRoom(): LiveKitRoomLike {
       const room = new lk.Room();
+      const onEvt = (
+        ev: typeof lk.RoomEvent.Reconnecting | typeof lk.RoomEvent.Reconnected | typeof lk.RoomEvent.Disconnected,
+        h: () => void,
+      ) => (room.on(ev, h), () => void room.off(ev, h));
       return {
-        async connect(url: string, token: string): Promise<void> {
-          await room.connect(url, token);
-        },
-        async disconnect(): Promise<void> {
-          await room.disconnect();
-        },
+        connect: (url, token) => room.connect(url, token),
+        disconnect: () => room.disconnect(),
         async publishData(payload: Uint8Array<ArrayBuffer>, options: LiveKitPublishOptions): Promise<void> {
           const publishOpts =
             options.destinationIdentities && options.destinationIdentities.length > 0
@@ -91,36 +110,39 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
           await room.localParticipant.publishData(payload, publishOpts);
         },
         onDataReceived(handler: LiveKitDataHandler): () => void {
-          const listener = (
-            payload: Uint8Array,
-            _participant?: RemoteParticipant,
-            _kind?: DataPacket_Kind,
-            topic?: string,
-          ): void => {
+          const listener = (payload: Uint8Array, _p?: RemoteParticipant, _k?: DataPacket_Kind, topic?: string): void =>
             handler(payload, topic);
-          };
           room.on(lk.RoomEvent.DataReceived, listener);
-          return () => {
-            room.off(lk.RoomEvent.DataReceived, listener);
+          return () => void room.off(lk.RoomEvent.DataReceived, listener);
+        },
+        onReconnecting: (h) => onEvt(lk.RoomEvent.Reconnecting, h),
+        onReconnected: (h) => onEvt(lk.RoomEvent.Reconnected, h),
+        onDisconnected: (h) => onEvt(lk.RoomEvent.Disconnected, h),
+        async publishTrack(track, opts) {
+          const mt = asMediaTrack(track);
+          if (!mt) throw new Error('LiveKit publishTrack requires a MediaStreamTrack');
+          const pub = await room.localParticipant.publishTrack(mt, opts?.name ? { name: opts.name } : undefined);
+          const lt = pub.track;
+          return {
+            get track() {
+              return lt?.mediaStreamTrack ?? track;
+            },
+            async replaceTrack(withTrack) {
+              if (withTrack === null) return void (await room.localParticipant.unpublishTrack(lt ?? mt));
+              const next = asMediaTrack(withTrack);
+              if (next && lt) await lt.replaceTrack(next);
+            },
           };
         },
-        onReconnecting(handler: () => void): () => void {
-          room.on(lk.RoomEvent.Reconnecting, handler);
-          return () => {
-            room.off(lk.RoomEvent.Reconnecting, handler);
-          };
+        async unpublishTrack(track) {
+          const mt = asMediaTrack(track);
+          if (mt) await room.localParticipant.unpublishTrack(mt);
         },
-        onReconnected(handler: () => void): () => void {
-          room.on(lk.RoomEvent.Reconnected, handler);
-          return () => {
-            room.off(lk.RoomEvent.Reconnected, handler);
-          };
-        },
-        onDisconnected(handler: () => void): () => void {
-          room.on(lk.RoomEvent.Disconnected, handler);
-          return () => {
-            room.off(lk.RoomEvent.Disconnected, handler);
-          };
+        onTrackSubscribed(handler) {
+          const listener = (t: RemoteTrack, _pub: RemoteTrackPublication, p: RemoteParticipant): void =>
+            handler(t.mediaStreamTrack, p.identity);
+          room.on(lk.RoomEvent.TrackSubscribed, listener);
+          return () => void room.off(lk.RoomEvent.TrackSubscribed, listener);
         },
       };
     },
@@ -130,6 +152,7 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
 export interface LiveKitAdapterOptions {
   readonly localSlot: number;
   readonly loadLiveKit?: LoadLiveKitFn;
+  readonly mediaTimeoutMs?: number | undefined;
 }
 
 /**
@@ -145,8 +168,11 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   readonly localSlot: number;
 
   private readonly loadLiveKit: LoadLiveKitFn;
+  private readonly mediaTimeoutMs: number;
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
+  private readonly remoteMediaHandlers = new Set<(event: SfuRemoteMediaEvent) => void>();
+  private readonly publishedTracks: SfuMediaTrackLike[] = [];
   private readonly rttBySlot = new Map<number, number>();
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder();
@@ -161,15 +187,18 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private bytesReceived = 0;
   private nextChunkMsgId = 1;
   private controlInFlightBytes = 0;
+  private mediaPubGen = 0;
+  private publishingMedia = false;
   private readonly controlLowHandlers = new Set<() => void>();
-  private readonly pendingControlChunks = new Map<
-    string,
-    { readonly total: number; readonly parts: Map<number, Uint8Array>; readonly createdAt: number }
-  >();
+  private readonly pendingControlChunks = new Map<string, PendingControlChunkEntry>();
 
   constructor(opts: LiveKitAdapterOptions) {
     this.localSlot = opts.localSlot;
     this.loadLiveKit = opts.loadLiveKit ?? loadDefaultLiveKit;
+    this.mediaTimeoutMs =
+      opts.mediaTimeoutMs !== undefined && Number.isFinite(opts.mediaTimeoutMs) && opts.mediaTimeoutMs > 0
+        ? opts.mediaTimeoutMs
+        : 10_000;
   }
 
   async connect(credentials: SfuSessionCredentials): Promise<void> {
@@ -215,6 +244,13 @@ export class LiveKitAdapter implements SfuTransportAdapter {
           }
         }),
       ];
+      if (room.onTrackSubscribed) {
+        this.unsubscribers.push(
+          room.onTrackSubscribed((track, identity) => {
+            if (this.connectGeneration === gen) emitLiveKitSubscribedTrack(this.remoteMediaHandlers, track, identity);
+          }),
+        );
+      }
 
       await room.connect(credentials.endpointUrl, credentials.token);
       if (this.connectGeneration !== gen) {
@@ -236,6 +272,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     this.teardownRoom();
     this.controlInFlightBytes = 0;
     this.controlLowHandlers.clear();
+    this.remoteMediaHandlers.clear();
     this.state = 'closed';
   }
 
@@ -297,32 +334,9 @@ export class LiveKitAdapter implements SfuTransportAdapter {
         ? [`${this.identityPrefix}${effectiveSlot}:player`]
         : undefined;
     const encodedRaw = this.encoder.encode(JSON.stringify({ fromSlot: this.localSlot, message: validated }));
-    if (encodedRaw.byteLength <= LIVEKIT_CONTROL_CHUNK_BYTES) {
-      const encoded = new Uint8Array(new ArrayBuffer(encodedRaw.byteLength));
-      encoded.set(encodedRaw);
-      this.bytesSent += encoded.byteLength;
-      this.publishControl(this.room, encoded, destinationIdentities);
-      return;
-    }
-
-    // Transparently frame >32 KiB reliable control messages so >=64 KiB payloads survive LiveKit's 64,000 B packet cap (G6).
-    const totalChunks = Math.ceil(encodedRaw.byteLength / LIVEKIT_CONTROL_CHUNK_BYTES);
-    if (totalChunks > MAX_CHUNKS_PER_MSG) return;
-    const msgId = this.nextChunkMsgId & 0xffff;
-    this.nextChunkMsgId = (this.nextChunkMsgId + 1) & 0xffff;
-    for (let idx = 0; idx < totalChunks; idx += 1) {
-      const start = idx * LIVEKIT_CONTROL_CHUNK_BYTES;
-      const end = Math.min(encodedRaw.byteLength, start + LIVEKIT_CONTROL_CHUNK_BYTES);
-      const frame = new Uint8Array(new ArrayBuffer(CHUNK_HEADER_BYTES + (end - start)));
-      frame[0] = CHUNK_MAGIC_0;
-      frame[1] = CHUNK_MAGIC_1;
-      frame[2] = CHUNK_MAGIC_2;
-      frame[3] = this.localSlot & 0x03;
-      frame[4] = (msgId >> 8) & 0xff;
-      frame[5] = msgId & 0xff;
-      frame[6] = idx & 0xff;
-      frame[7] = totalChunks & 0xff;
-      frame.set(encodedRaw.subarray(start, end), CHUNK_HEADER_BYTES);
+    const frames = encodeLiveKitControlFrames(encodedRaw, this.localSlot, this.nextChunkMsgId & 0xffff);
+    if (frames.length > 1) this.nextChunkMsgId = (this.nextChunkMsgId + 1) & 0xffff;
+    for (const frame of frames) {
       this.bytesSent += frame.byteLength;
       this.publishControl(this.room, frame, destinationIdentities);
     }
@@ -369,6 +383,45 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     // Concrete SFU adapter always routes via SFU; DualPathTransport manages switching.
   }
 
+  async publishMediaTracks(tracks: readonly SfuMediaTrackLike[]): Promise<readonly SfuPublishedTrack[]> {
+    if (!this.room || this.state !== 'connected') throw new Error('LiveKitAdapter is not connected');
+    if (this.publishingMedia) throw new Error('LiveKitAdapter publishMediaTracks already in progress');
+    if (tracks.length === 0) return [];
+    const [gen, pubGen, room] = [this.connectGeneration, ++this.mediaPubGen, this.room];
+    this.publishingMedia = true;
+    try {
+      return await publishLiveKitMediaList(
+        room,
+        tracks,
+        this.mediaTimeoutMs,
+        () => this.connectGeneration !== gen || this.mediaPubGen !== pubGen || this.room !== room,
+        this.publishedTracks,
+      );
+    } finally {
+      if (this.mediaPubGen === pubGen) this.publishingMedia = false;
+    }
+  }
+
+  unpublishMediaTracks(): Promise<void> {
+    [this.mediaPubGen, this.publishingMedia] = [this.mediaPubGen + 1, false];
+    const [room, gen, tracks] = [this.room, this.connectGeneration, [...this.publishedTracks]];
+    this.publishedTracks.length = 0;
+    return unpublishLiveKitMediaList(room, tracks, this.mediaTimeoutMs, () => this.connectGeneration !== gen);
+  }
+
+  async subscribeRemoteMedia(
+    _publisherSessionId: string,
+    _publisherSlot: number,
+    _trackNames: readonly string[],
+  ): Promise<boolean> {
+    return this.room !== null && this.state === 'connected';
+  }
+
+  onRemoteMedia(handler: (event: SfuRemoteMediaEvent) => void): () => void {
+    this.remoteMediaHandlers.add(handler);
+    return () => void this.remoteMediaHandlers.delete(handler);
+  }
+
   close(): void {
     this.disconnect();
   }
@@ -387,7 +440,9 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   }
 
   private teardownRoom(): void {
-    this.identityPrefix = null;
+    [this.mediaPubGen, this.publishingMedia, this.identityPrefix] = [this.mediaPubGen + 1, false, null];
+    const staleTracks = [...this.publishedTracks];
+    this.publishedTracks.length = 0;
     this.pendingControlChunks.clear();
     const unsubs = this.unsubscribers;
     this.unsubscribers = [];
@@ -397,6 +452,9 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     const activeRoom = this.room;
     this.room = null;
     if (activeRoom) {
+      if (activeRoom.unpublishTrack) {
+        for (const t of staleTracks) void activeRoom.unpublishTrack(t).catch(() => {});
+      }
       void activeRoom.disconnect().catch(() => {
         // Ignore errors from closing an already disconnected room.
       });
@@ -417,7 +475,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
 
     if (topic === LIVEKIT_TOPIC_CONTROL) {
       this.bytesReceived += payload.byteLength;
-      const assembled = this.reassembleControlPayload(payload);
+      const assembled = reassembleLiveKitControlChunk(this.pendingControlChunks, payload);
       if (!assembled) return;
       try {
         const text = this.decoder.decode(assembled);
@@ -430,49 +488,5 @@ export class LiveKitAdapter implements SfuTransportAdapter {
         // Ignore malformed control payloads safely.
       }
     }
-  }
-
-  private reassembleControlPayload(payload: Uint8Array): Uint8Array | null {
-    const isChunk =
-      payload.byteLength >= CHUNK_HEADER_BYTES &&
-      payload[0] === CHUNK_MAGIC_0 &&
-      payload[1] === CHUNK_MAGIC_1 &&
-      payload[2] === CHUNK_MAGIC_2;
-    if (!isChunk) return payload;
-
-    const senderSlot = (payload[3] ?? 0) & 0x03;
-    const msgId = ((payload[4] ?? 0) << 8) | (payload[5] ?? 0);
-    const idx = payload[6] ?? 0;
-    const total = payload[7] ?? 0;
-    if (total === 0 || total > MAX_CHUNKS_PER_MSG || idx >= total) return null;
-
-    const key = `${senderSlot}:${msgId}`;
-    let entry = this.pendingControlChunks.get(key);
-    if (!entry) {
-      if (this.pendingControlChunks.size >= MAX_PENDING_CHUNKS) {
-        const oldestKey = this.pendingControlChunks.keys().next().value;
-        if (oldestKey !== undefined) this.pendingControlChunks.delete(oldestKey);
-      }
-      entry = { total, parts: new Map(), createdAt: Date.now() };
-      this.pendingControlChunks.set(key, entry);
-    }
-    if (entry.total !== total) return null;
-    entry.parts.set(idx, payload.slice(CHUNK_HEADER_BYTES));
-    if (entry.parts.size < total) return null;
-
-    this.pendingControlChunks.delete(key);
-    let totalLen = 0;
-    for (let i = 0; i < total; i += 1) {
-      totalLen += entry.parts.get(i)?.byteLength ?? 0;
-    }
-    const merged = new Uint8Array(totalLen);
-    let offset = 0;
-    for (let i = 0; i < total; i += 1) {
-      const part = entry.parts.get(i);
-      if (!part) return null;
-      merged.set(part, offset);
-      offset += part.byteLength;
-    }
-    return merged;
   }
 }

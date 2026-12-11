@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
 import {
@@ -11,6 +14,7 @@ import {
   type LiveKitPublishOptions,
   type LiveKitRoomLike,
 } from '../../web/transport/livekit-adapter.ts';
+import type { SfuMediaTrackLike, SfuRemoteMediaEvent } from '../../web/transport/sfu-adapter.ts';
 
 interface FakePublishedPacket {
   readonly payload: Uint8Array;
@@ -25,6 +29,10 @@ class FakeLiveKitRoom implements LiveKitRoomLike {
   readonly reconnectingHandlers = new Set<() => void>();
   readonly reconnectedHandlers = new Set<() => void>();
   readonly disconnectedHandlers = new Set<() => void>();
+  readonly publishedTracks: Array<{ readonly track: SfuMediaTrackLike; readonly name: string | undefined }> = [];
+  readonly unpublishedTrackIds: Array<string | undefined> = [];
+  readonly trackSubHandlers = new Set<(track: SfuMediaTrackLike, identity: string) => void>();
+  onPublishTrackHook: (() => Promise<void>) | null = null;
 
   async connect(url: string, token: string): Promise<void> {
     this.connectCalls.push({ url, token });
@@ -82,6 +90,25 @@ class FakeLiveKitRoom implements LiveKitRoomLike {
 
   emitDisconnected(): void {
     for (const h of this.disconnectedHandlers) h();
+  }
+
+  async publishTrack(track: SfuMediaTrackLike, opts?: { readonly name?: string }) {
+    if (this.onPublishTrackHook) await this.onPublishTrackHook();
+    this.publishedTracks.push({ track, name: opts?.name });
+    return { track, async replaceTrack() {} };
+  }
+
+  async unpublishTrack(track: SfuMediaTrackLike): Promise<void> {
+    this.unpublishedTrackIds.push(track.id);
+  }
+
+  onTrackSubscribed(handler: (track: SfuMediaTrackLike, identity: string) => void): () => void {
+    this.trackSubHandlers.add(handler);
+    return () => void this.trackSubHandlers.delete(handler);
+  }
+
+  emitTrackSubscribed(track: SfuMediaTrackLike, identity: string): void {
+    for (const h of this.trackSubHandlers) h(track, identity);
   }
 }
 
@@ -302,5 +329,73 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     deferred.sendInputs(new Uint8Array([0xde, 0xad]));
     assert.equal(roomSlot3.published[0]?.payload[0], 3);
     deferred.close();
+  });
+
+  it('publishes, unpublishes, races cleanly, subscribes remote media tracks, and keeps livekit-client lazy', async () => {
+    const mkTrack = (kind: 'video' | 'audio', id: string) => {
+      const rec = {
+        id,
+        kind,
+        readyState: 'live',
+        enabled: true,
+        stopped: false,
+        stop: () => void (rec.stopped = true),
+      };
+      return rec;
+    };
+    const room = new FakeLiveKitRoom();
+    const adapter = new LiveKitAdapter({ localSlot: 0, loadLiveKit: async () => ({ createRoom: () => room }) });
+    const remoteEvents: SfuRemoteMediaEvent[] = [];
+    adapter.onRemoteMedia((ev) => remoteEvents.push(ev));
+    await adapter.connect({
+      provider: 'livekit',
+      endpointUrl: 'wss://lk.test',
+      sessionId: 'lk-m',
+      token: 't',
+      role: 'player',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    const [v1, a1] = [mkTrack('video', 'lk-v1'), mkTrack('audio', 'lk-a1')];
+    const pub = await adapter.publishMediaTracks([v1, a1]);
+    assert.equal(pub.map((p) => `${p.kind}:${p.trackName}`).join(), 'video:kaillera-video,audio:kaillera-audio');
+    assert.equal(
+      room.publishedTracks.map((t) => `${t.track.id}:${t.name}`).join(),
+      'lk-v1:kaillera-video,lk-a1:kaillera-audio',
+    );
+    assert.equal(await adapter.subscribeRemoteMedia('RM1:1:2:player', 2, ['kaillera-video']), true);
+    room.emitTrackSubscribed(mkTrack('video', 'rk-2'), 'RM1:1:2:player');
+    room.emitTrackSubscribed(mkTrack('audio', 'rk-1'), 'RM1:1:1:spectator');
+    assert.equal(
+      remoteEvents.map((e) => `${e.slot}:${e.sessionId}:${e.track.id}:${e.stream}`).join(),
+      '2:RM1:1:2:player:rk-2:null,1:RM1:1:1:spectator:rk-1:null',
+    );
+    await adapter.unpublishMediaTracks();
+    assert.deepEqual(room.unpublishedTrackIds, ['lk-v1', 'lk-a1']);
+    let releasePub = () => {};
+    room.onPublishTrackHook = () => new Promise<void>((r) => void (releasePub = r));
+    const raceTrack = mkTrack('video', 'lk-race');
+    const pendingPub = adapter.publishMediaTracks([raceTrack]);
+    await assert.rejects(() => adapter.publishMediaTracks([mkTrack('audio', 'lk-dup')]), /already in progress/);
+    await adapter.unpublishMediaTracks();
+    releasePub();
+    assert.equal(
+      (await pendingPub).length === 0 && raceTrack.stopped && room.unpublishedTrackIds.includes('lk-race'),
+      true,
+    );
+    room.onPublishTrackHook = null;
+    await adapter.publishMediaTracks([mkTrack('video', 'lk-teardown')]);
+    adapter.disconnect();
+    assert.equal(room.trackSubHandlers.size === 0 && room.unpublishedTrackIds.includes('lk-teardown'), true);
+    const root = fileURLToPath(new URL('../..', import.meta.url));
+    const lkSrc = readFileSync(resolve(root, 'web/transport/livekit-adapter.ts'), 'utf8');
+    assert.equal(
+      !/import\s+(?!type\b)[^;]*livekit-client/.test(lkSrc) &&
+        /await\s+import\(\s*['"]livekit-client['"]\s*\)/.test(lkSrc),
+      true,
+    );
+    assert.equal(
+      readFileSync(resolve(root, 'web/transport/livekit-control-chunks.ts'), 'utf8').includes('livekit-client'),
+      false,
+    );
   });
 });
