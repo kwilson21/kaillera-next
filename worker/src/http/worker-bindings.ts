@@ -32,7 +32,7 @@ import {
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import { getIsolateFeedbackLimiter, getIsolateRoomLookupLimiter, resetSiteLimitersForTest } from './rate-limit.ts';
-import { createD1FeedbackSink, createD1StatsProvider } from './d1-site-adapters.ts';
+import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import {
   createInMemoryR2Bucket,

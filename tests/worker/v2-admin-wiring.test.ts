@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from '../../shared/zod-jitless.ts';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../../worker/src/cron/cf-adapters.ts';
 import type { SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
-import { createD1StatsProvider } from '../../worker/src/http/d1-site-adapters.ts';
+import { createD1StatsProvider } from '../../worker/src/http/d1-feedback-stats.ts';
 import { LANDING_PAGE_CSP } from '../../worker/src/http/headers.ts';
 import { createCloudflareDeps, createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
 import { createWorkerApp } from '../../worker/src/index.ts';
@@ -140,7 +140,7 @@ describe('v2 /admin worker wiring and D1 adapters', () => {
     const emptySqlite = new DatabaseSync(':memory:');
     try {
       const missingProvider = createD1StatsProvider(wrapSqliteAsD1(emptySqlite));
-      assert.equal(await missingProvider(), null);
+      assert.deepEqual(await missingProvider(), { matches_this_week: null });
     } finally {
       emptySqlite.close();
     }
