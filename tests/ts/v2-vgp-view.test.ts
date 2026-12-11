@@ -1,0 +1,353 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createInputSab, InputSabReader, InputSabWriter } from '../../web/input/input-sab.ts';
+import {
+  N64_BTN_A,
+  N64_BTN_B,
+  N64_BTN_Z,
+  VGP_C_AXIS_MAX,
+  type VgpRect,
+} from '../../web/ui/virtual-gamepad/vgp-buttons.ts';
+import { VgpModel } from '../../web/ui/virtual-gamepad/vgp-model.ts';
+import { N64_STICK_MAX, SVG_STICK_CENTER } from '../../web/ui/virtual-gamepad/vgp-stick.ts';
+import { createSabInputSink, mountVgpView, VGP_OVERLAY_ID } from '../../web/ui/virtual-gamepad/vgp-view.ts';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+class FakeClassList {
+  private readonly tokens = new Set<string>();
+  setFromString(className: string): void {
+    this.tokens.clear();
+    for (const part of className.split(/\s+/)) if (part) this.tokens.add(part);
+  }
+  toggle(name: string, force?: boolean): boolean {
+    const next = force ?? !this.tokens.has(name);
+    if (next) this.tokens.add(name);
+    else this.tokens.delete(name);
+    return next;
+  }
+  contains(name: string): boolean {
+    return this.tokens.has(name);
+  }
+  toString(): string {
+    return [...this.tokens].join(' ');
+  }
+}
+
+class FakeDomNode extends EventTarget {
+  readonly tagName: string;
+  readonly attrs = new Map<string, string>();
+  readonly classList = new FakeClassList();
+  readonly children: FakeDomNode[] = [];
+  parentElement: FakeDomNode | null = null;
+  id = '';
+  hidden = false;
+  tabIndex = 0;
+  type = '';
+  textContent: string | null = '';
+  rect: VgpRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  borderRadius = '0px';
+
+  constructor(tagName: string) {
+    super();
+    this.tagName = tagName.toUpperCase();
+  }
+  get className(): string {
+    return this.classList.toString();
+  }
+  set className(value: string) {
+    this.classList.setFromString(value);
+    this.attrs.set('class', value);
+  }
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+    if (name === 'id') this.id = value;
+    if (name === 'class') this.classList.setFromString(value);
+  }
+  getAttribute(name: string): string | null {
+    return name === 'class' ? this.className || null : name === 'id' ? this.id || null : (this.attrs.get(name) ?? null);
+  }
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+    if (name === 'class') this.classList.setFromString('');
+  }
+  appendChild<T extends FakeDomNode>(child: T): T {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes: FakeDomNode[]): void {
+    for (const node of nodes) this.appendChild(node);
+  }
+  remove(): void {
+    if (!this.parentElement) return;
+    const idx = this.parentElement.children.indexOf(this);
+    if (idx >= 0) this.parentElement.children.splice(idx, 1);
+    this.parentElement = null;
+  }
+  getBoundingClientRect(): VgpRect {
+    return this.rect;
+  }
+  setPointerCapture(_pointerId: number): void {}
+  findByClass(className: string): FakeDomNode[] {
+    const out: FakeDomNode[] = [];
+    for (const child of this.children) {
+      if (child.classList.contains(className)) out.push(child);
+      out.push(...child.findByClass(className));
+    }
+    return out;
+  }
+}
+
+class FakePointerEvent extends Event {
+  readonly pointerId: number;
+  readonly clientX: number;
+  readonly clientY: number;
+  private readonly customTarget: EventTarget | null;
+
+  constructor(type: string, pointerId: number, clientX: number, clientY: number, target: EventTarget | null = null) {
+    super(type, { bubbles: true });
+    this.pointerId = pointerId;
+    this.clientX = clientX;
+    this.clientY = clientY;
+    this.customTarget = target;
+  }
+  override get target(): EventTarget | null {
+    return this.customTarget;
+  }
+}
+
+function makeRect(left: number, top: number, width: number, height: number): VgpRect {
+  return { left, top, right: left + width, bottom: top + height, width, height };
+}
+
+function asFakeNode(node: EventTarget | null): FakeDomNode {
+  assert.ok(node instanceof FakeDomNode, 'expected FakeDomNode');
+  return node;
+}
+
+interface ListenerCounts {
+  readonly doc: number;
+  readonly win: number;
+}
+
+function createFakeDomEnv() {
+  const docListeners = new Map<string, Set<(ev: Event) => void>>();
+  const winListeners = new Map<string, Set<(ev: Event) => void>>();
+  const body = new FakeDomNode('body');
+  const documentElement = new FakeDomNode('html');
+  documentElement.rect = makeRect(0, 0, 390, 844);
+  let hidden = false;
+
+  const prevElement = globalThis.Element;
+  const prevAdd = globalThis.addEventListener;
+  const prevRemove = globalThis.removeEventListener;
+
+  Reflect.set(globalThis, 'Element', FakeDomNode);
+  // SAFETY: captures global blur/resize listeners for deterministic test dispatch and cleanup.
+  globalThis.addEventListener = ((type: string, fn: (ev: Event) => void) => {
+    const set = winListeners.get(type) ?? new Set<(ev: Event) => void>();
+    set.add(fn);
+    winListeners.set(type, set);
+  }) as typeof globalThis.addEventListener;
+  // SAFETY: removes global listeners captured by the test double above.
+  globalThis.removeEventListener = ((type: string, fn: (ev: Event) => void) => {
+    winListeners.get(type)?.delete(fn);
+  }) as typeof globalThis.removeEventListener;
+
+  // SAFETY: test double providing exact Document members accessed by vgp-view.
+  const bareDoc = Object.create(null) satisfies object as Document;
+  const doc = Object.defineProperties(
+    bareDoc,
+    Object.getOwnPropertyDescriptors({
+      body,
+      documentElement,
+      get hidden(): boolean {
+        return hidden;
+      },
+      set hidden(val: boolean) {
+        hidden = val;
+      },
+      createElement: (tag: string): FakeDomNode => new FakeDomNode(tag),
+      createElementNS: (_ns: string, tag: string): FakeDomNode => new FakeDomNode(tag),
+      addEventListener(type: string, fn: (ev: Event) => void): void {
+        const set = docListeners.get(type) ?? new Set<(ev: Event) => void>();
+        set.add(fn);
+        docListeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: (ev: Event) => void): void {
+        docListeners.get(type)?.delete(fn);
+      },
+    }),
+  );
+
+  return {
+    doc,
+    setHidden: (val: boolean): void => void (hidden = val),
+    emitDocEvent: (type: string): void => {
+      const ev = new Event(type);
+      for (const fn of docListeners.get(type) ?? []) fn(ev);
+    },
+    emitWinEvent: (type: string): void => {
+      const ev = new Event(type);
+      for (const fn of winListeners.get(type) ?? []) fn(ev);
+    },
+    listenerCounts: (): ListenerCounts => {
+      let docCount = 0;
+      for (const s of docListeners.values()) docCount += s.size;
+      let winCount = 0;
+      for (const s of winListeners.values()) winCount += s.size;
+      return { doc: docCount, win: winCount };
+    },
+    restore(): void {
+      if (prevElement === undefined) Reflect.deleteProperty(globalThis, 'Element');
+      else globalThis.Element = prevElement;
+      globalThis.addEventListener = prevAdd;
+      globalThis.removeEventListener = prevRemove;
+    },
+  };
+}
+
+test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-off + cancel/visibility/hide', () => {
+  const env = createFakeDomEnv();
+  const sab = createInputSab();
+  const reader = new InputSabReader(sab);
+  const writer = new InputSabWriter(sab);
+  const model = new VgpModel({ hasCoarsePointer: true, maxTouchPoints: 5 });
+  const view = mountVgpView({
+    doc: env.doc,
+    model,
+    sink: createSabInputSink(writer),
+    getComputedStyle: (el) => ({ borderTopLeftRadius: asFakeNode(el).borderRadius }),
+    getOrientation: () => 'portrait',
+  });
+
+  try {
+    const rootNode = asFakeNode(view.root);
+    assert.equal(rootNode.id, VGP_OVERLAY_ID);
+    const stickNode = asFakeNode(view.stickZone);
+    stickNode.rect = makeRect(20, 500, 120, 120);
+
+    const btnSpecs: readonly (readonly [string, VgpRect, string])[] = [
+      ['vgp-a', makeRect(300, 540, 50, 50), '25px'],
+      ['vgp-b', makeRect(240, 500, 50, 50), '25px'],
+      ['vgp-cu', makeRect(270, 380, 30, 30), '15px'],
+      ['vgp-cd', makeRect(270, 440, 30, 30), '15px'],
+      ['vgp-cl', makeRect(240, 410, 30, 30), '15px'],
+      ['vgp-cr', makeRect(305, 410, 30, 30), '15px'],
+    ];
+    for (const node of rootNode.findByClass('vgp-btn')) {
+      for (const [cls, rect, radius] of btnSpecs) {
+        if (node.classList.contains(cls)) {
+          node.rect = rect;
+          node.borderRadius = radius;
+        }
+      }
+    }
+    const zCopies = rootNode.findByClass('vgp-z');
+    zCopies[0]!.rect = makeRect(260, 620, 48, 32);
+    zCopies[0]!.borderRadius = '8px';
+
+    // Simultaneous multi-touch: A + Stick + Z + C-Up; then slide off all buttons releases A.
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 1, 325, 565));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 2, 80, 560, stickNode));
+    rootNode.dispatchEvent(new FakePointerEvent('pointermove', 2, 130, 560));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 3, 284, 636));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 4, 285, 395));
+    assert.deepEqual(reader.consumeForward(), {
+      buttons: N64_BTN_A | N64_BTN_Z,
+      lx: N64_STICK_MAX,
+      ly: 0,
+      cx: 0,
+      cy: -VGP_C_AXIS_MAX,
+    });
+    assert.equal(Number(view.stickKnob.getAttribute('cx')), 94);
+    assert.equal(zCopies[0]!.classList.contains('active'), true);
+    assert.equal(zCopies[1]!.classList.contains('active'), true);
+
+    // Opposing C-buttons (CL + CR and CU + CD) cancel cleanly.
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 5, 255, 425));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 6, 320, 425));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 7, 285, 455));
+    assert.deepEqual(reader.consumeForward(), {
+      buttons: N64_BTN_A | N64_BTN_Z,
+      lx: N64_STICK_MAX,
+      ly: 0,
+      cx: 0,
+      cy: 0,
+    });
+
+    // Slide Finger 1 off all buttons -> releases A; pointercancel on Stick & Z releases them.
+    rootNode.dispatchEvent(new FakePointerEvent('pointermove', 1, 0, 0));
+    assert.equal(reader.consumeForward().buttons, N64_BTN_Z);
+    rootNode.dispatchEvent(new FakePointerEvent('pointercancel', 2, 0, 0));
+    rootNode.dispatchEvent(new FakePointerEvent('pointercancel', 3, 0, 0));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 4, 0, 0));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 5, 0, 0));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 6, 0, 0));
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 7, 0, 0));
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    assert.equal(view.stickKnob.getAttribute('cx'), String(SVG_STICK_CENTER));
+
+    // Same pointerId taking over stick reconciles previously held button cleanly.
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 265, 525));
+    assert.equal(reader.consumeForward().buttons, N64_BTN_B);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 80, 560, stickNode));
+    assert.equal(reader.consumeForward().buttons, 0);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 8, 80, 560));
+
+    // Hidden visibilitychange, visibilityMode='hide', physical gamepad, and spectator all clear held touches.
+    for (const triggerClear of [
+      () => {
+        env.setHidden(true);
+        env.emitDocEvent('visibilitychange');
+        env.setHidden(false);
+      },
+      () => {
+        model.setVisibilityMode('hide');
+        model.setVisibilityMode('auto');
+      },
+      () => {
+        model.setPhysicalGamepadConnected(true);
+        model.setPhysicalGamepadConnected(false);
+      },
+      () => {
+        model.setSpectator(true);
+        model.setSpectator(false);
+      },
+    ]) {
+      rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 9, 325, 565));
+      assert.equal(reader.consumeForward().buttons, N64_BTN_A);
+      triggerClear();
+      assert.equal(reader.consumeForward().buttons, 0);
+    }
+
+    // ADR D12: an unconsumed button press followed by blur must clear the SAB press latch too.
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 10, 325, 565));
+    env.emitWinEvent('blur');
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+
+    // Landscape getVisibleGroupElement switches to the visible landscape copy of Z/Start.
+    zCopies[0]!.rect = makeRect(0, 0, 0, 0);
+    zCopies[1]!.rect = makeRect(700, 220, 48, 32);
+    const visibleZGroup = asFakeNode(view.getVisibleGroupElement('z'));
+    assert.equal(visibleZGroup.classList.contains('vgp-z-landscape'), true);
+  } finally {
+    view.dispose();
+    assert.deepEqual(env.listenerCounts(), { doc: 0, win: 0 });
+    env.restore();
+  }
+});
+
+test('vgp-view satisfies CSP, hygiene, and 500-LOC invariants', () => {
+  const content = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-view.ts'), 'utf8');
+  assert.ok(content.split('\n').length <= 500, 'vgp-view.ts must be <= 500 LOC');
+  assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false);
+  assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(content), false);
+  assert.equal(/\.style\b|style\s*=/.test(content), false);
+  assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(content), false);
+  assert.equal(/\bsetTimeout\s*\(/.test(content), false);
+});
