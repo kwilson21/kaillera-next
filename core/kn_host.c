@@ -79,6 +79,7 @@ typedef struct {
 static int kn_host_replay_depth = 0;
 static bool kn_host_fb_rdram_copy = false;
 static bool kn_host_early_video = false;
+static bool kn_host_vars_dirty = false;
 static int16_t kn_host_input_state[4][24];
 size_t kn_rdram_offset_in_state = 0u;
 int kn_deterministic_mode = 0;
@@ -169,6 +170,7 @@ static void host_write_softfloat(void *c, uint8_t rm, uint8_t ef) {
 static void host_set_fb_rdram_copy(void *c, bool en) {
   kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx) return;
+  if (kn_host_fb_rdram_copy != en) kn_host_vars_dirty = true;
   ctx->fb_rdram_copy_enabled = en;
   kn_host_fb_rdram_copy = en;
 #ifdef KN_LIBRETRO_LINKED
@@ -188,6 +190,7 @@ static void host_set_headless(void *c, bool h) {
 static void host_set_early_video(void *c, bool en) {
   kn_host_ctx_t *ctx = (kn_host_ctx_t *)c;
   if (!ctx) return;
+  if (kn_host_early_video != en) kn_host_vars_dirty = true;
   ctx->early_video_enabled = en;
   kn_host_early_video = en;
 }
@@ -333,6 +336,11 @@ static bool host_retro_env(unsigned cmd, void *data) {
     return true;
   }
   if (cmd == 10u) return true; /* RETRO_ENVIRONMENT_SET_PIXEL_FORMAT */
+  if (cmd == 17u && data != NULL) { /* RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE */
+    *(bool *)data = kn_host_vars_dirty;
+    kn_host_vars_dirty = false;
+    return true;
+  }
   if (cmd == 27u && data != NULL) { /* RETRO_ENVIRONMENT_GET_LOG_INTERFACE */
     ((retro_log_callback_t *)data)->log = host_retro_log;
     return true;
@@ -443,6 +451,7 @@ int kn_host_load_rom(const uint8_t *rom_data, size_t rom_size) {
   }
 #endif
   kn_host_game_loaded = true;
+  kn_host_vars_dirty = false;
   return 0;
 }
 
