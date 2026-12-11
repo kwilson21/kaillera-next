@@ -215,9 +215,7 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'export-resync-snapshot') {
     driver?.pause();
     cancelTimer();
-    const d = driver;
-    const c = core;
-    if (!c || !d) {
+    const fail = (): void =>
       post({
         kind: 'resync-snapshot-exported',
         generation: msg.generation,
@@ -225,20 +223,11 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
         frame: -1,
         snapshotBytes: null,
       });
-      return;
-    }
+    const [d, c] = [driver, core];
+    if (!c || !d) return fail();
     const target = msg.targetFrame >= 0 ? msg.targetFrame : d.getConfirmedFrame();
     const bytes = (target >= 0 ? c.exportSnapshot(target) : null) ?? c.exportSnapshot(-1);
-    if (!bytes || bytes.byteLength < 12) {
-      post({
-        kind: 'resync-snapshot-exported',
-        generation: msg.generation,
-        requestId: msg.requestId,
-        frame: -1,
-        snapshotBytes: null,
-      });
-      return;
-    }
+    if (!bytes || bytes.byteLength < 12) return fail();
     const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true);
     const ab = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(ab).set(bytes);
@@ -255,13 +244,15 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'install-resync-snapshot') {
     driver?.pause();
     cancelTimer();
+    const snapshotFrame =
+      msg.snapshotBytes.byteLength >= 12 ? new DataView(msg.snapshotBytes).getInt32(8, true) : msg.targetFrame;
     const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(msg.snapshotBytes)));
-    if (ok) driver?.resetResyncBaseline(msg.targetFrame);
+    if (ok) driver?.resetResyncBaseline(snapshotFrame);
     post({
       kind: 'resync-snapshot-installed',
       generation: msg.generation,
       requestId: msg.requestId,
-      frame: msg.targetFrame,
+      frame: snapshotFrame,
       ok,
     });
   } else {

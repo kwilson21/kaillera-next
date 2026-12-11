@@ -275,7 +275,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getView: () => controller.getLatestView(),
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
-    startWait: opts.startSealWait,
+    onResyncCompleted: (frame) => sync.resetResyncBaseline(frame),
     onStatus,
   });
 

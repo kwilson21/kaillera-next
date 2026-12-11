@@ -52,6 +52,7 @@ export class ConfirmedTracker {
   /** Record a real authored input for `(slot, frame)`. Returns true if newly stored. */
   recordInput(slot: number, frame: number, input: N64Input): boolean {
     if (frame < 0 || slot < 0 || slot >= MAX_PLAYERS) return false;
+    if (frame <= (this.highestContiguous[slot] ?? -1)) return false;
     const seal = this.sealFrames[slot] ?? -1;
     if (seal >= 0 && frame >= seal) return false;
 

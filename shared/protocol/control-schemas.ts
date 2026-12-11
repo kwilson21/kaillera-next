@@ -182,6 +182,7 @@ export const ControlResyncResumeSchema = z
     attemptId: AttemptIdSchema,
     resyncId: z.string().min(1).max(64),
     targetFrame: FrameSchema,
+    ok: z.boolean().optional(),
   })
   .strict();
 
