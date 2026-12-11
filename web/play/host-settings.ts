@@ -1,6 +1,7 @@
 import { MAX_DELAY, MIN_DELAY } from '../../shared/constants.ts';
 import type { GameMode } from '../../shared/protocol/room-schemas.ts';
 import { z } from '../../shared/zod-jitless.ts';
+import { formatEffectiveDelayText } from './auto-delay.ts';
 
 export const HOST_SETTINGS_STORAGE_KEY = 'kn-v2:host-settings';
 export const DEFAULT_HOST_DELAY_FRAMES = 2;
@@ -126,7 +127,10 @@ export function saveHostSettings(
 }
 
 /** Pure DOM visibility & delay readout state derived from `HostSettings`. */
-export function deriveHostControlsView(settings: HostSettings): HostControlsView {
+export function deriveHostControlsView(
+  settings: HostSettings,
+  autoDelayFrames = DEFAULT_HOST_DELAY_FRAMES,
+): HostControlsView {
   const showDelayPicker = settings.mode !== 'streaming';
   const frames = clampHostDelayFrames(settings.delayFrames);
   return {
@@ -134,6 +138,6 @@ export function deriveHostControlsView(settings: HostSettings): HostControlsView
     showClassicHint: settings.mode === 'classic',
     showRollbackOptions: settings.mode === 'rollback',
     showDelayPicker,
-    effectiveDelayText: !showDelayPicker ? '' : settings.delayAuto ? 'Auto (2f)' : `Fixed (${frames}f)`,
+    effectiveDelayText: formatEffectiveDelayText(settings.delayAuto, autoDelayFrames, frames, settings.mode),
   };
 }

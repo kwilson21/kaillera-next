@@ -12,6 +12,7 @@ export interface EngineHostPort {
   postRemoteInput(slot: number, frame: number, input: N64Input): void;
   postRemoteAck(slot: number, ackFrame: number): void;
   postSealSlot?(departedSlot: number, sealFrame: number): void;
+  postGapAsk?(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void;
 }
 
 export interface EngineSessionOptions {
@@ -20,6 +21,7 @@ export interface EngineSessionOptions {
   readonly audioSab: SharedArrayBuffer;
   readonly soloRequested: boolean;
   readonly getLocalSlot: () => number | null;
+  readonly getNeuralConfig?: () => { readonly enabled: boolean; readonly modelB64: string | null };
   /** Resolves the AudioContext sample rate; may reject (video/emulation continue at 48 kHz). */
   readonly ensureAudioStarted: () => Promise<number>;
   readonly onSpectating: (attemptId: number) => void;
@@ -58,6 +60,7 @@ export class EngineSession {
   private bootInFlight = false;
   private disposed = false;
   private highestBooted = -1;
+  private abortedAttemptId: number | null = null;
   private pending: BufferedRemoteInput[] = [];
   private readonly future = new FutureInputBuffer();
   private readonly sealedSeatsSent = new Map<number, number>();
@@ -93,9 +96,14 @@ export class EngineSession {
     if (this.opts.soloRequested) return;
     const engine = this.engineAttemptId;
     if (view.state !== 'playing') {
+      this.abortedAttemptId = null;
       if (engine !== null && engine > 0) void this.guarded(this.teardown());
       return;
     }
+    if (this.abortedAttemptId !== null && view.attemptId <= this.abortedAttemptId) {
+      return;
+    }
+    this.abortedAttemptId = null;
     if (this.loadedRom && (engine === null || view.attemptId > engine)) {
       void this.guarded(this.boot());
       return;
@@ -128,6 +136,38 @@ export class EngineSession {
     this.opts.host.postRemoteAck(slot, ackFrame);
   }
 
+  routeGapAsk(attemptId: number, fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void {
+    if (this.disposed || this.bootInFlight || attemptId !== this.engineAttemptId) return;
+    this.opts.host.postGapAsk?.(fromSlot, targetSlot, fromFrame, toFrame);
+  }
+
+  /** Stops any stalled/failed worker cleanly while preserving the loaded ROM so the user can retry. */
+  async abortAttempt(): Promise<void> {
+    if (this.disposed) return;
+    const aborted = this.engineAttemptId ?? this.latestView?.attemptId ?? null;
+    if (aborted !== null && aborted > 0) {
+      this.abortedAttemptId = Math.max(this.abortedAttemptId ?? 0, aborted);
+    }
+    this.bootSeq += 1;
+    this.engineAttemptId = null;
+    this.bootInfo = null;
+    this.bootInFlight = false;
+    this.pending = [];
+    this.sealedSeatsSent.clear();
+    await this.opts.host.stop();
+  }
+
+  /** Re-boots the loaded ROM for the current active attempt or solo session after a stall recovery. */
+  retryBoot(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    this.abortedAttemptId = null;
+    this.engineAttemptId = null;
+    this.bootInfo = null;
+    this.bootInFlight = false;
+    this.pending = [];
+    return this.guarded(this.boot());
+  }
+
   dispose(): void {
     this.disposed = true;
     this.bootSeq += 1;
@@ -153,6 +193,14 @@ export class EngineSession {
     const rom = this.loadedRom;
     if (!rom) return;
     const view = this.latestView;
+    if (
+      !this.opts.soloRequested &&
+      view?.state === 'playing' &&
+      this.abortedAttemptId !== null &&
+      view.attemptId <= this.abortedAttemptId
+    ) {
+      return;
+    }
     const plan = planEngineBoot({
       view,
       soloRequested: this.opts.soloRequested,
@@ -192,7 +240,8 @@ export class EngineSession {
     if (seq !== this.bootSeq) return;
     const romBuffer = new ArrayBuffer(rom.bytes.byteLength);
     new Uint8Array(romBuffer).set(rom.bytes);
-    const params: CoreBootParams = {
+    const neural = this.opts.getNeuralConfig?.();
+    const baseParams: CoreBootParams = {
       inputSab: this.opts.inputSab,
       audioSab: this.opts.audioSab,
       audioSampleRate,
@@ -203,6 +252,11 @@ export class EngineSession {
       delayFrames: plan.delayFrames,
       mode: plan.mode,
     };
+    const params: CoreBootParams = neural
+      ? neural.modelB64
+        ? { ...baseParams, neuralEnabled: neural.enabled, neuralModelB64: neural.modelB64 }
+        : { ...baseParams, neuralEnabled: neural.enabled }
+      : baseParams;
     this.bootInfo = {
       rom,
       attemptId: plan.attemptId,

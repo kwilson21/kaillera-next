@@ -188,6 +188,24 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     worker.postMessage({ kind: 'seal-slot', generation: this.generation, departedSlot, sealFrame });
   }
 
+  postGapAsk(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'gap-ask', generation: this.generation, fromSlot, targetSlot, fromFrame, toFrame });
+  }
+
+  postSetNeuralEnabled(enabled: boolean): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'set-neural-enabled', generation: this.generation, enabled });
+  }
+
+  postLoadNeuralWeights(modelB64: string): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'load-neural-weights', generation: this.generation, modelB64 });
+  }
+
   queryFrontier(departedSlot: number, timeoutMs = DEFAULT_FRONTIER_QUERY_TIMEOUT_MS): Promise<number | null> {
     const worker = this.worker;
     if (!worker || !this.accepting || this.stopping) return Promise.resolve(null);

@@ -50,6 +50,16 @@
               <button id="v2-match-save-discard-btn" class="small-btn" type="button">Discard</button>
             </div>
           </div>
+          <div id="v2-stall-banner" class="v2-notice v2-notice-warn" role="alert" hidden>
+            <div>
+              <strong>Connection timed out.</strong>
+              <span id="v2-stall-detail">Waiting for peer inputs timed out.</span>
+            </div>
+            <div class="v2-notice-actions">
+              <button id="v2-stall-retry-btn" class="small-btn" type="button">Retry</button>
+              <button id="v2-stall-lobby-btn" class="small-btn" type="button">Return to Lobby</button>
+            </div>
+          </div>
         </div>
         <p id="host-reload-notice" role="status" hidden></p>
         <div class="card-section name-section">

@@ -5,6 +5,7 @@ import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { createAudioGraph } from './audio-graph.ts';
+import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
 import {
   bindLiveInputControls,
   N64_BTN_A,
@@ -17,11 +18,18 @@ import { CoreHost, type FrontierWaitHandle } from './core-host.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
+import {
+  fetchNeuralWeightsB64,
+  loadNeuralPredictionEnabled,
+  saveNeuralPredictionEnabled,
+  type NeuralStorageLike,
+} from './neural-weights.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import { setShown } from './shell-binder.ts';
 import type { ShellEvent } from './shell-machine.ts';
+import { bindStallRecoveryDom } from './stall-recovery.ts';
 
 export interface LiveEmulatorOptions {
   readonly doc: Document;
@@ -39,8 +47,12 @@ export interface LiveEmulatorOptions {
   readonly onOwnRomHashed?: (hashed: boolean) => void;
   readonly onPreviewToggle?: (overlayOpen: boolean) => void;
   readonly onBootRejected?: (attemptId: number | null) => void;
+  readonly onBootRetry?: (attemptId: number | null) => void;
   readonly onRomLoadTimeout?: () => void;
   readonly startSealWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
+  readonly storage?: NeuralStorageLike | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly onReturnToLobby?: (() => void) | undefined;
   readonly onStats?:
     | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
     | undefined;
@@ -50,6 +62,7 @@ export interface LiveEmulatorHandle {
   applyRoomView(view: RoomView): void;
   setAudioMuted(muted: boolean): void;
   hasRom(): boolean;
+  getAutoDelayFrames(): number;
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
   dispose(): void;
 }
@@ -60,31 +73,41 @@ function slotLabels(slots: readonly number[]): string {
   return slots.map((s) => `P${s + 1}`).join(', ');
 }
 
+function isRoomHost(view: RoomView | null, localSlot: number | null): boolean {
+  if (!view || localSlot === null) return false;
+  const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
+  return (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
+}
+
 /**
  * Connects the stage `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls, the generation-tagged
  * WebGL2 WASM Worker (`CoreHost`, fresh Worker + canvas per boot) and the live SFU transport.
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
-  const [rawStartMatchBtn, rawVolSlider, rawModeSelect, rawDelaySelect, rawDelayAuto] = [
+  const [rawStartMatchBtn, rawVolSlider, rawModeSelect, rawDelaySelect, rawDelayAuto, rawOptNeural] = [
     doc.getElementById(PLAY_IDS.startBtn),
     doc.getElementById(PLAY_IDS.audioVolume),
     doc.getElementById(PLAY_IDS.modeSelect),
     doc.getElementById(PLAY_IDS.delaySelect),
     doc.getElementById(PLAY_IDS.delayAuto),
+    doc.getElementById(PLAY_IDS.optNeuralPrediction),
   ];
   const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
   const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
   const modeSelect = rawModeSelect instanceof HTMLSelectElement ? rawModeSelect : null;
   const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
   const delayAuto = rawDelayAuto instanceof HTMLInputElement ? rawDelayAuto : null;
-  const [perfReadout, romOverlay, gameScreen, toolbar, hostControls, roomBtn] = [
+  const optNeural = rawOptNeural instanceof HTMLInputElement ? rawOptNeural : null;
+  const [perfReadout, romOverlay, gameScreen, toolbar, hostControls, roomBtn, delayEffective, predictorSetting] = [
     doc.getElementById(PLAY_IDS.perfReadout),
     doc.getElementById(PLAY_IDS.overlay),
     doc.getElementById(PLAY_IDS.game),
     doc.getElementById(PLAY_IDS.toolbar),
     doc.getElementById(PLAY_IDS.hostControls),
     doc.getElementById(PLAY_IDS.roomBtn),
+    doc.getElementById(PLAY_IDS.delayEffective),
+    doc.getElementById(PLAY_IDS.inputPredictorSetting),
   ];
 
   const audio = createAudioGraph(audioSab);
@@ -94,7 +117,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     setShown(gameScreen, false);
     setShown(toolbar, false);
   };
+  let retryInFlight = false;
   const failBoot = (message: string): void => {
+    retryInFlight = false;
     opts.onBootRejected?.(controller.getLatestView()?.attemptId ?? null);
     showOverlay();
     onStatus(message);
@@ -115,6 +140,20 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
   };
 
+  const connAwareTransport: TransportAdapter & { readonly isConnected?: () => boolean } = transport;
+  const getPeerRttMs = (slot: number): number | null => {
+    if (connAwareTransport.isConnected && !connAwareTransport.isConnected()) return null;
+    if (typeof transport.getMeasuredRttMs === 'function') return transport.getMeasuredRttMs(slot);
+    return typeof transport.getRttMs === 'function' ? transport.getRttMs(slot) : null;
+  };
+  const getAutoDelayFrames = (): number =>
+    computeAutoDelayFrames(controller.getLatestView(), controller.getLocalSlot(), getPeerRttMs);
+
+  let neuralEnabled = loadNeuralPredictionEnabled(opts.storage);
+  if (optNeural) optNeural.checked = neuralEnabled;
+  let neuralModelB64: string | null = null;
+  let syncStallClear: () => void = () => {};
+
   const sync = new LiveNetplaySync({
     transport,
     getLocalSlot: () => controller.getLocalSlot(),
@@ -124,11 +163,17 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onSealTailInput: (attemptId, slot, frame, input) => {
       session.routeRemoteInput(attemptId, slot, frame, input);
     },
+    onGapAsk: (attemptId, fromSlot, targetSlot, fromFrame, toFrame) => {
+      session.routeGapAsk(attemptId, fromSlot, targetSlot, fromFrame, toFrame);
+    },
   });
 
   const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
     switch (msg.kind) {
       case 'ready': {
+        retryInFlight = false;
+        syncStallClear();
+        if (neuralModelB64) host.postLoadNeuralWeights(neuralModelB64);
         opts.onShellEvent?.({ type: 'CORE_READY' });
         setShown(romOverlay, false);
         setShown(gameScreen, true);
@@ -138,17 +183,21 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         onStatus(runningText);
         break;
       }
-      case 'local-input':
-        transport.sendInputs(
-          encodeInputPacket({
-            version: WIRE_VERSION,
-            attemptId: msg.attemptId,
-            slot: msg.slot,
-            startFrame: msg.startFrame,
-            ackFrame: msg.ackFrame,
-            frames: msg.frames,
-          }),
-        );
+      case 'local-input': {
+        const payload = encodeInputPacket({
+          version: WIRE_VERSION,
+          attemptId: msg.attemptId,
+          slot: msg.slot,
+          startFrame: msg.startFrame,
+          ackFrame: msg.ackFrame,
+          frames: msg.frames,
+        });
+        if (msg.targetSlot !== undefined) transport.sendInputs(payload, msg.targetSlot);
+        else transport.sendInputs(payload);
+        break;
+      }
+      case 'gap-ask':
+        sync.sendGapAsk(msg.attemptId, msg.targetSlot, msg.fromFrame, msg.toFrame);
         break;
       case 'stats':
         if (perfReadout) {
@@ -175,6 +224,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       case 'error':
         // Fatal: the Worker stopped its loop. Bring the overlay (and its status line) back so the user sees why.
         failBoot(`Emulator error (${msg.code}): ${msg.message}`);
+        if (msg.code === 'stall-timeout') onStallTimeout(msg.message);
         break;
       default:
         break;
@@ -201,6 +251,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     audioSab,
     soloRequested,
     getLocalSlot: () => controller.getLocalSlot(),
+    getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
     ensureAudioStarted: () => audio.ensureStarted(),
     onSpectating: (attemptId) => {
       opts.onBootRejected?.(attemptId);
@@ -211,6 +262,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       failBoot(message);
     },
     onTornDown: () => {
+      retryInFlight = false;
+      syncStallClear();
       showOverlay();
       runningText = '';
       if (perfReadout) perfReadout.textContent = 'Idle';
@@ -274,9 +327,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     if (!view) return { isHost: true, isSpectator: false };
     const localSlot = controller.getLocalSlot();
     if (localSlot === null) return { isHost: false, isSpectator: true };
-    const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
-    const isHost = (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
-    return { isHost, isSpectator: false };
+    return { isHost: isRoomHost(view, localSlot), isSpectator: false };
   };
 
   const romLoader = bindRomLoader({
@@ -296,13 +347,50 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
 
-  const syncDelaySelect = (): void => {
+  const syncDelayEffective = (): void => {
     if (delaySelect && delayAuto) delaySelect.disabled = delayAuto.checked;
+    if (!delayEffective) return;
+    const view = controller.getLatestView();
+    const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
+    const fixed = Number(delaySelect?.value ?? 2);
+    delayEffective.textContent = formatEffectiveDelayText(
+      delayAuto?.checked ?? true,
+      getAutoDelayFrames(),
+      fixed,
+      mode,
+    );
   };
-  syncDelaySelect();
-  if (delayAuto) listen(delayAuto, 'change', syncDelaySelect);
+  const syncPredictorVisibility = (): void => {
+    const view = controller.getLatestView();
+    const localSlot = controller.getLocalSlot();
+    const isHost = isRoomHost(view, localSlot);
+    const effectiveMode = view ? (isHost ? hostModeToGameMode(modeSelect?.value, view.mode) : view.mode) : 'rollback';
+    setShown(predictorSetting, !soloRequested && localSlot !== null && effectiveMode === 'rollback');
+  };
+  syncDelayEffective();
+  if (delayAuto) listen(delayAuto, 'change', syncDelayEffective);
+  if (delaySelect) listen(delaySelect, 'change', syncDelayEffective);
+  if (modeSelect) {
+    listen(modeSelect, 'change', () => {
+      syncDelayEffective();
+      syncPredictorVisibility();
+    });
+  }
+  if (optNeural) {
+    listen(optNeural, 'change', () => {
+      neuralEnabled = optNeural.checked;
+      saveNeuralPredictionEnabled(neuralEnabled, opts.storage);
+      host.postSetNeuralEnabled(neuralEnabled);
+    });
+  }
+  void fetchNeuralWeightsB64(opts.fetchImpl).then((b64) => {
+    if (disposed || !b64) return;
+    neuralModelB64 = b64;
+    if (session.getEngineAttemptId() !== null) host.postLoadNeuralWeights(b64);
+  });
 
   const onStartMatch = (): void => {
+    syncStallClear();
     const rom = session.getRom();
     if (!rom) {
       onStatus('Load a ROM first before starting the room match.');
@@ -311,12 +399,44 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const view = controller.getLatestView();
     const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
     const players = connectedPlayerCount(view);
-    const delay = delayForStart(players, delayAuto?.checked ? 'auto' : delaySelect?.value);
+    const delay = delayForStart(players, delayAuto?.checked ? String(getAutoDelayFrames()) : delaySelect?.value);
     controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
     const modeLabel = mode === 'lockstep' ? 'classic' : mode;
     onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
   };
   if (startMatchBtn) listen(startMatchBtn, 'click', onStartMatch);
+
+  const stallRecovery = bindStallRecoveryDom({
+    doc,
+    onRetry: () => {
+      if (retryInFlight) return;
+      stallRecovery.clear();
+      const view = controller.getLatestView();
+      if (view?.state === 'playing' ? soloRequested || connectedPlayerCount(view) <= 1 : soloRequested && !view) {
+        retryInFlight = true;
+        opts.onBootRetry?.(view?.attemptId ?? null);
+        void session.retryBoot();
+        onStatus('Retrying match connection…');
+        return;
+      }
+      if (soloRequested || isRoomHost(view, controller.getLocalSlot())) onStartMatch();
+      else onStatus('Waiting for the host to start a new match.');
+    },
+    onReturnToLobby: () => {
+      retryInFlight = false;
+      stallRecovery.clear();
+      void session.abortAttempt();
+      showOverlay();
+      opts.onReturnToLobby?.();
+      const view = controller.getLatestView();
+      if (view) setShown(hostControls, isRoomHost(view, controller.getLocalSlot()));
+      onStatus('Returned to lobby.');
+    },
+  });
+  syncStallClear = () => stallRecovery.clear();
+  const onStallTimeout = (detail: string): void => {
+    stallRecovery.show(detail);
+  };
 
   // The lobby preview (attempt 0) hides the overlay on `ready`, and Start Game lives in it: keep a way back.
   const onToggleRoom = (): void => {
@@ -335,11 +455,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       sync.syncRoomView(view);
       session.applyRoomView(view);
       const localSlot = controller.getLocalSlot();
-      const localPid = localSlot === null ? null : (view.seats.find((s) => s.slot === localSlot)?.pid ?? null);
-      const isHost =
-        (localPid !== null && localPid === view.roomOwnerId) ||
-        (localSlot !== null && localSlot === view.matchHostSlot);
-      setShown(hostControls, isHost && view.state !== 'playing');
+      const isHost = isRoomHost(view, localSlot);
+      setShown(hostControls, isHost && (view.state !== 'playing' || session.getEngineAttemptId() === null));
+      syncPredictorVisibility();
+      syncDelayEffective();
       const libraryKey = `${soloRequested || isHost}:${!soloRequested && localSlot === null}:${view.romSha256 ?? ''}`;
       if (libraryKey !== lastLibraryKey) {
         lastLibraryKey = libraryKey;
@@ -352,6 +471,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     hasRom(): boolean {
       return session.getRom() !== null;
     },
+    getAutoDelayFrames,
     queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null> {
       if (disposed) return Promise.resolve(null);
       if (attemptId !== undefined && session.getEngineAttemptId() !== attemptId) return Promise.resolve(null);
@@ -361,6 +481,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       disposed = true;
       for (const off of detach.splice(0)) off();
       unsubInputs();
+      stallRecovery.dispose();
       sync.dispose();
       controls.dispose();
       romLoader.dispose();

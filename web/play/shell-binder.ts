@@ -96,6 +96,7 @@ export interface ShellBinder {
   dispatch(event: ShellEvent): ShellState;
   setPreviewOverlayOpen(open: boolean): void;
   noteBootRejected(attemptId: number | null): void;
+  noteBootRetry?(latestView: RoomView | null): void;
   noteOwnRom(ownRomHashed: boolean, latestView: RoomView | null): void;
   syncFromRoomView(view: RoomView, ownRomHashed: boolean): void;
   dispose(): void;
@@ -354,6 +355,15 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       resetPreview();
       state = transitionShell(state, { type: 'RETURN_TO_LOBBY' });
       render();
+    },
+    noteBootRetry(latestView: RoomView | null): void {
+      rejectedAttemptId = null;
+      resetPreview();
+      if (latestView?.state === 'playing') {
+        syncFromRoomView(latestView, true);
+      } else {
+        render();
+      }
     },
     noteOwnRom(ownRomHashed: boolean, latestView: RoomView | null): void {
       if (!ownRomHashed) return;
