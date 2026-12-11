@@ -1,3 +1,6 @@
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { bindFeedbackChrome, type FeedbackChromeHandle } from '../site/site-chrome.ts';
+import { startVersionGuard, type VersionGuardHandle } from '../site/version-guard.ts';
 import {
   bindUnsupportedBrowserOverlay,
   probeBrowserCapabilities,
@@ -5,9 +8,49 @@ import {
   type UnsupportedOverlayHandle,
 } from './browser-probe.ts';
 import { bindPlayerNameDom, type PlayerNameBinderHandle } from './name-binder.ts';
+import type { NoticesBinderHandle } from './notices-binder.ts';
 import { bindRosterDom, type RosterBinderHandle } from './roster-binder.ts';
 import type { ShellBinder } from './shell-binder.ts';
-import { bindSiteMetaDom, type SiteMetaBinderHandle } from './site-meta-binder.ts';
+import { bindSiteMetaDom, buildPlaySessionContext, type SiteMetaBinderHandle } from './site-meta-binder.ts';
+
+export interface PlaySiteChromeOptions {
+  readonly doc: Document;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly localPid: string;
+  readonly getShellBinder: () => Pick<ShellBinder, 'getState' | 'dispatch'> | null;
+  readonly getLatestView: () => RoomView | null;
+  readonly notices: Pick<NoticesBinderHandle, 'showToast'>;
+}
+
+export interface PlaySiteChromeHandle {
+  readonly feedback: FeedbackChromeHandle;
+  readonly versionGuard: VersionGuardHandle;
+  dispose(): void;
+}
+
+/** Mounts Play feedback FAB/toolbar/modal and match-aware version guard. */
+export function mountPlaySiteChrome(opts: PlaySiteChromeOptions): PlaySiteChromeHandle {
+  const feedback = bindFeedbackChrome({
+    doc: opts.doc,
+    fetchImpl: opts.fetchImpl,
+    getSessionContext: () => buildPlaySessionContext(opts.getLatestView(), opts.localPid),
+    onToast: (msg, tone) => opts.notices.showToast(msg, tone, 'feedback'),
+    onCloseMoreDropdown: () => opts.getShellBinder()?.dispatch({ type: 'CLOSE_OVERLAY' }),
+  });
+  const versionGuard = startVersionGuard({
+    doc: opts.doc,
+    fetchImpl: opts.fetchImpl,
+    isMatchActive: () => opts.getShellBinder()?.getState().screen === 'playing',
+  });
+  return {
+    feedback,
+    versionGuard,
+    dispose(): void {
+      feedback.dispose();
+      versionGuard.dispose();
+    },
+  };
+}
 
 export interface Slice3BindersOptions {
   readonly doc: Document;
