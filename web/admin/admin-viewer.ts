@@ -61,6 +61,12 @@ export function serializeSessionForCopy(data: m.SessionLogEntry, events: readonl
   return lines.join('\n');
 }
 
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+
 export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) {
   const { doc, $, fetchImpl, objectUrls, getHeaders, deadlineMs, viewportWidth, showToast, copyText } = deps;
   const h = (t: string, cls?: string, txt?: string, a?: Record<string, string>) => io.el(doc, t, cls, txt, a);
@@ -89,7 +95,6 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
       sessionView.capture?.controller.abort();
       sessionView = null;
     }
-    revokeAll();
     if (flashTimer !== null) {
       clearTimeout(flashTimer);
       flashTimer = null;
@@ -134,35 +139,35 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
   const loadCapImg = async (v: ViewState<E>, cap: CapState, shotId: number | string, body: E, slot: number) => {
     const cur = () => !disposed && sessionView === v && v.capture === cap;
     try {
-      const res = await io.requestAdmin(
+      const path = `/admin/api/screenshots/img/${encodeURIComponent(String(shotId))}`;
+      const dataUrl = await io.requestAdminWithBody(
         fetchImpl,
-        `/admin/api/screenshots/img/${encodeURIComponent(String(shotId))}`,
+        path,
         getHeaders(),
         deadlineMs,
         cap.controller.signal,
+        async (res) => {
+          if (res.status === 404) return null;
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const raw = blob.type.split(';')[0]?.trim().toLowerCase() ?? '';
+          return `data:${raw.startsWith('image/') ? raw : 'image/jpeg'};base64,${bytesToBase64(bytes)}`;
+        },
       );
       if (!cur()) return;
-      if (res.status === 404) {
+      if (dataUrl === null) {
         body.textContent = 'Stored screenshot is missing.';
-        return;
-      }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const url = objectUrls.createObjectURL(await res.blob());
-      activeUrls.add(url);
-      if (!cur()) {
-        revokeUrl(url);
         return;
       }
       const img = h('img', undefined, undefined, { alt: `Player ${slot} at frame ${cap.frame}` });
       img.addEventListener('load', () => {
         if (cur()) body.replaceChildren(img);
-        else revokeUrl(url);
       });
       img.addEventListener('error', () => {
-        revokeUrl(url);
         if (cur()) body.textContent = 'Could not decode the screenshot.';
       });
-      img.setAttribute('src', url);
+      img.setAttribute('src', dataUrl);
     } catch {
       if (cur()) body.textContent = 'Could not load the screenshot.';
     }
@@ -171,7 +176,6 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
   const loadCaptureFrame = async (v: ViewState<E>, frame?: number) => {
     if (disposed || sessionView !== v || !v.data?.match_id) return;
     v.capture?.controller.abort();
-    revokeAll();
     const cap: CapState = { controller: new AbortController(), requested: frame };
     v.capture = cap;
     const host = $('captures-content'),
@@ -345,15 +349,19 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
       if (!v?.data || btn.disabled) return;
       btn.disabled = true;
       try {
-        const res = await io.requestAdmin(
+        const expUrl = `/admin/api/session-logs/${encodeURIComponent(v.id)}/export`;
+        const blob = await io.requestAdminWithBody(
           fetchImpl,
-          `/admin/api/session-logs/${encodeURIComponent(v.id)}/export`,
+          expUrl,
           getHeaders(),
           deadlineMs,
           v.controller.signal,
+          (res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.blob();
+          },
         );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const url = objectUrls.createObjectURL(await res.blob());
+        const url = objectUrls.createObjectURL(blob);
         activeUrls.add(url);
         if (disposed || sessionView !== v) {
           revokeUrl(url);

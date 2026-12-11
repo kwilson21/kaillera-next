@@ -115,13 +115,14 @@ export function row<E extends AdminEl<E>>(
 export const closestAttr = (t: AdminEvent['target'], sel: string, attr: string): string | null =>
   t?.closest?.(sel)?.getAttribute(attr) ?? null;
 
-export async function requestAdmin(
+export async function requestAdminWithBody<T>(
   fetchImpl: AdminFetch,
   url: string,
   headers: Record<string, string>,
   deadlineMs: number,
   outer: AbortSignal,
-): Promise<AdminResponse> {
+  consume: (res: AdminResponse) => Promise<T>,
+): Promise<T> {
   if (outer.aborted) throw new Error('request aborted');
   const ctrl = new AbortController();
   const abort = (): void => ctrl.abort();
@@ -131,7 +132,7 @@ export async function requestAdmin(
     ctrl.signal.addEventListener('abort', () => reject(new Error('request aborted')));
     timer = setTimeout(abort, deadlineMs);
   });
-  const work = fetchImpl(url, { headers, signal: ctrl.signal });
+  const work = fetchImpl(url, { headers, signal: ctrl.signal }).then(consume);
   work.catch(() => undefined);
   try {
     return await Promise.race([work, expired]);
@@ -140,17 +141,24 @@ export async function requestAdmin(
     outer.removeEventListener('abort', abort);
   }
 }
-export const reqJson = async (
+export const requestAdmin = (
   fetchImpl: AdminFetch,
   url: string,
   headers: Record<string, string>,
   deadlineMs: number,
   outer: AbortSignal,
-): Promise<m.JsonValue> => {
-  const res = await requestAdmin(fetchImpl, url, headers, deadlineMs, outer);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-};
+): Promise<AdminResponse> => requestAdminWithBody(fetchImpl, url, headers, deadlineMs, outer, async (res) => res);
+export const reqJson = (
+  fetchImpl: AdminFetch,
+  url: string,
+  headers: Record<string, string>,
+  deadlineMs: number,
+  outer: AbortSignal,
+): Promise<m.JsonValue> =>
+  requestAdminWithBody(fetchImpl, url, headers, deadlineMs, outer, (res) => {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  });
 
 export function createSafeStorage(host: { readonly sessionStorage?: Storage } = globalThis): SafeStore {
   const mem = new Map<string, string>();

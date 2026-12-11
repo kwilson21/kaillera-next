@@ -88,12 +88,17 @@ function mkEl(tag: string, ns = 'http://www.w3.org/1999/xhtml', id?: string): Fa
 
 function makeHarness(fetchImpl: io.AdminFetch) {
   const byId = new Map(io.IDS.map((id) => [id, mkEl('div', undefined, id)] as const));
+  const imgs: FakeNode[] = [];
   const doc: io.AdminDocument<FakeNode> = {
     body: null,
     getElementById: (id) => byId.get(id) ?? null,
     querySelector: () => null,
     querySelectorAll: () => [],
-    createElement: (t) => mkEl(t),
+    createElement: (t) => {
+      const n = mkEl(t);
+      if (t === 'img') imgs.push(n);
+      return n;
+    },
     createElementNS: (ns, t) => mkEl(t, ns),
   };
   let seq = 0;
@@ -112,7 +117,7 @@ function makeHarness(fetchImpl: io.AdminFetch) {
     showToast: () => undefined,
     copyText: async (t) => (copied.push(t), true),
   });
-  return { byId, viewer, created, revoked, copied };
+  return { byId, viewer, created, revoked, copied, imgs };
 }
 const res = (status: number, body: m.JsonValue | Blob): io.AdminResponse => ({
   ok: status >= 200 && status < 300,
@@ -123,12 +128,24 @@ const res = (status: number, body: m.JsonValue | Blob): io.AdminResponse => ({
 const tick = (ms = 12) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe('v2 /admin IO & viewer', () => {
-  it('enforces requestAdmin deadlines, abort signals, and HTTP status checks', async () => {
-    const pre = new AbortController();
+  it('enforces requestAdminWithBody deadlines across stalled json/blob bodies and aborts cleanly', async () => {
+    const pre = new AbortController(),
+      mid = new AbortController();
     pre.abort();
     const sig = () => new AbortController().signal;
+    const stallJson = (): Promise<io.AdminResponse> =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => undefined),
+        blob: async () => new Blob(),
+      });
     await assert.rejects(() => io.reqJson(() => Promise.resolve(res(200, {})), '/x', {}, 20, pre.signal), /aborted/);
     await assert.rejects(() => io.reqJson(() => new Promise(() => undefined), '/x', {}, 15, sig()), /aborted/);
+    await assert.rejects(() => io.reqJson(stallJson, '/x', {}, 15, sig()), /aborted/);
+    const midP = io.reqJson(stallJson, '/x', {}, 500, mid.signal);
+    mid.abort();
+    await assert.rejects(() => midP, /aborted/);
     await assert.rejects(() => io.reqJson(() => Promise.resolve(res(502, {})), '/x', {}, 50, sig()), /HTTP 502/);
     assert.deepEqual(await io.reqJson(() => Promise.resolve(res(200, { ok: 1 })), '/x', {}, 50, sig()), { ok: 1 });
   });
@@ -161,7 +178,9 @@ describe('v2 /admin IO & viewer', () => {
       if (url === '/admin/api/session-logs/42/export') return res(200, new Blob(['{}']));
       if (url.startsWith('/admin/api/screenshots/m1/frame')) return capRes(url.includes('frame=600') ? 600 : 300);
       if (url === '/admin/api/screenshots/img/301') return res(404, {});
-      if (url.startsWith('/admin/api/screenshots/img/')) return res(200, new Blob(['png']));
+      if (url === '/admin/api/screenshots/img/601')
+        return { ok: true, status: 200, json: async () => null, blob: () => new Promise(() => undefined) };
+      if (url.startsWith('/admin/api/screenshots/img/')) return res(200, new Blob(['png'], { type: 'image/png' }));
       return res(url.includes('/input-audit/') ? 200 : 500, { frames: [1] });
     });
     const $ = (id: string) => h.byId.get(id)!;
@@ -175,26 +194,31 @@ describe('v2 /admin IO & viewer', () => {
     assert.ok($('viewer-extras').querySelector('.tl-row.tl-flash'));
     await h.viewer.copyCurrent();
     await h.viewer.downloadCurrent();
+    assert.equal(h.created.length, 1);
     assert.match(h.copied[0] ?? '', /=== TIMELINE ===/);
     assert.match(serializeSessionForCopy({ id: 42 }, []), /=== SESSION LOG #42 ===/);
     h.viewer.showCaptures();
     await tick();
     assert.match($('captures-verdict').textContent!, /flagged a mismatch/);
     assert.match($('captures-content').textAll(), /Stored screenshot is missing/);
-    $('captures-content')
-      .querySelectorAll('img')
-      .forEach((img) => img.dispatch('load'));
-    for (const fn of [h.viewer.nextCapture, h.viewer.prevCapture, () => h.viewer.seekCapture(600)]) {
-      fn();
-      await tick();
-    }
+    assert.ok(h.imgs.length === 1 && h.imgs[0]!.getAttribute('src')?.startsWith('data:image/png;base64,'));
+    h.imgs[0]!.dispatch('load');
+    assert.equal($('captures-content').querySelectorAll('img').length, 1);
+    h.viewer.nextCapture();
+    await tick(55);
+    assert.match($('captures-content').textAll(), /Could not load the screenshot\./);
+    h.viewer.prevCapture();
+    await tick();
+    h.viewer.seekCapture(600);
+    await tick();
     await h.viewer.openInputAudit('match-12345678');
     assert.match($('viewer-content').textContent!, /"frames"/);
     h.viewer.openSimpleJson('Evt #1', ['tag'], { id: 1, type: 'stall', message: 'hi' });
     assert.equal($('viewer-title').textContent, 'Evt #1');
     h.viewer.closeViewer();
     h.viewer.dispose();
-    assert.ok(h.created.length >= 4 && h.revoked.size === h.created.length, 'every objectURL must be revoked');
+    assert.equal(h.created.length, 1);
+    assert.equal(h.revoked.size, 1, 'download blob objectURL must be revoked');
   });
 
   it('aborts superseded openSessionLog calls and clears Loading text on bad payloads or mismatched match_id', async () => {
