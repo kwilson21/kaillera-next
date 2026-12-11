@@ -86,6 +86,10 @@ class FakeDomElement {
     this.children.push(node);
     return node;
   }
+
+  replaceChildren(...nodes: FakeOption[]): void {
+    this.children.splice(0, this.children.length, ...nodes);
+  }
 }
 
 class FakeInputElement extends FakeDomElement {}
