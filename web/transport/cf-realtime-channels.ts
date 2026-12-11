@@ -1,7 +1,7 @@
 import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
-import type { IceServerConfig } from './sfu-adapter.ts';
+import type { IceServerConfig, SfuMediaSenderLike, SfuMediaTrackLike, SfuRemoteStreamLike } from './sfu-adapter.ts';
 
 export { DEFAULT_LOW_WATER_BYTES };
 
@@ -20,11 +20,11 @@ export const CfNewDataChannelsResponseSchema = z
   .object({ dataChannels: z.array(CfDataChannelAllocationSchema).min(2) })
   .strict();
 
-export const CfEstablishResponseSchema = z
-  .object({
-    sessionDescription: z.object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1) }).strict(),
-  })
+export const CfSessionDescriptionSchema = z
+  .object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1) })
   .strict();
+
+export const CfEstablishResponseSchema = z.object({ sessionDescription: CfSessionDescriptionSchema }).strict();
 
 export const ControlEnvelopeSchema = z
   .object({ fromSlot: z.number().int().min(0).max(3), message: ControlMessageSchema })
@@ -53,11 +53,25 @@ export interface MinimalDataChannelInit {
   readonly id?: number;
 }
 
+export interface MinimalRtpTransceiver {
+  readonly mid: string | null;
+  readonly sender: SfuMediaSenderLike;
+  stop?(): void;
+}
+
 export interface MinimalPeerConnection {
   createDataChannel(label: string, init?: MinimalDataChannelInit): MinimalDataChannel;
   createOffer(options?: { readonly iceRestart?: boolean }): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
+  createAnswer?(): Promise<{ readonly type: 'answer'; readonly sdp?: string }>;
   setLocalDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp?: string }): Promise<void>;
   setRemoteDescription(desc: { readonly type: 'offer' | 'answer'; readonly sdp: string }): Promise<void>;
+  addTransceiver?(
+    trackOrKind: SfuMediaTrackLike | string,
+    init?: { readonly direction?: 'sendonly' | 'recvonly' | 'sendrecv' | 'inactive' },
+  ): MinimalRtpTransceiver;
+  ontrack?:
+    | ((ev: { readonly track: SfuMediaTrackLike; readonly streams?: readonly SfuRemoteStreamLike[] }) => void)
+    | null;
   setConfiguration?(cfg: RTCConfiguration): void;
   restartIce?(): void;
   close(): void;
@@ -159,17 +173,61 @@ export function toRtcIceServers(iceServers: readonly IceServerConfig[]): RTCIceS
 
 export function createDefaultPeerConnection(iceServers: readonly IceServerConfig[] = []): MinimalPeerConnection {
   const pc = new RTCPeerConnection({ iceServers: toRtcIceServers(iceServers) });
+  let onTrackHandler:
+    | ((ev: { readonly track: SfuMediaTrackLike; readonly streams?: readonly SfuRemoteStreamLike[] }) => void)
+    | null = null;
+  pc.ontrack = (ev) => {
+    onTrackHandler?.({ track: ev.track, streams: ev.streams });
+  };
   return {
     createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
     async createOffer(options) {
       const offer = await pc.createOffer(options);
       return offer.sdp !== undefined ? { type: 'offer' as const, sdp: offer.sdp } : { type: 'offer' as const };
     },
+    async createAnswer() {
+      const answer = await pc.createAnswer();
+      return answer.sdp !== undefined ? { type: 'answer' as const, sdp: answer.sdp } : { type: 'answer' as const };
+    },
     async setLocalDescription(desc) {
       await pc.setLocalDescription(desc);
     },
     async setRemoteDescription(desc) {
       await pc.setRemoteDescription(desc);
+    },
+    addTransceiver(trackOrKind, init) {
+      const tx =
+        typeof trackOrKind === 'string'
+          ? pc.addTransceiver(trackOrKind, init)
+          : typeof MediaStreamTrack !== 'undefined' && trackOrKind instanceof MediaStreamTrack
+            ? pc.addTransceiver(trackOrKind, init)
+            : pc.addTransceiver(trackOrKind.kind, init);
+      return {
+        get mid() {
+          return tx.mid;
+        },
+        sender: {
+          get track() {
+            return tx.sender.track;
+          },
+          async replaceTrack(withTrack) {
+            if (withTrack === null) return tx.sender.replaceTrack(null);
+            if (typeof MediaStreamTrack !== 'undefined' && withTrack instanceof MediaStreamTrack) {
+              return tx.sender.replaceTrack(withTrack);
+            }
+            throw new Error('replaceTrack requires a MediaStreamTrack or null');
+          },
+        },
+        stop() {
+          tx.stop?.();
+        },
+      };
+    },
+    get ontrack() {
+      return onTrackHandler;
+    },
+    set ontrack(fn) {
+      onTrackHandler = fn ?? null;
     },
     setConfiguration(cfg) {
       pc.setConfiguration?.(cfg);
@@ -178,6 +236,8 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
       pc.restartIce?.();
     },
     close() {
+      onTrackHandler = null;
+      pc.ontrack = null;
       pc.close();
     },
   };
@@ -247,7 +307,7 @@ export function scheduleRemoteRetry(delayMs: number, fn: () => void): () => void
   };
 }
 
-function createTimedRequestScope(
+export function createTimedRequestScope(
   rawTimeoutMs: number | undefined,
   parentSignal: AbortSignal | undefined,
   label: string,

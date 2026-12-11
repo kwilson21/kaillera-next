@@ -26,6 +26,39 @@ export interface SfuSessionCredentials {
   readonly iceServersTtlSec?: number;
 }
 
+export interface SfuMediaTrackLike {
+  readonly id?: string;
+  readonly kind: string;
+  readonly readyState: string;
+  enabled: boolean;
+  stop(): void;
+}
+
+export interface SfuMediaSenderLike {
+  readonly track: SfuMediaTrackLike | null;
+  replaceTrack(withTrack: SfuMediaTrackLike | null): Promise<void>;
+}
+
+export interface SfuRemoteStreamLike {
+  getTracks(): readonly SfuMediaTrackLike[];
+  getVideoTracks(): readonly SfuMediaTrackLike[];
+  getAudioTracks(): readonly SfuMediaTrackLike[];
+}
+
+export interface SfuPublishedTrack {
+  readonly kind: 'video' | 'audio';
+  readonly trackName: string;
+  readonly mid: string | null;
+  readonly sender: SfuMediaSenderLike | null;
+}
+
+export interface SfuRemoteMediaEvent {
+  readonly slot: number;
+  readonly sessionId: string | null;
+  readonly track: SfuMediaTrackLike;
+  readonly stream: SfuRemoteStreamLike | null;
+}
+
 export interface SfuDiagnostics {
   readonly provider: SfuProviderKind;
   readonly state: SfuConnectionState;
@@ -46,6 +79,14 @@ export interface SfuTransportAdapter extends TransportAdapter {
   connect(credentials: SfuSessionCredentials): Promise<void>;
   syncRemotePeers?(peers: readonly SfuRemotePeer[]): Promise<void> | void;
   updateIceServers?(iceServers: readonly IceServerConfig[]): Promise<boolean> | boolean | void;
+  publishMediaTracks?(tracks: readonly SfuMediaTrackLike[]): Promise<readonly SfuPublishedTrack[]>;
+  unpublishMediaTracks?(): Promise<void>;
+  subscribeRemoteMedia?(
+    publisherSessionId: string,
+    publisherSlot: number,
+    trackNames: readonly string[],
+  ): Promise<boolean>;
+  onRemoteMedia?(handler: (event: SfuRemoteMediaEvent) => void): () => void;
   getControlBufferedAmount?(): number;
   onControlBufferLow?(handler: () => void): () => void;
   disconnect(): void;

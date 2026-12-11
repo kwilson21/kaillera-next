@@ -21,10 +21,14 @@ import {
   type MinimalPeerConnection,
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
+import { createCfMediaState, type CfMediaRequestBase } from './cf-realtime-media.ts';
 import type {
   IceServerConfig,
   SfuConnectionState,
   SfuDiagnostics,
+  SfuMediaTrackLike,
+  SfuPublishedTrack,
+  SfuRemoteMediaEvent,
   SfuRemotePeer,
   SfuSessionCredentials,
   SfuTransportAdapter,
@@ -46,10 +50,7 @@ export interface CfRealtimeAdapterOptions {
   readonly scheduleRetry?: ((delayMs: number, fn: () => void) => () => void) | undefined;
 }
 
-/**
- * Zero-SDK Cloudflare Realtime SFU WebRTC Adapter (ADR v3.1 D8).
- * Uses `RTCPeerConnection` + negotiated `inputs`/`control` channels for local publish and remote peer subscriptions.
- */
+/** Zero-SDK Cloudflare Realtime SFU WebRTC Adapter (ADR v3.1 D8). */
 export class CfRealtimeAdapter implements SfuTransportAdapter {
   readonly provider = 'cloudflare-realtime' as const;
   readonly localSlot: number;
@@ -65,6 +66,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private readonly rttBySlot = new Map<number, number>();
   private readonly remoteChannels = new Map<number, RemotePeerChannels>();
   private readonly inFlightRemote = new Set<string>();
+  private readonly media = createCfMediaState();
 
   private state: SfuConnectionState = 'disconnected';
   private sessionId: string | null = null;
@@ -119,19 +121,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.iceRestartAbort = null;
     this.remoteRetryAttempt = 0;
     if (this.inputsDc) this.inputsDc.onmessage = null;
-    if (this.controlDc) {
-      this.controlDc.onbufferedamountlow = null;
-      this.controlDc.onmessage = null;
-    }
+    if (this.controlDc) [this.controlDc.onbufferedamountlow, this.controlDc.onmessage] = [null, null];
     this.inputsDc?.close();
     this.controlDc?.close();
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
     this.remoteChannels.clear();
     this.inFlightRemote.clear();
     this.pc?.close();
-    this.inputsDc = null;
-    this.controlDc = null;
-    this.pc = null;
+    this.media.reset(this.pc);
+    [this.inputsDc, this.controlDc, this.pc] = [null, null, null];
   }
 
   async connect(credentials: SfuSessionCredentials): Promise<void> {
@@ -151,7 +149,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     const authHeaders = { Authorization: `Bearer ${credentials.token}`, 'Content-Type': 'application/json' };
 
     try {
-      // Step 1: Allocate Realtime session ID (empty POST with no body per Cloudflare Realtime SFU API).
+      // Step 1: Allocate Realtime session ID (empty POST).
       const sessionRes = await this.fetchImpl(`${baseUrl}/sessions/new`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${credentials.token}` },
@@ -163,8 +161,6 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       if (this.isAbortedConnect(gen)) return;
       const { sessionId } = parsedSession;
       this.sessionId = sessionId;
-
-      // Step 2: Allocate server-assigned negotiated DataChannel IDs for inputs and control.
       const dcRes = await this.fetchImpl(`${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/new`, {
         method: 'POST',
         headers: authHeaders,
@@ -182,18 +178,16 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       if (this.isAbortedConnect(gen)) return;
       const inputsAlloc = dataChannels.find((ch) => ch.dataChannelName === 'inputs');
       const controlAlloc = dataChannels.find((ch) => ch.dataChannelName === 'control');
-      if (!inputsAlloc || !controlAlloc) {
+      if (!inputsAlloc || !controlAlloc)
         throw new Error('Cloudflare Realtime response omitted required inputs/control DataChannel IDs');
-      }
-
-      // Step 3: Create negotiated local DataChannels using server-assigned IDs, then establish SDP.
-      if (this.iceServers.length === 0 && credentials.iceServers) {
-        this.iceServers = credentials.iceServers;
-      }
+      if (this.iceServers.length === 0 && credentials.iceServers) this.iceServers = credentials.iceServers;
       const pc = this.createPeerConnection(
         this.iceServers.length > 0 ? this.iceServers : (credentials.iceServers ?? []),
       );
       this.pc = pc;
+      pc.ontrack = (ev) => {
+        if (!this.isAbortedConnect(gen) && this.pc === pc) this.media.emitTrack(ev);
+      };
       this.inputsDc = pc.createDataChannel('inputs', {
         negotiated: true,
         id: inputsAlloc.id,
@@ -205,9 +199,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
       this.controlDc = pc.createDataChannel('control', { negotiated: true, id: controlAlloc.id, ordered: true });
       this.controlDc.bufferedAmountLowThreshold = DEFAULT_LOW_WATER_BYTES;
-      this.controlDc.onbufferedamountlow = () => {
-        for (const handler of Array.from(this.controlLowHandlers)) handler();
-      };
+      this.controlDc.onbufferedamountlow = () => Array.from(this.controlLowHandlers).forEach((h) => h());
       this.controlDc.onmessage = (ev) => this.handleControlMessage(ev.data);
 
       const offer = await pc.createOffer();
@@ -243,9 +235,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   async syncRemotePeers(peers: readonly SfuRemotePeer[]): Promise<void> {
     const next = new Map<number, string>();
-    for (const peer of peers) {
+    for (const peer of peers)
       if (peer.slot !== this.localSlot && peer.sessionId !== this.sessionId) next.set(peer.slot, peer.sessionId);
-    }
     this.desiredRemotePeers = next;
     for (const [slot, entry] of this.remoteChannels.entries()) {
       if (next.get(slot) !== entry.sessionId) {
@@ -264,13 +255,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   private async syncDesiredRemotePeers(): Promise<void> {
     if (this.state !== 'connected' || !this.pc || !this.sessionId || !this.baseUrl || !this.authToken) return;
-    const [gen, pc, localSessionId, baseUrl, token] = [
-      this.connectGeneration,
-      this.pc,
-      this.sessionId,
-      this.baseUrl,
-      this.authToken,
-    ];
+    const { connectGeneration: gen, pc, sessionId: localSessionId, baseUrl, authToken: token } = this;
     let lastErrorMsg: string | null = null;
     const tasks: Promise<void>[] = [];
     for (const [slot, peerSessionId] of this.desiredRemotePeers.entries()) {
@@ -343,6 +328,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.iceRestartAbort = null;
     this.desiredRemotePeers.clear();
     this.controlLowHandlers.clear();
+    this.media.clearHandlers();
     this.cleanupResources();
     this.state = 'closed';
   }
@@ -423,9 +409,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
     this.controlHandlers.add(handler);
-    return () => {
-      this.controlHandlers.delete(handler);
-    };
+    return () => void this.controlHandlers.delete(handler);
   }
 
   getControlBufferedAmount(): number {
@@ -434,14 +418,42 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   onControlBufferLow(handler: () => void): () => void {
     this.controlLowHandlers.add(handler);
-    return () => {
-      this.controlLowHandlers.delete(handler);
-    };
+    return () => void this.controlLowHandlers.delete(handler);
   }
-
   switchPath(_path: TransportPath): void {}
   close(): void {
     this.disconnect();
+  }
+  private mediaCtx(): CfMediaRequestBase | null {
+    const { pc, sessionId, baseUrl, authToken, connectGeneration: g } = this;
+    if (this.state !== 'connected' || !pc || !sessionId || !baseUrl || !authToken) return null;
+    const { fetchImpl, subscribeTimeoutMs: timeoutMs, connectAbort } = this;
+    return {
+      pc,
+      fetchImpl,
+      baseUrl,
+      sessionId,
+      authToken,
+      timeoutMs,
+      signal: connectAbort?.signal,
+      isAborted: () => this.isAbortedConnect(g) || this.pc !== pc,
+    };
+  }
+  publishMediaTracks(tracks: readonly SfuMediaTrackLike[]): Promise<readonly SfuPublishedTrack[]> {
+    return this.media.publish(this.mediaCtx(), tracks);
+  }
+  unpublishMediaTracks(): Promise<void> {
+    return this.media.unpublish(this.mediaCtx());
+  }
+  subscribeRemoteMedia(
+    publisherSessionId: string,
+    publisherSlot: number,
+    trackNames: readonly string[],
+  ): Promise<boolean> {
+    return this.media.subscribe(this.mediaCtx(), publisherSessionId, publisherSlot, trackNames);
+  }
+  onRemoteMedia(handler: (event: SfuRemoteMediaEvent) => void): () => void {
+    return this.media.onRemoteMedia(handler);
   }
 
   getDiagnostics(): SfuDiagnostics {
