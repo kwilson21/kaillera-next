@@ -367,6 +367,15 @@ export function buildAttemptStartedOutcome(
   };
 }
 
+export function buildRoomViewOutcome(view: RoomView, wakeBroadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome {
+  return {
+    ok: true,
+    error: null,
+    reply: { type: 'room-view', view },
+    broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
+  };
+}
+
 export function buildLeftOutcome(
   ignoredStale: boolean,
   closedBroadcasts: readonly RoomBroadcastEvent[],

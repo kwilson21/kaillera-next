@@ -21,6 +21,7 @@ export function mountLiveEmulator(opts) {
   const probe = globalThis.knLeaveProbe;
   probe.mounts += 1;
   probe.roomIds.push(opts.roomId);
+  probe.onReturnToLobby = opts.onReturnToLobby;
   return {
     applyRoomView() {},
     setAudioMuted() {},
@@ -35,6 +36,7 @@ interface LiveEmulatorProbe {
   roomIds: string[];
   /** `dispose()` calls on the handle the bootstrap holds. */
   disposed: number;
+  onReturnToLobby?: (() => void) | undefined;
 }
 
 type MountPlayV2Dom = (doc: Document, opts: { readonly fetchImpl: typeof fetch }) => Promise<MountedPlayApp | null>;
@@ -341,3 +343,141 @@ test('showFatalError disposes the live emulator, closes controller/wsClient, and
       app.dispose();
     }
   }));
+
+test('Return to Lobby sends end-attempt with active attemptId for host only (never guest or lobby state)', async () => {
+  const runRoleCase = async (pid: string, name: string): Promise<string[]> => {
+    const sent: string[] = [];
+    const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0 };
+    interface FakeWsEvent {
+      readonly data?: string;
+    }
+    const sockets: Array<{
+      readyState: number;
+      emit(type: string, ev?: FakeWsEvent): void;
+      send(data: string): void;
+      close(): void;
+    }> = [];
+    class FakeWs {
+      readyState = 1;
+      private readonly listeners = new Map<string, Array<(ev: FakeWsEvent) => void>>();
+      constructor() {
+        sockets.push(this);
+      }
+      addEventListener(type: string, fn: (ev: FakeWsEvent) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, ev: FakeWsEvent = {}): void {
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+      send(data: string): void {
+        sent.push(data);
+      }
+      close(): void {}
+    }
+    const globals = [
+      'knLeaveProbe',
+      'location',
+      'HTMLElement',
+      'addEventListener',
+      'removeEventListener',
+      'WebSocket',
+      'RTCPeerConnection',
+      'crossOriginIsolated',
+      'OffscreenCanvas',
+    ];
+    Reflect.set(globalThis, 'knLeaveProbe', probe);
+    Reflect.set(globalThis, 'location', {
+      search: `?room=RET01&pid=${pid}&name=${name}`,
+      protocol: 'https:',
+      host: 'example.test',
+      origin: 'https://example.test',
+    });
+    Reflect.set(globalThis, 'HTMLElement', FakeHtmlElement);
+    Reflect.set(globalThis, 'addEventListener', () => {});
+    Reflect.set(globalThis, 'removeEventListener', () => {});
+    Reflect.set(globalThis, 'WebSocket', FakeWs);
+    Reflect.set(globalThis, 'RTCPeerConnection', function () {});
+    Reflect.set(globalThis, 'crossOriginIsolated', true);
+    Reflect.set(
+      globalThis,
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return {};
+        }
+      },
+    );
+    const page = fakePage(true);
+    const app = await mountPlayV2Dom!(page.doc, {
+      fetchImpl: () => Promise.reject(new Error('unexpected fetch')),
+    });
+    assert.ok(app);
+    try {
+      const sock = sockets[0];
+      assert.ok(sock);
+      sock.emit('open');
+      const baseView = {
+        roomId: 'RET01',
+        roomVersion: 2,
+        engineVersion: 'v2' as const,
+        mode: 'rollback' as const,
+        listed: true,
+        hasPassword: false,
+        captureAllowed: false,
+        roomOwnerId: 'p1',
+        matchHostSlot: 0,
+        attemptId: 3,
+        delay: 2,
+        gameId: 'ssb64',
+        romSha256: 'a'.repeat(64),
+        sessionSaveHash: null,
+        seats: [0, 1, 2, 3].map((slot) => ({
+          slot,
+          pid: slot === 0 ? 'p1' : slot === 1 ? 'p2' : null,
+          name: slot === 0 ? 'Alice' : slot === 1 ? 'Bob' : null,
+          seatGeneration: slot < 2 ? 1 : 0,
+          connected: slot < 2,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: true,
+          sealedAtFrame: null,
+        })),
+        spectatorCount: 0,
+        state: 'playing' as const,
+      };
+      sock.emit('message', {
+        data: JSON.stringify({
+          type: 'joined',
+          role: 'player',
+          slot: pid === 'p1' ? 0 : 1,
+          seatGeneration: 1,
+          reconnectToken: 'tok-ret',
+          view: baseView,
+        }),
+      });
+      probe.onReturnToLobby?.();
+      // Lobby state must not emit end-attempt even for host
+      sock.emit('message', {
+        data: JSON.stringify({
+          type: 'room-view',
+          view: { ...baseView, roomVersion: 3, state: 'lobby', matchHostSlot: null },
+        }),
+      });
+      probe.onReturnToLobby?.();
+      return sent;
+    } finally {
+      app.dispose();
+      for (const name of globals) Reflect.deleteProperty(globalThis, name);
+    }
+  };
+
+  const hostSent = await runRoleCase('p1', 'Alice');
+  const hostEnds = hostSent.filter((raw) => raw.includes('"end-attempt"'));
+  assert.deepEqual(hostEnds, [JSON.stringify({ type: 'end-attempt', attemptId: 3 })]);
+
+  const guestSent = await runRoleCase('p2', 'Bob');
+  const guestEnds = guestSent.filter((raw) => raw.includes('"end-attempt"'));
+  assert.deepEqual(guestEnds, []);
+});

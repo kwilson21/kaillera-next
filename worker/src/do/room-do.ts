@@ -10,6 +10,7 @@ import {
   buildAttemptStartedOutcome,
   buildJoinedOutcome,
   buildLeftOutcome,
+  buildRoomViewOutcome,
   buildSealReportOutcome,
   collectUnbroadcastedSealRequests,
   collectWakeBroadcasts,
@@ -280,15 +281,24 @@ export class RoomDOController {
 
     if (msg.type === 'rtc-signal') return evaluateRtcSignalRelay(room, att, msg, wakeBroadcasts);
 
-    if (msg.type === 'start-attempt') {
+    if (msg.type === 'start-attempt' || msg.type === 'end-attempt') {
       if (!att || !att.joined || att.role !== 'player') {
         return this.err('UNAUTHORIZED', 'Player join required', wakeBroadcasts);
       }
-      const started = room.startAttempt(att.pid, msg.mode, msg.delay, msg.romSha256, msg.sessionSaveHash, nowMs);
-      if (!started.ok) return this.err('START_REJECTED', started.reason ?? 'Cannot start attempt', wakeBroadcasts);
+      const res =
+        msg.type === 'start-attempt'
+          ? room.startAttempt(att.pid, msg.mode, msg.delay, msg.romSha256, msg.sessionSaveHash, nowMs)
+          : room.endAttempt(att.pid, msg.attemptId, nowMs);
+      if (!res.ok) {
+        const code = msg.type === 'start-attempt' ? 'START_REJECTED' : 'END_REJECTED';
+        return this.err(code, res.reason ?? 'Attempt transition rejected', wakeBroadcasts);
+      }
       this.activeSealBroadcasted.clear();
       await this.commitAndPublish(nowMs, false);
-      return buildAttemptStartedOutcome(started.attemptId, this.viewOf(room), wakeBroadcasts);
+      const view = this.viewOf(room);
+      return msg.type === 'start-attempt'
+        ? buildAttemptStartedOutcome(room.attemptId, view, wakeBroadcasts)
+        : buildRoomViewOutcome(view, wakeBroadcasts);
     }
 
     if (msg.type === 'seal-report') {
@@ -393,27 +403,21 @@ export class RoomDOController {
     if (!this.room || !att || !att.joined) {
       return { ignoredStale: true, view: this.room ? this.viewOf(this.room) : null, broadcasts: [] };
     }
-
-    if (att.role === 'spectator') {
-      const ok = disconnectSpectator(
-        this.room,
-        this.sfuSessions,
-        this.sfuSessionRateLog,
-        this.sql,
-        att.pid,
-        connectionId,
-        this.sfuSessionMids,
-        this.onSfuSessionsEvicted,
-      );
-      if (!ok) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
-      await this.commitAndPublish(nowMs, false);
-      const view = this.viewOf(this.room);
-      return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };
-    }
-
-    if (att.slot === null) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
-    const res = this.room.handleSocketClose(att.slot, att.seatGeneration, att.connectionId, nowMs);
-    if (res.ignoredStale) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
+    const closeOk =
+      att.role === 'spectator'
+        ? disconnectSpectator(
+            this.room,
+            this.sfuSessions,
+            this.sfuSessionRateLog,
+            this.sql,
+            att.pid,
+            connectionId,
+            this.sfuSessionMids,
+            this.onSfuSessionsEvicted,
+          )
+        : att.slot !== null &&
+          !this.room.handleSocketClose(att.slot, att.seatGeneration, att.connectionId, nowMs).ignoredStale;
+    if (!closeOk) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
     await this.commitAndPublish(nowMs, false);
     const view = this.viewOf(this.room);
     return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };

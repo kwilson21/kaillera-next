@@ -279,13 +279,9 @@ export async function mountPlayV2Dom(
     onAudioMuteChange: (muted) => {
       audioMuted = muted;
       liveEmulator?.setAudioMuted(muted);
-      if (muted) {
-        audioRing.flush();
-      }
+      if (muted) audioRing.flush();
     },
-    onAudioFlush: () => {
-      audioRing.flush();
-    },
+    onAudioFlush: () => audioRing.flush(),
     onResumeSavedMatch: (meta) => {
       void matchSaveStore
         .load({
@@ -324,11 +320,7 @@ export async function mountPlayV2Dom(
     controller.handleWindowBlur();
   };
   const onPageHide = (): void => {
-    if (lastSnapshot) {
-      void saveMatchCheckpoint(lastSnapshot.frame, lastSnapshot.bytes).catch(() => {
-        // Best-effort 2-minute return snapshot on pagehide.
-      });
-    }
+    if (lastSnapshot) void saveMatchCheckpoint(lastSnapshot.frame, lastSnapshot.bytes).catch(() => {});
   };
   globalThis.addEventListener('blur', onBlur);
   globalThis.addEventListener('pagehide', onPageHide);
@@ -445,7 +437,14 @@ export async function mountPlayV2Dom(
       },
       onReturnToLobby: () => {
         recoverShellWait(shellBinder, 'core-worker-boot-ready');
-        shellBinder?.noteBootRejected(controller.getLatestView()?.attemptId ?? null);
+        const view = controller.getLatestView();
+        shellBinder?.noteBootRejected(view?.attemptId ?? null);
+        const localSlot = controller.getLocalSlot();
+        const isHost =
+          view !== null &&
+          localSlot !== null &&
+          (view.matchHostSlot === localSlot || view.seats[localSlot]?.pid === view.roomOwnerId);
+        if (isHost && view.state === 'playing' && view.attemptId > 0) controller.endAttempt(view.attemptId);
       },
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');

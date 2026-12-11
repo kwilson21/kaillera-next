@@ -123,6 +123,12 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
     .strict(),
   z
     .object({
+      type: z.literal('end-attempt'),
+      attemptId: AttemptIdSchema,
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal('seal-report'),
       attemptId: AttemptIdSchema,
       departedSlot: SlotSchema,

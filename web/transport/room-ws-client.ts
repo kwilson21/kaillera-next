@@ -237,6 +237,10 @@ export class RoomWsClient {
     return this.send({ type: 'leave' });
   }
 
+  sendEndAttempt(attemptId: number): boolean {
+    return this.send({ type: 'end-attempt', attemptId });
+  }
+
   sendRtcSignal(msg: ControlRtcSignal): boolean {
     return this.send(ControlRtcSignalSchema.parse(msg));
   }

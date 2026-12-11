@@ -282,6 +282,10 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
     assert.equal(dom.desyncBanner.hidden, true);
     assert.equal(dom.delayReadout.textContent, '2f');
 
+    // Host endAttempt sends { type: 'end-attempt', attemptId } over WS
+    assert.equal(controller.endAttempt(2), true);
+    assert.ok(sentWs.some((raw) => raw === JSON.stringify({ type: 'end-attempt', attemptId: 2 })));
+
     // Clicking Leave Room sends explicit { type: 'leave' } before closing socket
     leaveBtn.click();
     assert.ok(sentWs.some((raw) => raw.includes('"type":"leave"')));
