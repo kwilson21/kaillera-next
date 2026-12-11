@@ -40,7 +40,10 @@ export function mountPlaySiteChrome(opts: PlaySiteChromeOptions): PlaySiteChrome
   const versionGuard = startVersionGuard({
     doc: opts.doc,
     fetchImpl: opts.fetchImpl,
-    isMatchActive: () => opts.getShellBinder()?.getState().screen === 'playing',
+    isMatchActive: () => {
+      const screen = opts.getShellBinder()?.getState().screen;
+      return screen === 'playing' || screen === 'loading' || screen === 'gesture';
+    },
   });
   return {
     feedback,

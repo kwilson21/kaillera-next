@@ -126,14 +126,16 @@ function createTwoPeerServer() {
     const disk = resolve(ROOT, path.startsWith('/workers/') ? `web/static/dist/${path.slice(9)}` : `web${path}`);
     if (!disk.startsWith(resolve(ROOT, 'web'))) return res.writeHead(403).end();
     try {
+      const body = readFileSync(disk);
       const ext = extname(disk);
       res.writeHead(200, {
         'Content-Type': MIME[ext] ?? 'application/octet-stream',
         ...buildResponseHeaders(path, ext === '.html'),
       });
-      res.end(readFileSync(disk));
+      return res.end(body);
     } catch {
-      res.writeHead(404).end('not found');
+      if (!res.headersSent) res.writeHead(404);
+      return res.end('not found');
     }
   });
 

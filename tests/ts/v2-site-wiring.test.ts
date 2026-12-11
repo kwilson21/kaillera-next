@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { mountPlaySiteChrome } from '../../web/play/s3b-binders.ts';
+import { initShellState, type PrimaryScreen } from '../../web/play/shell-machine.ts';
 import { buildPlaySessionContext } from '../../web/play/site-meta-binder.ts';
+import { startVersionGuard } from '../../web/site/version-guard.ts';
 import { checkStrictCsp } from './play-parity.ts';
-import { createFakeSiteDom } from './site-chrome-test-dom.ts';
+import { createFakeSiteDom, flushMicrotasks } from './site-chrome-test-dom.ts';
 
 const REPO_ROOT = new URL('../../', import.meta.url);
 const readRepo = (rel: string): string => readFileSync(new URL(rel, REPO_ROOT), 'utf8');
@@ -88,6 +90,49 @@ describe('CSP, Play site-chrome integration, architecture boundaries, and <=500 
     assert.match(playHtml, /href="\/site\/site-v2\.css"/);
     assert.match(playHtml, new RegExp(`id="${PLAY_IDS.knVersion}"[\\s\\S]*?role="button"[\\s\\S]*?tabindex="0"`));
     assert.match(readRepo('web/play/index.ts'), /mountPlaySiteChrome\s*\(/);
+  });
+
+  it('treats __KN_ASSET_VERSION__ placeholder as unstamped no-op and defers version reload during loading/gesture/playing', async (t: TestContext) => {
+    const placeholderDom = createFakeSiteDom({ metaVersion: '__KN_ASSET_VERSION__' });
+    let placeholderFetches = 0;
+    const noopGuard = startVersionGuard({
+      doc: placeholderDom.doc,
+      eventTarget: null,
+      fetchImpl: (async () => {
+        placeholderFetches += 1;
+        return Response.json({ version: '0.78.0' });
+      }) satisfies typeof fetch,
+    });
+    t.after(() => noopGuard.dispose());
+    assert.equal(await noopGuard.checkNow(), 'nothing');
+    await flushMicrotasks();
+    assert.equal(placeholderFetches, 0);
+
+    for (const screen of ['loading', 'gesture', 'playing'] as const satisfies readonly PrimaryScreen[]) {
+      const { doc } = createFakeSiteDom({ gameIds: true, metaVersion: '1.0.0' });
+      let currentScreen: PrimaryScreen = screen;
+      let calls = 0;
+      const helper = mountPlaySiteChrome({
+        doc,
+        fetchImpl: (async () => {
+          calls += 1;
+          return Response.json({ version: calls === 1 ? '1.0.0' : '2.0.0' });
+        }) satisfies typeof fetch,
+        localPid: 'p0',
+        getShellBinder: () => ({
+          getState: () => ({ ...initShellState(), screen: currentScreen }),
+          dispatch: () => initShellState(),
+        }),
+        getLatestView: () => null,
+        notices: { showToast: () => true },
+      });
+      t.after(() => helper.dispose());
+      await flushMicrotasks();
+      assert.equal(await helper.versionGuard.checkNow(), 'waiting-for-idle', `expected defer on ${screen}`);
+      currentScreen = 'lobby';
+      assert.equal(await helper.versionGuard.checkNow(), 'reload-on-idle', `expected reload after leaving ${screen}`);
+      helper.dispose();
+    }
   });
 
   it('negative controls: CSP mutant on play-v2.html fails checkStrictCsp', () => {

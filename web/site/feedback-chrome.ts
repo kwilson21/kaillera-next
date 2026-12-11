@@ -124,6 +124,7 @@ export function bindFeedbackChrome(opts: FeedbackChromeOptions): FeedbackChromeH
   const modal = makeEl(doc, 'div', 'kn-fb-modal');
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-label', 'Send Feedback');
+  setElementShown(modal, false);
 
   const header = makeEl(doc, 'div', 'kn-fb-header');
   const closeBtn = makeEl(doc, 'button', 'kn-fb-close', '×');
@@ -201,11 +202,13 @@ export function bindFeedbackChrome(opts: FeedbackChromeOptions): FeedbackChromeH
     if (disposed) return;
     backdrop.hidden = false;
     toggleClass(backdrop, 'open', true);
+    setElementShown(modal, true);
     messageBox.focus?.();
   };
 
   const close = (): void => {
     toggleClass(backdrop, 'open', false);
+    setElementShown(modal, false);
     backdrop.hidden = true;
   };
 

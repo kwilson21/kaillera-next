@@ -19,6 +19,15 @@ export const N64_BTN_Z = 1 << 12;
 
 const STICK_RANGE = 83;
 const STICK_DEADZONE = 0.14;
+const DIALOG_OPEN_SELECTOR = 'dialog[open], [role="dialog"]:not(.hidden):not([hidden])';
+
+function isDialogElementShown(el: Element): boolean {
+  if (el.tagName?.toLowerCase() === 'dialog') return true;
+  if ('closest' in el && typeof el.closest === 'function') {
+    return el.closest('[hidden], .hidden') === null;
+  }
+  return true;
+}
 
 export interface GamepadButtonLike {
   readonly pressed: boolean;
@@ -79,8 +88,8 @@ export interface LiveInputBinding {
 
 /**
  * Binds keyboard (`createKeyboardInputTracker`), Gamepad API, and optional touch buttons to `InputSabWriter` (D12).
- * Suppresses game keys while typing or when a `<dialog open>` is visible, and clears held & latched state on
- * `blur` or hidden `visibilitychange`.
+ * Suppresses game keys while typing or when a `<dialog open>` or visible `[role="dialog"]` is open, and clears held &
+ * latched state on `blur` or hidden `visibilitychange`.
  */
 export function bindLiveInputControls(
   inputSab: SharedArrayBuffer,
@@ -104,7 +113,13 @@ export function bindLiveInputControls(
     return false;
   };
 
-  const isDialogOpen = (): boolean => (target.querySelector?.('dialog[open]') ?? null) !== null;
+  const isDialogOpen = (): boolean => {
+    if (typeof target.querySelectorAll === 'function') {
+      return Array.from(target.querySelectorAll(DIALOG_OPEN_SELECTOR)).some(isDialogElementShown);
+    }
+    const el = target.querySelector?.(DIALOG_OPEN_SELECTOR) ?? null;
+    return el !== null && isDialogElementShown(el);
+  };
   const isSuppressed = (evTarget: EventTarget | null): boolean => isTypingTarget(evTarget) || isDialogOpen();
 
   const computeAndPublish = (): void => {
