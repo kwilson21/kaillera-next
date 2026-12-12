@@ -215,46 +215,27 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'export-resync-snapshot') {
     driver?.pause();
     cancelTimer();
-    const fail = (): void =>
-      post({
-        kind: 'resync-snapshot-exported',
-        generation: msg.generation,
-        requestId: msg.requestId,
-        frame: -1,
-        snapshotBytes: null,
-      });
+    const { generation, requestId } = msg;
+    const tx = (frame: number, snapshotBytes: ArrayBuffer | null): void => {
+      const m = { kind: 'resync-snapshot-exported' as const, generation, requestId, frame, snapshotBytes };
+      if (snapshotBytes) scope.postMessage(m, [snapshotBytes]);
+      else post(m);
+    };
     const [d, c] = [driver, core];
-    if (!c || !d) return fail();
-    const target = msg.targetFrame >= 0 ? msg.targetFrame : d.getConfirmedFrame();
-    const bytes = (target >= 0 ? c.exportSnapshot(target) : null) ?? c.exportSnapshot(-1);
-    if (!bytes || bytes.byteLength < 12) return fail();
-    const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true);
+    const target = d && msg.targetFrame >= 0 ? msg.targetFrame : (d?.getConfirmedFrame() ?? -1);
+    const bytes = c && d ? ((target >= 0 ? c.exportSnapshot(target) : null) ?? c.exportSnapshot(-1)) : null;
+    if (!bytes || bytes.byteLength < 12) return tx(-1, null);
     const ab = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(ab).set(bytes);
-    scope.postMessage(
-      {
-        kind: 'resync-snapshot-exported',
-        generation: msg.generation,
-        requestId: msg.requestId,
-        frame,
-        snapshotBytes: ab,
-      },
-      [ab],
-    );
+    tx(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true), ab);
   } else if (msg.kind === 'install-resync-snapshot') {
     driver?.pause();
     cancelTimer();
-    const snapshotFrame =
-      msg.snapshotBytes.byteLength >= 12 ? new DataView(msg.snapshotBytes).getInt32(8, true) : msg.targetFrame;
-    const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(msg.snapshotBytes)));
-    if (ok) driver?.resetResyncBaseline(snapshotFrame);
-    post({
-      kind: 'resync-snapshot-installed',
-      generation: msg.generation,
-      requestId: msg.requestId,
-      frame: snapshotFrame,
-      ok,
-    });
+    const { generation, requestId, snapshotBytes } = msg;
+    const frame = snapshotBytes.byteLength >= 12 ? new DataView(snapshotBytes).getInt32(8, true) : msg.targetFrame;
+    const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
+    if (ok) driver?.resetResyncBaseline(frame);
+    post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
   } else {
     void handleStop(msg.generation);
   }

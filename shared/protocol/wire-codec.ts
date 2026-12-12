@@ -30,6 +30,8 @@ export interface InputPacket {
   readonly ackFrame: number;
   /** Ordered newest-first: frames[0] belongs to startFrame, frames[i] belongs to startFrame - i. */
   readonly frames: readonly N64Input[];
+  /** 2-bit generation counter (0..3) stamped across paused resync boundaries. */
+  readonly resyncGen?: number | undefined;
 }
 
 export type DecodeFailureCode =
@@ -49,7 +51,7 @@ export type DecodeResult =
 // Header layout (16 bytes, big-endian):
 //   0..1  uint16 magic (0x4B4E = 'KN')
 //   2     uint8  version (WIRE_VERSION = 2)
-//   3     uint8  flags: bits 0..1 = slot (0..3), bits 2..5 = frameCount (1..REDUNDANCY_K), bits 6..7 = 0
+//   3     uint8  flags: bits 0..1 = slot (0..3), bits 2..5 = frameCount (1..REDUNDANCY_K), bits 6..7 = resyncGen (0..3)
 //   4..7  uint32 attemptId
 //   8..11 uint32 startFrame
 //  12..15 int32  ackFrame (-1 when none received yet)
@@ -96,7 +98,8 @@ export function encodeInputPacket(packet: InputPacket): Uint8Array {
   buf[0] = (INPUT_PACKET_MAGIC >>> 8) & 0xff;
   buf[1] = INPUT_PACKET_MAGIC & 0xff;
   buf[2] = WIRE_VERSION;
-  buf[3] = (packet.slot & 0x03) | ((count & 0x0f) << 2);
+  const resyncGen = (packet.resyncGen ?? 0) & 0x03;
+  buf[3] = (packet.slot & 0x03) | ((count & 0x0f) << 2) | (resyncGen << 6);
 
   const attemptId = packet.attemptId >>> 0;
   buf[4] = (attemptId >>> 24) & 0xff;
@@ -180,9 +183,7 @@ export function decodeInputPacket(bytes: Uint8Array): DecodeResult {
     return { ok: false, code: 'unsupported_version' };
   }
   const flags = bytes[3]!;
-  if ((flags & 0xc0) !== 0) {
-    return { ok: false, code: 'invalid_slot' };
-  }
+  const resyncGen = (flags >>> 6) & 0x03;
   const slot = flags & 0x03;
   if (slot >= MAX_PLAYERS) {
     return { ok: false, code: 'invalid_slot' };
@@ -225,8 +226,9 @@ export function decodeInputPacket(bytes: Uint8Array): DecodeResult {
     return { ok: false, code: 'truncated_body' };
   }
 
-  return {
-    ok: true,
-    packet: { version, attemptId, slot, startFrame, ackFrame, frames },
-  };
+  const packet: InputPacket =
+    resyncGen !== 0
+      ? { version, attemptId, slot, startFrame, ackFrame, frames, resyncGen }
+      : { version, attemptId, slot, startFrame, ackFrame, frames };
+  return { ok: true, packet };
 }

@@ -154,6 +154,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   if (optNeural) optNeural.checked = neuralEnabled;
   let neuralModelB64: string | null = null;
   let syncStallClear: () => void = () => {};
+  let [resyncGen, resyncPaused] = [0, false];
+  let resyncAttempt: number | null = null;
   let resync: ReturnType<typeof mountResyncCoordinator> | null = null;
 
   const sync = new LiveNetplaySync({
@@ -161,7 +163,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     onDesyncNotice: (notice) => {
       controller.handleDesyncNotice(notice);
-      void resync?.onDesyncNotice(notice);
+      resync?.onDesyncNotice(notice);
     },
     onSealTailInput: (attemptId, slot, frame, input) => {
       session.routeRemoteInput(attemptId, slot, frame, input);
@@ -194,6 +196,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
           startFrame: msg.startFrame,
           ackFrame: msg.ackFrame,
           frames: msg.frames,
+          resyncGen,
         });
         if (msg.targetSlot !== undefined) transport.sendInputs(payload, msg.targetSlot);
         else transport.sendInputs(payload);
@@ -203,9 +206,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         sync.sendGapAsk(msg.attemptId, msg.targetSlot, msg.fromFrame, msg.toFrame);
         break;
       case 'stats':
-        if (perfReadout) {
-          perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
-        }
+        if (perfReadout) perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
         opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks });
         break;
       case 'confirmed-hash':
@@ -259,7 +260,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
     onBootFailed: (message) => failBoot(message),
     onTornDown: () => {
-      retryInFlight = false;
+      [retryInFlight, resyncPaused, resyncGen, resyncAttempt] = [false, false, 0, null];
       syncStallClear();
       showOverlay();
       runningText = '';
@@ -275,7 +276,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getView: () => controller.getLatestView(),
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
-    onResyncCompleted: (frame) => sync.resetResyncBaseline(frame),
+    onPauseStateChange: (paused) => (resyncPaused = paused),
+    onResyncCompleted: (frame, gen) => {
+      resyncGen = gen;
+      sync.resetResyncBaseline(frame);
+      session.clearRemoteInputs();
+    },
     onStatus,
   });
 
@@ -313,7 +319,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const decoded = decodeInputPacket(payload);
     if (!decoded.ok) return;
     const pkt = decoded.packet;
-    if (pkt.slot !== fromSlot) return;
+    if (pkt.slot !== fromSlot || resyncPaused || (pkt.resyncGen ?? 0) !== resyncGen) return;
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
@@ -449,6 +455,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
 
   return {
     applyRoomView(view: RoomView): void {
+      if (view.attemptId !== resyncAttempt) [resyncAttempt, resyncGen, resyncPaused] = [view.attemptId, 0, false];
       sync.syncRoomView(view);
       resync?.syncRoomView(view);
       session.applyRoomView(view);

@@ -146,6 +146,12 @@ export class EngineSession {
     this.opts.host.postGapAsk?.(fromSlot, targetSlot, fromFrame, toFrame);
   }
 
+  /** Drops buffered pre-resync remote inputs on paused resync completion. */
+  clearRemoteInputs(): void {
+    this.pending = [];
+    this.future.clear();
+  }
+
   /** Stops any stalled/failed worker cleanly while preserving the loaded ROM so the user can retry. */
   async abortAttempt(): Promise<void> {
     if (this.disposed) return;

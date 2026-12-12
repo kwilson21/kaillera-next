@@ -138,11 +138,12 @@ export const ControlManualResyncRequestSchema = z
   })
   .strict();
 
+const R = { attemptId: AttemptIdSchema, resyncId: z.string().min(1).max(64) };
+const RB = { type: z.literal('resync-offer'), ...R, hostSlot: SlotSchema, targetSlot: SlotSchema };
 export const ControlResyncPauseSchema = z
   .object({
     type: z.literal('resync-pause'),
-    attemptId: AttemptIdSchema,
-    resyncId: z.string().min(1).max(64),
+    ...R,
     hostSlot: SlotSchema,
     targetFrame: FrameSchema,
     reason: z.enum(['manual', 'auto']),
@@ -151,38 +152,25 @@ export const ControlResyncPauseSchema = z
 
 export const ControlResyncOfferSchema = z
   .object({
-    type: z.literal('resync-offer'),
-    attemptId: AttemptIdSchema,
-    resyncId: z.string().min(1).max(64),
-    hostSlot: SlotSchema,
+    ...RB,
     targetFrame: FrameSchema,
     transferId: z.string().min(1).max(64),
-    totalBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(32 * 1024 * 1024),
+    totalBytes: z.number().int().min(1).max(33_554_432),
     sha256: Sha256HexSchema,
   })
   .strict();
 
 export const ControlResyncReadySchema = z
-  .object({
-    type: z.literal('resync-ready'),
-    attemptId: AttemptIdSchema,
-    resyncId: z.string().min(1).max(64),
-    slot: SlotSchema,
-    ok: z.boolean(),
-  })
+  .object({ type: z.literal('resync-ready'), ...R, slot: SlotSchema, ok: z.boolean() })
   .strict();
 
 export const ControlResyncResumeSchema = z
   .object({
     type: z.literal('resync-resume'),
-    attemptId: AttemptIdSchema,
-    resyncId: z.string().min(1).max(64),
+    ...R,
     targetFrame: FrameSchema,
     ok: z.boolean().optional(),
+    resyncGen: z.number().int().min(0).max(3).optional(),
   })
   .strict();
 

@@ -10,27 +10,29 @@ import { isHostResyncMode, type HostResyncMode } from './host-settings.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { setShown } from './shell-binder.ts';
 
+type Snap = { readonly frame: number; readonly bytes: Uint8Array } | null;
 export interface ResyncCoordinatorOptions {
   readonly transport: TransportAdapter;
   readonly core: {
     pause(): void;
     resume(): void;
-    exportResyncSnapshot(targetFrame: number): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
-    installResyncSnapshot(targetFrame: number, bytes: Uint8Array): Promise<boolean>;
+    exportResyncSnapshot(f: number): Promise<Snap>;
+    installResyncSnapshot(f: number, b: Uint8Array): Promise<boolean>;
   };
   readonly getView: () => RoomView | null;
   readonly getLocalSlot: () => number | null;
   readonly getResyncMode: () => HostResyncMode;
-  readonly getAttemptId?: (() => number | null) | undefined;
-  readonly nowMs?: (() => number) | undefined;
-  readonly startWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
-  readonly readyTimeoutMs?: number | undefined;
-  readonly onStatus?: ((message: string) => void) | undefined;
-  readonly onResyncCompleted?: ((frame: number) => void) | undefined;
-  readonly mutantSkipResyncPause?: boolean | undefined;
-  readonly mutantSkipHostAuthCheck?: boolean | undefined;
+  readonly getAttemptId?: () => number | null;
+  readonly nowMs?: () => number;
+  readonly startWait?: (cb: () => void, ms: number) => FrontierWaitHandle;
+  readonly readyTimeoutMs?: number;
+  readonly onStatus?: (msg: string) => void;
+  readonly onPauseStateChange?: (paused: boolean) => void;
+  readonly onResyncCompleted?: (frame: number, resyncGen: number) => void;
+  readonly mutantSkipResyncPause?: boolean;
+  readonly mutantSkipHostAuthCheck?: boolean;
 }
-interface Session {
+type Session = {
   readonly attemptId: number;
   readonly resyncId: string;
   readonly targetFrame: number;
@@ -38,14 +40,11 @@ interface Session {
   readonly pending?: Set<number>;
   readonly hostSlot?: number;
   readonly transferId?: string;
-}
+};
 
 const seatReady = (s: RoomView['seats'][number]): boolean => Boolean(s.pid && s.connected && s.sealedAtFrame === null);
-const readyTargets = (view: RoomView | null, host: number): number[] => {
-  const out: number[] = [];
-  if (view) for (const s of view.seats) if (s.slot !== host && seatReady(s)) out.push(s.slot);
-  return out;
-};
+const readyTargets = (v: RoomView | null, host: number): number[] =>
+  v ? v.seats.flatMap((s) => (s.slot !== host && seatReady(s) ? [s.slot] : [])) : [];
 
 export class ResyncCoordinator {
   private readonly o: ResyncCoordinatorOptions;
@@ -56,32 +55,31 @@ export class ResyncCoordinator {
   private guest: Session | null = null;
   private preparing = false;
   private seq = 0;
-  private lastAttempt: number | null = null;
-  private lastAutoMs = Number.NEGATIVE_INFINITY;
-  private autoCount = 0;
+  private resyncGen = 0;
   private disposed = false;
+  private lastDesyncFrame: number | null = null;
+  private lastAttempt: number | null = null;
 
   constructor(opts: ResyncCoordinatorOptions) {
     this.o = opts;
     // SAFETY: Optional runtime check for SFU transports exposing WebRTC DataChannel backpressure telemetry.
     const c = opts.transport as TransportAdapter & Partial<ControlBufferPort>;
-    const getAmt = typeof c.getControlBufferedAmount === 'function' ? c.getControlBufferedAmount.bind(c) : null;
-    const onLow = typeof c.onControlBufferLow === 'function' ? c.onControlBufferLow.bind(c) : null;
-    const buffer: ControlBufferPort = {
-      getControlBufferedAmount: getAmt ?? (() => 0),
-      onControlBufferLow: onLow ?? (() => () => {}),
-      hasControlBufferMonitor: getAmt && onLow ? (c.hasControlBufferMonitor?.bind(c) ?? (() => true)) : () => false,
-    };
+    const okMon = typeof c.getControlBufferedAmount === 'function' && typeof c.onControlBufferLow === 'function';
     this.xfer = new ControlTransferManager({
       transport: opts.transport,
-      buffer,
       nowMs: () => this.o.nowMs?.() ?? Date.now(),
       stallDeadlineMs: opts.readyTimeoutMs ?? 10_000,
-      onEvent: (ev) => this.onTransfer(ev),
+      onEvent: (ev: TransferEvent) => this.onTransfer(ev),
+      buffer: {
+        getControlBufferedAmount: () => c.getControlBufferedAmount?.() ?? 0,
+        onControlBufferLow: (cb) => c.onControlBufferLow?.(cb) ?? (() => {}),
+        hasControlBufferMonitor: () => (okMon ? (c.hasControlBufferMonitor?.() ?? true) : false),
+      },
     });
     this.unsub = opts.transport.onControl((from, msg) => this.onControl(from, msg));
   }
 
+  getResyncGen = (): number => this.resyncGen;
   private aid = (): number | null => this.o.getAttemptId?.() ?? this.o.getView()?.attemptId ?? null;
   private mkWait(cb: () => void): FrontierWaitHandle {
     const ms = this.o.readyTimeoutMs ?? 10_000;
@@ -92,26 +90,32 @@ export class ResyncCoordinator {
     return { cancel: done, done };
   }
   private updatePump(): void {
-    const active = !this.disposed && (this.host !== null || this.guest !== null);
+    const active = !this.disposed && Boolean(this.host || this.guest);
     if (active && !this.pump) this.pump = setInterval(() => this.xfer.tick(this.o.nowMs?.() ?? Date.now()), 25);
     else if (!active && this.pump) {
       clearInterval(this.pump);
       this.pump = null;
     }
   }
-  private sendResume(attemptId: number, resyncId: string, targetFrame: number, ok: boolean): void {
-    this.o.transport.sendControl({ type: 'resync-resume', attemptId, resyncId, targetFrame, ok });
+  private setPaused(paused: boolean): void {
+    this.o.onPauseStateChange?.(paused);
+    if (paused) this.o.core.pause();
+    else this.o.core.resume();
+  }
+  private txResume(aid: number, resyncId: string, targetFrame: number, ok: boolean, gen?: number): void {
+    const b = { type: 'resync-resume' as const, attemptId: aid, resyncId, targetFrame, ok };
+    this.o.transport.sendControl(gen === undefined ? b : { ...b, resyncGen: gen });
   }
   private finish(ok: boolean, frame: number, reason?: string): void {
-    this.o.core.resume();
-    if (ok) this.o.onResyncCompleted?.(frame);
+    if (ok) this.o.onResyncCompleted?.(frame, this.resyncGen);
+    this.setPaused(false);
     this.o.onStatus?.(ok ? `Resynced at frame ${frame}.` : `Resync cancelled (${reason}); resuming match.`);
   }
 
   syncRoomView(view: RoomView): void {
     if (this.disposed) return;
     if (this.lastAttempt !== view.attemptId) {
-      [this.lastAttempt, this.autoCount, this.lastAutoMs] = [view.attemptId, 0, Number.NEGATIVE_INFINITY];
+      [this.lastAttempt, this.resyncGen, this.lastDesyncFrame] = [view.attemptId, 0, null];
       this.endSession('host', 'attempt changed');
       this.endSession('guest', 'attempt changed');
     }
@@ -130,95 +134,98 @@ export class ResyncCoordinator {
     if (pend.size === 0) this.endSession('host', null);
   }
 
-  async requestManualResync(): Promise<boolean> {
-    return this.o.getResyncMode() === 'off' ? false : this.beginHost('manual', -1);
+  requestManualResync(): Promise<boolean> {
+    return this.o.getResyncMode() === 'off'
+      ? Promise.resolve(false)
+      : this.beginHost('manual', this.lastDesyncFrame ?? -1);
   }
-  async onDesyncNotice(n: DesyncNotice): Promise<boolean> {
-    if (this.disposed || this.o.getResyncMode() !== 'auto') return false;
-    const now = this.o.nowMs?.() ?? Date.now();
-    return now - this.lastAutoMs >= 5000 && this.autoCount < 3 && n.attemptId === this.aid()
-      ? this.beginHost('auto', n.frame)
-      : false;
+  onDesyncNotice(n: DesyncNotice): boolean {
+    if (!this.disposed && n.attemptId === this.aid()) this.lastDesyncFrame = n.frame;
+    return false;
   }
 
   private async beginHost(reason: 'manual' | 'auto', hint: number): Promise<boolean> {
     if (this.disposed || this.preparing || this.host || this.guest) return false;
     const [view, slot, aid] = [this.o.getView(), this.o.getLocalSlot(), this.aid()];
-    if (!view || view.state !== 'playing' || slot === null || aid === null || aid <= 0) return false;
+    if (!view || view.state !== 'playing' || slot === null || !aid || aid <= 0) return false;
     if (this.o.mutantSkipHostAuthCheck !== true && slot !== view.matchHostSlot) return false;
     const initTargets = readyTargets(view, slot);
-    if (reason === 'auto') [this.lastAutoMs, this.autoCount] = [this.o.nowMs?.() ?? Date.now(), this.autoCount + 1];
-    const resyncId = `resync-${aid}-${(this.seq += 1)}`;
-    const tp = this.o.transport;
+    this.lastDesyncFrame = null;
+    const [resyncId, pf] = [`resync-${aid}-${(this.seq += 1)}`, Number.isInteger(hint) && hint >= 0 ? hint : 0];
     const live = (): boolean => !this.disposed && this.aid() === aid;
-    this.preparing = true;
-    this.o.core.pause();
-    this.o.onStatus?.(reason === 'auto' ? 'Desync detected — pausing match to resync…' : 'Pausing match to resync…');
-    if (this.o.mutantSkipResyncPause !== true)
-      tp.sendControl({ type: 'resync-pause', attemptId: aid, resyncId, hostSlot: slot, targetFrame: hint, reason });
     try {
+      this.preparing = true;
+      this.setPaused(true);
+      this.o.onStatus?.('Pausing match to resync…');
+      const p = { type: 'resync-pause' as const, attemptId: aid, resyncId, hostSlot: slot, targetFrame: pf, reason };
+      if (!this.o.mutantSkipResyncPause) this.o.transport.sendControl(p);
       let exp = await this.o.core.exportResyncSnapshot(hint);
       if (!exp && hint >= 0 && live()) exp = await this.o.core.exportResyncSnapshot(-1);
       const sha256 = exp && live() ? await computeSha256Hex(exp.bytes) : null;
       const installed = exp && sha256 && live() ? await this.o.core.installResyncSnapshot(exp.frame, exp.bytes) : false;
-      if (!live()) return false;
-      const targets = readyTargets(this.o.getView(), slot);
-      const ok = Boolean(exp && sha256 && installed);
-      const frame = exp?.frame ?? Math.max(0, hint);
+      if (!live()) {
+        this.o.onPauseStateChange?.(false);
+        return false;
+      }
+      const [ok, targets, frame] = [
+        Boolean(exp && sha256 && installed),
+        readyTargets(this.o.getView(), slot),
+        exp?.frame ?? Math.max(0, hint),
+      ];
       if (!ok || !exp || !sha256 || targets.length === 0) {
-        if (initTargets.length > 0 || targets.length > 0) this.sendResume(aid, resyncId, frame, ok);
+        if (ok) this.resyncGen = (this.resyncGen + 1) & 3;
+        if (initTargets.length > 0 || targets.length > 0)
+          this.txResume(aid, resyncId, frame, ok, ok ? this.resyncGen : undefined);
         this.finish(ok, frame, ok ? undefined : 'export/install failed');
         return ok;
       }
-      const [totalBytes, payload] = [exp.bytes.byteLength, exp.bytes];
       const wait = this.mkWait(() => this.host?.resyncId === resyncId && this.endSession('host', 'timed out'));
       this.host = { attemptId: aid, resyncId, targetFrame: frame, pending: new Set(targets), wait };
       this.updatePump();
-      const base = {
-        type: 'resync-offer' as const,
-        attemptId: aid,
-        resyncId,
-        hostSlot: slot,
-        targetFrame: frame,
-        totalBytes,
-        sha256,
-      };
+      const hdr = { type: 'resync-offer' as const, attemptId: aid, resyncId, hostSlot: slot, targetFrame: frame };
+      const [payload, meta] = [exp.bytes, { totalBytes: exp.bytes.byteLength, sha256 }];
       for (const peer of targets) {
         const transferId = `${resyncId}-s${peer}`;
-        tp.sendControl({ ...base, transferId }, peer);
+        this.o.transport.sendControl({ ...hdr, ...meta, targetSlot: peer, transferId }, peer);
         void this.xfer.startSend({ transferId, recipientSlot: peer, payload, payloadSha256: sha256, attemptId: aid });
       }
       return true;
+    } catch (err) {
+      if (live() && initTargets.length > 0) this.txResume(aid, resyncId, pf, false);
+      if (live()) this.finish(false, pf, err instanceof Error ? err.message : 'resync error');
+      else if (!this.disposed) this.o.onPauseStateChange?.(false);
+      return false;
     } finally {
       this.preparing = false;
     }
   }
 
-  private endSession(role: 'host' | 'guest', cancelReason: string | null, resumeFrame?: number): void {
+  private endSession(role: 'host' | 'guest', reason: string | null, rFrame?: number, nextGen?: number): void {
     const s = role === 'host' ? this.host : this.guest;
     if (!s) return;
     if (role === 'host') this.host = null;
     else this.guest = null;
-    const ok = cancelReason === null;
-    if (ok) s.wait.done();
-    else {
+    const ok = reason === null;
+    if (ok) {
+      s.wait.done();
+      this.resyncGen = nextGen ?? (this.resyncGen + 1) & 3;
+    } else {
       s.wait.cancel();
       if (role === 'host') this.xfer.cancelAllSends('error');
       else if (s.transferId) this.xfer.cancelReceive(s.transferId, 'error');
     }
     this.updatePump();
-    if (role === 'host') this.sendResume(s.attemptId, s.resyncId, s.targetFrame, ok);
-    this.finish(ok, resumeFrame ?? s.targetFrame, cancelReason ?? undefined);
+    if (role === 'host') this.txResume(s.attemptId, s.resyncId, s.targetFrame, ok, ok ? this.resyncGen : undefined);
+    this.finish(ok, rFrame ?? s.targetFrame, reason ?? undefined);
   }
 
   private onControl(from: number, msg: ControlMessage): void {
-    if (this.disposed) return;
     const [aid, view] = [this.aid(), this.o.getView()];
-    if (aid === null || !view || ('attemptId' in msg && msg.attemptId !== aid)) return;
+    if (this.disposed || aid === null || !view || ('attemptId' in msg && msg.attemptId !== aid)) return;
     if (msg.type === 'manual-resync-request') {
       const s = view.seats.find((x) => x.slot === from);
       if (this.o.getResyncMode() !== 'off' && from === msg.requesterSlot && s && seatReady(s))
-        void this.beginHost('manual', -1);
+        void this.beginHost('manual', this.lastDesyncFrame ?? -1);
       return;
     }
     if (msg.type === 'resync-ready') {
@@ -230,42 +237,36 @@ export class ResyncCoordinator {
     const skipAuth = this.o.mutantSkipHostAuthCheck === true;
     if (!skipAuth && from !== view.matchHostSlot) return;
     if (msg.type === 'resync-pause' || msg.type === 'resync-offer') {
-      if (!skipAuth && msg.hostSlot !== view.matchHostSlot) return;
-      this.o.core.pause();
+      const badHost = !skipAuth && msg.hostSlot !== view.matchHostSlot;
+      if (badHost || (msg.type === 'resync-offer' && msg.targetSlot !== this.o.getLocalSlot())) return;
+      this.setPaused(true);
       this.guest?.wait.cancel();
       const { attemptId, resyncId, targetFrame } = msg;
-      const transferId = msg.type === 'resync-offer' ? msg.transferId : '';
+      const tid = msg.type === 'resync-offer' ? msg.transferId : '';
       const wait = this.mkWait(() => this.endSession('guest', 'timed out'));
-      this.guest = { attemptId, resyncId, hostSlot: from, targetFrame, transferId, wait };
+      this.guest = { attemptId, resyncId, hostSlot: from, targetFrame, transferId: tid, wait };
       if (msg.type === 'resync-offer') {
-        this.xfer.expectReceive({
-          transferId,
-          senderSlot: from,
-          totalBytes: msg.totalBytes,
-          expectedSha256: msg.sha256,
-          attemptId: aid,
-        });
+        const { totalBytes, sha256: expectedSha256 } = msg;
+        this.xfer.expectReceive({ transferId: tid, senderSlot: from, totalBytes, expectedSha256, attemptId: aid });
         this.updatePump();
       }
     } else if (msg.type === 'resync-resume' && this.guest?.resyncId === msg.resyncId) {
-      this.endSession('guest', msg.ok === false ? 'host aborted' : null, msg.targetFrame);
+      this.endSession('guest', msg.ok === false ? 'host aborted' : null, msg.targetFrame, msg.resyncGen);
     }
   }
 
   private onTransfer(ev: TransferEvent): void {
-    const [gs, slot, tp] = [this.guest, this.o.getLocalSlot(), this.o.transport];
+    const [gs, slot] = [this.guest, this.o.getLocalSlot()];
     if (!gs || this.disposed || ev.transferId !== gs.transferId) return;
     const ack = (ok: boolean): void => {
-      if (slot !== null && gs.hostSlot !== undefined) {
-        tp.sendControl({ type: 'resync-ready', attemptId: gs.attemptId, resyncId: gs.resyncId, slot, ok }, gs.hostSlot);
-      }
+      const m = { type: 'resync-ready' as const, attemptId: gs.attemptId, resyncId: gs.resyncId, slot: slot ?? 0, ok };
+      if (slot !== null && gs.hostSlot !== undefined) this.o.transport.sendControl(m, gs.hostSlot);
     };
     if (ev.type === 'received' && ev.fromSlot === gs.hostSlot) {
       void this.o.core.installResyncSnapshot(gs.targetFrame, ev.payload).then((ok) => {
-        if (!this.disposed && this.guest === gs) {
-          ack(ok);
-          if (!ok) this.endSession('guest', 'snapshot install failed');
-        }
+        if (this.disposed || this.guest !== gs) return;
+        ack(ok);
+        if (!ok) this.endSession('guest', 'snapshot install failed');
       });
     } else if (ev.type === 'hash-mismatch' || (ev.type === 'cancelled' && ev.role === 'receiver')) {
       ack(false);
@@ -276,8 +277,8 @@ export class ResyncCoordinator {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.host?.wait.cancel();
-    this.guest?.wait.cancel();
+    if (this.host || this.guest || this.preparing) this.o.onPauseStateChange?.(false);
+    for (const s of [this.host, this.guest]) s?.wait.cancel();
     this.host = this.guest = null;
     this.updatePump();
     this.unsub();
@@ -288,23 +289,17 @@ export class ResyncCoordinator {
 export function mountResyncCoordinator(
   opts: Omit<ResyncCoordinatorOptions, 'getResyncMode' | 'nowMs' | 'readyTimeoutMs'> & { readonly doc: Document },
 ): ResyncCoordinator {
-  const [sel, banner, rawBtn] = [PLAY_IDS.optResync, PLAY_IDS.desyncBanner, PLAY_IDS.manualResyncBtn].map((id) =>
-    opts.doc.getElementById(id),
-  );
-  const btn = rawBtn instanceof HTMLButtonElement ? rawBtn : null;
-  const onResyncCompleted = (f: number): void => {
-    setShown(banner, false);
-    opts.onResyncCompleted?.(f);
-  };
-  const getResyncMode = (): HostResyncMode =>
-    sel instanceof HTMLSelectElement && isHostResyncMode(sel.value) ? sel.value : 'manual';
-  const coord = new ResyncCoordinator({ ...opts, getResyncMode, onResyncCompleted });
-  const onClick = (): void => void coord.requestManualResync();
-  btn?.addEventListener('click', onClick);
+  const g = (id: string) => opts.doc.getElementById(id);
+  const [sel, banner, raw] = [g(PLAY_IDS.optResync), g(PLAY_IDS.desyncBanner), g(PLAY_IDS.manualResyncBtn)];
+  const ac = new AbortController();
+  const coord = new ResyncCoordinator({
+    ...opts,
+    getResyncMode: () => (sel instanceof HTMLSelectElement && isHostResyncMode(sel.value) ? sel.value : 'manual'),
+    onResyncCompleted: (f, gen) => [setShown(banner, false), opts.onResyncCompleted?.(f, gen)],
+  });
+  if (raw instanceof HTMLButtonElement)
+    raw.addEventListener('click', () => void coord.requestManualResync(), { signal: ac.signal });
   const orig = coord.dispose.bind(coord);
-  coord.dispose = (): void => {
-    btn?.removeEventListener('click', onClick);
-    orig();
-  };
+  coord.dispose = () => [ac.abort(), orig()];
   return coord;
 }

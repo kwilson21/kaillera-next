@@ -1332,3 +1332,13 @@ test('3P mixed-peer stall: P1 active and P2 silent causes stall-timeout naming w
     assert.deepEqual(n.slots, [2]);
   }
 });
+
+test('paused EngineDriver drops feedRemote until resumed', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  rig.driver.pause();
+  rig.driver.feedRemote(1, 2, peerInput(1, 2));
+  assert.equal(rig.driver.getHighestContiguous(1), 1);
+  rig.driver.resume();
+  rig.driver.feedRemote(1, 2, peerInput(1, 2));
+  assert.equal(rig.driver.getHighestContiguous(1), 2);
+});

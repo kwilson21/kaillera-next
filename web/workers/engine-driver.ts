@@ -216,7 +216,7 @@ export class EngineDriver {
 
   /** Records and feeds a remote input; ignores slots that are not active remotes of this attempt. */
   feedRemote(slot: number, frame: number, input: N64Input): void {
-    if (this.stopped || !this.remoteSlots.includes(slot)) return;
+    if (this.stopped || this.paused || !this.remoteSlots.includes(slot)) return;
     if (this.tracker.recordInput(slot, frame, input)) this.bridge.feed(slot, frame, input);
   }
 
