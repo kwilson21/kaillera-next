@@ -176,6 +176,12 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     worker.postMessage({ kind: 'remote-input', generation: this.generation, slot, frame, input });
   }
 
+  postStreamingInput(slot: number, input: N64Input): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'streaming-input', generation: this.generation, slot, input });
+  }
+
   postRemoteAck(slot: number, ackFrame: number): void {
     const worker = this.worker;
     if (!worker || !this.accepting) return;

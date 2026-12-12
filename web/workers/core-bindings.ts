@@ -22,6 +22,7 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_load_rom(ptr: number, size: number): number;
   _kn_host_step_frame(headless: number): number;
   _kn_host_rb_init(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number): number;
+  _kn_host_rb_init_streaming?(attemptId: number, localSlot: number, numPlayers: number): number;
   _kn_host_rb_feed(
     slot: number,
     frame: number,
@@ -58,7 +59,7 @@ export interface LoadedCore {
   /** `WEBGL_lose_context`, when the browser exposes it. */
   readonly glExt: WEBGL_lose_context | null;
   /** Initializes the rollback engine for one attempt; throws on a non-zero C return code. */
-  rbInit(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number): void;
+  rbInit(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number, streamingHost?: boolean): void;
   setNeuralEnabled?(enabled: boolean): void;
   loadNeuralWeights?(modelB64: string): boolean;
   setEarlyVideo?(enabled: boolean): void;
@@ -196,8 +197,16 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
   return {
     mod: core,
     glExt,
-    rbInit(attemptId, localSlot, numPlayers, delayFrames) {
-      const rc = core._kn_host_rb_init(attemptId, localSlot, numPlayers, delayFrames);
+    rbInit(attemptId, localSlot, numPlayers, delayFrames, streamingHost) {
+      let rc: number;
+      if (streamingHost === true) {
+        if (typeof core._kn_host_rb_init_streaming !== 'function') {
+          throw new Error('Core build omits _kn_host_rb_init_streaming.');
+        }
+        rc = core._kn_host_rb_init_streaming(attemptId, localSlot, numPlayers);
+      } else {
+        rc = core._kn_host_rb_init(attemptId, localSlot, numPlayers, delayFrames);
+      }
       if (rc !== 0) throw new Error(`Rollback engine initialization failed (code ${rc}).`);
       // The boot frame produced PCM that must not leak into the first drained frame.
       core._kn_host_audio_clear?.();

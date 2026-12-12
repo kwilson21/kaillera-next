@@ -67,9 +67,10 @@ class FakeCEngine implements CoreBridge {
   stalledTimeoutReturns = 0;
   firstStallAtMs: number | null = null;
   forcedStepResult: number | null = null;
-  readonly feedLog: Array<{ slot: number; frame: number }> = [];
+  readonly feedLog: Array<{ slot: number; frame: number; input: N64Input }> = [];
   private readonly nowMs: () => number;
   private readonly edgeStallMaxTicks: number;
+  private readonly streamingHost: boolean;
   private pendingRollback = -1;
   private edgeStallTicks = 0;
   private state = 0x811c9dc5 | 0;
@@ -83,18 +84,29 @@ class FakeCEngine implements CoreBridge {
   private readonly lastRealInput: N64Input[] = [NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT];
   private readonly snaps: Array<{ frame: number; state: number }> = [];
 
-  constructor(attempt: NormalizedAttempt, nowMs: () => number, edgeStallMaxTicks = C_EDGE_STALL_MAX_TICKS) {
+  constructor(
+    attempt: NormalizedAttempt,
+    nowMs: () => number,
+    edgeStallMaxTicks = C_EDGE_STALL_MAX_TICKS,
+    streamingHost = false,
+  ) {
     const { numPlayers, localSlot, delayFrames } = attempt;
     // kn_rb_init argument validation: the worker must hand over NORMALIZED values.
     assert.ok(numPlayers >= 1 && numPlayers <= C_MAX_PLAYERS, 'kn_rb_init: num_players');
     assert.ok(localSlot >= 0 && localSlot < numPlayers, 'kn_rb_init: local_slot');
     assert.ok(numPlayers > 1 || delayFrames === 0, 'kn_rb_init: solo delay must be 0');
-    assert.ok(numPlayers === 1 || (delayFrames >= MIN_DELAY && delayFrames <= MAX_DELAY), 'kn_rb_init: delay range');
+    assert.ok(
+      numPlayers === 1 ||
+        (streamingHost && delayFrames === 0) ||
+        (delayFrames >= MIN_DELAY && delayFrames <= MAX_DELAY),
+      'kn_rb_init: delay range',
+    );
     this.numPlayers = numPlayers;
     this.localSlot = localSlot;
     this.delay = delayFrames;
     this.nowMs = nowMs;
     this.edgeStallMaxTicks = edgeStallMaxTicks;
+    this.streamingHost = streamingHost;
     for (let p = 0; p < C_MAX_PLAYERS; p += 1) {
       this.tag.push(new Int32Array(C_INPUT_RING).fill(-1));
       this.inputs.push(Array.from({ length: C_INPUT_RING }, () => NEUTRAL_INPUT));
@@ -166,7 +178,7 @@ class FakeCEngine implements CoreBridge {
   }
 
   feed(slot: number, frame: number, input: N64Input): number {
-    this.feedLog.push({ slot, frame });
+    this.feedLog.push({ slot, frame, input });
     if (slot < 0 || slot >= this.numPlayers || frame < 0) return 0;
     if ((this.sealedAt[slot] ?? -1) >= 0 && frame >= (this.sealedAt[slot] ?? -1)) return 0;
     const idx = frame % C_INPUT_RING;
@@ -214,7 +226,7 @@ class FakeCEngine implements CoreBridge {
       this.rollbackCount += 1;
       for (let f = start; f < this.currentFrame; f += 1) this.stepOne(f);
     }
-    if (this.numPlayers > 1 && this.currentFrame - this.confirmedFrame() > EDGE_STALL_DEPTH) {
+    if (this.numPlayers > 1 && !this.streamingHost && this.currentFrame - this.confirmedFrame() > EDGE_STALL_DEPTH) {
       this.firstStallAtMs ??= this.nowMs();
       this.edgeStallTicks += 1;
       if (this.edgeStallTicks >= this.edgeStallMaxTicks) {
@@ -264,6 +276,7 @@ interface RigOptions {
   mask: number;
   localSlot?: number;
   delay?: number;
+  streamingHost?: boolean;
   stallTimeoutMs?: number;
   tailWaitTimeoutMs?: number;
   edgeStallMaxTicks?: number;
@@ -308,8 +321,9 @@ function makeRig(opts: RigOptions): Rig {
   const clock = { now: 0 };
   const localSlot = opts.localSlot ?? 0;
   const delay = opts.delay ?? 2;
-  const attempt = normalizeAttempt(opts.mask, localSlot, delay);
-  const engine = new FakeCEngine(attempt, () => clock.now, opts.edgeStallMaxTicks);
+  const streamingHost = opts.streamingHost === true;
+  const attempt = normalizeAttempt(opts.mask, localSlot, delay, streamingHost);
+  const engine = new FakeCEngine(attempt, () => clock.now, opts.edgeStallMaxTicks, streamingHost);
   const rec: Pick<
     Rig,
     'sent' | 'gapAsks' | 'stats' | 'notices' | 'cleared' | 'fails' | 'stepped' | 'reads' | 'hooks' | 'fed'
@@ -336,6 +350,7 @@ function makeRig(opts: RigOptions): Rig {
   };
   if (opts.stallTimeoutMs !== undefined) cfg.stallTimeoutMs = opts.stallTimeoutMs;
   if (opts.tailWaitTimeoutMs !== undefined) cfg.tailWaitTimeoutMs = opts.tailWaitTimeoutMs;
+  if (streamingHost) cfg.streamingHost = true;
   const bridge: CoreBridge = opts.wrapBridge ? opts.wrapBridge(engine) : engine;
   const driver = new EngineDriver(
     bridge,
@@ -1373,4 +1388,22 @@ test('#704: exportPreSealTail handles 0x7fffffff seal in O(512) and paused feedR
     r.engine.feedLog.map((e) => e.frame),
     [3],
   );
+});
+
+test('streamingHost permits 2P delay=0 without GGPO throttle while normal 2P rollback clamps to MIN_DELAY', () => {
+  assert.equal(normalizeAttempt(0b11, 0, 0, false).delayFrames, MIN_DELAY);
+  assert.equal(normalizeAttempt(0b11, 0, 0, true).delayFrames, 0);
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 0, streamingHost: true });
+  assert.equal(rig.attempt.delayFrames, 0);
+  const pressA = { ...NEUTRAL_INPUT, buttons: 0x8000 };
+  rig.driver.feedStreamingInput(1, pressA);
+  runFor(rig, 35);
+  assert.ok(rig.driver.getSimFrame() >= 2);
+  rig.driver.feedStreamingInput(1, NEUTRAL_INPUT);
+  runFor(rig, 350);
+  const slot1Feeds = rig.engine.feedLog.filter((f) => f.slot === 1);
+  assert.ok(slot1Feeds.some((f) => f.frame === 0 && f.input.buttons === 0x8000));
+  assert.ok(slot1Feeds.some((f) => f.frame >= 3 && f.input.buttons === 0));
+  assert.equal(rig.fails.length, 0);
+  assert.equal(rig.notices.length, 0);
 });

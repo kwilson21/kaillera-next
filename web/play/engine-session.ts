@@ -10,6 +10,7 @@ export interface EngineHostPort {
   boot(params: CoreBootParams): Promise<void>;
   stop(): Promise<void>;
   postRemoteInput(slot: number, frame: number, input: N64Input): void;
+  postStreamingInput?(slot: number, input: N64Input): void;
   postRemoteAck(slot: number, ackFrame: number): void;
   postSealSlot?(departedSlot: number, sealFrame: number): void;
   postGapAsk?(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void;
@@ -25,7 +26,7 @@ export interface EngineSessionOptions {
   /** Resolves the AudioContext sample rate; may reject (video/emulation continue at 48 kHz). */
   readonly ensureAudioStarted: () => Promise<number>;
   readonly onSpectating: (attemptId: number) => void;
-  readonly onStreamingGuest?: (attemptId: number, localSlot: number, hostSlot: number) => void;
+  readonly onStreamingGuest?: ((attemptId: number, localSlot: number, hostSlot: number) => void) | undefined;
   /** Human-readable reason; the engine did not start (or could not be stopped). */
   readonly onBootFailed: (message: string) => void;
   /** The room left `playing` and the engine of a netplay attempt was stopped. */
@@ -38,6 +39,7 @@ export interface EngineBootInfo {
   readonly mode: CoreBootParams['mode'];
   readonly delayFrames: number;
   readonly activeSlotMask: number;
+  readonly streamingHost?: boolean;
 }
 
 const MAX_PENDING_REMOTE_INPUTS = 8192;
@@ -63,6 +65,7 @@ export class EngineSession {
   private highestBooted = -1;
   private abortedAttemptId: number | null = null;
   private pending: BufferedRemoteInput[] = [];
+  private readonly pendingStreaming = new Map<number, N64Input>();
   private readonly future = new FutureInputBuffer();
   private readonly sealedSeatsSent = new Map<number, number>();
 
@@ -135,6 +138,24 @@ export class EngineSession {
     this.opts.host.postRemoteInput(slot, frame, input);
   }
 
+  isStreamingHost(): boolean {
+    if (this.bootInfo?.streamingHost) return true;
+    const v = this.latestView;
+    return v?.mode === 'streaming' && v.matchHostSlot !== null && this.opts.getLocalSlot() === v.matchHostSlot;
+  }
+
+  routeStreamingInput(attemptId: number, slot: number, input: N64Input): void {
+    if (this.disposed) return;
+    if (attemptId !== this.engineAttemptId) {
+      if (attemptId > 0 && attemptId === this.latestView?.attemptId && this.isStreamingHost()) {
+        this.pendingStreaming.set(slot, input);
+      }
+      return;
+    }
+    if (this.bootInFlight) this.pendingStreaming.set(slot, input);
+    else this.opts.host.postStreamingInput?.(slot, input);
+  }
+
   /** A remote peer's ack for the booted attempt; acks that would precede the Worker carry no news and are dropped. */
   routeRemoteAck(attemptId: number, slot: number, ackFrame: number): void {
     if (this.disposed || this.bootInFlight || attemptId !== this.engineAttemptId) return;
@@ -149,6 +170,7 @@ export class EngineSession {
   /** Drops buffered pre-resync remote inputs on paused resync completion. */
   clearRemoteInputs(): void {
     this.pending = [];
+    this.pendingStreaming.clear();
     this.future.clear();
   }
 
@@ -164,6 +186,7 @@ export class EngineSession {
     this.bootInfo = null;
     this.bootInFlight = false;
     this.pending = [];
+    this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
     await this.opts.host.stop();
   }
@@ -176,6 +199,7 @@ export class EngineSession {
     this.bootInfo = null;
     this.bootInFlight = false;
     this.pending = [];
+    this.pendingStreaming.clear();
     return this.guarded(this.boot());
   }
 
@@ -185,6 +209,7 @@ export class EngineSession {
     this.engineAttemptId = null;
     this.bootInFlight = false;
     this.pending = [];
+    this.pendingStreaming.clear();
     this.future.clear();
     this.sealedSeatsSent.clear();
     void this.opts.host.stop().catch(() => {
@@ -259,7 +284,7 @@ export class EngineSession {
     const romBuffer = new ArrayBuffer(rom.bytes.byteLength);
     new Uint8Array(romBuffer).set(rom.bytes);
     const neural = this.opts.getNeuralConfig?.();
-    const baseParams: CoreBootParams = {
+    const baseCore: CoreBootParams = {
       inputSab: this.opts.inputSab,
       audioSab: this.opts.audioSab,
       audioSampleRate,
@@ -270,18 +295,20 @@ export class EngineSession {
       delayFrames: plan.delayFrames,
       mode: plan.mode,
     };
+    const baseParams: CoreBootParams = plan.streamingHost ? { ...baseCore, streamingHost: true } : baseCore;
     const params: CoreBootParams = neural
       ? neural.modelB64
         ? { ...baseParams, neuralEnabled: neural.enabled, neuralModelB64: neural.modelB64 }
         : { ...baseParams, neuralEnabled: neural.enabled }
       : baseParams;
-    this.bootInfo = {
+    const baseInfo: EngineBootInfo = {
       rom,
       attemptId: plan.attemptId,
       mode: plan.mode,
       delayFrames: plan.delayFrames,
       activeSlotMask: plan.activeSlotMask,
     };
+    this.bootInfo = plan.streamingHost ? { ...baseInfo, streamingHost: true } : baseInfo;
     try {
       await this.opts.host.boot(params);
     } catch (err) {
@@ -298,6 +325,8 @@ export class EngineSession {
     const queued = this.pending;
     this.pending = [];
     for (const q of queued) this.opts.host.postRemoteInput(q.slot, q.frame, q.input);
+    for (const [s, inp] of this.pendingStreaming) this.opts.host.postStreamingInput?.(s, inp);
+    this.pendingStreaming.clear();
     if (this.latestView) this.syncSealedSeats(this.latestView);
   }
 
@@ -318,6 +347,7 @@ export class EngineSession {
     this.bootInfo = null;
     this.bootInFlight = false;
     this.pending = [];
+    this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
     await this.opts.host.stop();
     if (seq === this.bootSeq) this.opts.onTornDown();

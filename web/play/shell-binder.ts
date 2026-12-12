@@ -321,10 +321,13 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     if (!preserveHostLobbyMode) {
       next = transitionShell(next, { type: 'SET_MODE', mode: viewMode });
     }
-    if (view.state === 'playing' && ownRomHashed && rejectedAttemptId === null) {
+    const isStreamingReceiver =
+      view.mode === 'streaming' && !(view.matchHostSlot !== null && view.seats[view.matchHostSlot]?.pid === localPid);
+    if (view.state === 'playing' && (ownRomHashed || isStreamingReceiver) && rejectedAttemptId === null) {
       resetPreview();
       if (next.screen === 'lobby') {
-        next = transitionShell(next, next.role === 'host' ? { type: 'START_CLICK' } : { type: 'MATCH_STARTED' });
+        if (next.role !== 'host') next = transitionShell(next, { type: 'MATCH_STARTED' });
+        else if (ownRomHashed) next = transitionShell(next, { type: 'START_CLICK' });
       }
     }
     state = next;

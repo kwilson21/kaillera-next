@@ -39,6 +39,7 @@ extern int kn_host_audio_get_frames(void);
 extern void kn_host_audio_clear(void);
 extern int kn_host_audio_get_rate(void);
 extern int kn_host_rb_init(uint32_t attempt_id, int local_slot, int num_players, int delay_frames);
+extern int kn_host_rb_init_streaming(uint32_t attempt_id, int local_slot, int num_players);
 extern int kn_host_rb_feed(int slot, int32_t frame, int buttons, int lx, int ly, int cx, int cy);
 extern int kn_host_rb_set_neural_enabled(int enabled);
 extern int32_t *kn_neural_predictor_buffer(void);
@@ -414,6 +415,14 @@ static void test_bridge_neural_toggle_and_weights(void) {
 
   kn_host_rb_destroy();
   CHECK(kn_host_rb_set_neural_enabled(1) == -1, "set_neural_enabled after destroy must return -1");
+
+  /* Issue 661: streaming host init allows 2P delay=0 while kn_host_rb_init strictly rejects it. */
+  CHECK(kn_host_rb_init(3u, 0, 2, 0) == -3, "kn_host_rb_init must reject 2P delay=0");
+  CHECK(kn_host_rb_init_streaming(3u, 0, 2) == 0, "kn_host_rb_init_streaming(2P) failed");
+  for (int f = 0; f < 10; f += 1) {
+    CHECK(kn_host_rb_step(0, 0, 0, 0, 0) == f + 1, "streaming host bridge step stalled at delay=0");
+  }
+  kn_host_rb_destroy();
 }
 
 static void test_early_video_variable_update(void) {

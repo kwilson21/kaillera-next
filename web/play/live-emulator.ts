@@ -50,6 +50,8 @@ export interface LiveEmulatorOptions {
   readonly onBootRejected?: (attemptId: number | null) => void;
   readonly onBootRetry?: (attemptId: number | null) => void;
   readonly onRomLoadTimeout?: () => void;
+  readonly onCoreReady?: () => void;
+  readonly onStreamingGuest?: (attemptId: number, localSlot: number, hostSlot: number) => void;
   readonly startSealWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
   readonly storage?: NeuralStorageLike | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
@@ -62,6 +64,7 @@ export interface LiveEmulatorOptions {
 export interface LiveEmulatorHandle {
   applyRoomView(view: RoomView): void;
   setAudioMuted(muted: boolean): void;
+  getAudioTrack(): MediaStreamTrack | null;
   hasRom(): boolean;
   getAutoDelayFrames(): number;
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
@@ -69,16 +72,12 @@ export interface LiveEmulatorHandle {
 }
 
 const CORE_WORKER_URL = '/workers/v2-core-worker.js';
-
-function slotLabels(slots: readonly number[]): string {
-  return slots.map((s) => `P${s + 1}`).join(', ');
-}
-
-function isRoomHost(view: RoomView | null, localSlot: number | null): boolean {
+const slotLabels = (slots: readonly number[]): string => slots.map((s) => `P${s + 1}`).join(', ');
+const isRoomHost = (view: RoomView | null, localSlot: number | null): boolean => {
   if (!view || localSlot === null) return false;
   const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
   return (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
-}
+};
 
 /**
  * Connects the stage `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls, the generation-tagged
@@ -161,16 +160,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const sync = new LiveNetplaySync({
     transport,
     getLocalSlot: () => controller.getLocalSlot(),
-    onDesyncNotice: (notice) => {
-      controller.handleDesyncNotice(notice);
-      resync?.onDesyncNotice(notice);
-    },
-    onSealTailInput: (attemptId, slot, frame, input) => {
-      session.routeRemoteInput(attemptId, slot, frame, input);
-    },
-    onGapAsk: (attemptId, fromSlot, targetSlot, fromFrame, toFrame) => {
-      session.routeGapAsk(attemptId, fromSlot, targetSlot, fromFrame, toFrame);
-    },
+    onDesyncNotice: (notice) => void [controller.handleDesyncNotice(notice), resync?.onDesyncNotice(notice)],
+    onSealTailInput: (a, s, f, inp) => session.routeRemoteInput(a, s, f, inp),
+    onGapAsk: (a, f, t, ff, tf) => session.routeGapAsk(a, f, t, ff, tf),
   });
 
   const handleWorkerMessage = (msg: WasmWorkerOutMessage): void => {
@@ -186,6 +178,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         focusGame();
         runningText = describeRunning();
         onStatus(runningText);
+        opts.onCoreReady?.();
         break;
       }
       case 'local-input': {
@@ -226,11 +219,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         onStatus(runningText || describeRunning());
         break;
       case 'error':
-        // Fatal: the Worker stopped its loop. Bring the overlay (and its status line) back so the user sees why.
         failBoot(`Emulator error (${msg.code}): ${msg.message}`);
-        if (msg.code === 'stall-timeout') onStallTimeout(msg.message);
-        break;
-      default:
+        if (msg.code === 'stall-timeout') stallRecovery.show(msg.message);
         break;
     }
   };
@@ -245,7 +235,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
-  const session: EngineSession = new EngineSession({
+  const session = new EngineSession({
     host,
     inputSab,
     audioSab,
@@ -253,12 +243,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
     ensureAudioStarted: () => audio.ensureStarted(),
-    onSpectating: (attemptId) => {
+    onStreamingGuest: opts.onStreamingGuest,
+    onSpectating: (attemptId: number) => {
+      if (opts.onStreamingGuest && controller.getLatestView()?.mode === 'streaming') return;
       opts.onBootRejected?.(attemptId);
       showOverlay();
       onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
     },
-    onBootFailed: (message) => failBoot(message),
+    onBootFailed: (message: string) => failBoot(message),
     onTornDown: () => {
       [retryInFlight, resyncPaused, resyncGen, resyncAttempt] = [false, false, 0, null];
       syncStallClear();
@@ -283,7 +275,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onCommitTimeout: () => {
       void host.stop();
       failBoot('Resync confirmation failed — match stopped.');
-      onStallTimeout('Resync commit failed — Retry or Return to Lobby.');
+      stallRecovery.show('Resync commit failed — Retry or Return to Lobby.');
     },
   });
 
@@ -316,6 +308,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     if (!decoded.ok) return;
     const pkt = decoded.packet;
     if (pkt.slot !== fromSlot || resyncPaused || (pkt.resyncGen ?? 0) !== resyncGen) return;
+    if (session.isStreamingHost()) {
+      if (pkt.frames[0]) session.routeStreamingInput(pkt.attemptId, pkt.slot, pkt.frames[0]);
+      return;
+    }
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
@@ -433,8 +429,16 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
   syncStallClear = () => stallRecovery.clear();
-  const onStallTimeout = (detail: string): void => {
-    stallRecovery.show(detail);
+  let streamAudioClone: MediaStreamTrack | null = null;
+  let streamAudioSource: MediaStreamTrack | null = null;
+  const getAudioTrack = (): MediaStreamTrack | null => {
+    const raw = audio.getStreamTrack();
+    if (!raw || raw.readyState === 'ended') return null;
+    if (streamAudioSource === raw && streamAudioClone && streamAudioClone.readyState === 'live')
+      return streamAudioClone;
+    streamAudioSource = raw;
+    streamAudioClone = typeof raw.clone === 'function' ? raw.clone() : raw;
+    return streamAudioClone;
   };
 
   // The lobby preview (attempt 0) hides the overlay on `ready`, and Start Game lives in it: keep a way back.
@@ -461,17 +465,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       syncPredictorVisibility();
       syncDelayEffective();
       const libraryKey = `${soloRequested || isHost}:${!soloRequested && localSlot === null}:${view.romSha256 ?? ''}`;
-      if (libraryKey !== lastLibraryKey) {
-        lastLibraryKey = libraryKey;
-        void romLoader.refreshLibrary?.();
-      }
+      if (libraryKey !== lastLibraryKey && ((lastLibraryKey = libraryKey), true)) void romLoader.refreshLibrary?.();
     },
-    setAudioMuted(muted: boolean): void {
-      audio.setMuted(muted);
-    },
-    hasRom(): boolean {
-      return session.getRom() !== null;
-    },
+    setAudioMuted: (muted: boolean): void => audio.setMuted(muted),
+    getAudioTrack,
+    hasRom: (): boolean => session.getRom() !== null,
     getAutoDelayFrames,
     queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null> {
       if (disposed) return Promise.resolve(null);
@@ -488,6 +486,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       controls.dispose();
       romLoader.dispose();
       session.dispose(); // before the audio graph: an in-flight boot must not recreate it
+      if (streamAudioClone && typeof streamAudioClone.stop === 'function') streamAudioClone.stop();
+      [streamAudioClone, streamAudioSource] = [null, null];
       audio.dispose();
     },
   };

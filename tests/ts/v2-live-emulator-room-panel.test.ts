@@ -38,6 +38,7 @@ export class CoreHost {
   async stop() { globalThis.knRoomProbe.stops = (globalThis.knRoomProbe.stops ?? 0) + 1; }
   pause() {} resume() {} async installResyncSnapshot() { return false; }
   postRemoteInput(slot, frame) { globalThis.knRoomProbe.remoteInputs.push({ slot, frame }); }
+  postStreamingInput(slot, input) { (globalThis.knRoomProbe.streamingInputs ??= []).push({ slot, input }); }
   postRemoteAck(slot, ackFrame) { globalThis.knRoomProbe.remoteAcks.push({ slot, ackFrame }); }
   postGapAsk(fromSlot, targetSlot, fromFrame, toFrame) { globalThis.knRoomProbe.gapAsks.push({ fromSlot, targetSlot, fromFrame, toFrame }); }
   postSetNeuralEnabled(enabled) { globalThis.knRoomProbe.neuralToggles.push(enabled); }
@@ -45,7 +46,7 @@ export class CoreHost {
 }`,
   'audio-graph': `
 export function createAudioGraph() {
-  return { ensureStarted: async () => 48000, resumeOnGesture() {}, setVolume() {}, setMuted() {}, dispose() {} };
+  return { ensureStarted: async () => 48000, getStreamTrack: () => globalThis.knRoomProbe.audioTrack ?? null, resumeOnGesture() {}, setVolume() {}, setMuted() {}, dispose() {} };
 }`,
   controls: `
 export const N64_BTN_A = 1, N64_BTN_B = 2, N64_BTN_START = 4, N64_BTN_Z = 8;
@@ -59,6 +60,13 @@ export function bindRomLoader(o) {
 }`,
 } satisfies Record<string, string>;
 
+interface FakeAudioTrack {
+  kind: string;
+  readyState: string;
+  stop(): void;
+  clone(): FakeAudioTrack;
+}
+
 interface Probe {
   focus: number;
   stops?: number;
@@ -66,6 +74,8 @@ interface Probe {
   loaderOpts?: { isHost?: () => boolean; isSpectator?: () => boolean; getHostHash?: () => string | null };
   onRom: ((record: LoadedRomRecord) => void) | null;
   remoteInputs: Array<{ slot: number; frame: number }>;
+  streamingInputs?: Array<{ slot: number; input: typeof NEUTRAL_INPUT }>;
+  audioTrack?: FakeAudioTrack | null;
   remoteAcks: Array<{ slot: number; ackFrame: number }>;
   gapAsks: Array<{ fromSlot: number; targetSlot: number; fromFrame: number; toFrame: number }>;
   neuralToggles: boolean[];
@@ -638,13 +648,14 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
 
   // Transport exposes only getMeasuredRttMs returning null initially (simulating connected SFU without RTT probe yet).
   let measuredRtt: number | null = null;
+  const inFns: Array<(from: number, payload: Uint8Array) => void> = [];
   const ctrlFns: Array<(from: number, msg: ControlMessage) => void> = [];
   const transport = Object.assign(Object.create(null), {
     localSlot: 0,
     isConnected: () => true,
     getRttMs: () => 40,
     getMeasuredRttMs: () => measuredRtt,
-    onInputs: () => () => {},
+    onInputs: (fn: (from: number, payload: Uint8Array) => void) => [inFns.push(fn), () => {}][1],
     onControl: (fn: (from: number, msg: ControlMessage) => void) => [ctrlFns.push(fn), () => {}][1],
     sendControl() {},
     sendInputs() {},
@@ -772,6 +783,40 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual([probe.stops, shellBinder.getState().screen, stallBanner.hidden], [s0 + 1, 'lobby', false]);
     assert.ok(stallDetail.textContent.includes('Retry or Return to Lobby'));
+
+    const mkTrack = (): FakeAudioTrack => ({
+      kind: 'audio',
+      readyState: 'live',
+      stop() {
+        this.readyState = 'ended';
+      },
+      clone: () => mkTrack(),
+    });
+    probe.audioTrack = mkTrack();
+    const [c1, c1b] = [handle.getAudioTrack(), handle.getAudioTrack()];
+    assert.ok(c1 && c1 === c1b && c1 !== probe.audioTrack);
+    c1!.stop();
+    const c2 = handle.getAudioTrack();
+    assert.ok(c2 && c2 !== c1 && c2.readyState === 'live' && probe.audioTrack.readyState === 'live');
+    localSlot = transport.localSlot = 0;
+    handle.applyRoomView((currentView = { ...roomView('playing', 4), mode: 'streaming', matchHostSlot: 0 }));
+    await new Promise((r) => setTimeout(r, 15));
+    for (const buttons of [0x8000, 0]) {
+      const f = [{ ...NEUTRAL_INPUT, buttons }];
+      const p = encodeInputPacket({
+        version: WIRE_VERSION,
+        attemptId: 4,
+        slot: 1,
+        startFrame: 0,
+        ackFrame: -1,
+        frames: f,
+      });
+      inFns.forEach((fn) => fn(1, p));
+    }
+    assert.deepEqual(
+      probe.streamingInputs?.map((x) => `${x.slot}:${x.input.buttons}`),
+      ['1:32768', '1:0'],
+    );
   } finally {
     shellBinder.dispose();
     handle.dispose();

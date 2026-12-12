@@ -28,6 +28,7 @@ export type WasmWorkerBootMessage = {
   readonly activeSlotMask: number;
   readonly delayFrames: number;
   readonly mode: AttemptMode;
+  readonly streamingHost?: boolean;
   readonly neuralEnabled?: boolean;
   readonly neuralModelB64?: string;
 };
@@ -39,6 +40,12 @@ export type WasmWorkerInMessage =
       readonly generation: number;
       readonly slot: number;
       readonly frame: number;
+      readonly input: N64Input;
+    }
+  | {
+      readonly kind: 'streaming-input';
+      readonly generation: number;
+      readonly slot: number;
       readonly input: N64Input;
     }
   /** Ack a remote peer reported in an input packet (D7): drives stalled-retransmit gap repair. */

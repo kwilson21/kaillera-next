@@ -495,10 +495,14 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     Object.defineProperty(globalThis, 'MediaStreamTrack', { configurable: true, writable: true, value: FakeMst });
     try {
       const stops: boolean[] = [];
+      const [pubTracks, rtTracks]: [object[], object[]] = [[], []];
       let [release, hook]: [() => void, (() => Promise<void>) | null] = [() => {}, null];
       const [noop, n] = [async () => {}, () => {}];
-      const rt = async (x: MediaStreamTrack) => (hook && (await hook()), { mediaStreamTrack: x });
-      const pubT = async (mt: MediaStreamTrack) => ({ track: { mediaStreamTrack: mt, replaceTrack: rt } });
+      const rt = async (x: MediaStreamTrack) => (hook && (await hook()), rtTracks.push(x), { mediaStreamTrack: x });
+      const pubT = async (mt: MediaStreamTrack) => (
+        pubTracks.push(mt),
+        { track: { mediaStreamTrack: mt, replaceTrack: rt } }
+      );
       const unpub = async (mt: MediaStreamTrack, s = true) => (stops.push(s), s !== false && mt.stop(), undefined);
       class FakeSdkRoom {
         connect = noop;
@@ -509,17 +513,33 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       }
       const { RoomEvent } = await import('livekit-client');
       const loadLiveKit = () => loadDefaultLiveKit({ Room: FakeSdkRoom, RoomEvent });
-      const adapter = new LiveKitAdapter({ localSlot: 0, loadLiveKit });
+      const adapter = new LiveKitAdapter({ localSlot: 0, loadLiveKit, mediaTimeoutMs: 15 });
       const c1 = { provider: 'livekit' as const, endpointUrl: 'wss://lk.test', sessionId: 's1' };
       await adapter.connect({ ...c1, token: 'h.e30=.s', role: 'player', expiresAtMs: 9e12 });
-      const [v1, a1, v2] = [new FakeMst(), Object.assign(new FakeMst(), { kind: 'audio' }), new FakeMst()];
+      const [v1, a1, v2, vLate, vNext] = [
+        new FakeMst(),
+        Object.assign(new FakeMst(), { kind: 'audio' }),
+        new FakeMst(),
+        new FakeMst(),
+        new FakeMst(),
+      ];
       const pub = await adapter.publishMediaTracks([v1, a1]);
       hook = () => new Promise<void>((r) => (release = r));
       const race = pub[0]!.sender!.replaceTrack(v2);
       await pub[0]!.sender!.replaceTrack(null);
+      hook = null;
       await (release(), race);
+      await pub[0]!.sender!.replaceTrack(v2);
+      hook = () => new Promise<void>((r) => (release = r));
+      // Timed-out replaceTrack resolving late clears cached pub so the next replaceTrack republishes rather than replacing an unpublished pub.
+      await assert.rejects(() => pub[0]!.sender!.replaceTrack(vLate), /timed out/);
+      hook = null;
+      release();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      await pub[0]!.sender!.replaceTrack(vNext);
+      assert.equal(pub[0]!.sender!.track === vNext && pubTracks.includes(vNext) && !rtTracks.includes(vNext), true);
       await adapter.unpublishMediaTracks();
-      assert([v1, a1, v2].every((t) => t.readyState === 'live') && stops.length === 4 && stops.every((s) => !s));
+      assert([v1, a1, v2, vNext].every((t) => t.readyState === 'live') && stops.every((s) => !s));
     } finally {
       if (orig) Object.defineProperty(globalThis, 'MediaStreamTrack', orig);
       else Reflect.deleteProperty(globalThis, 'MediaStreamTrack');

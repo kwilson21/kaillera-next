@@ -24,7 +24,8 @@ int kn_null_video_mode = KN_NULL_VIDEO_HOST;
 static kn_rb_engine_t *g_rb_eng = NULL;
 static bool g_rb_active = false;
 
-int kn_host_rb_init(uint32_t attempt_id, int local_slot, int num_players, int delay_frames) {
+static int host_rb_init_impl(
+    uint32_t attempt_id, int local_slot, int num_players, int delay_frames, bool streaming_host) {
   if (g_rb_active && g_rb_eng != NULL) {
     kn_rb_destroy(g_rb_eng);
     g_rb_active = false;
@@ -35,11 +36,20 @@ int kn_host_rb_init(uint32_t attempt_id, int local_slot, int num_players, int de
   }
   kn_core_vtbl_t *vtbl = kn_host_get_default_vtbl();
   if (vtbl == NULL) return -2;
-  if (!kn_rb_init(g_rb_eng, *vtbl, attempt_id, local_slot, num_players, delay_frames, NULL, false)) {
-    return -3;
-  }
+  bool ok = streaming_host
+                ? kn_rb_init_streaming(g_rb_eng, *vtbl, attempt_id, local_slot, num_players, delay_frames, NULL, false)
+                : kn_rb_init(g_rb_eng, *vtbl, attempt_id, local_slot, num_players, delay_frames, NULL, false);
+  if (!ok) return -3;
   g_rb_active = true;
   return 0;
+}
+
+int kn_host_rb_init(uint32_t attempt_id, int local_slot, int num_players, int delay_frames) {
+  return host_rb_init_impl(attempt_id, local_slot, num_players, delay_frames, false);
+}
+
+int kn_host_rb_init_streaming(uint32_t attempt_id, int local_slot, int num_players) {
+  return host_rb_init_impl(attempt_id, local_slot, num_players, 0, true);
 }
 
 int kn_host_rb_feed(int slot, int32_t frame, int buttons, int lx, int ly, int cx, int cy) {

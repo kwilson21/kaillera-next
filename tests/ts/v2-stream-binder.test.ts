@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { InputSabWriter, createInputSab } from '../../web/input/input-sab.ts';
 import { createStreamBinder, type StreamBinderOptions, type StreamSfuPort } from '../../web/play/stream-binder.ts';
+import { mountStreamingRuntime } from '../../web/play/streaming-runtime.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import type { CaptureCanvasLike, CaptureStreamLike, CaptureTrackLike } from '../../web/streaming/stream-capture.ts';
-import type { RemoteMediaStreamLike, StreamViewerHandle, ViewerRole } from '../../web/streaming/stream-viewer.ts';
+import type {
+  RemoteMediaStreamLike,
+  StreamViewerHandle,
+  ViewerElementLike,
+  ViewerRole,
+} from '../../web/streaming/stream-viewer.ts';
 import type { SfuMediaTrackLike, SfuPublishedTrack, SfuRemoteMediaEvent } from '../../web/transport/sfu-adapter.ts';
 
 const S0 = { name: null, seatGeneration: 1, disconnectedAtMs: null, sfuOnlyPreferred: true, romReady: true };
@@ -165,18 +173,94 @@ test('StreamBinder guest subscription, video fallback, MediaStream wrap, input, 
   s.subFn = async (n) => (n.length === 2 ? Promise.reject(new Error('no audio')) : n[0] === 'kaillera-video');
   await sync(b, { attemptId: 5 });
   ok(key() === '5:0:sfu-host-1:pid-host' && s.sub.at(-2)?.names.length === 2 && s.sub.at(-1)?.names.length === 1);
+  s.subFn = async (n) => n.length === 1 && n[0] === 'kaillera-audio';
+  await ((t += 500), b.tick(), flush());
+  ok(s.sub.at(-1)?.names[0] === 'kaillera-audio' && (await ((t += 500), b.tick(), flush()), s.sub.length === 5));
   let q: Array<boolean | null> = [false, false, null, false, true];
   s.subFn = async () => (q[0] === null ? (q.shift(), Promise.reject(new Error('nope'))) : (q.shift() ?? false));
   const step = (dt: number) => ((t += dt), b.tick(), flush());
-  ok((await sync(b, { attemptId: 6 }), s.sub.length === 6 && key() === null));
-  ok((await step(300), s.sub.length === 6));
-  ok((await step(200), s.sub.length === 8 && logs.some((m) => m.includes('nope'))));
-  ok((await step(500), s.sub.length === 9 && key() === '6:0:sfu-host-1:pid-host'));
-  ok((await step(500), s.sub.length === 9));
+  ok((await sync(b, { attemptId: 6 }), s.sub.length === 7 && key() === null));
+  ok((await step(300), s.sub.length === 7));
+  ok((await step(200), s.sub.length === 9 && logs.some((m) => m.includes('nope'))));
+  ok((await step(500), s.sub.length === 10 && key() === '6:0:sfu-host-1:pid-host'));
+  ok((await step(500), s.sub.length === 10));
   await ((q = []), sync(b, { attemptId: 7 }));
   for (let i = 0; i < 15; i += 1) await step(500);
-  ok(s.sub.length === 31);
+  ok(s.sub.length === 32);
   ok((await conn(b, s, false), (q = [true]), await conn(b, s, true), key() === '7:0:sfu-host-1:pid-host'));
   ok((b.watchInstead(), !b.sendGuestInput({ buttons: 0x4000, lx: 0, ly: 0, cx: 0, cy: 0 }, true)));
   ok((b.dispose(), v.disposed));
+});
+
+test('StreamBinder bounded host publish retry recovers transient failures and mountStreamingRuntime wires guest input', async () => {
+  const [scheduled, errs]: [Array<{ fn: () => void; ms: number }>, string[]] = [[], []];
+  let [failOnce, s] = [true, mkSfuStub()];
+  const basePub = s.sfu.publishMediaTracks!;
+  s.sfu.publishMediaTracks = async (tr) =>
+    failOnce ? ((failOnce = false), Promise.reject(new Error('503'))) : basePub(tr);
+  const bh = createStreamBinder({
+    sfu: s.sfu,
+    viewer: mkViewerStub(),
+    getLocalSlot: () => 0,
+    getSourceCanvas: () => mkC(mkT('video', 'hv')),
+    onPublicationError: (m) => errs.push(m),
+    scheduleRetry: (fn, ms) => (scheduled.push({ fn, ms }), () => {}),
+  });
+  await sync(bh, { attemptId: 10 });
+  ok(errs[0] === '503' && scheduled[0]?.ms === 500 && !bh.getSnapshot().session.publication);
+  ok(
+    (scheduled[0]?.fn(),
+    await flush(),
+    bh.getSnapshot().session.publication?.videoTrackId === 'hv' && s.pub.length === 1),
+  );
+  bh.dispose();
+
+  const noop = () => {};
+  const mkNode = (id: string): ViewerElementLike => ({
+    id,
+    hidden: false,
+    parentNode: null,
+    classList: { add: noop, remove: noop, toggle: () => false },
+    appendChild: (n) => ((n.parentNode = stage), n),
+    removeChild: (n) => ((n.parentNode = null), n),
+    remove: noop,
+    setAttribute: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+  });
+  const els = new Map<string, ViewerElementLike>(
+    [PLAY_IDS.overlay, PLAY_IDS.game, PLAY_IDS.toolbar].map((id) => [id, mkNode(id)]),
+  );
+  const stage = mkNode(PLAY_IDS.stage);
+  const inputSab = createInputSab();
+  new InputSabWriter(inputSab).publish({ buttons: 0x2000, lx: 15, ly: -5, cx: 0, cy: 0 });
+  const sg = mkSfuStub();
+  let [rafCb, readyHits]: [(() => void) | null, number] = [null, 0];
+  const rt = mountStreamingRuntime({
+    doc: {
+      getElementById: (id) => els.get(id) ?? null,
+      createElement: mkNode,
+      addEventListener: noop,
+      removeEventListener: noop,
+    },
+    stage,
+    inputSab,
+    sfu: sg.sfu,
+    getLocalSlot: () => 1,
+    getSourceCanvas: () => null,
+    getAudioTrack: () => null,
+    onStatus: noop,
+    onStreamReady: () => void (readyHits += 1),
+    requestAnimationFrame: (cb) => ((rafCb = cb), 1),
+    cancelAnimationFrame: () => void (rafCb = null),
+  });
+  rt.syncRoomView(mkView({ attemptId: 11 }));
+  rt.onStreamingGuest(11, 1, 0);
+  await flush();
+  ok(
+    !els.get(PLAY_IDS.game)?.hidden && els.get(PLAY_IDS.overlay)?.hidden === true && rafCb !== null && readyHits === 1,
+  );
+  rafCb!();
+  rt.dispose();
+  ok(sg.inp.length === 1);
 });

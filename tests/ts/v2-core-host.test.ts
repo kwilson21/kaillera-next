@@ -724,6 +724,7 @@ describe('attempt slot masks (frozen per attemptId, not "highest connected slot 
         activeSlotMask: 0b11,
         delayFrames: 0,
         mode: 'rollback',
+        streamingHost: true,
       },
     );
     assert.deepEqual(

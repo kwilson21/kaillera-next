@@ -191,8 +191,16 @@ export async function publishLiveKitMediaList(
         }
         if (isStale()) return;
         let timedOut = false;
-        const p = raw.replaceTrack(withTrack).then(() => {
-          if (timedOut || isStale() || opGen !== replaceGen) unpub(withTrack);
+        const cleanupLate = () => {
+          if (timedOut && !isStale() && opGen === replaceGen) {
+            void withLiveKitDeadline(raw.replaceTrack(null), timeoutMs, 'replaceTrack').catch(() => {});
+          } else if (timedOut || isStale() || opGen !== replaceGen) {
+            unpub(withTrack);
+          }
+        };
+        const p = raw.replaceTrack(withTrack).then(cleanupLate, (err) => {
+          cleanupLate();
+          throw err;
         });
         await withLiveKitDeadline(p, timeoutMs, 'replaceTrack').catch((err) => {
           timedOut = true;
