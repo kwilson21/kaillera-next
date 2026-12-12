@@ -18,6 +18,7 @@ import {
   type TextTarget,
 } from '../../web/play/play-ui.ts';
 import { PlaySessionController } from '../../web/play/session-controller.ts';
+import { mountStreamingRuntime } from '../../web/play/streaming-runtime.ts';
 import { RoomWsClient, type MinimalWebSocket } from '../../web/transport/room-ws-client.ts';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -482,4 +483,64 @@ describe('LobbyClient (GET /list + POST /api/v2/rooms Phase 2 v1/v2 coexistence)
     // Only GET /list + POST /api/v2/rooms (v1 does not allocate a v2 RoomDO)
     assert.equal(requests.length, 2);
   });
+});
+
+it('PR 4A: #v2-desync-banner in #play-notices, onDesyncBanner guard, onManualResyncClick & stream mute/volume', async () => {
+  const [z, rd] = [() => {}, (f: string) => readFileSync(resolve(ROOT, f), 'utf8')];
+  const [h, c, ix] = [rd('web/play/play-v2.html'), rd('web/play/play-v2.css'), rd('web/play/index.ts')];
+  const i0 = [PLAY_IDS.playNotices, PLAY_IDS.desyncBanner];
+  const p = [...i0, PLAY_IDS.floatingNotices, PLAY_IDS.matchSaveBanner].map((id) => h.indexOf(`<div id="${id}"`));
+  assert.ok(p[0]! > 0 && p[1]! > p[0]! && p[2]! > p[1]! && p[3]! > 0 && p[1]! > p[3]!);
+  assert.match(c, /#play-notices\s*>\s*\.v2-notice\s*\{[^}]*pointer-events\s*:\s*auto/);
+  assert.equal(ix.match(/onAudioMuteChange:[\s\S]*?onAudioFlush:/)?.[0].includes('audioRing.flush'), false);
+  const mws = { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send: z, close: z };
+  const b1 = { url: 'wss://e.test/ws', pid: 'p1', name: 'A', role: 'player' as const, sfuOnlyPreferred: false };
+  const b2 = { capabilities: new Array<string>(), createWebSocket: () => mws, scheduleReconnect: z, onRoomView: z };
+  const wsClient = new RoomWsClient({ ...b1, ...b2 });
+  let [vm, clicks, chg]: [PlayUiViewModel | null, number, number] = [null, 0, 0];
+  const transport = new LocalFakeNetwork(2, { baseLatencyFrames: 0, jitterFrames: 0, lossRate: 0 }).createPeer(0);
+  const c0 = { localPid: 'p1', wsClient, transport, inputSab: createInputSab(), audioSab: createAudioRingSab(1024) };
+  const ctrl = new PlaySessionController({ ...c0, callbacks: { onDesyncBanner: (d) => vm?.applyDesyncNotice(d) } });
+  vm = new PlayUiViewModel({ controller: ctrl, onManualResyncClick: () => void (clicks += 1) });
+  const unsub = vm.subscribe(() => void (chg += 1));
+  const n = (f: number) => ({ attemptId: 1, frame: f, localRdramHash: 1, remoteRdramHash: 2, remoteSlot: 1 });
+  const ck = () => [vm!.getState().desyncBannerVisible, vm!.getState().desyncNotice?.frame, chg];
+  void [wsClient.connect(), vm.applyRoomView(makeRoomView(1, 2)), (chg = 0), ctrl.handleDesyncNotice(n(300))];
+  assert.deepEqual(ck(), [true, 300, 1]);
+  assert.deepEqual((vm.applyDesyncNotice(n(310)), ck()), [true, 310, 2]);
+  assert.deepEqual([vm.clickManualResync(), clicks, unsub(), ctrl.close()], [true, 1, undefined, undefined]);
+  type O = Parameters<typeof mountStreamingRuntime>[0];
+  type El = NonNullable<ReturnType<O['doc']['getElementById']>>;
+  const [mEl, docT] = [new Array<El & { muted: boolean; volume: number }>(), new EventTarget()];
+  const rH = new Set<Parameters<NonNullable<O['sfu']['onRemoteMedia']>>[0]>();
+  const el0 = { id: '', hidden: false, parentNode: null, remove: z, addEventListener: z, removeEventListener: z };
+  const mkEl = (id = ''): El => ({ ...el0, id, appendChild: (c) => c, removeChild: (c) => c });
+  const [stage, pl] = [mkEl(PLAY_IDS.stage), () => Promise.reject(new Error('bp'))];
+  const m0 = { ...mkEl(), autoplay: false, muted: false, paused: false, volume: 1, srcObject: null, play: pl };
+  const ce = (t: string) => (t !== 'video' && t !== 'audio' ? mkEl() : (mEl.push({ ...m0 }), mEl.at(-1)!));
+  const getEl = (id: string) => (id === PLAY_IDS.stage ? stage : mkEl(id));
+  const doc: O['doc'] = Object.assign(docT, { getElementById: getEl, createElement: ce });
+  const s0 = { sendInputs: z, isConnected: () => true, subscribeRemoteMedia: async () => true };
+  const sfu: O['sfu'] = { ...s0, onRemoteMedia: (h) => (rH.add(h), () => void rH.delete(h)) };
+  const rt0 = { doc, stage, inputSab: createInputSab(), sfu, getLocalSlot: () => null };
+  const mkRt = () =>
+    mountStreamingRuntime({ ...rt0, getSourceCanvas: () => null, getAudioTrack: () => null, onStatus: z });
+  const rt = mkRt();
+  const prep = (r: typeof rt) =>
+    void [r.syncRoomView({ ...makeRoomView(1, 2), mode: 'streaming' }), r.handleTransportState('connected')];
+  const tk = (k: 'video' | 'audio') => ({ kind: k, readyState: 'live', enabled: true, stop: z }) as const;
+  const [vt, at] = [tk('video'), tk('audio')];
+  const st = { getTracks: () => [vt, at], getVideoTracks: () => [vt], getAudioTracks: () => [at] };
+  const [emit, tick] = [
+    () => rH.forEach((h) => h({ slot: 0, sessionId: 'p1', track: vt, stream: st })),
+    () => new Promise<void>((r) => setImmediate(r)),
+  ];
+  const [v, v0] = [(prep(rt), emit(), await tick(), mEl[0]!), (x: number) => (rt.setMediaVolume(x), mEl[0]!.volume)];
+  assert.deepEqual([v0(0.35), v0(2), v0(-1)], [0.35, 1, 0]);
+  assert.equal((rt.setMediaMuted(true), docT.dispatchEvent(new Event('pointerdown')), v.muted), true);
+  void [rt.setMediaVolume(0.45), emit()];
+  assert.deepEqual([v.muted, v.volume, (rt.setMediaMuted(false), v.muted), rt.dispose()], [true, 0.45, false, void 0]);
+  const rt2 = ((mEl.length = 0), mkRt());
+  void [rt2.setMediaMuted(true), prep(rt2), emit(), await tick(), docT.dispatchEvent(new Event('pointerdown'))];
+  assert.deepEqual([mEl[0]!.muted, rt2.dispose()], [true, void 0]);
 });

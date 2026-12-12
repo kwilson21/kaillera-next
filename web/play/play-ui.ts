@@ -38,6 +38,7 @@ export interface PlayUiViewModelOptions {
   readonly controller: PlaySessionController;
   readonly onAudioMuteChange?: (muted: boolean) => void;
   readonly onAudioFlush?: () => void;
+  readonly onManualResyncClick?: (() => void) | undefined;
   readonly onResumeSavedMatch?: (meta: MatchSaveMeta) => void;
   readonly onDiscardSavedMatch?: (meta: MatchSaveMeta) => void;
   readonly onLeave?: () => void;
@@ -96,6 +97,7 @@ export class PlayUiViewModel {
   private readonly listeners = new Set<(state: PlayUiState) => void>();
 
   private state: PlayUiState;
+  private applyingDesyncNotice = false;
 
   constructor(opts: PlayUiViewModelOptions) {
     this.controller = opts.controller;
@@ -159,17 +161,32 @@ export class PlayUiViewModel {
 
   /** Non-blocking desync notice: surfaces banner for active attempt ONLY, never auto-resyncs. */
   applyDesyncNotice(notice: DesyncNotice): void {
-    this.controller.handleDesyncNotice(notice);
-    const active = this.controller.getActiveDesyncNotice();
-    if (!active || active.attemptId !== notice.attemptId || active.frame !== notice.frame) {
-      return;
+    if (this.applyingDesyncNotice) return;
+    this.applyingDesyncNotice = true;
+    try {
+      const cur = this.controller.getActiveDesyncNotice();
+      if (
+        cur !== notice &&
+        (!cur ||
+          cur.attemptId !== notice.attemptId ||
+          cur.frame !== notice.frame ||
+          cur.remoteSlot !== notice.remoteSlot)
+      ) {
+        this.controller.handleDesyncNotice(notice);
+      }
+      const active = this.controller.getActiveDesyncNotice();
+      if (!active || active.attemptId !== notice.attemptId || active.frame !== notice.frame) {
+        return;
+      }
+      this.updateState({
+        ...this.state,
+        desyncNotice: active,
+        desyncBannerVisible: true,
+        statusMessage: `Desync noticed at frame ${active.frame} vs P${active.remoteSlot + 1}.`,
+      });
+    } finally {
+      this.applyingDesyncNotice = false;
     }
-    this.updateState({
-      ...this.state,
-      desyncNotice: active,
-      desyncBannerVisible: true,
-      statusMessage: `Desync noticed at frame ${active.frame} vs P${active.remoteSlot + 1}.`,
-    });
   }
 
   dismissDesyncBanner(): void {
@@ -191,6 +208,7 @@ export class PlayUiViewModel {
         ? `Manual resync requested (attempt ${this.state.attemptId}).`
         : 'Manual resync unavailable before joining a seat.',
     });
+    this.opts.onManualResyncClick?.();
     return sent;
   }
 

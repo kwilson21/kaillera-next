@@ -424,6 +424,15 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   for (const id of [...DEBUG_DIAGNOSTIC_IDS, ...HIDDEN_DEFAULT_EXTRA_IDS]) {
     assert.equal(els.get(id)?.hidden, true, `#${id} must be hidden when debugUi=false`);
   }
+  const hiddenExtraSet = new Set<string>(HIDDEN_DEFAULT_EXTRA_IDS);
+  for (const id of ['v2-audio-controls', 'v2-audio-mute-btn', 'v2-audio-volume'] as const) {
+    assert.equal(hiddenExtraSet.has(id), false, `#${id} un-hidden in PR 4A`);
+    assert.equal(els.get(id)?.hidden, true, `#${id} hidden in lobby`);
+  }
+  const playingAudioView = shellView({ ...initShellState(), screen: 'playing' });
+  for (const id of ['v2-audio-controls', 'v2-audio-mute-btn', 'v2-audio-volume'] as const) {
+    assert.equal(playingAudioView.shown[id], true, `#${id} shown when playing`);
+  }
   applyShellView(fakeDoc, shellView(initShellState()), true);
   assert.deepEqual([els.get('v2-diag-meta')?.hidden, els.get('v2-perf-readout')?.hidden], [false, true]);
 
@@ -436,6 +445,11 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   assert.deepEqual(
     [soloBinder.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden],
     ['loading', true, false],
+  );
+  soloBinder.dispatch({ type: 'CORE_READY' });
+  assert.deepEqual(
+    [els.get('v2-audio-controls')?.hidden, els.get('v2-audio-mute-btn')?.hidden, els.get('v2-audio-volume')?.hidden],
+    [false, false, false],
   );
 
   const hostRenders: Array<readonly [boolean, ShellMode, boolean]> = [];

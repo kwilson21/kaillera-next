@@ -72,6 +72,7 @@ export interface StreamViewerOptions {
   readonly onWatchInstead?: () => void;
   readonly onStatus?: (message: string) => void;
   readonly onAutoplayBlocked?: () => void;
+  readonly isMutedByUser?: (() => boolean) | undefined;
 }
 
 export interface StreamViewerHandle {
@@ -88,6 +89,7 @@ export interface StreamViewerHandle {
   attachStream(stream: RemoteMediaStreamLike): void;
   attachAudioStream(stream: RemoteMediaStreamLike): void;
   triggerAudioUnmuteGesture(): void;
+  dismissUnmuteBanner?(): void;
   detach(): void;
   dispose(): void;
 }
@@ -181,7 +183,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
 
   const applyUnmute = (): void => {
     disarmUnmuteBanner();
-    if (disposed) return;
+    if (disposed || opts.isMutedByUser?.()) return;
     audioUnmuted = true;
     if (videoEl) {
       videoEl.muted = false;
@@ -198,7 +200,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
   };
 
   const armUnmuteBanner = (): void => {
-    if (disposed) return;
+    if (disposed || opts.isMutedByUser?.()) return;
     const banner = getUnmuteBanner();
     audioGesturePending = true;
     setElementShown(banner, true);
@@ -430,6 +432,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
       if (disposed) return;
       applyUnmute();
     },
+    dismissUnmuteBanner: disarmUnmuteBanner,
 
     detach,
 

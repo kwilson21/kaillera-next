@@ -123,5 +123,14 @@ describe('AudioGraph MediaStreamAudioDestinationNode tee', () => {
     assert.equal(noTee.getMediaStream(), null);
     assert.equal(noTee.getStreamTrack(), null);
     noTee.dispose();
+
+    workletTargets.length = 0;
+    Object.defineProperty(globalThis, 'AudioContext', { value: TeeAudioContext, configurable: true, writable: true });
+    const preloaded = createAudioGraph(new SharedArrayBuffer(16));
+    preloaded.preloadOnGesture();
+    await preloaded.ensureStarted();
+    preloaded.setMuted(true);
+    assert.deepEqual(workletTargets, [gainNode, destNode], 'preloaded AudioContext keeps pre-gain streamDest tee');
+    preloaded.dispose();
   });
 });

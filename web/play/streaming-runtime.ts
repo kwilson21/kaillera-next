@@ -7,6 +7,7 @@ import {
   type StreamViewerHandle,
   type ViewerDocumentLike,
   type ViewerElementLike,
+  type ViewerMediaElementLike,
 } from '../streaming/stream-viewer.ts';
 import { setShown } from './dom-visibility.ts';
 import { PLAY_IDS } from './play-ids.ts';
@@ -39,6 +40,8 @@ export interface StreamingRuntimeHandle {
   onHostCanvasReplaced(canvas: HTMLCanvasElement): void;
   onCoreReady(): void;
   onStreamingGuest(attemptId: number, localSlot: number, hostSlot: number): void;
+  setMediaMuted(muted: boolean): void;
+  setMediaVolume(volume: number): void;
   getSnapshot(): StreamBinderSnapshot;
   dispose(): void;
 }
@@ -78,6 +81,7 @@ export function createBrowserViewerTarget(doc: Document, stage: HTMLElement): Br
       Object.defineProperties(node, {
         autoplay: prop(el, 'autoplay'),
         muted: prop(el, 'muted'),
+        volume: prop(el, 'volume'),
         paused: { get: () => el.paused },
         srcObject: {
           get: () => curStream,
@@ -130,6 +134,8 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
   let disposed = false;
   let rafId: number | null = null;
   let viewerStageActive = false;
+  let mediaMuted = false;
+  let mediaVolume: number | null = null;
 
   const showViewerStage = (): void => {
     if (viewerStageActive) return;
@@ -144,15 +150,32 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
     stage,
     onStatus: opts.onStatus,
     onWatchInstead: () => binder.watchInstead(),
+    isMutedByUser: () => mediaMuted,
   });
+  const applyMediaAudio = (): void => {
+    const targets: ReadonlyArray<(ViewerMediaElementLike & { volume?: number }) | null> = [
+      rawViewer.getVideoElement(),
+      rawViewer.getAudioElement(),
+    ];
+    for (const el of targets) {
+      if (!el) continue;
+      if (mediaMuted) el.muted = true;
+      if (mediaVolume !== null) el.volume = mediaVolume;
+    }
+  };
   const viewer: StreamViewerHandle = {
     ...rawViewer,
     attachStream: (stream) => {
       rawViewer.attachStream(stream);
+      applyMediaAudio();
       if (stream.getTracks().length > 0) {
         showViewerStage();
         opts.onStreamReady?.();
       }
+    },
+    attachAudioStream: (stream) => {
+      rawViewer.attachAudioStream(stream);
+      applyMediaAudio();
     },
     detach: () => {
       rawViewer.detach();
@@ -191,7 +214,9 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
     if (rafId === null) rafId = raf(() => ((rafId = null), !disposed && (binder.tick(), syncLoop())));
   };
 
-  const onGesture = (): void => rawViewer.triggerAudioUnmuteGesture();
+  const onGesture = (): void => {
+    if (!mediaMuted) rawViewer.triggerAudioUnmuteGesture();
+  };
   for (const ev of ['pointerdown', 'keydown']) doc.addEventListener?.(ev, onGesture);
 
   return {
@@ -214,6 +239,18 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
       opts.onStreamReady?.();
       opts.onStatus(`Streaming P${hostSlot + 1} · Playing P${localSlot + 1} (#${attemptId})`);
       syncLoop();
+    },
+    setMediaMuted(muted: boolean): void {
+      if (disposed) return;
+      mediaMuted = muted;
+      if (muted) rawViewer.dismissUnmuteBanner?.();
+      else rawViewer.triggerAudioUnmuteGesture();
+      applyMediaAudio();
+    },
+    setMediaVolume(volume: number): void {
+      if (disposed || !Number.isFinite(volume)) return;
+      mediaVolume = Math.max(0, Math.min(1, volume));
+      applyMediaAudio();
     },
     getSnapshot: () => binder.getSnapshot(),
     dispose(): void {

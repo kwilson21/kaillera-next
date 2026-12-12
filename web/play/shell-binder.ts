@@ -24,9 +24,6 @@ export { setShown, type VisibilityTarget };
 export const DEBUG_DIAGNOSTIC_IDS = [PLAY_IDS.diagMeta, PLAY_IDS.perfReadout, PLAY_IDS.audioFlushBtn] as const;
 
 export const HIDDEN_DEFAULT_EXTRA_IDS = [
-  PLAY_IDS.audioControls,
-  PLAY_IDS.audioMuteBtn,
-  PLAY_IDS.audioVolume,
   PLAY_IDS.sfuOnlyOption,
   PLAY_IDS.touchBar,
   PLAY_IDS.touchA,
@@ -157,6 +154,9 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.gameLoading]: previewPhase === 'loading',
         [PLAY_IDS.game]: showingPreview && !previewOverlayOpen,
         [PLAY_IDS.toolbar]: showingPreview,
+        [PLAY_IDS.audioControls]: showingPreview,
+        [PLAY_IDS.audioMuteBtn]: showingPreview,
+        [PLAY_IDS.audioVolume]: showingPreview,
         [PLAY_IDS.infoOverlay]: showingPreview && previewOverlay === PLAY_IDS.infoOverlay,
         [PLAY_IDS.ingameRemap]: showingPreview && previewOverlay === PLAY_IDS.ingameRemap,
         [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
