@@ -29,7 +29,15 @@ const LobbyUpsertRequestSchema = z
     roomName: z.string().min(1).max(64),
     gameTitle: z.string().max(64),
     nowMs: z.number().int().min(0),
+    startedAtMs: z.number().int().min(0).nullable().optional(),
     forceRepublish: z.boolean().optional(),
+  })
+  .strict();
+
+const LobbyRoomFrameRequestSchema = z
+  .object({
+    roomId: RoomIdSchema,
+    updatedAtMs: z.number().int().min(0),
   })
   .strict();
 
@@ -82,7 +90,12 @@ export class LobbyDOController {
   getList(nowMs: number = this.nowMsFn()): ReturnType<LobbyViewStore['toLobbyListResponse']> {
     this.ensureMigrated();
     this.store.pruneExpired(nowMs, this.staleTtlMs);
-    return this.store.toLobbyListResponse();
+    return this.store.toLobbyListResponse(nowMs);
+  }
+
+  noteRoomFrame(roomId: string, updatedAtMs: number = this.nowMsFn()): boolean {
+    this.ensureMigrated();
+    return this.store.noteRoomFrame(roomId, updatedAtMs);
   }
 
   getEntry(roomId: string): LobbyRoomEntry | null {
@@ -137,23 +150,24 @@ export class LobbyDOController {
       const parsed = await parseStrictJson(request, LobbyUpsertRequestSchema);
       if (!parsed.ok) return validationErrorResponse(parsed);
       const data = parsed.data;
-      const input: UpsertRoomInput =
-        data.forceRepublish !== undefined
-          ? {
-              view: data.view,
-              roomName: data.roomName,
-              gameTitle: data.gameTitle,
-              nowMs: data.nowMs,
-              forceRepublish: data.forceRepublish,
-            }
-          : {
-              view: data.view,
-              roomName: data.roomName,
-              gameTitle: data.gameTitle,
-              nowMs: data.nowMs,
-            };
+      type MutableUpsertRoomInput = { -readonly [K in keyof UpsertRoomInput]: UpsertRoomInput[K] };
+      const input: MutableUpsertRoomInput = {
+        view: data.view,
+        roomName: data.roomName,
+        gameTitle: data.gameTitle,
+        nowMs: data.nowMs,
+      };
+      if (data.startedAtMs !== undefined) input.startedAtMs = data.startedAtMs;
+      if (data.forceRepublish !== undefined) input.forceRepublish = data.forceRepublish;
       const result = this.upsertRoom(input);
       return Response.json(result);
+    }
+
+    if (request.method === 'POST' && url.pathname === '/rooms/frame') {
+      const parsed = await parseStrictJson(request, LobbyRoomFrameRequestSchema);
+      if (!parsed.ok) return validationErrorResponse(parsed);
+      const updated = this.noteRoomFrame(parsed.data.roomId, parsed.data.updatedAtMs);
+      return Response.json({ updated });
     }
 
     if (request.method === 'DELETE' && url.pathname.startsWith('/rooms/')) {

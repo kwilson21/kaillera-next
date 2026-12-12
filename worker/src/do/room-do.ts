@@ -463,7 +463,13 @@ export class RoomDOController {
     if (!this.room) return null;
     this.lastLobbyPublishMs = nowMs;
     if (!this.lobby) return null;
-    const base = { view: this.viewOf(this.room), roomName: this.roomName, gameTitle: this.gameTitle, nowMs };
+    const base = {
+      view: this.viewOf(this.room),
+      roomName: this.roomName,
+      gameTitle: this.gameTitle,
+      startedAtMs: this.room.startedAtMs,
+      nowMs,
+    };
     return await this.lobby.upsertRoom(forceRepublish ? { ...base, forceRepublish: true } : base);
   }
 

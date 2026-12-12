@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { LobbyListResponseSchema } from '../../shared/protocol/room-schemas.ts';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import { issueReconnectToken } from '../../worker/src/auth/tokens.ts';
@@ -250,6 +251,22 @@ describe('OG preview routes (Stage 7 E2-OG)', () => {
       assert.equal(getRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
       assert.equal(getRes.headers.get('cache-control'), 'no-store');
       assert.deepEqual(new Uint8Array(await getRes.arrayBuffer()), jpeg);
+
+      const ogRes = await env.app.request('https://worker.test/api/v2/rooms/ROOM01/og.jpg', {
+        headers: { 'cf-connecting-ip': '203.0.113.12' },
+      });
+      assert.equal(ogRes.status, 200);
+      assert.equal(ogRes.headers.get('content-type'), 'image/jpeg');
+      assert.equal(ogRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+      assert.equal(ogRes.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(new Uint8Array(await ogRes.arrayBuffer()), jpeg);
+
+      const listRes = await env.app.request('https://worker.test/list');
+      assert.equal(listRes.status, 200);
+      const list = LobbyListResponseSchema.parse(await listRes.json());
+      assert.equal(list[0]?.started_at, Math.floor(NOW_MS / 1000));
+      assert.equal(list[0]?.frame_url, `/room/ROOM01/frame.jpg?t=${Math.floor(NOW_MS / 1000)}`);
+      assert.equal(list[0]?.frame_age_s, 0);
     } finally {
       env.sqlite.close();
     }
@@ -305,14 +322,18 @@ describe('OG preview routes (Stage 7 E2-OG)', () => {
         assert.equal((await putFrame(env.app, id, jpeg, { token: room.hostToken })).status, 403);
         await env.bucket?.put(`og-previews/${id}.jpg`, jpeg);
         assert.equal((await env.app.request(`https://worker.test/room/${id}/frame.jpg`)).status, 404);
+        assert.equal((await env.app.request(`https://worker.test/api/v2/rooms/${id}/og.jpg`)).status, 404);
       }
       const live = await setupRoom(env, 'LIVE01');
       assert.equal((await putFrame(env.app, 'LIVE01', jpeg, { token: live.hostToken })).status, 200);
       await live.ctrl.handleSocketClose('conn-host');
       await live.ctrl.handleSocketClose('conn-guest');
       assert.equal((await env.app.request('https://worker.test/room/LIVE01/frame.jpg')).status, 404);
+      assert.equal((await env.app.request('https://worker.test/api/v2/rooms/LIVE01/og.jpg')).status, 404);
       assert.equal((await env.app.request('https://worker.test/room/bad!/frame.jpg')).status, 404);
+      assert.equal((await env.app.request('https://worker.test/api/v2/rooms/bad!/og.jpg')).status, 404);
       assert.equal((await env.app.request('https://worker.test/room/MISS01/frame.jpg')).status, 404);
+      assert.equal((await env.app.request('https://worker.test/api/v2/rooms/MISS01/og.jpg')).status, 404);
     } finally {
       env.sqlite.close();
     }
@@ -564,12 +585,17 @@ describe('OG preview routes (Stage 7 E2-OG)', () => {
           },
         }),
       };
+      const lobbyNs: DurableObjectNamespaceLike = {
+        idFromName: (name) => ({ toString: () => name }),
+        get: () => ({ fetch: (req: Request) => harness.lobby.handleFetch(req) }),
+      };
       const wenv: CloudflareWorkerEnv = {
         TOKEN_SIGNING_SECRET: SIGN_SECRET,
         IP_HASH_SALT: IP_SALT,
         ADMIN_KEY: 'worker-entry-admin-key-2026',
         ENVIRONMENT: 'test',
         ROOM_DO: roomNs,
+        LOBBY_DO: lobbyNs,
         OG_PREVIEWS_BUCKET: bucket,
         DB: wrapSqliteAsD1(db),
       };
@@ -586,6 +612,28 @@ describe('OG preview routes (Stage 7 E2-OG)', () => {
       const getRes = await workerEntry.fetch(new Request('https://worker.test/room/ENTRY1/frame.jpg'), wenv);
       assert.equal(getRes.status, 200);
       assert.deepEqual(new Uint8Array(await getRes.arrayBuffer()), jpeg);
+      const ogRes = await workerEntry.fetch(new Request('https://worker.test/api/v2/rooms/ENTRY1/og.jpg'), wenv);
+      assert.equal(ogRes.status, 200);
+      assert.deepEqual(new Uint8Array(await ogRes.arrayBuffer()), jpeg);
+
+      const listWhilePlaying = LobbyListResponseSchema.parse(
+        await (await workerEntry.fetch(new Request('https://worker.test/list'), wenv)).json(),
+      );
+      assert.equal(listWhilePlaying[0]?.started_at, Math.floor(entryNow / 1000));
+      assert.match(listWhilePlaying[0]?.frame_url ?? '', /^\/room\/ENTRY1\/frame\.jpg\?t=\d+$/);
+
+      const endRes = await ctrl.handleWsMessage('conn-host', { type: 'end-attempt', attemptId: 1 });
+      assert.equal(endRes.ok, true);
+      const listAfterEnd = LobbyListResponseSchema.parse(
+        await (await workerEntry.fetch(new Request('https://worker.test/list'), wenv)).json(),
+      );
+      assert.equal(listAfterEnd[0]?.started_at, null);
+      assert.equal(listAfterEnd[0]?.frame_url, null);
+      assert.equal(listAfterEnd[0]?.frame_age_s, null);
+      assert.equal(
+        (await workerEntry.fetch(new Request('https://worker.test/api/v2/rooms/ENTRY1/og.jpg'), wenv)).status,
+        404,
+      );
     } finally {
       db.close();
       resetIsolateCachesForTest();

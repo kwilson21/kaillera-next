@@ -101,6 +101,14 @@ describe('C-HEADERS-COOP-COEP-CSP (D3, D17 run_worker_first isolation & strict C
     const workerDirect = buildResponseHeaders('/workers/core-worker.js', false);
     assert.equal(workerDirect['Cross-Origin-Embedder-Policy'], 'require-corp');
     assert.equal(workerDirect['Content-Security-Policy'], STRICT_V2_PLAY_CSP);
+
+    for (const seoPath of ['/robots.txt', '/sitemap.xml', '/favicon.ico', '/apple-touch-icon.png']) {
+      const seoRes = await app.request(`https://kaillera.test${seoPath}`);
+      assert.equal(seoRes.headers.get('x-content-type-options'), 'nosniff', seoPath);
+      assert.equal(seoRes.headers.get('cross-origin-embedder-policy'), null, seoPath);
+      assert.equal(seoRes.headers.get('cross-origin-opener-policy'), null, seoPath);
+      assert.notEqual(seoRes.headers.get('cache-control'), 'no-store', seoPath);
+    }
   });
 
   it('clones immutable ASSETS responses without throwing in workerd', async () => {

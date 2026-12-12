@@ -589,4 +589,46 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     const list = LobbyListResponseSchema.parse(await (await app.request('https://worker.test/list')).json());
     assert.deepEqual(list.map((r) => r.room_code).sort(), ['PUB01', 'PUB02']);
   });
+
+  it('publishes started_at in Unix seconds on GET /list while playing and clears it on return to lobby', async () => {
+    const { app, harness, advanceMs } = setupApp();
+    await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: 'META01', roomName: 'Meta Room', mode: 'rollback' }),
+    });
+    const ctrl = harness.rooms.get('META01')!;
+    await ctrl.handleWsMessage('c1', {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid: 'p1',
+      name: 'Alice',
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    });
+    advanceMs(5_000);
+    const startRes = await ctrl.handleWsMessage('c1', {
+      type: 'start-attempt',
+      mode: 'rollback',
+      delay: 0,
+      romSha256: SHA,
+      sessionSaveHash: null,
+    });
+    assert.equal(startRes.ok, true);
+
+    const playingList = LobbyListResponseSchema.parse(await (await app.request('https://worker.test/list')).json());
+    assert.equal(playingList[0]?.status, 'playing');
+    assert.equal(playingList[0]?.started_at, 1_700_000_005);
+    assert.equal(playingList[0]?.frame_url, null);
+    assert.equal(playingList[0]?.frame_age_s, null);
+
+    const endRes = await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 });
+    assert.equal(endRes.ok, true);
+    const lobbyList = LobbyListResponseSchema.parse(await (await app.request('https://worker.test/list')).json());
+    assert.equal(lobbyList[0]?.status, 'lobby');
+    assert.equal(lobbyList[0]?.started_at, null);
+    assert.equal(lobbyList[0]?.frame_url, null);
+    assert.equal(lobbyList[0]?.frame_age_s, null);
+  });
 });

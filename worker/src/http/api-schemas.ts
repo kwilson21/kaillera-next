@@ -114,6 +114,7 @@ export interface LobbyDirectoryAdapter {
   getList(): Promise<ReturnType<LobbyDOController['getList']>>;
   listAdminRooms(): Promise<readonly AdminRoomSummary[]>;
   getEntry?(roomId: string): LobbyRoomEntry | null;
+  noteRoomFrame?(roomId: string, updatedAtMs: number): Promise<boolean> | boolean;
 }
 
 export interface InMemoryR2StoredObject {

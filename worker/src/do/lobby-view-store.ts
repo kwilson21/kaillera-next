@@ -6,6 +6,8 @@ export interface LobbyRoomEntry {
   readonly roomName: string;
   readonly gameTitle: string;
   readonly updatedAtMs: number;
+  readonly startedAtMs: number | null;
+  readonly frameUpdatedAtMs: number | null;
 }
 
 export interface UpsertRoomInput {
@@ -13,6 +15,7 @@ export interface UpsertRoomInput {
   readonly roomName: string;
   readonly gameTitle: string;
   readonly nowMs: number;
+  readonly startedAtMs?: number | null;
   /** Set true only when RoomDO republishes on cold wake after eviction. */
   readonly forceRepublish?: boolean;
 }
@@ -32,6 +35,7 @@ export const DEFAULT_LOBBY_STALE_TTL_MS = 120_000;
  */
 export class LobbyViewStore {
   private readonly entries = new Map<string, LobbyRoomEntry>();
+  private lastNowMs = 0;
 
   upsertRoom(input: UpsertRoomInput): UpsertRoomResult {
     const view = RoomViewSchema.parse(input.view);
@@ -41,18 +45,45 @@ export class LobbyViewStore {
       return { accepted: false, reason: 'stale-version' };
     }
 
+    this.lastNowMs = Math.max(this.lastNowMs, input.nowMs);
+
     if (view.state === 'closed') {
       this.entries.delete(view.roomId);
       return { accepted: true, reason: 'removed-closed' };
     }
+
+    const startedAtMs =
+      view.state === 'playing'
+        ? (input.startedAtMs ?? (existing?.view.state === 'playing' ? existing.startedAtMs : null) ?? input.nowMs)
+        : null;
+    const frameEligible = view.state === 'playing' && view.listed && !view.hasPassword && view.captureAllowed;
+    const frameUpdatedAtMs = frameEligible ? (existing?.frameUpdatedAtMs ?? null) : null;
 
     this.entries.set(view.roomId, {
       view,
       roomName: input.roomName.slice(0, 64),
       gameTitle: input.gameTitle.slice(0, 64),
       updatedAtMs: input.nowMs,
+      startedAtMs,
+      frameUpdatedAtMs,
     });
     return { accepted: true, reason: 'accepted' };
+  }
+
+  noteRoomFrame(roomId: string, updatedAtMs: number): boolean {
+    const existing = this.entries.get(roomId);
+    if (
+      !existing ||
+      existing.view.state !== 'playing' ||
+      !existing.view.listed ||
+      existing.view.hasPassword ||
+      !existing.view.captureAllowed
+    ) {
+      return false;
+    }
+    this.lastNowMs = Math.max(this.lastNowMs, updatedAtMs);
+    this.entries.set(roomId, { ...existing, frameUpdatedAtMs: updatedAtMs });
+    return true;
   }
 
   removeRoom(roomId: string): boolean {
@@ -60,6 +91,7 @@ export class LobbyViewStore {
   }
 
   pruneExpired(nowMs: number, ttlMs: number = DEFAULT_LOBBY_STALE_TTL_MS): number {
+    this.lastNowMs = Math.max(this.lastNowMs, nowMs);
     let removed = 0;
     for (const [roomId, entry] of this.entries.entries()) {
       if (nowMs - entry.updatedAtMs > ttlMs) {
@@ -86,7 +118,7 @@ export class LobbyViewStore {
   }
 
   /** Serialize public `GET /list` bare-array payload matching v1 `server/src/api/app.py:1216-1268` (ADR D10). */
-  toLobbyListResponse(): ReturnType<typeof LobbyListResponseSchema.parse> {
+  toLobbyListResponse(nowMs: number = this.lastNowMs): ReturnType<typeof LobbyListResponseSchema.parse> {
     const rooms: Array<{
       room_name: string;
       room_code: string;
@@ -100,6 +132,9 @@ export class LobbyViewStore {
       status: 'lobby' | 'playing';
       has_password: boolean;
       listed: boolean;
+      started_at: number | null;
+      frame_url: string | null;
+      frame_age_s: number | null;
     }> = [];
 
     for (const entry of this.entries.values()) {
@@ -107,6 +142,18 @@ export class LobbyViewStore {
       if (!view.listed || view.state === 'closed') continue;
       const seated = view.seats.filter((s) => s.pid !== null);
       const hostSeat = (view.matchHostSlot !== null ? view.seats[view.matchHostSlot] : undefined) ?? seated[0];
+      const startedAt =
+        view.state === 'playing' && entry.startedAtMs !== null ? Math.floor(entry.startedAtMs / 1000) : null;
+      const hasLiveFrame =
+        view.state === 'playing' &&
+        view.listed &&
+        !view.hasPassword &&
+        view.captureAllowed &&
+        entry.frameUpdatedAtMs !== null;
+      const frameUrl = hasLiveFrame
+        ? `/room/${encodeURIComponent(view.roomId)}/frame.jpg?t=${Math.floor(entry.frameUpdatedAtMs! / 1000)}`
+        : null;
+      const frameAgeS = hasLiveFrame ? Math.max(0, Math.floor((nowMs - entry.frameUpdatedAtMs!) / 1000)) : null;
       rooms.push({
         room_name: entry.roomName,
         room_code: view.roomId,
@@ -120,6 +167,9 @@ export class LobbyViewStore {
         status: view.state,
         has_password: view.hasPassword,
         listed: view.listed,
+        started_at: startedAt,
+        frame_url: frameUrl,
+        frame_age_s: frameAgeS,
       });
     }
 
