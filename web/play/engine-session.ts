@@ -243,6 +243,7 @@ export class EngineSession {
       frozenMask: view ? this.masks.get(view.attemptId) : undefined,
       streamingGuestEnabled: Boolean(this.opts.onStreamingGuest),
     });
+    if (plan.kind === 'idle') return;
     if (plan.kind === 'boot' && !rom) return;
     // Never simulate a different game than the room's attempt: refuse, say which ROM is expected, and let the next
     // ROM load (or RoomView) retry. Nothing below runs, so no attempt is adopted and no engine state changes.

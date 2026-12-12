@@ -496,17 +496,24 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   assert.equal(computeStartButton(binder.getState()).enabled, false);
   assert.equal(computeStartButton(binder.getState()).label, 'Waiting for ROMs (1/2)');
 
-  // P2: lobby preview keeps #game/#toolbar visible across RoomView updates and supports More menu + Room toggle.
+  // P2: selecting/using a ROM in lobby stays in lobby with #overlay visible and #game-loading hidden (never auto-starts).
   binder.noteOwnRom(true, viewWithRomReady(true, false));
-  assert.equal(els.get('game-loading')?.hidden, false);
-  binder.dispatch({ type: 'CORE_READY' });
-  assert.deepEqual([els.get('game')?.hidden, els.get('toolbar')?.hidden], [false, false]);
-  binder.syncFromRoomView(viewWithRomReady(true, true), true);
-  assert.equal(els.get('game')?.hidden, false);
-  binder.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
-  assert.equal(els.get('more-dropdown')?.hidden, false);
-  binder.setPreviewOverlayOpen(true);
-  assert.deepEqual([els.get('overlay')?.hidden, els.get('game')?.hidden], [false, true]);
+  assert.deepEqual(
+    [binder.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden, els.get('game')?.hidden],
+    ['lobby', false, true, true],
+  );
+  assert.equal(computeStartButton(binder.getState()).enabled, false);
+
+  binder.noteOwnRom(true, viewWithRomReady(true, true));
+  assert.deepEqual(
+    [binder.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden, els.get('game')?.hidden],
+    ['lobby', false, true, true],
+  );
+  assert.equal(
+    computeStartButton(binder.getState()).enabled,
+    true,
+    'Start Game enabled after own ROM selected in ready lobby without auto-starting',
+  );
 
   // P1: guest without ROM or after boot rejection stays on #overlay across syncFromRoomView until new ROM or new attempt.
   const guest = createShellBinder({ doc: fakeDoc, localPid: 'p1', soloRequested: false, debugUi: false });
@@ -525,13 +532,15 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   guest.noteBootRejected(1);
   guest.syncFromRoomView(viewWithRomReady(true, false, 'playing', 2), true);
   assert.equal(guest.getState().screen, 'loading');
-  // P2: pre-RoomView preview boot (!solo, latestView=null) -> CORE_READY -> initial RoomView preserves #game/#toolbar.
+  // Pre-RoomView noteOwnRom in room mode keeps lobby overlay visible until Start Game / playing RoomView arrives.
   const early = createShellBinder({ doc: fakeDoc, localPid: 'p0', soloRequested: false, debugUi: false });
   early.noteOwnRom(true, null);
-  assert.equal(els.get('game-loading')?.hidden, false);
-  early.dispatch({ type: 'CORE_READY' });
+  assert.deepEqual(
+    [early.getState().screen, els.get('overlay')?.hidden, els.get('game-loading')?.hidden],
+    ['lobby', false, true],
+  );
   early.syncFromRoomView(viewWithRomReady(true, false, 'lobby', 0), true);
-  assert.deepEqual([els.get('game')?.hidden, els.get('overlay')?.hidden], [false, true]);
+  assert.deepEqual([early.getState().screen, els.get('overlay')?.hidden], ['lobby', false]);
 
   // ROM-free streaming guest + watcher advance lobby -> loading -> playing and never bounce on RoomView updates.
   for (const pid of ['p1', 'watcher']) {

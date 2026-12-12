@@ -96,6 +96,10 @@ export interface EngineStreamGuestPlan {
   readonly hostSlot: number;
 }
 
+export interface EngineIdlePlan {
+  readonly kind: 'idle';
+}
+
 export interface PlanInput {
   readonly view: RoomView | null;
   readonly soloRequested: boolean;
@@ -107,17 +111,25 @@ export interface PlanInput {
 }
 
 /**
- * Decides what to boot. Outside a playing attempt (or with `?solo=1`) the engine boots as a local solo
- * session (attemptId 0, slot 0, delay 0). Inside a playing attempt:
- * - In `streaming` mode with `streamingGuestEnabled: true`, ONLY `view.matchHostSlot` boots WASM (preserving
- *   all attempt controller slots in `activeSlotMask` at `delayFrames: 0`); non-host seated players return
- *   `'stream-guest'`, and clients without a seat in the frozen mask (or `matchHostSlot === null`) return `'spectate'`.
- * - Otherwise seated clients boot rollback/lockstep with the attempt's frozen mask, and others return `'spectate'`.
+ * Decides what to boot:
+ * - `?solo=1` boots immediately as a local solo session (attemptId 0, slot 0, delay 0).
+ * - Outside a playing attempt in a room lobby (`!view || view.state !== 'playing'`), returns `'idle'` so
+ *   selecting / switching a ROM via "Use" keeps the lobby overlay open and never auto-starts the game.
+ * - Inside a playing attempt:
+ *   - In `streaming` mode with `streamingGuestEnabled: true`, ONLY `view.matchHostSlot` boots WASM (preserving
+ *     all attempt controller slots in `activeSlotMask` at `delayFrames: 0`); non-host seated players return
+ *     `'stream-guest'`, and clients without a seat in the frozen mask (or `matchHostSlot === null`) return `'spectate'`.
+ *   - Otherwise seated clients boot rollback/lockstep with the attempt's frozen mask, and others return `'spectate'`.
  */
-export function planEngineBoot(input: PlanInput): EngineBootPlan | EngineStreamGuestPlan | EngineSpectatePlan {
+export function planEngineBoot(
+  input: PlanInput,
+): EngineBootPlan | EngineStreamGuestPlan | EngineSpectatePlan | EngineIdlePlan {
   const { view, soloRequested, localSlot, frozenMask, streamingGuestEnabled } = input;
-  if (soloRequested || !view || view.state !== 'playing' || view.attemptId < 1) {
+  if (soloRequested) {
     return { kind: 'boot', attemptId: 0, localSlot: 0, activeSlotMask: 1, delayFrames: 0, mode: 'rollback' };
+  }
+  if (!view || view.state !== 'playing' || view.attemptId < 1) {
+    return { kind: 'idle' };
   }
   const mask = frozenMask ?? seatMaskOf(view);
   if (localSlot === null || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0) {
