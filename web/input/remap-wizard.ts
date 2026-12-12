@@ -111,6 +111,7 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
   let wrongStickTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   let keyHandler: ((ev: KeyboardEvent) => void) | null = null;
   let baselineButtons = new Set<string>();
+  let baselineAxes = new Set<string>();
   let hadGamepad = false;
   let hotPlugTick = 0;
   let disposed = false;
@@ -142,6 +143,20 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
       if (!gp) continue;
       for (let bi = 0; bi < gp.buttons.length; bi += 1) {
         if (gp.buttons[bi]?.pressed) held.add(`${gi}:${bi}`);
+      }
+    }
+    return held;
+  };
+
+  const captureHeldAxes = (): Set<string> => {
+    const held = new Set<string>();
+    const gps = opts.gamepadManager?.nativeGetGamepads() ?? [];
+    for (let gi = 0; gi < gps.length; gi += 1) {
+      const gp = gps[gi];
+      if (!gp) continue;
+      for (let ai = 0; ai < gp.axes.length; ai += 1) {
+        const val = gp.axes[ai] ?? 0;
+        if (Number.isFinite(val) && Math.abs(val) > 0.5) held.add(`${gi}:${ai}:${val > 0 ? '+' : '-'}`);
       }
     }
     return held;
@@ -218,11 +233,11 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
     cancel();
   };
 
-  const handleInput = (input: WizardInput): void => {
-    if (!active || !state) return;
+  const applyInput = (input: WizardInput): 'advanced' | 'done' | 'ignored' | 'wrong-stick' | 'inactive' => {
+    if (!active || !state) return 'inactive';
     const outcome = wizardInput(state, input);
     state = outcome.state;
-    if (outcome.result === 'ignored') return;
+    if (outcome.result === 'ignored') return 'ignored';
     if (outcome.result === 'wrong-stick') {
       const { promptEl } = elementsForMode(inGameMode);
       if (promptEl) {
@@ -233,15 +248,21 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
           updatePrompt();
         }, 1000);
       }
-      return;
+      return 'wrong-stick';
     }
     debounceUntil = now() + 150;
     if (outcome.result === 'done') {
       saveAndClose(state);
-      return;
+      return 'done';
     }
-    if (input.kind !== 'back') baselineButtons = captureHeldButtons();
+    baselineButtons = captureHeldButtons();
+    baselineAxes = captureHeldAxes();
     updatePrompt();
+    return outcome.result;
+  };
+
+  const handleInput = (input: WizardInput): void => {
+    void applyInput(input);
   };
 
   const pollGamepads = (): void => {
@@ -273,15 +294,23 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
         const key = `${gi}:${bi}`;
         if (!gp.buttons[bi]?.pressed) baselineButtons.delete(key);
         else if (!baselineButtons.has(key)) {
-          handleInput({ kind: 'button', index: bi });
-          return;
+          baselineButtons.add(key);
+          if (applyInput({ kind: 'button', index: bi }) !== 'ignored') return;
         }
       }
       for (let ai = 0; ai < gp.axes.length; ai += 1) {
         const val = gp.axes[ai] ?? 0;
-        if (Math.abs(val) > 0.5) {
-          handleInput({ kind: 'axis', index: ai, positive: val > 0 });
-          return;
+        if (!Number.isFinite(val) || Math.abs(val) <= 0.5) {
+          baselineAxes.delete(`${gi}:${ai}:+`);
+          baselineAxes.delete(`${gi}:${ai}:-`);
+        } else {
+          const sign = val > 0 ? '+' : '-';
+          baselineAxes.delete(`${gi}:${ai}:${val > 0 ? '-' : '+'}`);
+          const axisKey = `${gi}:${ai}:${sign}`;
+          if (!baselineAxes.has(axisKey)) {
+            baselineAxes.add(axisKey);
+            if (applyInput({ kind: 'axis', index: ai, positive: val > 0 }) !== 'ignored') return;
+          }
         }
       }
     }
@@ -330,6 +359,7 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
       }
 
       baselineButtons = id ? captureHeldButtons() : new Set<string>();
+      baselineAxes = id ? captureHeldAxes() : new Set<string>();
       hadGamepad = Boolean(
         (gm?.nativeGetGamepads() ?? []).length > 0 && Array.from(gm?.nativeGetGamepads() ?? []).some(Boolean),
       );

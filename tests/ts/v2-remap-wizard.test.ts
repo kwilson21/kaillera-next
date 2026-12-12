@@ -368,3 +368,66 @@ test('Remap Wizard pollGamepads captures axis > 0.5, reverts wrong-stick UI afte
   binder.dispose();
   gm.stop();
 });
+
+test('Remap Wizard does not let a held button block stick axis polling or cascade held axes (#691)', async (t) => {
+  const { doc, makeEl } = createFakeDoc();
+  makeEl('div', PLAY_IDS.gamepadStatus);
+  makeEl('div', PLAY_IDS.gamepadControls);
+  makeEl('div', PLAY_IDS.remapWizard).hidden = true;
+  makeEl('span', PLAY_IDS.remapPrompt);
+  makeEl('span', PLAY_IDS.remapProgress);
+  makeEl('button', PLAY_IDS.remapBack);
+  makeEl('button', PLAY_IDS.remapSkip);
+  makeEl('button', PLAY_IDS.remapCancel);
+
+  const padButtons = Array.from({ length: 16 }, () => ({ pressed: false }));
+  const padAxes = [0, 0, 0, 0];
+  const gm = createGamepadManager({
+    getGamepads: () => [{ id: 'HoldPad', mapping: 'standard', buttons: padButtons, axes: padAxes }],
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    getRomHash: () => null,
+    now: () => 0,
+    listen: () => {},
+    unlisten: () => {},
+    every: () => () => {},
+    warn: () => {},
+  });
+  gm.start({ playerSlot: 0 });
+
+  let nowMs = 1000;
+  const binder = createRemapWizardBinder({ doc, gamepadManager: gm, now: () => (nowMs += 200) });
+  t.after(() => {
+    binder.dispose();
+    gm.stop();
+  });
+  binder.start(false);
+  const upStep = WIZARD_STEPS.findIndex((s) => s.prompt === 'Push stick UP');
+  for (let i = 0; i < upStep; i += 1) binder.skip();
+
+  // Hold button 0 on a stick step while pushing stick UP — axis must still capture without lockout,
+  // and holding the axis must not immediately cascade into Push stick DOWN.
+  padButtons[0] = { pressed: true };
+  padAxes[1] = -0.8;
+  const deadline = Date.now() + 500;
+  while (binder.getState()?.step === upStep && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(binder.getState()?.step, upStep + 1);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(binder.getState()?.step, upStep + 1);
+
+  // Skip through remaining stick steps to C-Up while button 0 stays held — held button must not fire until released.
+  const cUpStep = WIZARD_STEPS.findIndex((s) => s.type === 'cbutton');
+  while ((binder.getState()?.step ?? 0) < cUpStep) binder.skip();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(binder.getState()?.step, cUpStep);
+
+  padButtons[0] = { pressed: false };
+  await new Promise((r) => setTimeout(r, 40));
+  padButtons[0] = { pressed: true };
+  const cDeadline = Date.now() + 500;
+  while (binder.getState()?.step === cUpStep && Date.now() < cDeadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(binder.getState()?.step, cUpStep + 1);
+});

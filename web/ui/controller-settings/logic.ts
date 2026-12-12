@@ -51,21 +51,23 @@ export function savedKeyboardMap(saved: string | null): KeyMap | null {
   } catch {
     return null;
   }
+  const canonicalKeyRe = /^[1-9]\d*$/;
   const entries = Object.entries(parsed);
   if (entries.length === 0) return null;
   const out: Record<string, number> = {};
   let validCount = 0;
   for (const [key, bit] of entries) {
-    const code = parseInt(key, 10);
+    if (!canonicalKeyRe.test(key)) continue;
+    const code = Number(key);
     if (
-      Number.isInteger(code) &&
+      Number.isSafeInteger(code) &&
       code > 0 &&
       typeof bit === 'number' &&
       Number.isInteger(bit) &&
       bit >= 0 &&
       bit <= 23
     ) {
-      out[String(code)] = bit;
+      out[key] = bit;
       validCount += 1;
     }
   }
