@@ -41,8 +41,8 @@ test('D4 D1 schema_migrations -> Drizzle adoption runbook succeeds on a full 000
   assert.equal(first.verifiedV1Migrations, 14);
   assert.equal(first.drizzleSeeded, true);
   assert.equal(first.expandApplied, true);
-  assert.equal(first.appliedCount, 2);
-  assert.deepEqual(first.appliedMigrations, ['0001_v2_expand.sql', '0002_v2_feedback.sql']);
+  assert.equal(first.appliedCount, 3);
+  assert.deepEqual(first.appliedMigrations, ['0001_v2_expand.sql', '0002_v2_feedback.sql', '0003_v2_stats_meta.sql']);
 
   // Re-running adoption is strictly idempotent
   const second = runD1DrizzleAdoptionOnSqlite(db);
@@ -57,10 +57,10 @@ test('D4 D1 schema_migrations -> Drizzle adoption runbook succeeds on a full 000
 
   const v2Tables = db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('core_builds', 'krec_artifacts', 'r2_delete_queue', 'og_previews', 'v2_feedback') ORDER BY name",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('core_builds', 'krec_artifacts', 'r2_delete_queue', 'og_previews', 'v2_feedback', 'v2_stats_meta') ORDER BY name",
     )
     .all();
-  assert.equal(v2Tables.length, 5);
+  assert.equal(v2Tables.length, 6);
   db.close();
 });
 

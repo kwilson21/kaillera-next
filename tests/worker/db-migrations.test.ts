@@ -5,16 +5,16 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getTableName } from 'drizzle-orm';
-import { v2Feedback, v2Schema } from '../../worker/src/db/schema.ts';
+import { v2Feedback, v2Schema, v2StatsMeta } from '../../worker/src/db/schema.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const MIGRATIONS_DIR = resolve(ROOT, 'worker/migrations');
 
-test('worker/migrations 0001 + 0002 execute cleanly, re-run idempotently, enforce category CHECK, and stay portable', () => {
+test('worker/migrations 0001..0003 execute cleanly, re-run idempotently, enforce category CHECK, and stay portable', () => {
   const files = readdirSync(MIGRATIONS_DIR)
     .filter((file) => file.endsWith('.sql'))
     .sort();
-  assert.deepEqual(files, ['0001_v2_expand.sql', '0002_v2_feedback.sql']);
+  assert.deepEqual(files, ['0001_v2_expand.sql', '0002_v2_feedback.sql', '0003_v2_stats_meta.sql']);
 
   const db = new DatabaseSync(':memory:');
   for (const file of files) {
@@ -68,9 +68,17 @@ test('worker/migrations 0001 + 0002 execute cleanly, re-run idempotently, enforc
     insert.run('fb-bad', 'spam', 'invalid category', 'hash4', 1_700_000_003_000);
   }, /CHECK constraint failed/);
 
-  // Drizzle schema registration matches table name
+  // Drizzle schema registration matches table names
   assert.equal(getTableName(v2Feedback), 'v2_feedback');
   assert.equal(v2Schema.v2Feedback, v2Feedback);
+  assert.equal(getTableName(v2StatsMeta), 'v2_stats_meta');
+  assert.equal(v2Schema.v2StatsMeta, v2StatsMeta);
+
+  const metaCols = db
+    .prepare("PRAGMA table_info('v2_stats_meta')")
+    .all()
+    .map((row) => String(row.name));
+  assert.deepEqual(metaCols, ['key', 'value_ms', 'updated_at']);
 
   db.close();
 });
