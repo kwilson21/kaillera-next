@@ -1,76 +1,22 @@
-import { DISCONNECT_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
+import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
 import type { GameMode, RoomView, SeatView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
+import type {
+  EndAttemptResult,
+  JoinPlayerResult,
+  JoinSpectatorResult,
+  ResultSettlement,
+  RoomDomainOptions,
+  SeatRecord,
+  SocketCloseResult,
+  StartAttemptResult,
+  SweepDeadlinesResult,
+} from './room-types.ts';
 import { evaluateSealDeadline, recordSealReport, startSealCollection, type SealCollection } from './seal-frame.ts';
 
-export interface SeatRecord {
-  readonly slot: number;
-  pid: string | null;
-  name: string | null;
-  seatGeneration: number;
-  connectionId: string | null;
-  connected: boolean;
-  disconnectedAtMs: number | null;
-  sfuOnlyPreferred: boolean;
-  romReady: boolean;
-  sealedAtFrame: number | null;
-}
-
-export interface ResultSettlement {
-  readonly attemptId: number;
-  readonly status: 'pending' | 'settled' | 'unconfirmed-conflict';
-  readonly winnerSlot: number | null;
-}
-
+export type * from './room-types.ts';
 export const MAX_SPECTATORS = 16;
-
-export interface JoinSpectatorResult {
-  readonly ok: boolean;
-  readonly code: string | null;
-  readonly reason: string | null;
-}
-
-export interface JoinPlayerResult {
-  readonly ok: boolean;
-  readonly seat: SeatRecord | null;
-  readonly reason: string | null;
-}
-
-export interface SocketCloseResult {
-  readonly ignoredStale: boolean;
-}
-
-export interface StartAttemptResult {
-  readonly ok: boolean;
-  readonly attemptId: number;
-  readonly reason: string | null;
-}
-
-export interface EndAttemptResult {
-  readonly ok: boolean;
-  readonly reason: string | null;
-}
-
-export interface FinalizedSeal {
-  readonly slot: number;
-  readonly sealFrame: number;
-}
-
-export interface SweepDeadlinesResult {
-  readonly finalizedSeals: ReadonlyArray<FinalizedSeal>;
-}
-
-export interface RoomDomainOptions {
-  readonly roomId: string;
-  readonly mode: GameMode;
-  readonly listed: boolean;
-  readonly hasPassword: boolean;
-  readonly captureAllowed: boolean;
-  readonly nowMs: number;
-  readonly sfuProvider?: SfuProvider | null | undefined;
-  /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
-  readonly mutantIgnoreConnectionId?: boolean;
-}
+const MAX_ENDED_ATTEMPTS = 64;
 
 /**
  * Pure RoomDO Authoritative Domain Model (ADR v3.1 D5, D7, D18).
@@ -100,6 +46,7 @@ export class RoomDomain {
   readonly spectators = new Map<string, { pid: string; connectionId: string }>();
   readonly activeSeals = new Map<number, SealCollection>();
   private readonly resultVotes = new Map<number, number | null>();
+  private readonly endedAttemptIds = new Set<number>();
   private resultConflictLocked = false;
   private readonly mutantIgnoreConnectionId: boolean;
 
@@ -285,14 +232,37 @@ export class RoomDomain {
       (this.matchHostSlot !== null && this.seats[this.matchHostSlot]?.pid === requesterPid);
     if (!isHost) return { ok: false, reason: 'Only host can end attempt' };
     if (requesterPid !== this.roomOwnerId) {
-      this.roomOwnerId = requesterPid;
-      this.ownerDisconnectedAtMs = null;
+      const ownerSeat = this.roomOwnerId !== null ? this.seats.find((s) => s.pid === this.roomOwnerId) : undefined;
+      const ownerGraceExpired =
+        this.roomOwnerId === null ||
+        !ownerSeat ||
+        (!ownerSeat.connected &&
+          this.ownerDisconnectedAtMs !== null &&
+          nowMs - this.ownerDisconnectedAtMs >= LOBBY_OWNER_GRACE_S * 1000);
+      if (ownerGraceExpired) {
+        this.roomOwnerId = requesterPid;
+        this.ownerDisconnectedAtMs = null;
+      }
     }
+    this.markAttemptEnded(this.attemptId);
     this.state = 'lobby';
     this.matchHostSlot = null;
     this.attemptSlots = null;
     this.resetAttemptTracking(nowMs);
     return { ok: true, reason: null };
+  }
+
+  isAttemptEnded(attemptId: number): boolean {
+    return this.endedAttemptIds.has(attemptId);
+  }
+
+  markAttemptEnded(attemptId: number): void {
+    if (attemptId <= 0) return;
+    if (this.endedAttemptIds.size >= MAX_ENDED_ATTEMPTS) {
+      const oldest = this.endedAttemptIds.values().next().value;
+      if (oldest !== undefined) this.endedAttemptIds.delete(oldest);
+    }
+    this.endedAttemptIds.add(attemptId);
   }
 
   private resetAttemptTracking(nowMs: number): void {
@@ -309,7 +279,12 @@ export class RoomDomain {
    * Conflicting results NEVER trigger winner rotation — settles as `unconfirmed-conflict` for retry.
    */
   reportMatchResult(attemptId: number, reporterSlot: number, winnerSlot: number | null): ResultSettlement {
-    if (attemptId !== this.attemptId || this.resultConflictLocked) {
+    if (
+      this.state !== 'playing' ||
+      attemptId !== this.attemptId ||
+      this.endedAttemptIds.has(attemptId) ||
+      this.resultConflictLocked
+    ) {
       return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
     }
     if (this.attemptSlots !== null && !this.attemptSlots.includes(reporterSlot)) {
@@ -403,6 +378,7 @@ export class RoomDomain {
             this.matchHostSlot = null;
             this.state = 'lobby';
             this.attemptSlots = null;
+            this.markAttemptEnded(this.attemptId);
             if (this.mode === 'streaming') this.activeSeals.clear();
           }
         }

@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DISCONNECT_GRACE_S, SEAL_REPORT_DEADLINE_S, WIRE_VERSION } from '../../shared/constants.ts';
+import {
+  DISCONNECT_GRACE_S,
+  LOBBY_OWNER_GRACE_S,
+  SEAL_REPORT_DEADLINE_S,
+  WIRE_VERSION,
+} from '../../shared/constants.ts';
 import type { ClientWsMessage } from '../../shared/protocol/room-schemas.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
 import { RoomDOController, type LobbyPublisher } from '../../worker/src/do/room-do.ts';
@@ -277,6 +282,7 @@ test('RoomDomain.endAttempt enforces host/state/attemptId, resets match state, p
   assert.deepEqual(ended, { ok: true, reason: null });
   assert.equal(room.state, 'lobby');
   assert.equal(room.attemptId, 1);
+  assert.equal(room.isAttemptEnded(1), true);
   assert.equal(room.matchHostSlot, null);
   assert.equal(room.attemptSlots, null);
   assert.equal(room.activeSeals.size, 0);
@@ -285,19 +291,47 @@ test('RoomDomain.endAttempt enforces host/state/attemptId, resets match state, p
     true,
   );
 
+  // Ended attempt 1 must reject match-result submissions in lobby (never pending/settled)
+  assert.deepEqual(room.reportMatchResult(1, 0, 0), {
+    attemptId: 1,
+    status: 'unconfirmed-conflict',
+    winnerSlot: null,
+  });
+  assert.deepEqual(room.reportMatchResult(1, 1, 0), {
+    attemptId: 1,
+    status: 'unconfirmed-conflict',
+    winnerSlot: null,
+  });
+
   // Next startAttempt increments attemptId monotonically (1 -> 2) and clears conflict lock
   const s2 = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 41_000);
   assert.equal(s2.ok, true);
   assert.equal(s2.attemptId, 2);
   assert.equal(room.reportMatchResult(2, 0, 1).status, 'pending');
 
-  // Rotated matchHostSlot (after original owner seals in rollback) can also end attempt and assumes roomOwnerId
+  // Preserve connected or within-grace roomOwnerId even when matchHostSlot ends attempt
+  room.matchHostSlot = 1;
+  assert.deepEqual(room.endAttempt('p2', 2, 41_500), { ok: true, reason: null });
+  assert.equal(room.roomOwnerId, 'p1', 'connected roomOwnerId must not be overwritten');
+
+  const s3 = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 42_000);
+  assert.equal(s3.ok, true);
   room.handleSocketClose(0, room.seats[0]!.seatGeneration, 'c1', 42_000);
-  room.sweepDeadlines(42_000 + DISCONNECT_GRACE_S * 1000);
+  room.matchHostSlot = 1;
+  assert.deepEqual(room.endAttempt('p2', 3, 42_000 + LOBBY_OWNER_GRACE_S * 1000 - 1), { ok: true, reason: null });
+  assert.equal(room.roomOwnerId, 'p1', 'within-grace roomOwnerId must be preserved');
+  assert.equal(room.ownerDisconnectedAtMs, 42_000);
+
+  // Rotated matchHostSlot (after owner disconnected past owner-grace) transfers roomOwnerId
+  room.joinPlayer('p1', 'Alice', 'c1-re', false, 48_000);
+  const s4 = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 49_000);
+  assert.equal(s4.ok, true);
+  room.handleSocketClose(0, room.seats[0]!.seatGeneration, 'c1-re', 50_000);
+  room.sweepDeadlines(50_000 + DISCONNECT_GRACE_S * 1000);
   assert.equal(room.matchHostSlot, 1);
-  assert.deepEqual(room.endAttempt('p2', 2, 80_000), { ok: true, reason: null });
+  assert.deepEqual(room.endAttempt('p2', 4, 88_000), { ok: true, reason: null });
   assert.equal(room.state, 'lobby');
-  assert.equal(room.attemptId, 2);
+  assert.equal(room.attemptId, 4);
   assert.equal(room.roomOwnerId, 'p2');
   assert.equal(room.ownerDisconnectedAtMs, null);
 });
@@ -378,7 +412,20 @@ test('RoomDOController end-attempt transitions to lobby, republishes to LobbyDO,
   assert.equal(published.at(-1)?.state, 'lobby');
   assert.equal(published.at(-1)?.attemptId, 1);
 
-  // Subsequent start-attempt succeeds with attemptId = 2
+  // Match-result for ended attempt 1 in lobby must be rejected with MATCH_RESULT_REJECTED and zero settled broadcasts
+  const staleResult = await ctrl.handleWsMessage(
+    'c-host',
+    { type: 'match-result', attemptId: 1, winnerSlot: 0, finalFrame: 500 },
+    nowMs,
+  );
+  assert.equal(staleResult.ok, false);
+  assert.equal(staleResult.reply.code, 'MATCH_RESULT_REJECTED');
+  assert.equal(
+    staleResult.broadcasts.some((b) => b.type === 'match-result-settled'),
+    false,
+  );
+
+  // Subsequent start-attempt succeeds with attemptId = 2 and accepts valid match-result settlement
   nowMs += 1000;
   const restarted = await ctrl.handleWsMessage(
     'c-host',
@@ -388,6 +435,20 @@ test('RoomDOController end-attempt transitions to lobby, republishes to LobbyDO,
   assert.equal(restarted.ok, true);
   assert.equal(restarted.reply.type, 'attempt-started');
   assert.equal(restarted.reply.attemptId, 2);
+
+  const rHost = await ctrl.handleWsMessage(
+    'c-host',
+    { type: 'match-result', attemptId: 2, winnerSlot: 0, finalFrame: 600 },
+    nowMs,
+  );
+  const rGuest = await ctrl.handleWsMessage(
+    'c-guest',
+    { type: 'match-result', attemptId: 2, winnerSlot: 0, finalFrame: 600 },
+    nowMs,
+  );
+  assert.equal(rHost.ok, true);
+  assert.equal(rGuest.ok, true);
+  assert.ok(rGuest.broadcasts.some((b) => b.type === 'match-result-settled' && b.status === 'settled'));
 });
 
 test('RoomDOController SQLite cold-wake after end-attempt clears active_seals, restores lobby rejoin, and emits zero seal alarms', async () => {
@@ -455,8 +516,24 @@ test('RoomDOController SQLite cold-wake after end-attempt clears active_seals, r
   assert.ok(domain2);
   assert.equal(domain2.state, 'lobby');
   assert.equal(domain2.attemptId, 1);
+  assert.equal(domain2.isAttemptEnded(1), true);
   assert.equal(domain2.activeSeals.size, 0);
   assert.equal(domain2.validateReconnectClaims('p3', 1, 1), 2);
+  ctrl2.restoreSocketAttachment({
+    connectionId: 'c1',
+    pid: 'p1',
+    role: 'player',
+    slot: 0,
+    seatGeneration: 1,
+    joined: true,
+  });
+  const hydratedResult = await ctrl2.handleWsMessage(
+    'c1',
+    { type: 'match-result', attemptId: 1, winnerSlot: 0, finalFrame: 400 },
+    nowMs,
+  );
+  assert.equal(hydratedResult.ok, false);
+  assert.equal(hydratedResult.reply.code, 'MATCH_RESULT_REJECTED');
 
   nowMs += SEAL_REPORT_DEADLINE_S * 1000;
   const wakeAlarm = await ctrl2.handleAlarm(nowMs);

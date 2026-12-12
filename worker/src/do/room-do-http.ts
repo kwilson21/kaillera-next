@@ -253,6 +253,10 @@ interface MutableVerifyMemberInput {
   forSfuProxy?: boolean;
 }
 
+function wsErr(code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome {
+  return { ok: false, error: message, reply: { type: 'error', code, message }, broadcasts };
+}
+
 export function evaluateRtcSignalRelay(
   room: RoomDomain,
   att: RoomSocketAttachment | undefined,
@@ -260,12 +264,7 @@ export function evaluateRtcSignalRelay(
   wakeBroadcasts: readonly RoomBroadcastEvent[],
 ): RoomWsOutcome {
   if (!att || !att.joined || att.role !== 'player' || att.slot === null || att.slot !== msg.fromSlot) {
-    return {
-      ok: false,
-      error: 'UNAUTHORIZED',
-      reply: { type: 'error', code: 'UNAUTHORIZED', message: 'Seated player required' },
-      broadcasts: wakeBroadcasts,
-    };
+    return wsErr('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
   }
   const sender = room.seats[att.slot];
   const target = room.seats[msg.targetSlot];
@@ -308,12 +307,10 @@ export function evaluateMatchResult(
   wakeBroadcasts: readonly RoomBroadcastEvent[],
 ): RoomWsOutcome {
   if (!att || !att.joined || att.role !== 'player' || att.slot === null) {
-    return {
-      ok: false,
-      error: 'Seated player required',
-      reply: { type: 'error', code: 'UNAUTHORIZED', message: 'Seated player required' },
-      broadcasts: wakeBroadcasts,
-    };
+    return wsErr('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
+  }
+  if (room.state !== 'playing' || msg.attemptId !== room.attemptId || room.isAttemptEnded(msg.attemptId)) {
+    return wsErr('MATCH_RESULT_REJECTED', 'Match result rejected: attempt has ended or is not active', wakeBroadcasts);
   }
   const settlement = room.reportMatchResult(msg.attemptId, att.slot, msg.winnerSlot);
   const broadcasts: RoomBroadcastEvent[] = [...wakeBroadcasts];
