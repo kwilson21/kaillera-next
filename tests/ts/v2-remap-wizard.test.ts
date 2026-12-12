@@ -276,6 +276,7 @@ test('Remap Wizard state machine handles Back, Skip, Cancel, wrong-stick rejecti
   igCancel.fire('click'); // safe no-op when inactive
   assert.deepEqual(activeHistory, [true, false, true, false, true, false]);
   assert.equal(DEFAULT_KEY_MAP[67], 0);
+  assert.equal(DEFAULT_KEY_MAP[13], 3);
   assert.equal(finishedProfile(startWizardState(null, null)), null);
 
   binder.dispose();
@@ -284,7 +285,7 @@ test('Remap Wizard state machine handles Back, Skip, Cancel, wrong-stick rejecti
 });
 
 test('Remap Wizard pollGamepads captures axis > 0.5, reverts wrong-stick UI after 1s, and emits hot-plug toasts', async () => {
-  const { doc, makeEl } = createFakeDoc();
+  const { doc, makeEl, emitKey } = createFakeDoc();
   makeEl('div', PLAY_IDS.gamepadStatus);
   makeEl('div', PLAY_IDS.gamepadControls);
   makeEl('div', PLAY_IDS.remapWizard).hidden = true;
@@ -365,6 +366,15 @@ test('Remap Wizard pollGamepads captures axis > 0.5, reverts wrong-stick UI afte
   await new Promise((r) => setTimeout(r, 550));
   assert.ok(toasts.includes('success:Controller connected'), `expected connect toast, got ${JSON.stringify(toasts)}`);
 
+  binder.cancel();
+  padList.length = 0;
+  gm.start({ playerSlot: 0 });
+  binder.start(false);
+  assert.equal(binder.getState()?.profile, null);
+  emitKey('k', 75);
+  padList[0] = { id: 'HotPad', mapping: 'standard', buttons: [{ pressed: false }], axes: [0, 0, 0, 0] };
+  await new Promise((r) => setTimeout(r, 550));
+  assert.ok(binder.getState()?.profile !== null && binder.getState()?.keyMap[75] === 0);
   binder.dispose();
   gm.stop();
 });

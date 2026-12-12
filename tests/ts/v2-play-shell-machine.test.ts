@@ -559,4 +559,24 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
     assert.equal(rx.getState().screen, 'lobby');
     rx.dispose();
   }
+
+  let closedCount = 0;
+  const sb = createShellBinder({
+    doc: fakeDoc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+    onRemapOverlayClosed: () => void (closedCount += 1),
+  });
+  assert.equal(!sb.isGameplayVisible() && sb.getPreviewPhase() === 'none', true);
+  sb.syncFromRoomView(viewWithRomReady(true, true, 'playing', 1), true);
+  sb.dispatch({ type: 'CORE_READY' });
+  sb.dispatch({ type: 'OPEN_OVERLAY', overlay: 'ingame-remap' });
+  sb.dispatch({ type: 'OPEN_OVERLAY', overlay: 'ingame-remap' });
+  assert.equal(sb.isGameplayVisible() && sb.getActiveOverlay() === 'ingame-remap', true);
+  sb.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
+  sb.dispatch({ type: 'OPEN_OVERLAY', overlay: 'ingame-remap' });
+  sb.dispatch({ type: 'RETURN_TO_LOBBY' });
+  assert.equal(closedCount, 2);
+  sb.dispose();
 });

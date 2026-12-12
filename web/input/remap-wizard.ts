@@ -135,6 +135,31 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
     return detected.length > 0 ? (detected[0]?.id ?? null) : null;
   };
 
+  const attachHotPlugPad = (
+    gps: ArrayLike<{ readonly id: string; readonly connected?: boolean | undefined } | null | undefined>,
+  ): void => {
+    const gm = opts.gamepadManager;
+    if (gamepadId !== null || !gm) return;
+    let nextId = resolveGamepadId();
+    for (let i = 0; !nextId && i < gps.length; i += 1) if (gps[i]?.connected !== false) nextId = gps[i]?.id ?? null;
+    if (!nextId) return;
+    gamepadId = nextId;
+    if (state?.profile !== null) return;
+    let base: PadProfile | null = null;
+    try {
+      const raw = gm.hasCustomProfile(nextId) ? storage.getItem(`gamepad-profile:${nextId}`) : null;
+      if (raw) base = decodeGamepadProfileJson(raw);
+    } catch {
+      /* storage blocked */
+    }
+    const seeded = wizardProfileFromPadProfile(base ?? gm.getDefaultProfile(nextId));
+    state = {
+      ...state,
+      profile: seeded,
+      history: state.history.map((h) => (h.profile === null ? { ...h, profile: seeded } : h)),
+    };
+  };
+
   const captureHeldButtons = (): Set<string> => {
     const held = new Set<string>();
     const gps = opts.gamepadManager?.nativeGetGamepads() ?? [];
@@ -274,14 +299,16 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
     if (hotPlugTick % 30 === 0) {
       let hasNow = false;
       for (let i = 0; i < gps.length; i += 1) {
-        if (gps[i]) {
+        if (gps[i] && gps[i]?.connected !== false) {
           hasNow = true;
           break;
         }
       }
       if (hasNow && !hadGamepad) {
+        attachHotPlugPad(gps);
+        [baselineButtons, baselineAxes, hadGamepad] = [captureHeldButtons(), captureHeldAxes(), true];
+        updatePrompt();
         opts.onToast?.('Controller connected', 'success');
-        hadGamepad = true;
       } else if (!hasNow && hadGamepad) {
         opts.onToast?.('Controller disconnected', 'warn');
         hadGamepad = false;
@@ -358,11 +385,9 @@ export function createRemapWizardBinder(opts: RemapWizardBinderOptions): RemapWi
         setElVisible(doc.getElementById('gamepad-status'), false);
       }
 
-      baselineButtons = id ? captureHeldButtons() : new Set<string>();
-      baselineAxes = id ? captureHeldAxes() : new Set<string>();
-      hadGamepad = Boolean(
-        (gm?.nativeGetGamepads() ?? []).length > 0 && Array.from(gm?.nativeGetGamepads() ?? []).some(Boolean),
-      );
+      hadGamepad = Array.from(gm?.nativeGetGamepads() ?? []).some((gp) => Boolean(gp && gp.connected !== false));
+      baselineButtons = hadGamepad ? captureHeldButtons() : new Set<string>();
+      baselineAxes = hadGamepad ? captureHeldAxes() : new Set<string>();
       hotPlugTick = 0;
 
       keyHandler = (ev: KeyboardEvent): void => {

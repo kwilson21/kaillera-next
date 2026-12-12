@@ -165,6 +165,12 @@
   z-index: 110;
 }
 
+#more-dropdown {
+  max-height: calc(100vh - 70px);
+  max-height: calc(100dvh - 70px);
+  overflow-y: auto;
+}
+
 .toast-message {
   pointer-events: auto;
   user-select: text;

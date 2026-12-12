@@ -47,7 +47,7 @@ export function asTouchEvent(ev: Event): VgpTouchEventLike | null {
 
 export interface VgpContactCallbacks {
   canEmit(): boolean;
-  onBeginBatch(): void;
+  onBeginBatch?(): void;
   onContactStart(key: string, clientX: number, clientY: number, target: EventTarget | null): void;
   onContactMove(key: string, clientX: number, clientY: number): void;
   onContactEnd(key: string): boolean;
@@ -55,7 +55,11 @@ export interface VgpContactCallbacks {
 }
 
 /** Binds `{ passive: false }` native touch listeners plus non-touch pointer fallbacks, returning `dispose`. */
-export function bindVgpContactListeners(root: HTMLElement, cb: VgpContactCallbacks): () => void {
+export function bindVgpContactListeners(
+  root: HTMLElement,
+  cb: VgpContactCallbacks,
+  doc: Document | null = root.ownerDocument,
+): () => void {
   const eachTouch = (ev: VgpTouchEventLike, fn: (touch: VgpTouchPoint) => void): void => {
     for (let i = 0; i < ev.changedTouches.length; i += 1) {
       const touch = ev.changedTouches[i];
@@ -67,7 +71,7 @@ export function bindVgpContactListeners(root: HTMLElement, cb: VgpContactCallbac
     const ev = asTouchEvent(rawEv);
     if (!ev) return;
     ev.preventDefault();
-    cb.onBeginBatch();
+    cb.onBeginBatch?.();
     eachTouch(ev, (t) => cb.onContactStart(`t:${t.identifier}`, t.clientX, t.clientY, t.target ?? ev.target));
   };
   const onTouchMove = (rawEv: Event): void => {
@@ -91,7 +95,16 @@ export function bindVgpContactListeners(root: HTMLElement, cb: VgpContactCallbac
     const ev = asPointerEvent(rawEv);
     if (!ev || ev.pointerType === 'touch') return;
     ev.preventDefault();
-    cb.onBeginBatch();
+    try {
+      const target = ev.target;
+      if (target && 'setPointerCapture' in target && typeof target.setPointerCapture === 'function') {
+        // SAFETY: verified setPointerCapture is a callable method on ev.target above.
+        (target as Element).setPointerCapture(ev.pointerId);
+      }
+    } catch {
+      // Synthetic or detached pointer targets may reject capture.
+    }
+    cb.onBeginBatch?.();
     cb.onContactStart(`p:${ev.pointerId}`, ev.clientX, ev.clientY, ev.target);
   };
   const onPointerMove = (rawEv: Event): void => {
@@ -108,18 +121,23 @@ export function bindVgpContactListeners(root: HTMLElement, cb: VgpContactCallbac
     if (!ev || ev.pointerType === 'touch') return;
     if (cb.onContactEnd(`p:${ev.pointerId}`)) ev.preventDefault();
   };
-  const listeners: readonly (readonly [string, (ev: Event) => void, AddEventListenerOptions?])[] = [
+  const rootListeners: readonly (readonly [string, (ev: Event) => void, AddEventListenerOptions?])[] = [
     ['touchstart', onTouchStart, { passive: false }],
     ['touchmove', onTouchMove, { passive: false }],
     ['touchend', onTouchEndOrCancel, { passive: false }],
     ['touchcancel', onTouchEndOrCancel, { passive: false }],
     ['pointerdown', onPointerDown],
+  ];
+  const docTarget: EventTarget = doc ?? root;
+  const docListeners: readonly (readonly [string, (ev: Event) => void])[] = [
     ['pointermove', onPointerMove],
     ['pointerup', onPointerUpOrCancel],
     ['pointercancel', onPointerUpOrCancel],
   ];
-  for (const [evType, fn, opt] of listeners) root.addEventListener(evType, fn, opt);
+  for (const [evType, fn, opt] of rootListeners) root.addEventListener(evType, fn, opt);
+  for (const [evType, fn] of docListeners) docTarget.addEventListener(evType, fn);
   return () => {
-    for (const [evType, fn] of listeners) root.removeEventListener(evType, fn);
+    for (const [evType, fn] of rootListeners) root.removeEventListener(evType, fn);
+    for (const [evType, fn] of docListeners) docTarget.removeEventListener(evType, fn);
   };
 }

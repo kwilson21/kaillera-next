@@ -78,10 +78,11 @@ function round2(value: number): number {
  */
 export function stickOrigin(zone: VgpRect, touchX: number, touchY: number, travelRadius: number = STICK_RADIUS): Point {
   const radius = Number.isFinite(travelRadius) && travelRadius > 0 ? travelRadius : STICK_RADIUS;
-  const margin = zone.width / 2 - radius;
+  const marginX = Math.max(0, zone.width / 2 - radius);
+  const marginY = Math.max(0, zone.height / 2 - radius);
   return {
-    x: Math.max(zone.left + margin, Math.min(zone.right - margin, touchX)),
-    y: Math.max(zone.top + margin, Math.min(zone.bottom - margin, touchY)),
+    x: Math.max(zone.left + marginX, Math.min(zone.right - marginX, touchX)),
+    y: Math.max(zone.top + marginY, Math.min(zone.bottom - marginY, touchY)),
   };
 }
 
@@ -129,10 +130,14 @@ export function stickReading(
   if (clampedDist > 0.001) {
     const nx = dx / clampedDist;
     const ny = dy / clampedDist;
-    const ax = nx * output * MAX_AXIS;
-    const ay = ny * output * MAX_AXIS;
-    const lxRaw = Math.round(nx * output * N64_STICK_MAX);
-    const lyRaw = Math.round(ny * output * N64_STICK_MAX);
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+    const zeroY = absDx > absDy && absDy < absDx * 0.4;
+    const zeroX = absDy > absDx && absDx < absDy * 0.4;
+    const ax = zeroX ? 0 : nx * output * MAX_AXIS;
+    const ay = zeroY ? 0 : ny * output * MAX_AXIS;
+    const lxRaw = zeroX ? 0 : Math.round(nx * output * N64_STICK_MAX);
+    const lyRaw = zeroY ? 0 : Math.round(ny * output * N64_STICK_MAX);
     return {
       knobX: dx,
       knobY: dy,

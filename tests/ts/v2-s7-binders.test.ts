@@ -5,6 +5,7 @@ import { createGamepadManager, type GamepadStorageLike } from '../../web/input/g
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { IDLE } from '../../web/play/rom-transfer.ts';
 import { mountSlice7Binders, TRAINING_NOTICE_VERSION } from '../../web/play/s7-binders.ts';
+import { createShellBinder } from '../../web/play/shell-binder.ts';
 import type { ShellEvent, ShellState } from '../../web/play/shell-machine.ts';
 import { TRAINING_CONSENT_PATH } from '../../web/play/training-consent.ts';
 
@@ -313,5 +314,36 @@ describe('Stage 7 s7-binders unified controller', () => {
     h.map.get(PLAY_IDS.romAcceptBtn)?.dispatchEvent(new Event('click'));
     assert.equal(actions.length, 2);
     assert.equal(logs.length, logCount);
+  });
+
+  it('preserves gamepadManager.start onUpdate, uses real romSha256, and syncs #ingame-remap <-> ShellBinder', () => {
+    const h = makeHarness();
+    let updates = 0;
+    h.gamepadManager.start({ playerSlot: 0, onUpdate: () => void (updates += 1) });
+    h.gamepadManager.start({ playerSlot: 0 });
+    h.gamepadManager.saveGamepadProfile('PadX', { name: 'Custom', buttons: {}, axes: {}, axisButtons: {} });
+    const rv = makeView({ state: 'playing', romSha256: 'ab'.repeat(32) });
+    const sbO = { doc: h.doc, localPid: 'p0', soloRequested: false, debugUi: false };
+    const sb = createShellBinder({ ...sbO, onRemapOverlayClosed: () => handle.remapWizard.cancel() });
+    sb.syncFromRoomView(rv, true);
+    sb.dispatch({ type: 'CORE_READY' });
+    const hO = { doc: h.doc, shellBinder: sb, gamepadManager: h.gamepadManager, storage: h.storage };
+    const handle = mountSlice7Binders({ ...hO, getGameName: () => 'Wrong', isPlaying: () => sb.isGameplayVisible() });
+    const seen: string[] = [];
+    h.storage.getItem = (k) => (seen.push(k), null);
+    handle.syncRoomView(rv);
+    handle.openControllerSettings('settings');
+    handle.openControllerSettings('remapping');
+    const a1 = handle.remapWizard.isActive() && sb.getActiveOverlay() === PLAY_IDS.ingameRemap;
+    handle.openControllerSettings('remapping');
+    const a2 = sb.getActiveOverlay() === PLAY_IDS.ingameRemap;
+    sb.dispatch({ type: 'CLOSE_OVERLAY' });
+    const a3 = !handle.remapWizard.isActive();
+    handle.openControllerSettings('remapping');
+    handle.remapWizard.cancel();
+    assert.ok(updates >= 1 && seen.includes(`kn-gamepad:${rv.romSha256}:kn-analog-range`));
+    assert.ok(!seen.some((k) => k.includes('Wrong')) && a1 && a2 && a3 && sb.getActiveOverlay() === 'none');
+    handle.dispose();
+    sb.dispose();
   });
 });

@@ -126,6 +126,10 @@ test('gamepadBindingName, capturedInput, and profileAfterCapture respect priorit
   assert.equal(capturedInput(0, [{ pressed: false }], [1, -1], [0, 0]), null);
   assert.equal(capturedInput(16, [], [Number.NaN, 0.8], [0, 0.6]), null);
   assert.deepEqual(capturedInput(16, [], [0.9], [0.5]), { kind: 'axis', index: 0, positive: true });
+  const held = new Set([0]);
+  assert.equal(capturedInput(0, [{ pressed: true }, { pressed: false }], [0], [0], held), null);
+  assert.equal(capturedInput(0, [{ pressed: false }], [0], [0], held), null);
+  assert.deepEqual(capturedInput(0, [{ pressed: true }], [0], [0], held), { kind: 'button', index: 0 });
 
   // Button binding on stick bit preserves stick axis configured without optional bits
   const afterStickBtn = profileAfterCapture(decoded, 16, { kind: 'button', index: 4 });

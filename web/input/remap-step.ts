@@ -63,6 +63,7 @@ export type WizardKeyMap = Readonly<Record<number, number>>;
 export const DEFAULT_KEY_MAP = {
   67: 0,
   88: 1,
+  13: 3,
   86: 3,
   38: 4,
   40: 5,

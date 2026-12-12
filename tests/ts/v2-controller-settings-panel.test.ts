@@ -20,6 +20,7 @@ class FakeNode {
   id = '';
   className = '';
   value = '';
+  disabled = false;
   checked = false;
   selected = false;
   hidden = false;
@@ -207,6 +208,9 @@ test('panel open/close/Escape/rebind/sliders/per-game/reset/quick-setup work and
   const modal = findModal();
   assert.ok(modal);
   assert.equal(modal.classList.contains('open'), true);
+  assert.equal(modal.attrs.get('role'), 'dialog');
+  assert.equal(modal.attrs.get('aria-modal'), 'true');
+  assert.equal(modal.hidden, false);
   assert.ok(modal.descendants().some((n) => n.ns === SVG_NS && n.tagName === 'SVG'));
 
   const select = modal.descendants().find((n) => n.tagName === 'SELECT');
@@ -241,7 +245,14 @@ test('panel open/close/Escape/rebind/sliders/per-game/reset/quick-setup work and
 
   const padABtn = m2.descendants().filter((n) => n.classList.contains('cs-map-bind'))[0];
   assert.ok(padABtn);
+  pad1Buttons[2] = { pressed: true };
   padABtn.fire('click');
+  for (const [id, cb] of Array.from(rafQueue)) {
+    rafQueue.delete(id);
+    cb();
+  }
+  assert.equal(padABtn.classList.contains('listening'), true);
+  pad1Buttons[2] = { pressed: false };
   pad1Buttons[5] = { pressed: true };
   for (const [id, cb] of Array.from(rafQueue)) {
     rafQueue.delete(id);
@@ -306,10 +317,17 @@ test('panel CSP fallback toast mounts .cs-toast and cleans timers/DOM/listeners 
   });
   panel.open();
   const modal = body.children.find((c): c is FakeNode => c instanceof FakeNode && c.id === 'controller-settings');
+  const padCell = modal?.descendants().find((n) => n.classList.contains('cs-map-bind'));
+  assert.equal(padCell?.disabled, true);
+  assert.equal(padCell?.classList.contains('disabled'), true);
+  assert.equal(padCell?.attrs.get('aria-disabled'), 'true');
+  padCell?.fire('click');
+  assert.equal(padCell?.classList.contains('listening'), false);
   const doneBtn = modal?.descendants().find((n) => n.textContent === 'Done');
   assert.ok(doneBtn);
   doneBtn.fire('click');
   assert.equal(panel.isOpen(), false);
+  assert.equal(modal?.hidden, true);
   assert.ok(body.children.some((c) => c instanceof FakeNode && c.classList.contains('cs-toast')));
   assert.ok(activeTimers.size > 0);
   panel.dispose();

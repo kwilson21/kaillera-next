@@ -92,6 +92,7 @@ export type ShellEvent =
   | { readonly type: 'OPEN_DIALOG'; readonly dialog: Exclude<ShellDialog, 'none'> }
   | { readonly type: 'CLOSE_DIALOG' }
   | { readonly type: 'TOGGLE_OVERLAY'; readonly overlay: Exclude<ShellOverlay, 'none'> }
+  | { readonly type: 'OPEN_OVERLAY'; readonly overlay: Exclude<ShellOverlay, 'none'> }
   | { readonly type: 'CLOSE_OVERLAY' }
   | { readonly type: 'SET_BANNER'; readonly key: ShellBannerKey; readonly open: boolean }
   | { readonly type: ShellRecoveryEvent };
@@ -314,6 +315,11 @@ export const SHELL_TRANSITIONS = [
 
 /** Pure closed-world transition step: returns unchanged state if no rule matches or guard rejects. */
 export function transitionShell(state: ShellState, event: ShellEvent): ShellState {
+  if (event.type === 'OPEN_OVERLAY') {
+    return state.screen === 'playing' && state.activeDialog === 'none'
+      ? { ...state, activeOverlay: event.overlay }
+      : state;
+  }
   for (const spec of SHELL_TRANSITIONS) {
     if (spec.from !== state.screen || spec.event !== event.type) continue;
     const rule: TransitionSpec = spec;
@@ -356,6 +362,8 @@ function buildShown(state: ShellState, activePrimary: PrimaryScreenRootId) {
     [PLAY_IDS.infoOverlay]: inPlaying && state.activeOverlay === PLAY_IDS.infoOverlay,
     [PLAY_IDS.ingameRemap]: inPlaying && state.activeOverlay === PLAY_IDS.ingameRemap,
     [PLAY_IDS.moreDropdown]: inPlaying && state.activeOverlay === PLAY_IDS.moreDropdown,
+    [PLAY_IDS.toolbarCustomizeTouch]: state.role !== 'spectator',
+    [PLAY_IDS.vgpVisibilitySelect]: state.role !== 'spectator',
     [PLAY_IDS.reconnectingBanner]: state.banners.reconnecting,
     [PLAY_IDS.matchRecoveryBanner]: inPlaying && state.banners.matchRecovery,
     [PLAY_IDS.hostWaitBanner]: inPlaying && state.banners.hostWait,

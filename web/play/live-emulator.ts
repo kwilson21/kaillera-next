@@ -65,6 +65,7 @@ export interface LiveEmulatorHandle {
   setAudioMuted(muted: boolean): void;
   getAudioTrack(): MediaStreamTrack | null;
   hasRom(): boolean;
+  getRomSha256?(): string | null;
   hasMatchingRom?(expectedSha256?: string | null): boolean;
   getAutoDelayFrames(): number;
   getTouchSink?(): VgpInputSink;
@@ -459,6 +460,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     setAudioMuted: (muted: boolean): void => audio.setMuted(muted),
     getAudioTrack,
     hasRom: (): boolean => session.getRom() !== null,
+    getRomSha256: (): string | null => session.getRom()?.sha256 ?? null,
     hasMatchingRom: (expectedSha256?: string | null): boolean => {
       const rom = session.getRom();
       return rom !== null && (!expectedSha256 || rom.sha256 === expectedSha256);

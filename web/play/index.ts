@@ -1,6 +1,5 @@
 import '../../shared/zod-jitless.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
-import { createBrowserGamepadEnv, createGamepadManager } from '../input/gamepad-manager.ts';
 import { createInputSab } from '../input/input-sab.ts';
 import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import type { ControlTransferManager } from '../transport/control-transfer-manager.ts';
@@ -8,6 +7,7 @@ import type { RoomTransportCoordinator } from '../transport/room-transport-coord
 import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
+import { mountGamepadUiBinder } from './gamepad-ui-binder.ts';
 import type { StorageLike } from './host-settings.ts';
 import { bindHostSettingsDom, type HostSettingsBinderHandle } from './host-settings-binder.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
@@ -27,7 +27,6 @@ import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, startShellWait, type ShellWaitId } from './shell-waits.ts';
 import { createBrowserViewerTarget, mountStreamingRuntime, type StreamingRuntimeHandle } from './streaming-runtime.ts';
 import { createRoomSfuConnector, mountPlayTransport } from './transport-runtime.ts';
-import { mountVgpRuntime, type VgpRuntimeHandle } from './vgp-runtime.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
 
 /** Dispatches the pinned recovery event for `waitId` through `shellBinder` when a deadline trips. */
@@ -132,7 +131,7 @@ export async function mountPlayV2Dom(
   let hostSettingsBinder: HostSettingsBinderHandle | null = null;
   let s6BindersRef: Slice6BindersHandle | null = null;
   let s7BindersRef: Slice7BindersHandle | null = null;
-  let vgpRuntime: VgpRuntimeHandle | null = null;
+  let gamepadUi: ReturnType<typeof mountGamepadUiBinder> | null = null;
   let lastStatsFrame = 0;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
@@ -144,9 +143,9 @@ export async function mountPlayV2Dom(
   });
 
   const enterFatalError = (message: string): void => {
-    for (const d of [connectGuards, vgpRuntime, streamingRuntime, liveEmulator, s7BindersRef, playTransport])
+    for (const d of [connectGuards, gamepadUi, streamingRuntime, liveEmulator, s7BindersRef, playTransport])
       d?.dispose();
-    vgpRuntime = null;
+    gamepadUi = null;
     streamingRuntime = null;
     liveEmulator = null;
     wsClientRef?.close();
@@ -193,7 +192,8 @@ export async function mountPlayV2Dom(
       liveEmulator?.applyRoomView(view);
       streamingRuntime?.syncRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
-      vgpRuntime?.syncSpectator(isSpectator());
+      gamepadUi?.vgpRuntime.syncSpectator(isSpectator());
+      gamepadUi?.sync();
       s6BindersRef?.syncRoomMeta(view);
       s7BindersRef?.syncRoomView(view);
       ensureSfuConnected(view);
@@ -315,22 +315,35 @@ export async function mountPlayV2Dom(
     onTrainingConsentChoice: (c) => s7BindersRef?.onTrainingConsentChoice(c),
   });
   s6BindersRef = s6Binders;
-  const gamepadManager = createGamepadManager(
-    createBrowserGamepadEnv({
-      getRomHash: () => controllerRef?.getLatestView()?.romSha256 ?? launch.romSha256 ?? null,
-    }),
-  );
+  const getRomHash = (): string | null =>
+    liveEmulator?.getRomSha256?.() ?? controllerRef?.getLatestView()?.romSha256 ?? launch.romSha256 ?? null;
+  const isPlaying = (): boolean => Boolean(shellBinder?.isGameplayVisible());
+  gamepadUi = mountGamepadUiBinder({
+    doc,
+    inputSab,
+    storage: opts.storage,
+    getTouchSink: () => liveEmulator?.getTouchSink?.(),
+    getRomHash,
+    getLocalSlot: () => (soloRequested ? 0 : controller.getLocalSlot()),
+    isSpectator,
+    isPlaying,
+    getS7Binders: () => s7BindersRef,
+  });
+  const gamepadManager = gamepadUi.gamepadManager;
   const s7Binders = mountSlice7Binders({
     doc,
     getShellBinder: () => shellBinder,
     fetchImpl,
     gamepadManager,
+    switch2: gamepadUi.switch2,
+    vgp: gamepadUi.vgpBridge,
+    getRomHash,
     getRoomId: () => launch.roomId,
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
     getCanvas: () => hostCanvas,
     getSlot: () => controller.getLocalSlot() ?? -1,
     getFrame: () => lastStatsFrame,
-    isPlaying: () => shellBinder?.getState().screen === 'playing',
+    isPlaying,
     sampleRenderHash: () => liveEmulator?.sampleRenderHash?.() ?? 0,
     getLocalInput: () => liveEmulator?.getLastLocalInput?.() ?? null,
     hasOwnRom: () => liveEmulator?.hasMatchingRom?.(controller.getLatestView()?.romSha256) ?? false,
@@ -342,12 +355,6 @@ export async function mountPlayV2Dom(
     onToast: (msg) => noticesBinder.showToast(msg, 'info'),
   });
   s7BindersRef = s7Binders;
-  vgpRuntime = mountVgpRuntime({
-    doc,
-    inputSab,
-    storage: opts.storage,
-    getTouchSink: () => liveEmulator?.getTouchSink?.(),
-  });
   shellBinder = createShellBinder({
     doc,
     localPid: launch.pid,
@@ -361,10 +368,12 @@ export async function mountPlayV2Dom(
     onScreenChange: (screen, inLobby) => {
       noticesBinder.placeNotices(inLobby);
       playSiteChrome?.feedback.syncVisibility();
-      vgpRuntime?.syncScreen(screen === 'playing', isSpectator());
+      gamepadUi?.vgpRuntime.syncScreen(screen === 'playing', isSpectator());
+      gamepadUi?.sync();
     },
     onHostControlsRender: (h, mode, auth) => hostSettingsBinder?.syncVisibility(h, mode, auth),
     onDialogChange: (dialog) => s6Binders.syncDialog(dialog),
+    onRemapOverlayClosed: () => s7BindersRef?.remapWizard.cancel(),
     onGestureAck: opts.onGestureAck,
     navigate: opts.navigate,
     onLeave: () => viewModel?.leaveRoom(),
@@ -476,7 +485,7 @@ export async function mountPlayV2Dom(
       slice3Binders.dispose();
       for (const d of [connectGuards, playTransport, playSiteChrome, hostSettingsBinder, s7Binders, s6Binders])
         d?.dispose();
-      for (const d of [shellBinder, noticesBinder, liveEmulator, streamingRuntime, vgpRuntime, viewportBinder])
+      for (const d of [shellBinder, noticesBinder, liveEmulator, streamingRuntime, gamepadUi, viewportBinder])
         d?.dispose();
       controller.close();
     },

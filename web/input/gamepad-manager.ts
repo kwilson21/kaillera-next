@@ -379,7 +379,7 @@ export function createGamepadManager(env: GamepadEnv = createBrowserGamepadEnv()
   return {
     start(opts?: StartOptions | null): void {
       const slotChanged = changeSlot(opts?.playerSlot ?? 0);
-      onUpdate = opts?.onUpdate ?? null;
+      if (opts?.onUpdate !== undefined) onUpdate = opts.onUpdate;
       scan(slotChanged);
       env.listen(poll);
       if (stopPolling) stopPolling();

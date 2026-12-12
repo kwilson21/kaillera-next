@@ -2,10 +2,11 @@
  * CSP-clean Virtual On-Screen Gamepad (VGP) DOM/SVG builder and multi-touch event binder.
  *
  * Strictly avoids HTML string injection, inline styles, global `window` references, and explicit `any`.
- * Visibility and layout transforms use `hidden`, CSS classes, `data-vgp-*` attributes, and SVG `cx`/`cy` attributes.
+ * Visibility and layout transforms use `hidden`, CSS classes, `data-vgp-*` attributes, and SVG `transform` attributes.
  */
 import type { N64Input } from '../../../shared/protocol/wire-codec.ts';
 import type { InputSabWriter } from '../../input/input-sab.ts';
+import { setShown } from '../../play/dom-visibility.ts';
 import {
   buttonIndex,
   computeButtonsAndCStick,
@@ -162,9 +163,7 @@ function buildVgpDomTree(doc: Document, root: HTMLElement) {
     return el;
   };
   const shoulders = mkDiv('vgp-shoulders');
-  const lGroup = mkDiv('vgp-shoulder-slot vgp-l-slot', 'l');
-  const rGroup = mkDiv('vgp-shoulder-slot vgp-r-slot', 'r');
-  shoulders.append(lGroup, mkDiv('vgp-shoulder-spacer'), rGroup);
+  const shoulderSpacer = mkDiv('vgp-shoulder-spacer');
 
   const leftCol = mkDiv('vgp-left');
   const dpad = mkDiv('vgp-dpad', 'dpad');
@@ -184,14 +183,17 @@ function buildVgpDomTree(doc: Document, root: HTMLElement) {
 
   const allButtonElements: HTMLElement[] = [];
   const buttonsByIndex = new Map<number, HTMLElement[]>();
-  const addButton = (parent: HTMLElement, def: (typeof VGP_BUTTONS)[number]): void => {
+  const addButton = (parent: HTMLElement, def: (typeof VGP_BUTTONS)[number], group?: VgpGroupId): void => {
     const btn = doc.createElement('div');
-    btn.tabIndex = -1;
-    btn.className = `vgp-btn ${def.className}`;
+    btn.className = group ? `vgp-btn ${def.className} vgp-group` : `vgp-btn ${def.className}`;
     btn.textContent = def.label;
     btn.setAttribute('role', 'button');
     btn.setAttribute('data-idx', String(def.index));
     btn.setAttribute('aria-label', def.ariaLabel);
+    if (group) {
+      btn.setAttribute('data-vgp-group', group);
+      groupElements.get(group)?.push(btn);
+    }
     parent.appendChild(btn);
     allButtonElements.push(btn);
     const list = buttonsByIndex.get(def.index) ?? [];
@@ -199,8 +201,10 @@ function buildVgpDomTree(doc: Document, root: HTMLElement) {
     buttonsByIndex.set(def.index, list);
   };
   for (const def of VGP_BUTTONS) {
-    if (def.className === 'vgp-l') addButton(lGroup, def);
-    else if (def.className === 'vgp-r') addButton(rGroup, def);
+    if (def.className === 'vgp-l') {
+      addButton(shoulders, def, 'l');
+      shoulders.appendChild(shoulderSpacer);
+    } else if (def.className === 'vgp-r') addButton(shoulders, def, 'r');
     else if (def.place === 'z') [zPortrait, zLandscape].forEach((p) => addButton(p, def));
     else if (def.place === 'start') [startPortrait, startLandscape].forEach((p) => addButton(p, def));
     else if (def.place === 'dpad') addButton(dpad, def);
@@ -250,10 +254,10 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   let heldIndices = new Set<number>();
   let buttonGeomCache: CachedButton[] | null = null;
 
-  const setKnobSvgCoords = (cx: number, cy: number): void => {
-    stickKnob.setAttribute('cx', String(cx));
-    stickKnob.setAttribute('cy', String(cy));
+  const setKnobTransform = (dx: number, dy: number): void => {
+    stickKnob.setAttribute('transform', 'translate(' + dx + ' ' + dy + ')');
   };
+  setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
 
   const emitStick = (lx: number, ly: number): void => {
     if (lx === lastLx && ly === lastLy) return;
@@ -290,7 +294,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     stickContactKey = null;
     stickCenter = null;
     stickOriginOffset = { x: 0, y: 0 };
-    setKnobSvgCoords(SVG_KNOB_AT_REST.cx, SVG_KNOB_AT_REST.cy);
+    setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
     emitStick(0, 0);
     if (buttonContacts.size > 0 || heldIndices.size > 0) {
       buttonContacts.clear();
@@ -330,7 +334,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       stickOriginOffset.y + reading.knobY,
       STICK_RADIUS,
     );
-    setKnobSvgCoords(svgPos.cx, svgPos.cy);
+    setKnobTransform(svgPos.dx, svgPos.dy);
     emitStick(reading.lx, reading.ly);
   };
 
@@ -339,7 +343,11 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const handleContactStart = (key: string, clientX: number, clientY: number, target: EventTarget | null): void => {
     const zoneBox = stickZone.getBoundingClientRect();
-    if (isStickTarget(target) || pointInStickZone(zoneBox, clientX, clientY)) {
+    const wantsStick =
+      stickContactKey === null || stickContactKey === key
+        ? isStickTarget(target) || pointInStickZone(zoneBox, clientX, clientY)
+        : isStickTarget(target);
+    if (wantsStick) {
       stickContactKey = key;
       if (buttonContacts.delete(key)) reconcileHeldButtons();
       stickCenter = stickOrigin(zoneBox, clientX, clientY);
@@ -379,7 +387,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       stickContactKey = null;
       stickCenter = null;
       stickOriginOffset = { x: 0, y: 0 };
-      setKnobSvgCoords(SVG_KNOB_AT_REST.cx, SVG_KNOB_AT_REST.cy);
+      setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
       emitStick(0, 0);
       return true;
     }
@@ -400,8 +408,8 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     const orientation = snap.design.active ? snap.design.orientation : resolveOrientation();
     const map = orientation === 'portrait' ? snap.layout.portrait : snap.layout.landscape;
 
-    root.hidden = !effectiveVisible;
-    root.classList.toggle('vgp-hidden', !effectiveVisible);
+    setShown(root, effectiveVisible);
+    doc.body?.classList?.toggle('vgp-visible', effectiveVisible);
     root.classList.toggle('vgp-design-active', snap.design.active);
     root.setAttribute('data-vgp-visible', String(effectiveVisible));
     root.setAttribute('data-vgp-orientation', orientation);
@@ -418,10 +426,8 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
         el.classList.toggle('vgp-group-selected', snap.design.active && snap.design.selectedGroup === gid);
       }
     }
-    if (!snap.canEmitGameplayInput) {
-      clearTouches();
-      buttonGeomCache = null;
-    }
+    buttonGeomCache = null;
+    if (!effectiveVisible || !snap.canEmitGameplayInput) clearTouches();
   };
 
   const onVisibilityChange = (): void => {
@@ -431,16 +437,17 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     buttonGeomCache = null;
     syncLayout();
   };
-  const unbindContacts = bindVgpContactListeners(root, {
-    canEmit: () => model.canEmitGameplayInput(),
-    onBeginBatch: () => {
-      refreshButtonGeomCache();
+  const unbindContacts = bindVgpContactListeners(
+    root,
+    {
+      canEmit: () => model.canEmitGameplayInput(),
+      onContactStart: handleContactStart,
+      onContactMove: handleContactMove,
+      onContactEnd: handleContactEnd,
+      hasActiveContact: (key) => key === stickContactKey || buttonContacts.has(key),
     },
-    onContactStart: handleContactStart,
-    onContactMove: handleContactMove,
-    onContactEnd: handleContactEnd,
-    hasActiveContact: (key) => key === stickContactKey || buttonContacts.has(key),
-  });
+    doc,
+  );
   doc.addEventListener('visibilitychange', onVisibilityChange);
   globalThis.addEventListener('blur', clearTouches);
   globalThis.addEventListener('resize', onResize);
@@ -470,6 +477,8 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       globalThis.removeEventListener('blur', clearTouches);
       globalThis.removeEventListener('resize', onResize);
+      if (typeof doc.body?.classList?.remove === 'function') doc.body.classList.remove('vgp-visible');
+      else doc.body?.classList?.toggle?.('vgp-visible', false);
       root.remove();
     },
   };
