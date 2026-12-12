@@ -8,9 +8,22 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${SCRIPT_DIR}/dist"
 WORK_DIR="${KN_CORE_WORK_DIR:-${SCRIPT_DIR}/.work}"
 mkdir -p "${DIST_DIR}"
+
+export LC_ALL=C
+export TZ=UTC
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || echo 0)"
+  else
+    SOURCE_DATE_EPOCH=0
+  fi
+fi
+export SOURCE_DATE_EPOCH
+REPRO_PREFIX_FLAGS="-ffile-prefix-map=${REPO_ROOT}=/kn-src -fdebug-prefix-map=${REPO_ROOT}=/kn-src"
 
 MUPEN_REPO="https://github.com/EmulatorJS/mupen64plus-libretro-nx.git"
 MUPEN_BRANCH="develop"
@@ -172,7 +185,7 @@ compile_softfloat_lib() {
   mkdir -p "${sf_obj_dir}"
 
   local sf_inc_flags="-I${sf_src_dir}/include -I${sf_src_dir}/8086-SSE -I${sf_src_dir}"
-  local sf_cflags="-O3 -fno-fast-math -ffp-contract=off -fno-strict-aliasing"
+  local sf_cflags="-O3 -fno-fast-math -ffp-contract=off -fno-strict-aliasing ${REPRO_PREFIX_FLAGS}"
 
   local sf_rel_sources=(
     "softfloat_state.c"
@@ -298,7 +311,10 @@ if [[ "${MODE}" == "--webgl2" ]]; then
     echo "==> Building mupen64plus-libretro-nx (${MUPEN_SHA}) bitcode..."
     (
       cd "${MUPEN_DIR}"
-      emmake make -j"${JOBS}" -f Makefile platform=emscripten HAVE_OPENGLES3=1 LTO=0 SOFTFLOAT_DIR="${SF_SRC_DIR}"
+      # shellcheck disable=SC2086
+      CFLAGS="${CFLAGS:+${CFLAGS} }${REPRO_PREFIX_FLAGS}" \
+        CXXFLAGS="${CXXFLAGS:+${CXXFLAGS} }${REPRO_PREFIX_FLAGS}" \
+        emmake make -j"${JOBS}" -f Makefile platform=emscripten HAVE_OPENGLES3=1 LTO=0 SOFTFLOAT_DIR="${SF_SRC_DIR}"
     )
   fi
   require_nonempty_file "${MUPEN_BC}"
@@ -319,7 +335,8 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   )
   V2_OBJS=()
   for mod in "${V2_SOURCES[@]}"; do
-    emcc -std=c11 -O3 -Wall -Wextra -Werror \
+    # shellcheck disable=SC2086
+    emcc -std=c11 -O3 -Wall -Wextra -Werror ${REPRO_PREFIX_FLAGS} \
       -DKN_LIBRETRO_LINKED=1 -DKN_SOFTFLOAT_LINKED=1 \
       -I"${SCRIPT_DIR}" -I"${SF_SRC_DIR}/include" -I"${SF_SRC_DIR}/8086-SSE" -I"${SF_SRC_DIR}" \
       -c "${SCRIPT_DIR}/${mod}.c" -o "${OBJ_DIR}/${mod}.o"
@@ -369,7 +386,8 @@ if [[ "${MODE}" == "--webgl2" ]]; then
 
   # 6b. Independently link real-ROM null-video target (zero WebGL2 context, runnable in Node/Worker for G4).
   echo "==> Linking kn_core_null_video_real.{mjs,wasm}..."
-  emcc -std=c11 -O3 -Wall -Wextra -Werror \
+  # shellcheck disable=SC2086
+  emcc -std=c11 -O3 -Wall -Wextra -Werror ${REPRO_PREFIX_FLAGS} \
     -DKN_LIBRETRO_LINKED=1 -DKN_SOFTFLOAT_LINKED=1 -DKN_NULL_VIDEO_HOST=1 \
     -I"${SCRIPT_DIR}" -I"${SF_SRC_DIR}/include" -I"${SF_SRC_DIR}/8086-SSE" -I"${SF_SRC_DIR}" \
     -c "${SCRIPT_DIR}/kn_wasm_bridge.c" -o "${OBJ_DIR}/kn_wasm_bridge_nv.o"
