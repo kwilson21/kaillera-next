@@ -611,3 +611,184 @@ test('CfRealtimeAdapter remote datachannels/new errorCode triggers bounded retry
   assert.deepEqual(errors2, ['Cloudflare Realtime DataChannel error (session_not_ready): Remote peer not published']);
   a2.close();
 });
+
+test('CfRealtimeAdapter preserves partial remote allocations on retry, resets remoteRetryAttempt on new peer, and replaces poisoned local session', async () => {
+  // 1) Partial remote allocation: inputs succeeds on attempt 1, control fails; retry requests ONLY control.
+  const remoteRequests: string[][] = [];
+  const retries1: Array<() => void> = [];
+  const pc1 = makeMockPcHarness();
+  const baseFetch = makeCfFetch('cf-sess-0', []);
+  let remoteTry1 = 0;
+  const dcReqSchema = z.object({
+    dataChannels: z.array(
+      z.object({ location: z.string(), sessionId: z.string().optional(), dataChannelName: z.string() }),
+    ),
+  });
+  const a1 = new CfRealtimeAdapter({
+    localSlot: 0,
+    scheduleRetry: (_d, fn) => {
+      retries1.push(fn);
+      return () => {};
+    },
+    createPeerConnection: () => pc1.pc,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        const body = dcReqSchema.parse(JSON.parse(String(init?.body ?? '{}')));
+        remoteRequests.push(body.dataChannels.map((ch) => ch.dataChannelName));
+        remoteTry1 += 1;
+        if (remoteTry1 === 1) {
+          return Response.json({
+            dataChannels: [
+              { location: 'remote', sessionId: 'cf-sess-1', dataChannelName: 'inputs', id: 41 },
+              {
+                location: 'remote',
+                sessionId: 'cf-sess-1',
+                dataChannelName: 'control',
+                errorCode: 'not_found_track_error',
+                errorDescription: 'pending',
+              },
+            ],
+          });
+        }
+        return Response.json({
+          dataChannels: [{ location: 'remote', sessionId: 'cf-sess-1', dataChannelName: 'control', id: 43 }],
+        });
+      }
+      return baseFetch(input, init);
+    },
+  });
+  await a1.connect(makeCreds(0));
+  await a1.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  assert.equal(retries1.length, 1);
+  retries1.shift()!();
+  for (let i = 0; i < 20 && !pc1.created.some((c) => c.label === 'inputs-p1'); i += 1) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.deepEqual(remoteRequests, [['inputs', 'control'], ['control']]);
+  assert.equal(pc1.created.find((c) => c.label === 'inputs-p1')?.init?.id, 41);
+  assert.equal(pc1.created.find((c) => c.label === 'control-p1')?.init?.id, 43);
+  a1.close();
+
+  // 2) Adding a new peer (slot 2) resets remoteRetryAttempt after slot 1 spent 3 retries.
+  const errors2: string[] = [];
+  const retries2: Array<() => void> = [];
+  const delays2: number[] = [];
+  let slot2Tries = 0;
+  let slot1ShouldSucceed = false;
+  const pc2 = makeMockPcHarness();
+  const a2 = new CfRealtimeAdapter({
+    localSlot: 0,
+    onRemoteSyncError: (m) => errors2.push(m),
+    scheduleRetry: (d, fn) => {
+      delays2.push(d);
+      retries2.push(fn);
+      return () => {
+        const idx = retries2.indexOf(fn);
+        if (idx >= 0) retries2.splice(idx, 1);
+      };
+    },
+    createPeerConnection: () => pc2.pc,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        const bodyStr = String(init?.body ?? '');
+        if (bodyStr.includes('cf-sess-1') && !slot1ShouldSucceed) {
+          return Response.json({
+            dataChannels: [
+              { location: 'remote', sessionId: 'cf-sess-1', dataChannelName: 'inputs', errorCode: 'internal_error' },
+            ],
+          });
+        }
+        if (bodyStr.includes('cf-sess-2')) {
+          slot2Tries += 1;
+          if (slot2Tries <= 4) {
+            return Response.json({
+              dataChannels: [
+                { location: 'remote', sessionId: 'cf-sess-2', dataChannelName: 'inputs', errorCode: 'internal_error' },
+              ],
+            });
+          }
+          return Response.json({
+            dataChannels: [
+              { location: 'remote', sessionId: 'cf-sess-2', dataChannelName: 'inputs', id: 51 },
+              { location: 'remote', sessionId: 'cf-sess-2', dataChannelName: 'control', id: 53 },
+            ],
+          });
+        }
+      }
+      return baseFetch(input, init);
+    },
+  });
+  await a2.connect(makeCreds(0));
+  await a2.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  for (let i = 0; i < 3; i += 1) {
+    retries2.shift()!();
+    for (let w = 0; w < 20 && retries2.length === 0; w += 1) await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(delays2.length, 4); // [250, 500, 1000, 2000] scheduled; 4th timer still pending when slot 2 joins
+  slot1ShouldSucceed = true;
+  await a2.syncRemotePeers([
+    { slot: 1, sessionId: 'cf-sess-1' },
+    { slot: 2, sessionId: 'cf-sess-2' },
+  ]);
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(errors2.length, 0);
+    retries2.shift()!();
+    for (let w = 0; w < 20 && retries2.length === 0 && !pc2.created.some((c) => c.label === 'inputs-p2'); w += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  }
+  assert.equal(slot2Tries, 5);
+  assert.equal(errors2.length, 0);
+  assert.ok(pc2.created.some((c) => c.label === 'inputs-p2'));
+  a2.close();
+
+  // 3) Local repeated_local_track_error fails fast out of poisoned session and recovers on fresh sessions/new.
+  let sessionCount = 0;
+  let localDcCallsOnSess1 = 0;
+  let retryScheduled = 0;
+  const pc3List: Array<ReturnType<typeof makeMockPcHarness>> = [];
+  const a3 = new CfRealtimeAdapter({
+    localSlot: 0,
+    scheduleRetry: (_d, _fn) => {
+      retryScheduled += 1;
+      return () => {};
+    },
+    createPeerConnection: () => {
+      const h = makeMockPcHarness();
+      pc3List.push(h);
+      return h.pc;
+    },
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/sessions/new')) {
+        sessionCount += 1;
+        return Response.json({
+          sessionId: `cf-local-${sessionCount}`,
+          sessionDescription: { type: 'answer', sdp: 'v=0-ans' },
+        });
+      }
+      if (url.includes('/cf-local-1/datachannels/new')) {
+        localDcCallsOnSess1 += 1;
+        return Response.json({
+          dataChannels: [
+            {
+              location: 'local',
+              dataChannelName: 'inputs',
+              errorCode: 'repeated_local_track_error',
+              errorDescription: 'The DataChannel was already pushed.',
+            },
+          ],
+        });
+      }
+      return baseFetch(input, init);
+    },
+  });
+  await a3.connect(makeCreds(0));
+  assert.equal(sessionCount, 2);
+  assert.equal(localDcCallsOnSess1, 1);
+  assert.equal(retryScheduled, 0);
+  assert.equal(a3.getState(), 'connected');
+  a3.close();
+});

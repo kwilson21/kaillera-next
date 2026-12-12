@@ -6,6 +6,7 @@ import {
   CfEstablishResponseSchema,
   ControlEnvelopeSchema,
   extractAllocatedDataChannels,
+  type CfDataChannelAllocation,
 } from './cf-realtime-schemas.ts';
 import type { IceServerConfig, SfuMediaSenderLike, SfuMediaTrackLike, SfuRemoteStreamLike } from './sfu-adapter.ts';
 
@@ -284,6 +285,11 @@ export const DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS = 10_000;
 export const REMOTE_SYNC_BACKOFF_MS = [250, 500, 1000, 2000] as const;
 export const MAX_REMOTE_SYNC_RETRIES = 4;
 
+export interface PartialRemoteAllocation {
+  inputs?: CfDataChannelAllocation | undefined;
+  control?: CfDataChannelAllocation | undefined;
+}
+
 export interface SubscribeRemoteChannelsParams {
   readonly fetchImpl: typeof fetch;
   readonly baseUrl: string;
@@ -294,6 +300,7 @@ export interface SubscribeRemoteChannelsParams {
   readonly peerSessionId: string;
   readonly signal?: AbortSignal | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly partial?: PartialRemoteAllocation | undefined;
   readonly shouldContinue: () => boolean;
   readonly onInputs: (data: DataChannelPayload) => void;
   readonly onControl: (data: DataChannelPayload) => void;
@@ -351,27 +358,45 @@ export async function subscribeRemotePeerChannels(
 ): Promise<RemotePeerChannels | null> {
   const scope = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime remote subscribe');
   try {
-    const fetchPromise = p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.localSessionId)}/datachannels/new`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' },
-      signal: scope.reqAbort.signal,
-      body: JSON.stringify({
-        dataChannels: [
-          { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'inputs' },
-          { location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'control' },
-        ],
-      }),
-    });
-    fetchPromise.catch(() => {});
-    const res = await Promise.race([fetchPromise, scope.abortPromise]);
-    if (!p.shouldContinue()) return null;
-    if (!res.ok) throw new Error(`Cloudflare Realtime remote DataChannel subscribe failed (HTTP ${res.status})`);
-    const jsonPromise = res.json();
-    jsonPromise.catch(() => {});
-    const rawParsed = CfDataChannelBatchSchema.safeParse(await Promise.race([jsonPromise, scope.abortPromise]));
-    if (!p.shouldContinue()) return null;
-    if (!rawParsed.success) throw new Error('Cloudflare Realtime DataChannel response had unexpected shape');
-    const { inputs: inputsAlloc, control: controlAlloc, firstError } = extractAllocatedDataChannels(rawParsed.data);
+    const requestedChannels: Array<{ location: 'remote'; sessionId: string; dataChannelName: 'inputs' | 'control' }> =
+      [];
+    if (!p.partial?.inputs) {
+      requestedChannels.push({ location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'inputs' });
+    }
+    if (!p.partial?.control) {
+      requestedChannels.push({ location: 'remote', sessionId: p.peerSessionId, dataChannelName: 'control' });
+    }
+    let inputsAlloc = p.partial?.inputs;
+    let controlAlloc = p.partial?.control;
+    let firstError: { readonly errorCode: string; readonly errorDescription?: string | undefined } | null = null;
+    if (requestedChannels.length > 0) {
+      const fetchPromise = p.fetchImpl(
+        `${p.baseUrl}/sessions/${encodeURIComponent(p.localSessionId)}/datachannels/new`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' },
+          signal: scope.reqAbort.signal,
+          body: JSON.stringify({ dataChannels: requestedChannels }),
+        },
+      );
+      fetchPromise.catch(() => {});
+      const res = await Promise.race([fetchPromise, scope.abortPromise]);
+      if (!p.shouldContinue()) return null;
+      if (!res.ok) throw new Error(`Cloudflare Realtime remote DataChannel subscribe failed (HTTP ${res.status})`);
+      const jsonPromise = res.json();
+      jsonPromise.catch(() => {});
+      const rawParsed = CfDataChannelBatchSchema.safeParse(await Promise.race([jsonPromise, scope.abortPromise]));
+      if (!p.shouldContinue()) return null;
+      if (!rawParsed.success) throw new Error('Cloudflare Realtime DataChannel response had unexpected shape');
+      const extracted = extractAllocatedDataChannels(rawParsed.data);
+      if (p.partial) {
+        if (extracted.inputs) p.partial.inputs = extracted.inputs;
+        if (extracted.control) p.partial.control = extracted.control;
+      }
+      inputsAlloc = extracted.inputs ?? inputsAlloc;
+      controlAlloc = extracted.control ?? controlAlloc;
+      firstError = extracted.firstError;
+    }
     if (!inputsAlloc || !controlAlloc) {
       throw firstError
         ? new CfDataChannelApiError(firstError.errorCode, firstError.errorDescription)

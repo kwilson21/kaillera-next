@@ -150,6 +150,9 @@ export async function establishCfRealtimeSession(
       inputsAlloc = parsed.inputs ?? inputsAlloc;
       controlAlloc = parsed.control ?? controlAlloc;
       if (inputsAlloc && controlAlloc) break;
+      if (parsed.firstError?.errorCode === 'repeated_local_track_error') {
+        throw new CfDataChannelApiError(parsed.firstError.errorCode, parsed.firstError.errorDescription);
+      }
 
       const delayMs = LOCAL_DC_RETRY_BACKOFF_MS[attempt];
       if (parsed.firstError && delayMs !== undefined) {
