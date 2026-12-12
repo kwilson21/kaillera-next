@@ -136,6 +136,40 @@ export const v2StatsMeta = sqliteTable('v2_stats_meta', {
 export type V2StatsMetaRow = typeof v2StatsMeta.$inferSelect;
 export type NewV2StatsMetaRow = typeof v2StatsMeta.$inferInsert;
 
+export const trainingConsent = sqliteTable(
+  'training_consent',
+  {
+    receiptHash: text('receipt_hash').primaryKey(),
+    contributorId: text('contributor_id').notNull().unique(),
+    revision: integer('revision').notNull(),
+    noticeVersion: integer('notice_version'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [
+    check('chk_training_consent_revision_positive', sql`${t.revision} > 0`),
+    check('chk_training_consent_notice_positive', sql`${t.noticeVersion} > 0`),
+  ],
+);
+
+export type TrainingConsentRow = typeof trainingConsent.$inferSelect;
+export type NewTrainingConsentRow = typeof trainingConsent.$inferInsert;
+
+export const trainingRateLimits = sqliteTable(
+  'training_rate_limits',
+  {
+    ipHash: text('ip_hash').primaryKey(),
+    windowId: integer('window_id').notNull(),
+    hitCount: integer('hit_count').notNull(),
+  },
+  (t) => [
+    index('idx_training_rate_limits_window').on(t.windowId),
+    check('chk_training_rate_limits_hit_positive', sql`${t.hitCount} > 0`),
+  ],
+);
+
+export type TrainingRateLimitRow = typeof trainingRateLimits.$inferSelect;
+export type NewTrainingRateLimitRow = typeof trainingRateLimits.$inferInsert;
+
 export const v2Schema = {
   coreBuilds,
   krecArtifacts,
@@ -143,4 +177,6 @@ export const v2Schema = {
   ogPreviews,
   v2Feedback,
   v2StatsMeta,
+  trainingConsent,
+  trainingRateLimits,
 } as const;
