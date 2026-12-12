@@ -13,6 +13,7 @@ export interface EngineHostPort {
   postStreamingInput?(slot: number, input: N64Input): void;
   postRemoteAck(slot: number, ackFrame: number): void;
   postSealSlot?(departedSlot: number, sealFrame: number): void;
+  postDisconnectedSlots?(mask: number): void;
   postGapAsk?(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void;
 }
 
@@ -68,6 +69,7 @@ export class EngineSession {
   private readonly pendingStreaming = new Map<number, N64Input>();
   private readonly future = new FutureInputBuffer();
   private readonly sealedSeatsSent = new Map<number, number>();
+  private lastDisconnectedMask = -1;
 
   constructor(opts: EngineSessionOptions) {
     this.opts = opts;
@@ -116,7 +118,10 @@ export class EngineSession {
       void this.guarded(this.boot());
       return;
     }
-    if (engine === view.attemptId) this.syncSealedSeats(view);
+    if (engine === view.attemptId) {
+      this.syncSealedSeats(view);
+      this.syncDisconnectedSlots(view);
+    }
   }
 
   /**
@@ -188,6 +193,7 @@ export class EngineSession {
     this.pending = [];
     this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
+    this.lastDisconnectedMask = -1;
     await this.opts.host.stop();
   }
 
@@ -212,6 +218,7 @@ export class EngineSession {
     this.pendingStreaming.clear();
     this.future.clear();
     this.sealedSeatsSent.clear();
+    this.lastDisconnectedMask = -1;
     void this.opts.host.stop().catch(() => {
       // Teardown during page unload is best-effort.
     });
@@ -255,6 +262,7 @@ export class EngineSession {
     }
     const seq = ++this.bootSeq;
     this.sealedSeatsSent.clear();
+    this.lastDisconnectedMask = -1;
     // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
     this.pending = plan.kind !== 'boot' ? [] : this.future.take(plan.attemptId);
     this.future.discardThrough(plan.attemptId);
@@ -328,7 +336,10 @@ export class EngineSession {
     for (const q of queued) this.opts.host.postRemoteInput(q.slot, q.frame, q.input);
     for (const [s, inp] of this.pendingStreaming) this.opts.host.postStreamingInput?.(s, inp);
     this.pendingStreaming.clear();
-    if (this.latestView) this.syncSealedSeats(this.latestView);
+    if (this.latestView) {
+      this.syncSealedSeats(this.latestView);
+      this.syncDisconnectedSlots(this.latestView);
+    }
   }
 
   private syncSealedSeats(view: RoomView): void {
@@ -342,6 +353,20 @@ export class EngineSession {
     }
   }
 
+  private syncDisconnectedSlots(view: RoomView): void {
+    if (this.bootInFlight || view.state !== 'playing' || view.attemptId !== this.engineAttemptId) return;
+    const localSlot = this.opts.getLocalSlot();
+    let mask = 0;
+    for (const seat of view.seats) {
+      if (seat.pid !== null && !seat.connected && seat.sealedAtFrame === null && seat.slot !== localSlot) {
+        mask |= 1 << seat.slot;
+      }
+    }
+    if (mask === this.lastDisconnectedMask) return;
+    this.lastDisconnectedMask = mask;
+    this.opts.host.postDisconnectedSlots?.(mask);
+  }
+
   private async teardown(): Promise<void> {
     const seq = ++this.bootSeq;
     this.engineAttemptId = null;
@@ -350,6 +375,7 @@ export class EngineSession {
     this.pending = [];
     this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
+    this.lastDisconnectedMask = -1;
     await this.opts.host.stop();
     if (seq === this.bootSeq) this.opts.onTornDown();
   }

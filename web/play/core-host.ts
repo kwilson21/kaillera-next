@@ -194,6 +194,12 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     worker.postMessage({ kind: 'seal-slot', generation: this.generation, departedSlot, sealFrame });
   }
 
+  postDisconnectedSlots(mask: number): void {
+    const worker = this.worker;
+    if (!worker || !this.accepting) return;
+    worker.postMessage({ kind: 'set-disconnected-slots', generation: this.generation, mask });
+  }
+
   postGapAsk(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void {
     const worker = this.worker;
     if (!worker || !this.accepting) return;

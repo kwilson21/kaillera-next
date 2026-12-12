@@ -81,6 +81,7 @@ export type WasmWorkerInMessage =
       readonly departedSlot: number;
       readonly sealFrame: number;
     }
+  | { readonly kind: 'set-disconnected-slots'; readonly generation: number; readonly mask: number }
   | { readonly kind: 'pause'; readonly generation: number }
   | { readonly kind: 'resume'; readonly generation: number }
   | {

@@ -274,7 +274,7 @@ export class RoomDOController {
     }
 
     if (msg.type === 'leave') {
-      const closed = await this.handleSocketClose(connectionId, nowMs);
+      const closed = await this.handleSocketClose(connectionId, nowMs, true);
       return buildLeftOutcome(closed.ignoredStale, closed.broadcasts, wakeBroadcasts);
     }
 
@@ -339,14 +339,7 @@ export class RoomDOController {
       const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
       if (!specJoin.ok)
         return this.err(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
-      this.attachments.set(connectionId, {
-        connectionId,
-        pid: msg.pid,
-        role: 'spectator',
-        slot: null,
-        seatGeneration: 0,
-        joined: true,
-      });
+      this.attachSocket(connectionId, msg.pid, 'spectator', null, 0);
       await this.commitAndPublish(nowMs, false);
       return buildJoinedOutcome(this.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null);
     }
@@ -364,14 +357,7 @@ export class RoomDOController {
     if (!joined.ok || !joined.seat) return this.err('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
 
     const seat = joined.seat;
-    this.attachments.set(connectionId, {
-      connectionId,
-      pid: msg.pid,
-      role: 'player',
-      slot: seat.slot,
-      seatGeneration: seat.seatGeneration,
-      joined: true,
-    });
+    this.attachSocket(connectionId, msg.pid, 'player', seat.slot, seat.seatGeneration);
     const exp = Math.floor(nowMs / 1000) + this.reconnectTokenTtlSec;
     const reconnectToken = await issueReconnectToken(
       {
@@ -395,7 +381,11 @@ export class RoomDOController {
     );
   }
 
-  async handleSocketClose(connectionId: string, nowMs: number = this.nowMsFn()): Promise<RoomCloseOutcome> {
+  async handleSocketClose(
+    connectionId: string,
+    nowMs: number = this.nowMsFn(),
+    explicitLeave = false,
+  ): Promise<RoomCloseOutcome> {
     this.ensureInitialized();
     const att = this.attachments.get(connectionId);
     this.attachments.delete(connectionId);
@@ -415,8 +405,11 @@ export class RoomDOController {
             this.onSfuSessionsEvicted,
           )
         : att.slot !== null &&
-          !this.room.handleSocketClose(att.slot, att.seatGeneration, att.connectionId, nowMs).ignoredStale;
+          !this.room.handleSocketClose(att.slot, att.seatGeneration, att.connectionId, nowMs, explicitLeave)
+            .ignoredStale;
     if (!closeOk) return { ignoredStale: true, view: this.viewOf(this.room), broadcasts: [] };
+    if (explicitLeave && att.role === 'player')
+      pruneOrphanedSfuSessions(this.room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted);
     await this.commitAndPublish(nowMs, false);
     const view = this.viewOf(this.room);
     return { ignoredStale: false, view, broadcasts: [{ type: 'room-view', view }] };
@@ -425,12 +418,10 @@ export class RoomDOController {
   async handleAlarm(nowMs: number = this.nowMsFn()): Promise<RoomAlarmOutcome> {
     this.ensureInitialized();
     if (!this.room) return { finalizedSeals: [], sealRequests: [], view: null };
-
     const prevVersion = this.room.roomVersion;
     const sweep = this.room.sweepDeadlines(nowMs);
     pruneOrphanedSfuSessions(this.room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted);
     const sealRequests = collectUnbroadcastedSealRequests(this.room, this.activeSealBroadcasted);
-
     const connectedCount =
       this.room.seats.filter((s) => s.pid !== null && s.connected).length + this.room.spectators.size;
     const heartbeatDue =
@@ -439,15 +430,14 @@ export class RoomDOController {
       nowMs - this.lastLobbyPublishMs >= LOBBY_HEARTBEAT_INTERVAL_MS;
     const stateChanged = this.room.roomVersion !== prevVersion || sealRequests.length > 0;
     let heartbeatPublished = false;
-
     if (stateChanged) {
       await this.commitAndPublish(nowMs, heartbeatDue);
       heartbeatPublished = heartbeatDue;
-    } else if (heartbeatDue) {
-      await this.pushToLobby(nowMs, true);
-      heartbeatPublished = true;
-      await this.scheduleNextDeadlineAlarm(nowMs);
     } else {
+      if (heartbeatDue) {
+        await this.pushToLobby(nowMs, true);
+        heartbeatPublished = true;
+      }
       await this.scheduleNextDeadlineAlarm(nowMs);
     }
     const view = this.viewOf(this.room);
@@ -483,6 +473,16 @@ export class RoomDOController {
     if (!this.lobby) return null;
     const base = { view: this.viewOf(this.room), roomName: this.roomName, gameTitle: this.gameTitle, nowMs };
     return await this.lobby.upsertRoom(forceRepublish ? { ...base, forceRepublish: true } : base);
+  }
+
+  private attachSocket(
+    connectionId: string,
+    pid: string,
+    role: 'player' | 'spectator',
+    slot: number | null,
+    seatGeneration: number,
+  ): void {
+    this.attachments.set(connectionId, { connectionId, pid, role, slot, seatGeneration, joined: true });
   }
 
   private err(code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome {

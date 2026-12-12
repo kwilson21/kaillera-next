@@ -39,6 +39,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let earlyRemote: EarlyRemoteInput[] = [];
 let earlyStreaming = new Map<number, N64Input>();
 let earlySeals: EarlySeal[] = [];
+let earlyDisconnectedMask = 0;
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
 
@@ -166,6 +167,8 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyStreaming.clear();
     for (const s of earlySeals) applySealAndPostTail(d, gen, s.departedSlot, s.sealFrame);
     earlySeals = [];
+    if (earlyDisconnectedMask !== 0) d.setDisconnectedSlots(earlyDisconnectedMask);
+    earlyDisconnectedMask = 0;
     ring.flush(); // drop stale PCM BEFORE the first step
     post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
     schedule(0);
@@ -174,6 +177,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyRemote = [];
     earlyStreaming.clear();
     earlySeals = [];
+    earlyDisconnectedMask = 0;
     earlyNeuralEnabled = null;
     earlyNeuralModelB64 = null;
     const message = err instanceof Error ? err.message : String(err);
@@ -191,6 +195,7 @@ async function handleStop(gen: number): Promise<void> {
   earlyRemote = [];
   earlyStreaming.clear();
   earlySeals = [];
+  earlyDisconnectedMask = 0;
   earlyNeuralEnabled = null;
   earlyNeuralModelB64 = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
@@ -243,6 +248,9 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     else if (pendingBoot && !stopRequested && earlySeals.length < MAX_EARLY_SEALS) {
       earlySeals.push({ departedSlot: msg.departedSlot, sealFrame: msg.sealFrame });
     }
+  } else if (msg.kind === 'set-disconnected-slots') {
+    if (driver) driver.setDisconnectedSlots(msg.mask);
+    else if (pendingBoot && !stopRequested) earlyDisconnectedMask = msg.mask;
   } else if (msg.kind === 'pause') {
     driver?.pause();
     cancelTimer();
