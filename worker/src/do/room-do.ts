@@ -147,6 +147,9 @@ export class RoomDOController {
     this.ensureInitialized();
     this.attachments.set(att.connectionId, att);
     if (!this.room || !att.joined) return;
+    if (att.playerName) {
+      this.playerProfiles.set(att.pid, { name: att.playerName, sfuOnlyPreferred: Boolean(att.sfuOnlyPreferred) });
+    }
     if (att.role === 'player' && att.slot !== null) {
       const seat = this.room.seats[att.slot];
       if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected)

@@ -338,6 +338,8 @@ export interface RoomSocketAttachment {
   readonly slot: number | null;
   readonly seatGeneration: number;
   readonly joined: boolean;
+  readonly playerName?: string | undefined;
+  readonly sfuOnlyPreferred?: boolean | undefined;
 }
 
 export interface WorkerWebSocketLike {

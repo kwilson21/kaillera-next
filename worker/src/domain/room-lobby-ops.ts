@@ -109,6 +109,7 @@ export function claimSlot(
   if (room.state === 'closed') return claimErr('INVALID_STATE', 'Room is closed');
   if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_PLAYERS) return claimErr('INVALID_SLOT', 'Invalid slot');
   const cur = room.seats.find((s) => s.pid === pid);
+  if (cur && cur.connectionId !== connectionId) return claimErr('UNAUTHORIZED', 'Seat belongs to another connection');
   if (cur && cur.slot === slot) return { ok: true, code: null, reason: null, changed: false, seat: cur };
   if (room.state !== 'lobby') return claimErr('INVALID_STATE', 'Slots can only be claimed in the lobby');
   const target = room.seats[slot];
@@ -144,6 +145,7 @@ export function claimSlot(
 export function releaseSlot(room: RoomDomain, pid: string, connectionId: string, nowMs: number): T.ReleaseSlotResult {
   if (room.state !== 'lobby') return releaseErr('INVALID_STATE', 'Seats can only be released in the lobby');
   const cur = room.seats.find((s) => s.pid === pid);
+  if (cur && cur.connectionId !== connectionId) return releaseErr('UNAUTHORIZED', 'Seat belongs to another connection');
   if (!cur) {
     if (room.spectators.has(pid)) return { ok: true, code: null, reason: null, changed: false };
     return releaseErr('UNAUTHORIZED', 'Room member required');
@@ -164,6 +166,7 @@ export function joinSpectator(
   nowMs: number,
 ): T.JoinSpectatorResult {
   if (room.state === 'closed') return fail('JOIN_REJECTED', 'Room is closed');
+  if (room.seats.some((s) => s.pid === pid)) return fail('JOIN_REJECTED', 'PID belongs to an active player seat');
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return fail('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }

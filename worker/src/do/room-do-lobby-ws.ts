@@ -28,6 +28,22 @@ export type LobbyClientWsMessage = Extract<
   { readonly type: 'rom-ready' | 'set-name' | 'update-room-settings' | 'claim-slot' | 'release-slot' }
 >;
 
+const specAtt = (
+  connectionId: string,
+  pid: string,
+  playerName: string | undefined,
+  sfuOnlyPreferred: boolean,
+): RoomSocketAttachment => ({
+  connectionId,
+  pid,
+  role: 'spectator',
+  slot: null,
+  seatGeneration: 0,
+  joined: true,
+  playerName,
+  sfuOnlyPreferred,
+});
+
 const wsErr = (code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome =>
   ({ ok: false, error: message, reply: { type: 'error', code, message }, broadcasts }) as const;
 
@@ -39,7 +55,16 @@ async function commitView(ctx: LobbyWsContext): Promise<RoomWsOutcome> {
 async function finalizePlayerJoin(ctx: LobbyWsContext, pid: string, seat: SeatRecord): Promise<RoomWsOutcome> {
   const { room, connectionId, nowMs, wakeBroadcasts } = ctx;
   const { slot, seatGeneration } = seat;
-  ctx.setAttachment({ connectionId, pid, role: 'player', slot, seatGeneration, joined: true });
+  ctx.setAttachment({
+    connectionId,
+    pid,
+    role: 'player',
+    slot,
+    seatGeneration,
+    joined: true,
+    playerName: seat.name ?? ctx.getPlayerProfile(pid)?.name ?? 'Player',
+    sfuOnlyPreferred: seat.sfuOnlyPreferred,
+  });
   const exp = Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec;
   const token = await issueReconnectToken(
     { kind: 'reconnect', roomId: room.roomId, pid, seatGeneration, attemptId: room.attemptId, exp },
@@ -63,7 +88,7 @@ export async function handleJoinWsMessage(
     const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
     if (!specJoin.ok)
       return wsErr(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
-    ctx.setAttachment({ connectionId, pid: msg.pid, role: 'spectator', slot: null, seatGeneration: 0, joined: true });
+    ctx.setAttachment(specAtt(connectionId, msg.pid, cleanName, msg.sfuOnlyPreferred));
     await ctx.commitAndPublish(nowMs, false);
     return buildJoinedOutcome(ctx.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null);
   }
@@ -98,7 +123,9 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     if (!cleanName) return wsErr('BAD_MESSAGE', 'Player name cannot be empty', wakeBroadcasts);
     const res = room.setPlayerName(att.pid, cleanName, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'SET_NAME_REJECTED', res.reason ?? 'Set name rejected', wakeBroadcasts);
-    ctx.setPlayerProfile(att.pid, cleanName, room.seats[att.slot]?.sfuOnlyPreferred ?? false);
+    const sfuOnlyPreferred = room.seats[att.slot]?.sfuOnlyPreferred ?? false;
+    ctx.setPlayerProfile(att.pid, cleanName, sfuOnlyPreferred);
+    ctx.setAttachment({ ...att, playerName: cleanName, sfuOnlyPreferred });
     return commitView(ctx);
   }
 
@@ -110,6 +137,9 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
   }
 
   if (msg.type === 'claim-slot') {
+    if (att.role !== 'player' && room.seats.some((s) => s.pid === att.pid)) {
+      return wsErr('UNAUTHORIZED', 'Seat belongs to another connection', wakeBroadcasts);
+    }
     const profile = ctx.getPlayerProfile(att.pid);
     const cur = seated && att.slot !== null ? room.seats[att.slot] : undefined;
     const sfu = cur ? cur.sfuOnlyPreferred : (profile?.sfuOnlyPreferred ?? false);
@@ -120,9 +150,17 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     return finalizePlayerJoin(ctx, att.pid, res.seat);
   }
 
+  if (att.role !== 'player' && room.seats.some((s) => s.pid === att.pid)) {
+    return wsErr('UNAUTHORIZED', 'Seat belongs to another connection', wakeBroadcasts);
+  }
+  const prevSeat = seated && att.slot !== null ? room.seats[att.slot] : undefined;
+  const profile = ctx.getPlayerProfile(att.pid);
+  const playerName = prevSeat?.name ?? profile?.name ?? att.playerName;
+  const sfuOnlyPreferred = prevSeat?.sfuOnlyPreferred ?? profile?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false;
   const res = room.releaseSlot(att.pid, connectionId, nowMs);
   if (!res.ok) return wsErr(res.code ?? 'RELEASE_SLOT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
-  ctx.setAttachment({ connectionId, pid: att.pid, role: 'spectator', slot: null, seatGeneration: 0, joined: true });
+  if (playerName) ctx.setPlayerProfile(att.pid, playerName, sfuOnlyPreferred);
+  ctx.setAttachment(specAtt(connectionId, att.pid, playerName, sfuOnlyPreferred));
   if (!res.changed) return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   ctx.pruneSfu();
   return commitView(ctx);
