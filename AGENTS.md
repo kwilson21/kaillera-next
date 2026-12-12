@@ -19,7 +19,7 @@
    - Import boundaries enforced by CI (`npm run boundaries:check`): `shared/` imports zero browser/provider code; `web/netcode/` imports zero DOM; `worker/domain/` imports zero Hono/CF bindings.
    - No non-test source file >500 LOC outside the frozen `loc500Allowlist` in `governance/gates.json`.
 6. **Netplay & Determinism Invariants:**
-   - Exact stick matching (zero stick tolerance); no mid-match auto-resync (non-blocking notice + opt-in manual resync only).
+   - Exact stick matching (zero stick tolerance); no unpaused mid-match auto-resync (non-blocking notice + host-authoritative two-phase paused resync with host-selectable `Auto` / `Manual` / `Off` mode and bounded timeout recovery per ADR D14).
    - Fixed input delay per attempt (`MIN_DELAY=1`, `MAX_DELAY=12`, solo=`0`); 12-slot full-copy `split-rdram` ring.
    - Every wait/stall must have an explicit wall-clock deadline and bounded recovery action.
 7. **Scheduled-Job Health (K6):** Keep scheduled job health stamps (`governance/job-health/*.json`) green; PRs fail if any active scheduled job failed or is overdue.
