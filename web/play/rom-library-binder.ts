@@ -8,7 +8,7 @@ import {
   type RomMismatchView,
   type RomMismatchViewOptions,
 } from './rom-library-view.ts';
-import { setShown } from './shell-binder.ts';
+import { setShown } from './dom-visibility.ts';
 
 export interface RomLibraryBinderOptions {
   readonly doc: Document;

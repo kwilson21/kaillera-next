@@ -3,6 +3,7 @@ import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
 import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
 import { gameModeToHostMode } from './host-settings.ts';
 import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
+import { setShown, type VisibilityTarget } from './dom-visibility.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import {
   initShellState,
@@ -18,19 +19,7 @@ import {
   type ShellViewModel,
 } from './shell-machine.ts';
 
-export interface VisibilityTarget {
-  hidden: boolean | string;
-  classList?: {
-    toggle(token: string, force?: boolean): boolean;
-  };
-}
-
-/** Sole visibility writer across `web/play/`: syncs both `[hidden]` and prod `.hidden` class. */
-export function setShown(el: VisibilityTarget | null | undefined, shown: boolean): void {
-  if (!el) return;
-  el.hidden = !shown;
-  el.classList?.toggle('hidden', !shown);
-}
+export { setShown, type VisibilityTarget };
 
 export const DEBUG_DIAGNOSTIC_IDS = [PLAY_IDS.diagMeta, PLAY_IDS.perfReadout, PLAY_IDS.audioFlushBtn] as const;
 

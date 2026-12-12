@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EDGE_STALL_DEPTH, MAX_DELAY, MIN_DELAY, REDUNDANCY_K } from '../../shared/constants.ts';
 import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
+import { ConfirmedTracker } from '../../web/netcode/confirmed-tracker.ts';
 import {
   EngineDriver,
   KN_RB_STALLED_EDGE,
@@ -1342,4 +1343,34 @@ test('paused EngineDriver drops feedRemote and resetResyncBaseline preserves sea
   void [r.driver.applySealFrame(1, 6), (r.engine.feedLog.length = 0), r.driver.resetResyncBaseline(1)];
   const logs = r.engine.feedLog.filter((x) => x.slot === 1).map((x) => x.frame);
   assert.deepEqual([logs, r.engine.sealSlot(1, 7)], [[3, 4], -2]);
+});
+
+test('#704: exportPreSealTail handles 0x7fffffff seal in O(512) and paused feedRemote keeps sealed pre-seal tail', () => {
+  const ct = new ConfirmedTracker(1, 0, [0, 1], 2);
+  ct.recordInput(1, 3, peerInput(1, 3));
+  ct.recordInput(1, 5, peerInput(1, 5));
+  ct.applySealFrame(1, 0x7fffffff);
+  assert.deepEqual(
+    ct.exportPreSealTail(1, 0).map(([f]) => f),
+    [3, 5],
+  );
+  ct.resetResyncBaseline(1, 2);
+  assert.deepEqual(
+    ct.exportPreSealTail(1, 0).map(([f]) => f),
+    [3, 5],
+  );
+
+  const r = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  r.driver.feedRemote(1, 2, peerInput(1, 2));
+  r.driver.applySealFrame(1, 6);
+  r.driver.pause();
+  r.engine.feedLog.length = 0;
+  r.driver.feedRemote(1, 3, peerInput(1, 3));
+  r.driver.feedRemote(1, 6, peerInput(1, 6));
+  assert.equal(r.engine.feedLog.length, 0);
+  r.driver.resume();
+  assert.deepEqual(
+    r.engine.feedLog.map((e) => e.frame),
+    [3],
+  );
 });

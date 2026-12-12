@@ -259,6 +259,10 @@ export class ControlTransferManager {
     return this.senders.has(transferId) || this.receivers.has(transferId);
   }
 
+  hasActiveTransfers(): boolean {
+    return this.senders.size > 0 || this.receivers.size > 0 || this.pendingSends.size > 0;
+  }
+
   /** Cancels in-flight transfers invalidated by the authoritative room state. */
   syncRoomView(view: RoomView): void {
     this.view = view;

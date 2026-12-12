@@ -101,18 +101,18 @@ test('no raw DOM ID string literals appear in web/play/*.ts or tests/ts/v2-*.tes
   assert.deepEqual(violations, [], `Raw DOM ID literals found:\n${violations.join('\n')}`);
 });
 
-test('shell-binder setShown is the sole visibility writer across web/play/*.ts', () => {
+test('dom-visibility setShown is the sole visibility writer across web/play/*.ts', () => {
   const playDir = new URL('web/play/', REPO_ROOT);
   const violations: string[] = [];
   const forbidden = /\.(?:hidden\s*=|style\.display\b)|(?:setAttribute|removeAttribute)\(\s*['"]hidden['"]/g;
   for (const file of readdirSync(playDir)) {
-    if (!file.endsWith('.ts') || file === 'shell-binder.ts') continue;
+    if (!file.endsWith('.ts') || file === 'dom-visibility.ts') continue;
     const cleaned = stripComments(readRepo(`web/play/${file}`));
     for (const m of cleaned.matchAll(forbidden)) {
       violations.push(`web/play/${file}: ${m[0]}`);
     }
   }
-  assert.deepEqual(violations, [], `Direct visibility writes outside shell-binder.ts:\n${violations.join('\n')}`);
+  assert.deepEqual(violations, [], `Direct visibility writes outside dom-visibility.ts:\n${violations.join('\n')}`);
 });
 
 test('negative controls: duplicate/missing PLAY_IDS and raw ID literals fail the guards', () => {
