@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createAudioGraph } from '../../web/play/audio-graph.ts';
+import { mountPlayAudioRuntime } from '../../web/play/play-audio-runtime.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
 
 /**
  * `createAudioGraph` talks to the browser's AudioContext / AudioWorkletNode globals; these fakes record every
@@ -29,8 +31,10 @@ const contexts: FakeAudioContext[] = [];
 class FakeAudioContext {
   state = behavior.initialState;
   sampleRate = 44100;
+  currentTime = 0;
   closed = false;
   resumeCalls = 0;
+  suspendCalls = 0;
   readonly destination = {};
   readonly audioWorklet = { addModule: (_url: string): Promise<void> => behavior.addModule() };
 
@@ -39,7 +43,7 @@ class FakeAudioContext {
   }
 
   createGain() {
-    return { gain: { value: 1 }, connect() {} };
+    return { gain: { value: 1 }, connect() {}, disconnect() {} };
   }
 
   resume(): Promise<void> {
@@ -47,10 +51,8 @@ class FakeAudioContext {
     return behavior.resume(this);
   }
 
-  close(): Promise<void> {
-    this.closed = true;
-    return Promise.resolve();
-  }
+  suspend = (): Promise<void> => ((this.suspendCalls += 1), (this.state = 'suspended'), Promise.resolve());
+  close = (): Promise<void> => ((this.closed = true), (this.state = 'closed'), Promise.resolve());
 }
 
 class FakeAudioWorkletNode {
@@ -175,4 +177,56 @@ describe('createAudioGraph (autoplay-blocked AudioContext must not hold the boot
     graph.dispose();
     assert.equal(openContexts(), 0);
   });
+});
+
+it('PR 4A: mountPlayAudioRuntime player gating, preload keep-alive cleanup, suspended toast & zombie recovery', async () => {
+  let [sab, docT, gestEl, active] = [new SharedArrayBuffer(16), new EventTarget(), new EventTarget(), false];
+  const getEl = (i: string) => (i === PLAY_IDS.gesturePrompt ? gestEl : null);
+  const doc0 = Object.assign(docT, { hidden: false, getElementById: getEl });
+  const rtCfg = { doc: doc0, audioSab: sab, volSlider: null, isPlayerActive: () => active };
+  const rt = mountPlayAudioRuntime({ ...rtCfg, healthIntervalMs: 60_000 });
+  const ev = (t: string, el: EventTarget = docT) => el.dispatchEvent(new Event(t));
+  void [ev('pointerdown'), ev('touchstart'), ev('click', gestEl)];
+  assert.deepEqual([contexts.length, rt.getAudioState()], [0, 'none']);
+  void [(active = true), ev('touchstart')];
+  assert.deepEqual([contexts.length, rt.getAudioState(), rt.dispose(), openContexts()], [1, 'running', void 0, 0]);
+  const [k, z] = [{ oscS: 0, oscE: 0, trkE: 0, p: (contexts.length = 0) }, () => {}];
+  const gains = new Array<ReturnType<FakeAudioContext['createGain']>>();
+  const el = { playsInline: false, srcObject: null, setAttribute: z, play: () => (++k.p, Promise.resolve()), pause: z };
+  const osc = { connect: z, disconnect: z, start: () => void (k.oscS += 1), stop: () => void (k.oscE += 1) };
+  const mDest = { stream: { getAudioTracks: () => [{ stop: () => void (k.trkE += 1) }] }, disconnect: z };
+  class KaCtx extends FakeAudioContext {
+    override createGain = () => (gains.push({ gain: { value: 1 }, connect: z, disconnect: z }), gains.at(-1)!);
+    createOscillator = () => osc;
+    createMediaStreamDestination = () => mDest;
+  }
+  Object.defineProperty(globalThis, 'AudioContext', { value: KaCtx, configurable: true, writable: true });
+  behavior.addModule = () => Promise.reject(new Error('worklet 404'));
+  const g = createAudioGraph(sab, { doc: { hidden: false, createElement: () => el } });
+  assert.deepEqual([g.getState(), (g.preloadOnGesture(), g.getState()), contexts.length], ['none', 'running', 1]);
+  assert.deepEqual([k.oscS, gains[0]?.gain.value, el.playsInline, k.p, el.srcObject !== null], [1, 0, true, 1, true]);
+  await assert.rejects(g.ensureStarted(), /worklet 404/);
+  assert.deepEqual([openContexts(), k.oscE, k.trkE, el.srcObject, g.getState()], [0, 1, 1, null, 'none']);
+  await [(behavior.addModule = () => Promise.resolve()), g.preloadOnGesture(), g.ensureStarted()][2];
+  assert.deepEqual([contexts.length, (g.dispose(), openContexts()), k.oscE, g.getState()], [2, 0, 2, 'none']);
+  [behavior.initialState, behavior.resume, contexts.length] = ['suspended', () => Promise.resolve(), 0];
+  const [toasts, doc] = [new Array<readonly [string, string]>(), { hidden: true }];
+  let [now, tick, rel] = [0, () => new Promise<void>((r) => setImmediate(r)), () => {}];
+  const g2 = createAudioGraph(sab, { doc, nowMs: () => now, onToast: (m, t) => void toasts.push([m, t]) });
+  assert.equal((await g2.ensureStarted(), toasts.length), 0);
+  void [(doc.hidden = false), g2.checkHealth(now), g2.checkHealth((now = 100))];
+  assert.deepEqual(toasts, [['Audio blocked — tap anywhere to enable sound', 'warn']]);
+  const cx = ((behavior.resume = (c) => ((c.state = 'running'), Promise.resolve())), contexts[0]!);
+  await [g2.resumeOnGesture(), tick()][1];
+  const origS = cx.suspend;
+  cx.suspend = () => ((cx.suspendCalls += 1), new Promise<void>((r) => (rel = r)));
+  void [g2.checkHealth((now = 0)), g2.checkHealth((now = 1_100)), g2.checkHealth((now = 3_600))];
+  assert.equal((await [(cx.suspend = origS), rel(), tick()][2], cx.suspendCalls), 1);
+  void [(doc.hidden = true), g2.checkHealth((now += 10_000)), (doc.hidden = false), g2.checkHealth((now += 500))];
+  assert.equal((void [(cx.currentTime += 1.2), g2.checkHealth((now += 1_200))], cx.suspendCalls), 1);
+  for (let a = 1; a <= 4; a += 1)
+    assert.equal((g2.checkHealth((now += 2_000)), await tick(), cx.suspendCalls), 1 + Math.min(a, 3));
+  assert.deepEqual(toasts.at(-1), ['Audio interrupted — tap anywhere to restart sound', 'warn']);
+  await [g2.resumeOnGesture(), tick()][1];
+  assert.equal((g2.checkHealth((now += 2_000)), await tick(), g2.dispose(), cx.suspendCalls), 5);
 });

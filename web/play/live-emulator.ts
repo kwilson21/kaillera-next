@@ -11,7 +11,7 @@ import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
-import { createAudioGraph } from './audio-graph.ts';
+import { mountPlayAudioRuntime } from './play-audio-runtime.ts';
 import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
 import { bindLiveInputControls, type LiveInputOptions } from './controls.ts';
 import { CoreHost, type FrontierWaitHandle } from './core-host.ts';
@@ -55,6 +55,9 @@ export interface LiveEmulatorOptions {
   readonly onReturnToLobby?: (() => void) | undefined;
   readonly deferStartMatch?: ((resume: () => void) => void) | undefined;
   readonly onRomLoaded?: ((rom: LoadedRomRecord) => void) | undefined;
+  readonly onToast?: ((message: string, tone?: 'warn' | 'info') => void) | undefined;
+  readonly onResyncCompleted?: ((frame: number, gen: number) => void) | undefined;
+  readonly isPlayerActive?: (() => boolean) | undefined;
   readonly onStats?:
     | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
     | undefined;
@@ -64,6 +67,8 @@ export interface LiveEmulatorHandle {
   applyRoomView(view: RoomView): void;
   setAudioMuted(muted: boolean): void;
   getAudioTrack(): MediaStreamTrack | null;
+  getAudioState?(): string;
+  requestManualResync?(): Promise<boolean>;
   hasRom(): boolean;
   getRomSha256?(): string | null;
   hasMatchingRom?(expectedSha256?: string | null): boolean;
@@ -94,7 +99,13 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const { startMatchBtn, volSlider, delayAuto, optNeural, modeSelect, delaySelect, perfReadout } = dom;
   const { romOverlay, gameScreen, toolbar, hostControls, roomBtn, delayEffective, predictorSetting } = dom;
 
-  const audio = createAudioGraph(audioSab);
+  const audioRuntime = mountPlayAudioRuntime({
+    doc,
+    audioSab,
+    volSlider,
+    isPlayerActive: opts.isPlayerActive ?? (() => !resolveLibraryRole().isSpectator),
+    onToast: opts.onToast,
+  });
   const setOverlay = (show: boolean, bar = !show): void =>
     void [setShown(romOverlay, show), setShown(gameScreen, !show), setShown(toolbar, bar)];
   const showOverlay = (): void => {
@@ -224,7 +235,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     soloRequested,
     getLocalSlot: () => controller.getLocalSlot(),
     getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
-    ensureAudioStarted: () => audio.ensureStarted(),
+    ensureAudioStarted: () => audioRuntime.ensureStarted(),
     onStreamingGuest: opts.onStreamingGuest,
     onSpectating: (attemptId: number) => {
       if (opts.onStreamingGuest && controller.getLatestView()?.mode === 'streaming') return;
@@ -251,8 +262,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
     onPauseStateChange: (paused) => (resyncPaused = paused),
-    onResyncCompleted: (frame, gen) =>
-      void [(resyncGen = gen), sync.resetResyncBaseline(frame), session.clearRemoteInputs()],
+    onResyncCompleted: (f, g) =>
+      void [(resyncGen = g), sync.resetResyncBaseline(f), session.clearRemoteInputs(), opts.onResyncCompleted?.(f, g)],
     onStatus,
     onCommitTimeout: () => {
       void host.stop();
@@ -267,18 +278,13 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     target.addEventListener(type, handler);
     detach.push(() => target.removeEventListener(type, handler));
   };
-  if (volSlider) listen(volSlider, 'input', () => audio.setVolume(Number(volSlider.value)));
-  listen(doc, 'pointerdown', () => audio.resumeOnGesture());
-  listen(doc, 'keydown', () => audio.resumeOnGesture());
-
   const sabReader =
     typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer
       ? new InputSabReader(inputSab)
       : null;
-  const { gamepadManager, storage } = opts;
   const controls = bindLiveInputControls(inputSab, doc, {
-    gamepadManager,
-    storage,
+    gamepadManager: opts.gamepadManager,
+    storage: opts.storage,
     getLocalSlot: () => controller.getLocalSlot(),
   });
 
@@ -322,6 +328,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onStatus,
     isHost: () => resolveLibraryRole().isHost,
     isSpectator: () => resolveLibraryRole().isSpectator,
+    onUserGesture: () => audioRuntime.preloadIfPlayerActive(),
     getHostHash: () => controller.getLatestView()?.romSha256 ?? null,
     onLoadTimeout: () => {
       opts.onRomLoadTimeout?.();
@@ -368,6 +375,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   });
 
   const onStartMatch = (): void => {
+    audioRuntime.preloadIfPlayerActive();
     syncStallClear();
     const initialRom = session.getRom();
     if (!initialRom) {
@@ -418,23 +426,13 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
   syncStallClear = () => stallRecovery.clear();
-  let streamAudioClone: MediaStreamTrack | null = null;
-  let streamAudioSource: MediaStreamTrack | null = null;
-  const getAudioTrack = (): MediaStreamTrack | null => {
-    const raw = audio.getStreamTrack();
-    if (!raw || raw.readyState === 'ended') return null;
-    if (streamAudioSource === raw && streamAudioClone?.readyState === 'live') return streamAudioClone;
-    streamAudioSource = raw;
-    streamAudioClone = typeof raw.clone === 'function' ? raw.clone() : raw;
-    return streamAudioClone;
-  };
 
   const onToggleRoom = (): void => {
     if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
-    const nextOverlayVisible = Boolean(romOverlay.hidden);
-    opts.onPreviewToggle?.(nextOverlayVisible);
-    setOverlay(nextOverlayVisible, true);
-    if (!nextOverlayVisible) focusGame();
+    const open = Boolean(romOverlay.hidden);
+    opts.onPreviewToggle?.(open);
+    setOverlay(open, true);
+    if (!open) focusGame();
   };
   if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
 
@@ -453,19 +451,20 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       const libraryKey = `${soloRequested || isHost}:${!soloRequested && localSlot === null}:${view.romSha256 ?? ''}`;
       if (libraryKey !== lastLibraryKey && ((lastLibraryKey = libraryKey), true)) void romLoader.refreshLibrary?.();
     },
-    setAudioMuted: (muted: boolean): void => audio.setMuted(muted),
-    getAudioTrack,
+    setAudioMuted: (muted: boolean): void => audioRuntime.setMuted(muted),
+    getAudioTrack: () => audioRuntime.getAudioTrack(),
+    getAudioState: () => audioRuntime.getAudioState(),
+    requestManualResync: () => resync?.requestManualResync() ?? Promise.resolve(false),
     hasRom: (): boolean => session.getRom() !== null,
     getRomSha256: (): string | null => session.getRom()?.sha256 ?? null,
-    hasMatchingRom: (expectedSha256?: string | null): boolean => {
-      const rom = session.getRom();
-      return rom !== null && (!expectedSha256 || rom.sha256 === expectedSha256);
-    },
+    hasMatchingRom: (sha) => ((r) => r !== null && (!sha || r.sha256 === sha))(session.getRom()),
     getAutoDelayFrames,
-    getTouchSink: () => {
-      const { setTouchButton, setTouchStick, setTouchCStick, clearTouchLatches: clearLatches } = controls;
-      return { setTouchButton, setTouchStick, setTouchCStick, clearLatches };
-    },
+    getTouchSink: () => ({
+      setTouchButton: controls.setTouchButton,
+      setTouchStick: controls.setTouchStick,
+      setTouchCStick: controls.setTouchCStick,
+      clearLatches: controls.clearTouchLatches,
+    }),
     reloadBindings: (nextKeyMap) => controls.reloadBindings(nextKeyMap),
     setRemapPaused: (paused) => controls.setRemapPaused(paused),
     getLastLocalInput: () => sabReader?.readLatest() ?? NEUTRAL_INPUT,
@@ -475,11 +474,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       await applyLoadedRom({ sha256, name, sizeBytes, savedAtMs, source: 'p2p', verified: true, bytes });
       onStatus(`Loaded shared ROM: ${name}`);
     },
-    queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null> {
-      return disposed || (attemptId !== undefined && session.getEngineAttemptId() !== attemptId)
+    queryFrontier: (departedSlot, attemptId) =>
+      disposed || (attemptId !== undefined && session.getEngineAttemptId() !== attemptId)
         ? Promise.resolve(null)
-        : host.queryFrontier(departedSlot);
-    },
+        : host.queryFrontier(departedSlot),
     sampleRenderHash: (): Promise<number> => (disposed ? Promise.resolve(0) : host.sampleRenderHash()),
     captureFrame: () => (disposed ? Promise.resolve(null) : host.captureFrame()),
     dispose(): void {
@@ -487,9 +485,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       for (const off of detach.splice(0)) off();
       unsubInputs();
       for (const d of [stallRecovery, resync, sync, controls, romLoader, session]) d?.dispose();
-      if (streamAudioClone && typeof streamAudioClone.stop === 'function') streamAudioClone.stop();
-      [streamAudioClone, streamAudioSource] = [null, null];
-      audio.dispose();
+      audioRuntime.dispose();
     },
   };
 }

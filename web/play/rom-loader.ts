@@ -31,6 +31,7 @@ export interface RomLoaderOptions {
   readonly touchCachedRom?: ((sha256: string) => Promise<void>) | undefined;
   readonly isHost?: boolean | (() => boolean) | undefined;
   readonly isSpectator?: boolean | (() => boolean) | undefined;
+  readonly onUserGesture?: (() => void) | undefined;
   readonly getHostHash?: (() => string | null) | undefined;
   readonly getHostGameName?: (() => string | null) | undefined;
 }
@@ -77,10 +78,17 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     }
   };
 
+  const readIsSpectator = (): boolean =>
+    typeof opts.isSpectator === 'function' ? opts.isSpectator() : (opts.isSpectator ?? false);
+  const notifyUserGesture = (): void => {
+    if (!disposed && !readIsSpectator()) opts.onUserGesture?.();
+  };
+
   const libraryBinder = bindRomLibraryDom({
     doc,
     onSelectRom: (sha) => {
       if (disposed) return;
+      notifyUserGesture();
       void runBoundedLoad(
         async (isActive) => {
           const rec = await loadRom(sha);
@@ -133,7 +141,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     if (disposed) return;
     const hostHash = opts.getHostHash?.() ?? null;
     const isHost = typeof opts.isHost === 'function' ? opts.isHost() : (opts.isHost ?? true);
-    const isSpectator = typeof opts.isSpectator === 'function' ? opts.isSpectator() : (opts.isSpectator ?? false);
+    const isSpectator = readIsSpectator();
     libraryBinder.render(metas, {
       isHost,
       isSpectator,
@@ -230,6 +238,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   };
 
   const onInputChange = (): void => {
+    notifyUserGesture();
     void onFileSelected(romInput?.files?.[0]);
   };
   const onDragOver = (ev: Event): void => {
@@ -242,12 +251,14 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   const onDrop = (ev: DragEvent): void => {
     ev.preventDefault();
     dropZone?.classList.remove('v2-drop-active');
+    notifyUserGesture();
     const file = ev.dataTransfer?.files?.[0];
     void onFileSelected(file);
   };
   const onCachedLoad = (): void => {
     const sha = cachedSelect?.value ?? '';
     if (!sha || disposed) return;
+    notifyUserGesture();
     void runBoundedLoad(
       () => loadRom(sha),
       'Saved ROM not found in local storage.',

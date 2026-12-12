@@ -8,7 +8,6 @@ import { computeSha256Hex } from '../transport/resumable-transfer.ts';
 import type { FrontierWaitHandle } from './core-host.ts';
 import { isHostResyncMode, type HostResyncMode } from './host-settings.ts';
 import { PLAY_IDS } from './play-ids.ts';
-import { setShown } from './shell-binder.ts';
 
 export interface ResyncCoordinatorOptions {
   readonly transport: TransportAdapter;
@@ -353,17 +352,13 @@ export class ResyncCoordinator {
 export function mountResyncCoordinator(
   opts: Omit<ResyncCoordinatorOptions, 'getResyncMode'> & { readonly doc: Document },
 ): ResyncCoordinator {
-  const g = (id: string) => opts.doc.getElementById(id);
-  const [sel, banner, raw] = [g(PLAY_IDS.optResync), g(PLAY_IDS.desyncBanner), g(PLAY_IDS.manualResyncBtn)];
-  const ac = new AbortController();
-  const coord = new ResyncCoordinator({
+  const sel = opts.doc.getElementById(PLAY_IDS.optResync);
+  return new ResyncCoordinator({
     ...opts,
-    getResyncMode: () => (sel instanceof HTMLSelectElement && isHostResyncMode(sel.value) ? sel.value : 'manual'),
-    onResyncCompleted: (f, gen) => [setShown(banner, false), opts.onResyncCompleted?.(f, gen)],
+    getResyncMode: () =>
+      typeof HTMLSelectElement !== 'undefined' && sel instanceof HTMLSelectElement && isHostResyncMode(sel.value)
+        ? sel.value
+        : 'manual',
+    onResyncCompleted: (f, gen) => opts.onResyncCompleted?.(f, gen),
   });
-  if (raw instanceof HTMLButtonElement)
-    raw.addEventListener('click', () => void coord.requestManualResync(), { signal: ac.signal });
-  const orig = coord.dispose.bind(coord);
-  coord.dispose = () => [ac.abort(), orig()];
-  return coord;
 }

@@ -8,7 +8,17 @@ import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
 import type { FrontierWaitHandle } from '../../web/play/core-host.ts';
 import type { HostResyncMode } from '../../web/play/host-settings.ts';
 import { LiveNetplaySync } from '../../web/play/live-netplay-sync.ts';
-import { ResyncCoordinator, type ResyncCoordinatorOptions } from '../../web/play/resync-coordinator.ts';
+import { createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
+import { createInputSab } from '../../web/input/input-sab.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
+import { PlayUiViewModel } from '../../web/play/play-ui.ts';
+import {
+  mountResyncCoordinator,
+  ResyncCoordinator,
+  type ResyncCoordinatorOptions,
+} from '../../web/play/resync-coordinator.ts';
+import { PlaySessionController } from '../../web/play/session-controller.ts';
+import { RoomWsClient } from '../../web/transport/room-ws-client.ts';
 
 const SHA = 'a'.repeat(64);
 const SNAP = new Uint8Array([0x53, 0x53, 0x4e, 0x4b, 1, 0, 0, 0, 120, 0, 0, 0, 0xab, 0xcd]);
@@ -194,4 +204,36 @@ test('#704: attemptSlots scopes barrier/requests and transfer completion gates r
   await pump(h.net);
   assert.deepEqual([p0.core.installs, p1.core.installs, p2.core.installs], [1, 1, 0]);
   assert.equal(p0.coord.hasActiveTransfers(), false);
+});
+
+test('PR 4A: mountResyncCoordinator skips duplicate button click & direct banner write, firing onResyncCompleted', async (t) => {
+  const [sSel, k] = [Object.getOwnPropertyDescriptor(globalThis, 'HTMLSelectElement'), 'HTMLSelectElement' as const];
+  Object.defineProperty(globalThis, k, { value: function () {}, configurable: true });
+  const off = () => (sSel ? Object.defineProperty(globalThis, k, sSel) : Reflect.deleteProperty(globalThis, k));
+  const [p, w, done, view] = [() => {}, [0], new Array<readonly [number, number]>(), mkRoom(15, 1)];
+  const btn = { clickAdds: 0, addEventListener: (e: string) => void (e === 'click' && (btn.clickAdds += 1)) };
+  const banner = Object.defineProperty({}, 'hidden', { get: () => false, set: () => (w[0]! += 1) });
+  const byId = new Map<string, object>([[PLAY_IDS.desyncBanner, banner]]);
+  byId.set(PLAY_IDS.manualResyncBtn, btn);
+  // SAFETY: minimal Document stub providing getElementById for mountResyncCoordinator.
+  const doc = { getElementById: (id: string) => byId.get(id) ?? null } satisfies object as Document;
+  const net = new LocalFakeNetwork(9, { baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
+  const mws = { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send: p, close: p };
+  const bw = { url: 'wss://e.test/ws', pid: 'p0', name: 'P1', role: 'player' as const, sfuOnlyPreferred: false };
+  const b2 = { capabilities: new Array<string>(), createWebSocket: () => mws, scheduleReconnect: p, onRoomView: p };
+  const [wsClient, transport] = [new RoomWsClient({ ...bw, ...b2 }), net.createPeer(0)];
+  let [coord, vm]: [ResyncCoordinator | null, PlayUiViewModel | null] = [null, null];
+  const c0 = { localPid: 'p0', wsClient, transport, inputSab: createInputSab(), audioSab: createAudioRingSab(1024) };
+  const ctrl = new PlaySessionController({ ...c0, callbacks: { onDesyncBanner: (n) => vm?.applyDesyncNotice(n) } });
+  const c1 = { pause: p, resume: p, exportResyncSnapshot: async () => ({ frame: 200, bytes: SNAP }) };
+  const core = { ...c1, installResyncSnapshot: async () => true };
+  const m0 = { doc, transport, core, getView: () => view, getLocalSlot: () => 0, getAttemptId: () => 15 };
+  const onDone = (f: number, g: number) => void [done.push([f, g]), vm?.dismissDesyncBanner()];
+  coord = mountResyncCoordinator({ ...m0, onResyncCompleted: onDone });
+  vm = new PlayUiViewModel({ controller: ctrl, onManualResyncClick: () => void coord?.requestManualResync() });
+  t.after(() => [off(), coord?.dispose(), ctrl.close()]);
+  void [wsClient.connect(), vm.applyRoomView(view)];
+  vm.applyDesyncNotice({ attemptId: 15, frame: 200, localRdramHash: 1, remoteRdramHash: 2, remoteSlot: 1 });
+  assert.deepEqual([btn.clickAdds, vm.getState().desyncBannerVisible, vm.clickManualResync()], [0, true, true]);
+  assert.deepEqual([(await pump(net, 6), done), vm.getState().desyncBannerVisible, w[0]], [[[200, 1]], false, 0]);
 });

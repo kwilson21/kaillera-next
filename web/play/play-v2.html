@@ -44,15 +44,6 @@
           </div>
         </div>
         <div id="room-notices">
-          <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
-            <div>
-              <strong>Desync detected.</strong> <span id="v2-desync-detail">Gameplay continues until resync.</span>
-            </div>
-            <div class="v2-notice-actions">
-              <button id="v2-manual-resync-btn" class="small-btn" type="button">Resync</button>
-              <button id="v2-desync-dismiss-btn" class="small-btn" type="button">Dismiss</button>
-            </div>
-          </div>
           <div id="v2-match-save-banner" class="v2-notice" role="region" aria-label="Saved match return" hidden>
             <div>
               <strong>Recent match snapshot available.</strong>
@@ -456,6 +447,13 @@
       <div id="match-recovery-banner" role="status" hidden>
         <span class="spinner" aria-hidden="true"></span>
         <span id="match-recovery-text"></span>
+      </div>
+      <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
+        <div><strong>Desync detected.</strong> <span id="v2-desync-detail">Gameplay continues until resync.</span></div>
+        <div class="v2-notice-actions">
+          <button id="v2-manual-resync-btn" class="small-btn" type="button">Resync</button>
+          <button id="v2-desync-dismiss-btn" class="small-btn" type="button">Dismiss</button>
+        </div>
       </div>
       <div id="floating-notices"><div id="toast-container"></div></div>
     </div>
