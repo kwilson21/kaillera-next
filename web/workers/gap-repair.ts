@@ -1,4 +1,4 @@
-import { MAX_PLAYERS, REDUNDANCY_K } from '../../shared/constants.ts';
+import { MAX_DELAY, MAX_PLAYERS, MIN_DELAY, REDUNDANCY_K, SOLO_DELAY } from '../../shared/constants.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
 
@@ -105,4 +105,70 @@ export class GapAskScheduler {
     }
     return asks;
   }
+}
+
+export function computeStallTimeoutMs(
+  waitingSlots: readonly number[],
+  disconnectedMask: number,
+  connectedTimeoutMs: number,
+  disconnectedTimeoutMs: number,
+): number {
+  return waitingSlots.length > 0 && waitingSlots.every((s) => (disconnectedMask & (1 << s)) !== 0)
+    ? disconnectedTimeoutMs
+    : connectedTimeoutMs;
+}
+
+export function missingRemoteSlots(
+  tracker: ConfirmedTracker,
+  remoteSlots: readonly number[],
+  needed: number,
+): number[] {
+  return remoteSlots.filter((s) => {
+    const [seal, contig] = [tracker.getSealFrame(s), tracker.getHighestContiguous(s)];
+    return (seal < 0 || contig < seal - 1) && contig < needed;
+  });
+}
+
+export function ackFrameForSlots(tracker: ConfirmedTracker, remoteSlots: readonly number[], simFrame: number): number {
+  let ack = Number.MAX_SAFE_INTEGER;
+  for (const s of remoteSlots) {
+    const seal = tracker.getSealFrame(s);
+    if (seal >= 0 && tracker.getHighestContiguous(s) >= seal - 1) continue;
+    ack = Math.min(ack, tracker.getHighestContiguous(s));
+  }
+  return ack === Number.MAX_SAFE_INTEGER ? simFrame : ack;
+}
+
+export interface NormalizedAttempt {
+  numPlayers: number;
+  localSlot: number;
+  delayFrames: number;
+  activeSlots: readonly number[];
+  vacantSlots: readonly number[];
+}
+
+/** Maps the room slot mask to C engine args (1P solo delay=0, else numPlayers=highest+1, clamped delay). */
+export function normalizeAttempt(
+  mask: number,
+  localSlot: number,
+  delayFrames: number,
+  streamingHost = false,
+): NormalizedAttempt {
+  const allSlotsMask = (1 << MAX_PLAYERS) - 1;
+  if (!Number.isInteger(mask) || mask < 1 || mask > allSlotsMask) {
+    throw new RangeError(`activeSlotMask ${mask} outside 1..${allSlotsMask}`);
+  }
+  if (!Number.isInteger(localSlot) || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0) {
+    throw new RangeError(`local slot ${localSlot} is not in activeSlotMask ${mask}`);
+  }
+  if (Number.isNaN(delayFrames)) throw new RangeError('delayFrames is NaN');
+  const activeSlots = Array.from({ length: MAX_PLAYERS }, (_, s) => s).filter((s) => (mask & (1 << s)) !== 0);
+  if (activeSlots.length === 1) {
+    return { numPlayers: 1, localSlot: 0, delayFrames: SOLO_DELAY, activeSlots: [0], vacantSlots: [] };
+  }
+  const numPlayers = (activeSlots[activeSlots.length - 1] ?? 0) + 1;
+  const vacantSlots = Array.from({ length: numPlayers }, (_, s) => s).filter((s) => (mask & (1 << s)) === 0);
+  const raw = Math.trunc(delayFrames);
+  const delay = streamingHost && raw === 0 ? 0 : Math.max(MIN_DELAY, Math.min(MAX_DELAY, raw));
+  return { numPlayers, localSlot, delayFrames: delay, activeSlots, vacantSlots };
 }

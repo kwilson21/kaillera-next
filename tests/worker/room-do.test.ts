@@ -545,3 +545,70 @@ test('RoomDOController SQLite cold-wake after end-attempt clears active_seals, r
   assert.equal(rejoinP3.ok, true);
   assert.equal(rejoinP3.reply.slot, 2);
 });
+
+test('RoomDO explicit leave immediately vacates lobby seats and transfers owner, while socket close & active-match leave preserve grace', async () => {
+  let clockMs = 1_000;
+  const sql = wrapNodeSqlite(new DatabaseSync(':memory:'));
+  const secret = 'explicit-leave-secret-at-least-32-bytes!';
+  const join = (pid: string, name: string, reconnectToken?: string): ClientWsMessage => {
+    const msg: Extract<ClientWsMessage, { readonly type: 'join' }> = {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid,
+      name,
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    };
+    if (reconnectToken !== undefined) msg.reconnectToken = reconnectToken;
+    return msg;
+  };
+  const ctrl = new RoomDOController({ tokenSigningSecret: secret, sql, nowMs: () => clockMs });
+  await ctrl.allocateRoom({
+    roomId: 'LEAVE1',
+    roomName: 'Leave Test',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: clockMs,
+  });
+
+  await ctrl.handleWsMessage('c1', join('p1', 'Alice'), clockMs);
+  const j2 = await ctrl.handleWsMessage('c2', join('p2', 'Bob'), clockMs);
+  const p2Token = typeof j2.reply.reconnectToken === 'string' ? j2.reply.reconnectToken : '';
+  assert.ok(p2Token.length > 0);
+  await ctrl.handleWsMessage('c3', join('p3', 'Carol'), clockMs);
+
+  // Involuntary socket close in lobby keeps seat reserved under 30s grace.
+  const dropP2 = await ctrl.handleSocketClose('c2', clockMs + 50);
+  assert.equal(dropP2.ignoredStale, false);
+  assert.equal(ctrl.getDomain()?.seats[1]?.pid, 'p2');
+  assert.equal(ctrl.getDomain()?.seats[1]?.connected, false);
+
+  // Reconnect P2 with token, then explicit { type: 'leave' } from owner P1 immediately vacates slot 0 and transfers owner to P2.
+  const rejoinP2 = await ctrl.handleWsMessage('c2b', join('p2', 'Bob', p2Token), clockMs + 100);
+  assert.equal(rejoinP2.ok, true);
+  const leaveP1 = await ctrl.handleWsMessage('c1', { type: 'leave' }, clockMs + 150);
+  assert.equal(leaveP1.ok, true);
+  const dom = ctrl.getDomain()!;
+  assert.equal(dom.seats[0]?.pid, null);
+  assert.equal(dom.roomOwnerId, 'p2');
+
+  // New player P4 can immediately claim vacated slot 0 without waiting 30s.
+  const joinP4 = await ctrl.handleWsMessage('c4', join('p4', 'Dave'), clockMs + 200);
+  assert.equal(joinP4.ok, true);
+  assert.equal(joinP4.reply.slot, 0);
+
+  // Mid-match explicit { type: 'leave' } must preserve active-match grace/seal semantics (never vacate active seat).
+  const started = await ctrl.handleWsMessage(
+    'c2b',
+    { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+    clockMs + 300,
+  );
+  assert.equal(started.ok, true);
+  const midLeaveP3 = await ctrl.handleWsMessage('c3', { type: 'leave' }, clockMs + 400);
+  assert.equal(midLeaveP3.ok, true);
+  assert.equal(dom.seats[2]?.pid, 'p3');
+  assert.equal(dom.seats[2]?.connected, false);
+});

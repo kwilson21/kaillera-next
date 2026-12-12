@@ -137,26 +137,55 @@ export class RoomDomain {
     return { ok: true, seat: open, reason: null };
   }
 
-  /**
-   * Handle socket close carrying `(seatGeneration, connectionId)` (D5).
-   * Stale closes from superseded sockets NEVER clear a reclaimed or reconnected seat.
-   */
-  handleSocketClose(slot: number, seatGeneration: number, connectionId: string, nowMs: number): SocketCloseResult {
+  /** Handle socket close or explicit lobby leave carrying `(seatGeneration, connectionId)` (D5). */
+  handleSocketClose(
+    slot: number,
+    seatGeneration: number,
+    connectionId: string,
+    nowMs: number,
+    explicitLeave = false,
+  ): SocketCloseResult {
     const seat = this.seats[slot];
     if (!seat || seat.pid === null) return { ignoredStale: true };
-    if (!this.mutantIgnoreConnectionId) {
-      if (seat.seatGeneration !== seatGeneration || seat.connectionId !== connectionId) {
-        return { ignoredStale: true };
-      }
+    if (
+      !this.mutantIgnoreConnectionId &&
+      (seat.seatGeneration !== seatGeneration || seat.connectionId !== connectionId)
+    ) {
+      return { ignoredStale: true };
+    }
+    if (explicitLeave && this.state === 'lobby') {
+      this.vacateLobbySeat(slot);
+      this.lastActivityMs = nowMs;
+      return { ignoredStale: false };
     }
     seat.connected = false;
     seat.connectionId = null;
     seat.disconnectedAtMs = nowMs;
-    if (this.roomOwnerId === seat.pid) {
-      this.ownerDisconnectedAtMs = nowMs;
-    }
+    if (this.roomOwnerId === seat.pid) this.ownerDisconnectedAtMs = nowMs;
     this.roomVersion += 1;
     return { ignoredStale: false };
+  }
+
+  private vacateLobbySeat(slot: number): void {
+    const seat = this.seats[slot]!;
+    const expiredPid = seat.pid;
+    seat.pid = null;
+    seat.name = null;
+    seat.connected = false;
+    seat.connectionId = null;
+    seat.disconnectedAtMs = null;
+    seat.romReady = false;
+    seat.sealedAtFrame = null;
+    if (expiredPid !== null && this.roomOwnerId === expiredPid) {
+      const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
+      this.roomOwnerId = nextOwner ? nextOwner.pid : null;
+      this.ownerDisconnectedAtMs = null;
+    }
+    if (this.matchHostSlot === slot) {
+      const nextHost = this.seats.find((s) => s.pid !== null && s.connected);
+      this.matchHostSlot = nextHost ? nextHost.slot : null;
+    }
+    this.roomVersion += 1;
   }
 
   /** Join or reconnect a spectator enforcing the hard 16-spectator capacity limit. */
@@ -384,20 +413,7 @@ export class RoomDomain {
         }
         this.roomVersion += 1;
       } else if (this.state === 'lobby') {
-        const expiredPid = seat.pid;
-        seat.pid = null;
-        seat.name = null;
-        seat.disconnectedAtMs = null;
-        if (expiredPid !== null && this.roomOwnerId === expiredPid) {
-          const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
-          this.roomOwnerId = nextOwner ? nextOwner.pid : null;
-          this.ownerDisconnectedAtMs = null;
-        }
-        if (this.matchHostSlot === slot) {
-          const nextHost = this.seats.find((s) => s.pid !== null && s.connected);
-          this.matchHostSlot = nextHost ? nextHost.slot : null;
-        }
-        this.roomVersion += 1;
+        this.vacateLobbySeat(slot);
       }
     }
 

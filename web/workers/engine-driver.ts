@@ -1,24 +1,34 @@
 import {
+  DISCONNECT_GRACE_S,
   EDGE_STALL_DEPTH,
   GGPO_HARD_THROTTLE_OFFSET,
   GGPO_SOFT_THROTTLE_OFFSET,
   LOCKSTEP_ABSENT_BOUND_S,
-  MAX_DELAY,
   MAX_PLAYERS,
-  MIN_DELAY,
   REDUNDANCY_K,
   SEAL_REPORT_DEADLINE_S,
-  SOLO_DELAY,
 } from '../../shared/constants.ts';
 import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
-import { buildGapAskReply, buildGapRepairWindow, GapAskScheduler } from './gap-repair.ts';
+import {
+  ackFrameForSlots,
+  buildGapAskReply,
+  buildGapRepairWindow,
+  computeStallTimeoutMs,
+  GapAskScheduler,
+  missingRemoteSlots,
+  normalizeAttempt,
+  type NormalizedAttempt,
+} from './gap-repair.ts';
 import type { AttemptMode } from './worker-protocol.ts';
+
+export { normalizeAttempt, type NormalizedAttempt } from './gap-repair.ts';
 
 /** Pure step driver for the C rollback engine (no DOM, Worker, or performance globals). */
 
 export const KN_RB_STALLED_EDGE = -5;
 export const KN_RB_STALLED_TIMEOUT = -6;
+export const DISCONNECTED_SEAL_STALL_MS = (DISCONNECT_GRACE_S + SEAL_REPORT_DEADLINE_S + 2) * 1000;
 
 const FRAME_MS = 1000 / 60;
 const STALL_NOTICE_MS = 1000;
@@ -67,6 +77,8 @@ export interface DriverConfig {
   streamingHost?: boolean;
   /** Wall-clock stall deadline (host.nowMs), both modes. Default `LOCKSTEP_ABSENT_BOUND_S * 1000`. */
   stallTimeoutMs?: number;
+  /** Extended stall deadline while waiting on RoomDO-disconnected slot(s) awaiting 30s grace + 3s seal. */
+  disconnectedStallTimeoutMs?: number;
   /** Bounded post-seal tail-wait deadline from seal time when awaiting `seal-tail`. */
   tailWaitTimeoutMs?: number;
   /** K4 test-only seeded bugs (same idiom as `RollbackSession.mutantSkipTagSeed`). */
@@ -75,36 +87,6 @@ export interface DriverConfig {
   mutantSkipBootstrapSeed?: boolean;
   mutantSkipGapResend?: boolean;
   mutantSkipGgpoThrottle?: boolean;
-}
-
-export interface NormalizedAttempt {
-  numPlayers: number;
-  localSlot: number;
-  delayFrames: number;
-  activeSlots: readonly number[];
-  vacantSlots: readonly number[];
-}
-
-/** Maps the room slot mask to C engine args (1P solo delay=0, else numPlayers=highest+1, clamped delay). */
-export function normalizeAttempt(
-  mask: number,
-  localSlot: number,
-  delayFrames: number,
-  streamingHost = false,
-): NormalizedAttempt {
-  if (!Number.isInteger(mask) || mask < 1 || mask > ALL_SLOTS_MASK)
-    throw new RangeError(`activeSlotMask ${mask} outside 1..${ALL_SLOTS_MASK}`);
-  if (!Number.isInteger(localSlot) || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0)
-    throw new RangeError(`local slot ${localSlot} is not in activeSlotMask ${mask}`);
-  if (Number.isNaN(delayFrames)) throw new RangeError('delayFrames is NaN');
-  const activeSlots = Array.from({ length: MAX_PLAYERS }, (_, s) => s).filter((s) => (mask & (1 << s)) !== 0);
-  if (activeSlots.length === 1)
-    return { numPlayers: 1, localSlot: 0, delayFrames: SOLO_DELAY, activeSlots: [0], vacantSlots: [] };
-  const numPlayers = (activeSlots[activeSlots.length - 1] ?? 0) + 1;
-  const vacantSlots = Array.from({ length: numPlayers }, (_, s) => s).filter((s) => (mask & (1 << s)) === 0);
-  const raw = Math.trunc(delayFrames);
-  const delay = streamingHost && raw === 0 ? 0 : Math.max(MIN_DELAY, Math.min(MAX_DELAY, raw));
-  return { numPlayers, localSlot, delayFrames: delay, activeSlots, vacantSlots };
 }
 
 type StepOutcome = 'ok' | 'stalled' | 'failed';
@@ -118,7 +100,9 @@ export class EngineDriver {
   private readonly remoteSlots: readonly number[];
   private readonly seedFrame: number;
   private readonly stallTimeoutMs: number;
+  private readonly disconnectedStallTimeoutMs: number;
   private readonly tailWaitTimeoutMs: number;
+  private disconnectedMask = 0;
   private readonly recent: N64Input[] = [];
   private readonly pausedSealFeeds: Array<readonly [number, number, N64Input]> = [];
   private readonly streamingLatest = new Map<number, N64Input>();
@@ -146,6 +130,7 @@ export class EngineDriver {
     [this.bridge, this.host, this.cfg] = [bridge, host, cfg];
     this.attempt = normalizeAttempt(cfg.activeSlotMask, cfg.localSlot, cfg.delayFrames, cfg.streamingHost === true);
     this.stallTimeoutMs = cfg.stallTimeoutMs ?? LOCKSTEP_ABSENT_BOUND_S * 1000;
+    this.disconnectedStallTimeoutMs = cfg.disconnectedStallTimeoutMs ?? DISCONNECTED_SEAL_STALL_MS;
     this.tailWaitTimeoutMs = cfg.tailWaitTimeoutMs ?? Math.min(this.stallTimeoutMs, SEAL_REPORT_DEADLINE_S * 1000);
     this.remoteSlots = this.attempt.activeSlots.filter((s) => s !== this.attempt.localSlot);
     // C kn_rb_init already seeds frames [0, delay) neutral for every slot < numPlayers; mirror it.
@@ -198,6 +183,13 @@ export class EngineDriver {
   }
   isStopped(): boolean {
     return this.stopped;
+  }
+
+  /** Marks RoomDO-disconnected unsealed slots so surviving peers wait through the 30s grace + 3s seal window. */
+  setDisconnectedSlots(mask: number): void {
+    const next = mask & ALL_SLOTS_MASK;
+    if (this.stallStartMs !== null && (this.disconnectedMask & ~next) !== 0) this.stallStartMs = this.host.nowMs();
+    this.disconnectedMask = next;
   }
 
   /** Apply RoomDO-authoritative sealFrame for a departed remote slot and export bounded pre-seal tail. */
@@ -388,23 +380,12 @@ export class EngineDriver {
     });
   }
 
-  /** Remote slots whose contiguous input frame is below `needed` (skipping complete sealed slots). */
-  private missingRemoteSlots(needed: number): number[] {
-    return this.remoteSlots.filter((s) => {
-      const [seal, contig] = [this.tracker.getSealFrame(s), this.tracker.getHighestContiguous(s)];
-      return (seal < 0 || contig < seal - 1) && contig < needed;
-    });
+  private ackFrame(): number {
+    return ackFrameForSlots(this.tracker, this.remoteSlots, this.simFrame);
   }
 
-  /** Min over active unsealed/incomplete remotes of highest contiguous frame received (D7); simFrame when none. */
-  private ackFrame(): number {
-    let ack = Number.MAX_SAFE_INTEGER;
-    for (const s of this.remoteSlots) {
-      const seal = this.tracker.getSealFrame(s);
-      if (seal >= 0 && this.tracker.getHighestContiguous(s) >= seal - 1) continue;
-      ack = Math.min(ack, this.tracker.getHighestContiguous(s));
-    }
-    return ack === Number.MAX_SAFE_INTEGER ? this.simFrame : ack;
+  private missingRemoteSlots(needed: number): number[] {
+    return missingRemoteSlots(this.tracker, this.remoteSlots, needed);
   }
 
   private emitGapAsks(now: number): void {
@@ -449,29 +430,28 @@ export class EngineDriver {
 
   private stall(now: number, waitingSlots: readonly number[]): StepOutcome {
     const confirmed = this.tracker.getLocalConfirmedFrame();
+    const timeoutMs = computeStallTimeoutMs(
+      waitingSlots,
+      this.disconnectedMask,
+      this.stallTimeoutMs,
+      this.disconnectedStallTimeoutMs,
+    );
     if (this.stallStartMs === null) {
-      this.stallStartMs = now;
-      this.stallDeadlineMs = Math.max(now + this.stallTimeoutMs, this.tailWaitDeadlineMs ?? 0);
-      this.nextNoticeMs = STALL_NOTICE_MS;
-      this.stallConfirmedAtStart = confirmed;
+      [this.stallStartMs, this.nextNoticeMs, this.stallConfirmedAtStart] = [now, STALL_NOTICE_MS, confirmed];
     } else if (this.tailWaitDeadlineMs === null && confirmed > this.stallConfirmedAtStart) {
       // Remote is actively advancing confirmed frontier: refresh stall deadline instead of prematurely timing out.
-      this.stallConfirmedAtStart = confirmed;
-      this.stallStartMs = now;
-      this.stallDeadlineMs = now + this.stallTimeoutMs;
-      this.nextNoticeMs = STALL_NOTICE_MS;
+      [this.stallConfirmedAtStart, this.stallStartMs, this.nextNoticeMs] = [confirmed, now, STALL_NOTICE_MS];
       if (this.noticeEmitted) {
         this.noticeEmitted = false;
         this.host.emitStallCleared();
       }
     }
+    this.stallDeadlineMs = Math.max(this.stallStartMs + timeoutMs, this.tailWaitDeadlineMs ?? 0);
     const elapsed = now - this.stallStartMs;
     if (now >= this.stallDeadlineMs) {
       const secs = Math.round(elapsed / 100) / 10;
-      this.failWith(
-        'stall-timeout',
-        `Timed out after ${secs}s waiting for input from slot(s) ${waitingSlots.join(', ')}.`,
-      );
+      const msg = `Timed out after ${secs}s waiting for input from slot(s) ${waitingSlots.join(', ')}.`;
+      this.failWith('stall-timeout', msg);
       return 'failed';
     }
     if (elapsed >= this.nextNoticeMs) {

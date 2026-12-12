@@ -1407,3 +1407,40 @@ test('streamingHost permits 2P delay=0 without GGPO throttle while normal 2P rol
   assert.equal(rig.fails.length, 0);
   assert.equal(rig.notices.length, 0);
 });
+
+test('setDisconnectedSlots extends stall deadline through 30s grace + seal window while preserving 5s connected stall and bounded disconnected cap', () => {
+  // 1) Connected peer still fails at 5s stallTimeoutMs when disconnectedMask === 0.
+  const connectedRig = makeRig({ mode: 'rollback', mask: 0b111, localSlot: 0, delay: 2 });
+  runFor(connectedRig, 5100);
+  assert.equal(connectedRig.fails.length, 1);
+  assert.equal(connectedRig.fails[0]?.code, 'stall-timeout');
+
+  // 2) Disconnected peer (slot 2) rides out >30s stall and recovers cleanly on sealFrame arrival.
+  const sealRig = makeRig({ mode: 'rollback', mask: 0b111, localSlot: 0, delay: 2 });
+  sealRig.driver.feedRemote(1, 2, peerInput(1, 2));
+  sealRig.driver.feedRemote(2, 2, peerInput(2, 2));
+  sealRig.driver.setDisconnectedSlots(1 << 2);
+  for (let ms = 0; ms < 30_500; ms += 500) {
+    for (let s = 0; s < 30; s += 1) {
+      sealRig.driver.feedRemote(1, 3 + Math.floor(ms / 16) + s, peerInput(1, 0));
+    }
+    runFor(sealRig, 500);
+    assert.equal(sealRig.fails.length, 0, `unexpected stall fail at ${ms}ms`);
+  }
+  assert.ok(sealRig.notices.length > 0);
+  const sealFrame = sealRig.driver.getHighestContiguous(2) + 1;
+  sealRig.driver.applySealFrame(2, sealFrame);
+  sealRig.driver.setDisconnectedSlots(0);
+  for (let f = 3; f <= 30; f += 1) sealRig.driver.feedRemote(1, f, peerInput(1, f));
+  const frameBeforeResume = sealRig.driver.getSimFrame();
+  runFor(sealRig, 250);
+  assert.ok(sealRig.driver.getSimFrame() > frameBeforeResume);
+  assert.equal(sealRig.fails.length, 0);
+
+  // 3) If seal never arrives, disconnected peer still fails cleanly at DISCONNECTED_SEAL_STALL_MS (35s).
+  const capRig = makeRig({ mode: 'rollback', mask: 0b111, localSlot: 0, delay: 2 });
+  capRig.driver.setDisconnectedSlots(1 << 2);
+  runFor(capRig, 36_000);
+  assert.equal(capRig.fails.length, 1);
+  assert.equal(capRig.fails[0]?.code, 'stall-timeout');
+});
