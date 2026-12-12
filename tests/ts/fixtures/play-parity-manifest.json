@@ -233,6 +233,24 @@
       "reason": "Toolbar toggle bringing #overlay back during attempt-0 solo preview so host can reach #start-btn."
     },
     {
+      "id": "v2-invite-menu",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "Play/Watch invite dropdown menu anchored to #copy-link in the lobby header."
+    },
+    {
+      "id": "v2-invite-play",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Play Link menuitem inside #v2-invite-menu."
+    },
+    {
+      "id": "v2-invite-watch",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Watch Link menuitem inside #v2-invite-menu."
+    },
+    {
       "id": "v2-toolbar-customize-touch",
       "tag": "button",
       "category": "architectural",

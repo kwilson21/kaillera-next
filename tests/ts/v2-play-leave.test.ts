@@ -422,10 +422,7 @@ test('showFatalError disposes the live emulator, closes controller/wsClient, and
       assert.equal(app.controller.getPhase(), 'closed', 'enterFatalError must close controller/wsClient');
       assert.equal(page.errorMsg.hidden, false);
       assert.equal(page.errorMsg.errorCard?.children[1]?.textContent, 'Fatal room failure');
-      assert.equal(
-        page.errorMsg.errorCard?.children[2]?.href,
-        `https://example.test/play/play-v2.html?room=${SOLO_ROOM}`,
-      );
+      assert.equal(page.errorMsg.errorCard?.children[2]?.href, `https://example.test/join?room=${SOLO_ROOM}`);
       app.dispose();
       assert.equal(probe.disposed, 1, 'dispose after showFatalError must remain idempotent');
     } finally {

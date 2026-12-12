@@ -7,6 +7,7 @@ import {
   type BrowserProbeEnv,
   type UnsupportedOverlayHandle,
 } from './browser-probe.ts';
+import type { ClipboardTarget } from './clipboard.ts';
 import { bindPlayerNameDom, type PlayerNameBinderHandle } from './name-binder.ts';
 import type { NoticesBinderHandle } from './notices-binder.ts';
 import { bindRosterDom, type RosterBinderHandle } from './roster-binder.ts';
@@ -63,6 +64,8 @@ export interface Slice3BindersOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly probeEnv?: BrowserProbeEnv | undefined;
   readonly shareUrl?: string | undefined;
+  readonly clipboard?: ClipboardTarget | null | undefined;
+  readonly onCopyLink?: ((url: string) => void) | undefined;
   readonly onNameCommit?: ((normalizedName: string) => void) | undefined;
   readonly onClaimSlot?: ((slot: number) => void) | undefined;
   readonly onWatchInstead?: (() => void) | undefined;
@@ -83,6 +86,8 @@ export function mountSlice3Binders(opts: Slice3BindersOptions): Slice3BindersHan
     doc,
     capabilities: probeBrowserCapabilities(opts.probeEnv),
     shareUrl: opts.shareUrl,
+    clipboard: opts.clipboard,
+    onCopyLink: opts.onCopyLink,
     onWatchInstead: opts.onWatchInstead,
   });
   if (!support.verdict.supported) {

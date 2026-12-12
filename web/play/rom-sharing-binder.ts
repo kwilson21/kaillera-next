@@ -8,6 +8,7 @@ export interface RomSharingUiState {
   readonly hasMatchingRom: boolean;
   readonly hostHasRom: boolean;
   readonly sharingEnabled: boolean;
+  readonly isStreaming?: boolean | undefined;
   readonly receiver: Receiver;
   readonly stalledForUser?: boolean | undefined;
   readonly statusOverride?: string | null | undefined;
@@ -89,17 +90,18 @@ export function bindRomSharingDom(opts: RomSharingBinderOptions): RomSharingBind
 
   const render = (state: RomSharingUiState): void => {
     if (disposed) return;
+    const effectiveSharing = !state.isStreaming && state.sharingEnabled;
     if (optSharing) {
-      optSharing.disabled = !state.isHost || !state.hostHasRom;
-      optSharing.checked = state.sharingEnabled;
+      optSharing.disabled = !state.isHost || !state.hostHasRom || Boolean(state.isStreaming);
+      optSharing.checked = effectiveSharing;
     }
-    setShown(disclaimer, state.isHost && state.sharingEnabled);
+    setShown(disclaimer, state.isHost && effectiveSharing);
 
     const { phase, received, header } = state.receiver;
     const isGuestNeedingRom = !state.isHost && !state.isSpectator && !state.hasMatchingRom;
     const transferActive = phase === 'receiving' || phase === 'resuming' || phase === 'paused';
 
-    setShown(promptEl, isGuestNeedingRom && state.sharingEnabled && phase === 'idle');
+    setShown(promptEl, isGuestNeedingRom && effectiveSharing && phase === 'idle');
     setShown(progressBox, isGuestNeedingRom && transferActive);
     setShown(retryBtn, isGuestNeedingRom && phase === 'paused' && Boolean(state.stalledForUser));
 
@@ -111,7 +113,7 @@ export function bindRomSharingDom(opts: RomSharingBinderOptions): RomSharingBind
         if (state.statusOverride) {
           progressText.textContent = state.statusOverride;
         } else if (phase === 'paused') {
-          progressText.textContent = pausedText(state.receiver, state.sharingEnabled);
+          progressText.textContent = pausedText(state.receiver, effectiveSharing);
         } else if (phase === 'resuming' && total === 0) {
           progressText.textContent = 'Waiting for ROM from host...';
         } else {

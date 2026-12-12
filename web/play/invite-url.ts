@@ -21,18 +21,17 @@ export interface InviteLinks {
 }
 
 /**
- * Pure invite URL builder targeting `/play/play-v2.html?room=CODE[&role=spectator][&sfu=livekit]`
- * so invitees parse cleanly via `parsePlayLaunchParams` without hitting the v1 `/join` shell before Stage 3.
+ * Pure invite URL builder targeting `/join?room=CODE[&spectate=1][&sfu=livekit]`.
  */
 export function buildInviteUrl(opts: BuildInviteUrlOptions): string {
   const roomCode = opts.roomCode.trim();
   if (!ROOM_CODE_RE.test(roomCode)) {
     throw new Error(`Invalid room code for invite URL: "${opts.roomCode}"`);
   }
-  const url = new URL('/play/play-v2.html', opts.origin);
+  const url = new URL('/join', opts.origin);
   url.searchParams.set('room', roomCode);
   if (opts.spectate === true) {
-    url.searchParams.set('role', 'spectator');
+    url.searchParams.set('spectate', '1');
   }
   if (opts.sfuProvider === 'livekit') {
     url.searchParams.set('sfu', 'livekit');
@@ -62,16 +61,28 @@ export function tryBuildInviteUrl(opts: OptionalInviteUrlOptions): string | null
   }
 }
 
-/** Navigates to the spectator invite URL when `origin`/`roomCode` is valid; otherwise a no-op. */
+function buildDirectSpectateUrl(opts: OptionalInviteUrlOptions): string | null {
+  if (!opts.origin || !opts.roomCode) return null;
+  const roomCode = opts.roomCode.trim();
+  if (!ROOM_CODE_RE.test(roomCode)) return null;
+  try {
+    const url = new URL('/play/play-v2.html', opts.origin);
+    url.searchParams.set('room', roomCode);
+    url.searchParams.set('role', 'spectator');
+    if (opts.sfuProvider === 'livekit') {
+      url.searchParams.set('sfu', 'livekit');
+    }
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Navigates directly to the in-page spectator URL when `origin`/`roomCode` is valid; otherwise a no-op. */
 export function navigateToSpectate(
   opts: OptionalInviteUrlOptions & { readonly navigate?: ((url: string) => void) | undefined },
 ): boolean {
-  const url = tryBuildInviteUrl({
-    origin: opts.origin,
-    roomCode: opts.roomCode,
-    spectate: true,
-    sfuProvider: opts.sfuProvider,
-  });
+  const url = buildDirectSpectateUrl(opts);
   if (!url) return false;
   const go = opts.navigate ?? ((target: string) => globalThis.location?.assign?.(target));
   go(url);

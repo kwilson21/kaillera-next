@@ -54,6 +54,7 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
   const rollbackOptions = byId(PLAY_IDS.rollbackOptions);
   const delayPicker = byId(PLAY_IDS.delayPicker);
   const optRomSharing = asInput(byId(PLAY_IDS.optRomSharing));
+  const romSharingDisclaimer = byId(PLAY_IDS.romSharingDisclaimer);
   const toggles = [
     ['listed', asInput(byId(PLAY_IDS.optListed))],
     ['earlyVideo', asInput(byId(PLAY_IDS.optEarlyVideo))],
@@ -82,6 +83,11 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
     setShown(rollbackOptions, hostShown && view.showRollbackOptions);
     setShown(delayPicker, hostShown && view.showDelayPicker);
     if (delayEffective) delayEffective.textContent = view.effectiveDelayText;
+    if (optRomSharing && settings.mode === 'streaming') {
+      optRomSharing.checked = false;
+      optRomSharing.disabled = true;
+      setShown(romSharingDisclaimer, false);
+    }
   };
 
   const applyControlsDom = (): void => {
@@ -100,6 +106,11 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
       delaySelect.disabled = view.delaySelectDisabled;
     }
     if (delayEffective) delayEffective.textContent = view.effectiveDelayText;
+    if (optRomSharing && settings.mode === 'streaming') {
+      optRomSharing.checked = false;
+      optRomSharing.disabled = true;
+      setShown(romSharingDisclaimer, false);
+    }
   };
 
   const update = (patch: Partial<HostSettings>, dispatchMode: boolean): void => {
@@ -118,8 +129,12 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
       settings = { ...settings, listed: view.listed };
       applyControlsDom();
     }
-    if (optRomSharing && 'romSharing' in view && typeof view.romSharing === 'boolean') {
-      optRomSharing.checked = view.romSharing && view.mode !== 'streaming';
+    if (optRomSharing && view.mode === 'streaming') {
+      optRomSharing.checked = false;
+      optRomSharing.disabled = true;
+      setShown(romSharingDisclaimer, false);
+    } else if (optRomSharing && 'romSharing' in view && typeof view.romSharing === 'boolean') {
+      optRomSharing.checked = view.romSharing;
     }
   };
 

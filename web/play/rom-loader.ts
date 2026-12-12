@@ -1,3 +1,4 @@
+import { getHostRomGameName } from './host-rom-info.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import {
   deleteCachedRom,
@@ -9,6 +10,7 @@ import {
   type StoredRomMeta,
 } from './rom-library.ts';
 import { bindRomLibraryDom } from './rom-library-binder.ts';
+import { extractRomFromZip, isZipArchive, ZipRomError } from './rom-zip.ts';
 
 /** Wall-clock ROM read/hash/cache deadline matching v1's 15 s ROM-hash ceiling (`web/static/play.js`). */
 export const DEFAULT_ROM_LOAD_TIMEOUT_MS = 15_000;
@@ -142,7 +144,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     libraryBinder.setMismatch({
       activeHash,
       hostHash,
-      hostGameName: opts.getHostGameName?.() ?? null,
+      hostGameName: opts.getHostGameName?.() ?? getHostRomGameName(doc, hostHash),
     });
     if (!cachedSelect) return;
     cachedSelect.replaceChildren();
@@ -195,9 +197,9 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
       if (record.cacheWarning) onStatus(record.cacheWarning);
       onRom(record);
       await refreshCachedRomSelect(forceRefresh).catch(() => {});
-    } catch {
+    } catch (err) {
       if (!isActive()) return;
-      onStatus(errorMessage);
+      onStatus(err instanceof ZipRomError ? err.message : errorMessage);
     } finally {
       if (seq === loadSeq) clearActiveTimer();
     }
@@ -209,8 +211,17 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
       async (isActive) => {
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (!isActive()) return null;
-        onStatus(`Hashing & caching ${file.name} locally…`);
-        return await saveRom(file.name, bytes);
+        let romName = file.name;
+        let romBytes: Uint8Array = bytes;
+        if (isZipArchive(file.name, bytes)) {
+          onStatus(`Extracting ROM from ${file.name}…`);
+          const extracted = extractRomFromZip(bytes);
+          if (!isActive()) return null;
+          romName = extracted.name;
+          romBytes = extracted.bytes;
+        }
+        onStatus(`Hashing & caching ${romName} locally…`);
+        return await saveRom(romName, romBytes);
       },
       'Could not read ROM file — try dropping it again.',
       'Could not read ROM file — try dropping it again.',

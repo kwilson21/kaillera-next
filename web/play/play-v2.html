@@ -35,7 +35,13 @@
       <div class="overlay-card">
         <div class="card-header">
           <h2>Room: <span id="room-display">—</span></h2>
-          <button id="copy-link" class="copy-btn" type="button" title="Invite players">Invite</button>
+          <div class="v2-invite-wrap">
+            <button id="copy-link" class="copy-btn" type="button" aria-expanded="false">Invite</button>
+            <div id="v2-invite-menu" class="more-dropdown v2-invite-menu hidden" hidden role="menu">
+              <button id="v2-invite-play" class="more-option" type="button" role="menuitem">Play Link</button>
+              <button id="v2-invite-watch" class="more-option" type="button" role="menuitem">Watch Link</button>
+            </div>
+          </div>
         </div>
         <div id="room-notices">
           <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
@@ -132,7 +138,7 @@
                 <span id="rom-mismatch-text"></span>
                 <button id="rom-mismatch-choose" class="small-btn" type="button">Choose another</button>
               </div>
-              <input id="v2-rom-file-input" type="file" accept=".z64,.n64,.v64" hidden />
+              <input id="v2-rom-file-input" type="file" accept=".z64,.n64,.v64,.zip" hidden />
             </label>
           </div>
           <div id="rom-library" hidden></div>
@@ -307,21 +313,13 @@
             Support
           </a>
           <span class="footer-dot">&middot;</span>
-          <span
-            id="kn-about"
-            class="footer-link v2-clickable"
-            role="button"
-            tabindex="0"
-            aria-label="About kaillera-next"
-            >About</span
-          >
+          <span id="kn-about" class="footer-link v2-clickable" role="button" tabindex="0">About</span>
           <span class="footer-dot">&middot;</span>
           <span
             id="kn-version"
             class="footer-link v2-clickable"
             role="button"
             tabindex="0"
-            aria-label="View changelog"
             title="View changelog"
           ></span>
         </div>

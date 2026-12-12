@@ -282,7 +282,9 @@ test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts 
 
   const indexSrc = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
   const elemIdx = indexSrc.indexOf('if (!elements) return null;');
-  const mountIdx = indexSrc.indexOf('mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name })');
+  const mountIdx = indexSrc.indexOf(
+    'mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name, shareUrl',
+  );
   const gateIdx = indexSrc.indexOf('if (!slice3Binders.support.verdict.supported)');
   const sabIdx = indexSrc.indexOf('createInputSab()');
   assert.ok(elemIdx >= 0 && mountIdx > elemIdx && gateIdx > mountIdx && sabIdx > gateIdx, 'pre-SAB');
