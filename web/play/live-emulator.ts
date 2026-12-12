@@ -2,6 +2,7 @@ import { WIRE_VERSION } from '../../shared/constants.ts';
 import { decodeInputPacket, encodeInputPacket } from '../../shared/protocol/wire-codec.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
+import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { createAudioGraph } from './audio-graph.ts';
@@ -57,6 +58,7 @@ export interface LiveEmulatorHandle {
   getAudioTrack(): MediaStreamTrack | null;
   hasRom(): boolean;
   getAutoDelayFrames(): number;
+  getTouchSink?(): VgpInputSink;
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
   sampleRenderHash?(): Promise<number>;
   dispose(): void;
@@ -467,6 +469,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getAudioTrack,
     hasRom: (): boolean => session.getRom() !== null,
     getAutoDelayFrames,
+    getTouchSink: () => ({
+      setTouchButton: controls.setTouchButton,
+      setTouchStick: controls.setTouchStick,
+      setTouchCStick: controls.setTouchCStick,
+      clearLatches: controls.clearTouchLatches,
+    }),
     queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null> {
       if (disposed) return Promise.resolve(null);
       if (attemptId !== undefined && session.getEngineAttemptId() !== attemptId) return Promise.resolve(null);
