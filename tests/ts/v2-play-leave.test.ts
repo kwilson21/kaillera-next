@@ -22,6 +22,7 @@ export function mountLiveEmulator(opts) {
   probe.mounts += 1;
   probe.roomIds.push(opts.roomId);
   probe.onReturnToLobby = opts.onReturnToLobby;
+  probe.deferStartMatch = opts.deferStartMatch;
   return {
     applyRoomView() {},
     setAudioMuted() {},
@@ -37,6 +38,7 @@ interface LiveEmulatorProbe {
   /** `dispose()` calls on the handle the bootstrap holds. */
   disposed: number;
   onReturnToLobby?: (() => void) | undefined;
+  deferStartMatch?: ((resume: () => void) => void) | undefined;
 }
 
 type MountPlayV2Dom = (doc: Document, opts: { readonly fetchImpl: typeof fetch }) => Promise<MountedPlayApp | null>;
@@ -113,8 +115,22 @@ class FakeElement {
   }
 }
 
-/** Stands in for `HTMLElement`: `mountPlayV2Dom` only mounts the live emulator on an `instanceof HTMLElement` stage. */
 class FakeHtmlElement extends FakeElement {}
+
+class FakeDialogElement extends EventTarget {
+  open = false;
+  returnValue = '';
+  hidden = true;
+  readonly classList = { toggle: () => false };
+  getAttribute = () => 'title';
+  querySelector = () => null;
+  showModal = (): void => void (this.open = true);
+  close = (val?: string): void => {
+    if (val !== undefined) this.returnValue = val;
+    this.open = false;
+    this.dispatchEvent(new Event('close'));
+  };
+}
 
 const UI_SELECTORS = [
   idSelector(PLAY_IDS.roomDisplay),
@@ -142,9 +158,9 @@ interface FakePage {
   readonly doc: Document;
   readonly leaveBtn: FakeElement;
   readonly errorMsg: FakeElement;
+  readonly consentDialog: FakeDialogElement;
 }
 
-/** A document with every element `queryPlayUiDom` needs; `withStage` adds `#${PLAY_IDS.stage}` (the live emulator container). */
 function fakePage(withStage: boolean): FakePage {
   const byId = new Map<string, FakeElement>(UI_SELECTORS.map((sel) => [sel, new FakeElement()]));
   const leaveBtn = byId.get(idSelector(PLAY_IDS.leaveBtn));
@@ -152,14 +168,22 @@ function fakePage(withStage: boolean): FakePage {
   const stage = withStage ? new FakeHtmlElement() : null;
   const errorMsg = new FakeElement();
   errorMsg.errorCard = new FakeElement();
+  const consentDialog = new FakeDialogElement();
   // SAFETY: the stand-in starts empty and is given exactly the Document members queryPlayUiDom and mountPlayV2Dom read.
   const bare = Object.create(null) satisfies object as Document;
   const doc = Object.assign(bare, {
     querySelector: (selector: string) => byId.get(selector) ?? null,
-    getElementById: (id: string) => (id === PLAY_IDS.stage ? stage : id === PLAY_IDS.errorMsg ? errorMsg : null),
+    getElementById: (id: string) =>
+      id === PLAY_IDS.stage
+        ? stage
+        : id === PLAY_IDS.errorMsg
+          ? errorMsg
+          : id === PLAY_IDS.trainingConsentDialog
+            ? consentDialog
+            : null,
     createElement: () => new FakeElement(),
   });
-  return { doc, leaveBtn, errorMsg };
+  return { doc, leaveBtn, errorMsg, consentDialog };
 }
 
 const SOLO_ROOM = 'LEAVE1';
@@ -170,7 +194,14 @@ const SOLO_ROOM = 'LEAVE1';
  */
 async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>): Promise<void> {
   const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0 };
-  const names = ['knLeaveProbe', 'location', 'HTMLElement', 'addEventListener', 'removeEventListener'];
+  const names = [
+    'knLeaveProbe',
+    'location',
+    'HTMLElement',
+    'HTMLDialogElement',
+    'addEventListener',
+    'removeEventListener',
+  ];
   const caps = ['RTCPeerConnection', 'crossOriginIsolated', 'OffscreenCanvas'];
   for (const name of [...names, ...caps]) assert.equal(Reflect.has(globalThis, name), false, `unexpected ${name}`);
   Reflect.set(globalThis, 'knLeaveProbe', probe);
@@ -181,6 +212,7 @@ async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>
     origin: 'https://example.test',
   });
   Reflect.set(globalThis, 'HTMLElement', FakeHtmlElement);
+  Reflect.set(globalThis, 'HTMLDialogElement', FakeDialogElement);
   Reflect.set(globalThis, 'addEventListener', () => {});
   Reflect.set(globalThis, 'removeEventListener', () => {});
   Reflect.set(globalThis, 'RTCPeerConnection', function () {});
@@ -244,6 +276,14 @@ test('Leave disposes the live emulator exactly once and drops the reference', ()
     try {
       assert.equal(probe.mounts, 1, 'the bootstrap mounted the live emulator on #v2-stage');
       assert.deepEqual(probe.roomIds, [SOLO_ROOM]);
+      assert.equal(typeof probe.deferStartMatch, 'function');
+      let launches = 0;
+      probe.deferStartMatch!(() => void (launches += 1));
+      assert.equal(launches, 0, 'first match launch defers while consent dialog is open');
+      page.consentDialog.close('decline');
+      assert.equal(launches, 1, 'declining consent resumes deferred launch');
+      probe.deferStartMatch!(() => void (launches += 1));
+      assert.equal(launches, 2, 'subsequent launch proceeds immediately once consent notice is recorded');
       assert.equal(probe.disposed, 0, 'nothing is disposed before the user leaves');
 
       page.leaveBtn.click();
@@ -380,6 +420,7 @@ test('Return to Lobby sends end-attempt with active attemptId for host only (nev
       'knLeaveProbe',
       'location',
       'HTMLElement',
+      'HTMLDialogElement',
       'addEventListener',
       'removeEventListener',
       'WebSocket',
@@ -395,6 +436,7 @@ test('Return to Lobby sends end-attempt with active attemptId for host only (nev
       origin: 'https://example.test',
     });
     Reflect.set(globalThis, 'HTMLElement', FakeHtmlElement);
+    Reflect.set(globalThis, 'HTMLDialogElement', FakeDialogElement);
     Reflect.set(globalThis, 'addEventListener', () => {});
     Reflect.set(globalThis, 'removeEventListener', () => {});
     Reflect.set(globalThis, 'WebSocket', FakeWs);

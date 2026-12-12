@@ -221,6 +221,15 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     );
   }
 
+  sampleRenderHash(timeoutMs = 250): Promise<number> {
+    return this.runWorkerRpc(
+      timeoutMs,
+      0,
+      (requestId, generation) => ({ kind: 'sample-render-hash', generation, requestId }),
+      (m) => (m.kind === 'render-hash' ? m.hash : 0),
+    );
+  }
+
   exportResyncSnapshot(
     targetFrame: number,
     ms = 5000,

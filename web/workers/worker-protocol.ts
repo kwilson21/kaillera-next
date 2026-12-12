@@ -74,6 +74,7 @@ export type WasmWorkerInMessage =
       readonly requestId: number;
       readonly departedSlot: number;
     }
+  | { readonly kind: 'sample-render-hash'; readonly generation: number; readonly requestId: number }
   | {
       readonly kind: 'seal-slot';
       readonly generation: number;
@@ -176,4 +177,5 @@ export type WasmWorkerOutMessage =
       readonly snapshotBytes: ArrayBuffer | null;
     } & ResyncRpc)
   | ({ readonly kind: 'resync-snapshot-installed'; readonly frame: number; readonly ok: boolean } & ResyncRpc)
+  | { readonly kind: 'render-hash'; readonly generation: number; readonly requestId: number; readonly hash: number }
   | { readonly kind: 'stopped'; readonly generation: number; readonly contextLost: boolean };
