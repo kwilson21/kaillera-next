@@ -12,7 +12,7 @@ import {
   type VerifyMemberResult,
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
-} from './room-do-storage.ts';
+} from './room-do-types.ts';
 import {
   collectAllSfuSessionIdsFromMids,
   consumeSfuSessionMids,

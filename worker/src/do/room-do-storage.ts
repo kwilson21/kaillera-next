@@ -13,15 +13,21 @@ import type { FinalizedSeal, ResultSettlement, RoomDomain } from '../domain/room
 import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStateLike, DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
-
-export const CF_SESSION_ID_REGEX = /^[A-Za-z0-9_-]{4,128}$/;
+import { CF_SESSION_ID_REGEX, type EvictedSfuSession, type VerifyMemberResult } from './room-do-types.ts';
 
 export {
-  loadPersistedRoomState,
-  persistRoomState,
-  persistSealReportRow,
-  type HydratedRoomState,
-} from './room-do-persistence.ts';
+  CF_SESSION_ID_REGEX,
+  type EvictedSfuSession,
+  type RecordSfuSessionMidsInput,
+  type RecordSfuSessionMidsResult,
+  type RegisterSfuSessionInput,
+  type RegisterSfuSessionResult,
+  type SfuSessionRecord,
+  type VerifyMemberInput,
+  type VerifyMemberResult,
+  type VerifySfuSessionInput,
+  type VerifySfuSessionResult,
+} from './room-do-types.ts';
 
 export const LOBBY_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -121,45 +127,6 @@ export interface UploadScopeResult {
   readonly captureAllowed?: boolean;
 }
 
-export interface VerifyMemberInput {
-  readonly pid?: string;
-  readonly seatGeneration?: number;
-  readonly tokenAttemptId?: number;
-  readonly spectatorPid?: string;
-  readonly forNewSfuSession?: boolean | undefined;
-  readonly forSfuCredentials?: boolean | undefined;
-  readonly forSfuProxy?: boolean | undefined;
-}
-
-export interface VerifyMemberResult {
-  readonly ok: boolean;
-  readonly reason: string | null;
-  readonly role?: 'host' | 'player' | 'spectator';
-  readonly slot?: number;
-  readonly attemptId?: number;
-  readonly pinnedSfuProvider?: SfuProvider | undefined;
-  readonly rateLimited?: boolean | undefined;
-  readonly turnEligible?: boolean | undefined;
-}
-
-export interface EvictedSfuSession {
-  readonly sessionId: string;
-  readonly mids: readonly string[];
-}
-
-export interface RecordSfuSessionMidsInput {
-  readonly sessionId: string;
-  readonly pid: string;
-  readonly slot: number;
-  readonly seatGeneration: number;
-  readonly mids: readonly string[];
-}
-
-export interface RecordSfuSessionMidsResult {
-  readonly ok: boolean;
-  readonly reason?: string | null | undefined;
-}
-
 export interface RoomDOControllerOptions {
   readonly tokenSigningSecret: string;
   readonly sql?: PortableSqlStorage;
@@ -171,44 +138,6 @@ export interface RoomDOControllerOptions {
   readonly onSfuSessionsEvicted?: ((sessions: readonly EvictedSfuSession[]) => void | Promise<void>) | undefined;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
-}
-
-export interface SfuSessionRecord {
-  readonly sessionId: string;
-  readonly slot: number;
-  readonly pid: string;
-  readonly seatGeneration: number;
-  readonly attemptId: number;
-  readonly createdAtMs: number;
-}
-
-export interface RegisterSfuSessionInput {
-  readonly sessionId: string;
-  readonly slot: number;
-  readonly pid: string;
-  readonly seatGeneration: number;
-  readonly attemptId: number;
-}
-
-export interface RegisterSfuSessionResult {
-  readonly ok: boolean;
-  readonly changed: boolean;
-  readonly rateLimited: boolean;
-  readonly reason?: string | null | undefined;
-  readonly evictedSessions?: readonly EvictedSfuSession[] | undefined;
-}
-
-export interface VerifySfuSessionInput {
-  readonly sessionId: string;
-  readonly pid: string;
-  readonly slot: number;
-  readonly seatGeneration: number;
-  readonly remoteSessionIds?: readonly string[] | undefined;
-}
-
-export interface VerifySfuSessionResult {
-  readonly ok: boolean;
-  readonly reason: string | null;
 }
 
 export const AllocateRoomRequestSchema = z

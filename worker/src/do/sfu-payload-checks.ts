@@ -1,5 +1,5 @@
 import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
-import { CF_SESSION_ID_REGEX, type EvictedSfuSession, type SfuSessionRecord } from './room-do-storage.ts';
+import { CF_SESSION_ID_REGEX, type EvictedSfuSession, type SfuSessionRecord } from './room-do-types.ts';
 
 const CF_SCOPED_SESSION_PATH_REGEX =
   /^sessions\/([A-Za-z0-9_-]{4,128})\/(?:datachannels\/(?:new|establish)|tracks\/new|renegotiate)$/;
