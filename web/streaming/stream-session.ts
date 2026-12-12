@@ -127,7 +127,7 @@ export class StreamSession {
 
   syncRoomView(view: RoomView): StreamSyncOutcome {
     if (this.disposed) return { active: false, role: null, attemptId: null, publisherId: null };
-    if (view.mode !== 'streaming' || view.state !== 'playing' || view.attemptId < 1) {
+    if (view.state !== 'playing' || view.attemptId < 1) {
       const endedAttempt = this.activeAttemptId;
       this.clearAttemptState();
       if (endedAttempt !== null) this.opts.onAttemptEnded?.(endedAttempt);
@@ -138,15 +138,26 @@ export class StreamSession {
     const nextPublisherId = nextHostSlot !== null ? (view.seats[nextHostSlot]?.pid ?? null) : null;
     const nextLocalSlot = this.opts.getLocalSlot();
     const mask = seatMaskOf(view);
-    const canGuest =
-      !(this.watchingOverride || this.opts.viewer.isWatchInsteadActive()) &&
-      nextHostSlot !== null &&
+    const isHost = nextHostSlot !== null && nextLocalSlot === nextHostSlot;
+    const inAttempt =
       nextLocalSlot !== null &&
       nextLocalSlot >= 0 &&
       nextLocalSlot < MAX_PLAYERS &&
       (mask & (1 << nextLocalSlot)) !== 0;
-    const nextRole: StreamParticipantRole =
-      nextHostSlot !== null && nextLocalSlot === nextHostSlot ? 'host' : canGuest ? 'stream-guest' : 'watcher';
+    const watchRequested = this.watchingOverride || this.opts.viewer.isWatchInsteadActive();
+    let nextRole: StreamParticipantRole;
+    if (view.mode === 'streaming') {
+      nextRole = isHost ? 'host' : !watchRequested && nextHostSlot !== null && inAttempt ? 'stream-guest' : 'watcher';
+    } else if (isHost) {
+      nextRole = 'host';
+    } else if (!inAttempt || watchRequested) {
+      nextRole = 'watcher';
+    } else {
+      const endedAttempt = this.activeAttemptId;
+      this.clearAttemptState();
+      if (endedAttempt !== null) this.opts.onAttemptEnded?.(endedAttempt);
+      return { active: false, role: null, attemptId: null, publisherId: null };
+    }
 
     if (this.activeAttemptId !== view.attemptId || this.activePublisherId !== nextPublisherId) {
       this.opts.viewer.detach();

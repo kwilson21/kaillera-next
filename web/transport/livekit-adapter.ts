@@ -67,6 +67,11 @@ export interface LiveKitLoader {
 
 export type LoadLiveKitFn = () => Promise<LiveKitLoader>;
 
+interface RemoteTrackWithReceiver {
+  readonly mediaStreamTrack: MediaStreamTrack;
+  readonly receiver?: { playoutDelayHint?: number } | null;
+}
+
 /** Dynamically imports `livekit-client` only when LiveKit is selected (ADR D7, Section 5). */
 export async function loadDefaultLiveKit(sdk?: LiveKitSdkOverride<RoomEvent>): Promise<LiveKitLoader> {
   const lk = sdk ?? (await import('livekit-client'));
@@ -147,8 +152,19 @@ export async function loadDefaultLiveKit(sdk?: LiveKitSdkOverride<RoomEvent>): P
           if (mt) await room.localParticipant.unpublishTrack(mt, false);
         },
         onTrackSubscribed(handler) {
-          const listener = (t: RemoteTrack, _pub: RemoteTrackPublication, p: RemoteParticipant): void =>
+          const listener = (t: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant): void => {
+            try {
+              if (typeof t.setPlayoutDelay === 'function') t.setPlayoutDelay(0);
+              else if ('receiver' in t && typeof t.receiver === 'object' && t.receiver !== null) {
+                // SAFETY: runtime fallback for fake tracks or SDK builds exposing `receiver` without `setPlayoutDelay`.
+                const rx = (t as RemoteTrackWithReceiver).receiver;
+                if (rx) rx.playoutDelayHint = 0;
+              } else if (typeof pub?.track?.setPlayoutDelay === 'function') pub.track.setPlayoutDelay(0);
+            } catch {
+              // Ignore read-only or unsupported receiver playoutDelayHint.
+            }
             handler(t.mediaStreamTrack, p.identity);
+          };
           room.on(lk.RoomEvent.TrackSubscribed, listener);
           return () => void room.off(lk.RoomEvent.TrackSubscribed, listener);
         },
@@ -206,9 +222,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     if (credentials.provider !== 'livekit') {
       throw new Error(`LiveKitAdapter cannot connect to provider "${credentials.provider}"`);
     }
-    if (this.room) {
-      this.teardownRoom();
-    }
+    if (this.room) this.teardownRoom();
 
     const gen = ++this.connectGeneration;
     this.state = 'connecting';
@@ -218,9 +232,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     let room: LiveKitRoomLike | null = null;
     try {
       const loader = await this.loadLiveKit();
-      if (this.connectGeneration !== gen) {
-        return;
-      }
+      if (this.connectGeneration !== gen) return;
 
       room = loader.createRoom();
       this.room = room;
@@ -276,10 +288,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
 
   /** Fires whenever in-flight control bytes settle at or below the low-water mark (`DEFAULT_LOW_WATER_BYTES`). */
   onControlBufferLow(handler: () => void): () => void {
-    this.controlLowHandlers.add(handler);
-    return () => {
-      this.controlLowHandlers.delete(handler);
-    };
+    return (this.controlLowHandlers.add(handler), () => void this.controlLowHandlers.delete(handler));
   }
 
   getState(): SfuConnectionState {
@@ -299,9 +308,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   }
 
   updateRttMs(remoteSlot: number, rttMs: number): void {
-    if (Number.isFinite(rttMs) && rttMs >= 0) {
-      this.rttBySlot.set(remoteSlot, rttMs);
-    }
+    if (Number.isFinite(rttMs) && rttMs >= 0) this.rttBySlot.set(remoteSlot, rttMs);
   }
 
   sendInputs(payload: Uint8Array, _targetSlot?: number): void {
@@ -359,17 +366,10 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
-    this.inputHandlers.add(handler);
-    return () => {
-      this.inputHandlers.delete(handler);
-    };
+    return (this.inputHandlers.add(handler), () => void this.inputHandlers.delete(handler));
   }
-
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
-    this.controlHandlers.add(handler);
-    return () => {
-      this.controlHandlers.delete(handler);
-    };
+    return (this.controlHandlers.add(handler), () => void this.controlHandlers.delete(handler));
   }
 
   switchPath(_path: TransportPath): void {

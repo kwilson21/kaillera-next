@@ -3,6 +3,8 @@ import test from 'node:test';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
+import { createShellBinder } from '../../web/play/shell-binder.ts';
+import { mountStreamingRuntime } from '../../web/play/streaming-runtime.ts';
 import { StreamSession } from '../../web/streaming/stream-session.ts';
 import {
   createStreamViewer,
@@ -163,4 +165,147 @@ test('StreamSession resends unchanged guest input on interval and keeps watchIns
   assert.equal(session.syncRoomView(mkRoomView(2)).role, 'watcher');
   assert.equal(session.sendGuestInput({ ...NEUTRAL_INPUT, buttons: 1 }), false);
   session.dispose();
+});
+
+test('onUnmuteBannerChange syncs ShellBinder unmutePrompt and Rollback/Classic spectators enter playing without ROM', async () => {
+  const env = mkEnv();
+  const bannerChanges: boolean[] = [];
+  const v = createStreamViewer({
+    doc: env.doc,
+    stage: env.stage,
+    onUnmuteBannerChange: (open) => void bannerChanges.push(open),
+  });
+  v.attachStream(mkStream([mkTrack('video'), mkTrack('audio')]));
+  env.mediaEls[0]?.playQueue[0]?.reject(new Error('NotAllowedError'));
+  await flush();
+  assert.deepEqual([bannerChanges, env.banner.hidden], [[true], true]);
+  v.triggerAudioUnmuteGesture();
+  assert.deepEqual(bannerChanges, [true, false]);
+  v.dispose();
+
+  const els = new Map<string, ViewerElementLike>(
+    Object.values(PLAY_IDS).map((id) => [
+      id,
+      { ...mkEl(id), classList: { add: noop, remove: noop, toggle: (_c: string, f?: boolean) => Boolean(f) } },
+    ]),
+  );
+  // SAFETY: fake Document supplies getElementById, createElement, and event listeners for ShellBinder/StreamingRuntime test.
+  const doc = Object.assign(Object.create(null), {
+    getElementById: (id: string) => els.get(id) ?? null,
+    createElement: env.doc.createElement,
+    addEventListener: noop,
+    removeEventListener: noop,
+  }) satisfies object as Document & ViewerDocumentLike;
+  // SAFETY: test fixture supplies the RoomView fields consumed by ShellBinder and StreamingRuntime.
+  const view = {
+    ...mkRoomView(1),
+    roomId: 'RM02',
+    mode: 'rollback',
+    roomOwnerId: 'p0',
+    spectatorCount: 1,
+    sfuPeers: [{ slot: 0, sessionId: 'sfu-host-1' }],
+    seats: [0, 1, 2, 3].map((slot) => ({
+      slot,
+      pid: slot < 3 ? `p${slot}` : null,
+      name: null,
+      seatGeneration: 1,
+      connected: slot < 3,
+      disconnectedAtMs: null,
+      sfuOnlyPreferred: false,
+      romReady: slot < 2,
+      sealedAtFrame: null,
+    })),
+  } as RoomView;
+
+  for (const pid of ['watcher', 'p2'] as const) {
+    let onMedia:
+      | ((ev: { slot: number; sessionId: string; track: StreamTrackLike; stream: RemoteMediaStreamLike }) => void)
+      | null = null;
+    const sb = createShellBinder({ doc, localPid: pid, soloRequested: false, debugUi: false });
+    const rt = mountStreamingRuntime({
+      doc,
+      stage: els.get(PLAY_IDS.stage)!,
+      inputSab: new SharedArrayBuffer(64),
+      sfu: {
+        sendInputs: noop,
+        isConnected: () => true,
+        subscribeRemoteMedia: async () => true,
+        onRemoteMedia: (h) => ((onMedia = h), noop),
+      },
+      getLocalSlot: () => (pid === 'p2' ? 2 : null),
+      getSourceCanvas: () => null,
+      getAudioTrack: () => null,
+      onStatus: noop,
+      onUnmuteBannerChange: (open) => sb.dispatch({ type: 'SET_BANNER', key: 'unmutePrompt', open }),
+      onStreamReady: () => {
+        if (sb.getState().screen === 'lobby') sb.dispatch({ type: 'MATCH_STARTED' });
+        if (sb.getState().screen !== 'playing') sb.dispatch({ type: 'CORE_READY' });
+      },
+    });
+    rt.syncRoomView(view);
+    sb.syncFromRoomView(view, false);
+    assert.equal(sb.getState().screen, 'loading');
+    const st = mkStream([mkTrack('video'), mkTrack('audio')]);
+    onMedia!({ slot: 0, sessionId: 'sfu-host-1', track: st.getTracks()[0]!, stream: st });
+    env.mediaEls.at(-1)?.playQueue[0]?.reject(new Error('NotAllowedError'));
+    await flush();
+    sb.syncFromRoomView(view, false);
+    assert.deepEqual([sb.getState().screen, els.get(PLAY_IDS.unmuteBanner)?.hidden], ['playing', false]);
+    rt.dispose();
+    sb.dispose();
+  }
+  const seated = createShellBinder({ doc, localPid: 'p1', soloRequested: false, debugUi: false });
+  seated.syncFromRoomView(view, false);
+  assert.equal(seated.getState().screen, 'lobby');
+  seated.dispose();
+
+  let onMedia:
+    | ((ev: { slot: number; sessionId: string; track: StreamTrackLike; stream: RemoteMediaStreamLike }) => void)
+    | null = null;
+  const unmuteEvents: boolean[] = [];
+  const sb = createShellBinder({ doc, localPid: 'watcher', soloRequested: false, debugUi: false });
+  const rt = mountStreamingRuntime({
+    doc,
+    stage: els.get(PLAY_IDS.stage)!,
+    inputSab: new SharedArrayBuffer(64),
+    sfu: {
+      sendInputs: noop,
+      isConnected: () => true,
+      subscribeRemoteMedia: async () => true,
+      onRemoteMedia: (h) => ((onMedia = h), noop),
+    },
+    getLocalSlot: () => null,
+    getSourceCanvas: () => null,
+    getAudioTrack: () => null,
+    onStatus: noop,
+    onUnmuteBannerChange: (open) => {
+      unmuteEvents.push(open);
+      sb.dispatch({ type: 'SET_BANNER', key: 'unmutePrompt', open });
+    },
+    onStreamReady: () => {
+      if (sb.getState().screen === 'lobby') sb.dispatch({ type: 'MATCH_STARTED' });
+      if (sb.getState().screen !== 'playing') sb.dispatch({ type: 'CORE_READY' });
+    },
+  });
+  rt.syncRoomView(view);
+  sb.syncFromRoomView(view, false);
+  const aOnly = mkStream([mkTrack('audio')]);
+  onMedia!({ slot: 0, sessionId: 'sfu-host-1', track: aOnly.getTracks()[0]!, stream: aOnly });
+  env.mediaEls.at(-1)?.playQueue[0]?.reject(new Error('NotAllowedError'));
+  await flush();
+  assert.deepEqual(
+    [sb.getState().screen, unmuteEvents, els.get(PLAY_IDS.unmuteBanner)?.hidden],
+    ['loading', [false, true], true],
+  );
+  const vOnly = mkStream([mkTrack('video')]);
+  onMedia!({ slot: 0, sessionId: 'sfu-host-1', track: vOnly.getTracks()[0]!, stream: vOnly });
+  env.mediaEls.at(-1)?.playQueue[0]?.resolve();
+  await flush();
+  sb.syncFromRoomView(view, false);
+  assert.deepEqual(
+    [sb.getState().screen, unmuteEvents, els.get(PLAY_IDS.unmuteBanner)?.hidden],
+    ['playing', [false, true, true], false],
+  );
+  rt.dispose();
+  sb.dispose();
 });

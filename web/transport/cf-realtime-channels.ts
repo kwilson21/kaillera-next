@@ -69,7 +69,13 @@ export interface MinimalPeerConnection {
     init?: { readonly direction?: 'sendonly' | 'recvonly' | 'sendrecv' | 'inactive' },
   ): MinimalRtpTransceiver;
   ontrack?:
-    | ((ev: { readonly track: SfuMediaTrackLike; readonly streams?: readonly SfuRemoteStreamLike[] }) => void)
+    | ((ev: {
+        readonly track: SfuMediaTrackLike;
+        readonly streams?: readonly SfuRemoteStreamLike[];
+        readonly receiver?:
+          | { readonly track?: SfuMediaTrackLike | undefined; playoutDelayHint?: number | undefined }
+          | undefined;
+      }) => void)
     | null;
   setConfiguration?(cfg: RTCConfiguration): void;
   restartIce?(): void;
@@ -173,10 +179,16 @@ export function toRtcIceServers(iceServers: readonly IceServerConfig[]): RTCIceS
 export function createDefaultPeerConnection(iceServers: readonly IceServerConfig[] = []): MinimalPeerConnection {
   const pc = new RTCPeerConnection({ iceServers: toRtcIceServers(iceServers) });
   let onTrackHandler:
-    | ((ev: { readonly track: SfuMediaTrackLike; readonly streams?: readonly SfuRemoteStreamLike[] }) => void)
+    | ((ev: {
+        readonly track: SfuMediaTrackLike;
+        readonly streams?: readonly SfuRemoteStreamLike[];
+        readonly receiver?:
+          | { readonly track?: SfuMediaTrackLike | undefined; playoutDelayHint?: number | undefined }
+          | undefined;
+      }) => void)
     | null = null;
   pc.ontrack = (ev) => {
-    onTrackHandler?.({ track: ev.track, streams: ev.streams });
+    onTrackHandler?.({ track: ev.track, streams: ev.streams, receiver: ev.receiver });
   };
   return {
     get signalingState() {

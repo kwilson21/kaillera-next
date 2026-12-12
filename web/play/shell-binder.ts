@@ -373,9 +373,12 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     if (!preserveHostLobbyMode) {
       next = transitionShell(next, { type: 'SET_MODE', mode: viewMode });
     }
-    const isStreamingReceiver =
-      view.mode === 'streaming' && !(view.matchHostSlot !== null && view.seats[view.matchHostSlot]?.pid === activePid);
-    if (view.state === 'playing' && (ownRomHashed || isStreamingReceiver) && rejectedAttemptId === null) {
+    const isMatchHost = view.matchHostSlot !== null && view.seats[view.matchHostSlot]?.pid === activePid;
+    const inAttempt = view.attemptSlots
+      ? view.attemptSlots.some((slot) => view.seats[slot]?.pid === activePid)
+      : view.seats.some((s) => s.pid === activePid);
+    const isWatchReceiver = role === 'spectator' || !inAttempt || (view.mode === 'streaming' && !isMatchHost);
+    if (view.state === 'playing' && (ownRomHashed || isWatchReceiver) && rejectedAttemptId === null) {
       resetPreview();
       if (next.screen === 'lobby') {
         if (next.role !== 'host') next = transitionShell(next, { type: 'MATCH_STARTED' });

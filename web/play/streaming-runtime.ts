@@ -28,6 +28,7 @@ export interface StreamingRuntimeOptions {
   readonly getAudioTrack: () => MediaStreamTrack | null;
   readonly onStatus: (message: string) => void;
   readonly onStreamReady?: (() => void) | undefined;
+  readonly onUnmuteBannerChange?: ((open: boolean) => void) | undefined;
   readonly requestAnimationFrame?: ((cb: () => void) => number) | undefined;
   readonly cancelAnimationFrame?: ((id: number) => void) | undefined;
   readonly scheduleRetry?: ((onReady: () => void, delayMs: number) => () => void) | undefined;
@@ -150,6 +151,7 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
     stage,
     onStatus: opts.onStatus,
     onWatchInstead: () => binder.watchInstead(),
+    onUnmuteBannerChange: opts.onUnmuteBannerChange,
     isMutedByUser: () => mediaMuted,
   });
   const applyMediaAudio = (): void => {
@@ -166,12 +168,13 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
   const viewer: StreamViewerHandle = {
     ...rawViewer,
     attachStream: (stream) => {
-      rawViewer.attachStream(stream);
-      applyMediaAudio();
       if (stream.getTracks().length > 0) {
         showViewerStage();
         opts.onStreamReady?.();
+        if (rawViewer.needsAudioGesture()) opts.onUnmuteBannerChange?.(true);
       }
+      rawViewer.attachStream(stream);
+      applyMediaAudio();
     },
     attachAudioStream: (stream) => {
       rawViewer.attachAudioStream(stream);
@@ -223,7 +226,7 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
     syncRoomView(view: RoomView): void {
       if (disposed) return;
       binder.syncRoomView(view);
-      if (view.mode !== 'streaming' || view.state !== 'playing') viewerStageActive = false;
+      if (view.state !== 'playing') viewerStageActive = false;
       syncLoop();
     },
     handleTransportState(state: StreamTransportState): void {

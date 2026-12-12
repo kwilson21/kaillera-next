@@ -364,6 +364,7 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
       }
       if (o.role === 'host') {
         resetSub();
+        if (view.mode !== 'streaming' && view.spectatorCount <= 0) return cleanupHostMedia(true);
         return ensureHostStreaming(o.attemptId, o.publisherId, view.matchHostSlot);
       }
       cleanupHostMedia(true);
@@ -377,6 +378,9 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
       const snap = session.getSnapshot();
       if (snap.role !== 'host' || snap.attemptId === null) return;
       if (!canvas) return cleanupHostMedia(true);
+      if (latestView && latestView.mode !== 'streaming' && latestView.spectatorCount <= 0) {
+        return cleanupHostMedia(true);
+      }
       if (capture) await capture.replaceVideoSource(canvas);
       if (!capture || !boundVideoSender) ensureHostStreaming(snap.attemptId, snap.publisherId, snap.hostSlot);
     },
@@ -400,9 +404,11 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
       session.handleTransportState(state);
       if (state === 'connected' && latestView) {
         const snap = session.getSnapshot();
-        if (snap.role === 'host' && snap.attemptId !== null)
-          ensureHostStreaming(snap.attemptId, snap.publisherId, snap.hostSlot);
-        else if (snap.role === 'stream-guest' || snap.role === 'watcher') maybeSubscribeFromView(latestView);
+        if (snap.role === 'host' && snap.attemptId !== null) {
+          if (latestView.mode === 'streaming' || latestView.spectatorCount > 0) {
+            ensureHostStreaming(snap.attemptId, snap.publisherId, snap.hostSlot);
+          }
+        } else if (snap.role === 'stream-guest' || snap.role === 'watcher') maybeSubscribeFromView(latestView);
       }
     },
 

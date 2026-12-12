@@ -72,6 +72,7 @@ export interface StreamViewerOptions {
   readonly onWatchInstead?: () => void;
   readonly onStatus?: (message: string) => void;
   readonly onAutoplayBlocked?: () => void;
+  readonly onUnmuteBannerChange?: ((open: boolean) => void) | undefined;
   readonly isMutedByUser?: (() => boolean) | undefined;
 }
 
@@ -174,11 +175,16 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
 
   const getUnmuteBanner = (): ViewerElementLike | null => doc.getElementById(PLAY_IDS.unmuteBanner);
 
+  const setUnmuteBannerShown = (open: boolean): void => {
+    if (opts.onUnmuteBannerChange) opts.onUnmuteBannerChange(open);
+    else setElementShown(getUnmuteBanner(), open);
+  };
+
   const disarmUnmuteBanner = (): void => {
     unmuteAbort?.abort();
     unmuteAbort = null;
     audioGesturePending = false;
-    setElementShown(getUnmuteBanner(), false);
+    setUnmuteBannerShown(false);
   };
 
   const applyUnmute = (): void => {
@@ -203,7 +209,7 @@ export function createStreamViewer(opts: StreamViewerOptions): StreamViewerHandl
     if (disposed || opts.isMutedByUser?.()) return;
     const banner = getUnmuteBanner();
     audioGesturePending = true;
-    setElementShown(banner, true);
+    setUnmuteBannerShown(true);
     unmuteAbort?.abort();
     const ac = new AbortController();
     unmuteAbort = ac;
