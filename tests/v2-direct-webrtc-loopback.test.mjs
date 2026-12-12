@@ -190,7 +190,14 @@ test(
       );
       for (let t = Date.now() + 3_000; Date.now() < t && (rx0.length === 0 || rx1.length === 0);)
         await new Promise((res) => setTimeout(res, 15));
-      const rtt0 = await c0.pollRtt();
+      let rtt0 = await c0.pollRtt();
+      for (
+        let t = Date.now() + 2_000;
+        Date.now() < t && (typeof rtt0 !== 'number' || !Number.isFinite(rtt0) || rtt0 < 0);
+      ) {
+        await new Promise((res) => setTimeout(res, 25));
+        rtt0 = await c0.pollRtt();
+      }
       const out = {
         sfuOnlyStarted,
         sfuOnlyPcCount,

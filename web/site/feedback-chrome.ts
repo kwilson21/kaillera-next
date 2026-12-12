@@ -34,7 +34,7 @@ import {
   toggleClass,
   writeStorageItem,
   type SafeStorageLike,
-} from './site-chrome.ts';
+} from './site-dom.ts';
 
 const FEEDBACK_SUBMIT_TIMEOUT_MS = 8_000;
 

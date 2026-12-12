@@ -145,7 +145,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
       hostGameName: opts.getHostGameName?.() ?? null,
     });
     if (!cachedSelect) return;
-    cachedSelect.innerHTML = '';
+    cachedSelect.replaceChildren();
     if (metas.length === 0) {
       const opt = doc.createElement('option');
       opt.value = '';
