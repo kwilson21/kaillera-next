@@ -87,12 +87,14 @@ export function mountRomSharingSession(opts: RomSharingSessionOptions): RomShari
     if (disposed || !latestView) return;
     const slot = opts.getSlot?.() ?? -1;
     const isHost = isHostForView(latestView);
+    const isStreaming = latestView.mode === 'streaming';
     romSharing.render({
       isHost,
       isSpectator: slot < 0,
       hasMatchingRom: opts.hasOwnRom?.() ?? false,
       hostHasRom: Boolean(latestView.romSha256 || (isHost && hostRom)),
-      sharingEnabled: isHost ? (romCoordinator?.isSharingEnabled() ?? false) : hostSharingEnabled,
+      sharingEnabled: isStreaming ? false : isHost ? (romCoordinator?.isSharingEnabled() ?? false) : hostSharingEnabled,
+      isStreaming,
       receiver: romCoordinator?.getReceiverState() ?? IDLE,
       stalledForUser,
     });
@@ -240,9 +242,10 @@ export function mountRomSharingSession(opts: RomSharingSessionOptions): RomShari
   const romSharing = bindRomSharingDom({
     doc: opts.doc,
     onSharingToggle: (enabled) => {
-      romCoordinator?.setSharingEnabled(enabled);
-      sendRomOffer(enabled, true);
-      opts.onSharingToggle?.(enabled);
+      const effective = latestView?.mode === 'streaming' ? false : enabled;
+      romCoordinator?.setSharingEnabled(effective);
+      sendRomOffer(effective, true);
+      opts.onSharingToggle?.(effective);
       syncRomUi();
     },
     onAccept: () => {
@@ -309,7 +312,15 @@ export function mountRomSharingSession(opts: RomSharingSessionOptions): RomShari
       const reconnectedSeat = lastSeatConnected === false && seatConnected === true;
       lastSeatConnected = seatConnected;
       romCoordinator?.syncRoomView(view);
-      if (isHostForView(view) && romCoordinator?.isSharingEnabled()) sendRomOffer(true);
+      if (view.mode === 'streaming') {
+        hostSharingEnabled = false;
+        if (romCoordinator?.isSharingEnabled()) {
+          romCoordinator.setSharingEnabled(false);
+          if (isHostForView(view)) sendRomOffer(false, true);
+        }
+      } else if (isHostForView(view) && romCoordinator?.isSharingEnabled()) {
+        sendRomOffer(true);
+      }
       if (reconnectedSeat && !attemptChanged) handleReconnect();
       else syncRomUi();
     },

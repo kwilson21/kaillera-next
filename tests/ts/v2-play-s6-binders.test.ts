@@ -404,7 +404,7 @@ test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #w
   assert.equal(shellBinder.getState().screen, 'error');
   assert.equal(n(PLAY_IDS.errorMsg).hidden, false);
   assert.equal(card?.children[1]?.textContent, 'Room closed by host');
-  assert.deepEqual(links, ['https://kaillera.example/play/play-v2.html?room=RM80&sfu=livekit', '/']);
+  assert.deepEqual(links, ['https://kaillera.example/join?room=RM80&sfu=livekit', '/']);
 
   // Dispose removes #gesture-prompt listeners cleanly.
   shellBinder.dispatch({ type: 'RETURN_TO_LOBBY' });

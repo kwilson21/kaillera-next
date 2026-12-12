@@ -482,7 +482,13 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
 
   binder.syncFromRoomView(viewWithRomReady(false, false), true);
   assert.equal(els.get('v2-match-save-banner')?.hidden, false, 'matchSavePrompt banner survives RoomView sync');
+  assert.deepEqual(computeStartButton(binder.getState()), { enabled: false, label: 'Waiting for ROMs (1/2)' });
+  binder.syncFromRoomView(viewWithRomReady(true, true), true);
   assert.equal(computeStartButton(binder.getState()).enabled, true);
+  binder.syncFromRoomView({ ...viewWithRomReady(true, false), romSharing: true }, true);
+  assert.equal(computeStartButton(binder.getState()).enabled, true, 'romSharing clears Waiting for ROMs in Rollback');
+  binder.syncFromRoomView({ ...viewWithRomReady(true, false, 'lobby', 0, 'streaming'), romSharing: true }, true);
+  assert.equal(binder.getState().romSharing, false, 'romSharing auto-disables in Streaming');
 
   binder.dispatch({ type: 'SET_MODE', mode: 'classic' });
   binder.syncFromRoomView(viewWithRomReady(true, true, 'lobby', 0, 'rollback'), true);

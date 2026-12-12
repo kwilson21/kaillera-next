@@ -1,3 +1,5 @@
+import { KNOWN_ROMS, type KnownRomEntry } from '../../shared/roms/known-roms.ts';
+
 /**
  * Local IndexedDB ROM Library for v2 Play (ADR v3.1 D14).
  * ROM bytes stay strictly local on the player's device (never uploaded to the server).
@@ -25,6 +27,20 @@ export interface LoadedRomRecord extends StoredRomMeta {
 export interface StorageEstimator {
   estimate?: (() => Promise<{ readonly quota?: number | undefined; readonly usage?: number | undefined }>) | undefined;
   persist?: (() => Promise<boolean>) | undefined;
+}
+
+export interface KnownRomMatch {
+  readonly verified: boolean;
+  readonly gameName: string | null;
+  readonly gameId: KnownRomEntry['gameId'] | null;
+}
+
+export function resolveKnownRom(sha256: string): KnownRomMatch {
+  const clean = sha256.trim().toLowerCase().replace(/^s/, '');
+  const entry = KNOWN_ROMS.find((r) => r.sha256 === clean);
+  return entry
+    ? { verified: true, gameName: entry.game, gameId: entry.gameId }
+    : { verified: false, gameName: null, gameId: null };
 }
 
 export interface RomIdbPutReq {
@@ -61,6 +77,8 @@ export interface RomIdbStore {
     readonly sizeBytes: number;
     readonly savedAtMs: number;
     readonly source?: 'local' | 'p2p' | undefined;
+    readonly verified?: boolean | undefined;
+    readonly gameName?: string | null | undefined;
     readonly buffer?: ArrayBuffer | undefined;
   }): RomIdbPutReq;
   delete(key: string): void;
@@ -146,12 +164,15 @@ export async function saveRomToLibrary(
   deps: RomLibraryDeps = {},
 ): Promise<LoadedRomRecord> {
   const sha256 = await sha256RomBytes(bytes);
+  const known = resolveKnownRom(sha256);
   const record: LoadedRomRecord = {
     sha256,
     name: name.slice(0, 120),
     sizeBytes: bytes.byteLength,
     savedAtMs: Date.now(),
     source: 'local',
+    verified: known.verified,
+    gameName: known.gameName,
     bytes,
   };
   const storage = deps.storage === undefined ? globalThis.navigator?.storage : deps.storage;
@@ -191,6 +212,8 @@ export async function saveRomToLibrary(
           sizeBytes: record.sizeBytes,
           savedAtMs: record.savedAtMs,
           source: record.source,
+          verified: record.verified,
+          gameName: record.gameName,
           buffer: copy.buffer,
         });
         tx.oncomplete = () => resolve('saved');
@@ -211,14 +234,15 @@ export async function saveRomToLibrary(
 function projectRomMeta(row: Partial<StoredRomMeta> | null | undefined): StoredRomMeta | null {
   if (!row || typeof row !== 'object') return null;
   if (typeof row.sha256 !== 'string' || typeof row.name !== 'string' || typeof row.sizeBytes !== 'number') return null;
+  const known = resolveKnownRom(row.sha256);
   return {
     sha256: row.sha256,
     name: row.name,
     sizeBytes: row.sizeBytes,
     savedAtMs: typeof row.savedAtMs === 'number' ? row.savedAtMs : 0,
     source: row.source === 'p2p' ? 'p2p' : 'local',
-    verified: row.verified === true,
-    gameName: typeof row.gameName === 'string' ? row.gameName : null,
+    verified: known.verified || row.verified === true,
+    gameName: known.gameName ?? (typeof row.gameName === 'string' ? row.gameName : null),
   };
 }
 
@@ -295,11 +319,14 @@ export async function loadCachedRom(sha256: string, deps: RomLibraryDeps = {}): 
           resolve(null);
           return;
         }
+        const known = resolveKnownRom(shaVal);
         resolve({
           sha256: shaVal,
           name: nameVal,
           sizeBytes: bufVal.byteLength,
           savedAtMs: typeof savedVal === 'number' ? savedVal : 0,
+          verified: known.verified,
+          gameName: known.gameName,
           bytes: new Uint8Array(bufVal),
         });
       };

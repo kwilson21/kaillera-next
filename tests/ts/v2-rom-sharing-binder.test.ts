@@ -258,6 +258,20 @@ describe('Stage 7 rom-sharing-binder DOM contract', () => {
     assert.equal(map.get(PLAY_IDS.optRomSharing)?.disabled, false);
     assert.equal(map.get(PLAY_IDS.romSharingDisclaimer)?.hidden, false);
 
+    // Streaming mode auto-disables #opt-rom-sharing even when host has ROM
+    binder.render({
+      isHost: true,
+      isSpectator: false,
+      hasMatchingRom: true,
+      hostHasRom: true,
+      sharingEnabled: true,
+      isStreaming: true,
+      receiver: IDLE,
+    });
+    assert.equal(map.get(PLAY_IDS.optRomSharing)?.disabled, true);
+    assert.equal(map.get(PLAY_IDS.optRomSharing)?.checked, false);
+    assert.equal(map.get(PLAY_IDS.romSharingDisclaimer)?.hidden, true);
+
     const opt = map.get(PLAY_IDS.optRomSharing)!;
     opt.checked = false;
     opt.dispatchEvent(new Event('change'));

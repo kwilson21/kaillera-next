@@ -1,8 +1,8 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { SfuProviderKind } from '../transport/sfu-adapter.ts';
-import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
+import { shareOrCopyInvite, type ClipboardTarget } from './clipboard.ts';
 import { gameModeToHostMode } from './host-settings.ts';
-import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
+import { buildInviteLinks, navigateToSpectate } from './invite-url.ts';
 import { setShown, type VisibilityTarget } from './dom-visibility.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import {
@@ -111,6 +111,16 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let lastInLobby: boolean | null = null;
   let lastDialog: ShellDialog | null = null;
   let lastIngameRemapOpen = false;
+  let inviteMenuOpen = false;
+
+  const setInviteMenuOpen = (open: boolean): void => {
+    inviteMenuOpen = open;
+    setShown(doc.getElementById(PLAY_IDS.inviteMenu), open);
+    const copyBtn = doc.getElementById(PLAY_IDS.copyLink);
+    if (copyBtn && typeof copyBtn.setAttribute === 'function') {
+      copyBtn.setAttribute('aria-expanded', String(open));
+    }
+  };
 
   const applyAndNotify = (effectiveView: ShellViewModel, authoritativeMode?: ShellMode): void => {
     applyShellView(doc, effectiveView, debugUi);
@@ -137,6 +147,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   };
 
   const render = (authoritativeMode?: ShellMode): void => {
+    if (state.screen !== 'lobby' && inviteMenuOpen) setInviteMenuOpen(false);
     const view = shellView(state);
     if (state.screen === 'lobby' && previewPhase !== 'none') {
       const showingPreview = previewPhase === 'playing';
@@ -210,20 +221,23 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   const copyInvite = (spectate: boolean, closeMore: boolean): void => {
     if (closeMore) dispatch({ type: 'CLOSE_OVERLAY' });
-    const url = tryBuildInviteUrl({
-      origin: opts.origin,
-      roomCode: opts.roomCode,
-      spectate,
-      sfuProvider: opts.sfuProvider,
-    });
-    if (!url) return;
+    else setInviteMenuOpen(false);
+    if (!opts.origin || !opts.roomCode) return;
+    let links: ReturnType<typeof buildInviteLinks>;
+    try {
+      links = buildInviteLinks(opts.origin, opts.roomCode, opts.sfuProvider);
+    } catch {
+      return;
+    }
+    const entry = spectate ? links.watch : links.play;
     const label = spectate ? 'Watch' : 'Play';
-    void copyTextWithDeadline(url, {
+    void shareOrCopyInvite(entry, {
+      doc,
       clipboard: opts.clipboard,
-      onCopied: (copied) => opts.onCopyStatus?.(`${label} invite copied: ${copied}`),
-      onFallback: (fallbackUrl) => {
+      onCopied: () => opts.onCopyStatus?.(`${label} link copied!`),
+      onFallback: (fallbackUrl: string) => {
         dispatch({ type: 'recovery:clipboard-toast' });
-        opts.onCopyStatus?.(`Copy ${label.toLowerCase()} invite link: ${fallbackUrl}`);
+        opts.onCopyStatus?.(`Copy ${label.toLowerCase()} link: ${fallbackUrl}`);
       },
     });
   };
@@ -278,21 +292,26 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   listenClick(PLAY_IDS.toolbarInfo, () => {
     dispatch({ type: 'TOGGLE_OVERLAY', overlay: PLAY_IDS.infoOverlay });
   });
-  listenClick(PLAY_IDS.copyLink, () => copyInvite(false, false));
+  listenClick(PLAY_IDS.copyLink, () => {
+    if (!doc.getElementById(PLAY_IDS.inviteMenu)) {
+      copyInvite(false, false);
+      return;
+    }
+    setInviteMenuOpen(!inviteMenuOpen);
+  });
+  listenClick(PLAY_IDS.invitePlay, () => copyInvite(false, false));
+  listenClick(PLAY_IDS.inviteWatch, () => copyInvite(true, false));
   listenClick(PLAY_IDS.sharePlay, () => copyInvite(false, true));
   listenClick(PLAY_IDS.shareWatch, () => copyInvite(true, true));
 
   if (typeof doc.addEventListener === 'function') {
     const onDocKeyDown = (ev: Event): void => {
-      if ('key' in ev && ev.key === 'Escape' && isMoreOpen()) {
-        dispatch({ type: 'CLOSE_OVERLAY' });
-      }
+      if (!('key' in ev) || ev.key !== 'Escape') return;
+      if (isMoreOpen()) dispatch({ type: 'CLOSE_OVERLAY' });
+      if (inviteMenuOpen) setInviteMenuOpen(false);
     };
     const onDocClick = (ev: Event): void => {
-      if (!isMoreOpen()) return;
       const target = ev.target;
-      const moreBtn = doc.getElementById(PLAY_IDS.toolbarMore);
-      const moreMenu = doc.getElementById(PLAY_IDS.moreDropdown);
       const inTarget = (el: HTMLElement | null): boolean =>
         el !== null &&
         (target === el ||
@@ -300,8 +319,19 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
             target instanceof Node &&
             typeof el.contains === 'function' &&
             el.contains(target)));
-      if (!inTarget(moreBtn) && !inTarget(moreMenu)) {
+      if (
+        isMoreOpen() &&
+        !inTarget(doc.getElementById(PLAY_IDS.toolbarMore)) &&
+        !inTarget(doc.getElementById(PLAY_IDS.moreDropdown))
+      ) {
         dispatch({ type: 'CLOSE_OVERLAY' });
+      }
+      if (
+        inviteMenuOpen &&
+        !inTarget(doc.getElementById(PLAY_IDS.copyLink)) &&
+        !inTarget(doc.getElementById(PLAY_IDS.inviteMenu))
+      ) {
+        setInviteMenuOpen(false);
       }
     };
     doc.addEventListener('keydown', onDocKeyDown);
@@ -312,6 +342,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     });
   }
 
+  setInviteMenuOpen(false);
   render();
 
   const syncFromRoomView = (view: RoomView, ownRomHashed: boolean): void => {
@@ -320,13 +351,9 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     const viewMode: ShellMode = gameModeToHostMode(view.mode);
     const preserveHostLobbyMode = role === 'host' && view.state === 'lobby' && state.screen === 'lobby';
     const connected = view.seats.filter((s) => s.pid !== null && s.connected);
-    // Until Stage 2 wires the peer ROM-ready WS event, room-state leaves every peer `romReady: false`.
-    const anyPeerSignaledRom = connected.some((s) => s.romReady);
-    const readyCount = anyPeerSignaledRom
-      ? connected.filter((s) => s.romReady || (ownRomHashed && s.pid === activePid)).length
-      : ownRomHashed
-        ? connected.length
-        : 0;
+    const readyCount = connected.filter((s) => s.romReady || (ownRomHashed && s.pid === activePid)).length;
+    const romSharing =
+      Boolean(view.romSharing) && view.mode !== 'streaming' && (!preserveHostLobbyMode || state.mode !== 'streaming');
 
     let next = transitionShell(state, { type: 'SET_ROLE', role });
     next = transitionShell(next, {
@@ -334,7 +361,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       playerCount: connected.length,
       readyCount,
       ownRomHashed,
-      romSharing: false,
+      romSharing,
     });
     if (view.state !== 'playing' || (rejectedAttemptId !== null && view.attemptId !== rejectedAttemptId)) {
       rejectedAttemptId = null;

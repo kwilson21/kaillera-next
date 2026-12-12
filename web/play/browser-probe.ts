@@ -1,6 +1,8 @@
 import { evaluateBrowserSupport, type BrowserCapabilities, type BrowserSupportVerdict } from './browser-support.ts';
+import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
+import { setShown } from './dom-visibility.ts';
 import { PLAY_IDS } from './play-ids.ts';
-import { setShown } from './shell-binder.ts';
+import { startShellWait, type ShellWaitHandle } from './shell-waits.ts';
 
 export interface BrowserProbeEnv {
   readonly RTCPeerConnection?: unknown;
@@ -38,6 +40,7 @@ export interface UnsupportedOverlayOptions {
   readonly doc: Document;
   readonly capabilities?: BrowserCapabilities | undefined;
   readonly shareUrl?: string | undefined;
+  readonly clipboard?: ClipboardTarget | null | undefined;
   readonly onCopyLink?: ((url: string) => void) | undefined;
   readonly onWatchInstead?: (() => void) | undefined;
 }
@@ -62,14 +65,30 @@ export function bindUnsupportedBrowserOverlay(opts: UnsupportedOverlayOptions): 
   setShown(root, !verdict.supported);
   setShown(watchBtn, !verdict.supported && verdict.canWatchInstead && Boolean(opts.onWatchInstead));
 
+  let disposed = false;
+  let resetWait: ShellWaitHandle | null = null;
+  const defaultCopyLabel = copyBtn?.textContent || 'Copy link';
+  const showCopyFeedback = (label: string): void => {
+    if (disposed || !copyBtn) return;
+    resetWait?.cancel();
+    copyBtn.textContent = label;
+    resetWait = startShellWait('clipboard-copy', () => {
+      resetWait = null;
+      if (!disposed && copyBtn) copyBtn.textContent = defaultCopyLabel;
+    });
+  };
+
   const shareUrl = opts.shareUrl ?? globalThis.location?.href ?? '';
   const onCopy = (): void => {
     if (opts.onCopyLink) {
       opts.onCopyLink(shareUrl);
       return;
     }
-    void globalThis.navigator?.clipboard?.writeText(shareUrl).catch(() => {
-      // Clipboard API may be unavailable in restricted contexts.
+    void copyTextWithDeadline(shareUrl, {
+      doc,
+      clipboard: opts.clipboard,
+      onCopied: () => showCopyFeedback('Copied!'),
+      onFallback: () => showCopyFeedback('Copy failed'),
     });
   };
   const onWatch = (): void => {
@@ -82,6 +101,9 @@ export function bindUnsupportedBrowserOverlay(opts: UnsupportedOverlayOptions): 
   return {
     verdict,
     dispose(): void {
+      disposed = true;
+      resetWait?.cancel();
+      resetWait = null;
       copyBtn?.removeEventListener('click', onCopy);
       watchBtn?.removeEventListener('click', onWatch);
     },
