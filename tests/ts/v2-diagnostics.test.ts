@@ -304,4 +304,67 @@ describe('Stage 7 diagnostics-v2 monitor, WebGL2 safety & controls', () => {
     mon.dispose();
     policy.dispose();
   });
+
+  it('handles transferred OffscreenCanvas InvalidStateError via 2D fallback and sync/async sampleRenderHash', async () => {
+    const { doc, canvas } = makeDom();
+    canvas.getContext = () => {
+      throw new DOMException('Cannot get context from a transferred canvas', 'InvalidStateError');
+    };
+    const policy = startCapturePolicy({
+      doc,
+      search: '',
+      localStorage: new MemoryStorage(),
+      sessionStorage: new MemoryStorage(),
+      storageEventTarget: null,
+    });
+
+    // 1) Isolated webgl2 try/catch still falls back to healthCtx.drawImage without throwing
+    const monDrawFallback = createDiagnosticsMonitor({ doc, policy });
+    assert.notEqual(monDrawFallback.captureCanvasHash(), 0);
+    monDrawFallback.dispose();
+
+    // 2) Async worker sampleRenderHash detects RENDER-STALL on transferred OffscreenCanvas without overlapping calls
+    let frame = 360;
+    let workerCalls = 0;
+    const logs: string[] = [];
+    const shots: ScreenshotCapture[] = [];
+    const monWorker = createDiagnosticsMonitor({
+      doc,
+      policy,
+      getFrame: () => frame,
+      sampleRenderHash: async () => {
+        workerCalls += 1;
+        return 0x12345678;
+      },
+      onLog: (l) => logs.push(l),
+      onScreenshot: (s) => shots.push(s),
+    });
+
+    assert.equal(monWorker.captureCanvasHash(), 0);
+    monWorker.checkFreeze({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    frame = 540;
+    monWorker.checkFreeze({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      logs.some((l) => l.startsWith('RENDER-STALL') && l.includes('0x12345678')),
+      true,
+    );
+    assert.equal(
+      shots.some((s) => s.reason === 'freeze' && s.frame === 540),
+      true,
+    );
+    assert.equal(workerCalls, 3);
+    monWorker.dispose();
+
+    // 3) Sync worker sampleRenderHash returns hash synchronously via captureCanvasHash
+    const monSync = createDiagnosticsMonitor({
+      doc,
+      policy,
+      sampleRenderHash: () => 0xabcdef01,
+    });
+    assert.equal(monSync.captureCanvasHash(), 0xabcdef01);
+    monSync.dispose();
+    policy.dispose();
+  });
 });

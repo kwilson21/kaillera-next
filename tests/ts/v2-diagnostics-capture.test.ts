@@ -310,4 +310,71 @@ describe('Stage 7 diagnostics-model & capture policy', () => {
       Object.defineProperty(AbortSignal, 'timeout', { value: origTimeout, configurable: true });
     }
   });
+
+  it('aborts in-flight uploadRoomFrame, uploadOgPreview, and artifact PUT immediately when capture policy opts out', async () => {
+    const runMidFlightOptOut = async (
+      kind: 'frame' | 'og' | 'artifact',
+    ): Promise<{ readonly abortedImmediately: boolean; readonly res: Awaited<ReturnType<typeof uploadRoomFrame>> }> => {
+      const { policy } = makePolicy();
+      let abortedImmediately = false;
+      const inFlightPut = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+        await new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal;
+          assert.ok(sig);
+          sig.addEventListener('abort', () => {
+            abortedImmediately = true;
+            reject(sig.reason instanceof Error ? sig.reason : new Error('aborted'));
+          });
+          queueMicrotask(() => policy.setEnabled(false));
+        });
+
+      const res =
+        kind === 'frame'
+          ? await uploadRoomFrame({
+              fetchImpl: inFlightPut,
+              roomId: 'RM09',
+              reconnectToken: 'reconn-9',
+              bytes: new Uint8Array([0xff, 0xd8]),
+              timeoutMs: 60_000,
+              policy,
+            })
+          : kind === 'og'
+            ? await uploadOgPreview({
+                isHost: true,
+                listed: true,
+                hasPassword: false,
+                fetchImpl: inFlightPut,
+                roomId: 'RM09',
+                reconnectToken: 'reconn-9',
+                bytes: new Uint8Array([0xff, 0xd8]),
+                timeoutMs: 60_000,
+                policy,
+              })
+            : await uploadArtifactViaToken({
+                fetchImpl: async (input, init) => {
+                  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+                  if (url === '/api/v2/uploads/token') return tokResp('diagnostics/RM09-1/1/krec.gz');
+                  return inFlightPut(input, init);
+                },
+                roomId: 'RM09',
+                reconnectToken: 'reconn-9',
+                idempotencyKey: 'idem-mid-put-1',
+                contentType: 'application/gzip',
+                bytes: new Uint8Array([1, 2]),
+                hasMismatch: true,
+                anyContributorWithdrawn: false,
+                header: makeKrecHeader('diagnostics'),
+                timeoutMs: 60_000,
+                policy,
+              });
+      policy.dispose();
+      return { abortedImmediately, res };
+    };
+
+    for (const kind of ['frame', 'og', 'artifact'] as const) {
+      const { abortedImmediately, res } = await runMidFlightOptOut(kind);
+      assert.equal(abortedImmediately, true, `${kind} PUT should abort immediately on policy opt-out`);
+      assert.deepEqual([res.uploaded, res.reason], [false, 'capture-opted-out']);
+    }
+  });
 });

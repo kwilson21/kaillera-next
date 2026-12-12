@@ -270,6 +270,29 @@ interface MutableUploadTokenPayload {
   segment?: string;
 }
 
+export type UploadCapturePolicy = Pick<CapturePolicy, 'allowed' | 'revision'> &
+  Partial<Pick<CapturePolicy, 'onChange'>>;
+
+function bindPolicyAbort(
+  policy: UploadCapturePolicy | undefined,
+  startRevision: number | undefined,
+  controller: AbortController,
+) {
+  const stillAllowed = (): boolean => !policy || (policy.allowed() && policy.revision === startRevision);
+  const onPolicyChange = (): void => {
+    if (!stillAllowed() && !controller.signal.aborted) {
+      controller.abort(new DOMException('Capture opted out', 'AbortError'));
+    }
+  };
+  const unsub = policy?.onChange?.(onPolicyChange);
+  return {
+    stillAllowed,
+    detach: (): void => {
+      unsub?.();
+    },
+  };
+}
+
 export interface UploadArtifactViaTokenOptions {
   readonly fetchImpl: typeof fetch;
   readonly roomId: string;
@@ -287,7 +310,7 @@ export interface UploadArtifactViaTokenOptions {
   readonly header: KrecHeader;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly policy?: Pick<CapturePolicy, 'allowed' | 'revision'> | undefined;
+  readonly policy?: UploadCapturePolicy | undefined;
 }
 
 export interface UploadArtifactResult {
@@ -303,11 +326,14 @@ export interface UploadArtifactResult {
  */
 export async function uploadArtifactViaToken(opts: UploadArtifactViaTokenOptions): Promise<UploadArtifactResult> {
   const startRevision = opts.policy?.revision;
-  const stillAllowed = (): boolean => !opts.policy || (opts.policy.allowed() && opts.policy.revision === startRevision);
-  if (!stillAllowed()) return { uploaded: false, objectKey: null, status: null, reason: 'capture-opted-out' };
+  const controller = new AbortController();
+  const guard = bindPolicyAbort(opts.policy, startRevision, controller);
+  if (!guard.stillAllowed()) {
+    guard.detach();
+    return { uploaded: false, objectKey: null, status: null, reason: 'capture-opted-out' };
+  }
 
   const timeoutMs = Math.max(1, opts.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS);
-  const controller = new AbortController();
   const { signal, cleanup } = createBoundedUploadSignal(controller.signal, opts.signal, timeoutMs);
 
   const tokenBody: MutableUploadTokenPayload = {
@@ -339,7 +365,7 @@ export async function uploadArtifactViaToken(opts: UploadArtifactViaTokenOptions
     if (!parsed.success) {
       return { uploaded: false, objectKey: null, status: tokenRes.status, reason: 'invalid-token-response' };
     }
-    if (!stillAllowed()) {
+    if (!guard.stillAllowed()) {
       controller.abort();
       return { uploaded: false, objectKey: parsed.data.objectKey, status: null, reason: 'capture-opted-out' };
     }
@@ -355,6 +381,9 @@ export async function uploadArtifactViaToken(opts: UploadArtifactViaTokenOptions
       body: putBody,
       signal,
     });
+    if (!guard.stillAllowed()) {
+      return { uploaded: false, objectKey: parsed.data.objectKey, status: null, reason: 'capture-opted-out' };
+    }
     return {
       uploaded: putRes.ok,
       objectKey: parsed.data.objectKey,
@@ -366,9 +395,10 @@ export async function uploadArtifactViaToken(opts: UploadArtifactViaTokenOptions
       uploaded: false,
       objectKey: null,
       status: null,
-      reason: err instanceof Error ? err.message : 'upload-error',
+      reason: !guard.stillAllowed() ? 'capture-opted-out' : err instanceof Error ? err.message : 'upload-error',
     };
   } finally {
+    guard.detach();
     cleanup();
   }
 }
@@ -384,7 +414,7 @@ export interface RoomFrameUploadOptions {
   readonly bytes: Uint8Array;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly policy?: Pick<CapturePolicy, 'allowed' | 'revision'> | undefined;
+  readonly policy?: UploadCapturePolicy | undefined;
 }
 
 /**
@@ -392,20 +422,23 @@ export interface RoomFrameUploadOptions {
  * bounded `AbortSignal.timeout`, and capture opt-out revision guards.
  */
 export async function uploadRoomFrame(opts: RoomFrameUploadOptions): Promise<UploadArtifactResult> {
-  const startRevision = opts.policy?.revision;
-  const stillAllowed = (): boolean => !opts.policy || (opts.policy.allowed() && opts.policy.revision === startRevision);
-  if (!stillAllowed()) return { uploaded: false, objectKey: null, status: null, reason: 'capture-opted-out' };
   if (opts.bytes.byteLength === 0) return { uploaded: false, objectKey: null, status: null, reason: 'empty-frame' };
+  const startRevision = opts.policy?.revision;
+  const controller = new AbortController();
+  const guard = bindPolicyAbort(opts.policy, startRevision, controller);
+  if (!guard.stillAllowed()) {
+    guard.detach();
+    return { uploaded: false, objectKey: null, status: null, reason: 'capture-opted-out' };
+  }
 
   const timeoutMs = Math.max(1, opts.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS);
-  const controller = new AbortController();
   const { signal, cleanup } = createBoundedUploadSignal(controller.signal, opts.signal, timeoutMs);
 
   const path = roomFrameUploadPath(opts.roomId);
   const putBody = new Uint8Array(opts.bytes.byteLength);
   putBody.set(opts.bytes);
   try {
-    if (!stillAllowed()) {
+    if (!guard.stillAllowed()) {
       controller.abort();
       return { uploaded: false, objectKey: path, status: null, reason: 'capture-opted-out' };
     }
@@ -418,6 +451,9 @@ export async function uploadRoomFrame(opts: RoomFrameUploadOptions): Promise<Upl
       body: putBody,
       signal,
     });
+    if (!guard.stillAllowed()) {
+      return { uploaded: false, objectKey: null, status: null, reason: 'capture-opted-out' };
+    }
     return {
       uploaded: res.ok,
       objectKey: res.ok ? path : null,
@@ -429,9 +465,10 @@ export async function uploadRoomFrame(opts: RoomFrameUploadOptions): Promise<Upl
       uploaded: false,
       objectKey: null,
       status: null,
-      reason: err instanceof Error ? err.message : 'upload-error',
+      reason: !guard.stillAllowed() ? 'capture-opted-out' : err instanceof Error ? err.message : 'upload-error',
     };
   } finally {
+    guard.detach();
     cleanup();
   }
 }
