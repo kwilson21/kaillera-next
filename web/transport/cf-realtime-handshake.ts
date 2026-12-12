@@ -1,11 +1,17 @@
 import {
-  CfNewDataChannelsResponseSchema,
+  CfDataChannelApiError,
+  CfDataChannelBatchSchema,
   CfNewSessionResponseSchema,
   DEFAULT_LOW_WATER_BYTES,
+  extractAllocatedDataChannels,
+  scheduleRemoteRetry,
+  type CfDataChannelAllocation,
   type DataChannelPayload,
   type MinimalDataChannel,
   type MinimalPeerConnection,
 } from './cf-realtime-channels.ts';
+
+export const LOCAL_DC_RETRY_BACKOFF_MS = [250, 500, 1000] as const;
 
 export interface HandshakeCfSessionParams {
   readonly pc: MinimalPeerConnection;
@@ -15,6 +21,7 @@ export interface HandshakeCfSessionParams {
   readonly role: 'player' | 'watcher';
   readonly signal: AbortSignal;
   readonly isAborted: () => boolean;
+  readonly scheduleRetry?: ((delayMs: number, fn: () => void) => () => void) | undefined;
 }
 
 export interface HandshakeCfSessionResult {
@@ -32,6 +39,35 @@ const ABORTED_RESULT: HandshakeCfSessionResult = {
   inputsDc: null,
   controlDc: null,
 };
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 409 || status === 425 || status === 429 || status >= 500;
+}
+
+function waitRetryDelay(
+  delayMs: number,
+  signal: AbortSignal,
+  scheduleRetry: (delayMs: number, fn: () => void) => () => void,
+): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let cancelTimer = () => {};
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cancelTimer();
+      resolve(false);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    cancelTimer = scheduleRetry(delayMs, () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      resolve(!signal.aborted);
+    });
+  });
+}
 
 /** Runs Cloudflare Realtime session negotiation (`sessions/new` with SDP offer for players, empty POST for watchers). */
 export async function establishCfRealtimeSession(
@@ -82,23 +118,49 @@ export async function establishCfRealtimeSession(
     await p.pc.setRemoteDescription(parsedSession.sessionDescription);
     if (p.isAborted()) return abortWithClose();
 
-    const dcRes = await p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/new`, {
-      method: 'POST',
-      headers: authHeaders,
-      signal: p.signal,
-      body: JSON.stringify({
-        dataChannels: [
-          { location: 'local', dataChannelName: 'inputs' },
-          { location: 'local', dataChannelName: 'control' },
-        ],
-      }),
-    });
-    if (p.isAborted()) return abortWithClose();
-    if (!dcRes.ok) throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
-    const { dataChannels } = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
-    if (p.isAborted()) return abortWithClose();
-    const inputsAlloc = dataChannels.find((ch) => ch.dataChannelName === 'inputs');
-    const controlAlloc = dataChannels.find((ch) => ch.dataChannelName === 'control');
+    const scheduleRetry = p.scheduleRetry ?? scheduleRemoteRetry;
+    let inputsAlloc: CfDataChannelAllocation | undefined;
+    let controlAlloc: CfDataChannelAllocation | undefined;
+    for (let attempt = 0; attempt <= LOCAL_DC_RETRY_BACKOFF_MS.length; attempt += 1) {
+      const requestedChannels: Array<{ location: 'local'; dataChannelName: 'inputs' | 'control' }> = [];
+      if (!inputsAlloc) requestedChannels.push({ location: 'local', dataChannelName: 'inputs' });
+      if (!controlAlloc) requestedChannels.push({ location: 'local', dataChannelName: 'control' });
+
+      const dcRes = await p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/new`, {
+        method: 'POST',
+        headers: authHeaders,
+        signal: p.signal,
+        body: JSON.stringify({ dataChannels: requestedChannels }),
+      });
+      if (p.isAborted()) return abortWithClose();
+      if (!dcRes.ok) {
+        const delayMs = LOCAL_DC_RETRY_BACKOFF_MS[attempt];
+        if (isRetryableHttpStatus(dcRes.status) && delayMs !== undefined) {
+          const ok = await waitRetryDelay(delayMs, p.signal, scheduleRetry);
+          if (!ok || p.isAborted()) return abortWithClose();
+          continue;
+        }
+        throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
+      }
+
+      const rawParsed = CfDataChannelBatchSchema.safeParse(await dcRes.json());
+      if (p.isAborted()) return abortWithClose();
+      if (!rawParsed.success) throw new Error('Cloudflare Realtime DataChannel response had unexpected shape');
+      const parsed = extractAllocatedDataChannels(rawParsed.data);
+      inputsAlloc = parsed.inputs ?? inputsAlloc;
+      controlAlloc = parsed.control ?? controlAlloc;
+      if (inputsAlloc && controlAlloc) break;
+
+      const delayMs = LOCAL_DC_RETRY_BACKOFF_MS[attempt];
+      if (parsed.firstError && delayMs !== undefined) {
+        const ok = await waitRetryDelay(delayMs, p.signal, scheduleRetry);
+        if (!ok || p.isAborted()) return abortWithClose();
+        continue;
+      }
+      throw parsed.firstError
+        ? new CfDataChannelApiError(parsed.firstError.errorCode, parsed.firstError.errorDescription)
+        : new Error('Cloudflare Realtime response omitted required inputs/control DataChannel IDs');
+    }
     if (!inputsAlloc || !controlAlloc) {
       throw new Error('Cloudflare Realtime response omitted required inputs/control DataChannel IDs');
     }

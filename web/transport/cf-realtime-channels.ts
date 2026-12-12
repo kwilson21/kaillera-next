@@ -1,36 +1,31 @@
-import { z } from '../../shared/zod-jitless.ts';
-import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
+import {
+  CfDataChannelApiError,
+  CfDataChannelBatchSchema,
+  CfEstablishResponseSchema,
+  ControlEnvelopeSchema,
+  extractAllocatedDataChannels,
+} from './cf-realtime-schemas.ts';
 import type { IceServerConfig, SfuMediaSenderLike, SfuMediaTrackLike, SfuRemoteStreamLike } from './sfu-adapter.ts';
 
 export { DEFAULT_LOW_WATER_BYTES };
-
-export const CfSessionDescriptionSchema = z
-  .object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1) })
-  .strict();
-
-export const CfNewSessionResponseSchema = z
-  .object({ sessionId: z.string().min(1), sessionDescription: CfSessionDescriptionSchema.optional() })
-  .strict();
-
-export const CfDataChannelAllocationSchema = z
-  .object({
-    location: z.enum(['local', 'remote']),
-    dataChannelName: z.string().min(1),
-    id: z.number().int().min(0).max(65_534),
-    sessionId: z.string().min(1).optional(),
-  })
-  .strict();
-
-export const CfNewDataChannelsResponseSchema = z
-  .object({ dataChannels: z.array(CfDataChannelAllocationSchema).min(2) })
-  .strict();
-
-export const CfEstablishResponseSchema = z.object({ sessionDescription: CfSessionDescriptionSchema }).strict();
-
-export const ControlEnvelopeSchema = z
-  .object({ fromSlot: z.number().int().min(0).max(3), message: ControlMessageSchema })
-  .strict();
+export {
+  CfDataChannelAllocationSchema,
+  CfDataChannelApiError,
+  CfDataChannelBatchSchema,
+  CfDataChannelErrorSchema,
+  CfEstablishResponseSchema,
+  CfNewDataChannelsResponseSchema,
+  CfNewSessionResponseSchema,
+  CfSessionDescriptionSchema,
+  CfTopLevelErrorSchema,
+  ControlEnvelopeSchema,
+  extractAllocatedDataChannels,
+  type CfDataChannelAllocation,
+  type CfDataChannelBatch,
+  type ParsedDataChannelBatch,
+} from './cf-realtime-schemas.ts';
 
 export type DataChannelPayload = string | ArrayBuffer | Uint8Array;
 
@@ -373,12 +368,15 @@ export async function subscribeRemotePeerChannels(
     if (!res.ok) throw new Error(`Cloudflare Realtime remote DataChannel subscribe failed (HTTP ${res.status})`);
     const jsonPromise = res.json();
     jsonPromise.catch(() => {});
-    const parsed = CfNewDataChannelsResponseSchema.parse(await Promise.race([jsonPromise, scope.abortPromise]));
+    const rawParsed = CfDataChannelBatchSchema.safeParse(await Promise.race([jsonPromise, scope.abortPromise]));
     if (!p.shouldContinue()) return null;
-    const inputsAlloc = parsed.dataChannels.find((ch) => ch.dataChannelName === 'inputs');
-    const controlAlloc = parsed.dataChannels.find((ch) => ch.dataChannelName === 'control');
-    if (!inputsAlloc || !controlAlloc)
-      throw new Error('Cloudflare Realtime remote response omitted inputs/control IDs');
+    if (!rawParsed.success) throw new Error('Cloudflare Realtime DataChannel response had unexpected shape');
+    const { inputs: inputsAlloc, control: controlAlloc, firstError } = extractAllocatedDataChannels(rawParsed.data);
+    if (!inputsAlloc || !controlAlloc) {
+      throw firstError
+        ? new CfDataChannelApiError(firstError.errorCode, firstError.errorDescription)
+        : new Error('Cloudflare Realtime remote response omitted inputs/control IDs');
+    }
     const inputsDc = p.pc.createDataChannel(`inputs-p${p.slot}`, {
       negotiated: true,
       id: inputsAlloc.id,

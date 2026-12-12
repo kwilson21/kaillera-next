@@ -165,6 +165,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
           role: credentials.role,
           signal: ac.signal,
           isAborted: () => this.isAbortedConnect(gen),
+          scheduleRetry: this.scheduleRetry,
         },
         (data) => this.handleInputsMessage(data),
         (data) => this.handleControlMessage(data),

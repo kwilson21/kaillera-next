@@ -366,3 +366,248 @@ test('CfRealtimeAdapter recovers via bounded backoff in idle room, triggers onRe
   a3.close();
   assert.equal(cancelCount, beforeCloseCancel + 1);
 });
+
+test('CfRealtimeAdapter retries local datachannels/new errorCode responses (and partial allocations) cleanly via scheduleRetry', async () => {
+  const localRequests: string[][] = [];
+  const retryDelays: number[] = [];
+  const scheduled: Array<() => void> = [];
+  let attempt = 0;
+  const pcHarness = makeMockPcHarness();
+  const baseFetch = makeCfFetch('cf-sess-0', []);
+
+  const adapter = new CfRealtimeAdapter({
+    localSlot: 0,
+    scheduleRetry: (delayMs, fn) => {
+      retryDelays.push(delayMs);
+      scheduled.push(fn);
+      return () => {};
+    },
+    createPeerConnection: () => pcHarness.pc,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/datachannels/new')) {
+        const body = z
+          .object({ dataChannels: z.array(z.object({ location: z.string(), dataChannelName: z.string() })) })
+          .parse(JSON.parse(String(init?.body ?? '{}')));
+        localRequests.push(body.dataChannels.map((ch) => ch.dataChannelName));
+        attempt += 1;
+        if (attempt === 1) {
+          return Response.json({
+            dataChannels: [
+              {
+                location: 'local',
+                dataChannelName: 'inputs',
+                errorCode: 'not_ready',
+                errorDescription: 'SCTP initializing',
+              },
+              {
+                location: 'local',
+                dataChannelName: 'control',
+                errorCode: 'not_ready',
+                errorDescription: 'SCTP initializing',
+              },
+            ],
+          });
+        }
+        if (attempt === 2) {
+          return Response.json({
+            dataChannels: [
+              { location: 'local', dataChannelName: 'inputs', id: 10 },
+              {
+                location: 'local',
+                dataChannelName: 'control',
+                errorCode: 'not_ready',
+                errorDescription: 'control channel pending',
+              },
+            ],
+          });
+        }
+      }
+      return baseFetch(input, init);
+    },
+  });
+
+  const connectPromise = adapter.connect(makeCreds(0));
+  for (let i = 0; i < 20 && scheduled.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(scheduled.length, 1);
+  scheduled.shift()!();
+  for (let i = 0; i < 20 && scheduled.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(scheduled.length, 1);
+  scheduled.shift()!();
+  await connectPromise;
+
+  assert.deepEqual(retryDelays, [250, 500]);
+  assert.deepEqual(localRequests, [['inputs', 'control'], ['inputs', 'control'], ['control']]);
+  assert.equal(adapter.getState(), 'connected');
+  assert.ok(pcHarness.created.some((ch) => ch.label === 'inputs' && ch.init?.id === 10));
+  assert.ok(pcHarness.created.some((ch) => ch.label === 'control'));
+  adapter.close();
+});
+
+test('CfRealtimeAdapter surfaces readable error on exhausted local datachannels/new errors and cancels retry on disconnect', async () => {
+  const retryDelays: number[] = [];
+  const scheduled: Array<() => void> = [];
+  let cancelCount = 0;
+  const pc1 = makeMockPcHarness();
+  const baseFetch = makeCfFetch('cf-sess-0', []);
+
+  const failingAdapter = new CfRealtimeAdapter({
+    localSlot: 0,
+    scheduleRetry: (delayMs, fn) => {
+      retryDelays.push(delayMs);
+      scheduled.push(fn);
+      return () => {};
+    },
+    createPeerConnection: () => pc1.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new')) {
+        return Response.json({
+          dataChannels: [
+            {
+              location: 'local',
+              dataChannelName: 'inputs',
+              errorCode: 'not_ready',
+              errorDescription: 'SCTP initializing',
+            },
+            {
+              location: 'local',
+              dataChannelName: 'control',
+              errorCode: 'not_ready',
+              errorDescription: 'SCTP initializing',
+            },
+          ],
+        });
+      }
+      return baseFetch(input, init);
+    },
+  });
+
+  const failPromise = failingAdapter.connect(makeCreds(0));
+  for (let step = 0; step < 3; step += 1) {
+    for (let i = 0; i < 20 && scheduled.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+    scheduled.shift()!();
+  }
+  try {
+    await failPromise;
+    assert.fail('Expected failPromise to reject');
+  } catch (err) {
+    assert.ok(err instanceof Error);
+    assert.equal(err.message, 'Cloudflare Realtime DataChannel error (not_ready): SCTP initializing');
+    assert.ok(!err.message.includes('invalid_type'));
+  }
+  assert.deepEqual(retryDelays, [250, 500, 1000]);
+
+  const pc2 = makeMockPcHarness();
+  let abortScheduled = false;
+  const abortedAdapter = new CfRealtimeAdapter({
+    localSlot: 0,
+    scheduleRetry: () => {
+      abortScheduled = true;
+      return () => {
+        cancelCount += 1;
+      };
+    },
+    createPeerConnection: () => pc2.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new')) {
+        return Response.json({
+          dataChannels: [{ location: 'local', dataChannelName: 'inputs', errorCode: 'not_ready' }],
+        });
+      }
+      return baseFetch(input, init);
+    },
+  });
+  const abortPromise = abortedAdapter.connect(makeCreds(0));
+  for (let i = 0; i < 20 && !abortScheduled; i += 1) await new Promise((r) => setTimeout(r, 2));
+  abortedAdapter.disconnect();
+  await abortPromise;
+  assert.equal(cancelCount, 1);
+  assert.equal(pc2.created.find((c) => c.label === '_bootstrap')?.dc.closeCount, 1);
+});
+
+test('CfRealtimeAdapter remote datachannels/new errorCode triggers bounded retry recovery and readable exhaustion error', async () => {
+  // 1) Transient remote errorCode recovers on retry.
+  let attempt1 = 0;
+  const delays1: number[] = [];
+  const errors1: string[] = [];
+  const retries1: Array<() => void> = [];
+  const pc1 = makeMockPcHarness();
+  const baseFetch = makeCfFetch('cf-sess-0', []);
+  const a1 = new CfRealtimeAdapter({
+    localSlot: 0,
+    onRemoteSyncError: (m) => errors1.push(m),
+    scheduleRetry: (d, fn) => {
+      delays1.push(d);
+      retries1.push(fn);
+      return () => {};
+    },
+    createPeerConnection: () => pc1.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        attempt1 += 1;
+        if (attempt1 === 1) {
+          return Response.json({
+            dataChannels: [
+              {
+                location: 'remote',
+                sessionId: 'cf-sess-1',
+                dataChannelName: 'inputs',
+                errorCode: 'session_not_ready',
+                errorDescription: 'Remote peer not published',
+              },
+            ],
+          });
+        }
+      }
+      return baseFetch(input, init);
+    },
+  });
+  await a1.connect(makeCreds(0));
+  await a1.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  assert.equal(delays1.length, 1);
+  retries1.shift()!();
+  for (let i = 0; i < 20 && !pc1.created.some((c) => c.label === 'inputs-p1'); i += 1) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.deepEqual([delays1, attempt1, errors1.length], [[250], 2, 0]);
+  a1.close();
+
+  // 2) Exhausted remote errorCode reports readable CfDataChannelApiError message.
+  const errors2: string[] = [];
+  const retries2: Array<() => void> = [];
+  const pc2 = makeMockPcHarness();
+  const a2 = new CfRealtimeAdapter({
+    localSlot: 0,
+    onRemoteSyncError: (m) => errors2.push(m),
+    scheduleRetry: (_d, fn) => {
+      retries2.push(fn);
+      return () => {};
+    },
+    createPeerConnection: () => pc2.pc,
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/datachannels/new') && String(init?.body ?? '').includes('remote')) {
+        return Response.json({
+          dataChannels: [
+            {
+              location: 'remote',
+              sessionId: 'cf-sess-1',
+              dataChannelName: 'inputs',
+              errorCode: 'session_not_ready',
+              errorDescription: 'Remote peer not published',
+            },
+          ],
+        });
+      }
+      return baseFetch(input, init);
+    },
+  });
+  await a2.connect(makeCreds(0));
+  await a2.syncRemotePeers([{ slot: 1, sessionId: 'cf-sess-1' }]);
+  for (let step = 0; step < 4; step += 1) {
+    for (let i = 0; i < 20 && retries2.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+    retries2.shift()!();
+  }
+  for (let i = 0; i < 20 && errors2.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+  assert.deepEqual(errors2, ['Cloudflare Realtime DataChannel error (session_not_ready): Remote peer not published']);
+  a2.close();
+});
