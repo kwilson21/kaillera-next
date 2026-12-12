@@ -138,10 +138,10 @@ function mkHarness(opts?: HarnessOpts) {
       { location: 'local', dataChannelName: 'inputs', id: 1 },
       { location: 'local', dataChannelName: 'control', id: 2 },
     ];
-    if (url.endsWith('/sessions/new')) return Response.json({ sessionId: 'cf-sess-media' });
+    if (url.endsWith('/sessions/new')) {
+      return Response.json({ sessionId: 'cf-sess-media', sessionDescription: { type: 'answer', sdp: 'v=0-est' } });
+    }
     if (url.endsWith('/datachannels/new')) return Response.json({ dataChannels: ch });
-    if (url.endsWith('/datachannels/establish'))
-      return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-est' } });
     if (url.endsWith('/renegotiate'))
       return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-reneg-ans' } });
     if (!url.endsWith('/tracks/new')) return new Response('not found', { status: 404 });

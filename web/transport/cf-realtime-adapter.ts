@@ -1,10 +1,6 @@
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import {
-  CfEstablishResponseSchema,
-  CfNewDataChannelsResponseSchema,
-  CfNewSessionResponseSchema,
-  DEFAULT_LOW_WATER_BYTES,
   DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS,
   MAX_REMOTE_SYNC_RETRIES,
   REMOTE_SYNC_BACKOFF_MS,
@@ -21,6 +17,7 @@ import {
   type MinimalPeerConnection,
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
+import { establishCfRealtimeSession } from './cf-realtime-handshake.ts';
 import { createCfMediaState, type CfMediaRequestBase } from './cf-realtime-media.ts';
 import type {
   IceServerConfig,
@@ -69,11 +66,13 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private readonly media = createCfMediaState();
 
   private state: SfuConnectionState = 'disconnected';
+  private role: 'player' | 'watcher' = 'player';
   private sessionId: string | null = null;
   private baseUrl: string | null = null;
   private authToken: string | null = null;
   private pc: MinimalPeerConnection | null = null;
   private iceServers: readonly IceServerConfig[] = [];
+  private bootstrapDc: MinimalDataChannel | null = null;
   private inputsDc: MinimalDataChannel | null = null;
   private controlDc: MinimalDataChannel | null = null;
   private desiredRemotePeers = new Map<number, string>();
@@ -121,6 +120,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.remoteRetryAttempt = 0;
     if (this.inputsDc) this.inputsDc.onmessage = null;
     if (this.controlDc) [this.controlDc.onbufferedamountlow, this.controlDc.onmessage] = [null, null];
+    this.bootstrapDc?.close();
     this.inputsDc?.close();
     this.controlDc?.close();
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
@@ -128,7 +128,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.inFlightRemote.clear();
     this.media.reset(this.pc);
     this.pc?.close();
-    [this.inputsDc, this.controlDc, this.pc] = [null, null, null];
+    [this.bootstrapDc, this.inputsDc, this.controlDc, this.pc] = [null, null, null, null];
   }
 
   async connect(credentials: SfuSessionCredentials): Promise<void> {
@@ -141,44 +141,13 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     const ac = new AbortController();
     this.connectAbort = ac;
     this.cleanupResources();
+    this.role = credentials.role;
     this.state = 'connecting';
     const baseUrl = credentials.endpointUrl.replace(/\/$/, '');
     this.baseUrl = baseUrl;
     this.authToken = credentials.token;
-    const authHeaders = { Authorization: `Bearer ${credentials.token}`, 'Content-Type': 'application/json' };
 
     try {
-      // Step 1: Allocate Realtime session ID (empty POST).
-      const sessionRes = await this.fetchImpl(`${baseUrl}/sessions/new`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${credentials.token}` },
-        signal: ac.signal,
-      });
-      if (this.isAbortedConnect(gen)) return;
-      if (!sessionRes.ok) throw new Error(`Cloudflare Realtime session creation failed (HTTP ${sessionRes.status})`);
-      const parsedSession = CfNewSessionResponseSchema.parse(await sessionRes.json());
-      if (this.isAbortedConnect(gen)) return;
-      const { sessionId } = parsedSession;
-      this.sessionId = sessionId;
-      const dcRes = await this.fetchImpl(`${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/new`, {
-        method: 'POST',
-        headers: authHeaders,
-        signal: ac.signal,
-        body: JSON.stringify({
-          dataChannels: [
-            { location: 'local', dataChannelName: 'inputs' },
-            { location: 'local', dataChannelName: 'control' },
-          ],
-        }),
-      });
-      if (this.isAbortedConnect(gen)) return;
-      if (!dcRes.ok) throw new Error(`Cloudflare Realtime DataChannel allocation failed (HTTP ${dcRes.status})`);
-      const { dataChannels } = CfNewDataChannelsResponseSchema.parse(await dcRes.json());
-      if (this.isAbortedConnect(gen)) return;
-      const inputsAlloc = dataChannels.find((ch) => ch.dataChannelName === 'inputs');
-      const controlAlloc = dataChannels.find((ch) => ch.dataChannelName === 'control');
-      if (!inputsAlloc || !controlAlloc)
-        throw new Error('Cloudflare Realtime response omitted required inputs/control DataChannel IDs');
       if (this.iceServers.length === 0 && credentials.iceServers) this.iceServers = credentials.iceServers;
       const pc = this.createPeerConnection(
         this.iceServers.length > 0 ? this.iceServers : (credentials.iceServers ?? []),
@@ -187,42 +156,32 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       pc.ontrack = (ev) => {
         if (!this.isAbortedConnect(gen) && this.pc === pc) this.media.emitTrack(ev);
       };
-      this.inputsDc = pc.createDataChannel('inputs', {
-        negotiated: true,
-        id: inputsAlloc.id,
-        ordered: false,
-        maxRetransmits: 0,
-      });
-      this.inputsDc.binaryType = 'arraybuffer';
-      this.inputsDc.onmessage = (ev) => this.handleInputsMessage(ev.data);
-
-      this.controlDc = pc.createDataChannel('control', { negotiated: true, id: controlAlloc.id, ordered: true });
-      this.controlDc.bufferedAmountLowThreshold = DEFAULT_LOW_WATER_BYTES;
-      this.controlDc.onbufferedamountlow = () => Array.from(this.controlLowHandlers).forEach((h) => h());
-      this.controlDc.onmessage = (ev) => this.handleControlMessage(ev.data);
-
-      const offer = await pc.createOffer();
-      if (this.isAbortedConnect(gen)) return this.cleanupResources();
-      await pc.setLocalDescription(offer);
-      if (this.isAbortedConnect(gen)) return this.cleanupResources();
-
-      const establishRes = await this.fetchImpl(
-        `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/datachannels/establish`,
+      const res = await establishCfRealtimeSession(
         {
-          method: 'POST',
-          headers: authHeaders,
+          pc,
+          fetchImpl: this.fetchImpl,
+          baseUrl,
+          token: credentials.token,
+          role: credentials.role,
           signal: ac.signal,
-          body: JSON.stringify({ sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' } }),
+          isAborted: () => this.isAbortedConnect(gen),
         },
+        (data) => this.handleInputsMessage(data),
+        (data) => this.handleControlMessage(data),
+        () => Array.from(this.controlLowHandlers).forEach((h) => h()),
       );
-      if (this.isAbortedConnect(gen)) return this.cleanupResources();
-      if (!establishRes.ok) throw new Error(`Cloudflare Realtime establish failed (HTTP ${establishRes.status})`);
-      const established = CfEstablishResponseSchema.parse(await establishRes.json());
-      if (this.isAbortedConnect(gen)) return this.cleanupResources();
-      await pc.setRemoteDescription(established.sessionDescription);
-      if (this.isAbortedConnect(gen)) return this.cleanupResources();
+      if (res.aborted || this.isAbortedConnect(gen)) {
+        res.bootstrapDc?.close();
+        res.inputsDc?.close();
+        res.controlDc?.close();
+        return this.cleanupResources();
+      }
+      this.sessionId = res.sessionId;
+      this.bootstrapDc = res.bootstrapDc;
+      this.inputsDc = res.inputsDc;
+      this.controlDc = res.controlDc;
       this.state = 'connected';
-      if (this.desiredRemotePeers.size > 0) await this.syncDesiredRemotePeers();
+      if (this.role === 'player' && this.desiredRemotePeers.size > 0) await this.syncDesiredRemotePeers();
     } catch (err) {
       if (this.connectGeneration === gen) {
         this.cleanupResources();
@@ -233,6 +192,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   async syncRemotePeers(peers: readonly SfuRemotePeer[]): Promise<void> {
+    if (this.role === 'watcher') return;
     const next = new Map<number, string>();
     for (const peer of peers)
       if (peer.slot !== this.localSlot && peer.sessionId !== this.sessionId) next.set(peer.slot, peer.sessionId);
@@ -253,7 +213,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   private async syncDesiredRemotePeers(): Promise<void> {
-    if (this.state !== 'connected' || !this.pc || !this.sessionId || !this.baseUrl || !this.authToken) return;
+    if (
+      this.role === 'watcher' ||
+      this.state !== 'connected' ||
+      !this.pc ||
+      !this.sessionId ||
+      !this.baseUrl ||
+      !this.authToken
+    )
+      return;
     const { connectGeneration: gen, pc, sessionId: localSessionId, baseUrl, authToken: token } = this;
     let lastErrorMsg: string | null = null;
     const tasks: Promise<void>[] = [];

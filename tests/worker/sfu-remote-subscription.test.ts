@@ -508,8 +508,12 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     }
     assert.equal(env.calls.length, 0);
 
-    // Spectator write/publish paths are blocked with 403 and 0 upstream calls.
+    // Advance past 2s session replace cooldown from spectator session allocation before probing sessions/new SDP guard.
+    env.clock.ms += 2_500;
+
+    // Spectator write/publish paths are blocked with 403 and 0 upstream calls (including SDP offer on /sessions/new).
     for (const [subpath, body] of [
+      ['sessions/new', { sessionDescription: { type: 'offer', sdp: 'v=0' } }],
       [
         `sessions/${specSessJson.sessionId}/datachannels/new`,
         { dataChannels: [{ location: 'local', dataChannelName: 'inputs' }] },

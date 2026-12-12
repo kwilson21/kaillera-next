@@ -169,8 +169,12 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
           rawCreds.iceServersTtlSec,
         );
         const creds =
-          rawCreds.provider === 'cloudflare-realtime' && reconnectToken
-            ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
+          rawCreds.provider === 'cloudflare-realtime'
+            ? {
+                ...rawCreds,
+                endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`,
+                token: reconnectToken ?? rawCreds.token,
+              }
             : rawCreds;
         const connected = await opts.transport.attachAndConnect(
           assignedSlot,

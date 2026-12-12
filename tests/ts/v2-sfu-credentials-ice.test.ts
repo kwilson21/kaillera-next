@@ -101,7 +101,9 @@ function makeCfControlHarness(opts?: {
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/sessions/new')) return Response.json({ sessionId: 'cf-sess-ice' });
+    if (url.endsWith('/sessions/new')) {
+      return Response.json({ sessionId: 'cf-sess-ice', sessionDescription: { type: 'answer', sdp: 'v=0-answer' } });
+    }
     if (url.endsWith('/datachannels/new')) {
       return Response.json({
         dataChannels: [
@@ -109,9 +111,6 @@ function makeCfControlHarness(opts?: {
           { location: 'local', dataChannelName: 'control', id: 11 },
         ],
       });
-    }
-    if (url.endsWith('/datachannels/establish')) {
-      return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-answer' } });
     }
     if (url.endsWith('/renegotiate')) {
       renegotiateRequests.push({ url, method: init?.method, body: String(init?.body ?? '') });

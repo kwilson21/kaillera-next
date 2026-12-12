@@ -483,4 +483,8 @@ export async function mountPlayV2Dom(
   };
 }
 
-if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', () => void mountPlayV2Dom(document));
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', () => void mountPlayV2Dom(document));
+  else void mountPlayV2Dom(document);
+}
