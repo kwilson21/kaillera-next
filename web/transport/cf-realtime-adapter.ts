@@ -435,7 +435,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       authToken,
       timeoutMs: this.subscribeTimeoutMs,
       signal: this.connectAbort?.signal,
-      isAborted: () => this.isAbortedConnect(g) || this.pc !== pc,
+      isAborted: () =>
+        this.isAbortedConnect(g) || this.pc !== pc || this.sessionId !== sessionId || pc.signalingState === 'closed',
     };
   }
   publishMediaTracks(tracks: readonly SfuMediaTrackLike[]): Promise<readonly SfuPublishedTrack[]> {

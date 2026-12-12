@@ -120,14 +120,17 @@ async function sendLocalAnswer(
   s: TimedScope,
   recvOnly: boolean,
   publishedMids?: ReadonlySet<string>,
+  isSuperseded?: () => boolean,
 ): Promise<boolean> {
   if (!p.pc.createAnswer) throw new Error('PeerConnection does not support createAnswer');
+  const isDone = () => p.isAborted() || Boolean(isSuperseded?.()) || p.pc.signalingState === 'closed';
   const raw = await race(p.pc.createAnswer(), s);
-  if (p.isAborted()) return false;
+  if (isDone()) return false;
   const sdp = recvOnly ? ensureRecvOnlySdp(raw.sdp ?? '', publishedMids) : (raw.sdp ?? '');
   await race(p.pc.setLocalDescription({ type: 'answer', sdp }), s);
+  if (isDone()) return false;
   await putReneg(p, 'answer', sdp, s);
-  return !p.isAborted();
+  return !isDone();
 }
 
 export interface CfTrackedTransceiver {
@@ -149,7 +152,7 @@ export async function publishCfMediaTracks(
   });
   const created: MinimalRtpTransceiver[] = [];
   const stopSync = () => created.forEach((tx) => tx.stop?.());
-  const isDone = () => p.isAborted() || Boolean(p.isSuperseded?.());
+  const isDone = () => p.isAborted() || Boolean(p.isSuperseded?.()) || p.pc.signalingState === 'closed';
   const stopSuperseded = () => unpublishCfMediaTracks(created, p).catch(() => {});
   const s = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime publishMediaTracks');
   try {
@@ -223,7 +226,7 @@ export async function subscribeCfRemoteMedia(
     typeof hooksOrBind === 'function' ? { onBindPublisher: hooksOrBind } : hooksOrBind;
   if (trackNames.length === 0 || p.isAborted()) return false;
   if (!p.pc.createAnswer) throw new Error('PeerConnection does not support createAnswer');
-  const isDone = () => p.isAborted() || Boolean(hooks.isSuperseded?.());
+  const isDone = () => p.isAborted() || Boolean(hooks.isSuperseded?.()) || p.pc.signalingState === 'closed';
   const runSdp = hooks.runSdpOp ?? (<T>(fn: () => Promise<T>) => fn());
   const s = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime subscribeRemoteMedia');
   try {
@@ -239,10 +242,12 @@ export async function subscribeCfRemoteMedia(
     }
     const offerDesc = parsed.sessionDescription;
     return await runSdp(async () => {
-      if (isDone()) return false;
+      if (s.isTimedOut()) throw new Error(`Cloudflare Realtime subscribeRemoteMedia timed out after ${s.deadlineMs}ms`);
+      if (isDone() || p.signal?.aborted) return false;
       hooks.onBindPublisher({ slot: publisherSlot, sessionId: publisherSessionId });
       await race(p.pc.setRemoteDescription(offerDesc), s);
-      const ok = !isDone() && (await sendLocalAnswer(p, s, true, hooks.getPublishedMids?.()));
+      if (isDone()) return (hooks.onBindPublisher(null), false);
+      const ok = !isDone() && (await sendLocalAnswer(p, s, true, hooks.getPublishedMids?.(), hooks.isSuperseded));
       if (!ok) hooks.onBindPublisher(null);
       return ok;
     });

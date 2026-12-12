@@ -92,20 +92,17 @@ static bool restore_ring_slot(kn_rb_engine_t *eng, int32_t frame) {
   return true;
 }
 
-bool kn_rb_init(
-    kn_rb_engine_t *eng,
-    kn_core_vtbl_t core,
-    uint32_t attempt_id,
-    int local_slot,
-    int num_players,
-    int delay_frames,
-    const char *rom_sha256,
-    bool allow_raw_live_reads) {
+static bool kn_rb_init_internal(
+    kn_rb_engine_t *eng, kn_core_vtbl_t core, uint32_t attempt_id, int local_slot, int num_players,
+    int delay_frames, const char *rom_sha256, bool allow_raw_live_reads, bool streaming_host) {
   if (!eng || core.abi_version != KN_CORE_ABI_VERSION) return false;
   if (num_players < 1 || num_players > KN_MAX_PLAYERS) return false;
   if (local_slot < 0 || local_slot >= num_players) return false;
   if (num_players == 1 && delay_frames != KN_SOLO_DELAY) return false;
-  if (num_players > 1 && (delay_frames < KN_MIN_DELAY || delay_frames > KN_MAX_DELAY)) return false;
+  if (num_players > 1) {
+    int min_delay = streaming_host ? 0 : KN_MIN_DELAY;
+    if (delay_frames < min_delay || delay_frames > KN_MAX_DELAY) return false;
+  }
 
   memset(eng, 0, sizeof(*eng));
   eng->core = core;
@@ -113,6 +110,7 @@ bool kn_rb_init(
   eng->local_slot = local_slot;
   eng->num_players = num_players;
   eng->delay_frames = delay_frames;
+  eng->streaming_host = streaming_host;
   eng->current_frame = 0;
   eng->pending_rollback_frame = -1;
   eng->edge_stall_max_ticks = KN_EDGE_STALL_MAX_TICKS;
@@ -178,6 +176,20 @@ bool kn_rb_init(
   return save_ring_slot(eng, 0);
 }
 
+bool kn_rb_init(
+    kn_rb_engine_t *eng, kn_core_vtbl_t core, uint32_t attempt_id, int local_slot,
+    int num_players, int delay_frames, const char *rom_sha256, bool allow_raw_live_reads) {
+  return kn_rb_init_internal(
+      eng, core, attempt_id, local_slot, num_players, delay_frames, rom_sha256, allow_raw_live_reads, false);
+}
+
+bool kn_rb_init_streaming(
+    kn_rb_engine_t *eng, kn_core_vtbl_t core, uint32_t attempt_id, int local_slot,
+    int num_players, int delay_frames, const char *rom_sha256, bool allow_raw_live_reads) {
+  return kn_rb_init_internal(
+      eng, core, attempt_id, local_slot, num_players, delay_frames, rom_sha256, allow_raw_live_reads, true);
+}
+
 void kn_rb_destroy(kn_rb_engine_t *eng) {
   if (!eng) return;
   kn_neural_predictor_clear_active(&eng->neural_predictor);
@@ -228,7 +240,8 @@ int kn_rb_feed_input(kn_rb_engine_t *eng, int slot, int32_t frame, kn_input_t in
   advance_contiguous(eng, slot);
 
   if (frame < eng->current_frame && eng->applied_frame_tag[idx] == frame) {
-    if (!kn_inputs_equal(eng->applied_inputs[slot][idx], input)) {
+    bool can_rollback = !eng->streaming_host || frame >= eng->current_frame - (KN_RING_SLOTS - 1);
+    if (can_rollback && !kn_inputs_equal(eng->applied_inputs[slot][idx], input)) {
       eng->mispredict_count += 1;
       if (eng->pending_rollback_frame < 0 || frame < eng->pending_rollback_frame) {
         eng->pending_rollback_frame = frame;
@@ -386,7 +399,7 @@ int kn_rb_step(kn_rb_engine_t *eng, kn_input_t local_input) {
   }
 
   /* 2. Enforce 7-frame rollback edge stall with bounded recovery deadline before overwriting ring. */
-  if (eng->num_players > 1) {
+  if (eng->num_players > 1 && !eng->streaming_host) {
     int32_t confirmed = compute_confirmed_frame(eng);
     if (eng->current_frame - confirmed > KN_EDGE_STALL_DEPTH) {
       eng->edge_stall_ticks += 1u;
@@ -409,12 +422,7 @@ const kn_page_checkpoint_t *kn_rb_sample_confirmed_hash(kn_rb_engine_t *eng, int
   const kn_ring_slot_t *slot = &eng->ring[(uint32_t)confirmed_frame % KN_RING_SLOTS];
   if (slot->frame != confirmed_frame) return NULL;
   return kn_page_hash_sample(
-      &eng->page_hashes,
-      confirmed_frame,
-      slot->rdram_copy,
-      eng->rdram_size,
-      slot->cpu_copy,
-      slot->cpu_size);
+      &eng->page_hashes, confirmed_frame, slot->rdram_copy, eng->rdram_size, slot->cpu_copy, slot->cpu_size);
 }
 
 bool kn_rb_seek_ring_frame(kn_rb_engine_t *eng, int32_t target_frame) {
@@ -473,10 +481,9 @@ bool kn_rb_seal_slot(kn_rb_engine_t *eng, int slot, int32_t seal_frame) {
   if (eng->last_real_frame[slot] >= seal_frame || eng->neural_predictor.last_frame[slot] >= seal_frame) {
     recompute_slot_history(eng, slot, seal_frame);
   }
-  if (eng->highest_contiguous[slot] >= seal_frame) {
-    eng->highest_contiguous[slot] = seal_frame - 1;
-  }
-  for (int32_t f = seal_frame; f < eng->current_frame; f += 1) {
+  if (eng->highest_contiguous[slot] >= seal_frame) eng->highest_contiguous[slot] = seal_frame - 1;
+  int32_t min_f = eng->streaming_host ? eng->current_frame - (KN_RING_SLOTS - 1) : 0;
+  for (int32_t f = seal_frame > min_f ? seal_frame : min_f; f < eng->current_frame; f += 1) {
     int idx = f % KN_INPUT_RING_SIZE;
     if (eng->applied_frame_tag[idx] == f &&
         !kn_inputs_equal(eng->applied_inputs[slot][idx], KN_NEUTRAL_INPUT)) {
