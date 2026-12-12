@@ -3,7 +3,7 @@ import type { GameMode, SfuProvider } from '../../../shared/protocol/room-schema
 import { RoomDomain } from '../domain/room-state.ts';
 import type { SealCollection } from '../domain/seal-frame.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
-import type { SfuSessionRecord } from './room-do-storage.ts';
+import type { SfuSessionRecord } from './room-do-types.ts';
 import { loadSfuSessionMidsSql, loadSfuSessionsSql } from './room-sfu-sessions.ts';
 
 export interface HydratedRoomState {

@@ -24,13 +24,12 @@ import {
   seedActiveSealBroadcasts,
   validateJoinReconnectToken,
 } from './room-do-http.ts';
+import { createRoomDO, type RoomDoEnv } from './room-do-binding.ts';
+import { loadPersistedRoomState, persistRoomState, persistSealReportRow } from './room-do-persistence.ts';
 import {
   LOBBY_HEARTBEAT_INTERVAL_MS,
   RoomAlreadyExistsError,
   computeNextRoomAlarmMs,
-  loadPersistedRoomState,
-  persistRoomState,
-  persistSealReportRow,
   type AllocateRoomInput,
   type LobbyPublisher,
   type RecordSfuSessionMidsInput,
@@ -495,4 +494,6 @@ export class RoomDOController {
   }
 }
 
-export { RoomDO, type RoomDoEnv } from './room-do-binding.ts';
+export type { RoomDoEnv };
+export const RoomDO = createRoomDO((opts) => new RoomDOController(opts));
+export type RoomDO = InstanceType<typeof RoomDO>;
