@@ -1333,12 +1333,13 @@ test('3P mixed-peer stall: P1 active and P2 silent causes stall-timeout naming w
   }
 });
 
-test('paused EngineDriver drops feedRemote until resumed', () => {
-  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
-  rig.driver.pause();
-  rig.driver.feedRemote(1, 2, peerInput(1, 2));
-  assert.equal(rig.driver.getHighestContiguous(1), 1);
-  rig.driver.resume();
-  rig.driver.feedRemote(1, 2, peerInput(1, 2));
-  assert.equal(rig.driver.getHighestContiguous(1), 2);
+test('paused EngineDriver drops feedRemote and resetResyncBaseline preserves sealed pre-seal tail', () => {
+  const r = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  void [r.driver.pause(), r.driver.feedRemote(1, 2, peerInput(1, 2))];
+  assert.equal(r.driver.getHighestContiguous(1), 1);
+  r.driver.resume();
+  for (const f of [2, 3, 4]) r.driver.feedRemote(1, f, peerInput(1, f));
+  void [r.driver.applySealFrame(1, 6), (r.engine.feedLog.length = 0), r.driver.resetResyncBaseline(1)];
+  const logs = r.engine.feedLog.filter((x) => x.slot === 1).map((x) => x.frame);
+  assert.deepEqual([logs, r.engine.sealSlot(1, 7)], [[3, 4], -2]);
 });

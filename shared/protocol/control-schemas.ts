@@ -139,36 +139,26 @@ export const ControlManualResyncRequestSchema = z
   .strict();
 
 const R = { attemptId: AttemptIdSchema, resyncId: z.string().min(1).max(64) };
-const RB = { type: z.literal('resync-offer'), ...R, hostSlot: SlotSchema, targetSlot: SlotSchema };
+const RF = { ...R, targetFrame: FrameSchema };
+const RB = { type: z.literal('resync-offer'), ...RF, hostSlot: SlotSchema, targetSlot: SlotSchema };
 export const ControlResyncPauseSchema = z
-  .object({
-    type: z.literal('resync-pause'),
-    ...R,
-    hostSlot: SlotSchema,
-    targetFrame: FrameSchema,
-    reason: z.enum(['manual', 'auto']),
-  })
+  .object({ type: z.literal('resync-pause'), ...RF, hostSlot: SlotSchema, reason: z.enum(['manual', 'auto']) })
   .strict();
-
 export const ControlResyncOfferSchema = z
   .object({
     ...RB,
-    targetFrame: FrameSchema,
     transferId: z.string().min(1).max(64),
     totalBytes: z.number().int().min(1).max(33_554_432),
     sha256: Sha256HexSchema,
   })
   .strict();
-
 export const ControlResyncReadySchema = z
   .object({ type: z.literal('resync-ready'), ...R, slot: SlotSchema, ok: z.boolean() })
   .strict();
-
 export const ControlResyncResumeSchema = z
   .object({
     type: z.literal('resync-resume'),
-    ...R,
-    targetFrame: FrameSchema,
+    ...RF,
     ok: z.boolean().optional(),
     resyncGen: z.number().int().min(0).max(3).optional(),
   })

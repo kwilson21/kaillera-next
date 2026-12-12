@@ -184,6 +184,12 @@ export class EngineDriver {
     this.recent.length = 0;
     this.lastVacantFed = snapshotFrame + this.attempt.delayFrames - 1;
     this.tracker.resetResyncBaseline(snapshotFrame, this.attempt.delayFrames);
+    for (const s of this.remoteSlots) {
+      const seal = this.tracker.getSealFrame(s);
+      if (seal < 0) continue;
+      for (const [f, inp] of this.tracker.exportPreSealTail(s, this.lastVacantFed + 1)) this.bridge.feed(s, f, inp);
+      this.bridge.sealSlot?.(s, seal);
+    }
     this.clearStall();
     this.fpsWindowStartMs = this.nextTickMs = this.host.nowMs();
     this.fpsWindowFrames = 0;

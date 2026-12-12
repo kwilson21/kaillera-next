@@ -216,18 +216,14 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     driver?.pause();
     cancelTimer();
     const { generation, requestId } = msg;
-    const tx = (frame: number, snapshotBytes: ArrayBuffer | null): void => {
-      const m = { kind: 'resync-snapshot-exported' as const, generation, requestId, frame, snapshotBytes };
-      if (snapshotBytes) scope.postMessage(m, [snapshotBytes]);
-      else post(m);
-    };
     const [d, c] = [driver, core];
     const target = d && msg.targetFrame >= 0 ? msg.targetFrame : (d?.getConfirmedFrame() ?? -1);
     const bytes = c && d ? ((target >= 0 ? c.exportSnapshot(target) : null) ?? c.exportSnapshot(-1)) : null;
-    if (!bytes || bytes.byteLength < 12) return tx(-1, null);
-    const ab = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(ab).set(bytes);
-    tx(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true), ab);
+    if (!bytes || bytes.byteLength < 12)
+      return post({ kind: 'resync-snapshot-exported', generation, requestId, frame: -1, snapshotBytes: null });
+    const ab = bytes.slice().buffer;
+    const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true);
+    scope.postMessage({ kind: 'resync-snapshot-exported', generation, requestId, frame, snapshotBytes: ab }, [ab]);
   } else if (msg.kind === 'install-resync-snapshot') {
     driver?.pause();
     cancelTimer();

@@ -35,7 +35,8 @@ export class CoreHost {
     globalThis.knRoomProbe.bootParams.push(p);
     queueMicrotask(() => this.o.onMessage({ kind: 'ready', generation: 1, frame: 0, numPlayers: 1, activeSlotMask: p.activeSlotMask }));
   }
-  async stop() {}
+  async stop() { globalThis.knRoomProbe.stops = (globalThis.knRoomProbe.stops ?? 0) + 1; }
+  pause() {} resume() {} async installResyncSnapshot() { return false; }
   postRemoteInput(slot, frame) { globalThis.knRoomProbe.remoteInputs.push({ slot, frame }); }
   postRemoteAck(slot, ackFrame) { globalThis.knRoomProbe.remoteAcks.push({ slot, ackFrame }); }
   postGapAsk(fromSlot, targetSlot, fromFrame, toFrame) { globalThis.knRoomProbe.gapAsks.push({ fromSlot, targetSlot, fromFrame, toFrame }); }
@@ -60,6 +61,7 @@ export function bindRomLoader(o) {
 
 interface Probe {
   focus: number;
+  stops?: number;
   refreshes?: number;
   loaderOpts?: { isHost?: () => boolean; isSpectator?: () => boolean; getHostHash?: () => string | null };
   onRom: ((record: LoadedRomRecord) => void) | null;
@@ -636,13 +638,14 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
 
   // Transport exposes only getMeasuredRttMs returning null initially (simulating connected SFU without RTT probe yet).
   let measuredRtt: number | null = null;
+  const ctrlFns: Array<(from: number, msg: ControlMessage) => void> = [];
   const transport = Object.assign(Object.create(null), {
     localSlot: 0,
     isConnected: () => true,
     getRttMs: () => 40,
     getMeasuredRttMs: () => measuredRtt,
     onInputs: () => () => {},
-    onControl: () => () => {},
+    onControl: (fn: (from: number, msg: ControlMessage) => void) => [ctrlFns.push(fn), () => {}][1],
     sendControl() {},
     sendInputs() {},
   });
@@ -754,6 +757,21 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     handle.applyRoomView(currentView);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(stallBanner.hidden, true, 'onTornDown must clear stale stall banner');
+    localSlot = transport.localSlot = 1;
+    handle.applyRoomView((currentView = roomView('playing', 3)));
+    const [sha, s0] = ['6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d', probe.stops ?? 0];
+    const emit = (s: string) => ctrlFns.forEach((f) => f(0, JSON.parse(s)));
+    for (const j of [
+      `{"type":"resync-offer","attemptId":3,"resyncId":"r3","hostSlot":0,"targetSlot":1,"targetFrame":1,"transferId":"t3","totalBytes":1,"sha256":"${sha}"}`,
+      `{"type":"transfer-chunk","transferId":"t3","attemptId":3,"recipient":1,"offset":0,"sha256":"${sha}","dataB64":"AA=="}`,
+    ]) {
+      emit(j);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    emit(`{"type":"resync-resume","attemptId":3,"resyncId":"r3","targetFrame":1,"ok":true,"resyncGen":1}`);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual([probe.stops, shellBinder.getState().screen, stallBanner.hidden], [s0 + 1, 'lobby', false]);
+    assert.ok(stallDetail.textContent.includes('Retry or Return to Lobby'));
   } finally {
     shellBinder.dispose();
     handle.dispose();

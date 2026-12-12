@@ -277,12 +277,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
     onPauseStateChange: (paused) => (resyncPaused = paused),
-    onResyncCompleted: (frame, gen) => {
-      resyncGen = gen;
-      sync.resetResyncBaseline(frame);
-      session.clearRemoteInputs();
-    },
+    onResyncCompleted: (frame, gen) =>
+      void [(resyncGen = gen), sync.resetResyncBaseline(frame), session.clearRemoteInputs()],
     onStatus,
+    onCommitTimeout: () => {
+      void host.stop();
+      failBoot('Resync confirmation failed — match stopped.');
+      onStallTimeout('Resync commit failed — Retry or Return to Lobby.');
+    },
   });
 
   // Everything attached to the page's own DOM is detached again by `dispose()` (the page outlives the emulator).
@@ -300,14 +302,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const wireTouchBtn = (id: string, mask: number): void => {
     const el = doc.getElementById(id);
     if (!el) return;
-    const set =
-      (pressed: boolean) =>
-      (ev: Event): void => {
-        ev.preventDefault();
-        controls.setTouchButton(mask, pressed);
-      };
-    const up = set(false);
-    listen(el, 'pointerdown', set(true));
+    const up = (ev: Event): void => void [ev.preventDefault(), controls.setTouchButton(mask, false)];
+    listen(el, 'pointerdown', (ev) => void [ev.preventDefault(), controls.setTouchButton(mask, true)]);
     for (const evt of ['pointerup', 'pointercancel', 'pointerleave']) listen(el, evt, up);
   };
   wireTouchBtn(PLAY_IDS.touchA, N64_BTN_A);

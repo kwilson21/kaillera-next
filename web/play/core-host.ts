@@ -72,7 +72,6 @@ export const DEFAULT_TEARDOWN_TIMEOUT_MS = 1500;
 /** Wall-clock boot-ready deadline matching v1's 30 s loader/boot ceiling (`emulator-boot.ts`, `play.js`). */
 export const DEFAULT_BOOT_READY_TIMEOUT_MS = 30_000;
 export const DEFAULT_FRONTIER_QUERY_TIMEOUT_MS = 1000;
-export const DEFAULT_RESYNC_RPC_TIMEOUT_MS = 5000;
 
 function createBrowserWorker(url: string): CoreWorkerLike {
   const real = new Worker(url, { type: 'module' });
@@ -211,19 +210,19 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     return this.runWorkerRpc(
       timeoutMs,
       null,
-      (requestId, generation) => [{ kind: 'query-frontier', generation, requestId, departedSlot }],
+      (requestId, generation) => ({ kind: 'query-frontier', generation, requestId, departedSlot }),
       (m) => (m.kind === 'frontier' ? m.highestContiguousFrame : null),
     );
   }
 
   exportResyncSnapshot(
     targetFrame: number,
-    timeoutMs = DEFAULT_RESYNC_RPC_TIMEOUT_MS,
+    ms = 5000,
   ): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> {
     return this.runWorkerRpc(
-      timeoutMs,
+      ms,
       null,
-      (requestId, generation) => [{ kind: 'export-resync-snapshot', generation, requestId, targetFrame }],
+      (requestId, generation) => ({ kind: 'export-resync-snapshot', generation, requestId, targetFrame }),
       (m) =>
         m.kind === 'resync-snapshot-exported' && m.snapshotBytes && m.frame >= 0
           ? { frame: m.frame, bytes: new Uint8Array(m.snapshotBytes) }
@@ -231,23 +230,19 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     );
   }
 
-  installResyncSnapshot(
-    targetFrame: number,
-    bytes: Uint8Array,
-    timeoutMs = DEFAULT_RESYNC_RPC_TIMEOUT_MS,
-  ): Promise<boolean> {
+  installResyncSnapshot(targetFrame: number, bytes: Uint8Array, ms = 5000): Promise<boolean> {
     if (bytes.byteLength === 0) return Promise.resolve(false);
+    const snapshotBytes = bytes.slice().buffer;
     return this.runWorkerRpc(
-      timeoutMs,
+      ms,
       false,
-      (requestId, generation) => {
-        const snapshotBytes = new ArrayBuffer(bytes.byteLength);
-        new Uint8Array(snapshotBytes).set(bytes);
-        return [
-          { kind: 'install-resync-snapshot', generation, requestId, targetFrame, snapshotBytes },
-          [snapshotBytes],
-        ];
-      },
+      (requestId, generation) => ({
+        kind: 'install-resync-snapshot',
+        generation,
+        requestId,
+        targetFrame,
+        snapshotBytes,
+      }),
       (m) => (m.kind === 'resync-snapshot-installed' ? m.ok : false),
     );
   }
@@ -255,7 +250,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private runWorkerRpc<T>(
     timeoutMs: number,
     fallback: T,
-    build: (requestId: number, generation: number) => readonly [WasmWorkerInMessage, Transferable[]?],
+    build: (requestId: number, generation: number) => WasmWorkerInMessage,
     parse: (msg: WasmWorkerOutMessage) => T,
   ): Promise<T> {
     const worker = this.worker;
@@ -269,7 +264,15 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
         this.pendingRpcs.delete(requestId);
         resolve(value);
       };
-      const wait = this.armBoundedWait(timeoutMs, () => finish(fallback));
+      const wait: FrontierWaitHandle = this.opts.startSealWait
+        ? this.opts.startSealWait(() => finish(fallback), timeoutMs)
+        : (() => {
+            const signal = AbortSignal.timeout(timeoutMs);
+            const onAbort = (): void => finish(fallback);
+            signal.addEventListener('abort', onAbort, { once: true });
+            const cleanup = (): void => signal.removeEventListener('abort', onAbort);
+            return { done: cleanup, cancel: cleanup };
+          })();
       this.pendingRpcs.set(requestId, {
         settle: (msg) => {
           wait.done();
@@ -278,8 +281,9 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
         wait,
       });
       try {
-        const [msg, transfer] = build(requestId, this.generation);
-        worker.postMessage(msg, transfer);
+        const msg = build(requestId, this.generation);
+        if ('snapshotBytes' in msg) worker.postMessage(msg, [msg.snapshotBytes]);
+        else worker.postMessage(msg);
       } catch {
         wait.cancel();
         finish(fallback);
@@ -382,11 +386,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       return;
     }
     if (this.stopping) return;
-    if (
-      msg.kind === 'frontier' ||
-      msg.kind === 'resync-snapshot-exported' ||
-      msg.kind === 'resync-snapshot-installed'
-    ) {
+    if ('requestId' in msg) {
       this.pendingRpcs.get(msg.requestId)?.settle(msg);
       return;
     }
@@ -394,14 +394,6 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       this.clearBootTimer();
     }
     this.opts.onMessage(msg);
-  }
-
-  private armBoundedWait(timeoutMs: number, onTimeout: () => void): FrontierWaitHandle {
-    if (this.opts.startSealWait) return this.opts.startSealWait(onTimeout, timeoutMs);
-    const signal = AbortSignal.timeout(timeoutMs);
-    signal.addEventListener('abort', onTimeout, { once: true });
-    const cleanup = (): void => signal.removeEventListener('abort', onTimeout);
-    return { done: cleanup, cancel: cleanup };
   }
 
   private clearPendingFrontiers(): void {

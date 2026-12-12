@@ -159,15 +159,19 @@ export class ConfirmedTracker {
 
   /** Resets input ring and seeds `[snapshotFrame .. snapshotFrame + delayFrames - 1]` baseline while preserving seals. */
   resetResyncBaseline(snapshotFrame: number, delayFrames: number): void {
+    const base = snapshotFrame + delayFrames - 1;
+    const saved: Array<readonly [number, number, N64Input]> = [];
+    for (const slot of this.activeList)
+      if ((this.sealFrames[slot] ?? -1) > base + 1)
+        for (const [f, inp] of this.exportPreSealTail(slot, base + 1)) saved.push([slot, f, inp]);
     this.ringFrames.fill(-1);
     this.ringInputs.fill(undefined);
-    const base = snapshotFrame + delayFrames - 1;
-    for (let i = 0; i < this.activeList.length; i += 1) {
-      const slot = this.activeList[i]!;
+    for (const slot of this.activeList) {
       const seal = this.sealFrames[slot] ?? -1;
       const clamped = seal >= 0 ? Math.min(base, seal - 1) : base;
       this.highestContiguous[slot] = clamped;
       this.peerAckFrame[slot] = clamped;
     }
+    for (const [slot, f, inp] of saved) this.recordInput(slot, f, inp);
   }
 }

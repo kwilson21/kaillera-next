@@ -81,15 +81,15 @@ export type WasmWorkerInMessage =
       readonly requestId: number;
       readonly targetFrame: number;
     }
-  | {
+  | ({
       readonly kind: 'install-resync-snapshot';
-      readonly generation: number;
-      readonly requestId: number;
       readonly targetFrame: number;
       readonly snapshotBytes: ArrayBuffer;
-    }
+    } & ResyncRpc)
   /** Stop loop, destroy engine, `WEBGL_lose_context.loseContext()`, then post `stopped`. */
   | { readonly kind: 'stop'; readonly generation: number };
+
+type ResyncRpc = { readonly generation: number; readonly requestId: number };
 
 export type WasmWorkerOutMessage =
   | {
@@ -163,18 +163,10 @@ export type WasmWorkerOutMessage =
       readonly code: WorkerErrorCode;
       readonly message: string;
     }
-  | {
+  | ({
       readonly kind: 'resync-snapshot-exported';
-      readonly generation: number;
-      readonly requestId: number;
       readonly frame: number;
       readonly snapshotBytes: ArrayBuffer | null;
-    }
-  | {
-      readonly kind: 'resync-snapshot-installed';
-      readonly generation: number;
-      readonly requestId: number;
-      readonly frame: number;
-      readonly ok: boolean;
-    }
+    } & ResyncRpc)
+  | ({ readonly kind: 'resync-snapshot-installed'; readonly frame: number; readonly ok: boolean } & ResyncRpc)
   | { readonly kind: 'stopped'; readonly generation: number; readonly contextLost: boolean };
