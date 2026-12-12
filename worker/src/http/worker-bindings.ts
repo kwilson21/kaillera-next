@@ -32,6 +32,7 @@ import {
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import { getIsolateFeedbackLimiter, getIsolateRoomLookupLimiter, resetSiteLimitersForTest } from './rate-limit.ts';
+import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import {
   createInMemoryR2Bucket,
@@ -52,6 +53,7 @@ export interface WorkerAppDeps extends SiteRouteDeps {
   readonly rooms: RoomDirectoryAdapter;
   readonly lobby: LobbyDirectoryAdapter;
   readonly sfuBroker: SfuCredentialBroker;
+  readonly db?: D1DatabaseLike;
   readonly krecBucket?: R2BucketLike;
   readonly allowedWsOrigins?: readonly string[];
   readonly assetsFetcher?: (request: Request) => Promise<Response>;
@@ -445,6 +447,11 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     feedbackLimiter: getIsolateFeedbackLimiter(),
     roomLookupLimiter: getIsolateRoomLookupLimiter(),
   };
+  if (env.DB) {
+    deps.db = env.DB;
+    deps.feedbackSink = createD1FeedbackSink(env.DB);
+    deps.statsProvider = createD1StatsProvider(env.DB);
+  }
   if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
   if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;
   if (env.ASSETS) deps.assetsFetcher = (req: Request) => env.ASSETS!.fetch(req);

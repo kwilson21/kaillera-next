@@ -1,4 +1,5 @@
 import type { D1DatabaseLike } from '../cron/cf-adapters.ts';
+import type { SqlValue } from '../do/do-schema.ts';
 import type { FeedbackSubmission, SiteRouteDeps } from './site-routes.ts';
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -9,6 +10,14 @@ function readNumericCount(row: Record<string, string | number | null | Uint8Arra
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
   if (typeof raw === 'string' && /^\d+$/.test(raw)) return Number.parseInt(raw, 10);
   return null;
+}
+
+function parseSqliteUtcMs(value: SqlValue | undefined): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || !value) return null;
+  const iso = value.includes('T') || value.endsWith('Z') ? value : `${value.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
@@ -46,32 +55,31 @@ export function createD1FeedbackSink(db: D1DatabaseLike): NonNullable<SiteRouteD
 
 /**
  * D1-backed `SiteRouteDeps['statsProvider']` computing `matches_this_week` over a UTC 7-day window.
- * Falls back safely to `{ matches_this_week: null }` if D1 is unavailable or the table does not exist.
+ * Matches v1 `server/src/stats.py` semantics: returns `{ matches_this_week: null }` until 7 days of
+ * `session_logs` history exist or if D1/table is unavailable.
  */
 export function createD1StatsProvider(
   db: D1DatabaseLike,
   nowMs: () => number = () => Date.now(),
 ): NonNullable<SiteRouteDeps['statsProvider']> {
   return async () => {
-    const cutoffSec = Math.floor((nowMs() - WEEK_MS) / 1000);
     try {
+      const now = nowMs();
+      const firstRes = await db.prepare('SELECT MIN(datetime(created_at)) AS earliest FROM session_logs').all();
+      const earliestMs = parseSqliteUtcMs(firstRes.results[0]?.['earliest']);
+      if (earliestMs === null || now - earliestMs < WEEK_MS) {
+        return { matches_this_week: null };
+      }
+      const cutoffSec = Math.floor((now - WEEK_MS) / 1000);
       const { results } = await db
-        .prepare("SELECT COUNT(*) AS cnt FROM match_retention WHERE datetime(created_at) >= datetime(?, 'unixepoch')")
+        .prepare(
+          "SELECT COUNT(DISTINCT match_id) AS cnt FROM session_logs WHERE match_id IS NOT NULL AND datetime(created_at) >= datetime(?, 'unixepoch')",
+        )
         .bind(cutoffSec)
         .all();
       return { matches_this_week: readNumericCount(results[0]) };
     } catch {
-      try {
-        const { results } = await db
-          .prepare(
-            "SELECT COUNT(DISTINCT match_id) AS cnt FROM session_logs WHERE datetime(created_at) >= datetime(?, 'unixepoch')",
-          )
-          .bind(cutoffSec)
-          .all();
-        return { matches_this_week: readNumericCount(results[0]) };
-      } catch {
-        return { matches_this_week: null };
-      }
+      return { matches_this_week: null };
     }
   };
 }

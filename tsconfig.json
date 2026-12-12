@@ -27,6 +27,7 @@
     "web/transport/**/*.ts",
     "web/play/**/*.ts",
     "web/site/**/*.ts",
+    "web/admin/**/*.ts",
     "web/streaming/**/*.ts",
     "shared/**/*.ts",
     "worker/src/**/*.ts",

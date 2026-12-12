@@ -1,0 +1,189 @@
+import type { Hono } from 'hono';
+import { sanitizeUserText } from '../auth/admin.ts';
+import { verifyReconnectToken, verifySpectatorSfuToken } from '../auth/tokens.ts';
+import {
+  extractCfSessionId,
+  extractRemoteCfSessionIds,
+  extractRemoteTrackChecks,
+  parseCfSessionIdFromResponse,
+  validateSpectatorRenegotiateSdp,
+} from '../do/room-sfu-sessions.ts';
+import { extractCfTrackMids, type SfuCredentialBroker } from '../sfu/provider.ts';
+import type { SfuCredentialLimiter } from '../sfu/turn.ts';
+import type { RoomDirectoryAdapter } from './api-schemas.ts';
+import { extractBearerToken } from './upload-routes.ts';
+
+export interface CfSfuProxyContext {
+  readonly tokenSigningSecret: string;
+  readonly rooms: RoomDirectoryAdapter;
+  readonly sfuBroker: SfuCredentialBroker;
+  readonly sfuCredentialLimiter: SfuCredentialLimiter;
+  readonly nowMs: () => number;
+}
+
+export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): void {
+  const { rooms, sfuBroker, sfuCredentialLimiter, nowMs, tokenSigningSecret } = ctx;
+  const clientIp = (rawCfIp: string | undefined, rawXff: string | undefined): string =>
+    sanitizeUserText(rawCfIp ?? rawXff ?? 'unknown', 128) || 'unknown';
+
+  const handleCfSfuProxy = async (
+    method: 'POST' | 'PUT',
+    subpath: string,
+    authHeader: string | undefined,
+    ip: string,
+    readBody: () => Promise<string>,
+  ): Promise<Response> => {
+    if (!sfuCredentialLimiter.allowSfuProxy(ip, nowMs())) {
+      return Response.json({ error: 'SFU proxy rate-limited' }, { status: 429 });
+    }
+    const raw = extractBearerToken(authHeader);
+    const nowSec = Math.floor(nowMs() / 1000);
+    const claims = raw
+      ? ((await verifyReconnectToken(raw, tokenSigningSecret, nowSec)) ??
+        (await verifySpectatorSfuToken(raw, tokenSigningSecret, nowSec)))
+      : null;
+    if (!claims) return Response.json({ error: 'Valid reconnectToken required' }, { status: 401 });
+    const cleanSubpath = subpath.replace(/^\/+/, '');
+    if (method === 'PUT' && !/^sessions\/[A-Za-z0-9_-]{4,128}\/renegotiate$/.test(cleanSubpath)) {
+      return Response.json({ error: 'Forbidden Cloudflare Realtime proxy path' }, { status: 403 });
+    }
+    const isNewSession = cleanSubpath === 'sessions/new';
+    const isSpectator = claims.kind === 'spectator-sfu';
+    const member = await rooms.verifyMember(
+      claims.roomId,
+      isSpectator
+        ? isNewSession
+          ? { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId, forNewSfuSession: true }
+          : { spectatorPid: claims.pid, tokenAttemptId: claims.attemptId, forSfuProxy: true }
+        : isNewSession
+          ? {
+              pid: claims.pid,
+              seatGeneration: claims.seatGeneration,
+              tokenAttemptId: claims.attemptId,
+              forNewSfuSession: true,
+            }
+          : {
+              pid: claims.pid,
+              seatGeneration: claims.seatGeneration,
+              tokenAttemptId: claims.attemptId,
+              forSfuProxy: true,
+            },
+    );
+    if (!member.ok || member.slot === undefined) {
+      return Response.json(
+        { error: member.reason ?? 'Forbidden SFU membership' },
+        { status: member.rateLimited ? 429 : 403 },
+      );
+    }
+    if (
+      isSpectator &&
+      cleanSubpath !== 'sessions/new' &&
+      !/^sessions\/[A-Za-z0-9_-]{4,128}\/(?:tracks\/new|renegotiate)$/.test(cleanSubpath)
+    ) {
+      const reason =
+        cleanSubpath.endsWith('/datachannels/new') || cleanSubpath.endsWith('/datachannels/establish')
+          ? 'Spectators cannot open SFU data channels'
+          : 'Forbidden Cloudflare Realtime proxy path';
+      return Response.json({ error: reason }, { status: 403 });
+    }
+    const sessionId = extractCfSessionId(subpath);
+    const bodyText = await readBody();
+    let remoteSessionIds: readonly string[] | undefined;
+    if (cleanSubpath.endsWith('/datachannels/new')) {
+      const remoteCheck = extractRemoteCfSessionIds(bodyText);
+      if (!remoteCheck.ok) {
+        return Response.json({ error: remoteCheck.reason ?? 'Forbidden SFU remote session' }, { status: 403 });
+      }
+      if (remoteCheck.remoteSessionIds.length > 0) remoteSessionIds = remoteCheck.remoteSessionIds;
+    } else if (cleanSubpath.endsWith('/tracks/new')) {
+      const trackCheck = extractRemoteTrackChecks(bodyText);
+      if (!trackCheck.ok) {
+        return Response.json({ error: trackCheck.reason ?? 'Forbidden SFU remote session' }, { status: 403 });
+      }
+      if (isSpectator) {
+        if (
+          trackCheck.hasSessionDescription ||
+          trackCheck.hasPublishTrack ||
+          trackCheck.remoteSessionIds.length === 0
+        ) {
+          return Response.json({ error: 'Spectators cannot publish SFU tracks' }, { status: 403 });
+        }
+      }
+      if (trackCheck.remoteSessionIds.length > 0) remoteSessionIds = trackCheck.remoteSessionIds;
+    } else if (isSpectator && cleanSubpath.endsWith('/renegotiate')) {
+      const sdpCheck = validateSpectatorRenegotiateSdp(bodyText);
+      if (!sdpCheck.ok) {
+        return Response.json({ error: sdpCheck.reason ?? 'Forbidden spectator renegotiate SDP' }, { status: 403 });
+      }
+    }
+    const ownerSlot = isSpectator ? -1 : member.slot;
+    const ownerGen = claims.kind === 'reconnect' ? claims.seatGeneration : 0;
+    if (sessionId !== null) {
+      const verifyInput =
+        remoteSessionIds !== undefined
+          ? { sessionId, pid: claims.pid, slot: ownerSlot, seatGeneration: ownerGen, remoteSessionIds }
+          : { sessionId, pid: claims.pid, slot: ownerSlot, seatGeneration: ownerGen };
+      const owner = await rooms.verifySfuSessionOwner(claims.roomId, verifyInput);
+      if (!owner.ok) return Response.json({ error: owner.reason ?? 'Forbidden SFU session' }, { status: 403 });
+    }
+    const upstreamResp = await sfuBroker.proxyCloudflareRealtime(subpath, bodyText);
+    if (cleanSubpath === 'sessions/new' && upstreamResp.ok) {
+      const respText = await upstreamResp.text();
+      const createdSessionId = parseCfSessionIdFromResponse(respText);
+      if (createdSessionId !== null) {
+        const regRes = await rooms.registerSfuSession(claims.roomId, {
+          sessionId: createdSessionId,
+          slot: ownerSlot,
+          pid: claims.pid,
+          seatGeneration: ownerGen,
+          attemptId: member.attemptId ?? claims.attemptId,
+        });
+        if (!regRes.ok) {
+          await sfuBroker.closeCloudflareRealtimeSession(createdSessionId);
+          const fallbackMsg = regRes.rateLimited
+            ? 'SFU session allocation rate-limited'
+            : 'SFU session registration rejected';
+          return Response.json({ error: regRes.reason ?? fallbackMsg }, { status: regRes.rateLimited ? 429 : 409 });
+        }
+        if (regRes.evictedSessions && regRes.evictedSessions.length > 0) {
+          await sfuBroker.closeCloudflareRealtimeSessions(regRes.evictedSessions);
+        }
+      }
+      return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
+    }
+    if (cleanSubpath.endsWith('/tracks/new') && upstreamResp.ok && sessionId !== null) {
+      const respText = await upstreamResp.text();
+      const mids = extractCfTrackMids(respText);
+      if (mids.length > 0) {
+        await rooms.recordSfuSessionMids(claims.roomId, {
+          sessionId,
+          pid: claims.pid,
+          slot: ownerSlot,
+          seatGeneration: ownerGen,
+          mids,
+        });
+      }
+      return new Response(respText, { status: upstreamResp.status, headers: upstreamResp.headers });
+    }
+    return upstreamResp;
+  };
+
+  app.post('/api/v2/sfu/cf/:subpath{.+}', (c) =>
+    handleCfSfuProxy(
+      'POST',
+      c.req.param('subpath'),
+      c.req.header('authorization'),
+      clientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for')),
+      () => c.req.text(),
+    ),
+  );
+  app.put('/api/v2/sfu/cf/:subpath{.+}', (c) =>
+    handleCfSfuProxy(
+      'PUT',
+      c.req.param('subpath'),
+      c.req.header('authorization'),
+      clientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for')),
+      () => c.req.text(),
+    ),
+  );
+}
