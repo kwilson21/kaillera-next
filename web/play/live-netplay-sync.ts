@@ -34,6 +34,14 @@ export class ConfirmedHashComparator {
     this.reportedMask.fill(0);
   }
 
+  clearFromFrame(fromFrame: number): void {
+    for (let i = 0; i < HASH_RING_CAP; i += 1) {
+      if ((this.localFrames[i] ?? -1) >= fromFrame) this.localFrames[i] = -1;
+      if ((this.remoteFrames[i] ?? -1) >= fromFrame) this.remoteFrames[i] = -1;
+      if ((this.reportedFrames[i] ?? -1) >= fromFrame) this.reportedFrames[i] = -1;
+    }
+  }
+
   recordLocal(attemptId: number, frame: number, hash: number): DesyncNotice | null {
     const h = hash >>> 0;
     if (!this.acceptSample(attemptId, frame, h)) return null;
@@ -233,6 +241,13 @@ export class LiveNetplaySync {
     const notice = this.comparator.recordLocal(attemptId, frame, h);
     this.opts.transport.sendControl(parsed.data);
     if (notice) this.opts.onDesyncNotice(notice);
+  }
+
+  resetResyncBaseline(snapshotFrame: number): void {
+    if (this.disposed || snapshotFrame < 0) return;
+    this.comparator.clearFromFrame(snapshotFrame);
+    if (this.sentAttemptId === this.activeAttemptId && this.sentFrame >= snapshotFrame)
+      this.sentFrame = snapshotFrame - 1;
   }
 
   dispose(): void {

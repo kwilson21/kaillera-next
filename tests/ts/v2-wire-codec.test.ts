@@ -109,14 +109,19 @@ test('wire-codec bounded decode failures on truncation, bad magic, bad version, 
   truncatedBody[2] = WIRE_VERSION;
   assert.deepEqual(decodeInputPacket(truncatedBody), { ok: false, code: 'truncated_body' });
 
-  const rleOverflow = encodeInputPacket({
+  const pkt = {
     version: WIRE_VERSION,
     attemptId: 1,
     slot: 0,
     startFrame: 1,
     ackFrame: 0,
     frames: [{ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }],
-  });
+  };
+  const rleOverflow = encodeInputPacket(pkt);
   rleOverflow[16] = 5; // claims 5 frames when header says count=1
   assert.deepEqual(decodeInputPacket(rleOverflow), { ok: false, code: 'rle_overflow' });
+  for (const resyncGen of [0, 1, 2, 3]) {
+    const d = decodeInputPacket(encodeInputPacket({ ...pkt, resyncGen }));
+    assert.equal(d.ok ? d.packet.resyncGen : -1, resyncGen || undefined);
+  }
 });

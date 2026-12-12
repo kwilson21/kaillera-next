@@ -138,6 +138,32 @@ export const ControlManualResyncRequestSchema = z
   })
   .strict();
 
+const R = { attemptId: AttemptIdSchema, resyncId: z.string().min(1).max(64) };
+const RF = { ...R, targetFrame: FrameSchema };
+const RB = { type: z.literal('resync-offer'), ...RF, hostSlot: SlotSchema, targetSlot: SlotSchema };
+export const ControlResyncPauseSchema = z
+  .object({ type: z.literal('resync-pause'), ...RF, hostSlot: SlotSchema, reason: z.enum(['manual', 'auto']) })
+  .strict();
+export const ControlResyncOfferSchema = z
+  .object({
+    ...RB,
+    transferId: z.string().min(1).max(64),
+    totalBytes: z.number().int().min(1).max(33_554_432),
+    sha256: Sha256HexSchema,
+  })
+  .strict();
+export const ControlResyncReadySchema = z
+  .object({ type: z.literal('resync-ready'), ...R, slot: SlotSchema, ok: z.boolean() })
+  .strict();
+export const ControlResyncResumeSchema = z
+  .object({
+    type: z.literal('resync-resume'),
+    ...RF,
+    ok: z.boolean().optional(),
+    resyncGen: z.number().int().min(0).max(3).optional(),
+  })
+  .strict();
+
 export const RtcSignalPayloadSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('offer'), sdp: z.string().min(1).max(65_536) }).strict(),
   z.object({ kind: z.literal('answer'), sdp: z.string().min(1).max(65_536) }).strict(),
@@ -177,6 +203,10 @@ export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlSealTailSchema,
   ControlTelemetrySnapshotSchema,
   ControlManualResyncRequestSchema,
+  ControlResyncPauseSchema,
+  ControlResyncOfferSchema,
+  ControlResyncReadySchema,
+  ControlResyncResumeSchema,
   ControlRtcSignalSchema,
 ]);
 

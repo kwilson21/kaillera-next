@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ControlMessageSchema } from '../../shared/protocol/control-schemas.ts';
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
+import { ConfirmedTracker } from '../../web/netcode/confirmed-tracker.ts';
+import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
+import type { FrontierWaitHandle } from '../../web/play/core-host.ts';
+import type { HostResyncMode } from '../../web/play/host-settings.ts';
+import { LiveNetplaySync } from '../../web/play/live-netplay-sync.ts';
+import { ResyncCoordinator, type ResyncCoordinatorOptions } from '../../web/play/resync-coordinator.ts';
+
+const SHA = 'a'.repeat(64);
+const SNAP = new Uint8Array([0x53, 0x53, 0x4e, 0x4b, 1, 0, 0, 0, 120, 0, 0, 0, 0xab, 0xcd]);
+const mkRoom = (aid: number, pl: number, seal?: number, disc?: number): RoomView => {
+  const seat = (i: number) =>
+    `{"slot":${i},"pid":${i < pl ? `"p${i}"` : null},"name":${i < pl ? `"P${i + 1}"` : null},"seatGeneration":1,"connected":${i < pl && i !== seal && i !== disc},"disconnectedAtMs":null,"sfuOnlyPreferred":false,"romReady":${i < pl},"sealedAtFrame":${i === seal ? 42 : null}}`;
+  // SAFETY: Static room fixture matching RoomView schema shapes.
+  return JSON.parse(
+    `{"roomId":"r1","roomVersion":1,"engineVersion":"v2","mode":"rollback","listed":false,"hasPassword":false,"captureAllowed":true,"roomOwnerId":"p0","matchHostSlot":0,"delay":3,"gameId":"smash64","romSha256":"${SHA}","sessionSaveHash":null,"spectatorCount":0,"state":"playing","attemptId":${aid},"seats":[${[0, 1, 2, 3].map(seat).join(',')}]}`,
+  ) as RoomView;
+};
+const pump = async (net: LocalFakeNetwork, n = 28): Promise<void> => {
+  for (let i = 0; i < n; i += 1) await new Promise((r) => setTimeout(r, 2, net.stepNetwork()));
+};
+type Peer = ReturnType<LocalFakeNetwork['createPeer']>;
+const txP = (p: Peer, a: number, r: string, h: number) =>
+  p.sendControl({ type: 'resync-pause', attemptId: a, resyncId: r, hostSlot: h, targetFrame: 10, reason: 'manual' });
+const txO = (p: Peer, s: number, id: string, a = 7, f = 10) =>
+  p.sendControl(
+    JSON.parse(
+      `{"type":"resync-offer","attemptId":${a},"resyncId":"r-${a}","hostSlot":0,"targetSlot":${s},"targetFrame":${f},"transferId":"${id}","totalBytes":${SNAP.byteLength},"sha256":"${SHA}"}`,
+    ),
+  );
+
+function mkHarness(seed: number, view: RoomView, mode: HostResyncMode = 'manual') {
+  const net = new LocalFakeNetwork(seed, { baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
+  const coords: ResyncCoordinator[] = [];
+  const [done, bar, cbs]: [Array<readonly [number, number, number]>, boolean[], Array<() => void>] = [[], [], []];
+  const state = { view, mode, done, bar, cbs };
+  const startWait = (cb: () => void): FrontierWaitHandle => {
+    const rm = () => void cbs.splice(cbs.indexOf(cb) >>> 0, 1);
+    cbs.push(cb);
+    return { cancel: rm, done: rm };
+  };
+  return {
+    net,
+    state,
+    setView: (v: RoomView) => [(state.view = v), ...coords.map((c) => c.syncRoomView(v))],
+    disposeAll: () => coords.splice(0).forEach((c) => c.dispose()),
+    peer(slot: number, extra?: Partial<ResyncCoordinatorOptions>) {
+      const tp = net.createPeer(slot);
+      const log: string[] = [];
+      const core = {
+        exportOk: true,
+        installOk: true,
+        onExport: () => {},
+        installs: 0,
+        log,
+        paused: () => log.lastIndexOf('pause') > log.lastIndexOf('resume'),
+        pause: () => void log.push('pause'),
+        resume: () => void log.push('resume'),
+        exportResyncSnapshot: async (h = -1) =>
+          [log.push(`export:${h}`), core.onExport()][0] && core.exportOk ? { frame: 120, bytes: SNAP } : null,
+        installResyncSnapshot: async (f: number) =>
+          log.push(`install:${f}`) > 0 && core.installOk && Boolean(++core.installs),
+      };
+      const orig = tp.sendControl.bind(tp);
+      tp.sendControl = (msg, target) => orig(ControlMessageSchema.parse(msg), target);
+      const coord = new ResyncCoordinator({
+        transport: tp,
+        core,
+        getView: () => state.view,
+        getLocalSlot: () => slot,
+        getResyncMode: () => state.mode,
+        startWait,
+        onPauseStateChange: (p) => void bar.push(p),
+        onResyncCompleted: (f, g) => void done.push([slot, f, g]),
+        ...extra,
+      });
+      void [coord.syncRoomView(state.view), coords.push(coord)];
+      return { coord, core, tp };
+    },
+  };
+}
+
+test('two-phase paused resync, P1 ready/unsealed guards, gen barrier, failures, K4 & sealed tail', async (t) => {
+  const h = mkHarness(1, mkRoom(5, 3, 2));
+  t.after(h.disposeAll);
+  let timeouts = 0;
+  const [p0, p1, p2] = [h.peer(0), h.peer(1, { onCommitTimeout: () => void (timeouts += 1) }), h.peer(2)];
+  const g = () => [p0.coord.getResyncGen(), p1.coord.getResyncGen()];
+  const s = () => [p0.core.installs, p1.core.installs, p0.core.paused() || p1.core.paused()];
+  const pop = () => h.state.done.splice(0);
+  const flush = () => h.state.cbs.splice(0).forEach((cb) => cb());
+  const req = () => p0.coord.requestManualResync().finally(() => pump(h.net));
+  h.net.disconnectPeer(2);
+  p1.tp.sendControl({ type: 'manual-resync-request', attemptId: 5, requesterSlot: 1, reason: 'user-opt-in' });
+  await pump(h.net);
+  assert.deepEqual([...s(), ...g(), p2.core.installs, h.state.bar.slice(-2)], [1, 1, false, 1, 1, 0, [false, false]]);
+  assert.deepEqual([pop().flat(), p1.core.log.join()], [[0, 120, 1, 1, 120, 1], 'pause,pause,install:120,resume']);
+  p0.core.exportOk = false;
+  assert.deepEqual([await req(), (p0.core.exportOk = true)], [false, true]);
+  const o0 = p0.tp.sendControl;
+  p0.tp.sendControl = (m, x) => o0('sha256' in m ? { ...m, sha256: 'b'.repeat(64) } : m, x);
+  await req();
+  assert.deepEqual([...s(), ...g(), pop().length, (p0.tp.sendControl = o0) === o0], [1, 1, false, 1, 1, 0, true]);
+  p1.core.installOk = false;
+  await req();
+  assert.deepEqual([...s(), p0.core.paused(), ...g(), pop().flat()], [2, 1, true, false, 2, 1, [0, 120, 2]]);
+  const inst1 = p1.core.installResyncSnapshot;
+  await [(p1.core.installResyncSnapshot = () => new Promise(() => {})), await req(), flush(), pump(h.net, 1)][3];
+  assert.deepEqual([p0.core.installs, p1.core.paused(), timeouts, ...g()], [3, true, 2, 3, 1]);
+  void [(p1.core.installResyncSnapshot = inst1), (p1.core.installOk = true), p1.core.resume()];
+  p0.core.onExport = () => [h.net.disconnectPeer(1), h.setView(mkRoom(5, 2, 1))];
+  assert.deepEqual([await req(), pop().flat()], [true, [0, 120, 3, 0, 120, 0]]);
+  assert.deepEqual([h.setView(mkRoom(5, 2, undefined, 1)).length, await req(), p0.core.installs], [4, false, 4]);
+  void [h.net.reconnectPeer(1), h.setView(mkRoom(6, 2))];
+  p0.core.onExport = () => [h.setView(mkRoom(7, 2)), (p0.core.onExport = () => {}), p0.core.pause()];
+  const q = () => p0.coord.requestManualResync();
+  assert.deepEqual([g(), await q(), p0.core.paused(), p0.core.resume()], [[0, 0], false, true, undefined]);
+  const cancels: string[] = [];
+  p0.tp.onControl((_f, m) => m.type === 'transfer-cancel' && cancels.push(m.transferId));
+  await [txO(p0.tp, 1, 't1'), txO(p0.tp, 1, 't1'), pump(h.net, 4)][2];
+  assert.deepEqual([p1.core.paused(), cancels], [true, []]);
+  await [txO(p0.tp, 1, 't2'), pump(h.net, 4)][1];
+  h.setView(mkRoom(7, 2, undefined, 0));
+  assert.deepEqual([cancels, p1.core.paused()], [['t1'], false]);
+  void [h.setView(mkRoom(8, 2)), (h.state.mode = 'auto')];
+  const n = { attemptId: 8, frame: 60, localRdramHash: 1, remoteRdramHash: 2, remoteSlot: 1 };
+  assert.equal(p0.coord.onDesyncNotice(n) || p0.core.paused() || p1.core.paused(), false);
+  assert.deepEqual([await req(), p0.core.log.includes('export:60'), ...g(), pop().length], [true, true, 1, 1, 2]);
+  assert.equal([(h.state.mode = 'off'), p0.coord.onDesyncNotice(n) || (await req())][1], false);
+  p1.tp.sendControl({ type: 'manual-resync-request', attemptId: 8, requesterSlot: 1, reason: 'user-opt-in' });
+  void [txO(p0.tp, 2, 'w-s2', 8, 60), txP(p2.tp, 8, 'spoof', 2), txP(p0.tp, 99, 'stale', 0)];
+  await pump(h.net);
+  assert.deepEqual([p1.core.installs, p1.core.paused()], [2, false]);
+  void [h.setView(mkRoom(9, 2)), (h.state.mode = 'manual')];
+  p0.tp.sendControl = (m, x) => (m.type === 'resync-offer' ? undefined : o0(m, x));
+  await req().then(() => h.setView(mkRoom(9, 2, undefined, 1)));
+  assert.deepEqual([p0.core.installs, p0.core.paused(), flush()], [5, true, undefined]);
+  await pump(h.net, 4);
+  assert.deepEqual([...s(), pop().length], [5, 2, false, 0]);
+  h.setView(mkRoom(9, 2));
+  p0.tp.sendControl = (m, x) => (m.type === 'resync-resume' ? undefined : o0(m, x));
+  await req().then(() => h.setView(mkRoom(9, 2, undefined, 0)));
+  assert.deepEqual([p1.core.paused(), flush(), p1.core.paused(), timeouts], [true, undefined, true, 3]);
+  const desyncs: number[] = [];
+  const sync = new LiveNetplaySync({ transport: p0.tp, onDesyncNotice: (dn) => desyncs.push(dn.frame) });
+  sync.syncRoomView(mkRoom(9, 2));
+  [1, 2].forEach((k) => [sync.handleWorkerConfirmedHash(9, 0, 120, k), k === 1 && sync.resetResyncBaseline(120)]);
+  p1.tp.sendControl({ type: 'confirmed-hash', attemptId: 9, slot: 1, frame: 120, rdramHash: 3, cpuHash: 0 });
+  await pump(h.net, 4);
+  void [sync.dispose(), h.disposeAll(), h.setView(mkRoom(11, 3)), h.net.reconnectPeer(2)];
+  const k4Seen: string[] = [];
+  const [m0, m1] = [h.peer(0, { mutantSkipResyncPause: true }), h.peer(1, { mutantSkipHostAuthCheck: true })];
+  m1.tp.onControl((f, m) => f === 0 && k4Seen.push(m.type));
+  await m0.coord.requestManualResync().finally(() => [txP(p2.tp, 11, 'spoof2', 2), pump(h.net)][1]);
+  const ct = new ConfirmedTracker(1, 0, [0, 1], 2);
+  for (let f = 3; f <= 149; f += 1) ct.recordInput(1, f, NEUTRAL_INPUT);
+  void [ct.applySealFrame(1, 150), ct.resetResyncBaseline(120, 3)];
+  assert.deepEqual([k4Seen.includes('resync-pause'), desyncs, m1.core.paused()], [false, [120], true]);
+  const r = (f: number) => ct.recordInput(1, f, NEUTRAL_INPUT);
+  assert.deepEqual([ct.getHighestContiguous(1), r(122), r(150)], [149, false, false]);
+});

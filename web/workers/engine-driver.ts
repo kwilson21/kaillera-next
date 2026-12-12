@@ -15,25 +15,15 @@ import { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
 import { buildGapAskReply, buildGapRepairWindow, GapAskScheduler } from './gap-repair.ts';
 import type { AttemptMode } from './worker-protocol.ts';
 
-/**
- * Pure step driver for the C rollback engine. No DOM, no Worker globals, no `performance` global:
- * time and I/O are injected through `DriverHost`, so the whole loop is unit-testable over a fake bridge.
- */
+/** Pure step driver for the C rollback engine (no DOM, Worker, or performance globals). */
 
 export const KN_RB_STALLED_EDGE = -5;
 export const KN_RB_STALLED_TIMEOUT = -6;
 
 const FRAME_MS = 1000 / 60;
-const SOFT_THROTTLE_PACE_MS = 1;
-const MAX_CATCHUP_STEPS = 2;
-const RESYNC_BEHIND_MS = 250;
-const STALL_RETRY_MS = 4;
 const STALL_NOTICE_MS = 1000;
 const RETRANSMIT_MS = 50;
 const STATS_EVERY_FRAMES = 30;
-const FPS_WINDOW_MS = 250;
-const PAUSED_WAKE_MS = 250;
-const IDLE_WAKE_MS = 1000;
 const ALL_SLOTS_MASK = (1 << MAX_PLAYERS) - 1;
 
 /** Thin typed view of the `kn_host_rb_*` flat-scalar exports. */
@@ -94,11 +84,7 @@ export interface NormalizedAttempt {
   vacantSlots: readonly number[];
 }
 
-/**
- * Maps the room's slot mask onto what the C engine accepts. A single participant is SOLO (1 player,
- * slot 0, delay 0). Otherwise `numPlayers` = highest set bit + 1, so slots below it with a clear bit
- * are VACANT (the driver feeds them neutral input), and delay is clamped to [MIN_DELAY, MAX_DELAY].
- */
+/** Maps the room slot mask to C engine args (1P solo delay=0, else numPlayers=highest+1, clamped delay). */
 export function normalizeAttempt(mask: number, localSlot: number, delayFrames: number): NormalizedAttempt {
   if (!Number.isInteger(mask) || mask < 1 || mask > ALL_SLOTS_MASK) {
     throw new RangeError(`activeSlotMask ${mask} outside 1..${ALL_SLOTS_MASK}`);
@@ -108,17 +94,13 @@ export function normalizeAttempt(mask: number, localSlot: number, delayFrames: n
   }
   if (Number.isNaN(delayFrames)) throw new RangeError('delayFrames is NaN');
   const activeSlots: number[] = [];
-  for (let s = 0; s < MAX_PLAYERS; s += 1) {
-    if ((mask & (1 << s)) !== 0) activeSlots.push(s);
-  }
+  for (let s = 0; s < MAX_PLAYERS; s += 1) if ((mask & (1 << s)) !== 0) activeSlots.push(s);
   if (activeSlots.length === 1) {
     return { numPlayers: 1, localSlot: 0, delayFrames: SOLO_DELAY, activeSlots: [0], vacantSlots: [] };
   }
   const numPlayers = (activeSlots[activeSlots.length - 1] ?? 0) + 1;
   const vacantSlots: number[] = [];
-  for (let s = 0; s < numPlayers; s += 1) {
-    if ((mask & (1 << s)) === 0) vacantSlots.push(s);
-  }
+  for (let s = 0; s < numPlayers; s += 1) if ((mask & (1 << s)) === 0) vacantSlots.push(s);
   const delay = Math.max(MIN_DELAY, Math.min(MAX_DELAY, Math.trunc(delayFrames)));
   return { numPlayers, localSlot, delayFrames: delay, activeSlots, vacantSlots };
 }
@@ -192,6 +174,27 @@ export class EngineDriver {
       ? this.bridge.getHighestContiguous(slot)
       : this.tracker.getHighestContiguous(slot);
   }
+  getConfirmedFrame(): number {
+    return this.tracker.getLocalConfirmedFrame();
+  }
+  resetResyncBaseline(snapshotFrame: number): void {
+    if (this.stopped) return;
+    this.simFrame = snapshotFrame;
+    this.pendingInput = null;
+    this.recent.length = 0;
+    this.lastVacantFed = snapshotFrame + this.attempt.delayFrames - 1;
+    this.tracker.resetResyncBaseline(snapshotFrame, this.attempt.delayFrames);
+    for (const s of this.remoteSlots) {
+      const seal = this.tracker.getSealFrame(s);
+      if (seal < 0) continue;
+      for (const [f, inp] of this.tracker.exportPreSealTail(s, this.lastVacantFed + 1)) this.bridge.feed(s, f, inp);
+      this.bridge.sealSlot?.(s, seal);
+    }
+    this.clearStall();
+    this.fpsWindowStartMs = this.nextTickMs = this.host.nowMs();
+    this.fpsWindowFrames = 0;
+    this.nextHashCheckpointFrame = snapshotFrame + STATS_EVERY_FRAMES - (snapshotFrame % STATS_EVERY_FRAMES);
+  }
   isStalled(): boolean {
     return this.stallStartMs !== null;
   }
@@ -219,14 +222,11 @@ export class EngineDriver {
 
   /** Records and feeds a remote input; ignores slots that are not active remotes of this attempt. */
   feedRemote(slot: number, frame: number, input: N64Input): void {
-    if (this.stopped || !this.remoteSlots.includes(slot)) return;
+    if (this.stopped || this.paused || !this.remoteSlots.includes(slot)) return;
     if (this.tracker.recordInput(slot, frame, input)) this.bridge.feed(slot, frame, input);
   }
 
-  /**
-   * Records the ack a remote peer put in its input packet (D7) so stalled retransmits restart
-   * from the oldest unacked local frame.
-   */
+  /** Records the remote ack frame (D7) so stalled retransmits start from the oldest unacked frame. */
   noteRemoteAck(slot: number, ackFrame: number): void {
     if (this.stopped || !this.remoteSlots.includes(slot)) return;
     this.tracker.recordPeerAck(slot, ackFrame);
@@ -268,24 +268,24 @@ export class EngineDriver {
 
   /** Runs due frames; returns ms until the next wake (>= 1). */
   tick(): number {
-    if (this.stopped) return IDLE_WAKE_MS;
-    if (this.paused) return PAUSED_WAKE_MS;
+    if (this.stopped) return 1000;
+    if (this.paused) return 250;
     const now = this.host.nowMs();
     let steps = 0;
     this.softThrottledLastStep = false;
     // Bounded catch-up (max 2 frames per wake) prevents spiral-of-death after tab backgrounding.
-    while (!this.stopped && !this.paused && now >= this.nextTickMs && steps < MAX_CATCHUP_STEPS) {
+    while (!this.stopped && !this.paused && now >= this.nextTickMs && steps < 2) {
       const outcome = this.attemptStep(now);
-      if (outcome === 'failed') return IDLE_WAKE_MS;
+      if (outcome === 'failed') return 1000;
       if (outcome === 'stalled') {
-        this.nextTickMs = now + STALL_RETRY_MS;
+        this.nextTickMs = now + 4;
         break;
       }
       steps += 1;
-      this.nextTickMs += FRAME_MS + (this.softThrottledLastStep ? SOFT_THROTTLE_PACE_MS : 0);
+      this.nextTickMs += FRAME_MS + (this.softThrottledLastStep ? 1 : 0);
       if (this.softThrottledLastStep) break;
     }
-    if (now - this.nextTickMs > RESYNC_BEHIND_MS) this.nextTickMs = now + FRAME_MS;
+    if (now - this.nextTickMs > 250) this.nextTickMs = now + FRAME_MS;
     return Math.max(1, Math.floor(this.nextTickMs - this.host.nowMs()));
   }
 
@@ -364,7 +364,7 @@ export class EngineDriver {
 
   private emitStats(now: number): void {
     const elapsed = now - this.fpsWindowStartMs;
-    if (elapsed >= FPS_WINDOW_MS) {
+    if (elapsed >= 250) {
       this.lastFps = Math.round((this.fpsWindowFrames * 1000) / elapsed);
       this.fpsWindowStartMs = now;
       this.fpsWindowFrames = 0;
@@ -401,12 +401,14 @@ export class EngineDriver {
   }
 
   private emitGapAsks(now: number): void {
+    const { attemptId } = this.cfg;
+    const { delayFrames } = this.attempt;
     for (const ask of this.gapScheduler.collectDueAsks(
       this.tracker,
       this.remoteSlots,
-      this.cfg.attemptId,
+      attemptId,
       this.simFrame,
-      this.attempt.delayFrames,
+      delayFrames,
       now,
     )) {
       this.host.emitGapAsk?.(ask);
@@ -430,11 +432,7 @@ export class EngineDriver {
     });
   }
 
-  /**
-   * Vacant slots (mask bit clear but below numPlayers) never author input. The C engine's
-   * compute_confirmed_frame takes the min over ALL slots < numPlayers, so without neutral feeds
-   * its edge stall would never clear.
-   */
+  /** Vacant slots never author input; feed neutral so C compute_confirmed_frame clears edge stalls. */
   private feedVacantSlots(): void {
     if (this.cfg.mutantSkipVacantFeed === true || this.attempt.vacantSlots.length === 0) return;
     const upTo = this.simFrame + this.attempt.delayFrames;

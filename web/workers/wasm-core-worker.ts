@@ -13,7 +13,7 @@ import type { WasmWorkerBootMessage, WasmWorkerInMessage, WasmWorkerOutMessage }
  */
 interface DedicatedWorkerHost {
   addEventListener(type: 'message', listener: (ev: MessageEvent<WasmWorkerInMessage>) => void): void;
-  postMessage(msg: WasmWorkerOutMessage): void;
+  postMessage(msg: WasmWorkerOutMessage, transfer?: Transferable[]): void;
   setTimeout: typeof setTimeout;
   clearTimeout: typeof clearTimeout;
 }
@@ -206,11 +206,32 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     }
   } else if (msg.kind === 'pause') {
     driver?.pause();
+    cancelTimer();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
       driver.resume();
       schedule(0);
     }
+  } else if (msg.kind === 'export-resync-snapshot') {
+    driver?.pause();
+    cancelTimer();
+    const { generation, requestId } = msg;
+    const [d, c] = [driver, core];
+    const target = d && msg.targetFrame >= 0 ? msg.targetFrame : (d?.getConfirmedFrame() ?? -1);
+    const bytes = c && d ? ((target >= 0 ? c.exportSnapshot(target) : null) ?? c.exportSnapshot(-1)) : null;
+    if (!bytes || bytes.byteLength < 12)
+      return post({ kind: 'resync-snapshot-exported', generation, requestId, frame: -1, snapshotBytes: null });
+    const ab = bytes.slice().buffer;
+    const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true);
+    scope.postMessage({ kind: 'resync-snapshot-exported', generation, requestId, frame, snapshotBytes: ab }, [ab]);
+  } else if (msg.kind === 'install-resync-snapshot') {
+    driver?.pause();
+    cancelTimer();
+    const { generation, requestId, snapshotBytes } = msg;
+    const frame = snapshotBytes.byteLength >= 12 ? new DataView(snapshotBytes).getInt32(8, true) : msg.targetFrame;
+    const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
+    if (ok) driver?.resetResyncBaseline(frame);
+    post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
   } else {
     void handleStop(msg.generation);
   }

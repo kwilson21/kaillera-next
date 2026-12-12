@@ -52,6 +52,7 @@ export class ConfirmedTracker {
   /** Record a real authored input for `(slot, frame)`. Returns true if newly stored. */
   recordInput(slot: number, frame: number, input: N64Input): boolean {
     if (frame < 0 || slot < 0 || slot >= MAX_PLAYERS) return false;
+    if (frame <= (this.highestContiguous[slot] ?? -1)) return false;
     const seal = this.sealFrames[slot] ?? -1;
     if (seal >= 0 && frame >= seal) return false;
 
@@ -154,5 +155,23 @@ export class ConfirmedTracker {
       if (inp) out.push([f, inp]);
     }
     return out;
+  }
+
+  /** Resets input ring and seeds `[snapshotFrame .. snapshotFrame + delayFrames - 1]` baseline while preserving seals. */
+  resetResyncBaseline(snapshotFrame: number, delayFrames: number): void {
+    const base = snapshotFrame + delayFrames - 1;
+    const saved: Array<readonly [number, number, N64Input]> = [];
+    for (const slot of this.activeList)
+      if ((this.sealFrames[slot] ?? -1) > base + 1)
+        for (const [f, inp] of this.exportPreSealTail(slot, base + 1)) saved.push([slot, f, inp]);
+    this.ringFrames.fill(-1);
+    this.ringInputs.fill(undefined);
+    for (const slot of this.activeList) {
+      const seal = this.sealFrames[slot] ?? -1;
+      const clamped = seal >= 0 ? Math.min(base, seal - 1) : base;
+      this.highestContiguous[slot] = clamped;
+      this.peerAckFrame[slot] = clamped;
+    }
+    for (const [slot, f, inp] of saved) this.recordInput(slot, f, inp);
   }
 }

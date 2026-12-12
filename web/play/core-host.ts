@@ -124,9 +124,9 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private onStopped: (() => void) | null = null;
   private bootTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private nextFrontierRequestId = 1;
-  private readonly pendingFrontiers = new Map<
+  private readonly pendingRpcs = new Map<
     number,
-    { readonly resolve: (frame: number | null) => void; readonly wait: FrontierWaitHandle }
+    { readonly settle: (msg: WasmWorkerOutMessage | null) => void; readonly wait: FrontierWaitHandle }
   >();
 
   constructor(opts: CoreHostOptions<C>) {
@@ -207,38 +207,86 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   queryFrontier(departedSlot: number, timeoutMs = DEFAULT_FRONTIER_QUERY_TIMEOUT_MS): Promise<number | null> {
+    return this.runWorkerRpc(
+      timeoutMs,
+      null,
+      (requestId, generation) => ({ kind: 'query-frontier', generation, requestId, departedSlot }),
+      (m) => (m.kind === 'frontier' ? m.highestContiguousFrame : null),
+    );
+  }
+
+  exportResyncSnapshot(
+    targetFrame: number,
+    ms = 5000,
+  ): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> {
+    return this.runWorkerRpc(
+      ms,
+      null,
+      (requestId, generation) => ({ kind: 'export-resync-snapshot', generation, requestId, targetFrame }),
+      (m) =>
+        m.kind === 'resync-snapshot-exported' && m.snapshotBytes && m.frame >= 0
+          ? { frame: m.frame, bytes: new Uint8Array(m.snapshotBytes) }
+          : null,
+    );
+  }
+
+  installResyncSnapshot(targetFrame: number, bytes: Uint8Array, ms = 5000): Promise<boolean> {
+    if (bytes.byteLength === 0) return Promise.resolve(false);
+    const snapshotBytes = bytes.slice().buffer;
+    return this.runWorkerRpc(
+      ms,
+      false,
+      (requestId, generation) => ({
+        kind: 'install-resync-snapshot',
+        generation,
+        requestId,
+        targetFrame,
+        snapshotBytes,
+      }),
+      (m) => (m.kind === 'resync-snapshot-installed' ? m.ok : false),
+    );
+  }
+
+  private runWorkerRpc<T>(
+    timeoutMs: number,
+    fallback: T,
+    build: (requestId: number, generation: number) => WasmWorkerInMessage,
+    parse: (msg: WasmWorkerOutMessage) => T,
+  ): Promise<T> {
     const worker = this.worker;
-    if (!worker || !this.accepting || this.stopping) return Promise.resolve(null);
+    if (!worker || !this.accepting || this.stopping) return Promise.resolve(fallback);
     const requestId = this.nextFrontierRequestId++;
-    return new Promise<number | null>((resolve) => {
+    return new Promise<T>((resolve) => {
       let settled = false;
-      const finish = (value: number | null): void => {
+      const finish = (value: T): void => {
         if (settled) return;
         settled = true;
-        this.pendingFrontiers.delete(requestId);
+        this.pendingRpcs.delete(requestId);
         resolve(value);
       };
       const wait: FrontierWaitHandle = this.opts.startSealWait
-        ? this.opts.startSealWait(() => finish(null), timeoutMs)
+        ? this.opts.startSealWait(() => finish(fallback), timeoutMs)
         : (() => {
             const signal = AbortSignal.timeout(timeoutMs);
-            const onAbort = (): void => finish(null);
+            const onAbort = (): void => finish(fallback);
             signal.addEventListener('abort', onAbort, { once: true });
             const cleanup = (): void => signal.removeEventListener('abort', onAbort);
             return { done: cleanup, cancel: cleanup };
           })();
-      this.pendingFrontiers.set(requestId, {
-        resolve: (value) => {
+      this.pendingRpcs.set(requestId, {
+        settle: (msg) => {
           wait.done();
-          finish(value);
+          finish(msg ? parse(msg) : fallback);
         },
         wait,
       });
       try {
-        worker.postMessage({ kind: 'query-frontier', generation: this.generation, requestId, departedSlot });
+        const msg = build(requestId, this.generation);
+        if ('snapshotBytes' in msg) worker.postMessage(msg, [msg.snapshotBytes]);
+        else worker.postMessage(msg);
       } catch {
         wait.cancel();
-        finish(null);
+        finish(fallback);
       }
     });
   }
@@ -338,9 +386,8 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       return;
     }
     if (this.stopping) return;
-    if (msg.kind === 'frontier') {
-      const pending = this.pendingFrontiers.get(msg.requestId);
-      if (pending) pending.resolve(msg.highestContiguousFrame);
+    if ('requestId' in msg) {
+      this.pendingRpcs.get(msg.requestId)?.settle(msg);
       return;
     }
     if (msg.kind === 'ready' || msg.kind === 'error') {
@@ -350,11 +397,11 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   private clearPendingFrontiers(): void {
-    for (const entry of this.pendingFrontiers.values()) {
+    for (const entry of this.pendingRpcs.values()) {
       entry.wait.cancel();
-      entry.resolve(null);
+      entry.settle(null);
     }
-    this.pendingFrontiers.clear();
+    this.pendingRpcs.clear();
   }
 
   private async teardown(): Promise<void> {

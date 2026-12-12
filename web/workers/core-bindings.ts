@@ -40,6 +40,9 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_rb_get_rollbacks(): number;
   _kn_host_rb_get_frame(): number;
   _kn_host_rb_sample_confirmed_hash(frame: number): number;
+  _kn_host_rb_export_snapshot(targetFrame: number, outBuf: number, maxSize: number): number;
+  _kn_host_rb_install_resync_snapshot(buf: number, size: number): number;
+  _kn_host_set_early_video?(enabled: number): void;
   _kn_host_rb_destroy(): void;
   _kn_host_deinit(): void;
 }
@@ -58,6 +61,9 @@ export interface LoadedCore {
   rbInit(attemptId: number, localSlot: number, numPlayers: number, delayFrames: number): void;
   setNeuralEnabled?(enabled: boolean): void;
   loadNeuralWeights?(modelB64: string): boolean;
+  setEarlyVideo?(enabled: boolean): void;
+  exportSnapshot(targetFrame: number): Uint8Array | null;
+  installResyncSnapshot(bytes: Uint8Array): boolean;
   readonly bridge: CoreBridge;
   /** Idempotent and non-throwing: rb_destroy, deinit, then `loseContext()` so the GPU memory is released. */
   dispose(): { contextLost: boolean };
@@ -151,6 +157,16 @@ export function uploadNeuralWeights(core: WasmCoreModule, modelB64: string): boo
   }
 }
 
+const withBuf = <T>(c: WasmCoreModule, n: number, fb: T, fn: (ptr: number) => T): T => {
+  const ptr = n > 0 ? c._malloc(n) : 0;
+  if (ptr === 0) return fb;
+  try {
+    return fn(ptr);
+  } finally {
+    c._free(ptr);
+  }
+};
+
 /** Creates the WebGL2 context on `canvas`, instantiates the core, loads the ROM and runs one boot frame. */
 export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer): Promise<LoadedCore> {
   const gl = canvas.getContext('webgl2', {
@@ -191,6 +207,21 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
     },
     loadNeuralWeights(modelB64) {
       return uploadNeuralWeights(core, modelB64);
+    },
+    setEarlyVideo(enabled) {
+      core._kn_host_set_early_video?.(enabled ? 1 : 0);
+    },
+    exportSnapshot(targetFrame) {
+      const n = core._kn_host_rb_export_snapshot(targetFrame, 0, 0) >>> 0;
+      return withBuf(core, n, null, (p) =>
+        core._kn_host_rb_export_snapshot(targetFrame, p, n) >>> 0 === n ? core.HEAPU8.slice(p, p + n) : null,
+      );
+    },
+    installResyncSnapshot(bytes) {
+      return withBuf(core, bytes.byteLength, false, (p) => {
+        core.HEAPU8.set(bytes, p);
+        return core._kn_host_rb_install_resync_snapshot(p, bytes.byteLength) === 0;
+      });
     },
     bridge: buildBridge(core),
     dispose() {
