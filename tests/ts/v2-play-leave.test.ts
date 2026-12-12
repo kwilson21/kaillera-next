@@ -5,8 +5,15 @@ import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { ClientWsMessageSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
+import { EngineSession, type EngineHostPort } from '../../web/play/engine-session.ts';
+import { recoverInvalid } from '../../web/play/host-return-runtime.ts';
 import type { MountedPlayApp } from '../../web/play/index.ts';
+import { parsePlayLaunchParams } from '../../web/play/launch-params.ts';
 import { idSelector, PLAY_IDS } from '../../web/play/play-ids.ts';
+import { createShellBinder } from '../../web/play/shell-binder.ts';
+import { tokenClaims } from '../../web/play/token-claims.ts';
+import { RoomWsClient } from '../../web/transport/room-ws-client.ts';
 
 /**
  * Leave-room wiring of the real play bootstrap (`web/play/index.ts`, the `onLeave` callback it hands to
@@ -23,6 +30,8 @@ export function mountLiveEmulator(opts) {
   probe.roomIds.push(opts.roomId);
   probe.onReturnToLobby = opts.onReturnToLobby;
   probe.deferStartMatch = opts.deferStartMatch;
+  probe.onShellEvent = opts.onShellEvent;
+  probe.onOwnRomHashed = opts.onOwnRomHashed;
   return {
     applyRoomView() {},
     setAudioMuted() {},
@@ -37,8 +46,11 @@ interface LiveEmulatorProbe {
   roomIds: string[];
   /** `dispose()` calls on the handle the bootstrap holds. */
   disposed: number;
+  navigated?: string[];
   onReturnToLobby?: (() => void) | undefined;
   deferStartMatch?: ((resume: () => void) => void) | undefined;
+  onShellEvent?: ((ev: { readonly type: string }) => void) | undefined;
+  onOwnRomHashed?: ((hashed: boolean) => void) | undefined;
 }
 
 type MountPlayV2Dom = (doc: Document, opts: { readonly fetchImpl: typeof fetch }) => Promise<MountedPlayApp | null>;
@@ -122,8 +134,9 @@ class FakeDialogElement extends EventTarget {
   returnValue = '';
   hidden = true;
   readonly classList = { toggle: () => false };
+  readonly buttons = new Map(['host', 'guest'].map((k) => [`[value="${k}"]`, new FakeElement()]));
   getAttribute = () => 'title';
-  querySelector = () => null;
+  querySelector = (sel: string): FakeElement | null => this.buttons.get(sel) ?? null;
   showModal = (): void => void (this.open = true);
   close = (val?: string): void => {
     if (val !== undefined) this.returnValue = val;
@@ -157,8 +170,10 @@ const UI_SELECTORS = [
 interface FakePage {
   readonly doc: Document;
   readonly leaveBtn: FakeElement;
+  readonly toolbarEnd: FakeElement;
   readonly errorMsg: FakeElement;
   readonly consentDialog: FakeDialogElement;
+  readonly hostReturnDialog: FakeDialogElement;
 }
 
 function fakePage(withStage: boolean): FakePage {
@@ -169,6 +184,8 @@ function fakePage(withStage: boolean): FakePage {
   const errorMsg = new FakeElement();
   errorMsg.errorCard = new FakeElement();
   const consentDialog = new FakeDialogElement();
+  const hostReturnDialog = new FakeDialogElement();
+  const toolbarEnd = new FakeElement();
   // SAFETY: the stand-in starts empty and is given exactly the Document members queryPlayUiDom and mountPlayV2Dom read.
   const bare = Object.create(null) satisfies object as Document;
   const doc = Object.assign(bare, {
@@ -180,10 +197,14 @@ function fakePage(withStage: boolean): FakePage {
           ? errorMsg
           : id === PLAY_IDS.trainingConsentDialog
             ? consentDialog
-            : null,
+            : id === PLAY_IDS.hostReturnDialog
+              ? hostReturnDialog
+              : id === PLAY_IDS.toolbarEnd
+                ? toolbarEnd
+                : (byId.get(`#${id}`) ?? null),
     createElement: () => new FakeElement(),
   });
-  return { doc, leaveBtn, errorMsg, consentDialog };
+  return { doc, leaveBtn, toolbarEnd, errorMsg, consentDialog, hostReturnDialog };
 }
 
 const SOLO_ROOM = 'LEAVE1';
@@ -192,11 +213,27 @@ const SOLO_ROOM = 'LEAVE1';
  * Runs `body` with the browser globals `mountPlayV2Dom` reads (solo launch URL so it never opens a WebSocket) and a
  * fresh live-emulator probe, restoring a Node-global state afterwards.
  */
-async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>): Promise<void> {
-  const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0 };
+class Mem extends Map<string, string> {
+  getItem = (k: string) => this.get(k) ?? null;
+  setItem = (k: string, v: string) => void this.set(k, v);
+  removeItem = (k: string) => void this.delete(k);
+}
+type PlayCtx = { local: Mem; session: Mem; sent: string[]; ws: EventTarget[] };
+async function withPlayGlobals(
+  body: (probe: LiveEmulatorProbe, stores: PlayCtx) => Promise<void>,
+  search = `?room=${SOLO_ROOM}&pid=p1&name=Alice&solo=1`,
+): Promise<void> {
+  const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0, navigated: [] };
+  const x: PlayCtx = { local: new Mem(), session: new Mem(), sent: [], ws: [] };
+  const w = { readyState: 1, send: (d: string) => void x.sent.push(d), close: () => {} };
+  const W = new Proxy(EventTarget, { construct: () => x.ws[x.ws.push(Object.assign(new EventTarget(), w)) - 1]! });
+  const prevWs = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
   const names = [
     'knLeaveProbe',
     'location',
+    'history',
+    'localStorage',
+    'sessionStorage',
     'HTMLElement',
     'HTMLDialogElement',
     'addEventListener',
@@ -206,11 +243,16 @@ async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>
   for (const name of [...names, ...caps]) assert.equal(Reflect.has(globalThis, name), false, `unexpected ${name}`);
   Reflect.set(globalThis, 'knLeaveProbe', probe);
   Reflect.set(globalThis, 'location', {
-    search: `?room=${SOLO_ROOM}&pid=p1&name=Alice&solo=1`,
+    search,
     protocol: 'https:',
     host: 'example.test',
     origin: 'https://example.test',
+    replace: (u: string) => void probe.navigated!.push(u),
   });
+  Reflect.set(globalThis, 'history', { replaceState: () => {} });
+  Reflect.set(globalThis, 'localStorage', x.local);
+  Reflect.set(globalThis, 'sessionStorage', x.session);
+  Reflect.set(globalThis, 'WebSocket', W);
   Reflect.set(globalThis, 'HTMLElement', FakeHtmlElement);
   Reflect.set(globalThis, 'HTMLDialogElement', FakeDialogElement);
   Reflect.set(globalThis, 'addEventListener', () => {});
@@ -227,9 +269,11 @@ async function withPlayGlobals(body: (probe: LiveEmulatorProbe) => Promise<void>
     },
   );
   try {
-    await body(probe);
+    await body(probe, x);
   } finally {
     for (const name of [...names, ...caps]) Reflect.deleteProperty(globalThis, name);
+    if (prevWs) Object.defineProperty(globalThis, 'WebSocket', prevWs);
+    else Reflect.deleteProperty(globalThis, 'WebSocket');
   }
 }
 
@@ -269,8 +313,11 @@ function settle(): Promise<void> {
   });
 }
 
-test('Leave disposes the live emulator exactly once and drops the reference', () =>
-  withPlayGlobals(async (probe) => {
+test('Leave disposes the live emulator exactly once, clears return tokens, and calls navigate("/")', () =>
+  withPlayGlobals(async (probe, stores) => {
+    const ks = ['kn-host-return:LEAVE1', 'kn-player-return:LEAVE1', 'kn-player-return:LEAVE1:p1'];
+    for (const k of ks) stores.local.setItem(k, 't');
+    stores.session.setItem('kn-reconnect-token:LEAVE1', 't');
     const page = fakePage(true);
     const app = await mount(page);
     try {
@@ -293,6 +340,8 @@ test('Leave disposes the live emulator exactly once and drops the reference', ()
         'the real Leave handler ran (controller.leave + view model)',
       );
       assert.equal(probe.disposed, 1, 'Leave disposes the live emulator');
+      assert.deepEqual([probe.navigated, stores.session.getItem('kn-reconnect-token:LEAVE1')], [['/'], null]);
+      for (const k of ks) assert.equal(stores.local.getItem(k), null);
 
       page.leaveBtn.click();
       assert.equal(probe.disposed, 1, 'a second Leave must not dispose the already-disposed emulator again');
@@ -387,7 +436,12 @@ test('showFatalError disposes the live emulator, closes controller/wsClient, and
 test('Return to Lobby sends end-attempt with active attemptId for host only (never guest or lobby state)', async () => {
   const runRoleCase = async (pid: string, name: string): Promise<string[]> => {
     const sent: string[] = [];
-    const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0 };
+    const probe: LiveEmulatorProbe = { mounts: 0, roomIds: [], disposed: 0, navigated: [] };
+    const bu = new Set<(e: Event) => void>();
+    const fireBu = (e = new Event('beforeunload', { cancelable: true })) => (
+      bu.forEach((f) => f(e)),
+      e.defaultPrevented
+    );
     interface FakeWsEvent {
       readonly data?: string;
     }
@@ -434,11 +488,14 @@ test('Return to Lobby sends end-attempt with active attemptId for host only (nev
       protocol: 'https:',
       host: 'example.test',
       origin: 'https://example.test',
+      replace: (u: string) => void probe.navigated!.push(u),
     });
+    const evFn = (a: boolean) => (t: string, f: (e: Event) => void) =>
+      t === 'beforeunload' && (a ? bu.add(f) : bu.delete(f));
     Reflect.set(globalThis, 'HTMLElement', FakeHtmlElement);
     Reflect.set(globalThis, 'HTMLDialogElement', FakeDialogElement);
-    Reflect.set(globalThis, 'addEventListener', () => {});
-    Reflect.set(globalThis, 'removeEventListener', () => {});
+    Reflect.set(globalThis, 'addEventListener', evFn(true));
+    Reflect.set(globalThis, 'removeEventListener', evFn(false));
     Reflect.set(globalThis, 'WebSocket', FakeWs);
     Reflect.set(globalThis, 'RTCPeerConnection', function () {});
     Reflect.set(globalThis, 'crossOriginIsolated', true);
@@ -499,6 +556,12 @@ test('Return to Lobby sends end-attempt with active attemptId for host only (nev
           view: baseView,
         }),
       });
+      probe.onOwnRomHashed?.(true);
+      probe.onShellEvent?.({ type: pid === 'p1' ? 'START_CLICK' : 'MATCH_STARTED' });
+      probe.onShellEvent?.({ type: 'CORE_READY' });
+      assert.equal(fireBu(), pid === 'p1');
+      page.toolbarEnd.click();
+      assert.deepEqual(probe.navigated, []);
       probe.onReturnToLobby?.();
       // Lobby state must not emit end-attempt even for host
       sock.emit('message', {
@@ -508,18 +571,133 @@ test('Return to Lobby sends end-attempt with active attemptId for host only (nev
         }),
       });
       probe.onReturnToLobby?.();
+      if (pid === 'p1') assert.deepEqual([page.leaveBtn.click(), fireBu(), probe.navigated], [undefined, false, ['/']]);
       return sent;
     } finally {
       app.dispose();
+      assert.equal(bu.size, 0);
       for (const name of globals) Reflect.deleteProperty(globalThis, name);
     }
   };
 
   const hostSent = await runRoleCase('p1', 'Alice');
   const hostEnds = hostSent.filter((raw) => raw.includes('"end-attempt"'));
-  assert.deepEqual(hostEnds, [JSON.stringify({ type: 'end-attempt', attemptId: 3 })]);
+  assert.deepEqual(hostEnds, Array(2).fill(JSON.stringify({ type: 'end-attempt', attemptId: 3 })));
 
   const guestSent = await runRoleCase('p2', 'Bob');
   const guestEnds = guestSent.filter((raw) => raw.includes('"end-attempt"'));
   assert.deepEqual(guestEnds, []);
+});
+
+test('EngineSession.boot() awaits in-flight teardown() for Match #2', async () => {
+  const boots: number[] = [];
+  const rem: number[] = [];
+  let done: (() => void) | null = null;
+  const noop = () => {};
+  const sab = new SharedArrayBuffer(64);
+  const boot = async (p: { attemptId: number }) => void boots.push(p.attemptId);
+  const stop = () => new Promise<void>((r) => void (done = r));
+  const host: EngineHostPort = { boot, stop, postRemoteInput: (_s, f) => void rem.push(f), postRemoteAck: noop };
+  const o1 = { host, inputSab: sab, audioSab: sab, soloRequested: false, getLocalSlot: () => 0 };
+  const o2 = { ensureAudioStarted: async () => 48000, onSpectating: noop, onBootFailed: assert.fail, onTornDown: noop };
+  const s = new EngineSession({ ...o1, ...o2 });
+  await s.setRom({ sha256: 'a'.repeat(64), name: 'SSB.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array([1]) });
+  const s0 = (i: number) =>
+    `{"slot":${i},"pid":"p1","name":"A","seatGeneration":1,"connected":true,"disconnectedAtMs":null,"sfuOnlyPreferred":false,"romReady":true,"sealedAtFrame":null}`;
+  const seats = [0, 1, 2, 3].map(s0).join(',');
+  const raw = (a: number, st: string) =>
+    `{"roomId":"RET01","roomVersion":${a + 1},"engineVersion":"v2","mode":"rollback","listed":true,"hasPassword":false,"captureAllowed":false,"roomOwnerId":"p1","matchHostSlot":${st === 'playing' ? 0 : null},"attemptId":${a},"delay":2,"gameId":"ssb64","romSha256":"${'a'.repeat(64)}","sessionSaveHash":null,"spectatorCount":0,"state":"${st}","seats":[${seats}]}`;
+  for (const x of [1, 0, 2, 2])
+    await (s.applyRoomView(RoomViewSchema.parse(JSON.parse(raw(x || 1, x ? 'playing' : 'lobby')))), settle());
+  assert.deepEqual(boots, [1]);
+  s.routeRemoteInput(2, 1, 7, { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 });
+  await (done!(), settle().then(settle));
+  assert.deepEqual([boots, rem], [[1, 2], [7]]);
+});
+
+test('token-claims.ts and launch-params.ts normalize v2/legacy tokens and return/spectate params', () => {
+  const eq: typeof assert.deepEqual = assert.deepEqual;
+  const b64 = (o: Record<string, string | number>) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const v2 = `${b64({ kind: 'reconnect', roomId: 'RM1', pid: 'p1', seatGeneration: 1, attemptId: 0, exp: 9e9 })}.Sig_A-B`;
+  const leg = `${b64({ k: 'reconnect', room: 'RM1', pid: 'p1', exp: 9e9 })}.${'a'.repeat(64)}`;
+  const exp = { k: 'reconnect', room: 'RM1', pid: 'p1', exp: 9e9 };
+  eq([tokenClaims(v2), tokenClaims(leg), tokenClaims('bad.token'), tokenClaims(null)], [exp, exp, null, null]);
+  const p = parsePlayLaunchParams('?room=RM1&pid=p-check&returnHost=1&spectate=1', '#returnPlayer=p-9');
+  eq([p.roomId, p.pid, p.role, p.returnHost, p.returnPlayer], ['RM1', 'p-check', 'spectator', true, 'p-9']);
+  const b = parsePlayLaunchParams('?room=RM1');
+  eq([b.role, b.returnHost, b.returnPlayer], ['player', false, null]);
+});
+
+test('#host-return-dialog host/guest/back & INVALID_RECONNECT_TOKEN recovery', async () => {
+  const tok = `${Buffer.from('{"kind":"reconnect","roomId":"HR1","pid":"p-host","seatGeneration":1,"attemptId":0,"exp":9999999999}').toString('base64url')}.Sig_B64-Url`;
+  type Cb = (pg: FakePage, p: LiveEmulatorProbe, c: PlayCtx) => void;
+  const go = (q: string, fn: Cb) =>
+    withPlayGlobals(async (p, c) => {
+      c.local.setItem('kn-host-return:HR1', tok);
+      if (q.includes('returnHost=1')) c.session.setItem('kn-reconnect-token:HR1', tok);
+      const pg = fakePage(true),
+        app = await mount(pg);
+      return (async () => fn(pg, p, c))().finally(() => app.dispose());
+    }, q);
+  const fire = (c: PlayCtx, t: string, data?: string) =>
+    c.ws[0]!.dispatchEvent(data ? Object.assign(new Event(t), { data }) : new Event(t));
+  const openJoin = (c: PlayCtx) => (fire(c, 'open'), ClientWsMessageSchema.parse(JSON.parse(c.sent[0]!)));
+  await go('?room=HR1&name=A', (pg, _, c) => {
+    const d = pg.hostReturnDialog;
+    assert.equal(d.open && !d.buttons.get('[value="host"]')?.hidden && !d.buttons.get('[value="guest"]')?.hidden, true);
+    assert.equal(c.ws.length, 0);
+    d.close('host');
+    const j = openJoin(c);
+    assert.ok(j.type === 'join' && j.pid === 'p-host' && j.reconnectToken === tok);
+  });
+  await go('?room=HR1&name=A', (pg, _, c) => {
+    pg.hostReturnDialog.close('guest');
+    const j = openJoin(c);
+    assert.ok(j.type === 'join' && j.pid !== 'p-host' && j.reconnectToken === undefined);
+  });
+  await go('?room=HR1&name=A', (pg, p, c) => {
+    pg.hostReturnDialog.close('back');
+    assert.deepEqual([p.navigated, c.ws.length], [['/'], 0]);
+  });
+  await go('?room=HR1&returnHost=1&name=A', (__, _, c) => {
+    fire(c, 'open');
+    fire(c, 'message', JSON.stringify({ type: 'error', code: 'INVALID_RECONNECT_TOKEN', message: 'Expired' }));
+    assert.equal(c.local.getItem('kn-host-return:HR1') ?? c.session.getItem('kn-reconnect-token:HR1'), null);
+    assert.equal(c.ws.length, 1);
+  });
+  await go('?room=HR1&name=A', (pg, p, c) => {
+    pg.hostReturnDialog.close('host');
+    fire(c, 'open');
+    Reflect.set(c.ws[0]!, 'send', () => assert.fail('DOMException: send failed'));
+    pg.leaveBtn.click();
+    assert.deepEqual([c.local.getItem('kn-host-return:HR1'), p.navigated], [null, ['/']]);
+  });
+});
+
+test('Gate 2: ShellBinder.setLocalPid updates syncFromRoomView & recoverInvalid returns playing->lobby', () => {
+  const pg = fakePage(true);
+  const sh = createShellBinder({ doc: pg.doc, localPid: 'p1', soloRequested: false, debugUi: false });
+  const mkS = (i: number) =>
+    `{"slot":${i},"pid":"p${i}","name":"A","seatGeneration":1,"connected":true,"disconnectedAtMs":null,"sfuOnlyPreferred":false,"romReady":${i === 1},"sealedAtFrame":null}`;
+  const raw = (st: string) =>
+    `{"roomId":"G20","roomVersion":1,"engineVersion":"v2","mode":"streaming","listed":true,"hasPassword":false,"captureAllowed":false,"roomOwnerId":"p2","matchHostSlot":1,"attemptId":1,"delay":2,"gameId":"ssb64","romSha256":"${'a'.repeat(64)}","sessionSaveHash":null,"spectatorCount":0,"state":"${st}","seats":[${[0, 1, 2, 3].map(mkS).join(',')}]}`;
+  const vL = RoomViewSchema.parse(JSON.parse(raw('lobby')));
+  const vP = RoomViewSchema.parse(JSON.parse(raw('playing')));
+  const st = (v: ReturnType<typeof RoomViewSchema.parse>, r: boolean) => (sh.syncFromRoomView(v, r), sh.getState());
+  assert.deepEqual([st(vL, true).readyCount, st(vP, false).screen], [1, 'lobby']);
+  sh.setLocalPid!('p0');
+  const rc2 = st(vL, true).readyCount;
+  st(vP, false);
+  assert.deepEqual([rc2, sh.dispatch({ type: 'CORE_READY' }).screen], [2, 'playing']);
+  const ws: RoomWsClient = Object.assign(Object.create(RoomWsClient.prototype), {
+    setReconnectToken: () => {},
+    close: () => {},
+  });
+  const lp = parsePlayLaunchParams('?room=G20');
+  recoverInvalid('INVALID_RECONNECT_TOKEN', 'E', pg.doc, lp, 'p0', ws, sh, null, assert.fail);
+  const d = pg.hostReturnDialog,
+    s = sh.getState();
+  assert.deepEqual([s.screen, s.activeDialog, d.hidden], ['lobby', PLAY_IDS.hostReturnDialog, false]);
+  assert.deepEqual([d.buttons.get('[value="host"]')?.hidden, d.buttons.get('[value="guest"]')?.hidden], [true, false]);
+  sh.dispose();
 });
