@@ -6,6 +6,8 @@ import {
   LIVEKIT_CONTROL_CHUNK_BYTES,
   emitLiveKitSubscribedTrack,
   encodeLiveKitControlFrames,
+  extractLiveKitIdentityPrefix,
+  parseLiveKitSlotFromIdentity,
   publishLiveKitMediaList,
   reassembleLiveKitControlChunk,
   unpublishLiveKitMediaList,
@@ -41,28 +43,11 @@ export interface LiveKitPublishOptions {
   readonly destinationIdentities?: readonly string[];
 }
 
-function extractLiveKitIdentityPrefix(token: string): string | null {
-  const rawPayload = token.split('.')[1];
-  if (!rawPayload) return null;
-  try {
-    const b64 = rawPayload.replaceAll('-', '+').replaceAll('_', '/');
-    const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
-    const parsed: unknown = JSON.parse(globalThis.atob(padded));
-    if (typeof parsed !== 'object' || parsed === null || !('sub' in parsed) || typeof parsed.sub !== 'string') {
-      return null;
-    }
-    const match = /^([A-Za-z0-9]{3,16}:\d+):[0-3]:(?:player|spectator)$/.exec(parsed.sub);
-    return match ? `${match[1]}:` : null;
-  } catch {
-    return null;
-  }
-}
-
 function asMediaTrack(track: SfuMediaTrackLike): MediaStreamTrack | null {
   return typeof MediaStreamTrack !== 'undefined' && track instanceof MediaStreamTrack ? track : null;
 }
 
-export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined) => void;
+export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined, participantIdentity?: string) => void;
 
 export interface LiveKitRoomLike {
   connect(url: string, token: string): Promise<void>;
@@ -111,8 +96,12 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
           await room.localParticipant.publishData(payload, publishOpts);
         },
         onDataReceived(handler: LiveKitDataHandler): () => void {
-          const listener = (payload: Uint8Array, _p?: RemoteParticipant, _k?: DataPacket_Kind, topic?: string): void =>
-            handler(payload, topic);
+          const listener = (
+            payload: Uint8Array,
+            participant?: RemoteParticipant,
+            _k?: DataPacket_Kind,
+            topic?: string,
+          ): void => handler(payload, topic, participant?.identity);
           room.on(lk.RoomEvent.DataReceived, listener);
           return () => void room.off(lk.RoomEvent.DataReceived, listener);
         },
@@ -122,18 +111,27 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
         async publishTrack(track, opts) {
           const mt = asMediaTrack(track);
           if (!mt) throw new Error('LiveKit publishTrack requires a MediaStreamTrack');
-          const pub = await room.localParticipant.publishTrack(mt, opts?.name ? { name: opts.name } : undefined);
-          const lt = pub.track;
+          const pubOpts = opts?.name ? { name: opts.name } : undefined;
+          let activeTrack: SfuMediaTrackLike | null = track;
+          let pub: Awaited<ReturnType<typeof room.localParticipant.publishTrack>> | undefined =
+            await room.localParticipant.publishTrack(mt, pubOpts);
           return {
             get track() {
-              return lt?.mediaStreamTrack ?? track;
+              return activeTrack;
             },
             async replaceTrack(withTrack) {
               if (withTrack === null) {
-                return void (await room.localParticipant.unpublishTrack(lt?.mediaStreamTrack ?? mt));
+                const cur = pub?.track?.mediaStreamTrack ?? asMediaTrack(activeTrack ?? track);
+                activeTrack = null;
+                pub = undefined;
+                if (cur) await room.localParticipant.unpublishTrack(cur);
+                return;
               }
               const next = asMediaTrack(withTrack);
-              if (next && lt) await lt.replaceTrack(next);
+              if (!next) throw new Error('LiveKit replaceTrack requires a MediaStreamTrack');
+              if (pub?.track) await pub.track.replaceTrack(next);
+              else pub = await room.localParticipant.publishTrack(next, pubOpts);
+              activeTrack = withTrack;
             },
           };
         },
@@ -158,14 +156,7 @@ export interface LiveKitAdapterOptions {
   readonly mediaTimeoutMs?: number | undefined;
 }
 
-/**
- * Lazy-loaded LiveKit SFU Transport Adapter (ADR v3.1 D2, D7, D8).
- * - Conforms to `SfuTransportAdapter` (`provider = 'livekit'`)
- * - Dynamically imports `livekit-client` only inside `connect()`
- * - Routes binary `inputs` with lossy/unreliable semantics (`reliable: false`)
- * - Routes Zod-validated JSON `control` messages with reliable ordered semantics (`reliable: true`)
- * - Cleans up all listeners and disconnects the room cleanly on `disconnect()` / `close()`
- */
+/** Lazy-loaded LiveKit SFU Transport Adapter (ADR v3.1 D2, D7, D8). */
 export class LiveKitAdapter implements SfuTransportAdapter {
   readonly provider = 'livekit' as const;
   readonly localSlot: number;
@@ -228,23 +219,15 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       this.room = room;
 
       this.unsubscribers = [
-        room.onDataReceived((payload, topic) => {
-          this.handleDataReceived(payload, topic);
-        }),
+        room.onDataReceived((p, topic, pid) => this.handleDataReceived(p, topic, pid)),
         room.onReconnecting(() => {
-          if (this.state !== 'closed') {
-            this.state = 'reconnecting';
-          }
+          if (this.state !== 'closed') this.state = 'reconnecting';
         }),
         room.onReconnected(() => {
-          if (this.state !== 'closed') {
-            this.state = 'connected';
-          }
+          if (this.state !== 'closed') this.state = 'connected';
         }),
         room.onDisconnected(() => {
-          if (this.state !== 'closed') {
-            this.state = 'disconnected';
-          }
+          if (this.state !== 'closed') this.state = 'disconnected';
         }),
       ];
       if (room.onTrackSubscribed) {
@@ -456,7 +439,10 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     this.room = null;
     if (activeRoom) {
       if (activeRoom.unpublishTrack) {
-        for (const t of staleTracks) void activeRoom.unpublishTrack(t.sender?.track ?? t.track).catch(() => {});
+        for (const t of staleTracks) {
+          const cur = t.sender ? t.sender.track : t.track;
+          if (cur) void activeRoom.unpublishTrack(cur).catch(() => {});
+        }
       }
       void activeRoom.disconnect().catch(() => {
         // Ignore errors from closing an already disconnected room.
@@ -464,29 +450,37 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     }
   }
 
-  private handleDataReceived(payload: Uint8Array, topic: string | undefined): void {
+  private handleDataReceived(payload: Uint8Array, topic: string | undefined, participantIdentity?: string): void {
+    const verifiedSlot = participantIdentity !== undefined ? parseLiveKitSlotFromIdentity(participantIdentity) : null;
+    if (participantIdentity !== undefined && verifiedSlot === null) return;
     if (topic === LIVEKIT_TOPIC_INPUTS) {
       if (payload.byteLength < 2) return;
-      this.bytesReceived += payload.byteLength;
-      const fromSlot = (payload[0] ?? 0) & 0x03;
       const body = payload.subarray(1);
-      for (const handler of this.inputHandlers) {
-        handler(fromSlot, body);
+      if (
+        verifiedSlot !== null &&
+        body.byteLength >= 16 &&
+        body[0] === 0x4b &&
+        body[1] === 0x4e &&
+        ((body[3] ?? 0) & 0x03) !== verifiedSlot
+      ) {
+        return;
       }
+      this.bytesReceived += payload.byteLength;
+      const fromSlot = verifiedSlot ?? (payload[0] ?? 0) & 0x03;
+      for (const handler of this.inputHandlers) handler(fromSlot, body);
       return;
     }
 
     if (topic === LIVEKIT_TOPIC_CONTROL) {
       this.bytesReceived += payload.byteLength;
-      const assembled = reassembleLiveKitControlChunk(this.pendingControlChunks, payload);
+      const assembled = reassembleLiveKitControlChunk(this.pendingControlChunks, payload, verifiedSlot);
       if (!assembled) return;
       try {
         const text = this.decoder.decode(assembled);
         const checked = ControlEnvelopeSchema.safeParse(JSON.parse(text));
         if (!checked.success) return;
-        for (const handler of this.controlHandlers) {
-          handler(checked.data.fromSlot, checked.data.message);
-        }
+        const fromSlot = verifiedSlot ?? checked.data.fromSlot;
+        for (const handler of this.controlHandlers) handler(fromSlot, checked.data.message);
       } catch {
         // Ignore malformed control payloads safely.
       }
