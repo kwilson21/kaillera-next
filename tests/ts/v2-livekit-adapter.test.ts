@@ -497,7 +497,8 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       const stops: boolean[] = [];
       const [pubTracks, rtTracks]: [object[], object[]] = [[], []];
       let [release, hook]: [() => void, (() => Promise<void>) | null] = [() => {}, null];
-      const [noop, n] = [async () => {}, () => {}];
+      const noop = async () => {};
+      const handlers = new Map<string, (...args: never[]) => void>();
       const rt = async (x: MediaStreamTrack) => (hook && (await hook()), rtTracks.push(x), { mediaStreamTrack: x });
       const pubT = async (mt: MediaStreamTrack) => (
         pubTracks.push(mt),
@@ -507,8 +508,8 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       class FakeSdkRoom {
         connect = noop;
         disconnect = noop;
-        on = n;
-        off = n;
+        on = (e: string, h: (...args: never[]) => void) => void handlers.set(e, h);
+        off = (e: string) => void handlers.delete(e);
         localParticipant = { publishData: noop, publishTrack: pubT, unpublishTrack: unpub };
       }
       const { RoomEvent } = await import('livekit-client');
@@ -516,6 +517,49 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       const adapter = new LiveKitAdapter({ localSlot: 0, loadLiveKit, mediaTimeoutMs: 15 });
       const c1 = { provider: 'livekit' as const, endpointUrl: 'wss://lk.test', sessionId: 's1' };
       await adapter.connect({ ...c1, token: 'h.e30=.s', role: 'player', expiresAtMs: 9e12 });
+      const subFn = handlers.get(RoomEvent.TrackSubscribed);
+      assert.ok(subFn);
+      let setDelayVal = -1;
+      const rxFallback = { playoutDelayHint: 0.4 };
+      interface FakeSubTrack {
+        mediaStreamTrack: FakeMst;
+        setPlayoutDelay?: (s: number) => void;
+        receiver?: { playoutDelayHint?: number };
+      }
+      interface FakeSubPub {
+        track?: FakeSubTrack;
+      }
+      interface FakeSubPart {
+        identity: string;
+      }
+      const remoteTracks: unknown[] = [];
+      adapter.onRemoteMedia((ev) => void remoteTracks.push(ev.track));
+      // SAFETY: test invokes the TrackSubscribed handler registered by loadDefaultLiveKit with fake track/pub/participant.
+      const emitSub = subFn as (t: FakeSubTrack, pub: FakeSubPub, p: FakeSubPart) => void;
+      emitSub(
+        { mediaStreamTrack: new FakeMst(), setPlayoutDelay: (s: number) => void (setDelayVal = s) },
+        {},
+        { identity: 'RM1:1:0:host' },
+      );
+      emitSub({ mediaStreamTrack: new FakeMst(), receiver: rxFallback }, {}, { identity: 'RM1:1:0:host' });
+      const frozenRx = Object.freeze({ playoutDelayHint: 0.4 });
+      const getterRx = {
+        get playoutDelayHint() {
+          return 0.4;
+        },
+      };
+      emitSub({ mediaStreamTrack: new FakeMst(), receiver: frozenRx }, {}, { identity: 'RM1:1:0:host' });
+      emitSub({ mediaStreamTrack: new FakeMst(), receiver: getterRx }, {}, { identity: 'RM1:1:0:host' });
+      assert.deepEqual(
+        [
+          setDelayVal,
+          rxFallback.playoutDelayHint,
+          frozenRx.playoutDelayHint,
+          getterRx.playoutDelayHint,
+          remoteTracks.length,
+        ],
+        [0, 0, 0.4, 0.4, 4],
+      );
       const [v1, a1, v2, vLate, vNext] = [
         new FakeMst(),
         Object.assign(new FakeMst(), { kind: 'audio' }),

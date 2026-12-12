@@ -687,4 +687,122 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
       Object.defineProperty(globalThis, 'location', { value: origLocation, configurable: true });
     }
   });
+
+  it('createRoomSfuConnector resets connectedSlot on attach=false, auto-retries after 2s cooldown, and cancels on dispose', async () => {
+    const [origLoc, origAdd, origRem] = [
+      globalThis.location,
+      globalThis.addEventListener,
+      globalThis.removeEventListener,
+    ];
+    const evTarget = new EventTarget();
+    Object.defineProperty(globalThis, 'location', { value: { origin: 'https://v2.example.test' }, configurable: true });
+    Object.defineProperty(globalThis, 'addEventListener', {
+      value: evTarget.addEventListener.bind(evTarget),
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'removeEventListener', {
+      value: evTarget.removeEventListener.bind(evTarget),
+      configurable: true,
+    });
+    try {
+      const setup = (failFirst: boolean) => {
+        let [now, attempts, connectedCount, attachSettled] = [10_000, 0, 0, 0];
+        const transport = new DeferredSfuTransport();
+        const playTransport = mountPlayTransport({
+          sfu: transport,
+          fetchImpl: async () => new Response('{}', { status: 200 }),
+          roomId: 'TEST01',
+          localPid: 'p1',
+          getReconnectToken: () => 'tok-1',
+        });
+        const origAttach = transport.attachAndConnect.bind(transport);
+        transport.attachAndConnect = async (slot, creds, factory, timeoutMs) => {
+          const ok = failFirst && attempts === 1 ? false : await origAttach(slot, creds, factory, timeoutMs);
+          attachSettled += 1;
+          return ok;
+        };
+        const connector = createRoomSfuConnector({
+          roomId: 'TEST01',
+          pid: 'p1',
+          role: 'player',
+          sfuProvider: 'cloudflare-realtime',
+          nowMs: () => now,
+          fetchImpl: async () => (
+            (attempts += 1),
+            Response.json({
+              provider: 'cloudflare-realtime',
+              roomId: 'TEST01',
+              attemptId: 1,
+              slot: 0,
+              canPublishMedia: true,
+              canSendInputs: true,
+              endpointUrl: 'https://rtc.live.cloudflare.com/v1/apps/raw',
+              token: 'tok-1',
+            })
+          ),
+          transport,
+          playTransport,
+          getReconnectToken: () => 'tok-1',
+          createTransport: async (_p, slot) => ({
+            provider: 'cloudflare-realtime',
+            localSlot: slot,
+            connect: async () => {},
+            disconnect() {},
+            getState: () => 'connected',
+            getActivePath: () => 'sfu',
+            getRttMs: () => 10,
+            sendInputs() {},
+            sendControl() {},
+            onInputs: () => () => {},
+            onControl: () => () => {},
+            switchPath() {},
+            close() {},
+            getDiagnostics: () => ({
+              provider: 'cloudflare-realtime',
+              state: 'connected',
+              sessionId: 's',
+              inputsChannelOpen: false,
+              controlChannelOpen: false,
+              bytesSent: 0,
+              bytesReceived: 0,
+            }),
+          }),
+          onConnected: () => void (connectedCount += 1),
+          onError: () => {},
+        });
+        return {
+          connector,
+          playTransport,
+          transport,
+          setNow: (v: number) => void (now = v),
+          counts: () => [attempts, connectedCount, attachSettled],
+        };
+      };
+      const r1 = setup(true);
+      r1.connector(makeRoomView(1));
+      for (let i = 0; i < 40 && r1.counts()[2]! < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+      r1.setNow(11_985);
+      r1.connector(makeRoomView(2));
+      assert.deepEqual(r1.counts().slice(0, 2), [1, 0]);
+      r1.setNow(12_010);
+      for (let i = 0; i < 40 && r1.counts()[1]! === 0; i += 1) await new Promise((r) => setTimeout(r, 5));
+      assert.deepEqual(r1.counts().slice(0, 2), [2, 1]);
+      r1.playTransport.dispose();
+      r1.transport.close();
+
+      const r2 = setup(true);
+      r2.connector(makeRoomView(1));
+      for (let i = 0; i < 40 && r2.counts()[2]! < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+      r2.setNow(11_985);
+      r2.connector(makeRoomView(2));
+      r2.playTransport.dispose();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(r2.counts().slice(0, 2), [1, 0]);
+      r2.transport.close();
+    } finally {
+      Object.defineProperty(globalThis, 'location', { value: origLoc, configurable: true });
+      Object.defineProperty(globalThis, 'addEventListener', { value: origAdd, configurable: true });
+      Object.defineProperty(globalThis, 'removeEventListener', { value: origRem, configurable: true });
+    }
+  });
 });

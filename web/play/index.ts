@@ -415,6 +415,7 @@ export async function mountPlayV2Dom(
       getSourceCanvas: () => hostCanvas,
       getAudioTrack: () => liveEmulator?.getAudioTrack() ?? null,
       onStatus: (msg) => viewModel?.setStatusMessage(msg),
+      onUnmuteBannerChange: (open) => shellBinder?.dispatch({ type: 'SET_BANNER', key: 'unmutePrompt', open }),
       onStreamReady: () => {
         if (shellBinder?.getState().screen === 'lobby') shellBinder.dispatch({ type: 'MATCH_STARTED' });
         if (shellBinder && shellBinder.getState().screen !== 'playing') shellBinder.dispatch({ type: 'CORE_READY' });

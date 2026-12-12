@@ -238,7 +238,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
     onStreamingGuest: opts.onStreamingGuest,
     onSpectating: (attemptId: number) => {
-      if (opts.onStreamingGuest && controller.getLatestView()?.mode === 'streaming') return;
+      const [view, slot] = [controller.getLatestView(), controller.getLocalSlot()];
+      const inAtt =
+        view !== null && slot !== null && (view.attemptSlots?.includes(slot) ?? view.seats[slot]?.pid != null);
+      if (opts.onStreamingGuest && (view?.mode === 'streaming' || !inAtt)) return;
       opts.onBootRejected?.(attemptId);
       showOverlay();
       onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);

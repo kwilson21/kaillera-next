@@ -160,7 +160,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         );
         this.pc = pc;
         pc.ontrack = (ev) => {
-          if (!this.isAbortedConnect(gen) && this.pc === pc) this.media.emitTrack(ev);
+          if (this.isAbortedConnect(gen) || this.pc !== pc) return;
+          try {
+            if ('receiver' in ev && typeof ev.receiver === 'object' && ev.receiver !== null) {
+              ev.receiver.playoutDelayHint = 0;
+            }
+          } catch {
+            // Ignore read-only or unsupported receiver playoutDelayHint.
+          }
+          this.media.emitTrack(ev);
         };
         try {
           res = await establishCfRealtimeSession(
@@ -368,8 +376,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
-    this.inputHandlers.add(handler);
-    return () => void this.inputHandlers.delete(handler);
+    return (this.inputHandlers.add(handler), () => void this.inputHandlers.delete(handler));
   }
 
   async updateIceServers(iceServers: readonly IceServerConfig[]): Promise<boolean> {
@@ -407,17 +414,13 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
-    this.controlHandlers.add(handler);
-    return () => void this.controlHandlers.delete(handler);
+    return (this.controlHandlers.add(handler), () => void this.controlHandlers.delete(handler));
   }
-
   getControlBufferedAmount(): number {
     return this.controlDc?.bufferedAmount ?? 0;
   }
-
   onControlBufferLow(handler: () => void): () => void {
-    this.controlLowHandlers.add(handler);
-    return () => void this.controlLowHandlers.delete(handler);
+    return (this.controlLowHandlers.add(handler), () => void this.controlLowHandlers.delete(handler));
   }
   switchPath(_path: TransportPath): void {}
   close(): void {

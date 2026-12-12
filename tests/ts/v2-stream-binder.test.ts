@@ -264,3 +264,46 @@ test('StreamBinder bounded host publish retry recovers transient failures and mo
   rt.dispose();
   ok(sg.inp.length === 1);
 });
+
+test('Rollback/Classic host gates publish on spectatorCount > 0 and watchers receive streams without ROM', async () => {
+  const [v1, a1] = [mkT('video', 'rv1'), mkT('audio', 'ra1')];
+  const [sh, vh] = [mkSfuStub(), mkViewerStub()];
+  const host = mkB(sh.sfu, vh, 0, { getSourceCanvas: () => mkC(v1), getAudioTrack: () => a1 });
+  await sync(host, { mode: 'rollback', attemptId: 1, spectatorCount: 0 });
+  ok(sh.pub.length === 0 && !host.getSnapshot().capturing);
+  await host.setHostCanvas(mkC(v1));
+  ok(sh.pub.length === 0 && !host.getSnapshot().capturing);
+  await sync(host, { mode: 'rollback', attemptId: 1, spectatorCount: 1 });
+  ok(sh.pub.length === 1 && idsOf(sh.pub[0]!) === 'rv1,ra1' && host.getSnapshot().capturing);
+  await sync(host, { mode: 'rollback', attemptId: 1, spectatorCount: 0 });
+  ok(!host.getSnapshot().capturing && sh.unpublishes === 1);
+  await sync(host, { mode: 'lockstep', attemptId: 2, spectatorCount: 2 });
+  ok(sh.pub.length === 2 && host.getSnapshot().capturing);
+  host.dispose();
+
+  const [sp, vp] = [mkSfuStub(), mkViewerStub()];
+  const seated = mkB(sp.sfu, vp, 1);
+  await sync(seated, { mode: 'rollback', attemptId: 1, spectatorCount: 1 });
+  ok(seated.getSnapshot().session.role === null && sp.sub.length === 0);
+  seated.dispose();
+
+  const [sw, vw] = [mkSfuStub(), mkViewerStub()];
+  const seatedOut = mkB(sw.sfu, vw, 2);
+  await sync(seatedOut, {
+    mode: 'lockstep',
+    attemptId: 2,
+    attemptSlots: [0, 1],
+    seats: [0, 1, 2, 3].map((slot) => ({
+      ...S0,
+      slot,
+      pid: slot < 3 ? `p${slot}` : null,
+      connected: slot < 3,
+      sealedAtFrame: null,
+    })),
+  });
+  ok(seatedOut.getSnapshot().session.role === 'watcher' && sw.sub.length === 1);
+  const rv = mkT('video', 'rb-v');
+  sw.emit({ slot: 0, sessionId: 'sfu-host-1', track: rv, stream: null });
+  ok(vw.attachedStreams[0]?.getVideoTracks()[0] === rv);
+  seatedOut.dispose();
+});
