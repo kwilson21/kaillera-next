@@ -73,7 +73,6 @@ test('computeActiveSlotMask, SSB64 cheats, and EngineSession syncSealedSeats mas
     stop: async () => void ev.push('stop'),
     postRemoteInput: noop,
     postRemoteAck: noop,
-    postControllerMask: (m: number) => void ev.push(`mask:${m}`),
     postSealSlot: (s: number, f: number) => void ev.push(`seal:${s}:${f}`),
   };
   const SHA = VANILLA_SSB64_SHA256;
@@ -90,12 +89,14 @@ test('computeActiveSlotMask, SSB64 cheats, and EngineSession syncSealedSeats mas
   });
   s.applyRoomView(mkView([null, null, null, null]));
   await s.setRom({ name: 'S', sha256: SHA, bytes: new Uint8Array([0x80]), sizeBytes: 1, savedAtMs: 0 });
+  assert.equal(s.getBootInfo()?.activeSlotMask, 7);
   for (const sealed of [
     [null, 120, null, null],
     [null, 120, null, null],
     [null, 120, 240, null],
   ])
     s.applyRoomView(mkView(sealed));
-  assert.deepEqual(ev, [`boot:7:${SHA}`, 'mask:5', 'seal:1:120', 'mask:1', 'seal:2:240']);
+  assert.deepEqual(ev, [`boot:7:${SHA}`, 'seal:1:120', 'seal:2:240']);
+  assert.equal(s.getBootInfo()?.activeSlotMask, 7);
   s.dispose();
 });

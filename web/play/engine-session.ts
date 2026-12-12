@@ -1,6 +1,5 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
-import { computeActiveSlotMask } from '../workers/core-bindings.ts';
 import { AttemptMaskRegistry, planEngineBoot } from './attempt-plan.ts';
 import type { CoreBootParams } from './core-host.ts';
 import { FutureInputBuffer, type BufferedRemoteInput } from './future-input-buffer.ts';
@@ -15,7 +14,6 @@ export interface EngineHostPort {
   postRemoteAck(slot: number, ackFrame: number): void;
   postSealSlot?(departedSlot: number, sealFrame: number): void;
   postDisconnectedSlots?(mask: number): void;
-  postControllerMask?(mask: number): void;
   postGapAsk?(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void;
 }
 
@@ -72,7 +70,6 @@ export class EngineSession {
   private readonly future = new FutureInputBuffer();
   private readonly sealedSeatsSent = new Map<number, number>();
   private lastDisconnectedMask = -1;
-  private lastControllerMask = -1;
 
   constructor(opts: EngineSessionOptions) {
     this.opts = opts;
@@ -197,7 +194,6 @@ export class EngineSession {
     this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
-    this.lastControllerMask = -1;
     await this.opts.host.stop();
   }
 
@@ -223,7 +219,6 @@ export class EngineSession {
     this.future.clear();
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
-    this.lastControllerMask = -1;
     void this.opts.host.stop().catch(() => {
       // Teardown during page unload is best-effort.
     });
@@ -268,7 +263,6 @@ export class EngineSession {
     const seq = ++this.bootSeq;
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
-    this.lastControllerMask = -1;
     // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
     this.pending = plan.kind !== 'boot' ? [] : this.future.take(plan.attemptId);
     this.future.discardThrough(plan.attemptId);
@@ -325,7 +319,6 @@ export class EngineSession {
       activeSlotMask: plan.activeSlotMask,
     };
     this.bootInfo = plan.streamingHost ? { ...baseInfo, streamingHost: true } : baseInfo;
-    this.lastControllerMask = plan.activeSlotMask & 0x0f;
     try {
       await this.opts.host.boot(params);
     } catch (err) {
@@ -353,28 +346,11 @@ export class EngineSession {
   private syncSealedSeats(view: RoomView): void {
     if (this.bootInFlight || view.state !== 'playing' || view.attemptId !== this.engineAttemptId) return;
     const localSlot = this.opts.getLocalSlot();
-    const pendingSeals: Array<{ readonly slot: number; readonly sealedAtFrame: number }> = [];
     for (const seat of view.seats) {
       if (seat.sealedAtFrame === null || seat.slot === localSlot) continue;
       if (this.sealedSeatsSent.get(seat.slot) === seat.sealedAtFrame) continue;
       this.sealedSeatsSent.set(seat.slot, seat.sealedAtFrame);
-      pendingSeals.push({ slot: seat.slot, sealedAtFrame: seat.sealedAtFrame });
-    }
-    if (pendingSeals.length === 0) return;
-    const baseMask = this.bootInfo?.activeSlotMask ?? 0;
-    const unsealedSlots: number[] = [];
-    for (const seat of view.seats) {
-      if ((baseMask & (1 << seat.slot)) !== 0 && seat.pid !== null && seat.sealedAtFrame === null) {
-        unsealedSlots.push(seat.slot);
-      }
-    }
-    const mask = computeActiveSlotMask(unsealedSlots);
-    if (mask !== this.lastControllerMask) {
-      this.lastControllerMask = mask;
-      this.opts.host.postControllerMask?.(mask);
-    }
-    for (const s of pendingSeals) {
-      this.opts.host.postSealSlot?.(s.slot, s.sealedAtFrame);
+      this.opts.host.postSealSlot?.(seat.slot, seat.sealedAtFrame);
     }
   }
 
@@ -401,7 +377,6 @@ export class EngineSession {
     this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
-    this.lastControllerMask = -1;
     await this.opts.host.stop();
     if (seq === this.bootSeq) this.opts.onTornDown();
   }

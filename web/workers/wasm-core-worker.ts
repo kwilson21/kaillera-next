@@ -42,7 +42,6 @@ let earlySeals: EarlySeal[] = [];
 let earlyDisconnectedMask = 0;
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
-let earlyControllerMask: number | null = null;
 let loadedRomSha256: string | null = null;
 
 function cancelTimer(): void {
@@ -143,9 +142,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
     if (stopRequested) return;
     loadedRomSha256 = msg.romSha256 ?? null;
-    const initialMask = earlyControllerMask ?? msg.activeSlotMask & 0x0f;
-    earlyControllerMask = null;
-    loaded.setControllerPresentMask?.(initialMask);
+    loaded.setControllerPresentMask?.(msg.activeSlotMask & 0x0f);
     loaded.applySsb64OnlineCheats?.(loadedRomSha256);
     const isStreamingHost = msg.streamingHost === true;
     const attempt = normalizeAttempt(msg.activeSlotMask, msg.localSlot, msg.delayFrames, isStreamingHost);
@@ -187,7 +184,6 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyDisconnectedMask = 0;
     earlyNeuralEnabled = null;
     earlyNeuralModelB64 = null;
-    earlyControllerMask = null;
     loadedRomSha256 = null;
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
@@ -207,7 +203,6 @@ async function handleStop(gen: number): Promise<void> {
   earlyDisconnectedMask = 0;
   earlyNeuralEnabled = null;
   earlyNeuralModelB64 = null;
-  earlyControllerMask = null;
   loadedRomSha256 = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
@@ -262,10 +257,6 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'set-disconnected-slots') {
     if (driver) driver.setDisconnectedSlots(msg.mask);
     else if (pendingBoot && !stopRequested) earlyDisconnectedMask = msg.mask;
-  } else if (msg.kind === 'set-controller-mask') {
-    const mask = msg.mask & 0x0f;
-    if (core) core.setControllerPresentMask?.(mask);
-    else if (pendingBoot && !stopRequested) earlyControllerMask = mask;
   } else if (msg.kind === 'pause') {
     driver?.pause();
     cancelTimer();
