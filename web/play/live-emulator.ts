@@ -1,21 +1,27 @@
 import { WIRE_VERSION } from '../../shared/constants.ts';
-import { decodeInputPacket, encodeInputPacket } from '../../shared/protocol/wire-codec.ts';
+import {
+  decodeInputPacket,
+  encodeInputPacket,
+  NEUTRAL_INPUT,
+  type N64Input,
+} from '../../shared/protocol/wire-codec.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { InputSabReader } from '../input/input-sab.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { createAudioGraph } from './audio-graph.ts';
 import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
-import { bindLiveInputControls, N64_BTN_A, N64_BTN_B, N64_BTN_START, N64_BTN_Z } from './controls.ts';
+import { bindLiveInputControls, type LiveInputOptions } from './controls.ts';
 import { CoreHost, type FrontierWaitHandle } from './core-host.ts';
+import { queryLiveEmulatorDom } from './dom-bindings.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
 import * as neuralWeights from './neural-weights.ts';
-import type { NeuralStorageLike } from './neural-weights.ts';
-import { PLAY_IDS } from './play-ids.ts';
 import { mountResyncCoordinator } from './resync-coordinator.ts';
+import type { LoadedRomRecord } from './rom-library.ts';
 import { bindRomLoader } from './rom-loader.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import { setShown } from './shell-binder.ts';
@@ -43,10 +49,12 @@ export interface LiveEmulatorOptions {
   readonly onCoreReady?: () => void;
   readonly onStreamingGuest?: (attemptId: number, localSlot: number, hostSlot: number) => void;
   readonly startSealWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
-  readonly storage?: NeuralStorageLike | undefined;
+  readonly storage?: neuralWeights.NeuralStorageLike | undefined;
+  readonly gamepadManager?: LiveInputOptions['gamepadManager'] | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly onReturnToLobby?: (() => void) | undefined;
   readonly deferStartMatch?: ((resume: () => void) => void) | undefined;
+  readonly onRomLoaded?: ((rom: LoadedRomRecord) => void) | undefined;
   readonly onStats?:
     | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
     | undefined;
@@ -57,8 +65,13 @@ export interface LiveEmulatorHandle {
   setAudioMuted(muted: boolean): void;
   getAudioTrack(): MediaStreamTrack | null;
   hasRom(): boolean;
+  hasMatchingRom?(expectedSha256?: string | null): boolean;
   getAutoDelayFrames(): number;
   getTouchSink?(): VgpInputSink;
+  reloadBindings(nextKeyMap?: Readonly<Record<string, number>> | null): void;
+  setRemapPaused(paused: boolean): void;
+  getLastLocalInput(): N64Input;
+  installSharedRom(rom: { readonly sha256: string; readonly name: string; readonly bytes: Uint8Array }): Promise<void>;
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
   sampleRenderHash?(): Promise<number>;
   dispose(): void;
@@ -78,37 +91,16 @@ const isRoomHost = (view: RoomView | null, localSlot: number | null): boolean =>
  */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
-  const [rawStartMatchBtn, rawVolSlider, rawModeSelect, rawDelaySelect, rawDelayAuto, rawOptNeural] = [
-    doc.getElementById(PLAY_IDS.startBtn),
-    doc.getElementById(PLAY_IDS.audioVolume),
-    doc.getElementById(PLAY_IDS.modeSelect),
-    doc.getElementById(PLAY_IDS.delaySelect),
-    doc.getElementById(PLAY_IDS.delayAuto),
-    doc.getElementById(PLAY_IDS.optNeuralPrediction),
-  ];
-  const startMatchBtn = rawStartMatchBtn instanceof HTMLButtonElement ? rawStartMatchBtn : null;
-  const volSlider = rawVolSlider instanceof HTMLInputElement ? rawVolSlider : null;
-  const modeSelect = rawModeSelect instanceof HTMLSelectElement ? rawModeSelect : null;
-  const delaySelect = rawDelaySelect instanceof HTMLSelectElement ? rawDelaySelect : null;
-  const delayAuto = rawDelayAuto instanceof HTMLInputElement ? rawDelayAuto : null;
-  const optNeural = rawOptNeural instanceof HTMLInputElement ? rawOptNeural : null;
-  const [perfReadout, romOverlay, gameScreen, toolbar, hostControls, roomBtn, delayEffective, predictorSetting] = [
-    doc.getElementById(PLAY_IDS.perfReadout),
-    doc.getElementById(PLAY_IDS.overlay),
-    doc.getElementById(PLAY_IDS.game),
-    doc.getElementById(PLAY_IDS.toolbar),
-    doc.getElementById(PLAY_IDS.hostControls),
-    doc.getElementById(PLAY_IDS.roomBtn),
-    doc.getElementById(PLAY_IDS.delayEffective),
-    doc.getElementById(PLAY_IDS.inputPredictorSetting),
-  ];
+  const dom = queryLiveEmulatorDom(doc);
+  const { startMatchBtn, volSlider, delayAuto, optNeural, modeSelect, delaySelect, perfReadout } = dom;
+  const { romOverlay, gameScreen, toolbar, hostControls, roomBtn, delayEffective, predictorSetting } = dom;
 
   const audio = createAudioGraph(audioSab);
+  const setOverlay = (show: boolean, bar = !show): void =>
+    void [setShown(romOverlay, show), setShown(gameScreen, !show), setShown(toolbar, bar)];
   const showOverlay = (): void => {
     opts.onShellEvent?.({ type: 'RETURN_TO_LOBBY' });
-    setShown(romOverlay, true);
-    setShown(gameScreen, false);
-    setShown(toolbar, false);
+    setOverlay(true);
   };
   let retryInFlight = false;
   const failBoot = (message: string): void => {
@@ -165,9 +157,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         syncStallClear();
         if (neuralModelB64) host.postLoadNeuralWeights(neuralModelB64);
         opts.onShellEvent?.({ type: 'CORE_READY' });
-        setShown(romOverlay, false);
-        setShown(gameScreen, true);
-        setShown(toolbar, true);
+        setOverlay(false);
         focusGame();
         runningText = describeRunning();
         onStatus(runningText);
@@ -175,7 +165,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       }
       case 'local-input': {
-        const payload = encodeInputPacket({
+        const p = encodeInputPacket({
           version: WIRE_VERSION,
           attemptId: msg.attemptId,
           slot: msg.slot,
@@ -184,8 +174,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
           frames: msg.frames,
           resyncGen,
         });
-        if (msg.targetSlot !== undefined) transport.sendInputs(payload, msg.targetSlot);
-        else transport.sendInputs(payload);
+        if (msg.targetSlot !== undefined) transport.sendInputs(p, msg.targetSlot);
+        else transport.sendInputs(p);
         break;
       }
       case 'gap-ask':
@@ -224,7 +214,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     workerUrl: CORE_WORKER_URL,
     startSealWait: opts.startSealWait,
     onMessage: handleWorkerMessage,
-    onCanvasReplaced: (canvas) => opts.onCanvasReplaced?.(canvas),
+    onCanvasReplaced: (c) => opts.onCanvasReplaced?.(c),
     onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
@@ -283,18 +273,16 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   listen(doc, 'pointerdown', () => audio.resumeOnGesture());
   listen(doc, 'keydown', () => audio.resumeOnGesture());
 
-  const controls = bindLiveInputControls(inputSab, doc);
-  const wireTouchBtn = (id: string, mask: number): void => {
-    const el = doc.getElementById(id);
-    if (!el) return;
-    const up = (ev: Event): void => void [ev.preventDefault(), controls.setTouchButton(mask, false)];
-    listen(el, 'pointerdown', (ev) => void [ev.preventDefault(), controls.setTouchButton(mask, true)]);
-    for (const evt of ['pointerup', 'pointercancel', 'pointerleave']) listen(el, evt, up);
-  };
-  wireTouchBtn(PLAY_IDS.touchA, N64_BTN_A);
-  wireTouchBtn(PLAY_IDS.touchB, N64_BTN_B);
-  wireTouchBtn(PLAY_IDS.touchZ, N64_BTN_Z);
-  wireTouchBtn(PLAY_IDS.touchStart, N64_BTN_START);
+  const sabReader =
+    typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer
+      ? new InputSabReader(inputSab)
+      : null;
+  const { gamepadManager, storage } = opts;
+  const controls = bindLiveInputControls(inputSab, doc, {
+    gamepadManager,
+    storage,
+    getLocalSlot: () => controller.getLocalSlot(),
+  });
 
   const unsubInputs = transport.onInputs((fromSlot, payload) => {
     const decoded = decodeInputPacket(payload);
@@ -319,10 +307,16 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const view = controller.getLatestView();
     if (!view) return { isHost: true, isSpectator: false };
     const localSlot = controller.getLocalSlot();
-    if (localSlot === null) return { isHost: false, isSpectator: true };
-    return { isHost: isRoomHost(view, localSlot), isSpectator: false };
+    return localSlot === null
+      ? { isHost: false, isSpectator: true }
+      : { isHost: isRoomHost(view, localSlot), isSpectator: false };
   };
 
+  const applyLoadedRom = (record: LoadedRomRecord): Promise<void> => {
+    if (startMatchBtn) startMatchBtn.disabled = false;
+    opts.onOwnRomHashed?.(true);
+    return session.setRom(record);
+  };
   const romLoader = bindRomLoader({
     doc,
     onStatus,
@@ -334,22 +328,19 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
     onRom: (record) => {
       if (disposed) return; // a load that was still hashing/caching when the user left
-      if (startMatchBtn) startMatchBtn.disabled = false;
-      opts.onOwnRomHashed?.(true);
-      void session.setRom(record);
+      opts.onRomLoaded?.(record);
+      void applyLoadedRom(record);
     },
   });
 
   const syncDelayEffective = (): void => {
     if (delaySelect && delayAuto) delaySelect.disabled = delayAuto.checked;
     if (!delayEffective) return;
-    const view = controller.getLatestView();
-    const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
-    const fixed = Number(delaySelect?.value ?? 2);
+    const mode = hostModeToGameMode(modeSelect?.value, controller.getLatestView()?.mode ?? 'rollback');
     delayEffective.textContent = formatEffectiveDelayText(
       delayAuto?.checked ?? true,
       getAutoDelayFrames(),
-      fixed,
+      Number(delaySelect?.value ?? 2),
       mode,
     );
   };
@@ -364,13 +355,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   if (delayAuto) listen(delayAuto, 'change', syncDelayEffective);
   if (delaySelect) listen(delaySelect, 'change', syncDelayEffective);
   if (modeSelect) listen(modeSelect, 'change', () => (syncDelayEffective(), syncPredictorVisibility()));
-  if (optNeural) {
+  if (optNeural)
     listen(optNeural, 'change', () => {
       neuralEnabled = optNeural.checked;
       neuralWeights.saveNeuralPredictionEnabled(neuralEnabled, opts.storage);
       host.postSetNeuralEnabled(neuralEnabled);
     });
-  }
   void neuralWeights.fetchNeuralWeightsB64(opts.fetchImpl).then((b64) => {
     if (disposed || !b64) return;
     neuralModelB64 = b64;
@@ -379,17 +369,18 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
 
   const onStartMatch = (): void => {
     syncStallClear();
-    const rom = session.getRom();
-    if (!rom) {
+    const initialRom = session.getRom();
+    if (!initialRom) {
       onStatus('Load a ROM first before starting the room match.');
       return;
     }
-    const view = controller.getLatestView();
-    const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
-    const players = connectedPlayerCount(view);
-    const delay = delayForStart(players, delayAuto?.checked ? String(getAutoDelayFrames()) : delaySelect?.value);
     const launch = (): void => {
       if (disposed) return;
+      const rom = session.getRom() ?? initialRom;
+      const view = controller.getLatestView();
+      const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
+      const players = connectedPlayerCount(view);
+      const delay = delayForStart(players, delayAuto?.checked ? String(getAutoDelayFrames()) : delaySelect?.value);
       controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
       const modeLabel = mode === 'lockstep' ? 'classic' : mode;
       onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
@@ -432,8 +423,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const getAudioTrack = (): MediaStreamTrack | null => {
     const raw = audio.getStreamTrack();
     if (!raw || raw.readyState === 'ended') return null;
-    if (streamAudioSource === raw && streamAudioClone && streamAudioClone.readyState === 'live')
-      return streamAudioClone;
+    if (streamAudioSource === raw && streamAudioClone?.readyState === 'live') return streamAudioClone;
     streamAudioSource = raw;
     streamAudioClone = typeof raw.clone === 'function' ? raw.clone() : raw;
     return streamAudioClone;
@@ -444,9 +434,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
     const nextOverlayVisible = Boolean(romOverlay.hidden);
     opts.onPreviewToggle?.(nextOverlayVisible);
-    setShown(romOverlay, nextOverlayVisible);
-    setShown(gameScreen, !nextOverlayVisible);
-    setShown(toolbar, true);
+    setOverlay(nextOverlayVisible, true);
     if (!nextOverlayVisible) focusGame();
   };
   if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
@@ -458,6 +446,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       resync?.syncRoomView(view);
       session.applyRoomView(view);
       const localSlot = controller.getLocalSlot();
+      if (localSlot !== null && localSlot >= 0) opts.gamepadManager?.setPlayerSlot(localSlot);
       const isHost = isRoomHost(view, localSlot);
       setShown(hostControls, isHost && (view.state !== 'playing' || session.getEngineAttemptId() === null));
       syncPredictorVisibility();
@@ -468,29 +457,36 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     setAudioMuted: (muted: boolean): void => audio.setMuted(muted),
     getAudioTrack,
     hasRom: (): boolean => session.getRom() !== null,
+    hasMatchingRom: (expectedSha256?: string | null): boolean => {
+      const rom = session.getRom();
+      return rom !== null && (!expectedSha256 || rom.sha256 === expectedSha256);
+    },
     getAutoDelayFrames,
-    getTouchSink: () => ({
-      setTouchButton: controls.setTouchButton,
-      setTouchStick: controls.setTouchStick,
-      setTouchCStick: controls.setTouchCStick,
-      clearLatches: controls.clearTouchLatches,
-    }),
+    getTouchSink: () => {
+      const { setTouchButton, setTouchStick, setTouchCStick, clearTouchLatches: clearLatches } = controls;
+      return { setTouchButton, setTouchStick, setTouchCStick, clearLatches };
+    },
+    reloadBindings: (nextKeyMap) => controls.reloadBindings(nextKeyMap),
+    setRemapPaused: (paused) => controls.setRemapPaused(paused),
+    getLastLocalInput: () => sabReader?.readLatest() ?? NEUTRAL_INPUT,
+    async installSharedRom({ sha256, name, bytes }) {
+      if (disposed) return;
+      const [sizeBytes, savedAtMs] = [bytes.byteLength, Date.now()];
+      await applyLoadedRom({ sha256, name, sizeBytes, savedAtMs, source: 'p2p', verified: true, bytes });
+      onStatus(`Loaded shared ROM: ${name}`);
+    },
     queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null> {
-      if (disposed) return Promise.resolve(null);
-      if (attemptId !== undefined && session.getEngineAttemptId() !== attemptId) return Promise.resolve(null);
-      return host.queryFrontier(departedSlot);
+      return disposed || (attemptId !== undefined && session.getEngineAttemptId() !== attemptId)
+        ? Promise.resolve(null)
+        : host.queryFrontier(departedSlot);
     },
     sampleRenderHash: (): Promise<number> => (disposed ? Promise.resolve(0) : host.sampleRenderHash()),
     dispose(): void {
       disposed = true;
       for (const off of detach.splice(0)) off();
       unsubInputs();
-      stallRecovery.dispose();
-      resync?.dispose();
-      sync.dispose();
-      controls.dispose();
-      romLoader.dispose();
-      session.dispose(); // before the audio graph: an in-flight boot must not recreate it
+      // `session` disposes before `audio` so an in-flight boot cannot recreate the audio graph.
+      for (const d of [stallRecovery, resync, sync, controls, romLoader, session]) d?.dispose();
       if (streamAudioClone && typeof streamAudioClone.stop === 'function') streamAudioClone.stop();
       [streamAudioClone, streamAudioSource] = [null, null];
       audio.dispose();

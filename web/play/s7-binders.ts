@@ -1,5 +1,12 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
-import { createBrowserGamepadEnv, createGamepadManager, type GamepadStorageLike } from '../input/gamepad-manager.ts';
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import {
+  createBrowserGamepadEnv,
+  createGamepadManager,
+  type GamepadManager,
+  type GamepadStorageLike,
+} from '../input/gamepad-manager.ts';
+import { createRemapWizardBinder, type RemapWizardBinder } from '../input/remap-wizard.ts';
 import type {
   ControllerSettingsPanel,
   KeyMap,
@@ -18,8 +25,13 @@ import {
 import { createDiagnosticsMonitor, type DiagnosticsMonitorOptions, type ScreenshotCapture } from './diagnostics-v2.ts';
 import type { TrainingConsentChoice } from './dialogs-binder.ts';
 import { PLAY_IDS } from './play-ids.ts';
-import { bindRomSharingDom, type RomSharingBinderHandle, type RomSharingUiState } from './rom-sharing-binder.ts';
-import { IDLE, RomTransferCoordinator, type RomTransferCoordinatorOptions } from './rom-transfer.ts';
+import type { RomSharingBinderHandle, RomSharingUiState } from './rom-sharing-binder.ts';
+import {
+  mountRomSharingSession,
+  type RomSharingControlPort,
+  type RomSharingTransfersPort,
+} from './rom-sharing-session.ts';
+import type { HostShareableRom, RomTransferCoordinator, RomTransferCoordinatorOptions } from './rom-transfer.ts';
 import type { ShellBinder } from './shell-binder.ts';
 import {
   startInputTrainingConsent,
@@ -66,7 +78,9 @@ export interface Slice7BindersOptions {
   readonly isNativePaused?: DiagnosticsMonitorOptions['isNativePaused'];
   readonly isPlaying?: DiagnosticsMonitorOptions['isPlaying'];
   readonly hasOwnRom?: (() => boolean) | undefined;
-  readonly transfers?: RomTransferCoordinatorOptions['transfers'] | undefined;
+  readonly transfers?: RomSharingTransfersPort | undefined;
+  readonly controlPort?: RomSharingControlPort | undefined;
+  readonly getLocalInput?: (() => N64Input | null) | undefined;
   readonly onRomReceived?: RomTransferCoordinatorOptions['onRomReceived'];
   readonly getRoomConsentState?: ((view: RoomView) => RoomTrainingConsentState) | undefined;
   readonly onTrainingAuthChange?: ((auth: TrainingAuthorization | undefined) => void) | undefined;
@@ -93,8 +107,11 @@ export interface Slice7BindersHandle {
   readonly diagnostics: ReturnType<typeof createDiagnosticsMonitor>;
   readonly romSharing: RomSharingBinderHandle;
   readonly romCoordinator: RomTransferCoordinator | null;
+  readonly remapWizard: RemapWizardBinder;
   getSettingsPanel(): ControllerSettingsPanel | null;
   openControllerSettings(mode?: 'settings' | 'remapping'): ControllerSettingsPanel | null;
+  setHostRom(rom: HostShareableRom | null): void;
+  onTransportConnected(): void;
   deferUntilConsented(key: string, resume: () => void): boolean;
   onTrainingConsentChoice(choice: TrainingConsentChoice): void;
   syncRoomView(view: RoomView): void;
@@ -105,6 +122,30 @@ export interface Slice7BindersHandle {
 }
 
 const OG_PREVIEW_INTERVAL_MS = 30_000;
+const ZERO_INPUT: N64Input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+
+function asWizardGamepadManager(
+  gm: PanelGamepads,
+): Pick<
+  GamepadManager,
+  | 'getAssignments'
+  | 'getDetected'
+  | 'hasCustomProfile'
+  | 'getDefaultProfile'
+  | 'saveGamepadProfile'
+  | 'nativeGetGamepads'
+> | null {
+  if (
+    'hasCustomProfile' in gm &&
+    typeof gm.hasCustomProfile === 'function' &&
+    'getDefaultProfile' in gm &&
+    typeof gm.getDefaultProfile === 'function'
+  ) {
+    // SAFETY: verified runtime presence of `hasCustomProfile` & `getDefaultProfile` alongside `PanelGamepads` methods.
+    return gm as GamepadManager;
+  }
+  return null;
+}
 
 /**
  * Unites Stage 7 pure-ESM, strict-CSP Play binders:
@@ -171,7 +212,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
 
   const resolveRoomId = (): string | null => opts.getRoomId?.() ?? latestView?.roomId ?? null;
   const resolveMatchId = (): string | null =>
-    opts.getMatchId?.() ?? (latestView ? `${latestView.roomId}-${latestView.attemptId}` : null);
+    opts.getMatchId?.() ?? (latestView?.state === 'playing' ? `${latestView.roomId}-${latestView.attemptId}` : null);
   const resolveRomHash = (): string | null => opts.getRomHash?.() ?? latestView?.romSha256 ?? null;
 
   const diagnostics = createDiagnosticsMonitor({
@@ -207,57 +248,45 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     },
   });
 
-  let romCoordinator: RomTransferCoordinator | null = null;
-  const syncRomUi = (): void => {
-    if (disposed || !latestView) return;
-    const slot = opts.getSlot?.() ?? -1;
-    const mySeat = slot >= 0 ? latestView.seats[slot] : undefined;
-    const isHost = latestView.matchHostSlot === slot || (mySeat?.pid != null && mySeat.pid === latestView.roomOwnerId);
-    romSharing.render({
-      isHost,
-      isSpectator: slot < 0,
-      hasMatchingRom: opts.hasOwnRom?.() ?? false,
-      hostHasRom: Boolean(latestView.romSha256),
-      sharingEnabled: romCoordinator?.isSharingEnabled() ?? false,
-      receiver: romCoordinator?.getReceiverState() ?? IDLE,
-    });
-  };
-  romCoordinator = opts.transfers
-    ? new RomTransferCoordinator({
-        transfers: opts.transfers,
-        onReceiverStep: () => syncRomUi(),
-        onRomReceived: opts.onRomReceived,
-      })
-    : null;
-
-  const romSharing = bindRomSharingDom({
+  const romSession = mountRomSharingSession({
     doc,
-    onSharingToggle: (enabled) => {
-      romCoordinator?.setSharingEnabled(enabled);
-      opts.onSharingToggle?.(enabled);
-      syncRomUi();
-    },
-    onAccept: () => {
-      opts.onRomAccept?.();
-      syncRomUi();
-    },
-    onCancel: () => {
-      romCoordinator?.cancel();
-      opts.onRomCancel?.();
-      syncRomUi();
-    },
-    onRetry: () => {
-      romCoordinator?.retry();
-      opts.onRomRetry?.();
-      syncRomUi();
-    },
+    transfers: opts.transfers,
+    controlPort: opts.controlPort,
+    getSlot: opts.getSlot,
+    hasOwnRom: opts.hasOwnRom,
+    onRomReceived: opts.onRomReceived,
+    onSharingToggle: opts.onSharingToggle,
+    onRomAccept: opts.onRomAccept,
+    onRomCancel: opts.onRomCancel,
+    onRomRetry: opts.onRomRetry,
   });
+
+  const baseEnv = createBrowserGamepadEnv({ getRomHash: resolveRomHash });
+  const gamepadManager =
+    opts.gamepadManager ?? createGamepadManager(opts.storage ? { ...baseEnv, storage: opts.storage } : baseEnv);
+
+  const remapWizard = createRemapWizardBinder({
+    doc,
+    gamepadManager: asWizardGamepadManager(gamepadManager),
+    storage: opts.storage,
+    getLocalSlot: () => Math.max(0, opts.getSlot?.() ?? 0),
+    onActiveChange: (active) => opts.onRemapActiveChange?.(active),
+    onSaved: ({ keyMap }) => {
+      opts.onKeyMapChanged?.(keyMap);
+      settingsPanel?.refreshGrid();
+    },
+    onToast: (message) => opts.onToast?.(message),
+  });
+
+  const startRemapWizard = (): void => {
+    if (disposed) return;
+    if (settingsPanel?.isOpen()) settingsPanel.close();
+    remapWizard.start(opts.isPlaying?.() ?? false);
+    opts.onStartRemap?.();
+  };
 
   const ensureSettingsPanel = (): ControllerSettingsPanel => {
     if (!settingsPanel) {
-      const baseEnv = createBrowserGamepadEnv({ getRomHash: resolveRomHash });
-      const gamepadManager =
-        opts.gamepadManager ?? createGamepadManager(opts.storage ? { ...baseEnv, storage: opts.storage } : baseEnv);
       settingsPanel = mountControllerSettingsPanel({
         document: doc,
         gamepadManager,
@@ -267,8 +296,8 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
         getRomHash: () => opts.getGameName?.() ?? resolveRomHash(),
         onKeyMapChanged: opts.onKeyMapChanged,
         onRemapActiveChange: opts.onRemapActiveChange,
-        onStartRemap: opts.onStartRemap,
-        isRemapWizardActive: opts.isRemapWizardActive,
+        onStartRemap: startRemapWizard,
+        isRemapWizardActive: () => Boolean(opts.isRemapWizardActive?.() || remapWizard.isActive()),
         onToast: opts.onToast,
         requestAnimationFrame: opts.requestAnimationFrame,
         cancelAnimationFrame: opts.cancelAnimationFrame,
@@ -281,8 +310,8 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     if (disposed) return null;
     const panel = ensureSettingsPanel();
     if (mode === 'remapping') {
-      panel.open();
-      panel.startQuickSetup();
+      if (panel.isOpen()) panel.close();
+      startRemapWizard();
     } else {
       panel.toggle();
     }
@@ -354,9 +383,8 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     const prevState = latestView?.state;
     latestView = view;
     if (view.state !== 'playing') lastOgUploadMs = 0;
-    capturePolicy.setMatch(`${view.roomId}-${view.attemptId}`);
-    romCoordinator?.syncRoomView(view);
-    syncRomUi();
+    capturePolicy.setMatch(view.state === 'playing' ? `${view.roomId}-${view.attemptId}` : null);
+    romSession.syncRoomView(view);
     const roomConsent = opts.getRoomConsentState
       ? opts.getRoomConsentState(view)
       : { allPlayersConsented: false, anyContributorWithdrawn: false };
@@ -369,7 +397,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     const frameChanged = stats.frame !== lastFrame;
     lastFrame = stats.frame;
     if (frameChanged && opts.isPlaying?.()) {
-      diagnostics.checkFreeze({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      diagnostics.checkFreeze(opts.getLocalInput?.() ?? ZERO_INPUT);
     }
     maybeUploadListedOg();
   };
@@ -378,26 +406,28 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     consent,
     capturePolicy,
     diagnostics,
-    romSharing,
-    romCoordinator,
+    romSharing: romSession.romSharing,
+    romCoordinator: romSession.romCoordinator,
+    remapWizard,
     getSettingsPanel: () => settingsPanel,
     openControllerSettings,
+    setHostRom: (rom) => romSession.setHostRom(rom),
+    onTransportConnected: () => romSession.onTransportConnected(),
     deferUntilConsented: (key: string, resume: () => void): boolean => (disposed ? false : consent.defer(key, resume)),
     onTrainingConsentChoice: (choice: TrainingConsentChoice): void => {
       if (!disposed) consent.applyChoice(choice);
     },
     syncRoomView,
     syncStats,
-    renderRomSharing: (state: RomSharingUiState): void => {
-      if (!disposed) romSharing.render(state);
-    },
+    renderRomSharing: (state: RomSharingUiState): void => romSession.render(state),
     uploadOgPreviewFrame,
     dispose(): void {
       if (disposed) return;
       disposed = true;
       for (const off of detach.splice(0)) off();
+      remapWizard.dispose();
       settingsPanel?.dispose();
-      romSharing.dispose();
+      romSession.dispose();
       diagnostics.dispose();
       capturePolicy.dispose();
       consent.dispose();

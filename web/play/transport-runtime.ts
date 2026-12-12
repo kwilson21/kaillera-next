@@ -1,11 +1,13 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { ControlTransferManager } from '../transport/control-transfer-manager.ts';
-import type { SfuTransportAdapter } from '../transport/sfu-adapter.ts';
+import { DeferredSfuTransport, DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
+import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import {
   extractIceServers,
   RoomTransportCoordinator,
   type CoordinatedSfu,
 } from '../transport/room-transport-coordinator.ts';
+import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
 import { createTurnIceRefresher, type TurnIceRefresher } from './turn-ice-refresher.ts';
 
 export const TRANSPORT_RUNTIME_INTERVAL_MS = 1_000;
@@ -120,5 +122,70 @@ export function mountPlayTransport(opts: MountPlayTransportOptions): MountedPlay
       runtime.dispose();
       transfers.dispose();
     },
+  };
+}
+
+export interface RoomSfuConnectorOptions {
+  readonly roomId: string;
+  readonly pid: string;
+  readonly role: 'player' | 'spectator';
+  readonly sfuProvider: SfuProviderKind;
+  readonly fetchImpl: typeof fetch;
+  readonly transport: DeferredSfuTransport;
+  readonly playTransport: MountedPlayTransport;
+  readonly getReconnectToken: () => string | null;
+  readonly createTransport: (provider: SfuProviderKind, slot: number) => Promise<SfuTransportAdapter>;
+  readonly onConnected: (slot: number, provider: SfuProviderKind) => void;
+  readonly onError: (message: string) => void;
+}
+
+export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: RoomView) => void {
+  let connectedSlot: number | null = null;
+  let lastAttempt: { readonly slot: number; readonly atMs: number } | null = null;
+  return (view: RoomView): void => {
+    const mySeat = view.seats.find((s) => s.pid === opts.pid);
+    const assignedSlot = mySeat ? mySeat.slot : opts.role === 'spectator' ? 0 : null;
+    if (assignedSlot === null || assignedSlot === connectedSlot) return;
+    const reconnectToken = opts.getReconnectToken();
+    if (mySeat && !reconnectToken) return;
+    const now = Date.now();
+    if (lastAttempt && lastAttempt.slot === assignedSlot && now - lastAttempt.atMs < 2_000) return;
+    lastAttempt = { slot: assignedSlot, atMs: now };
+    connectedSlot = assignedSlot;
+    void (async () => {
+      try {
+        const baseCred = {
+          roomId: opts.roomId,
+          provider: opts.sfuProvider,
+          timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
+        };
+        const rawCreds = await fetchSfuCredentials(
+          opts.fetchImpl,
+          mySeat && reconnectToken ? { ...baseCred, reconnectToken } : { ...baseCred, spectatorPid: opts.pid },
+        );
+        opts.playTransport.turnIce.noteInitialIceServers(
+          view.attemptId,
+          rawCreds.iceServers,
+          rawCreds.iceServersTtlSec,
+        );
+        const creds =
+          rawCreds.provider === 'cloudflare-realtime' && reconnectToken
+            ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
+            : rawCreds;
+        const connected = await opts.transport.attachAndConnect(
+          assignedSlot,
+          creds,
+          (provider, slot) => opts.playTransport.track(opts.createTransport(provider, slot)),
+          DEFAULT_SFU_ATTACH_TIMEOUT_MS,
+        );
+        if (connected) {
+          opts.playTransport.onSfuConnected(creds);
+          opts.onConnected(assignedSlot, creds.provider);
+        }
+      } catch (err) {
+        connectedSlot = null;
+        opts.onError(err instanceof Error ? err.message : 'SFU connect failed');
+      }
+    })();
   };
 }
