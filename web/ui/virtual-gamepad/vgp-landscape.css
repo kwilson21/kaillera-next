@@ -1,0 +1,231 @@
+/* CSP-clean VGP landscape base layout & design tokens (exact v1 markup.ts parity) */
+
+@media (orientation: landscape) {
+  :root {
+    --btn-ab: clamp(32px, 17svh, 66px);
+    --btn-c: clamp(20px, 10svh, 38px);
+    --btn-dpad: clamp(18px, 9svh, 34px);
+    --dpad-size: calc(var(--btn-dpad) * 3);
+    --stick-size: calc(var(--btn-ab) * 1.7);
+    --c-group: calc(var(--btn-c) * 3);
+    --ab-group-w: calc(var(--btn-ab) * 2.4);
+    --ab-group-h: calc(var(--btn-ab) * 1.5);
+    --gap: clamp(2px, 2svh, 12px);
+    --shoulder-h: calc(clamp(11px, 3.5svh, 14px) + clamp(4px, 1.5svh, 6px) * 2 + 8px);
+    --spacer-pref: calc(var(--shoulder-h) + 4px);
+    --pad-l: clamp(16px, 5vw, 32px);
+    --panel-l: calc(var(--stick-size) + var(--pad-l) + 20px);
+    --panel-r: calc(max(var(--ab-group-w), var(--c-group)) + 30px);
+    --offset-l: max(clamp(24px, 4vw, 48px), env(safe-area-inset-left, 0px));
+    --offset-r: max(clamp(24px, 4vw, 48px), env(safe-area-inset-right, 0px));
+    --toolbar-clear: calc(44px + 2 * 6px);
+    --shoulders-top: clamp(4px, 1svh, 10px);
+    --shoulders-display: flex;
+    --l-position: static;
+    --l-top: auto;
+    --l-left: auto;
+    --l-right: auto;
+    --r-position: static;
+    --r-top: auto;
+    --r-right: auto;
+    --dpad-nudge-x: 0px;
+    --dpad-nudge-y: 0px;
+    --ab-nudge-x: 0px;
+    --ab-nudge-y: 0px;
+    --start-landscape-order: 0;
+    --z-landscape-order: 0;
+    --start-nudge-x: 0px;
+    --start-nudge-y: 0px;
+    --cbuttons-nudge-x: 0px;
+    --cbuttons-nudge-y: 0px;
+    --z-nudge-x: 0px;
+    --z-nudge-y: 0px;
+    --btn-l-size: clamp(11px, 3.5svh, 14px);
+    --btn-r-size: clamp(11px, 3.5svh, 14px);
+    --btn-z-size: clamp(11px, 3.5svh, 14px);
+    --btn-start-size: clamp(10px, 3svh, 13px);
+  }
+
+  #virtual-gamepad {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: block;
+    padding: 0;
+    min-height: 0;
+    z-index: 55;
+  }
+
+  .vgp-left,
+  .vgp-right {
+    position: fixed;
+    top: 0;
+    bottom: var(--toolbar-clear);
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .vgp-left {
+    left: var(--offset-l);
+    width: var(--panel-l);
+    align-items: flex-start;
+    padding: 0 0 0 var(--pad-l);
+  }
+
+  .vgp-right {
+    right: var(--offset-r);
+    width: var(--panel-r);
+    align-items: flex-end;
+    padding: 0 14px 0 0;
+  }
+
+  .vgp-shoulders {
+    position: fixed;
+    top: var(--shoulders-top);
+    left: 0;
+    right: 0;
+    display: var(--shoulders-display);
+    justify-content: space-between;
+    padding: 0 calc(var(--offset-r) + 4px) 0 calc(var(--offset-l) + 4px);
+    z-index: 56;
+  }
+
+  #virtual-gamepad .vgp-l {
+    font-size: var(--btn-l-size);
+    padding: 0.4em 1em;
+    position: var(--l-position) !important;
+    top: var(--l-top);
+    left: var(--l-left);
+    right: var(--l-right);
+    z-index: 56;
+  }
+
+  #virtual-gamepad .vgp-r {
+    font-size: var(--btn-r-size);
+    padding: 0.4em 1em;
+    position: var(--r-position) !important;
+    top: var(--r-top);
+    right: var(--r-right);
+    z-index: 56;
+  }
+
+  #virtual-gamepad .vgp-z {
+    font-size: var(--btn-z-size);
+    padding: 0.4em 1em;
+  }
+
+  .vgp-start-portrait,
+  .vgp-z-portrait {
+    display: none;
+  }
+
+  .vgp-start-landscape {
+    display: flex;
+    justify-content: center;
+    flex-shrink: 5;
+    order: var(--start-landscape-order);
+    transform: translate(var(--start-nudge-x), var(--start-nudge-y));
+  }
+
+  .vgp-z-landscape {
+    display: flex;
+    justify-content: flex-end;
+    flex-shrink: 0;
+    order: var(--z-landscape-order);
+    transform: translate(var(--z-nudge-x), var(--z-nudge-y));
+  }
+
+  #virtual-gamepad .vgp-start {
+    font-size: var(--btn-start-size);
+    padding: 0.4em 1.4em;
+  }
+
+  .vgp-spacer {
+    display: block;
+    flex: 1 10 var(--spacer-pref);
+    min-height: 0;
+  }
+
+  .vgp-dpad {
+    position: relative;
+    top: auto;
+    left: auto;
+    bottom: auto;
+    flex-shrink: 0;
+    width: var(--dpad-size);
+    height: var(--dpad-size);
+    margin-bottom: var(--gap);
+    transform: translate(var(--dpad-nudge-x), var(--dpad-nudge-y));
+  }
+
+  .vgp-du,
+  .vgp-dd,
+  .vgp-dl,
+  .vgp-dr {
+    width: var(--btn-dpad);
+    height: var(--btn-dpad);
+    font-size: clamp(10px, 3svh, 13px);
+  }
+
+  .vgp-stick-zone {
+    position: relative;
+    left: auto;
+    bottom: auto;
+    top: auto;
+    transform: none;
+    margin-top: 0;
+    flex-shrink: 0;
+    width: var(--stick-size);
+    height: var(--stick-size);
+  }
+
+  .vgp-cbuttons {
+    display: block;
+    position: relative;
+    flex-shrink: 0;
+    width: var(--c-group);
+    height: var(--c-group);
+    margin-bottom: var(--gap);
+    transform: translate(var(--cbuttons-nudge-x), var(--cbuttons-nudge-y));
+  }
+
+  .vgp-cu,
+  .vgp-cd,
+  .vgp-cl,
+  .vgp-cr {
+    width: var(--btn-c);
+    height: var(--btn-c);
+    font-size: clamp(9px, 2.5svh, 11px);
+  }
+
+  .vgp-ab {
+    display: block;
+    position: relative;
+    flex-shrink: 0;
+    margin-top: 0;
+    width: var(--ab-group-w);
+    height: var(--ab-group-h);
+    transform: translate(var(--ab-nudge-x), var(--ab-nudge-y));
+  }
+
+  .vgp-a {
+    width: var(--btn-ab);
+    height: var(--btn-ab);
+    right: 0;
+    bottom: 0;
+    top: auto;
+    font-size: clamp(15px, 5svh, 21px);
+  }
+
+  .vgp-b {
+    width: var(--btn-ab);
+    height: var(--btn-ab);
+    right: 55%;
+    bottom: 30%;
+    top: auto;
+    font-size: clamp(15px, 5svh, 21px);
+  }
+}

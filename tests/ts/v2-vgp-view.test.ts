@@ -104,19 +104,50 @@ class FakeDomNode extends EventTarget {
 
 class FakePointerEvent extends Event {
   readonly pointerId: number;
+  readonly pointerType: string;
   readonly clientX: number;
   readonly clientY: number;
   private readonly customTarget: EventTarget | null;
 
-  constructor(type: string, pointerId: number, clientX: number, clientY: number, target: EventTarget | null = null) {
-    super(type, { bubbles: true });
+  constructor(
+    type: string,
+    pointerId: number,
+    clientX: number,
+    clientY: number,
+    target: EventTarget | null = null,
+    pointerType = 'mouse',
+  ) {
+    super(type, { bubbles: true, cancelable: true });
     this.pointerId = pointerId;
+    this.pointerType = pointerType;
     this.clientX = clientX;
     this.clientY = clientY;
     this.customTarget = target;
   }
   override get target(): EventTarget | null {
     return this.customTarget;
+  }
+}
+
+class FakeTouchEvent extends Event {
+  readonly changedTouches: ReadonlyArray<{
+    readonly identifier: number;
+    readonly clientX: number;
+    readonly clientY: number;
+    readonly target?: EventTarget | null;
+  }>;
+
+  constructor(
+    type: string,
+    changedTouches: ReadonlyArray<{
+      readonly identifier: number;
+      readonly clientX: number;
+      readonly clientY: number;
+      readonly target?: EventTarget | null;
+    }>,
+  ) {
+    super(type, { bubbles: true, cancelable: true });
+    this.changedTouches = changedTouches;
   }
 }
 
@@ -228,6 +259,14 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
   try {
     const rootNode = asFakeNode(view.root);
     assert.equal(rootNode.id, VGP_OVERLAY_ID);
+    const vgpButtons = rootNode.findByClass('vgp-btn');
+    assert.ok(vgpButtons.length > 0);
+    assert.equal(
+      vgpButtons.every((b) => b.tagName === 'DIV' && b.getAttribute('role') === 'button'),
+      true,
+      'all VGP buttons must be <div role="button"> matching v1 (no <button>)',
+    );
+    assert.equal(rootNode.findByClass('vgp-stick-gate').length, 0, 'no extra stick-gate SVG circle');
     const stickNode = asFakeNode(view.stickZone);
     stickNode.rect = makeRect(20, 500, 120, 120);
 
@@ -335,6 +374,35 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     zCopies[1]!.rect = makeRect(700, 220, 48, 32);
     const visibleZGroup = asFakeNode(view.getVisibleGroupElement('z'));
     assert.equal(visibleZGroup.classList.contains('vgp-z-landscape'), true);
+
+    // Floating-center knob holds contact offset on touchstart (does not snap to 60,60), native touch works, touch PointerEvent ignored.
+    const aBtnNode = rootNode.findByClass('vgp-a')[0]!;
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 99, 325, 565, aBtnNode, 'touch'));
+    assert.equal(reader.consumeForward().buttons, 0, 'touch PointerEvent ignored to prevent double-firing');
+
+    rootNode.dispatchEvent(
+      new FakeTouchEvent('touchstart', [
+        { identifier: 101, clientX: 100, clientY: 575, target: stickNode },
+        { identifier: 102, clientX: 325, clientY: 565, target: aBtnNode },
+      ]),
+    );
+    const downCx = Number(view.stickKnob.getAttribute('cx'));
+    const downCy = Number(view.stickKnob.getAttribute('cy'));
+    assert.ok(
+      downCx > SVG_STICK_CENTER && downCy > SVG_STICK_CENTER,
+      `expected off-center knob, got ${downCx},${downCy}`,
+    );
+    assert.equal(reader.consumeForward().buttons, N64_BTN_A);
+    rootNode.dispatchEvent(new FakeTouchEvent('touchmove', [{ identifier: 101, clientX: 120, clientY: 575 }]));
+    assert.ok(Number(view.stickKnob.getAttribute('cx')) > downCx);
+    rootNode.dispatchEvent(
+      new FakeTouchEvent('touchend', [
+        { identifier: 101, clientX: 120, clientY: 575 },
+        { identifier: 102, clientX: 325, clientY: 565 },
+      ]),
+    );
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    assert.equal(view.stickKnob.getAttribute('cx'), String(SVG_STICK_CENTER));
   } finally {
     view.dispose();
     assert.deepEqual(env.listenerCounts(), { doc: 0, win: 0 });
@@ -342,12 +410,14 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
   }
 });
 
-test('vgp-view satisfies CSP, hygiene, and 500-LOC invariants', () => {
-  const content = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-view.ts'), 'utf8');
-  assert.ok(content.split('\n').length <= 500, 'vgp-view.ts must be <= 500 LOC');
-  assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false);
-  assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(content), false);
-  assert.equal(/\.style\b|style\s*=/.test(content), false);
-  assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(content), false);
-  assert.equal(/\bsetTimeout\s*\(/.test(content), false);
+test('vgp-view and vgp-touch satisfy CSP, hygiene, and 500-LOC invariants', () => {
+  for (const relPath of ['web/ui/virtual-gamepad/vgp-view.ts', 'web/ui/virtual-gamepad/vgp-touch.ts']) {
+    const content = readFileSync(resolve(ROOT, relPath), 'utf8');
+    assert.ok(content.split('\n').length <= 500, `${relPath} must be <= 500 LOC`);
+    assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false, `${relPath} window.*`);
+    assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(content), false, `${relPath} innerHTML`);
+    assert.equal(/\.style\b|style\s*=/.test(content), false, `${relPath} inline style`);
+    assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(content), false, `${relPath} explicit any`);
+    assert.equal(/\bsetTimeout\s*\(/.test(content), false, `${relPath} setTimeout`);
+  }
 });

@@ -287,8 +287,12 @@ test('vgp-design isolates gameplay input, handles drag + resizeHandle + resize +
   }
 });
 
-test('vgp-design and vgp.css satisfy CSP, cascade overrides, landscape guard, and 500-LOC invariants', () => {
-  for (const relPath of ['web/ui/virtual-gamepad/vgp-design.ts', 'web/ui/virtual-gamepad/vgp.css']) {
+test('vgp-design and VGP stylesheets satisfy CSP, cascade overrides, landscape guard, and 500-LOC invariants', () => {
+  for (const relPath of [
+    'web/ui/virtual-gamepad/vgp-design.ts',
+    'web/ui/virtual-gamepad/vgp.css',
+    'web/ui/virtual-gamepad/vgp-landscape.css',
+  ]) {
     const content = readFileSync(resolve(ROOT, relPath), 'utf8');
     assert.ok(content.split('\n').length <= 500, `${relPath} must be <= 500 LOC`);
     assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false, `${relPath} window.*`);
@@ -300,8 +304,12 @@ test('vgp-design and vgp.css satisfy CSP, cascade overrides, landscape guard, an
 
   const css = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp.css'), 'utf8');
   assert.match(css, /#virtual-gamepad\s+\.vgp-btn,\s*#virtual-gamepad\s+\.vgp-btn:hover\s*\{[^}]*min-height:\s*0;/s);
+  assert.match(css, /\.vgp-z-portrait\s*\{[^}]*justify-content:\s*flex-start;/s);
   assert.match(css, /\.vgp-design-bar\s+\.vgp-design-btn\s*\{[^}]*min-height:\s*0;/s);
   assert.match(css, /\.vgp-design-bar\s+\.vgp-design-btn:hover/);
   assert.match(css, /body:has\(#virtual-gamepad:not\(\[hidden\]\)\)\s+#game/);
   assert.match(css, /body:has\(#virtual-gamepad:not\(\[hidden\]\)\)\s+#stream-overlay/);
+  const landscapeCss = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-landscape.css'), 'utf8');
+  assert.match(landscapeCss, /--l-position:\s*static;/);
+  assert.match(landscapeCss, /\.vgp-start-landscape/);
 });

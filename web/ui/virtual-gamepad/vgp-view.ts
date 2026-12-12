@@ -1,5 +1,5 @@
 /**
- * CSP-clean Virtual On-Screen Gamepad (VGP) DOM/SVG builder and multi-touch `pointerId` event binder.
+ * CSP-clean Virtual On-Screen Gamepad (VGP) DOM/SVG builder and multi-touch event binder.
  *
  * Strictly avoids HTML string injection, inline styles, global `window` references, and explicit `any`.
  * Visibility and layout transforms use `hidden`, CSS classes, `data-vgp-*` attributes, and SVG `cx`/`cy` attributes.
@@ -35,6 +35,9 @@ import {
   svgKnobPosition,
   type Point,
 } from './vgp-stick.ts';
+import { asPointerEvent, bindVgpContactListeners, type VgpPointerEventLike } from './vgp-touch.ts';
+
+export { asPointerEvent, type VgpPointerEventLike };
 
 export const VGP_OVERLAY_ID = 'virtual-gamepad';
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -44,20 +47,6 @@ export interface VgpInputSink {
   setTouchStick(lx: number, ly: number): void;
   setTouchCStick?(cx: number, cy: number): void;
   clearLatches?(): void;
-}
-
-export interface VgpPointerEventLike extends Event {
-  readonly pointerId: number;
-  readonly clientX: number;
-  readonly clientY: number;
-}
-
-export function asPointerEvent(ev: Event): VgpPointerEventLike | null {
-  if (!('pointerId' in ev) || typeof ev.pointerId !== 'number') return null;
-  if (!('clientX' in ev) || typeof ev.clientX !== 'number') return null;
-  if (!('clientY' in ev) || typeof ev.clientY !== 'number') return null;
-  // SAFETY: verified pointerId, clientX, and clientY numeric fields on Event above.
-  return ev as VgpPointerEventLike;
 }
 
 export interface VgpComputedStyleLike {
@@ -71,6 +60,7 @@ export interface VgpViewOptions {
   readonly container?: HTMLElement;
   readonly getComputedStyle?: (element: Element) => VgpComputedStyleLike;
   readonly getOrientation?: () => VgpOrientation;
+  readonly isAllowedVisible?: () => boolean;
 }
 
 export interface VgpViewHandle {
@@ -192,14 +182,14 @@ function buildVgpDomTree(doc: Document, root: HTMLElement) {
   const startPortrait = mkDiv('vgp-start-portrait', 'start');
   root.append(shoulders, leftCol, rightCol, startPortrait);
 
-  const allButtonElements: HTMLButtonElement[] = [];
-  const buttonsByIndex = new Map<number, HTMLButtonElement[]>();
+  const allButtonElements: HTMLElement[] = [];
+  const buttonsByIndex = new Map<number, HTMLElement[]>();
   const addButton = (parent: HTMLElement, def: (typeof VGP_BUTTONS)[number]): void => {
-    const btn = doc.createElement('button');
-    btn.type = 'button';
+    const btn = doc.createElement('div');
     btn.tabIndex = -1;
     btn.className = `vgp-btn ${def.className}`;
     btn.textContent = def.label;
+    btn.setAttribute('role', 'button');
     btn.setAttribute('data-idx', String(def.index));
     btn.setAttribute('aria-label', def.ariaLabel);
     parent.appendChild(btn);
@@ -247,16 +237,16 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   stickSvg.setAttribute('viewBox', `0 0 ${SVG_STICK_VIEWBOX_SIZE} ${SVG_STICK_VIEWBOX_SIZE}`);
   stickSvg.setAttribute('aria-hidden', 'true');
   const stickRing = mkCircle('vgp-stick-ring', '56');
-  const stickGate = mkCircle('vgp-stick-gate', '44');
   const stickKnob = mkCircle('vgp-stick-knob', '24');
-  stickSvg.append(stickRing, stickGate, stickKnob);
+  stickSvg.append(stickRing, stickKnob);
   stickZone.appendChild(stickSvg);
 
-  let stickPointerId: number | null = null;
+  let stickContactKey: string | null = null;
   let stickCenter: Point | null = null;
+  let stickOriginOffset: Point = { x: 0, y: 0 };
   let lastLx = 0;
   let lastLy = 0;
-  const buttonPointers = new Map<number, ReadonlySet<number>>();
+  const buttonContacts = new Map<string, ReadonlySet<number>>();
   let heldIndices = new Set<number>();
   let buttonGeomCache: CachedButton[] | null = null;
 
@@ -274,7 +264,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const reconcileHeldButtons = (): void => {
     const nextHeld = new Set<number>();
-    for (const indices of buttonPointers.values()) {
+    for (const indices of buttonContacts.values()) {
       for (const idx of indices) nextHeld.add(idx);
     }
     const prevOut = computeButtonsAndCStick(heldIndices);
@@ -297,12 +287,13 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   };
 
   const clearTouches = (): void => {
-    stickPointerId = null;
+    stickContactKey = null;
     stickCenter = null;
+    stickOriginOffset = { x: 0, y: 0 };
     setKnobSvgCoords(SVG_KNOB_AT_REST.cx, SVG_KNOB_AT_REST.cy);
     emitStick(0, 0);
-    if (buttonPointers.size > 0 || heldIndices.size > 0) {
-      buttonPointers.clear();
+    if (buttonContacts.size > 0 || heldIndices.size > 0) {
+      buttonContacts.clear();
       reconcileHeldButtons();
     }
     sink.clearLatches?.();
@@ -326,7 +317,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const cachedButtons = (): readonly CachedButton[] => buttonGeomCache ?? refreshButtonGeomCache();
 
-  const updateStickFromPointer = (clientX: number, clientY: number): void => {
+  const updateStickFromContact = (clientX: number, clientY: number): void => {
     if (!stickCenter) return;
     const snap = model.getSnapshot();
     const reading = stickReading(stickCenter, clientX, clientY, {
@@ -334,83 +325,68 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       deadzone: snap.layout.stickDeadzone,
       sensitivity: snap.layout.stickSensitivity,
     });
-    const svgPos = svgKnobPosition(reading.knobX, reading.knobY, STICK_RADIUS);
+    const svgPos = svgKnobPosition(
+      stickOriginOffset.x + reading.knobX,
+      stickOriginOffset.y + reading.knobY,
+      STICK_RADIUS,
+    );
     setKnobSvgCoords(svgPos.cx, svgPos.cy);
     emitStick(reading.lx, reading.ly);
   };
 
   const isStickTarget = (target: EventTarget | null): boolean =>
-    target === stickZone || target === stickSvg || target === stickRing || target === stickGate || target === stickKnob;
+    target === stickZone || target === stickSvg || target === stickRing || target === stickKnob;
 
-  const onPointerDown = (rawEv: Event): void => {
-    if (!model.canEmitGameplayInput()) return;
-    const ev = asPointerEvent(rawEv);
-    if (!ev) return;
-    ev.preventDefault();
-    try {
-      root.setPointerCapture?.(ev.pointerId);
-    } catch {
-      // Synthetic pointer events in tests may not be registered with browser pointer capture.
-    }
-    const buttons = refreshButtonGeomCache();
+  const handleContactStart = (key: string, clientX: number, clientY: number, target: EventTarget | null): void => {
     const zoneBox = stickZone.getBoundingClientRect();
-    if (isStickTarget(ev.target) || pointInStickZone(zoneBox, ev.clientX, ev.clientY)) {
-      stickPointerId = ev.pointerId;
-      if (buttonPointers.delete(ev.pointerId)) reconcileHeldButtons();
-      stickCenter = stickOrigin(zoneBox, ev.clientX, ev.clientY);
-      const offset = originOffset(zoneBox, stickCenter);
-      const svgPos = svgKnobPosition(offset.x, offset.y);
-      setKnobSvgCoords(svgPos.cx, svgPos.cy);
-      updateStickFromPointer(ev.clientX, ev.clientY);
+    if (isStickTarget(target) || pointInStickZone(zoneBox, clientX, clientY)) {
+      stickContactKey = key;
+      if (buttonContacts.delete(key)) reconcileHeldButtons();
+      stickCenter = stickOrigin(zoneBox, clientX, clientY);
+      stickOriginOffset = originOffset(zoneBox, stickCenter);
+      updateStickFromContact(clientX, clientY);
       return;
     }
     let hitIdx: number | undefined;
-    for (const entry of buttons) {
-      if (pointOnButton(entry.box, entry.radius, ev.clientX, ev.clientY)) {
+    for (const entry of cachedButtons()) {
+      if (pointOnButton(entry.box, entry.radius, clientX, clientY)) {
         hitIdx = entry.index;
         break;
       }
     }
-    buttonPointers.set(ev.pointerId, hitIdx !== undefined ? new Set([hitIdx]) : new Set());
+    buttonContacts.set(key, hitIdx !== undefined ? new Set([hitIdx]) : new Set());
     reconcileHeldButtons();
   };
 
-  const onPointerMove = (rawEv: Event): void => {
-    if (!model.canEmitGameplayInput()) return;
-    const ev = asPointerEvent(rawEv);
-    if (!ev) return;
-    if (ev.pointerId === stickPointerId && stickCenter) {
-      ev.preventDefault();
-      updateStickFromPointer(ev.clientX, ev.clientY);
+  const handleContactMove = (key: string, clientX: number, clientY: number): void => {
+    if (key === stickContactKey && stickCenter) {
+      updateStickFromContact(clientX, clientY);
       return;
     }
-    if (!buttonPointers.has(ev.pointerId)) return;
-    ev.preventDefault();
+    if (!buttonContacts.has(key)) return;
     const under = new Set<number>();
     for (const entry of cachedButtons()) {
-      if (entry.index !== undefined && pointNearButton(entry.box, entry.radius, ev.clientX, ev.clientY, SLOP_PX)) {
+      if (entry.index !== undefined && pointNearButton(entry.box, entry.radius, clientX, clientY, SLOP_PX)) {
         under.add(entry.index);
       }
     }
-    buttonPointers.set(ev.pointerId, under);
+    buttonContacts.set(key, under);
     reconcileHeldButtons();
   };
 
-  const onPointerUpOrCancel = (rawEv: Event): void => {
-    const ev = asPointerEvent(rawEv);
-    if (!ev) return;
-    if (ev.pointerId === stickPointerId) {
-      ev.preventDefault();
-      stickPointerId = null;
+  const handleContactEnd = (key: string): boolean => {
+    if (key === stickContactKey) {
+      stickContactKey = null;
       stickCenter = null;
+      stickOriginOffset = { x: 0, y: 0 };
       setKnobSvgCoords(SVG_KNOB_AT_REST.cx, SVG_KNOB_AT_REST.cy);
       emitStick(0, 0);
-      return;
+      return true;
     }
-    if (!buttonPointers.has(ev.pointerId)) return;
-    ev.preventDefault();
-    buttonPointers.delete(ev.pointerId);
+    if (!buttonContacts.has(key)) return false;
+    buttonContacts.delete(key);
     reconcileHeldButtons();
+    return true;
   };
 
   const setToggle = (el: Element, attr: string, val: string, clearWhen: string): void => {
@@ -420,13 +396,14 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const syncLayout = (): void => {
     const snap = model.getSnapshot();
+    const effectiveVisible = snap.visible && (opts.isAllowedVisible ? opts.isAllowedVisible() : true);
     const orientation = snap.design.active ? snap.design.orientation : resolveOrientation();
     const map = orientation === 'portrait' ? snap.layout.portrait : snap.layout.landscape;
 
-    root.hidden = !snap.visible;
-    root.classList.toggle('vgp-hidden', !snap.visible);
+    root.hidden = !effectiveVisible;
+    root.classList.toggle('vgp-hidden', !effectiveVisible);
     root.classList.toggle('vgp-design-active', snap.design.active);
-    root.setAttribute('data-vgp-visible', String(snap.visible));
+    root.setAttribute('data-vgp-visible', String(effectiveVisible));
     root.setAttribute('data-vgp-orientation', orientation);
 
     for (const gid of VGP_GROUP_IDS) {
@@ -454,13 +431,16 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     buttonGeomCache = null;
     syncLayout();
   };
-  const pointerEvents: readonly (readonly [string, (ev: Event) => void])[] = [
-    ['pointerdown', onPointerDown],
-    ['pointermove', onPointerMove],
-    ['pointerup', onPointerUpOrCancel],
-    ['pointercancel', onPointerUpOrCancel],
-  ];
-  for (const [evType, fn] of pointerEvents) root.addEventListener(evType, fn);
+  const unbindContacts = bindVgpContactListeners(root, {
+    canEmit: () => model.canEmitGameplayInput(),
+    onBeginBatch: () => {
+      refreshButtonGeomCache();
+    },
+    onContactStart: handleContactStart,
+    onContactMove: handleContactMove,
+    onContactEnd: handleContactEnd,
+    hasActiveContact: (key) => key === stickContactKey || buttonContacts.has(key),
+  });
   doc.addEventListener('visibilitychange', onVisibilityChange);
   globalThis.addEventListener('blur', clearTouches);
   globalThis.addEventListener('resize', onResize);
@@ -486,7 +466,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     dispose(): void {
       unsubModel();
       clearTouches();
-      for (const [evType, fn] of pointerEvents) root.removeEventListener(evType, fn);
+      unbindContacts();
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       globalThis.removeEventListener('blur', clearTouches);
       globalThis.removeEventListener('resize', onResize);

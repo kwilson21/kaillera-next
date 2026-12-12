@@ -256,6 +256,18 @@ test('mountVgpRuntime mounts VGP view + design, feeds inputSab during play, and 
     assert.equal(env.touchBar.hidden, true);
     assert.equal(runtime.getSnapshot().canEmitGameplayInput, true);
 
+    // Repeated room-view ticks calling syncSpectator(false) must not churn DOM attributes or classes.
+    const origSetAttr = vgpRoot.setAttribute.bind(vgpRoot);
+    let rootAttrWrites = 0;
+    vgpRoot.setAttribute = (k: string, v: string): void => {
+      rootAttrWrites += 1;
+      origSetAttr(k, v);
+    };
+    runtime.syncSpectator(false);
+    runtime.syncSpectator(false);
+    vgpRoot.setAttribute = origSetAttr;
+    assert.equal(rootAttrWrites, 0, 'repeated syncSpectator(false) must not churn VGP root DOM');
+
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 2, 325, 565));
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 3, 80, 560, stickZone));
     vgpRoot.dispatchEvent(new FakePointerEvent('pointermove', 3, 130, 560));
@@ -312,6 +324,7 @@ test('build-web.mjs stages all Play UI stylesheets and play-v2.html references t
   const expectedLinks = [
     '/ui/controller-settings/controller-settings.css',
     '/ui/virtual-gamepad/vgp.css',
+    '/ui/virtual-gamepad/vgp-landscape.css',
     '/streaming/stream-viewer.css',
   ];
   for (const href of expectedLinks) {
@@ -322,6 +335,7 @@ test('build-web.mjs stages all Play UI stylesheets and play-v2.html references t
   for (const [srcRel, dstRel] of [
     ['web/ui/controller-settings/controller-settings.css', 'ui/controller-settings/controller-settings.css'],
     ['web/ui/virtual-gamepad/vgp.css', 'ui/virtual-gamepad/vgp.css'],
+    ['web/ui/virtual-gamepad/vgp-landscape.css', 'ui/virtual-gamepad/vgp-landscape.css'],
     ['web/streaming/stream-viewer.css', 'streaming/stream-viewer.css'],
   ] as const) {
     const srcAbs = resolve(ROOT, srcRel);
