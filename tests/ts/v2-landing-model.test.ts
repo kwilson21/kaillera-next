@@ -110,14 +110,30 @@ describe('v2 landing-model & landing-io', () => {
   });
 
   it('handles createRoom (?sfu=), bounded fetchJson deadline, safe storage fallback, and source hygiene', async () => {
-    let seenBody = '';
+    const seenBodies: string[] = [];
     const fetchImpl: io.LandingFetch = async (_u, init) => {
-      seenBody = init.body ?? '';
+      seenBodies.push(init.body ?? '');
       return { ok: true, status: 201, json: async () => ({ roomId: 'RM99' }) };
     };
     const url = await io.createRoom(fetchImpl, '', 'livekit', 1_000, new AbortController().signal);
     assert.equal(url, '/play/play-v2.html?room=RM99&role=host&sfu=livekit');
-    assert.match(seenBody, /"sfuProvider":"livekit"/);
+    assert.deepEqual(JSON.parse(seenBodies[0] ?? '{}'), {
+      roomName: 'Open room',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: true,
+      sfuProvider: 'livekit',
+    });
+    const urlNoSfu = await io.createRoom(fetchImpl, '', null, 1_000, new AbortController().signal);
+    assert.equal(urlNoSfu, '/play/play-v2.html?room=RM99&role=host');
+    assert.deepEqual(JSON.parse(seenBodies[1] ?? '{}'), {
+      roomName: 'Open room',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: true,
+    });
     let aborted = false;
     const stall: io.LandingFetch = (_u, init) =>
       new Promise(() => init.signal?.addEventListener('abort', () => (aborted = true)));

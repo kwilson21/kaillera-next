@@ -34,7 +34,7 @@ export const CreateRoomBodySchema = z
     mode: GameModeSchema.default('rollback'),
     listed: z.boolean().default(true),
     hasPassword: z.boolean().default(false),
-    captureAllowed: z.boolean().default(false),
+    captureAllowed: z.boolean().optional(),
     sfuProvider: SfuProviderSchema.optional(),
   })
   .strict();

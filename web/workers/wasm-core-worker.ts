@@ -12,7 +12,7 @@ import type { WasmWorkerBootMessage, WasmWorkerInMessage, WasmWorkerOutMessage }
  * lives in `engine-driver.ts` / `core-audio-drain.ts`. One Worker serves exactly one boot.
  */
 interface DedicatedWorkerHost {
-  addEventListener(type: 'message', listener: (ev: MessageEvent<WasmWorkerInMessage>) => void): void;
+  addEventListener?(type: 'message', listener: (ev: MessageEvent<WasmWorkerInMessage>) => void): void;
   postMessage(msg: WasmWorkerOutMessage, transfer?: Transferable[]): void;
   setTimeout: typeof setTimeout;
   clearTimeout: typeof clearTimeout;
@@ -26,8 +26,16 @@ const post = (msg: WasmWorkerOutMessage): void => scope.postMessage(msg);
 const MAX_EARLY_REMOTE_INPUTS = 8192;
 const MAX_EARLY_SEALS = 16;
 const SEAL_TAIL_CHUNK_MAX = 512;
+export const OG_CAPTURE_MAX_BYTES = 50 * 1024;
 type EarlyRemoteInput = { readonly slot: number; readonly frame: number; readonly input: N64Input };
 type EarlySeal = { readonly departedSlot: number; readonly sealFrame: number };
+type PendingFrameCapture = {
+  readonly generation: number;
+  readonly requestId: number;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+  readonly quality: number;
+};
 
 let generation = 0;
 let stopRequested = false;
@@ -43,6 +51,10 @@ let earlyDisconnectedMask = 0;
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
 let loadedRomSha256: string | null = null;
+let pendingFrameCapture: PendingFrameCapture | null = null;
+let captureCanvas: OffscreenCanvas | null = null;
+let captureCtx: OffscreenCanvasRenderingContext2D | null = null;
+let captureEncoding = false;
 
 function cancelTimer(): void {
   if (timer !== null) scope.clearTimeout(timer);
@@ -86,7 +98,10 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
               frames: p.frames,
             },
       ),
-    onStepped: drain,
+    onStepped: (simFrame) => {
+      drain();
+      capturePostStepFrame(gen, simFrame);
+    },
     emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
     emitConfirmedHash: (attemptId, frame, hash) =>
       post({ kind: 'confirmed-hash', generation: gen, attemptId, frame, hash }),
@@ -112,6 +127,109 @@ function applySealAndPostTail(d: EngineDriver, gen: number, departedSlot: number
       inputs: tail.slice(i, i + SEAL_TAIL_CHUNK_MAX),
     });
   }
+}
+
+const clamp = (v: number, lo: number, hi: number, fb: number): number =>
+  Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : fb));
+
+function crop4x3(w: number, h: number) {
+  if (w <= 0 || h <= 0) return { sx: 0, sy: 0, sw: 0, sh: 0 };
+  const [r, src] = [4 / 3, w / h];
+  if (src > r) return { sx: Math.round((w - Math.round(h * r)) / 2), sy: 0, sw: Math.round(h * r), sh: h };
+  if (src < r) return { sx: 0, sy: Math.round((h - Math.round(w / r)) / 2), sw: w, sh: Math.round(w / r) };
+  return { sx: 0, sy: 0, sw: w, sh: h };
+}
+
+function postCaptured(gen: number, requestId: number, frame: number, jpegBytes: ArrayBuffer | null = null): void {
+  if (jpegBytes)
+    scope.postMessage({ kind: 'captured-frame', generation: gen, requestId, frame, jpegBytes }, [jpegBytes]);
+  else post({ kind: 'captured-frame', generation: gen, requestId, frame, jpegBytes: null });
+}
+
+function clearPendingCapture(): void {
+  if (!pendingFrameCapture) return;
+  const stale = pendingFrameCapture;
+  pendingFrameCapture = null;
+  postCaptured(stale.generation, stale.requestId, -1);
+}
+
+function resetCapture(): void {
+  clearPendingCapture();
+  [captureCanvas, captureCtx, captureEncoding] = [null, null, false];
+}
+
+function downscaleOffscreenCanvas(src: OffscreenCanvas, width: number, height: number): OffscreenCanvas | null {
+  if (typeof OffscreenCanvas === 'undefined') return null;
+  const small = new OffscreenCanvas(width, height);
+  const ctx = small.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(src, 0, 0, width, height);
+  return small;
+}
+
+type EncodeCanvas = {
+  readonly width: number;
+  readonly height: number;
+  convertToBlob(opts?: { type?: string; quality?: number }): Promise<Blob>;
+};
+
+export async function encodeBoundedJpeg<C extends EncodeCanvas>(
+  canvas: C,
+  initialQuality: number,
+  downscale?: (src: C, width: number, height: number) => C | null,
+  maxBytes = OG_CAPTURE_MAX_BYTES,
+): Promise<ArrayBuffer | null> {
+  const q0 = clamp(initialQuality, 0.1, 0.95, 0.6);
+  for (const quality of [q0, ...(0.45 < q0 ? [0.45] : []), ...(0.3 < q0 ? [0.3] : [])]) {
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    if (blob.size > 0 && blob.size <= maxBytes) return blob.arrayBuffer();
+  }
+  if (canvas.width > 320 && downscale) {
+    const dw = Math.min(320, Math.max(1, Math.floor(canvas.width / 2)));
+    const dh = Math.min(240, Math.max(1, Math.floor(canvas.height / 2)));
+    const small = downscale(canvas, dw, dh);
+    if (small) {
+      for (const quality of [0.55, 0.4, 0.25]) {
+        const blob = await small.convertToBlob({ type: 'image/jpeg', quality });
+        if (blob.size > 0 && blob.size <= maxBytes) return blob.arrayBuffer();
+      }
+    }
+  }
+  return null;
+}
+
+function capturePostStepFrame(gen: number, simFrame: number): void {
+  const req = pendingFrameCapture;
+  if (!req || req.generation !== gen || stopRequested || !activeCanvas?.width || !activeCanvas.height) return;
+  pendingFrameCapture = null;
+  const { sx, sy, sw, sh } = crop4x3(activeCanvas.width, activeCanvas.height);
+  const [outW, outH] = [Math.min(req.maxWidth, sw), Math.min(req.maxHeight, sh)];
+  if (outW <= 0 || outH <= 0 || typeof OffscreenCanvas === 'undefined') {
+    return postCaptured(req.generation, req.requestId, simFrame);
+  }
+  const reuse = !captureEncoding && captureCanvas && captureCanvas.width === outW && captureCanvas.height === outH;
+  const target = reuse && captureCanvas ? captureCanvas : new OffscreenCanvas(outW, outH);
+  const ctx = reuse && captureCanvas ? captureCtx : target.getContext('2d');
+  if (!reuse && !captureEncoding) [captureCanvas, captureCtx] = [target, ctx];
+  if (!ctx) return postCaptured(req.generation, req.requestId, simFrame);
+  try {
+    ctx.drawImage(activeCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+  } catch {
+    return postCaptured(req.generation, req.requestId, simFrame);
+  }
+  captureEncoding = true;
+  void encodeBoundedJpeg(target, req.quality, downscaleOffscreenCanvas)
+    .then(
+      (buf) => {
+        const ok =
+          !stopRequested && gen === generation && buf && buf.byteLength > 0 && buf.byteLength <= OG_CAPTURE_MAX_BYTES;
+        postCaptured(req.generation, req.requestId, simFrame, ok ? buf : null);
+      },
+      () => postCaptured(req.generation, req.requestId, simFrame),
+    )
+    .finally(() => {
+      if (target === captureCanvas) captureEncoding = false;
+    });
 }
 
 function sampleCanvasRenderHash(canvas: OffscreenCanvas | null): number {
@@ -177,6 +295,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
     schedule(0);
   } catch (err) {
+    resetCapture();
     activeCanvas = null;
     earlyRemote = [];
     earlyStreaming.clear();
@@ -193,6 +312,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
 async function handleStop(gen: number): Promise<void> {
   if (stopRequested) return;
   stopRequested = true;
+  resetCapture();
   activeCanvas = null;
   cancelTimer();
   driver?.stop();
@@ -210,7 +330,7 @@ async function handleStop(gen: number): Promise<void> {
   post({ kind: 'stopped', generation: gen, contextLost: result.contextLost });
 }
 
-scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
+scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   const msg = ev.data;
   if (msg.kind === 'boot') {
     if (pendingBoot) {
@@ -260,6 +380,7 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'pause') {
     driver?.pause();
     cancelTimer();
+    clearPendingCapture();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
       driver.resume();
@@ -268,6 +389,7 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'export-resync-snapshot') {
     driver?.pause();
     cancelTimer();
+    clearPendingCapture();
     const { generation, requestId } = msg;
     const [d, c] = [driver, core];
     const target = d && msg.targetFrame >= 0 ? msg.targetFrame : (d?.getConfirmedFrame() ?? -1);
@@ -280,6 +402,7 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   } else if (msg.kind === 'install-resync-snapshot') {
     driver?.pause();
     cancelTimer();
+    clearPendingCapture();
     const { generation, requestId, snapshotBytes } = msg;
     const frame = snapshotBytes.byteLength >= 12 ? new DataView(snapshotBytes).getInt32(8, true) : msg.targetFrame;
     const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
@@ -288,6 +411,25 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
       driver?.resetResyncBaseline(frame);
     }
     post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
+  } else if (msg.kind === 'capture-frame') {
+    clearPendingCapture();
+    if (
+      !driver ||
+      driver.isStopped() ||
+      driver.isPaused() ||
+      !activeCanvas?.width ||
+      !activeCanvas.height ||
+      typeof OffscreenCanvas === 'undefined'
+    ) {
+      return postCaptured(msg.generation, msg.requestId, driver ? driver.getSimFrame() : -1);
+    }
+    pendingFrameCapture = {
+      generation: msg.generation,
+      requestId: msg.requestId,
+      maxWidth: Math.trunc(clamp(msg.maxWidth, 1, 640, 640)),
+      maxHeight: Math.trunc(clamp(msg.maxHeight, 1, 480, 480)),
+      quality: clamp(msg.quality, 0.1, 0.95, 0.6),
+    };
   } else if (msg.kind === 'sample-render-hash') {
     post({
       kind: 'render-hash',

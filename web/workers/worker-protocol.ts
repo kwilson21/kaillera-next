@@ -77,6 +77,14 @@ export type WasmWorkerInMessage =
     }
   | { readonly kind: 'sample-render-hash'; readonly generation: number; readonly requestId: number }
   | {
+      readonly kind: 'capture-frame';
+      readonly generation: number;
+      readonly requestId: number;
+      readonly maxWidth: number;
+      readonly maxHeight: number;
+      readonly quality: number;
+    }
+  | {
       readonly kind: 'seal-slot';
       readonly generation: number;
       readonly departedSlot: number;
@@ -180,4 +188,11 @@ export type WasmWorkerOutMessage =
     } & ResyncRpc)
   | ({ readonly kind: 'resync-snapshot-installed'; readonly frame: number; readonly ok: boolean } & ResyncRpc)
   | { readonly kind: 'render-hash'; readonly generation: number; readonly requestId: number; readonly hash: number }
+  | {
+      readonly kind: 'captured-frame';
+      readonly generation: number;
+      readonly requestId: number;
+      readonly frame: number;
+      readonly jpegBytes: ArrayBuffer | null;
+    }
   | { readonly kind: 'stopped'; readonly generation: number; readonly contextLost: boolean };

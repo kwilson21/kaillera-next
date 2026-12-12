@@ -181,6 +181,9 @@ export class EngineDriver {
   isStalled(): boolean {
     return this.stallStartMs !== null;
   }
+  isPaused(): boolean {
+    return this.paused;
+  }
   isStopped(): boolean {
     return this.stopped;
   }

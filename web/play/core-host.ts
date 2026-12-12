@@ -236,6 +236,21 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     );
   }
 
+  captureFrame(opts: { maxWidth?: number; maxHeight?: number; quality?: number; timeoutMs?: number } = {}) {
+    const maxWidth = Math.max(1, Math.min(640, Math.trunc(opts.maxWidth ?? 640)));
+    const maxHeight = Math.max(1, Math.min(480, Math.trunc(opts.maxHeight ?? 480)));
+    const quality = Math.max(0.1, Math.min(0.95, opts.quality ?? 0.6));
+    return this.runWorkerRpc<{ readonly frame: number; readonly bytes: Uint8Array } | null>(
+      opts.timeoutMs ?? 250,
+      null,
+      (requestId, generation) => ({ kind: 'capture-frame', generation, requestId, maxWidth, maxHeight, quality }),
+      (m) =>
+        m.kind === 'captured-frame' && m.jpegBytes?.byteLength
+          ? { frame: m.frame, bytes: new Uint8Array(m.jpegBytes) }
+          : null,
+    );
+  }
+
   exportResyncSnapshot(
     targetFrame: number,
     ms = 5000,

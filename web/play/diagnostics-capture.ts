@@ -477,11 +477,12 @@ export interface OgPreviewUploadOptions extends RoomFrameUploadOptions {
   readonly isHost: boolean;
   readonly listed: boolean;
   readonly hasPassword: boolean;
+  readonly roomCaptureAllowed?: boolean | undefined;
 }
 
 /** Uploads host OG room preview JPEG to `/api/v2/rooms/:roomId/frame` strictly when `listed && !password && captureAllowed`. */
 export async function uploadOgPreview(opts: OgPreviewUploadOptions): Promise<UploadArtifactResult> {
-  const captureAllowed = opts.policy ? opts.policy.allowed() : true;
+  const captureAllowed = (opts.policy ? opts.policy.allowed() : true) && (opts.roomCaptureAllowed ?? true);
   if (
     !shouldUploadOgPreview({
       isHost: opts.isHost,

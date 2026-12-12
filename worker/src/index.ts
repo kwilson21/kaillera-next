@@ -114,6 +114,8 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     if (!parsed.ok) return validationErrorResponse(parsed);
     const data = parsed.data;
     const roomId = data.roomId ?? generateRoomCode();
+    const listed = data.hasPassword ? false : data.listed;
+    const captureAllowed = data.hasPassword ? false : (data.captureAllowed ?? listed);
     try {
       const view = await deps.rooms.allocateRoom({
         roomId,
@@ -121,9 +123,9 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         gameId: data.gameId ?? null,
         gameTitle: sanitizeUserText(data.gameTitle ?? '', 64),
         mode: data.mode,
-        listed: data.listed,
+        listed,
         hasPassword: data.hasPassword,
-        captureAllowed: data.captureAllowed,
+        captureAllowed,
         sfuProvider: data.sfuProvider,
       });
       return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view }, 201);

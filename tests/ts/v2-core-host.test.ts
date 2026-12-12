@@ -1293,6 +1293,36 @@ describe('EngineSession ROM identity guard (a client never simulates a different
     }
     assert.equal(await rhPromise, 0x1234abcd);
     assert.equal(await h.host.sampleRenderHash(15), 0);
+    const cfPromise = h.host.captureFrame({ maxWidth: 1200, maxHeight: 900, quality: 2, timeoutMs: 500 });
+    const cfm = h.workers[0]?.posted.find((m) => m.kind === 'capture-frame');
+    assert.deepEqual(cfm, {
+      kind: 'capture-frame',
+      generation: 1,
+      requestId: cfm?.kind === 'capture-frame' ? cfm.requestId : -1,
+      maxWidth: 640,
+      maxHeight: 480,
+      quality: 0.95,
+    });
+    if (cfm?.kind === 'capture-frame') {
+      const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff]).buffer;
+      h.workers[0]?.emit({ kind: 'captured-frame', generation: 1, requestId: cfm.requestId, frame: 44, jpegBytes });
+    }
+    const cfResult = await cfPromise;
+    assert.equal(cfResult?.frame, 44);
+    assert.deepEqual([...(cfResult?.bytes ?? [])], [0xff, 0xd8, 0xff]);
+    const nullCfPromise = h.host.captureFrame({ timeoutMs: 500 });
+    const cfm2 = h.workers[0]?.posted.filter((m) => m.kind === 'capture-frame').at(-1);
+    if (cfm2?.kind === 'capture-frame') {
+      h.workers[0]?.emit({
+        kind: 'captured-frame',
+        generation: 1,
+        requestId: cfm2.requestId,
+        frame: 45,
+        jpegBytes: null,
+      });
+    }
+    assert.equal(await nullCfPromise, null);
+    assert.equal(await h.host.captureFrame({ timeoutMs: 15 }), null);
     h.host.postSealSlot(1, 100);
     assert.deepEqual(h.workers[0]?.posted.at(-1), {
       kind: 'seal-slot',

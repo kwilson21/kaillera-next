@@ -64,6 +64,9 @@ export interface DiagnosticsMonitorOptions {
   readonly getMatchId?: (() => string | null) | undefined;
   readonly getAudioState?: (() => string) | undefined;
   readonly sampleRenderHash?: (() => Promise<number> | number) | undefined;
+  readonly captureWorkerFrame?:
+    | (() => Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>)
+    | undefined;
   readonly isNativePaused?: (() => boolean) | undefined;
   readonly isPlaying?: (() => boolean) | undefined;
   readonly onLog?: ((line: string) => void) | undefined;
@@ -105,6 +108,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   let lastScreenshotFrame = -1;
   let solidPaleLogged = false;
   let pendingHashSample = false;
+  let inFlightCapture = false;
+  let captureGen = 0;
   let screenshotCanvas: HTMLCanvasElement | null = null;
   let screenshotCtx: CanvasRenderingContext2D | null = null;
   let healthCanvas: HTMLCanvasElement | null = null;
@@ -140,6 +145,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     renderStallLogged = false;
     solidPaleLogged = false;
     lastScreenshotFrame = -1;
+    inFlightCapture = false;
+    captureGen += 1;
   };
   const unsubPolicy = policy.onChange(dropCanvasCaches);
 
@@ -180,6 +187,50 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     } catch {
       return null;
     }
+  };
+
+  const captureScreenshotAsync = async (
+    reason: ScreenshotReason,
+    forcedFrame?: number,
+  ): Promise<ScreenshotCapture | null> => {
+    if (disposed || !policy.allowed()) return null;
+    if (!opts.captureWorkerFrame) return captureScreenshot(reason, forcedFrame);
+    const frameHint = forcedFrame ?? getFrame();
+    if ((reason === 'periodic' && frameHint === lastScreenshotFrame) || inFlightCapture) return null;
+    const startRevision = policy.revision;
+    const token = ++captureGen;
+    inFlightCapture = true;
+    let cap: { readonly frame: number; readonly bytes: Uint8Array } | null = null;
+    try {
+      cap = await opts.captureWorkerFrame();
+    } catch {
+      return null;
+    } finally {
+      if (captureGen === token) inFlightCapture = false;
+    }
+    if (disposed || !policy.allowed() || policy.revision !== startRevision || !cap || cap.bytes.byteLength === 0) {
+      return null;
+    }
+    const finalFrame = forcedFrame ?? cap.frame;
+    if (reason === 'periodic' && finalFrame === lastScreenshotFrame) return null;
+    if (reason === 'periodic') lastScreenshotFrame = finalFrame;
+    const capture: ScreenshotCapture = {
+      reason,
+      slot: getSlot(),
+      frame: finalFrame,
+      jpegBytes: cap.bytes,
+      base64: '',
+    };
+    if (reason !== 'og') opts.onScreenshot?.(capture);
+    return capture;
+  };
+
+  const triggerScreenshot = (reason: ScreenshotReason, frameNum?: number): ScreenshotCapture | null => {
+    if (opts.captureWorkerFrame) {
+      void captureScreenshotAsync(reason, frameNum);
+      return null;
+    }
+    return captureScreenshot(reason, frameNum);
   };
 
   const sampleCanvasHealth = (): CanvasHealth | null => {
@@ -264,7 +315,7 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     } else if (frameNum - renderLastChangeFrame >= 180 && !renderStallLogged) {
       renderStallLogged = true;
       log(`RENDER-STALL start=${renderLastChangeFrame} cur=${frameNum} hash=0x${hash.toString(16)}`);
-      captureScreenshot('freeze', frameNum);
+      triggerScreenshot('freeze', frameNum);
     }
   };
 
@@ -298,12 +349,12 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
       if (health?.solidPale && !solidPaleLogged) {
         solidPaleLogged = true;
         log(`CANVAS-HEALTH solidPale=true f=${frameNum}`);
-        captureScreenshot('freeze', frameNum);
+        triggerScreenshot('freeze', frameNum);
       }
     }
 
     if (frameNum > 0 && frameNum % SCREENSHOT_INTERVAL_FRAMES === 0 && policy.allowed() && !opts.isNativePaused?.()) {
-      captureScreenshot('periodic', frameNum);
+      triggerScreenshot('periodic', frameNum);
     }
 
     if (frameNum % 60 === 0 && frameNum > 300) {
@@ -403,7 +454,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     sampleCanvasHealth,
     captureCanvasHash,
     captureScreenshot,
-    captureDesyncScreenshot: (frame?: number) => captureScreenshot('desync', frame),
+    captureScreenshotAsync,
+    captureDesyncScreenshot: (frame?: number) => triggerScreenshot('desync', frame),
     dumpLogs,
     dispose(): void {
       if (disposed) return;

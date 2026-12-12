@@ -6,6 +6,7 @@ import {
   RESET_COMBO_MASK,
   resetComboActive,
   startCapturePolicy,
+  uploadOgPreview,
   type CaptureStorageLike,
   type ScreenshotCapture,
 } from '../../web/play/diagnostics-v2.ts';
@@ -366,5 +367,57 @@ describe('Stage 7 diagnostics-v2 monitor, WebGL2 safety & controls', () => {
     assert.equal(monSync.captureCanvasHash(), 0xabcdef01);
     monSync.dispose();
     policy.dispose();
+  });
+
+  it('routes captureScreenshotAsync and non-og triggers through captureWorkerFrame with bounded concurrency and roomCaptureAllowed gate', async () => {
+    const { doc, canvas } = makeDom();
+    canvas.getContext = () => {
+      throw new DOMException('transferred', 'InvalidStateError');
+    };
+    const sto = { localStorage: new MemoryStorage(), sessionStorage: new MemoryStorage(), storageEventTarget: null };
+    const policy = startCapturePolicy({ doc, search: '', ...sto });
+    let [frame, captureCalls, fetched] = [300, 0, 0];
+    const q: Array<(v: { frame: number; bytes: Uint8Array } | null) => void> = [];
+    const shots: ScreenshotCapture[] = [];
+    const rel = (f: number, b: number[]) => q.shift()?.({ frame: f, bytes: new Uint8Array(b) });
+    const wait = () => new Promise((r) => setTimeout(r, 10));
+    const cb = { getFrame: () => frame, getSlot: () => 0, sampleRenderHash: () => 0x22222222 };
+    const cwf = () => (++captureCalls, new Promise<{ frame: number; bytes: Uint8Array } | null>((r) => q.push(r)));
+    const mon = createDiagnosticsMonitor({
+      doc,
+      policy,
+      ...cb,
+      captureWorkerFrame: cwf,
+      onScreenshot: (s) => shots.push(s),
+    });
+    const pOg = mon.captureScreenshotAsync('og');
+    assert.equal(await mon.captureScreenshotAsync('og'), null);
+    rel(300, [1, 2, 3]);
+    const og = await pOg;
+    assert.ok(captureCalls === 1 && og?.reason === 'og' && og.jpegBytes.join() === '1,2,3' && shots.length === 0);
+    const pPer = mon.captureScreenshotAsync('periodic', 300);
+    rel(300, [4, 5]);
+    await pPer;
+    assert.deepEqual([shots.length, shots[0]?.reason], [1, 'periodic']);
+    assert.equal(await mon.captureScreenshotAsync('periodic', 300), null);
+    frame = 600;
+    mon.checkFreeze({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    await Promise.resolve();
+    rel(600, [6, 7]);
+    await wait();
+    assert.ok(shots.some((s) => s.reason === 'periodic' && s.frame === 600));
+    assert.equal(mon.captureDesyncScreenshot(601), null);
+    rel(601, [8, 9]);
+    await wait();
+    assert.ok(shots.some((s) => s.reason === 'desync' && s.frame === 601));
+    const pOpt = mon.captureScreenshotAsync('desync', 602);
+    policy.setEnabled(false);
+    rel(602, [10]);
+    assert.equal(await pOpt, null);
+    const ogB = { roomId: 'RM01', reconnectToken: 'tok', bytes: new Uint8Array([1, 2, 3]), isHost: true, listed: true };
+    const fetchImpl = async () => (++fetched, new Response(null, { status: 204 }));
+    const denied = await uploadOgPreview({ fetchImpl, ...ogB, hasPassword: false, roomCaptureAllowed: false });
+    assert.ok(!denied.uploaded && denied.reason === 'og-gate-rejected' && fetched === 0);
+    void [mon.dispose(), policy.dispose()];
   });
 });
