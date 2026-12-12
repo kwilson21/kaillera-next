@@ -63,6 +63,7 @@ export interface DiagnosticsMonitorOptions {
   readonly getRoomId?: (() => string | null) | undefined;
   readonly getMatchId?: (() => string | null) | undefined;
   readonly getAudioState?: (() => string) | undefined;
+  readonly sampleRenderHash?: (() => Promise<number> | number) | undefined;
   readonly isNativePaused?: (() => boolean) | undefined;
   readonly isPlaying?: (() => boolean) | undefined;
   readonly onLog?: ((line: string) => void) | undefined;
@@ -103,6 +104,7 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   let audioLastState = '';
   let lastScreenshotFrame = -1;
   let solidPaleLogged = false;
+  let pendingHashSample = false;
   let screenshotCanvas: HTMLCanvasElement | null = null;
   let screenshotCtx: CanvasRenderingContext2D | null = null;
   let healthCanvas: HTMLCanvasElement | null = null;
@@ -199,24 +201,39 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     }
   };
 
-  const captureCanvasHash = (): number => {
+  const readCanvasHash = (invokeAsyncSampler: boolean): number | Promise<number> => {
     if (disposed || !policy.allowed()) return 0;
     const canvas = resolveCanvas();
+    if (canvas && canvas.width > 0 && canvas.height > 0) {
+      // Isolate WebGL2 readback so InvalidStateError on transferred OffscreenCanvas does not block fallback paths.
+      try {
+        const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
+        if (gl && typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) {
+          if (gl.isContextLost()) return 0;
+          // Never mutate PIXEL_PACK_BUFFER binding while GLideN64 may hold one across yields.
+          if (gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)) return 0;
+          const w = gl.drawingBufferWidth;
+          const h = gl.drawingBufferHeight;
+          if (!w || !h || w < 0 || h < 0) return 0;
+          const totalBytes = w * h * 4;
+          if (!glPixelBuf || glPixelBuf.length !== totalBytes) glPixelBuf = new Uint8Array(totalBytes);
+          gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, glPixelBuf);
+          return hashPixels(glPixelBuf);
+        }
+      } catch {
+        // Transferred OffscreenCanvas or restricted WebGL2 context: continue to worker/2D fallback.
+      }
+    }
+    if (opts.sampleRenderHash) {
+      if (!invokeAsyncSampler) return 0;
+      try {
+        return opts.sampleRenderHash();
+      } catch {
+        return 0;
+      }
+    }
     if (!canvas || !canvas.width || !canvas.height) return 0;
     try {
-      const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
-      if (gl && typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) {
-        if (gl.isContextLost()) return 0;
-        // Never mutate PIXEL_PACK_BUFFER binding while GLideN64 may hold one across yields.
-        if (gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)) return 0;
-        const w = gl.drawingBufferWidth;
-        const h = gl.drawingBufferHeight;
-        if (!w || !h || w < 0 || h < 0) return 0;
-        const totalBytes = w * h * 4;
-        if (!glPixelBuf || glPixelBuf.length !== totalBytes) glPixelBuf = new Uint8Array(totalBytes);
-        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, glPixelBuf);
-        return hashPixels(glPixelBuf);
-      }
       if (!healthCanvas) {
         healthCanvas = doc.createElement('canvas');
         healthCanvas.width = canvas.width;
@@ -228,6 +245,26 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
       return hashPixels(healthCtx.getImageData(0, 0, healthCanvas.width, healthCanvas.height).data);
     } catch {
       return 0;
+    }
+  };
+
+  const captureCanvasHash = (): number => {
+    const res = readCanvasHash(true);
+    if (typeof res === 'number') return Number.isFinite(res) ? res : 0;
+    void res.catch(() => {});
+    return 0;
+  };
+
+  const applyRenderHash = (frameNum: number, hash: number): void => {
+    if (!hash) return;
+    if (hash !== renderLastHash) {
+      renderLastHash = hash;
+      renderLastChangeFrame = frameNum;
+      renderStallLogged = false;
+    } else if (frameNum - renderLastChangeFrame >= 180 && !renderStallLogged) {
+      renderStallLogged = true;
+      log(`RENDER-STALL start=${renderLastChangeFrame} cur=${frameNum} hash=0x${hash.toString(16)}`);
+      captureScreenshot('freeze', frameNum);
     }
   };
 
@@ -275,17 +312,31 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
         renderLastChangeFrame = frameNum;
         renderStallLogged = false;
       } else if (policy.allowed()) {
-        const hash = captureCanvasHash();
-        if (hash) {
-          if (hash !== renderLastHash) {
-            renderLastHash = hash;
-            renderLastChangeFrame = frameNum;
-            renderStallLogged = false;
-          } else if (frameNum - renderLastChangeFrame >= 180 && !renderStallLogged) {
-            renderStallLogged = true;
-            log(`RENDER-STALL start=${renderLastChangeFrame} cur=${frameNum} hash=0x${hash.toString(16)}`);
-            captureScreenshot('freeze', frameNum);
-          }
+        const sampled = readCanvasHash(!pendingHashSample);
+        if (typeof sampled === 'number') {
+          if (Number.isFinite(sampled)) applyRenderHash(frameNum, sampled);
+        } else if (!pendingHashSample) {
+          const startRevision = policy.revision;
+          pendingHashSample = true;
+          sampled
+            .then(
+              (asyncHash) => {
+                if (
+                  !disposed &&
+                  policy.allowed() &&
+                  policy.revision === startRevision &&
+                  !opts.isNativePaused?.() &&
+                  typeof asyncHash === 'number' &&
+                  Number.isFinite(asyncHash)
+                ) {
+                  applyRenderHash(frameNum, asyncHash);
+                }
+              },
+              () => {},
+            )
+            .finally(() => {
+              pendingHashSample = false;
+            });
         }
       }
 
