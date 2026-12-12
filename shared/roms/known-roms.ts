@@ -15,6 +15,23 @@ export interface KnownRomEntry {
   readonly telemetry: TelemetryAddressMap | null;
 }
 
+export interface Ssb64OnlineCheat {
+  readonly desc: string;
+  readonly code: string;
+}
+
+export const VANILLA_SSB64_SHA256 = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
+
+export const SSB64_ONLINE_CHEATS: readonly Ssb64OnlineCheat[] = [
+  { desc: 'Have All Characters', code: '810A4938 0FF0' },
+  { desc: 'Have Mushroom Kingdom', code: '800A4937 00FF' },
+  { desc: 'Stock Mode', code: '800A4D0B 0002' },
+  { desc: '5 Stocks', code: '800A4D0F 0004' },
+  { desc: 'Timer On', code: '800A4D11 0001' },
+  { desc: 'Items Off', code: '800A4D24 0000' },
+  { desc: 'No Wind', code: '810BA9F1 0000+800BA9F3 0000' },
+];
+
 const VERIFIED_SSB64_TELEMETRY: TelemetryAddressMap = {
   sceneCurrAddr: 0x0a4ad0,
   stocksBaseAddr: 0x0a4d33,
@@ -29,7 +46,7 @@ const VERIFIED_SSB64_TELEMETRY: TelemetryAddressMap = {
  */
 export const KNOWN_ROMS: readonly KnownRomEntry[] = [
   {
-    sha256: '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d',
+    sha256: VANILLA_SSB64_SHA256,
     game: 'Super Smash Bros.',
     gameId: 'ssb64',
     region: 'US',

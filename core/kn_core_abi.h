@@ -89,6 +89,10 @@ typedef struct {
   uint32_t (*get_early_video_frames)(void *ctx);
 } kn_core_vtbl_t;
 
+int kn_host_is_rom_opened(void);
+int kn_host_cheat_reset(void);
+int kn_host_cheat_set(unsigned index, int enabled, const char *code);
+
 #ifdef __cplusplus
 }
 #endif

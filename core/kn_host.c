@@ -8,6 +8,7 @@
  * - Implements pluggable `kn_core_vtbl_t` consumed by `core/kn_rollback.c`
  */
 #include "kn_core_abi.h"
+#include "kn_host_env.h"
 #include "kn_rollback.h"
 #include <stdarg.h>
 #include <stdbool.h>
@@ -80,6 +81,8 @@ static int kn_host_replay_depth = 0;
 static bool kn_host_fb_rdram_copy = false;
 static bool kn_host_early_video = false;
 static bool kn_host_vars_dirty = false;
+static bool kn_host_game_loaded = false;
+static int s_rom_opened = 0;
 static int16_t kn_host_input_state[4][24];
 size_t kn_rdram_offset_in_state = 0u;
 int kn_deterministic_mode = 0;
@@ -106,6 +109,7 @@ static int host_step_frame(void *raw_ctx, bool headless) {
   kn_set_skip_rdp_replay(headless ? 1 : 0);
   kn_set_skip_audio_output(headless ? 1 : 0);
   retro_run(); /* Path 1: returns synchronously on vi_frame_done (zero Asyncify). */
+  if (kn_host_game_loaded) s_rom_opened = 1;
 #endif
   kn_host_replay_depth = 0;
   return 0;
@@ -205,7 +209,6 @@ static uint32_t host_get_early_video_frames(void *c) {
 }
 
 static bool kn_host_initialized = false;
-static bool kn_host_game_loaded = false;
 static uint32_t kn_host_video_frames = 0u;
 static uint32_t kn_host_audio_frames = 0u;
 static kn_core_vtbl_t kn_host_singleton_vtbl;
@@ -289,8 +292,6 @@ void kn_host_destroy_vtbl(kn_core_vtbl_t *vtbl) {
 }
 
 #ifdef KN_LIBRETRO_LINKED
-typedef struct { const char *key; const char *value; } retro_variable_t;
-
 typedef void (*retro_hw_context_reset_t)(void);
 typedef uintptr_t (*retro_hw_get_current_framebuffer_t)(void);
 typedef void (*retro_proc_address_t)(void);
@@ -336,11 +337,6 @@ static bool host_retro_env(unsigned cmd, void *data) {
     return true;
   }
   if (cmd == 10u) return true; /* RETRO_ENVIRONMENT_SET_PIXEL_FORMAT */
-  if (cmd == 17u && data != NULL) { /* RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE */
-    *(bool *)data = kn_host_vars_dirty;
-    kn_host_vars_dirty = false;
-    return true;
-  }
   if (cmd == 27u && data != NULL) { /* RETRO_ENVIRONMENT_GET_LOG_INTERFACE */
     ((retro_log_callback_t *)data)->log = host_retro_log;
     return true;
@@ -353,36 +349,7 @@ static bool host_retro_env(unsigned cmd, void *data) {
     kn_hw_render_registered = true;
     return true;
   }
-  if (cmd == 15u && data != NULL) { /* RETRO_ENVIRONMENT_GET_VARIABLE */
-    retro_variable_t *var = (retro_variable_t *)data;
-    if (var->key == NULL) return false;
-    if (strstr(var->key, "EnableCopyColorToRDRAM") != NULL) {
-      var->value = kn_host_fb_rdram_copy ? "Async" : "Off";
-      return true;
-    }
-    if (strstr(var->key, "EnableCopyDepthToRDRAM") != NULL) {
-      var->value = kn_host_fb_rdram_copy ? "FromMem" : "Off";
-      return true;
-    }
-    if (strstr(var->key, "EarlyVideoPresentation") != NULL) {
-      var->value = kn_host_early_video ? "True" : "False";
-      return true;
-    }
-    static const struct { const char *sub; const char *val; } k_vars[] = {
-      {"cpucore", "pure_interpreter"},
-      {"rdp-plugin", "gliden64"},
-      {"rsp-plugin", "hle"},
-      {"43screensize", "640x480"},
-      {"NativeResFactor", "1"},
-    };
-    for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); i += 1) {
-      if (strstr(var->key, k_vars[i].sub) != NULL) {
-        var->value = k_vars[i].val;
-        return true;
-      }
-    }
-  }
-  return false;
+  return kn_host_env_dispatch(cmd, data, kn_host_fb_rdram_copy, kn_host_early_video, &kn_host_vars_dirty);
 }
 
 static void host_retro_video_refresh(const void *d, unsigned w, unsigned h, size_t p) {
@@ -438,6 +405,7 @@ int kn_host_bootstrap_init(void) {
 /** Load an in-memory N64 ROM buffer into the initialized libretro core. */
 int kn_host_load_rom(const uint8_t *rom_data, size_t rom_size) {
   if (!rom_data || rom_size == 0u) return -1;
+  s_rom_opened = 0;
   if (!kn_host_initialized && kn_host_bootstrap_init() != 0) return -1;
 #ifdef KN_LIBRETRO_LINKED
   retro_game_info_t info = {"rom.z64", rom_data, rom_size, NULL};
@@ -468,6 +436,8 @@ int kn_host_step_frame(int headless) {
   return host_step_frame(kn_host_get_default_vtbl()->ctx, headless != 0);
 }
 
+int kn_host_is_rom_opened(void) { return s_rom_opened; }
+
 uint32_t kn_host_get_video_frame_count(void) { return kn_host_video_frames; }
 uint32_t kn_host_get_audio_frame_count(void) { return kn_host_audio_frames; }
 
@@ -485,4 +455,7 @@ void kn_host_deinit(void) {
   }
   kn_host_game_loaded = false;
   kn_host_initialized = false;
+  s_rom_opened = 0;
+  kn_host_vars_dirty = false;
+  kn_host_env_reset_vars();
 }

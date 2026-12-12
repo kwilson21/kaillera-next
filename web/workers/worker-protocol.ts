@@ -22,6 +22,7 @@ export type WasmWorkerBootMessage = {
   readonly audioSab: SharedArrayBuffer;
   readonly audioSampleRate: number;
   readonly romBuffer: ArrayBuffer;
+  readonly romSha256?: string | null | undefined;
   readonly attemptId: number;
   readonly localSlot: number;
   /** Bits 0..3 = slots participating in this attempt. */
@@ -82,6 +83,7 @@ export type WasmWorkerInMessage =
       readonly sealFrame: number;
     }
   | { readonly kind: 'set-disconnected-slots'; readonly generation: number; readonly mask: number }
+  | { readonly kind: 'set-controller-mask'; readonly generation: number; readonly mask: number }
   | { readonly kind: 'pause'; readonly generation: number }
   | { readonly kind: 'resume'; readonly generation: number }
   | {

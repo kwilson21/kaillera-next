@@ -50,6 +50,7 @@ export interface LiveInputOptions {
   readonly storage?: Pick<GamepadStorageLike, 'getItem'> | undefined;
   readonly getLocalSlot?: (() => number | null) | undefined;
   readonly keyMap?: Readonly<Record<string, number>> | undefined;
+  readonly hasFocus?: (() => boolean) | undefined;
 }
 
 function scaleAxis(raw: number): number {
@@ -82,7 +83,7 @@ function readFirstGamepad(getGamepads?: () => readonly (GamepadLike | null | und
       buttons,
       lx: scaleAxis(pad.axes[0] ?? 0),
       ly: scaleAxis(pad.axes[1] ?? 0),
-      cx: scaleAxis(pad.axes[2] ?? 0),
+      cx: scaleAxis(-(pad.axes[2] ?? 0)),
       cy: scaleAxis(pad.axes[3] ?? 0),
     };
   }
@@ -153,8 +154,14 @@ export function bindLiveInputControls(
   };
 
   const computeAndPublish = (): void => {
+    const focused =
+      typeof opts.hasFocus === 'function'
+        ? opts.hasFocus()
+        : typeof target?.hasFocus === 'function'
+          ? target.hasFocus()
+          : true;
     const kb = tracker.handleFocusState({
-      focused: true,
+      focused,
       visible: !target.hidden,
       suppressed: isSuppressed(target.activeElement ?? null),
     });

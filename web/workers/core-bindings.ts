@@ -1,4 +1,5 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { SSB64_ONLINE_CHEATS, VANILLA_SSB64_SHA256 } from '../../shared/roms/known-roms.ts';
 import type { AudioCoreView } from './core-audio-drain.ts';
 import type { CoreBridge } from './engine-driver.ts';
 
@@ -44,6 +45,9 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_rb_export_snapshot(targetFrame: number, outBuf: number, maxSize: number): number;
   _kn_host_rb_install_resync_snapshot(buf: number, size: number): number;
   _kn_host_set_early_video?(enabled: number): void;
+  _kn_set_controller_present_mask?: (mask: number) => void;
+  _kn_host_cheat_reset?: () => number;
+  _kn_host_cheat_set?: (index: number, enabled: number, codePtr: number) => number;
   _kn_host_rb_destroy(): void;
   _kn_host_deinit(): void;
 }
@@ -63,6 +67,8 @@ export interface LoadedCore {
   setNeuralEnabled?(enabled: boolean): void;
   loadNeuralWeights?(modelB64: string): boolean;
   setEarlyVideo?(enabled: boolean): void;
+  setControllerPresentMask?(mask: number): void;
+  applySsb64OnlineCheats?(romSha256: string | null): boolean;
   exportSnapshot(targetFrame: number): Uint8Array | null;
   installResyncSnapshot(bytes: Uint8Array): boolean;
   readonly bridge: CoreBridge;
@@ -158,6 +164,42 @@ export function uploadNeuralWeights(core: WasmCoreModule, modelB64: string): boo
   }
 }
 
+export function computeActiveSlotMask(activeSlots: readonly number[]): number {
+  let m = 0;
+  for (const s of activeSlots) {
+    if (Number.isInteger(s) && s >= 0 && s < 4) m |= 1 << s;
+  }
+  return m & 0x0f;
+}
+
+export function applySsb64OnlineCheatsToModule(core: WasmCoreModule, romSha256: string | null): boolean {
+  if (typeof core._kn_host_cheat_reset !== 'function') return false;
+  if (romSha256?.toLowerCase() !== VANILLA_SSB64_SHA256) {
+    core._kn_host_cheat_reset();
+    return false;
+  }
+  if (typeof core._kn_host_cheat_set !== 'function') return false;
+  if (core._kn_host_cheat_reset() !== 0) return false;
+  const encoder = new TextEncoder();
+  for (let i = 0; i < SSB64_ONLINE_CHEATS.length; i += 1) {
+    const cheat = SSB64_ONLINE_CHEATS[i];
+    if (!cheat) continue;
+    const bytes = encoder.encode(cheat.code);
+    const ptr = core._malloc(bytes.byteLength + 1);
+    if (ptr === 0) return false;
+    let rc: number;
+    try {
+      core.HEAPU8.set(bytes, ptr);
+      core.HEAPU8[ptr + bytes.byteLength] = 0;
+      rc = core._kn_host_cheat_set(i, 1, ptr);
+    } finally {
+      core._free(ptr);
+    }
+    if (rc !== 0) return false;
+  }
+  return true;
+}
+
 const withBuf = <T>(c: WasmCoreModule, n: number, fb: T, fn: (ptr: number) => T): T => {
   const ptr = n > 0 ? c._malloc(n) : 0;
   if (ptr === 0) return fb;
@@ -219,6 +261,12 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
     },
     setEarlyVideo(enabled) {
       core._kn_host_set_early_video?.(enabled ? 1 : 0);
+    },
+    setControllerPresentMask(mask) {
+      core._kn_set_controller_present_mask?.(mask & 0x0f);
+    },
+    applySsb64OnlineCheats(romSha256) {
+      return applySsb64OnlineCheatsToModule(core, romSha256);
     },
     exportSnapshot(targetFrame) {
       const n = core._kn_host_rb_export_snapshot(targetFrame, 0, 0) >>> 0;

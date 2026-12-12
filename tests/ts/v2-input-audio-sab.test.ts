@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SabAudioRing, createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
-import { InputSabReader, InputSabWriter, createInputSab } from '../../web/input/input-sab.ts';
+import { INPUT_SAB_BYTES, InputSabReader, InputSabWriter, createInputSab } from '../../web/input/input-sab.ts';
 
 test('D12 Input SAB latches brief button taps until forward consume and clears on blur/attempt change', () => {
+  assert.equal(INPUT_SAB_BYTES, 36);
   const sab = createInputSab();
+  assert.equal(sab.byteLength, 36);
   const writer = new InputSabWriter(sab);
   const reader = new InputSabReader(sab);
 
@@ -28,6 +30,33 @@ test('D12 Input SAB latches brief button taps until forward consume and clears o
   writer.clearOnBlurOrAttemptChange();
   const f3 = reader.consumeForward();
   assert.deepEqual(f3, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+});
+
+test('D12 Input SAB latches sub-frame cx/cy C-stick taps until forward consume and clears WORD_LATCHED_C on blur', () => {
+  const sab = createInputSab();
+  const sabView = new Int32Array(sab, 0, 9);
+  const [writer, reader] = [new InputSabWriter(sab), new InputSabReader(sab)];
+  const pub = (cx: number, cy: number): void => writer.publish({ buttons: 0, lx: 0, ly: 0, cx, cy });
+  pub(80, 0);
+  pub(0, 0);
+  assert.equal(reader.readLatest().cx, 80);
+  assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 80, cy: 0 });
+  assert.equal(reader.consumeForward().cx, 0);
+  pub(-83, 0);
+  pub(0, -83);
+  pub(0, 0);
+  assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: -83, cy: -83 });
+  pub(80, 83);
+  pub(-83, 0);
+  assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: -83, cy: 83 });
+  const epochBefore = Atomics.load(sabView, 7);
+  pub(80, -80);
+  pub(0, 0);
+  assert.notEqual(Atomics.load(sabView, 8), 0);
+  writer.clearOnBlurOrAttemptChange();
+  assert.equal(Atomics.load(sabView, 8), 0);
+  assert.equal(Atomics.load(sabView, 7), epochBefore + 1);
+  assert.equal(reader.consumeForward().cx, 0);
 });
 
 test('D12 SAB Audio Ring suppresses writes during replay, flushes cleanly, and hits 0 underruns/overruns', () => {

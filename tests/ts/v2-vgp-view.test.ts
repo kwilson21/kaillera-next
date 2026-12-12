@@ -307,10 +307,17 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     assert.equal(zCopies[0]!.classList.contains('active'), true);
     assert.equal(zCopies[1]!.classList.contains('active'), true);
 
-    // Opposing C-buttons (CL + CR and CU + CD) cancel cleanly.
+    // Opposing C-buttons (CL + CR and CU + CD): first drain catches sub-frame CL/CU latch, next frame is cancelled (0, 0).
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 5, 255, 425));
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 6, 320, 425));
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 7, 285, 455));
+    assert.deepEqual(reader.consumeForward(), {
+      buttons: N64_BTN_A | N64_BTN_Z,
+      lx: N64_STICK_MAX,
+      ly: 0,
+      cx: VGP_C_AXIS_MAX,
+      cy: -VGP_C_AXIS_MAX,
+    });
     assert.deepEqual(reader.consumeForward(), {
       buttons: N64_BTN_A | N64_BTN_Z,
       lx: N64_STICK_MAX,
@@ -328,6 +335,7 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     rootNode.dispatchEvent(new FakePointerEvent('pointerup', 5, 0, 0));
     rootNode.dispatchEvent(new FakePointerEvent('pointerup', 6, 0, 0));
     rootNode.dispatchEvent(new FakePointerEvent('pointerup', 7, 0, 0));
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: -VGP_C_AXIS_MAX, cy: VGP_C_AXIS_MAX });
     assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
     assert.equal(view.stickKnob.getAttribute('cx'), String(SVG_STICK_CENTER));
 

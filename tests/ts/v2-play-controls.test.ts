@@ -75,6 +75,7 @@ function createFakeDomEnv() {
   let dialogOpen = false;
   let activeElement: FakeEl | null = null;
   let hidden = false;
+  let focused = true;
   const roleDialogs: FakeEl[] = [];
 
   const matchesDialogSelector = (el: FakeEl, selector: string): boolean => {
@@ -122,6 +123,7 @@ function createFakeDomEnv() {
       },
       querySelector: (selector: string) => queryMatchingDialogs(selector)[0] ?? null,
       querySelectorAll: (selector: string) => queryMatchingDialogs(selector),
+      hasFocus: (): boolean => focused,
       addEventListener: (type: string, fn: Listener) => {
         let set = docListeners.get(type);
         if (!set) {
@@ -174,6 +176,9 @@ function createFakeDomEnv() {
     doc,
     setHidden(next: boolean): void {
       hidden = next;
+    },
+    setHasFocus(next: boolean): void {
+      focused = next;
     },
     setDialogOpen(next: boolean): void {
       dialogOpen = next;
@@ -297,6 +302,13 @@ test('controls preserves sticky-tap presses and clears SAB on blur and hidden vi
     env.setHidden(true);
     env.emitVisibilityChange();
     assert.equal(reader.consumeForward().buttons, 0);
+    env.setHidden(false);
+    env.setHasFocus(false);
+    env.emitKey('keydown', 'KeyC');
+    assert.equal(reader.consumeForward().buttons, 0);
+    env.setHasFocus(true);
+    env.emitKey('keydown', 'KeyC');
+    assert.equal(reader.consumeForward().buttons, N64_BTN_A);
   } finally {
     binding.dispose();
     env.restore();
@@ -446,6 +458,39 @@ test('controls loads saved keymap, polls GamepadManager, supports reloadBindings
     assert.equal(reader.readLatest().buttons & N64_BTN_A, 0);
     env.emitKey('keydown', 'KeyP');
     assert.equal(reader.readLatest().buttons & N64_BTN_B, N64_BTN_B);
+  } finally {
+    binding.dispose();
+    env.restore();
+  }
+});
+
+test('controls readFirstGamepad maps axes[2] polarity and enforces opts.hasFocus', () => {
+  const [env, sab] = [createFakeDomEnv(), createInputSab()];
+  const reader = new InputSabReader(sab);
+  let [pads, focused]: [GamepadLike[], boolean] = [[], true];
+  const binding = bindLiveInputControls(sab, env.doc, { getGamepads: () => pads, hasFocus: () => focused });
+  try {
+    for (const [a2, a3, cx, cy] of [
+      [1, 0, -83, 0],
+      [-1, 0, 83, 0],
+      [0, -1, 0, -83],
+      [0, 1, 0, 83],
+    ] as const) {
+      pads = [{ connected: true, buttons: [], axes: [0, 0, a2, a3] }];
+      env.tickRaf();
+      const g = reader.consumeForward();
+      assert.equal(g.cx, cx);
+      assert.equal(g.cy, cy);
+    }
+    pads = [];
+    env.emitKey('keydown', 'KeyC');
+    assert.equal(reader.consumeForward().buttons, N64_BTN_A);
+    focused = false;
+    env.tickRaf();
+    assert.equal(reader.consumeForward().buttons, 0);
+    focused = true;
+    env.emitKey('keydown', 'KeyC');
+    assert.equal(reader.consumeForward().buttons, N64_BTN_A);
   } finally {
     binding.dispose();
     env.restore();
