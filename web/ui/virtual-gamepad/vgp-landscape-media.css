@@ -1,0 +1,417 @@
+/* VGP landscape device breakpoints ported 1:1 from v1 web/src/page/virtual-gamepad/markup.ts */
+
+@media (orientation: landscape) and (max-height: 300px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 260px) {
+  :root {
+    --btn-l-size: 11px;
+    --l-position: fixed;
+    --l-top: 57px;
+    --l-left: 121px;
+    --r-position: fixed;
+    --r-top: 91px;
+    --r-right: 97px;
+    --dpad-nudge-x: 13px;
+    --dpad-nudge-y: -2px;
+    --ab-nudge-y: -10px;
+    --start-nudge-x: -56px;
+    --start-nudge-y: 2px;
+    --cbuttons-nudge-x: 1px;
+    --cbuttons-nudge-y: -5px;
+    --z-nudge-x: -4px;
+    --z-nudge-y: -1px;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 261px) and (max-height: 280px) and (max-width: 750px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 60px;
+    --l-left: 142px;
+    --r-position: fixed;
+    --r-top: 99px;
+    --r-right: 106px;
+    --dpad-nudge-x: 17px;
+    --dpad-nudge-y: -6px;
+    --ab-nudge-x: -1px;
+    --ab-nudge-y: -6px;
+    --z-nudge-x: -7px;
+    --z-nudge-y: 3px;
+    --cbuttons-nudge-x: -5px;
+    --cbuttons-nudge-y: -4px;
+    --start-nudge-x: -87px;
+    --start-nudge-y: 18px;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 281px) and (max-height: 300px) and (max-width: 750px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 96px;
+    --l-left: 142px;
+    --r-position: fixed;
+    --r-top: 122px;
+    --r-right: 118px;
+    --dpad-nudge-x: 10px;
+    --dpad-nudge-y: -2px;
+    --ab-nudge-y: -10px;
+    --cbuttons-nudge-x: -4px;
+    --cbuttons-nudge-y: -2px;
+    --z-nudge-x: -11px;
+    --z-nudge-y: 2px;
+    --start-nudge-x: -76px;
+    --start-nudge-y: 2px;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 261px) and (max-height: 300px) and (min-width: 751px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 72px;
+    --l-left: 183px;
+    --r-position: fixed;
+    --r-top: 125px;
+    --r-right: 124px;
+    --dpad-nudge-x: 30px;
+    --dpad-nudge-y: -1px;
+    --ab-nudge-y: -5px;
+    --start-nudge-x: -114px;
+    --start-nudge-y: 3px;
+    --cbuttons-nudge-x: -10px;
+    --cbuttons-nudge-y: -14px;
+    --z-nudge-x: -9px;
+    --z-nudge-y: 5px;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 301px) and (max-height: 320px) and (max-width: 700px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --l-position: fixed;
+    --l-top: 104px;
+    --l-left: 145px;
+    --r-position: fixed;
+    --r-top: 138px;
+    --r-right: 122px;
+    --dpad-nudge-x: 14px;
+    --dpad-nudge-y: -10px;
+    --ab-nudge-x: -2px;
+    --ab-nudge-y: -5px;
+    --start-nudge-x: -84px;
+    --start-nudge-y: 2px;
+    --cbuttons-nudge-x: -4px;
+    --cbuttons-nudge-y: -2px;
+    --z-nudge-x: -12px;
+    --z-nudge-y: 10px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 301px) and (max-height: 320px) and (min-width: 701px) and (max-width: 750px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --l-position: fixed;
+    --l-top: 91px;
+    --l-left: 151px;
+    --r-position: fixed;
+    --r-top: 132px;
+    --r-right: 122px;
+    --start-nudge-x: -97px;
+    --start-nudge-y: 27px;
+    --ab-nudge-x: 0px;
+    --ab-nudge-y: -6px;
+    --cbuttons-nudge-x: -7px;
+    --cbuttons-nudge-y: -7px;
+    --z-nudge-x: -11px;
+    --z-nudge-y: 5px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 301px) and (max-height: 320px) and (min-width: 751px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --l-position: fixed;
+    --l-top: 77px;
+    --l-left: 165px;
+    --r-position: fixed;
+    --r-top: 132px;
+    --r-right: 123px;
+    --dpad-nudge-x: 24px;
+    --dpad-nudge-y: -3px;
+    --ab-nudge-x: 2px;
+    --ab-nudge-y: -11px;
+    --start-nudge-x: -94px;
+    --start-nudge-y: 2px;
+    --cbuttons-nudge-x: -3px;
+    --cbuttons-nudge-y: 3px;
+    --z-nudge-x: -8px;
+    --z-nudge-y: 5px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 321px) and (max-height: 340px) and (max-width: 750px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --btn-l-size: 11px;
+    --l-position: fixed;
+    --l-top: 112px;
+    --l-left: 154px;
+    --r-position: fixed;
+    --r-top: 152px;
+    --r-right: 134px;
+    --ab-nudge-x: -4px;
+    --ab-nudge-y: -11px;
+    --cbuttons-nudge-x: -6px;
+    --cbuttons-nudge-y: -8px;
+    --start-nudge-x: -94px;
+    --start-nudge-y: 6px;
+    --z-nudge-x: -14px;
+    --z-nudge-y: 3px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 341px) and (max-height: 380px) and (max-width: 800px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --l-position: fixed;
+    --l-top: 123px;
+    --l-left: 160px;
+    --r-position: fixed;
+    --r-top: 163px;
+    --r-right: 131px;
+    --dpad-nudge-x: 12px;
+    --dpad-nudge-y: -8px;
+    --ab-nudge-x: 7px;
+    --ab-nudge-y: -7px;
+    --start-nudge-x: -93px;
+    --start-nudge-y: 2px;
+    --cbuttons-nudge-x: -5px;
+    --cbuttons-nudge-y: -8px;
+    --z-nudge-x: -9px;
+    --z-nudge-y: 12px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 341px) and (max-height: 380px) and (min-width: 801px) and (max-width: 900px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --btn-l-size: 11px;
+    --l-position: fixed;
+    --l-top: 119px;
+    --l-left: 176px;
+    --r-position: fixed;
+    --r-top: 161px;
+    --r-right: 140px;
+    --start-nudge-x: -101px;
+    --start-nudge-y: 27px;
+    --ab-nudge-x: 0px;
+    --ab-nudge-y: -11px;
+    --cbuttons-nudge-x: -7px;
+    --cbuttons-nudge-y: -7px;
+    --z-nudge-x: -15px;
+    --z-nudge-y: 6px;
+    --dpad-nudge-x: 27px;
+    --dpad-nudge-y: -4px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 341px) and (max-height: 380px) and (min-width: 901px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --btn-l-size: 11px;
+    --l-position: fixed;
+    --l-top: 109px;
+    --l-left: 196px;
+    --r-position: fixed;
+    --r-top: 154px;
+    --r-right: 137px;
+    --dpad-nudge-x: 13px;
+    --dpad-nudge-y: -6px;
+    --ab-nudge-x: 5px;
+    --ab-nudge-y: -10px;
+    --start-nudge-x: -129px;
+    --start-nudge-y: 9px;
+    --cbuttons-nudge-x: -6px;
+    --cbuttons-nudge-y: -15px;
+    --z-nudge-x: -10px;
+    --z-nudge-y: 4px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 380px) {
+  :root {
+    --stick-size: clamp(100px, max(32svh, 18vw), 155px);
+    --btn-ab: clamp(40px, 17svh, 66px);
+    --btn-dpad: clamp(20px, 9svh, 34px);
+  }
+}
+
+@media (orientation: landscape) and (min-height: 381px) and (max-height: 450px) {
+  :root {
+    --shoulders-display: contents;
+    --start-landscape-order: -1;
+    --spacer-pref: 0px;
+    --l-position: fixed;
+    --l-top: 224px;
+    --l-left: 176px;
+    --r-position: fixed;
+    --r-top: 211px;
+    --r-right: 159px;
+    --ab-nudge-x: -4px;
+    --ab-nudge-y: -14px;
+    --start-nudge-x: -127px;
+    --start-nudge-y: 103px;
+    --z-nudge-x: -21px;
+    --z-nudge-y: 1px;
+    --cbuttons-nudge-x: -4px;
+    --cbuttons-nudge-y: -7px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 451px) and (max-height: 650px) and (min-width: 900px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 398px;
+    --l-left: 161px;
+    --r-position: fixed;
+    --r-top: 398px;
+    --r-right: 156px;
+    --z-nudge-x: -16px;
+    --z-nudge-y: 9px;
+    --start-nudge-x: -82px;
+    --start-nudge-y: -141px;
+    --cbuttons-nudge-x: -1px;
+    --cbuttons-nudge-y: 30px;
+    --ab-nudge-x: -2px;
+    --ab-nudge-y: -13px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 651px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 520px;
+    --l-left: 161px;
+    --r-position: fixed;
+    --r-top: 507px;
+    --r-right: 152px;
+    --z-nudge-x: -12px;
+    --z-nudge-y: 1px;
+    --start-nudge-x: -78px;
+    --start-nudge-y: -154px;
+    --cbuttons-nudge-x: -3px;
+    --cbuttons-nudge-y: 22px;
+    --ab-nudge-x: 2px;
+    --ab-nudge-y: -16px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 651px) and (max-height: 750px) and (min-width: 1100px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 475px;
+    --l-left: 165px;
+    --r-position: fixed;
+    --r-top: 463px;
+    --r-right: 157px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 751px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 561px;
+    --l-left: 166px;
+    --r-position: fixed;
+    --r-top: 551px;
+    --r-right: 157px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 751px) and (min-width: 1100px) and (max-width: 1250px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 582px;
+    --l-left: 168px;
+    --r-position: fixed;
+    --r-top: 571px;
+    --r-right: 158px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (min-height: 751px) and (min-width: 1251px) {
+  :root {
+    --l-position: fixed;
+    --l-top: 565px;
+    --l-left: 170px;
+    --r-position: fixed;
+    --r-top: 556px;
+    --r-right: 159px;
+    --z-nudge-x: -11px;
+    --z-nudge-y: 4px;
+  }
+  .vgp-shoulder-spacer {
+    display: none;
+  }
+}

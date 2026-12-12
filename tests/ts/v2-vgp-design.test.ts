@@ -292,6 +292,8 @@ test('vgp-design and VGP stylesheets satisfy CSP, cascade overrides, landscape g
     'web/ui/virtual-gamepad/vgp-design.ts',
     'web/ui/virtual-gamepad/vgp.css',
     'web/ui/virtual-gamepad/vgp-landscape.css',
+    'web/ui/virtual-gamepad/vgp-portrait-media.css',
+    'web/ui/virtual-gamepad/vgp-landscape-media.css',
   ]) {
     const content = readFileSync(resolve(ROOT, relPath), 'utf8');
     assert.ok(content.split('\n').length <= 500, `${relPath} must be <= 500 LOC`);
@@ -312,4 +314,11 @@ test('vgp-design and VGP stylesheets satisfy CSP, cascade overrides, landscape g
   const landscapeCss = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-landscape.css'), 'utf8');
   assert.match(landscapeCss, /--l-position:\s*static;/);
   assert.match(landscapeCss, /\.vgp-start-landscape/);
+  const portraitMedia = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-portrait-media.css'), 'utf8');
+  assert.match(portraitMedia, /max-width:\s*430px\) and \(min-height:\s*651px\)/);
+  assert.match(portraitMedia, /--p-z-nudge-x:\s*92px;/);
+  const landscapeMedia = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-landscape-media.css'), 'utf8');
+  assert.match(landscapeMedia, /max-height:\s*300px/);
+  assert.match(landscapeMedia, /\.vgp-shoulder-spacer\s*\{/);
+  assert.equal(/\.vgp-shoulders\s*>\s*div:not/.test(landscapeMedia), false, 'never hide shoulder-slot wrappers');
 });
