@@ -53,10 +53,26 @@ test('model constants and keyboard map decoding/collision handling handle valid 
   assert.equal(RANGE_KEY, 'kn-analog-range');
   assert.equal(SENSITIVITY_KEY, 'kn-analog-sensitivity');
 
-  for (const bad of [null, '', '{not-json', '[]', '"str"', '42', '{}', '{"0":0}', '{"NaN":1}', '{"65":99}']) {
+  for (const bad of [
+    null,
+    '',
+    '{not-json',
+    '[]',
+    '"str"',
+    '42',
+    '{}',
+    '{"0":0}',
+    '{"065":0}',
+    '{"12abc":3}',
+    '{"9007199254740993":1}',
+    '{"NaN":1}',
+    '{"65":99}',
+  ]) {
     assert.equal(savedKeyboardMap(bad), null, `expected null for ${String(bad)}`);
   }
-  assert.deepEqual(savedKeyboardMap('{"65":0,"12abc":3,"x":1,"66":-1,"67":24}'), { '65': 0, '12': 3 });
+  assert.deepEqual(savedKeyboardMap('{"65":0,"12abc":3,"066":2,"9007199254740993":4,"x":1,"66":-1,"67":24}'), {
+    '65': 0,
+  });
 
   const inverted = invertKeyMap({ '65': 0, '66': 1 });
   assert.deepEqual(inverted, { '0': 65, '1': 66 });
