@@ -66,7 +66,7 @@ stateDiagram-v2
 | `frame-clock-freeze` | `FREEZE_RECOVERY_MS` | 1000 | `recovery:freeze-recover` | playing | `web/workers/frame-clock.ts` |
 | `core-worker-boot-ready` | `DEFAULT_BOOT_READY_TIMEOUT_MS` | 30000 | `recovery:teardown-forced` | loading | `web/play/core-host.ts` |
 | `rom-hash-load` | `DEFAULT_ROM_LOAD_TIMEOUT_MS` | 15000 | `recovery:transfer-stall-cancel` | lobby, loading | `web/play/rom-loader.ts` |
-| `site-meta-fetch` | `DEFAULT_SITE_META_FETCH_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/play/site-meta-binder.ts` |
+| `site-meta-fetch` | `DEFAULT_SITE_META_FETCH_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/site/site-chrome.ts` |
 | `clipboard-copy` | `DEFAULT_CLIPBOARD_COPY_TIMEOUT_MS` | 2000 | `recovery:clipboard-toast` | lobby, playing | `web/play/clipboard.ts` |
 | `idb-rom-library` | `DEFAULT_IDB_OP_TIMEOUT_MS` | 5000 | `recovery:transfer-stall-cancel` | lobby | `web/play/rom-library.ts` |
 | `ws-room-connect` | `WS_CONNECT_DEADLINE_MS` | 10000 | `recovery:ws-connect-timeout` | lobby, loading, playing | `web/transport/room-ws-client.ts` |

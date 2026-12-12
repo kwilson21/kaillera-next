@@ -327,10 +327,6 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
       ],
     ],
     ['web/play/rom-loader.ts', [{ waitId: 'rom-hash-load', pattern: 'activeTimer = globalThis.setTimeout(() => {' }]],
-    [
-      'web/play/site-meta-binder.ts',
-      [{ waitId: 'site-meta-fetch', pattern: 'const timer = globalThis.setTimeout(() => {' }],
-    ],
     ['web/play/notices-binder.ts', [{ waitId: null, pattern: 'timerId = globalThis.setTimeout(() => {' }]],
     ['web/play/clipboard.ts', [{ waitId: 'clipboard-copy', pattern: 'timer = globalThis.setTimeout(() => {' }]],
     [
