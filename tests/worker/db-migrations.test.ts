@@ -5,16 +5,21 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getTableName } from 'drizzle-orm';
-import { v2Feedback, v2Schema, v2StatsMeta } from '../../worker/src/db/schema.ts';
+import { trainingConsent, trainingRateLimits, v2Feedback, v2Schema, v2StatsMeta } from '../../worker/src/db/schema.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const MIGRATIONS_DIR = resolve(ROOT, 'worker/migrations');
 
-test('worker/migrations 0001..0003 execute cleanly, re-run idempotently, enforce category CHECK, and stay portable', () => {
+test('worker/migrations 0001..0004 execute cleanly, re-run idempotently, enforce CHECK constraints, and stay portable', () => {
   const files = readdirSync(MIGRATIONS_DIR)
     .filter((file) => file.endsWith('.sql'))
     .sort();
-  assert.deepEqual(files, ['0001_v2_expand.sql', '0002_v2_feedback.sql', '0003_v2_stats_meta.sql']);
+  assert.deepEqual(files, [
+    '0001_v2_expand.sql',
+    '0002_v2_feedback.sql',
+    '0003_v2_stats_meta.sql',
+    '0004_v2_training_consent.sql',
+  ]);
 
   const db = new DatabaseSync(':memory:');
   for (const file of files) {
@@ -79,6 +84,28 @@ test('worker/migrations 0001..0003 execute cleanly, re-run idempotently, enforce
     .all()
     .map((row) => String(row.name));
   assert.deepEqual(metaCols, ['key', 'value_ms', 'updated_at']);
+  assert.equal(getTableName(trainingConsent), 'training_consent');
+  assert.equal(v2Schema.trainingConsent, trainingConsent);
+  assert.equal(getTableName(trainingRateLimits), 'training_rate_limits');
+  assert.equal(v2Schema.trainingRateLimits, trainingRateLimits);
+
+  // Verify training_consent & training_rate_limits columns and CHECK constraints
+  const consentCols = db
+    .prepare("PRAGMA table_info('training_consent')")
+    .all()
+    .map((row) => String(row.name));
+  assert.deepEqual(consentCols, ['receipt_hash', 'contributor_id', 'revision', 'notice_version', 'updated_at']);
+  const insConsent = db.prepare(
+    'INSERT INTO training_consent (receipt_hash, contributor_id, revision, notice_version, updated_at) VALUES (?, ?, ?, ?, ?)',
+  );
+  insConsent.run('rh-ok', 'cid-ok', 1, null, '2026-12-11T00:00:00Z');
+  assert.throws(() => insConsent.run('rh-bad-rev', 'cid-bad-rev', 0, 1, '2026-12-11T00:00:00Z'), /CHECK constraint/);
+  assert.throws(() => insConsent.run('rh-bad-not', 'cid-bad-not', 1, 0, '2026-12-11T00:00:00Z'), /CHECK constraint/);
+  assert.throws(
+    () =>
+      db.prepare('INSERT INTO training_rate_limits (ip_hash, window_id, hit_count) VALUES (?, ?, ?)').run('h', 1, 0),
+    /CHECK constraint/,
+  );
 
   db.close();
 });

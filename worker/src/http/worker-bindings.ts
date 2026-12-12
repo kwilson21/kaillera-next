@@ -31,9 +31,15 @@ import {
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
-import { getIsolateFeedbackLimiter, getIsolateRoomLookupLimiter, resetSiteLimitersForTest } from './rate-limit.ts';
+import {
+  getIsolateFeedbackLimiter,
+  getIsolateRoomLookupLimiter,
+  getIsolateTrainingConsentLimiter,
+  resetSiteLimitersForTest,
+} from './rate-limit.ts';
 import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
+import type { TrainingRouteDeps } from './training-routes.ts';
 import {
   createInMemoryR2Bucket,
   type AdminRoomSummary,
@@ -45,7 +51,7 @@ import {
 
 export { createInMemoryR2Bucket };
 
-export interface WorkerAppDeps extends SiteRouteDeps {
+export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps {
   readonly tokenSigningSecret: string;
   readonly ipHashSalt: string;
   readonly adminKey: string;
@@ -86,6 +92,7 @@ export interface CloudflareWorkerEnv {
   readonly ROOM_DO?: DurableObjectNamespaceLike;
   readonly LOBBY_DO?: DurableObjectNamespaceLike;
   readonly DB?: D1DatabaseLike;
+  readonly KN_INPUT_TRAINING_ENABLED?: string;
   readonly KREC_BUCKET?: R2BucketLike;
   readonly OG_PREVIEWS_BUCKET?: R2BucketLike;
   readonly ASSETS?: { fetch(request: Request): Promise<Response> };
@@ -446,6 +453,8 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     sfuCredentialLimiter: isolateSfuCredentialLimiter,
     feedbackLimiter: getIsolateFeedbackLimiter(),
     roomLookupLimiter: getIsolateRoomLookupLimiter(),
+    trainingConsentLimiter: getIsolateTrainingConsentLimiter(),
+    inputTrainingEnabled: env.KN_INPUT_TRAINING_ENABLED === '1',
   };
   if (env.DB) {
     deps.db = env.DB;

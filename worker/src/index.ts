@@ -22,6 +22,7 @@ import {
 import { registerCfSfuProxyRoutes } from './http/cf-sfu-proxy.ts';
 import { buildResponseHeaders } from './http/headers.ts';
 import { registerSiteRoutes } from './http/site-routes.ts';
+import { registerTrainingRoutes } from './http/training-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
 import { registerV2AssetRoutes } from './http/v2-asset-routes.ts';
 import {
@@ -100,6 +101,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   app.get('/health', (c) => c.json({ ok: true, engine: 'v2', status: 'ok' }, 200));
 
   registerSiteRoutes(app, deps, nowMs);
+  registerTrainingRoutes(app, deps, nowMs);
 
   app.get('/list', async (c) => {
     const rooms = await deps.lobby.getList();
