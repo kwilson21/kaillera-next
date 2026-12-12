@@ -38,6 +38,7 @@ import {
   resetSiteLimitersForTest,
 } from './rate-limit.ts';
 import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
+import type { OgPreviewRouteDeps } from './og-preview-routes.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import type { TrainingRouteDeps } from './training-routes.ts';
 import {
@@ -51,7 +52,7 @@ import {
 
 export { createInMemoryR2Bucket };
 
-export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps {
+export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPreviewRouteDeps {
   readonly tokenSigningSecret: string;
   readonly ipHashSalt: string;
   readonly adminKey: string;
@@ -462,6 +463,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     deps.statsProvider = createD1StatsProvider(env.DB);
   }
   if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
+  if (env.OG_PREVIEWS_BUCKET) deps.ogPreviewsBucket = env.OG_PREVIEWS_BUCKET;
   if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;
   if (env.ASSETS) deps.assetsFetcher = (req: Request) => env.ASSETS!.fetch(req);
   return deps;

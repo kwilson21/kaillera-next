@@ -21,6 +21,7 @@ import {
 } from './http/api-schemas.ts';
 import { registerCfSfuProxyRoutes } from './http/cf-sfu-proxy.ts';
 import { buildResponseHeaders } from './http/headers.ts';
+import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
 import { registerSiteRoutes } from './http/site-routes.ts';
 import { registerTrainingRoutes } from './http/training-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
@@ -300,6 +301,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     sfuCredentialLimiter,
     nowMs,
   });
+  registerOgPreviewRoutes(app, deps, nowMs);
   registerV2AssetRoutes(app, deps.assetsFetcher);
 
   return app;
