@@ -708,6 +708,48 @@ static void test_resync_and_issue_677(bool inject_mutant) {
   kn_null_video_destroy_vtbl(&nv_g);
 }
 
+static void test_streaming_host_zero_delay(void) {
+  kn_core_vtbl_t nv = kn_null_video_create_vtbl();
+  kn_rb_engine_t eng;
+
+  /* Ordinary rollback init MUST still reject delay_frames == 0 with num_players > 1. */
+  assert(!kn_rb_init(&eng, nv, 55, 0, 2, 0, SSB64_SHA, false));
+
+  /* Streaming init rejects invalid bounds but explicitly allows delay_frames == 0 for num_players > 1. */
+  assert(!kn_rb_init_streaming(&eng, nv, 55, 0, 2, -1, SSB64_SHA, false));
+  assert(!kn_rb_init_streaming(&eng, nv, 55, 0, 2, 13, SSB64_SHA, false));
+  assert(!kn_rb_init_streaming(&eng, nv, 55, 0, 1, 1, SSB64_SHA, false));
+  assert(kn_rb_init_streaming(&eng, nv, 55, 0, 2, 0, SSB64_SHA, false));
+  assert(eng.streaming_host);
+  assert(eng.delay_frames == 0);
+  assert(eng.highest_contiguous[0] == -1 && eng.highest_contiguous[1] == -1);
+
+  /* Step past 7-frame rollback edge depth without remote input stalls, then exercise late guest input + rollback. */
+  for (int32_t f = 0; f < 16; f += 1) {
+    assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1);
+    int idx = f % KN_INPUT_RING_SIZE;
+    assert(eng.applied_tag_value[idx] == f);
+  }
+  kn_input_t late_p2 = {0x8000u, 50, -25, 0, 0};
+  assert(kn_rb_feed_input(&eng, 1, 14, late_p2) == 1);
+  assert(kn_rb_step(&eng, make_input(16, 0)) == 17);
+  assert(eng.rollback_count >= 1u);
+  /* Stale remote frames outside ring window must never corrupt ring restore. */
+  assert(kn_rb_feed_input(&eng, 1, 0, late_p2) == 0);
+  assert(kn_rb_step(&eng, make_input(17, 0)) == 18);
+  kn_rb_destroy(&eng);
+
+  /* Sealing at frame 1 after >= KN_RING_SLOTS streaming frames must not trigger evicted-slot rollback (-2). */
+  assert(kn_rb_init_streaming(&eng, nv, 56, 0, 2, 0, SSB64_SHA, false));
+  kn_rb_feed_input(&eng, 1, 1, late_p2);
+  kn_rb_feed_input(&eng, 1, 2, (kn_input_t){0, 0, 0, 0, 0});
+  for (int32_t f = 0; f < 30; f += 1) assert(kn_rb_step(&eng, make_input(f, 0)) == f + 1);
+  assert(kn_rb_seal_slot(&eng, 1, 1));
+  assert(kn_rb_step(&eng, make_input(30, 0)) == 31);
+  kn_rb_destroy(&eng);
+  kn_null_video_destroy_vtbl(&nv);
+}
+
 static void test_resync_seal_wipe_mutant(void) {
   /* Mutant B: wiping sealed_at_frame across resync allows post-seal input -> MUST diverge! */
   kn_core_vtbl_t nv_h = kn_null_video_create_vtbl(), nv_g = kn_null_video_create_vtbl();
@@ -766,6 +808,7 @@ int main(int argc, char **argv) {
   test_snapshot_export_install_and_softfloat();
   test_classic_lockstep_zero_rollbacks_parity();
   test_resync_and_issue_677(mutant);
+  test_streaming_host_zero_delay();
   if (mutant) test_resync_seal_wipe_mutant();
   printf("C11 v2 core native verification passed (mutant=%s).\n", mutant ? "true" : "false");
   return 0;

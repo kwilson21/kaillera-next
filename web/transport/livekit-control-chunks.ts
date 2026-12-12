@@ -7,6 +7,22 @@ export interface LiveKitPublishedEntry {
   readonly sender: SfuMediaSenderLike | null;
 }
 
+type LkPub = { readonly mediaStreamTrack: MediaStreamTrack; replaceTrack(n: MediaStreamTrack): Promise<object> };
+export interface LiveKitSdkOverride<TEv extends string = string> {
+  readonly Room: new () => {
+    connect(u: string, t: string): Promise<void>;
+    disconnect(): Promise<void>;
+    on(e: TEv, h: (...args: never[]) => void): void;
+    off(e: TEv, h: (...args: never[]) => void): void;
+    localParticipant: {
+      publishData(d: Uint8Array<ArrayBuffer>, o?: { reliable?: boolean; topic?: string }): Promise<void>;
+      publishTrack(t: MediaStreamTrack, o?: { name?: string }): Promise<{ readonly track?: LkPub | undefined }>;
+      unpublishTrack(t: MediaStreamTrack, stopOnUnpublish?: boolean): Promise<object | undefined>;
+    };
+  };
+  readonly RoomEvent: Record<'Reconnecting' | 'Reconnected' | 'Disconnected' | 'DataReceived' | 'TrackSubscribed', TEv>;
+}
+
 export const LIVEKIT_CONTROL_CHUNK_BYTES = 32_768;
 const CHUNK_HDR = 8;
 const [MAGIC_0, MAGIC_1, MAGIC_2, MAX_PENDING, MAX_CHUNKS] = [0x00, 0x4b, 0x4e, 32, 64];
@@ -94,6 +110,10 @@ export function reassembleLiveKitControlChunk(
   return merged;
 }
 
+export function asMediaStreamTrack(track: SfuMediaTrackLike): MediaStreamTrack | null {
+  return typeof MediaStreamTrack !== 'undefined' && track instanceof MediaStreamTrack ? track : null;
+}
+
 export async function withLiveKitDeadline<T>(work: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   work.catch(() => {});
   const scope = createTimedRequestScope(timeoutMs, undefined, `LiveKit ${label}`);
@@ -152,13 +172,38 @@ export async function publishLiveKitMediaList(
     created.forEach((e) => (e.sender?.track ?? e.track).stop()),
     unpublishLiveKitMediaList(room, created, timeoutMs, () => false)
   );
-  const wrapSender = (raw: SfuMediaSenderLike | null): SfuMediaSenderLike | null =>
-    raw && {
+  const unpub = (t: SfuMediaTrackLike) => {
+    if (room.unpublishTrack)
+      void withLiveKitDeadline(room.unpublishTrack(t), timeoutMs, 'unpublishTrack').catch(() => {});
+  };
+  const wrapSender = (raw: SfuMediaSenderLike | null): SfuMediaSenderLike | null => {
+    if (!raw) return null;
+    let replaceGen = 0;
+    return {
       get track() {
         return raw.track;
       },
-      replaceTrack: (withTrack) => withLiveKitDeadline(raw.replaceTrack(withTrack), timeoutMs, 'replaceTrack'),
+      async replaceTrack(withTrack) {
+        const opGen = ++replaceGen;
+        if (withTrack === null) {
+          if (!isStale()) await withLiveKitDeadline(raw.replaceTrack(null), timeoutMs, 'replaceTrack');
+          return;
+        }
+        if (isStale()) return;
+        let timedOut = false;
+        const p = raw.replaceTrack(withTrack).then(() => {
+          if (timedOut || isStale() || opGen !== replaceGen) unpub(withTrack);
+        });
+        await withLiveKitDeadline(p, timeoutMs, 'replaceTrack').catch((err) => {
+          timedOut = true;
+          throw err;
+        });
+        if (!isStale() && opGen !== replaceGen && raw.track === withTrack) {
+          await withLiveKitDeadline(raw.replaceTrack(null), timeoutMs, 'replaceTrack').catch(() => {});
+        }
+      },
     };
+  };
   try {
     for (const track of tracks) {
       if (isStale()) return (await rollback(), []);

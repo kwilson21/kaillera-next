@@ -60,6 +60,7 @@ export interface MinimalRtpTransceiver {
 }
 
 export interface MinimalPeerConnection {
+  readonly signalingState?: string;
   createDataChannel(label: string, init?: MinimalDataChannelInit): MinimalDataChannel;
   createOffer(options?: { readonly iceRestart?: boolean }): Promise<{ readonly type: 'offer'; readonly sdp?: string }>;
   createAnswer?(): Promise<{ readonly type: 'answer'; readonly sdp?: string }>;
@@ -180,6 +181,9 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
     onTrackHandler?.({ track: ev.track, streams: ev.streams });
   };
   return {
+    get signalingState() {
+      return pc.signalingState;
+    },
     createDataChannel: (label, init) => wrapBrowserDataChannel(pc.createDataChannel(label, init)),
     async createOffer(options) {
       const offer = await pc.createOffer(options);

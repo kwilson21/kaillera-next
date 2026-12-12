@@ -36,7 +36,8 @@ typedef struct {
   uint32_t attempt_id;
   int local_slot;
   int num_players;
-  int delay_frames; /* Fixed per attempt (D13/D18): 0 solo, 1..12 multiplayer */
+  int delay_frames; /* Fixed per attempt (D13/D18): 0 solo/streaming, 1..12 rollback */
+  bool streaming_host;
   int32_t current_frame;
   int32_t pending_rollback_frame;
 
@@ -79,6 +80,21 @@ typedef struct {
 } kn_rb_engine_t;
 
 bool kn_rb_init(
+    kn_rb_engine_t *eng,
+    kn_core_vtbl_t core,
+    uint32_t attempt_id,
+    int local_slot,
+    int num_players,
+    int delay_frames,
+    const char *rom_sha256,
+    bool allow_raw_live_reads);
+
+/**
+ * Explicit streaming-host initialization (Issue 661): permits zero input delay
+ * (`delay_frames == 0`) with `num_players > 1`, while `kn_rb_init` strictly
+ * rejects `num_players > 1 && delay_frames == 0` for ordinary rollback.
+ */
+bool kn_rb_init_streaming(
     kn_rb_engine_t *eng,
     kn_core_vtbl_t core,
     uint32_t attempt_id,

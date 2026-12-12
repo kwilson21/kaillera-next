@@ -1,9 +1,11 @@
 import type { DataPacket_Kind, RemoteParticipant, RemoteTrack, RemoteTrackPublication } from 'livekit-client';
+import type { RoomEvent } from 'livekit-client';
 import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import {
   LIVEKIT_CONTROL_CHUNK_BYTES,
+  asMediaStreamTrack,
   emitLiveKitSubscribedTrack,
   encodeLiveKitControlFrames,
   extractLiveKitIdentityPrefix,
@@ -12,6 +14,7 @@ import {
   reassembleLiveKitControlChunk,
   unpublishLiveKitMediaList,
   type LiveKitPublishedEntry,
+  type LiveKitSdkOverride,
   type PendingControlChunkEntry,
 } from './livekit-control-chunks.ts';
 import type {
@@ -43,10 +46,6 @@ export interface LiveKitPublishOptions {
   readonly destinationIdentities?: readonly string[];
 }
 
-function asMediaTrack(track: SfuMediaTrackLike): MediaStreamTrack | null {
-  return typeof MediaStreamTrack !== 'undefined' && track instanceof MediaStreamTrack ? track : null;
-}
-
 export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined, participantIdentity?: string) => void;
 
 export interface LiveKitRoomLike {
@@ -68,22 +67,20 @@ export interface LiveKitLoader {
 
 export type LoadLiveKitFn = () => Promise<LiveKitLoader>;
 
-/**
- * Dynamically imports `livekit-client` only when the LiveKit SFU provider is selected (ADR D7, Section 5).
- * Never imported at module top level so default Cloudflare Realtime bundles stay SDK-free.
- */
-async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
-  const lk = await import('livekit-client');
+/** Dynamically imports `livekit-client` only when LiveKit is selected (ADR D7, Section 5). */
+export async function loadDefaultLiveKit(sdk?: LiveKitSdkOverride<RoomEvent>): Promise<LiveKitLoader> {
+  const lk = sdk ?? (await import('livekit-client'));
   return {
     createRoom(): LiveKitRoomLike {
       const room = new lk.Room();
+      let roomClosed = false;
       const onEvt = (
         ev: typeof lk.RoomEvent.Reconnecting | typeof lk.RoomEvent.Reconnected | typeof lk.RoomEvent.Disconnected,
         h: () => void,
       ) => (room.on(ev, h), () => void room.off(ev, h));
       return {
         connect: (url, token) => room.connect(url, token),
-        disconnect: () => room.disconnect(),
+        disconnect: () => ((roomClosed = true), room.disconnect()),
         async publishData(payload: Uint8Array<ArrayBuffer>, options: LiveKitPublishOptions): Promise<void> {
           const publishOpts =
             options.destinationIdentities && options.destinationIdentities.length > 0
@@ -109,10 +106,11 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
         onReconnected: (h) => onEvt(lk.RoomEvent.Reconnected, h),
         onDisconnected: (h) => onEvt(lk.RoomEvent.Disconnected, h),
         async publishTrack(track, opts) {
-          const mt = asMediaTrack(track);
+          const mt = asMediaStreamTrack(track);
           if (!mt) throw new Error('LiveKit publishTrack requires a MediaStreamTrack');
           const pubOpts = opts?.name ? { name: opts.name } : undefined;
           let activeTrack: SfuMediaTrackLike | null = track;
+          let replaceGen = 0;
           let pub: Awaited<ReturnType<typeof room.localParticipant.publishTrack>> | undefined =
             await room.localParticipant.publishTrack(mt, pubOpts);
           return {
@@ -120,24 +118,33 @@ async function loadDefaultLiveKit(): Promise<LiveKitLoader> {
               return activeTrack;
             },
             async replaceTrack(withTrack) {
+              const opGen = ++replaceGen;
               if (withTrack === null) {
-                const cur = pub?.track?.mediaStreamTrack ?? asMediaTrack(activeTrack ?? track);
-                activeTrack = null;
-                pub = undefined;
-                if (cur) await room.localParticipant.unpublishTrack(cur);
+                const cur = pub?.track?.mediaStreamTrack ?? asMediaStreamTrack(activeTrack ?? track);
+                [activeTrack, pub] = [null, undefined];
+                if (cur) await room.localParticipant.unpublishTrack(cur, false);
                 return;
               }
-              const next = asMediaTrack(withTrack);
+              if (roomClosed) return;
+              const next = asMediaStreamTrack(withTrack);
               if (!next) throw new Error('LiveKit replaceTrack requires a MediaStreamTrack');
+              const isDropped = () => roomClosed || opGen !== replaceGen;
               if (pub?.track) await pub.track.replaceTrack(next);
-              else pub = await room.localParticipant.publishTrack(next, pubOpts);
+              else {
+                const np = await room.localParticipant.publishTrack(next, pubOpts);
+                if (!isDropped()) pub = np;
+              }
+              if (isDropped()) {
+                void room.localParticipant.unpublishTrack(next, false).catch(() => {});
+                return;
+              }
               activeTrack = withTrack;
             },
           };
         },
         async unpublishTrack(track) {
-          const mt = asMediaTrack(track);
-          if (mt) await room.localParticipant.unpublishTrack(mt);
+          const mt = asMediaStreamTrack(track);
+          if (mt) await room.localParticipant.unpublishTrack(mt, false);
         },
         onTrackSubscribed(handler) {
           const listener = (t: RemoteTrack, _pub: RemoteTrackPublication, p: RemoteParticipant): void =>

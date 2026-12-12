@@ -51,18 +51,29 @@ interface HarnessOpts {
   hangTracksNew?: boolean;
   hangReplace?: boolean;
   onTracksNew?: (n: number, parsed: z.infer<typeof TrackReq>) => Promise<void>;
+  onSetLocal?: (type: 'offer' | 'answer') => Promise<void>;
 }
 function mkHarness(opts?: HarnessOpts) {
   const txs: TxRec[] = [];
   const remoteDescs: Array<{ readonly type: 'offer' | 'answer'; readonly sdp: string }> = [];
   const calls: Array<{ method: string; path: string; body: string }> = [];
   const order: string[] = [];
-  let [onOffer, tracksN, pcClosed]: [(() => void) | null, number, boolean] = [null, 0, false];
+  let [onOffer, tracksN, pcClosed, setRemoteAfterClose]: [(() => void) | null, number, boolean, number] = [
+    null,
+    0,
+    false,
+    0,
+  ];
   let sig: 'stable' | 'have-local-offer' | 'have-remote-offer' = 'stable';
   const reqSig = (want: typeof sig, msg: string) => {
-    if (sig !== want) throw Object.assign(new Error(`${msg} in ${sig}`), { name: 'InvalidStateError' });
+    if (pcClosed || sig !== want) {
+      throw Object.assign(new Error(`${msg} in ${pcClosed ? 'closed' : sig}`), { name: 'InvalidStateError' });
+    }
   };
   const pc: MinimalPeerConnection = {
+    get signalingState() {
+      return pcClosed ? 'closed' : sig;
+    },
     ontrack: null,
     createDataChannel: dcStub,
     close: () => {
@@ -84,10 +95,12 @@ function mkHarness(opts?: HarnessOpts) {
       }
     ),
     setLocalDescription: async (d) => {
+      if (opts?.onSetLocal) await opts.onSetLocal(d.type);
       reqSig(d.type === 'offer' ? 'stable' : 'have-remote-offer', `setLocal(${d.type})`);
       sig = d.type === 'offer' ? 'have-local-offer' : 'stable';
     },
     setRemoteDescription: async (d) => {
+      if (pcClosed) setRemoteAfterClose += 1;
       reqSig(d.type === 'answer' ? 'have-local-offer' : 'stable', `setRemote(${d.type})`);
       sig = d.type === 'answer' ? 'stable' : 'have-remote-offer';
       if (d.type === 'offer') onOffer?.();
@@ -156,6 +169,7 @@ function mkHarness(opts?: HarnessOpts) {
     order,
     fetchImpl,
     getSigState: () => sig,
+    getSetRemoteAfterClose: () => setRemoteAfterClose,
     setOnOffer: (fn: () => void) => void (onOffer = fn),
   };
 }
@@ -273,4 +287,73 @@ test('CfRealtimeAdapter bounds hung /tracks/new and replaceTrack calls', async (
   const pub = await a2.publishMediaTracks([mkTrack('video', 'v-rep')]);
   await assert.rejects(() => pub[0]!.sender!.replaceTrack(mkTrack('video', 'v-next')), /timed out after 25ms/);
   a2.disconnect();
+});
+
+test('CfRealtimeAdapter re-checks closed/superseded guards inside queued SDP lock before setRemoteDescription', async () => {
+  const localGate = defer();
+  const enteredAnswer = defer();
+  const tracks2Seen = defer();
+  let holdFirst = true;
+  const h = mkHarness({
+    onTracksNew: async (n) => {
+      if (n === 2) tracks2Seen.resolve();
+    },
+    onSetLocal: async (type) => {
+      if (type === 'answer' && holdFirst) {
+        holdFirst = false;
+        enteredAnswer.resolve();
+        await localGate.promise;
+      }
+    },
+  });
+  const adapter = mkAdapter(h);
+  await adapter.connect(mkCreds());
+  const sub1 = adapter.subscribeRemoteMedia('pub-1', 1, ['kaillera-video']);
+  await enteredAnswer.promise;
+  const sub2 = adapter.subscribeRemoteMedia('pub-2', 2, ['kaillera-audio']);
+  await tracks2Seen.promise;
+  await new Promise((r) => globalThis.setTimeout(r, 20));
+  const countBeforeClose = h.remoteDescs.length;
+  adapter.disconnect();
+  localGate.resolve();
+  assert.deepEqual(await Promise.all([sub1, sub2]), [false, false]);
+  assert.equal(h.getSetRemoteAfterClose(), 0);
+  assert.equal(h.remoteDescs.length, countBeforeClose);
+
+  // Superseded queued subscribe does NOT call setRemoteDescription on active PC either
+  const gate2 = defer();
+  const enter2 = defer();
+  const seenQueued = defer();
+  let holdAns = true;
+  let queuedSdpCount = 0;
+  const hs = mkHarness({
+    onTracksNew: async (n, req) => {
+      if (n === 2 && req.tracks.some((t) => t.sessionId === 'pub-queued')) seenQueued.resolve();
+    },
+    onSetLocal: async (type) => {
+      if (type === 'answer' && holdAns) {
+        holdAns = false;
+        enter2.resolve();
+        await gate2.promise;
+      }
+    },
+  });
+  const origSetRemote = hs.pc.setRemoteDescription;
+  hs.pc.setRemoteDescription = async (d) => {
+    if (d.type === 'offer') queuedSdpCount += 1;
+    return origSetRemote(d);
+  };
+  const as = mkAdapter(hs);
+  await as.connect(mkCreds());
+  const sHold = as.subscribeRemoteMedia('pub-hold', 1, ['kaillera-video']);
+  await enter2.promise;
+  const sQueued = as.subscribeRemoteMedia('pub-queued', 2, ['kaillera-audio']);
+  await seenQueued.promise;
+  await new Promise((r) => globalThis.setTimeout(r, 20));
+  const sNewer = as.subscribeRemoteMedia('pub-newer', 3, ['kaillera-video']);
+  gate2.resolve();
+  const [rHold, rQueued, rNewer] = await Promise.all([sHold, sQueued, sNewer]);
+  assert.deepEqual([rHold, rQueued, rNewer], [false, false, true]);
+  assert.equal(queuedSdpCount, 2); // pub-hold + pub-newer only (pub-queued skipped!)
+  as.disconnect();
 });

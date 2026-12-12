@@ -9,6 +9,7 @@ import {
   LIVEKIT_TOPIC_CONTROL,
   LIVEKIT_TOPIC_INPUTS,
   LiveKitAdapter,
+  loadDefaultLiveKit,
   type LiveKitDataHandler,
   type LiveKitLoader,
   type LiveKitPublishOptions,
@@ -93,6 +94,7 @@ class FakeLiveKitRoom implements LiveKitRoomLike {
   }
 
   replaceTrackHang = false;
+  onReplaceTrackHook: (() => Promise<void>) | null = null;
   async publishTrack(track: SfuMediaTrackLike, opts?: { readonly name?: string }) {
     if (this.onPublishTrackHook) await this.onPublishTrackHook();
     this.publishedTracks.push({ track, name: opts?.name });
@@ -103,6 +105,7 @@ class FakeLiveKitRoom implements LiveKitRoomLike {
       },
       replaceTrack: async (next: SfuMediaTrackLike | null) => {
         if (this.replaceTrackHang) return new Promise<void>(() => {});
+        if (next !== null && this.onReplaceTrackHook) await this.onReplaceTrackHook();
         if (next === null) {
           const prev = cur;
           cur = null;
@@ -449,9 +452,25 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       true,
     );
     room.onPublishTrackHook = null;
-    await adapter.publishMediaTracks([mkTrack('video', 'lk-teardown')]);
+    const pubLive = await adapter.publishMediaTracks([mkTrack('video', 'lk-keep')]);
+    let releaseReplace = () => {};
+    room.onReplaceTrackHook = () => new Promise<void>((r) => (releaseReplace = r));
+    const repNullRace = pubLive[0]!.sender!.replaceTrack(mkTrack('video', 'lk-abandoned'));
+    await pubLive[0]!.sender!.replaceTrack(null);
+    releaseReplace();
+    await repNullRace;
+    assert.equal(pubLive[0]!.sender!.track === null && room.unpublishedTrackIds.includes('lk-abandoned'), true);
+    const repDisconnectRace = pubLive[0]!.sender!.replaceTrack(mkTrack('video', 'lk-after-dc'));
     adapter.disconnect();
-    assert.equal(room.trackSubHandlers.size === 0 && room.unpublishedTrackIds.includes('lk-teardown'), true);
+    releaseReplace();
+    await repDisconnectRace;
+    assert.equal(room.unpublishedTrackIds.includes('lk-after-dc'), true);
+    await pubLive[0]!.sender!.replaceTrack(mkTrack('video', 'lk-post-dc'));
+    assert.equal(
+      room.publishedTracks.some((t) => t.track.id === 'lk-post-dc'),
+      false,
+    );
+    assert.equal(room.trackSubHandlers.size === 0 && room.unpublishedTrackIds.includes('lk-keep'), true);
     const root = fileURLToPath(new URL('../..', import.meta.url));
     const lkSrc = readFileSync(resolve(root, 'web/transport/livekit-adapter.ts'), 'utf8');
     assert.equal(
@@ -463,5 +482,47 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       readFileSync(resolve(root, 'web/transport/livekit-control-chunks.ts'), 'utf8').includes('livekit-client'),
       false,
     );
+  });
+
+  it('loadDefaultLiveKit unpublishes with stopOnUnpublish=false across replaceTrack and unpublishMediaTracks', async () => {
+    class FakeMst {
+      kind = 'video';
+      readyState = 'live';
+      enabled = true;
+      stop = () => void (this.readyState = 'ended');
+    }
+    const orig = Object.getOwnPropertyDescriptor(globalThis, 'MediaStreamTrack');
+    Object.defineProperty(globalThis, 'MediaStreamTrack', { configurable: true, writable: true, value: FakeMst });
+    try {
+      const stops: boolean[] = [];
+      let [release, hook]: [() => void, (() => Promise<void>) | null] = [() => {}, null];
+      const [noop, n] = [async () => {}, () => {}];
+      const rt = async (x: MediaStreamTrack) => (hook && (await hook()), { mediaStreamTrack: x });
+      const pubT = async (mt: MediaStreamTrack) => ({ track: { mediaStreamTrack: mt, replaceTrack: rt } });
+      const unpub = async (mt: MediaStreamTrack, s = true) => (stops.push(s), s !== false && mt.stop(), undefined);
+      class FakeSdkRoom {
+        connect = noop;
+        disconnect = noop;
+        on = n;
+        off = n;
+        localParticipant = { publishData: noop, publishTrack: pubT, unpublishTrack: unpub };
+      }
+      const { RoomEvent } = await import('livekit-client');
+      const loadLiveKit = () => loadDefaultLiveKit({ Room: FakeSdkRoom, RoomEvent });
+      const adapter = new LiveKitAdapter({ localSlot: 0, loadLiveKit });
+      const c1 = { provider: 'livekit' as const, endpointUrl: 'wss://lk.test', sessionId: 's1' };
+      await adapter.connect({ ...c1, token: 'h.e30=.s', role: 'player', expiresAtMs: 9e12 });
+      const [v1, a1, v2] = [new FakeMst(), Object.assign(new FakeMst(), { kind: 'audio' }), new FakeMst()];
+      const pub = await adapter.publishMediaTracks([v1, a1]);
+      hook = () => new Promise<void>((r) => (release = r));
+      const race = pub[0]!.sender!.replaceTrack(v2);
+      await pub[0]!.sender!.replaceTrack(null);
+      await (release(), race);
+      await adapter.unpublishMediaTracks();
+      assert([v1, a1, v2].every((t) => t.readyState === 'live') && stops.length === 4 && stops.every((s) => !s));
+    } finally {
+      if (orig) Object.defineProperty(globalThis, 'MediaStreamTrack', orig);
+      else Reflect.deleteProperty(globalThis, 'MediaStreamTrack');
+    }
   });
 });
