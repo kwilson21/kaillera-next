@@ -325,6 +325,8 @@ test('build-web.mjs stages all Play UI stylesheets and play-v2.html references t
     '/ui/controller-settings/controller-settings.css',
     '/ui/virtual-gamepad/vgp.css',
     '/ui/virtual-gamepad/vgp-landscape.css',
+    '/ui/virtual-gamepad/vgp-portrait-media.css',
+    '/ui/virtual-gamepad/vgp-landscape-media.css',
     '/streaming/stream-viewer.css',
   ];
   for (const href of expectedLinks) {
@@ -336,6 +338,8 @@ test('build-web.mjs stages all Play UI stylesheets and play-v2.html references t
     ['web/ui/controller-settings/controller-settings.css', 'ui/controller-settings/controller-settings.css'],
     ['web/ui/virtual-gamepad/vgp.css', 'ui/virtual-gamepad/vgp.css'],
     ['web/ui/virtual-gamepad/vgp-landscape.css', 'ui/virtual-gamepad/vgp-landscape.css'],
+    ['web/ui/virtual-gamepad/vgp-portrait-media.css', 'ui/virtual-gamepad/vgp-portrait-media.css'],
+    ['web/ui/virtual-gamepad/vgp-landscape-media.css', 'ui/virtual-gamepad/vgp-landscape-media.css'],
     ['web/streaming/stream-viewer.css', 'streaming/stream-viewer.css'],
   ] as const) {
     const srcAbs = resolve(ROOT, srcRel);
