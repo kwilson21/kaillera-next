@@ -132,6 +132,11 @@ export class PlaySessionController {
     });
   }
 
+  /** Host action: end the active attempt and return the room to the lobby. */
+  endAttempt(attemptId: number): boolean {
+    return this.wsClient.sendEndAttempt(attemptId);
+  }
+
   /** Respond to RoomDO seal-request for a departed slot within the 3 s budget. */
   reportDepartedSlotSeal(attemptId: number, departedSlot: number, highestContiguousFrame: number): boolean {
     return this.wsClient.reportSealFrame(attemptId, departedSlot, highestContiguousFrame);

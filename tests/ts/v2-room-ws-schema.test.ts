@@ -187,6 +187,9 @@ const STEP = {
   sealAckPending: 'A seal-report for slot 2',
   sealAckFinal: 'B seal-report for slot 2',
   leaveSpectator: 'spectator leaves',
+  endRejected: 'non-host end-attempt',
+  endAttempt: 'host end-attempt',
+  restartAfterEnd: 'host restarts attempt after end-attempt',
   leaveUnjoined: 'never-joined socket leaves',
   roomMissing: 'join on unallocated room',
 } as const;
@@ -317,6 +320,16 @@ async function runMainScenario(): Promise<MainScenario> {
     [bSentBefore, cSentBefore, dSentBefore, sSentBefore],
     'non-recipient sockets (stale B, departed C/D, left spectator) receive ZERO rtc-signal frames',
   );
+
+  await h.send(STEP.endRejected, sB2, { type: 'end-attempt', attemptId: 1 });
+  await h.send(STEP.endAttempt, sA, { type: 'end-attempt', attemptId: 1 });
+  await h.send(STEP.restartAfterEnd, sA, {
+    type: 'start-attempt',
+    mode: 'rollback',
+    delay: 2,
+    romSha256: ROM_SHA,
+    sessionSaveHash: null,
+  });
 
   await h.send(STEP.leaveUnjoined, h.connect(), { type: 'leave' });
 
@@ -491,11 +504,17 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     assert.deepEqual([spectator.role, spectator.slot, spectator.reconnectToken], ['spectator', null, null]);
     assert.equal(pick(harness.reply(STEP.claimSlot), 'room-view').view.roomId, 'SCHEMA1');
     assert.equal(pick(harness.reply(STEP.start), 'attempt-started').attemptId, 1);
+    const endedView = pick(harness.reply(STEP.endAttempt), 'room-view').view;
+    assert.equal(endedView.state, 'lobby');
+    assert.equal(endedView.attemptId, 1);
+    assert.equal(endedView.matchHostSlot, null);
+    assert.equal(pick(harness.reply(STEP.restartAfterEnd), 'attempt-started').attemptId, 2);
     assert.equal(pick(harness.reply(STEP.leaveSpectator), 'left').ignoredStale, false);
     assert.equal(pick(harness.reply(STEP.leaveUnjoined), 'left').ignoredStale, true);
 
     const errorCodes: ReadonlyArray<readonly [string, string]> = [
       [STEP.startRejected, 'START_REJECTED'],
+      [STEP.endRejected, 'END_REJECTED'],
       [STEP.badJson, 'BAD_JSON'],
       [STEP.badMessage, 'BAD_MESSAGE'],
       [STEP.unauthorized, 'UNAUTHORIZED'],
@@ -717,5 +736,16 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     assert.equal(client.getLastRoomVersion(), -1);
     assert.equal(client.getReconnectToken(), null);
     client.close();
+  });
+
+  it('ClientWsMessageSchema validates end-attempt strictly', () => {
+    assert.deepEqual(ClientWsMessageSchema.parse({ type: 'end-attempt', attemptId: 1 }), {
+      type: 'end-attempt',
+      attemptId: 1,
+    });
+    assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt' }).success, false);
+    assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt', attemptId: -1 }).success, false);
+    assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt', attemptId: 1.5 }).success, false);
+    assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt', attemptId: 1, extra: true }).success, false);
   });
 });

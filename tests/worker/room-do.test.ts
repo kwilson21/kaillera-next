@@ -1,7 +1,33 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DISCONNECT_GRACE_S, SEAL_REPORT_DEADLINE_S } from '../../shared/constants.ts';
+import { DISCONNECT_GRACE_S, SEAL_REPORT_DEADLINE_S, WIRE_VERSION } from '../../shared/constants.ts';
+import type { ClientWsMessage } from '../../shared/protocol/room-schemas.ts';
+import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { RoomDOController, type LobbyPublisher } from '../../worker/src/do/room-do.ts';
 import { RoomDomain } from '../../worker/src/domain/room-state.ts';
+
+function wrapNodeSqlite(db: DatabaseSync): PortableSqlStorage {
+  return {
+    exec(query: string, ...bindings: SqlValue[]) {
+      const stmt = db.prepare(query);
+      const trimmed = query.trim().toUpperCase();
+      if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+        const rows: SqlRow[] = [];
+        for (const r of stmt.all(...bindings)) {
+          const out: Record<string, SqlValue> = {};
+          for (const [k, v] of Object.entries(r)) {
+            if (v === null || typeof v === 'string' || typeof v === 'number' || v instanceof Uint8Array) out[k] = v;
+          }
+          rows.push(out);
+        }
+        return { toArray: () => rows };
+      }
+      stmt.run(...bindings);
+      return { toArray: () => [] };
+    },
+  };
+}
 
 const ROM_SHA = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
 
@@ -214,4 +240,231 @@ test('K4 mutant: disabling connectionId guard causes stale close to wrongly drop
   // Mutant proves the stale-close assertion catches regressions!
   assert.equal(stale.ignoredStale, false);
   assert.equal(mutantRoom.seats[0]?.connected, false);
+});
+
+test('RoomDomain.endAttempt enforces host/state/attemptId, resets match state, preserves monotonic attemptId, and allows restart', () => {
+  const room = new RoomDomain({
+    roomId: 'END01',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 1000,
+  });
+  room.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  room.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  room.joinPlayer('p3', 'Carol', 'c3', false, 1000);
+
+  // Reject in lobby before any attempt
+  assert.deepEqual(room.endAttempt('p1', 0, 1500), { ok: false, reason: 'No active attempt' });
+
+  const s1 = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
+  assert.equal(s1.ok, true);
+  assert.equal(s1.attemptId, 1);
+
+  // Create active seal and result votes during attempt 1
+  room.handleSocketClose(2, room.seats[2]!.seatGeneration, 'c3', 3000);
+  room.sweepDeadlines(3000 + DISCONNECT_GRACE_S * 1000);
+  assert.equal(room.activeSeals.has(2), true);
+  room.reportMatchResult(1, 0, 0);
+  room.reportMatchResult(1, 1, 1); // conflict-locked
+
+  // Reject wrong attemptId, non-host seated player, and allow host
+  assert.deepEqual(room.endAttempt('p1', 99, 40_000), { ok: false, reason: 'Attempt mismatch' });
+  assert.deepEqual(room.endAttempt('p2', 1, 40_000), { ok: false, reason: 'Only host can end attempt' });
+
+  const ended = room.endAttempt('p1', 1, 40_000);
+  assert.deepEqual(ended, { ok: true, reason: null });
+  assert.equal(room.state, 'lobby');
+  assert.equal(room.attemptId, 1);
+  assert.equal(room.matchHostSlot, null);
+  assert.equal(room.attemptSlots, null);
+  assert.equal(room.activeSeals.size, 0);
+  assert.equal(
+    room.seats.every((s) => s.sealedAtFrame === null),
+    true,
+  );
+
+  // Next startAttempt increments attemptId monotonically (1 -> 2) and clears conflict lock
+  const s2 = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 41_000);
+  assert.equal(s2.ok, true);
+  assert.equal(s2.attemptId, 2);
+  assert.equal(room.reportMatchResult(2, 0, 1).status, 'pending');
+
+  // Rotated matchHostSlot (after original owner seals in rollback) can also end attempt and assumes roomOwnerId
+  room.handleSocketClose(0, room.seats[0]!.seatGeneration, 'c1', 42_000);
+  room.sweepDeadlines(42_000 + DISCONNECT_GRACE_S * 1000);
+  assert.equal(room.matchHostSlot, 1);
+  assert.deepEqual(room.endAttempt('p2', 2, 80_000), { ok: true, reason: null });
+  assert.equal(room.state, 'lobby');
+  assert.equal(room.attemptId, 2);
+  assert.equal(room.roomOwnerId, 'p2');
+  assert.equal(room.ownerDisconnectedAtMs, null);
+});
+
+test('RoomDOController end-attempt transitions to lobby, republishes to LobbyDO, rejects invalid callers, and allows restart', async () => {
+  const published: Array<{ readonly state: string; readonly version: number; readonly attemptId: number }> = [];
+  const lobby: LobbyPublisher = {
+    upsertRoom(input) {
+      published.push({ state: input.view.state, version: input.view.roomVersion, attemptId: input.view.attemptId });
+      return { accepted: true, reason: 'accepted' };
+    },
+  };
+  let nowMs = 1_750_000_000_000;
+  const ctrl = new RoomDOController({
+    tokenSigningSecret: 'end-attempt-test-secret-at-least-32-bytes!',
+    lobby,
+    nowMs: () => nowMs,
+  });
+  await ctrl.allocateRoom({
+    roomId: 'ENDDO1',
+    roomName: 'End Attempt Room',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs,
+  });
+  const join = (pid: string, name: string, role: 'player' | 'spectator'): ClientWsMessage => ({
+    type: 'join',
+    wireVersion: WIRE_VERSION,
+    pid,
+    name,
+    role,
+    sfuOnlyPreferred: false,
+    capabilities: [],
+  });
+  await ctrl.handleWsMessage('c-host', join('p-host', 'Alice', 'player'), nowMs);
+  await ctrl.handleWsMessage('c-guest', join('p-guest', 'Bob', 'player'), nowMs);
+  await ctrl.handleWsMessage('c-spec', join('p-spec', 'Watcher', 'spectator'), nowMs);
+
+  // Cannot end attempt while still in lobby
+  const inLobby = await ctrl.handleWsMessage('c-host', { type: 'end-attempt', attemptId: 0 }, nowMs);
+  assert.equal(inLobby.ok, false);
+  assert.equal(inLobby.reply.code, 'END_REJECTED');
+
+  nowMs += 1000;
+  const started = await ctrl.handleWsMessage(
+    'c-host',
+    { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+    nowMs,
+  );
+  assert.equal(started.ok, true);
+  assert.equal(published.at(-1)?.state, 'playing');
+
+  // Spectator & non-host & wrong attemptId are rejected
+  const specEnd = await ctrl.handleWsMessage('c-spec', { type: 'end-attempt', attemptId: 1 }, nowMs);
+  assert.equal(specEnd.ok, false);
+  assert.equal(specEnd.reply.code, 'UNAUTHORIZED');
+
+  const guestEnd = await ctrl.handleWsMessage('c-guest', { type: 'end-attempt', attemptId: 1 }, nowMs);
+  assert.equal(guestEnd.ok, false);
+  assert.equal(guestEnd.reply.code, 'END_REJECTED');
+
+  const wrongId = await ctrl.handleWsMessage('c-host', { type: 'end-attempt', attemptId: 99 }, nowMs);
+  assert.equal(wrongId.ok, false);
+  assert.equal(wrongId.reply.code, 'END_REJECTED');
+
+  // Host ends active attempt -> reply + broadcast room-view(state: 'lobby', attemptId: 1), lobby updated
+  nowMs += 1000;
+  const ended = await ctrl.handleWsMessage('c-host', { type: 'end-attempt', attemptId: 1 }, nowMs);
+  assert.equal(ended.ok, true);
+  assert.equal(ended.reply.type, 'room-view');
+  const endedBroadcast = ended.broadcasts.find((b) => b.type === 'room-view');
+  assert.ok(endedBroadcast && endedBroadcast.type === 'room-view');
+  assert.equal(endedBroadcast.view.state, 'lobby');
+  assert.equal(endedBroadcast.view.attemptId, 1);
+  assert.equal(endedBroadcast.view.matchHostSlot, null);
+  assert.equal(published.at(-1)?.state, 'lobby');
+  assert.equal(published.at(-1)?.attemptId, 1);
+
+  // Subsequent start-attempt succeeds with attemptId = 2
+  nowMs += 1000;
+  const restarted = await ctrl.handleWsMessage(
+    'c-host',
+    { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+    nowMs,
+  );
+  assert.equal(restarted.ok, true);
+  assert.equal(restarted.reply.type, 'attempt-started');
+  assert.equal(restarted.reply.attemptId, 2);
+});
+
+test('RoomDOController SQLite cold-wake after end-attempt clears active_seals, restores lobby rejoin, and emits zero seal alarms', async () => {
+  const db = new DatabaseSync(':memory:');
+  const sql = wrapNodeSqlite(db);
+  let nowMs = 1_750_000_000_000;
+  const secret = 'sqlite-end-attempt-secret-at-least-32-bytes!';
+  const ctrl1 = new RoomDOController({ tokenSigningSecret: secret, sql, nowMs: () => nowMs });
+  await ctrl1.allocateRoom({
+    roomId: 'SQLEND1',
+    roomName: 'SQLite End Attempt',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs,
+  });
+
+  const join = (pid: string, name: string, reconnectToken?: string): ClientWsMessage => {
+    const msg: Extract<ClientWsMessage, { readonly type: 'join' }> = {
+      type: 'join',
+      wireVersion: WIRE_VERSION,
+      pid,
+      name,
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+    };
+    if (reconnectToken !== undefined) msg.reconnectToken = reconnectToken;
+    return msg;
+  };
+  await ctrl1.handleWsMessage('c1', join('p1', 'Alice'), nowMs);
+  await ctrl1.handleWsMessage('c2', join('p2', 'Bob'), nowMs);
+  const j3 = await ctrl1.handleWsMessage('c3', join('p3', 'Carol'), nowMs);
+  const p3Token = typeof j3.reply.reconnectToken === 'string' ? j3.reply.reconnectToken : '';
+  assert.ok(p3Token.length > 0);
+
+  nowMs += 1000;
+  const started = await ctrl1.handleWsMessage(
+    'c1',
+    { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+    nowMs,
+  );
+  assert.equal(started.ok, true);
+
+  // P3 disconnects and crosses 30s grace so an active_seals row for attempt 1 is persisted in SQLite
+  nowMs += 1000;
+  await ctrl1.handleSocketClose('c3', nowMs);
+  nowMs += DISCONNECT_GRACE_S * 1000 + 1;
+  const sealAlarm = await ctrl1.handleAlarm(nowMs);
+  assert.equal(sealAlarm.sealRequests.length, 1);
+  assert.equal(sql.exec('SELECT COUNT(*) AS n FROM active_seals').toArray()[0]?.n, 1);
+
+  // Host ends attempt 1 -> SQLite active_seals must be cleared immediately
+  nowMs += 500;
+  const ended = await ctrl1.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, nowMs);
+  assert.equal(ended.ok, true);
+  assert.equal(sql.exec('SELECT COUNT(*) AS n FROM active_seals').toArray()[0]?.n, 0);
+
+  // Simulate DO eviction & cold wake into a brand-new RoomDOController backed by the same SQLite DB
+  nowMs += 100;
+  const ctrl2 = new RoomDOController({ tokenSigningSecret: secret, sql, nowMs: () => nowMs });
+  ctrl2.ensureInitialized();
+  const domain2 = ctrl2.getDomain();
+  assert.ok(domain2);
+  assert.equal(domain2.state, 'lobby');
+  assert.equal(domain2.attemptId, 1);
+  assert.equal(domain2.activeSeals.size, 0);
+  assert.equal(domain2.validateReconnectClaims('p3', 1, 1), 2);
+
+  nowMs += SEAL_REPORT_DEADLINE_S * 1000;
+  const wakeAlarm = await ctrl2.handleAlarm(nowMs);
+  assert.deepEqual(wakeAlarm.sealRequests, []);
+  assert.deepEqual(wakeAlarm.finalizedSeals, []);
+
+  // Rejoin for previously-departed player succeeds cleanly in lobby
+  const rejoinP3 = await ctrl2.handleWsMessage('c3-re', join('p3', 'Carol'), nowMs);
+  assert.equal(rejoinP3.ok, true);
+  assert.equal(rejoinP3.reply.slot, 2);
 });

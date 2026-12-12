@@ -155,7 +155,7 @@ export function persistRoomState(
   }
 
   if (tableExists(sql, 'active_seals')) {
-    sql.exec(`DELETE FROM active_seals WHERE attempt_id != ?`, room.attemptId);
+    sql.exec(`DELETE FROM active_seals`);
     for (const [departedSlot, col] of room.activeSeals.entries()) {
       sql.exec(
         `INSERT INTO active_seals (

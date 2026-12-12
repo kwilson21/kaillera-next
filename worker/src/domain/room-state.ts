@@ -46,6 +46,11 @@ export interface StartAttemptResult {
   readonly reason: string | null;
 }
 
+export interface EndAttemptResult {
+  readonly ok: boolean;
+  readonly reason: string | null;
+}
+
 export interface FinalizedSeal {
   readonly slot: number;
   readonly sealFrame: number;
@@ -141,13 +146,8 @@ export class RoomDomain {
         this.state === 'playing' &&
         existing.disconnectedAtMs !== null &&
         nowMs - existing.disconnectedAtMs >= DISCONNECT_GRACE_S * 1000;
-      if (existing.sealedAtFrame !== null || this.activeSeals.has(existing.slot) || graceExpired) {
-        return {
-          ok: false,
-          seat: null,
-          reason: 'Seat has been sealed or expired; rejoin requires a new admission',
-        };
-      }
+      if (existing.sealedAtFrame !== null || this.activeSeals.has(existing.slot) || graceExpired)
+        return { ok: false, seat: null, reason: 'Seat has been sealed or expired; rejoin requires a new admission' };
       existing.connectionId = connectionId;
       existing.connected = true;
       existing.disconnectedAtMs = null;
@@ -157,13 +157,12 @@ export class RoomDomain {
       return { ok: true, seat: existing, reason: null };
     }
 
-    if (this.state === 'playing' && this.delay === 0) {
+    if (this.state === 'playing' && this.delay === 0)
       return {
         ok: false,
         seat: null,
         reason: 'Solo-to-2P join requires starting a new attempt with multiplayer delay >= 1',
       };
-    }
 
     const open = this.seats.find((s) => s.pid === null);
     if (!open) {
@@ -254,22 +253,16 @@ export class RoomDomain {
     sessionSaveHash: string | null,
     nowMs: number,
   ): StartAttemptResult {
-    if (this.roomOwnerId !== requesterPid) {
+    if (this.roomOwnerId !== requesterPid)
       return { ok: false, attemptId: this.attemptId, reason: 'Only roomOwnerId can start an attempt' };
-    }
-    if (!Number.isInteger(delay) || delay < 0 || delay > MAX_DELAY) {
+    if (!Number.isInteger(delay) || delay < 0 || delay > MAX_DELAY)
       return { ok: false, attemptId: this.attemptId, reason: `Invalid delay ${delay}` };
-    }
     const occupied = this.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
-    if (occupied.length === 0) {
-      return { ok: false, attemptId: this.attemptId, reason: 'No connected players' };
-    }
-    if (occupied.length === 1 && delay !== 0) {
+    if (occupied.length === 0) return { ok: false, attemptId: this.attemptId, reason: 'No connected players' };
+    if (occupied.length === 1 && delay !== 0)
       return { ok: false, attemptId: this.attemptId, reason: 'Solo attempt delay must be 0' };
-    }
-    if (occupied.length > 1 && delay < 1) {
+    if (occupied.length > 1 && delay < 1)
       return { ok: false, attemptId: this.attemptId, reason: 'Multiplayer delay must be >= 1' };
-    }
 
     this.attemptId += 1;
     this.mode = mode;
@@ -279,13 +272,36 @@ export class RoomDomain {
     this.state = 'playing';
     this.attemptSlots = occupied.map((s) => s.slot);
     this.matchHostSlot = occupied[0]!.slot;
+    this.resetAttemptTracking(nowMs);
+    return { ok: true, attemptId: this.attemptId, reason: null };
+  }
+
+  /** End the active attempt and return the room to the lobby while preserving monotonic attemptId. */
+  endAttempt(requesterPid: string, attemptId: number, nowMs: number): EndAttemptResult {
+    if (this.state !== 'playing') return { ok: false, reason: 'No active attempt' };
+    if (attemptId !== this.attemptId) return { ok: false, reason: 'Attempt mismatch' };
+    const isHost =
+      this.roomOwnerId === requesterPid ||
+      (this.matchHostSlot !== null && this.seats[this.matchHostSlot]?.pid === requesterPid);
+    if (!isHost) return { ok: false, reason: 'Only host can end attempt' };
+    if (requesterPid !== this.roomOwnerId) {
+      this.roomOwnerId = requesterPid;
+      this.ownerDisconnectedAtMs = null;
+    }
+    this.state = 'lobby';
+    this.matchHostSlot = null;
+    this.attemptSlots = null;
+    this.resetAttemptTracking(nowMs);
+    return { ok: true, reason: null };
+  }
+
+  private resetAttemptTracking(nowMs: number): void {
     this.activeSeals.clear();
     this.resultVotes.clear();
     this.resultConflictLocked = false;
     for (const s of this.seats) s.sealedAtFrame = null;
     this.lastActivityMs = nowMs;
     this.roomVersion += 1;
-    return { ok: true, attemptId: this.attemptId, reason: null };
   }
 
   /**
@@ -453,17 +469,7 @@ export class RoomDomain {
 
   /** Monotonically versioned view pushed to LobbyDO (D5). */
   toView(): RoomView {
-    const seatViews: SeatView[] = this.seats.map((s) => ({
-      slot: s.slot,
-      pid: s.pid,
-      name: s.name,
-      seatGeneration: s.seatGeneration,
-      connected: s.connected,
-      disconnectedAtMs: s.disconnectedAtMs,
-      sfuOnlyPreferred: s.sfuOnlyPreferred,
-      romReady: s.romReady,
-      sealedAtFrame: s.sealedAtFrame,
-    }));
+    const seatViews: SeatView[] = this.seats.map(({ connectionId: _conn, ...rest }) => rest);
     const view: RoomView = {
       roomId: this.roomId,
       roomVersion: this.roomVersion,
