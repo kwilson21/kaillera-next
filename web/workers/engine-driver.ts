@@ -64,6 +64,7 @@ export interface DriverConfig {
   activeSlotMask: number;
   delayFrames: number;
   mode: AttemptMode;
+  streamingHost?: boolean;
   /** Wall-clock stall deadline (host.nowMs), both modes. Default `LOCKSTEP_ABSENT_BOUND_S * 1000`. */
   stallTimeoutMs?: number;
   /** Bounded post-seal tail-wait deadline from seal time when awaiting `seal-tail`. */
@@ -85,23 +86,24 @@ export interface NormalizedAttempt {
 }
 
 /** Maps the room slot mask to C engine args (1P solo delay=0, else numPlayers=highest+1, clamped delay). */
-export function normalizeAttempt(mask: number, localSlot: number, delayFrames: number): NormalizedAttempt {
-  if (!Number.isInteger(mask) || mask < 1 || mask > ALL_SLOTS_MASK) {
+export function normalizeAttempt(
+  mask: number,
+  localSlot: number,
+  delayFrames: number,
+  streamingHost = false,
+): NormalizedAttempt {
+  if (!Number.isInteger(mask) || mask < 1 || mask > ALL_SLOTS_MASK)
     throw new RangeError(`activeSlotMask ${mask} outside 1..${ALL_SLOTS_MASK}`);
-  }
-  if (!Number.isInteger(localSlot) || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0) {
+  if (!Number.isInteger(localSlot) || localSlot < 0 || localSlot >= MAX_PLAYERS || (mask & (1 << localSlot)) === 0)
     throw new RangeError(`local slot ${localSlot} is not in activeSlotMask ${mask}`);
-  }
   if (Number.isNaN(delayFrames)) throw new RangeError('delayFrames is NaN');
-  const activeSlots: number[] = [];
-  for (let s = 0; s < MAX_PLAYERS; s += 1) if ((mask & (1 << s)) !== 0) activeSlots.push(s);
-  if (activeSlots.length === 1) {
+  const activeSlots = Array.from({ length: MAX_PLAYERS }, (_, s) => s).filter((s) => (mask & (1 << s)) !== 0);
+  if (activeSlots.length === 1)
     return { numPlayers: 1, localSlot: 0, delayFrames: SOLO_DELAY, activeSlots: [0], vacantSlots: [] };
-  }
   const numPlayers = (activeSlots[activeSlots.length - 1] ?? 0) + 1;
-  const vacantSlots: number[] = [];
-  for (let s = 0; s < numPlayers; s += 1) if ((mask & (1 << s)) === 0) vacantSlots.push(s);
-  const delay = Math.max(MIN_DELAY, Math.min(MAX_DELAY, Math.trunc(delayFrames)));
+  const vacantSlots = Array.from({ length: numPlayers }, (_, s) => s).filter((s) => (mask & (1 << s)) === 0);
+  const raw = Math.trunc(delayFrames);
+  const delay = streamingHost && raw === 0 ? 0 : Math.max(MIN_DELAY, Math.min(MAX_DELAY, raw));
   return { numPlayers, localSlot, delayFrames: delay, activeSlots, vacantSlots };
 }
 
@@ -119,6 +121,7 @@ export class EngineDriver {
   private readonly tailWaitTimeoutMs: number;
   private readonly recent: N64Input[] = [];
   private readonly pausedSealFeeds: Array<readonly [number, number, N64Input]> = [];
+  private readonly streamingLatest = new Map<number, N64Input>();
   private readonly gapScheduler = new GapAskScheduler();
   private simFrame = 0;
   private nextTickMs: number;
@@ -140,24 +143,17 @@ export class EngineDriver {
   private nextHashCheckpointFrame = STATS_EVERY_FRAMES;
 
   constructor(bridge: CoreBridge, host: DriverHost, cfg: DriverConfig) {
-    this.bridge = bridge;
-    this.host = host;
-    this.cfg = cfg;
-    this.attempt = normalizeAttempt(cfg.activeSlotMask, cfg.localSlot, cfg.delayFrames);
+    [this.bridge, this.host, this.cfg] = [bridge, host, cfg];
+    this.attempt = normalizeAttempt(cfg.activeSlotMask, cfg.localSlot, cfg.delayFrames, cfg.streamingHost === true);
     this.stallTimeoutMs = cfg.stallTimeoutMs ?? LOCKSTEP_ABSENT_BOUND_S * 1000;
     this.tailWaitTimeoutMs = cfg.tailWaitTimeoutMs ?? Math.min(this.stallTimeoutMs, SEAL_REPORT_DEADLINE_S * 1000);
     this.remoteSlots = this.attempt.activeSlots.filter((s) => s !== this.attempt.localSlot);
     // C kn_rb_init already seeds frames [0, delay) neutral for every slot < numPlayers; mirror it.
     this.seedFrame = cfg.mutantSkipBootstrapSeed === true ? -1 : this.attempt.delayFrames - 1;
     this.lastVacantFed = this.attempt.delayFrames - 1;
-    this.tracker = new ConfirmedTracker(
-      cfg.attemptId,
-      this.attempt.localSlot,
-      this.attempt.activeSlots,
-      this.seedFrame,
-    );
-    this.nextTickMs = host.nowMs();
-    this.fpsWindowStartMs = this.nextTickMs;
+    const a = this.attempt;
+    this.tracker = new ConfirmedTracker(cfg.attemptId, a.localSlot, a.activeSlots, this.seedFrame);
+    this.nextTickMs = this.fpsWindowStartMs = host.nowMs();
   }
 
   getSimFrame(): number {
@@ -206,18 +202,15 @@ export class EngineDriver {
 
   /** Apply RoomDO-authoritative sealFrame for a departed remote slot and export bounded pre-seal tail. */
   applySealFrame(departedSlot: number, sealFrame: number): Array<readonly [number, N64Input]> {
-    if (this.stopped || !this.remoteSlots.includes(departedSlot) || !Number.isInteger(sealFrame) || sealFrame < 0) {
+    if (this.stopped || !this.remoteSlots.includes(departedSlot) || !Number.isInteger(sealFrame) || sealFrame < 0)
       return [];
-    }
     if (this.tracker.getSealFrame(departedSlot) >= 0) return [];
     this.tracker.applySealFrame(departedSlot, sealFrame);
     this.bridge.sealSlot?.(departedSlot, sealFrame);
     if (this.stallStartMs !== null || this.tracker.getHighestContiguous(departedSlot) < sealFrame - 1) {
       const deadline = this.host.nowMs() + this.tailWaitTimeoutMs;
       this.tailWaitDeadlineMs = Math.max(this.tailWaitDeadlineMs ?? 0, deadline);
-      if (this.stallStartMs !== null) {
-        this.stallDeadlineMs = Math.max(this.stallDeadlineMs, deadline);
-      }
+      if (this.stallStartMs !== null) this.stallDeadlineMs = Math.max(this.stallDeadlineMs, deadline);
     }
     return this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 512));
   }
@@ -230,6 +223,12 @@ export class EngineDriver {
     if (!this.tracker.recordInput(slot, frame, input)) return;
     if (this.paused) this.pausedSealFeeds.push([slot, frame, input]);
     else this.bridge.feed(slot, frame, input);
+  }
+
+  /** Records latest live input from a streaming guest slot (never gated on frame-0 deduplication). */
+  feedStreamingInput(slot: number, input: N64Input): void {
+    if (this.stopped || this.cfg.streamingHost !== true || !this.remoteSlots.includes(slot)) return;
+    this.streamingLatest.set(slot, input);
   }
 
   /** Records the remote ack frame (D7) so stalled retransmits start from the oldest unacked frame. */
@@ -261,12 +260,9 @@ export class EngineDriver {
     if (!this.paused || this.stopped) return;
     this.paused = false;
     for (const [s, f, inp] of this.pausedSealFeeds.splice(0)) this.bridge.feed(s, f, inp);
-    this.nextTickMs = this.host.nowMs();
-    this.fpsWindowStartMs = this.nextTickMs;
+    this.nextTickMs = this.fpsWindowStartMs = this.host.nowMs();
     this.fpsWindowFrames = 0;
-    this.stallStartMs = null; // paused time must not count against the stall deadline
-    this.stallDeadlineMs = 0;
-    this.tailWaitDeadlineMs = null;
+    [this.stallStartMs, this.stallDeadlineMs, this.tailWaitDeadlineMs] = [null, 0, null];
   }
 
   stop(): void {
@@ -312,6 +308,7 @@ export class EngineDriver {
     }
 
     this.feedVacantSlots();
+    this.feedStreamingSlots();
 
     if (this.cfg.mode === 'lockstep' && this.cfg.mutantSkipLockstepGate !== true) {
       const missing = this.missingRemoteSlots(this.simFrame);
@@ -321,7 +318,12 @@ export class EngineDriver {
       }
     }
 
-    if (this.cfg.mode === 'rollback' && this.remoteSlots.length > 0 && this.cfg.mutantSkipGgpoThrottle !== true) {
+    if (
+      this.cfg.mode === 'rollback' &&
+      this.remoteSlots.length > 0 &&
+      !this.cfg.streamingHost &&
+      this.cfg.mutantSkipGgpoThrottle !== true
+    ) {
       const frameAdv = this.simFrame - this.tracker.getLocalConfirmedFrame();
       if (frameAdv <= EDGE_STALL_DEPTH && frameAdv >= delayFrames + GGPO_HARD_THROTTLE_OFFSET) {
         this.emitGapAsks(now);
@@ -389,10 +391,8 @@ export class EngineDriver {
   /** Remote slots whose contiguous input frame is below `needed` (skipping complete sealed slots). */
   private missingRemoteSlots(needed: number): number[] {
     return this.remoteSlots.filter((s) => {
-      const seal = this.tracker.getSealFrame(s);
-      const contig = this.tracker.getHighestContiguous(s);
-      if (seal >= 0 && contig >= seal - 1) return false;
-      return contig < needed;
+      const [seal, contig] = [this.tracker.getSealFrame(s), this.tracker.getHighestContiguous(s)];
+      return (seal < 0 || contig < seal - 1) && contig < needed;
     });
   }
 
@@ -409,9 +409,8 @@ export class EngineDriver {
 
   private emitGapAsks(now: number): void {
     const [id, d] = [this.cfg.attemptId, this.attempt.delayFrames];
-    for (const a of this.gapScheduler.collectDueAsks(this.tracker, this.remoteSlots, id, this.simFrame, d, now)) {
+    for (const a of this.gapScheduler.collectDueAsks(this.tracker, this.remoteSlots, id, this.simFrame, d, now))
       this.host.emitGapAsk?.(a);
-    }
   }
 
   private sendLocal(now: number, retransmit: boolean): void {
@@ -435,10 +434,17 @@ export class EngineDriver {
   private feedVacantSlots(): void {
     if (this.cfg.mutantSkipVacantFeed === true || this.attempt.vacantSlots.length === 0) return;
     const upTo = this.simFrame + this.attempt.delayFrames;
-    for (const slot of this.attempt.vacantSlots) {
+    for (const slot of this.attempt.vacantSlots)
       for (let f = this.lastVacantFed + 1; f <= upTo; f += 1) this.bridge.feed(slot, f, NEUTRAL_INPUT);
-    }
     this.lastVacantFed = Math.max(this.lastVacantFed, upTo);
+  }
+
+  private feedStreamingSlots(): void {
+    if (this.cfg.streamingHost !== true || this.paused) return;
+    for (const [slot, inp] of this.streamingLatest) {
+      const seal = this.tracker.getSealFrame(slot);
+      if (seal < 0 || this.simFrame < seal) this.bridge.feed(slot, this.simFrame, inp);
+    }
   }
 
   private stall(now: number, waitingSlots: readonly number[]): StepOutcome {
@@ -479,11 +485,8 @@ export class EngineDriver {
   /** `stall-cleared` is only emitted when a `stalled` notice is outstanding, so micro-stalls stay silent. */
   private clearStall(): void {
     const wasNoticed = this.noticeEmitted;
-    this.stallStartMs = null;
-    this.stallDeadlineMs = 0;
-    this.tailWaitDeadlineMs = null;
-    this.stallConfirmedAtStart = -1;
-    this.noticeEmitted = false;
+    [this.stallStartMs, this.stallDeadlineMs, this.tailWaitDeadlineMs, this.stallConfirmedAtStart, this.noticeEmitted] =
+      [null, 0, null, -1, false];
     this.gapScheduler.reset();
     if (wasNoticed) this.host.emitStallCleared();
   }

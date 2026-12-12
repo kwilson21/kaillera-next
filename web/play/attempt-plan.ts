@@ -81,6 +81,7 @@ export interface EngineBootPlan {
   readonly activeSlotMask: number;
   readonly delayFrames: number;
   readonly mode: AttemptMode;
+  readonly streamingHost?: boolean;
 }
 
 export interface EngineSpectatePlan {
@@ -141,6 +142,7 @@ export function planEngineBoot(input: PlanInput): EngineBootPlan | EngineStreamG
       activeSlotMask: mask,
       delayFrames: 0,
       mode: 'rollback',
+      streamingHost: true,
     };
   }
   return {

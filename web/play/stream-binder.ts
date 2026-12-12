@@ -21,11 +21,13 @@ import type {
   SfuPublishedTrack,
   SfuRemoteMediaEvent,
 } from '../transport/sfu-adapter.ts';
+import { startShellWait } from './shell-waits.ts';
 
 export const DEFAULT_STREAM_TRACK_NAMES = ['kaillera-video', 'kaillera-audio'] as const;
 const SUBSCRIBE_RETRY_INTERVAL_MS = 500;
 const MAX_SUBSCRIBE_RETRIES = 10;
 const SUBSCRIBE_RETRY_DEADLINE_MS = 15_000;
+const PUBLISH_RETRY_DELAYS_MS = [500, 1000, 2000, 4000] as const;
 
 export interface StreamSfuPort {
   sendInputs(payload: Uint8Array, targetSlot?: number): void;
@@ -51,6 +53,7 @@ export interface StreamBinderOptions {
   readonly startCapture?: ((opts: HostStreamCaptureOptions) => HostStreamCaptureHandle) | undefined;
   readonly captureConfig?: Omit<HostStreamCaptureOptions, 'sourceCanvas' | 'audioTrack' | 'onLog'> | undefined;
   readonly now?: (() => number) | undefined;
+  readonly scheduleRetry?: ((onReady: () => void, delayMs: number) => () => void) | undefined;
   readonly inputResendIntervalMs?: number | undefined;
   readonly onPublicationError?: ((message: string) => void) | undefined;
   readonly onLog?: ((message: string) => void) | undefined;
@@ -107,14 +110,24 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
   let boundVideoSender: ReturnType<typeof asMediaSender> | null = null;
   let boundAudioSender: ReturnType<typeof asMediaSender> | null = null;
   let [hostMediaGen, publishing, needsUnpublishBeforePub] = [0, false, false];
+  let pubRetryCount = 0;
+  let cancelPubRetry: (() => void) | null = null;
   const now = opts.now ?? (() => Date.now());
+  const scheduleRetry =
+    opts.scheduleRetry ?? ((fn: () => void, ms: number) => startShellWait('sfu-attach-connect', fn, ms).cancel);
   let [subGen, subscribedKey, subInFlightKey]: [number, string | null, string | null] = [0, null, null];
+  let subscribedMode: 'none' | 'video-only' | 'full' = 'none';
   let subRetry: { key: string; count: number; startedAt: number; nextAt: number } | null = null;
 
   const isTransportConnected = (): boolean =>
     opts.sfu.isConnected ? opts.sfu.isConnected() : opts.sfu.getState ? opts.sfu.getState() === 'connected' : true;
 
-  const resetSub = () => void ((subGen += 1), (subscribedKey = subInFlightKey = subRetry = null));
+  const resetSub = () =>
+    void ((subGen += 1), (subscribedKey = subInFlightKey = subRetry = null), (subscribedMode = 'none'));
+  const clearPubRetry = () => {
+    cancelPubRetry?.();
+    cancelPubRetry = null;
+  };
   const baseSessionOpts: StreamSessionOptions = {
     viewer: opts.viewer,
     getLocalSlot: opts.getLocalSlot,
@@ -141,6 +154,7 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
   };
 
   const resetHostPublish = (): void => {
+    clearPubRetry();
     if (boundVideoSender || boundAudioSender) needsUnpublishBeforePub = true;
     [hostMediaGen, publishing] = [hostMediaGen + 1, false];
     unbindSenders();
@@ -149,6 +163,7 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
   function cleanupHostMedia(shouldUnpublish: boolean): void {
     const wasActive = capture !== null || publishing || hostAttemptId !== null;
     resetHostPublish();
+    pubRetryCount = 0;
     needsUnpublishBeforePub = false;
     hostAttemptId = null;
     const prevCapture = capture;
@@ -167,6 +182,7 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
 
   function publishCapturedTracks(attemptId: number, publisherId: string, hostSlot: number, gen: number): void {
     if (disposed || gen !== hostMediaGen || !capture || !opts.sfu.publishMediaTracks || !isTransportConnected()) return;
+    clearPubRetry();
     publishing = true;
     let pubSucceeded = false;
     void enqueueHostOp(async () => {
@@ -203,10 +219,26 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
       if (disposed || gen !== hostMediaGen || !capture) return;
       const [vid, aid] = [effV.id ?? ve?.trackName ?? null, effA ? (effA.id ?? ae?.trackName ?? null) : null];
       session.bindPublication({ attemptId, publisherId, hostSlot, videoTrackId: vid, audioTrackId: aid });
+      pubRetryCount = 0;
       pubSucceeded = true;
     })
       .catch((err) => {
-        if (gen === hostMediaGen) opts.onPublicationError?.(err instanceof Error ? err.message : String(err));
+        if (gen !== hostMediaGen) return;
+        opts.onPublicationError?.(err instanceof Error ? err.message : String(err));
+        if (
+          !disposed &&
+          !boundVideoSender &&
+          isTransportConnected() &&
+          pubRetryCount < PUBLISH_RETRY_DELAYS_MS.length
+        ) {
+          const delayMs = PUBLISH_RETRY_DELAYS_MS[pubRetryCount++] ?? 4000;
+          cancelPubRetry = scheduleRetry(() => {
+            cancelPubRetry = null;
+            if (!disposed && gen === hostMediaGen && !publishing && !boundVideoSender && isTransportConnected()) {
+              publishCapturedTracks(attemptId, publisherId, hostSlot, gen);
+            }
+          }, delayMs);
+        }
       })
       .finally(() => {
         if (gen !== hostMediaGen) return;
@@ -248,9 +280,13 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
     const hostPeer = findHostSfuSessionId(view);
     if (!hostPeer) return;
     const key = `${snap.attemptId}:${hostPeer.slot}:${hostPeer.sessionId}:${snap.publisherId}`;
-    if (subscribedKey === key || subInFlightKey === key) return;
+    if ((subscribedKey === key && subscribedMode === 'full') || subInFlightKey === key) return;
+    const upgradingAudio = subscribedKey === key && subscribedMode === 'video-only';
     if (subRetry && subRetry.key !== key) subRetry = null;
-    subscribedKey = null;
+    if (!upgradingAudio) {
+      subscribedKey = null;
+      subscribedMode = 'none';
+    }
     const gen = ++subGen;
     subInFlightKey = key;
     const trySub = async (names: readonly string[]): Promise<boolean> => {
@@ -263,18 +299,35 @@ export function createStreamBinder(opts: StreamBinderOptions): StreamBinderHandl
       }
     };
     void (async () => {
-      let ok = await trySub([...DEFAULT_STREAM_TRACK_NAMES]);
-      if (!ok && !disposed && gen === subGen && isTransportConnected())
-        ok = await trySub([DEFAULT_STREAM_TRACK_NAMES[0]]);
+      if (upgradingAudio) {
+        const audioOk = await trySub([DEFAULT_STREAM_TRACK_NAMES[1]]);
+        if (gen === subGen && subInFlightKey === key) subInFlightKey = null;
+        if (disposed || gen !== subGen) return;
+        if (audioOk) [subscribedMode, subRetry] = ['full', null];
+        else scheduleSubRetry(key);
+        return;
+      }
+      const fullOk = await trySub([...DEFAULT_STREAM_TRACK_NAMES]);
+      if (fullOk) {
+        if (gen === subGen && subInFlightKey === key) subInFlightKey = null;
+        if (!disposed && gen === subGen) [subscribedKey, subscribedMode, subRetry] = [key, 'full', null];
+        return;
+      }
+      const videoOk =
+        !disposed && gen === subGen && isTransportConnected() ? await trySub([DEFAULT_STREAM_TRACK_NAMES[0]]) : false;
       if (gen === subGen && subInFlightKey === key) subInFlightKey = null;
       if (disposed || gen !== subGen) return;
-      if (ok) [subscribedKey, subRetry] = [key, null];
-      else scheduleSubRetry(key);
+      if (videoOk) {
+        [subscribedKey, subscribedMode] = [key, 'video-only'];
+        scheduleSubRetry(key);
+      } else {
+        scheduleSubRetry(key);
+      }
     })();
   }
 
   function maybeRetrySubscribe(): void {
-    if (disposed || !latestView || !subRetry || subscribedKey !== null || subInFlightKey !== null) return;
+    if (disposed || !latestView || !subRetry || subscribedMode === 'full' || subInFlightKey !== null) return;
     if (!isTransportConnected()) return;
     const t = now();
     if (subRetry.count >= MAX_SUBSCRIBE_RETRIES || t - subRetry.startedAt >= SUBSCRIBE_RETRY_DEADLINE_MS)

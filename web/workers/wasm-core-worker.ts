@@ -36,6 +36,7 @@ let core: LoadedCore | null = null;
 let driver: EngineDriver | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let earlyRemote: EarlyRemoteInput[] = [];
+let earlyStreaming = new Map<number, N64Input>();
 let earlySeals: EarlySeal[] = [];
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
@@ -116,8 +117,9 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     const loaded = await loadCore(msg.canvas, msg.romBuffer);
     core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
     if (stopRequested) return;
-    const attempt = normalizeAttempt(msg.activeSlotMask, msg.localSlot, msg.delayFrames);
-    loaded.rbInit(msg.attemptId, attempt.localSlot, attempt.numPlayers, attempt.delayFrames);
+    const isStreamingHost = msg.streamingHost === true;
+    const attempt = normalizeAttempt(msg.activeSlotMask, msg.localSlot, msg.delayFrames, isStreamingHost);
+    loaded.rbInit(msg.attemptId, attempt.localSlot, attempt.numPlayers, attempt.delayFrames, isStreamingHost);
     const modelB64 = earlyNeuralModelB64 ?? msg.neuralModelB64 ?? null;
     if (modelB64) loaded.loadNeuralWeights?.(modelB64);
     const neuralEnabled = earlyNeuralEnabled ?? msg.neuralEnabled;
@@ -127,11 +129,19 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     const ring = new SabAudioRing(msg.audioSab);
     const drain = createAudioDrain(loaded.mod, ring, msg.audioSampleRate > 0 ? msg.audioSampleRate : 48000);
     const host = makeHost(gen, new InputSabReader(msg.inputSab), drain);
-    const { attemptId, localSlot, activeSlotMask, delayFrames, mode } = msg;
-    const d = new EngineDriver(loaded.bridge, host, { attemptId, localSlot, activeSlotMask, delayFrames, mode });
+    const { attemptId, localSlot, activeSlotMask, delayFrames, mode, streamingHost } = msg;
+    const d = new EngineDriver(
+      loaded.bridge,
+      host,
+      streamingHost !== undefined
+        ? { attemptId, localSlot, activeSlotMask, delayFrames, mode, streamingHost }
+        : { attemptId, localSlot, activeSlotMask, delayFrames, mode },
+    );
     driver = d;
     for (const q of earlyRemote) d.feedRemote(q.slot, q.frame, q.input);
     earlyRemote = [];
+    for (const [slot, inp] of earlyStreaming) d.feedStreamingInput(slot, inp);
+    earlyStreaming.clear();
     for (const s of earlySeals) applySealAndPostTail(d, gen, s.departedSlot, s.sealFrame);
     earlySeals = [];
     ring.flush(); // drop stale PCM BEFORE the first step
@@ -139,6 +149,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     schedule(0);
   } catch (err) {
     earlyRemote = [];
+    earlyStreaming.clear();
     earlySeals = [];
     earlyNeuralEnabled = null;
     earlyNeuralModelB64 = null;
@@ -154,6 +165,7 @@ async function handleStop(gen: number): Promise<void> {
   driver?.stop();
   driver = null;
   earlyRemote = [];
+  earlyStreaming.clear();
   earlySeals = [];
   earlyNeuralEnabled = null;
   earlyNeuralModelB64 = null;
@@ -181,6 +193,9 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     else if (pendingBoot && !stopRequested && earlyRemote.length < MAX_EARLY_REMOTE_INPUTS) {
       earlyRemote.push({ slot: msg.slot, frame: msg.frame, input: msg.input });
     }
+  } else if (msg.kind === 'streaming-input') {
+    if (driver) driver.feedStreamingInput(msg.slot, msg.input);
+    else if (pendingBoot && !stopRequested) earlyStreaming.set(msg.slot, msg.input);
   } else if (msg.kind === 'remote-ack') {
     driver?.noteRemoteAck(msg.slot, msg.ackFrame); // acks that precede the driver carry no news: dropped
   } else if (msg.kind === 'gap-ask') {

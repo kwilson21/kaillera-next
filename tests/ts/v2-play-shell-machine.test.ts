@@ -536,4 +536,22 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   early.dispatch({ type: 'CORE_READY' });
   early.syncFromRoomView(viewWithRomReady(true, false, 'lobby', 0), true);
   assert.deepEqual([els.get('game')?.hidden, els.get('overlay')?.hidden], [false, true]);
+
+  // ROM-free streaming guest + watcher advance lobby -> loading -> playing and never bounce on RoomView updates.
+  for (const pid of ['p1', 'watcher']) {
+    const rx = createShellBinder({ doc: fakeDoc, localPid: pid, soloRequested: false, debugUi: false });
+    const streamPlaying = viewWithRomReady(true, false, 'playing', 1, 'streaming');
+    rx.syncFromRoomView(viewWithRomReady(true, false, 'lobby', 0, 'streaming'), false);
+    rx.syncFromRoomView(streamPlaying, false);
+    assert.equal(rx.getState().screen, 'loading');
+    rx.dispatch({ type: 'CORE_READY' });
+    rx.syncFromRoomView(streamPlaying, false);
+    assert.deepEqual(
+      [rx.getState().screen, els.get('overlay')?.hidden, els.get('game')?.hidden],
+      ['playing', true, false],
+    );
+    rx.syncFromRoomView(viewWithRomReady(true, false, 'lobby', 1, 'streaming'), false);
+    assert.equal(rx.getState().screen, 'lobby');
+    rx.dispose();
+  }
 });
