@@ -298,6 +298,7 @@ export class EngineSession {
       audioSab: this.opts.audioSab,
       audioSampleRate,
       romBuffer,
+      romSha256: rom.sha256,
       attemptId: plan.attemptId,
       localSlot: plan.localSlot,
       activeSlotMask: plan.activeSlotMask,

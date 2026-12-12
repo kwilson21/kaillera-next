@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { decodeInputPacket, encodeInputPacket, inputsEqual, type N64Input } from '../../shared/protocol/wire-codec.ts';
+import { WIZARD_STEPS } from '../../web/input/remap-step.ts';
 import {
   N64_BTN_A,
   N64_BTN_B,
@@ -15,7 +16,8 @@ import {
   N64_BTN_START,
   N64_BTN_Z,
 } from '../../web/play/controls.ts';
-import { DEFAULT_V2_KEYMAP, KEYBOARD_AXIS_MAX } from '../../web/play/keyboard-input.ts';
+import { computeKeyboardInput, DEFAULT_V2_KEYMAP, KEYBOARD_AXIS_MAX } from '../../web/play/keyboard-input.ts';
+import { computeButtonsAndCStick, VGP_BUTTONS } from '../../web/ui/virtual-gamepad/vgp-buttons.ts';
 
 const REPO_ROOT = new URL('../../', import.meta.url);
 const readRepo = (rel: string): string => readFileSync(new URL(rel, REPO_ROOT), 'utf8');
@@ -134,4 +136,20 @@ test('wire-codec round-trips all 16 button bits and +-83 axes losslessly', () =>
       assert.equal(inputsEqual(decoded.packet.frames[0]!, sample), true, `Round-trip failed for sample #${i}`);
     }
   }
+});
+
+test('VGP_BUTTONS CL (bit 20, cSign: 1) and CR (bit 21, cSign: -1) match keyboard, remap, and libretro ABI', () => {
+  const by = (l: string) => VGP_BUTTONS.find((b) => b.label === l);
+  const [cl, cr, cd, cu] = [by('CL'), by('CR'), by('CD'), by('CU')];
+  assert.ok(cl && cr && cd && cu);
+  assert.deepEqual([cl.index, cl.cAxis, cl.cSign, cr.index, cr.cAxis, cr.cSign], [20, 'cx', 1, 21, 'cx', -1]);
+  assert.deepEqual([cd.index, cd.cSign, cu.index, cu.cSign], [22, 1, 23, -1]);
+  assert.equal(DEFAULT_V2_KEYMAP.KeyJ, 20);
+  assert.equal(DEFAULT_V2_KEYMAP.KeyL, 21);
+  assert.equal(computeKeyboardInput(new Set(['KeyJ'])).cx, KEYBOARD_AXIS_MAX);
+  assert.equal(computeKeyboardInput(new Set(['KeyL'])).cx, -KEYBOARD_AXIS_MAX);
+  assert.equal(computeButtonsAndCStick(new Set([20])).cx, KEYBOARD_AXIS_MAX);
+  assert.equal(computeButtonsAndCStick(new Set([21])).cx, -KEYBOARD_AXIS_MAX);
+  assert.equal(WIZARD_STEPS.find((s) => s.prompt === 'Press: C-Left')?.bit, 20);
+  assert.equal(WIZARD_STEPS.find((s) => s.prompt === 'Press: C-Right')?.bit, 21);
 });

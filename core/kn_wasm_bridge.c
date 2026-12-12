@@ -192,6 +192,33 @@ int kn_host_audio_get_frames(void) { return kn_audio_sample_count; }
 void kn_host_audio_clear(void) { kn_audio_sample_count = 0; }
 int kn_host_audio_get_rate(void) { return kn_audio_rate; }
 
+#if defined(KN_LIBRETRO_LINKED) && (defined(__EMSCRIPTEN__) || defined(KN_HAS_LIBRETRO_CHEATS))
+extern void retro_cheat_reset(void);
+extern void retro_cheat_set(unsigned index, bool enabled, const char *code);
+#endif
+
+int kn_host_cheat_reset(void) {
+  if (!kn_host_is_rom_opened()) return -1;
+#if defined(KN_LIBRETRO_LINKED) && (defined(__EMSCRIPTEN__) || defined(KN_HAS_LIBRETRO_CHEATS))
+  retro_cheat_reset();
+  return 0;
+#else
+  return -1;
+#endif
+}
+
+int kn_host_cheat_set(unsigned index, int enabled, const char *code) {
+  if (!kn_host_is_rom_opened() || code == NULL) return -1;
+#if defined(KN_LIBRETRO_LINKED) && (defined(__EMSCRIPTEN__) || defined(KN_HAS_LIBRETRO_CHEATS))
+  retro_cheat_set(index, enabled != 0, code);
+  return 0;
+#else
+  (void)index;
+  (void)enabled;
+  return -1;
+#endif
+}
+
 void kn_host_rb_destroy(void) {
   if (g_rb_active && g_rb_eng != NULL) {
     kn_rb_destroy(g_rb_eng);

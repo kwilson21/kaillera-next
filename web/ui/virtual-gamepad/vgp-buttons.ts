@@ -197,7 +197,7 @@ export const VGP_BUTTONS: readonly VgpButtonDef[] = Object.freeze([
     cSign: 1,
   },
   {
-    index: 21,
+    index: 20,
     label: 'CL',
     ariaLabel: 'C-Left button',
     className: 'vgp-cl',
@@ -205,10 +205,10 @@ export const VGP_BUTTONS: readonly VgpButtonDef[] = Object.freeze([
     kind: 'c-button',
     mask: 0,
     cAxis: 'cx',
-    cSign: -1,
+    cSign: 1,
   },
   {
-    index: 20,
+    index: 21,
     label: 'CR',
     ariaLabel: 'C-Right button',
     className: 'vgp-cr',
@@ -216,7 +216,7 @@ export const VGP_BUTTONS: readonly VgpButtonDef[] = Object.freeze([
     kind: 'c-button',
     mask: 0,
     cAxis: 'cx',
-    cSign: 1,
+    cSign: -1,
   },
 ]);
 

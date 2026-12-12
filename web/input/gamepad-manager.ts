@@ -345,16 +345,16 @@ export function createGamepadManager(env: GamepadEnv = createBrowserGamepadEnv()
         const ai = parseInt(idx, 10);
         if (ai >= gp.axes.length) continue;
         if (cfg.pos & C_X_MASK || cfg.neg & C_X_MASK)
-          cx = snapDigital(readAxis('cx', ai), getDeadzone('kn-deadzone-cx'));
+          cx = snapDigital(-readAxis('cx', ai), getDeadzone('kn-deadzone-cx'));
         if (cfg.pos & C_Y_MASK || cfg.neg & C_Y_MASK)
           cy = snapDigital(readAxis('cy', ai), getDeadzone('kn-deadzone-cy'));
       }
     }
     if (cx === 0) {
-      const cr = buttons & (1 << 20);
-      const cl = buttons & (1 << 21);
-      if (cr && !cl) cx = n64StickMax(getRange());
-      else if (cl && !cr) cx = -n64StickMax(getRange());
+      const cl = buttons & (1 << 20);
+      const cr = buttons & (1 << 21);
+      if (cl && !cr) cx = n64StickMax(getRange());
+      else if (cr && !cl) cx = -n64StickMax(getRange());
     }
     if (cy === 0) {
       const cd = buttons & (1 << 22);

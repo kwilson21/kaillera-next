@@ -1,10 +1,10 @@
 import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
 
 /**
- * N64 button bitmasks matching wire-codec uint16 layout.
+ * Libretro N64 Joypad bitmasks matching `kn_write_controller` (`core/kn_host.c`).
  */
-const BTN_A = 0x8000;
-const BTN_START = 0x1000;
+const BTN_A = 1 << 0;
+const BTN_START = 1 << 3;
 
 export type AutopilotPhase = 'idle' | 'title' | 'mode_select' | 'css' | 'stage_select' | 'in_match' | 'timed_out';
 

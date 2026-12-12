@@ -250,7 +250,7 @@ self.onmessage = async (ev) => {
 
     // Warmup (pressing Start at 260..265) past boot & initial GLideN64 shader compile.
     for (let f = 0; f < warmupFrames; f += 1) {
-      const btn = f >= 260 && f < 266 ? 0x1000 : 0;
+      const btn = f >= 260 && f < 266 ? 1 << 3 : 0;
       mod._kn_host_rb_feed(1, f, 0, 0, 0, 0, 0);
       if (mod._kn_host_rb_step(btn, 0, 0, 0, 0) < 0) throw new Error('warmup rb_step failed at ' + f);
     }

@@ -134,7 +134,7 @@ test('v2 GamepadManager matches golden SHA-256 reads and handles SAB publishing'
   assert.equal(seen.length, 9060);
   assert.equal(
     createHash('sha256').update(seen.join('\n')).digest('hex'),
-    '004d3d10d0df8e00a9424fd55c8157cceabdeab429c58fdb6a6863dc45d8d790',
+    'a3725c03ac3c382bf4a7c261f577bb8352f9ea522670a0693c45d5e579ada910',
   );
 
   const sab = createInputSab();
@@ -147,6 +147,37 @@ test('v2 GamepadManager matches golden SHA-256 reads and handles SAB publishing'
   assert.deepEqual(merged, { buttons: (1 << 3) | (1 << 0), lx: -40, ly: 20, cx: 0, cy: 0 });
   publishGamepadToSab(writer, merged);
   assert.deepEqual(reader.consumeForward(), merged);
+
+  // Explicit CL (bit 20 -> +cx), CR (bit 21 -> -cx), right-stick polarity, and n64StickMax(range) checks
+  const p = {
+    id: PAD_IDS[0]!,
+    mapping: 'standard',
+    buttons: Array.from({ length: 18 }, () => ({ pressed: false })),
+    axes: [0, 0, 0, 0],
+  };
+  pads[0] = p;
+  store.clear();
+  manager.saveGamepadProfile(p.id, {
+    buttons: { 4: 1 << 20, 5: 1 << 21 },
+    axes: { stickX: { index: 0, bits: [16, 17] }, stickY: { index: 1, bits: [18, 19] } },
+    axisButtons: { 2: { pos: 1 << 21, neg: 1 << 20 }, 3: { pos: 1 << 22, neg: 1 << 23 } },
+  });
+  poll();
+  const defMax = n64StickMax(manager.getCurrentSettings().range);
+  for (const [ax2, b4, b5, exp] of [
+    [1, false, false, -defMax],
+    [-1, false, false, defMax],
+    [0, true, false, defMax],
+    [0, true, true, 0],
+    [0, false, true, -defMax],
+  ] as const) {
+    p.axes[2] = ax2;
+    p.buttons[4] = { pressed: b4 };
+    p.buttons[5] = { pressed: b5 };
+    assert.equal(manager.readGamepad(0)?.cx, exp);
+  }
+  manager.setSetting('kn-analog-range', 100);
+  assert.equal(manager.readGamepad(0)?.cx, -n64StickMax(100));
 });
 
 test('createSafeGamepadStorage overrides stale backing values when setItem/removeItem throw', () => {

@@ -42,6 +42,7 @@ let earlySeals: EarlySeal[] = [];
 let earlyDisconnectedMask = 0;
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
+let loadedRomSha256: string | null = null;
 
 function cancelTimer(): void {
   if (timer !== null) scope.clearTimeout(timer);
@@ -140,6 +141,9 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     const loaded = await loadCore(msg.canvas, msg.romBuffer);
     core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
     if (stopRequested) return;
+    loadedRomSha256 = msg.romSha256 ?? null;
+    loaded.setControllerPresentMask?.(msg.activeSlotMask & 0x0f);
+    loaded.applySsb64OnlineCheats?.(loadedRomSha256);
     const isStreamingHost = msg.streamingHost === true;
     const attempt = normalizeAttempt(msg.activeSlotMask, msg.localSlot, msg.delayFrames, isStreamingHost);
     loaded.rbInit(msg.attemptId, attempt.localSlot, attempt.numPlayers, attempt.delayFrames, isStreamingHost);
@@ -180,6 +184,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyDisconnectedMask = 0;
     earlyNeuralEnabled = null;
     earlyNeuralModelB64 = null;
+    loadedRomSha256 = null;
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
   }
@@ -198,6 +203,7 @@ async function handleStop(gen: number): Promise<void> {
   earlyDisconnectedMask = 0;
   earlyNeuralEnabled = null;
   earlyNeuralModelB64 = null;
+  loadedRomSha256 = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
   core = null;
@@ -277,7 +283,10 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     const { generation, requestId, snapshotBytes } = msg;
     const frame = snapshotBytes.byteLength >= 12 ? new DataView(snapshotBytes).getInt32(8, true) : msg.targetFrame;
     const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
-    if (ok) driver?.resetResyncBaseline(frame);
+    if (ok) {
+      core?.applySsb64OnlineCheats?.(loadedRomSha256);
+      driver?.resetResyncBaseline(frame);
+    }
     post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
   } else if (msg.kind === 'sample-render-hash') {
     post({

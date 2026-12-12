@@ -22,6 +22,7 @@ export type WasmWorkerBootMessage = {
   readonly audioSab: SharedArrayBuffer;
   readonly audioSampleRate: number;
   readonly romBuffer: ArrayBuffer;
+  readonly romSha256?: string | null | undefined;
   readonly attemptId: number;
   readonly localSlot: number;
   /** Bits 0..3 = slots participating in this attempt. */
