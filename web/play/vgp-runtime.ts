@@ -93,6 +93,8 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
   const activeSink = (): VgpInputSink | null | undefined => (opts.getTouchSink ? opts.getTouchSink() : fallbackSink);
 
   let isPlaying = false;
+  let lastShown: boolean | null = null;
+  let lastSpectator: boolean = opts.isSpectator ?? false;
   let view: VgpViewHandle | null = null;
   let design: VgpDesignHandle | null = null;
 
@@ -126,6 +128,8 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     const snap = model.getSnapshot();
     const allowShow = snap.visible && (isPlaying || snap.design.active);
     if (!view) return;
+    if (allowShow === lastShown) return;
+    lastShown = allowShow;
     setShown(view.root, allowShow);
     if (!allowShow) {
       view.clearTouches();
@@ -141,6 +145,7 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
       model,
       sink: gatedSink,
       container: targetContainer,
+      isAllowedVisible: () => isPlaying || model.getSnapshot().design.active,
     };
     if (opts.getOrientation) viewOpts.getOrientation = opts.getOrientation;
     view = mountVgpView(viewOpts);
@@ -159,16 +164,20 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
   return {
     syncScreen(playing: boolean, spectator: boolean): void {
       const prevPlaying = isPlaying;
+      const prevSpectator = lastSpectator;
       isPlaying = playing;
+      lastSpectator = spectator;
       model.setSpectator(spectator);
       if (prevPlaying !== playing) {
         view?.clearTouches();
         activeSink()?.clearLatches?.();
       }
-      if (playing && !spectator) view?.syncLayout();
+      if (playing && !spectator && (prevPlaying !== playing || prevSpectator !== spectator)) view?.syncLayout();
       syncPlayVisibility();
     },
     syncSpectator(spectator: boolean): void {
+      if (spectator === lastSpectator) return;
+      lastSpectator = spectator;
       model.setSpectator(spectator);
       if (isPlaying && !spectator) view?.syncLayout();
       syncPlayVisibility();
