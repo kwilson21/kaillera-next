@@ -534,4 +534,59 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     });
     assert.equal(directDispatch?.ok, true);
   });
+
+  it('defaults public non-password rooms to listed=true, captureAllowed=true and enforces private defaults for passworded rooms', async () => {
+    const { app } = setupApp();
+    const postRoom = async (body: {
+      readonly roomId: string;
+      readonly roomName: string;
+      readonly listed?: boolean;
+      readonly hasPassword?: boolean;
+      readonly captureAllowed?: boolean;
+    }) => {
+      const res = await app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 201);
+      return CreateRoomResponseSchema.parse(await res.json()).view;
+    };
+
+    const pub = await postRoom({ roomId: 'PUB01', roomName: 'Public Default' });
+    assert.equal(pub.listed, true);
+    assert.equal(pub.hasPassword, false);
+    assert.equal(pub.captureAllowed, true);
+
+    const optOut = await postRoom({ roomId: 'PUB02', roomName: 'Public OptOut', captureAllowed: false });
+    assert.equal(optOut.listed, true);
+    assert.equal(optOut.captureAllowed, false);
+
+    const unlisted = await postRoom({ roomId: 'UNL01', roomName: 'Unlisted Default', listed: false });
+    assert.equal(unlisted.listed, false);
+    assert.equal(unlisted.captureAllowed, false);
+
+    const unlistedCap = await postRoom({
+      roomId: 'UNL02',
+      roomName: 'Unlisted KREC',
+      listed: false,
+      captureAllowed: true,
+    });
+    assert.equal(unlistedCap.listed, false);
+    assert.equal(unlistedCap.captureAllowed, true);
+
+    const locked = await postRoom({
+      roomId: 'PWD01',
+      roomName: 'Private Locked',
+      hasPassword: true,
+      listed: true,
+      captureAllowed: true,
+    });
+    assert.equal(locked.hasPassword, true);
+    assert.equal(locked.listed, false);
+    assert.equal(locked.captureAllowed, false);
+
+    const list = LobbyListResponseSchema.parse(await (await app.request('https://worker.test/list')).json());
+    assert.deepEqual(list.map((r) => r.room_code).sort(), ['PUB01', 'PUB02']);
+  });
 });

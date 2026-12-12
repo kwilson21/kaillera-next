@@ -18,7 +18,6 @@ import type { ControllerSettingsVgpBridge } from '../ui/controller-settings/pane
 import {
   startCapturePolicy,
   uploadOgPreview,
-  uploadRoomFrame,
   type CapturePolicy,
   type CaptureStorageLike,
   type UploadArtifactResult,
@@ -80,6 +79,7 @@ export interface Slice7BindersOptions {
   readonly getFrame?: DiagnosticsMonitorOptions['getFrame'];
   readonly getAudioState?: DiagnosticsMonitorOptions['getAudioState'];
   readonly sampleRenderHash?: DiagnosticsMonitorOptions['sampleRenderHash'];
+  readonly captureWorkerFrame?: DiagnosticsMonitorOptions['captureWorkerFrame'];
   readonly isNativePaused?: DiagnosticsMonitorOptions['isNativePaused'];
   readonly isPlaying?: DiagnosticsMonitorOptions['isPlaying'];
   readonly hasOwnRom?: (() => boolean) | undefined;
@@ -129,9 +129,7 @@ export interface Slice7BindersHandle {
 const OG_PREVIEW_INTERVAL_MS = 30_000;
 const ZERO_INPUT: N64Input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
 
-function asWizardGamepadManager(
-  gm: PanelGamepads,
-): Pick<
+type WizardGm = Pick<
   GamepadManager,
   | 'getAssignments'
   | 'getDetected'
@@ -139,26 +137,18 @@ function asWizardGamepadManager(
   | 'getDefaultProfile'
   | 'saveGamepadProfile'
   | 'nativeGetGamepads'
-> | null {
-  if (
+>;
+function asWizardGamepadManager(gm: PanelGamepads): WizardGm | null {
+  const ok =
     'hasCustomProfile' in gm &&
     typeof gm.hasCustomProfile === 'function' &&
     'getDefaultProfile' in gm &&
-    typeof gm.getDefaultProfile === 'function'
-  ) {
-    // SAFETY: verified runtime presence of `hasCustomProfile` & `getDefaultProfile` alongside `PanelGamepads` methods.
-    return gm as GamepadManager;
-  }
-  return null;
+    typeof gm.getDefaultProfile === 'function';
+  // SAFETY: verified runtime presence of `hasCustomProfile` & `getDefaultProfile` alongside `PanelGamepads` methods.
+  return ok ? (gm as GamepadManager) : null;
 }
 
-/**
- * Unites Stage 7 pure-ESM, strict-CSP Play binders:
- * - Input-training consent (`startInputTrainingConsent`) + `ShellBinder` dialog host
- * - Lazy Controller Settings & Quick Remap panel (`mountControllerSettingsPanel`)
- * - Diagnostics capture policy + monitor (`createDiagnosticsMonitor`, `#700`/`#702` ready)
- * - In-room ROM sharing UI (`bindRomSharingDom`)
- */
+/** Unites Stage 7 pure-ESM, strict-CSP Play binders (consent, controller settings, diagnostics/OG, ROM sharing). */
 export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHandle {
   const { doc } = opts;
   const location = opts.location ?? {
@@ -168,9 +158,31 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
   let disposed = false;
   let latestView: RoomView | null = null;
   let lastFrame = 0;
-  let lastOgUploadMs = 0;
+  let lastOgUploadMs: number | null = null;
+  let ogUploadInFlight = false;
+  let ogUploadGen = 0;
   let settingsPanel: ControllerSettingsPanel | null = null;
   const detach: Array<() => void> = [];
+
+  const canUploadOgForView = (v: RoomView | null, slot: number | undefined, pol: boolean): v is RoomView => {
+    if (!v || v.state !== 'playing' || !v.listed || v.hasPassword || !v.captureAllowed || !pol) return false;
+    if (slot === undefined || slot < 0 || slot >= v.seats.length) return false;
+    if (v.matchHostSlot !== null && slot === v.matchHostSlot) return true;
+    const seatPid = v.seats[slot]?.pid ?? null;
+    return seatPid !== null && seatPid === v.roomOwnerId;
+  };
+  const postOg = (roomId: string, v: RoomView, token: string, bytes: Uint8Array): Promise<UploadArtifactResult> =>
+    uploadOgPreview({
+      fetchImpl: opts.fetchImpl!,
+      roomId,
+      reconnectToken: token,
+      bytes,
+      policy: capturePolicy,
+      isHost: true,
+      listed: v.listed,
+      hasPassword: v.hasPassword,
+      roomCaptureAllowed: v.captureAllowed,
+    });
 
   const getShell = (): ShellBinderPort | null =>
     opts.getShellBinder ? opts.getShellBinder() : (opts.shellBinder ?? null);
@@ -234,6 +246,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     getMatchId: resolveMatchId,
     getAudioState: opts.getAudioState,
     sampleRenderHash: opts.sampleRenderHash,
+    captureWorkerFrame: opts.captureWorkerFrame,
     isNativePaused: opts.isNativePaused,
     isPlaying: opts.isPlaying,
     onLog: opts.onLog,
@@ -243,14 +256,14 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
       opts.onScreenshot?.(shot);
       const token = opts.getReconnectToken?.();
       const roomId = resolveRoomId();
-      if (shot.reason !== 'og' && opts.fetchImpl && token && roomId && capturePolicy.allowed()) {
-        void uploadRoomFrame({
-          fetchImpl: opts.fetchImpl,
-          roomId,
-          reconnectToken: token,
-          bytes: shot.jpegBytes,
-          policy: capturePolicy,
-        });
+      if (
+        shot.reason !== 'og' &&
+        opts.fetchImpl &&
+        token &&
+        roomId &&
+        canUploadOgForView(latestView, opts.getSlot?.(), capturePolicy.allowed())
+      ) {
+        void postOg(roomId, latestView, token, shot.jpegBytes);
       }
     },
   });
@@ -282,10 +295,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
       if (sb && isIngameRemapOpen(sb)) sb.dispatch({ type: 'CLOSE_OVERLAY' });
       opts.onRemapActiveChange?.(active);
     },
-    onSaved: ({ keyMap }) => {
-      opts.onKeyMapChanged?.(keyMap);
-      settingsPanel?.refreshGrid();
-    },
+    onSaved: ({ keyMap }) => void [opts.onKeyMapChanged?.(keyMap), settingsPanel?.refreshGrid()],
     onToast: (message) => opts.onToast?.(message),
   });
 
@@ -337,27 +347,16 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     if (mode === 'remapping') {
       if (panel.isOpen()) panel.close();
       startRemapWizard();
-    } else {
-      panel.toggle();
-    }
+    } else panel.toggle();
     return panel;
   };
 
-  wireClick(PLAY_IDS.overlaySettingsBtn, () => {
-    openControllerSettings('settings');
-  });
-  wireClick(PLAY_IDS.toolbarSettings, () => {
-    getShell()?.dispatch({ type: 'CLOSE_OVERLAY' });
-    openControllerSettings('settings');
-  });
-  wireClick(PLAY_IDS.toolbarRemap, () => {
-    getShell()?.dispatch({ type: 'CLOSE_OVERLAY' });
-    openControllerSettings('remapping');
-  });
-  wireClick(PLAY_IDS.toolbarCustomizeTouch, () => {
-    getShell()?.dispatch({ type: 'CLOSE_OVERLAY' });
-    opts.vgp?.openDesignMode();
-  });
+  const wireMenu = (id: string, fn?: () => void) =>
+    wireClick(id, () => void [getShell()?.dispatch({ type: 'CLOSE_OVERLAY' }), fn?.()]);
+  wireClick(PLAY_IDS.overlaySettingsBtn, () => openControllerSettings('settings'));
+  wireMenu(PLAY_IDS.toolbarSettings, () => openControllerSettings('settings'));
+  wireMenu(PLAY_IDS.toolbarRemap, () => openControllerSettings('remapping'));
+  wireMenu(PLAY_IDS.toolbarCustomizeTouch, () => opts.vgp?.openDesignMode());
   if (vgpSel && typeof vgpSel.addEventListener === 'function') {
     syncVgpSel();
     const onVis = () => {
@@ -372,47 +371,35 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     PLAY_IDS.toolbarDiagnosticImages,
     PLAY_IDS.toolbarLogs,
     PLAY_IDS.toolbarResetCombo,
-  ]) {
-    wireClick(id, () => getShell()?.dispatch({ type: 'CLOSE_OVERLAY' }));
-  }
+  ])
+    wireMenu(id);
 
   const uploadOgPreviewFrame = async (): Promise<UploadArtifactResult | null> => {
     if (
       disposed ||
-      !latestView ||
+      ogUploadInFlight ||
       !opts.fetchImpl ||
-      latestView.state !== 'playing' ||
-      !latestView.listed ||
-      latestView.hasPassword ||
-      !capturePolicy.allowed() ||
-      opts.getSlot?.() !== latestView.matchHostSlot
-    ) {
+      !canUploadOgForView(latestView, opts.getSlot?.(), capturePolicy.allowed())
+    )
       return null;
+    if (!opts.getReconnectToken?.()) return null;
+    const gen = ogUploadGen;
+    ogUploadInFlight = true;
+    try {
+      const shot = await diagnostics.captureScreenshotAsync('og');
+      if (!shot || disposed || !canUploadOgForView(latestView, opts.getSlot?.(), capturePolicy.allowed())) return null;
+      lastOgUploadMs = Date.now();
+      const token = opts.getReconnectToken?.();
+      return token ? await postOg(latestView.roomId, latestView, token, shot.jpegBytes) : null;
+    } finally {
+      if (gen === ogUploadGen) ogUploadInFlight = false;
     }
-    const token = opts.getReconnectToken?.();
-    if (!token) return null;
-    const shot = diagnostics.captureScreenshot('og');
-    if (!shot) return null;
-    return uploadOgPreview({
-      fetchImpl: opts.fetchImpl,
-      roomId: latestView.roomId,
-      reconnectToken: token,
-      bytes: shot.jpegBytes,
-      policy: capturePolicy,
-      isHost: true,
-      listed: latestView.listed,
-      hasPassword: latestView.hasPassword,
-    });
   };
 
   const maybeUploadListedOg = (): void => {
-    if (disposed || !latestView || latestView.state !== 'playing' || !latestView.listed || latestView.hasPassword) {
+    if (disposed || ogUploadInFlight || !canUploadOgForView(latestView, opts.getSlot?.(), capturePolicy.allowed()))
       return;
-    }
-    if (!capturePolicy.allowed() || opts.getSlot?.() !== latestView.matchHostSlot) return;
-    const now = Date.now();
-    if (now - lastOgUploadMs < OG_PREVIEW_INTERVAL_MS) return;
-    lastOgUploadMs = now;
+    if (lastOgUploadMs !== null && Date.now() - lastOgUploadMs < OG_PREVIEW_INTERVAL_MS) return;
     void uploadOgPreviewFrame();
   };
 
@@ -420,13 +407,14 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     if (disposed) return;
     const prevState = latestView?.state;
     latestView = view;
-    if (view.state !== 'playing') lastOgUploadMs = 0;
+    if (view.state !== 'playing') [lastOgUploadMs, ogUploadInFlight, ogUploadGen] = [null, false, ogUploadGen + 1];
     capturePolicy.setMatch(view.state === 'playing' ? `${view.roomId}-${view.attemptId}` : null);
     romSession.syncRoomView(view);
-    const roomConsent = opts.getRoomConsentState
-      ? opts.getRoomConsentState(view)
-      : { allPlayersConsented: false, anyContributorWithdrawn: false };
-    consent.setRoomConsentState(roomConsent);
+    consent.setRoomConsentState(
+      opts.getRoomConsentState
+        ? opts.getRoomConsentState(view)
+        : { allPlayersConsented: false, anyContributorWithdrawn: false },
+    );
     if (view.state === 'playing' && prevState !== 'playing') maybeUploadListedOg();
   };
 
@@ -434,9 +422,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     if (disposed) return;
     const frameChanged = stats.frame !== lastFrame;
     lastFrame = stats.frame;
-    if (frameChanged && opts.isPlaying?.()) {
-      diagnostics.checkFreeze(opts.getLocalInput?.() ?? ZERO_INPUT);
-    }
+    if (frameChanged && opts.isPlaying?.()) diagnostics.checkFreeze(opts.getLocalInput?.() ?? ZERO_INPUT);
     maybeUploadListedOg();
   };
 
@@ -452,8 +438,8 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     setHostRom: (rom) => romSession.setHostRom(rom),
     onTransportConnected: () => romSession.onTransportConnected(),
     deferUntilConsented: (key: string, resume: () => void): boolean => (disposed ? false : consent.defer(key, resume)),
-    onTrainingConsentChoice: (choice: TrainingConsentChoice): void => {
-      if (!disposed) consent.applyChoice(choice);
+    onTrainingConsentChoice: (c: TrainingConsentChoice): void => {
+      if (!disposed) consent.applyChoice(c);
     },
     syncRoomView,
     syncStats,
@@ -461,7 +447,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     uploadOgPreviewFrame,
     dispose(): void {
       if (disposed) return;
-      disposed = true;
+      [disposed, ogUploadInFlight, ogUploadGen] = [true, false, ogUploadGen + 1];
       for (const off of detach.splice(0)) off();
       remapWizard.dispose();
       settingsPanel?.dispose();

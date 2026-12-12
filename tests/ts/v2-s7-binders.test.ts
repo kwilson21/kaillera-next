@@ -346,4 +346,57 @@ describe('Stage 7 s7-binders unified controller', () => {
     handle.dispose();
     sb.dispose();
   });
+
+  it('enforces #737 OG upload gate on both og and non-og screenshots and retries when captureWorkerFrame returns null', async () => {
+    const h = makeHarness();
+    let [slot, workerCall, useSlow] = [0, 0, false];
+    const [puts, shots, jpeg] = [Array.of<string>(), Array.of<string>(), new Uint8Array([255, 216, 255, 217])];
+    let next: { readonly frame: number; readonly bytes: Uint8Array } | null = { frame: 10, bytes: jpeg };
+    const slow: Array<(v: typeof next) => void> = [];
+    const wait = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+    const a = { doc: h.doc, shellBinder: h.shellBinder, getReconnectToken: () => 't' };
+    const b = { localStorage: h.storage, sessionStorage: h.storage, storageEventTarget: null, storage: h.storage };
+    const d = { gamepadManager: h.gamepadManager, getSlot: () => slot, isPlaying: () => true };
+    const f1: typeof fetch = async (u, i) => ((i?.method ?? 'G') === 'PUT' && puts.push(String(u)), new Response(null));
+    const cwf = () => (++workerCall, useSlow ? new Promise<typeof next>((r) => slow.push(r)) : Promise.resolve(next));
+    const e1 = { location: { hostname: 'localhost', search: '' }, fetchImpl: f1, captureWorkerFrame: cwf };
+    const e2 = { onScreenshot: (s: { reason: string }) => shots.push(s.reason) };
+    const handle = mountSlice7Binders({ ...a, ...b, ...d, ...e1, ...e2 });
+    const pl = (o: Partial<RoomView>): Partial<RoomView> => ({ state: 'playing', ...o });
+    const go = (o: Partial<RoomView>) => handle.syncRoomView(makeView(o));
+    const goPlay = (o: Partial<RoomView>) => void [go({ state: 'lobby' }), go(pl(o))];
+    const b0 = [pl({ captureAllowed: false }), pl({ listed: false }), pl({ hasPassword: true })];
+    const blk = [...b0, pl({ matchHostSlot: 0, roomOwnerId: 'p0' }), { state: 'lobby' as const }];
+    for (let i = 0; i < blk.length; i += 1) {
+      const before = ((slot = i === 3 ? 1 : 0), go(blk[i]!), workerCall);
+      assert.ok((await handle.uploadOgPreviewFrame()) === null && workerCall === before);
+      handle.diagnostics.captureDesyncScreenshot(10);
+      await wait(5);
+    }
+    const tick = async (f?: number) => (f !== undefined && handle.syncStats({ frame: f }), await wait());
+    assert.equal(puts.length, 0);
+    [slot, workerCall, next] = [0, 0, null];
+    go(pl({}));
+    await tick();
+    assert.ok(workerCall === 1 && puts.length === 0);
+    next = { frame: 20, bytes: jpeg };
+    handle.diagnostics.captureDesyncScreenshot(20);
+    await tick();
+    assert.equal(puts.length, 1);
+    await tick(30);
+    assert.deepEqual([workerCall, puts.length], [3, 2]);
+    await tick(60);
+    assert.equal(workerCall, 3);
+    useSlow = true;
+    goPlay({ attemptId: 2 });
+    assert.ok(workerCall === 4 && (await handle.uploadOgPreviewFrame()) === null && workerCall === 4);
+    slow.shift()?.({ frame: 90, bytes: jpeg });
+    await tick();
+    assert.equal(puts.length, 3);
+    [useSlow, slot] = [false, 1];
+    goPlay({ attemptId: 3, matchHostSlot: null, roomOwnerId: 'p1' });
+    await tick();
+    assert.ok(puts.length === 4 && shots.includes('desync'));
+    handle.dispose();
+  });
 });

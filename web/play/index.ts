@@ -171,10 +171,7 @@ export async function mountPlayV2Dom(
       s7BindersRef?.onTransportConnected();
       viewModel?.setStatusMessage(`Connected to ${provider} SFU on P${slot + 1}.`);
     },
-    onError: (msg) => {
-      streamingRuntime?.handleTransportState('disconnected');
-      connectGuards.handleSfuError(msg);
-    },
+    onError: (msg) => void [streamingRuntime?.handleTransportState('disconnected'), connectGuards.handleSfuError(msg)],
   });
   const wsClient = new RoomWsClient({
     url: wsUrl,
@@ -355,6 +352,7 @@ export async function mountPlayV2Dom(
     getFrame: () => lastStatsFrame,
     isPlaying,
     sampleRenderHash: () => liveEmulator?.sampleRenderHash?.() ?? 0,
+    captureWorkerFrame: () => liveEmulator?.captureFrame?.() ?? Promise.resolve(null),
     getLocalInput: () => liveEmulator?.getLastLocalInput?.() ?? null,
     hasOwnRom: () => liveEmulator?.hasMatchingRom?.(controller.getLatestView()?.romSha256) ?? false,
     transfers,

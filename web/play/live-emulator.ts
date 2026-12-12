@@ -75,6 +75,7 @@ export interface LiveEmulatorHandle {
   installSharedRom(rom: { readonly sha256: string; readonly name: string; readonly bytes: Uint8Array }): Promise<void>;
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
   sampleRenderHash?(): Promise<number>;
+  captureFrame?(): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
   dispose(): void;
 }
 
@@ -86,10 +87,7 @@ const isRoomHost = (view: RoomView | null, localSlot: number | null): boolean =>
   return (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
 };
 
-/**
- * Connects the stage `<canvas>`, ROM drop/library, keyboard/gamepad/touch controls, the generation-tagged
- * WebGL2 WASM Worker (`CoreHost`, fresh Worker + canvas per boot) and the live SFU transport.
- */
+/** Connects stage `<canvas>`, ROM loader/library, controls, generation-tagged WebGL2 Worker, and SFU transport. */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
   const dom = queryLiveEmulatorDom(doc);
@@ -166,13 +164,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       }
       case 'local-input': {
+        const { attemptId, slot, startFrame, ackFrame, frames } = msg;
         const p = encodeInputPacket({
           version: WIRE_VERSION,
-          attemptId: msg.attemptId,
-          slot: msg.slot,
-          startFrame: msg.startFrame,
-          ackFrame: msg.ackFrame,
-          frames: msg.frames,
+          attemptId,
+          slot,
+          startFrame,
+          ackFrame,
+          frames,
           resyncGen,
         });
         if (msg.targetSlot !== undefined) transport.sendInputs(p, msg.targetSlot);
@@ -193,7 +192,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         sync.sendSealTail(msg.attemptId, msg.departedSlot, msg.sealFrame, msg.inputs);
         break;
       case 'stalled': {
-        // Non-fatal: the status line lives in the (hidden) ROM overlay, so also show it in the toolbar readout.
         const text = `Waiting for ${slotLabels(msg.waitingSlots)}… (${Math.floor(msg.elapsedMs / 1000)}s)`;
         if (perfReadout) perfReadout.textContent = text;
         onStatus(text);
@@ -263,7 +261,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
 
-  // Everything attached to the page's own DOM is detached again by `dispose()` (the page outlives the emulator).
   let disposed = false;
   const detach: Array<() => void> = [];
   const listen = (target: EventTarget, type: string, handler: (ev: Event) => void): void => {
@@ -432,7 +429,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     return streamAudioClone;
   };
 
-  // The lobby preview (attempt 0) hides the overlay on `ready`, and Start Game lives in it: keep a way back.
   const onToggleRoom = (): void => {
     if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
     const nextOverlayVisible = Boolean(romOverlay.hidden);
@@ -485,11 +481,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         : host.queryFrontier(departedSlot);
     },
     sampleRenderHash: (): Promise<number> => (disposed ? Promise.resolve(0) : host.sampleRenderHash()),
+    captureFrame: () => (disposed ? Promise.resolve(null) : host.captureFrame()),
     dispose(): void {
       disposed = true;
       for (const off of detach.splice(0)) off();
       unsubInputs();
-      // `session` disposes before `audio` so an in-flight boot cannot recreate the audio graph.
       for (const d of [stallRecovery, resync, sync, controls, romLoader, session]) d?.dispose();
       if (streamAudioClone && typeof streamAudioClone.stop === 'function') streamAudioClone.stop();
       [streamAudioClone, streamAudioSource] = [null, null];

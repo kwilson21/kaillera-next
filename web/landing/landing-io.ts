@@ -176,12 +176,12 @@ export async function createRoom(
       ? {
           roomName: 'Open room',
           mode: 'rollback',
-          listed: false,
+          listed: true,
           hasPassword: false,
-          captureAllowed: false,
+          captureAllowed: true,
           sfuProvider: sfu,
         }
-      : { roomName: 'Open room', mode: 'rollback', listed: false, hasPassword: false, captureAllowed: false };
+      : { roomName: 'Open room', mode: 'rollback', listed: true, hasPassword: false, captureAllowed: true };
   const answer = await fetchJson(
     fetchImpl,
     `${api}/api/v2/rooms`,
