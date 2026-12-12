@@ -3,12 +3,13 @@ import type { SqlValue } from '../do/do-schema.ts';
 import type { FeedbackSubmission, SiteRouteDeps } from './site-routes.ts';
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const STATS_SINCE_KEY = 'matches_since_ms';
 
-function readNumericCount(row: Record<string, string | number | null | Uint8Array> | undefined): number | null {
+function readIntCol(row: Record<string, SqlValue> | undefined, col: string): number | null {
   if (!row) return null;
-  const raw = row['cnt'];
+  const raw = row[col];
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
-  if (typeof raw === 'string' && /^\d+$/.test(raw)) return Number.parseInt(raw, 10);
+  if (typeof raw === 'string' && /^-?\d+$/.test(raw)) return Number.parseInt(raw, 10);
   return null;
 }
 
@@ -18,6 +19,35 @@ function parseSqliteUtcMs(value: SqlValue | undefined): number | null {
   const iso = value.includes('T') || value.endsWith('Z') ? value : `${value.replace(' ', 'T')}Z`;
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function readEarliestSessionMs(db: D1DatabaseLike): Promise<number | null> {
+  try {
+    const res = await db.prepare('SELECT MIN(datetime(created_at)) AS earliest FROM session_logs').all();
+    return parseSqliteUtcMs(res.results[0]?.['earliest']);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveStatsSinceMs(db: D1DatabaseLike, now: number): Promise<number | null> {
+  try {
+    const existing = await db.prepare('SELECT value_ms FROM v2_stats_meta WHERE key = ?').bind(STATS_SINCE_KEY).all();
+    const storedMs = readIntCol(existing.results[0], 'value_ms');
+    if (storedMs !== null) return storedMs;
+
+    const earliestMs = await readEarliestSessionMs(db);
+    const candidateMs = earliestMs !== null ? Math.min(earliestMs, now) : now;
+    await db
+      .prepare('INSERT OR IGNORE INTO v2_stats_meta (key, value_ms) VALUES (?, ?)')
+      .bind(STATS_SINCE_KEY, candidateMs)
+      .run();
+    const reread = await db.prepare('SELECT value_ms FROM v2_stats_meta WHERE key = ?').bind(STATS_SINCE_KEY).all();
+    return readIntCol(reread.results[0], 'value_ms') ?? candidateMs;
+  } catch {
+    // Graceful fallback if v2_stats_meta is not migrated yet.
+    return readEarliestSessionMs(db);
+  }
 }
 
 /**
@@ -55,8 +85,8 @@ export function createD1FeedbackSink(db: D1DatabaseLike): NonNullable<SiteRouteD
 
 /**
  * D1-backed `SiteRouteDeps['statsProvider']` computing `matches_this_week` over a UTC 7-day window.
- * Matches v1 `server/src/stats.py` semantics: returns `{ matches_this_week: null }` until 7 days of
- * `session_logs` history exist or if D1/table is unavailable.
+ * Matches v1 `server/src/stats.py` semantics using a persistent `v2_stats_meta` recording-start
+ * marker (`matches_since_ms`) so 7-day maturity survives `session_logs` retention pruning.
  */
 export function createD1StatsProvider(
   db: D1DatabaseLike,
@@ -65,9 +95,8 @@ export function createD1StatsProvider(
   return async () => {
     try {
       const now = nowMs();
-      const firstRes = await db.prepare('SELECT MIN(datetime(created_at)) AS earliest FROM session_logs').all();
-      const earliestMs = parseSqliteUtcMs(firstRes.results[0]?.['earliest']);
-      if (earliestMs === null || now - earliestMs < WEEK_MS) {
+      const sinceMs = await resolveStatsSinceMs(db, now);
+      if (sinceMs === null || now - sinceMs < WEEK_MS) {
         return { matches_this_week: null };
       }
       const cutoffSec = Math.floor((now - WEEK_MS) / 1000);
@@ -77,7 +106,7 @@ export function createD1StatsProvider(
         )
         .bind(cutoffSec)
         .all();
-      return { matches_this_week: readNumericCount(results[0]) };
+      return { matches_this_week: readIntCol(results[0], 'cnt') };
     } catch {
       return { matches_this_week: null };
     }

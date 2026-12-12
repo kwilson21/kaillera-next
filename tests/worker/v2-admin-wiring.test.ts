@@ -136,7 +136,7 @@ describe('v2 /admin worker wiring and D1 adapters', () => {
     }
   });
 
-  it('computes matches_this_week with 7-day maturity semantics and handles missing tables', async () => {
+  it('computes matches_this_week with persistent v2_stats_meta marker surviving retention pruning', async () => {
     const emptySqlite = new DatabaseSync(':memory:');
     try {
       const missingProvider = createD1StatsProvider(wrapSqliteAsD1(emptySqlite));
@@ -145,24 +145,41 @@ describe('v2 /admin worker wiring and D1 adapters', () => {
       emptySqlite.close();
     }
 
+    // 1. Cold start with empty session_logs persists v2_stats_meta marker (<7d -> null, >=7d -> 0).
+    const coldDb = openMigratedDb();
+    try {
+      let clockMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+      const coldProvider = createD1StatsProvider(wrapSqliteAsD1(coldDb), () => clockMs);
+      assert.deepEqual(await coldProvider(), { matches_this_week: null });
+      const marker = coldDb.prepare("SELECT value_ms FROM v2_stats_meta WHERE key = 'matches_since_ms'").get();
+      assert.equal(marker?.value_ms, Date.UTC(2026, 11, 1, 12, 0, 0));
+
+      clockMs += 6 * 86_400_000;
+      assert.deepEqual(await coldProvider(), { matches_this_week: null });
+      clockMs += 1 * 86_400_000;
+      assert.deepEqual(await coldProvider(), { matches_this_week: 0 });
+    } finally {
+      coldDb.close();
+    }
+
+    // 2. Existing >7d history seeds v2_stats_meta marker, which survives pruning all >7d session_logs rows.
     const sqlite = openMigratedDb();
     try {
-      const d1 = wrapSqliteAsD1(sqlite);
       const nowMs = Date.UTC(2026, 11, 12, 12, 0, 0);
-      const provider = createD1StatsProvider(d1, () => nowMs);
-      assert.deepEqual(await provider(), { matches_this_week: null });
-
+      const provider = createD1StatsProvider(wrapSqliteAsD1(sqlite), () => nowMs);
       const ins = sqlite.prepare(
         'INSERT INTO session_logs (id, match_id, room, slot, player_name, mode, summary, log_data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
       const iso = (daysAgo: number) =>
         new Date(nowMs - daysAgo * 86_400_000).toISOString().replace('T', ' ').slice(0, 19);
       ins.run(1, 'm-young', 'R1', 0, 'A', 'rollback', '{}', '[]', iso(3), iso(3));
-      assert.deepEqual(await provider(), { matches_this_week: null });
-
       ins.run(2, 'm-old', 'R1', 0, 'A', 'rollback', '{}', '[]', iso(10), iso(10));
       ins.run(3, 'm-young', 'R1', 1, 'B', 'rollback', '{}', '[]', iso(2), iso(2));
       ins.run(4, 'm-recent', 'R2', 0, 'C', 'rollback', '{}', '[]', iso(1), iso(1));
+      assert.deepEqual(await provider(), { matches_this_week: 2 });
+
+      // Retention prunes the >7d session_logs row: v2_stats_meta keeps exact matches_this_week=2.
+      sqlite.prepare("DELETE FROM session_logs WHERE match_id = 'm-old'").run();
       assert.deepEqual(await provider(), { matches_this_week: 2 });
     } finally {
       sqlite.close();

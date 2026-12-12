@@ -125,10 +125,22 @@ export const v2Feedback = sqliteTable(
 export type V2FeedbackRow = typeof v2Feedback.$inferSelect;
 export type NewV2FeedbackRow = typeof v2Feedback.$inferInsert;
 
+export const v2StatsMeta = sqliteTable('v2_stats_meta', {
+  key: text('key').primaryKey(),
+  valueMs: integer('value_ms').notNull(),
+  updatedAt: text('updated_at')
+    .notNull()
+    .default(sql`(datetime('now'))`),
+});
+
+export type V2StatsMetaRow = typeof v2StatsMeta.$inferSelect;
+export type NewV2StatsMetaRow = typeof v2StatsMeta.$inferInsert;
+
 export const v2Schema = {
   coreBuilds,
   krecArtifacts,
   r2DeleteQueue,
   ogPreviews,
   v2Feedback,
+  v2StatsMeta,
 } as const;
