@@ -5,7 +5,13 @@ import type { IceServerConfig, SfuMediaSenderLike, SfuMediaTrackLike, SfuRemoteS
 
 export { DEFAULT_LOW_WATER_BYTES };
 
-export const CfNewSessionResponseSchema = z.object({ sessionId: z.string().min(1) }).strict();
+export const CfSessionDescriptionSchema = z
+  .object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1) })
+  .strict();
+
+export const CfNewSessionResponseSchema = z
+  .object({ sessionId: z.string().min(1), sessionDescription: CfSessionDescriptionSchema.optional() })
+  .strict();
 
 export const CfDataChannelAllocationSchema = z
   .object({
@@ -18,10 +24,6 @@ export const CfDataChannelAllocationSchema = z
 
 export const CfNewDataChannelsResponseSchema = z
   .object({ dataChannels: z.array(CfDataChannelAllocationSchema).min(2) })
-  .strict();
-
-export const CfSessionDescriptionSchema = z
-  .object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1) })
   .strict();
 
 export const CfEstablishResponseSchema = z.object({ sessionDescription: CfSessionDescriptionSchema }).strict();

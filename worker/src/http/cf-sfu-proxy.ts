@@ -88,6 +88,10 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
     }
     const sessionId = extractCfSessionId(subpath);
     const bodyText = await readBody();
+    const trimmedBody = bodyText.trim();
+    if (isSpectator && isNewSession && trimmedBody.length > 0 && trimmedBody !== '{}') {
+      return Response.json({ error: 'Spectators cannot submit an SDP offer on session creation' }, { status: 403 });
+    }
     let remoteSessionIds: readonly string[] | undefined;
     if (cleanSubpath.endsWith('/datachannels/new')) {
       const remoteCheck = extractRemoteCfSessionIds(bodyText);

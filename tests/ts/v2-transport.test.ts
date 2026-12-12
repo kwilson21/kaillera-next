@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { ClientWsMessageSchema, type RoomView } from '../../shared/protocol/room-schemas.ts';
 import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
+import { createRoomSfuConnector, mountPlayTransport } from '../../web/play/transport-runtime.ts';
+import { DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
 import {
   CfRealtimeAdapter,
   type MinimalDataChannel,
@@ -378,7 +380,7 @@ describe('RoomWsClient (1012 reconnect + HMAC token + monotonic roomVersion)', (
 });
 
 describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () => {
-  it('negotiates 3-step Realtime DataChannels via HTTP API and routes binary inputs', async () => {
+  it('negotiates 2-step Realtime DataChannels via HTTP API and routes binary inputs', async () => {
     const channels = new Map<string, MinimalDataChannel>();
     const channelInits = new Map<
       string,
@@ -421,11 +423,21 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
     const adapter = new CfRealtimeAdapter({
       localSlot: 1,
       createPeerConnection: () => mockPc,
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         fetchUrls.push(url);
         if (url.endsWith('/sessions/new')) {
-          return new Response(JSON.stringify({ sessionId: 'cf-sess-99' }), { status: 200 });
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          assert.equal(body.sessionDescription?.type, 'offer');
+          assert.equal(body.sessionDescription?.sdp, 'v=0-local-offer');
+          assert.ok(channels.has('_bootstrap'), 'must create _bootstrap DC before offer');
+          return new Response(
+            JSON.stringify({
+              sessionId: 'cf-sess-99',
+              sessionDescription: { type: 'answer', sdp: 'v=0-remote-answer' },
+            }),
+            { status: 200 },
+          );
         }
         if (url.endsWith('/sessions/cf-sess-99/datachannels/new')) {
           return new Response(
@@ -434,14 +446,6 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
                 { location: 'local', dataChannelName: 'inputs', id: 10 },
                 { location: 'local', dataChannelName: 'control', id: 11 },
               ],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith('/sessions/cf-sess-99/datachannels/establish')) {
-          return new Response(
-            JSON.stringify({
-              sessionDescription: { type: 'answer', sdp: 'v=0-remote-answer' },
             }),
             { status: 200 },
           );
@@ -464,7 +468,6 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
     assert.deepEqual(fetchUrls, [
       'https://rtc.live.cloudflare.com/v1/apps/demo/sessions/new',
       'https://rtc.live.cloudflare.com/v1/apps/demo/sessions/cf-sess-99/datachannels/new',
-      'https://rtc.live.cloudflare.com/v1/apps/demo/sessions/cf-sess-99/datachannels/establish',
     ]);
     assert.deepEqual(channelInits.get('inputs'), { negotiated: true, id: 10, ordered: false });
     assert.deepEqual(channelInits.get('control'), { negotiated: true, id: 11, ordered: true });
@@ -480,5 +483,208 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
     channels.get('inputs')?.onmessage?.({ data: new Uint8Array([0, 9, 8, 7]) });
     assert.deepEqual(received, [{ slot: 0, len: 3 }]);
     adapter.close();
+  });
+
+  it('rejects player sessions/new missing SDP answer', async () => {
+    const mockPc: MinimalPeerConnection = {
+      createDataChannel(label) {
+        return {
+          label,
+          readyState: 'open',
+          bufferedAmount: 0,
+          binaryType: 'arraybuffer',
+          onopen: null,
+          onclose: null,
+          onmessage: null,
+          send() {},
+          close() {},
+        };
+      },
+      async createOffer() {
+        return { type: 'offer', sdp: 'v=0-offer' };
+      },
+      async setLocalDescription() {},
+      async setRemoteDescription() {},
+      close() {},
+    };
+    const adapter = new CfRealtimeAdapter({
+      localSlot: 0,
+      createPeerConnection: () => mockPc,
+      fetchImpl: async () => new Response(JSON.stringify({ sessionId: 'cf-no-ans' }), { status: 200 }),
+    });
+    await assert.rejects(
+      () =>
+        adapter.connect({
+          provider: 'cloudflare-realtime',
+          endpointUrl: 'https://edge.test/api/v2/sfu/cf',
+          sessionId: 'pending',
+          token: 'tok',
+          role: 'player',
+          expiresAtMs: Date.now() + 60_000,
+        }),
+      /omitted SDP answer/,
+    );
+  });
+
+  it('watcher role uses empty sessions/new and skips DataChannels', async () => {
+    const seenCalls: Array<{ url: string; body: unknown }> = [];
+    const createdChannels: string[] = [];
+    const mockPc: MinimalPeerConnection = {
+      createDataChannel(label) {
+        createdChannels.push(label);
+        return {
+          label,
+          readyState: 'open',
+          bufferedAmount: 0,
+          binaryType: 'arraybuffer',
+          onopen: null,
+          onclose: null,
+          onmessage: null,
+          send() {},
+          close() {},
+        };
+      },
+      async createOffer() {
+        return { type: 'offer', sdp: 'v=0' };
+      },
+      async setLocalDescription() {},
+      async setRemoteDescription() {},
+      close() {},
+    };
+    const adapter = new CfRealtimeAdapter({
+      localSlot: 0,
+      createPeerConnection: () => mockPc,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        seenCalls.push({ url, body: init?.body ?? null });
+        if (url.endsWith('/sessions/new')) return Response.json({ sessionId: 'cf-spec-1' });
+        return new Response('forbidden for watcher', { status: 403 });
+      },
+    });
+    await adapter.connect({
+      provider: 'cloudflare-realtime',
+      endpointUrl: 'https://edge.test/api/v2/sfu/cf',
+      sessionId: 'pending',
+      token: 'spec-tok',
+      role: 'watcher',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    await adapter.syncRemotePeers([{ slot: 0, sessionId: 'cf-host-1' }]);
+    assert.equal(adapter.getState(), 'connected');
+    assert.deepEqual(seenCalls, [{ url: 'https://edge.test/api/v2/sfu/cf/sessions/new', body: null }]);
+    assert.deepEqual(createdChannels, []);
+    adapter.close();
+  });
+
+  it('createRoomSfuConnector rewrites endpointUrl to /api/v2/sfu/cf for both players and spectators', async () => {
+    const origLocation = globalThis.location;
+    Object.defineProperty(globalThis, 'location', {
+      value: { origin: 'https://v2.example.test' },
+      configurable: true,
+    });
+    try {
+      const makeConnector = async (role: 'player' | 'spectator', token: string) => {
+        let capturedEndpoint = '';
+        let capturedToken = '';
+        const transport = new DeferredSfuTransport();
+        const playTransport = mountPlayTransport({
+          sfu: transport,
+          fetchImpl: async () => new Response('{}', { status: 200 }),
+          roomId: 'TEST01',
+          localPid: role === 'player' ? 'p1' : 'spec1',
+          getReconnectToken: () => (role === 'player' ? token : null),
+        });
+        let connected = false;
+        const connector = createRoomSfuConnector({
+          roomId: 'TEST01',
+          pid: role === 'player' ? 'p1' : 'spec1',
+          role,
+          sfuProvider: 'cloudflare-realtime',
+          fetchImpl: async () =>
+            Response.json({
+              provider: 'cloudflare-realtime',
+              roomId: 'TEST01',
+              attemptId: 1,
+              slot: role === 'player' ? 0 : 0,
+              canPublishMedia: role === 'player',
+              canSendInputs: role === 'player',
+              endpointUrl: 'https://rtc.live.cloudflare.com/v1/apps/raw',
+              token,
+            }),
+          transport,
+          playTransport,
+          getReconnectToken: () => (role === 'player' ? token : null),
+          createTransport: async (_provider, slot) => ({
+            provider: 'cloudflare-realtime',
+            localSlot: slot,
+            connect: async (creds) => {
+              capturedEndpoint = creds.endpointUrl;
+              capturedToken = creds.token;
+            },
+            disconnect() {},
+            getState: () => 'connected',
+            getActivePath: () => 'sfu',
+            getRttMs: () => 10,
+            sendInputs() {},
+            sendControl() {},
+            onInputs: () => () => {},
+            onControl: () => () => {},
+            switchPath() {},
+            close() {},
+            getDiagnostics: () => ({
+              provider: 'cloudflare-realtime',
+              state: 'connected',
+              sessionId: 's',
+              inputsChannelOpen: false,
+              controlChannelOpen: false,
+              bytesSent: 0,
+              bytesReceived: 0,
+            }),
+          }),
+          onConnected: () => {
+            connected = true;
+          },
+          onError: (msg) => {
+            throw new Error(msg);
+          },
+        });
+        connector(makeRoomView(1));
+        for (let i = 0; i < 40 && !connected; i += 1) await new Promise((r) => setTimeout(r, 2));
+        playTransport.dispose();
+        transport.close();
+        return { connected, capturedEndpoint, capturedToken };
+      };
+
+      const origAddEv = globalThis.addEventListener;
+      const origRemoveEv = globalThis.removeEventListener;
+      const evTarget = new EventTarget();
+      Object.defineProperty(globalThis, 'addEventListener', {
+        value: evTarget.addEventListener.bind(evTarget),
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, 'removeEventListener', {
+        value: evTarget.removeEventListener.bind(evTarget),
+        configurable: true,
+      });
+      try {
+        const playerRes = await makeConnector('player', 'player-reconnect-tok');
+        const specRes = await makeConnector('spectator', 'spectator-sfu-tok');
+        assert.deepEqual(playerRes, {
+          connected: true,
+          capturedEndpoint: 'https://v2.example.test/api/v2/sfu/cf',
+          capturedToken: 'player-reconnect-tok',
+        });
+        assert.deepEqual(specRes, {
+          connected: true,
+          capturedEndpoint: 'https://v2.example.test/api/v2/sfu/cf',
+          capturedToken: 'spectator-sfu-tok',
+        });
+      } finally {
+        Object.defineProperty(globalThis, 'addEventListener', { value: origAddEv, configurable: true });
+        Object.defineProperty(globalThis, 'removeEventListener', { value: origRemoveEv, configurable: true });
+      }
+    } finally {
+      Object.defineProperty(globalThis, 'location', { value: origLocation, configurable: true });
+    }
   });
 });

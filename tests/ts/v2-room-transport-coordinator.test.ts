@@ -1218,16 +1218,15 @@ describe('RoomTransportCoordinator early-signal & initiator-first recovery (PRRT
       localSlot: 0,
       fetchImpl: async () => {
         step += 1;
-        if (step === 1) return Response.json({ sessionId: 'cf-sess-0' });
-        if (step === 2) {
-          return Response.json({
-            dataChannels: [
-              { location: 'local', dataChannelName: 'inputs', id: 1 },
-              { location: 'local', dataChannelName: 'control', id: 2 },
-            ],
-          });
+        if (step === 1) {
+          return Response.json({ sessionId: 'cf-sess-0', sessionDescription: { type: 'answer', sdp: 'v=0' } });
         }
-        return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0' } });
+        return Response.json({
+          dataChannels: [
+            { location: 'local', dataChannelName: 'inputs', id: 1 },
+            { location: 'local', dataChannelName: 'control', id: 2 },
+          ],
+        });
       },
       createPeerConnection: () => ({
         createDataChannel: (label) => makeFakeDc(label),

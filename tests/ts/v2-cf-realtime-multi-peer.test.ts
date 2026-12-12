@@ -69,9 +69,9 @@ function makeCfFetch(
   let idSeq = 20;
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.endsWith('/sessions/new')) return Response.json({ sessionId });
-    if (url.endsWith('/datachannels/establish'))
-      return Response.json({ sessionDescription: { type: 'answer', sdp: 'v=0-ans' } });
+    if (url.endsWith('/sessions/new')) {
+      return Response.json({ sessionId, sessionDescription: { type: 'answer', sdp: 'v=0-ans' } });
+    }
     const reqSchema = z.object({
       dataChannels: z.array(
         z.object({

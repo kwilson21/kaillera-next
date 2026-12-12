@@ -278,6 +278,7 @@ test('DeferredSfuTransport times out hanging attachAndConnect and closes late-re
   assert.equal(transport2.isConnected(), false);
 
   let createPcCount = 0;
+  let pcClosed = 0;
   let capturedSignal: AbortSignal | null | undefined;
   let resolveSessionFetch!: (r: Response) => void;
   const cf = new CfRealtimeAdapter({
@@ -294,15 +295,34 @@ test('DeferredSfuTransport times out hanging attachAndConnect and closes late-re
     },
     createPeerConnection: () => {
       createPcCount += 1;
-      throw new Error('must-not-create-pc');
+      return {
+        createDataChannel: (label) => ({
+          label,
+          readyState: 'open',
+          bufferedAmount: 0,
+          binaryType: 'arraybuffer',
+          onopen: null,
+          onclose: null,
+          onmessage: null,
+          send() {},
+          close() {},
+        }),
+        createOffer: async () => ({ type: 'offer' as const, sdp: 'v=0-offer' }),
+        setLocalDescription: async () => {},
+        setRemoteDescription: async () => {},
+        close() {
+          pcClosed += 1;
+        },
+      };
     },
   });
   const transport3 = new DeferredSfuTransport();
   await assert.rejects(() => transport3.attachAndConnect(1, CREDS, async () => cf, 25), /timed out after 25ms/);
   assert.equal(capturedSignal?.aborted, true);
-  resolveSessionFetch(Response.json({ sessionId: 'cf-late' }));
+  resolveSessionFetch(Response.json({ sessionId: 'cf-late', sessionDescription: { type: 'answer', sdp: 'v=0-ans' } }));
   await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual([createPcCount, cf.getState()], [0, 'closed']);
+  assert.deepEqual([createPcCount, cf.getState()], [1, 'closed']);
+  assert.ok(pcClosed >= 1);
 });
 
 test('createRoomConnectGuards arms host-return grace watchdog, cancels on reconnect/dispose, and recovers WS/SFU errors', () => {
