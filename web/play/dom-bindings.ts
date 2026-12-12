@@ -155,3 +155,32 @@ export function queryPlayUiDom(doc: Document): PlayUiDomElements | null {
     },
   };
 }
+
+export function queryLiveEmulatorDom(doc: Document) {
+  const byId = (id: string) => doc.getElementById(id);
+  const asInput = (id: string) => {
+    const e = byId(id);
+    return typeof HTMLInputElement !== 'undefined' && e instanceof HTMLInputElement ? e : null;
+  };
+  const asSelect = (id: string) => {
+    const e = byId(id);
+    return typeof HTMLSelectElement !== 'undefined' && e instanceof HTMLSelectElement ? e : null;
+  };
+  const rawStart = byId(PLAY_IDS.startBtn);
+  return {
+    startMatchBtn: typeof HTMLButtonElement !== 'undefined' && rawStart instanceof HTMLButtonElement ? rawStart : null,
+    volSlider: asInput(PLAY_IDS.audioVolume),
+    delayAuto: asInput(PLAY_IDS.delayAuto),
+    optNeural: asInput(PLAY_IDS.optNeuralPrediction),
+    modeSelect: asSelect(PLAY_IDS.modeSelect),
+    delaySelect: asSelect(PLAY_IDS.delaySelect),
+    perfReadout: byId(PLAY_IDS.perfReadout),
+    romOverlay: byId(PLAY_IDS.overlay),
+    gameScreen: byId(PLAY_IDS.game),
+    toolbar: byId(PLAY_IDS.toolbar),
+    hostControls: byId(PLAY_IDS.hostControls),
+    roomBtn: byId(PLAY_IDS.roomBtn),
+    delayEffective: byId(PLAY_IDS.delayEffective),
+    predictorSetting: byId(PLAY_IDS.inputPredictorSetting),
+  };
+}

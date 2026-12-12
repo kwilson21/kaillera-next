@@ -447,6 +447,28 @@ describe('Issue #719 RomSharingSession end-to-end', () => {
       hostSession.onTransportConnected();
       assert.equal(sentHost.length, 1);
 
+      // 5. Issue #723: when matchHostSlot !== roomOwnerId seat, isHostForView agrees with resolveHostSlot
+      const mismatchView: RoomView = { ...makeView(6), matchHostSlot: 0, roomOwnerId: 'p1' };
+      const ownerGuestDom = makeDoc();
+      const ownerGuestSent: ControlMessage[] = [];
+      const ownerGuestSession = mountRomSharingSession({
+        doc: ownerGuestDom.doc,
+        transfers: guestTransfers,
+        controlPort: {
+          sendControl: (m) => void ownerGuestSent.push(m),
+          onControl: () => noop,
+          isConnected: () => true,
+        },
+        getSlot: () => 1,
+      });
+      ownerGuestSession.syncRoomView(mismatchView);
+      ownerGuestSession.setHostRom({ sha256, name: 'smash.z64', bytes });
+      assert.equal(ownerGuestDom.map.get(PLAY_IDS.optRomSharing)?.disabled, true);
+      ownerGuestDom.map.get(PLAY_IDS.optRomSharing)!.checked = true;
+      ownerGuestDom.map.get(PLAY_IDS.optRomSharing)!.dispatchEvent(new Event('change'));
+      assert.equal(ownerGuestSent.length, 0);
+
+      ownerGuestSession.dispose();
       hostSession.dispose();
       guestSession.dispose();
     } finally {

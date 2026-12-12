@@ -1,8 +1,8 @@
 import '../../shared/zod-jitless.ts';
-import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
+import { createBrowserGamepadEnv, createGamepadManager } from '../input/gamepad-manager.ts';
 import { createInputSab } from '../input/input-sab.ts';
-import { DeferredSfuTransport, DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
+import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import type { ControlTransferManager } from '../transport/control-transfer-manager.ts';
 import type { RoomTransportCoordinator } from '../transport/room-transport-coordinator.ts';
 import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
@@ -22,11 +22,11 @@ import { mountPlaySiteChrome, mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { mountSlice7Binders, type Slice7BindersHandle } from './s7-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
-import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
+import { fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, startShellWait, type ShellWaitId } from './shell-waits.ts';
 import { createBrowserViewerTarget, mountStreamingRuntime, type StreamingRuntimeHandle } from './streaming-runtime.ts';
-import { mountPlayTransport } from './transport-runtime.ts';
+import { createRoomSfuConnector, mountPlayTransport } from './transport-runtime.ts';
 import { mountVgpRuntime, type VgpRuntimeHandle } from './vgp-runtime.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
 
@@ -59,12 +59,9 @@ export async function createSfuTransport(
   localSlot: number,
   onRemoteSyncError?: (message: string) => void,
 ): Promise<SfuTransportAdapter> {
-  if (provider === 'livekit') {
-    const mod = await import('../transport/livekit-adapter.ts');
-    return new mod.LiveKitAdapter({ localSlot });
-  }
-  const mod = await import('../transport/cf-realtime-adapter.ts');
-  return new mod.CfRealtimeAdapter({ localSlot, onRemoteSyncError });
+  if (provider === 'livekit')
+    return new (await import('../transport/livekit-adapter.ts')).LiveKitAdapter({ localSlot });
+  return new (await import('../transport/cf-realtime-adapter.ts')).CfRealtimeAdapter({ localSlot, onRemoteSyncError });
 }
 
 export interface MountedPlayApp {
@@ -124,8 +121,6 @@ export async function mountPlayV2Dom(
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
 
   let audioMuted = false;
-  let connectedSlot: number | null = null;
-  let lastSfuAttempt: { readonly slot: number; readonly atMs: number } | null = null;
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let viewModel: PlayUiViewModel | null = null;
   let controllerRef: PlaySessionController | null = null;
@@ -149,9 +144,8 @@ export async function mountPlayV2Dom(
   });
 
   const enterFatalError = (message: string): void => {
-    [connectGuards, vgpRuntime, streamingRuntime, liveEmulator, s7BindersRef, playTransport].forEach((d) =>
-      d?.dispose(),
-    );
+    for (const d of [connectGuards, vgpRuntime, streamingRuntime, liveEmulator, s7BindersRef, playTransport])
+      d?.dispose();
     vgpRuntime = null;
     streamingRuntime = null;
     liveEmulator = null;
@@ -160,53 +154,26 @@ export async function mountPlayV2Dom(
     s6BindersRef?.showFatalError(message);
   };
 
-  const ensureSfuConnected = (view: RoomView): void => {
-    const mySeat = view.seats.find((s) => s.pid === launch.pid);
-    const assignedSlot = mySeat ? mySeat.slot : launch.role === 'spectator' ? 0 : null;
-    if (assignedSlot === null || assignedSlot === connectedSlot) return;
-
-    const reconnectToken = wsClientRef?.getReconnectToken() ?? null;
-    if (mySeat && !reconnectToken) return; // wait for the RoomDO `joined` reply carrying the HMAC reconnectToken
-    const now = Date.now();
-    if (lastSfuAttempt && lastSfuAttempt.slot === assignedSlot && now - lastSfuAttempt.atMs < 2_000) return;
-    lastSfuAttempt = { slot: assignedSlot, atMs: now };
-    connectedSlot = assignedSlot;
-    void (async () => {
-      try {
-        const baseCred = {
-          roomId: launch.roomId,
-          provider: launch.sfuProvider,
-          timeoutMs: DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS,
-        };
-        const rawCreds = await fetchSfuCredentials(
-          fetchImpl,
-          mySeat && reconnectToken ? { ...baseCred, reconnectToken } : { ...baseCred, spectatorPid: launch.pid },
-        );
-        playTransport.turnIce.noteInitialIceServers(view.attemptId, rawCreds.iceServers, rawCreds.iceServersTtlSec);
-        const creds =
-          rawCreds.provider === 'cloudflare-realtime' && reconnectToken
-            ? { ...rawCreds, endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`, token: reconnectToken }
-            : rawCreds;
-        const connected = await transport.attachAndConnect(
-          assignedSlot,
-          creds,
-          (provider, slot) =>
-            playTransport.track(createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg))),
-          DEFAULT_SFU_ATTACH_TIMEOUT_MS,
-        );
-        if (connected) {
-          playTransport.onSfuConnected(creds);
-          streamingRuntime?.handleTransportState('connected');
-          viewModel?.setStatusMessage(`Connected to ${creds.provider} SFU on P${assignedSlot + 1}.`);
-        }
-      } catch (err) {
-        connectedSlot = null;
-        streamingRuntime?.handleTransportState('disconnected');
-        const msg = err instanceof Error ? err.message : 'SFU connect failed';
-        connectGuards.handleSfuError(msg);
-      }
-    })();
-  };
+  const ensureSfuConnected = createRoomSfuConnector({
+    roomId: launch.roomId,
+    pid: launch.pid,
+    role: launch.role,
+    sfuProvider: launch.sfuProvider,
+    fetchImpl,
+    transport,
+    playTransport,
+    getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
+    createTransport: (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
+    onConnected: (slot, provider) => {
+      streamingRuntime?.handleTransportState('connected');
+      s7BindersRef?.onTransportConnected();
+      viewModel?.setStatusMessage(`Connected to ${provider} SFU on P${slot + 1}.`);
+    },
+    onError: (msg) => {
+      streamingRuntime?.handleTransportState('disconnected');
+      connectGuards.handleSfuError(msg);
+    },
+  });
 
   const wsClient = new RoomWsClient({
     url: wsUrl,
@@ -291,10 +258,7 @@ export async function mountPlayV2Dom(
       void matchSaveStore
         .load({ roomId: meta.roomId, romSha256: meta.romSha256, coreBuildId: meta.coreBuildId })
         .then((record) => {
-          if (!record) {
-            viewModel?.setStatusMessage('Saved match expired before restore.');
-            return;
-          }
+          if (!record) return void viewModel?.setStatusMessage('Saved match expired before restore.');
           audioRing.flush();
           lastSnapshot = { frame: record.meta.frame, bytes: record.snapshotBytes };
           opts.onRestoredSnapshot?.(record);
@@ -348,13 +312,19 @@ export async function mountPlayV2Dom(
     sfuProvider: launch.sfuProvider,
     getPeerRttMs: (slot) => coordinator.getRttMs(slot),
     onLeaveRoom: () => viewModel?.leaveRoom(),
-    onTrainingConsentChoice: (choice) => s7BindersRef?.onTrainingConsentChoice(choice),
+    onTrainingConsentChoice: (c) => s7BindersRef?.onTrainingConsentChoice(c),
   });
   s6BindersRef = s6Binders;
+  const gamepadManager = createGamepadManager(
+    createBrowserGamepadEnv({
+      getRomHash: () => controllerRef?.getLatestView()?.romSha256 ?? launch.romSha256 ?? null,
+    }),
+  );
   const s7Binders = mountSlice7Binders({
     doc,
     getShellBinder: () => shellBinder,
     fetchImpl,
+    gamepadManager,
     getRoomId: () => launch.roomId,
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
     getCanvas: () => hostCanvas,
@@ -362,12 +332,22 @@ export async function mountPlayV2Dom(
     getFrame: () => lastStatsFrame,
     isPlaying: () => shellBinder?.getState().screen === 'playing',
     sampleRenderHash: () => liveEmulator?.sampleRenderHash?.() ?? 0,
+    getLocalInput: () => liveEmulator?.getLastLocalInput?.() ?? null,
+    hasOwnRom: () => liveEmulator?.hasMatchingRom?.(controller.getLatestView()?.romSha256) ?? false,
     transfers,
+    controlPort: coordinator,
+    onKeyMapChanged: (km) => liveEmulator?.reloadBindings?.(km),
+    onRemapActiveChange: (paused) => liveEmulator?.setRemapPaused?.(paused),
+    onRomReceived: (rom) => void liveEmulator?.installSharedRom?.(rom),
     onToast: (msg) => noticesBinder.showToast(msg, 'info'),
   });
   s7BindersRef = s7Binders;
-  const getTouchSink = () => liveEmulator?.getTouchSink?.();
-  vgpRuntime = mountVgpRuntime({ doc, inputSab, storage: opts.storage, getTouchSink });
+  vgpRuntime = mountVgpRuntime({
+    doc,
+    inputSab,
+    storage: opts.storage,
+    getTouchSink: () => liveEmulator?.getTouchSink?.(),
+  });
   shellBinder = createShellBinder({
     doc,
     localPid: launch.pid,
@@ -434,9 +414,11 @@ export async function mountPlayV2Dom(
       roomId: launch.roomId,
       soloRequested,
       storage: opts.storage ?? undefined,
+      gamepadManager,
       fetchImpl: opts.fetchImpl,
-      deferStartMatch: (resume) => {
-        if (!s7Binders.deferUntilConsented('start-match', resume)) resume();
+      onRomLoaded: (rec) => s7Binders.setHostRom({ sha256: rec.sha256, name: rec.name, bytes: rec.bytes }),
+      deferStartMatch: (r) => {
+        if (!s7Binders.deferUntilConsented('start-match', r)) r();
       },
       onStatus: (msg) => viewModel?.setStatusMessage(msg),
       onCanvasReplaced: (c) =>
@@ -446,9 +428,9 @@ export async function mountPlayV2Dom(
       onShellEvent: (event) => shellBinder?.dispatch(event),
       onOwnRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
       onPreviewToggle: (open) => shellBinder?.setPreviewOverlayOpen(open),
-      onBootRejected: (attemptId) => {
+      onBootRejected: (id) => {
         recoverShellWait(shellBinder, 'core-worker-boot-ready');
-        shellBinder?.noteBootRejected(attemptId);
+        shellBinder?.noteBootRejected(id);
       },
       onBootRetry: () => shellBinder?.noteBootRetry?.(controller.getLatestView()),
       onReturnToLobby: () => {
@@ -456,16 +438,20 @@ export async function mountPlayV2Dom(
         const view = controller.getLatestView();
         shellBinder?.noteBootRejected(view?.attemptId ?? null);
         const slot = controller.getLocalSlot();
-        const isHost =
-          view !== null && slot !== null && (view.matchHostSlot === slot || view.seats[slot]?.pid === view.roomOwnerId);
-        if (isHost && view.state === 'playing' && view.attemptId > 0) controller.endAttempt(view.attemptId);
+        if (
+          view &&
+          slot !== null &&
+          (view.matchHostSlot === slot || view.seats[slot]?.pid === view.roomOwnerId) &&
+          view.state === 'playing' &&
+          view.attemptId > 0
+        )
+          controller.endAttempt(view.attemptId);
       },
       onRomLoadTimeout: () => {
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
       startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
-      onStats: (stats) =>
-        void [(lastStatsFrame = stats.frame), s6BindersRef?.syncStats(stats), s7Binders.syncStats(stats)],
+      onStats: (s) => void [(lastStatsFrame = s.frame), s6BindersRef?.syncStats(s), s7Binders.syncStats(s)],
     });
   }
 
@@ -488,9 +474,10 @@ export async function mountPlayV2Dom(
       unsubUiBanners();
       unbindDom();
       slice3Binders.dispose();
-      for (const d of [connectGuards, playTransport, playSiteChrome, hostSettingsBinder]) d?.dispose();
-      for (const d of [s7Binders, s6Binders, shellBinder, noticesBinder]) d?.dispose();
-      for (const d of [liveEmulator, streamingRuntime, vgpRuntime, viewportBinder]) d?.dispose();
+      for (const d of [connectGuards, playTransport, playSiteChrome, hostSettingsBinder, s7Binders, s6Binders])
+        d?.dispose();
+      for (const d of [shellBinder, noticesBinder, liveEmulator, streamingRuntime, vgpRuntime, viewportBinder])
+        d?.dispose();
       controller.close();
     },
   };

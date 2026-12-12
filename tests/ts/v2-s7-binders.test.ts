@@ -160,6 +160,8 @@ describe('Stage 7 s7-binders unified controller', () => {
     let remapStarted = 0;
     let slot = 0;
     let playing = false;
+    let localBtns = 1;
+    const remapStates: boolean[] = [];
     const f = () => F;
     const nl = () => N;
     const p = {
@@ -199,6 +201,8 @@ describe('Stage 7 s7-binders unified controller', () => {
       getReconnectToken: () => 'reconn-s7',
       getRoomConsentState: (v) => ({ allPlayersConsented: v.captureAllowed, anyContributorWithdrawn: false }),
       sampleRenderHash: () => 0xfeedface,
+      getLocalInput: () => ({ buttons: localBtns, lx: 0, ly: 0, cx: 0, cy: 0 }),
+      onRemapActiveChange: (a) => remapStates.push(a),
       onStartRemap: () => void (remapStarted += 1),
       onSharingToggle: (en) => actions.push(`share:${en}`),
       onRomAccept: () => actions.push('rom-accept'),
@@ -240,15 +244,33 @@ describe('Stage 7 s7-binders unified controller', () => {
     assert.ok(h.shellEvents.some((e) => e.type === 'CLOSE_OVERLAY'));
     h.map.get(PLAY_IDS.toolbarRemap)?.dispatchEvent(new Event('click'));
     assert.equal(handle.getSettingsPanel()?.isOpen(), false);
+    assert.equal(handle.remapWizard.isActive(), true);
+    assert.equal(h.map.get(PLAY_IDS.remapWizard)?.hidden, false);
+    handle.remapWizard.cancel();
     assert.equal(remapStarted, 1);
+    assert.deepEqual(remapStates.slice(-2), [true, false]);
 
-    // 3. Diagnostics (#702 fallback + syncStats checkFreeze/RENDER-STALL + OG eligibility gate)
+    // 3. Diagnostics (#702 + lobby matchId=null #719 + live getLocalInput #719 + RENDER-STALL + OG gate)
+    const optDiag = h.map.get(PLAY_IDS.optDiagnosticImages)!;
+    optDiag.checked = false;
+    optDiag.dispatchEvent(new Event('change'));
+    optDiag.checked = true;
+    optDiag.dispatchEvent(new Event('change'));
     assert.equal(handle.diagnostics.captureCanvasHash(), 0xfeedface);
     playing = true;
     handle.syncRoomView(makeView({ state: 'playing' }));
+    assert.equal(handle.capturePolicy.allowed(), true);
+    handle.getSettingsPanel()?.startQuickSetup();
+    assert.equal(h.map.get(PLAY_IDS.ingameRemap)?.hidden, false);
+    handle.remapWizard.cancel();
     handle.syncStats({ frame: 360, fps: 60, rollbacks: 0 });
+    localBtns = 2;
     handle.syncStats({ frame: 540, fps: 60, rollbacks: 0 });
     await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      logs.some((l) => l.startsWith('INPUT-DEAD')),
+      false,
+    );
     assert.ok(logs.some((l) => l.startsWith('RENDER-STALL')));
     assert.equal(shots.filter((s) => s === 'og').length, 1);
     assert.ok(fetchCalls.some((c) => c.url === '/api/v2/rooms/RM07/frame' && c.method === 'PUT'));
@@ -266,6 +288,7 @@ describe('Stage 7 s7-binders unified controller', () => {
     handle.syncRoomView(makeView({ roomOwnerId: null, matchHostSlot: null }));
     assert.equal(h.map.get(PLAY_IDS.optRomSharing)?.disabled, true);
     slot = 0;
+    handle.onTransportConnected();
     const optShare = h.map.get(PLAY_IDS.optRomSharing)!;
     optShare.checked = true;
     optShare.dispatchEvent(new Event('change'));

@@ -822,3 +822,74 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     handle.dispose();
   }
 });
+
+test('deferStartMatch recomputes occupancy delay inside launch() and installSharedRom loads P2P ROM (#719)', async () => {
+  if (!mountLiveEmulator) throw new Error('live-emulator bundle was not built');
+  const startBtn = Object.assign(new FakeButton(), { disabled: true });
+  const delayAuto = Object.assign(new FakeInput(), { checked: true });
+  const modeSelect = Object.assign(new FakeSelect(), { value: 'rollback' });
+  const byId = new Map<string, FakeEl>([
+    [PLAY_IDS.startBtn, startBtn],
+    [PLAY_IDS.delayAuto, delayAuto],
+    [PLAY_IDS.modeSelect, modeSelect],
+  ]);
+  const doc = Object.assign(Object.create(null), {
+    activeElement: null,
+    getElementById: (id: string) => byId.get(id) ?? null,
+    createElement: () => new FakeEl(),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  const baseView = roomView('lobby', 0);
+  let currentView: RoomView = {
+    ...baseView,
+    seats: baseView.seats.map((s) => (s.slot === 1 ? { ...s, pid: null, connected: false } : s)),
+  };
+  const resumeCalls: Array<() => void> = [];
+  const started: Array<Parameters<PlaySessionController['startAttempt']>[0]> = [];
+  const handle = mountLiveEmulator({
+    doc,
+    stage: Object.create(null),
+    inputSab: Object.create(null),
+    audioSab: Object.create(null),
+    controller: Object.assign(Object.create(null), {
+      getLocalSlot: () => 0,
+      getLatestView: () => currentView,
+      handleDesyncNotice() {},
+      startAttempt: (o: Parameters<PlaySessionController['startAttempt']>[0]) => (started.push(o), true),
+    }),
+    transport: Object.assign(Object.create(null), {
+      onInputs: () => () => {},
+      onControl: () => () => {},
+      sendControl() {},
+      sendInputs() {},
+      getMeasuredRttMs: () => 40,
+    }),
+    roomId: 'R',
+    soloRequested: false,
+    deferStartMatch: (resume) => {
+      resumeCalls.push(resume);
+    },
+    onStatus: () => {},
+  });
+  try {
+    handle.applyRoomView(currentView);
+    assert.equal(handle.hasMatchingRom?.('a'.repeat(64)), false);
+    await handle.installSharedRom({ sha256: 'a'.repeat(64), name: 'shared.z64', bytes: new Uint8Array(64) });
+    assert.equal(handle.hasRom(), true);
+    assert.equal(handle.hasMatchingRom?.('a'.repeat(64)), true);
+    assert.equal(handle.hasMatchingRom?.('b'.repeat(64)), false);
+    assert.equal(handle.hasMatchingRom?.(null), true);
+    assert.equal(startBtn.disabled, false);
+    startBtn.click();
+    assert.equal(resumeCalls.length, 1);
+    assert.equal(started.length, 0);
+    // Player 2 joins while training consent dialog is open -> delay must recompute from 0 -> >= 1.
+    handle.applyRoomView((currentView = baseView));
+    resumeCalls[0]!();
+    assert.equal(started.length, 1);
+    assert.ok(started[0]!.delay >= 1, `expected recomputed multiplayer delay >= 1, got ${started[0]!.delay}`);
+  } finally {
+    handle.dispose();
+  }
+});

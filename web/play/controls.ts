@@ -1,6 +1,9 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { createSafeGamepadStorage, type GamepadManager, type GamepadStorageLike } from '../input/gamepad-manager.ts';
 import { InputSabWriter } from '../input/input-sab.ts';
+import { loadSavedWizardKeyMap, resolveEventKeyCode } from '../input/remap-step.ts';
 import { createKeyboardInputTracker, DEFAULT_V2_KEYMAP, isMappedGameCode } from './keyboard-input.ts';
+import { PLAY_IDS } from './play-ids.ts';
 
 /**
  * Libretro N64 Joypad bit positions matching `kn_write_controller` (`core/kn_host.c:421-426`):
@@ -41,6 +44,12 @@ export interface GamepadLike {
 
 export interface LiveInputOptions {
   readonly getGamepads?: (() => readonly (GamepadLike | null | undefined)[]) | undefined;
+  readonly gamepadManager?:
+    | Pick<GamepadManager, 'start' | 'stop' | 'setPlayerSlot' | 'readGamepad' | 'nativeGetGamepads'>
+    | undefined;
+  readonly storage?: Pick<GamepadStorageLike, 'getItem'> | undefined;
+  readonly getLocalSlot?: (() => number | null) | undefined;
+  readonly keyMap?: Readonly<Record<string, number>> | undefined;
 }
 
 function scaleAxis(raw: number): number {
@@ -85,13 +94,15 @@ export interface LiveInputBinding {
   setTouchStick(lx: number, ly: number): void;
   setTouchCStick(cx: number, cy: number): void;
   clearTouchLatches(): void;
+  reloadBindings(nextKeyMap?: Readonly<Record<string, number>> | null): void;
+  setRemapPaused(paused: boolean): void;
   dispose(): void;
 }
 
 /**
  * Binds keyboard (`createKeyboardInputTracker`), Gamepad API, and optional touch buttons to `InputSabWriter` (D12).
- * Suppresses game keys while typing or when a `<dialog open>` or visible `[role="dialog"]` is open, and clears held &
- * latched state on `blur` or hidden `visibilitychange`.
+ * Suppresses game keys while typing, remapping, or when a `<dialog open>` or visible `[role="dialog"]` is open, and clears
+ * held & latched state on `blur` or hidden `visibilitychange`.
  */
 export function bindLiveInputControls(
   inputSab: SharedArrayBuffer,
@@ -99,12 +110,19 @@ export function bindLiveInputControls(
   opts: LiveInputOptions = {},
 ): LiveInputBinding {
   const writer = new InputSabWriter(inputSab);
-  const tracker = createKeyboardInputTracker(DEFAULT_V2_KEYMAP);
+  const storage = opts.storage ?? createSafeGamepadStorage();
+  const resolveInitialMap = (explicit?: Readonly<Record<string, number>> | null): Readonly<Record<string, number>> => {
+    if (explicit && Object.keys(explicit).length > 0) return explicit;
+    return loadSavedWizardKeyMap(storage) ?? DEFAULT_V2_KEYMAP;
+  };
+  let activeKeyMap: Readonly<Record<string, number>> = resolveInitialMap(opts.keyMap);
+  let tracker = createKeyboardInputTracker(activeKeyMap);
   let touchButtons = 0;
   let touchLx = 0;
   let touchLy = 0;
   let touchCx = 0;
   let touchCy = 0;
+  let remapPaused = false;
   let rafId: number | null = null;
 
   const isTypingTarget = (evTarget: EventTarget | null): boolean => {
@@ -124,7 +142,15 @@ export function bindLiveInputControls(
     const el = target.querySelector?.(DIALOG_OPEN_SELECTOR) ?? null;
     return el !== null && isDialogElementShown(el);
   };
-  const isSuppressed = (evTarget: EventTarget | null): boolean => isTypingTarget(evTarget) || isDialogOpen();
+  const isSuppressed = (evTarget: EventTarget | null): boolean =>
+    remapPaused || isTypingTarget(evTarget) || isDialogOpen();
+
+  const resolveToken = (ev: KeyboardEvent): string | null => {
+    if (ev.code && isMappedGameCode(ev.code, activeKeyMap)) return ev.code;
+    const kc = resolveEventKeyCode(ev);
+    if (kc > 0 && isMappedGameCode(String(kc), activeKeyMap)) return String(kc);
+    return null;
+  };
 
   const computeAndPublish = (): void => {
     const kb = tracker.handleFocusState({
@@ -133,19 +159,22 @@ export function bindLiveInputControls(
       suppressed: isSuppressed(target.activeElement ?? null),
     });
 
-    let buttons = touchButtons | kb.buttons;
-    let lx = kb.lx !== 0 ? kb.lx : touchLx;
-    let ly = kb.ly !== 0 ? kb.ly : touchLy;
-    let cx = kb.cx !== 0 ? kb.cx : touchCx;
-    let cy = kb.cy !== 0 ? kb.cy : touchCy;
+    let buttons = remapPaused ? 0 : touchButtons | kb.buttons;
+    let lx = remapPaused ? 0 : kb.lx !== 0 ? kb.lx : touchLx;
+    let ly = remapPaused ? 0 : kb.ly !== 0 ? kb.ly : touchLy;
+    let cx = remapPaused ? 0 : kb.cx !== 0 ? kb.cx : touchCx;
+    let cy = remapPaused ? 0 : kb.cy !== 0 ? kb.cy : touchCy;
 
-    const pad = readFirstGamepad(opts.getGamepads);
-    if (pad) {
-      buttons |= pad.buttons;
-      if (pad.lx !== 0) lx = pad.lx;
-      if (pad.ly !== 0) ly = pad.ly;
-      if (pad.cx !== 0) cx = pad.cx;
-      if (pad.cy !== 0) cy = pad.cy;
+    if (!remapPaused) {
+      const slot = Math.max(0, opts.getLocalSlot?.() ?? 0);
+      const pad = opts.gamepadManager ? opts.gamepadManager.readGamepad(slot) : readFirstGamepad(opts.getGamepads);
+      if (pad) {
+        buttons |= pad.buttons;
+        if (pad.lx !== 0) lx = pad.lx;
+        if (pad.ly !== 0) ly = pad.ly;
+        if (pad.cx !== 0) cx = pad.cx;
+        if (pad.cy !== 0) cy = pad.cy;
+      }
     }
 
     writer.publish({ buttons, lx, ly, cx, cy });
@@ -166,15 +195,17 @@ export function bindLiveInputControls(
 
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (isSuppressed(ev.target)) return;
-    if (!isMappedGameCode(ev.code)) return;
+    const token = resolveToken(ev);
+    if (!token) return;
     ev.preventDefault();
-    tracker.keyDown(ev.code);
+    tracker.keyDown(token);
     computeAndPublish();
   };
 
   const onKeyUp = (ev: KeyboardEvent): void => {
-    tracker.keyUp(ev.code);
-    if (isMappedGameCode(ev.code)) {
+    const token = resolveToken(ev);
+    if (token) {
+      tracker.keyUp(token);
       computeAndPublish();
     }
   };
@@ -197,26 +228,31 @@ export function bindLiveInputControls(
     rafId = globalThis.requestAnimationFrame(pollLoop);
   };
 
+  opts.gamepadManager?.start({ playerSlot: Math.max(0, opts.getLocalSlot?.() ?? 0) });
+  const detachTouch: Array<() => void> = [];
   target.addEventListener('keydown', onKeyDown);
   target.addEventListener('keyup', onKeyUp);
   target.addEventListener('visibilitychange', onVisibilityChange);
-  globalThis.addEventListener('blur', onBlur);
+  if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('blur', onBlur);
   if (typeof globalThis.requestAnimationFrame === 'function') {
     rafId = globalThis.requestAnimationFrame(pollLoop);
   }
 
-  return {
+  const binding: LiveInputBinding = {
     setTouchButton(mask: number, pressed: boolean): void {
+      if (remapPaused) return;
       if (pressed) touchButtons |= mask;
       else touchButtons &= ~mask;
       computeAndPublish();
     },
     setTouchStick(lx: number, ly: number): void {
+      if (remapPaused) return;
       touchLx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(lx)));
       touchLy = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(ly)));
       computeAndPublish();
     },
     setTouchCStick(cx: number, cy: number): void {
+      if (remapPaused) return;
       touchCx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cx)));
       touchCy = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cy)));
       computeAndPublish();
@@ -225,16 +261,62 @@ export function bindLiveInputControls(
       resetTouchState();
       computeAndPublish();
     },
+    reloadBindings(nextKeyMap?: Readonly<Record<string, number>> | null): void {
+      tracker.handleBlur();
+      activeKeyMap = resolveInitialMap(nextKeyMap);
+      tracker = createKeyboardInputTracker(activeKeyMap);
+      computeAndPublish();
+    },
+    setRemapPaused(paused: boolean): void {
+      remapPaused = paused;
+      if (paused) {
+        tracker.handleBlur();
+        clearTouchAndSab();
+      }
+    },
     dispose(): void {
       if (rafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
         globalThis.cancelAnimationFrame(rafId);
       }
+      opts.gamepadManager?.stop();
+      for (const off of detachTouch.splice(0)) off();
       target.removeEventListener('keydown', onKeyDown);
       target.removeEventListener('keyup', onKeyUp);
       target.removeEventListener('visibilitychange', onVisibilityChange);
-      globalThis.removeEventListener('blur', onBlur);
+      if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('blur', onBlur);
       tracker.handleBlur();
       clearTouchAndSab();
     },
   };
+  if (typeof target.getElementById === 'function') {
+    wireLiveTouchControls(
+      target,
+      (el, type, fn) => {
+        el.addEventListener(type, fn);
+        detachTouch.push(() => el.removeEventListener(type, fn));
+      },
+      binding,
+    );
+  }
+  return binding;
+}
+
+export function wireLiveTouchControls(
+  doc: Document,
+  listen: (target: EventTarget, type: string, handler: (ev: Event) => void) => void,
+  controls: Pick<LiveInputBinding, 'setTouchButton'>,
+): void {
+  const btns = [
+    [PLAY_IDS.touchA, N64_BTN_A],
+    [PLAY_IDS.touchB, N64_BTN_B],
+    [PLAY_IDS.touchZ, N64_BTN_Z],
+    [PLAY_IDS.touchStart, N64_BTN_START],
+  ] as const;
+  for (const [id, mask] of btns) {
+    const el = doc.getElementById(id);
+    if (!el) continue;
+    const up = (ev: Event): void => void [ev.preventDefault(), controls.setTouchButton(mask, false)];
+    listen(el, 'pointerdown', (ev) => void [ev.preventDefault(), controls.setTouchButton(mask, true)]);
+    for (const evt of ['pointerup', 'pointercancel', 'pointerleave']) listen(el, evt, up);
+  }
 }

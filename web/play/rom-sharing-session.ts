@@ -78,10 +78,8 @@ export function mountRomSharingSession(opts: RomSharingSessionOptions): RomShari
   };
 
   const isHostForView = (view: RoomView | null): boolean => {
-    if (!view) return false;
     const slot = opts.getSlot?.() ?? -1;
-    const mySeat = slot >= 0 ? view.seats[slot] : undefined;
-    return view.matchHostSlot === slot || (mySeat?.pid != null && mySeat.pid === view.roomOwnerId);
+    return slot >= 0 && slot === resolveHostSlot(view);
   };
 
   let romCoordinator: RomTransferCoordinator | null = null;

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createGamepadManager, type GamepadStorageLike } from '../../web/input/gamepad-manager.ts';
 import { createInputSab, InputSabReader } from '../../web/input/input-sab.ts';
+import { KEYBOARD_MAP_KEY } from '../../web/input/remap-step.ts';
 import {
   bindLiveInputControls,
   N64_BTN_A,
@@ -393,6 +395,57 @@ test('controls suppresses mapped game keys when role="dialog" is visible and all
     assert.equal(env.emitKey('keydown', 'ArrowRight').preventDefaultCount, 1);
     assert.equal(reader.consumeForward().buttons, N64_BTN_DRIGHT);
     env.emitKey('keyup', 'ArrowRight');
+  } finally {
+    binding.dispose();
+    env.restore();
+  }
+});
+
+test('controls loads saved keymap, polls GamepadManager, supports reloadBindings and setRemapPaused (#719)', () => {
+  const env = createFakeDomEnv();
+  const sab = createInputSab();
+  const reader = new InputSabReader(sab);
+  const store = new Map<string, string>([
+    [KEYBOARD_MAP_KEY, JSON.stringify({ 32: 0 })],
+    ['gamepad-profile:pad-1', JSON.stringify({ name: 'Custom', buttons: { 2: N64_BTN_Z }, axes: {}, axisButtons: {} })],
+  ]);
+  const storage: GamepadStorageLike = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => void store.set(k, v),
+    removeItem: (k) => void store.delete(k),
+  };
+  const noop = () => {};
+  const pad = {
+    id: 'pad-1',
+    mapping: 'standard',
+    connected: true,
+    buttons: [{ pressed: false }, { pressed: false }, { pressed: true }],
+    axes: [0, 0],
+  };
+  const gamepadManager = createGamepadManager({
+    getGamepads: () => [pad],
+    storage,
+    getRomHash: () => null,
+    now: () => 0,
+    listen: noop,
+    unlisten: noop,
+    every: () => noop,
+    warn: noop,
+  });
+  const binding = bindLiveInputControls(sab, env.doc, { storage, gamepadManager, getLocalSlot: () => 0 });
+  try {
+    env.emitKey('keydown', 'Space');
+    assert.equal(reader.readLatest().buttons & (N64_BTN_A | N64_BTN_Z), N64_BTN_A | N64_BTN_Z);
+    binding.setRemapPaused(true);
+    assert.equal(reader.readLatest().buttons, 0);
+    env.emitKey('keydown', 'Space');
+    assert.equal(reader.readLatest().buttons, 0);
+    binding.setRemapPaused(false);
+    binding.reloadBindings({ 80: 1 });
+    env.emitKey('keydown', 'Space');
+    assert.equal(reader.readLatest().buttons & N64_BTN_A, 0);
+    env.emitKey('keydown', 'KeyP');
+    assert.equal(reader.readLatest().buttons & N64_BTN_B, N64_BTN_B);
   } finally {
     binding.dispose();
     env.restore();
