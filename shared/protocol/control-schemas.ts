@@ -193,6 +193,35 @@ export const ControlRtcSignalSchema = z
 
 export type ControlRtcSignal = z.infer<typeof ControlRtcSignalSchema>;
 
+export const ControlRomOfferSchema = z
+  .object({
+    type: z.literal('rom-offer'),
+    attemptId: AttemptIdSchema,
+    sharingEnabled: z.boolean(),
+    romSha256: Sha256HexSchema.nullable(),
+    size: z
+      .number()
+      .int()
+      .min(0)
+      .max(128 * 1024 * 1024),
+    name: z.string().max(128).optional(),
+  })
+  .strict();
+
+export const ControlRomRequestSchema = z
+  .object({
+    type: z.literal('rom-request'),
+    attemptId: AttemptIdSchema,
+    transferId: z.string().min(1).max(64),
+    romSha256: Sha256HexSchema,
+    offset: z
+      .number()
+      .int()
+      .min(0)
+      .max(128 * 1024 * 1024),
+  })
+  .strict();
+
 export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlHelloSchema,
   ControlGapAskSchema,
@@ -208,6 +237,8 @@ export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlResyncReadySchema,
   ControlResyncResumeSchema,
   ControlRtcSignalSchema,
+  ControlRomOfferSchema,
+  ControlRomRequestSchema,
 ]);
 
 export type ControlMessage = z.infer<typeof ControlMessageSchema>;

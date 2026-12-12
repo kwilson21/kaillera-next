@@ -12,7 +12,8 @@ test('D12 Input SAB latches brief button taps until forward consume and clears o
   writer.publish({ buttons: 0x8000, lx: 60, ly: -40, cx: 0, cy: 0 });
   writer.publish({ buttons: 0x0000, lx: 60, ly: -40, cx: 0, cy: 0 });
 
-  // First forward consume must STILL observe latched A press
+  // First forward consume must STILL observe latched A press (after non-destructive readLatest)
+  assert.deepEqual(reader.readLatest(), { buttons: 0x8000, lx: 60, ly: -40, cx: 0, cy: 0 });
   const f1 = reader.consumeForward();
   assert.equal(f1.buttons, 0x8000);
   assert.equal(f1.lx, 60);
