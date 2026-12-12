@@ -245,6 +245,7 @@ export function loadPersistedRoomState(
   domain.state = asRoomState(meta.state);
   domain.attemptSlots = parseNullableSlotArray(meta.attempt_slots_json);
   domain.lastActivityMs = updatedAtMs;
+  if (domain.state === 'lobby' && domain.attemptId > 0) domain.markAttemptEnded(domain.attemptId);
 
   if (tableExists(sql, 'room_seats')) {
     const seatRows = sql
