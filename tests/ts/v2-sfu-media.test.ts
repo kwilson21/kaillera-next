@@ -56,7 +56,8 @@ function mkHarness(opts?: HarnessOpts) {
   const txs: TxRec[] = [];
   const remoteDescs: Array<{ readonly type: 'offer' | 'answer'; readonly sdp: string }> = [];
   const calls: Array<{ method: string; path: string; body: string }> = [];
-  let [onOffer, tracksN]: [(() => void) | null, number] = [null, 0];
+  const order: string[] = [];
+  let [onOffer, tracksN, pcClosed]: [(() => void) | null, number, boolean] = [null, 0, false];
   let sig: 'stable' | 'have-local-offer' | 'have-remote-offer' = 'stable';
   const reqSig = (want: typeof sig, msg: string) => {
     if (sig !== want) throw Object.assign(new Error(`${msg} in ${sig}`), { name: 'InvalidStateError' });
@@ -64,7 +65,10 @@ function mkHarness(opts?: HarnessOpts) {
   const pc: MinimalPeerConnection = {
     ontrack: null,
     createDataChannel: dcStub,
-    close() {},
+    close: () => {
+      pcClosed = true;
+      order.push('pc.close');
+    },
     createOffer: async () => (
       reqSig('stable', 'createOffer'),
       { type: 'offer', sdp: 'v=0\r\nm=video 9 RTP/SAVPF 96\r\na=sendonly\r\n' }
@@ -73,7 +77,10 @@ function mkHarness(opts?: HarnessOpts) {
       reqSig('have-remote-offer', 'createAnswer'),
       {
         type: 'answer',
-        sdp: 'v=0\r\na=sendrecv \t\r\nm=video 9 RTP/SAVPF 96\r\na=sendrecv \t\r\nm=audio 9 RTP/SAVPF 111\r\n',
+        sdp:
+          txs.length > 0
+            ? `v=0\r\nm=video 9 RTP/SAVPF 96\r\na=mid:${txs[0]?.mid ?? '0'}\r\na=sendonly\r\nm=audio 9 RTP/SAVPF 111\r\na=mid:9\r\na=sendrecv\r\n`
+            : 'v=0\r\na=sendrecv \t\r\nm=video 9 RTP/SAVPF 96\r\na=sendrecv \t\r\nm=audio 9 RTP/SAVPF 111\r\n',
       }
     ),
     setLocalDescription: async (d) => {
@@ -93,7 +100,11 @@ function mkHarness(opts?: HarnessOpts) {
         mid: String(txs.length),
         stopped: false,
         replaceCalls,
-        stop: () => void (rec.stopped = true),
+        stop: () => {
+          if (pcClosed) throw Object.assign(new Error('stop on closed PC'), { name: 'InvalidStateError' });
+          rec.stopped = true;
+          order.push('tx.stop');
+        },
         sender: {
           get track() {
             return cur;
@@ -142,6 +153,7 @@ function mkHarness(opts?: HarnessOpts) {
     txs,
     remoteDescs,
     calls,
+    order,
     fetchImpl,
     getSigState: () => sig,
     setOnOffer: (fn: () => void) => void (onOffer = fn),
@@ -173,12 +185,18 @@ test('ensureRecvOnlySdp & CfRealtime publish/replaceTrack/unpublish/subscribe/De
   assert.equal(h.remoteDescs.at(-1)?.sdp, 'v=0-reneg-ans');
   await pub[0]?.sender?.replaceTrack(mkTrack('video', 'v2'));
   assert.equal(h.txs[0]?.sender.track?.id, 'v2');
+  // Shared publish + subscribe on same PC preserves active published m=0 sendonly while constraining m=9 to recvonly
+  assert.equal(await cf.subscribeRemoteMedia('cf-pub-shared', 1, ['kaillera-audio']), true);
+  const sharedPut = h.calls.filter((c) => c.method === 'PUT' && c.path.endsWith('/renegotiate')).at(-1);
+  assert.ok(sharedPut?.body.includes('a=mid:0\\r\\na=sendonly') && sharedPut.body.includes('a=mid:9\\r\\na=recvonly'));
   await cf.unpublishMediaTracks();
   assert.deepEqual(
     h.txs.map((t) => `${String(t.replaceCalls.at(-1))}:${t.stopped}`),
     ['null:true', 'null:true'],
   );
+  await cf.publishMediaTracks([mkTrack('video', 'v3')]);
   cf.disconnect();
+  assert.deepEqual(h.order.slice(-2), ['tx.stop', 'pc.close']);
 
   const hs = mkHarness();
   const deferred = new DeferredSfuTransport();
@@ -233,6 +251,16 @@ test('CfRealtimeAdapter rejects overlapping publish, cleans superseded mid-publi
     events.map((e) => `${e.slot}:${e.sessionId}:${e.track.id}`),
     ['2:pub-B:rv-B'],
   );
+  // Concurrent succeeding subscribes serialize SDP ops without InvalidStateError
+  const hser = mkHarness();
+  const aser = mkAdapter(hser);
+  await aser.connect(mkCreds());
+  const [r1, r2] = await Promise.all([
+    aser.subscribeRemoteMedia('pub-1', 1, ['kaillera-video']),
+    aser.subscribeRemoteMedia('pub-2', 2, ['kaillera-audio']),
+  ]);
+  assert.equal(r1 === false && r2 === true && hser.getSigState() === 'stable', true);
+  aser.disconnect();
   asub.disconnect();
 });
 

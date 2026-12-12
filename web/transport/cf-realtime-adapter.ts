@@ -108,9 +108,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   private hasMissingDesiredPeers(): boolean {
-    for (const [slot, sid] of this.desiredRemotePeers.entries()) {
+    for (const [slot, sid] of this.desiredRemotePeers.entries())
       if (this.remoteChannels.get(slot)?.sessionId !== sid) return true;
-    }
     return false;
   }
 
@@ -127,8 +126,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
     this.remoteChannels.clear();
     this.inFlightRemote.clear();
-    this.pc?.close();
     this.media.reset(this.pc);
+    this.pc?.close();
     [this.inputsDc, this.controlDc, this.pc] = [null, null, null];
   }
 
@@ -371,9 +370,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
     this.inputHandlers.add(handler);
-    return () => {
-      this.inputHandlers.delete(handler);
-    };
+    return () => void this.inputHandlers.delete(handler);
   }
 
   async updateIceServers(iceServers: readonly IceServerConfig[]): Promise<boolean> {
@@ -384,24 +381,27 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     } catch {
       return false;
     }
-    if (this.state !== 'connected' || !this.sessionId || !this.baseUrl || !this.authToken) return true;
+    const { pc: currentPc, baseUrl, sessionId, authToken } = this;
+    if (this.state !== 'connected' || !currentPc || !sessionId || !baseUrl || !authToken) return true;
     this.iceRestartAbort?.abort();
     const ac = new AbortController();
     this.iceRestartAbort = ac;
     const connGen = this.connectGeneration;
     const restartGen = ++this.iceRestartGen;
     try {
-      return await renegotiateIceRestart({
-        pc: this.pc,
-        fetchImpl: this.fetchImpl,
-        baseUrl: this.baseUrl,
-        sessionId: this.sessionId,
-        authToken: this.authToken,
-        timeoutMs: this.subscribeTimeoutMs,
-        signal: ac.signal,
-        isAborted: () =>
-          this.connectGeneration !== connGen || this.iceRestartGen !== restartGen || this.state !== 'connected',
-      });
+      return await this.media.withSdpLock(() =>
+        renegotiateIceRestart({
+          pc: currentPc,
+          fetchImpl: this.fetchImpl,
+          baseUrl,
+          sessionId,
+          authToken,
+          timeoutMs: this.subscribeTimeoutMs,
+          signal: ac.signal,
+          isAborted: () =>
+            this.connectGeneration !== connGen || this.iceRestartGen !== restartGen || this.state !== 'connected',
+        }),
+      );
     } catch {
       return false;
     }
@@ -427,15 +427,14 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private mediaCtx(): CfMediaRequestBase | null {
     const { pc, sessionId, baseUrl, authToken, connectGeneration: g } = this;
     if (this.state !== 'connected' || !pc || !sessionId || !baseUrl || !authToken) return null;
-    const { fetchImpl, subscribeTimeoutMs: timeoutMs, connectAbort } = this;
     return {
       pc,
-      fetchImpl,
+      fetchImpl: this.fetchImpl,
       baseUrl,
       sessionId,
       authToken,
-      timeoutMs,
-      signal: connectAbort?.signal,
+      timeoutMs: this.subscribeTimeoutMs,
+      signal: this.connectAbort?.signal,
       isAborted: () => this.isAbortedConnect(g) || this.pc !== pc,
     };
   }

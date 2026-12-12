@@ -33,13 +33,15 @@ export const CfTracksNewResponseSchema = z.object({
 });
 export const CfRenegotiateResponseSchema = z.object({ sessionDescription: CfSessionDescriptionSchema.optional() });
 
-/** Normalizes SDP so every `m=` section resolves to `a=recvonly` or `a=inactive` (`validateSpectatorRenegotiateSdp`). */
-export function ensureRecvOnlySdp(sdp: string): string {
+/** Normalizes non-published SDP `m=` sections to `a=recvonly` or `a=inactive` (`validateSpectatorRenegotiateSdp`). */
+export function ensureRecvOnlySdp(sdp: string, publishedMids?: ReadonlySet<string>): string {
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
   return sdp
     .split(/(?=^m=)/m)
     .map((sec, i) => {
       if (i === 0) return sec.replace(/^a=(sendrecv|sendonly)[ \t]*(?:\r?\n|$)/gim, '');
+      const mid = /^a=mid:([^\r\n\s]+)/im.exec(sec)?.[1];
+      if (mid && publishedMids?.has(mid)) return sec;
       const dir = /^a=inactive[ \t]*\r?$/im.test(sec) ? 'a=inactive' : 'a=recvonly';
       const s = sec.replace(/^a=(sendrecv|sendonly|recvonly|inactive)[ \t]*(?:\r?\n|$)/gim, '');
       return s.endsWith('\n') || s.endsWith('\r') ? `${s}${dir}${eol}` : `${s}${eol}${dir}`;
@@ -113,19 +115,29 @@ async function putReneg(p: CfMediaRequestBase, type: 'offer' | 'answer', sdp: st
   return await cfJson(p, 'renegotiate', 'PUT', JSON.stringify({ sessionDescription: { type, sdp } }), s);
 }
 
-async function sendLocalAnswer(p: CfMediaRequestBase, s: TimedScope, recvOnly: boolean): Promise<boolean> {
+async function sendLocalAnswer(
+  p: CfMediaRequestBase,
+  s: TimedScope,
+  recvOnly: boolean,
+  publishedMids?: ReadonlySet<string>,
+): Promise<boolean> {
   if (!p.pc.createAnswer) throw new Error('PeerConnection does not support createAnswer');
   const raw = await race(p.pc.createAnswer(), s);
   if (p.isAborted()) return false;
-  const sdp = recvOnly ? ensureRecvOnlySdp(raw.sdp ?? '') : (raw.sdp ?? '');
+  const sdp = recvOnly ? ensureRecvOnlySdp(raw.sdp ?? '', publishedMids) : (raw.sdp ?? '');
   await race(p.pc.setLocalDescription({ type: 'answer', sdp }), s);
   await putReneg(p, 'answer', sdp, s);
   return !p.isAborted();
 }
 
+export interface CfTrackedTransceiver {
+  readonly tx: MinimalRtpTransceiver;
+  readonly mid: string | null;
+}
+
 export async function publishCfMediaTracks(
   p: CfMediaRequestBase & { readonly tracks: readonly SfuMediaTrackLike[] },
-  transceiversOut?: MinimalRtpTransceiver[],
+  transceiversOut?: CfTrackedTransceiver[],
 ): Promise<readonly SfuPublishedTrack[]> {
   if (p.tracks.length === 0 || p.isAborted()) return [];
   if (!p.pc.addTransceiver) throw new Error('PeerConnection does not support addTransceiver');
@@ -172,7 +184,7 @@ export async function publishCfMediaTracks(
       }
     }
     if (isDone()) return (await stopSuperseded(), []);
-    transceiversOut?.push(...created);
+    transceiversOut?.push(...created.map((tx, i) => ({ tx, mid: parsed.tracks?.[i]?.mid ?? tx.mid ?? null })));
     return created.map((tx, i) => ({
       kind: p.tracks[i]?.kind === 'audio' ? 'audio' : 'video',
       trackName: parsed.tracks?.[i]?.trackName ?? names[i] ?? `kaillera-track-${i}`,
@@ -193,15 +205,26 @@ export async function publishCfMediaTracks(
   }
 }
 
+export interface SubscribeCfMediaHooks {
+  readonly onBindPublisher: (pub: { readonly slot: number; readonly sessionId: string } | null) => void;
+  readonly isSuperseded?: (() => boolean) | undefined;
+  readonly runSdpOp?: (<T>(fn: () => Promise<T>) => Promise<T>) | undefined;
+  readonly getPublishedMids?: (() => ReadonlySet<string>) | undefined;
+}
+
 export async function subscribeCfRemoteMedia(
   p: CfMediaRequestBase,
   publisherSessionId: string,
   publisherSlot: number,
   trackNames: readonly string[],
-  onBindPublisher: (pub: { readonly slot: number; readonly sessionId: string } | null) => void,
+  hooksOrBind: SubscribeCfMediaHooks | ((pub: { readonly slot: number; readonly sessionId: string } | null) => void),
 ): Promise<boolean> {
+  const hooks: SubscribeCfMediaHooks =
+    typeof hooksOrBind === 'function' ? { onBindPublisher: hooksOrBind } : hooksOrBind;
   if (trackNames.length === 0 || p.isAborted()) return false;
   if (!p.pc.createAnswer) throw new Error('PeerConnection does not support createAnswer');
+  const isDone = () => p.isAborted() || Boolean(hooks.isSuperseded?.());
+  const runSdp = hooks.runSdpOp ?? (<T>(fn: () => Promise<T>) => fn());
   const s = createTimedRequestScope(p.timeoutMs, p.signal, 'Cloudflare Realtime subscribeRemoteMedia');
   try {
     const tracks: CfMediaTrackSpec[] = trackNames.map((trackName) => ({
@@ -210,17 +233,21 @@ export async function subscribeCfRemoteMedia(
       trackName,
     }));
     const parsed = await postTracksNew(p, JSON.stringify({ tracks }), s);
-    if (!parsed) return false;
+    if (!parsed || isDone()) return false;
     if (parsed.sessionDescription?.type !== 'offer') {
       throw new Error('Cloudflare Realtime remote media response omitted SDP offer');
     }
-    onBindPublisher({ slot: publisherSlot, sessionId: publisherSessionId });
-    await race(p.pc.setRemoteDescription(parsed.sessionDescription), s);
-    const ok = !p.isAborted() && (await sendLocalAnswer(p, s, true));
-    if (!ok) onBindPublisher(null);
-    return ok;
+    const offerDesc = parsed.sessionDescription;
+    return await runSdp(async () => {
+      if (isDone()) return false;
+      hooks.onBindPublisher({ slot: publisherSlot, sessionId: publisherSessionId });
+      await race(p.pc.setRemoteDescription(offerDesc), s);
+      const ok = !isDone() && (await sendLocalAnswer(p, s, true, hooks.getPublishedMids?.()));
+      if (!ok) hooks.onBindPublisher(null);
+      return ok;
+    });
   } catch (err) {
-    onBindPublisher(null);
+    hooks.onBindPublisher(null);
     if (!abortOrTimeout(s, p.isAborted, 'subscribeRemoteMedia')) throw err;
     return false;
   } finally {
@@ -233,21 +260,43 @@ export async function unpublishCfMediaTracks(
   ctx: CfMediaRequestBase | null,
 ): Promise<void> {
   const stopOne = (tx: MinimalRtpTransceiver) =>
-    runBoundedReplaceTrack(tx.sender, null, ctx?.timeoutMs, ctx?.signal, ctx?.isAborted ?? (() => false)).finally(() =>
-      tx.stop?.(),
+    runBoundedReplaceTrack(tx.sender, null, ctx?.timeoutMs, ctx?.signal, ctx?.isAborted ?? (() => false)).finally(
+      () => {
+        try {
+          tx.stop?.();
+        } catch {
+          // Ignore InvalidStateError if PeerConnection is already closed.
+        }
+      },
     );
   await Promise.all(txs.map(stopOne));
 }
 
 export function createCfMediaState() {
   const handlers = new Set<(event: SfuRemoteMediaEvent) => void>();
-  let txs: MinimalRtpTransceiver[] = [];
+  let txs: CfTrackedTransceiver[] = [];
   let pub: { readonly slot: number; readonly sessionId: string } | null = null;
   let [pubGen, subGen, publishing] = [0, 0, false];
+  let sdpLock: Promise<void> = Promise.resolve();
+  const withSdpLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = sdpLock.then(fn, fn);
+    sdpLock = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  };
   return {
+    withSdpLock,
     reset(pc: MinimalPeerConnection | null) {
       [pubGen, subGen, publishing] = [pubGen + 1, subGen + 1, false];
-      for (const tx of txs) tx.stop?.();
+      for (const entry of txs) {
+        try {
+          entry.tx.stop?.();
+        } catch {
+          // Ignore stop errors during teardown.
+        }
+      }
       [txs, pub] = [[], null];
       if (pc) pc.ontrack = null;
     },
@@ -268,27 +317,35 @@ export function createCfMediaState() {
       const gen = ++pubGen;
       publishing = true;
       try {
-        return await publishCfMediaTracks({ ...ctx, tracks, isSuperseded: () => gen !== pubGen }, txs);
+        return await withSdpLock(() =>
+          publishCfMediaTracks({ ...ctx, tracks, isSuperseded: () => gen !== pubGen }, txs),
+        );
       } finally {
         if (gen === pubGen) publishing = false;
       }
     },
     unpublish: (ctx: CfMediaRequestBase | null) => {
       [pubGen, publishing] = [pubGen + 1, false];
-      const list = txs;
+      const list = txs.map((e) => e.tx);
       txs = [];
       return unpublishCfMediaTracks(list, ctx);
     },
     subscribe(ctx: CfMediaRequestBase | null, sid: string, slot: number, names: readonly string[]) {
       if (!ctx) return Promise.resolve(false);
       const gen = ++subGen;
-      return subscribeCfRemoteMedia(
-        ctx,
-        sid,
-        slot,
-        names,
-        (p) => void (!ctx.isAborted() && gen === subGen && (pub = p)),
-      );
+      return subscribeCfRemoteMedia(ctx, sid, slot, names, {
+        onBindPublisher: (p) => void (!ctx.isAborted() && gen === subGen && (pub = p)),
+        isSuperseded: () => gen !== subGen,
+        runSdpOp: withSdpLock,
+        getPublishedMids: () => {
+          const mids = new Set<string>();
+          for (const entry of txs) {
+            const m = entry.tx.mid ?? entry.mid;
+            if (m) mids.add(m);
+          }
+          return mids;
+        },
+      });
     },
   };
 }

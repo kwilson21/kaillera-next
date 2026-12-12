@@ -36,17 +36,41 @@ export function encodeLiveKitControlFrames(
   });
 }
 
+export function parseLiveKitSlotFromIdentity(identity: string): number | null {
+  const m = /:([0-3]):(?:host|player|streaming-guest|spectator)$/.exec(identity);
+  return m ? Number(m[1]) : null;
+}
+
+export function extractLiveKitIdentityPrefix(token: string): string | null {
+  const rawPayload = token.split('.')[1];
+  if (!rawPayload) return null;
+  try {
+    const b64 = rawPayload.replaceAll('-', '+').replaceAll('_', '/');
+    const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+    const parsed: unknown = JSON.parse(globalThis.atob(padded));
+    if (typeof parsed !== 'object' || parsed === null || !('sub' in parsed) || typeof parsed.sub !== 'string') {
+      return null;
+    }
+    const match = /^([A-Za-z0-9]{3,16}:\d+):[0-3]:(?:host|player|streaming-guest|spectator)$/.exec(parsed.sub);
+    return match ? `${match[1]}:` : null;
+  } catch {
+    return null;
+  }
+}
+
 export function reassembleLiveKitControlChunk(
   p: Map<string, PendingControlChunkEntry>,
   buf: Uint8Array,
+  verifiedSlot?: number | null,
 ): Uint8Array | null {
   if (buf.byteLength < CHUNK_HDR || buf[0] !== MAGIC_0 || buf[1] !== MAGIC_1 || buf[2] !== MAGIC_2) return buf;
-  const [slot, msgId, idx, total] = [
+  const [claimedSlot, msgId, idx, total] = [
     (buf[3] ?? 0) & 0x03,
     ((buf[4] ?? 0) << 8) | (buf[5] ?? 0),
     buf[6] ?? 0,
     buf[7] ?? 0,
   ];
+  const slot = verifiedSlot ?? claimedSlot;
   if (total === 0 || total > MAX_CHUNKS || idx >= total) return null;
   const key = `${slot}:${msgId}`;
   let entry = p.get(key);
@@ -88,8 +112,7 @@ export function emitLiveKitSubscribedTrack(
   track: SfuMediaTrackLike,
   id: string,
 ): void {
-  const m = /:([0-3]):(?:player|spectator)$/.exec(id);
-  const ev: SfuRemoteMediaEvent = { slot: m ? Number(m[1]) : -1, sessionId: id, track, stream: null };
+  const ev: SfuRemoteMediaEvent = { slot: parseLiveKitSlotFromIdentity(id) ?? -1, sessionId: id, track, stream: null };
   for (const h of handlers) h(ev);
 }
 
@@ -102,8 +125,8 @@ export async function unpublishLiveKitMediaList(
   if (!room?.unpublishTrack || entries.length === 0) return;
   await Promise.all(
     entries.map((e) => {
-      const cur = e.sender?.track ?? e.track;
-      return isStale() || !room.unpublishTrack
+      const cur = e.sender ? e.sender.track : e.track;
+      return !cur || isStale() || !room.unpublishTrack
         ? Promise.resolve()
         : withLiveKitDeadline(room.unpublishTrack(cur), timeoutMs, 'unpublishTrack').catch(() => {});
     }),
@@ -145,14 +168,21 @@ export async function publishLiveKitMediaList(
       const trackName = n === 1 ? `kaillera-${kind}` : `kaillera-${kind}-${n}`;
       let timedOut = false;
       const pubPromise = room.publishTrack
-        ? room.publishTrack(track, { name: trackName }).then((s) => {
-            if (timedOut || isStale()) cleanupTrack(s?.track ?? track);
-            return s;
-          })
+        ? room.publishTrack(track, { name: trackName }).then(
+            (s) => {
+              if (timedOut || isStale()) cleanupTrack(s?.track ?? track);
+              return s;
+            },
+            (err) => {
+              if (timedOut || isStale()) track.stop();
+              throw err;
+            },
+          )
         : null;
       const sender = pubPromise
         ? await withLiveKitDeadline(pubPromise, timeoutMs, 'publishTrack').catch((err) => {
             timedOut = true;
+            track.stop();
             throw err;
           })
         : null;

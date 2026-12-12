@@ -74,9 +74,9 @@ class FakeLiveKitRoom implements LiveKitRoomLike {
     };
   }
 
-  emitData(payload: Uint8Array, topic: string | undefined): void {
+  emitData(payload: Uint8Array, topic: string | undefined, participantIdentity?: string): void {
     for (const h of this.dataHandlers) {
-      h(payload, topic);
+      h(payload, topic, participantIdentity);
     }
   }
 
@@ -103,6 +103,13 @@ class FakeLiveKitRoom implements LiveKitRoomLike {
       },
       replaceTrack: async (next: SfuMediaTrackLike | null) => {
         if (this.replaceTrackHang) return new Promise<void>(() => {});
+        if (next === null) {
+          const prev = cur;
+          cur = null;
+          if (prev) this.unpublishedTrackIds.push(prev.id);
+          return;
+        }
+        if (cur === null) this.publishedTracks.push({ track: next, name: opts?.name });
         cur = next;
       },
     };
@@ -361,42 +368,77 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     });
     const remoteEvents: SfuRemoteMediaEvent[] = [];
     adapter.onRemoteMedia((ev) => remoteEvents.push(ev));
+    const hostSub = btoa(JSON.stringify({ sub: 'RM1:1:0:host' }))
+      .replaceAll('+', '-')
+      .replaceAll('/', '_')
+      .replaceAll('=', '');
     await adapter.connect({
       provider: 'livekit',
       endpointUrl: 'wss://lk.test',
       sessionId: 'lk-m',
-      token: 't',
+      token: `h.${hostSub}.s`,
       role: 'player',
       expiresAtMs: Date.now() + 60_000,
     });
+    const [inBound, ctrlBound]: [Array<{ slot: number }>, Array<{ slot: number }>] = [[], []];
+    adapter.onInputs((slot) => inBound.push({ slot }));
+    adapter.onControl((slot) => ctrlBound.push({ slot }));
+    room.emitData(new Uint8Array([0, 9, 8]), LIVEKIT_TOPIC_INPUTS, 'RM1:1:2:host');
+    room.emitData(new Uint8Array([1, 9, 8]), LIVEKIT_TOPIC_INPUTS, 'unknown-intruder');
+    const ctrlSpoof = new TextEncoder().encode(
+      JSON.stringify({
+        fromSlot: 0,
+        message: { type: 'manual-resync-request', attemptId: 1, requesterSlot: 3, reason: 'user-opt-in' },
+      }),
+    );
+    room.emitData(ctrlSpoof, LIVEKIT_TOPIC_CONTROL, 'RM1:1:3:player');
+    assert.equal(inBound.map((x) => x.slot).join() === '2' && ctrlBound.map((x) => x.slot).join() === '3', true);
+    adapter.sendControl(
+      {
+        type: 'rtc-signal',
+        attemptId: 1,
+        epoch: 1,
+        probeGeneration: 1,
+        fromSlot: 0,
+        targetSlot: 1,
+        signal: { kind: 'offer', sdp: 'v=0' },
+      },
+      1,
+    );
+    assert.deepEqual(room.published.at(-1)?.options.destinationIdentities, ['RM1:1:1:player']);
     const [v1, a1, v2] = [mkTrack('video', 'lk-v1'), mkTrack('audio', 'lk-a1'), mkTrack('video', 'lk-v2')];
     const pub = await adapter.publishMediaTracks([v1, a1]);
     assert.equal(pub.map((p) => `${p.kind}:${p.trackName}`).join(), 'video:kaillera-video,audio:kaillera-audio');
+    await pub[0]?.sender?.replaceTrack(null);
+    const getT0 = () => pub[0]?.sender?.track ?? null;
+    assert.equal(getT0(), null);
     await pub[0]?.sender?.replaceTrack(v2);
-    assert.equal(pub[0]?.sender?.track?.id, 'lk-v2');
+    assert.equal(getT0()?.id, 'lk-v2');
     assert.equal(
       room.publishedTracks.map((t) => `${t.track.id}:${t.name}`).join(),
-      'lk-v1:kaillera-video,lk-a1:kaillera-audio',
+      'lk-v1:kaillera-video,lk-a1:kaillera-audio,lk-v2:kaillera-video',
     );
     assert.equal(await adapter.subscribeRemoteMedia('RM1:1:2:player', 2, ['kaillera-video']), true);
+    room.emitTrackSubscribed(mkTrack('video', 'rk-host'), 'RM1:1:0:host');
     room.emitTrackSubscribed(mkTrack('video', 'rk-2'), 'RM1:1:2:player');
     room.emitTrackSubscribed(mkTrack('audio', 'rk-1'), 'RM1:1:1:spectator');
     assert.equal(
       remoteEvents.map((e) => `${e.slot}:${e.sessionId}:${e.track.id}:${e.stream}`).join(),
-      '2:RM1:1:2:player:rk-2:null,1:RM1:1:1:spectator:rk-1:null',
+      '0:RM1:1:0:host:rk-host:null,2:RM1:1:2:player:rk-2:null,1:RM1:1:1:spectator:rk-1:null',
     );
     room.replaceTrackHang = true;
     await assert.rejects(() => pub[0]!.sender!.replaceTrack(v1), /timed out/);
     room.replaceTrackHang = false;
     await adapter.unpublishMediaTracks();
-    assert.deepEqual(room.unpublishedTrackIds, ['lk-v2', 'lk-a1']);
+    assert.deepEqual(room.unpublishedTrackIds, ['lk-v1', 'lk-v2', 'lk-a1']);
     let releasePub = () => {};
-    room.onPublishTrackHook = () => new Promise<void>((r) => void (releasePub = r));
+    let rejectPub = (_e: Error) => {};
+    room.onPublishTrackHook = () => new Promise<void>((r, rej) => ([releasePub, rejectPub] = [r, rej]));
     const timeoutTrack = mkTrack('video', 'lk-timeout');
     await assert.rejects(() => adapter.publishMediaTracks([timeoutTrack]), /timed out/);
-    releasePub();
+    assert.equal(timeoutTrack.stopped, true);
+    rejectPub(new Error('late publish failure'));
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
-    assert.equal(timeoutTrack.stopped && room.unpublishedTrackIds.includes('lk-timeout'), true);
     const raceTrack = mkTrack('video', 'lk-race');
     const pendingPub = adapter.publishMediaTracks([raceTrack]);
     await assert.rejects(() => adapter.publishMediaTracks([mkTrack('audio', 'lk-dup')]), /already in progress/);
