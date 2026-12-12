@@ -65,6 +65,8 @@ export class EngineSession {
   private disposed = false;
   private highestBooted = -1;
   private abortedAttemptId: number | null = null;
+  private teardownPromise: Promise<void> | null = null;
+  private awaitingTeardown = false;
   private pending: BufferedRemoteInput[] = [];
   private readonly pendingStreaming = new Map<number, N64Input>();
   private readonly future = new FutureInputBuffer();
@@ -194,6 +196,7 @@ export class EngineSession {
     this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
+    if (this.teardownPromise) await this.teardownPromise.catch(() => {});
     await this.opts.host.stop();
   }
 
@@ -233,6 +236,18 @@ export class EngineSession {
   }
 
   private async boot(): Promise<void> {
+    if (this.teardownPromise) {
+      if (this.awaitingTeardown) return;
+      this.awaitingTeardown = true;
+      try {
+        while (this.teardownPromise) {
+          await this.teardownPromise.catch(() => {});
+          if (this.disposed) return;
+        }
+      } finally {
+        this.awaitingTeardown = false;
+      }
+    }
     const rom = this.loadedRom;
     const view = this.latestView;
     if (
@@ -368,7 +383,8 @@ export class EngineSession {
     this.opts.host.postDisconnectedSlots?.(mask);
   }
 
-  private async teardown(): Promise<void> {
+  private teardown(): Promise<void> {
+    if (this.teardownPromise) return this.teardownPromise;
     const seq = ++this.bootSeq;
     this.engineAttemptId = null;
     this.bootInfo = null;
@@ -377,7 +393,18 @@ export class EngineSession {
     this.pendingStreaming.clear();
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
-    await this.opts.host.stop();
-    if (seq === this.bootSeq) this.opts.onTornDown();
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      try {
+        await this.opts.host.stop();
+      } finally {
+        if (this.teardownPromise === run) this.teardownPromise = null;
+      }
+      if (seq === this.bootSeq && !this.disposed && this.latestView?.state !== 'playing') {
+        this.opts.onTornDown();
+      }
+    })();
+    this.teardownPromise = run;
+    return run;
   }
 }

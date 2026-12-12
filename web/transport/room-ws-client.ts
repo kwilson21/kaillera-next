@@ -1,5 +1,4 @@
 import { z } from '../../shared/zod-jitless.ts';
-import { WIRE_VERSION } from '../../shared/constants.ts';
 import {
   AttemptIdSchema,
   ControlRtcSignalSchema,
@@ -14,6 +13,8 @@ import {
 } from '../../shared/protocol/room-schemas.ts';
 
 import { WS_RECONNECT_DEADLINE_MS } from './peer-connection-machine.ts';
+import * as senders from './room-ws-senders.ts';
+export type { JoinedReplyInfo, RomReadyMeta, RomReadyParams, RoomSettingsPatch } from './room-ws-senders.ts';
 
 export const WS_CLOSE_SERVICE_RESTART = 1012;
 export const WS_CLOSE_NORMAL = 1000;
@@ -166,6 +167,8 @@ export interface RoomWsClientOptions {
   readonly createWebSocket: (url: string) => MinimalWebSocket;
   readonly scheduleReconnect: (delayMs: number, fn: () => void) => void;
   readonly onRoomView: (view: RoomView) => void;
+  readonly onJoined?: ((info: senders.JoinedReplyInfo) => void) | undefined;
+  readonly initialReconnectToken?: string | null | undefined;
   /** `deadlineMs` is the absolute epoch-ms report deadline (the server's `deadlineAtMs`). */
   readonly onSealRequest?: (req: {
     readonly attemptId: number;
@@ -190,7 +193,10 @@ export class RoomWsClient {
   private readonly opts: RoomWsClientOptions;
   private readonly rtcSignalHandlers = new Set<(fromSlot: number, msg: ControlRtcSignal) => void>();
   private ws: MinimalWebSocket | null = null;
-  private reconnectToken: string | null = null;
+  private currentPid: string;
+  private currentName: string;
+  private currentRole: 'player' | 'spectator';
+  private reconnectToken: string | null;
   private lastRoomVersion = -1;
   private reconnectAttempts = 0;
   private closedByClient = false;
@@ -201,7 +207,12 @@ export class RoomWsClient {
 
   constructor(opts: RoomWsClientOptions) {
     this.opts = opts;
+    [this.currentPid, this.currentName, this.currentRole] = [opts.pid, opts.name, opts.role];
+    this.reconnectToken = opts.initialReconnectToken ?? null;
   }
+  setIdentity = (pid: string, token: string | null): void =>
+    void ([this.currentPid, this.reconnectToken] = [pid, token]);
+  setReconnectToken = (token: string | null): void => void (this.reconnectToken = token);
 
   connect(): void {
     this.closedByClient = false;
@@ -216,14 +227,16 @@ export class RoomWsClient {
   getLastRoomVersion(): number {
     return this.lastRoomVersion;
   }
-
   send(msg: ClientWsMessage): boolean {
     const validated = ClientWsMessageSchema.parse(msg);
     if (!this.ws || this.ws.readyState !== 1) return false;
-    this.ws.send(JSON.stringify(validated));
-    return true;
+    try {
+      this.ws.send(JSON.stringify(validated));
+      return true;
+    } catch {
+      return false;
+    }
   }
-
   reportSealFrame(attemptId: number, departedSlot: number, highestContiguousFrame: number): boolean {
     return this.send({
       type: 'seal-report',
@@ -232,14 +245,28 @@ export class RoomWsClient {
       highestContiguousFrame,
     });
   }
-
   sendLeave(): boolean {
     return this.send({ type: 'leave' });
   }
-
   sendEndAttempt(attemptId: number): boolean {
     return this.send({ type: 'end-attempt', attemptId });
   }
+  sendClaimSlot = (slot: number): boolean => this.send({ type: 'claim-slot', slot });
+  sendReleaseSlot(): boolean {
+    const sent = this.send({ type: 'release-slot' });
+    if (sent) [this.currentRole, this.reconnectToken] = ['spectator', null];
+    return sent;
+  }
+  sendSetName = (name: string): boolean => {
+    const clean = name.trim().slice(0, 24);
+    return clean ? ((this.currentName = clean), this.send({ type: 'set-name', name: clean })) : false;
+  };
+  sendRomReady = (params: senders.RomReadyParams | boolean, meta?: senders.RomReadyMeta): boolean =>
+    this.send(senders.buildRomReadyMsg(params, meta));
+  sendUpdateRoomSettings = (patch: senders.RoomSettingsPatch): boolean => {
+    const msg = senders.buildRoomSettingsMsg(patch);
+    return msg ? this.send(msg) : false;
+  };
 
   sendRtcSignal(msg: ControlRtcSignal): boolean {
     return this.send(ControlRtcSignalSchema.parse(msg));
@@ -352,18 +379,27 @@ export class RoomWsClient {
       this.emitReconnectDeadline(reconnectDeadlineMs);
       return;
     }
-    if (msg.view.roomVersion >= this.lastRoomVersion) {
+    const versionOk = msg.view.roomVersion >= this.lastRoomVersion;
+    if (versionOk) {
       this.clearTimers();
       this.reconnectStartedAtMs = null;
     }
     const token = msg.type === 'joined' ? msg.reconnectToken : null;
-    const tokenUpdated =
-      token !== null && token !== this.reconnectToken && msg.view.roomVersion >= this.lastRoomVersion;
-    if (tokenUpdated) this.reconnectToken = token;
+    const tokenUpdated = token !== null && token !== this.reconnectToken && versionOk;
+    if (versionOk) {
+      if (msg.type === 'joined') {
+        this.currentRole = msg.role;
+        if (msg.role === 'spectator') this.reconnectToken = null;
+        else if (tokenUpdated) this.reconnectToken = token;
+      } else if (msg.view.seats.some((s) => s.pid === this.currentPid)) this.currentRole = 'player';
+      else if (this.currentRole === 'player') [this.currentRole, this.reconnectToken] = ['spectator', null];
+    }
     if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
       this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
       // Reset backoff ONLY on an accepted higher-version (or token-refreshing) room view.
       this.reconnectAttempts = 0;
+      if (msg.type === 'joined')
+        this.opts.onJoined?.({ role: msg.role, slot: msg.slot, reconnectToken: msg.reconnectToken, view: msg.view });
       this.opts.onRoomView(msg.view);
     }
   }
@@ -398,17 +434,15 @@ export class RoomWsClient {
 
     ws.onopen = () => {
       if (this.closedByClient || this.socketGen !== gen || this.ws !== ws) return;
-      const joinMsg: Extract<ClientWsMessage, { readonly type: 'join' }> = {
-        type: 'join',
-        wireVersion: WIRE_VERSION,
-        pid: this.opts.pid,
-        name: this.opts.name,
-        role: this.opts.role,
-        sfuOnlyPreferred: this.opts.sfuOnlyPreferred,
-        capabilities: [...this.opts.capabilities],
-      };
-      if (this.reconnectToken) joinMsg.reconnectToken = this.reconnectToken;
-      this.send(joinMsg);
+      this.send(
+        senders.buildJoinMsg({
+          ...this.opts,
+          pid: this.currentPid,
+          name: this.currentName,
+          role: this.currentRole,
+          reconnectToken: this.reconnectToken,
+        }),
+      );
     };
 
     ws.onmessage = (event) => {

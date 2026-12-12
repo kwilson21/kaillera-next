@@ -69,6 +69,7 @@ export interface MountPlayTransportOptions {
   readonly fetchImpl: typeof fetch;
   readonly roomId: string;
   readonly localPid: string;
+  readonly getLocalPid?: (() => string) | undefined;
   readonly getReconnectToken: () => string | null;
 }
 
@@ -87,6 +88,7 @@ export interface MountedPlayTransport {
 
 /** Composes coordinator + transfer manager + runtime + TURN ICE refresh over the deferred SFU transport. */
 export function mountPlayTransport(opts: MountPlayTransportOptions): MountedPlayTransport {
+  const pid = (): string => opts.getLocalPid?.() ?? opts.localPid;
   const coordinator = new RoomTransportCoordinator({ sfu: opts.sfu });
   const transfers = new ControlTransferManager({ transport: coordinator, buffer: coordinator });
   const runtime = createPlayTransportRuntime({ coordinator, transfers });
@@ -94,6 +96,7 @@ export function mountPlayTransport(opts: MountPlayTransportOptions): MountedPlay
     fetchImpl: opts.fetchImpl,
     roomId: opts.roomId,
     localPid: opts.localPid,
+    getLocalPid: pid,
     getReconnectToken: opts.getReconnectToken,
     onIceServers: (servers) => {
       coordinator.updateIceServers(servers);
@@ -106,7 +109,7 @@ export function mountPlayTransport(opts: MountPlayTransportOptions): MountedPlay
     runtime,
     turnIce,
     syncRoomView(view): void {
-      coordinator.syncRoomView(view, opts.localPid);
+      coordinator.syncRoomView(view, pid());
       transfers.syncRoomView(view);
     },
     async track(adapter): Promise<SfuTransportAdapter> {

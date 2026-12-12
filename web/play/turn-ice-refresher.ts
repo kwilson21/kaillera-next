@@ -21,11 +21,13 @@ export function createTurnIceRefresher(opts: {
   readonly fetchImpl: typeof fetch;
   readonly roomId: string;
   readonly localPid: string;
+  readonly getLocalPid?: (() => string) | undefined;
   readonly getReconnectToken: () => string | null;
   readonly onIceServers: (iceServers: readonly IceServerConfig[]) => boolean | void | Promise<boolean | void>;
   readonly timeoutMs?: number;
   readonly nowMs?: () => number;
 }): TurnIceRefresher {
+  const pid = (): string => opts.getLocalPid?.() ?? opts.localPid;
   const nowMsFn = opts.nowMs ?? (() => Date.now());
   let activeView: RoomView | null = null;
   let activeAttemptId: number | null = null;
@@ -65,7 +67,7 @@ export function createTurnIceRefresher(opts: {
   };
 
   const tick = async (nowMs: number = nowMsFn()): Promise<void> => {
-    if (disposed || !activeView || !isRoomTurnEligible(activeView, opts.localPid)) return;
+    if (disposed || !activeView || !isRoomTurnEligible(activeView, pid())) return;
     if (nextRefreshAtMs !== null && nowMs < nextRefreshAtMs) return;
     const reconnectToken = opts.getReconnectToken();
     if (!reconnectToken) return;
@@ -81,22 +83,12 @@ export function createTurnIceRefresher(opts: {
         reconnectToken,
         timeoutMs: opts.timeoutMs,
       });
-      if (
-        disposed ||
-        activeAttemptId !== targetAttempt ||
-        !activeView ||
-        !isRoomTurnEligible(activeView, opts.localPid)
-      ) {
+      if (disposed || activeAttemptId !== targetAttempt || !activeView || !isRoomTurnEligible(activeView, pid())) {
         return;
       }
       if (hasTurnUrl(res.iceServers)) {
         const applied = await opts.onIceServers(res.iceServers);
-        if (
-          disposed ||
-          activeAttemptId !== targetAttempt ||
-          !activeView ||
-          !isRoomTurnEligible(activeView, opts.localPid)
-        ) {
+        if (disposed || activeAttemptId !== targetAttempt || !activeView || !isRoomTurnEligible(activeView, pid())) {
           return;
         }
         if (applied === false) {
@@ -134,11 +126,11 @@ export function createTurnIceRefresher(opts: {
       activeAttemptId = attemptId;
       nextRefreshAtMs = nowMsFn() + computeTurnRenewDelayMs(ttlSec);
       consecutiveFailures = 0;
-      if (activeView && isRoomTurnEligible(activeView, opts.localPid)) ensurePolling();
+      if (activeView && isRoomTurnEligible(activeView, pid())) ensurePolling();
     },
     syncRoomView(view: RoomView): void {
       activeView = view;
-      if (!isRoomTurnEligible(view, opts.localPid)) {
+      if (!isRoomTurnEligible(view, pid())) {
         pendingResync = false;
         stopPolling();
         nextRefreshAtMs = null;

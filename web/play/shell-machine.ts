@@ -235,9 +235,8 @@ export const SHELL_TRANSITIONS = [
     event: 'OPEN_DIALOG',
     to: 'lobby',
     guardLabel: 'host-return or training-consent',
-    guard: (s, e) =>
-      e.type === 'OPEN_DIALOG' &&
-      (e.dialog === 'training-consent-dialog' || (e.dialog === 'host-return-dialog' && s.role === 'host')),
+    guard: (_s, e) =>
+      e.type === 'OPEN_DIALOG' && (e.dialog === 'training-consent-dialog' || e.dialog === 'host-return-dialog'),
     apply: (_s, e) => (e.type === 'OPEN_DIALOG' ? { activeDialog: e.dialog } : {}),
   },
   { from: 'lobby', event: 'CLOSE_DIALOG', to: 'lobby', apply: () => ({ activeDialog: 'none' }) },

@@ -312,6 +312,7 @@ test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #w
   const { doc, n } = createHarness();
   let acks = 0;
   let leaves = 0;
+  let ends = 0;
   let leaveRoomCalls = 0;
   const navUrls: string[] = [];
   let shellBinder: ShellBinder | null = null;
@@ -345,6 +346,9 @@ test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #w
     onLeave: () => {
       leaves += 1;
     },
+    onEndMatch: () => {
+      ends += 1;
+    },
   });
 
   // 1. #gesture-prompt click and Enter/Space while on gesture screen + dispose cleanup.
@@ -369,14 +373,13 @@ test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #w
   gp.dispatchEvent(spaceEv);
   assert.deepEqual([shellBinder.getState().screen, acks, spaceEv.defaultPrevented], ['loading', 3, true]);
 
-  // 2. Host playing #toolbar-end and #toolbar-leave open host-leave-dialog; confirm invokes onLeaveRoom.
+  // 2. Host playing #toolbar-end triggers onEndMatch (not host-leave-dialog); #toolbar-leave opens host-leave-dialog and confirm invokes onLeaveRoom.
   shellBinder.dispatch({ type: 'CORE_READY' });
   n(PLAY_IDS.toolbarEnd).dispatchEvent(new Event('click'));
   assert.deepEqual(
-    [shellBinder.getState().activeDialog, n(PLAY_IDS.hostLeaveDialog).open, leaves],
-    [PLAY_IDS.hostLeaveDialog, true, 0],
+    [ends, shellBinder.getState().activeDialog, n(PLAY_IDS.hostLeaveDialog).open, leaves],
+    [1, 'none', false, 0],
   );
-  n(PLAY_IDS.hostLeaveDialog).close('stay');
   n(PLAY_IDS.toolbarLeave).dispatchEvent(new Event('click'));
   assert.deepEqual(
     [shellBinder.getState().activeDialog, n(PLAY_IDS.hostLeaveDialog).open, leaves],

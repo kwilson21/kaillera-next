@@ -17,6 +17,7 @@ export interface PlaySiteChromeOptions {
   readonly doc: Document;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly localPid: string;
+  readonly getLocalPid?: (() => string) | undefined;
   readonly getShellBinder: () => Pick<ShellBinder, 'getState' | 'dispatch'> | null;
   readonly getLatestView: () => RoomView | null;
   readonly notices: Pick<NoticesBinderHandle, 'showToast'>;
@@ -33,7 +34,7 @@ export function mountPlaySiteChrome(opts: PlaySiteChromeOptions): PlaySiteChrome
   const feedback = bindFeedbackChrome({
     doc: opts.doc,
     fetchImpl: opts.fetchImpl,
-    getSessionContext: () => buildPlaySessionContext(opts.getLatestView(), opts.localPid),
+    getSessionContext: () => buildPlaySessionContext(opts.getLatestView(), opts.getLocalPid?.() ?? opts.localPid),
     onToast: (msg, tone) => opts.notices.showToast(msg, tone, 'feedback'),
     onCloseMoreDropdown: () => opts.getShellBinder()?.dispatch({ type: 'CLOSE_OVERLAY' }),
   });

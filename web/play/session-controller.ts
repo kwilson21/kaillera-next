@@ -3,7 +3,7 @@ import { InputSabWriter } from '../input/input-sab.ts';
 import { SabAudioRing } from '../audio/sab-audio-ring.ts';
 import type { DesyncNotice } from '../netcode/rollback-types.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
-import type { RoomWsClient } from '../transport/room-ws-client.ts';
+import type { RomReadyMeta, RomReadyParams, RoomSettingsPatch, RoomWsClient } from '../transport/room-ws-client.ts';
 
 export type PlayPhase = 'lobby' | 'loading-rom' | 'playing' | 'closed';
 
@@ -30,7 +30,7 @@ export interface PlaySessionDeps {
  *   manual resync requires explicit `requestManualResync()` user action
  */
 export class PlaySessionController {
-  private readonly localPid: string;
+  private localPid: string;
   private readonly wsClient: RoomWsClient;
   private readonly transport: TransportAdapter;
   private readonly inputWriter: InputSabWriter;
@@ -64,6 +64,10 @@ export class PlaySessionController {
     if (!this.latestView) return null;
     const seat = this.latestView.seats.find((s) => s.pid === this.localPid);
     return seat ? seat.slot : null;
+  }
+
+  setLocalPid(pid: string): void {
+    this.localPid = pid;
   }
 
   getActiveDesyncNotice(): DesyncNotice | null {
@@ -135,6 +139,26 @@ export class PlaySessionController {
   /** Host action: end the active attempt and return the room to the lobby. */
   endAttempt(attemptId: number): boolean {
     return this.wsClient.sendEndAttempt(attemptId);
+  }
+
+  sendRomReady(params: RomReadyParams | boolean, meta?: RomReadyMeta): boolean {
+    return this.wsClient.sendRomReady(params, meta);
+  }
+
+  sendSetName(name: string): boolean {
+    return this.wsClient.sendSetName(name);
+  }
+
+  sendUpdateRoomSettings(patch: RoomSettingsPatch): boolean {
+    return this.wsClient.sendUpdateRoomSettings(patch);
+  }
+
+  sendClaimSlot(slot: number): boolean {
+    return this.wsClient.sendClaimSlot(slot);
+  }
+
+  sendReleaseSlot(): boolean {
+    return this.wsClient.sendReleaseSlot();
   }
 
   /** Respond to RoomDO seal-request for a departed slot within the 3 s budget. */

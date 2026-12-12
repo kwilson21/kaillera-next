@@ -18,6 +18,7 @@ export interface Slice6BindersOptions {
   readonly notices: Pick<NoticesBinderHandle, 'placeNoticeLayer' | 'setMatchId' | 'updateInfoHud' | 'showErrorCard'>;
   readonly getShellBinder: () => Pick<ShellBinder, 'getState' | 'dispatch'> | null;
   readonly localPid?: string | null | undefined;
+  readonly getLocalPid?: (() => string | null) | undefined;
   readonly origin?: string | undefined;
   readonly roomCode?: string | undefined;
   readonly sfuProvider?: SfuProviderKind | undefined;
@@ -111,7 +112,7 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
 
   const renderInfoHud = (view: RoomView, stats: InfoHudStats | null): void => {
     const sb = opts.getShellBinder();
-    const localPid = opts.localPid ?? null;
+    const localPid = opts.getLocalPid ? opts.getLocalPid() : (opts.localPid ?? null);
     const role: ShellRole = sb
       ? sb.getState().role
       : view.roomOwnerId === localPid

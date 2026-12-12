@@ -78,11 +78,13 @@ export interface ShellBinderOptions {
   readonly onRemapOverlayClosed?: (() => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
   readonly navigate?: ((url: string) => void) | undefined;
+  readonly onEndMatch?: (() => void) | undefined;
   readonly onLeave?: () => void;
 }
 
 export interface ShellBinder {
   getState(): ShellState;
+  setLocalPid?(pid: string): void;
   dispatch(event: ShellEvent): ShellState;
   getPreviewPhase(): 'none' | 'loading' | 'playing';
   isGameplayVisible(): boolean;
@@ -98,6 +100,7 @@ export interface ShellBinder {
 /** Wires `shell-machine.ts` state transitions and visibility onto the play-v2 DOM. */
 export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   const { doc, localPid, soloRequested, debugUi, compatSupported = true, onLeave } = opts;
+  let activePid = localPid;
   // Solo mode still waits on the ROM picker overlay until a local ROM is supplied/booting starts.
   let state = initShellState({ soloRequested: false, compatSupported });
   let previewPhase: 'none' | 'loading' | 'playing' = 'none';
@@ -233,8 +236,17 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     onLeave?.();
     dispatch({ type: 'RETURN_TO_LOBBY' });
   };
+  const endMatchClick = (): void => {
+    dispatch({ type: 'CLOSE_OVERLAY' });
+    if (state.screen === 'playing' && state.role === 'host' && !soloRequested) {
+      if (opts.onEndMatch) opts.onEndMatch();
+      else dispatch({ type: 'RETURN_TO_LOBBY' });
+    }
+  };
   listenClick(PLAY_IDS.toolbarLeave, requestHostLeave);
-  listenClick(PLAY_IDS.toolbarEnd, requestHostLeave);
+  listenClick(PLAY_IDS.toolbarEnd, () => {
+    endMatchClick();
+  });
   listenClick(PLAY_IDS.watchInsteadBtn, () => {
     navigateToSpectate({
       origin: opts.origin,
@@ -304,14 +316,14 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   const syncFromRoomView = (view: RoomView, ownRomHashed: boolean): void => {
     const role: ShellRole =
-      view.roomOwnerId === localPid ? 'host' : view.seats.some((s) => s.pid === localPid) ? 'guest' : 'spectator';
+      view.roomOwnerId === activePid ? 'host' : view.seats.some((s) => s.pid === activePid) ? 'guest' : 'spectator';
     const viewMode: ShellMode = gameModeToHostMode(view.mode);
     const preserveHostLobbyMode = role === 'host' && view.state === 'lobby' && state.screen === 'lobby';
     const connected = view.seats.filter((s) => s.pid !== null && s.connected);
     // Until Stage 2 wires the peer ROM-ready WS event, room-state leaves every peer `romReady: false`.
     const anyPeerSignaledRom = connected.some((s) => s.romReady);
     const readyCount = anyPeerSignaledRom
-      ? connected.filter((s) => s.romReady || (ownRomHashed && s.pid === localPid)).length
+      ? connected.filter((s) => s.romReady || (ownRomHashed && s.pid === activePid)).length
       : ownRomHashed
         ? connected.length
         : 0;
@@ -335,7 +347,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       next = transitionShell(next, { type: 'SET_MODE', mode: viewMode });
     }
     const isStreamingReceiver =
-      view.mode === 'streaming' && !(view.matchHostSlot !== null && view.seats[view.matchHostSlot]?.pid === localPid);
+      view.mode === 'streaming' && !(view.matchHostSlot !== null && view.seats[view.matchHostSlot]?.pid === activePid);
     if (view.state === 'playing' && (ownRomHashed || isStreamingReceiver) && rejectedAttemptId === null) {
       resetPreview();
       if (next.screen === 'lobby') {
@@ -349,6 +361,9 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   return {
     getState: () => state,
+    setLocalPid(pid: string): void {
+      activePid = pid;
+    },
     dispatch,
     getPreviewPhase: () => previewPhase,
     isGameplayVisible: () =>

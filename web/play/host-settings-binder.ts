@@ -1,3 +1,4 @@
+import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import {
   clampHostDelayFrames,
   DEFAULT_HOST_DELAY_FRAMES,
@@ -18,12 +19,13 @@ export interface HostSettingsBinderOptions {
   readonly storage?: StorageLike | null | undefined;
   readonly shellBinder?: Pick<ShellBinder, 'dispatch' | 'getState'> | null | undefined;
   readonly getAutoDelayFrames?: (() => number) | undefined;
-  readonly onChange?: ((settings: HostSettings) => void) | undefined;
+  readonly onChange?: ((settings: HostSettings, changed: Partial<HostSettings>) => void) | undefined;
 }
 
 export interface HostSettingsBinderHandle {
   getSettings(): HostSettings;
   syncVisibility(hostShown?: boolean, mode?: HostMode, authoritative?: boolean): void;
+  syncFromRoomView(view: RoomView): void;
   dispose(): void;
 }
 
@@ -51,6 +53,7 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
   const classicModeHint = byId(PLAY_IDS.classicModeHint);
   const rollbackOptions = byId(PLAY_IDS.rollbackOptions);
   const delayPicker = byId(PLAY_IDS.delayPicker);
+  const optRomSharing = asInput(byId(PLAY_IDS.optRomSharing));
   const toggles = [
     ['listed', asInput(byId(PLAY_IDS.optListed))],
     ['earlyVideo', asInput(byId(PLAY_IDS.optEarlyVideo))],
@@ -106,7 +109,18 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
     if (dispatchMode) shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
     applyControlsDom();
     syncVisibility();
-    onChange?.(settings);
+    onChange?.(settings, patch);
+  };
+
+  const syncFromRoomView = (view: RoomView): void => {
+    if (disposed) return;
+    if (settings.listed !== view.listed) {
+      settings = { ...settings, listed: view.listed };
+      applyControlsDom();
+    }
+    if (optRomSharing && 'romSharing' in view && typeof view.romSharing === 'boolean') {
+      optRomSharing.checked = view.romSharing && view.mode !== 'streaming';
+    }
   };
 
   const detach: Array<() => void> = [];
@@ -134,6 +148,7 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
   return {
     getSettings: () => settings,
     syncVisibility,
+    syncFromRoomView,
     dispose(): void {
       if (disposed) return;
       disposed = true;
