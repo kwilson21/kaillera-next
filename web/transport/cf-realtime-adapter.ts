@@ -1,6 +1,7 @@
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
 import {
+  CfDataChannelApiError,
   DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS,
   MAX_REMOTE_SYNC_RETRIES,
   REMOTE_SYNC_BACKOFF_MS,
@@ -15,6 +16,7 @@ import {
   type DataChannelPayload,
   type MinimalDataChannel,
   type MinimalPeerConnection,
+  type PartialRemoteAllocation,
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
 import { establishCfRealtimeSession } from './cf-realtime-handshake.ts';
@@ -62,6 +64,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private readonly controlLowHandlers = new Set<() => void>();
   private readonly rttBySlot = new Map<number, number>();
   private readonly remoteChannels = new Map<number, RemotePeerChannels>();
+  private readonly partialRemote = new Map<string, PartialRemoteAllocation>();
   private readonly inFlightRemote = new Set<string>();
   private readonly media = createCfMediaState();
 
@@ -125,6 +128,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.controlDc?.close();
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
     this.remoteChannels.clear();
+    this.partialRemote.clear();
     this.inFlightRemote.clear();
     this.media.reset(this.pc);
     this.pc?.close();
@@ -149,32 +153,50 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
     try {
       if (this.iceServers.length === 0 && credentials.iceServers) this.iceServers = credentials.iceServers;
-      const pc = this.createPeerConnection(
-        this.iceServers.length > 0 ? this.iceServers : (credentials.iceServers ?? []),
-      );
-      this.pc = pc;
-      pc.ontrack = (ev) => {
-        if (!this.isAbortedConnect(gen) && this.pc === pc) this.media.emitTrack(ev);
-      };
-      const res = await establishCfRealtimeSession(
-        {
-          pc,
-          fetchImpl: this.fetchImpl,
-          baseUrl,
-          token: credentials.token,
-          role: credentials.role,
-          signal: ac.signal,
-          isAborted: () => this.isAbortedConnect(gen),
-          scheduleRetry: this.scheduleRetry,
-        },
-        (data) => this.handleInputsMessage(data),
-        (data) => this.handleControlMessage(data),
-        () => Array.from(this.controlLowHandlers).forEach((h) => h()),
-      );
-      if (res.aborted || this.isAbortedConnect(gen)) {
-        res.bootstrapDc?.close();
-        res.inputsDc?.close();
-        res.controlDc?.close();
+      let res = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const pc = this.createPeerConnection(
+          this.iceServers.length > 0 ? this.iceServers : (credentials.iceServers ?? []),
+        );
+        this.pc = pc;
+        pc.ontrack = (ev) => {
+          if (!this.isAbortedConnect(gen) && this.pc === pc) this.media.emitTrack(ev);
+        };
+        try {
+          res = await establishCfRealtimeSession(
+            {
+              pc,
+              fetchImpl: this.fetchImpl,
+              baseUrl,
+              token: credentials.token,
+              role: credentials.role,
+              signal: ac.signal,
+              isAborted: () => this.isAbortedConnect(gen),
+              scheduleRetry: this.scheduleRetry,
+            },
+            (data) => this.handleInputsMessage(data),
+            (data) => this.handleControlMessage(data),
+            () => Array.from(this.controlLowHandlers).forEach((h) => h()),
+          );
+          break;
+        } catch (err) {
+          if (
+            attempt === 0 &&
+            !this.isAbortedConnect(gen) &&
+            err instanceof CfDataChannelApiError &&
+            err.errorCode === 'repeated_local_track_error'
+          ) {
+            pc.close();
+            if (this.pc === pc) this.pc = null;
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!res || res.aborted || this.isAbortedConnect(gen)) {
+        res?.bootstrapDc?.close();
+        res?.inputsDc?.close();
+        res?.controlDc?.close();
         return this.cleanupResources();
       }
       this.sessionId = res.sessionId;
@@ -197,13 +219,17 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     const next = new Map<number, string>();
     for (const peer of peers)
       if (peer.slot !== this.localSlot && peer.sessionId !== this.sessionId) next.set(peer.slot, peer.sessionId);
+    const hasNewPeer = Array.from(next.entries()).some(([slot, sid]) => this.desiredRemotePeers.get(slot) !== sid);
     this.desiredRemotePeers = next;
+    const activeKeys = new Set(Array.from(next.entries(), ([slot, sid]) => `${slot}:${sid}`));
+    for (const key of this.partialRemote.keys()) if (!activeKeys.has(key)) this.partialRemote.delete(key);
     for (const [slot, entry] of this.remoteChannels.entries()) {
       if (next.get(slot) !== entry.sessionId) {
         closeRemotePeerChannels(entry);
         this.remoteChannels.delete(slot);
       }
     }
+    if (hasNewPeer) this.remoteRetryAttempt = 0;
     if (!this.hasMissingDesiredPeers()) {
       this.clearRemoteRetryTimer();
       this.remoteRetryAttempt = 0;
@@ -230,6 +256,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       const key = `${slot}:${peerSessionId}`;
       if (this.remoteChannels.get(slot)?.sessionId === peerSessionId || this.inFlightRemote.has(key)) continue;
       this.inFlightRemote.add(key);
+      const partial = this.partialRemote.get(key) ?? {};
+      this.partialRemote.set(key, partial);
       tasks.push(
         (async () => {
           try {
@@ -241,6 +269,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
               pc,
               slot,
               peerSessionId,
+              partial,
               signal: this.connectAbort?.signal,
               timeoutMs: this.subscribeTimeoutMs,
               shouldContinue: () =>
@@ -252,6 +281,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
             if (this.isAbortedConnect(gen) || this.pc !== pc || this.desiredRemotePeers.get(slot) !== peerSessionId) {
               return closeRemotePeerChannels(entry);
             }
+            this.partialRemote.delete(key);
             const prev = this.remoteChannels.get(slot);
             if (prev) closeRemotePeerChannels(prev);
             this.remoteChannels.set(slot, entry);
