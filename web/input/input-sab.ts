@@ -152,4 +152,28 @@ export class InputSabReader {
       cy,
     };
   }
+
+  /**
+   * Non-destructive lock-free seqlock snapshot for diagnostics / freeze monitoring:
+   * reads `held | latched` without clearing `latchedPressMask` so worker `consumeForward()` never misses taps.
+   */
+  readLatest(): N64Input {
+    for (let spins = 0; spins < 1024; spins += 1) {
+      const epoch1 = Atomics.load(this.view, WORD_EPOCH);
+      const seq1 = Atomics.load(this.view, WORD_SEQLOCK);
+      if ((seq1 & 1) !== 0) continue;
+      const held = Atomics.load(this.view, WORD_HELD_BUTTONS) & 0xffff;
+      const latched = Atomics.load(this.view, WORD_LATCHED_MASK) & 0xffff;
+      const lx = Atomics.load(this.view, WORD_LX);
+      const ly = Atomics.load(this.view, WORD_LY);
+      const cx = Atomics.load(this.view, WORD_CX);
+      const cy = Atomics.load(this.view, WORD_CY);
+      const seq2 = Atomics.load(this.view, WORD_SEQLOCK);
+      const epoch2 = Atomics.load(this.view, WORD_EPOCH);
+      if (seq1 === seq2 && epoch1 === epoch2) {
+        return { buttons: (held | latched) & 0xffff, lx, ly, cx, cy };
+      }
+    }
+    return { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  }
 }

@@ -73,6 +73,7 @@ export class ControlTransferManager {
   private readonly pendingSends = new Map<string, PendingSend>();
   private readonly receivers = new Map<string, RecvRec>();
   private readonly pausedReceivers = new Map<string, PausedRecvRec>();
+  private readonly eventListeners = new Set<(event: TransferEvent) => void>();
   private readonly unsubs: Array<() => void>;
   private view: RoomView | null = null;
   private disposed = false;
@@ -85,6 +86,18 @@ export class ControlTransferManager {
       opts.transport.onControl((from, msg) => this.handleControl(from, msg)),
       opts.buffer.onControlBufferLow(() => this.pumpAll(this.nowMsFn())),
     ];
+  }
+
+  onEvent(listener: (event: TransferEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  private emitEvent(event: TransferEvent): void {
+    this.o.onEvent?.(event);
+    for (const listener of Array.from(this.eventListeners)) listener(event);
   }
 
   async startSend(opts: {
@@ -119,7 +132,7 @@ export class ControlTransferManager {
       const live = this.view ? transferCancelReason(this.view, attemptId, romSha256, opts.recipientSlot) : null;
       const reason = pending.cancelledReason ?? live ?? (this.disposed ? 'error' : null);
       if (reason) {
-        this.o.onEvent?.({ type: 'cancelled', role: 'sender', transferId: id, reason, remote: pending.remoteCancel });
+        this.emitEvent({ type: 'cancelled', role: 'sender', transferId: id, reason, remote: pending.remoteCancel });
         return {
           transferId: id,
           bytesSent: 0,
@@ -239,7 +252,7 @@ export class ControlTransferManager {
       { type: 'transfer-cancel', transferId, attemptId: paused.attemptId, reason },
       paused.senderSlot,
     );
-    this.o.onEvent?.({ type: 'cancelled', role: 'receiver', transferId, reason, remote: false });
+    this.emitEvent({ type: 'cancelled', role: 'receiver', transferId, reason, remote: false });
     return true;
   }
 
@@ -281,7 +294,7 @@ export class ControlTransferManager {
       const why = transferCancelReason(view, rec.attemptId, rec.romSha256, rec.senderSlot);
       if (why === 'rom-changed' || why === 'attempt-closed') {
         this.pausedReceivers.delete(id);
-        this.o.onEvent?.({ type: 'cancelled', role: 'receiver', transferId: id, reason: why, remote: false });
+        this.emitEvent({ type: 'cancelled', role: 'receiver', transferId: id, reason: why, remote: false });
       }
     }
   }
@@ -311,6 +324,7 @@ export class ControlTransferManager {
     this.senders.clear();
     this.receivers.clear();
     this.pausedReceivers.clear();
+    this.eventListeners.clear();
   }
 
   private pumpAll(nowMs: number): void {
@@ -328,7 +342,7 @@ export class ControlTransferManager {
       // Retain the sender (resumable after a tail drop) until `confirmDelivery` or the bounded expiry in `tick`.
       rec.sentEmitted = true;
       rec.completedAtMs = nowMs;
-      this.o.onEvent?.({ type: 'sent', transferId: id, recipientSlot: rec.sender.recipientSlot });
+      this.emitEvent({ type: 'sent', transferId: id, recipientSlot: rec.sender.recipientSlot });
     }
     return progress;
   }
@@ -338,7 +352,7 @@ export class ControlTransferManager {
     if (!rec) return;
     this.senders.delete(id);
     if (!remote) rec.sender.cancel(reason);
-    this.o.onEvent?.({ type: 'cancelled', role: 'sender', transferId: id, reason, remote });
+    this.emitEvent({ type: 'cancelled', role: 'sender', transferId: id, reason, remote });
   }
 
   private cancelReceiver(
@@ -374,7 +388,7 @@ export class ControlTransferManager {
         rec.senderSlot,
       );
     }
-    this.o.onEvent?.({ type: 'cancelled', role: 'receiver', transferId: id, reason, remote: !notifySender });
+    this.emitEvent({ type: 'cancelled', role: 'receiver', transferId: id, reason, remote: !notifySender });
   }
 
   private handleControl(fromSlot: number, msg: ControlMessage): void {
@@ -416,7 +430,7 @@ export class ControlTransferManager {
     if (res.status === 'in-progress') {
       if (res.receivedBytes > rec.lastNotifiedBytes) {
         rec.lastNotifiedBytes = res.receivedBytes;
-        this.o.onEvent?.({
+        this.emitEvent({
           type: 'progress',
           role: 'receiver',
           transferId: id,
@@ -430,10 +444,10 @@ export class ControlTransferManager {
     if (res.status === 'complete' && res.payload) {
       this.receivers.delete(id);
       this.pausedReceivers.delete(id);
-      this.o.onEvent?.({ type: 'received', transferId: id, fromSlot: rec.senderSlot, payload: res.payload });
+      this.emitEvent({ type: 'received', transferId: id, fromSlot: rec.senderSlot, payload: res.payload });
     } else if (res.status === 'hash-mismatch') {
       this.cancelReceiver(id, 'error', true, false);
-      this.o.onEvent?.({ type: 'hash-mismatch', transferId: id, fromSlot: rec.senderSlot });
+      this.emitEvent({ type: 'hash-mismatch', transferId: id, fromSlot: rec.senderSlot });
     } else {
       const reason = res.cancelReason ?? 'error';
       this.cancelReceiver(id, reason, true, reason === 'error', prePartial);
