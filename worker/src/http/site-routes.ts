@@ -1,9 +1,10 @@
 import type { Context, Hono } from 'hono';
-import { MAX_PLAYERS } from '../../../shared/constants.ts';
+import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_PLAYERS } from '../../../shared/constants.ts';
 import { RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import { KNOWN_ROMS } from '../../../shared/roms/known-roms.ts';
 import { z } from '../../../shared/zod-jitless.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
+import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
 import { FeedbackRateLimiter, ROOM_LOOKUP_MAX_PER_MINUTE, SlidingWindowLimiter } from './rate-limit.ts';
 
@@ -87,6 +88,7 @@ export interface SiteRouteContext extends SiteRouteDeps {
   readonly rooms: Pick<RoomDirectoryAdapter, 'getRoomView'>;
   readonly lobby: Pick<LobbyDirectoryAdapter, 'getList'>;
   readonly ipHashSalt: string;
+  readonly tokenSigningSecret?: string;
   readonly assetsFetcher?: ((request: Request) => Promise<Response>) | undefined;
 }
 
@@ -142,12 +144,39 @@ async function readLimitedText(req: Request, maxBytes: number, deadlineMs: numbe
   }
 }
 
+function parseBearerToken(header: string | undefined): string | null {
+  const m = /^Bearer\s+(.+)$/i.exec(header?.trim() ?? '');
+  const tok = m?.[1]?.trim() ?? '';
+  return tok.length > 0 ? tok : null;
+}
+
+function computeReturnDeadlineMs(
+  disconnectedAtMs: number | null,
+  isHostOwnerTransfer: boolean,
+  nowMs: number,
+): number | null {
+  if (disconnectedAtMs === null) return null;
+  const graceMs = (isHostOwnerTransfer ? LOBBY_OWNER_GRACE_S : DISCONNECT_GRACE_S) * 1000;
+  const deadline = disconnectedAtMs + graceMs;
+  return deadline > nowMs ? deadline : null;
+}
+
 export function projectRoomAnswer(view: RoomView, hostFallback: string | null, roomName: string | null, nowMs: number) {
   const seated = view.seats.filter((s) => s.pid !== null && s.sealedAtFrame === null);
   const connected = seated.filter((s) => s.connected);
   const hostSeat =
     view.seats.find((s) => s.slot === view.matchHostSlot) ?? view.seats.find((s) => s.pid === view.roomOwnerId);
   const rom = view.romSha256 === null ? undefined : KNOWN_ROMS.find((r) => r.sha256 === view.romSha256);
+  const isLobbyOwnerTransfer =
+    view.state === 'lobby' &&
+    connected.length > 0 &&
+    hostSeat !== undefined &&
+    hostSeat.pid !== null &&
+    hostSeat.pid === view.roomOwnerId;
+  const hostReturnDeadline =
+    view.state !== 'closed' && hostSeat && hostSeat.sealedAtFrame === null
+      ? computeReturnDeadlineMs(hostSeat.disconnectedAtMs, isLobbyOwnerTransfer, nowMs)
+      : null;
   return {
     room_name: roomName ?? view.roomId,
     status: view.state,
@@ -157,7 +186,7 @@ export function projectRoomAnswer(view: RoomView, hostFallback: string | null, r
     game_id: view.gameId,
     romName: rom?.game ?? null,
     closed: view.state === 'closed' || (seated.length > 0 && connected.length === 0),
-    hostReturnDeadline: null,
+    hostReturnDeadline,
     serverTime: nowMs,
   };
 }
@@ -228,13 +257,47 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
   app.get('/api/stats/public', statsHandler);
 
   app.get('/room/:roomId', async (c) => {
-    if (!roomLookupLimiter.allow(clientIp(c.req.raw.headers), nowMs())) return c.json({ error: 'Rate limited' }, 429);
+    const now = nowMs();
+    if (!roomLookupLimiter.allow(clientIp(c.req.raw.headers), now)) return c.json({ error: 'Rate limited' }, 429);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
     const view = await deps.rooms.getRoomView(idCheck.data);
     if (!view) return c.json({ error: 'Room not found' }, 404);
     const listed = (await deps.lobby.getList()).find((r) => r.room_code === view.roomId);
-    return c.json(projectRoomAnswer(view, listed?.host_name ?? null, listed?.room_name ?? null, nowMs()), 200);
+    const base = projectRoomAnswer(view, listed?.host_name ?? null, listed?.room_name ?? null, now);
+    const bearer = parseBearerToken(c.req.header('authorization'));
+    if (bearer !== null && deps.tokenSigningSecret && view.state !== 'closed') {
+      const claims = await verifyReconnectToken(bearer, deps.tokenSigningSecret, Math.floor(now / 1000));
+      const seat =
+        claims &&
+        claims.roomId === view.roomId &&
+        (view.state !== 'playing' || claims.attemptId === 0 || claims.attemptId === view.attemptId)
+          ? view.seats.find(
+              (s) => s.pid === claims.pid && s.seatGeneration === claims.seatGeneration && s.sealedAtFrame === null,
+            )
+          : undefined;
+      if (seat) {
+        const isHost =
+          view.roomOwnerId === claims!.pid || (view.state === 'playing' && seat.slot === view.matchHostSlot);
+        const role: 'host' | 'player' = isHost ? 'host' : 'player';
+        const returnDeadline = computeReturnDeadlineMs(seat.disconnectedAtMs, false, now);
+        return c.json(
+          {
+            ...base,
+            role,
+            matchId: view.attemptId > 0 ? `${view.roomId}-${view.attemptId}` : null,
+            rom_hash: view.romSha256,
+            mode: view.mode,
+            returnDeadline,
+            player_name: seat.name ?? (role === 'host' ? 'Host' : 'Player'),
+            slot: seat.slot,
+          },
+          200,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+    }
+    return c.json(base, 200, { 'Cache-Control': 'no-store' });
   });
 
   app.post('/api/feedback', async (c) => {
