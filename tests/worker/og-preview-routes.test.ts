@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { describe, it } from 'node:test';
@@ -7,7 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import { issueReconnectToken } from '../../worker/src/auth/tokens.ts';
-import type { D1DatabaseLike, D1PreparedStatementLike, R2BucketLike } from '../../worker/src/cron/cf-adapters.ts';
+import {
+  createCloudflareCronDeps,
+  type D1DatabaseLike,
+  type D1PreparedStatementLike,
+  type R2BucketLike,
+  type R2ListResultLike,
+} from '../../worker/src/cron/cf-adapters.ts';
+import { OG_PREVIEW_TTL_MS } from '../../worker/src/cron/handlers.ts';
 import type { SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
 import type { DurableObjectNamespaceLike, UploadScopeCheck } from '../../worker/src/do/room-do-storage.ts';
 import type { RoomDOController } from '../../worker/src/do/room-do.ts';
@@ -15,6 +22,8 @@ import {
   OG_FRAME_MAX_BYTES,
   OG_FRAME_MAX_H,
   OG_FRAME_MAX_W,
+  OG_UPLOAD_IP_MAX_PER_MINUTE,
+  OG_UPLOAD_ROOM_MAX_PER_MINUTE,
   parseJpegDimensions,
 } from '../../worker/src/http/og-preview-routes.ts';
 import { ROOM_LOOKUP_MAX_PER_MINUTE, SlidingWindowLimiter } from '../../worker/src/http/rate-limit.ts';
@@ -93,7 +102,12 @@ function wrapSqliteAsD1(db: DatabaseSync): D1DatabaseLike {
 
 function createOgDb(): DatabaseSync {
   const db = new DatabaseSync(':memory:');
-  db.exec(readFileSync(resolve(ROOT, 'worker/migrations/0001_v2_expand.sql'), 'utf8'));
+  const migDir = resolve(ROOT, 'worker/migrations');
+  for (const f of readdirSync(migDir)
+    .filter((n) => n.endsWith('.sql'))
+    .sort()) {
+    db.exec(readFileSync(resolve(migDir, f), 'utf8'));
+  }
   return db;
 }
 
@@ -333,15 +347,177 @@ describe('OG preview routes (Stage 7 E2-OG)', () => {
       assert.equal(cancelled, true);
 
       const jpeg = makeJpeg(320, 240);
-      for (let i = 0; i < ROOM_LOOKUP_MAX_PER_MINUTE; i += 1)
+      for (let i = 0; i < OG_UPLOAD_ROOM_MAX_PER_MINUTE; i += 1) {
         assert.equal(await putSt(jpeg, { ip: '198.51.100.40' }), 200);
+      }
       assert.equal(await putSt(jpeg, { ip: '198.51.100.40' }), 429);
+      for (let i = 0; i < ROOM_LOOKUP_MAX_PER_MINUTE - OG_UPLOAD_ROOM_MAX_PER_MINUTE - 1; i += 1) {
+        assert.equal(
+          (
+            await env.app.request('https://worker.test/room/LIMIT1/frame.jpg', {
+              headers: { 'cf-connecting-ip': '198.51.100.40' },
+            })
+          ).status,
+          200,
+        );
+      }
       const getLimited = await env.app.request('https://worker.test/room/LIMIT1/frame.jpg', {
         headers: { 'cf-connecting-ip': '198.51.100.40' },
       });
       assert.equal(getLimited.status, 429);
     } finally {
       env.sqlite.close();
+    }
+  });
+
+  it('enforces durable cross-isolate D1 upload quota (room, IP, global) and prunes expired quota windows', async () => {
+    const sqlite = createOgDb();
+    let clockMs = NOW_MS;
+    const d1 = wrapSqliteAsD1(sqlite);
+    const bucket = createInMemoryR2Bucket(() => clockMs);
+    const harness = createLocalWorkerHarness(SIGN_SECRET, { nowMs: () => clockMs });
+    const makeIsolate = (globalMax?: number) => {
+      const deps: WorkerAppDeps = {
+        tokenSigningSecret: SIGN_SECRET,
+        ipHashSalt: IP_SALT,
+        adminKey: 'og-preview-admin-key-2026',
+        isProd: true,
+        rooms: harness.roomAdapter,
+        lobby: harness.lobbyAdapter,
+        sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
+        roomLookupLimiter: new SlidingWindowLimiter(1000, 60_000),
+        nowMs: () => clockMs,
+        db: d1,
+        ogPreviewsBucket: bucket,
+      };
+      return createWorkerApp(globalMax !== undefined ? { ...deps, ogUploadGlobalMaxPerMin: globalMax } : deps);
+    };
+    const isoA = makeIsolate();
+    const isoB = makeIsolate();
+    const isoC = makeIsolate(OG_UPLOAD_ROOM_MAX_PER_MINUTE + 3);
+    try {
+      const { hostToken: tok1 } = await setupRoom({ app: isoA, harness, sqlite, bucket }, 'QUOTA1');
+      const { hostToken: tok2 } = await setupRoom({ app: isoA, harness, sqlite, bucket }, 'QUOTA2');
+      const jpeg = makeJpeg(320, 240);
+
+      // Room/principal quota across 2 isolates with distinct IPs (12 + 8 = 20 allowed, 21st -> 429)
+      for (let i = 0; i < 12; i += 1) {
+        assert.equal((await putFrame(isoA, 'QUOTA1', jpeg, { token: tok1, ip: `10.1.0.${i}` })).status, 200);
+      }
+      for (let i = 0; i < OG_UPLOAD_ROOM_MAX_PER_MINUTE - 12; i += 1) {
+        assert.equal((await putFrame(isoB, 'QUOTA1', jpeg, { token: tok1, ip: `10.2.0.${i}` })).status, 200);
+      }
+      assert.equal((await putFrame(isoB, 'QUOTA1', jpeg, { token: tok1, ip: '10.3.0.1' })).status, 429);
+
+      // Global quota enforced on isoC across a fresh room/IP
+      for (let i = 0; i < 3; i += 1) {
+        assert.equal((await putFrame(isoC, 'QUOTA2', jpeg, { token: tok2, ip: '10.4.0.1' })).status, 200);
+      }
+      assert.equal((await putFrame(isoC, 'QUOTA2', jpeg, { token: tok2, ip: '10.4.0.2' })).status, 429);
+
+      // Per-IP quota across isolates using invalid-token early gate (30 allowed, 31st -> 429)
+      for (let i = 0; i < OG_UPLOAD_IP_MAX_PER_MINUTE; i += 1) {
+        const target = i < 15 ? isoA : isoB;
+        assert.equal((await putFrame(target, 'QUOTA2', jpeg, { token: 'bad', ip: '198.51.100.88' })).status, 401);
+      }
+      assert.equal((await putFrame(isoB, 'QUOTA2', jpeg, { token: 'bad', ip: '198.51.100.88' })).status, 429);
+
+      // Advance 2+ windows -> expired quota rows pruned and quota restored
+      clockMs += 180_000;
+      assert.equal((await putFrame(isoA, 'QUOTA1', jpeg, { token: tok1, ip: '198.51.100.88' })).status, 200);
+      const stale = sqlite
+        .prepare('SELECT COUNT(*) AS cnt FROM og_preview_rate_limits WHERE window_id < ?')
+        .get(Math.floor(clockMs / 60_000) - 1);
+      assert.equal(stale?.cnt, 0);
+
+      // Fail closed (429) if durable quota table is missing/unreadable while deps.db is configured
+      sqlite.exec('DROP TABLE og_preview_rate_limits');
+      assert.equal((await putFrame(isoA, 'QUOTA1', jpeg, { token: tok1, ip: '198.51.100.99' })).status, 429);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('cleans up expired D1 og_previews rows and stale/orphaned R2 og-previews/* via cron with pagination', async () => {
+    const sqlite = createOgDb();
+    const nowMs = Date.UTC(2026, 11, 12, 12, 0, 0);
+    const d1 = wrapSqliteAsD1(sqlite);
+    const ogBucket = createInMemoryR2Bucket(() => nowMs);
+    try {
+      const expiredIso = new Date(nowMs - OG_PREVIEW_TTL_MS - 60_000).toISOString();
+      const freshIso = new Date(nowMs - 60_000).toISOString();
+      const ins = sqlite.prepare(
+        'INSERT INTO og_previews (room_id, object_key, listed, has_password, capture_allowed, updated_at) VALUES (?, ?, 1, 0, 1, ?)',
+      );
+      ins.run('EXP001', 'og-previews/EXP001.jpg', expiredIso);
+      ins.run('LIVE01', 'og-previews/LIVE01.jpg', freshIso);
+
+      const deletedKeys: string[] = [];
+      const pages = [
+        {
+          objects: [
+            { key: 'og-previews/EXP001.jpg', uploaded: new Date(nowMs - OG_PREVIEW_TTL_MS - 60_000) },
+            { key: 'og-previews/ORPHAN1.jpg', uploaded: new Date(nowMs - OG_PREVIEW_TTL_MS - 120_000) },
+          ],
+          truncated: true,
+          cursor: 'p2',
+        },
+        {
+          objects: [
+            { key: 'og-previews/LIVE01.jpg', uploaded: new Date(nowMs - 60_000) },
+            { key: 'og-previews/ORPHAN_FRESH.jpg', uploaded: new Date(nowMs - 60_000) },
+            { key: 'og-previews/ORPHAN2.jpg', uploaded: new Date(nowMs - OG_PREVIEW_TTL_MS - 120_000) },
+          ],
+          truncated: false,
+        },
+      ] satisfies readonly R2ListResultLike[];
+      const pagedBucket: R2BucketLike = {
+        ...ogBucket,
+        async list(opts) {
+          const page = opts?.cursor === 'p2' ? pages[1]! : pages[0]!;
+          return {
+            ...page,
+            objects: page.objects.filter((o) => !deletedKeys.includes(o.key)),
+          };
+        },
+        async delete(keys) {
+          for (const k of Array.isArray(keys) ? keys : [keys]) deletedKeys.push(k);
+        },
+      };
+
+      const cron = createCloudflareCronDeps({ DB: d1, OG_PREVIEWS_BUCKET: pagedBucket }, nowMs);
+      const res = await cron.r2OrphanSweep?.();
+      assert.ok(res);
+      assert.equal(res.ok, true);
+      assert.equal(res.ogPreviewsDeleted, 3);
+      assert.equal(res.ogPreviewsFailed, 0);
+      assert.deepEqual(deletedKeys, ['og-previews/EXP001.jpg', 'og-previews/ORPHAN1.jpg', 'og-previews/ORPHAN2.jpg']);
+      const remaining = sqlite.prepare('SELECT room_id FROM og_previews ORDER BY room_id').all();
+      assert.deepEqual(
+        remaining.map((r) => r.room_id),
+        ['LIVE01'],
+      );
+
+      // Failed R2 deletion keeps D1 row intact and reports failure cleanly
+      ins.run('FAIL01', 'og-previews/FAIL01.jpg', expiredIso);
+      const failBucket: R2BucketLike = {
+        ...ogBucket,
+        async list() {
+          return { objects: [], truncated: false };
+        },
+        async delete() {
+          throw new Error('R2 delete failed');
+        },
+      };
+      const failCron = createCloudflareCronDeps({ DB: d1, OG_PREVIEWS_BUCKET: failBucket }, nowMs);
+      const failRes = await failCron.r2OrphanSweep?.();
+      assert.ok(failRes);
+      assert.equal(failRes.ok, false);
+      assert.equal(failRes.ogPreviewsFailed, 1);
+      const stillPresent = sqlite.prepare("SELECT room_id FROM og_previews WHERE room_id = 'FAIL01'").get();
+      assert.equal(stillPresent?.room_id, 'FAIL01');
+    } finally {
+      sqlite.close();
     }
   });
 

@@ -5,12 +5,19 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getTableName } from 'drizzle-orm';
-import { trainingConsent, trainingRateLimits, v2Feedback, v2Schema, v2StatsMeta } from '../../worker/src/db/schema.ts';
+import {
+  ogPreviewRateLimits,
+  trainingConsent,
+  trainingRateLimits,
+  v2Feedback,
+  v2Schema,
+  v2StatsMeta,
+} from '../../worker/src/db/schema.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const MIGRATIONS_DIR = resolve(ROOT, 'worker/migrations');
 
-test('worker/migrations 0001..0004 execute cleanly, re-run idempotently, enforce CHECK constraints, and stay portable', () => {
+test('worker/migrations 0001..0005 execute cleanly, re-run idempotently, enforce CHECK constraints, and stay portable', () => {
   const files = readdirSync(MIGRATIONS_DIR)
     .filter((file) => file.endsWith('.sql'))
     .sort();
@@ -19,6 +26,7 @@ test('worker/migrations 0001..0004 execute cleanly, re-run idempotently, enforce
     '0002_v2_feedback.sql',
     '0003_v2_stats_meta.sql',
     '0004_v2_training_consent.sql',
+    '0005_v2_og_preview_quota.sql',
   ]);
 
   const db = new DatabaseSync(':memory:');
@@ -104,6 +112,22 @@ test('worker/migrations 0001..0004 execute cleanly, re-run idempotently, enforce
   assert.throws(
     () =>
       db.prepare('INSERT INTO training_rate_limits (ip_hash, window_id, hit_count) VALUES (?, ?, ?)').run('h', 1, 0),
+    /CHECK constraint/,
+  );
+
+  // Verify og_preview_rate_limits schema and CHECK constraint
+  assert.equal(getTableName(ogPreviewRateLimits), 'og_preview_rate_limits');
+  assert.equal(v2Schema.ogPreviewRateLimits, ogPreviewRateLimits);
+  const ogQuotaCols = db
+    .prepare("PRAGMA table_info('og_preview_rate_limits')")
+    .all()
+    .map((row) => String(row.name));
+  assert.deepEqual(ogQuotaCols, ['bucket_key', 'window_id', 'hit_count']);
+  assert.throws(
+    () =>
+      db
+        .prepare('INSERT INTO og_preview_rate_limits (bucket_key, window_id, hit_count) VALUES (?, ?, ?)')
+        .run('ip:1', 1, 0),
     /CHECK constraint/,
   );
 
