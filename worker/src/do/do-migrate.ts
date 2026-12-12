@@ -3,6 +3,7 @@ import {
   DO_V1_STATEMENTS,
   DO_V2_STATEMENTS,
   DO_V3_STATEMENTS,
+  DO_V4_STATEMENTS,
   type PortableSqlStorage,
 } from './do-schema.ts';
 
@@ -120,6 +121,24 @@ export function migrateDoStorage(
     sql.exec(`UPDATE schema_meta SET schema_version = 3, updated_at_ms = ? WHERE id = 1`, now());
     version = 3;
     appliedVersions.push(3);
+  }
+
+  if (now() - startMs > budgetMs) {
+    throw new Error(`DO migration exceeded budget (${budgetMs} ms) after v${version}`);
+  }
+
+  if (version < 4 && target >= 4) {
+    const v4Columns = ['rom_name', 'rom_size', 'rom_sharing'] as const;
+    for (let i = 0; i < v4Columns.length; i += 1) {
+      const stmt = DO_V4_STATEMENTS[i];
+      const col = v4Columns[i];
+      if (stmt && col && !columnExists(sql, 'room_meta', col)) {
+        sql.exec(stmt);
+      }
+    }
+    sql.exec(`UPDATE schema_meta SET schema_version = 4, updated_at_ms = ? WHERE id = 1`, now());
+    version = 4;
+    appliedVersions.push(4);
   }
 
   const elapsedMs = Math.max(0, now() - startMs);

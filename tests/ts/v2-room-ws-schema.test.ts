@@ -171,6 +171,9 @@ const STEP = {
   join: 'A joins',
   joinSpectator: 'spectator joins',
   claimSlot: 'A claim-slot (falls through to a room-view reply)',
+  romReady: 'A rom-ready',
+  releaseSlot: 'D release-slot',
+  reclaimSlot: 'D claim-slot back from spectator',
   startRejected: 'non-owner start-attempt',
   start: 'owner start-attempt',
   badJson: 'malformed JSON',
@@ -223,6 +226,13 @@ async function runMainScenario(): Promise<MainScenario> {
   assert.ok(joinedA.reconnectToken !== null && joinedB.reconnectToken !== null);
 
   await h.send(STEP.claimSlot, sA, { type: 'claim-slot', slot: 0 });
+  await h.send('B set-name', sB, { type: 'set-name', name: 'Bob' });
+  const up = { type: 'update-room-settings' as const, listed: true, captureAllowed: false, romSharing: true };
+  await h.send('A settings', sA, { ...up, mode: 'rollback' });
+  const rr = { type: 'rom-ready' as const, ready: true, sha256: ROM_SHA, name: 'Smash64.z64', size: 12_582_912 };
+  await h.send(STEP.romReady, sA, rr);
+  await h.send(STEP.releaseSlot, sD, { type: 'release-slot' });
+  await h.send(STEP.reclaimSlot, sD, { type: 'claim-slot', slot: 3 });
   await h.send(STEP.startRejected, sB, {
     type: 'start-attempt',
     mode: 'rollback',
@@ -372,8 +382,8 @@ interface AllScenarios {
   readonly frames: readonly RecordedFrame[];
 }
 
-const WS_EMITTER_SOURCES = ['room-do.ts', 'room-do-binding.ts', 'room-do-http.ts', 'room-do-storage.ts'].map(
-  (file) => new URL(`../../worker/src/do/${file}`, import.meta.url),
+const WS_EMITTER_SOURCES = ['room-do', 'room-do-binding', 'room-do-http', 'room-do-lobby-ws', 'room-do-storage'].map(
+  (f) => new URL(`../../worker/src/do/${f}.ts`, import.meta.url),
 );
 
 function makeClientSocket(): MinimalWebSocket {
@@ -503,6 +513,10 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     const spectator = pick(harness.reply(STEP.joinSpectator), 'joined');
     assert.deepEqual([spectator.role, spectator.slot, spectator.reconnectToken], ['spectator', null, null]);
     assert.equal(pick(harness.reply(STEP.claimSlot), 'room-view').view.roomId, 'SCHEMA1');
+    const romView = pick(harness.reply(STEP.romReady), 'room-view').view;
+    assert.deepEqual([romView.romName, romView.romSize, romView.romSharing], ['Smash64.z64', 12_582_912, true]);
+    assert.equal(pick(harness.reply(STEP.releaseSlot), 'room-view').view.spectatorCount, 2);
+    assert.equal(pick(harness.reply(STEP.reclaimSlot), 'joined').slot, 3);
     assert.equal(pick(harness.reply(STEP.start), 'attempt-started').attemptId, 1);
     const endedView = pick(harness.reply(STEP.endAttempt), 'room-view').view;
     assert.equal(endedView.state, 'lobby');
@@ -738,7 +752,7 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     client.close();
   });
 
-  it('ClientWsMessageSchema validates end-attempt strictly', () => {
+  it('ClientWsMessageSchema validates end-attempt and PR 2A lobby messages strictly', () => {
     assert.deepEqual(ClientWsMessageSchema.parse({ type: 'end-attempt', attemptId: 1 }), {
       type: 'end-attempt',
       attemptId: 1,
@@ -747,5 +761,12 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt', attemptId: -1 }).success, false);
     assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt', attemptId: 1.5 }).success, false);
     assert.equal(ClientWsMessageSchema.safeParse({ type: 'end-attempt', attemptId: 1, extra: true }).success, false);
+
+    const ok = (m: Record<string, string | number | boolean>) => ClientWsMessageSchema.safeParse(m).success;
+    assert.equal(ok({ type: 'rom-ready', ready: true, sha256: ROM_SHA, name: 'S.z64', size: 12_582_912 }), true);
+    assert.equal(ok({ type: 'set-name', name: 'Alice' }) && ok({ type: 'release-slot' }), true);
+    assert.equal(ok({ type: 'update-room-settings', listed: false, romSharing: true }), true);
+    const bad = ok({ type: 'rom-ready', ready: true, size: -1 }) || ok({ type: 'set-name', name: '' });
+    assert.equal(bad || ok({ type: 'update-room-settings', extra: 1 }) || ok({ type: 'release-slot', slot: 0 }), false);
   });
 });

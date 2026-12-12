@@ -51,6 +51,18 @@ function isRoomWebSocketPath(pathname: string): boolean {
   return pathname === '/ws' || /^\/api\/v2\/rooms\/[^/]+\/ws$/.test(pathname);
 }
 
+function extractWsRequestType(raw: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object' && 'type' in parsed && typeof parsed.type === 'string') {
+      return parsed.type;
+    }
+  } catch {
+    // Malformed JSON is handled by controller.handleWsMessage.
+  }
+  return null;
+}
+
 export interface RoomDOControllerPort {
   ensureInitialized(): void;
   isAllocated(): boolean;
@@ -177,11 +189,19 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
       const connectionId = existing?.connectionId ?? crypto.randomUUID();
       const outcome = await this.controller.handleWsMessage(connectionId, raw);
       ws.send(JSON.stringify(outcome.reply));
-      if (outcome.ok && outcome.reply.type === 'joined' && ws.serializeAttachment) {
+      const reqType = extractWsRequestType(raw);
+      if (
+        outcome.ok &&
+        ws.serializeAttachment &&
+        (outcome.reply.type === 'joined' ||
+          reqType === 'release-slot' ||
+          reqType === 'claim-slot' ||
+          reqType === 'set-name')
+      ) {
         const updated = this.controller.getAttachment(connectionId);
         if (updated) {
           ws.serializeAttachment(updated);
-        } else {
+        } else if (outcome.reply.type === 'joined') {
           const slot = typeof outcome.reply.slot === 'number' ? outcome.reply.slot : null;
           const seatGeneration = typeof outcome.reply.seatGeneration === 'number' ? outcome.reply.seatGeneration : 0;
           const role = outcome.reply.role === 'spectator' ? 'spectator' : 'player';

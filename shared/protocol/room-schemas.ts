@@ -58,6 +58,9 @@ export const RoomViewSchema = z
     delay: z.number().int().min(0).max(MAX_DELAY),
     gameId: z.string().max(64).nullable(),
     romSha256: Sha256HexSchema.nullable(),
+    romName: z.string().max(128).nullable().optional(),
+    romSize: z.number().int().min(0).nullable().optional(),
+    romSharing: z.boolean().optional(),
     sessionSaveHash: Sha256HexSchema.nullable(),
     seats: z.array(SeatViewSchema).length(MAX_PLAYERS),
     attemptSlots: z.array(SlotSchema).max(MAX_PLAYERS).optional(),
@@ -110,6 +113,35 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
     .object({
       type: z.literal('claim-slot'),
       slot: SlotSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('release-slot'),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('rom-ready'),
+      ready: z.boolean(),
+      sha256: Sha256HexSchema.nullable().optional(),
+      name: z.string().max(128).nullable().optional(),
+      size: z.number().int().min(0).nullable().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('set-name'),
+      name: PlayerNameSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('update-room-settings'),
+      listed: z.boolean().optional(),
+      captureAllowed: z.boolean().optional(),
+      mode: GameModeSchema.optional(),
+      romSharing: z.boolean().optional(),
     })
     .strict(),
   z

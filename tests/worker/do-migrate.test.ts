@@ -35,14 +35,14 @@ function wrapNodeSqlite(db: DatabaseSync): PortableSqlStorage {
 }
 
 describe('DO SQLite lazy migrations (D10)', () => {
-  it('upgrades empty DO storage cleanly from v0 -> v3 and stays idempotent on repeat wake', () => {
+  it('upgrades empty DO storage cleanly from v0 -> v4 and stays idempotent on repeat wake', () => {
     const db = new DatabaseSync(':memory:');
     const sql = wrapNodeSqlite(db);
 
     const first = migrateDoStorage(sql);
     assert.equal(first.previousVersion, 0);
     assert.equal(first.currentVersion, DO_SCHEMA_VERSION);
-    assert.deepEqual(first.appliedVersions, [1, 2, 3]);
+    assert.deepEqual(first.appliedVersions, [1, 2, 3, 4]);
 
     const second = migrateDoStorage(sql);
     assert.equal(second.previousVersion, DO_SCHEMA_VERSION);
@@ -97,7 +97,7 @@ describe('DO SQLite lazy migrations (D10)', () => {
       `INSERT INTO room_meta (id, room_id, room_version, mode, updated_at_ms) VALUES (1, 'V2TOV3', 4, 'rollback', 1000)`,
     );
 
-    const v3 = migrateDoStorage(sql);
+    const v3 = migrateDoStorage(sql, { targetVersion: 3 });
     assert.equal(v3.previousVersion, 2);
     assert.equal(v3.currentVersion, 3);
     assert.deepEqual(v3.appliedVersions, [3]);
@@ -124,6 +124,26 @@ describe('DO SQLite lazy migrations (D10)', () => {
     // Beyond V+1: v3 opened by v1 worker must fail closed.
     assert.throws(() => migrateDoStorage(sql, { targetVersion: 1 }), /exceeds rolling-deploy V\+1 window/);
 
+    db.close();
+  });
+
+  it('upgrades v3 -> v4 additively, preserves v3 V+1 coexistence, and fails closed on v2', () => {
+    const db = new DatabaseSync(':memory:');
+    const sql = wrapNodeSqlite(db);
+    assert.equal(migrateDoStorage(sql, { targetVersion: 3 }).currentVersion, 3);
+    sql.exec("INSERT INTO room_meta (id,room_id,room_version,mode,updated_at_ms) VALUES (1,'V3V4',5,'rollback',1000)");
+    const v4 = migrateDoStorage(sql);
+    assert.deepEqual([v4.previousVersion, v4.currentVersion, v4.appliedVersions], [3, 4, [4]]);
+    const [r] = sql
+      .exec('SELECT room_id, room_version, rom_name, rom_size, rom_sharing FROM room_meta WHERE id = 1')
+      .toArray();
+    assert.deepEqual(
+      [r?.room_id, r?.room_version, r?.rom_name, r?.rom_size, r?.rom_sharing],
+      ['V3V4', 5, null, null, 0],
+    );
+    const rb = migrateDoStorage(sql, { targetVersion: 3 });
+    assert.deepEqual([rb.currentVersion, rb.appliedVersions], [4, []]);
+    assert.throws(() => migrateDoStorage(sql, { targetVersion: 2 }), /exceeds rolling-deploy V\+1 window/);
     db.close();
   });
 

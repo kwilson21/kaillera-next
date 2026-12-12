@@ -74,8 +74,9 @@ export function persistRoomState(
     `INSERT INTO room_meta (
       id, room_id, room_version, mode, listed, has_password, capture_allowed,
       room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
+      rom_name, rom_size, rom_sharing,
       session_save_hash, state, updated_at_ms, engine_version, attempt_slots_json, sfu_provider
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2', ?, ?)
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2', ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       room_id = excluded.room_id,
       room_version = excluded.room_version,
@@ -89,6 +90,9 @@ export function persistRoomState(
       delay = excluded.delay,
       game_id = excluded.game_id,
       rom_sha256 = excluded.rom_sha256,
+      rom_name = excluded.rom_name,
+      rom_size = excluded.rom_size,
+      rom_sharing = excluded.rom_sharing,
       session_save_hash = excluded.session_save_hash,
       state = excluded.state,
       updated_at_ms = excluded.updated_at_ms,
@@ -106,6 +110,9 @@ export function persistRoomState(
     room.delay,
     room.gameId,
     room.romSha256,
+    room.romName,
+    room.romSize,
+    room.romSharing ? 1 : 0,
     room.sessionSaveHash,
     room.state,
     nowMs,
@@ -211,6 +218,7 @@ export function loadPersistedRoomState(
     .exec(
       `SELECT room_id, room_version, mode, listed, has_password, capture_allowed,
               room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
+              rom_name, rom_size, rom_sharing,
               session_save_hash, state, updated_at_ms, attempt_slots_json, sfu_provider
          FROM room_meta
         WHERE id = 1`,
@@ -241,6 +249,9 @@ export function loadPersistedRoomState(
   domain.delay = asNumber(meta.delay) ?? 2;
   domain.gameId = asString(meta.game_id);
   domain.romSha256 = asString(meta.rom_sha256);
+  domain.romName = asString(meta.rom_name);
+  domain.romSize = asNumber(meta.rom_size);
+  domain.romSharing = asBool(meta.rom_sharing);
   domain.sessionSaveHash = asString(meta.session_save_hash);
   domain.state = asRoomState(meta.state);
   domain.attemptSlots = parseNullableSlotArray(meta.attempt_slots_json);
