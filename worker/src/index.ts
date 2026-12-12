@@ -26,6 +26,7 @@ import { registerSiteRoutes } from './http/site-routes.ts';
 import { registerTrainingRoutes } from './http/training-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
 import { registerV2AssetRoutes } from './http/v2-asset-routes.ts';
+import { registerV2SeoRoutes } from './http/v2-seo-routes.ts';
 import {
   createCloudflareDeps,
   createLocalWorkerHarness,
@@ -304,7 +305,8 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     nowMs,
   });
   registerOgPreviewRoutes(app, deps, nowMs);
-  registerV2AssetRoutes(app, deps.assetsFetcher);
+  registerV2SeoRoutes(app, deps);
+  registerV2AssetRoutes(app, deps);
 
   return app;
 }

@@ -284,6 +284,7 @@ export function createLocalWorkerHarness(
     getList: async () => lobby.getList(),
     listAdminRooms: async () => lobby.listAdminRooms(),
     getEntry: (roomId: string) => lobby.getEntry(roomId),
+    noteRoomFrame: (roomId: string, updatedAtMs: number) => lobby.noteRoomFrame(roomId, updatedAtMs),
   };
 
   return { lobby, rooms, roomAdapter, lobbyAdapter, krecBucket };
@@ -435,6 +436,19 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
       return typeof body === 'object' && body !== null && 'rooms' in body && Array.isArray(body.rooms)
         ? body.rooms
         : [];
+    },
+    async noteRoomFrame(roomId: string, updatedAtMs: number): Promise<boolean> {
+      if (!lobbyNs) return false;
+      const resp = await lobbyNs.get(lobbyNs.idFromName('global-lobby')).fetch(
+        new Request('https://lobby.internal/rooms/frame', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, updatedAtMs }),
+        }),
+      );
+      if (!resp.ok) return false;
+      const body: unknown = await resp.json();
+      return typeof body === 'object' && body !== null && 'updated' in body && body.updated === true;
     },
   };
 

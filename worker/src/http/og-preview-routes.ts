@@ -1,10 +1,10 @@
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { RoomIdSchema } from '../../../shared/protocol/room-schemas.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
-import type { RoomDirectoryAdapter } from './api-schemas.ts';
+import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
 import { SlidingWindowLimiter, getIsolateRoomLookupLimiter } from './rate-limit.ts';
 import { extractBearerToken } from './upload-routes.ts';
 
@@ -25,6 +25,7 @@ export interface JpegDimensions {
 export interface OgPreviewRouteDeps {
   readonly tokenSigningSecret: string;
   readonly rooms: Pick<RoomDirectoryAdapter, 'validateUploadScope' | 'getRoomView'>;
+  readonly lobby?: Pick<LobbyDirectoryAdapter, 'noteRoomFrame'> | undefined;
   readonly ipHashSalt?: string;
   readonly db?: D1DatabaseLike;
   readonly ogPreviewsBucket?: R2BucketLike;
@@ -276,14 +277,15 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
         .run();
     }
 
+    await deps.lobby?.noteRoomFrame?.(roomId, now);
     return c.json({ ok: true, objectKey }, 200);
   });
 
-  app.get('/room/:roomId/frame.jpg', async (c) => {
+  const serveRoomFrameJpg = async (c: Context, roomIdParam: string) => {
     if (!limiter.allow(clientIp(c.req.raw.headers), nowMs())) {
       return c.json({ error: 'Rate limited' }, 429);
     }
-    const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
+    const idCheck = RoomIdSchema.safeParse(roomIdParam);
     if (!idCheck.success) return c.json({ error: 'No frame' }, 404);
     const roomId = idCheck.data;
 
@@ -313,5 +315,8 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
         'Cache-Control': 'no-store',
       },
     });
-  });
+  };
+
+  app.get('/room/:roomId/frame.jpg', (c) => serveRoomFrameJpg(c, c.req.param('roomId')));
+  app.get('/api/v2/rooms/:roomId/og.jpg', (c) => serveRoomFrameJpg(c, c.req.param('roomId')));
 }

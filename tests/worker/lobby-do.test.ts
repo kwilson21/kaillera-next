@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { z } from 'zod';
-import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { LobbyListResponseSchema, type RoomView } from '../../shared/protocol/room-schemas.ts';
+import { LobbyDOController } from '../../worker/src/do/lobby-do.ts';
 import { LobbyViewStore } from '../../worker/src/do/lobby-view-store.ts';
+import { RoomDomain } from '../../worker/src/domain/room-state.ts';
+import { DISCONNECT_GRACE_S } from '../../shared/constants.ts';
 import { parseStrictJson, parseStrictQuery, validationErrorResponse } from '../../worker/src/http/zod-middleware.ts';
 
 function makeRoomView(overrides: Partial<RoomView> = {}): RoomView {
@@ -144,6 +147,71 @@ describe('LobbyViewStore (D10 monotonic roomVersion + v1 GET /list compat)', () 
     // Prune stale PRIV1
     assert.equal(store.pruneExpired(200_000, 60_000), 1);
     assert.equal(store.getEntry('PRIV1'), null);
+  });
+
+  it('tracks started_at (Unix s), frame_url, and frame_age_s and clears on lobby return or privacy change', () => {
+    const store = new LobbyViewStore();
+    const [s0, f0, now] = [1_700_000_000_000, 1_700_000_005_500, 1_700_000_012_500];
+    const put = (ver: number, ov: Partial<RoomView>, ts: number, st?: number | null) => {
+      const view = makeRoomView({ roomId: 'PLAY01', roomVersion: ver, listed: true, captureAllowed: true, ...ov });
+      const b = { view, roomName: 'Play', gameTitle: 'SSB64', nowMs: ts };
+      return store.upsertRoom(st !== undefined ? { ...b, startedAtMs: st } : b);
+    };
+    const top = (ts: number) => store.toLobbyListResponse(ts)[0];
+    put(1, { state: 'lobby' }, s0 - 1000);
+    assert.equal(store.noteRoomFrame('PLAY01', f0), false);
+    assert.ok(top(s0)?.started_at === null && top(s0)?.frame_url === null);
+    put(2, { state: 'playing' }, s0, s0);
+    assert.equal(store.noteRoomFrame('PLAY01', f0), true);
+    assert.ok(top(now)?.started_at === 1_700_000_000 && top(now)?.frame_age_s === 7);
+    assert.equal(top(now)?.frame_url, '/room/PLAY01/frame.jpg?t=1700000005');
+    put(3, { state: 'playing', captureAllowed: false }, now, s0);
+    assert.equal(store.noteRoomFrame('PLAY01', now + 1000), false);
+    assert.equal(top(now + 1000)?.frame_url, null);
+    put(4, { state: 'playing', captureAllowed: true }, now + 2000, s0);
+    assert.equal(top(now + 2000)?.frame_url, null);
+    assert.equal(store.noteRoomFrame('PLAY01', now + 3000), true);
+    put(5, { state: 'lobby' }, now + 4000, null);
+    const rst = top(now + 4000);
+    assert.ok(rst?.started_at === null && rst.frame_url === null && rst.frame_age_s === null);
+  });
+
+  it('handles LobbyDOController POST /rooms/frame and GET /list with controller clock', async () => {
+    let clk = 1_750_000_000_000;
+    const ctrl = new LobbyDOController({ nowMs: () => clk });
+    const post = (p: string, b: string) =>
+      ctrl.handleFetch(new Request(`https://lobby.internal${p}`, { method: 'POST', body: b }));
+    const view = makeRoomView({ roomId: 'DO001', roomVersion: 1, state: 'playing', captureAllowed: true });
+    const ub = JSON.stringify({ view, roomName: 'DO', gameTitle: 'SSB64', nowMs: clk, startedAtMs: clk });
+    assert.equal((await post('/rooms/upsert', ub)).status, 200);
+    clk += 4000;
+    const f = await post('/rooms/frame', JSON.stringify({ roomId: 'DO001', updatedAtMs: clk }));
+    assert.equal(f.status, 200);
+    assert.deepEqual(await f.json(), { updated: true });
+    clk += 9000;
+    const l = await ctrl.handleFetch(new Request('https://lobby.internal/list'));
+    assert.equal(l.status, 200);
+    const items = LobbyListResponseSchema.parse(await l.json());
+    assert.ok(items.length === 1 && items[0]?.started_at === 1_750_000_000);
+    assert.ok(items[0]?.frame_url === '/room/DO001/frame.jpg?t=1750000004' && items[0]?.frame_age_s === 9);
+  });
+
+  it('sets RoomDomain.startedAtMs on startAttempt and clears on endAttempt and sweepDeadlines lobby return', () => {
+    const sha = 'a'.repeat(64);
+    const cfg = { roomId: 'STR01', mode: 'streaming' as const, listed: true, hasPassword: false, captureAllowed: true };
+    const d = new RoomDomain({ ...cfg, nowMs: 1000 });
+    assert.equal(d.startedAtMs, null);
+    assert.ok(d.joinPlayer('p1', 'Host', 'c1', false, 1100).ok && d.joinPlayer('p2', 'Guest', 'c2', false, 1200).ok);
+    assert.equal(d.startAttempt('p1', 'streaming', 1, sha, null, 5000).ok, true);
+    assert.equal(d.startedAtMs, 5000);
+    d.handleSocketClose(0, 1, 'c1', 6000);
+    d.sweepDeadlines(6000 + DISCONNECT_GRACE_S * 1000);
+    assert.ok(d.state === 'lobby' && d.startedAtMs === null);
+    assert.equal(d.joinPlayer('p1', 'Host', 'c1b', false, 40_000).ok, true);
+    assert.equal(d.startAttempt('p1', 'streaming', 1, sha, null, 41_000).ok, true);
+    assert.equal(d.startedAtMs, 41_000);
+    assert.equal(d.endAttempt('p1', d.attemptId, 45_000).ok, true);
+    assert.ok(d.state === 'lobby' && d.startedAtMs === null);
   });
 });
 

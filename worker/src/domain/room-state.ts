@@ -15,6 +15,7 @@ import {
 import type {
   ClaimSlotResult,
   EndAttemptResult,
+  FinalizedSeal,
   JoinPlayerResult,
   JoinSpectatorResult,
   LobbyOpResult,
@@ -58,6 +59,7 @@ export class RoomDomain {
   state: 'lobby' | 'playing' | 'closed' = 'lobby';
   sfuProvider: SfuProvider | null;
   attemptSlots: number[] | null = null;
+  startedAtMs: number | null = null;
   lastActivityMs: number;
   ownerDisconnectedAtMs: number | null = null;
 
@@ -100,9 +102,7 @@ export class RoomDomain {
     sfuOnlyPreferred: boolean,
     nowMs: number,
   ): JoinPlayerResult {
-    if (this.state === 'closed') {
-      return { ok: false, seat: null, reason: 'Room is closed' };
-    }
+    if (this.state === 'closed') return { ok: false, seat: null, reason: 'Room is closed' };
     this.lastActivityMs = nowMs;
 
     // Reconnect to existing seat owned by pid (refuse once sealing has begun or grace expired during play)
@@ -133,9 +133,7 @@ export class RoomDomain {
       };
 
     const open = this.seats.find((s) => s.pid === null);
-    if (!open) {
-      return { ok: false, seat: null, reason: 'All 4 player seats are occupied' };
-    }
+    if (!open) return { ok: false, seat: null, reason: 'All 4 player seats are occupied' };
 
     open.pid = pid;
     open.name = name;
@@ -147,13 +145,8 @@ export class RoomDomain {
     open.romReady = false;
     open.sealedAtFrame = null;
 
-    if (this.roomOwnerId === null) {
-      this.roomOwnerId = pid;
-      this.ownerDisconnectedAtMs = null;
-    }
-    if (this.matchHostSlot === null) {
-      this.matchHostSlot = open.slot;
-    }
+    if (this.roomOwnerId === null) Object.assign(this, { roomOwnerId: pid, ownerDisconnectedAtMs: null });
+    if (this.matchHostSlot === null) this.matchHostSlot = open.slot;
     this.roomVersion += 1;
     return { ok: true, seat: open, reason: null };
   }
@@ -171,9 +164,8 @@ export class RoomDomain {
     if (
       !this.mutantIgnoreConnectionId &&
       (seat.seatGeneration !== seatGeneration || seat.connectionId !== connectionId)
-    ) {
+    )
       return { ignoredStale: true };
-    }
     if (explicitLeave && this.state === 'lobby') {
       vacateLobbySeat(this, slot);
       this.lastActivityMs = nowMs;
@@ -250,6 +242,7 @@ export class RoomDomain {
     this.romSha256 = romSha256;
     this.sessionSaveHash = sessionSaveHash;
     this.state = 'playing';
+    this.startedAtMs = nowMs;
     this.attemptSlots = occupied.map((s) => s.slot);
     this.matchHostSlot = occupied[0]!.slot;
     this.resetAttemptTracking(nowMs);
@@ -272,13 +265,11 @@ export class RoomDomain {
         (!ownerSeat.connected &&
           this.ownerDisconnectedAtMs !== null &&
           nowMs - this.ownerDisconnectedAtMs >= LOBBY_OWNER_GRACE_S * 1000);
-      if (ownerGraceExpired) {
-        this.roomOwnerId = requesterPid;
-        this.ownerDisconnectedAtMs = null;
-      }
+      if (ownerGraceExpired) Object.assign(this, { roomOwnerId: requesterPid, ownerDisconnectedAtMs: null });
     }
     this.markAttemptEnded(this.attemptId);
     this.state = 'lobby';
+    this.startedAtMs = null;
     this.matchHostSlot = null;
     this.attemptSlots = null;
     this.resetAttemptTracking(nowMs);
@@ -320,13 +311,11 @@ export class RoomDomain {
     ) {
       return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
     }
-    if (this.attemptSlots !== null && !this.attemptSlots.includes(reporterSlot)) {
+    if (this.attemptSlots !== null && !this.attemptSlots.includes(reporterSlot))
       return { attemptId, status: 'pending', winnerSlot: null };
-    }
     const seat = this.seats[reporterSlot];
-    if (!seat || seat.pid === null || seat.sealedAtFrame !== null) {
+    if (!seat || seat.pid === null || seat.sealedAtFrame !== null)
       return { attemptId, status: 'pending', winnerSlot: null };
-    }
 
     // Preserve first vote per slot; changing a vote to a different winner locks terminal conflict.
     if (this.resultVotes.has(reporterSlot)) {
@@ -349,9 +338,7 @@ export class RoomDomain {
       this.resultConflictLocked = true;
       return { attemptId, status: 'unconfirmed-conflict', winnerSlot: null };
     }
-    if (requiredVoters.every((s) => this.resultVotes.has(s.slot))) {
-      return { attemptId, status: 'settled', winnerSlot };
-    }
+    if (requiredVoters.every((s) => this.resultVotes.has(s.slot))) return { attemptId, status: 'settled', winnerSlot };
     return { attemptId, status: 'pending', winnerSlot: null };
   }
 
@@ -374,6 +361,7 @@ export class RoomDomain {
 
     if (expired.closeSilentRoom) {
       this.state = 'closed';
+      this.startedAtMs = null;
       this.attemptSlots = null;
       this.roomVersion += 1;
       return { finalizedSeals: [] };
@@ -382,13 +370,12 @@ export class RoomDomain {
     if (expired.transferOwnerFromGrace) {
       const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
       if (nextOwner) {
-        this.roomOwnerId = nextOwner.pid;
-        this.ownerDisconnectedAtMs = null;
+        Object.assign(this, { roomOwnerId: nextOwner.pid, ownerDisconnectedAtMs: null });
         this.roomVersion += 1;
       }
     }
 
-    const finalizedSeals: Array<{ readonly slot: number; readonly sealFrame: number }> = [];
+    const finalizedSeals: FinalizedSeal[] = [];
 
     for (const slot of expired.expiredSeatSlots) {
       const seat = this.seats[slot]!;
@@ -410,6 +397,7 @@ export class RoomDomain {
           } else {
             this.matchHostSlot = null;
             this.state = 'lobby';
+            this.startedAtMs = null;
             this.attemptSlots = null;
             this.markAttemptEnded(this.attemptId);
             if (this.mode === 'streaming') this.activeSeals.clear();
