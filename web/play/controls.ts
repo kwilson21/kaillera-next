@@ -83,6 +83,8 @@ function readFirstGamepad(getGamepads?: () => readonly (GamepadLike | null | und
 export interface LiveInputBinding {
   setTouchButton(mask: number, pressed: boolean): void;
   setTouchStick(lx: number, ly: number): void;
+  setTouchCStick(cx: number, cy: number): void;
+  clearTouchLatches(): void;
   dispose(): void;
 }
 
@@ -101,6 +103,8 @@ export function bindLiveInputControls(
   let touchButtons = 0;
   let touchLx = 0;
   let touchLy = 0;
+  let touchCx = 0;
+  let touchCy = 0;
   let rafId: number | null = null;
 
   const isTypingTarget = (evTarget: EventTarget | null): boolean => {
@@ -132,8 +136,8 @@ export function bindLiveInputControls(
     let buttons = touchButtons | kb.buttons;
     let lx = kb.lx !== 0 ? kb.lx : touchLx;
     let ly = kb.ly !== 0 ? kb.ly : touchLy;
-    let cx = kb.cx;
-    let cy = kb.cy;
+    let cx = kb.cx !== 0 ? kb.cx : touchCx;
+    let cy = kb.cy !== 0 ? kb.cy : touchCy;
 
     const pad = readFirstGamepad(opts.getGamepads);
     if (pad) {
@@ -147,10 +151,16 @@ export function bindLiveInputControls(
     writer.publish({ buttons, lx, ly, cx, cy });
   };
 
-  const clearTouchAndSab = (): void => {
+  const resetTouchState = (): void => {
     touchButtons = 0;
     touchLx = 0;
     touchLy = 0;
+    touchCx = 0;
+    touchCy = 0;
+  };
+
+  const clearTouchAndSab = (): void => {
+    resetTouchState();
     writer.clearOnBlurOrAttemptChange();
   };
 
@@ -204,6 +214,15 @@ export function bindLiveInputControls(
     setTouchStick(lx: number, ly: number): void {
       touchLx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(lx)));
       touchLy = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(ly)));
+      computeAndPublish();
+    },
+    setTouchCStick(cx: number, cy: number): void {
+      touchCx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cx)));
+      touchCy = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cy)));
+      computeAndPublish();
+    },
+    clearTouchLatches(): void {
+      resetTouchState();
       computeAndPublish();
     },
     dispose(): void {

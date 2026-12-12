@@ -132,6 +132,9 @@ for (const [srcRel, dstRel] of [
   ['web/landing/landing-v2.html', 'landing/landing-v2.html'],
   ['web/landing/landing-v2.css', 'landing/landing-v2.css'],
   ['web/site/site-v2.css', 'site/site-v2.css'],
+  ['web/ui/controller-settings/controller-settings.css', 'ui/controller-settings/controller-settings.css'],
+  ['web/ui/virtual-gamepad/vgp.css', 'ui/virtual-gamepad/vgp.css'],
+  ['web/streaming/stream-viewer.css', 'streaming/stream-viewer.css'],
   ['web/admin/admin-v2.html', 'admin/admin-v2.html'],
   ['web/admin/admin-v2.css', 'admin/admin-v2.css'],
 ]) {

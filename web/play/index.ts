@@ -27,6 +27,7 @@ import { createShellBinder, type ShellBinder } from './shell-binder.ts';
 import { getShellWait, startShellWait, type ShellWaitId } from './shell-waits.ts';
 import { createBrowserViewerTarget, mountStreamingRuntime, type StreamingRuntimeHandle } from './streaming-runtime.ts';
 import { mountPlayTransport } from './transport-runtime.ts';
+import { mountVgpRuntime, type VgpRuntimeHandle } from './vgp-runtime.ts';
 import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts';
 
 /** Dispatches the pinned recovery event for `waitId` through `shellBinder` when a deadline trips. */
@@ -97,7 +98,6 @@ export async function mountPlayV2Dom(
 
   const launch = parsePlayLaunchParams(globalThis.location?.search ?? '');
   const origin = globalThis.location?.origin ?? '';
-  // Stage 1 has no spectator streaming path yet (Stage 6); keep `#unsupported-watch` unwired & hidden.
   const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name });
   void slice3Binders.siteMeta.loadVersion();
 
@@ -137,6 +137,7 @@ export async function mountPlayV2Dom(
   let hostSettingsBinder: HostSettingsBinderHandle | null = null;
   let s6BindersRef: Slice6BindersHandle | null = null;
   let s7BindersRef: Slice7BindersHandle | null = null;
+  let vgpRuntime: VgpRuntimeHandle | null = null;
   let lastStatsFrame = 0;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
@@ -148,7 +149,10 @@ export async function mountPlayV2Dom(
   });
 
   const enterFatalError = (message: string): void => {
-    for (const d of [connectGuards, streamingRuntime, liveEmulator, s7BindersRef, playTransport]) d?.dispose();
+    [connectGuards, vgpRuntime, streamingRuntime, liveEmulator, s7BindersRef, playTransport].forEach((d) =>
+      d?.dispose(),
+    );
+    vgpRuntime = null;
     streamingRuntime = null;
     liveEmulator = null;
     wsClientRef?.close();
@@ -222,6 +226,7 @@ export async function mountPlayV2Dom(
       liveEmulator?.applyRoomView(view);
       streamingRuntime?.syncRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
+      vgpRuntime?.syncSpectator(isSpectator());
       s6BindersRef?.syncRoomMeta(view);
       s7BindersRef?.syncRoomView(view);
       ensureSfuConnected(view);
@@ -243,6 +248,7 @@ export async function mountPlayV2Dom(
   wsClientRef = wsClient;
   coordinator.attachSignalPort(wsClient);
 
+  const isSpectator = (): boolean => !soloRequested && controller.getLocalSlot() === null;
   const controller = new PlaySessionController({
     localPid: launch.pid,
     wsClient,
@@ -360,6 +366,8 @@ export async function mountPlayV2Dom(
     onToast: (msg) => noticesBinder.showToast(msg, 'info'),
   });
   s7BindersRef = s7Binders;
+  const getTouchSink = () => liveEmulator?.getTouchSink?.();
+  vgpRuntime = mountVgpRuntime({ doc, inputSab, storage: opts.storage, getTouchSink });
   shellBinder = createShellBinder({
     doc,
     localPid: launch.pid,
@@ -370,9 +378,10 @@ export async function mountPlayV2Dom(
     roomCode: launch.roomId,
     sfuProvider: launch.sfuProvider,
     onCopyStatus: (msg) => reportCopyStatusToast(msg, (text) => viewModel?.setStatusMessage(text), noticesBinder),
-    onScreenChange: (_screen, inLobby) => {
+    onScreenChange: (screen, inLobby) => {
       noticesBinder.placeNotices(inLobby);
       playSiteChrome?.feedback.syncVisibility();
+      vgpRuntime?.syncScreen(screen === 'playing', isSpectator());
     },
     onHostControlsRender: (h, mode, auth) => hostSettingsBinder?.syncVisibility(h, mode, auth),
     onDialogChange: (dialog) => s6Binders.syncDialog(dialog),
@@ -481,7 +490,7 @@ export async function mountPlayV2Dom(
       slice3Binders.dispose();
       for (const d of [connectGuards, playTransport, playSiteChrome, hostSettingsBinder]) d?.dispose();
       for (const d of [s7Binders, s6Binders, shellBinder, noticesBinder]) d?.dispose();
-      for (const d of [liveEmulator, streamingRuntime, viewportBinder]) d?.dispose();
+      for (const d of [liveEmulator, streamingRuntime, vgpRuntime, viewportBinder]) d?.dispose();
       controller.close();
     },
   };
