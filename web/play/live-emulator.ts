@@ -315,6 +315,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const applyLoadedRom = (record: LoadedRomRecord): Promise<void> => {
     if (startMatchBtn) startMatchBtn.disabled = false;
     opts.onOwnRomHashed?.(true);
+    const inLobby = !soloRequested && controller.getLatestView()?.state !== 'playing';
+    if (inLobby) onStatus(`Selected ${record.name} — ready to start.`);
     return session.setRom(record);
   };
   const romLoader = bindRomLoader({

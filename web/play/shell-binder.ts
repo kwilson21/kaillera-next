@@ -361,21 +361,18 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       if (!ownRomHashed) return;
       rejectedAttemptId = null;
       if (latestView) {
-        if (latestView.state !== 'playing' && ownRomHashed && state.screen === 'lobby') {
-          if (previewPhase === 'none') previewPhase = 'loading';
-          previewOverlayOpen = false;
-          previewOverlay = 'none';
-        }
         syncFromRoomView(latestView, ownRomHashed);
         return;
       }
       if (!soloRequested) {
-        if (state.screen === 'lobby') {
-          if (previewPhase === 'none') previewPhase = 'loading';
-          previewOverlayOpen = false;
-          previewOverlay = 'none';
-          render();
-        }
+        state = transitionShell(state, {
+          type: 'SET_ROSTER',
+          playerCount: Math.max(1, state.playerCount),
+          readyCount: Math.max(1, state.readyCount),
+          ownRomHashed: true,
+          romSharing: state.romSharing,
+        });
+        render();
         return;
       }
       let next = transitionShell(state, {

@@ -453,12 +453,23 @@ test('mountPlayV2Dom wires vgpRuntime across lobby preview + room-view updates a
 
     probe.hasRom = true;
     probe.onOwnRomHashed(true);
+    assert.equal(vgpRoot.hidden, true, 'selecting a ROM in lobby keeps overlay visible and VGP hidden until playing');
+
+    sock.dispatchEvent(
+      msg(
+        JSON.stringify({ type: 'room-view', view: { ...lobbyView, roomVersion: 2, attemptId: 1, state: 'playing' } }),
+      ),
+    );
     probe.onShellEvent({ type: 'CORE_READY' });
     assert.equal(vgpRoot.hidden, false);
     assert.equal(env.touchBar.hidden, true);
 
-    sock.dispatchEvent(msg(JSON.stringify({ type: 'room-view', view: { ...lobbyView, roomVersion: 2 } })));
-    assert.equal(vgpRoot.hidden, false, 'room-view update must preserve lobby ROM preview VGP visibility');
+    sock.dispatchEvent(
+      msg(
+        JSON.stringify({ type: 'room-view', view: { ...lobbyView, roomVersion: 3, attemptId: 1, state: 'playing' } }),
+      ),
+    );
+    assert.equal(vgpRoot.hidden, false, 'room-view update must preserve playing VGP visibility');
 
     probe.onShellEvent({ type: 'RETURN_TO_LOBBY' });
     assert.equal(vgpRoot.hidden, true);

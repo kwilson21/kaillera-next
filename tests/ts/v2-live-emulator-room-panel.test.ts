@@ -190,7 +190,7 @@ function roomView(state: 'lobby' | 'playing', attemptId: number): RoomView {
 
 const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-test('host flow: the lobby preview hides the overlay, the toolbar Room button brings Start Game back, a real attempt owns the screen', async () => {
+test('host flow: selecting a ROM in lobby keeps overlay visible and enables Start Game without auto-booting', async () => {
   if (!mountLiveEmulator) throw new Error('live-emulator bundle was not built');
   const probe: Probe = {
     focus: 0,
@@ -281,12 +281,25 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     probe.onRom?.({ sha256: 'a'.repeat(64), name: 'ssb64.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) });
     assert.equal(startBtn.disabled, false, 'Start is enabled as soon as a ROM is loaded');
     await settle();
-    assert.equal(overlay.hidden, true, 'the attempt-0 preview is running: its ready hid the overlay (intended)');
-    assert.equal(gameScreen.hidden, false, 'game stage is revealed when ready fires');
-    assert.equal(toolbar.hidden, false, 'toolbar is revealed when ready fires');
+    assert.equal(
+      overlay.hidden,
+      false,
+      'selecting/using a ROM in lobby must keep #overlay visible without auto-booting',
+    );
+    assert.equal(probe.bootParams.length, 0, 'selecting/using a ROM in lobby spawns zero Workers');
+    probe.onRom?.({
+      sha256: 'b'.repeat(64),
+      name: 'smash-remix.z64',
+      sizeBytes: 4,
+      savedAtMs: 0,
+      bytes: new Uint8Array([9, 8, 7, 6]),
+    });
+    await settle();
+    assert.equal(overlay.hidden, false, 'switching ROM via Use keeps overlay open');
+    assert.equal(probe.bootParams.length, 0, 'switching ROM via Use spawns zero Workers');
+    probe.onRom?.({ sha256: 'a'.repeat(64), name: 'ssb64.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) });
+    await settle();
 
-    roomBtn.click();
-    assert.equal(overlay.hidden, false, 'the Room button brings the overlay, and Start Game inside it, back');
     startBtn.click();
     assert.equal(started.length, 1, 'Start Game sends start-attempt for the host');
     assert.equal(started[0]?.mode, 'rollback', 'default mode-select sends rollback');
@@ -302,17 +315,10 @@ test('host flow: the lobby preview hides the overlay, the toolbar Room button br
     startBtn.click();
     assert.equal(started[2]?.mode, 'streaming', 'streaming mode-select sends streaming on start-attempt');
 
-    roomBtn.click();
-    assert.equal(overlay.hidden, true, 'the same button puts the preview back');
-    assert.equal(
-      probe.focus >= 2,
-      true,
-      'the canvas is re-focused, so the unmapped Space key cannot re-toggle the still-focused Room button',
-    );
-
     handle.applyRoomView(roomView('playing', 1));
     assert.equal(probe.refreshes, 1, 'unchanged role and romSha256 must not re-refresh ROM library');
     await settle();
+    assert.equal(probe.bootParams.length, 1, 'entering playing boots the selected ROM');
     const onInputsCb = inputListeners[0];
     assert.ok(onInputsCb);
     const forged = new Uint8Array(
@@ -512,7 +518,14 @@ test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask re
     assert.equal(delayEffective.textContent, 'Auto (4f)');
     assert.equal(predictorSetting.hidden, false);
 
-    // Booted preview worker received neural weights fetch and replayed on ready.
+    // Auto delay computes 4f on Start Game; entering playing boots worker with neural weights and replays on ready.
+    startBtn.click();
+    assert.equal(started[0]?.delay, 4);
+
+    // Enter playing state and verify neural weights + bidirectional gap-ask relay.
+    currentView = roomView('playing', 1);
+    handle.applyRoomView(currentView);
+    await new Promise((r) => setTimeout(r, 15));
     assert.equal(probe.bootParams[0]?.neuralModelB64, validB64);
     assert.equal(probe.neuralWeights.includes(validB64), true);
 
@@ -522,14 +535,6 @@ test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask re
     assert.deepEqual(probe.neuralToggles, [false]);
     assert.equal(store.get('kn-neural-prediction'), '0');
 
-    // Auto delay computes 4f on Start Game.
-    startBtn.click();
-    assert.equal(started[0]?.delay, 4);
-
-    // Enter playing state and verify bidirectional gap-ask relay.
-    currentView = roomView('playing', 1);
-    handle.applyRoomView(currentView);
-    await new Promise((r) => setTimeout(r, 15));
     controlListeners[0]?.(1, { type: 'gap-ask', attemptId: 1, targetSlot: 0, fromFrame: 12, toFrame: 18 });
     assert.deepEqual(probe.gapAsks, [{ fromSlot: 1, targetSlot: 0, fromFrame: 12, toFrame: 18 }]);
     probe.onWorkerMessage?.({

@@ -172,12 +172,16 @@ test('rom-library-binder & loader handle DOM actions, touchRom race, cache coale
 
   const shell = createShellBinder({ doc, localPid: 'p0', soloRequested: false, debugUi: false });
   shell.noteOwnRom(true, null);
-  shell.dispatch({ type: 'CORE_READY' });
-  shell.setPreviewOverlayOpen(true);
   eq('false|true', el(PLAY_IDS.overlay).hidden, el(PLAY_IDS.game).hidden);
   shell.noteOwnRom(true, null);
-  eq('true|false', el(PLAY_IDS.overlay).hidden, el(PLAY_IDS.game).hidden);
+  eq('false|true', el(PLAY_IDS.overlay).hidden, el(PLAY_IDS.game).hidden);
   shell.dispose();
+
+  const soloShell = createShellBinder({ doc, localPid: 'p0', soloRequested: true, debugUi: false });
+  soloShell.noteOwnRom(true, null);
+  soloShell.dispatch({ type: 'CORE_READY' });
+  eq('true|false', el(PLAY_IDS.overlay).hidden, el(PLAY_IDS.game).hidden);
+  soloShell.dispose();
 
   const loaded: string[] = [];
   const act = () => lib.find('active')[0]?.attrs.get('data-hash');
