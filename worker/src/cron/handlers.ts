@@ -118,6 +118,23 @@ export interface R2ObjectSummary {
   readonly uploadedAtMs: number;
 }
 
+export const OG_PREVIEW_TTL_MS = 24 * 60 * 60 * 1000;
+export const OG_PREVIEW_PREFIX = 'og-previews/';
+
+export interface ExpiredOgPreviewRow {
+  readonly roomId: string;
+  readonly objectKey: string;
+}
+
+export interface OgPreviewCleanupDeps {
+  readonly ttlMs?: number;
+  readonly listExpiredRows: (cutoffMs: number) => Promise<readonly ExpiredOgPreviewRow[]>;
+  readonly deleteD1Row: (roomId: string) => Promise<void>;
+  readonly listKnownD1Keys: () => Promise<ReadonlySet<string>>;
+  readonly listR2Objects: (prefix: string) => Promise<readonly R2ObjectSummary[]>;
+  readonly deleteR2Object: (key: string) => Promise<void>;
+}
+
 export interface R2OrphanSweepDeps {
   readonly runId: string;
   readonly nowMs?: () => number;
@@ -130,6 +147,7 @@ export interface R2OrphanSweepDeps {
   readonly listR2PrefixObjects: (prefix: string) => Promise<readonly R2ObjectSummary[]>;
   readonly listKnownD1Keys: (prefix: string) => Promise<ReadonlySet<string>>;
   readonly retentionStorage: RetentionStorageAdapter;
+  readonly ogPreviewCleanup?: OgPreviewCleanupDeps;
   readonly writeHealthStamp?: (stamp: JobHealthStamp) => Promise<void>;
 }
 
@@ -140,10 +158,46 @@ export interface R2OrphanSweepResult {
   readonly retriedFailed: number;
   readonly orphansDeleted: number;
   readonly orphansFailed: number;
+  readonly ogPreviewsDeleted: number;
+  readonly ogPreviewsFailed: number;
   readonly healthStamp: JobHealthStamp;
 }
 
 const SWEEP_PREFIXES = ['diagnostics/', 'training/', 'shared/'] as const;
+
+async function sweepOgPreviews(
+  cleanup: OgPreviewCleanupDeps,
+  nowMs: number,
+): Promise<{ readonly deleted: number; readonly failed: number }> {
+  const ttlMs = cleanup.ttlMs ?? OG_PREVIEW_TTL_MS;
+  const cutoffMs = nowMs - ttlMs;
+  let deleted = 0;
+  let failed = 0;
+
+  const expired = await cleanup.listExpiredRows(cutoffMs);
+  for (const row of expired) {
+    try {
+      await cleanup.deleteR2Object(row.objectKey);
+      await cleanup.deleteD1Row(row.roomId);
+      deleted += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+
+  const [objects, knownKeys] = await Promise.all([cleanup.listR2Objects(OG_PREVIEW_PREFIX), cleanup.listKnownD1Keys()]);
+  for (const obj of objects) {
+    if (knownKeys.has(obj.key)) continue;
+    if (nowMs - obj.uploadedAtMs < ttlMs) continue;
+    try {
+      await cleanup.deleteR2Object(obj.key);
+      deleted += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  return { deleted, failed };
+}
 
 /**
  * Daily R2 retention + retry-queue + prefix-orphan sweep cron (ADR v3.1 D15, D16, K6).
@@ -159,6 +213,8 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
   let retriedFailed = 0;
   let orphansDeleted = 0;
   let orphansFailed = 0;
+  let ogPreviewsDeleted = 0;
+  let ogPreviewsFailed = 0;
 
   try {
     // 1. Delete expired match artifacts strictly R2-before-D1
@@ -205,14 +261,21 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
       }
     }
 
-    const ok = retriedFailed === 0 && orphansFailed === 0;
+    // 4. Expired & orphaned OG preview R2/D1 cleanup
+    if (deps.ogPreviewCleanup) {
+      const ogRes = await sweepOgPreviews(deps.ogPreviewCleanup, nowMs);
+      ogPreviewsDeleted = ogRes.deleted;
+      ogPreviewsFailed = ogRes.failed;
+    }
+
+    const ok = retriedFailed === 0 && orphansFailed === 0 && ogPreviewsFailed === 0;
     const stamp = JobHealthStampSchema.parse({
       job: 'r2-orphan-sweep',
       workflowFile: '.github/workflows/r2-orphan-sweep.yml',
       lastConclusion: ok ? 'success' : 'failure',
       lastSuccessAt: ok ? nowIso : (deps.previousLastSuccessAt ?? nowIso),
       runId: deps.runId,
-      note: `expired=${expiredMatchesProcessed} retried=${retriedDeleted}/${retriedDeleted + retriedFailed} orphans=${orphansDeleted}/${orphansDeleted + orphansFailed}`,
+      note: `expired=${expiredMatchesProcessed} retried=${retriedDeleted}/${retriedDeleted + retriedFailed} orphans=${orphansDeleted}/${orphansDeleted + orphansFailed} og=${ogPreviewsDeleted}/${ogPreviewsDeleted + ogPreviewsFailed}`,
     });
     if (deps.writeHealthStamp) await deps.writeHealthStamp(stamp);
     return {
@@ -222,6 +285,8 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
       retriedFailed,
       orphansDeleted,
       orphansFailed,
+      ogPreviewsDeleted,
+      ogPreviewsFailed,
       healthStamp: stamp,
     };
   } catch (err) {
@@ -241,6 +306,8 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
       retriedFailed,
       orphansDeleted,
       orphansFailed,
+      ogPreviewsDeleted,
+      ogPreviewsFailed,
       healthStamp: stamp,
     };
   }

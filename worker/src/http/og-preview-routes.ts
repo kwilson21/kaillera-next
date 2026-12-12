@@ -3,6 +3,7 @@ import { RoomIdSchema } from '../../../shared/protocol/room-schemas.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
+import type { SqlValue } from '../do/do-schema.ts';
 import type { RoomDirectoryAdapter } from './api-schemas.ts';
 import { SlidingWindowLimiter, getIsolateRoomLookupLimiter } from './rate-limit.ts';
 import { extractBearerToken } from './upload-routes.ts';
@@ -11,6 +12,10 @@ export const OG_FRAME_MAX_BYTES = 50 * 1024;
 export const OG_FRAME_MAX_W = 640;
 export const OG_FRAME_MAX_H = 480;
 export const OG_FRAME_READ_DEADLINE_MS = 5_000;
+export const OG_UPLOAD_IP_MAX_PER_MINUTE = 30;
+export const OG_UPLOAD_ROOM_MAX_PER_MINUTE = 20;
+export const OG_UPLOAD_GLOBAL_MAX_PER_MINUTE = 120;
+const QUOTA_WINDOW_MS = 60_000;
 
 export interface JpegDimensions {
   readonly width: number;
@@ -20,10 +25,14 @@ export interface JpegDimensions {
 export interface OgPreviewRouteDeps {
   readonly tokenSigningSecret: string;
   readonly rooms: Pick<RoomDirectoryAdapter, 'validateUploadScope' | 'getRoomView'>;
+  readonly ipHashSalt?: string;
   readonly db?: D1DatabaseLike;
   readonly ogPreviewsBucket?: R2BucketLike;
   readonly roomLookupLimiter?: SlidingWindowLimiter;
   readonly frameReadDeadlineMs?: number;
+  readonly ogUploadIpMaxPerMin?: number;
+  readonly ogUploadRoomMaxPerMin?: number;
+  readonly ogUploadGlobalMaxPerMin?: number;
 }
 
 type BytesRead =
@@ -35,6 +44,54 @@ function clientIp(headers: Headers): string {
   return (
     sanitizeUserText(headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for') ?? 'unknown', 128) || 'unknown'
   );
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  let out = '';
+  for (const b of new Uint8Array(digest)) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+function asPositiveInt(val: SqlValue | undefined): number {
+  if (typeof val === 'number' && Number.isInteger(val)) return val;
+  if (typeof val === 'string' && /^\d+$/.test(val)) return Number.parseInt(val, 10);
+  return 0;
+}
+
+async function consumeOgQuotaBucket(
+  db: D1DatabaseLike,
+  bucketKey: string,
+  windowId: number,
+  maxHits: number,
+): Promise<boolean> {
+  try {
+    const { results } = await db
+      .prepare(
+        `INSERT INTO og_preview_rate_limits (bucket_key, window_id, hit_count)
+         VALUES (?, ?, 1)
+         ON CONFLICT(bucket_key) DO UPDATE SET
+           hit_count = CASE
+             WHEN og_preview_rate_limits.window_id = excluded.window_id THEN og_preview_rate_limits.hit_count + 1
+             ELSE 1
+           END,
+           window_id = excluded.window_id
+         RETURNING hit_count`,
+      )
+      .bind(bucketKey, windowId)
+      .all();
+    const hitCount = asPositiveInt(results[0]?.['hit_count']);
+    if (hitCount === 1) {
+      await db
+        .prepare('DELETE FROM og_preview_rate_limits WHERE window_id < ?')
+        .bind(windowId - 1)
+        .run();
+    }
+    return hitCount > 0 && hitCount <= maxHits;
+  } catch {
+    // Fail closed if durable quota storage errors when configured.
+    return false;
+  }
 }
 
 /**
@@ -116,11 +173,23 @@ async function readLimitedBytes(req: Request, maxBytes: number, deadlineMs: numb
 export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, nowMs: () => number): void {
   const limiter = deps.roomLookupLimiter ?? getIsolateRoomLookupLimiter();
   const readDeadlineMs = deps.frameReadDeadlineMs ?? OG_FRAME_READ_DEADLINE_MS;
+  const ipMaxPerMin = deps.ogUploadIpMaxPerMin ?? OG_UPLOAD_IP_MAX_PER_MINUTE;
+  const roomMaxPerMin = deps.ogUploadRoomMaxPerMin ?? OG_UPLOAD_ROOM_MAX_PER_MINUTE;
+  const globalMaxPerMin = deps.ogUploadGlobalMaxPerMin ?? OG_UPLOAD_GLOBAL_MAX_PER_MINUTE;
+  const salt = deps.ipHashSalt ?? '';
 
   app.put('/api/v2/rooms/:roomId/frame', async (c) => {
     const now = nowMs();
-    if (!limiter.allow(clientIp(c.req.raw.headers), now)) {
+    const ip = clientIp(c.req.raw.headers);
+    if (!limiter.allow(ip, now)) {
       return c.json({ error: 'Rate limited' }, 429);
+    }
+    const minWindowId = Math.floor(now / QUOTA_WINDOW_MS);
+    if (deps.db) {
+      const ipHash = (await sha256Hex(`${salt}:og-ip:${ip}`)).slice(0, 32);
+      if (!(await consumeOgQuotaBucket(deps.db, `ip:${ipHash}`, minWindowId, ipMaxPerMin))) {
+        return c.json({ error: 'Rate limited' }, 429);
+      }
     }
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
@@ -173,6 +242,16 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
     const dims = parseJpegDimensions(read.bytes);
     if (!dims || dims.width > OG_FRAME_MAX_W || dims.height > OG_FRAME_MAX_H) {
       return c.json({ error: 'Invalid JPEG or dimensions exceed 640x480' }, 400);
+    }
+
+    if (deps.db) {
+      const pidHash = (await sha256Hex(`${salt}:og-pid:${claims.pid}`)).slice(0, 16);
+      if (!(await consumeOgQuotaBucket(deps.db, `room:${roomId}:${pidHash}`, minWindowId, roomMaxPerMin))) {
+        return c.json({ error: 'Rate limited' }, 429);
+      }
+      if (!(await consumeOgQuotaBucket(deps.db, 'global:min', minWindowId, globalMaxPerMin))) {
+        return c.json({ error: 'Rate limited' }, 429);
+      }
     }
 
     const objectKey = `og-previews/${roomId}.jpg`;

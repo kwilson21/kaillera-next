@@ -170,6 +170,22 @@ export const trainingRateLimits = sqliteTable(
 export type TrainingRateLimitRow = typeof trainingRateLimits.$inferSelect;
 export type NewTrainingRateLimitRow = typeof trainingRateLimits.$inferInsert;
 
+export const ogPreviewRateLimits = sqliteTable(
+  'og_preview_rate_limits',
+  {
+    bucketKey: text('bucket_key').primaryKey(),
+    windowId: integer('window_id').notNull(),
+    hitCount: integer('hit_count').notNull(),
+  },
+  (t) => [
+    index('idx_og_preview_rate_limits_window').on(t.windowId),
+    check('chk_og_preview_rate_limits_hit_positive', sql`${t.hitCount} > 0`),
+  ],
+);
+
+export type OgPreviewRateLimitRow = typeof ogPreviewRateLimits.$inferSelect;
+export type NewOgPreviewRateLimitRow = typeof ogPreviewRateLimits.$inferInsert;
+
 export const v2Schema = {
   coreBuilds,
   krecArtifacts,
@@ -179,4 +195,5 @@ export const v2Schema = {
   v2StatsMeta,
   trainingConsent,
   trainingRateLimits,
+  ogPreviewRateLimits,
 } as const;

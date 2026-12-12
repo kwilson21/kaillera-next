@@ -2,11 +2,14 @@ import { z } from '../../../shared/zod-jitless.ts';
 import type { SqlRow, SqlValue } from '../do/do-schema.ts';
 import {
   NeuralPredictorWeightsSchema,
+  OG_PREVIEW_PREFIX,
   runR2OrphanSweep,
   runRefreshNeuralPredictor,
   type CronDispatchDeps,
   type ExpiredMatchBatch,
+  type ExpiredOgPreviewRow,
   type JobHealthStamp,
+  type OgPreviewCleanupDeps,
   type R2ObjectSummary,
   type R2OrphanSweepDeps,
   type RefreshNeuralPredictorDeps,
@@ -56,13 +59,20 @@ export interface D1DatabaseLike {
 export interface CloudflareCronEnvLike {
   readonly DB?: D1DatabaseLike;
   readonly KREC_BUCKET?: R2BucketLike;
+  readonly OG_PREVIEWS_BUCKET?: R2BucketLike;
 }
 
 const CANDIDATE_WEIGHTS_KEY = 'models/neural-predictor/candidate.json';
 const PUBLISHED_WEIGHTS_KEY = 'models/neural-predictor/published.json';
 const HEALTH_STAMP_PREFIX = 'health-stamps/';
+const MAX_R2_LIST_PAGES = 100;
+const R2_LIST_PAGE_SIZE = 1000;
 
 const PublishedVersionSchema = z.object({ modelVersion: z.string().min(1) });
+
+function isSafeOgPreviewKey(key: string): boolean {
+  return key.startsWith(OG_PREVIEW_PREFIX) && !key.includes('..') && !key.includes('\\') && !key.includes('\0');
+}
 
 async function writeR2HealthStamp(bucket: R2BucketLike, stamp: JobHealthStamp): Promise<void> {
   await bucket.put(`${HEALTH_STAMP_PREFIX}${stamp.job}.json`, JSON.stringify(stamp), {
@@ -73,8 +83,10 @@ async function writeR2HealthStamp(bucket: R2BucketLike, stamp: JobHealthStamp): 
 async function listAllPrefixObjects(bucket: R2BucketLike, prefix: string): Promise<R2ObjectSummary[]> {
   const out: R2ObjectSummary[] = [];
   let cursor: string | undefined;
-  for (let page = 0; page < 1000; page += 1) {
-    const res = await bucket.list(cursor ? { prefix, cursor } : { prefix });
+  for (let page = 0; page < MAX_R2_LIST_PAGES; page += 1) {
+    const res = await bucket.list(
+      cursor ? { prefix, cursor, limit: R2_LIST_PAGE_SIZE } : { prefix, limit: R2_LIST_PAGE_SIZE },
+    );
     for (const obj of res.objects) {
       out.push({ key: obj.key, uploadedAtMs: obj.uploaded ? obj.uploaded.getTime() : 0 });
     }
@@ -111,11 +123,54 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
   return {
     r2OrphanSweep: async () => {
       const bucket = env.KREC_BUCKET;
+      const ogBucket = env.OG_PREVIEWS_BUCKET;
       const db = env.DB;
+      const ogPreviewCleanup: OgPreviewCleanupDeps | undefined = ogBucket
+        ? {
+            listExpiredRows: async (cutoffMs: number): Promise<readonly ExpiredOgPreviewRow[]> => {
+              if (!db) return [];
+              const cutoffSec = Math.floor(cutoffMs / 1000);
+              const { results } = await db
+                .prepare(
+                  "SELECT room_id, object_key FROM og_previews WHERE datetime(updated_at) <= datetime(?, 'unixepoch')",
+                )
+                .bind(cutoffSec)
+                .all();
+              const out: ExpiredOgPreviewRow[] = [];
+              for (const row of results) {
+                const roomId = asNonEmptyString(row['room_id']);
+                const objectKey = asNonEmptyString(row['object_key']);
+                if (roomId && objectKey) out.push({ roomId, objectKey });
+              }
+              return out;
+            },
+            deleteD1Row: async (roomId: string): Promise<void> => {
+              if (!db) return;
+              await db.prepare('DELETE FROM og_previews WHERE room_id = ?').bind(roomId).run();
+            },
+            listKnownD1Keys: async (): Promise<ReadonlySet<string>> => {
+              if (!db) return new Set();
+              const { results } = await db.prepare('SELECT object_key FROM og_previews').all();
+              const keys = new Set<string>();
+              for (const row of results) {
+                const objectKey = asNonEmptyString(row['object_key']);
+                if (objectKey) keys.add(objectKey);
+              }
+              return keys;
+            },
+            listR2Objects: (prefix: string) => listAllPrefixObjects(ogBucket, prefix),
+            deleteR2Object: async (key: string): Promise<void> => {
+              if (!isSafeOgPreviewKey(key)) throw new Error(`Rejected unsafe OG preview R2 key: ${key}`);
+              await ogBucket.delete(key);
+            },
+          }
+        : undefined;
+
       const baseDeps: R2OrphanSweepDeps = {
         runId: `cf-r2-orphan-sweep-${nowMs}`,
         nowMs: () => nowMs,
         listExpiredMatches: async (nowIso: string): Promise<readonly ExpiredMatchBatch[]> => {
+          if (!bucket && ogBucket) return [];
           if (!db) throw new Error('D1 binding DB is not configured');
           const { results } = await db
             .prepare('SELECT match_id, object_key FROM krec_artifacts WHERE expires_at <= ?')
@@ -137,6 +192,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           return batches;
         },
         listRetryDeletes: async (nowIso: string): Promise<readonly RetryDeleteItem[]> => {
+          if (!bucket && ogBucket) return [];
           if (!db) throw new Error('D1 binding DB is not configured');
           const { results } = await db
             .prepare('SELECT object_key, match_id FROM r2_delete_queue WHERE next_retry_at <= ?')
@@ -155,10 +211,12 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           await db.prepare('DELETE FROM r2_delete_queue WHERE object_key = ?').bind(objectKey).run();
         },
         listR2PrefixObjects: async (prefix: string): Promise<readonly R2ObjectSummary[]> => {
+          if (!bucket && ogBucket) return [];
           if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
           return listAllPrefixObjects(bucket, prefix);
         },
         listKnownD1Keys: async (prefix: string): Promise<ReadonlySet<string>> => {
+          if (!bucket && ogBucket) return new Set();
           if (!db) throw new Error('D1 binding DB is not configured');
           const { results } = await db
             .prepare('SELECT object_key, session_save_key FROM krec_artifacts WHERE object_key LIKE ?')
@@ -198,13 +256,14 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           },
         },
       };
+      const withOg = ogPreviewCleanup ? { ...baseDeps, ogPreviewCleanup } : baseDeps;
       if (bucket) {
         return runR2OrphanSweep({
-          ...baseDeps,
+          ...withOg,
           writeHealthStamp: (stamp: JobHealthStamp) => writeR2HealthStamp(bucket, stamp),
         });
       }
-      return runR2OrphanSweep(baseDeps);
+      return runR2OrphanSweep(withOg);
     },
 
     refreshNeuralPredictor: async () => {
