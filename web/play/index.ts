@@ -20,6 +20,7 @@ import { createRoomConnectGuards } from './room-connect-guards.ts';
 import { resolveSealFrontier } from './seal-sync.ts';
 import { mountPlaySiteChrome, mountSlice3Binders } from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
+import { mountSlice7Binders, type Slice7BindersHandle } from './s7-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from './sfu-credentials.ts';
 import { createShellBinder, type ShellBinder } from './shell-binder.ts';
@@ -30,8 +31,7 @@ import { bindViewportDom, type ViewportBinderHandle } from './viewport-binder.ts
 
 /** Dispatches the pinned recovery event for `waitId` through `shellBinder` when a deadline trips. */
 export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellWaitId): void {
-  const spec = getShellWait(waitId);
-  shellBinder?.dispatch({ type: spec.recoveryEvent });
+  shellBinder?.dispatch({ type: getShellWait(waitId).recoveryEvent });
 }
 
 /** Reports clipboard confirmation or fallback URL to both `#status-line` and a visible `#toast-container` toast. */
@@ -107,8 +107,7 @@ export async function mountPlayV2Dom(
   }
 
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
+  const wsUrl = `${globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
 
   const inputSab = createInputSab();
   const audioSab = createAudioRingSab(8192);
@@ -137,6 +136,8 @@ export async function mountPlayV2Dom(
   let shellBinder: ShellBinder | null = null;
   let hostSettingsBinder: HostSettingsBinderHandle | null = null;
   let s6BindersRef: Slice6BindersHandle | null = null;
+  let s7BindersRef: Slice7BindersHandle | null = null;
+  let lastStatsFrame = 0;
   const soloRequested = new URLSearchParams(globalThis.location.search).get('solo') === '1';
 
   const connectGuards = createRoomConnectGuards({
@@ -147,12 +148,9 @@ export async function mountPlayV2Dom(
   });
 
   const enterFatalError = (message: string): void => {
-    connectGuards.dispose();
-    streamingRuntime?.dispose();
+    for (const d of [connectGuards, streamingRuntime, liveEmulator, s7BindersRef, playTransport]) d?.dispose();
     streamingRuntime = null;
-    liveEmulator?.dispose();
     liveEmulator = null;
-    playTransport.dispose();
     wsClientRef?.close();
     controllerRef?.close();
     s6BindersRef?.showFatalError(message);
@@ -225,6 +223,7 @@ export async function mountPlayV2Dom(
       streamingRuntime?.syncRoomView(view);
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       s6BindersRef?.syncRoomMeta(view);
+      s7BindersRef?.syncRoomView(view);
       ensureSfuConnected(view);
       playTransport.turnIce.syncRoomView(view);
       if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
@@ -235,9 +234,8 @@ export async function mountPlayV2Dom(
         queryLiveFrontier: liveEmulator ? (slot, attemptId) => liveEmulator!.queryFrontier(slot, attemptId) : null,
         getFallbackFrontier: opts.getHighestContiguousFrame,
         getSnapshotFrame: () => lastSnapshot?.frame ?? null,
-        reportSeal: (attemptId, departedSlot, frontier) => {
-          controllerRef?.reportDepartedSlotSeal(attemptId, departedSlot, frontier);
-        },
+        reportSeal: (attemptId, departedSlot, frontier) =>
+          controllerRef?.reportDepartedSlotSeal(attemptId, departedSlot, frontier),
       });
     },
     onError: connectGuards.handleWsError,
@@ -285,11 +283,7 @@ export async function mountPlayV2Dom(
     onAudioFlush: () => audioRing.flush(),
     onResumeSavedMatch: (meta) => {
       void matchSaveStore
-        .load({
-          roomId: meta.roomId,
-          romSha256: meta.romSha256,
-          coreBuildId: meta.coreBuildId,
-        })
+        .load({ roomId: meta.roomId, romSha256: meta.romSha256, coreBuildId: meta.coreBuildId })
         .then((record) => {
           if (!record) {
             viewModel?.setStatusMessage('Saved match expired before restore.');
@@ -300,13 +294,9 @@ export async function mountPlayV2Dom(
           opts.onRestoredSnapshot?.(record);
           viewModel?.setStatusMessage(`Restored saved match snapshot at frame ${record.meta.frame}.`);
         })
-        .catch(() => {
-          viewModel?.setStatusMessage('Unable to load saved match snapshot.');
-        });
+        .catch(() => viewModel?.setStatusMessage('Unable to load saved match snapshot.'));
     },
-    onDiscardSavedMatch: (meta) => {
-      void matchSaveStore.deleteRoom(meta.roomId).catch(() => undefined);
-    },
+    onDiscardSavedMatch: (meta) => void matchSaveStore.deleteRoom(meta.roomId).catch(() => undefined),
     onLeave: () => {
       streamingRuntime?.dispose();
       streamingRuntime = null;
@@ -319,9 +309,7 @@ export async function mountPlayV2Dom(
   });
 
   const unbindDom = bindPlayUiDom(viewModel, elements);
-  const onBlur = (): void => {
-    controller.handleWindowBlur();
-  };
+  const onBlur = (): void => controller.handleWindowBlur();
   const onPageHide = (): void => {
     if (lastSnapshot) void saveMatchCheckpoint(lastSnapshot.frame, lastSnapshot.bytes).catch(() => {});
   };
@@ -335,9 +323,7 @@ export async function mountPlayV2Dom(
         romSha256: launch.romSha256,
         coreBuildId: launch.coreBuildId,
       });
-      if (savedMeta) {
-        viewModel.setSavedMatchPrompt(savedMeta);
-      }
+      if (savedMeta) viewModel.setSavedMatchPrompt(savedMeta);
     } catch {
       // IndexedDB may be disabled in private browsing; proceed cleanly.
     }
@@ -356,8 +342,24 @@ export async function mountPlayV2Dom(
     sfuProvider: launch.sfuProvider,
     getPeerRttMs: (slot) => coordinator.getRttMs(slot),
     onLeaveRoom: () => viewModel?.leaveRoom(),
+    onTrainingConsentChoice: (choice) => s7BindersRef?.onTrainingConsentChoice(choice),
   });
   s6BindersRef = s6Binders;
+  const s7Binders = mountSlice7Binders({
+    doc,
+    getShellBinder: () => shellBinder,
+    fetchImpl,
+    getRoomId: () => launch.roomId,
+    getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
+    getCanvas: () => hostCanvas,
+    getSlot: () => controller.getLocalSlot() ?? -1,
+    getFrame: () => lastStatsFrame,
+    isPlaying: () => shellBinder?.getState().screen === 'playing',
+    sampleRenderHash: () => liveEmulator?.sampleRenderHash?.() ?? 0,
+    transfers,
+    onToast: (msg) => noticesBinder.showToast(msg, 'info'),
+  });
+  s7BindersRef = s7Binders;
   shellBinder = createShellBinder({
     doc,
     localPid: launch.pid,
@@ -424,6 +426,9 @@ export async function mountPlayV2Dom(
       soloRequested,
       storage: opts.storage ?? undefined,
       fetchImpl: opts.fetchImpl,
+      deferStartMatch: (resume) => {
+        if (!s7Binders.deferUntilConsented('start-match', resume)) resume();
+      },
       onStatus: (msg) => viewModel?.setStatusMessage(msg),
       onCanvasReplaced: (c) =>
         void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],
@@ -450,15 +455,13 @@ export async function mountPlayV2Dom(
         recoverShellWait(shellBinder, 'rom-hash-load');
       },
       startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
-      onStats: (stats) => s6BindersRef?.syncStats(stats),
+      onStats: (stats) =>
+        void [(lastStatsFrame = stats.frame), s6BindersRef?.syncStats(stats), s7Binders.syncStats(stats)],
     });
   }
 
-  if (soloRequested) {
-    viewModel.setStatusMessage('Solo mode ready — drop a .z64 ROM or pick a saved ROM to start.');
-  } else {
-    wsClient.connect();
-  }
+  if (soloRequested) viewModel.setStatusMessage('Solo mode ready — drop a .z64 ROM or pick a saved ROM to start.');
+  else wsClient.connect();
 
   return {
     viewModel,
@@ -471,28 +474,17 @@ export async function mountPlayV2Dom(
     saveMatchCheckpoint,
     showFatalError: enterFatalError,
     dispose() {
-      connectGuards.dispose();
-      playTransport.dispose();
       globalThis.removeEventListener('blur', onBlur);
       globalThis.removeEventListener('pagehide', onPageHide);
       unsubUiBanners();
-      playSiteChrome?.dispose();
-      slice3Binders.dispose();
-      hostSettingsBinder?.dispose();
-      s6Binders.dispose();
-      shellBinder.dispose();
-      noticesBinder.dispose();
-      liveEmulator?.dispose();
-      streamingRuntime?.dispose();
-      viewportBinder?.dispose();
       unbindDom();
+      slice3Binders.dispose();
+      for (const d of [connectGuards, playTransport, playSiteChrome, hostSettingsBinder]) d?.dispose();
+      for (const d of [s7Binders, s6Binders, shellBinder, noticesBinder]) d?.dispose();
+      for (const d of [liveEmulator, streamingRuntime, viewportBinder]) d?.dispose();
       controller.close();
     },
   };
 }
 
-if (typeof document !== 'undefined') {
-  document.addEventListener('DOMContentLoaded', () => {
-    void mountPlayV2Dom(document);
-  });
-}
+if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', () => void mountPlayV2Dom(document));

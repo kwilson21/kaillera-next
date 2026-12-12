@@ -1278,6 +1278,19 @@ describe('EngineSession ROM identity guard (a client never simulates a different
     }
     assert.equal(await qPromise, 88);
     assert.equal(await h.host.queryFrontier(1, 15), null);
+    const rhPromise = h.host.sampleRenderHash(500);
+    const rhm = h.workers[0]?.posted.find((m) => m.kind === 'sample-render-hash');
+    assert.equal(rhm?.kind, 'sample-render-hash');
+    if (rhm?.kind === 'sample-render-hash') {
+      h.workers[0]?.emit({
+        kind: 'render-hash',
+        generation: rhm.generation,
+        requestId: rhm.requestId,
+        hash: 0x1234abcd,
+      });
+    }
+    assert.equal(await rhPromise, 0x1234abcd);
+    assert.equal(await h.host.sampleRenderHash(15), 0);
     h.host.postSealSlot(1, 100);
     assert.deepEqual(h.workers[0]?.posted.at(-1), {
       kind: 'seal-slot',

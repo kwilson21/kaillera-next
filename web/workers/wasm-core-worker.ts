@@ -33,6 +33,7 @@ let generation = 0;
 let stopRequested = false;
 let pendingBoot: Promise<void> | null = null;
 let core: LoadedCore | null = null;
+let activeCanvas: OffscreenCanvas | null = null;
 let driver: EngineDriver | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let earlyRemote: EarlyRemoteInput[] = [];
@@ -111,8 +112,29 @@ function applySealAndPostTail(d: EngineDriver, gen: number, departedSlot: number
   }
 }
 
+function sampleCanvasRenderHash(canvas: OffscreenCanvas | null): number {
+  if (!canvas || !canvas.width || !canvas.height) return 0;
+  try {
+    const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
+    if (!gl || gl.isContextLost() || gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)) return 0;
+    const [w, h] = [gl.drawingBufferWidth, gl.drawingBufferHeight];
+    if (!w || !h) return 0;
+    const pixels = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    let hash = 2166136261;
+    const step = Math.max(4, Math.floor(pixels.length / 4096) & ~3);
+    for (let i = 0; i < pixels.length; i += step) {
+      hash = Math.imul(hash ^ (pixels[i] ?? 0), 16777619) >>> 0;
+    }
+    return hash;
+  } catch {
+    return 0;
+  }
+}
+
 async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
   const gen = msg.generation;
+  activeCanvas = msg.canvas;
   try {
     const loaded = await loadCore(msg.canvas, msg.romBuffer);
     core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
@@ -148,6 +170,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
     schedule(0);
   } catch (err) {
+    activeCanvas = null;
     earlyRemote = [];
     earlyStreaming.clear();
     earlySeals = [];
@@ -161,6 +184,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
 async function handleStop(gen: number): Promise<void> {
   if (stopRequested) return;
   stopRequested = true;
+  activeCanvas = null;
   cancelTimer();
   driver?.stop();
   driver = null;
@@ -247,6 +271,13 @@ scope.addEventListener('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
     if (ok) driver?.resetResyncBaseline(frame);
     post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
+  } else if (msg.kind === 'sample-render-hash') {
+    post({
+      kind: 'render-hash',
+      generation: msg.generation,
+      requestId: msg.requestId,
+      hash: sampleCanvasRenderHash(activeCanvas),
+    });
   } else {
     void handleStop(msg.generation);
   }

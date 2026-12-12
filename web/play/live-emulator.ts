@@ -6,24 +6,13 @@ import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { createAudioGraph } from './audio-graph.ts';
 import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
-import {
-  bindLiveInputControls,
-  N64_BTN_A,
-  N64_BTN_B,
-  N64_BTN_START,
-  N64_BTN_Z,
-  type LiveInputBinding,
-} from './controls.ts';
+import { bindLiveInputControls, N64_BTN_A, N64_BTN_B, N64_BTN_START, N64_BTN_Z } from './controls.ts';
 import { CoreHost, type FrontierWaitHandle } from './core-host.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
-import {
-  fetchNeuralWeightsB64,
-  loadNeuralPredictionEnabled,
-  saveNeuralPredictionEnabled,
-  type NeuralStorageLike,
-} from './neural-weights.ts';
+import * as neuralWeights from './neural-weights.ts';
+import type { NeuralStorageLike } from './neural-weights.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { mountResyncCoordinator } from './resync-coordinator.ts';
 import { bindRomLoader } from './rom-loader.ts';
@@ -56,6 +45,7 @@ export interface LiveEmulatorOptions {
   readonly storage?: NeuralStorageLike | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly onReturnToLobby?: (() => void) | undefined;
+  readonly deferStartMatch?: ((resume: () => void) => void) | undefined;
   readonly onStats?:
     | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
     | undefined;
@@ -68,6 +58,7 @@ export interface LiveEmulatorHandle {
   hasRom(): boolean;
   getAutoDelayFrames(): number;
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
+  sampleRenderHash?(): Promise<number>;
   dispose(): void;
 }
 
@@ -149,7 +140,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const getAutoDelayFrames = (): number =>
     computeAutoDelayFrames(controller.getLatestView(), controller.getLocalSlot(), getPeerRttMs);
 
-  let neuralEnabled = loadNeuralPredictionEnabled(opts.storage);
+  let neuralEnabled = neuralWeights.loadNeuralPredictionEnabled(opts.storage);
   if (optNeural) optNeural.checked = neuralEnabled;
   let neuralModelB64: string | null = null;
   let syncStallClear: () => void = () => {};
@@ -290,7 +281,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   listen(doc, 'pointerdown', () => audio.resumeOnGesture());
   listen(doc, 'keydown', () => audio.resumeOnGesture());
 
-  const controls: LiveInputBinding = bindLiveInputControls(inputSab, doc);
+  const controls = bindLiveInputControls(inputSab, doc);
   const wireTouchBtn = (id: string, mask: number): void => {
     const el = doc.getElementById(id);
     if (!el) return;
@@ -374,11 +365,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   if (optNeural) {
     listen(optNeural, 'change', () => {
       neuralEnabled = optNeural.checked;
-      saveNeuralPredictionEnabled(neuralEnabled, opts.storage);
+      neuralWeights.saveNeuralPredictionEnabled(neuralEnabled, opts.storage);
       host.postSetNeuralEnabled(neuralEnabled);
     });
   }
-  void fetchNeuralWeightsB64(opts.fetchImpl).then((b64) => {
+  void neuralWeights.fetchNeuralWeightsB64(opts.fetchImpl).then((b64) => {
     if (disposed || !b64) return;
     neuralModelB64 = b64;
     if (session.getEngineAttemptId() !== null) host.postLoadNeuralWeights(b64);
@@ -395,9 +386,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
     const players = connectedPlayerCount(view);
     const delay = delayForStart(players, delayAuto?.checked ? String(getAutoDelayFrames()) : delaySelect?.value);
-    controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
-    const modeLabel = mode === 'lockstep' ? 'classic' : mode;
-    onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
+    const launch = (): void => {
+      if (disposed) return;
+      controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
+      const modeLabel = mode === 'lockstep' ? 'classic' : mode;
+      onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
+    };
+    if (opts.deferStartMatch) opts.deferStartMatch(launch);
+    else launch();
   };
   if (startMatchBtn) listen(startMatchBtn, 'click', onStartMatch);
 
@@ -476,6 +472,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       if (attemptId !== undefined && session.getEngineAttemptId() !== attemptId) return Promise.resolve(null);
       return host.queryFrontier(departedSlot);
     },
+    sampleRenderHash: (): Promise<number> => (disposed ? Promise.resolve(0) : host.sampleRenderHash()),
     dispose(): void {
       disposed = true;
       for (const off of detach.splice(0)) off();
