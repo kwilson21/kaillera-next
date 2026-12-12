@@ -1,5 +1,16 @@
 import { PLAY_IDS } from './play-ids.ts';
-import type { ShellRecoveryEvent } from './shell-waits.ts';
+
+export type ShellRecoveryEvent =
+  | 'recovery:teardown-forced'
+  | 'recovery:seal-timeout'
+  | 'recovery:lockstep-absent-abort'
+  | 'recovery:direct-fallback-sfu'
+  | 'recovery:transfer-stall-cancel'
+  | 'recovery:freeze-recover'
+  | 'recovery:clipboard-toast'
+  | 'recovery:ws-connect-timeout'
+  | 'recovery:sfu-attach-timeout'
+  | 'recovery:host-return-timeout';
 
 export const PRIMARY_SCREENS = ['unsupported', 'lobby', 'loading', 'gesture', 'playing', 'error'] as const;
 export type PrimaryScreen = (typeof PRIMARY_SCREENS)[number];

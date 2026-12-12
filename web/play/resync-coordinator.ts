@@ -36,18 +36,21 @@ type Session = {
   readonly targetFrame: number;
   wait: FrontierWaitHandle;
   readonly pending?: Set<number>;
+  readonly targets?: readonly number[];
+  readonly sent?: Set<number>;
   readonly hostSlot?: number;
   readonly transferId?: string;
   payload?: Uint8Array;
   readySent?: boolean;
 };
 
+const inAttempt = (v: RoomView, slot: number): boolean => !v.attemptSlots?.length || v.attemptSlots.includes(slot);
 const seatUnsealed = (s: RoomView['seats'][number]): boolean => Boolean(s.pid && s.sealedAtFrame === null);
 const seatReady = (s: RoomView['seats'][number]): boolean => seatUnsealed(s) && s.connected;
 const hasPeerReconnecting = (v: RoomView | null, host: number): boolean =>
-  Boolean(v?.seats.some((s) => s.slot !== host && seatUnsealed(s) && !s.connected));
+  Boolean(v?.seats.some((s) => s.slot !== host && inAttempt(v, s.slot) && seatUnsealed(s) && !s.connected));
 const readyTargets = (v: RoomView | null, host: number): number[] =>
-  v ? v.seats.flatMap((s) => (s.slot !== host && seatReady(s) ? [s.slot] : [])) : [];
+  v ? v.seats.flatMap((s) => (s.slot !== host && inAttempt(v, s.slot) && seatReady(s) ? [s.slot] : [])) : [];
 
 export class ResyncCoordinator {
   private readonly o: ResyncCoordinatorOptions;
@@ -84,6 +87,7 @@ export class ResyncCoordinator {
   }
 
   getResyncGen = (): number => this.resyncGen;
+  hasActiveTransfers = (): boolean => this.xfer.hasActiveTransfers();
   private aid = (): number | null => this.o.getAttemptId?.() ?? this.o.getView()?.attemptId ?? null;
   private mkWait(cb: () => void): FrontierWaitHandle {
     if (this.o.startWait) return this.o.startWait(cb, 10_000);
@@ -93,7 +97,7 @@ export class ResyncCoordinator {
     return { cancel: done, done };
   }
   private updatePump(): void {
-    const active = !this.disposed && Boolean(this.host || this.guest);
+    const active = !this.disposed && Boolean(this.host || this.guest || this.xfer.hasActiveTransfers());
     if (active && !this.pump) this.pump = setInterval(() => this.xfer.tick(Date.now()), 25);
     if (!active && this.pump) void [clearInterval(this.pump), (this.pump = null)];
   }
@@ -126,8 +130,14 @@ export class ResyncCoordinator {
       if (!ok || view.matchHostSlot !== this.guest.hostSlot) this.endSession('guest', 'host disconnected');
     }
     const pend = this.host?.pending;
-    if (!pend) return;
-    for (const s of pend) if (!view.seats.some((x) => x.slot === s && seatUnsealed(x))) pend.delete(s);
+    if (!pend) return this.updatePump();
+    for (const s of pend) {
+      if (!inAttempt(view, s) || !view.seats.some((x) => x.slot === s && seatUnsealed(x))) {
+        pend.delete(s);
+        if (this.host) this.xfer.confirmDelivery(`${this.host.resyncId}-s${s}`);
+      }
+    }
+    this.updatePump();
     if (pend.size === 0 && this.host) this.commitHost(this.host);
   }
 
@@ -142,7 +152,7 @@ export class ResyncCoordinator {
   private async beginHost(hint: number, reason: 'manual' | 'auto' = 'manual'): Promise<boolean> {
     if (this.disposed || this.preparing || this.committing || this.host || this.guest) return false;
     const [view, slot, aid] = [this.o.getView(), this.o.getLocalSlot(), this.aid()];
-    if (!view || view.state !== 'playing' || slot === null || !aid || aid <= 0) return false;
+    if (!view || view.state !== 'playing' || slot === null || !inAttempt(view, slot) || !aid || aid <= 0) return false;
     if (!this.o.mutantSkipHostAuthCheck && slot !== view.matchHostSlot) return false;
     if (hasPeerReconnecting(view, slot)) {
       this.o.onStatus?.('Cannot resync while a player is reconnecting.');
@@ -171,7 +181,16 @@ export class ResyncCoordinator {
       }
       if (targets.length === 0) return await this.commit(aid, frame, exp.bytes, resyncId);
       const wait = this.mkWait(() => this.host?.resyncId === resyncId && this.endSession('host', 'timed out'));
-      this.host = { attemptId: aid, resyncId, targetFrame: frame, pending: new Set(targets), wait, payload: exp.bytes };
+      this.host = {
+        attemptId: aid,
+        resyncId,
+        targetFrame: frame,
+        pending: new Set(targets),
+        targets,
+        sent: new Set(),
+        wait,
+        payload: exp.bytes,
+      };
       this.updatePump();
       const hdr = { type: 'resync-offer' as const, attemptId: aid, resyncId, hostSlot: slot, targetFrame: frame };
       const [payload, meta] = [exp.bytes, { totalBytes: exp.bytes.byteLength, sha256 }];
@@ -197,6 +216,7 @@ export class ResyncCoordinator {
   }
 
   private commitHost(hs: Session): void {
+    for (const s of hs.targets ?? []) this.xfer.confirmDelivery(`${hs.resyncId}-s${s}`);
     void [(this.host = null), hs.wait.done(), this.updatePump()];
     if (hs.payload) void this.commit(hs.attemptId, hs.targetFrame, hs.payload, hs.resyncId);
   }
@@ -244,21 +264,27 @@ export class ResyncCoordinator {
     if (this.disposed || aid === null || !view || ('attemptId' in msg && msg.attemptId !== aid)) return;
     if (msg.type === 'manual-resync-request') {
       const s = view.seats.find((x) => x.slot === from);
-      if (this.o.getResyncMode() !== 'off' && from === msg.requesterSlot && s && seatReady(s))
+      if (this.o.getResyncMode() !== 'off' && from === msg.requesterSlot && inAttempt(view, from) && s && seatReady(s))
         void this.beginHost(this.lastDesyncFrame ?? -1);
       return;
     }
     if (msg.type === 'resync-ready') {
       const hs = this.host;
-      if (!hs?.pending || msg.resyncId !== hs.resyncId || msg.slot !== from || !hs.pending.delete(from)) return;
+      if (!hs?.pending || msg.resyncId !== hs.resyncId || msg.slot !== from || !hs.pending.has(from)) return;
+      if (msg.ok && !hs.sent?.has(from)) return;
+      hs.pending.delete(from);
+      this.xfer.confirmDelivery(`${hs.resyncId}-s${from}`);
+      this.updatePump();
       if (!msg.ok) this.endSession('host', 'peer rejected snapshot');
       else if (hs.pending.size === 0) this.commitHost(hs);
       return;
     }
     if (!this.o.mutantSkipHostAuthCheck && from !== view.matchHostSlot) return;
     if (msg.type === 'resync-pause' || msg.type === 'resync-offer') {
+      const slot = this.o.getLocalSlot();
       const badHost = !this.o.mutantSkipHostAuthCheck && msg.hostSlot !== view.matchHostSlot;
-      if (badHost || (msg.type === 'resync-offer' && msg.targetSlot !== this.o.getLocalSlot())) return;
+      if (badHost || slot === null || !inAttempt(view, slot)) return;
+      if (msg.type === 'resync-offer' && msg.targetSlot !== slot) return;
       if (this.committing || (msg.type === 'resync-offer' && this.guest?.transferId === msg.transferId)) return;
       const prev = this.guest;
       this.guest = null;
@@ -285,8 +311,15 @@ export class ResyncCoordinator {
   }
 
   private onTransfer(ev: TransferEvent): void {
+    if (this.disposed) return;
+    const hs = this.host;
+    if (hs && ev.transferId.startsWith(`${hs.resyncId}-s`)) {
+      if (ev.type === 'sent') hs.sent?.add(ev.recipientSlot);
+      this.updatePump();
+      return;
+    }
     const [gs, slot] = [this.guest, this.o.getLocalSlot()];
-    if (!gs || this.disposed || ev.transferId !== gs.transferId) return;
+    if (!gs || ev.transferId !== gs.transferId) return;
     const ack = (ok: boolean): void => {
       const m = { type: 'resync-ready' as const, attemptId: gs.attemptId, resyncId: gs.resyncId, slot: slot ?? 0, ok };
       if (slot !== null && gs.hostSlot !== undefined) this.o.transport.sendControl(m, gs.hostSlot);
@@ -300,6 +333,7 @@ export class ResyncCoordinator {
         this.updatePump();
         this.failClosed('Resync confirmation timed out — please retry or leave attempt.');
       });
+      this.updatePump();
       ack(true);
     } else if (ev.type === 'hash-mismatch' || (ev.type === 'cancelled' && ev.role === 'receiver')) {
       ack(false);

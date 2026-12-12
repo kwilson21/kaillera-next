@@ -49,7 +49,7 @@ function mkHarness(seed: number, view: RoomView, mode: HostResyncMode = 'manual'
     setView: (v: RoomView) => [(state.view = v), ...coords.map((c) => c.syncRoomView(v))],
     disposeAll: () => coords.splice(0).forEach((c) => c.dispose()),
     peer(slot: number, extra?: Partial<ResyncCoordinatorOptions>) {
-      const tp = net.createPeer(slot);
+      const tp = extra?.transport ?? net.createPeer(slot);
       const log: string[] = [];
       const core = {
         exportOk: true,
@@ -162,4 +162,36 @@ test('two-phase paused resync, P1 ready/unsealed guards, gen barrier, failures, 
   assert.deepEqual([k4Seen.includes('resync-pause'), desyncs, m1.core.paused()], [false, [120], true]);
   const r = (f: number) => ct.recordInput(1, f, NEUTRAL_INPUT);
   assert.deepEqual([ct.getHighestContiguous(1), r(122), r(150)], [149, false, false]);
+});
+
+test('#704: attemptSlots scopes barrier/requests and transfer completion gates resync-ready & purges senders', async (t) => {
+  const view12: RoomView = { ...mkRoom(12, 3, undefined, 2), attemptSlots: [0, 1] };
+  const h = mkHarness(2, view12);
+  t.after(h.disposeAll);
+  let [buf, lowCb, lastRid] = [0, () => {}, ''];
+  const tp0 = Object.assign(h.net.createPeer(0), {
+    getControlBufferedAmount: () => buf,
+    onControlBufferLow: (cb: () => void) => ((lowCb = cb), () => {}),
+  });
+  const [p0, p1, p2] = [h.peer(0, { transport: tp0 }), h.peer(1), h.peer(2)];
+  p1.tp.onControl((_f, m) => {
+    if (m.type === 'resync-pause') lastRid = m.resyncId;
+  });
+  p2.tp.sendControl({ type: 'manual-resync-request', attemptId: 12, requesterSlot: 2, reason: 'user-opt-in' });
+  await pump(h.net, 4);
+  assert.equal(p0.core.installs, 0);
+
+  buf = 1e9;
+  assert.equal(await p0.coord.requestManualResync(), true);
+  await pump(h.net, 4);
+  assert.equal(p0.coord.hasActiveTransfers(), true);
+  p1.tp.sendControl({ type: 'resync-ready', attemptId: 12, resyncId: lastRid, slot: 1, ok: true });
+  await pump(h.net, 4);
+  assert.equal(p0.core.installs, 0, 'premature resync-ready before transfer sent must not commit');
+
+  buf = 0;
+  lowCb();
+  await pump(h.net);
+  assert.deepEqual([p0.core.installs, p1.core.installs, p2.core.installs], [1, 1, 0]);
+  assert.equal(p0.coord.hasActiveTransfers(), false);
 });

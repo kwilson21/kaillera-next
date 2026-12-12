@@ -118,6 +118,7 @@ export class EngineDriver {
   private readonly stallTimeoutMs: number;
   private readonly tailWaitTimeoutMs: number;
   private readonly recent: N64Input[] = [];
+  private readonly pausedSealFeeds: Array<readonly [number, number, N64Input]> = [];
   private readonly gapScheduler = new GapAskScheduler();
   private simFrame = 0;
   private nextTickMs: number;
@@ -179,6 +180,7 @@ export class EngineDriver {
   }
   resetResyncBaseline(snapshotFrame: number): void {
     if (this.stopped) return;
+    this.pausedSealFeeds.length = 0;
     this.simFrame = snapshotFrame;
     this.pendingInput = null;
     this.recent.length = 0;
@@ -220,10 +222,14 @@ export class EngineDriver {
     return this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 512));
   }
 
-  /** Records and feeds a remote input; ignores slots that are not active remotes of this attempt. */
+  /** Records and feeds a remote input; buffers sealed pre-seal tail even while paused (D7/resync). */
   feedRemote(slot: number, frame: number, input: N64Input): void {
-    if (this.stopped || this.paused || !this.remoteSlots.includes(slot)) return;
-    if (this.tracker.recordInput(slot, frame, input)) this.bridge.feed(slot, frame, input);
+    if (this.stopped || !this.remoteSlots.includes(slot)) return;
+    const seal = this.tracker.getSealFrame(slot);
+    if (this.paused && (seal < 0 || frame >= seal)) return;
+    if (!this.tracker.recordInput(slot, frame, input)) return;
+    if (this.paused) this.pausedSealFeeds.push([slot, frame, input]);
+    else this.bridge.feed(slot, frame, input);
   }
 
   /** Records the remote ack frame (D7) so stalled retransmits start from the oldest unacked frame. */
@@ -254,6 +260,7 @@ export class EngineDriver {
   resume(): void {
     if (!this.paused || this.stopped) return;
     this.paused = false;
+    for (const [s, f, inp] of this.pausedSealFeeds.splice(0)) this.bridge.feed(s, f, inp);
     this.nextTickMs = this.host.nowMs();
     this.fpsWindowStartMs = this.nextTickMs;
     this.fpsWindowFrames = 0;
@@ -401,17 +408,9 @@ export class EngineDriver {
   }
 
   private emitGapAsks(now: number): void {
-    const { attemptId } = this.cfg;
-    const { delayFrames } = this.attempt;
-    for (const ask of this.gapScheduler.collectDueAsks(
-      this.tracker,
-      this.remoteSlots,
-      attemptId,
-      this.simFrame,
-      delayFrames,
-      now,
-    )) {
-      this.host.emitGapAsk?.(ask);
+    const [id, d] = [this.cfg.attemptId, this.attempt.delayFrames];
+    for (const a of this.gapScheduler.collectDueAsks(this.tracker, this.remoteSlots, id, this.simFrame, d, now)) {
+      this.host.emitGapAsk?.(a);
     }
   }
 

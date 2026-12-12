@@ -147,13 +147,18 @@ export class ConfirmedTracker {
   }
 
   exportPreSealTail(departedSlot: number, fromFrame: number): Array<readonly [number, N64Input]> {
+    if (departedSlot < 0 || departedSlot >= MAX_PLAYERS) return [];
     const seal = this.sealFrames[departedSlot] ?? -1;
     if (seal < 0) return [];
+    const start = Math.max(0, fromFrame);
     const out: Array<readonly [number, N64Input]> = [];
-    for (let f = Math.max(0, fromFrame); f < seal; f += 1) {
-      const inp = this.getInput(departedSlot, f);
+    const base = departedSlot * INPUT_RING_CAP;
+    for (let i = 0; i < INPUT_RING_CAP; i += 1) {
+      const f = this.ringFrames[base + i] ?? -1;
+      const inp = f >= start && f < seal ? this.ringInputs[base + i] : undefined;
       if (inp) out.push([f, inp]);
     }
+    out.sort((a, b) => a[0] - b[0]);
     return out;
   }
 
