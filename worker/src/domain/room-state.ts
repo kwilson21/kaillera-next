@@ -1,12 +1,28 @@
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
 import type { GameMode, RoomView, SeatView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
+import {
+  MAX_SPECTATORS,
+  claimSlot as claimLobbySlot,
+  joinSpectator as joinLobbySpectator,
+  releaseSlot as releaseLobbySlot,
+  setPlayerName as setLobbyPlayerName,
+  setRomReady as setLobbyRomReady,
+  updateRoomSettings as updateLobbySettings,
+  vacateLobbySeat,
+  validateReconnectClaims as validateLobbyReconnectClaims,
+} from './room-lobby-ops.ts';
 import type {
+  ClaimSlotResult,
   EndAttemptResult,
   JoinPlayerResult,
   JoinSpectatorResult,
+  LobbyOpResult,
+  ReleaseSlotResult,
   ResultSettlement,
+  RomMetaInput,
   RoomDomainOptions,
+  RoomSettingsPatch,
   SeatRecord,
   SocketCloseResult,
   StartAttemptResult,
@@ -15,7 +31,7 @@ import type {
 import { evaluateSealDeadline, recordSealReport, startSealCollection, type SealCollection } from './seal-frame.ts';
 
 export type * from './room-types.ts';
-export const MAX_SPECTATORS = 16;
+export { MAX_SPECTATORS };
 const MAX_ENDED_ATTEMPTS = 64;
 
 /**
@@ -35,6 +51,9 @@ export class RoomDomain {
   delay = 2;
   gameId: string | null = null;
   romSha256: string | null = null;
+  romName: string | null = null;
+  romSize: number | null = null;
+  romSharing = false;
   sessionSaveHash: string | null = null;
   state: 'lobby' | 'playing' | 'closed' = 'lobby';
   sfuProvider: SfuProvider | null;
@@ -99,7 +118,9 @@ export class RoomDomain {
       existing.connected = true;
       existing.disconnectedAtMs = null;
       existing.sfuOnlyPreferred = sfuOnlyPreferred;
-      if (this.roomOwnerId === pid) this.ownerDisconnectedAtMs = null;
+      if (this.roomOwnerId === null) this.roomOwnerId = existing.pid;
+      if (this.matchHostSlot === null) this.matchHostSlot = existing.slot;
+      if (this.roomOwnerId === existing.pid) this.ownerDisconnectedAtMs = null;
       this.roomVersion += 1;
       return { ok: true, seat: existing, reason: null };
     }
@@ -154,7 +175,7 @@ export class RoomDomain {
       return { ignoredStale: true };
     }
     if (explicitLeave && this.state === 'lobby') {
-      this.vacateLobbySeat(slot);
+      vacateLobbySeat(this, slot);
       this.lastActivityMs = nowMs;
       return { ignoredStale: false };
     }
@@ -166,58 +187,41 @@ export class RoomDomain {
     return { ignoredStale: false };
   }
 
-  private vacateLobbySeat(slot: number): void {
-    const seat = this.seats[slot]!;
-    const expiredPid = seat.pid;
-    seat.pid = null;
-    seat.name = null;
-    seat.connected = false;
-    seat.connectionId = null;
-    seat.disconnectedAtMs = null;
-    seat.romReady = false;
-    seat.sealedAtFrame = null;
-    if (expiredPid !== null && this.roomOwnerId === expiredPid) {
-      const nextOwner = this.seats.find((s) => s.pid !== null && s.connected);
-      this.roomOwnerId = nextOwner ? nextOwner.pid : null;
-      this.ownerDisconnectedAtMs = null;
-    }
-    if (this.matchHostSlot === slot) {
-      const nextHost = this.seats.find((s) => s.pid !== null && s.connected);
-      this.matchHostSlot = nextHost ? nextHost.slot : null;
-    }
-    this.roomVersion += 1;
+  setRomReady(pid: string, ready: boolean, romMeta?: RomMetaInput, nowMs?: number): LobbyOpResult {
+    return setLobbyRomReady(this, pid, ready, romMeta, nowMs);
+  }
+
+  setPlayerName(pid: string, cleanName: string, nowMs?: number): LobbyOpResult {
+    return setLobbyPlayerName(this, pid, cleanName, nowMs);
+  }
+
+  updateRoomSettings(requesterPid: string, patch: RoomSettingsPatch, nowMs?: number): LobbyOpResult {
+    return updateLobbySettings(this, requesterPid, patch, nowMs);
+  }
+
+  claimSlot(
+    pid: string,
+    cleanName: string,
+    slot: number,
+    connectionId: string,
+    sfuOnlyPreferred: boolean,
+    nowMs: number,
+  ): ClaimSlotResult {
+    return claimLobbySlot(this, pid, cleanName, slot, connectionId, sfuOnlyPreferred, nowMs);
+  }
+
+  releaseSlot(pid: string, connectionId: string, nowMs: number): ReleaseSlotResult {
+    return releaseLobbySlot(this, pid, connectionId, nowMs);
   }
 
   /** Join or reconnect a spectator enforcing the hard 16-spectator capacity limit. */
   joinSpectator(pid: string, connectionId: string, nowMs: number): JoinSpectatorResult {
-    if (this.state === 'closed') {
-      return { ok: false, code: 'JOIN_REJECTED', reason: 'Room is closed' };
-    }
-    if (!this.spectators.has(pid) && this.spectators.size >= MAX_SPECTATORS) {
-      return {
-        ok: false,
-        code: 'spectator_capacity_reached',
-        reason: `Room spectator capacity (${MAX_SPECTATORS}) reached`,
-      };
-    }
-    this.spectators.set(pid, { pid, connectionId });
-    this.lastActivityMs = nowMs;
-    this.roomVersion += 1;
-    return { ok: true, code: null, reason: null };
+    return joinLobbySpectator(this, pid, connectionId, nowMs);
   }
 
   /** Validate stateless reconnectToken claims `(pid, seatGeneration, attemptId)` (D5, D17). */
   validateReconnectClaims(pid: string, seatGeneration: number, attemptId: number): number | null {
-    if (this.state === 'closed') return null;
-    if (this.state === 'playing' && attemptId !== 0 && attemptId !== this.attemptId) return null;
-    const seat = this.seats.find(
-      (s) =>
-        s.pid === pid &&
-        s.seatGeneration === seatGeneration &&
-        s.sealedAtFrame === null &&
-        !this.activeSeals.has(s.slot),
-    );
-    return seat ? seat.slot : null;
+    return validateLobbyReconnectClaims(this, pid, seatGeneration, attemptId);
   }
 
   /** Start a new immutable attemptId epoch with fixed delay (D5, D13, D18). */
@@ -413,7 +417,7 @@ export class RoomDomain {
         }
         this.roomVersion += 1;
       } else if (this.state === 'lobby') {
-        this.vacateLobbySeat(slot);
+        vacateLobbySeat(this, slot);
       }
     }
 
@@ -476,6 +480,9 @@ export class RoomDomain {
       delay: this.delay,
       gameId: this.gameId,
       romSha256: this.romSha256,
+      romName: this.romName,
+      romSize: this.romSize,
+      romSharing: this.romSharing,
       sessionSaveHash: this.sessionSaveHash,
       seats: seatViews,
       sfuProvider: this.sfuProvider ?? 'cloudflare-realtime',

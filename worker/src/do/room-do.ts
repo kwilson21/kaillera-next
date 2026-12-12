@@ -1,6 +1,5 @@
 import type { ClientWsMessage, RoomView } from '../../../shared/protocol/room-schemas.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
-import { issueReconnectToken } from '../auth/tokens.ts';
 import { RoomDomain } from '../domain/room-state.ts';
 import { migrateDoStorage } from './do-migrate.ts';
 import type { PortableSqlStorage } from './do-schema.ts';
@@ -8,7 +7,6 @@ import type { DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomResult } from './lobby-view-store.ts';
 import {
   buildAttemptStartedOutcome,
-  buildJoinedOutcome,
   buildLeftOutcome,
   buildRoomViewOutcome,
   buildSealReportOutcome,
@@ -22,9 +20,9 @@ import {
   isSocketConnectionSuperseded,
   parseClientWsMessage,
   seedActiveSealBroadcasts,
-  validateJoinReconnectToken,
 } from './room-do-http.ts';
 import { createRoomDO, type RoomDoEnv } from './room-do-binding.ts';
+import { handleJoinWsMessage, handleLobbyWsMessage, type LobbyWsContext } from './room-do-lobby-ws.ts';
 import { loadPersistedRoomState, persistRoomState, persistSealReportRow } from './room-do-persistence.ts';
 import {
   LOBBY_HEARTBEAT_INTERVAL_MS,
@@ -84,6 +82,7 @@ export class RoomDOController {
   private hydrated = false;
   private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
+  private readonly playerProfiles = new Map<string, { readonly name: string; readonly sfuOnlyPreferred: boolean }>();
   private readonly activeSealBroadcasted = new Set<string>();
   private readonly sfuSessionRateLog = new Map<number | string, number[]>();
   private sfuSessions = new Map<string, SfuSessionRecord>();
@@ -178,6 +177,7 @@ export class RoomDOController {
     this.roomName = sanitizeUserText(input.roomName, 64) || input.roomId;
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.attachments.clear();
+    this.playerProfiles.clear();
     this.activeSealBroadcasted.clear();
     clearSfuSessions(
       this.sfuSessions,
@@ -266,11 +266,23 @@ export class RoomDOController {
     const msg = parsed.data;
     const room = this.room;
 
-    if (msg.type === 'join') return this.handleJoin(room, connectionId, msg, nowMs, wakeBroadcasts);
-
     const att = this.attachments.get(connectionId);
+    if (msg.type === 'join') {
+      return handleJoinWsMessage(this.buildLobbyCtx(room, connectionId, att, nowMs, wakeBroadcasts), msg);
+    }
+
     if (att?.joined && isSocketConnectionSuperseded(room, att)) {
       return this.err('superseded_connection', 'Socket connection has been superseded', wakeBroadcasts);
+    }
+
+    if (
+      msg.type === 'rom-ready' ||
+      msg.type === 'set-name' ||
+      msg.type === 'update-room-settings' ||
+      msg.type === 'claim-slot' ||
+      msg.type === 'release-slot'
+    ) {
+      return handleLobbyWsMessage(this.buildLobbyCtx(room, connectionId, att, nowMs, wakeBroadcasts), msg);
     }
 
     if (msg.type === 'leave') {
@@ -323,62 +335,39 @@ export class RoomDOController {
     return { ok: true, error: null, reply: { type: 'room-view', view: this.viewOf(room) }, broadcasts: wakeBroadcasts };
   }
 
-  private async handleJoin(
+  private buildLobbyCtx(
     room: RoomDomain,
     connectionId: string,
-    msg: Extract<ClientWsMessage, { readonly type: 'join' }>,
+    attachment: RoomSocketAttachment | undefined,
     nowMs: number,
     wakeBroadcasts: readonly RoomBroadcastEvent[],
-  ): Promise<RoomWsOutcome> {
-    if (this.attachments.get(connectionId)?.joined) {
-      return this.err('already_joined', 'WebSocket connection has already joined this room', wakeBroadcasts);
-    }
-
-    const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
-    if (msg.role === 'spectator') {
-      const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
-      if (!specJoin.ok)
-        return this.err(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
-      this.attachSocket(connectionId, msg.pid, 'spectator', null, 0);
-      await this.commitAndPublish(nowMs, false);
-      return buildJoinedOutcome(this.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null);
-    }
-
-    const tokenCheck = await validateJoinReconnectToken(
+  ): LobbyWsContext {
+    return {
       room,
-      msg.pid,
-      msg.reconnectToken,
-      this.tokenSigningSecret,
+      connectionId,
+      attachment,
       nowMs,
-    );
-    if (!tokenCheck.ok) return this.err(tokenCheck.code, tokenCheck.message, wakeBroadcasts);
-
-    const joined = room.joinPlayer(msg.pid, cleanName, connectionId, msg.sfuOnlyPreferred, nowMs);
-    if (!joined.ok || !joined.seat) return this.err('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
-
-    const seat = joined.seat;
-    this.attachSocket(connectionId, msg.pid, 'player', seat.slot, seat.seatGeneration);
-    const exp = Math.floor(nowMs / 1000) + this.reconnectTokenTtlSec;
-    const reconnectToken = await issueReconnectToken(
-      {
-        kind: 'reconnect',
-        roomId: room.roomId,
-        pid: msg.pid,
-        seatGeneration: seat.seatGeneration,
-        attemptId: room.attemptId,
-        exp,
-      },
-      this.tokenSigningSecret,
-    );
-    await this.commitAndPublish(nowMs, false);
-    return buildJoinedOutcome(
-      this.viewOf(room),
       wakeBroadcasts,
-      'player',
-      seat.slot,
-      seat.seatGeneration,
-      reconnectToken,
-    );
+      tokenSigningSecret: this.tokenSigningSecret,
+      reconnectTokenTtlSec: this.reconnectTokenTtlSec,
+      viewOf: (r) => this.viewOf(r),
+      setAttachment: (next) => this.attachments.set(connectionId, next),
+      setGameTitle: (title) => {
+        this.gameTitle = title;
+      },
+      getPlayerProfile: (pid) => this.playerProfiles.get(pid),
+      setPlayerProfile: (pid, name, sfuOnlyPreferred) => {
+        if (!this.playerProfiles.has(pid) && this.playerProfiles.size >= 32) {
+          for (const k of this.playerProfiles.keys()) {
+            if (!room.spectators.has(k) && !room.seats.some((s) => s.pid === k)) this.playerProfiles.delete(k);
+          }
+        }
+        this.playerProfiles.set(pid, { name, sfuOnlyPreferred });
+      },
+      pruneSfu: () =>
+        pruneOrphanedSfuSessions(room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted),
+      commitAndPublish: (ts, force) => this.commitAndPublish(ts, force),
+    };
   }
 
   async handleSocketClose(
@@ -473,16 +462,6 @@ export class RoomDOController {
     if (!this.lobby) return null;
     const base = { view: this.viewOf(this.room), roomName: this.roomName, gameTitle: this.gameTitle, nowMs };
     return await this.lobby.upsertRoom(forceRepublish ? { ...base, forceRepublish: true } : base);
-  }
-
-  private attachSocket(
-    connectionId: string,
-    pid: string,
-    role: 'player' | 'spectator',
-    slot: number | null,
-    seatGeneration: number,
-  ): void {
-    this.attachments.set(connectionId, { connectionId, pid, role, slot, seatGeneration, joined: true });
   }
 
   private err(code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome {

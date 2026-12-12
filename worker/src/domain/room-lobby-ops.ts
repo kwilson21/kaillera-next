@@ -1,0 +1,188 @@
+import { MAX_PLAYERS } from '../../../shared/constants.ts';
+import { findKnownRom } from '../../../shared/roms/known-roms.ts';
+import type { RoomDomain } from './room-state.ts';
+import type * as T from './room-types.ts';
+
+export const MAX_SPECTATORS = 16;
+
+const OK: T.LobbyOpResult = { ok: true, code: null, reason: null };
+const fail = (code: string, reason: string): T.LobbyOpResult => ({ ok: false, code, reason });
+const claimErr = (code: string, reason: string) => ({ ok: false, code, reason, changed: false, seat: null }) as const;
+const releaseErr = (code: string, reason: string) => ({ ok: false, code, reason, changed: false }) as const;
+
+const bump = (room: RoomDomain, nowMs?: number) => {
+  if (nowMs !== undefined) room.lastActivityMs = nowMs;
+  room.roomVersion += 1;
+};
+
+const EMPTY_SEAT = {
+  pid: null,
+  name: null,
+  connected: false,
+  connectionId: null,
+  disconnectedAtMs: null,
+  sfuOnlyPreferred: false,
+  romReady: false,
+  sealedAtFrame: null,
+};
+
+/** Clear a lobby seat and reassign roomOwnerId/matchHostSlot to the lowest connected seat, or null. */
+export function vacateLobbySeat(room: RoomDomain, slot: number): void {
+  const seat = room.seats[slot]!;
+  const expiredPid = seat.pid;
+  Object.assign(seat, EMPTY_SEAT);
+  if (expiredPid !== null && room.roomOwnerId === expiredPid) {
+    room.roomOwnerId = room.seats.find((s) => s.pid !== null && s.connected)?.pid ?? null;
+    room.ownerDisconnectedAtMs = null;
+  }
+  if (room.matchHostSlot === slot)
+    room.matchHostSlot = room.seats.find((s) => s.pid !== null && s.connected)?.slot ?? null;
+  room.roomVersion += 1;
+}
+
+export function setRomReady(
+  room: RoomDomain,
+  pid: string,
+  ready: boolean,
+  romMeta?: T.RomMetaInput,
+  nowMs?: number,
+): T.LobbyOpResult {
+  if (room.state !== 'lobby') return fail('INVALID_STATE', 'ROM readiness can only change in the lobby');
+  const seat = room.seats.find((s) => s.pid === pid);
+  if (!seat) return fail('UNAUTHORIZED', 'Seated player required');
+
+  seat.romReady = ready;
+  if (pid === room.roomOwnerId) {
+    if (ready && romMeta?.sha256) {
+      if (room.romSha256 !== romMeta.sha256) for (const s of room.seats) if (s.pid !== pid) s.romReady = false;
+      Object.assign(room, {
+        romSha256: romMeta.sha256,
+        romName: romMeta.name ?? null,
+        romSize: romMeta.size ?? null,
+        gameId: findKnownRom(romMeta.sha256)?.gameId ?? null,
+      });
+    } else if (!ready) {
+      Object.assign(room, { romSha256: null, romName: null, romSize: null, gameId: null });
+      for (const s of room.seats) s.romReady = false;
+    }
+  }
+  bump(room, nowMs);
+  return OK;
+}
+
+export function setPlayerName(room: RoomDomain, pid: string, cleanName: string, nowMs?: number): T.LobbyOpResult {
+  if (room.state === 'closed') return fail('INVALID_STATE', 'Room is closed');
+  const seat = room.seats.find((s) => s.pid === pid);
+  if (!seat) return fail('UNAUTHORIZED', 'Seated player required');
+  seat.name = cleanName;
+  bump(room, nowMs);
+  return OK;
+}
+
+export function updateRoomSettings(
+  room: RoomDomain,
+  requesterPid: string,
+  patch: T.RoomSettingsPatch,
+  nowMs?: number,
+): T.LobbyOpResult {
+  if (room.roomOwnerId !== requesterPid) return fail('UNAUTHORIZED', 'Only roomOwnerId can update room settings');
+  if (room.state !== 'lobby') return fail('INVALID_STATE', 'Room settings can only be updated in the lobby');
+  if (patch.mode !== undefined) room.mode = patch.mode;
+  if (patch.listed !== undefined) room.listed = patch.listed;
+  if (patch.captureAllowed !== undefined) room.captureAllowed = patch.captureAllowed;
+  if (patch.romSharing !== undefined) room.romSharing = patch.romSharing;
+  if (room.hasPassword) Object.assign(room, { listed: false, captureAllowed: false });
+  if (room.mode === 'streaming') room.romSharing = false;
+  bump(room, nowMs);
+  return OK;
+}
+
+export function claimSlot(
+  room: RoomDomain,
+  pid: string,
+  cleanName: string,
+  slot: number,
+  connectionId: string,
+  sfuOnlyPreferred: boolean,
+  nowMs: number,
+): T.ClaimSlotResult {
+  if (room.state === 'closed') return claimErr('INVALID_STATE', 'Room is closed');
+  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_PLAYERS) return claimErr('INVALID_SLOT', 'Invalid slot');
+  const cur = room.seats.find((s) => s.pid === pid);
+  if (cur && cur.slot === slot) return { ok: true, code: null, reason: null, changed: false, seat: cur };
+  if (room.state !== 'lobby') return claimErr('INVALID_STATE', 'Slots can only be claimed in the lobby');
+  const target = room.seats[slot];
+  if (!target || target.pid !== null) return claimErr('SLOT_OCCUPIED', 'Slot is already occupied');
+
+  const name = cur?.name ?? cleanName;
+  const sfu = cur ? cur.sfuOnlyPreferred : sfuOnlyPreferred;
+  if (cur) {
+    const oldSlot = cur.slot;
+    Object.assign(cur, EMPTY_SEAT);
+    if (room.matchHostSlot === oldSlot) room.matchHostSlot = slot;
+  } else {
+    room.spectators.delete(pid);
+  }
+  Object.assign(target, {
+    ...EMPTY_SEAT,
+    pid,
+    name,
+    seatGeneration: target.seatGeneration + 1,
+    connectionId,
+    connected: true,
+    sfuOnlyPreferred: sfu,
+  });
+  if (room.roomOwnerId === null) {
+    room.roomOwnerId = pid;
+    room.ownerDisconnectedAtMs = null;
+  }
+  if (room.matchHostSlot === null) room.matchHostSlot = slot;
+  bump(room, nowMs);
+  return { ok: true, code: null, reason: null, changed: true, seat: target };
+}
+
+export function releaseSlot(room: RoomDomain, pid: string, connectionId: string, nowMs: number): T.ReleaseSlotResult {
+  if (room.state !== 'lobby') return releaseErr('INVALID_STATE', 'Seats can only be released in the lobby');
+  const cur = room.seats.find((s) => s.pid === pid);
+  if (!cur) {
+    if (room.spectators.has(pid)) return { ok: true, code: null, reason: null, changed: false };
+    return releaseErr('UNAUTHORIZED', 'Room member required');
+  }
+  if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
+    return releaseErr('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
+  }
+  vacateLobbySeat(room, cur.slot);
+  room.spectators.set(pid, { pid, connectionId });
+  room.lastActivityMs = nowMs;
+  return { ok: true, code: null, reason: null, changed: true };
+}
+
+export function joinSpectator(
+  room: RoomDomain,
+  pid: string,
+  connectionId: string,
+  nowMs: number,
+): T.JoinSpectatorResult {
+  if (room.state === 'closed') return fail('JOIN_REJECTED', 'Room is closed');
+  if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
+    return fail('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
+  }
+  room.spectators.set(pid, { pid, connectionId });
+  bump(room, nowMs);
+  return OK;
+}
+
+export function validateReconnectClaims(
+  room: RoomDomain,
+  pid: string,
+  seatGeneration: number,
+  attemptId: number,
+): number | null {
+  if (room.state === 'closed') return null;
+  if (room.state === 'playing' && attemptId !== 0 && attemptId !== room.attemptId) return null;
+  const seat = room.seats.find(
+    (s) =>
+      s.pid === pid && s.seatGeneration === seatGeneration && s.sealedAtFrame === null && !room.activeSeals.has(s.slot),
+  );
+  return seat ? seat.slot : null;
+}

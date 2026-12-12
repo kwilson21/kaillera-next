@@ -55,6 +55,40 @@ export interface SweepDeadlinesResult {
   readonly finalizedSeals: ReadonlyArray<FinalizedSeal>;
 }
 
+export interface RomMetaInput {
+  readonly sha256?: string | null | undefined;
+  readonly name?: string | null | undefined;
+  readonly size?: number | null | undefined;
+}
+
+export interface RoomSettingsPatch {
+  readonly listed?: boolean | undefined;
+  readonly captureAllowed?: boolean | undefined;
+  readonly mode?: GameMode | undefined;
+  readonly romSharing?: boolean | undefined;
+}
+
+export interface LobbyOpResult {
+  readonly ok: boolean;
+  readonly code: string | null;
+  readonly reason: string | null;
+}
+
+export interface ClaimSlotResult {
+  readonly ok: boolean;
+  readonly code: string | null;
+  readonly reason: string | null;
+  readonly changed: boolean;
+  readonly seat: SeatRecord | null;
+}
+
+export interface ReleaseSlotResult {
+  readonly ok: boolean;
+  readonly code: string | null;
+  readonly reason: string | null;
+  readonly changed: boolean;
+}
+
 export interface RoomDomainOptions {
   readonly roomId: string;
   readonly mode: GameMode;
