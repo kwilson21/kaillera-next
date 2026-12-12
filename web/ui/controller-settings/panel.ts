@@ -17,7 +17,6 @@ import {
   settingScope,
 } from './logic.ts';
 import {
-  type ControllerSettingsHost,
   type ControllerSettingsPanel,
   DEFAULT_LEGACY_KEYMAP,
   KEYBOARD_MAP_KEY,
@@ -26,6 +25,7 @@ import {
   RANGE_KEY,
   type TimerHandle,
 } from './model.ts';
+import { buildVgpSection, type ControllerSettingsPanelHost } from './panel-vgp-section.ts';
 import { buildAnalogTuningSection, buildDeadzonesSection, createDomEl, createStickPreview } from './viz.ts';
 
 function clearChildren(node: HTMLElement): void {
@@ -37,7 +37,7 @@ function clearChildren(node: HTMLElement): void {
  * Mount a CSP-clean Controller Settings modal controller onto `host.document`.
  * Pure DOM (`createElement` + `textContent` + CSS classes), zero window globals, zero explicit `any`.
  */
-export function mountControllerSettingsPanel(host: ControllerSettingsHost): ControllerSettingsPanel {
+export function mountControllerSettingsPanel(host: ControllerSettingsPanelHost): ControllerSettingsPanel {
   const doc = host.document;
   const gamepads = host.gamepadManager;
   const storage = host.storage ?? createSafeGamepadStorage();
@@ -61,6 +61,8 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
     });
   const setTimer = host.setTimeout ?? ((cb: () => void, ms: number): TimerHandle => globalThis.setTimeout(cb, ms));
   const clearTimer = host.clearTimeout ?? ((id: TimerHandle) => globalThis.clearTimeout(id));
+  const confirmFn =
+    host.confirm ?? ((msg: string) => (typeof globalThis.confirm === 'function' ? globalThis.confirm(msg) : true));
   const setGpListener = (add: boolean, fn: () => void): void => {
     const custom = add ? host.addGamepadEventListener : host.removeGamepadEventListener;
     const globalFn = add ? globalThis.addEventListener : globalThis.removeEventListener;
@@ -168,11 +170,14 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
       }
       if (button.group === 'face' && lastGroup === null) lastGroup = 'face';
       const onAxis = button.group === 'cbutton' || button.group === 'stick';
-      const padBtn = btn(
-        onAxis ? 'cs-map-bind axis-bind' : 'cs-map-bind',
-        gamepadBindingName(button.bit, profile),
-        () => startRebind(padBtn, 'gamepad', button.bit),
+      const padClass = profile === null ? 'cs-map-bind disabled' : onAxis ? 'cs-map-bind axis-bind' : 'cs-map-bind';
+      const padBtn = btn(padClass, gamepadBindingName(button.bit, profile), () =>
+        startRebind(padBtn, 'gamepad', button.bit),
       );
+      if (profile === null) {
+        padBtn.disabled = true;
+        padBtn.setAttribute('aria-disabled', 'true');
+      }
       const boundCode = keyByBit[String(button.bit)];
       const keyBtn = btn('cs-map-bind', boundCode !== undefined ? keyName(boundCode) : '—', () =>
         startRebind(keyBtn, 'keyboard', button.bit),
@@ -189,6 +194,7 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
 
   const startRebind = (cell: HTMLButtonElement, type: 'gamepad' | 'keyboard', bit: number): void => {
     if (disposed) return;
+    if (type === 'gamepad' && !gamepads.getActiveProfile(localSlot())) return;
     cancelRebind();
     rebindCell = cell;
     rebindPrevText = cell.textContent ?? '—';
@@ -217,9 +223,15 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
     }
 
     const slot = localSlot();
+    const initialPads = gamepads.nativeGetGamepads();
     const assignedIdx = gamepads.getAssignments()[String(slot)]?.gamepadIndex;
-    const assignedPad = assignedIdx === undefined ? undefined : gamepads.nativeGetGamepads()[assignedIdx];
+    const assignedPad =
+      (assignedIdx === undefined ? undefined : initialPads[assignedIdx]) ?? Array.from(initialPads).find(Boolean);
     const baseline = assignedPad ? Array.from(assignedPad.axes) : [];
+    const baselineButtons = new Set<number>();
+    if (assignedPad)
+      for (let i = 0; i < assignedPad.buttons.length; i += 1)
+        if (assignedPad.buttons[i]?.pressed) baselineButtons.add(i);
 
     const pollRebind = (): void => {
       if (!rebindCell || disposed || ac.signal.aborted) return;
@@ -237,7 +249,7 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
         }
       }
       if (!pad) return;
-      const captured = capturedInput(bit, pad.buttons, pad.axes, baseline);
+      const captured = capturedInput(bit, pad.buttons, pad.axes, baseline, baselineButtons);
       if (!captured) return;
       const active = gamepads.getActiveProfile(curSlot);
       if (active) gamepads.saveGamepadProfile(active.id, profileAfterCapture(active.profile, bit, captured));
@@ -260,11 +272,16 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
   };
   const getScope = (): 'game' | 'global' => settingScope(perGameCheckbox?.checked);
 
+  const setModalHidden = (hidden: boolean): void => {
+    if (panel) panel.hidden = hidden;
+    if (backdrop) backdrop.hidden = hidden;
+  };
   const close = (): void => {
     unsubSwitch2?.();
     unsubSwitch2 = null;
     panel?.classList.remove('open');
     backdrop?.classList.remove('visible');
+    setModalHidden(true);
     openState = false;
     stopVizLoop();
     cancelRebind();
@@ -289,7 +306,7 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
 
   const onReset = (): void => {
     if (disposed) return;
-    if (host.confirm && !host.confirm('Reset all controller settings to defaults?')) return;
+    if (!confirmFn('Reset all controller settings to defaults?')) return;
     for (const key of resetStorageKeys(romHash())) safeStore(() => storage.removeItem(key), undefined);
     host.onKeyMapChanged?.(getKeyboardMap());
     const active = gamepads.getActiveProfile(localSlot());
@@ -342,6 +359,11 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
     unsubSwitch2 = null;
     const newBackdrop = createDomEl(doc, 'div', { id: 'cs-backdrop', onClick: close });
     const newPanel = createDomEl(doc, 'div', { id: 'controller-settings' });
+    newPanel.setAttribute('role', 'dialog');
+    newPanel.setAttribute('aria-modal', 'true');
+    newPanel.setAttribute('aria-label', 'Controller Settings');
+    newPanel.hidden = true;
+    newBackdrop.hidden = true;
     backdrop = newBackdrop;
     panel = newPanel;
     const active = gamepads.getActiveProfile(localSlot());
@@ -384,6 +406,7 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
     buildAnalogTuningSection(doc, newPanel, gamepads, getScope);
     newPanel.appendChild(el('div', 'cs-sep'));
     buildDeadzonesSection(doc, newPanel, gamepads, getScope);
+    buildVgpSection(doc, newPanel, host.vgp, close);
     newPanel.appendChild(
       el(
         'div',
@@ -408,6 +431,7 @@ export function mountControllerSettingsPanel(host: ControllerSettingsHost): Cont
     cancelRebind();
     stopVizLoop();
     buildPanel();
+    setModalHidden(false);
     panel?.classList.add('open');
     backdrop?.classList.add('visible');
     openState = true;

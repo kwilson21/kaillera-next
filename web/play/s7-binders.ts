@@ -14,6 +14,7 @@ import type {
   Switch2PanelBridge,
 } from '../ui/controller-settings/model.ts';
 import { mountControllerSettingsPanel } from '../ui/controller-settings/panel.ts';
+import type { ControllerSettingsVgpBridge } from '../ui/controller-settings/panel-vgp-section.ts';
 import {
   startCapturePolicy,
   uploadOgPreview,
@@ -48,10 +49,13 @@ export interface RoomTrainingConsentState {
   readonly anyContributorWithdrawn: boolean;
 }
 
+type ShellBinderPort = Pick<ShellBinder, 'getState' | 'dispatch'> &
+  Partial<Pick<ShellBinder, 'getActiveOverlay' | 'isGameplayVisible'>>;
+
 export interface Slice7BindersOptions {
   readonly doc: Document;
-  readonly shellBinder?: Pick<ShellBinder, 'getState' | 'dispatch'> | null | undefined;
-  readonly getShellBinder?: (() => Pick<ShellBinder, 'getState' | 'dispatch'> | null) | undefined;
+  readonly shellBinder?: ShellBinderPort | null | undefined;
+  readonly getShellBinder?: (() => ShellBinderPort | null) | undefined;
   readonly location?: { readonly hostname: string; readonly search: string } | undefined;
   readonly isLocalDev?: boolean | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
@@ -61,6 +65,7 @@ export interface Slice7BindersOptions {
   readonly storage?: GamepadStorageLike | undefined;
   readonly gamepadManager?: PanelGamepads | undefined;
   readonly switch2?: Switch2PanelBridge | undefined;
+  readonly vgp?: ControllerSettingsVgpBridge | undefined;
   readonly trainingNoticeVersion?: number | undefined;
   readonly randomUuid?: (() => string) | undefined;
   readonly randomBytes?: ((length: number) => Uint8Array) | undefined;
@@ -167,8 +172,10 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
   let settingsPanel: ControllerSettingsPanel | null = null;
   const detach: Array<() => void> = [];
 
-  const getShell = (): Pick<ShellBinder, 'getState' | 'dispatch'> | null =>
+  const getShell = (): ShellBinderPort | null =>
     opts.getShellBinder ? opts.getShellBinder() : (opts.shellBinder ?? null);
+  const isIngameRemapOpen = (sb: ShellBinderPort): boolean =>
+    (sb.getActiveOverlay?.() ?? sb.getState().activeOverlay) === PLAY_IDS.ingameRemap;
 
   const wireClick = (id: string, fn: () => void): void => {
     const el = doc.getElementById(id);
@@ -270,7 +277,11 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     gamepadManager: asWizardGamepadManager(gamepadManager),
     storage: opts.storage,
     getLocalSlot: () => Math.max(0, opts.getSlot?.() ?? 0),
-    onActiveChange: (active) => opts.onRemapActiveChange?.(active),
+    onActiveChange: (active) => {
+      const sb = !active ? getShell() : null;
+      if (sb && isIngameRemapOpen(sb)) sb.dispatch({ type: 'CLOSE_OVERLAY' });
+      opts.onRemapActiveChange?.(active);
+    },
     onSaved: ({ keyMap }) => {
       opts.onKeyMapChanged?.(keyMap);
       settingsPanel?.refreshGrid();
@@ -281,8 +292,21 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
   const startRemapWizard = (): void => {
     if (disposed) return;
     if (settingsPanel?.isOpen()) settingsPanel.close();
-    remapWizard.start(opts.isPlaying?.() ?? false);
+    const inGame = Boolean(opts.isPlaying?.());
+    remapWizard.start(inGame);
+    const sb = inGame ? getShell() : null;
+    if (sb && !isIngameRemapOpen(sb)) sb.dispatch({ type: 'OPEN_OVERLAY', overlay: PLAY_IDS.ingameRemap });
     opts.onStartRemap?.();
+  };
+
+  const rawVgpSel = doc.getElementById(PLAY_IDS.vgpVisibilitySelect);
+  // SAFETY: `#v2-vgp-visibility` is a `<select>` element with string `.value` when present in DOM.
+  const vgpSel = rawVgpSel && 'value' in rawVgpSel ? (rawVgpSel as HTMLSelectElement) : null;
+  const syncVgpSel = (m?: 'auto' | 'show' | 'hide') =>
+    void (vgpSel && opts.vgp && (vgpSel.value = m ?? opts.vgp.getVisibilityMode()));
+  const panelVgp = opts.vgp && {
+    ...opts.vgp,
+    setVisibilityMode: (m: 'auto' | 'show' | 'hide') => void [opts.vgp!.setVisibilityMode(m), syncVgpSel(m)],
   };
 
   const ensureSettingsPanel = (): ControllerSettingsPanel => {
@@ -292,8 +316,9 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
         gamepadManager,
         storage: opts.storage,
         switch2: opts.switch2,
+        vgp: panelVgp,
         getSlot: opts.getSlot,
-        getRomHash: () => opts.getGameName?.() ?? resolveRomHash(),
+        getRomHash: resolveRomHash,
         onKeyMapChanged: opts.onKeyMapChanged,
         onRemapActiveChange: opts.onRemapActiveChange,
         onStartRemap: startRemapWizard,
@@ -329,6 +354,19 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     getShell()?.dispatch({ type: 'CLOSE_OVERLAY' });
     openControllerSettings('remapping');
   });
+  wireClick(PLAY_IDS.toolbarCustomizeTouch, () => {
+    getShell()?.dispatch({ type: 'CLOSE_OVERLAY' });
+    opts.vgp?.openDesignMode();
+  });
+  if (vgpSel && typeof vgpSel.addEventListener === 'function') {
+    syncVgpSel();
+    const onVis = () => {
+      const v = vgpSel.value;
+      if (!disposed && opts.vgp && (v === 'auto' || v === 'show' || v === 'hide')) opts.vgp.setVisibilityMode(v);
+    };
+    vgpSel.addEventListener('change', onVis);
+    detach.push(() => vgpSel.removeEventListener('change', onVis));
+  }
   for (const id of [
     PLAY_IDS.toolbarTrainingConsent,
     PLAY_IDS.toolbarDiagnosticImages,

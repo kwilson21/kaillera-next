@@ -46,6 +46,7 @@ class FakeDomNode extends EventTarget {
   parentElement: FakeDomNode | null = null;
   id = '';
   hidden = false;
+  value = '';
   tabIndex = 0;
   type = '';
   textContent: string | null = '';
@@ -202,6 +203,7 @@ function createFakeDomEnv() {
     doc,
     body,
     touchBar,
+    winListenerCount: (type: string): number => winListeners.get(type)?.size ?? 0,
     emitDocEvent(type: string, ev: Event): void {
       for (const fn of docListeners.get(type) ?? []) fn(ev);
     },
@@ -239,6 +241,7 @@ test('mountVgpRuntime mounts VGP view + design, feeds inputSab during play, and 
 
     // Hidden while in pre-game lobby (playing=false) and suppresses touch emission.
     assert.equal(vgpRoot.hidden, true);
+    assert.deepEqual([env.body.classList.contains('vgp-visible'), env.winListenerCount('resize')], [false, 2]);
     assert.equal(runtime.getSnapshot().visible, false);
 
     for (const aBtn of vgpRoot.findByClass('vgp-a')) {
@@ -253,6 +256,7 @@ test('mountVgpRuntime mounts VGP view + design, feeds inputSab during play, and 
     // Transitioning to playing=true, spectator=false shows VGP, hides #v2-touch-bar, and forwards inputSab touches.
     runtime.syncScreen(true, false);
     assert.equal(vgpRoot.hidden, false);
+    assert.equal(env.body.classList.contains('vgp-visible'), true);
     assert.equal(env.touchBar.hidden, true);
     assert.equal(runtime.getSnapshot().canEmitGameplayInput, true);
 
@@ -270,21 +274,24 @@ test('mountVgpRuntime mounts VGP view + design, feeds inputSab during play, and 
 
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 2, 325, 565));
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 3, 80, 560, stickZone));
-    vgpRoot.dispatchEvent(new FakePointerEvent('pointermove', 3, 130, 560));
+    env.emitDocEvent('pointermove', new FakePointerEvent('pointermove', 3, 130, 560));
     assert.deepEqual(reader.consumeForward(), { buttons: N64_BTN_A, lx: N64_STICK_MAX, ly: 0, cx: 0, cy: 0 });
 
     // Design Mode isolates gameplay input and shows the design overlay.
     runtime.openDesignMode('portrait');
     assert.equal(designOverlay.hidden, false);
+    assert.deepEqual([vgpRoot.hidden, env.body.classList.contains('vgp-visible')], [false, true]);
     assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
 
     // Transitioning to spectator hides both VGP and design overlay.
     runtime.syncScreen(true, true);
     assert.equal(vgpRoot.hidden, true);
+    assert.equal(env.body.classList.contains('vgp-visible'), false);
     assert.equal(designOverlay.hidden, true);
     assert.equal(runtime.getSnapshot().visible, false);
   } finally {
     runtime.dispose();
+    assert.deepEqual([env.winListenerCount('resize'), env.body.classList.contains('vgp-visible')], [0, false]);
     assert.equal(env.body.children.length, 0);
     env.restore();
   }
@@ -379,7 +386,8 @@ test('mountPlayV2Dom wires vgpRuntime across lobby preview + room-view updates a
   );
   Object.assign(env.doc, {
     querySelector: (sel: string) => uiMap.get(sel) ?? null,
-    getElementById: (id: string) => (id === PLAY_IDS.touchBar ? env.touchBar : id === PLAY_IDS.stage ? stage : null),
+    getElementById: (id: string) =>
+      id === PLAY_IDS.touchBar ? env.touchBar : id === PLAY_IDS.stage ? stage : (uiMap.get(`#${id}`) ?? null),
   });
   const sockets: FakeWs[] = [];
   class FakeWs extends EventTarget {
@@ -489,8 +497,22 @@ test('mountPlayV2Dom wires vgpRuntime across lobby preview + room-view updates a
     );
     assert.equal(vgpRoot.hidden, false, 'room-view update must preserve playing VGP visibility');
 
+    const vis = uiMap.get(idSelector(PLAY_IDS.vgpVisibilitySelect))!;
+    for (const v of ['hide', 'show'] as const) {
+      vis.value = v;
+      vis.dispatchEvent(new Event('change'));
+      assert.equal(vgpRoot.hidden, v === 'hide');
+    }
+    uiMap.get(idSelector(PLAY_IDS.toolbarCustomizeTouch))!.dispatchEvent(new Event('click'));
+    assert.equal(env.body.findByClass('vgp-design-overlay')[0]?.hidden, false);
+    const done = env.body.findByClass('vgp-design-btn').find((b) => b.getAttribute('data-vgp-action') === 'done')!;
+    done.dispatchEvent(new Event('click'));
     probe.onShellEvent({ type: 'RETURN_TO_LOBBY' });
     assert.equal(vgpRoot.hidden, true);
+    const seats = lobbyView.seats.map((s) => ({ ...s, pid: s.slot === 0 ? 'other' : null }));
+    const spec = { ...lobbyView, roomVersion: 4, roomOwnerId: 'other', seats };
+    sock.dispatchEvent(msg(JSON.stringify({ type: 'room-view', view: spec })));
+    assert.equal(uiMap.get(idSelector(PLAY_IDS.toolbarCustomizeTouch))!.hidden && vis.hidden, true);
     app.dispose();
     app = null;
     assert.equal(env.body.children.length, 0);
@@ -552,7 +574,7 @@ test('mountVgpRuntime + bindLiveInputControls preserve VGP holds across rAF tick
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 1, 325, 565));
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 2, 285, 395));
     vgpRoot.dispatchEvent(new FakePointerEvent('pointerdown', 3, 80, 560, stickZone));
-    vgpRoot.dispatchEvent(new FakePointerEvent('pointermove', 3, 130, 560));
+    env.emitDocEvent('pointermove', new FakePointerEvent('pointermove', 3, 130, 560));
 
     const flushRaf = (ticks: number): void => {
       for (let i = 0; i < ticks; i++) {

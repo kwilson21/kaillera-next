@@ -128,6 +128,15 @@ test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob
   const clampedOrigin = stickOrigin(zone, 21, 501);
   assert.deepEqual(clampedOrigin, { x: 34, y: 514 });
   assert.deepEqual(originOffset(zone, clampedOrigin), { x: -50, y: -50 });
+
+  // Portrait 86px stick zone (< 2 * STICK_RADIUS) clamps non-inverted bounds; 0.4 cardinal assist snaps minor axis.
+  const portraitZone = makeRect(10, 400, 86, 86);
+  assert.deepEqual(stickOrigin(portraitZone, 5, 495), { x: 10, y: 486 });
+  const assistedX = stickReading(origin, origin.x + 50, origin.y + 15);
+  assert.equal(assistedX.ly, 0);
+  assert.ok(assistedX.lx > 0);
+  assert.equal(stickReading(origin, origin.x + 15, origin.y - 50).lx, 0);
+  assert.ok(stickReading(origin, origin.x + 50, origin.y + 25).ly > 0);
 });
 
 test('vgp-buttons and vgp-stick satisfy CSP, hygiene, and 500-LOC invariants', () => {

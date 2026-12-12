@@ -233,6 +233,18 @@
       "reason": "Toolbar toggle bringing #overlay back during attempt-0 solo preview so host can reach #start-btn."
     },
     {
+      "id": "v2-toolbar-customize-touch",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Opens VGP Design Mode from #more-dropdown to customize touch controls."
+    },
+    {
+      "id": "v2-vgp-visibility",
+      "tag": "select",
+      "category": "architectural",
+      "reason": "Selects VGP visibility mode (Auto/Show/Hide) inside #more-dropdown."
+    },
+    {
       "id": "v2-desync-banner",
       "tag": "div",
       "category": "architectural",

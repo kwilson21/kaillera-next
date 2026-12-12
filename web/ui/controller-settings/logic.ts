@@ -149,9 +149,16 @@ export function capturedInput(
   buttons: ArrayLike<{ readonly pressed: boolean }>,
   axes: ArrayLike<number>,
   baseline: readonly number[],
+  baselineButtons?: Set<number>,
 ): Captured | null {
   for (let i = 0; i < buttons.length; i += 1) {
-    if (buttons[i]?.pressed) return { kind: 'button', index: i };
+    const pressed = Boolean(buttons[i]?.pressed);
+    if (!pressed) {
+      baselineButtons?.delete(i);
+      continue;
+    }
+    if (baselineButtons?.has(i)) continue;
+    return { kind: 'button', index: i };
   }
   if (!isStickBit(bit) && !isCButtonBit(bit)) return null;
   for (let index = 0; index < axes.length; index += 1) {

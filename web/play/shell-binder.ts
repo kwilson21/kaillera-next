@@ -75,6 +75,7 @@ export interface ShellBinderOptions {
   readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
   readonly onHostControlsRender?: ((hostShown: boolean, mode: ShellMode, authoritative: boolean) => void) | undefined;
   readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
+  readonly onRemapOverlayClosed?: (() => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
   readonly navigate?: ((url: string) => void) | undefined;
   readonly onLeave?: () => void;
@@ -83,6 +84,9 @@ export interface ShellBinderOptions {
 export interface ShellBinder {
   getState(): ShellState;
   dispatch(event: ShellEvent): ShellState;
+  getPreviewPhase(): 'none' | 'loading' | 'playing';
+  isGameplayVisible(): boolean;
+  getActiveOverlay(): ShellOverlay;
   setPreviewOverlayOpen(open: boolean): void;
   noteBootRejected(attemptId: number | null): void;
   noteBootRetry?(latestView: RoomView | null): void;
@@ -103,9 +107,13 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let lastScreen: PrimaryScreen | null = null;
   let lastInLobby: boolean | null = null;
   let lastDialog: ShellDialog | null = null;
+  let lastIngameRemapOpen = false;
 
   const applyAndNotify = (effectiveView: ShellViewModel, authoritativeMode?: ShellMode): void => {
     applyShellView(doc, effectiveView, debugUi);
+    const prevRemap = lastIngameRemapOpen;
+    lastIngameRemapOpen = Boolean(effectiveView.shown[PLAY_IDS.ingameRemap]);
+    if (prevRemap && !lastIngameRemapOpen) opts.onRemapOverlayClosed?.();
     const inLobby = Boolean(effectiveView.shown[PLAY_IDS.overlay]);
     if (effectiveView.screen !== lastScreen || inLobby !== lastInLobby) {
       lastScreen = effectiveView.screen;
@@ -159,6 +167,11 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       return state;
     }
     if (state.screen === 'lobby' && previewPhase === 'playing') {
+      if (event.type === 'OPEN_OVERLAY') {
+        previewOverlay = event.overlay;
+        render();
+        return state;
+      }
       if (event.type === 'TOGGLE_OVERLAY') {
         previewOverlay = previewOverlay === event.overlay ? 'none' : event.overlay;
         render();
@@ -337,6 +350,11 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   return {
     getState: () => state,
     dispatch,
+    getPreviewPhase: () => previewPhase,
+    isGameplayVisible: () =>
+      state.screen === 'playing' || (state.screen === 'lobby' && previewPhase === 'playing' && !previewOverlayOpen),
+    getActiveOverlay: () =>
+      state.screen === 'lobby' && previewPhase === 'playing' ? previewOverlay : state.activeOverlay,
     setPreviewOverlayOpen(open: boolean): void {
       if (state.screen !== 'lobby' || previewPhase !== 'playing') return;
       previewOverlayOpen = open;

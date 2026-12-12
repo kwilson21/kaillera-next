@@ -233,7 +233,7 @@ test('vgp-design isolates gameplay input, handles drag + resizeHandle + resize +
 
     // Input isolation: holding A clears (including latches) on entering Design Mode; taps inside Design Mode emit 0.
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 1, 325, 565));
-    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 1, 325, 565));
+    env.emitDocPointer('pointerup', 1, 325, 565);
     model.enterDesignMode('portrait');
     assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
     assert.equal(design.overlay.hidden, false);
@@ -266,7 +266,7 @@ test('vgp-design isolates gameplay input, handles drag + resizeHandle + resize +
 
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 12, 325, 565));
     assert.equal(reader.consumeForward().buttons, N64_BTN_A);
-    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 12, 325, 565));
+    env.emitDocPointer('pointerup', 12, 325, 565);
 
     model.enterDesignMode('landscape');
     model.updateGroupLayout('landscape', 'dpad', { x: -0.5, scale: 0.85 });
@@ -309,8 +309,16 @@ test('vgp-design and VGP stylesheets satisfy CSP, cascade overrides, landscape g
   assert.match(css, /\.vgp-z-portrait\s*\{[^}]*justify-content:\s*flex-start;/s);
   assert.match(css, /\.vgp-design-bar\s+\.vgp-design-btn\s*\{[^}]*min-height:\s*0;/s);
   assert.match(css, /\.vgp-design-bar\s+\.vgp-design-btn:hover/);
-  assert.match(css, /body:has\(#virtual-gamepad:not\(\[hidden\]\)\)\s+#game/);
-  assert.match(css, /body:has\(#virtual-gamepad:not\(\[hidden\]\)\)\s+#stream-overlay/);
+  assert.match(css, /\.vgp-stick-knob\s*\{[^}]*will-change:\s*transform;/s);
+  assert.match(css, /body\.vgp-visible\s+#game,\s*body\.vgp-visible\s+#stream-overlay/s);
+  assert.match(css, /#virtual-gamepad\.vgp-design-active\s*\{[^}]*z-index:\s*124;/s);
+  assert.match(
+    css,
+    /@media\s*\(orientation:\s*portrait\)\s*\{\s*#virtual-gamepad\.vgp-design-active\s*\{[^}]*top:\s*auto;\s*bottom:\s*56px;/s,
+  );
+  assert.equal(css.includes('.vgp-hidden'), false);
+  const playCss = readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8');
+  assert.match(playCss, /#more-dropdown\s*\{[^}]*100vh - 70px[^}]*100dvh - 70px[^}]*overflow-y:\s*auto;/s);
   const landscapeCss = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-landscape.css'), 'utf8');
   assert.match(landscapeCss, /--l-position:\s*static;/);
   assert.match(landscapeCss, /\.vgp-start-landscape/);

@@ -130,7 +130,6 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     if (!view) return;
     if (allowShow === lastShown) return;
     lastShown = allowShow;
-    setShown(view.root, allowShow);
     if (!allowShow) {
       view.clearTouches();
       return;
@@ -150,7 +149,6 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     if (opts.getOrientation) viewOpts.getOrientation = opts.getOrientation;
     view = mountVgpView(viewOpts);
     design = mountVgpDesignMode({ doc, model, view, container: targetContainer });
-    globalThis.addEventListener?.('resize', syncPlayVisibility);
   }
 
   const unsubModel = model.subscribe(syncPlayVisibility);
@@ -165,21 +163,21 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     syncScreen(playing: boolean, spectator: boolean): void {
       const prevPlaying = isPlaying;
       const prevSpectator = lastSpectator;
+      if (prevPlaying === playing && prevSpectator === spectator) return;
       isPlaying = playing;
       lastSpectator = spectator;
       model.setSpectator(spectator);
       if (prevPlaying !== playing) {
         view?.clearTouches();
         activeSink()?.clearLatches?.();
+        if (prevSpectator === spectator) view?.syncLayout();
       }
-      if (playing && !spectator && (prevPlaying !== playing || prevSpectator !== spectator)) view?.syncLayout();
       syncPlayVisibility();
     },
     syncSpectator(spectator: boolean): void {
       if (spectator === lastSpectator) return;
       lastSpectator = spectator;
       model.setSpectator(spectator);
-      if (isPlaying && !spectator) view?.syncLayout();
       syncPlayVisibility();
     },
     setVisibilityMode: (mode) => model.setVisibilityMode(mode),
@@ -205,7 +203,6 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
         globalThis.removeEventListener?.('gamepadconnected', syncGamepad);
         globalThis.removeEventListener?.('gamepaddisconnected', syncGamepad);
       }
-      if (view) globalThis.removeEventListener?.('resize', syncPlayVisibility);
       design?.dispose();
       view?.dispose();
       activeSink()?.clearLatches?.();
