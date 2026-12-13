@@ -99,22 +99,19 @@ export interface RoomWsClientOptions {
   readonly reconnectDeadlineMs?: number;
 }
 
-/** Bounds awaiting server `{ type: 'left' }` acknowledgement via `AbortSignal.timeout` (zero `setTimeout`). */
-export function createLeaveAckWaiter(deadlineMs: number, onSettled: () => void): LeaveAckWaiter {
+/** Creates an idempotent waiter settled cleanly on `{ type: 'left' }`, socket close, or deadline. */
+export function createLeaveAckWaiter(onSettled: () => void): LeaveAckWaiter {
   let done = false;
   let settle: (() => void) | null = null;
-  const sig = AbortSignal.timeout(Math.max(1, deadlineMs));
   const finish = (): void => {
     if (done) return;
     done = true;
-    sig.removeEventListener('abort', finish);
     try {
       onSettled();
     } finally {
       settle?.();
     }
   };
-  sig.addEventListener('abort', finish, { once: true });
   const promise = new Promise<void>((resolve) => {
     if (done) resolve();
     else settle = resolve;

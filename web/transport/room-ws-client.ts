@@ -260,11 +260,17 @@ export class RoomWsClient {
     if (!this.sendLeave()) return (this.close(), null);
     this.clearTimers();
     this.setReconnecting(false);
-    const waiter = senders.createLeaveAckWaiter(deadlineMs, () => {
+    let cancelTimer: (() => void) | null = null;
+    const waiter = senders.createLeaveAckWaiter(() => {
+      const cancel = cancelTimer;
+      cancelTimer = null;
+      cancel?.();
       if (this.leaveAckWaiter === waiter) this.leaveAckWaiter = null;
       this.close();
     });
-    return (this.leaveAckWaiter = waiter).promise;
+    this.leaveAckWaiter = waiter;
+    cancelTimer = this.armTimeout(deadlineMs, () => waiter.resolve());
+    return waiter.promise;
   }
 
   private handleServerMessage(msg: ServerWsMessage): void {
