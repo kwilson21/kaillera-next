@@ -54,8 +54,8 @@ const le = (m: typeof LE): number | undefined => {
   const onStats = (x: { predictions?: number | undefined }) => void (v = x.predictions);
   return (m.mountLiveEmulator({ ...base, roomId: 'R1', soloRequested: true, onStatus: z, onStats }).dispose(), v);
 };
-test('K4 PR5A-2a mutants fail RED: #toolbar-info.active, s6/live-emulator predictions, getStreamStats', async () => {
-  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr5a2a-`);
+test('K4 toolbar stats & predictions mutants fail RED: #toolbar-info.active, live-emulator predictions, getStreamStats', async () => {
+  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-toolbar-stats-`);
   try {
     const m1 = await mut<typeof SB>(tmp, 'web/play/shell-binder.ts', 'PLAY_IDS.infoOverlay', "('info' as never)");
     const m2 = await mut<typeof S6>(tmp, 'web/play/s6-binders.ts', 'stats?.predictions', 'undefined');

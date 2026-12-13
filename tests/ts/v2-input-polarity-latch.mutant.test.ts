@@ -10,7 +10,7 @@ const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const urlOf = (rel: string): string => pathToFileURL(resolve(ROOT, rel)).href;
 
 function withMutated(rel: string, mutate: (s: string) => string, check: string, label: string): void {
-  const dir = mkdtempSync(join(tmpdir(), `kn-pr1a-${label}-`));
+  const dir = mkdtempSync(join(tmpdir(), `kn-input-pol-${label}-`));
   const run = (mod: string): number => {
     const p = join(dir, 'run.mjs');
     writeFileSync(p, check.replace('__MOD__', JSON.stringify(mod)), 'utf8');
@@ -29,7 +29,7 @@ function withMutated(rel: string, mutate: (s: string) => string, check: string, 
   }
 }
 
-test('K4 PR1A TS mutants: CL/CR polarity inversion and dropped WORD_LATCHED_C fail RED', () => {
+test('K4 input polarity/latch mutants fail RED: CL/CR polarity inversion and dropped WORD_LATCHED_C', () => {
   const vgpCheck = `import assert from 'node:assert/strict';import { computeButtonsAndCStick, VGP_BUTTONS, VGP_C_AXIS_MAX } from __MOD__;
 const cl = VGP_BUTTONS.find((b) => b.label === 'CL'), cr = VGP_BUTTONS.find((b) => b.label === 'CR');
 assert.deepEqual([cl?.index, cl?.cSign, cr?.index, cr?.cSign], [20, 1, 21, -1]); assert.equal(computeButtonsAndCStick(new Set([20])).cx, VGP_C_AXIS_MAX); assert.equal(computeButtonsAndCStick(new Set([21])).cx, -VGP_C_AXIS_MAX);`;

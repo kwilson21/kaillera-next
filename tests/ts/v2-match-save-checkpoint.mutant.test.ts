@@ -51,8 +51,8 @@ const checkRes = async (m: typeof ES): Promise<boolean> => {
   await es.setRom({ sha256: 'a'.repeat(64), name: 'r.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) });
   return (await es.restoreMatchSnapshot(50, new Uint8Array([1, 2])), es.dispose(), resumed);
 };
-test('K4 PR5A-2b mutants fail RED: non-pausing checkpoint & host.resume()', async () => {
-  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr5a2b-`);
+test('K4 match save checkpoint mutants fail RED: non-pausing checkpoint and host.resume()', async () => {
+  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-match-save-`);
   try {
     const [p1, f1, r1] = [
       'web/play/core-host.ts',

@@ -46,8 +46,8 @@ const c2 = (m: typeof SM) => {
   return [!spec.shown[PLAY_IDS.toolbarResetCombo], rb.hidden] as const;
 };
 
-test('K4 PR4B-2b mutants fail RED: 4B2b-M1 VGP fs guard, 4B2b-M2 resetCombo/roomBtn, 4B2b-M3 unresolved banner', async () => {
-  const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr4b2b-`);
+test('K4 VGP fullscreen & banner mutants fail RED: VGP fullscreen guard, resetCombo/roomBtn, and unresolved banner', async () => {
+  const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-vgp-fs-`);
   try {
     const m1 = await mu<typeof CR>(t, 'play-chrome-runtime.ts', '?.visible !== true', '?.visible !== undefined');
     const m2a = await mu<typeof SM>(t, 'shell-machine.ts', "inPlaying && state.role !== 'spectator'", 'inPlaying');

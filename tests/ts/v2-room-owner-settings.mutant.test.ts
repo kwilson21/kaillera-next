@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 import * as Ops from '../../worker/src/domain/room-lobby-ops.ts';
 import * as Rs from '../../worker/src/domain/room-state.ts';
 
-let [tmp, seq] = [mkdtempSync(join(tmpdir(), 'kn-pr2a1-mut-')), 0];
+let [tmp, seq] = [mkdtempSync(join(tmpdir(), 'kn-owner-settings-')), 0];
 test.after(() => rmSync(tmp, { recursive: true, force: true }));
 const bo = { bundle: true, format: 'esm' as const, platform: 'node' as const, logLevel: 'silent' as const };
 async function mut<T>(rel: string, find: RegExp | string, rep: string): Promise<T> {
@@ -23,7 +23,7 @@ async function mut<T>(rel: string, find: RegExp | string, rep: string): Promise<
 const b = { roomId: 'M1', mode: 'rollback' as const, listed: true, hasPassword: false, captureAllowed: false };
 const seed = (r: Rs.RoomDomain) => (['p1', 'p2'].forEach((p) => r.joinPlayer(p, p, p, false, 1000)), r);
 
-test('K4 PR2A-1 mutants fail RED: #734 owner restore and updateRoomSettings owner/password clamp', async () => {
+test('K4 room owner settings mutants fail RED: #734 owner restore and owner/password clamping', async () => {
   const check734 = (mod: typeof Rs) => {
     const r = seed(new mod.RoomDomain({ ...b, nowMs: 1000 }));
     r.handleSocketClose(1, 1, 'p2', 1100, false);

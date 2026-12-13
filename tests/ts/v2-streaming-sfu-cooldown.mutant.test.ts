@@ -35,9 +35,9 @@ const c2a = (x: typeof CR, r = { playoutDelayHint: 0.4 }, e = { track: tk('v'), 
   ((w) => ((w.ontrack = set0), pc0.ontrack(e), w.close(), !r.playoutDelayHint))(x.createDefaultPeerConnection());
 const c2b = (m: typeof SV, op = false, u = (x: boolean) => void (x && (op = true))) =>
   ((vw) => (vw.attachStream(st0), vw.dispose(), op))(m.createStreamViewer({ doc, stage: st, onUnmuteBannerChange: u }));
-test('K4 PR4B-1 mutants fail RED: 4B1-M1 stream-session, 4B1-M2 receiver/unmute, 4B1-M3 #736 cooldown', async () => {
+test('K4 streaming SFU cooldown mutants fail RED: stream-session, receiver/unmute, and #736 cooldown', async () => {
   const prevRtc = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection');
-  const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr4b1-`);
+  const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-stream-sfu-`);
   try {
     Reflect.set(globalThis, 'RTCPeerConnection', new Proxy(Object, { construct: () => pc0 }));
     const c3 = async (m: typeof TR) => {
