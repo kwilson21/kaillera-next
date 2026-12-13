@@ -30,8 +30,10 @@ export interface RosterSpectatorInput {
 export interface BuildRosterViewInput {
   readonly players: readonly RosterPlayerInput[];
   readonly spectators: readonly RosterSpectatorInput[];
+  readonly spectatorCount?: number | undefined;
   readonly ownerId: string | null;
   readonly selfId: string | null;
+  readonly canClaim?: boolean | undefined;
 }
 
 export interface RosterSlotView {
@@ -146,7 +148,7 @@ export function buildRosterView(input: BuildRosterViewInput): RosterView {
     spectators,
     occupiedCount,
     readyCount,
-    spectatorCount: spectators.length,
+    spectatorCount: input.spectatorCount ?? spectators.length,
   };
 }
 

@@ -335,6 +335,12 @@
       "reason": "Return-to-lobby action button inside #v2-stall-banner (#570)."
     },
     {
+      "id": "v2-guest-advanced-info",
+      "tag": "p",
+      "category": "architectural",
+      "reason": "Guest-visible Advanced details hint explaining host-configured match settings."
+    },
+    {
       "id": "v2-diag-meta",
       "tag": "div",
       "category": "debug-diagnostic",

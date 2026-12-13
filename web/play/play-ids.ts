@@ -58,6 +58,7 @@ export const PLAY_IDS = {
   startBtn: 'start-btn',
   overlaySettingsBtn: 'overlay-settings-btn',
   playerControls: 'player-controls',
+  v2GuestAdvancedInfo: 'v2-guest-advanced-info',
   guestStatus: 'guest-status',
   leaveBtn: 'leave-btn',
   watchInsteadRow: 'watch-instead-row',

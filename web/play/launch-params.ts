@@ -4,6 +4,7 @@ export interface PlayLaunchParams {
   readonly roomId: string;
   readonly pid: string;
   readonly name: string;
+  readonly hasExplicitName: boolean;
   readonly role: 'player' | 'spectator';
   readonly sfuProvider: SfuProviderKind;
   readonly sfuOnlyPreferred: boolean;
@@ -20,6 +21,7 @@ export function parsePlayLaunchParams(search: string, hash = ''): PlayLaunchPara
   const rawRoom = params.get('room') ?? 'DEMO01';
   const rawPid = params.get('pid') ?? `p-${Math.random().toString(36).slice(2, 10)}`;
   const rawName = params.get('name') ?? 'Player';
+  const hasExplicitName = params.has('name') && (params.get('name') ?? '').trim().length > 0;
   const rawRole = params.get('role');
   const rawSfu = params.get('sfu');
   const rawRom = params.get('romSha256');
@@ -30,6 +32,7 @@ export function parsePlayLaunchParams(search: string, hash = ''): PlayLaunchPara
     roomId: rawRoom.slice(0, 16),
     pid: rawPid.slice(0, 64),
     name: rawName.slice(0, 24),
+    hasExplicitName,
     role: rawRole === 'spectator' || params.get('spectate') === '1' ? 'spectator' : 'player',
     sfuProvider: rawSfu === 'livekit' ? 'livekit' : 'cloudflare-realtime',
     sfuOnlyPreferred: params.get('sfuOnly') === '1' || params.get('sfuOnly') === 'true',

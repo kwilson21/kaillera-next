@@ -8,9 +8,14 @@ import {
   type UnsupportedOverlayHandle,
 } from './browser-probe.ts';
 import type { ClipboardTarget } from './clipboard.ts';
+import type { StorageLike } from './host-settings.ts';
+import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
+import type { PlayLaunchParams } from './launch-params.ts';
 import { bindPlayerNameDom, type PlayerNameBinderHandle } from './name-binder.ts';
 import type { NoticesBinderHandle } from './notices-binder.ts';
+import { persistPlayerName, resolveInitialPlayerName } from './player-name.ts';
 import { bindRosterDom, type RosterBinderHandle } from './roster-binder.ts';
+import type { RosterPlayerInput, RosterSpectatorInput } from './roster-view.ts';
 import type { ShellBinder } from './shell-binder.ts';
 import { bindSiteMetaDom, buildPlaySessionContext, type SiteMetaBinderHandle } from './site-meta-binder.ts';
 
@@ -77,6 +82,82 @@ export interface Slice3BindersHandle {
   readonly playerName: PlayerNameBinderHandle;
   readonly siteMeta: SiteMetaBinderHandle;
   dispose(): void;
+}
+
+/** Projects an authoritative `RoomView` into `RosterBinderHandle.render(...)`. */
+export function syncRoomRoster(
+  roster: RosterBinderHandle,
+  view: RoomView,
+  selfId: string | null,
+  canClaim: boolean,
+): void {
+  const players: RosterPlayerInput[] = [];
+  for (const seat of view.seats) {
+    if (seat.pid === null) continue;
+    players.push({
+      id: seat.pid,
+      slot: seat.slot,
+      name: seat.name ?? `P${seat.slot + 1}`,
+      romReady: seat.romReady,
+      connected: seat.connected,
+    });
+  }
+  const spectators: RosterSpectatorInput[] = [];
+  if (view.spectators) {
+    for (const spec of view.spectators) {
+      spectators.push({ id: spec.pid, name: spec.name ?? 'Spectator' });
+    }
+  }
+  roster.render({
+    players,
+    spectators,
+    spectatorCount: view.spectatorCount,
+    ownerId: view.roomOwnerId,
+    selfId,
+    canClaim,
+  });
+}
+
+export interface PlaySlice3WsPort {
+  updatePendingName(name: string): void;
+  sendSetName(name: string): boolean;
+  sendClaimSlot(slot: number): boolean;
+}
+
+export function emitPlayStartupAnnouncements(): void {
+  console.log('kaillera-next — v0.9 forever');
+  console.log('Welcome to a new EmuLinker Server!');
+  console.log('Edit language.properties to setup your login announcements');
+}
+
+export function prepSlice3(
+  doc: Document,
+  origin: string,
+  launch: PlayLaunchParams,
+  opts: { readonly fetchImpl?: typeof fetch | undefined; readonly storage?: StorageLike | null | undefined },
+  getWs: () => PlaySlice3WsPort | null,
+) {
+  emitPlayStartupAnnouncements();
+  const shareUrl = tryBuildInviteUrl({ origin, roomCode: launch.roomId, sfuProvider: launch.sfuProvider }) ?? undefined;
+  const onWatchInstead = () => navigateToSpectate({ origin, roomCode: launch.roomId, sfuProvider: launch.sfuProvider });
+  const initialName = resolveInitialPlayerName(launch.hasExplicitName ? launch.name : null, opts.storage);
+  return {
+    initialName,
+    options: {
+      doc,
+      fetchImpl: opts.fetchImpl,
+      initialName,
+      onNameCommit: (normalized: string): void => {
+        persistPlayerName(normalized, opts.storage);
+        const ws = getWs();
+        ws?.updatePendingName(normalized);
+        ws?.sendSetName(normalized);
+      },
+      onClaimSlot: (slot: number): void => void getWs()?.sendClaimSlot(slot),
+      shareUrl,
+      onWatchInstead,
+    } satisfies Slice3BindersOptions,
+  };
 }
 
 /** Unites all Slice 3 pure view-model DOM binders with zero inline styles and sole `setShown` visibility. */

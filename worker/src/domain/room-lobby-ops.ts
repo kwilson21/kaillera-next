@@ -1,9 +1,19 @@
 import { MAX_PLAYERS } from '../../../shared/constants.ts';
+import { MAX_SPECTATORS } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import type { RoomDomain } from './room-state.ts';
 import type * as T from './room-types.ts';
 
-export const MAX_SPECTATORS = 16;
+export { MAX_SPECTATORS };
+
+// oxlint-disable-next-line no-control-regex -- intentionally stripping ASCII/C1 control and Unicode Bidi_Control (D17)
+const BIDI_AND_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function normalizeName(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.normalize('NFKC').replace(BIDI_AND_CONTROL_RE, '').trim().slice(0, 24);
+  return clean.length > 0 ? clean : null;
+}
 
 const OK: T.LobbyOpResult = { ok: true, code: null, reason: null };
 const fail = (code: string, reason: string): T.LobbyOpResult => ({ ok: false, code, reason });
@@ -72,11 +82,21 @@ export function setRomReady(
 
 export function setPlayerName(room: RoomDomain, pid: string, cleanName: string, nowMs?: number): T.LobbyOpResult {
   if (room.state === 'closed') return fail('INVALID_STATE', 'Room is closed');
+  const normalized = normalizeName(cleanName);
+  if (!normalized) return fail('BAD_MESSAGE', 'Player name cannot be empty');
   const seat = room.seats.find((s) => s.pid === pid);
-  if (!seat) return fail('UNAUTHORIZED', 'Seated player required');
-  seat.name = cleanName;
-  bump(room, nowMs);
-  return OK;
+  if (seat) {
+    seat.name = normalized;
+    bump(room, nowMs);
+    return OK;
+  }
+  const spec = room.spectators.get(pid);
+  if (spec) {
+    spec.name = normalized;
+    bump(room, nowMs);
+    return OK;
+  }
+  return fail('UNAUTHORIZED', 'Room member required');
 }
 
 export function updateRoomSettings(
@@ -100,7 +120,7 @@ export function updateRoomSettings(
 export function claimSlot(
   room: RoomDomain,
   pid: string,
-  cleanName: string,
+  cleanName: string | null,
   slot: number,
   connectionId: string,
   sfuOnlyPreferred: boolean,
@@ -115,7 +135,8 @@ export function claimSlot(
   const target = room.seats[slot];
   if (!target || target.pid !== null) return claimErr('SLOT_OCCUPIED', 'Slot is already occupied');
 
-  const name = cur?.name ?? cleanName;
+  const specName = !cur ? (room.spectators.get(pid)?.name ?? null) : null;
+  const name = cur?.name ?? normalizeName(cleanName) ?? specName;
   const sfu = cur ? cur.sfuOnlyPreferred : sfuOnlyPreferred;
   if (cur) {
     const oldSlot = cur.slot;
@@ -153,8 +174,9 @@ export function releaseSlot(room: RoomDomain, pid: string, connectionId: string,
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return releaseErr('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }
+  const curName = cur.name;
   vacateLobbySeat(room, cur.slot);
-  room.spectators.set(pid, { pid, connectionId });
+  room.spectators.set(pid, { pid, name: curName, connectionId });
   room.lastActivityMs = nowMs;
   return { ok: true, code: null, reason: null, changed: true };
 }
@@ -164,13 +186,14 @@ export function joinSpectator(
   pid: string,
   connectionId: string,
   nowMs: number,
+  name: string | null = null,
 ): T.JoinSpectatorResult {
   if (room.state === 'closed') return fail('JOIN_REJECTED', 'Room is closed');
   if (room.seats.some((s) => s.pid === pid)) return fail('JOIN_REJECTED', 'PID belongs to an active player seat');
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return fail('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }
-  room.spectators.set(pid, { pid, connectionId });
+  room.spectators.set(pid, { pid, name: normalizeName(name), connectionId });
   bump(room, nowMs);
   return OK;
 }

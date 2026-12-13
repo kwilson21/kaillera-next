@@ -9,6 +9,12 @@
 
 export const DEFAULT_PLAYER_NAME = 'Player';
 export const PLAYER_NAME_MAX_LENGTH = 24;
+export const PLAYER_NAME_STORAGE_KEY = 'kaillera-name';
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
 
 function stripControlFormatAndAngles(text: string): string {
   return text.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, '').replace(/[<>]/g, '');
@@ -67,4 +73,42 @@ export function shouldShowNameHint(name: string | null | undefined): boolean {
   if (name === null || name === undefined) return false;
   const trimmed = name.trim();
   return trimmed.length > 0 && trimmed.toLowerCase() === 'player';
+}
+
+function resolveDefaultStorage(): StorageLike | null {
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves initial player name: explicit non-empty URL `?name=`, else saved non-empty
+ * `localStorage('kaillera-name')`, else `'Player'`.
+ */
+export function resolveInitialPlayerName(explicitUrlName: string | null, storage?: StorageLike | null): string {
+  const fromUrl = sanitizeWithoutFallback(explicitUrlName);
+  if (fromUrl.length > 0) return fromUrl;
+  const store = storage === undefined ? resolveDefaultStorage() : storage;
+  if (store) {
+    try {
+      const fromStorage = sanitizeWithoutFallback(store.getItem(PLAYER_NAME_STORAGE_KEY));
+      if (fromStorage.length > 0) return fromStorage;
+    } catch {
+      // Ignore storage read errors in restricted browsing contexts.
+    }
+  }
+  return DEFAULT_PLAYER_NAME;
+}
+
+/** Persists normalized player name to `localStorage('kaillera-name')` safely. */
+export function persistPlayerName(name: string, storage?: StorageLike | null): void {
+  const store = storage === undefined ? resolveDefaultStorage() : storage;
+  if (!store) return;
+  try {
+    store.setItem(PLAYER_NAME_STORAGE_KEY, normalizePlayerName(name));
+  } catch {
+    // Ignore storage write errors (quota/private mode).
+  }
 }

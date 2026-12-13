@@ -300,3 +300,17 @@
 .rom-progress-pct-100 {
   width: 100%;
 }
+
+#player-list .name.flair::after,
+.name[data-a21]::after {
+  content: '21';
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  background: #c9a227;
+  color: #111;
+  border-radius: 3px;
+  font-size: 0.7em;
+  font-weight: 700;
+  vertical-align: middle;
+}

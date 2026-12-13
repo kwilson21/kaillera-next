@@ -1,5 +1,7 @@
 import { z } from '../zod-jitless.ts';
 import { MAX_DELAY, MAX_PLAYERS, WIRE_VERSION } from '../constants.ts';
+
+export const MAX_SPECTATORS = 16;
 import {
   AttemptIdSchema,
   ControlRtcSignalSchema,
@@ -43,6 +45,15 @@ export const SeatViewSchema = z
 
 export type SeatView = z.infer<typeof SeatViewSchema>;
 
+export const SpectatorViewSchema = z
+  .object({
+    pid: PlayerIdSchema,
+    name: z.string().min(1).max(24).nullable(),
+  })
+  .strict();
+
+export type SpectatorView = z.infer<typeof SpectatorViewSchema>;
+
 export const RoomViewSchema = z
   .object({
     roomId: RoomIdSchema,
@@ -67,6 +78,7 @@ export const RoomViewSchema = z
     sfuProvider: SfuProviderSchema.optional(),
     sfuPeers: z.array(SfuPeerSchema).max(MAX_PLAYERS).optional(),
     spectatorCount: z.number().int().min(0),
+    spectators: z.array(SpectatorViewSchema).max(MAX_SPECTATORS).optional(),
     state: z.enum(['lobby', 'playing', 'closed']),
   })
   .strict();

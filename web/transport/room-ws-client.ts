@@ -246,6 +246,10 @@ export class RoomWsClient {
   sendEndAttempt = (attemptId: number): boolean => this.send({ type: 'end-attempt', attemptId });
   sendClaimSlot = (slot: number): boolean => this.send({ type: 'claim-slot', slot });
   sendReleaseSlot = (): boolean => this.send({ type: 'release-slot' });
+  updatePendingName = (name: string): void => {
+    const clean = name.trim().slice(0, 24);
+    if (clean) this.currentName = clean;
+  };
   sendSetName = (name: string): boolean => {
     const clean = name.trim().slice(0, 24);
     return clean ? ((this.currentName = clean), this.send({ type: 'set-name', name: clean })) : false;

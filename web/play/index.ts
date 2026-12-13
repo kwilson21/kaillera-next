@@ -13,7 +13,6 @@ import * as hostReturn from './host-return-runtime.ts';
 import * as hostRom from './host-rom-info.ts';
 import type { StorageLike } from './host-settings.ts';
 import type { HostSettingsBinderHandle } from './host-settings-binder.ts';
-import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
@@ -23,7 +22,7 @@ import { PLAY_IDS } from './play-ids.ts';
 import { bindPlayUiDom, PlayUiViewModel, type PlayUiState } from './play-ui.ts';
 import { createRoomConnectGuards } from './room-connect-guards.ts';
 import { resolveSealFrontier } from './seal-sync.ts';
-import { mountPlaySiteChrome, mountSlice3Binders } from './s3b-binders.ts';
+import * as s3b from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
 import { mountSlice7Binders, type Slice7BindersHandle } from './s7-binders.ts';
 import { PlaySessionController } from './session-controller.ts';
@@ -92,14 +91,11 @@ export async function mountPlayV2Dom(
   const elements = queryPlayUiDom(doc);
   if (!elements) return null;
 
-  const search = globalThis.location?.search ?? '';
+  const [search, origin] = [globalThis.location?.search ?? '', globalThis.location?.origin ?? ''];
   const launch = parsePlayLaunchParams(search, globalThis.location?.hash ?? '');
   hostReturn.stripReturnParamsFromLocation();
-  const origin = globalThis.location?.origin ?? '';
-  const shareUrl = tryBuildInviteUrl({ origin, roomCode: launch.roomId, sfuProvider: launch.sfuProvider }) ?? undefined;
-  const onWatchInstead = () => navigateToSpectate({ origin, roomCode: launch.roomId, sfuProvider: launch.sfuProvider });
-  const s = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name, shareUrl, onWatchInstead });
-  const slice3Binders = s;
+  const s3 = s3b.prepSlice3(doc, origin, launch, opts, () => wsClientRef);
+  const slice3Binders = s3b.mountSlice3Binders(s3.options);
   void slice3Binders.siteMeta.loadVersion();
   const watchOnly = launch.role === 'spectator' && slice3Binders.support.verdict.canWatchInstead;
   if (!slice3Binders.support.verdict.supported) {
@@ -181,7 +177,7 @@ export async function mountPlayV2Dom(
   const wsClient = (wsClientRef = new RoomWsClient({
     url: wsUrl,
     pid: activePid,
-    name: launch.name,
+    name: s3.initialName,
     role: launch.role,
     sfuOnlyPreferred: launch.sfuOnlyPreferred,
     initialReconnectToken: identityPlan.initialToken,
@@ -203,6 +199,7 @@ export async function mountPlayV2Dom(
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       chromeRuntime?.syncRoomView(view);
       hostSettingsBinder?.syncFromRoomView(view);
+      s3b.syncRoomRoster(slice3Binders.roster, view, activePid, view.state === 'lobby' && isSpectator() && !watchOnly);
       gamepadUi?.vgpRuntime.syncSpectator(isSpectator());
       gamepadUi?.sync();
       s6BindersRef?.syncRoomMeta(view);
@@ -235,7 +232,6 @@ export async function mountPlayV2Dom(
     audioSab,
     callbacks: { onDesyncBanner: (n) => viewModel?.applyDesyncNotice(n) },
   }));
-  const nameBinder = hostReturn.bindLivePlayerNameCommit(doc, launch.name, wsClient, () => !isSpectator());
   const saveMatchCheckpoint = async (frame: number, snapshotBytes: Uint8Array): Promise<boolean> => {
     lastSnapshot = { frame, bytes: snapshotBytes };
     const v = controller.getLatestView();
@@ -276,7 +272,7 @@ export async function mountPlayV2Dom(
     onLeave: () => {
       isLeaving = true;
       for (const d of [streamingRuntime, liveEmulator, connectGuards, gamepadUi, chromeRuntime]) d?.dispose();
-      for (const d of [s7BindersRef, playTransport, nameBinder]) d?.dispose();
+      for (const d of [s7BindersRef, playTransport]) d?.dispose();
       [streamingRuntime, liveEmulator, gamepadUi, s7BindersRef] = [null, null, null, null];
       hostReturn.leaveCleanup(launch.roomId, activePid, shellBinder, playSiteChrome, matchSaveStore);
       goHome('/');
@@ -301,7 +297,7 @@ export async function mountPlayV2Dom(
       .catch(() => null);
     if (m) viewModel.setSavedMatchPrompt(m);
   }
-  let playSiteChrome: ReturnType<typeof mountPlaySiteChrome> | null = null;
+  let playSiteChrome: ReturnType<typeof s3b.mountPlaySiteChrome> | null = null;
   const noticesBinder = createNoticesBinder({ doc });
   noticesBinder.placeNotices(true);
   const applyIdentity = (nextPid: string, nextToken: string | null): void =>
@@ -406,7 +402,7 @@ export async function mountPlayV2Dom(
   const getAutoDelayFrames = () => liveEmulator?.getAutoDelayFrames?.() ?? 2;
   hostSettingsBinder = hostReturn.bindSettings(doc, opts.storage, shellBinder, getAutoDelayFrames, () => wsClientRef);
   const siteRest = { fetchImpl: opts.fetchImpl, localPid: activePid, getLatestView: () => controller.getLatestView() };
-  playSiteChrome = mountPlaySiteChrome({ ...shared, ...siteRest });
+  playSiteChrome = s3b.mountPlaySiteChrome({ ...shared, ...siteRest });
   let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
   if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
@@ -469,13 +465,9 @@ export async function mountPlayV2Dom(
   else if (identityPlan.missingReturnError) enterFatalError(identityPlan.missingReturnError);
   else if (identityPlan.promptHostReturn) hostReturn.openHostReturnDialog(doc, shellBinder, true);
   else wsClient.connect();
+  const baseApp = { viewModel, controller, matchSaveStore, transport, coordinator, transfers };
   return {
-    viewModel,
-    controller,
-    matchSaveStore,
-    transport,
-    coordinator,
-    transfers,
+    ...baseApp,
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint,
     showFatalError: enterFatalError,
@@ -483,9 +475,9 @@ export async function mountPlayV2Dom(
       for (const fn of [() => ac.abort(), unbindBeforeUnload, unsubUiBanners, unbindDom]) fn();
       slice3Binders.dispose();
       const bye = (d?: { dispose(): void } | null) => d?.dispose();
-      [nameBinder, connectGuards, playTransport, playSiteChrome, hostSettingsBinder].forEach(bye);
-      [chromeRuntime, s7Binders, s6Binders, shellBinder, noticesBinder, liveEmulator].forEach(bye);
-      [streamingRuntime, gamepadUi, viewportBinder, { dispose: () => controller.close() }].forEach(bye);
+      [connectGuards, playTransport, playSiteChrome, hostSettingsBinder, chromeRuntime, s7Binders].forEach(bye);
+      [s6Binders, shellBinder, noticesBinder, liveEmulator, streamingRuntime, gamepadUi, viewportBinder].forEach(bye);
+      controller.close();
     },
   };
 }
