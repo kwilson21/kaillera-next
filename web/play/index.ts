@@ -97,7 +97,10 @@ export async function mountPlayV2Dom(
   const s3 = s3b.prepSlice3(doc, origin, launch, opts, () => wsClientRef);
   const slice3Binders = s3b.mountSlice3Binders(s3.options);
   void slice3Binders.siteMeta.loadVersion();
-  const watchOnly = launch.role === 'spectator' && slice3Binders.support.verdict.canWatchInstead;
+  const watchOnly =
+    !slice3Binders.support.verdict.supported &&
+    launch.role === 'spectator' &&
+    slice3Binders.support.verdict.canWatchInstead;
   if (!slice3Binders.support.verdict.supported) {
     if (!watchOnly) {
       for (const id of [PLAY_IDS.overlay, PLAY_IDS.game, PLAY_IDS.gameLoading, PLAY_IDS.toolbar])

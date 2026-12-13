@@ -264,4 +264,34 @@ test('emitPlayStartupAnnouncements logs Kaillera/EmuLinker Easter eggs and play-
   assert.match(html, /<option value="auto" selected>On desync \(manual resync\)<\/option>/);
   assert.equal(html.includes(`id="${PLAY_IDS.v2GuestAdvancedInfo}"`), true);
   assert.match(css, /#player-list \.name\.flair::after,\s*\.name\[data-a21\]::after\s*\{/);
+
+  const idx = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
+  assert.match(
+    idx,
+    /const watchOnly =\s*!slice3Binders\.support\.verdict\.supported &&\s*launch\.role === 'spectator'/,
+  );
+  const { doc } = makeFakePlayDoc();
+  class OC {
+    // SAFETY: sentinel WebGL2 context satisfies non-null check in probeBrowserCapabilities.
+    getContext = () => Object.create(null) satisfies object as WebGL2RenderingContext;
+  }
+  const cap = {
+    RTCPeerConnection: function () {},
+    WebAssembly: {},
+    crossOriginIsolated: true,
+    SharedArrayBuffer: function () {},
+    OffscreenCanvas: OC,
+  };
+  const ok = mountSlice3Binders({ doc, probeEnv: cap });
+  const unsup = mountSlice3Binders({ doc, probeEnv: { ...cap, crossOriginIsolated: false } });
+  assert.deepEqual(
+    [
+      ok.support.verdict.supported,
+      ok.support.verdict.canWatchInstead,
+      unsup.support.verdict.supported,
+      unsup.support.verdict.canWatchInstead,
+    ],
+    [true, true, false, true],
+  );
+  [ok, unsup].forEach((h) => h.dispose());
 });
