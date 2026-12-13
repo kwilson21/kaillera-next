@@ -113,8 +113,10 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     const meta = { sha256: msg.sha256 ?? null, name: cleanName, size: msg.size ?? null };
     const res = room.setRomReady(att.pid, msg.ready, meta, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'ROM_READY_REJECTED', res.reason ?? 'ROM ready rejected', wakeBroadcasts);
-    if (isOwner && (!msg.ready || msg.sha256))
-      ctx.setGameTitle(msg.ready && msg.sha256 ? (findKnownRom(msg.sha256)?.game ?? '') : '');
+    if (isOwner && (!msg.ready || msg.sha256)) {
+      const known = msg.ready && msg.sha256 ? findKnownRom(msg.sha256) : null;
+      ctx.setGameTitle(known?.game ?? (msg.ready && cleanName ? sanitizeUserText(cleanName, 64) : ''));
+    }
     return commitView(ctx);
   }
 

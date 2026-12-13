@@ -258,14 +258,15 @@ export async function mountPlayV2Dom(
     onAudioFlush: () => audioRing.flush(),
     onResumeSavedMatch: (meta) => void matchSaveRuntime.onResumeSavedMatch(meta),
     onDiscardSavedMatch: (meta) => matchSaveRuntime.onDiscardSavedMatch(meta),
-    onLeave: () => {
+    onLeave: (pendingLeave) => {
       isLeaving = true;
       matchSaveRuntime.clearSavedMatch(false);
       for (const d of [streamingRuntime, liveEmulator, connectGuards, gamepadUi, chromeRuntime]) d?.dispose();
       for (const d of [s7BindersRef, playTransport]) d?.dispose();
       [streamingRuntime, liveEmulator, gamepadUi, s7BindersRef] = [null, null, null, null];
       hostReturn.leaveCleanup(launch.roomId, activePid, shellBinder, playSiteChrome, matchSaveStore);
-      goHome('/');
+      if (pendingLeave) void pendingLeave.finally(() => goHome('/'));
+      else goHome('/');
     },
   });
   const unbindDom = bindPlayUiDom(viewModel, elements);

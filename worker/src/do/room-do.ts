@@ -1,4 +1,5 @@
 import type { ClientWsMessage, RoomView } from '../../../shared/protocol/room-schemas.ts';
+import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { RoomDomain } from '../domain/room-state.ts';
 import { migrateDoStorage } from './do-migrate.ts';
@@ -310,6 +311,11 @@ export class RoomDOController {
         return this.err(code, res.reason ?? 'Attempt transition rejected', wakeBroadcasts);
       }
       this.activeSealBroadcasted.clear();
+      if (msg.type === 'start-attempt') {
+        const known = findKnownRom(msg.romSha256);
+        if (known) this.gameTitle = known.game;
+        else if (room.romName) this.gameTitle = sanitizeUserText(room.romName, 64);
+      }
       await this.commitAndPublish(nowMs, false);
       const view = this.viewOf(room);
       return msg.type === 'start-attempt'

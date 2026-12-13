@@ -295,6 +295,76 @@ describe('PlayUiViewModel & strict-CSP DOM binding (D14 non-blocking desync + ma
     controller.close();
   });
 
+  it('RoomWsClient.leaveAndAwaitAck resolves on { type: "left" }, socket close, or deadline and returns null when closed', async () => {
+    const sockets: Array<MinimalWebSocket & { closeCalls: number; sent: string[] }> = [];
+    const makeWs = (): MinimalWebSocket => {
+      const sent: string[] = [];
+      const ws: MinimalWebSocket & { closeCalls: number; sent: string[] } = {
+        readyState: 1,
+        closeCalls: 0,
+        sent,
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data: string) {
+          this.sent.push(data);
+        },
+        close() {
+          this.closeCalls += 1;
+          this.readyState = 3;
+        },
+      };
+      sockets.push(ws);
+      return ws;
+    };
+
+    const mkClient = () =>
+      new RoomWsClient({
+        url: 'wss://example.test/room',
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+        createWebSocket: makeWs,
+        scheduleReconnect: () => {},
+        onRoomView: () => {},
+      });
+
+    // Returns null immediately when socket is not open
+    const cClosed = mkClient();
+    assert.equal(cClosed.leaveAndAwaitAck(50), null);
+
+    // Resolves immediately when server acknowledges { type: 'left' }
+    const cAck = mkClient();
+    cAck.connect();
+    const wsAck = sockets.at(-1)!;
+    wsAck.onopen?.();
+    const pAck = cAck.leaveAndAwaitAck(5_000);
+    assert.ok(pAck !== null);
+    assert.equal(wsAck.closeCalls, 0);
+    wsAck.onmessage?.({ data: JSON.stringify({ type: 'left', ignoredStale: false }) });
+    await pAck;
+    assert.equal(wsAck.closeCalls, 1);
+
+    // Resolves on socket close before deadline
+    const cClose = mkClient();
+    cClose.connect();
+    const wsClose = sockets.at(-1)!;
+    const pClose = cClose.leaveAndAwaitAck(5_000);
+    assert.ok(pClose !== null);
+    wsClose.onclose?.({ code: 1006, reason: 'dropped' });
+    await pClose;
+
+    // Resolves on bounded deadline without hanging
+    const cTimeout = mkClient();
+    cTimeout.connect();
+    const pTimeout = cTimeout.leaveAndAwaitAck(15);
+    assert.ok(pTimeout !== null);
+    await pTimeout;
+  });
+
   it('enforces strict CSP and zero Encore queue/chat markup in play-v2.html and lobby-v2.html', () => {
     for (const relPath of ['web/play/play-v2.html', 'web/lobby/lobby-v2.html']) {
       const html = readFileSync(resolve(ROOT, relPath), 'utf8');

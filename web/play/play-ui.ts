@@ -41,7 +41,7 @@ export interface PlayUiViewModelOptions {
   readonly onManualResyncClick?: (() => void) | undefined;
   readonly onResumeSavedMatch?: (meta: MatchSaveMeta) => void;
   readonly onDiscardSavedMatch?: (meta: MatchSaveMeta) => void;
-  readonly onLeave?: () => void;
+  readonly onLeave?: (pendingLeave?: Promise<void>) => void;
 }
 
 function buildSeatDisplay(seat: SeatView, localSlot: number | null, matchHostSlot: number | null): PlaySeatDisplay {
@@ -275,8 +275,8 @@ export class PlayUiViewModel {
   }
 
   leaveRoom(): void {
-    this.controller.leave();
-    this.opts.onLeave?.();
+    const pendingLeave = this.controller.leave();
+    this.opts.onLeave?.(pendingLeave ?? undefined);
     this.updateState({
       ...this.state,
       phase: 'closed',

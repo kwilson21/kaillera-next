@@ -213,6 +213,67 @@ describe('LobbyViewStore (D10 monotonic roomVersion + v1 GET /list compat)', () 
     assert.equal(d.endAttempt('p1', d.attemptId, 45_000).ok, true);
     assert.ok(d.state === 'lobby' && d.startedAtMs === null);
   });
+
+  it('omits ghost/disconnected rooms from GET /list and resolves exact Smash Remix 2.0.1 title from romSha256', () => {
+    const store = new LobbyViewStore();
+    const base = makeRoomView({
+      roomId: 'RM201',
+      roomVersion: 1,
+      listed: true,
+      gameId: 'smash-remix',
+      romSha256: '7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403',
+    });
+    store.upsertRoom({
+      view: base,
+      roomName: 'Remix 2.0.1 Room',
+      gameTitle: 'Smash Remix 2.0.0', // stale title must be overridden by romSha256
+      nowMs: 1000,
+    });
+    store.upsertRoom({
+      view: makeRoomView({
+        roomId: 'GHOST1',
+        roomVersion: 1,
+        listed: true,
+        seats: base.seats.map((s) => ({ ...s, connected: false })),
+      }),
+      roomName: 'Disconnected Room',
+      gameTitle: 'Super Smash Bros.',
+      nowMs: 1000,
+    });
+    store.upsertRoom({
+      view: makeRoomView({
+        roomId: 'EMPTY2',
+        roomVersion: 2,
+        listed: true,
+        seats: base.seats.map((s) => ({
+          ...s,
+          pid: null,
+          name: null,
+          connected: false,
+          seatGeneration: 0,
+          romReady: false,
+        })),
+      }),
+      roomName: 'Emptied After Join',
+      gameTitle: 'Super Smash Bros.',
+      nowMs: 1000,
+    });
+    store.upsertRoom({
+      view: makeRoomView({
+        roomId: 'PWD001',
+        roomVersion: 1,
+        listed: true,
+        hasPassword: true,
+      }),
+      roomName: 'Passworded Room',
+      gameTitle: 'Super Smash Bros.',
+      nowMs: 1000,
+    });
+    const list = store.toLobbyListResponse(1500);
+    assert.equal(list.length, 1);
+    assert.equal(list[0]?.room_code, 'RM201');
+    assert.equal(list[0]?.game, 'Smash Remix 2.0.1');
+  });
 });
 
 describe('zod-middleware strict parsing', () => {

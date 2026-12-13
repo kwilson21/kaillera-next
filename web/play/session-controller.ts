@@ -170,9 +170,17 @@ export class PlaySessionController {
     this.inputWriter.clearOnBlurOrAttemptChange();
   }
 
-  leave(): void {
+  leave(): Promise<void> | undefined {
+    this.phase = 'closed';
+    this.inputWriter.clearOnBlurOrAttemptChange();
+    this.audioRing.flush();
+    this.transport.close();
+    if (typeof this.wsClient.leaveAndAwaitAck === 'function') {
+      return this.wsClient.leaveAndAwaitAck(400) ?? undefined;
+    }
     this.wsClient.sendLeave();
-    this.close();
+    this.wsClient.close();
+    return undefined;
   }
 
   close(): void {

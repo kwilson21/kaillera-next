@@ -1,5 +1,6 @@
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
 import type { GameMode, RoomView, SeatView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
+import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
 import {
   MAX_SPECTATORS,
@@ -168,6 +169,7 @@ export class RoomDomain {
       return { ignoredStale: true };
     if (explicitLeave && this.state === 'lobby') {
       vacateLobbySeat(this, slot);
+      if (this.seats.every((s) => s.pid === null) && this.spectators.size === 0) this.state = 'closed';
       this.lastActivityMs = nowMs;
       return { ignoredStale: false };
     }
@@ -175,6 +177,11 @@ export class RoomDomain {
     seat.connectionId = null;
     seat.disconnectedAtMs = nowMs;
     if (this.roomOwnerId === seat.pid) this.ownerDisconnectedAtMs = nowMs;
+    if (explicitLeave && this.state === 'playing' && !this.seats.some((s) => s.pid !== null && s.connected)) {
+      this.markAttemptEnded(this.attemptId);
+      this.state = 'closed';
+      this.startedAtMs = null;
+    }
     this.roomVersion += 1;
     return { ignoredStale: false };
   }
@@ -236,6 +243,9 @@ export class RoomDomain {
     if (occupied.length > 1 && delay < 1)
       return { ok: false, attemptId: this.attemptId, reason: 'Multiplayer delay must be >= 1' };
 
+    const knownRom = findKnownRom(romSha256);
+    if (knownRom) this.gameId = knownRom.gameId;
+    else if (this.romSha256 !== romSha256) this.gameId = null;
     this.attemptId += 1;
     this.mode = mode;
     this.delay = delay;
