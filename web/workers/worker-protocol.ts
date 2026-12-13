@@ -104,6 +104,7 @@ export type WasmWorkerInMessage =
       readonly targetFrame: number;
       readonly snapshotBytes: ArrayBuffer;
     } & ResyncRpc)
+  | { readonly kind: 'export-checkpoint-snapshot'; readonly generation: number; readonly requestId: string }
   /** Stop loop, destroy engine, `WEBGL_lose_context.loseContext()`, then post `stopped`. */
   | { readonly kind: 'stop'; readonly generation: number };
 
@@ -143,6 +144,7 @@ export type WasmWorkerOutMessage =
       readonly fps: number;
       readonly confirmedFrame: number;
       readonly confirmedHash: number;
+      readonly predictions?: number;
     }
   | {
       readonly kind: 'confirmed-hash';
@@ -186,6 +188,13 @@ export type WasmWorkerOutMessage =
       readonly frame: number;
       readonly snapshotBytes: ArrayBuffer | null;
     } & ResyncRpc)
+  | {
+      readonly kind: 'checkpoint-snapshot-exported';
+      readonly generation: number;
+      readonly requestId: string;
+      readonly frame: number;
+      readonly snapshotBytes: Uint8Array | null;
+    }
   | ({ readonly kind: 'resync-snapshot-installed'; readonly frame: number; readonly ok: boolean } & ResyncRpc)
   | { readonly kind: 'render-hash'; readonly generation: number; readonly requestId: number; readonly hash: number }
   | {

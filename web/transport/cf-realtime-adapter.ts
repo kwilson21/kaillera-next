@@ -21,16 +21,19 @@ import {
 } from './cf-realtime-channels.ts';
 import { establishCfRealtimeSession } from './cf-realtime-handshake.ts';
 import { createCfMediaState, type CfMediaRequestBase } from './cf-realtime-media.ts';
-import type {
-  IceServerConfig,
-  SfuConnectionState,
-  SfuDiagnostics,
-  SfuMediaTrackLike,
-  SfuPublishedTrack,
-  SfuRemoteMediaEvent,
-  SfuRemotePeer,
-  SfuSessionCredentials,
-  SfuTransportAdapter,
+import {
+  extractRtcStreamingStats,
+  type IceServerConfig,
+  type SfuConnectionState,
+  type SfuDiagnostics,
+  type SfuMediaTrackLike,
+  type SfuPublishedTrack,
+  type SfuRemoteMediaEvent,
+  type SfuRemotePeer,
+  type SfuSessionCredentials,
+  type SfuTransportAdapter,
+  type StreamBitrateSample,
+  type StreamingHudStats,
 } from './sfu-adapter.ts';
 
 export type {
@@ -87,15 +90,15 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private remoteRetryAttempt = 0;
   private bytesSent = 0;
   private bytesReceived = 0;
+  private prevStreamSample: StreamBitrateSample | null = null;
 
   constructor(opts: CfRealtimeAdapterOptions) {
     this.localSlot = opts.localSlot;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.createPeerConnection = opts.createPeerConnection ?? createDefaultPeerConnection;
+    const t = opts.subscribeTimeoutMs;
     this.subscribeTimeoutMs =
-      opts.subscribeTimeoutMs !== undefined && Number.isFinite(opts.subscribeTimeoutMs) && opts.subscribeTimeoutMs > 0
-        ? opts.subscribeTimeoutMs
-        : DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS;
+      t !== undefined && Number.isFinite(t) && t > 0 ? t : DEFAULT_SFU_REMOTE_SUBSCRIBE_TIMEOUT_MS;
     this.onRemoteSyncError = opts.onRemoteSyncError ?? null;
     this.scheduleRetry = opts.scheduleRetry ?? scheduleRemoteRetry;
   }
@@ -123,16 +126,12 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.remoteRetryAttempt = 0;
     if (this.inputsDc) this.inputsDc.onmessage = null;
     if (this.controlDc) [this.controlDc.onbufferedamountlow, this.controlDc.onmessage] = [null, null];
-    this.bootstrapDc?.close();
-    this.inputsDc?.close();
-    this.controlDc?.close();
+    [this.bootstrapDc, this.inputsDc, this.controlDc].forEach((dc) => dc?.close());
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
-    this.remoteChannels.clear();
-    this.partialRemote.clear();
-    this.inFlightRemote.clear();
+    [this.remoteChannels, this.partialRemote, this.inFlightRemote].forEach((m) => m.clear());
     this.media.reset(this.pc);
     this.pc?.close();
-    [this.bootstrapDc, this.inputsDc, this.controlDc, this.pc] = [null, null, null, null];
+    [this.bootstrapDc, this.inputsDc, this.controlDc, this.pc, this.prevStreamSample] = [null, null, null, null, null];
   }
 
   async connect(credentials: SfuSessionCredentials): Promise<void> {
@@ -162,9 +161,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         pc.ontrack = (ev) => {
           if (this.isAbortedConnect(gen) || this.pc !== pc) return;
           try {
-            if ('receiver' in ev && typeof ev.receiver === 'object' && ev.receiver !== null) {
+            if ('receiver' in ev && typeof ev.receiver === 'object' && ev.receiver !== null)
               ev.receiver.playoutDelayHint = 0;
-            }
           } catch {
             // Ignore read-only or unsupported receiver playoutDelayHint.
           }
@@ -202,10 +200,12 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         }
       }
       if (!res || res.aborted || this.isAbortedConnect(gen)) {
-        res?.bootstrapDc?.close();
-        res?.inputsDc?.close();
-        res?.controlDc?.close();
-        return this.cleanupResources();
+        return void [
+          res?.bootstrapDc?.close(),
+          res?.inputsDc?.close(),
+          res?.controlDc?.close(),
+          this.cleanupResources(),
+        ];
       }
       this.sessionId = res.sessionId;
       this.bootstrapDc = res.bootstrapDc;
@@ -238,11 +238,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       }
     }
     if (hasNewPeer) this.remoteRetryAttempt = 0;
-    if (!this.hasMissingDesiredPeers()) {
-      this.clearRemoteRetryTimer();
-      this.remoteRetryAttempt = 0;
-      return;
-    }
+    if (!this.hasMissingDesiredPeers()) return void [this.clearRemoteRetryTimer(), (this.remoteRetryAttempt = 0)];
     this.clearRemoteRetryTimer();
     await this.syncDesiredRemotePeers();
   }
@@ -305,11 +301,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     }
     await Promise.all(tasks);
     if (this.isAbortedConnect(gen) || this.state !== 'connected' || this.pc !== pc) return;
-    if (!this.hasMissingDesiredPeers()) {
-      this.clearRemoteRetryTimer();
-      this.remoteRetryAttempt = 0;
-      return;
-    }
+    if (!this.hasMissingDesiredPeers()) return void [this.clearRemoteRetryTimer(), (this.remoteRetryAttempt = 0)];
     if (lastErrorMsg === null) return;
     if (this.remoteRetryAttempt < MAX_REMOTE_SYNC_RETRIES) {
       const delayMs = REMOTE_SYNC_BACKOFF_MS[this.remoteRetryAttempt] ?? 2000;
@@ -327,18 +319,16 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   disconnect(): void {
     this.connectGeneration += 1;
-    this.connectAbort?.abort();
-    this.connectAbort = null;
     this.iceRestartGen += 1;
+    this.connectAbort?.abort();
     this.iceRestartAbort?.abort();
-    this.iceRestartAbort = null;
+    [this.connectAbort, this.iceRestartAbort] = [null, null];
     this.desiredRemotePeers.clear();
     this.controlLowHandlers.clear();
     this.media.clearHandlers();
     this.cleanupResources();
     this.state = 'closed';
   }
-
   getState(): SfuConnectionState {
     return this.state;
   }
@@ -348,11 +338,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   getRttMs(remoteSlot: number): number {
     return this.rttBySlot.get(remoteSlot) ?? 40;
   }
-
   getMeasuredRttMs(remoteSlot: number): number | null {
     return this.rttBySlot.get(remoteSlot) ?? null;
   }
-
   updateRttMs(remoteSlot: number, rttMs: number): void {
     if (Number.isFinite(rttMs) && rttMs >= 0) this.rttBySlot.set(remoteSlot, rttMs);
   }
@@ -457,6 +445,18 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   onRemoteMedia(handler: (event: SfuRemoteMediaEvent) => void): () => void {
     return this.media.onRemoteMedia(handler);
   }
+  async getStreamStats(): Promise<StreamingHudStats | null> {
+    const pc = this.pc;
+    if (!pc?.getStats || this.state !== 'connected') return null;
+    try {
+      const parsed = extractRtcStreamingStats(await pc.getStats(), this.prevStreamSample);
+      if (!parsed) return null;
+      this.prevStreamSample = parsed.nextSample;
+      return parsed.stats;
+    } catch {
+      return null;
+    }
+  }
 
   getDiagnostics(): SfuDiagnostics {
     return {
@@ -479,9 +479,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
       parsed.payload[0] === 0x4b &&
       parsed.payload[1] === 0x4e &&
       ((parsed.payload[3] ?? 0) & 0x03) !== fallbackSlot
-    ) {
+    )
       return;
-    }
     this.bytesReceived += parsed.byteLength;
     const fromSlot = fallbackSlot ?? parsed.fromSlot;
     for (const handler of this.inputHandlers) handler(fromSlot, parsed.payload);

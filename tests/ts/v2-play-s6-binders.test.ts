@@ -272,17 +272,17 @@ test('syncRoomMeta updates matchId, #info-stats --/live/reset, and #info-peers v
   s6.syncRoomMeta(view);
   assert.equal(lastSetMatchId, 'RM61-7');
   assert.equal(n(PLAY_IDS.infoHeader).textContent, 'RM61 | Classic');
-  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Frame: -- | Delay: 4f | Rollbacks: --');
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Ping: 24ms | Frame: -- | Delay: 4f | Players: 2');
   assert.equal(n(PLAY_IDS.infoPeers).textContent, 'P2: 24ms');
   s6.syncStats({ fps: 60, frame: 360, rollbacks: 2 });
-  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: 60 | Frame: 360 | Delay: 4f | Rollbacks: 2');
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: 60 | Ping: 24ms | Frame: 360 | Delay: 4f | Players: 2');
   s6.syncRoomMeta({ ...view, state: 'lobby' });
   s6.syncStats({ fps: 59, frame: 999, rollbacks: 9 });
-  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Frame: -- | Delay: 4f | Rollbacks: --');
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Ping: 24ms | Frame: -- | Delay: 4f | Players: 2');
   s6.syncRoomMeta(view);
   s6.syncStats({ fps: 60, frame: 400, rollbacks: 1 });
   s6.syncRoomMeta({ ...view, attemptId: 8 });
-  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Frame: -- | Delay: 4f | Rollbacks: --');
+  assert.equal(n(PLAY_IDS.infoStats).textContent, 'FPS: -- | Ping: 24ms | Frame: -- | Delay: 4f | Players: 2');
   assert.deepEqual(buildInfoHudInput(view, 'spectator', 'spec-1').peers, [
     { slot: 0, rttMs: null },
     { slot: 1, rttMs: null },
@@ -461,4 +461,36 @@ test('onWatchInstead overrides spectate navigation and GESTURE_ACK unlocks audio
     ['watch-instead'],
   );
   sb.dispose();
+});
+
+test('PR 5A-2a: s6-binders polls getStreamStats only when #info-overlay open and emits lifecycle toasts', async () => {
+  const { doc, n } = createHarness();
+  const [notices, polls] = [createNoticesBinder({ doc }), [0]];
+  const toasts: string[] = [];
+  const getStreamStats = async () => ((polls[0]! += 1), { codec: 'VP8', resolution: '640x480', bitrateMbps: 2.5 });
+  const no = { ...notices, showToast: (m: string) => (toasts.push(m), true) };
+  n(PLAY_IDS.infoOverlay).hidden = true;
+  const extra = { getInputType: () => 'Gamepad' as const, getResyncCount: () => 2, getStreamStats };
+  const s6 = mountSlice6Binders({ doc, notices: no, getShellBinder: () => null, localPid: 'p0', ...extra });
+  const base = makeRoomView({ state: 'lobby', attemptId: 0 });
+  const s1 = base.seats.map((s) => (s.slot === 1 ? { ...s, pid: null, name: null } : s));
+  const w = { ...base.seats[0]!, slot: 2, pid: 's1', name: 'Watch' };
+  const addW = (a: RoomView['seats']) => a.map((s) => (s.slot === 2 ? w : s));
+  s6.syncRoomMeta({ ...base, seats: s1 });
+  s6.syncRoomMeta({ ...base, spectators: [{ pid: 's1', name: 'Watch' }] });
+  s6.syncRoomMeta({ ...base, seats: addW(base.seats), spectators: [] });
+  const cur = { ...base, seats: addW(s1), spectators: [] };
+  s6.syncRoomMeta(cur);
+  assert.deepEqual(toasts.splice(0), ['Bob joined', 'Watch is watching', 'Bob left']);
+  s6.syncRoomMeta({ ...cur, mode: 'rollback', state: 'playing', attemptId: 5 });
+  assert.ok(/Gamepad/.test(n(PLAY_IDS.infoHeader).textContent) && /Resyncs: 2/.test(n(PLAY_IDS.infoStats).textContent));
+  s6.syncRoomMeta({ ...cur, mode: 'streaming', state: 'playing', attemptId: 6 });
+  assert.equal(polls[0], 0);
+  void [(n(PLAY_IDS.infoOverlay).hidden = false), s6.syncOverlay()];
+  await Promise.resolve();
+  assert.deepEqual([polls[0], /Codec: VP8/.test(n(PLAY_IDS.infoStats).textContent)], [1, true]);
+  void [(n(PLAY_IDS.infoOverlay).hidden = true), s6.syncOverlay()];
+  s6.syncRoomMeta({ ...cur, mode: 'streaming', state: 'lobby', attemptId: 6 });
+  assert.deepEqual(toasts, ['Match #5 started', 'Match #6 started', 'Returned to lobby']);
+  void [s6.dispose(), notices.dispose()];
 });

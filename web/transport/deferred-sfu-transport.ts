@@ -9,6 +9,7 @@ import type {
   SfuRemotePeer,
   SfuSessionCredentials,
   SfuTransportAdapter,
+  StreamingHudStats,
 } from './sfu-adapter.ts';
 
 export type SfuTransportFactory = (provider: SfuProviderKind, localSlot: number) => Promise<SfuTransportAdapter>;
@@ -51,6 +52,10 @@ export class DeferredSfuTransport implements TransportAdapter {
 
   isConnected(): boolean {
     return this.inner?.getState() === 'connected';
+  }
+
+  getStreamStats(): Promise<StreamingHudStats | null> {
+    return this.inner?.getStreamStats?.() ?? Promise.resolve(null);
   }
 
   async attachAndConnect(

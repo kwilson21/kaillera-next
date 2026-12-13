@@ -10,6 +10,7 @@ import {
   normalizeAttempt,
   type CoreBridge,
   type DriverConfig,
+  type DriverHost,
   type NormalizedAttempt,
 } from '../../web/workers/engine-driver.ts';
 import type { AttemptMode } from '../../web/workers/worker-protocol.ts';
@@ -269,7 +270,7 @@ type Packet = {
   targetSlot?: number;
 };
 type GapAskMsg = { attemptId: number; targetSlot: number; fromFrame: number; toFrame: number; atMs: number };
-type StatsMsg = { frame: number; rollbacks: number; fps: number; confirmedFrame: number; confirmedHash: number };
+type StatsMsg = Parameters<DriverHost['emitStats']>[0];
 
 interface RigOptions {
   mode: AttemptMode;
@@ -1443,4 +1444,13 @@ test('setDisconnectedSlots extends stall deadline through 30s grace + seal windo
   runFor(capRig, 36_000);
   assert.equal(capRig.fails.length, 1);
   assert.equal(capRig.fails[0]?.code, 'stall-timeout');
+});
+
+test('PR 5A-2a: EngineDriver increments predictions on predicted rollback steps and starts at 0 per driver', () => {
+  const rb = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  runFor(rb, 550, autoPeers(3));
+  assert.ok((rb.stats.at(-1)?.predictions ?? 0) > 0);
+  const fresh = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  runFor(fresh, 550, autoPeers(0));
+  assert.equal(fresh.stats.at(-1)?.predictions, 0);
 });

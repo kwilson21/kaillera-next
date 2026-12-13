@@ -8,7 +8,13 @@ import {
   extractAllocatedDataChannels,
   type CfDataChannelAllocation,
 } from './cf-realtime-schemas.ts';
-import type { IceServerConfig, SfuMediaSenderLike, SfuMediaTrackLike, SfuRemoteStreamLike } from './sfu-adapter.ts';
+import type {
+  IceServerConfig,
+  RtcStatsReportView,
+  SfuMediaSenderLike,
+  SfuMediaTrackLike,
+  SfuRemoteStreamLike,
+} from './sfu-adapter.ts';
 
 export { DEFAULT_LOW_WATER_BYTES };
 export {
@@ -79,6 +85,7 @@ export interface MinimalPeerConnection {
     | null;
   setConfiguration?(cfg: RTCConfiguration): void;
   restartIce?(): void;
+  getStats?(): Promise<RtcStatsReportView>;
   close(): void;
 }
 
@@ -249,6 +256,7 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
     restartIce() {
       pc.restartIce?.();
     },
+    getStats: () => pc.getStats(),
     close() {
       onTrackHandler = null;
       pc.ontrack = null;

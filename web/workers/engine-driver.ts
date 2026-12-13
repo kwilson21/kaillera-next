@@ -60,7 +60,14 @@ export interface DriverHost {
   }): void;
   /** Called after every successful step with the number of frames simulated so far (worker drains PCM here). */
   onStepped(simFrame: number): void;
-  emitStats(s: { frame: number; rollbacks: number; fps: number; confirmedFrame: number; confirmedHash: number }): void;
+  emitStats(s: {
+    frame: number;
+    rollbacks: number;
+    fps: number;
+    confirmedFrame: number;
+    confirmedHash: number;
+    predictions?: number;
+  }): void;
   emitConfirmedHash?(attemptId: number, frame: number, hash: number): void;
   emitGapAsk?(p: { attemptId: number; targetSlot: number; fromFrame: number; toFrame: number }): void;
   emitStalled(waitingSlots: readonly number[], elapsedMs: number): void;
@@ -125,6 +132,7 @@ export class EngineDriver {
   private fpsWindowFrames = 0;
   private lastFps = 60;
   private nextHashCheckpointFrame = STATS_EVERY_FRAMES;
+  private predictionsCount = 0;
 
   constructor(bridge: CoreBridge, host: DriverHost, cfg: DriverConfig) {
     [this.bridge, this.host, this.cfg] = [bridge, host, cfg];
@@ -328,6 +336,11 @@ export class EngineDriver {
       this.softThrottledLastStep = frameAdv >= delayFrames + GGPO_SOFT_THROTTLE_OFFSET;
     }
 
+    const stepPredicted =
+      this.cfg.mode === 'rollback' &&
+      this.remoteSlots.length > 0 &&
+      !this.cfg.streamingHost &&
+      this.missingRemoteSlots(this.simFrame).length > 0;
     const rc = this.bridge.step(input);
     if (rc === KN_RB_STALLED_EDGE || rc === KN_RB_STALLED_TIMEOUT) {
       // The C tick counter behind -6 is not wall-clock: both codes mean "still waiting"; the driver owns the deadline.
@@ -339,10 +352,11 @@ export class EngineDriver {
       this.failWith('step-failed', `Rollback step failed (code ${rc}).`);
       return 'failed';
     }
-    return this.completeStep(now) ? 'ok' : 'failed';
+    return this.completeStep(now, stepPredicted) ? 'ok' : 'failed';
   }
 
-  private completeStep(now: number): boolean {
+  private completeStep(now: number, stepPredicted = false): boolean {
+    if (stepPredicted) this.predictionsCount += 1;
     this.pendingInput = null;
     this.simFrame += 1;
     this.fpsWindowFrames += 1;
@@ -380,6 +394,7 @@ export class EngineDriver {
       fps: this.lastFps,
       confirmedFrame,
       confirmedHash: this.bridge.sampleConfirmedHash(confirmedFrame) >>> 0,
+      predictions: this.predictionsCount,
     });
   }
 

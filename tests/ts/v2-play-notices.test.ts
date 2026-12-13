@@ -24,7 +24,9 @@ class FakeEl extends EventTarget {
   readonly children: FakeEl[] = [];
   readonly dataset: Record<string, string> = {};
   readonly attrs = new Map<string, string>();
-  readonly classList = { toggle: (_n: string, force?: boolean): boolean => Boolean(force) };
+  readonly classes = new Set<string>();
+  toggle = (n: string, f = !this.classes.has(n)) => (f ? this.classes.add(n) : this.classes.delete(n), f);
+  readonly classList = { toggle: this.toggle };
   appendChild(c: FakeEl): FakeEl {
     c.remove();
     c.parentElement = this;
@@ -188,6 +190,16 @@ test('formatMatchRecoveryMessage and formatInfoHud match prod copy and readout f
     formatInfoHud({ roomId: 'RM01', mode: 'rollback', delay: 2, fps: null, frame: null, rollbacks: null, peers: [] }),
     { header: 'RM01 | Rollback', stats: 'FPS: -- | Frame: -- | Delay: 2f | Rollbacks: --', peersLines: [] },
   );
+  const b = { roomId: 'R1', delay: 2, fps: 60, frame: 9, rollbacks: 1, pingMs: 14, playerCount: 2, peers: [] };
+  const rb = formatInfoHud({ ...b, mode: 'rollback', predictions: 7, resyncCount: 2, inputType: 'Gamepad' });
+  const cl = formatInfoHud({ ...b, mode: 'classic', inputType: 'Keyboard' });
+  const stExtra = { codec: 'VP8', resolution: '640x480', bitrateMbps: 2.5, jitterMs: 4, lossPct: 0.4 };
+  const st = formatInfoHud({ ...b, mode: 'streaming', ...stExtra, inputType: 'Touch' });
+  assert.ok(rb.header === 'R1 | Rollback | Gamepad' && /Delay: 2f \(feels 0f\).*1\/7 \| Resyncs: 2/.test(rb.stats));
+  assert.equal(cl.header, 'R1 | Classic | Keyboard');
+  assert.equal(cl.stats, 'FPS: 60 | Ping: 14ms | Frame: 9 | Delay: 2f | Players: 2');
+  assert.ok(st.header === 'R1 | Streaming | Touch' && /Codec: VP8 \| Res: 640x480 \| Players: 2/.test(st.stats));
+  assert.deepEqual(st.peersLines, ['BW: 2.5Mbps', 'Jitter: 4ms', 'Loss: 0.4%']);
 });
 
 test('NoticesBinder docks, relocates fullscreen, formats banners/cards/HUD, and pauses/cancels timers', async () => {
@@ -237,8 +249,15 @@ test('NoticesBinder docks, relocates fullscreen, formats banners/cards/HUD, and 
   assert.equal(stack?.children.length, 0);
 
   binder.showToast('Dispose cancels timer', 'info', 't2');
+  const info = fakeDoc.nodes.get(PLAY_IDS.infoOverlay)!;
+  info.dispatchEvent(new Event('click'));
+  info.dispatchEvent(
+    Object.defineProperty(new Event('click'), 'target', { value: fakeDoc.nodes.get(PLAY_IDS.dumpLogsBtn) }),
+  );
+  assert.equal(info.classes.has('expanded'), true);
   binder.dispose();
-  assert.equal(stack?.children.length, 0);
+  info.dispatchEvent(new Event('click'));
+  assert.deepEqual([stack?.children.length, info.classes.has('expanded')], [0, true]);
   await waitMs(40);
   assert.equal(fakeDoc.nodes.get(PLAY_IDS.noticeAnnouncer)?.textContent, '');
 });

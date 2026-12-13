@@ -128,7 +128,7 @@ export async function mountPlayV2Dom(
   });
   const { coordinator, transfers } = playTransport;
   const matchSaveStore = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
-  let [audioMuted, lastStatsFrame] = [false, 0];
+  let [audioMuted, lastStatsFrame, resyncCount, lastAttempt] = [false, 0, 0, 0];
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let [viewModel, controllerRef]: [PlayUiViewModel | null, PlaySessionController | null] = [null, null];
   let [wsClientRef, liveEmulator]: [RoomWsClient | null, LiveEmulatorHandle | null] = [null, null];
@@ -191,6 +191,7 @@ export async function mountPlayV2Dom(
     onReconnectingChange: (reconnecting) => chromeRuntime?.syncReconnecting(reconnecting),
     onJoined: (info) => hostReturn.persistJoinedReturnTokens(launch.roomId, activePid, info),
     onRoomView: (view) => {
+      if (view.attemptId !== lastAttempt) [lastAttempt, resyncCount] = [view.attemptId, 0];
       connectGuards.clearWsReconnectTimer();
       connectGuards.syncOwnerGrace(view);
       viewModel?.applyRoomView(view);
@@ -306,6 +307,7 @@ export async function mountPlayV2Dom(
   const applyIdentity = (nextPid: string, nextToken: string | null): void =>
     hostReturn.applyIdentityStorage(launch.roomId, (activePid = nextPid), nextToken, wsClient, controller, shellBinder);
   const leaveHome = () => ((isLeaving = true), goHome('/'));
+  const hasPad = () => Object.keys(gamepadUi?.gamepadManager.getAssignments() ?? {}).length > 0;
   const s6Binders = (s6BindersRef = mountSlice6Binders({
     doc,
     notices: noticesBinder,
@@ -316,6 +318,9 @@ export async function mountPlayV2Dom(
     roomCode: launch.roomId,
     sfuProvider: launch.sfuProvider,
     getPeerRttMs: (slot) => coordinator.getRttMs(slot),
+    getInputType: () => (gamepadUi?.vgpRuntime.getSnapshot().visible ? 'Touch' : hasPad() ? 'Gamepad' : 'Keyboard'),
+    getResyncCount: () => resyncCount,
+    getStreamStats: () => transport.getStreamStats(),
     onLeaveRoom: () => viewModel?.leaveRoom(),
     onHostReturnChoice: (c) => hostReturn.resolveChoice(c, identityPlan.savedHost, applyIdentity, wsClient, leaveHome),
     onTrainingConsentChoice: (c) => s7BindersRef?.onTrainingConsentChoice(c),
@@ -383,6 +388,7 @@ export async function mountPlayV2Dom(
       ],
     onHostControlsRender: (h, mode, auth) => hostSettingsBinder?.syncVisibility(h, mode, auth),
     onDialogChange: (dialog) => s6Binders.syncDialog(dialog),
+    onOverlayChange: () => s6Binders.syncOverlay(),
     onRemapOverlayClosed: () => s7BindersRef?.remapWizard.cancel(),
     onGestureAck: opts.onGestureAck,
     onGestureAudioUnlock: () => liveEmulator?.unlockAudioOnGesture?.(),
@@ -442,7 +448,7 @@ export async function mountPlayV2Dom(
         deferStartMatch: (r) => void (!s7Binders.deferUntilConsented('start-match', r) && r()),
         onStatus: (msg) => viewModel?.setStatusMessage(msg),
         onToast: (msg, tone) => noticesBinder.showToast(msg, tone ?? 'info', 'audio'),
-        onResyncCompleted: () => viewModel?.dismissDesyncBanner(),
+        onResyncCompleted: () => void [(resyncCount += 1), viewModel?.dismissDesyncBanner()],
         onResyncPhaseChange: (phase) => chromeRuntime?.syncResyncPhase(phase),
         onCanvasReplaced: (c) =>
           void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],

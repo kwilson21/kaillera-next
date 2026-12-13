@@ -386,6 +386,30 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
       driver.resume();
       schedule(0);
     }
+  } else if (msg.kind === 'export-checkpoint-snapshot') {
+    const { generation: gen, requestId } = msg;
+    const d = driver;
+    const c = core;
+    if (stopRequested || !c || !d || d.isStopped() || d.isPaused()) {
+      post({ kind: 'checkpoint-snapshot-exported', generation: gen, requestId, frame: -1, snapshotBytes: null });
+      return;
+    }
+    let snap: Uint8Array | null = null;
+    try {
+      snap = c.exportSnapshot(-1);
+    } catch {
+      snap = null;
+    }
+    if (!snap || snap.byteLength < 12) {
+      post({ kind: 'checkpoint-snapshot-exported', generation: gen, requestId, frame: -1, snapshotBytes: null });
+      return;
+    }
+    const copy = snap.slice();
+    const frame = new DataView(copy.buffer, copy.byteOffset, copy.byteLength).getInt32(8, true);
+    scope.postMessage(
+      { kind: 'checkpoint-snapshot-exported', generation: gen, requestId, frame, snapshotBytes: copy },
+      [copy.buffer],
+    );
   } else if (msg.kind === 'export-resync-snapshot') {
     driver?.pause();
     cancelTimer();

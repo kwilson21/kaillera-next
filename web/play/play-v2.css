@@ -314,3 +314,18 @@
   font-weight: 700;
   vertical-align: middle;
 }
+
+#toolbar-info.active {
+  color: #fff;
+  background: #2a2a40;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  #info-overlay {
+    position: fixed;
+  }
+  #info-overlay:not(.expanded) #info-peers,
+  #info-overlay:not(.expanded) #dump-logs-btn {
+    display: none;
+  }
+}

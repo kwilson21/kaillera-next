@@ -61,7 +61,12 @@ export interface LiveEmulatorOptions {
   readonly onResyncPhaseChange?: ((phase: MatchRecoveryPhase | null) => void) | undefined;
   readonly isPlayerActive?: (() => boolean) | undefined;
   readonly onStats?:
-    | ((stats: { readonly fps: number; readonly frame: number; readonly rollbacks: number }) => void)
+    | ((stats: {
+        readonly fps: number;
+        readonly frame: number;
+        readonly rollbacks: number;
+        readonly predictions?: number | undefined;
+      }) => void)
     | undefined;
 }
 
@@ -199,7 +204,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       case 'stats':
         if (perfReadout) perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
-        opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks });
+        opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks, predictions: msg.predictions });
         break;
       case 'confirmed-hash':
         sync.handleWorkerConfirmedHash(msg.attemptId, controller.getLocalSlot() ?? 0, msg.frame, msg.hash);

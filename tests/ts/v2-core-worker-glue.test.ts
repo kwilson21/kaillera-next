@@ -45,6 +45,7 @@ export async function loadCore() {
     },
     glExt: null,
     rbInit() {},
+    exportSnapshot: () => { const b = new Uint8Array(16); new DataView(b.buffer).setInt32(8, steps, true); return b; },
     bridge: {
       // After STALL_AFTER steps the engine reports the C edge stall (-5), like a peer that stopped sending.
       step: () => {
@@ -582,4 +583,22 @@ test('query-frontier responds immediately even while stalled, and seal-slot post
       assert.equal(tailMsg.sealFrame, 6);
       assert.ok(tailMsg.inputs.every(([f]) => f >= 0 && f < 6));
     }
+  }));
+
+test('export-checkpoint-snapshot exports bytes without pausing the running driver', () =>
+  withWorker(async (w) => {
+    w.send(bootMessage(7));
+    await waitFor(() => w.out.some((m) => m.kind === 'ready'), 'ready');
+    await waitFor(() => w.out.some((m) => m.kind === 'local-input'), 'first step');
+    const cp = (id: string) => w.out.find((m) => m.kind === 'checkpoint-snapshot-exported' && m.requestId === id);
+    let c: WasmWorkerOutMessage | undefined;
+    w.send({ kind: 'export-checkpoint-snapshot', generation: 7, requestId: 'cp1' });
+    await waitFor(() => Boolean((c = cp('cp1'))), 'cp1');
+    assert.ok(c?.kind === 'checkpoint-snapshot-exported' && c.frame >= 1 && c.snapshotBytes?.byteLength === 16);
+    const count = w.out.filter((m) => m.kind === 'local-input').length;
+    await waitFor(() => w.out.filter((m) => m.kind === 'local-input').length > count, 'driver keeps stepping');
+    w.send({ kind: 'pause', generation: 7 });
+    w.send({ kind: 'export-checkpoint-snapshot', generation: 7, requestId: 'cp2' });
+    await waitFor(() => Boolean((c = cp('cp2'))), 'cp2');
+    assert.ok(c?.kind === 'checkpoint-snapshot-exported' && c.frame === -1 && c.snapshotBytes === null);
   }));

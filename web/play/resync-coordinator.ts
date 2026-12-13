@@ -66,6 +66,7 @@ export class ResyncCoordinator {
   private committing = false;
   private seq = 0;
   private resyncGen = 0;
+  private completedResyncCount = 0;
   private disposed = false;
   private lastDesyncFrame: number | null = null;
   private lastAttempt: number | null = null;
@@ -91,6 +92,7 @@ export class ResyncCoordinator {
   }
 
   getResyncGen = (): number => this.resyncGen;
+  getCompletedResyncCount = (): number => this.completedResyncCount;
   hasActiveTransfers = (): boolean => this.xfer.hasActiveTransfers();
   private aid = (): number | null => this.o.getAttemptId?.() ?? this.o.getView()?.attemptId ?? null;
   private mkWait(cb: () => void): FrontierWaitHandle {
@@ -120,7 +122,10 @@ export class ResyncCoordinator {
     this.o.transport.sendControl(gen === undefined ? b : { ...b, resyncGen: gen });
   }
   private finish(ok: boolean, frame: number, reason?: string): void {
-    if (ok) this.o.onResyncCompleted?.(frame, this.resyncGen);
+    if (ok) {
+      this.completedResyncCount += 1;
+      this.o.onResyncCompleted?.(frame, this.resyncGen);
+    }
     this.setPaused(false);
     this.emitPhase(
       ok ? 'resumed' : reason === 'attempt changed' || reason === 'host disconnected' ? null : 'unresolved',
@@ -132,7 +137,12 @@ export class ResyncCoordinator {
     if (this.disposed) return;
     if (this.lastAttempt !== view.attemptId || view.state !== 'playing') {
       if (this.lastAttempt !== view.attemptId) {
-        [this.lastAttempt, this.resyncGen, this.lastDesyncFrame] = [view.attemptId, 0, null];
+        [this.lastAttempt, this.resyncGen, this.lastDesyncFrame, this.completedResyncCount] = [
+          view.attemptId,
+          0,
+          null,
+          0,
+        ];
       }
       this.endSession('host', 'attempt changed');
       this.endSession('guest', 'attempt changed');
@@ -159,12 +169,20 @@ export class ResyncCoordinator {
   requestManualResync(): Promise<boolean> {
     return this.o.getResyncMode() === 'off' ? Promise.resolve(false) : this.beginHost(this.lastDesyncFrame ?? -1);
   }
+  pushHostSnapshot(frame: number, snapshotBytes: Uint8Array): Promise<boolean> {
+    if (!Number.isInteger(frame) || frame < 0 || snapshotBytes.byteLength === 0) return Promise.resolve(false);
+    return this.beginHost(frame, 'manual', { frame, bytes: snapshotBytes });
+  }
   onDesyncNotice(n: DesyncNotice): boolean {
     if (!this.disposed && n.attemptId === this.aid()) this.lastDesyncFrame = n.frame;
     return false;
   }
 
-  private async beginHost(hint: number, reason: 'manual' | 'auto' = 'manual'): Promise<boolean> {
+  private async beginHost(
+    hint: number,
+    reason: 'manual' | 'auto' = 'manual',
+    provided?: { readonly frame: number; readonly bytes: Uint8Array },
+  ): Promise<boolean> {
     if (this.disposed || this.preparing || this.committing || this.host || this.guest) return false;
     const [view, slot, aid] = [this.o.getView(), this.o.getLocalSlot(), this.aid()];
     if (!view || view.state !== 'playing' || slot === null || !inAttempt(view, slot) || !aid || aid <= 0) return false;
@@ -184,8 +202,8 @@ export class ResyncCoordinator {
       this.o.onStatus?.('Pausing match to resync…');
       const p = { type: 'resync-pause' as const, attemptId: aid, resyncId, hostSlot: slot, targetFrame: pf, reason };
       if (!this.o.mutantSkipResyncPause) this.o.transport.sendControl(p);
-      let exp = await this.o.core.exportResyncSnapshot(hint);
-      if (!exp && hint >= 0 && live()) exp = await this.o.core.exportResyncSnapshot(-1);
+      let exp = provided ?? (await this.o.core.exportResyncSnapshot(hint));
+      if (!provided && !exp && hint >= 0 && live()) exp = await this.o.core.exportResyncSnapshot(-1);
       const sha256 = exp && live() ? await computeSha256Hex(exp.bytes) : null;
       if (!live()) return this.unpause();
       const [cur, frame] = [this.o.getView(), exp?.frame ?? Math.max(0, hint)];
