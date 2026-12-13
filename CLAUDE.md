@@ -29,6 +29,12 @@
    - Real two-player ROM verification (`tests/rb-two-player.mjs` on Mac ROM runner) runs automatically when netplay/core paths change.
 7. **Scheduled-Job Health (K6):** Keep scheduled job health stamps (`governance/job-health/*.json`) green; PRs fail if any active scheduled job failed or is overdue.
 
+## Testing, Worktree & Deploy Conventions
+
+- **Domain-Named Tests & Mutants:** Name new unit tests and K4 negative-control mutants after the domain/invariant they verify (e.g., `v2-og-seo-privacy.mutant.test.ts`), never after PR or slice numbers (`pr1a`, `pr3b`, etc.). Prefer typed test seams/options over raw source-text `replace()` mutations so refactors do not cause false breaks.
+- **Worktree & Pre-Commit Hygiene:** When using a temporary worktree with a symlinked `node_modules`, never run `git add -A` (it stages the `node_modules` symlink); stage explicit paths, keep `node_modules` linked during `git commit` for the `oxlint` hook, then `rm -f node_modules` before `git push`. Always chain local verification commands with `set -euo pipefail`, and restore manual K4 mutant edits in memory rather than `git checkout -- <file>` on uncommitted changes.
+- **Cloudflare Worker Deploys:** Never run `wrangler deploy` without explicit owner (`@kwilson21`) approval, and never deploy without staging the attested Core WASM artifacts and running `KN_REQUIRE_CORE=1 npm run build` (see `.agents/skills/deploy-v2-worker/SKILL.md`).
+
 ## Commands
 
 ```bash

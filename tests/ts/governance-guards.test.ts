@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -93,5 +93,22 @@ test('K3 path guard negative controls fail red on forbidden edits and pass on al
     assert.match(out, /Path guards check passed/);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('Workspace agent rules, deploy skill, and domain-named test filenames stay intact', () => {
+  for (const file of ['AGENTS.md', 'CLAUDE.md']) {
+    const content = readFileSync(file, 'utf8');
+    assert.ok(content.includes('KN_REQUIRE_CORE=1 npm run build'), `${file} missing KN_REQUIRE_CORE=1 guard`);
+    assert.ok(content.includes('.agents/skills/deploy-v2-worker/SKILL.md'), `${file} missing deploy skill ref`);
+  }
+  const skill = readFileSync('.agents/skills/deploy-v2-worker/SKILL.md', 'utf8');
+  assert.ok(skill.includes('name: deploy-v2-worker'));
+  assert.ok(skill.includes('--status success'));
+  assert.ok(skill.includes('KN_REQUIRE_CORE=1 npm run build'));
+  for (const dir of ['tests/ts', 'tests/worker', 'tests/core']) {
+    for (const name of readdirSync(dir)) {
+      assert.equal(/(?:^|-)pr\d+[a-z0-9]*-/i.test(name), false, `PR-numbered test filename forbidden: ${dir}/${name}`);
+    }
   }
 });
