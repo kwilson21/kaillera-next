@@ -191,6 +191,24 @@ export function projectRoomAnswer(view: RoomView, hostFallback: string | null, r
   };
 }
 
+function ownStringProp(obj: { readonly [key: string]: JsonValue } | null, key: string): string | undefined {
+  if (obj === null || !Object.hasOwn(obj, key)) return undefined;
+  const value = obj[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function extractFeedbackField(nested: string | undefined, topLevel: string | undefined, maxLen: number): string | null {
+  if (typeof nested === 'string') {
+    const clean = sanitizeUserText(nested, maxLen);
+    if (clean.length > 0) return clean;
+  }
+  if (typeof topLevel === 'string') {
+    const clean = sanitizeUserText(topLevel, maxLen);
+    if (clean.length > 0) return clean;
+  }
+  return null;
+}
+
 export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () => number): void {
   const feedbackLimiter = deps.feedbackLimiter ?? new FeedbackRateLimiter();
   const roomLookupLimiter = deps.roomLookupLimiter ?? new SlidingWindowLimiter(ROOM_LOOKUP_MAX_PER_MINUTE, 60_000);
@@ -325,8 +343,13 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
     if (message.length === 0) return c.json({ error: 'Invalid feedback data' }, 400);
     const id = crypto.randomUUID();
     if (body.company_fax) return c.json({ ok: true, id }, 201); // honeypot: silent discard
+    const rawContext =
+      body.context !== null && typeof body.context === 'object' && !Array.isArray(body.context) ? body.context : null;
+    const roomCode = extractFeedbackField(ownStringProp(rawContext, 'roomCode'), body.roomCode, 16);
+    const matchId = extractFeedbackField(ownStringProp(rawContext, 'matchId'), body.matchId, 128);
+    const userAgent = extractFeedbackField(ownStringProp(rawContext, 'userAgent'), body.userAgent, 256);
     const context =
-      body.context && JSON.stringify(body.context).length <= FEEDBACK_CONTEXT_MAX_CHARS ? body.context : null;
+      rawContext !== null && JSON.stringify(rawContext).length <= FEEDBACK_CONTEXT_MAX_CHARS ? rawContext : null;
     await deps.feedbackSink?.({
       id,
       category: body.category,
@@ -334,9 +357,9 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
       email: body.email ? sanitizeUserText(body.email, 254) || null : null,
       page: body.page ? sanitizeUserText(body.page, 20) || null : null,
       context,
-      roomCode: body.roomCode ? sanitizeUserText(body.roomCode, 16) || null : null,
-      matchId: body.matchId ? sanitizeUserText(body.matchId, 128) || null : null,
-      userAgent: body.userAgent ? sanitizeUserText(body.userAgent, 256) || null : null,
+      roomCode,
+      matchId,
+      userAgent,
       ipHash: (await sha256Hex(`${deps.ipHashSalt}:${ip}`)).slice(0, 32),
       receivedAtMs: now,
     });

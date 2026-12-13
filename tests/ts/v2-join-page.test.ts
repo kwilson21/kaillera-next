@@ -128,14 +128,20 @@ class FakeEl implements io.JoinEl<FakeEl> {
 }
 
 class FakeDoc implements io.JoinDocument<FakeEl> {
+  hidden = false;
   activeElement: FakeEl | null = null;
   readonly els: Map<string, FakeEl>;
+  private readonly vis = new Set<() => void>();
   constructor(ids: readonly string[] = io.IDS) {
     this.els = new Map(ids.map((id) => [id, new FakeEl()]));
   }
   getElementById = (id: string): FakeEl | null => this.els.get(id) ?? null;
   createElement = (): FakeEl => new FakeEl();
   el = (id: string): FakeEl => this.els.get(id) ?? assert.fail(`#${id}`);
+  addEventListener = (t: 'visibilitychange', fn: () => void): void =>
+    void (t === 'visibilitychange' && this.vis.add(fn));
+  removeEventListener = (t: 'visibilitychange', fn: () => void): void => void this.vis.delete(fn);
+  emitVis = (h: boolean): void => ((this.hidden = h), this.vis.forEach((fn) => fn()));
 }
 
 const reply = (status: number, body: io.JsonValue): io.JoinResponse => ({
@@ -340,5 +346,73 @@ describe('mountJoinV2Dom', () => {
       "inv-unsupported|true|inv-closed|This invite link isn't valid.|0",
     );
     assert.equal(mountJoinV2Dom(new FakeDoc(io.IDS.filter((id) => id !== 'inv-stack')), { pageTarget: null }), null);
+  });
+
+  it('handles holding countdown, return tokens, spectate hiding, visibility pause/resume, and expiry', async (t) => {
+    const [nowMs, exp] = [1_700_000_000_000, 1_700_000_120];
+    const b = (p: string) =>
+      Buffer.from(JSON.stringify({ k: 'reconnect', room: 'ABC123', exp, pid: p })).toString('base64url') + '.s';
+    const map = new Map([
+      ['kn-host-return:ABC123', b('h1')],
+      ['kn-player-return:ABC123:p2', b('p2')],
+    ]);
+    const st: io.JoinStorage = {
+      length: 2,
+      key: (i) => [...map.keys()][i] ?? null,
+      getItem: (k) => map.get(k) ?? null,
+    };
+    const expHrefs = ['/play/play-v2.html?room=ABC123&returnHost=1', '/play/play-v2.html?room=ABC123#returnPlayer=p2'];
+    assert.deepEqual(
+      jm.findValidReturnTokens('ABC123', { storage: st, nowMs }).map((x) => x.href),
+      expHrefs,
+    );
+    assert.deepEqual(jm.findValidReturnTokens('ABC123', { storage: st, spectate: true, nowMs }), []);
+    const sec = jm.hostReturnSeconds(jm.hostReturnClock({ hostReturnDeadline: 120_000, serverTime: 100_000 }, 50), 50);
+    assert.equal(`${sec}|${jm.formatReturnDuration(65)}`, '20|1:05');
+
+    let [perfMs, gone] = [1_000, false];
+    const [doc, hold] = [new FakeDoc(), () => roomBody({ hostReturnDeadline: 120_000, serverTime: 100_000 })];
+    const { fetchImpl, calls } = scripted(() => reply(gone ? 404 : 200, gone ? {} : hold()));
+    const o = { fetchImpl, pollMs: 35, holdTickMs: 8, storage: null, now: () => nowMs, perfNow: () => perfMs };
+    const h = mount(t, doc, o);
+    await sleep(6);
+    assert.equal(
+      `${doc.el('closed-title').textContent}|${doc.el('closed-timer').textContent}`,
+      'Waiting for the host|0:20',
+    );
+    assert.deepEqual([doc.el('closed-timer').hidden, doc.el('room-returns').hidden], [false, true]);
+    perfMs = 2_000;
+    await sleep(14);
+    assert.equal(doc.el('closed-timer').textContent, '0:19');
+    doc.emitVis(true);
+    const pausedCalls = calls.length;
+    perfMs = 5_000;
+    await sleep(45);
+    assert.equal(`${calls.length}|${doc.el('closed-timer').textContent}`, `${pausedCalls}|0:19`);
+    doc.emitVis(false);
+    await sleep(6);
+    assert.ok(calls.length > pausedCalls);
+    [perfMs, gone] = [25_000, true];
+    await h.refresh();
+    assert.equal(doc.el('closed-line').textContent, 'The host did not return before the timer ended.');
+
+    const [retDoc, specDoc, holdF] = [new FakeDoc(), new FakeDoc(), scripted(() => reply(200, hold())).fetchImpl];
+    mount(t, retDoc, { fetchImpl: holdF, storage: st, now: () => nowMs, perfNow: () => 0 });
+    mount(t, specDoc, { fetchImpl: holdF, location: loc('?room=ABC123&spectate=1'), storage: st, now: () => nowMs });
+    await sleep(6);
+    const retState = [
+      retDoc.el('closed-title').textContent,
+      retDoc.el('closed-timer').hidden,
+      retDoc.el('room-returns').hidden,
+    ];
+    assert.deepEqual(retState, ['Return to your room', true, false]);
+    assert.deepEqual(
+      retDoc.el('room-returns').children.map((r) => r.children.find((c) => c.href !== undefined)?.href),
+      expHrefs,
+    );
+    assert.equal(
+      `${specDoc.el('closed-title').textContent}|${specDoc.el('room-returns').hidden}`,
+      'Waiting for the host|true',
+    );
   });
 });

@@ -268,4 +268,30 @@ describe('mountLandingV2Dom', () => {
       /\.style\.|\.cssText|\bwindow\.|\binnerHTML\b|:\s*any\b|\bas\s+any\b/,
     );
   });
+
+  it('createRoom rejection shows error toast, removes after 4000ms, and cleans up on dispose', async (t: TestContext) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const doc = new FakeDoc();
+    const fetchImpl: io.LandingFetch = async (u) => ({ ok: u === '/list', status: 500, json: async () => [] });
+    const h = mountLandingV2Dom(doc, { fetchImpl, pageTarget: null, pollMs: 60_000, reducedMotion: true });
+    assert.ok(h);
+    const flush = () => new Promise((r) => setImmediate(r));
+    await flush();
+    doc.el('create-btn').click();
+    await flush();
+    const toast = doc.body.querySelector('.kn-site-toast');
+    assert.equal(toast?.className, 'kn-site-toast kn-site-toast-error');
+    assert.equal(toast?.getAttribute('role'), 'status');
+    assert.equal(toast?.textContent, "Couldn't open a room just now. Try again in a moment.");
+    t.mock.timers.tick(3_999);
+    assert.ok(doc.body.querySelector('.kn-site-toast'));
+    t.mock.timers.tick(1);
+    assert.equal(doc.body.querySelector('.kn-site-toast'), null);
+
+    doc.el('create-btn').click();
+    await flush();
+    assert.ok(doc.body.querySelector('.kn-site-toast'));
+    h.dispose();
+    assert.equal(doc.body.querySelector('.kn-site-toast'), null);
+  });
 });

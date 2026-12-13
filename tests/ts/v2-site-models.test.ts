@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import {
   categoryOf,
@@ -215,5 +217,38 @@ describe('web/site/ models & version guard', () => {
     const noop = startVersionGuard({ doc: { querySelector: () => null }, eventTarget: null });
     assert.equal(await noop.checkNow(), 'nothing');
     noop.dispose();
+  });
+
+  it('checks kn-asset-commit mismatches/fallbacks and PR5B HTML meta/markup contracts', async (t: TestContext) => {
+    const runVg = async (c: string | null, srv: { version: string; commit?: string }) => {
+      let [reloads, act] = [0, 'nothing'];
+      const qs = (s: string) =>
+        s.includes('version') ? { getAttribute: () => '1.0.0' } : c !== null ? { getAttribute: () => c } : null;
+      const fetchImpl = (async () => new Response(JSON.stringify(srv), { status: 200 })) satisfies typeof fetch;
+      const doc = { hidden: false, querySelector: qs };
+      const location = { href: 'https://kn.test/', reload: () => (reloads += 1) };
+      const o = { doc, location, eventTarget: null, reloadDelayMs: 5, fetchImpl };
+      const g = startVersionGuard({ ...o, onMismatch: (r) => (act = r.action), warn: () => {} });
+      t.after(() => g.dispose());
+      await new Promise((r) => setTimeout(r, 15));
+      return [act, reloads] as const;
+    };
+    assert.deepEqual(await runVg('aaa111', { version: '1.0.0', commit: 'bbb222' }), ['reload', 1]);
+    assert.deepEqual(await runVg('aaa111', { version: '1.0.0', commit: 'aaa111' }), ['nothing', 0]);
+    assert.deepEqual(await runVg(null, { version: '1.0.0', commit: 'bbb222' }), ['nothing', 0]);
+    assert.deepEqual(await runVg('__KN_ASSET_COMMIT__', { version: '2.0.0', commit: 'bbb222' }), ['reload', 1]);
+
+    const rd = (rel: string) => readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), 'utf8');
+    for (const rel of ['landing/landing', 'join/join', 'play/play', 'site/privacy', 'admin/admin']) {
+      const h = rd(`web/${rel}-v2.html`);
+      assert.match(h, /<meta name="viewport"[^>]*viewport-fit=cover/, rel);
+      assert.match(h, /<meta name="kn-asset-commit" content="__KN_ASSET_COMMIT__" \/>/, rel);
+    }
+    for (const p of ['play/play', 'admin/admin'])
+      assert.match(rd(`web/${p}-v2.html`), /<meta name="theme-color" content="#0e1218" \/>/);
+    const joinHtml = rd('web/join/join-v2.html');
+    const [rIdx, lIdx] = [joinHtml.indexOf('id="room-returns"'), joinHtml.indexOf('id="inv-loading"')];
+    assert.ok(rIdx > 0 && rIdx < lIdx && joinHtml.includes('id="closed-timer"'));
+    assert.match(rd('web/site/privacy-v2.html'), /Cloudflare Realtime \(SFU\)[\s\S]*LiveKit \(SFU\)/);
   });
 });

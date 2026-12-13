@@ -3,7 +3,49 @@ import type { SqlValue } from '../do/do-schema.ts';
 import type { FeedbackSubmission, SiteRouteDeps } from './site-routes.ts';
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const FEEDBACK_RETENTION_MS = 180 * 86_400_000;
 const STATS_SINCE_KEY = 'matches_since_ms';
+
+type FlagReasonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly FlagReasonValue[]
+  | { readonly [key: string]: FlagReasonValue };
+type FlagReasonEntry = { readonly [key: string]: FlagReasonValue };
+
+function formatSqliteUtcDatetime(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function isPlainObject(value: unknown): value is FlagReasonEntry {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseFlagReasons(raw: SqlValue | undefined): FlagReasonEntry[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: FlagReasonEntry[] = [];
+    for (const item of parsed) {
+      if (isPlainObject(item)) out.push(item);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function mergeFeedbackFlagReason(raw: SqlValue | undefined, feedbackId: string): FlagReasonEntry[] {
+  const reasons = parseFlagReasons(raw);
+  const alreadyPresent = reasons.some((entry) => entry['signal'] === 'feedback' && entry['feedback_id'] === feedbackId);
+  if (!alreadyPresent) {
+    reasons.push({ signal: 'feedback', count: 1, feedback_id: feedbackId });
+  }
+  return reasons;
+}
 
 function readIntCol(row: Record<string, SqlValue> | undefined, col: string): number | null {
   if (!row) return null;
@@ -79,6 +121,57 @@ export function createD1FeedbackSink(db: D1DatabaseLike): NonNullable<SiteRouteD
       .run();
     if (!res.success) {
       throw new Error('Failed to persist feedback submission to D1');
+    }
+
+    let targetMatchId: string | null = submission.matchId;
+    if (!targetMatchId && submission.category === 'bug' && submission.roomCode) {
+      try {
+        const recent = await db
+          .prepare(
+            'SELECT match_id FROM match_retention WHERE room = ? AND deleting_at IS NULL ORDER BY created_at DESC LIMIT 1',
+          )
+          .bind(submission.roomCode)
+          .all();
+        const found = recent.results[0]?.['match_id'];
+        if (typeof found === 'string' && found.length > 0) {
+          targetMatchId = found;
+        }
+      } catch {
+        // Best-effort lookup: match_retention may not exist in isolated D1 databases.
+      }
+    }
+    if (!targetMatchId) return;
+
+    const retainedUntilIso = new Date(submission.receivedAtMs + FEEDBACK_RETENTION_MS).toISOString();
+    try {
+      await db
+        .prepare(
+          "UPDATE krec_artifacts SET expires_at = ? WHERE match_id = ? AND lifecycle = 'diagnostics' AND (expires_at IS NULL OR expires_at < ?)",
+        )
+        .bind(retainedUntilIso, targetMatchId, retainedUntilIso)
+        .run();
+    } catch {
+      // Best-effort extension: krec_artifacts may not exist in isolated D1 databases.
+    }
+
+    try {
+      const existing = await db
+        .prepare('SELECT flag_reasons, deleting_at FROM match_retention WHERE match_id = ?')
+        .bind(targetMatchId)
+        .all();
+      const row = existing.results[0];
+      if (row && (row['deleting_at'] === null || row['deleting_at'] === undefined || row['deleting_at'] === '')) {
+        const mergedReasons = mergeFeedbackFlagReason(row['flag_reasons'], submission.id);
+        const lastTouchedAt = formatSqliteUtcDatetime(submission.receivedAtMs);
+        await db
+          .prepare(
+            "UPDATE match_retention SET tier = 'flagged', flag_reasons = ?, last_touched_at = ? WHERE match_id = ? AND deleting_at IS NULL",
+          )
+          .bind(JSON.stringify(mergedReasons), lastTouchedAt, targetMatchId)
+          .run();
+      }
+    } catch {
+      // Best-effort flagging: match_retention may not exist in isolated D1 databases.
     }
   };
 }

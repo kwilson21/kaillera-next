@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { WIRE_VERSION } from '../../shared/constants.ts';
@@ -10,6 +11,9 @@ import { z } from '../../shared/zod-jitless.ts';
 import { parseSeatLookup } from '../../web/landing/landing-model.ts';
 import { isHealthAnswer, isPublicStats, isRoomAnswer, isSeatAnswer } from '../../web/src/landing/wire.ts';
 import { issueReconnectToken } from '../../worker/src/auth/tokens.ts';
+import type { D1DatabaseLike, D1PreparedStatementLike } from '../../worker/src/cron/cf-adapters.ts';
+import type { SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { createD1FeedbackSink } from '../../worker/src/http/d1-feedback-stats.ts';
 import { createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
 import {
   FEEDBACK_MAX_BODY_BYTES,
@@ -38,6 +42,7 @@ interface EnvOptions {
   readonly withAssets?: boolean;
   readonly matchesThisWeek?: number | null;
   readonly feedbackReadDeadlineMs?: number;
+  readonly feedbackSink?: (s: FeedbackSubmission) => Promise<void> | void;
 }
 
 function makeEnv(opts: EnvOptions = {}) {
@@ -54,9 +59,11 @@ function makeEnv(opts: EnvOptions = {}) {
     lobby: harness.lobbyAdapter,
     sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
     nowMs: () => clock.ms,
-    feedbackSink: (s: FeedbackSubmission) => {
-      feedback.push(s);
-    },
+    feedbackSink:
+      opts.feedbackSink ??
+      ((s: FeedbackSubmission) => {
+        feedback.push(s);
+      }),
     statsProvider: () => ({ matches_this_week: opts.matchesThisWeek ?? null }),
     feedbackReadDeadlineMs: opts.feedbackReadDeadlineMs ?? FEEDBACK_READ_DEADLINE_MS,
   };
@@ -629,5 +636,64 @@ describe('Worker public site endpoints', () => {
       rmSync(outDir, { recursive: true, force: true });
       rmSync(emptyCore, { recursive: true, force: true });
     }
+  });
+
+  it('POST /api/feedback extracts nested context >4096 chars and flags krec_artifacts + match_retention', async () => {
+    const row = (r: Record<string, SQLOutputValue>): SqlRow => {
+      const o: SqlRow = {};
+      for (const [k, v] of Object.entries(r))
+        if (typeof v === 'string' || typeof v === 'number' || v === null || v instanceof Uint8Array) o[k] = v;
+      return o;
+    };
+    const wrap = (d: DatabaseSync): D1DatabaseLike => ({
+      prepare: (q) => {
+        let b: readonly SqlValue[] = [];
+        const run = async () => (d.prepare(q).run(...b), { success: true });
+        const all = async () => ({
+          results: d
+            .prepare(q)
+            .all(...b)
+            .map((r) => row(r)),
+        });
+        const s: D1PreparedStatementLike = { bind: (...v) => ((b = v), s), all, run };
+        return s;
+      },
+    });
+    const sql = (p: string) => readFileSync(join(REPO_ROOT, p), 'utf8');
+    const [db, isoDb] = [new DatabaseSync(':memory:'), new DatabaseSync(':memory:')];
+    db.exec(sql('worker/migrations/0001_v2_expand.sql') + sql('worker/migrations/0002_v2_feedback.sql'));
+    db.exec(sql('server/migrations/0004_match_retention.sql'));
+    isoDb.exec(sql('worker/migrations/0002_v2_feedback.sql'));
+    const cols =
+      'artifact_id,match_id,attempt_id,lifecycle,object_key,core_build_id,rom_sha256,size_bytes,cold_boot,all_players_consented,expires_at';
+    db.exec(`INSERT INTO krec_artifacts (${cols}) VALUES ('a1','M-FB-1',1,'diagnostics','k1','c1','s1',10,1,0,'2026-01-01T00:00:00.000Z');
+      INSERT INTO match_retention (match_id,room,tier,flag_reasons) VALUES ('M-FB-1','RMFB1','normal','[{"signal":"desync","count":1}]')`);
+    const env = makeEnv({ feedbackSink: createD1FeedbackSink(wrap(db)) });
+    const ctx = { roomCode: ' RMFB1\u0007 ', matchId: 'M-FB-1', userAgent: 'UA\u202E/1', blob: 'z'.repeat(5000) };
+    const b1 = JSON.stringify({ category: 'bug', message: 'ctx', context: ctx });
+    assert.equal((await postFeedback(env, b1, '10.1.1.1')).status, 201);
+    const R = z.record(z.string(), z.string().nullable());
+    const fb = R.parse(db.prepare('SELECT id, context_json, room_code, match_id, user_agent FROM v2_feedback').get());
+    const art = R.parse(db.prepare('SELECT expires_at FROM krec_artifacts WHERE artifact_id = ?').get('a1'));
+    const ret = R.parse(
+      db.prepare('SELECT tier, flag_reasons, last_touched_at FROM match_retention WHERE match_id = ?').get('M-FB-1'),
+    );
+    assert.deepEqual(
+      [fb.context_json, fb.room_code, fb.match_id, fb.user_agent, ret.tier],
+      [null, 'RMFB1', 'M-FB-1', 'UA/1', 'flagged'],
+    );
+    assert.ok((art.expires_at ?? '') >= new Date(env.clock.ms + 180 * 86_400_000).toISOString());
+    assert.match(ret.last_touched_at ?? '', /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    const rs = z
+      .array(z.object({ signal: z.string(), feedback_id: z.string().optional() }))
+      .parse(JSON.parse(ret.flag_reasons ?? '[]'));
+    assert.ok(
+      rs.some((r) => r.signal === 'desync') && rs.some((r) => r.signal === 'feedback' && r.feedback_id === fb.id),
+    );
+    const b2 = JSON.stringify({ category: 'bug', message: 'iso', roomCode: 'RMFB2', matchId: 'M-FB-2' });
+    assert.equal(
+      (await postFeedback(makeEnv({ feedbackSink: createD1FeedbackSink(wrap(isoDb)) }), b2, '10.1.1.2')).status,
+      201,
+    );
   });
 });

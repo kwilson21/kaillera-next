@@ -169,6 +169,17 @@
 /* Keep live-preview #toolbar (including #v2-room-btn and #more-wrapper) accessible above #overlay (z-index: 100). */
 #toolbar {
   z-index: 110;
+  padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom))
+    max(8px, env(safe-area-inset-left));
+}
+
+#play-notices {
+  inset-block-start: 0;
+  inset-inline: 0;
+  padding-top: max(10px, env(safe-area-inset-top));
+  padding-right: max(12px, env(safe-area-inset-right));
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: max(12px, env(safe-area-inset-left));
 }
 
 #more-dropdown {
