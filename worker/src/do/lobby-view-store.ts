@@ -156,8 +156,10 @@ export class LobbyViewStore {
         ? `/room/${encodeURIComponent(view.roomId)}/frame.jpg?t=${Math.floor(entry.frameUpdatedAtMs! / 1000)}`
         : null;
       const frameAgeS = hasLiveFrame ? Math.max(0, Math.floor((nowMs - entry.frameUpdatedAtMs!) / 1000)) : null;
-      const game =
-        (view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ?? (entry.gameTitle || view.romName || '');
+      const game = (
+        (view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ??
+        (entry.gameTitle || view.romName || '')
+      ).slice(0, 64);
       rooms.push({
         room_name: entry.roomName,
         room_code: view.roomId,

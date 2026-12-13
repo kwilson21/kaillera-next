@@ -273,6 +273,22 @@ describe('LobbyViewStore (D10 monotonic roomVersion + v1 GET /list compat)', () 
     assert.equal(list.length, 1);
     assert.equal(list[0]?.room_code, 'RM201');
     assert.equal(list[0]?.game, 'Smash Remix 2.0.1');
+
+    // Long (>64 char) custom view.romName fallback must clamp to 64 chars so LobbyListResponseSchema never throws
+    store.upsertRoom({
+      view: makeRoomView({
+        roomId: 'LONG01',
+        roomVersion: 1,
+        listed: true,
+        romSha256: 'c'.repeat(64),
+        romName: 'X'.repeat(120),
+      }),
+      roomName: 'Long ROM',
+      gameTitle: '',
+      nowMs: 1600,
+    });
+    const listWithLong = store.toLobbyListResponse(1700);
+    assert.equal(listWithLong.find((r) => r.room_code === 'LONG01')?.game?.length, 64);
   });
 });
 
