@@ -23,7 +23,14 @@ import {
   seedActiveSealBroadcasts,
 } from './room-do-http.ts';
 import { createRoomDO, type RoomDoEnv } from './room-do-binding.ts';
-import { handleJoinWsMessage, handleLobbyWsMessage, type LobbyWsContext } from './room-do-lobby-ws.ts';
+import {
+  handleJoinWsMessage,
+  handleLobbyWsMessage,
+  isLobbyClientWsMessage,
+  restoreLobbySocketAttachment,
+  type LobbyWsContext,
+  type PlayerProfile,
+} from './room-do-lobby-ws.ts';
 import { loadPersistedRoomState, persistRoomState, persistSealReportRow } from './room-do-persistence.ts';
 import {
   LOBBY_HEARTBEAT_INTERVAL_MS,
@@ -83,7 +90,7 @@ export class RoomDOController {
   private hydrated = false;
   private lastLobbyPublishMs = 0;
   private readonly attachments = new Map<string, RoomSocketAttachment>();
-  private readonly playerProfiles = new Map<string, { readonly name: string; readonly sfuOnlyPreferred: boolean }>();
+  private readonly playerProfiles = new Map<string, PlayerProfile>();
   private readonly activeSealBroadcasted = new Set<string>();
   private readonly sfuSessionRateLog = new Map<number | string, number[]>();
   private sfuSessions = new Map<string, SfuSessionRecord>();
@@ -147,18 +154,7 @@ export class RoomDOController {
   restoreSocketAttachment(att: RoomSocketAttachment): void {
     this.ensureInitialized();
     this.attachments.set(att.connectionId, att);
-    if (!this.room || !att.joined) return;
-    if (att.playerName) {
-      this.playerProfiles.set(att.pid, { name: att.playerName, sfuOnlyPreferred: Boolean(att.sfuOnlyPreferred) });
-    }
-    if (att.role === 'player' && att.slot !== null) {
-      const seat = this.room.seats[att.slot];
-      if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected)
-        seat.connectionId = att.connectionId;
-    } else if (att.role === 'spectator' && att.pid) {
-      const name = sanitizeUserText(att.playerName ?? '', 24) || this.room.spectators.get(att.pid)?.name || null;
-      this.room.spectators.set(att.pid, { pid: att.pid, name, connectionId: att.connectionId });
-    }
+    restoreLobbySocketAttachment(this.room, this.playerProfiles, att);
   }
 
   async allocateRoom(input: AllocateRoomInput): Promise<RoomView> {
@@ -281,13 +277,7 @@ export class RoomDOController {
       return this.err('superseded_connection', 'Socket connection has been superseded', wakeBroadcasts);
     }
 
-    if (
-      msg.type === 'rom-ready' ||
-      msg.type === 'set-name' ||
-      msg.type === 'update-room-settings' ||
-      msg.type === 'claim-slot' ||
-      msg.type === 'release-slot'
-    ) {
+    if (isLobbyClientWsMessage(msg)) {
       return handleLobbyWsMessage(this.buildLobbyCtx(room, connectionId, att, nowMs, wakeBroadcasts), msg);
     }
 
@@ -367,13 +357,13 @@ export class RoomDOController {
         this.gameTitle = title;
       },
       getPlayerProfile: (pid) => this.playerProfiles.get(pid),
-      setPlayerProfile: (pid, name, sfuOnlyPreferred) => {
+      setPlayerProfile: (pid, profile) => {
         if (!this.playerProfiles.has(pid) && this.playerProfiles.size >= 32) {
           for (const k of this.playerProfiles.keys()) {
             if (!room.spectators.has(k) && !room.seats.some((s) => s.pid === k)) this.playerProfiles.delete(k);
           }
         }
-        this.playerProfiles.set(pid, { name, sfuOnlyPreferred });
+        this.playerProfiles.set(pid, profile);
       },
       pruneSfu: () =>
         pruneOrphanedSfuSessions(room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted),

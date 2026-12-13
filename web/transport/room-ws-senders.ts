@@ -1,5 +1,42 @@
 import { WIRE_VERSION } from '../../shared/constants.ts';
-import type { ClientWsMessage, GameMode, RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { ClientWsMessage, DeviceType, GameMode, InputType, RoomView } from '../../shared/protocol/room-schemas.ts';
+
+export interface MinimalWebSocket {
+  readonly readyState: number;
+  onopen: (() => void) | null;
+  onmessage: ((event: { readonly data: unknown }) => void) | null;
+  onclose: ((event: { readonly code: number; readonly reason: string }) => void) | null;
+  onerror: (() => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+export interface RoomWsClientOptions {
+  readonly url: string;
+  readonly pid: string;
+  readonly name: string;
+  readonly role: 'player' | 'spectator';
+  readonly sfuOnlyPreferred: boolean;
+  readonly capabilities: readonly string[];
+  readonly createWebSocket: (url: string) => MinimalWebSocket;
+  readonly scheduleReconnect: (delayMs: number, fn: () => void) => void;
+  readonly onRoomView: (view: RoomView) => void;
+  readonly onJoined?: ((info: JoinedReplyInfo) => void) | undefined;
+  readonly initialReconnectToken?: string | null | undefined;
+  readonly deviceType?: DeviceType | undefined;
+  readonly inputType?: InputType | undefined;
+  /** `deadlineMs` is the absolute epoch-ms report deadline (the server's `deadlineAtMs`). */
+  readonly onSealRequest?: (req: {
+    readonly attemptId: number;
+    readonly departedSlot: number;
+    readonly deadlineMs: number;
+  }) => void;
+  readonly onError?: (code: string, message: string) => void;
+  readonly onReconnectingChange?: ((reconnecting: boolean) => void) | undefined;
+  readonly nowMs?: () => number;
+  readonly scheduleTimeout?: (delayMs: number, fn: () => void) => () => void;
+  readonly connectDeadlineMs?: number;
+  readonly reconnectDeadlineMs?: number;
+}
 
 export interface JoinedReplyInfo {
   readonly role: 'player' | 'spectator';
@@ -26,6 +63,8 @@ export interface JoinMsgInput {
   readonly sfuOnlyPreferred: boolean;
   readonly capabilities: readonly string[];
   readonly reconnectToken: string | null;
+  readonly deviceType?: DeviceType | undefined;
+  readonly inputType?: InputType | undefined;
 }
 export function buildJoinMsg(i: JoinMsgInput): ClientWsMessage {
   const m: Extract<ClientWsMessage, { readonly type: 'join' }> = {
@@ -38,7 +77,12 @@ export function buildJoinMsg(i: JoinMsgInput): ClientWsMessage {
     capabilities: [...i.capabilities],
   };
   if (i.role === 'player' && i.reconnectToken) m.reconnectToken = i.reconnectToken;
+  if (i.deviceType !== undefined) m.deviceType = i.deviceType;
+  if (i.inputType !== undefined) m.inputType = i.inputType;
   return m;
+}
+export function buildSetInputTypeMsg(inputType: InputType): ClientWsMessage {
+  return { type: 'set-input-type', inputType };
 }
 export function buildRomReadyMsg(params: RomReadyParams | boolean, meta?: RomReadyMeta): ClientWsMessage {
   const p = typeof params === 'boolean' ? { ready: params, ...meta } : params;

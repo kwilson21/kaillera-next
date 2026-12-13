@@ -88,3 +88,33 @@ test('PR 2A-1 lobby ops: #734, password clamp, PID collisions, RoomDO & hibernat
   const r3 = vw(await send(s2, { type: 'claim-slot', slot: 3 }, new Do.RoomDO(st, env))).seats[3];
   eq([r3?.pid, r3?.name, r3?.sfuOnlyPreferred], ['p2', 'HibName', true]);
 });
+
+test('Seat deviceType and inputType persist across join, set-input-type, claim-slot, and clear on vacate', async () => {
+  const z: Sock[] = [];
+  const fetch = async () => Response.json({ accepted: true, reason: 'accepted' });
+  const env = { TOKEN_SIGNING_SECRET: '0'.repeat(32), LOBBY_DO: { idFromName: () => 'l', get: () => ({ fetch }) } };
+  const st = { storage: { sql: q() }, blockConcurrencyWhile: <T>(f: () => Promise<T>) => f(), getWebSockets: () => z };
+  const room = new Do.RoomDO(st, env);
+  const mk = () => (z.push(new Sock()), z.at(-1)!);
+  const body = JSON.stringify({ ...BASE, roomId: 'DEV01', roomName: 'Badges' });
+  assert.equal((await room.fetch(new Request('https://r.internal/allocate', { method: 'POST', body }))).status, 201);
+  const send = async (s: Sock, m: ClientWsMessage) => (
+    await ((s.sent.length = 0), room.webSocketMessage(s, JSON.stringify(m))),
+    parseServerWsMessage(s.sent[0]!)!
+  );
+  const [sMob, sDesk, sSpec] = [mk(), mk(), mk()];
+  let v = vw(await send(sMob, { ...j('p1', 'iPhone'), deviceType: 'mobile', inputType: 'gamepad' }));
+  eq([v.seats[0]?.deviceType, v.seats[0]?.inputType], ['mobile', 'gamepad']);
+  v = vw(await send(sDesk, { ...j('p2', 'Mac'), deviceType: 'desktop', inputType: 'keyboard' }));
+  eq([v.seats[1]?.deviceType, v.seats[1]?.inputType], ['desktop', 'keyboard']);
+  v = vw(await send(sDesk, { type: 'set-input-type', inputType: 'gamepad' }));
+  eq([v.seats[1]?.deviceType, v.seats[1]?.inputType], ['desktop', 'gamepad']);
+  await send(sSpec, { ...j('sp1', 'iPadSpec'), role: 'spectator', deviceType: 'mobile', inputType: 'gamepad' });
+  eq(ec(await send(sSpec, { type: 'set-input-type', inputType: 'keyboard' })), 'UNAUTHORIZED');
+  v = vw(await send(sSpec, { type: 'claim-slot', slot: 2 }));
+  eq([v.seats[2]?.deviceType, v.seats[2]?.inputType], ['mobile', 'gamepad']);
+  await send(sMob, { type: 'leave' });
+  v = vw(await send(sDesk, { type: 'set-input-type', inputType: 'keyboard' }));
+  eq([v.seats[0]?.pid, v.seats[0]?.deviceType, v.seats[0]?.inputType], [null, undefined, undefined]);
+  eq(v.seats[1]?.inputType, 'keyboard');
+});

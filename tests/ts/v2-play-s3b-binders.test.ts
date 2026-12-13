@@ -5,7 +5,12 @@ import { bindUnsupportedBrowserOverlay, probeBrowserCapabilities } from '../../w
 import { bindPlayerNameDom } from '../../web/play/name-binder.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { bindRosterDom } from '../../web/play/roster-binder.ts';
-import { mountSlice3Binders } from '../../web/play/s3b-binders.ts';
+import {
+  mountSlice3Binders,
+  createLocalRosterHints,
+  detectMobileDevice,
+  syncRoomRoster,
+} from '../../web/play/s3b-binders.ts';
 import { initShellState } from '../../web/play/shell-machine.ts';
 import { bindSiteMetaDom } from '../../web/play/site-meta-binder.ts';
 
@@ -169,10 +174,21 @@ test('roster-binder renders all 4 slots (0..3) and spectator line via setShown',
   assert.equal(slot0?.querySelector('.name')?.textContent, 'Host (host)');
   assert.equal(slot0?.querySelector('.rom-status')?.classList.contains('ready'), true);
   assert.equal(slot2?.querySelector('.name')?.textContent, 'Open');
+  assert.equal(slot0?.querySelector('.gamepad')?.textContent, '\u2328\uFE0F');
+  assert.equal(slot0?.querySelector('.gamepad')?.attrs.get('title'), 'Keyboard');
+  assert.equal(slot0?.querySelector('.gamepad')?.attrs.get('aria-label'), 'Keyboard');
+  assert.equal(slot0?.querySelector('.device')?.textContent, '\uD83D\uDDA5\uFE0F');
+  assert.equal(slot0?.querySelector('.device')?.attrs.get('title'), 'Desktop');
+  assert.equal(slot2?.querySelector('.gamepad')?.textContent, '');
+  assert.equal(slot2?.querySelector('.gamepad')?.attrs.get('aria-hidden'), 'true');
   assert.equal(slot3?.querySelector('.name')?.textContent, 'a21');
   assert.equal(slot3?.classes.has('flair'), true);
-  assert.equal(slot3?.querySelector('.gamepad')?.textContent, 'GP');
-  assert.equal(slot3?.querySelector('.device')?.textContent, 'Mob');
+  assert.equal(slot3?.querySelector('.gamepad')?.textContent, '\uD83C\uDFAE');
+  assert.equal(slot3?.querySelector('.gamepad')?.attrs.get('title'), 'Gamepad');
+  assert.equal(slot3?.querySelector('.gamepad')?.attrs.get('aria-label'), 'Gamepad');
+  assert.equal(slot3?.querySelector('.device')?.textContent, '\uD83D\uDCF1');
+  assert.equal(slot3?.querySelector('.device')?.attrs.get('title'), 'Mobile');
+  assert.equal(slot3?.querySelector('.device')?.attrs.get('aria-label'), 'Mobile');
   slot2?.querySelector('.claim-slot-btn')?.dispatch('click');
   assert.equal(claimed, 2);
   assert.equal(byId.get(PLAY_IDS.spectatorList)?.hidden, false);
@@ -295,9 +311,104 @@ test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts 
   assert.equal(indexSrc.includes("typeof SharedArrayBuffer === 'undefined'"), false);
   assert.ok(indexSrc.includes('compatSupported: slice3Binders.support.verdict.supported'));
   assert.ok(indexSrc.includes('slice3Binders.siteMeta.loadVersion()') && indexSrc.includes('slice3Binders.dispose()'));
-  assert.ok(
-    indexSrc.includes(
-      "s3b.syncRoomRoster(slice3Binders.roster, view, activePid, view.state === 'lobby' && isSpectator() && !watchOnly)",
-    ),
+  assert.ok(indexSrc.includes('s3b.syncRoomRoster(slice3Binders.roster, view, activePid, canClaim, localHints)'));
+});
+
+test('detectMobileDevice, createLocalRosterHints, and syncRoomRoster propagate device and input badges', () => {
+  assert.equal(detectMobileDevice({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)' }), true);
+  assert.equal(detectMobileDevice({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)' }), true);
+  assert.equal(
+    detectMobileDevice({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 5 }),
+    true,
   );
+  assert.equal(detectMobileDevice({ userAgent: 'Mozilla/5.0 (Linux)', userAgentData: { mobile: true } }), true);
+  assert.equal(
+    detectMobileDevice({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 0 }),
+    false,
+  );
+  const desktopDefault = createLocalRosterHints();
+  assert.equal(desktopDefault.deviceType, 'desktop');
+  assert.equal(desktopDefault.inputType, 'keyboard');
+
+  const { doc, byId } = createFakeDoc();
+  const roster = bindRosterDom({ doc });
+  syncRoomRoster(
+    roster,
+    {
+      roomId: 'R1',
+      roomVersion: 2,
+      engineVersion: 'v2',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: false,
+      roomOwnerId: 'p0',
+      matchHostSlot: 0,
+      attemptId: 0,
+      delay: 2,
+      gameId: null,
+      romSha256: null,
+      sessionSaveHash: null,
+      seats: [
+        {
+          slot: 0,
+          pid: 'p0',
+          name: 'PhoneHost',
+          seatGeneration: 1,
+          connected: true,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: true,
+          sealedAtFrame: null,
+          deviceType: 'mobile',
+          inputType: 'gamepad',
+        },
+        {
+          slot: 1,
+          pid: 'p1',
+          name: 'LocalGuest',
+          seatGeneration: 1,
+          connected: true,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: false,
+          sealedAtFrame: null,
+        },
+        {
+          slot: 2,
+          pid: null,
+          name: null,
+          seatGeneration: 0,
+          connected: false,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: false,
+          sealedAtFrame: null,
+        },
+        {
+          slot: 3,
+          pid: null,
+          name: null,
+          seatGeneration: 0,
+          connected: false,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: false,
+          sealedAtFrame: null,
+        },
+      ],
+      spectatorCount: 0,
+      state: 'lobby',
+    },
+    'p1',
+    false,
+    { deviceType: 'mobile', inputType: 'gamepad' },
+  );
+  const slot0 = byId.get(PLAY_IDS.playerList)?.querySelector('.player-slot[data-slot="0"]');
+  const slot1 = byId.get(PLAY_IDS.playerList)?.querySelector('.player-slot[data-slot="1"]');
+  assert.equal(slot0?.querySelector('.device')?.textContent, '\uD83D\uDCF1');
+  assert.equal(slot0?.querySelector('.gamepad')?.textContent, '\uD83C\uDFAE');
+  assert.equal(slot1?.querySelector('.device')?.textContent, '\uD83D\uDCF1');
+  assert.equal(slot1?.querySelector('.gamepad')?.textContent, '\uD83C\uDFAE');
+  roster.dispose();
 });

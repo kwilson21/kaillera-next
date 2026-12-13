@@ -41,6 +41,7 @@ const GAME_FAMILY_NAMES = new Map<string, string>([
   ['ssb64', 'Super Smash Bros.'],
   ['smash-remix', 'Smash Remix'],
 ]);
+const GAME_OG_CARD_IDS = new Set(['ssb64', 'smash-remix']);
 
 const OG_SELECTOR = 'meta[property^="og:"], meta[name="twitter:card"]';
 const OG_META_TAG_RE =
@@ -127,10 +128,20 @@ async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V
     view.seats.some((s) => s.connected),
   );
   const hasFrame = ogEligible && roomId !== null ? await roomHasLiveFrame(roomId, deps) : false;
+  const publicOpenRoom = Boolean(
+    view && roomId !== null && view.state !== 'closed' && view.listed && !view.hasPassword,
+  );
+  const cardGameId =
+    publicOpenRoom && view
+      ? ((view.romSha256 ? findKnownRom(view.romSha256)?.gameId : null) ?? view.gameId ?? null)
+      : null;
+  const hasGameCard = !hasFrame && cardGameId !== null && GAME_OG_CARD_IDS.has(cardGameId);
   const ogImage =
     hasFrame && roomId !== null
       ? `${origin}/api/v2/rooms/${encodeURIComponent(roomId)}/og.jpg`
-      : `${origin}/static/og/home.png`;
+      : hasGameCard && cardGameId !== null
+        ? `${origin}/static/og/cards/${cardGameId}-${spectate ? 'watch' : 'play'}.jpg`
+        : `${origin}/static/og/home.png`;
 
   let ogTitle = 'kaillera-next';
   let ogDescription = 'Play retro games online with friends — no install needed';
@@ -155,7 +166,7 @@ async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V
     ['property', 'og:title', ogTitle],
     ['property', 'og:description', ogDescription],
     ['property', 'og:image', ogImage],
-    ['property', 'og:image:type', hasFrame ? 'image/jpeg' : 'image/png'],
+    ['property', 'og:image:type', hasFrame || hasGameCard ? 'image/jpeg' : 'image/png'],
     ['property', 'og:image:width', hasFrame ? '640' : '1200'],
     ['property', 'og:image:height', hasFrame ? '480' : '630'],
     ['property', 'og:url', ogUrl],

@@ -15,7 +15,7 @@ import { bindPlayerNameDom, type PlayerNameBinderHandle } from './name-binder.ts
 import type { NoticesBinderHandle } from './notices-binder.ts';
 import { persistPlayerName, resolveInitialPlayerName } from './player-name.ts';
 import { bindRosterDom, type RosterBinderHandle } from './roster-binder.ts';
-import type { RosterPlayerInput, RosterSpectatorInput } from './roster-view.ts';
+import type { RosterDeviceType, RosterInputType, RosterPlayerInput, RosterSpectatorInput } from './roster-view.ts';
 import type { ShellBinder } from './shell-binder.ts';
 import { bindSiteMetaDom, buildPlaySessionContext, type SiteMetaBinderHandle } from './site-meta-binder.ts';
 
@@ -84,22 +84,61 @@ export interface Slice3BindersHandle {
   dispose(): void;
 }
 
+export interface NavigatorDeviceHints {
+  readonly userAgent?: string;
+  readonly maxTouchPoints?: number;
+  readonly userAgentData?: { readonly mobile?: boolean };
+}
+
+/** Matches v1 mobile detection (`web/static/play.js:348-351`) including iPadOS Safari desktop-mode UAs. */
+export function detectMobileDevice(nav?: NavigatorDeviceHints): boolean {
+  const n = nav ?? (typeof navigator !== 'undefined' ? navigator : undefined);
+  if (!n) return false;
+  if (
+    'userAgentData' in n &&
+    typeof n.userAgentData === 'object' &&
+    n.userAgentData !== null &&
+    'mobile' in n.userAgentData &&
+    n.userAgentData.mobile === true
+  ) {
+    return true;
+  }
+  const ua = typeof n.userAgent === 'string' ? n.userAgent : '';
+  const touch = typeof n.maxTouchPoints === 'number' ? n.maxTouchPoints : 0;
+  return /Mobi|Android|iPhone|iPad|iPod/i.test(ua) || (touch > 0 && /Macintosh/i.test(ua));
+}
+
+export interface LocalRosterHints {
+  readonly deviceType: RosterDeviceType;
+  inputType: RosterInputType;
+}
+
+/** Derives initial local device/input hints matching v1 mobile detection. */
+export function createLocalRosterHints(): LocalRosterHints {
+  const deviceType: RosterDeviceType = detectMobileDevice() ? 'mobile' : 'desktop';
+  return { deviceType, inputType: deviceType === 'mobile' ? 'gamepad' : 'keyboard' };
+}
+
 /** Projects an authoritative `RoomView` into `RosterBinderHandle.render(...)`. */
 export function syncRoomRoster(
   roster: RosterBinderHandle,
   view: RoomView,
   selfId: string | null,
   canClaim: boolean,
+  localHint?: LocalRosterHints,
 ): void {
   const players: RosterPlayerInput[] = [];
   for (const seat of view.seats) {
     if (seat.pid === null) continue;
+    const isSelf = seat.pid === selfId;
     players.push({
       id: seat.pid,
       slot: seat.slot,
       name: seat.name ?? `P${seat.slot + 1}`,
       romReady: seat.romReady,
       connected: seat.connected,
+      deviceType: seat.deviceType ?? (isSelf ? localHint?.deviceType : undefined),
+      inputType: seat.inputType ?? (isSelf ? localHint?.inputType : undefined),
     });
   }
   const spectators: RosterSpectatorInput[] = [];

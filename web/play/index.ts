@@ -114,6 +114,7 @@ export async function mountPlayV2Dom(
   const soloRequested = new URLSearchParams(search).get('solo') === '1';
   const identityPlan = hostReturn.resolveInitialIdentityPlan(search, launch, soloRequested);
   let [activePid, isLeaving] = [identityPlan.pid, false];
+  const localHints = s3b.createLocalRosterHints();
   const goHome = opts.navigate ?? ((u: string) => globalThis.location?.replace?.(u));
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const wsUrl = `${globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
@@ -182,6 +183,7 @@ export async function mountPlayV2Dom(
     name: s3.initialName,
     role: launch.role,
     sfuOnlyPreferred: launch.sfuOnlyPreferred,
+    ...localHints,
     initialReconnectToken: identityPlan.initialToken,
     capabilities: ['rollback-v2', 'manual-resync'],
     createWebSocket: wrapBrowserWebSocket,
@@ -203,7 +205,8 @@ export async function mountPlayV2Dom(
       shellBinder?.syncFromRoomView(view, liveEmulator?.hasRom() ?? false);
       chromeRuntime?.syncRoomView(view);
       hostSettingsBinder?.syncFromRoomView(view);
-      s3b.syncRoomRoster(slice3Binders.roster, view, activePid, view.state === 'lobby' && isSpectator() && !watchOnly);
+      const canClaim = view.state === 'lobby' && isSpectator() && !watchOnly;
+      s3b.syncRoomRoster(slice3Binders.roster, view, activePid, canClaim, localHints);
       gamepadUi?.vgpRuntime.syncSpectator(isSpectator());
       gamepadUi?.sync();
       s6BindersRef?.syncRoomMeta(view);
@@ -317,6 +320,11 @@ export async function mountPlayV2Dom(
     isSpectator,
     isPlaying,
     getS7Binders: () => s7BindersRef,
+    onGamepadPresenceChange: (has) =>
+      void (
+        localHints.deviceType === 'desktop' &&
+        wsClient.sendInputType((localHints.inputType = has ? 'gamepad' : 'keyboard'))
+      ),
   });
   const s7Binders = (s7BindersRef = mountSlice7Binders({
     doc,

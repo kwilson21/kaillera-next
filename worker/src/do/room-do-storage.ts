@@ -5,7 +5,9 @@ import {
   GameModeSchema,
   RoomIdSchema,
   SfuProviderSchema,
+  type DeviceType,
   type GameMode,
+  type InputType,
   type RoomView,
   type SfuProvider,
 } from '../../../shared/protocol/room-schemas.ts';
@@ -340,6 +342,8 @@ export interface RoomSocketAttachment {
   readonly joined: boolean;
   readonly playerName?: string | undefined;
   readonly sfuOnlyPreferred?: boolean | undefined;
+  readonly deviceType?: DeviceType | undefined;
+  readonly inputType?: InputType | undefined;
 }
 
 export interface WorkerWebSocketLike {
