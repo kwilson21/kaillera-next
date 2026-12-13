@@ -46,12 +46,11 @@ export interface PlayMatchSaveRuntimeHandle {
 
 async function loadManifestCoreBuildId(fetchImpl: typeof fetch, fallback: string | null): Promise<string | null> {
   try {
-    const signal =
-      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(3_000)
-        : undefined;
-    const init: RequestInit = signal ? { cache: 'no-store', signal } : { cache: 'no-store' };
-    const res = await fetchImpl('/core/core-manifest.json', init);
+    const sig = typeof AbortSignal !== 'undefined' ? AbortSignal.timeout?.(3_000) : undefined;
+    const res = await fetchImpl(
+      '/core/core-manifest.json',
+      sig ? { cache: 'no-store', signal: sig } : { cache: 'no-store' },
+    );
     if (!res.ok) return fallback;
     const parsed = CoreManifestSchema.safeParse(await res.json());
     return parsed.success ? parsed.data.coreBuildId : fallback;
@@ -64,20 +63,22 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
   const { launch, controller, getViewModel } = opts;
   const store = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
   let coreBuildId: string | null = launch.coreBuildId;
+  let coreBuildIdPromise: Promise<string | null> | null = null;
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let lastCheckpointFrame = 0;
+  let romEpoch = 0;
   let checkpointInFlight = false;
   let promptDismissed = false;
   let prevState: RoomView['state'] | null = null;
   let prevAttemptId = 0;
   let disposed = false;
 
-  const coreBuildIdPromise = loadManifestCoreBuildId(opts.fetchImpl, launch.coreBuildId).then((id) => {
-    coreBuildId = id;
-    const shown = getViewModel()?.getState().savedMatchPrompt ?? null;
-    if (!disposed && shown && id && shown.coreBuildId !== id) getViewModel()?.setSavedMatchPrompt(null);
-    return id;
-  });
+  const ensureCoreBuildId = (): Promise<string | null> =>
+    coreBuildId
+      ? Promise.resolve(coreBuildId)
+      : (coreBuildIdPromise ??= loadManifestCoreBuildId(opts.fetchImpl, launch.coreBuildId).then(
+          (id) => (coreBuildId = id),
+        ));
 
   const getRomSha = (): string | null =>
     opts.getLiveEmulator()?.getRomSha256?.() ?? controller.getLatestView()?.romSha256 ?? launch.romSha256;
@@ -93,7 +94,7 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
     lastSnapshot = { frame, bytes: snapshotBytes };
     const v = controller.getLatestView();
     const romSha256 = getRomSha();
-    const buildId = coreBuildId ?? (await coreBuildIdPromise);
+    const buildId = coreBuildId ?? (await ensureCoreBuildId());
     if (!romSha256 || !buildId) return false;
     await store.save({
       roomId: launch.roomId,
@@ -117,39 +118,33 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
     if (deleteFromStore) void store.deleteRoom(launch.roomId).catch(() => undefined);
   };
 
-  const checkRomMatchPrompt = (romSha: string | null): void => {
-    void store
-      .peekRoom(launch.roomId)
-      .then((m) => {
-        if (disposed || !m || promptDismissed) return;
-        const view = controller.getLatestView();
-        if (view?.state === 'playing' && view.attemptId > 0) return;
-        const knownBuild = coreBuildId ?? launch.coreBuildId;
-        if (knownBuild && m.coreBuildId !== knownBuild) return;
-        if (romSha && m.romSha256 !== romSha) {
-          if (getViewModel()?.getState().savedMatchPrompt) getViewModel()?.setSavedMatchPrompt(null);
-          return;
-        }
-        getViewModel()?.setSavedMatchPrompt(m);
-      })
-      .catch(() => undefined);
+  const applyPeekPrompt = async (m: MatchSaveMeta | null, romSha: string | null): Promise<void> => {
+    if (disposed || !m || promptDismissed) return;
+    const knownBuild = await ensureCoreBuildId();
+    if (disposed || promptDismissed || (knownBuild && m.coreBuildId !== knownBuild)) return;
+    if (romSha && m.romSha256 !== romSha) {
+      if (getViewModel()?.getState().savedMatchPrompt) getViewModel()?.setSavedMatchPrompt(null);
+      return;
+    }
+    getViewModel()?.setSavedMatchPrompt(m);
   };
 
   return {
     store,
     async peekOnMount(): Promise<void> {
       if (!opts.soloRequested && (!opts.initialHostAllowed || !isHost())) return;
-      const m = await store.peekRoom(launch.roomId).catch(() => null);
-      if (disposed || !m || promptDismissed) return;
-      if (launch.romSha256 && m.romSha256 !== launch.romSha256) return;
-      const knownBuild = coreBuildId ?? launch.coreBuildId;
-      if (knownBuild && m.coreBuildId !== knownBuild) return;
-      getViewModel()?.setSavedMatchPrompt(m);
+      await applyPeekPrompt(await store.peekRoom(launch.roomId).catch(() => null), launch.romSha256);
     },
     onRomLoaded(rom: LoadedRomRecord): void {
       if (disposed) return;
-      lastCheckpointFrame = 0;
-      if (opts.soloRequested || isHost()) checkRomMatchPrompt(rom.sha256);
+      [lastSnapshot, lastCheckpointFrame, romEpoch] = [null, 0, romEpoch + 1];
+      if (!opts.soloRequested && !isHost()) return;
+      const view = controller.getLatestView();
+      if (view?.state === 'playing' && view.attemptId > 0) return;
+      void store.peekRoom(launch.roomId).then(
+        (m) => applyPeekPrompt(m, rom.sha256),
+        () => undefined,
+      );
     },
     syncRoomView(view: RoomView): void {
       if (disposed) return;
@@ -177,11 +172,11 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
       if (!emulator?.exportCheckpointSnapshot) return;
       checkpointInFlight = true;
       lastCheckpointFrame = frame;
-      const attemptAtStart = view?.attemptId ?? 0;
+      const [attemptAtStart, epochAtStart] = [view?.attemptId ?? 0, romEpoch];
       void emulator
         .exportCheckpointSnapshot()
         .then((res) => {
-          if (disposed || !res.snapshotBytes || res.snapshotBytes.byteLength === 0) return;
+          if (disposed || epochAtStart !== romEpoch || !res.snapshotBytes || res.snapshotBytes.byteLength === 0) return;
           const cur = controller.getLatestView();
           if (!opts.soloRequested && (cur?.state !== 'playing' || cur.attemptId !== attemptAtStart)) return;
           const cpFrame = res.frame >= 0 ? res.frame : frame;
@@ -195,46 +190,33 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
     saveMatchCheckpoint,
     async onResumeSavedMatch(meta: MatchSaveMeta): Promise<void> {
       if (disposed || (!opts.soloRequested && !isHost()) || meta.roomId !== launch.roomId) return;
+      const setStatus = (m: string): void => void getViewModel()?.setStatusMessage(m);
       try {
         const loadedRomSha = opts.getLiveEmulator()?.getRomSha256?.() ?? null;
-        if (loadedRomSha && loadedRomSha !== meta.romSha256) {
-          getViewModel()?.setStatusMessage('Loaded ROM does not match the saved match.');
-          return;
-        }
-        const resolvedBuild = coreBuildId ?? (await coreBuildIdPromise);
-        if (!resolvedBuild) {
-          getViewModel()?.setStatusMessage('Unable to verify core build for saved match.');
-          return;
-        }
-        if (meta.coreBuildId !== resolvedBuild) {
-          getViewModel()?.setStatusMessage('Saved match was created with an incompatible core version.');
-          return;
-        }
+        if (loadedRomSha && loadedRomSha !== meta.romSha256)
+          return setStatus('Loaded ROM does not match the saved match.');
+        const resolvedBuild = coreBuildId ?? (await ensureCoreBuildId());
+        if (!resolvedBuild) return setStatus('Unable to verify core build for saved match.');
+        if (meta.coreBuildId !== resolvedBuild)
+          return setStatus('Saved match was created with an incompatible core version.');
         const record = await store.load({
           roomId: launch.roomId,
           romSha256: loadedRomSha ?? meta.romSha256,
           coreBuildId: resolvedBuild,
         });
-        if (!record) {
-          getViewModel()?.setStatusMessage('Saved match expired before restore.');
-          return;
-        }
+        if (!record) return setStatus('Saved match expired before restore.');
         promptDismissed = true;
         opts.flushAudio();
         lastSnapshot = { frame: record.meta.frame, bytes: record.snapshotBytes };
         lastCheckpointFrame = record.meta.frame;
         opts.onRestoredSnapshot?.(record);
-        const emulator = opts.getLiveEmulator();
-        const restored = emulator
-          ? await emulator.restoreMatchSnapshot?.(record.meta.frame, record.snapshotBytes, record.meta.romSha256)
-          : undefined;
-        if (restored === false) {
-          getViewModel()?.setStatusMessage('Unable to restore saved match snapshot.');
-          return;
-        }
-        getViewModel()?.setStatusMessage(`Restored saved match snapshot at frame ${record.meta.frame}.`);
+        const restored = await opts
+          .getLiveEmulator()
+          ?.restoreMatchSnapshot?.(record.meta.frame, record.snapshotBytes, record.meta.romSha256);
+        if (restored === false) return setStatus('Unable to restore saved match snapshot.');
+        setStatus(`Restored saved match snapshot at frame ${record.meta.frame}.`);
       } catch {
-        getViewModel()?.setStatusMessage('Unable to load saved match snapshot.');
+        setStatus('Unable to load saved match snapshot.');
       }
     },
     onDiscardSavedMatch(meta: MatchSaveMeta): void {

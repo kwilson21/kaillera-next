@@ -169,7 +169,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         retryInFlight = false;
         syncStallClear();
         if (neuralModelB64) host.postLoadNeuralWeights(neuralModelB64);
-        void session.notifyCoreReady().catch(() => false);
+        const hp = session.hasPendingRestore();
+        void session.notifyCoreReady().then((ok) => {
+          if (hp && !ok) onStatus('Unable to restore saved match snapshot.');
+        });
         const audioState = audioRuntime.getAudioState();
         const needGesture =
           (session.getBootInfo()?.attemptId ?? 0) > 0 &&
@@ -178,8 +181,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         opts.onShellEvent?.({ type: needGesture ? 'NEED_GESTURE' : 'CORE_READY' });
         if (!opts.onShellEvent) setOverlay(false);
         if (!needGesture) focusGame();
-        runningText = describeRunning();
-        onStatus(runningText);
+        onStatus((runningText = describeRunning()));
         opts.onCoreReady?.();
         break;
       }
@@ -424,13 +426,13 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       else onStatus('Waiting for the host to start a new match.');
     },
     onReturnToLobby: () => {
-      retryInFlight = false;
+      [retryInFlight] = [false];
       stallRecovery.clear();
       void session.abortAttempt();
       showOverlay();
       opts.onReturnToLobby?.();
-      const view = controller.getLatestView();
-      if (view) setShown(hostControls, isRoomHost(view, controller.getLocalSlot()));
+      const v = controller.getLatestView();
+      if (v) setShown(hostControls, isRoomHost(v, controller.getLocalSlot()));
       onStatus('Returned to lobby.');
     },
   });

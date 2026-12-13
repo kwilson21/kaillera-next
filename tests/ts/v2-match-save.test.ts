@@ -288,11 +288,9 @@ describe('MatchSaveStore.peekRoom & mountPlayMatchSaveRuntime E2E', () => {
     };
     Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: { open } });
   };
-  const baseSave = (roomId: string, frame: number) => ({
-    ...{ roomId, matchId: `${roomId}-1`, attemptId: 1, mode: 'rollback' as const, delay: 2 },
-    ...{ frame, romSha256: SHA_ROM_A, coreBuildId: SHA_CORE_A, sessionSaveHash: null },
-    snapshotBytes: new Uint8Array([7, 8, 9]),
-  });
+  const s0 = { attemptId: 1, mode: 'rollback' as const, delay: 2, romSha256: SHA_ROM_A, coreBuildId: SHA_CORE_A };
+  const s1 = { sessionSaveHash: null, snapshotBytes: new Uint8Array([7, 8, 9]) };
+  const baseSave = (roomId: string, frame: number) => ({ ...s0, ...s1, roomId, matchId: `${roomId}-1`, frame });
 
   it('peekRoom returns MatchSaveMeta without URL params and purges expired/tampered records', async () => {
     const backend = new MemoryMatchSaveBackend();
@@ -302,19 +300,16 @@ describe('MatchSaveStore.peekRoom & mountPlayMatchSaveRuntime E2E', () => {
     assert.deepEqual([peeked?.frame, peeked?.romSha256], [450, SHA_ROM_A]);
     assert.deepEqual([await store.peekRoom('PEEK01', t0 + 120_001), await backend.listKeys()], [null, []]);
     await store.save(baseSave('PEEK02', 90), t0);
-    const raw = await backend.get('PEEK02');
-    assert.ok(raw);
+    const raw = (await backend.get('PEEK02'))!;
     await backend.put('PEEK02', { ...raw, snapshotBytes: new Uint8Array([9, 8, 9]) });
     assert.deepEqual([await store.peekRoom('PEEK02', t0 + 1000), await backend.listKeys()], [null, []]);
-    await store.save(baseSave('PEEK01', 90), t0);
-    const wrong = await backend.get('PEEK01');
-    await backend.put('PEEK03', wrong!);
+    await backend.put('PEEK03', raw);
     assert.deepEqual([await store.peekRoom('PEEK03', t0 + 1000), await backend.get('PEEK03')], [null, null]);
   });
 
   it('mountPlayMatchSaveRuntime handles manifest fetch/fallback, peek banners, host-only 900f checkpoints, pagehide & resume', async () => {
     installFakeIdb();
-    const tick = () => new Promise((r) => setTimeout(r, 15));
+    const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
     const seat = (i: number) =>
       `{"slot":${i},"pid":"p${i}","name":"P${i}","seatGeneration":1,"connected":true,"disconnectedAtMs":null,"sfuOnlyPreferred":false,"romReady":true,"sealedAtFrame":null}`;
     // SAFETY: static RoomView fixture matching schema for match-save runtime E2E.
@@ -327,12 +322,14 @@ describe('MatchSaveStore.peekRoom & mountPlayMatchSaveRuntime E2E', () => {
     let prompt: MatchSaveMeta | null = null;
     let slot: number | null = 0;
     let rom: string | null = SHA_ROM_A;
-    let [status, pid, view, exports, flushed] = ['', 'p0', mkView('lobby', 1), 0, 0];
+    let [status, pid, view, exports, flushed, fetches] = ['', 'p0', mkView('lobby', 1), 0, 0, 0];
+    let exportGate: Promise<void> | null = null;
     const [restored, onRestored]: [Array<{ frame: number; len: number }>, number[]] = [[], []];
+    const snap = async () => (await exportGate, { frame: 900 * ++exports, snapshotBytes: new Uint8Array([1, 2, 3]) });
     // SAFETY: partial LiveEmulatorHandle test double supplying match-save methods.
     const emu = {
       getRomSha256: () => rom,
-      exportCheckpointSnapshot: async () => ({ frame: 900 * ++exports, snapshotBytes: new Uint8Array([1, 2, 3]) }),
+      exportCheckpointSnapshot: snap,
       restoreMatchSnapshot: async (f: number, b: Uint8Array) => (restored.push({ frame: f, len: b.byteLength }), true),
     } satisfies Partial<LiveEmulatorHandle> as LiveEmulatorHandle;
     let uiVm: PlayUiViewModel | null = null;
@@ -342,39 +339,37 @@ describe('MatchSaveStore.peekRoom & mountPlayMatchSaveRuntime E2E', () => {
       // SAFETY: partial PlayUiState double exposing savedMatchPrompt for runtime checks.
       getState: () => ({ savedMatchPrompt: prompt }) satisfies Partial<PlayUiState> as PlayUiState,
     };
-    const mkRt = (roomId: string, solo: boolean, coreBuildId: string | null, code: number, core?: string) => {
-      const fetchImpl = async () => new Response(core ? JSON.stringify({ coreBuildId: core }) : '', { status: code });
+    const mkRt = (roomId: string, solo: boolean, coreBuildId: string | null, status: number, core?: string) => {
+      const f = async () => (++fetches, new Response(core ? JSON.stringify({ coreBuildId: core }) : '', { status }));
       const controller = { getLocalSlot: () => (solo ? 0 : slot), getLatestView: () => (solo ? null : view) };
       const o = { launch: { roomId, romSha256: solo ? SHA_ROM_A : null, coreBuildId }, soloRequested: solo };
-      const p = { initialHostAllowed: true, fetchImpl, getLocalPid: () => pid, controller, getLiveEmulator: () => emu };
-      const g = { flushAudio: () => void (flushed += 1), getViewModel: () => (solo ? null : vm) };
+      const p = { initialHostAllowed: true, fetchImpl: f, getLocalPid: () => pid, controller };
+      const g = {
+        getLiveEmulator: () => emu,
+        flushAudio: () => void (flushed += 1),
+        getViewModel: () => (solo ? null : vm),
+      };
       const onRestoredSnapshot = (r: { meta: MatchSaveMeta }) => void onRestored.push(r.meta.frame);
       return mountPlayMatchSaveRuntime({ ...o, ...p, ...g, onRestoredSnapshot });
     };
+    const emptyRt = mkRt('EMPTY', false, null, 404);
+    await emptyRt.peekOnMount();
+    assert.equal(fetches, 0);
+    emptyRt.dispose();
     const getPrompt = (): MatchSaveMeta | null => prompt;
     const rt = mkRt('E2E1', false, null, 200, SHA_CORE_A);
     await rt.peekOnMount();
     assert.equal(getPrompt()?.frame, 320);
     const lr = (sha256: string) =>
-      [rt.onRomLoaded({ sha256, name: 'r.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) }), tick()][1];
-    await lr(SHA_ROM_B);
-    assert.equal(getPrompt(), null);
-    await lr(SHA_ROM_A);
-    assert.equal(getPrompt()?.frame, 320);
+      [rt.onRomLoaded({ sha256, name: 'r.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) }), tick(40)][1];
+    assert.deepEqual([(await lr(SHA_ROM_B), getPrompt()), (await lr(SHA_ROM_A), getPrompt()?.frame)], [null, 320]);
     // P1-4: PlayUiViewModel.acceptSavedMatch preserves synchronous ROM-mismatch status.
-    const [z0, zn] = [() => 0, () => null];
-    const cStub = {
-      getPhase: () => 'lobby' as const,
-      getLocalSlot: z0,
-      getActiveDesyncNotice: zn,
-      getManualResyncRequestsSent: z0,
-    };
+    const [z0, zn, zp] = [() => 0, () => null, () => 'lobby' as const];
+    const cStub = { getPhase: zp, getLocalSlot: z0, getActiveDesyncNotice: zn, getManualResyncRequestsSent: z0 };
     // SAFETY: minimal PlaySessionController double for acceptSavedMatch status check.
     const cP = cStub satisfies Partial<PlaySessionController> as PlaySessionController;
     uiVm = new PlayUiViewModel({ controller: cP, onResumeSavedMatch: (m) => void rt.onResumeSavedMatch(m) });
-    uiVm.setSavedMatchPrompt(getPrompt()!);
-    rom = SHA_ROM_B;
-    uiVm.acceptSavedMatch();
+    void [uiVm.setSavedMatchPrompt(getPrompt()!), (rom = SHA_ROM_B), uiVm.acceptSavedMatch()];
     await tick();
     assert.deepEqual([/does not match/.test(uiVm.getState().statusMessage), restored.length], [true, 0]);
     rom = SHA_ROM_A;
@@ -395,22 +390,28 @@ describe('MatchSaveStore.peekRoom & mountPlayMatchSaveRuntime E2E', () => {
 
     [pid, slot] = ['p0', 0];
     rt.onStats(899);
-    rt.onStats(900);
-    await tick();
+    await [rt.onStats(900), tick()][1];
     assert.deepEqual([exports, (await rt.store.peekRoom('E2E1'))?.frame], [1, 900]);
     await rt.store.deleteRoom('E2E1').then(() => rt.flushOnPageHide());
     await tick();
     assert.equal((await rt.store.peekRoom('E2E1'))?.frame, 900);
+    // onRomLoaded clears lastSnapshot (pagehide no-op) and discards in-flight pre-switch export.
+    let doneGate = () => {};
+    exportGate = new Promise<void>((r) => (doneGate = r));
+    rt.onStats(1800);
+    await rt.store.deleteRoom('E2E1').then(() => lr(SHA_ROM_B));
+    void [rt.flushOnPageHide(), doneGate(), (exportGate = null)];
+    await tick();
+    assert.equal(await rt.store.peekRoom('E2E1'), null);
     await [rt.syncRoomView(mkView('lobby', 2)), tick()][1];
     assert.equal(await rt.store.peekRoom('E2E1'), null);
     rt.dispose();
 
     // P1-2: 404 manifest + null launch.coreBuildId refuses restore; mismatched build reports incompatible core.
     const saved = await idbStore.save(baseSave('E2E3', 150));
-    const noBuild = mkRt('E2E3', false, null, 404);
+    const [noBuild, badBuild] = [mkRt('E2E3', false, null, 404), mkRt('E2E3', false, SHA_CORE_B, 404)];
     await noBuild.onResumeSavedMatch(saved);
     assert.match(status, /Unable to verify core build/);
-    const badBuild = mkRt('E2E3', false, SHA_CORE_B, 404);
     await badBuild.onResumeSavedMatch(saved);
     assert.match(status, /incompatible core/);
     [noBuild.dispose(), badBuild.dispose()];

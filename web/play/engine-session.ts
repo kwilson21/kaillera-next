@@ -1,6 +1,6 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
-import { AttemptMaskRegistry, connectedPlayerCount, planEngineBoot } from './attempt-plan.ts';
+import { AttemptMaskRegistry, planEngineBoot } from './attempt-plan.ts';
 import type { CoreBootParams } from './core-host.ts';
 import { FutureInputBuffer, type BufferedRemoteInput } from './future-input-buffer.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
@@ -210,6 +210,8 @@ export class EngineSession {
       !this.bootInFlight && this.engineAttemptId !== null && ready && (this.opts.host.isRunning?.() ?? true);
     return running ? this.applyRestoreSnapshot(snap) : ((this.pendingRestoreSnapshot = snap), true);
   }
+
+  hasPendingRestore = (): boolean => this.pendingRestoreSnapshot !== null;
 
   async notifyCoreReady(): Promise<boolean> {
     if (this.disposed) return false;
@@ -425,7 +427,8 @@ export class EngineSession {
     if (this.disposed || this.bootInFlight || this.engineAttemptId === null) return false;
     if (snap.romSha256 && this.loadedRom?.sha256 !== snap.romSha256) return false;
     if (!this.opts.soloRequested && !this.isHostOrOwner()) return false;
-    const multi = !this.opts.soloRequested && connectedPlayerCount(this.latestView) > 1;
+    const unsealed = (this.latestView?.seats ?? []).filter((s) => s.pid !== null && s.sealedAtFrame === null).length;
+    const multi = !this.opts.soloRequested && this.latestView?.mode !== 'streaming' && unsealed > 1;
     try {
       if (multi)
         return this.opts.pushHostSnapshot ? await this.opts.pushHostSnapshot(snap.frame, snap.snapshotBytes) : false;
