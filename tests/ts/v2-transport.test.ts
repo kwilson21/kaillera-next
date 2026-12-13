@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { ClientWsMessageSchema, type RoomView } from '../../shared/protocol/room-schemas.ts';
+import { SabAudioRing } from '../../web/audio/sab-audio-ring.ts';
+import { InputSabReader, InputSabWriter } from '../../web/input/input-sab.ts';
 import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
 import { createRoomSfuConnector, mountPlayTransport } from '../../web/play/transport-runtime.ts';
 import { DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
@@ -804,5 +806,158 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
       Object.defineProperty(globalThis, 'addEventListener', { value: origAdd, configurable: true });
       Object.defineProperty(globalThis, 'removeEventListener', { value: origRem, configurable: true });
     }
+  });
+
+  it('createRoomSfuConnector reconnects on player:1 <-> spectator:0 transitions and closes previous adapter', async () => {
+    const [origLoc, origAdd, origRem] = [
+      globalThis.location,
+      globalThis.addEventListener,
+      globalThis.removeEventListener,
+    ];
+    const evTarget = new EventTarget();
+    Object.defineProperty(globalThis, 'location', { value: { origin: 'https://v2.example.test' }, configurable: true });
+    Object.defineProperty(globalThis, 'addEventListener', {
+      value: evTarget.addEventListener.bind(evTarget),
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'removeEventListener', {
+      value: evTarget.removeEventListener.bind(evTarget),
+      configurable: true,
+    });
+    try {
+      let [token, closedCount]: [string | null, number] = ['tok-p1', 0];
+      const credBodies: Array<{ spectatorPid?: string; reconnectToken?: string }> = [];
+      const slotsSeen: number[] = [];
+      const transport = new DeferredSfuTransport();
+      const playTransport = mountPlayTransport({
+        sfu: transport,
+        fetchImpl: async () => new Response('{}', { status: 200 }),
+        roomId: 'TEST01',
+        localPid: 'p1',
+        getReconnectToken: () => token,
+      });
+      const connector = createRoomSfuConnector({
+        roomId: 'TEST01',
+        pid: 'p1',
+        role: 'player',
+        sfuProvider: 'cloudflare-realtime',
+        fetchImpl: async (_u, init) => (
+          credBodies.push(JSON.parse(String(init?.body ?? '{}'))),
+          Response.json({
+            provider: 'cloudflare-realtime',
+            roomId: 'TEST01',
+            attemptId: 1,
+            slot: 0,
+            canPublishMedia: Boolean(token),
+            canSendInputs: Boolean(token),
+            endpointUrl: 'https://rtc.live.cloudflare.com/v1/apps/raw',
+            token: token ?? 'spec-tok',
+          })
+        ),
+        transport,
+        playTransport,
+        getReconnectToken: () => token,
+        createTransport: async (_p, slot) => ({
+          provider: 'cloudflare-realtime',
+          localSlot: slot,
+          connect: async () => {},
+          disconnect() {},
+          getState: () => 'connected',
+          getActivePath: () => 'sfu',
+          getRttMs: () => 10,
+          sendInputs() {},
+          sendControl() {},
+          onInputs: () => () => {},
+          onControl: () => () => {},
+          switchPath() {},
+          close: () => void (closedCount += 1),
+          getDiagnostics: () => ({
+            provider: 'cloudflare-realtime',
+            state: 'connected',
+            sessionId: 's',
+            inputsChannelOpen: false,
+            controlChannelOpen: false,
+            bytesSent: 0,
+            bytesReceived: 0,
+          }),
+        }),
+        onConnected: (slot) => void slotsSeen.push(slot),
+        onError: (m) => {
+          throw new Error(m);
+        },
+      });
+      const seatP1 = (v: RoomView, seated: boolean): RoomView => ({
+        ...v,
+        seats: v.seats.map((s) => ({
+          ...s,
+          pid: s.slot === 1 && seated ? 'p1' : null,
+          connected: s.slot === 1 && seated,
+        })),
+      });
+      connector(seatP1(makeRoomView(1), true));
+      for (let i = 0; i < 40 && slotsSeen.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
+      token = null;
+      connector(seatP1(makeRoomView(2), false));
+      for (let i = 0; i < 40 && slotsSeen.length < 2; i += 1) await new Promise((r) => setTimeout(r, 2));
+      token = 'tok-p1-again';
+      connector(seatP1(makeRoomView(3), true));
+      for (let i = 0; i < 40 && slotsSeen.length < 3; i += 1) await new Promise((r) => setTimeout(r, 2));
+      assert.deepEqual(
+        [slotsSeen, closedCount >= 2, credBodies[1]?.spectatorPid, credBodies[2]?.reconnectToken],
+        [[1, 0, 1], true, 'p1', 'tok-p1-again'],
+      );
+      playTransport.dispose();
+      transport.close();
+    } finally {
+      Object.defineProperty(globalThis, 'location', { value: origLoc, configurable: true });
+      Object.defineProperty(globalThis, 'addEventListener', { value: origAdd, configurable: true });
+      Object.defineProperty(globalThis, 'removeEventListener', { value: origRem, configurable: true });
+    }
+  });
+
+  it('stale createTransport after failed spectator transition closes adapter without connect()', async () => {
+    type Ad = Awaited<ReturnType<Parameters<DeferredSfuTransport['attachAndConnect']>[2]>>;
+    let [n, er, cl, cn, fired] = [0, 0, 0, 0, 0];
+    let resolveTx!: (a: Ad) => void;
+    const [z, w, tp] = [() => {}, (ms = 2) => new Promise((r) => setTimeout(r, ms)), new DeferredSfuTransport()];
+    const p0 = { dispose: z, turnIce: { noteInitialIceServers: z }, track: (p: Promise<never>) => p };
+    // SAFETY: minimal MountedPlayTransport stub for stale createTransport race test.
+    const pt = Object.assign(Object.create(null), p0) satisfies object as ReturnType<typeof mountPlayTransport>;
+    const c0 = { provider: 'livekit', roomId: 'T1', attemptId: 1, slot: 1, canPublishMedia: true, canSendInputs: true };
+    const r1 = Response.json({ ...c0, endpointUrl: 'wss://x', token: 't' });
+    const fi = async () => (++n === 1 ? r1 : new Response('err', { status: 500 }));
+    const o0 = { roomId: 'T1', pid: 'p1', role: 'player' as const, sfuProvider: 'livekit' as const, transport: tp };
+    const o1 = { ...o0, playTransport: pt, fetchImpl: fi, getReconnectToken: () => 'tok', onError: () => (er = 1) };
+    const ct = () => new Promise<Ad>((r) => void (resolveTx = r));
+    const run = createRoomSfuConnector({ ...o1, createTransport: ct, onConnected: () => void (fired += 1) });
+    const s1 = makeRoomView(0).seats.map((x) => ({ ...x, pid: x.slot === 1 ? 'p1' : null }));
+    for (let i = (run({ ...makeRoomView(1), seats: s1 }), 0); i < 40 && !resolveTx; i += 1) await w();
+    for (let i = (run({ ...makeRoomView(2), seats: [] }), 0); i < 40 && !er; i += 1) await w();
+    const a0 = { getState: () => 'connected', onInputs: () => z, onControl: () => z, close: () => void (cl += 1) };
+    // SAFETY: minimal SfuTransportAdapter stub verifying close() runs and connect() never runs.
+    resolveTx(Object.assign(Object.create(null), a0, { connect: async () => void (cn += 1) }) satisfies object as Ad);
+    await w(10);
+    return (assert.deepEqual([cl, cn, tp.isConnected(), fired], [1, 0, false, 0]), pt.dispose(), tp.close());
+  });
+
+  it('InputSabWriter, InputSabReader, and SabAudioRing safely no-op with null SharedArrayBuffer', () => {
+    const [w, r, ring] = [new InputSabWriter(null), new InputSabReader(null), new SabAudioRing(null)];
+    w.publish({ buttons: 0xffff, lx: 100, ly: -100, cx: 50, cy: -50 });
+    w.clearOnBlurOrAttemptChange();
+    const zero = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+    assert.deepEqual([r.consumeForward(), r.readLatest()], [zero, zero]);
+    const [l, ri] = [new Float32Array([1, 2]), new Float32Array([3, 4])];
+    assert.deepEqual(
+      [ring.writeInterleaved(new Float32Array([0.5, -0.5]), false), ring.readPlanar(l, ri), [...l], [...ri]],
+      [0, 0, [0, 0], [0, 0]],
+    );
+    ring.flush();
+    assert.deepEqual(ring.getStats(), {
+      bufferedFrames: 0,
+      capacityFrames: 0,
+      underruns: 0,
+      overruns: 0,
+      flushEpoch: 0,
+    });
   });
 });

@@ -7,12 +7,13 @@ import type { RoomTransportCoordinator } from '../transport/room-transport-coord
 import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
+import { setShown } from './dom-visibility.ts';
 import { mountGamepadUiBinder } from './gamepad-ui-binder.ts';
 import * as hostReturn from './host-return-runtime.ts';
 import * as hostRom from './host-rom-info.ts';
 import type { StorageLike } from './host-settings.ts';
 import type { HostSettingsBinderHandle } from './host-settings-binder.ts';
-import { tryBuildInviteUrl } from './invite-url.ts';
+import { navigateToSpectate, tryBuildInviteUrl } from './invite-url.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { IndexedDbMatchSaveBackend, MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
@@ -95,11 +96,19 @@ export async function mountPlayV2Dom(
   hostReturn.stripReturnParamsFromLocation();
   const origin = globalThis.location?.origin ?? '';
   const shareUrl = tryBuildInviteUrl({ origin, roomCode: launch.roomId, sfuProvider: launch.sfuProvider }) ?? undefined;
-  const slice3Binders = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name, shareUrl });
+  const onWatchInstead = () => navigateToSpectate({ origin, roomCode: launch.roomId, sfuProvider: launch.sfuProvider });
+  const s = mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name, shareUrl, onWatchInstead });
+  const slice3Binders = s;
   void slice3Binders.siteMeta.loadVersion();
+  const watchOnly = launch.role === 'spectator' && slice3Binders.support.verdict.canWatchInstead;
   if (!slice3Binders.support.verdict.supported) {
-    elements.statusLine.textContent = slice3Binders.support.verdict.detail;
-    return null;
+    if (!watchOnly) {
+      for (const id of [PLAY_IDS.overlay, PLAY_IDS.game, PLAY_IDS.gameLoading, PLAY_IDS.toolbar])
+        setShown(doc.getElementById(id), false);
+      elements.statusLine.textContent = slice3Binders.support.verdict.detail;
+      return null;
+    }
+    setShown(doc.getElementById(PLAY_IDS.unsupportedBrowser), false);
   }
   const soloRequested = new URLSearchParams(search).get('solo') === '1';
   const identityPlan = hostReturn.resolveInitialIdentityPlan(search, launch, soloRequested);
@@ -107,9 +116,8 @@ export async function mountPlayV2Dom(
   const goHome = opts.navigate ?? ((u: string) => globalThis.location?.replace?.(u));
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const wsUrl = `${globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
-  const [inputSab, audioSab] = [createInputSab(), createAudioRingSab(8192)];
-  const audioRing = new SabAudioRing(audioSab);
-  const transport = new DeferredSfuTransport();
+  const [inputSab, audioSab] = watchOnly ? [null, null] : [createInputSab(), createAudioRingSab(8192)];
+  const [audioRing, transport] = [new SabAudioRing(audioSab), new DeferredSfuTransport()];
   const playTransport = mountPlayTransport({
     sfu: transport,
     fetchImpl,
@@ -150,8 +158,7 @@ export async function mountPlayV2Dom(
     for (const d of [connectGuards, gamepadUi, streamingRuntime, liveEmulator, s7BindersRef, playTransport])
       d?.dispose();
     [gamepadUi, streamingRuntime, liveEmulator] = [null, null, null];
-    wsClientRef?.close();
-    controllerRef?.close();
+    [wsClientRef, controllerRef].forEach((c) => c?.close());
     s6BindersRef?.showFatalError(message);
   };
   const ensureSfuConnected = createRoomSfuConnector({
@@ -173,7 +180,7 @@ export async function mountPlayV2Dom(
     },
     onError: (msg) => void [streamingRuntime?.handleTransportState('disconnected'), connectGuards.handleSfuError(msg)],
   });
-  const wsClient = new RoomWsClient({
+  const wsClient = (wsClientRef = new RoomWsClient({
     url: wsUrl,
     pid: activePid,
     name: launch.name,
@@ -216,32 +223,28 @@ export async function mountPlayV2Dom(
       hostReturn.badTok(c)
         ? hostReturn.recoverInvalid(c, m, doc, launch, activePid, wsClient, shellBinder, viewModel, enterFatalError)
         : connectGuards.handleWsError(c, m),
-  });
-  wsClientRef = wsClient;
+  }));
   coordinator.attachSignalPort(wsClient);
   const isSpectator = (): boolean => !soloRequested && controller.getLocalSlot() === null;
-  const isStreamReceiver = (): boolean =>
-    /^(watcher|stream-guest)$/.test(streamingRuntime?.getSnapshot().session.role ?? '');
-  const controller = new PlaySessionController({
+  const isStreamReceiver = () => /^(watcher|stream-guest)$/.test(streamingRuntime?.getSnapshot().session.role ?? '');
+  const controller = (controllerRef = new PlaySessionController({
     localPid: activePid,
     wsClient,
     transport: coordinator,
     inputSab,
     audioSab,
     callbacks: { onDesyncBanner: (n) => viewModel?.applyDesyncNotice(n) },
-  });
-  controllerRef = controller;
+  }));
   const nameBinder = hostReturn.bindLivePlayerNameCommit(doc, launch.name, wsClient, () => !isSpectator());
   const saveMatchCheckpoint = async (frame: number, snapshotBytes: Uint8Array): Promise<boolean> => {
     lastSnapshot = { frame, bytes: snapshotBytes };
     const v = controller.getLatestView();
     const [romSha256, coreBuildId] = [v?.romSha256 ?? launch.romSha256, launch.coreBuildId];
     if (!romSha256 || !coreBuildId) return false;
-    const attemptId = v?.attemptId ?? 0;
     await matchSaveStore.save({
       roomId: launch.roomId,
-      matchId: `${launch.roomId}-${attemptId}`,
-      attemptId,
+      matchId: `${launch.roomId}-${v?.attemptId ?? 0}`,
+      attemptId: v?.attemptId ?? 0,
       mode: v?.mode ?? 'rollback',
       delay: v?.delay ?? 2,
       frame,
@@ -304,7 +307,7 @@ export async function mountPlayV2Dom(
   const applyIdentity = (nextPid: string, nextToken: string | null): void =>
     hostReturn.applyIdentityStorage(launch.roomId, (activePid = nextPid), nextToken, wsClient, controller, shellBinder);
   const leaveHome = () => ((isLeaving = true), goHome('/'));
-  const s6Binders = mountSlice6Binders({
+  const s6Binders = (s6BindersRef = mountSlice6Binders({
     doc,
     notices: noticesBinder,
     getShellBinder: () => shellBinder,
@@ -317,8 +320,7 @@ export async function mountPlayV2Dom(
     onLeaveRoom: () => viewModel?.leaveRoom(),
     onHostReturnChoice: (c) => hostReturn.resolveChoice(c, identityPlan.savedHost, applyIdentity, wsClient, leaveHome),
     onTrainingConsentChoice: (c) => s7BindersRef?.onTrainingConsentChoice(c),
-  });
-  s6BindersRef = s6Binders;
+  }));
   const getRomHash = (): string | null =>
     liveEmulator?.getRomSha256?.() ?? controllerRef?.getLatestView()?.romSha256 ?? launch.romSha256 ?? null;
   const isPlaying = (): boolean => Boolean(shellBinder?.isGameplayVisible());
@@ -333,7 +335,7 @@ export async function mountPlayV2Dom(
     isPlaying,
     getS7Binders: () => s7BindersRef,
   });
-  const s7Binders = mountSlice7Binders({
+  const s7Binders = (s7BindersRef = mountSlice7Binders({
     doc,
     getShellBinder: () => shellBinder,
     fetchImpl,
@@ -359,14 +361,13 @@ export async function mountPlayV2Dom(
     onRomReceived: (r) => void [hostRomSync.noteLocalRom(r), liveEmulator?.installSharedRom?.(r)],
     onSharingToggle: (enabled) => wsClientRef?.sendUpdateRoomSettings({ romSharing: enabled }),
     onToast: (msg) => noticesBinder.showToast(msg, 'info'),
-  });
-  s7BindersRef = s7Binders;
+  }));
   shellBinder = createShellBinder({
     doc,
     localPid: activePid,
     soloRequested,
     debugUi: launch.debugUi,
-    compatSupported: slice3Binders.support.verdict.supported,
+    compatSupported: slice3Binders.support.verdict.supported || watchOnly,
     origin,
     roomCode: launch.roomId,
     sfuProvider: launch.sfuProvider,
@@ -421,43 +422,44 @@ export async function mountPlayV2Dom(
         if (shellBinder && shellBinder.getState().screen !== 'playing') shellBinder.dispatch({ type: 'CORE_READY' });
       },
     });
-    liveEmulator = mountLiveEmulator({
-      doc,
-      stage,
-      inputSab,
-      audioSab,
-      controller,
-      transport: coordinator,
-      roomId: launch.roomId,
-      soloRequested,
-      isPlayerActive: () => soloRequested || !isSpectator(),
-      storage: opts.storage ?? undefined,
-      gamepadManager: gamepadUi.gamepadManager,
-      fetchImpl: opts.fetchImpl,
-      onRomLoaded: (r) => void [hostRomSync.noteLocalRom(r), s7Binders.setHostRom(r)],
-      deferStartMatch: (r) => void (!s7Binders.deferUntilConsented('start-match', r) && r()),
-      onStatus: (msg) => viewModel?.setStatusMessage(msg),
-      onToast: (msg, tone) => noticesBinder.showToast(msg, tone ?? 'info', 'audio'),
-      onResyncCompleted: () => viewModel?.dismissDesyncBanner(),
-      onCanvasReplaced: (c) =>
-        void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],
-      onCoreReady: () => streamingRuntime?.onCoreReady(),
-      onStreamingGuest: (a, l, h) => streamingRuntime?.onStreamingGuest(a, l, h),
-      onShellEvent: (event) => shellBinder?.dispatch(event),
-      onOwnRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
-      onPreviewToggle: (open) => shellBinder?.setPreviewOverlayOpen(open),
-      onBootRejected: (id) => {
-        recoverShellWait(shellBinder, 'core-worker-boot-ready');
-        shellBinder?.noteBootRejected(id);
-      },
-      onBootRetry: () => shellBinder?.noteBootRetry?.(controller.getLatestView()),
-      onReturnToLobby: () => hostReturn.onBootReturn(shellBinder, controller),
-      onRomLoadTimeout: () => {
-        recoverShellWait(shellBinder, 'rom-hash-load');
-      },
-      startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
-      onStats: (s) => void [(lastStatsFrame = s.frame), s6BindersRef?.syncStats(s), s7Binders.syncStats(s)],
-    });
+    if (!watchOnly && inputSab && audioSab)
+      liveEmulator = mountLiveEmulator({
+        doc,
+        stage,
+        inputSab,
+        audioSab,
+        controller,
+        transport: coordinator,
+        roomId: launch.roomId,
+        soloRequested,
+        isPlayerActive: () => soloRequested || !isSpectator(),
+        storage: opts.storage ?? undefined,
+        gamepadManager: gamepadUi.gamepadManager,
+        fetchImpl: opts.fetchImpl,
+        onRomLoaded: (r) => void [hostRomSync.noteLocalRom(r), s7Binders.setHostRom(r)],
+        deferStartMatch: (r) => void (!s7Binders.deferUntilConsented('start-match', r) && r()),
+        onStatus: (msg) => viewModel?.setStatusMessage(msg),
+        onToast: (msg, tone) => noticesBinder.showToast(msg, tone ?? 'info', 'audio'),
+        onResyncCompleted: () => viewModel?.dismissDesyncBanner(),
+        onCanvasReplaced: (c) =>
+          void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],
+        onCoreReady: () => streamingRuntime?.onCoreReady(),
+        onStreamingGuest: (a, l, h) => streamingRuntime?.onStreamingGuest(a, l, h),
+        onShellEvent: (event) => shellBinder?.dispatch(event),
+        onOwnRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
+        onPreviewToggle: (open) => shellBinder?.setPreviewOverlayOpen(open),
+        onBootRejected: (id) => {
+          recoverShellWait(shellBinder, 'core-worker-boot-ready');
+          shellBinder?.noteBootRejected(id);
+        },
+        onBootRetry: () => shellBinder?.noteBootRetry?.(controller.getLatestView()),
+        onReturnToLobby: () => hostReturn.onBootReturn(shellBinder, controller),
+        onRomLoadTimeout: () => {
+          recoverShellWait(shellBinder, 'rom-hash-load');
+        },
+        startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
+        onStats: (s) => void [(lastStatsFrame = s.frame), s6BindersRef?.syncStats(s), s7Binders.syncStats(s)],
+      });
   }
   if (soloRequested) viewModel.setStatusMessage('Solo mode ready — drop a .z64 ROM or pick a saved ROM to start.');
   else if (identityPlan.missingReturnError) enterFatalError(identityPlan.missingReturnError);

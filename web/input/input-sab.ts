@@ -45,9 +45,13 @@ function applyLatchedC(cx: number, cy: number, latchedC: number) {
 }
 
 export class InputSabWriter {
-  private readonly view: Int32Array;
+  private readonly view: Int32Array | null;
 
-  constructor(sab: SharedArrayBuffer) {
+  constructor(sab: SharedArrayBuffer | null) {
+    if (sab === null) {
+      this.view = null;
+      return;
+    }
     if (sab.byteLength < INPUT_SAB_BYTES) {
       throw new RangeError(`Input SAB too small (${sab.byteLength} < ${INPUT_SAB_BYTES})`);
     }
@@ -56,6 +60,7 @@ export class InputSabWriter {
 
   /** Publish current held buttons and analog sticks; any newly pressed button or C-stick deflection is atomically latched. */
   publish(input: N64Input): void {
+    if (!this.view) return;
     const prevHeld = Atomics.load(this.view, WORD_HELD_BUTTONS) & 0xffff;
     const nextHeld = input.buttons & 0xffff;
     const newlyPressed = nextHeld & ~prevHeld;
@@ -96,6 +101,7 @@ export class InputSabWriter {
 
   /** Clear held & latched state immediately on window blur or attempt change (D12). */
   clearOnBlurOrAttemptChange(): void {
+    if (!this.view) return;
     const seq = Atomics.load(this.view, WORD_SEQLOCK);
     Atomics.store(this.view, WORD_SEQLOCK, seq + 1);
     Atomics.store(this.view, WORD_HELD_BUTTONS, 0);
@@ -111,11 +117,15 @@ export class InputSabWriter {
 }
 
 export class InputSabReader {
-  private readonly view: Int32Array;
+  private readonly view: Int32Array | null;
   private lastStable: N64Input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
   private lastEpoch = 0;
 
-  constructor(sab: SharedArrayBuffer) {
+  constructor(sab: SharedArrayBuffer | null) {
+    if (sab === null) {
+      this.view = null;
+      return;
+    }
     if (sab.byteLength < INPUT_SAB_BYTES) {
       throw new RangeError(`Input SAB too small (${sab.byteLength} < ${INPUT_SAB_BYTES})`);
     }
@@ -129,6 +139,7 @@ export class InputSabReader {
    * latches via `Atomics.exchange` ONLY after observing a consistent even seqlock + unchanged attempt epoch.
    */
   consumeForward(): N64Input {
+    if (!this.view) return { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
     let held = 0;
     let lx = 0;
     let ly = 0;
@@ -196,6 +207,7 @@ export class InputSabReader {
    * reads `held | latched` and latched C-stick axes without clearing latches so worker `consumeForward()` never misses taps.
    */
   readLatest(): N64Input {
+    if (!this.view) return { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
     for (let spins = 0; spins < 1024; spins += 1) {
       const epoch1 = Atomics.load(this.view, WORD_EPOCH);
       const seq1 = Atomics.load(this.view, WORD_SEQLOCK);

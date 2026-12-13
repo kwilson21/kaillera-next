@@ -24,7 +24,7 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 export interface VgpRuntimeOptions {
   readonly doc: Document;
-  readonly inputSab: SharedArrayBuffer;
+  readonly inputSab: SharedArrayBuffer | null;
   readonly storage?: StorageLike | null | undefined;
   readonly container?: HTMLElement | undefined;
   readonly isSpectator?: boolean | undefined;
@@ -34,6 +34,7 @@ export interface VgpRuntimeOptions {
   readonly getOrientation?: (() => VgpOrientation) | undefined;
   readonly onInputSuppressed?: (() => void) | undefined;
   readonly getTouchSink?: (() => VgpInputSink | null | undefined) | undefined;
+  readonly onSnapshot?: ((snap: VgpRuntimeSnapshot) => void) | undefined;
 }
 
 export interface VgpRuntimeSnapshot extends VgpModelSnapshot {
@@ -48,6 +49,7 @@ export interface VgpRuntimeHandle {
   setPhysicalGamepadConnected(connected: boolean): void;
   openDesignMode(orientation?: VgpOrientation): void;
   getSnapshot(): VgpRuntimeSnapshot;
+  onChange(fn: (snap: VgpRuntimeSnapshot) => void): () => void;
   dispose(): void;
 }
 
@@ -97,6 +99,7 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
   let lastSpectator: boolean = opts.isSpectator ?? false;
   let view: VgpViewHandle | null = null;
   let design: VgpDesignHandle | null = null;
+  const listeners = new Set<(snap: VgpRuntimeSnapshot) => void>();
 
   const gatedSink: VgpInputSink = {
     setTouchButton: (mask, pressed) => {
@@ -124,7 +127,30 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
   if (opts.maxTouchPoints !== undefined) modelOpts.maxTouchPoints = opts.maxTouchPoints;
   const model = new VgpModel(modelOpts);
 
+  const getSnapshot = (): VgpRuntimeSnapshot => {
+    const snap = model.getSnapshot();
+    return {
+      ...snap,
+      visible: snap.visible && (isPlaying || snap.design.active),
+      canEmitGameplayInput: snap.canEmitGameplayInput && isPlaying,
+      playing: isPlaying,
+      mounted: view !== null,
+    };
+  };
+  const snapKey = (s: VgpRuntimeSnapshot): string =>
+    `${s.visible}|${s.visibilityMode}|${s.physicalGamepadConnected}|${s.playing}|${s.mounted}|${s.isSpectator}|${s.canEmitGameplayInput}|${s.design.active}`;
+  let lastSnapKey = '';
+  const emitSnapshot = (): void => {
+    const snap = getSnapshot();
+    const key = snapKey(snap);
+    if (key === lastSnapKey) return;
+    lastSnapKey = key;
+    opts.onSnapshot?.(snap);
+    for (const fn of listeners) fn(snap);
+  };
+
   const syncPlayVisibility = (): void => {
+    emitSnapshot();
     const snap = model.getSnapshot();
     const allowShow = snap.visible && (isPlaying || snap.design.active);
     if (!view) return;
@@ -151,6 +177,7 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     design = mountVgpDesignMode({ doc, model, view, container: targetContainer });
   }
 
+  lastSnapKey = snapKey(getSnapshot());
   const unsubModel = model.subscribe(syncPlayVisibility);
   const syncGamepad = (): void => model.setPhysicalGamepadConnected(hasConnectedGamepad());
   if (opts.physicalGamepadConnected === undefined) {
@@ -186,15 +213,10 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
       model.enterDesignMode(orientation ?? opts.getOrientation?.() ?? resolveOrientation(doc));
       design?.refreshSelection();
     },
-    getSnapshot(): VgpRuntimeSnapshot {
-      const snap = model.getSnapshot();
-      return {
-        ...snap,
-        visible: snap.visible && (isPlaying || snap.design.active),
-        canEmitGameplayInput: snap.canEmitGameplayInput && isPlaying,
-        playing: isPlaying,
-        mounted: view !== null,
-      };
+    getSnapshot,
+    onChange(fn: (snap: VgpRuntimeSnapshot) => void): () => void {
+      listeners.add(fn);
+      return () => void listeners.delete(fn);
     },
     dispose(): void {
       isPlaying = false;
@@ -205,7 +227,11 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
       }
       design?.dispose();
       view?.dispose();
+      view = null;
+      design = null;
       activeSink()?.clearLatches?.();
+      emitSnapshot();
+      listeners.clear();
     },
   };
 }

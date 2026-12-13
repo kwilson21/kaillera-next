@@ -176,6 +176,7 @@ export interface RoomWsClientOptions {
     readonly deadlineMs: number;
   }) => void;
   readonly onError?: (code: string, message: string) => void;
+  readonly onReconnectingChange?: ((reconnecting: boolean) => void) | undefined;
   readonly nowMs?: () => number;
   readonly scheduleTimeout?: (delayMs: number, fn: () => void) => () => void;
   readonly connectDeadlineMs?: number;
@@ -204,6 +205,7 @@ export class RoomWsClient {
   private cancelConnectTimer: (() => void) | null = null;
   private cancelReconnectTimer: (() => void) | null = null;
   private reconnectStartedAtMs: number | null = null;
+  private reconnecting = false;
 
   constructor(opts: RoomWsClientOptions) {
     this.opts = opts;
@@ -217,6 +219,7 @@ export class RoomWsClient {
   connect(): void {
     this.closedByClient = false;
     this.reconnectStartedAtMs = null;
+    this.setReconnecting(false);
     this.openSocket();
   }
 
@@ -237,26 +240,12 @@ export class RoomWsClient {
       return false;
     }
   }
-  reportSealFrame(attemptId: number, departedSlot: number, highestContiguousFrame: number): boolean {
-    return this.send({
-      type: 'seal-report',
-      attemptId,
-      departedSlot,
-      highestContiguousFrame,
-    });
-  }
-  sendLeave(): boolean {
-    return this.send({ type: 'leave' });
-  }
-  sendEndAttempt(attemptId: number): boolean {
-    return this.send({ type: 'end-attempt', attemptId });
-  }
+  reportSealFrame = (attemptId: number, departedSlot: number, highestContiguousFrame: number): boolean =>
+    this.send({ type: 'seal-report', attemptId, departedSlot, highestContiguousFrame });
+  sendLeave = (): boolean => this.send({ type: 'leave' });
+  sendEndAttempt = (attemptId: number): boolean => this.send({ type: 'end-attempt', attemptId });
   sendClaimSlot = (slot: number): boolean => this.send({ type: 'claim-slot', slot });
-  sendReleaseSlot(): boolean {
-    const sent = this.send({ type: 'release-slot' });
-    if (sent) [this.currentRole, this.reconnectToken] = ['spectator', null];
-    return sent;
-  }
+  sendReleaseSlot = (): boolean => this.send({ type: 'release-slot' });
   sendSetName = (name: string): boolean => {
     const clean = name.trim().slice(0, 24);
     return clean ? ((this.currentName = clean), this.send({ type: 'set-name', name: clean })) : false;
@@ -274,9 +263,7 @@ export class RoomWsClient {
 
   onRtcSignal(handler: (fromSlot: number, msg: ControlRtcSignal) => void): () => void {
     this.rtcSignalHandlers.add(handler);
-    return () => {
-      this.rtcSignalHandlers.delete(handler);
-    };
+    return () => void this.rtcSignalHandlers.delete(handler);
   }
 
   close(): void {
@@ -284,6 +271,7 @@ export class RoomWsClient {
     this.socketGen += 1;
     this.clearTimers();
     this.reconnectStartedAtMs = null;
+    this.setReconnecting(false);
     this.rtcSignalHandlers.clear();
     this.detachAndCloseSocket(this.ws, 'client-close');
   }
@@ -365,9 +353,13 @@ export class RoomWsClient {
     }
   }
 
+  private setReconnecting(next: boolean): void {
+    if (this.reconnecting !== next) void [(this.reconnecting = next), this.opts.onReconnectingChange?.(next)];
+  }
   private emitReconnectDeadline(reconnectDeadlineMs: number, ws: MinimalWebSocket | null = this.ws): void {
     this.clearTimers();
     this.detachAndCloseSocket(ws, 'reconnect-deadline');
+    this.setReconnecting(false);
     this.opts.onError?.('reconnect-deadline', `WebSocket reconnect exceeded ${reconnectDeadlineMs}ms deadline`);
   }
 
@@ -383,6 +375,7 @@ export class RoomWsClient {
     if (versionOk) {
       this.clearTimers();
       this.reconnectStartedAtMs = null;
+      this.setReconnecting(false);
     }
     const token = msg.type === 'joined' ? msg.reconnectToken : null;
     const tokenUpdated = token !== null && token !== this.reconnectToken && versionOk;
@@ -392,7 +385,7 @@ export class RoomWsClient {
         if (msg.role === 'spectator') this.reconnectToken = null;
         else if (tokenUpdated) this.reconnectToken = token;
       } else if (msg.view.seats.some((s) => s.pid === this.currentPid)) this.currentRole = 'player';
-      else if (this.currentRole === 'player') [this.currentRole, this.reconnectToken] = ['spectator', null];
+      else [this.currentRole, this.reconnectToken] = ['spectator', null];
     }
     if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
       this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
@@ -429,6 +422,7 @@ export class RoomWsClient {
         return;
       }
       this.detachAndCloseSocket(ws, 'connect-timeout');
+      this.setReconnecting(false);
       this.opts.onError?.('ws-connect-timeout', `WebSocket connection timed out after ${connectDeadlineMs}ms`);
     });
 
@@ -461,7 +455,7 @@ export class RoomWsClient {
       if (this.socketGen !== gen || this.ws !== ws) return;
       this.clearTimers();
       this.ws = null;
-      if (this.closedByClient || event.code === WS_CLOSE_NORMAL) return;
+      if (this.closedByClient || event.code === WS_CLOSE_NORMAL) return this.setReconnecting(false);
       if (this.reconnectStartedAtMs === null) this.reconnectStartedAtMs = this.resolveNowMs();
       const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
       const remaining = this.remainingReconnectMs(reconnectDeadlineMs);
@@ -470,9 +464,11 @@ export class RoomWsClient {
         return;
       }
       if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        this.setReconnecting(false);
         this.opts.onError?.('reconnect-exhausted', `Failed to reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts`);
         return;
       }
+      this.setReconnecting(true);
       // Fast first retry on 1012 (DO hibernation/restart), capped exponential backoff otherwise.
       const baseMs = event.code === WS_CLOSE_SERVICE_RESTART ? 150 : 400;
       const delayMs = Math.min(5000, baseMs * Math.pow(2, this.reconnectAttempts));

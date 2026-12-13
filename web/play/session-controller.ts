@@ -17,8 +17,8 @@ export interface PlaySessionDeps {
   readonly localPid: string;
   readonly wsClient: RoomWsClient;
   readonly transport: TransportAdapter;
-  readonly inputSab: SharedArrayBuffer;
-  readonly audioSab: SharedArrayBuffer;
+  readonly inputSab: SharedArrayBuffer | null;
+  readonly audioSab: SharedArrayBuffer | null;
   readonly callbacks?: PlayUiCallbacks;
 }
 

@@ -7,7 +7,10 @@ import type { ControlBufferPort, TransferEvent } from '../transport/control-tran
 import { computeSha256Hex } from '../transport/resumable-transfer.ts';
 import type { FrontierWaitHandle } from './core-host.ts';
 import { isHostResyncMode, type HostResyncMode } from './host-settings.ts';
+import type { MatchRecoveryPhase } from './notices-model.ts';
 import { PLAY_IDS } from './play-ids.ts';
+
+export type ResyncPhase = MatchRecoveryPhase | null;
 
 export interface ResyncCoordinatorOptions {
   readonly transport: TransportAdapter;
@@ -24,6 +27,7 @@ export interface ResyncCoordinatorOptions {
   readonly startWait?: (cb: () => void, ms: number) => FrontierWaitHandle;
   readonly onStatus?: (msg: string) => void;
   readonly onPauseStateChange?: (paused: boolean) => void;
+  readonly onResyncPhaseChange?: ((phase: ResyncPhase) => void) | undefined;
   readonly onResyncCompleted?: (frame: number, resyncGen: number) => void;
   readonly onCommitTimeout?: () => void;
   readonly mutantSkipResyncPause?: boolean;
@@ -65,6 +69,7 @@ export class ResyncCoordinator {
   private disposed = false;
   private lastDesyncFrame: number | null = null;
   private lastAttempt: number | null = null;
+  private phase: ResyncPhase = null;
 
   constructor(o: ResyncCoordinatorOptions) {
     this.o = o;
@@ -100,6 +105,11 @@ export class ResyncCoordinator {
     if (active && !this.pump) this.pump = setInterval(() => this.xfer.tick(Date.now()), 25);
     if (!active && this.pump) void [clearInterval(this.pump), (this.pump = null)];
   }
+  private emitPhase(next: ResyncPhase): void {
+    if (this.phase === next) return;
+    this.phase = next;
+    this.o.onResyncPhaseChange?.(next);
+  }
   private setPaused(paused: boolean): void {
     this.o.onPauseStateChange?.(paused);
     if (paused) this.o.core.pause();
@@ -112,15 +122,21 @@ export class ResyncCoordinator {
   private finish(ok: boolean, frame: number, reason?: string): void {
     if (ok) this.o.onResyncCompleted?.(frame, this.resyncGen);
     this.setPaused(false);
+    this.emitPhase(
+      ok ? 'resumed' : reason === 'attempt changed' || reason === 'host disconnected' ? null : 'unresolved',
+    );
     this.o.onStatus?.(ok ? `Resynced at frame ${frame}.` : `Resync cancelled (${reason}); resuming match.`);
   }
 
   syncRoomView(view: RoomView): void {
     if (this.disposed) return;
-    if (this.lastAttempt !== view.attemptId) {
-      [this.lastAttempt, this.resyncGen, this.lastDesyncFrame] = [view.attemptId, 0, null];
+    if (this.lastAttempt !== view.attemptId || view.state !== 'playing') {
+      if (this.lastAttempt !== view.attemptId) {
+        [this.lastAttempt, this.resyncGen, this.lastDesyncFrame] = [view.attemptId, 0, null];
+      }
       this.endSession('host', 'attempt changed');
       this.endSession('guest', 'attempt changed');
+      this.emitPhase(null);
     }
     this.xfer.syncRoomView(view);
     if (this.guest) {
@@ -164,6 +180,7 @@ export class ResyncCoordinator {
     try {
       this.preparing = true;
       this.setPaused(true);
+      this.emitPhase('recovering');
       this.o.onStatus?.('Pausing match to resync…');
       const p = { type: 'resync-pause' as const, attemptId: aid, resyncId, hostSlot: slot, targetFrame: pf, reason };
       if (!this.o.mutantSkipResyncPause) this.o.transport.sendControl(p);
@@ -210,7 +227,10 @@ export class ResyncCoordinator {
   }
 
   private unpause(): false {
-    if (!this.disposed) this.o.onPauseStateChange?.(false);
+    if (!this.disposed) {
+      this.o.onPauseStateChange?.(false);
+      this.emitPhase(null);
+    }
     return false;
   }
 
@@ -221,6 +241,7 @@ export class ResyncCoordinator {
   }
 
   private failClosed(msg: string): false {
+    this.emitPhase('unresolved');
     this.o.onStatus?.(msg);
     this.o.onCommitTimeout?.();
     return false;
@@ -289,6 +310,7 @@ export class ResyncCoordinator {
       this.guest = null;
       if (prev) void [prev.wait.cancel(), prev.transferId && this.xfer.cancelReceive(prev.transferId, 'error')];
       this.setPaused(true);
+      this.emitPhase('recovering');
       const { attemptId, resyncId, targetFrame } = msg;
       const tid = msg.type === 'resync-offer' ? msg.transferId : '';
       const wait = this.mkWait(() => this.endSession('guest', 'timed out'));
@@ -342,6 +364,7 @@ export class ResyncCoordinator {
 
   dispose(): void {
     if (this.disposed) return;
+    this.emitPhase(null);
     this.disposed = true;
     if (this.host || this.guest || this.preparing || this.committing) this.o.onPauseStateChange?.(false);
     for (const s of [this.host, this.guest]) s?.wait.cancel();
