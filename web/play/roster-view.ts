@@ -18,8 +18,8 @@ export interface RosterPlayerInput {
   readonly name: string;
   readonly romReady?: boolean;
   readonly connected?: boolean;
-  readonly inputType?: RosterInputType;
-  readonly deviceType?: RosterDeviceType;
+  readonly inputType?: RosterInputType | undefined;
+  readonly deviceType?: RosterDeviceType | undefined;
 }
 
 export interface RosterSpectatorInput {

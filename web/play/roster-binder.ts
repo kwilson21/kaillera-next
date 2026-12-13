@@ -73,14 +73,26 @@ export function bindRosterDom(opts: RosterBinderOptions): RosterBinderHandle {
 
         const gamepadEl = slotEl.querySelector('.gamepad');
         if (gamepadEl) {
-          gamepadEl.textContent = slotView.occupied ? (slotView.inputType === 'gamepad' ? 'GP' : 'KB') : '';
+          const isPad = slotView.inputType === 'gamepad';
+          const label = slotView.occupied ? (isPad ? 'Gamepad' : 'Keyboard') : '';
+          gamepadEl.textContent = slotView.occupied ? (isPad ? '\uD83C\uDFAE' : '\u2328\uFE0F') : '';
           gamepadEl.setAttribute?.('data-input', slotView.occupied ? slotView.inputType : '');
+          gamepadEl.setAttribute?.('title', label);
+          gamepadEl.setAttribute?.('aria-label', label);
+          if (slotView.occupied) gamepadEl.removeAttribute?.('aria-hidden');
+          else gamepadEl.setAttribute?.('aria-hidden', 'true');
         }
 
         const deviceEl = slotEl.querySelector('.device');
         if (deviceEl) {
-          deviceEl.textContent = slotView.occupied ? (slotView.deviceType === 'mobile' ? 'Mob' : 'Desk') : '';
+          const isMob = slotView.deviceType === 'mobile';
+          const label = slotView.occupied ? (isMob ? 'Mobile' : 'Desktop') : '';
+          deviceEl.textContent = slotView.occupied ? (isMob ? '\uD83D\uDCF1' : '\uD83D\uDDA5\uFE0F') : '';
           deviceEl.setAttribute?.('data-device', slotView.occupied ? slotView.deviceType : '');
+          deviceEl.setAttribute?.('title', label);
+          deviceEl.setAttribute?.('aria-label', label);
+          if (slotView.occupied) deviceEl.removeAttribute?.('aria-hidden');
+          else deviceEl.setAttribute?.('aria-hidden', 'true');
         }
 
         const claimBtn = slotEl.querySelector('.claim-slot-btn');

@@ -1,4 +1,4 @@
-import type { GameMode, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
+import type { DeviceType, GameMode, InputType, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
 
 export interface SeatRecord {
   readonly slot: number;
@@ -11,6 +11,8 @@ export interface SeatRecord {
   sfuOnlyPreferred: boolean;
   romReady: boolean;
   sealedAtFrame: number | null;
+  deviceType?: DeviceType | undefined;
+  inputType?: InputType | undefined;
 }
 
 export interface ResultSettlement {
@@ -72,6 +74,10 @@ export interface LobbyOpResult {
   readonly ok: boolean;
   readonly code: string | null;
   readonly reason: string | null;
+}
+
+export interface SeatProfileResult extends LobbyOpResult {
+  readonly changed: boolean;
 }
 
 export interface ClaimSlotResult {

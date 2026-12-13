@@ -1,14 +1,17 @@
-import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_DELAY, MAX_PLAYERS } from '../../../shared/constants.ts';
-import type { GameMode, RoomView, SeatView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
+import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_DELAY } from '../../../shared/constants.ts';
+import type { DeviceType, GameMode, InputType, RoomView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
 import {
   MAX_SPECTATORS,
   claimSlot as claimLobbySlot,
+  createInitialSeats,
   joinSpectator as joinLobbySpectator,
+  projectRoomView,
   releaseSlot as releaseLobbySlot,
   setPlayerName as setLobbyPlayerName,
   setRomReady as setLobbyRomReady,
+  setSeatProfile as setLobbySeatProfile,
   updateRoomSettings as updateLobbySettings,
   vacateLobbySeat,
   validateReconnectClaims as validateLobbyReconnectClaims,
@@ -25,6 +28,7 @@ import type {
   RomMetaInput,
   RoomDomainOptions,
   RoomSettingsPatch,
+  SeatProfileResult,
   SeatRecord,
   SocketCloseResult,
   StartAttemptResult,
@@ -81,18 +85,7 @@ export class RoomDomain {
     this.sfuProvider = opts.sfuProvider ?? null;
     this.lastActivityMs = opts.nowMs;
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
-    this.seats = Array.from({ length: MAX_PLAYERS }, (_, slot) => ({
-      slot,
-      pid: null,
-      name: null,
-      seatGeneration: 0,
-      connectionId: null,
-      connected: false,
-      disconnectedAtMs: null,
-      sfuOnlyPreferred: false,
-      romReady: false,
-      sealedAtFrame: null,
-    }));
+    this.seats = createInitialSeats();
   }
 
   /** Join or reclaim a player seat. Increments roomVersion++ on any authoritative state change. */
@@ -145,6 +138,8 @@ export class RoomDomain {
     open.sfuOnlyPreferred = sfuOnlyPreferred;
     open.romReady = false;
     open.sealedAtFrame = null;
+    open.deviceType = undefined;
+    open.inputType = undefined;
 
     if (this.roomOwnerId === null) Object.assign(this, { roomOwnerId: pid, ownerDisconnectedAtMs: null });
     if (this.matchHostSlot === null) this.matchHostSlot = open.slot;
@@ -192,6 +187,15 @@ export class RoomDomain {
 
   setPlayerName(pid: string, cleanName: string, nowMs?: number): LobbyOpResult {
     return setLobbyPlayerName(this, pid, cleanName, nowMs);
+  }
+
+  setSeatProfile(
+    pid: string,
+    deviceType: DeviceType | undefined,
+    inputType: InputType | undefined,
+    nowMs: number,
+  ): SeatProfileResult {
+    return setLobbySeatProfile(this, pid, deviceType, inputType, nowMs);
   }
 
   updateRoomSettings(requesterPid: string, patch: RoomSettingsPatch, nowMs?: number): LobbyOpResult {
@@ -463,32 +467,9 @@ export class RoomDomain {
 
   /** Monotonically versioned view pushed to LobbyDO (D5). */
   toView(): RoomView {
-    const seatViews: SeatView[] = this.seats.map(({ connectionId: _conn, ...rest }) => rest);
-    const view: RoomView = {
-      roomId: this.roomId,
-      roomVersion: this.roomVersion,
-      engineVersion: 'v2',
-      mode: this.mode,
-      listed: this.listed,
-      hasPassword: this.hasPassword,
-      captureAllowed: this.captureAllowed,
-      roomOwnerId: this.roomOwnerId,
-      matchHostSlot: this.matchHostSlot,
-      attemptId: this.attemptId,
-      delay: this.delay,
-      gameId: this.gameId,
-      romSha256: this.romSha256,
-      romName: this.romName,
-      romSize: this.romSize,
-      romSharing: this.romSharing,
-      sessionSaveHash: this.sessionSaveHash,
-      seats: seatViews,
-      sfuProvider: this.sfuProvider ?? 'cloudflare-realtime',
-      spectatorCount: this.spectators.size,
-      spectators: Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name })),
-      state: this.state,
-    };
-    if (this.attemptSlots !== null) view.attemptSlots = [...this.attemptSlots];
-    return view;
+    return projectRoomView(
+      this,
+      Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name })),
+    );
   }
 }

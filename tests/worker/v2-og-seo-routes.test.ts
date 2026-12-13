@@ -97,7 +97,7 @@ describe('V2 OG tag rewriter and SEO/icon routes', () => {
     for (const noB of [false, true]) {
       const x = mkApp({ noB, lf: '/room/OG1234/frame.jpg?t=1' });
       x.views.set('OG1234', mkView('OG1234', 'Alice'));
-      assert.ok((await body(x.app, '/join?room=OG1234')).includes(noB ? '/og.jpg' : '/home.png'));
+      assert.ok((await body(x.app, '/join?room=OG1234')).includes(noB ? '/og.jpg' : '/static/og/cards/ssb64-play.jpg'));
     }
   });
   it('supports htmlRewriterFactory seam, leaves HEAD/non-HTML//privacy//missing safe, and serves SEO/icon routes', async () => {
@@ -131,7 +131,7 @@ describe('V2 OG tag rewriter and SEO/icon routes', () => {
     assert.equal((await miss.request(`${B}/favicon.ico`)).headers.get('location'), '/static/favicon.svg');
     assert.equal((await miss.request(`${B}/apple-touch-icon.png`)).status, 302);
   });
-  it('resolves exact Smash Remix 2.0.1 title from romSha256 and falls back to generic Smash Remix when hash absent', async () => {
+  it('resolves Smash Remix 2.0.1 title and serves per-game box-art cards before falling back to home.png', async () => {
     const { app, views } = mkApp();
     views.set('RM2010', {
       ...mkView('RM2010', 'RemixHost'),
@@ -143,9 +143,26 @@ describe('V2 OG tag rewriter and SEO/icon routes', () => {
       gameId: 'smash-remix',
       romSha256: null,
     });
+    views.set('UNK001', {
+      ...mkView('UNK001', 'CustomHost'),
+      gameId: 'homebrew-64',
+      romSha256: null,
+    });
     const r201 = await body(app, '/join?room=RM2010');
+    const r201Watch = await body(app, '/join?room=RM2010&spectate=1');
+    const rSsbWatch = await body(app, '/play?room=RMGEN0&spectate=1');
     const rGen = await body(app, '/join?room=RMGEN0');
+    const rUnk = await body(app, '/join?room=UNK001');
     assert.ok(r201.includes('Smash Remix 2.0.1') && !r201.includes('Smash Remix 2.0.0'));
+    assert.ok(
+      r201.includes(`${B}/static/og/cards/smash-remix-play.jpg`) &&
+        r201.includes('content="image/jpeg"') &&
+        r201.includes('content="1200"') &&
+        r201.includes('content="630"'),
+    );
+    assert.ok(r201Watch.includes(`${B}/static/og/cards/smash-remix-watch.jpg`));
+    assert.ok(rSsbWatch.includes(`${B}/static/og/cards/smash-remix-watch.jpg`));
     assert.ok(rGen.includes('Ready to fight? GenericHost is waiting · Smash Remix') && !rGen.includes('2.0.0'));
+    assert.ok(rUnk.includes(`${B}/static/og/home.png`) && rUnk.includes('content="image/png"'));
   });
 });

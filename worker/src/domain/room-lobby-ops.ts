@@ -1,5 +1,12 @@
 import { MAX_PLAYERS } from '../../../shared/constants.ts';
-import { MAX_SPECTATORS } from '../../../shared/protocol/room-schemas.ts';
+import {
+  MAX_SPECTATORS,
+  type DeviceType,
+  type InputType,
+  type RoomView,
+  type SeatView,
+  type SpectatorView,
+} from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import type { RoomDomain } from './room-state.ts';
 import type * as T from './room-types.ts';
@@ -34,7 +41,85 @@ const EMPTY_SEAT = {
   sfuOnlyPreferred: false,
   romReady: false,
   sealedAtFrame: null,
+  deviceType: undefined,
+  inputType: undefined,
 };
+
+/** Construct 4 empty initial lobby seats. */
+export function createInitialSeats(): T.SeatRecord[] {
+  return Array.from({ length: MAX_PLAYERS }, (_, slot) => ({ slot, seatGeneration: 0, ...EMPTY_SEAT }));
+}
+
+/** Project internal `SeatRecord` onto wire `SeatView` without stripping optional profile badges. */
+export function projectSeatView(s: T.SeatRecord): SeatView {
+  const out: SeatView = {
+    slot: s.slot,
+    pid: s.pid,
+    name: s.name,
+    seatGeneration: s.seatGeneration,
+    connected: s.connected,
+    disconnectedAtMs: s.disconnectedAtMs,
+    sfuOnlyPreferred: s.sfuOnlyPreferred,
+    romReady: s.romReady,
+    sealedAtFrame: s.sealedAtFrame,
+  };
+  if (s.deviceType !== undefined) out.deviceType = s.deviceType;
+  if (s.inputType !== undefined) out.inputType = s.inputType;
+  return out;
+}
+
+/** Monotonically versioned view pushed to LobbyDO (D5). */
+export function projectRoomView(room: RoomDomain, spectators: SpectatorView[]): RoomView {
+  const view: RoomView = {
+    roomId: room.roomId,
+    roomVersion: room.roomVersion,
+    engineVersion: 'v2',
+    mode: room.mode,
+    listed: room.listed,
+    hasPassword: room.hasPassword,
+    captureAllowed: room.captureAllowed,
+    roomOwnerId: room.roomOwnerId,
+    matchHostSlot: room.matchHostSlot,
+    attemptId: room.attemptId,
+    delay: room.delay,
+    gameId: room.gameId,
+    romSha256: room.romSha256,
+    romName: room.romName,
+    romSize: room.romSize,
+    romSharing: room.romSharing,
+    sessionSaveHash: room.sessionSaveHash,
+    seats: room.seats.map(projectSeatView),
+    sfuProvider: room.sfuProvider ?? 'cloudflare-realtime',
+    spectatorCount: spectators.length,
+    spectators,
+    state: room.state,
+  };
+  if (room.attemptSlots !== null) view.attemptSlots = [...room.attemptSlots];
+  return view;
+}
+
+export function setSeatProfile(
+  room: RoomDomain,
+  pid: string,
+  deviceType: DeviceType | undefined,
+  inputType: InputType | undefined,
+  nowMs: number,
+): T.SeatProfileResult {
+  if (room.state === 'closed') return { ...fail('INVALID_STATE', 'Room is closed'), changed: false };
+  const seat = room.seats.find((s) => s.pid === pid);
+  if (!seat) return { ...fail('UNAUTHORIZED', 'Seated player required'), changed: false };
+  let changed = false;
+  if (deviceType !== undefined && seat.deviceType !== deviceType) {
+    seat.deviceType = deviceType;
+    changed = true;
+  }
+  if (inputType !== undefined && seat.inputType !== inputType) {
+    seat.inputType = inputType;
+    changed = true;
+  }
+  if (changed) bump(room, nowMs);
+  return { ...OK, changed };
+}
 
 /** Clear a lobby seat and reassign roomOwnerId/matchHostSlot to the lowest connected seat, or null. */
 export function vacateLobbySeat(room: RoomDomain, slot: number): void {
@@ -138,6 +223,8 @@ export function claimSlot(
   const specName = !cur ? (room.spectators.get(pid)?.name ?? null) : null;
   const name = cur?.name ?? normalizeName(cleanName) ?? specName;
   const sfu = cur ? cur.sfuOnlyPreferred : sfuOnlyPreferred;
+  const prevDevice = cur?.deviceType;
+  const prevInput = cur?.inputType;
   if (cur) {
     const oldSlot = cur.slot;
     Object.assign(cur, EMPTY_SEAT);
@@ -154,6 +241,8 @@ export function claimSlot(
     connected: true,
     sfuOnlyPreferred: sfu,
   });
+  if (prevDevice !== undefined) target.deviceType = prevDevice;
+  if (prevInput !== undefined) target.inputType = prevInput;
   if (room.roomOwnerId === null) {
     room.roomOwnerId = pid;
     room.ownerDisconnectedAtMs = null;

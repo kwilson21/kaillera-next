@@ -9,12 +9,20 @@ import {
   ClientWsMessageSchema,
   RoomViewSchema,
   type ClientWsMessage,
-  type RoomView,
+  type InputType,
 } from '../../shared/protocol/room-schemas.ts';
 
 import { WS_RECONNECT_DEADLINE_MS } from './peer-connection-machine.ts';
 import * as senders from './room-ws-senders.ts';
-export type { JoinedReplyInfo, RomReadyMeta, RomReadyParams, RoomSettingsPatch } from './room-ws-senders.ts';
+import type { MinimalWebSocket, RoomWsClientOptions } from './room-ws-senders.ts';
+export type {
+  JoinedReplyInfo,
+  MinimalWebSocket,
+  RomReadyMeta,
+  RomReadyParams,
+  RoomSettingsPatch,
+  RoomWsClientOptions,
+} from './room-ws-senders.ts';
 
 export const WS_CLOSE_SERVICE_RESTART = 1012;
 export const WS_CLOSE_NORMAL = 1000;
@@ -147,42 +155,6 @@ export function parseServerWsMessage(frame: string): ServerWsMessage | null {
 
 function assertExhaustive(_msg: never): void {}
 
-export interface MinimalWebSocket {
-  readonly readyState: number;
-  onopen: (() => void) | null;
-  onmessage: ((event: { readonly data: unknown }) => void) | null;
-  onclose: ((event: { readonly code: number; readonly reason: string }) => void) | null;
-  onerror: (() => void) | null;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-}
-
-export interface RoomWsClientOptions {
-  readonly url: string;
-  readonly pid: string;
-  readonly name: string;
-  readonly role: 'player' | 'spectator';
-  readonly sfuOnlyPreferred: boolean;
-  readonly capabilities: readonly string[];
-  readonly createWebSocket: (url: string) => MinimalWebSocket;
-  readonly scheduleReconnect: (delayMs: number, fn: () => void) => void;
-  readonly onRoomView: (view: RoomView) => void;
-  readonly onJoined?: ((info: senders.JoinedReplyInfo) => void) | undefined;
-  readonly initialReconnectToken?: string | null | undefined;
-  /** `deadlineMs` is the absolute epoch-ms report deadline (the server's `deadlineAtMs`). */
-  readonly onSealRequest?: (req: {
-    readonly attemptId: number;
-    readonly departedSlot: number;
-    readonly deadlineMs: number;
-  }) => void;
-  readonly onError?: (code: string, message: string) => void;
-  readonly onReconnectingChange?: ((reconnecting: boolean) => void) | undefined;
-  readonly nowMs?: () => number;
-  readonly scheduleTimeout?: (delayMs: number, fn: () => void) => () => void;
-  readonly connectDeadlineMs?: number;
-  readonly reconnectDeadlineMs?: number;
-}
-
 /**
  * RoomDO WebSocket Client (ADR v3.1 D10, D18):
  * - Validates every outbound/inbound control message with Zod `.strict()`
@@ -197,6 +169,7 @@ export class RoomWsClient {
   private currentPid: string;
   private currentName: string;
   private currentRole: 'player' | 'spectator';
+  private currentInputType: InputType | undefined;
   private reconnectToken: string | null;
   private lastRoomVersion = -1;
   private reconnectAttempts = 0;
@@ -210,6 +183,7 @@ export class RoomWsClient {
   constructor(opts: RoomWsClientOptions) {
     this.opts = opts;
     [this.currentPid, this.currentName, this.currentRole] = [opts.pid, opts.name, opts.role];
+    this.currentInputType = opts.inputType;
     this.reconnectToken = opts.initialReconnectToken ?? null;
   }
   setIdentity = (pid: string, token: string | null): void =>
@@ -253,6 +227,10 @@ export class RoomWsClient {
   sendSetName = (name: string): boolean => {
     const clean = name.trim().slice(0, 24);
     return clean ? ((this.currentName = clean), this.send({ type: 'set-name', name: clean })) : false;
+  };
+  sendInputType = (inputType: InputType): boolean => {
+    this.currentInputType = inputType;
+    return this.send(senders.buildSetInputTypeMsg(inputType));
   };
   sendRomReady = (params: senders.RomReadyParams | boolean, meta?: senders.RomReadyMeta): boolean =>
     this.send(senders.buildRomReadyMsg(params, meta));
@@ -439,6 +417,8 @@ export class RoomWsClient {
           name: this.currentName,
           role: this.currentRole,
           reconnectToken: this.reconnectToken,
+          deviceType: this.opts.deviceType,
+          inputType: this.currentInputType,
         }),
       );
     };

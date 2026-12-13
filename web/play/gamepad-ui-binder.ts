@@ -17,12 +17,13 @@ export interface GamepadUiBinderOptions {
   readonly isSpectator: () => boolean;
   readonly isPlaying: () => boolean;
   readonly getS7Binders: () => Slice7BindersHandle | null;
+  readonly onGamepadPresenceChange?: ((hasGamepad: boolean) => void) | undefined;
 }
 
 /** Coordinates `GamepadManager`, Switch 2 USB handshake, lobby/gameplay badges, VGP suppression, and settings refresh. */
 export function mountGamepadUiBinder(opts: GamepadUiBinderOptions) {
   const { doc } = opts;
-  let disposed = false;
+  let [disposed, lastHasGamepad]: [boolean, boolean | null] = [false, null];
   const gamepadManager = createGamepadManager(createBrowserGamepadEnv({ getRomHash: opts.getRomHash }));
   const g = globalThis;
   const s2Host: Switch2Host | undefined =
@@ -66,13 +67,11 @@ export function mountGamepadUiBinder(opts: GamepadUiBinderOptions) {
     }
     setShown(doc.getElementById(PLAY_IDS.gamepadIndicator), opts.isPlaying() && hasGamepad);
     doc.getElementById(PLAY_IDS.game)?.classList.toggle('gamepad-connected', hasGamepad);
-    for (let i = 0; i < 4; i += 1) {
-      const [span, a] = [doc.querySelector?.(`.player-slot[data-slot="${i}"] .gamepad`), assignments[String(i)]];
-      if (!span) continue;
-      span.textContent = a ? '\uD83C\uDFAE' : '';
-      span.setAttribute('title', a ? `${gamepadManager.displayName(a.gamepadId)} (${a.profileName})` : '');
-    }
     vgpRuntime.setPhysicalGamepadConnected(hasGamepad);
+    if (hasGamepad !== lastHasGamepad) {
+      lastHasGamepad = hasGamepad;
+      opts.onGamepadPresenceChange?.(hasGamepad);
+    }
     if (s7?.getSettingsPanel()?.isOpen()) s7.getSettingsPanel()?.refreshGrid();
   };
   gamepadManager.start({ playerSlot: 0, onUpdate: sync });

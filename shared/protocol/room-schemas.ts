@@ -16,6 +16,12 @@ export type GameMode = z.infer<typeof GameModeSchema>;
 export const SfuProviderSchema = z.enum(['cloudflare-realtime', 'livekit']);
 export type SfuProvider = z.infer<typeof SfuProviderSchema>;
 
+export const DeviceTypeSchema = z.enum(['desktop', 'mobile']);
+export type DeviceType = z.infer<typeof DeviceTypeSchema>;
+
+export const InputTypeSchema = z.enum(['keyboard', 'gamepad']);
+export type InputType = z.infer<typeof InputTypeSchema>;
+
 export const SfuPeerSchema = z
   .object({
     slot: SlotSchema,
@@ -40,6 +46,8 @@ export const SeatViewSchema = z
     sfuOnlyPreferred: z.boolean(),
     romReady: z.boolean(),
     sealedAtFrame: FrameSchema.nullable(),
+    deviceType: DeviceTypeSchema.optional(),
+    inputType: InputTypeSchema.optional(),
   })
   .strict();
 
@@ -119,6 +127,8 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
       sfuOnlyPreferred: z.boolean(),
       reconnectToken: z.string().min(1).max(512).optional(),
       capabilities: z.array(z.string().min(1)).max(32),
+      deviceType: DeviceTypeSchema.optional(),
+      inputType: InputTypeSchema.optional(),
     })
     .strict(),
   z
@@ -145,6 +155,12 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
     .object({
       type: z.literal('set-name'),
       name: PlayerNameSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('set-input-type'),
+      inputType: InputTypeSchema,
     })
     .strict(),
   z

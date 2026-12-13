@@ -196,7 +196,8 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
         (outcome.reply.type === 'joined' ||
           reqType === 'release-slot' ||
           reqType === 'claim-slot' ||
-          reqType === 'set-name')
+          reqType === 'set-name' ||
+          reqType === 'set-input-type')
       ) {
         const updated = this.controller.getAttachment(connectionId);
         if (updated) {
