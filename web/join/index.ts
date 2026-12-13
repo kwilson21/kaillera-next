@@ -80,6 +80,7 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   let holdTimer: ReturnType<typeof setInterval> | null = null;
   let holdClock: number | null = null;
   let holdRoom: RoomLookup | null = null;
+  let seatClock: number | null = null;
   let renderedReturnSig = '';
   let renderedReturnTimers: { role: 'host' | 'player'; timer: E }[] = [];
   let seq = 0;
@@ -199,15 +200,28 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     $('inv-next').textContent = state.next;
   };
 
+  const getTokens = (): ReturnTokenEntry[] =>
+    findValidReturnTokens(invite.code, { storage, sfu: invite.sfu, spectate: invite.spectate, nowMs: now() });
+  const resumeClock = (clock: number | null, tick: () => void): void => {
+    if (clock === null) return;
+    tick();
+    if (!doc.hidden && (holdClock !== null || seatClock !== null) && hostReturnSeconds(clock, perfNow()) > 0)
+      holdTimer = setInterval(tick, holdTickMs);
+  };
+  const renderSeatReturn = (): void => {
+    if (disposed || seatClock === null) return;
+    const [seconds, tokens] = [hostReturnSeconds(seatClock, perfNow()), getTokens()];
+    renderReturnLinks(tokens, seconds);
+    if (seconds <= 0 || tokens.length === 0) {
+      seatClock = null;
+      stopHoldTimer();
+    }
+  };
+
   const renderHold = (): void => {
     if (disposed || holdClock === null) return;
     const seconds = hostReturnSeconds(holdClock, perfNow());
-    const tokens = findValidReturnTokens(invite.code, {
-      storage,
-      sfu: invite.sfu,
-      spectate: invite.spectate,
-      nowMs: now(),
-    });
+    const tokens = getTokens();
     const state = evaluateJoinState({
       invite,
       room: holdRoom,
@@ -224,10 +238,12 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   const refresh = async (): Promise<void> => {
     const mine = ++seq;
     const signal = life.signal;
+    const savedTokens = getTokens();
     let room: RoomLookup | null = null;
     let failed = false;
     try {
-      const answer = await requestJson(fetchImpl, `/room/${invite.code}`, {}, deadlineMs, signal);
+      const init = savedTokens[0] ? { headers: { Authorization: `Bearer ${savedTokens[0].token}` } } : {};
+      const answer = await requestJson(fetchImpl, `/room/${invite.code}`, init, deadlineMs, signal);
       if (answer.status !== 404) {
         room = answer.ok ? parseRoomLookup(answer.body) : null;
         failed = room === null;
@@ -241,18 +257,23 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     const nextHoldClock = room !== null && room.status !== 'closed' ? hostReturnClock(room, perfNow()) : null;
     stopHoldTimer();
     if (nextHoldClock !== null) {
+      seatClock = null;
       holdClock = nextHoldClock;
       holdRoom = room;
-      renderHold();
-      if (!doc.hidden && hostReturnSeconds(holdClock, perfNow()) > 0) {
-        holdTimer = setInterval(renderHold, holdTickMs);
-      }
+      resumeClock(holdClock, renderHold);
       shown = true;
       return;
     }
     holdClock = null;
     holdRoom = null;
-    renderReturnLinks([], 0);
+    const seatRoom = room !== null && room.status !== 'closed' && savedTokens.length > 0 ? room : null;
+    const end = seatRoom?.returnDeadline ?? null;
+    seatClock =
+      end !== null
+        ? hostReturnClock({ hostReturnDeadline: end, serverTime: seatRoom?.serverTime ?? null }, perfNow())
+        : null;
+    if (seatClock !== null) resumeClock(seatClock, renderSeatReturn);
+    else renderReturnLinks(typeof seatRoom?.slot === 'number' ? savedTokens : [], 0);
     const state = evaluateJoinState({
       invite,
       room,
@@ -321,6 +342,9 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
       stopHoldTimer();
       return;
     }
+    stopHoldTimer();
+    resumeClock(holdClock, renderHold);
+    resumeClock(seatClock, renderSeatReturn);
     if (!shouldPoll || invite.code === '' || !supported) return;
     startPolling();
   };

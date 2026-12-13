@@ -15,6 +15,8 @@ export interface RoomLookup {
   readonly closed: boolean;
   readonly hostReturnDeadline?: number | null;
   readonly serverTime?: number | null;
+  readonly returnDeadline?: number | null;
+  readonly slot?: number | null;
 }
 
 const optionalText = z.string().nullable().catch(null);
@@ -28,6 +30,8 @@ const RoomLookupSchema = z.object({
   closed: z.boolean().catch(false),
   hostReturnDeadline: z.number().nullable().optional(),
   serverTime: z.number().nullable().optional(),
+  returnDeadline: z.number().nullable().optional(),
+  slot: z.number().nullable().optional(),
 });
 const CreatedRoomSchema = z.object({ roomId: z.string().min(1) });
 
@@ -35,11 +39,13 @@ const CreatedRoomSchema = z.object({ roomId: z.string().min(1) });
 export function parseRoomLookup(body: JsonValue): RoomLookup | null {
   const parsed = RoomLookupSchema.safeParse(body);
   if (!parsed.success) return null;
-  const { hostReturnDeadline, serverTime, ...rest } = parsed.data;
-  if (hostReturnDeadline !== undefined && serverTime !== undefined) return { ...rest, hostReturnDeadline, serverTime };
-  if (hostReturnDeadline !== undefined) return { ...rest, hostReturnDeadline };
-  if (serverTime !== undefined) return { ...rest, serverTime };
-  return rest;
+  const { hostReturnDeadline: h, serverTime: s, returnDeadline: r, slot, ...rest } = parsed.data;
+  let out: RoomLookup = rest;
+  if (h !== undefined) out = { ...out, hostReturnDeadline: h };
+  if (s !== undefined) out = { ...out, serverTime: s };
+  if (r !== undefined) out = { ...out, returnDeadline: r };
+  if (slot !== undefined) out = { ...out, slot };
+  return out;
 }
 
 /** The new room's code from `POST /api/v2/rooms`, or null when the answer has none. */

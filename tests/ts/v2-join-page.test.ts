@@ -370,9 +370,9 @@ describe('mountJoinV2Dom', () => {
     const sec = jm.hostReturnSeconds(jm.hostReturnClock({ hostReturnDeadline: 120_000, serverTime: 100_000 }, 50), 50);
     assert.equal(`${sec}|${jm.formatReturnDuration(65)}`, '20|1:05');
 
-    let [perfMs, gone] = [1_000, false];
+    let [perfMs, gone, fail] = [1_000, false, false];
     const [doc, hold] = [new FakeDoc(), () => roomBody({ hostReturnDeadline: 120_000, serverTime: 100_000 })];
-    const { fetchImpl, calls } = scripted(() => reply(gone ? 404 : 200, gone ? {} : hold()));
+    const { fetchImpl, calls } = scripted(() => (fail ? reply(500, {}) : reply(gone ? 404 : 200, gone ? {} : hold())));
     const o = { fetchImpl, pollMs: 35, holdTickMs: 8, storage: null, now: () => nowMs, perfNow: () => perfMs };
     const h = mount(t, doc, o);
     await sleep(6);
@@ -389,10 +389,11 @@ describe('mountJoinV2Dom', () => {
     perfMs = 5_000;
     await sleep(45);
     assert.equal(`${calls.length}|${doc.el('closed-timer').textContent}`, `${pausedCalls}|0:19`);
+    fail = true;
     doc.emitVis(false);
-    await sleep(6);
-    assert.ok(calls.length > pausedCalls);
-    [perfMs, gone] = [25_000, true];
+    await sleep(14);
+    assert.ok(calls.length > pausedCalls && doc.el('closed-timer').textContent === '0:16');
+    [perfMs, gone, fail] = [25_000, true, false];
     await h.refresh();
     assert.equal(doc.el('closed-line').textContent, 'The host did not return before the timer ended.');
 
@@ -414,5 +415,13 @@ describe('mountJoinV2Dom', () => {
       `${specDoc.el('closed-title').textContent}|${specDoc.el('room-returns').hidden}`,
       'Waiting for the host|true',
     );
+    const pSt: io.JoinStorage = { getItem: (k) => (k === 'kn-player-return:ABC123' ? b('p2') : null) };
+    const seatF = scripted(() => reply(200, roomBody({ returnDeadline: 115_000, serverTime: 100_000 })));
+    const seatDoc = new FakeDoc();
+    mount(t, seatDoc, { fetchImpl: seatF.fetchImpl, storage: pSt, now: () => nowMs, perfNow: () => 0 });
+    await sleep(6);
+    assert.equal(seatF.calls[0]?.init.headers?.Authorization, `Bearer ${b('p2')}`);
+    assert.deepEqual([seatDoc.el('inv-closed').hidden, seatDoc.el('room-returns').hidden], [true, false]);
+    assert.equal(seatDoc.el('room-returns').children[0]?.children[1]?.textContent, 'Seat reserved for 0:15');
   });
 });
