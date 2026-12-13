@@ -177,6 +177,15 @@
   overflow-y: auto;
 }
 
+.more-dropdown[popover]:popover-open {
+  position: fixed;
+  inset: auto 8px 60px auto;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 70px);
+  overflow-y: auto;
+  z-index: 2147483647;
+}
+
 .toast-message {
   pointer-events: auto;
   user-select: text;

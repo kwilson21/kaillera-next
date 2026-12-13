@@ -401,6 +401,12 @@
       "reason": "Toolbar audio volume slider inside #v2-audio-controls, hidden by default pending owner ask."
     },
     {
+      "id": "toolbar-fullscreen",
+      "tag": "button",
+      "category": "owner-gated-product",
+      "reason": "In-game fullscreen toggle inside #more-dropdown, strictly hidden and disabled while VGP is visible."
+    },
+    {
       "id": "v2-sfu-only-option",
       "tag": "div",
       "category": "owner-gated-product",
