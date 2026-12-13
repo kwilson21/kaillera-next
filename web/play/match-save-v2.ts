@@ -294,6 +294,29 @@ export class MatchSaveStore {
     return verified ? verified.meta : null;
   }
 
+  async peekRoom(roomId: string, nowMs: number = Date.now()): Promise<MatchSaveMeta | null> {
+    const stored = await this.backend.get(roomId);
+    if (!stored) return null;
+
+    if (!isStoredRecordValid(stored) || this.isExpired(stored.meta.capturedAtMs, nowMs)) {
+      await this.backend.delete(roomId);
+      return null;
+    }
+
+    if (stored.meta.roomId !== roomId) {
+      await this.backend.delete(roomId);
+      return null;
+    }
+
+    const expectedSeal = await computeMatchSaveSeal(stored.meta, stored.snapshotBytes);
+    if (expectedSeal !== stored.sealSha256) {
+      await this.backend.delete(roomId);
+      return null;
+    }
+
+    return stored.meta;
+  }
+
   async load(query: MatchSaveQuery, nowMs: number = Date.now()): Promise<VerifiedMatchSave | null> {
     const stored = await this.backend.get(query.roomId);
     if (!stored) return null;
@@ -308,7 +331,10 @@ export class MatchSaveStore {
       return null;
     }
 
-    if (stored.meta.roomId !== query.roomId) return null;
+    if (stored.meta.roomId !== query.roomId) {
+      await this.backend.delete(query.roomId);
+      return null;
+    }
     if (query.matchId !== undefined && stored.meta.matchId !== query.matchId) return null;
     if (stored.meta.romSha256 !== query.romSha256) return null;
     if (stored.meta.coreBuildId !== query.coreBuildId) return null;

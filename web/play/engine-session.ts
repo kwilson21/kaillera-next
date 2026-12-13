@@ -15,6 +15,10 @@ export interface EngineHostPort {
   postSealSlot?(departedSlot: number, sealFrame: number): void;
   postDisconnectedSlots?(mask: number): void;
   postGapAsk?(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void;
+  exportCheckpointSnapshot?(timeoutMs?: number): Promise<{ frame: number; snapshotBytes: Uint8Array | null }>;
+  installResyncSnapshot?(targetFrame: number, bytes: Uint8Array, ms?: number): Promise<boolean>;
+  resume?(): void;
+  isRunning?(): boolean;
 }
 
 export interface EngineSessionOptions {
@@ -32,6 +36,8 @@ export interface EngineSessionOptions {
   readonly onBootFailed: (message: string) => void;
   /** The room left `playing` and the engine of a netplay attempt was stopped. */
   readonly onTornDown: () => void;
+  readonly deferRestoreUntilReady?: boolean | undefined;
+  readonly pushHostSnapshot?: ((frame: number, snapshotBytes: Uint8Array) => Promise<boolean>) | undefined;
 }
 
 export interface EngineBootInfo {
@@ -42,6 +48,8 @@ export interface EngineBootInfo {
   readonly activeSlotMask: number;
   readonly streamingHost?: boolean;
 }
+
+type PendingRestore = { readonly frame: number; readonly snapshotBytes: Uint8Array; readonly romSha256: string | null };
 
 const MAX_PENDING_REMOTE_INPUTS = 8192;
 const FALLBACK_SAMPLE_RATE = 48000;
@@ -72,6 +80,8 @@ export class EngineSession {
   private readonly future = new FutureInputBuffer();
   private readonly sealedSeatsSent = new Map<number, number>();
   private lastDisconnectedMask = -1;
+  private coreReady = false;
+  private pendingRestoreSnapshot: PendingRestore | null = null;
 
   constructor(opts: EngineSessionOptions) {
     this.opts = opts;
@@ -93,6 +103,9 @@ export class EngineSession {
   /** Remember the ROM and boot it for whatever the room is doing right now. */
   setRom(rom: LoadedRomRecord): Promise<void> {
     if (this.disposed) return Promise.resolve();
+    if (this.pendingRestoreSnapshot?.romSha256 && rom.sha256 !== this.pendingRestoreSnapshot.romSha256) {
+      this.pendingRestoreSnapshot = null;
+    }
     this.loadedRom = rom;
     return this.guarded(this.boot());
   }
@@ -181,6 +194,32 @@ export class EngineSession {
     this.future.clear();
   }
 
+  exportCheckpointSnapshot(timeoutMs = 5000): Promise<{ frame: number; snapshotBytes: Uint8Array | null }> {
+    const fn = this.opts.host.exportCheckpointSnapshot;
+    if (this.disposed || this.bootInFlight || this.engineAttemptId === null || !fn) {
+      return Promise.resolve({ frame: -1, snapshotBytes: null });
+    }
+    return fn.call(this.opts.host, timeoutMs);
+  }
+
+  async restoreMatchSnapshot(frame: number, bytes: Uint8Array, expectedRomSha256?: string | null): Promise<boolean> {
+    if (this.disposed || !Number.isInteger(frame) || frame < 0 || bytes.byteLength === 0) return false;
+    const snap: PendingRestore = { frame, snapshotBytes: new Uint8Array(bytes), romSha256: expectedRomSha256 ?? null };
+    const ready = !this.opts.deferRestoreUntilReady || this.coreReady;
+    const running =
+      !this.bootInFlight && this.engineAttemptId !== null && ready && (this.opts.host.isRunning?.() ?? true);
+    return running ? this.applyRestoreSnapshot(snap) : ((this.pendingRestoreSnapshot = snap), true);
+  }
+
+  hasPendingRestore = (): boolean => this.pendingRestoreSnapshot !== null;
+
+  async notifyCoreReady(): Promise<boolean> {
+    if (this.disposed) return false;
+    this.coreReady = true;
+    if (this.bootInFlight || this.engineAttemptId === null) return false;
+    return this.flushPendingRestore();
+  }
+
   /** Stops any stalled/failed worker cleanly while preserving the loaded ROM so the user can retry. */
   async abortAttempt(): Promise<void> {
     if (this.disposed) return;
@@ -189,6 +228,8 @@ export class EngineSession {
       this.abortedAttemptId = Math.max(this.abortedAttemptId ?? 0, aborted);
     }
     this.bootSeq += 1;
+    this.coreReady = false;
+    this.pendingRestoreSnapshot = null;
     this.engineAttemptId = null;
     this.bootInfo = null;
     this.bootInFlight = false;
@@ -204,6 +245,7 @@ export class EngineSession {
   retryBoot(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.abortedAttemptId = null;
+    this.coreReady = false;
     this.engineAttemptId = null;
     this.bootInfo = null;
     this.bootInFlight = false;
@@ -215,6 +257,8 @@ export class EngineSession {
   dispose(): void {
     this.disposed = true;
     this.bootSeq += 1;
+    this.coreReady = false;
+    this.pendingRestoreSnapshot = null;
     this.engineAttemptId = null;
     this.bootInFlight = false;
     this.pending = [];
@@ -276,6 +320,10 @@ export class EngineSession {
       return;
     }
     const seq = ++this.bootSeq;
+    this.coreReady = false;
+    if (plan.kind !== 'boot' || (this.engineAttemptId !== null && plan.attemptId !== this.engineAttemptId)) {
+      this.pendingRestoreSnapshot = null;
+    }
     this.sealedSeatsSent.clear();
     this.lastDisconnectedMask = -1;
     // Inputs that arrived before this attempt was adopted seed its queue; older attempts can never boot again.
@@ -356,6 +404,43 @@ export class EngineSession {
       this.syncSealedSeats(this.latestView);
       this.syncDisconnectedSlots(this.latestView);
     }
+    if ((!this.opts.deferRestoreUntilReady || this.coreReady) && this.pendingRestoreSnapshot) {
+      void this.flushPendingRestore();
+    }
+  }
+
+  private async flushPendingRestore(): Promise<boolean> {
+    const pending = this.pendingRestoreSnapshot;
+    if (!pending) return false;
+    this.pendingRestoreSnapshot = null;
+    return this.applyRestoreSnapshot(pending);
+  }
+
+  private isHostOrOwner(): boolean {
+    const [view, slot] = [this.latestView, this.opts.getLocalSlot()];
+    if (!view || view.state !== 'playing' || slot === null) return false;
+    const localPid = view.seats.find((s) => s.slot === slot)?.pid ?? null;
+    return slot === view.matchHostSlot || (localPid !== null && localPid === view.roomOwnerId);
+  }
+
+  private async applyRestoreSnapshot(snap: PendingRestore): Promise<boolean> {
+    if (this.disposed || this.bootInFlight || this.engineAttemptId === null) return false;
+    if (snap.romSha256 && this.loadedRom?.sha256 !== snap.romSha256) return false;
+    if (!this.opts.soloRequested && !this.isHostOrOwner()) return false;
+    const unsealed = (this.latestView?.seats ?? []).filter((s) => s.pid !== null && s.sealedAtFrame === null).length;
+    const multi = !this.opts.soloRequested && this.latestView?.mode !== 'streaming' && unsealed > 1;
+    try {
+      if (multi)
+        return this.opts.pushHostSnapshot ? await this.opts.pushHostSnapshot(snap.frame, snap.snapshotBytes) : false;
+      if (!this.opts.host.installResyncSnapshot) return false;
+      const ok = await this.opts.host.installResyncSnapshot(snap.frame, snap.snapshotBytes);
+      if (ok) this.opts.host.resume?.();
+      else if (this.opts.host.isRunning?.() ?? true) this.opts.host.resume?.();
+      return ok;
+    } catch {
+      if (!multi && (this.opts.host.isRunning?.() ?? true)) this.opts.host.resume?.();
+      return false;
+    }
   }
 
   private syncSealedSeats(view: RoomView): void {
@@ -386,6 +471,8 @@ export class EngineSession {
   private teardown(): Promise<void> {
     if (this.teardownPromise) return this.teardownPromise;
     const seq = ++this.bootSeq;
+    this.coreReady = false;
+    this.pendingRestoreSnapshot = null;
     this.engineAttemptId = null;
     this.bootInfo = null;
     this.bootInFlight = false;

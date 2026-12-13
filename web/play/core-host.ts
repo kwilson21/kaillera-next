@@ -45,6 +45,8 @@ export interface CoreStage<C extends CoreCanvas> {
   replaceChild(next: C, prev: C): void;
 }
 
+type PendingRpc = { readonly settle: (msg: WasmWorkerOutMessage | null) => void; readonly wait: FrontierWaitHandle };
+
 export interface CoreHostOptions<C extends CoreCanvas = HTMLCanvasElement> {
   readonly doc: CoreDocument<C>;
   /** PERSISTENT container that owns the `<canvas>`; fullscreen targets THIS, never the canvas. */
@@ -124,10 +126,8 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   private onStopped: (() => void) | null = null;
   private bootTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private nextFrontierRequestId = 1;
-  private readonly pendingRpcs = new Map<
-    number,
-    { readonly settle: (msg: WasmWorkerOutMessage | null) => void; readonly wait: FrontierWaitHandle }
-  >();
+  private readonly pendingRpcs = new Map<number, PendingRpc>();
+  private readonly pendingCheckpointRpcs = new Map<string, PendingRpc>();
 
   constructor(opts: CoreHostOptions<C>) {
     this.opts = opts;
@@ -283,41 +283,57 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     );
   }
 
+  exportCheckpointSnapshot(timeoutMs = 5000): Promise<{ frame: number; snapshotBytes: Uint8Array | null }> {
+    const fb = { frame: -1, snapshotBytes: null };
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve(fb);
+    const requestId = `cp-${this.nextFrontierRequestId++}`;
+    const parse = (m: WasmWorkerOutMessage) =>
+      m.kind === 'checkpoint-snapshot-exported'
+        ? { frame: m.frame, snapshotBytes: m.snapshotBytes ? new Uint8Array(m.snapshotBytes) : null }
+        : fb;
+    const build = (generation: number): WasmWorkerInMessage => ({
+      kind: 'export-checkpoint-snapshot',
+      generation,
+      requestId,
+    });
+    return this.runRpc(this.pendingCheckpointRpcs, requestId, timeoutMs, fb, build, parse);
+  }
+
   private runWorkerRpc<T>(
+    ms: number,
+    fb: T,
+    build: (id: number, g: number) => WasmWorkerInMessage,
+    parse: (m: WasmWorkerOutMessage) => T,
+  ): Promise<T> {
+    const id = this.nextFrontierRequestId++;
+    return this.runRpc(this.pendingRpcs, id, ms, fb, (g) => build(id, g), parse);
+  }
+
+  private runRpc<K extends number | string, T>(
+    map: Map<K, PendingRpc>,
+    requestId: K,
     timeoutMs: number,
     fallback: T,
-    build: (requestId: number, generation: number) => WasmWorkerInMessage,
+    build: (generation: number) => WasmWorkerInMessage,
     parse: (msg: WasmWorkerOutMessage) => T,
   ): Promise<T> {
     const worker = this.worker;
     if (!worker || !this.accepting || this.stopping) return Promise.resolve(fallback);
-    const requestId = this.nextFrontierRequestId++;
     return new Promise<T>((resolve) => {
       let settled = false;
-      const finish = (value: T): void => {
-        if (settled) return;
-        settled = true;
-        this.pendingRpcs.delete(requestId);
-        resolve(value);
-      };
+      const finish = (v: T): void => (!settled ? ((settled = true), map.delete(requestId), resolve(v)) : undefined);
       const wait: FrontierWaitHandle = this.opts.startSealWait
         ? this.opts.startSealWait(() => finish(fallback), timeoutMs)
         : (() => {
-            const signal = AbortSignal.timeout(timeoutMs);
+            const sig = AbortSignal.timeout(timeoutMs);
             const onAbort = (): void => finish(fallback);
-            signal.addEventListener('abort', onAbort, { once: true });
-            const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-            return { done: cleanup, cancel: cleanup };
+            sig.addEventListener('abort', onAbort, { once: true });
+            const off = (): void => sig.removeEventListener('abort', onAbort);
+            return { done: off, cancel: off };
           })();
-      this.pendingRpcs.set(requestId, {
-        settle: (msg) => {
-          wait.done();
-          finish(msg ? parse(msg) : fallback);
-        },
-        wait,
-      });
+      map.set(requestId, { settle: (msg) => (wait.done(), finish(msg ? parse(msg) : fallback)), wait });
       try {
-        const msg = build(requestId, this.generation);
+        const msg = build(this.generation);
         if ('snapshotBytes' in msg) worker.postMessage(msg, [msg.snapshotBytes]);
         else worker.postMessage(msg);
       } catch {
@@ -328,15 +344,11 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   pause(): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'pause', generation: this.generation });
+    if (this.worker && this.accepting) this.worker.postMessage({ kind: 'pause', generation: this.generation });
   }
 
   resume(): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'resume', generation: this.generation });
+    if (this.worker && this.accepting) this.worker.postMessage({ kind: 'resume', generation: this.generation });
   }
 
   /** `stop` -> await `stopped` (or wall-clock timeout) -> `terminate()` -> drop references. */
@@ -409,10 +421,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   private clearBootTimer(): void {
-    if (this.bootTimer !== null) {
-      globalThis.clearTimeout(this.bootTimer);
-      this.bootTimer = null;
-    }
+    if (this.bootTimer !== null) void [globalThis.clearTimeout(this.bootTimer), (this.bootTimer = null)];
   }
 
   private handleWorkerMessage(worker: CoreWorkerLike, generation: number, msg: WasmWorkerOutMessage): void {
@@ -422,23 +431,19 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       return;
     }
     if (this.stopping) return;
-    if (msg.kind === 'checkpoint-snapshot-exported') return;
-    if ('requestId' in msg) {
-      this.pendingRpcs.get(msg.requestId)?.settle(msg);
-      return;
+    if (msg.kind === 'checkpoint-snapshot-exported') {
+      return void this.pendingCheckpointRpcs.get(msg.requestId)?.settle(msg);
     }
-    if (msg.kind === 'ready' || msg.kind === 'error') {
-      this.clearBootTimer();
-    }
+    if ('requestId' in msg) return void this.pendingRpcs.get(msg.requestId)?.settle(msg);
+    if (msg.kind === 'ready' || msg.kind === 'error') this.clearBootTimer();
     this.opts.onMessage(msg);
   }
 
   private clearPendingFrontiers(): void {
-    for (const entry of this.pendingRpcs.values()) {
-      entry.wait.cancel();
-      entry.settle(null);
-    }
+    for (const e of this.pendingRpcs.values()) void [e.wait.cancel(), e.settle(null)];
     this.pendingRpcs.clear();
+    for (const e of this.pendingCheckpointRpcs.values()) void [e.wait.cancel(), e.settle(null)];
+    this.pendingCheckpointRpcs.clear();
   }
 
   private async teardown(): Promise<void> {

@@ -237,3 +237,21 @@ test('PR 4A: mountResyncCoordinator skips duplicate button click & direct banner
   assert.deepEqual([btn.clickAdds, vm.getState().desyncBannerVisible, vm.clickManualResync()], [0, true, true]);
   assert.deepEqual([(await pump(net, 6), done), vm.getState().desyncBannerVisible, w[0]], [[[200, 1]], false, 0]);
 });
+
+test('PR 5A-2b: ResyncCoordinator.getCompletedResyncCount & pushHostSnapshot', async (t) => {
+  const h = mkHarness(7, mkRoom(20, 2));
+  t.after(h.disposeAll);
+  const [p0, p1] = [h.peer(0), h.peer(1)];
+  assert.equal(p0.coord.getCompletedResyncCount(), 0);
+  assert.equal(await p0.coord.pushHostSnapshot(-1, SNAP), false);
+  assert.equal(await p0.coord.pushHostSnapshot(10, new Uint8Array(0)), false);
+  assert.equal(await p0.coord.pushHostSnapshot(222, SNAP), true);
+  await pump(h.net);
+  assert.deepEqual(
+    [p0.core.log.some((e) => e.startsWith('export:')), p0.core.installs, p1.core.installs],
+    [false, 1, 1],
+  );
+  assert.deepEqual([p0.coord.getCompletedResyncCount(), p1.coord.getCompletedResyncCount()], [1, 1]);
+  h.setView(mkRoom(21, 2));
+  assert.deepEqual([p0.coord.getCompletedResyncCount(), p1.coord.getCompletedResyncCount()], [0, 0]);
+});

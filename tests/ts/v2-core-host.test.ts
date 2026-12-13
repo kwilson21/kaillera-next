@@ -797,6 +797,7 @@ class RecordingHost implements EngineHostPort {
   readonly seals: Array<{ slot: number; sealFrame: number }> = [];
   gate: Promise<void> | null = null;
   failBoot = false;
+  failInstall = false;
 
   async boot(params: CoreBootParams): Promise<void> {
     this.events.push(`boot:${params.attemptId}`);
@@ -826,6 +827,12 @@ class RecordingHost implements EngineHostPort {
     this.events.push(`seal:${slot}:${sealFrame}`);
     this.seals.push({ slot, sealFrame });
   }
+  installResyncSnapshot = async (f: number): Promise<boolean> => {
+    this.events.push(`install:${f}`);
+    if (this.failInstall) throw new Error('install failed');
+    return true;
+  };
+  resume = (): void => void this.events.push('resume');
 }
 
 function rom(name = 'Smash.z64'): LoadedRomRecord {
@@ -833,7 +840,13 @@ function rom(name = 'Smash.z64'): LoadedRomRecord {
 }
 
 function makeSession(
-  opts: { soloRequested?: boolean; localSlot?: number | null; enableStreamingGuest?: boolean } = {},
+  opts: {
+    soloRequested?: boolean;
+    localSlot?: number | null;
+    enableStreamingGuest?: boolean;
+    deferRestoreUntilReady?: boolean;
+    pushHostSnapshot?: (f: number, b: Uint8Array) => Promise<boolean>;
+  } = {},
 ) {
   const host = new RecordingHost();
   const notes: string[] = [];
@@ -843,6 +856,8 @@ function makeSession(
     inputSab: new SharedArrayBuffer(16),
     audioSab: new SharedArrayBuffer(16),
     soloRequested: opts.soloRequested ?? false,
+    deferRestoreUntilReady: opts.deferRestoreUntilReady,
+    pushHostSnapshot: opts.pushHostSnapshot,
     getLocalSlot: () => state.localSlot,
     ensureAudioStarted: async () => 44100,
     onSpectating: (attemptId: number) => {
@@ -1371,5 +1386,85 @@ describe('EngineSession ROM identity guard (a client never simulates a different
     assert.equal(unconsumed.host.boots.length, 1);
     assert.equal(unconsumed.host.boots.at(-1)?.attemptId, 8);
     assert.deepEqual(unconsumed.notes, []);
+  });
+
+  it('CoreHost.exportCheckpointSnapshot resolves payload, times out cleanly, and settles on stop()', async () => {
+    const h = makeHarness();
+    await h.host.boot(bootParams(1));
+    const cp = h.host.exportCheckpointSnapshot(500);
+    const m = h.workers[0]?.posted.find((x) => x.kind === 'export-checkpoint-snapshot');
+    assert.equal(m?.kind, 'export-checkpoint-snapshot');
+    if (m?.kind === 'export-checkpoint-snapshot') {
+      const [kind, snapshotBytes] = ['checkpoint-snapshot-exported' as const, new Uint8Array([5, 6])];
+      h.workers[0]?.emit({ kind, generation: 1, requestId: m.requestId, frame: 900, snapshotBytes });
+    }
+    assert.deepEqual(await cp, { frame: 900, snapshotBytes: new Uint8Array([5, 6]) });
+    assert.deepEqual(await h.host.exportCheckpointSnapshot(-1), { frame: -1, snapshotBytes: null });
+    assert.deepEqual(await h.host.exportCheckpointSnapshot(15), { frame: -1, snapshotBytes: null });
+    const inflight = h.host.exportCheckpointSnapshot(500);
+    await h.host.stop();
+    assert.deepEqual(await inflight, { frame: -1, snapshotBytes: null });
+  });
+
+  it('EngineSession.restoreMatchSnapshot covers solo immediate, deferred notifyCoreReady, and multiplayer host pushHostSnapshot', async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const solo = makeSession({ soloRequested: true });
+    await solo.session.setRom(rom());
+    const [ok0, ev0] = [await solo.session.restoreMatchSnapshot(42, bytes), solo.host.events];
+    assert.deepEqual([ok0, ev0], [true, ['boot:0', 'install:42', 'resume']]);
+    const def = makeSession({ soloRequested: true, deferRestoreUntilReady: true });
+    assert.equal(await def.session.restoreMatchSnapshot(77, bytes), true);
+    await def.session.setRom(rom());
+    assert.deepEqual(def.host.events, ['boot:0']);
+    const [ok1, ev1] = [await def.session.notifyCoreReady(), def.host.events];
+    assert.deepEqual([ok1, ev1], [true, ['boot:0', 'install:77', 'resume']]);
+    const pushed: Array<{ frame: number; len: number }> = [];
+    const push = async (frame: number, b: Uint8Array) => (pushed.push({ frame, len: b.byteLength }), true);
+    const mh = makeSession({ localSlot: 0, pushHostSnapshot: push });
+    const msv = (a: number, mode: GameMode = 'rollback', disconnected: number[] = []) => (
+      mh.session.applyRoomView(roomView({ attemptId: a, pids: ['a', 'b'], mode, disconnected })),
+      settle()
+    );
+    await [mh.session.setRom(rom()), msv(3)][1];
+    assert.deepEqual([await mh.session.restoreMatchSnapshot(99, bytes), pushed], [true, [{ frame: 99, len: 3 }]]);
+    mh.state.localSlot = 1;
+    assert.equal(await mh.session.restoreMatchSnapshot(99, bytes), false);
+    mh.state.localSlot = 0;
+    await msv(4, 'streaming');
+    const [okS, evS] = [await mh.session.restoreMatchSnapshot(55, bytes), mh.host.events.slice(-2)];
+    assert.deepEqual([okS, pushed.length, evS], [true, 1, ['install:55', 'resume']]);
+    await msv(5, undefined, [1]);
+    assert.deepEqual([await mh.session.restoreMatchSnapshot(66, bytes), pushed.at(-1)], [true, { frame: 66, len: 3 }]);
+
+    // P1-1, P1-3, P1-4: rom mismatch, guest/null-view guard, teardown/attemptId clear, safe notifyCoreReady rejection.
+    assert.equal(await solo.session.restoreMatchSnapshot(77, bytes, OTHER), false);
+    solo.host.failInstall = true;
+    await solo.session.restoreMatchSnapshot(88, bytes);
+    assert.deepEqual(solo.host.events.slice(-2), ['install:88', 'resume']);
+
+    const mp = makeSession({ localSlot: 0, deferRestoreUntilReady: true });
+    const sv = (a: number, state: RoomView['state'] = 'playing') => (
+      mp.session.applyRoomView(roomView({ attemptId: a, state, pids: ['a'] })),
+      settle()
+    );
+    await mp.session.setRom(rom());
+    assert.equal(await mp.session.restoreMatchSnapshot(11, bytes), true);
+    await sv(1);
+    assert.deepEqual([await mp.session.notifyCoreReady(), mp.host.events.includes('install:11')], [true, true]);
+    await sv(1, 'lobby');
+    await mp.session.restoreMatchSnapshot(12, bytes);
+    await sv(2);
+    await sv(3);
+    assert.deepEqual([await mp.session.notifyCoreReady(), mp.host.events.includes('install:12')], [false, false]);
+    mp.state.localSlot = 1;
+    assert.equal(await mp.session.restoreMatchSnapshot(13, bytes), false);
+    const nv = makeSession({ localSlot: 0 });
+    await [nv.session.setRom(rom()), nv.session.restoreMatchSnapshot(14, bytes)][1];
+    assert.deepEqual([await nv.session.notifyCoreReady(), nv.host.events], [false, []]);
+    const rej = makeSession({ soloRequested: true, deferRestoreUntilReady: true });
+    rej.host.failInstall = true;
+    await [rej.session.restoreMatchSnapshot(15, bytes), rej.session.setRom(rom())][1];
+    const [ok2, ev2] = [await rej.session.notifyCoreReady(), rej.host.events];
+    assert.deepEqual([ok2, ev2], [false, ['boot:0', 'install:15', 'resume']]);
   });
 });
