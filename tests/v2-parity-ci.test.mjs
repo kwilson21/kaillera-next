@@ -252,9 +252,7 @@ test('Wave 6 Suite A (#1-#8): Deterministic ROM-less Browser Parity', { timeout:
     await pAll([host.page, guest.page], waitPlay);
     assert.equal((await srv.getView(roomId))?.attemptId, 1);
     await pAll([host.page, guest.page], (p) =>
-      p.evaluate(
-        () => ([globalThis.__knCanvas1, globalThis.__knStats.length] = [document.getElementById('v2-play-canvas'), 0]),
-      ),
+      p.evaluate(() => (globalThis.__knCanvas1 = document.getElementById('v2-play-canvas'))),
     );
 
     await click(host.page, '#toolbar-more');
@@ -263,12 +261,13 @@ test('Wave 6 Suite A (#1-#8): Deterministic ROM-less Browser Parity', { timeout:
       !document.getElementById('overlay')?.hidden && Boolean(document.getElementById('game')?.hidden);
     await pAll([host.page, guest.page], (p) => wf(p, inLobby));
     assert.equal((await srv.getView(roomId))?.state, 'lobby');
+    await pAll([host.page, guest.page], (p) => p.evaluate(() => (globalThis.__knStats.length = 0)));
 
     await click(host.page, '#start-btn');
     await pAll([host.page, guest.page], waitPlay);
     assert.equal((await srv.getView(roomId))?.attemptId, 2);
     for (const p of [host.page, guest.page]) {
-      await wf(p, () => globalThis.__knStats.length > 0);
+      await wf(p, () => globalThis.__knStats.length >= 2 && globalThis.__knStats.at(-1) > globalThis.__knStats[0]);
       assert.equal(
         await p.evaluate(() => {
           const c = document.getElementById('v2-play-canvas');

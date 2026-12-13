@@ -128,7 +128,7 @@ function decodeWsFrames(buf) {
       [len, pos] = [buf.readUInt16BE(pos), pos + 2];
     }
     mLen = (b1 & 0x80) !== 0 ? 4 : 0;
-    if (len === 127 || pos + mLen + len > buf.length) return { frames, rest: Buffer.from(buf.subarray(off)) };
+    if ((b1 & 0x7f) === 127 || pos + mLen + len > buf.length) return { frames, rest: Buffer.from(buf.subarray(off)) };
     data = Buffer.from(buf.subarray(pos + mLen, pos + mLen + len));
     if (mLen) for (let i = 0; i < data.length; i += 1) data[i] ^= buf[pos + (i & 3)];
     frames.push({ opcode: b0 & 0x0f, data });
