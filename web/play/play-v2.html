@@ -168,8 +168,7 @@
           </div>
           <div id="switch2-status" aria-live="polite" hidden></div>
           <div id="remap-wizard" hidden>
-            <span id="remap-prompt"></span>
-            <span id="remap-progress"></span>
+            <span id="remap-prompt"></span><span id="remap-progress"></span>
             <button id="remap-back" class="small-btn" type="button" disabled>Back</button>
             <button id="remap-skip" class="small-btn" type="button">Skip</button>
             <button id="remap-cancel" class="small-btn" type="button">Cancel</button>
@@ -387,6 +386,7 @@
             <button id="share-watch" class="more-option" type="button" role="menuitem">Watch Link</button>
           </div>
           <button id="toolbar-info" class="more-option" type="button" role="menuitem">Info</button>
+          <button id="toolbar-fullscreen" class="more-option" type="button" role="menuitem" hidden>Fullscreen</button>
           <button id="toolbar-reset-combo" class="more-option" type="button" role="menuitem">Reset paused game</button>
           <button id="toolbar-remap" class="more-option" type="button" role="menuitem">Remap</button>
           <button id="toolbar-settings" class="more-option" type="button" role="menuitem">Controller Settings</button>
@@ -441,12 +441,10 @@
         <span role="timer" aria-label="Time left for the host to return"></span>
       </div>
       <div id="reconnecting-banner" class="hidden" hidden role="status">
-        <span class="spinner" aria-hidden="true"></span>
-        <span id="reconnecting-text"></span>
+        <span class="spinner" aria-hidden="true"></span><span id="reconnecting-text"></span>
       </div>
       <div id="match-recovery-banner" role="status" hidden>
-        <span class="spinner" aria-hidden="true"></span>
-        <span id="match-recovery-text"></span>
+        <span class="spinner" aria-hidden="true"></span><span id="match-recovery-text"></span>
       </div>
       <div id="v2-desync-banner" class="v2-notice v2-notice-warn" role="status" aria-live="polite" hidden>
         <div><strong>Desync detected.</strong> <span id="v2-desync-detail">Gameplay continues until resync.</span></div>

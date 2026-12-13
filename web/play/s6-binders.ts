@@ -93,13 +93,6 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
     },
   });
 
-  const onFullscreenChange = (): void => {
-    if (!disposed) opts.notices.placeNoticeLayer();
-  };
-  if (typeof doc.addEventListener === 'function') {
-    doc.addEventListener('fullscreenchange', onFullscreenChange);
-  }
-
   const syncDialog = (dialog: ShellDialog): void => {
     if (disposed || syncingDialog) return;
     syncingDialog = true;
@@ -162,9 +155,6 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      if (typeof doc.removeEventListener === 'function') {
-        doc.removeEventListener('fullscreenchange', onFullscreenChange);
-      }
       dialogs.dispose();
     },
   };

@@ -92,6 +92,7 @@ function readFirstGamepad(getGamepads?: () => readonly (GamepadLike | null | und
 
 export interface LiveInputBinding {
   setTouchButton(mask: number, pressed: boolean): void;
+  pulseButtons(mask: number): void;
   setTouchStick(lx: number, ly: number): void;
   setTouchCStick(cx: number, cy: number): void;
   clearTouchLatches(): void;
@@ -119,12 +120,14 @@ export function bindLiveInputControls(
   let activeKeyMap: Readonly<Record<string, number>> = resolveInitialMap(opts.keyMap);
   let tracker = createKeyboardInputTracker(activeKeyMap);
   let touchButtons = 0;
+  let pulsedButtons = 0;
   let touchLx = 0;
   let touchLy = 0;
   let touchCx = 0;
   let touchCy = 0;
   let remapPaused = false;
   let rafId: number | null = null;
+  let pulseRafId: number | null = null;
 
   const isTypingTarget = (evTarget: EventTarget | null): boolean => {
     if (!evTarget || typeof HTMLElement === 'undefined' || !(evTarget instanceof HTMLElement)) return false;
@@ -166,7 +169,7 @@ export function bindLiveInputControls(
       suppressed: isSuppressed(target.activeElement ?? null),
     });
 
-    let buttons = remapPaused ? 0 : touchButtons | kb.buttons;
+    let buttons = remapPaused ? 0 : touchButtons | pulsedButtons | kb.buttons;
     let lx = remapPaused ? 0 : kb.lx !== 0 ? kb.lx : touchLx;
     let ly = remapPaused ? 0 : kb.ly !== 0 ? kb.ly : touchLy;
     let cx = remapPaused ? 0 : kb.cx !== 0 ? kb.cx : touchCx;
@@ -187,8 +190,17 @@ export function bindLiveInputControls(
     writer.publish({ buttons, lx, ly, cx, cy });
   };
 
+  const cancelPulseRaf = (): void => {
+    if (pulseRafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+      globalThis.cancelAnimationFrame(pulseRafId);
+    }
+    pulseRafId = null;
+  };
+
   const resetTouchState = (): void => {
+    cancelPulseRaf();
     touchButtons = 0;
+    pulsedButtons = 0;
     touchLx = 0;
     touchLy = 0;
     touchCx = 0;
@@ -252,6 +264,24 @@ export function bindLiveInputControls(
       else touchButtons &= ~mask;
       computeAndPublish();
     },
+    pulseButtons(mask: number): void {
+      if (remapPaused) return;
+      const nextMask = mask & 0xffff;
+      if (nextMask === 0) return;
+      pulsedButtons |= nextMask;
+      computeAndPublish();
+      cancelPulseRaf();
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        pulseRafId = globalThis.requestAnimationFrame(() => {
+          pulseRafId = null;
+          pulsedButtons = 0;
+          computeAndPublish();
+        });
+      } else {
+        pulsedButtons = 0;
+        computeAndPublish();
+      }
+    },
     setTouchStick(lx: number, ly: number): void {
       if (remapPaused) return;
       touchLx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(lx)));
@@ -282,6 +312,7 @@ export function bindLiveInputControls(
       }
     },
     dispose(): void {
+      cancelPulseRaf();
       if (rafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
         globalThis.cancelAnimationFrame(rafId);
       }

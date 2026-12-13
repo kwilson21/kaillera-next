@@ -228,39 +228,23 @@ test('onDialogChange opens native <dialog> via showModal(), Escape/close dispatc
   notices.dispose();
 });
 
-test('fullscreenchange calls placeNoticeLayer() and dispose() removes listener cleanly', () => {
-  const { fakeDoc, doc, n } = createHarness();
+test('mountSlice6Binders does not attach duplicate fullscreenchange listener (notices-binder owns fullscreen)', () => {
+  const { fakeDoc, doc } = createHarness();
   let placeCalls = 0;
-  let activeMatchId: string | null = null;
   const s6 = mountSlice6Binders({
     doc,
     notices: {
-      placeNoticeLayer: () => {
-        placeCalls += 1;
-        const fs = fakeDoc.fullscreenElement;
-        const target = fs ?? fakeDoc.body;
-        target.appendChild(n(PLAY_IDS.playNotices));
-      },
-      setMatchId: (id) => {
-        activeMatchId = id;
-      },
+      placeNoticeLayer: () => void (placeCalls += 1),
+      setMatchId: () => {},
       showErrorCard: () => {},
       updateInfoHud: () => {},
     },
     getShellBinder: () => null,
   });
-
-  assert.equal(fakeDoc.fsListenerCount, 1);
-  const fsRoot = new FakeNode();
-  fakeDoc.fullscreenElement = fsRoot;
-  fakeDoc.dispatchEvent(new Event('fullscreenchange'));
-  assert.deepEqual([placeCalls, n(PLAY_IDS.playNotices).parentElement, activeMatchId], [1, fsRoot, null]);
-
-  s6.dispose();
   assert.equal(fakeDoc.fsListenerCount, 0);
-  fakeDoc.fullscreenElement = null;
   fakeDoc.dispatchEvent(new Event('fullscreenchange'));
-  assert.equal(placeCalls, 1);
+  s6.dispose();
+  assert.deepEqual([placeCalls, fakeDoc.fsListenerCount], [0, 0]);
 });
 
 test('syncRoomMeta updates matchId, #info-stats --/live/reset, and #info-peers via updateInfoHud', () => {
@@ -446,4 +430,35 @@ test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #w
   s6NoOrigin.dispose();
   soloShell.dispose();
   notices.dispose();
+});
+
+test('onWatchInstead overrides spectate navigation and GESTURE_ACK unlocks audio synchronously and replays CORE_READY', () => {
+  const { doc, n } = createHarness();
+  const order: string[] = [];
+  let audioState = 'suspended';
+  const sb = createShellBinder({
+    doc,
+    localPid: 'p0',
+    soloRequested: false,
+    debugUi: false,
+    getAudioState: () => audioState,
+    onGestureAudioUnlock: () => void [(audioState = 'running'), order.push('unlock')],
+    onGestureAck: () => order.push('ack'),
+    onWatchInstead: () => order.push('watch-instead'),
+    navigate: () => order.push('navigate'),
+    onScreenChange: (screen) => order.push(`screen:${screen}`),
+  });
+  sb.dispatch({ type: 'SET_ROSTER', playerCount: 1, readyCount: 1, ownRomHashed: true, romSharing: false });
+  sb.dispatch({ type: 'START_CLICK' });
+  sb.dispatch({ type: 'CORE_READY' });
+  assert.equal(sb.getState().screen, 'gesture');
+  n(PLAY_IDS.gesturePrompt).dispatchEvent(new Event('click'));
+  assert.equal(sb.getState().screen, 'playing');
+  assert.equal(order.indexOf('unlock') >= 0 && order.indexOf('unlock') < order.indexOf('screen:playing'), true);
+  n(PLAY_IDS.watchInsteadBtn).dispatchEvent(new Event('click'));
+  assert.deepEqual(
+    order.filter((x) => x === 'watch-instead' || x === 'navigate'),
+    ['watch-instead'],
+  );
+  sb.dispose();
 });

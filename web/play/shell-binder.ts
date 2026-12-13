@@ -33,11 +33,30 @@ export const HIDDEN_DEFAULT_EXTRA_IDS = [
   PLAY_IDS.cachedRomRow,
 ] as const;
 
+function syncMoreDropdownPopover(el: HTMLElement | null, open: boolean): void {
+  if (!el) return;
+  const pop = 'showPopover' in el && typeof el.showPopover === 'function';
+  const clear = () => {
+    const has =
+      typeof el.hasAttribute === 'function' ? el.hasAttribute('popover') : el.getAttribute?.('popover') !== null;
+    if (has) el.removeAttribute?.('popover');
+  };
+  if (!pop) return clear();
+  try {
+    const isOpen =
+      typeof el.matches === 'function' ? el.matches(':popover-open') : el.getAttribute?.('popover') === 'manual';
+    if (open && !isOpen) return void [el.setAttribute('popover', 'manual'), el.showPopover()];
+    if (!open && isOpen && 'hidePopover' in el && typeof el.hidePopover === 'function') el.hidePopover();
+  } catch {
+    clear();
+  }
+  if (!open) clear();
+}
+
 /** Applies a pure `ShellViewModel` to the DOM using `setShown` only (zero inline styles). */
 export function applyShellView(doc: Document, view: ShellViewModel, debugUi: boolean): void {
-  for (const [id, shown] of Object.entries(view.shown)) {
-    setShown(doc.getElementById(id), shown);
-  }
+  for (const [id, shown] of Object.entries(view.shown)) setShown(doc.getElementById(id), shown);
+  syncMoreDropdownPopover(doc.getElementById(PLAY_IDS.moreDropdown), Boolean(view.shown[PLAY_IDS.moreDropdown]));
   for (const id of DEBUG_DIAGNOSTIC_IDS) {
     setShown(
       doc.getElementById(id),
@@ -74,7 +93,10 @@ export interface ShellBinderOptions {
   readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
   readonly onRemapOverlayClosed?: (() => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
+  readonly onGestureAudioUnlock?: (() => void) | undefined;
+  readonly getAudioState?: (() => string) | undefined;
   readonly navigate?: ((url: string) => void) | undefined;
+  readonly onWatchInstead?: (() => void) | undefined;
   readonly onEndMatch?: (() => void) | undefined;
   readonly onLeave?: () => void;
 }
@@ -104,6 +126,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let previewOverlayOpen = false;
   let previewOverlay: ShellOverlay = 'none';
   let rejectedAttemptId: number | null = null;
+  let [latestAttemptId, lastIsWatchReceiver, pendingCoreReadyWhileGesture, gestureAcked] = [0, false, false, false];
   let lastScreen: PrimaryScreen | null = null;
   let lastInLobby: boolean | null = null;
   let lastDialog: ShellDialog | null = null;
@@ -160,6 +183,8 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.infoOverlay]: showingPreview && previewOverlay === PLAY_IDS.infoOverlay,
         [PLAY_IDS.ingameRemap]: showingPreview && previewOverlay === PLAY_IDS.ingameRemap,
         [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
+        [PLAY_IDS.toolbarResetCombo]: showingPreview && state.role !== 'spectator',
+        [PLAY_IDS.roomBtn]: showingPreview && latestAttemptId === 0,
         [PLAY_IDS.toolbarEnd]: false,
       };
       applyAndNotify({ ...view, screen: previewPhase, shown }, authoritativeMode);
@@ -168,42 +193,33 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     applyAndNotify(view, authoritativeMode);
   };
 
-  const resetPreview = (): void => {
-    previewPhase = 'none';
-    previewOverlayOpen = false;
-    previewOverlay = 'none';
-  };
+  const resetPreview = (): void => void ([previewPhase, previewOverlayOpen, previewOverlay] = ['none', false, 'none']);
 
   const dispatch = (event: ShellEvent): ShellState => {
-    if (event.type === 'CORE_READY' && state.screen === 'lobby' && previewPhase !== 'none') {
-      previewPhase = 'playing';
-      render();
-      return state;
+    if (event.type === 'CORE_READY' && state.screen === 'lobby' && previewPhase !== 'none')
+      return ((previewPhase = 'playing'), render(), state);
+    if (event.type === 'CORE_READY' && state.screen === 'gesture')
+      return ((pendingCoreReadyWhileGesture = true), state);
+    let effectiveEvent: ShellEvent = event;
+    const isLocalPlayer = !lastIsWatchReceiver && state.role !== 'spectator';
+    if (state.screen === 'loading' && isLocalPlayer) {
+      const a = event.type === 'CORE_READY' && !gestureAcked ? opts.getAudioState?.() : null;
+      if (a === 'suspended' || a === 'interrupted')
+        [pendingCoreReadyWhileGesture, effectiveEvent] = [true, { type: 'NEED_GESTURE' }];
+      else if (event.type === 'NEED_GESTURE' && opts.onGestureAudioUnlock) pendingCoreReadyWhileGesture = true;
     }
     if (state.screen === 'lobby' && previewPhase === 'playing') {
-      if (event.type === 'OPEN_OVERLAY') {
-        previewOverlay = event.overlay;
-        render();
-        return state;
-      }
-      if (event.type === 'TOGGLE_OVERLAY') {
-        previewOverlay = previewOverlay === event.overlay ? 'none' : event.overlay;
-        render();
-        return state;
-      }
-      if (event.type === 'CLOSE_OVERLAY') {
-        previewOverlay = 'none';
-        render();
-        return state;
-      }
+      if (event.type === 'OPEN_OVERLAY') return ((previewOverlay = event.overlay), render(), state);
+      if (event.type === 'TOGGLE_OVERLAY')
+        return ((previewOverlay = previewOverlay === event.overlay ? 'none' : event.overlay), render(), state);
+      if (event.type === 'CLOSE_OVERLAY') return ((previewOverlay = 'none'), render(), state);
     }
-    if (event.type === 'RETURN_TO_LOBBY' || event.type === 'FATAL_ERROR') {
+    if (effectiveEvent.type === 'RETURN_TO_LOBBY' || effectiveEvent.type === 'FATAL_ERROR') {
+      [pendingCoreReadyWhileGesture, gestureAcked] = [false, false];
       resetPreview();
     }
-    const next = transitionShell(state, event);
-    state = next;
-    render();
-    return next;
+    const next = transitionShell(state, effectiveEvent);
+    return ((state = next), render(), next);
   };
 
   const detach: Array<() => void> = [];
@@ -262,6 +278,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     endMatchClick();
   });
   listenClick(PLAY_IDS.watchInsteadBtn, () => {
+    if (opts.onWatchInstead) return opts.onWatchInstead();
     navigateToSpectate({
       origin: opts.origin,
       roomCode: opts.roomCode,
@@ -272,8 +289,13 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   const ackGesture = (): void => {
     if (state.screen !== 'gesture') return;
-    dispatch({ type: 'GESTURE_ACK' });
+    gestureAcked = true;
+    opts.onGestureAudioUnlock?.();
+    const replayCoreReady = pendingCoreReadyWhileGesture;
+    pendingCoreReadyWhileGesture = false;
+    const nextAfterAck = dispatch({ type: 'GESTURE_ACK' });
     opts.onGestureAck?.();
+    if (replayCoreReady && nextAfterAck.screen === 'loading') dispatch({ type: 'CORE_READY' });
   };
   listenClick(PLAY_IDS.gesturePrompt, ackGesture);
   const gestureEl = doc.getElementById(PLAY_IDS.gesturePrompt);
@@ -363,10 +385,16 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       ownRomHashed,
       romSharing,
     });
+    if (view.attemptId !== latestAttemptId) gestureAcked = false;
+    latestAttemptId = view.attemptId;
     if (view.state !== 'playing' || (rejectedAttemptId !== null && view.attemptId !== rejectedAttemptId)) {
       rejectedAttemptId = null;
     }
-    if (view.state !== 'playing' && (next.screen === 'playing' || next.screen === 'loading')) {
+    if (
+      view.state !== 'playing' &&
+      (next.screen === 'playing' || next.screen === 'loading' || next.screen === 'gesture')
+    ) {
+      [pendingCoreReadyWhileGesture, gestureAcked] = [false, false];
       resetPreview();
       next = transitionShell(next, { type: 'RETURN_TO_LOBBY' });
     }
@@ -378,6 +406,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       ? view.attemptSlots.some((slot) => view.seats[slot]?.pid === activePid)
       : view.seats.some((s) => s.pid === activePid);
     const isWatchReceiver = role === 'spectator' || !inAttempt || (view.mode === 'streaming' && !isMatchHost);
+    lastIsWatchReceiver = isWatchReceiver;
     if (view.state === 'playing' && (ownRomHashed || isWatchReceiver) && rejectedAttemptId === null) {
       resetPreview();
       if (next.screen === 'lobby') {
@@ -407,6 +436,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     },
     noteBootRejected(attemptId: number | null): void {
       rejectedAttemptId = attemptId;
+      [pendingCoreReadyWhileGesture, gestureAcked] = [false, false];
       resetPreview();
       state = transitionShell(state, { type: 'RETURN_TO_LOBBY' });
       render();
@@ -453,6 +483,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     },
     syncFromRoomView,
     dispose(): void {
+      syncMoreDropdownPopover(doc.getElementById(PLAY_IDS.moreDropdown), false);
       for (const off of detach.splice(0)) off();
     },
   };

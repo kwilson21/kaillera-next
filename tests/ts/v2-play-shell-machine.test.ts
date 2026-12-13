@@ -600,3 +600,96 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   assert.equal(closedCount, 2);
   sb.dispose();
 });
+
+test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-layer fallback', () => {
+  const playView = shellView({ ...initShellState(), screen: 'playing', role: 'host' });
+  const specPlay = shellView({ ...initShellState(), screen: 'playing', role: 'spectator' });
+  const guestLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'guest' });
+  const hostLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'host' });
+  assert.deepEqual([playView.shown['toolbar-reset-combo'], specPlay.shown['toolbar-reset-combo']], [true, false]);
+  assert.deepEqual(
+    [guestLobby.shown['watch-instead-row'], hostLobby.shown['watch-instead-row'], playView.shown['watch-instead-row']],
+    [true, false, false],
+  );
+
+  let [pops, hides, shouldThrow] = [0, 0, false];
+  const attrs = new Map<string, string>();
+  const mk = () => {
+    const cls = new Set<string>();
+    return {
+      hidden: false,
+      classList: { toggle: (c: string, f?: boolean) => (f ? cls.add(c) : cls.delete(c), Boolean(f)) },
+    };
+  };
+  const roomBtn = mk();
+  const more = {
+    ...mk(),
+    setAttribute: (k: string, v: string) => attrs.set(k, v),
+    removeAttribute: (k: string) => attrs.delete(k),
+    matches: (s: string) => s === ':popover-open' && attrs.get('popover') === 'manual',
+    showPopover: () =>
+      shouldThrow
+        ? (() => {
+            throw new Error('boom');
+          })()
+        : void (pops += 1),
+    hidePopover: () => void (hides += 1),
+  };
+  const els = new Map([
+    ['v2-room-btn', roomBtn],
+    ['more-dropdown', more],
+    ...['overlay', 'game', 'game-loading', 'toolbar'].map((id) => [id, mk()] as const),
+  ]);
+  // SAFETY: minimal test Document mock covers only getElementById.
+  const doc = { getElementById: (id: string) => els.get(id) ?? null } satisfies object as Document;
+  // SAFETY: RoomView stub provides only fields read by syncFromRoomView (#v2-room-btn attemptId guard).
+  const mkRoom = (state: RoomView['state'], attemptId: number) =>
+    ({
+      attemptId,
+      state,
+      roomOwnerId: 'p0',
+      delay: 2,
+      mode: 'rollback',
+      seats: [
+        // SAFETY: Seat stub supplies fields read by syncFromRoomView.
+        { slot: 0, pid: 'p0', connected: true, romReady: true } satisfies Partial<
+          RoomView['seats'][0]
+        > as RoomView['seats'][0],
+      ],
+    }) satisfies Partial<RoomView> as RoomView;
+  const sb = createShellBinder({ doc, localPid: 'p0', soloRequested: false, debugUi: false });
+  assert.equal(playView.shown['v2-room-btn'], false);
+  sb.syncFromRoomView(mkRoom('playing', 1), true);
+  sb.dispatch({ type: 'CORE_READY' });
+  assert.equal(roomBtn.hidden, true);
+  sb.dispatch({ type: 'CORE_READY' });
+  sb.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
+  assert.deepEqual([attrs.get('popover'), pops], ['manual', 1]);
+  sb.dispatch({ type: 'CLOSE_OVERLAY' });
+  assert.deepEqual([attrs.has('popover'), hides], [false, 1]);
+  shouldThrow = true;
+  sb.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
+  assert.equal(attrs.has('popover'), false);
+  shouldThrow = false;
+  sb.dispatch({ type: 'OPEN_OVERLAY', overlay: 'more-dropdown' });
+  assert.equal(attrs.get('popover'), 'manual');
+  sb.dispose();
+  assert.deepEqual([attrs.has('popover'), hides], [false, 2]);
+  const noPop = { ...mk(), hasAttribute: (k: string) => attrs.has(k), removeAttribute: (k: string) => attrs.delete(k) };
+  Object.assign(noPop, {
+    matches: () => {
+      throw new SyntaxError('bad');
+    },
+  });
+  attrs.set('popover', 'manual');
+  // SAFETY: minimal Document stub covering #more-dropdown without showPopover.
+  const noPopDoc = {
+    getElementById: (id: string) => (id === 'more-dropdown' ? noPop : null),
+  } satisfies object as Document;
+  applyShellView(
+    noPopDoc,
+    shellView({ ...initShellState(), screen: 'playing', activeOverlay: 'more-dropdown' }),
+    false,
+  );
+  assert.equal(attrs.has('popover'), false);
+});
