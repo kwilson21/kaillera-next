@@ -21,7 +21,7 @@ import {
 export interface StreamingRuntimeOptions {
   readonly doc: ViewerDocumentLike;
   readonly stage: ViewerElementLike;
-  readonly inputSab: SharedArrayBuffer;
+  readonly inputSab: SharedArrayBuffer | null;
   readonly sfu: StreamSfuPort;
   readonly getLocalSlot: () => number | null;
   readonly getSourceCanvas: () => HTMLCanvasElement | null;

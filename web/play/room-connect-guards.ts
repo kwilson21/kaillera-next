@@ -23,6 +23,7 @@ export interface RoomConnectGuardsOptions {
   readonly getShellBinder: () => { dispatch(event: ShellEvent): void } | null;
   readonly setStatus: (message: string) => void;
   readonly onFatalError: (message: string) => void;
+  readonly onHostWaitChange?: ((waiting: boolean) => void) | undefined;
   readonly startWait?: (id: ShellWaitId, onDeadline: (ev: ShellRecoveryEvent) => void) => ShellWaitHandle;
 }
 
@@ -42,6 +43,12 @@ export function createRoomConnectGuards(opts: RoomConnectGuardsOptions): RoomCon
   let wsReconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   let ownerGraceWait: ShellWaitHandle | null = null;
   let watchedOwnerId: string | null = null;
+  let lastHostWaiting = false;
+  const setHostWaiting = (waiting: boolean): void => {
+    if (waiting === lastHostWaiting) return;
+    lastHostWaiting = waiting;
+    opts.onHostWaitChange?.(waiting);
+  };
   const recover = (waitId: ShellWaitId): void =>
     void opts.getShellBinder()?.dispatch({ type: getShellWait(waitId).recoveryEvent });
   const clearWsReconnectTimer = (): void => {
@@ -66,6 +73,21 @@ export function createRoomConnectGuards(opts: RoomConnectGuardsOptions): RoomCon
     syncOwnerGrace(view) {
       if (disposed) return;
       const ownerId = view.roomOwnerId;
+      const hostSeat =
+        view.matchHostSlot !== null
+          ? (view.seats.find((s) => s.slot === view.matchHostSlot) ?? null)
+          : ownerId !== null
+            ? (view.seats.find((s) => s.pid === ownerId) ?? null)
+            : null;
+      const hostPid = hostSeat?.pid ?? ownerId;
+      setHostWaiting(
+        view.state === 'playing' &&
+          hostSeat !== null &&
+          hostPid !== null &&
+          opts.localPid !== hostPid &&
+          !hostSeat.connected &&
+          hostSeat.sealedAtFrame === null,
+      );
       const missing =
         view.state === 'lobby' &&
         ownerId !== null &&
@@ -99,6 +121,7 @@ export function createRoomConnectGuards(opts: RoomConnectGuardsOptions): RoomCon
       disposed = true;
       clearWsReconnectTimer();
       cancelOwnerGrace();
+      setHostWaiting(false);
     },
   };
 }

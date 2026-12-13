@@ -41,12 +41,19 @@ export function createAudioRingSab(capacityFrames = 8192): SharedArrayBuffer {
 }
 
 export class SabAudioRing {
-  private readonly ctrl: Int32Array;
-  private readonly pcm: Float32Array;
+  private readonly ctrl: Int32Array | null;
+  private readonly pcm: Float32Array | null;
   private readonly capacity: number;
   private readonly mask: number;
 
-  constructor(sab: SharedArrayBuffer) {
+  constructor(sab: SharedArrayBuffer | null) {
+    if (sab === null) {
+      this.ctrl = null;
+      this.pcm = null;
+      this.capacity = 0;
+      this.mask = 0;
+      return;
+    }
     this.ctrl = new Int32Array(sab, 0, CTRL_WORDS);
     const cap = Atomics.load(this.ctrl, W_CAPACITY);
     if (cap < 256 || (cap & (cap - 1)) !== 0) {
@@ -62,7 +69,7 @@ export class SabAudioRing {
    * When `inReplay` is true, audio emulation still stepped in C, but SAB writes are suppressed (D12).
    */
   writeInterleaved(stereoSamples: Float32Array, inReplay: boolean): number {
-    if (inReplay) return 0;
+    if (!this.ctrl || !this.pcm || inReplay) return 0;
     const frameCount = Math.floor(stereoSamples.length / 2);
     if (frameCount <= 0) return 0;
 
@@ -92,6 +99,11 @@ export class SabAudioRing {
    */
   readPlanar(leftOut: Float32Array, rightOut: Float32Array): number {
     const requested = Math.min(leftOut.length, rightOut.length);
+    if (!this.ctrl || !this.pcm) {
+      leftOut.fill(0, 0, requested);
+      rightOut.fill(0, 0, requested);
+      return 0;
+    }
     const epochBefore = Atomics.load(this.ctrl, W_EPOCH);
     if ((epochBefore & 1) !== 0) {
       leftOut.fill(0, 0, requested);
@@ -130,6 +142,7 @@ export class SabAudioRing {
 
   /** Atomic seqlock flush on attempt change (D12): odd epoch while resetting readIndex and per-attempt counters. */
   flush(): void {
+    if (!this.ctrl) return;
     Atomics.add(this.ctrl, W_EPOCH, 1);
     const write = Atomics.load(this.ctrl, W_WRITE);
     Atomics.store(this.ctrl, W_READ, write);
@@ -139,6 +152,9 @@ export class SabAudioRing {
   }
 
   getStats(): AudioRingStats {
+    if (!this.ctrl) {
+      return { bufferedFrames: 0, capacityFrames: 0, underruns: 0, overruns: 0, flushEpoch: 0 };
+    }
     const write = Atomics.load(this.ctrl, W_WRITE);
     const read = Atomics.load(this.ctrl, W_READ);
     return {

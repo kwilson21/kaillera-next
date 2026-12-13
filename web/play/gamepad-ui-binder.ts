@@ -9,7 +9,7 @@ import { mountVgpRuntime } from './vgp-runtime.ts';
 
 export interface GamepadUiBinderOptions {
   readonly doc: Document;
-  readonly inputSab: SharedArrayBuffer;
+  readonly inputSab: SharedArrayBuffer | null;
   readonly storage?: StorageLike | null | undefined;
   readonly getTouchSink: () => VgpInputSink | null | undefined;
   readonly getRomHash: () => string | null;

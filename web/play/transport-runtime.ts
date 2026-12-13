@@ -154,8 +154,10 @@ export interface RoomSfuConnectorOptions {
 const SFU_RECONNECT_COOLDOWN_MS = 2_000;
 
 export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: RoomView) => void {
-  let connectedSlot: number | null = null;
-  let lastAttempt: { readonly slot: number; readonly atMs: number } | null = null;
+  let connectedKey: string | null = null;
+  let wasPlayer = false;
+  let activeAdapter: SfuTransportAdapter | null = null;
+  let lastAttempt: { readonly key: string; readonly atMs: number } | null = null;
   let pendingRetry: ShellWaitHandle | null = null;
   let latestView: RoomView | null = null;
   let disposed = false;
@@ -171,6 +173,9 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
     attemptGen += 1;
     latestView = null;
     clearRetry();
+    activeAdapter?.close();
+    activeAdapter = null;
+    connectedKey = null;
   };
   const hooks = transportCleanupHooks.get(opts.playTransport);
   if (hooks) {
@@ -185,8 +190,11 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
   const run = (view: RoomView): void => {
     if (disposed) return;
     const mySeat = view.seats.find((s) => s.pid === opts.pid);
-    const assignedSlot = mySeat ? mySeat.slot : opts.role === 'spectator' ? 0 : null;
-    if (assignedSlot === null || assignedSlot === connectedSlot) {
+    if (mySeat) wasPlayer = true;
+    const isSpectator = !mySeat && (wasPlayer || opts.role === 'spectator');
+    const roleKey = mySeat ? `player:${mySeat.slot}` : isSpectator ? 'spectator:0' : null;
+    const assignedSlot = mySeat ? mySeat.slot : isSpectator ? 0 : null;
+    if (roleKey === null || assignedSlot === null || roleKey === connectedKey) {
       latestView = null;
       clearRetry();
       return;
@@ -194,7 +202,7 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
     const reconnectToken = opts.getReconnectToken();
     if (mySeat && !reconnectToken) return;
     const now = nowMs();
-    if (lastAttempt && lastAttempt.slot === assignedSlot && now - lastAttempt.atMs < SFU_RECONNECT_COOLDOWN_MS) {
+    if (lastAttempt && lastAttempt.key === roleKey && now - lastAttempt.atMs < SFU_RECONNECT_COOLDOWN_MS) {
       latestView = view;
       if (!pendingRetry) {
         const remainingMs = Math.max(1, SFU_RECONNECT_COOLDOWN_MS - (now - lastAttempt.atMs));
@@ -204,7 +212,7 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
             pendingRetry = null;
             const retryView = latestView;
             latestView = null;
-            if (!disposed && retryView && connectedSlot === null) run(retryView);
+            if (!disposed && retryView && connectedKey === null) run(retryView);
           },
           remainingMs,
         );
@@ -213,8 +221,13 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
     }
     clearRetry();
     latestView = null;
-    lastAttempt = { slot: assignedSlot, atMs: now };
-    connectedSlot = assignedSlot;
+    if (connectedKey !== null) {
+      activeAdapter?.close();
+      activeAdapter = null;
+      connectedKey = null;
+    }
+    lastAttempt = { key: roleKey, atMs: now };
+    connectedKey = roleKey;
     const gen = ++attemptGen;
     void (async () => {
       try {
@@ -238,13 +251,23 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
             ? {
                 ...rawCreds,
                 endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`,
-                token: reconnectToken ?? rawCreds.token,
+                token: (mySeat ? reconnectToken : null) ?? rawCreds.token,
               }
             : rawCreds;
         const connected = await opts.transport.attachAndConnect(
           assignedSlot,
           creds,
-          (provider, slot) => opts.playTransport.track(opts.createTransport(provider, slot)),
+          (provider, slot) =>
+            opts.playTransport.track(
+              opts.createTransport(provider, slot).then((adapter) => {
+                if (disposed || attemptGen !== gen) {
+                  adapter.close();
+                  throw new Error('Stale SFU transport attach cancelled');
+                }
+                activeAdapter = adapter;
+                return adapter;
+              }),
+            ),
           DEFAULT_SFU_ATTACH_TIMEOUT_MS,
         );
         if (disposed || attemptGen !== gen) return;
@@ -252,11 +275,15 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
           opts.playTransport.onSfuConnected(creds);
           opts.onConnected(assignedSlot, creds.provider);
         } else {
-          connectedSlot = null;
+          activeAdapter?.close();
+          activeAdapter = null;
+          connectedKey = null;
         }
       } catch (err) {
         if (disposed || attemptGen !== gen) return;
-        connectedSlot = null;
+        activeAdapter?.close();
+        activeAdapter = null;
+        connectedKey = null;
         opts.onError(err instanceof Error ? err.message : 'SFU connect failed');
       }
     })();

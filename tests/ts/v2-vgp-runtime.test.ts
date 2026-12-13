@@ -659,3 +659,34 @@ test('mountVgpRuntime syncs physical gamepad state on mount and gamepadconnected
     env.restore();
   }
 });
+
+test('mountVgpRuntime accepts null inputSab and emits onChange/onSnapshot on state transitions', () => {
+  const env = createFakeDomEnv();
+  const snaps: Array<{ visible: boolean; mode: string; pad: boolean; playing: boolean }> = [];
+  const changes: boolean[] = [];
+  const runtime = mountVgpRuntime({
+    doc: env.doc,
+    inputSab: null,
+    storage: new MemoryStorage(),
+    hasCoarsePointer: true,
+    maxTouchPoints: 5,
+    physicalGamepadConnected: false,
+    onSnapshot: (s) =>
+      snaps.push({ visible: s.visible, mode: s.visibilityMode, pad: s.physicalGamepadConnected, playing: s.playing }),
+  });
+  const unsub = runtime.onChange((s) => changes.push(s.visible));
+  try {
+    runtime.syncScreen(true, false);
+    runtime.setPhysicalGamepadConnected(true);
+    runtime.setVisibilityMode('show');
+    runtime.openDesignMode('portrait');
+    unsub();
+    runtime.setVisibilityMode('hide');
+    assert.deepEqual(changes, [true, false, true, true]);
+    assert.deepEqual(snaps[0], { visible: true, mode: 'auto', pad: false, playing: true });
+    assert.equal(snaps.at(-1)?.mode, 'hide');
+  } finally {
+    runtime.dispose();
+    env.restore();
+  }
+});
