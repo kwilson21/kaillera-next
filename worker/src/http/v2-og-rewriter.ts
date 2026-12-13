@@ -1,5 +1,5 @@
 import { RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
-import { KNOWN_ROMS } from '../../../shared/roms/known-roms.ts';
+import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
 
@@ -36,6 +36,11 @@ interface CfGlobalsWithHtmlRewriter {
   readonly HTMLRewriter?: new () => HtmlRewriterLike;
   readonly Response?: typeof Response;
 }
+
+const GAME_FAMILY_NAMES = new Map<string, string>([
+  ['ssb64', 'Super Smash Bros.'],
+  ['smash-remix', 'Smash Remix'],
+]);
 
 const OG_SELECTOR = 'meta[property^="og:"], meta[name="twitter:card"]';
 const OG_META_TAG_RE =
@@ -135,10 +140,12 @@ async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V
       view.seats.find((s) => s.pid !== null)?.name ??
       roomId;
     const hostLabel = view.hasPassword ? roomId : sanitizeUserText(rawHost, 32) || roomId;
-    const gameLabel =
-      view.hasPassword || !view.gameId
-        ? ''
-        : (KNOWN_ROMS.find((r) => r.gameId === view.gameId)?.game ?? sanitizeUserText(view.gameId, 64));
+    const rawGame = view.hasPassword
+      ? ''
+      : ((view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ??
+        (view.romName ? sanitizeUserText(view.romName, 64) : null) ??
+        (view.gameId ? (GAME_FAMILY_NAMES.get(view.gameId) ?? sanitizeUserText(view.gameId, 64)) : ''));
+    const gameLabel = rawGame;
     const lead = spectate ? `Come watch! ${hostLabel} is playing` : `Ready to fight? ${hostLabel} is waiting`;
     ogTitle = gameLabel ? `${lead} · ${gameLabel}` : lead;
     ogDescription = 'kaillera-next — play retro games online with friends';

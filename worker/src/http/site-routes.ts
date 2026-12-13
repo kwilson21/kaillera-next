@@ -1,7 +1,7 @@
 import type { Context, Hono } from 'hono';
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_PLAYERS } from '../../../shared/constants.ts';
 import { RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
-import { KNOWN_ROMS } from '../../../shared/roms/known-roms.ts';
+import { findKnownRom, KNOWN_ROMS } from '../../../shared/roms/known-roms.ts';
 import { z } from '../../../shared/zod-jitless.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
@@ -166,7 +166,7 @@ export function projectRoomAnswer(view: RoomView, hostFallback: string | null, r
   const connected = seated.filter((s) => s.connected);
   const hostSeat =
     view.seats.find((s) => s.slot === view.matchHostSlot) ?? view.seats.find((s) => s.pid === view.roomOwnerId);
-  const rom = view.romSha256 === null ? undefined : KNOWN_ROMS.find((r) => r.sha256 === view.romSha256);
+  const rom = view.romSha256 === null ? null : findKnownRom(view.romSha256);
   const isLobbyOwnerTransfer =
     view.state === 'lobby' &&
     connected.length > 0 &&
@@ -184,7 +184,7 @@ export function projectRoomAnswer(view: RoomView, hostFallback: string | null, r
     max_players: MAX_PLAYERS,
     host_name: hostSeat?.name ?? hostFallback,
     game_id: view.gameId,
-    romName: rom?.game ?? null,
+    romName: rom?.game ?? view.romName ?? null,
     closed: view.state === 'closed' || (seated.length > 0 && connected.length === 0),
     hostReturnDeadline,
     serverTime: nowMs,

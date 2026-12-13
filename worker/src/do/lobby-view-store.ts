@@ -1,5 +1,6 @@
 import { MAX_PLAYERS } from '../../../shared/constants.ts';
 import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 
 export interface LobbyRoomEntry {
   readonly view: RoomView;
@@ -139,8 +140,9 @@ export class LobbyViewStore {
 
     for (const entry of this.entries.values()) {
       const { view } = entry;
-      if (!view.listed || view.state === 'closed') continue;
+      if (!view.listed || view.hasPassword || view.state === 'closed') continue;
       const seated = view.seats.filter((s) => s.pid !== null);
+      if (seated.length > 0 ? !seated.some((s) => s.connected) : view.roomVersion > 1) continue;
       const hostSeat = (view.matchHostSlot !== null ? view.seats[view.matchHostSlot] : undefined) ?? seated[0];
       const startedAt =
         view.state === 'playing' && entry.startedAtMs !== null ? Math.floor(entry.startedAtMs / 1000) : null;
@@ -154,11 +156,15 @@ export class LobbyViewStore {
         ? `/room/${encodeURIComponent(view.roomId)}/frame.jpg?t=${Math.floor(entry.frameUpdatedAtMs! / 1000)}`
         : null;
       const frameAgeS = hasLiveFrame ? Math.max(0, Math.floor((nowMs - entry.frameUpdatedAtMs!) / 1000)) : null;
+      const game = (
+        (view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ??
+        (entry.gameTitle || view.romName || '')
+      ).slice(0, 64);
       rooms.push({
         room_name: entry.roomName,
         room_code: view.roomId,
         game_id: view.gameId,
-        game: entry.gameTitle,
+        game,
         host_name: hostSeat?.name ?? '',
         player_count: seated.length,
         max_players: MAX_PLAYERS,

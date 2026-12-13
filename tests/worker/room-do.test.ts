@@ -9,6 +9,7 @@ import {
 } from '../../shared/constants.ts';
 import type { ClientWsMessage } from '../../shared/protocol/room-schemas.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { LobbyViewStore } from '../../worker/src/do/lobby-view-store.ts';
 import { RoomDOController, type LobbyPublisher } from '../../worker/src/do/room-do.ts';
 import { RoomDomain } from '../../worker/src/domain/room-state.ts';
 
@@ -611,4 +612,71 @@ test('RoomDO explicit leave immediately vacates lobby seats and transfers owner,
   assert.equal(midLeaveP3.ok, true);
   assert.equal(dom.seats[2]?.pid, 'p3');
   assert.equal(dom.seats[2]?.connected, false);
+});
+
+test('solo host explicit leave in lobby or playing closes room, evicts LobbyDO, and start-attempt updates Remix 2.0.1 title', async () => {
+  const secret = 'solo-close-secret-at-least-32-bytes!!';
+  const remix201 = '7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403';
+  const join = (pid: string, name: string): ClientWsMessage => ({
+    type: 'join',
+    wireVersion: WIRE_VERSION,
+    pid,
+    name,
+    role: 'player',
+    sfuOnlyPreferred: false,
+    capabilities: [],
+  });
+
+  // 1. Solo host leaves from lobby -> room closes and disappears from LobbyViewStore
+  const lobbyStore = new LobbyViewStore();
+  const cLobby = new RoomDOController({
+    tokenSigningSecret: secret,
+    sql: wrapNodeSqlite(new DatabaseSync(':memory:')),
+    lobby: lobbyStore,
+    nowMs: () => 1_000,
+  });
+  await cLobby.allocateRoom({
+    roomId: 'SOLOL1',
+    roomName: 'Solo Lobby',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: 1_000,
+  });
+  await cLobby.handleWsMessage('c1', join('p1', 'Alice'), 1_100);
+  assert.equal(lobbyStore.toLobbyListResponse(1_100).length, 1);
+  await cLobby.handleWsMessage('c1', { type: 'leave' }, 1_200);
+  assert.equal(cLobby.getDomain()?.state, 'closed');
+  assert.equal(lobbyStore.toLobbyListResponse(1_200).length, 0);
+
+  // 2. Solo host starts with Remix 2.0.1 (updates gameId + gameTitle) then explicitly leaves while playing -> room closes and disappears
+  const cPlay = new RoomDOController({
+    tokenSigningSecret: secret,
+    sql: wrapNodeSqlite(new DatabaseSync(':memory:')),
+    lobby: lobbyStore,
+    nowMs: () => 2_000,
+  });
+  await cPlay.allocateRoom({
+    roomId: 'SOLOP1',
+    roomName: 'Solo Play',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: 2_000,
+  });
+  await cPlay.handleWsMessage('c1', join('p1', 'Alice'), 2_100);
+  await cPlay.handleWsMessage(
+    'c1',
+    { type: 'start-attempt', mode: 'rollback', delay: 0, romSha256: remix201, sessionSaveHash: null },
+    2_200,
+  );
+  const listed = lobbyStore.toLobbyListResponse(2_200);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.game, 'Smash Remix 2.0.1');
+  assert.equal(listed[0]?.game_id, 'smash-remix');
+  await cPlay.handleWsMessage('c1', { type: 'leave' }, 2_300);
+  assert.equal(cPlay.getDomain()?.state, 'closed');
+  assert.equal(lobbyStore.toLobbyListResponse(2_300).length, 0);
 });
