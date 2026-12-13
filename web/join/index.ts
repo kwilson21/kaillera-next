@@ -11,6 +11,7 @@ import {
   type JoinFetch,
   type JoinHandle,
   type JoinOptions,
+  type JoinStorage,
   type RoomLookup,
 } from './join-io.ts';
 
@@ -18,12 +19,18 @@ import {
   buildPlayLink,
   detectInAppBrowser,
   evaluateJoinState,
+  findValidReturnTokens,
+  formatReturnDuration,
+  hostReturnClock,
+  hostReturnSeconds,
   inAppBannerText,
   parseInviteParams,
   type JoinState,
+  type ReturnTokenEntry,
 } from './join-model.ts';
 
 const COPY_LABEL_MS = 2_000;
+const HOLD_TICK_MS = 1_000;
 const JSON_HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json' };
 const OPEN_OWN_BODY = JSON.stringify({
   roomName: 'Open room',
@@ -35,6 +42,14 @@ const OPEN_OWN_BODY = JSON.stringify({
 
 const browserSupported = (): boolean =>
   typeof globalThis.RTCPeerConnection === 'function' && typeof globalThis.WebAssembly === 'object';
+
+const safeLocalStorage = (): JoinStorage | null => {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+};
 
 export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: JoinOptions = {}): JoinHandle | null {
   const els = new Map<string, E>();
@@ -52,19 +67,82 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   const nav = opts.navigator ?? globalThis.navigator;
   const fetchImpl: JoinFetch = opts.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
   const navigate = opts.navigate ?? ((url: string): void => globalThis.location.assign(url));
+  const storage = opts.storage === undefined ? safeLocalStorage() : opts.storage;
+  const now = opts.now ?? (() => Date.now());
+  const perfNow = opts.perfNow ?? (() => performance.now());
   const deadlineMs = opts.deadlineMs ?? REQUEST_DEADLINE_MS;
+  const holdTickMs = opts.holdTickMs ?? HOLD_TICK_MS;
   const invite = parseInviteParams(loc.search);
   const supported = opts.supported ?? browserSupported();
   let life = new AbortController();
   const labelTimers = new Set<ReturnType<typeof setTimeout>>();
   let poll: ReturnType<typeof setInterval> | null = null;
+  let holdTimer: ReturnType<typeof setInterval> | null = null;
+  let holdClock: number | null = null;
+  let holdRoom: RoomLookup | null = null;
+  let seatClock: number | null = null;
+  let renderedReturnSig = '';
+  let renderedReturnTimers: { role: 'host' | 'player'; timer: E }[] = [];
   let seq = 0;
   let shown = false;
+  let shouldPoll = false;
   let disposed = false;
 
   const stopPolling = (): void => {
     if (poll !== null) clearInterval(poll);
     poll = null;
+  };
+
+  const stopHoldTimer = (): void => {
+    if (holdTimer !== null) clearInterval(holdTimer);
+    holdTimer = null;
+  };
+
+  const renderReturnLinks = (tokens: readonly ReturnTokenEntry[], seconds: number): void => {
+    const returns = $('room-returns');
+    if (seconds <= 0 || tokens.length === 0) {
+      returns.hidden = true;
+      if (renderedReturnSig !== '') {
+        returns.replaceChildren();
+        renderedReturnSig = '';
+        renderedReturnTimers = [];
+      }
+      return;
+    }
+    const timerLabel = (role: 'host' | 'player'): string =>
+      `${role === 'host' ? 'Room closes in ' : 'Seat reserved for '}${formatReturnDuration(seconds)}`;
+    const sig = tokens.map((entry) => `${entry.key}|${entry.href}`).join('\n');
+    if (sig === renderedReturnSig) {
+      for (const item of renderedReturnTimers) item.timer.textContent = timerLabel(item.role);
+      returns.hidden = false;
+      return;
+    }
+    const rows: E[] = [];
+    const timers: { role: 'host' | 'player'; timer: E }[] = [];
+    for (const entry of tokens) {
+      const row = doc.createElement('div');
+      row.className = 'host-return';
+      if (tokens.length >= 2) {
+        const label = doc.createElement('span');
+        label.textContent = entry.role === 'host' ? 'Host' : 'Player';
+        row.append(label);
+      }
+      const link = doc.createElement('a');
+      link.className = 'btn primary big';
+      link.textContent = 'Return to room';
+      link.href = entry.href;
+      link.setAttribute('href', entry.href);
+      const timer = doc.createElement('span');
+      timer.setAttribute('role', 'timer');
+      timer.textContent = timerLabel(entry.role);
+      row.append(link, timer);
+      rows.push(row);
+      timers.push({ role: entry.role, timer });
+    }
+    renderedReturnSig = sig;
+    renderedReturnTimers = timers;
+    returns.hidden = false;
+    returns.replaceChildren(...rows);
   };
 
   const slots = (count: number, max: number): E => {
@@ -87,6 +165,10 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     if (state.section === 'inv-closed') {
       $('closed-title').textContent = state.title;
       $('closed-line').textContent = state.line;
+      const timerEl = $('closed-timer');
+      timerEl.textContent = state.timerText;
+      timerEl.hidden = state.timerHidden;
+      $('open-own').className = state.returning ? 'btn big' : 'btn primary big';
     }
     if (state.section !== 'inv-main') return;
     $('inv-kicker').textContent = state.kicker;
@@ -118,13 +200,50 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     $('inv-next').textContent = state.next;
   };
 
+  const getTokens = (): ReturnTokenEntry[] =>
+    findValidReturnTokens(invite.code, { storage, sfu: invite.sfu, spectate: invite.spectate, nowMs: now() });
+  const resumeClock = (clock: number | null, tick: () => void): void => {
+    if (clock === null) return;
+    tick();
+    if (!doc.hidden && (holdClock !== null || seatClock !== null) && hostReturnSeconds(clock, perfNow()) > 0)
+      holdTimer = setInterval(tick, holdTickMs);
+  };
+  const renderSeatReturn = (): void => {
+    if (disposed || seatClock === null) return;
+    const [seconds, tokens] = [hostReturnSeconds(seatClock, perfNow()), getTokens()];
+    renderReturnLinks(tokens, seconds);
+    if (seconds <= 0 || tokens.length === 0) {
+      seatClock = null;
+      stopHoldTimer();
+    }
+  };
+
+  const renderHold = (): void => {
+    if (disposed || holdClock === null) return;
+    const seconds = hostReturnSeconds(holdClock, perfNow());
+    const tokens = getTokens();
+    const state = evaluateJoinState({
+      invite,
+      room: holdRoom,
+      supported,
+      lookupFailed: false,
+      holdSeconds: seconds,
+      hasReturnToken: tokens.length > 0,
+    });
+    renderReturnLinks(tokens, state.returning ? seconds : 0);
+    render(state);
+    if (seconds <= 0) stopHoldTimer();
+  };
+
   const refresh = async (): Promise<void> => {
     const mine = ++seq;
     const signal = life.signal;
+    const savedTokens = getTokens();
     let room: RoomLookup | null = null;
     let failed = false;
     try {
-      const answer = await requestJson(fetchImpl, `/room/${invite.code}`, {}, deadlineMs, signal);
+      const init = savedTokens[0] ? { headers: { Authorization: `Bearer ${savedTokens[0].token}` } } : {};
+      const answer = await requestJson(fetchImpl, `/room/${invite.code}`, init, deadlineMs, signal);
       if (answer.status !== 404) {
         room = answer.ok ? parseRoomLookup(answer.body) : null;
         failed = room === null;
@@ -134,10 +253,40 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     }
     if (signal.aborted || disposed || mine !== seq) return;
     if (failed && shown) return; // keep what the visitor already sees until the server answers again
-    const state = evaluateJoinState({ invite, room, supported, lookupFailed: failed });
+    const wasHoldExpired = holdClock !== null && hostReturnSeconds(holdClock, perfNow()) === 0;
+    const nextHoldClock = room !== null && room.status !== 'closed' ? hostReturnClock(room, perfNow()) : null;
+    stopHoldTimer();
+    if (nextHoldClock !== null) {
+      seatClock = null;
+      holdClock = nextHoldClock;
+      holdRoom = room;
+      resumeClock(holdClock, renderHold);
+      shown = true;
+      return;
+    }
+    holdClock = null;
+    holdRoom = null;
+    const seatRoom = room !== null && room.status !== 'closed' && savedTokens.length > 0 ? room : null;
+    const end = seatRoom?.returnDeadline ?? null;
+    seatClock =
+      end !== null
+        ? hostReturnClock({ hostReturnDeadline: end, serverTime: seatRoom?.serverTime ?? null }, perfNow())
+        : null;
+    if (seatClock !== null) resumeClock(seatClock, renderSeatReturn);
+    else renderReturnLinks(typeof seatRoom?.slot === 'number' ? savedTokens : [], 0);
+    const state = evaluateJoinState({
+      invite,
+      room,
+      supported,
+      lookupFailed: failed,
+      holdExpired: wasHoldExpired && room === null,
+    });
     render(state);
     shown = !failed;
-    if (!state.polling) stopPolling();
+    if (!state.polling) {
+      shouldPoll = false;
+      stopPolling();
+    }
   };
 
   const wireCopy = (button: E): void =>
@@ -175,14 +324,29 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   const pause = (): void => {
     life.abort();
     stopPolling();
+    stopHoldTimer();
     for (const timer of labelTimers) clearTimeout(timer);
     labelTimers.clear();
   };
   const startPolling = (): void => {
     if (disposed || invite.code === '' || !supported) return;
+    shouldPoll = true;
     stopPolling();
     void refresh();
-    poll = setInterval(() => void refresh(), opts.pollMs ?? POLL_INTERVAL_MS);
+    if (!doc.hidden) poll = setInterval(() => void refresh(), opts.pollMs ?? POLL_INTERVAL_MS);
+  };
+  const onVis = (): void => {
+    if (disposed) return;
+    if (doc.hidden) {
+      stopPolling();
+      stopHoldTimer();
+      return;
+    }
+    stopHoldTimer();
+    resumeClock(holdClock, renderHold);
+    resumeClock(seatClock, renderSeatReturn);
+    if (!shouldPoll || invite.code === '' || !supported) return;
+    startPolling();
   };
   const winTarget = typeof globalThis.addEventListener === 'function' ? globalThis : null;
   const target = opts.pageTarget === undefined ? winTarget : opts.pageTarget;
@@ -198,7 +362,9 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      shouldPoll = false;
       pause();
+      doc.removeEventListener?.('visibilitychange', onVis);
       target?.removeEventListener('pagehide', pause);
       target?.removeEventListener('pageshow', onPageShow);
     },
@@ -212,6 +378,7 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
   wireCopy($('inapp-copy'));
   wireCopy($('unsup-copy'));
   $('open-own').addEventListener('click', () => void openOwn());
+  doc.addEventListener?.('visibilitychange', onVis);
   target?.addEventListener('pagehide', pause);
   target?.addEventListener('pageshow', onPageShow);
 

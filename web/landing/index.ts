@@ -44,6 +44,8 @@ import {
 
 const MARK_FADE_MS = 300;
 const HELLO_KEY_DELAY_MS = 100;
+const CREATE_ERROR_TOAST_MS = 4_000;
+const CREATE_ERROR_MESSAGE = "Couldn't open a room just now. Try again in a moment.";
 
 export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {}): LandingHandle | null {
   const els = new Map<string, LandingEl>();
@@ -78,6 +80,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
   let life = new AbortController();
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const extraTimers = new Set<ReturnType<typeof setTimeout>>();
+  const activeToasts = new Set<LandingEl>();
   let pollCount = 0;
   let lastStats: PublicStats | null = null;
   let refreshSeq = 0;
@@ -99,6 +102,19 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
     if (cls) node.className = cls;
     if (text != null) node.textContent = text;
     return node;
+  };
+  const showErrorToast = (message: string): void => {
+    if (disposed || !doc.body) return;
+    for (const prev of activeToasts) prev.remove();
+    activeToasts.clear();
+    const toast = mk('div', 'kn-site-toast kn-site-toast-error', message);
+    toast.setAttribute('role', 'status');
+    doc.body.append(toast);
+    activeToasts.add(toast);
+    later(() => {
+      activeToasts.delete(toast);
+      toast.remove();
+    }, CREATE_ERROR_TOAST_MS);
   };
 
   const board = createBoardRenderer({ doc, $, api, sfu, reduce, now, later });
@@ -220,7 +236,9 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
         if (!signal.aborted && !disposed) navigate(url);
       })
       .catch(() => {
-        if (!signal.aborted && !disposed) createBtn.disabled = false;
+        if (signal.aborted || disposed) return;
+        createBtn.disabled = false;
+        showErrorToast(CREATE_ERROR_MESSAGE);
       });
   });
   const submitCode = (btn: LandingEl, spectate: boolean): void => {
@@ -383,6 +401,8 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
     hostReturns.stopTimer();
     for (const id of extraTimers) clearTimeout(id);
     extraTimers.clear();
+    for (const toast of activeToasts) toast.remove();
+    activeToasts.clear();
   };
   const onPageShow = (ev: { readonly persisted?: boolean }): void => {
     if (disposed || ev.persisted !== true) return;

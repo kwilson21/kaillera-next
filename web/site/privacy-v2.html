@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Privacy · kaillera-next</title>
     <meta
       name="description"
@@ -10,6 +10,7 @@
     />
     <meta name="theme-color" content="#0e1218" />
     <meta name="kn-asset-version" content="__KN_ASSET_VERSION__" />
+    <meta name="kn-asset-commit" content="__KN_ASSET_COMMIT__" />
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
     <link rel="stylesheet" href="/static/landing.css" />
     <link rel="stylesheet" href="/site/site-v2.css" />
@@ -19,7 +20,7 @@
       <div class="wrap narrow">
         <a class="brand-sm" href="/">kaillera<span class="hy">-</span>next</a>
         <h1 class="name sm">Privacy</h1>
-        <p class="m">Last updated November 24, 2026</p>
+        <p class="m">Last updated December 12, 2026</p>
         <p>
           kaillera-next uses session diagnostics to investigate connection, emulator, and synchronization problems.
           Gameplay images are enabled by default and can be turned off. This notice explains the app's behavior and the
@@ -122,6 +123,12 @@
             Cloudflare and Google. If configured and needed, TURN services relay the connection. Those providers receive
             network-connection information, including IP addresses. The operator may configure different STUN or TURN
             services. Disabling gameplay images does not disable these connections.
+          </p>
+          <p>
+            When configured or selected (for example in private-IP SFU-only mode or relayed sessions),
+            <strong>Cloudflare Realtime (SFU)</strong> and optional <strong>LiveKit (SFU)</strong> relay gameplay
+            inputs, control messages, and live video/audio streams. Those SFU providers receive IP addresses, session
+            and track metadata, and relayed stream traffic.
           </p>
           <p>
             The app includes optional Anthropic Claude image analysis for desync investigations. The server sends

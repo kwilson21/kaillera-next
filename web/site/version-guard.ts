@@ -2,7 +2,7 @@
  * CSP-clean version guard: polls `/api/version` every 60s and on tab visibility/focus,
  * logs `VERSION-MISMATCH`, defers during active matches, and reloads when idle.
  */
-import { parseVersionJson } from './site-model.ts';
+import { parseVersionJson, type VersionInfo } from './site-model.ts';
 
 export const POLL_INTERVAL_MS = 60_000;
 export const RELOAD_DELAY_MS = 200;
@@ -10,6 +10,7 @@ export const DEFAULT_VERSION_GUARD_FETCH_TIMEOUT_MS = 5_000;
 const VERSION_ENDPOINT = '/api/version';
 const LOG_PREFIX = '[version-guard]';
 const UNSTAMPED_VERSION_PLACEHOLDER = '__KN_ASSET_VERSION__';
+const UNSTAMPED_COMMIT_PLACEHOLDER = '__KN_ASSET_COMMIT__';
 
 export type GuardAction = 'nothing' | 'reload' | 'waiting-for-idle' | 'reload-on-idle';
 
@@ -92,6 +93,8 @@ export function startVersionGuard(opts: VersionGuardOptions): VersionGuardHandle
       dispose() {},
     };
   }
+  const rawCommit = doc.querySelector?.('meta[name="kn-asset-commit"]')?.getAttribute('content')?.trim() ?? '';
+  const pageCommit = rawCommit && rawCommit !== UNSTAMPED_COMMIT_PLACEHOLDER ? rawCommit : '';
 
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch?.bind(globalThis);
   const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_VERSION_GUARD_FETCH_TIMEOUT_MS;
@@ -136,8 +139,8 @@ export function startVersionGuard(opts: VersionGuardOptions): VersionGuardHandle
     }, reloadDelayMs);
   };
 
-  const fetchServerVersion = async (): Promise<string> => {
-    if (!fetchImpl) return '';
+  const fetchServerVersionInfo = async (): Promise<VersionInfo | null> => {
+    if (!fetchImpl) return null;
     const controller = new AbortController();
     controllers.add(controller);
     const aborted = new Promise<never>((_resolve, reject) => {
@@ -151,11 +154,11 @@ export function startVersionGuard(opts: VersionGuardOptions): VersionGuardHandle
         fetchImpl(VERSION_ENDPOINT, { cache: 'no-store', credentials: 'same-origin', signal: controller.signal }),
         aborted,
       ]);
-      if (!res.ok) return '';
+      if (!res.ok) return null;
       const raw = await Promise.race([res.text(), aborted]);
-      return parseVersionJson(raw)?.version ?? '';
+      return parseVersionJson(raw);
     } catch {
-      return '';
+      return null;
     } finally {
       globalThis.clearTimeout(timer);
       controllers.delete(controller);
@@ -164,21 +167,26 @@ export function startVersionGuard(opts: VersionGuardOptions): VersionGuardHandle
 
   const checkNow = async (): Promise<GuardAction> => {
     if (disposed) return 'nothing';
-    const serverVersion = await fetchServerVersion();
-    if (disposed || serverVersion === '' || serverVersion === pageVersion) return 'nothing';
+    const serverInfo = await fetchServerVersionInfo();
+    if (disposed || !serverInfo) return 'nothing';
+    const serverCommit = serverInfo.commit?.trim() ?? '';
+    const compareWithCommit = pageCommit !== '' && serverCommit !== '';
+    const effectivePage = compareWithCommit ? `${pageVersion}+${pageCommit}` : pageVersion;
+    const effectiveServer = compareWithCommit ? `${serverInfo.version}+${serverCommit}` : serverInfo.version;
+    if (effectiveServer === '' || effectiveServer === effectivePage) return 'nothing';
     const action = guardAction(
-      pageVersion,
-      serverVersion,
+      effectivePage,
+      effectiveServer,
       lastLoggedVersion,
       !safeIsMatchActive(opts.isMatchActive),
       reloadScheduled,
     );
     if (action === 'nothing') return 'nothing';
-    if (action !== 'reload-on-idle') lastLoggedVersion = serverVersion;
-    const line = mismatchLine(pageVersion, serverVersion, action);
+    if (action !== 'reload-on-idle') lastLoggedVersion = effectiveServer;
+    const line = mismatchLine(effectivePage, effectiveServer, action);
     warn(`${LOG_PREFIX} ${line}`);
     try {
-      opts.onMismatch?.({ page_version: pageVersion, server_version: serverVersion, action }, line);
+      opts.onMismatch?.({ page_version: effectivePage, server_version: effectiveServer, action }, line);
     } catch {
       // Reporting errors must never stop reload recovery.
     }

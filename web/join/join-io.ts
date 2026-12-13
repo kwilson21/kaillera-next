@@ -13,6 +13,10 @@ export interface RoomLookup {
   readonly game_id: string | null;
   readonly romName: string | null;
   readonly closed: boolean;
+  readonly hostReturnDeadline?: number | null;
+  readonly serverTime?: number | null;
+  readonly returnDeadline?: number | null;
+  readonly slot?: number | null;
 }
 
 const optionalText = z.string().nullable().catch(null);
@@ -24,13 +28,24 @@ const RoomLookupSchema = z.object({
   game_id: optionalText,
   romName: optionalText,
   closed: z.boolean().catch(false),
+  hostReturnDeadline: z.number().nullable().optional(),
+  serverTime: z.number().nullable().optional(),
+  returnDeadline: z.number().nullable().optional(),
+  slot: z.number().nullable().optional(),
 });
 const CreatedRoomSchema = z.object({ roomId: z.string().min(1) });
 
 /** A room answer that fits, or null (treated as no answer by the caller). */
 export function parseRoomLookup(body: JsonValue): RoomLookup | null {
   const parsed = RoomLookupSchema.safeParse(body);
-  return parsed.success ? parsed.data : null;
+  if (!parsed.success) return null;
+  const { hostReturnDeadline: h, serverTime: s, returnDeadline: r, slot, ...rest } = parsed.data;
+  let out: RoomLookup = rest;
+  if (h !== undefined) out = { ...out, hostReturnDeadline: h };
+  if (s !== undefined) out = { ...out, serverTime: s };
+  if (r !== undefined) out = { ...out, returnDeadline: r };
+  if (slot !== undefined) out = { ...out, slot };
+  return out;
 }
 
 /** The new room's code from `POST /api/v2/rooms`, or null when the answer has none. */
@@ -59,9 +74,18 @@ export interface JoinEl<E> {
 }
 
 export interface JoinDocument<E extends JoinEl<E>> {
+  readonly hidden?: boolean | undefined;
   readonly activeElement?: { readonly tagName: string } | null;
   getElementById(id: string): E | null;
   createElement(tag: string): E;
+  addEventListener?(type: 'visibilitychange', listener: () => void): void;
+  removeEventListener?(type: 'visibilitychange', listener: () => void): void;
+}
+
+export interface JoinStorage {
+  readonly length?: number;
+  key?(index: number): string | null;
+  getItem(key: string): string | null;
 }
 
 export interface JoinResponse {
@@ -89,7 +113,11 @@ export interface JoinOptions {
   readonly navigate?: (url: string) => void;
   readonly deadlineMs?: number;
   readonly pollMs?: number;
+  readonly holdTickMs?: number;
   readonly pageTarget?: PageTarget | null;
+  readonly storage?: JoinStorage | null;
+  readonly now?: () => number;
+  readonly perfNow?: () => number;
 }
 
 export interface JoinHandle {
@@ -136,7 +164,7 @@ export async function requestJson(
 
 /** Every element the page drives; the mount refuses a page that lacks one. */
 export const IDS: readonly string[] = (
-  'inapp inapp-text inapp-copy inv-loading inv-main inv-kicker inv-title inv-facts inv-fullline ' +
+  'inapp inapp-text inapp-copy room-returns inv-loading inv-main inv-kicker inv-title inv-facts inv-fullline ' +
   'inv-stack inv-join inv-join-hint inv-watch inv-watch-hint inv-next inv-closed closed-title ' +
-  'closed-line open-own inv-unsupported unsup-copy'
+  'closed-line closed-timer open-own inv-unsupported unsup-copy'
 ).split(' ');

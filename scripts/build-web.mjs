@@ -114,11 +114,13 @@ for (const staticAsset of [
 }
 
 let assetVersion = '';
+let assetCommit = '';
 try {
   const parsed = JSON.parse(readFileSync(resolve(root, 'web/static/version.json'), 'utf8'));
   if (parsed && typeof parsed.version === 'string') assetVersion = parsed.version.replace(/[^0-9A-Za-z._-]/g, '');
+  if (parsed && typeof parsed.commit === 'string') assetCommit = parsed.commit.replace(/[^0-9A-Za-z._-]/g, '');
 } catch {
-  // Missing version.json: leave assetVersion empty.
+  // Missing version.json: leave assetVersion/assetCommit empty.
 }
 
 for (const [srcRel, dstRel] of [
@@ -146,7 +148,12 @@ for (const [srcRel, dstRel] of [
   if (existsSync(srcAbs)) {
     mkdirSync(resolve(dstAbs, '..'), { recursive: true });
     if (dstRel.endsWith('.html')) {
-      writeFileSync(dstAbs, readFileSync(srcAbs, 'utf8').replaceAll('__KN_ASSET_VERSION__', assetVersion));
+      writeFileSync(
+        dstAbs,
+        readFileSync(srcAbs, 'utf8')
+          .replaceAll('__KN_ASSET_VERSION__', assetVersion)
+          .replaceAll('__KN_ASSET_COMMIT__', assetCommit),
+      );
     } else {
       cpSync(srcAbs, dstAbs);
     }
