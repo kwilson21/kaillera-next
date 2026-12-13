@@ -171,6 +171,21 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
   if (typeof doc.addEventListener === 'function') {
     doc.addEventListener('fullscreenchange', onFullscreenChange);
   }
+  const infoOverlayEl = getEl(PLAY_IDS.infoOverlay);
+  const onInfoOverlayClick = (ev: Event): void => {
+    if (disposed) return;
+    const dumpBtn = getEl(PLAY_IDS.dumpLogsBtn);
+    if (
+      dumpBtn &&
+      (ev.target === dumpBtn ||
+        (typeof Node !== 'undefined' && ev.target instanceof Node && dumpBtn.contains?.(ev.target)))
+    )
+      return;
+    infoOverlayEl?.classList?.toggle?.('expanded');
+  };
+  if (infoOverlayEl && typeof infoOverlayEl.addEventListener === 'function') {
+    infoOverlayEl.addEventListener('click', onInfoOverlayClick);
+  }
 
   return {
     placeNotices,
@@ -240,6 +255,9 @@ export function createNoticesBinder(opts: NoticesBinderOptions): NoticesBinderHa
       disposed = true;
       if (typeof doc.removeEventListener === 'function') {
         doc.removeEventListener('fullscreenchange', onFullscreenChange);
+      }
+      if (infoOverlayEl && typeof infoOverlayEl.removeEventListener === 'function') {
+        infoOverlayEl.removeEventListener('click', onInfoOverlayClick);
       }
       clearNotices();
     },

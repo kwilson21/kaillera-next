@@ -618,6 +618,7 @@ test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-laye
     const cls = new Set<string>();
     return {
       hidden: false,
+      cls,
       classList: { toggle: (c: string, f?: boolean) => (f ? cls.add(c) : cls.delete(c), Boolean(f)) },
     };
   };
@@ -638,7 +639,7 @@ test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-laye
   const els = new Map([
     ['v2-room-btn', roomBtn],
     ['more-dropdown', more],
-    ...['overlay', 'game', 'game-loading', 'toolbar'].map((id) => [id, mk()] as const),
+    ...['overlay', 'game', 'game-loading', 'toolbar', 'toolbar-info'].map((id) => [id, mk()] as const),
   ]);
   // SAFETY: minimal test Document mock covers only getElementById.
   const doc = { getElementById: (id: string) => els.get(id) ?? null } satisfies object as Document;
@@ -665,8 +666,10 @@ test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-laye
   sb.dispatch({ type: 'CORE_READY' });
   sb.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
   assert.deepEqual([attrs.get('popover'), pops], ['manual', 1]);
+  sb.dispatch({ type: 'OPEN_OVERLAY', overlay: 'info-overlay' });
+  assert.equal(els.get('toolbar-info')?.cls.has('active'), true);
   sb.dispatch({ type: 'CLOSE_OVERLAY' });
-  assert.deepEqual([attrs.has('popover'), hides], [false, 1]);
+  assert.deepEqual([attrs.has('popover'), hides, els.get('toolbar-info')?.cls.has('active')], [false, 1, false]);
   shouldThrow = true;
   sb.dispatch({ type: 'TOGGLE_OVERLAY', overlay: 'more-dropdown' });
   assert.equal(attrs.has('popover'), false);

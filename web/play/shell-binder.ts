@@ -91,6 +91,7 @@ export interface ShellBinderOptions {
   readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
   readonly onHostControlsRender?: ((hostShown: boolean, mode: ShellMode, authoritative: boolean) => void) | undefined;
   readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
+  readonly onOverlayChange?: ((overlay: ShellOverlay) => void) | undefined;
   readonly onRemapOverlayClosed?: (() => void) | undefined;
   readonly onGestureAck?: (() => void) | undefined;
   readonly onGestureAudioUnlock?: (() => void) | undefined;
@@ -130,6 +131,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let lastScreen: PrimaryScreen | null = null;
   let lastInLobby: boolean | null = null;
   let lastDialog: ShellDialog | null = null;
+  let lastOverlay: ShellOverlay | null = null;
   let lastIngameRemapOpen = false;
   let inviteMenuOpen = false;
 
@@ -158,6 +160,12 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     if (activeDialog !== lastDialog) {
       lastDialog = activeDialog;
       opts.onDialogChange?.(activeDialog);
+    }
+    const curOverlay = state.screen === 'lobby' && previewPhase === 'playing' ? previewOverlay : state.activeOverlay;
+    doc.getElementById(PLAY_IDS.toolbarInfo)?.classList?.toggle?.('active', curOverlay === PLAY_IDS.infoOverlay);
+    if (curOverlay !== lastOverlay) {
+      lastOverlay = curOverlay;
+      opts.onOverlayChange?.(curOverlay);
     }
     opts.onHostControlsRender?.(
       Boolean(effectiveView.shown[PLAY_IDS.hostControls]),

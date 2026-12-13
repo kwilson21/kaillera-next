@@ -17,15 +17,20 @@ import {
   type LiveKitSdkOverride,
   type PendingControlChunkEntry,
 } from './livekit-control-chunks.ts';
-import type {
-  SfuConnectionState,
-  SfuDiagnostics,
-  SfuMediaSenderLike,
-  SfuMediaTrackLike,
-  SfuPublishedTrack,
-  SfuRemoteMediaEvent,
-  SfuSessionCredentials,
-  SfuTransportAdapter,
+import {
+  extractRtcStreamingStats,
+  readLiveKitRtcStats,
+  type RtcStatsReportView,
+  type SfuConnectionState,
+  type SfuDiagnostics,
+  type SfuMediaSenderLike,
+  type SfuMediaTrackLike,
+  type SfuPublishedTrack,
+  type SfuRemoteMediaEvent,
+  type SfuSessionCredentials,
+  type SfuTransportAdapter,
+  type StreamBitrateSample,
+  type StreamingHudStats,
 } from './sfu-adapter.ts';
 import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 
@@ -59,6 +64,7 @@ export interface LiveKitRoomLike {
   publishTrack?(track: SfuMediaTrackLike, opts?: { readonly name?: string }): Promise<SfuMediaSenderLike | null>;
   unpublishTrack?(track: SfuMediaTrackLike): Promise<void>;
   onTrackSubscribed?(handler: (track: SfuMediaTrackLike, participantIdentity: string) => void): () => void;
+  getRtcStatsReport?(): Promise<RtcStatsReportView | null>;
 }
 
 export interface LiveKitLoader {
@@ -168,6 +174,7 @@ export async function loadDefaultLiveKit(sdk?: LiveKitSdkOverride<RoomEvent>): P
           room.on(lk.RoomEvent.TrackSubscribed, listener);
           return () => void room.off(lk.RoomEvent.TrackSubscribed, listener);
         },
+        getRtcStatsReport: () => ('remoteParticipants' in room ? readLiveKitRtcStats(room) : Promise.resolve(null)),
       };
     },
   };
@@ -206,16 +213,15 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private controlInFlightBytes = 0;
   private mediaPubGen = 0;
   private publishingMedia = false;
+  private prevStreamSample: StreamBitrateSample | null = null;
   private readonly controlLowHandlers = new Set<() => void>();
   private readonly pendingControlChunks = new Map<string, PendingControlChunkEntry>();
 
   constructor(opts: LiveKitAdapterOptions) {
     this.localSlot = opts.localSlot;
     this.loadLiveKit = opts.loadLiveKit ?? loadDefaultLiveKit;
-    this.mediaTimeoutMs =
-      opts.mediaTimeoutMs !== undefined && Number.isFinite(opts.mediaTimeoutMs) && opts.mediaTimeoutMs > 0
-        ? opts.mediaTimeoutMs
-        : 10_000;
+    const t = opts.mediaTimeoutMs;
+    this.mediaTimeoutMs = t !== undefined && Number.isFinite(t) && t > 0 ? t : 10_000;
   }
 
   async connect(credentials: SfuSessionCredentials): Promise<void> {
@@ -239,29 +245,20 @@ export class LiveKitAdapter implements SfuTransportAdapter {
 
       this.unsubscribers = [
         room.onDataReceived((p, topic, pid) => this.handleDataReceived(p, topic, pid)),
-        room.onReconnecting(() => {
-          if (this.state !== 'closed') this.state = 'reconnecting';
-        }),
-        room.onReconnected(() => {
-          if (this.state !== 'closed') this.state = 'connected';
-        }),
-        room.onDisconnected(() => {
-          if (this.state !== 'closed') this.state = 'disconnected';
-        }),
+        room.onReconnecting(() => this.state !== 'closed' && (this.state = 'reconnecting')),
+        room.onReconnected(() => this.state !== 'closed' && (this.state = 'connected')),
+        room.onDisconnected(() => this.state !== 'closed' && (this.state = 'disconnected')),
       ];
       if (room.onTrackSubscribed) {
         this.unsubscribers.push(
-          room.onTrackSubscribed((track, identity) => {
-            if (this.connectGeneration === gen) emitLiveKitSubscribedTrack(this.remoteMediaHandlers, track, identity);
+          room.onTrackSubscribed((track, id) => {
+            if (this.connectGeneration === gen) emitLiveKitSubscribedTrack(this.remoteMediaHandlers, track, id);
           }),
         );
       }
 
       await room.connect(credentials.endpointUrl, credentials.token);
-      if (this.connectGeneration !== gen) {
-        this.teardownRoom();
-        return;
-      }
+      if (this.connectGeneration !== gen) return this.teardownRoom();
       this.state = 'connected';
     } catch (err) {
       if (this.connectGeneration === gen) {
@@ -280,33 +277,24 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     this.remoteMediaHandlers.clear();
     this.state = 'closed';
   }
-
-  /** Bytes of reliable control data handed to LiveKit whose `publishData` has not settled yet. */
   getControlBufferedAmount(): number {
     return this.controlInFlightBytes;
   }
-
-  /** Fires whenever in-flight control bytes settle at or below the low-water mark (`DEFAULT_LOW_WATER_BYTES`). */
   onControlBufferLow(handler: () => void): () => void {
     return (this.controlLowHandlers.add(handler), () => void this.controlLowHandlers.delete(handler));
   }
-
   getState(): SfuConnectionState {
     return this.state;
   }
-
   getActivePath(): TransportPath {
     return 'sfu';
   }
-
   getRttMs(remoteSlot: number): number {
     return this.rttBySlot.get(remoteSlot) ?? 40;
   }
-
   getMeasuredRttMs(remoteSlot: number): number | null {
     return this.rttBySlot.get(remoteSlot) ?? null;
   }
-
   updateRttMs(remoteSlot: number, rttMs: number): void {
     if (Number.isFinite(rttMs) && rttMs >= 0) this.rttBySlot.set(remoteSlot, rttMs);
   }
@@ -361,7 +349,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       .finally(() => {
         this.controlInFlightBytes = Math.max(0, this.controlInFlightBytes - size);
         if (this.controlInFlightBytes > DEFAULT_LOW_WATER_BYTES) return;
-        for (const h of [...this.controlLowHandlers]) h();
+        for (const h of Array.from(this.controlLowHandlers)) h();
       });
   }
 
@@ -371,10 +359,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
     return (this.controlHandlers.add(handler), () => void this.controlHandlers.delete(handler));
   }
-
-  switchPath(_path: TransportPath): void {
-    // Concrete SFU adapter always routes via SFU; DualPathTransport manages switching.
-  }
+  switchPath(_path: TransportPath): void {}
 
   async publishMediaTracks(tracks: readonly SfuMediaTrackLike[]): Promise<readonly SfuPublishedTrack[]> {
     if (!this.room || this.state !== 'connected') throw new Error('LiveKitAdapter is not connected');
@@ -402,46 +387,49 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     return unpublishLiveKitMediaList(room, tracks, this.mediaTimeoutMs, () => this.connectGeneration !== gen);
   }
 
-  async subscribeRemoteMedia(
-    _publisherSessionId: string,
-    _publisherSlot: number,
-    _trackNames: readonly string[],
-  ): Promise<boolean> {
+  async subscribeRemoteMedia(_pub: string, _slot: number, _tracks: readonly string[]): Promise<boolean> {
     return this.room !== null && this.state === 'connected';
   }
-
   onRemoteMedia(handler: (event: SfuRemoteMediaEvent) => void): () => void {
-    this.remoteMediaHandlers.add(handler);
-    return () => void this.remoteMediaHandlers.delete(handler);
+    return (this.remoteMediaHandlers.add(handler), () => void this.remoteMediaHandlers.delete(handler));
   }
-
+  async getStreamStats(): Promise<StreamingHudStats | null> {
+    if (!this.room || this.state !== 'connected' || !this.room.getRtcStatsReport) return null;
+    try {
+      const parsed = extractRtcStreamingStats(await this.room.getRtcStatsReport(), this.prevStreamSample);
+      if (!parsed) return null;
+      this.prevStreamSample = parsed.nextSample;
+      return parsed.stats;
+    } catch {
+      return null;
+    }
+  }
   close(): void {
     this.disconnect();
   }
-
   getDiagnostics(): SfuDiagnostics {
-    const channelsOpen = this.room !== null && this.state === 'connected';
+    const open = this.room !== null && this.state === 'connected';
     return {
       provider: this.provider,
       state: this.state,
       sessionId: this.sessionId,
-      inputsChannelOpen: channelsOpen,
-      controlChannelOpen: channelsOpen,
+      inputsChannelOpen: open,
+      controlChannelOpen: open,
       bytesSent: this.bytesSent,
       bytesReceived: this.bytesReceived,
     };
   }
-
   private teardownRoom(): void {
-    [this.mediaPubGen, this.publishingMedia, this.identityPrefix] = [this.mediaPubGen + 1, false, null];
+    [this.mediaPubGen, this.publishingMedia, this.identityPrefix, this.prevStreamSample] = [
+      this.mediaPubGen + 1,
+      false,
+      null,
+      null,
+    ];
     const staleTracks = [...this.publishedTracks];
     this.publishedTracks.length = 0;
     this.pendingControlChunks.clear();
-    const unsubs = this.unsubscribers;
-    this.unsubscribers = [];
-    for (const unsub of unsubs) {
-      unsub();
-    }
+    for (const unsub of this.unsubscribers.splice(0)) unsub();
     const activeRoom = this.room;
     this.room = null;
     if (activeRoom) {
@@ -451,9 +439,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
           if (cur) void activeRoom.unpublishTrack(cur).catch(() => {});
         }
       }
-      void activeRoom.disconnect().catch(() => {
-        // Ignore errors from closing an already disconnected room.
-      });
+      void activeRoom.disconnect().catch(() => {});
     }
   }
 

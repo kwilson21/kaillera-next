@@ -33,10 +33,20 @@ export interface InfoHudPeer {
   readonly rttMs: number | null;
 }
 
+export type InfoHudInputType = 'Gamepad' | 'Keyboard' | 'Touch';
+
 export interface InfoHudStats {
   readonly fps: number | null;
   readonly frame: number | null;
   readonly rollbacks: number | null;
+  readonly predictions?: number | null | undefined;
+  readonly resyncCount?: number | null | undefined;
+  readonly codec?: string | null | undefined;
+  readonly resolution?: string | null | undefined;
+  readonly bitrateMbps?: number | null | undefined;
+  readonly jitterMs?: number | null | undefined;
+  readonly lossPct?: number | null | undefined;
+  readonly pingMs?: number | null | undefined;
 }
 
 export interface InfoHudInput extends InfoHudStats {
@@ -44,6 +54,9 @@ export interface InfoHudInput extends InfoHudStats {
   readonly mode: string;
   readonly delay: number;
   readonly peers: readonly InfoHudPeer[];
+  readonly inputType?: InfoHudInputType | undefined;
+  readonly playerCount?: number | undefined;
+  readonly resyncEnabled?: boolean | undefined;
 }
 
 export interface InfoHudView {
@@ -140,12 +153,60 @@ export function formatInfoHud(input: InfoHudInput | null): InfoHudView {
       : input.mode === 'streaming'
         ? 'Streaming'
         : 'Rollback';
-  const peersLines: string[] = [];
-  for (const peer of input.peers)
-    peersLines.push(`P${peer.slot + 1}: ${peer.rttMs === null ? '--' : `${peer.rttMs}ms`}`);
+  const header = input.inputType
+    ? `${input.roomId} | ${modeLabel} | ${input.inputType}`
+    : `${input.roomId} | ${modeLabel}`;
+  const hasExtended =
+    input.inputType !== undefined ||
+    input.playerCount !== undefined ||
+    input.predictions !== undefined ||
+    input.resyncCount !== undefined ||
+    input.resyncEnabled !== undefined ||
+    input.pingMs !== undefined ||
+    input.codec !== undefined ||
+    input.resolution !== undefined ||
+    input.bitrateMbps !== undefined ||
+    input.jitterMs !== undefined ||
+    input.lossPct !== undefined;
+  if (!hasExtended) {
+    const peersLines: string[] = [];
+    for (const peer of input.peers)
+      peersLines.push(`P${peer.slot + 1}: ${peer.rttMs === null ? '--' : `${peer.rttMs}ms`}`);
+    return {
+      header,
+      stats: `FPS: ${input.fps ?? '--'} | Frame: ${input.frame ?? '--'} | Delay: ${input.delay}f | Rollbacks: ${input.rollbacks ?? '--'}`,
+      peersLines,
+    };
+  }
+  const peerRtts = input.peers.map((p) => p.rttMs).filter((v): v is number => v !== null);
+  const pingVal = input.pingMs !== undefined ? input.pingMs : peerRtts.length > 0 ? Math.max(...peerRtts) : null;
+  const pingStr = pingVal === null ? '--' : `${Math.round(pingVal)}ms`;
+  const players = input.playerCount ?? (input.peers.length > 0 ? input.peers.length + 1 : 1);
+  const fpsStr = input.fps ?? '--';
+  const frameStr = input.frame ?? '--';
+  if (modeLabel === 'Streaming') {
+    const bw = input.bitrateMbps != null ? `${input.bitrateMbps.toFixed(1)}Mbps` : '--';
+    const jit = input.jitterMs != null ? `${Math.round(input.jitterMs)}ms` : '--';
+    const loss = input.lossPct != null ? `${input.lossPct.toFixed(1)}%` : '--';
+    return {
+      header,
+      stats: `FPS: ${fpsStr} | Ping: ${pingStr} | Codec: ${input.codec ?? '--'} | Res: ${input.resolution ?? '--'} | Players: ${players}`,
+      peersLines: [`BW: ${bw}`, `Jitter: ${jit}`, `Loss: ${loss}`],
+    };
+  }
+  const peersLines = input.peers.map((p) => `P${p.slot + 1}: ${p.rttMs === null ? '--' : `${p.rttMs}ms`}`);
+  if (modeLabel === 'Classic') {
+    return {
+      header,
+      stats: `FPS: ${fpsStr} | Ping: ${pingStr} | Frame: ${frameStr} | Delay: ${input.delay}f | Players: ${players}`,
+      peersLines,
+    };
+  }
+  const resyncSuffix =
+    input.resyncEnabled !== false && input.resyncCount != null ? ` | Resyncs: ${input.resyncCount}` : '';
   return {
-    header: `${input.roomId} | ${modeLabel}`,
-    stats: `FPS: ${input.fps ?? '--'} | Frame: ${input.frame ?? '--'} | Delay: ${input.delay}f | Rollbacks: ${input.rollbacks ?? '--'}`,
+    header,
+    stats: `FPS: ${fpsStr} | Ping: ${pingStr} | Frame: ${frameStr} | Delay: ${input.delay}f (feels 0f) | Players: ${players} | Rollback: ${input.rollbacks ?? '--'}/${input.predictions ?? '--'}${resyncSuffix}`,
     peersLines,
   };
 }

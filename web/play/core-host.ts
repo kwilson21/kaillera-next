@@ -422,6 +422,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       return;
     }
     if (this.stopping) return;
+    if (msg.kind === 'checkpoint-snapshot-exported') return;
     if ('requestId' in msg) {
       this.pendingRpcs.get(msg.requestId)?.settle(msg);
       return;
