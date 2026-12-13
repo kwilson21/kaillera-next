@@ -64,7 +64,7 @@ export class RoomDomain {
   ownerDisconnectedAtMs: number | null = null;
 
   readonly seats: SeatRecord[];
-  readonly spectators = new Map<string, { pid: string; connectionId: string }>();
+  readonly spectators = new Map<string, { pid: string; name: string | null; connectionId: string }>();
   readonly activeSeals = new Map<number, SealCollection>();
   private readonly resultVotes = new Map<number, number | null>();
   private readonly endedAttemptIds = new Set<number>();
@@ -193,7 +193,7 @@ export class RoomDomain {
 
   claimSlot(
     pid: string,
-    cleanName: string,
+    cleanName: string | null,
     slot: number,
     connectionId: string,
     sfuOnlyPreferred: boolean,
@@ -207,8 +207,8 @@ export class RoomDomain {
   }
 
   /** Join or reconnect a spectator enforcing the hard 16-spectator capacity limit. */
-  joinSpectator(pid: string, connectionId: string, nowMs: number): JoinSpectatorResult {
-    return joinLobbySpectator(this, pid, connectionId, nowMs);
+  joinSpectator(pid: string, connectionId: string, nowMs: number, name: string | null = null): JoinSpectatorResult {
+    return joinLobbySpectator(this, pid, connectionId, nowMs, name);
   }
 
   /** Validate stateless reconnectToken claims `(pid, seatGeneration, attemptId)` (D5, D17). */
@@ -475,6 +475,7 @@ export class RoomDomain {
       seats: seatViews,
       sfuProvider: this.sfuProvider ?? 'cloudflare-realtime',
       spectatorCount: this.spectators.size,
+      spectators: Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name })),
       state: this.state,
     };
     if (this.attemptSlots !== null) view.attemptSlots = [...this.attemptSlots];

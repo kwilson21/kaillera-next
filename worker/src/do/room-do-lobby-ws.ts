@@ -85,10 +85,11 @@ export async function handleJoinWsMessage(
   ctx.setPlayerProfile(msg.pid, cleanName, msg.sfuOnlyPreferred);
 
   if (msg.role === 'spectator') {
-    const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs);
+    const specName = sanitizeUserText(msg.name ?? '', 24) || null;
+    const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs, specName);
     if (!specJoin.ok)
       return wsErr(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
-    ctx.setAttachment(specAtt(connectionId, msg.pid, cleanName, msg.sfuOnlyPreferred));
+    ctx.setAttachment(specAtt(connectionId, msg.pid, specName ?? undefined, msg.sfuOnlyPreferred));
     await ctx.commitAndPublish(nowMs, false);
     return buildJoinedOutcome(ctx.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null);
   }
@@ -118,12 +119,15 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
   }
 
   if (msg.type === 'set-name') {
-    if (!seated || att.slot === null) return wsErr('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
     const cleanName = sanitizeUserText(msg.name, 24);
     if (!cleanName) return wsErr('BAD_MESSAGE', 'Player name cannot be empty', wakeBroadcasts);
     const res = room.setPlayerName(att.pid, cleanName, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'SET_NAME_REJECTED', res.reason ?? 'Set name rejected', wakeBroadcasts);
-    const sfuOnlyPreferred = room.seats[att.slot]?.sfuOnlyPreferred ?? false;
+    const sfuOnlyPreferred =
+      (att.slot !== null ? room.seats[att.slot]?.sfuOnlyPreferred : undefined) ??
+      ctx.getPlayerProfile(att.pid)?.sfuOnlyPreferred ??
+      att.sfuOnlyPreferred ??
+      false;
     ctx.setPlayerProfile(att.pid, cleanName, sfuOnlyPreferred);
     ctx.setAttachment({ ...att, playerName: cleanName, sfuOnlyPreferred });
     return commitView(ctx);
@@ -142,8 +146,16 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     }
     const profile = ctx.getPlayerProfile(att.pid);
     const cur = seated && att.slot !== null ? room.seats[att.slot] : undefined;
-    const sfu = cur ? cur.sfuOnlyPreferred : (profile?.sfuOnlyPreferred ?? false);
-    const res = room.claimSlot(att.pid, cur?.name ?? profile?.name ?? 'Player', msg.slot, connectionId, sfu, nowMs);
+    const specName = !cur ? (room.spectators.get(att.pid)?.name ?? null) : null;
+    const sfu = cur ? cur.sfuOnlyPreferred : (profile?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false);
+    const res = room.claimSlot(
+      att.pid,
+      cur?.name ?? specName ?? profile?.name ?? 'Player',
+      msg.slot,
+      connectionId,
+      sfu,
+      nowMs,
+    );
     if (!res.ok || !res.seat) return wsErr(res.code ?? 'CLAIM_SLOT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
     if (!res.changed) return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
     ctx.pruneSfu();

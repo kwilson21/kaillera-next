@@ -85,14 +85,19 @@ export function bindRosterDom(opts: RosterBinderOptions): RosterBinderHandle {
 
         const claimBtn = slotEl.querySelector('.claim-slot-btn');
         if (isVisibilityEl(claimBtn)) {
-          setShown(claimBtn, Boolean(onClaimSlot) && !slotView.occupied);
+          setShown(claimBtn, Boolean(onClaimSlot) && (input.canClaim ?? true) && !slotView.occupied);
         }
       }
 
       if (spectatorList) {
-        const line = formatSpectatorLine(view.spectators);
+        const line =
+          view.spectators.length > 0
+            ? formatSpectatorLine(view.spectators)
+            : view.spectatorCount > 0
+              ? `Watching: ${view.spectatorCount}`
+              : '';
         spectatorList.textContent = line;
-        setShown(spectatorList, view.spectatorCount > 0);
+        setShown(spectatorList, view.spectators.length > 0 || view.spectatorCount > 0);
       }
 
       return view;

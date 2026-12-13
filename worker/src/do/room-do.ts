@@ -154,8 +154,10 @@ export class RoomDOController {
       const seat = this.room.seats[att.slot];
       if (seat && seat.pid === att.pid && seat.seatGeneration === att.seatGeneration && seat.connected)
         seat.connectionId = att.connectionId;
-    } else if (att.role === 'spectator' && att.pid)
-      this.room.spectators.set(att.pid, { pid: att.pid, connectionId: att.connectionId });
+    } else if (att.role === 'spectator' && att.pid) {
+      const name = sanitizeUserText(att.playerName ?? '', 24) || this.room.spectators.get(att.pid)?.name || null;
+      this.room.spectators.set(att.pid, { pid: att.pid, name, connectionId: att.connectionId });
+    }
   }
 
   async allocateRoom(input: AllocateRoomInput): Promise<RoomView> {

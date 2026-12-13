@@ -74,32 +74,28 @@
         <div class="card-section">
           <div id="player-list" role="list" aria-label="Players">
             <div class="player-slot" data-slot="0" role="listitem" aria-label="Player 1 slot">
-              <span class="slot-num" aria-hidden="true">P1</span>
-              <span class="name empty">Open</span>
+              <span class="slot-num" aria-hidden="true">P1</span><span class="name empty">Open</span>
               <span class="rom-status" role="status" aria-live="polite"></span>
               <button class="claim-slot-btn" data-slot="0" type="button" hidden>Join &middot; needs your ROM</button>
               <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
               <span class="device" role="img" aria-label="Device type" title="Device"></span>
             </div>
             <div class="player-slot" data-slot="1" role="listitem" aria-label="Player 2 slot">
-              <span class="slot-num" aria-hidden="true">P2</span>
-              <span class="name empty">Open</span>
+              <span class="slot-num" aria-hidden="true">P2</span><span class="name empty">Open</span>
               <span class="rom-status" role="status" aria-live="polite"></span>
               <button class="claim-slot-btn" data-slot="1" type="button" hidden>Join &middot; needs your ROM</button>
               <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
               <span class="device" role="img" aria-label="Device type" title="Device"></span>
             </div>
             <div class="player-slot" data-slot="2" role="listitem" aria-label="Player 3 slot">
-              <span class="slot-num" aria-hidden="true">P3</span>
-              <span class="name empty">Open</span>
+              <span class="slot-num" aria-hidden="true">P3</span><span class="name empty">Open</span>
               <span class="rom-status" role="status" aria-live="polite"></span>
               <button class="claim-slot-btn" data-slot="2" type="button" hidden>Join &middot; needs your ROM</button>
               <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
               <span class="device" role="img" aria-label="Device type" title="Device"></span>
             </div>
             <div class="player-slot" data-slot="3" role="listitem" aria-label="Player 4 slot">
-              <span class="slot-num" aria-hidden="true">P4</span>
-              <span class="name empty">Open</span>
+              <span class="slot-num" aria-hidden="true">P4</span><span class="name empty">Open</span>
               <span class="rom-status" role="status" aria-live="polite"></span>
               <button class="claim-slot-btn" data-slot="3" type="button" hidden>Join &middot; needs your ROM</button>
               <span class="gamepad" role="img" aria-label="Input type" title="Input method"></span>
@@ -214,9 +210,9 @@
             <summary>Advanced <span class="summary-status"></span></summary>
             <div id="rollback-options">
               <div class="host-options-row">
-                <label for="opt-resync">Resync:</label>
+                <label for="opt-resync">Desync prompt:</label>
                 <select id="opt-resync">
-                  <option value="auto" selected>Auto (default)</option>
+                  <option value="auto" selected>On desync (manual resync)</option>
                   <option value="manual">Manual</option>
                   <option value="off">Off</option>
                 </select>
@@ -268,6 +264,9 @@
         <div class="card-section" id="player-controls" hidden>
           <details class="advanced-options">
             <summary>Advanced <span class="summary-status"></span></summary>
+            <p class="opt-hint" id="v2-guest-advanced-info">
+              Match mode &amp; frame delay are configured by the host; rollback prediction is controlled above.
+            </p>
           </details>
         </div>
         <p id="guest-status" hidden>Waiting for players...</p>

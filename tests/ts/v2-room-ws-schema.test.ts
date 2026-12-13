@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { before, describe, it, mock } from 'node:test';
 import { z } from 'zod';
 import { DISCONNECT_GRACE_S, SEAL_REPORT_DEADLINE_S, WIRE_VERSION } from '../../shared/constants.ts';
 import type { ControlRtcSignal } from '../../shared/protocol/control-schemas.ts';
-import { ClientWsMessageSchema, type ClientWsMessage, type RoomView } from '../../shared/protocol/room-schemas.ts';
+import {
+  ClientWsMessageSchema,
+  RoomViewSchema,
+  type ClientWsMessage,
+  type RoomView,
+} from '../../shared/protocol/room-schemas.ts';
 import {
   RoomWsClient,
   ServerWsMessageSchema,
@@ -58,6 +64,7 @@ function joinMsg(
   name: string,
   role: 'player' | 'spectator',
   reconnectToken: string | null,
+  sfuOnlyPreferred = false,
 ): ClientWsMessage {
   const msg: JoinMessage = {
     type: 'join',
@@ -65,7 +72,7 @@ function joinMsg(
     pid,
     name,
     role,
-    sfuOnlyPreferred: false,
+    sfuOnlyPreferred,
     capabilities: [],
   };
   if (reconnectToken !== null) msg.reconnectToken = reconnectToken;
@@ -768,5 +775,112 @@ describe('RoomWsClient accepts every message the real RoomDO sends (server -> cl
     assert.equal(ok({ type: 'update-room-settings', listed: false, romSharing: true }), true);
     const bad = ok({ type: 'rom-ready', ready: true, size: -1 }) || ok({ type: 'set-name', name: '' });
     assert.equal(bad || ok({ type: 'update-room-settings', extra: 1 }) || ok({ type: 'release-slot', slot: 0 }), false);
+  });
+
+  it('tracks spectator names through join (<=24 chars), set-name across DO hibernation wake, release-slot, and claim-slot', async () => {
+    const db = new DatabaseSync(':memory:');
+    const sql = {
+      exec(stmt: string, ...binds: Array<string | number | null | Uint8Array>) {
+        const p = db.prepare(stmt);
+        if (!/^\s*(SELECT|PRAGMA)/i.test(stmt)) return (p.run(...binds), { toArray: () => [] });
+        return {
+          toArray: () =>
+            p
+              .all(...binds)
+              .map((r) =>
+                Object.fromEntries(
+                  Object.entries(r).flatMap(([k, v]): [string, string | number | null | Uint8Array][] =>
+                    typeof v === 'bigint' ? [] : [[k, v]],
+                  ),
+                ),
+              ),
+        };
+      },
+    };
+    const sockets: MockSocket[] = [];
+    const state: RoomDurableObjectStateLike = {
+      storage: { sql },
+      blockConcurrencyWhile: async <T>(cb: () => Promise<T>) => cb(),
+      acceptWebSocket: () => {},
+      getWebSockets: () => sockets,
+    };
+    const env = { TOKEN_SIGNING_SECRET: SIGNING_SECRET };
+    const do1 = new RoomDO(state, env);
+    const res = await do1.fetch(
+      new Request('https://room.internal/allocate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId: 'SPEC1',
+          roomName: 'Spec Room',
+          mode: 'rollback',
+          listed: true,
+          hasPassword: false,
+          captureAllowed: false,
+        }),
+      }),
+    );
+    assert.equal(res.status, 201);
+    const mkSock = (): MockSocket => {
+      const s: MockSocket = {
+        sent: [],
+        attachment: null,
+        send: (d: string) => void s.sent.push(d),
+        close: () => {},
+        serializeAttachment: (a) => void (s.attachment = a),
+        deserializeAttachment: () => s.attachment,
+      };
+      sockets.push(s);
+      return s;
+    };
+    const send = async (sock: MockSocket, msg: ClientWsMessage, target = do1): Promise<ServerWsMessage | null> => {
+      const i = sock.sent.length;
+      await target.webSocketMessage(sock, JSON.stringify(msg));
+      return parseServerWsMessage(sock.sent[i]!);
+    };
+    const [sHost, sSpec, sSpec2, sGuest] = [mkSock(), mkSock(), mkSock(), mkSock()];
+    pick(await send(sHost, joinMsg('p-host', 'Host', 'player', null)), 'joined');
+
+    // Join as spectator with control/bidi chars and 24-char name -> sanitized/truncated <=24 chars in room-view.spectators.
+    const j1 = pick(await send(sSpec, joinMsg('sp-1', ` \u202e${'S'.repeat(20)}\u0007 `, 'spectator', null)), 'joined');
+    const j2 = pick(await send(sSpec2, joinMsg('sp-2', 'Z'.repeat(24), 'spectator', null)), 'joined');
+    assert.deepEqual(j1.view.spectators, [{ pid: 'sp-1', name: 'S'.repeat(20) }]);
+    assert.deepEqual(j2.view.spectators, [
+      { pid: 'sp-1', name: 'S'.repeat(20) },
+      { pid: 'sp-2', name: 'Z'.repeat(24) },
+    ]);
+    assert.ok((j2.view.spectators ?? []).every((s) => (s.name?.length ?? 0) <= 24));
+
+    // Spectator set-name updates room-view.spectators and survives DO wake / hibernation restore.
+    const vRename = pick(await send(sSpec, { type: 'set-name', name: 'EagleEye' }), 'room-view').view;
+    assert.deepEqual(vRename.spectators?.[0], { pid: 'sp-1', name: 'EagleEye' });
+    const do2 = new RoomDO(state, env);
+    const wakeRes = await do2.fetch(new Request('https://room.internal/view'));
+    const wakeView = RoomViewSchema.parse(await wakeRes.json());
+    assert.deepEqual(wakeView.spectators?.[0], { pid: 'sp-1', name: 'EagleEye' });
+
+    // release-slot preserves player name into spectators; claim-slot carries spectator name into seat.
+    await send(sGuest, joinMsg('p-guest', 'FoxMain', 'player', null), do2);
+    const vRel = pick(await send(sGuest, { type: 'release-slot' }, do2), 'room-view').view;
+    assert.equal(
+      vRel.spectators?.some((s) => s.pid === 'p-guest' && s.name === 'FoxMain'),
+      true,
+    );
+    const jSpecClaim = pick(await send(sSpec, { type: 'claim-slot', slot: 2 }, do2), 'joined');
+    assert.equal(jSpecClaim.view.seats[2]?.name, 'EagleEye');
+    assert.equal(
+      jSpecClaim.view.spectators?.some((s) => s.pid === 'sp-1'),
+      false,
+    );
+    const jGuestReclaim = pick(await send(sGuest, { type: 'claim-slot', slot: 1 }, do2), 'joined');
+    assert.equal(jGuestReclaim.view.seats[1]?.name, 'FoxMain');
+
+    // Whitespace-only spectator with sfuOnlyPreferred: true keeps sfuOnlyPreferred on claim-slot after DO wake.
+    const sWs = mkSock();
+    pick(await send(sWs, joinMsg('sp-ws', '   ', 'spectator', null, true), do2), 'joined');
+    const do3 = new RoomDO(state, env);
+    const jWsClaim = pick(await send(sWs, { type: 'claim-slot', slot: 3 }, do3), 'joined');
+    assert.equal(jWsClaim.view.seats[3]?.sfuOnlyPreferred, true);
+    db.close();
   });
 });

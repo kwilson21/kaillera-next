@@ -177,6 +177,8 @@ test('roster-binder renders all 4 slots (0..3) and spectator line via setShown',
   assert.equal(claimed, 2);
   assert.equal(byId.get(PLAY_IDS.spectatorList)?.hidden, false);
   assert.equal(byId.get(PLAY_IDS.spectatorList)?.textContent, 'Watching: Watcher');
+  roster.render({ ownerId: 'p0', selfId: 'p0', players: [], spectators: [], canClaim: false });
+  assert.equal(slot2?.querySelector('.claim-slot-btn')?.hidden, true);
   roster.dispose();
 });
 
@@ -282,13 +284,20 @@ test('site-meta-binder aborts stalled fetches after fetchTimeoutMs and index.ts 
 
   const indexSrc = readFileSync(new URL('../../web/play/index.ts', import.meta.url), 'utf8');
   const elemIdx = indexSrc.indexOf('if (!elements) return null;');
-  const mountIdx = indexSrc.indexOf(
-    'mountSlice3Binders({ doc, fetchImpl: opts.fetchImpl, initialName: launch.name, shareUrl',
-  );
+  const prepIdx = indexSrc.indexOf('const s3 = s3b.prepSlice3(doc, origin, launch, opts, () => wsClientRef);');
+  const mountIdx = indexSrc.indexOf('s3b.mountSlice3Binders(s3.options)');
   const gateIdx = indexSrc.indexOf('if (!slice3Binders.support.verdict.supported)');
   const sabIdx = indexSrc.indexOf('createInputSab()');
-  assert.ok(elemIdx >= 0 && mountIdx > elemIdx && gateIdx > mountIdx && sabIdx > gateIdx, 'pre-SAB');
+  assert.ok(
+    elemIdx >= 0 && prepIdx > elemIdx && mountIdx > prepIdx && gateIdx > mountIdx && sabIdx > gateIdx,
+    'pre-SAB',
+  );
   assert.equal(indexSrc.includes("typeof SharedArrayBuffer === 'undefined'"), false);
   assert.ok(indexSrc.includes('compatSupported: slice3Binders.support.verdict.supported'));
   assert.ok(indexSrc.includes('slice3Binders.siteMeta.loadVersion()') && indexSrc.includes('slice3Binders.dispose()'));
+  assert.ok(
+    indexSrc.includes(
+      "s3b.syncRoomRoster(slice3Binders.roster, view, activePid, view.state === 'lobby' && isSpectator() && !watchOnly)",
+    ),
+  );
 });
