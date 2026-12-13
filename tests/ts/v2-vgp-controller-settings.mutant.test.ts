@@ -12,7 +12,7 @@ import * as T3 from '../../web/ui/virtual-gamepad/vgp-stick.ts';
 import * as T1 from '../../web/ui/virtual-gamepad/vgp-touch.ts';
 import * as T2 from '../../web/ui/virtual-gamepad/vgp-view.ts';
 
-const tmp = mkdtempSync(join(tmpdir(), 'kn-pr1b-'));
+const tmp = mkdtempSync(join(tmpdir(), 'kn-vgp-ctrl-'));
 let [seq, noop, yes, empty] = [0, () => {}, () => true, () => []];
 const cl = { add: noop, remove: noop, toggle: () => false, contains: () => false };
 const c0 = { canEmit: yes, onContactStart: noop, onContactMove: noop, hasActiveContact: yes };
@@ -50,7 +50,7 @@ async function mut<T>(_r: T, rel: string, a: string, b: string): Promise<T> {
   await build({ ...bo, stdin: { contents, resolveDir: dirname(abs), loader: 'ts' }, outfile });
   return import(pathToFileURL(outfile).href);
 }
-test('PR 1B K4 negative-control mutants fail RED (#729, #731, stick, controller-settings)', async () => {
+test('K4 VGP & controller settings mutants fail RED (#729, #731, stick deadzone, settings panel)', async () => {
   const prev = [globalThis.addEventListener, globalThis.removeEventListener] as const;
   globalThis.addEventListener = globalThis.removeEventListener = noop;
   try {

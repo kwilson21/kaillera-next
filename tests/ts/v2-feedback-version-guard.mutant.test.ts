@@ -51,8 +51,8 @@ const r0 = '{"status":"lobby","player_count":0,"max_players":4,"hostReturnDeadli
 const j0 = '{"invite":{"code":"RM1","spectate":false,"sfu":null},"supported":true,"lookupFailed":false}';
 const ckJm = (m: typeof JM) => m.evaluateJoinState({ ...JSON.parse(j0), room: JSON.parse(r0) }).kind === 'holding';
 
-test('K4 PR5B mutants fail RED: feedback context/retention, version-guard commit, join holding', async () => {
-  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr5b-`);
+test('K4 feedback & version-guard mutants fail RED: feedback context/retention, version-guard commit, and join holding', async () => {
+  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-feedback-vg-`);
   try {
     const [p1, p2] = ['worker/src/http/site-routes.ts', 'worker/src/http/d1-feedback-stats.ts'];
     const [p3, p4] = ['web/site/version-guard.ts', 'web/join/join-model.ts'];

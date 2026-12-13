@@ -22,7 +22,7 @@ const mkDoc = <T extends object>(f: T) => Object.assign(Object.create(null) sati
 const g0 = { addEventListener: noop, removeEventListener: noop, RTCPeerConnection: noop, crossOriginIsolated: true };
 const Off = new Proxy(Object, { construct: () => ({ getContext: () => ({}) }) });
 const loc = { search: '?room=M1&pid=p1&solo=1', protocol: 'https:', host: 't', origin: 'https://t' };
-test('K4 PR2A-2 mutants fail RED: leave navigate and #toolbar-end', async () => {
+test('K4 Play leave/end mutants fail RED: leave navigation and #toolbar-end button', async () => {
   const checkLeave = async (mod: typeof import('../../web/play/index.ts')) => {
     const nav: string[] = [];
     const byId = new Map<string, EventTarget>(Object.values(PLAY_IDS).map((id) => [idSelector(id), mk()]));

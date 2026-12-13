@@ -25,7 +25,7 @@ const view = RoomViewSchema.parse(
   ),
 );
 
-test('K4 PR2B mutants fail RED: invite /join route, streaming romSharing & peer romReady, and zip-bomb cap', async () => {
+test('K4 invite & ROM sharing mutants fail RED: invite /join route, streaming romSharing, peer romReady, and zip-bomb cap', async () => {
   const ci = await import('../../web/play/invite-url.ts');
   const mi = await mut<typeof ci>('web/play/invite-url.ts', /new URL\('\/join'/, "new URL('/play/play-v2.html'");
   assert.ok(ci.buildInviteUrl({ origin: 'https://t.test', roomCode: 'RM1' }).includes('/join?room=RM1'));

@@ -45,8 +45,8 @@ const c2 = async (m: typeof TR, cl = 0, slots: number[] = []) => {
   return (pt.dispose(), tp.close(), slots.join() === '1,0' && cl === 2);
 };
 const c3 = (m: typeof IS) => new Promise((r) => r(!new m.InputSabReader(null).consumeForward().buttons)).catch(() => 0);
-test('K4 PR4B-2a mutants fail RED: 4B2a-M1 release-slot, 4B2a-M2 SFU role-reconnect, 4B2a-M3 null-SAB', async () => {
-  const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr4b2a-`);
+test('K4 spectator SFU reconnect mutants fail RED: release-slot, SFU role-reconnect, and null-SAB watch mode', async () => {
+  const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-spec-sfu-`);
   try {
     const r1 = "(([this.currentRole, this.reconnectToken] = ['spectator', null]), this.send({ type: 'release-slot' }))";
     const m1 = await mu<typeof RW>(t, 'transport/room-ws-client.ts', "this.send({ type: 'release-slot' })", r1);

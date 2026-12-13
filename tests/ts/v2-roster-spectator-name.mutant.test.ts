@@ -52,8 +52,8 @@ const checkClient = (m: typeof S3B): boolean => {
   b.dispose();
   return map.get('kaillera-name') === 'Peach' && byId.get(PLAY_IDS.spectatorList)!.textContent === 'Watching: Watcher';
 };
-test('K4 PR5A-1 mutants fail RED: kaillera-name/syncRoomRoster and RoomDomain spectator name', async () => {
-  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr5a1-`);
+test('K4 roster & spectator name mutants fail RED: kaillera-name/syncRoomRoster and RoomDomain spectator name', async () => {
+  const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-roster-spec-`);
   const [s3p, rsp] = ['web/play/s3b-binders.ts', 'worker/src/domain/room-state.ts'];
   try {
     const m1 = await mut<typeof S3B>(tmp, s3p, 'persistPlayerName(normalized, opts.storage);', '');

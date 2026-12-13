@@ -12,8 +12,8 @@ const vj = `{"roomId":"RM3B","roomVersion":1,"engineVersion":"v2","mode":"rollba
 const vPub = RoomViewSchema.parse(JSON.parse(vj));
 const vPw = { ...vPub, listed: false, hasPassword: true, captureAllowed: false };
 
-test('K4 PR3B mutants fail RED: 3B-M1 (/list meta), 3B-M2 (OG masking/fallback), 3B-M3 (SEO routes)', async () => {
-  let [tmp, seq] = [mkdtempSync(join(tmpdir(), 'kn-pr3b-mut-')), 0];
+test('K4 OG/SEO privacy mutants fail RED: /list metadata, OG masking/fallback, and SEO routes', async () => {
+  let [tmp, seq] = [mkdtempSync(join(tmpdir(), 'kn-og-seo-mut-')), 0];
   const ok = async <T>(rel: string, fn: (m: T) => boolean | Promise<boolean>, f?: string | RegExp, r = '') => {
     const [abs, outfile] = [join(ROOT, 'worker/src', rel), join(tmp, `${++seq}.mjs`)];
     const orig = readFileSync(abs, 'utf8');

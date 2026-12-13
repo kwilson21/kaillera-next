@@ -16,8 +16,8 @@ const mut = async <T>(tmp: string, rel: string, find: string, rep: string): Prom
   assert.notEqual(contents, orig, rel);
   return (await build({ ...bo, stdin: { contents, resolveDir: dir, loader: 'ts' }, outfile: out }), import(out));
 };
-test('K4 PR4A mutants fail RED: 4A-M1 audioControls/mute-flush, 4A-M2 keep-alive/hidden, 4A-M3 desync/click', async () => {
-  const [tmp, prevAC] = [mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-pr4a-`), globalThis.AudioContext];
+test('K4 audio & desync mutants fail RED: audioControls/mute-flush, keep-alive/hidden, and desync/click', async () => {
+  const [tmp, prevAC] = [mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-audio-desync-`), globalThis.AudioContext];
   try {
     const [el, sab, susp] = [{ hidden: true }, new SharedArrayBuffer(16), [0]];
     const ka: AG.KeepAliveAudioLike = { srcObject: null };

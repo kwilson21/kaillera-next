@@ -51,13 +51,13 @@ int main(void) {
   static const char *const cs[7]={"810A4938 0FF0","800A4937 00FF","800A4D0B 0002","800A4D0F 0004","800A4D11 0001","800A4D24 0000","810BA9F1 0000+800BA9F3 0000"};
   for(unsigned i=0;i<7u;i+=1u)CHECK(kn_host_cheat_set(i,1,cs[i])==0&&g_ch[i].en&&strcmp(g_ch[i].c,cs[i])==0,"c%u",i);
   CHECK(g_sn==7,"sn"); kn_host_deinit(); CHECK(kn_host_is_rom_opened()==0&&kn_host_cheat_reset()==-1,"de");
-  printf("PR1A_CORE_PASS stick=(%d,%d) cheats=7\\n",x,y); return 0;
+  printf("CORE_OPTIONS_PASS stick=(%d,%d) cheats=7\\n",x,y); return 0;
 }`;
 const SRCS = 'rollback snapshot neural_predictor page_hash telemetry_watch host wasm_bridge'.split(' ');
 const CFLAGS = '-std=c11 -O2 -Wall -Wextra -Werror -DKN_LIBRETRO_LINKED=1 -DKN_HAS_LIBRETRO_CHEATS=1'.split(' ');
 
 function compileAndRun(coreDir, label) {
-  const w = mkdtempSync(join(tmpdir(), `kn-pr1a-${label}-`));
+  const w = mkdtempSync(join(tmpdir(), `kn-core-opts-${label}-`));
   try {
     writeFileSync(join(w, 'h.c'), HARNESS_C, 'utf8');
     const cArgs = [
@@ -78,7 +78,7 @@ function compileAndRun(coreDir, label) {
 }
 
 function runMutant(from, to, label) {
-  const dir = mkdtempSync(join(tmpdir(), `kn-pr1a-${label}-`));
+  const dir = mkdtempSync(join(tmpdir(), `kn-core-opts-${label}-`));
   try {
     for (const e of readdirSync(resolve(ROOT, 'core'), { withFileTypes: true })) {
       if (e.isFile() && ['.c', '.h'].includes(extname(e.name)))
@@ -97,10 +97,10 @@ function runMutant(from, to, label) {
   }
 }
 
-export function runPr1aCoreOptionsMutantCheck() {
+export function runCoreOptionsMutantCheck() {
   const clean = compileAndRun(resolve(ROOT, 'core'), 'clean');
-  assert.equal(clean.exitCode, 0, `Clean PR1A harness failed: ${clean.stderr}`);
-  assert.match(clean.stdout, /PR1A_CORE_PASS stick=\(80,-60\) cheats=7/);
+  assert.equal(clean.exitCode, 0, `Clean core-options harness failed: ${clean.stderr}`);
+  assert.match(clean.stdout, /CORE_OPTIONS_PASS stick=\(80,-60\) cheats=7/);
   return {
     cleanOut: clean.stdout,
     sensExit: runMutant('{"astick-sensitivity", "100"}', '{"astick-sensitivity", "0"}', 'mut-sens'),
@@ -109,6 +109,6 @@ export function runPr1aCoreOptionsMutantCheck() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const s = runPr1aCoreOptionsMutantCheck();
-  console.log(`PASS [K4 PR1A]: ${s.cleanOut}; sens="0" RED(${s.sensExit}); cmd67 RED(${s.v2Exit}).`);
+  const s = runCoreOptionsMutantCheck();
+  console.log(`PASS [K4 core-options]: ${s.cleanOut}; sens="0" RED(${s.sensExit}); cmd67 RED(${s.v2Exit}).`);
 }

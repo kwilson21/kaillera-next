@@ -41,7 +41,7 @@ async function capOk(find: RegExp | null, rep: string) {
   for (let i = 0; i < 15 && !out.some((m) => m.jpegBytes); i += 1) await wait();
   return (q.at(-1)?.({ data: { kind: 'stop', generation: 1 } }), await wait(15), Boolean(out.find((m) => m.jpegBytes)));
 }
-test('K4 PR3A mutants fail RED: worker capture, #737 OG gate, and public room defaults', async () => {
+test('K4 OG capture & defaults mutants fail RED: worker capture, #737 OG gate, and public room defaults', async () => {
   const [cs7, cio] = [await import('../../web/play/s7-binders.ts'), await import('../../web/landing/landing-io.ts')];
   const ms7 = await mut<typeof cs7>('web/play/s7-binders.ts', /\|\|\s*!v\.captureAllowed/, '');
   const mio = await mut<typeof cio>('web/landing/landing-io.ts', /listed: true/g, 'listed: false');

@@ -31,7 +31,7 @@ const q = (db = new DatabaseSync(':memory:')) => ({
     return { toArray: () => p.all(...b).map((r) => Object.fromEntries<V>(Object.entries(r).flatMap(toE))) };
   },
 });
-test('PR 2A-1 lobby ops: #734, password clamp, PID collisions, RoomDO & hibernation', async () => {
+test('Room lobby ops: #734 owner restore, password clamp, PID collisions, RoomDO & hibernation', async () => {
   const d = new RoomDomain({ ...BASE, roomId: 'R1', nowMs: 1000 });
   for (const p of ['p1', 'p2']) d.joinPlayer(p, p, p, false, 1000);
   eq([d.joinSpectator('p2', 'x', 1050).code, d.releaseSlot('p2', 'x', 1050).code], ['JOIN_REJECTED', 'UNAUTHORIZED']);
