@@ -62,11 +62,11 @@ async function loadManifestCoreBuildId(fetchImpl: typeof fetch, fallback: string
 export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): PlayMatchSaveRuntimeHandle {
   const { launch, controller, getViewModel } = opts;
   const store = new MatchSaveStore({ backend: new IndexedDbMatchSaveBackend() });
-  let coreBuildId: string | null = launch.coreBuildId;
   let coreBuildIdPromise: Promise<string | null> | null = null;
   let lastSnapshot: { frame: number; bytes: Uint8Array } | null = null;
   let lastCheckpointFrame = 0;
   let romEpoch = 0;
+  let saveEpoch = 0;
   let checkpointInFlight = false;
   let promptDismissed = false;
   let prevState: RoomView['state'] | null = null;
@@ -74,11 +74,7 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
   let disposed = false;
 
   const ensureCoreBuildId = (): Promise<string | null> =>
-    coreBuildId
-      ? Promise.resolve(coreBuildId)
-      : (coreBuildIdPromise ??= loadManifestCoreBuildId(opts.fetchImpl, launch.coreBuildId).then(
-          (id) => (coreBuildId = id),
-        ));
+    (coreBuildIdPromise ??= loadManifestCoreBuildId(opts.fetchImpl, launch.coreBuildId));
 
   const getRomSha = (): string | null =>
     opts.getLiveEmulator()?.getRomSha256?.() ?? controller.getLatestView()?.romSha256 ?? launch.romSha256;
@@ -91,11 +87,11 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
   };
 
   const saveMatchCheckpoint = async (frame: number, snapshotBytes: Uint8Array): Promise<boolean> => {
+    if (disposed) return false;
+    const [epoch, v, romSha256] = [saveEpoch, controller.getLatestView(), getRomSha()];
+    const buildId = await ensureCoreBuildId();
+    if (disposed || epoch !== saveEpoch || !romSha256 || !buildId) return false;
     lastSnapshot = { frame, bytes: snapshotBytes };
-    const v = controller.getLatestView();
-    const romSha256 = getRomSha();
-    const buildId = coreBuildId ?? (await ensureCoreBuildId());
-    if (!romSha256 || !buildId) return false;
     await store.save({
       roomId: launch.roomId,
       matchId: `${launch.roomId}-${v?.attemptId ?? 0}`,
@@ -112,9 +108,7 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
   };
 
   const clearSavedMatch = (deleteFromStore = true): void => {
-    lastSnapshot = null;
-    lastCheckpointFrame = 0;
-    promptDismissed = false;
+    [lastSnapshot, lastCheckpointFrame, promptDismissed, saveEpoch] = [null, 0, false, saveEpoch + 1];
     if (deleteFromStore) void store.deleteRoom(launch.roomId).catch(() => undefined);
   };
 
@@ -195,7 +189,7 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
         const loadedRomSha = opts.getLiveEmulator()?.getRomSha256?.() ?? null;
         if (loadedRomSha && loadedRomSha !== meta.romSha256)
           return setStatus('Loaded ROM does not match the saved match.');
-        const resolvedBuild = coreBuildId ?? (await ensureCoreBuildId());
+        const resolvedBuild = await ensureCoreBuildId();
         if (!resolvedBuild) return setStatus('Unable to verify core build for saved match.');
         if (meta.coreBuildId !== resolvedBuild)
           return setStatus('Saved match was created with an incompatible core version.');
@@ -233,6 +227,7 @@ export function mountPlayMatchSaveRuntime(opts: PlayMatchSaveRuntimeOptions): Pl
     getLastSnapshotFrame: (): number | null => lastSnapshot?.frame ?? null,
     dispose(): void {
       disposed = true;
+      saveEpoch += 1;
     },
   };
 }
