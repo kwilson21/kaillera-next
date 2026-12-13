@@ -37,10 +37,10 @@ interface CfGlobalsWithHtmlRewriter {
   readonly Response?: typeof Response;
 }
 
-const GAME_FAMILY_NAMES: Readonly<Record<string, string>> = {
-  ssb64: 'Super Smash Bros.',
-  'smash-remix': 'Smash Remix',
-};
+const GAME_FAMILY_NAMES = new Map<string, string>([
+  ['ssb64', 'Super Smash Bros.'],
+  ['smash-remix', 'Smash Remix'],
+]);
 
 const OG_SELECTOR = 'meta[property^="og:"], meta[name="twitter:card"]';
 const OG_META_TAG_RE =
@@ -144,7 +144,7 @@ async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V
       ? ''
       : ((view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ??
         (view.romName ? sanitizeUserText(view.romName, 64) : null) ??
-        (view.gameId ? (GAME_FAMILY_NAMES[view.gameId] ?? sanitizeUserText(view.gameId, 64)) : ''));
+        (view.gameId ? (GAME_FAMILY_NAMES.get(view.gameId) ?? sanitizeUserText(view.gameId, 64)) : ''));
     const gameLabel = rawGame;
     const lead = spectate ? `Come watch! ${hostLabel} is playing` : `Ready to fight? ${hostLabel} is waiting`;
     ogTitle = gameLabel ? `${lead} · ${gameLabel}` : lead;

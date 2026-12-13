@@ -14,15 +14,7 @@ import {
 
 import { WS_RECONNECT_DEADLINE_MS } from './peer-connection-machine.ts';
 import * as senders from './room-ws-senders.ts';
-export type {
-  JoinedReplyInfo,
-  MinimalWebSocket,
-  RomReadyMeta,
-  RomReadyParams,
-  RoomSettingsPatch,
-  RoomWsClientOptions,
-} from './room-ws-senders.ts';
-import type { MinimalWebSocket, RoomWsClientOptions } from './room-ws-senders.ts';
+export type { JoinedReplyInfo, RomReadyMeta, RomReadyParams, RoomSettingsPatch } from './room-ws-senders.ts';
 
 export const WS_CLOSE_SERVICE_RESTART = 1012;
 export const WS_CLOSE_NORMAL = 1000;
@@ -155,6 +147,42 @@ export function parseServerWsMessage(frame: string): ServerWsMessage | null {
 
 function assertExhaustive(_msg: never): void {}
 
+export interface MinimalWebSocket {
+  readonly readyState: number;
+  onopen: (() => void) | null;
+  onmessage: ((event: { readonly data: unknown }) => void) | null;
+  onclose: ((event: { readonly code: number; readonly reason: string }) => void) | null;
+  onerror: (() => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface RoomWsClientOptions {
+  readonly url: string;
+  readonly pid: string;
+  readonly name: string;
+  readonly role: 'player' | 'spectator';
+  readonly sfuOnlyPreferred: boolean;
+  readonly capabilities: readonly string[];
+  readonly createWebSocket: (url: string) => MinimalWebSocket;
+  readonly scheduleReconnect: (delayMs: number, fn: () => void) => void;
+  readonly onRoomView: (view: RoomView) => void;
+  readonly onJoined?: ((info: senders.JoinedReplyInfo) => void) | undefined;
+  readonly initialReconnectToken?: string | null | undefined;
+  /** `deadlineMs` is the absolute epoch-ms report deadline (the server's `deadlineAtMs`). */
+  readonly onSealRequest?: (req: {
+    readonly attemptId: number;
+    readonly departedSlot: number;
+    readonly deadlineMs: number;
+  }) => void;
+  readonly onError?: (code: string, message: string) => void;
+  readonly onReconnectingChange?: ((reconnecting: boolean) => void) | undefined;
+  readonly nowMs?: () => number;
+  readonly scheduleTimeout?: (delayMs: number, fn: () => void) => () => void;
+  readonly connectDeadlineMs?: number;
+  readonly reconnectDeadlineMs?: number;
+}
+
 /**
  * RoomDO WebSocket Client (ADR v3.1 D10, D18):
  * - Validates every outbound/inbound control message with Zod `.strict()`
@@ -178,7 +206,6 @@ export class RoomWsClient {
   private cancelReconnectTimer: (() => void) | null = null;
   private reconnectStartedAtMs: number | null = null;
   private reconnecting = false;
-  private leaveAckWaiter: senders.LeaveAckWaiter | null = null;
 
   constructor(opts: RoomWsClientOptions) {
     this.opts = opts;
@@ -244,33 +271,13 @@ export class RoomWsClient {
   }
 
   close(): void {
-    [this.closedByClient, this.reconnectStartedAtMs] = [true, null];
+    this.closedByClient = true;
     this.socketGen += 1;
     this.clearTimers();
+    this.reconnectStartedAtMs = null;
     this.setReconnecting(false);
     this.rtcSignalHandlers.clear();
     this.detachAndCloseSocket(this.ws, 'client-close');
-    const pendingLeave = this.leaveAckWaiter;
-    this.leaveAckWaiter = null;
-    pendingLeave?.resolve();
-  }
-
-  leaveAndAwaitAck(deadlineMs = 400): Promise<void> | null {
-    if (this.leaveAckWaiter) return this.leaveAckWaiter.promise;
-    if (!this.sendLeave()) return (this.close(), null);
-    this.clearTimers();
-    this.setReconnecting(false);
-    let cancelTimer: (() => void) | null = null;
-    const waiter = senders.createLeaveAckWaiter(() => {
-      const cancel = cancelTimer;
-      cancelTimer = null;
-      cancel?.();
-      if (this.leaveAckWaiter === waiter) this.leaveAckWaiter = null;
-      this.close();
-    });
-    this.leaveAckWaiter = waiter;
-    cancelTimer = this.armTimeout(deadlineMs, () => waiter.resolve());
-    return waiter.promise;
   }
 
   private handleServerMessage(msg: ServerWsMessage): void {
@@ -298,9 +305,9 @@ export class RoomWsClient {
       case 'seal-report-ack':
       case 'match-result-status':
       case 'match-result-settled':
-        return;
       case 'left':
-        this.leaveAckWaiter?.resolve();
+        // Validated, but no consumer callback exists yet. State changes they imply (sealed seat, new attempt
+        // state) always arrive as a `room-view` broadcast, which is what the UI follows.
         return;
       default:
         assertExhaustive(msg);
@@ -450,8 +457,8 @@ export class RoomWsClient {
 
     ws.onclose = (event) => {
       if (this.socketGen !== gen || this.ws !== ws) return;
-      [this.clearTimers(), (this.ws = null)];
-      if (this.leaveAckWaiter) return this.leaveAckWaiter.resolve();
+      this.clearTimers();
+      this.ws = null;
       if (this.closedByClient || event.code === WS_CLOSE_NORMAL) return this.setReconnecting(false);
       if (this.reconnectStartedAtMs === null) this.reconnectStartedAtMs = this.resolveNowMs();
       const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
