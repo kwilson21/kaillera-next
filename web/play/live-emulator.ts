@@ -61,7 +61,7 @@ export interface LiveEmulatorOptions {
   readonly onResyncPhaseChange?: ((phase: MatchRecoveryPhase | null) => void) | undefined;
   readonly isPlayerActive?: (() => boolean) | undefined;
   readonly onStats?:
-    | ((stats: {
+    | ((s: {
         readonly fps: number;
         readonly frame: number;
         readonly rollbacks: number;
@@ -90,6 +90,8 @@ export interface LiveEmulatorHandle {
   queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
   sampleRenderHash?(): Promise<number>;
   captureFrame?(): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
+  exportCheckpointSnapshot(timeoutMs?: number): Promise<{ frame: number; snapshotBytes: Uint8Array | null }>;
+  restoreMatchSnapshot(frame: number, snapshotBytes: Uint8Array, expectedRomSha256?: string | null): Promise<boolean>;
   dispose(): void;
 }
 
@@ -119,13 +121,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     void [setShown(romOverlay, show), setShown(gameScreen, !show), setShown(toolbar, bar)];
   const showOverlay = (): void => void [opts.onShellEvent?.({ type: 'RETURN_TO_LOBBY' }), setOverlay(true)];
   let retryInFlight = false;
+  const aid = () => controller.getLatestView()?.attemptId ?? null;
   const failBoot = (m: string): void =>
-    void [
-      (retryInFlight = false),
-      opts.onBootRejected?.(controller.getLatestView()?.attemptId ?? null),
-      showOverlay(),
-      onStatus(m),
-    ];
+    void [(retryInFlight = false), opts.onBootRejected?.(aid()), showOverlay(), onStatus(m)];
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
     const canvas = host.getCanvas();
@@ -171,11 +169,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         retryInFlight = false;
         syncStallClear();
         if (neuralModelB64) host.postLoadNeuralWeights(neuralModelB64);
+        void session.notifyCoreReady().catch(() => false);
         const audioState = audioRuntime.getAudioState();
         const needGesture =
           (session.getBootInfo()?.attemptId ?? 0) > 0 &&
           !resolveLibraryRole().isSpectator &&
-          (audioState === 'suspended' || audioState === 'interrupted');
+          /suspended|interrupted/.test(audioState);
         opts.onShellEvent?.({ type: needGesture ? 'NEED_GESTURE' : 'CORE_READY' });
         if (!opts.onShellEvent) setOverlay(false);
         if (!needGesture) focusGame();
@@ -246,6 +245,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
+    deferRestoreUntilReady: true,
+    pushHostSnapshot: (f, b) => resync?.pushHostSnapshot(f, b) ?? Promise.resolve(false),
     onStreamingGuest: opts.onStreamingGuest,
     onSpectating: (attemptId: number) => {
       const [view, slot] = [controller.getLatestView(), controller.getLocalSlot()];
@@ -485,12 +486,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         : host.queryFrontier(departedSlot),
     sampleRenderHash: (): Promise<number> => (disposed ? Promise.resolve(0) : host.sampleRenderHash()),
     captureFrame: () => (disposed ? Promise.resolve(null) : host.captureFrame()),
+    exportCheckpointSnapshot: (ms) => session.exportCheckpointSnapshot(ms),
+    restoreMatchSnapshot: (f, b, sha) => session.restoreMatchSnapshot(f, b, sha),
     dispose(): void {
       disposed = true;
-      for (const off of detach.splice(0)) off();
-      unsubInputs();
-      for (const d of [stallRecovery, resync, sync, controls, romLoader, session]) d?.dispose();
-      audioRuntime.dispose();
+      for (const off of [unsubInputs, ...detach.splice(0)]) off();
+      for (const d of [stallRecovery, resync, sync, controls, romLoader, session, audioRuntime]) d?.dispose();
     },
   };
 }

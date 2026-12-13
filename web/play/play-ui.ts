@@ -246,12 +246,12 @@ export class PlayUiViewModel {
   acceptSavedMatch(): boolean {
     const meta = this.state.savedMatchPrompt;
     if (!meta) return false;
-    this.opts.onResumeSavedMatch?.(meta);
     this.updateState({
       ...this.state,
       savedMatchPrompt: null,
       statusMessage: `Resuming saved match from frame ${meta.frame}.`,
     });
+    this.opts.onResumeSavedMatch?.(meta);
     return true;
   }
 
