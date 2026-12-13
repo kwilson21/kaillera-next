@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -80,17 +80,41 @@ function buildGlueText(funcNames: readonly string[]): string {
     .join('\n');
 }
 
-const MINIFIED_WASM_44 = REQUIRED_WASM_EXPORTS.filter((n) => n !== 'memory').map((_, i) => `f${i}`);
+const MINIFIED_WASM_FUNCS = REQUIRED_WASM_EXPORTS.filter((n) => n !== 'memory').map((_, i) => `f${i}`);
+const BUILD_SH_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../../core/build.sh');
+
+function parseBuildShWebgl2Exports(buildSh: string): string[] {
+  const commonMatch = /^CORE_COMMON_FNS='([^']+)'/m.exec(buildSh);
+  const webgl2Line = buildSh.split('\n').find((line) => line.startsWith('CORE_WEBGL2_EXPORTED_FNS='));
+  assert.ok(commonMatch?.[1], 'CORE_COMMON_FNS missing in core/build.sh');
+  assert.ok(webgl2Line, 'CORE_WEBGL2_EXPORTED_FNS missing in core/build.sh');
+  const marker = 'CORE_COMMON_FNS},';
+  const start = webgl2Line.indexOf(marker);
+  const end = webgl2Line.lastIndexOf(']');
+  assert.ok(start >= 0 && end > start, 'Unable to slice CORE_WEBGL2_EXPORTED_FNS');
+  const rest = webgl2Line.slice(start + marker.length, end).replaceAll('\\"', '"');
+  const parsed: unknown = JSON.parse(`[${commonMatch[1]},${rest}]`);
+  assert.ok(Array.isArray(parsed) && parsed.every((item): item is string => typeof item === 'string'));
+  return parsed.map((sym) => sym.replace(/^_/, ''));
+}
 
 describe('verify-wasm-exports', () => {
-  it('passes on unminified WASM with all 45 required exports and catches omissions', () => {
-    assert.equal(REQUIRED_WASM_EXPORTS.length, 45);
+  it('stays in sync with CORE_WEBGL2_EXPORTED_FNS in core/build.sh (zero drift)', () => {
+    const buildExports = parseBuildShWebgl2Exports(readFileSync(BUILD_SH_PATH, 'utf8'));
+    assert.deepEqual(
+      REQUIRED_WASM_EXPORTS.filter((name) => name !== 'memory'),
+      buildExports,
+    );
+  });
+
+  it('passes on unminified WASM with all 63 required exports and catches omissions', () => {
+    assert.equal(REQUIRED_WASM_EXPORTS.length, 63);
     assert.deepEqual(verifyWasmExports(buildMinimalWasm(REQUIRED_WASM_EXPORTS)), {
       ok: true,
       missing: [],
-      exportCount: 45,
+      exportCount: 63,
     });
-    for (const omitted of ['kn_rb_step', 'kn_host_rb_step', 'malloc', 'memory']) {
+    for (const omitted of ['kn_rb_step', 'kn_host_rb_step', 'kn_set_controller_present_mask', 'malloc', 'memory']) {
       const res = verifyWasmExports(buildMinimalWasm(REQUIRED_WASM_EXPORTS.filter((n) => n !== omitted)));
       assert.equal(res.ok, false);
       assert.deepEqual(res.missing, [omitted]);
@@ -99,14 +123,14 @@ describe('verify-wasm-exports', () => {
 
   it('passes on Emscripten -O3 minified WASM exports + .mjs glue and fails on missing glue/wasm exports', () => {
     const funcNames = REQUIRED_WASM_EXPORTS.filter((n) => n !== 'memory');
-    const minifiedWasm = buildMinimalWasm([...MINIFIED_WASM_44, 'memory']);
+    const minifiedWasm = buildMinimalWasm([...MINIFIED_WASM_FUNCS, 'memory']);
     const fullGlue = buildGlueText(funcNames);
     assert.deepEqual(verifyEmscriptenBundleExports(minifiedWasm, fullGlue), {
       ok: true,
       missing: [],
       hasMemory: true,
-      funcExportCount: 44,
-      requiredFuncCount: 44,
+      funcExportCount: 62,
+      requiredFuncCount: 62,
     });
     const missingGlue = buildGlueText(funcNames.filter((n) => n !== 'kn_host_rb_step'));
     const glueFail = verifyEmscriptenBundleExports(minifiedWasm, missingGlue);
@@ -114,13 +138,13 @@ describe('verify-wasm-exports', () => {
     assert.deepEqual(glueFail.missing, ['kn_host_rb_step']);
 
     const tooFewFuncs = verifyEmscriptenBundleExports(
-      buildMinimalWasm([...MINIFIED_WASM_44.slice(0, 43), 'memory']),
+      buildMinimalWasm([...MINIFIED_WASM_FUNCS.slice(0, 61), 'memory']),
       fullGlue,
     );
     assert.equal(tooFewFuncs.ok, false);
-    assert.equal(tooFewFuncs.funcExportCount, 43);
+    assert.equal(tooFewFuncs.funcExportCount, 61);
 
-    const noMemory = verifyEmscriptenBundleExports(buildMinimalWasm(MINIFIED_WASM_44), fullGlue);
+    const noMemory = verifyEmscriptenBundleExports(buildMinimalWasm(MINIFIED_WASM_FUNCS), fullGlue);
     assert.equal(noMemory.ok, false);
     assert.equal(noMemory.hasMemory, false);
     assert.deepEqual(noMemory.missing, ['memory']);
@@ -141,7 +165,7 @@ describe('verify-wasm-exports', () => {
       const liveBadPath = join(dir, 'live-bad.mjs');
       const badWasmPath = join(dir, 'bad.wasm');
 
-      writeFileSync(minWasmPath, buildMinimalWasm([...MINIFIED_WASM_44, 'memory']));
+      writeFileSync(minWasmPath, buildMinimalWasm([...MINIFIED_WASM_FUNCS, 'memory']));
       writeFileSync(gluePath, buildGlueText(funcNames));
       writeFileSync(badWasmPath, new Uint8Array([0x00, 0x01, 0x02, 0x03]));
       const entries = funcNames.map((n) => `_${n}: () => 0`).join(',');
