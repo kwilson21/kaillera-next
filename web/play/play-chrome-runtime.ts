@@ -60,7 +60,7 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
   const listen = (t: EventTarget | null, ev: string, fn: () => void) =>
     void (t && (t.addEventListener(ev, fn), detach.push(() => t.removeEventListener(ev, fn))));
 
-  const stage = doc.getElementById(PLAY_IDS.stage);
+  const stage = doc.getElementById(PLAY_IDS.game) ?? doc.getElementById(PLAY_IDS.stage);
   const fsBtn = doc.getElementById(PLAY_IDS.toolbarFullscreen);
   const fsSupported = Boolean(stage && typeof stage.requestFullscreen === 'function');
   const syncFsBtn = (snap?: VgpRuntimeSnapshot): void => {

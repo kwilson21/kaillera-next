@@ -14,7 +14,12 @@
   background: #111;
 }
 
-/* Persistent canvas container: survives canvas replacement and is the fullscreen target. */
+.v2-game-stage:fullscreen {
+  background: #000;
+  max-height: none;
+}
+
+/* Persistent canvas container: survives canvas replacement. */
 .v2-stage {
   display: flex;
   align-items: center;

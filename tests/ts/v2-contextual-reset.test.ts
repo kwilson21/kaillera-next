@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ControlMessageSchema } from '../../shared/protocol/control-schemas.ts';
 import { VANILLA_SSB64_SHA256 } from '../../shared/roms/known-roms.ts';
 import {
   contextualResetIntent,
@@ -16,7 +17,14 @@ import {
 } from '../../shared/roms/native-pause.ts';
 import { createInputSab, InputSabReader } from '../../web/input/input-sab.ts';
 import { mountContextualReset } from '../../web/play/contextual-reset-v2.ts';
-import { bindLiveInputControls, N64_BTN_A, N64_BTN_B, N64_BTN_R, N64_BTN_Z } from '../../web/play/controls.ts';
+import {
+  bindLiveInputControls,
+  N64_BTN_A,
+  N64_BTN_B,
+  N64_BTN_R,
+  N64_BTN_START,
+  N64_BTN_Z,
+} from '../../web/play/controls.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { bindFeedbackChrome } from '../../web/site/feedback-chrome.ts';
 
@@ -319,6 +327,78 @@ test('bindLiveInputControls holds RESET_COMBO_MASK cleanly and clears on release
   }
 });
 
+test('Enter on #contextual-reset button stops propagation and does not press N64 Start', () => {
+  const sab = createInputSab();
+  const reader = new InputSabReader(sab);
+  const { doc, button } = makePauseDoc();
+  const pendingTimers = new Set<() => void>();
+  const controls = bindLiveInputControls(sab, doc);
+  const handle = mountContextualReset({
+    doc,
+    isActive: () => true,
+    getLocalSlot: () => 0,
+    getRomSha256: () => VANILLA_SSB64_SHA256,
+    getMatchKey: () => 'RM02-1',
+    onHoldChange: (h) => controls.setResetComboHeld(h),
+    schedule: (fn) => {
+      pendingTimers.add(fn);
+      return () => pendingTimers.delete(fn);
+    },
+  });
+  try {
+    handle.updatePause({ owner: 0, mode: 'normal', requested: false });
+    for (const fn of Array.from(pendingTimers)) fn();
+    pendingTimers.clear();
+
+    // Simulate bubbling keydown/keyup from #contextual-reset button to document.
+    const fireBubblingKey = (type: 'keydown' | 'keyup'): void => {
+      let stopped = false;
+      const ev = Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+        key: 'Enter',
+        code: 'Enter',
+        repeat: false,
+      });
+      ev.stopPropagation = () => {
+        stopped = true;
+      };
+      button.dispatchEvent(ev);
+      if (!stopped) doc.dispatchEvent(ev);
+    };
+
+    fireBubblingKey('keydown');
+    const held = reader.consumeForward().buttons;
+    assert.equal(held, RESET_MASK, 'Enter on reset button must hold A+B+Z+R');
+    assert.equal(held & N64_BTN_START, 0, 'Enter on reset button must NOT leak Start to game controls');
+    fireBubblingKey('keyup');
+    assert.equal(reader.consumeForward().buttons, 0);
+  } finally {
+    handle.dispose();
+    controls.dispose();
+  }
+});
+
+test('ControlNativePauseSchema validates streaming host-to-guest pause relays and rejects malformed payloads', () => {
+  const validPause = ControlMessageSchema.parse({
+    type: 'native-pause',
+    attemptId: 3,
+    pause: { owner: 1, mode: '12cb', requested: true },
+  });
+  assert.equal(validPause.type, 'native-pause');
+  const validClear = ControlMessageSchema.parse({
+    type: 'native-pause',
+    attemptId: 3,
+    pause: null,
+  });
+  assert.equal(validClear.type, 'native-pause');
+  assert.throws(() =>
+    ControlMessageSchema.parse({
+      type: 'native-pause',
+      attemptId: 3,
+      pause: { owner: 4, mode: 'normal', requested: false },
+    }),
+  );
+});
+
 test('v2 toolbar End/Leave swap, feedback menu ordering, safe-area padding, and strict-CSP hygiene', () => {
   const html = readFileSync(resolve(ROOT, 'web/play/play-v2.html'), 'utf8');
   const css = readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8');
@@ -331,8 +411,27 @@ test('v2 toolbar End/Leave swap, feedback menu ordering, safe-area padding, and 
   assert.ok(toolbarStart >= 0 && endPos > toolbarStart && endPos < moreStart, 'End Game must live on #toolbar');
   assert.ok(leavePos > moreStart, 'Leave Game must live inside #more-dropdown');
   assert.equal(html.includes('Reset paused game'), false, 'manual reset-combo menu button must be removed');
-  assert.ok(html.includes(`id="${PLAY_IDS.contextualReset}"`), 'declarative #contextual-reset section must exist');
+  const gameStart = html.indexOf(`id="${PLAY_IDS.game}"`);
+  const gameLoadingStart = html.indexOf(`id="${PLAY_IDS.gameLoading}"`);
+  const resetPos = html.indexOf(`id="${PLAY_IDS.contextualReset}"`);
+  assert.ok(
+    gameStart >= 0 && resetPos > gameStart && resetPos < gameLoadingStart,
+    'declarative #contextual-reset section must live inside fullscreen parent #game',
+  );
+  assert.match(css, /\.v2-game-stage\s*\{[^}]*position:\s*relative;/s);
+  assert.match(css, /\.v2-game-stage:fullscreen\s*\{[^}]*max-height:\s*none;/s);
   assert.match(css, /calc\(6px \+ env\(safe-area-inset-bottom, 0px\)\)/);
+  const chromeSrc = readFileSync(resolve(ROOT, 'web/play/play-chrome-runtime.ts'), 'utf8');
+  assert.ok(
+    chromeSrc.includes('doc.getElementById(PLAY_IDS.game) ?? doc.getElementById(PLAY_IDS.stage)'),
+    'fullscreen target must prefer common parent #game so #contextual-reset remains visible in fullscreen',
+  );
+  const workerSrc = readFileSync(resolve(ROOT, 'web/workers/wasm-core-worker.ts'), 'utf8');
+  assert.match(
+    workerSrc,
+    /msg\.kind === 'resume'[\s\S]*?lastNativePause = null;[\s\S]*?driver\.resume\(\);/,
+    'worker resume must reset lastNativePause so unchanged pauses re-emit after a failed resync',
+  );
 
   // Feedback item inserts directly above #toolbar-leave when #toolbar-end lives outside #more-dropdown.
   const toolbar = new FakeEl();

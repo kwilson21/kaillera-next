@@ -222,6 +222,21 @@ export const ControlRomRequestSchema = z
   })
   .strict();
 
+export const ControlNativePauseSchema = z
+  .object({
+    type: z.literal('native-pause'),
+    attemptId: AttemptIdSchema,
+    pause: z
+      .object({
+        owner: SlotSchema,
+        mode: z.enum(['normal', '12cb']),
+        requested: z.boolean(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
 export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlHelloSchema,
   ControlGapAskSchema,
@@ -239,6 +254,7 @@ export const ControlMessageSchema = z.discriminatedUnion('type', [
   ControlRtcSignalSchema,
   ControlRomOfferSchema,
   ControlRomRequestSchema,
+  ControlNativePauseSchema,
 ]);
 
 export type ControlMessage = z.infer<typeof ControlMessageSchema>;

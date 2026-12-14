@@ -164,6 +164,7 @@ export function mountContextualReset(opts: ContextualResetOptions): ContextualRe
     if ('isPrimary' in ev && ev.isPrimary === false) return;
     if ('button' in ev && typeof ev.button === 'number' && ev.button !== 0) return;
     ev.preventDefault();
+    ev.stopPropagation();
     if ('focus' in button && typeof button.focus === 'function') button.focus();
     if ('pointerId' in ev && typeof ev.pointerId === 'number' && typeof button.setPointerCapture === 'function') {
       try {
@@ -178,11 +179,13 @@ export function mountContextualReset(opts: ContextualResetOptions): ContextualRe
   listen(button, 'keydown', (ev) => {
     if (!('key' in ev) || (ev.key !== ' ' && ev.key !== 'Enter')) return;
     ev.preventDefault();
+    ev.stopPropagation();
     if (!('repeat' in ev && ev.repeat)) press();
   });
   listen(button, 'keyup', (ev) => {
     if (!('key' in ev) || (ev.key !== ' ' && ev.key !== 'Enter')) return;
     ev.preventDefault();
+    ev.stopPropagation();
     release();
   });
   listen(button, 'click', (ev) => {

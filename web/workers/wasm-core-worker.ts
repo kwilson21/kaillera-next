@@ -395,6 +395,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     clearPendingCapture();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
+      lastNativePause = null;
       driver.resume();
       schedule(0);
     }
