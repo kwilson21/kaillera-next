@@ -1,6 +1,8 @@
 import { DISCONNECT_GRACE_S, MAX_PLAYERS } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { NativePause } from '../../shared/roms/native-pause.ts';
 import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
+import { mountContextualReset } from './contextual-reset-v2.ts';
 import { setShown } from './dom-visibility.ts';
 import type { NoticesBinderHandle } from './notices-binder.ts';
 import type { MatchRecoveryPhase } from './notices-model.ts';
@@ -16,6 +18,12 @@ export interface PlayChromeRuntimeOptions {
   readonly vgpRuntime?: Pick<VgpRuntimeHandle, 'getSnapshot' | 'onChange'> | null | undefined;
   readonly clipboard?: ClipboardTarget | null | undefined;
   readonly getLocalPid?: (() => string) | undefined;
+  readonly roomId?: string | undefined;
+  readonly getLocalSlot?: (() => number | null) | undefined;
+  readonly getRomHash?: (() => string | null) | undefined;
+  readonly isPlaying?: (() => boolean) | undefined;
+  readonly isRemapActive?: (() => boolean) | undefined;
+  readonly onResetComboHold?: ((held: boolean) => void) | undefined;
   readonly hasOwnRom?: (() => boolean) | undefined;
   readonly isLeaving?: (() => boolean) | undefined;
   readonly onManualResync?: (() => boolean) | undefined;
@@ -28,6 +36,8 @@ export interface PlayChromeRuntimeHandle {
   syncHostWait(waiting: boolean): void;
   syncReconnecting(reconnecting: boolean): void;
   syncResyncPhase(phase: MatchRecoveryPhase | null): void;
+  syncNativePause(pause: NativePause | null): void;
+  refreshContextualReset(): void;
   noteLocalEndMatch(): void;
   onDumpLogs(dumpText: string): void;
   dispose(): void;
@@ -98,6 +108,16 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
   listen(typeof doc.addEventListener === 'function' ? doc : null, 'fullscreenchange', () => !disposed && syncFsBtn());
   if (opts.vgpRuntime) detach.push(opts.vgpRuntime.onChange((snap) => !disposed && syncFsBtn(snap)));
   syncFsBtn();
+  const contextualReset = mountContextualReset({
+    doc,
+    isActive: () =>
+      (opts.isPlaying ? opts.isPlaying() : lastScreen === 'playing') && !(opts.isRemapActive?.() ?? false),
+    getLocalSlot: () => opts.getLocalSlot?.() ?? null,
+    getRomSha256: () => opts.getRomHash?.() ?? lastView?.romSha256 ?? null,
+    getMatchKey: () =>
+      lastView ? `${lastView.roomId}-${lastView.attemptId}` : opts.roomId ? `${opts.roomId}-0` : null,
+    onHoldChange: (held) => opts.onResetComboHold?.(held),
+  });
 
   const clearHostWait = () =>
     void [
@@ -166,13 +186,16 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
       if (screen !== 'loading' && screen !== 'playing')
         doc.getElementById(PLAY_IDS.msBoot)?.classList?.remove?.('all-ready', 'collapsing');
       else updateBootPorts(screen);
+      if (screen !== 'playing') contextualReset.updatePause(null);
+      else contextualReset.refresh();
     },
     syncRoomView(view: RoomView): void {
       if (disposed) return;
+      const attemptChanged = view.attemptId !== prevAttempt;
       lastView = view;
       const reloadEl = doc.getElementById(PLAY_IDS.hostReloadNotice);
       if (view.state === 'playing') {
-        if (view.attemptId !== prevAttempt) lastGuestResyncMs = Number.NEGATIVE_INFINITY;
+        if (attemptChanged) lastGuestResyncMs = Number.NEGATIVE_INFINITY;
         void [([prevAttempt, localEnd] = [view.attemptId, false]), setShown(reloadEl, false)];
       } else if (view.state === 'lobby') {
         lastGuestResyncMs = Number.NEGATIVE_INFINITY;
@@ -184,6 +207,8 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
         [prevAttempt, localEnd] = [0, false];
       }
       if (lastScreen === 'loading') updateBootPorts(lastScreen);
+      if (view.state !== 'playing' || attemptChanged) contextualReset.updatePause(null);
+      else contextualReset.refresh();
     },
     syncHostWait,
     syncReconnecting(reconnecting: boolean): void {
@@ -206,6 +231,12 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
         open: phase === 'recovering' || phase === 'unresolved',
       });
     },
+    syncNativePause(pause: NativePause | null): void {
+      if (!disposed) contextualReset.updatePause(pause);
+    },
+    refreshContextualReset(): void {
+      if (!disposed) contextualReset.refresh();
+    },
     noteLocalEndMatch: () => void [(localEnd = true), setShown(doc.getElementById(PLAY_IDS.hostReloadNotice), false)],
     onDumpLogs: (dumpText: string): void =>
       void (
@@ -217,6 +248,10 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
           onFallback: () => downloadLogs(dumpText),
         })
       ),
-    dispose: () => void (!disposed && ((disposed = true), clearHostWait(), detach.splice(0).forEach((off) => off()))),
+    dispose: () =>
+      void (
+        !disposed &&
+        ((disposed = true), contextualReset.dispose(), clearHostWait(), detach.splice(0).forEach((off) => off()))
+      ),
   };
 }

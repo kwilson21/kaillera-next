@@ -7,6 +7,7 @@
 }
 
 .v2-game-stage {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -169,8 +170,15 @@
 /* Keep live-preview #toolbar (including #v2-room-btn and #more-wrapper) accessible above #overlay (z-index: 100). */
 #toolbar {
   z-index: 110;
-  padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom))
-    max(8px, env(safe-area-inset-left));
+  padding: 6px calc(8px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px))
+    calc(8px + env(safe-area-inset-left, 0px));
+}
+
+#contextual-reset {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  z-index: 120;
 }
 
 #play-notices {

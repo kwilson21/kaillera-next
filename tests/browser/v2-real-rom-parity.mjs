@@ -160,7 +160,6 @@ async function runSuite() {
     assert.ok((ogJpg.headers.get('content-type') ?? '').startsWith('image/jpeg'));
 
     // #5: End Game -> Lobby -> Match #2 (attemptId = 2, re-query #v2-play-canvas, >= 60 frames)
-    await clk(hp, '#toolbar-more');
     await clk(hp, '#toolbar-end');
     const bothLobby = async () =>
       (await srv.getView(roomId))?.state === 'lobby' && (await inLobby(hp)) && (await inLobby(gp));
@@ -172,6 +171,7 @@ async function runSuite() {
     assert.ok(await ev(hp, () => document.getElementById('v2-play-canvas') !== globalThis.__c1), 'canvas replaced');
 
     // #6: Leave -> / & seat vacated
+    await clk(hp, '#toolbar-more');
     await clk(hp, '#toolbar-leave');
     await clk(hp, '#confirm-host-leave');
     await hp.waitForURL((u) => new URL(u).pathname === '/', { timeout: 10_000 });

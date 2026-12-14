@@ -1,5 +1,6 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { SSB64_ONLINE_CHEATS, VANILLA_SSB64_SHA256 } from '../../shared/roms/known-roms.ts';
+import { makeRdramWordReader, readNativePause, type NativePause } from '../../shared/roms/native-pause.ts';
 import type { AudioCoreView } from './core-audio-drain.ts';
 import type { CoreBridge } from './engine-driver.ts';
 
@@ -48,6 +49,8 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_set_controller_present_mask?: (mask: number) => void;
   _kn_host_cheat_reset?: () => number;
   _kn_host_cheat_set?: (index: number, enabled: number, codePtr: number) => number;
+  _kn_get_rdram_ptr?: () => number;
+  _kn_get_rdram_size?: () => number;
   _kn_host_rb_destroy(): void;
   _kn_host_deinit(): void;
 }
@@ -69,6 +72,7 @@ export interface LoadedCore {
   setEarlyVideo?(enabled: boolean): void;
   setControllerPresentMask?(mask: number): void;
   applySsb64OnlineCheats?(romSha256: string | null): boolean;
+  readNativePause?(romSha256: string | null): NativePause | null;
   exportSnapshot(targetFrame: number): Uint8Array | null;
   installResyncSnapshot(bytes: Uint8Array): boolean;
   readonly bridge: CoreBridge;
@@ -267,6 +271,15 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
     },
     applySsb64OnlineCheats(romSha256) {
       return applySsb64OnlineCheatsToModule(core, romSha256);
+    },
+    readNativePause(romSha256) {
+      if (disposed || typeof core._kn_get_rdram_ptr !== 'function' || typeof core._kn_get_rdram_size !== 'function') {
+        return null;
+      }
+      const ptr = core._kn_get_rdram_ptr() >>> 0;
+      const size = core._kn_get_rdram_size() >>> 0;
+      if (ptr === 0 || size < 4) return null;
+      return readNativePause(romSha256, makeRdramWordReader(core.HEAPU8, ptr, size));
     },
     exportSnapshot(targetFrame) {
       const n = core._kn_host_rb_export_snapshot(targetFrame, 0, 0) >>> 0;

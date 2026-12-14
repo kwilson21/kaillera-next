@@ -103,7 +103,6 @@ export interface Slice7BindersOptions {
   readonly onLog?: ((line: string) => void) | undefined;
   readonly onScreenshot?: ((shot: ScreenshotCapture) => void) | undefined;
   readonly onDumpLogs?: ((dumpText: string) => void) | undefined;
-  readonly onResetCombo?: ((mask: number) => void) | undefined;
 }
 
 export interface Slice7BindersHandle {
@@ -251,7 +250,6 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     isPlaying: opts.isPlaying,
     onLog: opts.onLog,
     onDumpLogs: opts.onDumpLogs,
-    onResetCombo: opts.onResetCombo,
     onScreenshot: (shot) => {
       opts.onScreenshot?.(shot);
       const token = opts.getReconnectToken?.();
@@ -366,12 +364,7 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
     vgpSel.addEventListener('change', onVis);
     detach.push(() => vgpSel.removeEventListener('change', onVis));
   }
-  for (const id of [
-    PLAY_IDS.toolbarTrainingConsent,
-    PLAY_IDS.toolbarDiagnosticImages,
-    PLAY_IDS.toolbarLogs,
-    PLAY_IDS.toolbarResetCombo,
-  ])
+  for (const id of [PLAY_IDS.toolbarTrainingConsent, PLAY_IDS.toolbarDiagnosticImages, PLAY_IDS.toolbarLogs])
     wireMenu(id);
 
   const uploadOgPreviewFrame = async (): Promise<UploadArtifactResult | null> => {

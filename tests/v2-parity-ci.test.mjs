@@ -255,7 +255,6 @@ test('Wave 6 Suite A (#1-#8): Deterministic ROM-less Browser Parity', { timeout:
       p.evaluate(() => (globalThis.__knCanvas1 = document.getElementById('v2-play-canvas'))),
     );
 
-    await click(host.page, '#toolbar-more');
     await click(host.page, '#toolbar-end');
     const inLobby = () =>
       !document.getElementById('overlay')?.hidden && Boolean(document.getElementById('game')?.hidden);
@@ -277,6 +276,7 @@ test('Wave 6 Suite A (#1-#8): Deterministic ROM-less Browser Parity', { timeout:
       );
     }
 
+    await click(host.page, '#toolbar-more');
     await click(host.page, '#toolbar-leave');
     await click(host.page, '#host-leave-dialog[open] #confirm-host-leave');
     await goHome(host.page);

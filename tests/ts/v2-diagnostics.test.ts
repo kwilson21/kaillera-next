@@ -135,7 +135,6 @@ function makeDom(createCanvas?: () => FakeCanvas) {
     [PLAY_IDS.diagnosticImagesStatus, new FakeElement()],
     [PLAY_IDS.dumpLogsBtn, new FakeElement()],
     [PLAY_IDS.toolbarLogs, new FakeElement()],
-    [PLAY_IDS.toolbarResetCombo, new FakeElement()],
     [PLAY_IDS.playCanvas, canvas],
   ]);
   let canvasFactory = createCanvas ?? (() => new FakeCanvas());
@@ -156,7 +155,7 @@ function makeDom(createCanvas?: () => FakeCanvas) {
 }
 
 describe('Stage 7 diagnostics-v2 monitor, WebGL2 safety & controls', () => {
-  it('detects INPUT-DEAD, RENDER-STALL, AUDIO-STALL, dumps logs on local only, and triggers reset combo', () => {
+  it('detects INPUT-DEAD, RENDER-STALL, AUDIO-STALL, and dumps logs on local only', () => {
     const { doc, map, canvas } = makeDom();
     const policy = startCapturePolicy({
       doc,
@@ -168,11 +167,9 @@ describe('Stage 7 diagnostics-v2 monitor, WebGL2 safety & controls', () => {
 
     let frame = 0;
     let audioState = 'running';
-    let playing = true;
     const logs: string[] = [];
     const shots: ScreenshotCapture[] = [];
     const dumps: string[] = [];
-    const resets: number[] = [];
 
     const mon = createDiagnosticsMonitor({
       doc,
@@ -183,11 +180,10 @@ describe('Stage 7 diagnostics-v2 monitor, WebGL2 safety & controls', () => {
       getRoomId: () => 'RM07',
       getMatchId: () => 'RM07-1',
       getAudioState: () => audioState,
-      isPlaying: () => playing,
+      isPlaying: () => true,
       onLog: (l) => logs.push(l),
       onScreenshot: (s) => shots.push(s),
       onDumpLogs: (d) => dumps.push(d),
-      onResetCombo: (m) => resets.push(m),
     });
 
     assert.equal(map.get(PLAY_IDS.dumpLogsBtn)?.hidden, false);
@@ -228,12 +224,9 @@ describe('Stage 7 diagnostics-v2 monitor, WebGL2 safety & controls', () => {
     assert.equal(mon.captureDesyncScreenshot(600)?.reason, 'desync');
 
     map.get(PLAY_IDS.dumpLogsBtn)?.dispatchEvent(new Event('click'));
-    map.get(PLAY_IDS.toolbarResetCombo)?.dispatchEvent(new Event('click'));
-    playing = false;
-    map.get(PLAY_IDS.toolbarResetCombo)?.dispatchEvent(new Event('click'));
     assert.equal(dumps.length, 1);
     assert.match(dumps[0] ?? '', /room=RM07 match=RM07-1/);
-    assert.deepEqual(resets, [RESET_COMBO_MASK]);
+    assert.equal(RESET_COMBO_MASK, (1 << 0) | (1 << 1) | (1 << 11) | (1 << 12));
     assert.equal(resetComboActive(true, true, false), false);
     assert.match(buildLogDumpText({ roomId: 'RM07' }, ['line1'], []), /line1/);
 

@@ -1,99 +1,28 @@
 import { WIRE_VERSION } from '../../shared/constants.ts';
-import {
-  decodeInputPacket,
-  encodeInputPacket,
-  NEUTRAL_INPUT,
-  type N64Input,
-} from '../../shared/protocol/wire-codec.ts';
+import { decodeInputPacket, encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import type { NativePause } from '../../shared/roms/native-pause.ts';
 import { InputSabReader } from '../input/input-sab.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
-import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { mountPlayAudioRuntime } from './play-audio-runtime.ts';
 import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
-import { bindLiveInputControls, type LiveInputOptions } from './controls.ts';
-import { CoreHost, type FrontierWaitHandle } from './core-host.ts';
+import { bindLiveInputControls } from './controls.ts';
+import { CoreHost } from './core-host.ts';
 import { queryLiveEmulatorDom } from './dom-bindings.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
+import type { LiveEmulatorHandle, LiveEmulatorOptions } from './live-emulator-types.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
 import * as neuralWeights from './neural-weights.ts';
-import type { MatchRecoveryPhase } from './notices-model.ts';
 import { mountResyncCoordinator } from './resync-coordinator.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 import { bindRomLoader } from './rom-loader.ts';
-import type { PlaySessionController } from './session-controller.ts';
 import { setShown } from './shell-binder.ts';
-import type { ShellEvent } from './shell-machine.ts';
 import { bindStallRecoveryDom } from './stall-recovery.ts';
 
-export interface LiveEmulatorOptions {
-  readonly doc: Document;
-  /** Persistent container (`#v2-stage`) that owns the game canvas; the canvas itself is replaced on every boot. */
-  readonly stage: HTMLElement;
-  readonly inputSab: SharedArrayBuffer;
-  readonly audioSab: SharedArrayBuffer;
-  readonly controller: PlaySessionController;
-  readonly transport: TransportAdapter;
-  readonly roomId: string;
-  readonly soloRequested: boolean;
-  readonly onStatus: (message: string) => void;
-  readonly onCanvasReplaced?: (canvas: HTMLCanvasElement) => void;
-  readonly onShellEvent?: (event: ShellEvent) => void;
-  readonly onOwnRomHashed?: (hashed: boolean) => void;
-  readonly onPreviewToggle?: (overlayOpen: boolean) => void;
-  readonly onBootRejected?: (attemptId: number | null) => void;
-  readonly onBootRetry?: (attemptId: number | null) => void;
-  readonly onRomLoadTimeout?: () => void;
-  readonly onCoreReady?: () => void;
-  readonly onStreamingGuest?: (attemptId: number, localSlot: number, hostSlot: number) => void;
-  readonly startSealWait?: ((onDeadline: () => void, timeoutMs: number) => FrontierWaitHandle) | undefined;
-  readonly storage?: neuralWeights.NeuralStorageLike | undefined;
-  readonly gamepadManager?: LiveInputOptions['gamepadManager'] | undefined;
-  readonly fetchImpl?: typeof fetch | undefined;
-  readonly onReturnToLobby?: (() => void) | undefined;
-  readonly deferStartMatch?: ((resume: () => void) => void) | undefined;
-  readonly onRomLoaded?: ((rom: LoadedRomRecord) => void) | undefined;
-  readonly onToast?: ((message: string, tone?: 'warn' | 'info') => void) | undefined;
-  readonly onResyncCompleted?: ((frame: number, gen: number) => void) | undefined;
-  readonly onResyncPhaseChange?: ((phase: MatchRecoveryPhase | null) => void) | undefined;
-  readonly isPlayerActive?: (() => boolean) | undefined;
-  readonly onStats?:
-    | ((s: {
-        readonly fps: number;
-        readonly frame: number;
-        readonly rollbacks: number;
-        readonly predictions?: number | undefined;
-      }) => void)
-    | undefined;
-}
-
-export interface LiveEmulatorHandle {
-  applyRoomView(view: RoomView): void;
-  setAudioMuted(muted: boolean): void;
-  getAudioTrack(): MediaStreamTrack | null;
-  getAudioState?(): string;
-  unlockAudioOnGesture?(): void;
-  pulseButtons?(mask: number): void;
-  requestManualResync?(): Promise<boolean>;
-  hasRom(): boolean;
-  getRomSha256?(): string | null;
-  hasMatchingRom?(expectedSha256?: string | null): boolean;
-  getAutoDelayFrames(): number;
-  getTouchSink?(): VgpInputSink;
-  reloadBindings(nextKeyMap?: Readonly<Record<string, number>> | null): void;
-  setRemapPaused(paused: boolean): void;
-  getLastLocalInput(): N64Input;
-  installSharedRom(rom: { readonly sha256: string; readonly name: string; readonly bytes: Uint8Array }): Promise<void>;
-  queryFrontier(departedSlot: number, attemptId?: number): Promise<number | null>;
-  sampleRenderHash?(): Promise<number>;
-  captureFrame?(): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
-  exportCheckpointSnapshot(timeoutMs?: number): Promise<{ frame: number; snapshotBytes: Uint8Array | null }>;
-  restoreMatchSnapshot(frame: number, snapshotBytes: Uint8Array, expectedRomSha256?: string | null): Promise<boolean>;
-  dispose(): void;
-}
+export type { LiveEmulatorHandle, LiveEmulatorOptions, LiveEmulatorStats } from './live-emulator-types.ts';
 
 const CORE_WORKER_URL = '/workers/v2-core-worker.js';
 const slotLabels = (slots: readonly number[]): string => slots.map((s) => `P${s + 1}`).join(', ');
@@ -126,8 +55,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     void [(retryInFlight = false), opts.onBootRejected?.(aid()), showOverlay(), onStatus(m)];
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
-    const canvas = host.getCanvas();
-    void [(canvas.tabIndex = 0), canvas.focus()];
+    const c = host.getCanvas();
+    void [(c.tabIndex = 0), c.focus()];
   };
 
   let runningText = '';
@@ -139,12 +68,15 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
   };
 
-  const connAwareTransport: TransportAdapter & { readonly isConnected?: () => boolean } = transport;
-  const getPeerRttMs = (slot: number): number | null => {
-    if (connAwareTransport.isConnected && !connAwareTransport.isConnected()) return null;
-    if (typeof transport.getMeasuredRttMs === 'function') return transport.getMeasuredRttMs(slot);
-    return typeof transport.getRttMs === 'function' ? transport.getRttMs(slot) : null;
-  };
+  const connAware: TransportAdapter & { readonly isConnected?: () => boolean } = transport;
+  const getPeerRttMs = (slot: number): number | null =>
+    connAware.isConnected && !connAware.isConnected()
+      ? null
+      : typeof transport.getMeasuredRttMs === 'function'
+        ? transport.getMeasuredRttMs(slot)
+        : typeof transport.getRttMs === 'function'
+          ? transport.getRttMs(slot)
+          : null;
   const getAutoDelayFrames = () =>
     computeAutoDelayFrames(controller.getLatestView(), controller.getLocalSlot(), getPeerRttMs);
 
@@ -153,6 +85,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   let neuralModelB64: string | null = null;
   let syncStallClear: () => void = () => {};
   let [resyncGen, resyncPaused, resyncAttempt]: [number, boolean, number | null] = [0, false, null];
+  let nativePause: NativePause | null = null;
+  const setNativePause = (p: NativePause | null): void => void [(nativePause = p), opts.onNativePauseChange?.(p)];
   let resync: ReturnType<typeof mountResyncCoordinator> | null = null;
 
   const sync = new LiveNetplaySync({
@@ -186,7 +120,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       }
       case 'local-input': {
-        const { attemptId, slot, startFrame, ackFrame, frames } = msg;
+        const { attemptId, slot, startFrame, ackFrame, frames, targetSlot } = msg;
         const p = encodeInputPacket({
           version: WIRE_VERSION,
           attemptId,
@@ -196,7 +130,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
           frames,
           resyncGen,
         });
-        if (msg.targetSlot !== undefined) transport.sendInputs(p, msg.targetSlot);
+        if (targetSlot !== undefined) transport.sendInputs(p, targetSlot);
         else transport.sendInputs(p);
         break;
       }
@@ -209,6 +143,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       case 'confirmed-hash':
         sync.handleWorkerConfirmedHash(msg.attemptId, controller.getLocalSlot() ?? 0, msg.frame, msg.hash);
+        break;
+      case 'native-pause':
+        setNativePause(msg.pause);
         break;
       case 'seal-tail':
         sync.sendSealTail(msg.attemptId, msg.departedSlot, msg.sealFrame, msg.inputs);
@@ -262,16 +199,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onBootFailed: failBoot,
     onTornDown: () => {
       [retryInFlight, resyncPaused, resyncGen, resyncAttempt, runningText] = [false, false, 0, null, ''];
-      audioRuntime.fadeIn?.(0);
-      syncStallClear();
-      showOverlay();
+      void [setNativePause(null), audioRuntime.fadeIn?.(0), syncStallClear(), showOverlay()];
       if (perfReadout) perfReadout.textContent = 'Idle';
       onStatus('Match ended — back in the lobby.');
     },
   });
 
   const onPauseStateChange = (p: boolean) =>
-    void [(resyncPaused = p), p ? audioRuntime.fadeOut?.(30) : audioRuntime.fadeIn?.(30)];
+    void [(resyncPaused = p), p && setNativePause(null), p ? audioRuntime.fadeOut?.(30) : audioRuntime.fadeIn?.(30)];
   resync = mountResyncCoordinator({
     doc,
     transport,
@@ -287,6 +222,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onCommitTimeout: () =>
       void [
         (resyncPaused = false),
+        setNativePause(null),
         audioRuntime.fadeIn?.(0),
         host.stop(),
         failBoot('Resync confirmation failed — match stopped.'),
@@ -429,7 +365,13 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
     onReturnToLobby: () => {
       [retryInFlight, resyncPaused] = [false, false];
-      void [audioRuntime.fadeIn?.(0), stallRecovery.clear(), session.abortAttempt(), showOverlay()];
+      void [
+        setNativePause(null),
+        audioRuntime.fadeIn?.(0),
+        stallRecovery.clear(),
+        session.abortAttempt(),
+        showOverlay(),
+      ];
       opts.onReturnToLobby?.();
       const v = controller.getLatestView();
       if (v) setShown(hostControls, isRoomHost(v, controller.getLocalSlot()));
@@ -446,8 +388,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
 
   return {
     applyRoomView(view: RoomView): void {
-      if (view.attemptId !== resyncAttempt)
-        void [([resyncAttempt, resyncGen, resyncPaused] = [view.attemptId, 0, false]), audioRuntime.fadeIn?.(0)];
+      if (view.attemptId !== resyncAttempt) {
+        [resyncAttempt, resyncGen, resyncPaused] = [view.attemptId, 0, false];
+        void [setNativePause(null), audioRuntime.fadeIn?.(0)];
+      }
       sync.syncRoomView(view);
       resync?.syncRoomView(view);
       session.applyRoomView(view);
@@ -465,6 +409,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getAudioState: () => audioRuntime.getAudioState(),
     unlockAudioOnGesture: () => audioRuntime.preloadIfPlayerActive(),
     pulseButtons: (mask: number) => controls.pulseButtons(mask),
+    setResetComboHeld: (held: boolean) => controls.setResetComboHeld(held),
+    isNativePaused: () => nativePause !== null,
     requestManualResync: () => resync?.requestManualResync() ?? Promise.resolve(false),
     hasRom: (): boolean => session.getRom() !== null,
     getRomSha256: (): string | null => session.getRom()?.sha256 ?? null,
@@ -489,7 +435,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     exportCheckpointSnapshot: (ms) => session.exportCheckpointSnapshot(ms),
     restoreMatchSnapshot: (f, b, sha) => session.restoreMatchSnapshot(f, b, sha),
     dispose(): void {
-      disposed = true;
+      void [(disposed = true), setNativePause(null)];
       for (const off of [unsubInputs, ...detach.splice(0)]) off();
       for (const d of [stallRecovery, resync, sync, controls, romLoader, session, audioRuntime]) d?.dispose();
     },

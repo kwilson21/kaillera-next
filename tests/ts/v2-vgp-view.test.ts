@@ -7,6 +7,7 @@ import { createInputSab, InputSabReader, InputSabWriter } from '../../web/input/
 import {
   N64_BTN_A,
   N64_BTN_B,
+  N64_BTN_START,
   N64_BTN_Z,
   VGP_C_AXIS_MAX,
   type VgpRect,
@@ -304,6 +305,9 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     const zCopies = rootNode.findByClass('vgp-z');
     zCopies[0]!.rect = makeRect(260, 620, 48, 32);
     zCopies[0]!.borderRadius = '8px';
+    const startCopies = rootNode.findByClass('vgp-start');
+    startCopies[0]!.rect = makeRect(170, 740, 48, 28);
+    startCopies[0]!.borderRadius = '14px';
 
     // Simultaneous multi-touch: A + Stick + Z + C-Up; then slide off all buttons releases A.
     const aBtn0 = rootNode.findByClass('vgp-a')[0]!;
@@ -367,6 +371,16 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 80, 560, stickNode));
     assert.equal(reader.consumeForward().buttons, 0);
     rootNode.dispatchEvent(new FakePointerEvent('pointerup', 8, 80, 560));
+
+    // Edge tap 5px outside Start registers via SLOP_PX nearest-button fallback; 12px outside misses.
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 90, 223, 754));
+    assert.equal(reader.consumeForward().buttons, N64_BTN_START);
+    assert.equal(startCopies[0]!.classList.contains('active'), true);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 90, 223, 754));
+    assert.equal(reader.consumeForward().buttons, 0);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 91, 230, 754));
+    assert.equal(reader.consumeForward().buttons, 0);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 91, 230, 754));
 
     // Hidden visibilitychange, visibilityMode='hide', physical gamepad, and spectator all clear held touches.
     for (const triggerClear of [

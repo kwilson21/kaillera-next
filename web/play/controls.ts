@@ -19,6 +19,7 @@ export const N64_BTN_DRIGHT = 1 << 7;
 export const N64_BTN_L = 1 << 10;
 export const N64_BTN_R = 1 << 11;
 export const N64_BTN_Z = 1 << 12;
+const RESET_COMBO_MASK = N64_BTN_A | N64_BTN_B | N64_BTN_R | N64_BTN_Z;
 
 const STICK_RANGE = 83;
 const STICK_DEADZONE = 0.14;
@@ -92,6 +93,7 @@ function readFirstGamepad(getGamepads?: () => readonly (GamepadLike | null | und
 
 export interface LiveInputBinding {
   setTouchButton(mask: number, pressed: boolean): void;
+  setResetComboHeld(held: boolean): void;
   pulseButtons(mask: number): void;
   setTouchStick(lx: number, ly: number): void;
   setTouchCStick(cx: number, cy: number): void;
@@ -120,6 +122,7 @@ export function bindLiveInputControls(
   let activeKeyMap: Readonly<Record<string, number>> = resolveInitialMap(opts.keyMap);
   let tracker = createKeyboardInputTracker(activeKeyMap);
   let touchButtons = 0;
+  let resetComboHeld = false;
   let pulsedButtons = 0;
   let touchLx = 0;
   let touchLy = 0;
@@ -169,7 +172,7 @@ export function bindLiveInputControls(
       suppressed: isSuppressed(target.activeElement ?? null),
     });
 
-    let buttons = remapPaused ? 0 : touchButtons | pulsedButtons | kb.buttons;
+    let buttons = remapPaused ? 0 : touchButtons | pulsedButtons | (resetComboHeld ? RESET_COMBO_MASK : 0) | kb.buttons;
     let lx = remapPaused ? 0 : kb.lx !== 0 ? kb.lx : touchLx;
     let ly = remapPaused ? 0 : kb.ly !== 0 ? kb.ly : touchLy;
     let cx = remapPaused ? 0 : kb.cx !== 0 ? kb.cx : touchCx;
@@ -200,6 +203,7 @@ export function bindLiveInputControls(
   const resetTouchState = (): void => {
     cancelPulseRaf();
     touchButtons = 0;
+    resetComboHeld = false;
     pulsedButtons = 0;
     touchLx = 0;
     touchLy = 0;
@@ -262,6 +266,12 @@ export function bindLiveInputControls(
       if (remapPaused) return;
       if (pressed) touchButtons |= mask;
       else touchButtons &= ~mask;
+      computeAndPublish();
+    },
+    setResetComboHeld(held: boolean): void {
+      const next = !remapPaused && held;
+      if (next === resetComboHeld) return;
+      resetComboHeld = next;
       computeAndPublish();
     },
     pulseButtons(mask: number): void {

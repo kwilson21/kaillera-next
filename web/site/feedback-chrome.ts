@@ -182,7 +182,10 @@ export function bindFeedbackChrome(opts: FeedbackChromeOptions): FeedbackChromeH
       item.setAttribute('role', 'menuitem');
       setElementShown(item, false);
       const endBtn = doc.getElementById('toolbar-end');
-      if (endBtn && endBtn.parentElement === dropdown) dropdown.insertBefore(item, endBtn);
+      const leaveBtn = doc.getElementById('toolbar-leave');
+      const bottomBtn =
+        endBtn?.parentElement === dropdown ? endBtn : leaveBtn?.parentElement === dropdown ? leaveBtn : null;
+      if (bottomBtn) dropdown.insertBefore(item, bottomBtn);
       else dropdown.appendChild(item);
       toolbarItem = item;
     }

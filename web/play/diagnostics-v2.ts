@@ -5,8 +5,6 @@ import {
   diagnosticOptions,
   hashPixels,
   measureCanvasHealth,
-  RESET_COMBO_MASK,
-  resetComboActive,
   SCREENSHOT_HEIGHT,
   SCREENSHOT_INTERVAL_FRAMES,
   SCREENSHOT_WIDTH,
@@ -72,7 +70,6 @@ export interface DiagnosticsMonitorOptions {
   readonly onLog?: ((line: string) => void) | undefined;
   readonly onScreenshot?: ((shot: ScreenshotCapture) => void) | undefined;
   readonly onDumpLogs?: ((dumpText: string) => void) | undefined;
-  readonly onResetCombo?: ((mask: number) => void) | undefined;
   readonly localStorage?: CaptureStorageLike | null | undefined;
 }
 
@@ -80,7 +77,7 @@ export interface DiagnosticsMonitorOptions {
  * Pure-ESM, strict-CSP v2 Diagnostics monitor:
  * - Freeze/render/input/audio stall checks + WebGL2 PBO-safe pixel readback
  * - Periodic/freeze/desync screenshot capture honoring `CapturePolicy` & revision checks
- * - Log dump (`#dump-logs-btn`, `#toolbar-logs`) and reset combo (`#toolbar-reset-combo`)
+ * - Log dump (`#dump-logs-btn`, `#toolbar-logs`)
  */
 export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   const { doc, policy } = opts;
@@ -439,10 +436,6 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   });
   wireBtn(PLAY_IDS.toolbarLogs, () => {
     dumpLogs();
-  });
-  wireBtn(PLAY_IDS.toolbarResetCombo, () => {
-    const playing = opts.isPlaying ? opts.isPlaying() : true;
-    if (resetComboActive(true, true, playing)) opts.onResetCombo?.(RESET_COMBO_MASK);
   });
 
   return {
