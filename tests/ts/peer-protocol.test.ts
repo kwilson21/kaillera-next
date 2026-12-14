@@ -62,6 +62,10 @@ test('menu and phase messages carry integers', () => {
   ok('lockstep', 'sync-request-full-at:980');
   // The number of the request that follows it.
   ok('lockstep', 'sync-request-id:3');
+  ok('lockstep', 'sync-base-ack:1');
+  bad('lockstep', 'sync-base-ack:');
+  bad('lockstep', 'sync-base-ack:-1');
+  bad('sync-state', 'sync-base-ack:1');
   bad('lockstep', 'sync-request-id:');
   bad('lockstep', 'sync-request-id:-1');
   bad('lockstep', 'phase:412:7');

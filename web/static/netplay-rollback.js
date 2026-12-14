@@ -9955,6 +9955,15 @@
           if (_playerSlot === 0) syncRequestIdNext = _requestIdFrom(Number(e.data.substring(16)));
           return;
         }
+        if (_playerSlot === 0 && e.data.startsWith('sync-base-ack:')) {
+          const ackedBaseId = Number(e.data.substring(14));
+          const entry = Number.isSafeInteger(ackedBaseId) && ackedBaseId > 0 ? _guestSyncBases.get(remoteSid) : null;
+          if (entry?.pending && entry.pending.baseId === ackedBaseId) {
+            _guestSyncBases.set(remoteSid, { confirmed: entry.pending, pending: null });
+            _syncLog(`deltaBase ACK slot=${peer.slot} baseId=${ackedBaseId}`);
+          }
+          return;
+        }
         // State sync: host received request from guest (sent on lockstep DC)
         if (
           _playerSlot === 0 &&
@@ -16134,6 +16143,7 @@
       };
       if (r.forceFull) entry.forceFull = true;
       if (r.manual) entry.manual = true;
+      if (r.reason) entry.reason = r.reason;
       _scheduledSyncRequests.push(entry);
       _armScheduledSyncClock();
     };
@@ -16151,6 +16161,8 @@
       return ids;
     };
     const afterPush = (group, gens) => (skipped) => {
+      let cssDeliveredAny = false;
+      let cssFailedAny = false;
       group.forEach((r, i) => {
         // Gone, reset (reconnect) or match stopped since: resetPeerState's job.
         if (!_peers[r.targetSid] || epoch !== _syncQueueEpoch || gens[i] !== (_syncQueueGen[r.targetSid] || 0)) return;
@@ -16169,27 +16181,40 @@
         // tick. Count it against the follow-up limit; a closed route waits
         // for reachability instead.
         if ((skipped == null || skipped.includes(r.targetSid)) && reachable(r)) {
+          if (r.reason === 'css-transition-resync') cssFailedAny = true;
           const n = (r.followUp || 0) + 1;
           if (n <= SYNC_FOLLOW_UP_MAX) {
             _syncLog(`coord sync to ${r.targetSid} did not go out; re-queued (${n})`);
             requeue(r, n, null);
           } else _syncLog(`coord sync to ${r.targetSid} did not go out; follow-ups exhausted`);
         } else if (skipped === null || skipped?.includes(r.targetSid)) {
+          if (r.reason === 'css-transition-resync') cssFailedAny = true;
           // A channel can close while the state is being compressed; the
           // send then skips that target. Put its request back unchanged so
           // it goes out when reachable.
           _syncLog(`coord sync re-queued: send to ${r.targetSid} did not go out`);
           requeue(r, r.followUp || 0, null);
-        } else if (unconfirmedFor.has(r.targetSid)) {
-          // A state sent unconfirmed can still change here through a later
-          // rollback, leaving the guest on a state the host no longer has.
-          // Follow up with a fresh sync; each goes out once confirmed or at
-          // its deadline, at most SYNC_FOLLOW_UP_MAX in a row (I1).
-          const n = (r.followUp || 0) + 1;
-          if (n <= SYNC_FOLLOW_UP_MAX) requeue(r, n, _followUpWatches.get(r.targetSid));
-          else _syncLog(`coord sync follow-ups exhausted for ${r.targetSid}`);
+        } else {
+          if (r.reason === 'css-transition-resync') cssDeliveredAny = true;
+          if (unconfirmedFor.has(r.targetSid)) {
+            // A state sent unconfirmed can still change here through a later
+            // rollback, leaving the guest on a state the host no longer has.
+            // Follow up with a fresh sync; each goes out once confirmed or at
+            // its deadline, at most SYNC_FOLLOW_UP_MAX in a row (I1).
+            const n = (r.followUp || 0) + 1;
+            if (n <= SYNC_FOLLOW_UP_MAX) requeue(r, n, _followUpWatches.get(r.targetSid));
+            else _syncLog(`coord sync follow-ups exhausted for ${r.targetSid}`);
+          }
         }
       });
+      if (
+        cssDeliveredAny &&
+        !cssFailedAny &&
+        !_scheduledSyncRequests.some((q) => q.reason === 'css-transition-resync' && !q.watch)
+      ) {
+        _matchHadConfirmedDesync = false;
+        window.KNDesync?.forgetFrom?.(_frameNum);
+      }
     };
     const push = (group, targetSid, extra = {}) => {
       const gens = group.map((r) => _syncQueueGen[r.targetSid] || 0);
@@ -16203,6 +16228,9 @@
         };
       }
       if (group.some((r) => r.manual)) extra = { ...extra, manual: true };
+      if (group.some((r) => r.reason === 'css-transition-resync') && !extra.reason) {
+        extra = { ...extra, reason: 'css-transition-resync' };
+      }
       return Promise.resolve(
         pushSyncState(targetSid, false, { requestIds: requestIdsOf(group), watchFor, ...extra }),
       ).then(afterPush(group, gens));
@@ -17923,13 +17951,35 @@
           if (sceneNow === battleScene) {
             _seenBattleInMatch = true;
           } else if (_seenBattleInMatch && sceneNow === cssScene && _lastTransitionScene !== cssScene) {
+            _seenBattleInMatch = false;
             if (_matchHadConfirmedDesync) {
-              _syncLog(`CSS-TRANSITION-RESYNC f=${_frameNum} (post-battle confirmed desync -> resyncing all guests)`);
-              _matchHadConfirmedDesync = false;
-              _seenBattleInMatch = false;
-              pushSyncState(null, false, { reason: 'css-transition-resync' });
-            } else {
-              _seenBattleInMatch = false;
+              const remainingSids = _syncTargetsFor(null)
+                .map((t) => t.sid)
+                .filter((sid, i, all) => all.indexOf(sid) === i);
+              if (remainingSids.length > 0) {
+                const deadlineAt = performance.now() + SYNC_COORD_TIMEOUT_MS;
+                for (const sid of remainingSids) {
+                  const existing = _scheduledSyncRequests.find((r) => r.targetSid === sid && !r.replayRetry);
+                  if (existing) {
+                    if (existing.followUp) existing.watch = null;
+                    if (existing.targetFrame < _frameNum) existing.targetFrame = _frameNum;
+                    existing.reason = 'css-transition-resync';
+                  } else {
+                    _scheduledSyncRequests.push({
+                      targetFrame: _frameNum,
+                      targetSid: sid,
+                      deadlineAt,
+                      reason: 'css-transition-resync',
+                    });
+                  }
+                }
+                _armScheduledSyncClock();
+                _syncLog(
+                  `CSS-TRANSITION-RESYNC f=${_frameNum} (post-battle confirmed desync -> scheduled broadcast resync for ${remainingSids.length} guest(s))`,
+                );
+              } else {
+                _matchHadConfirmedDesync = false;
+              }
             }
           }
           if (sceneNow >= 0) _lastTransitionScene = sceneNow;
@@ -19072,7 +19122,12 @@
   let _proactivePushInFlight = false; // separate flag so proactive pushes never block explicit sync-requests
 
   // Host: per-guest XOR delta base (cleared in stop/stopSync/resetPeerState).
-  const _guestSyncBases = new Map(); // sid -> { baseId: number, bytes: Uint8Array }
+  // sid -> { confirmed: { baseId: number, bytes: Uint8Array } | null, pending: { baseId: number, bytes: Uint8Array } | null }
+  // Deltas are sent only when `confirmed` is set and no unacknowledged `pending`
+  // base is in flight; recording a new `pending` send clears `confirmed` so
+  // memory stays bounded to one buffer per guest and older tabs (which never
+  // send `sync-base-ack`) always receive full states automatically.
+  const _guestSyncBases = new Map();
   let _nextSyncBaseId = 1;
   // Guest: latest explicit host state base applied on this page.
   let _guestSyncBase = null; // { baseId: number, bytes: Uint8Array } | null
@@ -19759,10 +19814,6 @@
 
           // Keep a locally confirmed history separate from a transport handoff.
           if (proofFor && currentState.length > 0) options.reconnectDebt.historyProven = true;
-          if (!isProactive && (options.manual || options.reason === 'css-transition-resync')) {
-            _matchHadConfirmedDesync = false;
-            window.KNDesync?.forgetFrom?.(frame);
-          }
 
           // By target sid: the number of the request this state answers, if any.
           const requestIds = (!isProactive && options.requestIds) || {};
@@ -19809,7 +19860,14 @@
                 ..._resyncExtrasFields(extras),
               });
               if (!isProactive && nextBaseId > 0) {
-                _guestSyncBases.set(targetSid, { baseId: nextBaseId, bytes: currentState.slice() });
+                _guestSyncBases.set(targetSid, {
+                  confirmed: null,
+                  pending: { baseId: nextBaseId, bytes: currentState.slice() },
+                });
+              }
+              if (!isProactive && options.manual) {
+                _matchHadConfirmedDesync = false;
+                window.KNDesync?.forgetFrom?.(frame);
               }
               _settleSentSnapshotInputs(targetSid, _peers[targetSid].slot, frame);
               // Handed over whole: a follow-up may be skipped if nothing
@@ -19825,7 +19883,7 @@
               _syncLog(
                 `socket sync too large (${b64KB}KB b64 > ${Math.round(SOCKET_SYNC_B64_SOFT_LIMIT / 1024)}KB), falling back to DC chunks`,
               );
-              return await sendSyncChunks(
+              const skipped = await sendSyncChunks(
                 currentState,
                 frame,
                 targets,
@@ -19838,9 +19896,14 @@
                 reconnectFenceCurrent,
                 proofFor,
               );
+              if (!isProactive && options.manual && targets.length > 0 && skipped.length < targets.length) {
+                _matchHadConfirmedDesync = false;
+                window.KNDesync?.forgetFrom?.(frame);
+              }
+              return skipped;
             }
           } else {
-            return await sendSyncChunks(
+            const skipped = await sendSyncChunks(
               currentState,
               frame,
               targets,
@@ -19853,6 +19916,11 @@
               reconnectFenceCurrent,
               proofFor,
             );
+            if (!isProactive && options.manual && targets.length > 0 && skipped.length < targets.length) {
+              _matchHadConfirmedDesync = false;
+              window.KNDesync?.forgetFrom?.(frame);
+            }
+            return skipped;
           }
           return [];
         } catch (err) {
@@ -19927,7 +19995,8 @@
           if (escalation && !attempts.some((a) => a.sid === t.sid && _recovery.current(a))) return 'skipped';
           if (mayDeliver && !mayDeliver(t)) return 'skipped';
           if (!_syncTargetCurrent(t)) return 'dropped';
-          const baseEntry = !isProactive && !escalation && !proofFor ? _guestSyncBases.get(t.sid) : null;
+          const baseRecord = !isProactive && !escalation && !proofFor ? _guestSyncBases.get(t.sid) : null;
+          const baseEntry = baseRecord && !baseRecord.pending ? baseRecord.confirmed : null;
           let payload;
           if (!t.forceFull && baseEntry && baseEntry.bytes.length === rawState.length) {
             const xorData = rawState.slice();
@@ -19983,7 +20052,12 @@
             proofFor,
           );
           if (outcome === 'sent' && !isProactive && nextBaseId > 0 && _syncTargetCurrent(t)) {
-            _guestSyncBases.set(t.sid, { baseId: nextBaseId, bytes: rawState.slice() });
+            _guestSyncBases.set(t.sid, {
+              confirmed: null,
+              pending: { baseId: nextBaseId, bytes: rawState.slice() },
+            });
+          } else if (outcome === 'failed' && !isProactive && _syncTargetCurrent(t)) {
+            _guestSyncBases.delete(t.sid);
           }
           return outcome;
         });
@@ -20726,6 +20800,20 @@
       _syncLog(`loadState: ${Math.round(bytes.length / 1024)}KB, ${(lt1 - lt0).toFixed(1)}ms`);
     }
 
+    if (
+      !fromProactive &&
+      nextBaseId > 0 &&
+      typeof _guestSyncBase !== 'undefined' &&
+      _guestSyncBase?.baseId === nextBaseId &&
+      typeof _peers !== 'undefined'
+    ) {
+      const hostDc = Object.values(_peers).find((p) => p.slot === 0)?.dc;
+      if (hostDc?.readyState === 'open') {
+        try {
+          hostDc.send(`sync-base-ack:${nextBaseId}`);
+        } catch (_) {}
+      }
+    }
     if (frame != null) _trainingCapture?.rewind(frame);
     else _trainingCapture?.pause();
     const timelineAligned = frame != null && _frameNum === frame;
@@ -21359,7 +21447,6 @@
       if (_playerSlot === 0) {
         const targets = _syncTargetsFor(null);
         if (!targets.length) return { sent: false, reason: 'no-peers' };
-        _matchHadConfirmedDesync = false;
         pushSyncState(null, false, { manual: true, reason: 'manual-resync' });
         return { sent: true };
       }

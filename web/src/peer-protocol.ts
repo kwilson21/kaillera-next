@@ -68,6 +68,7 @@ const TEXT_GRAMMAR = {
     'sync-request-manual': '',
     'sync-request-full-at': `:${INT}`,
     'sync-request-id': ':\\d+',
+    'sync-base-ack': ':\\d+',
     phase: `:${INT}:${INT}:${INT}`,
     'sync-hash': `:${INT}:${INT}`,
     'sync-request': '',
