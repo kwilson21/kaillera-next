@@ -19,7 +19,7 @@ function room() {
       _syncIsProactive=false, _syncIsRegions=false, _syncAnswerFor=0,
       _syncLastChunkProgressLogAt=0, _syncChunkSessionId=0,
       _syncChunkTimeoutTimer=null, _rearmSyncChunkDeadline=null,
-      _hostNumbersAnswers=false, complete=0;
+      _hostNumbersAnswers=false, _syncBaseId=0, _syncNextBaseId=0, complete=0;
     const _peerBoundary=()=>({peerText:()=>true}), _requestIdFrom=n=>Number.isSafeInteger(n)&&n>0?n:0,
       _resyncExtrasFromText=(t)=>({text:t}),
       _syncLog=()=>{}, performance={now:()=>1000},
@@ -92,7 +92,8 @@ test('actual decoder discards an old channel or match result even when fallback 
       let _syncQueueEpoch=1, owns=true, resolveDecode, applied=0;
       let _syncChunks=[new Uint8Array([1])], _syncExpected=1,
         _syncRecoveryId=17, _syncExtras=null, _syncFrame=1000, _syncIsFull=true,
-        _syncIsProactive=false, _syncIsRegions=false, _syncAnswerFor=0;
+        _syncIsProactive=false, _syncIsRegions=false, _syncAnswerFor=0,
+        _syncBaseId=0, _syncNextBaseId=0;
       const _syncLog=()=>{}, _decodingSyncAnswer=fn=>fn();
       const decompressState=()=>new Promise(resolve=>{resolveDecode=resolve});
       const _handleDecodedSyncPayload=()=>{applied++};

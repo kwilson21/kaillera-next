@@ -140,8 +140,18 @@
   const RECOVERY_UNVERIFIED = 'Recovery unverified. The host can end this match.';
   let _gameResyncEnabled = true;
   let _gameDualInputEnabled = false;
+  let _desyncToastShown = false;
   let previousPlayers = {};
   let previousSpectators = {};
+
+  const resetDesyncUiState = () => {
+    _desyncToastShown = false;
+    const badgeEl = document.getElementById('info-desync-badge');
+    if (badgeEl) {
+      badgeEl.textContent = '';
+      badgeEl.classList.add('hidden');
+    }
+  };
 
   // Page lifecycle state machine from the TypeScript core (web/src/session.ts).
   // Stage 2: the machine says whether a game is on for this page.
@@ -1805,6 +1815,7 @@
     mode = normalizeMode(data.mode ?? mode);
     _gameResyncEnabled = data.resyncEnabled !== false;
     _gameDualInputEnabled = data.dualInputEnabled === true;
+    resetDesyncUiState();
     _takeRoomGameId(data.gameId);
     applyHostRomFromData(data);
     if (KNState.matchId !== (data.matchId || null)) _clearMatchIntegrity();
@@ -1968,6 +1979,7 @@
       engine.stop({ keepAudioForMatch: data.reason === 'host-rewind' ? endedMatchId : null });
       engine = null;
     }
+    resetDesyncUiState();
     KNState.matchId = null;
     hibernateEmulator();
     const gameEl = document.getElementById('game');
@@ -2023,6 +2035,7 @@
       engine.stop();
       engine = null;
     }
+    resetDesyncUiState();
     const reason = data?.reason ?? 'closed';
     const expired = reason === 'host-timeout';
     if (expired) {
@@ -4101,6 +4114,7 @@
       engine.stop();
       engine = null;
     }
+    resetDesyncUiState();
 
     // Spectators and streaming guests receive video via #stream-overlay —
     // keep #game hidden so the EJS canvas doesn't bleed through.
@@ -4266,7 +4280,11 @@
           overlay.classList.remove('hidden');
           const text = document.getElementById('reconnect-text');
           const rejoinBtn = document.getElementById('reconnect-rejoin');
-          if (text) text.textContent = 'Connection lost — reconnecting & resyncing...';
+          const syncActive = engine?.isSyncEnabled?.() ?? _gameResyncEnabled;
+          if (text)
+            text.textContent = syncActive
+              ? 'Connection lost — reconnecting & resyncing...'
+              : 'Connection lost — reconnecting...';
           if (rejoinBtn) rejoinBtn.classList.add('hidden');
         }
       },
@@ -4492,6 +4510,7 @@
       engine.stop();
       engine = null;
     }
+    resetDesyncUiState();
     // Signal homepage to show feedback prompt
     try {
       localStorage.setItem('kn-feedback-prompt', '1');
@@ -4794,6 +4813,13 @@
 
     const endBtn = document.getElementById('toolbar-end');
     if (endBtn) endBtn.style.display = isHost ? '' : 'none';
+
+    const resyncBtn = document.getElementById('toolbar-resync');
+    if (resyncBtn) {
+      const canManualResync = !isSpectator && mode !== 'streaming';
+      resyncBtn.style.display = canManualResync ? '' : 'none';
+      resyncBtn.disabled = !canManualResync;
+    }
   };
 
   const hideToolbar = () => {
@@ -4838,12 +4864,22 @@
     const info = engine?.getInfo?.() ?? null;
 
     const headerEl = document.getElementById('info-header');
+    const badgeEl = document.getElementById('info-desync-badge');
     const statsEl = document.getElementById('info-stats');
     const peersEl = document.getElementById('info-peers');
 
     const usesGamepad = !!window.GamepadManager?.hasGamepad?.(mySlot);
     const panel = _roomView.infoPanel(info, usesGamepad);
     if (headerEl) headerEl.textContent = panel.header;
+    if (badgeEl) {
+      if (info?.desyncConfirmed) {
+        badgeEl.textContent = 'Desync detected';
+        badgeEl.classList.remove('hidden');
+      } else {
+        badgeEl.textContent = '';
+        badgeEl.classList.add('hidden');
+      }
+    }
     if (statsEl) statsEl.textContent = panel.stats;
     if (peersEl) peersEl.textContent = panel.peers;
   };
@@ -5731,6 +5767,29 @@
         closeMoreDropdown();
         toggleInfoOverlay();
       });
+
+    const toolbarResync = document.getElementById('toolbar-resync');
+    if (toolbarResync)
+      toolbarResync.addEventListener('click', () => {
+        closeMoreDropdown();
+        const res = engine?.manualResync?.();
+        if (!res) return;
+        if (res.sent) {
+          showToast(isHost ? 'Resyncing all players...' : 'Resync requested from host...');
+        } else if (res.reason === 'cooldown') {
+          const sec = Math.max(1, Math.ceil((res.cooldownRemainingMs || 0) / 1000));
+          showToast(`Please wait ${sec}s before requesting another resync`, 'warn');
+        } else if (res.reason === 'no-peers') {
+          showToast('No connected players to resync');
+        }
+      });
+
+    window.KNDesync?.events?.addEventListener('desync-confirmed', () => {
+      if (!_desyncToastShown && isGameRunning()) {
+        _desyncToastShown = true;
+        showToast('Players may be out of sync \u2014 use Menu \u2192 Resync', 'warn');
+      }
+    });
 
     // Mobile: tap info overlay to expand/collapse details
     const infoOverlay = document.getElementById('info-overlay');

@@ -80,7 +80,7 @@ const fixture = (
     let _pendingResyncState = {frame: stateFrame, bytes: new Uint8Array(2)};
     let _lastAppliedRecoveryId = 0, _resyncCount = 0, _consecutiveResyncs = 0;
     const KNState = {};
-    const _applyResyncExtras = () => {}, recaptureManualRunner = () => {}, _setLastSyncState = () => {};
+    const _applyResyncExtras = () => {}, recaptureManualRunner = () => {}, _setGuestSyncBase = () => {};
     const _resetStrictMenuResends = () => {};
     const _settleInputsAtResync = () => { throw Error('settled-test-boundary'); };
     const _hasKnSync = true, _syncBufSize = capacity;
@@ -255,6 +255,7 @@ for (const transport of ['channel', 'socket']) {
       const _remoteInputs = { 1: {} };
       const _hostReconnectFenceVersion = 0, _workerCoprocPending = null, _syncQueueEpoch = 1;
       const _syncQueueGen = {}, _followUpWatches = new Map(), _syncSendChains = {}, _syncChainMovedAt = {};
+      const _guestSyncBases = new Map(); let _nextSyncBaseId = 1, _matchHadConfirmedDesync = false;
       const _ranBeforeDelayChange = null, _queuedSyncPushes = new Map();
       const socket = { id: 'host', connected: true }, SOCKET_SYNC_B64_SOFT_LIMIT = 100;
       const SYNC_SEND_LOW_WATER = 1, SYNC_SEND_POLL_MS = 1, SYNC_SEND_STALL_MS = 1000;
@@ -299,12 +300,16 @@ for (const transport of ['channel', 'socket']) {
         _syncSendChains.guest = new Promise((resolve) => { releaseChain = resolve; });
         const push = pushSyncState('guest', false, {transport, watchFor: ['guest'], requestIds: {guest: 3}});
         if (transport === 'channel') {
-          finishCompression(new Uint8Array(1));
+          releaseChain();
           await Promise.resolve();
+          await Promise.resolve();
+          if (invalidate) _feedWatchedFrame(mod, 1, 2186, () => mispredictions++);
+          finishCompression(new Uint8Array(1));
+        } else {
+          if (invalidate) _feedWatchedFrame(mod, 1, 2186, () => mispredictions++);
+          finishCompression({data:'x', compressedSize:1});
+          releaseChain();
         }
-        if (invalidate) _feedWatchedFrame(mod, 1, 2186, () => mispredictions++);
-        if (transport === 'socket') finishCompression({data:'x', compressedSize:1});
-        releaseChain();
         const skipped = await push;
         if (missingAtHandoff) history[2186] = {};
         const watch = _followUpWatches.get('guest');
@@ -443,7 +448,7 @@ test('an accepted coordinated request supersedes a replay retry before handoff',
       `
     const PHASE_RUNNING = 1, PHASE_STOPPED = 2, _phase = PHASE_RUNNING, _playerSlot = 0;
     const SYNC_COORD_TIMEOUT_MS = 3000, _SYNC_REQUEST_COOLDOWN_MS = 5000;
-    const _syncRequestCooldowns = new Map(), _directAnswerNewest = new Map(), _followUpWatches = new Map();
+    const _syncRequestCooldowns = new Map(), _directAnswerNewest = new Map(), _followUpWatches = new Map(), _guestSyncBases = new Map();
     const dc = {readyState: 'open'}, syncDc = {readyState: 'open'};
     const _peers = {guest: {slot: 1, dc, syncDc}}, _syncQueueEpoch = 1, _syncQueueGen = {};
     const _useCRollback = true, _liveStateConfirmed = () => true, _syncLog = () => {};

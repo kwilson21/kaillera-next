@@ -188,7 +188,7 @@
               <div class="host-options-row">
                 <label
                   title="Keeps players in sync by reloading guests from the host after reconnects, mobile app switches, network changes, or long input dropouts."
-                  ><input type="checkbox" id="opt-resync" checked /> Resync <span class="opt-hint">(auto)</span></label
+                  ><input type="checkbox" id="opt-resync" checked /> Auto-resync on reconnect</label
                 >
               </div>
               <div class="host-options-row" id="dual-input-option">
@@ -374,6 +374,7 @@
             <button id="share-watch" class="more-option" role="menuitem">Watch Link</button>
           </div>
           <button id="toolbar-info" class="more-option" role="menuitem">Info</button>
+          <button id="toolbar-resync" class="more-option" type="button" role="menuitem">Resync</button>
           <button id="toolbar-remap" class="more-option" role="menuitem">Remap</button>
           <button id="toolbar-settings" class="more-option" role="menuitem">Controller Settings</button>
           <button id="toolbar-diagnostic-images" class="more-option" role="menuitemcheckbox" aria-checked="false">
@@ -405,6 +406,7 @@
     <!-- In-game info overlay -->
     <div id="info-overlay" class="hidden">
       <div id="info-header"></div>
+      <div id="info-desync-badge" class="info-desync-badge hidden" role="status"></div>
       <div id="info-stats"></div>
       <div id="info-peers"></div>
       <button

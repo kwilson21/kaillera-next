@@ -153,6 +153,16 @@
       "reason": "Tooltip of the removed Dual input mode setting."
     },
     {
+      "id": "toolbar-resync",
+      "source": "web/play.html",
+      "reason": "v1 menu Resync button; v2 uses #v2-manual-resync-btn inside #v2-desync-banner per ADR D14."
+    },
+    {
+      "id": "info-desync-badge",
+      "source": "web/play.html",
+      "reason": "v1 info overlay desync badge; v2 surfaces desync status via #v2-desync-banner per ADR D14."
+    },
+    {
       "id": "st-waking",
       "source": "web/index.html",
       "reason": "Owner decision: the waking spinner is removed (landing page only; absent from play.html)."

@@ -13,7 +13,7 @@ type Filter = (from: number, m: CheckpointWire) => boolean;
 test('verified first inputs update pacing and freshness before the next frame', () => {
   const source = readFileSync(new URL('../../web/static/netplay-rollback.js', import.meta.url), 'utf8');
   const resume = source.indexOf('const _checkpointResume =');
-  const begin = source.indexOf("_setLastSyncState(null, 'verified checkpoint');", resume);
+  const begin = source.indexOf("_setGuestSyncBase(null, 'verified checkpoint');", resume);
   const end = source.indexOf('_unsafeCheckpointRoutes.clear();', begin);
   assert.ok(resume >= 0 && begin > resume && end > begin);
   const r = 1171;
@@ -38,7 +38,7 @@ test('verified first inputs update pacing and freshness before the next frame', 
       _inputFromTuple: (input: Input) => input,
       _settleInputsBefore: () => {},
       _feedCInput: () => {},
-      _setLastSyncState: () => {},
+      _setGuestSyncBase: () => {},
       performance: { now: () => 500 },
       m: null,
     });

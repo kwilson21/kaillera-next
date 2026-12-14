@@ -65,8 +65,10 @@ const TEXT_GRAMMAR = {
     'rb-init-frame': `:${INT}`,
     'reconnect-sync-request-v1': ':\\d+',
     'sync-request-full': '',
+    'sync-request-manual': '',
     'sync-request-full-at': `:${INT}`,
     'sync-request-id': ':\\d+',
+    'sync-base-ack': ':\\d+',
     phase: `:${INT}:${INT}:${INT}`,
     'sync-hash': `:${INT}:${INT}`,
     'sync-request': '',
@@ -74,6 +76,8 @@ const TEXT_GRAMMAR = {
     'sync-request-at': `:${INT}`,
   },
   'sync-state': {
+    // sync-base-id:<baseId>:<nextBaseId> (sent ordered immediately before sync-start)
+    'sync-base-id': ':\\d+:\\d+',
     // sync-start:<frame>:<chunks>:<full 0|1>:<proactive 0|1>
     'sync-start': `:${INT}:\\d+:(?:[01]:[01]|1:0:[1-9]\\d*)`,
     'sync-regions-start': `:${INT}:\\d+`,
@@ -176,6 +180,8 @@ const SyncStateSocket = s.struct({
   requestId: s.optional(s.number()),
   reconnectProofFor: s.optional(s.number()),
   reconnectMatch: s.optional(s.string()),
+  baseId: s.optional(s.number()),
+  nextBaseId: s.optional(s.number()),
   // The hidden words and RSP HLE state (base64) taken with it; absent from an
   // older host, and from a core without the exports.
   hiddenWords: s.optional(s.array(s.number())),

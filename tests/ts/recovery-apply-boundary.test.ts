@@ -15,12 +15,12 @@ function decoder() {
  let _syncApplyDeferredAt = 0;
  const _armGuestRecoveryClock = () => {};
  ${between('  const _stageGuestRecovery =', '  const _serviceGuestRecoveryBoundary =')}
- const _endsResyncRequest=()=>false,_syncLog=()=>{},_keepsAwaitedAnswer=()=>false;
- let _resyncRequestInFlight=false;const _resyncRequestId=0,_lastSyncState={length:1};
+ const _endsResyncRequest=()=>false,_syncLog=()=>{},_keepsAwaitedAnswer=()=>false,_setGuestSyncBase=()=>{};
+ let _resyncRequestInFlight=false,_guestSyncBase={baseId:1,bytes:new Uint8Array([1])};const _resyncRequestId=0,_lastSyncState={length:1};
  let finishXor;const workerPost=()=>new Promise(r=>finishXor=r);
  ${reconnectProofSource(source)}
  ${decode}
- globalThis.receive=(frame,isFull=true,recoveryId=0)=>_handleDecodedSyncPayload({decompressed:{length:1},frame,isFull,isProactive:false,isRegions:false,wireSize:1,source:'socket',answerFor:0,recoveryId});
+ globalThis.receive=(frame,isFull=true,recoveryId=0)=>_handleDecodedSyncPayload({decompressed:new Uint8Array([1]),frame,isFull,isProactive:false,isRegions:false,wireSize:1,source:'socket',answerFor:0,recoveryId,baseId:isFull?0:1,nextBaseId:2});
  `,
     c,
   );
@@ -65,7 +65,7 @@ for (const [label, refuses, warning, guarded] of [
  const mod={HEAPU8:new Uint8Array(16),_kn_sync_write:()=>{calls.push('write');return 0},_kn_set_frame:f=>{calls.push('frame');if(!refuses)native=f},_kn_get_frame:()=>native};
  const _applyResyncExtras=(m,extras)=>calls.push(extras);
  const window={EJS_emulator:{gameManager:{Module:mod}}},performance={now:()=>0};
- const ensureSyncBuffer=()=>{},_syncLog=()=>{},recaptureManualRunner=()=>{},_setLastSyncState=()=>{};
+ const ensureSyncBuffer=()=>{},_syncLog=()=>{},recaptureManualRunner=()=>{},_setGuestSyncBase=()=>{};
  const _resetStrictMenuResends=()=>{};
  const _handleCoreFatal=()=>{_coreFatalError=true};
  const _settleInputsAtResync=()=>{acks++;throw Error('settled-test-boundary')};

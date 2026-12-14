@@ -3206,6 +3206,7 @@
       pushSyncState(null, false, { escalation: attempts });
       return;
     }
+    if (!_syncEnabled) return;
     const hostDc = Object.values(_peers).find((p) => p.slot === 0)?.dc;
     if (hostDc?.readyState !== 'open') return;
     _clearSyncTarget();
@@ -3438,6 +3439,13 @@
 
   const _syncRequestCooldowns = new Map();
   const _SYNC_REQUEST_COOLDOWN_MS = 5000;
+  let _manualResyncLastAt = 0;
+  let _matchHadConfirmedDesync = false;
+  let _seenBattleInMatch = false;
+  let _lastTransitionScene = -1;
+  const _onDesyncConfirmed = () => {
+    _matchHadConfirmedDesync = true;
+  };
 
   // Lockstep state
   let _lockstepReadyPeers = {}; // remoteSid -> true when peer signals lockstep-ready
@@ -3993,7 +4001,7 @@
   // run the frames it covers again itself; the state is run on with what the
   // roster filed (the masks, a removed player's cut).
   const _askHostStateForLateRoster = (tag, why) => {
-    if (_playerSlot === 0) return;
+    if (_playerSlot === 0 || !_syncEnabled) return;
     if (_resyncRequestInFlight) {
       _syncLog(`${tag}: a resync request is out already; its state is run on with what the roster filed`);
       return;
@@ -5152,6 +5160,8 @@
   let _syncExtras = null;
   let _syncFrame = 0; // frame number of incoming sync
   let _syncIsFull = true; // true=full state, false=XOR delta
+  let _syncBaseId = 0;
+  let _syncNextBaseId = 0;
   let _syncChunkTimeoutTimer = null;
   // Restarts the chunk deadline of the transfer being received; null when none is.
   let _rearmSyncChunkDeadline = null;
@@ -5313,6 +5323,7 @@
     const asks = _owedResyncAsksAgain;
     _owedResync = false;
     _owedResyncAsksAgain = 0;
+    _resyncRequestIsManual = false;
     _syncLog(`RESYNC-REASK-GIVEUP f=${_frameNum}: ${why} (asked again ${asks}/${RESYNC_MAX_ASKS_AGAIN})`);
     KNEvent('resync-reask-giveup', 'No resync from the host after asking again', { asks, why });
   };
@@ -5320,25 +5331,32 @@
   // the host, or over the socket when that channel is not open.
   const _askAgainForOwedResync = () => {
     if (!_owedResync || _playerSlot === 0 || _phase !== PHASE_RUNNING) return;
+    if (!_syncEnabled && !_resyncRequestIsManual) {
+      _stopAskingForOwedResync('auto-resync is off');
+      return;
+    }
     _owedResyncAsksAgain++;
     const ask = `${_owedResyncAsksAgain}/${RESYNC_MAX_ASKS_AGAIN}`;
     const debt = _reconnectAnswerDebt?.id === _resyncRequestId ? _reconnectAnswerDebt : null;
-    _setLastSyncState(null, 'resync-reask');
+    _setGuestSyncBase(null, 'resync-reask');
     _clearSyncTarget();
+    const reqKind = _resyncRequestIsManual ? 'sync-request-manual' : 'sync-request-full';
     const hostDc = Object.values(_peers).find((p) => p.slot === 0)?.dc;
     if (hostDc?.readyState === 'open') {
       const requestId = _beginResyncRequest(-1, true);
       try {
-        _sendResyncRequest(hostDc, requestId, 'sync-request-full');
+        _sendResyncRequest(hostDc, requestId, reqKind);
         if (debt?.status === 'waiting' && _reconnectAnswerScopeCurrent(debt.scope)) debt.id = requestId;
-        _syncLog(`RESYNC-REASK f=${_frameNum} ask=${ask}: sent sync-request-full to the host`);
+        _syncLog(`RESYNC-REASK f=${_frameNum} ask=${ask}: sent ${reqKind} to the host`);
         return;
       } catch (e) {
         _resyncRequestInFlight = false;
         _syncLog(`RESYNC-REASK f=${_frameNum} ask=${ask}: channel send failed: ${e}`);
       }
     }
-    if (_requestSocketFullResync('resync-reask', true)) {
+    if (
+      _requestSocketFullResync(_resyncRequestIsManual ? 'manual-resync' : 'resync-reask', true, _resyncRequestIsManual)
+    ) {
       if (debt?.status === 'waiting' && _reconnectAnswerScopeCurrent(debt.scope)) debt.id = _resyncRequestId;
       _syncLog(`RESYNC-REASK f=${_frameNum} ask=${ask}: sent over the socket`);
       return;
@@ -5359,6 +5377,7 @@
   // request as it always did, or the flag would only clear at its deadline.
   let _hostNumbersAnswers = false;
   let _syncAnswerFor = 0; // the request the state being assembled answers
+  let _resyncRequestIsManual = false;
   // The frame the newest request named (-1 = it named none). A late answer
   // from before it is dropped whether or not the target is still live: the
   // target's deadline gives the target up, not the frame the guest asked at
@@ -5761,7 +5780,8 @@
     _owedResync = false;
     _owedResyncAsksAgain = 0;
     _clearLifecycleResyncGuard('verified checkpoint');
-    _setLastSyncState(null, 'verified checkpoint');
+    _guestSyncBases.clear();
+    _setGuestSyncBase(null, 'verified checkpoint');
     // Authored checkpoint inputs establish the confirmed frame and its time.
     // Saved-match placeholders use the input channel for confirmation.
     const verifiedAt = run.returning > 0 ? performance.now() : null;
@@ -6420,7 +6440,7 @@
   const _requestIdFrom = (value) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
   // `again`: the deadline asking again for an owed resync; any other request,
   // "now" or at a frame, marks the resync owed and starts its count afresh.
-  const _beginResyncRequest = (at = -1, again = false) => {
+  const _beginResyncRequest = (at = -1, again = false, manual = false) => {
     _resyncRequestInFlight = true;
     _resyncRequestSentAt = performance.now();
     _resyncRequestId++;
@@ -6429,6 +6449,7 @@
     if (!again) {
       _owedResync = true;
       _owedResyncAsksAgain = 0;
+      _resyncRequestIsManual = !!manual;
     }
     return _resyncRequestId;
   };
@@ -7129,7 +7150,7 @@
     _syncLog(`${reason}: lifecycle resync guard cleared`);
   }
 
-  function _requestSocketFullResync(reason, again = false) {
+  function _requestSocketFullResync(reason, again = false, manual = false) {
     if (_reconnectAnswerDebt && _reconnectAnswerScopeCurrent(_reconnectAnswerDebt.scope)) return false;
     if (_playerSlot === 0 || _phase !== PHASE_RUNNING || !socket) return false;
     const hostEntry = _peerEntryForSlot(0);
@@ -7140,7 +7161,7 @@
     }
     try {
       _beginLifecycleResyncGuard(reason);
-      const requestId = _beginResyncRequest(-1, again);
+      const requestId = _beginResyncRequest(-1, again, manual);
       _clearSyncTarget();
       _signalSocket.emit('data-message', {
         type: 'sync-request-full-socket',
@@ -7207,12 +7228,25 @@
       _syncLog(`socket sync-request-full ignored — unknown requester ${requesterSid || 'null'}`);
       return;
     }
+    const manual = msg.reason === 'manual-resync';
+    if (manual) {
+      const now = Date.now();
+      const lastRequest = _syncRequestCooldowns.get(requesterSid) || 0;
+      if (now - lastRequest < _SYNC_REQUEST_COOLDOWN_MS) {
+        _syncLog(`rate-limited socket manual resync from ${requesterSid}`);
+        return;
+      }
+      _syncRequestCooldowns.set(requesterSid, now);
+    }
     _syncLog(`received socket sync-request-full from ${requesterSid} reason=${msg.reason || 'unknown'}`);
+    if (typeof _guestSyncBases !== 'undefined') _guestSyncBases.delete(requesterSid);
     // Watched and followed up like a data-channel request, over the socket
     // (specs/sync_follow_up.qnt, SOCKET_WATCHED).
     _answerDirectSyncRequest(requesterSid, _requestIdFrom(msg.requestId), {
       transport: 'socket',
       reason: msg.reason || 'socket-request',
+      manual,
+      forceFull: true,
     });
   };
 
@@ -7242,6 +7276,8 @@
           frame,
           isFull: !!msg.full,
           isProactive: !!msg.proactive,
+          baseId: Number.isSafeInteger(msg.baseId) ? msg.baseId : 0,
+          nextBaseId: Number.isSafeInteger(msg.nextBaseId) ? msg.nextBaseId : 0,
           wireSize: msg.compressedSize || 0,
           source: 'socket',
           answerFor,
@@ -9270,11 +9306,11 @@
         // Only guests should null their delta base on reconnect.
         // Host needs its delta base to survive peer lifecycle events.
         if (_playerSlot !== 0) {
-          _setLastSyncState(null, 'reconnect');
+          _setGuestSyncBase(null, 'reconnect');
         }
         const rKnown = _knownPlayers[remoteSid];
         const rName = rKnown ? rKnown.playerName : `P${(peer.slot ?? 0) + 1}`;
-        setStatus(`${rName} reconnected — resyncing...`);
+        setStatus(_syncEnabled ? `${rName} reconnected — resyncing...` : `${rName} reconnected`);
         _config?.onToast?.(`${rName} reconnected`, 'success', `peer:${peer.slot}`);
         _config?.onReconnecting?.(remoteSid, false);
         _config?.onPeerReconnected?.(remoteSid);
@@ -9302,46 +9338,50 @@
           _consecutiveResyncs = 0;
           _resyncRequestInFlight = false;
           _syncMismatchStreak = 0;
-          // Send sync-request-full to the HOST's lockstep DC (only host handles
-          // sync requests). `ch` is the DC to the reconnected peer — which may
-          // not be the host (e.g. P1 reconnecting to P2).
-          //
-          // IMMEDIATE sync (no -at: suffix): avoids the coord-sync deadlock
-          // where `_frameNum + 15` is unreachable if the local frame counter
-          // is stuck (e.g. BOOT-LOCKSTEP stall). Host pushes state at its
-          // current frame, guest loads at host's frame. Both resume from a
-          // known common point. This is the reconnect path — there is no
-          // "in-progress gameplay" to preserve via coordination.
-          const hostPeer = Object.values(_peers).find((p) => p.slot === 0);
-          const hostDc = hostPeer?.dc;
-          if (hostDc?.readyState === 'open') {
-            _clearSyncTarget();
-            const _reconnectRequestId = _beginResyncRequest();
-            try {
-              const qualify =
-                peer.slot === 0 &&
-                _phase === PHASE_RUNNING &&
-                _useCRollback &&
-                !_isSpectator &&
-                !_lateJoin &&
-                _activeRoster?.size >= 3 &&
-                _activeRoster.has(0) &&
-                _activeRoster.has(_playerSlot);
-              if (qualify && _reconnectProofStatus(remoteSid) !== false) {
-                _startsReconnectAnswerDebt(remoteSid, peer, _reconnectRequestId);
-              } else {
-                const sent = _sendResyncRequest(hostDc, _reconnectRequestId, 'sync-request-full');
-                if (sent) {
-                  _syncLog(`reconnect resync: sent sync-request-full request=${_reconnectRequestId}`);
+          if (_syncEnabled) {
+            // Send sync-request-full to the HOST's lockstep DC (only host handles
+            // sync requests). `ch` is the DC to the reconnected peer — which may
+            // not be the host (e.g. P1 reconnecting to P2).
+            //
+            // IMMEDIATE sync (no -at: suffix): avoids the coord-sync deadlock
+            // where `_frameNum + 15` is unreachable if the local frame counter
+            // is stuck (e.g. BOOT-LOCKSTEP stall). Host pushes state at its
+            // current frame, guest loads at host's frame. Both resume from a
+            // known common point. This is the reconnect path — there is no
+            // "in-progress gameplay" to preserve via coordination.
+            const hostPeer = Object.values(_peers).find((p) => p.slot === 0);
+            const hostDc = hostPeer?.dc;
+            if (hostDc?.readyState === 'open') {
+              _clearSyncTarget();
+              const _reconnectRequestId = _beginResyncRequest();
+              try {
+                const qualify =
+                  peer.slot === 0 &&
+                  _phase === PHASE_RUNNING &&
+                  _useCRollback &&
+                  !_isSpectator &&
+                  !_lateJoin &&
+                  _activeRoster?.size >= 3 &&
+                  _activeRoster.has(0) &&
+                  _activeRoster.has(_playerSlot);
+                if (qualify && _reconnectProofStatus(remoteSid) !== false) {
+                  _startsReconnectAnswerDebt(remoteSid, peer, _reconnectRequestId);
+                } else {
+                  const sent = _sendResyncRequest(hostDc, _reconnectRequestId, 'sync-request-full');
+                  if (sent) {
+                    _syncLog(`reconnect resync: sent sync-request-full request=${_reconnectRequestId}`);
+                  }
+                  if (qualify) setStatus('Legacy game recovery is not verified');
                 }
-                if (qualify) setStatus('Legacy game recovery is not verified');
+              } catch (e) {
+                _syncLog(`reconnect resync send failed: ${e}`);
+                _resyncRequestInFlight = false;
               }
-            } catch (e) {
-              _syncLog(`reconnect resync send failed: ${e}`);
-              _resyncRequestInFlight = false;
+            } else {
+              _syncLog(`reconnect resync: host DC not open, skipping resync request`);
             }
           } else {
-            _syncLog(`reconnect resync: host DC not open, skipping resync request`);
+            _syncLog('reconnect resync skipped: auto-resync is off');
           }
           // Sync-state DC onopen handler preserved for future use
           const syncDc = peer.syncDc;
@@ -9915,11 +9955,21 @@
           if (_playerSlot === 0) syncRequestIdNext = _requestIdFrom(Number(e.data.substring(16)));
           return;
         }
+        if (_playerSlot === 0 && e.data.startsWith('sync-base-ack:')) {
+          const ackedBaseId = Number(e.data.substring(14));
+          const entry = Number.isSafeInteger(ackedBaseId) && ackedBaseId > 0 ? _guestSyncBases.get(remoteSid) : null;
+          if (entry?.pending && entry.pending.baseId === ackedBaseId) {
+            _guestSyncBases.set(remoteSid, { confirmed: entry.pending, pending: null });
+            _syncLog(`deltaBase ACK slot=${peer.slot} baseId=${ackedBaseId}`);
+          }
+          return;
+        }
         // State sync: host received request from guest (sent on lockstep DC)
         if (
           _playerSlot === 0 &&
           (e.data === 'sync-request' ||
             e.data === 'sync-request-full' ||
+            e.data === 'sync-request-manual' ||
             e.data === 'sync-request-regions' ||
             e.data.startsWith('sync-request-at:') ||
             e.data.startsWith('sync-request-full-at:'))
@@ -9927,6 +9977,11 @@
           // The number is for this request only, answered or not.
           const requestId = syncRequestIdNext;
           syncRequestIdNext = 0;
+          const isManualReq = e.data === 'sync-request-manual';
+          const wantsFull =
+            e.data === 'sync-request-full' ||
+            e.data === 'sync-request-manual' ||
+            e.data.startsWith('sync-request-full-at:');
           const now = Date.now();
           const lastRequest = _syncRequestCooldowns.get(remoteSid) || 0;
           if (now - lastRequest < _SYNC_REQUEST_COOLDOWN_MS) {
@@ -9934,11 +9989,11 @@
             return;
           }
           _syncRequestCooldowns.set(remoteSid, now);
-          // Every answer is full, whichever form was asked for (an older
-          // page may still send a plain `sync-request`).
+          if (wantsFull) _guestSyncBases.delete(remoteSid);
+          // Every answer is full or per-guest delta, whichever form was asked for.
           _syncLog(`received ${e.data} from ${remoteSid}`);
           // Coordinated: parse target frame and schedule capture there.
-          // Immediate (no -at: suffix): push now — used for reconnect/visibility/network-change.
+          // Immediate (no -at: suffix): push now — used for reconnect/visibility/network-change/manual.
           const colonIdx = e.data.lastIndexOf(':');
           const targetFrame =
             e.data.includes('-at:') && colonIdx >= 0 ? parseInt(e.data.substring(colonIdx + 1), 10) : NaN;
@@ -9950,16 +10005,26 @@
             // loop below can process the request immediately at
             // current frame if frame pacing can't reach targetFrame
             // in time.
-            _scheduledSyncRequests.push({
+            const scheduled = {
               targetFrame,
               targetSid: remoteSid,
               requestId,
               deadlineAt: performance.now() + SYNC_COORD_TIMEOUT_MS,
-            });
+            };
+            if (wantsFull) scheduled.forceFull = true;
+            _scheduledSyncRequests.push(scheduled);
             _armScheduledSyncClock();
             _syncLog(`coord sync scheduled for ${remoteSid} at frame ${targetFrame}`);
           } else {
-            _answerDirectSyncRequest(remoteSid, requestId, { requestChannel: ch });
+            _answerDirectSyncRequest(
+              remoteSid,
+              requestId,
+              isManualReq
+                ? { requestChannel: ch, manual: true, reason: 'manual-resync', forceFull: true }
+                : wantsFull
+                  ? { requestChannel: ch, forceFull: true }
+                  : { requestChannel: ch },
+            );
           }
         }
         // JSON messages
@@ -10057,6 +10122,8 @@
     let proofForAssembly = 0;
     let proofScopeAssembly = null;
     let extrasNext = null;
+    let baseIdNext = 0;
+    let nextBaseIdNext = 0;
     ch.onmessage = (e) => {
       // Check every message, including binary chunks and answer ids. A
       // replaced host channel is stale even though its peer still has slot 0.
@@ -10071,6 +10138,16 @@
         if (e.data.startsWith('sync-recovery-id:')) {
           const id = Number(e.data.substring(17));
           recoveryIdNext = _peers[_remoteSid]?.slot === 0 && Number.isSafeInteger(id) && id > 0 ? id : 0;
+          return;
+        }
+        if (e.data.startsWith('sync-base-id:')) {
+          if (_peers[_remoteSid]?.slot === 0) {
+            const parts = e.data.split(':');
+            const b = parseInt(parts[1], 10);
+            const nb = parseInt(parts[2], 10);
+            baseIdNext = Number.isSafeInteger(b) && b >= 0 ? b : 0;
+            nextBaseIdNext = Number.isSafeInteger(nb) && nb >= 0 ? nb : 0;
+          }
           return;
         }
         // Only the host sends a state (the rule for headers below).
@@ -10115,14 +10192,18 @@
               _syncExpected = 0;
               return;
             }
-            _syncLog(
-              `sync chunks timeout: ${received}/${_syncExpected} chunks, none for ${SYNC_CHUNK_TIMEOUT_MS}ms — requesting socket full sync`,
-            );
+            _syncLog(`sync chunks timeout: ${received}/${_syncExpected} chunks, none for ${SYNC_CHUNK_TIMEOUT_MS}ms`);
             _syncChunks = [];
             _syncChunksBytes = 0;
             _syncExpected = 0;
             _resyncRequestInFlight = false;
-            _requestSocketFullResync('sync-chunk-timeout');
+            if (_syncEnabled || _resyncRequestIsManual) {
+              _requestSocketFullResync(
+                _resyncRequestIsManual ? 'manual-resync' : 'sync-chunk-timeout',
+                false,
+                _resyncRequestIsManual,
+              );
+            }
           };
           _rearmSyncChunkDeadline = () => {
             if (sessionId !== _syncChunkSessionId) return;
@@ -10143,6 +10224,8 @@
             recoveryIdNext = 0;
             extrasNext = null;
             syncAnswerIdNext = 0;
+            baseIdNext = 0;
+            nextBaseIdNext = 0;
             _syncChunkSessionId++;
             if (_syncChunkTimeoutTimer) {
               clearTimeout(_syncChunkTimeoutTimer);
@@ -10157,6 +10240,10 @@
           _syncExpected = expected;
           _syncIsFull = parts[3] === '1';
           _syncIsProactive = parts[4] === '1';
+          _syncBaseId = baseIdNext;
+          baseIdNext = 0;
+          _syncNextBaseId = nextBaseIdNext;
+          nextBaseIdNext = 0;
           _syncRecoveryId = recoveryIdNext;
           recoveryIdNext = 0;
           _syncExtras = extrasNext;
@@ -10365,6 +10452,7 @@
       }
       delete _syncSendChains[opts.sid];
       delete _syncChainMovedAt[opts.sid];
+      if (typeof _guestSyncBases !== 'undefined') _guestSyncBases.delete(opts.sid);
       if (typeof _dcBufferStaleStreak !== 'undefined') delete _dcBufferStaleStreak[opts.sid];
     }
     if (opts.peer) {
@@ -10474,7 +10562,9 @@
 
       const known = _knownPlayers[remoteSid];
       const name = known ? known.playerName : `P${(peer.slot ?? 0) + 1}`;
-      setStatus(`${name} disconnected — reconnecting & resyncing...`);
+      setStatus(
+        _syncEnabled ? `${name} disconnected — reconnecting & resyncing...` : `${name} disconnected — reconnecting...`,
+      );
       _config?.onToast?.(`${name} disconnected. Reconnecting…`, 'warn', `peer:${peer.slot}`);
       _config?.onReconnecting?.(remoteSid, true);
 
@@ -10500,6 +10590,12 @@
     const peer = _peers[remoteSid];
     if (!peer) return;
     const running = _phase === PHASE_RUNNING;
+    const wasActiveInRoster =
+      peer.slot !== null &&
+      peer.slot !== undefined &&
+      !peer.synthetic &&
+      !_isPeerPendingLateJoin(remoteSid, peer) &&
+      (!_activeRoster || _activeRoster.has(peer.slot));
     if (_playerSlot === 0 && running && !quiet && !peer._intentionalLeave && peer.dc?.readyState === 'open') {
       try {
         peer.dc.send(`dropped:${tell}`);
@@ -10543,6 +10639,35 @@
     _syncLog(`peer hard-disconnected: ${remoteSid} slot: ${peer.slot}`);
     if (_playerSlot === 0 && _phase === PHASE_RUNNING) {
       _broadcastRoster();
+      if (!quiet && wasActiveInRoster && _syncEnabled) {
+        // In a 3P/4P full mesh, a removed player's final in-flight inputs can
+        // arrive at remaining guests and not the host (or vice versa) before
+        // the peer closes. Schedule a coordinated broadcast resync to every
+        // remaining active guest so all converge onto the host's authoritative
+        // post-drop state (same invariant as PEER-RECOVERED).
+        const remainingSids = _syncTargetsFor(null)
+          .map((t) => t.sid)
+          .filter((sid, i, all) => all.indexOf(sid) === i);
+        if (remainingSids.length > 0) {
+          const deadlineAt = performance.now() + SYNC_COORD_TIMEOUT_MS;
+          const scheduledSlots = [];
+          for (const sid of remainingSids) {
+            const existing = _scheduledSyncRequests.find((r) => r.targetSid === sid && !r.replayRetry);
+            if (existing) {
+              if (existing.followUp) existing.watch = null;
+              if (existing.targetFrame < _frameNum) existing.targetFrame = _frameNum;
+            } else {
+              _scheduledSyncRequests.push({ targetFrame: _frameNum, targetSid: sid, deadlineAt });
+            }
+            scheduledSlots.push(_peers[sid]?.slot ?? '?');
+          }
+          _armScheduledSyncClock();
+          _syncLog(
+            `peer-drop resync: host scheduled broadcast sync after slot=${_leftSlot} removed at f=${_frameNum} ` +
+              `guests=${scheduledSlots.join(',')}`,
+          );
+        }
+      }
     }
     // P0-1 funnel: emit peer_left only from the host so the per-session timeline
     // doesn't get N duplicate events (one per remaining observer). Includes the
@@ -12675,6 +12800,7 @@
   // request has the resync request's own deadline (I1), which calls this
   // again; after LATE_JOIN_LOST_HOST_MAX_ASKS unanswered asks it gives up.
   const _resyncAfterLostHost = (source) => {
+    if (!_syncEnabled) return;
     // The step is lateJoinLostHostStep (web/src/resync-request.ts, proved).
     const hostDc = Object.values(_peers).find((p) => p.slot === 0)?.dc;
     const step = window.KNCore.resyncRequest.lateJoinLostHostStep(
@@ -12712,7 +12838,7 @@
       return;
     }
     _lateJoinLostHostAsks++;
-    _setLastSyncState(null, 'late-join-lost-host');
+    _setGuestSyncBase(null, 'late-join-lost-host');
     _clearSyncTarget();
     const requestId = _beginResyncRequest();
     try {
@@ -15231,9 +15357,13 @@
     // Request a FULL (non-delta) resync when the network path changes.
     _networkChangeHandler = () => {
       if (_phase !== PHASE_RUNNING) return;
+      if (!_syncEnabled) {
+        _syncLog('network change detected — auto-resync is off');
+        return;
+      }
       _syncLog('network change detected — requesting full resync');
       if (_playerSlot !== 0) {
-        _setLastSyncState(null, 'network-change');
+        _setGuestSyncBase(null, 'network-change');
         _lastResyncTime = 0; // clear cooldown
         _resyncRequestInFlight = false; // override — network change resync always wins
         _clearSyncTarget();
@@ -15608,7 +15738,15 @@
     }
     _manualMode = false;
     _pendingRunner = null;
-    _setLastSyncState(null, 'stopSync');
+    _setGuestSyncBase(null, 'stopSync');
+    _guestSyncBases.clear();
+    _nextSyncBaseId = 1;
+    _resyncRequestIsManual = false;
+    _manualResyncLastAt = 0;
+    _syncRequestCooldowns.clear();
+    _matchHadConfirmedDesync = false;
+    _seenBattleInMatch = false;
+    _lastTransitionScene = -1;
     _pendingLateJoinPeerSids.clear();
     _pendingLateJoinPeerSlots.clear();
     _startCohortSlots = null;
@@ -15839,6 +15977,7 @@
               pending.answerScope,
               pending.proofFor,
               replayStep === 'replace',
+              pending.nextBaseId,
             );
           } else {
             _syncApplyDeferredAt = 0;
@@ -15990,7 +16129,7 @@
         `${viaChannel.length > 1 ? ' (broadcast)' : ''}${viaSocket.length > 0 ? ` (${viaSocket.length} over the socket)` : ''}`,
     );
     const requeue = (r, followUp, watch) => {
-      _scheduledSyncRequests.push({
+      const entry = {
         targetFrame: _frameNum,
         targetSid: r.targetSid,
         followUp,
@@ -16001,7 +16140,11 @@
         watch: watch ?? null,
         // The way the request came (the signaling socket, or the data channel).
         ...(r.transport ? { transport: r.transport } : {}),
-      });
+      };
+      if (r.forceFull) entry.forceFull = true;
+      if (r.manual) entry.manual = true;
+      if (r.reason) entry.reason = r.reason;
+      _scheduledSyncRequests.push(entry);
       _armScheduledSyncClock();
     };
     // Confirmation skips phantom peers, so a state sent while a target is a
@@ -16018,6 +16161,8 @@
       return ids;
     };
     const afterPush = (group, gens) => (skipped) => {
+      let cssDeliveredAny = false;
+      let cssFailedAny = false;
       group.forEach((r, i) => {
         // Gone, reset (reconnect) or match stopped since: resetPeerState's job.
         if (!_peers[r.targetSid] || epoch !== _syncQueueEpoch || gens[i] !== (_syncQueueGen[r.targetSid] || 0)) return;
@@ -16036,31 +16181,56 @@
         // tick. Count it against the follow-up limit; a closed route waits
         // for reachability instead.
         if ((skipped == null || skipped.includes(r.targetSid)) && reachable(r)) {
+          if (r.reason === 'css-transition-resync') cssFailedAny = true;
           const n = (r.followUp || 0) + 1;
           if (n <= SYNC_FOLLOW_UP_MAX) {
             _syncLog(`coord sync to ${r.targetSid} did not go out; re-queued (${n})`);
             requeue(r, n, null);
           } else _syncLog(`coord sync to ${r.targetSid} did not go out; follow-ups exhausted`);
         } else if (skipped === null || skipped?.includes(r.targetSid)) {
+          if (r.reason === 'css-transition-resync') cssFailedAny = true;
           // A channel can close while the state is being compressed; the
           // send then skips that target. Put its request back unchanged so
           // it goes out when reachable.
           _syncLog(`coord sync re-queued: send to ${r.targetSid} did not go out`);
           requeue(r, r.followUp || 0, null);
-        } else if (unconfirmedFor.has(r.targetSid)) {
-          // A state sent unconfirmed can still change here through a later
-          // rollback, leaving the guest on a state the host no longer has.
-          // Follow up with a fresh sync; each goes out once confirmed or at
-          // its deadline, at most SYNC_FOLLOW_UP_MAX in a row (I1).
-          const n = (r.followUp || 0) + 1;
-          if (n <= SYNC_FOLLOW_UP_MAX) requeue(r, n, _followUpWatches.get(r.targetSid));
-          else _syncLog(`coord sync follow-ups exhausted for ${r.targetSid}`);
+        } else {
+          if (r.reason === 'css-transition-resync') cssDeliveredAny = true;
+          if (unconfirmedFor.has(r.targetSid)) {
+            // A state sent unconfirmed can still change here through a later
+            // rollback, leaving the guest on a state the host no longer has.
+            // Follow up with a fresh sync; each goes out once confirmed or at
+            // its deadline, at most SYNC_FOLLOW_UP_MAX in a row (I1).
+            const n = (r.followUp || 0) + 1;
+            if (n <= SYNC_FOLLOW_UP_MAX) requeue(r, n, _followUpWatches.get(r.targetSid));
+            else _syncLog(`coord sync follow-ups exhausted for ${r.targetSid}`);
+          }
         }
       });
+      if (
+        cssDeliveredAny &&
+        !cssFailedAny &&
+        !_scheduledSyncRequests.some((q) => q.reason === 'css-transition-resync' && !q.watch)
+      ) {
+        _matchHadConfirmedDesync = false;
+        window.KNDesync?.forgetFrom?.(_frameNum);
+      }
     };
     const push = (group, targetSid, extra = {}) => {
       const gens = group.map((r) => _syncQueueGen[r.targetSid] || 0);
       const watchFor = group.filter((r) => unconfirmedFor.has(r.targetSid)).map((r) => r.targetSid);
+      const forceFullSids = group.filter((r) => r.forceFull).map((r) => r.targetSid);
+      if (forceFullSids.length) {
+        for (const sid of forceFullSids) _guestSyncBases.delete(sid);
+        extra = {
+          ...extra,
+          ...(forceFullSids.length === group.length ? { forceFull: true } : { forceFullSids }),
+        };
+      }
+      if (group.some((r) => r.manual)) extra = { ...extra, manual: true };
+      if (group.some((r) => r.reason === 'css-transition-resync') && !extra.reason) {
+        extra = { ...extra, reason: 'css-transition-resync' };
+      }
       return Promise.resolve(
         pushSyncState(targetSid, false, { requestIds: requestIdsOf(group), watchFor, ...extra }),
       ).then(afterPush(group, gens));
@@ -16127,7 +16297,9 @@
       watchFor: via.reconnectDebt ? [] : [sid],
       ...(transport ? { transport, reason: via.reason } : {}),
       ...(via.reconnectDebt ? { reconnectDebt: via.reconnectDebt, pending: via.pending } : {}),
+      ...(via.manual ? { manual: true } : {}),
     };
+    if (via.forceFull) options.forceFull = true;
     if (!via.reconnectDebt && (socketId || requestChannel))
       options.onReplayActive = () => {
         replayRefused = true;
@@ -16179,6 +16351,8 @@
               syncChannel,
               current: transportCurrent,
               replayDeadlineAt: deadlineAt,
+              ...(via.manual ? { manual: true } : {}),
+              ...(via.forceFull ? { forceFull: true } : {}),
             },
           });
           _syncLog(
@@ -16198,7 +16372,7 @@
         return;
       }
       _syncLog(`SYNC-FOLLOW-UP-DIRECT target=${sid} request=${requestId || 0}: answered, follow-up scheduled`);
-      _scheduledSyncRequests.push({
+      const followUpEntry = {
         targetFrame: _frameNum,
         targetSid: sid,
         followUp: 1,
@@ -16206,7 +16380,9 @@
         deadlineAt: performance.now() + SYNC_COORD_TIMEOUT_MS,
         watch: _followUpWatches.get(sid) ?? null,
         ...(transport ? { transport } : {}),
-      });
+      };
+      if (via.manual) followUpEntry.manual = true;
+      _scheduledSyncRequests.push(followUpEntry);
       _armScheduledSyncClock();
     });
   };
@@ -17764,6 +17940,50 @@
         _frameNum = newFrame;
         KNState.frameNum = _frameNum;
         if (window.KNDesync) KNDesync.tick(_frameNum);
+        if (_playerSlot === 0 && _syncEnabled) {
+          const scenes = window.KNCore?.addressMapFor?.(_config?.romHash)?.scenes;
+          const battleScene = scenes?.battle ?? 22;
+          const cssScene = scenes?.characterSelect ?? 16;
+          const sceneNow =
+            typeof tickMod?._kn_get_scene_curr === 'function'
+              ? tickMod._kn_get_scene_curr()
+              : NetplayRollbackApi.getSceneStatus().scene;
+          if (sceneNow === battleScene) {
+            _seenBattleInMatch = true;
+          } else if (_seenBattleInMatch && sceneNow === cssScene && _lastTransitionScene !== cssScene) {
+            _seenBattleInMatch = false;
+            if (_matchHadConfirmedDesync) {
+              const remainingSids = _syncTargetsFor(null)
+                .map((t) => t.sid)
+                .filter((sid, i, all) => all.indexOf(sid) === i);
+              if (remainingSids.length > 0) {
+                const deadlineAt = performance.now() + SYNC_COORD_TIMEOUT_MS;
+                for (const sid of remainingSids) {
+                  const existing = _scheduledSyncRequests.find((r) => r.targetSid === sid && !r.replayRetry);
+                  if (existing) {
+                    if (existing.followUp) existing.watch = null;
+                    if (existing.targetFrame < _frameNum) existing.targetFrame = _frameNum;
+                    existing.reason = 'css-transition-resync';
+                  } else {
+                    _scheduledSyncRequests.push({
+                      targetFrame: _frameNum,
+                      targetSid: sid,
+                      deadlineAt,
+                      reason: 'css-transition-resync',
+                    });
+                  }
+                }
+                _armScheduledSyncClock();
+                _syncLog(
+                  `CSS-TRANSITION-RESYNC f=${_frameNum} (post-battle confirmed desync -> scheduled broadcast resync for ${remainingSids.length} guest(s))`,
+                );
+              } else {
+                _matchHadConfirmedDesync = false;
+              }
+            }
+          }
+          if (sceneNow >= 0) _lastTransitionScene = sceneNow;
+        }
         const _tTotal = performance.now();
         _pushTickProfile(
           {
@@ -18901,13 +19121,22 @@
   };
   let _proactivePushInFlight = false; // separate flag so proactive pushes never block explicit sync-requests
 
-  // Guest only: the base a delta from an older host is applied onto. This host
-  // sends no deltas (pushSyncState), so it keeps no base of its own.
-  let _lastSyncState = null;
+  // Host: per-guest XOR delta base (cleared in stop/stopSync/resetPeerState).
+  // sid -> { confirmed: { baseId: number, bytes: Uint8Array } | null, pending: { baseId: number, bytes: Uint8Array } | null }
+  // Deltas are sent only when `confirmed` is set and no unacknowledged `pending`
+  // base is in flight; recording a new `pending` send clears `confirmed` so
+  // memory stays bounded to one buffer per guest and older tabs (which never
+  // send `sync-base-ack`) always receive full states automatically.
+  const _guestSyncBases = new Map();
+  let _nextSyncBaseId = 1;
+  // Guest: latest explicit host state base applied on this page.
+  let _guestSyncBase = null; // { baseId: number, bytes: Uint8Array } | null
 
-  const _setLastSyncState = (state, reason) => {
-    _lastSyncState = state;
-    _syncLog(`deltaBase ${state ? 'SET' : 'NULL'} reason=${reason} frame=${_frameNum} size=${state?.length ?? 0}`);
+  const _setGuestSyncBase = (entry, reason) => {
+    _guestSyncBase = entry;
+    _syncLog(
+      `deltaBase ${entry ? 'SET' : 'NULL'} reason=${reason} frame=${_frameNum} baseId=${entry?.baseId ?? 0} size=${entry?.bytes?.length ?? 0}`,
+    );
   };
 
   // Reserve the capture for an owner-proof incident without overlapping
@@ -19324,7 +19553,9 @@
     if (_checkpoint?.busy) return notSent('verified checkpoint in progress');
     if (_coreFatalError) return notSent('the core is dead'); // a dead host core cannot provide resync state
     // Host: capture state, compress, and send.
-    if (_playerSlot !== 0 || !_syncEnabled) return notSent(_syncEnabled ? 'not the host' : 'resync is off');
+    if (_playerSlot !== 0 || (!_syncEnabled && !options.manual)) {
+      return notSent(_syncEnabled || options.manual ? 'not the host' : 'resync is off');
+    }
     // An escalation push takes no lock: it goes straight onto its guests'
     // chains, so it waits only on transfers to its own guest, which its clock
     // follows (specs/escalation_push.qnt, CLOCK "chain"). Each chain sends one
@@ -19362,6 +19593,13 @@
           resolve: null,
         };
         if (prev) {
+          if (prev.options.forceFull) entry.options.forceFull = true;
+          if (prev.options.manual) entry.options.manual = true;
+          if (prev.options.forceFullSids) {
+            entry.options.forceFullSids = [
+              ...new Set([...prev.options.forceFullSids, ...(options.forceFullSids || [])]),
+            ];
+          }
           prev.options = entry.options;
           return options.waitForResult === false ? null : prev.promise; // wire floods retain no waiter
         }
@@ -19481,6 +19719,11 @@
           // while it is compressed or queued drops it for that guest.
           const available = _syncTargetsFor(targetSid);
           const targets = mayDeliver ? available.filter(mayDeliver) : available;
+          if (options.forceFull || options.forceFullSids) {
+            for (const t of targets) {
+              if (options.forceFull || options.forceFullSids.includes(t.sid)) t.forceFull = true;
+            }
+          }
           const socketTarget = targetSid
             ? { sid: targetSid, peer: _peers[targetSid], epoch: _syncQueueEpoch, gen: _syncQueueGen[targetSid] || 0 }
             : null;
@@ -19569,15 +19812,8 @@
             );
           }
 
-          // Always a full state: the host sends no deltas (specs/escalation_push.qnt
-          // sync_base). It kept one delta base for every guest, and any state sent
-          // to one guest (an escalation push, the answer to one guest's request)
-          // moved it, so the next delta to another guest was applied, without a
-          // word, onto a base it never got. A guest still decodes a delta from an
-          // older host.
           // Keep a locally confirmed history separate from a transport handoff.
           if (proofFor && currentState.length > 0) options.reconnectDebt.historyProven = true;
-          const toCompress = currentState;
 
           // By target sid: the number of the request this state answers, if any.
           const requestIds = (!isProactive && options.requestIds) || {};
@@ -19586,7 +19822,8 @@
               _syncLog(`socket sync send skipped: unknown target ${targetSid || 'null'}`);
               return notSent('unknown socket target', attempts);
             }
-            const encoded = await compressAndEncode(toCompress);
+            const nextBaseId = isProactive ? 0 : _nextSyncBaseId++;
+            const encoded = await compressAndEncode(currentState.slice());
             if (!_syncTargetCurrent(socketTarget) || !mayDeliver(socketTarget)) {
               _syncLog(`socket sync dropped: ${targetSid} reconnected or match ended since the state was taken`);
               notSent('the socket target changed', attempts);
@@ -19609,6 +19846,8 @@
                 senderSid: socket.id,
                 frame,
                 full: true,
+                baseId: 0,
+                nextBaseId,
                 proactive: isProactive,
                 reason: options.reason || 'socket-sync',
                 rawSize: encoded.rawSize,
@@ -19620,6 +19859,16 @@
                 // The hidden words and HLE state; absent when the core has neither.
                 ..._resyncExtrasFields(extras),
               });
+              if (!isProactive && nextBaseId > 0) {
+                _guestSyncBases.set(targetSid, {
+                  confirmed: null,
+                  pending: { baseId: nextBaseId, bytes: currentState.slice() },
+                });
+              }
+              if (!isProactive && options.manual) {
+                _matchHadConfirmedDesync = false;
+                window.KNDesync?.forgetFrom?.(frame);
+              }
               _settleSentSnapshotInputs(targetSid, _peers[targetSid].slot, frame);
               // Handed over whole: a follow-up may be skipped if nothing
               // changed (specs/sync_follow_up.qnt, SOCKET_DELIVERED).
@@ -19634,8 +19883,8 @@
               _syncLog(
                 `socket sync too large (${b64KB}KB b64 > ${Math.round(SOCKET_SYNC_B64_SOFT_LIMIT / 1024)}KB), falling back to DC chunks`,
               );
-              return await sendSyncChunks(
-                base64ToUint8(encoded.data),
+              const skipped = await sendSyncChunks(
+                currentState,
                 frame,
                 targets,
                 isProactive,
@@ -19647,13 +19896,15 @@
                 reconnectFenceCurrent,
                 proofFor,
               );
+              if (!isProactive && options.manual && targets.length > 0 && skipped.length < targets.length) {
+                _matchHadConfirmedDesync = false;
+                window.KNDesync?.forgetFrom?.(frame);
+              }
+              return skipped;
             }
           } else {
-            const compressed = await compressState(toCompress);
-            const sizeKB = Math.round(compressed.length / 1024);
-            _syncLog(`full state: ${sizeKB}KB compressed`);
-            return await sendSyncChunks(
-              compressed,
+            const skipped = await sendSyncChunks(
+              currentState,
               frame,
               targets,
               isProactive,
@@ -19665,6 +19916,11 @@
               reconnectFenceCurrent,
               proofFor,
             );
+            if (!isProactive && options.manual && targets.length > 0 && skipped.length < targets.length) {
+              _matchHadConfirmedDesync = false;
+              window.KNDesync?.forgetFrom?.(frame);
+            }
+            return skipped;
           }
           return [];
         } catch (err) {
@@ -19705,7 +19961,7 @@
   // Resolves to the sids of targets that were skipped because their channel
   // wasn't open. The chains are _syncSendChains, by sid.
   const sendSyncChunks = async (
-    compressed,
+    rawState,
     frame,
     targets,
     isProactive = false,
@@ -19720,7 +19976,8 @@
     // A guest the state is not for (held as a late joiner, gone): its
     // escalation push does not go out. The others reach their guest's chain
     // now: from here their clock follows that chain (CLOCK "chain").
-    if (attempts.length) targets = targets.filter((t) => attempts.some((a) => a.sid === t.sid && _recovery.current(a)));
+    const escalation = attempts.length > 0;
+    if (escalation) targets = targets.filter((t) => attempts.some((a) => a.sid === t.sid && _recovery.current(a)));
     const covered = new Set(targets.map((t) => t.sid));
     for (const a of attempts) {
       if (!covered.has(a.sid)) {
@@ -19728,18 +19985,64 @@
         _recoveryTransfers.release([a], a.sid);
       } else _recovery.event(a, { type: 'enqueued', attempt: a.sequence, now: performance.now() });
     }
+    let fullCompressedPromise = null;
+    const getFullCompressed = () => (fullCompressedPromise ??= compressState(rawState.slice()));
     const outcomes = await Promise.all(
       targets.map((t) => {
-        const run = (_syncSendChains[t.sid] ?? Promise.resolve()).then(() => {
+        const run = (_syncSendChains[t.sid] ?? Promise.resolve()).then(async () => {
           // Recheck at execution, not just enqueue: reset/toggle-off may have
           // cancelled this actor while the previous transfer held the chain.
-          if (attempts.length && !attempts.some((a) => a.sid === t.sid && _recovery.current(a))) return 'skipped';
+          if (escalation && !attempts.some((a) => a.sid === t.sid && _recovery.current(a))) return 'skipped';
           if (mayDeliver && !mayDeliver(t)) return 'skipped';
+          if (!_syncTargetCurrent(t)) return 'dropped';
+          const baseRecord = !isProactive && !escalation && !proofFor ? _guestSyncBases.get(t.sid) : null;
+          const baseEntry = baseRecord && !baseRecord.pending ? baseRecord.confirmed : null;
+          let payload;
+          if (!t.forceFull && baseEntry && baseEntry.bytes.length === rawState.length) {
+            const xorData = rawState.slice();
+            const xorBase = baseEntry.bytes.slice();
+            let xorBytes;
+            if (typeof _syncWorkerFailed !== 'undefined' && _syncWorkerFailed) {
+              xorBytes = new Uint8Array(xorData.length);
+              for (let i = 0; i < xorData.length; i++) xorBytes[i] = xorData[i] ^ xorBase[i];
+            } else {
+              try {
+                const xorResult = await workerPost({ type: 'xor', data: xorData, base: xorBase }, { transfer: false });
+                xorBytes = xorResult.data;
+              } catch (err) {
+                if (err?.name === 'AbortError') throw err;
+                xorBytes = new Uint8Array(xorData.length);
+                for (let i = 0; i < xorData.length; i++) xorBytes[i] = xorData[i] ^ xorBase[i];
+              }
+            }
+            const deltaCompressed = await compressState(xorBytes);
+            payload = {
+              compressed: deltaCompressed,
+              isFull: false,
+              baseId: baseEntry.baseId,
+              nextBaseId: 0,
+            };
+          } else {
+            const fullCompressed = await getFullCompressed();
+            payload = {
+              compressed: fullCompressed,
+              isFull: true,
+              baseId: 0,
+              nextBaseId: 0,
+            };
+          }
+          // Recheck after compression/XOR: escalation, publication, or target
+          // connection may have been cancelled/expired/reset in the meantime.
+          if (escalation && !attempts.some((a) => a.sid === t.sid && _recovery.current(a))) return 'skipped';
+          if (mayDeliver && !mayDeliver(t)) return 'skipped';
+          if (!_syncTargetCurrent(t)) return 'dropped';
+          const nextBaseId = isProactive ? 0 : _nextSyncBaseId++;
+          payload.nextBaseId = nextBaseId;
           // Once a transfer starts, drain its framing; cancellation invalidates
           // its actor outcome, not the physically in-flight channel operation.
-          return _sendSyncChunksTo(
+          const outcome = await _sendSyncChunksTo(
             t,
-            compressed,
+            payload,
             frame,
             isProactive,
             requestIds,
@@ -19748,6 +20051,15 @@
             reconnectFenceCurrent,
             proofFor,
           );
+          if (outcome === 'sent' && !isProactive && nextBaseId > 0 && _syncTargetCurrent(t)) {
+            _guestSyncBases.set(t.sid, {
+              confirmed: null,
+              pending: { baseId: nextBaseId, bytes: rawState.slice() },
+            });
+          } else if (outcome === 'failed' && !isProactive && _syncTargetCurrent(t)) {
+            _guestSyncBases.delete(t.sid);
+          }
+          return outcome;
         });
         _syncSendChains[t.sid] = run.catch(() => {});
         // Each guest's outcome as its own chain settles, a failure included:
@@ -19772,9 +20084,7 @@
           });
       }),
     );
-    _syncLog(
-      `pushed full state frame ${frame} (${Math.round(compressed.length / 1024)}KB, ${Math.ceil(compressed.length / 64000)} chunks)`,
-    );
+    _syncLog(`pushed state frame ${frame} to ${targets.length} target(s)`);
     // A watched state counts as the guest's only once every chunk went out.
     targets.forEach((t, i) => {
       const w = _followUpWatches.get(t.sid);
@@ -19800,7 +20110,7 @@
   // backed-up channel), 'stalled' or 'failed'.
   const _sendSyncChunksTo = async (
     t,
-    compressed,
+    payload,
     frame,
     isProactive,
     requestIds,
@@ -19810,6 +20120,7 @@
     proofFor = 0,
   ) => {
     const CHUNK_SIZE = 64000;
+    const { compressed, isFull, baseId, nextBaseId } = payload;
     // The transfer starting moves its guest's chain.
     _syncChainMovedAt[t.sid] = performance.now();
     const numChunks = Math.ceil(compressed.length / CHUNK_SIZE);
@@ -19818,9 +20129,8 @@
       _syncLog(`sync send dropped: slot=${target.slot} reconnected or match ended since the state was taken`);
       return 'dropped';
     }
-    // Always full (the third field): the host sends no deltas.
     const proofSuffix = proofFor ? ':' + proofFor : '';
-    const header = `sync-start:${frame}:${numChunks}:1:${isProactive ? '1' : '0'}${proofSuffix}`;
+    const header = `sync-start:${frame}:${numChunks}:${isFull ? '1' : '0'}:${isProactive ? '1' : '0'}${proofSuffix}`;
     // The primary channel accepts input packets, not state headers/chunks.
     // Never report a state as delivered on a channel that cannot parse it
     // (specs/recovery_delivery.qnt primaryChannelTest).
@@ -19847,6 +20157,7 @@
       const answerFor = requestIds[t.sid] || 0;
       if (answerFor && !proofFor) dc.send(`sync-answer-id:${answerFor}`);
       dc.send(`sync-recovery-id:${recoveryId}`);
+      dc.send(`sync-base-id:${baseId}:${nextBaseId}`);
       // The hidden words and HLE state, for the state that follows.
       const extrasText = _resyncExtrasText(extras);
       if (extrasText) dc.send(extrasText);
@@ -19919,6 +20230,8 @@
     frame,
     isFull,
     isProactive,
+    baseId = 0,
+    nextBaseId = 0,
     wireSize,
     source,
     answerFor = 0,
@@ -19944,28 +20257,36 @@
     if (isFull) {
       fullBytes = decompressed;
     } else {
-      // Delta: XOR against _lastSyncState. Both host and guest cached this.
-      if (!_lastSyncState || _lastSyncState.length !== decompressed.length) {
+      // Delta: XOR against _guestSyncBase when baseId and byte length match.
+      if (
+        !_guestSyncBase ||
+        baseId <= 0 ||
+        _guestSyncBase.baseId !== baseId ||
+        _guestSyncBase.bytes.length !== decompressed.length
+      ) {
         _syncLog(
-          `delta base missing or size mismatch: last=${_lastSyncState?.length} delta=${decompressed.length} — requesting full`,
+          `delta base missing or mismatch: wantBase=${baseId} haveBase=${_guestSyncBase?.baseId ?? 0} last=${_guestSyncBase?.bytes?.length ?? 0} delta=${decompressed.length}`,
         );
-        _resyncRequestInFlight = false; // allow fresh request
+        _setGuestSyncBase(null, 'delta-base-mismatch');
+        _resyncRequestInFlight = false;
         if (_runSubstate === RUN_AWAITING_RESYNC) _runSubstate = RUN_NORMAL;
         _clearSyncTarget();
-        if (!_requestSocketFullResync('delta-base-missing')) {
-          const hostPeer = Object.values(_peers).find((p) => p.slot === 0);
-          const hostSyncDc = hostPeer?.syncDc?.readyState === 'open' ? hostPeer.syncDc : hostPeer?.dc;
-          if (hostSyncDc?.readyState === 'open') {
-            try {
-              _sendResyncRequest(hostSyncDc, _beginResyncRequest(), 'sync-request-full');
-            } catch (_) {
-              _resyncRequestInFlight = false;
+        if (_syncEnabled) {
+          if (!_requestSocketFullResync('delta-base-missing')) {
+            const hostPeer = Object.values(_peers).find((p) => p.slot === 0);
+            const hostSyncDc = hostPeer?.syncDc?.readyState === 'open' ? hostPeer.syncDc : hostPeer?.dc;
+            if (hostSyncDc?.readyState === 'open') {
+              try {
+                _sendResyncRequest(hostSyncDc, _beginResyncRequest(), 'sync-request-full');
+              } catch (_) {
+                _resyncRequestInFlight = false;
+              }
             }
           }
         }
         return;
       }
-      const xorBase = _lastSyncState;
+      const xorBase = _guestSyncBase.bytes.slice();
       const xorMainThread = (data, base) => {
         const len = base.length;
         const out = new Uint8Array(len);
@@ -19985,17 +20306,15 @@
         fullBytes = xorMainThread(decompressed, xorBase);
       } else {
         try {
-          const xorResult = await workerPost({ type: 'xor', data: decompressed, base: xorBase }, { transfer: false });
+          const xorResult = await workerPost(
+            { type: 'xor', data: decompressed.slice(), base: xorBase },
+            { transfer: false },
+          );
           fullBytes = xorResult.data;
         } catch (err) {
           if (err?.name === 'AbortError') throw err;
           fullBytes = xorMainThread(decompressed, xorBase);
         }
-      }
-      if (typeof _lastSyncState !== 'undefined' && _lastSyncState === xorBase) {
-        try {
-          _lastSyncState = null;
-        } catch (_) {}
       }
     }
 
@@ -20003,9 +20322,8 @@
 
     if (isProactive) {
       // Proactive push: buffer for instant resync, don't apply yet.
-      // Do NOT advance _lastSyncState — proactive states are independent of the
-      // requested-sync delta chain. Advancing it here would desync delta bases
-      // if any proactive packet is lost (e.g. during a network switch).
+      // Do NOT advance _guestSyncBase — proactive states are independent of the
+      // requested-sync delta chain.
       _syncLog(`proactive state buffered: ${Math.round(wireSize / 1024)}KB wire, frame=${frame} source=${source}`);
     } else {
       // Its own answer ends the request that is out, so the next desync can
@@ -20032,7 +20350,16 @@
         !_readReconnectAnswer(answerFor, answerScope, proofFor)
       )
         return;
-      _stageGuestRecovery({ bytes: fullBytes, frame, answerFor, answerScope, proofFor, recoveryId, extras });
+      _stageGuestRecovery({
+        bytes: fullBytes,
+        frame,
+        answerFor,
+        answerScope,
+        proofFor,
+        recoveryId,
+        extras,
+        nextBaseId,
+      });
       _syncLog(
         `resync ready (${isFull ? 'full' : 'delta'}, ${Math.round(wireSize / 1024)}KB wire, source=${source}, ` +
           `answerFor=${answerFor} newest=${_resyncRequestId} endsRequest=${endsRequest})`,
@@ -20057,6 +20384,10 @@
     _syncRecoveryId = 0;
     const extras = _syncExtras;
     _syncExtras = null;
+    const baseId = _syncBaseId;
+    _syncBaseId = 0;
+    const nextBaseId = _syncNextBaseId;
+    _syncNextBaseId = 0;
     const frame = _syncFrame;
     const isFull = _syncIsFull;
     const isProactive = _syncIsProactive;
@@ -20074,6 +20405,8 @@
           frame,
           isFull,
           isProactive,
+          baseId,
+          nextBaseId,
           wireSize: assembled.length,
           source: 'dc',
           recoveryId,
@@ -20137,7 +20470,7 @@
   const _startCatchUp = (mod, fromFrame, toFrame) => {
     if ((mod._kn_get_replay_depth?.() ?? 0) > 0 || (mod._kn_peek_pending_rollback?.() ?? -1) >= 0) {
       _syncLog(`SYNC-CATCH-UP skipped from=${fromFrame} of=${toFrame}: a rollback is pending`);
-      return;
+      return false;
     }
     // The C log's lines so far (its replays of these frames among them) go
     // into the sync log before the catch-up's own, in the order they ran.
@@ -20157,6 +20490,7 @@
     _setReplayRdpSkip(mod, true, 'catch-up');
     _setReplayAudioOutputSkip(mod, true, 'catch-up');
     _catchUpSlice(mod);
+    return true;
   };
 
   const _endCatchUp = (mod, stoppedAt = '') => {
@@ -20164,6 +20498,7 @@
     _setReplayAudioOutputSkip(mod, false, 'catch-up');
     _setReplayRdpSkip(mod, false, 'catch-up');
     _setReplayFullHeadless(mod, false, 'catch-up');
+    window.KNAudio?.fadeIn?.(30);
     _syncLog(
       `SYNC-CATCH-UP from=${_catchUpFrom} to=${_frameNum} of=${_catchUpTo} frames=${_frameNum - _catchUpFrom} ` +
         `ms=${(performance.now() - _catchUpStartedAt).toFixed(1)} workMs=${_catchUpWorkMs.toFixed(1)} ` +
@@ -20307,6 +20642,7 @@
     answerScope = null,
     proofFor = 0,
     replaceReplay = false,
+    nextBaseId = 0,
   ) => {
     // Guest: hot-swap emulator state at a clean frame boundary.
     // Called from tick() when _pendingResyncState is set — ensures loadState()
@@ -20315,6 +20651,7 @@
     // keeps it where it is.
     const gm = window.EJS_emulator.gameManager;
     const frameBeforeApply = _frameNum;
+    window.KNAudio?.fadeOut?.(30);
 
     if (_hasKnSync) {
       // C-level write: copy into WASM buffer, call kn_sync_write
@@ -20326,6 +20663,7 @@
         result = mod._kn_sync_write(_syncBufPtr, bytes.length);
       } catch (error) {
         // A native trap may have already mutated live state.
+        window.KNAudio?.fadeIn?.(30);
         _handleCoreFatal('kn-sync-write', error);
         return;
       }
@@ -20333,6 +20671,7 @@
 
       if (result !== 0) {
         _syncLog(`kn_sync_write failed: ${result} (bytes=${bytes.length} ptr=${_syncBufPtr})`);
+        window.KNAudio?.fadeIn?.(30);
         return;
       }
       // Native rejection occurs before writing emulator state. An accepted
@@ -20348,6 +20687,9 @@
       // and throws WASM RuntimeError. The fallback gm.loadState branch
       // below does this explicitly; the kn-sync branch was missing it.
       recaptureManualRunner(mod, 'kn-sync-write');
+      if (!fromProactive && nextBaseId > 0) {
+        _setGuestSyncBase({ baseId: nextBaseId, bytes: bytes.slice() }, 'applySyncC');
+      }
 
       _resyncCount++;
       _consecutiveResyncs++;
@@ -20417,6 +20759,7 @@
           // Continuing would run it under the wrong frame; do not claim a
           // successful recovery or let this tick advance the inconsistent core.
           _syncLog(`SYNC-FRAME-MISMATCH js=${frame} c=${cFrame} — kn_set_frame refused`);
+          window.KNAudio?.fadeIn?.(30);
           _handleCoreFatal('sync-frame', new Error(`Native frame ${cFrame} refused sync frame ${frame}`));
           return;
         }
@@ -20448,11 +20791,29 @@
         mod._emscripten_notify_memory_growth(0);
       }
 
+      if (!fromProactive && nextBaseId > 0) {
+        _setGuestSyncBase({ baseId: nextBaseId, bytes: new Uint8Array(bytes) }, 'applySyncFallback');
+      }
+
       _resyncCount++;
       _consecutiveResyncs++;
       _syncLog(`loadState: ${Math.round(bytes.length / 1024)}KB, ${(lt1 - lt0).toFixed(1)}ms`);
     }
 
+    if (
+      !fromProactive &&
+      nextBaseId > 0 &&
+      typeof _guestSyncBase !== 'undefined' &&
+      _guestSyncBase?.baseId === nextBaseId &&
+      typeof _peers !== 'undefined'
+    ) {
+      const hostDc = Object.values(_peers).find((p) => p.slot === 0)?.dc;
+      if (hostDc?.readyState === 'open') {
+        try {
+          hostDc.send(`sync-base-ack:${nextBaseId}`);
+        } catch (_) {}
+      }
+    }
     if (frame != null) _trainingCapture?.rewind(frame);
     else _trainingCapture?.pause();
     const timelineAligned = frame != null && _frameNum === frame;
@@ -20472,12 +20833,17 @@
     // A state from before this guest's frame: the frames up to it run again
     // (_startCatchUp; the first slice runs here). One too far back was not
     // applied (tick(), SYNC-TOO-OLD-DROPPED).
+    let startedCatchUp = false;
     if (
       timelineAligned &&
       _canCatchUp() &&
       window.KNCore.catchUp.catchUpStep(frame, frameBeforeApply, MAX_CATCH_UP_FRAMES) === 'catchUp'
     ) {
-      _startCatchUp(gm.Module, frame, frameBeforeApply);
+      startedCatchUp = _startCatchUp(gm.Module, frame, frameBeforeApply) !== false;
+    }
+    if (!startedCatchUp) {
+      window.KNDesync?.forgetFrom?.(frame);
+      window.KNAudio?.fadeIn?.(30);
     }
 
     // Purge stale remote inputs above the frame this guest goes on from: the
@@ -20514,6 +20880,8 @@
     // Any host state applied is the resync a "now" request owed.
     _owedResync = false;
     _owedResyncAsksAgain = 0;
+    _resyncRequestIsManual = false;
+    _matchHadConfirmedDesync = false;
     _lastResyncTime = performance.now(); // restart cooldown from application time, not request time
     // Reset frame pacing after resync — the guest may be behind the host and needs
     // to catch up without PACING-THROTTLE fighting the recovery. Clear the EMA smoothing
@@ -20581,6 +20949,13 @@
 
     // Apply pre-game options
     _syncEnabled = config.resyncEnabled !== false; // default: true
+    _guestSyncBases.clear();
+    _nextSyncBaseId = 1;
+    _setGuestSyncBase(null, 'init');
+    _matchHadConfirmedDesync = false;
+    _seenBattleInMatch = false;
+    _lastTransitionScene = -1;
+    window.KNDesync?.events?.addEventListener('desync-confirmed', _onDesyncConfirmed);
     _lateJoin = !!config.lateJoin;
     // Before the delay is worked out: lockstep sizes it to the whole trip.
     _predictionsPaused = !!config.lockstep;
@@ -20687,6 +21062,7 @@
     // KNDesync owns its own setInterval heartbeat — without an explicit stop
     // it keeps firing across game cycles and retains module + digest caches.
     if (window.KNDesync && typeof window.KNDesync.stop === 'function') {
+      window.KNDesync.events?.removeEventListener('desync-confirmed', _onDesyncConfirmed);
       window.KNDesync.stop();
     }
     _qualityWindow = null;
@@ -20878,7 +21254,8 @@
       _syncWorker = null;
     }
     _syncWorkerFailed = false;
-    _lastSyncState = null;
+    _guestSyncBase = null;
+    _guestSyncBases.clear();
     if (_syncWorkerUrl) {
       URL.revokeObjectURL(_syncWorkerUrl);
       _syncWorkerUrl = null;
@@ -21065,6 +21442,41 @@
       if (!_syncEnabled) _recovery.resetAll();
     },
     isSyncEnabled: () => _syncEnabled,
+    manualResync: () => {
+      if (_phase !== PHASE_RUNNING || _isSpectator) return { sent: false, reason: 'not-running' };
+      if (_playerSlot === 0) {
+        const targets = _syncTargetsFor(null);
+        if (!targets.length) return { sent: false, reason: 'no-peers' };
+        pushSyncState(null, false, { manual: true, reason: 'manual-resync' });
+        return { sent: true };
+      }
+      const now = Date.now();
+      const elapsed = now - _manualResyncLastAt;
+      if (_manualResyncLastAt > 0 && elapsed < _SYNC_REQUEST_COOLDOWN_MS) {
+        return { sent: false, reason: 'cooldown', cooldownRemainingMs: _SYNC_REQUEST_COOLDOWN_MS - elapsed };
+      }
+      const hostPeer = Object.values(_peers).find((p) => p.slot === 0);
+      _setGuestSyncBase(null, 'manual-resync');
+      _clearSyncTarget();
+      _manualResyncLastAt = now;
+      if (hostPeer?.dc?.readyState === 'open') {
+        const reqId = _beginResyncRequest(-1, false, true);
+        try {
+          if (_sendResyncRequest(hostPeer.dc, reqId, 'sync-request-manual')) {
+            _syncLog('manualResync: sent sync-request-manual to host DC');
+            return { sent: true };
+          }
+          _resyncRequestInFlight = false;
+        } catch (e) {
+          _resyncRequestInFlight = false;
+          _syncLog(`manualResync send failed: ${e}`);
+        }
+      }
+      if (_requestSocketFullResync('manual-resync', false, true)) {
+        return { sent: true };
+      }
+      return { sent: false, reason: 'no-host' };
+    },
     setSyncInterval: (frames) => {
       _syncBaseInterval = _syncCheckInterval = Math.max(10, frames);
     },
@@ -21287,6 +21699,7 @@
         mode: _modeName(),
         syncEnabled: _syncEnabled,
         resyncCount: _resyncCount,
+        desyncConfirmed: _matchHadConfirmedDesync,
         rollback: rollbackInfo,
         peers: peerInfo,
       };

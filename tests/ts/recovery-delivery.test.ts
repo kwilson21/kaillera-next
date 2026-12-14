@@ -30,6 +30,8 @@ function room(guests = 2, realTransfers = false) {
     const PHASE_RUNNING = 4, LOCAL_FREEZE_CREDIT_MS = 1000;
     let _phase = PHASE_RUNNING, _syncQueueEpoch = 1;
     const _playerSlot = 0, _frameNum = 1000, DELAY_FRAMES = 3, _ranBeforeDelayChange = -1, _workerCoprocPending = null;
+    const _guestSyncBases = new Map();
+    let _nextSyncBaseId = 1, _matchHadConfirmedDesync = false;
     const INPUT_ASK_OVERDUE_ASKS = 3, INPUT_ASK_OVERDUE_MS = 1500;
     const OVERDUE_MAX_PUSHES = 3, OVERDUE_PUSH_QUIET_MS = 20000, OVERDUE_PUSH_TIMEOUT_MS = 5000;
     const _peers = ${JSON.stringify(Object.fromEntries(Array.from({ length: guests }, (_, i) => [String.fromCharCode(97 + i), { slot: i + 1 }])))};
@@ -41,7 +43,8 @@ function room(guests = 2, realTransfers = false) {
     const sends = [], drops = [];
     const _config = {};
     const _syncLog = () => {}, KNEvent = () => {};
-    const _syncTargetsFor = () => Object.entries(_peers).map(([sid, peer]) => ({ sid, peer }));
+    const _syncTargetsFor = (targetSid) => (targetSid ? (_peers[targetSid] ? [[targetSid, _peers[targetSid]]] : []) : Object.entries(_peers)).map(([sid, peer]) => ({ sid, peer }));
+    const _syncTargetCurrent = (t) => _peers[t.sid] === t.peer;
     ${
       realTransfers
         ? `
@@ -56,6 +59,11 @@ function room(guests = 2, realTransfers = false) {
         return new Uint8Array([1, 2]);
       } } };
       const compressState = async (state) => { compressions++; if (holdCompression) await compressionGate; return state; };
+      const workerPost = async ({ data, base }) => {
+        const out = new Uint8Array(data.length);
+        for (let i = 0; i < data.length; i++) out[i] = data[i] ^ base[i];
+        return { data: out };
+      };
       const pendingTransports = [];
       const _sendSyncChunksTo = (target) => new Promise((resolve) => {
         pendingTransports.push({ sid: target.sid, resolve });
