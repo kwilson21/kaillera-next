@@ -432,6 +432,17 @@ test('v2 toolbar End/Leave swap, feedback menu ordering, safe-area padding, and 
     /msg\.kind === 'resume'[\s\S]*?lastNativePause = null;[\s\S]*?driver\.resume\(\);/,
     'worker resume must reset lastNativePause so unchanged pauses re-emit after a failed resync',
   );
+  const liveSrc = readFileSync(resolve(ROOT, 'web/play/live-emulator.ts'), 'utf8');
+  assert.match(
+    liveSrc,
+    /case 'stats':[\s\S]*?if \(nativePause !== null\) broadcastStreamingPause\(nativePause\);/,
+    'streaming host must refresh active pause state on stats ticks so reconnected guests recover reliably',
+  );
+  assert.match(
+    liveSrc,
+    /!hostSeat\.connected[\s\S]*?setNativePause\(null\);/,
+    'streaming guests must clear stale pause state if the streaming host disconnects',
+  );
 
   // Feedback item inserts directly above #toolbar-leave when #toolbar-end lives outside #more-dropdown.
   const toolbar = new FakeEl();

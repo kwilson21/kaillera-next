@@ -151,6 +151,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       case 'stats':
         if (perfReadout) perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
+        if (nativePause !== null) broadcastStreamingPause(nativePause);
         opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks, predictions: msg.predictions });
         break;
       case 'confirmed-hash':
@@ -408,10 +409,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
 
   return {
     applyRoomView(view: RoomView): void {
+      const hostSeat = view.matchHostSlot !== null ? (view.seats[view.matchHostSlot] ?? null) : null;
       if (view.attemptId !== resyncAttempt) {
         [resyncAttempt, resyncGen, resyncPaused, lastStreamPeerKey] = [view.attemptId, 0, false, ''];
         void [setNativePause(null), audioRuntime.fadeIn?.(0)];
-      } else if (view.state !== 'playing') {
+      } else if (
+        view.state !== 'playing' ||
+        (view.mode === 'streaming' && !session.isStreamingHost() && hostSeat !== null && !hostSeat.connected)
+      ) {
         lastStreamPeerKey = '';
         setNativePause(null);
       }
@@ -419,9 +424,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       resync?.syncRoomView(view);
       session.applyRoomView(view);
       if (view.state === 'playing' && view.mode === 'streaming' && session.isStreamingHost()) {
-        let connMask = 0;
-        for (const s of view.seats) if (s.pid !== null && s.connected) connMask |= 1 << s.slot;
-        const peerKey = `${connMask}:${view.sfuPeers?.length ?? 0}`;
+        const seatsKey = view.seats.map((s) => `${s.slot}:${s.connected ? s.seatGeneration : -1}`).join(',');
+        const peersKey = (view.sfuPeers ?? []).map((p) => `${p.slot}:${p.sessionId}`).join(',');
+        const peerKey = `${seatsKey}|${peersKey}`;
         if (peerKey !== lastStreamPeerKey) {
           lastStreamPeerKey = peerKey;
           if (nativePause !== null) broadcastStreamingPause(nativePause);
