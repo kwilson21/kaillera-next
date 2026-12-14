@@ -5,6 +5,7 @@ on:
     branches: [main]
   merge_group:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}-${{ github.run_attempt }}
@@ -31,6 +32,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Check whether netplay or core paths changed
         id: guard
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             node scripts/check-path-guards.ts --base origin/main --github-output "$GITHUB_OUTPUT"
