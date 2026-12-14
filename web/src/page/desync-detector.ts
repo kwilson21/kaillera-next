@@ -248,7 +248,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
   const lastFlagFrame = new Map<string, number>(); // "field:slot" → frame
   const confirmStates = new Map<string, ConfirmEntry>(); // "peerA:peerB:fid" → state
   const lastPairFrame = new Map<string, number>(); // "peerA:peerB" → last compared frame
-  let prevPhase = -1;
+  const lastPairPhase = new Map<string, number>(); // "peerA:peerB" → last compared scene
   let missingExportsLogged = false;
   // Frames the engine may still replay (its rollback window). A digest is
   // built for the frame this far behind the newest one; see tick().
@@ -424,6 +424,16 @@ export const createDesyncDetector = (page: DetectorPage) => {
       entry.lastConfirmedFrame = -1;
     }
     lastPairFrame.clear();
+    lastPairPhase.clear();
+  };
+
+  const resetPairConfirmEpisodes = (pairKey: string): void => {
+    for (const [key, entry] of confirmStates) {
+      if (key.slice(0, key.lastIndexOf(':')) !== pairKey) continue;
+      entry.streak = 0;
+      entry.episodeActive = false;
+      entry.lastConfirmedFrame = -1;
+    }
   };
 
   const getConfirmEntry = (pairKey: string, fid: number): ConfirmEntry => {
@@ -445,10 +455,11 @@ export const createDesyncDetector = (page: DetectorPage) => {
     lastPairFrame.set(pairKey, frame);
 
     const phase = sceneOfDigest(ha);
-    if (prevPhase !== -1 && phase !== prevPhase) {
-      resetConfirmEpisodes();
+    const prevPairPhase = lastPairPhase.get(pairKey);
+    if (prevPairPhase !== undefined && phase !== prevPairPhase) {
+      resetPairConfirmEpisodes(pairKey);
     }
-    prevPhase = phase;
+    lastPairPhase.set(pairKey, phase);
 
     if (ha[FIELD.MATCH_PHASE] !== hb[FIELD.MATCH_PHASE]) {
       for (let fid = 0; fid < FIELD.COUNT; fid++) {
@@ -658,7 +669,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       lastFlagFrame.clear();
       confirmStates.clear();
       lastPairFrame.clear();
-      prevPhase = -1;
+      lastPairPhase.clear();
       scenes = SSB64_SCENES;
       log(`init mode=${newMode}`);
       if (enabled && emModule && rom && !installAddressMap(emModule, rom)) {
@@ -695,7 +706,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       lastFlagFrame.clear();
       confirmStates.clear();
       lastPairFrame.clear();
-      prevPhase = -1;
+      lastPairPhase.clear();
     },
 
     tick(frame: number): void {

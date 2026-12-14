@@ -179,6 +179,11 @@ test('a field flagged within the dedup window stays quiet until it has passed', 
   const b = hashes(1);
   b[16] = 7;
   const last = never();
+  // Never-flagged fields bypass the dedup window even on early frames (< dedupWindow).
+  assert.deepEqual(
+    fieldsToFlag(a, b, SCENE_STAGE_VS, 10, last, 600, SCENE_IN_GAME_VS, SCENE_CSS_VS, SCENE_STAGE_VS),
+    [16],
+  );
   last[16] = 100;
   assert.deepEqual(
     fieldsToFlag(a, b, SCENE_STAGE_VS, 699, last, 600, SCENE_IN_GAME_VS, SCENE_CSS_VS, SCENE_STAGE_VS),
@@ -209,7 +214,7 @@ test('fieldsToFlag keeps its contract on random digests', () => {
       if (
         a[fid] !== b[fid] &&
         fieldEligibleInPhase(fid, phase, SCENE_IN_GAME_VS, SCENE_CSS_VS, SCENE_STAGE_VS) &&
-        frame - last[fid]! >= 60
+        (last[fid]! < 0 || frame - last[fid]! >= 60)
       )
         expected.push(fid);
     }
@@ -327,26 +332,26 @@ const GOLDEN: { mode: string; isLocalHost: boolean; count: number; sha256: strin
   {
     mode: 'B',
     isLocalHost: false,
-    count: 29,
-    sha256: '89302ebf65865ff32703b1c974da82d479042b1dc25fc45b2c65e4c8db892b29',
+    count: 41,
+    sha256: '1c7039f60d26cf4652bc9e7fb31a95b0bb44e5b1d61f889debddada2ebbbafa7',
   },
   {
     mode: 'B',
     isLocalHost: true,
-    count: 29,
-    sha256: '89302ebf65865ff32703b1c974da82d479042b1dc25fc45b2c65e4c8db892b29',
+    count: 41,
+    sha256: '1c7039f60d26cf4652bc9e7fb31a95b0bb44e5b1d61f889debddada2ebbbafa7',
   },
   {
     mode: 'C',
     isLocalHost: true,
-    count: 7,
-    sha256: 'e5bc1ac6630062df44c7a06108efc4bd0489a89c974aa11685d6945b87666a43',
+    count: 12,
+    sha256: '44d53eae0300760621529ecd30708841821e823aa042492dffe4fe4d610d17d7',
   },
   {
     mode: 'C',
     isLocalHost: false,
-    count: 7,
-    sha256: '0ef9ec76fcf0da9c1b24d908f89359201a109283a2da8927407edd4ad52d9ee9',
+    count: 12,
+    sha256: '493f3182155d4bcedb3fee685b46f30cb196f76cd1c005076319fead5bd9b21a',
   },
 ];
 
@@ -545,8 +550,10 @@ test('multi-frame confirmation (K_confirm = 3) and 600-frame episode hysteresis'
     detector.onPeerDigest('peerA', { frame, hashes: frameHashes });
   };
 
-  // 1-2 frame transient glitch never emits desync-confirmed.
+  // 1-2 frame transient glitch emits an early suspect (before frame 599) but never emits desync-confirmed.
   sendFrame(10, { 0: 999 });
+  assert.equal(suspects.length, 1, 'never-flagged field must emit suspect immediately before frame 599');
+  assert.equal(suspects[0]?.frame, 10);
   sendFrame(11, { 0: 999 });
   assert.equal(confirmed.length, 0);
 
@@ -568,7 +575,7 @@ test('multi-frame confirmation (K_confirm = 3) and 600-frame episode hysteresis'
   // Continued mismatch in the same active episode does not re-emit even past 600 frames until re-convergence/resync/scene change.
   sendFrame(16, { 0: 999 });
   sendFrame(700, { 0: 999 });
-  assert.equal(suspects.length, 1);
+  assert.equal(suspects.length, 2, 'second suspect fires once dedupWindowFrames (600) has passed since frame 10');
   assert.equal(confirmed.length, 1);
 
   // Re-converge at frame 701 -> episode clears; 3 more mismatches can confirm again because >=600 frames passed since frame 15.
@@ -610,4 +617,63 @@ test('multi-frame confirmation (K_confirm = 3) and 600-frame episode hysteresis'
     suspects.some((s) => s.field === 'ft_buffer'),
     false,
   );
+});
+
+test('delayed digests from another peer in a different scene do not erase a peer streak', () => {
+  const confirmed: DesyncConfirmed[] = [];
+  const peerA: DetectorPeer = { slot: 1, dc: { readyState: 'open', send: () => undefined } };
+  const peerB: DetectorPeer = { slot: 2, dc: { readyState: 'open', send: () => undefined } };
+  const page: DetectorPage = {
+    KNState: { isLocalHost: true, matchId: 'm-3p', peers: { peerA: { slot: 1 }, peerB: { slot: 2 } } },
+    _peers: { peerA, peerB },
+  };
+  const detector = createDesyncDetector(page);
+
+  const sceneForFrame = (frame: number): number => (frame < 100 ? SCENE_CSS_VS : SCENE_IN_GAME_VS);
+  const localHash = (fid: number, frame: number): number =>
+    fid === MATCH_PHASE_FIELD ? sceneHash(sceneForFrame(frame)) : fid * 10 + 1;
+  const perSlot = (base: number) => (slot: number, frame: number) => localHash(base + slot, frame);
+  const module: DetectorCore = {
+    _kn_hash_stocks: perSlot(0),
+    _kn_hash_character_id: perSlot(4),
+    _kn_hash_css_cursor: perSlot(8),
+    _kn_hash_css_selected: perSlot(12),
+    _kn_hash_rng: (frame) => localHash(16, frame),
+    _kn_hash_match_phase: (frame) => localHash(17, frame),
+    _kn_hash_vs_battle_hdr: (frame) => localHash(18, frame),
+    _kn_hash_physics_motion: (frame) => localHash(19, frame),
+    _kn_hash_ft_buffer: (frame) => localHash(20, frame),
+    _kn_get_pre_replay_hash: () => 0,
+    _kn_get_post_replay_hash: () => 0,
+    _kn_get_last_replay_target_frame: () => -1,
+    _kn_get_last_replay_final_frame: () => -1,
+    _kn_get_replay_frame_hash: () => 0,
+    _kn_get_last_replay_length: () => 0,
+    _kn_get_scene_curr: () => SCENE_IN_GAME_VS,
+  };
+  detector.events.addEventListener('desync-confirmed', (e) => {
+    if (e instanceof CustomEvent) confirmed.push(e.detail);
+  });
+
+  detector.init(module, 'C');
+  detector.setConfirmWindow(0);
+
+  // Build local digests across CSS (frames 90, 96) and battle (frames 102, 108, 114).
+  for (const frame of [90, 96, 102, 108, 114]) {
+    detector.tick(frame);
+  }
+  const hashesFor = (frame: number, overrides: Record<number, number> = {}) =>
+    Array.from({ length: FIELD_COUNT }, (_, fid) => overrides[fid] ?? localHash(fid, frame));
+
+  // Interleave peerA battle mismatches with delayed peerB CSS digests: peerB's scene must not reset peerA's streak.
+  detector.onPeerDigest('peerA', { frame: 102, hashes: hashesFor(102, { 0: 999 }) });
+  detector.onPeerDigest('peerB', { frame: 90, hashes: hashesFor(90) });
+  detector.onPeerDigest('peerA', { frame: 108, hashes: hashesFor(108, { 0: 999 }) });
+  detector.onPeerDigest('peerB', { frame: 96, hashes: hashesFor(96) });
+  assert.equal(confirmed.length, 0);
+  detector.onPeerDigest('peerA', { frame: 114, hashes: hashesFor(114, { 0: 999 }) });
+  assert.equal(confirmed.length, 1);
+  assert.equal(confirmed[0]?.field, 'stocks');
+  assert.equal(confirmed[0]?.frame, 114);
+  assert.equal(confirmed[0]?.streak, 3);
 });

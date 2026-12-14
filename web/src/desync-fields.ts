@@ -100,7 +100,7 @@ export function fieldsToFlag(
       fid !== 17 &&
       ha[fid] !== hb[fid] &&
       fieldEligibleInPhase(fid, phase, battleScene, cssScene, stageScene) &&
-      frame - lastFlagged[fid]! >= dedupWindow
+      (lastFlagged[fid]! < 0 || frame - lastFlagged[fid]! >= dedupWindow)
     ) {
       flagged.push(fid);
     }
