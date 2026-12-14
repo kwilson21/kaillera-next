@@ -452,15 +452,17 @@ export const OVERLAY_CSS = [
   '    z-index: 55;',
   '  }',
 
-  // Game/stream surface: gets ALL space between panels. 4:3 preserved by object-fit.
+  // Game/stream surface: gets ALL space between panels while #virtual-gamepad is mounted.
+  // 4:3 preserved by object-fit. Scoped with :has(> #virtual-gamepad) so destroy() restores
+  // full-width landscape video even while #vgp-styles stays cached in <head>.
   // No width:auto on #game: shrink-to-fit tracks the canvas buffer, which RetroArch
   // sizes from the canvas box, so a restart after hibernateEmulator stuck it at 0.
-  '  #game, #stream-overlay {',
+  '  body:has(> #virtual-gamepad) #game, body:has(> #virtual-gamepad) #stream-overlay {',
   '    max-width: calc(100vw - var(--panel-l) - var(--panel-r) - var(--offset-l) - var(--offset-r)) !important;',
   '    margin: auto !important;',
   '  }',
   // #stream-overlay keeps width:auto so play.css's aspect-ratio sizes it from its height.
-  '  #stream-overlay { width: auto !important; }',
+  '  body:has(> #virtual-gamepad) #stream-overlay { width: auto !important; }',
 
   // Panels: flex columns, width from design tokens
   '  .vgp-left, .vgp-right {',

@@ -199,6 +199,21 @@ class TestGamepadLayout:
     def test_pixel7_portrait(self):
         assert self._test_device(PIXEL_7_PORTRAIT, "gp-pixel7-portrait")
 
+    def test_destroy_restores_landscape_game_width(self):
+        ctx = self.browser.new_context(viewport=IPHONE_14_LANDSCAPE, has_touch=True, is_mobile=True)
+        try:
+            page = ctx.new_page()
+            _init_page(page, STREAMING_GUEST_PAGE, self.server)
+            before_max = page.evaluate("getComputedStyle(document.getElementById('game')).maxWidth")
+            _init_gamepad(page)
+            active_max = page.evaluate("getComputedStyle(document.getElementById('game')).maxWidth")
+            assert active_max != before_max and active_max.endswith("px"), f"expected clamped max-width, got {active_max}"
+            page.evaluate("VirtualGamepad.destroy()")
+            after_max = page.evaluate("getComputedStyle(document.getElementById('game')).maxWidth")
+            assert after_max == before_max, f"destroy() left #game max-width clamped: {after_max} != {before_max}"
+        finally:
+            ctx.close()
+
 
 # ── Touch State Tests ─────────────────────────────────────────────────
 
