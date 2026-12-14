@@ -199,6 +199,8 @@ compile_softfloat_lib() {
     "f32_add.c" "f32_sub.c" "f32_mul.c" "f32_div.c" "f32_sqrt.c" "f32_to_f64.c"
     "f64_add.c" "f64_sub.c" "f64_mul.c" "f64_div.c" "f64_sqrt.c" "f64_to_f32.c"
     "i32_to_f32.c" "i32_to_f64.c" "i64_to_f32.c" "i64_to_f64.c"
+    "f32_to_i32.c" "f32_to_i32_r_minMag.c" "f32_to_i64.c" "f32_to_i64_r_minMag.c"
+    "f64_to_i32.c" "f64_to_i32_r_minMag.c" "f64_to_i64.c" "f64_to_i64_r_minMag.c"
     "s_addMagsF32.c" "s_subMagsF32.c" "s_mulAddF32.c"
     "s_addMagsF64.c" "s_subMagsF64.c" "s_mulAddF64.c"
     "s_normSubnormalF32Sig.c" "s_normSubnormalF64Sig.c"

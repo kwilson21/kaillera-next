@@ -166,6 +166,10 @@ if [ -d "${PATCHES_DIR}" ]; then
         sed -i 's|_kn_get_state_buffer_size,|_kn_get_state_buffer_size,_kn_set_state_backend,_kn_get_state_backend,_kn_get_split_state_stats,_kn_get_split_state_for_shadow,_kn_clear_replay_state,|' Makefile.emulatorjs
         echo "    Added split-RDRAM state backend + replay-clear WASM exports"
     fi
+    if grep -q "_kn_get_state_for_frame" Makefile.emulatorjs && ! grep -q "_kn_get_rdram_for_frame" Makefile.emulatorjs; then
+        sed -i 's|_kn_get_state_for_frame,|_kn_get_state_for_frame,_kn_get_rdram_for_frame,|' Makefile.emulatorjs
+        echo "    Added frame RDRAM snapshot WASM export"
+    fi
     # Phase A1 delta-save measurement exports (diagnostic only).
     if ! grep -q "_kn_get_delta_stats" Makefile.emulatorjs; then
         sed -i 's|_kn_get_split_state_stats,|_kn_get_split_state_stats,_kn_set_delta_phase,_kn_get_delta_phase,_kn_get_delta_stats,|' Makefile.emulatorjs
@@ -919,6 +923,14 @@ if [ -d "${SOFTFLOAT_DIR}" ]; then
         "${SOFTFLOAT_DIR}/s_roundToUI64.c"
         "${SOFTFLOAT_DIR}/s_roundToI32.c"
         "${SOFTFLOAT_DIR}/s_roundToI64.c"
+        "${SOFTFLOAT_DIR}/f32_to_i32.c"
+        "${SOFTFLOAT_DIR}/f32_to_i32_r_minMag.c"
+        "${SOFTFLOAT_DIR}/f32_to_i64.c"
+        "${SOFTFLOAT_DIR}/f32_to_i64_r_minMag.c"
+        "${SOFTFLOAT_DIR}/f64_to_i32.c"
+        "${SOFTFLOAT_DIR}/f64_to_i32_r_minMag.c"
+        "${SOFTFLOAT_DIR}/f64_to_i64.c"
+        "${SOFTFLOAT_DIR}/f64_to_i64_r_minMag.c"
     )
 
     SF_OBJ_DIR="${SCRIPT_DIR}/softfloat/obj"

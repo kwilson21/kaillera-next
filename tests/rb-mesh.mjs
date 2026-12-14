@@ -805,7 +805,10 @@ const install = async (p, slot) => {
       const rdramPages = (f) => {
         let rdram = 0;
         let size = 0;
-        if (m._kn_get_state_backend?.() === 1) {
+        if (m._kn_get_rdram_for_frame) {
+          rdram = m._kn_get_rdram_for_frame(f, shadowOut) >>> 0;
+          size = rdram ? m.HEAPU32[shadowOut >> 2] >>> 0 : 0;
+        } else if (m._kn_get_state_backend?.() === 1) {
           if (!(m._kn_get_split_state_for_shadow?.(f, shadowOut, 10) >= 9)) return null;
           rdram = m.HEAPU32[shadowOut >> 2];
           size = m.HEAPU32[(shadowOut >> 2) + 1];

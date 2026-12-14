@@ -2394,6 +2394,28 @@ uint8_t* kn_get_state_for_frame(int frame) {
     return rb.ring_bufs[ring_idx];
 }
 
+/* ── Query: get saved RDRAM pointer for a frame (both backends) ────── */
+#ifdef __EMSCRIPTEN__
+EMSCRIPTEN_KEEPALIVE
+#endif
+uint8_t* kn_get_rdram_for_frame(int frame, uint32_t *out_size) {
+    if (!rb.initialized || frame < 0 || rb.ring_size <= 0) return NULL;
+    int ring_idx = frame % rb.ring_size;
+    if (rb.ring_frames[ring_idx] != frame) return NULL;
+    if (rb_using_split_state()) {
+        if (rb.delta_save_sparse_enabled) return NULL;
+        if (!rb.ring_rdram_bufs || !rb.ring_rdram_bufs[ring_idx]) return NULL;
+        if (out_size) *out_size = rb.split_rdram_size;
+        return rb.ring_rdram_bufs[ring_idx];
+    }
+    if (!rb.ring_bufs || !rb.ring_bufs[ring_idx] || kn_rdram_offset_in_state == 0) return NULL;
+    size_t avail = rb.state_size > kn_rdram_offset_in_state ? rb.state_size - kn_rdram_offset_in_state : 0;
+    size_t rdram_sz = avail < 0x800000 ? avail : 0x800000;
+    if (rdram_sz == 0) return NULL;
+    if (out_size) *out_size = (uint32_t)rdram_sz;
+    return rb.ring_bufs[ring_idx] + kn_rdram_offset_in_state;
+}
+
 /* ── Restore state for a frame ─────────────────────────────────────── */
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
