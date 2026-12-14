@@ -22,6 +22,8 @@ export interface PlayAudioRuntimeHandle {
   ensureStarted(): Promise<number>;
   preloadIfPlayerActive(): void;
   setMuted(muted: boolean): void;
+  fadeOut(durationMs?: number): void;
+  fadeIn(durationMs?: number): void;
   getAudioState(): string;
   getAudioTrack(): MediaStreamTrack | null;
   dispose(): void;
@@ -87,6 +89,8 @@ export function mountPlayAudioRuntime(opts: PlayAudioRuntimeOptions): PlayAudioR
     ensureStarted: () => audio.ensureStarted(),
     preloadIfPlayerActive,
     setMuted: (muted: boolean) => audio.setMuted(muted),
+    fadeOut: (durationMs?: number) => audio.fadeOut?.(durationMs),
+    fadeIn: (durationMs?: number) => audio.fadeIn?.(durationMs),
     getAudioState,
     getAudioTrack(): MediaStreamTrack | null {
       const raw = audio.getStreamTrack();

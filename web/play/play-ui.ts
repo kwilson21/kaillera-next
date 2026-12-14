@@ -39,6 +39,7 @@ export interface PlayUiViewModelOptions {
   readonly onAudioMuteChange?: (muted: boolean) => void;
   readonly onAudioFlush?: () => void;
   readonly onManualResyncClick?: (() => void) | undefined;
+  readonly shouldShowDesyncBanner?: (() => boolean) | undefined;
   readonly onResumeSavedMatch?: (meta: MatchSaveMeta) => void;
   readonly onDiscardSavedMatch?: (meta: MatchSaveMeta) => void;
   readonly onLeave?: () => void;
@@ -178,10 +179,11 @@ export class PlayUiViewModel {
       if (!active || active.attemptId !== notice.attemptId || active.frame !== notice.frame) {
         return;
       }
+      const showBanner = this.opts.shouldShowDesyncBanner ? this.opts.shouldShowDesyncBanner() : true;
       this.updateState({
         ...this.state,
         desyncNotice: active,
-        desyncBannerVisible: true,
+        desyncBannerVisible: showBanner,
         statusMessage: `Desync noticed at frame ${active.frame} vs P${active.remoteSlot + 1}.`,
       });
     } finally {

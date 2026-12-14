@@ -87,8 +87,15 @@ int main(void) {
   assert(kn_telemetry_read_raw_live(&lab_bridge, rdram, rdram_size, 0x0a4ad0u, &raw_byte));
   assert(raw_byte == 0x16u);
 
-  /* 4. Unverified ROM (Smash Remix 2.0.0) & unknown ROM run cleanly with telemetry unavailable. */
-  assert(!kn_telemetry_init(&bridge, REMIX_200_SHA, 13u, false));
+  /* 4. Verified Smash Remix 2.0.0 telemetry enabled; arbitrary unknown ROM runs cleanly with telemetry unavailable. */
+  assert(kn_telemetry_init(&bridge, REMIX_200_SHA, 13u, false));
+  assert(bridge.spec != NULL);
+  kn_telemetry_sample_frame(&bridge, 1, rdram, rdram_size);
+  assert(kn_telemetry_read_confirmed(&bridge, 1, 1, &out));
+  assert(out.in_battle);
+  assert(out.stocks[0] == 4);
+
+  assert(!kn_telemetry_init(&bridge, UNKNOWN_SHA, 13u, false));
   assert(bridge.spec == NULL);
   kn_telemetry_sample_frame(&bridge, 1, rdram, rdram_size);
   assert(!kn_telemetry_read_confirmed(&bridge, 1, 1, &out));
@@ -130,10 +137,10 @@ test('C-TELEMETRY-CONFIRMED (TS registry): ROM SHA-256 keyed, unverified/unknown
   assert.ok(remix201);
   assert.ok(remix201.telemetry !== null);
 
-  // Smash Remix 2.0.0 is deliberately unverified -> telemetry MUST be null
+  // Smash Remix 2.0.0 shares verified SSB64 US telemetry addresses (scene_curr + stocks)
   const remix200 = findKnownRom('73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130');
   assert.ok(remix200);
-  assert.equal(remix200.telemetry, null);
+  assert.deepEqual(remix200.telemetry, ssb.telemetry);
 
   // Arbitrary unknown ROM -> null without throwing
   assert.equal(findKnownRom('deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef'), null);

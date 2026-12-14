@@ -193,6 +193,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
         [PLAY_IDS.toolbarResetCombo]: showingPreview && state.role !== 'spectator',
         [PLAY_IDS.roomBtn]: showingPreview && latestAttemptId === 0,
+        [PLAY_IDS.toolbarResync]: false,
         [PLAY_IDS.toolbarEnd]: false,
       };
       applyAndNotify({ ...view, screen: previewPhase, shown }, authoritativeMode);

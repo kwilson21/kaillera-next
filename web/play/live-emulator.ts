@@ -269,6 +269,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
 
+  const onPauseStateChange = (p: boolean) =>
+    void [(resyncPaused = p), p ? audioRuntime.fadeOut?.(30) : audioRuntime.fadeIn?.(30)];
   resync = mountResyncCoordinator({
     doc,
     transport,
@@ -276,7 +278,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getView: () => controller.getLatestView(),
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
-    onPauseStateChange: (paused) => (resyncPaused = paused),
+    onPauseStateChange,
     onResyncPhaseChange: opts.onResyncPhaseChange,
     onResyncCompleted: (f, g) =>
       void [(resyncGen = g), sync.resetResyncBaseline(f), session.clearRemoteInputs(), opts.onResyncCompleted?.(f, g)],
@@ -289,14 +291,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       ],
   });
 
-  let disposed = false;
-  const detach: Array<() => void> = [];
+  let [disposed, detach]: [boolean, Array<() => void>] = [false, []];
   const listen = (t: EventTarget, type: string, fn: (ev: Event) => void): void =>
     void [t.addEventListener(type, fn), detach.push(() => t.removeEventListener(type, fn))];
-  const sabReader =
-    typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer
-      ? new InputSabReader(inputSab)
-      : null;
+  const hasSab = typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer;
+  const sabReader = hasSab ? new InputSabReader(inputSab) : null;
   const controls = bindLiveInputControls(inputSab, doc, {
     gamepadManager: opts.gamepadManager,
     storage: opts.storage,

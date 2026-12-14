@@ -98,6 +98,7 @@
     "share-play": "button",
     "share-watch": "button",
     "toolbar-info": "button",
+    "toolbar-resync": "button",
     "toolbar-remap": "button",
     "toolbar-settings": "button",
     "toolbar-diagnostic-images": "button",
@@ -151,11 +152,6 @@
       "id": "dual-input-hint",
       "source": "web/play.html",
       "reason": "Tooltip of the removed Dual input mode setting."
-    },
-    {
-      "id": "toolbar-resync",
-      "source": "web/play.html",
-      "reason": "v1 menu Resync button; v2 uses #v2-manual-resync-btn inside #v2-desync-banner per ADR D14."
     },
     {
       "id": "info-desync-badge",

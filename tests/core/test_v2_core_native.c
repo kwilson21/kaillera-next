@@ -177,7 +177,7 @@ static void test_straight_vs_forced_rollbacks_parity(bool inject_mutant) {
   kn_rb_destroy(&straight);
   kn_rb_destroy(&rollback);
 
-  /* Unknown ROM & unverified Smash Remix 2.0.0 run normally with telemetry unavailable. */
+  /* Unknown ROM runs normally with telemetry unavailable; verified Smash Remix 2.0.0 enables telemetry. */
   assert(kn_rb_init(&straight, nv_straight, 9, 0, 1, 0, UNKNOWN_SHA, false));
   assert(straight.telemetry.spec == NULL);
   assert(kn_rb_step(&straight, make_input(0, 0)) == 1);
@@ -185,7 +185,7 @@ static void test_straight_vs_forced_rollbacks_parity(bool inject_mutant) {
   kn_rb_destroy(&straight);
 
   assert(kn_rb_init(&straight, nv_straight, 10, 0, 1, 0, REMIX_200_SHA, false));
-  assert(straight.telemetry.spec == NULL);
+  assert(straight.telemetry.spec != NULL);
   kn_rb_destroy(&straight);
 
   kn_null_video_destroy_vtbl(&nv_straight);

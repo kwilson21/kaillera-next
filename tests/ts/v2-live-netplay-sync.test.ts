@@ -7,7 +7,12 @@ import { createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
 import { createInputSab } from '../../web/input/input-sab.ts';
 import type { DesyncNotice } from '../../web/netcode/rollback-types.ts';
 import type { TransportAdapter } from '../../web/netcode/transport-iface.ts';
-import { ConfirmedHashComparator, LiveNetplaySync } from '../../web/play/live-netplay-sync.ts';
+import {
+  ConfirmedHashComparator,
+  DEFAULT_DESYNC_CONFIRM_STREAK,
+  DESYNC_HYSTERESIS_FRAMES,
+  LiveNetplaySync,
+} from '../../web/play/live-netplay-sync.ts';
 import { resolveSealFrontier } from '../../web/play/seal-sync.ts';
 import { PlaySessionController } from '../../web/play/session-controller.ts';
 import { RoomWsClient, type MinimalWebSocket } from '../../web/transport/room-ws-client.ts';
@@ -93,30 +98,59 @@ function makeHarness(localSlot: number) {
   };
 }
 
-test('ConfirmedHashComparator: detects mismatches in both orders, dedupes per frame, and guards stale/zero/negative', () => {
+test('ConfirmedHashComparator: requires K=3 consecutive mismatches, applies 600f hysteresis, resets on match/resync, and guards stale/zero/negative', () => {
+  assert.equal(DEFAULT_DESYNC_CONFIRM_STREAK, 3);
+  assert.equal(DESYNC_HYSTERESIS_FRAMES, 600);
   const cmp = new ConfirmedHashComparator(1);
+
+  // Matching frame keeps streak 0
   assert.equal(cmp.recordLocal(1, 30, 0x11223344), null);
   assert.equal(cmp.recordRemote(1, 1, 30, 0x11223344), null);
+
+  // 1st and 2nd mismatches do NOT trigger a false-positive notice
   assert.equal(cmp.recordLocal(1, 60, 0xaabbccdd), null);
-  assert.deepEqual(cmp.recordRemote(1, 1, 60, 0x99887766), {
+  assert.equal(cmp.recordRemote(1, 1, 60, 0x99887766), null, '1st mismatch does not confirm');
+  assert.equal(cmp.recordRemote(1, 1, 60, 0x55555555), null, 'duplicate mismatch on frame 60 does not advance streak');
+  assert.equal(cmp.recordRemote(1, 1, 90, 0x12345678), null);
+  assert.equal(cmp.recordLocal(1, 90, 0x87654321), null, '2nd mismatch does not confirm');
+
+  // Matching frame resets streak back to 0
+  assert.equal(cmp.recordLocal(1, 120, 0xabcdef01), null);
+  assert.equal(cmp.recordRemote(1, 1, 120, 0xabcdef01), null);
+
+  // Now 3 consecutive mismatches (150, 180, 210) confirm desync on the 3rd (in both local-first and remote-first order)
+  assert.equal(cmp.recordLocal(1, 150, 0x01010101), null);
+  assert.equal(cmp.recordRemote(1, 1, 150, 0x02020202), null);
+  assert.equal(cmp.recordRemote(1, 1, 180, 0x03030303), null);
+  assert.equal(cmp.recordLocal(1, 180, 0x04040404), null);
+  assert.equal(cmp.recordLocal(1, 210, 0xaabbccdd), null);
+  assert.deepEqual(cmp.recordRemote(1, 1, 210, 0x99887766), {
     attemptId: 1,
-    frame: 60,
+    frame: 210,
     localRdramHash: 0xaabbccdd,
     remoteRdramHash: 0x99887766,
     remoteSlot: 1,
   });
-  assert.equal(cmp.recordRemote(1, 1, 60, 0x55555555), null, 'duplicate mismatch on frame 60 is suppressed');
 
-  assert.equal(cmp.recordRemote(1, 1, 90, 0x12345678), null);
-  assert.deepEqual(cmp.recordLocal(1, 90, 0x87654321), {
+  // Episode hysteresis suppresses repeated notices within 600 frames, then allows re-alert at +600f
+  assert.equal(cmp.recordLocal(1, 240, 0x11111111), null);
+  assert.equal(cmp.recordRemote(1, 1, 240, 0x22222222), null, 'suppressed within 600f hysteresis');
+  assert.equal(cmp.recordRemote(1, 1, 810, 0x33333333), null);
+  assert.deepEqual(cmp.recordLocal(1, 810, 0x44444444), {
     attemptId: 1,
-    frame: 90,
-    localRdramHash: 0x87654321,
-    remoteRdramHash: 0x12345678,
+    frame: 810,
+    localRdramHash: 0x44444444,
+    remoteRdramHash: 0x33333333,
     remoteSlot: 1,
   });
+
+  // clearFromFrame resets confirmation state and prevents stale pre-resync frames from re-firing
+  cmp.clearFromFrame(810);
+  assert.equal(cmp.recordLocal(1, 810, 0x55555555), null);
+  assert.equal(cmp.recordRemote(1, 1, 810, 0x66666666), null, '1st mismatch after resync needs fresh K=3');
+
   assert.equal(cmp.recordLocal(1, -1, 0x1234), null, 'negative frame rejected');
-  assert.equal(cmp.recordLocal(1, 120, 0), null, 'zero hash rejected');
+  assert.equal(cmp.recordLocal(1, 840, 0), null, 'zero hash rejected');
   cmp.reset(2);
   assert.equal(cmp.recordLocal(1, 60, 0xdeadbeef), null, 'stale attempt rejected after reset');
   assert.equal(cmp.recordRemote(2, 1, 60, 0xcafebabe), null);
@@ -161,12 +195,18 @@ test('LiveNetplaySync: binds to PlaySessionController without auto-resync, rejec
   assert.equal(controller.getActiveDesyncNotice(), null, 'forged messages must not poison frame 30');
 
   deliver(1, { type: 'confirmed-hash', attemptId: 1, slot: 1, frame: 30, rdramHash: 0x99998888, cpuHash: 0 });
+  assert.equal(banners.length, 0, 'single mismatch does not confirm desync');
+  sync.handleWorkerConfirmedHash(1, 0, 60, 0x11112223);
+  deliver(1, { type: 'confirmed-hash', attemptId: 1, slot: 1, frame: 60, rdramHash: 0x99998887, cpuHash: 0 });
+  assert.equal(banners.length, 0, 'two consecutive mismatches do not confirm desync');
+  sync.handleWorkerConfirmedHash(1, 0, 90, 0x11112224);
+  deliver(1, { type: 'confirmed-hash', attemptId: 1, slot: 1, frame: 90, rdramHash: 0x99998886, cpuHash: 0 });
   assert.equal(banners.length, 1);
   assert.deepEqual(controller.getActiveDesyncNotice(), {
     attemptId: 1,
-    frame: 30,
-    localRdramHash: 0x11112222,
-    remoteRdramHash: 0x99998888,
+    frame: 90,
+    localRdramHash: 0x11112224,
+    remoteRdramHash: 0x99998886,
     remoteSlot: 1,
   });
   assert.equal(controller.getManualResyncRequestsSent(), 0);
@@ -184,17 +224,17 @@ test('LiveNetplaySync: binds to PlaySessionController without auto-resync, rejec
     sync.syncRoomView(v);
     sync.handleWorkerConfirmedHash(attemptId, 0, 30, 0x55556666);
   }
-  assert.equal(sentControls.length, 1, 'solo or disconnected remote suppresses send');
+  assert.equal(sentControls.length, 3, 'solo or disconnected remote suppresses send');
 
   const view4 = makeRoomView(4);
   controller.handleRoomView(view4);
   sync.syncRoomView(view4);
   sync.handleWorkerConfirmedHash(4, 0, 30, 0x55556666);
-  assert.equal(sentControls.length, 2, 'new attempt resets sentAttemptId/sentFrame');
+  assert.equal(sentControls.length, 4, 'new attempt resets sentAttemptId/sentFrame');
 
   sync.dispose();
   sync.handleWorkerConfirmedHash(4, 0, 60, 0x77778888);
-  assert.equal(sentControls.length, 2, 'disposed sync stops sending');
+  assert.equal(sentControls.length, 4, 'disposed sync stops sending');
 });
 
 test('EngineDriver: emits identical 30f confirmed-hash checkpoints across 2P peers under asymmetric remote arrival', () => {
@@ -282,24 +322,39 @@ test('EngineDriver: emits identical 30f confirmed-hash checkpoints across 2P pee
 
 test('#620 + #619: 3P/4P multi-slot pending hashes, seal-tail auth + WS/DC race, chunking, frontier', async () => {
   const cmp = new ConfirmedHashComparator(1);
-  assert.equal(cmp.recordRemote(1, 1, 30, 0xaaaa0001), null);
-  assert.equal(cmp.recordRemote(1, 2, 30, 0xbad00002), null);
-  assert.equal(cmp.recordRemote(1, 3, 30, 0xaaaa0001), null);
-  assert.deepEqual(cmp.recordLocal(1, 30, 0xaaaa0001), {
+  // Independent per-slot K=3 streaks: slot 2 mismatches on frames 30, 60, 90 while slots 1 & 3 match
+  for (const [f, h] of [
+    [30, 0xaaaa0001],
+    [60, 0xaaaa0002],
+  ] as const) {
+    assert.equal(cmp.recordRemote(1, 1, f, h), null);
+    assert.equal(cmp.recordRemote(1, 2, f, h ^ 0xff), null);
+    assert.equal(cmp.recordRemote(1, 3, f, h), null);
+    assert.equal(cmp.recordLocal(1, f, h), null);
+  }
+  assert.equal(cmp.recordRemote(1, 1, 90, 0xaaaa0003), null);
+  assert.equal(cmp.recordRemote(1, 2, 90, 0xbad00002), null);
+  assert.equal(cmp.recordRemote(1, 3, 90, 0xbad00003), null);
+  assert.deepEqual(cmp.recordLocal(1, 90, 0xaaaa0003), {
     attemptId: 1,
-    frame: 30,
-    localRdramHash: 0xaaaa0001,
+    frame: 90,
+    localRdramHash: 0xaaaa0003,
     remoteRdramHash: 0xbad00002,
     remoteSlot: 2,
   });
-  assert.equal(cmp.recordRemote(1, 2, 30, 0xdeadbeef), null);
-  assert.equal(cmp.recordLocal(1, 60, 0x11112222), null);
-  assert.equal(cmp.recordRemote(1, 1, 60, 0x11112222), null);
-  assert.equal(cmp.recordRemote(1, 3, 60, 0x33334444)?.remoteSlot, 3);
-  assert.equal(cmp.recordRemote(1, 1, 95, 0x12340001), null);
-  assert.equal(cmp.recordRemote(1, 2, 95, 0xbad95002), null);
-  assert.equal(cmp.recordRemote(1, 1, 31, 0xdead0031), null);
-  assert.equal(cmp.recordLocal(1, 95, 0x12340001)?.remoteSlot, 2);
+  assert.equal(cmp.recordRemote(1, 2, 90, 0xdeadbeef), null);
+  // Slot 3 already got streak=1 on frame 90 (proving recordLocal updated all slots!); 2 more mismatches confirm slot 3
+  assert.equal(cmp.recordLocal(1, 120, 0x11112222), null);
+  assert.equal(cmp.recordRemote(1, 1, 120, 0x11112222), null);
+  assert.equal(cmp.recordRemote(1, 3, 120, 0x33334444), null);
+  assert.equal(cmp.recordLocal(1, 150, 0x11112223), null);
+  assert.equal(cmp.recordRemote(1, 3, 150, 0x33334445)?.remoteSlot, 3);
+  // Slot wrap check: older frame 31 must not overwrite newer pending remote slot 95 at same ring index
+  const cmpSingle = new ConfirmedHashComparator(1, { confirmStreak: 1 });
+  assert.equal(cmpSingle.recordRemote(1, 1, 95, 0x12340001), null);
+  assert.equal(cmpSingle.recordRemote(1, 2, 95, 0xbad95002), null);
+  assert.equal(cmpSingle.recordRemote(1, 1, 31, 0xdead0031), null);
+  assert.equal(cmpSingle.recordLocal(1, 95, 0x12340001)?.remoteSlot, 2);
 
   const { transport, sentControls, deliver } = makeHarness(0);
   const received: Array<{ attemptId: number; slot: number; frame: number; input: N64Input }> = [];
