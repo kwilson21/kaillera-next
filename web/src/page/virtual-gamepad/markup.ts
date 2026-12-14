@@ -14,15 +14,17 @@
 /** The id of the controls' root element; the engine's focus recovery looks for it. */
 export const OVERLAY_ID = 'virtual-gamepad';
 
-/** The root element's content before the buttons and the stick knob are put in. */
-export const OVERLAY_HTML = [
-  '<style>',
+/** The id of the shared stylesheet element when mounted once in `document.head`. */
+export const STYLE_ID = 'vgp-styles';
 
+/** The stylesheet shared by every virtual gamepad layout. */
+export const OVERLAY_CSS = [
   // ── Container: in-flow flex child ──
   '#virtual-gamepad {',
   '  width: 100%; order: 5;',
   '  position: relative;',
   '  flex: 0 0 auto;',
+  '  contain: style;',
   '  pointer-events: none;',
   '  user-select: none; -webkit-user-select: none;',
   '  touch-action: none;',
@@ -83,6 +85,7 @@ export const OVERLAY_HTML = [
   '  color: rgba(255,255,255,0.75); font-weight: bold; font-family: sans-serif;',
   '  border: 2px solid rgba(255,255,255,0.3);',
   '  touch-action: none; -webkit-tap-highlight-color: transparent;',
+  '  contain: layout style;',
   '  position: absolute;',
   '}',
   '.vgp-btn.active { background: rgba(255,255,255,0.4); }',
@@ -130,10 +133,11 @@ export const OVERLAY_HTML = [
   '.vgp-cbuttons { position: relative; flex-shrink: 1; }',
   '.vgp-ab { position: relative; flex-shrink: 1; margin-top: 4px; }',
   '.vgp-spacer { display: none; pointer-events: none; }',
-  '.vgp-z-portrait { display: flex; justify-content: flex-start; width: 100%; padding-left: 4px; pointer-events: none !important; }',
+  '.vgp-z-portrait { display: flex; justify-content: flex-start; width: 100%; padding-left: 4px; }',
 
   // ── Portrait-only sizes, transforms, and nudges ──
   '@media (orientation: portrait) {',
+  '  #virtual-gamepad { flex: 0 1 auto; min-height: 0; max-height: calc(100svh - 56px - env(safe-area-inset-bottom, 0px)); pointer-events: auto; }',
   '  .vgp-l { font-size: var(--p-l-size); transform: translate(var(--p-l-nudge-x), var(--p-l-nudge-y)); }',
   '  .vgp-r { font-size: var(--p-r-size); transform: translate(var(--p-r-nudge-x), var(--p-r-nudge-y)); }',
   '  .vgp-z { font-size: var(--p-z-size); }',
@@ -412,7 +416,7 @@ export const OVERLAY_HTML = [
   // The in-game toolbar's height, which the panels stop above: play.css gives
   // #toolbar 6px of padding above and below 44px touch targets. A smaller
   // figure lets the lowest control in a column (the stick) run under it.
-  '    --toolbar-clear: calc(44px + 2 * 6px);',
+  '    --toolbar-clear: calc(44px + 2 * 6px + env(safe-area-inset-bottom, 0px));',
   // ── Position tokens (design-mode editable) ──
   '    --shoulders-top: clamp(4px, 1svh, 10px);',
   '    --shoulders-display: flex;',
@@ -448,15 +452,17 @@ export const OVERLAY_HTML = [
   '    z-index: 55;',
   '  }',
 
-  // Game/stream surface: gets ALL space between panels. 4:3 preserved by object-fit.
+  // Game/stream surface: gets ALL space between panels while #virtual-gamepad is mounted.
+  // 4:3 preserved by object-fit. Scoped with :has(> #virtual-gamepad) so destroy() restores
+  // full-width landscape video even while #vgp-styles stays cached in <head>.
   // No width:auto on #game: shrink-to-fit tracks the canvas buffer, which RetroArch
   // sizes from the canvas box, so a restart after hibernateEmulator stuck it at 0.
-  '  #game, #stream-overlay {',
+  '  body:has(> #virtual-gamepad) #game, body:has(> #virtual-gamepad) #stream-overlay {',
   '    max-width: calc(100vw - var(--panel-l) - var(--panel-r) - var(--offset-l) - var(--offset-r)) !important;',
   '    margin: auto !important;',
   '  }',
   // #stream-overlay keeps width:auto so play.css's aspect-ratio sizes it from its height.
-  '  #stream-overlay { width: auto !important; }',
+  '  body:has(> #virtual-gamepad) #stream-overlay { width: auto !important; }',
 
   // Panels: flex columns, width from design tokens
   '  .vgp-left, .vgp-right {',
@@ -831,9 +837,10 @@ export const OVERLAY_HTML = [
   '  .vgp-shoulders > div:not(.vgp-btn) { display: none; }',
   '  .vgp-l { padding: 0.4em 1em; } .vgp-r { padding: 0.4em 1em; }',
   '}',
+].join('\n');
 
-  '</style>',
-
+/** The structural containers inside `#virtual-gamepad` before buttons and stick knob are appended. */
+export const OVERLAY_BODY_HTML = [
   // Structural containers
   '<div class="vgp-shoulders"></div>',
   '<div class="vgp-left">',
@@ -851,3 +858,6 @@ export const OVERLAY_HTML = [
   '</div>',
   '<div class="vgp-start-portrait"></div>',
 ].join('\n');
+
+/** The root element's content before the buttons and the stick knob are put in (legacy fallback without `<head>`). */
+export const OVERLAY_HTML = ['<style>', OVERLAY_CSS, '</style>', OVERLAY_BODY_HTML].join('\n');

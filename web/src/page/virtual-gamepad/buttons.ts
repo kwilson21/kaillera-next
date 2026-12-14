@@ -67,34 +67,45 @@ export const cornerRadius = (borderTopLeftRadius: string): number => parseFloat(
 export const buttonIndex = (dataIdx: string | undefined): number | undefined =>
   dataIdx === undefined ? undefined : parseInt(dataIdx, 10);
 
-/**
- * Whether a point is on a button's actual visual outline. Round buttons
- * (corner radius ≥ 50% of the shorter side, less 2px) use ellipse math;
- * everything else uses the rectangular bounding box. A button with no size
- * (the copy the stylesheet hides) is never hit.
- */
-export const pointOnButton = (box: Box, radius: number, x: number, y: number): boolean => {
-  if (box.width === 0 || box.height === 0) return false;
-  if (radius >= Math.min(box.width, box.height) / 2 - 2) {
-    // Circular / elliptical
-    const dx = x - (box.left + box.width / 2);
-    const dy = y - (box.top + box.height / 2);
-    return (dx * dx) / (box.width / 2) ** 2 + (dy * dy) / (box.height / 2) ** 2 <= 1;
-  }
-  return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+interface RoundedRectMetrics {
+  readonly r: number;
+  readonly dx: number;
+  readonly dy: number;
+}
+
+const roundedRectMetrics = (box: Box, radius: number, x: number, y: number): RoundedRectMetrics => {
+  const hw = box.width / 2;
+  const hh = box.height / 2;
+  const safeRadius = Number.isFinite(radius) ? radius : 0;
+  const r = Math.min(Math.max(0, safeRadius), hw, hh);
+  const dx = Math.max(0, Math.abs(x - (box.left + hw)) - (hw - r));
+  const dy = Math.max(0, Math.abs(y - (box.top + hh)) - (hh - r));
+  return { r, dx, dy };
 };
 
-/** `pointOnButton` with the button grown by `slop` pixels on every side. */
+/**
+ * Whether a point is on a button's rounded-rect visual outline. A button with
+ * no size (the copy the stylesheet hides) is never hit.
+ */
+export const pointOnButton = (box: Box, radius: number, x: number, y: number): boolean => {
+  if (box.width <= 0 || box.height <= 0) return false;
+  const { r, dx, dy } = roundedRectMetrics(box, radius, x, y);
+  return dx * dx + dy * dy <= r * r;
+};
+
+/** `pointOnButton` with the rounded-rect outline grown by `slop` pixels. */
 export const pointNearButton = (box: Box, radius: number, x: number, y: number, slop: number): boolean => {
-  if (box.width === 0 || box.height === 0) return false;
-  if (radius >= Math.min(box.width, box.height) / 2 - 2) {
-    const rx = box.width / 2 + slop;
-    const ry = box.height / 2 + slop;
-    const dx = x - (box.left + box.width / 2);
-    const dy = y - (box.top + box.height / 2);
-    return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1;
-  }
-  return x >= box.left - slop && x <= box.right + slop && y >= box.top - slop && y <= box.bottom + slop;
+  if (box.width <= 0 || box.height <= 0) return false;
+  const { r, dx, dy } = roundedRectMetrics(box, radius, x, y);
+  const reach = Math.max(0, r + slop);
+  return dx * dx + dy * dy <= reach * reach;
+};
+
+/** Euclidean distance in pixels from `(x, y)` to a button's rounded-rect outline (0 when inside). */
+export const roundedRectDistance = (box: Box, radius: number, x: number, y: number): number => {
+  if (box.width <= 0 || box.height <= 0) return Infinity;
+  const { r, dx, dy } = roundedRectMetrics(box, radius, x, y);
+  return Math.max(0, Math.hypot(dx, dy) - r);
 };
 
 /** What a finger's move changes: the input indices to let go, then the ones to press. */

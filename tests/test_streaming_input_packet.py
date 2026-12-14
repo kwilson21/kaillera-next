@@ -226,4 +226,4 @@ def test_stream_overlay_uses_game_sized_flex_slot():
     assert "#stream-overlay video {" in css
     assert "object-fit: cover;" in css
     assert "min-height:0;overflow:hidden;order:1;display:flex" in streaming
-    assert "'  #game, #stream-overlay {'" in vgp
+    assert "'  body:has(> #virtual-gamepad) #game, body:has(> #virtual-gamepad) #stream-overlay {'" in vgp

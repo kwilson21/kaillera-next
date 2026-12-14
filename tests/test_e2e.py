@@ -315,8 +315,7 @@ def test_host_guest_start_end(browser, server_url):
         expect(guest.locator("#overlay")).to_be_hidden(timeout=10000)
         expect(host.locator("#toolbar")).to_be_visible()
 
-        # Host ends game (button is inside the more-dropdown)
-        host.click("#toolbar-more")
+        # Host ends game (button is directly on the toolbar)
         expect(host.locator("#toolbar-end")).to_be_visible(timeout=2000)
         host.click("#toolbar-end")
         expect(host.locator("#overlay")).to_be_visible(timeout=10000)

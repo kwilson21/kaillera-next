@@ -192,7 +192,6 @@ def test_streaming_session_logs_flush_automatically_and_keep_the_final_tail(brow
     try:
         for page in (host, guest):
             page.wait_for_function("window.logAcks.some(a => a.last >= 0)", timeout=10000)
-        host.locator("#toolbar-more").click()
         # The close callback appends a line after the periodic batch was acknowledged.
         host.evaluate("Object.values(KNState.peers).find(p => p.slot === 1).dc.close()")
         with host.expect_response(lambda r: "/api/session-log?" in r.url and r.request.method == "POST") as final:

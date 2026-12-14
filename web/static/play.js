@@ -4784,7 +4784,6 @@
     KNState,
     (address) => engine?.readRdram32?.(address) ?? null,
   );
-  document.querySelector('#toolbar-reset-combo')?.setAttribute('hidden', '');
 
   const showToolbar = () => {
     const toolbar = document.getElementById('toolbar');
@@ -4793,8 +4792,6 @@
     const roomEl = document.getElementById('toolbar-room');
     if (roomEl) roomEl.textContent = roomCode;
 
-    const resetBtn = document.getElementById('toolbar-reset-combo');
-    if (resetBtn) resetBtn.style.display = isSpectator ? 'none' : '';
     const endBtn = document.getElementById('toolbar-end');
     if (endBtn) endBtn.style.display = isHost ? '' : 'none';
   };
@@ -5715,7 +5712,10 @@
       else leaveGame();
     };
     document.getElementById('leave-btn')?.addEventListener('click', requestLeave);
-    document.getElementById('toolbar-leave')?.addEventListener('click', requestLeave);
+    document.getElementById('toolbar-leave')?.addEventListener('click', () => {
+      closeMoreDropdown();
+      requestLeave();
+    });
     document.getElementById('confirm-host-leave')?.addEventListener('click', leaveGame);
 
     const toolbarEnd = document.getElementById('toolbar-end');
@@ -5766,11 +5766,6 @@
         closeMoreDropdown();
       });
     }
-
-    document.getElementById('toolbar-reset-combo')?.addEventListener('click', () => {
-      closeMoreDropdown();
-      resetCombo.refresh();
-    });
 
     // More (overflow) dropdown
     const toolbarMore = document.getElementById('toolbar-more');

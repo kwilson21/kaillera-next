@@ -98,7 +98,6 @@
     "share-play": "button",
     "share-watch": "button",
     "toolbar-info": "button",
-    "toolbar-reset-combo": "button",
     "toolbar-remap": "button",
     "toolbar-settings": "button",
     "toolbar-diagnostic-images": "button",
@@ -471,6 +470,12 @@
       "tag": "button",
       "category": "to-be-replaced",
       "reason": "Temporary saved-ROM load button, hidden by default; replaced by #rom-library in Slice 6."
+    },
+    {
+      "id": "toolbar-reset-combo",
+      "tag": "button",
+      "category": "to-be-replaced",
+      "reason": "Removed from v1 play.html in favor of automatic #contextual-reset; kept in v2 until contextual-reset is ported."
     }
   ],
   "requiredClasses": [

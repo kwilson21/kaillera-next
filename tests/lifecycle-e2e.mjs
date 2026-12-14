@@ -467,7 +467,6 @@ const startTwoPlayerGame = async (room, failures, toServer = null) => {
 };
 
 const endGame = async (host) => {
-  await host.page.click('#toolbar-more');
   await host.page.click('#toolbar-end');
 };
 

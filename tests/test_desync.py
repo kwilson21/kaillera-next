@@ -397,8 +397,7 @@ def test_end_game_with_rollback(browser, server_url, rom_path, start_game, room)
         # Let it run a bit
         time.sleep(2)
 
-        # End game: it is in the toolbar's More menu
-        host.click("#toolbar-more")
+        # End game: directly on the host's bottom toolbar
         expect(host.locator("#toolbar-end")).to_be_visible(timeout=2000)
         host.click("#toolbar-end")
 

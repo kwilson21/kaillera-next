@@ -713,8 +713,10 @@ export const startFeedback = <E extends FeedbackElement<E>>(host: FeedbackHost<E
       open();
     });
 
-    const endButton = document.getElementById('toolbar-end');
-    if (endButton) dropdown.insertBefore(item, endButton);
+    const anchor = [document.getElementById('toolbar-leave'), document.getElementById('toolbar-end')].find(
+      (el): el is E => el !== null && el.parentNode === dropdown,
+    );
+    if (anchor) dropdown.insertBefore(item, anchor);
     else dropdown.appendChild(item);
     toolbarItem = item;
   };

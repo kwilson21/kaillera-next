@@ -63,7 +63,6 @@ def test_console_restored_after_game_end(browser, server_url):
         host.click("#start-btn")
         expect(host.locator("#toolbar")).to_be_visible(timeout=10000)
 
-        host.click("#toolbar-more")
         expect(host.locator("#toolbar-end")).to_be_visible(timeout=2000)
         host.click("#toolbar-end")
         expect(host.locator("#overlay")).to_be_visible(timeout=10000)

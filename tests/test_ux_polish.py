@@ -42,8 +42,7 @@ def test_game_ended_toast_appears(browser, server_url):
         host.click("#start-btn")
         expect(host.locator("#overlay")).to_be_hidden(timeout=10000)
 
-        # End game (button is inside the more-dropdown)
-        host.click("#toolbar-more")
+        # End game (button is directly on the bottom toolbar for host)
         expect(host.locator("#toolbar-end")).to_be_visible(timeout=2000)
         host.click("#toolbar-end")
 
@@ -81,7 +80,6 @@ def test_host_end_game_ack_returns_to_lobby_without_self_broadcast(browser, serv
         host.evaluate(
             "window.__test_socket.off('game-ended'); window.__test_socket.off('users-updated')"
         )
-        host.click("#toolbar-more")
         expect(host.locator("#toolbar-end")).to_be_visible(timeout=2000)
         host.click("#toolbar-end")
 
@@ -182,7 +180,6 @@ def test_end_game_roster_repairs_missed_event(browser, server_url, player_count)
         for page in pages:
             expect(page.locator("#overlay")).to_be_hidden(timeout=10000)
             page.evaluate("window.__test_socket.off('game-ended')")
-        host.click("#toolbar-more")
         host.click("#toolbar-end")
         for page in pages:
             expect(page.locator("#overlay")).to_be_visible(timeout=3000)
@@ -207,7 +204,6 @@ def test_unanswered_end_does_not_end_only_host(browser, server_url):
           const emit = socket.emit.bind(socket);
           socket.emit = (event, ...args) => event === 'end-game' ? socket : emit(event, ...args);
         }""")
-        host.click("#toolbar-more")
         host.click("#toolbar-end")
         expect(host.locator("#toast-container")).to_contain_text(
             "Could not confirm", timeout=10000

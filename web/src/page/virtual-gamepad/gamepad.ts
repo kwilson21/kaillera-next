@@ -19,10 +19,11 @@ import {
   cornerRadius,
   pointNearButton,
   pointOnButton,
+  roundedRectDistance,
   slideChange,
   SLOP_PX,
 } from './buttons.ts';
-import { OVERLAY_HTML, OVERLAY_ID } from './markup.ts';
+import { OVERLAY_BODY_HTML, OVERLAY_CSS, OVERLAY_HTML, OVERLAY_ID, STYLE_ID } from './markup.ts';
 import {
   type Box,
   KNOB_AT_REST,
@@ -84,6 +85,7 @@ export interface VirtualGamepadHost {
   /** Read on every touch, so the engines and the controls always share the object that is there now. */
   readonly KNState?: { readonly touchInput?: PageState['touchInput'] | undefined } | undefined;
   readonly document: {
+    readonly head?: PadElement | null | undefined;
     readonly body: PadElement;
     createElement(tag: string): PadElement;
     getElementById(id: string): PadElement | null;
@@ -114,6 +116,11 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
   let stickKnob: PadElement | null = null;
   /** The buttons in the order a touch is tested against them, as found when the controls were built. */
   let buttons: readonly PadElement[] | null = null;
+  /** Cached button lists and active state by input index (avoids DOM queries on tap). */
+  let buttonsByIndex = new Map<number, PadElement[]>();
+  let activeByIndex = new Map<number, boolean>();
+  /** Current visibility state (`null` when destroyed / uninitialized). */
+  let isVisible: boolean | null = null;
   /** Cached button boxes & corner radii refreshed on touchstart to avoid per-touchmove layout thrashing. */
   interface CachedButton {
     readonly button: PadElement;
@@ -181,12 +188,20 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
 
   const cachedButtons = (): readonly CachedButton[] => buttonGeomCache ?? refreshButtonGeomCache();
 
-  /** The first button the point is on, exactly. */
-  const buttonAt = (x: number, y: number): PadElement | null => {
+  /** The first button the point is on, or the single nearest within `slop` px. */
+  const hitButtonAt = (x: number, y: number, slop: number): PadElement | null => {
+    let best: PadElement | null = null;
+    let bestDist = Infinity;
     for (const entry of cachedButtons()) {
       if (pointOnButton(entry.box, entry.radius, x, y)) return entry.button;
+      if (!pointNearButton(entry.box, entry.radius, x, y, slop)) continue;
+      const dist = roundedRectDistance(entry.box, entry.radius, x, y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = entry.button;
+      }
     }
-    return null;
+    return best;
   };
 
   /** The input indices of every button the point is on or within the slop of. */
@@ -199,12 +214,11 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     return found;
   };
 
-  /** Light or dim every copy of a button (Z and Start are on the page twice). */
+  /** Light or dim every cached copy of a button only when its state changes. */
   const setButtonActive = (index: number, active: boolean): void => {
-    if (!overlay) return;
-    for (const button of overlay.querySelectorAll(`.vgp-btn[data-idx="${index}"]`)) {
-      button.classList.toggle('active', active);
-    }
+    if (!overlay || (activeByIndex.get(index) ?? false) === active) return;
+    activeByIndex.set(index, active);
+    for (const button of buttonsByIndex.get(index) ?? []) button.classList.toggle('active', active);
   };
 
   const releaseButton = (index: number, values: PageState['touchInput'] | undefined): void => {
@@ -244,9 +258,8 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
         continue;
       }
 
-      // Touchstart uses the exact (non-slop) hit-test so a deliberate tap never
-      // accidentally lights up a neighbor. Slop only kicks in on touchmove.
-      const index = buttonIndex(buttonAt(touch.clientX, touch.clientY)?.dataset.idx);
+      // Try exact hit first, then fall back to the single nearest button within slop.
+      const index = buttonIndex(hitButtonAt(touch.clientX, touch.clientY, SLOP_PX)?.dataset.idx);
       if (index === undefined) {
         // Track the touch even if it didn't land on a button so a slide
         // onto a button later still picks it up.
@@ -326,7 +339,18 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     const root = doc.createElement('div');
     overlay = root;
     root.id = OVERLAY_ID;
-    root.innerHTML = OVERLAY_HTML;
+    const head = doc.head;
+    if (head) {
+      if (!doc.getElementById(STYLE_ID)) {
+        const style = doc.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent = OVERLAY_CSS;
+        head.appendChild(style);
+      }
+      root.innerHTML = OVERLAY_BODY_HTML;
+    } else {
+      root.innerHTML = OVERLAY_HTML;
+    }
 
     // Place buttons in their containers
     const shoulders = root.querySelector('.vgp-shoulders');
@@ -345,23 +369,16 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
       button.dataset.idx = String(index);
 
       const place = buttonPlace(className);
-      if (place === 'shoulders') {
-        shoulders?.appendChild(button);
-      } else if (place === 'z') {
-        // Portrait: Z in right column below AB. Landscape: own container between cbuttons and AB.
+      if (place === 'shoulders') shoulders?.appendChild(button);
+      else if (place === 'z') {
         zPortrait?.appendChild(button);
         zLandscape?.appendChild(button.cloneNode(true));
       } else if (place === 'start') {
-        // Start in portrait row, and landscape container
         startPortrait?.appendChild(button);
         startLandscape?.appendChild(button.cloneNode(true));
-      } else if (place === 'dpad') {
-        dpad?.appendChild(button);
-      } else if (place === 'ab') {
-        ab?.appendChild(button);
-      } else if (place === 'cbuttons') {
-        cbuttons?.appendChild(button);
-      }
+      } else if (place === 'dpad') dpad?.appendChild(button);
+      else if (place === 'ab') ab?.appendChild(button);
+      else if (place === 'cbuttons') cbuttons?.appendChild(button);
     }
 
     // Reorder shoulders: L on left — spacer — R on right (Z is next to Start)
@@ -381,6 +398,15 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     root.addEventListener('touchcancel', onTouchCancel, { passive: false });
 
     buttons = [...root.querySelectorAll('.vgp-btn')];
+    buttonsByIndex = new Map();
+    activeByIndex = new Map();
+    for (const button of buttons) {
+      const index = buttonIndex(button.dataset.idx);
+      if (index === undefined) continue;
+      const list = buttonsByIndex.get(index);
+      if (list) list.push(button);
+      else buttonsByIndex.set(index, [button]);
+    }
 
     doc.body.appendChild(root);
   };
@@ -418,6 +444,7 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     init: () => {
       if (overlay) return;
       createOverlay();
+      isVisible = true;
       // Shrink game to share space — gamepad is an in-flow sibling
       const game = doc.getElementById('game');
       if (game) game.style.margin = '0';
@@ -433,7 +460,10 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
         overlay.parentNode?.removeChild(overlay);
         overlay = null;
       }
+      isVisible = null;
       buttons = null;
+      buttonsByIndex = new Map();
+      activeByIndex = new Map();
       buttonGeomCache = null;
       clearState();
       stickTouch = null;
@@ -445,11 +475,11 @@ export const startVirtualGamepad = (host: VirtualGamepadHost): VirtualGamepad =>
     },
 
     setVisible: (visible) => {
+      if (!overlay || isVisible === visible) return;
+      isVisible = visible;
       buttonGeomCache = null;
-      if (overlay) {
-        overlay.style.display = visible ? '' : 'none';
-        if (!visible) clearState();
-      }
+      overlay.style.display = visible ? '' : 'none';
+      if (!visible) clearState();
       const game = doc.getElementById('game');
       if (game) game.style.margin = visible ? '0' : 'auto 0';
     },

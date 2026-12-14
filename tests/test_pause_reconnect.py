@@ -134,6 +134,7 @@ def test_running_guest_waits_for_an_absent_host(browser, server_url, room, start
         guest.wait_for_timeout(1500)
         assert guest.evaluate(frame) == frozen
         assert guest.evaluate("KNState.matchId") == match
+        guest.locator("#toolbar-more").click()
         guest.locator("#toolbar-leave").click()
         expect(guest).to_have_url(f"{server_url}/")
         expect(guest.get_by_role("link", name="Return to room", exact=True)).to_have_count(0)
