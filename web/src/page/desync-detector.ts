@@ -4,18 +4,16 @@
  * Each peer computes per-frame field hashes through the core's
  * kn_hash_registry exports, broadcasts a digest over the WebRTC DataChannel
  * and compares it with the peers' digests for the same frame. A mismatch
- * emits `desync-suspect` on `KNDesync.events`, and `desync-capture` once the
- * agreed capture frame has been reached.
+ * emits `desync-suspect` on `KNDesync.events`, and consecutive mismatches
+ * (`confirmThreshold = 3`) emit `desync-confirmed`.
  *
- * The decisions are elsewhere and proved: which fields to flag
- * (desync-fields.ts), which frame a digest is built for (desync-confirm.ts)
- * and which frame is screenshotted (desync-capture.ts). A peer's digest is
+ * The decisions are elsewhere: which fields to flag (desync-fields.ts) and
+ * which frame a digest is built for (desync-confirm.ts). A peer's digest is
  * decoded with desync-digest.ts before anything reads it.
  *
  * Spec: docs/superpowers/specs/2026-04-25-desync-detection-design.md
  */
 import type { PackedRomAddresses, SceneIds } from '../address-maps.ts';
-import { captureFrame } from '../desync-capture.ts';
 import { digestFrame } from '../desync-confirm.ts';
 import {
   decodeDesyncDigest,
@@ -25,19 +23,21 @@ import {
   type DesyncDigest,
   type PackedDesyncDigest,
 } from '../desync-digest.ts';
-import { FIELD_COUNT, MATCH_PHASE_FIELD, fieldName, fieldsToFlag, slotForField } from '../desync-fields.ts';
+import {
+  FIELD_COUNT,
+  MATCH_PHASE_FIELD,
+  fieldEligibleInPhase,
+  fieldName,
+  fieldsToFlag,
+  slotForField,
+} from '../desync-fields.ts';
 
 /* ── Configuration ───────────────────────────────────────────── */
 const CONFIG = {
   digestCadence: { B: 1, C: 6 }, // frames between broadcasts
-  heartbeatEveryFrames: 300, // B-mode only
-  dedupWindowFrames: 60, // per (field, slot) flag dedup
+  dedupWindowFrames: 600, // per (field, slot) flag dedup & episode hysteresis
+  confirmThreshold: 3, // consecutive diverged digests before desync-confirmed
   historyDepth: 60,
-  visionConfidenceMin: 'med',
-  // A screenshot for a flagged frame F is taken at frame F + this, on
-  // every peer. It has to be past the tick at which the slowest peer
-  // learns of F: one rollback window after F plus the digest's trip.
-  captureLeadFrames: 90,
 };
 
 /* ── KN_FIELD_* enum (mirror of kn_hash_registry.h) ──────────── */
@@ -157,21 +157,39 @@ interface PeerDigest {
   readonly digest: Digest;
 }
 
-/** The `detail` of a `desync-suspect` and of a `desync-capture` event. */
+/** The `detail` of a `desync-suspect` event. */
 export interface DesyncSuspect {
   frame: number;
   field: string;
   slot: number | null;
-  /** The differing hash by peer id; null for a heartbeat. */
+  /** The differing hash by peer id. */
   hashes: Record<string, number | undefined> | null;
-  trigger: 'flag' | 'heartbeat';
+  trigger: 'flag';
   severity?: 'high';
   scope?: string[];
   replayMeta: ReplayMeta | null;
   matchId?: string | null | undefined;
   matchPhase?: number;
-  /** Set on `desync-capture`: the frame the screenshot is of. */
-  captureFrame?: number;
+}
+
+/** The `detail` of a `desync-confirmed` event (`K_confirm = 3` + hysteresis). */
+export interface DesyncConfirmed {
+  frame: number;
+  field: string;
+  slot: number | null;
+  hashes: Record<string, number | undefined>;
+  streak: number;
+  trigger: 'confirmed';
+  replayMeta: ReplayMeta | null;
+  matchId?: string | null | undefined;
+  matchPhase?: number;
+}
+
+interface ConfirmEntry {
+  streak: number;
+  episodeActive: boolean;
+  lastConfirmedFrame: number;
+  episodePhase: number;
 }
 
 /** What the engine passes as a peer's digest: whatever the peer sent. */
@@ -228,15 +246,14 @@ export const createDesyncDetector = (page: DetectorPage) => {
   const localDigests = new Map<number, Digest>(); // frame → digest
   let localFrameTick = 0;
   const lastFlagFrame = new Map<string, number>(); // "field:slot" → frame
-  let heartbeatOn = false;
-  let lastHeartbeatFrame = -1;
+  const confirmStates = new Map<string, ConfirmEntry>(); // "peerA:peerB:fid" → state
+  const lastPairFrame = new Map<string, number>(); // "peerA:peerB" → last compared frame
+  const lastPairPhase = new Map<string, number>(); // "peerA:peerB" → last compared scene
   let missingExportsLogged = false;
   // Frames the engine may still replay (its rollback window). A digest is
   // built for the frame this far behind the newest one; see tick().
   let confirmWindow = 0;
   let malformedDigestLogged = false;
-  // Screenshots waiting for their frame: capture frame -> suspect payloads.
-  const pendingCaptures = new Map<number, DesyncSuspect[]>();
   const events = new EventTarget();
   let scenes: SceneIds = SSB64_SCENES;
 
@@ -380,42 +397,6 @@ export const createDesyncDetector = (page: DetectorPage) => {
     }
   };
 
-  const scheduleCapture = (payload: DesyncSuspect, lead: number): void => {
-    const at = captureFrame(payload.frame, localFrameTick, lead);
-    if (at < 0) {
-      log(`capture skipped: suspect frame=${payload.frame} raised at tick=${localFrameTick}, past its capture frame`);
-      return;
-    }
-    const waiting = pendingCaptures.get(at);
-    if (waiting) waiting.push(payload);
-    else pendingCaptures.set(at, [payload]);
-    if (at === localFrameTick) dispatchCaptures(at);
-  };
-
-  // The peers' screenshots for a suspect are compared with each other, so
-  // they must show the same frame. Each peer raises the suspect at a
-  // different tick; both know its frame, so both capture at the same later
-  // one (captureFrame, web/src/desync-capture.ts; specs/desync_capture.qnt).
-  // A peer that hears of it after that frame takes no picture.
-  const dispatchCaptures = (frame: number): void => {
-    if (pendingCaptures.size === 0) return;
-    for (const [at, payloads] of pendingCaptures) {
-      if (at > frame) continue;
-      pendingCaptures.delete(at);
-      if (at < frame) {
-        // The frame counter jumped over it (a resync). A picture now would
-        // not be of the agreed frame.
-        log(`capture dropped: frame=${at} was never ticked (now ${frame})`);
-        continue;
-      }
-      for (const payload of payloads) {
-        payload.captureFrame = at;
-        log(`capture frame=${at} suspect=${payload.frame} field=${payload.field} slot=${payload.slot ?? 'g'}`);
-        events.dispatchEvent(new CustomEvent('desync-capture', { detail: payload }));
-      }
-    }
-  };
-
   const emitSuspect = (payload: DesyncSuspect): void => {
     payload.matchId = page.KNState && page.KNState.matchId;
     payload.matchPhase = core && core._kn_get_scene_curr ? core._kn_get_scene_curr() : 0;
@@ -424,17 +405,141 @@ export const createDesyncDetector = (page: DetectorPage) => {
         ` slot=${payload.slot ?? 'g'} trigger=${payload.trigger} phase=${payload.matchPhase}`,
     );
     events.dispatchEvent(new CustomEvent('desync-suspect', { detail: payload }));
-    scheduleCapture(payload, CONFIG.captureLeadFrames);
+  };
+
+  const emitConfirmed = (payload: DesyncConfirmed): void => {
+    payload.matchId = page.KNState && page.KNState.matchId;
+    payload.matchPhase = core && core._kn_get_scene_curr ? core._kn_get_scene_curr() : 0;
+    log(
+      `confirmed frame=${payload.frame} field=${payload.field}` +
+        ` slot=${payload.slot ?? 'g'} streak=${payload.streak} trigger=${payload.trigger} phase=${payload.matchPhase}`,
+    );
+    events.dispatchEvent(new CustomEvent('desync-confirmed', { detail: payload }));
+  };
+
+  const resetConfirmEpisodes = (): void => {
+    for (const entry of confirmStates.values()) {
+      entry.streak = 0;
+      entry.episodeActive = false;
+      entry.lastConfirmedFrame = -1;
+    }
+    lastPairFrame.clear();
+    lastPairPhase.clear();
+  };
+
+  const resetPairConfirmEpisodes = (pairKey: string): void => {
+    for (const [key, entry] of confirmStates) {
+      if (key.slice(0, key.lastIndexOf(':')) !== pairKey) continue;
+      entry.streak = 0;
+      entry.episodeActive = false;
+      entry.lastConfirmedFrame = -1;
+    }
+  };
+
+  const getConfirmEntry = (pairKey: string, fid: number): ConfirmEntry => {
+    const key = `${pairKey}:${fid}`;
+    let entry = confirmStates.get(key);
+    if (!entry) {
+      entry = { streak: 0, episodeActive: false, lastConfirmedFrame: -1, episodePhase: -1 };
+      confirmStates.set(key, entry);
+    }
+    return entry;
+  };
+
+  const updateConfirmState = (a: PeerDigest, b: PeerDigest): void => {
+    const ha = a.digest.hashes;
+    const hb = b.digest.hashes;
+    const frame = a.digest.frame;
+    const pairKey = `${a.peerId}:${b.peerId}`;
+    if (lastPairFrame.get(pairKey) === frame) return;
+    lastPairFrame.set(pairKey, frame);
+
+    const phase = sceneOfDigest(ha);
+    const prevPairPhase = lastPairPhase.get(pairKey);
+    if (prevPairPhase !== undefined && phase !== prevPairPhase) {
+      resetPairConfirmEpisodes(pairKey);
+    }
+    lastPairPhase.set(pairKey, phase);
+
+    if (ha[FIELD.MATCH_PHASE] !== hb[FIELD.MATCH_PHASE]) {
+      for (let fid = 0; fid < FIELD.COUNT; fid++) {
+        if (fid === FIELD.MATCH_PHASE) continue;
+        const other = confirmStates.get(`${pairKey}:${fid}`);
+        if (other) {
+          other.streak = 0;
+          other.episodeActive = false;
+        }
+      }
+      const entry = getConfirmEntry(pairKey, FIELD.MATCH_PHASE);
+      entry.streak += 1;
+      if (
+        entry.streak >= CONFIG.confirmThreshold &&
+        !entry.episodeActive &&
+        (entry.lastConfirmedFrame < 0 || frame - entry.lastConfirmedFrame >= CONFIG.dedupWindowFrames)
+      ) {
+        entry.episodeActive = true;
+        entry.lastConfirmedFrame = frame;
+        entry.episodePhase = phase;
+        emitConfirmed({
+          frame,
+          field: 'match_phase',
+          slot: null,
+          hashes: { [a.peerId]: ha[FIELD.MATCH_PHASE], [b.peerId]: hb[FIELD.MATCH_PHASE] },
+          streak: entry.streak,
+          trigger: 'confirmed',
+          replayMeta: null,
+        });
+      }
+      return;
+    }
+
+    const mpEntry = confirmStates.get(`${pairKey}:${FIELD.MATCH_PHASE}`);
+    if (mpEntry) {
+      mpEntry.streak = 0;
+      mpEntry.episodeActive = false;
+    }
+
+    for (let fid = 0; fid < FIELD.COUNT; fid++) {
+      if (fid === FIELD.MATCH_PHASE) continue;
+      const eligible = fieldEligibleInPhase(fid, phase, scenes.battle, scenes.characterSelect, scenes.stageSelect);
+      if (!eligible || ha[fid] === hb[fid]) {
+        const existing = confirmStates.get(`${pairKey}:${fid}`);
+        if (existing) {
+          existing.streak = 0;
+          existing.episodeActive = false;
+        }
+        continue;
+      }
+      const entry = getConfirmEntry(pairKey, fid);
+      entry.streak += 1;
+      if (
+        entry.streak >= CONFIG.confirmThreshold &&
+        !entry.episodeActive &&
+        (entry.lastConfirmedFrame < 0 || frame - entry.lastConfirmedFrame >= CONFIG.dedupWindowFrames)
+      ) {
+        entry.episodeActive = true;
+        entry.lastConfirmedFrame = frame;
+        entry.episodePhase = phase;
+        emitConfirmed({
+          frame,
+          field: fieldName(fid),
+          slot: slotForField(fid),
+          hashes: { [a.peerId]: ha[fid], [b.peerId]: hb[fid] },
+          streak: entry.streak,
+          trigger: 'confirmed',
+          replayMeta: a.digest.replayMeta || b.digest.replayMeta || null,
+        });
+      }
+    }
   };
 
   // The field ids to flag for one pair of digests: `fieldsToFlag`
-  // (web/src/desync-fields.ts), which is proved never to flag a field whose
-  // hashes are equal.
+  // (web/src/desync-fields.ts), which never flags a field whose hashes match.
   const fieldsFor = (ha: readonly number[], hb: readonly number[], frame: number): number[] => {
     // The scene the digest's frame was in, not the live one: a digest is a
     // rollback window old. When the two match_phase hashes differ, that
     // alone is flagged and the scene is not used.
-    // The rule takes the battle and character-select scenes from this ROM's map.
+    // The rule takes the battle, CSS, and stage-select scenes from this ROM's map.
     const phase = sceneOfDigest(ha);
     const lastFlagged: number[] = [];
     for (let fid = 0; fid < FIELD.COUNT; fid++) {
@@ -449,6 +554,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       CONFIG.dedupWindowFrames,
       scenes.battle,
       scenes.characterSelect,
+      scenes.stageSelect,
     );
   };
 
@@ -479,6 +585,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
         replayMeta: a.digest.replayMeta || b.digest.replayMeta || null,
       });
     }
+    updateConfirmState(a, b);
   };
 
   const comparePeerDigestToLocal = (peerId: string, digest: Digest): void => {
@@ -548,38 +655,6 @@ export const createDesyncDetector = (page: DetectorPage) => {
     else compareHostAuth(localDigest, peerHits);
   };
 
-  // Mode B's heartbeat: a screenshot from every peer at intervals, whether
-  // or not a field has been flagged. It is driven by the frame count, not a
-  // clock: each peer raises it on the same frames (every
-  // CONFIG.heartbeatEveryFrames, five seconds at full speed), so the
-  // pictures are of one frame and the server pairs them. A wall-clock timer
-  // fired on a different frame on each peer, and could fire more than once
-  // for the same frame when the game ran slow.
-  const startHeartbeat = (): void => {
-    heartbeatOn = mode === 'B';
-    lastHeartbeatFrame = 0;
-  };
-
-  const heartbeatAt = (frame: number): void => {
-    const payload: DesyncSuspect = {
-      frame,
-      field: 'heartbeat',
-      slot: null,
-      hashes: null,
-      trigger: 'heartbeat',
-      scope: ['damage', 'stocks', 'position', 'css_cursor'],
-      replayMeta: null,
-    };
-    payload.matchId = page.KNState && page.KNState.matchId;
-    log(`suspect frame=${frame} field=heartbeat slot=g trigger=heartbeat`);
-    events.dispatchEvent(new CustomEvent('desync-suspect', { detail: payload }));
-    scheduleCapture(payload, 0);
-  };
-
-  const stopHeartbeat = (): void => {
-    heartbeatOn = false;
-  };
-
   return {
     // `rom` is the ROM's addresses from KNCore.addressMapFor
     // ({name, values, scenes}); without it the registry's built-in map
@@ -592,7 +667,9 @@ export const createDesyncDetector = (page: DetectorPage) => {
       peerDigests.clear();
       localDigests.clear();
       lastFlagFrame.clear();
-      pendingCaptures.clear();
+      confirmStates.clear();
+      lastPairFrame.clear();
+      lastPairPhase.clear();
       scenes = SSB64_SCENES;
       log(`init mode=${newMode}`);
       if (enabled && emModule && rom && !installAddressMap(emModule, rom)) {
@@ -602,11 +679,6 @@ export const createDesyncDetector = (page: DetectorPage) => {
         enabled = false;
         core = null;
       }
-      if (!enabled) {
-        stopHeartbeat();
-        return;
-      }
-      if (mode === 'B') startHeartbeat();
     },
 
     // The engine's rollback window in frames, set once it is known
@@ -621,22 +693,20 @@ export const createDesyncDetector = (page: DetectorPage) => {
 
     setMode(newMode: string): void {
       mode = newMode;
-      if (newMode === 'B') startHeartbeat();
-      else stopHeartbeat();
     },
 
-    // Stop the heartbeat and clear cross-game caches. Callers (the engine's
-    // stop) must invoke this; otherwise the digest maps carry stale frame
-    // state into the next session.
+    // Clear cross-game caches. Callers (the engine's stop) must invoke this;
+    // otherwise the digest maps carry stale frame state into the next session.
     stop(): void {
-      stopHeartbeat();
       enabled = false;
       core = null;
       confirmWindow = 0;
-      pendingCaptures.clear();
       peerDigests.clear();
       localDigests.clear();
       lastFlagFrame.clear();
+      confirmStates.clear();
+      lastPairFrame.clear();
+      lastPairPhase.clear();
     },
 
     tick(frame: number): void {
@@ -646,7 +716,6 @@ export const createDesyncDetector = (page: DetectorPage) => {
         if (!enabled) return;
       }
       localFrameTick = frame;
-      dispatchCaptures(frame);
       // Skip the expensive digest build when there is no real peer to
       // detect divergence with. buildLocalDigest does 21 field hashes plus
       // buildReplayMeta's 42 pre/post hashes, every tick. In the demo with a
@@ -674,27 +743,21 @@ export const createDesyncDetector = (page: DetectorPage) => {
       // no-op DC and comparisons run against an empty peer-digest map;
       // the work is what we're measuring.
       if (!hasRealPeer && !page.__knForceDesyncTick) return;
-      // Once per frame number: a resync can rewind the counter over it.
-      if (heartbeatOn && frame > lastHeartbeatFrame && frame % CONFIG.heartbeatEveryFrames === 0) {
-        lastHeartbeatFrame = frame;
-        heartbeatAt(frame);
-      }
       // Which frame to report, if any: digestFrame
       // (web/src/desync-confirm.ts). It is the frame one rollback window
       // behind this tick, on the broadcast cadence (mode B = every frame;
       // mode C = every 6th). The newest frame ran on predicted inputs and
       // may still be replayed, so two healthy peers can hold different
       // hashes for it; the frame a window back is final, and the registry
-      // rewrites a frame's history when a replay re-simulates it
-      // (specs/desync_digest.qnt). Building on the cadence only also keeps
-      // the cost down: a digest between cadence frames had nothing to
-      // compare against.
+      // rewrites a frame's history when a replay re-simulates it. Building on
+      // the cadence only also keeps the cost down: a digest between cadence
+      // frames had nothing to compare against.
       //
       // A replay's own trajectory is not flagged. The forward pass ran on a
       // mispredicted input, so the replay differing from it is what a
-      // rollback is for; flagging it raised a `suspect` (and a canvas
-      // capture) on healthy matches. The first
-      // divergence still travels in replayMeta with a cross-peer flag.
+      // rollback is for; flagging it raised a spurious `suspect` on healthy
+      // matches. The first divergence still travels in replayMeta with a
+      // cross-peer flag.
       const replayActive = typeof core._kn_get_replay_depth === 'function' && core._kn_get_replay_depth() > 0;
       if (replayActive) return;
       const digestFor = digestFrame(frame, confirmWindow, cadenceOf(mode));
@@ -731,13 +794,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       for (const f of localDigests.keys()) {
         if (f >= frame) localDigests.delete(f);
       }
-      // A capture queued for a suspect among them would picture the state
-      // that replaced it.
-      for (const [at, payloads] of pendingCaptures) {
-        const kept = payloads.filter((p) => p.frame < frame);
-        if (kept.length === 0) pendingCaptures.delete(at);
-        else if (kept.length < payloads.length) pendingCaptures.set(at, kept);
-      }
+      resetConfirmEpisodes();
     },
 
     events,
@@ -747,7 +804,7 @@ export const createDesyncDetector = (page: DetectorPage) => {
       peerDigests,
       localDigests,
       lastFlagFrame,
-      pendingCaptures,
+      confirmStates,
     },
   };
 };

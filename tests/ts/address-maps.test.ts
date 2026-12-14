@@ -42,17 +42,19 @@ test("SSB64 US's map is the registry's built-in one", () => {
 });
 
 test('a ROM with no map gets none', () => {
-  // Smash Remix 2.0.0: only 2.0.1 has been through the steps.
-  assert.equal(addressMapFor('S73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130'), null);
+  assert.equal(addressMapFor('S0000000000000000000000000000000000000000000000000000000000000000'), null);
   assert.equal(addressMapFor(null), null);
   assert.equal(addressMapFor(undefined), null);
   assert.equal(addressMapFor(''), null);
 });
 
-test('Smash Remix 2.0.1 has a map of its own name', () => {
-  const remix = addressMapFor('S7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403');
-  assert.equal(remix?.name, 'smash-remix-2.0.1');
-  assert.deepEqual(remix?.battleStatus, { offset: 0x11, ongoing: 1, pointer: 0xa50e8 });
+test('Smash Remix 2.0.0 and 2.0.1 each have a map of their own name', () => {
+  const remix200 = addressMapFor('S73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130');
+  assert.equal(remix200?.name, 'smash-remix-2.0.0');
+  assert.deepEqual(remix200?.battleStatus, { offset: 0x11, ongoing: 1, pointer: 0xa50e8 });
+  const remix201 = addressMapFor('S7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403');
+  assert.equal(remix201?.name, 'smash-remix-2.0.1');
+  assert.deepEqual(remix201?.battleStatus, { offset: 0x11, ongoing: 1, pointer: 0xa50e8 });
 });
 
 test("a map's battle state is the one whose status byte the ROM is known by", () => {

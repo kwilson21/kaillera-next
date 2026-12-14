@@ -145,6 +145,17 @@ const SSB64_US: RomAddresses = {
 };
 
 /**
+ * Smash Remix 2.0.0. Matches `SSB64_US` layout, verified by
+ * `docs/address-maps.md` steps 3–5 run on `Smash_Remix_2.0.0.z64`:
+ * steps 3–4 at `LAT=50 JITTER=20` (`scene 16->22`, `status 1` at
+ * `0x800a4d08`, stocks `0/0 3/3 2/3 2/2`, RNG moving,
+ * `ftBufferPtr=0x80267dc8`, 0 mismatches, 0 flags) and step 5 `DESYNC_GUEST=1`
+ * (0 flags before frame 1106, `stocks` confirmed on slot 0 on both host and
+ * guest after frame 1106).
+ */
+const SMASH_REMIX_2_0_0: RomAddresses = { ...SSB64_US, name: 'smash-remix-2.0.0' };
+
+/**
  * Smash Remix 2.0.1. Remix is built on SSB64 US and leaves these globals
  * where they are. One address has a source: smashremix/src/Global.asm:165
  * gives `game_status` as 0x800A4D19, the status byte of the battle state at
@@ -163,6 +174,7 @@ const SMASH_REMIX_2_0_1: RomAddresses = { ...SSB64_US, name: 'smash-remix-2.0.1'
 /** ROM hash (as the page computes it: `S` + SHA-256) to its addresses. */
 export const ROM_ADDRESSES = {
   S15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d: SSB64_US,
+  S73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130: SMASH_REMIX_2_0_0,
   S7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403: SMASH_REMIX_2_0_1,
 } satisfies Record<string, RomAddresses>;
 

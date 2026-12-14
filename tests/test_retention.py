@@ -85,31 +85,32 @@ def test_repeats_are_counted_with_the_first_frame():
     assert classify_entries(entries) == [{"signal": "TICK-STUCK", "count": 3, "slot": 0, "first_f": 100}]
 
 
-_SUSPECT = "KNDesync suspect frame={f} field=rng slot=g trigger=flag phase=22"
+_CONFIRMED = "KNDesync confirmed frame={f} field=rng slot=g streak=3 trigger=confirmed phase=22"
 
 
-def test_kndesync_suspect_flags():
+def test_kndesync_confirmed_flags():
     from src.retention import classify_entries
 
-    reasons = classify_entries([_e("TICK f=1"), _e(_SUSPECT.format(f=19212), slot=1, f=19230)])
-    assert reasons == [{"signal": "KNDESYNC-SUSPECT", "count": 1, "slot": 1, "first_f": 19230}]
+    reasons = classify_entries([_e("TICK f=1"), _e(_CONFIRMED.format(f=19212), slot=1, f=19230)])
+    assert reasons == [{"signal": "KNDESYNC-CONFIRMED", "count": 1, "slot": 1, "first_f": 19230}]
 
 
-def test_kndesync_suspects_count_with_the_first_frame():
+def test_kndesync_confirmed_counts_with_the_first_frame():
     from src.retention import classify_entries
 
     entries = [
-        _e(_SUSPECT.format(f=480), slot=1, f=500),
-        _e("KNDesync suspect frame=280 field=stocks slot=0 trigger=flag phase=22", slot=0, f=300),
-        _e(_SUSPECT.format(f=380), slot=1, f=400),
+        _e(_CONFIRMED.format(f=480), slot=1, f=500),
+        _e("KNDesync confirmed frame=280 field=stocks slot=0 streak=3 trigger=confirmed phase=22", slot=0, f=300),
+        _e(_CONFIRMED.format(f=380), slot=1, f=400),
     ]
-    assert classify_entries(entries) == [{"signal": "KNDESYNC-SUSPECT", "count": 3, "slot": 1, "first_f": 300}]
+    assert classify_entries(entries) == [{"signal": "KNDESYNC-CONFIRMED", "count": 3, "slot": 1, "first_f": 300}]
 
 
 @pytest.mark.parametrize(
     "msg",
     [
-        "KNDesync suspect frame=300 field=heartbeat slot=g trigger=heartbeat",  # mode B heartbeat
+        "KNDesync suspect frame=19212 field=rng slot=g trigger=flag phase=22",  # single-frame suspect does not flag
+        "KNDesync suspect frame=300 field=heartbeat slot=g trigger=heartbeat",
         "KNDesync init mode=A",
         "KNDesync confirm window=8",
         "KNDesync capture frame=310 suspect=300 field=rng slot=g",

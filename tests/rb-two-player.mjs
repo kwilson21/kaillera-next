@@ -611,8 +611,9 @@
  *     3 s, long enough that no rollback restores it. The peers are then
  *     really desynced, and the desync detector (web/src/page/desync-detector.ts) must
  *     say so: the run passes only if both peers' sync logs have a
- *     `KNDesync suspect ... field=stocks slot=0 trigger=flag` line after the
- *     change, and none before it; both peers log `KNDesync capture` for the
+ *     `KNDesync suspect ... field=stocks slot=0 trigger=flag` and
+ *     `KNDesync confirmed ... field=stocks slot=0 streak=... trigger=confirmed`
+ *     lines after the change, and none before it; gameplay hashes must differ.
  *     first flagged frame at the same frame number (their screenshots are
  *     compared with each other); and the gameplay hash (kn_gameplay_hash,
  *     which lists SSB64's stock counts) differs on at least one frame from
@@ -5161,21 +5162,24 @@ const desyncFlagsOf = (log) => {
   // A page the container froze splits the two timelines until the resync;
   // the detector is right to flag those frames, and they are not the change.
   const inRecovery = flags.filter((f) => inFrozenRecoveryAftermath(recoveries, f.frame)).length;
+  const confirmed = [
+    ...log.matchAll(/KNDesync confirmed frame=(\d+) field=(\w+) slot=(\w+) streak=(\d+) trigger=confirmed/g),
+  ].map((m) => ({
+    frame: Number(m[1]),
+    field: m[2],
+    slot: m[3],
+    streak: Number(m[4]),
+  }));
+  const confirmedAfter = confirmed.filter((f) => f.frame >= desyncGuestAt - DESYNC_REACHES_BACK_FRAMES);
   return {
     before: flags.length - after.length - inRecovery,
     inFrozenRecovery: inRecovery,
     after: after.length,
     // The change is to P1's stock count: slot 0, and no other player's.
     stocksAfter: after.filter((f) => f.field === 'stocks' && f.slot === '0').length,
+    confirmedAfter: confirmedAfter.filter((f) => f.field === 'stocks' && f.slot === '0').length,
     firstAfter: after[0] ?? null,
     fields: [...new Set(after.map((f) => f.field))],
-    // The frame this peer screenshot for each flagged frame: suspect -> capture.
-    captures: Object.fromEntries(
-      [...log.matchAll(/KNDesync capture frame=(\d+) suspect=(\d+) field=stocks slot=0/g)].map((m) => [
-        m[2],
-        Number(m[1]),
-      ]),
-    ),
   };
 };
 
@@ -5806,32 +5810,25 @@ if (signalingDropFailed) {
   console.log('DROP_SIGNALING_MS: a page never reconnected, stalled, or its lifecycle machine reported:');
   console.log(JSON.stringify(summary.signalingDrop));
 }
-// The peers' screenshots of a flagged frame are compared with each other, so
-// both must have captured the first flagged frame, and at the same frame.
-const desyncCapturesAgree = (hostSide, guestSide) => {
-  const suspect = hostSide.firstAfter?.frame;
-  if (suspect === undefined) return false;
-  const hostAt = hostSide.captures[suspect];
-  return hostAt !== undefined && hostAt === guestSide.captures[suspect];
-};
 // kn_gameplay_hash has its own table of addresses, compiled in and SSB64's.
 // It sees the changed stock count only when the map's stock address is the
 // one in that table (the live battle state's, 0xA4D33), so only then is it
 // required to.
 const desyncGuestGameplayHashCovers = desyncGuestStocksBase === 0xa4d33;
 // DESYNC_GUEST inverts the run: the peers were desynced on purpose. The
-// detector must flag the changed field on both peers, and nothing before
-// the change; and the gameplay hash, which lists the stock counts, must
-// differ on at least one frame. The game-state and full-state hashes are
-// not judged: the stock counts are in a block the first leaves out, and the
-// second samples one byte in 64.
+// detector must flag the changed field on both peers (and confirm it after
+// K_confirm = 3 digests), with nothing before the change; and the gameplay
+// hash, which lists the stock counts, must differ on at least one frame. The
+// game-state and full-state hashes are not judged: the stock counts are in a
+// block the first leaves out, and the second samples one byte in 64.
 const desyncGuestFailed =
   DESYNC_GUEST &&
   (desyncGuestAt < 0 ||
     (desyncGuestGameplayHashCovers && gpMisAfterDesync < 1) ||
     gpMisBeforeDesync > 0 ||
-    [summary.desyncGuest.host, summary.desyncGuest.guest].some((side) => side.before > 0 || side.stocksAfter < 1) ||
-    !desyncCapturesAgree(summary.desyncGuest.host, summary.desyncGuest.guest));
+    [summary.desyncGuest.host, summary.desyncGuest.guest].some(
+      (side) => side.before > 0 || side.stocksAfter < 1 || side.confirmedAfter < 1,
+    ));
 if (DESYNC_GUEST) {
   console.log(
     desyncGuestFailed ? 'DESYNC_GUEST: the detector did not flag the desync as expected:' : 'DESYNC_GUEST: flagged:',
