@@ -96,7 +96,7 @@ export const PLAY_IDS = {
   toolbarSettings: 'toolbar-settings',
   toolbarCustomizeTouch: 'v2-toolbar-customize-touch',
   vgpVisibilitySelect: 'v2-vgp-visibility',
-  toolbarResetCombo: 'toolbar-reset-combo',
+  contextualReset: 'contextual-reset',
   toolbarLogs: 'toolbar-logs',
   dumpLogsBtn: 'dump-logs-btn',
   sharePlay: 'share-play',

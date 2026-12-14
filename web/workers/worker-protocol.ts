@@ -1,4 +1,5 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import type { NativePause } from '../../shared/roms/native-pause.ts';
 
 /**
  * Main thread <-> WASM core worker message protocol (types only; no runtime code).
@@ -153,6 +154,7 @@ export type WasmWorkerOutMessage =
       readonly frame: number;
       readonly hash: number;
     }
+  | { readonly kind: 'native-pause'; readonly generation: number; readonly pause: NativePause | null }
   | {
       readonly kind: 'frontier';
       readonly generation: number;

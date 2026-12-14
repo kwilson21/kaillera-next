@@ -1,4 +1,5 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { nativePauseEqual, type NativePause } from '../../shared/roms/native-pause.ts';
 import { SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { InputSabReader } from '../input/input-sab.ts';
 import { loadCore, type LoadedCore } from './core-bindings.ts';
@@ -51,6 +52,7 @@ let earlyDisconnectedMask = 0;
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
 let loadedRomSha256: string | null = null;
+let lastNativePause: NativePause | null = null;
 let pendingFrameCapture: PendingFrameCapture | null = null;
 let captureCanvas: OffscreenCanvas | null = null;
 let captureCtx: OffscreenCanvasRenderingContext2D | null = null;
@@ -101,6 +103,7 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
     onStepped: (simFrame) => {
       drain();
       capturePostStepFrame(gen, simFrame);
+      if ((simFrame & 1) === 0) reportNativePause(gen, core?.readNativePause?.(loadedRomSha256) ?? null);
     },
     emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
     emitConfirmedHash: (attemptId, frame, hash) =>
@@ -113,6 +116,12 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
       post({ kind: 'error', generation: gen, code, message });
     },
   };
+}
+
+function reportNativePause(gen: number, next: NativePause | null): void {
+  if (nativePauseEqual(lastNativePause, next)) return;
+  lastNativePause = next;
+  post({ kind: 'native-pause', generation: gen, pause: next });
 }
 
 function applySealAndPostTail(d: EngineDriver, gen: number, departedSlot: number, sealFrame: number): void {
@@ -254,6 +263,7 @@ function sampleCanvasRenderHash(canvas: OffscreenCanvas | null): number {
 
 async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
   const gen = msg.generation;
+  lastNativePause = null;
   activeCanvas = msg.canvas;
   try {
     const loaded = await loadCore(msg.canvas, msg.romBuffer);
@@ -304,6 +314,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyNeuralEnabled = null;
     earlyNeuralModelB64 = null;
     loadedRomSha256 = null;
+    lastNativePause = null;
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
   }
@@ -324,6 +335,7 @@ async function handleStop(gen: number): Promise<void> {
   earlyNeuralEnabled = null;
   earlyNeuralModelB64 = null;
   loadedRomSha256 = null;
+  lastNativePause = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
   core = null;
@@ -383,6 +395,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     clearPendingCapture();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
+      lastNativePause = null;
       driver.resume();
       schedule(0);
     }
@@ -433,6 +446,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     if (ok) {
       core?.applySsb64OnlineCheats?.(loadedRomSha256);
       driver?.resetResyncBaseline(frame);
+      reportNativePause(generation, null);
     }
     post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
   } else if (msg.kind === 'capture-frame') {

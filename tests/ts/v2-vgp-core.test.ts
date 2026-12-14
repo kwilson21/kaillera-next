@@ -16,10 +16,12 @@ import {
   N64_BTN_Z as CTRL_Z,
 } from '../../web/play/controls.ts';
 import {
+  buttonEdgeDistance,
   buttonIndex,
   buttonPlace,
   computeButtonsAndCStick,
   cornerRadius,
+  findHitButtonIndex,
   N64_BTN_A,
   N64_BTN_B,
   N64_BTN_DDOWN,
@@ -97,6 +99,24 @@ test('vgp-buttons bitmasks match controls.ts and C-buttons resolve with opposing
   assert.equal(pointNearButton(round, 30, 165, 130, SLOP_PX), true);
   assert.equal(pointOnButton(makeRect(0, 0, 0, 0), 30, 0, 0), false);
   assert.deepEqual(slideChange(new Set([0]), new Set([0, 12])), { released: [], pressed: [12] });
+
+  // Edge distance & nearest-button slop fallback on tap start (e.g. small pill Start button).
+  const startPill = makeRect(170, 760, 48, 28);
+  assert.equal(buttonEdgeDistance(startPill, 14, 194, 774), 0);
+  assert.ok(Math.abs(buttonEdgeDistance(startPill, 14, 223, 774) - 5) < 1e-6);
+  assert.ok(Math.abs(buttonEdgeDistance(startPill, 14, 194, 793) - 5) < 1e-6);
+  assert.equal(buttonEdgeDistance(makeRect(0, 0, 0, 0), 14, 0, 0), Number.POSITIVE_INFINITY);
+
+  const aBtn = { index: 0, box: makeRect(300, 540, 50, 50), radius: 25 };
+  const bBtn = { index: 1, box: makeRect(244, 540, 50, 50), radius: 25 };
+  const startEntry = { index: 3, box: startPill, radius: 14 };
+  const unindexed = { index: undefined, box: startPill, radius: 14 };
+  assert.equal(findHitButtonIndex([unindexed, startEntry], 223, 774, SLOP_PX), 3);
+  assert.equal(findHitButtonIndex([startEntry], 230, 774, SLOP_PX), undefined);
+  // Exact hit always beats neighbor slop; in the seam between A and B, nearest edge wins.
+  assert.equal(findHitButtonIndex([aBtn, bBtn], 293, 565, SLOP_PX), 1);
+  assert.equal(findHitButtonIndex([aBtn, bBtn], 296, 565, SLOP_PX), 1);
+  assert.equal(findHitButtonIndex([aBtn, bBtn], 298, 565, SLOP_PX), 0);
 });
 
 test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob coords', () => {

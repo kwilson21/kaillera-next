@@ -191,7 +191,6 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
         [PLAY_IDS.infoOverlay]: showingPreview && previewOverlay === PLAY_IDS.infoOverlay,
         [PLAY_IDS.ingameRemap]: showingPreview && previewOverlay === PLAY_IDS.ingameRemap,
         [PLAY_IDS.moreDropdown]: showingPreview && previewOverlay === PLAY_IDS.moreDropdown,
-        [PLAY_IDS.toolbarResetCombo]: showingPreview && state.role !== 'spectator',
         [PLAY_IDS.roomBtn]: showingPreview && latestAttemptId === 0,
         [PLAY_IDS.toolbarResync]: false,
         [PLAY_IDS.toolbarEnd]: false,
@@ -268,6 +267,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   };
 
   const requestHostLeave = (): void => {
+    dispatch({ type: 'CLOSE_OVERLAY' });
     if (state.screen === 'playing' && state.role === 'host' && !soloRequested) {
       dispatch({ type: 'OPEN_DIALOG', dialog: PLAY_IDS.hostLeaveDialog });
       return;

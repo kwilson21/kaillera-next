@@ -367,7 +367,7 @@
       <span id="v2-perf-readout" class="v2-perf-readout" hidden>Idle</span>
       <div class="toolbar-spacer"></div>
       <button id="v2-room-btn" class="small-btn" type="button" aria-controls="overlay">Room</button>
-      <button id="toolbar-leave" type="button">Leave</button>
+      <button id="toolbar-end" type="button" hidden>End Game</button>
       <div id="more-wrapper">
         <button
           id="toolbar-more"
@@ -389,7 +389,6 @@
           <button id="toolbar-info" class="more-option" type="button" role="menuitem">Info</button>
           <button id="toolbar-resync" class="more-option" type="button" role="menuitem" hidden>Resync</button>
           <button id="toolbar-fullscreen" class="more-option" type="button" role="menuitem" hidden>Fullscreen</button>
-          <button id="toolbar-reset-combo" class="more-option" type="button" role="menuitem">Reset paused game</button>
           <button id="toolbar-remap" class="more-option" type="button" role="menuitem">Remap</button>
           <button id="toolbar-settings" class="more-option" type="button" role="menuitem">Controller Settings</button>
           <button id="v2-toolbar-customize-touch" class="more-option" type="button" role="menuitem">
@@ -414,7 +413,7 @@
           </button>
           <a href="/privacy" target="_blank" rel="noopener" class="more-option" role="menuitem">Privacy notice</a>
           <button id="toolbar-logs" class="more-option" type="button" role="menuitem" hidden>Dump Logs</button>
-          <button id="toolbar-end" class="more-option more-end" type="button" role="menuitem" hidden>End Game</button>
+          <button id="toolbar-leave" class="more-option more-end" type="button" role="menuitem">Leave Game</button>
         </div>
       </div>
     </div>
@@ -463,6 +462,10 @@
       <div id="v2-stage" class="v2-stage">
         <canvas id="v2-play-canvas" class="v2-canvas" width="640" height="480"></canvas>
       </div>
+      <section id="contextual-reset" aria-label="Paused game reset" hidden>
+        <p role="status" aria-live="polite"></p>
+        <button type="button" aria-pressed="false">Hold A + B + Z + R</button>
+      </section>
     </div>
     <div id="game-loading" class="hidden" hidden>
       <div class="game-loading-content">

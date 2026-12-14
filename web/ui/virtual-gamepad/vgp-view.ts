@@ -11,8 +11,8 @@ import {
   buttonIndex,
   computeButtonsAndCStick,
   cornerRadius,
+  findHitButtonIndex,
   pointNearButton,
-  pointOnButton,
   SLOP_PX,
   VGP_BUTTONS,
   type VgpRect,
@@ -355,13 +355,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       updateStickFromContact(clientX, clientY);
       return;
     }
-    let hitIdx: number | undefined;
-    for (const entry of cachedButtons()) {
-      if (pointOnButton(entry.box, entry.radius, clientX, clientY)) {
-        hitIdx = entry.index;
-        break;
-      }
-    }
+    const hitIdx = findHitButtonIndex(cachedButtons(), clientX, clientY, SLOP_PX);
     buttonContacts.set(key, hitIdx !== undefined ? new Set([hitIdx]) : new Set());
     reconcileHeldButtons();
   };

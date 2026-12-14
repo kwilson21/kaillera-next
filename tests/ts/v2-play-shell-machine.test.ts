@@ -328,6 +328,7 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
     ],
     ['web/play/rom-loader.ts', [{ waitId: 'rom-hash-load', pattern: 'activeTimer = globalThis.setTimeout(() => {' }]],
     ['web/play/notices-binder.ts', [{ waitId: null, pattern: 'timerId = globalThis.setTimeout(() => {' }]],
+    ['web/play/contextual-reset-v2.ts', [{ waitId: null, pattern: 'const id = globalThis.setTimeout(fn, ms);' }]],
     ['web/play/clipboard.ts', [{ waitId: 'clipboard-copy', pattern: 'timer = globalThis.setTimeout(() => {' }]],
     [
       'web/play/rom-library.ts',
@@ -606,7 +607,7 @@ test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-laye
   const specPlay = shellView({ ...initShellState(), screen: 'playing', role: 'spectator' });
   const guestLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'guest' });
   const hostLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'host' });
-  assert.deepEqual([playView.shown['toolbar-reset-combo'], specPlay.shown['toolbar-reset-combo']], [true, false]);
+  assert.deepEqual([playView.shown['toolbar-resync'], specPlay.shown['toolbar-resync']], [true, false]);
   assert.deepEqual(
     [guestLobby.shown['watch-instead-row'], hostLobby.shown['watch-instead-row'], playView.shown['watch-instead-row']],
     [true, false, false],

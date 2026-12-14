@@ -43,14 +43,19 @@ const c2 = (m: typeof SM) => {
   const doc = { getElementById: (i: string) => (i === PLAY_IDS.roomBtn ? rb : null) } satisfies object as Document;
   const spec = m.shellView({ ...m.initShellState(), screen: 'playing', role: 'spectator' });
   SB.applyShellView(doc, m.shellView({ ...m.initShellState(), screen: 'playing', role: 'host' }), false);
-  return [!spec.shown[PLAY_IDS.toolbarResetCombo], rb.hidden] as const;
+  return [!spec.shown[PLAY_IDS.toolbarResync], rb.hidden] as const;
 };
 
-test('K4 VGP fullscreen & banner mutants fail RED: VGP fullscreen guard, resetCombo/roomBtn, and unresolved banner', async () => {
+test('K4 VGP fullscreen & banner mutants fail RED: VGP fullscreen guard, resync/roomBtn, and unresolved banner', async () => {
   const t = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-vgp-fs-`);
   try {
     const m1 = await mu<typeof CR>(t, 'play-chrome-runtime.ts', '?.visible !== true', '?.visible !== undefined');
-    const m2a = await mu<typeof SM>(t, 'shell-machine.ts', "inPlaying && state.role !== 'spectator'", 'inPlaying');
+    const m2a = await mu<typeof SM>(
+      t,
+      'shell-machine.ts',
+      "state.mode !== 'streaming' && state.role !== 'spectator'",
+      "state.mode !== 'streaming'",
+    );
     const m2b = await mu<typeof SM>(t, 'shell-machine.ts', 'Boolean(false)', 'inPlaying');
     const rec = "phase === 'recovering'";
     const m3 = await mu<typeof CR>(t, 'play-chrome-runtime.ts', `${rec} || phase === 'unresolved'`, rec);

@@ -279,6 +279,60 @@ export function pointNearButton(box: VgpRect, radius: number, x: number, y: numb
   return x >= box.left - slop && x <= box.right + slop && y >= box.top - slop && y <= box.bottom + slop;
 }
 
+export interface HitTestableButton {
+  readonly index: number | undefined;
+  readonly box: VgpRect;
+  readonly radius: number;
+}
+
+/** Distance in CSS pixels from `(x, y)` to a button's outline (`0` inside, `Infinity` when hidden). */
+export function buttonEdgeDistance(box: VgpRect, radius: number, x: number, y: number): number {
+  if (box.width <= 0 || box.height <= 0) return Number.POSITIVE_INFINITY;
+  if (radius >= Math.min(box.width, box.height) / 2 - 2) {
+    const rx = box.width / 2;
+    const ry = box.height / 2;
+    const dx = x - (box.left + rx);
+    const dy = y - (box.top + ry);
+    const norm = Math.hypot(dx / rx, dy / ry);
+    if (norm <= 1) return 0;
+    return Math.hypot(dx, dy) * (1 - 1 / norm);
+  }
+  const dx = x < box.left ? box.left - x : x > box.right ? x - box.right : 0;
+  const dy = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
+  return Math.hypot(dx, dy);
+}
+
+/**
+ * Resolves the button hit by an initial touch/pointer down: prefers an exact outline hit
+ * (`pointOnButton`), then falls back to the nearest button within `slop` px (`pointNearButton`)
+ * so edge taps on small targets like Start register without stealing from an adjacent button.
+ */
+export function findHitButtonIndex(
+  entries: readonly HitTestableButton[],
+  x: number,
+  y: number,
+  slop: number = SLOP_PX,
+): number | undefined {
+  for (const entry of entries) {
+    if (entry.index !== undefined && pointOnButton(entry.box, entry.radius, x, y)) return entry.index;
+  }
+  if (slop <= 0) return undefined;
+  let bestIdx: number | undefined;
+  let bestEdge = Number.POSITIVE_INFINITY;
+  let bestCenter = Number.POSITIVE_INFINITY;
+  for (const entry of entries) {
+    if (entry.index === undefined || !pointNearButton(entry.box, entry.radius, x, y, slop)) continue;
+    const edge = buttonEdgeDistance(entry.box, entry.radius, x, y);
+    const center = Math.hypot(x - (entry.box.left + entry.box.width / 2), y - (entry.box.top + entry.box.height / 2));
+    if (edge < bestEdge - 1e-6 || (Math.abs(edge - bestEdge) <= 1e-6 && center < bestCenter)) {
+      bestEdge = edge;
+      bestCenter = center;
+      bestIdx = entry.index;
+    }
+  }
+  return bestIdx;
+}
+
 /** Computes buttons released and pressed when a finger moves from `held` to `under`. */
 export function slideChange(held: ReadonlySet<number>, under: ReadonlySet<number>): SlideChange {
   const released: number[] = [];

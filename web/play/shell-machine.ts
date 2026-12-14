@@ -356,7 +356,6 @@ function buildShown(state: ShellState, activePrimary: PrimaryScreenRootId) {
     [PLAY_IDS.earlyVideoOption]: hostLobby,
     [PLAY_IDS.startBtn]: hostLobby,
     [PLAY_IDS.toolbarEnd]: inPlaying && isHost,
-    [PLAY_IDS.toolbarResetCombo]: inPlaying && state.role !== 'spectator',
     [PLAY_IDS.toolbarResync]: inPlaying && state.mode !== 'streaming' && state.role !== 'spectator',
     [PLAY_IDS.roomBtn]: Boolean(false),
     [PLAY_IDS.guestStatus]: inLobby && !isHost,
