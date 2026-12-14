@@ -211,6 +211,10 @@ export function createAudioGraph(audioSab: SharedArrayBuffer | null, opts?: Audi
       }
       const current = ctx;
       if (!current || disposed) return FALLBACK_SAMPLE_RATE;
+      if (fadedOut) {
+        fadedOut = false;
+        applyGain();
+      }
       // Never await resume(): while autoplay is blocked it stays pending until a user gesture (AGENTS.md:24).
       resumeCtx(current);
       maybeToastSuspended(current);
@@ -233,6 +237,10 @@ export function createAudioGraph(audioSab: SharedArrayBuffer | null, opts?: Audi
     fadeIn(durationMs = DEFAULT_FADE_MS): void {
       if (disposed) return;
       fadedOut = false;
+      if (durationMs === 0) {
+        applyGain();
+        return;
+      }
       rampGain(muted ? 0 : volume, durationMs);
     },
     resumeOnGesture: (): void =>

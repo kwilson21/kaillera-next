@@ -280,6 +280,18 @@ it('createAudioGraph: 30ms half-cosine fadeOut/fadeIn respects mute and volume w
   graph.fadeOut(30);
   graph.fadeIn(30);
   assert.equal(lastGainParam.value, 0);
-  assert.ok(cancels >= 4);
+
+  // Failed resync leaving fadedOut=true is cleared both by ensureStarted() on next attempt and by fadeIn(0)
+  graph.setMuted(false);
+  graph.fadeOut(30);
+  assert.equal(lastGainParam.value, 0);
+  await graph.ensureStarted();
+  assert.equal(lastGainParam.value, 0.5);
+
+  graph.fadeOut(30);
+  assert.equal(lastGainParam.value, 0);
+  graph.fadeIn(0);
+  assert.equal(lastGainParam.value, 0.5);
+  assert.ok(cancels >= 6);
   graph.dispose();
 });
