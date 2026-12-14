@@ -168,3 +168,35 @@ def test_the_sparse_save_mode_rebuilds_the_frame_a_resync_landed_on(lib, frames_
         lib.kn_rollback_shutdown()
         lib.kn_set_delta_save_sparse(0)
         lib.kn_set_delta_restore(0)
+
+
+def test_kn_get_rdram_for_frame_split_backend_and_bounds(lib):
+    import ctypes
+
+    start(lib, "split-rdram")
+    try:
+        run_frames(lib, 4)
+        out_size = ctypes.c_uint32(0)
+        ptr = lib.kn_get_rdram_for_frame(2, ctypes.byref(out_size))
+        assert ptr is not None
+        assert out_size.value == 0x800000
+        block_offset = 5 * (0x800000 // 128)
+        assert ctypes.string_at(ptr + block_offset, 1) == bytes([2])
+        assert lib.kn_get_rdram_for_frame(-1, ctypes.byref(out_size)) is None
+        assert lib.kn_get_rdram_for_frame(99, ctypes.byref(out_size)) is None
+    finally:
+        lib.kn_rollback_shutdown()
+
+
+def test_kn_get_rdram_for_frame_returns_null_when_sparse_enabled(lib):
+    import ctypes
+
+    start(lib, "split-rdram", sparse=True)
+    try:
+        run_frames(lib, 3)
+        out_size = ctypes.c_uint32(0)
+        assert lib.kn_get_rdram_for_frame(1, ctypes.byref(out_size)) is None
+    finally:
+        lib.kn_rollback_shutdown()
+        lib.kn_set_delta_save_sparse(0)
+        lib.kn_set_delta_restore(0)

@@ -63,7 +63,8 @@ KN_SYNC_READ_V4 = '''EMSCRIPTEN_KEEPALIVE uint32_t kn_sync_read(uint8_t *buf, ui
 '''
 
 KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf, uint32_t size) {
-    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t tlb_offset, queue_offset, min_size;
+    extern void invalidate_cached_code_hacktarux(struct r4300_core* r4300, uint32_t address, size_t size);
+    struct device *dev = &g_dev; const uint8_t *p = buf; const uint32_t *header; int i, version; char queue[1024]; uint32_t pc_val, delay_slot = 0, skip_jump = 0; size_t tlb_offset, queue_offset, min_size; int tlb_changed = 0;
     if (!buf || size < 16) return -1;
     header = (const uint32_t *)p;
     if (header[0] == 0x4B4E5334 && header[1] == 4) version = 4;
@@ -112,7 +113,37 @@ KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
         if (!has_sentinel) return -1;
     }
     p += 16;
-    memcpy(dev->rdram.dram, p, RDRAM_MAX_SIZE); p += RDRAM_MAX_SIZE;
+    {
+        uint8_t *dram_bytes = (uint8_t *)dev->rdram.dram;
+        uint32_t off;
+        for (off = 0; off < RDRAM_MAX_SIZE; off += 0x1000u) {
+            if (memcmp(dram_bytes + off, p + off, 0x1000u) != 0) {
+                memcpy(dram_bytes + off, p + off, 0x1000u);
+                invalidate_cached_code_hacktarux(&dev->r4300, UINT32_C(0x80000000) + off, 0x1000u);
+                invalidate_cached_code_hacktarux(&dev->r4300, UINT32_C(0xA0000000) + off, 0x1000u);
+                for (i = 0; i < 32; i++) {
+                    const struct tlb_entry *e = &dev->r4300.cp0.tlb.entries[i];
+                    if (e->v_even && e->start_even < e->end_even &&
+                        !(e->start_even >= UINT32_C(0x80000000) && e->end_even < UINT32_C(0xC0000000)) &&
+                        e->phys_even < RDRAM_MAX_SIZE) {
+                        uint32_t span = e->end_even - e->start_even;
+                        if (off >= e->phys_even && (off - e->phys_even) < span) {
+                            invalidate_cached_code_hacktarux(&dev->r4300, e->start_even + (off - e->phys_even), 0x1000u);
+                        }
+                    }
+                    if (e->v_odd && e->start_odd < e->end_odd &&
+                        !(e->start_odd >= UINT32_C(0x80000000) && e->end_odd < UINT32_C(0xC0000000)) &&
+                        e->phys_odd < RDRAM_MAX_SIZE) {
+                        uint32_t span = e->end_odd - e->start_odd;
+                        if (off >= e->phys_odd && (off - e->phys_odd) < span) {
+                            invalidate_cached_code_hacktarux(&dev->r4300, e->start_odd + (off - e->phys_odd), 0x1000u);
+                        }
+                    }
+                }
+            }
+        }
+        p += RDRAM_MAX_SIZE;
+    }
     if (version >= 3) { for (i = 0; i < RDRAM_MAX_MODULES_COUNT; i++) { memcpy(dev->rdram.regs[i], p, RDRAM_REGS_COUNT*4); p += RDRAM_REGS_COUNT*4; } }
     memcpy(r4300_regs(&dev->r4300), p, 32*8); p += 32*8;
     memcpy(r4300_cp0_regs(&dev->r4300.cp0), p, CP0_REGS_COUNT*4); p += CP0_REGS_COUNT*4;
@@ -142,10 +173,23 @@ KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
     } else {
         unsigned int vf,vd; memcpy(&vf,p,4); p+=4; memcpy(&vd,p,4); p+=4; dev->vi.field=vf; dev->vi.delay=vd;
     }
-    memset(dev->r4300.cp0.tlb.LUT_r, 0, 0x400000); memset(dev->r4300.cp0.tlb.LUT_w, 0, 0x400000);
-    for (i=0; i<32; i++) { memcpy(&dev->r4300.cp0.tlb.entries[i], p, sizeof(dev->r4300.cp0.tlb.entries[i])); p += sizeof(dev->r4300.cp0.tlb.entries[i]); tlb_map(&dev->r4300.cp0.tlb, i); }
+    {
+        const size_t tlb_bytes = 32u * sizeof(dev->r4300.cp0.tlb.entries[0]);
+        if (memcmp(&dev->r4300.cp0.tlb.entries[0], p, tlb_bytes) != 0) {
+            memset(dev->r4300.cp0.tlb.LUT_r, 0, 0x400000); memset(dev->r4300.cp0.tlb.LUT_w, 0, 0x400000);
+            for (i=0; i<32; i++) { memcpy(&dev->r4300.cp0.tlb.entries[i], p, sizeof(dev->r4300.cp0.tlb.entries[i])); p += sizeof(dev->r4300.cp0.tlb.entries[i]); tlb_map(&dev->r4300.cp0.tlb, i); }
+            tlb_changed = 1;
+        } else {
+            p += tlb_bytes;
+        }
+    }
     memcpy(queue, p, sizeof(queue)); p += sizeof(queue); load_eventqueue_infos(&dev->r4300.cp0, queue);
-    memcpy(dev->sp.mem, p, SP_MEM_SIZE); p += SP_MEM_SIZE;
+    if (memcmp(dev->sp.mem, p, SP_MEM_SIZE) != 0) {
+        memcpy(dev->sp.mem, p, SP_MEM_SIZE);
+        invalidate_cached_code_hacktarux(&dev->r4300, UINT32_C(0x84000000), SP_MEM_SIZE);
+        invalidate_cached_code_hacktarux(&dev->r4300, UINT32_C(0xA4000000), SP_MEM_SIZE);
+    }
+    p += SP_MEM_SIZE;
     memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE;
     setup_channels_format(&dev->pif);
     if (version >= 3) {
@@ -162,6 +206,9 @@ KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
      * state (a v1 state has its peripheral block there); a state without it
      * keeps the 1 set above. */
     if (version >= 4 && p + 4 <= buf + size) { uint32_t sfc; memcpy(&sfc,p,4); p+=4; dev->ai.samples_format_changed = (unsigned int)sfc; }
+    if (tlb_changed) {
+        invalidate_cached_code_hacktarux(&dev->r4300, 0, 0);
+    }
     { uint32_t *cp0 = r4300_cp0_regs(&dev->r4300.cp0); set_fpr_pointers(&dev->r4300.cp1, cp0[CP0_STATUS_REG]); update_x86_rounding_mode(&dev->r4300.cp1); dev->r4300.skip_jump = 0; savestates_load_set_pc(&dev->r4300, pc_val); dev->r4300.delay_slot = delay_slot; dev->r4300.skip_jump = skip_jump; }
     /* Match savestates_load_m64p cleanup. Importing host RDRAM/CPU state
      * without invalidating cached interpreter blocks can execute stale local
@@ -170,7 +217,6 @@ KN_SYNC_WRITE_V4 = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write(const uint8_t *buf,
     dev->sp.rsp_task_locked = 0;
     dev->r4300.cp0.interrupt_unsafe_state = 0;
     *r4300_cp0_last_addr(&dev->r4300.cp0) = *r4300_pc(&dev->r4300);
-    { extern void invalidate_cached_code_hacktarux(struct r4300_core* r4300, uint32_t address, size_t size); invalidate_cached_code_hacktarux(&dev->r4300, 0, 0); }
     return 0;
 }
 '''
@@ -276,8 +322,15 @@ KN_SYNC_WRITE_CPU = '''EMSCRIPTEN_KEEPALIVE int kn_sync_write_cpu(const uint8_t 
     { uint32_t f0,f31; memcpy(&f0,p,4); p+=4; memcpy(&f31,p,4); p+=4; *r4300_cp1_fcr0(&dev->r4300.cp1)=f0; *r4300_cp1_fcr31(&dev->r4300.cp1)=f31; }
     { unsigned int lb; int64_t hi,lo; memcpy(&lb,p,4); p+=4; memcpy(&hi,p,8); p+=8; memcpy(&lo,p,8); p+=8; memcpy(&pc_val,p,4); p+=4; *r4300_llbit(&dev->r4300)=lb; *r4300_mult_hi(&dev->r4300)=hi; *r4300_mult_lo(&dev->r4300)=lo; }
     { unsigned int vf,vd; memcpy(&vf,p,4); p+=4; memcpy(&vd,p,4); p+=4; dev->vi.field=vf; dev->vi.delay=vd; }
-    memset(dev->r4300.cp0.tlb.LUT_r, 0, 0x400000); memset(dev->r4300.cp0.tlb.LUT_w, 0, 0x400000);
-    for (i=0; i<32; i++) { memcpy(&dev->r4300.cp0.tlb.entries[i], p, sizeof(dev->r4300.cp0.tlb.entries[i])); p += sizeof(dev->r4300.cp0.tlb.entries[i]); tlb_map(&dev->r4300.cp0.tlb, i); }
+    {
+        const size_t tlb_bytes = 32u * sizeof(dev->r4300.cp0.tlb.entries[0]);
+        if (memcmp(&dev->r4300.cp0.tlb.entries[0], p, tlb_bytes) != 0) {
+            memset(dev->r4300.cp0.tlb.LUT_r, 0, 0x400000); memset(dev->r4300.cp0.tlb.LUT_w, 0, 0x400000);
+            for (i=0; i<32; i++) { memcpy(&dev->r4300.cp0.tlb.entries[i], p, sizeof(dev->r4300.cp0.tlb.entries[i])); p += sizeof(dev->r4300.cp0.tlb.entries[i]); tlb_map(&dev->r4300.cp0.tlb, i); }
+        } else {
+            p += tlb_bytes;
+        }
+    }
     memcpy(queue, p, sizeof(queue)); p += sizeof(queue); load_eventqueue_infos(&dev->r4300.cp0, queue);
     memcpy(dev->sp.mem, p, SP_MEM_SIZE); p += SP_MEM_SIZE;
     memcpy(dev->pif.ram, p, PIF_RAM_SIZE); p += PIF_RAM_SIZE;

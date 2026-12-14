@@ -2,7 +2,8 @@ diff --git a/Makefile b/Makefile
 index 2c28955..06972b5 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -569,5 +569,12 @@ else ifeq ($(platform), emscripten) 
+@@ -569,6 +569,13 @@ else ifeq ($(platform), emscripten)
+ 
     COREFLAGS += -DOS_LINUX
     STATIC_LINKING = 1
 +
@@ -16,10 +17,11 @@ index 2c28955..06972b5 100644
  else
     TARGET := $(TARGET_NAME)_libretro.dll
 diff --git a/mupen64plus-core/src/device/r4300/fpu.h b/mupen64plus-core/src/device/r4300/fpu.h
-index 6d17553..6e8790a 100644
+index 6d17553..5441775 100644
 --- a/mupen64plus-core/src/device/r4300/fpu.h
 +++ b/mupen64plus-core/src/device/r4300/fpu.h
-@@ -24,5 +24,29 @@ 
+@@ -24,6 +24,30 @@
+ 
  #include <math.h>
  #include <stdint.h>
 +#include <string.h>
@@ -49,7 +51,8 @@ index 6d17553..6e8790a 100644
  
  #ifdef _MSC_VER
  #define M64P_FPU_INLINE static __inline
-@@ -71,6 +92,16 @@ static __inline float  truncf(float x) { return (float)(int)x; } 
+@@ -71,7 +95,17 @@ static __inline float  truncf(float x) { return (float)(int)x; }
+ 
  M64P_FPU_INLINE void set_rounding(uint32_t fcr31)
  {
 -#if !defined(VITA) && !defined(__SWITCH__)
@@ -67,7 +70,7 @@ index 6d17553..6e8790a 100644
      switch(fcr31 & 3) {
      case 0: /* Round to nearest, or to even if equidistant */
          fesetround(FE_TONEAREST);
-@@ -238,7 +269,14 @@ M64P_FPU_INLINE void cvt_s_w(uint32_t* fcr31, const int32_t* source, float* dest
+@@ -238,7 +272,14 @@ M64P_FPU_INLINE void cvt_s_w(uint32_t* fcr31, const int32_t* source, float* dest
      fpu_reset_cause(fcr31);
      fpu_reset_exceptions();
  
@@ -82,7 +85,7 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
      fpu_check_output_float(fcr31, dest);
-@@ -248,7 +283,14 @@ M64P_FPU_INLINE void cvt_d_w(uint32_t* fcr31, const int32_t* source, double* des
+@@ -248,7 +289,14 @@ M64P_FPU_INLINE void cvt_d_w(uint32_t* fcr31, const int32_t* source, double* des
      fpu_reset_cause(fcr31);
      fpu_reset_exceptions();
  
@@ -97,7 +100,7 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
      fpu_check_output_double(fcr31, dest);
-@@ -260,7 +299,14 @@ M64P_FPU_INLINE void cvt_s_l(uint32_t* fcr31, const int64_t* source, float* dest
+@@ -260,7 +308,14 @@ M64P_FPU_INLINE void cvt_s_l(uint32_t* fcr31, const int64_t* source, float* dest
      fpu_reset_cause(fcr31);
      fpu_reset_exceptions();
  
@@ -112,7 +115,7 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
      fpu_check_output_float(fcr31, dest);
-@@ -272,7 +315,14 @@ M64P_FPU_INLINE void cvt_d_l(uint32_t* fcr31, const int64_t* source, double* des
+@@ -272,7 +327,14 @@ M64P_FPU_INLINE void cvt_d_l(uint32_t* fcr31, const int64_t* source, double* des
      fpu_reset_cause(fcr31);
      fpu_reset_exceptions();
  
@@ -127,7 +130,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
      fpu_check_output_double(fcr31, dest);
-@@ -284,6 +331,13 @@ M64P_FPU_INLINE void cvt_d_s(uint32_t* fcr31, const float* source, double* dest) 
+@@ -284,7 +346,14 @@ M64P_FPU_INLINE void cvt_d_s(uint32_t* fcr31, const float* source, double* dest)
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -141,7 +145,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
      fpu_check_output_double(fcr31, dest);
-@@ -298,6 +349,13 @@ M64P_FPU_INLINE void cvt_s_d(uint32_t* fcr31, const double* source, float* dest) 
+@@ -298,7 +367,14 @@ M64P_FPU_INLINE void cvt_s_d(uint32_t* fcr31, const double* source, float* dest)
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -155,7 +160,268 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
      fpu_check_output_float(fcr31, dest);
-@@ -989,6 +1044,13 @@ M64P_FPU_INLINE void add_s(uint32_t* fcr31, const float* source1, const float* s 
+@@ -306,6 +382,13 @@ M64P_FPU_INLINE void cvt_s_d(uint32_t* fcr31, const double* source, float* dest)
+ 
+ M64P_FPU_INLINE void round_l_s(const float* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f32_to_i64(kn_to_f32(*source), softfloat_round_near_even, true);
++        return;
++    }
++#endif
+     float remainder = *source - floorf(*source);
+     if (remainder == 0.5)
+     {
+@@ -325,6 +408,13 @@ M64P_FPU_INLINE void round_l_s(const float* source, int64_t* dest)
+ }
+ M64P_FPU_INLINE void round_w_s(const float* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f32_to_i32(kn_to_f32(*source), softfloat_round_near_even, true);
++        return;
++    }
++#endif
+     float remainder = *source - floorf(*source);
+     if (remainder == 0.5)
+     {
+@@ -344,31 +434,80 @@ M64P_FPU_INLINE void round_w_s(const float* source, int32_t* dest)
+ }
+ M64P_FPU_INLINE void trunc_l_s(const float* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f32_to_i64_r_minMag(kn_to_f32(*source), true);
++        return;
++    }
++#endif
+     *dest = (int64_t)truncf(*source);
+ }
+ M64P_FPU_INLINE void trunc_w_s(const float* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f32_to_i32_r_minMag(kn_to_f32(*source), true);
++        return;
++    }
++#endif
+     *dest = (int32_t)truncf(*source);
+ }
+ M64P_FPU_INLINE void ceil_l_s(const float* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f32_to_i64(kn_to_f32(*source), softfloat_round_max, true);
++        return;
++    }
++#endif
+     *dest = (int64_t)ceilf(*source);
+ }
+ M64P_FPU_INLINE void ceil_w_s(const float* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f32_to_i32(kn_to_f32(*source), softfloat_round_max, true);
++        return;
++    }
++#endif
+     *dest = (int32_t)ceilf(*source);
+ }
+ M64P_FPU_INLINE void floor_l_s(const float* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f32_to_i64(kn_to_f32(*source), softfloat_round_min, true);
++        return;
++    }
++#endif
+     *dest = (int64_t)floorf(*source);
+ }
+ M64P_FPU_INLINE void floor_w_s(const float* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f32_to_i32(kn_to_f32(*source), softfloat_round_min, true);
++        return;
++    }
++#endif
+     *dest = (int32_t)floorf(*source);
+ }
+ 
+ M64P_FPU_INLINE void round_l_d(const double* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f64_to_i64(kn_to_f64(*source), softfloat_round_near_even, true);
++        return;
++    }
++#endif
+     double remainder = *source - floor(*source);
+     if (remainder == 0.5)
+     {
+@@ -388,6 +527,13 @@ M64P_FPU_INLINE void round_l_d(const double* source, int64_t* dest)
+ }
+ M64P_FPU_INLINE void round_w_d(const double* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f64_to_i32(kn_to_f64(*source), softfloat_round_near_even, true);
++        return;
++    }
++#endif
+     double remainder = *source - floor(*source);
+     if (remainder == 0.5)
+     {
+@@ -408,26 +554,68 @@ M64P_FPU_INLINE void round_w_d(const double* source, int32_t* dest)
+ }
+ M64P_FPU_INLINE void trunc_l_d(const double* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f64_to_i64_r_minMag(kn_to_f64(*source), true);
++        return;
++    }
++#endif
+     *dest = (int64_t)trunc(*source);
+ }
+ M64P_FPU_INLINE void trunc_w_d(const double* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f64_to_i32_r_minMag(kn_to_f64(*source), true);
++        return;
++    }
++#endif
+     *dest = (int32_t)trunc(*source);
+ }
+ M64P_FPU_INLINE void ceil_l_d(const double* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f64_to_i64(kn_to_f64(*source), softfloat_round_max, true);
++        return;
++    }
++#endif
+     *dest = (int64_t)ceil(*source);
+ }
+ M64P_FPU_INLINE void ceil_w_d(const double* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f64_to_i32(kn_to_f64(*source), softfloat_round_max, true);
++        return;
++    }
++#endif
+     *dest = (int32_t)ceil(*source);
+ }
+ M64P_FPU_INLINE void floor_l_d(const double* source, int64_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int64_t)f64_to_i64(kn_to_f64(*source), softfloat_round_min, true);
++        return;
++    }
++#endif
+     *dest = (int64_t)floor(*source);
+ }
+ M64P_FPU_INLINE void floor_w_d(const double* source, int32_t* dest)
+ {
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        *dest = (int32_t)f64_to_i32(kn_to_f64(*source), softfloat_round_min, true);
++        return;
++    }
++#endif
+     *dest = (int32_t)floor(*source);
+ }
+ 
+@@ -439,6 +627,16 @@ M64P_FPU_INLINE void cvt_w_s(uint32_t* fcr31, const float* source, int32_t* dest
+ 
+     fpu_reset_exceptions();
+ 
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        set_rounding(*fcr31);
++        *dest = (int32_t)((softfloat_roundingMode == softfloat_round_minMag)
++            ? f32_to_i32_r_minMag(kn_to_f32(*source), true)
++            : f32_to_i32(kn_to_f32(*source), softfloat_roundingMode, true));
++        return;
++    }
++#endif
+     switch(*fcr31 & 3)
+     {
+     case 0: round_w_s(source, dest); return;
+@@ -457,6 +655,16 @@ M64P_FPU_INLINE void cvt_w_d(uint32_t* fcr31, const double* source, int32_t* des
+ 
+     fpu_reset_exceptions();
+ 
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        set_rounding(*fcr31);
++        *dest = (int32_t)((softfloat_roundingMode == softfloat_round_minMag)
++            ? f64_to_i32_r_minMag(kn_to_f64(*source), true)
++            : f64_to_i32(kn_to_f64(*source), softfloat_roundingMode, true));
++        return;
++    }
++#endif
+     switch(*fcr31 & 3)
+     {
+     case 0: round_w_d(source, dest); return;
+@@ -472,6 +680,16 @@ M64P_FPU_INLINE void cvt_l_s(uint32_t* fcr31, const float* source, int64_t* dest
+     fpu_reset_cause(fcr31);
+     fpu_reset_exceptions();
+ 
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        set_rounding(*fcr31);
++        *dest = (int64_t)((softfloat_roundingMode == softfloat_round_minMag)
++            ? f32_to_i64_r_minMag(kn_to_f32(*source), true)
++            : f32_to_i64(kn_to_f32(*source), softfloat_roundingMode, true));
++        return;
++    }
++#endif
+     switch(*fcr31 & 3)
+     {
+     case 0: round_l_s(source, dest); return;
+@@ -487,6 +705,16 @@ M64P_FPU_INLINE void cvt_l_d(uint32_t* fcr31, const double* source, int64_t* des
+     fpu_reset_cause(fcr31);
+     fpu_reset_exceptions();
+ 
++#ifdef __EMSCRIPTEN__
++    if (!kn_native_fpu)
++    {
++        set_rounding(*fcr31);
++        *dest = (int64_t)((softfloat_roundingMode == softfloat_round_minMag)
++            ? f64_to_i64_r_minMag(kn_to_f64(*source), true)
++            : f64_to_i64(kn_to_f64(*source), softfloat_roundingMode, true));
++        return;
++    }
++#endif
+     switch(*fcr31 & 3)
+     {
+     case 0: round_l_d(source, dest); return;
+@@ -989,7 +1217,14 @@ M64P_FPU_INLINE void add_s(uint32_t* fcr31, const float* source1, const float* s
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -169,7 +435,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1005,6 +1064,13 @@ M64P_FPU_INLINE void sub_s(uint32_t* fcr31, const float* source1, const float* s 
+@@ -1005,7 +1240,14 @@ M64P_FPU_INLINE void sub_s(uint32_t* fcr31, const float* source1, const float* s
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -183,7 +450,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1021,6 +1084,13 @@ M64P_FPU_INLINE void mul_s(uint32_t* fcr31, const float* source1, const float* s 
+@@ -1021,7 +1263,14 @@ M64P_FPU_INLINE void mul_s(uint32_t* fcr31, const float* source1, const float* s
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -197,7 +465,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1037,6 +1104,13 @@ M64P_FPU_INLINE void div_s(uint32_t* fcr31, const float* source1, const float* s 
+@@ -1037,7 +1286,14 @@ M64P_FPU_INLINE void div_s(uint32_t* fcr31, const float* source1, const float* s
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -211,7 +480,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1052,6 +1123,13 @@ M64P_FPU_INLINE void sqrt_s(uint32_t* fcr31, const float* source, float* target) 
+@@ -1052,7 +1308,14 @@ M64P_FPU_INLINE void sqrt_s(uint32_t* fcr31, const float* source, float* target)
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -225,7 +495,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1090,6 +1165,13 @@ M64P_FPU_INLINE void add_d(uint32_t* fcr31, const double* source1, const double* 
+@@ -1090,7 +1353,14 @@ M64P_FPU_INLINE void add_d(uint32_t* fcr31, const double* source1, const double*
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -239,7 +510,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1106,6 +1185,13 @@ M64P_FPU_INLINE void sub_d(uint32_t* fcr31, const double* source1, const double* 
+@@ -1106,7 +1376,14 @@ M64P_FPU_INLINE void sub_d(uint32_t* fcr31, const double* source1, const double*
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -253,7 +525,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1122,6 +1205,13 @@ M64P_FPU_INLINE void mul_d(uint32_t* fcr31, const double* source1, const double* 
+@@ -1122,7 +1399,14 @@ M64P_FPU_INLINE void mul_d(uint32_t* fcr31, const double* source1, const double*
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -267,7 +540,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1138,6 +1225,13 @@ M64P_FPU_INLINE void div_d(uint32_t* fcr31, const double* source1, const double* 
+@@ -1138,7 +1422,14 @@ M64P_FPU_INLINE void div_d(uint32_t* fcr31, const double* source1, const double*
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__
@@ -281,7 +555,8 @@ index 6d17553..6e8790a 100644
  
      fpu_check_exceptions(fcr31);
  
-@@ -1154,6 +1245,13 @@ M64P_FPU_INLINE void sqrt_d(uint32_t* fcr31, const double* source, double* targe 
+@@ -1154,7 +1445,14 @@ M64P_FPU_INLINE void sqrt_d(uint32_t* fcr31, const double* source, double* targe
+ 
      fpu_reset_exceptions();
  
 +#ifdef __EMSCRIPTEN__

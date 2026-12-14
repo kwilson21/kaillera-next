@@ -44,6 +44,12 @@ int kn_peek_pending_rollback(void);
  */
 uint8_t* kn_get_state_for_frame(int frame);
 
+/* Get pointer to saved RDRAM snapshot for a given frame (both backends).
+ * Sets *out_size to the RDRAM byte count when out_size is non-NULL.
+ * Returns NULL if frame is not in the ring or sparse-delta save is active.
+ */
+uint8_t* kn_get_rdram_for_frame(int frame, uint32_t *out_size);
+
 /* Restore emulator state to a given frame from the ring buffer.
  * Calls retro_unserialize directly (synchronous, no asyncify).
  * Returns 1 on success, 0 on failure.

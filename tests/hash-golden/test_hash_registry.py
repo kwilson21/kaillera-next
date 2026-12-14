@@ -246,30 +246,138 @@ def test_kn_hash_physics_motion_matches_fixture_bytes(rdram_fixture):
     )
 
 
-def test_kn_hash_ft_buffer_matches_fixture_bytes(rdram_fixture):
-    """ft_buffer reads the FT alloc buffer via pointer indirection at 0x130D84,
-    masks segment bits, and hashes KN_FT_BUFFER_SIZE bytes. Test extracts
-    the same bytes the C export should read and asserts FNV-1a equality."""
+_FT_STRIDE = 0xB50
+_FT_SLOTS = 4
+_FT_SCALAR_SLICES = (
+    (0x08, 4),   # fkind
+    (0x0C, 4),   # team / player / detail_curr / detail_base
+    (0x18, 4),   # player_num
+    (0x24, 4),   # status_id
+    (0x28, 4),   # motion_id
+    (0x2C, 4),   # percent_damage
+    (0x44, 4),   # lr facing
+    (0x48, 48),  # physics velocities/momentum
+    (0x80, 12),  # pos (Vec3f)
+)
+_FT_POINTER_OFFSETS = (0x00, 0x04, 0x78, 0x7C, 0xC0, 0x1B0, 0x400)
+
+
+def _ft_rdram_off(rdram: bytes) -> int:
+    n64_ptr = int.from_bytes(rdram[0x130D84:0x130D84 + 4], "little")
+    assert n64_ptr != 0, "fixture FT alloc pointer is null"
+    return n64_ptr & 0x00FFFFFF
+
+
+def _expected_ft_scalar_hash(rdram: bytes) -> int:
+    rdram_off = _ft_rdram_off(rdram)
+    assert rdram_off + _FT_SLOTS * _FT_STRIDE <= len(rdram)
+    buf = bytearray()
+    any_active = False
+    for slot in range(_FT_SLOTS):
+        s_off = rdram_off + slot * _FT_STRIDE
+        gobj_ptr = int.from_bytes(rdram[s_off + 0x04:s_off + 0x08], "little")
+        if gobj_ptr == 0:
+            continue
+        any_active = True
+        buf.append(slot)
+        for off, size in _FT_SCALAR_SLICES:
+            buf.extend(rdram[s_off + off:s_off + off + size])
+    return fnv1a(bytes(buf)) if any_active else 0
+
+
+def test_kn_hash_ft_buffer_matches_fixture_bytes(rdram_fixture, sudden_death_fixture):
+    """ft_buffer reads sFTManagerStructsAllocBuf via pointer indirection at
+    0x130D84 and hashes deterministic per-fighter scalars across 4 slots
+    (stride 0xB50), skipping inactive slots (+0x04 == 0) and pointers."""
     lib = ctypes.CDLL(str(LIB_PATH))
     lib.kn_test_set_rdram.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.kn_hash_ft_buffer.argtypes = [ctypes.c_int32]
     lib.kn_hash_ft_buffer.restype = ctypes.c_uint32
 
+    for fixture, expected_golden in (
+        (rdram_fixture, 0x8C8E69A3),
+        (sudden_death_fixture, 0xBB62F829),
+    ):
+        lib.kn_test_set_rdram(fixture, len(fixture))
+        expected = _expected_ft_scalar_hash(fixture)
+        actual = lib.kn_hash_ft_buffer(-1)
+        assert expected == expected_golden, (
+            f"expected scalar hash 0x{expected:08x} != golden 0x{expected_golden:08x}"
+        )
+        assert actual == expected, (
+            f"ft_buffer @ rdram_off=0x{_ft_rdram_off(fixture):X}: "
+            f"expected hash=0x{expected:08x} got 0x{actual:08x}"
+        )
+
+
+def test_kn_hash_ft_buffer_pointer_mutation_invariance(rdram_fixture):
+    """Mutating pointer fields (+0x00, non-zero +0x04, +0x78, +0x7C, +0xC0,
+    +0x1B0, +0x400) in any of the 4 fighter slots must NOT change kn_hash_ft_buffer."""
+    lib = ctypes.CDLL(str(LIB_PATH))
+    lib.kn_test_set_rdram.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.kn_hash_ft_buffer.argtypes = [ctypes.c_int32]
+    lib.kn_hash_ft_buffer.restype = ctypes.c_uint32
+
+    base = bytearray(rdram_fixture)
+    rdram_off = _ft_rdram_off(base)
+    for slot in range(_FT_SLOTS):
+        s_off = rdram_off + slot * _FT_STRIDE
+        if int.from_bytes(base[s_off + 0x04:s_off + 0x08], "little") == 0:
+            base[s_off + 0x04:s_off + 0x08] = (0x80260000 + slot * 0x100).to_bytes(4, "little")
+
+    lib.kn_test_set_rdram(bytes(base), len(base))
+    baseline = lib.kn_hash_ft_buffer(-1)
+    assert baseline != 0
+
+    for slot in range(_FT_SLOTS):
+        s_off = rdram_off + slot * _FT_STRIDE
+        for ptr_off in _FT_POINTER_OFFSETS:
+            mutated = bytearray(base)
+            cur = int.from_bytes(mutated[s_off + ptr_off:s_off + ptr_off + 4], "little")
+            new_val = (cur ^ 0x00012340) or 0x80271111
+            mutated[s_off + ptr_off:s_off + ptr_off + 4] = new_val.to_bytes(4, "little")
+            lib.kn_test_set_rdram(bytes(mutated), len(mutated))
+            assert lib.kn_hash_ft_buffer(-1) == baseline, (
+                f"pointer mutation at slot={slot} +0x{ptr_off:02X} altered ft_buffer hash"
+            )
+
+
+def test_kn_hash_ft_buffer_skips_inactive_slots_and_detects_scalar_mutations(rdram_fixture):
+    """Inactive slots (+0x04 == 0, slots 2-3 in rdram_fixture) are ignored even
+    if their scalar bytes change, while +0x2C (damage) mutations on active slots
+    change the hash across all 4 slots."""
+    lib = ctypes.CDLL(str(LIB_PATH))
+    lib.kn_test_set_rdram.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.kn_hash_ft_buffer.argtypes = [ctypes.c_int32]
+    lib.kn_hash_ft_buffer.restype = ctypes.c_uint32
+
+    rdram_off = _ft_rdram_off(rdram_fixture)
     lib.kn_test_set_rdram(rdram_fixture, len(rdram_fixture))
+    baseline = lib.kn_hash_ft_buffer(-1)
 
-    # Read the N64 virt addr at 0x130D84 (little-endian) and mask to RDRAM offset.
-    ptr_bytes = rdram_fixture[0x130D84:0x130D84 + 4]
-    n64_ptr = int.from_bytes(ptr_bytes, "little")
-    assert n64_ptr != 0, "fixture FT alloc pointer is null"
-    rdram_off = n64_ptr & 0x00FFFFFF
-    assert rdram_off + 4096 <= len(rdram_fixture), "FT buffer overruns fixture"
+    for slot in (2, 3):
+        s_off = rdram_off + slot * _FT_STRIDE
+        assert int.from_bytes(rdram_fixture[s_off + 0x04:s_off + 0x08], "little") == 0
+        mutated = bytearray(rdram_fixture)
+        mutated[s_off + 0x2C] ^= 0xFF
+        lib.kn_test_set_rdram(bytes(mutated), len(mutated))
+        assert lib.kn_hash_ft_buffer(-1) == baseline, f"inactive slot {slot} was not skipped"
 
-    expected = fnv1a(rdram_fixture[rdram_off:rdram_off + 4096])
-    actual = lib.kn_hash_ft_buffer(-1)
-    assert actual == expected, (
-        f"ft_buffer @ rdram_off=0x{rdram_off:X}: "
-        f"expected hash=0x{expected:08x} got 0x{actual:08x}"
-    )
+    all_active = bytearray(rdram_fixture)
+    for slot in (2, 3):
+        s_off = rdram_off + slot * _FT_STRIDE
+        all_active[s_off + 0x04:s_off + 0x08] = (0x80260000 + slot * 0x100).to_bytes(4, "little")
+    lib.kn_test_set_rdram(bytes(all_active), len(all_active))
+    active_baseline = lib.kn_hash_ft_buffer(-1)
+
+    for slot in range(_FT_SLOTS):
+        s_off = rdram_off + slot * _FT_STRIDE
+        mutated = bytearray(all_active)
+        mutated[s_off + 0x2C] ^= 0x01
+        lib.kn_test_set_rdram(bytes(mutated), len(mutated))
+        assert lib.kn_hash_ft_buffer(-1) != active_baseline, (
+            f"+0x2C damage mutation on active slot {slot} did not change ft_buffer hash"
+        )
 
 
 def test_kn_get_scene_curr_reads_the_scene_byte(rdram_fixture):

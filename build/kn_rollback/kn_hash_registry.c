@@ -496,9 +496,15 @@ size_t kn_hash_history_physics_motion(uint32_t count, uint32_t* out_pairs) {
 static kn_ring_entry_t s_ring_ft_buffer[KN_RING_SIZE];
 static uint32_t        s_head_ft_buffer;
 
-/* Read sFTManagerStructsAllocBuf via pointer indirection at 0x130D84
- * and hash KN_FT_BUFFER_SIZE bytes from there. Returns 0 if the
- * pointer is null or the dereferenced range exceeds RDRAM. */
+/* Read sFTManagerStructsAllocBuf via pointer indirection at MAP(FT_BUFFER_PTR)
+ * and hash deterministic scalar fields across 4 fighter slots (stride 0xB50).
+ * Inactive slots (fighter_gobj at +0x04 == 0) and all pointers (+0x00, +0x04,
+ * +0x78, +0x7C, +0xC0, +0x1B0+) are skipped so heap/GObj pointer differences
+ * never trigger false positives. Returns 0 if no slots are active or the
+ * range exceeds RDRAM. */
+#define KN_FT_STRUCT_STRIDE 0xB50u
+#define KN_FT_SLOTS         4u
+
 static uint32_t hash_ft_buffer_live(void) {
     uint8_t* base = (uint8_t*)kn_get_rdram_ptr();
     uint32_t sz = kn_get_rdram_size();
@@ -509,9 +515,32 @@ static uint32_t hash_ft_buffer_live(void) {
         buf_ptr_n64 |= ((uint32_t)base[ptr_off + b]) << (b * 8);
     }
     if (buf_ptr_n64 == 0) return 0;
-    uint32_t rdram_off = buf_ptr_n64 & 0x00FFFFFF;
-    if (rdram_off + MAP(FT_BUFFER_SIZE) > sz) return 0;
-    return kn_hash_fnv1a(base + rdram_off, MAP(FT_BUFFER_SIZE));
+    uint32_t rdram_off = buf_ptr_n64 & 0x00FFFFFFu;
+    uint32_t h = 0x811c9dc5u;
+    int any_active = 0;
+    for (uint32_t slot = 0; slot < KN_FT_SLOTS; slot++) {
+        uint32_t slot_off = rdram_off + slot * KN_FT_STRUCT_STRIDE;
+        if (slot_off + KN_FT_STRUCT_STRIDE > sz) return 0;
+        const uint8_t* s = base + slot_off;
+        uint32_t gobj_ptr = (uint32_t)s[0x04]
+            | ((uint32_t)s[0x05] << 8)
+            | ((uint32_t)s[0x06] << 16)
+            | ((uint32_t)s[0x07] << 24);
+        if (gobj_ptr == 0) continue;
+        any_active = 1;
+        uint8_t slot_byte = (uint8_t)slot;
+        h = fnv1a_continue(h, &slot_byte, 1);
+        h = fnv1a_continue(h, s + 0x08, 4);   /* fkind */
+        h = fnv1a_continue(h, s + 0x0C, 4);   /* team / player / detail_curr / detail_base */
+        h = fnv1a_continue(h, s + 0x18, 4);   /* player_num */
+        h = fnv1a_continue(h, s + 0x24, 4);   /* status_id */
+        h = fnv1a_continue(h, s + 0x28, 4);   /* motion_id */
+        h = fnv1a_continue(h, s + 0x2C, 4);   /* percent_damage */
+        h = fnv1a_continue(h, s + 0x44, 4);   /* lr facing */
+        h = fnv1a_continue(h, s + 0x48, 48);  /* physics velocities/momentum */
+        h = fnv1a_continue(h, s + 0x80, 12);  /* pos (Vec3f) */
+    }
+    return any_active ? h : 0;
 }
 
 KN_KEEPALIVE

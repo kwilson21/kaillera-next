@@ -195,24 +195,17 @@ uint32_t kn_hash_physics_motion(int32_t frame);
 size_t kn_hash_history_physics_motion(uint32_t count, uint32_t* out_pairs);
 
 /* kn_hash_ft_buffer
- * Source:  sFTManagerStructsAllocBuf — array of all live FTStructs covering
- *          per-fighter state (damage at +0x2C, status_id at +0x24, physics
- *          substruct, stock_count at +0x14). Pointer to the buffer lives at
- *          RDRAM 0x130D84 (sFTManagerStructsAllocBuf is an N64 virt addr;
- *          mask & 0x00FFFFFF for RDRAM offset). Hash covers KN_FT_BUFFER_SIZE
- *          bytes (4 fighters worth) — divergence here flags any per-fighter
- *          physics/damage/action-state desync that physics_motion's 4-byte
- *          counter misses.
+ * Source:  sFTManagerStructsAllocBuf — 4-slot array of FTStructs
+ *          (stride 0xB50), hashing deterministic scalar fields only for
+ *          active slots (fighter_gobj at +0x04 != 0): slot index, fkind
+ *          (+0x08), team/player/detail (+0x0C), player_num (+0x18),
+ *          status_id (+0x24), motion_id (+0x28), percent_damage (+0x2C),
+ *          lr (+0x44), physics (+0x48..+0x77), pos (+0x80..+0x8B). Zero
+ *          heap/GObj/DObj pointers hashed; inactive slots skipped.
  * decomp:  lib/ssb-decomp-re/src/ft/fttypes.h:976 (FTStruct definition)
  *          lib/ssb-decomp-re/src/ft/ftmanager.c:144 (allocation site)
- * Address: deref(LE32(rdram + 0x130D84)) & 0x00FFFFFF, KN_FT_BUFFER_SIZE bytes
+ * Address: deref(LE32(rdram + 0x130D84)) & 0x00FFFFFF, 4 * 0xB50 slots
  * Sampling: kn_post_tick (post-physics, pre-render)
- *
- * NOTE: This is a v1 substitute for true per-player physics fields
- * (damage/position/velocity/action_state per slot), which require GObj-tree
- * walking to map fighter→slot. ft_buffer covers all 4 fighters' state in one
- * hash without per-slot precision; vision identifies the diverging player
- * from screenshots when this flags.
  */
 uint32_t kn_hash_ft_buffer(int32_t frame);
 size_t kn_hash_history_ft_buffer(uint32_t count, uint32_t* out_pairs);
