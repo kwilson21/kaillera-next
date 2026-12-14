@@ -262,6 +262,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onBootFailed: failBoot,
     onTornDown: () => {
       [retryInFlight, resyncPaused, resyncGen, resyncAttempt, runningText] = [false, false, 0, null, ''];
+      audioRuntime.fadeIn?.(0);
       syncStallClear();
       showOverlay();
       if (perfReadout) perfReadout.textContent = 'Idle';
@@ -269,6 +270,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
 
+  const onPauseStateChange = (p: boolean) =>
+    void [(resyncPaused = p), p ? audioRuntime.fadeOut?.(30) : audioRuntime.fadeIn?.(30)];
   resync = mountResyncCoordinator({
     doc,
     transport,
@@ -276,27 +279,26 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getView: () => controller.getLatestView(),
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
-    onPauseStateChange: (paused) => (resyncPaused = paused),
+    onPauseStateChange,
     onResyncPhaseChange: opts.onResyncPhaseChange,
     onResyncCompleted: (f, g) =>
       void [(resyncGen = g), sync.resetResyncBaseline(f), session.clearRemoteInputs(), opts.onResyncCompleted?.(f, g)],
     onStatus,
     onCommitTimeout: () =>
       void [
+        (resyncPaused = false),
+        audioRuntime.fadeIn?.(0),
         host.stop(),
         failBoot('Resync confirmation failed — match stopped.'),
         stallRecovery.show('Resync commit failed — Retry or Return to Lobby.'),
       ],
   });
 
-  let disposed = false;
-  const detach: Array<() => void> = [];
+  let [disposed, detach]: [boolean, Array<() => void>] = [false, []];
   const listen = (t: EventTarget, type: string, fn: (ev: Event) => void): void =>
     void [t.addEventListener(type, fn), detach.push(() => t.removeEventListener(type, fn))];
-  const sabReader =
-    typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer
-      ? new InputSabReader(inputSab)
-      : null;
+  const hasSab = typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer;
+  const sabReader = hasSab ? new InputSabReader(inputSab) : null;
   const controls = bindLiveInputControls(inputSab, doc, {
     gamepadManager: opts.gamepadManager,
     storage: opts.storage,
@@ -426,10 +428,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       else onStatus('Waiting for the host to start a new match.');
     },
     onReturnToLobby: () => {
-      [retryInFlight] = [false];
-      stallRecovery.clear();
-      void session.abortAttempt();
-      showOverlay();
+      [retryInFlight, resyncPaused] = [false, false];
+      void [audioRuntime.fadeIn?.(0), stallRecovery.clear(), session.abortAttempt(), showOverlay()];
       opts.onReturnToLobby?.();
       const v = controller.getLatestView();
       if (v) setShown(hostControls, isRoomHost(v, controller.getLocalSlot()));
@@ -437,19 +437,17 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
   });
   syncStallClear = () => stallRecovery.clear();
-
-  const onToggleRoom = (): void => {
-    if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
-    const open = Boolean(romOverlay.hidden);
-    opts.onPreviewToggle?.(open);
-    setOverlay(open, true);
-    if (!open) focusGame();
-  };
-  if (roomBtn) listen(roomBtn, 'click', onToggleRoom);
+  if (roomBtn)
+    listen(roomBtn, 'click', () => {
+      if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
+      const open = Boolean(romOverlay.hidden);
+      void [opts.onPreviewToggle?.(open), setOverlay(open, true), !open && focusGame()];
+    });
 
   return {
     applyRoomView(view: RoomView): void {
-      if (view.attemptId !== resyncAttempt) [resyncAttempt, resyncGen, resyncPaused] = [view.attemptId, 0, false];
+      if (view.attemptId !== resyncAttempt)
+        void [([resyncAttempt, resyncGen, resyncPaused] = [view.attemptId, 0, false]), audioRuntime.fadeIn?.(0)];
       sync.syncRoomView(view);
       resync?.syncRoomView(view);
       session.applyRoomView(view);

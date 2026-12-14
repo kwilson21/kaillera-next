@@ -3,13 +3,21 @@
 
 /**
  * Verified ROM telemetry watch specs (D6).
- * Only independently verified ROM hashes appear here (Smash Remix 2.0.0 is deliberately
- * omitted until verified, matching `tests/ts/address-maps.test.ts`).
+ * Only independently verified ROM hashes appear here (matches `shared/roms/known-roms.ts`
+ * and `tests/ts/address-maps.test.ts`).
  */
 static const kn_rom_watch_spec_t KN_KNOWN_WATCH_SPECS[] = {
     {
         /* Super Smash Bros. (US) */
         .rom_sha256 = "15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d",
+        .scene_curr_addr = 0x0a4ad0u,
+        .battle_scene_id = 0x16u,
+        .stocks_base_addr = 0x0a4d33u,
+        .player_stride = 0x74u,
+    },
+    {
+        /* Smash Remix 2.0.0 */
+        .rom_sha256 = "73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130",
         .scene_curr_addr = 0x0a4ad0u,
         .battle_scene_id = 0x16u,
         .stocks_base_addr = 0x0a4d33u,

@@ -1,4 +1,16 @@
 const FALLBACK_SAMPLE_RATE = 48000;
+const FADE_CURVE_POINTS = 16;
+const DEFAULT_FADE_MS = 30;
+
+function buildHalfCosineCurve(from: number, to: number): Float32Array<ArrayBuffer> {
+  const curve = new Float32Array(FADE_CURVE_POINTS);
+  for (let i = 0; i < FADE_CURVE_POINTS; i += 1) {
+    const t = i / (FADE_CURVE_POINTS - 1);
+    const w = 0.5 * (1 - Math.cos(Math.PI * t));
+    curve[i] = from + (to - from) * w;
+  }
+  return curve;
+}
 
 export interface KeepAliveAudioLike {
   playsInline?: boolean | undefined;
@@ -25,6 +37,10 @@ export interface AudioGraphHandle {
   preloadOnGesture(): void;
   setMuted(muted: boolean): void;
   setVolume(volume: number): void;
+  /** Smooth half-cosine fade to silence (used around paused resyncs to avoid clicks/pops). */
+  fadeOut(durationMs?: number): void;
+  /** Smooth half-cosine fade back to current volume (respects `muted`). */
+  fadeIn(durationMs?: number): void;
   /** Resume a context the browser suspended before the first user gesture. */
   resumeOnGesture(): void;
   /** Current AudioContext state (`'none'` before creation or after close/dispose). */
@@ -58,20 +74,43 @@ export function createAudioGraph(audioSab: SharedArrayBuffer | null, opts?: Audi
   let streamDest: MediaStreamAudioDestinationNode | null = null;
   let creating: Promise<AudioContext> | null = null;
   let keepAlive: KeepAlive | null = null;
-  let [disposed, muted, volume] = [false, false, 0.8];
+  let [disposed, muted, fadedOut, volume] = [false, false, false, 0.8];
   let lastProbeWallMs: number | null = null;
   let lastZombieRecoveryMs = Number.NEGATIVE_INFINITY;
   let [suspendedToastShown, zombieRecovering, lastProbeCtxTime, zombieAttempts] = [false, false, 0, 0];
 
   const applyGain = (): void => {
-    if (gain) gain.gain.value = muted ? 0 : volume;
+    if (!gain) return;
+    const param = gain.gain;
+    if (ctx && typeof param.cancelScheduledValues === 'function') {
+      quiet(() => param.cancelScheduledValues(ctx!.currentTime));
+    }
+    param.value = muted || fadedOut ? 0 : volume;
+  };
+
+  const rampGain = (target: number, durationMs: number): void => {
+    if (disposed || !gain) return;
+    const param = gain.gain;
+    const durSec = Number.isFinite(durationMs) && durationMs > 0 ? durationMs / 1000 : DEFAULT_FADE_MS / 1000;
+    const from = Number.isFinite(param.value) ? param.value : target;
+    if (ctx && typeof param.setValueCurveAtTime === 'function') {
+      const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+      try {
+        param.cancelScheduledValues?.(now);
+        param.setValueCurveAtTime(buildHalfCosineCurve(from, target), now, durSec);
+        return;
+      } catch {
+        // Fall back to direct gain assignment if a browser rejects overlapping curves.
+      }
+    }
+    param.value = target;
   };
 
   const closeQuietly = (context: AudioContext): void => void context.close().catch(() => {});
   const resetRefs = (target: AudioContext | null): void =>
     void [
       (!target || ctx === target) && (ctx = null),
-      ([gain, workletNode, streamDest, creating] = [null, null, null, null]),
+      ([gain, workletNode, streamDest, creating, fadedOut] = [null, null, null, null, false]),
     ];
   const stopKeepAlive = (): void => void [keepAlive?.stop(), (keepAlive = null)];
 
@@ -172,6 +211,10 @@ export function createAudioGraph(audioSab: SharedArrayBuffer | null, opts?: Audi
       }
       const current = ctx;
       if (!current || disposed) return FALLBACK_SAMPLE_RATE;
+      if (fadedOut) {
+        fadedOut = false;
+        applyGain();
+      }
       // Never await resume(): while autoplay is blocked it stays pending until a user gesture (AGENTS.md:24).
       resumeCtx(current);
       maybeToastSuspended(current);
@@ -185,6 +228,20 @@ export function createAudioGraph(audioSab: SharedArrayBuffer | null, opts?: Audi
       if (!Number.isFinite(next)) return;
       volume = Math.max(0, Math.min(1, next));
       applyGain();
+    },
+    fadeOut(durationMs = DEFAULT_FADE_MS): void {
+      if (disposed) return;
+      fadedOut = true;
+      rampGain(0, durationMs);
+    },
+    fadeIn(durationMs = DEFAULT_FADE_MS): void {
+      if (disposed) return;
+      fadedOut = false;
+      if (durationMs === 0) {
+        applyGain();
+        return;
+      }
+      rampGain(muted ? 0 : volume, durationMs);
     },
     resumeOnGesture: (): void =>
       void (!disposed && ctx && (([zombieRecovering, zombieAttempts] = [false, 0]), resumeCtx(ctx))),

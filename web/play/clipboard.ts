@@ -158,3 +158,14 @@ export async function shareOrCopyInvite(entry: ShareInviteEntry, opts: ShareOrCo
   }
   return copyTextWithDeadline(entry.url, opts);
 }
+
+/** Reports clipboard confirmation or fallback URL to both status line and a visible `#toast-container` toast. */
+export function reportCopyStatusToast(
+  msg: string,
+  setStatus: (text: string) => void,
+  noticesBinder: { showToast(message: string, tone?: 'info' | 'warn', key?: string): boolean },
+): void {
+  setStatus(msg);
+  const warn = msg.includes('Copy manually') || msg.includes('failed') || msg.startsWith('Copy ');
+  noticesBinder.showToast(msg, warn ? 'warn' : 'info', 'clipboard');
+}

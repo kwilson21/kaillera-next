@@ -230,3 +230,68 @@ it('PR 4A: mountPlayAudioRuntime player gating, preload keep-alive cleanup, susp
   await [g2.resumeOnGesture(), tick()][1];
   assert.equal((g2.checkHealth((now += 2_000)), await tick(), g2.dispose(), cx.suspendCalls), 5);
 });
+
+it('createAudioGraph: 30ms half-cosine fadeOut/fadeIn respects mute and volume without clicks', async () => {
+  const curves: Array<{ readonly values: number[]; readonly start: number; readonly dur: number }> = [];
+  let cancels = 0;
+  const gainParams: Array<{
+    value: number;
+    cancelScheduledValues(t: number): void;
+    setValueCurveAtTime(c: Float32Array, t: number, d: number): void;
+  }> = [];
+  class CurveCtx extends FakeAudioContext {
+    override createGain() {
+      const param = {
+        value: 1,
+        cancelScheduledValues: () => void (cancels += 1),
+        setValueCurveAtTime: (c: Float32Array, t: number, d: number) => {
+          curves.push({ values: Array.from(c), start: t, dur: d });
+          param.value = c[c.length - 1] ?? param.value;
+        },
+      };
+      gainParams.push(param);
+      return { gain: param, connect() {}, disconnect() {} };
+    }
+  }
+  Object.defineProperty(globalThis, 'AudioContext', { value: CurveCtx, configurable: true, writable: true });
+  const graph = createAudioGraph(new SharedArrayBuffer(16));
+  await graph.ensureStarted();
+  const lastGainParam = gainParams.at(-1);
+  assert.ok(lastGainParam);
+  assert.equal(lastGainParam.value, 0.8);
+
+  graph.fadeOut(30);
+  assert.equal(curves.length, 1);
+  assert.equal(curves[0]!.dur, 0.03);
+  assert.ok(Math.abs(curves[0]!.values[0]! - 0.8) < 1e-6);
+  assert.ok(Math.abs(curves[0]!.values.at(-1)! - 0) < 1e-6);
+
+  // Volume change during fade-out keeps gain at 0 until fadeIn restores new volume
+  graph.setVolume(0.5);
+  assert.equal(lastGainParam.value, 0);
+  graph.fadeIn(30);
+  assert.equal(curves.length, 2);
+  assert.ok(Math.abs(curves[1]!.values[0]! - 0) < 1e-6);
+  assert.ok(Math.abs(curves[1]!.values.at(-1)! - 0.5) < 1e-6);
+
+  // Muted graph stays silent on fadeIn
+  graph.setMuted(true);
+  assert.equal(lastGainParam.value, 0);
+  graph.fadeOut(30);
+  graph.fadeIn(30);
+  assert.equal(lastGainParam.value, 0);
+
+  // Failed resync leaving fadedOut=true is cleared both by ensureStarted() on next attempt and by fadeIn(0)
+  graph.setMuted(false);
+  graph.fadeOut(30);
+  assert.equal(lastGainParam.value, 0);
+  await graph.ensureStarted();
+  assert.equal(lastGainParam.value, 0.5);
+
+  graph.fadeOut(30);
+  assert.equal(lastGainParam.value, 0);
+  graph.fadeIn(0);
+  assert.equal(lastGainParam.value, 0.5);
+  assert.ok(cancels >= 6);
+  graph.dispose();
+});

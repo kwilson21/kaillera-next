@@ -16,7 +16,8 @@ import type { HostSettingsBinderHandle } from './host-settings-binder.ts';
 import { parsePlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { type MatchSaveStore, type VerifiedMatchSave } from './match-save-v2.ts';
-import { createNoticesBinder, type NoticesBinderHandle } from './notices-binder.ts';
+import { reportCopyStatusToast } from './clipboard.ts';
+import { createNoticesBinder } from './notices-binder.ts';
 import { mountPlayChromeRuntime, type PlayChromeRuntimeHandle } from './play-chrome-runtime.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { mountPlayMatchSaveRuntime } from './play-match-save-runtime.ts';
@@ -39,17 +40,7 @@ export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellW
   shellBinder?.dispatch({ type: getShellWait(waitId).recoveryEvent });
 }
 
-/** Reports clipboard confirmation or fallback URL to both `#status-line` and a visible `#toast-container` toast. */
-export function reportCopyStatusToast(
-  msg: string,
-  setStatus: (text: string) => void,
-  noticesBinder: Pick<NoticesBinderHandle, 'showToast'>,
-): void {
-  setStatus(msg);
-  const warn = msg.includes('Copy manually') || msg.includes('failed') || msg.startsWith('Copy ');
-  noticesBinder.showToast(msg, warn ? 'warn' : 'info', 'clipboard');
-}
-
+export { reportCopyStatusToast };
 export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 export { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
 export { fetchSfuCredentials };
@@ -120,13 +111,15 @@ export async function mountPlayV2Dom(
   const wsUrl = `${globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
   const [inputSab, audioSab] = watchOnly ? [null, null] : [createInputSab(), createAudioRingSab(8192)];
   const [audioRing, transport] = [new SabAudioRing(audioSab), new DeferredSfuTransport()];
+  const getPid = () => activePid;
+  const getTok = () => wsClientRef?.getReconnectToken() ?? null;
   const playTransport = mountPlayTransport({
     sfu: transport,
     fetchImpl,
     roomId: launch.roomId,
     localPid: activePid,
-    getLocalPid: () => activePid,
-    getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
+    getLocalPid: getPid,
+    getReconnectToken: getTok,
   });
   const { coordinator, transfers } = playTransport;
   let [audioMuted, lastStatsFrame, resyncCount, lastAttempt] = [false, 0, 0, 0];
@@ -137,11 +130,7 @@ export async function mountPlayV2Dom(
   let [s6BindersRef, s7BindersRef]: [Slice6BindersHandle | null, Slice7BindersHandle | null] = [null, null];
   let chromeRuntime: PlayChromeRuntimeHandle | null = null;
   let gamepadUi: ReturnType<typeof mountGamepadUiBinder> | null = null;
-  const hostRomSync = hostRom.createHostRomRuntime(
-    doc,
-    () => wsClientRef,
-    () => activePid,
-  );
+  const hostRomSync = hostRom.createHostRomRuntime(doc, () => wsClientRef, getPid);
   const connectGuards = createRoomConnectGuards({
     get localPid() {
       return activePid;
@@ -152,8 +141,9 @@ export async function mountPlayV2Dom(
     onFatalError: (message) => enterFatalError(message),
   });
   const enterFatalError = (message: string): void => {
-    [connectGuards, gamepadUi, streamingRuntime, liveEmulator, s7BindersRef].forEach((d) => d?.dispose());
-    [playTransport, chromeRuntime].forEach((d) => d?.dispose());
+    [connectGuards, gamepadUi, streamingRuntime, liveEmulator, s7BindersRef, playTransport, chromeRuntime].forEach(
+      (d) => d?.dispose(),
+    );
     [gamepadUi, streamingRuntime, liveEmulator] = [null, null, null];
     [wsClientRef, controllerRef].forEach((c) => c?.close());
     s6BindersRef?.showFatalError(message);
@@ -231,31 +221,34 @@ export async function mountPlayV2Dom(
   coordinator.attachSignalPort(wsClient);
   const isSpectator = (): boolean => !soloRequested && controller.getLocalSlot() === null;
   const isStreamReceiver = () => /^(watcher|stream-guest)$/.test(streamingRuntime?.getSnapshot().session.role ?? '');
+  const cArgs = { localPid: activePid, wsClient, transport: coordinator, inputSab, audioSab };
   const controller = (controllerRef = new PlaySessionController({
-    localPid: activePid,
-    wsClient,
-    transport: coordinator,
-    inputSab,
-    audioSab,
+    ...cArgs,
     callbacks: { onDesyncBanner: (n) => viewModel?.applyDesyncNotice(n) },
   }));
-  const matchSaveRuntime = mountPlayMatchSaveRuntime({
+  const msArgs = {
     launch,
     soloRequested,
-    initialHostAllowed:
-      launch.role !== 'spectator' && !launch.returnPlayer && (launch.returnHost || identityPlan.savedHost !== null),
     fetchImpl,
-    getLocalPid: () => activePid,
+    getLocalPid: getPid,
     controller,
     getLiveEmulator: () => liveEmulator,
+  };
+  const matchSaveRuntime = mountPlayMatchSaveRuntime({
+    ...msArgs,
+    initialHostAllowed:
+      launch.role !== 'spectator' && !launch.returnPlayer && (launch.returnHost || identityPlan.savedHost !== null),
     flushAudio: () => audioRing.flush(),
     getViewModel: () => viewModel,
     onRestoredSnapshot: opts.onRestoredSnapshot,
   });
   const matchSaveStore = matchSaveRuntime.store;
+  const showDesyncBanner = () =>
+    shellBinder?.getState().role !== 'host' || (hostSettingsBinder?.getSettings().resync ?? 'auto') === 'auto';
   viewModel = new PlayUiViewModel({
     controller,
     onManualResyncClick: () => void liveEmulator?.requestManualResync?.(),
+    shouldShowDesyncBanner: showDesyncBanner,
     onAudioMuteChange: (m) =>
       void [(audioMuted = m), isStreamReceiver() ? streamingRuntime?.setMediaMuted(m) : liveEmulator?.setAudioMuted(m)],
     onAudioFlush: () => audioRing.flush(),
@@ -390,9 +383,13 @@ export async function mountPlayV2Dom(
       ],
     onLeave: () => viewModel?.leaveRoom(),
   });
-  const shared = { doc, notices: noticesBinder, getShellBinder: () => shellBinder, getLocalPid: () => activePid };
-  const crArgs = { ...shared, vgpRuntime: gamepadUi.vgpRuntime, isLeaving: () => isLeaving };
-  chromeRuntime = mountPlayChromeRuntime({ ...crArgs, hasOwnRom: () => liveEmulator?.hasRom() ?? false });
+  const shared = { doc, notices: noticesBinder, getShellBinder: () => shellBinder, getLocalPid: getPid };
+  const crBase = { ...shared, vgpRuntime: gamepadUi.vgpRuntime, isLeaving: () => isLeaving };
+  const crCbs = {
+    onManualResync: () => viewModel?.clickManualResync() ?? false,
+    hasOwnRom: () => liveEmulator?.hasRom() ?? false,
+  };
+  chromeRuntime = mountPlayChromeRuntime({ ...crBase, ...crCbs });
   const unsubUiBanners = viewModel.subscribe((ui: PlayUiState) => {
     const b = shellBinder?.getState().banners;
     if (b && b.desyncNotice !== ui.desyncBannerVisible)

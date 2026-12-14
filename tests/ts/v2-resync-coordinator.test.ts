@@ -159,7 +159,15 @@ test('two-phase paused resync, P1 ready/unsealed guards, gen barrier, failures, 
   const sync = new LiveNetplaySync({ transport: p0.tp, onDesyncNotice: (dn) => desyncs.push(dn.frame) });
   sync.syncRoomView(mkRoom(9, 2));
   [1, 2].forEach((k) => [sync.handleWorkerConfirmedHash(9, 0, 120, k), k === 1 && sync.resetResyncBaseline(120)]);
-  p1.tp.sendControl({ type: 'confirmed-hash', attemptId: 9, slot: 1, frame: 120, rdramHash: 3, cpuHash: 0 });
+  sync.handleWorkerConfirmedHash(9, 0, 150, 4);
+  sync.handleWorkerConfirmedHash(9, 0, 180, 6);
+  for (const [f, h] of [
+    [120, 3],
+    [150, 5],
+    [180, 7],
+  ] as const) {
+    p1.tp.sendControl({ type: 'confirmed-hash', attemptId: 9, slot: 1, frame: f, rdramHash: h, cpuHash: 0 });
+  }
   await pump(h.net, 4);
   void [sync.dispose(), h.disposeAll(), h.setView(mkRoom(11, 3)), h.net.reconnectPeer(2)];
   const k4Seen: string[] = [];
@@ -169,7 +177,7 @@ test('two-phase paused resync, P1 ready/unsealed guards, gen barrier, failures, 
   const ct = new ConfirmedTracker(1, 0, [0, 1], 2);
   for (let f = 3; f <= 149; f += 1) ct.recordInput(1, f, NEUTRAL_INPUT);
   void [ct.applySealFrame(1, 150), ct.resetResyncBaseline(120, 3)];
-  assert.deepEqual([k4Seen.includes('resync-pause'), desyncs, m1.core.paused()], [false, [120], true]);
+  assert.deepEqual([k4Seen.includes('resync-pause'), desyncs, m1.core.paused()], [false, [180], true]);
   const r = (f: number) => ct.recordInput(1, f, NEUTRAL_INPUT);
   assert.deepEqual([ct.getHighestContiguous(1), r(122), r(150)], [149, false, false]);
 });

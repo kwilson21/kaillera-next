@@ -90,6 +90,7 @@ export const PLAY_IDS = {
   toolbarMore: 'toolbar-more',
   moreDropdown: 'more-dropdown',
   toolbarInfo: 'toolbar-info',
+  toolbarResync: 'toolbar-resync',
   toolbarFullscreen: 'toolbar-fullscreen',
   toolbarRemap: 'toolbar-remap',
   toolbarSettings: 'toolbar-settings',

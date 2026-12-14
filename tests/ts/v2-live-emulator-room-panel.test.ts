@@ -358,8 +358,23 @@ test('host flow: selecting a ROM in lobby keeps overlay visible and enables Star
       rdramHash: 0xdeadbeef,
       cpuHash: 0,
     });
+    assert.deepEqual(desyncNotices, [], 'single confirmed-hash mismatch waits for K=3 confirmation');
+    for (const [frame, localHash, remoteHash] of [
+      [60, 0x12345679, 0xdeadbef0],
+      [90, 0x1234567a, 0xdeadbef1],
+    ] as const) {
+      probe.onWorkerMessage?.({ kind: 'confirmed-hash', generation: 1, attemptId: 1, frame, hash: localHash });
+      controlListeners[0]?.(1, {
+        type: 'confirmed-hash',
+        attemptId: 1,
+        slot: 1,
+        frame,
+        rdramHash: remoteHash,
+        cpuHash: 0,
+      });
+    }
     assert.deepEqual(desyncNotices, [
-      { attemptId: 1, frame: 30, localRdramHash: 0x12345678, remoteRdramHash: 0xdeadbeef, remoteSlot: 1 },
+      { attemptId: 1, frame: 90, localRdramHash: 0x1234567a, remoteRdramHash: 0xdeadbef1, remoteSlot: 1 },
     ]);
     roomBtn.click();
     assert.equal(overlay.hidden, true, 'during a real attempt the Room button does not cover the match');

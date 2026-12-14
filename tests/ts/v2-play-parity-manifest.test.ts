@@ -52,10 +52,9 @@ test('manifest IDs equal the pinned prod play.html IDs minus the removed play ID
     'dual-input-option',
     'info-desync-badge',
     'opt-dual-input',
-    'toolbar-resync',
   ]);
   assert.deepEqual(Object.keys(manifest.ids).sort(), prodIds.filter((id) => !removedFromPlay.includes(id)).sort());
-  assert.equal(Object.keys(manifest.ids).length, 128);
+  assert.equal(Object.keys(manifest.ids).length, 129);
   assert.equal(manifest.source.commit, '366815627a65c59328e1febf2be22d4b438f1340');
 });
 

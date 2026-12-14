@@ -18,6 +18,7 @@ export interface PlayChromeRuntimeOptions {
   readonly getLocalPid?: (() => string) | undefined;
   readonly hasOwnRom?: (() => boolean) | undefined;
   readonly isLeaving?: (() => boolean) | undefined;
+  readonly onManualResync?: (() => boolean) | undefined;
   readonly nowMs?: (() => number) | undefined;
 }
 
@@ -32,6 +33,7 @@ export interface PlayChromeRuntimeHandle {
   dispose(): void;
 }
 
+const GUEST_RESYNC_COOLDOWN_MS = 5_000;
 const fmtSec = (sec: number) =>
   `${Math.floor(Math.max(0, sec) / 60)}:${String(Math.floor(Math.max(0, sec)) % 60).padStart(2, '0')}`;
 
@@ -40,6 +42,7 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
   const nowMs = opts.nowMs ?? (() => Date.now());
   const detach: Array<() => void> = [];
   let [disposed, prevAttempt, localEnd, hostWaiting] = [false, 0, false, false];
+  let lastGuestResyncMs = Number.NEGATIVE_INFINITY;
   let lastScreen: PrimaryScreen = 'lobby';
   let lastView: RoomView | null = null;
   let hostWaitTimer: ReturnType<typeof globalThis.setInterval> | null = null;
@@ -64,6 +67,33 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
     opts.getShellBinder()?.dispatch({ type: 'CLOSE_OVERLAY' });
     if (opts.vgpRuntime?.getSnapshot().visible === true || !fsSupported) return;
     void Promise.resolve(doc.fullscreenElement ? doc.exitFullscreen?.() : stage?.requestFullscreen?.()).catch(() => {});
+  });
+  listen(doc.getElementById(PLAY_IDS.toolbarResync), 'click', () => {
+    if (disposed) return;
+    const sb = opts.getShellBinder();
+    sb?.dispatch({ type: 'CLOSE_OVERLAY' });
+    const role = sb?.getState().role;
+    if (role === 'spectator') return;
+    const resyncEl = doc.getElementById(PLAY_IDS.optResync);
+    const resyncOff = resyncEl !== null && 'value' in resyncEl && resyncEl.value === 'off';
+    if (role === 'host' && resyncOff) {
+      opts.notices.showToast('Resync is turned off for this match', 'warn', 'resync');
+      return;
+    }
+    if (role !== 'host') {
+      const elapsed = nowMs() - lastGuestResyncMs;
+      if (elapsed < GUEST_RESYNC_COOLDOWN_MS) {
+        const waitSec = Math.ceil((GUEST_RESYNC_COOLDOWN_MS - elapsed) / 1000);
+        opts.notices.showToast(`Please wait ${waitSec}s before requesting another resync`, 'warn', 'resync');
+        return;
+      }
+    }
+    if (opts.onManualResync?.()) {
+      if (role !== 'host') {
+        lastGuestResyncMs = nowMs();
+        opts.notices.showToast('Resync requested…', 'info', 'resync');
+      }
+    }
   });
   listen(typeof doc.addEventListener === 'function' ? doc : null, 'fullscreenchange', () => !disposed && syncFsBtn());
   if (opts.vgpRuntime) detach.push(opts.vgpRuntime.onChange((snap) => !disposed && syncFsBtn(snap)));
@@ -141,9 +171,11 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
       if (disposed) return;
       lastView = view;
       const reloadEl = doc.getElementById(PLAY_IDS.hostReloadNotice);
-      if (view.state === 'playing')
+      if (view.state === 'playing') {
+        if (view.attemptId !== prevAttempt) lastGuestResyncMs = Number.NEGATIVE_INFINITY;
         void [([prevAttempt, localEnd] = [view.attemptId, false]), setShown(reloadEl, false)];
-      else if (view.state === 'lobby') {
+      } else if (view.state === 'lobby') {
+        lastGuestResyncMs = Number.NEGATIVE_INFINITY;
         clearHostWait();
         if (prevAttempt > 0 && !localEnd && !opts.isLeaving?.()) {
           if (reloadEl) reloadEl.textContent = 'Match ended — you can start a rematch from this room.';

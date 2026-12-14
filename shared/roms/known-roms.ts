@@ -41,8 +41,7 @@ const VERIFIED_SSB64_TELEMETRY: TelemetryAddressMap = {
 
 /**
  * Verified ROM SHA-256 registry (D6, D14).
- * Unknown ROMs and unverified ROM builds (such as Smash Remix 2.0.0) run normally
- * with RAM telemetry marked unavailable (`telemetry: null`).
+ * Unknown ROMs run normally with RAM telemetry marked unavailable (`telemetry: null`).
  */
 export const KNOWN_ROMS: readonly KnownRomEntry[] = [
   {
@@ -59,7 +58,7 @@ export const KNOWN_ROMS: readonly KnownRomEntry[] = [
     gameId: 'smash-remix',
     region: 'US',
     format: 'z64',
-    telemetry: null,
+    telemetry: VERIFIED_SSB64_TELEMETRY,
   },
   {
     sha256: '7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403',
