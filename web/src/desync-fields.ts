@@ -11,11 +11,9 @@
  *     nothing else is compared for the frame: every other field would differ
  *     for the same reason.
  *   - Otherwise each differing field is flagged if it means something in the
- *     scene of that frame (stocks only in a battle, cursors only on the character
- *     select screen) and it was not flagged in the last `dedupWindow` frames.
- *
- * Verified with LemmaScript (Dafny backend; see LemmaScript-files.txt): a
- * field is never flagged while its two hashes are equal.
+ *     scene of that frame (stocks/battle headers/physics only in a battle,
+ *     cursors/selections only on CSS, character_id/rng on CSS/SSS/battle,
+ *     ft_buffer excluded) and it was not flagged in the last `dedupWindow` frames.
  */
 
 /** The number of fields in a digest (`KN_FIELD_COUNT`). */
@@ -51,12 +49,22 @@ export function fieldName(fid: number): string {
 
 /**
  * Whether a difference in this field means anything in the current scene.
- * Stocks and the battle-only fields (18-20) hold leftovers outside a battle,
- * and the character-select fields (8-15) outside that screen.
+ * Stocks and the battle-only fields (18-19) hold leftovers outside a battle,
+ * `ft_buffer` (20) contains unhashed/pointer-adjacent noise and is excluded,
+ * character-select fields (8-15) only apply on CSS, and character_id (4-7)
+ * plus rng (16) only apply during CSS, stage select, or battle.
  */
-export function fieldEligibleInPhase(fid: number, phase: number, battleScene: number, cssScene: number): boolean {
-  if (fid <= 3 || fid === 18 || fid === 19 || fid === 20) return phase === battleScene;
+export function fieldEligibleInPhase(
+  fid: number,
+  phase: number,
+  battleScene: number,
+  cssScene: number,
+  stageScene: number,
+): boolean {
+  if (fid === 20) return false;
+  if (fid <= 3 || fid === 18 || fid === 19) return phase === battleScene;
   if (8 <= fid && fid <= 15) return phase === cssScene;
+  if ((4 <= fid && fid <= 7) || fid === 16) return phase === cssScene || phase === stageScene || phase === battleScene;
   return true;
 }
 
@@ -69,8 +77,9 @@ export function fieldEligibleInPhase(fid: number, phase: number, battleScene: nu
  *                      the peers disagree on the match phase)
  * @param lastFlagged   the frame each field was last flagged on, -1 if never
  * @param dedupWindow   frames a flagged field stays quiet for
- * @param battleScene, cssScene   the game's own scene numbers for a match
- *                      and for character select (web/src/address-maps.ts)
+ * @param battleScene, cssScene, stageScene   the game's own scene numbers for
+ *                      a match, character select, and stage select
+ *                      (web/src/address-maps.ts)
  */
 export function fieldsToFlag(
   ha: number[],
@@ -81,6 +90,7 @@ export function fieldsToFlag(
   dedupWindow: number,
   battleScene: number,
   cssScene: number,
+  stageScene: number,
 ): number[] {
   if (ha[17] !== hb[17]) return [17];
   const flagged: number[] = [];
@@ -89,8 +99,8 @@ export function fieldsToFlag(
     if (
       fid !== 17 &&
       ha[fid] !== hb[fid] &&
-      fieldEligibleInPhase(fid, phase, battleScene, cssScene) &&
-      frame - lastFlagged[fid]! >= dedupWindow
+      fieldEligibleInPhase(fid, phase, battleScene, cssScene, stageScene) &&
+      (lastFlagged[fid]! < 0 || frame - lastFlagged[fid]! >= dedupWindow)
     ) {
       flagged.push(fid);
     }

@@ -59,15 +59,12 @@ _ANY_TAGS = frozenset(
 # (RB-INVARIANT-FIXUP).
 _ANY_PREFIXES = ("FATAL", "RB-INVARIANT-")
 # The field desync detector (web/src/page/desync-detector.ts) logs
-# `KNDesync suspect frame=... field=... slot=... trigger=flag ...` when the
-# peers' per-field hashes differ for a confirmed frame. It only compares
-# frames a confirm window behind the newest, past the rollback window, so a
-# suspect is a real split, not a stale prediction a rollback would correct.
-# It flags as KNDESYNC-SUSPECT. Mode B's heartbeat logs the same line with
-# `trigger=heartbeat` on healthy matches; that one, and every other
-# `KNDesync ...` line (init, confirm window, capture, disabled, ...), is not a
-# signal.
-_KNDESYNC_SUSPECT = "KNDESYNC-SUSPECT"
+# `KNDesync confirmed frame=... field=... slot=... trigger=confirmed ...` after
+# K_confirm consecutive confirmed digests disagree on an eligible deterministic
+# field. It flags as KNDESYNC-CONFIRMED. Single-frame `KNDesync suspect` lines
+# and every other `KNDesync ...` line (init, confirm window, disabled, ...) are
+# not retention-flagging signals.
+_KNDESYNC_CONFIRMED = "KNDESYNC-CONFIRMED"
 # Out-of-range inputs from one peer this many times in a match is a storm.
 _INPUT_OOR_STORM = 20
 
@@ -95,9 +92,9 @@ def classify_entries(entries: Iterable[dict]) -> list[dict]:
             signal = "RB-CHECK-MISMATCH"
         elif tag == "KNDesync":
             words = msg.removeprefix("[C] ").split()
-            if len(words) < 2 or words[1] != "suspect" or "trigger=flag" not in words:
+            if len(words) < 2 or words[1] != "confirmed":
                 continue
-            signal = _KNDESYNC_SUSPECT
+            signal = _KNDESYNC_CONFIRMED
         elif tag in _ANY_TAGS or tag.startswith(_ANY_PREFIXES):
             signal = tag
         else:

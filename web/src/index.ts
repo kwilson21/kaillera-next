@@ -28,7 +28,6 @@ import {
   rosterScheduled,
 } from './controller-mask.ts';
 import { demo } from './demo/index.ts';
-import { captureFrame } from './desync-capture.ts';
 import { digestFrame } from './desync-confirm.ts';
 import { decodeDesyncDigest } from './desync-digest.ts';
 import { fieldsToFlag } from './desync-fields.ts';
@@ -332,7 +331,6 @@ export const KNCore = {
   bootTimedOut,
   classifyRunnerStep,
   addressMapFor,
-  captureFrame,
   /** A host state from before this guest's frame: apply, catch up or refuse it, and what then (catch-up.ts, proved). */
   catchUp: { catchUpStep, tooOldStep },
   /**
