@@ -181,6 +181,21 @@ interface WorkletNodeOptions {
   processorOptions: { sampleRate: number };
 }
 
+/** A GainNode's AudioParam, enough for fade curves. */
+export interface GainParamLike {
+  value: number;
+  cancelScheduledValues(cancelTime: number): void;
+  setValueAtTime(value: number, startTime: number): void;
+  setValueCurveAtTime(values: Float32Array, startTime: number, duration: number): void;
+}
+
+/** A GainNode created by AudioContext.createGain(). */
+export interface GainNodeLike extends AudioSink {
+  readonly gain: GainParamLike;
+  connect(destination: AudioSink): void;
+  disconnect(): void;
+}
+
 /** The part of an AudioContext the pipeline uses. */
 export interface AudioCtx {
   readonly state: string;
@@ -193,6 +208,7 @@ export interface AudioCtx {
   close(): Promise<void>;
   createMediaStreamDestination(): AudioStreamDestination;
   createScriptProcessor(bufferSize: number, inputChannels: number, outputChannels: number): ScriptNode;
+  createGain?: (() => GainNodeLike) | undefined;
 }
 
 /** The emulator core's audio capture, as far as the pipeline reads it. */
@@ -268,6 +284,8 @@ export interface AudioPipeline<C extends AudioCtx> {
   readonly init: (callbacks: AudioCallbacks) => Promise<void>;
   readonly feed: () => void;
   readonly ensureRunning: (reason?: string) => boolean;
+  readonly fadeOut: (durationMs?: number) => number;
+  readonly fadeIn: (durationMs?: number) => number;
   readonly cleanup: (keepForReturn?: boolean) => void;
   readonly destNode: AudioStreamDestination | null;
   readonly ready: boolean;
@@ -288,9 +306,42 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
   let audioCtx: C | null = null;
   let audioWorklet: WorkletNode | null = null;
   let audioDestNode: AudioStreamDestination | null = null;
+  let gainNode: GainNodeLike | null = null;
+  let fadeOutCurve: Float32Array | null = null;
+  let fadeInCurve: Float32Array | null = null;
+  let fadeOutEndsAt = 0;
   let audioPtr = 0;
   let audioRate = 0;
   let audioReady = false;
+
+  const ensureGainNode = (ctx: C): GainNodeLike | null => {
+    if (gainNode && gainNode.context === ctx) return gainNode;
+    if (gainNode) {
+      try {
+        gainNode.disconnect();
+      } catch {
+        /* ignore disconnect error on stale node */
+      }
+      gainNode = null;
+    }
+    if (typeof ctx.createGain !== 'function') return null;
+    const node = ctx.createGain();
+    node.gain.value = 1;
+    const samples = 64;
+    const outCurve = new Float32Array(samples);
+    const inCurve = new Float32Array(samples);
+    for (let i = 0; i < samples; i++) {
+      const t = i / (samples - 1);
+      const w = 0.5 * (1 + Math.cos(Math.PI * t));
+      outCurve[i] = w;
+      inCurve[i] = 1 - w;
+    }
+    fadeOutCurve = outCurve;
+    fadeInCurve = inCurve;
+    fadeOutEndsAt = 0;
+    gainNode = node;
+    return node;
+  };
 
   // Feed diagnostics
   let audioFeedCount = 0;
@@ -569,12 +620,21 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
             processorOptions: { sampleRate: audioRate },
           });
 
-          if (getSlot() === 0) {
-            audioDestNode = audioCtx.createMediaStreamDestination();
-            audioWorklet.connect(audioDestNode);
+          const gNode = ensureGainNode(audioCtx);
+          if (gNode) {
+            audioWorklet.connect(gNode);
+            if (getSlot() === 0) {
+              audioDestNode = audioCtx.createMediaStreamDestination();
+              gNode.connect(audioDestNode);
+            }
+            gNode.connect(audioCtx.destination);
+          } else {
+            if (getSlot() === 0) {
+              audioDestNode = audioCtx.createMediaStreamDestination();
+              audioWorklet.connect(audioDestNode);
+            }
+            audioWorklet.connect(audioCtx.destination);
           }
-
-          audioWorklet.connect(audioCtx.destination);
           audioWorklet.onprocessorerror = (e) => {
             const msg = e?.message || 'AudioWorklet processor error';
             log(`AudioWorklet processor error: ${msg}`);
@@ -607,19 +667,38 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
           const outR = e.outputBuffer.getChannelData(1);
           pullRing(host, outL, outR);
         };
-        if (getSlot() === 0) {
-          audioDestNode = audioCtx.createMediaStreamDestination();
-          spNode.connect(audioDestNode);
-        }
-        const gestureDest = host._kn_gestureAudioDest;
-        if (gestureDest && gestureDest.context === audioCtx) {
-          spNode.connect(gestureDest);
-          log(`audio using ScriptProcessorNode fallback via <audio> element (ring=${ringSize})`);
+        const gNode = ensureGainNode(audioCtx);
+        if (gNode) {
+          spNode.connect(gNode);
+          if (getSlot() === 0) {
+            audioDestNode = audioCtx.createMediaStreamDestination();
+            gNode.connect(audioDestNode);
+          }
+          const gestureDest = host._kn_gestureAudioDest;
+          if (gestureDest && gestureDest.context === audioCtx) {
+            gNode.connect(gestureDest);
+            log(`audio using ScriptProcessorNode fallback via <audio> element (ring=${ringSize})`);
+          } else {
+            if (gestureDest)
+              log('gesture audio destination belongs to a different AudioContext; using direct destination');
+            gNode.connect(audioCtx.destination);
+            log(`audio using ScriptProcessorNode fallback (ring=${ringSize})`);
+          }
         } else {
-          if (gestureDest)
-            log('gesture audio destination belongs to a different AudioContext; using direct destination');
-          spNode.connect(audioCtx.destination);
-          log(`audio using ScriptProcessorNode fallback (ring=${ringSize})`);
+          if (getSlot() === 0) {
+            audioDestNode = audioCtx.createMediaStreamDestination();
+            spNode.connect(audioDestNode);
+          }
+          const gestureDest = host._kn_gestureAudioDest;
+          if (gestureDest && gestureDest.context === audioCtx) {
+            spNode.connect(gestureDest);
+            log(`audio using ScriptProcessorNode fallback via <audio> element (ring=${ringSize})`);
+          } else {
+            if (gestureDest)
+              log('gesture audio destination belongs to a different AudioContext; using direct destination');
+            spNode.connect(audioCtx.destination);
+            log(`audio using ScriptProcessorNode fallback (ring=${ringSize})`);
+          }
         }
         host._kn_scriptProcessor = spNode;
       }
@@ -750,6 +829,42 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
     }
   }
 
+  function fadeOut(durationMs = 30): number {
+    if (!audioCtx || !gainNode || !fadeOutCurve || !(durationMs > 0)) return 0;
+    const now = audioCtx.currentTime;
+    const durSec = durationMs / 1000;
+    try {
+      gainNode.gain.cancelScheduledValues(now);
+      gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+      gainNode.gain.setValueCurveAtTime(fadeOutCurve, now, durSec);
+      fadeOutEndsAt = now + durSec;
+      return durationMs;
+    } catch {
+      return 0;
+    }
+  }
+
+  function fadeIn(durationMs = 30): number {
+    if (!audioCtx || !gainNode || !fadeInCurve || !(durationMs > 0)) return 0;
+    const now = audioCtx.currentTime;
+    const durSec = durationMs / 1000;
+    const startAt = fadeOutEndsAt > now ? fadeOutEndsAt + 0.001 : now;
+    try {
+      if (startAt > now) {
+        gainNode.gain.cancelScheduledValues(startAt);
+        gainNode.gain.setValueCurveAtTime(fadeInCurve, startAt, durSec);
+      } else {
+        gainNode.gain.cancelScheduledValues(now);
+        gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+        gainNode.gain.setValueCurveAtTime(fadeInCurve, now, durSec);
+        fadeOutEndsAt = 0;
+      }
+      return durationMs;
+    } catch {
+      return 0;
+    }
+  }
+
   function cleanup(keepForReturn = false): void {
     // The gesture-resume listeners normally self-detach on first user
     // interaction. If cleanup runs first (game ends before any gesture),
@@ -763,6 +878,13 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
       host._kn_scriptProcessor.disconnect();
       host._kn_scriptProcessor = null;
     }
+    if (gainNode) {
+      gainNode.disconnect();
+      gainNode = null;
+    }
+    fadeOutCurve = null;
+    fadeInCurve = null;
+    fadeOutEndsAt = 0;
     if (host._kn_audioEl) {
       host._kn_audioEl.pause();
       host._kn_audioEl.srcObject = null;
@@ -814,6 +936,8 @@ export const startAudio = <C extends AudioCtx>(host: AudioHost<C>): AudioPipelin
     init,
     feed,
     ensureRunning,
+    fadeOut,
+    fadeIn,
     cleanup,
     get destNode() {
       return audioDestNode;

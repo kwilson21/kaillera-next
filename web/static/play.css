@@ -862,6 +862,20 @@ button:hover {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.95);
 }
+#info-desync-badge {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(217, 72, 15, 0.9);
+  color: #fff;
+  font-size: 10px;
+  font-weight: bold;
+  line-height: 1.3;
+}
+#info-desync-badge.hidden {
+  display: none;
+}
 #info-peers {
   font-size: 10px;
   color: rgba(255, 255, 255, 0.55);

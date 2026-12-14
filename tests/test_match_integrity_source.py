@@ -125,7 +125,9 @@ def test_live_routes_keep_the_latch_separate_from_handoff_and_local_cleanup():
     push = _slice(runtime, "  const pushSyncState =", "  const _syncTargetsFor =")
     assert push.index("_admitReconnectNativeCapture") < push.index("mod._kn_sync_read(")
     assert push.index("mod._kn_sync_read(") < push.index("options.reconnectDebt.historyProven = true")
-    assert push.index("options.reconnectDebt.historyProven = true") < push.index("await compressAndEncode(toCompress)")
+    assert push.index("options.reconnectDebt.historyProven = true") < push.index(
+        "await compressAndEncode(currentState.slice())"
+    )
     stop = _slice(runtime, "  const stopSync =", "  const _dispatchScheduledSyncs")
     assert "_unverifiedHostMatch = null" not in stop
     event = _slice(play, "  const onGameEnded =", "    _endGameRequest?.cancel();")
@@ -152,7 +154,7 @@ def test_authoritative_old_end_cannot_end_the_selected_current_match():
     const guardHostNavigation=active=>events.push(active);
     const showToast=()=>{}, hibernateEmulator=()=>{}, document={getElementById:()=>null};
     const dismissGameLoading=()=>{}, hideToolbar=()=>{}, _clearLateJoinRomPrompt=()=>{}, showOverlay=()=>{};
-    const lastUsersData=null, resetRomTransfer=()=>{}, cleanupPreGameConnections=()=>{};
+    const lastUsersData=null, resetRomTransfer=()=>{}, cleanupPreGameConnections=()=>{}, resetDesyncUiState=()=>{};
     """
     actions = """
     const snapshot = () => ({

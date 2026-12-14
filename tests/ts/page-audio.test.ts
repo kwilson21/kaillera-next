@@ -865,7 +865,17 @@ test('every scenario reaches all audio pipeline paths without errors', async () 
 test('the audio API exposes expected properties and initial state', () => {
   const setup = randomSetup(mulberry(7));
   const newApi = startNew(page(setup).host);
-  assert.deepEqual(Object.keys(newApi), ['init', 'feed', 'ensureRunning', 'cleanup', 'destNode', 'ready', 'ctx']);
+  assert.deepEqual(Object.keys(newApi), [
+    'init',
+    'feed',
+    'ensureRunning',
+    'fadeOut',
+    'fadeIn',
+    'cleanup',
+    'destNode',
+    'ready',
+    'ctx',
+  ]);
   assert.equal(Object.isFrozen(newApi), false);
   assert.equal(Object.isExtensible(newApi), true);
   assert.deepEqual([newApi.ready, newApi.ctx, newApi.destNode], [false, null, null]);
@@ -971,4 +981,142 @@ test('a real window satisfies the host the pipeline asks for', () => {
   const accepts = (host: AudioHost<AudioContext>): AudioHost<AudioContext> => host;
   const check = (win: Window & typeof globalThis & AudioGlobals<AudioContext>): AudioHost<AudioContext> => accepts(win);
   assert.equal(typeof check, 'function');
+});
+
+test('GainNode fadeOut and fadeIn schedule half-cosine curves across worklet and ScriptProcessor paths', async () => {
+  interface GainCall {
+    op: 'cancel' | 'set' | 'curve';
+    t: number;
+    val?: number;
+    dur?: number;
+    first?: number;
+    last?: number;
+  }
+  const makeGainHarness = (opts: { worklet: boolean; slot: number; gestureSameCtx?: boolean }) => {
+    const p = page({
+      slot: opts.slot,
+      rate: 33600,
+      worklet: opts.worklet,
+      startsRunning: true,
+      toast: true,
+      dump: 'absent',
+      al: 'absent',
+      sdl: false,
+      emulatorAudio: false,
+      missingExport: false,
+    });
+    const gainCalls: GainCall[] = [];
+    const gainConnects: string[] = [];
+    let gainDisconnected = false;
+    class GainCtx extends p.Ctx {
+      createGain() {
+        return {
+          context: this,
+          gain: {
+            value: 0,
+            cancelScheduledValues(cancelTime: number) {
+              gainCalls.push({ op: 'cancel', t: cancelTime });
+            },
+            setValueAtTime(value: number, startTime: number) {
+              gainCalls.push({ op: 'set', t: startTime, val: value });
+            },
+            setValueCurveAtTime(values: Float32Array, startTime: number, duration: number) {
+              gainCalls.push({
+                op: 'curve',
+                t: startTime,
+                dur: duration,
+                first: values[0] ?? Number.NaN,
+                last: values[values.length - 1] ?? Number.NaN,
+              });
+            },
+          },
+          connect(dest: AudioSink) {
+            gainConnects.push(p.nameOf(dest));
+          },
+          disconnect() {
+            gainDisconnected = true;
+          },
+        };
+      }
+    }
+    const hostWithGain: Host = {
+      ...p.host,
+      AudioContext: GainCtx,
+    };
+    if (opts.gestureSameCtx !== undefined) {
+      const pre = new GainCtx({ sampleRate: 33600, latencyHint: 'interactive' });
+      pre.state = 'running';
+      hostWithGain._kn_preloadedAudioCtx = pre;
+      const destCtx = opts.gestureSameCtx ? pre : new GainCtx({ sampleRate: 33600, latencyHint: 'interactive' });
+      hostWithGain._kn_gestureAudioDest = destCtx.createMediaStreamDestination();
+    }
+    return { p, host: hostWithGain, gainCalls, gainConnects, isGainDisconnected: () => gainDisconnected };
+  };
+
+  const w = makeGainHarness({ worklet: true, slot: 0 });
+  const apiW = startNew(w.host);
+  await apiW.init(w.p.callbacks(''));
+  assert.ok(w.gainConnects.some((d) => d.startsWith('streamDest')));
+  assert.ok(w.gainConnects.some((d) => d.startsWith('speakers')));
+
+  w.p.ctxs[0]!.currentTime = 1.5;
+  assert.equal(apiW.fadeOut(30), 30);
+  // Synchronous fadeIn on the exact same tick starts at fadeOutEndsAt + 0.001 (1.531).
+  assert.equal(apiW.fadeIn(30), 30);
+  assert.equal(w.gainCalls.length, 5);
+  assert.deepEqual(w.gainCalls[0], { op: 'cancel', t: 1.5 });
+  assert.deepEqual(w.gainCalls[1], { op: 'set', t: 1.5, val: 1 });
+  assert.equal(w.gainCalls[2]?.op, 'curve');
+  assert.equal(w.gainCalls[2]?.t, 1.5);
+  assert.equal(w.gainCalls[2]?.dur, 0.03);
+  assert.ok(Math.abs((w.gainCalls[2]?.first ?? -1) - 1) < 1e-6);
+  assert.ok(Math.abs((w.gainCalls[2]?.last ?? -1) - 0) < 1e-6);
+  assert.equal(w.gainCalls[3]?.op, 'cancel');
+  assert.ok(Math.abs((w.gainCalls[3]?.t ?? 0) - 1.531) < 1e-9);
+  assert.equal(w.gainCalls[4]?.op, 'curve');
+  assert.ok(Math.abs((w.gainCalls[4]?.t ?? 0) - 1.531) < 1e-9);
+  assert.equal(w.gainCalls[4]?.dur, 0.03);
+  assert.ok(Math.abs((w.gainCalls[4]?.first ?? -1) - 0) < 1e-6);
+  assert.ok(Math.abs((w.gainCalls[4]?.last ?? -1) - 1) < 1e-6);
+
+  w.gainCalls.length = 0;
+  w.p.ctxs[0]!.currentTime = 2.0;
+  assert.equal(apiW.fadeIn(30), 30);
+  assert.deepEqual(
+    w.gainCalls.map((c) => [c.op, c.t]),
+    [
+      ['cancel', 2.0],
+      ['set', 2.0],
+      ['curve', 2.0],
+    ],
+  );
+
+  w.p.world.samples = 560;
+  writePcm(w.p, 560, 7);
+  apiW.feed();
+  const feedAllocs: string[] = [];
+  allocations = feedAllocs;
+  try {
+    apiW.feed();
+  } finally {
+    allocations = null;
+  }
+  assert.deepEqual(feedAllocs, ['alloc Int16Array 1120', 'alloc Int16Array 1120']);
+
+  apiW.cleanup();
+  assert.equal(w.isGainDisconnected(), true);
+  assert.equal(apiW.fadeOut(30), 0);
+  assert.equal(apiW.fadeIn(30), 0);
+
+  const spGesture = makeGainHarness({ worklet: false, slot: 1, gestureSameCtx: true });
+  const apiSpG = startNew(spGesture.host);
+  await apiSpG.init(spGesture.p.callbacks(''));
+  assert.deepEqual(spGesture.gainConnects, [spGesture.p.nameOf(spGesture.host._kn_gestureAudioDest!)]);
+  apiSpG.cleanup();
+
+  const spOther = makeGainHarness({ worklet: false, slot: 1, gestureSameCtx: false });
+  const apiSpO = startNew(spOther.host);
+  await apiSpO.init(spOther.p.callbacks(''));
+  assert.ok(spOther.gainConnects.some((d) => d.startsWith('speakers')));
+  apiSpO.cleanup();
 });

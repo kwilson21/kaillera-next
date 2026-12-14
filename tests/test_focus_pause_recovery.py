@@ -298,7 +298,10 @@ def test_sync_state_chunk_timeout_falls_back_to_socket_resync():
 
     assert "const SYNC_CHUNK_TIMEOUT_MS = 3000" in source
     assert "sync chunks timeout:" in source
-    assert "_requestSocketFullResync('sync-chunk-timeout')" in source
+    assert (
+        "_requestSocketFullResync(\n                _resyncRequestIsManual ? 'manual-resync' : 'sync-chunk-timeout',"
+        in source
+    )
     assert "sync chunks progress:" in source
     assert "socket sync sent to slot=" in source
     assert "source=${source}" in source

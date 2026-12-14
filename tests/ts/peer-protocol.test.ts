@@ -18,6 +18,8 @@ test('the bare control words match', () => {
   }
   ok('lockstep', 'peer-resumed');
   ok('lockstep', 'sync-request-full');
+  ok('lockstep', 'sync-request-manual');
+  bad('sync-state', 'sync-request-manual');
   bad('lockstep', 'ready:1');
   bad('lockstep', 'Ready');
 });
@@ -107,6 +109,11 @@ test('the sync-state channel has its own headers', () => {
   ok('sync-state', 'sync-regions-start:900:4');
   // The request the state that follows answers.
   ok('sync-state', 'sync-answer-id:3');
+  ok('sync-state', 'sync-base-id:0:1');
+  ok('sync-state', 'sync-base-id:4:5');
+  bad('sync-state', 'sync-base-id:0');
+  bad('sync-state', 'sync-base-id:-1:1');
+  bad('lockstep', 'sync-base-id:0:1');
   ok('sync-state', 'sync-request-id:3');
   bad('sync-state', 'sync-answer-id:x');
   bad('sync-state', 'sync-start:900:23:yes:no');

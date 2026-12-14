@@ -47,6 +47,7 @@ const page = (slot: number): Page => {
     const _knownPlayers={a:{slot:0},b:{slot:1}},_peers={};
     const _isPeerPendingLateJoin=()=>false,_syncLog=()=>{},KNEvent=()=>{};
     let asks=0,_resyncRequestInFlight=false;
+    const _syncEnabled=true;
     const _clearSyncTarget=()=>{};
     const _sendResyncRequest=()=>{asks++},_beginResyncRequest=()=>{_resyncRequestInFlight=true;return 1};
     function _requestSocketFullResync(){asks++}

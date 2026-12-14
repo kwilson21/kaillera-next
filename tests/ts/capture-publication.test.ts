@@ -54,6 +54,7 @@ function room(realTransfer = false) {
     const _lateJoinHoldsFrame=()=>false;
     const _useCRollback=true, _hasKnSync=true, _isSpectator=false, _demoMode=false, _catchUpTo=-1;
     let RB_WORKER_COPROC=false;
+    const _guestSyncBases=new Map(); let _nextSyncBaseId=1, _matchHadConfirmedDesync=false;
     let remix=false, gameStatus=0, sceneCurr=16;
     const _isSmashRemix=()=>remix, _readGameStatus=()=>gameStatus, _readSceneCurr=()=>sceneCurr;
     ${fn('_readMenuPhase')}
@@ -121,7 +122,7 @@ function room(realTransfer = false) {
     const _syncTargetsFor=(sid)=>Object.entries(_peers).filter(([id])=>!sid||id===sid)
       .map(([id,peer])=>({sid:id,peer,epoch:_syncQueueEpoch,gen:_syncQueueGen[id]}));
     const _syncTargetCurrent=(t)=>t.epoch===_syncQueueEpoch && t.peer===_peers[t.sid] && t.gen===_syncQueueGen[t.sid];
-    const _sendSyncChunksTo=async (t,bytes,frame)=>{shipments.push({sid:t.sid,frame,bytes:[...bytes]}); return 'sent'};
+    const _sendSyncChunksTo=async (t,payload,frame)=>{const bytes=payload?.compressed??payload; shipments.push({sid:t.sid,frame,bytes:[...bytes]}); return 'sent'};
     `
     }
     const _onEscalationTransfer=(attempts,sid,sent,frame)=>outcomes.push([attempts.length,sid,sent,frame]);
@@ -210,6 +211,7 @@ test('ordinary state snapshots keep the frame and old recipient identity across 
       [
         ['healthy', 'sync-answer-id:72'],
         ['healthy', 'sync-recovery-id:0'],
+        ['healthy', 'sync-base-id:0:1'],
         ['healthy', 'sync-start:1076:1:1:0'],
         ['healthy', [52, 99]],
       ],
