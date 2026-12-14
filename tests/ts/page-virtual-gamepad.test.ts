@@ -10,6 +10,7 @@ import {
   cornerRadius,
   pointNearButton,
   pointOnButton,
+  roundedRectDistance,
   slideChange,
   SLOP_PX,
 } from '../../web/src/page/virtual-gamepad/buttons.ts';
@@ -20,7 +21,7 @@ import {
   startVirtualGamepad,
   type VirtualGamepad,
 } from '../../web/src/page/virtual-gamepad/gamepad.ts';
-import { OVERLAY_ID } from '../../web/src/page/virtual-gamepad/markup.ts';
+import { OVERLAY_BODY_HTML, OVERLAY_CSS, OVERLAY_ID, STYLE_ID } from '../../web/src/page/virtual-gamepad/markup.ts';
 import {
   type Box,
   DEADZONE,
@@ -278,6 +279,7 @@ interface PageView {
 /** A page with a body, a #game element, a screen size, and `KNState.touchInput`. */
 class FakePage {
   layout: Layout;
+  readonly head: FakeElement | null;
   readonly body: FakeElement;
   readonly game: FakeElement;
   readonly logs: string[] = [];
@@ -287,21 +289,27 @@ class FakePage {
   KNState: { touchInput?: TouchValues } | undefined = { touchInput: {} };
   VirtualGamepad?: VirtualGamepad;
 
-  constructor(layout: Layout) {
+  constructor(layout: Layout, options?: { readonly withHead?: boolean }) {
     this.layout = layout;
+    this.head = options?.withHead ? new FakeElement(this, 'head') : null;
     this.body = new FakeElement(this, 'body');
     this.game = new FakeElement(this, 'div');
     this.game.id = 'game';
     this.body.appendChild(this.game);
     this.document = {
+      ...(this.head ? { head: this.head } : {}),
       body: this.body,
       createElement: (tag) => new FakeElement(this, tag),
-      getElementById: (id) => this.body.descendants().find((el) => el.id === id) ?? null,
+      getElementById: (id) =>
+        this.head?.descendants().find((el) => el.id === id) ??
+        this.body.descendants().find((el) => el.id === id) ??
+        null,
       elementFromPoint: (x, y) => this.elementAt(x, y),
     };
   }
 
   readonly document: {
+    readonly head?: FakeElement;
     readonly body: FakeElement;
     readonly createElement: (tag: string) => FakeElement;
     readonly getElementById: (id: string) => FakeElement | null;
@@ -390,7 +398,7 @@ class FakePage {
   }
 }
 
-const newPage = (layout: Layout): FakePage => new FakePage(layout);
+const newPage = (layout: Layout, options?: { readonly withHead?: boolean }): FakePage => new FakePage(layout, options);
 
 test('the stick: dead zone, curve, clamp and rounding', () => {
   const origin = { x: 200, y: 300 };
@@ -489,10 +497,19 @@ test('the buttons: indices, places and the outline a touch is tested against', (
   assert.equal(pointOnButton(round, 50, 165, 130), false);
   assert.equal(pointNearButton(round, 50, 165, 130, SLOP_PX), true, 'within the slop of its edge');
   const square = boxFrom({ left: 100, top: 100, width: 60, height: 30 });
-  assert.equal(pointOnButton(square, 8, 102, 102), true, 'the corner of a square button is on it');
+  assert.equal(pointOnButton(square, 0, 102, 102), true, 'the corner of a sharp square button is on it');
+  assert.equal(pointOnButton(square, 8, 102, 102), false, 'rounded 8px corner excludes (102, 102)');
+  assert.equal(pointOnButton(square, 8, 103, 103), true, 'point inside 8px rounded corner is on it');
   assert.equal(pointOnButton(square, 8, 99, 102), false);
-  assert.equal(pointNearButton(square, 8, 92, 138, SLOP_PX), true);
-  assert.equal(pointNearButton(square, 8, 91, 138, SLOP_PX), false);
+  assert.equal(pointNearButton(square, 8, 95, 131, SLOP_PX), true);
+  assert.equal(pointNearButton(square, 8, 94, 134, SLOP_PX), false);
+  // Clamped radii: negative and huge radii behave safely; wide pills (Start) keep full width.
+  assert.equal(pointOnButton(square, -4, 100, 100), true);
+  assert.equal(pointOnButton(square, 100, 115, 100), true, 'pill flat top edge is hit');
+  assert.equal(pointOnButton(square, 100, 102, 102), false, 'pill rounded cap excludes corner');
+  const pill = boxFrom({ left: 100, top: 100, width: 80, height: 28 });
+  assert.equal(pointOnButton(pill, 14, 116, 102), true, 'Start pill top-left interior is hit (not clipped to ellipse)');
+  assert.equal(roundedRectDistance(pill, 14, 140, 100 - 4), 4);
   assert.equal(pointOnButton(NO_BOX, 50, 0, 0), false, 'the hidden copy is never hit');
   assert.equal(pointNearButton(NO_BOX, 50, 0, 0, SLOP_PX), false);
 });
@@ -726,4 +743,99 @@ test('M16: releasing one finger does not clear a button still held by another fi
   host.touch('touchend', [{ identifier: 11, ...b }]);
   assert.equal(values[1], 0);
   pad.destroy();
+});
+
+test('document.head mounts <style id="vgp-styles"> once; taps use cached buttons and skip redundant setVisible', () => {
+  const layout = LAYOUTS[0] ?? assert.fail('no layouts');
+  const host = newPage(layout, { withHead: true });
+  const pad = startVirtualGamepad(host);
+  pad.init();
+
+  const overlay = host.overlay() ?? assert.fail('overlay missing');
+  assert.equal(overlay.markup, OVERLAY_BODY_HTML, 'no <style> inside #virtual-gamepad when head exists');
+  const styleEl = host.document.getElementById(STYLE_ID);
+  assert.ok(styleEl, '<style id="vgp-styles"> mounted in document.head');
+  assert.equal(styleEl.textContent, OVERLAY_CSS);
+  assert.equal(host.head?.children.filter((el) => el.id === STYLE_ID).length, 1);
+
+  // Destroy + re-init must not duplicate <style id="vgp-styles">.
+  pad.destroy();
+  pad.init();
+  assert.equal(host.head?.children.filter((el) => el.id === STYLE_ID).length, 1);
+
+  // Spy on querySelectorAll and classList.toggle during taps: zero active-button DOM queries, toggle only on transition.
+  const overlay2 = host.overlay() ?? assert.fail('overlay missing after re-init');
+  let activeQueryCalls = 0;
+  const origQueryAll = overlay2.querySelectorAll.bind(overlay2);
+  overlay2.querySelectorAll = (sel: string) => {
+    if (sel.includes('data-idx')) activeQueryCalls++;
+    return origQueryAll(sel);
+  };
+  const aBtn = origQueryAll('.vgp-a').find((el) => host.boxOf(el).width > 0) ?? assert.fail('missing A');
+  const aBox = host.boxOf(aBtn);
+  let toggleCalls = 0;
+  const origToggle = aBtn.classList.toggle.bind(aBtn.classList);
+  aBtn.classList.toggle = (name: string, force: boolean) => {
+    toggleCalls++;
+    return origToggle(name, force);
+  };
+
+  host.touch('touchstart', [
+    { identifier: 1, clientX: aBox.left + aBox.width / 2, clientY: aBox.top + aBox.height / 2 },
+  ]);
+  host.touch('touchstart', [
+    { identifier: 2, clientX: aBox.left + aBox.width / 2, clientY: aBox.top + aBox.height / 2 },
+  ]);
+  assert.equal(activeQueryCalls, 0, 'button taps never run querySelectorAll for data-idx');
+  assert.equal(toggleCalls, 1, 'second finger on active button does not re-toggle classList');
+  host.touch('touchend', [{ identifier: 1, clientX: 0, clientY: 0 }]);
+  assert.equal(toggleCalls, 1, 'A stays active while second finger holds it');
+  host.touch('touchend', [{ identifier: 2, clientX: 0, clientY: 0 }]);
+  assert.equal(toggleCalls, 2, 'A dims once last finger lifts');
+
+  // setVisible skips redundant DOM writes when unchanged or destroyed.
+  let marginWrites = 0;
+  let curMargin = host.game.style.margin;
+  Object.defineProperty(host.game.style, 'margin', {
+    get: () => curMargin,
+    set: (v: string) => {
+      marginWrites++;
+      curMargin = v;
+    },
+    configurable: true,
+  });
+  pad.setVisible(true);
+  assert.equal(marginWrites, 0);
+  pad.setVisible(false);
+  assert.equal(marginWrites, 1);
+  pad.setVisible(false);
+  assert.equal(marginWrites, 1);
+  pad.destroy();
+  const writesBefore = marginWrites;
+  pad.setVisible(false);
+  pad.setVisible(true);
+  assert.equal(marginWrites, writesBefore, 'setVisible is a no-op when destroyed');
+});
+
+test('touchstart falls back to single nearest button within slop without double-pressing neighbors', () => {
+  const layout = LAYOUTS[0] ?? assert.fail('no layouts');
+  const host = newPage(layout, { withHead: true });
+  const pad = startVirtualGamepad(host);
+  pad.init();
+  const values = host.KNState?.touchInput ?? assert.fail('no touchInput');
+
+  const shownStart = host
+    .overlay()
+    ?.querySelectorAll('.vgp-start')
+    .find((el) => host.boxOf(el).width > 0);
+  const startBox = host.boxOf(shownStart ?? assert.fail('Start not shown'));
+  // 4px above Start's top edge: outside exact rect, inside SLOP_PX (8px).
+  host.touch('touchstart', [
+    { identifier: 10, clientX: startBox.left + startBox.width / 2, clientY: startBox.top - 4 },
+  ]);
+  assert.equal(values[3], 1, 'near-edge tap on Start registers on touchstart');
+  const pressedIndices = Object.entries(values).filter(([, v]) => v === 1);
+  assert.equal(pressedIndices.length, 1, 'single-nearest slop never presses two buttons');
+  host.touch('touchend', [{ identifier: 10, clientX: 0, clientY: 0 }]);
+  assert.equal(values[3], 0);
 });

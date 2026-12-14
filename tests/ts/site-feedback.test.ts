@@ -1385,6 +1385,25 @@ test('the pure pieces', () => {
   assert.match(formHtml(), /<button type="button" class="kn-feedback-cat" data-cat="bug">🐛 Bug Report<\/button>/);
 });
 
+test('feedback inserts above #toolbar-leave when #toolbar-end is outside #more-dropdown', () => {
+  const page = fakePage({ ...PLAY, endButton: false });
+  const toolbar = page.window.document.getElementById('toolbar');
+  const dropdown = page.window.document.getElementById('more-dropdown');
+  assert.ok(toolbar && dropdown);
+  const endOnBar = page.window.document.createElement('button');
+  endOnBar.setAttribute('id', 'toolbar-end');
+  toolbar.appendChild(endOnBar);
+  const leaveInMenu = page.window.document.createElement('button');
+  leaveInMenu.setAttribute('id', 'toolbar-leave');
+  dropdown.appendChild(leaveInMenu);
+  startNew(page);
+  const item = page.body.querySelector('.kn-feedback-toolbar-item');
+  assert.ok(item);
+  assert.equal(item.parentNode, dropdown);
+  assert.equal(dropdown.children.at(-1)?.attributes.get('id'), 'toolbar-leave');
+  assert.equal(dropdown.children.at(-2), item);
+});
+
 test('a real window is a host the feedback form accepts', () => {
   // The caller in web/static is plain script, so the compiler checks the fit here.
   const fits: typeof window extends FeedbackHost<HTMLElement> ? true : false = true;

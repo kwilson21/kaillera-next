@@ -42,7 +42,7 @@ STREAMING_GUEST_PAGE = """<!DOCTYPE html>
     <span id="toolbar-room">TEST1234</span>
     <span id="toolbar-status"></span>
     <div class="toolbar-spacer"></div>
-    <button id="toolbar-leave">Leave</button>
+    <button id="toolbar-end">End Game</button>
     <div id="more-wrapper">
       <button id="toolbar-more" class="toolbar-toggle" title="More options">&#x22EF;</button>
     </div>
@@ -161,8 +161,8 @@ class TestGamepadLayout:
             if not _check_no_overlap(page, btn_sel, '#toolbar'):
                 print(f"  OVERLAP: {btn_sel} overlaps #toolbar")
                 no_toolbar_overlap = False
-            if not _check_no_overlap(page, btn_sel, '#toolbar-leave'):
-                print(f"  OVERLAP: {btn_sel} overlaps #toolbar-leave")
+            if not _check_no_overlap(page, btn_sel, '#toolbar-end'):
+                print(f"  OVERLAP: {btn_sel} overlaps #toolbar-end")
                 no_leave_overlap = False
 
         # Check all critical buttons exist and are visible

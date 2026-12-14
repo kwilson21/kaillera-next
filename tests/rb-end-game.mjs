@@ -19,7 +19,6 @@ export async function checkHostEnd(pages, out) {
   // otherwise run normally; no lifecycle state is written by this harness.
   await Promise.all(pages.map((page) => page.evaluate(() => window.__test_socket.off('game-ended'))));
   const started = Date.now();
-  await pages[0].locator('#toolbar-more').click();
   await pages[0].locator('#toolbar-end').click();
   await Promise.all(
     pages.map(async (page) => {

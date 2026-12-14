@@ -170,7 +170,6 @@ def test_a_started_match_decodes_cleanly_peer_messages_included(browser, server_
         for page in (host, guest):
             page.wait_for_function("window.__peer.some((m) => m.kind.startsWith('dc lockstep '))", timeout=30000)
         host.wait_for_timeout(3000)
-        host.click("#toolbar-more")
         host.click("#toolbar-end")
         expect(guest.locator("#overlay")).to_be_visible(timeout=10000)
         # The guest's lobby can be back before the host has had its own copy.
@@ -260,7 +259,6 @@ def test_a_peer_string_off_its_schema_is_dropped_by_the_engine(browser, server_u
             assert "zz-" not in line, line
 
         # The host's page is still in charge of its match.
-        host.click("#toolbar-more")
         host.click("#toolbar-end")
         expect(guest.locator("#overlay")).to_be_visible(timeout=10000)
         expect(host.locator("#overlay")).to_be_visible(timeout=10000)

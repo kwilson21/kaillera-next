@@ -185,3 +185,43 @@ def test_the_more_menu_opens_above_its_button_and_closes(browser, server_url, ro
         assert page.evaluate("window.__copied") == [f"{server_url}/join?room={room}&spectate=1"]
     finally:
         page.close()
+
+
+def test_toolbar_layout_end_leave_swap_and_no_reset_combo(browser, server_url, room):
+    page = _open(browser, server_url, room)
+    try:
+        page.set_viewport_size({"width": 390, "height": 844})
+        viewport_content = page.locator('meta[name="viewport"]').get_attribute("content") or ""
+        assert "viewport-fit=cover" in viewport_content
+
+        # Removed from in-game menu (#contextual-reset handles pause automatically).
+        assert page.locator("#toolbar-reset-combo").count() == 0
+
+        # End Game lives directly on #toolbar; Leave Game lives inside #more-dropdown.
+        assert page.evaluate("document.getElementById('toolbar-end')?.parentElement?.id") == "toolbar"
+        assert page.evaluate("document.getElementById('toolbar-leave')?.parentElement?.id") == "more-dropdown"
+        expect(page.locator("#toolbar-leave")).to_have_text("Leave Game")
+
+        page.evaluate(
+            """() => {
+                document.getElementById('overlay').classList.add('hidden');
+                document.getElementById('toolbar').classList.remove('hidden');
+                document.getElementById('toolbar-end').style.display = '';
+            }"""
+        )
+        expect(page.locator("#toolbar-end")).to_be_visible()
+        toolbar_box = page.locator("#toolbar").bounding_box()
+        assert toolbar_box and toolbar_box["y"] + toolbar_box["height"] <= 844
+
+        page.click("#toolbar-more")
+        expect(page.locator("#toolbar-leave")).to_be_visible()
+        # Feedback item sits right above Leave Game.
+        order = page.evaluate(
+            """() => [...document.getElementById('more-dropdown').children].map(
+                (el) => el.id || el.className
+            )"""
+        )
+        leave_idx = order.index("toolbar-leave")
+        assert leave_idx > 0 and "kn-feedback-toolbar-item" in order[leave_idx - 1]
+    finally:
+        page.close()

@@ -54,12 +54,17 @@
   outline-offset: 2px;
 }
 
+html {
+  height: 100%;
+}
+
 body {
   background: #111;
   color: #eee;
   font-family: sans-serif;
   height: 100vh;
   height: 100svh;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -81,6 +86,7 @@ body {
   min-height: 0;
   margin: auto 0; /* vertical center when max-height caps the flex growth */
   order: 1;
+  overflow: hidden;
 }
 
 #stream-overlay {
@@ -692,14 +698,16 @@ button:hover {
    order:10 pushes it to the bottom regardless of HTML order. */
 #toolbar {
   width: 100%;
+  box-sizing: border-box;
   flex-shrink: 0;
   order: 10;
   display: flex;
   flex-wrap: nowrap;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 6px calc(8px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px))
+    calc(8px + env(safe-area-inset-left, 0px));
   background: rgba(17, 17, 17, 0.95);
-  z-index: 50;
+  z-index: 60;
   align-items: center;
 }
 

@@ -3,7 +3,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>kaillera-next</title>
     <meta name="description" content="Play N64 games online with friends in your browser — no download needed." />
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
@@ -355,7 +355,7 @@
       <span id="toolbar-room"></span>
       <span id="toolbar-status" aria-live="polite"></span>
       <div class="toolbar-spacer"></div>
-      <button id="toolbar-leave">Leave</button>
+      <button id="toolbar-end" style="display: none">End Game</button>
       <div id="more-wrapper">
         <button
           id="toolbar-more"
@@ -374,7 +374,6 @@
             <button id="share-watch" class="more-option" role="menuitem">Watch Link</button>
           </div>
           <button id="toolbar-info" class="more-option" role="menuitem">Info</button>
-          <button id="toolbar-reset-combo" class="more-option" role="menuitem">Reset paused game</button>
           <button id="toolbar-remap" class="more-option" role="menuitem">Remap</button>
           <button id="toolbar-settings" class="more-option" role="menuitem">Controller Settings</button>
           <button id="toolbar-diagnostic-images" class="more-option" role="menuitemcheckbox" aria-checked="false">
@@ -385,7 +384,7 @@
           </button>
           <a href="/privacy" target="_blank" rel="noopener" class="more-option" role="menuitem">Privacy notice</a>
           <button id="toolbar-logs" class="more-option" role="menuitem" style="display: none">Dump Logs</button>
-          <button id="toolbar-end" class="more-option more-end" role="menuitem" style="display: none">End Game</button>
+          <button id="toolbar-leave" class="more-option more-end" role="menuitem">Leave Game</button>
         </div>
       </div>
     </div>
