@@ -48,6 +48,42 @@ const FrameS = z
     screenshots: z.array(ShotS).catch([]),
   })
   .loose();
+const KrecArtifactS = z
+  .object({
+    artifact_id: z.string(),
+    match_id: z.string(),
+    attempt_id: z.number(),
+    lifecycle: z.string(),
+    object_key: z.string(),
+    session_save_key: sOpt,
+    size_bytes: z.number(),
+    cold_boot: z.boolean(),
+    all_players_consented: z.boolean(),
+    created_at: sOpt,
+    expires_at: sOpt,
+  })
+  .loose();
+const MatchMetricsS = z
+  .object({
+    match_id: z.string(),
+    mode: sOpt,
+    peer_count: nOpt,
+    frames: nOpt,
+    duration_sec: nOpt,
+    ended_by: sOpt,
+    mismatch_count: nOpt,
+    first_divergence_frame: nOpt,
+    last_clean_frame: nOpt,
+    rollbacks: nOpt,
+    predictions: nOpt,
+    correct_predictions: nOpt,
+    max_rollback_depth: nOpt,
+    failed_rollbacks: nOpt,
+    tolerance_hits: nOpt,
+    pacing_throttle_count: nOpt,
+    gameplay_diagnosis: sOpt,
+  })
+  .loose();
 
 export type AdminStats = z.infer<typeof StatsS> & {
   readonly session_log_count?: number | null;
@@ -74,6 +110,8 @@ export type DesyncEventEntry = z.infer<typeof DesyncS> & {
   readonly match_id?: string | null;
 };
 export type CaptureFrameData = z.infer<typeof FrameS>;
+export type KrecArtifactEntry = z.infer<typeof KrecArtifactS>;
+export type MatchMetricsEntry = z.infer<typeof MatchMetricsS>;
 
 const dec = <T>(schema: z.ZodType<T>, b: JsonValue): T | null => {
   const r = schema.safeParse(b);
@@ -89,6 +127,8 @@ export const parseFeedbackResponse = (b: JsonValue): FeedbackEntry[] | null => l
 export const parseTimelineResponse = (b: JsonValue): ClientEventEntry[] | null =>
   dec(z.object({ events: z.array(EvtS) }), b)?.events ?? null;
 export const parseCaptureFrameResponse = (b: JsonValue): CaptureFrameData | null => dec(FrameS, b);
+export const parseKrecArtifactsResponse = (b: JsonValue): KrecArtifactEntry[] | null => listOf(KrecArtifactS, b);
+export const parseMatchMetricsResponse = (b: JsonValue): MatchMetricsEntry | null => dec(MatchMetricsS, b);
 export const parseDesyncEventsResponse = (b: JsonValue): { matchId: string; events: DesyncEventEntry[] } | null => {
   const r = dec(z.object({ match_id: z.string(), events: z.array(DesyncS) }), b);
   return r ? { matchId: r.match_id, events: r.events } : null;

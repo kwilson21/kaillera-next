@@ -468,7 +468,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       header: {
         schemaVersion: 2,
         lifecycle: 'diagnostics',
-        matchId: 'm-wire-1',
+        matchId: 'WIRE1-1',
         attemptId: 1,
         coreBuildId: SHA,
         romSha256: SHA,
@@ -648,7 +648,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
 
     const baseHeader = {
       schemaVersion: 2 as const,
-      matchId: 'm-auth-1',
+      matchId: 'AUTH1-1',
       attemptId: 1,
       coreBuildId: SHA,
       romSha256: SHA,

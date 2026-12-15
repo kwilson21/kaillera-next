@@ -70,8 +70,23 @@ const R2_LIST_PAGE_SIZE = 1000;
 
 const PublishedVersionSchema = z.object({ modelVersion: z.string().min(1) });
 
+const ALLOWED_KREC_PREFIXES = ['matches/', 'diagnostics/', 'training/', 'shared/'] as const;
+
 function isSafeOgPreviewKey(key: string): boolean {
   return key.startsWith(OG_PREVIEW_PREFIX) && !key.includes('..') && !key.includes('\\') && !key.includes('\0');
+}
+
+function isAllowedKrecR2Key(key: string): boolean {
+  if (!key || key.startsWith('/') || key.includes('\\') || key.includes('\0') || key.includes('..')) {
+    return false;
+  }
+  if (!ALLOWED_KREC_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+    return false;
+  }
+  for (const part of key.split('/')) {
+    if (part.length === 0 || part === '.' || part === '..') return false;
+  }
+  return true;
 }
 
 async function writeR2HealthStamp(bucket: R2BucketLike, stamp: JobHealthStamp): Promise<void> {
@@ -187,6 +202,25 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           }
           const batches: ExpiredMatchBatch[] = [];
           for (const [matchId, objectKeys] of grouped.entries()) {
+            const remRes = await db
+              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at > ?')
+              .bind(matchId, nowIso)
+              .all();
+            const remaining = Number(remRes.results[0]?.['cnt'] ?? 0);
+            if (remaining === 0) {
+              try {
+                const shots = await db
+                  .prepare('SELECT blob_key FROM screenshots WHERE match_id = ? AND blob_key IS NOT NULL')
+                  .bind(matchId)
+                  .all();
+                for (const shot of shots.results) {
+                  const blobKey = asNonEmptyString(shot['blob_key']);
+                  if (blobKey) objectKeys.push(blobKey);
+                }
+              } catch {
+                // Legacy screenshots table may be absent on v2-only unadopted DBs.
+              }
+            }
             batches.push({ matchId, objectKeys });
           }
           return batches;
@@ -219,21 +253,38 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           if (!bucket && ogBucket) return new Set();
           if (!db) throw new Error('D1 binding DB is not configured');
           const { results } = await db
-            .prepare('SELECT object_key, session_save_key FROM krec_artifacts WHERE object_key LIKE ?')
-            .bind(`${prefix}%`)
+            .prepare(
+              'SELECT object_key, session_save_key FROM krec_artifacts WHERE object_key LIKE ? OR session_save_key LIKE ?',
+            )
+            .bind(`${prefix}%`, `${prefix}%`)
             .all();
           const keys = new Set<string>();
           for (const row of results) {
             const objectKey = asNonEmptyString(row['object_key']);
             const saveKey = asNonEmptyString(row['session_save_key']);
-            if (objectKey) keys.add(objectKey);
-            if (saveKey) keys.add(saveKey);
+            if (objectKey && objectKey.startsWith(prefix)) keys.add(objectKey);
+            if (saveKey && saveKey.startsWith(prefix)) keys.add(saveKey);
+          }
+          if (prefix === 'diagnostics/') {
+            try {
+              const shotRes = await db
+                .prepare('SELECT blob_key FROM screenshots WHERE blob_key LIKE ?')
+                .bind(`${prefix}%`)
+                .all();
+              for (const row of shotRes.results) {
+                const blobKey = asNonEmptyString(row['blob_key']);
+                if (blobKey) keys.add(blobKey);
+              }
+            } catch {
+              // Legacy screenshots table may be absent on v2-only unadopted DBs.
+            }
           }
           return keys;
         },
         retentionStorage: {
           async deleteR2Object(key: string): Promise<void> {
             if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
+            if (!isAllowedKrecR2Key(key)) throw new Error(`Rejected unsafe KREC R2 key: ${key}`);
             await bucket.delete(key);
           },
           async enqueueRetryDelete(key: string, matchId: string, reason: string): Promise<void> {
@@ -252,7 +303,29 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           },
           async deleteD1MatchRows(matchId: string): Promise<void> {
             if (!db) throw new Error('D1 binding DB is not configured');
-            await db.prepare('DELETE FROM krec_artifacts WHERE match_id = ?').bind(matchId).run();
+            const nowIso = new Date(nowMs).toISOString();
+            await db
+              .prepare('DELETE FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
+              .bind(matchId, nowIso)
+              .run();
+            const remRes = await db
+              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ?')
+              .bind(matchId)
+              .all();
+            if (Number(remRes.results[0]?.['cnt'] ?? 0) > 0) return;
+            for (const sql of [
+              'DELETE FROM screenshots WHERE match_id = ?',
+              'DELETE FROM session_logs WHERE match_id = ?',
+              'DELETE FROM session_log_chunks WHERE match_id = ?',
+              'DELETE FROM match_metrics WHERE match_id = ?',
+              'DELETE FROM match_retention WHERE match_id = ?',
+            ]) {
+              try {
+                await db.prepare(sql).bind(matchId).run();
+              } catch {
+                // Legacy observability tables may be absent on v2-only unadopted DBs.
+              }
+            }
           },
         },
       };

@@ -106,7 +106,7 @@ class RoomHarness {
       acceptWebSocket: () => {},
       getWebSockets: () => this.sockets,
     };
-    this.room = new RoomDO(state, { TOKEN_SIGNING_SECRET: SIGNING_SECRET });
+    this.room = new RoomDO(state, { TOKEN_SIGNING_SECRET: SIGNING_SECRET, ENVIRONMENT: 'test' });
   }
 
   async allocate(roomId: string): Promise<void> {

@@ -6,6 +6,7 @@ import {
   type RoomView,
   type SeatView,
   type SpectatorView,
+  type TrainingConsentStatus,
 } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import type { RoomDomain } from './room-state.ts';
@@ -43,6 +44,7 @@ const EMPTY_SEAT = {
   sealedAtFrame: null,
   deviceType: undefined,
   inputType: undefined,
+  trainingConsent: undefined,
 };
 
 /** Construct 4 empty initial lobby seats. */
@@ -65,6 +67,7 @@ export function projectSeatView(s: T.SeatRecord): SeatView {
   };
   if (s.deviceType !== undefined) out.deviceType = s.deviceType;
   if (s.inputType !== undefined) out.inputType = s.inputType;
+  if (s.trainingConsent !== undefined) out.trainingConsent = s.trainingConsent;
   return out;
 }
 
@@ -95,6 +98,9 @@ export function projectRoomView(room: RoomDomain, spectators: SpectatorView[]): 
     state: room.state,
   };
   if (room.attemptSlots !== null) view.attemptSlots = [...room.attemptSlots];
+  if (room.attemptContributorWithdrawn || room.seats.some((s) => s.pid !== null && s.trainingConsent === 'withdrawn')) {
+    view.anyContributorWithdrawn = true;
+  }
   return view;
 }
 
@@ -119,6 +125,28 @@ export function setSeatProfile(
   }
   if (changed) bump(room, nowMs);
   return { ...OK, changed };
+}
+
+export function setTrainingConsent(
+  room: RoomDomain,
+  pid: string,
+  consent: TrainingConsentStatus,
+  nowMs: number,
+): T.SeatProfileResult {
+  if (room.state === 'closed') return { ...fail('INVALID_STATE', 'Room is closed'), changed: false };
+  const seat = room.seats.find((s) => s.pid === pid);
+  if (!seat) return { ...fail('UNAUTHORIZED', 'Seated player required'), changed: false };
+  const prevLatched = room.attemptContributorWithdrawn;
+  const changed = seat.trainingConsent !== consent;
+  seat.trainingConsent = consent;
+  if (consent === 'withdrawn' && room.state === 'playing') {
+    room.attemptContributorWithdrawn = true;
+  }
+  if (changed || room.attemptContributorWithdrawn !== prevLatched) {
+    bump(room, nowMs);
+    return { ...OK, changed: true };
+  }
+  return { ...OK, changed: false };
 }
 
 /** Clear a lobby seat and reassign roomOwnerId/matchHostSlot to the lowest connected seat, or null. */
@@ -192,12 +220,15 @@ export function updateRoomSettings(
 ): T.LobbyOpResult {
   if (room.roomOwnerId !== requesterPid) return fail('UNAUTHORIZED', 'Only roomOwnerId can update room settings');
   if (room.state !== 'lobby') return fail('INVALID_STATE', 'Room settings can only be updated in the lobby');
+  if (patch.romSharing === true && !room.romSharingAllowed) {
+    return fail('FORBIDDEN', 'ROM sharing is disabled in this environment');
+  }
   if (patch.mode !== undefined) room.mode = patch.mode;
   if (patch.listed !== undefined) room.listed = patch.listed;
   if (patch.captureAllowed !== undefined) room.captureAllowed = patch.captureAllowed;
   if (patch.romSharing !== undefined) room.romSharing = patch.romSharing;
   if (room.hasPassword) Object.assign(room, { listed: false, captureAllowed: false });
-  if (room.mode === 'streaming') room.romSharing = false;
+  if (!room.romSharingAllowed || room.mode === 'streaming') room.romSharing = false;
   bump(room, nowMs);
   return OK;
 }
@@ -225,6 +256,7 @@ export function claimSlot(
   const sfu = cur ? cur.sfuOnlyPreferred : sfuOnlyPreferred;
   const prevDevice = cur?.deviceType;
   const prevInput = cur?.inputType;
+  const prevConsent = cur?.trainingConsent;
   if (cur) {
     const oldSlot = cur.slot;
     Object.assign(cur, EMPTY_SEAT);
@@ -243,6 +275,7 @@ export function claimSlot(
   });
   if (prevDevice !== undefined) target.deviceType = prevDevice;
   if (prevInput !== undefined) target.inputType = prevInput;
+  if (prevConsent !== undefined) target.trainingConsent = prevConsent;
   if (room.roomOwnerId === null) {
     room.roomOwnerId = pid;
     room.ownerDisconnectedAtMs = null;

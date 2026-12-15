@@ -47,7 +47,11 @@ test('Room lobby ops: #734 owner restore, password clamp, PID collisions, RoomDO
   const t: string[] = [];
   const gt = async (rq: Request) => t.push((/"gameTitle":"([^"]*)"/.exec(await rq.text()) ?? [])[1] ?? '');
   const fetch = async (rq: Request) => (await gt(rq), Response.json({ accepted: true, reason: 'accepted' }));
-  const env = { TOKEN_SIGNING_SECRET: '0'.repeat(32), LOBBY_DO: { idFromName: () => 'l', get: () => ({ fetch }) } };
+  const env = {
+    TOKEN_SIGNING_SECRET: '0'.repeat(32),
+    ENVIRONMENT: 'test',
+    LOBBY_DO: { idFromName: () => 'l', get: () => ({ fetch }) },
+  };
   const st = { storage: { sql: q() }, blockConcurrencyWhile: <T>(f: () => Promise<T>) => f(), getWebSockets: () => z };
   const room = new Do.RoomDO(st, env);
   const mk = () => (z.push(new Sock()), z.at(-1)!);
@@ -92,7 +96,11 @@ test('Room lobby ops: #734 owner restore, password clamp, PID collisions, RoomDO
 test('Seat deviceType and inputType persist across join, set-input-type, claim-slot, and clear on vacate', async () => {
   const z: Sock[] = [];
   const fetch = async () => Response.json({ accepted: true, reason: 'accepted' });
-  const env = { TOKEN_SIGNING_SECRET: '0'.repeat(32), LOBBY_DO: { idFromName: () => 'l', get: () => ({ fetch }) } };
+  const env = {
+    TOKEN_SIGNING_SECRET: '0'.repeat(32),
+    ENVIRONMENT: 'test',
+    LOBBY_DO: { idFromName: () => 'l', get: () => ({ fetch }) },
+  };
   const st = { storage: { sql: q() }, blockConcurrencyWhile: <T>(f: () => Promise<T>) => f(), getWebSockets: () => z };
   const room = new Do.RoomDO(st, env);
   const mk = () => (z.push(new Sock()), z.at(-1)!);
@@ -117,4 +125,45 @@ test('Seat deviceType and inputType persist across join, set-input-type, claim-s
   v = vw(await send(sDesk, { type: 'set-input-type', inputType: 'keyboard' }));
   eq([v.seats[0]?.pid, v.seats[0]?.deviceType, v.seats[0]?.inputType], [null, undefined, undefined]);
   eq(v.seats[1]?.inputType, 'keyboard');
+});
+
+test('Prod RoomDO defaults romSharingAllowed=false (D9) and persists trainingConsent across DO sleep/wake', async () => {
+  const z: Sock[] = [];
+  const fetch = async () => Response.json({ accepted: true, reason: 'accepted' });
+  const sql = q();
+  const prodEnv = { TOKEN_SIGNING_SECRET: '0'.repeat(32), LOBBY_DO: { idFromName: () => 'l', get: () => ({ fetch }) } };
+  const st = { storage: { sql }, blockConcurrencyWhile: <T>(f: () => Promise<T>) => f(), getWebSockets: () => z };
+  const prodRoom = new Do.RoomDO(st, prodEnv);
+  const body = JSON.stringify({ ...BASE, roomId: 'PROD01', roomName: 'Prod Gate' });
+  assert.equal(
+    (await prodRoom.fetch(new Request('https://r.internal/allocate', { method: 'POST', body }))).status,
+    201,
+  );
+  const sHost: Sock = new Sock();
+  z.push(sHost);
+  const send = async (m: ClientWsMessage, d = prodRoom) => (
+    await ((sHost.sent.length = 0), d.webSocketMessage(sHost, JSON.stringify(m))),
+    parseServerWsMessage(sHost.sent[0]!)!
+  );
+  await send({ ...j('p1', 'Host'), trainingConsent: 'consented' });
+  const denied = await send({ type: 'update-room-settings', romSharing: true });
+  eq(ec(denied), 'FORBIDDEN');
+  await send({
+    type: 'start-attempt',
+    mode: 'rollback',
+    delay: 0,
+    romSha256: SSB,
+    sessionSaveHash: null,
+  });
+  await send({ type: 'set-training-consent', consent: 'withdrawn' });
+
+  // Simulate DO cold wake from SQLite storage -> trainingConsent + attemptContributorWithdrawn + romSharingAllowed=false survive.
+  const wokenRoom = new Do.RoomDO(st, prodEnv);
+  const wokenViewRes = await wokenRoom.fetch(new Request('https://r.internal/view'));
+  const wokenBody = await wokenViewRes.json();
+  const wokenView = parseServerWsMessage(JSON.stringify({ type: 'room-view', view: wokenBody }));
+  assert.ok(wokenView?.type === 'room-view');
+  eq(wokenView.view.seats[0]?.trainingConsent, 'withdrawn');
+  eq(wokenView.view.anyContributorWithdrawn, true);
+  eq(wokenView.view.romSharing, false);
 });

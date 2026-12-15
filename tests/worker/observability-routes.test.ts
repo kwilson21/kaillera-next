@@ -1,0 +1,1053 @@
+import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
+import { WIRE_VERSION } from '../../shared/constants.ts';
+import { z } from '../../shared/zod-jitless.ts';
+import * as adminIo from '../../web/admin/admin-io.ts';
+import { parseKrecArtifactsResponse, parseMatchMetricsResponse } from '../../web/admin/admin-model.ts';
+import { createAdminViewer } from '../../web/admin/admin-viewer.ts';
+import {
+  createCloudflareCronDeps,
+  type D1DatabaseLike,
+  type D1PreparedStatementLike,
+} from '../../worker/src/cron/cf-adapters.ts';
+import type { SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { queryMatchDetail } from '../../worker/src/http/admin-d1-audit.ts';
+import { querySessionLogDetail } from '../../worker/src/http/admin-d1-session-detail.ts';
+import { SlidingWindowLimiter } from '../../worker/src/http/rate-limit.ts';
+import {
+  createLocalWorkerHarness,
+  resetIsolateCachesForTest,
+  type WorkerAppDeps,
+} from '../../worker/src/http/worker-bindings.ts';
+import { createWorkerApp } from '../../worker/src/index.ts';
+import { SfuCredentialBroker } from '../../worker/src/sfu/provider.ts';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const SIGN_SECRET = 'obs-routes-signing-secret-32-bytes-minimum!!';
+const IP_SALT = 'obs-routes-ip-hash-salt-32-bytes-minimum!!!!';
+const ADMIN_KEY = 'obs-routes-admin-key-secret-2026!';
+const SHA = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
+
+// Minimal valid 2x2 SOF0 JPEG (header + SOI + SOF0 2x2 + EOI).
+const VALID_JPEG_2X2 = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+]);
+
+// Minimal SOF0 JPEG claiming 800x600 (> 640x480).
+const OVERSIZED_DIM_JPEG = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0x58, 0x03, 0x20, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+]);
+
+function wrapSqliteAsD1(db: DatabaseSync): D1DatabaseLike {
+  const toRow = (raw: Record<string, SQLOutputValue>): SqlRow => {
+    const out: SqlRow = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string' || typeof v === 'number' || v === null || v instanceof Uint8Array) out[k] = v;
+    }
+    return out;
+  };
+  return {
+    prepare(query: string): D1PreparedStatementLike {
+      let bound: ReadonlyArray<SqlValue> = [];
+      const stmt: D1PreparedStatementLike = {
+        bind: (...values: ReadonlyArray<SqlValue>) => ((bound = values), stmt),
+        all: async () => ({
+          results: db
+            .prepare(query)
+            .all(...bound)
+            .map(toRow),
+        }),
+        run: async () => (db.prepare(query).run(...bound), { success: true }),
+      };
+      return stmt;
+    },
+  };
+}
+
+function openMigratedDb(includeServerMigrations: boolean): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  const dirs = includeServerMigrations ? ['server/migrations', 'worker/migrations'] : ['worker/migrations'];
+  for (const dir of dirs) {
+    for (const f of readdirSync(resolve(ROOT, dir))
+      .filter((n) => n.endsWith('.sql'))
+      .sort()) {
+      db.exec(readFileSync(resolve(ROOT, dir, f), 'utf8'));
+    }
+  }
+  return db;
+}
+
+function setupObsApp(
+  opts: {
+    readonly includeServerMigrations?: boolean;
+    readonly observabilityLimiter?: SlidingWindowLimiter;
+    readonly uploadLimiter?: SlidingWindowLimiter;
+    readonly observabilityReadDeadlineMs?: number;
+    readonly uploadReadDeadlineMs?: number;
+  } = {},
+) {
+  resetIsolateCachesForTest();
+  let clockMs = 1_797_000_000_000;
+  const sqlite = openMigratedDb(opts.includeServerMigrations ?? true);
+  const db = wrapSqliteAsD1(sqlite);
+  const harness = createLocalWorkerHarness(SIGN_SECRET, { nowMs: () => clockMs });
+  const sfuBroker = new SfuCredentialBroker({
+    primaryProvider: 'cloudflare-realtime',
+    cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
+    nowSec: () => Math.floor(clockMs / 1000),
+  });
+  type MutableObsDeps = { -readonly [K in keyof WorkerAppDeps]: WorkerAppDeps[K] };
+  const deps: MutableObsDeps = {
+    tokenSigningSecret: SIGN_SECRET,
+    ipHashSalt: IP_SALT,
+    adminKey: ADMIN_KEY,
+    isProd: true,
+    rooms: harness.roomAdapter,
+    lobby: harness.lobbyAdapter,
+    sfuBroker,
+    db,
+    krecBucket: harness.krecBucket,
+    nowMs: () => clockMs,
+  };
+  if (opts.observabilityLimiter) deps.observabilityLimiter = opts.observabilityLimiter;
+  if (opts.uploadLimiter) deps.uploadLimiter = opts.uploadLimiter;
+  if (opts.observabilityReadDeadlineMs) deps.observabilityReadDeadlineMs = opts.observabilityReadDeadlineMs;
+  if (opts.uploadReadDeadlineMs) deps.uploadReadDeadlineMs = opts.uploadReadDeadlineMs;
+  const app = createWorkerApp(deps);
+  return {
+    app,
+    sqlite,
+    db,
+    harness,
+    getClockMs: () => clockMs,
+    advanceMs(delta: number) {
+      clockMs += delta;
+    },
+  };
+}
+
+const TokenReplySchema = z.object({
+  token: z.string(),
+  objectKey: z.string(),
+  retentionDays: z.number(),
+  sessionSaveKey: z.string().nullable(),
+});
+
+describe('M1 Worker observability, room consent protocol, session-save uploads, and admin surfacing', () => {
+  it('propagates RoomDO trainingConsent, latches mid-attempt withdrawal, and enforces upload training policy', async () => {
+    const env = setupObsApp();
+    try {
+      await env.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: 'OBS01', roomName: 'Consent Room', mode: 'rollback', captureAllowed: true }),
+      });
+      const ctrl = env.harness.rooms.get('OBS01')!;
+      const p1Join = await ctrl.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+        trainingConsent: 'consented',
+      });
+      assert.equal(p1Join.ok, true);
+      const p1Tok = String(p1Join.reply.reconnectToken);
+
+      const p2Join = await ctrl.handleWsMessage('c2', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p2',
+        name: 'Bob',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+      assert.equal(p2Join.ok, true);
+      const setP2 = await ctrl.handleWsMessage('c2', { type: 'set-training-consent', consent: 'consented' });
+      assert.equal(setP2.ok, true);
+      const specJoin = await ctrl.handleWsMessage('c-spec', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p-spec',
+        name: 'Watcher',
+        role: 'spectator',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+      assert.equal(specJoin.ok, true);
+      const specConsent = await ctrl.handleWsMessage('c-spec', { type: 'set-training-consent', consent: 'consented' });
+      assert.equal(specConsent.ok, false);
+
+      const start = await ctrl.handleWsMessage('c1', {
+        type: 'start-attempt',
+        mode: 'rollback',
+        delay: 2,
+        romSha256: SHA,
+        sessionSaveHash: SHA,
+      });
+      assert.equal(start.ok, true);
+      let view = await ctrl.getView();
+      assert.equal(view?.seats[0]?.trainingConsent, 'consented');
+      assert.equal(view?.seats[1]?.trainingConsent, 'consented');
+      assert.equal(view?.anyContributorWithdrawn, undefined);
+
+      // P2 withdraws mid-attempt -> latched true even if P2 later switches back to consented during the same attempt.
+      const prevVersion = view!.roomVersion;
+      const withdraw = await ctrl.handleWsMessage('c2', { type: 'set-training-consent', consent: 'withdrawn' });
+      assert.equal(withdraw.ok, true);
+      view = await ctrl.getView();
+      assert.equal(view?.roomVersion, prevVersion + 1);
+      assert.equal(view?.anyContributorWithdrawn, true);
+
+      await ctrl.handleWsMessage('c2', { type: 'set-training-consent', consent: 'consented' });
+      view = await ctrl.getView();
+      assert.equal(view?.anyContributorWithdrawn, true);
+
+      // Training upload token request is rejected even if client tries claiming anyContributorWithdrawn=false.
+      const trainRes = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p1Tok}` },
+        body: JSON.stringify({
+          roomId: 'OBS01',
+          idempotencyKey: 'idem-train-withdrawn',
+          maxBytes: 4096,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          receiverSlot: 0,
+          segment: 'seg-001',
+          header: {
+            schemaVersion: 2,
+            lifecycle: 'training',
+            matchId: 'OBS01-1',
+            attemptId: 1,
+            coreBuildId: SHA,
+            romSha256: SHA,
+            sessionSaveHash: null,
+            delay: 2,
+            playerCount: 2,
+            coldBoot: true,
+            allPlayersConsented: true,
+            createdAtIso: '2026-12-10T00:00:00Z',
+          },
+        }),
+      });
+      assert.equal(trainRes.status, 403);
+    } finally {
+      env.sqlite.close();
+    }
+  });
+
+  it('issues session-save upload tokens, indexes krec_artifacts in D1, and serves /admin krec-artifacts + download', async () => {
+    const env = setupObsApp();
+    try {
+      await env.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: 'UPL02', roomName: 'Artifact Room', mode: 'rollback', captureAllowed: true }),
+      });
+      const ctrl = env.harness.rooms.get('UPL02')!;
+      const join = await ctrl.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+        trainingConsent: 'consented',
+      });
+      const token = String(join.reply.reconnectToken);
+      const saveGzBytes = gzipSync(Buffer.from('save-bytes'));
+      const realSaveSha = createHash('sha256').update(saveGzBytes).digest('hex');
+      await ctrl.handleWsMessage('c1', {
+        type: 'start-attempt',
+        mode: 'rollback',
+        delay: 0,
+        romSha256: SHA,
+        sessionSaveHash: realSaveSha,
+      });
+
+      const sharedHeader = {
+        schemaVersion: 2 as const,
+        lifecycle: 'shared' as const,
+        matchId: 'UPL02-1',
+        attemptId: 1,
+        coreBuildId: SHA,
+        romSha256: SHA,
+        sessionSaveHash: realSaveSha,
+        delay: 0,
+        playerCount: 1,
+        coldBoot: true,
+        allPlayersConsented: true,
+        createdAtIso: '2026-12-10T00:00:00Z',
+      };
+
+      // session-save > 512 KiB rejected
+      const tooBigSave = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'UPL02',
+          idempotencyKey: 'idem-save-big',
+          maxBytes: 600 * 1024,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          artifactKind: 'session-save',
+          header: sharedHeader,
+        }),
+      });
+      assert.equal(tooBigSave.status, 400);
+
+      // Valid session-save token + upload (does NOT create krec_artifacts row)
+      const saveTokRes = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'UPL02',
+          idempotencyKey: 'idem-save-001',
+          maxBytes: 64 * 1024,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          artifactKind: 'session-save',
+          header: sharedHeader,
+        }),
+      });
+      assert.equal(saveTokRes.status, 200);
+      const saveTok = TokenReplySchema.parse(await saveTokRes.json());
+      assert.equal(saveTok.objectKey, `shared/session-saves/${realSaveSha}.bin.gz`);
+
+      // SHA-256 mismatch on session-save upload is rejected (400)
+      const badSavePut = await env.app.request(`https://worker.test/api/v2/uploads/${saveTok.objectKey}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${saveTok.token}`, 'Content-Type': 'application/gzip' },
+        body: gzipSync(Buffer.from('wrong-bytes')),
+      });
+      assert.equal(badSavePut.status, 400);
+
+      const savePut = await env.app.request(`https://worker.test/api/v2/uploads/${saveTok.objectKey}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${saveTok.token}`, 'Content-Type': 'text/plain' },
+        body: saveGzBytes,
+      });
+      assert.equal(savePut.status, 201);
+      // R2 contentType is pinned to application/gzip regardless of caller header
+      assert.equal(env.harness.krecBucket.objects.get(saveTok.objectKey)?.contentType, 'application/gzip');
+      assert.equal(env.sqlite.prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts').get()?.cnt, 0);
+
+      // Valid shared .krec.gz token + upload -> indexes krec_artifacts idempotently
+      const krecTokRes = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'UPL02',
+          idempotencyKey: 'idem-krec-001',
+          maxBytes: 64 * 1024,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          header: sharedHeader,
+        }),
+      });
+      assert.equal(krecTokRes.status, 200);
+      const krecTok = TokenReplySchema.parse(await krecTokRes.json());
+      const krecGz = gzipSync(Buffer.from('KREC2-shared-replay'));
+      const put1 = await env.app.request(`https://worker.test/api/v2/uploads/${krecTok.objectKey}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${krecTok.token}`, 'Content-Type': 'application/gzip' },
+        body: krecGz,
+      });
+      assert.equal(put1.status, 201);
+      // Re-PUT with same token hits ON CONFLICT(object_key) DO NOTHING cleanly
+      const put2 = await env.app.request(`https://worker.test/api/v2/uploads/${krecTok.objectKey}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${krecTok.token}`, 'Content-Type': 'application/gzip' },
+        body: krecGz,
+      });
+      assert.equal(put2.status, 201);
+
+      const adminListRes = await env.app.request('https://worker.test/admin/api/krec-artifacts?match_id=UPL02-1', {
+        headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+      });
+      assert.equal(adminListRes.status, 200);
+      const adminListJson = z
+        .object({
+          total: z.number(),
+          entries: z.array(
+            z.object({
+              artifact_id: z.string(),
+              match_id: z.string(),
+              attempt_id: z.number(),
+              lifecycle: z.string(),
+              object_key: z.string(),
+              session_save_key: z.string().nullable(),
+              size_bytes: z.number(),
+              cold_boot: z.boolean(),
+              all_players_consented: z.boolean(),
+            }),
+          ),
+        })
+        .parse(await adminListRes.json());
+      assert.equal(adminListJson.total, 1);
+      const parsedArts = parseKrecArtifactsResponse(adminListJson);
+      assert.equal(parsedArts?.length, 1);
+      assert.equal(parsedArts?.[0]?.lifecycle, 'shared');
+      assert.equal(parsedArts?.[0]?.cold_boot, true);
+      assert.equal(parsedArts?.[0]?.all_players_consented, true);
+
+      const artId = adminListJson.entries[0]!.artifact_id;
+      const dlRes = await env.app.request(`https://worker.test/api/v2/admin/krec-artifacts/${artId}/download`, {
+        headers: { 'X-Admin-Key': ADMIN_KEY },
+      });
+      assert.equal(dlRes.status, 200);
+      assert.equal(dlRes.headers.get('content-type'), 'application/gzip');
+      assert.equal(dlRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(dlRes.headers.get('cache-control'), 'no-store');
+      assert.match(dlRes.headers.get('content-disposition') ?? '', /^attachment; filename="/);
+      assert.deepEqual(new Uint8Array(await dlRes.arrayBuffer()), new Uint8Array(krecGz));
+    } finally {
+      env.sqlite.close();
+    }
+  });
+
+  it('ingests session_logs, desync_events, client_events, match_metrics, and gated JPEG screenshots with D17 checks', async () => {
+    const env = setupObsApp();
+    try {
+      await env.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: 'OBS02', roomName: 'Ingest Room', mode: 'rollback', captureAllowed: true }),
+      });
+      const ctrl = env.harness.rooms.get('OBS02')!;
+      const join = await ctrl.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+      const token = String(join.reply.reconnectToken);
+      const startRes = await ctrl.handleWsMessage('c1', {
+        type: 'start-attempt',
+        mode: 'rollback',
+        delay: 0,
+        romSha256: SHA,
+        sessionSaveHash: null,
+      });
+      assert.equal(startRes.ok, true);
+
+      // D17: query-string reconnectToken MUST be rejected (400)
+      const qTokRes = await env.app.request(
+        `https://worker.test/api/v2/observability/client-events?reconnectToken=${encodeURIComponent(token)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId: 'OBS02', events: [{ type: 'boot' }] }),
+        },
+      );
+      assert.equal(qTokRes.status, 400);
+
+      // 1. session-logs via sendBeacon body.reconnectToken + dedupe + bidi sanitization
+      const slRes = await env.app.request('https://worker.test/api/v2/observability/session-logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.42' },
+        body: JSON.stringify({
+          roomId: 'OBS02',
+          matchId: 'OBS02-1',
+          attemptId: 1,
+          playerName: '  Ｆｏｘ\u202e  ',
+          mode: 'rollback',
+          endedBy: 'game-end',
+          summary: { desyncs: 1, stalls: 0 },
+          logEpoch: 'ep-1',
+          auditEpoch: 'aud-1',
+          chunks: [
+            {
+              kind: 'log',
+              firstSeq: 0,
+              lastSeq: 1,
+              entries: [
+                { f: 1, msg: 'boot' },
+                { f: 2, msg: 'sync' },
+              ],
+            },
+            { kind: 'audit', firstSeq: 0, lastSeq: 0, entries: [{ s: 'L', f: 1, b: 0, lx: 0, ly: 0, cx: 0, cy: 0 }] },
+          ],
+          reconnectToken: token,
+        }),
+      });
+      assert.equal(slRes.status, 200);
+      const slJson = z
+        .object({ chunksWritten: z.number(), lastSeq: z.number(), auditLastSeq: z.number() })
+        .parse(await slRes.json());
+      assert.equal(slJson.chunksWritten, 2);
+      assert.equal(slJson.lastSeq, 1);
+      assert.equal(slJson.auditLastSeq, 0);
+
+      // Duplicate resend is deduped cleanly
+      const slDup = await env.app.request('https://worker.test/api/v2/observability/session-logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'OBS02',
+          matchId: 'OBS02-1',
+          attemptId: 1,
+          logEpoch: 'ep-1',
+          chunks: [{ kind: 'log', firstSeq: 0, lastSeq: 1, entries: [{ f: 1, msg: 'boot' }] }],
+        }),
+      });
+      assert.equal(z.object({ chunksWritten: z.number() }).parse(await slDup.json()).chunksWritten, 0);
+
+      const row = z
+        .object({ id: z.number(), player_name: z.string(), ip_hash: z.string() })
+        .parse(
+          env.sqlite
+            .prepare('SELECT id, player_name, ip_hash FROM session_logs WHERE match_id = ? AND slot = 0')
+            .get('OBS02-1'),
+        );
+      assert.equal(row.player_name, 'Fox');
+      assert.equal(row.ip_hash.length, 64);
+
+      // 2. desync-events + match_retention flagging
+      const deRes = await env.app.request('https://worker.test/api/v2/observability/desync-events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'OBS02',
+          matchId: 'OBS02-1',
+          attemptId: 1,
+          frame: 180,
+          field: 'rdram',
+          trigger: 'periodic',
+          hashes: [{ slot: 0, hash: 1234 }],
+        }),
+      });
+      assert.equal(deRes.status, 201);
+      const retRow = z
+        .object({ tier: z.string() })
+        .parse(env.sqlite.prepare('SELECT tier FROM match_retention WHERE match_id = ?').get('OBS02-1'));
+      assert.equal(retRow.tier, 'flagged');
+
+      // 3. client-events
+      const ceRes = await env.app.request('https://worker.test/api/v2/observability/client-events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'OBS02',
+          events: [{ type: 'emulator_booted', matchId: 'OBS02-1', meta: { frames: 0 } }],
+        }),
+      });
+      assert.equal(ceRes.status, 201);
+
+      // 4. match-metrics
+      const mmRes = await env.app.request('https://worker.test/api/v2/observability/match-metrics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'OBS02',
+          matchId: 'OBS02-1',
+          attemptId: 1,
+          mode: 'rollback',
+          peerCount: 2,
+          frames: 600,
+          durationSec: 10,
+          mismatchCount: 1,
+          firstDivergenceFrame: 180,
+          lastCleanFrame: 179,
+          rollbacks: 4,
+          maxRollbackDepth: 2,
+          failedRollbacks: 0,
+          gameplayDiagnosis: 'clean',
+        }),
+      });
+      assert.equal(mmRes.status, 200);
+
+      // 5. screenshots: reject oversized dims (>640x480), non-JPEG, and captureAllowed=false; accept valid 2x2 JPEG
+      const badDims = await env.app.request(
+        'https://worker.test/api/v2/observability/screenshots?roomId=OBS02&matchId=OBS02-1&attemptId=1&frame=180&reason=desync',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg' },
+          body: OVERSIZED_DIM_JPEG,
+        },
+      );
+      assert.equal(badDims.status, 400);
+
+      const goodShot = await env.app.request(
+        'https://worker.test/api/v2/observability/screenshots?roomId=OBS02&matchId=OBS02-1&attemptId=1&frame=180&reason=desync',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg' },
+          body: VALID_JPEG_2X2,
+        },
+      );
+      assert.equal(goodShot.status, 201);
+      const shotKey = 'diagnostics/OBS02-1/screenshots/0-180.jpg';
+      assert.ok(env.harness.krecBucket.objects.has(shotKey));
+
+      // Verify /admin queries & model decoders see krec_artifacts + match_metrics
+      const matchDetail = await queryMatchDetail(env.db, 'OBS02-1');
+      assert.ok(matchDetail);
+      assert.ok(Array.isArray(matchDetail['krec_artifacts']));
+      const parsedMm = parseMatchMetricsResponse(matchDetail);
+      assert.equal(parsedMm?.frames, 600);
+      const logDetail = await querySessionLogDetail(env.db, row.id, env.harness.krecBucket);
+      assert.ok(logDetail);
+      assert.equal(logDetail.desync_events.length, 1);
+      assert.equal(logDetail.client_events.length, 1);
+      assert.deepEqual(logDetail.krec_artifacts, []);
+
+      // Verify cf-adapters listKnownD1Keys('diagnostics/') includes screenshots.blob_key AND retention deletes R2 before D1
+      const cronDeps = createCloudflareCronDeps(
+        { DB: env.db, KREC_BUCKET: env.harness.krecBucket },
+        env.getClockMs() + 10 * 86_400_000,
+      );
+      // Insert an expired diagnostics krec_artifacts row for OBS02-1
+      env.sqlite
+        .prepare(
+          `INSERT INTO krec_artifacts (
+             artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
+             core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'art-diag-1',
+          'OBS02-1',
+          1,
+          'diagnostics',
+          'diagnostics/OBS02-1/1/krec.gz',
+          null,
+          SHA,
+          SHA,
+          128,
+          1,
+          0,
+          '2026-01-01T00:00:00Z',
+        );
+      await env.harness.krecBucket.put('diagnostics/OBS02-1/1/krec.gz', new Uint8Array([1, 2, 3]));
+      const sweepRes = await cronDeps.r2OrphanSweep!();
+      assert.equal(sweepRes.ok, true);
+      assert.equal(sweepRes.expiredMatchesProcessed, 1);
+      assert.equal(env.harness.krecBucket.objects.has(shotKey), false);
+      assert.equal(env.harness.krecBucket.objects.has('diagnostics/OBS02-1/1/krec.gz'), false);
+      assert.equal(
+        env.sqlite.prepare('SELECT COUNT(*) AS cnt FROM screenshots WHERE match_id = ?').get('OBS02-1')?.cnt,
+        0,
+      );
+    } finally {
+      env.sqlite.close();
+    }
+  });
+
+  it('handles missing legacy tables (503), rate limits (429), oversized bodies (413), and slow body timeouts (408)', async () => {
+    const obsLimiter = new SlidingWindowLimiter(2, 60_000);
+    const env = setupObsApp({
+      includeServerMigrations: false,
+      observabilityLimiter: obsLimiter,
+      observabilityReadDeadlineMs: 25,
+    });
+    try {
+      await env.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: 'UNAD1', roomName: 'Unadopted', mode: 'rollback', captureAllowed: true }),
+      });
+      const ctrl = env.harness.rooms.get('UNAD1')!;
+      const join = await ctrl.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+      const token = String(join.reply.reconnectToken);
+      await ctrl.handleWsMessage('c1', {
+        type: 'start-attempt',
+        mode: 'rollback',
+        delay: 0,
+        romSha256: SHA,
+        sessionSaveHash: null,
+      });
+
+      // Missing legacy tables -> graceful 503 (never unhandled 500)
+      const r1 = await env.app.request('https://worker.test/api/v2/observability/match-metrics', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'cf-connecting-ip': '198.51.100.9',
+        },
+        body: JSON.stringify({ roomId: 'UNAD1', matchId: 'UNAD1-1', attemptId: 1, frames: 10 }),
+      });
+      assert.equal(r1.status, 503);
+
+      // Slow stalled stream -> 408 timeout
+      const stalledStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Intentionally never enqueue or close.
+        },
+      });
+      interface DuplexRequestInit extends RequestInit {
+        readonly duplex: 'half';
+      }
+      const stalledInit: DuplexRequestInit = {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'cf-connecting-ip': '198.51.100.9',
+        },
+        body: stalledStream,
+        duplex: 'half',
+      };
+      const r2 = await env.app.request(
+        new Request('https://worker.test/api/v2/observability/client-events', stalledInit),
+      );
+      assert.equal(r2.status, 408);
+
+      // 3rd request from same IP -> 429 rate limited
+      const r3 = await env.app.request('https://worker.test/api/v2/observability/client-events', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'cf-connecting-ip': '198.51.100.9',
+        },
+        body: JSON.stringify({ roomId: 'UNAD1', events: [{ type: 'boot' }] }),
+      });
+      assert.equal(r3.status, 429);
+    } finally {
+      env.sqlite.close();
+    }
+  });
+
+  it('renders krec_artifacts + match_metrics inside #viewer-extras and triggers authenticated blob download', async () => {
+    interface MiniNode extends adminIo.AdminEl<MiniNode> {
+      readonly children: (MiniNode | string)[];
+      clickHandlers: Array<(ev: adminIo.AdminEvent) => void>;
+    }
+    const mkNode = (id?: string): MiniNode => {
+      const classes = new Set<string>();
+      const attrs = new Map<string, string>(id ? [['id', id]] : []);
+      const children: (MiniNode | string)[] = [];
+      const clickHandlers: Array<(ev: adminIo.AdminEvent) => void> = [];
+      const node: MiniNode = {
+        textContent: '',
+        value: '',
+        disabled: false,
+        children,
+        clickHandlers,
+        classList: {
+          add: (...t) => t.forEach((c) => classes.add(c)),
+          remove: (...t) => t.forEach((c) => classes.delete(c)),
+          toggle: (t, f) => ((f ?? !classes.has(t)) ? (classes.add(t), true) : (classes.delete(t), false)),
+          contains: (t) => classes.has(t),
+        },
+        addEventListener: (t, fn) => {
+          if (t === 'click') clickHandlers.push(fn);
+        },
+        setAttribute: (k, v) => void attrs.set(k, v),
+        getAttribute: (k) => attrs.get(k) ?? null,
+        append: (...ns) => void children.push(...ns),
+        replaceChildren: (...ns) => {
+          children.length = 0;
+          children.push(...ns);
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        click: () => undefined,
+      };
+      return node;
+    };
+    const byId = new Map(adminIo.IDS.map((id) => [id, mkNode(id)] as const));
+    const createdNodes: MiniNode[] = [];
+    const doc: adminIo.AdminDocument<MiniNode> = {
+      body: null,
+      getElementById: (id) => byId.get(id) ?? null,
+      createElement: () => {
+        const n = mkNode();
+        createdNodes.push(n);
+        return n;
+      },
+      createElementNS: () => mkNode(),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const requestedUrls: string[] = [];
+    const viewer = createAdminViewer({
+      doc,
+      $: (id) => byId.get(id)!,
+      fetchImpl: async (url) => {
+        requestedUrls.push(url);
+        if (url === '/admin/api/session-logs/1/summary') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ id: 1, match_id: 'M-ADM-1', room: 'R1', mode: 'rollback', slot: 0 }),
+            blob: async () => new Blob(),
+          };
+        }
+        if (url === '/admin/api/matches/M-ADM-1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              match_id: 'M-ADM-1',
+              frames: 1200,
+              mismatch_count: 1,
+              rollbacks: 5,
+              max_rollback_depth: 3,
+              failed_rollbacks: 0,
+            }),
+            blob: async () => new Blob(),
+          };
+        }
+        if (url === '/admin/api/krec-artifacts?match_id=M-ADM-1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              total: 1,
+              entries: [
+                {
+                  artifact_id: 'art-ui-1',
+                  match_id: 'M-ADM-1',
+                  attempt_id: 1,
+                  lifecycle: 'shared',
+                  object_key: 'shared/M-ADM-1/1/replay.gz',
+                  size_bytes: 2048,
+                  cold_boot: true,
+                  all_players_consented: true,
+                },
+              ],
+            }),
+            blob: async () => new Blob(),
+          };
+        }
+        if (url === '/admin/api/krec-artifacts/art-ui-1/download') {
+          return { ok: true, status: 200, json: async () => null, blob: async () => new Blob(['gz']) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ match_id: 'M-ADM-1', events: [] }),
+          blob: async () => new Blob(),
+        };
+      },
+      objectUrls: {
+        createObjectURL: () => (createdUrls.push(`blob:krec/${createdUrls.length + 1}`), createdUrls.at(-1)!),
+        revokeObjectURL: (u) => void revokedUrls.push(u),
+      },
+      getHeaders: () => ({ Authorization: `Bearer ${ADMIN_KEY}` }),
+      deadlineMs: 500,
+      viewportWidth: 1024,
+      showToast: () => undefined,
+      copyText: async () => true,
+    });
+
+    await viewer.openSessionLog('1');
+    await new Promise<void>((r) => setTimeout(r, 20));
+    const dlButtons = createdNodes.filter((n) => n.textContent === 'Download .krec.gz');
+    assert.equal(dlButtons.length, 1);
+    dlButtons[0]!.clickHandlers[0]!({ preventDefault() {}, stopPropagation() {} });
+    await new Promise<void>((r) => setTimeout(r, 20));
+    assert.ok(requestedUrls.includes('/admin/api/krec-artifacts/art-ui-1/download'));
+    assert.equal(createdUrls.length, 1);
+    viewer.dispose();
+    assert.equal(revokedUrls.length, 1);
+  });
+
+  it('Gate 2 security regressions: blocks cross-room IDOR (403), unconsented shared/ (403), and multi-lifecycle partial expiry', async () => {
+    const env = setupObsApp();
+    try {
+      await env.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: 'IDOR1', roomName: 'IDOR Room', mode: 'rollback', captureAllowed: true }),
+      });
+      const ctrl = env.harness.rooms.get('IDOR1')!;
+      const join = await ctrl.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+      const token = String(join.reply.reconnectToken);
+      await ctrl.handleWsMessage('c1', {
+        type: 'start-attempt',
+        mode: 'rollback',
+        delay: 0,
+        romSha256: SHA,
+        sessionSaveHash: null,
+      });
+
+      // 1. shared/ without room seat trainingConsent === 'consented' -> 403 even if header claims allPlayersConsented=true
+      const unconsentedShared = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'IDOR1',
+          idempotencyKey: 'idem-idor-unconsented',
+          maxBytes: 4096,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          header: {
+            schemaVersion: 2,
+            lifecycle: 'shared',
+            matchId: 'IDOR1-1',
+            attemptId: 1,
+            coreBuildId: SHA,
+            romSha256: SHA,
+            sessionSaveHash: null,
+            delay: 0,
+            playerCount: 1,
+            coldBoot: true,
+            allPlayersConsented: true,
+            createdAtIso: '2026-12-14T00:00:00Z',
+          },
+        }),
+      });
+      assert.equal(unconsentedShared.status, 403);
+
+      // 2. Cross-room matchId IDOR on /api/v2/uploads/token -> 403
+      const crossUpload = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          roomId: 'IDOR1',
+          idempotencyKey: 'idem-idor-cross',
+          maxBytes: 4096,
+          hasMismatch: true,
+          anyContributorWithdrawn: false,
+          header: {
+            schemaVersion: 2,
+            lifecycle: 'diagnostics',
+            matchId: 'OTHER9-1',
+            attemptId: 1,
+            coreBuildId: SHA,
+            romSha256: SHA,
+            sessionSaveHash: null,
+            delay: 0,
+            playerCount: 1,
+            coldBoot: true,
+            allPlayersConsented: false,
+            createdAtIso: '2026-12-14T00:00:00Z',
+          },
+        }),
+      });
+      assert.equal(crossUpload.status, 403);
+
+      // 3. Cross-room matchId IDOR across all 5 /api/v2/observability/* endpoints -> 403
+      const hJson = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+      assert.equal(
+        (
+          await env.app.request('https://worker.test/api/v2/observability/session-logs', {
+            method: 'POST',
+            headers: hJson,
+            body: JSON.stringify({ roomId: 'IDOR1', matchId: 'OTHER9-1', attemptId: 1 }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await env.app.request('https://worker.test/api/v2/observability/desync-events', {
+            method: 'POST',
+            headers: hJson,
+            body: JSON.stringify({
+              roomId: 'IDOR1',
+              matchId: 'OTHER9-1',
+              attemptId: 1,
+              frame: 10,
+              field: 'rdram',
+              trigger: 'auto',
+            }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await env.app.request('https://worker.test/api/v2/observability/client-events', {
+            method: 'POST',
+            headers: hJson,
+            body: JSON.stringify({ roomId: 'IDOR1', events: [{ type: 'stall', meta: { match_id: 'OTHER9-1' } }] }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await env.app.request('https://worker.test/api/v2/observability/match-metrics', {
+            method: 'POST',
+            headers: hJson,
+            body: JSON.stringify({ roomId: 'IDOR1', matchId: 'OTHER9-1', attemptId: 1, frames: 10 }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await env.app.request(
+            'https://worker.test/api/v2/observability/screenshots?roomId=IDOR1&matchId=OTHER9-1&attemptId=1&frame=10&reason=desync',
+            {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg' },
+              body: VALID_JPEG_2X2,
+            },
+          )
+        ).status,
+        403,
+      );
+
+      // 4. Multi-lifecycle partial expiration: expired 7d diagnostics/ preserves active 30d shared/ & match rows
+      const nowMs = env.getClockMs();
+      const expiredIso = new Date(nowMs - 60_000).toISOString();
+      const activeIso = new Date(nowMs + 20 * 86_400_000).toISOString();
+      const insArt = env.sqlite.prepare(
+        `INSERT INTO krec_artifacts (
+           artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
+           core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, expires_at
+         ) VALUES (?, ?, 1, ?, ?, NULL, ?, ?, 64, 1, 1, ?)`,
+      );
+      insArt.run('art-exp-diag', 'MULTI-1', 'diagnostics', 'diagnostics/MULTI-1/1/krec.gz', SHA, SHA, expiredIso);
+      insArt.run('art-live-shr', 'MULTI-1', 'shared', 'shared/MULTI-1/1/replay.gz', SHA, SHA, activeIso);
+      env.sqlite
+        .prepare('INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size) VALUES (?, 0, 10, NULL, ?, 17)')
+        .run('MULTI-1', 'diagnostics/MULTI-1/screenshots/0-10.jpg');
+      await env.harness.krecBucket.put('diagnostics/MULTI-1/1/krec.gz', new Uint8Array([1]));
+      await env.harness.krecBucket.put('shared/MULTI-1/1/replay.gz', new Uint8Array([2]));
+      await env.harness.krecBucket.put('diagnostics/MULTI-1/screenshots/0-10.jpg', VALID_JPEG_2X2);
+
+      const cron = createCloudflareCronDeps({ DB: env.db, KREC_BUCKET: env.harness.krecBucket }, nowMs);
+      const sweep = await cron.r2OrphanSweep!();
+      assert.equal(sweep.ok, true);
+      assert.equal(env.harness.krecBucket.objects.has('diagnostics/MULTI-1/1/krec.gz'), false);
+      assert.equal(env.harness.krecBucket.objects.has('shared/MULTI-1/1/replay.gz'), true);
+      assert.equal(env.harness.krecBucket.objects.has('diagnostics/MULTI-1/screenshots/0-10.jpg'), true);
+      assert.equal(
+        env.sqlite.prepare("SELECT COUNT(*) AS c FROM krec_artifacts WHERE match_id = 'MULTI-1'").get()?.c,
+        1,
+      );
+      assert.equal(env.sqlite.prepare("SELECT COUNT(*) AS c FROM screenshots WHERE match_id = 'MULTI-1'").get()?.c, 1);
+    } finally {
+      env.sqlite.close();
+    }
+  });
+});

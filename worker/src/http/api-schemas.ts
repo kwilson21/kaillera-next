@@ -72,6 +72,7 @@ export const UploadTokenBodySchema = z
     unresolvedFlagged: z.boolean().optional(),
     receiverSlot: z.number().int().min(0).max(3).optional(),
     segment: z.string().min(1).max(64).optional(),
+    artifactKind: z.enum(['krec', 'session-save']).optional(),
     header: KrecHeaderSchema,
   })
   .strict();

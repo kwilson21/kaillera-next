@@ -22,6 +22,9 @@ export type DeviceType = z.infer<typeof DeviceTypeSchema>;
 export const InputTypeSchema = z.enum(['keyboard', 'gamepad']);
 export type InputType = z.infer<typeof InputTypeSchema>;
 
+export const TrainingConsentStatusSchema = z.enum(['unknown', 'consented', 'declined', 'withdrawn']);
+export type TrainingConsentStatus = z.infer<typeof TrainingConsentStatusSchema>;
+
 export const SfuPeerSchema = z
   .object({
     slot: SlotSchema,
@@ -48,6 +51,7 @@ export const SeatViewSchema = z
     sealedAtFrame: FrameSchema.nullable(),
     deviceType: DeviceTypeSchema.optional(),
     inputType: InputTypeSchema.optional(),
+    trainingConsent: TrainingConsentStatusSchema.optional(),
   })
   .strict();
 
@@ -87,6 +91,7 @@ export const RoomViewSchema = z
     sfuPeers: z.array(SfuPeerSchema).max(MAX_PLAYERS).optional(),
     spectatorCount: z.number().int().min(0),
     spectators: z.array(SpectatorViewSchema).max(MAX_SPECTATORS).optional(),
+    anyContributorWithdrawn: z.boolean().optional(),
     state: z.enum(['lobby', 'playing', 'closed']),
   })
   .strict();
@@ -129,6 +134,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
       capabilities: z.array(z.string().min(1)).max(32),
       deviceType: DeviceTypeSchema.optional(),
       inputType: InputTypeSchema.optional(),
+      trainingConsent: TrainingConsentStatusSchema.optional(),
     })
     .strict(),
   z
@@ -161,6 +167,12 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
     .object({
       type: z.literal('set-input-type'),
       inputType: InputTypeSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('set-training-consent'),
+      consent: TrainingConsentStatusSchema,
     })
     .strict(),
   z

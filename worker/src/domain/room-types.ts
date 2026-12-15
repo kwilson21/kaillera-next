@@ -1,4 +1,10 @@
-import type { DeviceType, GameMode, InputType, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
+import type {
+  DeviceType,
+  GameMode,
+  InputType,
+  SfuProvider,
+  TrainingConsentStatus,
+} from '../../../shared/protocol/room-schemas.ts';
 
 export interface SeatRecord {
   readonly slot: number;
@@ -13,6 +19,7 @@ export interface SeatRecord {
   sealedAtFrame: number | null;
   deviceType?: DeviceType | undefined;
   inputType?: InputType | undefined;
+  trainingConsent?: TrainingConsentStatus | undefined;
 }
 
 export interface ResultSettlement {
@@ -103,6 +110,7 @@ export interface RoomDomainOptions {
   readonly captureAllowed: boolean;
   readonly nowMs: number;
   readonly sfuProvider?: SfuProvider | null | undefined;
+  readonly romSharingAllowed?: boolean | undefined;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }

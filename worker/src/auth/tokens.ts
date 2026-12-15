@@ -41,9 +41,34 @@ const UploadClaimsSchema = z
     matchId: z.string().min(1).max(128),
     attemptId: z.number().int().min(0),
     slot: z.number().int().min(0).max(3),
-    artifactKind: z.enum(['session-log', 'screenshot', 'og-preview', 'diagnostics', 'training', 'shared']),
+    artifactKind: z.enum([
+      'session-log',
+      'screenshot',
+      'og-preview',
+      'diagnostics',
+      'training',
+      'shared',
+      'session-save',
+    ]),
     lifecycle: KrecLifecycleSchema.optional(),
     r2Key: z.string().min(1).max(256).optional(),
+    sessionSaveKey: z.string().min(1).max(256).nullable().optional(),
+    sessionSaveHash: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .nullable()
+      .optional(),
+    coreBuildId: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    romSha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    coldBoot: z.boolean().optional(),
+    allPlayersConsented: z.boolean().optional(),
+    expiresAtIso: z.string().datetime().optional(),
     idempotencyKey: z.string().min(8).max(128),
     maxBytes: z
       .number()

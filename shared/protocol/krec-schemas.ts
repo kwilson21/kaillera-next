@@ -24,7 +24,13 @@ export const KrecHeaderSchema = z
   .object({
     schemaVersion: z.literal(2),
     lifecycle: KrecLifecycleSchema,
-    matchId: z.string().min(1).max(128),
+    matchId: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine((v) => v !== '.' && v !== '..' && !v.includes('..') && !/[/\\\0]/.test(v), {
+        message: 'matchId must be a safe path segment',
+      }),
     attemptId: AttemptIdSchema,
     coreBuildId: Sha256HexSchema,
     romSha256: Sha256HexSchema,

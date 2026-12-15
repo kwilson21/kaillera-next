@@ -87,6 +87,45 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
     for (const u of activeUrls) objectUrls.revokeObjectURL(u);
     activeUrls.clear();
   };
+  const triggerBlobDownload = async (v: ViewState<E>, url: string, filename: string, errMsg: string) => {
+    try {
+      const blob = await io.requestAdminWithBody(
+        fetchImpl,
+        url,
+        getHeaders(),
+        deadlineMs,
+        v.controller.signal,
+        (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.blob();
+        },
+      );
+      const objUrl = objectUrls.createObjectURL(blob);
+      activeUrls.add(objUrl);
+      if (disposed || sessionView !== v) {
+        revokeUrl(objUrl);
+        return;
+      }
+      h('a', undefined, undefined, { href: objUrl, download: filename }).click?.();
+      const t = setTimeout(() => {
+        timers.delete(t);
+        revokeUrl(objUrl);
+      }, 1000);
+      timers.add(t);
+    } catch {
+      if (!disposed && sessionView === v) showToast(errMsg);
+    }
+  };
+  const formatMetricsLine = (mm: m.MatchMetricsEntry): string => {
+    const parts = [
+      mm.frames != null ? `frames=${mm.frames}` : null,
+      mm.mismatch_count != null ? `mismatches=${mm.mismatch_count}` : null,
+      mm.rollbacks != null ? `rollbacks=${mm.rollbacks}` : null,
+      mm.max_rollback_depth != null ? `maxDepth=${mm.max_rollback_depth}` : null,
+      mm.failed_rollbacks != null ? `failedRb=${mm.failed_rollbacks}` : null,
+    ].filter((x): x is string => x !== null);
+    return parts.length ? parts.join(' · ') : 'recorded';
+  };
   const resetViewer = () => {
     auditReq?.abort();
     auditReq = null;
@@ -284,12 +323,56 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
         if (!data.match_id && !data.room) return;
         const extras = $('viewer-extras'),
           tlHost = h('div', undefined, 'Loading timeline…'),
-          vHost = h('div', undefined, data.match_id ? 'Loading screenshot comparisons…' : '');
+          vHost = h('div', undefined, data.match_id ? 'Loading screenshot comparisons…' : ''),
+          mmHost = h('div', 'krec-metrics-host'),
+          krecHost = h('div', 'krec-artifacts-host');
         if (data.gameplay_diagnosis) extras.append(h('p', undefined, data.gameplay_diagnosis));
-        extras.append(vHost, tlHost);
+        extras.append(mmHost, krecHost, vHost, tlHost);
         const qs = new URLSearchParams();
         if (data.match_id) qs.set('match_id', data.match_id);
         if (data.room) qs.set('room', data.room);
+        if (data.match_id) {
+          void req(`/admin/api/matches/${encodeURIComponent(data.match_id)}`, ctrl.signal).then(
+            (j) => {
+              const mm = m.parseMatchMetricsResponse(j);
+              if (disposed || sessionView !== v || !mm) return;
+              const box = h('div', 'tl-card');
+              box.append(h('div', 'tl-title', 'Match metrics'), h('div', 'dim', formatMetricsLine(mm)));
+              mmHost.replaceChildren(box);
+            },
+            () => undefined,
+          );
+          void req(`/admin/api/krec-artifacts?match_id=${encodeURIComponent(data.match_id)}`, ctrl.signal).then(
+            (j) => {
+              const arts = m.parseKrecArtifactsResponse(j);
+              if (disposed || sessionView !== v || !arts || arts.length === 0) return;
+              const card = h('div', 'tl-card');
+              card.append(h('div', 'tl-title', `KREC artifacts (${arts.length})`));
+              for (const art of arts) {
+                const rowEl = h('div', 'krec-artifact-row');
+                const metaText = `${art.lifecycle} · attempt ${art.attempt_id} · ${art.size_bytes}B · cold=${art.cold_boot ? 'yes' : 'no'} · consent=${art.all_players_consented ? 'yes' : 'no'}`;
+                const btn = h('button', 'btn-small', 'Download .krec.gz', { type: 'button' });
+                btn.addEventListener('click', () => {
+                  if (btn.disabled) return;
+                  btn.disabled = true;
+                  const dlUrl = `/admin/api/krec-artifacts/${encodeURIComponent(art.artifact_id)}/download`;
+                  void triggerBlobDownload(
+                    v,
+                    dlUrl,
+                    `${art.artifact_id}.krec.gz`,
+                    'Could not download .krec artifact',
+                  ).finally(() => {
+                    if (!disposed && sessionView === v) btn.disabled = false;
+                  });
+                });
+                rowEl.append(h('span', undefined, `${metaText} `), btn);
+                card.append(rowEl);
+              }
+              krecHost.replaceChildren(card);
+            },
+            () => undefined,
+          );
+        }
         void req(`/admin/api/session-timeline?${qs}`, ctrl.signal).then(
           (j) => {
             const ev = m.parseTimelineResponse(j);
@@ -349,32 +432,12 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
       if (!v?.data || btn.disabled) return;
       btn.disabled = true;
       try {
-        const expUrl = `/admin/api/session-logs/${encodeURIComponent(v.id)}/export`;
-        const blob = await io.requestAdminWithBody(
-          fetchImpl,
-          expUrl,
-          getHeaders(),
-          deadlineMs,
-          v.controller.signal,
-          (res) => {
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.blob();
-          },
+        await triggerBlobDownload(
+          v,
+          `/admin/api/session-logs/${encodeURIComponent(v.id)}/export`,
+          `session-${v.id}.jsonl`,
+          'Could not download the raw log',
         );
-        const url = objectUrls.createObjectURL(blob);
-        activeUrls.add(url);
-        if (disposed || sessionView !== v) {
-          revokeUrl(url);
-          return;
-        }
-        h('a', undefined, undefined, { href: url, download: `session-${v.id}.jsonl` }).click?.();
-        const t = setTimeout(() => {
-          timers.delete(t);
-          revokeUrl(url);
-        }, 1000);
-        timers.add(t);
-      } catch {
-        if (!disposed && sessionView === v) showToast('Could not download the raw log');
       } finally {
         if (!disposed && sessionView === v) btn.disabled = false;
       }

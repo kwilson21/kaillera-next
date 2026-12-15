@@ -1,9 +1,32 @@
 import type { Context, Hono } from 'hono';
+import { sanitizeUserText } from '../auth/admin.ts';
 import { issueUploadToken, verifyReconnectToken, verifyUploadToken } from '../auth/tokens.ts';
 import { evaluateKrecUpload, sessionSaveObjectKey, type EvaluateKrecUploadOptions } from '../r2/lifecycles.ts';
 import { UploadTokenBodySchema, type IssuedUploadRecord } from './api-schemas.ts';
+import { isSafeR2Segment } from './admin-d1-shared.ts';
+import { isMissingTableMessage, readLimitedBytes } from './observability-schemas.ts';
+import { getIsolateUploadLimiter } from './rate-limit.ts';
 import type { WorkerAppDeps } from './worker-bindings.ts';
 import { parseStrictJson, validationErrorResponse } from './zod-middleware.ts';
+
+const SESSION_SAVE_MAX_BYTES = 512 * 1024;
+const UPLOAD_READ_DEADLINE_MS = 15_000;
+const MAX_IDEMPOTENCY_ENTRIES = 4096;
+const ZERO_SHA = '0'.repeat(64);
+
+function uploadClientIp(c: Context): string {
+  const raw = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
+  return sanitizeUserText(raw, 128) || 'unknown';
+}
+
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  let hex = '';
+  for (let i = 0; i < digest.byteLength; i += 1) {
+    hex += digest[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
 
 interface MutableEvalKrecOptions {
   hasMismatch: boolean;
@@ -52,10 +75,15 @@ export function buildEvalOptions(
   return opts;
 }
 
-/** Evicts expired upload idempotency records once the isolate cache reaches capacity. */
+/** Evicts expired and oldest upload idempotency records to enforce bounded isolate cache size. */
 export function pruneExpiredUploadCache(cache: Map<string, IssuedUploadRecord>, nowSec: number): void {
   if (cache.size < 256) return;
   for (const [k, v] of cache.entries()) if (v.expiresAtSec <= nowSec) cache.delete(k);
+  while (cache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
 }
 
 /** Validates a signed upload token and stores an artifact payload into R2. */
@@ -65,10 +93,15 @@ export async function handleArtifactUpload(
   nowMs: () => number,
   pathKeyParam: string | null,
 ): Promise<Response> {
+  const uploadLimiter = deps.uploadLimiter ?? getIsolateUploadLimiter();
+  if (!uploadLimiter.allow(uploadClientIp(c), nowMs())) {
+    return c.json({ error: 'Upload rate-limited' }, 429);
+  }
   const rawToken = extractBearerToken(c.req.header('authorization'));
   if (!rawToken) return c.json({ error: 'Bearer upload token required' }, 401);
 
-  const nowSec = Math.floor(nowMs() / 1000);
+  const now = nowMs();
+  const nowSec = Math.floor(now / 1000);
   const claims = await verifyUploadToken(rawToken, deps.tokenSigningSecret, nowSec);
   if (!claims) return c.json({ error: 'Invalid or expired upload token' }, 401);
 
@@ -93,24 +126,29 @@ export async function handleArtifactUpload(
     return c.json({ error: 'R2 upload bucket not configured' }, 503);
   }
 
-  const contentLengthHeader = c.req.header('content-length');
-  if (contentLengthHeader !== undefined) {
-    const declaredBytes = Number(contentLengthHeader);
-    if (Number.isFinite(declaredBytes) && declaredBytes > claims.maxBytes) {
-      return c.json({ error: 'Payload exceeds upload token maxBytes' }, 413);
-    }
+  const read = await readLimitedBytes(c.req.raw, claims.maxBytes, deps.uploadReadDeadlineMs ?? UPLOAD_READ_DEADLINE_MS);
+  if (read.kind === 'timeout') {
+    return c.json({ error: 'Upload body read timed out' }, 408);
   }
-
-  const rawBytes = new Uint8Array(await c.req.raw.arrayBuffer());
+  if (read.kind === 'too-large') {
+    return c.json({ error: 'Payload exceeds upload token maxBytes' }, 413);
+  }
+  const rawBytes = read.bytes;
   if (rawBytes.byteLength === 0) {
     return c.json({ error: 'Empty upload payload' }, 400);
   }
-  if (rawBytes.byteLength > claims.maxBytes) {
-    return c.json({ error: 'Payload exceeds upload token maxBytes' }, 413);
+  if (claims.artifactKind === 'session-save') {
+    if (!claims.sessionSaveHash) {
+      return c.json({ error: 'Signed session-save token missing sessionSaveHash' }, 400);
+    }
+    const actualHash = await sha256Hex(rawBytes);
+    if (actualHash !== claims.sessionSaveHash) {
+      return c.json({ error: 'Uploaded session-save SHA-256 does not match signed token' }, 400);
+    }
   }
 
   await deps.krecBucket.put(claims.r2Key, rawBytes, {
-    httpMetadata: { contentType: c.req.header('content-type') ?? 'application/gzip' },
+    httpMetadata: { contentType: 'application/gzip' },
     customMetadata: {
       roomId: claims.roomId,
       matchId: claims.matchId,
@@ -120,6 +158,39 @@ export async function handleArtifactUpload(
       idempotencyKey: claims.idempotencyKey,
     },
   });
+
+  if (deps.db && claims.artifactKind !== 'session-save') {
+    const nowIso = new Date(now).toISOString();
+    const expiresAt = claims.expiresAtIso ?? new Date(now + 7 * 86_400_000).toISOString();
+    try {
+      await deps.db
+        .prepare(
+          `INSERT INTO krec_artifacts (
+             artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
+             core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(object_key) DO NOTHING`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          claims.matchId,
+          claims.attemptId,
+          claims.lifecycle,
+          claims.r2Key,
+          claims.sessionSaveKey ?? null,
+          claims.coreBuildId ?? ZERO_SHA,
+          claims.romSha256 ?? ZERO_SHA,
+          rawBytes.byteLength,
+          claims.coldBoot ? 1 : 0,
+          claims.allPlayersConsented ? 1 : 0,
+          nowIso,
+          expiresAt,
+        )
+        .run();
+    } catch (err) {
+      if (!(err instanceof Error && isMissingTableMessage(err.message))) throw err;
+    }
+  }
 
   return c.json(
     {
@@ -140,11 +211,16 @@ export function registerUploadRoutes({
   uploadTokenTtlSec,
   uploadIdempotencyCache,
 }: UploadRoutesConfig): void {
+  const uploadLimiter = deps.uploadLimiter ?? getIsolateUploadLimiter();
   app.post('/api/v2/uploads/token', async (c) => {
+    const now = nowMs();
+    if (!uploadLimiter.allow(uploadClientIp(c), now)) {
+      return c.json({ error: 'Upload token rate-limited' }, 429);
+    }
     const parsed = await parseStrictJson(c.req.raw, UploadTokenBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const body = parsed.data;
-    const nowSec = Math.floor(nowMs() / 1000);
+    const nowSec = Math.floor(now / 1000);
 
     const rawToken = body.reconnectToken ?? extractBearerToken(c.req.header('authorization'));
     if (!rawToken) return c.json({ error: 'Valid reconnectToken required' }, 401);
@@ -181,23 +257,70 @@ export function registerUploadRoutes({
     if (scope.romSha256 !== null && scope.romSha256 !== undefined && body.header.romSha256 !== scope.romSha256) {
       return c.json({ error: 'ROM hash does not match active room attempt' }, 409);
     }
+    if (!isSafeR2Segment(body.header.matchId)) {
+      return c.json({ error: 'Invalid matchId path segment' }, 403);
+    }
+    const expectedMatchPrefix = `${body.roomId}-${scope.attemptId}`;
+    if (body.header.matchId !== expectedMatchPrefix && !body.header.matchId.startsWith(`${expectedMatchPrefix}-`)) {
+      return c.json({ error: 'matchId does not match authenticated room attempt' }, 403);
+    }
+    if (
+      scope.sessionSaveHash !== null &&
+      scope.sessionSaveHash !== undefined &&
+      body.header.sessionSaveHash !== scope.sessionSaveHash
+    ) {
+      return c.json({ error: 'sessionSaveHash does not match active room attempt' }, 403);
+    }
     if (body.header.lifecycle === 'training' && body.receiverSlot !== undefined && body.receiverSlot !== scope.slot) {
       return c.json({ error: 'receiverSlot must match authenticated seat' }, 403);
     }
 
+    const needsConsentCheck = body.header.lifecycle === 'training' || body.header.lifecycle === 'shared';
+    const roomView = needsConsentCheck ? await deps.rooms.getRoomView(body.roomId) : null;
+    if (needsConsentCheck && !roomView) {
+      return c.json({ error: 'Room view unavailable for consent verification' }, 403);
+    }
+    const occupiedSeats = roomView ? roomView.seats.filter((s) => s.pid !== null) : [];
+    const allSeatedConsented = !needsConsentCheck
+      ? true
+      : occupiedSeats.length > 0 && occupiedSeats.every((s) => s.trainingConsent === 'consented');
+    const roomWithdrawn = Boolean(
+      roomView?.anyContributorWithdrawn || occupiedSeats.some((s) => s.trainingConsent === 'withdrawn'),
+    );
     const authoritativeHeader = {
       ...body.header,
       attemptId: scope.attemptId,
       romSha256: scope.romSha256 ?? body.header.romSha256,
-      allPlayersConsented: body.header.allPlayersConsented && Boolean(scope.captureAllowed),
+      allPlayersConsented:
+        body.header.allPlayersConsented && Boolean(scope.captureAllowed) && allSeatedConsented && !roomWithdrawn,
     };
-    const decision = evaluateKrecUpload(
-      authoritativeHeader,
-      buildEvalOptions(body, scope.slot, authoritativeHeader.lifecycle),
+    const evalOpts = buildEvalOptions(
+      { ...body, anyContributorWithdrawn: body.anyContributorWithdrawn || roomWithdrawn },
+      scope.slot,
+      authoritativeHeader.lifecycle,
     );
+    const decision = evaluateKrecUpload(authoritativeHeader, evalOpts);
     if (!decision.allowed || !decision.objectKey) {
       return c.json({ error: decision.reason ?? 'Upload lifecycle policy rejected request' }, 403);
     }
+
+    const isSessionSave = body.artifactKind === 'session-save';
+    if (isSessionSave) {
+      if (authoritativeHeader.lifecycle !== 'diagnostics' && authoritativeHeader.lifecycle !== 'shared') {
+        return c.json({ error: 'session-save upload is only valid for diagnostics/ or shared/ lifecycles' }, 400);
+      }
+      if (!authoritativeHeader.sessionSaveHash) {
+        return c.json({ error: 'session-save upload requires non-null header.sessionSaveHash' }, 400);
+      }
+      if (body.maxBytes > SESSION_SAVE_MAX_BYTES) {
+        return c.json({ error: 'session-save maxBytes must be <= 512 KiB' }, 400);
+      }
+    }
+
+    const sessionSaveKey = authoritativeHeader.sessionSaveHash
+      ? sessionSaveObjectKey(authoritativeHeader.lifecycle, authoritativeHeader.sessionSaveHash)
+      : null;
+    const targetObjectKey = isSessionSave && sessionSaveKey ? sessionSaveKey : decision.objectKey;
 
     const cacheKey = `${body.roomId}:${claims.pid}:${body.idempotencyKey}`;
     const fingerprint = JSON.stringify({
@@ -208,7 +331,9 @@ export function registerUploadRoutes({
       slot: scope.slot,
       seatGeneration: scope.seatGeneration,
       lifecycle: authoritativeHeader.lifecycle,
-      objectKey: decision.objectKey,
+      artifactKind: isSessionSave ? 'session-save' : authoritativeHeader.lifecycle,
+      objectKey: targetObjectKey,
+      sessionSaveHash: authoritativeHeader.sessionSaveHash,
       maxBytes: body.maxBytes,
     });
     const existing = uploadIdempotencyCache.get(cacheKey);
@@ -230,6 +355,7 @@ export function registerUploadRoutes({
 
     pruneExpiredUploadCache(uploadIdempotencyCache, nowSec);
     const expiresAtSec = nowSec + uploadTokenTtlSec;
+    const artifactExpiresAtIso = new Date(now + decision.retentionDays * 86_400_000).toISOString();
     const token = await issueUploadToken(
       {
         kind: 'upload',
@@ -237,30 +363,34 @@ export function registerUploadRoutes({
         matchId: authoritativeHeader.matchId,
         attemptId: scope.attemptId,
         slot: scope.slot,
-        artifactKind: authoritativeHeader.lifecycle,
+        artifactKind: isSessionSave ? 'session-save' : authoritativeHeader.lifecycle,
         lifecycle: authoritativeHeader.lifecycle,
-        r2Key: decision.objectKey,
+        r2Key: targetObjectKey,
+        sessionSaveKey,
+        sessionSaveHash: authoritativeHeader.sessionSaveHash,
+        coreBuildId: authoritativeHeader.coreBuildId,
+        romSha256: authoritativeHeader.romSha256,
+        coldBoot: authoritativeHeader.coldBoot,
+        allPlayersConsented: authoritativeHeader.allPlayersConsented,
+        expiresAtIso: artifactExpiresAtIso,
         idempotencyKey: body.idempotencyKey,
         maxBytes: body.maxBytes,
         exp: expiresAtSec,
       },
       deps.tokenSigningSecret,
     );
-    const sessionSaveKey = authoritativeHeader.sessionSaveHash
-      ? sessionSaveObjectKey(authoritativeHeader.lifecycle, authoritativeHeader.sessionSaveHash)
-      : null;
 
     uploadIdempotencyCache.set(cacheKey, {
       fingerprint,
       token,
-      objectKey: decision.objectKey,
+      objectKey: targetObjectKey,
       retentionDays: decision.retentionDays,
       sessionSaveKey,
       expiresAtSec,
     });
 
     return c.json(
-      { token, objectKey: decision.objectKey, retentionDays: decision.retentionDays, sessionSaveKey, expiresAtSec },
+      { token, objectKey: targetObjectKey, retentionDays: decision.retentionDays, sessionSaveKey, expiresAtSec },
       200,
     );
   });

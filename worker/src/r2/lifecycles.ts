@@ -29,7 +29,21 @@ export interface EvaluateKrecUploadOptions {
   readonly segment?: string;
 }
 
+function isSafeKrecSegment(segment: string): boolean {
+  return (
+    segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes('..') && !/[/\\\0]/.test(segment)
+  );
+}
+
 export function evaluateKrecUpload(header: KrecHeader, opts: EvaluateKrecUploadOptions): LifecycleGateDecision {
+  if (!isSafeKrecSegment(header.matchId)) {
+    return {
+      allowed: false,
+      reason: 'Invalid matchId path segment',
+      objectKey: null,
+      retentionDays: 0,
+    };
+  }
   if (header.lifecycle === 'diagnostics') {
     if (!opts.hasMismatch) {
       return {
