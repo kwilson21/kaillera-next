@@ -42,6 +42,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           KREC_BUCKET_NAME: ${{ vars.KREC_BUCKET_NAME }}
+          R2_SWEEP_MAX_AGE_HOURS: ${{ vars.R2_SWEEP_MAX_AGE_HOURS }}
           SWEEP_TRIGGER_URL: ${{ secrets.R2_SWEEP_TRIGGER_URL }}
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
@@ -51,25 +52,54 @@ jobs:
             exit 0
           fi
           echo "live_sweep=true" >> "$GITHUB_OUTPUT"
+          TRIGGERED="false"
+          TRIGGER_STARTED_MS=""
           if [ -n "${SWEEP_TRIGGER_URL:-}" ] && [ -n "${ADMIN_KEY:-}" ]; then
+            TRIGGERED="true"
+            TRIGGER_STARTED_MS="$(node -e "console.log(Date.now())")"
             curl -fsS -X POST "${SWEEP_TRIGGER_URL}" -H "Authorization: Bearer ${ADMIN_KEY}"
           fi
+          export TRIGGERED TRIGGER_STARTED_MS
           BUCKET="${KREC_BUCKET_NAME:-kaillera-next-krec}"
           npx wrangler r2 object get "${BUCKET}/health-stamps/r2-orphan-sweep.json" --remote --file /tmp/cf-r2-sweep.json
           node - <<'JS'
           const fs = require('node:fs');
           const stamp = JSON.parse(fs.readFileSync('/tmp/cf-r2-sweep.json', 'utf8'));
-          if (stamp.lastConclusion !== 'success' || !stamp.lastSuccessAt) {
+          if (stamp.lastConclusion !== 'success' || typeof stamp.lastSuccessAt !== 'string' || !stamp.lastSuccessAt) {
             throw new Error(`Cloudflare R2 sweep stamp was not healthy: ${JSON.stringify(stamp)}`);
           }
-          console.log('Verified Cloudflare R2 sweep stamp:', stamp.lastSuccessAt);
+          const lastMs = Date.parse(stamp.lastSuccessAt);
+          if (!Number.isFinite(lastMs)) {
+            throw new Error(`Cloudflare R2 sweep stamp has invalid lastSuccessAt: ${stamp.lastSuccessAt}`);
+          }
+          const rawMaxAge = Number(process.env.R2_SWEEP_MAX_AGE_HOURS || '36');
+          const maxAgeHours = Number.isFinite(rawMaxAge) && rawMaxAge > 0 ? rawMaxAge : 36;
+          const ageHours = (Date.now() - lastMs) / 3_600_000;
+          if (ageHours < -1 || ageHours > maxAgeHours) {
+            throw new Error(
+              `Cloudflare R2 sweep stamp is stale/invalid (age=${ageHours.toFixed(2)}h, max=${maxAgeHours}h, lastSuccessAt=${stamp.lastSuccessAt})`,
+            );
+          }
+          if (process.env.TRIGGERED === 'true') {
+            const startedMs = Number(process.env.TRIGGER_STARTED_MS || '0');
+            if (!Number.isFinite(startedMs) || startedMs <= 0 || lastMs + 2_000 < startedMs) {
+              throw new Error(
+                `Triggered R2 sweep did not advance remote stamp (started=${startedMs}, lastSuccessAt=${stamp.lastSuccessAt})`,
+              );
+            }
+          }
+          const normalizedIso = new Date(lastMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `remote_last_success_at=${normalizedIso}\n`);
+          console.log('Verified fresh Cloudflare R2 sweep stamp:', normalizedIso);
           JS
 
       - name: Record K6 scheduled-job health timestamp
+        id: record_health
         if: always() && (steps.sweep.outputs.live_sweep == 'true' || job.status != 'success')
         env:
           JOB_STATUS: ${{ job.status }}
           RUN_ID: ${{ github.run_id }}
+          REMOTE_LAST_SUCCESS_AT: ${{ steps.sweep.outputs.remote_last_success_at }}
         run: |
           node - <<'JS'
           const fs = require('node:fs');
@@ -77,11 +107,14 @@ jobs:
           const outPath = path.resolve('governance/job-health/r2-orphan-sweep.json');
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           const prev = fs.existsSync(outPath) ? JSON.parse(fs.readFileSync(outPath, 'utf8')) : {};
-          const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
           const status = process.env.JOB_STATUS === 'success' ? 'success' : 'failure';
-          const lastSuccessAt = status === 'success' ? now : prev.lastSuccessAt;
-          if (typeof lastSuccessAt !== 'string' || !lastSuccessAt) {
-            throw new Error('Refusing to fabricate lastSuccessAt on failed run without prior success stamp.');
+          const lastSuccessAt = status === 'success' ? process.env.REMOTE_LAST_SUCCESS_AT : prev.lastSuccessAt;
+          if (typeof lastSuccessAt !== 'string' || !lastSuccessAt || !Number.isFinite(Date.parse(lastSuccessAt))) {
+            throw new Error(
+              status === 'success'
+                ? 'Refusing to fabricate lastSuccessAt without verified remote_last_success_at output.'
+                : 'Refusing to fabricate lastSuccessAt on failed run without prior success stamp.',
+            );
           }
           const stamp = {
             job: 'r2-orphan-sweep',
@@ -97,14 +130,16 @@ jobs:
           JS
 
       - name: Validate K6 job-health ledger
+        if: success() && steps.record_health.outcome == 'success'
         run: npm run jobs:check
 
       - name: Open or update K6 health PR
-        if: success() && steps.sweep.outputs.live_sweep == 'true'
+        if: always() && steps.record_health.outcome == 'success' && (steps.sweep.outputs.live_sweep == 'true' || job.status != 'success')
         env:
           GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
         run: |
-          if git diff --quiet governance/job-health/r2-orphan-sweep.json; then
+          if [ -z "$(git status --porcelain -- governance/job-health/r2-orphan-sweep.json)" ]; then
             echo "No R2 orphan sweep health-stamp changes to commit."
             exit 0
           fi
@@ -113,15 +148,23 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
           git add governance/job-health/r2-orphan-sweep.json
-          git commit -m "chore(r2): update r2-orphan-sweep K6 health stamp"
+          if [ "${JOB_STATUS}" = "success" ]; then
+            COMMIT_MSG="chore(r2): update r2-orphan-sweep K6 health stamp"
+            PR_TITLE="chore(r2): update r2-orphan-sweep K6 health stamp"
+            BODY="Automated daily R2 retention & orphan-sweep health update (run ${{ github.run_id }})."
+          else
+            COMMIT_MSG="chore(r2): record failed r2-orphan-sweep K6 health stamp"
+            PR_TITLE="chore(r2): record failed r2-orphan-sweep K6 health stamp"
+            BODY="Automated R2 orphan-sweep failure health-stamp update (run ${{ github.run_id }} FAILED; inspect workflow logs)."
+          fi
+          git commit -m "$COMMIT_MSG"
           git fetch origin "$BRANCH" || true
           git push --force-with-lease origin "$BRANCH"
 
-          BODY="Automated daily R2 retention & orphan-sweep health update (run ${{ github.run_id }})."
           if gh pr view "$BRANCH" >/dev/null 2>&1; then
-            gh pr edit "$BRANCH" --body "$BODY"
+            gh pr edit "$BRANCH" --title "$PR_TITLE" --body "$BODY"
           else
             gh pr create --base main --head "$BRANCH" \
-              --title "chore(r2): update r2-orphan-sweep K6 health stamp" \
+              --title "$PR_TITLE" \
               --body "$BODY"
           fi

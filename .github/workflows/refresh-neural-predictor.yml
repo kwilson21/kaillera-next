@@ -32,8 +32,14 @@ jobs:
         env:
           PROD_URL: ${{ secrets.PROD_URL }}
           PROD_KEY: ${{ secrets.PROD_KEY }}
+          DATASET_DIR: ${{ vars.TRAINING_DATASET_DIR }}
         run: |
-          python3 tools/train_neural_predictor.py
+          if [ -n "${DATASET_DIR:-}" ] && [ -d "${DATASET_DIR}" ] && [ -n "$(find "${DATASET_DIR}" -maxdepth 4 \( -name '*.krec' -o -name '*.krec.gz' \) -print -quit)" ]; then
+            python3 -m tools.training.train_predictor --dataset-dir "${DATASET_DIR}" --output web/static/neural_predictor_model.json
+          else
+            echo "No consented .krec dataset directory configured; running v2 native trainer verification-only mode."
+            python3 -m tools.training.train_predictor --verify-only
+          fi
           python3 tools/benchmark_neural_predictor.py
 
       - name: Run v2 training unit & schema contract tests
@@ -41,6 +47,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/training -v
 
       - name: Record K6 scheduled-job health timestamp
+        id: record_health
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
@@ -70,6 +77,7 @@ jobs:
 
       - name: Check for model update
         id: diff
+        if: success()
         run: |
           python3 -c '
           import json, subprocess, sys
@@ -90,11 +98,19 @@ jobs:
           ' "$GITHUB_OUTPUT"
 
       - name: Open or update refresh PR
-        if: success() && steps.diff.outputs.changed == 'true'
+        if: always() && steps.record_health.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          MODEL_CHANGED: ${{ steps.diff.outputs.changed }}
         run: |
-          if git diff --quiet web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json; then
+          if [ "${JOB_STATUS}" != "success" ] || [ "${MODEL_CHANGED:-false}" != "true" ]; then
+            git checkout -- web/static/neural_predictor_model.json || true
+            FILES=(governance/job-health/refresh-neural-predictor.json)
+          else
+            FILES=(web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json)
+          fi
+          if [ -z "$(git status --porcelain -- "${FILES[@]}")" ]; then
             echo "No model or job-health changes to commit."
             exit 0
           fi
@@ -102,12 +118,16 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json
-          git commit -m "chore(predictor): refresh prod-calibrated neural input predictor and K6 health stamp"
-          git fetch origin "$BRANCH" || true
-          git push --force-with-lease origin "$BRANCH"
+          git add "${FILES[@]}"
 
-          SUMMARY="$(python3 - <<'PY'
+          if [ "${JOB_STATUS}" != "success" ]; then
+            COMMIT_MSG="chore(predictor): record failed refresh-neural-predictor K6 health stamp"
+            PR_TITLE="chore(predictor): record failed refresh-neural-predictor K6 health stamp"
+            SUMMARY="Automated weekly neural-predictor refresh FAILED (run ${{ github.run_id }}). Recorded K6 failure health stamp with model weights untouched; inspect workflow logs."
+          elif [ "${MODEL_CHANGED:-false}" = "true" ]; then
+            COMMIT_MSG="chore(predictor): refresh prod-calibrated neural input predictor and K6 health stamp"
+            PR_TITLE="chore(predictor): refresh prod-calibrated neural input predictor"
+            SUMMARY="$(python3 - <<'PY'
           import json
           d = json.load(open("web/static/neural_predictor_model.json"))
           v = d["verification"]
@@ -120,11 +140,20 @@ jobs:
           print(f"- Adversarial replay-step delta: **{v['adversarial_replay_step_delta']:+.2%}**")
           PY
           )"
+          else
+            COMMIT_MSG="chore(predictor): update refresh-neural-predictor K6 health stamp"
+            PR_TITLE="chore(predictor): update refresh-neural-predictor K6 health stamp"
+            SUMMARY="Automated weekly neural-predictor verification succeeded (run ${{ github.run_id }}); weights unchanged, K6 health stamp refreshed."
+          fi
+
+          git commit -m "$COMMIT_MSG"
+          git fetch origin "$BRANCH" || true
+          git push --force-with-lease origin "$BRANCH"
 
           if gh pr view "$BRANCH" >/dev/null 2>&1; then
-            gh pr edit "$BRANCH" --body "$SUMMARY"
+            gh pr edit "$BRANCH" --title "$PR_TITLE" --body "$SUMMARY"
           else
             gh pr create --base main --head "$BRANCH" \
-              --title "chore(predictor): refresh prod-calibrated neural input predictor" \
+              --title "$PR_TITLE" \
               --body "$SUMMARY"
           fi
