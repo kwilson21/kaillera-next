@@ -3,7 +3,7 @@ import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { ClientWsMessageSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
-import { ServerWsMessageSchema } from '../../web/transport/room-ws-client.ts';
+import { RoomWsClient, ServerWsMessageSchema, type MinimalWebSocket } from '../../web/transport/room-ws-client.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import { extractClientIp, normalizeClientIp } from '../../worker/src/auth/client-ip.ts';
 import {
@@ -21,6 +21,7 @@ import {
   PUBLIC_READ_MAX_PER_MINUTE,
   ROOM_CREATE_MAX_PER_MINUTE,
   ROOM_LOOKUP_MISS_MAX_PER_MINUTE,
+  ROOM_LOOKUP_PENDING_MAX_PER_IP,
   WS_UPGRADE_MAX_PER_MINUTE,
 } from '../../worker/src/http/rate-limit.ts';
 import { createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
@@ -724,18 +725,50 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
     assert.equal(siteStatuses.filter((s) => s === 404).length, ROOM_LOOKUP_MISS_MAX_PER_MINUTE);
     assert.equal(siteStatuses.filter((s) => s === 429).length, 10 - ROOM_LOOKUP_MISS_MAX_PER_MINUTE);
 
-    // Concurrent hits within the burst window refund cleanly once resolved, allowing subsequent hits to proceed
-    for (let wave = 0; wave < 3; wave += 1) {
-      const hitResps = await Promise.all(
-        Array.from({ length: ROOM_LOOKUP_MISS_MAX_PER_MINUTE }, () =>
+    // 10 concurrent valid room lookups (>5 miss budget, <=16 pending cap) MUST all return 200 without 429
+    const [validApiResps, validSiteResps] = await Promise.all([
+      Promise.all(
+        Array.from({ length: 10 }, () =>
           app.request('https://worker.test/api/v2/rooms/HIT001', { headers: { 'cf-connecting-ip': '10.7.7.9' } }),
         ),
-      );
-      assert.equal(
-        hitResps.every((r) => r.status === 200),
-        true,
-      );
-    }
+      ),
+      Promise.all(
+        Array.from({ length: 10 }, () =>
+          app.request('https://worker.test/room/HIT001', { headers: { 'cf-connecting-ip': '10.7.7.11' } }),
+        ),
+      ),
+    ]);
+    assert.equal(validApiResps.filter((r) => r.status === 200).length, 10);
+    assert.equal(validSiteResps.filter((r) => r.status === 200).length, 10);
+
+    // > ROOM_LOOKUP_PENDING_MAX_PER_IP simultaneous unfinished lookups from one IP returns 429 for excess
+    let releasePend!: () => void;
+    const pendGate = new Promise<void>((resolve) => {
+      releasePend = resolve;
+    });
+    const pendApp = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: ADMIN_KEY,
+      isProd: true,
+      rooms: {
+        ...harness.roomAdapter,
+        getRoomView: async (id) => {
+          await pendGate;
+          return harness.roomAdapter.getRoomView(id);
+        },
+      },
+      lobby: harness.lobbyAdapter,
+      sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
+      nowMs: () => clock.ms,
+    });
+    const burstReqs = Array.from({ length: ROOM_LOOKUP_PENDING_MAX_PER_IP + 4 }, () =>
+      pendApp.request('https://worker.test/api/v2/rooms/HIT001', { headers: { 'cf-connecting-ip': '10.7.7.12' } }),
+    );
+    releasePend();
+    const burstStatuses = (await Promise.all(burstReqs)).map((r) => r.status);
+    assert.equal(burstStatuses.filter((s) => s === 200).length, ROOM_LOOKUP_PENDING_MAX_PER_IP);
+    assert.equal(burstStatuses.filter((s) => s === 429).length, 4);
 
     // 5. Concurrent POST /api/v2/rooms cannot exceed maxRooms, and allocation error releases slot
     const conc = makeTestApp({ maxRooms: 2 });
@@ -805,5 +838,128 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
       body: JSON.stringify({ roomId: 'REL2', roomName: 'Succeeds After Release', mode: 'rollback' }),
     });
     assert.equal(afterRelease.status, 201);
+  });
+
+  it('rejects passwordless locked room creation (400) and supports RoomWsClient browser password join/retry/reconnect', async () => {
+    const { app, harness, clock } = makeTestApp();
+    // 1. hasPassword: true without password -> 400 (does not consume capacity)
+    const missingPwCreate = await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.10.0.1' },
+      body: JSON.stringify({ roomId: 'BADPW1', roomName: 'Missing Password', hasPassword: true, mode: 'rollback' }),
+    });
+    assert.equal(missingPwCreate.status, 400);
+    assert.equal(harness.rooms.has('BADPW1'), false);
+
+    // 2. Create password-protected room + connect RoomWsClient without password -> INVALID_PASSWORD -> retryJoinWithPassword succeeds
+    const okCreate = await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.10.0.2' },
+      body: JSON.stringify({
+        roomId: 'BROWSE',
+        roomName: 'Browser Password Room',
+        hasPassword: true,
+        password: 'pw-secret-99',
+        mode: 'streaming',
+      }),
+    });
+    assert.equal(okCreate.status, 201);
+    const roomCtrl = harness.rooms.get('BROWSE')!;
+
+    const sockets: MinimalWebSocket[] = [];
+    const pending: Promise<void>[] = [];
+    const errors: string[] = [];
+    let joinedCount = 0;
+    const client = new RoomWsClient({
+      url: 'wss://play.example.test/api/v2/rooms/BROWSE/ws',
+      pid: 'p-browser',
+      name: 'BrowserUser',
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: ['rollback-v2'],
+      createWebSocket: () => {
+        const idx = sockets.length;
+        const sock: MinimalWebSocket = {
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: (raw: string) => {
+            pending.push(
+              roomCtrl.handleWsMessage(`conn-${idx}`, raw, clock.ms).then((out) => {
+                sock.onmessage?.({ data: JSON.stringify(out.reply) });
+              }),
+            );
+          },
+          close: () => {},
+        };
+        sockets.push(sock);
+        return sock;
+      },
+      scheduleReconnect: (_delay, fn) => fn(),
+      onJoined: () => void (joinedCount += 1),
+      onRoomView: () => {},
+      onError: (code) => void errors.push(code),
+    });
+
+    client.connect();
+    sockets[0]!.onopen?.();
+    await Promise.all(pending.splice(0));
+    assert.deepEqual(errors, ['INVALID_PASSWORD']);
+    assert.equal(joinedCount, 0);
+
+    client.retryJoinWithPassword('pw-secret-99');
+    await Promise.all(pending.splice(0));
+    assert.equal(joinedCount, 1);
+    assert.ok(client.getReconnectToken());
+
+    // Spectator reconnects after 1012 without reconnectToken and still carries password
+    const specSockets: MinimalWebSocket[] = [];
+    let specJoins = 0;
+    const specClient = new RoomWsClient({
+      url: 'wss://play.example.test/api/v2/rooms/BROWSE/ws',
+      pid: 'spec-browser',
+      name: 'SpecWatcher',
+      role: 'spectator',
+      password: 'pw-secret-99',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+      createWebSocket: () => {
+        const idx = specSockets.length;
+        const sock: MinimalWebSocket = {
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: (raw: string) => {
+            pending.push(
+              roomCtrl.handleWsMessage(`spec-conn-${idx}`, raw, clock.ms).then((out) => {
+                sock.onmessage?.({ data: JSON.stringify(out.reply) });
+              }),
+            );
+          },
+          close: () => {},
+        };
+        specSockets.push(sock);
+        return sock;
+      },
+      scheduleReconnect: (_delay, fn) => fn(),
+      onJoined: () => void (specJoins += 1),
+      onRoomView: () => {},
+    });
+    specClient.connect();
+    specSockets[0]!.onopen?.();
+    await Promise.all(pending.splice(0));
+    assert.equal(specJoins, 1);
+    assert.ok(specClient.getSpectatorToken());
+    specSockets[0]!.onclose?.({ code: 1012, reason: 'restart' });
+    specSockets[1]!.onopen?.();
+    await Promise.all(pending.splice(0));
+    assert.equal(specJoins, 2);
+
+    client.close();
+    specClient.close();
   });
 });

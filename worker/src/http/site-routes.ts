@@ -12,6 +12,7 @@ import {
   ROOM_LOOKUP_MAX_PER_MINUTE,
   SlidingWindowLimiter,
   createDefaultRouteLimiters,
+  lookupWithMissGuard,
   rateLimitResponse,
   type WorkerRouteLimiters,
 } from './rate-limit.ts';
@@ -288,11 +289,9 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
     if (!roomLookupLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
-    const missVerdict = routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
-    if (!missVerdict.allowed) return rateLimitResponse(missVerdict.retryAfterSec);
-    const view = await deps.rooms.getRoomView(idCheck.data);
-    if (!view) return c.json({ error: 'Room not found' }, 404);
-    routeLimiters.roomLookupMiss.refundHit(ip, now);
+    const lookup = await lookupWithMissGuard(ip, now, routeLimiters, () => deps.rooms.getRoomView(idCheck.data));
+    if (!lookup.ok) return lookup.response;
+    const view = lookup.view;
     const listed = (await deps.lobby.getList()).find((r) => r.room_code === view.roomId);
     const base = projectRoomAnswer(view, listed?.host_name ?? null, listed?.room_name ?? null, now);
     const bearer = parseBearerToken(c.req.header('authorization'));

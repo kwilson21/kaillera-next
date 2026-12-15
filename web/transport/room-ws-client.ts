@@ -173,6 +173,7 @@ export class RoomWsClient {
   private currentRole: 'player' | 'spectator';
   private currentInputType: InputType | undefined;
   private reconnectToken: string | null;
+  private password: string | undefined;
   private spectatorToken: string | null = null;
   private lastRoomVersion = -1;
   private reconnectAttempts = 0;
@@ -188,10 +189,30 @@ export class RoomWsClient {
     [this.currentPid, this.currentName, this.currentRole] = [opts.pid, opts.name, opts.role];
     this.currentInputType = opts.inputType;
     this.reconnectToken = opts.initialReconnectToken ?? null;
+    this.password = opts.password;
   }
   setIdentity = (pid: string, token: string | null): void =>
     void ([this.currentPid, this.reconnectToken] = [pid, token]);
   setReconnectToken = (token: string | null): void => void (this.reconnectToken = token);
+  retryJoinWithPassword = (password: string | undefined): void => {
+    this.password = password;
+    if (this.ws && this.ws.readyState === 1) this.sendJoin();
+    else this.connect();
+  };
+  private sendJoin(): void {
+    this.send(
+      senders.buildJoinMsg({
+        ...this.opts,
+        pid: this.currentPid,
+        name: this.currentName,
+        role: this.currentRole,
+        reconnectToken: this.reconnectToken,
+        password: this.password,
+        deviceType: this.opts.deviceType,
+        inputType: this.currentInputType,
+      }),
+    );
+  }
 
   connect(): void {
     this.closedByClient = false;
@@ -200,17 +221,9 @@ export class RoomWsClient {
     this.openSocket();
   }
 
-  getReconnectToken(): string | null {
-    return this.reconnectToken;
-  }
-
-  getSpectatorToken(): string | null {
-    return this.spectatorToken;
-  }
-
-  getLastRoomVersion(): number {
-    return this.lastRoomVersion;
-  }
+  getReconnectToken = (): string | null => this.reconnectToken;
+  getSpectatorToken = (): string | null => this.spectatorToken;
+  getLastRoomVersion = (): number => this.lastRoomVersion;
   send(msg: ClientWsMessage): boolean {
     const validated = ClientWsMessageSchema.parse(msg);
     if (!this.ws || this.ws.readyState !== 1) return false;
@@ -299,13 +312,9 @@ export class RoomWsClient {
     }
   }
 
-  private resolveNowMs(): number {
-    return this.opts.nowMs ? this.opts.nowMs() : Date.now();
-  }
-
-  private resolvePositiveMs(raw: number | undefined, fallback: number): number {
-    return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : fallback;
-  }
+  private resolveNowMs = (): number => (this.opts.nowMs ? this.opts.nowMs() : Date.now());
+  private resolvePositiveMs = (raw: number | undefined, fallback: number): number =>
+    raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : fallback;
 
   private clearTimers(): void {
     const cancelConnect = this.cancelConnectTimer;
@@ -425,18 +434,7 @@ export class RoomWsClient {
     });
 
     ws.onopen = () => {
-      if (this.closedByClient || this.socketGen !== gen || this.ws !== ws) return;
-      this.send(
-        senders.buildJoinMsg({
-          ...this.opts,
-          pid: this.currentPid,
-          name: this.currentName,
-          role: this.currentRole,
-          reconnectToken: this.reconnectToken,
-          deviceType: this.opts.deviceType,
-          inputType: this.currentInputType,
-        }),
-      );
+      if (!this.closedByClient && this.socketGen === gen && this.ws === ws) this.sendJoin();
     };
 
     ws.onmessage = (event) => {

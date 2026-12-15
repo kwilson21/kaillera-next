@@ -39,7 +39,11 @@ export const CreateRoomBodySchema = z
     captureAllowed: z.boolean().optional(),
     sfuProvider: SfuProviderSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((d) => !d.hasPassword || (typeof d.password === 'string' && d.password.length > 0), {
+    message: 'password is required when hasPassword is true',
+    path: ['password'],
+  });
 
 export const SfuCredentialsBodySchema = z
   .object({

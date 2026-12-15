@@ -57,14 +57,6 @@ export class SlidingWindowLimiter {
     return this.allowWithRetry(key, nowMs).allowed;
   }
 
-  refundHit(key: string, stampMs: number): void {
-    const arr = this.hits.get(key);
-    if (!arr) return;
-    const idx = arr.lastIndexOf(stampMs);
-    if (idx !== -1) arr.splice(idx, 1);
-    if (arr.length === 0) this.hits.delete(key);
-  }
-
   size(): number {
     return this.hits.size;
   }
@@ -95,15 +87,51 @@ export class FeedbackRateLimiter extends SlidingWindowLimiter {
 export const ROOM_LOOKUP_MAX_PER_MINUTE = 120;
 export const ROOM_CREATE_MAX_PER_MINUTE = 10;
 export const ROOM_LOOKUP_MISS_MAX_PER_MINUTE = 5;
+export const ROOM_LOOKUP_PENDING_MAX_PER_IP = 16;
 export const WS_UPGRADE_MAX_PER_MINUTE = 30;
 export const PUBLIC_READ_MAX_PER_MINUTE = 60;
 export const TRAINING_CONSENT_MAX_PER_MINUTE = 30;
 export const UPLOAD_MAX_PER_MINUTE = 60;
 export const OBSERVABILITY_MAX_PER_MINUTE = 240;
 
+/** Bounded per-key in-flight request counter so concurrent lookups do not eat the 5-miss budget. */
+export class PendingRequestTracker {
+  private readonly counts = new Map<string, number>();
+  private readonly maxPerKey: number;
+  private readonly maxKeys: number;
+
+  constructor(maxPerKey: number, maxKeys: number = LIMITER_MAX_KEYS) {
+    this.maxPerKey = maxPerKey;
+    this.maxKeys = maxKeys;
+  }
+
+  acquire(key: string): boolean {
+    const cur = this.counts.get(key) ?? 0;
+    if (cur >= this.maxPerKey) return false;
+    if (cur === 0 && this.counts.size >= this.maxKeys) {
+      const oldest = this.counts.keys().next().value;
+      if (oldest !== undefined) this.counts.delete(oldest);
+    }
+    this.counts.set(key, cur + 1);
+    return true;
+  }
+
+  release(key: string): void {
+    const cur = this.counts.get(key);
+    if (cur === undefined) return;
+    if (cur <= 1) this.counts.delete(key);
+    else this.counts.set(key, cur - 1);
+  }
+
+  reset(): void {
+    this.counts.clear();
+  }
+}
+
 export interface WorkerRouteLimiters {
   readonly roomCreate: SlidingWindowLimiter;
   readonly roomLookupMiss: SlidingWindowLimiter;
+  readonly roomLookupPending: PendingRequestTracker;
   readonly wsUpgrade: SlidingWindowLimiter;
   readonly publicRead: SlidingWindowLimiter;
 }
@@ -112,6 +140,7 @@ export function createDefaultRouteLimiters(): WorkerRouteLimiters {
   return {
     roomCreate: new SlidingWindowLimiter(ROOM_CREATE_MAX_PER_MINUTE, 60_000),
     roomLookupMiss: new SlidingWindowLimiter(ROOM_LOOKUP_MISS_MAX_PER_MINUTE, 60_000),
+    roomLookupPending: new PendingRequestTracker(ROOM_LOOKUP_PENDING_MAX_PER_IP),
     wsUpgrade: new SlidingWindowLimiter(WS_UPGRADE_MAX_PER_MINUTE, 60_000),
     publicRead: new SlidingWindowLimiter(PUBLIC_READ_MAX_PER_MINUTE, 60_000),
   };
@@ -127,11 +156,41 @@ export function rateLimitResponse(retryAfterSec: number): Response {
   });
 }
 
+export async function lookupWithMissGuard<T>(
+  ip: string,
+  nowMs: number,
+  limiters: WorkerRouteLimiters,
+  fetchRoom: () => Promise<T | null>,
+): Promise<{ readonly ok: true; readonly view: T } | { readonly ok: false; readonly response: Response }> {
+  const missCheck = limiters.roomLookupMiss.inspect(ip, nowMs);
+  if (!missCheck.allowed) return { ok: false, response: rateLimitResponse(missCheck.retryAfterSec) };
+  if (!limiters.roomLookupPending.acquire(ip)) return { ok: false, response: rateLimitResponse(1) };
+  let view: T | null = null;
+  try {
+    view = await fetchRoom();
+  } finally {
+    limiters.roomLookupPending.release(ip);
+  }
+  if (view === null) {
+    const missVerdict = limiters.roomLookupMiss.allowWithRetry(ip, nowMs);
+    if (!missVerdict.allowed) return { ok: false, response: rateLimitResponse(missVerdict.retryAfterSec) };
+    return {
+      ok: false,
+      response: new Response(JSON.stringify({ error: 'Room not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    };
+  }
+  return { ok: true, view };
+}
+
 // Isolate-scoped: `workerEntry.fetch` builds a fresh app per request, so per-app limiters would never accumulate.
 const isolateFeedbackLimiter = new FeedbackRateLimiter();
 const isolateRoomLookupLimiter = new SlidingWindowLimiter(ROOM_LOOKUP_MAX_PER_MINUTE, 60_000);
 const isolateRoomCreateLimiter = new SlidingWindowLimiter(ROOM_CREATE_MAX_PER_MINUTE, 60_000);
 const isolateRoomLookupMissLimiter = new SlidingWindowLimiter(ROOM_LOOKUP_MISS_MAX_PER_MINUTE, 60_000);
+const isolateRoomLookupPending = new PendingRequestTracker(ROOM_LOOKUP_PENDING_MAX_PER_IP);
 const isolateWsUpgradeLimiter = new SlidingWindowLimiter(WS_UPGRADE_MAX_PER_MINUTE, 60_000);
 const isolatePublicReadLimiter = new SlidingWindowLimiter(PUBLIC_READ_MAX_PER_MINUTE, 60_000);
 const isolateTrainingConsentLimiter = new SlidingWindowLimiter(TRAINING_CONSENT_MAX_PER_MINUTE, 60_000);
@@ -152,6 +211,7 @@ export function getIsolateRouteLimiters(): WorkerRouteLimiters {
   return {
     roomCreate: isolateRoomCreateLimiter,
     roomLookupMiss: isolateRoomLookupMissLimiter,
+    roomLookupPending: isolateRoomLookupPending,
     wsUpgrade: isolateWsUpgradeLimiter,
     publicRead: isolatePublicReadLimiter,
   };
@@ -162,6 +222,7 @@ export function resetIsolateRateLimitersForTest(): void {
   isolateRoomLookupLimiter.reset();
   isolateRoomCreateLimiter.reset();
   isolateRoomLookupMissLimiter.reset();
+  isolateRoomLookupPending.reset();
   isolateWsUpgradeLimiter.reset();
   isolatePublicReadLimiter.reset();
   isolateTrainingConsentLimiter.reset();

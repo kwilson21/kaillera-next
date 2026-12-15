@@ -22,6 +22,7 @@ export interface RoomWsClientOptions {
   readonly onRoomView: (view: RoomView) => void;
   readonly onJoined?: ((info: JoinedReplyInfo) => void) | undefined;
   readonly initialReconnectToken?: string | null | undefined;
+  readonly password?: string | undefined;
   readonly deviceType?: DeviceType | undefined;
   readonly inputType?: InputType | undefined;
   /** `deadlineMs` is the absolute epoch-ms report deadline (the server's `deadlineAtMs`). */
@@ -63,6 +64,7 @@ export interface JoinMsgInput {
   readonly sfuOnlyPreferred: boolean;
   readonly capabilities: readonly string[];
   readonly reconnectToken: string | null;
+  readonly password?: string | undefined;
   readonly deviceType?: DeviceType | undefined;
   readonly inputType?: InputType | undefined;
 }
@@ -77,6 +79,7 @@ export function buildJoinMsg(i: JoinMsgInput): ClientWsMessage {
     capabilities: [...i.capabilities],
   };
   if (i.role === 'player' && i.reconnectToken) m.reconnectToken = i.reconnectToken;
+  if (i.password) m.password = i.password;
   if (i.deviceType !== undefined) m.deviceType = i.deviceType;
   if (i.inputType !== undefined) m.inputType = i.inputType;
   return m;

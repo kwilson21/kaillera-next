@@ -8,6 +8,7 @@ import type { PlayLaunchParams } from './launch-params.ts';
 import { bindPlayerNameDom, type PlayerNameBinderHandle } from './name-binder.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { createRoomConnectGuards } from './room-connect-guards.ts';
+import { promptRoomPassword, writeRoomPassword } from './room-password.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import type { ShellBinder } from './shell-binder.ts';
 import { getShellWait } from './shell-waits.ts';
@@ -35,6 +36,7 @@ export function clearRoomReturnTokens(roomId: string, pid?: string | null): void
   rw(true, pKey(roomId), null);
   if (pid) rw(true, pKey(roomId, pid), null);
   rw(false, tokKey(roomId), null);
+  writeRoomPassword(roomId, undefined);
 }
 function readSeat(r: string, tok: string | null, pid?: string | null): SavedSeat | null {
   if (!tok || !r) return null;
@@ -309,6 +311,15 @@ export function createPlayConnectionGuards(o: {
     vm: { setStatusMessage(m: string): void } | null,
   ): void => {
     if (CLOSED_ROOM_WS_CODES.has(c)) return closedGuard.redirect();
+    if (c === 'INVALID_PASSWORD') {
+      writeRoomPassword(o.launch.roomId, undefined);
+      return promptRoomPassword(
+        o.doc,
+        m,
+        (pw) => void [writeRoomPassword(o.launch.roomId, pw), ws.retryJoinWithPassword(pw)],
+        () => o.goHome('/'),
+      );
+    }
     if (badTok(c))
       return recoverInvalid(c, m, o.doc, o.launch, o.getPid(), ws, o.getShellBinder(), vm, closedGuard.enterFatal);
     connectGuards.handleWsError(c, m);

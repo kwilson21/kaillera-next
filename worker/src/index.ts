@@ -39,7 +39,7 @@ import { buildResponseHeaders } from './http/headers.ts';
 import { registerObservabilityRoutes } from './http/observability-routes.ts';
 import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
 import { redactPublicRoomView } from './http/public-room-view.ts';
-import { MAX_ROOMS, createDefaultRouteLimiters, rateLimitResponse } from './http/rate-limit.ts';
+import { MAX_ROOMS, createDefaultRouteLimiters, lookupWithMissGuard, rateLimitResponse } from './http/rate-limit.ts';
 import { registerSiteRoutes } from './http/site-routes.ts';
 import { registerTrainingRoutes } from './http/training-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
@@ -160,7 +160,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       return c.json({ error: 'Server at room capacity' }, 503);
     }
     const passwordDigest = data.password !== undefined ? await hashRoomPassword(data.password) : null;
-    const hasPassword = data.hasPassword || passwordDigest !== null;
+    const hasPassword = passwordDigest !== null;
     const listed = hasPassword ? false : data.listed;
     const captureAllowed = hasPassword ? false : (data.captureAllowed ?? listed);
     try {
@@ -190,16 +190,13 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   });
 
   app.get('/api/v2/rooms/:roomId', async (c) => {
-    const now = nowMs();
-    const ip = clientIpOf(c.req.raw.headers);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
-    const missVerdict = routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
-    if (!missVerdict.allowed) return rateLimitResponse(missVerdict.retryAfterSec);
-    const view = await deps.rooms.getRoomView(idCheck.data);
-    if (!view) return c.json({ error: 'Room not found' }, 404);
-    routeLimiters.roomLookupMiss.refundHit(ip, now);
-    return c.json(redactPublicRoomView(RoomViewSchema.parse(view)), 200);
+    const lookup = await lookupWithMissGuard(clientIpOf(c.req.raw.headers), nowMs(), routeLimiters, () =>
+      deps.rooms.getRoomView(idCheck.data),
+    );
+    if (!lookup.ok) return lookup.response;
+    return c.json(redactPublicRoomView(RoomViewSchema.parse(lookup.view)), 200);
   });
 
   app.get('/api/v2/rooms/:roomId/ws', async (c) => {

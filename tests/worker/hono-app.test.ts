@@ -544,6 +544,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       readonly roomName: string;
       readonly listed?: boolean;
       readonly hasPassword?: boolean;
+      readonly password?: string;
       readonly captureAllowed?: boolean;
     }) => {
       const res = await app.request('https://worker.test/api/v2/rooms', {
@@ -581,6 +582,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       roomId: 'PWD01',
       roomName: 'Private Locked',
       hasPassword: true,
+      password: 'hono-room-secret',
       listed: true,
       captureAllowed: true,
     });
