@@ -2,12 +2,13 @@ import { z } from '../../../shared/zod-jitless.ts';
 import { KrecHeaderSchema } from '../../../shared/protocol/krec-schemas.ts';
 import {
   GameModeSchema,
+  LobbyListResponseSchema,
   RoomIdSchema,
   SfuProviderSchema,
   type RoomView,
 } from '../../../shared/protocol/room-schemas.ts';
 import type { R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
-import type { LobbyDOController } from '../do/lobby-do.ts';
+import type { LobbyDOController, RoomReservationVerdict } from '../do/lobby-do.ts';
 import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
 import type {
   AllocateRoomInput,
@@ -22,7 +23,7 @@ import type {
   VerifySfuSessionInput,
   VerifySfuSessionResult,
 } from '../do/room-do-storage.ts';
-import type { RoomDOController } from '../do/room-do.ts';
+import type { DurableObjectNamespaceLike, RoomDOController } from '../do/room-do.ts';
 import type { SfuProviderKind } from '../sfu/provider.ts';
 
 export const CreateRoomBodySchema = z
@@ -118,6 +119,8 @@ export interface LobbyDirectoryAdapter {
   listAdminRooms(): Promise<readonly AdminRoomSummary[]>;
   getEntry?(roomId: string): LobbyRoomEntry | null;
   noteRoomFrame?(roomId: string, updatedAtMs: number): Promise<boolean> | boolean;
+  reserveRoomSlot?(roomId: string, maxRooms: number): Promise<RoomReservationVerdict> | RoomReservationVerdict;
+  releaseRoomSlot?(roomId: string): Promise<boolean | void> | boolean | void;
 }
 
 export interface InMemoryR2StoredObject {
@@ -216,4 +219,67 @@ export function isHtmlPagePath(pathname: string, contentType: string | null): bo
     return true;
   }
   return pathname.endsWith('.html');
+}
+
+const ReserveVerdictSchema = z.object({ verdict: z.enum(['reserved', 'full', 'conflict']) }).strict();
+
+export function createCloudflareLobbyAdapter(lobbyNs: DurableObjectNamespaceLike | undefined): LobbyDirectoryAdapter {
+  const getStub = () => lobbyNs?.get(lobbyNs.idFromName('global-lobby'));
+  return {
+    async getList() {
+      const stub = getStub();
+      if (!stub) return [];
+      const resp = await stub.fetch(new Request('https://lobby.internal/list'));
+      return LobbyListResponseSchema.parse(await resp.json());
+    },
+    async listAdminRooms(): Promise<readonly AdminRoomSummary[]> {
+      const stub = getStub();
+      if (!stub) return [];
+      const resp = await stub.fetch(new Request('https://lobby.internal/admin/rooms'));
+      const body = await resp.json();
+      return typeof body === 'object' && body !== null && 'rooms' in body && Array.isArray(body.rooms)
+        ? body.rooms
+        : [];
+    },
+    async noteRoomFrame(roomId: string, updatedAtMs: number): Promise<boolean> {
+      const stub = getStub();
+      if (!stub) return false;
+      const resp = await stub.fetch(
+        new Request('https://lobby.internal/rooms/frame', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, updatedAtMs }),
+        }),
+      );
+      if (!resp.ok) return false;
+      const body: unknown = await resp.json();
+      return typeof body === 'object' && body !== null && 'updated' in body && body.updated === true;
+    },
+    async reserveRoomSlot(roomId: string, maxRooms: number): Promise<RoomReservationVerdict> {
+      const stub = getStub();
+      if (!stub) return 'reserved';
+      const resp = await stub.fetch(
+        new Request('https://lobby.internal/rooms/reserve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, maxRooms }),
+        }),
+      );
+      if (!resp.ok) return 'full';
+      const parsed = ReserveVerdictSchema.safeParse(await resp.json());
+      return parsed.success ? parsed.data.verdict : 'full';
+    },
+    async releaseRoomSlot(roomId: string): Promise<boolean> {
+      const stub = getStub();
+      if (!stub) return false;
+      const resp = await stub.fetch(
+        new Request('https://lobby.internal/rooms/release', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId }),
+        }),
+      );
+      return resp.ok;
+    },
+  };
 }

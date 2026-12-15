@@ -151,11 +151,14 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     const parsed = await parseStrictJson(c.req.raw, CreateRoomBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const data = parsed.data;
-    const activeRooms = await deps.lobby.listAdminRooms();
-    if (activeRooms.length >= maxRooms) {
+    const roomId = data.roomId ?? generateRoomCode();
+    if (deps.lobby.reserveRoomSlot) {
+      const verdict = await deps.lobby.reserveRoomSlot(roomId, maxRooms);
+      if (verdict === 'full') return c.json({ error: 'Server at room capacity' }, 503);
+      if (verdict === 'conflict') return c.json({ error: 'room_already_exists' }, 409);
+    } else if ((await deps.lobby.listAdminRooms()).length >= maxRooms) {
       return c.json({ error: 'Server at room capacity' }, 503);
     }
-    const roomId = data.roomId ?? generateRoomCode();
     const passwordDigest = data.password !== undefined ? await hashRoomPassword(data.password) : null;
     const hasPassword = data.hasPassword || passwordDigest !== null;
     const listed = hasPassword ? false : data.listed;
@@ -178,6 +181,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
       const view = await deps.rooms.allocateRoom(withPw);
       return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view: redactPublicRoomView(view) }, 201);
     } catch (err) {
+      await deps.lobby.releaseRoomSlot?.(roomId);
       if (err instanceof RoomAlreadyExistsError) {
         return c.json({ error: err.code }, 409);
       }
@@ -188,15 +192,13 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   app.get('/api/v2/rooms/:roomId', async (c) => {
     const now = nowMs();
     const ip = clientIpOf(c.req.raw.headers);
-    const missCheck = routeLimiters.roomLookupMiss.inspect(ip, now);
-    if (!missCheck.allowed) return rateLimitResponse(missCheck.retryAfterSec);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
+    const missVerdict = routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
+    if (!missVerdict.allowed) return rateLimitResponse(missVerdict.retryAfterSec);
     const view = await deps.rooms.getRoomView(idCheck.data);
-    if (!view) {
-      routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
-      return c.json({ error: 'Room not found' }, 404);
-    }
+    if (!view) return c.json({ error: 'Room not found' }, 404);
+    routeLimiters.roomLookupMiss.refundHit(ip, now);
     return c.json(redactPublicRoomView(RoomViewSchema.parse(view)), 200);
   });
 

@@ -65,7 +65,7 @@ function makeTestApp(opts: { readonly isProd?: boolean; readonly maxRooms?: numb
     livekitApiSecret: 'lk-test-secret-at-least-32-bytes-long!',
     nowSec: () => Math.floor(clock.ms / 1000),
   });
-  const app = createWorkerApp({
+  const deps = {
     tokenSigningSecret: SIGN_SECRET,
     ipHashSalt: IP_SALT,
     adminKey: ADMIN_KEY,
@@ -76,8 +76,8 @@ function makeTestApp(opts: { readonly isProd?: boolean; readonly maxRooms?: numb
     krecBucket: harness.krecBucket,
     allowedWsOrigins: ['https://play.example.test'],
     nowMs: () => clock.ms,
-    ...(opts.maxRooms !== undefined ? { maxRooms: opts.maxRooms } : {}),
-  });
+  };
+  const app = createWorkerApp(opts.maxRooms !== undefined ? { ...deps, maxRooms: opts.maxRooms } : deps);
   return { app, harness, clock };
 }
 
@@ -625,5 +625,185 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
       body: JSON.stringify({ roomId: 'CAPRM3', roomName: 'Overflow', mode: 'rollback' }),
     });
     assert.equal(atCap.status, 503);
+  });
+
+  it('prevents IPv6 double-norm cap bypass, release-slot cap bypass, missing guest hash, hidden rejected ROM change, parallel miss bypass, and concurrent over-capacity creates', async () => {
+    // 1. Idempotent normalizeClientIp on IPv6 /64 prefix (closing room-do-binding double-normalize bypass)
+    const v6Norm = normalizeClientIp('2001:db8:abcd:12::1');
+    assert.equal(v6Norm, '2001:0db8:abcd:0012::/64');
+    assert.equal(normalizeClientIp(v6Norm), v6Norm);
+    assert.equal(normalizeClientIp(normalizeClientIp('::ffff:192.0.2.55')), '192.0.2.55');
+
+    // 2. release-slot enforces PER_IP_SPECTATOR_CAP & stores clientIp (via RoomDomain + RoomDOController WS attachment)
+    const dom = new RoomDomain({
+      roomId: 'RELCAP',
+      mode: 'streaming',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: 1000,
+    });
+    dom.joinPlayer('p1', 'Host', 'cp1', false, 1000);
+    dom.joinPlayer('p2', 'P2', 'cp2', false, 1000);
+    dom.joinPlayer('p3', 'P3', 'cp3', false, 1000);
+    dom.joinPlayer('p4', 'P4', 'cp4', false, 1000);
+    assert.equal(dom.releaseSlot('p2', 'cp2', 1100, v6Norm).ok, true);
+    assert.equal(dom.spectators.get('p2')?.clientIp, v6Norm);
+    assert.equal(dom.releaseSlot('p3', 'cp3', 1100, v6Norm).ok, true);
+    assert.equal(dom.joinSpectator('sp-x', 'cx', 1100, 'SX', v6Norm).ok, true);
+    const relBlocked = dom.releaseSlot('p4', 'cp4', 1100, v6Norm);
+    assert.equal(relBlocked.ok, false);
+    assert.equal(relBlocked.code, 'SPECTATOR_IP_CAP');
+    assert.equal(dom.seats[3]?.pid, 'p4', 'rejected release-slot must keep player seat intact');
+
+    // 3. Guest rom-ready without sha256 or null sha256 fails ROM_MISMATCH, and rejected mismatch leaves prior romReady unchanged
+    const romDom = new RoomDomain({
+      roomId: 'ROMNUL',
+      mode: 'rollback',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: 1000,
+    });
+    romDom.joinPlayer('p1', 'Host', 'c1', false, 1000);
+    romDom.joinPlayer('p2', 'Guest', 'c2', false, 1000);
+    romDom.setRomReady('p1', true, { sha256: SHA_A, size: 12_582_912 }, 1100);
+    assert.equal(romDom.setRomReady('p2', true, undefined, 1150).code, 'ROM_MISMATCH');
+    assert.equal(romDom.setRomReady('p2', true, { sha256: null }, 1160).code, 'ROM_MISMATCH');
+    assert.equal(romDom.seats[1]?.romReady, false);
+    assert.equal(romDom.setRomReady('p2', true, { sha256: SHA_A, size: 12_582_912 }, 1200).ok, true);
+    const prevVer = romDom.roomVersion;
+    assert.equal(romDom.setRomReady('p2', true, { sha256: SHA_B }, 1300).code, 'ROM_MISMATCH');
+    assert.equal(romDom.seats[1]?.romReady, true, 'rejected ROM update must not silently mutate readiness');
+    assert.equal(romDom.roomVersion, prevVer);
+
+    // 4. Parallel missing-room lookups cannot bypass 5-miss limit; hits refund cleanly
+    const { app, clock, harness } = makeTestApp();
+    let releaseLookup!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const slowRooms = {
+      ...harness.roomAdapter,
+      getRoomView: async (id: string) => {
+        await gate;
+        return harness.roomAdapter.getRoomView(id);
+      },
+    };
+    const slowApp = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: ADMIN_KEY,
+      isProd: true,
+      rooms: slowRooms,
+      lobby: harness.lobbyAdapter,
+      sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
+      allowedWsOrigins: ['https://play.example.test'],
+      nowMs: () => clock.ms,
+    });
+    await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.6.6.1' },
+      body: JSON.stringify({ roomId: 'HIT001', roomName: 'Hit Room', mode: 'streaming' }),
+    });
+    const missReqs = Array.from({ length: 10 }, (_, idx) =>
+      slowApp.request(`https://worker.test/api/v2/rooms/NOP0${idx}`, {
+        headers: { 'cf-connecting-ip': '10.7.7.7' },
+      }),
+    );
+    const siteMissReqs = Array.from({ length: 10 }, (_, idx) =>
+      slowApp.request(`https://worker.test/room/NOP1${idx}`, {
+        headers: { 'cf-connecting-ip': '10.7.7.8' },
+      }),
+    );
+    releaseLookup();
+    const apiStatuses = (await Promise.all(missReqs)).map((r) => r.status);
+    const siteStatuses = (await Promise.all(siteMissReqs)).map((r) => r.status);
+    assert.equal(apiStatuses.filter((s) => s === 404).length, ROOM_LOOKUP_MISS_MAX_PER_MINUTE);
+    assert.equal(apiStatuses.filter((s) => s === 429).length, 10 - ROOM_LOOKUP_MISS_MAX_PER_MINUTE);
+    assert.equal(siteStatuses.filter((s) => s === 404).length, ROOM_LOOKUP_MISS_MAX_PER_MINUTE);
+    assert.equal(siteStatuses.filter((s) => s === 429).length, 10 - ROOM_LOOKUP_MISS_MAX_PER_MINUTE);
+
+    // Concurrent hits within the burst window refund cleanly once resolved, allowing subsequent hits to proceed
+    for (let wave = 0; wave < 3; wave += 1) {
+      const hitResps = await Promise.all(
+        Array.from({ length: ROOM_LOOKUP_MISS_MAX_PER_MINUTE }, () =>
+          app.request('https://worker.test/api/v2/rooms/HIT001', { headers: { 'cf-connecting-ip': '10.7.7.9' } }),
+        ),
+      );
+      assert.equal(
+        hitResps.every((r) => r.status === 200),
+        true,
+      );
+    }
+
+    // 5. Concurrent POST /api/v2/rooms cannot exceed maxRooms, and allocation error releases slot
+    const conc = makeTestApp({ maxRooms: 2 });
+    const gatedRooms = {
+      ...conc.harness.roomAdapter,
+      allocateRoom: async (input: Parameters<typeof conc.harness.roomAdapter.allocateRoom>[0]) => {
+        await Promise.resolve();
+        return conc.harness.roomAdapter.allocateRoom(input);
+      },
+    };
+    const concApp = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: ADMIN_KEY,
+      isProd: true,
+      rooms: gatedRooms,
+      lobby: conc.harness.lobbyAdapter,
+      sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
+      nowMs: () => conc.clock.ms,
+      maxRooms: 2,
+    });
+    const parallelResps = await Promise.all(
+      ['CONC1', 'CONC2', 'CONC3', 'CONC4'].map((roomId, idx) =>
+        concApp.request('https://worker.test/api/v2/rooms', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-connecting-ip': `10.8.8.${idx + 1}` },
+          body: JSON.stringify({ roomId, roomName: roomId, mode: 'rollback' }),
+        }),
+      ),
+    );
+    const parallelCreates = parallelResps.map((r) => r.status);
+    assert.equal(parallelCreates.filter((s) => s === 201).length, 2);
+    assert.equal(parallelCreates.filter((s) => s === 503).length, 2);
+
+    // Reservation released on allocation failure allows retry to use remaining capacity
+    const cap1 = makeTestApp({ maxRooms: 1 });
+    let throwFailRoom = true;
+    const cap1App = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: ADMIN_KEY,
+      isProd: true,
+      rooms: {
+        ...cap1.harness.roomAdapter,
+        allocateRoom: async (input) => {
+          if (throwFailRoom) {
+            throwFailRoom = false;
+            throw new Error('boom');
+          }
+          return cap1.harness.roomAdapter.allocateRoom(input);
+        },
+      },
+      lobby: cap1.harness.lobbyAdapter,
+      sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
+      nowMs: () => cap1.clock.ms,
+      maxRooms: 1,
+    });
+    const failedCreate = await cap1App.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.9.9.1' },
+      body: JSON.stringify({ roomId: 'REL1', roomName: 'Fail Once', mode: 'rollback' }),
+    });
+    assert.equal(failedCreate.status, 500);
+    const afterRelease = await cap1App.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.9.9.2' },
+      body: JSON.stringify({ roomId: 'REL2', roomName: 'Succeeds After Release', mode: 'rollback' }),
+    });
+    assert.equal(afterRelease.status, 201);
   });
 });

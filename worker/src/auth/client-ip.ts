@@ -92,7 +92,9 @@ export function normalizeClientIp(raw: string | undefined | null): string {
   const asV4 = parseIpv4(candidate);
   if (asV4 !== null) return asV4;
 
-  const groups = parseIpv6Groups(candidate);
+  // Accept already-normalized `xxxx:xxxx:xxxx:xxxx::/64` (idempotent normalization).
+  const ipv6Candidate = candidate.endsWith('/64') ? candidate.slice(0, -3) : candidate;
+  const groups = parseIpv6Groups(ipv6Candidate);
   if (!groups) return 'unknown';
 
   // Unwrap IPv4-mapped IPv6 `::ffff:a.b.c.d` (`0:0:0:0:0:ffff:xxxx:yyyy`)

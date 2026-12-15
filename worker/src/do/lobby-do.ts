@@ -41,6 +41,19 @@ const LobbyRoomFrameRequestSchema = z
   })
   .strict();
 
+const LobbyRoomReserveRequestSchema = z
+  .object({
+    roomId: RoomIdSchema,
+    maxRooms: z.number().int().min(1).max(10_000),
+  })
+  .strict();
+
+const LobbyRoomIdBodySchema = z.object({ roomId: RoomIdSchema }).strict();
+
+const PENDING_RESERVATION_TTL_MS = 30_000;
+
+export type RoomReservationVerdict = 'reserved' | 'full' | 'conflict';
+
 export interface LobbyDOControllerOptions {
   readonly sql?: PortableSqlStorage;
   readonly nowMs?: () => number;
@@ -55,6 +68,7 @@ export interface LobbyDOControllerOptions {
  */
 export class LobbyDOController {
   private readonly store = new LobbyViewStore();
+  private readonly pendingReservations = new Map<string, number>();
   private readonly sql: PortableSqlStorage | null;
   private readonly nowMsFn: () => number;
   private readonly staleTtlMs: number;
@@ -74,11 +88,31 @@ export class LobbyDOController {
 
   upsertRoom(input: UpsertRoomInput): UpsertRoomResult {
     this.ensureMigrated();
+    this.pendingReservations.delete(input.view.roomId);
     return this.store.upsertRoom(input);
+  }
+
+  reserveRoomSlot(roomId: string, maxRooms: number, nowMs: number = this.nowMsFn()): RoomReservationVerdict {
+    this.ensureMigrated();
+    this.store.pruneExpired(nowMs, this.staleTtlMs);
+    const activeIds = new Set<string>(this.store.listAllRooms().map((r) => r.view.roomId));
+    for (const [id, exp] of this.pendingReservations.entries()) {
+      if (exp <= nowMs) this.pendingReservations.delete(id);
+      else activeIds.add(id);
+    }
+    if (activeIds.has(roomId)) return 'conflict';
+    if (activeIds.size >= maxRooms) return 'full';
+    this.pendingReservations.set(roomId, nowMs + PENDING_RESERVATION_TTL_MS);
+    return 'reserved';
+  }
+
+  releaseRoomSlot(roomId: string): boolean {
+    return this.pendingReservations.delete(roomId);
   }
 
   removeRoom(roomId: string): boolean {
     this.ensureMigrated();
+    this.pendingReservations.delete(roomId);
     return this.store.removeRoom(roomId);
   }
 
@@ -168,6 +202,19 @@ export class LobbyDOController {
       if (!parsed.ok) return validationErrorResponse(parsed);
       const updated = this.noteRoomFrame(parsed.data.roomId, parsed.data.updatedAtMs);
       return Response.json({ updated });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/rooms/reserve') {
+      const parsed = await parseStrictJson(request, LobbyRoomReserveRequestSchema);
+      if (!parsed.ok) return validationErrorResponse(parsed);
+      const verdict = this.reserveRoomSlot(parsed.data.roomId, parsed.data.maxRooms);
+      return Response.json({ verdict });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/rooms/release') {
+      const parsed = await parseStrictJson(request, LobbyRoomIdBodySchema);
+      if (!parsed.ok) return validationErrorResponse(parsed);
+      return Response.json({ released: this.releaseRoomSlot(parsed.data.roomId) });
     }
 
     if (request.method === 'DELETE' && url.pathname.startsWith('/rooms/')) {

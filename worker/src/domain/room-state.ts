@@ -234,8 +234,8 @@ export class RoomDomain {
     return claimLobbySlot(this, pid, cleanName, slot, connectionId, sfuOnlyPreferred, nowMs);
   }
 
-  releaseSlot(pid: string, connectionId: string, nowMs: number): ReleaseSlotResult {
-    return releaseLobbySlot(this, pid, connectionId, nowMs);
+  releaseSlot(pid: string, connectionId: string, nowMs: number, clientIp?: string): ReleaseSlotResult {
+    return releaseLobbySlot(this, pid, connectionId, nowMs, clientIp);
   }
 
   /** Join or reclaim a spectator enforcing capacity and per-IP caps. */

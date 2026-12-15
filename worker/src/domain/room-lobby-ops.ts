@@ -198,17 +198,10 @@ export function setRomReady(
     }
     seat.romReady = ready;
   } else if (ready) {
-    if (room.romSha256 !== null && romMeta?.sha256 && romMeta.sha256 !== room.romSha256) {
-      seat.romReady = false;
+    if (!romMeta?.sha256 || (room.romSha256 !== null && romMeta.sha256 !== room.romSha256)) {
       return fail('ROM_MISMATCH', 'Guest ROM SHA-256 does not match host ROM');
     }
-    if (
-      room.romSize !== null &&
-      romMeta?.size !== undefined &&
-      romMeta.size !== null &&
-      romMeta.size !== room.romSize
-    ) {
-      seat.romReady = false;
+    if (room.romSize !== null && romMeta.size !== undefined && romMeta.size !== null && romMeta.size !== room.romSize) {
       return fail('ROM_MISMATCH', 'Guest ROM size does not match host ROM');
     }
     seat.romReady = true;
@@ -311,7 +304,27 @@ export function claimSlot(
   return { ok: true, code: null, reason: null, changed: true, seat: target };
 }
 
-export function releaseSlot(room: RoomDomain, pid: string, connectionId: string, nowMs: number): T.ReleaseSlotResult {
+function normalizeSpectatorIp(clientIp: string | undefined): string | undefined {
+  return clientIp && clientIp !== 'unknown' ? clientIp : undefined;
+}
+
+function isSpectatorIpCapped(room: RoomDomain, pid: string, clientIp: string | undefined): boolean {
+  const normalized = normalizeSpectatorIp(clientIp);
+  if (!normalized) return false;
+  let sameIpCount = 0;
+  for (const spec of room.spectators.values()) {
+    if (spec.pid !== pid && spec.clientIp === normalized) sameIpCount += 1;
+  }
+  return sameIpCount >= PER_IP_SPECTATOR_CAP;
+}
+
+export function releaseSlot(
+  room: RoomDomain,
+  pid: string,
+  connectionId: string,
+  nowMs: number,
+  clientIp?: string,
+): T.ReleaseSlotResult {
   if (room.state !== 'lobby') return releaseErr('INVALID_STATE', 'Seats can only be released in the lobby');
   const cur = room.seats.find((s) => s.pid === pid);
   if (cur && cur.connectionId !== connectionId) return releaseErr('UNAUTHORIZED', 'Seat belongs to another connection');
@@ -322,9 +335,12 @@ export function releaseSlot(room: RoomDomain, pid: string, connectionId: string,
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return releaseErr('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }
+  if (isSpectatorIpCapped(room, pid, clientIp)) {
+    return releaseErr('SPECTATOR_IP_CAP', `Too many spectators from this IP (max ${PER_IP_SPECTATOR_CAP})`);
+  }
   const curName = cur.name;
   vacateLobbySeat(room, cur.slot);
-  room.spectators.set(pid, { pid, name: curName, connectionId });
+  room.spectators.set(pid, { pid, name: curName, connectionId, clientIp: normalizeSpectatorIp(clientIp) });
   room.lastActivityMs = nowMs;
   return { ok: true, code: null, reason: null, changed: true };
 }
@@ -342,17 +358,10 @@ export function joinSpectator(
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return fail('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }
-  if (clientIp && clientIp !== 'unknown') {
-    let sameIpCount = 0;
-    for (const spec of room.spectators.values()) {
-      if (spec.pid !== pid && spec.clientIp === clientIp) sameIpCount += 1;
-    }
-    if (sameIpCount >= PER_IP_SPECTATOR_CAP) {
-      return fail('SPECTATOR_IP_CAP', `Too many spectators from this IP (max ${PER_IP_SPECTATOR_CAP})`);
-    }
+  if (isSpectatorIpCapped(room, pid, clientIp)) {
+    return fail('SPECTATOR_IP_CAP', `Too many spectators from this IP (max ${PER_IP_SPECTATOR_CAP})`);
   }
-  const normalizedIp = clientIp && clientIp !== 'unknown' ? clientIp : undefined;
-  room.spectators.set(pid, { pid, name: normalizeName(name), connectionId, clientIp: normalizedIp });
+  room.spectators.set(pid, { pid, name: normalizeName(name), connectionId, clientIp: normalizeSpectatorIp(clientIp) });
   bump(room, nowMs);
   return OK;
 }

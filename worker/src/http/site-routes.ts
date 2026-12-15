@@ -286,15 +286,13 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
     const now = nowMs();
     const ip = extractClientIp(c.req.raw.headers, isProd);
     if (!roomLookupLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
-    const missVerdict = routeLimiters.roomLookupMiss.inspect(ip, now);
-    if (!missVerdict.allowed) return rateLimitResponse(missVerdict.retryAfterSec);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
+    const missVerdict = routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
+    if (!missVerdict.allowed) return rateLimitResponse(missVerdict.retryAfterSec);
     const view = await deps.rooms.getRoomView(idCheck.data);
-    if (!view) {
-      routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
-      return c.json({ error: 'Room not found' }, 404);
-    }
+    if (!view) return c.json({ error: 'Room not found' }, 404);
+    routeLimiters.roomLookupMiss.refundHit(ip, now);
     const listed = (await deps.lobby.getList()).find((r) => r.room_code === view.roomId);
     const base = projectRoomAnswer(view, listed?.host_name ?? null, listed?.room_name ?? null, now);
     const bearer = parseBearerToken(c.req.header('authorization'));

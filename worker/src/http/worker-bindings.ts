@@ -1,4 +1,4 @@
-import { LobbyListResponseSchema, RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
+import { RoomViewSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import {
   RecordSfuSessionMidsResponseSchema,
   RegisterSfuSessionResponseSchema,
@@ -48,8 +48,8 @@ import type { OgPreviewRouteDeps } from './og-preview-routes.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import type { TrainingRouteDeps } from './training-routes.ts';
 import {
+  createCloudflareLobbyAdapter,
   createInMemoryR2Bucket,
-  type AdminRoomSummary,
   type IssuedUploadRecord,
   type LobbyDirectoryAdapter,
   type LocalWorkerHarness,
@@ -295,6 +295,8 @@ export function createLocalWorkerHarness(
     listAdminRooms: async () => lobby.listAdminRooms(),
     getEntry: (roomId: string) => lobby.getEntry(roomId),
     noteRoomFrame: (roomId: string, updatedAtMs: number) => lobby.noteRoomFrame(roomId, updatedAtMs),
+    reserveRoomSlot: (roomId: string, maxRooms: number) => lobby.reserveRoomSlot(roomId, maxRooms),
+    releaseRoomSlot: (roomId: string) => lobby.releaseRoomSlot(roomId),
   };
 
   return { lobby, rooms, roomAdapter, lobbyAdapter, krecBucket };
@@ -429,38 +431,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     },
   };
 
-  const lobby: LobbyDirectoryAdapter = {
-    async getList() {
-      if (!lobbyNs) return [];
-      const resp = await lobbyNs
-        .get(lobbyNs.idFromName('global-lobby'))
-        .fetch(new Request('https://lobby.internal/list'));
-      return LobbyListResponseSchema.parse(await resp.json());
-    },
-    async listAdminRooms(): Promise<readonly AdminRoomSummary[]> {
-      if (!lobbyNs) return [];
-      const resp = await lobbyNs
-        .get(lobbyNs.idFromName('global-lobby'))
-        .fetch(new Request('https://lobby.internal/admin/rooms'));
-      const body = await resp.json();
-      return typeof body === 'object' && body !== null && 'rooms' in body && Array.isArray(body.rooms)
-        ? body.rooms
-        : [];
-    },
-    async noteRoomFrame(roomId: string, updatedAtMs: number): Promise<boolean> {
-      if (!lobbyNs) return false;
-      const resp = await lobbyNs.get(lobbyNs.idFromName('global-lobby')).fetch(
-        new Request('https://lobby.internal/rooms/frame', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ roomId, updatedAtMs }),
-        }),
-      );
-      if (!resp.ok) return false;
-      const body: unknown = await resp.json();
-      return typeof body === 'object' && body !== null && 'updated' in body && body.updated === true;
-    },
-  };
+  const lobby = createCloudflareLobbyAdapter(lobbyNs);
 
   const allowedWsOrigins = parseCommaList(env.ALLOWED_WS_ORIGINS);
   const adminKey = env.ADMIN_KEY ?? '';

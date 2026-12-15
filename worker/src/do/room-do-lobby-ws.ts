@@ -363,7 +363,7 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
   const sfuOnlyPreferred = prevSeat?.sfuOnlyPreferred ?? profile?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false;
   const prevDevice = prevSeat?.deviceType ?? profile?.deviceType;
   const prevInput = prevSeat?.inputType ?? profile?.inputType;
-  const res = room.releaseSlot(att.pid, connectionId, nowMs);
+  const res = room.releaseSlot(att.pid, connectionId, nowMs, att.clientIp);
   if (!res.ok) return wsErr(res.code ?? 'RELEASE_SLOT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
   if (playerName) {
     ctx.setPlayerProfile(att.pid, {

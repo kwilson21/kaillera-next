@@ -57,6 +57,14 @@ export class SlidingWindowLimiter {
     return this.allowWithRetry(key, nowMs).allowed;
   }
 
+  refundHit(key: string, stampMs: number): void {
+    const arr = this.hits.get(key);
+    if (!arr) return;
+    const idx = arr.lastIndexOf(stampMs);
+    if (idx !== -1) arr.splice(idx, 1);
+    if (arr.length === 0) this.hits.delete(key);
+  }
+
   size(): number {
     return this.hits.size;
   }
