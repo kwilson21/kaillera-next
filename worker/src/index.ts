@@ -20,6 +20,14 @@ import {
   type RoomDirectoryAdapter,
 } from './http/api-schemas.ts';
 import { registerCfSfuProxyRoutes } from './http/cf-sfu-proxy.ts';
+import {
+  createCutoverRouter,
+  type CutoverEngine,
+  type CutoverRouter,
+  type CutoverRouterOptions,
+  type CutoverStatus,
+  type CutoverV1StateAdapter,
+} from './http/cutover-router.ts';
 import { buildResponseHeaders } from './http/headers.ts';
 import { registerObservabilityRoutes } from './http/observability-routes.ts';
 import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
@@ -41,9 +49,22 @@ import { parseStrictJson, validationErrorResponse } from './http/zod-middleware.
 import type { IssueSfuGrantOptions } from './sfu/provider.ts';
 import { SfuCredentialLimiter } from './sfu/turn.ts';
 
-export { LobbyDO, LobbyDOController, RoomDO, RoomDOController, createLocalWorkerHarness, resetIsolateCachesForTest };
+export {
+  LobbyDO,
+  LobbyDOController,
+  RoomDO,
+  RoomDOController,
+  createCutoverRouter,
+  createLocalWorkerHarness,
+  resetIsolateCachesForTest,
+};
 export type {
   CloudflareWorkerEnv,
+  CutoverEngine,
+  CutoverRouter,
+  CutoverRouterOptions,
+  CutoverStatus,
+  CutoverV1StateAdapter,
   ExecutionContextLike,
   LocalWorkerHarness,
   LobbyDirectoryAdapter,

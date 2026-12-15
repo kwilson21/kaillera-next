@@ -60,7 +60,11 @@ const installControlObserver = (mode) => {
     chunkRxOffsets: [],
     romRequests: [],
     cancelTxReasons: [],
+    backpressureTriggered: false,
     backpressurePaused: false,
+    sentDuringBackpressure: 0,
+    chunksAtPauseStart: null,
+    chunksBeforeResume: null,
     fakeBuffered: 0,
     dropChunksAfter: -1,
     holdAfterChunks: -1,
@@ -159,11 +163,15 @@ const installControlObserver = (mode) => {
         if (msg?.type === 'rom-request') st.romRequests.push(msg.offset);
         if (msg?.type === 'transfer-cancel') st.cancelTxReasons.push(msg.reason);
         if (msg?.type === 'transfer-chunk') {
+          if (st.fakeBuffered > 0) st.sentDuringBackpressure += 1;
           st.chunkTxOffsets.push(msg.offset);
-          if (st.mode === 'backpressure' && st.chunkTxOffsets.length === 4 && !st.backpressurePaused) {
+          if (st.mode === 'backpressure' && st.chunkTxOffsets.length === 4 && !st.backpressureTriggered) {
+            st.backpressureTriggered = true;
             st.backpressurePaused = true;
             st.fakeBuffered = 320 * 1024;
+            st.chunksAtPauseStart = st.chunkTxOffsets.length;
             setTimeout(() => {
+              st.chunksBeforeResume = st.chunkTxOffsets.length;
               st.fakeBuffered = 0;
               this.dispatchEvent(new Event('bufferedamountlow'));
             }, 120);
@@ -255,10 +263,24 @@ async function main() {
 
         const hostTx = await host.page.evaluate(() => ({
           backpressurePaused: globalThis.__knTransfer.backpressurePaused,
+          chunksAtPauseStart: globalThis.__knTransfer.chunksAtPauseStart,
+          chunksBeforeResume: globalThis.__knTransfer.chunksBeforeResume,
+          sentDuringBackpressure: globalThis.__knTransfer.sentDuringBackpressure,
           chunkCount: globalThis.__knTransfer.chunkTxOffsets.length,
           firstOffset: globalThis.__knTransfer.chunkTxOffsets[0],
         }));
         assert.equal(hostTx.backpressurePaused, true, 'Expected bufferedAmount backpressure to engage');
+        assert.equal(hostTx.chunksAtPauseStart, 4, 'Expected backpressure to engage after 4 chunks');
+        assert.equal(
+          hostTx.sentDuringBackpressure,
+          0,
+          'Sender transmitted chunks while bufferedAmount exceeded backpressure threshold',
+        );
+        assert.equal(
+          hostTx.chunksBeforeResume,
+          4,
+          'Chunk count advanced during backpressure pause before bufferedamountlow',
+        );
         assert.equal(hostTx.chunkCount, 32, 'Expected 512 KiB ROM to send 32 x 16 KiB chunks');
         assert.equal(hostTx.firstOffset, 0);
 
