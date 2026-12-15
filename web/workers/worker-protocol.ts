@@ -129,6 +129,7 @@ export type WasmWorkerOutMessage =
       readonly ackFrame: number;
       readonly frames: readonly N64Input[];
       readonly targetSlot?: number;
+      readonly localOnly?: boolean;
     }
   | {
       readonly kind: 'gap-ask';
@@ -214,3 +215,48 @@ export type WasmWorkerOutMessage =
       readonly saveBytes: ArrayBuffer | null;
     }
   | { readonly kind: 'stopped'; readonly generation: number; readonly contextLost: boolean };
+
+/** Thin typed view of the `kn_host_rb_*` flat-scalar exports. */
+export interface CoreBridge {
+  /** `>= 0` ok, `-5` STALLED_EDGE, `-6` STALLED_TIMEOUT (C tick budget, not wall-clock), other `< 0` fatal. */
+  step(input: N64Input): number;
+  feed(slot: number, frame: number, input: N64Input): number;
+  sealSlot?(slot: number, sealFrame: number): number;
+  getHighestContiguous?(slot: number): number;
+  rollbacks(): number;
+  sampleConfirmedHash(frame: number): number;
+}
+
+export interface DriverHost {
+  nowMs(): number;
+  readLocalInput(): N64Input;
+  sendLocalInput(p: {
+    attemptId: number;
+    slot: number;
+    startFrame: number;
+    ackFrame: number;
+    frames: readonly N64Input[];
+    targetSlot?: number;
+  }): void;
+  emitLocalInputRecord?(p: {
+    readonly attemptId: number;
+    readonly slot: number;
+    readonly frame: number;
+    readonly input: N64Input;
+  }): void;
+  /** Called after every successful step with the number of frames simulated so far (worker drains PCM here). */
+  onStepped(simFrame: number): void;
+  emitStats(s: {
+    frame: number;
+    rollbacks: number;
+    fps: number;
+    confirmedFrame: number;
+    confirmedHash: number;
+    predictions?: number;
+  }): void;
+  emitConfirmedHash?(attemptId: number, frame: number, hash: number): void;
+  emitGapAsk?(p: { attemptId: number; targetSlot: number; fromFrame: number; toFrame: number }): void;
+  emitStalled(waitingSlots: readonly number[], elapsedMs: number): void;
+  emitStallCleared(): void;
+  fail(code: 'stall-timeout' | 'classic-rollback-invariant' | 'step-failed', message: string): void;
+}

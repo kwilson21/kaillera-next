@@ -913,3 +913,97 @@ test('deferStartMatch recomputes occupancy delay inside launch() and installShar
     handle.dispose();
   }
 });
+
+test('live-emulator skips network send for localOnly inputs and forwards seal-tail recovered controls to onRecoveredRemoteInput', async () => {
+  if (!mountLiveEmulator) throw new Error('live-emulator bundle was not built');
+  const probe: Probe = {
+    focus: 0,
+    onRom: null,
+    remoteInputs: [],
+    remoteAcks: [],
+    gapAsks: [],
+    neuralToggles: [],
+    neuralWeights: [],
+    bootParams: [],
+  };
+  Reflect.set(globalThis, 'knRoomProbe', probe);
+  const sentNet: Uint8Array[] = [];
+  const localRecorded: Array<{ attemptId: number; slot: number; startFrame: number; count: number }> = [];
+  const recovered: Array<{ attemptId: number; slot: number; frame: number; buttons: number }> = [];
+  const controlHandlers: Array<(fromSlot: number, msg: ControlMessage) => void> = [];
+  const doc = Object.assign(Object.create(null), {
+    activeElement: null,
+    getElementById: () => null,
+    createElement: () => new FakeEl(),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  const basePlaying = roomView('playing', 1);
+  const playingView: RoomView = {
+    ...basePlaying,
+    seats: basePlaying.seats.map((seat) => {
+      if (seat.slot === 1) return { ...seat, pid: 'p1', connected: false, sealedAtFrame: 8 };
+      if (seat.slot === 2) return { ...seat, pid: 'p2', connected: true, sealedAtFrame: null };
+      return seat;
+    }),
+  };
+  const handle = mountLiveEmulator({
+    doc,
+    stage: Object.create(null),
+    inputSab: Object.create(null),
+    audioSab: Object.create(null),
+    controller: Object.assign(Object.create(null), {
+      getLocalSlot: () => 0,
+      getLatestView: () => playingView,
+      handleDesyncNotice() {},
+      startAttempt: () => true,
+    }),
+    transport: Object.assign(Object.create(null), {
+      onInputs: () => () => {},
+      onControl: (cb: (fromSlot: number, msg: ControlMessage) => void) => (controlHandlers.push(cb), () => {}),
+      sendControl() {},
+      sendInputs: (p: Uint8Array) => void sentNet.push(p),
+    }),
+    roomId: 'R',
+    soloRequested: false,
+    onStatus: () => {},
+    onLocalInput: (attemptId, slot, startFrame, frames) =>
+      void localRecorded.push({ attemptId, slot, startFrame, count: frames.length }),
+    onRecoveredRemoteInput: (attemptId, slot, frame, input) =>
+      void recovered.push({ attemptId, slot, frame, buttons: input.buttons }),
+  });
+  try {
+    handle.applyRoomView(playingView);
+    probe.onRom?.({ sha256: 'a'.repeat(64), name: 'ssb64.z64', sizeBytes: 4, savedAtMs: 0, bytes: new Uint8Array(4) });
+    await settle();
+    await settle();
+    const onWorkerMsg = probe.onWorkerMessage;
+    assert.ok(onWorkerMsg);
+    onWorkerMsg({
+      kind: 'local-input',
+      generation: 1,
+      attemptId: 1,
+      slot: 0,
+      startFrame: 5,
+      ackFrame: 0,
+      frames: [{ buttons: 0x1000, lx: 0, ly: 0, cx: 0, cy: 0 }],
+      localOnly: true,
+    });
+    assert.equal(sentNet.length, 0);
+    assert.deepEqual(localRecorded, [{ attemptId: 1, slot: 0, startFrame: 5, count: 1 }]);
+
+    assert.equal(controlHandlers.length >= 1, true);
+    for (const cb of controlHandlers) {
+      cb(2, {
+        type: 'seal-tail',
+        attemptId: 1,
+        departedSlot: 1,
+        sealFrame: 8,
+        inputs: [[6, [0x2000, 1, 2, 0, 0]]],
+      });
+    }
+    assert.deepEqual(recovered, [{ attemptId: 1, slot: 1, frame: 6, buttons: 0x2000 }]);
+  } finally {
+    handle.dispose();
+  }
+});

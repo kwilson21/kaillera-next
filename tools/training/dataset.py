@@ -15,7 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tools.training.validate_schemas import validate_krec_header, validate_training_chunk_manifest
+from tools.training.validate_schemas import (
+    parse_krec_markers_section,
+    validate_krec_header,
+    validate_training_chunk_manifest,
+)
 
 KREC_MAGIC = b"KREC2\x00\x00\x02"
 GZIP_MAGIC = b"\x1f\x8b"
@@ -80,6 +84,7 @@ class DecodedKrecFile:
     records: tuple[KrecFrameRecord, ...]
     checkpoints: tuple[KrecHashCheckpoint, ...]
     arrival_samples: tuple[TrainingArrivalSample, ...]
+    markers: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -219,12 +224,14 @@ def parse_krec_v2(raw_bytes: bytes) -> DecodedKrecFile:
 
     (arrival_len,) = _HEADER_LEN_STRUCT.unpack_from(data, off)
     off += 4
-    if off + arrival_len != len(data):
-        raise ValueError("Truncated or trailing bytes in .krec v2 arrival samples")
+    if off + arrival_len > len(data):
+        raise ValueError("Truncated bytes in .krec v2 arrival samples")
     arrival_samples = _parse_arrival_samples(json.loads(data[off : off + arrival_len].decode("utf-8")))
+    off += arrival_len
+    markers = parse_krec_markers_section(data, off)
     if header.get("lifecycle") == "training" and not arrival_samples:
         raise ValueError("Decoded training .krec is missing required arrival samples (D15)")
-    return DecodedKrecFile(header=header, records=records, checkpoints=checkpoints, arrival_samples=arrival_samples)
+    return DecodedKrecFile(header=header, records=records, checkpoints=checkpoints, arrival_samples=arrival_samples, markers=markers)
 
 
 def encode_krec_v2(

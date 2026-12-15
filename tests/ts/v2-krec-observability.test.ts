@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { afterEach, describe, it } from 'node:test';
+import { gzipSync } from 'fflate';
 import type { KrecHeader } from '../../shared/protocol/krec-schemas.ts';
 import type { RoomView, TrainingConsentStatus } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import { createKrecRuntime, fetchCoreBuildId } from '../../web/play/krec-runtime.ts';
-import { decodeCompressedKrec, decodeKrec, DEFAULT_MAX_MARKERS, KrecRecorder } from '../../web/play/krec-v2.ts';
+import { encodeBoundedTrainingGz } from '../../web/play/krec-upload-helpers.ts';
+import {
+  decodeCompressedKrec,
+  decodeKrec,
+  DEFAULT_MAX_MARKERS,
+  encodeCompressedKrec,
+  KrecRecorder,
+  verifyKrecReplay,
+} from '../../web/play/krec-v2.ts';
 import {
   createObservabilityBatcher,
   MAX_EVENT_QUEUE,
@@ -599,5 +610,604 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
     const rejected = await obsNoPolicy.krec.onDesync(1);
     assert.equal(rejected.uploaded, false);
     assert.equal(rejected.reason, 'capture-opted-out');
+  });
+
+  it('hashes compressed session-save bytes, aborts export on mid-flight withdrawal, preserves markers, verifies combined hashes, and blocks truncated or streaming shared exports', async () => {
+    // A. sessionSaveHash matches gzipped upload bytes; shared export aborts before PUT if consent withdraws post-token; streaming blocks export
+    const putSaveBodies: Uint8Array[] = [];
+    const putKeys: string[] = [];
+    let mintedSaveHash: string | null = null;
+    let triggerWithdrawAfterToken = false;
+    const rt = createKrecRuntime({
+      roomId: 'R-SEC',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url === '/core/core-manifest.json') {
+          return new Response(JSON.stringify({ coreBuildId: CORE_BUILD_A }), { status: 200 });
+        }
+        if (url === '/api/v2/uploads/token') {
+          const reqBody = z
+            .object({
+              artifactKind: z.string(),
+              header: z.object({ lifecycle: z.string(), sessionSaveHash: z.string().nullable() }),
+            })
+            .parse(JSON.parse(typeof init?.body === 'string' ? init.body : '{}'));
+          if (reqBody.artifactKind === 'session-save') mintedSaveHash = reqBody.header.sessionSaveHash;
+          if (triggerWithdrawAfterToken) {
+            rt.noteRoomConsent({ allPlayersConsented: false, anyContributorWithdrawn: true });
+          }
+          return new Response(
+            JSON.stringify({
+              token: 'tok',
+              objectKey: `${reqBody.header.lifecycle}/${reqBody.artifactKind}.gz`,
+              retentionDays: 30,
+              expiresAtSec: 3600,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/v2/uploads/')) {
+          putKeys.push(url);
+          if (init?.body instanceof Uint8Array) putSaveBodies.push(new Uint8Array(init.body));
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      getReconnectToken: () => 'tok-1',
+      getLocalSlot: () => 0,
+    });
+    cleanups.push(() => rt.dispose());
+
+    rt.noteRoomConsent({ allPlayersConsented: true, anyContributorWithdrawn: false });
+    rt.startAttempt({
+      attemptId: 1,
+      matchId: 'R-SEC-1',
+      romSha256: ROM_SHA,
+      delay: 1,
+      playerCount: 2,
+      localSlot: 0,
+      mode: 'rollback',
+    });
+    await rt.captureSessionSave(() => new Uint8Array([10, 20, 30, 40]));
+    rt.onLocalInput(1, 0, 0, [{ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }]);
+    const okExport = await rt.exportSharedReplay();
+    assert.equal(okExport.uploaded, true);
+    assert.ok(mintedSaveHash);
+    assert.ok(putSaveBodies.length >= 1);
+    const actualGzSha = createHash('sha256').update(putSaveBodies[0]!).digest('hex');
+    assert.equal(actualGzSha, mintedSaveHash);
+
+    // Mid-flight consent withdrawal after token response aborts BEFORE PUT
+    putKeys.length = 0;
+    triggerWithdrawAfterToken = true;
+    const blockedExport = await rt.exportSharedReplay();
+    assert.equal(blockedExport.uploaded, false);
+    assert.equal(blockedExport.reason, 'consent-withdrawn-or-missing');
+    assert.equal(putKeys.length, 0);
+
+    // Streaming mode blocks shared export
+    triggerWithdrawAfterToken = false;
+    rt.noteRoomConsent({ allPlayersConsented: true, anyContributorWithdrawn: false });
+    rt.startAttempt({
+      attemptId: 2,
+      matchId: 'R-SEC-2',
+      romSha256: ROM_SHA,
+      delay: 0,
+      playerCount: 2,
+      localSlot: 0,
+      mode: 'streaming',
+    });
+    const streamBlocked = await rt.exportSharedReplay();
+    assert.equal(streamBlocked.uploaded, false);
+    assert.equal(streamBlocked.reason, 'streaming-unsupported');
+
+    // B. Combined checkpoint hash verification & marker round-trip & truncated shared ring rejection
+    const rec = new KrecRecorder(
+      makeHeader({ lifecycle: 'shared', allPlayersConsented: true, coldBoot: true, checkpointHashMode: 'combined' }),
+      { maxRecords: 4 },
+    );
+    rec.recordInput(0, 0, { buttons: 0x4000, lx: 1, ly: 2, cx: 0, cy: 0 });
+    rec.recordInput(1, 0, { buttons: 0x0001, lx: 3, ly: 4, cx: 0, cy: 0 });
+    rec.recordCheckpoint(2, (0x12345678 ^ 0xabcdef01) >>> 0, 0);
+    rec.recordMarker('rollback', 1, 'rb=1');
+    rec.recordMarker('stall', 2, 'ms=400');
+    const decoded = decodeCompressedKrec(gzipSync(rec.encode()));
+    assert.deepEqual(decoded.markers, [
+      { kind: 'rollback', frame: 1, detail: 'rb=1' },
+      { kind: 'stall', frame: 2, detail: 'ms=400' },
+    ]);
+    let fCount = 0;
+    const rep = verifyKrecReplay(decoded, {
+      coreBuildId: CORE_BUILD_A,
+      getFrame: () => fCount,
+      stepFrame: () => {
+        fCount += 1;
+      },
+      saveSnapshot: () => ({ frame: fCount, bytes: new Uint8Array(0), rdramHash: 0, cpuHash: 0 }),
+      loadSnapshot: () => true,
+      getConfirmedHashes: () => ({ rdramHash: 0x12345678, cpuHash: 0xabcdef01 }),
+    });
+    assert.equal(rep.ok, true);
+
+    // Ring truncation blocks full cold-boot shared replay export
+    rec.recordInput(2, 0, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    rec.recordInput(3, 0, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    rec.recordInput(4, 0, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    assert.throws(() => rec.encode(), /after earliest input records were evicted/);
+  });
+
+  it('preserves batcher metrics & per-match logs across switches, deduplicates pagehide vs in-flight, chunks >64 KiB backlogs without keepalive, and keeps detached pagehide training uploads alive', async () => {
+    // 1. In-flight metrics replacement, cross-match log isolation, in-flight pagehide dedup, and non-keepalive backlog chunking
+    let releaseMetrics: (() => void) | null = null;
+    const unblockQueue: Array<() => void> = [];
+    const ReqBodySchema = z.object({
+      matchId: z.string().optional(),
+      frames: z.number().optional(),
+    });
+    const requests: Array<{
+      url: string;
+      rawBody: string;
+      matchId: string | undefined;
+      frames: number | undefined;
+      keepalive: boolean | undefined;
+    }> = [];
+    const recordReq = (input: string | URL | Request, init?: RequestInit): string => {
+      const url = typeof input === 'string' ? input : String(input);
+      const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+      const parsed = ReqBodySchema.parse(JSON.parse(rawBody));
+      requests.push({ url, rawBody, matchId: parsed.matchId, frames: parsed.frames, keepalive: init?.keepalive });
+      return url;
+    };
+    const batcher = createObservabilityBatcher({
+      roomId: 'R-BCH',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-bch',
+      fetchImpl: async (input, init) => {
+        const url = recordReq(input, init);
+        if (url.endsWith('/match-metrics') && !releaseMetrics) {
+          await new Promise<void>((res) => {
+            releaseMetrics = res;
+            unblockQueue.push(res);
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => batcher.dispose());
+
+    batcher.setSessionContext({ matchId: 'R-BCH-1', attemptId: 1, slot: 0, mode: 'rollback' });
+    batcher.enqueueLog('match-1-line');
+    batcher.enqueueClientEvent({ type: 'ev-inflight', matchId: 'R-BCH-1' });
+    batcher.updateMatchMetrics({ matchId: 'R-BCH-1', attemptId: 1, frames: 100 });
+    const firstFlush = batcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+
+    // Replace metrics, switch context to match 2, and fire pagehide BEFORE firstFlush finishes
+    batcher.updateMatchMetrics({ matchId: 'R-BCH-1', attemptId: 1, frames: 250, endedBy: 'match-end' });
+    batcher.setSessionContext({ matchId: 'R-BCH-2', attemptId: 2, slot: 0, mode: 'rollback' });
+    batcher.enqueueLog('match-2-line');
+    batcher.enqueueClientEvent({ type: 'ev-new-pagehide', matchId: 'R-BCH-2' });
+    batcher.flushOnPageHide();
+    assert.equal(unblockQueue.length, 1);
+    unblockQueue[0]!();
+    await firstFlush;
+
+    // Newer match-1 metrics snapshot survived & flushed; match-1 logs stayed on match R-BCH-1
+    const metricFrames = requests.filter((r) => r.url.endsWith('/match-metrics')).map((r) => r.frames);
+    assert.ok(metricFrames.includes(250));
+    const logReqs = requests.filter((r) => r.url.endsWith('/session-logs'));
+    assert.ok(logReqs.some((r) => r.matchId === 'R-BCH-1' && r.rawBody.includes('match-1-line')));
+    // pagehide sent ev-new-pagehide immediately while in-flight client-events did not duplicate when flushed next
+    const inflightEvPosts = requests.filter(
+      (r) => r.url.endsWith('/client-events') && r.rawBody.includes('ev-inflight'),
+    );
+    assert.equal(inflightEvPosts.length, 1);
+
+    // Non-pagehide backlog (>256 KiB / >64 KiB) never uses keepalive and splits cleanly across multiple POSTs
+    const backlogBatcher = createObservabilityBatcher({
+      roomId: 'R-LOG',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-log',
+      fetchImpl: async (input, init) => {
+        recordReq(input, init);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => backlogBatcher.dispose());
+    backlogBatcher.setSessionContext({ matchId: 'R-LOG-1', attemptId: 1, slot: 0, mode: 'rollback' });
+    const bigLine = 'x'.repeat(2500);
+    for (let i = 0; i < 120; i += 1) backlogBatcher.enqueueLog(`${i}:${bigLine}`);
+    await backlogBatcher.flush();
+    const backlogPosts = requests.filter((r) => r.url.endsWith('/session-logs') && r.matchId === 'R-LOG-1');
+    assert.ok(backlogPosts.length >= 2);
+    assert.equal(
+      backlogPosts.every((p) => p.keepalive !== true),
+      true,
+    );
+
+    // 2. Detached pagehide training upload survives immediate dispose() + bounded <= 56 KiB + delay-free arrival frame + seal-tail recovered input
+    const uploadInits: Array<{ url: string; keepalive: boolean | undefined; aborted: boolean; size: number }> = [];
+    const obs = mountPlayObservability({
+      roomId: 'R-EXIT',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const sig = init?.signal;
+        if (url === '/core/core-manifest.json') {
+          return new Response(JSON.stringify({ coreBuildId: CORE_BUILD_A }), { status: 200 });
+        }
+        if (url === '/api/v2/uploads/token') {
+          await new Promise((r) => setTimeout(r, 15));
+          return new Response(
+            JSON.stringify({
+              token: 'tok-exit',
+              objectKey: 'training/R-EXIT-1/slot-0/seg-1.gz',
+              retentionDays: 90,
+              expiresAtSec: 3600,
+            }),
+            { status: 200 },
+          );
+        }
+        uploadInits.push({
+          url,
+          keepalive: init?.keepalive,
+          aborted: sig?.aborted ?? false,
+          size: init?.body instanceof Uint8Array ? init.body.byteLength : 0,
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      getReconnectToken: () => 'tok-exit',
+      getLocalSlot: () => 0,
+      sendTrainingConsent: () => true,
+      getCapturePolicy: () => ({ revision: 1, allowed: () => true }),
+      getTrainingConsent: () => ({
+        authorization: () => ({
+          token: 't',
+          scope: 'ml-training',
+          consentVersion: 1,
+          grantedAtMs: 1,
+          receipt: 'r-1',
+          revision: 1,
+        }),
+        getPreference: () => ({ state: 'sharing', updatedAtMs: 1, notice: 1 }),
+      }),
+    });
+    cleanups.push(() => obs.dispose());
+    obs.onJoined();
+    obs.syncRoomView(
+      makeRoomView({
+        roomId: 'R-EXIT',
+        state: 'playing',
+        attemptId: 1,
+        delay: 4,
+        captureAllowed: true,
+        seats: [
+          {
+            slot: 0,
+            pid: 'p0',
+            name: 'Host',
+            seatGeneration: 1,
+            connected: true,
+            disconnectedAtMs: null,
+            romReady: true,
+            sfuOnlyPreferred: false,
+            trainingConsent: 'consented',
+            sealedAtFrame: null,
+          },
+          {
+            slot: 1,
+            pid: 'p1',
+            name: 'Guest',
+            seatGeneration: 1,
+            connected: true,
+            disconnectedAtMs: null,
+            romReady: true,
+            sfuOnlyPreferred: false,
+            trainingConsent: 'consented',
+            sealedAtFrame: null,
+          },
+          {
+            slot: 2,
+            pid: null,
+            name: null,
+            seatGeneration: 0,
+            connected: false,
+            disconnectedAtMs: null,
+            romReady: false,
+            sfuOnlyPreferred: false,
+            sealedAtFrame: null,
+          },
+          {
+            slot: 3,
+            pid: null,
+            name: null,
+            seatGeneration: 0,
+            connected: false,
+            disconnectedAtMs: null,
+            romReady: false,
+            sfuOnlyPreferred: false,
+            sealedAtFrame: null,
+          },
+        ],
+      }),
+    );
+    obs.onStats({ fps: 60, frame: 10, rollbacks: 0 });
+    obs.onLocalInput(1, 0, 14, [{ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }]);
+    obs.onRemoteInput(1, 1, 10, { buttons: 2, lx: 5, ly: 0, cx: 0, cy: 0 });
+    obs.onRecoveredRemoteInput(1, 1, 11, { buttons: 4, lx: 0, ly: 0, cx: 0, cy: 0 });
+    const samples = obs.krec.getRecorder()?.getArrivalSamples() ?? [];
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0]?.emulatedFrameAtArrival, 10);
+    assert.equal(
+      obs.krec
+        .getRecorder()
+        ?.getRecords()
+        .some((r) => r.frame === 11 && r.input.buttons === 4),
+      true,
+    );
+
+    obs.onPageHide();
+    obs.dispose();
+    await new Promise((r) => setTimeout(r, 40));
+    const krecPut = uploadInits.find((u) => u.url.includes('/api/v2/uploads/training/'));
+    assert.ok(krecPut);
+    assert.equal(krecPut.keepalive, true);
+    assert.equal(krecPut.aborted, false);
+    assert.ok(krecPut.size > 0 && krecPut.size <= 56 * 1024);
+  });
+
+  it('decodes TS .krec (combined mode + markers) in Python, splits >32 log chunks without drops, resends non-keepalive on pagehide, and caps bounded training uploads', async () => {
+    // 1. Cross-language TS -> Python parse_krec_v2 round-trip (empty markers + populated markers)
+    for (const withMarkers of [false, true]) {
+      const hdr: KrecHeader = {
+        schemaVersion: 2,
+        lifecycle: 'training',
+        matchId: 'cross-lang-krec-1',
+        attemptId: 1,
+        coreBuildId: CORE_BUILD_A,
+        romSha256: ROM_SHA,
+        sessionSaveHash: null,
+        delay: 2,
+        playerCount: 2,
+        coldBoot: true,
+        allPlayersConsented: true,
+        checkpointHashMode: 'combined',
+        createdAtIso: '2026-12-15T12:00:00Z',
+      };
+      const rec = new KrecRecorder(hdr);
+      rec.recordInput(0, 0, { buttons: 1, lx: 10, ly: -5, cx: 0, cy: 0 });
+      rec.recordInput(1, 1, { buttons: 2, lx: -10, ly: 5, cx: 0, cy: 0 });
+      rec.recordCheckpoint(1, 0x11112222, 0x33334444);
+      rec.recordArrivalSample({
+        slot: 1,
+        frame: 1,
+        input: [2, -10, 5, 0, 0],
+        receivedAtMs: 25,
+        emulatedFrameAtArrival: 1,
+      });
+      if (withMarkers) {
+        rec.recordMarker('rollback', 1, 'late-input');
+        rec.recordMarker('stall', 2);
+      }
+      const gz = encodeCompressedKrec(rec, 6);
+      const pySummaryRaw = execFileSync(
+        'python3',
+        [
+          '-c',
+          'import base64,json,sys; from tools.training.dataset import parse_krec_v2; d=parse_krec_v2(base64.b64decode(sys.stdin.read())); print(json.dumps({"records":len(d.records),"checkpoints":len(d.checkpoints),"arrivals":len(d.arrival_samples),"markers":list(d.markers),"mode":d.header.get("checkpointHashMode")}))',
+        ],
+        {
+          input: Buffer.from(gz).toString('base64'),
+          encoding: 'utf8',
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONPATH: '.' },
+        },
+      );
+      const PySummarySchema = z.object({
+        records: z.number(),
+        checkpoints: z.number(),
+        arrivals: z.number(),
+        markers: z.array(z.object({ kind: z.string(), frame: z.number(), detail: z.string().optional() })),
+        mode: z.string().optional(),
+      });
+      const parsedPy = PySummarySchema.parse(JSON.parse(pySummaryRaw));
+      assert.equal(parsedPy.records, 2);
+      assert.equal(parsedPy.checkpoints, 1);
+      assert.equal(parsedPy.arrivals, 1);
+      assert.equal(parsedPy.mode, 'combined');
+      assert.equal(parsedPy.markers.length, withMarkers ? 2 : 0);
+      if (withMarkers) assert.equal(parsedPy.markers[0]?.kind, 'rollback');
+    }
+
+    // 2. >32 alternating log/audit chunks split across batches without dropping earlier entries
+    const sentLogBatches: Array<{ chunks: Array<{ entries: string[] }> }> = [];
+    const ChunkBatchSchema = z.object({
+      chunks: z.array(z.object({ entries: z.array(z.string()) })),
+    });
+    const splitBatcher = createObservabilityBatcher({
+      roomId: 'R-CHUNKS',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-chunks',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url.endsWith('/session-logs') && typeof init?.body === 'string') {
+          sentLogBatches.push(ChunkBatchSchema.parse(JSON.parse(init.body)));
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => splitBatcher.dispose());
+    splitBatcher.setSessionContext({ matchId: 'M-CHUNKS', attemptId: 1, slot: 0, mode: 'rollback' });
+    for (let i = 0; i < 40; i += 1) {
+      splitBatcher.enqueueLog(`line-${i}`, i % 2 === 0 ? 'log' : 'audit');
+    }
+    await splitBatcher.flush();
+    assert.ok(sentLogBatches.length >= 2);
+    for (const batch of sentLogBatches) assert.ok(batch.chunks.length <= 32);
+    const deliveredLines = sentLogBatches.flatMap((b) => b.chunks.flatMap((c) => c.entries));
+    assert.equal(deliveredLines.length, 40);
+    assert.equal(deliveredLines[0], 'line-0');
+    assert.equal(deliveredLines[39], 'line-39');
+
+    // 3. Small (<= 16 KiB) in-flight desync/client-events use keepalive:true and skip pagehide (no duplicate rows);
+    //    oversized (> 16 KiB) in-flight client-events omit keepalive and DO resend via pagehide
+    const smallReqs: Array<{ url: string; keepalive: boolean | undefined; body: string }> = [];
+    const smallUnblockers: Array<() => void> = [];
+    const smallExitBatcher = createObservabilityBatcher({
+      roomId: 'R-EXIT-SMALL',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-small',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body = typeof init?.body === 'string' ? init.body : '';
+        smallReqs.push({ url, keepalive: init?.keepalive, body });
+        await new Promise<void>((res) => {
+          smallUnblockers.push(res);
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => smallExitBatcher.dispose());
+    smallExitBatcher.recordDesyncEvent({
+      matchId: 'M-SMALL',
+      attemptId: 1,
+      frame: 42,
+      slot: 0,
+      field: 'rdram',
+      trigger: 'auto',
+    });
+    smallExitBatcher.enqueueClientEvent({ type: 'small-in-flight', matchId: 'M-SMALL' });
+    const smallFlush = smallExitBatcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+    // Unblock desync so client-events is also in flight when pagehide fires
+    smallUnblockers.shift()?.();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(smallReqs.length, 2);
+    assert.equal(smallReqs[0]?.keepalive, true);
+    assert.equal(smallReqs[1]?.keepalive, true);
+    smallExitBatcher.flushOnPageHide();
+    // Neither small in-flight report was duplicated by flushOnPageHide
+    assert.equal(smallReqs.length, 2);
+    for (const unlock of smallUnblockers) unlock();
+    await smallFlush;
+
+    const largeReqs: Array<{ keepalive: boolean | undefined; body: string }> = [];
+    const largeUnblockers: Array<() => void> = [];
+    const largeExitBatcher = createObservabilityBatcher({
+      roomId: 'R-EXIT-LARGE',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-large',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body = typeof init?.body === 'string' ? init.body : '';
+        largeReqs.push({ keepalive: init?.keepalive, body });
+        if (url.endsWith('/client-events') && init?.keepalive !== true) {
+          await new Promise<void>((res) => {
+            largeUnblockers.push(res);
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => largeExitBatcher.dispose());
+    const padMeta = 'm'.repeat(1000);
+    for (let i = 0; i < 20; i += 1) {
+      largeExitBatcher.enqueueClientEvent({
+        type: i === 0 ? 'large-in-flight' : `large-${i}`,
+        matchId: 'M-LARGE',
+        meta: { pad: padMeta },
+      });
+    }
+    const largeFlush = largeExitBatcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(largeReqs.length, 1);
+    assert.notEqual(largeReqs[0]?.keepalive, true);
+    largeExitBatcher.flushOnPageHide();
+    assert.equal(
+      largeReqs.some((r) => r.keepalive === true && r.body.includes('large-in-flight')),
+      true,
+    );
+    for (const unlock of largeUnblockers) unlock();
+    await largeFlush;
+
+    // 4. encodeBoundedTrainingGz enforces maxGzBytes strictly even when local records follow last remote sample
+    const trainHdr: KrecHeader = {
+      schemaVersion: 2,
+      lifecycle: 'training',
+      matchId: 'M-BOUND',
+      attemptId: 1,
+      coreBuildId: CORE_BUILD_A,
+      romSha256: ROM_SHA,
+      sessionSaveHash: null,
+      delay: 2,
+      playerCount: 2,
+      coldBoot: true,
+      allPlayersConsented: true,
+      createdAtIso: '2026-12-15T12:00:00Z',
+    };
+    const bigRec = new KrecRecorder(trainHdr, { maxRecords: 4000 });
+    for (let f = 0; f < 40; f += 1) {
+      const lx = ((f * 17) % 120) - 60;
+      const ly = ((f * 29) % 120) - 60;
+      const buttons = (f * 131) & 0xffff;
+      bigRec.recordInput(f, 1, { buttons, lx, ly, cx: 0, cy: 0 });
+      bigRec.recordArrivalSample({
+        slot: 1,
+        frame: f,
+        input: [buttons, lx, ly, 0, 0],
+        receivedAtMs: f * 16,
+        emulatedFrameAtArrival: f,
+      });
+    }
+    for (let f = 40; f < 900; f += 1) {
+      bigRec.recordInput(f, 0, {
+        buttons: (f * 257) & 0xffff,
+        lx: ((f * 37) % 160) - 80,
+        ly: ((f * 53) % 160) - 80,
+        cx: ((f * 11) % 60) - 30,
+        cy: ((f * 19) % 60) - 30,
+      });
+    }
+    const capped = encodeBoundedTrainingGz(bigRec, trainHdr, 2048);
+    assert.ok(capped.byteLength <= 2048, `Expected <= 2048 bytes, got ${capped.byteLength}`);
+    assert.throws(() => encodeBoundedTrainingGz(bigRec, trainHdr, 64), /exceeds keepalive cap/);
+
+    // 5. flushOnPageHide subtracts in-flight keepalive bytes so combined browser keepalive usage <= budgetCap
+    const capReqs: Array<{ url: string; keepalive: boolean | undefined; bytes: number }> = [];
+    const capUnblockers: Array<() => void> = [];
+    const capBatcher = createObservabilityBatcher({
+      roomId: 'R-BUDGET',
+      flushIntervalMs: 0,
+      pagehideBudgetBytes: 14_000,
+      getReconnectToken: () => 'tok-cap',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const raw = typeof init?.body === 'string' ? init.body : '';
+        capReqs.push({ url, keepalive: init?.keepalive, bytes: Buffer.byteLength(raw) });
+        if (url.endsWith('/client-events')) {
+          await new Promise<void>((res) => {
+            capUnblockers.push(res);
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => capBatcher.dispose());
+    capBatcher.setSessionContext({ matchId: 'M-CAP', attemptId: 1, slot: 0, mode: 'rollback' });
+    capBatcher.enqueueClientEvent({ type: 'in-flight-keepalive', matchId: 'M-CAP', meta: { pad: 'k'.repeat(9_500) } });
+    const capFlush = capBatcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(capReqs.length, 1);
+    assert.equal(capReqs[0]?.keepalive, true);
+    const inflightBytes = capReqs[0]?.bytes ?? 0;
+    assert.ok(inflightBytes > 9_000 && inflightBytes <= 14_000);
+    for (let i = 0; i < 6; i += 1) capBatcher.enqueueLog(`log-${i}-${'z'.repeat(1_400)}`);
+    const exitReport = capBatcher.flushOnPageHide();
+    assert.ok(
+      exitReport.bytesUsed <= 14_000 - inflightBytes,
+      `Combined keepalive bytes exceeded cap: ${inflightBytes} + ${exitReport.bytesUsed}`,
+    );
+    const exitLogReqs = capReqs.filter((r) => r.url.endsWith('/session-logs'));
+    assert.equal(exitLogReqs.length, 1);
+    assert.ok((exitLogReqs[0]?.bytes ?? 0) <= 14_000 - inflightBytes);
+    for (const unlock of capUnblockers) unlock();
+    await capFlush;
   });
 });

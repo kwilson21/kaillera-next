@@ -20,9 +20,10 @@ import {
   normalizeAttempt,
   type NormalizedAttempt,
 } from './gap-repair.ts';
-import type { AttemptMode } from './worker-protocol.ts';
+import type { AttemptMode, CoreBridge, DriverHost } from './worker-protocol.ts';
 
 export { normalizeAttempt, type NormalizedAttempt } from './gap-repair.ts';
+export type { CoreBridge, DriverHost } from './worker-protocol.ts';
 
 /** Pure step driver for the C rollback engine (no DOM, Worker, or performance globals). */
 
@@ -35,45 +36,6 @@ const STALL_NOTICE_MS = 1000;
 const RETRANSMIT_MS = 50;
 const STATS_EVERY_FRAMES = 30;
 const ALL_SLOTS_MASK = (1 << MAX_PLAYERS) - 1;
-
-/** Thin typed view of the `kn_host_rb_*` flat-scalar exports. */
-export interface CoreBridge {
-  /** `>= 0` ok, `-5` STALLED_EDGE, `-6` STALLED_TIMEOUT (C tick budget, not wall-clock), other `< 0` fatal. */
-  step(input: N64Input): number;
-  feed(slot: number, frame: number, input: N64Input): number;
-  sealSlot?(slot: number, sealFrame: number): number;
-  getHighestContiguous?(slot: number): number;
-  rollbacks(): number;
-  sampleConfirmedHash(frame: number): number;
-}
-
-export interface DriverHost {
-  nowMs(): number;
-  readLocalInput(): N64Input;
-  sendLocalInput(p: {
-    attemptId: number;
-    slot: number;
-    startFrame: number;
-    ackFrame: number;
-    frames: readonly N64Input[];
-    targetSlot?: number;
-  }): void;
-  /** Called after every successful step with the number of frames simulated so far (worker drains PCM here). */
-  onStepped(simFrame: number): void;
-  emitStats(s: {
-    frame: number;
-    rollbacks: number;
-    fps: number;
-    confirmedFrame: number;
-    confirmedHash: number;
-    predictions?: number;
-  }): void;
-  emitConfirmedHash?(attemptId: number, frame: number, hash: number): void;
-  emitGapAsk?(p: { attemptId: number; targetSlot: number; fromFrame: number; toFrame: number }): void;
-  emitStalled(waitingSlots: readonly number[], elapsedMs: number): void;
-  emitStallCleared(): void;
-  fail(code: 'stall-timeout' | 'classic-rollback-invariant' | 'step-failed', message: string): void;
-}
 
 export interface DriverConfig {
   attemptId: number;
@@ -413,9 +375,19 @@ export class EngineDriver {
   }
 
   private sendLocal(now: number, retransmit: boolean): void {
-    if (this.remoteSlots.length === 0) return;
-    this.lastSendMs = now;
     const newest = this.simFrame + this.attempt.delayFrames;
+    if (this.remoteSlots.length === 0) {
+      if (!retransmit && this.recent[0]) {
+        this.host.emitLocalInputRecord?.({
+          attemptId: this.cfg.attemptId,
+          slot: this.attempt.localSlot,
+          frame: newest,
+          input: this.recent[0],
+        });
+      }
+      return;
+    }
+    this.lastSendMs = now;
     const repair =
       retransmit && this.cfg.mutantSkipGapResend !== true
         ? buildGapRepairWindow(this.tracker, this.attempt.localSlot, this.remoteSlots, newest)

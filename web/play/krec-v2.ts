@@ -1,6 +1,11 @@
 import { gunzipSync, gzipSync } from 'fflate';
 import { z } from '../../shared/zod-jitless.ts';
-import { KrecHeaderSchema, TrainingArrivalSampleSchema, type KrecHeader } from '../../shared/protocol/krec-schemas.ts';
+import {
+  KrecHeaderSchema,
+  KrecMarkerSchema,
+  TrainingArrivalSampleSchema,
+  type KrecHeader,
+} from '../../shared/protocol/krec-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { SimulationCore } from '../netcode/rollback-types.ts';
 
@@ -10,6 +15,7 @@ const GZIP_ID2 = 0x8b;
 const RECORD_BYTES = 11; // uint32 frame + uint8 slot + uint16 buttons + int8 lx,ly,cx,cy
 const CHECKPOINT_BYTES = 12; // uint32 frame + uint32 rdramHash + uint32 cpuHash
 const ArrivalSamplesSchema = z.array(TrainingArrivalSampleSchema);
+const MarkersSchema = z.array(KrecMarkerSchema);
 
 export const DEFAULT_MAX_RECORDS = 36_000;
 export const DEFAULT_MAX_CHECKPOINTS = 4_096;
@@ -22,7 +28,7 @@ export type KrecMarkerKind = 'rollback' | 'stall' | 'resync';
 export interface KrecMarker {
   readonly kind: KrecMarkerKind;
   readonly frame: number;
-  readonly detail?: string;
+  readonly detail?: string | undefined;
 }
 
 export interface KrecRecorderOptions {
@@ -49,6 +55,7 @@ export interface DecodedKrecFile {
   readonly records: readonly KrecFrameRecord[];
   readonly checkpoints: readonly KrecHashCheckpoint[];
   readonly arrivalSamples: readonly TrainingArrivalSample[];
+  readonly markers: readonly KrecMarker[];
 }
 
 export interface ReplayVerificationReport {
@@ -193,6 +200,14 @@ export class KrecRecorder {
     return this.markers.toArray();
   }
 
+  getRecords(): readonly KrecFrameRecord[] {
+    return this.records.toArray();
+  }
+
+  getArrivalSamples(): readonly TrainingArrivalSample[] {
+    return this.arrivalSamples.toArray();
+  }
+
   getDroppedCounts() {
     return {
       records: this.records.droppedCount,
@@ -204,16 +219,21 @@ export class KrecRecorder {
 
   encode(headerOverride?: KrecHeader): Uint8Array {
     const effectiveHeader = headerOverride ? validateHeaderRules(headerOverride) : this.header;
+    if (effectiveHeader.lifecycle === 'shared' && this.records.droppedCount > 0) {
+      throw new Error('Cannot encode full shared .krec replay after earliest input records were evicted');
+    }
     const arrivals = this.arrivalSamples.toArray();
     if (effectiveHeader.lifecycle === 'training' && arrivals.length === 0) {
       throw new Error('Cannot encode training .krec without per-receiver arrival samples (D15)');
     }
     const recs = this.records.toArray();
     const cps = this.checkpoints.toArray();
+    const marks = this.markers.toArray();
 
     const encoder = new TextEncoder();
     const headerBytes = encoder.encode(JSON.stringify(effectiveHeader));
     const arrivalBytes = encoder.encode(JSON.stringify(arrivals));
+    const markerBytes = encoder.encode(JSON.stringify(marks));
     const totalBytes =
       MAGIC.byteLength +
       4 +
@@ -223,7 +243,9 @@ export class KrecRecorder {
       4 +
       cps.length * CHECKPOINT_BYTES +
       4 +
-      arrivalBytes.byteLength;
+      arrivalBytes.byteLength +
+      4 +
+      markerBytes.byteLength;
 
     const out = new Uint8Array(totalBytes);
     const dv = new DataView(out.buffer);
@@ -262,6 +284,11 @@ export class KrecRecorder {
     dv.setUint32(off, arrivalBytes.byteLength, true);
     off += 4;
     out.set(arrivalBytes, off);
+    off += arrivalBytes.byteLength;
+
+    dv.setUint32(off, markerBytes.byteLength, true);
+    off += 4;
+    out.set(markerBytes, off);
 
     return out;
   }
@@ -331,15 +358,28 @@ export function decodeKrec(bytes: Uint8Array): DecodedKrecFile {
 
   const arrivalLen = dv.getUint32(off, true);
   off += 4;
-  if (off + arrivalLen !== bytes.byteLength) {
-    throw new Error('Truncated or trailing bytes in .krec v2 arrival samples');
+  if (off + arrivalLen > bytes.byteLength) {
+    throw new Error('Truncated bytes in .krec v2 arrival samples');
   }
   const arrivalSamples = ArrivalSamplesSchema.parse(JSON.parse(decoder.decode(bytes.subarray(off, off + arrivalLen))));
+  off += arrivalLen;
   if (header.lifecycle === 'training' && arrivalSamples.length === 0) {
     throw new Error('Decoded training .krec is missing required arrival samples (D15)');
   }
+  let markers: KrecMarker[] = [];
+  if (off < bytes.byteLength) {
+    if (off + 4 > bytes.byteLength) {
+      throw new Error('Truncated .krec v2 marker length');
+    }
+    const markerLen = dv.getUint32(off, true);
+    off += 4;
+    if (off + markerLen !== bytes.byteLength) {
+      throw new Error('Truncated or trailing bytes in .krec v2 markers');
+    }
+    markers = MarkersSchema.parse(JSON.parse(decoder.decode(bytes.subarray(off, off + markerLen))));
+  }
 
-  return { header, records, checkpoints, arrivalSamples };
+  return { header, records, checkpoints, arrivalSamples, markers };
 }
 
 export type KrecCompressionLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
@@ -400,13 +440,17 @@ export function verifyKrecReplay(decoded: DecodedKrecFile, core: SimulationCore)
   let checkpointsChecked = 0;
   let firstMismatchFrame: number | null = null;
 
+  const combinedMode = decoded.header.checkpointHashMode === 'combined';
   const checkFrameCheckpoints = (frame: number): void => {
     const list = cpByFrame.get(frame);
     if (!list) return;
     const actual = core.getConfirmedHashes();
     for (const cp of list) {
       checkpointsChecked += 1;
-      if ((actual.rdramHash !== cp.rdramHash || actual.cpuHash !== cp.cpuHash) && firstMismatchFrame === null) {
+      const matches = combinedMode
+        ? (actual.rdramHash ^ actual.cpuHash) >>> 0 === cp.rdramHash >>> 0
+        : actual.rdramHash === cp.rdramHash && actual.cpuHash === cp.cpuHash;
+      if (!matches && firstMismatchFrame === null) {
         firstMismatchFrame = cp.frame;
       }
     }

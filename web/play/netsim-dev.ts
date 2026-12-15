@@ -97,11 +97,11 @@ export function mountPlayNetsimDev(opts: MountDevNetsimOptions): DevNetsimHandle
     close: () => wrapper.close(),
   };
   if (typeof innerExtras.isConnected === 'function') {
-    const isConnectedFn = innerExtras.isConnected;
+    const isConnectedFn = innerExtras.isConnected.bind(innerExtras);
     transport.isConnected = () => isConnectedFn();
   }
   if (typeof innerExtras.getMeasuredRttMs === 'function') {
-    const getMeasuredRttFn = innerExtras.getMeasuredRttMs;
+    const getMeasuredRttFn = innerExtras.getMeasuredRttMs.bind(innerExtras);
     transport.getMeasuredRttMs = (slot: number) => {
       const base = getMeasuredRttFn(slot);
       if (base === null) return null;
