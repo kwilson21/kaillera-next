@@ -546,7 +546,7 @@ int main(void) {
                 json.dumps({"matchId": "m-4p", "attemptId": 1, "contributorIds": ["p0", "p1", "p2", "p3"], "playerCount": 4, "delay": 3}),
                 encoding="utf-8",
             )
-            mp_other = _mk_manifest("m-mp-train", "seg-001", 0, 1, 3, 60, REMIX_SHA, ["q0", "q1"])
+            mp_other = _mk_manifest("m-mp-train", "seg-001", 0, 1, 3, 250, REMIX_SHA, ["q0", "q1"])
             (mp_dir / "m_train.json").write_text(json.dumps(mp_other), encoding="utf-8")
             (mp_dir / "m_train.meta.json").write_text(
                 json.dumps({"matchId": "m-mp-train", "attemptId": 1, "contributorIds": ["q0", "q1"], "playerCount": 2, "delay": 2}),
@@ -581,6 +581,26 @@ int main(void) {
             self.assertEqual(eq_cnt, 4)
             self.assertGreater(len(eq_tr), 0)
             self.assertEqual({m.game_id for m in eq_held}, {"ssb64", "smash-remix"})
+
+            # 4. Asymmetric mixed-component dataset: select mixed component covering BOTH games into held-out
+            mix_dir = root / "mixed_comp"
+            mix_dir.mkdir()
+            mix_specs = [
+                ("mx-0", SSB64_SHA, ["solo-a", "solo-b"], eq_recs[:30]),
+                ("mx-1", SSB64_SHA, ["bridge-player", "p-x"], eq_recs),
+                ("mx-2", REMIX_SHA, ["bridge-player", "p-y"], eq_recs),
+            ]
+            for idx, (mid, sha, cids, r_list) in enumerate(mix_specs):
+                h = _make_krec_header("training")
+                h["matchId"] = mid
+                h["romSha256"] = sha
+                (mix_dir / f"mx{idx}.krec").write_bytes(encode_krec_v2(h, r_list, [], eq_arr))
+                (mix_dir / f"mx{idx}.meta.json").write_text(json.dumps({"contributorIds": cids}), encoding="utf-8")
+            mx_tr, _, mx_held, mx_cnt = load_v2_dataset_bundle(mix_dir)
+            self.assertEqual(mx_cnt, 3)
+            self.assertGreater(len(mx_tr), 0)
+            self.assertEqual({m.game_id for m in mx_held}, {"ssb64", "smash-remix"})
+            self.assertEqual({m.match_id for m in mx_held}, {"mx-1", "mx-2"})
 
     def test_native_replay_out_of_order_authoritative_tail_and_cstick_control(self) -> None:
         _, weights = load_model_weights(MODEL_PATH)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -134,22 +135,31 @@ def split_items_by_contributor(
         return list(range(len(items))), []
 
     components.sort(key=lambda c: c[0])
-    present_req = [g for g in REQUIRED_SPLIT_GAMES if any(g in c[1] for c in components)]
+    req_set = frozenset(g for g in REQUIRED_SPLIT_GAMES if any(g in c[1] for c in components))
     selected: set[int] = set()
-    test_games: set[str] = set()
     test_weight = 0
-
-    for game in present_req:
-        if game in test_games:
-            continue
-        with_game = [ci for ci, c in enumerate(components) if ci not in selected and game in c[1]]
-        if not with_game or len(selected) + 1 >= len(components):
-            continue
-        train_with_game = sum(1 for ci, c in enumerate(components) if ci not in selected and game in c[1])
-        pick = next((ci for ci in with_game if train_with_game >= 2), with_game[0])
-        selected.add(pick)
-        test_games.update(components[pick][1])
-        test_weight += components[pick][0]
+    if req_set:
+        sig_counts: dict[frozenset[str], int] = {}
+        candidates: list[int] = []
+        for ci, (_, games, _) in enumerate(components):
+            sig = frozenset(games & req_set)
+            if sig and sig_counts.get(sig, 0) < 2:
+                sig_counts[sig] = sig_counts.get(sig, 0) + 1
+                candidates.append(ci)
+        best_score: tuple[int, int, int, int] | None = None
+        best_sub: tuple[int, ...] = ()
+        max_k = min(len(req_set), len(components) - 1, len(candidates))
+        for k in range(1, max_k + 1):
+            for sub in itertools.combinations(candidates, k):
+                sub_set = set(sub)
+                c_test = set().union(*(components[ci][1] for ci in sub)) & req_set
+                c_train = set().union(*(components[ci][1] for ci in range(len(components)) if ci not in sub_set)) & req_set
+                score = (len(c_test), len(c_train), -sum(components[ci][0] for ci in sub), -len(sub))
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_sub = sub
+        selected.update(best_sub)
+        test_weight = sum(components[ci][0] for ci in selected)
 
     target_test = max(1, sum(w for _, w, _ in items) // 5)
     for ci, (weight, _, _) in enumerate(components):
