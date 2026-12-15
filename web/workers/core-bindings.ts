@@ -51,6 +51,7 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_cheat_set?: (index: number, enabled: number, codePtr: number) => number;
   _kn_get_rdram_ptr?: () => number;
   _kn_get_rdram_size?: () => number;
+  _kn_host_read_session_save?: (buf: number, maxSize: number) => number;
   _kn_host_rb_destroy(): void;
   _kn_host_deinit(): void;
 }
@@ -75,6 +76,7 @@ export interface LoadedCore {
   readNativePause?(romSha256: string | null): NativePause | null;
   exportSnapshot(targetFrame: number): Uint8Array | null;
   installResyncSnapshot(bytes: Uint8Array): boolean;
+  readSessionSave?(): Uint8Array | null;
   readonly bridge: CoreBridge;
   /** Idempotent and non-throwing: rb_destroy, deinit, then `loseContext()` so the GPU memory is released. */
   dispose(): { contextLost: boolean };
@@ -291,6 +293,15 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
       return withBuf(core, bytes.byteLength, false, (p) => {
         core.HEAPU8.set(bytes, p);
         return core._kn_host_rb_install_resync_snapshot(p, bytes.byteLength) === 0;
+      });
+    },
+    readSessionSave() {
+      if (disposed || typeof core._kn_host_read_session_save !== 'function') return null;
+      const n = core._kn_host_read_session_save(0, 0) >>> 0;
+      if (n === 0 || n > 1024 * 1024) return null;
+      return withBuf(core, n, null, (p) => {
+        const written = core._kn_host_read_session_save!(p, n) >>> 0;
+        return written > 0 && written <= n ? core.HEAPU8.slice(p, p + written) : null;
       });
     },
     bridge: buildBridge(core),

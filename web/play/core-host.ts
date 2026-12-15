@@ -80,27 +80,15 @@ function createBrowserWorker(url: string): CoreWorkerLike {
   const adapter: CoreWorkerLike = {
     onmessage: null,
     onerror: null,
-    postMessage: (msg, transfer) => {
-      real.postMessage(msg, transfer ?? []);
-    },
-    terminate: () => {
-      real.terminate();
-    },
+    postMessage: (msg, transfer) => real.postMessage(msg, transfer ?? []),
+    terminate: () => real.terminate(),
   };
-  real.onmessage = (ev: MessageEvent<WasmWorkerOutMessage>) => {
-    adapter.onmessage?.(ev);
-  };
-  real.onerror = (ev: ErrorEvent) => {
-    adapter.onerror?.({ message: ev.message });
-  };
+  real.onmessage = (ev: MessageEvent<WasmWorkerOutMessage>) => adapter.onmessage?.(ev);
+  real.onerror = (ev: ErrorEvent) => adapter.onerror?.({ message: ev.message });
   return adapter;
 }
 
-function yieldMacrotask(): Promise<void> {
-  return new Promise((resolve) => {
-    globalThis.setTimeout(resolve, 0);
-  });
-}
+const yieldMacrotask = (): Promise<void> => new Promise((resolve) => globalThis.setTimeout(resolve, 0));
 
 /**
  * Owns the emulator Worker + `<canvas>` lifecycle on the main thread.
@@ -236,6 +224,15 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     );
   }
 
+  readSessionSave(timeoutMs = 1500): Promise<Uint8Array | null> {
+    return this.runWorkerRpc(
+      timeoutMs,
+      null,
+      (requestId, generation) => ({ kind: 'read-session-save', generation, requestId }),
+      (m) => (m.kind === 'session-save-read' && m.saveBytes?.byteLength ? new Uint8Array(m.saveBytes) : null),
+    );
+  }
+
   captureFrame(opts: { maxWidth?: number; maxHeight?: number; quality?: number; timeoutMs?: number } = {}) {
     const maxWidth = Math.max(1, Math.min(640, Math.trunc(opts.maxWidth ?? 640)));
     const maxHeight = Math.max(1, Math.min(480, Math.trunc(opts.maxHeight ?? 480)));
@@ -272,13 +269,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     return this.runWorkerRpc(
       ms,
       false,
-      (requestId, generation) => ({
-        kind: 'install-resync-snapshot',
-        generation,
-        requestId,
-        targetFrame,
-        snapshotBytes,
-      }),
+      (requestId, g) => ({ kind: 'install-resync-snapshot', generation: g, requestId, targetFrame, snapshotBytes }),
       (m) => (m.kind === 'resync-snapshot-installed' ? m.ok : false),
     );
   }
@@ -287,16 +278,17 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     const fb = { frame: -1, snapshotBytes: null };
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve(fb);
     const requestId = `cp-${this.nextFrontierRequestId++}`;
-    const parse = (m: WasmWorkerOutMessage) =>
-      m.kind === 'checkpoint-snapshot-exported'
-        ? { frame: m.frame, snapshotBytes: m.snapshotBytes ? new Uint8Array(m.snapshotBytes) : null }
-        : fb;
-    const build = (generation: number): WasmWorkerInMessage => ({
-      kind: 'export-checkpoint-snapshot',
-      generation,
+    return this.runRpc(
+      this.pendingCheckpointRpcs,
       requestId,
-    });
-    return this.runRpc(this.pendingCheckpointRpcs, requestId, timeoutMs, fb, build, parse);
+      timeoutMs,
+      fb,
+      (generation) => ({ kind: 'export-checkpoint-snapshot', generation, requestId }),
+      (m) =>
+        m.kind === 'checkpoint-snapshot-exported'
+          ? { frame: m.frame, snapshotBytes: m.snapshotBytes ? new Uint8Array(m.snapshotBytes) : null }
+          : fb,
+    );
   }
 
   private runWorkerRpc<T>(
@@ -385,9 +377,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     const offscreen = canvas.transferControlToOffscreen();
     const generation = this.generation + 1;
     const worker = this.createWorker(this.opts.workerUrl);
-    worker.onmessage = (ev) => {
-      this.handleWorkerMessage(worker, generation, ev.data);
-    };
+    worker.onmessage = (ev) => this.handleWorkerMessage(worker, generation, ev.data);
     worker.onerror = (ev) => {
       if (this.worker !== worker) return;
       this.clearBootTimer();

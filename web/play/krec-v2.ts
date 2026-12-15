@@ -11,7 +11,26 @@ const RECORD_BYTES = 11; // uint32 frame + uint8 slot + uint16 buttons + int8 lx
 const CHECKPOINT_BYTES = 12; // uint32 frame + uint32 rdramHash + uint32 cpuHash
 const ArrivalSamplesSchema = z.array(TrainingArrivalSampleSchema);
 
+export const DEFAULT_MAX_RECORDS = 36_000;
+export const DEFAULT_MAX_CHECKPOINTS = 4_096;
+export const DEFAULT_MAX_ARRIVAL_SAMPLES = 36_000;
+export const DEFAULT_MAX_MARKERS = 512;
+
 export type TrainingArrivalSample = z.infer<typeof TrainingArrivalSampleSchema>;
+export type KrecMarkerKind = 'rollback' | 'stall' | 'resync';
+
+export interface KrecMarker {
+  readonly kind: KrecMarkerKind;
+  readonly frame: number;
+  readonly detail?: string;
+}
+
+export interface KrecRecorderOptions {
+  readonly maxRecords?: number | undefined;
+  readonly maxCheckpoints?: number | undefined;
+  readonly maxArrivalSamples?: number | undefined;
+  readonly maxMarkers?: number | undefined;
+}
 
 export interface KrecFrameRecord {
   readonly frame: number;
@@ -39,6 +58,68 @@ export interface ReplayVerificationReport {
   readonly ok: boolean;
 }
 
+/** Fixed-capacity O(1) ring buffer avoiding O(N) array shifts on the 60 Hz step path. */
+class BoundedRing<T> {
+  private readonly cap: number;
+  private readonly items: T[] = [];
+  private head = 0;
+  private dropped = 0;
+
+  constructor(cap: number) {
+    this.cap = Math.max(1, Math.trunc(cap));
+  }
+
+  get length(): number {
+    return this.items.length;
+  }
+
+  get droppedCount(): number {
+    return this.dropped;
+  }
+
+  push(item: T): void {
+    if (this.items.length < this.cap) {
+      this.items.push(item);
+      return;
+    }
+    this.items[this.head] = item;
+    this.head = (this.head + 1) % this.cap;
+    this.dropped += 1;
+  }
+
+  toArray(): T[] {
+    if (this.items.length < this.cap || this.head === 0) return this.items.slice();
+    return [...this.items.slice(this.head), ...this.items.slice(0, this.head)];
+  }
+}
+
+function validateHeaderRules(header: KrecHeader): KrecHeader {
+  const parsed = KrecHeaderSchema.parse(header);
+  if (parsed.lifecycle === 'training' && !parsed.allPlayersConsented) {
+    throw new Error('Cannot record training .krec without allPlayersConsented=true (D15)');
+  }
+  if (parsed.lifecycle === 'shared' && (!parsed.allPlayersConsented || !parsed.coldBoot)) {
+    throw new Error('Cannot record shared .krec without allPlayersConsented=true and coldBoot=true (D15)');
+  }
+  return parsed;
+}
+
+function isValidArrivalSample(s: TrainingArrivalSample): boolean {
+  return (
+    Number.isInteger(s.slot) &&
+    s.slot >= 0 &&
+    s.slot <= 3 &&
+    Number.isInteger(s.frame) &&
+    s.frame >= 0 &&
+    Number.isInteger(s.receivedAtMs) &&
+    s.receivedAtMs >= 0 &&
+    Number.isInteger(s.emulatedFrameAtArrival) &&
+    s.emulatedFrameAtArrival >= 0 &&
+    Array.isArray(s.input) &&
+    s.input.length === 5
+  );
+}
+
 /**
  * Pure-ESM `.krec` v2 Recorder enforcing ADR v3.1 D15 3-lifecycle consent & cold-boot rules:
  * - `training`: requires `allPlayersConsented === true` AND per-receiver arrival samples
@@ -47,19 +128,17 @@ export interface ReplayVerificationReport {
  */
 export class KrecRecorder {
   readonly header: KrecHeader;
-  private readonly records: KrecFrameRecord[] = [];
-  private readonly checkpoints: KrecHashCheckpoint[] = [];
-  private readonly arrivalSamples: TrainingArrivalSample[] = [];
+  private readonly records: BoundedRing<KrecFrameRecord>;
+  private readonly checkpoints: BoundedRing<KrecHashCheckpoint>;
+  private readonly arrivalSamples: BoundedRing<TrainingArrivalSample>;
+  private readonly markers: BoundedRing<KrecMarker>;
 
-  constructor(header: KrecHeader) {
-    const parsed = KrecHeaderSchema.parse(header);
-    if (parsed.lifecycle === 'training' && !parsed.allPlayersConsented) {
-      throw new Error('Cannot record training .krec without allPlayersConsented=true (D15)');
-    }
-    if (parsed.lifecycle === 'shared' && (!parsed.allPlayersConsented || !parsed.coldBoot)) {
-      throw new Error('Cannot record shared .krec without allPlayersConsented=true and coldBoot=true (D15)');
-    }
-    this.header = parsed;
+  constructor(header: KrecHeader, opts: KrecRecorderOptions = {}) {
+    this.header = validateHeaderRules(header);
+    this.records = new BoundedRing(opts.maxRecords ?? DEFAULT_MAX_RECORDS);
+    this.checkpoints = new BoundedRing(opts.maxCheckpoints ?? DEFAULT_MAX_CHECKPOINTS);
+    this.arrivalSamples = new BoundedRing(opts.maxArrivalSamples ?? DEFAULT_MAX_ARRIVAL_SAMPLES);
+    this.markers = new BoundedRing(opts.maxMarkers ?? DEFAULT_MAX_MARKERS);
   }
 
   recordInput(frame: number, slot: number, input: N64Input): void {
@@ -81,26 +160,68 @@ export class KrecRecorder {
   }
 
   recordArrivalSample(sample: TrainingArrivalSample): void {
-    const parsed = TrainingArrivalSampleSchema.parse(sample);
-    this.arrivalSamples.push(parsed);
+    if (!isValidArrivalSample(sample)) {
+      throw new RangeError('Invalid TrainingArrivalSample');
+    }
+    this.arrivalSamples.push({
+      slot: sample.slot,
+      frame: sample.frame,
+      input: [sample.input[0], sample.input[1], sample.input[2], sample.input[3], sample.input[4]],
+      receivedAtMs: sample.receivedAtMs,
+      emulatedFrameAtArrival: sample.emulatedFrameAtArrival,
+    });
   }
 
-  encode(): Uint8Array {
-    if (this.header.lifecycle === 'training' && this.arrivalSamples.length === 0) {
+  recordMarker(kind: KrecMarkerKind, frame: number, detail?: string): void {
+    const marker: KrecMarker = detail !== undefined ? { kind, frame, detail } : { kind, frame };
+    this.markers.push(marker);
+  }
+
+  getRecordCount(): number {
+    return this.records.length;
+  }
+
+  getCheckpointCount(): number {
+    return this.checkpoints.length;
+  }
+
+  getArrivalSampleCount(): number {
+    return this.arrivalSamples.length;
+  }
+
+  getMarkers(): readonly KrecMarker[] {
+    return this.markers.toArray();
+  }
+
+  getDroppedCounts() {
+    return {
+      records: this.records.droppedCount,
+      checkpoints: this.checkpoints.droppedCount,
+      arrivalSamples: this.arrivalSamples.droppedCount,
+      markers: this.markers.droppedCount,
+    };
+  }
+
+  encode(headerOverride?: KrecHeader): Uint8Array {
+    const effectiveHeader = headerOverride ? validateHeaderRules(headerOverride) : this.header;
+    const arrivals = this.arrivalSamples.toArray();
+    if (effectiveHeader.lifecycle === 'training' && arrivals.length === 0) {
       throw new Error('Cannot encode training .krec without per-receiver arrival samples (D15)');
     }
+    const recs = this.records.toArray();
+    const cps = this.checkpoints.toArray();
 
     const encoder = new TextEncoder();
-    const headerBytes = encoder.encode(JSON.stringify(this.header));
-    const arrivalBytes = encoder.encode(JSON.stringify(this.arrivalSamples));
+    const headerBytes = encoder.encode(JSON.stringify(effectiveHeader));
+    const arrivalBytes = encoder.encode(JSON.stringify(arrivals));
     const totalBytes =
       MAGIC.byteLength +
       4 +
       headerBytes.byteLength +
       4 +
-      this.records.length * RECORD_BYTES +
+      recs.length * RECORD_BYTES +
       4 +
-      this.checkpoints.length * CHECKPOINT_BYTES +
+      cps.length * CHECKPOINT_BYTES +
       4 +
       arrivalBytes.byteLength;
 
@@ -116,9 +237,9 @@ export class KrecRecorder {
     out.set(headerBytes, off);
     off += headerBytes.byteLength;
 
-    dv.setUint32(off, this.records.length, true);
+    dv.setUint32(off, recs.length, true);
     off += 4;
-    for (const rec of this.records) {
+    for (const rec of recs) {
       dv.setUint32(off, rec.frame, true);
       dv.setUint8(off + 4, rec.slot);
       dv.setUint16(off + 5, rec.input.buttons, true);
@@ -129,9 +250,9 @@ export class KrecRecorder {
       off += RECORD_BYTES;
     }
 
-    dv.setUint32(off, this.checkpoints.length, true);
+    dv.setUint32(off, cps.length, true);
     off += 4;
-    for (const cp of this.checkpoints) {
+    for (const cp of cps) {
       dv.setUint32(off, cp.frame, true);
       dv.setUint32(off + 4, cp.rdramHash, true);
       dv.setUint32(off + 8, cp.cpuHash, true);
@@ -227,8 +348,12 @@ export type KrecCompressionLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
  * Encodes a `.krec` v2 recording and compresses it with gzip (`fflate.gzipSync`).
  * Keeps uncompressed `KrecRecorder.encode()` fully intact for direct binary callers.
  */
-export function encodeCompressedKrec(recorder: KrecRecorder, level: KrecCompressionLevel = 6): Uint8Array {
-  const raw = recorder.encode();
+export function encodeCompressedKrec(
+  recorder: KrecRecorder,
+  level: KrecCompressionLevel = 6,
+  headerOverride?: KrecHeader,
+): Uint8Array {
+  const raw = recorder.encode(headerOverride);
   return gzipSync(raw, { level });
 }
 

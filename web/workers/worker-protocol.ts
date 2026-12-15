@@ -106,6 +106,7 @@ export type WasmWorkerInMessage =
       readonly snapshotBytes: ArrayBuffer;
     } & ResyncRpc)
   | { readonly kind: 'export-checkpoint-snapshot'; readonly generation: number; readonly requestId: string }
+  | { readonly kind: 'read-session-save'; readonly generation: number; readonly requestId: number }
   /** Stop loop, destroy engine, `WEBGL_lose_context.loseContext()`, then post `stopped`. */
   | { readonly kind: 'stop'; readonly generation: number };
 
@@ -205,5 +206,11 @@ export type WasmWorkerOutMessage =
       readonly requestId: number;
       readonly frame: number;
       readonly jpegBytes: ArrayBuffer | null;
+    }
+  | {
+      readonly kind: 'session-save-read';
+      readonly generation: number;
+      readonly requestId: number;
+      readonly saveBytes: ArrayBuffer | null;
     }
   | { readonly kind: 'stopped'; readonly generation: number; readonly contextLost: boolean };
