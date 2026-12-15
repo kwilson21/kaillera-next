@@ -9,7 +9,6 @@ joins receiver arrival timestamps to authoritative controller inputs.
 from __future__ import annotations
 
 import bisect
-import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +32,7 @@ from tools.training.validate_schemas import validate_training_chunk_manifest
 
 __all__ = [
     "ADEQUATE_REAL_TRAIN",
+    "DecodedKrecFile",
     "GZIP_MAGIC",
     "JoinedReplayMatch",
     "KREC_MAGIC",
@@ -47,7 +47,7 @@ __all__ = [
     "REAL_RECORD_STRUCT",
     "RealRecord",
     "TrainingArrivalSample",
-    "DecodedKrecFile",
+    "_build_replay_frames",
     "choose_training_mix",
     "encode_krec_v2",
     "extract_records_from_krec",
@@ -249,167 +249,29 @@ def join_krec_to_replay_match(
     )
 
 
-def _normalize_contributor_ids(raw: Any, source: Path) -> tuple[str, ...]:
-    if not isinstance(raw, list) or not raw or any(not isinstance(c, str) or not c.strip() for c in raw):
-        raise ValueError(f"Trusted non-empty contributorIds list required in {source}")
-    return tuple(dict.fromkeys(c.strip() for c in raw))
-
-
-def _krec_sidecar_candidates(krec_path: Path) -> tuple[Path, ...]:
-    name = krec_path.name
-    stem = name[:-8] if name.lower().endswith(".krec.gz") else name[:-5] if name.lower().endswith(".krec") else name
-    return (Path(f"{krec_path}.meta.json"), krec_path.with_name(f"{stem}.meta.json"))
-
-
-def _split_components_disjoint(
-    items: list[tuple[frozenset[str], int]],
-) -> tuple[list[int], list[int]]:
-    """Partition indexed items into contributor-disjoint (train_indices, test_indices) (~80/20)."""
-    if len(items) < 2:
-        return list(range(len(items))), []
-    adj: dict[int, set[int]] = {i: set() for i in range(len(items))}
-    by_contrib: dict[str, list[int]] = {}
-    for idx, (contribs, _) in enumerate(items):
-        for c in contribs:
-            for prev in by_contrib.get(c, ()):
-                adj[idx].add(prev)
-                adj[prev].add(idx)
-            by_contrib.setdefault(c, []).append(idx)
-
-    seen: set[int] = set()
-    components: list[tuple[int, list[int]]] = []
-    for idx in range(len(items)):
-        if idx in seen:
-            continue
-        stack, comp = [idx], []
-        seen.add(idx)
-        while stack:
-            cur = stack.pop()
-            comp.append(cur)
-            for nxt in adj[cur]:
-                if nxt not in seen:
-                    seen.add(nxt)
-                    stack.append(nxt)
-        components.append((sum(items[i][1] for i in comp), sorted(comp)))
-
-    if len(components) < 2:
-        return list(range(len(items))), []
-    target_test = max(1, sum(w for _, w in items) // 5)
-    components.sort(key=lambda c: c[0])
-    test_indices: list[int] = []
-    train_indices: list[int] = []
-    test_weight = 0
-    for weight, comp in components:
-        if test_weight < target_test and len(test_indices) + len(comp) < len(items):
-            test_indices.extend(comp)
-            test_weight += weight
-        else:
-            train_indices.extend(comp)
-    return train_indices, test_indices
-
-
 def load_v2_dataset_bundle(
-    dataset_dir: Path, max_matches: int = 40
+    dataset_dir: Path, max_matches: int = 40, *, require_replay_metadata: bool = True
 ) -> tuple[list[RealRecord], list[RealRecord], list[JoinedReplayMatch], int]:
-    """Load consented v2 `.krec` (with trusted contributor metadata) and manifests from disk."""
-    if not dataset_dir.exists():
-        return [], [], [], 0
+    """Load consented v2 `.krec` and grouped manifest chunks with trusted contributor & multiplayer metadata."""
+    from tools.training.dataset_loader import load_v2_dataset_bundle as _impl
 
-    meta_by_path: dict[Path, tuple[str, ...]] = {}
-    meta_by_match: dict[tuple[str, int], tuple[str, ...]] = {}
-    manifests: list[dict[str, Any]] = []
-    krec_paths: list[Path] = []
-
-    for path in sorted(dataset_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        low = path.name.lower()
-        if low.endswith(".krec") or low.endswith(".krec.gz"):
-            krec_paths.append(path)
-        elif low.endswith(".meta.json"):
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            contribs = _normalize_contributor_ids(payload.get("contributorIds") if isinstance(payload, dict) else None, path)
-            meta_by_path[path] = contribs
-            if "matchId" in payload:
-                meta_by_match[(str(payload["matchId"]), int(payload.get("attemptId", 0)))] = contribs
-        elif low.endswith(".json"):
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict) and "samples" in payload and "contributorIds" in payload:
-                parsed = parse_training_chunk_manifest(payload)
-                manifests.append(parsed)
-                contribs = _normalize_contributor_ids(parsed["contributorIds"], path)
-                meta_by_match[(str(parsed["matchId"]), int(parsed["attemptId"]))] = contribs
-
-    loaded: list[tuple[frozenset[str], list[RealRecord], JoinedReplayMatch]] = []
-    seen_match_keys: set[tuple[str, int]] = set()
-    for path in krec_paths:
-        if len(loaded) >= max_matches:
-            break
-        decoded = load_krec_v2(path)
-        if decoded.header.get("lifecycle") == "diagnostics":
-            continue
-        key = (str(decoded.header["matchId"]), int(decoded.header["attemptId"]))
-        contribs = next((meta_by_path[cand] for cand in _krec_sidecar_candidates(path) if cand in meta_by_path), None)
-        if contribs is None:
-            contribs = meta_by_match.get(key)
-        if not contribs:
-            raise ValueError(f"Missing trusted contributorIds metadata for .krec file {path.name}")
-        match = join_krec_to_replay_match(decoded, contributor_ids=contribs)
-        if match.records:
-            seen_match_keys.add(key)
-            loaded.append((frozenset(contribs), list(match.records), match))
-
-    for parsed in manifests:
-        if len(loaded) >= max_matches:
-            break
-        key = (str(parsed["matchId"]), int(parsed["attemptId"]))
-        if key in seen_match_keys:
-            continue
-        samples = _parse_arrival_samples(parsed["samples"])
-        recs = extract_records_from_samples(samples)
-        if not recs:
-            continue
-        contribs = tuple(str(c) for c in parsed["contributorIds"])
-        frames_out, arrive_out = _build_replay_frames((), samples, player_count=2, delay=2)
-        match = JoinedReplayMatch(
-            match_id=str(parsed["matchId"]),
-            attempt_id=int(parsed["attemptId"]),
-            game_id=game_id_for_rom(str(parsed["romSha256"])),
-            rom_sha256=str(parsed["romSha256"]),
-            contributor_ids=contribs,
-            delay=2,
-            player_count=2,
-            receiver_slot=int(parsed["slot"]),
-            frames=frames_out,
-            arrive_frames=arrive_out,
-            records=tuple(recs),
-        )
-        seen_match_keys.add(key)
-        loaded.append((frozenset(contribs), recs, match))
-
-    if not loaded:
-        return [], [], [], 0
-    tr_idx, te_idx = _split_components_disjoint([(c, len(recs)) for c, recs, _ in loaded])
-    return (
-        [r for i in tr_idx for r in loaded[i][1]],
-        [r for i in te_idx for r in loaded[i][1]],
-        [loaded[i][2] for i in te_idx],
-        len(loaded),
-    )
+    return _impl(dataset_dir, max_matches=max_matches, require_replay_metadata=require_replay_metadata)
 
 
 def load_v2_dataset_dir(dataset_dir: Path, max_matches: int = 40) -> tuple[list[RealRecord], list[RealRecord], int]:
     """Load consented v2 `.krec`/`.krec.gz` and `TrainingChunkManifest` JSON files from disk."""
-    train_recs, test_recs, _, match_count = load_v2_dataset_bundle(dataset_dir, max_matches=max_matches)
-    return train_recs, test_recs, match_count
+    from tools.training.dataset_loader import load_v2_dataset_dir as _impl
+
+    return _impl(dataset_dir, max_matches=max_matches)
 
 
 def split_matches_by_contributor(
     match_records: list[tuple[frozenset[str], list[RealRecord]]],
 ) -> tuple[list[RealRecord], list[RealRecord]]:
     """Split consented matches into disjoint-contributor train and held-out sets (~80/20)."""
-    tr_idx, te_idx = _split_components_disjoint([(c, len(recs)) for c, recs in match_records])
-    return ([r for i in tr_idx for r in match_records[i][1]], [r for i in te_idx for r in match_records[i][1]])
+    from tools.training.dataset_loader import split_matches_by_contributor as _impl
+
+    return _impl(match_records)
 
 
 def choose_training_mix(real_train_count: int) -> tuple[str, int, int]:

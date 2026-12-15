@@ -33,7 +33,7 @@ from tools.training.dataset import (
     load_v2_dataset_bundle,
     profile_from_real_records,
 )
-from tools.training.train_qualification import evaluate_offline_qualification
+from tools.training.train_qualification import qualify_for_publication, verify_smoke_replay
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CORE_DIR = REPO_ROOT / "core"
@@ -418,6 +418,7 @@ def main(
     argv: list[str] | None = None,
     *,
     profile_loader: Callable[[str | None, str | None, Path | None, int, bool], ProdProfile] | None = None,
+    trainer_fn: Callable[..., dict[str, object]] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default=os.environ.get("PROD_URL"))
@@ -426,14 +427,13 @@ def main(
     parser.add_argument("--dataset-dir", type=Path, default=None)
     parser.add_argument("--max-matches", type=int, default=40)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--require-offline-qualification", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
 
     heldout_matches: list[JoinedReplayMatch]
     real_train, real_test, heldout_matches, real_matches = (
-        load_v2_dataset_bundle(args.dataset_dir, max_matches=args.max_matches)
+        load_v2_dataset_bundle(args.dataset_dir, max_matches=args.max_matches, require_replay_metadata=not args.verify_only)
         if args.dataset_dir
         else ([], [], [], 0)
     )
@@ -443,7 +443,8 @@ def main(
         if real_train
         else (profile_loader(args.base, args.key, args.logs_dir, args.max_matches, args.insecure) if profile_loader else ProdProfile())
     )
-    result = run_native_trainer(profile, real_train=real_train, real_test=real_test, synth_matches=synth_matches, real_weight=real_weight)
+    active_trainer = trainer_fn or run_native_trainer
+    result = active_trainer(profile, real_train=real_train, real_test=real_test, synth_matches=synth_matches, real_weight=real_weight)
     ho, real_ho, ramps, adv = result["heldout"], result.get("real_heldout") or {}, result["ramps"], result["adversarial"]
     rb_red = 1.0 - ho["full_rollbacks"] / max(1, ho["stock_rollbacks"])
     step_red = 1.0 - ho["full_steps"] / max(1, ho["stock_steps"])
@@ -454,12 +455,10 @@ def main(
     print(f"[mix]      mode={mode} real_matches={real_matches} real_train={len(real_train)} real_test={len(real_test)} synth_matches={synth_matches} real_weight={real_weight}", file=sys.stderr)
     print(f"[held-out] predictions={ho['predictions']} rollbacks: {ho['stock_rollbacks']} -> {ho['full_rollbacks']} ({rb_red:+.1%}) | replay_steps: {ho['stock_steps']} -> {ho['full_steps']} ({step_red:+.1%})", file=sys.stderr)
     passed, reasons = verify_promotion_gate(result)
-    qual_ok, offline_qual, qual_reasons = evaluate_offline_qualification(
-        result["weights"],
-        heldout_matches=heldout_matches,
-        profile=profile,
-        require_full_qualification=bool(args.dataset_dir or args.require_offline_qualification),
-    )
+    if args.verify_only and not heldout_matches:
+        qual_ok, offline_qual, qual_reasons = verify_smoke_replay(result["weights"], profile=profile)
+    else:
+        qual_ok, offline_qual, qual_reasons = qualify_for_publication(result["weights"], heldout_matches=heldout_matches)
     if not passed or not qual_ok:
         for r in [*reasons, *qual_reasons]:
             print(f"[FAIL] {r}", file=sys.stderr)

@@ -1,4 +1,4 @@
-"""Per-game C11 rollback qualification runner for `tools/training/train_predictor.py`."""
+"""Per-game C11 rollback qualification and verification gates for `tools/training/train_predictor.py`."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ REMIX_ROM_SHA = "7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d140
 
 
 def build_synthetic_eval_matches(profile: ProdProfile) -> list[JoinedReplayMatch]:
-    """Build deterministic two-game (`ssb64`, `smash-remix`) schedules for synthetic bootstrap qualification."""
+    """Build deterministic two-game (`ssb64`, `smash-remix`) schedules for `--verify-only` smoke checks."""
     specs = (
         ("synth-ssb64", "ssb64", SSB64_ROM_SHA, 0),
         ("synth-remix", "smash-remix", REMIX_ROM_SHA, 2),
@@ -45,24 +45,13 @@ def build_synthetic_eval_matches(profile: ProdProfile) -> list[JoinedReplayMatch
     return matches
 
 
-def evaluate_offline_qualification(
-    weights: list[int],
-    *,
-    heldout_matches: list[JoinedReplayMatch],
-    profile: ProdProfile,
-    require_full_qualification: bool,
-) -> tuple[bool, dict[str, Any], list[str]]:
-    """Run C11 `evaluate_joined_matches` + `qualify_offline_candidate` across supported games."""
-    eval_matches = heldout_matches if heldout_matches else (
-        [] if require_full_qualification else build_synthetic_eval_matches(profile)
-    )
-    if not eval_matches:
-        return False, {}, ["Missing held-out matches required for offline qualification"]
-
+def _run_native_game_eval(
+    weights: list[int], matches: list[JoinedReplayMatch]
+) -> tuple[dict[str, Any], list[str]]:
     with NativeReplayV2() as native:
         if not native.default_on():
-            return False, {}, ["core/kn_neural_predictor.c must default ON (KN_NEURAL_PREDICTOR_DEFAULT_ON == 1)"]
-        per_game = evaluate_joined_matches(native, eval_matches, weights=weights)
+            return {}, ["core/kn_neural_predictor.c must default ON (KN_NEURAL_PREDICTOR_DEFAULT_ON == 1)"]
+        per_game = evaluate_joined_matches(native, matches, weights=weights)
     qual = qualify_offline_candidate(per_game)
     reasons: list[str] = []
     if qual["missing_games"]:
@@ -71,7 +60,23 @@ def evaluate_offline_qualification(
         reasons.append(f"Offline native replay had {qual['total_mismatches']} determinism mismatch(es)")
     if not qual.get("per_game_ok", False):
         reasons.append("Offline qualification regressed per-game rollback/work budget")
-    if require_full_qualification and not qual["qualified_offline"]:
+    return qual, reasons
+
+
+def verify_smoke_replay(weights: list[int], *, profile: ProdProfile) -> tuple[bool, dict[str, Any], list[str]]:
+    """Run synthetic `--verify-only` two-game native determinism & non-regression smoke checks."""
+    qual, reasons = _run_native_game_eval(weights, build_synthetic_eval_matches(profile))
+    return len(reasons) == 0, qual, reasons
+
+
+def qualify_for_publication(
+    weights: list[int], *, heldout_matches: list[JoinedReplayMatch]
+) -> tuple[bool, dict[str, Any], list[str]]:
+    """Enforce full C11 `qualify_offline_candidate` (>=20% reduction across both games) before publishing."""
+    if not heldout_matches:
+        return False, {}, ["Held-out replay matches are required for offline publication qualification"]
+    qual, reasons = _run_native_game_eval(weights, heldout_matches)
+    if not reasons and not qual.get("qualified_offline", False):
         reasons.append(
             f"Offline qualification failed >=20% aggregate gate: "
             f"{qual['baseline_rollbacks']} -> {qual['candidate_rollbacks']}"
