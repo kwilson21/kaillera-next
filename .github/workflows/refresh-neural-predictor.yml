@@ -21,36 +21,24 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
-      - name: Install locked Python dependencies
-        run: |
-          python -m pip install uv==0.13.8
-          uv sync --directory server --frozen --extra dev
-
-      - name: Train and verify dynamic real/synthetic model
+      - name: Train and verify v2 neural predictor via tools/training/
         env:
           PROD_URL: ${{ secrets.PROD_URL }}
           PROD_KEY: ${{ secrets.PROD_KEY }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
-          D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
-          TRAINING_R2_BUCKET: ${{ secrets.TRAINING_R2_BUCKET }}
-          TRAINING_R2_ENDPOINT: ${{ secrets.TRAINING_R2_ENDPOINT }}
-          TRAINING_R2_ACCESS_KEY_ID: ${{ secrets.TRAINING_R2_ACCESS_KEY_ID }}
-          TRAINING_R2_SECRET_ACCESS_KEY: ${{ secrets.TRAINING_R2_SECRET_ACCESS_KEY }}
         run: |
-          uv run --directory server --frozen --extra dev python ../tools/train_neural_predictor.py
-          uv run --directory server --frozen --extra dev python ../tools/benchmark_neural_predictor.py
+          python3 tools/train_neural_predictor.py
+          python3 tools/benchmark_neural_predictor.py
 
-      - name: Run predictor unit tests
+      - name: Run v2 training unit & schema contract tests
         run: |
-          uv run --directory server --frozen --extra dev pytest --noconftest -p no:playwright ../tests/test_neural_predictor.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/training -v
 
       - name: Record K6 scheduled-job health timestamp
         if: always()
@@ -67,11 +55,14 @@ jobs:
           prev = json.loads(path.read_text()) if path.exists() else {}
           now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           status = "success" if os.environ.get("JOB_STATUS") == "success" else "failure"
+          last_success = now if status == "success" else prev.get("lastSuccessAt")
+          if not isinstance(last_success, str) or not last_success:
+              raise SystemExit("Refusing to fabricate lastSuccessAt on failed run without prior success stamp.")
           data = {
               "job": "refresh-neural-predictor",
               "workflowFile": ".github/workflows/refresh-neural-predictor.yml",
               "lastConclusion": status,
-              "lastSuccessAt": now if status == "success" else prev.get("lastSuccessAt", now),
+              "lastSuccessAt": last_success,
               "runId": os.environ.get("RUN_ID", "local"),
           }
           path.write_text(json.dumps(data, indent=2) + "\n")
@@ -82,10 +73,10 @@ jobs:
         run: |
           python3 -c '
           import json, subprocess, sys
-          cur = json.load(open("server/config/neural_predictor_model.json"))
+          cur = json.load(open("web/static/neural_predictor_model.json"))
           try:
               prev_raw = subprocess.check_output(
-                  ["git", "show", "HEAD:server/config/neural_predictor_model.json"],
+                  ["git", "show", "HEAD:web/static/neural_predictor_model.json"],
                   text=True,
               )
               prev_sha = json.loads(prev_raw).get("sha256")
@@ -99,11 +90,11 @@ jobs:
           ' "$GITHUB_OUTPUT"
 
       - name: Open or update refresh PR
-        if: steps.diff.outputs.changed == 'true' || always()
+        if: success() && steps.diff.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if git diff --quiet server/config/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json; then
+          if git diff --quiet web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json; then
             echo "No model or job-health changes to commit."
             exit 0
           fi
@@ -111,14 +102,14 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add server/config/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json
+          git add web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json
           git commit -m "chore(predictor): refresh prod-calibrated neural input predictor and K6 health stamp"
           git fetch origin "$BRANCH" || true
           git push --force-with-lease origin "$BRANCH"
 
           SUMMARY="$(python3 - <<'PY'
           import json
-          d = json.load(open("server/config/neural_predictor_model.json"))
+          d = json.load(open("web/static/neural_predictor_model.json"))
           v = d["verification"]
           p = d["profile"]
           print(f"- Source: `{p['source']}` (matches={p['matches_sampled']}, mispredictions={p['mispredictions_sampled']})")

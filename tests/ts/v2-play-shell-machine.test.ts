@@ -513,6 +513,15 @@ test('binder closed-world: every view-model ID exists in play-v2.html and all st
   binder.syncFromRoomView(viewWithRomReady(true, true, 'lobby', 0, 'rollback'), true);
   assert.deepEqual([binder.getState().mode, hostRenders.at(-1)], ['rollback', [true, 'rollback', true]]);
 
+  // Fresh host binder adopts room's initial streaming mode on first RoomView sync while preserving later edits.
+  const streamBinder = createShellBinder({ doc: fakeDoc, localPid: 'p0', soloRequested: false, debugUi: false });
+  streamBinder.syncFromRoomView({ ...viewWithRomReady(true, false, 'lobby', 0, 'streaming') }, true);
+  assert.equal(streamBinder.getState().mode, 'streaming');
+  assert.equal(computeStartButton(streamBinder.getState()).enabled, true);
+  streamBinder.dispatch({ type: 'SET_MODE', mode: 'classic' });
+  streamBinder.syncFromRoomView({ ...viewWithRomReady(true, false, 'lobby', 0, 'streaming') }, true);
+  assert.equal(streamBinder.getState().mode, 'classic');
+
   binder.syncFromRoomView(viewWithRomReady(true, false), true);
   assert.equal(computeStartButton(binder.getState()).enabled, false);
   assert.equal(computeStartButton(binder.getState()).label, 'Waiting for ROMs (1/2)');
@@ -606,11 +615,17 @@ test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-laye
   const playView = shellView({ ...initShellState(), screen: 'playing', role: 'host' });
   const specPlay = shellView({ ...initShellState(), screen: 'playing', role: 'spectator' });
   const guestLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'guest' });
+  const guestLobbyWithRom = shellView({ ...initShellState(), screen: 'lobby', role: 'guest', ownRomHashed: true });
   const hostLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'host' });
   assert.deepEqual([playView.shown['toolbar-resync'], specPlay.shown['toolbar-resync']], [true, false]);
   assert.deepEqual(
-    [guestLobby.shown['watch-instead-row'], hostLobby.shown['watch-instead-row'], playView.shown['watch-instead-row']],
-    [true, false, false],
+    [
+      guestLobby.shown['watch-instead-row'],
+      guestLobbyWithRom.shown['watch-instead-row'],
+      hostLobby.shown['watch-instead-row'],
+      playView.shown['watch-instead-row'],
+    ],
+    [true, false, false, false],
   );
 
   let [pops, hides, shouldThrow] = [0, 0, false];

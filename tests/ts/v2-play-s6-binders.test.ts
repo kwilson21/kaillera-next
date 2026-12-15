@@ -390,6 +390,16 @@ test('Slice 8 wires #gesture-prompt, host #toolbar-leave/#toolbar-end dialog, #w
   assert.equal(card?.children[1]?.textContent, 'Room closed by host');
   assert.deepEqual(links, ['https://kaillera.example/join?room=RM80&sfu=livekit', '/']);
 
+  // hideJoinLink omits "Join this room" when the room is closed or timed out.
+  shellBinder.dispatch({ type: 'RETURN_TO_LOBBY' });
+  s6.showFatalError('WebSocket reconnect exceeded 20000ms deadline', { hideJoinLink: true });
+  const noJoinLinks =
+    n(PLAY_IDS.errorMsg)
+      .querySelector('.error-card')
+      ?.children.filter((c) => c.href.length > 0)
+      .map((c) => c.href) ?? [];
+  assert.deepEqual(noJoinLinks, ['/']);
+
   // Dispose removes #gesture-prompt listeners cleanly.
   shellBinder.dispatch({ type: 'RETURN_TO_LOBBY' });
   shellBinder.dispatch({ type: 'SET_ROLE', role: 'host' });

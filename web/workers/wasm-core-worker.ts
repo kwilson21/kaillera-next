@@ -4,6 +4,7 @@ import { SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { InputSabReader } from '../input/input-sab.ts';
 import { loadCore, type LoadedCore } from './core-bindings.ts';
 import { createAudioDrain } from './core-audio-drain.ts';
+import { handleReadSessionSave } from './core-save-bridge.ts';
 import { EngineDriver, normalizeAttempt, type DriverHost } from './engine-driver.ts';
 import type { WasmWorkerBootMessage, WasmWorkerInMessage, WasmWorkerOutMessage } from './worker-protocol.ts';
 
@@ -475,6 +476,8 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
       requestId: msg.requestId,
       hash: sampleCanvasRenderHash(activeCanvas),
     });
+  } else if (msg.kind === 'read-session-save') {
+    handleReadSessionSave(core, stopRequested, msg.generation, msg.requestId, (m, t) => scope.postMessage(m, t));
   } else {
     void handleStop(msg.generation);
   }

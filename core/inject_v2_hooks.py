@@ -12,6 +12,8 @@ Fails fast (exit 1) if any anchor is missing.
 import pathlib
 import sys
 
+from inject_v2_determinism import inject_v2_determinism
+
 
 def inject_libretro_hooks(mupen_dir: pathlib.Path) -> None:
     path = mupen_dir / "libretro" / "libretro.c"
@@ -489,6 +491,7 @@ def main() -> None:
     inject_path1_sync_frame(mupen_dir)
     inject_v2_cpu_ext_state(mupen_dir)
     inject_null_video_plugin(mupen_dir)
+    inject_v2_determinism(mupen_dir)
     print(f"Injected v2 deterministic hooks (Path 1 + KNV2 cart/ext + null-video) into {mupen_dir}")
 
 

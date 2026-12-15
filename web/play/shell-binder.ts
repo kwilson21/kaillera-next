@@ -127,13 +127,12 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   let previewOverlayOpen = false;
   let previewOverlay: ShellOverlay = 'none';
   let rejectedAttemptId: number | null = null;
-  let [latestAttemptId, lastIsWatchReceiver, pendingCoreReadyWhileGesture, gestureAcked] = [0, false, false, false];
   let lastScreen: PrimaryScreen | null = null;
   let lastInLobby: boolean | null = null;
   let lastDialog: ShellDialog | null = null;
   let lastOverlay: ShellOverlay | null = null;
-  let lastIngameRemapOpen = false;
-  let inviteMenuOpen = false;
+  let [lastIngameRemapOpen, inviteMenuOpen, initialRoomModeSynced] = [false, false, false];
+  let [latestAttemptId, lastIsWatchReceiver, pendingCoreReadyWhileGesture, gestureAcked] = [0, false, false, false];
 
   const setInviteMenuOpen = (open: boolean): void => {
     inviteMenuOpen = open;
@@ -227,6 +226,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       resetPreview();
     }
     const next = transitionShell(state, effectiveEvent);
+    if (effectiveEvent.type === 'SET_MODE') initialRoomModeSynced = true;
     return ((state = next), render(), next);
   };
 
@@ -380,7 +380,8 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     const role: ShellRole =
       view.roomOwnerId === activePid ? 'host' : view.seats.some((s) => s.pid === activePid) ? 'guest' : 'spectator';
     const viewMode: ShellMode = gameModeToHostMode(view.mode);
-    const preserveHostLobbyMode = role === 'host' && view.state === 'lobby' && state.screen === 'lobby';
+    const preserveHostLobbyMode =
+      initialRoomModeSynced && role === 'host' && view.state === 'lobby' && state.screen === 'lobby';
     const connected = view.seats.filter((s) => s.pid !== null && s.connected);
     const readyCount = connected.filter((s) => s.romReady || (ownRomHashed && s.pid === activePid)).length;
     const romSharing =
@@ -408,6 +409,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       next = transitionShell(next, { type: 'RETURN_TO_LOBBY' });
     }
     if (!preserveHostLobbyMode) {
+      initialRoomModeSynced = true;
       next = transitionShell(next, { type: 'SET_MODE', mode: viewMode });
     }
     const isMatchHost = view.matchHostSlot !== null && view.seats[view.matchHostSlot]?.pid === activePid;
@@ -429,9 +431,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
 
   return {
     getState: () => state,
-    setLocalPid(pid: string): void {
-      activePid = pid;
-    },
+    setLocalPid: (pid: string): void => void (activePid = pid),
     dispatch,
     getPreviewPhase: () => previewPhase,
     isGameplayVisible: () =>
@@ -453,40 +453,21 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     noteBootRetry(latestView: RoomView | null): void {
       rejectedAttemptId = null;
       resetPreview();
-      if (latestView?.state === 'playing') {
-        syncFromRoomView(latestView, true);
-      } else {
-        render();
-      }
+      if (latestView?.state === 'playing') syncFromRoomView(latestView, true);
+      else render();
     },
     noteOwnRom(ownRomHashed: boolean, latestView: RoomView | null): void {
+      if (ownRomHashed) rejectedAttemptId = null;
+      if (latestView) return syncFromRoomView(latestView, ownRomHashed);
       if (!ownRomHashed) return;
-      rejectedAttemptId = null;
-      if (latestView) {
-        syncFromRoomView(latestView, ownRomHashed);
-        return;
-      }
-      if (!soloRequested) {
-        state = transitionShell(state, {
-          type: 'SET_ROSTER',
-          playerCount: Math.max(1, state.playerCount),
-          readyCount: Math.max(1, state.readyCount),
-          ownRomHashed: true,
-          romSharing: state.romSharing,
-        });
-        render();
-        return;
-      }
       let next = transitionShell(state, {
         type: 'SET_ROSTER',
-        playerCount: 1,
-        readyCount: 1,
+        playerCount: soloRequested ? 1 : Math.max(1, state.playerCount),
+        readyCount: soloRequested ? 1 : Math.max(1, state.readyCount),
         ownRomHashed: true,
-        romSharing: false,
+        romSharing: soloRequested ? false : state.romSharing,
       });
-      if (next.screen === 'lobby') {
-        next = transitionShell(next, { type: 'START_CLICK' });
-      }
+      if (soloRequested && next.screen === 'lobby') next = transitionShell(next, { type: 'START_CLICK' });
       state = next;
       render();
     },

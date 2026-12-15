@@ -482,6 +482,12 @@
       "tag": "section",
       "category": "architectural",
       "reason": "Automatic on-pause hold-to-reset popup inside #game; replaces the removed #toolbar-reset-combo menu item."
+    },
+    {
+      "id": "toolbar-export-krec",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Export Replay (.krec) button inside #more-dropdown for shared/ D15 replay upload."
     }
   ],
   "requiredClasses": [
