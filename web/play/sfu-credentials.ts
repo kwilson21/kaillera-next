@@ -40,7 +40,7 @@ interface SfuCredsReq {
   readonly roomId: string;
   readonly preferredProvider: SfuProviderKind;
   reconnectToken?: string;
-  spectatorPid?: string;
+  spectatorToken?: string;
 }
 interface SfuIceReq {
   readonly roomId: string;
@@ -146,14 +146,14 @@ export async function fetchSfuCredentials(
   params: {
     readonly roomId: string;
     readonly reconnectToken?: string;
-    readonly spectatorPid?: string;
+    readonly spectatorToken?: string;
     readonly provider: SfuProviderKind;
     readonly timeoutMs?: number;
   },
 ): Promise<SfuSessionCredentials> {
   const payload: SfuCredsReq = { roomId: params.roomId, preferredProvider: params.provider };
   if (params.reconnectToken !== undefined) payload.reconnectToken = params.reconnectToken;
-  else if (params.spectatorPid !== undefined) payload.spectatorPid = params.spectatorPid;
+  else if (params.spectatorToken !== undefined) payload.spectatorToken = params.spectatorToken;
   const grant = await postJsonWithTimeout(
     fetchImpl,
     '/api/v2/sfu/credentials',

@@ -123,6 +123,8 @@ async function setupPlayingRoom(
 
   const hostToken = await joinPlayer('c-host', 'pid-host', 'Host');
   const guestToken = await joinPlayer('c-guest', 'pid-guest', 'Guest');
+  assert.equal((await ctrl.handleWsMessage('c-host', { type: 'rom-ready', ready: true, sha256: TEST_SHA })).ok, true);
+  assert.equal((await ctrl.handleWsMessage('c-guest', { type: 'rom-ready', ready: true, sha256: TEST_SHA })).ok, true);
   const started = await ctrl.handleWsMessage('c-host', {
     type: 'start-attempt',
     mode: 'rollback',
@@ -316,6 +318,11 @@ describe('C-SECURITY-TOKENS-AUTH (D17)', () => {
 
     assert.equal((await ctrl.handleWsMessage('c-guest', { type: 'release-slot' })).ok, true);
     assert.equal((await ctrl.handleWsMessage('c-guest', { type: 'claim-slot', slot: 1 })).ok, true);
+    assert.equal((await ctrl.handleWsMessage('c-host', { type: 'rom-ready', ready: true, sha256: TEST_SHA })).ok, true);
+    assert.equal(
+      (await ctrl.handleWsMessage('c-guest', { type: 'rom-ready', ready: true, sha256: TEST_SHA })).ok,
+      true,
+    );
     assert.equal(
       (
         await ctrl.handleWsMessage('c-host', {

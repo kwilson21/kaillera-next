@@ -34,6 +34,7 @@ export const CreateRoomBodySchema = z
     mode: GameModeSchema.default('rollback'),
     listed: z.boolean().default(true),
     hasPassword: z.boolean().default(false),
+    password: z.string().min(1).max(128).optional(),
     captureAllowed: z.boolean().optional(),
     sfuProvider: SfuProviderSchema.optional(),
   })
@@ -43,6 +44,7 @@ export const SfuCredentialsBodySchema = z
   .object({
     roomId: RoomIdSchema,
     reconnectToken: z.string().min(1).max(512).optional(),
+    spectatorToken: z.string().min(1).max(512).optional(),
     spectatorPid: z.string().min(1).max(64).optional(),
     preferredProvider: z.enum(['cloudflare-realtime', 'livekit']).optional(),
   })

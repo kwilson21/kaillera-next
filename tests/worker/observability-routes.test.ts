@@ -198,6 +198,8 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
       assert.equal(specJoin.ok, true);
       const specConsent = await ctrl.handleWsMessage('c-spec', { type: 'set-training-consent', consent: 'consented' });
       assert.equal(specConsent.ok, false);
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
+      await ctrl.handleWsMessage('c2', { type: 'rom-ready', ready: true, sha256: SHA });
 
       const start = await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
@@ -280,6 +282,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
       const token = String(join.reply.reconnectToken);
       const saveGzBytes = gzipSync(Buffer.from('save-bytes'));
       const realSaveSha = createHash('sha256').update(saveGzBytes).digest('hex');
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
       await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
         mode: 'rollback',
@@ -448,6 +451,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
         capabilities: [],
       });
       const token = String(join.reply.reconnectToken);
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
       const startRes = await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
         mode: 'rollback',
@@ -684,6 +688,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
         capabilities: [],
       });
       const token = String(join.reply.reconnectToken);
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
       await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
         mode: 'rollback',
@@ -901,6 +906,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
         capabilities: [],
       });
       const token = String(join.reply.reconnectToken);
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
       await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
         mode: 'rollback',
@@ -1096,6 +1102,8 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
       const saveGz = gzipSync(Buffer.from('grp-save-bytes'));
       const saveSha = createHash('sha256').update(saveGz).digest('hex');
 
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
+      await ctrl.handleWsMessage('c2', { type: 'rom-ready', ready: true, sha256: SHA });
       // Start attempt 1 -> both consented -> mint training + shared tokens BEFORE withdrawal.
       await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
@@ -1501,6 +1509,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
       const tok = String(j1.reply.reconnectToken);
       const saveGz = gzipSync(Buffer.from('strm-save'));
       const saveSha = createHash('sha256').update(saveGz).digest('hex');
+      await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
       const startRes = await ctrl.handleWsMessage('c1', {
         type: 'start-attempt',
         mode: 'rollback',

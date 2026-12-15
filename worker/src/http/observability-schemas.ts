@@ -1,7 +1,7 @@
 import type { Context } from 'hono';
 import { GameModeSchema, RoomIdSchema } from '../../../shared/protocol/room-schemas.ts';
 import { z } from '../../../shared/zod-jitless.ts';
-import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
@@ -157,6 +157,7 @@ export const ScreenshotJsonBodySchema = z
   .strict();
 
 export interface ObservabilityRouteDeps {
+  readonly isProd?: boolean;
   readonly observabilityLimiter?: SlidingWindowLimiter;
   readonly observabilityReadDeadlineMs?: number;
 }
@@ -267,9 +268,8 @@ export function isMissingTableMessage(message: string): boolean {
   return /no such table/i.test(message);
 }
 
-export function obsClientIp(c: Context): string {
-  const raw = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
-  return sanitizeUserText(raw, 128) || 'unknown';
+export function obsClientIp(c: Context, isProd = false): string {
+  return extractClientIp(c.req.raw.headers, isProd);
 }
 
 export function isMatchIdForRoom(matchId: string, roomId: string): boolean {

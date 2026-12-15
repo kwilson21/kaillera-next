@@ -44,6 +44,7 @@ describe('attemptSlots freeze on RoomDomain + seatMaskOf (#566)', () => {
     const room = new RoomDomain({ ...ROOM_DEFAULTS, roomId: 'GRACE1', nowMs: now });
     assert.equal(room.joinPlayer('p1', 'Alice', 'c1', false, now).ok, true);
     assert.equal(room.joinPlayer('p2', 'Bob', 'c2', false, now).ok, true);
+    assert.equal(room.setRomReady('p1', true, { sha256: SHA }, now).ok, true);
     assert.equal(room.handleSocketClose(1, 1, 'c2', now + 500).ignoredStale, false);
 
     now += 1000;
@@ -77,6 +78,7 @@ describe('attemptSlots freeze on RoomDomain + seatMaskOf (#566)', () => {
     const room = new RoomDomain({ ...ROOM_DEFAULTS, roomId: 'RESL01', nowMs: now });
     room.joinPlayer('p1', 'Alice', 'c1', false, now);
     room.joinPlayer('p2', 'Bob', 'c2', false, now);
+    room.setRomReady('p1', true, { sha256: SHA }, now);
     room.handleSocketClose(1, 1, 'c2', now + 100);
     assert.equal(room.startAttempt('p1', 'rollback', 0, SHA, null, now + 200).ok, true);
     assert.deepEqual(room.toView().attemptSlots, [0]);
@@ -121,6 +123,7 @@ describe('attemptSlots freeze on RoomDomain + seatMaskOf (#566)', () => {
     });
     await first.handleWsMessage('c1', { ...JOIN_DEFAULTS, pid: 'p1', name: 'Alice', capabilities: [] }, now);
     await first.handleWsMessage('c2', { ...JOIN_DEFAULTS, pid: 'p2', name: 'Bob', capabilities: [] }, now);
+    await first.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA }, now);
     await first.handleSocketClose('c2', now + 100);
     now += 500;
     assert.equal(

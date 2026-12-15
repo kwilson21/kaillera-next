@@ -131,6 +131,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
       role: z.enum(['player', 'spectator']),
       sfuOnlyPreferred: z.boolean(),
       reconnectToken: z.string().min(1).max(512).optional(),
+      password: z.string().max(128).optional(),
       capabilities: z.array(z.string().min(1)).max(32),
       deviceType: DeviceTypeSchema.optional(),
       inputType: InputTypeSchema.optional(),

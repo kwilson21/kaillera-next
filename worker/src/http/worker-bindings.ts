@@ -36,9 +36,11 @@ import {
   getIsolateFeedbackLimiter,
   getIsolateObservabilityLimiter,
   getIsolateRoomLookupLimiter,
+  getIsolateRouteLimiters,
   getIsolateTrainingConsentLimiter,
   getIsolateUploadLimiter,
   resetIsolateRateLimitersForTest,
+  type WorkerRouteLimiters,
 } from './rate-limit.ts';
 import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
 import type { ObservabilityRouteDeps } from './observability-routes.ts';
@@ -77,6 +79,8 @@ export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPrevi
   readonly adminGuard?: AdminAuthGuard;
   readonly uploadIdempotencyCache?: Map<string, IssuedUploadRecord>;
   readonly sfuCredentialLimiter?: SfuCredentialLimiter;
+  readonly routeLimiters?: WorkerRouteLimiters;
+  readonly maxRooms?: number;
 }
 
 export interface CloudflareWorkerEnv {
@@ -477,6 +481,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     trainingConsentLimiter: getIsolateTrainingConsentLimiter(),
     uploadLimiter: getIsolateUploadLimiter(),
     observabilityLimiter: getIsolateObservabilityLimiter(),
+    routeLimiters: getIsolateRouteLimiters(),
     inputTrainingEnabled: env.KN_INPUT_TRAINING_ENABLED === '1',
   };
   if (env.DB) {

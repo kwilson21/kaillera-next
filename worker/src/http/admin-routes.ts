@@ -1,5 +1,6 @@
 import type { Context, Hono } from 'hono';
 import { AdminAuthGuard, sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { LobbyDirectoryAdapter } from './api-schemas.ts';
 import { queryInputAudit, queryMatchDetail, queryMatchesList, queryScreenshotsList } from './admin-d1-audit.ts';
@@ -32,16 +33,12 @@ export const ADMIN_RETENTION_DAYS = 7;
 
 export interface AdminRoutesDeps {
   readonly adminKey: string;
+  readonly isProd?: boolean;
   readonly lobby: Pick<LobbyDirectoryAdapter, 'listAdminRooms'>;
   readonly db?: D1DatabaseLike;
   readonly krecBucket?: R2BucketLike;
   readonly adminMaxFailures?: number;
   readonly adminLockoutMs?: number;
-}
-
-function extractIp(c: Context): string {
-  const raw = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? '';
-  return sanitizeUserText(raw.split(',')[0] ?? '', 128) || 'unknown';
 }
 
 function extractAdminBearer(c: Context): string | null {
@@ -85,7 +82,11 @@ export function registerAdminRoutes(
 
   const getAdmin = (suffix: string, handler: (c: Context, db: D1DatabaseLike) => Promise<Response>): void => {
     const wrapped = async (c: Context): Promise<Response> => {
-      const verdict = await guard.authorize(extractAdminBearer(c), extractIp(c), nowMs());
+      const verdict = await guard.authorize(
+        extractAdminBearer(c),
+        extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+        nowMs(),
+      );
       if (verdict === 'locked') return c.json({ error: 'Admin access temporarily locked' }, 429);
       if (verdict === 'unauthorized') return c.json({ error: 'Unauthorized' }, 401);
       if (!deps.db) return c.json({ error: 'Admin database not configured' }, 503);

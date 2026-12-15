@@ -85,6 +85,8 @@ describe('C-ROOMDO-AUTHORITY sealFrame consensus, 3s alarm, and idempotency (D5,
         clockMs,
       );
       assert.equal(j.ok, true);
+      const r = await room.handleWsMessage(`conn-${idx}`, { type: 'rom-ready', ready: true, sha256: ROM_SHA }, clockMs);
+      assert.equal(r.ok, true);
     }
 
     const started = await room.handleWsMessage(

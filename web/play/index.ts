@@ -156,6 +156,7 @@ export async function mountPlayV2Dom(
     transport,
     playTransport,
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
+    getSpectatorToken: () => wsClientRef?.getSpectatorToken() ?? null,
     createTransport: (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
     onConnected: () => void [streamingRuntime?.handleTransportState('connected'), s7BindersRef?.onTransportConnected()],
     onError: (msg) => void [streamingRuntime?.handleTransportState('disconnected'), connectGuards.handleSfuError(msg)],

@@ -7,7 +7,8 @@ import type {
 } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
-import { issueReconnectToken } from '../auth/tokens.ts';
+import { verifyRoomPassword } from '../auth/password.ts';
+import { issueReconnectToken, issueSpectatorSfuToken } from '../auth/tokens.ts';
 import type { RoomDomain, SeatRecord } from '../domain/room-state.ts';
 import { buildJoinedOutcome, buildRoomViewOutcome, validateJoinReconnectToken } from './room-do-http.ts';
 import type { RoomBroadcastEvent, RoomSocketAttachment, RoomWsOutcome } from './room-do-storage.ts';
@@ -28,6 +29,8 @@ export interface LobbyWsContext {
   readonly wakeBroadcasts: readonly RoomBroadcastEvent[];
   readonly tokenSigningSecret: string;
   readonly reconnectTokenTtlSec: number;
+  readonly passwordHash: string | null;
+  readonly passwordSalt: string | null;
   readonly viewOf: (room: RoomDomain) => RoomView;
   readonly setAttachment: (att: RoomSocketAttachment) => void;
   readonly setGameTitle: (title: string) => void;
@@ -93,7 +96,13 @@ export function restoreLobbySocketAttachment(
     }
   } else if (att.role === 'spectator' && att.pid) {
     const name = sanitizeUserText(att.playerName ?? '', 24) || room.spectators.get(att.pid)?.name || null;
-    room.spectators.set(att.pid, { pid: att.pid, name, connectionId: att.connectionId });
+    const prevIp = room.spectators.get(att.pid)?.clientIp;
+    room.spectators.set(att.pid, {
+      pid: att.pid,
+      name,
+      connectionId: att.connectionId,
+      clientIp: att.clientIp ?? prevIp,
+    });
   }
 }
 
@@ -104,6 +113,7 @@ const specAtt = (
   sfuOnlyPreferred: boolean,
   deviceType?: DeviceType | undefined,
   inputType?: InputType | undefined,
+  clientIp?: string | undefined,
 ): RoomSocketAttachment => ({
   connectionId,
   pid,
@@ -115,6 +125,7 @@ const specAtt = (
   sfuOnlyPreferred,
   deviceType,
   inputType,
+  clientIp,
 });
 
 const wsErr = (code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome =>
@@ -141,6 +152,7 @@ async function finalizePlayerJoin(ctx: LobbyWsContext, pid: string, seat: SeatRe
     deviceType: seat.deviceType ?? profile?.deviceType,
     inputType: seat.inputType ?? profile?.inputType,
     trainingConsent: seat.trainingConsent ?? profile?.trainingConsent,
+    clientIp: ctx.attachment?.clientIp,
   });
   const exp = Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec;
   const token = await issueReconnectToken(
@@ -165,6 +177,21 @@ export async function handleJoinWsMessage(
   const { room, connectionId, attachment, nowMs, wakeBroadcasts } = ctx;
   if (attachment?.joined)
     return wsErr('already_joined', 'WebSocket connection has already joined this room', wakeBroadcasts);
+  if (room.hasPassword) {
+    const validReconnect =
+      msg.role === 'player' && msg.reconnectToken !== undefined
+        ? (await validateJoinReconnectToken(room, msg.pid, msg.reconnectToken, ctx.tokenSigningSecret, nowMs)).ok
+        : false;
+    if (!validReconnect) {
+      const pwOk =
+        ctx.passwordHash !== null &&
+        ctx.passwordSalt !== null &&
+        typeof msg.password === 'string' &&
+        msg.password.length > 0 &&
+        (await verifyRoomPassword(msg.password, ctx.passwordHash, ctx.passwordSalt));
+      if (!pwOk) return wsErr('INVALID_PASSWORD', 'Room password required or incorrect', wakeBroadcasts);
+    }
+  }
   const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
   const prev = ctx.getPlayerProfile(msg.pid);
   const deviceType = msg.deviceType ?? prev?.deviceType;
@@ -180,14 +207,32 @@ export async function handleJoinWsMessage(
 
   if (msg.role === 'spectator') {
     const specName = sanitizeUserText(msg.name ?? '', 24) || null;
-    const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs, specName);
+    const specJoin = room.joinSpectator(msg.pid, connectionId, nowMs, specName, attachment?.clientIp);
     if (!specJoin.ok)
       return wsErr(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
     ctx.setAttachment(
-      specAtt(connectionId, msg.pid, specName ?? undefined, msg.sfuOnlyPreferred, deviceType, inputType),
+      specAtt(
+        connectionId,
+        msg.pid,
+        specName ?? undefined,
+        msg.sfuOnlyPreferred,
+        deviceType,
+        inputType,
+        attachment?.clientIp,
+      ),
+    );
+    const spectatorToken = await issueSpectatorSfuToken(
+      {
+        kind: 'spectator-sfu',
+        roomId: room.roomId,
+        pid: msg.pid,
+        attemptId: 0,
+        exp: Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec,
+      },
+      ctx.tokenSigningSecret,
     );
     await ctx.commitAndPublish(nowMs, false);
-    return buildJoinedOutcome(ctx.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null);
+    return buildJoinedOutcome(ctx.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null, spectatorToken);
   }
 
   const tokenCheck = await validateJoinReconnectToken(room, msg.pid, msg.reconnectToken, ctx.tokenSigningSecret, nowMs);
@@ -328,8 +373,19 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
       inputType: prevInput,
     });
   }
-  ctx.setAttachment(specAtt(connectionId, att.pid, playerName, sfuOnlyPreferred, prevDevice, prevInput));
+  ctx.setAttachment(specAtt(connectionId, att.pid, playerName, sfuOnlyPreferred, prevDevice, prevInput, att.clientIp));
   if (!res.changed) return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   ctx.pruneSfu();
-  return commitView(ctx);
+  const spectatorToken = await issueSpectatorSfuToken(
+    {
+      kind: 'spectator-sfu',
+      roomId: room.roomId,
+      pid: att.pid,
+      attemptId: 0,
+      exp: Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec,
+    },
+    ctx.tokenSigningSecret,
+  );
+  await ctx.commitAndPublish(nowMs, false);
+  return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts, spectatorToken);
 }

@@ -4,9 +4,17 @@ import { RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schem
 import { findKnownRom, KNOWN_ROMS } from '../../../shared/roms/known-roms.ts';
 import { z } from '../../../shared/zod-jitless.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
-import { FeedbackRateLimiter, ROOM_LOOKUP_MAX_PER_MINUTE, SlidingWindowLimiter } from './rate-limit.ts';
+import {
+  FeedbackRateLimiter,
+  ROOM_LOOKUP_MAX_PER_MINUTE,
+  SlidingWindowLimiter,
+  createDefaultRouteLimiters,
+  rateLimitResponse,
+  type WorkerRouteLimiters,
+} from './rate-limit.ts';
 
 export { FeedbackRateLimiter, SlidingWindowLimiter };
 export const FEEDBACK_MAX_BODY_BYTES = 16 * 1024;
@@ -77,11 +85,13 @@ export interface SiteStatsExtras {
   readonly matches_this_week: number | null;
 }
 export interface SiteRouteDeps {
+  readonly isProd?: boolean;
   readonly versionInfo?: VersionInfo;
   readonly statsProvider?: () => Promise<SiteStatsExtras | null> | SiteStatsExtras | null;
   readonly feedbackSink?: (submission: FeedbackSubmission) => Promise<void> | void;
   readonly feedbackLimiter?: FeedbackRateLimiter;
   readonly roomLookupLimiter?: SlidingWindowLimiter;
+  readonly routeLimiters?: WorkerRouteLimiters;
   readonly feedbackReadDeadlineMs?: number;
 }
 export interface SiteRouteContext extends SiteRouteDeps {
@@ -94,11 +104,6 @@ export interface SiteRouteContext extends SiteRouteDeps {
 
 const AssetVersionSchema = z.object({ version: z.string().min(1).max(64), commit: z.string().max(64).optional() });
 const FALLBACK_VERSION: VersionInfo = { version: '0.0.0' };
-
-function clientIp(headers: Headers): string {
-  const raw = headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
-  return sanitizeUserText(raw, 128) || 'unknown';
-}
 
 async function sha256Hex(text: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -209,8 +214,10 @@ function extractFeedbackField(nested: string | undefined, topLevel: string | und
 }
 
 export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () => number): void {
+  const isProd = Boolean(deps.isProd);
   const feedbackLimiter = deps.feedbackLimiter ?? new FeedbackRateLimiter();
   const roomLookupLimiter = deps.roomLookupLimiter ?? new SlidingWindowLimiter(ROOM_LOOKUP_MAX_PER_MINUTE, 60_000);
+  const routeLimiters = deps.routeLimiters ?? createDefaultRouteLimiters();
   let cachedVersion: { readonly info: VersionInfo; readonly atMs: number } | null = null;
 
   const resolveVersion = async (): Promise<VersionInfo> => {
@@ -248,6 +255,8 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
   app.get('/api/rom-hashes', (c) => c.json(romHashes, 200, { 'Cache-Control': 'public, max-age=3600' }));
 
   const statsHandler = async (c: Context) => {
+    const publicVerdict = routeLimiters.publicRead.allowWithRetry(extractClientIp(c.req.raw.headers, isProd), nowMs());
+    if (!publicVerdict.allowed) return rateLimitResponse(publicVerdict.retryAfterSec);
     const list = await deps.lobby.getList();
     const extras = await deps.statsProvider?.();
     let players = 0;
@@ -275,11 +284,17 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
 
   app.get('/room/:roomId', async (c) => {
     const now = nowMs();
-    if (!roomLookupLimiter.allow(clientIp(c.req.raw.headers), now)) return c.json({ error: 'Rate limited' }, 429);
+    const ip = extractClientIp(c.req.raw.headers, isProd);
+    if (!roomLookupLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
+    const missVerdict = routeLimiters.roomLookupMiss.inspect(ip, now);
+    if (!missVerdict.allowed) return rateLimitResponse(missVerdict.retryAfterSec);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
     const view = await deps.rooms.getRoomView(idCheck.data);
-    if (!view) return c.json({ error: 'Room not found' }, 404);
+    if (!view) {
+      routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
+      return c.json({ error: 'Room not found' }, 404);
+    }
     const listed = (await deps.lobby.getList()).find((r) => r.room_code === view.roomId);
     const base = projectRoomAnswer(view, listed?.host_name ?? null, listed?.room_name ?? null, now);
     const bearer = parseBearerToken(c.req.header('authorization'));
@@ -318,7 +333,7 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
   });
 
   app.post('/api/feedback', async (c) => {
-    const ip = clientIp(c.req.raw.headers);
+    const ip = extractClientIp(c.req.raw.headers, isProd);
     const now = nowMs();
     if (!feedbackLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
     const read = await readLimitedText(

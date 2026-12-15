@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import { RoomIdSchema } from '../../../shared/protocol/room-schemas.ts';
-import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
@@ -24,6 +24,7 @@ export interface JpegDimensions {
 
 export interface OgPreviewRouteDeps {
   readonly tokenSigningSecret: string;
+  readonly isProd?: boolean;
   readonly rooms: Pick<RoomDirectoryAdapter, 'validateUploadScope' | 'getRoomView'>;
   readonly lobby?: Pick<LobbyDirectoryAdapter, 'noteRoomFrame'> | undefined;
   readonly ipHashSalt?: string;
@@ -40,12 +41,6 @@ type BytesRead =
   | { readonly kind: 'ok'; readonly bytes: Uint8Array<ArrayBuffer> }
   | { readonly kind: 'too-large' }
   | { readonly kind: 'timeout' };
-
-function clientIp(headers: Headers): string {
-  return (
-    sanitizeUserText(headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for') ?? 'unknown', 128) || 'unknown'
-  );
-}
 
 async function sha256Hex(input: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
@@ -181,7 +176,7 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
 
   app.put('/api/v2/rooms/:roomId/frame', async (c) => {
     const now = nowMs();
-    const ip = clientIp(c.req.raw.headers);
+    const ip = extractClientIp(c.req.raw.headers, Boolean(deps.isProd));
     if (!limiter.allow(ip, now)) {
       return c.json({ error: 'Rate limited' }, 429);
     }
@@ -282,7 +277,7 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
   });
 
   const serveRoomFrameJpg = async (c: Context, roomIdParam: string) => {
-    if (!limiter.allow(clientIp(c.req.raw.headers), nowMs())) {
+    if (!limiter.allow(extractClientIp(c.req.raw.headers, Boolean(deps.isProd)), nowMs())) {
       return c.json({ error: 'Rate limited' }, 429);
     }
     const idCheck = RoomIdSchema.safeParse(roomIdParam);

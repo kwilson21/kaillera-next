@@ -145,6 +145,7 @@ export interface RoomSfuConnectorOptions {
   readonly transport: DeferredSfuTransport;
   readonly playTransport: MountedPlayTransport;
   readonly getReconnectToken: () => string | null;
+  readonly getSpectatorToken?: (() => string | null) | undefined;
   readonly createTransport: (provider: SfuProviderKind, slot: number) => Promise<SfuTransportAdapter>;
   readonly onConnected: (slot: number, provider: SfuProviderKind) => void;
   readonly onError: (message: string) => void;
@@ -200,7 +201,9 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
       return;
     }
     const reconnectToken = opts.getReconnectToken();
+    const spectatorToken = opts.getSpectatorToken ? opts.getSpectatorToken() : reconnectToken;
     if (mySeat && !reconnectToken) return;
+    if (!mySeat && opts.getSpectatorToken && !spectatorToken) return;
     const now = nowMs();
     if (lastAttempt && lastAttempt.key === roleKey && now - lastAttempt.atMs < SFU_RECONNECT_COOLDOWN_MS) {
       latestView = view;
@@ -238,7 +241,11 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
         };
         const rawCreds = await fetchSfuCredentials(
           opts.fetchImpl,
-          mySeat && reconnectToken ? { ...baseCred, reconnectToken } : { ...baseCred, spectatorPid: opts.pid },
+          mySeat && reconnectToken
+            ? { ...baseCred, reconnectToken }
+            : spectatorToken
+              ? { ...baseCred, spectatorToken }
+              : baseCred,
         );
         if (disposed || attemptGen !== gen) return;
         opts.playTransport.turnIce.noteInitialIceServers(

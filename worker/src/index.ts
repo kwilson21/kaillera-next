@@ -2,11 +2,18 @@ import '../../shared/zod-jitless.ts';
 import { Hono } from 'hono';
 import { LobbyListResponseSchema, RoomIdSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
 import { AdminAuthGuard, isAllowedWsOrigin, sanitizeUserText } from './auth/admin.ts';
-import { assertValidSecrets, issueSpectatorSfuToken, verifyReconnectToken } from './auth/tokens.ts';
+import { extractClientIp } from './auth/client-ip.ts';
+import { hashRoomPassword } from './auth/password.ts';
+import {
+  assertValidSecrets,
+  issueSpectatorSfuToken,
+  verifyReconnectToken,
+  verifySpectatorSfuToken,
+} from './auth/tokens.ts';
 import { createCloudflareCronDeps } from './cron/cf-adapters.ts';
 import { dispatchScheduledCron, type CronDispatchDeps } from './cron/handlers.ts';
 import { LobbyDO, LobbyDOController } from './do/lobby-do.ts';
-import { RoomAlreadyExistsError, RoomDO, RoomDOController } from './do/room-do.ts';
+import { RoomAlreadyExistsError, RoomDO, RoomDOController, type AllocateRoomInput } from './do/room-do.ts';
 import { registerAdminRoutes, type AdminRoutesDeps } from './http/admin-routes.ts';
 import {
   CreateRoomBodySchema,
@@ -31,6 +38,8 @@ import {
 import { buildResponseHeaders } from './http/headers.ts';
 import { registerObservabilityRoutes } from './http/observability-routes.ts';
 import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
+import { redactPublicRoomView } from './http/public-room-view.ts';
+import { MAX_ROOMS, createDefaultRouteLimiters, rateLimitResponse } from './http/rate-limit.ts';
 import { registerSiteRoutes } from './http/site-routes.ts';
 import { registerTrainingRoutes } from './http/training-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
@@ -102,9 +111,11 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   const adminGuard = buildAdminGuard(deps);
   const uploadIdempotencyCache = deps.uploadIdempotencyCache ?? new Map<string, IssuedUploadRecord>();
   const sfuCredentialLimiter = deps.sfuCredentialLimiter ?? new SfuCredentialLimiter();
+  const routeLimiters = deps.routeLimiters ?? createDefaultRouteLimiters();
+  const maxRooms = deps.maxRooms ?? MAX_ROOMS;
+  const siteDeps = { ...deps, routeLimiters };
 
-  const extractClientIp = (rawCfIp: string | undefined, rawXff: string | undefined): string =>
-    sanitizeUserText(rawCfIp ?? rawXff ?? 'unknown', 128) || 'unknown';
+  const clientIpOf = (headers: Headers): string => extractClientIp(headers, deps.isProd);
 
   const app = new Hono();
 
@@ -124,34 +135,48 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
 
   app.get('/health', (c) => c.json({ ok: true, engine: 'v2', status: 'ok' }, 200));
 
-  registerSiteRoutes(app, deps, nowMs);
+  registerSiteRoutes(app, siteDeps, nowMs);
   registerTrainingRoutes(app, deps, nowMs);
 
   app.get('/list', async (c) => {
+    const readVerdict = routeLimiters.publicRead.allowWithRetry(clientIpOf(c.req.raw.headers), nowMs());
+    if (!readVerdict.allowed) return rateLimitResponse(readVerdict.retryAfterSec);
     const rooms = await deps.lobby.getList();
     return c.json(LobbyListResponseSchema.parse(rooms), 200);
   });
 
   app.post('/api/v2/rooms', async (c) => {
+    const createVerdict = routeLimiters.roomCreate.allowWithRetry(clientIpOf(c.req.raw.headers), nowMs());
+    if (!createVerdict.allowed) return rateLimitResponse(createVerdict.retryAfterSec);
     const parsed = await parseStrictJson(c.req.raw, CreateRoomBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const data = parsed.data;
+    const activeRooms = await deps.lobby.listAdminRooms();
+    if (activeRooms.length >= maxRooms) {
+      return c.json({ error: 'Server at room capacity' }, 503);
+    }
     const roomId = data.roomId ?? generateRoomCode();
-    const listed = data.hasPassword ? false : data.listed;
-    const captureAllowed = data.hasPassword ? false : (data.captureAllowed ?? listed);
+    const passwordDigest = data.password !== undefined ? await hashRoomPassword(data.password) : null;
+    const hasPassword = data.hasPassword || passwordDigest !== null;
+    const listed = hasPassword ? false : data.listed;
+    const captureAllowed = hasPassword ? false : (data.captureAllowed ?? listed);
     try {
-      const view = await deps.rooms.allocateRoom({
+      const allocateReq: AllocateRoomInput = {
         roomId,
         roomName: sanitizeUserText(data.roomName, 64) || roomId,
         gameId: data.gameId ?? null,
         gameTitle: sanitizeUserText(data.gameTitle ?? '', 64),
         mode: data.mode,
         listed,
-        hasPassword: data.hasPassword,
+        hasPassword,
         captureAllowed,
         sfuProvider: data.sfuProvider,
-      });
-      return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view }, 201);
+      };
+      const withPw: AllocateRoomInput = passwordDigest
+        ? { ...allocateReq, passwordHash: passwordDigest.hashHex, passwordSalt: passwordDigest.saltHex }
+        : allocateReq;
+      const view = await deps.rooms.allocateRoom(withPw);
+      return c.json({ roomId: view.roomId, roomVersion: view.roomVersion, view: redactPublicRoomView(view) }, 201);
     } catch (err) {
       if (err instanceof RoomAlreadyExistsError) {
         return c.json({ error: err.code }, 409);
@@ -161,14 +186,24 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   });
 
   app.get('/api/v2/rooms/:roomId', async (c) => {
+    const now = nowMs();
+    const ip = clientIpOf(c.req.raw.headers);
+    const missCheck = routeLimiters.roomLookupMiss.inspect(ip, now);
+    if (!missCheck.allowed) return rateLimitResponse(missCheck.retryAfterSec);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
     const view = await deps.rooms.getRoomView(idCheck.data);
-    if (!view) return c.json({ error: 'Room not found' }, 404);
-    return c.json(RoomViewSchema.parse(view), 200);
+    if (!view) {
+      routeLimiters.roomLookupMiss.allowWithRetry(ip, now);
+      return c.json({ error: 'Room not found' }, 404);
+    }
+    return c.json(redactPublicRoomView(RoomViewSchema.parse(view)), 200);
   });
 
   app.get('/api/v2/rooms/:roomId/ws', async (c) => {
+    const ip = clientIpOf(c.req.raw.headers);
+    const wsVerdict = routeLimiters.wsUpgrade.allowWithRetry(ip, nowMs());
+    if (!wsVerdict.allowed) return rateLimitResponse(wsVerdict.retryAfterSec);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
     const allowedOrigins = deps.allowedWsOrigins ?? [];
@@ -184,11 +219,13 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
       return c.json({ error: 'WebSocket Upgrade header required' }, 426);
     }
-    return deps.rooms.upgradeWebSocket(idCheck.data, c.req.raw);
+    const wsHeaders = new Headers(c.req.raw.headers);
+    wsHeaders.set('x-kn-client-ip', ip);
+    return deps.rooms.upgradeWebSocket(idCheck.data, new Request(c.req.raw, { headers: wsHeaders }));
   });
 
   app.post('/api/v2/sfu/credentials', async (c) => {
-    const clientIp = extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
+    const clientIp = clientIpOf(c.req.raw.headers);
     if (!sfuCredentialLimiter.allowCredentialRequest(clientIp, nowMs())) {
       return c.json({ error: 'SFU credential issuance rate-limited' }, 429);
     }
@@ -196,27 +233,32 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     if (!parsed.ok) return validationErrorResponse(parsed);
     const body = parsed.data;
     const nowSec = Math.floor(nowMs() / 1000);
-    const rawToken = body.reconnectToken ?? extractBearerToken(c.req.header('authorization'));
-
-    let member;
-    if (rawToken !== null) {
-      const claims = await verifyReconnectToken(rawToken, deps.tokenSigningSecret, nowSec);
-      if (!claims) return c.json({ error: 'Invalid or expired reconnectToken' }, 401);
-      if (claims.roomId !== body.roomId) return c.json({ error: 'Token roomId mismatch' }, 403);
-      member = await deps.rooms.verifyMember(body.roomId, {
-        pid: claims.pid,
-        seatGeneration: claims.seatGeneration,
-        tokenAttemptId: claims.attemptId,
-        forSfuCredentials: true,
-      });
-    } else if (body.spectatorPid !== undefined) {
-      member = await deps.rooms.verifyMember(body.roomId, {
-        spectatorPid: body.spectatorPid,
-        forSfuCredentials: true,
-      });
-    } else {
-      return c.json({ error: 'Valid reconnectToken or room membership required' }, 401);
+    const rawToken = body.reconnectToken ?? body.spectatorToken ?? extractBearerToken(c.req.header('authorization'));
+    if (rawToken === null) {
+      return c.json({ error: 'Valid reconnectToken or spectatorToken required' }, 401);
     }
+
+    const reconnectClaims = await verifyReconnectToken(rawToken, deps.tokenSigningSecret, nowSec);
+    const spectatorClaims =
+      reconnectClaims === null ? await verifySpectatorSfuToken(rawToken, deps.tokenSigningSecret, nowSec) : null;
+    if (!reconnectClaims && !spectatorClaims) {
+      return c.json({ error: 'Invalid or expired auth token' }, 401);
+    }
+    const claimRoomId = reconnectClaims ? reconnectClaims.roomId : spectatorClaims!.roomId;
+    if (claimRoomId !== body.roomId) return c.json({ error: 'Token roomId mismatch' }, 403);
+
+    const member = reconnectClaims
+      ? await deps.rooms.verifyMember(body.roomId, {
+          pid: reconnectClaims.pid,
+          seatGeneration: reconnectClaims.seatGeneration,
+          tokenAttemptId: reconnectClaims.attemptId,
+          forSfuCredentials: true,
+        })
+      : await deps.rooms.verifyMember(body.roomId, {
+          spectatorPid: spectatorClaims!.pid,
+          tokenAttemptId: spectatorClaims!.attemptId,
+          forSfuCredentials: true,
+        });
 
     if (!member.ok || !member.role || member.slot === undefined || member.attemptId === undefined) {
       if (member.rateLimited) return c.json({ error: member.reason ?? 'SFU credential issuance rate-limited' }, 429);
@@ -239,12 +281,12 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         { roomId: body.roomId, attemptId: member.attemptId, slot: member.slot, role: member.role },
         grantOpts,
       );
-      if (member.role === 'spectator' && body.spectatorPid !== undefined && grant.provider === 'cloudflare-realtime') {
+      if (member.role === 'spectator' && spectatorClaims !== null && grant.provider === 'cloudflare-realtime') {
         const spectatorToken = await issueSpectatorSfuToken(
           {
             kind: 'spectator-sfu',
             roomId: body.roomId,
-            pid: body.spectatorPid,
+            pid: spectatorClaims.pid,
             attemptId: member.attemptId,
             exp: nowSec + 3600,
           },
@@ -259,7 +301,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   });
 
   app.post('/api/v2/sfu/ice', async (c) => {
-    const clientIp = extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
+    const clientIp = clientIpOf(c.req.raw.headers);
     if (!sfuCredentialLimiter.allowCredentialRequest(clientIp, nowMs())) {
       return c.json({ error: 'SFU credential issuance rate-limited' }, 429);
     }
@@ -301,7 +343,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   app.get('/api/v2/admin/rooms', async (c) => {
     const rawAuth = c.req.header('authorization') ?? null;
     const sanitizedAuth = rawAuth !== null ? sanitizeUserText(rawAuth, 512) : null;
-    const clientIp = extractClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
+    const clientIp = clientIpOf(c.req.raw.headers);
     const verdict = await adminGuard.authorize(sanitizedAuth, clientIp, nowMs());
     if (verdict === 'locked') return c.json({ error: 'Admin access temporarily locked' }, 429);
     if (verdict === 'unauthorized') return c.json({ error: 'Unauthorized' }, 401);
@@ -312,6 +354,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   type MutableAdminRoutesDeps = { -readonly [K in keyof AdminRoutesDeps]: AdminRoutesDeps[K] };
   const adminRouteDeps: MutableAdminRoutesDeps = {
     adminKey: deps.adminKey,
+    isProd: deps.isProd,
     lobby: deps.lobby,
   };
   if (deps.db) adminRouteDeps.db = deps.db;
@@ -326,6 +369,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     sfuBroker: deps.sfuBroker,
     sfuCredentialLimiter,
     nowMs,
+    isProd: deps.isProd,
   });
   registerOgPreviewRoutes(app, deps, nowMs);
   registerV2SeoRoutes(app, deps);

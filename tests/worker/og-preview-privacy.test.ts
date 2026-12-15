@@ -197,6 +197,7 @@ async function setupRoom(
       mode: 'rollback',
       listed: opts.listed ?? true,
       hasPassword: opts.hasPassword ?? false,
+      ...(opts.hasPassword ? { password: 'test-room-password' } : {}),
       captureAllowed: opts.captureAllowed ?? true,
     }),
   });
@@ -213,6 +214,7 @@ async function setupRoom(
       role: 'player',
       sfuOnlyPreferred: false,
       capabilities: [],
+      ...(opts.hasPassword ? { password: 'test-room-password' } : {}),
     });
     assert.equal(res.ok, true);
     const token = JoinedReplySchema.parse(res.reply).reconnectToken;
@@ -221,12 +223,15 @@ async function setupRoom(
   };
   const hostToken = await join('c-host', `host-${roomId}`, `SecretHost-${roomId}`);
   const guestToken = await join('c-guest', `guest-${roomId}`, `Guest-${roomId}`);
+  const romSha = opts.romSha256 ?? TEST_SHA;
+  assert.equal((await ctrl.handleWsMessage('c-host', { type: 'rom-ready', ready: true, sha256: romSha })).ok, true);
+  assert.equal((await ctrl.handleWsMessage('c-guest', { type: 'rom-ready', ready: true, sha256: romSha })).ok, true);
   if (opts.start !== false) {
     const started = await ctrl.handleWsMessage('c-host', {
       type: 'start-attempt',
       mode: 'rollback',
       delay: 2,
-      romSha256: opts.romSha256 ?? TEST_SHA,
+      romSha256: romSha,
       sessionSaveHash: null,
     });
     assert.equal(started.ok, true);

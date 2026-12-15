@@ -57,12 +57,14 @@ export const ServerWsMessageSchema = z.discriminatedUnion('type', [
       slot: SlotSchema.nullable(),
       seatGeneration: z.number().int().min(0),
       reconnectToken: z.string().min(1).max(512).nullable(),
+      spectatorToken: z.string().min(1).max(512).nullable().optional(),
       view: RoomViewSchema,
     })
     .strict(),
   z
     .object({
       type: z.literal('room-view'),
+      spectatorToken: z.string().min(1).max(512).nullable().optional(),
       view: RoomViewSchema,
     })
     .strict(),
@@ -171,6 +173,7 @@ export class RoomWsClient {
   private currentRole: 'player' | 'spectator';
   private currentInputType: InputType | undefined;
   private reconnectToken: string | null;
+  private spectatorToken: string | null = null;
   private lastRoomVersion = -1;
   private reconnectAttempts = 0;
   private closedByClient = false;
@@ -199,6 +202,10 @@ export class RoomWsClient {
 
   getReconnectToken(): string | null {
     return this.reconnectToken;
+  }
+
+  getSpectatorToken(): string | null {
+    return this.spectatorToken;
   }
 
   getLastRoomVersion(): number {
@@ -360,16 +367,25 @@ export class RoomWsClient {
       this.setReconnecting(false);
     }
     const token = msg.type === 'joined' ? msg.reconnectToken : null;
+    const specTok = msg.type === 'joined' || msg.type === 'room-view' ? (msg.spectatorToken ?? null) : null;
+    const specUpdated = specTok !== null && specTok !== this.spectatorToken && versionOk;
     const tokenUpdated = token !== null && token !== this.reconnectToken && versionOk;
     if (versionOk) {
       if (msg.type === 'joined') {
         this.currentRole = msg.role;
-        if (msg.role === 'spectator') this.reconnectToken = null;
-        else if (tokenUpdated) this.reconnectToken = token;
-      } else if (msg.view.seats.some((s) => s.pid === this.currentPid)) this.currentRole = 'player';
-      else [this.currentRole, this.reconnectToken] = ['spectator', null];
+        if (msg.role === 'spectator') [this.reconnectToken, this.spectatorToken] = [null, specTok];
+        else {
+          if (tokenUpdated) this.reconnectToken = token;
+          this.spectatorToken = null;
+        }
+      } else if (msg.view.seats.some((s) => s.pid === this.currentPid)) {
+        [this.currentRole, this.spectatorToken] = ['player', null];
+      } else {
+        [this.currentRole, this.reconnectToken] = ['spectator', null];
+        if (specUpdated) this.spectatorToken = specTok;
+      }
     }
-    if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
+    if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated || specUpdated) {
       this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
       // Reset backoff ONLY on an accepted higher-version (or token-refreshing) room view.
       this.reconnectAttempts = 0;

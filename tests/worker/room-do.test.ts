@@ -79,6 +79,8 @@ test('D5 RoomDO conflicting match results never rotate winners (settles unconfir
   });
   room.joinPlayer('p1', 'Alice', 'c1', false, 1000);
   room.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  room.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
+  room.setRomReady('p2', true, { sha256: ROM_SHA }, 1000);
   const started = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
   assert.equal(started.ok, true);
 
@@ -104,6 +106,9 @@ test('D7 RoomDO departed-slot sealFrame computes max(reported)+1 and excludes no
   room.joinPlayer('p1', 'Alice', 'c1', false, 1000);
   room.joinPlayer('p2', 'Bob', 'c2', false, 1000);
   room.joinPlayer('p3', 'Carol', 'c3', false, 1000);
+  room.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
+  room.setRomReady('p2', true, { sha256: ROM_SHA }, 1000);
+  room.setRomReady('p3', true, { sha256: ROM_SHA }, 1000);
   const started = room.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
   assert.equal(started.ok, true);
 
@@ -137,6 +142,7 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
     nowMs: 1000,
   });
   solo.joinPlayer('p1', 'Alice', 'c1', false, 1000);
+  solo.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
   assert.equal(solo.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000).ok, false);
   assert.equal(solo.startAttempt('p1', 'rollback', 0, ROM_SHA, null, 2000).ok, true);
 
@@ -156,6 +162,7 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   const nextJoin = lobby.joinPlayer('p2', 'Bob', 'c2', false, 2000 + DISCONNECT_GRACE_S * 1000 + 100);
   assert.equal(nextJoin.ok, true);
   assert.equal(lobby.roomOwnerId, 'p2');
+  lobby.setRomReady('p2', true, { sha256: ROM_SHA }, 40_000);
   assert.equal(lobby.startAttempt('p2', 'rollback', 0, ROM_SHA, null, 40_000).ok, true);
 
   // 3. Late seal report arriving at/after deadlineAtMs must be excluded from max(reported)+1
@@ -170,6 +177,9 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   late.joinPlayer('p1', 'Alice', 'c1', false, 1000);
   late.joinPlayer('p2', 'Bob', 'c2', false, 1000);
   late.joinPlayer('p3', 'Carol', 'c3', false, 1000);
+  late.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
+  late.setRomReady('p2', true, { sha256: ROM_SHA }, 1000);
+  late.setRomReady('p3', true, { sha256: ROM_SHA }, 1000);
   const att = late.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
   late.handleSocketClose(2, late.seats[2]!.seatGeneration, 'c3', 5000);
   const graceEnd = 5000 + DISCONNECT_GRACE_S * 1000;
@@ -194,6 +204,8 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   });
   active.joinPlayer('p1', 'Alice', 'c1', false, 1000);
   active.joinPlayer('p2', 'Bob', 'c2', false, 1000);
+  active.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
+  active.setRomReady('p2', true, { sha256: ROM_SHA }, 1000);
   const a1 = active.startAttempt('p1', 'rollback', 2, ROM_SHA, null, 2000);
   // Past 10 minutes with connected players: room MUST stay playing (never silent-closed)
   active.sweepDeadlines(2000 + 600_000);
@@ -223,6 +235,7 @@ test('Codex P1 regressions: solo delay=0, late seal report exclusion, and last l
   });
   strm.joinPlayer('p1', 'Host', 'c1', false, 1000);
   strm.joinPlayer('p2', 'Guest', 'c2', false, 1000);
+  strm.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
   strm.startAttempt('p1', 'streaming', 2, ROM_SHA, null, 2000);
   strm.handleSocketClose(0, strm.seats[0]!.seatGeneration, 'c1', 3000);
   strm.sweepDeadlines(3000 + DISCONNECT_GRACE_S * 1000);
@@ -261,6 +274,9 @@ test('RoomDomain.endAttempt enforces host/state/attemptId, resets match state, p
   room.joinPlayer('p1', 'Alice', 'c1', false, 1000);
   room.joinPlayer('p2', 'Bob', 'c2', false, 1000);
   room.joinPlayer('p3', 'Carol', 'c3', false, 1000);
+  room.setRomReady('p1', true, { sha256: ROM_SHA }, 1000);
+  room.setRomReady('p2', true, { sha256: ROM_SHA }, 1000);
+  room.setRomReady('p3', true, { sha256: ROM_SHA }, 1000);
 
   // Reject in lobby before any attempt
   assert.deepEqual(room.endAttempt('p1', 0, 1500), { ok: false, reason: 'No active attempt' });
@@ -372,6 +388,8 @@ test('RoomDOController end-attempt transitions to lobby, republishes to LobbyDO,
   });
   await ctrl.handleWsMessage('c-host', join('p-host', 'Alice', 'player'), nowMs);
   await ctrl.handleWsMessage('c-guest', join('p-guest', 'Bob', 'player'), nowMs);
+  await ctrl.handleWsMessage('c-host', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, nowMs);
+  await ctrl.handleWsMessage('c-guest', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, nowMs);
   await ctrl.handleWsMessage('c-spec', join('p-spec', 'Watcher', 'spectator'), nowMs);
 
   // Cannot end attempt while still in lobby
@@ -485,6 +503,9 @@ test('RoomDOController SQLite cold-wake after end-attempt clears active_seals, r
   await ctrl1.handleWsMessage('c1', join('p1', 'Alice'), nowMs);
   await ctrl1.handleWsMessage('c2', join('p2', 'Bob'), nowMs);
   const j3 = await ctrl1.handleWsMessage('c3', join('p3', 'Carol'), nowMs);
+  await ctrl1.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, nowMs);
+  await ctrl1.handleWsMessage('c2', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, nowMs);
+  await ctrl1.handleWsMessage('c3', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, nowMs);
   const p3Token = typeof j3.reply.reconnectToken === 'string' ? j3.reply.reconnectToken : '';
   assert.ok(p3Token.length > 0);
 
@@ -603,6 +624,9 @@ test('RoomDO explicit leave immediately vacates lobby seats and transfers owner,
   assert.equal(joinP4.reply.slot, 0);
 
   // Mid-match explicit { type: 'leave' } must preserve active-match grace/seal semantics (never vacate active seat).
+  await ctrl.handleWsMessage('c2b', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, clockMs + 250);
+  await ctrl.handleWsMessage('c3', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, clockMs + 250);
+  await ctrl.handleWsMessage('c4', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, clockMs + 250);
   const started = await ctrl.handleWsMessage(
     'c2b',
     { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
@@ -668,6 +692,7 @@ test('solo host explicit leave in lobby or playing closes room, evicts LobbyDO, 
     nowMs: 2_000,
   });
   await cPlay.handleWsMessage('c1', join('p1', 'Alice'), 2_100);
+  await cPlay.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: remix201 }, 2_150);
   await cPlay.handleWsMessage(
     'c1',
     { type: 'start-attempt', mode: 'rollback', delay: 0, romSha256: remix201, sessionSaveHash: null },

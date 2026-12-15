@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import { z } from '../../../shared/zod-jitless.ts';
-import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import type { D1DatabaseLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
 import { SlidingWindowLimiter, TRAINING_CONSENT_MAX_PER_MINUTE } from './rate-limit.ts';
@@ -22,6 +22,7 @@ const TrainingConsentChoiceSchema = z
 export interface TrainingRouteDeps {
   readonly db?: D1DatabaseLike;
   readonly ipHashSalt?: string;
+  readonly isProd?: boolean;
   readonly inputTrainingEnabled?: boolean;
   readonly trainingConsentLimiter?: SlidingWindowLimiter;
   readonly trainingConsentReadDeadlineMs?: number;
@@ -39,12 +40,6 @@ type ReceiptResult =
   | { readonly ok: false; readonly message: string };
 
 type RateLimitVerdict = { readonly allowed: true; readonly ipHash: string } | { readonly allowed: false };
-
-function clientIp(headers: Headers): string {
-  return (
-    sanitizeUserText(headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for') ?? 'unknown', 128) || 'unknown'
-  );
-}
 
 /** Converts a validated 64-character lowercase hex string into 32 raw bytes. */
 export function bytesFromHex(hex: string): Uint8Array<ArrayBuffer> {
@@ -174,7 +169,12 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
   const readDeadlineMs = deps.trainingConsentReadDeadlineMs ?? TRAINING_CONSENT_READ_DEADLINE_MS;
 
   app.get('/api/input-training/consent', async (c) => {
-    const rate = await enforceTrainingRateLimit(clientIp(c.req.raw.headers), limiter, deps, nowMs());
+    const rate = await enforceTrainingRateLimit(
+      extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+      limiter,
+      deps,
+      nowMs(),
+    );
     if (!rate.allowed) return c.json({ error: 'Rate limited' }, 429);
     const receipt = await resolveReceiptHash(c);
     if (!receipt.ok) return c.json({ error: receipt.message }, 401);
@@ -202,7 +202,12 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
 
   app.post('/api/input-training/consent', async (c) => {
     const now = nowMs();
-    const rate = await enforceTrainingRateLimit(clientIp(c.req.raw.headers), limiter, deps, now);
+    const rate = await enforceTrainingRateLimit(
+      extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+      limiter,
+      deps,
+      now,
+    );
     if (!rate.allowed) return c.json({ error: 'Rate limited' }, 429);
     const receipt = await resolveReceiptHash(c);
     if (!receipt.ok) return c.json({ error: receipt.message }, 401);
@@ -258,7 +263,12 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
 
   app.post('/api/input-training/withdraw', async (c) => {
     const now = nowMs();
-    const rate = await enforceTrainingRateLimit(clientIp(c.req.raw.headers), limiter, deps, now);
+    const rate = await enforceTrainingRateLimit(
+      extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+      limiter,
+      deps,
+      now,
+    );
     if (!rate.allowed) return c.json({ error: 'Rate limited' }, 429);
     const receipt = await resolveReceiptHash(c);
     if (!receipt.ok) return c.json({ error: receipt.message }, 401);

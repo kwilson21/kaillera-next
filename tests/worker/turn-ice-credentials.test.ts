@@ -383,6 +383,9 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
       clock.ms,
     );
     assert.equal(out.ok, true);
+    if (out.reply.type === 'joined' && out.reply.slot === 0) {
+      await ctrl.handleWsMessage(connId, { type: 'rom-ready', ready: true, sha256: TEST_SHA }, clock.ms);
+    }
     return String(out.reply.reconnectToken);
   }
 
@@ -663,6 +666,7 @@ describe('Worker /api/v2/sfu/credentials eligibility & rate limiting', () => {
         },
         clock.ms,
       );
+      await ctrl.handleWsMessage('c0', { type: 'rom-ready', ready: true, sha256: TEST_SHA }, clock.ms);
       await ctrl.handleWsMessage(
         'c0',
         { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: TEST_SHA, sessionSaveHash: null },

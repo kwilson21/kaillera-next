@@ -1,0 +1,629 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
+import { describe, it } from 'node:test';
+import { WIRE_VERSION } from '../../shared/constants.ts';
+import { ClientWsMessageSchema, RoomViewSchema } from '../../shared/protocol/room-schemas.ts';
+import { ServerWsMessageSchema } from '../../web/transport/room-ws-client.ts';
+import { z } from '../../shared/zod-jitless.ts';
+import { extractClientIp, normalizeClientIp } from '../../worker/src/auth/client-ip.ts';
+import {
+  ROOM_PASSWORD_PBKDF2_ITERATIONS,
+  hashRoomPassword,
+  verifyRoomPassword,
+} from '../../worker/src/auth/password.ts';
+import { issueSpectatorSfuToken, issueUploadToken } from '../../worker/src/auth/tokens.ts';
+import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { RoomDOController } from '../../worker/src/do/room-do.ts';
+import { MAX_SPECTATORS, PER_IP_SPECTATOR_CAP, RoomDomain } from '../../worker/src/domain/room-state.ts';
+import { redactPublicRoomView } from '../../worker/src/http/public-room-view.ts';
+import {
+  MAX_ROOMS,
+  PUBLIC_READ_MAX_PER_MINUTE,
+  ROOM_CREATE_MAX_PER_MINUTE,
+  ROOM_LOOKUP_MISS_MAX_PER_MINUTE,
+  WS_UPGRADE_MAX_PER_MINUTE,
+} from '../../worker/src/http/rate-limit.ts';
+import { createLocalWorkerHarness } from '../../worker/src/http/worker-bindings.ts';
+import { createWorkerApp } from '../../worker/src/index.ts';
+import { SfuCredentialBroker } from '../../worker/src/sfu/provider.ts';
+
+const SIGN_SECRET = 'p0-security-signing-secret-32-bytes-min!';
+const IP_SALT = 'p0-security-ip-hash-salt-32-bytes-minimum!';
+const ADMIN_KEY = 'p0-security-admin-key-at-least-32-bytes';
+const SHA_A = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
+const SHA_B = '7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403';
+
+function wrapSqlite(db: DatabaseSync): PortableSqlStorage {
+  return {
+    exec(query: string, ...bindings: SqlValue[]) {
+      const stmt = db.prepare(query);
+      const upper = query.trim().toUpperCase();
+      if (!upper.startsWith('SELECT') && !upper.startsWith('PRAGMA')) {
+        stmt.run(...bindings);
+        return { toArray: () => [] };
+      }
+      const rows = stmt.all(...bindings).map((raw: Record<string, SQLOutputValue>) => {
+        const out: SqlRow = {};
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof v === 'string' || typeof v === 'number' || v === null || v instanceof Uint8Array) out[k] = v;
+        }
+        return out;
+      });
+      return { toArray: () => rows };
+    },
+  };
+}
+
+function makeTestApp(opts: { readonly isProd?: boolean; readonly maxRooms?: number } = {}) {
+  const clock = { ms: 1_750_000_000_000 };
+  const harness = createLocalWorkerHarness(SIGN_SECRET, { nowMs: () => clock.ms });
+  const sfuBroker = new SfuCredentialBroker({
+    primaryProvider: 'livekit',
+    cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1',
+    livekitEndpoint: 'wss://lk.test',
+    livekitApiKey: 'lk-test-key',
+    livekitApiSecret: 'lk-test-secret-at-least-32-bytes-long!',
+    nowSec: () => Math.floor(clock.ms / 1000),
+  });
+  const app = createWorkerApp({
+    tokenSigningSecret: SIGN_SECRET,
+    ipHashSalt: IP_SALT,
+    adminKey: ADMIN_KEY,
+    isProd: opts.isProd ?? true,
+    rooms: harness.roomAdapter,
+    lobby: harness.lobbyAdapter,
+    sfuBroker,
+    krecBucket: harness.krecBucket,
+    allowedWsOrigins: ['https://play.example.test'],
+    nowMs: () => clock.ms,
+    ...(opts.maxRooms !== undefined ? { maxRooms: opts.maxRooms } : {}),
+  });
+  return { app, harness, clock };
+}
+
+describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () => {
+  it('enforces signed spectatorToken auth on /api/v2/sfu/credentials, unicast-only WS delivery, and redacts public room views', async () => {
+    const { app, harness, clock } = makeTestApp();
+    const createRes = await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'P0SPEC', roomName: 'Spectator Auth', mode: 'rollback', captureAllowed: false }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdBody = z.object({ roomId: z.string(), view: RoomViewSchema }).parse(await createRes.json());
+    assert.equal(createdBody.view.roomOwnerId, null);
+
+    const ctrl = harness.rooms.get('P0SPEC')!;
+    const p1Join = await ctrl.handleWsMessage(
+      'c1',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'secret-host-pid',
+        name: 'Host',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      },
+      clock.ms,
+    );
+    assert.equal(p1Join.ok, true);
+
+    const specJoin = await ctrl.handleWsMessage(
+      'c-spec',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'secret-spec-pid',
+        name: 'Watcher',
+        role: 'spectator',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      },
+      clock.ms,
+    );
+    assert.equal(specJoin.ok, true);
+    const specReply = ServerWsMessageSchema.parse(specJoin.reply);
+    assert.equal(specReply.type, 'joined');
+    const spectatorToken = specReply.spectatorToken;
+    assert.ok(typeof spectatorToken === 'string' && spectatorToken.length > 20);
+    // Broadcasts must never carry spectatorToken.
+    for (const b of specJoin.broadcasts) {
+      assert.equal(JSON.stringify(b).includes(spectatorToken), false);
+    }
+
+    // Player release-slot into spectator also issues a unicast spectatorToken.
+    const p2Join = await ctrl.handleWsMessage(
+      'c2',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'secret-guest-pid',
+        name: 'Guest',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      },
+      clock.ms,
+    );
+    assert.equal(p2Join.ok, true);
+    const rel = await ctrl.handleWsMessage('c2', { type: 'release-slot' }, clock.ms);
+    assert.equal(rel.ok, true);
+    const relReply = ServerWsMessageSchema.parse(rel.reply);
+    assert.equal(relReply.type, 'room-view');
+    assert.ok(typeof relReply.spectatorToken === 'string' && relReply.spectatorToken.length > 20);
+    for (const b of rel.broadcasts) {
+      assert.equal(JSON.stringify(b).includes(relReply.spectatorToken), false);
+    }
+
+    // 1. Raw unauthenticated spectatorPid -> 401
+    const unauthSpec = await app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'P0SPEC', spectatorPid: 'secret-spec-pid', preferredProvider: 'livekit' }),
+    });
+    assert.equal(unauthSpec.status, 401);
+
+    // 2. Tampered / expired / wrong-room / wrong-purpose tokens -> 401/403
+    const tampered = `${spectatorToken.slice(0, -4)}AAAA`;
+    assert.equal(
+      (
+        await app.request('https://worker.test/api/v2/sfu/credentials', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ roomId: 'P0SPEC', spectatorToken: tampered }),
+        })
+      ).status,
+      401,
+    );
+    const expiredTok = await issueSpectatorSfuToken(
+      {
+        kind: 'spectator-sfu',
+        roomId: 'P0SPEC',
+        pid: 'secret-spec-pid',
+        attemptId: 0,
+        exp: Math.floor(clock.ms / 1000) - 5,
+      },
+      SIGN_SECRET,
+    );
+    assert.equal(
+      (
+        await app.request('https://worker.test/api/v2/sfu/credentials', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ roomId: 'P0SPEC', spectatorToken: expiredTok }),
+        })
+      ).status,
+      401,
+    );
+    const wrongRoomTok = await issueSpectatorSfuToken(
+      {
+        kind: 'spectator-sfu',
+        roomId: 'OTHER1',
+        pid: 'secret-spec-pid',
+        attemptId: 0,
+        exp: Math.floor(clock.ms / 1000) + 300,
+      },
+      SIGN_SECRET,
+    );
+    assert.equal(
+      (
+        await app.request('https://worker.test/api/v2/sfu/credentials', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ roomId: 'P0SPEC', spectatorToken: wrongRoomTok }),
+        })
+      ).status,
+      403,
+    );
+    const wrongPurposeTok = await issueUploadToken(
+      {
+        kind: 'upload',
+        roomId: 'P0SPEC',
+        matchId: 'P0SPEC-0',
+        attemptId: 0,
+        slot: 0,
+        artifactKind: 'diagnostics',
+        idempotencyKey: 'wrong-purpose-1234',
+        maxBytes: 1024,
+        exp: Math.floor(clock.ms / 1000) + 300,
+      },
+      SIGN_SECRET,
+    );
+    assert.equal(
+      (
+        await app.request('https://worker.test/api/v2/sfu/credentials', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ roomId: 'P0SPEC', spectatorToken: wrongPurposeTok }),
+        })
+      ).status,
+      401,
+    );
+
+    // 3. Valid signed spectatorToken succeeds -> 200
+    const okSpec = await app.request('https://worker.test/api/v2/sfu/credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId: 'P0SPEC', spectatorToken, preferredProvider: 'livekit' }),
+    });
+    assert.equal(okSpec.status, 200);
+
+    // 4. GET /api/v2/rooms/:roomId scrubs roomOwnerId, seats[].pid, and spectators[].pid
+    const pubRes = await app.request('https://worker.test/api/v2/rooms/P0SPEC');
+    assert.equal(pubRes.status, 200);
+    const pubView = RoomViewSchema.parse(await pubRes.json());
+    assert.equal(pubView.roomOwnerId, null);
+    assert.equal(pubView.seats[0]?.pid, 'seat-0');
+    assert.equal(pubView.seats[1]?.pid, null);
+    assert.deepEqual(
+      pubView.spectators?.map((s) => s.pid),
+      ['spec-0', 'spec-1'],
+    );
+    const pubText = JSON.stringify(pubView);
+    assert.equal(pubText.includes('secret-host-pid'), false);
+    assert.equal(pubText.includes('secret-spec-pid'), false);
+    assert.equal(pubText.includes('secret-guest-pid'), false);
+
+    // Direct redactPublicRoomView sanity
+    const unredacted = (await ctrl.getView(clock.ms))!;
+    const scrubbed = redactPublicRoomView(unredacted);
+    assert.equal(scrubbed.roomOwnerId, null);
+    assert.equal(scrubbed.seats[0]?.pid, 'seat-0');
+  });
+
+  it('hashes room passwords with PBKDF2-SHA256, persists across DO SQLite wake, and enforces WS join password', async () => {
+    assert.equal(ROOM_PASSWORD_PBKDF2_ITERATIONS, 60_000);
+    const digest = await hashRoomPassword('hunter2');
+    assert.equal(digest.hashHex.length, 64);
+    assert.equal(digest.saltHex.length, 32);
+    assert.equal(await verifyRoomPassword('hunter2', digest.hashHex, digest.saltHex), true);
+    assert.equal(await verifyRoomPassword('wrong-pw', digest.hashHex, digest.saltHex), false);
+    assert.equal(await verifyRoomPassword('hunter2', '', digest.saltHex), false);
+    assert.equal(await verifyRoomPassword('hunter2', 'zz'.repeat(32), digest.saltHex), false);
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      const sql = wrapSqlite(db);
+      let nowMs = 1_750_000_000_000;
+      const ctrl1 = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql, nowMs: () => nowMs });
+      await ctrl1.allocateRoom({
+        roomId: 'PW0001',
+        roomName: 'Private Match',
+        mode: 'rollback',
+        listed: true,
+        hasPassword: true,
+        captureAllowed: false,
+        passwordHash: digest.hashHex,
+        passwordSalt: digest.saltHex,
+        nowMs,
+      });
+
+      const stored = sql.exec('SELECT password_hash, password_salt FROM room_password_meta WHERE id = 1').toArray();
+      assert.equal(stored[0]?.password_hash, digest.hashHex);
+      assert.equal(stored[0]?.password_salt, digest.saltHex);
+      assert.equal(JSON.stringify(stored).includes('hunter2'), false);
+
+      // Missing password fails closed
+      const missingPw = await ctrl1.handleWsMessage(
+        'c1',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p1',
+          name: 'Alice',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+        },
+        nowMs,
+      );
+      assert.equal(missingPw.ok, false);
+
+      // Wrong password fails closed
+      const wrongPw = await ctrl1.handleWsMessage(
+        'c1',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p1',
+          name: 'Alice',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+          password: 'not-the-password',
+        },
+        nowMs,
+      );
+      assert.equal(wrongPw.ok, false);
+
+      // Correct password succeeds
+      const okPw = await ctrl1.handleWsMessage(
+        'c1',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p1',
+          name: 'Alice',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+          password: 'hunter2',
+        },
+        nowMs,
+      );
+      assert.equal(okPw.ok, true);
+      const p1Tok = String(okPw.reply.reconnectToken);
+
+      // Cold DO wake preserves password verification from SQLite & allows reconnectToken without password
+      nowMs += 500;
+      const ctrl2 = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql, nowMs: () => nowMs });
+      ctrl2.ensureInitialized();
+      const wakeWrongPw = await ctrl2.handleWsMessage(
+        'c2',
+        ClientWsMessageSchema.parse({
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p2',
+          name: 'Bob',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+          password: 'wrong',
+        }),
+        nowMs,
+      );
+      assert.equal(wakeWrongPw.ok, false);
+
+      const wakeRightPw = await ctrl2.handleWsMessage(
+        'c2',
+        ClientWsMessageSchema.parse({
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p2',
+          name: 'Bob',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+          password: 'hunter2',
+        }),
+        nowMs,
+      );
+      assert.equal(wakeRightPw.ok, true);
+
+      // Valid reconnectToken bypasses password requirement on reclaim
+      await ctrl2.handleSocketClose('c1', nowMs + 100);
+      const wakeReclaim = await ctrl2.handleWsMessage(
+        'c1-re',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'p1',
+          name: 'Alice',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+          reconnectToken: p1Tok,
+        },
+        nowMs + 200,
+      );
+      assert.equal(wakeReclaim.ok, true);
+
+      // Fail closed when hasPassword=true but stored password_hash is missing
+      const ctrlBroken = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, nowMs: () => nowMs });
+      await ctrlBroken.allocateRoom({
+        roomId: 'PWBRKN',
+        roomName: 'Broken Password',
+        mode: 'rollback',
+        listed: false,
+        hasPassword: true,
+        captureAllowed: false,
+        nowMs,
+      });
+      const failClosed = await ctrlBroken.handleWsMessage(
+        'c-x',
+        {
+          type: 'join',
+          wireVersion: WIRE_VERSION,
+          pid: 'px',
+          name: 'X',
+          role: 'player',
+          sfuOnlyPreferred: false,
+          capabilities: [],
+          password: 'anything',
+        },
+        nowMs,
+      );
+      assert.equal(failClosed.ok, false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enforces guest ROM matching and validateStartAttempt prerequisites across modes', () => {
+    const rb = new RoomDomain({
+      roomId: 'ROMRB1',
+      mode: 'rollback',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: 1000,
+    });
+    assert.equal(rb.joinPlayer('p1', 'Host', 'c1', false, 1000).ok, true);
+    assert.equal(rb.joinPlayer('p2', 'Guest', 'c2', false, 1000).ok, true);
+
+    // Host not ROM-ready -> startAttempt rejects
+    assert.equal(rb.startAttempt('p1', 'rollback', 2, SHA_A, null, 1100).ok, false);
+    assert.equal(rb.setRomReady('p1', true, { sha256: SHA_A }, 1200).ok, true);
+
+    // Guest mismatched ROM -> ROM_MISMATCH and romReady stays false
+    const mismatch = rb.setRomReady('p2', true, { sha256: SHA_B }, 1300);
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.code, 'ROM_MISMATCH');
+    assert.equal(rb.seats[1]?.romReady, false);
+
+    // Rollback without romSharing rejects when guest not ROM-ready
+    assert.equal(rb.startAttempt('p1', 'rollback', 2, SHA_A, null, 1400).ok, false);
+
+    // Guest matching ROM allows startAttempt
+    assert.equal(rb.setRomReady('p2', true, { sha256: SHA_A }, 1500).ok, true);
+    assert.equal(rb.startAttempt('p1', 'rollback', 2, SHA_A, null, 1600).ok, true);
+
+    // Double start while playing rejects without endAttempt
+    assert.equal(rb.startAttempt('p1', 'rollback', 2, SHA_A, null, 1700).ok, false);
+
+    // Closed room rejects startAttempt
+    assert.equal(rb.endAttempt('p1', 1, 1800).ok, true);
+    rb.state = 'closed';
+    assert.equal(rb.startAttempt('p1', 'rollback', 2, SHA_A, null, 1900).ok, false);
+
+    // Streaming mode & romSharing=true allow start when host is ready even if guest has no ROM
+    const strm = new RoomDomain({
+      roomId: 'ROMSTR',
+      mode: 'streaming',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: 1000,
+    });
+    strm.joinPlayer('p1', 'Host', 'c1', false, 1000);
+    strm.joinPlayer('p2', 'Guest', 'c2', false, 1000);
+    assert.equal(strm.startAttempt('p1', 'streaming', 2, SHA_A, null, 1100).ok, false);
+    strm.setRomReady('p1', true, { sha256: SHA_A }, 1200);
+    assert.equal(strm.startAttempt('p1', 'streaming', 2, SHA_A, null, 1300).ok, true);
+
+    const shared = new RoomDomain({
+      roomId: 'ROMSHR',
+      mode: 'rollback',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: 1000,
+    });
+    shared.joinPlayer('p1', 'Host', 'c1', false, 1000);
+    shared.joinPlayer('p2', 'Guest', 'c2', false, 1000);
+    shared.updateRoomSettings('p1', { romSharing: true }, 1050);
+    shared.setRomReady('p1', true, { sha256: SHA_A }, 1100);
+    assert.equal(shared.startAttempt('p1', 'rollback', 2, SHA_A, null, 1200).ok, true);
+  });
+
+  it('normalizes IPv4/IPv6 client IPs, enforces all 4 route limiters, room cap 503, and PER_IP_SPECTATOR_CAP', async () => {
+    assert.equal(normalizeClientIp('::ffff:203.0.113.7'), '203.0.113.7');
+    assert.equal(normalizeClientIp('2001:db8:abcd:12::1'), '2001:0db8:abcd:0012::/64');
+    assert.equal(normalizeClientIp('2001:db8:abcd:12:ff00::99'), '2001:0db8:abcd:0012::/64');
+
+    const spoofHeaders = new Headers({ 'x-forwarded-for': '1.2.3.4, 5.6.7.8' });
+    assert.equal(extractClientIp(spoofHeaders, true), 'unknown');
+    assert.equal(extractClientIp(spoofHeaders, false), '1.2.3.4');
+    assert.equal(
+      extractClientIp(new Headers({ 'cf-connecting-ip': '::ffff:198.51.100.4', 'x-forwarded-for': '1.2.3.4' }), true),
+      '198.51.100.4',
+    );
+
+    // Per-IP spectator cap across IPv6 /64 siblings + distinct IP allow + same-PID reclaim
+    const dom = new RoomDomain({
+      roomId: 'CAP001',
+      mode: 'streaming',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      nowMs: 1000,
+    });
+    assert.equal(PER_IP_SPECTATOR_CAP, 3);
+    assert.ok(MAX_SPECTATORS >= 16);
+    assert.equal(dom.joinSpectator('s1', 'c1', 1000, 'S1', normalizeClientIp('2001:db8:1:2::1')).ok, true);
+    assert.equal(dom.joinSpectator('s2', 'c2', 1000, 'S2', normalizeClientIp('2001:db8:1:2::2')).ok, true);
+    assert.equal(dom.joinSpectator('s3', 'c3', 1000, 'S3', normalizeClientIp('2001:db8:1:2::3')).ok, true);
+    assert.equal(dom.joinSpectator('s4', 'c4', 1000, 'S4', normalizeClientIp('2001:db8:1:2::4')).ok, false);
+    assert.equal(dom.joinSpectator('s1', 'c1b', 1100, 'S1', normalizeClientIp('2001:db8:1:2::5')).ok, true);
+    assert.equal(dom.joinSpectator('s4', 'c4b', 1100, 'S4', normalizeClientIp('198.51.100.88')).ok, true);
+
+    // 4 new route limiters return 429 + Retry-After
+    const { app } = makeTestApp();
+    // 1. publicRead (/list): 60/min
+    for (let i = 0; i < PUBLIC_READ_MAX_PER_MINUTE; i += 1) {
+      assert.equal(
+        (await app.request('https://worker.test/list', { headers: { 'cf-connecting-ip': '10.1.1.1' } })).status,
+        200,
+      );
+    }
+    const pubOver = await app.request('https://worker.test/list', { headers: { 'cf-connecting-ip': '10.1.1.1' } });
+    assert.equal(pubOver.status, 429);
+    assert.ok(Number(pubOver.headers.get('retry-after')) >= 1);
+
+    // 2. roomCreate (POST /api/v2/rooms): 10/min
+    for (let i = 0; i < ROOM_CREATE_MAX_PER_MINUTE; i += 1) {
+      const r = await app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.2.2.2' },
+        body: JSON.stringify({ roomName: `R${i}`, mode: 'rollback' }),
+      });
+      assert.equal(r.status, 201);
+    }
+    const createOver = await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.2.2.2' },
+      body: JSON.stringify({ roomName: 'Over', mode: 'rollback' }),
+    });
+    assert.equal(createOver.status, 429);
+    assert.ok(Number(createOver.headers.get('retry-after')) >= 1);
+
+    // 3. roomLookupMiss (GET /api/v2/rooms/:id missing): 5/min
+    for (let i = 0; i < ROOM_LOOKUP_MISS_MAX_PER_MINUTE; i += 1) {
+      assert.equal(
+        (
+          await app.request(`https://worker.test/api/v2/rooms/MISS0${i}`, {
+            headers: { 'cf-connecting-ip': '10.3.3.3' },
+          })
+        ).status,
+        404,
+      );
+    }
+    const missOver = await app.request('https://worker.test/api/v2/rooms/MISS99', {
+      headers: { 'cf-connecting-ip': '10.3.3.3' },
+    });
+    assert.equal(missOver.status, 429);
+    assert.ok(Number(missOver.headers.get('retry-after')) >= 1);
+
+    // 4. wsUpgrade (GET /api/v2/rooms/:id/ws): 30/min
+    for (let i = 0; i < WS_UPGRADE_MAX_PER_MINUTE; i += 1) {
+      const wsRes = await app.request('https://worker.test/api/v2/rooms/P0SPEC/ws', {
+        headers: { 'cf-connecting-ip': '10.4.4.4', origin: 'https://play.example.test' },
+      });
+      assert.equal(wsRes.status, 426);
+    }
+    const wsOver = await app.request('https://worker.test/api/v2/rooms/P0SPEC/ws', {
+      headers: { 'cf-connecting-ip': '10.4.4.4', origin: 'https://play.example.test' },
+    });
+    assert.equal(wsOver.status, 429);
+    assert.ok(Number(wsOver.headers.get('retry-after')) >= 1);
+
+    // 5. MAX_ROOMS capacity guard returns 503
+    assert.equal(MAX_ROOMS, 500);
+    const capped = makeTestApp({ maxRooms: 2 });
+    for (const rid of ['CAPRM1', 'CAPRM2']) {
+      const r = await capped.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': `10.5.5.${rid.slice(-1)}` },
+        body: JSON.stringify({ roomId: rid, roomName: rid, mode: 'rollback' }),
+      });
+      assert.equal(r.status, 201);
+      // Host must join so LobbyDO lists active room in listAdminRooms()
+      await capped.harness.rooms.get(rid)!.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Host',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+    }
+    const atCap = await capped.app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '10.5.5.99' },
+      body: JSON.stringify({ roomId: 'CAPRM3', roomName: 'Overflow', mode: 'rollback' }),
+    });
+    assert.equal(atCap.status, 503);
+  });
+});

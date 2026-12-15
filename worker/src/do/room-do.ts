@@ -86,6 +86,8 @@ export class RoomDOController {
   private room: RoomDomain | null = null;
   private roomName = '';
   private gameTitle = '';
+  private passwordHash: string | null = null;
+  private passwordSalt: string | null = null;
   private migrated = false;
   private hydrated = false;
   private lastLobbyPublishMs = 0;
@@ -126,6 +128,8 @@ export class RoomDOController {
     this.room = loaded.room;
     this.roomName = loaded.roomName;
     this.gameTitle = loaded.gameTitle;
+    this.passwordHash = loaded.passwordHash;
+    this.passwordSalt = loaded.passwordSalt;
     this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
     this.sfuSessions = loaded.sfuSessions;
     this.sfuSessionMids = loaded.sfuSessionMids;
@@ -178,6 +182,8 @@ export class RoomDOController {
     this.room = domain;
     this.roomName = sanitizeUserText(input.roomName, 64) || input.roomId;
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
+    this.passwordHash = input.passwordHash ?? null;
+    this.passwordSalt = input.passwordSalt ?? null;
     this.attachments.clear();
     this.playerProfiles.clear();
     this.activeSealBroadcasted.clear();
@@ -231,7 +237,8 @@ export class RoomDOController {
     );
     if (!res.ok || !res.changed || input.slot < 0) return res;
     this.room.roomVersion += 1;
-    if (this.sql) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
+    if (this.sql)
+      persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle, this.passwordHash, this.passwordSalt);
     this.onBroadcast?.({ type: 'room-view', view: this.viewOf(this.room) });
     return res;
   }
@@ -255,6 +262,7 @@ export class RoomDOController {
     connectionId: string,
     rawMessage: string | ClientWsMessage,
     nowMs: number = this.nowMsFn(),
+    clientIp?: string,
   ): Promise<RoomWsOutcome> {
     this.ensureInitialized();
     if (!this.room) return this.err('ROOM_NOT_FOUND', 'Room not initialized', []);
@@ -268,7 +276,10 @@ export class RoomDOController {
     const msg = parsed.data;
     const room = this.room;
 
-    const att = this.attachments.get(connectionId);
+    let att = this.attachments.get(connectionId);
+    if (!att && clientIp) {
+      att = { connectionId, pid: '', role: 'player', slot: null, seatGeneration: 0, joined: false, clientIp };
+    }
     if (msg.type === 'join') {
       return handleJoinWsMessage(this.buildLobbyCtx(room, connectionId, att, nowMs, wakeBroadcasts), msg);
     }
@@ -351,6 +362,8 @@ export class RoomDOController {
       wakeBroadcasts,
       tokenSigningSecret: this.tokenSigningSecret,
       reconnectTokenTtlSec: this.reconnectTokenTtlSec,
+      passwordHash: this.passwordHash,
+      passwordSalt: this.passwordSalt,
       viewOf: (r) => this.viewOf(r),
       setAttachment: (next) => this.attachments.set(connectionId, next),
       setGameTitle: (title) => {
@@ -445,7 +458,8 @@ export class RoomDOController {
   }
 
   private async commitAndPublish(nowMs: number, forceRepublish: boolean): Promise<void> {
-    if (this.sql && this.room) persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle);
+    if (this.sql && this.room)
+      persistRoomState(this.sql, this.room, nowMs, this.roomName, this.gameTitle, this.passwordHash, this.passwordSalt);
     await this.pushToLobby(nowMs, forceRepublish);
     await this.scheduleNextDeadlineAlarm(nowMs);
   }

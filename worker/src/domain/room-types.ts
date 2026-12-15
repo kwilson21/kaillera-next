@@ -22,6 +22,13 @@ export interface SeatRecord {
   trainingConsent?: TrainingConsentStatus | undefined;
 }
 
+export interface SpectatorRecord {
+  readonly pid: string;
+  name: string | null;
+  connectionId: string;
+  clientIp?: string | undefined;
+}
+
 export interface ResultSettlement {
   readonly attemptId: number;
   readonly status: 'pending' | 'settled' | 'unconfirmed-conflict';

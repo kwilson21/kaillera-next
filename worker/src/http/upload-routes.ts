@@ -1,5 +1,5 @@
 import type { Context, Hono } from 'hono';
-import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import { issueUploadToken, verifyReconnectToken, verifyUploadToken, type UploadClaims } from '../auth/tokens.ts';
 import { evaluateKrecUpload, sessionSaveObjectKey, type EvaluateKrecUploadOptions } from '../r2/lifecycles.ts';
 import { UploadTokenBodySchema, type IssuedUploadRecord } from './api-schemas.ts';
@@ -13,11 +13,6 @@ const SESSION_SAVE_MAX_BYTES = 512 * 1024;
 const UPLOAD_READ_DEADLINE_MS = 15_000;
 const MAX_IDEMPOTENCY_ENTRIES = 4096;
 const ZERO_SHA = '0'.repeat(64);
-
-function uploadClientIp(c: Context): string {
-  const raw = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
-  return sanitizeUserText(raw, 128) || 'unknown';
-}
 
 async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
@@ -123,7 +118,7 @@ export async function handleArtifactUpload(
   pathKeyParam: string | null,
 ): Promise<Response> {
   const uploadLimiter = deps.uploadLimiter ?? getIsolateUploadLimiter();
-  if (!uploadLimiter.allow(uploadClientIp(c), nowMs())) {
+  if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd), nowMs())) {
     return c.json({ error: 'Upload rate-limited' }, 429);
   }
   const rawToken = extractBearerToken(c.req.header('authorization'));
@@ -256,7 +251,7 @@ export function registerUploadRoutes({
   const uploadLimiter = deps.uploadLimiter ?? getIsolateUploadLimiter();
   app.post('/api/v2/uploads/token', async (c) => {
     const now = nowMs();
-    if (!uploadLimiter.allow(uploadClientIp(c), now)) {
+    if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd), now)) {
       return c.json({ error: 'Upload token rate-limited' }, 429);
     }
     const parsed = await parseStrictJson(c.req.raw, UploadTokenBodySchema);

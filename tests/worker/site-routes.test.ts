@@ -24,7 +24,13 @@ import {
   type FeedbackSubmission,
   type VersionInfo,
 } from '../../worker/src/http/site-routes.ts';
-import { FEEDBACK_MAX_PER_HOUR, ROOM_LOOKUP_MAX_PER_MINUTE } from '../../worker/src/http/rate-limit.ts';
+import { RoomDOController, type DurableObjectNamespaceLike } from '../../worker/src/do/room-do.ts';
+import type { DurableObjectIdLike } from '../../worker/src/do/room-do-storage.ts';
+import {
+  FEEDBACK_MAX_PER_HOUR,
+  ROOM_LOOKUP_MAX_PER_MINUTE,
+  ROOM_LOOKUP_MISS_MAX_PER_MINUTE,
+} from '../../worker/src/http/rate-limit.ts';
 import workerEntry, {
   createWorkerApp,
   resetIsolateCachesForTest,
@@ -110,6 +116,10 @@ async function joinRoom(env: Env, roomId: string, roomName: string, pid: string,
 async function startMatch(env: Env, roomId: string, hostConnId: string): Promise<void> {
   const ctrl = env.harness.rooms.get(roomId);
   assert.ok(ctrl);
+  assert.equal(
+    (await ctrl.handleWsMessage(hostConnId, { type: 'rom-ready', ready: true, sha256: TEST_SHA }, env.clock.ms)).ok,
+    true,
+  );
   const out = await ctrl.handleWsMessage(
     hostConnId,
     { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: TEST_SHA, sessionSaveHash: null },
@@ -545,14 +555,61 @@ describe('Worker public site endpoints', () => {
       }
       assert.deepEqual(feedbackStatuses, [...Array(FEEDBACK_MAX_PER_HOUR).fill(201), 429]);
 
-      const lookupStatuses = new Set<number>();
-      for (let i = 0; i < ROOM_LOOKUP_MAX_PER_MINUTE; i += 1) {
+      const existingRoom = new RoomDOController({ tokenSigningSecret: SIGN_SECRET });
+      await existingRoom.allocateRoom({
+        roomId: 'EXISTR',
+        roomName: 'Existing',
+        mode: 'streaming',
+        listed: true,
+        hasPassword: false,
+        captureAllowed: false,
+        nowMs: Date.now(),
+      });
+      await existingRoom.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Host',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      });
+      const roomDoStub: DurableObjectNamespaceLike = {
+        idFromName: (name: string) => name,
+        get: (id: DurableObjectIdLike) => ({
+          fetch: (req: Request) =>
+            String(id) === 'EXISTR'
+              ? existingRoom.handleFetch(req)
+              : Promise.resolve(new Response('Not found', { status: 404 })),
+        }),
+      };
+      const wenvWithRoom: CloudflareWorkerEnv = { ...wenv, ROOM_DO: roomDoStub };
+
+      const missStatuses: number[] = [];
+      for (let i = 0; i < ROOM_LOOKUP_MISS_MAX_PER_MINUTE; i += 1) {
         const req = new Request('https://worker.test/room/NOROOM1', { headers });
-        lookupStatuses.add((await workerEntry.fetch(req, wenv)).status);
+        missStatuses.push((await workerEntry.fetch(req, wenvWithRoom)).status);
       }
-      assert.deepEqual([...lookupStatuses], [404]);
-      const over = await workerEntry.fetch(new Request('https://worker.test/room/NOROOM1', { headers }), wenv);
-      assert.equal(over.status, 429);
+      assert.deepEqual(missStatuses, Array(ROOM_LOOKUP_MISS_MAX_PER_MINUTE).fill(404));
+      const missOver = await workerEntry.fetch(
+        new Request('https://worker.test/room/NOROOM1', { headers }),
+        wenvWithRoom,
+      );
+      assert.equal(missOver.status, 429);
+      assert.ok(Number(missOver.headers.get('retry-after')) >= 1);
+
+      const hitHeaders = { ...headers, 'cf-connecting-ip': '10.9.9.9' };
+      const hitStatuses = new Set<number>();
+      for (let i = 0; i < ROOM_LOOKUP_MAX_PER_MINUTE; i += 1) {
+        const req = new Request('https://worker.test/room/EXISTR', { headers: hitHeaders });
+        hitStatuses.add((await workerEntry.fetch(req, wenvWithRoom)).status);
+      }
+      assert.deepEqual([...hitStatuses], [200]);
+      const hitOver = await workerEntry.fetch(
+        new Request('https://worker.test/room/EXISTR', { headers: hitHeaders }),
+        wenvWithRoom,
+      );
+      assert.equal(hitOver.status, 429);
     } finally {
       resetIsolateCachesForTest();
     }

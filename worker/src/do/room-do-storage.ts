@@ -54,6 +54,8 @@ export interface AllocateRoomInput {
   readonly hasPassword: boolean;
   readonly captureAllowed: boolean;
   readonly sfuProvider?: SfuProvider | undefined;
+  readonly passwordHash?: string | null | undefined;
+  readonly passwordSalt?: string | null | undefined;
   readonly nowMs?: number;
 }
 
@@ -157,6 +159,16 @@ export const AllocateRoomRequestSchema = z
     hasPassword: z.boolean(),
     captureAllowed: z.boolean(),
     sfuProvider: SfuProviderSchema.optional(),
+    passwordHash: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .nullable()
+      .optional(),
+    passwordSalt: z
+      .string()
+      .regex(/^[0-9a-f]{32}$/)
+      .nullable()
+      .optional(),
   })
   .strict();
 
@@ -355,6 +367,7 @@ export interface RoomSocketAttachment {
   readonly deviceType?: DeviceType | undefined;
   readonly inputType?: InputType | undefined;
   readonly trainingConsent?: TrainingConsentStatus | undefined;
+  readonly clientIp?: string | undefined;
 }
 
 export interface WorkerWebSocketLike {
