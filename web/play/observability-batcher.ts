@@ -61,6 +61,7 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
   const logQueue: QueuedLog[] = [];
   const eventQueue: ClientEventInput[] = [];
   const desyncQueue: DesyncEventInput[] = [];
+  let inFlightKeepaliveBytes = 0;
   const inFlightKeepaliveDesyncs = new Set<DesyncEventInput>();
   const inFlightKeepaliveEvents = new Set<ClientEventInput>();
 
@@ -148,18 +149,26 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       const item = desyncQueue[0]!;
       const body: DesyncEventPayload = { roomId: opts.roomId, ...item };
       const bodyStr = JSON.stringify(body);
-      const useKeepalive = byteLen(bodyStr) <= MAX_NORMAL_KEEPALIVE_BYTES;
-      if (useKeepalive) inFlightKeepaliveDesyncs.add(item);
+      const bytes = byteLen(bodyStr);
+      const useKeepalive =
+        bytes <= MAX_NORMAL_KEEPALIVE_BYTES && inFlightKeepaliveBytes + bytes <= MAX_NORMAL_KEEPALIVE_BYTES;
+      if (useKeepalive) {
+        inFlightKeepaliveBytes += bytes;
+        inFlightKeepaliveDesyncs.add(item);
+      }
       let ok = false;
       try {
         ok = await postJsonWithAuth('/api/v2/observability/desync-events', token, bodyStr, useKeepalive);
       } finally {
-        if (useKeepalive) inFlightKeepaliveDesyncs.delete(item);
+        if (useKeepalive) {
+          inFlightKeepaliveBytes = Math.max(0, inFlightKeepaliveBytes - bytes);
+          inFlightKeepaliveDesyncs.delete(item);
+        }
       }
       if (!ok) break;
       removeSent(desyncQueue, [item]);
       sent += 1;
-      bytesUsed += byteLen(bodyStr);
+      bytesUsed += bytes;
     }
 
     while (eventQueue.length > 0 && !disposed) {
@@ -167,8 +176,11 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
       if (normUserAgent) body.userAgent = normUserAgent;
       const bodyStr = JSON.stringify(body);
-      const useKeepalive = byteLen(bodyStr) <= MAX_NORMAL_KEEPALIVE_BYTES;
+      const bytes = byteLen(bodyStr);
+      const useKeepalive =
+        bytes <= MAX_NORMAL_KEEPALIVE_BYTES && inFlightKeepaliveBytes + bytes <= MAX_NORMAL_KEEPALIVE_BYTES;
       if (useKeepalive) {
+        inFlightKeepaliveBytes += bytes;
         for (const ev of batch) inFlightKeepaliveEvents.add(ev);
       }
       let ok = false;
@@ -176,13 +188,14 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         ok = await postJsonWithAuth('/api/v2/observability/client-events', token, bodyStr, useKeepalive);
       } finally {
         if (useKeepalive) {
+          inFlightKeepaliveBytes = Math.max(0, inFlightKeepaliveBytes - bytes);
           for (const ev of batch) inFlightKeepaliveEvents.delete(ev);
         }
       }
       if (!ok) break;
       removeSent(eventQueue, batch);
       sent += 1;
-      bytesUsed += byteLen(bodyStr);
+      bytesUsed += bytes;
     }
 
     let sentEndedByForCurrent = false;
@@ -248,6 +261,7 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
     remaining: number,
   ): PagehideDispatchResult => {
     const fetchJson = JSON.stringify(payload);
+    const fetchBytes = byteLen(fetchJson);
     const beaconJson = JSON.stringify({ ...payload, reconnectToken: token });
     const beaconBytes = byteLen(beaconJson);
     if (beaconBytes > remaining) return { ok: false, bytes: 0, beaconed: 0 };
@@ -261,6 +275,14 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       }
     };
 
+    let released = false;
+    const releaseKeepalive = (): void => {
+      if (!released) {
+        released = true;
+        inFlightKeepaliveBytes = Math.max(0, inFlightKeepaliveBytes - fetchBytes);
+      }
+    };
+    inFlightKeepaliveBytes += fetchBytes;
     try {
       const p = opts.fetchImpl(url, {
         method: 'POST',
@@ -270,14 +292,17 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       });
       void p.then(
         (res) => {
+          releaseKeepalive();
           if (!res.ok && res.status >= 500) tryBeacon();
         },
         () => {
+          releaseKeepalive();
           tryBeacon();
         },
       );
       return { ok: true, bytes: beaconBytes, beaconed: 0 };
     } catch {
+      releaseKeepalive();
       const sentB = tryBeacon();
       return { ok: sentB, bytes: sentB ? beaconBytes : 0, beaconed: sentB ? 1 : 0 };
     }
@@ -287,7 +312,9 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
     if (disposed) return { sent: 0, bytesUsed: 0, usedBeacon: 0 };
     const token = opts.getReconnectToken();
     if (!token) return { sent: 0, bytesUsed: 0, usedBeacon: 0 };
-    let [remaining, sent, usedBeacon] = [budgetCap, 0, 0];
+    // Subtract active in-flight keepalive bytes so combined normal + pagehide payloads stay within the 64 KiB cap.
+    const effectiveCap = Math.max(0, budgetCap - inFlightKeepaliveBytes);
+    let [remaining, sent, usedBeacon] = [effectiveCap, 0, 0];
     const take = (url: string, body: ObsPayload): boolean => {
       const r = dispatchPagehideItem(url, token, body, remaining);
       if (!r.ok) return false;
@@ -357,7 +384,7 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         slice = slice.slice(Math.ceil(slice.length / 2));
       }
     }
-    return { sent, bytesUsed: budgetCap - remaining, usedBeacon };
+    return { sent, bytesUsed: effectiveCap - remaining, usedBeacon };
   };
 
   const intervalMs = opts.flushIntervalMs ?? OBSERVABILITY_FLUSH_INTERVAL_MS;

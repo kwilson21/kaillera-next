@@ -1168,5 +1168,46 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
     const capped = encodeBoundedTrainingGz(bigRec, trainHdr, 2048);
     assert.ok(capped.byteLength <= 2048, `Expected <= 2048 bytes, got ${capped.byteLength}`);
     assert.throws(() => encodeBoundedTrainingGz(bigRec, trainHdr, 64), /exceeds keepalive cap/);
+
+    // 5. flushOnPageHide subtracts in-flight keepalive bytes so combined browser keepalive usage <= budgetCap
+    const capReqs: Array<{ url: string; keepalive: boolean | undefined; bytes: number }> = [];
+    const capUnblockers: Array<() => void> = [];
+    const capBatcher = createObservabilityBatcher({
+      roomId: 'R-BUDGET',
+      flushIntervalMs: 0,
+      pagehideBudgetBytes: 14_000,
+      getReconnectToken: () => 'tok-cap',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const raw = typeof init?.body === 'string' ? init.body : '';
+        capReqs.push({ url, keepalive: init?.keepalive, bytes: Buffer.byteLength(raw) });
+        if (url.endsWith('/client-events')) {
+          await new Promise<void>((res) => {
+            capUnblockers.push(res);
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => capBatcher.dispose());
+    capBatcher.setSessionContext({ matchId: 'M-CAP', attemptId: 1, slot: 0, mode: 'rollback' });
+    capBatcher.enqueueClientEvent({ type: 'in-flight-keepalive', matchId: 'M-CAP', meta: { pad: 'k'.repeat(9_500) } });
+    const capFlush = capBatcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(capReqs.length, 1);
+    assert.equal(capReqs[0]?.keepalive, true);
+    const inflightBytes = capReqs[0]?.bytes ?? 0;
+    assert.ok(inflightBytes > 9_000 && inflightBytes <= 14_000);
+    for (let i = 0; i < 6; i += 1) capBatcher.enqueueLog(`log-${i}-${'z'.repeat(1_400)}`);
+    const exitReport = capBatcher.flushOnPageHide();
+    assert.ok(
+      exitReport.bytesUsed <= 14_000 - inflightBytes,
+      `Combined keepalive bytes exceeded cap: ${inflightBytes} + ${exitReport.bytesUsed}`,
+    );
+    const exitLogReqs = capReqs.filter((r) => r.url.endsWith('/session-logs'));
+    assert.equal(exitLogReqs.length, 1);
+    assert.ok((exitLogReqs[0]?.bytes ?? 0) <= 14_000 - inflightBytes);
+    for (const unlock of capUnblockers) unlock();
+    await capFlush;
   });
 });
