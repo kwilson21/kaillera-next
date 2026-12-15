@@ -10,6 +10,7 @@ import {
   type InputType,
   type RoomView,
   type SfuProvider,
+  type TrainingConsentStatus,
 } from '../../../shared/protocol/room-schemas.ts';
 import type { FinalizedSeal, ResultSettlement, RoomDomain } from '../domain/room-state.ts';
 import type { PortableSqlStorage } from './do-schema.ts';
@@ -138,6 +139,7 @@ export interface RoomDOControllerOptions {
   readonly reconnectTokenTtlSec?: number;
   readonly onBroadcast?: ((event: RoomBroadcastEvent) => void) | undefined;
   readonly onSfuSessionsEvicted?: ((sessions: readonly EvictedSfuSession[]) => void | Promise<void>) | undefined;
+  readonly romSharingAllowed?: boolean;
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
@@ -344,6 +346,7 @@ export interface RoomSocketAttachment {
   readonly sfuOnlyPreferred?: boolean | undefined;
   readonly deviceType?: DeviceType | undefined;
   readonly inputType?: InputType | undefined;
+  readonly trainingConsent?: TrainingConsentStatus | undefined;
 }
 
 export interface WorkerWebSocketLike {

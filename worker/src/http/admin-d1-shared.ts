@@ -1,5 +1,5 @@
-import type { R2BucketLike } from '../cron/cf-adapters.ts';
-import type { SqlValue } from '../do/do-schema.ts';
+import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
+import type { SqlRow, SqlValue } from '../do/do-schema.ts';
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -52,6 +52,22 @@ export interface AdminFeedbackEntry {
   readonly ip_hash: string | null;
   readonly received_at_ms: number | null;
   readonly created_at: string | null;
+}
+
+export interface AdminKrecArtifactRow {
+  readonly artifact_id: string;
+  readonly match_id: string;
+  readonly attempt_id: number;
+  readonly lifecycle: string;
+  readonly object_key: string;
+  readonly session_save_key: string | null;
+  readonly core_build_id: string;
+  readonly rom_sha256: string;
+  readonly size_bytes: number;
+  readonly cold_boot: boolean;
+  readonly all_players_consented: boolean;
+  readonly created_at: string | null;
+  readonly expires_at: string | null;
 }
 
 export const ADMIN_MAX_LIMIT = 200;
@@ -136,7 +152,7 @@ export function canonicalMode(raw: string | undefined): string {
   return raw === 'lockstep' ? 'classic' : raw;
 }
 
-const ALLOWED_R2_PREFIXES = ['matches/', 'diagnostics/', 'training/'] as const;
+const ALLOWED_R2_PREFIXES = ['matches/', 'diagnostics/', 'training/', 'shared/'] as const;
 
 export function isSafeR2Segment(segment: string): boolean {
   return segment.length > 0 && segment !== '.' && segment !== '..' && !/[/\\\0]/.test(segment);
@@ -172,5 +188,95 @@ export async function readR2GzipText(bucket: R2BucketLike, key: string): Promise
     return await new Response(stream).text();
   } catch {
     return new TextDecoder().decode(buf);
+  }
+}
+
+function mapKrecArtifactRow(row: SqlRow): AdminKrecArtifactRow {
+  return {
+    artifact_id: asString(row['artifact_id']),
+    match_id: asString(row['match_id']),
+    attempt_id: asInt(row['attempt_id']) ?? 0,
+    lifecycle: asString(row['lifecycle']),
+    object_key: asString(row['object_key']),
+    session_save_key: asNullableString(row['session_save_key']),
+    core_build_id: asString(row['core_build_id']),
+    rom_sha256: asString(row['rom_sha256']),
+    size_bytes: asInt(row['size_bytes']) ?? 0,
+    cold_boot: (asInt(row['cold_boot']) ?? 0) === 1,
+    all_players_consented: (asInt(row['all_players_consented']) ?? 0) === 1,
+    created_at: asNullableString(row['created_at']),
+    expires_at: asNullableString(row['expires_at']),
+  };
+}
+
+export async function queryKrecArtifacts(
+  db: D1DatabaseLike,
+  filter: { readonly matchId: string; readonly lifecycle: string; readonly paging: AdminPaging },
+  nowMs: number,
+): Promise<{ readonly total: number; readonly entries: readonly AdminKrecArtifactRow[] }> {
+  const cutoffSec = Math.floor(nowMs / 1000) - filter.paging.days * 86_400;
+  const clauses: string[] = ["datetime(created_at) > datetime(?, 'unixepoch')"];
+  const binds: SqlValue[] = [cutoffSec];
+  if (filter.matchId.length > 0) {
+    clauses.push('match_id = ?');
+    binds.push(filter.matchId);
+  }
+  if (filter.lifecycle === 'diagnostics' || filter.lifecycle === 'training' || filter.lifecycle === 'shared') {
+    clauses.push('lifecycle = ?');
+    binds.push(filter.lifecycle);
+  }
+  const whereSql = clauses.join(' AND ');
+  const cols =
+    'artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key, core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at';
+  try {
+    const countRes = await db
+      .prepare(`SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE ${whereSql}`)
+      .bind(...binds)
+      .all();
+    const total = asInt(countRes.results[0]?.['cnt']) ?? 0;
+    const { results } = await db
+      .prepare(
+        `SELECT ${cols} FROM krec_artifacts WHERE ${whereSql} ORDER BY created_at DESC, attempt_id DESC LIMIT ? OFFSET ?`,
+      )
+      .bind(...binds, filter.paging.limit, filter.paging.offset)
+      .all();
+    return { total, entries: results.map(mapKrecArtifactRow) };
+  } catch {
+    return { total: 0, entries: [] };
+  }
+}
+
+export async function queryKrecArtifactsForMatch(
+  db: D1DatabaseLike,
+  matchId: string,
+): Promise<readonly AdminKrecArtifactRow[]> {
+  if (!matchId) return [];
+  const cols =
+    'artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key, core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at';
+  try {
+    const { results } = await db
+      .prepare(`SELECT ${cols} FROM krec_artifacts WHERE match_id = ? ORDER BY attempt_id ASC, created_at ASC LIMIT ?`)
+      .bind(matchId, ADMIN_MAX_LIMIT)
+      .all();
+    return results.map(mapKrecArtifactRow);
+  } catch {
+    return [];
+  }
+}
+
+export async function queryKrecArtifactById(
+  db: D1DatabaseLike,
+  artifactId: string,
+): Promise<AdminKrecArtifactRow | null> {
+  const cols =
+    'artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key, core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at';
+  try {
+    const { results } = await db
+      .prepare(`SELECT ${cols} FROM krec_artifacts WHERE artifact_id = ?`)
+      .bind(artifactId)
+      .all();
+    return results[0] ? mapKrecArtifactRow(results[0]) : null;
+  } catch {
+    return null;
   }
 }

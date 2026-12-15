@@ -14,6 +14,8 @@ import {
   asNullableString,
   escapeLikePattern,
   isSafeR2Segment,
+  queryKrecArtifactsForMatch,
+  type AdminKrecArtifactRow,
   type JsonObject,
   type JsonValue,
 } from './admin-d1-shared.ts';
@@ -84,14 +86,41 @@ export async function queryMatchesList(
   return { matches, count: matches.length };
 }
 
+function krecArtifactToJson(art: AdminKrecArtifactRow): JsonObject {
+  return {
+    artifact_id: art.artifact_id,
+    match_id: art.match_id,
+    attempt_id: art.attempt_id,
+    lifecycle: art.lifecycle,
+    object_key: art.object_key,
+    session_save_key: art.session_save_key,
+    core_build_id: art.core_build_id,
+    rom_sha256: art.rom_sha256,
+    size_bytes: art.size_bytes,
+    cold_boot: art.cold_boot,
+    all_players_consented: art.all_players_consented,
+    created_at: art.created_at,
+    expires_at: art.expires_at,
+  };
+}
+
 export async function queryMatchDetail(db: D1DatabaseLike, matchId: string): Promise<JsonObject | null> {
   const exact = await db.prepare('SELECT * FROM match_metrics WHERE match_id = ?').bind(matchId).all();
-  if (exact.results[0]) return rowToJsonObject(exact.results[0]);
-  const prefix = await db
-    .prepare("SELECT * FROM match_metrics WHERE match_id LIKE ? ESCAPE '\\' LIMIT 1")
-    .bind(`${escapeLikePattern(matchId)}%`)
-    .all();
-  return prefix.results[0] ? rowToJsonObject(prefix.results[0]) : null;
+  let row = exact.results[0];
+  if (!row) {
+    const prefix = await db
+      .prepare("SELECT * FROM match_metrics WHERE match_id LIKE ? ESCAPE '\\' LIMIT 1")
+      .bind(`${escapeLikePattern(matchId)}%`)
+      .all();
+    row = prefix.results[0];
+  }
+  if (!row) return null;
+  const resolvedMatchId = asNullableString(row['match_id']) ?? matchId;
+  const krecArtifacts = await queryKrecArtifactsForMatch(db, resolvedMatchId);
+  return {
+    ...rowToJsonObject(row),
+    krec_artifacts: krecArtifacts.map(krecArtifactToJson),
+  };
 }
 
 export async function queryScreenshotsList(db: D1DatabaseLike, matchId: string): Promise<readonly JsonObject[]> {

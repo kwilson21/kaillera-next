@@ -1,5 +1,5 @@
 import { MAX_PLAYERS } from '../../../shared/constants.ts';
-import type { GameMode, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
+import type { GameMode, SfuProvider, TrainingConsentStatus } from '../../../shared/protocol/room-schemas.ts';
 import { RoomDomain } from '../domain/room-state.ts';
 import type { SealCollection } from '../domain/seal-frame.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
@@ -44,6 +44,23 @@ function asSfuProvider(value: SqlValue | undefined): SfuProvider | null {
 function tableExists(sql: PortableSqlStorage, tableName: string): boolean {
   const rows = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).toArray();
   return rows.length > 0;
+}
+
+function parseSeatConsents(raw: SqlValue | undefined): Array<TrainingConsentStatus | undefined> {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: Array<TrainingConsentStatus | undefined> = [];
+    for (const item of parsed) {
+      out.push(
+        item === 'unknown' || item === 'consented' || item === 'declined' || item === 'withdrawn' ? item : undefined,
+      );
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function parseNullableSlotArray(raw: SqlValue | undefined): number[] | null {
@@ -182,6 +199,23 @@ export function persistRoomState(
       );
     }
   }
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS room_consent_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      attempt_contributor_withdrawn INTEGER NOT NULL DEFAULT 0,
+      seat_consents_json TEXT NOT NULL DEFAULT '[]'
+    )`,
+  );
+  sql.exec(
+    `INSERT INTO room_consent_meta (id, attempt_contributor_withdrawn, seat_consents_json)
+     VALUES (1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       attempt_contributor_withdrawn = excluded.attempt_contributor_withdrawn,
+       seat_consents_json = excluded.seat_consents_json`,
+    room.attemptContributorWithdrawn ? 1 : 0,
+    JSON.stringify(room.seats.map((s) => s.trainingConsent ?? null)),
+  );
 }
 
 export function persistSealReportRow(
@@ -350,6 +384,22 @@ export function loadPersistedRoomState(
         finalizedSealFrame: asNumber(row.finalized_seal_frame),
       };
       domain.activeSeals.set(departedSlot, collection);
+    }
+  }
+
+  if (tableExists(sql, 'room_consent_meta')) {
+    const consentRows = sql
+      .exec(`SELECT attempt_contributor_withdrawn, seat_consents_json FROM room_consent_meta WHERE id = 1`)
+      .toArray();
+    const cRow = consentRows[0];
+    if (cRow) {
+      domain.attemptContributorWithdrawn = asBool(cRow.attempt_contributor_withdrawn);
+      const seatConsents = parseSeatConsents(cRow.seat_consents_json);
+      for (let i = 0; i < MAX_PLAYERS; i += 1) {
+        const seat = domain.seats[i];
+        const consent = seatConsents[i];
+        if (seat && seat.pid !== null && consent !== undefined) seat.trainingConsent = consent;
+      }
     }
   }
 

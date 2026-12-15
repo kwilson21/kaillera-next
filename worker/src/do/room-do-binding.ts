@@ -19,6 +19,8 @@ export interface RoomDoEnv {
   readonly CF_REALTIME_ENDPOINT?: string;
   readonly CF_REALTIME_APP_ID?: string;
   readonly CF_REALTIME_API_TOKEN?: string;
+  readonly ENVIRONMENT?: string;
+  readonly ROM_SHARING_ENABLED?: string;
 }
 
 interface WebSocketPairLike {
@@ -92,9 +94,12 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
   return class RoomDO implements RoomDOInstance {
     private readonly state: RoomDurableObjectStateLike;
     private readonly controller: RoomDOControllerPort;
+    private readonly romSharingAllowed: boolean;
 
     constructor(state: RoomDurableObjectStateLike, env: RoomDoEnv) {
       this.state = state;
+      this.romSharingAllowed =
+        env.ENVIRONMENT === 'development' || env.ENVIRONMENT === 'test' || env.ROM_SHARING_ENABLED === 'true';
       const opts = buildRoomControllerOptions(env.TOKEN_SIGNING_SECRET ?? '', state.storage, env.LOBBY_DO);
       const sfuBroker =
         env.CF_REALTIME_APP_ID && env.CF_REALTIME_API_TOKEN
@@ -120,12 +125,19 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
       });
       void state.blockConcurrencyWhile(async () => {
         this.controller.ensureInitialized();
+        this.syncRomSharingPolicy();
         this.restoreHibernatedSockets();
       });
     }
 
+    private syncRomSharingPolicy(): void {
+      const domain = this.controller.getDomain();
+      if (domain) domain.romSharingAllowed = this.romSharingAllowed;
+    }
+
     async fetch(request: Request): Promise<Response> {
       this.controller.ensureInitialized();
+      this.syncRomSharingPolicy();
       const url = new URL(request.url);
       const upgrade = request.headers.get('Upgrade');
       if (upgrade && upgrade.toLowerCase() === 'websocket' && isRoomWebSocketPath(url.pathname)) {
@@ -157,7 +169,9 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
         this.controller.restoreSocketAttachment(initialAttachment);
         return createWebSocketUpgradeResponse(client);
       }
-      return this.controller.handleFetch(request);
+      const resp = await this.controller.handleFetch(request);
+      this.syncRomSharingPolicy();
+      return resp;
     }
 
     async alarm(): Promise<void> {
@@ -187,6 +201,7 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
         this.controller.restoreSocketAttachment(existing);
       }
       const connectionId = existing?.connectionId ?? crypto.randomUUID();
+      this.syncRomSharingPolicy();
       const outcome = await this.controller.handleWsMessage(connectionId, raw);
       ws.send(JSON.stringify(outcome.reply));
       const reqType = extractWsRequestType(raw);
@@ -197,7 +212,8 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
           reqType === 'release-slot' ||
           reqType === 'claim-slot' ||
           reqType === 'set-name' ||
-          reqType === 'set-input-type')
+          reqType === 'set-input-type' ||
+          reqType === 'set-training-consent')
       ) {
         const updated = this.controller.getAttachment(connectionId);
         if (updated) {

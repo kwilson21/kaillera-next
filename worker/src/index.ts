@@ -21,6 +21,7 @@ import {
 } from './http/api-schemas.ts';
 import { registerCfSfuProxyRoutes } from './http/cf-sfu-proxy.ts';
 import { buildResponseHeaders } from './http/headers.ts';
+import { registerObservabilityRoutes } from './http/observability-routes.ts';
 import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
 import { registerSiteRoutes } from './http/site-routes.ts';
 import { registerTrainingRoutes } from './http/training-routes.ts';
@@ -274,6 +275,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   });
 
   registerUploadRoutes({ app, deps, nowMs, uploadTokenTtlSec, uploadIdempotencyCache });
+  registerObservabilityRoutes(app, deps, nowMs);
 
   app.get('/api/v2/admin/rooms', async (c) => {
     const rawAuth = c.req.header('authorization') ?? null;

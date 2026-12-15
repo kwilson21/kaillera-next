@@ -1,5 +1,12 @@
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, MAX_DELAY } from '../../../shared/constants.ts';
-import type { DeviceType, GameMode, InputType, RoomView, SfuProvider } from '../../../shared/protocol/room-schemas.ts';
+import type {
+  DeviceType,
+  GameMode,
+  InputType,
+  RoomView,
+  SfuProvider,
+  TrainingConsentStatus,
+} from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { evaluateRoomDeadlines } from './deadlines.ts';
 import {
@@ -12,6 +19,7 @@ import {
   setPlayerName as setLobbyPlayerName,
   setRomReady as setLobbyRomReady,
   setSeatProfile as setLobbySeatProfile,
+  setTrainingConsent as setLobbyTrainingConsent,
   updateRoomSettings as updateLobbySettings,
   vacateLobbySeat,
   validateReconnectClaims as validateLobbyReconnectClaims,
@@ -64,6 +72,8 @@ export class RoomDomain {
   state: 'lobby' | 'playing' | 'closed' = 'lobby';
   sfuProvider: SfuProvider | null;
   attemptSlots: number[] | null = null;
+  attemptContributorWithdrawn = false;
+  romSharingAllowed: boolean;
   startedAtMs: number | null = null;
   lastActivityMs: number;
   ownerDisconnectedAtMs: number | null = null;
@@ -84,6 +94,7 @@ export class RoomDomain {
     this.captureAllowed = opts.captureAllowed;
     this.sfuProvider = opts.sfuProvider ?? null;
     this.lastActivityMs = opts.nowMs;
+    this.romSharingAllowed = opts.romSharingAllowed ?? true;
     this.mutantIgnoreConnectionId = opts.mutantIgnoreConnectionId ?? false;
     this.seats = createInitialSeats();
   }
@@ -140,6 +151,7 @@ export class RoomDomain {
     open.sealedAtFrame = null;
     open.deviceType = undefined;
     open.inputType = undefined;
+    open.trainingConsent = undefined;
 
     if (this.roomOwnerId === null) Object.assign(this, { roomOwnerId: pid, ownerDisconnectedAtMs: null });
     if (this.matchHostSlot === null) this.matchHostSlot = open.slot;
@@ -196,6 +208,10 @@ export class RoomDomain {
     nowMs: number,
   ): SeatProfileResult {
     return setLobbySeatProfile(this, pid, deviceType, inputType, nowMs);
+  }
+
+  setTrainingConsent(pid: string, consent: TrainingConsentStatus, nowMs: number): SeatProfileResult {
+    return setLobbyTrainingConsent(this, pid, consent, nowMs);
   }
 
   updateRoomSettings(requesterPid: string, patch: RoomSettingsPatch, nowMs?: number): LobbyOpResult {
@@ -307,6 +323,8 @@ export class RoomDomain {
     this.activeSeals.clear();
     this.resultVotes.clear();
     this.resultConflictLocked = false;
+    this.attemptContributorWithdrawn =
+      this.state === 'playing' && this.seats.some((s) => s.pid !== null && s.trainingConsent === 'withdrawn');
     for (const s of this.seats) s.sealedAtFrame = null;
     this.lastActivityMs = nowMs;
     this.roomVersion += 1;

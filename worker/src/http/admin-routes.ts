@@ -11,6 +11,8 @@ import {
   queryClientEventsForSession,
   queryFeedbackDetail,
   queryFeedbackList,
+  queryKrecArtifactById,
+  queryKrecArtifacts,
   querySessionLogClientEvents,
   querySessionLogSummary,
   querySessionLogs,
@@ -19,6 +21,7 @@ import { ArchiveUnreadableError, querySessionLogDetail, querySessionLogExport } 
 import {
   ADMIN_MAX_LIMIT,
   canonicalMode,
+  isAllowedR2Key,
   parseAdminPaging,
   parseBoundedIntParam,
   parsePositiveIdParam,
@@ -280,5 +283,44 @@ export function registerAdminRoutes(
     if (!matchId) return c.json({ error: 'match_id required' }, 400);
     const events = await queryDesyncEvents(db, matchId, c.req.query('compact') === 'true');
     return c.json({ match_id: matchId, events, count: events.length });
+  });
+
+  getAdmin('/krec-artifacts', async (c, db) => {
+    const params = new URL(c.req.url).searchParams;
+    const paging = parseAdminPaging(params);
+    if (!paging) return c.json({ error: 'Invalid pagination parameter' }, 400);
+    return c.json(
+      await queryKrecArtifacts(
+        db,
+        {
+          matchId: (params.get('match_id') ?? '').trim(),
+          lifecycle: (params.get('lifecycle') ?? '').trim(),
+          paging,
+        },
+        nowMs(),
+      ),
+    );
+  });
+
+  getAdmin('/krec-artifacts/:artifactId/download', async (c, db) => {
+    const artifactId = c.req.param('artifactId') ?? '';
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(artifactId)) return c.json({ error: 'Invalid artifactId' }, 400);
+    const artifact = await queryKrecArtifactById(db, artifactId);
+    if (!artifact) return c.json({ error: 'Artifact not found' }, 404);
+    if (!isAllowedR2Key(artifact.object_key)) return c.json({ error: 'Forbidden artifact key' }, 403);
+    if (!deps.krecBucket) return c.json({ error: 'R2 bucket not configured' }, 503);
+    const obj = await deps.krecBucket.get(artifact.object_key);
+    if (!obj?.arrayBuffer) return c.json({ error: 'Artifact object not found' }, 404);
+    const bytes = new Uint8Array(await obj.arrayBuffer());
+    const safeId = artifact.artifact_id.replace(/[^A-Za-z0-9._-]/g, '_');
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': `attachment; filename="${safeId}.krec.gz"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 }

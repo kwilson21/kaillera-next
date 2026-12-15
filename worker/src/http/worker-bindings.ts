@@ -32,12 +32,16 @@ import {
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
 import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import {
+  SlidingWindowLimiter,
   getIsolateFeedbackLimiter,
+  getIsolateObservabilityLimiter,
   getIsolateRoomLookupLimiter,
   getIsolateTrainingConsentLimiter,
-  resetSiteLimitersForTest,
+  getIsolateUploadLimiter,
+  resetIsolateRateLimitersForTest,
 } from './rate-limit.ts';
 import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
+import type { ObservabilityRouteDeps } from './observability-routes.ts';
 import type { OgPreviewRouteDeps } from './og-preview-routes.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import type { TrainingRouteDeps } from './training-routes.ts';
@@ -52,7 +56,7 @@ import {
 
 export { createInMemoryR2Bucket };
 
-export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPreviewRouteDeps {
+export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPreviewRouteDeps, ObservabilityRouteDeps {
   readonly tokenSigningSecret: string;
   readonly ipHashSalt: string;
   readonly adminKey: string;
@@ -66,6 +70,8 @@ export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPrevi
   readonly assetsFetcher?: (request: Request) => Promise<Response>;
   readonly nowMs?: () => number;
   readonly uploadTokenTtlSec?: number;
+  readonly uploadLimiter?: SlidingWindowLimiter;
+  readonly uploadReadDeadlineMs?: number;
   readonly adminMaxFailures?: number;
   readonly adminLockoutMs?: number;
   readonly adminGuard?: AdminAuthGuard;
@@ -158,7 +164,7 @@ export function resetIsolateCachesForTest(): void {
   isolateTurnBrokers.clear();
   isolateSfuBrokers.clear();
   isolateSfuCredentialLimiter.reset();
-  resetSiteLimitersForTest();
+  resetIsolateRateLimitersForTest();
 }
 
 function getOrCreateIsolateTurnBroker(
@@ -469,6 +475,8 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
     feedbackLimiter: getIsolateFeedbackLimiter(),
     roomLookupLimiter: getIsolateRoomLookupLimiter(),
     trainingConsentLimiter: getIsolateTrainingConsentLimiter(),
+    uploadLimiter: getIsolateUploadLimiter(),
+    observabilityLimiter: getIsolateObservabilityLimiter(),
     inputTrainingEnabled: env.KN_INPUT_TRAINING_ENABLED === '1',
   };
   if (env.DB) {

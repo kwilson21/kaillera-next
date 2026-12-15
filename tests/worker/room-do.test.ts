@@ -8,6 +8,7 @@ import {
   WIRE_VERSION,
 } from '../../shared/constants.ts';
 import type { ClientWsMessage } from '../../shared/protocol/room-schemas.ts';
+import { verifyReconnectToken } from '../../worker/src/auth/tokens.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
 import { LobbyViewStore } from '../../worker/src/do/lobby-view-store.ts';
 import { RoomDOController, type LobbyPublisher } from '../../worker/src/do/room-do.ts';
@@ -679,4 +680,61 @@ test('solo host explicit leave in lobby or playing closes room, evicts LobbyDO, 
   await cPlay.handleWsMessage('c1', { type: 'leave' }, 2_300);
   assert.equal(cPlay.getDomain()?.state, 'closed');
   assert.equal(lobbyStore.toLobbyListResponse(2_300).length, 0);
+});
+
+test('guest joining in lobby between attempts receives attemptId=0 reconnectToken and can reclaim seat during attempt 2', async () => {
+  const secret = 'between-attempts-secret-at-least-32-b';
+  let now = 10_000;
+  const ctrl = new RoomDOController({
+    tokenSigningSecret: secret,
+    sql: wrapNodeSqlite(new DatabaseSync(':memory:')),
+    nowMs: () => now,
+  });
+  await ctrl.allocateRoom({
+    roomId: 'LOBBT1',
+    roomName: 'Between Attempts',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: now,
+  });
+  const join = (pid: string, name: string, reconnectToken?: string): ClientWsMessage => ({
+    type: 'join',
+    wireVersion: WIRE_VERSION,
+    pid,
+    name,
+    role: 'player',
+    sfuOnlyPreferred: false,
+    capabilities: [],
+    ...(reconnectToken ? { reconnectToken } : {}),
+  });
+  await ctrl.handleWsMessage('c1', join('p1', 'Host'), now);
+  await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, (now += 50));
+  const a1 = await ctrl.handleWsMessage(
+    'c1',
+    { type: 'start-attempt', mode: 'rollback', delay: 0, romSha256: ROM_SHA, sessionSaveHash: null },
+    (now += 100),
+  );
+  assert.equal(a1.ok, true);
+  const e1 = await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, (now += 100));
+  assert.equal(e1.ok, true);
+  const j2 = await ctrl.handleWsMessage('c2', join('p2', 'Guest'), (now += 100));
+  assert.equal(j2.ok, true);
+  const tok = typeof j2.reply.reconnectToken === 'string' ? j2.reply.reconnectToken : '';
+  const claims = await verifyReconnectToken(tok, secret, Math.floor(now / 1000));
+  assert.equal(claims?.attemptId, 0);
+  await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, (now += 50));
+  await ctrl.handleWsMessage('c2', { type: 'rom-ready', ready: true, sha256: ROM_SHA }, (now += 50));
+  const a2 = await ctrl.handleWsMessage(
+    'c1',
+    { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+    (now += 100),
+  );
+  assert.equal(a2.ok, true);
+  assert.equal(ctrl.getDomain()?.attemptId, 2);
+  await ctrl.handleSocketClose('c2', (now += 100));
+  const rejoin = await ctrl.handleWsMessage('c2b', join('p2', 'Guest', tok), (now += 500));
+  assert.equal(rejoin.ok, true);
+  assert.equal(rejoin.reply.slot, 1);
 });

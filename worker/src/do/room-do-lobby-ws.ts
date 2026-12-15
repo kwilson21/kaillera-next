@@ -1,4 +1,10 @@
-import type { ClientWsMessage, DeviceType, InputType, RoomView } from '../../../shared/protocol/room-schemas.ts';
+import type {
+  ClientWsMessage,
+  DeviceType,
+  InputType,
+  RoomView,
+  TrainingConsentStatus,
+} from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { issueReconnectToken } from '../auth/tokens.ts';
@@ -11,6 +17,7 @@ export interface PlayerProfile {
   readonly sfuOnlyPreferred: boolean;
   readonly deviceType?: DeviceType | undefined;
   readonly inputType?: InputType | undefined;
+  readonly trainingConsent?: TrainingConsentStatus | undefined;
 }
 
 export interface LobbyWsContext {
@@ -33,7 +40,14 @@ export interface LobbyWsContext {
 export type LobbyClientWsMessage = Extract<
   ClientWsMessage,
   {
-    readonly type: 'rom-ready' | 'set-name' | 'set-input-type' | 'update-room-settings' | 'claim-slot' | 'release-slot';
+    readonly type:
+      | 'rom-ready'
+      | 'set-name'
+      | 'set-input-type'
+      | 'set-training-consent'
+      | 'update-room-settings'
+      | 'claim-slot'
+      | 'release-slot';
   }
 >;
 
@@ -41,6 +55,7 @@ const LOBBY_MSG_TYPES = new Set([
   'rom-ready',
   'set-name',
   'set-input-type',
+  'set-training-consent',
   'update-room-settings',
   'claim-slot',
   'release-slot',
@@ -63,6 +78,7 @@ export function restoreLobbySocketAttachment(
       sfuOnlyPreferred: Boolean(att.sfuOnlyPreferred),
       deviceType: att.deviceType ?? prev?.deviceType,
       inputType: att.inputType ?? prev?.inputType,
+      trainingConsent: att.trainingConsent ?? prev?.trainingConsent,
     });
   }
   if (att.role === 'player' && att.slot !== null) {
@@ -71,6 +87,9 @@ export function restoreLobbySocketAttachment(
       seat.connectionId = att.connectionId;
       if (att.deviceType !== undefined && seat.deviceType === undefined) seat.deviceType = att.deviceType;
       if (att.inputType !== undefined && seat.inputType === undefined) seat.inputType = att.inputType;
+      if (att.trainingConsent !== undefined && seat.trainingConsent === undefined) {
+        seat.trainingConsent = att.trainingConsent;
+      }
     }
   } else if (att.role === 'spectator' && att.pid) {
     const name = sanitizeUserText(att.playerName ?? '', 24) || room.spectators.get(att.pid)?.name || null;
@@ -121,10 +140,18 @@ async function finalizePlayerJoin(ctx: LobbyWsContext, pid: string, seat: SeatRe
     sfuOnlyPreferred: seat.sfuOnlyPreferred,
     deviceType: seat.deviceType ?? profile?.deviceType,
     inputType: seat.inputType ?? profile?.inputType,
+    trainingConsent: seat.trainingConsent ?? profile?.trainingConsent,
   });
   const exp = Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec;
   const token = await issueReconnectToken(
-    { kind: 'reconnect', roomId: room.roomId, pid, seatGeneration, attemptId: room.attemptId, exp },
+    {
+      kind: 'reconnect',
+      roomId: room.roomId,
+      pid,
+      seatGeneration,
+      attemptId: room.state === 'playing' ? room.attemptId : 0,
+      exp,
+    },
     ctx.tokenSigningSecret,
   );
   await ctx.commitAndPublish(nowMs, false);
@@ -142,11 +169,13 @@ export async function handleJoinWsMessage(
   const prev = ctx.getPlayerProfile(msg.pid);
   const deviceType = msg.deviceType ?? prev?.deviceType;
   const inputType = msg.inputType ?? prev?.inputType;
+  const trainingConsent = msg.trainingConsent ?? prev?.trainingConsent;
   ctx.setPlayerProfile(msg.pid, {
     name: cleanName,
     sfuOnlyPreferred: msg.sfuOnlyPreferred,
     deviceType,
     inputType,
+    trainingConsent,
   });
 
   if (msg.role === 'spectator') {
@@ -167,6 +196,11 @@ export async function handleJoinWsMessage(
   if (!joined.ok || !joined.seat) return wsErr('JOIN_REJECTED', joined.reason ?? 'Join rejected', wakeBroadcasts);
   if (deviceType !== undefined || inputType !== undefined) {
     room.setSeatProfile(msg.pid, deviceType, inputType, nowMs);
+  }
+  if (msg.trainingConsent !== undefined) {
+    room.setTrainingConsent(msg.pid, msg.trainingConsent, nowMs);
+  } else if (trainingConsent !== undefined && joined.seat.trainingConsent === undefined) {
+    room.setTrainingConsent(msg.pid, trainingConsent, nowMs);
   }
   return finalizePlayerJoin(ctx, msg.pid, joined.seat);
 }
@@ -221,6 +255,23 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
       inputType: msg.inputType,
     });
     ctx.setAttachment({ ...att, inputType: msg.inputType });
+    return res.changed ? commitView(ctx) : buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
+  }
+
+  if (msg.type === 'set-training-consent') {
+    if (!seated) return wsErr('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
+    const res = room.setTrainingConsent(att.pid, msg.consent, nowMs);
+    if (!res.ok) return wsErr(res.code ?? 'SET_TRAINING_CONSENT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
+    const seat = att.slot !== null ? room.seats[att.slot] : undefined;
+    const prev = ctx.getPlayerProfile(att.pid);
+    ctx.setPlayerProfile(att.pid, {
+      name: seat?.name ?? prev?.name ?? att.playerName ?? 'Player',
+      sfuOnlyPreferred: seat?.sfuOnlyPreferred ?? prev?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false,
+      deviceType: seat?.deviceType ?? prev?.deviceType,
+      inputType: seat?.inputType ?? prev?.inputType,
+      trainingConsent: msg.consent,
+    });
+    ctx.setAttachment({ ...att, trainingConsent: msg.consent });
     return res.changed ? commitView(ctx) : buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   }
 

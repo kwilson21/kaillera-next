@@ -9,7 +9,9 @@ import {
   isAllowedR2Key,
   isSafeR2Segment,
   parseJsonOrOriginal,
+  queryKrecArtifactsForMatch,
   type AdminClientEventRow,
+  type AdminKrecArtifactRow,
   type JsonObject,
   type JsonValue,
 } from './admin-d1-shared.ts';
@@ -41,6 +43,7 @@ export interface SessionLogDetailResult {
   readonly log_data: readonly JsonValue[];
   readonly client_events: readonly AdminClientEventRow[];
   readonly desync_events: readonly AdminDesyncEventRow[];
+  readonly krec_artifacts: readonly AdminKrecArtifactRow[];
 }
 
 export interface SessionLogExportResult {
@@ -305,11 +308,12 @@ export async function querySessionLogDetail(
   const createdAt = asNullableString(row['created_at']);
   const point = await queryEvictionPoint(db, matchId);
 
-  const [context, logData, clientEvents, desyncEvents] = await Promise.all([
+  const [context, logData, clientEvents, desyncEvents, krecArtifacts] = await Promise.all([
     resolveSessionContext(matchId, slot, row['context'], point, krecBucket, createdAt),
     assembleSessionLogEntries(db, matchId, slot, row['log_data'], createdAt, point, krecBucket),
     queryClientEventsForSession(db, matchId, room),
     matchId ? queryDesyncEvents(db, matchId, false) : Promise.resolve([]),
+    matchId ? queryKrecArtifactsForMatch(db, matchId) : Promise.resolve([]),
   ]);
 
   return {
@@ -329,6 +333,7 @@ export async function querySessionLogDetail(
     log_data: logData,
     client_events: clientEvents,
     desync_events: desyncEvents,
+    krec_artifacts: krecArtifacts,
   };
 }
 

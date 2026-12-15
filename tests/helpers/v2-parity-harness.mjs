@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createLocalWorkerHarness, createWorkerApp, resetIsolateCachesForTest } from '../../worker/src/index.ts';
@@ -161,6 +162,44 @@ function makeAssetFetcher(useRealCore, workerJs) {
   };
 }
 
+function wrapSqliteAsD1(db) {
+  const toRow = (raw) => {
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string' || typeof v === 'number' || v === null || v instanceof Uint8Array) out[k] = v;
+    }
+    return out;
+  };
+  return {
+    prepare(query) {
+      let bound = [];
+      const stmt = {
+        bind: (...values) => ((bound = values), stmt),
+        all: async () => ({
+          results: db
+            .prepare(query)
+            .all(...bound)
+            .map(toRow),
+        }),
+        run: async () => (db.prepare(query).run(...bound), { success: true }),
+      };
+      return stmt;
+    },
+  };
+}
+
+function openMigratedParityDb() {
+  const db = new DatabaseSync(':memory:');
+  for (const dir of ['server/migrations', 'worker/migrations']) {
+    const entries = readdirSync(resolve(ROOT, dir)).sort();
+    for (const f of entries) {
+      if (!f.endsWith('.sql')) continue;
+      db.exec(readFileSync(resolve(ROOT, dir, f), 'utf8'));
+    }
+  }
+  return db;
+}
+
 export async function startParityServer({ useRealCore = false, mutant = '', relay = null } = {}) {
   resetIsolateCachesForTest();
   let [now, cfSeq, dcSeq, nextConnId, port, activeRelay, seq] = [Date.now(), 0, 10, 1, 0, relay, Promise.resolve()];
@@ -170,10 +209,16 @@ export async function startParityServer({ useRealCore = false, mutant = '', rela
   const sendJson = (sock, msg) =>
     msg && !sock.destroyed && sock.writable && sock.write(wsFrame(0x1, Buffer.from(JSON.stringify(msg))));
   const broadcast = (roomId, msgs) => msgs.forEach((m) => conns.get(roomId)?.forEach((c) => sendJson(c.socket, m)));
+  const unicast = (roomId, items) =>
+    items?.forEach((u) =>
+      conns.get(roomId)?.forEach((c) => c.connId === u.connectionId && sendJson(c.socket, u.payload)),
+    );
   const harness = createLocalWorkerHarness(secret, {
     nowMs: () => now,
     onRoomBroadcast: (r, ev) => broadcast(r, [ev]),
   });
+  const sqliteDb = openMigratedParityDb();
+  const db = wrapSqliteAsD1(sqliteDb);
   const ogPreviewsBucket = createInMemoryR2Bucket(() => now);
   const fallbackSfu = async (u, init) => {
     if (String(u).endsWith('/sessions/new')) return Response.json({ sessionId: `cf-parity-${++cfSeq}` });
@@ -203,6 +248,7 @@ export async function startParityServer({ useRealCore = false, mutant = '', rela
     nowMs: () => now,
     rooms: harness.roomAdapter,
     lobby: harness.lobbyAdapter,
+    db,
     krecBucket: harness.krecBucket,
     ogPreviewsBucket,
     sfuBroker,
@@ -250,6 +296,7 @@ export async function startParityServer({ useRealCore = false, mutant = '', rela
             const out = await roomDo.handleWsMessage(entry.connId, f.data.toString('utf8'), tick());
             if (out.reply) sendJson(socket, out.reply);
             broadcast(roomId, out.broadcasts);
+            unicast(roomId, out.unicasts);
           });
       }
     };
@@ -262,6 +309,7 @@ export async function startParityServer({ useRealCore = false, mutant = '', rela
     for (const s of sockets) s.destroy();
     server.closeAllConnections?.();
     await withTimeout(new Promise((r) => server.close(() => r())), 3_000);
+    sqliteDb.close();
     resetIsolateCachesForTest();
   };
   return new Promise((done) =>

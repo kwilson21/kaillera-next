@@ -14,6 +14,13 @@ import {
   type AdminSessionLogListRow,
 } from './admin-d1-shared.ts';
 
+export {
+  queryKrecArtifactById,
+  queryKrecArtifacts,
+  queryKrecArtifactsForMatch,
+  type AdminKrecArtifactRow,
+} from './admin-d1-shared.ts';
+
 export interface AdminTableCounts {
   readonly sessionLogCount: number;
   readonly clientEventCount: number;

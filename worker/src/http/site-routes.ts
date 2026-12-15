@@ -96,9 +96,8 @@ const AssetVersionSchema = z.object({ version: z.string().min(1).max(64), commit
 const FALLBACK_VERSION: VersionInfo = { version: '0.0.0' };
 
 function clientIp(headers: Headers): string {
-  return (
-    sanitizeUserText(headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for') ?? 'unknown', 128) || 'unknown'
-  );
+  const raw = headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
+  return sanitizeUserText(raw, 128) || 'unknown';
 }
 
 async function sha256Hex(text: string): Promise<string> {

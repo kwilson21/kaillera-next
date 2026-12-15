@@ -39,6 +39,8 @@ export interface LockoutEntry {
   lockedUntilMs: number;
 }
 
+const MAX_TRACKED_IPS = 4096;
+
 export class AdminAuthGuard {
   private readonly adminKey: string;
   private readonly maxFailures: number;
@@ -75,6 +77,18 @@ export class AdminAuthGuard {
 
   private recordFailure(clientKey: string, nowMs: number): void {
     const prev = this.attempts.get(clientKey) ?? { failures: 0, lockedUntilMs: 0 };
+    if (this.attempts.has(clientKey)) {
+      this.attempts.delete(clientKey);
+    } else if (this.attempts.size >= MAX_TRACKED_IPS) {
+      for (const [ip, entry] of this.attempts.entries()) {
+        if (entry.lockedUntilMs > 0 && entry.lockedUntilMs <= nowMs) this.attempts.delete(ip);
+      }
+      while (this.attempts.size >= MAX_TRACKED_IPS) {
+        const oldest = this.attempts.keys().next().value;
+        if (oldest === undefined) break;
+        this.attempts.delete(oldest);
+      }
+    }
     const failures = prev.failures + 1;
     const lockedUntilMs = failures >= this.maxFailures ? nowMs + this.lockoutMs : 0;
     this.attempts.set(clientKey, { failures, lockedUntilMs });
