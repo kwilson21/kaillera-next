@@ -1,4 +1,4 @@
-import type { GameMode } from '../../shared/protocol/room-schemas.ts';
+import type { GameMode, RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { JoinedReplyInfo, RoomWsClient } from '../transport/room-ws-client.ts';
 import type { HostReturnChoice } from './dialogs-binder.ts';
 import { setShown, type VisibilityTarget } from './dom-visibility.ts';
@@ -7,6 +7,7 @@ import { bindHostSettingsDom, type HostSettingsBinderHandle } from './host-setti
 import type { PlayLaunchParams } from './launch-params.ts';
 import { bindPlayerNameDom, type PlayerNameBinderHandle } from './name-binder.ts';
 import { PLAY_IDS } from './play-ids.ts';
+import { createRoomConnectGuards } from './room-connect-guards.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import type { ShellBinder } from './shell-binder.ts';
 import { getShellWait } from './shell-waits.ts';
@@ -205,6 +206,127 @@ export function leaveCleanup(
   shell?.dispatch({ type: 'RETURN_TO_LOBBY' });
   chrome?.feedback.prompt();
   void saves.deleteRoom(roomId).catch(() => undefined);
+}
+export const CLOSED_ROOM_WS_CODES: ReadonlySet<string> = new Set(['ROOM_NOT_FOUND', 'ROOM_CLOSED']);
+export const NO_JOIN_LINK_FATAL_CODES: ReadonlySet<string> = new Set([
+  'reconnect-deadline',
+  'reconnect-exhausted',
+  'ws-connect-timeout',
+  'ROOM_NOT_FOUND',
+  'ROOM_CLOSED',
+]);
+export const shouldHideJoinLinkForFatal = (code?: string): boolean =>
+  Boolean(code && NO_JOIN_LINK_FATAL_CODES.has(code));
+export const closedRoomJoinUrl = (roomId: string): string => `/join?room=${encodeURIComponent(roomId)}`;
+export function probeRoomClosed(fetchImpl: typeof fetch, roomId: string, onClosed: () => void): void {
+  void fetchImpl(`/api/v2/rooms/${encodeURIComponent(roomId)}`, { cache: 'no-store' })
+    .then(async (res) => {
+      if (res.status === 404) return onClosed();
+      if (!res.ok) return;
+      const body: unknown = await res.json().catch(() => null);
+      if (typeof body === 'object' && body !== null && 'state' in body && body.state === 'closed') onClosed();
+    })
+    .catch(() => {});
+}
+export function computeHasReadyRom(
+  view: RoomView,
+  localPid: string,
+  emu: { hasRom(): boolean; hasMatchingRom?: ((sha: string) => boolean) | undefined } | null,
+): boolean {
+  if (!emu) return false;
+  return view.roomOwnerId !== localPid && view.romSha256
+    ? (emu.hasMatchingRom?.(view.romSha256) ?? emu.hasRom())
+    : emu.hasRom();
+}
+export function createClosedRoomGuard(
+  roomId: string,
+  soloRequested: boolean,
+  fetchImpl: typeof fetch,
+  getPid: () => string,
+  isLeaving: () => boolean,
+  onRedirectStart: () => void,
+  cleanup: () => void,
+  goHome: (url: string) => void,
+  showFatal: (m: string, opts?: { readonly hideJoinLink?: boolean }) => void,
+) {
+  let redirected = false;
+  const redirect = (): void => {
+    if (redirected || isLeaving()) return;
+    redirected = true;
+    onRedirectStart();
+    clearRoomReturnTokens(roomId, getPid());
+    cleanup();
+    goHome(closedRoomJoinUrl(roomId));
+  };
+  return {
+    redirect,
+    probe: (): void => void (!soloRequested && !isLeaving() && probeRoomClosed(fetchImpl, roomId, redirect)),
+    enterFatal: (m: string, code?: string): void =>
+      code && CLOSED_ROOM_WS_CODES.has(code)
+        ? redirect()
+        : void [cleanup(), showFatal(m, { hideJoinLink: shouldHideJoinLinkForFatal(code) })],
+  };
+}
+export function createPlayConnectionGuards(o: {
+  readonly doc: Document;
+  readonly launch: PlayLaunchParams;
+  readonly soloRequested: boolean;
+  readonly fetchImpl: typeof fetch;
+  readonly getPid: () => string;
+  readonly isLeaving: () => boolean;
+  readonly onRedirectStart: () => void;
+  readonly cleanup: () => void;
+  readonly goHome: (url: string) => void;
+  readonly showFatal: (m: string, opts?: { readonly hideJoinLink?: boolean }) => void;
+  readonly getShellBinder: () => ShellBinder | null;
+  readonly onHostWaitChange: (waiting: boolean) => void;
+  readonly setStatus: (message: string) => void;
+}) {
+  const closedGuard = createClosedRoomGuard(
+    o.launch.roomId,
+    o.soloRequested,
+    o.fetchImpl,
+    o.getPid,
+    o.isLeaving,
+    o.onRedirectStart,
+    o.cleanup,
+    o.goHome,
+    o.showFatal,
+  );
+  const connectGuards = createRoomConnectGuards({
+    get localPid() {
+      return o.getPid();
+    },
+    getShellBinder: o.getShellBinder,
+    onHostWaitChange: o.onHostWaitChange,
+    setStatus: o.setStatus,
+    onFatalError: (m, code) => closedGuard.enterFatal(m, code),
+  });
+  const onWsError = (
+    c: string,
+    m: string,
+    ws: RoomWsClient,
+    vm: { setStatusMessage(m: string): void } | null,
+  ): void => {
+    if (CLOSED_ROOM_WS_CODES.has(c)) return closedGuard.redirect();
+    if (badTok(c))
+      return recoverInvalid(c, m, o.doc, o.launch, o.getPid(), ws, o.getShellBinder(), vm, closedGuard.enterFatal);
+    connectGuards.handleWsError(c, m);
+  };
+  return { connectGuards, closedGuard, onWsError };
+}
+export function subscribeUiBanners(
+  viewModel: { subscribe(fn: (ui: { desyncBannerVisible: boolean; savedMatchPrompt: unknown }) => void): () => void },
+  getShell: () => ShellBinder | null,
+): () => void {
+  return viewModel.subscribe((ui) => {
+    const sh = getShell();
+    const b = sh?.getState().banners;
+    if (b && b.desyncNotice !== ui.desyncBannerVisible)
+      sh.dispatch({ type: 'SET_BANNER', key: 'desyncNotice', open: ui.desyncBannerVisible });
+    if (b && b.matchSavePrompt !== (ui.savedMatchPrompt !== null))
+      sh.dispatch({ type: 'SET_BANNER', key: 'matchSavePrompt', open: ui.savedMatchPrompt !== null });
+  });
 }
 export function guardUnload(getShell: () => ShellBinder | null): () => void {
   const onBeforeUnload = (ev: Event): void => {

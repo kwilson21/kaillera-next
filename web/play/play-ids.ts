@@ -74,6 +74,7 @@ export const PLAY_IDS = {
   trainingConsentSetting: 'training-consent-setting',
   trainingConsentStatus: 'training-consent-status',
   toolbarTrainingConsent: 'toolbar-training-consent',
+  toolbarExportKrec: 'toolbar-export-krec',
   infoOverlay: 'info-overlay',
   infoHeader: 'info-header',
   infoStats: 'info-stats',

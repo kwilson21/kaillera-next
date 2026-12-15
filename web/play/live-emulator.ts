@@ -133,6 +133,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       }
       case 'local-input': {
         const { attemptId, slot, startFrame, ackFrame, frames, targetSlot } = msg;
+        opts.onLocalInput?.(attemptId, slot, startFrame, frames);
         const p = encodeInputPacket({
           version: WIRE_VERSION,
           attemptId,
@@ -155,6 +156,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks, predictions: msg.predictions });
         break;
       case 'confirmed-hash':
+        opts.onConfirmedHash?.(msg.attemptId, msg.frame, msg.hash);
         sync.handleWorkerConfirmedHash(msg.attemptId, controller.getLocalSlot() ?? 0, msg.frame, msg.hash);
         break;
       case 'native-pause':
@@ -167,12 +169,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         const text = `Waiting for ${slotLabels(msg.waitingSlots)}… (${Math.floor(msg.elapsedMs / 1000)}s)`;
         if (perfReadout) perfReadout.textContent = text;
         onStatus(text);
+        opts.onStalled?.(msg.waitingSlots, msg.elapsedMs);
         break;
       }
       case 'stall-cleared':
         onStatus(runningText || describeRunning());
         break;
       case 'error':
+        opts.onError?.(msg.code, msg.message);
         failBoot(`Emulator error (${msg.code}): ${msg.message}`);
         if (msg.code === 'stall-timeout') stallRecovery.show(msg.message);
         break;
@@ -266,7 +270,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     for (let i = 0; i < pkt.frames.length; i += 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
-      if (frame >= 0 && input) session.routeRemoteInput(pkt.attemptId, pkt.slot, frame, input);
+      if (frame >= 0 && input) {
+        opts.onRemoteInput?.(pkt.attemptId, pkt.slot, frame, input);
+        session.routeRemoteInput(pkt.attemptId, pkt.slot, frame, input);
+      }
     }
     session.routeRemoteAck(pkt.attemptId, pkt.slot, pkt.ackFrame);
   });
@@ -291,15 +298,19 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   };
 
   const applyLoadedRom = (record: LoadedRomRecord): Promise<void> => {
+    const view = controller.getLatestView();
+    const isGuest = !soloRequested && view !== null && !isRoomHost(view, controller.getLocalSlot());
+    const matchesHost = !isGuest || !view.romSha256 || record.sha256 === view.romSha256;
     if (startMatchBtn) startMatchBtn.disabled = false;
-    opts.onOwnRomHashed?.(true);
-    const inLobby = !soloRequested && controller.getLatestView()?.state !== 'playing';
-    if (inLobby) onStatus(`Selected ${record.name} — ready to start.`);
+    opts.onOwnRomHashed?.(matchesHost);
+    if (matchesHost && !soloRequested && view?.state !== 'playing')
+      onStatus(`Selected ${record.name} — ready to start.`);
     return session.setRom(record);
   };
   const romLoader = bindRomLoader({
     doc,
     onStatus,
+    autoLoadHostMatch: true,
     isHost: () => resolveLibraryRole().isHost,
     isSpectator: () => resolveLibraryRole().isSpectator,
     onUserGesture: () => audioRuntime.preloadIfPlayerActive(),
@@ -471,6 +482,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     captureFrame: () => (disposed ? Promise.resolve(null) : host.captureFrame()),
     exportCheckpointSnapshot: (ms) => session.exportCheckpointSnapshot(ms),
     restoreMatchSnapshot: (f, b, sha) => session.restoreMatchSnapshot(f, b, sha),
+    readSessionSave: (ms) => (disposed ? Promise.resolve(null) : (host.readSessionSave?.(ms) ?? Promise.resolve(null))),
+    getBootInfo: () => session.getBootInfo(),
     dispose(): void {
       void [(disposed = true), setNativePause(null)];
       for (const off of [unsubInputs, unsubControl, ...detach.splice(0)]) off();

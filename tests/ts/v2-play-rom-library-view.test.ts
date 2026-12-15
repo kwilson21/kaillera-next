@@ -244,3 +244,59 @@ test('rom-library-binder & loader handle DOM actions, touchRom race, cache coale
   eq('4|true', st.calls, lib.hidden);
   loader.dispose();
 });
+
+test('bindRomLoader autoLoadHostMatch loads guest matching cached ROM without clicking Use and skips host/spectator', async () => {
+  const { byId, doc } = makeDoc();
+  const [lib, mm] = [byId.get(PLAY_IDS.romLibrary)!, byId.get(PLAY_IDS.romMismatch)!];
+  const loaded: string[] = [];
+  let hostHash: string | null = 'hA';
+  let isHost = false;
+  let isSpec = false;
+  const loader = bindRomLoader({
+    doc,
+    autoLoadHostMatch: true,
+    onStatus: () => {},
+    onRom: (rec) => loaded.push(rec.sha256),
+    isHost: () => isHost,
+    isSpectator: () => isSpec,
+    getHostHash: () => hostHash,
+    listCachedRoms: async () => [mk('hA', 20), mk('hB', 10)],
+    loadCachedRom: async (id) => ({ ...mk(id), bytes: new Uint8Array(4) }),
+  });
+  await tick();
+  const useButtons = () => lib.find('rom-use').length;
+  assert.deepEqual(loaded, ['hA']);
+  assert.equal(lib.find('active')[0]?.attrs.get('data-hash'), 'hA');
+  assert.equal(useButtons(), 1);
+  assert.equal(mm.hidden, true);
+
+  hostHash = 'hB';
+  await loader.refreshLibrary();
+  await tick();
+  assert.deepEqual(loaded, ['hA', 'hB']);
+  assert.equal(lib.find('active')[0]?.attrs.get('data-hash'), 'hB');
+  loader.dispose();
+
+  for (const role of [
+    { host: true, spec: false },
+    { host: false, spec: true },
+  ]) {
+    const { doc: rDoc } = makeDoc();
+    const roleLoaded: string[] = [];
+    [hostHash, isHost, isSpec] = ['hA', role.host, role.spec];
+    const roleLoader = bindRomLoader({
+      doc: rDoc,
+      autoLoadHostMatch: true,
+      onStatus: () => {},
+      onRom: (rec) => roleLoaded.push(rec.sha256),
+      isHost: () => isHost,
+      isSpectator: () => isSpec,
+      getHostHash: () => hostHash,
+      listCachedRoms: async () => [mk('hA', 20)],
+      loadCachedRom: async (id) => ({ ...mk(id), bytes: new Uint8Array(4) }),
+    });
+    await tick();
+    assert.deepEqual(roleLoaded, []);
+    roleLoader.dispose();
+  }
+});

@@ -5,6 +5,7 @@ import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import type { LiveInputOptions } from './controls.ts';
 import type { FrontierWaitHandle } from './core-host.ts';
+import type { EngineBootInfo } from './engine-session.ts';
 import type { NeuralStorageLike } from './neural-weights.ts';
 import type { MatchRecoveryPhase } from './notices-model.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
@@ -51,6 +52,13 @@ export interface LiveEmulatorOptions {
   readonly onNativePauseChange?: ((pause: NativePause | null) => void) | undefined;
   readonly isPlayerActive?: (() => boolean) | undefined;
   readonly onStats?: ((s: LiveEmulatorStats) => void) | undefined;
+  readonly onLocalInput?:
+    | ((attemptId: number, slot: number, startFrame: number, frames: readonly N64Input[]) => void)
+    | undefined;
+  readonly onRemoteInput?: ((attemptId: number, slot: number, frame: number, input: N64Input) => void) | undefined;
+  readonly onConfirmedHash?: ((attemptId: number, frame: number, hash: number) => void) | undefined;
+  readonly onStalled?: ((waitingSlots: readonly number[], elapsedMs: number) => void) | undefined;
+  readonly onError?: ((code: string, message: string) => void) | undefined;
 }
 
 export interface LiveEmulatorHandle {
@@ -77,5 +85,7 @@ export interface LiveEmulatorHandle {
   captureFrame?(): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
   exportCheckpointSnapshot(timeoutMs?: number): Promise<{ frame: number; snapshotBytes: Uint8Array | null }>;
   restoreMatchSnapshot(frame: number, snapshotBytes: Uint8Array, expectedRomSha256?: string | null): Promise<boolean>;
+  readSessionSave?(timeoutMs?: number): Promise<Uint8Array | null>;
+  getBootInfo?(): EngineBootInfo | null;
   dispose(): void;
 }

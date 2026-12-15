@@ -360,7 +360,7 @@ function buildShown(state: ShellState, activePrimary: PrimaryScreenRootId) {
     [PLAY_IDS.roomBtn]: Boolean(false),
     [PLAY_IDS.guestStatus]: inLobby && !isHost,
     [PLAY_IDS.playerControls]: inLobby && state.role === 'guest',
-    [PLAY_IDS.watchInsteadRow]: inLobby && state.role === 'guest',
+    [PLAY_IDS.watchInsteadRow]: inLobby && state.role === 'guest' && !state.ownRomHashed,
     [PLAY_IDS.hostLeaveDialog]: inPlaying && state.activeDialog === PLAY_IDS.hostLeaveDialog,
     [PLAY_IDS.hostReturnDialog]: inLobby && state.activeDialog === PLAY_IDS.hostReturnDialog,
     [PLAY_IDS.trainingConsentDialog]: inLobby && state.activeDialog === PLAY_IDS.trainingConsentDialog,

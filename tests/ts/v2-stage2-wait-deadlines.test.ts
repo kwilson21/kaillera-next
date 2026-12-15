@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LOBBY_OWNER_GRACE_S } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { probeRoomClosed, shouldHideJoinLinkForFatal } from '../../web/play/host-return-runtime.ts';
 import { createRoomConnectGuards } from '../../web/play/room-connect-guards.ts';
 import { DEFAULT_SFU_CREDENTIAL_TIMEOUT_MS, fetchSfuCredentials } from '../../web/play/sfu-credentials.ts';
 import { getShellWait, SHELL_WAIT_GAPS, SHELL_WAITS, type ShellWaitHandle } from '../../web/play/shell-waits.ts';
@@ -327,13 +328,14 @@ test('DeferredSfuTransport times out hanging attachAndConnect and closes late-re
 
 test('createRoomConnectGuards arms host-return grace watchdog, cancels on reconnect/dispose, and recovers WS/SFU errors', () => {
   const dispatches: string[] = [];
-  const fatalMessages: string[] = [];
+  const statuses: string[] = [];
+  const fatalCalls: Array<{ message: string; code: string | undefined }> = [];
   const armed: Array<{ cancelCount: number; fire: () => void }> = [];
   const guards = createRoomConnectGuards({
     localPid: 'p-guest',
     getShellBinder: () => ({ dispatch: (ev) => dispatches.push(ev.type) }),
-    setStatus: () => {},
-    onFatalError: (msg) => fatalMessages.push(msg),
+    setStatus: (msg) => statuses.push(msg),
+    onFatalError: (message, code) => fatalCalls.push({ message, code }),
     startWait: (id, onDeadline): ShellWaitHandle => {
       assert.equal(id, 'host-return-wait');
       const e = { cancelCount: 0, fire: () => onDeadline('recovery:host-return-timeout') };
@@ -361,6 +363,49 @@ test('createRoomConnectGuards arms host-return grace watchdog, cancels on reconn
     'recovery:sfu-attach-timeout',
     'recovery:ws-connect-timeout',
   ]);
-  assert.deepEqual(fatalMessages, ['WS connect timed out']);
+  assert.deepEqual(fatalCalls, [{ message: 'WS connect timed out', code: 'ws-connect-timeout' }]);
+  assert.equal(
+    statuses.some((s) => /\bSFU\b/i.test(s)),
+    false,
+  );
+  assert.equal(shouldHideJoinLinkForFatal('reconnect-deadline'), true);
+  assert.equal(shouldHideJoinLinkForFatal('ROOM_FULL'), false);
   guards.dispose();
+});
+
+test('probeRoomClosed redirects on 404 or closed state and ignores open/error responses', async () => {
+  let hits = 0;
+  probeRoomClosed(
+    async () => new Response('missing', { status: 404 }),
+    'OLD1',
+    () => void (hits += 1),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hits, 1);
+
+  probeRoomClosed(
+    async () => Response.json({ state: 'closed' }),
+    'OLD2',
+    () => void (hits += 1),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hits, 2);
+
+  probeRoomClosed(
+    async () => Response.json({ state: 'lobby' }),
+    'OPEN1',
+    () => void (hits += 1),
+  );
+  probeRoomClosed(
+    async () => new Response('err', { status: 500 }),
+    'ERR1',
+    () => void (hits += 1),
+  );
+  probeRoomClosed(
+    async () => Promise.reject(new Error('offline')),
+    'NET1',
+    () => void (hits += 1),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hits, 2);
 });
