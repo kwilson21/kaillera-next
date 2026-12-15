@@ -185,7 +185,7 @@ compile_softfloat_lib() {
   mkdir -p "${sf_obj_dir}"
 
   local sf_inc_flags="-I${sf_src_dir}/include -I${sf_src_dir}/8086-SSE -I${sf_src_dir}"
-  local sf_cflags="-O3 -fno-fast-math -ffp-contract=off -fno-strict-aliasing ${REPRO_PREFIX_FLAGS}"
+  local sf_cflags="-O3 -mno-simd128 -fno-fast-math -ffp-contract=off -fno-strict-aliasing ${REPRO_PREFIX_FLAGS}"
 
   local sf_rel_sources=(
     "softfloat_state.c"
@@ -338,7 +338,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   V2_OBJS=()
   for mod in "${V2_SOURCES[@]}"; do
     # shellcheck disable=SC2086
-    emcc -std=c11 -O3 -Wall -Wextra -Werror ${REPRO_PREFIX_FLAGS} \
+    emcc -std=c11 -O3 -mno-simd128 -Wall -Wextra -Werror ${REPRO_PREFIX_FLAGS} \
       -DKN_LIBRETRO_LINKED=1 -DKN_SOFTFLOAT_LINKED=1 \
       -I"${SCRIPT_DIR}" -I"${SF_SRC_DIR}/include" -I"${SF_SRC_DIR}/8086-SSE" -I"${SF_SRC_DIR}" \
       -c "${SCRIPT_DIR}/${mod}.c" -o "${OBJ_DIR}/${mod}.o"
@@ -354,7 +354,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   require_nonempty_file "${MUPEN_LIB}"
 
   echo "==> Linking kn_core_webgl2.{mjs,wasm}..."
-  em++ -O3 \
+  em++ -O3 -mno-simd128 \
     -sUSE_WEBGL2=1 -sFULL_ES3=1 -sOFFSCREENCANVAS_SUPPORT=1 -sUSE_ZLIB=1 \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 -sSTACK_SIZE=8388608 \
@@ -371,7 +371,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   # 6. Optimize (-O3), then canonicalize NaNs via wasm-opt --denan + fix-denan.py (D14).
   # Running --denan in a second pass after -O3 keeps the Binaryen f32/f64 helper bodies intact
   # so fix-denan.py can replace 0.0 fallback constants with IEEE 754 canonical quiet NaNs.
-  WASM_FEATURES="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int"
+  WASM_FEATURES="--enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int"
   echo "==> Running wasm-opt -O3 + --denan on kn_core_webgl2.wasm..."
   # shellcheck disable=SC2086
   "${WASM_OPT}" ${WASM_FEATURES} -O3 \
@@ -389,7 +389,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
   # 6b. Independently link real-ROM null-video target (zero WebGL2 context, runnable in Node/Worker for G4).
   echo "==> Linking kn_core_null_video_real.{mjs,wasm}..."
   # shellcheck disable=SC2086
-  emcc -std=c11 -O3 -Wall -Wextra -Werror ${REPRO_PREFIX_FLAGS} \
+  emcc -std=c11 -O3 -mno-simd128 -Wall -Wextra -Werror ${REPRO_PREFIX_FLAGS} \
     -DKN_LIBRETRO_LINKED=1 -DKN_SOFTFLOAT_LINKED=1 -DKN_NULL_VIDEO_HOST=1 \
     -I"${SCRIPT_DIR}" -I"${SF_SRC_DIR}/include" -I"${SF_SRC_DIR}/8086-SSE" -I"${SF_SRC_DIR}" \
     -c "${SCRIPT_DIR}/kn_wasm_bridge.c" -o "${OBJ_DIR}/kn_wasm_bridge_nv.o"
@@ -404,7 +404,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
     "${OBJ_DIR}/kn_host.o"
     "${OBJ_DIR}/kn_wasm_bridge_nv.o"
   )
-  em++ -O3 \
+  em++ -O3 -mno-simd128 \
     -sUSE_WEBGL2=1 -sFULL_ES3=1 -sUSE_ZLIB=1 \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=node,worker \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=167772160 -sSTACK_SIZE=8388608 \
