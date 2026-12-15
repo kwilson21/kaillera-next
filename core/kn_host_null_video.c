@@ -39,7 +39,10 @@ static int nv_step(void *raw_ctx, bool headless) {
     uint32_t w = (uint32_t)ctx->inputs[p].buttons ^
                  ((uint32_t)(uint8_t)ctx->inputs[p].lx << 16) ^
                  ((uint32_t)(uint8_t)ctx->inputs[p].ly << 24);
+    uint32_t c = ((uint32_t)(uint8_t)ctx->inputs[p].cx << 8) ^
+                 ((uint32_t)(uint8_t)ctx->inputs[p].cy << 20);
     mix = (mix ^ w) * 16777619u;
+    mix = (mix ^ c) * 16777619u;
     ctx->cpu[p + 1] ^= mix;
   }
   ctx->cpu[0] = mix;

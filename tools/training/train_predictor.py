@@ -26,14 +26,14 @@ from tools.training.dataset import (
     MAX_SYNTH_MATCHES,
     MIN_REAL_HELDOUT,
     REAL_RECORD_STRUCT,
-    N64Input,
+    JoinedReplayMatch,
     ProdProfile,
     RealRecord,
     choose_training_mix,
-    load_v2_dataset_dir,
+    load_v2_dataset_bundle,
     profile_from_real_records,
 )
-from tools.training.native_replay import NativeReplayV2
+from tools.training.train_qualification import qualify_for_publication, verify_smoke_replay
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CORE_DIR = REPO_ROOT / "core"
@@ -414,24 +414,11 @@ def verify_promotion_gate(result: dict) -> tuple[bool, list[str]]:
     return len(reasons) == 0, reasons
 
 
-def _verify_native_replay_smoke(weights: list[int]) -> None:
-    frames = [
-        (N64Input(1 if (f // 4) % 2 else 0, 80 if f % 6 < 3 else 0, 0, 0, 0), N64Input(2 if (f // 5) % 2 else 0, 0, -80 if f % 8 < 4 else 0, 0, 0))
-        for f in range(180)
-    ]
-    arrives = [(f, f + 1) for f in range(180)]
-    with NativeReplayV2() as native:
-        if not native.default_on():
-            raise RuntimeError("core/kn_neural_predictor.c must default ON (KN_NEURAL_PREDICTOR_DEFAULT_ON == 1)")
-        res = native.run_schedule(frames, arrives, delay=2, num_players=2, local_slot=0, weights=weights)
-        if not res.weights_loaded or res.mismatches != 0 or res.counts.failed != 0:
-            raise RuntimeError(f"NativeReplayV2 smoke failed: {res}")
-
-
 def main(
     argv: list[str] | None = None,
     *,
     profile_loader: Callable[[str | None, str | None, Path | None, int, bool], ProdProfile] | None = None,
+    trainer_fn: Callable[..., dict[str, object]] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default=os.environ.get("PROD_URL"))
@@ -444,14 +431,20 @@ def main(
     parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
 
-    real_train, real_test, real_matches = load_v2_dataset_dir(args.dataset_dir, max_matches=args.max_matches) if args.dataset_dir else ([], [], 0)
+    heldout_matches: list[JoinedReplayMatch]
+    real_train, real_test, heldout_matches, real_matches = (
+        load_v2_dataset_bundle(args.dataset_dir, max_matches=args.max_matches, require_replay_metadata=not args.verify_only)
+        if args.dataset_dir
+        else ([], [], [], 0)
+    )
     mode, synth_matches, real_weight = choose_training_mix(len(real_train))
     profile = (
         profile_from_real_records(real_train, matches_sampled=real_matches)
         if real_train
         else (profile_loader(args.base, args.key, args.logs_dir, args.max_matches, args.insecure) if profile_loader else ProdProfile())
     )
-    result = run_native_trainer(profile, real_train=real_train, real_test=real_test, synth_matches=synth_matches, real_weight=real_weight)
+    active_trainer = trainer_fn or run_native_trainer
+    result = active_trainer(profile, real_train=real_train, real_test=real_test, synth_matches=synth_matches, real_weight=real_weight)
     ho, real_ho, ramps, adv = result["heldout"], result.get("real_heldout") or {}, result["ramps"], result["adversarial"]
     rb_red = 1.0 - ho["full_rollbacks"] / max(1, ho["stock_rollbacks"])
     step_red = 1.0 - ho["full_steps"] / max(1, ho["stock_steps"])
@@ -462,12 +455,15 @@ def main(
     print(f"[mix]      mode={mode} real_matches={real_matches} real_train={len(real_train)} real_test={len(real_test)} synth_matches={synth_matches} real_weight={real_weight}", file=sys.stderr)
     print(f"[held-out] predictions={ho['predictions']} rollbacks: {ho['stock_rollbacks']} -> {ho['full_rollbacks']} ({rb_red:+.1%}) | replay_steps: {ho['stock_steps']} -> {ho['full_steps']} ({step_red:+.1%})", file=sys.stderr)
     passed, reasons = verify_promotion_gate(result)
-    if not passed:
-        for r in reasons:
+    if args.verify_only and not heldout_matches:
+        qual_ok, offline_qual, qual_reasons = verify_smoke_replay(result["weights"], profile=profile)
+    else:
+        qual_ok, offline_qual, qual_reasons = qualify_for_publication(result["weights"], heldout_matches=heldout_matches)
+    if not passed or not qual_ok:
+        for r in [*reasons, *qual_reasons]:
             print(f"[FAIL] {r}", file=sys.stderr)
         return 1
 
-    _verify_native_replay_smoke(result["weights"])
     model_b64, sha256 = encode_weights(result["weights"])
     artifact = {
         "schema_version": 1,
@@ -482,6 +478,7 @@ def main(
             "real_heldout": real_ho, "heldout": ho, "ramps": ramps, "adversarial": adv,
             "heldout_rollback_reduction": round(rb_red, 4), "heldout_replay_step_reduction": round(step_red, 4),
             "ramp_replay_step_reduction": round(ramp_red, 4), "adversarial_replay_step_delta": round(adv_delta, 4),
+            "offline_qualification": offline_qual,
         },
     }
     if not args.verify_only:

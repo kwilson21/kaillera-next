@@ -24,7 +24,9 @@ from tools.training.dataset import (
     encode_krec_v2,
     extract_records_from_krec,
     extract_records_from_manifest,
+    extract_records_from_samples,
     join_krec_to_replay_match,
+    load_v2_dataset_bundle,
     load_v2_dataset_dir,
     parse_krec_v2,
     profile_from_real_records,
@@ -36,6 +38,7 @@ from tools.training.evaluate import (
     qualify_offline_candidate,
 )
 from tools.training.native_replay import NativeReplayV2, evaluate_joined_matches
+from tools.training.train_qualification import qualify_for_publication, verify_smoke_replay
 from tools.training.train_predictor import (
     NEURAL_BYTES,
     NEURAL_WORDS,
@@ -277,16 +280,50 @@ int main(void) {
         with self.assertRaisesRegex(ValueError, "Invalid TrainingChunkManifest"):
             extract_records_from_manifest(bad_manifest)
 
-        # Directory loader skips diagnostics and loads training + manifest with disjoint contributor split
+        # Directory loader requires trusted contributor metadata, skips diagnostics, and keeps contributors disjoint
         with tempfile.TemporaryDirectory(prefix="kn_ds_") as tmp:
             ds_dir = Path(tmp)
             (ds_dir / "diag.krec").write_bytes(diag_raw)
             (ds_dir / "train_a.krec.gz").write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "contributorIds"):
+                load_v2_dataset_dir(ds_dir)
+
+            (ds_dir / "train_a.meta.json").write_text(
+                json.dumps({"contributorIds": ["contrib-c", "contrib-d"]}), encoding="utf-8"
+            )
             (ds_dir / "manifest_b.json").write_text(json.dumps(manifest), encoding="utf-8")
             tr, te, count = load_v2_dataset_dir(ds_dir)
             self.assertEqual(count, 2)
             self.assertGreater(len(tr), 0)
             self.assertGreater(len(te), 0)
+
+            # Different matchIds played by a shared contributor stay on the same side (never split across train & held-out)
+            shared_dir = Path(tmp) / "shared_contrib"
+            shared_dir.mkdir()
+            for idx in range(2):
+                h = _make_krec_header("training")
+                h["matchId"] = f"distinct-match-{idx}"
+                (shared_dir / f"m{idx}.krec").write_bytes(encode_krec_v2(h, records, checkpoints, arrivals))
+                (shared_dir / f"m{idx}.meta.json").write_text(
+                    json.dumps({"contributorIds": ["shared-player", f"partner-{idx}"]}), encoding="utf-8"
+                )
+            s_tr, s_te, s_matches, s_count = load_v2_dataset_bundle(shared_dir)
+            self.assertEqual(s_count, 2)
+            self.assertGreater(len(s_tr), 0)
+            self.assertEqual(s_te, [])
+            self.assertEqual(s_matches, [])
+
+        # Prediction-frame target alignment: frame 22 pairs known <22 history (19, 18 -> age=3) with frame 22 truth
+        delayed_samples = [
+            TrainingArrivalSample(1, f, N64Input(f, 0, 0, 0, 0), 1000 + f * 16, f + 3)
+            for f in range(18, 25)
+        ]
+        author_map = {(f, 1): N64Input(f, 0, 0, 0, 0) for f in range(18, 25)}
+        rows = extract_records_from_samples(delayed_samples, author_map, warmup_frames=22)
+        by_target_btn = {r[12]: r for r in rows}
+        self.assertIn(22, by_target_btn)
+        # At pred_f=22, arrived by tick 22 are frames 18 (tick 21) and 19 (tick 22) -> age=3, gap=1, last_btn=19
+        self.assertEqual(by_target_btn[22][:3], (3, 1, 19))
 
     def test_native_replay_evaluate_and_k4_mutant(self) -> None:
         _, weights = load_model_weights(MODEL_PATH)
@@ -309,6 +346,13 @@ int main(void) {
                 self.assertEqual(metrics.mismatches, 0)
                 self.assertEqual(metrics.baseline.failed, 0)
                 self.assertEqual(metrics.candidate.failed, 0)
+
+        # Offline publication qualification blocks missing required game even with real NativeReplayV2
+        ok_single, qual_single, reasons_single = qualify_for_publication(weights, heldout_matches=[match_a])
+        self.assertFalse(ok_single)
+        self.assertIn("smash-remix", qual_single["missing_games"])
+        self.assertTrue(any("smash-remix" in r for r in reasons_single))
+        self.assertTrue(verify_smoke_replay(weights, profile=ProdProfile())[0])
 
         # K4 negative control mutant on evaluate.py per-game guard
         regressed = {
@@ -339,15 +383,65 @@ int main(void) {
         self.assertEqual(res["real_heldout"]["predictions"], 500)
         self.assertLess(res["real_heldout"]["neural_steps"], res["real_heldout"]["stock_steps"])
 
-        # CLI end-to-end writing verified artifact to temp file (leaving committed model untouched)
+        # Verify-only smoke mode passes without writing; default publication blocks when no qualified held-out matches exist
         with tempfile.TemporaryDirectory(prefix="kn_train_out_") as tmp:
-            out_path = Path(tmp) / "neural_predictor_model.json"
-            rc = train_main(["--output", str(out_path)])
+            unqualified_out = Path(tmp) / "unqualified_model.json"
+            self.assertEqual(train_main(["--verify-only", "--output", str(unqualified_out)]), 0)
+            self.assertFalse(unqualified_out.exists())
+            self.assertEqual(train_main(["--output", str(unqualified_out)]), 1)
+            self.assertFalse(unqualified_out.exists())
+
+            # Publication succeeds cleanly ONLY when both promotion gate and >=20% offline qualification pass
+            pub_dir = Path(tmp) / "qualifying_ds"
+            pub_dir.mkdir()
+            burst_recs: list[KrecFrameRecord] = []
+            burst_arr: list[TrainingArrivalSample] = []
+            for f in range(80):
+                p0 = N64Input(1 if (f // 6) % 2 else 0, 40 if f % 6 < 3 else 0, 0, 0, 0)
+                p1 = N64Input(0x8000, 60, 0, 0, 0) if f % 5 == 0 else N64Input(0, 0, 0, 0, 0)
+                burst_recs.append(KrecFrameRecord(f, 0, p0))
+                burst_recs.append(KrecFrameRecord(f, 1, p1))
+                if f >= 2:
+                    burst_arr.append(TrainingArrivalSample(1, f, p1, 1000 + f * 16, f + 2))
+            specs = [
+                ("pub-64-train", SSB64_SHA, ["t64-a", "t64-b"]),
+                ("pub-64-test", SSB64_SHA, ["h64-a", "h64-b"]),
+                ("pub-rmx-train", REMIX_SHA, ["trmx-a", "trmx-b"]),
+                ("pub-rmx-test", REMIX_SHA, ["hrmx-a", "hrmx-b"]),
+            ]
+            for idx, (mid, sha, cids) in enumerate(specs):
+                hdr = _make_krec_header("training")
+                hdr["matchId"] = mid
+                hdr["romSha256"] = sha
+                (pub_dir / f"m{idx}.krec").write_bytes(encode_krec_v2(hdr, burst_recs, [], burst_arr))
+                (pub_dir / f"m{idx}.meta.json").write_text(json.dumps({"contributorIds": cids}), encoding="utf-8")
+
+            # Action 18 (release buttons + center stick) cuts repeat-last rollbacks >=20% on burst taps
+            action18_weights = [0] * NEURAL_WORDS
+            hb_off = 12 * 22
+            aw_off = hb_off + 12
+            ab_off = aw_off + 32 * 12
+            action18_weights[0] = 32
+            action18_weights[hb_off] = 25600
+            action18_weights[aw_off + 18 * 12] = 40
+            action18_weights[ab_off + 18] = 600
+
+            def _trainer_with_qualifying_weights(*t_args: object, **t_kwargs: object) -> dict[str, object]:
+                trained = run_native_trainer(*t_args, **t_kwargs)  # type: ignore[arg-type]
+                return {**trained, "weights": list(action18_weights)}
+
+            pub_out = Path(tmp) / "qualified_model.json"
+            rc = train_main(["--dataset-dir", str(pub_dir), "--output", str(pub_out)], trainer_fn=_trainer_with_qualifying_weights)
             self.assertEqual(rc, 0)
-            artifact, weights = load_model_weights(out_path)
+            self.assertTrue(pub_out.exists())
+            artifact, weights = load_model_weights(pub_out)
             self.assertEqual(len(weights), NEURAL_WORDS)
             raw = struct.pack(f"<{NEURAL_WORDS}i", *weights)
             self.assertEqual(hashlib.sha256(raw).hexdigest(), artifact["sha256"])
+            oq = artifact["verification"]["offline_qualification"]
+            self.assertTrue(oq["qualified_offline"])
+            self.assertLessEqual(oq["candidate_rollbacks"] * 5, oq["baseline_rollbacks"] * 4)
+            self.assertEqual(set(oq["games"].keys()), {"ssb64", "smash-remix"})
             ok, reasons = verify_promotion_gate(
                 {
                     "heldout": artifact["verification"]["heldout"],
@@ -356,6 +450,191 @@ int main(void) {
                 }
             )
             self.assertTrue(ok, msg=f"Promotion gate failed: {reasons}")
+
+            # K4 negative control: missing required game in dataset-dir offline qualification blocks model write
+            single_dir = Path(tmp) / "single_game"
+            single_dir.mkdir()
+            recs_s, arr_s = _make_sample_records_and_arrivals(60)
+            for idx, cid in enumerate((["p1", "p2"], ["p3", "p4"])):
+                hdr = _make_krec_header("training")
+                hdr["matchId"] = f"only-ssb64-{idx}"
+                (single_dir / f"m{idx}.krec").write_bytes(encode_krec_v2(hdr, recs_s, [], arr_s))
+                (single_dir / f"m{idx}.meta.json").write_text(json.dumps({"contributorIds": cid}), encoding="utf-8")
+            blocked_out = Path(tmp) / "blocked_model.json"
+            self.assertEqual(train_main(["--dataset-dir", str(single_dir), "--output", str(blocked_out)]), 1)
+            self.assertFalse(blocked_out.exists())
+
+    def test_dataset_loader_chunks_multiplayer_and_game_coverage(self) -> None:
+        _, weights = load_model_weights(MODEL_PATH)
+        with tempfile.TemporaryDirectory(prefix="kn_loader_") as tmp:
+            root = Path(tmp)
+
+            # 1. Multiple segments & distinct receiver slots for the SAME (matchId, attemptId) are ALL retained
+            chunks_dir = root / "chunks"
+            chunks_dir.mkdir()
+            def _mk_manifest(mid: str, seg: str, r_slot: int, s_slot: int, f_start: int, f_end: int, rom: str, cids: list[str]) -> dict:
+                return {
+                    "schemaVersion": 2,
+                    "matchId": mid,
+                    "attemptId": 1,
+                    "segment": seg,
+                    "slot": r_slot,
+                    "romSha256": rom,
+                    "contributorIds": cids,
+                    "samples": [
+                        {
+                            "slot": s_slot,
+                            "frame": f,
+                            "input": [1 if f % 4 == 0 else 0, 0, 0, 0, 0],
+                            "receivedAtMs": 1000 + f * 16,
+                            "emulatedFrameAtArrival": f + 1,
+                        }
+                        for f in range(f_start, f_end)
+                    ],
+                }
+
+            c0_a = _mk_manifest("m-multi", "seg-001", 0, 1, 2, 30, SSB64_SHA, ["c1", "c2"])
+            c0_b = _mk_manifest("m-multi", "seg-002", 0, 1, 30, 60, SSB64_SHA, ["c1", "c2"])
+            c1_a = _mk_manifest("m-multi", "seg-001", 1, 0, 2, 55, SSB64_SHA, ["c1", "c2"])
+            other = _mk_manifest("m-other", "seg-001", 0, 1, 2, 55, REMIX_SHA, ["c3", "c4"])
+            (chunks_dir / "m_multi_s0_1.json").write_text(json.dumps(c0_a), encoding="utf-8")
+            (chunks_dir / "m_multi_s0_2.json").write_text(json.dumps(c0_b), encoding="utf-8")
+            (chunks_dir / "m_multi_s1_1.json").write_text(json.dumps(c1_a), encoding="utf-8")
+            (chunks_dir / "m_multi.meta.json").write_text(
+                json.dumps({"matchId": "m-multi", "attemptId": 1, "contributorIds": ["c1", "c2"], "playerCount": 2, "delay": 2}),
+                encoding="utf-8",
+            )
+            (chunks_dir / "m_other.json").write_text(json.dumps(other), encoding="utf-8")
+            (chunks_dir / "m_other.meta.json").write_text(
+                json.dumps({"matchId": "m-other", "attemptId": 1, "contributorIds": ["c3", "c4"], "playerCount": 2, "delay": 2}),
+                encoding="utf-8",
+            )
+            c_tr, c_te, c_held, c_cnt = load_v2_dataset_bundle(chunks_dir)
+            self.assertEqual(c_cnt, 2)
+            all_recs = [*c_tr, *c_te]
+            self.assertGreater(len(all_recs), len(extract_records_from_manifest(c0_a)) + len(extract_records_from_manifest(other)))
+            self.assertGreaterEqual(len(c_held), 1)
+
+            # 2. Multiplayer manifest (receiver slot=2, samples from 0/1/3): fail closed without meta, succeed with 4p meta
+            mp_dir = root / "mp4"
+            mp_dir.mkdir()
+            mp_manifest = {
+                "schemaVersion": 2,
+                "matchId": "m-4p",
+                "attemptId": 1,
+                "segment": "seg-001",
+                "slot": 2,
+                "romSha256": SSB64_SHA,
+                "contributorIds": ["p0", "p1", "p2", "p3"],
+                "samples": [
+                    {
+                        "slot": s_slot,
+                        "frame": f,
+                        "input": [1 if f % 5 == 0 else 0, 20, 0, 0, 0],
+                        "receivedAtMs": 2000 + f * 16,
+                        "emulatedFrameAtArrival": f + 1,
+                    }
+                    for f in range(3, 45)
+                    for s_slot in (0, 1, 3)
+                ],
+            }
+            (mp_dir / "m4p.json").write_text(json.dumps(mp_manifest), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "playerCount/delay"):
+                load_v2_dataset_bundle(mp_dir, require_replay_metadata=True)
+
+            (mp_dir / "m4p.meta.json").write_text(
+                json.dumps({"matchId": "m-4p", "attemptId": 1, "contributorIds": ["p0", "p1", "p2", "p3"], "playerCount": 4, "delay": 3}),
+                encoding="utf-8",
+            )
+            mp_other = _mk_manifest("m-mp-train", "seg-001", 0, 1, 3, 250, REMIX_SHA, ["q0", "q1"])
+            (mp_dir / "m_train.json").write_text(json.dumps(mp_other), encoding="utf-8")
+            (mp_dir / "m_train.meta.json").write_text(
+                json.dumps({"matchId": "m-mp-train", "attemptId": 1, "contributorIds": ["q0", "q1"], "playerCount": 2, "delay": 2}),
+                encoding="utf-8",
+            )
+            _, _, mp_held, _ = load_v2_dataset_bundle(mp_dir, require_replay_metadata=True)
+            held_4p = [m for m in mp_held if m.player_count == 4]
+            self.assertEqual(len(held_4p), 1)
+            self.assertEqual(held_4p[0].receiver_slot, 2)
+            self.assertEqual(held_4p[0].delay, 3)
+            with NativeReplayV2() as native:
+                res_4p = evaluate_joined_matches(native, held_4p, weights=weights)
+                self.assertEqual(res_4p["ssb64"].mismatches, 0)
+                self.assertEqual(res_4p["ssb64"].candidate.failed, 0)
+
+            # 3. Four equal-size contributor-disjoint matches (2 ssb64, 2 smash-remix) keep BOTH games in held-out
+            eq_dir = root / "equal4"
+            eq_dir.mkdir()
+            eq_recs, eq_arr = _make_sample_records_and_arrivals(60)
+            for idx, (sha, cids) in enumerate([
+                (SSB64_SHA, ["a1", "a2"]),
+                (SSB64_SHA, ["b1", "b2"]),
+                (REMIX_SHA, ["c1", "c2"]),
+                (REMIX_SHA, ["d1", "d2"]),
+            ]):
+                h = _make_krec_header("training")
+                h["matchId"] = f"eq-{idx}"
+                h["romSha256"] = sha
+                (eq_dir / f"eq{idx}.krec").write_bytes(encode_krec_v2(h, eq_recs, [], eq_arr))
+                (eq_dir / f"eq{idx}.meta.json").write_text(json.dumps({"contributorIds": cids}), encoding="utf-8")
+            eq_tr, _, eq_held, eq_cnt = load_v2_dataset_bundle(eq_dir)
+            self.assertEqual(eq_cnt, 4)
+            self.assertGreater(len(eq_tr), 0)
+            self.assertEqual({m.game_id for m in eq_held}, {"ssb64", "smash-remix"})
+
+            # 4. Asymmetric mixed-component dataset: select mixed component covering BOTH games into held-out
+            mix_dir = root / "mixed_comp"
+            mix_dir.mkdir()
+            mix_specs = [
+                ("mx-0", SSB64_SHA, ["solo-a", "solo-b"], eq_recs[:30]),
+                ("mx-1", SSB64_SHA, ["bridge-player", "p-x"], eq_recs),
+                ("mx-2", REMIX_SHA, ["bridge-player", "p-y"], eq_recs),
+            ]
+            for idx, (mid, sha, cids, r_list) in enumerate(mix_specs):
+                h = _make_krec_header("training")
+                h["matchId"] = mid
+                h["romSha256"] = sha
+                (mix_dir / f"mx{idx}.krec").write_bytes(encode_krec_v2(h, r_list, [], eq_arr))
+                (mix_dir / f"mx{idx}.meta.json").write_text(json.dumps({"contributorIds": cids}), encoding="utf-8")
+            mx_tr, _, mx_held, mx_cnt = load_v2_dataset_bundle(mix_dir)
+            self.assertEqual(mx_cnt, 3)
+            self.assertGreater(len(mx_tr), 0)
+            self.assertEqual({m.game_id for m in mx_held}, {"ssb64", "smash-remix"})
+            self.assertEqual({m.match_id for m in mx_held}, {"mx-1", "mx-2"})
+
+    def test_native_replay_out_of_order_authoritative_tail_and_cstick_control(self) -> None:
+        _, weights = load_model_weights(MODEL_PATH)
+        frames = [
+            (N64Input(1 if f % 4 == 0 else 0, 50, 0, 0, 0), N64Input(2 if f == 20 else 0, 40 if f < 20 else 0, 0, 0, 0))
+            for f in range(40)
+        ]
+        # Frame 20 arrives late (tick 32), while frames 21..29 arrive earlier at ticks 21..29 (out of frame order)
+        ooo_arrives = [(f, 32 if f == 20 else f) for f in range(40)]
+        in_order_held = [(f, max(32, f) if 20 <= f <= 29 else f) for f in range(40)]
+
+        with NativeReplayV2() as native:
+            res_ooo = native.run_schedule(frames, ooo_arrives, delay=2, weights=weights)
+            res_held = native.run_schedule(frames, in_order_held, delay=2, weights=weights)
+            self.assertEqual(res_ooo.mismatches, 0)
+            self.assertEqual(res_ooo.counts.failed, 0)
+            self.assertEqual(
+                (res_ooo.oracle_rdram_hash, res_ooo.oracle_cpu_hash),
+                (res_held.oracle_rdram_hash, res_held.oracle_cpu_hash),
+            )
+            self.assertLessEqual(res_ooo.mispredictions, res_held.mispredictions)
+
+            # C-stick-only negative control: null-video hashes MUST distinguish cx/cy changes
+            base_frames = [(N64Input(0, 0, 0, 0, 0), N64Input(0, 0, 0, 0, 0)) for _ in range(24)]
+            cstick_frames = [(N64Input(0, 0, 0, 0, 0), N64Input(0, 0, 0, 75 if f >= 4 else 0, -40 if f >= 4 else 0)) for f in range(24)]
+            flat_arr = [(f, f) for f in range(24)]
+            r_base = native.run_schedule(base_frames, flat_arr, delay=2, weights=weights)
+            r_cstick = native.run_schedule(cstick_frames, flat_arr, delay=2, weights=weights)
+            self.assertEqual(r_base.mismatches, 0)
+            self.assertEqual(r_cstick.mismatches, 0)
+            self.assertNotEqual(
+                (r_base.oracle_rdram_hash, r_base.oracle_cpu_hash),
+                (r_cstick.oracle_rdram_hash, r_cstick.oracle_cpu_hash),
+            )
 
     def test_krec_v2_parses_optional_trailing_marker_section(self) -> None:
         hdr = _make_krec_header(lifecycle="training")
