@@ -1441,13 +1441,25 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
         );
       assert.equal(latestChunk.last_seq, nextSeq - 1);
 
-      // Concurrent uploads near 12 MiB cap must still respect the 12 MiB cap atomically.
+      // Concurrent uploads near 12 MiB cap (including multi-chunk big+small same-stream) must stay contiguous and <= 12 MiB.
       const [concA, concB] = await Promise.all([
         postChunks([{ kind: 'log', firstSeq: nextSeq, lastSeq: nextSeq, entries: [`ca:${padEntry}`] }]),
-        postChunks([{ kind: 'log', firstSeq: nextSeq + 1, lastSeq: nextSeq + 1, entries: [`cb:${padEntry}`] }]),
+        postChunks([
+          { kind: 'log', firstSeq: nextSeq + 1, lastSeq: nextSeq + 1, entries: [`cb1:${padEntry}`] },
+          { kind: 'log', firstSeq: nextSeq + 2, lastSeq: nextSeq + 2, entries: ['cb2-small'] },
+        ]),
       ]);
       assert.equal(concA.status, 200);
       assert.equal(concB.status, 200);
+      const postConcRows = z
+        .array(z.object({ first_seq: z.number(), last_seq: z.number() }))
+        .parse(
+          env.sqlite
+            .prepare("SELECT first_seq, last_seq FROM session_log_chunks WHERE match_id = 'GRP01-2' ORDER BY id ASC")
+            .all(),
+        );
+      assert.ok(postConcRows.some((r) => r.last_seq === nextSeq + 1));
+      assert.ok(postConcRows.some((r) => r.last_seq === nextSeq + 2));
       const postConcBytes = z
         .object({ bytes: z.number() })
         .parse(

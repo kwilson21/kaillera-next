@@ -231,12 +231,12 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
             const retRes = await db
               .prepare(
                 `SELECT match_id FROM match_retention
-                 WHERE deleting_at IS NULL
-                   AND (
-                     (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
-                     OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
-                     OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
-                   )`,
+                 WHERE deleting_at IS NOT NULL
+                    OR (
+                      (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                      OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                      OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
+                    )`,
               )
               .bind(nowSql, nowSql, nowSql)
               .all();
@@ -328,13 +328,15 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
               await db
                 .prepare(
                   `UPDATE match_retention
-                   SET deleting_at = ?
+                   SET deleting_at = COALESCE(deleting_at, ?)
                    WHERE match_id = ?
-                     AND deleting_at IS NULL
                      AND (
-                       (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
-                       OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
-                       OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
+                       deleting_at IS NOT NULL
+                       OR (
+                         (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                         OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                         OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
+                       )
                      )`,
                 )
                 .bind(nowSql, matchId, nowSql, nowSql, nowSql)
@@ -344,7 +346,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
                 .bind(matchId)
                 .all();
               if (chkRes.results.length === 0) claimedRetention = hasExpiredKrec;
-              else claimedRetention = asNonEmptyString(chkRes.results[0]?.['deleting_at']) === nowSql;
+              else claimedRetention = asNonEmptyString(chkRes.results[0]?.['deleting_at']) !== null;
             } catch (err) {
               if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
               claimedRetention = hasExpiredKrec;
@@ -373,7 +375,6 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           async deleteD1MatchRows(matchId: string): Promise<void> {
             if (!db) throw new Error('D1 binding DB is not configured');
             const nowIso = new Date(nowMs).toISOString();
-            const nowSql = nowIso.replace('T', ' ').slice(0, 19);
             const expRes = await db
               .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
               .bind(matchId, nowIso)
@@ -394,7 +395,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
                   .prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?')
                   .bind(matchId)
                   .all();
-                if (retCheck.results.length > 0 && asNonEmptyString(retCheck.results[0]?.['deleting_at']) !== nowSql) {
+                if (retCheck.results.length > 0 && asNonEmptyString(retCheck.results[0]?.['deleting_at']) === null) {
                   return;
                 }
               } catch (err) {

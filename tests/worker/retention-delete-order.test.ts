@@ -551,4 +551,53 @@ describe('C-R2-3-LIFECYCLES-RETENTION: delete-R2-before-D1 ordering, retry queue
       db.close();
     }
   });
+
+  it('resumes interrupted observability-only cleanup on later sweeps after transient R2 delete failure', async () => {
+    const db = openFullV1AndV2Db();
+    let clockMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const krecBucket = createInMemoryR2Bucket(() => clockMs);
+    const ogBucket = createInMemoryR2Bucket(() => clockMs);
+    try {
+      const oldCreated = '2026-10-01 00:00:00';
+      const shotKey = 'diagnostics/m-resume-obs/screenshots/0-10.jpg';
+      await krecBucket.put(shotKey, new Uint8Array([4, 5, 6]));
+      db.prepare(
+        "INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at) VALUES (?, ?, ?, 'normal', ?)",
+      ).run('m-resume-obs', 'RRES', oldCreated, oldCreated);
+      db.prepare(
+        'INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at) VALUES (?, 0, 10, NULL, ?, 3, ?)',
+      ).run('m-resume-obs', shotKey, oldCreated);
+
+      // Sweep 1: R2 delete fails transiently -> deleting_at is stamped and D1 rows are preserved.
+      const failingBucket: R2BucketLike = {
+        ...krecBucket,
+        async delete() {
+          throw new Error('R2 temporary outage');
+        },
+      };
+      const cron1 = createCloudflareCronDeps(
+        { DB: wrapSqliteAsD1(db), KREC_BUCKET: failingBucket, OG_PREVIEWS_BUCKET: ogBucket },
+        clockMs,
+      );
+      await cron1.r2OrphanSweep?.();
+      assert.equal(krecBucket.objects.has(shotKey), true);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM screenshots WHERE match_id = 'm-resume-obs'").get()?.c, 1);
+      assert.ok(
+        db.prepare("SELECT deleting_at FROM match_retention WHERE match_id = 'm-resume-obs'").get()?.deleting_at,
+      );
+
+      // Sweep 2 (after retry window): R2 recovers -> previously claimed match resumes and finishes D1 cleanup.
+      clockMs += 10 * 60_000;
+      const cron2 = createCloudflareCronDeps(
+        { DB: wrapSqliteAsD1(db), KREC_BUCKET: krecBucket, OG_PREVIEWS_BUCKET: ogBucket },
+        clockMs,
+      );
+      await cron2.r2OrphanSweep?.();
+      assert.equal(krecBucket.objects.has(shotKey), false);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM screenshots WHERE match_id = 'm-resume-obs'").get()?.c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM match_retention WHERE match_id = 'm-resume-obs'").get()?.c, 0);
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -271,9 +271,52 @@ export async function ingestSessionLogsAtomic(
     }
 
     const insertIndices: number[] = [];
+    let prevMainSeq: number | null = null;
+    let prevAuditSeq: number | null = null;
     for (const ch of candidates) {
       const isAudit = ch.kind === 'audit';
       const seqCol = isAudit ? 'audit_last_seq' : 'last_seq';
+      const prevSeq = isAudit ? prevAuditSeq : prevMainSeq;
+      if (isAudit) prevAuditSeq = ch.lastSeq;
+      else prevMainSeq = ch.lastSeq;
+      const minSeqClause = prevSeq !== null ? ` AND ${seqCol} >= ?` : '';
+      const insertBinds =
+        prevSeq !== null
+          ? [
+              matchId,
+              slot,
+              ch.firstSeq,
+              ch.lastSeq,
+              ch.json,
+              ch.size,
+              nowSql,
+              ch.kind,
+              matchId,
+              slot,
+              prevSeq,
+              ch.lastSeq,
+              matchId,
+              slot,
+              ch.size,
+              SESSION_LOG_MATCH_CAP_BYTES,
+            ]
+          : [
+              matchId,
+              slot,
+              ch.firstSeq,
+              ch.lastSeq,
+              ch.json,
+              ch.size,
+              nowSql,
+              ch.kind,
+              matchId,
+              slot,
+              ch.lastSeq,
+              matchId,
+              slot,
+              ch.size,
+              SESSION_LOG_MATCH_CAP_BYTES,
+            ];
       insertIndices.push(stmts.length);
       stmts.push(
         db
@@ -281,30 +324,14 @@ export async function ingestSessionLogsAtomic(
             `INSERT INTO session_log_chunks (match_id, slot, first_seq, last_seq, entries, size, created_at, kind)
              SELECT ?, ?, ?, ?, ?, ?, ?, ?
              WHERE EXISTS (
-               SELECT 1 FROM session_logs WHERE match_id = ? AND slot = ? AND ${seqCol} < ?
+               SELECT 1 FROM session_logs WHERE match_id = ? AND slot = ?${minSeqClause} AND ${seqCol} < ?
              )
              AND (
                SELECT COALESCE(SUM(size), 0) FROM session_log_chunks WHERE match_id = ? AND slot = ?
              ) + ? <= ?
              RETURNING id`,
           )
-          .bind(
-            matchId,
-            slot,
-            ch.firstSeq,
-            ch.lastSeq,
-            ch.json,
-            ch.size,
-            nowSql,
-            ch.kind,
-            matchId,
-            slot,
-            ch.lastSeq,
-            matchId,
-            slot,
-            ch.size,
-            SESSION_LOG_MATCH_CAP_BYTES,
-          ),
+          .bind(...insertBinds),
         db
           .prepare(
             `UPDATE session_logs
@@ -365,15 +392,24 @@ export async function ingestSessionLogsAtomic(
     // If every candidate is now absorbed (by us or a concurrent duplicate), we're done;
     // otherwise retry once a concurrent writer reduced cap headroom between plan and batch commit.
     const anyPendingPastSeq = candidates.some((ch) => ch.lastSeq > (ch.kind === 'audit' ? auditLastSeq : lastSeq));
-    if (!anyPendingPastSeq) break;
+    if (!anyPendingPastSeq) {
+      return {
+        status: 200,
+        lastSeq,
+        auditLastSeq,
+        chunksWritten,
+        capped,
+        evictedChunks,
+      };
+    }
   }
 
   return {
-    status: 200,
+    status: 413,
     lastSeq,
     auditLastSeq,
     chunksWritten,
-    capped,
+    capped: true,
     evictedChunks,
   };
 }
