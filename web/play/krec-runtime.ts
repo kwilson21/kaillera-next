@@ -1,40 +1,24 @@
 import { gzipSync } from 'fflate';
-import { Sha256HexSchema } from '../../shared/protocol/control-schemas.ts';
 import type { KrecHeader, KrecLifecycle } from '../../shared/protocol/krec-schemas.ts';
+import type { GameMode } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
-import { z } from '../../shared/zod-jitless.ts';
 import type { UploadCapturePolicy } from './diagnostics-capture.ts';
 import { setShown } from './dom-visibility.ts';
+import {
+  computeSha256Hex,
+  encodeBoundedTrainingGz,
+  fetchCoreBuildId,
+  isSha256Hex,
+  postSignedUpload,
+} from './krec-upload-helpers.ts';
 import { encodeCompressedKrec, KrecRecorder, type KrecMarkerKind } from './krec-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
 
-const CoreManifestSchema = z.object({ coreBuildId: Sha256HexSchema });
-const UploadTokenReplySchema = z.object({
-  token: z.string().min(1),
-  objectKey: z.string().min(1),
-  retentionDays: z.number().int().min(0),
-  sessionSaveKey: z.string().nullable().optional(),
-  expiresAtSec: z.number().int().min(0),
-});
+export { fetchCoreBuildId } from './krec-upload-helpers.ts';
 
-const CORE_MANIFEST_TIMEOUT_MS = 3_000;
-const UPLOAD_TIMEOUT_MS = 8_000;
 const SEEN_RING_SLOTS = 4;
 const SEEN_RING_CAP = 64;
 const ZERO_SHA256 = '0'.repeat(64);
-
-const isSha256Hex = (v: string | null | undefined): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
-
-async function computeSha256Hex(bytes: Uint8Array): Promise<string | null> {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle || typeof subtle.digest !== 'function') return null;
-  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-  copy.set(bytes);
-  const out = new Uint8Array(await subtle.digest('SHA-256', copy));
-  let hex = '';
-  for (let i = 0; i < out.byteLength; i += 1) hex += (out[i] ?? 0).toString(16).padStart(2, '0');
-  return hex;
-}
 
 const failOutcome = (lifecycle: KrecLifecycle, reason: string): KrecUploadOutcome => ({
   uploaded: false,
@@ -43,32 +27,6 @@ const failOutcome = (lifecycle: KrecLifecycle, reason: string): KrecUploadOutcom
   sessionSaveKey: null,
   reason,
 });
-
-function makeBoundedSignal(outer: AbortSignal, timeoutMs: number): AbortSignal {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    const t = AbortSignal.timeout(timeoutMs);
-    return typeof AbortSignal.any === 'function' ? AbortSignal.any([outer, t]) : t;
-  }
-  return outer;
-}
-
-/** Fetches `/core/core-manifest.json` once, falling back only to a valid 64-hex `fallbackCoreBuildId`. */
-export async function fetchCoreBuildId(
-  fetchImpl: typeof fetch,
-  fallbackCoreBuildId: string | null = null,
-): Promise<string | null> {
-  const fallback = isSha256Hex(fallbackCoreBuildId) ? fallbackCoreBuildId : null;
-  const ac = new AbortController();
-  const signal = makeBoundedSignal(ac.signal, CORE_MANIFEST_TIMEOUT_MS);
-  try {
-    const res = await fetchImpl('/core/core-manifest.json', { cache: 'no-store', signal });
-    if (!res.ok) return fallback;
-    const parsed = CoreManifestSchema.safeParse(await res.json());
-    return parsed.success ? parsed.data.coreBuildId : fallback;
-  } catch {
-    return fallback;
-  }
-}
 
 export interface KrecRuntimeOptions {
   readonly doc?: Document | undefined;
@@ -92,6 +50,7 @@ export interface KrecAttemptStart {
   readonly playerCount: number;
   readonly localSlot: number;
   readonly coldBoot?: boolean | undefined;
+  readonly mode?: GameMode | undefined;
 }
 
 export interface KrecUploadOutcome {
@@ -118,10 +77,11 @@ export interface KrecRuntimeHandle {
     receivedAtMs: number,
     emulatedFrameAtArrival: number,
   ): void;
+  onRecoveredRemoteInput(attemptId: number, slot: number, frame: number, input: N64Input): void;
   onConfirmedHash(attemptId: number, frame: number, hash: number): void;
   onMarker(kind: KrecMarkerKind, frame: number, detail?: string): void;
   onDesync(frame?: number): Promise<KrecUploadOutcome>;
-  flushTrainingOnAttemptEnd(): Promise<KrecUploadOutcome>;
+  flushTrainingOnAttemptEnd(opts?: { readonly exit?: boolean | undefined }): Promise<KrecUploadOutcome>;
   exportSharedReplay(): Promise<KrecUploadOutcome>;
   getRecorder(): KrecRecorder | null;
   getAttemptState(): {
@@ -133,21 +93,6 @@ export interface KrecRuntimeHandle {
     readonly hasSessionSave: boolean;
   };
   dispose(): void;
-}
-
-interface UploadTokenRequest {
-  readonly roomId: string;
-  readonly reconnectToken: string;
-  readonly idempotencyKey: string;
-  readonly maxBytes: number;
-  readonly hasMismatch: boolean;
-  readonly anyContributorWithdrawn: boolean;
-  readonly header: KrecHeader;
-  readonly artifactKind: 'krec' | 'session-save';
-  readonly slot?: number | undefined;
-  readonly seatGeneration?: number | undefined;
-  readonly receiverSlot?: number | undefined;
-  readonly segment?: string | undefined;
 }
 
 /**
@@ -167,7 +112,9 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   let activeDelay = 0;
   let activePlayerCount = 1;
   let activeLocalSlot = -1;
+  let activeMode: GameMode = 'rollback';
   let coldBoot = true;
+  let recordsTruncated = false;
   let hasMismatch = false;
   let allPlayersConsented = false;
   let roomWithdrawn = false;
@@ -188,55 +135,45 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     const rand = opts.randomId ? opts.randomId() : (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${idSeq}`);
     return `${prefix}-${rand}`.slice(0, 128);
   };
+  const hasActiveConsent = (): boolean => allPlayersConsented && !attemptAnyWithdrawn && !roomWithdrawn;
   const syncExportButton = (): void => {
     const btn = opts.doc?.getElementById(PLAY_IDS.toolbarExportKrec) ?? null;
     if (!btn) return;
-    const eligible = !disposed && recorder !== null && allPlayersConsented && coldBoot;
+    const eligible =
+      !disposed &&
+      recorder !== null &&
+      hasActiveConsent() &&
+      coldBoot &&
+      activeMode !== 'streaming' &&
+      !recordsTruncated &&
+      recorder.getDroppedCounts().records === 0;
     setShown(btn, eligible);
     btn.setAttribute('aria-disabled', String(!eligible));
-    btn.setAttribute('title', eligible ? 'Export full replay (.krec)' : 'Requires all-player consent on cold boot');
+    btn.setAttribute(
+      'title',
+      eligible
+        ? 'Export full replay (.krec)'
+        : activeMode === 'streaming'
+          ? 'Replay export is unavailable for streaming matches'
+          : recordsTruncated
+            ? 'Replay export is unavailable once earliest frames roll out of memory'
+            : 'Requires all-player consent on cold boot',
+    );
   };
-
-  const postSignedUpload = async (req: UploadTokenRequest, bytes: Uint8Array, abortCheck?: () => string | null) => {
-    const preErr = abortCheck?.();
-    if (preErr) return { ok: false, objectKey: null, reason: preErr };
-    const signal = makeBoundedSignal(lifecycleAc.signal, UPLOAD_TIMEOUT_MS);
-    try {
-      const tokRes = await opts.fetchImpl('/api/v2/uploads/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
-        signal,
-      });
-      if (!tokRes.ok) return { ok: false, objectKey: null, reason: `token-http-${tokRes.status}` };
-      const parsed = UploadTokenReplySchema.safeParse(await tokRes.json());
-      if (!parsed.success) return { ok: false, objectKey: null, reason: 'invalid-token-response' };
-      const midErr = abortCheck?.();
-      if (midErr) return { ok: false, objectKey: parsed.data.objectKey, reason: midErr };
-      const encodedKey = parsed.data.objectKey.split('/').map(encodeURIComponent).join('/');
-      const bodyCopy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-      bodyCopy.set(bytes);
-      const putRes = await opts.fetchImpl(`/api/v2/uploads/${encodedKey}`, {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${parsed.data.token}`, 'Content-Type': 'application/gzip' },
-        body: bodyCopy,
-        signal,
-      });
-      const postErr = abortCheck?.();
-      if (postErr) return { ok: false, objectKey: parsed.data.objectKey, reason: postErr };
-      return {
-        ok: putRes.ok,
-        objectKey: parsed.data.objectKey,
-        reason: putRes.ok ? null : `put-http-${putRes.status}`,
-      };
-    } catch (err) {
-      return { ok: false, objectKey: null, reason: err instanceof Error ? err.message : 'upload-error' };
+  const noteRecordTruncation = (): void => {
+    if (!recordsTruncated && recorder && recorder.getDroppedCounts().records > 0) {
+      recordsTruncated = true;
+      syncExportButton();
     }
   };
 
   const uploadLifecycleBundle = async (
     lifecycle: KrecLifecycle,
-    optsUpload: { readonly segment?: string; readonly abortCheck?: () => string | null },
+    optsUpload: {
+      readonly segment?: string;
+      readonly abortCheck?: () => string | null;
+      readonly keepalive?: boolean;
+    },
   ): Promise<KrecUploadOutcome> => {
     const rec = recorder;
     if (disposed || !rec || activeAttemptId <= 0) return failOutcome(lifecycle, 'no-active-recording');
@@ -255,6 +192,12 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       attemptAnyWithdrawn || roomWithdrawn,
       pendingSaveCapture,
     ];
+    const [token, slot, seatGeneration] = [
+      opts.getReconnectToken(),
+      opts.getLocalSlot() ?? lSlot,
+      opts.getSeatGeneration?.(),
+    ];
+    if (!token) return failOutcome(lifecycle, 'missing-reconnect-token');
     let saveBytes = cachedSessionSave;
     const makeSnapHeader = (coreBuildId: string, saveHash: string | null): KrecHeader => ({
       schemaVersion: 2,
@@ -268,29 +211,33 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       playerCount: Math.max(1, Math.min(4, pCount)),
       coldBoot: cold,
       allPlayersConsented: consented,
+      checkpointHashMode: 'combined',
       createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
     });
-    if (pendingSave) {
+    if (pendingSave && !optsUpload.keepalive) {
       await pendingSave;
       if (!saveBytes && attId === activeAttemptId) saveBytes = cachedSessionSave;
     }
-    const token = opts.getReconnectToken();
-    if (!token) return failOutcome(lifecycle, 'missing-reconnect-token');
     const coreBuildId = await ensureCoreBuildId();
     if (!coreBuildId) return failOutcome(lifecycle, 'missing-core-build-id');
     const preErr = optsUpload.abortCheck?.();
     if (preErr) return failOutcome(lifecycle, preErr);
 
-    const slot = opts.getLocalSlot() ?? lSlot;
     const validSlot = Number.isInteger(slot) && slot >= 0 && slot <= 3 ? slot : undefined;
-    const seatGeneration = opts.getSeatGeneration?.();
+    const uploadOpts = {
+      lifecycleSignal: lifecycleAc.signal,
+      abortCheck: optsUpload.abortCheck,
+      keepalive: optsUpload.keepalive,
+    };
 
     let [sessionSaveHash, sessionSaveKey]: [string | null, string | null] = [null, null];
     if ((lifecycle === 'diagnostics' || lifecycle === 'shared') && saveBytes && saveBytes.byteLength > 0) {
-      sessionSaveHash = await computeSha256Hex(saveBytes);
+      const saveGz = gzipSync(saveBytes, { level: 6 });
+      // Hash the exact compressed bytes stored & verified on PUT /api/v2/uploads/:key.
+      sessionSaveHash = await computeSha256Hex(saveGz);
       if (sessionSaveHash) {
-        const saveGz = gzipSync(saveBytes, { level: 6 });
         const saveRes = await postSignedUpload(
+          opts.fetchImpl,
           {
             roomId: opts.roomId,
             reconnectToken: token,
@@ -304,7 +251,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
             header: makeSnapHeader(coreBuildId, sessionSaveHash),
           },
           saveGz,
-          optsUpload.abortCheck,
+          uploadOpts,
         );
         if (saveRes.ok) sessionSaveKey = saveRes.objectKey;
         else sessionSaveHash = null;
@@ -314,12 +261,13 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     const header = makeSnapHeader(coreBuildId, sessionSaveHash);
     let krecGz: Uint8Array;
     try {
-      krecGz = encodeCompressedKrec(rec, 6, header);
+      krecGz = optsUpload.keepalive ? encodeBoundedTrainingGz(rec, header) : encodeCompressedKrec(rec, 6, header);
     } catch (err) {
       return failOutcome(lifecycle, err instanceof Error ? err.message : 'krec-encode-failed');
     }
 
     const krecRes = await postSignedUpload(
+      opts.fetchImpl,
       {
         roomId: opts.roomId,
         reconnectToken: token,
@@ -335,7 +283,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
         header,
       },
       krecGz,
-      optsUpload.abortCheck,
+      uploadOpts,
     );
     return { uploaded: krecRes.ok, lifecycle, objectKey: krecRes.objectKey, sessionSaveKey, reason: krecRes.reason };
   };
@@ -346,11 +294,25 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   syncExportButton();
 
   async function exportSharedReplay(): Promise<KrecUploadOutcome> {
-    if (!allPlayersConsented || !coldBoot) {
-      opts.onToast?.('Replay export requires all-player consent on a cold-boot match.', 'warn');
-      return failOutcome('shared', !allPlayersConsented ? 'consent-required' : 'cold-boot-required');
+    if (!hasActiveConsent()) {
+      opts.onToast?.('Replay export requires all-player active consent.', 'warn');
+      return failOutcome('shared', 'consent-withdrawn-or-missing');
     }
-    const res = await uploadLifecycleBundle('shared', {});
+    if (!coldBoot) {
+      opts.onToast?.('Replay export requires a cold-boot match.', 'warn');
+      return failOutcome('shared', 'cold-boot-required');
+    }
+    if (activeMode === 'streaming') {
+      opts.onToast?.('Replay export is unavailable for streaming matches.', 'warn');
+      return failOutcome('shared', 'streaming-unsupported');
+    }
+    if (!recorder || recordsTruncated || recorder.getDroppedCounts().records > 0) {
+      opts.onToast?.('Replay recording exceeded the in-memory ring and cannot export from boot.', 'warn');
+      return failOutcome('shared', 'recording-truncated');
+    }
+    const res = await uploadLifecycleBundle('shared', {
+      abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
+    });
     opts.onToast?.(
       res.uploaded ? 'Replay exported (.krec)!' : 'Unable to export replay.',
       res.uploaded ? 'info' : 'warn',
@@ -363,7 +325,13 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       if (disposed || !isSha256Hex(info.romSha256) || info.attemptId <= 0) return;
       [activeAttemptId, activeMatchId, activeRomSha256] = [info.attemptId, info.matchId, info.romSha256];
       [activeDelay, activePlayerCount, activeLocalSlot] = [info.delay, info.playerCount, info.localSlot];
-      [coldBoot, hasMismatch, attemptAnyWithdrawn] = [info.coldBoot ?? true, false, roomWithdrawn];
+      activeMode = info.mode ?? 'rollback';
+      [coldBoot, recordsTruncated, hasMismatch, attemptAnyWithdrawn] = [
+        info.coldBoot ?? true,
+        false,
+        false,
+        roomWithdrawn,
+      ];
       [cachedSessionSave, pendingSaveCapture, lastLocalFrame] = [null, null, -1];
       [diagUploaded, trainingUploaded, segmentSeq] = [false, false, 0];
       seenRemoteFrames.fill(-1);
@@ -379,6 +347,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
         playerCount: Math.max(1, Math.min(4, info.playerCount)),
         coldBoot,
         allPlayersConsented,
+        checkpointHashMode: 'combined',
         createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
       });
       syncExportButton();
@@ -419,6 +388,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
           recorder.recordInput(frame, slot, inp);
         }
       }
+      noteRecordTruncation();
     },
     onRemoteInput(attemptId, slot, frame, input, receivedAtMs, emulatedFrameAtArrival) {
       if (!recorder || attemptId !== activeAttemptId || frame < 0 || slot < 0 || slot > 3) return;
@@ -426,7 +396,8 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       if (seenRemoteFrames[idx] === frame) return;
       seenRemoteFrames[idx] = frame;
       recorder.recordInput(frame, slot, input);
-      if (allPlayersConsented && !attemptAnyWithdrawn && !roomWithdrawn) {
+      noteRecordTruncation();
+      if (hasActiveConsent()) {
         recorder.recordArrivalSample({
           slot: slot & 3,
           frame,
@@ -435,6 +406,14 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
           emulatedFrameAtArrival: Math.max(0, Math.trunc(emulatedFrameAtArrival)),
         });
       }
+    },
+    onRecoveredRemoteInput(attemptId, slot, frame, input) {
+      if (!recorder || attemptId !== activeAttemptId || frame < 0 || slot < 0 || slot > 3) return;
+      const idx = (slot & 3) * SEEN_RING_CAP + (frame & (SEEN_RING_CAP - 1));
+      if (seenRemoteFrames[idx] === frame) return;
+      seenRemoteFrames[idx] = frame;
+      recorder.recordInput(frame, slot, input);
+      noteRecordTruncation();
     },
     onConfirmedHash: (attemptId, frame, hash) => {
       if (recorder && attemptId === activeAttemptId && frame >= 0) recorder.recordCheckpoint(frame, hash >>> 0, 0);
@@ -455,9 +434,9 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       if (!res.uploaded) diagUploaded = false;
       return res;
     },
-    async flushTrainingOnAttemptEnd() {
+    async flushTrainingOnAttemptEnd(flushOpts) {
       if (trainingUploaded) return failOutcome('training', 'already-uploaded');
-      if (!allPlayersConsented || attemptAnyWithdrawn || roomWithdrawn) {
+      if (!hasActiveConsent()) {
         return failOutcome('training', 'consent-withdrawn-or-missing');
       }
       if (!recorder || recorder.getArrivalSampleCount() === 0) return failOutcome('training', 'no-arrival-samples');
@@ -465,8 +444,8 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       segmentSeq += 1;
       const res = await uploadLifecycleBundle('training', {
         segment: `seg-${segmentSeq}`,
-        abortCheck: () =>
-          !allPlayersConsented || attemptAnyWithdrawn || roomWithdrawn ? 'consent-withdrawn-or-missing' : null,
+        keepalive: flushOpts?.exit === true,
+        abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
       });
       if (!res.uploaded) trainingUploaded = false;
       return res;

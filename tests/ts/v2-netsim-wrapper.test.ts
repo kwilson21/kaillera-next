@@ -138,5 +138,53 @@ describe('M2 dev-only _knNetsim wrapper', () => {
     h2.dispose();
     assert.equal(Object.getOwnPropertyDescriptor(globalThis, '_knNetsim')?.value, undefined);
     assert.equal(fake2.getClosedCount(), 0);
+
+    // Preserves `this` binding on class-based inner coordinators (isConnected & getMeasuredRttMs)
+    class StatefulCoordinator {
+      private readonly baseRtt = 22;
+      private readonly alive = true;
+      localSlot = 0;
+      getActivePath(): 'direct-1v1' {
+        return 'direct-1v1';
+      }
+      getRttMs() {
+        return this.baseRtt;
+      }
+      sendInputs() {}
+      sendControl() {}
+      onInputs() {
+        return () => {};
+      }
+      onControl() {
+        return () => {};
+      }
+      switchPath() {}
+      close() {}
+      isConnected() {
+        return this.alive;
+      }
+      getMeasuredRttMs() {
+        return this.baseRtt;
+      }
+    }
+    const stateful = new StatefulCoordinator();
+    const h3 = mountPlayNetsimDev({
+      inner: stateful,
+      location: { hostname: '127.0.0.1', search: '?netsim=1' },
+    });
+    try {
+      h3.controller?.enable({ delayMs: 15, dropRate: 0, jitterMs: 0 });
+      const wrapped = h3.transport;
+      assert.equal(
+        'isConnected' in wrapped && typeof wrapped.isConnected === 'function' && wrapped.isConnected(),
+        true,
+      );
+      assert.equal(
+        'getMeasuredRttMs' in wrapped && typeof wrapped.getMeasuredRttMs === 'function' && wrapped.getMeasuredRttMs(1),
+        22 + 30,
+      );
+    } finally {
+      h3.dispose();
+    }
   });
 });

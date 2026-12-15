@@ -56,6 +56,9 @@ export interface LiveEmulatorOptions {
     | ((attemptId: number, slot: number, startFrame: number, frames: readonly N64Input[]) => void)
     | undefined;
   readonly onRemoteInput?: ((attemptId: number, slot: number, frame: number, input: N64Input) => void) | undefined;
+  readonly onRecoveredRemoteInput?:
+    | ((attemptId: number, slot: number, frame: number, input: N64Input) => void)
+    | undefined;
   readonly onConfirmedHash?: ((attemptId: number, frame: number, hash: number) => void) | undefined;
   readonly onStalled?: ((waitingSlots: readonly number[], elapsedMs: number) => void) | undefined;
   readonly onError?: ((code: string, message: string) => void) | undefined;

@@ -1454,3 +1454,35 @@ test('PR 5A-2a: EngineDriver increments predictions on predicted rollback steps 
   runFor(fresh, 550, autoPeers(0));
   assert.equal(fresh.stats.at(-1)?.predictions, 0);
 });
+
+test('solo EngineDriver emits emitLocalInputRecord for local recording without calling sendLocalInput', () => {
+  let now = 0;
+  const attempt = normalizeAttempt(0b1, 0, 0, false);
+  const engine = new FakeCEngine(attempt, () => now);
+  const netSent: unknown[] = [];
+  const recorded: Array<{ attemptId: number; slot: number; frame: number; input: N64Input }> = [];
+  const driver = new EngineDriver(
+    engine,
+    {
+      nowMs: () => now,
+      readLocalInput: () => ({ buttons: 0x8000, lx: 10, ly: -5, cx: 0, cy: 0 }),
+      sendLocalInput: (p) => void netSent.push(p),
+      emitLocalInputRecord: (p) => void recorded.push(p),
+      onStepped() {},
+      emitStats() {},
+      emitStalled() {},
+      emitStallCleared() {},
+      fail() {},
+    },
+    { attemptId: 3, localSlot: 0, activeSlotMask: 0b1, delayFrames: 0, mode: 'rollback' },
+  );
+  for (let i = 0; i < 5; i += 1) {
+    now += 17;
+    driver.tick();
+  }
+  assert.equal(netSent.length, 0);
+  assert.equal(recorded.length >= 4, true);
+  assert.equal(recorded[0]?.attemptId, 3);
+  assert.equal(recorded[0]?.slot, 0);
+  assert.equal(recorded[0]?.input.buttons, 0x8000);
+});

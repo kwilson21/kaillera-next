@@ -101,6 +101,17 @@ function makeHost(gen: number, input: InputSabReader, drain: () => void): Driver
               frames: p.frames,
             },
       ),
+    emitLocalInputRecord: (p) =>
+      post({
+        kind: 'local-input',
+        generation: gen,
+        attemptId: p.attemptId,
+        slot: p.slot,
+        startFrame: p.frame,
+        ackFrame: 0,
+        frames: [p.input],
+        localOnly: true,
+      }),
     onStepped: (simFrame) => {
       drain();
       capturePostStepFrame(gen, simFrame);

@@ -20,6 +20,14 @@ export const TrainingArrivalSampleSchema = z
   })
   .strict();
 
+export const KrecMarkerSchema = z
+  .object({
+    kind: z.enum(['rollback', 'stall', 'resync']),
+    frame: FrameSchema,
+    detail: z.string().max(128).optional(),
+  })
+  .strict();
+
 export const KrecHeaderSchema = z
   .object({
     schemaVersion: z.literal(2),
@@ -40,6 +48,7 @@ export const KrecHeaderSchema = z
     playerCount: z.number().int().min(1).max(4),
     coldBoot: z.boolean(),
     allPlayersConsented: z.boolean(),
+    checkpointHashMode: z.enum(['split', 'combined']).optional(),
     createdAtIso: z.string().datetime(),
   })
   .strict()

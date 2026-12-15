@@ -105,7 +105,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     transport,
     getLocalSlot: () => controller.getLocalSlot(),
     onDesyncNotice: (notice) => void [controller.handleDesyncNotice(notice), resync?.onDesyncNotice(notice)],
-    onSealTailInput: (a, s, f, inp) => session.routeRemoteInput(a, s, f, inp),
+    onSealTailInput: (a, s, f, inp) =>
+      void [opts.onRecoveredRemoteInput?.(a, s, f, inp), session.routeRemoteInput(a, s, f, inp)],
     onGapAsk: (a, f, t, ff, tf) => session.routeGapAsk(a, f, t, ff, tf),
   });
 
@@ -132,8 +133,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         break;
       }
       case 'local-input': {
-        const { attemptId, slot, startFrame, ackFrame, frames, targetSlot } = msg;
+        const { attemptId, slot, startFrame, ackFrame, frames, targetSlot, localOnly } = msg;
         opts.onLocalInput?.(attemptId, slot, startFrame, frames);
+        if (localOnly === true) break;
         const p = encodeInputPacket({
           version: WIRE_VERSION,
           attemptId,

@@ -1,176 +1,32 @@
-import type { GameMode } from '../../shared/protocol/room-schemas.ts';
+import {
+  buildSessionLogsPayload,
+  cleanEndedBy,
+  defaultSendBeacon,
+  makeTimeoutSignal,
+  MAX_CLIENT_EVENTS_PER_BATCH,
+  MAX_DESYNC_QUEUE,
+  MAX_EVENT_QUEUE,
+  MAX_LOG_HTTP_BATCH_BYTES,
+  MAX_LOG_QUEUE,
+  OBSERVABILITY_FETCH_TIMEOUT_MS,
+  OBSERVABILITY_FLUSH_INTERVAL_MS,
+  PAGEHIDE_BEACON_BUDGET_BYTES,
+  type ClientEventInput,
+  type ClientEventsPayload,
+  type DesyncEventInput,
+  type DesyncEventPayload,
+  type FlushReport,
+  type MatchMetricsInput,
+  type MatchMetricsPayload,
+  type ObservabilityBatcherHandle,
+  type ObservabilityBatcherOptions,
+  type ObsPayload,
+  type PagehideDispatchResult,
+  type QueuedLog,
+  type SessionLogContext,
+} from './observability-batcher-types.ts';
 
-export const MAX_LOG_QUEUE = 1000;
-export const MAX_EVENT_QUEUE = 200;
-export const MAX_DESYNC_QUEUE = 64;
-export const MAX_CLIENT_EVENTS_PER_BATCH = 50;
-export const OBSERVABILITY_FLUSH_INTERVAL_MS = 5_000;
-export const OBSERVABILITY_FETCH_TIMEOUT_MS = 8_000;
-export const PAGEHIDE_BEACON_BUDGET_BYTES = 61_440;
-
-export type ObsJsonValue = string | number | boolean | null | ObsJsonValue[] | { [key: string]: ObsJsonValue };
-
-export interface ClientEventInput {
-  readonly type: string;
-  readonly message?: string | null | undefined;
-  readonly meta?: Record<string, ObsJsonValue> | null | undefined;
-  readonly matchId?: string | undefined;
-  readonly slot?: number | undefined;
-  readonly createdAt?: string | undefined;
-}
-
-export interface DesyncEventInput {
-  readonly matchId: string;
-  readonly attemptId: number;
-  readonly slot?: number | undefined;
-  readonly frame: number;
-  readonly field: string;
-  readonly trigger: string;
-  readonly hashes?: ObsJsonValue | undefined;
-  readonly replayMeta?: ObsJsonValue | undefined;
-}
-
-export interface MatchMetricsInput {
-  readonly matchId: string;
-  readonly attemptId: number;
-  readonly slot?: number | undefined;
-  readonly mode?: GameMode | undefined;
-  readonly peerCount?: number | undefined;
-  readonly frames?: number | undefined;
-  readonly durationSec?: number | undefined;
-  readonly endedBy?: string | undefined;
-  readonly mismatchCount?: number | undefined;
-  readonly firstDivergenceFrame?: number | null | undefined;
-  readonly lastCleanFrame?: number | null | undefined;
-  readonly rollbacks?: number | undefined;
-  readonly predictions?: number | undefined;
-  readonly correctPredictions?: number | undefined;
-  readonly maxRollbackDepth?: number | undefined;
-  readonly failedRollbacks?: number | undefined;
-  readonly toleranceHits?: number | undefined;
-  readonly pacingThrottleCount?: number | undefined;
-  readonly gameplayDiagnosis?: string | null | undefined;
-}
-
-export interface SessionLogContext {
-  readonly matchId: string;
-  readonly attemptId: number;
-  readonly slot?: number | undefined;
-  readonly playerName?: string | undefined;
-  readonly mode?: GameMode | undefined;
-  readonly endedBy?: string | undefined;
-  readonly summary?: Record<string, ObsJsonValue> | undefined;
-  readonly context?: Record<string, ObsJsonValue> | null | undefined;
-}
-
-export interface ObservabilityBatcherOptions {
-  readonly roomId: string;
-  readonly fetchImpl: typeof fetch;
-  readonly getReconnectToken: () => string | null;
-  readonly sendBeacon?: ((url: string, data: Blob) => boolean) | undefined;
-  readonly flushIntervalMs?: number | undefined;
-  readonly timeoutMs?: number | undefined;
-  readonly pagehideBudgetBytes?: number | undefined;
-  readonly nowMs?: (() => number) | undefined;
-  readonly nowIso?: (() => string) | undefined;
-  readonly randomId?: (() => string) | undefined;
-  readonly userAgent?: string | undefined;
-}
-
-export interface FlushReport {
-  readonly sent: number;
-  readonly bytesUsed: number;
-  readonly usedBeacon: number;
-}
-
-export interface ObservabilityQueueSizes {
-  readonly logs: number;
-  readonly events: number;
-  readonly desyncs: number;
-  readonly hasPendingMetrics: boolean;
-}
-
-export interface ScreenshotUploadInput {
-  readonly matchId: string;
-  readonly attemptId: number;
-  readonly frame: number;
-  readonly reason: 'desync' | 'freeze';
-  readonly jpegBytes: Uint8Array;
-  readonly slot?: number | undefined;
-}
-
-export interface ObservabilityBatcherHandle {
-  setSessionContext(ctx: SessionLogContext): void;
-  enqueueLog(entry: ObsJsonValue, kind?: 'log' | 'clog' | 'audit'): void;
-  enqueueClientEvent(ev: ClientEventInput): void;
-  recordDesyncEvent(ev: DesyncEventInput): Promise<FlushReport>;
-  updateMatchMetrics(metrics: MatchMetricsInput): void;
-  uploadScreenshot(shot: ScreenshotUploadInput): Promise<boolean>;
-  flush(opts?: { readonly endedBy?: string | undefined }): Promise<FlushReport>;
-  flushOnPageHide(): FlushReport;
-  getQueueSizes(): ObservabilityQueueSizes;
-  dispose(): void;
-}
-
-interface QueuedLog {
-  readonly kind: 'log' | 'clog' | 'audit';
-  readonly seq: number;
-  readonly entry: ObsJsonValue;
-}
-
-interface LogChunkPayload {
-  kind: 'log' | 'clog' | 'audit';
-  firstSeq: number;
-  lastSeq: number;
-  entries: ObsJsonValue[];
-}
-
-interface SessionLogsPayload {
-  roomId: string;
-  matchId: string;
-  attemptId: number;
-  logEpoch: string;
-  auditEpoch: string;
-  slot?: number;
-  playerName?: string;
-  mode?: GameMode;
-  endedBy?: string;
-  summary?: Record<string, ObsJsonValue>;
-  context?: Record<string, ObsJsonValue> | null;
-  chunks?: LogChunkPayload[];
-}
-
-interface ClientEventsPayload {
-  roomId: string;
-  events: ClientEventInput[];
-  userAgent?: string;
-}
-
-type MatchMetricsPayload = MatchMetricsInput & { readonly roomId: string };
-type DesyncEventPayload = DesyncEventInput & { readonly roomId: string };
-type ObsPayload = SessionLogsPayload | ClientEventsPayload | MatchMetricsPayload | DesyncEventPayload;
-
-interface TimeoutSignalHandle {
-  readonly signal: AbortSignal | undefined;
-  readonly cleanup: () => void;
-}
-
-interface PagehideDispatchResult {
-  readonly ok: boolean;
-  readonly bytes: number;
-  readonly beaconed: number;
-}
-
-function makeTimeoutSignal(timeoutMs: number): TimeoutSignalHandle {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
-    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
-  return { signal: undefined, cleanup: () => {} };
-}
-
-const defaultSendBeacon = (): ((url: string, data: Blob) => boolean) | undefined =>
-  typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function'
-    ? navigator.sendBeacon.bind(navigator)
-    : undefined;
+export * from './observability-batcher-types.ts';
 
 /**
  * Pure-ESM client observability batcher (`session-logs`, `desync-events`, `client-events`,
@@ -178,8 +34,8 @@ const defaultSendBeacon = (): ((url: string, data: Blob) => boolean) | undefined
  * - Bounded queues (`MAX_LOG_QUEUE = 1000`, `MAX_EVENT_QUEUE = 200`)
  * - 5 s periodic flush with `AbortSignal.timeout(8_000)`
  * - Immediate flush on desync, match-end, and `pagehide`
- * - `fetch(..., { keepalive: true })` primary + `sendBeacon(url, Blob)` fallback (never query-string token)
- * - Aggregate `<= 60 KiB` (`61_440` B) `pagehide` budget prioritized metrics -> desync -> client -> logs
+ * - Chunked normal HTTP POSTs without `keepalive` to avoid 64 KiB cap rejections on backlogs
+ * - Bounded `<= 60 KiB` `pagehide` `keepalive` + `sendBeacon(url, Blob)` fallback skipping in-flight items
  */
 export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): ObservabilityBatcherHandle {
   const encoder = new TextEncoder();
@@ -187,26 +43,26 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
   const budgetCap = Math.max(256, opts.pagehideBudgetBytes ?? PAGEHIDE_BEACON_BUDGET_BYTES);
   const sendBeacon = opts.sendBeacon ?? defaultSendBeacon();
   const makeEpoch = () =>
-    opts.randomId ? opts.randomId() : (globalThis.crypto?.randomUUID?.() ?? `ep-${Date.now()}`).slice(0, 64);
+    (opts.randomId ? opts.randomId() : (globalThis.crypto?.randomUUID?.() ?? `ep-${Date.now()}`)).slice(0, 64);
 
-  const logEpoch = makeEpoch();
-  const auditEpoch = makeEpoch();
-  let nextLogSeq = 0;
-  let nextAuditSeq = 0;
-  let disposed = false;
+  let logEpoch = makeEpoch();
+  let auditEpoch = makeEpoch();
+  let [nextLogSeq, nextAuditSeq, disposed] = [0, 0, false];
   let flushInFlight: Promise<FlushReport> | null = null;
+  let followUpNeeded = false;
+  let followUpEndedBy: string | undefined;
 
   let sessionCtx: SessionLogContext | null = null;
   let pendingMetrics: MatchMetricsInput | null = null;
+  let inFlightMetrics: MatchMetricsInput | null = null;
   const logQueue: QueuedLog[] = [];
   const eventQueue: ClientEventInput[] = [];
   const desyncQueue: DesyncEventInput[] = [];
+  const inFlightDesyncs = new Set<DesyncEventInput>();
+  const inFlightEvents = new Set<ClientEventInput>();
+  const inFlightLogs = new Set<QueuedLog>();
 
   const normUserAgent = opts.userAgent ? opts.userAgent.slice(0, 256) : undefined;
-  const cleanEndedBy = (v: string | undefined): string | undefined => {
-    const trimmed = v?.trim();
-    return trimmed ? trimmed.slice(0, 32) : undefined;
-  };
   const removeSent = <T>(queue: T[], sent: readonly T[]): void => {
     const sentSet = new Set(sent);
     const keep = queue.filter((item) => !sentSet.has(item));
@@ -222,11 +78,9 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(payload),
-        keepalive: true,
       };
       if (signal) init.signal = signal;
-      const res = await opts.fetchImpl(url, init);
-      return res.ok;
+      return (await opts.fetchImpl(url, init)).ok;
     } catch {
       return false;
     } finally {
@@ -234,34 +88,26 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
     }
   };
 
-  const buildLogPayload = (items: readonly QueuedLog[], endedBy?: string): SessionLogsPayload | null => {
-    if (!sessionCtx) return null;
-    const chunks: LogChunkPayload[] = [];
+  const nextLogBatch = (items: readonly QueuedLog[], maxBytes: number): QueuedLog[] => {
+    const head = items[0]!;
+    const headCtx = head.ctx ?? sessionCtx;
+    if (!headCtx) return [];
+    const batch: QueuedLog[] = [];
     for (const item of items) {
-      const last = chunks[chunks.length - 1];
-      if (last && last.kind === item.kind && item.seq === last.lastSeq + 1 && last.entries.length < 1000) {
-        last.entries.push(item.entry);
-        last.lastSeq = item.seq;
-      } else {
-        chunks.push({ kind: item.kind, firstSeq: item.seq, lastSeq: item.seq, entries: [item.entry] });
+      const itemCtx = item.ctx ?? sessionCtx;
+      if (!itemCtx || itemCtx.matchId !== headCtx.matchId || itemCtx.attemptId !== headCtx.attemptId) break;
+      if (item.logEpoch !== head.logEpoch || item.auditEpoch !== head.auditEpoch) break;
+      batch.push(item);
+      if (batch.length > 1) {
+        const probe = buildSessionLogsPayload(opts.roomId, headCtx, head.logEpoch, head.auditEpoch, batch);
+        if (byteLen(JSON.stringify(probe)) > maxBytes || (probe.chunks?.length ?? 0) > 32) {
+          batch.pop();
+          break;
+        }
       }
+      if (batch.length >= 1000) break;
     }
-    const payload: SessionLogsPayload = {
-      roomId: opts.roomId,
-      matchId: sessionCtx.matchId,
-      attemptId: sessionCtx.attemptId,
-      logEpoch,
-      auditEpoch,
-    };
-    if (sessionCtx.slot !== undefined) payload.slot = sessionCtx.slot;
-    if (sessionCtx.playerName !== undefined) payload.playerName = sessionCtx.playerName;
-    if (sessionCtx.mode !== undefined) payload.mode = sessionCtx.mode;
-    const resolvedEnd = cleanEndedBy(endedBy) ?? cleanEndedBy(sessionCtx.endedBy);
-    if (resolvedEnd) payload.endedBy = resolvedEnd;
-    if (sessionCtx.summary !== undefined) payload.summary = sessionCtx.summary;
-    if (sessionCtx.context !== undefined) payload.context = sessionCtx.context;
-    if (chunks.length > 0) payload.chunks = chunks.slice(-32);
-    return payload;
+    return batch;
   };
 
   const runFlush = async (endedBy?: string): Promise<FlushReport> => {
@@ -272,40 +118,90 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
     let bytesUsed = 0;
 
     if (pendingMetrics) {
-      const { endedBy: mEnd, ...mRest } = pendingMetrics;
+      const snap = pendingMetrics;
+      const { endedBy: mEnd, ...mRest } = snap;
       const endTag = cleanEndedBy(mEnd) ?? cleanEndedBy(endedBy);
       const body: MatchMetricsPayload = endTag
         ? { roomId: opts.roomId, ...mRest, endedBy: endTag }
         : { roomId: opts.roomId, ...mRest };
-      if (await postWithAuth('/api/v2/observability/match-metrics', token, body)) {
-        if (pendingMetrics && pendingMetrics.matchId === mRest.matchId && pendingMetrics.attemptId === mRest.attemptId)
-          pendingMetrics = null;
-        sent += 1;
-        bytesUsed += byteLen(JSON.stringify(body));
+      inFlightMetrics = snap;
+      try {
+        if (await postWithAuth('/api/v2/observability/match-metrics', token, body)) {
+          if (pendingMetrics === snap) pendingMetrics = null;
+          sent += 1;
+          bytesUsed += byteLen(JSON.stringify(body));
+        }
+      } finally {
+        if (inFlightMetrics === snap) inFlightMetrics = null;
       }
     }
+
     while (desyncQueue.length > 0 && !disposed) {
       const item = desyncQueue[0]!;
       const body: DesyncEventPayload = { roomId: opts.roomId, ...item };
-      if (!(await postWithAuth('/api/v2/observability/desync-events', token, body))) break;
+      inFlightDesyncs.add(item);
+      let ok = false;
+      try {
+        ok = await postWithAuth('/api/v2/observability/desync-events', token, body);
+      } finally {
+        inFlightDesyncs.delete(item);
+      }
+      if (!ok) break;
       removeSent(desyncQueue, [item]);
       sent += 1;
       bytesUsed += byteLen(JSON.stringify(body));
     }
+
     while (eventQueue.length > 0 && !disposed) {
       const batch = eventQueue.slice(0, MAX_CLIENT_EVENTS_PER_BATCH);
       const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
       if (normUserAgent) body.userAgent = normUserAgent;
-      if (!(await postWithAuth('/api/v2/observability/client-events', token, body))) break;
+      for (const ev of batch) inFlightEvents.add(ev);
+      let ok = false;
+      try {
+        ok = await postWithAuth('/api/v2/observability/client-events', token, body);
+      } finally {
+        for (const ev of batch) inFlightEvents.delete(ev);
+      }
+      if (!ok) break;
       removeSent(eventQueue, batch);
       sent += 1;
       bytesUsed += byteLen(JSON.stringify(body));
     }
-    if ((logQueue.length > 0 || cleanEndedBy(endedBy)) && sessionCtx && !disposed) {
-      const taken = logQueue.slice(0, logQueue.length);
-      const body = buildLogPayload(taken, endedBy);
-      if (body && (await postWithAuth('/api/v2/observability/session-logs', token, body))) {
-        removeSent(logQueue, taken);
+
+    let sentEndedByForCurrent = false;
+    while (logQueue.length > 0 && !disposed) {
+      const eligible = logQueue.filter((l) => (l.ctx ?? sessionCtx) !== null);
+      if (eligible.length === 0) break;
+      const batch = nextLogBatch(eligible, MAX_LOG_HTTP_BATCH_BYTES);
+      const batchCtx = batch[0]!.ctx ?? sessionCtx!;
+      const isCurrent =
+        sessionCtx !== null && batchCtx.matchId === sessionCtx.matchId && batchCtx.attemptId === sessionCtx.attemptId;
+      const body = buildSessionLogsPayload(
+        opts.roomId,
+        batchCtx,
+        batch[0]!.logEpoch,
+        batch[0]!.auditEpoch,
+        batch,
+        isCurrent ? endedBy : undefined,
+      );
+      for (const item of batch) inFlightLogs.add(item);
+      let ok = false;
+      try {
+        ok = await postWithAuth('/api/v2/observability/session-logs', token, body);
+      } finally {
+        for (const item of batch) inFlightLogs.delete(item);
+      }
+      if (!ok) break;
+      if (isCurrent && cleanEndedBy(endedBy)) sentEndedByForCurrent = true;
+      removeSent(logQueue, batch);
+      sent += 1;
+      bytesUsed += byteLen(JSON.stringify(body));
+    }
+
+    if (!sentEndedByForCurrent && cleanEndedBy(endedBy) && sessionCtx && !disposed) {
+      const body = buildSessionLogsPayload(opts.roomId, sessionCtx, logEpoch, auditEpoch, [], endedBy);
+      if (await postWithAuth('/api/v2/observability/session-logs', token, body)) {
         sent += 1;
         bytesUsed += byteLen(JSON.stringify(body));
       }
@@ -315,8 +211,19 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
 
   const flush = (flushOpts?: { readonly endedBy?: string | undefined }): Promise<FlushReport> => {
     if (disposed) return Promise.resolve({ sent: 0, bytesUsed: 0, usedBeacon: 0 });
-    if (flushInFlight) return flushInFlight;
-    const p = runFlush(flushOpts?.endedBy).finally(() => {
+    const reqEndedBy = cleanEndedBy(flushOpts?.endedBy);
+    if (flushInFlight) {
+      followUpNeeded = true;
+      if (reqEndedBy) followUpEndedBy = reqEndedBy;
+      return flushInFlight.then((first) => {
+        if (!followUpNeeded || disposed) return first;
+        const nextEnd = followUpEndedBy;
+        followUpNeeded = false;
+        followUpEndedBy = undefined;
+        return flush({ endedBy: nextEnd });
+      });
+    }
+    const p = runFlush(reqEndedBy).finally(() => {
       if (flushInFlight === p) flushInFlight = null;
     });
     flushInFlight = p;
@@ -379,22 +286,25 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       return true;
     };
 
-    if (pendingMetrics) {
-      const { endedBy: mEnd, ...mRest } = pendingMetrics;
+    if (pendingMetrics && !(pendingMetrics === inFlightMetrics && cleanEndedBy(inFlightMetrics.endedBy))) {
+      const snap = pendingMetrics;
+      const { endedBy: mEnd, ...mRest } = snap;
       const metricsBody: MatchMetricsPayload = {
         roomId: opts.roomId,
         ...mRest,
         endedBy: cleanEndedBy(mEnd) ?? 'pagehide',
       };
-      if (take('/api/v2/observability/match-metrics', metricsBody)) pendingMetrics = null;
+      if (take('/api/v2/observability/match-metrics', metricsBody) && pendingMetrics === snap) {
+        pendingMetrics = null;
+      }
     }
-    while (desyncQueue.length > 0) {
-      const item = desyncQueue[0]!;
+    for (const item of desyncQueue.filter((d) => !inFlightDesyncs.has(d))) {
       if (!take('/api/v2/observability/desync-events', { roomId: opts.roomId, ...item })) break;
       removeSent(desyncQueue, [item]);
     }
-    if (eventQueue.length > 0 && remaining > 128) {
-      for (let batch = eventQueue.slice(-MAX_CLIENT_EVENTS_PER_BATCH); batch.length > 0;) {
+    const pendingEvents = eventQueue.filter((e) => !inFlightEvents.has(e));
+    if (pendingEvents.length > 0 && remaining > 128) {
+      for (let batch = pendingEvents.slice(-MAX_CLIENT_EVENTS_PER_BATCH); batch.length > 0;) {
         const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
         if (normUserAgent) body.userAgent = normUserAgent;
         if (take('/api/v2/observability/client-events', body)) {
@@ -405,10 +315,28 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         batch = batch.slice(Math.ceil(batch.length / 2));
       }
     }
-    if (logQueue.length > 0 && sessionCtx && remaining > 256) {
-      for (let slice = logQueue.slice(-100); slice.length > 0;) {
-        const body = buildLogPayload(slice, 'pagehide');
-        if (body && take('/api/v2/observability/session-logs', body)) {
+    const pendingLogs = logQueue.filter((l) => !inFlightLogs.has(l) && (l.ctx ?? sessionCtx) !== null);
+    if (pendingLogs.length > 0 && remaining > 256) {
+      const firstCtx = pendingLogs[0]!.ctx ?? sessionCtx!;
+      const groupLogs = pendingLogs
+        .filter(
+          (l) =>
+            (l.ctx ?? sessionCtx)?.matchId === firstCtx.matchId &&
+            (l.ctx ?? sessionCtx)?.attemptId === firstCtx.attemptId &&
+            l.logEpoch === pendingLogs[0]!.logEpoch &&
+            l.auditEpoch === pendingLogs[0]!.auditEpoch,
+        )
+        .slice(-100);
+      for (let slice = groupLogs; slice.length > 0;) {
+        const body = buildSessionLogsPayload(
+          opts.roomId,
+          firstCtx,
+          slice[0]!.logEpoch,
+          slice[0]!.auditEpoch,
+          slice,
+          'pagehide',
+        );
+        if (take('/api/v2/observability/session-logs', body)) {
           removeSent(logQueue, slice);
           break;
         }
@@ -431,14 +359,18 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
   return {
     setSessionContext(ctx) {
       if (disposed) return;
-      if (sessionCtx && sessionCtx.matchId !== ctx.matchId) [nextLogSeq, nextAuditSeq] = [0, 0];
+      if (sessionCtx && (sessionCtx.matchId !== ctx.matchId || sessionCtx.attemptId !== ctx.attemptId)) {
+        logEpoch = makeEpoch();
+        auditEpoch = makeEpoch();
+        [nextLogSeq, nextAuditSeq] = [0, 0];
+      }
       sessionCtx = ctx;
     },
     enqueueLog(entry, kind = 'log') {
       if (disposed) return;
       const seq = kind === 'audit' ? nextAuditSeq++ : nextLogSeq++;
       if (logQueue.length >= MAX_LOG_QUEUE) logQueue.shift();
-      logQueue.push({ kind, seq, entry });
+      logQueue.push({ kind, seq, entry, ctx: sessionCtx, logEpoch, auditEpoch });
     },
     enqueueClientEvent(ev) {
       if (disposed) return;
