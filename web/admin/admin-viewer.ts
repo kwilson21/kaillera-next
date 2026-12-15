@@ -342,36 +342,37 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
             },
             () => undefined,
           );
-          void req(`/admin/api/krec-artifacts?match_id=${encodeURIComponent(data.match_id)}`, ctrl.signal).then(
-            (j) => {
-              const arts = m.parseKrecArtifactsResponse(j);
-              if (disposed || sessionView !== v || !arts || arts.length === 0) return;
-              const card = h('div', 'tl-card');
-              card.append(h('div', 'tl-title', `KREC artifacts (${arts.length})`));
-              for (const art of arts) {
-                const rowEl = h('div', 'krec-artifact-row');
-                const metaText = `${art.lifecycle} · attempt ${art.attempt_id} · ${art.size_bytes}B · cold=${art.cold_boot ? 'yes' : 'no'} · consent=${art.all_players_consented ? 'yes' : 'no'}`;
-                const btn = h('button', 'btn-small', 'Download .krec.gz', { type: 'button' });
-                btn.addEventListener('click', () => {
-                  if (btn.disabled) return;
-                  btn.disabled = true;
-                  const dlUrl = `/admin/api/krec-artifacts/${encodeURIComponent(art.artifact_id)}/download`;
-                  void triggerBlobDownload(
-                    v,
-                    dlUrl,
-                    `${art.artifact_id}.krec.gz`,
-                    'Could not download .krec artifact',
-                  ).finally(() => {
-                    if (!disposed && sessionView === v) btn.disabled = false;
+          void m
+            .loadAllKrecArtifacts(data.match_id, (url) => req(url, ctrl.signal))
+            .then(
+              (arts) => {
+                if (disposed || sessionView !== v || arts.length === 0) return;
+                const card = h('div', 'tl-card');
+                card.append(h('div', 'tl-title', `KREC artifacts (${arts.length})`));
+                for (const art of arts) {
+                  const rowEl = h('div', 'krec-artifact-row');
+                  const metaText = `${art.lifecycle} · attempt ${art.attempt_id} · ${art.size_bytes}B · cold=${art.cold_boot ? 'yes' : 'no'} · consent=${art.all_players_consented ? 'yes' : 'no'}`;
+                  const btn = h('button', 'btn-small', 'Download .krec.gz', { type: 'button' });
+                  btn.addEventListener('click', () => {
+                    if (btn.disabled) return;
+                    btn.disabled = true;
+                    const dlUrl = `/admin/api/krec-artifacts/${encodeURIComponent(art.artifact_id)}/download`;
+                    void triggerBlobDownload(
+                      v,
+                      dlUrl,
+                      `${art.artifact_id}.krec.gz`,
+                      'Could not download .krec artifact',
+                    ).finally(() => {
+                      if (!disposed && sessionView === v) btn.disabled = false;
+                    });
                   });
-                });
-                rowEl.append(h('span', undefined, `${metaText} `), btn);
-                card.append(rowEl);
-              }
-              krecHost.replaceChildren(card);
-            },
-            () => undefined,
-          );
+                  rowEl.append(h('span', undefined, `${metaText} `), btn);
+                  card.append(rowEl);
+                }
+                krecHost.replaceChildren(card);
+              },
+              () => undefined,
+            );
         }
         void req(`/admin/api/session-timeline?${qs}`, ctrl.signal).then(
           (j) => {

@@ -283,6 +283,12 @@ export function isMatchIdForRoom(matchId: string, roomId: string): boolean {
   );
 }
 
+export function isMatchIdForRoomAttempt(matchId: string, roomId: string, attemptId: number): boolean {
+  if (!isMatchIdForRoom(matchId, roomId)) return false;
+  const prefix = `${roomId}-${attemptId}`;
+  return matchId === prefix || matchId.startsWith(`${prefix}-`);
+}
+
 export function rejectQueryToken(c: Context): Response | null {
   return new URL(c.req.url).searchParams.has('reconnectToken')
     ? c.json({ error: 'Query-string reconnectToken is forbidden (D17)' }, 400)

@@ -125,6 +125,36 @@ export async function handleArtifactUpload(
   if (!deps.krecBucket) {
     return c.json({ error: 'R2 upload bucket not configured' }, 503);
   }
+  if (claims.lifecycle === 'training' || claims.lifecycle === 'shared') {
+    let consentOk = Boolean(claims.allPlayersConsented);
+    if (claims.pid && claims.seatGeneration !== undefined) {
+      const liveScope = await deps.rooms.validateUploadScope(claims.roomId, {
+        pid: claims.pid,
+        seatGeneration: claims.seatGeneration,
+        attemptId: claims.attemptId,
+        slot: claims.slot,
+      });
+      consentOk =
+        liveScope.ok &&
+        Boolean(liveScope.captureAllowed) &&
+        Boolean(liveScope.allAttemptConsented) &&
+        !liveScope.anyContributorWithdrawn;
+    } else {
+      const rv = await deps.rooms.getRoomView(claims.roomId);
+      const seats = rv ? rv.seats.filter((s) => s.pid !== null) : [];
+      consentOk =
+        rv !== null &&
+        rv.state !== 'closed' &&
+        rv.attemptId === claims.attemptId &&
+        rv.captureAllowed &&
+        !rv.anyContributorWithdrawn &&
+        seats.length > 0 &&
+        seats.every((s) => s.trainingConsent === 'consented');
+    }
+    if (!consentOk) {
+      return c.json({ error: 'Player consent withdrawn or attempt consent check failed' }, 403);
+    }
+  }
 
   const read = await readLimitedBytes(c.req.raw, claims.maxBytes, deps.uploadReadDeadlineMs ?? UPLOAD_READ_DEADLINE_MS);
   if (read.kind === 'timeout') {
@@ -169,7 +199,13 @@ export async function handleArtifactUpload(
              artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
              core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(object_key) DO NOTHING`,
+           ON CONFLICT(object_key) DO UPDATE SET
+             size_bytes = excluded.size_bytes,
+             session_save_key = COALESCE(excluded.session_save_key, krec_artifacts.session_save_key),
+             expires_at = CASE
+               WHEN excluded.expires_at > krec_artifacts.expires_at THEN excluded.expires_at
+               ELSE krec_artifacts.expires_at
+             END`,
         )
         .bind(
           crypto.randomUUID(),
@@ -281,11 +317,14 @@ export function registerUploadRoutes({
       return c.json({ error: 'Room view unavailable for consent verification' }, 403);
     }
     const occupiedSeats = roomView ? roomView.seats.filter((s) => s.pid !== null) : [];
+    const scopeConsented = scope.allAttemptConsented ?? true;
     const allSeatedConsented = !needsConsentCheck
       ? true
-      : occupiedSeats.length > 0 && occupiedSeats.every((s) => s.trainingConsent === 'consented');
+      : scopeConsented && occupiedSeats.length > 0 && occupiedSeats.every((s) => s.trainingConsent === 'consented');
     const roomWithdrawn = Boolean(
-      roomView?.anyContributorWithdrawn || occupiedSeats.some((s) => s.trainingConsent === 'withdrawn'),
+      scope.anyContributorWithdrawn ||
+      roomView?.anyContributorWithdrawn ||
+      occupiedSeats.some((s) => s.trainingConsent === 'withdrawn'),
     );
     const authoritativeHeader = {
       ...body.header,
@@ -363,6 +402,8 @@ export function registerUploadRoutes({
         matchId: authoritativeHeader.matchId,
         attemptId: scope.attemptId,
         slot: scope.slot,
+        pid: claims.pid,
+        seatGeneration: scope.seatGeneration,
         artifactKind: isSessionSave ? 'session-save' : authoritativeHeader.lifecycle,
         lifecycle: authoritativeHeader.lifecycle,
         r2Key: targetObjectKey,

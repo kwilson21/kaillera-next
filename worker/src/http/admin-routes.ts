@@ -287,14 +287,16 @@ export function registerAdminRoutes(
 
   getAdmin('/krec-artifacts', async (c, db) => {
     const params = new URL(c.req.url).searchParams;
+    const matchId = (params.get('match_id') ?? '').trim();
     const paging = parseAdminPaging(params);
     if (!paging) return c.json({ error: 'Invalid pagination parameter' }, 400);
     return c.json(
       await queryKrecArtifacts(
         db,
         {
-          matchId: (params.get('match_id') ?? '').trim(),
+          matchId,
           lifecycle: (params.get('lifecycle') ?? '').trim(),
+          omitDateCutoff: matchId.length > 0 && !params.has('days'),
           paging,
         },
         nowMs(),

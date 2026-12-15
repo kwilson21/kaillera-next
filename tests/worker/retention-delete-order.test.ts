@@ -432,4 +432,68 @@ describe('C-R2-3-LIFECYCLES-RETENTION: delete-R2-before-D1 ordering, retry queue
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('expires standalone observability-only match_retention rows across all 7 D1 tables without deleting unrelated client_events', async () => {
+    const db = openFullV1AndV2Db();
+    const clockMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const krecBucket = createInMemoryR2Bucket(() => clockMs);
+    const ogBucket = createInMemoryR2Bucket(() => clockMs);
+    try {
+      const oldCreated = '2026-10-01T00:00:00Z';
+      const oldExpired = '2026-11-01T00:00:00Z';
+      const shotKey = 'diagnostics/m-obs-only/screenshots/0-10.jpg';
+      await krecBucket.put(shotKey, new Uint8Array([1, 2, 3]));
+      db.prepare(
+        "INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at, evicted_at) VALUES (?, ?, ?, 'normal', ?, ?)",
+      ).run('m-obs-only', 'ROOM1', oldCreated, oldCreated, oldExpired);
+      db.prepare(
+        'INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at) VALUES (?, 0, 10, NULL, ?, 3, ?)',
+      ).run('m-obs-only', shotKey, oldCreated);
+      db.prepare(
+        'INSERT INTO desync_events (match_id, frame, field, slot, "trigger", created_at) VALUES (?, 10, ?, 0, ?, ?)',
+      ).run('m-obs-only', 'rdram', 'auto', oldCreated);
+      db.prepare(
+        'INSERT INTO session_logs (match_id, room, slot, player_name, mode, summary, log_data, ended_by, ip_hash, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run('m-obs-only', 'ROOM1', 'Alice', 'rollback', '{}', '[]', 'normal', 'h1', oldCreated, oldCreated);
+      db.prepare(
+        'INSERT INTO session_log_chunks (match_id, slot, kind, first_seq, last_seq, entries, size) VALUES (?, 0, ?, 0, 0, ?, 10)',
+      ).run('m-obs-only', 'log', '["hi"]');
+      db.prepare(
+        'INSERT INTO session_log_evictions (match_id, slot, kind, entries, through_seq) VALUES (?, 0, ?, 1, 0)',
+      ).run('m-obs-only', 'log');
+      db.prepare(
+        'INSERT INTO match_metrics (match_id, mode, peer_count, frames, duration_sec, created_at) VALUES (?, ?, 2, 600, 10, ?)',
+      ).run('m-obs-only', 'rollback', oldCreated);
+      db.prepare(
+        'INSERT INTO client_events (type, message, meta, room, slot, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+      ).run('stall', 'stalled', '{"match_id":"m-obs-only"}', 'ROOM1', oldCreated);
+      // Unrelated client event must remain untouched.
+      db.prepare(
+        'INSERT INTO client_events (type, message, meta, room, slot, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+      ).run('stall', 'keep', '{"match_id":"m-other"}', 'ROOM1', oldCreated);
+
+      const cron = createCloudflareCronDeps(
+        { DB: wrapSqliteAsD1(db), KREC_BUCKET: krecBucket, OG_PREVIEWS_BUCKET: ogBucket },
+        clockMs,
+      );
+      const res = await cron.r2OrphanSweep?.();
+      assert.equal(res?.ok, true);
+      assert.equal(krecBucket.objects.has(shotKey), false);
+      for (const tbl of [
+        'screenshots',
+        'desync_events',
+        'session_log_chunks',
+        'session_log_evictions',
+        'session_logs',
+        'match_metrics',
+        'match_retention',
+      ]) {
+        assert.equal(db.prepare(`SELECT COUNT(*) AS c FROM ${tbl} WHERE match_id = 'm-obs-only'`).get()?.c, 0, tbl);
+      }
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM client_events').get()?.c, 1);
+      assert.equal(db.prepare('SELECT meta FROM client_events').get()?.meta, '{"match_id":"m-other"}');
+    } finally {
+      db.close();
+    }
+  });
 });

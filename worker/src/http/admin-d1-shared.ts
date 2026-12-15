@@ -211,12 +211,21 @@ function mapKrecArtifactRow(row: SqlRow): AdminKrecArtifactRow {
 
 export async function queryKrecArtifacts(
   db: D1DatabaseLike,
-  filter: { readonly matchId: string; readonly lifecycle: string; readonly paging: AdminPaging },
+  filter: {
+    readonly matchId: string;
+    readonly lifecycle: string;
+    readonly paging: AdminPaging;
+    readonly omitDateCutoff?: boolean;
+  },
   nowMs: number,
 ): Promise<{ readonly total: number; readonly entries: readonly AdminKrecArtifactRow[] }> {
   const cutoffSec = Math.floor(nowMs / 1000) - filter.paging.days * 86_400;
-  const clauses: string[] = ["datetime(created_at) > datetime(?, 'unixepoch')"];
-  const binds: SqlValue[] = [cutoffSec];
+  const clauses: string[] = [];
+  const binds: SqlValue[] = [];
+  if (!filter.omitDateCutoff) {
+    clauses.push("datetime(created_at) > datetime(?, 'unixepoch')");
+    binds.push(cutoffSec);
+  }
   if (filter.matchId.length > 0) {
     clauses.push('match_id = ?');
     binds.push(filter.matchId);
@@ -225,18 +234,18 @@ export async function queryKrecArtifacts(
     clauses.push('lifecycle = ?');
     binds.push(filter.lifecycle);
   }
-  const whereSql = clauses.join(' AND ');
+  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const cols =
     'artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key, core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at';
   try {
     const countRes = await db
-      .prepare(`SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE ${whereSql}`)
+      .prepare(`SELECT COUNT(*) AS cnt FROM krec_artifacts ${whereClause}`)
       .bind(...binds)
       .all();
     const total = asInt(countRes.results[0]?.['cnt']) ?? 0;
     const { results } = await db
       .prepare(
-        `SELECT ${cols} FROM krec_artifacts WHERE ${whereSql} ORDER BY created_at DESC, attempt_id DESC LIMIT ? OFFSET ?`,
+        `SELECT ${cols} FROM krec_artifacts ${whereClause} ORDER BY created_at DESC, attempt_id DESC LIMIT ? OFFSET ?`,
       )
       .bind(...binds, filter.paging.limit, filter.paging.offset)
       .all();

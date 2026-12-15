@@ -127,6 +127,8 @@ export const parseFeedbackResponse = (b: JsonValue): FeedbackEntry[] | null => l
 export const parseTimelineResponse = (b: JsonValue): ClientEventEntry[] | null =>
   dec(z.object({ events: z.array(EvtS) }), b)?.events ?? null;
 export const parseCaptureFrameResponse = (b: JsonValue): CaptureFrameData | null => dec(FrameS, b);
+export const parseKrecArtifactsPage = (b: JsonValue): { total: number; entries: KrecArtifactEntry[] } | null =>
+  dec(z.object({ total: z.number().int().min(0), entries: z.array(KrecArtifactS) }), b);
 export const parseKrecArtifactsResponse = (b: JsonValue): KrecArtifactEntry[] | null => listOf(KrecArtifactS, b);
 export const parseMatchMetricsResponse = (b: JsonValue): MatchMetricsEntry | null => dec(MatchMetricsS, b);
 export const parseDesyncEventsResponse = (b: JsonValue): { matchId: string; events: DesyncEventEntry[] } | null => {
@@ -344,4 +346,22 @@ export function computeTimelineSummary(events: readonly ClientEventEntry[]): Tim
     participants: [...participants].sort((a, b) => a - b),
     errors: [...errMap.entries()].sort((a, b) => b[1] - a[1]).map(([type, count]) => ({ type, count })),
   };
+}
+
+export async function loadAllKrecArtifacts(
+  matchId: string,
+  fetchJson: (url: string) => Promise<JsonValue>,
+): Promise<KrecArtifactEntry[]> {
+  const collected: KrecArtifactEntry[] = [];
+  const baseUrl = `/admin/api/krec-artifacts?match_id=${encodeURIComponent(matchId)}`;
+  for (let offset = 0; ;) {
+    const j = await fetchJson(offset === 0 ? baseUrl : `${baseUrl}&limit=200&offset=${offset}`);
+    const page = parseKrecArtifactsPage(j);
+    const batch = page ? page.entries : (parseKrecArtifactsResponse(j) ?? []);
+    if (batch.length === 0) break;
+    collected.push(...batch);
+    if (!page || collected.length >= page.total) break;
+    offset += batch.length;
+  }
+  return collected;
 }

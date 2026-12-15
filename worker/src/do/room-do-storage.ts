@@ -128,6 +128,8 @@ export interface UploadScopeResult {
   readonly romSha256?: string | null;
   readonly sessionSaveHash?: string | null;
   readonly captureAllowed?: boolean;
+  readonly allAttemptConsented?: boolean;
+  readonly anyContributorWithdrawn?: boolean;
 }
 
 export interface RoomDOControllerOptions {
@@ -215,6 +217,8 @@ export const UploadScopeResponseSchema = z.object({
   romSha256: z.string().nullable().optional(),
   sessionSaveHash: z.string().nullable().optional(),
   captureAllowed: z.boolean().optional(),
+  allAttemptConsented: z.boolean().optional(),
+  anyContributorWithdrawn: z.boolean().optional(),
 });
 
 export const VerifyMemberResponseSchema = z.object({
@@ -270,6 +274,8 @@ interface MutableUploadScopeRes {
   romSha256?: string | null;
   sessionSaveHash?: string | null;
   captureAllowed?: boolean;
+  allAttemptConsented?: boolean;
+  anyContributorWithdrawn?: boolean;
 }
 
 interface MutableVerifyMemberRes {
@@ -292,6 +298,8 @@ export function toUploadScopeResult(parsed: z.infer<typeof UploadScopeResponseSc
   if (parsed.romSha256 !== undefined) result.romSha256 = parsed.romSha256;
   if (parsed.sessionSaveHash !== undefined) result.sessionSaveHash = parsed.sessionSaveHash;
   if (parsed.captureAllowed !== undefined) result.captureAllowed = parsed.captureAllowed;
+  if (parsed.allAttemptConsented !== undefined) result.allAttemptConsented = parsed.allAttemptConsented;
+  if (parsed.anyContributorWithdrawn !== undefined) result.anyContributorWithdrawn = parsed.anyContributorWithdrawn;
   return result;
 }
 

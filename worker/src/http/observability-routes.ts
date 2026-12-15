@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { hashClientIp, verifyReconnectToken } from '../auth/tokens.ts';
 import { isSafeR2Segment } from './admin-d1-shared.ts';
+import { ingestSessionLogsAtomic } from './observability-logs.ts';
 import {
   ClientEventsIngestBodySchema,
   DesyncEventsIngestBodySchema,
@@ -15,8 +16,6 @@ import {
   SCREENSHOT_MAX_H,
   SCREENSHOT_MAX_W,
   SESSION_LOG_CHUNK_MAX_BYTES,
-  SESSION_LOG_MATCH_CAP_BYTES,
-  SESSION_LOG_UPSERT_SQL,
   ScreenshotJsonBodySchema,
   ScreenshotQuerySchema,
   SessionLogsIngestBodySchema,
@@ -25,12 +24,12 @@ import {
   decodeBase64Bytes,
   flagMatchRetention,
   isMatchIdForRoom,
+  isMatchIdForRoomAttempt,
   jsonReadErrorResponse,
   obsClientIp,
   parseLimitedStrictJson,
   readLimitedBytes,
   rejectQueryToken,
-  sqlInt,
   sqlStr,
   toSqliteUtc,
   toSqliteUtcFromIso,
@@ -74,8 +73,8 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
       nowMs: now,
     });
     if (!auth.ok) return auth.response;
-    if (!isMatchIdForRoom(body.matchId, body.roomId)) {
-      return c.json({ error: 'matchId does not belong to roomId' }, 403);
+    if (!isMatchIdForRoomAttempt(body.matchId, body.roomId, body.attemptId)) {
+      return c.json({ error: 'matchId does not belong to roomId/attemptId' }, 403);
     }
     if (!deps.db) return c.json({ error: 'Observability database not configured' }, 503);
 
@@ -101,9 +100,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
 
     try {
       const existingRes = await deps.db
-        .prepare(
-          'SELECT player_name, mode, summary, ended_by, last_seq, log_epoch, audit_last_seq, audit_epoch FROM session_logs WHERE match_id = ? AND slot = ?',
-        )
+        .prepare('SELECT player_name, mode, summary, ended_by FROM session_logs WHERE match_id = ? AND slot = ?')
         .bind(body.matchId, auth.slot)
         .all();
       const existing = existingRes.results[0];
@@ -116,81 +113,34 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
         body.summary !== undefined
           ? JSON.stringify(body.summary)
           : (existing ? sqlStr(existing['summary']) : '') || '{}';
-      const storedLogEpoch = existing ? sqlStr(existing['log_epoch']) : '';
-      const storedAuditEpoch = existing ? sqlStr(existing['audit_epoch']) : '';
-      let maxLogSeq =
-        existing && (!logEpoch || logEpoch === storedLogEpoch) ? (sqlInt(existing['last_seq']) ?? -1) : -1;
-      let maxAuditSeq =
-        existing && (!auditEpoch || auditEpoch === storedAuditEpoch) ? (sqlInt(existing['audit_last_seq']) ?? -1) : -1;
 
-      const sizeRes = await deps.db
-        .prepare('SELECT COALESCE(SUM(size), 0) AS total_bytes FROM session_log_chunks WHERE match_id = ? AND slot = ?')
-        .bind(body.matchId, auth.slot)
-        .all();
-      let totalBytes = sqlInt(sizeRes.results[0]?.['total_bytes']) ?? 0;
-
-      let chunksWritten = 0;
-      let capped = false;
-      for (const ch of serializedChunks) {
-        const curSeq = ch.kind === 'audit' ? maxAuditSeq : maxLogSeq;
-        if (ch.lastSeq <= curSeq) continue;
-        if (totalBytes + ch.size > SESSION_LOG_MATCH_CAP_BYTES) {
-          capped = true;
-          if (chunksWritten === 0) return c.json({ error: 'Session log 12 MiB cap exceeded' }, 413);
-          break;
-        }
-        await deps.db
-          .prepare(
-            `INSERT INTO session_log_chunks (match_id, slot, first_seq, last_seq, entries, size, created_at, kind)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .bind(body.matchId, auth.slot, ch.firstSeq, ch.lastSeq, ch.json, ch.size, nowSql, ch.kind)
-          .run();
-        totalBytes += ch.size;
-        chunksWritten += 1;
-        if (ch.kind === 'audit') maxAuditSeq = ch.lastSeq;
-        else maxLogSeq = ch.lastSeq;
-      }
-
-      await deps.db
-        .prepare(SESSION_LOG_UPSERT_SQL)
-        .bind(
-          body.matchId,
-          body.roomId,
-          auth.slot,
-          playerName,
-          mode,
-          summaryJson,
-          contextJson,
-          endedBy,
-          ipHash,
-          nowSql,
-          nowSql,
-          maxLogSeq,
-          logEpoch || storedLogEpoch,
-          maxAuditSeq,
-          auditEpoch || storedAuditEpoch,
-        )
-        .run();
-
-      await deps.db
-        .prepare(
-          `INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at)
-           VALUES (?, ?, ?, 'normal', ?)
-           ON CONFLICT(match_id) DO UPDATE SET last_touched_at = excluded.last_touched_at`,
-        )
-        .bind(body.matchId, body.roomId, nowSql, nowSql)
-        .run();
+      const ingested = await ingestSessionLogsAtomic({
+        db: deps.db,
+        matchId: body.matchId,
+        roomId: body.roomId,
+        slot: auth.slot,
+        playerName,
+        mode,
+        summaryJson,
+        contextJson,
+        endedBy,
+        ipHash,
+        nowSql,
+        logEpoch,
+        auditEpoch,
+        chunks: serializedChunks,
+      });
+      if (ingested.status === 413) return c.json({ error: 'Session log 12 MiB cap exceeded' }, 413);
 
       return c.json(
         {
           ok: true,
           matchId: body.matchId,
           slot: auth.slot,
-          lastSeq: maxLogSeq,
-          auditLastSeq: maxAuditSeq,
-          chunksWritten,
-          capped,
+          lastSeq: ingested.lastSeq,
+          auditLastSeq: ingested.auditLastSeq,
+          chunksWritten: ingested.chunksWritten,
+          capped: ingested.capped,
         },
         200,
       );
@@ -222,8 +172,8 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
       nowMs: now,
     });
     if (!auth.ok) return auth.response;
-    if (!isMatchIdForRoom(body.matchId, body.roomId)) {
-      return c.json({ error: 'matchId does not belong to roomId' }, 403);
+    if (!isMatchIdForRoomAttempt(body.matchId, body.roomId, body.attemptId)) {
+      return c.json({ error: 'matchId does not belong to roomId/attemptId' }, 403);
     }
     if (!deps.db) return c.json({ error: 'Observability database not configured' }, 503);
 
@@ -284,14 +234,18 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
       return c.json({ error: member.reason ?? 'Forbidden' }, status);
     }
     if (member.role === 'spectator') return c.json({ error: 'Player seat required' }, 403);
+    const attemptScopedMatch = (id: string): boolean =>
+      claims.attemptId > 0
+        ? isMatchIdForRoomAttempt(id, body.roomId, claims.attemptId)
+        : isMatchIdForRoom(id, body.roomId);
     for (const item of body.events) {
-      if (item.matchId !== undefined && !isMatchIdForRoom(item.matchId, body.roomId)) {
-        return c.json({ error: 'Event matchId does not belong to roomId' }, 403);
+      if (item.matchId !== undefined && !attemptScopedMatch(item.matchId)) {
+        return c.json({ error: 'Event matchId does not belong to roomId/attemptId' }, 403);
       }
       const metaMatchId = item.meta?.['match_id'];
       if (metaMatchId !== undefined && metaMatchId !== null) {
-        if (typeof metaMatchId !== 'string' || !isMatchIdForRoom(metaMatchId, body.roomId)) {
-          return c.json({ error: 'Event meta.match_id does not belong to roomId' }, 403);
+        if (typeof metaMatchId !== 'string' || !attemptScopedMatch(metaMatchId)) {
+          return c.json({ error: 'Event meta.match_id does not belong to roomId/attemptId' }, 403);
         }
       }
     }
@@ -359,8 +313,8 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
       nowMs: now,
     });
     if (!auth.ok) return auth.response;
-    if (!isMatchIdForRoom(body.matchId, body.roomId)) {
-      return c.json({ error: 'matchId does not belong to roomId' }, 403);
+    if (!isMatchIdForRoomAttempt(body.matchId, body.roomId, body.attemptId)) {
+      return c.json({ error: 'matchId does not belong to roomId/attemptId' }, 403);
     }
     if (!deps.db) return c.json({ error: 'Observability database not configured' }, 503);
 
@@ -451,7 +405,9 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     if (!auth.ok) return auth.response;
     if (!auth.captureAllowed) return c.json({ error: 'Screenshot capture disabled for room' }, 403);
     if (!isSafeR2Segment(matchId)) return c.json({ error: 'Invalid matchId' }, 400);
-    if (!isMatchIdForRoom(matchId, roomId)) return c.json({ error: 'matchId does not belong to roomId' }, 403);
+    if (!isMatchIdForRoomAttempt(matchId, roomId, attemptId)) {
+      return c.json({ error: 'matchId does not belong to roomId/attemptId' }, 403);
+    }
     if (jpegBytes.byteLength === 0) return c.json({ error: 'Empty screenshot payload' }, 400);
     if (jpegBytes.byteLength > SCREENSHOT_MAX_BYTES) return c.json({ error: 'Screenshot exceeds 50 KiB limit' }, 413);
 
