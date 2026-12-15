@@ -29,14 +29,17 @@ import {
 
 export * from './observability-batcher-types.ts';
 
+const MAX_NORMAL_KEEPALIVE_BYTES = 16 * 1024;
+
 /**
  * Pure-ESM client observability batcher (`session-logs`, `desync-events`, `client-events`,
  * `match-metrics`, `screenshots`):
  * - Bounded queues (`MAX_LOG_QUEUE = 1000`, `MAX_EVENT_QUEUE = 200`)
  * - 5 s periodic flush with `AbortSignal.timeout(8_000)`
  * - Immediate flush on desync, match-end, and `pagehide`
- * - Chunked normal HTTP POSTs without `keepalive` to avoid 64 KiB cap rejections on backlogs
- * - Bounded `<= 60 KiB` `pagehide` `keepalive` + `sendBeacon(url, Blob)` exit flush that resends queued items
+ * - Chunked `session-logs` POSTs without `keepalive` to avoid 64 KiB cap rejections on backlogs
+ * - Bounded `<= 16 KiB` `keepalive` on `desync-events`/`client-events` so in-flight small reports survive unload and `pagehide` skips them
+ * - Bounded `<= 60 KiB` `pagehide` `keepalive` + `sendBeacon(url, Blob)` exit flush for unsent/idempotent/non-keepalive items
  */
 export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): ObservabilityBatcherHandle {
   const encoder = new TextEncoder();
@@ -58,6 +61,8 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
   const logQueue: QueuedLog[] = [];
   const eventQueue: ClientEventInput[] = [];
   const desyncQueue: DesyncEventInput[] = [];
+  const inFlightKeepaliveDesyncs = new Set<DesyncEventInput>();
+  const inFlightKeepaliveEvents = new Set<ClientEventInput>();
 
   const normUserAgent = opts.userAgent ? opts.userAgent.slice(0, 256) : undefined;
   const removeSent = <T>(queue: T[], sent: readonly T[]): void => {
@@ -68,14 +73,20 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
   };
   const byteLen = (s: string): number => encoder.encode(s).byteLength;
 
-  const postWithAuth = async (url: string, token: string, payload: ObsPayload): Promise<boolean> => {
+  const postJsonWithAuth = async (
+    url: string,
+    token: string,
+    bodyStr: string,
+    keepalive: boolean,
+  ): Promise<boolean> => {
     const { signal, cleanup } = makeTimeoutSignal(timeoutMs);
     try {
       const init: RequestInit = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify(payload),
+        body: bodyStr,
       };
+      if (keepalive) init.keepalive = true;
       if (signal) init.signal = signal;
       return (await opts.fetchImpl(url, init)).ok;
     } catch {
@@ -125,30 +136,53 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       const body: MatchMetricsPayload = endTag
         ? { roomId: opts.roomId, ...mRest, endedBy: endTag }
         : { roomId: opts.roomId, ...mRest };
-      if (await postWithAuth('/api/v2/observability/match-metrics', token, body)) {
+      const bodyStr = JSON.stringify(body);
+      if (await postJsonWithAuth('/api/v2/observability/match-metrics', token, bodyStr, false)) {
         if (pendingMetrics === snap) pendingMetrics = null;
         sent += 1;
-        bytesUsed += byteLen(JSON.stringify(body));
+        bytesUsed += byteLen(bodyStr);
       }
     }
 
     while (desyncQueue.length > 0 && !disposed) {
       const item = desyncQueue[0]!;
       const body: DesyncEventPayload = { roomId: opts.roomId, ...item };
-      if (!(await postWithAuth('/api/v2/observability/desync-events', token, body))) break;
+      const bodyStr = JSON.stringify(body);
+      const useKeepalive = byteLen(bodyStr) <= MAX_NORMAL_KEEPALIVE_BYTES;
+      if (useKeepalive) inFlightKeepaliveDesyncs.add(item);
+      let ok = false;
+      try {
+        ok = await postJsonWithAuth('/api/v2/observability/desync-events', token, bodyStr, useKeepalive);
+      } finally {
+        if (useKeepalive) inFlightKeepaliveDesyncs.delete(item);
+      }
+      if (!ok) break;
       removeSent(desyncQueue, [item]);
       sent += 1;
-      bytesUsed += byteLen(JSON.stringify(body));
+      bytesUsed += byteLen(bodyStr);
     }
 
     while (eventQueue.length > 0 && !disposed) {
       const batch = eventQueue.slice(0, MAX_CLIENT_EVENTS_PER_BATCH);
       const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
       if (normUserAgent) body.userAgent = normUserAgent;
-      if (!(await postWithAuth('/api/v2/observability/client-events', token, body))) break;
+      const bodyStr = JSON.stringify(body);
+      const useKeepalive = byteLen(bodyStr) <= MAX_NORMAL_KEEPALIVE_BYTES;
+      if (useKeepalive) {
+        for (const ev of batch) inFlightKeepaliveEvents.add(ev);
+      }
+      let ok = false;
+      try {
+        ok = await postJsonWithAuth('/api/v2/observability/client-events', token, bodyStr, useKeepalive);
+      } finally {
+        if (useKeepalive) {
+          for (const ev of batch) inFlightKeepaliveEvents.delete(ev);
+        }
+      }
+      if (!ok) break;
       removeSent(eventQueue, batch);
       sent += 1;
-      bytesUsed += byteLen(JSON.stringify(body));
+      bytesUsed += byteLen(bodyStr);
     }
 
     let sentEndedByForCurrent = false;
@@ -167,18 +201,20 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         batch,
         isCurrent ? endedBy : undefined,
       );
-      if (!(await postWithAuth('/api/v2/observability/session-logs', token, body))) break;
+      const bodyStr = JSON.stringify(body);
+      if (!(await postJsonWithAuth('/api/v2/observability/session-logs', token, bodyStr, false))) break;
       if (isCurrent && cleanEndedBy(endedBy)) sentEndedByForCurrent = true;
       removeSent(logQueue, batch);
       sent += 1;
-      bytesUsed += byteLen(JSON.stringify(body));
+      bytesUsed += byteLen(bodyStr);
     }
 
     if (!sentEndedByForCurrent && cleanEndedBy(endedBy) && sessionCtx && !disposed) {
       const body = buildSessionLogsPayload(opts.roomId, sessionCtx, logEpoch, auditEpoch, [], endedBy);
-      if (await postWithAuth('/api/v2/observability/session-logs', token, body)) {
+      const bodyStr = JSON.stringify(body);
+      if (await postJsonWithAuth('/api/v2/observability/session-logs', token, bodyStr, false)) {
         sent += 1;
-        bytesUsed += byteLen(JSON.stringify(body));
+        bytesUsed += byteLen(bodyStr);
       }
     }
     return { sent, bytesUsed, usedBeacon: 0 };
@@ -261,8 +297,8 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       return true;
     };
 
-    // Async postWithAuth omits keepalive so browsers abort in-flight requests on unload;
-    // flushOnPageHide resends queued items over the bounded keepalive/sendBeacon exit path.
+    // Skip small in-flight desync/event batches already sent with keepalive:true so pagehide never duplicates them;
+    // resend metrics (upsert), logs (epoch/seq deduped), and any oversized non-keepalive batches over the exit path.
     if (pendingMetrics) {
       const snap = pendingMetrics;
       const { endedBy: mEnd, ...mRest } = snap;
@@ -275,12 +311,13 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         pendingMetrics = null;
       }
     }
-    for (const item of [...desyncQueue]) {
+    for (const item of desyncQueue.filter((d) => !inFlightKeepaliveDesyncs.has(d))) {
       if (!take('/api/v2/observability/desync-events', { roomId: opts.roomId, ...item })) break;
       removeSent(desyncQueue, [item]);
     }
-    if (eventQueue.length > 0 && remaining > 128) {
-      for (let batch = eventQueue.slice(-MAX_CLIENT_EVENTS_PER_BATCH); batch.length > 0;) {
+    const pendingEvents = eventQueue.filter((e) => !inFlightKeepaliveEvents.has(e));
+    if (pendingEvents.length > 0 && remaining > 128) {
+      for (let batch = pendingEvents.slice(-MAX_CLIENT_EVENTS_PER_BATCH); batch.length > 0;) {
         const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
         if (normUserAgent) body.userAgent = normUserAgent;
         if (take('/api/v2/observability/client-events', body)) {

@@ -1046,38 +1046,86 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
     assert.equal(deliveredLines[0], 'line-0');
     assert.equal(deliveredLines[39], 'line-39');
 
-    // 3. In-flight non-keepalive /client-events POST IS resent over keepalive on pagehide
-    const evRequests: Array<{ keepalive: boolean | undefined; body: string }> = [];
-    const clientEvUnblockers: Array<() => void> = [];
-    const exitBatcher = createObservabilityBatcher({
-      roomId: 'R-EXIT-INFLIGHT',
+    // 3. Small (<= 16 KiB) in-flight desync/client-events use keepalive:true and skip pagehide (no duplicate rows);
+    //    oversized (> 16 KiB) in-flight client-events omit keepalive and DO resend via pagehide
+    const smallReqs: Array<{ url: string; keepalive: boolean | undefined; body: string }> = [];
+    const smallUnblockers: Array<() => void> = [];
+    const smallExitBatcher = createObservabilityBatcher({
+      roomId: 'R-EXIT-SMALL',
       flushIntervalMs: 0,
-      getReconnectToken: () => 'tok-exit',
+      getReconnectToken: () => 'tok-small',
       fetchImpl: async (input, init) => {
         const url = typeof input === 'string' ? input : String(input);
         const body = typeof init?.body === 'string' ? init.body : '';
-        evRequests.push({ keepalive: init?.keepalive, body });
+        smallReqs.push({ url, keepalive: init?.keepalive, body });
+        await new Promise<void>((res) => {
+          smallUnblockers.push(res);
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => smallExitBatcher.dispose());
+    smallExitBatcher.recordDesyncEvent({
+      matchId: 'M-SMALL',
+      attemptId: 1,
+      frame: 42,
+      slot: 0,
+      field: 'rdram',
+      trigger: 'auto',
+    });
+    smallExitBatcher.enqueueClientEvent({ type: 'small-in-flight', matchId: 'M-SMALL' });
+    const smallFlush = smallExitBatcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+    // Unblock desync so client-events is also in flight when pagehide fires
+    smallUnblockers.shift()?.();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(smallReqs.length, 2);
+    assert.equal(smallReqs[0]?.keepalive, true);
+    assert.equal(smallReqs[1]?.keepalive, true);
+    smallExitBatcher.flushOnPageHide();
+    // Neither small in-flight report was duplicated by flushOnPageHide
+    assert.equal(smallReqs.length, 2);
+    for (const unlock of smallUnblockers) unlock();
+    await smallFlush;
+
+    const largeReqs: Array<{ keepalive: boolean | undefined; body: string }> = [];
+    const largeUnblockers: Array<() => void> = [];
+    const largeExitBatcher = createObservabilityBatcher({
+      roomId: 'R-EXIT-LARGE',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-large',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body = typeof init?.body === 'string' ? init.body : '';
+        largeReqs.push({ keepalive: init?.keepalive, body });
         if (url.endsWith('/client-events') && init?.keepalive !== true) {
           await new Promise<void>((res) => {
-            clientEvUnblockers.push(res);
+            largeUnblockers.push(res);
           });
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       },
     });
-    cleanups.push(() => exitBatcher.dispose());
-    exitBatcher.enqueueClientEvent({ type: 'critical-in-flight', matchId: 'M-EXIT' });
-    const pendingFlush = exitBatcher.flush();
+    cleanups.push(() => largeExitBatcher.dispose());
+    const padMeta = 'm'.repeat(1000);
+    for (let i = 0; i < 20; i += 1) {
+      largeExitBatcher.enqueueClientEvent({
+        type: i === 0 ? 'large-in-flight' : `large-${i}`,
+        matchId: 'M-LARGE',
+        meta: { pad: padMeta },
+      });
+    }
+    const largeFlush = largeExitBatcher.flush();
     await new Promise((r) => setTimeout(r, 5));
-    assert.equal(evRequests.length, 1);
-    assert.notEqual(evRequests[0]?.keepalive, true);
-    exitBatcher.flushOnPageHide();
+    assert.equal(largeReqs.length, 1);
+    assert.notEqual(largeReqs[0]?.keepalive, true);
+    largeExitBatcher.flushOnPageHide();
     assert.equal(
-      evRequests.some((r) => r.keepalive === true && r.body.includes('critical-in-flight')),
+      largeReqs.some((r) => r.keepalive === true && r.body.includes('large-in-flight')),
       true,
     );
-    for (const unlock of clientEvUnblockers) unlock();
-    await pendingFlush;
+    for (const unlock of largeUnblockers) unlock();
+    await largeFlush;
 
     // 4. encodeBoundedTrainingGz enforces maxGzBytes strictly even when local records follow last remote sample
     const trainHdr: KrecHeader = {
