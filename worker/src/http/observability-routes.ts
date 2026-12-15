@@ -234,9 +234,10 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
       return c.json({ error: member.reason ?? 'Forbidden' }, status);
     }
     if (member.role === 'spectator') return c.json({ error: 'Player seat required' }, 403);
+    const effectiveAttemptId = claims.attemptId > 0 ? claims.attemptId : (member.attemptId ?? 0);
     const attemptScopedMatch = (id: string): boolean =>
-      claims.attemptId > 0
-        ? isMatchIdForRoomAttempt(id, body.roomId, claims.attemptId)
+      effectiveAttemptId > 0
+        ? isMatchIdForRoomAttempt(id, body.roomId, effectiveAttemptId)
         : isMatchIdForRoom(id, body.roomId);
     for (const item of body.events) {
       if (item.matchId !== undefined && !attemptScopedMatch(item.matchId)) {

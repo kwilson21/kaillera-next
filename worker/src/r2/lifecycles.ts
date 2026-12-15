@@ -124,6 +124,7 @@ export function sessionSaveObjectKey(lifecycle: KrecLifecycle, sessionSaveHash: 
 }
 
 export interface RetentionStorageAdapter {
+  claimMatchForDeletion?(matchId: string): Promise<boolean>;
   deleteR2Object(key: string): Promise<void>;
   enqueueRetryDelete(key: string, matchId: string, reason: string): Promise<void>;
   deleteD1MatchRows(matchId: string): Promise<void>;
@@ -146,6 +147,9 @@ export async function deleteMatchArtifactsSafely(
   objectKeys: readonly string[],
   storage: RetentionStorageAdapter,
 ): Promise<MatchDeleteReport> {
+  if (storage.claimMatchForDeletion && !(await storage.claimMatchForDeletion(matchId))) {
+    return { matchId, r2Deleted: 0, r2Failed: 0, d1Deleted: false };
+  }
   let r2Deleted = 0;
   let r2Failed = 0;
 

@@ -496,4 +496,59 @@ describe('C-R2-3-LIFECYCLES-RETENTION: delete-R2-before-D1 ordering, retry queue
       db.close();
     }
   });
+
+  it('skips deletion if match_retention was newly flagged before claimMatchForDeletion executes', async () => {
+    const db = openFullV1AndV2Db();
+    const clockMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const krecBucket = createInMemoryR2Bucket(() => clockMs);
+    const ogBucket = createInMemoryR2Bucket(() => clockMs);
+    try {
+      const oldCreated = '2026-10-01 00:00:00';
+      const freshSql = '2026-12-14 12:00:00';
+      const earlyKey = 'diagnostics/m-early/screenshots/0-1.jpg';
+      const shotKey = 'diagnostics/m-flagged-race/screenshots/0-10.jpg';
+      await krecBucket.put(earlyKey, new Uint8Array([1, 2, 3]));
+      await krecBucket.put(shotKey, new Uint8Array([9, 8, 7]));
+      db.prepare(
+        "INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at) VALUES (?, ?, ?, 'normal', ?)",
+      ).run('m-early', 'REARLY', oldCreated, oldCreated);
+      db.prepare(
+        'INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at) VALUES (?, 0, 1, NULL, ?, 3, ?)',
+      ).run('m-early', earlyKey, oldCreated);
+      db.prepare(
+        "INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at) VALUES (?, ?, ?, 'normal', ?)",
+      ).run('m-flagged-race', 'RFLAG', oldCreated, oldCreated);
+      db.prepare(
+        'INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at) VALUES (?, 0, 10, NULL, ?, 3, ?)',
+      ).run('m-flagged-race', shotKey, oldCreated);
+      // Flag m-flagged-race DURING m-early's R2 deletion, AFTER listExpiredMatches selected both batches!
+      const raceBucket: R2BucketLike = {
+        ...krecBucket,
+        async delete(keys) {
+          await krecBucket.delete(keys);
+          if (keys === earlyKey || (Array.isArray(keys) && keys.includes(earlyKey))) {
+            db.prepare("UPDATE match_retention SET tier = 'flagged', last_touched_at = ? WHERE match_id = ?").run(
+              freshSql,
+              'm-flagged-race',
+            );
+          }
+        },
+      };
+      const cron = createCloudflareCronDeps(
+        { DB: wrapSqliteAsD1(db), KREC_BUCKET: raceBucket, OG_PREVIEWS_BUCKET: ogBucket },
+        clockMs,
+      );
+      const res = await cron.r2OrphanSweep?.();
+      assert.equal(res?.ok, true);
+      assert.equal(krecBucket.objects.has(earlyKey), false);
+      assert.equal(krecBucket.objects.has(shotKey), true);
+      assert.equal(
+        db.prepare("SELECT COUNT(*) AS c FROM match_retention WHERE match_id = 'm-flagged-race'").get()?.c,
+        1,
+      );
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM screenshots WHERE match_id = 'm-flagged-race'").get()?.c, 1);
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import { sanitizeUserText } from '../auth/admin.ts';
-import { issueUploadToken, verifyReconnectToken, verifyUploadToken } from '../auth/tokens.ts';
+import { issueUploadToken, verifyReconnectToken, verifyUploadToken, type UploadClaims } from '../auth/tokens.ts';
 import { evaluateKrecUpload, sessionSaveObjectKey, type EvaluateKrecUploadOptions } from '../r2/lifecycles.ts';
 import { UploadTokenBodySchema, type IssuedUploadRecord } from './api-schemas.ts';
 import { isSafeR2Segment } from './admin-d1-shared.ts';
@@ -86,6 +86,35 @@ export function pruneExpiredUploadCache(cache: Map<string, IssuedUploadRecord>, 
   }
 }
 
+async function isLiveUploadConsentValid(deps: WorkerAppDeps, claims: UploadClaims): Promise<boolean> {
+  if (claims.lifecycle !== 'training' && claims.lifecycle !== 'shared') return true;
+  if (claims.pid && claims.seatGeneration !== undefined) {
+    const liveScope = await deps.rooms.validateUploadScope(claims.roomId, {
+      pid: claims.pid,
+      seatGeneration: claims.seatGeneration,
+      attemptId: claims.attemptId,
+      slot: claims.slot,
+    });
+    return (
+      liveScope.ok &&
+      Boolean(liveScope.captureAllowed) &&
+      Boolean(liveScope.allAttemptConsented) &&
+      !liveScope.anyContributorWithdrawn
+    );
+  }
+  const rv = await deps.rooms.getRoomView(claims.roomId);
+  const seats = rv ? rv.seats.filter((s) => s.pid !== null) : [];
+  return (
+    rv !== null &&
+    rv.state !== 'closed' &&
+    rv.attemptId === claims.attemptId &&
+    rv.captureAllowed &&
+    !rv.anyContributorWithdrawn &&
+    seats.length > 0 &&
+    seats.every((s) => s.trainingConsent === 'consented')
+  );
+}
+
 /** Validates a signed upload token and stores an artifact payload into R2. */
 export async function handleArtifactUpload(
   c: Context,
@@ -125,35 +154,8 @@ export async function handleArtifactUpload(
   if (!deps.krecBucket) {
     return c.json({ error: 'R2 upload bucket not configured' }, 503);
   }
-  if (claims.lifecycle === 'training' || claims.lifecycle === 'shared') {
-    let consentOk = Boolean(claims.allPlayersConsented);
-    if (claims.pid && claims.seatGeneration !== undefined) {
-      const liveScope = await deps.rooms.validateUploadScope(claims.roomId, {
-        pid: claims.pid,
-        seatGeneration: claims.seatGeneration,
-        attemptId: claims.attemptId,
-        slot: claims.slot,
-      });
-      consentOk =
-        liveScope.ok &&
-        Boolean(liveScope.captureAllowed) &&
-        Boolean(liveScope.allAttemptConsented) &&
-        !liveScope.anyContributorWithdrawn;
-    } else {
-      const rv = await deps.rooms.getRoomView(claims.roomId);
-      const seats = rv ? rv.seats.filter((s) => s.pid !== null) : [];
-      consentOk =
-        rv !== null &&
-        rv.state !== 'closed' &&
-        rv.attemptId === claims.attemptId &&
-        rv.captureAllowed &&
-        !rv.anyContributorWithdrawn &&
-        seats.length > 0 &&
-        seats.every((s) => s.trainingConsent === 'consented');
-    }
-    if (!consentOk) {
-      return c.json({ error: 'Player consent withdrawn or attempt consent check failed' }, 403);
-    }
+  if (!(await isLiveUploadConsentValid(deps, claims))) {
+    return c.json({ error: 'Player consent withdrawn or attempt consent check failed' }, 403);
   }
 
   const read = await readLimitedBytes(c.req.raw, claims.maxBytes, deps.uploadReadDeadlineMs ?? UPLOAD_READ_DEADLINE_MS);
@@ -175,6 +177,10 @@ export async function handleArtifactUpload(
     if (actualHash !== claims.sessionSaveHash) {
       return c.json({ error: 'Uploaded session-save SHA-256 does not match signed token' }, 400);
     }
+  }
+  // Re-verify live consent after reading & hashing the stream so withdrawals during transit never land in R2/D1.
+  if (!(await isLiveUploadConsentValid(deps, claims))) {
+    return c.json({ error: 'Player consent withdrawn or attempt consent check failed' }, 403);
   }
 
   await deps.krecBucket.put(claims.r2Key, rawBytes, {

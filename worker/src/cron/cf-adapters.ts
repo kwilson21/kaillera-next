@@ -314,6 +314,43 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           return keys;
         },
         retentionStorage: {
+          async claimMatchForDeletion(matchId: string): Promise<boolean> {
+            if (!db) throw new Error('D1 binding DB is not configured');
+            const nowIso = new Date(nowMs).toISOString();
+            const nowSql = nowIso.replace('T', ' ').slice(0, 19);
+            const krecExpRes = await db
+              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
+              .bind(matchId, nowIso)
+              .all();
+            const hasExpiredKrec = Number(krecExpRes.results[0]?.['cnt'] ?? 0) > 0;
+            let claimedRetention = false;
+            try {
+              await db
+                .prepare(
+                  `UPDATE match_retention
+                   SET deleting_at = ?
+                   WHERE match_id = ?
+                     AND deleting_at IS NULL
+                     AND (
+                       (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                       OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                       OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
+                     )`,
+                )
+                .bind(nowSql, matchId, nowSql, nowSql, nowSql)
+                .run();
+              const chkRes = await db
+                .prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?')
+                .bind(matchId)
+                .all();
+              if (chkRes.results.length === 0) claimedRetention = hasExpiredKrec;
+              else claimedRetention = asNonEmptyString(chkRes.results[0]?.['deleting_at']) === nowSql;
+            } catch (err) {
+              if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
+              claimedRetention = hasExpiredKrec;
+            }
+            return hasExpiredKrec || claimedRetention;
+          },
           async deleteR2Object(key: string): Promise<void> {
             if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
             if (!isAllowedKrecR2Key(key)) throw new Error(`Rejected unsafe KREC R2 key: ${key}`);
@@ -336,6 +373,12 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           async deleteD1MatchRows(matchId: string): Promise<void> {
             if (!db) throw new Error('D1 binding DB is not configured');
             const nowIso = new Date(nowMs).toISOString();
+            const nowSql = nowIso.replace('T', ' ').slice(0, 19);
+            const expRes = await db
+              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
+              .bind(matchId, nowIso)
+              .all();
+            const hadExpiredKrec = Number(expRes.results[0]?.['cnt'] ?? 0) > 0;
             await db
               .prepare('DELETE FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
               .bind(matchId, nowIso)
@@ -345,6 +388,19 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
               .bind(matchId)
               .all();
             if (Number(remRes.results[0]?.['cnt'] ?? 0) > 0) return;
+            if (!hadExpiredKrec) {
+              try {
+                const retCheck = await db
+                  .prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?')
+                  .bind(matchId)
+                  .all();
+                if (retCheck.results.length > 0 && asNonEmptyString(retCheck.results[0]?.['deleting_at']) !== nowSql) {
+                  return;
+                }
+              } catch (err) {
+                if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
+              }
+            }
             for (const sql of [
               'DELETE FROM screenshots WHERE match_id = ?',
               'DELETE FROM desync_events WHERE match_id = ?',

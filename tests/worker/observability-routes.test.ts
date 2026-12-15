@@ -1063,7 +1063,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
     }
   });
 
-  it('Greptile PR #778 fixes: enforces live PUT consent, persisted attempt consent, flagged retention extension, strict attemptId matchId binding, and atomic 12 MiB log dedup/eviction', async () => {
+  it('enforces live PUT consent, persisted attempt consent, flagged retention extension, strict attemptId matchId binding, and atomic 12 MiB log dedup/eviction', async () => {
     const env = setupObsApp({ observabilityLimiter: new SlidingWindowLimiter(250, 60_000) });
     try {
       await env.app.request('https://worker.test/api/v2/rooms', {
@@ -1347,6 +1347,13 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
         },
       );
       assert.equal(wrongShot.status, 403);
+      // Lobby-issued zero-attempt token (tok1) must also be bound to live member.attemptId (2), rejecting GRP01-1.
+      const lobbyCrossAttempt = await env.app.request('https://worker.test/api/v2/observability/client-events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok1}` },
+        body: JSON.stringify({ roomId: 'GRP01', events: [{ type: 'stall', matchId: 'GRP01-1' }] }),
+      });
+      assert.equal(lobbyCrossAttempt.status, 403);
 
       // #6: Atomic chunk dedup & monotonic last_seq across duplicate / stale-order POSTs.
       const postChunks = async (
@@ -1369,6 +1376,10 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
       ]);
       assert.equal(cRes1.status, 200);
       assert.equal(cRes2.status, 200);
+      const writtenCounts = await Promise.all([cRes1.json(), cRes2.json()]);
+      const ChunkWriteReply = z.object({ chunksWritten: z.number() });
+      const totalWritten = writtenCounts.reduce((acc, r) => acc + ChunkWriteReply.parse(r).chunksWritten, 0);
+      assert.equal(totalWritten, 1);
       const staleRes = await postChunks([
         { kind: 'log', firstSeq: 0, lastSeq: 1, entries: ['f0', 'f1'] },
         { kind: 'log', firstSeq: 4, lastSeq: 5, entries: ['f4', 'f5'] },
@@ -1429,6 +1440,121 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
             .get(),
         );
       assert.equal(latestChunk.last_seq, nextSeq - 1);
+
+      // Concurrent uploads near 12 MiB cap must still respect the 12 MiB cap atomically.
+      const [concA, concB] = await Promise.all([
+        postChunks([{ kind: 'log', firstSeq: nextSeq, lastSeq: nextSeq, entries: [`ca:${padEntry}`] }]),
+        postChunks([{ kind: 'log', firstSeq: nextSeq + 1, lastSeq: nextSeq + 1, entries: [`cb:${padEntry}`] }]),
+      ]);
+      assert.equal(concA.status, 200);
+      assert.equal(concB.status, 200);
+      const postConcBytes = z
+        .object({ bytes: z.number() })
+        .parse(
+          env.sqlite
+            .prepare("SELECT COALESCE(SUM(size), 0) AS bytes FROM session_log_chunks WHERE match_id = 'GRP01-2'")
+            .get(),
+        );
+      assert.ok(postConcBytes.bytes <= 12 * 1024 * 1024);
+    } finally {
+      env.sqlite.close();
+    }
+  });
+
+  it('rejects shared/training PUT upload if consent is withdrawn mid-stream before R2 or D1 writes', async () => {
+    const env = setupObsApp();
+    try {
+      await env.app.request('https://worker.test/api/v2/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId: 'STRM1',
+          roomName: 'Stream Consent Room',
+          mode: 'rollback',
+          captureAllowed: true,
+        }),
+      });
+      const ctrl = env.harness.rooms.get('STRM1')!;
+      const j1 = await ctrl.handleWsMessage('c1', {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+        trainingConsent: 'consented',
+      });
+      assert.equal(j1.ok, true);
+      const tok = String(j1.reply.reconnectToken);
+      const saveGz = gzipSync(Buffer.from('strm-save'));
+      const saveSha = createHash('sha256').update(saveGz).digest('hex');
+      const startRes = await ctrl.handleWsMessage('c1', {
+        type: 'start-attempt',
+        mode: 'rollback',
+        delay: 0,
+        romSha256: SHA,
+        sessionSaveHash: saveSha,
+      });
+      assert.equal(startRes.ok, true);
+      const shTokRes = await env.app.request('https://worker.test/api/v2/uploads/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({
+          roomId: 'STRM1',
+          idempotencyKey: 'strm-sh-1-withdraw',
+          maxBytes: 64 * 1024,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          header: {
+            schemaVersion: 2,
+            lifecycle: 'shared',
+            matchId: 'STRM1-1',
+            attemptId: 1,
+            coreBuildId: SHA,
+            romSha256: SHA,
+            sessionSaveHash: saveSha,
+            delay: 0,
+            playerCount: 1,
+            coldBoot: true,
+            allPlayersConsented: true,
+            createdAtIso: '2026-12-10T00:00:00Z',
+          },
+        }),
+      });
+      assert.equal(shTokRes.status, 200);
+      const shTok = TokenReplySchema.parse(await shTokRes.json());
+      const payload = gzipSync(Buffer.from('in-transit-stream-replay'));
+      let withdrewInStream = false;
+      const streamBody = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!withdrewInStream) {
+            withdrewInStream = true;
+            controller.enqueue(payload.subarray(0, 8));
+            await ctrl.handleWsMessage('c1', { type: 'set-training-consent', consent: 'withdrawn' });
+          } else {
+            controller.enqueue(payload.subarray(8));
+            controller.close();
+          }
+        },
+      });
+      // SAFETY: Node undici Request requires `duplex: 'half'` when streaming a ReadableStream body.
+      const streamReqInit = {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${shTok.token}`, 'Content-Type': 'application/gzip' },
+        body: streamBody,
+        duplex: 'half',
+      } as RequestInit;
+      const putInTransitWithdraw = await env.app.request(
+        `https://worker.test/api/v2/uploads/${shTok.objectKey}`,
+        streamReqInit,
+      );
+      assert.equal(putInTransitWithdraw.status, 403);
+      assert.equal(env.harness.krecBucket.objects.has(shTok.objectKey), false);
+      assert.equal(
+        env.sqlite.prepare("SELECT COUNT(*) AS c FROM krec_artifacts WHERE match_id = 'STRM1-1'").get()?.c,
+        0,
+      );
     } finally {
       env.sqlite.close();
     }
