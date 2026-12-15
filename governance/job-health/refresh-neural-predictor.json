@@ -2,6 +2,6 @@
   "job": "refresh-neural-predictor",
   "workflowFile": ".github/workflows/refresh-neural-predictor.yml",
   "lastConclusion": "success",
-  "lastSuccessAt": "2026-12-07T20:26:06Z",
-  "runId": "47911260330"
+  "lastSuccessAt": "2026-12-15T03:02:42Z",
+  "runId": "49451734760"
 }
