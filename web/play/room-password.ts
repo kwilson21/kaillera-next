@@ -52,6 +52,7 @@ export function promptRoomPassword(
   hint.textContent = message;
   const input = doc.createElement('input');
   input.type = 'password';
+  input.maxLength = 128;
   input.autocomplete = 'current-password';
   input.placeholder = 'Enter room password';
   input.required = true;
@@ -75,7 +76,11 @@ export function promptRoomPassword(
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const val = input.value;
-    if (val.length > 0) finish(val);
+    if (val.length === 0 || val.length > 128) {
+      hint.textContent = 'Password must be between 1 and 128 characters.';
+      return;
+    }
+    finish(val);
   });
   cancelBtn.addEventListener('click', () => finish(null));
   dlg.addEventListener('cancel', (ev) => {

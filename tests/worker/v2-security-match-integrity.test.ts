@@ -962,4 +962,336 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
     client.close();
     specClient.close();
   });
+
+  it('pauses connect timer on INVALID_PASSWORD (>15s user entry) and re-arms it on retryJoinWithPassword', () => {
+    let nowMs = 1_000;
+    const timers: Array<{ id: number; atMs: number; fn: () => void; cancelled: boolean }> = [];
+    let nextId = 1;
+    const scheduleTimeout = (delayMs: number, fn: () => void): (() => void) => {
+      const entry = { id: nextId++, atMs: nowMs + delayMs, fn, cancelled: false };
+      timers.push(entry);
+      return () => {
+        entry.cancelled = true;
+      };
+    };
+    const advanceTo = (targetMs: number): void => {
+      while (true) {
+        const due = timers
+          .filter((t) => !t.cancelled && t.atMs <= targetMs)
+          .sort((a, b) => a.atMs - b.atMs || a.id - b.id)[0];
+        if (!due) break;
+        due.cancelled = true;
+        nowMs = due.atMs;
+        due.fn();
+      }
+      nowMs = targetMs;
+    };
+
+    const errors: string[] = [];
+    const reconnectingStates: boolean[] = [];
+    interface SentJoinMsg {
+      type: string;
+      password?: string | undefined;
+    }
+    const sentMsgs: SentJoinMsg[] = [];
+    let joinedCount = 0;
+    let closeCount = 0;
+    const sock: MinimalWebSocket = {
+      readyState: 1,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send: (raw: string) => {
+        const parsed = z.object({ type: z.string(), password: z.string().optional() }).parse(JSON.parse(raw));
+        sentMsgs.push(parsed);
+      },
+      close: () => void (closeCount += 1),
+    };
+
+    const client = new RoomWsClient({
+      url: 'wss://play.example.test/api/v2/rooms/PWWAIT/ws',
+      pid: 'p-slow-typist',
+      name: 'SlowTypist',
+      role: 'player',
+      sfuOnlyPreferred: false,
+      capabilities: [],
+      connectDeadlineMs: 10_000,
+      reconnectDeadlineMs: 20_000,
+      nowMs: () => nowMs,
+      scheduleTimeout,
+      createWebSocket: () => sock,
+      scheduleReconnect: (_delay, fn) => fn(),
+      onJoined: () => void (joinedCount += 1),
+      onRoomView: () => {},
+      onReconnectingChange: (state) => void reconnectingStates.push(state),
+      onError: (code) => void errors.push(code),
+    });
+
+    client.connect();
+    sock.onopen?.();
+    assert.equal(sentMsgs.length, 1);
+
+    // Server rejects missing password cleanly via INVALID_PASSWORD.
+    sock.onmessage?.({
+      data: JSON.stringify({ type: 'error', code: 'INVALID_PASSWORD', message: 'Room requires password' }),
+    });
+    assert.deepEqual(errors, ['INVALID_PASSWORD']);
+
+    // Simulate user taking 15s (> 10s connectDeadlineMs) to type password in modal.
+    advanceTo(nowMs + 15_000);
+    assert.deepEqual(errors, ['INVALID_PASSWORD']);
+    assert.equal(closeCount, 0);
+    assert.equal(reconnectingStates.includes(true), false);
+
+    // Retry with password re-arms the connect timer and sends a new join frame.
+    client.retryJoinWithPassword('pw-secret-99');
+    assert.equal(sentMsgs.length, 2);
+    assert.equal(sentMsgs[1]?.['password'], 'pw-secret-99');
+
+    // If the server stalls >10s after retryJoinWithPassword, the re-armed connect timer fires ws-connect-timeout.
+    advanceTo(nowMs + 10_000);
+    assert.deepEqual(errors, ['INVALID_PASSWORD', 'ws-connect-timeout']);
+    assert.equal(closeCount, 1);
+    assert.equal(joinedCount, 0);
+
+    client.close();
+  });
+
+  it('includes #v2-create-password in web/lobby/lobby-v2.html and submits hasPassword + password via mountLobbyDom', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const { LobbyClient, mountLobbyDom } = await import('../../web/lobby/index.ts');
+
+    const root = fileURLToPath(new URL('../..', import.meta.url));
+    const html = readFileSync(resolve(root, 'web/lobby/lobby-v2.html'), 'utf8');
+    assert.match(html, /<input[\s\S]*?\bid="v2-create-password"[\s\S]*?\btype="password"[\s\S]*?\bmaxlength="128"/);
+
+    const emptySeat = (slot: 0 | 1 | 2 | 3) => ({
+      slot,
+      pid: null,
+      name: null,
+      seatGeneration: 0,
+      connected: false,
+      disconnectedAtMs: null,
+      sfuOnlyPreferred: false,
+      romReady: false,
+      sealedAtFrame: null,
+    });
+    const requests: Array<{ readonly url: string; readonly method: string; readonly body: string | null }> = [];
+    const client = new LobbyClient({
+      baseUrl: 'https://play.example.test',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? init.body : null;
+        requests.push({ url, method, body });
+        if (url.endsWith('/list')) return new Response(JSON.stringify([]), { status: 200 });
+        return new Response(
+          JSON.stringify({
+            roomId: 'PWD123',
+            roomVersion: 1,
+            view: {
+              roomId: 'PWD123',
+              roomVersion: 1,
+              engineVersion: 'v2',
+              mode: 'rollback',
+              listed: true,
+              hasPassword: true,
+              captureAllowed: false,
+              roomOwnerId: null,
+              matchHostSlot: null,
+              attemptId: 0,
+              delay: 2,
+              gameId: 'ssb64',
+              romSha256: null,
+              sessionSaveHash: null,
+              seats: [emptySeat(0), emptySeat(1), emptySeat(2), emptySeat(3)],
+              spectatorCount: 0,
+              state: 'lobby',
+            },
+          }),
+          { status: 201 },
+        );
+      },
+    });
+
+    interface LobbyStubNode extends EventTarget {
+      tagName: string;
+      className: string;
+      textContent: string;
+      href: string;
+      value: string;
+      checked: boolean;
+      replaceChildren: () => void;
+      appendChild: (c: LobbyStubNode) => LobbyStubNode;
+    }
+    const mkNode = (tagName = 'div'): LobbyStubNode => {
+      const target = new EventTarget();
+      const children: LobbyStubNode[] = [];
+      return Object.assign(target, {
+        tagName,
+        className: '',
+        textContent: '',
+        href: '',
+        value: '',
+        checked: false,
+        replaceChildren: () => {},
+        appendChild: (c: LobbyStubNode) => {
+          children.push(c);
+          return c;
+        },
+      });
+    };
+    const nodeMap = new Map<string, LobbyStubNode>([
+      ['#v2-lobby-rooms', mkNode('ul')],
+      ['#v2-lobby-status', mkNode('div')],
+      ['#v2-lobby-refresh-btn', mkNode('button')],
+      ['#v2-create-room-form', mkNode('form')],
+      ['#v2-create-room-name', Object.assign(mkNode('input'), { value: 'Secret Smash' })],
+      ['#v2-create-player-name', Object.assign(mkNode('input'), { value: 'HostUser' })],
+      ['#v2-create-mode', Object.assign(mkNode('select'), { value: 'rollback' })],
+      ['#v2-create-engine', Object.assign(mkNode('select'), { value: 'v2' })],
+      ['#v2-create-listed', Object.assign(mkNode('input'), { checked: true })],
+      ['#v2-create-capture-allowed', Object.assign(mkNode('input'), { checked: false })],
+      ['#v2-create-password', Object.assign(mkNode('input'), { value: 'lobby-pw-77' })],
+    ]);
+    // SAFETY: minimal Document stub supplying createElement and querySelector for mountLobbyDom unit test.
+    const fakeDoc = Object.assign(Object.assign(new EventTarget(), Object.create(null)) satisfies object as Document, {
+      createElement: (tag: string) => mkNode(tag),
+      querySelector: (sel: string) => nodeMap.get(sel) ?? null,
+    });
+
+    const navigated: string[] = [];
+    const unmount = mountLobbyDom(fakeDoc, {
+      client,
+      onNavigate: (url) => void navigated.push(url),
+    });
+    assert.ok(unmount);
+
+    const submitEv = Object.assign(new Event('submit'), { preventDefault: () => {} });
+    nodeMap.get('#v2-create-room-form')!.dispatchEvent(submitEv);
+    await new Promise<void>((r) => setTimeout(r, 20));
+
+    const postReq = requests.find((r) => r.method === 'POST' && r.url.endsWith('/api/v2/rooms'));
+    assert.ok(postReq?.body);
+    const parsedBody = z
+      .object({ hasPassword: z.boolean().optional(), password: z.string().optional() })
+      .parse(JSON.parse(postReq.body));
+    assert.equal(parsedBody.hasPassword, true);
+    assert.equal(parsedBody.password, 'lobby-pw-77');
+    assert.equal(navigated.length, 1);
+    unmount();
+  });
+
+  it('keeps promptRoomPassword dialog open on oversized (>128) or empty entry and submits valid password', async () => {
+    const { promptRoomPassword } = await import('../../web/play/room-password.ts');
+
+    interface StubEl extends EventTarget {
+      id: string;
+      tagName: string;
+      type: string;
+      maxLength: number;
+      autocomplete: string;
+      placeholder: string;
+      required: boolean;
+      value: string;
+      method: string;
+      textContent: string;
+      removed: boolean;
+      focused: boolean;
+      attributes: Map<string, string>;
+      children: StubEl[];
+      append: (...els: StubEl[]) => void;
+      remove: () => void;
+      setAttribute: (k: string, v: string) => void;
+      focus: () => void;
+    }
+    const created: StubEl[] = [];
+    const byId = new Map<string, StubEl>();
+    const mkEl = (tagName: string): StubEl => {
+      const attributes = new Map<string, string>();
+      const children: StubEl[] = [];
+      const el: StubEl = Object.assign(new EventTarget(), {
+        id: '',
+        tagName,
+        type: '',
+        maxLength: -1,
+        autocomplete: '',
+        placeholder: '',
+        required: false,
+        value: '',
+        method: '',
+        textContent: '',
+        removed: false,
+        focused: false,
+        attributes,
+        children,
+        append: (...els: StubEl[]) => {
+          for (const c of els) {
+            c.removed = false;
+            children.push(c);
+          }
+        },
+        remove: () => {
+          el.removed = true;
+          if (el.id) byId.delete(el.id);
+        },
+        setAttribute: (k: string, v: string) => {
+          attributes.set(k, v);
+        },
+        focus: () => {
+          el.focused = true;
+        },
+      });
+      created.push(el);
+      return el;
+    };
+    const body = mkEl('body');
+    // SAFETY: minimal Document stub supplying body, getElementById, and createElement for promptRoomPassword unit test.
+    const doc = Object.assign(Object.create(null) satisfies object as Document, {
+      body,
+      getElementById: (id: string) => byId.get(id) ?? null,
+      createElement: (tag: string) => {
+        const el = mkEl(tag);
+        return new Proxy(el, {
+          set: (target, prop, value) => {
+            Reflect.set(target, prop, value);
+            if (prop === 'id' && typeof value === 'string' && value) byId.set(value, target);
+            return true;
+          },
+        });
+      },
+    });
+
+    const submitted: string[] = [];
+    let cancelled = 0;
+    promptRoomPassword(
+      doc,
+      'Enter password',
+      (pw) => void submitted.push(pw),
+      () => void (cancelled += 1),
+    );
+
+    const dlg = created.find((e) => e.tagName === 'dialog');
+    const form = created.find((e) => e.tagName === 'form');
+    const hint = created.find((e) => e.tagName === 'p');
+    const input = created.find((e) => e.tagName === 'input');
+    assert.ok(dlg && form && hint && input);
+    assert.equal(input.maxLength, 128);
+    assert.equal(input.focused, true);
+
+    input.value = 'x'.repeat(129);
+    form.dispatchEvent(Object.assign(new Event('submit'), { preventDefault: () => {} }));
+    assert.equal(dlg.removed, false, 'dialog must remain attached when password exceeds 128 characters');
+    assert.equal(submitted.length, 0);
+    assert.match(hint.textContent, /128/);
+
+    input.value = 'valid-pass-1';
+    form.dispatchEvent(Object.assign(new Event('submit'), { preventDefault: () => {} }));
+    assert.equal(dlg.removed, true);
+    assert.deepEqual(submitted, ['valid-pass-1']);
+    assert.equal(cancelled, 0);
+  });
 });
