@@ -460,11 +460,9 @@ export async function mountPlayV2Dom(
   }
   if (soloRequested) viewModel.setStatusMessage('Solo mode ready — drop a .z64 ROM or pick a saved ROM to start.');
   else if (identityPlan.missingReturnError) closedGuard.enterFatal(identityPlan.missingReturnError);
-  else
-    void [
-      identityPlan.promptHostReturn ? hostReturn.openHostReturnDialog(doc, shellBinder, true) : wsClient.connect(),
-      closedGuard.probe(),
-    ];
+  else if (identityPlan.promptHostReturn)
+    void [hostReturn.openHostReturnDialog(doc, shellBinder, true), closedGuard.probe()];
+  else wsClient.connect();
   return {
     viewModel,
     controller,
