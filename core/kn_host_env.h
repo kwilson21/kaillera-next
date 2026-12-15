@@ -112,6 +112,7 @@ static inline bool kn_host_env_match_key(const char *key, const char *pinned) {
 static inline const char *kn_host_env_lookup_var(const char *key, bool fb_rdram_copy, bool early_video) {
   if (kn_host_env_match_key(key, "EnableCopyColorToRDRAM")) return fb_rdram_copy ? "Async" : "Off";
   if (kn_host_env_match_key(key, "EnableCopyDepthToRDRAM")) return fb_rdram_copy ? "FromMem" : "Off";
+  if (kn_host_env_match_key(key, "EnableCopyAuxiliaryToRDRAM")) return "False";
   if (kn_host_env_match_key(key, "EarlyVideoPresentation")) return early_video ? "True" : "False";
 
   static const struct {
