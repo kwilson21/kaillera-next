@@ -361,6 +361,10 @@ async function runWakeSweepScenario(): Promise<RoomHarness> {
   await h.send('A joins', sA, joinMsg('p-a', 'Alice', 'player', null));
   await h.send('B joins', sB, joinMsg('p-b', 'Bob', 'player', null));
   await h.send('C joins', sC, joinMsg('p-c', 'Carol', 'player', null));
+  const rr = { type: 'rom-ready' as const, ready: true, sha256: ROM_SHA, name: 'Smash64.z64', size: 12_582_912 };
+  await h.send('A rom-ready', sA, rr);
+  await h.send('B rom-ready', sB, rr);
+  await h.send('C rom-ready', sC, rr);
   await h.send('A starts', sA, {
     type: 'start-attempt',
     mode: 'rollback',

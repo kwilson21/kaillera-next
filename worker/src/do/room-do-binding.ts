@@ -1,4 +1,5 @@
 import type { RoomView } from '../../../shared/protocol/room-schemas.ts';
+import { normalizeClientIp } from '../auth/client-ip.ts';
 import type { RoomDomain } from '../domain/room-state.ts';
 import { SfuCredentialBroker } from '../sfu/provider.ts';
 import {
@@ -72,7 +73,7 @@ export interface RoomDOControllerPort {
   restoreSocketAttachment(attachment: RoomSocketAttachment): void;
   handleFetch(request: Request): Promise<Response>;
   handleAlarm(): Promise<RoomAlarmOutcome>;
-  handleWsMessage(connectionId: string, rawMessage: string): Promise<RoomWsOutcome>;
+  handleWsMessage(connectionId: string, rawMessage: string, nowMs?: number, clientIp?: string): Promise<RoomWsOutcome>;
   getAttachment(connectionId: string): RoomSocketAttachment | null;
   getDomain(): RoomDomain | null;
   handleSocketClose(connectionId: string): Promise<RoomCloseOutcome>;
@@ -164,6 +165,7 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
           slot: null,
           seatGeneration: 0,
           joined: false,
+          clientIp: normalizeClientIp(request.headers.get('x-kn-client-ip')),
         };
         server.serializeAttachment?.(initialAttachment);
         this.controller.restoreSocketAttachment(initialAttachment);
@@ -223,7 +225,15 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
           const seatGeneration = typeof outcome.reply.seatGeneration === 'number' ? outcome.reply.seatGeneration : 0;
           const role = outcome.reply.role === 'spectator' ? 'spectator' : 'player';
           const pid = slot !== null ? (this.controller.getDomain()?.seats[slot]?.pid ?? '') : '';
-          ws.serializeAttachment({ connectionId, pid, role, slot, seatGeneration, joined: true });
+          ws.serializeAttachment({
+            connectionId,
+            pid,
+            role,
+            slot,
+            seatGeneration,
+            joined: true,
+            clientIp: existing?.clientIp,
+          });
         }
       }
       const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];

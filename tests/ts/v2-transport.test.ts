@@ -825,8 +825,8 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
       configurable: true,
     });
     try {
-      let [token, closedCount]: [string | null, number] = ['tok-p1', 0];
-      const credBodies: Array<{ spectatorPid?: string; reconnectToken?: string }> = [];
+      let [token, specToken, closedCount]: [string | null, string | null, number] = ['tok-p1', null, 0];
+      const credBodies: Array<{ spectatorToken?: string; reconnectToken?: string }> = [];
       const slotsSeen: number[] = [];
       const transport = new DeferredSfuTransport();
       const playTransport = mountPlayTransport({
@@ -857,6 +857,7 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
         transport,
         playTransport,
         getReconnectToken: () => token,
+        getSpectatorToken: () => specToken,
         createTransport: async (_p, slot) => ({
           provider: 'cloudflare-realtime',
           localSlot: slot,
@@ -897,14 +898,16 @@ describe('CfRealtimeAdapter (zero-SDK negotiation & DataChannel routing)', () =>
       connector(seatP1(makeRoomView(1), true));
       for (let i = 0; i < 40 && slotsSeen.length < 1; i += 1) await new Promise((r) => setTimeout(r, 2));
       token = null;
+      specToken = 'spec-tok-p1';
       connector(seatP1(makeRoomView(2), false));
       for (let i = 0; i < 40 && slotsSeen.length < 2; i += 1) await new Promise((r) => setTimeout(r, 2));
       token = 'tok-p1-again';
+      specToken = null;
       connector(seatP1(makeRoomView(3), true));
       for (let i = 0; i < 40 && slotsSeen.length < 3; i += 1) await new Promise((r) => setTimeout(r, 2));
       assert.deepEqual(
-        [slotsSeen, closedCount >= 2, credBodies[1]?.spectatorPid, credBodies[2]?.reconnectToken],
-        [[1, 0, 1], true, 'p1', 'tok-p1-again'],
+        [slotsSeen, closedCount >= 2, credBodies[1]?.spectatorToken, credBodies[2]?.reconnectToken],
+        [[1, 0, 1], true, 'spec-tok-p1', 'tok-p1-again'],
       );
       playTransport.dispose();
       transport.close();

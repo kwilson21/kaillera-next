@@ -46,6 +46,7 @@ export type { ObservabilityRouteContext, ObservabilityRouteDeps };
 const CRASH_EVENT_TYPES = new Set(['wasm-fail', 'unhandled', 'webrtc-fail', 'crash', 'desync']);
 
 export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteContext, nowMs: () => number): void {
+  const isProd = Boolean(deps.isProd);
   const limiter = deps.observabilityLimiter ?? getIsolateObservabilityLimiter();
   const deadlineMs = deps.observabilityReadDeadlineMs ?? OBSERVABILITY_READ_DEADLINE_MS;
   const encoder = new TextEncoder();
@@ -54,7 +55,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c);
+    const ip = obsClientIp(c, isProd);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -153,7 +154,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c);
+    const ip = obsClientIp(c, isProd);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -202,7 +203,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c);
+    const ip = obsClientIp(c, isProd);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -295,7 +296,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c);
+    const ip = obsClientIp(c, isProd);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -357,7 +358,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    if (!limiter.allow(obsClientIp(c), now)) return c.json({ error: 'Rate limited' }, 429);
+    if (!limiter.allow(obsClientIp(c, isProd), now)) return c.json({ error: 'Rate limited' }, 429);
 
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
     let roomId: string;

@@ -23,8 +23,13 @@ export const CreateRoomRequestSchema = z
     listed: z.boolean(),
     captureAllowed: z.boolean(),
     hasPassword: z.boolean().optional(),
+    password: z.string().min(1).max(128).optional(),
   })
-  .strict();
+  .strict()
+  .refine((d) => !d.hasPassword || Boolean(d.password), {
+    message: 'password is required when hasPassword is true',
+    path: ['password'],
+  });
 
 export type CreateRoomRequest = z.infer<typeof CreateRoomRequestSchema>;
 
@@ -130,25 +135,34 @@ export class LobbyClient {
       };
     }
 
+    const payload: Record<string, unknown> = {
+      roomName: validated.roomName,
+      mode: validated.mode,
+      listed: validated.listed,
+      hasPassword: Boolean(validated.password),
+      captureAllowed: validated.captureAllowed,
+    };
+    if (validated.password !== undefined) payload.password = validated.password;
     const res = await this.fetchImpl(`${this.baseUrl}/api/v2/rooms`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({
-        roomName: validated.roomName,
-        mode: validated.mode,
-        listed: validated.listed,
-        hasPassword: validated.hasPassword ?? false,
-        captureAllowed: validated.captureAllowed,
-      }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) {
       throw new Error(`Failed to create room (HTTP ${res.status})`);
     }
     const raw: unknown = await res.json();
     const parsed = WorkerCreateRoomResponseSchema.parse(raw);
+    if (validated.password) {
+      try {
+        globalThis.sessionStorage?.setItem(`kn-room-pw:${parsed.roomId}`, validated.password);
+      } catch {
+        // Storage unavailable
+      }
+    }
     return {
       roomId: parsed.roomId,
       engineVersion: parsed.view.engineVersion,
@@ -230,6 +244,7 @@ export function mountLobbyDom(
   const engineSelect = doc.querySelector<HTMLSelectElement>('#v2-create-engine');
   const listedCheckbox = doc.querySelector<HTMLInputElement>('#v2-create-listed');
   const captureCheckbox = doc.querySelector<HTMLInputElement>('#v2-create-capture-allowed');
+  const passwordInput = doc.querySelector<HTMLInputElement>('#v2-create-password');
 
   if (
     !listEl ||
@@ -270,6 +285,7 @@ export function mountLobbyDom(
 
   const onFormSubmit = (event: SubmitEvent): void => {
     event.preventDefault();
+    const pw = passwordInput?.value ?? '';
     const request: CreateRoomRequest = {
       roomName: roomNameInput.value.trim(),
       hostName: playerNameInput.value.trim(),
@@ -277,6 +293,7 @@ export function mountLobbyDom(
       engineVersion: parseEngineVersion(engineSelect.value),
       listed: listedCheckbox.checked,
       captureAllowed: captureCheckbox.checked,
+      ...(pw.length > 0 ? { hasPassword: true, password: pw } : {}),
     };
 
     statusEl.textContent = `Creating ${request.engineVersion} room…`;

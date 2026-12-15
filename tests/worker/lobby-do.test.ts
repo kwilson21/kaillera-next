@@ -202,12 +202,14 @@ describe('LobbyViewStore (D10 monotonic roomVersion + v1 GET /list compat)', () 
     const d = new RoomDomain({ ...cfg, nowMs: 1000 });
     assert.equal(d.startedAtMs, null);
     assert.ok(d.joinPlayer('p1', 'Host', 'c1', false, 1100).ok && d.joinPlayer('p2', 'Guest', 'c2', false, 1200).ok);
+    assert.equal(d.setRomReady('p1', true, { sha256: sha }, 1300).ok, true);
     assert.equal(d.startAttempt('p1', 'streaming', 1, sha, null, 5000).ok, true);
     assert.equal(d.startedAtMs, 5000);
     d.handleSocketClose(0, 1, 'c1', 6000);
     d.sweepDeadlines(6000 + DISCONNECT_GRACE_S * 1000);
     assert.ok(d.state === 'lobby' && d.startedAtMs === null);
     assert.equal(d.joinPlayer('p1', 'Host', 'c1b', false, 40_000).ok, true);
+    assert.equal(d.setRomReady('p1', true, { sha256: sha }, 40_500).ok, true);
     assert.equal(d.startAttempt('p1', 'streaming', 1, sha, null, 41_000).ok, true);
     assert.equal(d.startedAtMs, 41_000);
     assert.equal(d.endAttempt('p1', d.attemptId, 45_000).ok, true);

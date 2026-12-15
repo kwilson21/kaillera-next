@@ -136,7 +136,7 @@ function makeRoomApp(opts: { readonly withBucket?: boolean; readonly readDeadlin
 
 type TestEnv = ReturnType<typeof makeRoomApp>;
 
-async function joinTwoAndMaybeStart(ctrl: RoomDOController, start: boolean) {
+async function joinTwoAndMaybeStart(ctrl: RoomDOController, start: boolean, password?: string) {
   const join = async (connId: string, pid: string) => {
     const res = await ctrl.handleWsMessage(connId, {
       type: 'join',
@@ -146,6 +146,7 @@ async function joinTwoAndMaybeStart(ctrl: RoomDOController, start: boolean) {
       role: 'player',
       sfuOnlyPreferred: false,
       capabilities: [],
+      ...(password ? { password } : {}),
     });
     assert.equal(res.ok, true);
     const token = JoinedReplySchema.parse(res.reply).reconnectToken;
@@ -154,6 +155,14 @@ async function joinTwoAndMaybeStart(ctrl: RoomDOController, start: boolean) {
   };
   const hostToken = await join('conn-host', 'host-pid');
   const guestToken = await join('conn-guest', 'guest-pid');
+  assert.equal(
+    (await ctrl.handleWsMessage('conn-host', { type: 'rom-ready', ready: true, sha256: TEST_SHA })).ok,
+    true,
+  );
+  assert.equal(
+    (await ctrl.handleWsMessage('conn-guest', { type: 'rom-ready', ready: true, sha256: TEST_SHA })).ok,
+    true,
+  );
   if (start) {
     const res = await ctrl.handleWsMessage('conn-host', {
       type: 'start-attempt',
@@ -187,12 +196,13 @@ async function setupRoom(
       captureAllowed: opts.captureAllowed ?? true,
       listed: opts.listed ?? true,
       hasPassword: opts.hasPassword ?? false,
+      ...(opts.hasPassword ? { password: 'test-room-password' } : {}),
     }),
   });
   assert.equal(created.status, 201);
   const ctrl = env.harness.rooms.get(roomId);
   assert.ok(ctrl);
-  return joinTwoAndMaybeStart(ctrl, opts.start !== false);
+  return joinTwoAndMaybeStart(ctrl, opts.start !== false, opts.hasPassword ? 'test-room-password' : undefined);
 }
 
 async function putFrame(

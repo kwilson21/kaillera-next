@@ -203,6 +203,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       capabilities: [],
     });
     assert.equal(specJoin.ok, true);
+    const spectatorToken = String(specJoin.reply.spectatorToken);
 
     const hostRes = await app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
@@ -222,7 +223,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         roomId: 'SFU01',
-        spectatorPid: 'p-spec',
+        spectatorToken,
         preferredProvider: 'livekit',
       }),
     });
@@ -292,6 +293,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     });
     assert.equal(join.ok, true);
     const reconnectToken = String(join.reply.reconnectToken);
+    assert.equal((await roomCtrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA })).ok, true);
     const start = await roomCtrl.handleWsMessage('c1', {
       type: 'start-attempt',
       mode: 'rollback',
@@ -542,6 +544,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       readonly roomName: string;
       readonly listed?: boolean;
       readonly hasPassword?: boolean;
+      readonly password?: string;
       readonly captureAllowed?: boolean;
     }) => {
       const res = await app.request('https://worker.test/api/v2/rooms', {
@@ -579,6 +582,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       roomId: 'PWD01',
       roomName: 'Private Locked',
       hasPassword: true,
+      password: 'hono-room-secret',
       listed: true,
       captureAllowed: true,
     });
@@ -607,6 +611,7 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
       sfuOnlyPreferred: false,
       capabilities: [],
     });
+    await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
     advanceMs(5_000);
     const startRes = await ctrl.handleWsMessage('c1', {
       type: 'start-attempt',

@@ -320,6 +320,8 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
         clockMs,
       );
       assert.equal(j.ok, true);
+      const r = await first.handleWsMessage(`c-${pid}`, { type: 'rom-ready', ready: true, sha256: SHA }, clockMs);
+      assert.equal(r.ok, true);
     }
     const started = await first.handleWsMessage(
       'c-p1',
@@ -453,6 +455,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       }),
     );
     const joinReply = JoinTokenReplySchema.parse(JSON.parse(sock.sent[0]!));
+    await roomDo.webSocketMessage(sock, JSON.stringify({ type: 'rom-ready', ready: true, sha256: SHA }));
     await roomDo.webSocketMessage(
       sock,
       JSON.stringify({ type: 'start-attempt', mode: 'rollback', delay: 0, romSha256: SHA, sessionSaveHash: null }),
@@ -600,6 +603,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
     });
     const p1Tok = String(p1.reply.reconnectToken);
     const p2Tok = String(p2.reply.reconnectToken);
+    await ctrl.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA });
     await ctrl.handleWsMessage('c1', {
       type: 'start-attempt',
       mode: 'streaming',
@@ -644,7 +648,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ roomId: 'AUTH1', spectatorPid: 'not-joined' }),
     });
-    assert.equal(fakeSpec.status, 403);
+    assert.equal(fakeSpec.status, 401);
 
     const baseHeader = {
       schemaVersion: 2 as const,
@@ -918,6 +922,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       },
       clockMs,
     );
+    await room.handleWsMessage('c1', { type: 'rom-ready', ready: true, sha256: SHA }, clockMs);
     await room.handleWsMessage(
       'c1',
       { type: 'start-attempt', mode: 'rollback', delay: 0, romSha256: SHA, sessionSaveHash: null },
@@ -1069,6 +1074,8 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       1250,
     );
     assert.equal(j2.ok, true);
+    await room.handleWsMessage('c1-new', { type: 'rom-ready', ready: true, sha256: SHA }, 1260);
+    await room.handleWsMessage('c2', { type: 'rom-ready', ready: true, sha256: SHA }, 1260);
 
     const supStart = await room.handleWsMessage(
       'c1',
@@ -1129,6 +1136,7 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       ),
     );
 
+    await room.handleWsMessage('c1-new', { type: 'end-attempt', attemptId: 1 }, 1680);
     await room.handleWsMessage(
       'c1-new',
       { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: SHA, sessionSaveHash: null },

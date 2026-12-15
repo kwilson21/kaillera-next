@@ -23,6 +23,8 @@ import {
   updateRoomSettings as updateLobbySettings,
   vacateLobbySeat,
   validateReconnectClaims as validateLobbyReconnectClaims,
+  validateStartAttempt,
+  PER_IP_SPECTATOR_CAP,
 } from './room-lobby-ops.ts';
 import type {
   ClaimSlotResult,
@@ -39,13 +41,14 @@ import type {
   SeatProfileResult,
   SeatRecord,
   SocketCloseResult,
+  SpectatorRecord,
   StartAttemptResult,
   SweepDeadlinesResult,
 } from './room-types.ts';
 import { evaluateSealDeadline, recordSealReport, startSealCollection, type SealCollection } from './seal-frame.ts';
 
 export type * from './room-types.ts';
-export { MAX_SPECTATORS };
+export { MAX_SPECTATORS, PER_IP_SPECTATOR_CAP };
 const MAX_ENDED_ATTEMPTS = 64;
 
 /**
@@ -80,7 +83,7 @@ export class RoomDomain {
   ownerDisconnectedAtMs: number | null = null;
 
   readonly seats: SeatRecord[];
-  readonly spectators = new Map<string, { pid: string; name: string | null; connectionId: string }>();
+  readonly spectators = new Map<string, SpectatorRecord>();
   readonly activeSeals = new Map<number, SealCollection>();
   private readonly resultVotes = new Map<number, number | null>();
   private readonly endedAttemptIds = new Set<number>();
@@ -231,12 +234,19 @@ export class RoomDomain {
     return claimLobbySlot(this, pid, cleanName, slot, connectionId, sfuOnlyPreferred, nowMs);
   }
 
-  releaseSlot(pid: string, connectionId: string, nowMs: number): ReleaseSlotResult {
-    return releaseLobbySlot(this, pid, connectionId, nowMs);
+  releaseSlot(pid: string, connectionId: string, nowMs: number, clientIp?: string): ReleaseSlotResult {
+    return releaseLobbySlot(this, pid, connectionId, nowMs, clientIp);
   }
 
-  /** Join or reconnect a spectator enforcing the hard 16-spectator capacity limit. */
-  joinSpectator(pid: string, connectionId: string, nowMs: number, name: string | null = null): JoinSpectatorResult {
+  /** Join or reclaim a spectator enforcing capacity and per-IP caps. */
+  joinSpectator(
+    pid: string,
+    connectionId: string,
+    nowMs: number,
+    name: string | null = null,
+    clientIp?: string,
+  ): JoinSpectatorResult {
+    if (clientIp !== undefined) return joinLobbySpectator(this, pid, connectionId, nowMs, name, clientIp);
     return joinLobbySpectator(this, pid, connectionId, nowMs, name);
   }
 
@@ -254,16 +264,9 @@ export class RoomDomain {
     sessionSaveHash: string | null,
     nowMs: number,
   ): StartAttemptResult {
-    if (this.roomOwnerId !== requesterPid)
-      return { ok: false, attemptId: this.attemptId, reason: 'Only roomOwnerId can start an attempt' };
-    if (!Number.isInteger(delay) || delay < 0 || delay > MAX_DELAY)
-      return { ok: false, attemptId: this.attemptId, reason: `Invalid delay ${delay}` };
+    const check = validateStartAttempt(this, requesterPid, mode, delay, romSha256, MAX_DELAY);
+    if (!check.ok) return check;
     const occupied = this.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
-    if (occupied.length === 0) return { ok: false, attemptId: this.attemptId, reason: 'No connected players' };
-    if (occupied.length === 1 && delay !== 0)
-      return { ok: false, attemptId: this.attemptId, reason: 'Solo attempt delay must be 0' };
-    if (occupied.length > 1 && delay < 1)
-      return { ok: false, attemptId: this.attemptId, reason: 'Multiplayer delay must be >= 1' };
 
     const knownRom = findKnownRom(romSha256);
     if (knownRom) this.gameId = knownRom.gameId;

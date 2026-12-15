@@ -138,6 +138,12 @@ async function join(env: Env, connectionId: string, pid: string): Promise<string
 }
 
 async function startAttempt(env: Env, connectionId: string): Promise<void> {
+  const ready = await controller(env).handleWsMessage(
+    connectionId,
+    { type: 'rom-ready', ready: true, sha256: SHA },
+    env.clock.ms,
+  );
+  assert.equal(ready.ok, true, `rom-ready must succeed (${ready.error})`);
   const out = await controller(env).handleWsMessage(
     connectionId,
     { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: SHA, sessionSaveHash: null },
@@ -417,6 +423,10 @@ describe('POST /api/v2/sfu/cf/* membership (index.ts:454-459 -> evaluateRoomMemb
     assert.equal((await proxy(env, 'sessions/new', bearer(lateToken))).status, 200, 'control: valid during attempt 1');
     assert.equal(env.calls.length, 1);
 
+    assert.equal(
+      (await controller(env).handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, env.clock.ms)).ok,
+      true,
+    );
     await startAttempt(env, 'c1'); // attempt 2
     env.calls.length = 0;
     await assertDenied(env, await proxy(env, 'sessions/new', bearer(lateToken)), 403, 'Stale attempt token');
@@ -637,7 +647,10 @@ describe('evaluateRoomMember (worker/src/do/room-do-http.ts:146-171)', () => {
 
   it('stale attempt: only a token for the current attempt, or attemptId 0 / absent, is accepted', () => {
     const room = seatedRoom();
+    room.setRomReady('p1', true, { sha256: SHA }, 1500);
+    room.setRomReady('p2', true, { sha256: SHA }, 1500);
     assert.equal(room.startAttempt('p1', 'rollback', 2, SHA, null, 2000).ok, true);
+    assert.equal(room.endAttempt('p1', 1, 2500).ok, true);
     assert.equal(room.startAttempt('p1', 'rollback', 2, SHA, null, 3000).ok, true);
     assert.equal(room.attemptId, 2);
     const base = { pid: 'p2', seatGeneration: 1 };

@@ -21,6 +21,7 @@ import { mountPlayChromeRuntime, type PlayChromeRuntimeHandle } from './play-chr
 import { PLAY_IDS } from './play-ids.ts';
 import { mountPlayMatchSaveRuntime } from './play-match-save-runtime.ts';
 import { bindPlayUiDom, PlayUiViewModel } from './play-ui.ts';
+import { readRoomPassword } from './room-password.ts';
 import { resolveSealFrontier } from './seal-sync.ts';
 import * as s3b from './s3b-binders.ts';
 import { mountSlice6Binders, type Slice6BindersHandle } from './s6-binders.ts';
@@ -156,6 +157,7 @@ export async function mountPlayV2Dom(
     transport,
     playTransport,
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
+    getSpectatorToken: () => wsClientRef?.getSpectatorToken() ?? null,
     createTransport: (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
     onConnected: () => void [streamingRuntime?.handleTransportState('connected'), s7BindersRef?.onTransportConnected()],
     onError: (msg) => void [streamingRuntime?.handleTransportState('disconnected'), connectGuards.handleSfuError(msg)],
@@ -168,6 +170,7 @@ export async function mountPlayV2Dom(
     sfuOnlyPreferred: launch.sfuOnlyPreferred,
     ...localHints,
     initialReconnectToken: identityPlan.initialToken,
+    password: readRoomPassword(launch.roomId),
     capabilities: ['rollback-v2', 'manual-resync'],
     createWebSocket: wrapBrowserWebSocket,
     connectDeadlineMs: WS_CONNECT_DEADLINE_MS,

@@ -33,6 +33,7 @@ test('K4 OG/SEO privacy mutants fail RED: /list metadata, OG masking/fallback, a
     const cR = (m: typeof import('../../worker/src/domain/room-state.ts')) => {
       const d = new m.RoomDomain({ ...vPw, roomId: 'RS1', listed: true, hasPassword: false, nowMs: 100 });
       d.joinPlayer('p1', 'A', 'c1', false, 200);
+      d.setRomReady('p1', true, { sha256: 'a'.repeat(64) }, 250);
       d.startAttempt('p1', 'rollback', 0, 'a'.repeat(64), null, 300);
       return (d.endAttempt('p1', d.attemptId, 400), d.state === 'lobby' && d.startedAtMs === null);
     };

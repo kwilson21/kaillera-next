@@ -129,8 +129,8 @@ describe('V2 Browser Client <-> Worker Hono/RoomDO end-to-end wire contract', ()
     assert.equal(playerCreds.role, 'player');
     assert.equal(playerCreds.sessionId, `${created.roomId}:0`);
 
-    // 5. Spectator authenticates with spectatorPid against real Worker POST /api/v2/sfu/credentials
-    await roomDo.handleWsMessage(
+    // 5. Spectator authenticates with signed spectatorToken against real Worker POST /api/v2/sfu/credentials
+    const specJoin = await roomDo.handleWsMessage(
       'conn-spec',
       {
         type: 'join',
@@ -143,9 +143,15 @@ describe('V2 Browser Client <-> Worker Hono/RoomDO end-to-end wire contract', ()
       },
       nowMs,
     );
+    const rawSpecTok = specJoin.reply.type === 'joined' ? specJoin.reply.spectatorToken : undefined;
+    assert.ok(
+      typeof rawSpecTok === 'string' && rawSpecTok.length > 20,
+      'spectator join must return signed spectatorToken',
+    );
+    const spectatorToken = rawSpecTok;
     const watcherCreds = await fetchSfuCredentials(appFetch, {
       roomId: created.roomId,
-      spectatorPid: 'spec-1',
+      spectatorToken,
       provider: 'livekit',
     });
     assert.equal(watcherCreds.provider, 'livekit');

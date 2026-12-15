@@ -150,15 +150,14 @@ export function buildJoinedOutcome(
   slot: number | null,
   seatGeneration: number,
   reconnectToken: string | null,
+  spectatorToken: string | null = null,
 ) {
-  return {
-    ok: true,
-    error: null,
-    reply: { type: 'joined', role, slot, seatGeneration, reconnectToken, view },
-    broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
-  } as const;
+  const reply =
+    spectatorToken !== null
+      ? { type: 'joined', role, slot, seatGeneration, reconnectToken, spectatorToken, view }
+      : { type: 'joined', role, slot, seatGeneration, reconnectToken, view };
+  return { ok: true, error: null, reply, broadcasts: [...wakeBroadcasts, { type: 'room-view', view }] } as const;
 }
-
 export interface RoomDoHttpController {
   ensureInitialized(): void;
   allocateRoom(input: AllocateRoomInput): Promise<RoomView>;
@@ -376,13 +375,16 @@ export function buildAttemptStartedOutcome(
   };
 }
 
-export function buildRoomViewOutcome(view: RoomView, wakeBroadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome {
-  return {
-    ok: true,
-    error: null,
-    reply: { type: 'room-view', view },
-    broadcasts: [...wakeBroadcasts, { type: 'room-view', view }],
-  };
+export function buildRoomViewOutcome(
+  view: RoomView,
+  wakeBroadcasts: readonly RoomBroadcastEvent[],
+  spectatorToken?: string | null,
+): RoomWsOutcome {
+  const reply =
+    spectatorToken !== undefined && spectatorToken !== null
+      ? { type: 'room-view', view, spectatorToken }
+      : { type: 'room-view', view };
+  return { ok: true, error: null, reply, broadcasts: [...wakeBroadcasts, { type: 'room-view', view }] };
 }
 
 export function buildLeftOutcome(
@@ -417,12 +419,12 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
         gameId: d.gameId ?? null,
         gameTitle: d.gameTitle ?? '',
         sfuProvider: d.sfuProvider,
+        passwordHash: d.passwordHash ?? null,
+        passwordSalt: d.passwordSalt ?? null,
       });
       return Response.json(view, { status: 201 });
     } catch (err) {
-      if (err instanceof RoomAlreadyExistsError) {
-        return Response.json({ error: err.code }, { status: 409 });
-      }
+      if (err instanceof RoomAlreadyExistsError) return Response.json({ error: err.code }, { status: 409 });
       throw err;
     }
   }
@@ -436,11 +438,7 @@ export async function handleRoomDoHttpFetch(controller: RoomDoHttpController, re
     const parsed = await parseStrictJson(request, ValidateUploadScopeSchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const d = parsed.data;
-    const scope: MutableUploadScopeCheck = {
-      pid: d.pid,
-      seatGeneration: d.seatGeneration,
-      attemptId: d.attemptId,
-    };
+    const scope: MutableUploadScopeCheck = { pid: d.pid, seatGeneration: d.seatGeneration, attemptId: d.attemptId };
     if (d.tokenAttemptId !== undefined) scope.tokenAttemptId = d.tokenAttemptId;
     if (d.slot !== undefined) scope.slot = d.slot;
     const check = await controller.validateUploadScope(scope);

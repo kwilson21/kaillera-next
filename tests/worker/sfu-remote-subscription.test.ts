@@ -121,7 +121,7 @@ async function createAndJoin(
     env.clock.ms,
   );
   assert.equal(out.ok, true);
-  return String(out.reply.reconnectToken);
+  return String(role === 'spectator' ? out.reply.spectatorToken : out.reply.reconnectToken);
 }
 
 async function postCf(
@@ -367,6 +367,11 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     const ctrl = env.harness.rooms.get('STRM01')!;
 
     assert.equal(
+      (await ctrl.handleWsMessage('c-host', { type: 'rom-ready', ready: true, sha256: 'a'.repeat(64) }, env.clock.ms))
+        .ok,
+      true,
+    );
+    assert.equal(
       (
         await ctrl.handleWsMessage(
           'c-host',
@@ -376,24 +381,21 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
       ).ok,
       true,
     );
-    assert.equal(
-      (
-        await ctrl.handleWsMessage(
-          'c-spec',
-          {
-            type: 'join',
-            wireVersion: WIRE_VERSION,
-            pid: 'spec-1',
-            name: 'Watcher',
-            role: 'spectator',
-            sfuOnlyPreferred: false,
-            capabilities: [],
-          },
-          env.clock.ms,
-        )
-      ).ok,
-      true,
+    const specJoin = await ctrl.handleWsMessage(
+      'c-spec',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'spec-1',
+        name: 'Watcher',
+        role: 'spectator',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      },
+      env.clock.ms,
     );
+    assert.equal(specJoin.ok, true);
+    const specWsToken = String(specJoin.reply.spectatorToken);
 
     // Host, guest, and foreign room create SFU sessions.
     assert.equal((await postCf(env, 'sessions/new', hostTok, {})).status, 200); // cf-sess-1
@@ -407,7 +409,7 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     const specCredRes = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ roomId: 'STRM01', spectatorPid: 'spec-1', preferredProvider: 'cloudflare-realtime' }),
+      body: JSON.stringify({ roomId: 'STRM01', spectatorToken: specWsToken, preferredProvider: 'cloudflare-realtime' }),
     });
     assert.equal(specCredRes.status, 200);
     const specGrant = z
@@ -605,6 +607,10 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     const attempt1HostSess = z.object({ sessionId: z.string() }).parse(await attempt1HostRes.json()).sessionId;
 
     assert.equal(
+      (await ctrl.handleWsMessage('c-host', { type: 'end-attempt', attemptId: 1 }, env.clock.ms + 50)).ok,
+      true,
+    );
+    assert.equal(
       (
         await ctrl.handleWsMessage(
           'c-host',
@@ -630,7 +636,7 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     const freshSpecCredRes = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ roomId: 'STRM01', spectatorPid: 'spec-1', preferredProvider: 'cloudflare-realtime' }),
+      body: JSON.stringify({ roomId: 'STRM01', spectatorToken: specWsToken, preferredProvider: 'cloudflare-realtime' }),
     });
     assert.equal(freshSpecCredRes.status, 200);
     const freshSpecTok = z.object({ token: z.string() }).parse(await freshSpecCredRes.json()).token;
@@ -649,7 +655,7 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
     const freshSpecCredDenied = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ roomId: 'STRM01', spectatorPid: 'spec-1' }),
+      body: JSON.stringify({ roomId: 'STRM01', spectatorToken: specWsToken }),
     });
     assert.equal(freshSpecCredDenied.status, 403);
     const evictedSpecVerify = await ctrl.verifySfuSessionOwner(
@@ -742,11 +748,11 @@ describe('RoomView.sfuPeers broadcast + cross-room CF remote-subscription guard'
         body,
       });
     const joinMint = async (pid: string, connId: string) => {
-      await createAndJoin(env, 'RSPEC1', pid, connId, 'spectator');
+      const spectatorToken = await createAndJoin(env, 'RSPEC1', pid, connId, 'spectator');
       const r = await env.app.request('https://worker.test/api/v2/sfu/credentials', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ roomId: 'RSPEC1', spectatorPid: pid, preferredProvider: 'cloudflare-realtime' }),
+        body: JSON.stringify({ roomId: 'RSPEC1', spectatorToken, preferredProvider: 'cloudflare-realtime' }),
       });
       return z.object({ token: z.string() }).parse(await r.json()).token;
     };

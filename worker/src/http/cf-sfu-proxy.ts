@@ -1,5 +1,5 @@
 import type { Hono } from 'hono';
-import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken, verifySpectatorSfuToken } from '../auth/tokens.ts';
 import {
   extractCfSessionId,
@@ -19,12 +19,12 @@ export interface CfSfuProxyContext {
   readonly sfuBroker: SfuCredentialBroker;
   readonly sfuCredentialLimiter: SfuCredentialLimiter;
   readonly nowMs: () => number;
+  readonly isProd?: boolean;
 }
 
 export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): void {
   const { rooms, sfuBroker, sfuCredentialLimiter, nowMs, tokenSigningSecret } = ctx;
-  const clientIp = (rawCfIp: string | undefined, rawXff: string | undefined): string =>
-    sanitizeUserText(rawCfIp ?? rawXff ?? 'unknown', 128) || 'unknown';
+  const isProd = Boolean(ctx.isProd);
 
   const handleCfSfuProxy = async (
     method: 'POST' | 'PUT',
@@ -177,7 +177,7 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       'POST',
       c.req.param('subpath'),
       c.req.header('authorization'),
-      clientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for')),
+      extractClientIp(c.req.raw.headers, isProd),
       () => c.req.text(),
     ),
   );
@@ -186,7 +186,7 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       'PUT',
       c.req.param('subpath'),
       c.req.header('authorization'),
-      clientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for')),
+      extractClientIp(c.req.raw.headers, isProd),
       () => c.req.text(),
     ),
   );

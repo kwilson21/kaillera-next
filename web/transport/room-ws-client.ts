@@ -57,12 +57,14 @@ export const ServerWsMessageSchema = z.discriminatedUnion('type', [
       slot: SlotSchema.nullable(),
       seatGeneration: z.number().int().min(0),
       reconnectToken: z.string().min(1).max(512).nullable(),
+      spectatorToken: z.string().min(1).max(512).nullable().optional(),
       view: RoomViewSchema,
     })
     .strict(),
   z
     .object({
       type: z.literal('room-view'),
+      spectatorToken: z.string().min(1).max(512).nullable().optional(),
       view: RoomViewSchema,
     })
     .strict(),
@@ -171,6 +173,8 @@ export class RoomWsClient {
   private currentRole: 'player' | 'spectator';
   private currentInputType: InputType | undefined;
   private reconnectToken: string | null;
+  private password: string | undefined;
+  private spectatorToken: string | null = null;
   private lastRoomVersion = -1;
   private reconnectAttempts = 0;
   private closedByClient = false;
@@ -185,10 +189,32 @@ export class RoomWsClient {
     [this.currentPid, this.currentName, this.currentRole] = [opts.pid, opts.name, opts.role];
     this.currentInputType = opts.inputType;
     this.reconnectToken = opts.initialReconnectToken ?? null;
+    this.password = opts.password;
   }
   setIdentity = (pid: string, token: string | null): void =>
     void ([this.currentPid, this.reconnectToken] = [pid, token]);
   setReconnectToken = (token: string | null): void => void (this.reconnectToken = token);
+  retryJoinWithPassword = (password: string | undefined): void => {
+    this.password = password;
+    if (this.ws && this.ws.readyState === 1) {
+      this.armConnectTimer(this.socketGen, this.ws);
+      this.sendJoin();
+    } else this.connect();
+  };
+  private sendJoin(): void {
+    this.send(
+      senders.buildJoinMsg({
+        ...this.opts,
+        pid: this.currentPid,
+        name: this.currentName,
+        role: this.currentRole,
+        reconnectToken: this.reconnectToken,
+        password: this.password,
+        deviceType: this.opts.deviceType,
+        inputType: this.currentInputType,
+      }),
+    );
+  }
 
   connect(): void {
     this.closedByClient = false;
@@ -197,13 +223,9 @@ export class RoomWsClient {
     this.openSocket();
   }
 
-  getReconnectToken(): string | null {
-    return this.reconnectToken;
-  }
-
-  getLastRoomVersion(): number {
-    return this.lastRoomVersion;
-  }
+  getReconnectToken = (): string | null => this.reconnectToken;
+  getSpectatorToken = (): string | null => this.spectatorToken;
+  getLastRoomVersion = (): number => this.lastRoomVersion;
   send(msg: ClientWsMessage): boolean {
     const validated = ClientWsMessageSchema.parse(msg);
     if (!this.ws || this.ws.readyState !== 1) return false;
@@ -276,6 +298,11 @@ export class RoomWsClient {
         for (const h of this.rtcSignalHandlers) h(msg.fromSlot, msg);
         return;
       case 'error':
+        if (msg.code === 'INVALID_PASSWORD') {
+          this.clearTimers();
+          this.reconnectStartedAtMs = null;
+          this.setReconnecting(false);
+        }
         this.opts.onError?.(msg.code, msg.message);
         return;
       case 'rtc-signal-ack':
@@ -292,13 +319,9 @@ export class RoomWsClient {
     }
   }
 
-  private resolveNowMs(): number {
-    return this.opts.nowMs ? this.opts.nowMs() : Date.now();
-  }
-
-  private resolvePositiveMs(raw: number | undefined, fallback: number): number {
-    return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : fallback;
-  }
+  private resolveNowMs = (): number => (this.opts.nowMs ? this.opts.nowMs() : Date.now());
+  private resolvePositiveMs = (raw: number | undefined, fallback: number): number =>
+    raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : fallback;
 
   private clearTimers(): void {
     const cancelConnect = this.cancelConnectTimer;
@@ -323,10 +346,7 @@ export class RoomWsClient {
 
   private detachAndCloseSocket(ws: MinimalWebSocket | null, reason: string): void {
     if (!ws) return;
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onclose = null;
-    ws.onerror = null;
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     if (this.ws === ws) this.ws = null;
     try {
       ws.close(WS_CLOSE_NORMAL, reason);
@@ -349,10 +369,8 @@ export class RoomWsClient {
     msg: Extract<ServerWsMessage, { readonly type: 'joined' | 'room-view' | 'attempt-started' }>,
   ): void {
     const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
-    if (this.reconnectStartedAtMs !== null && this.remainingReconnectMs(reconnectDeadlineMs) <= 0) {
-      this.emitReconnectDeadline(reconnectDeadlineMs);
-      return;
-    }
+    if (this.reconnectStartedAtMs !== null && this.remainingReconnectMs(reconnectDeadlineMs) <= 0)
+      return this.emitReconnectDeadline(reconnectDeadlineMs);
     const versionOk = msg.view.roomVersion >= this.lastRoomVersion;
     if (versionOk) {
       this.clearTimers();
@@ -360,16 +378,25 @@ export class RoomWsClient {
       this.setReconnecting(false);
     }
     const token = msg.type === 'joined' ? msg.reconnectToken : null;
+    const specTok = msg.type === 'joined' || msg.type === 'room-view' ? (msg.spectatorToken ?? null) : null;
+    const specUpdated = specTok !== null && specTok !== this.spectatorToken && versionOk;
     const tokenUpdated = token !== null && token !== this.reconnectToken && versionOk;
     if (versionOk) {
       if (msg.type === 'joined') {
         this.currentRole = msg.role;
-        if (msg.role === 'spectator') this.reconnectToken = null;
-        else if (tokenUpdated) this.reconnectToken = token;
-      } else if (msg.view.seats.some((s) => s.pid === this.currentPid)) this.currentRole = 'player';
-      else [this.currentRole, this.reconnectToken] = ['spectator', null];
+        if (msg.role === 'spectator') [this.reconnectToken, this.spectatorToken] = [null, specTok];
+        else {
+          if (tokenUpdated) this.reconnectToken = token;
+          this.spectatorToken = null;
+        }
+      } else if (msg.view.seats.some((s) => s.pid === this.currentPid)) {
+        [this.currentRole, this.spectatorToken] = ['player', null];
+      } else {
+        [this.currentRole, this.reconnectToken] = ['spectator', null];
+        if (specUpdated) this.spectatorToken = specTok;
+      }
     }
-    if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated) {
+    if (msg.view.roomVersion > this.lastRoomVersion || tokenUpdated || specUpdated) {
       this.lastRoomVersion = Math.max(this.lastRoomVersion, msg.view.roomVersion);
       // Reset backoff ONLY on an accepted higher-version (or token-refreshing) room view.
       this.reconnectAttempts = 0;
@@ -379,19 +406,11 @@ export class RoomWsClient {
     }
   }
 
-  private openSocket(): void {
-    const gen = ++this.socketGen;
+  private armConnectTimer(gen: number, ws: MinimalWebSocket): void {
     this.clearTimers();
-
     const connectDeadlineMs = this.resolvePositiveMs(this.opts.connectDeadlineMs, WS_CONNECT_DEADLINE_MS);
     const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
     const remainingMs = this.remainingReconnectMs(reconnectDeadlineMs);
-    if (this.reconnectStartedAtMs !== null && remainingMs <= 0) {
-      this.emitReconnectDeadline(reconnectDeadlineMs, null);
-      return;
-    }
-    const ws = this.opts.createWebSocket(this.opts.url);
-    this.ws = ws;
     const cappedByReconnect = this.reconnectStartedAtMs !== null && remainingMs <= connectDeadlineMs;
     this.cancelConnectTimer = this.armTimeout(cappedByReconnect ? remainingMs : connectDeadlineMs, () => {
       this.cancelConnectTimer = null;
@@ -407,20 +426,23 @@ export class RoomWsClient {
       this.setReconnecting(false);
       this.opts.onError?.('ws-connect-timeout', `WebSocket connection timed out after ${connectDeadlineMs}ms`);
     });
+  }
+
+  private openSocket(): void {
+    const gen = ++this.socketGen;
+    this.clearTimers();
+
+    const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
+    if (this.reconnectStartedAtMs !== null && this.remainingReconnectMs(reconnectDeadlineMs) <= 0) {
+      this.emitReconnectDeadline(reconnectDeadlineMs, null);
+      return;
+    }
+    const ws = this.opts.createWebSocket(this.opts.url);
+    this.ws = ws;
+    this.armConnectTimer(gen, ws);
 
     ws.onopen = () => {
-      if (this.closedByClient || this.socketGen !== gen || this.ws !== ws) return;
-      this.send(
-        senders.buildJoinMsg({
-          ...this.opts,
-          pid: this.currentPid,
-          name: this.currentName,
-          role: this.currentRole,
-          reconnectToken: this.reconnectToken,
-          deviceType: this.opts.deviceType,
-          inputType: this.currentInputType,
-        }),
-      );
+      if (!this.closedByClient && this.socketGen === gen && this.ws === ws) this.sendJoin();
     };
 
     ws.onmessage = (event) => {
@@ -443,10 +465,7 @@ export class RoomWsClient {
       if (this.reconnectStartedAtMs === null) this.reconnectStartedAtMs = this.resolveNowMs();
       const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
       const remaining = this.remainingReconnectMs(reconnectDeadlineMs);
-      if (remaining <= 0) {
-        this.emitReconnectDeadline(reconnectDeadlineMs, null);
-        return;
-      }
+      if (remaining <= 0) return this.emitReconnectDeadline(reconnectDeadlineMs, null);
       if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
         this.setReconnecting(false);
         this.opts.onError?.('reconnect-exhausted', `Failed to reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts`);
@@ -468,11 +487,7 @@ export class RoomWsClient {
         }
         this.openSocket();
       });
-      if (typeof maybeCancel === 'function') {
-        this.cancelReconnectTimer = () => {
-          maybeCancel();
-        };
-      }
+      if (typeof maybeCancel === 'function') this.cancelReconnectTimer = () => void maybeCancel();
     };
   }
 }

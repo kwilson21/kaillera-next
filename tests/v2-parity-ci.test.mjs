@@ -310,7 +310,12 @@ test('Wave 6 Suite A (#1-#8): Deterministic ROM-less Browser Parity', { timeout:
     const jpg = await fetch(`${srv.baseUrl}/api/v2/rooms/${ogRoom}/og.jpg`);
     assert.ok(jpg.status === 200 && jpg.headers.get('content-type')?.startsWith('image/jpeg'));
 
-    const pwRoom = await mkRoom(srv.baseUrl, 'SecretName', { listed: true, hasPassword: true, captureAllowed: true });
+    const pwRoom = await mkRoom(srv.baseUrl, 'SecretName', {
+      listed: true,
+      hasPassword: true,
+      password: 'parity-room-secret',
+      captureAllowed: true,
+    });
     await srv.ogPreviewsBucket.put(`og-previews/${pwRoom}.jpg`, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
     const pwHtml = await okText(`${srv.baseUrl}/join?room=${pwRoom}`);
     hasOg(pwHtml, 'og:image', `${srv.baseUrl}/static/og/home.png"`);

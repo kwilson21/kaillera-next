@@ -13,6 +13,8 @@ export interface HydratedRoomState {
   readonly lastLobbyPublishMs: number;
   readonly sfuSessions: Map<string, SfuSessionRecord>;
   readonly sfuSessionMids: Map<string, string[]>;
+  readonly passwordHash: string | null;
+  readonly passwordSalt: string | null;
 }
 
 function asString(value: SqlValue | undefined): string | null {
@@ -106,6 +108,8 @@ export function persistRoomState(
   nowMs: number,
   roomName = room.roomId,
   gameTitle = '',
+  passwordHash: string | null = null,
+  passwordSalt: string | null = null,
 ): void {
   sql.exec(
     `INSERT INTO room_meta (
@@ -242,6 +246,21 @@ export function persistRoomState(
     JSON.stringify(room.seats.map((s) => s.trainingConsent ?? null)),
     JSON.stringify(Object.fromEntries(room.attemptContributors)),
   );
+  if (room.hasPassword || passwordHash !== null) {
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS room_password_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        password_hash TEXT,
+        password_salt TEXT
+      )`,
+    );
+    sql.exec(
+      `INSERT INTO room_password_meta (id, password_hash, password_salt) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, password_salt = excluded.password_salt`,
+      passwordHash,
+      passwordSalt,
+    );
+  }
 }
 
 export function persistSealReportRow(
@@ -436,6 +455,16 @@ export function loadPersistedRoomState(
     }
   }
 
+  let passwordHash: string | null = null;
+  let passwordSalt: string | null = null;
+  if (tableExists(sql, 'room_password_meta')) {
+    const pwRow = sql.exec(`SELECT password_hash, password_salt FROM room_password_meta WHERE id = 1`).toArray()[0];
+    if (pwRow) {
+      passwordHash = asString(pwRow.password_hash);
+      passwordSalt = asString(pwRow.password_salt);
+    }
+  }
+
   return {
     room: domain,
     roomName,
@@ -443,5 +472,7 @@ export function loadPersistedRoomState(
     lastLobbyPublishMs: updatedAtMs,
     sfuSessions: loadSfuSessionsSql(sql),
     sfuSessionMids: loadSfuSessionMidsSql(sql),
+    passwordHash,
+    passwordSalt,
   };
 }

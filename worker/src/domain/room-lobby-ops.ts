@@ -2,6 +2,7 @@ import { MAX_PLAYERS } from '../../../shared/constants.ts';
 import {
   MAX_SPECTATORS,
   type DeviceType,
+  type GameMode,
   type InputType,
   type RoomView,
   type SeatView,
@@ -13,6 +14,7 @@ import type { RoomDomain } from './room-state.ts';
 import type * as T from './room-types.ts';
 
 export { MAX_SPECTATORS };
+export const PER_IP_SPECTATOR_CAP = 3;
 
 // oxlint-disable-next-line no-control-regex -- intentionally stripping ASCII/C1 control and Unicode Bidi_Control (D17)
 const BIDI_AND_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -179,10 +181,11 @@ export function setRomReady(
   const seat = room.seats.find((s) => s.pid === pid);
   if (!seat) return fail('UNAUTHORIZED', 'Seated player required');
 
-  seat.romReady = ready;
   if (pid === room.roomOwnerId) {
     if (ready && romMeta?.sha256) {
-      if (room.romSha256 !== romMeta.sha256) for (const s of room.seats) if (s.pid !== pid) s.romReady = false;
+      if (room.romSha256 !== romMeta.sha256 || (romMeta.size !== undefined && room.romSize !== romMeta.size)) {
+        for (const s of room.seats) if (s.pid !== pid) s.romReady = false;
+      }
       Object.assign(room, {
         romSha256: romMeta.sha256,
         romName: romMeta.name ?? null,
@@ -193,6 +196,17 @@ export function setRomReady(
       Object.assign(room, { romSha256: null, romName: null, romSize: null, gameId: null });
       for (const s of room.seats) s.romReady = false;
     }
+    seat.romReady = ready;
+  } else if (ready) {
+    if (!romMeta?.sha256 || (room.romSha256 !== null && romMeta.sha256 !== room.romSha256)) {
+      return fail('ROM_MISMATCH', 'Guest ROM SHA-256 does not match host ROM');
+    }
+    if (room.romSize !== null && romMeta.size !== undefined && romMeta.size !== null && romMeta.size !== room.romSize) {
+      return fail('ROM_MISMATCH', 'Guest ROM size does not match host ROM');
+    }
+    seat.romReady = true;
+  } else {
+    seat.romReady = false;
   }
   bump(room, nowMs);
   return OK;
@@ -290,7 +304,27 @@ export function claimSlot(
   return { ok: true, code: null, reason: null, changed: true, seat: target };
 }
 
-export function releaseSlot(room: RoomDomain, pid: string, connectionId: string, nowMs: number): T.ReleaseSlotResult {
+function normalizeSpectatorIp(clientIp: string | undefined): string | undefined {
+  return clientIp && clientIp !== 'unknown' ? clientIp : undefined;
+}
+
+function isSpectatorIpCapped(room: RoomDomain, pid: string, clientIp: string | undefined): boolean {
+  const normalized = normalizeSpectatorIp(clientIp);
+  if (!normalized) return false;
+  let sameIpCount = 0;
+  for (const spec of room.spectators.values()) {
+    if (spec.pid !== pid && spec.clientIp === normalized) sameIpCount += 1;
+  }
+  return sameIpCount >= PER_IP_SPECTATOR_CAP;
+}
+
+export function releaseSlot(
+  room: RoomDomain,
+  pid: string,
+  connectionId: string,
+  nowMs: number,
+  clientIp?: string,
+): T.ReleaseSlotResult {
   if (room.state !== 'lobby') return releaseErr('INVALID_STATE', 'Seats can only be released in the lobby');
   const cur = room.seats.find((s) => s.pid === pid);
   if (cur && cur.connectionId !== connectionId) return releaseErr('UNAUTHORIZED', 'Seat belongs to another connection');
@@ -301,9 +335,12 @@ export function releaseSlot(room: RoomDomain, pid: string, connectionId: string,
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return releaseErr('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }
+  if (isSpectatorIpCapped(room, pid, clientIp)) {
+    return releaseErr('SPECTATOR_IP_CAP', `Too many spectators from this IP (max ${PER_IP_SPECTATOR_CAP})`);
+  }
   const curName = cur.name;
   vacateLobbySeat(room, cur.slot);
-  room.spectators.set(pid, { pid, name: curName, connectionId });
+  room.spectators.set(pid, { pid, name: curName, connectionId, clientIp: normalizeSpectatorIp(clientIp) });
   room.lastActivityMs = nowMs;
   return { ok: true, code: null, reason: null, changed: true };
 }
@@ -314,15 +351,52 @@ export function joinSpectator(
   connectionId: string,
   nowMs: number,
   name: string | null = null,
+  clientIp?: string,
 ): T.JoinSpectatorResult {
   if (room.state === 'closed') return fail('JOIN_REJECTED', 'Room is closed');
   if (room.seats.some((s) => s.pid === pid)) return fail('JOIN_REJECTED', 'PID belongs to an active player seat');
   if (!room.spectators.has(pid) && room.spectators.size >= MAX_SPECTATORS) {
     return fail('spectator_capacity_reached', `Room spectator capacity (${MAX_SPECTATORS}) reached`);
   }
-  room.spectators.set(pid, { pid, name: normalizeName(name), connectionId });
+  if (isSpectatorIpCapped(room, pid, clientIp)) {
+    return fail('SPECTATOR_IP_CAP', `Too many spectators from this IP (max ${PER_IP_SPECTATOR_CAP})`);
+  }
+  room.spectators.set(pid, { pid, name: normalizeName(name), connectionId, clientIp: normalizeSpectatorIp(clientIp) });
   bump(room, nowMs);
   return OK;
+}
+
+export function validateStartAttempt(
+  room: RoomDomain,
+  requesterPid: string,
+  mode: GameMode,
+  delay: number,
+  romSha256: string,
+  maxDelay: number,
+): T.StartAttemptResult {
+  if (room.state === 'closed') return { ok: false, attemptId: room.attemptId, reason: 'Room is closed' };
+  if (room.state !== 'lobby')
+    return { ok: false, attemptId: room.attemptId, reason: 'Attempt already in progress; end current attempt first' };
+  if (room.roomOwnerId !== requesterPid)
+    return { ok: false, attemptId: room.attemptId, reason: 'Only roomOwnerId can start an attempt' };
+  if (!Number.isInteger(delay) || delay < 0 || delay > maxDelay)
+    return { ok: false, attemptId: room.attemptId, reason: `Invalid delay ${delay}` };
+  const occupied = room.seats.filter((s) => s.pid !== null && s.connected && s.sealedAtFrame === null);
+  if (occupied.length === 0) return { ok: false, attemptId: room.attemptId, reason: 'No connected players' };
+  if (occupied.length === 1 && delay !== 0)
+    return { ok: false, attemptId: room.attemptId, reason: 'Solo attempt delay must be 0' };
+  if (occupied.length > 1 && delay < 1)
+    return { ok: false, attemptId: room.attemptId, reason: 'Multiplayer delay must be >= 1' };
+  if (room.romSha256 !== null && room.romSha256 !== romSha256)
+    return { ok: false, attemptId: room.attemptId, reason: 'Attempt ROM hash does not match lobby ROM' };
+  const ownerSeat = room.seats.find((s) => s.pid === room.roomOwnerId);
+  if (mode === 'streaming' || room.romSharing) {
+    if (!ownerSeat?.romReady)
+      return { ok: false, attemptId: room.attemptId, reason: 'Host must load a ROM before starting' };
+  } else if (occupied.some((s) => !s.romReady)) {
+    return { ok: false, attemptId: room.attemptId, reason: 'All connected players must have a ready ROM' };
+  }
+  return { ok: true, attemptId: room.attemptId, reason: null };
 }
 
 export function validateReconnectClaims(

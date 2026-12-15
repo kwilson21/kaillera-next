@@ -177,6 +177,8 @@ async function setupPlayingTwoPlayerRoom(
   };
   const p0Token = await join('c-p0', 'p0', opts.p0Consent);
   const p1Token = await join('c-p1', 'p1', opts.p1Consent);
+  assert.equal((await ctrl.handleWsMessage('c-p0', { type: 'rom-ready', ready: true, sha256: ROM_SHA })).ok, true);
+  assert.equal((await ctrl.handleWsMessage('c-p1', { type: 'rom-ready', ready: true, sha256: ROM_SHA })).ok, true);
 
   const started = await ctrl.handleWsMessage('c-p0', {
     type: 'start-attempt',
