@@ -51,5 +51,6 @@
   "vars": {
     "ENGINE_VERSION": "v2",
     "PRIMARY_SFU_PROVIDER": "cloudflare-realtime",
+    "KN_INPUT_TRAINING_ENABLED": "1",
   },
 }
