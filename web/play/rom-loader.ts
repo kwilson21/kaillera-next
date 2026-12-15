@@ -31,6 +31,7 @@ export interface RomLoaderOptions {
   readonly touchCachedRom?: ((sha256: string) => Promise<void>) | undefined;
   readonly isHost?: boolean | (() => boolean) | undefined;
   readonly isSpectator?: boolean | (() => boolean) | undefined;
+  readonly autoLoadHostMatch?: boolean | undefined;
   readonly onUserGesture?: (() => void) | undefined;
   readonly getHostHash?: (() => string | null) | undefined;
   readonly getHostGameName?: (() => string | null) | undefined;
@@ -68,6 +69,8 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
   let disposed = false; // a load that is still hashing/caching when the loader is disposed must not reach `onRom`
   let loadSeq = 0;
   let activeHash: string | null = null;
+  let autoLoadedHostHash: string | null = null;
+  let autoLoadingHash: string | null = null;
   let persistWarning: string | null = null;
   let activeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
@@ -84,22 +87,25 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     if (!disposed && !readIsSpectator()) opts.onUserGesture?.();
   };
 
+  const loadCachedByHash = (sha: string, touch: boolean, forceRefresh = false): Promise<void> =>
+    runBoundedLoad(
+      async (isActive) => {
+        const rec = await loadRom(sha);
+        if (!isActive() || !rec) return rec;
+        if (touch) await touchRom(sha);
+        return isActive() ? rec : null;
+      },
+      'Saved ROM not found in local storage.',
+      'Could not load saved ROM from local storage.',
+      forceRefresh,
+    );
+
   const libraryBinder = bindRomLibraryDom({
     doc,
     onSelectRom: (sha) => {
       if (disposed) return;
       notifyUserGesture();
-      void runBoundedLoad(
-        async (isActive) => {
-          const rec = await loadRom(sha);
-          if (!isActive() || !rec) return rec;
-          await touchRom(sha);
-          return isActive() ? rec : null;
-        },
-        'Saved ROM not found in local storage.',
-        'Could not load saved ROM from local storage.',
-        true,
-      );
+      void loadCachedByHash(sha, true, true);
     },
     onDeleteRom: (sha) => {
       if (disposed) return;
@@ -142,18 +148,40 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
     const hostHash = opts.getHostHash?.() ?? null;
     const isHost = typeof opts.isHost === 'function' ? opts.isHost() : (opts.isHost ?? true);
     const isSpectator = readIsSpectator();
+    const shouldAutoLoad =
+      Boolean(opts.autoLoadHostMatch) &&
+      !isHost &&
+      !isSpectator &&
+      hostHash !== null &&
+      activeHash !== hostHash &&
+      autoLoadedHostHash !== hostHash &&
+      (!activeHash || activeHash === autoLoadedHostHash) &&
+      metas.some((m) => m.sha256 === hostHash);
+    if (shouldAutoLoad && hostHash) {
+      autoLoadedHostHash = hostHash;
+      autoLoadingHash = hostHash;
+    }
+    const displayActiveHash = autoLoadingHash ?? activeHash;
     libraryBinder.render(metas, {
       isHost,
       isSpectator,
-      activeHash,
+      activeHash: displayActiveHash,
       hostHash,
       persistWarning,
     });
     libraryBinder.setMismatch({
-      activeHash,
+      activeHash: displayActiveHash,
       hostHash,
       hostGameName: opts.getHostGameName?.() ?? getHostRomGameName(doc, hostHash),
     });
+    if (shouldAutoLoad && hostHash) {
+      void loadCachedByHash(hostHash, false, false).finally(() => {
+        if (autoLoadingHash === hostHash) {
+          autoLoadingHash = null;
+          if (!disposed && activeHash !== hostHash) void refreshCachedRomSelect(false).catch(() => {});
+        }
+      });
+    }
     if (!cachedSelect) return;
     cachedSelect.replaceChildren();
     if (metas.length === 0) {
@@ -279,6 +307,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
       disposed = true;
       loadSeq += 1;
       listEpoch += 1;
+      autoLoadingHash = null;
       pendingList = null;
       clearActiveTimer();
       libraryBinder.dispose();

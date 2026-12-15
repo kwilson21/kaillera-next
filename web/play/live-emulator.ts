@@ -298,15 +298,19 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   };
 
   const applyLoadedRom = (record: LoadedRomRecord): Promise<void> => {
+    const view = controller.getLatestView();
+    const isGuest = !soloRequested && view !== null && !isRoomHost(view, controller.getLocalSlot());
+    const matchesHost = !isGuest || !view.romSha256 || record.sha256 === view.romSha256;
     if (startMatchBtn) startMatchBtn.disabled = false;
-    opts.onOwnRomHashed?.(true);
-    const inLobby = !soloRequested && controller.getLatestView()?.state !== 'playing';
-    if (inLobby) onStatus(`Selected ${record.name} — ready to start.`);
+    opts.onOwnRomHashed?.(matchesHost);
+    if (matchesHost && !soloRequested && view?.state !== 'playing')
+      onStatus(`Selected ${record.name} — ready to start.`);
     return session.setRom(record);
   };
   const romLoader = bindRomLoader({
     doc,
     onStatus,
+    autoLoadHostMatch: true,
     isHost: () => resolveLibraryRole().isHost,
     isSpectator: () => resolveLibraryRole().isSpectator,
     onUserGesture: () => audioRuntime.preloadIfPlayerActive(),

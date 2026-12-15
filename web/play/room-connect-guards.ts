@@ -22,7 +22,7 @@ export interface RoomConnectGuardsOptions {
   readonly localPid: string;
   readonly getShellBinder: () => { dispatch(event: ShellEvent): void } | null;
   readonly setStatus: (message: string) => void;
-  readonly onFatalError: (message: string) => void;
+  readonly onFatalError: (message: string, code?: string) => void;
   readonly onHostWaitChange?: ((waiting: boolean) => void) | undefined;
   readonly startWait?: (id: ShellWaitId, onDeadline: (ev: ShellRecoveryEvent) => void) => ShellWaitHandle;
 }
@@ -110,11 +110,11 @@ export function createRoomConnectGuards(opts: RoomConnectGuardsOptions): RoomCon
       if (disposed) return;
       opts.setStatus(`Room error (${code}): ${message}`);
       if (code === 'ws-connect-timeout' || code === 'reconnect-deadline') recover('ws-room-connect');
-      if (FATAL_WS_CODES.has(code)) opts.onFatalError(message);
+      if (FATAL_WS_CODES.has(code)) opts.onFatalError(message, code);
     },
-    handleSfuError(message) {
+    handleSfuError(_message) {
       if (disposed) return;
-      opts.setStatus(`SFU error: ${message}`);
+      opts.setStatus('Connection interrupted — retrying…');
       recover('sfu-attach-connect');
     },
     dispose() {

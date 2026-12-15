@@ -42,7 +42,7 @@ export interface Slice6BindersHandle {
   syncOverlay(): void;
   syncRoomMeta(view: RoomView): void;
   syncStats(stats: InfoHudStats): void;
-  showFatalError(message: string): void;
+  showFatalError(message: string, opts?: { readonly hideJoinLink?: boolean }): void;
   dispose(): void;
 }
 
@@ -258,15 +258,17 @@ export function mountSlice6Binders(opts: Slice6BindersOptions): Slice6BindersHan
     if (lastView) renderInfoHud(lastView, lastStats);
   };
 
-  const showFatalError = (message: string): void => {
+  const showFatalError = (message: string, fatalOpts?: { readonly hideJoinLink?: boolean }): void => {
     if (disposed) return;
     opts.getShellBinder()?.dispatch({ type: 'FATAL_ERROR' });
-    const joinUrl = tryBuildInviteUrl({
-      origin: opts.origin,
-      roomCode: opts.roomCode,
-      spectate: false,
-      sfuProvider: opts.sfuProvider,
-    });
+    const joinUrl = fatalOpts?.hideJoinLink
+      ? null
+      : tryBuildInviteUrl({
+          origin: opts.origin,
+          roomCode: opts.roomCode,
+          spectate: false,
+          sfuProvider: opts.sfuProvider,
+        });
     opts.notices.showErrorCard(message, joinUrl);
   };
 

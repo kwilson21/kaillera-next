@@ -615,11 +615,17 @@ test('PR 4B shell visibility, #v2-room-btn attemptId guard, and popover top-laye
   const playView = shellView({ ...initShellState(), screen: 'playing', role: 'host' });
   const specPlay = shellView({ ...initShellState(), screen: 'playing', role: 'spectator' });
   const guestLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'guest' });
+  const guestLobbyWithRom = shellView({ ...initShellState(), screen: 'lobby', role: 'guest', ownRomHashed: true });
   const hostLobby = shellView({ ...initShellState(), screen: 'lobby', role: 'host' });
   assert.deepEqual([playView.shown['toolbar-resync'], specPlay.shown['toolbar-resync']], [true, false]);
   assert.deepEqual(
-    [guestLobby.shown['watch-instead-row'], hostLobby.shown['watch-instead-row'], playView.shown['watch-instead-row']],
-    [true, false, false],
+    [
+      guestLobby.shown['watch-instead-row'],
+      guestLobbyWithRom.shown['watch-instead-row'],
+      hostLobby.shown['watch-instead-row'],
+      playView.shown['watch-instead-row'],
+    ],
+    [true, false, false, false],
   );
 
   let [pops, hides, shouldThrow] = [0, 0, false];

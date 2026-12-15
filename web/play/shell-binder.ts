@@ -457,9 +457,9 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       else render();
     },
     noteOwnRom(ownRomHashed: boolean, latestView: RoomView | null): void {
-      if (!ownRomHashed) return;
-      rejectedAttemptId = null;
+      if (ownRomHashed) rejectedAttemptId = null;
       if (latestView) return syncFromRoomView(latestView, ownRomHashed);
+      if (!ownRomHashed) return;
       let next = transitionShell(state, {
         type: 'SET_ROSTER',
         playerCount: soloRequested ? 1 : Math.max(1, state.playerCount),
