@@ -1,0 +1,127 @@
+name: R2 Orphan Sweep & Retention Check
+
+on:
+  schedule:
+    # Daily at 04:15 UTC (matches worker/wrangler.jsonc crons: ["15 4 * * *"])
+    - cron: '15 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: r2-orphan-sweep
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  r2-orphan-sweep:
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked Node dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Verify R2 3-lifecycle gates & Delete-R2-Before-D1 ordering
+        run: |
+          node --test tests/worker/retention-delete-order.test.ts tests/worker/r2-lifecycles.test.ts
+
+      - name: Run or verify Cloudflare R2 orphan sweep when secrets are configured
+        id: sweep
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KREC_BUCKET_NAME: ${{ vars.KREC_BUCKET_NAME }}
+          SWEEP_TRIGGER_URL: ${{ secrets.R2_SWEEP_TRIGGER_URL }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Cloudflare secrets not configured; dry-run local verification only (live K6 stamp left untouched)."
+            echo "live_sweep=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "live_sweep=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${SWEEP_TRIGGER_URL:-}" ] && [ -n "${ADMIN_KEY:-}" ]; then
+            curl -fsS -X POST "${SWEEP_TRIGGER_URL}" -H "Authorization: Bearer ${ADMIN_KEY}"
+          fi
+          BUCKET="${KREC_BUCKET_NAME:-kaillera-next-krec}"
+          npx wrangler r2 object get "${BUCKET}/health-stamps/r2-orphan-sweep.json" --remote --file /tmp/cf-r2-sweep.json
+          node - <<'JS'
+          const fs = require('node:fs');
+          const stamp = JSON.parse(fs.readFileSync('/tmp/cf-r2-sweep.json', 'utf8'));
+          if (stamp.lastConclusion !== 'success' || !stamp.lastSuccessAt) {
+            throw new Error(`Cloudflare R2 sweep stamp was not healthy: ${JSON.stringify(stamp)}`);
+          }
+          console.log('Verified Cloudflare R2 sweep stamp:', stamp.lastSuccessAt);
+          JS
+
+      - name: Record K6 scheduled-job health timestamp
+        if: always() && (steps.sweep.outputs.live_sweep == 'true' || job.status != 'success')
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          node - <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const outPath = path.resolve('governance/job-health/r2-orphan-sweep.json');
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          const prev = fs.existsSync(outPath) ? JSON.parse(fs.readFileSync(outPath, 'utf8')) : {};
+          const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+          const status = process.env.JOB_STATUS === 'success' ? 'success' : 'failure';
+          const lastSuccessAt = status === 'success' ? now : prev.lastSuccessAt;
+          if (typeof lastSuccessAt !== 'string' || !lastSuccessAt) {
+            throw new Error('Refusing to fabricate lastSuccessAt on failed run without prior success stamp.');
+          }
+          const stamp = {
+            job: 'r2-orphan-sweep',
+            workflowFile: '.github/workflows/r2-orphan-sweep.yml',
+            lastConclusion: status,
+            lastSuccessAt,
+            runId: process.env.RUN_ID || 'local',
+            note: status === 'success'
+              ? 'Live Cloudflare R2 orphan sweep & retention checks succeeded.'
+              : 'R2 orphan sweep job failed; inspect workflow logs.',
+          };
+          fs.writeFileSync(outPath, JSON.stringify(stamp, null, 2) + '\n');
+          JS
+
+      - name: Validate K6 job-health ledger
+        run: npm run jobs:check
+
+      - name: Open or update K6 health PR
+        if: success() && steps.sweep.outputs.live_sweep == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet governance/job-health/r2-orphan-sweep.json; then
+            echo "No R2 orphan sweep health-stamp changes to commit."
+            exit 0
+          fi
+          BRANCH="chore/r2-orphan-sweep-health"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add governance/job-health/r2-orphan-sweep.json
+          git commit -m "chore(r2): update r2-orphan-sweep K6 health stamp"
+          git fetch origin "$BRANCH" || true
+          git push --force-with-lease origin "$BRANCH"
+
+          BODY="Automated daily R2 retention & orphan-sweep health update (run ${{ github.run_id }})."
+          if gh pr view "$BRANCH" >/dev/null 2>&1; then
+            gh pr edit "$BRANCH" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore(r2): update r2-orphan-sweep K6 health stamp" \
+              --body "$BODY"
+          fi
