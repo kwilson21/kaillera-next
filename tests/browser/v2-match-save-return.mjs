@@ -43,12 +43,41 @@ async function poll(ms, label, fn) {
 const INIT_TAP = `(() => {
   const W = globalThis.Worker;
   globalThis.__knFrame = 0;
+  globalThis.__knRestoreTrace = {
+    installRequests: [],
+    installResults: [],
+    firstFrameAfterInstall: null,
+    minFrameAfterInstall: null,
+    maxFrameAfterInstall: null,
+  };
   globalThis.Worker = class extends W {
     constructor(u, o) {
       super(u, o);
       this.addEventListener('message', ({ data: d }) => {
-        if (d?.kind === 'stats' && typeof d.frame === 'number') globalThis.__knFrame = d.frame;
+        const trace = globalThis.__knRestoreTrace;
+        if (d?.kind === 'resync-snapshot-installed') {
+          trace.installResults.push({ frame: d.frame, ok: Boolean(d.ok) });
+        }
+        if (d?.kind === 'stats' && typeof d.frame === 'number') {
+          globalThis.__knFrame = d.frame;
+          if (trace.installResults.some((r) => r.ok)) {
+            if (trace.firstFrameAfterInstall === null) trace.firstFrameAfterInstall = d.frame;
+            trace.minFrameAfterInstall =
+              trace.minFrameAfterInstall === null ? d.frame : Math.min(trace.minFrameAfterInstall, d.frame);
+            trace.maxFrameAfterInstall =
+              trace.maxFrameAfterInstall === null ? d.frame : Math.max(trace.maxFrameAfterInstall, d.frame);
+          }
+        }
       });
+    }
+    postMessage(msg, ...rest) {
+      if (msg?.kind === 'install-resync-snapshot') {
+        globalThis.__knRestoreTrace.installRequests.push({
+          targetFrame: msg.targetFrame,
+          byteLength: msg.snapshotBytes?.byteLength ?? 0,
+        });
+      }
+      return super.postMessage(msg, ...rest);
     }
   };
 })();`;
@@ -180,12 +209,39 @@ async function runSuite() {
     await host.page.waitForFunction(
       (target) => {
         document.querySelector('#gesture-prompt:not([hidden])')?.click();
-        return !document.getElementById('game')?.hidden && globalThis.__knFrame >= target + 30;
+        const trace = globalThis.__knRestoreTrace;
+        const installed = Array.isArray(trace?.installResults) && trace.installResults.some((r) => r.ok);
+        return !document.getElementById('game')?.hidden && installed && globalThis.__knFrame >= target + 30;
       },
       saved.frame,
       { timeout: 60_000 },
     );
     const restoredFrame = await host.page.evaluate(() => globalThis.__knFrame);
+    const restoreTrace = await host.page.evaluate(() => globalThis.__knRestoreTrace);
+    assert.ok(
+      restoreTrace.installRequests.length >= 1,
+      'Expected Worker.postMessage(install-resync-snapshot) on returning host',
+    );
+    assert.ok(
+      restoreTrace.installRequests.some((r) => r.byteLength === saved.byteLength),
+      `Expected install-resync-snapshot byteLength=${saved.byteLength}, got ${JSON.stringify(restoreTrace.installRequests)}`,
+    );
+    assert.ok(
+      restoreTrace.installResults.some((r) => r.ok === true && r.frame === saved.frame),
+      `Expected Worker resync-snapshot-installed ok=true frame=${saved.frame}, got ${JSON.stringify(restoreTrace.installResults)}`,
+    );
+    assert.ok(
+      restoreTrace.firstFrameAfterInstall !== null && restoreTrace.firstFrameAfterInstall >= saved.frame,
+      `Expected first frame after install >= ${saved.frame}, got ${restoreTrace.firstFrameAfterInstall} (fresh boot regression?)`,
+    );
+    assert.ok(
+      restoreTrace.minFrameAfterInstall !== null && restoreTrace.minFrameAfterInstall >= saved.frame,
+      `Expected min frame after install >= ${saved.frame}, got ${restoreTrace.minFrameAfterInstall}`,
+    );
+    assert.ok(
+      restoreTrace.maxFrameAfterInstall !== null && restoreTrace.maxFrameAfterInstall >= saved.frame + 30,
+      `Expected max frame after install >= ${saved.frame + 30}, got ${restoreTrace.maxFrameAfterInstall}`,
+    );
 
     await host.assertAllClean();
     console.log(
@@ -197,6 +253,7 @@ async function runSuite() {
           savedFrame: saved.frame,
           snapshotBytes: saved.byteLength,
           restoredFrame,
+          restoreTrace,
         },
         null,
         2,

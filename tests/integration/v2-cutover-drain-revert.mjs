@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import { LobbyListResponseSchema } from '../../shared/protocol/room-schemas.ts';
+import { createCutoverRouter } from '../../worker/src/http/cutover-router.ts';
 import { createLocalWorkerHarness, createWorkerApp, resetIsolateCachesForTest } from '../../worker/src/index.ts';
 import { SfuCredentialBroker } from '../../worker/src/sfu/provider.ts';
 
@@ -215,131 +216,17 @@ function startV2Server(harness, nowFn) {
   return { server, app };
 }
 
-function startCutoverRouter({ v1Url, v2Url, v1State, harness }) {
-  let defaultEngine = 'v1';
-  let zeroV1RoomsSince = null;
-  const roomAffinity = new Map();
-
-  const resolveEngineForCreation = (url, headers) => {
-    const queryEngine = url.searchParams.get('engine');
-    const headerEngine = headers['x-kn-engine'];
-    if (queryEngine === 'v1' || queryEngine === 'v2') return queryEngine;
-    if (headerEngine === 'v1' || headerEngine === 'v2') return headerEngine;
-    return defaultEngine;
-  };
-
-  const forward = async (targetBase, pathname, search, method, headers, body) => {
-    const upstream = await fetch(`${targetBase}${pathname}${search}`, {
-      method,
-      headers,
-      body,
-    });
-    const buf = Buffer.from(await upstream.arrayBuffer());
-    return { status: upstream.status, headers: upstream.headers, body: buf };
-  };
-
+function startCutoverRouter({ v1Url, v2Url, v1State, nowFn }) {
+  const router = createCutoverRouter({ v1Url, v2Url, v1State, nowMs: nowFn, isAuthorizedAdmin: () => true });
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const body = req.method !== 'GET' && req.method !== 'HEAD' ? await readBody(req) : undefined;
-
-    if (req.method === 'GET' && url.pathname === '/_cutover/status') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          defaultEngine,
-          activeV1Rooms: v1State.getActiveCount(),
-          zeroV1RoomsSince,
-        }),
-      );
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/_cutover/flag') {
-      const parsed = JSON.parse((body ?? Buffer.from('{}')).toString('utf8'));
-      if (parsed.defaultEngine !== 'v1' && parsed.defaultEngine !== 'v2') {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Invalid defaultEngine' }));
-        return;
-      }
-      defaultEngine = parsed.defaultEngine;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ defaultEngine, activeV1Rooms: v1State.getActiveCount() }));
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/rooms/create') {
-      const targetEngine = resolveEngineForCreation(url, req.headers);
-      const upstreamPath = targetEngine === 'v2' ? '/api/v2/rooms' : '/api/rooms';
-      const targetBase = targetEngine === 'v2' ? v2Url : v1Url;
-      const proxied = await forward(targetBase, upstreamPath, '', 'POST', { 'content-type': 'application/json' }, body);
-      if (proxied.status === 201) {
-        const created = JSON.parse(proxied.body.toString('utf8'));
-        roomAffinity.set(created.roomId, targetEngine);
-        if (targetEngine === 'v1') zeroV1RoomsSince = null;
-      }
-      res.writeHead(proxied.status, {
-        'Content-Type': 'application/json',
-        'X-Routed-Engine': targetEngine,
-      });
-      res.end(proxied.body);
-      return;
-    }
-
-    const roomLookup = /^\/room\/([A-Za-z0-9]+)$/.exec(url.pathname);
-    if (req.method === 'GET' && roomLookup) {
-      const roomId = roomLookup[1];
-      const engine = roomAffinity.get(roomId) ?? (v1State.hasRoom(roomId) ? 'v1' : 'v2');
-      const targetBase = engine === 'v1' ? v1Url : v2Url;
-      const proxied = await forward(targetBase, url.pathname, url.search, 'GET', {}, undefined);
-      res.writeHead(proxied.status, {
-        'Content-Type': 'application/json',
-        'X-Routed-Engine': engine,
-      });
-      res.end(proxied.body);
-      return;
-    }
-
-    const v1Close = /^\/api\/rooms\/([A-Za-z0-9]+)\/close$/.exec(url.pathname);
-    if (req.method === 'POST' && v1Close) {
-      const roomId = v1Close[1];
-      const proxied = await forward(v1Url, url.pathname, '', 'POST', {}, undefined);
-      if (proxied.status === 200) {
-        roomAffinity.delete(roomId);
-        if (v1State.getActiveCount() === 0) zeroV1RoomsSince = Date.now();
-      }
-      res.writeHead(proxied.status, { 'Content-Type': 'application/json' });
-      res.end(proxied.body);
-      return;
-    }
-
-    if (req.method === 'GET' && (url.pathname === '/list' || url.pathname === '/api/stats')) {
-      const proxied = await forward(v2Url, url.pathname, url.search, 'GET', {}, undefined);
-      res.writeHead(proxied.status, { 'Content-Type': 'application/json' });
-      res.end(proxied.body);
-      return;
-    }
-
-    if (url.pathname.startsWith('/api/v2/')) {
-      const roomMatch = /^\/api\/v2\/rooms\/([A-Za-z0-9]+)/.exec(url.pathname);
-      if (roomMatch && roomAffinity.get(roomMatch[1]) === 'v1') {
-        res.writeHead(409, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Room belongs to v1 engine' }));
-        return;
-      }
-      const proxied = await forward(v2Url, url.pathname, url.search, req.method ?? 'GET', req.headers, body);
-      res.writeHead(proxied.status, {
-        'Content-Type': proxied.headers.get('content-type') ?? 'application/json',
-        'X-Routed-Engine': 'v2',
-      });
-      res.end(proxied.body);
-      return;
-    }
-
-    void harness;
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+    const response = await router.fetch(
+      new Request(url.toString(), { method: req.method, headers: req.headers, body }),
+    );
+    res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+    res.end(Buffer.from(await response.arrayBuffer()));
   });
-
   return server;
 }
 
@@ -351,7 +238,7 @@ async function main() {
   const v2State = startV2Server(harness, () => now);
   const v1Url = await listenServer(v1State.server);
   const v2Url = await listenServer(v2State.server);
-  const router = startCutoverRouter({ v1Url, v2Url, v1State, harness });
+  const router = startCutoverRouter({ v1Url, v2Url, v1State, nowFn: () => now });
   const routerUrl = await listenServer(router);
 
   try {

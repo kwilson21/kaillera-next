@@ -26,37 +26,54 @@ const waitGuestStreamActive = async (page) => {
     { timeout: 15000 },
   );
 
-  // Confirm pixels actually advance across frames on #guest-video.
-  const captureFrameHash = async () =>
+  // Confirm pixels actually advance across frames on #guest-video (independent of video.currentTime).
+  const captureFramePixels = async () =>
     page.evaluate(() => {
       const video = document.querySelector('#guest-video');
-      if (!(video instanceof HTMLVideoElement) || video.videoWidth === 0) return '';
+      if (!(video instanceof HTMLVideoElement) || video.videoWidth === 0) return null;
       const canvas = document.createElement('canvas');
       canvas.width = 64;
       canvas.height = 48;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return '';
+      if (!ctx) return null;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
       const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
       let acc = 0;
+      let nonZeroPixels = 0;
       for (let i = 0; i < data.length; i += 4) {
-        acc = (acc * 31 + data[i] + data[i + 1] * 3 + data[i + 2] * 7) % 1000000007;
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        if ((r | g | b) !== 0) nonZeroPixels += 1;
+        acc = (acc * 31 + r + g * 3 + b * 7) % 1000000007;
       }
-      return `${video.currentTime.toFixed(3)}:${acc}`;
+      return { pixelHash: acc, nonZeroPixels, currentTime: video.currentTime };
     });
 
-  const first = await captureFrameHash();
+  const first = await captureFramePixels();
+  assert.ok(first, 'expected initial #guest-video frame snapshot');
+  assert.ok(
+    first.nonZeroPixels > 0,
+    `expected non-blank initial #guest-video frame (nonZeroPixels=${first.nonZeroPixels})`,
+  );
   let advanced = false;
+  let last = first;
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     await page.waitForTimeout(150);
-    const next = await captureFrameHash();
-    if (next && next !== first) {
-      advanced = true;
-      break;
+    const next = await captureFramePixels();
+    if (next) {
+      last = next;
+      if (next.nonZeroPixels > 0 && next.pixelHash !== first.pixelHash) {
+        advanced = true;
+        break;
+      }
     }
   }
-  assert.ok(advanced, `expected #guest-video to advance frames (initial=${first})`);
+  assert.ok(
+    advanced,
+    `expected #guest-video pixels to advance (initialHash=${first.pixelHash}, lastHash=${last.pixelHash}, nonZeroPixels=${last.nonZeroPixels})`,
+  );
 
   const audioTrackCount = await page.evaluate(() => {
     const video = document.querySelector('#guest-video');

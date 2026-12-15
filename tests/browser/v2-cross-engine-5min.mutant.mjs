@@ -31,7 +31,12 @@ if (res.status === 0) {
 }
 
 const combinedOutput = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-if (!/mismatch|failed/i.test(combinedOutput)) {
+if (/Failed to launch required browser|Missing required|ENOENT|ERR_MODULE_NOT_FOUND/i.test(combinedOutput)) {
+  failClosed(`Mutant failed due to environment/launch error instead of determinism mismatch:\n${combinedOutput}`);
+}
+if (
+  !/Cross-engine determinism failed: [1-9]\d* RDRAM checkpoint mismatches \(first at frame \d+\)/.test(combinedOutput)
+) {
   failClosed(`Mutant exited non-zero (${res.status}) without determinism mismatch diagnostic:\n${combinedOutput}`);
 }
 
