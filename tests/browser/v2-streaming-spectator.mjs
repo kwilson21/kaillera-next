@@ -150,13 +150,15 @@ async function runSuite() {
     await poll(15_000, 'guest seat 1', async () => Boolean((await srv.getView(roomId))?.seats[1]?.connected));
 
     await host.page.locator('#v2-rom-file-input').setInputFiles(romFile);
+    await poll(10_000, 'host mode streaming synced', async () => {
+      return (await host.page.locator('#mode-select').inputValue()) === 'streaming';
+    });
+    await host.page.selectOption('#mode-select', 'streaming');
     await poll(30_000, 'host ROM ready', async () => {
       const v = await srv.getView(roomId);
       if (!v || !v.seats[0].romReady) return false;
       return host.page.evaluate(() => !document.getElementById('start-btn')?.disabled);
     });
-
-    await host.page.selectOption('#mode-select', 'streaming');
     await host.page.locator('#start-btn').click();
     await host.page
       .locator('#training-consent-dialog[open] button[value="decline"]')

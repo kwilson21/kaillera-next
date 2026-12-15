@@ -17,7 +17,7 @@
  *
  * Strictly fail-closed per K4: red if KN_ROM/KN_ROM_URL or kn_core_webgl2.{mjs,wasm} is missing.
  *
- * Env: KN_ROM (path) | KN_ROM_URL, KN_G8_DURATION_SEC (default 600), KN_G8_ADAPTIVE=1, KN_CHROME_PATH / KN_CHROME_CHANNEL.
+ * Env: KN_ROM (path) | KN_ROM_URL, KN_G8_DURATION_SEC (default 600), KN_G8_ADAPTIVE=0 (disable adaptive rate control), KN_CHROME_PATH / KN_CHROME_CHANNEL.
  * Dev-host knobs that never loosen an assertion: KN_G8_CANVAS_W/H (default 640x480), KN_G8_WARMUP_FRAMES (default 320),
  * KN_G8_CORE_VARIANT=null_video (GL-less build of the same core for GPU-less hosts; the PASS line is labelled
  * "NOT GATE EVIDENCE").
@@ -48,7 +48,7 @@ import {
 } from './lib-gate-common.mjs';
 
 const DURATION_SEC = readNumberEnv('KN_G8_DURATION_SEC', 600, 1);
-const ADAPTIVE_RATE = process.env.KN_G8_ADAPTIVE === '1';
+const ADAPTIVE_RATE = process.env.KN_G8_ADAPTIVE !== '0';
 const MUTANT = readMutantEnv('KN_G8_MUTANT', ['silent-drain', 'drop-pcm', 'duplicate-replay', 'leak-replay']);
 // Render target. 640x480 is the gate default; a smaller value exists ONLY so software-GL (SwiftShader) dev
 // containers can keep 60 Hz. The value used is echoed in the result.
@@ -586,6 +586,7 @@ try {
       {
         rom: rom.source,
         mutant: MUTANT || null,
+        adaptiveRate: ADAPTIVE_RATE,
         coreVariant: CORE_VARIANT,
         canvas: `${CANVAS_W}x${CANVAS_H}`,
         warmupFrames: WARMUP_FRAMES,

@@ -170,12 +170,9 @@ async function runSuite() {
     );
 
     // Load ROM (cached or upload) to boot the returning attempt with the queued snapshot restore.
-    const cachedEnabled = await host.page.evaluate(() => {
-      const btn = document.getElementById('v2-cached-rom-load-btn');
-      return Boolean(btn && !btn.disabled && !btn.hidden);
-    });
-    if (cachedEnabled) {
-      await host.page.locator('#v2-cached-rom-load-btn').click();
+    const cachedBtn = host.page.locator('#v2-cached-rom-load-btn');
+    if ((await cachedBtn.isVisible()) && (await cachedBtn.isEnabled())) {
+      await cachedBtn.click();
     } else {
       await host.page.locator('#v2-rom-file-input').setInputFiles(romFile);
     }

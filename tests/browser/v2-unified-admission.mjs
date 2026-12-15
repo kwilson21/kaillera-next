@@ -98,19 +98,32 @@ self.onmessage = async (ev) => {
     const hostMod = await bootCore(canvasHost);
     const guestMod = await bootCore(canvasGuest);
 
-    // Ephemeral session save test (host writes save bytes in-memory; read back matches byte-for-byte).
-    const saveBytes = new Uint8Array(256);
+    // Ephemeral session save test (host writes save bytes in-memory; read back matches byte-for-byte, then restore original save RAM).
+    const saveSize = (hostMod._kn_host_read_session_save(0, 0) >>> 0) || 256;
+    const origPtr = hostMod._malloc(saveSize);
+    const origLen = hostMod._kn_host_read_session_save(origPtr, saveSize) >>> 0;
+    const origBytes = hostMod.HEAPU8.slice(origPtr, origPtr + origLen);
+    hostMod._free(origPtr);
+
+    const saveBytes = new Uint8Array(saveSize);
     for (let i = 0; i < saveBytes.length; i += 1) saveBytes[i] = (i * 29 + 7) & 0xff;
-    const sPtr = hostMod._malloc(saveBytes.byteLength);
+    const sPtr = hostMod._malloc(saveSize);
     hostMod.HEAPU8.set(saveBytes, sPtr);
-    const wRc = hostMod._kn_host_write_session_save(sPtr, saveBytes.byteLength);
+    const wRc = hostMod._kn_host_write_session_save(sPtr, saveSize);
     hostMod._free(sPtr);
 
-    const outPtr = hostMod._malloc(512);
-    const readLen = hostMod._kn_host_read_session_save(outPtr, 512) >>> 0;
+    const outPtr = hostMod._malloc(saveSize);
+    const readLen = hostMod._kn_host_read_session_save(outPtr, saveSize) >>> 0;
     const readBack = hostMod.HEAPU8.slice(outPtr, outPtr + readLen);
     hostMod._free(outPtr);
-    const sessionSaveMatch = wRc === 0 && readLen === saveBytes.byteLength && readBack.every((v, idx) => v === saveBytes[idx]);
+    const sessionSaveMatch = wRc === 0 && readLen === saveSize && readBack.every((v, idx) => v === saveBytes[idx]);
+
+    if (origLen > 0) {
+      const rPtr = hostMod._malloc(origLen);
+      hostMod.HEAPU8.set(origBytes, rPtr);
+      hostMod._kn_host_write_session_save(rPtr, origLen);
+      hostMod._free(rPtr);
+    }
 
     if (hostMod._kn_host_rb_init(1, 0, 3, delay) !== 0) throw new Error('host rb_init failed');
     if (guestMod._kn_host_rb_init(1, 2, 3, delay) !== 0) throw new Error('guest rb_init failed');
@@ -282,18 +295,22 @@ async function runSuite() {
     const resetHidden = await host.page.evaluate(() => Boolean(document.getElementById('contextual-reset')?.hidden));
     assert.equal(resetHidden, true, '#contextual-reset must remain hidden during normal unpaused play');
 
-    // 2. Guest joins while solo is active -> solo->2P requires starting a new attempt with delay >= 1.
+    // 2. Solo->2P D18 rule: mid-solo join must NOT disrupt attempt 1; guest joins seat 1 in lobby for attempt 2 (delay >= 1).
     const guest = await H.createDesktopContext(browser);
     ctxs.push(guest);
     await guest.page.addInitScript(INIT_TAP);
     await guest.page.goto(`${srv.baseUrl}/play?room=${roomId}&name=AdmitGuest`, { waitUntil: 'domcontentloaded' });
-    await guest.page.locator('#v2-rom-file-input').setInputFiles(romFile);
-    await poll(20_000, 'guest joined room', async () => Boolean((await srv.getView(roomId))?.seats[1]?.connected));
-    assert.equal((await srv.getView(roomId))?.attemptId, 1, 'Mid-solo guest join must not alter attempt 1');
+    await poll(5_000, 'solo attempt 1 unperturbed by mid-solo join', async () => {
+      const v = await srv.getView(roomId);
+      return v?.attemptId === 1 && !v.seats[1]?.connected;
+    });
 
-    // Host ends solo attempt -> starts 2P attempt 2 (delay >= 1)
+    // Host ends solo attempt -> guest joins in lobby -> starts 2P attempt 2 (delay >= 1)
     await host.page.locator('#toolbar-end').click();
     await poll(15_000, 'back in lobby', async () => (await srv.getView(roomId))?.state === 'lobby');
+    await guest.page.goto(`${srv.baseUrl}/play?room=${roomId}&name=AdmitGuest`, { waitUntil: 'domcontentloaded' });
+    await poll(20_000, 'guest joined room', async () => Boolean((await srv.getView(roomId))?.seats[1]?.connected));
+    await guest.page.locator('#v2-rom-file-input').setInputFiles(romFile);
     await poll(20_000, 'both ROMs ready for 2P', async () => {
       const v = await srv.getView(roomId);
       return Boolean(v && v.seats[0].romReady && v.seats[1].romReady);
