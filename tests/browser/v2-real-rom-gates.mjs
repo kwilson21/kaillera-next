@@ -112,9 +112,10 @@ self.onmessage = async (ev) => {
       const nb = countNonBlack(rgba);
       const pxHash = fnv1aRgba(rgba);
       if (nb > 100) {
+        const isNewDistinct = !distinctPixelHashes.has(pxHash);
         nonBlackFrames += 1;
         distinctPixelHashes.add(pxHash);
-        if (mode === 'straight' && yieldedCaptureFrames < 60) {
+        if (mode === 'straight' && isNewDistinct && yieldedCaptureFrames < 60) {
           yieldedCaptureFrames += 1;
           await new Promise((r) => setTimeout(r, 16));
         }
