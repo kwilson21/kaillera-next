@@ -24,7 +24,9 @@ from tools.training.dataset import (
     encode_krec_v2,
     extract_records_from_krec,
     extract_records_from_manifest,
+    extract_records_from_samples,
     join_krec_to_replay_match,
+    load_v2_dataset_bundle,
     load_v2_dataset_dir,
     parse_krec_v2,
     profile_from_real_records,
@@ -36,6 +38,7 @@ from tools.training.evaluate import (
     qualify_offline_candidate,
 )
 from tools.training.native_replay import NativeReplayV2, evaluate_joined_matches
+from tools.training.train_qualification import evaluate_offline_qualification
 from tools.training.train_predictor import (
     NEURAL_BYTES,
     NEURAL_WORDS,
@@ -277,16 +280,50 @@ int main(void) {
         with self.assertRaisesRegex(ValueError, "Invalid TrainingChunkManifest"):
             extract_records_from_manifest(bad_manifest)
 
-        # Directory loader skips diagnostics and loads training + manifest with disjoint contributor split
+        # Directory loader requires trusted contributor metadata, skips diagnostics, and keeps contributors disjoint
         with tempfile.TemporaryDirectory(prefix="kn_ds_") as tmp:
             ds_dir = Path(tmp)
             (ds_dir / "diag.krec").write_bytes(diag_raw)
             (ds_dir / "train_a.krec.gz").write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "contributorIds"):
+                load_v2_dataset_dir(ds_dir)
+
+            (ds_dir / "train_a.meta.json").write_text(
+                json.dumps({"contributorIds": ["contrib-c", "contrib-d"]}), encoding="utf-8"
+            )
             (ds_dir / "manifest_b.json").write_text(json.dumps(manifest), encoding="utf-8")
             tr, te, count = load_v2_dataset_dir(ds_dir)
             self.assertEqual(count, 2)
             self.assertGreater(len(tr), 0)
             self.assertGreater(len(te), 0)
+
+            # Different matchIds played by a shared contributor stay on the same side (never split across train & held-out)
+            shared_dir = Path(tmp) / "shared_contrib"
+            shared_dir.mkdir()
+            for idx in range(2):
+                h = _make_krec_header("training")
+                h["matchId"] = f"distinct-match-{idx}"
+                (shared_dir / f"m{idx}.krec").write_bytes(encode_krec_v2(h, records, checkpoints, arrivals))
+                (shared_dir / f"m{idx}.meta.json").write_text(
+                    json.dumps({"contributorIds": ["shared-player", f"partner-{idx}"]}), encoding="utf-8"
+                )
+            s_tr, s_te, s_matches, s_count = load_v2_dataset_bundle(shared_dir)
+            self.assertEqual(s_count, 2)
+            self.assertGreater(len(s_tr), 0)
+            self.assertEqual(s_te, [])
+            self.assertEqual(s_matches, [])
+
+        # Prediction-frame target alignment: frame 22 pairs known <22 history (19, 18 -> age=3) with frame 22 truth
+        delayed_samples = [
+            TrainingArrivalSample(1, f, N64Input(f, 0, 0, 0, 0), 1000 + f * 16, f + 3)
+            for f in range(18, 25)
+        ]
+        author_map = {(f, 1): N64Input(f, 0, 0, 0, 0) for f in range(18, 25)}
+        rows = extract_records_from_samples(delayed_samples, author_map, warmup_frames=22)
+        by_target_btn = {r[12]: r for r in rows}
+        self.assertIn(22, by_target_btn)
+        # At pred_f=22, arrived by tick 22 are frames 18 (tick 21) and 19 (tick 22) -> age=3, gap=1, last_btn=19
+        self.assertEqual(by_target_btn[22][:3], (3, 1, 19))
 
     def test_native_replay_evaluate_and_k4_mutant(self) -> None:
         _, weights = load_model_weights(MODEL_PATH)
@@ -309,6 +346,17 @@ int main(void) {
                 self.assertEqual(metrics.mismatches, 0)
                 self.assertEqual(metrics.baseline.failed, 0)
                 self.assertEqual(metrics.candidate.failed, 0)
+
+        # Offline qualification gate blocks missing required game independently of synthetic promotion gate
+        ok_single, qual_single, reasons_single = evaluate_offline_qualification(
+            weights,
+            heldout_matches=[match_a],
+            profile=ProdProfile(),
+            require_full_qualification=True,
+        )
+        self.assertFalse(ok_single)
+        self.assertIn("smash-remix", qual_single["missing_games"])
+        self.assertTrue(any("smash-remix" in r for r in reasons_single))
 
         # K4 negative control mutant on evaluate.py per-game guard
         regressed = {
@@ -348,6 +396,7 @@ int main(void) {
             self.assertEqual(len(weights), NEURAL_WORDS)
             raw = struct.pack(f"<{NEURAL_WORDS}i", *weights)
             self.assertEqual(hashlib.sha256(raw).hexdigest(), artifact["sha256"])
+            self.assertEqual(set(artifact["verification"]["offline_qualification"]["games"].keys()), {"ssb64", "smash-remix"})
             ok, reasons = verify_promotion_gate(
                 {
                     "heldout": artifact["verification"]["heldout"],
@@ -356,6 +405,53 @@ int main(void) {
                 }
             )
             self.assertTrue(ok, msg=f"Promotion gate failed: {reasons}")
+
+            # K4 negative control: missing required game in dataset-dir offline qualification blocks model write
+            single_dir = Path(tmp) / "single_game"
+            single_dir.mkdir()
+            recs_s, arr_s = _make_sample_records_and_arrivals(60)
+            for idx, cid in enumerate((["p1", "p2"], ["p3", "p4"])):
+                hdr = _make_krec_header("training")
+                hdr["matchId"] = f"only-ssb64-{idx}"
+                (single_dir / f"m{idx}.krec").write_bytes(encode_krec_v2(hdr, recs_s, [], arr_s))
+                (single_dir / f"m{idx}.meta.json").write_text(json.dumps({"contributorIds": cid}), encoding="utf-8")
+            blocked_out = Path(tmp) / "blocked_model.json"
+            self.assertEqual(train_main(["--dataset-dir", str(single_dir), "--output", str(blocked_out)]), 1)
+            self.assertFalse(blocked_out.exists())
+
+    def test_native_replay_out_of_order_authoritative_tail_and_cstick_control(self) -> None:
+        _, weights = load_model_weights(MODEL_PATH)
+        frames = [
+            (N64Input(1 if f % 4 == 0 else 0, 50, 0, 0, 0), N64Input(2 if f == 20 else 0, 40 if f < 20 else 0, 0, 0, 0))
+            for f in range(40)
+        ]
+        # Frame 20 arrives late (tick 32), while frames 21..29 arrive earlier at ticks 21..29 (out of frame order)
+        ooo_arrives = [(f, 32 if f == 20 else f) for f in range(40)]
+        in_order_held = [(f, max(32, f) if 20 <= f <= 29 else f) for f in range(40)]
+
+        with NativeReplayV2() as native:
+            res_ooo = native.run_schedule(frames, ooo_arrives, delay=2, weights=weights)
+            res_held = native.run_schedule(frames, in_order_held, delay=2, weights=weights)
+            self.assertEqual(res_ooo.mismatches, 0)
+            self.assertEqual(res_ooo.counts.failed, 0)
+            self.assertEqual(
+                (res_ooo.oracle_rdram_hash, res_ooo.oracle_cpu_hash),
+                (res_held.oracle_rdram_hash, res_held.oracle_cpu_hash),
+            )
+            self.assertLessEqual(res_ooo.mispredictions, res_held.mispredictions)
+
+            # C-stick-only negative control: null-video hashes MUST distinguish cx/cy changes
+            base_frames = [(N64Input(0, 0, 0, 0, 0), N64Input(0, 0, 0, 0, 0)) for _ in range(24)]
+            cstick_frames = [(N64Input(0, 0, 0, 0, 0), N64Input(0, 0, 0, 75 if f >= 4 else 0, -40 if f >= 4 else 0)) for f in range(24)]
+            flat_arr = [(f, f) for f in range(24)]
+            r_base = native.run_schedule(base_frames, flat_arr, delay=2, weights=weights)
+            r_cstick = native.run_schedule(cstick_frames, flat_arr, delay=2, weights=weights)
+            self.assertEqual(r_base.mismatches, 0)
+            self.assertEqual(r_cstick.mismatches, 0)
+            self.assertNotEqual(
+                (r_base.oracle_rdram_hash, r_base.oracle_cpu_hash),
+                (r_cstick.oracle_rdram_hash, r_cstick.oracle_cpu_hash),
+            )
 
     def test_krec_v2_parses_optional_trailing_marker_section(self) -> None:
         hdr = _make_krec_header(lifecycle="training")

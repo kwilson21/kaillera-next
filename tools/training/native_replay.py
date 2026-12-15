@@ -80,6 +80,20 @@ static kn_input_t read_input(const int32_t *inputs, int f, int p, int num_player
   return out;
 }
 
+typedef struct {
+  int arrive_tick;
+  int frame;
+  int player;
+} kn_arrival_ev_t;
+
+static int cmp_arrival_ev(const void *a, const void *b) {
+  const kn_arrival_ev_t *ea = (const kn_arrival_ev_t *)a;
+  const kn_arrival_ev_t *eb = (const kn_arrival_ev_t *)b;
+  if (ea->arrive_tick != eb->arrive_tick) return ea->arrive_tick < eb->arrive_tick ? -1 : 1;
+  if (ea->frame != eb->frame) return ea->frame < eb->frame ? -1 : 1;
+  return ea->player < eb->player ? -1 : (ea->player > eb->player ? 1 : 0);
+}
+
 int kn_v2_replay_run_schedule(
     int num_players,
     int local_slot,
@@ -104,6 +118,7 @@ int kn_v2_replay_run_schedule(
   }
   kn_rb_set_neural_enabled(&oracle, false);
 
+  kn_input_t neutral = {0, 0, 0, 0, 0};
   for (int f = 0; f <= n_frames; f += 1) {
     int target = f + delay_frames;
     if (target < n_frames) {
@@ -112,7 +127,13 @@ int kn_v2_replay_run_schedule(
         kn_rb_feed_input(&oracle, p, target, read_input(inputs, target, p, num_players, n_frames));
       }
     }
-    kn_input_t loc = read_input(inputs, target, local_slot, num_players, n_frames);
+    if (f == n_frames) {
+      for (int p = 0; p < num_players; p += 1) {
+        if (p == local_slot) continue;
+        kn_rb_feed_input(&oracle, p, n_frames, neutral);
+      }
+    }
+    kn_input_t loc = target < n_frames ? read_input(inputs, target, local_slot, num_players, n_frames) : neutral;
     if (kn_rb_step(&oracle, loc) < 0) {
       kn_rb_destroy(&oracle);
       kn_null_video_destroy_vtbl(&nv_oracle);
@@ -148,29 +169,41 @@ int kn_v2_replay_run_schedule(
     kn_rb_set_neural_enabled(&eng, neural_enabled != 0);
   }
 
-  int next_feed[KN_MAX_PLAYERS];
-  for (int p = 0; p < num_players; p += 1) next_feed[p] = delay_frames;
+  size_t max_events = (size_t)(n_frames - delay_frames) * (size_t)num_players;
+  kn_arrival_ev_t *events = max_events > 0u ? (kn_arrival_ev_t *)calloc(max_events, sizeof(*events)) : NULL;
+  if (max_events > 0u && !events) {
+    kn_rb_destroy(&eng);
+    kn_null_video_destroy_vtbl(&nv);
+    return -7;
+  }
+  size_t n_events = 0u;
+  int max_arrive = n_frames;
+  for (int f = delay_frames; f < n_frames; f += 1) {
+    for (int p = 0; p < num_players; p += 1) {
+      if (p == local_slot) continue;
+      int arr = arrive_frames[(size_t)f * (size_t)num_players + (size_t)p];
+      if (arr > max_arrive) max_arrive = arr;
+      events[n_events++] = (kn_arrival_ev_t){arr, f, p};
+    }
+  }
+  if (n_events > 1u) qsort(events, n_events, sizeof(*events), cmp_arrival_ev);
 
-  int max_ticks = n_frames * 8 + 512;
+  size_t ev_idx = 0u;
+  int max_ticks = max_arrive + n_frames * 4 + 512;
   uint32_t deep_rb = 0u;
   uint32_t failed = 0u;
   for (int tick = 0; tick < max_ticks; tick += 1) {
-    bool all_fed = true;
-    for (int p = 0; p < num_players; p += 1) {
-      if (p == local_slot) continue;
-      while (next_feed[p] < n_frames) {
-        int nf = next_feed[p];
-        int arr = arrive_frames[(size_t)nf * (size_t)num_players + (size_t)p];
-        if (arr > tick) break;
-        kn_rb_feed_input(&eng, p, nf, read_input(inputs, nf, p, num_players, n_frames));
-        next_feed[p] += 1;
-      }
-      if (next_feed[p] < n_frames) all_fed = false;
+    while (ev_idx < n_events && events[ev_idx].arrive_tick <= tick) {
+      int p = events[ev_idx].player;
+      int nf = events[ev_idx].frame;
+      kn_rb_feed_input(&eng, p, nf, read_input(inputs, nf, p, num_players, n_frames));
+      ev_idx += 1u;
     }
+    bool all_fed = (ev_idx >= n_events);
 
     if (eng.current_frame < n_frames) {
       int target = eng.current_frame + delay_frames;
-      kn_input_t loc = read_input(inputs, target, local_slot, num_players, n_frames);
+      kn_input_t loc = target < n_frames ? read_input(inputs, target, local_slot, num_players, n_frames) : neutral;
       uint32_t prev_rb = eng.rollback_count;
       uint32_t prev_rep = eng.replay_frames;
       int rc = kn_rb_step(&eng, loc);
@@ -180,7 +213,10 @@ int kn_v2_replay_run_schedule(
         break;
       }
     } else if (all_fed) {
-      kn_input_t neutral = {0, 0, 0, 0, 0};
+      for (int p = 0; p < num_players; p += 1) {
+        if (p == local_slot) continue;
+        kn_rb_feed_input(&eng, p, n_frames, neutral);
+      }
       uint32_t prev_rb = eng.rollback_count;
       uint32_t prev_rep = eng.replay_frames;
       int rc = kn_rb_step(&eng, neutral);
@@ -189,6 +225,7 @@ int kn_v2_replay_run_schedule(
       break;
     }
   }
+  free(events);
 
   const kn_page_checkpoint_t *cp = kn_rb_sample_confirmed_hash(&eng, eng.current_frame);
   out_stats->rollbacks = eng.rollback_count;

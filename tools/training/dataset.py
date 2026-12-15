@@ -8,28 +8,63 @@ joins receiver arrival timestamps to authoritative controller inputs.
 
 from __future__ import annotations
 
-import gzip
+import bisect
 import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tools.training.validate_schemas import (
-    parse_krec_markers_section,
-    validate_krec_header,
-    validate_training_chunk_manifest,
+from tools.training.krec_codec import (
+    GZIP_MAGIC,
+    KREC_MAGIC,
+    MAX_KREC_UNCOMPRESSED_BYTES,
+    DecodedKrecFile,
+    KrecFrameRecord,
+    KrecHashCheckpoint,
+    N64Input,
+    TrainingArrivalSample,
+    _parse_arrival_samples,
+    encode_krec_v2,
+    load_krec_v2,
+    parse_krec_v2,
 )
+from tools.training.validate_schemas import validate_training_chunk_manifest
 
-KREC_MAGIC = b"KREC2\x00\x00\x02"
-GZIP_MAGIC = b"\x1f\x8b"
-MAX_KREC_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+__all__ = [
+    "ADEQUATE_REAL_TRAIN",
+    "GZIP_MAGIC",
+    "JoinedReplayMatch",
+    "KREC_MAGIC",
+    "KrecFrameRecord",
+    "KrecHashCheckpoint",
+    "KNOWN_ROM_GAMES",
+    "MAX_KREC_UNCOMPRESSED_BYTES",
+    "MAX_SYNTH_MATCHES",
+    "MIN_REAL_HELDOUT",
+    "N64Input",
+    "ProdProfile",
+    "REAL_RECORD_STRUCT",
+    "RealRecord",
+    "TrainingArrivalSample",
+    "DecodedKrecFile",
+    "choose_training_mix",
+    "encode_krec_v2",
+    "extract_records_from_krec",
+    "extract_records_from_manifest",
+    "extract_records_from_samples",
+    "game_id_for_rom",
+    "join_krec_to_replay_match",
+    "load_krec_v2",
+    "load_v2_dataset_bundle",
+    "load_v2_dataset_dir",
+    "parse_krec_v2",
+    "parse_training_chunk_manifest",
+    "profile_from_real_records",
+    "split_matches_by_contributor",
+]
 
-_HEADER_LEN_STRUCT = struct.Struct("<I")
-_RECORD_STRUCT = struct.Struct("<IBHbbbb")
-_CHECKPOINT_STRUCT = struct.Struct("<III")
 REAL_RECORD_STRUCT = struct.Struct("<17i")
-
 RealRecord = tuple[int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int]
 
 ADEQUATE_REAL_TRAIN = 30_000
@@ -41,50 +76,6 @@ KNOWN_ROM_GAMES: dict[str, str] = {
     "73855bdf5e8753c546a31e278dfe558c3eaa575b97752c1d95950d66b1161130": "smash-remix",
     "7efec9e0983656bb0219a23c511cd1505a5f84d524e50ad4284dc1c7eb4d1403": "smash-remix",
 }
-
-
-@dataclass(frozen=True)
-class N64Input:
-    buttons: int
-    lx: int
-    ly: int
-    cx: int
-    cy: int
-
-    def as_tuple(self) -> tuple[int, int, int, int, int]:
-        return (self.buttons, self.lx, self.ly, self.cx, self.cy)
-
-
-@dataclass(frozen=True)
-class KrecFrameRecord:
-    frame: int
-    slot: int
-    input: N64Input
-
-
-@dataclass(frozen=True)
-class KrecHashCheckpoint:
-    frame: int
-    rdram_hash: int
-    cpu_hash: int
-
-
-@dataclass(frozen=True)
-class TrainingArrivalSample:
-    slot: int
-    frame: int
-    input: N64Input
-    received_at_ms: int
-    emulated_frame_at_arrival: int
-
-
-@dataclass(frozen=True)
-class DecodedKrecFile:
-    header: dict[str, Any]
-    records: tuple[KrecFrameRecord, ...]
-    checkpoints: tuple[KrecHashCheckpoint, ...]
-    arrival_samples: tuple[TrainingArrivalSample, ...]
-    markers: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,171 +115,6 @@ def game_id_for_rom(rom_sha256: str) -> str:
     return KNOWN_ROM_GAMES.get(rom_sha256.lower(), "ssb64")
 
 
-class _BytesView:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._pos = 0
-
-    def read(self, n: int = -1) -> bytes:
-        if n < 0:
-            chunk = self._data[self._pos :]
-            self._pos = len(self._data)
-            return chunk
-        chunk = self._data[self._pos : self._pos + n]
-        self._pos += len(chunk)
-        return chunk
-
-
-def _gunzip_bounded(raw: bytes) -> bytes:
-    if raw[:2] != GZIP_MAGIC:
-        return raw
-    with gzip.GzipFile(fileobj=_BytesView(raw)) as gz:
-        out = gz.read(MAX_KREC_UNCOMPRESSED_BYTES + 1)
-    if len(out) > MAX_KREC_UNCOMPRESSED_BYTES:
-        raise ValueError("Decompressed .krec payload exceeds maximum size")
-    return out
-
-
-def _parse_arrival_samples(raw_samples: Any) -> tuple[TrainingArrivalSample, ...]:
-    if not isinstance(raw_samples, list):
-        raise ValueError("arrivalSamples must be a JSON list")
-    out: list[TrainingArrivalSample] = []
-    for idx, item in enumerate(raw_samples):
-        if not isinstance(item, dict):
-            raise ValueError(f"arrivalSamples[{idx}] must be an object")
-        slot, frame = item.get("slot"), item.get("frame")
-        inp, received_ms, emu_frame = item.get("input"), item.get("receivedAtMs"), item.get("emulatedFrameAtArrival")
-        if (
-            isinstance(slot, bool)
-            or not isinstance(slot, int)
-            or not 0 <= slot <= 3
-            or isinstance(frame, bool)
-            or not isinstance(frame, int)
-            or frame < 0
-            or not isinstance(inp, list)
-            or len(inp) != 5
-            or any(isinstance(v, bool) or not isinstance(v, int) for v in inp)
-            or isinstance(received_ms, bool)
-            or not isinstance(received_ms, int)
-            or received_ms < 0
-            or isinstance(emu_frame, bool)
-            or not isinstance(emu_frame, int)
-            or emu_frame < 0
-        ):
-            raise ValueError(f"Invalid arrivalSamples[{idx}] payload")
-        out.append(TrainingArrivalSample(slot, frame, N64Input(inp[0], inp[1], inp[2], inp[3], inp[4]), received_ms, emu_frame))
-    return tuple(out)
-
-
-def parse_krec_v2(raw_bytes: bytes) -> DecodedKrecFile:
-    """Decode and schema-validate a raw or gzipped `.krec` v2 payload."""
-    data = _gunzip_bounded(raw_bytes)
-    if len(data) < len(KREC_MAGIC) + 16:
-        raise ValueError("Truncated .krec v2 file")
-    if data[: len(KREC_MAGIC)] != KREC_MAGIC:
-        raise ValueError("Invalid .krec v2 magic header")
-
-    off = len(KREC_MAGIC)
-    (header_len,) = _HEADER_LEN_STRUCT.unpack_from(data, off)
-    off += 4
-    if off + header_len + 12 > len(data):
-        raise ValueError("Truncated .krec v2 header payload")
-
-    header = json.loads(data[off : off + header_len].decode("utf-8"))
-    header_errors = validate_krec_header(header)
-    if header_errors:
-        raise ValueError(f"Invalid .krec v2 header: {header_errors[0]}")
-    off += header_len
-
-    (record_count,) = _HEADER_LEN_STRUCT.unpack_from(data, off)
-    off += 4
-    rec_bytes = record_count * _RECORD_STRUCT.size
-    if off + rec_bytes + 8 > len(data):
-        raise ValueError("Truncated .krec v2 input records")
-    records = tuple(
-        KrecFrameRecord(frame=f, slot=s, input=N64Input(b, lx, ly, cx, cy))
-        for f, s, b, lx, ly, cx, cy in _RECORD_STRUCT.iter_unpack(data[off : off + rec_bytes])
-    )
-    off += rec_bytes
-
-    (cp_count,) = _HEADER_LEN_STRUCT.unpack_from(data, off)
-    off += 4
-    cp_bytes = cp_count * _CHECKPOINT_STRUCT.size
-    if off + cp_bytes + 4 > len(data):
-        raise ValueError("Truncated .krec v2 checkpoints")
-    checkpoints = tuple(
-        KrecHashCheckpoint(frame=f, rdram_hash=rh, cpu_hash=ch)
-        for f, rh, ch in _CHECKPOINT_STRUCT.iter_unpack(data[off : off + cp_bytes])
-    )
-    off += cp_bytes
-
-    (arrival_len,) = _HEADER_LEN_STRUCT.unpack_from(data, off)
-    off += 4
-    if off + arrival_len > len(data):
-        raise ValueError("Truncated bytes in .krec v2 arrival samples")
-    arrival_samples = _parse_arrival_samples(json.loads(data[off : off + arrival_len].decode("utf-8")))
-    off += arrival_len
-    markers = parse_krec_markers_section(data, off)
-    if header.get("lifecycle") == "training" and not arrival_samples:
-        raise ValueError("Decoded training .krec is missing required arrival samples (D15)")
-    return DecodedKrecFile(header=header, records=records, checkpoints=checkpoints, arrival_samples=arrival_samples, markers=markers)
-
-
-def encode_krec_v2(
-    header: dict[str, Any],
-    records: list[KrecFrameRecord] | tuple[KrecFrameRecord, ...],
-    checkpoints: list[KrecHashCheckpoint] | tuple[KrecHashCheckpoint, ...],
-    arrival_samples: list[TrainingArrivalSample] | tuple[TrainingArrivalSample, ...],
-    *,
-    compress: bool = False,
-) -> bytes:
-    """Encode a schema-validated `.krec` v2 binary payload."""
-    errs = validate_krec_header(header)
-    if errs:
-        raise ValueError(f"Invalid .krec v2 header: {errs[0]}")
-    if header.get("lifecycle") == "training" and not arrival_samples:
-        raise ValueError("Cannot encode training .krec without per-receiver arrival samples (D15)")
-
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    arrivals_json = [
-        {
-            "slot": s.slot,
-            "frame": s.frame,
-            "input": list(s.input.as_tuple()),
-            "receivedAtMs": s.received_at_ms,
-            "emulatedFrameAtArrival": s.emulated_frame_at_arrival,
-        }
-        for s in arrival_samples
-    ]
-    arrival_bytes = json.dumps(arrivals_json, separators=(",", ":")).encode("utf-8")
-    raw = b"".join(
-        [
-            KREC_MAGIC,
-            _HEADER_LEN_STRUCT.pack(len(header_bytes)),
-            header_bytes,
-            _HEADER_LEN_STRUCT.pack(len(records)),
-            b"".join(
-                _RECORD_STRUCT.pack(
-                    r.frame, r.slot & 0x03, r.input.buttons & 0xFFFF, r.input.lx, r.input.ly, r.input.cx, r.input.cy
-                )
-                for r in records
-            ),
-            _HEADER_LEN_STRUCT.pack(len(checkpoints)),
-            b"".join(
-                _CHECKPOINT_STRUCT.pack(c.frame, c.rdram_hash & 0xFFFFFFFF, c.cpu_hash & 0xFFFFFFFF)
-                for c in checkpoints
-            ),
-            _HEADER_LEN_STRUCT.pack(len(arrival_bytes)),
-            arrival_bytes,
-        ]
-    )
-    return gzip.compress(raw, mtime=0) if compress else raw
-
-
-def load_krec_v2(path: Path) -> DecodedKrecFile:
-    return parse_krec_v2(path.read_bytes())
-
-
 def parse_training_chunk_manifest(payload: dict[str, Any]) -> dict[str, Any]:
     errors = validate_training_chunk_manifest(payload)
     if errors:
@@ -302,25 +128,44 @@ def extract_records_from_samples(
     *,
     warmup_frames: int = 16,
 ) -> list[RealRecord]:
-    """Join receiver arrival samples to authoritative author inputs into 17-int RealRecords."""
+    """Build predictor training rows at prediction tick `pred_f` using only inputs known by `pred_f`."""
     by_slot: dict[int, list[TrainingArrivalSample]] = {}
     for s in samples:
         by_slot.setdefault(s.slot, []).append(s)
 
     records: list[RealRecord] = []
     for slot, slot_samples in sorted(by_slot.items()):
-        ordered = sorted(slot_samples, key=lambda item: (item.frame, item.emulated_frame_at_arrival))
-        for idx in range(2, len(ordered)):
-            prev_s, last_s, cur_s = ordered[idx - 2], ordered[idx - 1], ordered[idx]
-            if cur_s.frame < warmup_frames:
+        truth_by_frame: dict[int, N64Input] = {s.frame: s.input for s in slot_samples}
+        if author_inputs:
+            for (frame, s_idx), inp in author_inputs.items():
+                if s_idx == slot:
+                    truth_by_frame[frame] = inp
+
+        arrived_order = sorted(slot_samples, key=lambda item: (item.emulated_frame_at_arrival, item.frame))
+        arrived_frames: list[int] = []
+        arr_ptr = 0
+        for pred_f in sorted(truth_by_frame.keys()):
+            while arr_ptr < len(arrived_order) and arrived_order[arr_ptr].emulated_frame_at_arrival <= pred_f:
+                f_arr = arrived_order[arr_ptr].frame
+                pos = bisect.bisect_left(arrived_frames, f_arr)
+                if pos == len(arrived_frames) or arrived_frames[pos] != f_arr:
+                    arrived_frames.insert(pos, f_arr)
+                arr_ptr += 1
+
+            if pred_f < warmup_frames:
                 continue
-            age = max(cur_s.frame, cur_s.emulated_frame_at_arrival) - last_s.frame
-            gap = last_s.frame - prev_s.frame
+            hist_pos = bisect.bisect_left(arrived_frames, pred_f)
+            if hist_pos < 2:
+                continue
+            last_f = arrived_frames[hist_pos - 1]
+            prev_f = arrived_frames[hist_pos - 2]
+            age = pred_f - last_f
+            gap = last_f - prev_f
             if age < 1 or age > 8 or gap < 1 or gap > 8:
                 continue
-            last_in = author_inputs.get((last_s.frame, slot), last_s.input) if author_inputs else last_s.input
-            prev_in = author_inputs.get((prev_s.frame, slot), prev_s.input) if author_inputs else prev_s.input
-            act_in = author_inputs.get((cur_s.frame, slot), cur_s.input) if author_inputs else cur_s.input
+            last_in = truth_by_frame[last_f]
+            prev_in = truth_by_frame[prev_f]
+            act_in = truth_by_frame[pred_f]
             records.append((age, gap, *last_in.as_tuple(), *prev_in.as_tuple(), *act_in.as_tuple()))
     return records
 
@@ -349,23 +194,19 @@ def extract_records_from_manifest(
     )
 
 
-def join_krec_to_replay_match(
-    decoded: DecodedKrecFile,
-    *,
-    contributor_ids: tuple[str, ...] = (),
-    receiver_slot: int = 0,
-) -> JoinedReplayMatch:
-    """Join `.krec` v2 author records and arrival samples into a deterministic replay match."""
-    records = extract_records_from_krec(decoded)
-    header = decoded.header
-    player_count, delay = int(header["playerCount"]), int(header["delay"])
+def _build_replay_frames(
+    records: tuple[KrecFrameRecord, ...],
+    samples: tuple[TrainingArrivalSample, ...],
+    player_count: int,
+    delay: int,
+) -> tuple[tuple[tuple[N64Input, ...], ...], tuple[tuple[int, ...], ...]]:
     by_frame: dict[int, dict[int, N64Input]] = {}
     max_frame = -1
-    for rec in decoded.records:
+    for rec in records:
         by_frame.setdefault(rec.frame, {})[rec.slot] = rec.input
         max_frame = max(max_frame, rec.frame)
     arrivals: dict[tuple[int, int], int] = {}
-    for sample in decoded.arrival_samples:
+    for sample in samples:
         arrivals[(sample.frame, sample.slot)] = sample.emulated_frame_at_arrival
         by_frame.setdefault(sample.frame, {}).setdefault(sample.slot, sample.input)
         max_frame = max(max_frame, sample.frame)
@@ -377,12 +218,28 @@ def join_krec_to_replay_match(
     arrive_out = tuple(
         tuple(arrivals.get((f, s), max(0, f - delay)) for s in range(player_count)) for f in range(max(0, max_frame + 1))
     )
+    return frames_out, arrive_out
+
+
+def join_krec_to_replay_match(
+    decoded: DecodedKrecFile,
+    *,
+    contributor_ids: tuple[str, ...] = (),
+    receiver_slot: int = 0,
+) -> JoinedReplayMatch:
+    """Join `.krec` v2 author records and arrival samples into a deterministic replay match."""
+    if not contributor_ids:
+        raise ValueError("join_krec_to_replay_match requires explicit trusted contributor_ids")
+    records = extract_records_from_krec(decoded)
+    header = decoded.header
+    player_count, delay = int(header["playerCount"]), int(header["delay"])
+    frames_out, arrive_out = _build_replay_frames(decoded.records, decoded.arrival_samples, player_count, delay)
     return JoinedReplayMatch(
         match_id=str(header["matchId"]),
         attempt_id=int(header["attemptId"]),
         game_id=game_id_for_rom(str(header["romSha256"])),
         rom_sha256=str(header["romSha256"]),
-        contributor_ids=contributor_ids or (f"match:{header['matchId']}",),
+        contributor_ids=contributor_ids,
         delay=delay,
         player_count=player_count,
         receiver_slot=receiver_slot,
@@ -392,53 +249,167 @@ def join_krec_to_replay_match(
     )
 
 
-def load_v2_dataset_dir(dataset_dir: Path, max_matches: int = 40) -> tuple[list[RealRecord], list[RealRecord], int]:
-    """Load consented v2 `.krec`/`.krec.gz` and `TrainingChunkManifest` JSON files from disk."""
-    if not dataset_dir.exists():
-        return [], [], 0
-    match_records: list[tuple[frozenset[str], list[RealRecord]]] = []
-    for path in sorted(dataset_dir.rglob("*")):
-        if len(match_records) >= max_matches or not path.is_file():
+def _normalize_contributor_ids(raw: Any, source: Path) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not raw or any(not isinstance(c, str) or not c.strip() for c in raw):
+        raise ValueError(f"Trusted non-empty contributorIds list required in {source}")
+    return tuple(dict.fromkeys(c.strip() for c in raw))
+
+
+def _krec_sidecar_candidates(krec_path: Path) -> tuple[Path, ...]:
+    name = krec_path.name
+    stem = name[:-8] if name.lower().endswith(".krec.gz") else name[:-5] if name.lower().endswith(".krec") else name
+    return (Path(f"{krec_path}.meta.json"), krec_path.with_name(f"{stem}.meta.json"))
+
+
+def _split_components_disjoint(
+    items: list[tuple[frozenset[str], int]],
+) -> tuple[list[int], list[int]]:
+    """Partition indexed items into contributor-disjoint (train_indices, test_indices) (~80/20)."""
+    if len(items) < 2:
+        return list(range(len(items))), []
+    adj: dict[int, set[int]] = {i: set() for i in range(len(items))}
+    by_contrib: dict[str, list[int]] = {}
+    for idx, (contribs, _) in enumerate(items):
+        for c in contribs:
+            for prev in by_contrib.get(c, ()):
+                adj[idx].add(prev)
+                adj[prev].add(idx)
+            by_contrib.setdefault(c, []).append(idx)
+
+    seen: set[int] = set()
+    components: list[tuple[int, list[int]]] = []
+    for idx in range(len(items)):
+        if idx in seen:
             continue
-        name = path.name.lower()
-        if name.endswith(".krec") or name.endswith(".krec.gz"):
-            decoded = load_krec_v2(path)
-            if decoded.header.get("lifecycle") == "diagnostics":
-                continue
-            recs = extract_records_from_krec(decoded)
-            if recs:
-                match_records.append((frozenset({f"krec:{decoded.header['matchId']}"}), recs))
-        elif name.endswith(".manifest.json") or name.endswith(".json"):
+        stack, comp = [idx], []
+        seen.add(idx)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        components.append((sum(items[i][1] for i in comp), sorted(comp)))
+
+    if len(components) < 2:
+        return list(range(len(items))), []
+    target_test = max(1, sum(w for _, w in items) // 5)
+    components.sort(key=lambda c: c[0])
+    test_indices: list[int] = []
+    train_indices: list[int] = []
+    test_weight = 0
+    for weight, comp in components:
+        if test_weight < target_test and len(test_indices) + len(comp) < len(items):
+            test_indices.extend(comp)
+            test_weight += weight
+        else:
+            train_indices.extend(comp)
+    return train_indices, test_indices
+
+
+def load_v2_dataset_bundle(
+    dataset_dir: Path, max_matches: int = 40
+) -> tuple[list[RealRecord], list[RealRecord], list[JoinedReplayMatch], int]:
+    """Load consented v2 `.krec` (with trusted contributor metadata) and manifests from disk."""
+    if not dataset_dir.exists():
+        return [], [], [], 0
+
+    meta_by_path: dict[Path, tuple[str, ...]] = {}
+    meta_by_match: dict[tuple[str, int], tuple[str, ...]] = {}
+    manifests: list[dict[str, Any]] = []
+    krec_paths: list[Path] = []
+
+    for path in sorted(dataset_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        low = path.name.lower()
+        if low.endswith(".krec") or low.endswith(".krec.gz"):
+            krec_paths.append(path)
+        elif low.endswith(".meta.json"):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            contribs = _normalize_contributor_ids(payload.get("contributorIds") if isinstance(payload, dict) else None, path)
+            meta_by_path[path] = contribs
+            if "matchId" in payload:
+                meta_by_match[(str(payload["matchId"]), int(payload.get("attemptId", 0)))] = contribs
+        elif low.endswith(".json"):
             payload = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(payload, dict) and "samples" in payload and "contributorIds" in payload:
-                recs = extract_records_from_manifest(payload)
-                if recs:
-                    match_records.append((frozenset(str(c) for c in payload["contributorIds"]), recs))
-    if not match_records:
-        return [], [], 0
-    train_recs, test_recs = split_matches_by_contributor(match_records)
-    return train_recs, test_recs, len(match_records)
+                parsed = parse_training_chunk_manifest(payload)
+                manifests.append(parsed)
+                contribs = _normalize_contributor_ids(parsed["contributorIds"], path)
+                meta_by_match[(str(parsed["matchId"]), int(parsed["attemptId"]))] = contribs
+
+    loaded: list[tuple[frozenset[str], list[RealRecord], JoinedReplayMatch]] = []
+    seen_match_keys: set[tuple[str, int]] = set()
+    for path in krec_paths:
+        if len(loaded) >= max_matches:
+            break
+        decoded = load_krec_v2(path)
+        if decoded.header.get("lifecycle") == "diagnostics":
+            continue
+        key = (str(decoded.header["matchId"]), int(decoded.header["attemptId"]))
+        contribs = next((meta_by_path[cand] for cand in _krec_sidecar_candidates(path) if cand in meta_by_path), None)
+        if contribs is None:
+            contribs = meta_by_match.get(key)
+        if not contribs:
+            raise ValueError(f"Missing trusted contributorIds metadata for .krec file {path.name}")
+        match = join_krec_to_replay_match(decoded, contributor_ids=contribs)
+        if match.records:
+            seen_match_keys.add(key)
+            loaded.append((frozenset(contribs), list(match.records), match))
+
+    for parsed in manifests:
+        if len(loaded) >= max_matches:
+            break
+        key = (str(parsed["matchId"]), int(parsed["attemptId"]))
+        if key in seen_match_keys:
+            continue
+        samples = _parse_arrival_samples(parsed["samples"])
+        recs = extract_records_from_samples(samples)
+        if not recs:
+            continue
+        contribs = tuple(str(c) for c in parsed["contributorIds"])
+        frames_out, arrive_out = _build_replay_frames((), samples, player_count=2, delay=2)
+        match = JoinedReplayMatch(
+            match_id=str(parsed["matchId"]),
+            attempt_id=int(parsed["attemptId"]),
+            game_id=game_id_for_rom(str(parsed["romSha256"])),
+            rom_sha256=str(parsed["romSha256"]),
+            contributor_ids=contribs,
+            delay=2,
+            player_count=2,
+            receiver_slot=int(parsed["slot"]),
+            frames=frames_out,
+            arrive_frames=arrive_out,
+            records=tuple(recs),
+        )
+        seen_match_keys.add(key)
+        loaded.append((frozenset(contribs), recs, match))
+
+    if not loaded:
+        return [], [], [], 0
+    tr_idx, te_idx = _split_components_disjoint([(c, len(recs)) for c, recs, _ in loaded])
+    return (
+        [r for i in tr_idx for r in loaded[i][1]],
+        [r for i in te_idx for r in loaded[i][1]],
+        [loaded[i][2] for i in te_idx],
+        len(loaded),
+    )
+
+
+def load_v2_dataset_dir(dataset_dir: Path, max_matches: int = 40) -> tuple[list[RealRecord], list[RealRecord], int]:
+    """Load consented v2 `.krec`/`.krec.gz` and `TrainingChunkManifest` JSON files from disk."""
+    train_recs, test_recs, _, match_count = load_v2_dataset_bundle(dataset_dir, max_matches=max_matches)
+    return train_recs, test_recs, match_count
 
 
 def split_matches_by_contributor(
     match_records: list[tuple[frozenset[str], list[RealRecord]]],
 ) -> tuple[list[RealRecord], list[RealRecord]]:
     """Split consented matches into disjoint-contributor train and held-out sets (~80/20)."""
-    if len(match_records) < 2:
-        return [rec for _, recs in match_records for rec in recs], []
-    target_test = max(1, sum(len(recs) for _, recs in match_records) // 5)
-    test_contributors: set[str] = set()
-    test_records: list[RealRecord] = []
-    train_records: list[RealRecord] = []
-    for contributors, recs in sorted(match_records, key=lambda item: len(item[1])):
-        if len(test_records) < target_test and not contributors.intersection(test_contributors):
-            test_contributors.update(contributors)
-            test_records.extend(recs)
-        elif contributors.isdisjoint(test_contributors):
-            train_records.extend(recs)
-        else:
-            test_records.extend(recs)
-    return (test_records, []) if not train_records else (train_records, test_records)
+    tr_idx, te_idx = _split_components_disjoint([(c, len(recs)) for c, recs in match_records])
+    return ([r for i in tr_idx for r in match_records[i][1]], [r for i in te_idx for r in match_records[i][1]])
 
 
 def choose_training_mix(real_train_count: int) -> tuple[str, int, int]:

@@ -481,46 +481,52 @@ def test_ring_12_slots_edge_stall_wraparound_bit_exact_parity(v2_core):
 
 
 def test_ring_12_slots_corruption_and_out_of_window_restore_fail(v2_core):
-    # Out-of-window restore fails closed, and in-window RDRAM ring corruption diverges from straight run.
+    # Out-of-window restore fails closed, uncorrupted rollback matches straight run with identical late inputs,
+    # and only RDRAM slot corruption causes hash divergence.
     straight = v2_core.kn_test_session_create(0, 2, 2)
+    uncorrupted = v2_core.kn_test_session_create(0, 2, 2)
     corrupted = v2_core.kn_test_session_create(0, 2, 2)
-    assert straight and corrupted
+    assert straight and uncorrupted and corrupted
     try:
         for f in range(40):
             p1 = _make_input(f, 0)
             p2 = _make_input(f, 1)
-            v2_core.kn_test_feed_input(straight, 1, f + 2, *p2)
+            late_p2 = (p2[0] ^ 0x8000, p2[1], p2[2], p2[3], p2[4]) if f >= 34 else p2
+            v2_core.kn_test_feed_input(straight, 1, f + 2, *late_p2)
             assert v2_core.kn_test_step(straight, *p1) == f + 1
             if f < 34:
+                v2_core.kn_test_feed_input(uncorrupted, 1, f + 2, *p2)
                 v2_core.kn_test_feed_input(corrupted, 1, f + 2, *p2)
+            assert v2_core.kn_test_step(uncorrupted, *p1) == f + 1
             assert v2_core.kn_test_step(corrupted, *p1) == f + 1
 
         # Evicted slot 0..28 must not be restorable from the 12-slot ring.
         assert v2_core.kn_test_seek_ring_frame(corrupted, 28) is False
         assert v2_core.kn_test_seek_ring_frame(corrupted, 36) is True
 
-        # Corrupt slot 36 RDRAM and feed real differing inputs for 34..39 -> rollback restores corrupted state.
+        # Feed identical late inputs (34..39) to both rollback sessions, corrupting slot 36 only in `corrupted`.
         v2_core.kn_test_seek_ring_frame(corrupted, 40)
         v2_core.kn_test_corrupt_ring_slot_rdram(corrupted, 36)
         for f in range(34, 40):
             p2 = _make_input(f, 1)
-            v2_core.kn_test_feed_input(
-                corrupted, 1, f + 2, *(p2[0] ^ 0x8000, p2[1], p2[2], p2[3], p2[4])
-            )
+            late_p2 = (p2[0] ^ 0x8000, p2[1], p2[2], p2[3], p2[4])
+            v2_core.kn_test_feed_input(uncorrupted, 1, f + 2, *late_p2)
+            v2_core.kn_test_feed_input(corrupted, 1, f + 2, *late_p2)
+        assert v2_core.kn_test_step(uncorrupted, *_make_input(40, 0)) == 41
         assert v2_core.kn_test_step(corrupted, *_make_input(40, 0)) == 41
         assert v2_core.kn_test_step(straight, *_make_input(40, 0)) == 41
 
         rh_s, ch_s = ctypes.c_uint32(), ctypes.c_uint32()
+        rh_u, ch_u = ctypes.c_uint32(), ctypes.c_uint32()
         rh_c, ch_c = ctypes.c_uint32(), ctypes.c_uint32()
-        assert v2_core.kn_test_sample_hashes(
-            straight, 40, ctypes.byref(rh_s), ctypes.byref(ch_s)
-        )
-        assert v2_core.kn_test_sample_hashes(
-            corrupted, 40, ctypes.byref(rh_c), ctypes.byref(ch_c)
-        )
-        assert rh_c.value != rh_s.value
+        assert v2_core.kn_test_sample_hashes(straight, 40, ctypes.byref(rh_s), ctypes.byref(ch_s))
+        assert v2_core.kn_test_sample_hashes(uncorrupted, 40, ctypes.byref(rh_u), ctypes.byref(ch_u))
+        assert v2_core.kn_test_sample_hashes(corrupted, 40, ctypes.byref(rh_c), ctypes.byref(ch_c))
+        assert (rh_u.value, ch_u.value) == (rh_s.value, ch_s.value)
+        assert rh_c.value != rh_u.value
     finally:
         v2_core.kn_test_session_destroy(straight)
+        v2_core.kn_test_session_destroy(uncorrupted)
         v2_core.kn_test_session_destroy(corrupted)
 
 

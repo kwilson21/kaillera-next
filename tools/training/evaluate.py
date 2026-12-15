@@ -141,6 +141,7 @@ def qualify_offline_candidate(
 
     return {
         "qualified_offline": passed,
+        "per_game_ok": per_game_ok,
         "policy_version": POLICY_VERSION,
         "baseline_rollbacks": baseline_total,
         "candidate_rollbacks": candidate_total,

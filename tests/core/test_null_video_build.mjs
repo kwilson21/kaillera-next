@@ -116,7 +116,10 @@ void retro_run(void) {
     uint32_t w = (uint32_t)g_inputs[p].buttons ^
                  ((uint32_t)(uint8_t)g_inputs[p].lx << 16) ^
                  ((uint32_t)(uint8_t)g_inputs[p].ly << 24);
+    uint32_t c = ((uint32_t)(uint8_t)g_inputs[p].cx << 8) ^
+                 ((uint32_t)(uint8_t)g_inputs[p].cy << 20);
     mix = (mix ^ w) * 16777619u;
+    mix = (mix ^ c) * 16777619u;
     g_cpu[p + 1] ^= mix;
   }
   g_cpu[0] = mix;
