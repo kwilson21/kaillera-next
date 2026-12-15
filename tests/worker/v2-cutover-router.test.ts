@@ -255,9 +255,23 @@ describe('worker/src/http/cutover-router', () => {
     assert.equal(router.getStatus().defaultEngine, 'v2');
   });
 
-  it('tracks v1 drain zeroV1RoomsSince timestamp and preserves v2 rooms across instant revert', async () => {
+  it('fails closed on POST /_cutover/flag when isAuthorizedAdmin is omitted', async () => {
     const env = createStubCutoverEnv();
     const router = createCutoverRouter(env.routerOpts);
+
+    const denied = await router.fetch(
+      new Request('https://edge.test/_cutover/flag', {
+        method: 'POST',
+        body: JSON.stringify({ defaultEngine: 'v2' }),
+      }),
+    );
+    assert.equal(denied.status, 401);
+    assert.equal(router.getStatus().defaultEngine, 'v1');
+  });
+
+  it('tracks v1 drain zeroV1RoomsSince timestamp and preserves v2 rooms across instant revert', async () => {
+    const env = createStubCutoverEnv();
+    const router = createCutoverRouter({ ...env.routerOpts, isAuthorizedAdmin: () => true });
 
     // Create a v1 room, flip default to v2, create a v2 room.
     await router.fetch(
@@ -315,5 +329,55 @@ describe('worker/src/http/cutover-router', () => {
     const v2RoomLookup = await router.fetch(new Request('https://edge.test/room/V2_2'));
     assert.equal(v2RoomLookup.status, 200);
     assert.equal(v2RoomLookup.headers.get('X-Routed-Engine'), 'v2');
+  });
+
+  it('preserves WebSocket upgrade headers and raw Response while blocking v1 room upgrades with 409', async () => {
+    const env = createStubCutoverEnv();
+    env.v1Rooms.add('V1_ONLY');
+    const sentinelWsResponse = new Response('upgraded', { status: 200 });
+    const baseFetcher = env.routerOpts.fetcher;
+    const router = createCutoverRouter({
+      ...env.routerOpts,
+      fetcher: async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (new URL(urlStr).pathname === '/api/v2/rooms/V2_ROOM/ws') {
+          const headers = new Headers(init?.headers);
+          env.calls.push({ url: urlStr, method: init?.method ?? 'GET', headers, bodyText: null });
+          return sentinelWsResponse;
+        }
+        return baseFetcher(input, init);
+      },
+    });
+
+    const v1WsAttempt = await router.fetch(
+      new Request('https://edge.test/api/v2/rooms/V1_ONLY/ws', {
+        headers: {
+          Upgrade: 'websocket',
+          Connection: 'Upgrade',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+      }),
+    );
+    assert.equal(v1WsAttempt.status, 409);
+
+    const v2WsAttempt = await router.fetch(
+      new Request('https://edge.test/api/v2/rooms/V2_ROOM/ws?seat=0', {
+        headers: {
+          Host: 'edge.test',
+          Upgrade: 'websocket',
+          Connection: 'Upgrade',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          Origin: 'https://edge.test',
+        },
+      }),
+    );
+    assert.strictEqual(v2WsAttempt, sentinelWsResponse);
+    const wsCall = env.calls.at(-1);
+    assert.ok(wsCall);
+    assert.equal(wsCall.url, 'https://v2.internal/api/v2/rooms/V2_ROOM/ws?seat=0');
+    assert.equal(wsCall.headers.get('upgrade'), 'websocket');
+    assert.equal(wsCall.headers.get('connection'), 'Upgrade');
+    assert.equal(wsCall.headers.get('sec-websocket-key'), 'dGhlIHNhbXBsZSBub25jZQ==');
+    assert.equal(wsCall.headers.get('host'), null);
   });
 });

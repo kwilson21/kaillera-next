@@ -56,6 +56,17 @@ function jsonResponse(payload: CutoverJsonPayload, status: number, extraHeaders?
   return new Response(JSON.stringify(payload), { status, headers });
 }
 
+function isWebSocketUpgrade(req: Request): boolean {
+  return req.headers.get('upgrade')?.toLowerCase() === 'websocket';
+}
+
+function sanitizeWebSocketHeaders(source: Headers): Headers {
+  const out = new Headers(source);
+  out.delete('host');
+  out.delete('content-length');
+  return out;
+}
+
 function sanitizeForwardHeaders(source: Headers): Headers {
   const out = new Headers(source);
   for (const name of HOP_BY_HOP_HEADERS) {
@@ -120,7 +131,7 @@ export function createCutoverRouter(opts: CutoverRouterOptions): CutoverRouter {
   }
 
   async function handleFlagUpdate(req: Request): Promise<Response> {
-    if (isAuthorizedAdmin && !isAuthorizedAdmin(req)) {
+    if (!isAuthorizedAdmin || !isAuthorizedAdmin(req)) {
       return jsonResponse({ error: 'Unauthorized' }, 401);
     }
     let rawText = '';
@@ -226,6 +237,13 @@ export function createCutoverRouter(opts: CutoverRouterOptions): CutoverRouter {
       const roomId = roomMatch?.[1];
       if (roomId && (roomAffinity.get(roomId) === 'v1' || v1State.hasRoom(roomId))) {
         return jsonResponse({ error: 'Room belongs to v1 engine' }, 409);
+      }
+      if (isWebSocketUpgrade(req)) {
+        const wsHeaders = sanitizeWebSocketHeaders(req.headers);
+        return fetcher(`${v2Base}${pathname}${search}`, {
+          method: req.method,
+          headers: wsHeaders,
+        });
       }
       const bodyBytes = req.method !== 'GET' && req.method !== 'HEAD' ? await req.arrayBuffer() : undefined;
       const proxied = await forwardRequest(v2Base, pathname, search, req.method, req.headers, bodyBytes);

@@ -217,7 +217,7 @@ function startV2Server(harness, nowFn) {
 }
 
 function startCutoverRouter({ v1Url, v2Url, v1State, nowFn }) {
-  const router = createCutoverRouter({ v1Url, v2Url, v1State, nowMs: nowFn });
+  const router = createCutoverRouter({ v1Url, v2Url, v1State, nowMs: nowFn, isAuthorizedAdmin: () => true });
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const body = req.method !== 'GET' && req.method !== 'HEAD' ? await readBody(req) : undefined;
