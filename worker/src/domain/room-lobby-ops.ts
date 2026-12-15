@@ -98,7 +98,11 @@ export function projectRoomView(room: RoomDomain, spectators: SpectatorView[]): 
     state: room.state,
   };
   if (room.attemptSlots !== null) view.attemptSlots = [...room.attemptSlots];
-  if (room.attemptContributorWithdrawn || room.seats.some((s) => s.pid !== null && s.trainingConsent === 'withdrawn')) {
+  if (
+    room.attemptContributorWithdrawn ||
+    room.seats.some((s) => s.pid !== null && s.trainingConsent === 'withdrawn') ||
+    Array.from(room.attemptContributors.values()).some((c) => c === 'withdrawn')
+  ) {
     view.anyContributorWithdrawn = true;
   }
   return view;
@@ -139,8 +143,9 @@ export function setTrainingConsent(
   const prevLatched = room.attemptContributorWithdrawn;
   const changed = seat.trainingConsent !== consent;
   seat.trainingConsent = consent;
-  if (consent === 'withdrawn' && room.state === 'playing') {
-    room.attemptContributorWithdrawn = true;
+  if (room.attemptId > 0 && (room.state === 'playing' || room.attemptContributors.has(pid))) {
+    room.attemptContributors.set(pid, consent);
+    if (consent === 'withdrawn') room.attemptContributorWithdrawn = true;
   }
   if (changed || room.attemptContributorWithdrawn !== prevLatched) {
     bump(room, nowMs);

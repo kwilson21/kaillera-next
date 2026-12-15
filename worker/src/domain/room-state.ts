@@ -73,6 +73,7 @@ export class RoomDomain {
   sfuProvider: SfuProvider | null;
   attemptSlots: number[] | null = null;
   attemptContributorWithdrawn = false;
+  readonly attemptContributors = new Map<string, TrainingConsentStatus>();
   romSharingAllowed: boolean;
   startedAtMs: number | null = null;
   lastActivityMs: number;
@@ -155,6 +156,7 @@ export class RoomDomain {
 
     if (this.roomOwnerId === null) Object.assign(this, { roomOwnerId: pid, ownerDisconnectedAtMs: null });
     if (this.matchHostSlot === null) this.matchHostSlot = open.slot;
+    if (this.state === 'playing') this.attemptContributors.set(pid, open.trainingConsent ?? 'unknown');
     this.roomVersion += 1;
     return { ok: true, seat: open, reason: null };
   }
@@ -275,6 +277,9 @@ export class RoomDomain {
     this.startedAtMs = nowMs;
     this.attemptSlots = occupied.map((s) => s.slot);
     this.matchHostSlot = occupied[0]!.slot;
+    this.attemptContributors.clear();
+    for (const s of occupied) if (s.pid) this.attemptContributors.set(s.pid, s.trainingConsent ?? 'unknown');
+    this.attemptContributorWithdrawn = occupied.some((s) => s.trainingConsent === 'withdrawn');
     this.resetAttemptTracking(nowMs);
     return { ok: true, attemptId: this.attemptId, reason: null };
   }
@@ -323,8 +328,6 @@ export class RoomDomain {
     this.activeSeals.clear();
     this.resultVotes.clear();
     this.resultConflictLocked = false;
-    this.attemptContributorWithdrawn =
-      this.state === 'playing' && this.seats.some((s) => s.pid !== null && s.trainingConsent === 'withdrawn');
     for (const s of this.seats) s.sealedAtFrame = null;
     this.lastActivityMs = nowMs;
     this.roomVersion += 1;

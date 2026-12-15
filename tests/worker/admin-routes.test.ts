@@ -325,4 +325,43 @@ describe('Admin D1/R2 HTTP routes (Stage 9 Batch 2C)', () => {
       env.sqlite.close();
     }
   });
+
+  it('omits 30d created_at cutoff for /krec-artifacts when match_id is specified without days, and honors explicit days', async () => {
+    const env = setupAdminApp();
+    try {
+      const oldCreated = new Date((NOW_SEC - 120 * 86_400) * 1000).toISOString();
+      const futureExp = new Date((NOW_SEC + 60 * 86_400) * 1000).toISOString();
+      env.sqlite
+        .prepare(
+          `INSERT INTO krec_artifacts (
+             artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
+             core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at
+           ) VALUES (?, ?, 1, 'diagnostics', ?, NULL, ?, ?, 256, 1, 1, ?, ?)`,
+        )
+        .run(
+          'art-120d',
+          'm-120d',
+          'diagnostics/m-120d/1/krec.gz',
+          'a'.repeat(64),
+          'a'.repeat(64),
+          oldCreated,
+          futureExp,
+        );
+
+      const KrecPageSchema = z.object({ total: z.number(), entries: z.array(z.object({ artifact_id: z.string() })) });
+      const defaultRes = await env.req('/admin/api/krec-artifacts?match_id=m-120d');
+      assert.equal(defaultRes.status, 200);
+      const defaultJson = KrecPageSchema.parse(await defaultRes.json());
+      assert.equal(defaultJson.total, 1);
+      assert.equal(defaultJson.entries[0]?.artifact_id, 'art-120d');
+
+      const cappedRes = await env.req('/admin/api/krec-artifacts?match_id=m-120d&days=30');
+      assert.equal(cappedRes.status, 200);
+      const cappedJson = KrecPageSchema.parse(await cappedRes.json());
+      assert.equal(cappedJson.total, 0);
+      assert.equal(cappedJson.entries.length, 0);
+    } finally {
+      env.sqlite.close();
+    }
+  });
 });

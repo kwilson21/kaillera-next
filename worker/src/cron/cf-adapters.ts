@@ -54,6 +54,9 @@ export interface D1PreparedStatementLike {
 
 export interface D1DatabaseLike {
   prepare(query: string): D1PreparedStatementLike;
+  batch?(
+    statements: ReadonlyArray<D1PreparedStatementLike>,
+  ): Promise<ReadonlyArray<{ readonly results: readonly SqlRow[] }>>;
 }
 
 export interface CloudflareCronEnvLike {
@@ -200,28 +203,57 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
             if (list) list.push(objectKey);
             else grouped.set(matchId, [objectKey]);
           }
+          const appendMatchShots = async (matchId: string, objectKeys: string[]): Promise<void> => {
+            try {
+              const shots = await db
+                .prepare('SELECT blob_key FROM screenshots WHERE match_id = ? AND blob_key IS NOT NULL')
+                .bind(matchId)
+                .all();
+              for (const shot of shots.results) {
+                const blobKey = asNonEmptyString(shot['blob_key']);
+                if (blobKey) objectKeys.push(blobKey);
+              }
+            } catch {
+              // Legacy screenshots table may be absent on v2-only unadopted DBs.
+            }
+          };
           const batches: ExpiredMatchBatch[] = [];
           for (const [matchId, objectKeys] of grouped.entries()) {
             const remRes = await db
               .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at > ?')
               .bind(matchId, nowIso)
               .all();
-            const remaining = Number(remRes.results[0]?.['cnt'] ?? 0);
-            if (remaining === 0) {
-              try {
-                const shots = await db
-                  .prepare('SELECT blob_key FROM screenshots WHERE match_id = ? AND blob_key IS NOT NULL')
-                  .bind(matchId)
-                  .all();
-                for (const shot of shots.results) {
-                  const blobKey = asNonEmptyString(shot['blob_key']);
-                  if (blobKey) objectKeys.push(blobKey);
-                }
-              } catch {
-                // Legacy screenshots table may be absent on v2-only unadopted DBs.
-              }
-            }
+            if (Number(remRes.results[0]?.['cnt'] ?? 0) === 0) await appendMatchShots(matchId, objectKeys);
             batches.push({ matchId, objectKeys });
+          }
+          const nowSql = nowIso.replace('T', ' ').slice(0, 19);
+          try {
+            const retRes = await db
+              .prepare(
+                `SELECT match_id FROM match_retention
+                 WHERE deleting_at IS NOT NULL
+                    OR (
+                      (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                      OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                      OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
+                    )`,
+              )
+              .bind(nowSql, nowSql, nowSql)
+              .all();
+            for (const row of retRes.results) {
+              const matchId = asNonEmptyString(row['match_id']);
+              if (!matchId || grouped.has(matchId)) continue;
+              const remKrec = await db
+                .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ?')
+                .bind(matchId)
+                .all();
+              if (Number(remKrec.results[0]?.['cnt'] ?? 0) > 0) continue;
+              const shotKeys: string[] = [];
+              await appendMatchShots(matchId, shotKeys);
+              batches.push({ matchId, objectKeys: shotKeys });
+            }
+          } catch (err) {
+            if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
           }
           return batches;
         },
@@ -282,6 +314,45 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           return keys;
         },
         retentionStorage: {
+          async claimMatchForDeletion(matchId: string): Promise<boolean> {
+            if (!db) throw new Error('D1 binding DB is not configured');
+            const nowIso = new Date(nowMs).toISOString();
+            const nowSql = nowIso.replace('T', ' ').slice(0, 19);
+            const krecExpRes = await db
+              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
+              .bind(matchId, nowIso)
+              .all();
+            const hasExpiredKrec = Number(krecExpRes.results[0]?.['cnt'] ?? 0) > 0;
+            let claimedRetention = false;
+            try {
+              await db
+                .prepare(
+                  `UPDATE match_retention
+                   SET deleting_at = COALESCE(deleting_at, ?)
+                   WHERE match_id = ?
+                     AND (
+                       deleting_at IS NOT NULL
+                       OR (
+                         (tier != 'flagged' AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                         OR (tier = 'flagged' AND resolved_at IS NOT NULL AND datetime(last_touched_at) <= datetime(?, '-7 days'))
+                         OR (tier = 'flagged' AND datetime(last_touched_at) <= datetime(?, '-180 days'))
+                       )
+                     )`,
+                )
+                .bind(nowSql, matchId, nowSql, nowSql, nowSql)
+                .run();
+              const chkRes = await db
+                .prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?')
+                .bind(matchId)
+                .all();
+              if (chkRes.results.length === 0) claimedRetention = hasExpiredKrec;
+              else claimedRetention = asNonEmptyString(chkRes.results[0]?.['deleting_at']) !== null;
+            } catch (err) {
+              if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
+              claimedRetention = hasExpiredKrec;
+            }
+            return hasExpiredKrec || claimedRetention;
+          },
           async deleteR2Object(key: string): Promise<void> {
             if (!bucket) throw new Error('R2 binding KREC_BUCKET is not configured');
             if (!isAllowedKrecR2Key(key)) throw new Error(`Rejected unsafe KREC R2 key: ${key}`);
@@ -304,6 +375,11 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           async deleteD1MatchRows(matchId: string): Promise<void> {
             if (!db) throw new Error('D1 binding DB is not configured');
             const nowIso = new Date(nowMs).toISOString();
+            const expRes = await db
+              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
+              .bind(matchId, nowIso)
+              .all();
+            const hadExpiredKrec = Number(expRes.results[0]?.['cnt'] ?? 0) > 0;
             await db
               .prepare('DELETE FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
               .bind(matchId, nowIso)
@@ -313,17 +389,33 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
               .bind(matchId)
               .all();
             if (Number(remRes.results[0]?.['cnt'] ?? 0) > 0) return;
+            if (!hadExpiredKrec) {
+              try {
+                const retCheck = await db
+                  .prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?')
+                  .bind(matchId)
+                  .all();
+                if (retCheck.results.length > 0 && asNonEmptyString(retCheck.results[0]?.['deleting_at']) === null) {
+                  return;
+                }
+              } catch (err) {
+                if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
+              }
+            }
             for (const sql of [
               'DELETE FROM screenshots WHERE match_id = ?',
-              'DELETE FROM session_logs WHERE match_id = ?',
+              'DELETE FROM desync_events WHERE match_id = ?',
               'DELETE FROM session_log_chunks WHERE match_id = ?',
+              'DELETE FROM session_log_evictions WHERE match_id = ?',
+              'DELETE FROM session_logs WHERE match_id = ?',
               'DELETE FROM match_metrics WHERE match_id = ?',
+              "DELETE FROM client_events WHERE json_valid(meta) AND json_extract(meta, '$.match_id') = ?",
               'DELETE FROM match_retention WHERE match_id = ?',
             ]) {
               try {
                 await db.prepare(sql).bind(matchId).run();
-              } catch {
-                // Legacy observability tables may be absent on v2-only unadopted DBs.
+              } catch (err) {
+                if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
               }
             }
           },

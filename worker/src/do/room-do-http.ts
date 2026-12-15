@@ -185,6 +185,16 @@ export function evaluateUploadScope(room: RoomDomain, check: UploadScopeCheck): 
   if (seat.seatGeneration !== check.seatGeneration) {
     return { ok: false, reason: 'Seat has been reassigned' };
   }
+  const activeSeats = room.seats.filter((s) => s.pid !== null);
+  const contribStates = Array.from(room.attemptContributors.values());
+  const allAttemptConsented =
+    activeSeats.length > 0 &&
+    activeSeats.every((s) => s.trainingConsent === 'consented') &&
+    contribStates.every((c) => c === 'consented');
+  const anyContributorWithdrawn =
+    room.attemptContributorWithdrawn ||
+    activeSeats.some((s) => s.trainingConsent === 'withdrawn') ||
+    contribStates.some((c) => c === 'withdrawn');
   return {
     ok: true,
     reason: null,
@@ -194,6 +204,8 @@ export function evaluateUploadScope(room: RoomDomain, check: UploadScopeCheck): 
     romSha256: room.romSha256,
     sessionSaveHash: room.sessionSaveHash,
     captureAllowed: room.captureAllowed,
+    allAttemptConsented,
+    anyContributorWithdrawn,
   };
 }
 

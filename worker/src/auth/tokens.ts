@@ -41,6 +41,8 @@ const UploadClaimsSchema = z
     matchId: z.string().min(1).max(128),
     attemptId: z.number().int().min(0),
     slot: z.number().int().min(0).max(3),
+    pid: z.string().min(1).max(64).optional(),
+    seatGeneration: z.number().int().min(1).optional(),
     artifactKind: z.enum([
       'session-log',
       'screenshot',

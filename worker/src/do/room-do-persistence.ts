@@ -46,6 +46,26 @@ function tableExists(sql: PortableSqlStorage, tableName: string): boolean {
   return rows.length > 0;
 }
 
+function parseAttemptContributors(raw: SqlValue | undefined): Map<string, TrainingConsentStatus> {
+  const out = new Map<string, TrainingConsentStatus>();
+  if (typeof raw !== 'string') return out;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return out;
+    for (const [pid, v] of Object.entries(parsed)) {
+      if (v === 'unknown' || v === 'consented' || v === 'declined' || v === 'withdrawn') out.set(pid, v);
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+function tableHasColumn(sql: PortableSqlStorage, tableName: string, columnName: string): boolean {
+  const cols = sql.exec(`PRAGMA table_info(${tableName})`).toArray();
+  return cols.some((r) => r['name'] === columnName);
+}
+
 function parseSeatConsents(raw: SqlValue | undefined): Array<TrainingConsentStatus | undefined> {
   if (typeof raw !== 'string') return [];
   try {
@@ -204,17 +224,23 @@ export function persistRoomState(
     `CREATE TABLE IF NOT EXISTS room_consent_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       attempt_contributor_withdrawn INTEGER NOT NULL DEFAULT 0,
-      seat_consents_json TEXT NOT NULL DEFAULT '[]'
+      seat_consents_json TEXT NOT NULL DEFAULT '[]',
+      attempt_contributors_json TEXT NOT NULL DEFAULT '{}'
     )`,
   );
+  if (!tableHasColumn(sql, 'room_consent_meta', 'attempt_contributors_json')) {
+    sql.exec(`ALTER TABLE room_consent_meta ADD COLUMN attempt_contributors_json TEXT NOT NULL DEFAULT '{}'`);
+  }
   sql.exec(
-    `INSERT INTO room_consent_meta (id, attempt_contributor_withdrawn, seat_consents_json)
-     VALUES (1, ?, ?)
+    `INSERT INTO room_consent_meta (id, attempt_contributor_withdrawn, seat_consents_json, attempt_contributors_json)
+     VALUES (1, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        attempt_contributor_withdrawn = excluded.attempt_contributor_withdrawn,
-       seat_consents_json = excluded.seat_consents_json`,
+       seat_consents_json = excluded.seat_consents_json,
+       attempt_contributors_json = excluded.attempt_contributors_json`,
     room.attemptContributorWithdrawn ? 1 : 0,
     JSON.stringify(room.seats.map((s) => s.trainingConsent ?? null)),
+    JSON.stringify(Object.fromEntries(room.attemptContributors)),
   );
 }
 
@@ -388,9 +414,11 @@ export function loadPersistedRoomState(
   }
 
   if (tableExists(sql, 'room_consent_meta')) {
-    const consentRows = sql
-      .exec(`SELECT attempt_contributor_withdrawn, seat_consents_json FROM room_consent_meta WHERE id = 1`)
-      .toArray();
+    const hasContrib = tableHasColumn(sql, 'room_consent_meta', 'attempt_contributors_json');
+    const consentCols = hasContrib
+      ? 'attempt_contributor_withdrawn, seat_consents_json, attempt_contributors_json'
+      : 'attempt_contributor_withdrawn, seat_consents_json';
+    const consentRows = sql.exec(`SELECT ${consentCols} FROM room_consent_meta WHERE id = 1`).toArray();
     const cRow = consentRows[0];
     if (cRow) {
       domain.attemptContributorWithdrawn = asBool(cRow.attempt_contributor_withdrawn);
@@ -399,6 +427,11 @@ export function loadPersistedRoomState(
         const seat = domain.seats[i];
         const consent = seatConsents[i];
         if (seat && seat.pid !== null && consent !== undefined) seat.trainingConsent = consent;
+      }
+      if (hasContrib) {
+        for (const [pid, consent] of parseAttemptContributors(cRow.attempt_contributors_json)) {
+          domain.attemptContributors.set(pid, consent);
+        }
       }
     }
   }

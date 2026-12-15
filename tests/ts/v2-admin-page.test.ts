@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import * as io from '../../web/admin/admin-io.ts';
+import { loadAllKrecArtifacts } from '../../web/admin/admin-model.ts';
 import type * as m from '../../web/admin/admin-model.ts';
 import { serializeSessionForCopy } from '../../web/admin/admin-viewer.ts';
 import { mountAdminV2Dom } from '../../web/admin/index.ts';
@@ -526,5 +527,37 @@ describe('v2 /admin DOM controller & viewer', () => {
       assert.ok(src.split('\n').length <= 480, `${name} exceeds 480 LOC`);
       for (const bad of bads) assert.equal(src.includes(bad), false, `${name} must not contain ${bad}`);
     }
+  });
+
+  it('loadAllKrecArtifacts paginates across multiple pages until total entries are collected', async () => {
+    const mkEntry = (i: number) => ({
+      artifact_id: `art-${i}`,
+      match_id: 'M-PAGE',
+      attempt_id: i + 1,
+      lifecycle: 'shared' as const,
+      object_key: `shared/M-PAGE/${i + 1}/krec.gz`,
+      size_bytes: 512,
+      cold_boot: true,
+      all_players_consented: true,
+    });
+    const all = Array.from({ length: 205 }, (_, i) => mkEntry(i));
+    const urls: string[] = [];
+    const got = await loadAllKrecArtifacts('M-PAGE', async (url) => {
+      urls.push(url);
+      if (url === '/admin/api/krec-artifacts?match_id=M-PAGE') {
+        return { total: 205, entries: all.slice(0, 50) };
+      }
+      if (url === '/admin/api/krec-artifacts?match_id=M-PAGE&limit=200&offset=50') {
+        return { total: 205, entries: all.slice(50, 205) };
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    });
+    assert.equal(got.length, 205);
+    assert.equal(got[0]?.artifact_id, 'art-0');
+    assert.equal(got[204]?.artifact_id, 'art-204');
+    assert.deepEqual(urls, [
+      '/admin/api/krec-artifacts?match_id=M-PAGE',
+      '/admin/api/krec-artifacts?match_id=M-PAGE&limit=200&offset=50',
+    ]);
   });
 });
