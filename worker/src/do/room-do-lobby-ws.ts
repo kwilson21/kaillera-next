@@ -144,7 +144,14 @@ async function finalizePlayerJoin(ctx: LobbyWsContext, pid: string, seat: SeatRe
   });
   const exp = Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec;
   const token = await issueReconnectToken(
-    { kind: 'reconnect', roomId: room.roomId, pid, seatGeneration, attemptId: room.attemptId, exp },
+    {
+      kind: 'reconnect',
+      roomId: room.roomId,
+      pid,
+      seatGeneration,
+      attemptId: room.state === 'playing' ? room.attemptId : 0,
+      exp,
+    },
     ctx.tokenSigningSecret,
   );
   await ctx.commitAndPublish(nowMs, false);
