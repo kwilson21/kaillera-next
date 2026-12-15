@@ -89,32 +89,30 @@ export function encodeBoundedTrainingGz(
   if (full.byteLength <= maxGzBytes) return full;
   const allSamples = rec.getArrivalSamples();
   const allRecords = rec.getRecords();
-  if (allSamples.length === 0) return full;
+  if (allSamples.length === 0) {
+    throw new Error(`Training .krec (${full.byteLength} B) exceeds keepalive cap (${maxGzBytes} B) without samples`);
+  }
 
-  let keepCount = Math.max(1, Math.floor(allSamples.length / 2));
-  let best: Uint8Array | null = null;
-  for (let step = 0; step < 8; step += 1) {
+  for (let keepCount = Math.max(1, Math.floor(allSamples.length / 2)); ;) {
     const tailSamples = allSamples.slice(-keepCount);
     const minFrame = tailSamples[0]?.frame ?? 0;
+    const maxFrame = tailSamples[tailSamples.length - 1]?.frame ?? minFrame;
     const sub = new KrecRecorder(header);
     for (const s of tailSamples) sub.recordArrivalSample(s);
     for (const r of allRecords) {
-      if (r.frame >= minFrame) sub.recordInput(r.frame, r.slot, r.input);
+      if (r.frame >= minFrame && r.frame <= maxFrame) sub.recordInput(r.frame, r.slot, r.input);
     }
     const gz = encodeCompressedKrec(sub, 6, header);
-    if (gz.byteLength <= maxGzBytes) {
-      best = gz;
-      break;
-    }
-    if (keepCount === 1) {
-      const tiny = new KrecRecorder(header);
-      tiny.recordArrivalSample(allSamples[allSamples.length - 1]!);
-      best = encodeCompressedKrec(tiny, 6, header);
-      break;
-    }
+    if (gz.byteLength <= maxGzBytes) return gz;
+    if (keepCount <= 1) break;
     keepCount = Math.max(1, Math.floor(keepCount / 2));
   }
-  return best ?? full;
+
+  const tiny = new KrecRecorder(header);
+  tiny.recordArrivalSample(allSamples[allSamples.length - 1]!);
+  const tinyGz = encodeCompressedKrec(tiny, 6, header);
+  if (tinyGz.byteLength <= maxGzBytes) return tinyGz;
+  throw new Error(`Bounded training .krec (${tinyGz.byteLength} B) still exceeds keepalive cap (${maxGzBytes} B)`);
 }
 
 export async function postSignedUpload(

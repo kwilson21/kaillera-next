@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, it } from 'node:test';
 import { gzipSync } from 'fflate';
@@ -7,10 +8,12 @@ import type { RoomView, TrainingConsentStatus } from '../../shared/protocol/room
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import { createKrecRuntime, fetchCoreBuildId } from '../../web/play/krec-runtime.ts';
+import { encodeBoundedTrainingGz } from '../../web/play/krec-upload-helpers.ts';
 import {
   decodeCompressedKrec,
   decodeKrec,
   DEFAULT_MAX_MARKERS,
+  encodeCompressedKrec,
   KrecRecorder,
   verifyKrecReplay,
 } from '../../web/play/krec-v2.ts';
@@ -949,5 +952,173 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
     assert.equal(krecPut.keepalive, true);
     assert.equal(krecPut.aborted, false);
     assert.ok(krecPut.size > 0 && krecPut.size <= 56 * 1024);
+  });
+
+  it('decodes TS .krec (combined mode + markers) in Python, splits >32 log chunks without drops, resends non-keepalive on pagehide, and caps bounded training uploads', async () => {
+    // 1. Cross-language TS -> Python parse_krec_v2 round-trip (empty markers + populated markers)
+    for (const withMarkers of [false, true]) {
+      const hdr: KrecHeader = {
+        schemaVersion: 2,
+        lifecycle: 'training',
+        matchId: 'cross-lang-krec-1',
+        attemptId: 1,
+        coreBuildId: CORE_BUILD_A,
+        romSha256: ROM_SHA,
+        sessionSaveHash: null,
+        delay: 2,
+        playerCount: 2,
+        coldBoot: true,
+        allPlayersConsented: true,
+        checkpointHashMode: 'combined',
+        createdAtIso: '2026-12-15T12:00:00Z',
+      };
+      const rec = new KrecRecorder(hdr);
+      rec.recordInput(0, 0, { buttons: 1, lx: 10, ly: -5, cx: 0, cy: 0 });
+      rec.recordInput(1, 1, { buttons: 2, lx: -10, ly: 5, cx: 0, cy: 0 });
+      rec.recordCheckpoint(1, 0x11112222, 0x33334444);
+      rec.recordArrivalSample({
+        slot: 1,
+        frame: 1,
+        input: [2, -10, 5, 0, 0],
+        receivedAtMs: 25,
+        emulatedFrameAtArrival: 1,
+      });
+      if (withMarkers) {
+        rec.recordMarker('rollback', 1, 'late-input');
+        rec.recordMarker('stall', 2);
+      }
+      const gz = encodeCompressedKrec(rec, 6);
+      const pySummaryRaw = execFileSync(
+        'python3',
+        [
+          '-c',
+          'import base64,json,sys; from tools.training.dataset import parse_krec_v2; d=parse_krec_v2(base64.b64decode(sys.stdin.read())); print(json.dumps({"records":len(d.records),"checkpoints":len(d.checkpoints),"arrivals":len(d.arrival_samples),"markers":list(d.markers),"mode":d.header.get("checkpointHashMode")}))',
+        ],
+        {
+          input: Buffer.from(gz).toString('base64'),
+          encoding: 'utf8',
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONPATH: '.' },
+        },
+      );
+      const PySummarySchema = z.object({
+        records: z.number(),
+        checkpoints: z.number(),
+        arrivals: z.number(),
+        markers: z.array(z.object({ kind: z.string(), frame: z.number(), detail: z.string().optional() })),
+        mode: z.string().optional(),
+      });
+      const parsedPy = PySummarySchema.parse(JSON.parse(pySummaryRaw));
+      assert.equal(parsedPy.records, 2);
+      assert.equal(parsedPy.checkpoints, 1);
+      assert.equal(parsedPy.arrivals, 1);
+      assert.equal(parsedPy.mode, 'combined');
+      assert.equal(parsedPy.markers.length, withMarkers ? 2 : 0);
+      if (withMarkers) assert.equal(parsedPy.markers[0]?.kind, 'rollback');
+    }
+
+    // 2. >32 alternating log/audit chunks split across batches without dropping earlier entries
+    const sentLogBatches: Array<{ chunks: Array<{ entries: string[] }> }> = [];
+    const ChunkBatchSchema = z.object({
+      chunks: z.array(z.object({ entries: z.array(z.string()) })),
+    });
+    const splitBatcher = createObservabilityBatcher({
+      roomId: 'R-CHUNKS',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-chunks',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url.endsWith('/session-logs') && typeof init?.body === 'string') {
+          sentLogBatches.push(ChunkBatchSchema.parse(JSON.parse(init.body)));
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => splitBatcher.dispose());
+    splitBatcher.setSessionContext({ matchId: 'M-CHUNKS', attemptId: 1, slot: 0, mode: 'rollback' });
+    for (let i = 0; i < 40; i += 1) {
+      splitBatcher.enqueueLog(`line-${i}`, i % 2 === 0 ? 'log' : 'audit');
+    }
+    await splitBatcher.flush();
+    assert.ok(sentLogBatches.length >= 2);
+    for (const batch of sentLogBatches) assert.ok(batch.chunks.length <= 32);
+    const deliveredLines = sentLogBatches.flatMap((b) => b.chunks.flatMap((c) => c.entries));
+    assert.equal(deliveredLines.length, 40);
+    assert.equal(deliveredLines[0], 'line-0');
+    assert.equal(deliveredLines[39], 'line-39');
+
+    // 3. In-flight non-keepalive /client-events POST IS resent over keepalive on pagehide
+    const evRequests: Array<{ keepalive: boolean | undefined; body: string }> = [];
+    const clientEvUnblockers: Array<() => void> = [];
+    const exitBatcher = createObservabilityBatcher({
+      roomId: 'R-EXIT-INFLIGHT',
+      flushIntervalMs: 0,
+      getReconnectToken: () => 'tok-exit',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body = typeof init?.body === 'string' ? init.body : '';
+        evRequests.push({ keepalive: init?.keepalive, body });
+        if (url.endsWith('/client-events') && init?.keepalive !== true) {
+          await new Promise<void>((res) => {
+            clientEvUnblockers.push(res);
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => exitBatcher.dispose());
+    exitBatcher.enqueueClientEvent({ type: 'critical-in-flight', matchId: 'M-EXIT' });
+    const pendingFlush = exitBatcher.flush();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(evRequests.length, 1);
+    assert.notEqual(evRequests[0]?.keepalive, true);
+    exitBatcher.flushOnPageHide();
+    assert.equal(
+      evRequests.some((r) => r.keepalive === true && r.body.includes('critical-in-flight')),
+      true,
+    );
+    for (const unlock of clientEvUnblockers) unlock();
+    await pendingFlush;
+
+    // 4. encodeBoundedTrainingGz enforces maxGzBytes strictly even when local records follow last remote sample
+    const trainHdr: KrecHeader = {
+      schemaVersion: 2,
+      lifecycle: 'training',
+      matchId: 'M-BOUND',
+      attemptId: 1,
+      coreBuildId: CORE_BUILD_A,
+      romSha256: ROM_SHA,
+      sessionSaveHash: null,
+      delay: 2,
+      playerCount: 2,
+      coldBoot: true,
+      allPlayersConsented: true,
+      createdAtIso: '2026-12-15T12:00:00Z',
+    };
+    const bigRec = new KrecRecorder(trainHdr, { maxRecords: 4000 });
+    for (let f = 0; f < 40; f += 1) {
+      const lx = ((f * 17) % 120) - 60;
+      const ly = ((f * 29) % 120) - 60;
+      const buttons = (f * 131) & 0xffff;
+      bigRec.recordInput(f, 1, { buttons, lx, ly, cx: 0, cy: 0 });
+      bigRec.recordArrivalSample({
+        slot: 1,
+        frame: f,
+        input: [buttons, lx, ly, 0, 0],
+        receivedAtMs: f * 16,
+        emulatedFrameAtArrival: f,
+      });
+    }
+    for (let f = 40; f < 900; f += 1) {
+      bigRec.recordInput(f, 0, {
+        buttons: (f * 257) & 0xffff,
+        lx: ((f * 37) % 160) - 80,
+        ly: ((f * 53) % 160) - 80,
+        cx: ((f * 11) % 60) - 30,
+        cy: ((f * 19) % 60) - 30,
+      });
+    }
+    const capped = encodeBoundedTrainingGz(bigRec, trainHdr, 2048);
+    assert.ok(capped.byteLength <= 2048, `Expected <= 2048 bytes, got ${capped.byteLength}`);
+    assert.throws(() => encodeBoundedTrainingGz(bigRec, trainHdr, 64), /exceeds keepalive cap/);
   });
 });

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -147,3 +148,37 @@ def validate_training_chunk_manifest(payload: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     _validate_node(payload, load_schema(TRAINING_MANIFEST_SCHEMA_PATH), "trainingChunkManifest", errors)
     return errors
+
+
+_ALLOWED_MARKER_KEYS = frozenset({"kind", "frame", "detail"})
+_ALLOWED_MARKER_KINDS = frozenset({"rollback", "stall", "resync"})
+
+
+def validate_krec_markers(raw_markers: Any) -> tuple[dict[str, Any], ...]:
+    """Validate `.krec` v2 trailing marker records against `KrecMarkerSchema.strict()`."""
+    if not isinstance(raw_markers, list):
+        raise ValueError("markers must be a JSON list")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_markers):
+        if not isinstance(item, dict) or not set(item.keys()).issubset(_ALLOWED_MARKER_KEYS):
+            raise ValueError(f"Invalid .krec marker keys at index {idx}")
+        kind, frame = item.get("kind"), item.get("frame")
+        if kind not in _ALLOWED_MARKER_KINDS or not _is_json_integer(frame) or frame < 0 or frame > 0xFFFFFFFF:
+            raise ValueError(f"Invalid .krec marker fields at index {idx}")
+        if "detail" in item and (not isinstance(item["detail"], str) or len(item["detail"]) > 128):
+            raise ValueError(f"Invalid .krec marker detail at index {idx}")
+        out.append(item)
+    return tuple(out)
+
+
+def parse_krec_markers_section(data: bytes, off: int) -> tuple[dict[str, Any], ...]:
+    """Decode optional trailing marker section after `.krec` v2 arrival samples."""
+    if off >= len(data):
+        return ()
+    if off + 4 > len(data):
+        raise ValueError("Truncated .krec v2 marker length")
+    (marker_len,) = struct.unpack_from("<I", data, off)
+    off += 4
+    if off + marker_len != len(data):
+        raise ValueError("Truncated or trailing bytes in .krec v2 markers")
+    return validate_krec_markers(json.loads(data[off : off + marker_len].decode("utf-8")))

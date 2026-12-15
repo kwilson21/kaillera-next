@@ -181,14 +181,7 @@ export const defaultSendBeacon = (): ((url: string, data: Blob) => boolean) | un
     ? navigator.sendBeacon.bind(navigator)
     : undefined;
 
-export function buildSessionLogsPayload(
-  roomId: string,
-  ctx: SessionLogContext,
-  logEpoch: string,
-  auditEpoch: string,
-  items: readonly QueuedLog[],
-  endedBy?: string,
-): SessionLogsPayload {
+export function groupLogChunks(items: readonly QueuedLog[]): LogChunkPayload[] {
   const chunks: LogChunkPayload[] = [];
   for (const item of items) {
     const last = chunks[chunks.length - 1];
@@ -199,6 +192,18 @@ export function buildSessionLogsPayload(
       chunks.push({ kind: item.kind, firstSeq: item.seq, lastSeq: item.seq, entries: [item.entry] });
     }
   }
+  return chunks;
+}
+
+export function buildSessionLogsPayload(
+  roomId: string,
+  ctx: SessionLogContext,
+  logEpoch: string,
+  auditEpoch: string,
+  items: readonly QueuedLog[],
+  endedBy?: string,
+): SessionLogsPayload {
+  const chunks = groupLogChunks(items);
   const payload: SessionLogsPayload = {
     roomId,
     matchId: ctx.matchId,
@@ -213,6 +218,6 @@ export function buildSessionLogsPayload(
   if (resolvedEnd) payload.endedBy = resolvedEnd;
   if (ctx.summary !== undefined) payload.summary = ctx.summary;
   if (ctx.context !== undefined) payload.context = ctx.context;
-  if (chunks.length > 0) payload.chunks = chunks.slice(-32);
+  if (chunks.length > 0) payload.chunks = chunks;
   return payload;
 }

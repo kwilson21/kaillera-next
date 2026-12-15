@@ -2,6 +2,7 @@ import {
   buildSessionLogsPayload,
   cleanEndedBy,
   defaultSendBeacon,
+  groupLogChunks,
   makeTimeoutSignal,
   MAX_CLIENT_EVENTS_PER_BATCH,
   MAX_DESYNC_QUEUE,
@@ -35,7 +36,7 @@ export * from './observability-batcher-types.ts';
  * - 5 s periodic flush with `AbortSignal.timeout(8_000)`
  * - Immediate flush on desync, match-end, and `pagehide`
  * - Chunked normal HTTP POSTs without `keepalive` to avoid 64 KiB cap rejections on backlogs
- * - Bounded `<= 60 KiB` `pagehide` `keepalive` + `sendBeacon(url, Blob)` fallback skipping in-flight items
+ * - Bounded `<= 60 KiB` `pagehide` `keepalive` + `sendBeacon(url, Blob)` exit flush that resends queued items
  */
 export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): ObservabilityBatcherHandle {
   const encoder = new TextEncoder();
@@ -54,13 +55,9 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
 
   let sessionCtx: SessionLogContext | null = null;
   let pendingMetrics: MatchMetricsInput | null = null;
-  let inFlightMetrics: MatchMetricsInput | null = null;
   const logQueue: QueuedLog[] = [];
   const eventQueue: ClientEventInput[] = [];
   const desyncQueue: DesyncEventInput[] = [];
-  const inFlightDesyncs = new Set<DesyncEventInput>();
-  const inFlightEvents = new Set<ClientEventInput>();
-  const inFlightLogs = new Set<QueuedLog>();
 
   const normUserAgent = opts.userAgent ? opts.userAgent.slice(0, 256) : undefined;
   const removeSent = <T>(queue: T[], sent: readonly T[]): void => {
@@ -99,8 +96,12 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       if (item.logEpoch !== head.logEpoch || item.auditEpoch !== head.auditEpoch) break;
       batch.push(item);
       if (batch.length > 1) {
+        if (groupLogChunks(batch).length > 32) {
+          batch.pop();
+          break;
+        }
         const probe = buildSessionLogsPayload(opts.roomId, headCtx, head.logEpoch, head.auditEpoch, batch);
-        if (byteLen(JSON.stringify(probe)) > maxBytes || (probe.chunks?.length ?? 0) > 32) {
+        if (byteLen(JSON.stringify(probe)) > maxBytes) {
           batch.pop();
           break;
         }
@@ -124,29 +125,17 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       const body: MatchMetricsPayload = endTag
         ? { roomId: opts.roomId, ...mRest, endedBy: endTag }
         : { roomId: opts.roomId, ...mRest };
-      inFlightMetrics = snap;
-      try {
-        if (await postWithAuth('/api/v2/observability/match-metrics', token, body)) {
-          if (pendingMetrics === snap) pendingMetrics = null;
-          sent += 1;
-          bytesUsed += byteLen(JSON.stringify(body));
-        }
-      } finally {
-        if (inFlightMetrics === snap) inFlightMetrics = null;
+      if (await postWithAuth('/api/v2/observability/match-metrics', token, body)) {
+        if (pendingMetrics === snap) pendingMetrics = null;
+        sent += 1;
+        bytesUsed += byteLen(JSON.stringify(body));
       }
     }
 
     while (desyncQueue.length > 0 && !disposed) {
       const item = desyncQueue[0]!;
       const body: DesyncEventPayload = { roomId: opts.roomId, ...item };
-      inFlightDesyncs.add(item);
-      let ok = false;
-      try {
-        ok = await postWithAuth('/api/v2/observability/desync-events', token, body);
-      } finally {
-        inFlightDesyncs.delete(item);
-      }
-      if (!ok) break;
+      if (!(await postWithAuth('/api/v2/observability/desync-events', token, body))) break;
       removeSent(desyncQueue, [item]);
       sent += 1;
       bytesUsed += byteLen(JSON.stringify(body));
@@ -156,14 +145,7 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       const batch = eventQueue.slice(0, MAX_CLIENT_EVENTS_PER_BATCH);
       const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
       if (normUserAgent) body.userAgent = normUserAgent;
-      for (const ev of batch) inFlightEvents.add(ev);
-      let ok = false;
-      try {
-        ok = await postWithAuth('/api/v2/observability/client-events', token, body);
-      } finally {
-        for (const ev of batch) inFlightEvents.delete(ev);
-      }
-      if (!ok) break;
+      if (!(await postWithAuth('/api/v2/observability/client-events', token, body))) break;
       removeSent(eventQueue, batch);
       sent += 1;
       bytesUsed += byteLen(JSON.stringify(body));
@@ -185,14 +167,7 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         batch,
         isCurrent ? endedBy : undefined,
       );
-      for (const item of batch) inFlightLogs.add(item);
-      let ok = false;
-      try {
-        ok = await postWithAuth('/api/v2/observability/session-logs', token, body);
-      } finally {
-        for (const item of batch) inFlightLogs.delete(item);
-      }
-      if (!ok) break;
+      if (!(await postWithAuth('/api/v2/observability/session-logs', token, body))) break;
       if (isCurrent && cleanEndedBy(endedBy)) sentEndedByForCurrent = true;
       removeSent(logQueue, batch);
       sent += 1;
@@ -286,7 +261,9 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
       return true;
     };
 
-    if (pendingMetrics && !(pendingMetrics === inFlightMetrics && cleanEndedBy(inFlightMetrics.endedBy))) {
+    // Async postWithAuth omits keepalive so browsers abort in-flight requests on unload;
+    // flushOnPageHide resends queued items over the bounded keepalive/sendBeacon exit path.
+    if (pendingMetrics) {
       const snap = pendingMetrics;
       const { endedBy: mEnd, ...mRest } = snap;
       const metricsBody: MatchMetricsPayload = {
@@ -298,13 +275,12 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         pendingMetrics = null;
       }
     }
-    for (const item of desyncQueue.filter((d) => !inFlightDesyncs.has(d))) {
+    for (const item of [...desyncQueue]) {
       if (!take('/api/v2/observability/desync-events', { roomId: opts.roomId, ...item })) break;
       removeSent(desyncQueue, [item]);
     }
-    const pendingEvents = eventQueue.filter((e) => !inFlightEvents.has(e));
-    if (pendingEvents.length > 0 && remaining > 128) {
-      for (let batch = pendingEvents.slice(-MAX_CLIENT_EVENTS_PER_BATCH); batch.length > 0;) {
+    if (eventQueue.length > 0 && remaining > 128) {
+      for (let batch = eventQueue.slice(-MAX_CLIENT_EVENTS_PER_BATCH); batch.length > 0;) {
         const body: ClientEventsPayload = { roomId: opts.roomId, events: batch };
         if (normUserAgent) body.userAgent = normUserAgent;
         if (take('/api/v2/observability/client-events', body)) {
@@ -315,16 +291,16 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
         batch = batch.slice(Math.ceil(batch.length / 2));
       }
     }
-    const pendingLogs = logQueue.filter((l) => !inFlightLogs.has(l) && (l.ctx ?? sessionCtx) !== null);
-    if (pendingLogs.length > 0 && remaining > 256) {
-      const firstCtx = pendingLogs[0]!.ctx ?? sessionCtx!;
-      const groupLogs = pendingLogs
+    const eligibleLogs = logQueue.filter((l) => (l.ctx ?? sessionCtx) !== null);
+    if (eligibleLogs.length > 0 && remaining > 256) {
+      const firstCtx = eligibleLogs[0]!.ctx ?? sessionCtx!;
+      const groupLogs = eligibleLogs
         .filter(
           (l) =>
             (l.ctx ?? sessionCtx)?.matchId === firstCtx.matchId &&
             (l.ctx ?? sessionCtx)?.attemptId === firstCtx.attemptId &&
-            l.logEpoch === pendingLogs[0]!.logEpoch &&
-            l.auditEpoch === pendingLogs[0]!.auditEpoch,
+            l.logEpoch === eligibleLogs[0]!.logEpoch &&
+            l.auditEpoch === eligibleLogs[0]!.auditEpoch,
         )
         .slice(-100);
       for (let slice = groupLogs; slice.length > 0;) {
@@ -336,7 +312,7 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
           slice,
           'pagehide',
         );
-        if (take('/api/v2/observability/session-logs', body)) {
+        if ((body.chunks?.length ?? 0) <= 32 && take('/api/v2/observability/session-logs', body)) {
           removeSent(logQueue, slice);
           break;
         }

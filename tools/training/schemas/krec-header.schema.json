@@ -55,6 +55,10 @@
     "allPlayersConsented": {
       "type": "boolean"
     },
+    "checkpointHashMode": {
+      "type": "string",
+      "enum": ["split", "combined"]
+    },
     "createdAtIso": {
       "type": "string",
       "format": "date-time",

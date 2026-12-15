@@ -357,6 +357,29 @@ int main(void) {
             )
             self.assertTrue(ok, msg=f"Promotion gate failed: {reasons}")
 
+    def test_krec_v2_parses_optional_trailing_marker_section(self) -> None:
+        hdr = _make_krec_header(lifecycle="training")
+        hdr["checkpointHashMode"] = "combined"
+        recs = [KrecFrameRecord(0, 0, N64Input(1, 5, -5, 0, 0))]
+        cps = [KrecHashCheckpoint(0, 0x11111111, 0x22222222)]
+        arrivals = [TrainingArrivalSample(1, 0, N64Input(1, 5, -5, 0, 0), 10, 0)]
+        base_raw = encode_krec_v2(hdr, recs, cps, arrivals, compress=False)
+
+        for markers_payload in ([], [{"kind": "rollback", "frame": 0, "detail": "late"}]):
+            m_bytes = json.dumps(markers_payload).encode("utf-8")
+            with_markers = base_raw + struct.pack("<I", len(m_bytes)) + m_bytes
+            decoded = parse_krec_v2(with_markers)
+            self.assertEqual(list(decoded.markers), markers_payload)
+            self.assertEqual(decoded.header.get("checkpointHashMode"), "combined")
+
+        bad_len = base_raw + struct.pack("<I", 10) + b"[]"
+        with self.assertRaises(ValueError):
+            parse_krec_v2(bad_len)
+
+        bad_kind = json.dumps([{"kind": "unknown", "frame": 1}]).encode("utf-8")
+        with self.assertRaises(ValueError):
+            parse_krec_v2(base_raw + struct.pack("<I", len(bad_kind)) + bad_kind)
+
 
 if __name__ == "__main__":
     unittest.main()
