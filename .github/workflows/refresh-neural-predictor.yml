@@ -34,7 +34,7 @@ jobs:
           PROD_KEY: ${{ secrets.PROD_KEY }}
           DATASET_DIR: ${{ vars.TRAINING_DATASET_DIR }}
         run: |
-          if [ -n "${DATASET_DIR:-}" ] && [ -d "${DATASET_DIR}" ] && [ -n "$(find "${DATASET_DIR}" -maxdepth 4 \( -name '*.krec' -o -name '*.krec.gz' \) -print -quit)" ]; then
+          if [ -n "${DATASET_DIR:-}" ] && [ -d "${DATASET_DIR}" ] && [ -n "$(find "${DATASET_DIR}" \( -name '*.krec' -o -name '*.krec.gz' \) -print -quit)" ]; then
             python3 -m tools.training.train_predictor --dataset-dir "${DATASET_DIR}" --output web/static/neural_predictor_model.json
           else
             echo "No consented .krec dataset directory configured; running v2 native trainer verification-only mode."
@@ -107,14 +107,15 @@ jobs:
           if [ "${JOB_STATUS}" != "success" ] || [ "${MODEL_CHANGED:-false}" != "true" ]; then
             git checkout -- web/static/neural_predictor_model.json || true
             FILES=(governance/job-health/refresh-neural-predictor.json)
+            BRANCH="chore/refresh-neural-predictor-health"
           else
             FILES=(web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json)
+            BRANCH="chore/refresh-neural-predictor"
           fi
           if [ -z "$(git status --porcelain -- "${FILES[@]}")" ]; then
             echo "No model or job-health changes to commit."
             exit 0
           fi
-          BRANCH="chore/refresh-neural-predictor"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
