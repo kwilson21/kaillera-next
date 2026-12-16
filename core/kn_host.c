@@ -80,6 +80,7 @@ typedef struct {
 static int kn_host_replay_depth = 0;
 static bool kn_host_fb_rdram_copy = false;
 static bool kn_host_early_video = false;
+static int kn_host_res_factor = 1;
 static bool kn_host_vars_dirty = false;
 static bool kn_host_game_loaded = false;
 static int s_rom_opened = 0;
@@ -349,7 +350,8 @@ static bool host_retro_env(unsigned cmd, void *data) {
     kn_hw_render_registered = true;
     return true;
   }
-  return kn_host_env_dispatch(cmd, data, kn_host_fb_rdram_copy, kn_host_early_video, &kn_host_vars_dirty);
+  return kn_host_env_dispatch(
+      cmd, data, kn_host_fb_rdram_copy, kn_host_early_video, kn_host_res_factor, &kn_host_vars_dirty);
 }
 
 static void host_retro_video_refresh(const void *d, unsigned w, unsigned h, size_t p) {
@@ -436,6 +438,12 @@ int kn_host_step_frame(int headless) {
   return host_step_frame(kn_host_get_default_vtbl()->ctx, headless != 0);
 }
 
+void kn_host_set_res_factor(int factor) {
+  int clamped = kn_host_clamp_res_factor(factor);
+  if (kn_host_res_factor != clamped) kn_host_vars_dirty = true;
+  kn_host_res_factor = clamped;
+}
+
 int kn_host_is_rom_opened(void) { return s_rom_opened; }
 
 uint32_t kn_host_get_video_frame_count(void) { return kn_host_video_frames; }
@@ -456,6 +464,7 @@ void kn_host_deinit(void) {
   kn_host_game_loaded = false;
   kn_host_initialized = false;
   s_rom_opened = 0;
+  kn_host_res_factor = 1;
   kn_host_vars_dirty = false;
   kn_host_env_reset_vars();
 }

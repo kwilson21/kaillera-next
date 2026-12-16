@@ -278,7 +278,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
   lastNativePause = null;
   activeCanvas = msg.canvas;
   try {
-    const loaded = await loadCore(msg.canvas, msg.romBuffer);
+    const loaded = await loadCore(msg.canvas, msg.romBuffer, msg.resFactor);
     core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
     if (stopRequested) return;
     loadedRomSha256 = msg.romSha256 ?? null;

@@ -18,7 +18,7 @@ export const REQUIRED_WASM_EXPORTS = `
   kn_host_rb_get_replay_frames kn_host_rb_get_frame kn_host_rb_rdram_hash
   kn_host_rb_cpu_hash kn_host_rb_sample_confirmed_hash kn_host_rb_export_snapshot
   kn_host_rb_install_snapshot kn_host_rb_install_resync_snapshot kn_host_set_early_video
-  kn_host_get_early_video_frames kn_host_read_session_save kn_host_write_session_save
+  kn_host_get_early_video_frames kn_host_set_res_factor kn_host_read_session_save kn_host_write_session_save
   kn_host_rb_destroy kn_get_rdram_ptr kn_get_rdram_size kn_set_controller_present_mask
   kn_host_cheat_reset kn_host_cheat_set memory
 `

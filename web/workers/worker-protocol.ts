@@ -31,6 +31,7 @@ export type WasmWorkerBootMessage = {
   readonly delayFrames: number;
   readonly mode: AttemptMode;
   readonly streamingHost?: boolean;
+  readonly resFactor?: 1 | 2 | 3 | 4;
   readonly neuralEnabled?: boolean;
   readonly neuralModelB64?: string;
 };

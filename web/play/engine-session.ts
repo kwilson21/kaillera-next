@@ -27,6 +27,7 @@ export interface EngineSessionOptions {
   readonly audioSab: SharedArrayBuffer;
   readonly soloRequested: boolean;
   readonly getLocalSlot: () => number | null;
+  readonly getResFactor?: ((streamingHost: boolean) => 1 | 2 | 3 | 4) | undefined;
   readonly getNeuralConfig?: () => { readonly enabled: boolean; readonly modelB64: string | null };
   /** Resolves the AudioContext sample rate; may reject (video/emulation continue at 48 kHz). */
   readonly ensureAudioStarted: () => Promise<number>;
@@ -367,6 +368,7 @@ export class EngineSession {
       activeSlotMask: plan.activeSlotMask,
       delayFrames: plan.delayFrames,
       mode: plan.mode,
+      resFactor: this.opts.getResFactor?.(Boolean(plan.streamingHost)) ?? 1,
     };
     const baseParams: CoreBootParams = plan.streamingHost ? { ...baseCore, streamingHost: true } : baseCore;
     const params: CoreBootParams = neural

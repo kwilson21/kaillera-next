@@ -19,6 +19,7 @@ import * as neuralWeights from './neural-weights.ts';
 import { mountResyncCoordinator } from './resync-coordinator.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 import { bindRomLoader } from './rom-loader.ts';
+import { mountDesktopResolutionControl } from './resolution-setting.ts';
 import { setShown } from './shell-binder.ts';
 import { bindStallRecoveryDom } from './stall-recovery.ts';
 
@@ -195,12 +196,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
+  const resControl = mountDesktopResolutionControl({ doc, storage: opts.storage, anchor: predictorSetting });
   const session = new EngineSession({
     host,
     inputSab,
     audioSab,
     soloRequested,
     getLocalSlot: () => controller.getLocalSlot(),
+    getResFactor: resControl.getEffectiveFactor,
     getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
     deferRestoreUntilReady: true,
@@ -208,8 +211,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onStreamingGuest: opts.onStreamingGuest,
     onSpectating: (attemptId: number) => {
       const [view, slot] = [controller.getLatestView(), controller.getLocalSlot()];
-      const inAtt =
-        view !== null && slot !== null && (view.attemptSlots?.includes(slot) ?? view.seats[slot]?.pid != null);
+      const inAtt = Boolean(
+        view && slot !== null && (view.attemptSlots?.includes(slot) ?? view.seats[slot]?.pid != null),
+      );
       if (opts.onStreamingGuest && (view?.mode === 'streaming' || !inAtt)) return;
       opts.onBootRejected?.(attemptId);
       showOverlay();
@@ -340,21 +344,24 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     );
   };
   const syncPredictorVisibility = (): void => {
-    const view = controller.getLatestView();
-    const localSlot = controller.getLocalSlot();
-    const isHost = isRoomHost(view, localSlot);
-    const effectiveMode = view ? (isHost ? hostModeToGameMode(modeSelect?.value, view.mode) : view.mode) : 'rollback';
-    setShown(predictorSetting, !soloRequested && localSlot !== null && effectiveMode === 'rollback');
+    const [view, localSlot] = [controller.getLatestView(), controller.getLocalSlot()];
+    const mode = view
+      ? isRoomHost(view, localSlot)
+        ? hostModeToGameMode(modeSelect?.value, view.mode)
+        : view.mode
+      : 'rollback';
+    setShown(predictorSetting, !soloRequested && localSlot !== null && mode === 'rollback');
   };
   syncDelayEffective();
   if (delayAuto) listen(delayAuto, 'change', syncDelayEffective);
   if (delaySelect) listen(delaySelect, 'change', syncDelayEffective);
   if (modeSelect) listen(modeSelect, 'change', () => (syncDelayEffective(), syncPredictorVisibility()));
-  if (optNeural)
+  if (optNeural) {
     listen(optNeural, 'change', () => {
       neuralWeights.saveNeuralPredictionEnabled((neuralEnabled = optNeural.checked), opts.storage);
       host.postSetNeuralEnabled(neuralEnabled);
     });
+  }
   void neuralWeights.fetchNeuralWeightsB64(opts.fetchImpl).then((b64) => {
     if (disposed || !b64) return;
     neuralModelB64 = b64;
@@ -400,14 +407,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     },
     onReturnToLobby: () => {
       [retryInFlight, resyncPaused] = [false, false];
-      void [
-        setNativePause(null),
-        audioRuntime.fadeIn?.(0),
-        stallRecovery.clear(),
-        session.abortAttempt(),
-        showOverlay(),
-      ];
-      opts.onReturnToLobby?.();
+      void [setNativePause(null), audioRuntime.fadeIn?.(0), stallRecovery.clear()];
+      void [session.abortAttempt(), showOverlay(), opts.onReturnToLobby?.()];
       const v = controller.getLatestView();
       if (v) setShown(hostControls, isRoomHost(v, controller.getLocalSlot()));
       onStatus('Returned to lobby.');
@@ -441,9 +442,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         const seatsKey = view.seats.map((s) => `${s.slot}:${s.connected ? s.seatGeneration : -1}`).join(',');
         const peersKey = (view.sfuPeers ?? []).map((p) => `${p.slot}:${p.sessionId}`).join(',');
         const peerKey = `${seatsKey}|${peersKey}`;
-        if (peerKey !== lastStreamPeerKey) {
-          lastStreamPeerKey = peerKey;
-          if (nativePause !== null) broadcastStreamingPause(nativePause);
+        if (peerKey !== lastStreamPeerKey && ((lastStreamPeerKey = peerKey), true) && nativePause !== null) {
+          broadcastStreamingPause(nativePause);
         }
       }
       const localSlot = controller.getLocalSlot();
@@ -490,7 +490,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     dispose(): void {
       void [(disposed = true), setNativePause(null)];
       for (const off of [unsubInputs, unsubControl, ...detach.splice(0)]) off();
-      for (const d of [stallRecovery, resync, sync, controls, romLoader, session, audioRuntime]) d?.dispose();
+      for (const d of [stallRecovery, resync, sync, controls, romLoader, session, audioRuntime, resControl])
+        d?.dispose();
     },
   };
 }
