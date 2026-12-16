@@ -100,7 +100,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   let solidPaleLogged = false;
   let pendingHashSample = false;
   let pendingHealthCheck = false;
-  let inFlightCapture = false;
+  let inFlightScreenshot = false;
+  let inFlightWorkerCapture: Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> | null = null;
   let captureGen = 0;
   let screenshotCanvas: HTMLCanvasElement | null = null;
   let screenshotCtx: CanvasRenderingContext2D | null = null;
@@ -136,7 +137,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     solidPaleLogged = false;
     pendingHealthCheck = false;
     lastScreenshotFrame = -1;
-    inFlightCapture = false;
+    inFlightScreenshot = false;
+    inFlightWorkerCapture = null;
     captureGen += 1;
   };
   const unsubPolicy = policy.onChange(dropCanvasCaches);
@@ -180,6 +182,25 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     }
   };
 
+  const requestWorkerCapture = (): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> => {
+    if (!opts.captureWorkerFrame) return Promise.resolve(null);
+    if (inFlightWorkerCapture) return inFlightWorkerCapture;
+    const token = ++captureGen;
+    let raw: Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
+    try {
+      raw = Promise.resolve(opts.captureWorkerFrame());
+    } catch {
+      raw = Promise.resolve(null);
+    }
+    const pending = raw
+      .catch(() => null)
+      .finally(() => {
+        if (captureGen === token) inFlightWorkerCapture = null;
+      });
+    inFlightWorkerCapture = pending;
+    return pending;
+  };
+
   const captureScreenshotAsync = async (
     reason: ScreenshotReason,
     forcedFrame?: number,
@@ -187,17 +208,17 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     if (disposed || !policy.allowed()) return null;
     if (!opts.captureWorkerFrame) return captureScreenshot(reason, forcedFrame);
     const frameHint = forcedFrame ?? getFrame();
-    if ((reason === 'periodic' && frameHint === lastScreenshotFrame) || inFlightCapture) return null;
+    if ((reason === 'periodic' && frameHint === lastScreenshotFrame) || inFlightScreenshot) return null;
     const startRevision = policy.revision;
-    const token = ++captureGen;
-    inFlightCapture = true;
+    inFlightScreenshot = true;
+    let activeGen = captureGen;
     let cap: { readonly frame: number; readonly bytes: Uint8Array } | null = null;
     try {
-      cap = await opts.captureWorkerFrame();
-    } catch {
-      return null;
+      const work = requestWorkerCapture();
+      activeGen = captureGen;
+      cap = await work;
     } finally {
-      if (captureGen === token) inFlightCapture = false;
+      if (captureGen === activeGen) inFlightScreenshot = false;
     }
     if (disposed || !policy.allowed() || policy.revision !== startRevision || !cap || cap.bytes.byteLength === 0) {
       return null;
@@ -238,12 +259,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
       }
     }
     if (!opts.captureWorkerFrame) return null;
-    try {
-      const cap = await opts.captureWorkerFrame();
-      return cap && cap.bytes.byteLength > 0 ? await decodeJpegCanvasHealth(cap.bytes) : null;
-    } catch {
-      return null;
-    }
+    const cap = await requestWorkerCapture();
+    return cap && cap.bytes.byteLength > 0 ? await decodeJpegCanvasHealth(cap.bytes) : null;
   };
 
   const readCanvasHash = (invokeAsyncSampler: boolean): number | Promise<number> => {

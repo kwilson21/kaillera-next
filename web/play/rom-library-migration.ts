@@ -118,17 +118,27 @@ export function resetLegacyMigrationState(): void {
   sessionMigrationPromise = null;
 }
 
+type OpenLegacyResult =
+  | { readonly status: 'open'; readonly db: MigrationDbLike }
+  | { readonly status: 'absent' }
+  | { readonly status: 'error' };
+
+type ReadLegacyResult =
+  | { readonly status: 'ok'; readonly items: Array<{ key: string | null; row: LegacyRomRecord }> }
+  | { readonly status: 'error' };
+
 async function openExistingLegacyDb(
   timeoutMs: number,
   runTimed: <T>(work: Promise<T>, fallback: T, ms: number) => Promise<T>,
-): Promise<MigrationDbLike | null> {
-  if (typeof indexedDB === 'undefined') return null;
+): Promise<OpenLegacyResult> {
+  if (typeof indexedDB === 'undefined') return { status: 'error' };
   if (typeof indexedDB.databases === 'function') {
-    const dbs = await runTimed(indexedDB.databases(), [], timeoutMs);
-    if (!dbs.some((d) => d.name === LEGACY_V1_ROM_DB_NAME)) return null;
+    const dbs = await runTimed(indexedDB.databases(), null, timeoutMs);
+    if (!dbs) return { status: 'error' };
+    if (!dbs.some((d) => d.name === LEGACY_V1_ROM_DB_NAME)) return { status: 'absent' };
   }
-  return runTimed(
-    new Promise<MigrationDbLike | null>((resolve) => {
+  return runTimed<OpenLegacyResult>(
+    new Promise<OpenLegacyResult>((resolve) => {
       let abortedNew = false;
       try {
         const req = indexedDB.open(LEGACY_V1_ROM_DB_NAME);
@@ -139,23 +149,23 @@ async function openExistingLegacyDb(
           } catch {
             /* ignore */
           }
-          resolve(null);
+          resolve({ status: 'absent' });
         };
         req.onsuccess = () => {
           const db = req.result;
           if (abortedNew || (db.objectStoreNames && !db.objectStoreNames.contains(LEGACY_STORE_NAME))) {
             db.close();
-            resolve(null);
+            resolve({ status: 'absent' });
             return;
           }
-          resolve(db);
+          resolve({ status: 'open', db });
         };
-        req.onerror = () => resolve(null);
+        req.onerror = () => resolve({ status: 'error' });
       } catch {
-        resolve(null);
+        resolve({ status: 'error' });
       }
     }),
-    null,
+    { status: 'error' },
     timeoutMs,
   );
 }
@@ -169,18 +179,18 @@ async function readLegacyEntries(
   legacyDb: MigrationDbLike,
   timeoutMs: number,
   runTimed: <T>(work: Promise<T>, fallback: T, ms: number) => Promise<T>,
-): Promise<Array<{ key: string | null; row: LegacyRomRecord }>> {
-  return runTimed(
-    new Promise((resolve) => {
+): Promise<ReadLegacyResult> {
+  return runTimed<ReadLegacyResult>(
+    new Promise<ReadLegacyResult>((resolve) => {
       const items: Array<{ key: string | null; row: LegacyRomRecord }> = [];
       try {
         const tx = legacyDb.transaction(LEGACY_STORE_NAME, 'readonly');
         const store = tx.objectStore(LEGACY_STORE_NAME);
         const cur = store.openCursor?.();
-        if (!cur) return resolve([]);
+        if (!cur) return resolve({ status: 'error' });
         cur.onsuccess = () => {
           const c = cur.result;
-          if (!c) return resolve(items);
+          if (!c) return resolve({ status: 'ok', items });
           const key = typeof c.key === 'string' || typeof c.key === 'number' ? String(c.key) : null;
           const directBuf = coerceLegacyBuffer(c.value);
           if (directBuf) {
@@ -195,13 +205,14 @@ async function readLegacyEntries(
           }
           c.continue();
         };
-        cur.onerror = () => resolve([]);
-        tx.onerror = () => resolve([]);
+        cur.onerror = () => resolve({ status: 'error' });
+        tx.onerror = () => resolve({ status: 'error' });
+        tx.onabort = () => resolve({ status: 'error' });
       } catch {
-        resolve([]);
+        resolve({ status: 'error' });
       }
     }),
-    [],
+    { status: 'error' },
     timeoutMs,
   );
 }
@@ -280,6 +291,20 @@ async function writeMissingToV2(
   return { migrated, allCompleted };
 }
 
+async function resolveLegacyOpen(
+  deps: LegacyMigrationDeps,
+  timeoutMs: number,
+  runTimed: <T>(work: Promise<T>, fallback: T, ms: number) => Promise<T>,
+): Promise<OpenLegacyResult> {
+  if (!deps.openLegacyDb) return openExistingLegacyDb(timeoutMs, runTimed);
+  try {
+    const db = await deps.openLegacyDb();
+    return db ? { status: 'open', db } : { status: 'absent' };
+  } catch {
+    return { status: 'error' };
+  }
+}
+
 /**
  * Lazily copies ROM entries from v1 IndexedDB `'kaillera-rom-cache'` into v2 `'kaillera-next-v2-roms'`
  * once across reloads without creating an empty legacy DB or re-importing deleted ROMs.
@@ -289,25 +314,27 @@ export async function migrateLegacyV1RomCache(deps: LegacyMigrationDeps): Promis
   if (readDoneFlag(storage)) return 0;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_MIGRATION_TIMEOUT_MS;
   const runTimed = deps.withDeadline ?? (<T>(work: Promise<T>, fallback: T): Promise<T> => work.catch(() => fallback));
-  const legacyDb = await (deps.openLegacyDb ? deps.openLegacyDb() : openExistingLegacyDb(timeoutMs, runTimed));
-  if (!legacyDb) {
+  const opened = await resolveLegacyOpen(deps, timeoutMs, runTimed);
+  if (opened.status === 'error') return 0;
+  if (opened.status === 'absent') {
     markDoneFlag(storage);
     return 0;
   }
-  let items: Array<{ key: string | null; row: LegacyRomRecord }> = [];
+  let read: ReadLegacyResult;
   try {
-    items = await readLegacyEntries(legacyDb, timeoutMs, runTimed);
+    read = await readLegacyEntries(opened.db, timeoutMs, runTimed);
   } finally {
-    legacyDb.close();
+    opened.db.close();
   }
-  if (items.length === 0) {
+  if (read.status === 'error') return 0;
+  if (read.items.length === 0) {
     markDoneFlag(storage);
     return 0;
   }
   const targetDb = await deps.openTargetDb?.();
   if (!targetDb) return 0;
   try {
-    const result = await writeMissingToV2(targetDb, items, timeoutMs, runTimed);
+    const result = await writeMissingToV2(targetDb, read.items, timeoutMs, runTimed);
     if (result.allCompleted) markDoneFlag(storage);
     return result.migrated;
   } finally {

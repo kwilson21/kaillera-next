@@ -587,6 +587,47 @@ test('diagnostics checkFreeze falls back asynchronously to worker health sampler
   policy.dispose();
 });
 
+test('diagnostics checkFreeze and periodic screenshot share one worker capture at frame 300', async () => {
+  const docTarget = new EventTarget();
+  // SAFETY: minimal Document stub returning null elements for frame-300 shared capture test.
+  const doc = Object.assign(Object.assign(docTarget, Object.create(null)) satisfies object as Document, {
+    visibilityState: 'visible',
+    getElementById: () => null,
+    createElement: () => {
+      throw new Error('no 2d canvas');
+    },
+  });
+  const policy = startCapturePolicy({
+    doc,
+    search: '',
+    localStorage: null,
+    sessionStorage: null,
+    storageEventTarget: null,
+  });
+  let workerCaptureCalls = 0;
+  const capturedReasons: string[] = [];
+  const diag = createDiagnosticsMonitor({
+    doc,
+    policy,
+    localStorage: null,
+    getFrame: () => 300,
+    captureWorkerFrame: async () => {
+      workerCaptureCalls += 1;
+      await new Promise((r) => setTimeout(r, 5));
+      return { frame: 300, bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) };
+    },
+    onScreenshot: (cap) => {
+      capturedReasons.push(cap.reason);
+    },
+  });
+  diag.checkFreeze({ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(workerCaptureCalls, 1);
+  assert.deepEqual(capturedReasons, ['periodic']);
+  diag.dispose();
+  policy.dispose();
+});
+
 test('diagnostics sampleCanvasHealthAsync falls back to worker health sampler', async () => {
   const docTarget = new EventTarget();
   // SAFETY: minimal Document stub returning null elements for diagnostics OffscreenCanvas/worker health test.
@@ -642,7 +683,7 @@ test('rom-zip supports .ndd entries and async chunked extraction', async () => {
 interface FakeCursorReq {
   result: { key: string | number; value: LegacyCursorValue; continue: () => void } | null;
   onsuccess: ((ev: Event) => void) | null;
-  onerror: null;
+  onerror: ((ev: Event) => void) | null;
 }
 
 function createInMemoryMigrationHarnesses(v1Rows: ReadonlyArray<{ key: string; value: LegacyCursorValue }>) {
@@ -655,7 +696,7 @@ function createInMemoryMigrationHarnesses(v1Rows: ReadonlyArray<{ key: string; v
     string,
     { sha256: string; name: string; sizeBytes: number; savedAtMs: number; buffer?: ArrayBuffer | undefined }
   >();
-  const makeLegacyDb = (): MigrationDbLike => ({
+  const makeLegacyDb = (failCursorRead = false): MigrationDbLike => ({
     transaction: () => ({
       oncomplete: null,
       onerror: null,
@@ -665,6 +706,10 @@ function createInMemoryMigrationHarnesses(v1Rows: ReadonlyArray<{ key: string; v
           let idx = 0;
           const req: FakeCursorReq = { result: null, onsuccess: null, onerror: null };
           const advance = () => {
+            if (failCursorRead) {
+              req.onerror?.(new Event('error'));
+              return;
+            }
             if (idx < v1Rows.length) {
               const row = v1Rows[idx]!;
               idx += 1;
@@ -775,6 +820,36 @@ test('rom-library migrates bare ArrayBuffer stored under v1 current key using sh
   assert.equal(listed.length, 1);
   assert.equal(listed[0]?.sha256, expectedSha);
   assert.notEqual(listed[0]?.sha256, 'current');
+});
+
+test('rom-library retries v1 migration on subsequent load after legacy read error without setting done flag', async () => {
+  resetLegacyMigrationState();
+  const legacyBytes = new Uint8Array([0x80, 0x37, 0x12, 0x40, 4, 5, 6, 7]);
+  const { memStore, storage, makeLegacyDb, makeV2Db } = createInMemoryMigrationHarnesses([
+    {
+      key: 'b'.repeat(64),
+      value: { blob: legacyBytes.buffer, name: 'RetrySmash.z64', addedAt: 999 },
+    },
+  ]);
+
+  const firstAttempt = await listCachedRoms({
+    openLegacyDb: async () => makeLegacyDb(true),
+    openDb: async () => makeV2Db(),
+    migrationStorage: storage,
+  });
+  assert.equal(firstAttempt.length, 0);
+  assert.equal(memStore.get(LEGACY_V1_MIGRATION_DONE_KEY), undefined);
+
+  // Next reload with healthy legacy DB must retry and import the ROM.
+  resetLegacyMigrationState();
+  const secondAttempt = await listCachedRoms({
+    openLegacyDb: async () => makeLegacyDb(false),
+    openDb: async () => makeV2Db(),
+    migrationStorage: storage,
+  });
+  assert.equal(secondAttempt.length, 1);
+  assert.equal(secondAttempt[0]?.sha256, 'b'.repeat(64));
+  assert.equal(memStore.get(LEGACY_V1_MIGRATION_DONE_KEY), '1');
 });
 
 test('createDefaultPeerConnection forwards sender getParameters/setParameters to tuneVideoSenderParameters', async () => {
