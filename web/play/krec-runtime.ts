@@ -7,9 +7,11 @@ import { setShown } from './dom-visibility.ts';
 import {
   computeSha256Hex,
   encodeBoundedTrainingGz,
+  encodeSharedRmgkKrecBundle,
   fetchCoreBuildId,
   isSha256Hex,
   postSignedUpload,
+  triggerKrecFileDownload,
 } from './krec-upload-helpers.ts';
 import { encodeCompressedKrec, KrecRecorder, type KrecMarkerKind } from './krec-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
@@ -38,6 +40,8 @@ export interface KrecRuntimeOptions {
   readonly getLocalSlot: () => number | null;
   readonly getSeatGeneration?: (() => number | undefined) | undefined;
   readonly getTrainingReceipt?: (() => string | null | undefined) | undefined;
+  readonly getGameName?: (() => string) | undefined;
+  readonly getPlayerNames?: (() => readonly string[]) | undefined;
   readonly onToast?: ((message: string, tone?: 'warn' | 'info') => void) | undefined;
   readonly nowIso?: (() => string) | undefined;
   readonly randomId?: (() => string) | undefined;
@@ -263,8 +267,24 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
 
     const header = makeSnapHeader(coreBuildId, sessionSaveHash);
     let krecGz: Uint8Array;
+    let sharedRawKrec: Uint8Array | null = null;
     try {
-      krecGz = optsUpload.keepalive ? encodeBoundedTrainingGz(rec, header) : encodeCompressedKrec(rec, 6, header);
+      if (lifecycle === 'shared') {
+        const sharedBundle = encodeSharedRmgkKrecBundle({
+          appName: 'Kaillera-Next v2',
+          gameName: opts.getGameName?.() || romSha,
+          playerNumber: validSlot !== undefined ? validSlot + 1 : 1,
+          numPlayers: pCount,
+          playerNames: opts.getPlayerNames?.(),
+          records: rec.getRecords(),
+          sessionSaveBytes: saveBytes,
+          metadata: { matchId: mId, attemptId: attId, romSha256: romSha, coreBuildId, delay, sessionSaveHash },
+        });
+        sharedRawKrec = sharedBundle.raw;
+        krecGz = sharedBundle.gz;
+      } else {
+        krecGz = optsUpload.keepalive ? encodeBoundedTrainingGz(rec, header) : encodeCompressedKrec(rec, 6, header);
+      }
     } catch (err) {
       return failOutcome(lifecycle, err instanceof Error ? err.message : 'krec-encode-failed');
     }
@@ -289,6 +309,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       krecGz,
       uploadOpts,
     );
+    if (krecRes.ok && sharedRawKrec) triggerKrecFileDownload(opts.doc, mId, sharedRawKrec);
     return { uploaded: krecRes.ok, lifecycle, objectKey: krecRes.objectKey, sessionSaveKey, reason: krecRes.reason };
   };
 

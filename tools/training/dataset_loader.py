@@ -80,7 +80,15 @@ def _parse_meta(payload: Any, source: Path) -> tuple[_MatchMeta, tuple[str, int]
 
 def _sidecar_candidates(artifact_path: Path) -> tuple[Path, ...]:
     name, low = artifact_path.name, artifact_path.name.lower()
-    stem = name[:-8] if low.endswith(".krec.gz") else name[:-14] if low.endswith(".manifest.json") else artifact_path.stem
+    stem = (
+        name[:-9]
+        if low.endswith(".knrec.gz")
+        else name[:-8]
+        if low.endswith(".krec.gz")
+        else name[:-14]
+        if low.endswith(".manifest.json")
+        else artifact_path.stem
+    )
     return (Path(f"{artifact_path}.meta.json"), artifact_path.with_name(f"{stem}.meta.json"))
 
 
@@ -245,7 +253,7 @@ def load_v2_dataset_bundle(
         if not path.is_file():
             continue
         low = path.name.lower()
-        if low.endswith(".krec") or low.endswith(".krec.gz"):
+        if low.endswith((".knrec", ".knrec.gz", ".krec", ".krec.gz")):
             krec_paths.append(path)
         elif low.endswith(".meta.json"):
             meta, m_key = _parse_meta(json.loads(path.read_text(encoding="utf-8")), path)

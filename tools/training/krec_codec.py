@@ -14,7 +14,9 @@ from tools.training.validate_schemas import (
     validate_krec_header,
 )
 
-KREC_MAGIC = b"KREC2\x00\x00\x02"
+KNREC_MAGIC = b"KNREC\x00\x00\x02"
+LEGACY_KREC_MAGIC = b"KREC2\x00\x00\x02"
+KREC_MAGIC = KNREC_MAGIC
 GZIP_MAGIC = b"\x1f\x8b"
 MAX_KREC_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 
@@ -126,12 +128,12 @@ def _parse_arrival_samples(raw_samples: Any) -> tuple[TrainingArrivalSample, ...
 def parse_krec_v2(raw_bytes: bytes) -> DecodedKrecFile:
     """Decode and schema-validate a raw or gzipped `.krec` v2 payload."""
     data = _gunzip_bounded(raw_bytes)
-    if len(data) < len(KREC_MAGIC) + 16:
-        raise ValueError("Truncated .krec v2 file")
-    if data[: len(KREC_MAGIC)] != KREC_MAGIC:
-        raise ValueError("Invalid .krec v2 magic header")
+    if len(data) < len(KNREC_MAGIC) + 16:
+        raise ValueError("Truncated .knrec file")
+    if data[: len(KNREC_MAGIC)] not in (KNREC_MAGIC, LEGACY_KREC_MAGIC):
+        raise ValueError("Invalid .knrec magic header")
 
-    off = len(KREC_MAGIC)
+    off = len(KNREC_MAGIC)
     (header_len,) = _HEADER_LEN_STRUCT.unpack_from(data, off)
     off += 4
     if off + header_len + 12 > len(data):

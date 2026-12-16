@@ -56,7 +56,7 @@ export function evaluateKrecUpload(header: KrecHeader, opts: EvaluateKrecUploadO
     return {
       allowed: true,
       reason: null,
-      objectKey: `diagnostics/${header.matchId}/${header.attemptId}/krec.gz`,
+      objectKey: `diagnostics/${header.matchId}/${header.attemptId}/trace.knrec.gz`,
       retentionDays: opts.unresolvedFlagged ? DIAGNOSTICS_UNRESOLVED_DAYS : DIAGNOSTICS_NORMAL_DAYS,
     };
   }
@@ -88,7 +88,7 @@ export function evaluateKrecUpload(header: KrecHeader, opts: EvaluateKrecUploadO
     return {
       allowed: true,
       reason: null,
-      objectKey: `training/${header.matchId}/${header.attemptId}/slot-${opts.receiverSlot}/${opts.segment}.gz`,
+      objectKey: `training/${header.matchId}/${header.attemptId}/slot-${opts.receiverSlot}/${opts.segment}.knrec.gz`,
       retentionDays: 90,
     };
   }
@@ -113,7 +113,7 @@ export function evaluateKrecUpload(header: KrecHeader, opts: EvaluateKrecUploadO
   return {
     allowed: true,
     reason: null,
-    objectKey: `shared/${header.matchId}/${header.attemptId}/replay.gz`,
+    objectKey: `shared/${header.matchId}/${header.attemptId}/replay.krec.gz`,
     retentionDays: SHARED_REPLAY_DAYS,
   };
 }

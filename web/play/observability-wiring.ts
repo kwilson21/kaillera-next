@@ -99,6 +99,8 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       return slot !== null ? activeView?.seats[slot]?.seatGeneration : undefined;
     },
     getTrainingReceipt: () => opts.getTrainingConsent?.()?.authorization()?.receipt ?? null,
+    getGameName: () => activeView?.romName ?? activeView?.gameId ?? 'N64 Netplay',
+    getPlayerNames: () => (activeView ? activeView.seats.map((s) => s.name ?? '') : []),
     onToast: opts.onToast,
     nowIso: opts.nowIso,
     randomId: opts.randomId,
