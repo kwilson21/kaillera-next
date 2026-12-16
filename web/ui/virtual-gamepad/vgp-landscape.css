@@ -18,7 +18,7 @@
     --panel-r: calc(max(var(--ab-group-w), var(--c-group)) + 30px);
     --offset-l: max(clamp(24px, 4vw, 48px), env(safe-area-inset-left, 0px));
     --offset-r: max(clamp(24px, 4vw, 48px), env(safe-area-inset-right, 0px));
-    --toolbar-clear: calc(44px + 2 * 6px);
+    --toolbar-clear: calc(44px + 2 * 6px + env(safe-area-inset-bottom, 0px));
     --shoulders-top: clamp(4px, 1svh, 10px);
     --shoulders-display: flex;
     --l-position: static;

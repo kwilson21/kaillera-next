@@ -356,13 +356,6 @@
     <div id="toolbar" class="hidden" hidden role="toolbar" aria-label="Game controls">
       <span id="toolbar-room"></span>
       <span id="toolbar-status" aria-live="polite"></span>
-      <span id="v2-audio-controls" class="v2-audio-controls" hidden>
-        <button id="v2-audio-mute-btn" class="small-btn" type="button" aria-pressed="false" hidden>Mute Audio</button>
-        <label class="v2-vol-wrap">
-          <span>Vol</span>
-          <input id="v2-audio-volume" type="range" min="0" max="1" step="0.05" value="0.8" hidden />
-        </label>
-      </span>
       <button id="v2-audio-flush-btn" class="small-btn" type="button" hidden>Flush Audio</button>
       <span id="v2-perf-readout" class="v2-perf-readout" hidden>Idle</span>
       <div class="toolbar-spacer"></div>
@@ -386,6 +379,15 @@
             <button id="share-play" class="more-option" type="button" role="menuitem">Play Link</button>
             <button id="share-watch" class="more-option" type="button" role="menuitem">Watch Link</button>
           </div>
+          <span id="v2-audio-controls" class="v2-audio-controls more-submenu" hidden>
+            <button id="v2-audio-mute-btn" class="more-option" type="button" aria-pressed="false" hidden>
+              Mute Audio
+            </button>
+            <label class="v2-vol-wrap">
+              <span>Vol</span>
+              <input id="v2-audio-volume" type="range" min="0" max="1" step="0.05" value="0.8" hidden />
+            </label>
+          </span>
           <button id="toolbar-info" class="more-option" type="button" role="menuitem">Info</button>
           <button id="toolbar-resync" class="more-option" type="button" role="menuitem" hidden>Resync</button>
           <button id="toolbar-fullscreen" class="more-option" type="button" role="menuitem" hidden>Fullscreen</button>
