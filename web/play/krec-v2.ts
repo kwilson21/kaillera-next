@@ -9,7 +9,9 @@ import {
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { SimulationCore } from '../netcode/rollback-types.ts';
 
-const MAGIC = new Uint8Array([0x4b, 0x52, 0x45, 0x43, 0x32, 0x00, 0x00, 0x02]); // "KREC2\0\0\x02"
+export const KNREC_MAGIC = new Uint8Array([0x4b, 0x4e, 0x52, 0x45, 0x43, 0x00, 0x00, 0x02]); // "KNREC\0\0\x02"
+export const LEGACY_KREC_MAGIC = new Uint8Array([0x4b, 0x52, 0x45, 0x43, 0x32, 0x00, 0x00, 0x02]); // "KREC2\0\0\x02"
+const MAGIC = KNREC_MAGIC;
 const GZIP_ID1 = 0x1f;
 const GZIP_ID2 = 0x8b;
 const RECORD_BYTES = 11; // uint32 frame + uint8 slot + uint16 buttons + int8 lx,ly,cx,cy
@@ -296,12 +298,11 @@ export class KrecRecorder {
 
 export function decodeKrec(bytes: Uint8Array): DecodedKrecFile {
   if (bytes.byteLength < MAGIC.byteLength + 16) {
-    throw new Error('Truncated .krec v2 file');
+    throw new Error('Truncated .knrec file');
   }
-  for (let i = 0; i < MAGIC.byteLength; i += 1) {
-    if (bytes[i] !== MAGIC[i]) {
-      throw new Error('Invalid .krec v2 magic header');
-    }
+  const matchesMagic = (expected: Uint8Array): boolean => expected.every((b, idx) => bytes[idx] === b);
+  if (!matchesMagic(KNREC_MAGIC) && !matchesMagic(LEGACY_KREC_MAGIC)) {
+    throw new Error('Invalid .knrec magic header');
   }
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

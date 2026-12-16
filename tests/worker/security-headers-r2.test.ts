@@ -142,7 +142,7 @@ test('D15 & D16 R2 3-lifecycle gates and strict delete-R2-before-D1 ordering', a
     { hasMismatch: false, anyContributorWithdrawn: false, receiverSlot: 1, segment: 'seg-001' },
   );
   assert.equal(trainOk.allowed, true);
-  assert.equal(trainOk.objectKey, 'training/match-9/1/slot-1/seg-001.gz');
+  assert.equal(trainOk.objectKey, 'training/match-9/1/slot-1/seg-001.knrec.gz');
 
   assert.equal(
     evaluateKrecUpload({ ...baseHeader, lifecycle: 'training' }, { hasMismatch: false, anyContributorWithdrawn: false })

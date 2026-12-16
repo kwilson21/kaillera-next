@@ -331,6 +331,10 @@ test('SHELL_WAIT_GAPS bids bidirectionally with bare setTimeout/wait sites and w
     ['web/play/contextual-reset-v2.ts', [{ waitId: null, pattern: 'const id = globalThis.setTimeout(fn, ms);' }]],
     ['web/play/clipboard.ts', [{ waitId: 'clipboard-copy', pattern: 'timer = globalThis.setTimeout(() => {' }]],
     [
+      'web/play/krec-upload-helpers.ts',
+      [{ waitId: null, pattern: 'globalThis.setTimeout(() => URL.revokeObjectURL(url), 1_000);' }],
+    ],
+    [
       'web/play/rom-library.ts',
       [{ waitId: 'idb-rom-library', pattern: 'timer = globalThis.setTimeout(() => resolve(fallback), timeoutMs);' }],
     ],

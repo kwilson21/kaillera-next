@@ -352,7 +352,8 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
                 for (const art of arts) {
                   const rowEl = h('div', 'krec-artifact-row');
                   const metaText = `${art.lifecycle} · attempt ${art.attempt_id} · ${art.size_bytes}B · cold=${art.cold_boot ? 'yes' : 'no'} · consent=${art.all_players_consented ? 'yes' : 'no'}`;
-                  const btn = h('button', 'btn-small', 'Download .krec.gz', { type: 'button' });
+                  const ext = art.lifecycle === 'shared' ? '.krec.gz' : '.knrec.gz';
+                  const btn = h('button', 'btn-small', `Download ${ext}`, { type: 'button' });
                   btn.addEventListener('click', () => {
                     if (btn.disabled) return;
                     btn.disabled = true;
@@ -360,8 +361,8 @@ export function createAdminViewer<E extends io.AdminEl<E>>(deps: ViewerDeps<E>) 
                     void triggerBlobDownload(
                       v,
                       dlUrl,
-                      `${art.artifact_id}.krec.gz`,
-                      'Could not download .krec artifact',
+                      `${art.artifact_id}${ext}`,
+                      `Could not download ${ext} artifact`,
                     ).finally(() => {
                       if (!disposed && sessionView === v) btn.disabled = false;
                     });

@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, it } from 'node:test';
-import { gzipSync } from 'fflate';
+import { gunzipSync, gzipSync } from 'fflate';
 import type { KrecHeader } from '../../shared/protocol/krec-schemas.ts';
 import type { RoomView, TrainingConsentStatus } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { z } from '../../shared/zod-jitless.ts';
+import { parseRmgkKrec } from '../../web/play/krec-classic.ts';
 import { createKrecRuntime, fetchCoreBuildId } from '../../web/play/krec-runtime.ts';
 import { encodeBoundedTrainingGz } from '../../web/play/krec-upload-helpers.ts';
 import {
@@ -249,10 +250,12 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
       }
       if (url === '/api/v2/uploads/token') {
         const body = UploadTokenReqSchema.parse(JSON.parse(bodyText ?? '{}'));
+        const lifecycle = body.header?.lifecycle ?? 'diagnostics';
+        const ext = body.artifactKind === 'session-save' ? 'bin.gz' : lifecycle === 'shared' ? 'krec.gz' : 'knrec.gz';
         return new Response(
           JSON.stringify({
             token: `tok-${body.artifactKind ?? 'krec'}`,
-            objectKey: `${body.header?.lifecycle ?? 'diagnostics'}/obj.${body.artifactKind ?? 'krec'}`,
+            objectKey: `${lifecycle}/obj.${ext}`,
             retentionDays: 14,
             expiresAtSec: 3600,
           }),
@@ -348,19 +351,32 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
     assert.equal(diagRes.lifecycle, 'diagnostics');
     assert.ok(diagRes.sessionSaveKey);
 
-    // Verify compressed .krec payload decodes properly
-    const krecPut = requests.find(
+    // Verify shared/ uploaded compressed RMG-K KRC1 .krec AND diagnostics/ uploaded .knrec.gz
+    const sharedPut = requests.find(
       (r) =>
         r.method === 'PUT' &&
-        r.url.includes('/api/v2/uploads/') &&
-        r.url.endsWith('.krec') &&
+        r.url.endsWith('/shared/obj.krec.gz') &&
         r.headers.get('content-type') === 'application/gzip' &&
         r.bodyBytes !== null &&
         r.bodyBytes[0] === 0x1f,
     );
-    assert.ok(krecPut?.bodyBytes);
-    const decodedShared = decodeCompressedKrec(krecPut.bodyBytes);
-    assert.equal(decodedShared.header.coreBuildId, CORE_BUILD_A);
+    assert.ok(sharedPut?.bodyBytes);
+    const decodedClassic = parseRmgkKrec(gunzipSync(sharedPut.bodyBytes));
+    assert.equal(decodedClassic.magic, 'KRC1');
+    assert.equal(decodedClassic.numPlayers, 2);
+    assert.deepEqual(JSON.parse(decodedClassic.metadataJson ?? '{}').coreBuildId, CORE_BUILD_A);
+
+    const diagPut = requests.find(
+      (r) =>
+        r.method === 'PUT' &&
+        r.url.endsWith('/diagnostics/obj.knrec.gz') &&
+        r.headers.get('content-type') === 'application/gzip' &&
+        r.bodyBytes !== null &&
+        r.bodyBytes[0] === 0x1f,
+    );
+    assert.ok(diagPut?.bodyBytes);
+    const decodedDiag = decodeCompressedKrec(diagPut.bodyBytes);
+    assert.equal(decodedDiag.header.coreBuildId, CORE_BUILD_A);
 
     // Verify warm boot blocks shared/ button & export
     runtime.markWarmBoot();

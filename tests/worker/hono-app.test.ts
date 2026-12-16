@@ -354,12 +354,12 @@ describe('Live Hono v4 Cloudflare Worker App (Phase 1B end-to-end)', () => {
     });
     assert.equal(ok1.status, 200);
     const tok1 = UploadTokenResponseSchema.parse(await ok1.json());
-    assert.equal(tok1.objectKey, 'diagnostics/UPL01-1/1/krec.gz');
+    assert.equal(tok1.objectKey, 'diagnostics/UPL01-1/1/trace.knrec.gz');
     assert.equal(tok1.retentionDays, 7);
     assert.equal(tok1.sessionSaveKey, `diagnostics/session-saves/${SHA}.bin.gz`);
     const verified = await verifyUploadToken(tok1.token, SIGN_SECRET, 1_700_000_000);
     assert.equal(verified?.idempotencyKey, 'idem-diag-002');
-    assert.equal(verified?.r2Key, 'diagnostics/UPL01-1/1/krec.gz');
+    assert.equal(verified?.r2Key, 'diagnostics/UPL01-1/1/trace.knrec.gz');
 
     // Idempotent retry returns exact same token
     const ok2 = await app.request('https://worker.test/api/v2/uploads/token', {

@@ -1,6 +1,8 @@
+import { gzipSync } from 'fflate';
 import { Sha256HexSchema } from '../../shared/protocol/control-schemas.ts';
 import type { KrecHeader } from '../../shared/protocol/krec-schemas.ts';
 import { z } from '../../shared/zod-jitless.ts';
+import { encodeRmgkKrec, type EncodeRmgkKrecOptions } from './krec-classic.ts';
 import { encodeCompressedKrec, KrecRecorder } from './krec-v2.ts';
 
 const CoreManifestSchema = z.object({ coreBuildId: Sha256HexSchema });
@@ -164,4 +166,32 @@ export async function postSignedUpload(
   } catch (err) {
     return { ok: false, objectKey: null, reason: err instanceof Error ? err.message : 'upload-error' };
   }
+}
+
+export interface SharedRmgkKrecBundle {
+  readonly raw: Uint8Array;
+  readonly gz: Uint8Array;
+}
+
+export function encodeSharedRmgkKrecBundle(opts: EncodeRmgkKrecOptions): SharedRmgkKrecBundle {
+  const raw = encodeRmgkKrec(opts);
+  return { raw, gz: gzipSync(raw, { level: 6 }) };
+}
+
+/** Triggers a client download of a `.krec` replay file without `window.*` or `.style.*`. */
+export function triggerKrecFileDownload(doc: Document | undefined, matchId: string, bytes: Uint8Array): void {
+  if (!doc || typeof doc.createElement !== 'function') return;
+  if (typeof Blob !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  copy.set(bytes);
+  const url = URL.createObjectURL(new Blob([copy], { type: 'application/octet-stream' }));
+  const link = doc.createElement('a');
+  const safeName = (matchId.replace(/[^A-Za-z0-9._-]/g, '_') || 'replay').slice(0, 96);
+  link.href = url;
+  link.download = `${safeName}.krec`;
+  const host = doc.body ?? doc.documentElement;
+  host?.append?.(link);
+  link.click();
+  link.remove();
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }

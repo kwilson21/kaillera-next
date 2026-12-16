@@ -255,7 +255,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
       });
       assert.equal(ordTokRes.status, 200);
       const ordTok = UploadTokenResponseSchema.parse(await ordTokRes.json());
-      assert.equal(ordTok.objectKey, 'diagnostics/DIAG01-1/1/krec.gz');
+      assert.equal(ordTok.objectKey, 'diagnostics/DIAG01-1/1/trace.knrec.gz');
       assert.equal(ordTok.retentionDays, 7);
       assert.equal(ordTok.sessionSaveKey, sessionSaveObjectKey('diagnostics', SAVE_SHA));
 
@@ -331,7 +331,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
       const rows = env.sqlite!.prepare('SELECT * FROM krec_artifacts ORDER BY match_id').all();
       assert.equal(rows.length, 2);
       assert.equal(rows[0]?.['lifecycle'], 'diagnostics');
-      assert.equal(rows[0]?.['object_key'], 'diagnostics/DIAG01-1/1/krec.gz');
+      assert.equal(rows[0]?.['object_key'], 'diagnostics/DIAG01-1/1/trace.knrec.gz');
       assert.equal(rows[0]?.['session_save_key'], `diagnostics/session-saves/${SAVE_SHA}.bin.gz`);
       assert.equal(rows[0]?.['all_players_consented'], 0);
       assert.equal(rows[0]?.['expires_at'], new Date(env.nowMs() + 7 * 86_400_000).toISOString());
@@ -447,7 +447,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
       });
       assert.equal(okTokRes.status, 200);
       const okTok = UploadTokenResponseSchema.parse(await okTokRes.json());
-      assert.equal(okTok.objectKey, 'training/TRN001-1/1/slot-1/seg-001.gz');
+      assert.equal(okTok.objectKey, 'training/TRN001-1/1/slot-1/seg-001.knrec.gz');
 
       const putTrain = await env.app.request(`${ORIGIN}/api/v2/uploads/${okTok.objectKey}`, {
         method: 'PUT',
@@ -644,7 +644,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
       });
       assert.equal(mainTokRes.status, 200);
       const mainTok = UploadTokenResponseSchema.parse(await mainTokRes.json());
-      assert.equal(mainTok.objectKey, 'shared/SHR001-1/1/replay.gz');
+      assert.equal(mainTok.objectKey, 'shared/SHR001-1/1/replay.krec.gz');
       assert.equal(mainTok.retentionDays, 30);
       assert.equal(mainTok.sessionSaveKey, `shared/session-saves/${SAVE_SHA}.bin.gz`);
 

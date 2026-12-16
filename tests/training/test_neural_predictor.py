@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import unittest
 from pathlib import Path
 
 from tools.benchmark_neural_predictor import load_model_weights
+from tools.training.krec_codec import KNREC_MAGIC, LEGACY_KREC_MAGIC
 from tools.training.dataset import (
     KrecFrameRecord,
     KrecHashCheckpoint,
@@ -237,11 +239,17 @@ int main(void) {
         checkpoints = [KrecHashCheckpoint(frame=30, rdram_hash=0x12345678, cpu_hash=0xABCDEF01)]
 
         raw = encode_krec_v2(_make_krec_header("training"), records, checkpoints, arrivals, compress=True)
+        self.assertTrue(gzip.decompress(raw).startswith(KNREC_MAGIC))
         decoded = parse_krec_v2(raw)
         self.assertEqual(decoded.header["lifecycle"], "training")
         self.assertEqual(len(decoded.records), len(records))
         self.assertEqual(len(decoded.checkpoints), 1)
         self.assertEqual(len(decoded.arrival_samples), len(arrivals))
+        legacy_blob = LEGACY_KREC_MAGIC + encode_krec_v2(
+            _make_krec_header("training"), records, checkpoints, arrivals, compress=False
+        )[len(KNREC_MAGIC):]
+        legacy_decoded = parse_krec_v2(legacy_blob)
+        self.assertEqual(len(legacy_decoded.records), len(records))
 
         extracted = extract_records_from_krec(decoded)
         self.assertGreater(len(extracted), 40)
@@ -296,6 +304,15 @@ int main(void) {
             self.assertEqual(count, 2)
             self.assertGreater(len(tr), 0)
             self.assertGreater(len(te), 0)
+
+            knrec_header = dict(_make_krec_header("training"), matchId="match-v2-knrec-ext")
+            knrec_raw = encode_krec_v2(knrec_header, records, checkpoints, arrivals, compress=True)
+            (ds_dir / "train_c.knrec.gz").write_bytes(knrec_raw)
+            (ds_dir / "train_c.meta.json").write_text(
+                json.dumps({"contributorIds": ["contrib-e", "contrib-f"]}), encoding="utf-8"
+            )
+            _tr2, _te2, count2 = load_v2_dataset_dir(ds_dir)
+            self.assertEqual(count2, 3)
 
             # Different matchIds played by a shared contributor stay on the same side (never split across train & held-out)
             shared_dir = Path(tmp) / "shared_contrib"

@@ -316,11 +316,12 @@ export function registerAdminRoutes(
     if (!obj?.arrayBuffer) return c.json({ error: 'Artifact object not found' }, 404);
     const bytes = new Uint8Array(await obj.arrayBuffer());
     const safeId = artifact.artifact_id.replace(/[^A-Za-z0-9._-]/g, '_');
+    const ext = artifact.lifecycle === 'shared' ? 'krec.gz' : 'knrec.gz';
     return new Response(bytes, {
       status: 200,
       headers: {
         'Content-Type': 'application/gzip',
-        'Content-Disposition': `attachment; filename="${safeId}.krec.gz"`,
+        'Content-Disposition': `attachment; filename="${safeId}.${ext}"`,
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       },
