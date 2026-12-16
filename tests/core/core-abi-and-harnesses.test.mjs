@@ -103,14 +103,14 @@ test('C-PREDICTOR-DEFAULT-ON: neural predictor unit suite executes and passes', 
 
 test('Phase 1A gate harnesses and K4 negative-control mutants execute and pass', () => {
   const scripts = [
-    'tests/core/test_null_video_build.mjs',
-    'tests/core/g4-null-video-parity.mutant.mjs',
-    'tests/core/g5-rollback-visual.mutant.mjs',
+    'tests/core/null-video-parity-harness.mjs',
+    'tests/core/null-video-parity.mutant.mjs',
+    'tests/core/rollback-framebuffer-parity.mutant.mjs',
     'tests/core/core-options.mutant.mjs',
-    'tests/browser/g1-offscreen-render.mutant.mjs',
-    'tests/browser/g8-audio-ring.mjs',
-    'tests/browser/g8-audio-ring.mutant.mjs',
-    'tests/browser/g11-capture-stream.mutant.mjs',
+    'tests/browser/v2-offscreen-render-frames.mutant.mjs',
+    'tests/browser/v2-sab-audio-ring-sim.mjs',
+    'tests/browser/v2-sab-audio-ring-sim.mutant.mjs',
+    'tests/browser/v2-capture-stream-frames.mutant.mjs',
   ];
   for (const rel of scripts) {
     const out = execFileSync(process.execPath, [resolve(ROOT, rel)], {
