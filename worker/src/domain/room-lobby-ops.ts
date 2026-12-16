@@ -243,6 +243,9 @@ export function updateRoomSettings(
     return fail('FORBIDDEN', 'ROM sharing is disabled in this environment');
   }
   if (patch.mode !== undefined) room.mode = patch.mode;
+  if (patch.password !== undefined) {
+    room.hasPassword = typeof patch.password === 'string' && patch.password.length > 0;
+  }
   if (patch.listed !== undefined) room.listed = patch.listed;
   if (patch.captureAllowed !== undefined) room.captureAllowed = patch.captureAllowed;
   if (patch.romSharing !== undefined) room.romSharing = patch.romSharing;

@@ -335,6 +335,7 @@ export function evaluateJoinState(input: JoinInput): JoinState {
   const full = room.player_count >= room.max_players;
   const spectate = invite.spectate;
   const status = room.status === 'playing' ? 'in game' : full ? 'full' : 'waiting for players';
+  const pwNote = room.hasPassword === true ? ' · Password required' : '';
   return {
     kind: full ? 'full' : 'waiting',
     section: 'inv-main',
@@ -349,7 +350,7 @@ export function evaluateJoinState(input: JoinInput): JoinState {
     line: '',
     playerCount: room.player_count,
     maxPlayers: room.max_players,
-    facts: ` ${room.player_count} of ${room.max_players} in the room · ${status}`,
+    facts: ` ${room.player_count} of ${room.max_players} in the room · ${status}${pwNote}`,
     fullLineHidden: !full || spectate,
     watchFirst: spectate || full,
     joinLabel: full ? 'Join when a slot opens' : spectate ? 'Join if a slot opens · needs your ROM' : 'Join the room',

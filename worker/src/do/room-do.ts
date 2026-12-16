@@ -28,6 +28,7 @@ import {
   handleLobbyWsMessage,
   isLobbyClientWsMessage,
   restoreLobbySocketAttachment,
+  upsertPlayerProfile,
   type LobbyWsContext,
   type PlayerProfile,
 } from './room-do-lobby-ws.ts';
@@ -370,14 +371,13 @@ export class RoomDOController {
         this.gameTitle = title;
       },
       getPlayerProfile: (pid) => this.playerProfiles.get(pid),
-      setPlayerProfile: (pid, profile) => {
-        if (!this.playerProfiles.has(pid) && this.playerProfiles.size >= 32) {
-          for (const k of this.playerProfiles.keys()) {
-            if (!room.spectators.has(k) && !room.seats.some((s) => s.pid === k)) this.playerProfiles.delete(k);
-          }
-        }
-        this.playerProfiles.set(pid, profile);
+      setPlayerProfile: (pid, profile) => upsertPlayerProfile(this.playerProfiles, room, pid, profile),
+      setRoomPassword: (hash, salt) => {
+        this.passwordHash = hash;
+        this.passwordSalt = salt;
       },
+      deleteAttachment: (cid) => this.attachments.delete(cid),
+      activeSealBroadcasted: this.activeSealBroadcasted,
       pruneSfu: () =>
         pruneOrphanedSfuSessions(room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted),
       commitAndPublish: (ts, force) => this.commitAndPublish(ts, force),

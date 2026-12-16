@@ -84,6 +84,7 @@ export class RoomDomain {
 
   readonly seats: SeatRecord[];
   readonly spectators = new Map<string, SpectatorRecord>();
+  readonly bannedPids = new Set<string>();
   readonly activeSeals = new Map<number, SealCollection>();
   private readonly resultVotes = new Map<number, number | null>();
   private readonly endedAttemptIds = new Set<number>();
@@ -491,9 +492,7 @@ export class RoomDomain {
 
   /** Monotonically versioned view pushed to LobbyDO (D5). */
   toView(): RoomView {
-    return projectRoomView(
-      this,
-      Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name })),
-    );
+    const specs = Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name }));
+    return projectRoomView(this, specs);
   }
 }

@@ -13,6 +13,7 @@ export interface RoomLookup {
   readonly game_id: string | null;
   readonly romName: string | null;
   readonly closed: boolean;
+  readonly hasPassword?: boolean;
   readonly hostReturnDeadline?: number | null;
   readonly serverTime?: number | null;
   readonly returnDeadline?: number | null;
@@ -28,6 +29,7 @@ const RoomLookupSchema = z.object({
   game_id: optionalText,
   romName: optionalText,
   closed: z.boolean().catch(false),
+  hasPassword: z.boolean().optional(),
   hostReturnDeadline: z.number().nullable().optional(),
   serverTime: z.number().nullable().optional(),
   returnDeadline: z.number().nullable().optional(),
@@ -39,8 +41,9 @@ const CreatedRoomSchema = z.object({ roomId: z.string().min(1) });
 export function parseRoomLookup(body: JsonValue): RoomLookup | null {
   const parsed = RoomLookupSchema.safeParse(body);
   if (!parsed.success) return null;
-  const { hostReturnDeadline: h, serverTime: s, returnDeadline: r, slot, ...rest } = parsed.data;
+  const { hostReturnDeadline: h, serverTime: s, returnDeadline: r, slot, hasPassword, ...rest } = parsed.data;
   let out: RoomLookup = rest;
+  if (hasPassword !== undefined) out = { ...out, hasPassword };
   if (h !== undefined) out = { ...out, hostReturnDeadline: h };
   if (s !== undefined) out = { ...out, serverTime: s };
   if (r !== undefined) out = { ...out, returnDeadline: r };

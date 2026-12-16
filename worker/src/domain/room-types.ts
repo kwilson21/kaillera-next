@@ -82,6 +82,7 @@ export interface RoomSettingsPatch {
   readonly captureAllowed?: boolean | undefined;
   readonly mode?: GameMode | undefined;
   readonly romSharing?: boolean | undefined;
+  readonly password?: string | null | undefined;
 }
 
 export interface LobbyOpResult {
