@@ -129,6 +129,7 @@ export class RoomDomain {
       existing.connectionId = connectionId;
       existing.connected = true;
       existing.disconnectedAtMs = null;
+      this.moderatedInPlayPids.delete(pid);
       existing.sfuOnlyPreferred = sfuOnlyPreferred;
       if (this.roomOwnerId === null) this.roomOwnerId = existing.pid;
       if (this.matchHostSlot === null) this.matchHostSlot = existing.slot;
@@ -159,6 +160,7 @@ export class RoomDomain {
     open.deviceType = undefined;
     open.inputType = undefined;
     open.trainingConsent = undefined;
+    this.moderatedInPlayPids.delete(pid);
 
     if (this.roomOwnerId === null) Object.assign(this, { roomOwnerId: pid, ownerDisconnectedAtMs: null });
     if (this.matchHostSlot === null) this.matchHostSlot = open.slot;
@@ -431,6 +433,7 @@ export class RoomDomain {
             this.attemptSlots = null;
             this.markAttemptEnded(this.attemptId);
             if (this.mode === 'streaming') this.activeSeals.clear();
+            clearModeratedSeats(this);
           }
         }
         this.roomVersion += 1;

@@ -173,7 +173,7 @@ export function vacateLobbySeat(room: RoomDomain, slot: number): void {
 /** Evict seats whose occupying player was kicked or banned mid-match once returning to the lobby. */
 export function clearModeratedSeats(room: RoomDomain): void {
   for (const s of room.seats) {
-    if (s.pid !== null && (room.bannedPids.has(s.pid) || room.moderatedInPlayPids.has(s.pid))) {
+    if (s.pid !== null && !s.connected && (room.bannedPids.has(s.pid) || room.moderatedInPlayPids.has(s.pid))) {
       vacateLobbySeat(room, s.slot);
     }
   }

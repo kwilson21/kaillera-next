@@ -357,3 +357,70 @@ test('Greptile regressions: concurrent password ordering and multi-socket specta
   assert.equal(ctrl.getDomain()?.spectators.has('sp9'), false);
   assert.equal(ctrl.getAttachment('c-sp-stale'), null);
 });
+
+test('Greptile regression: mid-match kick marker cleared on sweepDeadlines lobby return does not evict rejoined player', async () => {
+  const h = makeHarness(4000);
+  const ctrl = h.makeCtrl();
+  const sha = 'b'.repeat(64);
+  await ctrl.allocateRoom({
+    roomId: 'STRK01',
+    roomName: 'Streaming Kick',
+    mode: 'streaming',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    nowMs: 4000,
+  });
+  await ctrl.handleWsMessage('c-h', joinMsg('h1', 'Host', 'player'), 4010);
+  await ctrl.handleWsMessage('c-p2', joinMsg('p2', 'P2', 'player'), 4020);
+  await ctrl.handleWsMessage(
+    'c-h',
+    { type: 'rom-ready', ready: true, sha256: sha, name: 'Test.z64', size: 1024 },
+    4030,
+  );
+  await ctrl.handleWsMessage(
+    'c-h',
+    { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: sha, sessionSaveHash: null },
+    4040,
+  );
+
+  // Kick p2 during play -> seals/marks p2
+  const kickRes = await ctrl.handleWsMessage('c-h', { type: 'kick', targetPid: 'p2' }, 4050);
+  assert.equal(kickRes.ok, true);
+
+  // Host disconnects in streaming -> sweepDeadlines returns room to lobby and must clear moderatedInPlayPids
+  await ctrl.handleSocketClose('c-h', 4060, false);
+  h.setNow(4060 + 65_000);
+  await ctrl.handleAlarm(4060 + 65_000);
+  const lobbyView = await ctrl.getView();
+  assert.equal(lobbyView?.state, 'lobby');
+  assert.equal(ctrl.getDomain()?.moderatedInPlayPids.size, 0);
+
+  // New host (or p2 rejoining) starts another match and ends it -> rejoined p2 stays seated
+  const p2Join2 = await ctrl.handleWsMessage('c-p2-2', joinMsg('p2', 'P2', 'player'), 70_000);
+  assert.equal(p2Join2.ok, true);
+  const hJoin2 = await ctrl.handleWsMessage('c-h2', joinMsg('h2', 'Host2', 'player'), 70_010);
+  assert.equal(hJoin2.ok, true);
+  await ctrl.handleWsMessage(
+    'c-p2-2',
+    { type: 'rom-ready', ready: true, sha256: sha, name: 'Test.z64', size: 1024 },
+    70_020,
+  );
+  const s2 = await ctrl.handleWsMessage(
+    'c-p2-2',
+    { type: 'start-attempt', mode: 'streaming', delay: 2, romSha256: sha, sessionSaveHash: null },
+    70_030,
+  );
+  assert.equal(s2.ok, true);
+  const end2 = await ctrl.handleWsMessage(
+    'c-p2-2',
+    { type: 'end-attempt', attemptId: (await ctrl.getView())!.attemptId },
+    70_040,
+  );
+  assert.equal(end2.ok, true);
+  const finalView = await ctrl.getView();
+  assert.equal(
+    finalView?.seats.some((s) => s.pid === 'p2'),
+    true,
+  );
+});
