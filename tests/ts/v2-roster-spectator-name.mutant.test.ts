@@ -4,7 +4,7 @@ import test from 'node:test';
 import { build } from 'esbuild';
 import { parsePlayLaunchParams } from '../../web/play/launch-params.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
-import * as S3B from '../../web/play/s3b-binders.ts';
+import * as S3B from '../../web/play/lobby-chrome-binders.ts';
 import * as RS from '../../worker/src/domain/room-state.ts';
 
 const [bo, z] = [{ bundle: true, format: 'esm' as const, platform: 'node' as const, logLevel: 'silent' as const }, [0]];
@@ -54,7 +54,7 @@ const checkClient = (m: typeof S3B): boolean => {
 };
 test('K4 roster & spectator name mutants fail RED: kaillera-name/syncRoomRoster and RoomDomain spectator name', async () => {
   const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-roster-spec-`);
-  const [s3p, rsp] = ['web/play/s3b-binders.ts', 'worker/src/domain/room-state.ts'];
+  const [s3p, rsp] = ['web/play/lobby-chrome-binders.ts', 'worker/src/domain/room-state.ts'];
   try {
     const m1 = await mut<typeof S3B>(tmp, s3p, 'persistPlayerName(normalized, opts.storage);', '');
     const m2 = await mut<typeof S3B>(tmp, s3p, 'roster.render({', 'if (false) roster.render({');

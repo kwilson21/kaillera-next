@@ -4,7 +4,7 @@ import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { HostLeaveChoice, HostReturnChoice, TrainingConsentChoice } from '../../web/play/dialogs-binder.ts';
 import { createNoticesBinder } from '../../web/play/notices-binder.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
-import { buildInfoHudInput, mountSlice6Binders, type Slice6BindersHandle } from '../../web/play/s6-binders.ts';
+import { buildInfoHudInput, mountSlice6Binders, type Slice6BindersHandle } from '../../web/play/hud-dialog-binders.ts';
 import { createShellBinder, type ShellBinder } from '../../web/play/shell-binder.ts';
 
 class FakeNode extends EventTarget {
@@ -473,7 +473,7 @@ test('onWatchInstead overrides spectate navigation and GESTURE_ACK unlocks audio
   sb.dispose();
 });
 
-test('PR 5A-2a: s6-binders polls getStreamStats only when #info-overlay open and emits lifecycle toasts', async () => {
+test('hud-dialog-binders polls getStreamStats only when #info-overlay open and emits lifecycle toasts', async () => {
   const { doc, n } = createHarness();
   const [notices, polls] = [createNoticesBinder({ doc }), [0]];
   const toasts: string[] = [];

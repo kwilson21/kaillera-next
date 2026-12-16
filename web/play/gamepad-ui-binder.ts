@@ -4,7 +4,7 @@ import type { StorageLike } from '../ui/virtual-gamepad/vgp-model.ts';
 import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import { setShown } from './dom-visibility.ts';
 import { PLAY_IDS } from './play-ids.ts';
-import type { Slice7BindersHandle } from './s7-binders.ts';
+import type { Slice7BindersHandle } from './controls-diagnostics-binders.ts';
 import { mountVgpRuntime } from './vgp-runtime.ts';
 
 export interface GamepadUiBinderOptions {

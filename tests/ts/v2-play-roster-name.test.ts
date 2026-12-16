@@ -19,7 +19,7 @@ import {
   prepSlice3,
   syncRoomRoster,
   type PlaySlice3WsPort,
-} from '../../web/play/s3b-binders.ts';
+} from '../../web/play/lobby-chrome-binders.ts';
 
 class StubEl {
   hidden = false;

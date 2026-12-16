@@ -42,12 +42,15 @@ async function capOk(find: RegExp | null, rep: string) {
   return (q.at(-1)?.({ data: { kind: 'stop', generation: 1 } }), await wait(15), Boolean(out.find((m) => m.jpegBytes)));
 }
 test('K4 OG capture & defaults mutants fail RED: worker capture, #737 OG gate, and public room defaults', async () => {
-  const [cs7, cio] = [await import('../../web/play/s7-binders.ts'), await import('../../web/landing/landing-io.ts')];
-  const ms7 = await mut<typeof cs7>('web/play/s7-binders.ts', /\|\|\s*!v\.captureAllowed/, '');
+  const [cs7, cio] = [
+    await import('../../web/play/controls-diagnostics-binders.ts'),
+    await import('../../web/landing/landing-io.ts'),
+  ];
+  const ms7 = await mut<typeof cs7>('web/play/controls-diagnostics-binders.ts', /\|\|\s*!v\.captureAllowed/, '');
   const mio = await mut<typeof cio>('web/landing/landing-io.ts', /listed: true/g, 'listed: false');
   const raw = `{"roomId":"RM7","roomVersion":1,"engineVersion":"v2","mode":"rollback","listed":true,"hasPassword":false,"captureAllowed":false,"roomOwnerId":"p0","matchHostSlot":0,"attemptId":1,"delay":2,"gameId":null,"romSha256":"${'a'.repeat(64)}","sessionSaveHash":null,"spectatorCount":0,"state":"playing","seats":[${[0, 1, 2, 3].map((i) => `{"slot":${i},"pid":${i ? 'null' : '"p0"'},"name":null,"seatGeneration":1,"connected":${i === 0},"disconnectedAtMs":null,"sfuOnlyPreferred":false,"romReady":true,"sealedAtFrame":null}`).join(',')}]}`;
   const v = RoomViewSchema.parse(JSON.parse(raw));
-  // SAFETY: minimal Document double with getElementById for s7-binders mutant check.
+  // SAFETY: minimal Document double with getElementById for controls-diagnostics-binders mutant check.
   const doc = Object.assign(Object.create(null) satisfies object as Document, { getElementById: () => null });
   let [c, b] = [0, ''];
   const cwf = () => (++c, Promise.resolve(null));

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { evaluatePathGuards } from '../../scripts/check-path-guards.ts';
-import { evaluateUserAgent } from '../../scripts/query-g10-browser-floor.ts';
+import { evaluateUserAgent } from '../../scripts/query-browser-floor-telemetry.ts';
 
 const FLOOR = { chromeMin: 140, edgeMin: 140, firefoxMin: 145, safariMin: '18.4' };
 

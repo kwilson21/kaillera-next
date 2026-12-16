@@ -1,5 +1,5 @@
 /**
- * G6 browser-side bench (served as a module by tests/browser/v2-g6-sfu-bench.mjs).
+ * G6 browser-side bench (served as a module by tests/browser/v2-sfu-datachannel-bench.mjs).
  *
  * Exercises the production transport code, not a re-implementation of it:
  *   - `LiveKitAdapter` (web/transport/livekit-adapter.ts) for the SFU path, incl. its 32 KiB control framing.

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, it, type TestContext } from 'node:test';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
-import { mountPlaySiteChrome } from '../../web/play/s3b-binders.ts';
+import { mountPlaySiteChrome } from '../../web/play/lobby-chrome-binders.ts';
 import { initShellState, type PrimaryScreen } from '../../web/play/shell-machine.ts';
 import { buildPlaySessionContext } from '../../web/play/site-meta-binder.ts';
 import { startVersionGuard } from '../../web/site/version-guard.ts';
@@ -76,7 +76,7 @@ describe('CSP, Play site-chrome integration, architecture boundaries, and <=500 
 
     for (const file of [
       'web/play/index.ts',
-      'web/play/s3b-binders.ts',
+      'web/play/lobby-chrome-binders.ts',
       'web/play/site-meta-binder.ts',
       'web/play/site-meta.ts',
     ]) {

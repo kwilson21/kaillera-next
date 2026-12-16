@@ -27,7 +27,11 @@ const CHILD_DEADLINE_MS = 90_000;
 const NET_DEADLINE_MS = 10_000;
 /** Per-test ceiling so a hung wait turns red instead of hanging the suite. */
 const TEST_TIMEOUT_MS = 150_000;
-const MIGRATED_RUNNERS = ['v2-real-rom-gates.mjs', 'v2-real-rom-g4-g3.mjs', 'v2-real-rom-cross-browser.mjs'];
+const MIGRATED_RUNNERS = [
+  'v2-real-rom-rollback-visual-parity.mjs',
+  'v2-real-rom-null-video-parity-and-step-bench.mjs',
+  'v2-real-rom-cross-browser.mjs',
+];
 
 interface GateServer {
   readonly port: number;
@@ -437,9 +441,13 @@ test('anti-duplication (static, weak by design): migrated runners use the shared
       assert.doesNotMatch(src, forbidden, `${runner} must not re-implement ${forbidden}`);
     }
   }
-  const g4 = readFileSync(join(BROWSER_DIR, 'v2-real-rom-g4-g3.mjs'), 'utf8');
-  assert.match(g4, /loadCoreDist\('null_video'\)/, 'g4-g3 must still require the independently linked null-video core');
-  for (const page of ['g6-page.mjs', 'g12-page.mjs']) {
+  const g4 = readFileSync(join(BROWSER_DIR, 'v2-real-rom-null-video-parity-and-step-bench.mjs'), 'utf8');
+  assert.match(
+    g4,
+    /loadCoreDist\('null_video'\)/,
+    'null-video parity runner must still require the independently linked null-video core',
+  );
+  for (const page of ['v2-sfu-datachannel-bench-page.mjs', 'v2-real-rom-streaming-capture-page.mjs']) {
     const src = readFileSync(join(BROWSER_DIR, page), 'utf8');
     assert.match(src, /from '\/lib-loopback-sfu\.mjs'/);
     assert.doesNotMatch(src, /^const sleep = /m, `${page} must not redeclare sleep`);

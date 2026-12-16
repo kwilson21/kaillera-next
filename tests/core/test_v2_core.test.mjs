@@ -10,7 +10,7 @@ const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 test('C11 v2 core compiles cleanly (-std=c11 -Wall -Wextra -Werror) and passes parity + K4 mutant', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kn-core-v2-'));
-  const bin = join(dir, 'test_v2_core_native');
+  const bin = join(dir, 'core-abi-native');
   try {
     execFileSync(
       'cc',
@@ -27,7 +27,7 @@ test('C11 v2 core compiles cleanly (-std=c11 -Wall -Wextra -Werror) and passes p
         resolve(ROOT, 'core/kn_telemetry_watch.c'),
         resolve(ROOT, 'core/kn_host.c'),
         resolve(ROOT, 'core/kn_host_null_video.c'),
-        resolve(ROOT, 'tests/core/test_v2_core_native.c'),
+        resolve(ROOT, 'tests/core/core-abi-native.c'),
         '-o',
         bin,
       ],
@@ -48,7 +48,7 @@ test('C-HOST-AUDIO: kn_host.c buffers forward-step PCM, and rollback-replay PCM 
   // kn_host.c registers its libretro audio callbacks only under -DKN_LIBRETRO_LINKED (the build the G4 parity harness
   // uses), so this is a second binary: the same -std=c11 -Wall -Wextra -Werror build against a fake libretro core.
   const dir = mkdtempSync(join(tmpdir(), 'kn-core-v2-audio-'));
-  const bin = join(dir, 'test_v2_host_audio_native');
+  const bin = join(dir, 'host-audio-native');
   try {
     const compiled = spawnSync(
       'cc',
@@ -66,7 +66,7 @@ test('C-HOST-AUDIO: kn_host.c buffers forward-step PCM, and rollback-replay PCM 
         resolve(ROOT, 'core/kn_telemetry_watch.c'),
         resolve(ROOT, 'core/kn_host.c'),
         resolve(ROOT, 'core/kn_wasm_bridge.c'),
-        resolve(ROOT, 'tests/core/test_v2_host_audio_native.c'),
+        resolve(ROOT, 'tests/core/host-audio-native.c'),
         '-o',
         bin,
       ],
