@@ -353,3 +353,75 @@
     display: none;
   }
 }
+
+.kn-host-password-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.kn-host-password-input {
+  flex: 1 1 150px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid #35384d;
+  background: #141622;
+  color: #f0f2f8;
+}
+
+.slot-mod-actions,
+.spectator-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+
+.kick-btn,
+.ban-btn,
+.kn-host-password-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid #3c425c;
+  background: #222638;
+  color: #e6e9f2;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.ban-btn {
+  border-color: #7c2d36;
+  background: #471c23;
+  color: #ffd7dc;
+}
+
+.kn-password-dialog {
+  max-width: 360px;
+  border-radius: 10px;
+  border: 1px solid #35384d;
+  background: #181b28;
+  color: #f0f2f8;
+  padding: 18px;
+}
+
+.kn-password-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.kn-password-dialog input {
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid #35384d;
+  background: #11131d;
+  color: #f0f2f8;
+}
+
+.kn-password-dialog div {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}

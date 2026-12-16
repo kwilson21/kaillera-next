@@ -170,6 +170,16 @@ export function vacateLobbySeat(room: RoomDomain, slot: number): void {
   room.roomVersion += 1;
 }
 
+/** Evict seats whose occupying player was kicked or banned mid-match once returning to the lobby. */
+export function clearModeratedSeats(room: RoomDomain): void {
+  for (const s of room.seats) {
+    if (s.pid !== null && !s.connected && (room.bannedPids.has(s.pid) || room.moderatedInPlayPids.has(s.pid))) {
+      vacateLobbySeat(room, s.slot);
+    }
+  }
+  room.moderatedInPlayPids.clear();
+}
+
 export function setRomReady(
   room: RoomDomain,
   pid: string,
@@ -243,6 +253,9 @@ export function updateRoomSettings(
     return fail('FORBIDDEN', 'ROM sharing is disabled in this environment');
   }
   if (patch.mode !== undefined) room.mode = patch.mode;
+  if (patch.password !== undefined) {
+    room.hasPassword = typeof patch.password === 'string' && patch.password.length > 0;
+  }
   if (patch.listed !== undefined) room.listed = patch.listed;
   if (patch.captureAllowed !== undefined) room.captureAllowed = patch.captureAllowed;
   if (patch.romSharing !== undefined) room.romSharing = patch.romSharing;

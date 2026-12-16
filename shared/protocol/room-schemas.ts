@@ -183,6 +183,7 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
       captureAllowed: z.boolean().optional(),
       mode: GameModeSchema.optional(),
       romSharing: z.boolean().optional(),
+      password: z.string().max(128).nullable().optional(),
     })
     .strict(),
   z
@@ -219,6 +220,18 @@ export const ClientWsMessageSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('leave'),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('kick'),
+      targetPid: PlayerIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('ban'),
+      targetPid: PlayerIdSchema,
     })
     .strict(),
   ControlRtcSignalSchema,

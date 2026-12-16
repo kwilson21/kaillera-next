@@ -239,6 +239,7 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
       const sockets = this.state.getWebSockets ? this.state.getWebSockets() : [];
       for (const event of outcome.broadcasts) this.broadcastRaw(sockets, JSON.stringify(event));
       for (const u of outcome.unicasts ?? []) this.unicastRaw(sockets, u.connectionId, JSON.stringify(u.payload));
+      for (const c of outcome.closeConnections ?? []) this.closeRaw(sockets, c.connectionId, c.code, c.reason);
     }
 
     async webSocketClose(ws: WorkerWebSocketLike, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
@@ -275,6 +276,22 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
         if (sock.deserializeAttachment?.()?.connectionId !== connectionId) continue;
         try {
           sock.send(payload);
+        } catch {
+          // Ignore already-closed hibernated socket
+        }
+      }
+    }
+
+    private closeRaw(
+      sockets: readonly WorkerWebSocketLike[],
+      connectionId: string,
+      code: number,
+      reason: string,
+    ): void {
+      for (const sock of sockets) {
+        if (sock.deserializeAttachment?.()?.connectionId !== connectionId) continue;
+        try {
+          sock.close(code, reason);
         } catch {
           // Ignore already-closed hibernated socket
         }

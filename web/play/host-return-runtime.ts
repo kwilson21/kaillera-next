@@ -182,6 +182,7 @@ export const bindSettings = (
       if (ch.listed !== undefined) patch.listed = ch.listed;
       if (Object.keys(patch).length > 0) getWs()?.sendUpdateRoomSettings(patch);
     },
+    onPasswordChange: (password) => void getWs()?.sendUpdateRoomSettings({ password }),
   });
 export function endHostAttemptIfActive(controller: PlaySessionController, checkHostSlot = false): void {
   const v = controller.getLatestView();
@@ -216,6 +217,7 @@ export const NO_JOIN_LINK_FATAL_CODES: ReadonlySet<string> = new Set([
   'ws-connect-timeout',
   'ROOM_NOT_FOUND',
   'ROOM_CLOSED',
+  'BANNED',
 ]);
 export const shouldHideJoinLinkForFatal = (code?: string): boolean =>
   Boolean(code && NO_JOIN_LINK_FATAL_CODES.has(code));
@@ -311,6 +313,11 @@ export function createPlayConnectionGuards(o: {
     vm: { setStatusMessage(m: string): void } | null,
   ): void => {
     if (CLOSED_ROOM_WS_CODES.has(c)) return closedGuard.redirect();
+    if (c === 'KICKED' || c === 'BANNED') {
+      clearRoomReturnTokens(o.launch.roomId, o.getPid());
+      ws.close();
+      return closedGuard.enterFatal(m, c);
+    }
     if (c === 'INVALID_PASSWORD') {
       writeRoomPassword(o.launch.roomId, undefined);
       return promptRoomPassword(

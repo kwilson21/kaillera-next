@@ -12,6 +12,7 @@ import {
   type StorageLike,
 } from './host-settings.ts';
 import { PLAY_IDS } from './play-ids.ts';
+import { mountHostPasswordControl, type HostPasswordControlHandle } from './room-password.ts';
 import { setShown, type ShellBinder } from './shell-binder.ts';
 
 export interface HostSettingsBinderOptions {
@@ -20,6 +21,7 @@ export interface HostSettingsBinderOptions {
   readonly shellBinder?: Pick<ShellBinder, 'dispatch' | 'getState'> | null | undefined;
   readonly getAutoDelayFrames?: (() => number) | undefined;
   readonly onChange?: ((settings: HostSettings, changed: Partial<HostSettings>) => void) | undefined;
+  readonly onPasswordChange?: ((password: string | null) => void) | undefined;
 }
 
 export interface HostSettingsBinderHandle {
@@ -43,7 +45,7 @@ const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
 
 /** Binds host lobby match settings (`#mode-select`, `#opt-*`, `#delay-*`) to `host-settings.ts` and `setShown`. */
 export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettingsBinderHandle {
-  const { doc, shellBinder, onChange } = opts;
+  const { doc, shellBinder, onChange, onPasswordChange } = opts;
   const storage = opts.storage === undefined ? readDefaultStorage() : opts.storage;
   const byId = (id: (typeof PLAY_IDS)[keyof typeof PLAY_IDS]): HTMLElement | null => doc.getElementById(id);
   const modeSelect = asSelect(byId(PLAY_IDS.modeSelect));
@@ -125,6 +127,9 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
 
   const syncFromRoomView = (view: RoomView): void => {
     if (disposed) return;
+    passwordCtrl?.sync(view.hasPassword);
+    const listedEl = toggles[0][1];
+    if (listedEl) listedEl.disabled = view.hasPassword;
     if (settings.listed !== view.listed) {
       settings = { ...settings, listed: view.listed };
       applyControlsDom();
@@ -156,6 +161,14 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
   });
   for (const [key, input] of toggles) listenChange(input, () => input && update({ [key]: input.checked }, false));
 
+  const passwordCtrl: HostPasswordControlHandle | null = onPasswordChange
+    ? mountHostPasswordControl({
+        doc,
+        onSetPassword: (pw) => onPasswordChange(pw),
+        onClearPassword: () => onPasswordChange(null),
+      })
+    : null;
+
   if (settings.mode !== 'rollback') shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
   applyControlsDom();
   syncVisibility();
@@ -167,6 +180,7 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      passwordCtrl?.dispose();
       for (const off of detach.splice(0)) off();
     },
   };

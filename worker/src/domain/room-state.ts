@@ -21,6 +21,7 @@ import {
   setSeatProfile as setLobbySeatProfile,
   setTrainingConsent as setLobbyTrainingConsent,
   updateRoomSettings as updateLobbySettings,
+  clearModeratedSeats,
   vacateLobbySeat,
   validateReconnectClaims as validateLobbyReconnectClaims,
   validateStartAttempt,
@@ -84,6 +85,8 @@ export class RoomDomain {
 
   readonly seats: SeatRecord[];
   readonly spectators = new Map<string, SpectatorRecord>();
+  readonly bannedPids = new Set<string>();
+  readonly moderatedInPlayPids = new Set<string>();
   readonly activeSeals = new Map<number, SealCollection>();
   private readonly resultVotes = new Map<number, number | null>();
   private readonly endedAttemptIds = new Set<number>();
@@ -126,6 +129,7 @@ export class RoomDomain {
       existing.connectionId = connectionId;
       existing.connected = true;
       existing.disconnectedAtMs = null;
+      this.moderatedInPlayPids.delete(pid);
       existing.sfuOnlyPreferred = sfuOnlyPreferred;
       if (this.roomOwnerId === null) this.roomOwnerId = existing.pid;
       if (this.matchHostSlot === null) this.matchHostSlot = existing.slot;
@@ -156,6 +160,7 @@ export class RoomDomain {
     open.deviceType = undefined;
     open.inputType = undefined;
     open.trainingConsent = undefined;
+    this.moderatedInPlayPids.delete(pid);
 
     if (this.roomOwnerId === null) Object.assign(this, { roomOwnerId: pid, ownerDisconnectedAtMs: null });
     if (this.matchHostSlot === null) this.matchHostSlot = open.slot;
@@ -198,30 +203,20 @@ export class RoomDomain {
     return { ignoredStale: false };
   }
 
-  setRomReady(pid: string, ready: boolean, romMeta?: RomMetaInput, nowMs?: number): LobbyOpResult {
-    return setLobbyRomReady(this, pid, ready, romMeta, nowMs);
-  }
+  setRomReady = (pid: string, ready: boolean, romMeta?: RomMetaInput, nowMs?: number): LobbyOpResult =>
+    setLobbyRomReady(this, pid, ready, romMeta, nowMs);
 
-  setPlayerName(pid: string, cleanName: string, nowMs?: number): LobbyOpResult {
-    return setLobbyPlayerName(this, pid, cleanName, nowMs);
-  }
+  setPlayerName = (pid: string, cleanName: string, nowMs?: number): LobbyOpResult =>
+    setLobbyPlayerName(this, pid, cleanName, nowMs);
 
-  setSeatProfile(
-    pid: string,
-    deviceType: DeviceType | undefined,
-    inputType: InputType | undefined,
-    nowMs: number,
-  ): SeatProfileResult {
-    return setLobbySeatProfile(this, pid, deviceType, inputType, nowMs);
-  }
+  setSeatProfile = (pid: string, dt: DeviceType | undefined, it: InputType | undefined, nowMs: number) =>
+    setLobbySeatProfile(this, pid, dt, it, nowMs);
 
-  setTrainingConsent(pid: string, consent: TrainingConsentStatus, nowMs: number): SeatProfileResult {
-    return setLobbyTrainingConsent(this, pid, consent, nowMs);
-  }
+  setTrainingConsent = (pid: string, c: TrainingConsentStatus, t: number): SeatProfileResult =>
+    setLobbyTrainingConsent(this, pid, c, t);
 
-  updateRoomSettings(requesterPid: string, patch: RoomSettingsPatch, nowMs?: number): LobbyOpResult {
-    return updateLobbySettings(this, requesterPid, patch, nowMs);
-  }
+  updateRoomSettings = (pid: string, patch: RoomSettingsPatch, nowMs?: number): LobbyOpResult =>
+    updateLobbySettings(this, pid, patch, nowMs);
 
   claimSlot(
     pid: string,
@@ -250,10 +245,8 @@ export class RoomDomain {
     return joinLobbySpectator(this, pid, connectionId, nowMs, name);
   }
 
-  /** Validate stateless reconnectToken claims `(pid, seatGeneration, attemptId)` (D5, D17). */
-  validateReconnectClaims(pid: string, seatGeneration: number, attemptId: number): number | null {
-    return validateLobbyReconnectClaims(this, pid, seatGeneration, attemptId);
-  }
+  validateReconnectClaims = (pid: string, gen: number, aid: number): number | null =>
+    validateLobbyReconnectClaims(this, pid, gen, aid);
 
   /** Start a new immutable attemptId epoch with fixed delay (D5, D13, D18). */
   startAttempt(
@@ -332,6 +325,7 @@ export class RoomDomain {
     this.resultVotes.clear();
     this.resultConflictLocked = false;
     for (const s of this.seats) s.sealedAtFrame = null;
+    if (this.state === 'lobby') clearModeratedSeats(this);
     this.lastActivityMs = nowMs;
     this.roomVersion += 1;
   }
@@ -439,6 +433,7 @@ export class RoomDomain {
             this.attemptSlots = null;
             this.markAttemptEnded(this.attemptId);
             if (this.mode === 'streaming') this.activeSeals.clear();
+            clearModeratedSeats(this);
           }
         }
         this.roomVersion += 1;
@@ -491,9 +486,7 @@ export class RoomDomain {
 
   /** Monotonically versioned view pushed to LobbyDO (D5). */
   toView(): RoomView {
-    return projectRoomView(
-      this,
-      Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name })),
-    );
+    const specs = Array.from(this.spectators.values(), (s) => ({ pid: s.pid, name: s.name }));
+    return projectRoomView(this, specs);
   }
 }

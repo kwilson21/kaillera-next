@@ -73,6 +73,8 @@ export interface Slice3BindersOptions {
   readonly onCopyLink?: ((url: string) => void) | undefined;
   readonly onNameCommit?: ((normalizedName: string) => void) | undefined;
   readonly onClaimSlot?: ((slot: number) => void) | undefined;
+  readonly onKick?: ((pid: string) => void) | undefined;
+  readonly onBan?: ((pid: string) => void) | undefined;
   readonly onWatchInstead?: (() => void) | undefined;
 }
 
@@ -161,6 +163,8 @@ export interface PlaySlice3WsPort {
   updatePendingName(name: string): void;
   sendSetName(name: string): boolean;
   sendClaimSlot(slot: number): boolean;
+  sendKick?(targetPid: string): boolean;
+  sendBan?(targetPid: string): boolean;
 }
 
 export function emitPlayStartupAnnouncements(): void {
@@ -193,6 +197,8 @@ export function prepSlice3(
         ws?.sendSetName(normalized);
       },
       onClaimSlot: (slot: number): void => void getWs()?.sendClaimSlot(slot),
+      onKick: (pid: string): void => void getWs()?.sendKick?.(pid),
+      onBan: (pid: string): void => void getWs()?.sendBan?.(pid),
       shareUrl,
       onWatchInstead,
     } satisfies Slice3BindersOptions,
@@ -213,7 +219,12 @@ export function mountSlice3Binders(opts: Slice3BindersOptions): Slice3BindersHan
   if (!support.verdict.supported) {
     shellBinder?.dispatch({ type: 'COMPAT_UNSUPPORTED' });
   }
-  const roster = bindRosterDom({ doc, onClaimSlot: opts.onClaimSlot });
+  const roster = bindRosterDom({
+    doc,
+    onClaimSlot: opts.onClaimSlot,
+    onKick: opts.onKick,
+    onBan: opts.onBan,
+  });
   const playerName = bindPlayerNameDom({
     doc,
     initialName: opts.initialName,

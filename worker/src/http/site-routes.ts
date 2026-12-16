@@ -190,6 +190,7 @@ export function projectRoomAnswer(view: RoomView, hostFallback: string | null, r
     host_name: hostSeat?.name ?? hostFallback,
     game_id: view.gameId,
     romName: rom?.game ?? view.romName ?? null,
+    hasPassword: view.hasPassword,
     closed: view.state === 'closed' || (seated.length > 0 && connected.length === 0),
     hostReturnDeadline,
     serverTime: nowMs,

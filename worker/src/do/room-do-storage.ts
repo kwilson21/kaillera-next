@@ -88,7 +88,13 @@ export type RoomBroadcastEvent =
 
 export interface RoomUnicastEvent {
   readonly connectionId: string;
-  readonly payload: ControlRtcSignal;
+  readonly payload: ControlRtcSignal | { readonly type: 'error'; readonly code: string; readonly message: string };
+}
+
+export interface RoomCloseConnection {
+  readonly connectionId: string;
+  readonly code: number;
+  readonly reason: string;
 }
 
 export interface RoomWsOutcome {
@@ -97,6 +103,7 @@ export interface RoomWsOutcome {
   readonly reply: Record<string, string | number | boolean | null | RoomView | ResultSettlement>;
   readonly broadcasts: readonly RoomBroadcastEvent[];
   readonly unicasts?: readonly RoomUnicastEvent[];
+  readonly closeConnections?: readonly RoomCloseConnection[];
 }
 
 export interface RoomCloseOutcome {

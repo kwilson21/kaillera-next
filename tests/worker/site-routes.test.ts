@@ -238,6 +238,7 @@ describe('Worker public site endpoints', () => {
       host_name: 'host1',
       game_id: null,
       romName: null,
+      hasPassword: false,
       closed: false,
       hostReturnDeadline: null,
       serverTime: env.clock.ms,

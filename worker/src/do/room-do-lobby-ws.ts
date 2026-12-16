@@ -7,10 +7,16 @@ import type {
 } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
-import { verifyRoomPassword } from '../auth/password.ts';
+import { hashRoomPassword, verifyRoomPassword } from '../auth/password.ts';
 import { issueReconnectToken, issueSpectatorSfuToken } from '../auth/tokens.ts';
+import { moderateRoomMember } from '../domain/room-moderation.ts';
 import type { RoomDomain, SeatRecord } from '../domain/room-state.ts';
-import { buildJoinedOutcome, buildRoomViewOutcome, validateJoinReconnectToken } from './room-do-http.ts';
+import {
+  buildJoinedOutcome,
+  buildRoomViewOutcome,
+  collectUnbroadcastedSealRequests,
+  validateJoinReconnectToken,
+} from './room-do-http.ts';
 import type { RoomBroadcastEvent, RoomSocketAttachment, RoomWsOutcome } from './room-do-storage.ts';
 
 export interface PlayerProfile {
@@ -36,8 +42,27 @@ export interface LobbyWsContext {
   readonly setGameTitle: (title: string) => void;
   readonly getPlayerProfile: (pid: string) => PlayerProfile | undefined;
   readonly setPlayerProfile: (pid: string, profile: PlayerProfile) => void;
+  readonly setRoomPassword?: (hash: string | null, salt: string | null) => void;
+  readonly bumpPasswordEpoch?: () => number;
+  readonly getPasswordEpoch?: () => number;
+  readonly attachments?: Map<string, RoomSocketAttachment>;
+  readonly activeSealBroadcasted?: Set<string>;
   readonly pruneSfu: () => void;
   readonly commitAndPublish: (nowMs: number, forceRepublish: boolean) => Promise<void>;
+}
+
+export function upsertPlayerProfile(
+  profiles: Map<string, PlayerProfile>,
+  room: RoomDomain,
+  pid: string,
+  profile: PlayerProfile,
+): void {
+  if (!profiles.has(pid) && profiles.size >= 32) {
+    for (const k of profiles.keys()) {
+      if (!room.spectators.has(k) && !room.seats.some((s) => s.pid === k)) profiles.delete(k);
+    }
+  }
+  profiles.set(pid, profile);
 }
 
 export type LobbyClientWsMessage = Extract<
@@ -49,6 +74,8 @@ export type LobbyClientWsMessage = Extract<
       | 'set-input-type'
       | 'set-training-consent'
       | 'update-room-settings'
+      | 'kick'
+      | 'ban'
       | 'claim-slot'
       | 'release-slot';
   }
@@ -60,6 +87,8 @@ const LOBBY_MSG_TYPES = new Set([
   'set-input-type',
   'set-training-consent',
   'update-room-settings',
+  'kick',
+  'ban',
   'claim-slot',
   'release-slot',
 ]);
@@ -73,7 +102,7 @@ export function restoreLobbySocketAttachment(
   playerProfiles: Map<string, PlayerProfile>,
   att: RoomSocketAttachment,
 ): void {
-  if (!room || !att.joined) return;
+  if (!room || !att.joined || room.bannedPids.has(att.pid)) return;
   if (att.playerName) {
     const prev = playerProfiles.get(att.pid);
     playerProfiles.set(att.pid, {
@@ -177,6 +206,7 @@ export async function handleJoinWsMessage(
   const { room, connectionId, attachment, nowMs, wakeBroadcasts } = ctx;
   if (attachment?.joined)
     return wsErr('already_joined', 'WebSocket connection has already joined this room', wakeBroadcasts);
+  if (room.bannedPids.has(msg.pid)) return wsErr('BANNED', 'You have been banned from this room', wakeBroadcasts);
   if (room.hasPassword) {
     const validReconnect =
       msg.role === 'player' && msg.reconnectToken !== undefined
@@ -322,9 +352,72 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
 
   if (msg.type === 'update-room-settings') {
     if (att.role !== 'player') return wsErr('UNAUTHORIZED', 'Player join required', wakeBroadcasts);
+    if (att.pid !== room.roomOwnerId) {
+      return wsErr('UNAUTHORIZED', 'Only roomOwnerId can update room settings', wakeBroadcasts);
+    }
+    if (room.state !== 'lobby')
+      return wsErr('INVALID_STATE', 'Room settings can only be updated in the lobby', wakeBroadcasts);
+    let pwEpoch: number | undefined;
+    let digest: { readonly hashHex: string; readonly saltHex: string } | null | undefined;
+    if (msg.password !== undefined) {
+      pwEpoch = ctx.bumpPasswordEpoch?.();
+      if (typeof msg.password === 'string' && msg.password.length > 0) {
+        digest = await hashRoomPassword(msg.password);
+        if (pwEpoch !== undefined && ctx.getPasswordEpoch && ctx.getPasswordEpoch() !== pwEpoch) {
+          return wsErr('SUPERSEDED', 'Superseded by a newer password update', wakeBroadcasts);
+        }
+      } else {
+        digest = null;
+      }
+    }
     const res = room.updateRoomSettings(att.pid, msg, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'UPDATE_SETTINGS_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
+    if (digest !== undefined) {
+      if (digest) ctx.setRoomPassword?.(digest.hashHex, digest.saltHex);
+      else ctx.setRoomPassword?.(null, null);
+    }
     return commitView(ctx);
+  }
+
+  if (msg.type === 'kick' || msg.type === 'ban') {
+    if (att.role !== 'player') return wsErr('UNAUTHORIZED', 'Player join required', wakeBroadcasts);
+    const mod = moderateRoomMember(room, att.pid, msg.targetPid, msg.type, nowMs);
+    if (!mod.ok) return wsErr(mod.code ?? 'MODERATION_REJECTED', mod.reason ?? 'Rejected', wakeBroadcasts);
+    const evictedIds = new Set(mod.evictedConnectionIds);
+    if (ctx.attachments) {
+      for (const [cid, candidate] of ctx.attachments.entries()) {
+        if (candidate.joined && candidate.pid === msg.targetPid) evictedIds.add(cid);
+      }
+    }
+    const targetConnectionIds = Array.from(evictedIds);
+    for (const cid of targetConnectionIds) ctx.attachments?.delete(cid);
+    ctx.pruneSfu();
+    const sealRequests =
+      mod.departedInPlay && ctx.activeSealBroadcasted
+        ? collectUnbroadcastedSealRequests(room, ctx.activeSealBroadcasted)
+        : [];
+    await ctx.commitAndPublish(nowMs, false);
+    const view = ctx.viewOf(room);
+    const code = msg.type === 'ban' ? 'BANNED' : 'KICKED';
+    const closeCode = msg.type === 'ban' ? 4004 : 4003;
+    const message = msg.type === 'ban' ? 'You have been banned from this room' : 'You have been kicked from this room';
+    const unicasts = targetConnectionIds.map((cid) => ({
+      connectionId: cid,
+      payload: { type: 'error' as const, code, message },
+    }));
+    const closeConnections = targetConnectionIds.map((cid) => ({
+      connectionId: cid,
+      code: closeCode,
+      reason: message,
+    }));
+    return {
+      ok: true,
+      error: null,
+      reply: { type: 'room-view', view },
+      broadcasts: [...wakeBroadcasts, ...sealRequests, { type: 'room-view', view }],
+      unicasts,
+      closeConnections,
+    };
   }
 
   if (msg.type === 'claim-slot') {

@@ -1,20 +1,16 @@
-import { z } from '../../shared/zod-jitless.ts';
-import {
-  AttemptIdSchema,
-  ControlRtcSignalSchema,
-  SlotSchema,
-  type ControlRtcSignal,
-} from '../../shared/protocol/control-schemas.ts';
-import {
-  ClientWsMessageSchema,
-  RoomViewSchema,
-  type ClientWsMessage,
-  type InputType,
-} from '../../shared/protocol/room-schemas.ts';
+import { ControlRtcSignalSchema, type ControlRtcSignal } from '../../shared/protocol/control-schemas.ts';
+import { ClientWsMessageSchema, type ClientWsMessage, type InputType } from '../../shared/protocol/room-schemas.ts';
 
 import { WS_RECONNECT_DEADLINE_MS } from './peer-connection-machine.ts';
 import * as senders from './room-ws-senders.ts';
-import type { MinimalWebSocket, RoomWsClientOptions } from './room-ws-senders.ts';
+import {
+  parseServerWsMessage,
+  ServerWsMessageSchema,
+  type MinimalWebSocket,
+  type RoomWsClientOptions,
+  type ServerWsMessage,
+} from './room-ws-senders.ts';
+export { parseServerWsMessage, ServerWsMessageSchema, type ServerWsMessage };
 export type {
   JoinedReplyInfo,
   MinimalWebSocket,
@@ -26,134 +22,10 @@ export type {
 
 export const WS_CLOSE_SERVICE_RESTART = 1012;
 export const WS_CLOSE_NORMAL = 1000;
+export const WS_CLOSE_KICKED = 4003;
+export const WS_CLOSE_BANNED = 4004;
 export const MAX_RECONNECT_ATTEMPTS = 8;
 export const WS_CONNECT_DEADLINE_MS = 10_000;
-
-/**
- * `sealFrame` is `max(reported) + 1` on the server (`worker/src/domain/seal-frame.ts`) and a `seal-report` may carry
- * up to `0x7fffffff`, so the legal range is one wider than `FrameSchema`.
- */
-const SealFrameSchema = z.number().int().min(0).max(0x80000000);
-
-/** `ResultSettlement` from `worker/src/domain/room-state.ts` (`pending` until every seated player has voted). */
-const ResultSettlementSchema = z
-  .object({
-    attemptId: AttemptIdSchema,
-    status: z.enum(['pending', 'settled', 'unconfirmed-conflict']),
-    winnerSlot: SlotSchema.nullable(),
-  })
-  .strict();
-
-/**
- * EVERY message `RoomDO` sends over the room WebSocket (`worker/src/do/room-do.ts` replies + broadcasts,
- * `room-do-http.ts` seal requests, `room-do-binding.ts` alarm broadcasts). `tests/ts/v2-room-ws-schema.test.ts`
- * drives the real server and fails if a server message type is missing here or a type here is never sent.
- */
-export const ServerWsMessageSchema = z.discriminatedUnion('type', [
-  z
-    .object({
-      type: z.literal('joined'),
-      role: z.enum(['player', 'spectator']),
-      slot: SlotSchema.nullable(),
-      seatGeneration: z.number().int().min(0),
-      reconnectToken: z.string().min(1).max(512).nullable(),
-      spectatorToken: z.string().min(1).max(512).nullable().optional(),
-      view: RoomViewSchema,
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('room-view'),
-      spectatorToken: z.string().min(1).max(512).nullable().optional(),
-      view: RoomViewSchema,
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('attempt-started'),
-      attemptId: AttemptIdSchema,
-      view: RoomViewSchema,
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('seal-request'),
-      attemptId: AttemptIdSchema,
-      departedSlot: SlotSchema,
-      deadlineAtMs: z.number().int().min(0),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('seal-finalized'),
-      attemptId: AttemptIdSchema,
-      departedSlot: SlotSchema,
-      sealFrame: SealFrameSchema,
-    })
-    .strict(),
-  /** Reply to `seal-report`: `finalizedSealFrame` is `null` while other reporters are still outstanding. */
-  z
-    .object({
-      type: z.literal('seal-report-ack'),
-      attemptId: AttemptIdSchema,
-      departedSlot: SlotSchema,
-      finalizedSealFrame: SealFrameSchema.nullable(),
-    })
-    .strict(),
-  /** Reply to `match-result`: the caller's own view of the settlement (may still be `pending`). */
-  z
-    .object({
-      type: z.literal('match-result-status'),
-      settlement: ResultSettlementSchema,
-    })
-    .strict(),
-  /** Broadcast once every seated player has voted (`settled`) or votes conflict (`unconfirmed-conflict`). */
-  z
-    .object({
-      type: z.literal('match-result-settled'),
-      attemptId: AttemptIdSchema,
-      status: z.enum(['settled', 'unconfirmed-conflict']),
-      winnerSlot: SlotSchema.nullable(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('left'),
-      ignoredStale: z.boolean(),
-    })
-    .strict(),
-  ControlRtcSignalSchema,
-  z
-    .object({
-      type: z.literal('rtc-signal-ack'),
-      accepted: z.boolean(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('error'),
-      code: z.string().min(1),
-      message: z.string().min(1),
-    })
-    .strict(),
-]);
-
-export type ServerWsMessage = z.infer<typeof ServerWsMessageSchema>;
-
-/**
- * Parse one inbound text frame. Never throws: malformed JSON, unknown `type`s and schema violations all yield
- * `null` so the caller can ignore them.
- */
-export function parseServerWsMessage(frame: string): ServerWsMessage | null {
-  let candidate: unknown;
-  try {
-    candidate = JSON.parse(frame);
-  } catch {
-    return null;
-  }
-  const parsed = ServerWsMessageSchema.safeParse(candidate);
-  return parsed.success ? parsed.data : null;
-}
 
 function assertExhaustive(_msg: never): void {}
 
@@ -242,6 +114,8 @@ export class RoomWsClient {
   sendEndAttempt = (attemptId: number): boolean => this.send({ type: 'end-attempt', attemptId });
   sendClaimSlot = (slot: number): boolean => this.send({ type: 'claim-slot', slot });
   sendReleaseSlot = (): boolean => this.send({ type: 'release-slot' });
+  sendKick = (targetPid: string): boolean => this.send(senders.buildKickMsg(targetPid));
+  sendBan = (targetPid: string): boolean => this.send(senders.buildBanMsg(targetPid));
   updatePendingName = (name: string): void => {
     const clean = name.trim().slice(0, 24);
     if (clean) this.currentName = clean;
@@ -298,7 +172,8 @@ export class RoomWsClient {
         for (const h of this.rtcSignalHandlers) h(msg.fromSlot, msg);
         return;
       case 'error':
-        if (msg.code === 'INVALID_PASSWORD') {
+        if (msg.code === 'KICKED' || msg.code === 'BANNED') this.closedByClient = true;
+        if (msg.code === 'INVALID_PASSWORD' || msg.code === 'KICKED' || msg.code === 'BANNED') {
           this.clearTimers();
           this.reconnectStartedAtMs = null;
           this.setReconnecting(false);
@@ -462,6 +337,14 @@ export class RoomWsClient {
       this.clearTimers();
       this.ws = null;
       if (this.closedByClient || event.code === WS_CLOSE_NORMAL) return this.setReconnecting(false);
+      if (event.code === WS_CLOSE_KICKED || event.code === WS_CLOSE_BANNED) {
+        this.closedByClient = true;
+        this.setReconnecting(false);
+        const banned = event.code === WS_CLOSE_BANNED;
+        const fallback = banned ? 'You have been banned from this room' : 'You have been kicked from this room';
+        this.opts.onError?.(banned ? 'BANNED' : 'KICKED', event.reason || fallback);
+        return;
+      }
       if (this.reconnectStartedAtMs === null) this.reconnectStartedAtMs = this.resolveNowMs();
       const reconnectDeadlineMs = this.resolvePositiveMs(this.opts.reconnectDeadlineMs, WS_RECONNECT_DEADLINE_MS);
       const remaining = this.remainingReconnectMs(reconnectDeadlineMs);

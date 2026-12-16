@@ -246,20 +246,25 @@ export function persistRoomState(
     JSON.stringify(room.seats.map((s) => s.trainingConsent ?? null)),
     JSON.stringify(Object.fromEntries(room.attemptContributors)),
   );
-  if (room.hasPassword || passwordHash !== null) {
+  if (room.hasPassword || passwordHash !== null || tableExists(sql, 'room_password_meta')) {
     sql.exec(
-      `CREATE TABLE IF NOT EXISTS room_password_meta (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        password_hash TEXT,
-        password_salt TEXT
-      )`,
+      `CREATE TABLE IF NOT EXISTS room_password_meta (id INTEGER PRIMARY KEY CHECK (id = 1), password_hash TEXT, password_salt TEXT)`,
     );
     sql.exec(
-      `INSERT INTO room_password_meta (id, password_hash, password_salt) VALUES (1, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, password_salt = excluded.password_salt`,
+      `INSERT INTO room_password_meta (id, password_hash, password_salt) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, password_salt = excluded.password_salt`,
       passwordHash,
       passwordSalt,
     );
+  }
+  if (room.bannedPids.size > 0 || tableExists(sql, 'room_bans')) {
+    sql.exec(`CREATE TABLE IF NOT EXISTS room_bans (pid TEXT PRIMARY KEY, banned_at_ms INTEGER NOT NULL)`);
+    for (const pid of room.bannedPids) {
+      sql.exec(
+        `INSERT INTO room_bans (pid, banned_at_ms) VALUES (?, ?) ON CONFLICT(pid) DO UPDATE SET banned_at_ms = excluded.banned_at_ms`,
+        pid,
+        nowMs,
+      );
+    }
   }
 }
 
@@ -462,6 +467,13 @@ export function loadPersistedRoomState(
     if (pwRow) {
       passwordHash = asString(pwRow.password_hash);
       passwordSalt = asString(pwRow.password_salt);
+    }
+  }
+
+  if (tableExists(sql, 'room_bans')) {
+    for (const row of sql.exec(`SELECT pid FROM room_bans`).toArray()) {
+      const pid = asString(row.pid);
+      if (pid) domain.bannedPids.add(pid);
     }
   }
 
