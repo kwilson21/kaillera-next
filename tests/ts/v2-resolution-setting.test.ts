@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -188,6 +188,54 @@ describe('desktop render resolution setting & Core C env contract', () => {
 
     desktopCtrl.dispose();
     assert.equal(parent.children.length, 2);
+  });
+
+  it('falls back to globalThis.localStorage when opts.storage is omitted and handles throwing storage', () => {
+    const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const store = makeFakeStorage();
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: store });
+    try {
+      const parent = makeFakeElement('div');
+      const anchor = makeFakeElement('div');
+      parent.appendChild(anchor);
+      const doc = {
+        createElement: (tag: string) => makeFakeElement(tag),
+        getElementById: () => anchor,
+      };
+      const first = mountDesktopResolutionControl({ doc, anchor, desktopSupported: true });
+      const select = parent.children[1]!.children[0]!.children[1]!;
+      select.value = '3';
+      for (const fn of select.listeners.get('change') ?? []) fn();
+      assert.equal(first.getFactor(), 3);
+      first.dispose();
+
+      // Remount with storage omitted must reload saved '3' across sessions/reloads.
+      const reloaded = mountDesktopResolutionControl({ doc, anchor, desktopSupported: true });
+      assert.equal(reloaded.getFactor(), 3);
+      reloaded.dispose();
+
+      // SecurityError on localStorage access degrades cleanly to 1x.
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        get() {
+          throw new Error('SecurityError');
+        },
+      });
+      assert.equal(loadDesktopResFactor(), 1);
+      saveDesktopResFactor(undefined, 4);
+    } finally {
+      if (prevDesc) Object.defineProperty(globalThis, 'localStorage', prevDesc);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  });
+
+  it('cross-res determinism runner fails closed (exit 1) when KN_ROM is missing (K4)', () => {
+    const res = spawnSync(process.execPath, [resolve(REPO_ROOT, 'tests/browser/v2-cross-res-determinism.mjs')], {
+      env: { ...process.env, KN_ROM: '', KN_ROM_URL: '' },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /K4 FAIL-CLOSED:/);
   });
 
   it('compiles Core C kn_host_env.h + kn_host.c and verifies 1x..4x pins without enabling RDRAM copy', () => {

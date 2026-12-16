@@ -40,7 +40,10 @@ self.onmessage = async (ev) => {
 
     const romBuf = new Uint8Array(await (await fetch('/rom.z64')).arrayBuffer());
     if (mod._kn_host_bootstrap_init() !== 0) throw new Error('kn_host_bootstrap_init failed');
-    mod._kn_host_set_res_factor?.(resFactor);
+    if (typeof mod._kn_host_set_res_factor !== 'function') {
+      throw new Error('Core WASM missing required _kn_host_set_res_factor export');
+    }
+    mod._kn_host_set_res_factor(resFactor);
 
     const romPtr = mod._malloc(romBuf.byteLength);
     mod.HEAPU8.set(romBuf, romPtr);
@@ -63,11 +66,12 @@ self.onmessage = async (ev) => {
       cpuHashes[f] = mod._kn_host_rb_cpu_hash() >>> 0;
     }
 
+    const [drawingWidth, drawingHeight] = [gl.drawingBufferWidth, gl.drawingBufferHeight];
     mod._kn_host_rb_destroy();
     mod._kn_host_deinit();
     glExt?.loseContext();
     self.postMessage(
-      { ok: true, resFactor, drawingWidth: gl.drawingBufferWidth, drawingHeight: gl.drawingBufferHeight, rdramHashes, cpuHashes },
+      { ok: true, resFactor, drawingWidth, drawingHeight, rdramHashes, cpuHashes },
       [rdramHashes.buffer, cpuHashes.buffer],
     );
   } catch (err) {
@@ -162,5 +166,5 @@ try {
   );
 } finally {
   await browser.close().catch(() => {});
-  await server.close().catch(() => {});
+  server.close();
 }

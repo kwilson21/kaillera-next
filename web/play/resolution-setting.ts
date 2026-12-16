@@ -101,9 +101,19 @@ export function isDesktopResolutionSupported(
   return true;
 }
 
-export function loadDesktopResFactor(storage?: Pick<Storage, 'getItem'> | null): DesktopResFactor {
+function defaultStorage(): Pick<Storage, 'getItem' | 'setItem'> | null {
   try {
-    return clampResFactor(storage?.getItem(DESKTOP_RES_STORAGE_KEY));
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadDesktopResFactor(storage?: Pick<Storage, 'getItem'> | null): DesktopResFactor {
+  const store = storage === undefined ? defaultStorage() : storage;
+  if (!store) return DEFAULT_DESKTOP_RES_FACTOR;
+  try {
+    return clampResFactor(store.getItem(DESKTOP_RES_STORAGE_KEY));
   } catch {
     return DEFAULT_DESKTOP_RES_FACTOR;
   }
@@ -113,8 +123,10 @@ export function saveDesktopResFactor(
   storage: Pick<Storage, 'setItem'> | null | undefined,
   factor: DesktopResFactor,
 ): void {
+  const store = storage === undefined ? defaultStorage() : storage;
+  if (!store) return;
   try {
-    storage?.setItem(DESKTOP_RES_STORAGE_KEY, String(clampResFactor(factor)));
+    store.setItem(DESKTOP_RES_STORAGE_KEY, String(clampResFactor(factor)));
   } catch {
     // Ignore restricted/full WebStorage.
   }
