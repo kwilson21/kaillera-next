@@ -1,5 +1,15 @@
 /* VGP portrait device breakpoints ported 1:1 from v1 web/src/page/virtual-gamepad/markup.ts */
 
+@media (orientation: portrait) {
+  #virtual-gamepad {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: calc(100svh - 56px - env(safe-area-inset-bottom, 0px));
+    padding-bottom: 10px;
+    pointer-events: auto;
+  }
+}
+
 @media (orientation: portrait) and (max-width: 430px) {
   :root {
     --p-btn-dpad: clamp(24px, 5svh, 34px);
