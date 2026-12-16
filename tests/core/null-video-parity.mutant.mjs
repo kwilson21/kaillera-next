@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runNullVideoParityCheck } from './test_null_video_build.mjs';
+import { runNullVideoParityCheck } from './null-video-parity-harness.mjs';
 
 /**
  * K4 Seeded Negative-Control Mutant for Gate G4 & Contract C-CORE-ABI:

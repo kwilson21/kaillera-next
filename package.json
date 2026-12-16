@@ -5,7 +5,7 @@
     "test:ts": "node --test \"tests/ts/*.test.ts\"",
     "test:worker": "node --test \"tests/worker/*.test.ts\"",
     "test:dst": "node --test \"tests/dst/*.test.ts\"",
-    "test:core": "node --test tests/core/test_v2_core.test.mjs",
+    "test:core": "node --test tests/core/core-abi-and-harnesses.test.mjs",
     "fmt": "oxfmt \"**/*.{js,mjs,mts,ts,css,json,jsonc,yaml,yml,html}\"",
     "fmt:check": "oxfmt --check \"**/*.{js,mjs,mts,ts,css,json,jsonc,yaml,yml,html}\"",
     "lint": "oxlint web/static web/src web/audio web/demo web/input web/netcode web/play web/transport web/workers shared worker deploy/static tests scripts",

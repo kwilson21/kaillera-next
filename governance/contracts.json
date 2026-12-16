@@ -7,8 +7,8 @@
       "description": "Pluggable C11 core ABI links against mupen64plus-libretro-nx, fake_core.c, and null-video target",
       "duePhase": "1A",
       "kind": "native",
-      "testFiles": ["tests/rollback-native/build_native.sh", "tests/core/test_null_video_build.mjs"],
-      "negativeControl": "tests/core/g4-null-video-parity.mutant.mjs",
+      "testFiles": ["tests/rollback-native/build_native.sh", "tests/core/null-video-parity-harness.mjs"],
+      "negativeControl": "tests/core/null-video-parity.mutant.mjs",
       "status": "pending"
     },
     {
@@ -47,8 +47,8 @@
       "description": "Lock-free SPSC SAB ring Core Worker -> AudioWorklet; step audio during replay, suppress SAB writes during replay, flush on attempt change, zero underruns/overruns (G8)",
       "duePhase": "1A",
       "kind": "browser",
-      "testFiles": ["tests/browser/g8-audio-ring.mjs"],
-      "negativeControl": "tests/browser/g8-audio-ring.mutant.mjs",
+      "testFiles": ["tests/browser/v2-sab-audio-ring-sim.mjs"],
+      "negativeControl": "tests/browser/v2-sab-audio-ring-sim.mutant.mjs",
       "status": "pending"
     },
     {
@@ -78,7 +78,7 @@
       "duePhase": "1A",
       "kind": "dst",
       "testFiles": ["tests/dst/netcode-dst.test.ts"],
-      "negativeControl": "tests/dst/mutant-check.test.ts",
+      "negativeControl": "tests/dst/netcode-dst-invariants.mutant.test.ts",
       "status": "pending"
     },
     {

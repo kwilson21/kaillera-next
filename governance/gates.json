@@ -68,7 +68,7 @@
       "departed_slot_seal",
       "historical_counterexample_corpus"
     ],
-    "negativeControlMutantCmd": "node --test tests/dst/mutant-check.test.ts"
+    "negativeControlMutantCmd": "node --test tests/dst/netcode-dst-invariants.mutant.test.ts"
   },
   "gates": {
     "G1": {
@@ -84,7 +84,7 @@
       },
       "outcome": null,
       "evidence": [],
-      "negativeControl": "tests/browser/g1-offscreen-render.mutant.mjs"
+      "negativeControl": "tests/browser/v2-offscreen-render-frames.mutant.mjs"
     },
     "G2": {
       "phase": "1A",
@@ -129,7 +129,7 @@
       },
       "outcome": null,
       "evidence": [],
-      "negativeControl": "tests/core/g4-null-video-parity.mutant.mjs"
+      "negativeControl": "tests/core/null-video-parity.mutant.mjs"
     },
     "G5": {
       "phase": "1A",
@@ -144,7 +144,7 @@
       },
       "outcome": null,
       "evidence": [],
-      "negativeControl": "tests/core/g5-rollback-visual.mutant.mjs"
+      "negativeControl": "tests/core/rollback-framebuffer-parity.mutant.mjs"
     },
     "G6": {
       "phase": "1B",
@@ -191,7 +191,7 @@
       "adaptiveRateControlEnabled": false,
       "outcome": null,
       "evidence": [],
-      "negativeControl": "tests/browser/g8-audio-ring.mutant.mjs"
+      "negativeControl": "tests/browser/v2-sab-audio-ring-sim.mutant.mjs"
     },
     "G9": {
       "phase": "1A",
@@ -237,7 +237,7 @@
       "chosenSafariCaptureMode": null,
       "outcome": null,
       "evidence": [],
-      "negativeControl": "tests/browser/g11-capture-stream.mutant.mjs"
+      "negativeControl": "tests/browser/v2-capture-stream-frames.mutant.mjs"
     },
     "G12": {
       "phase": "1B",

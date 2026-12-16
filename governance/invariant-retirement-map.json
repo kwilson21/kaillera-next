@@ -112,7 +112,7 @@
       "sourceKind": "quint",
       "disposition": "eliminated_by_construction",
       "adrRef": "D12,D13",
-      "targetTest": "tests/browser/g1-offscreen-render.mjs",
+      "targetTest": "tests/browser/v2-real-rom-cross-browser.mjs",
       "duePhase": "1A",
       "rationale": "Replaced by Core Worker OffscreenCanvas WebGL2 + Path 1 vi_frame_done"
     },
@@ -121,9 +121,9 @@
       "sourceKind": "quint",
       "disposition": "ported_to_browser_test",
       "adrRef": "D13,D14",
-      "targetTest": "tests/browser/g1-offscreen-render.mjs",
+      "targetTest": "tests/browser/v2-real-rom-cross-browser.mjs",
       "duePhase": "1A",
-      "rationale": "Verified end-to-end in floor browser suite tests/browser/g1-offscreen-render.mjs"
+      "rationale": "Verified end-to-end in floor browser suite tests/browser/v2-real-rom-cross-browser.mjs"
     },
     {
       "source": "specs/engine_start.qnt",
@@ -265,7 +265,7 @@
       "sourceKind": "quint",
       "disposition": "eliminated_by_construction",
       "adrRef": "D12,D13",
-      "targetTest": "tests/browser/g7-hidden-tab.mjs",
+      "targetTest": "tests/browser/v2-real-rom-cross-browser.mjs",
       "duePhase": "1A",
       "rationale": "RetroArch/EJS rAF scheduler eliminated; Core Worker owns 60 Hz clock"
     },
@@ -1138,7 +1138,7 @@
       "sourceKind": "netplay-invariants",
       "disposition": "ported_to_browser_test",
       "adrRef": "D12,D14",
-      "targetTest": "tests/browser/g7-hidden-tab.mjs",
+      "targetTest": "tests/browser/v2-real-rom-cross-browser.mjs",
       "duePhase": "1A",
       "rationale": "Detection-only stall telemetry retained without auto-recovery side effects"
     },
@@ -1147,7 +1147,7 @@
       "sourceKind": "netplay-invariants",
       "disposition": "eliminated_by_construction",
       "adrRef": "D12,D13",
-      "targetTest": "tests/core/g5-rollback-visual.mjs",
+      "targetTest": "tests/browser/v2-real-rom-rollback-visual-parity.mjs",
       "duePhase": "1A",
       "rationale": "RetroArch/EJS rAF runner eliminated; Core Worker owns 60 Hz clock and Path 1 vi_frame_done returns synchronously"
     },
@@ -1174,7 +1174,7 @@
       "sourceKind": "netplay-invariants",
       "disposition": "ported_to_browser_test",
       "adrRef": "D13,D14",
-      "targetTest": "tests/core/g5-rollback-visual.mjs",
+      "targetTest": "tests/browser/v2-real-rom-rollback-visual-parity.mjs",
       "duePhase": "1A",
       "rationale": "G5 proves pixel-identical framebuffers across 1,000+ forced rollbacks + G4 proves headless == rendered"
     },
@@ -1192,7 +1192,7 @@
       "sourceKind": "netplay-invariants",
       "disposition": "ported_to_browser_test",
       "adrRef": "D12",
-      "targetTest": "tests/browser/g8-audio-ring.mjs",
+      "targetTest": "tests/browser/v2-sab-audio-ring-sim.mjs",
       "duePhase": "1A",
       "rationale": "G8 enforces 0 SAB audio ring underruns/overruns across 10-min rollback match; G5 verifies video"
     },

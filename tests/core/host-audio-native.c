@@ -3,7 +3,7 @@
  * kn_host_audio_* getters in core/kn_wasm_bridge.c, which web/workers/core-audio-drain.ts drains every forward step).
  *
  * kn_host.c only registers `host_retro_audio_sample` / `host_retro_audio_batch` under -DKN_LIBRETRO_LINKED, and they
- * are static, so this binary is built like the G4 parity harness (tests/core/test_null_video_build.mjs): kn_host.c is
+ * are static, so this binary is built like the G4 parity harness (tests/core/null-video-parity-harness.mjs): kn_host.c is
  * compiled with -DKN_LIBRETRO_LINKED=1 against a fake libretro core defined below. The fake core captures the audio
  * callbacks kn_host_bootstrap_init() registers and, inside retro_run(), delivers scripted PCM through BOTH of them
  * (batch + single sample), recording kn_get_replay_depth() at the moment it delivers.

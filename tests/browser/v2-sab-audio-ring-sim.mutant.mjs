@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runG8AudioRingSimulation } from './g8-audio-ring.mjs';
+import { runG8AudioRingSimulation } from './v2-sab-audio-ring-sim.mjs';
 
 /**
  * K4 Seeded Negative-Control Mutant for Gate G8 & Contract C-AUDIO-SPSC-SAB:
