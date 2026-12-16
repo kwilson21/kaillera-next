@@ -34,9 +34,23 @@ export interface SfuMediaTrackLike {
   stop(): void;
 }
 
+export interface SfuRtpEncodingParameters {
+  maxBitrate?: number | undefined;
+  maxFramerate?: number | undefined;
+  networkPriority?: 'very-low' | 'low' | 'medium' | 'high' | undefined;
+  scaleResolutionDownBy?: number | undefined;
+}
+
+export interface SfuRtpSendParameters {
+  encodings?: SfuRtpEncodingParameters[] | undefined;
+  degradationPreference?: 'maintain-framerate' | 'maintain-resolution' | 'balanced' | undefined;
+}
+
 export interface SfuMediaSenderLike {
   readonly track: SfuMediaTrackLike | null;
   replaceTrack(withTrack: SfuMediaTrackLike | null): Promise<void>;
+  getParameters?(): SfuRtpSendParameters;
+  setParameters?(params: SfuRtpSendParameters): Promise<void>;
 }
 
 export interface SfuRemoteStreamLike {
@@ -223,6 +237,7 @@ export interface SfuTransportAdapter extends TransportAdapter {
   ): Promise<boolean>;
   onRemoteMedia?(handler: (event: SfuRemoteMediaEvent) => void): () => void;
   getStreamStats?(): Promise<StreamingHudStats | null>;
+  refreshStatsRtt?(): Promise<number | null>;
   getControlBufferedAmount?(): number;
   onControlBufferLow?(handler: () => void): () => void;
   disconnect(): void;

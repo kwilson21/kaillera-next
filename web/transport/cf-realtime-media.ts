@@ -1,3 +1,4 @@
+import { tuneVideoOfferSdp, tuneVideoSenderParameters } from '../streaming/video-tuning.ts';
 import { z } from '../../shared/zod-jitless.ts';
 import {
   CfSessionDescriptionSchema,
@@ -5,13 +6,47 @@ import {
   type MinimalPeerConnection,
   type MinimalRtpTransceiver,
 } from './cf-realtime-channels.ts';
-import type {
-  SfuMediaSenderLike,
-  SfuMediaTrackLike,
-  SfuPublishedTrack,
-  SfuRemoteMediaEvent,
-  SfuRemoteStreamLike,
+import {
+  extractRtcStreamingStats,
+  type SfuMediaSenderLike,
+  type SfuMediaTrackLike,
+  type SfuPublishedTrack,
+  type SfuRemoteMediaEvent,
+  type SfuRemoteStreamLike,
 } from './sfu-adapter.ts';
+
+export interface LowLatencyReceiverLike {
+  playoutDelayHint?: number | undefined;
+  jitterBufferTarget?: number | null | undefined;
+}
+
+/** Minimizes WebRTC playout delay and jitter buffer target on an incoming track receiver. */
+export function applyLowLatencyReceiver(receiver: LowLatencyReceiverLike | null | undefined): void {
+  if (!receiver) return;
+  try {
+    receiver.playoutDelayHint = 0;
+  } catch {
+    /* ignore unsupported playoutDelayHint */
+  }
+  if ('jitterBufferTarget' in receiver) {
+    try {
+      receiver.jitterBufferTarget = 0;
+    } catch {
+      /* ignore unsupported jitterBufferTarget */
+    }
+  }
+}
+
+/** Samples active candidate-pair RTT (ms) from a PeerConnection's `getStats()` report. */
+export async function sampleCfStatsRttMs(pc: MinimalPeerConnection | null): Promise<number | null> {
+  if (!pc?.getStats) return null;
+  try {
+    const parsed = extractRtcStreamingStats(await pc.getStats(), null);
+    return parsed?.stats.rttMs ?? null;
+  } catch {
+    return null;
+  }
+}
 
 export interface CfMediaTrackSpec {
   readonly location: 'local' | 'remote';
@@ -159,14 +194,15 @@ export async function publishCfMediaTracks(
     for (const track of p.tracks) created.push(p.pc.addTransceiver(track, { direction: 'sendonly' }));
     const offer = await race(p.pc.createOffer(), s);
     if (isDone()) return (await stopSuperseded(), []);
-    await race(p.pc.setLocalDescription(offer), s);
+    const offerSdp = tuneVideoOfferSdp(offer.sdp ?? '');
+    await race(p.pc.setLocalDescription({ type: 'offer', sdp: offerSdp }), s);
     if (isDone()) return (await stopSuperseded(), []);
     const reqTracks: CfMediaTrackSpec[] = created.map((tx, i) => ({
       location: 'local',
       mid: tx.mid ?? String(i),
       trackName: names[i] ?? `kaillera-track-${i}`,
     }));
-    const req = JSON.stringify({ sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' }, tracks: reqTracks });
+    const req = JSON.stringify({ sessionDescription: { type: 'offer', sdp: offerSdp }, tracks: reqTracks });
     const parsed = await postTracksNew(p, req, s);
     if (!parsed || isDone()) return (await stopSuperseded(), []);
     if (parsed.sessionDescription) await race(p.pc.setRemoteDescription(parsed.sessionDescription), s);
@@ -176,9 +212,10 @@ export async function publishCfMediaTracks(
     if (parsed.requiresImmediateRenegotiation) {
       const renegOffer = await race(p.pc.createOffer(), s);
       if (isDone()) return (await stopSuperseded(), []);
-      await race(p.pc.setLocalDescription(renegOffer), s);
+      const renegSdp = tuneVideoOfferSdp(renegOffer.sdp ?? '');
+      await race(p.pc.setLocalDescription({ type: 'offer', sdp: renegSdp }), s);
       if (isDone()) return (await stopSuperseded(), []);
-      const rRaw = await putReneg(p, 'offer', renegOffer.sdp ?? '', s);
+      const rRaw = await putReneg(p, 'offer', renegSdp, s);
       if (isDone()) return (await stopSuperseded(), []);
       const rp = rRaw ? CfRenegotiateResponseSchema.safeParse(rRaw) : null;
       if (rp?.success && rp.data.sessionDescription) {
@@ -187,6 +224,9 @@ export async function publishCfMediaTracks(
       }
     }
     if (isDone()) return (await stopSuperseded(), []);
+    for (let i = 0; i < created.length; i += 1) {
+      if (p.tracks[i]?.kind === 'video') void tuneVideoSenderParameters(created[i]!.sender);
+    }
     transceiversOut?.push(...created.map((tx, i) => ({ tx, mid: parsed.tracks?.[i]?.mid ?? tx.mid ?? null })));
     return created.map((tx, i) => ({
       kind: p.tracks[i]?.kind === 'audio' ? 'audio' : 'video',

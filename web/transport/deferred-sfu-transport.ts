@@ -58,6 +58,10 @@ export class DeferredSfuTransport implements TransportAdapter {
     return this.inner?.getStreamStats?.() ?? Promise.resolve(null);
   }
 
+  refreshStatsRtt(): Promise<number | null> {
+    return this.inner?.refreshStatsRtt ? this.inner.refreshStatsRtt() : Promise.resolve(null);
+  }
+
   async attachAndConnect(
     slot: number,
     credentials: SfuSessionCredentials,

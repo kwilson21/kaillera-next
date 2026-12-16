@@ -7,6 +7,7 @@ import {
   computeAutoDelayFrames,
   DEFAULT_AUTO_DELAY_FRAMES,
   formatEffectiveDelayText,
+  RB_ROLLBACK_BUDGET_FRAMES,
 } from '../../web/play/auto-delay.ts';
 import {
   fetchNeuralWeightsB64,
@@ -62,8 +63,17 @@ test('computeAutoDelayFrames returns 0 for solo, 2f fallback when unmeasured, an
     computeAutoDelayFrames(makeRoomView([0, 1]), 0, () => null),
     DEFAULT_AUTO_DELAY_FRAMES,
   );
+  assert.equal(RB_ROLLBACK_BUDGET_FRAMES, 4);
   assert.equal(
     computeAutoDelayFrames(makeRoomView([0, 1, 2]), 0, (s) => (s === 1 ? 30 : 134)),
+    1,
+  );
+  assert.equal(
+    computeAutoDelayFrames(makeRoomView([0, 1]), 0, () => 200),
+    2,
+  );
+  assert.equal(
+    computeAutoDelayFrames({ ...makeRoomView([0, 1, 2]), mode: 'lockstep' }, 0, (s) => (s === 1 ? 30 : 134)),
     4,
   );
   assert.equal(

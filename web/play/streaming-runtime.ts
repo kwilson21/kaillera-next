@@ -217,10 +217,22 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
     if (rafId === null) rafId = raf(() => ((rafId = null), !disposed && (binder.tick(), syncLoop())));
   };
 
+  let fastSendPending = false;
+  const onGuestInputEvent = (): void => {
+    if (disposed || fastSendPending || binder.getSnapshot().session.role !== 'stream-guest') return;
+    fastSendPending = true;
+    queueMicrotask(() => {
+      fastSendPending = false;
+      if (!disposed && binder.getSnapshot().session.role === 'stream-guest') binder.tick();
+    });
+  };
   const onGesture = (): void => {
     if (!mediaMuted) rawViewer.triggerAudioUnmuteGesture();
   };
   for (const ev of ['pointerdown', 'keydown']) doc.addEventListener?.(ev, onGesture);
+  for (const ev of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'touchstart', 'touchend']) {
+    doc.addEventListener?.(ev, onGuestInputEvent, { passive: true });
+  }
 
   return {
     syncRoomView(view: RoomView): void {
@@ -262,6 +274,9 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
       if (rafId !== null && cancelRaf) cancelRaf(rafId);
       rafId = null;
       for (const ev of ['pointerdown', 'keydown']) doc.removeEventListener?.(ev, onGesture);
+      for (const ev of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'touchstart', 'touchend']) {
+        doc.removeEventListener?.(ev, onGuestInputEvent);
+      }
       binder.dispose();
     },
   };

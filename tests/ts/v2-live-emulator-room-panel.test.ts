@@ -529,6 +529,11 @@ test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask re
     rttConnected = true;
     rttMs = 134;
     handle.applyRoomView(currentView);
+    assert.equal(handle.getAutoDelayFrames(), 1);
+    assert.equal(delayEffective.textContent, 'Auto (1f)');
+
+    rttMs = 267;
+    handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 4);
     assert.equal(delayEffective.textContent, 'Auto (4f)');
     assert.equal(predictorSetting.hidden, false);
@@ -703,13 +708,17 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     await new Promise((r) => setTimeout(r, 15));
     shellBinder.noteOwnRom(true, currentView);
 
-    // Unmeasured SFU RTT lands on fallback 2f instead of synthetic 40ms -> 1f; measured 134ms -> 4f.
+    // Unmeasured SFU RTT lands on fallback 2f; rollback subtracts 4f budget (134ms -> 1f, 200ms -> 2f).
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 2);
     assert.equal(delayEffective.textContent, 'Auto (2f)');
     measuredRtt = 134;
     handle.applyRoomView(currentView);
-    assert.equal(handle.getAutoDelayFrames(), 4);
+    assert.equal(handle.getAutoDelayFrames(), 1);
+    measuredRtt = 200;
+    handle.applyRoomView(currentView);
+    assert.equal(handle.getAutoDelayFrames(), 2);
+    measuredRtt = 134;
 
     // Host switching modeSelect hides #input-predictor-setting in classic/streaming and restores in rollback.
     modeSelect.value = 'classic';

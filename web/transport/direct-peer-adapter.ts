@@ -89,11 +89,13 @@ export class DirectPeerAdapter implements TransportAdapter {
     pc.oniceconnectionstatechange = onStateChange;
     pc.onconnectionstatechange = onStateChange;
     if (isOfferInitiator(this.localSlot, this.remoteSlot)) {
-      this.bindInputsChannel(
-        pc.createDataChannel('inputs', { ordered: false, maxRetransmits: 0 }),
-        probeGeneration,
-        op,
-      );
+      let inputsDc: DirectDataChannelLike;
+      try {
+        inputsDc = pc.createDataChannel('inputs', { ordered: false, maxRetransmits: 0 });
+      } catch {
+        inputsDc = pc.createDataChannel('inputs', { ordered: true });
+      }
+      this.bindInputsChannel(inputsDc, probeGeneration, op);
       void this.runProbeOp(op, probeGeneration, async () => {
         const offer = await pc.createOffer();
         if (this.opSeq !== op) return;

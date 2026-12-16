@@ -18,6 +18,7 @@ import {
   GapAskScheduler,
   missingRemoteSlots,
   normalizeAttempt,
+  PhantomPeerTracker,
   type NormalizedAttempt,
 } from './gap-repair.ts';
 import type { AttemptMode, CoreBridge, DriverHost } from './worker-protocol.ts';
@@ -76,6 +77,7 @@ export class EngineDriver {
   private readonly pausedSealFeeds: Array<readonly [number, number, N64Input]> = [];
   private readonly streamingLatest = new Map<number, N64Input>();
   private readonly gapScheduler = new GapAskScheduler();
+  private readonly phantoms = new PhantomPeerTracker();
   private simFrame = 0;
   private nextTickMs: number;
   private paused = false;
@@ -109,6 +111,7 @@ export class EngineDriver {
     const a = this.attempt;
     this.tracker = new ConfirmedTracker(cfg.attemptId, a.localSlot, a.activeSlots, this.seedFrame);
     this.nextTickMs = this.fpsWindowStartMs = host.nowMs();
+    this.phantoms.resetAll(this.nextTickMs);
   }
 
   getSimFrame(): number {
@@ -129,6 +132,9 @@ export class EngineDriver {
   getConfirmedFrame(): number {
     return this.tracker.getLocalConfirmedFrame();
   }
+  getPhantomSlots(nowMs: number = this.host.nowMs()): number[] {
+    return this.phantoms.collectPhantoms(this.remoteSlots, nowMs);
+  }
   resetResyncBaseline(snapshotFrame: number): void {
     if (this.stopped) return;
     this.pausedSealFeeds.length = 0;
@@ -145,6 +151,7 @@ export class EngineDriver {
     }
     this.clearStall();
     this.fpsWindowStartMs = this.nextTickMs = this.host.nowMs();
+    this.phantoms.resetAll(this.nextTickMs);
     this.fpsWindowFrames = 0;
     this.nextHashCheckpointFrame = snapshotFrame + STATS_EVERY_FRAMES - (snapshotFrame % STATS_EVERY_FRAMES);
   }
@@ -185,7 +192,9 @@ export class EngineDriver {
     if (this.stopped || !this.remoteSlots.includes(slot)) return;
     const seal = this.tracker.getSealFrame(slot);
     if (this.paused && (seal < 0 || frame >= seal)) return;
+    const prevContig = this.tracker.getHighestContiguous(slot);
     if (!this.tracker.recordInput(slot, frame, input)) return;
+    if (this.tracker.getHighestContiguous(slot) > prevContig) this.phantoms.noteAdvance(slot, this.host.nowMs());
     if (this.paused) this.pausedSealFeeds.push([slot, frame, input]);
     else this.bridge.feed(slot, frame, input);
   }
@@ -226,6 +235,7 @@ export class EngineDriver {
     this.paused = false;
     for (const [s, f, inp] of this.pausedSealFeeds.splice(0)) this.bridge.feed(s, f, inp);
     this.nextTickMs = this.fpsWindowStartMs = this.host.nowMs();
+    this.phantoms.resetAll(this.nextTickMs);
     this.fpsWindowFrames = 0;
     [this.stallStartMs, this.stallDeadlineMs, this.tailWaitDeadlineMs] = [null, 0, null];
   }
@@ -295,7 +305,12 @@ export class EngineDriver {
         const missing = this.missingRemoteSlots(this.simFrame);
         return this.stall(now, missing.length > 0 ? missing : this.remoteSlots);
       }
-      this.softThrottledLastStep = frameAdv >= delayFrames + GGPO_SOFT_THROTTLE_OFFSET;
+      const nonPhantom = this.remoteSlots.filter((s) => !this.phantoms.isPhantom(s, now));
+      const activeFrameAdv =
+        nonPhantom.length === 0
+          ? 0
+          : Math.max(...nonPhantom.map((s) => this.simFrame - this.tracker.getHighestContiguous(s)));
+      this.softThrottledLastStep = activeFrameAdv >= delayFrames + GGPO_SOFT_THROTTLE_OFFSET;
     }
 
     const stepPredicted =

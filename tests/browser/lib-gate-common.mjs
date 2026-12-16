@@ -121,7 +121,14 @@ export function percentile(values, q) {
 export async function launchGateChromium(extraArgs = []) {
   const gpuArgs =
     process.platform === 'darwin'
-      ? ['--use-gl=angle', '--use-angle=metal', '--enable-webgl', '--ignore-gpu-blocklist']
+      ? // Software OpenH264 avoids macOS VideoToolbox H.264 encode stall on headless/locked displays while keeping Metal WebGL2.
+        [
+          '--use-gl=angle',
+          '--use-angle=metal',
+          '--enable-webgl',
+          '--ignore-gpu-blocklist',
+          '--disable-accelerated-video-encode',
+        ]
       : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
   // Chromium refuses to start its sandbox as root (typical for CI containers); a root runner has no other option.
   const rootArgs = typeof process.getuid === 'function' && process.getuid() === 0 ? ['--no-sandbox'] : [];

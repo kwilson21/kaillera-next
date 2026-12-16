@@ -2,7 +2,8 @@ import { Unzip, UnzipInflate, UnzipPassThrough, type UnzipFile } from 'fflate';
 
 export const MAX_EXTRACTED_ROM_BYTES = 128 * 1024 * 1024;
 const SLICE_BYTES = 32 * 1024;
-const ROM_ENTRY_RE = /\.(z64|n64|v64)$/i;
+const ASYNC_YIELD_BYTES = 256 * 1024;
+const ROM_ENTRY_RE = /\.(z64|n64|v64|ndd)$/i;
 const hasZipMagic = (b: Uint8Array): boolean =>
   b.byteLength >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
 
@@ -32,9 +33,13 @@ function entryBasename(rawName: string): string | null {
   return ROM_ENTRY_RE.test(lowerBase) ? base : null;
 }
 
-/** Extracts first non-empty `.z64`/`.n64`/`.v64` from `.zip` via `fflate` `Unzip` with `128 MiB` ceiling. */
-export function extractRomFromZip(zipBytes: Uint8Array, maxBytes = MAX_EXTRACTED_ROM_BYTES): ExtractedRomEntry {
-  if (!hasZipMagic(zipBytes)) throw new ZipRomError('corrupt', 'Could not extract ROM from .zip archive.');
+interface ZipExtractor {
+  readonly unzipper: Unzip;
+  isSettled(): boolean;
+  finish(): ExtractedRomEntry;
+}
+
+function createZipExtractor(maxBytes: number): ZipExtractor {
   let [settled, picked, oversized] = [false, false, false];
   let failErr: ZipRomError | null = null;
   let result: ExtractedRomEntry | null = null;
@@ -77,17 +82,70 @@ export function extractRomFromZip(zipBytes: Uint8Array, maxBytes = MAX_EXTRACTED
   });
   unzipper.register(UnzipPassThrough);
   unzipper.register(UnzipInflate);
+
+  return {
+    unzipper,
+    isSettled: () => settled,
+    finish(): ExtractedRomEntry {
+      if (failErr) throw failErr;
+      if (result) return result;
+      if (oversized) throw new ZipRomError('oversized', 'Extracted ROM exceeds 128 MiB limit.');
+      throw new ZipRomError('no-rom', 'No .z64/.n64/.v64 ROM found inside .zip archive.');
+    },
+  };
+}
+
+/** Extracts first non-empty `.z64`/`.n64`/`.v64`/`.ndd` from `.zip` via `fflate` `Unzip` with `128 MiB` ceiling. */
+export function extractRomFromZip(zipBytes: Uint8Array, maxBytes = MAX_EXTRACTED_ROM_BYTES): ExtractedRomEntry {
+  if (!hasZipMagic(zipBytes)) throw new ZipRomError('corrupt', 'Could not extract ROM from .zip archive.');
+  const ext = createZipExtractor(maxBytes);
   try {
-    for (let pos = 0; pos < zipBytes.byteLength && !settled; pos += SLICE_BYTES) {
+    for (let pos = 0; pos < zipBytes.byteLength && !ext.isSettled(); pos += SLICE_BYTES) {
       const end = Math.min(pos + SLICE_BYTES, zipBytes.byteLength);
-      unzipper.push(zipBytes.subarray(pos, end), end >= zipBytes.byteLength);
+      ext.unzipper.push(zipBytes.subarray(pos, end), end >= zipBytes.byteLength);
     }
   } catch {
-    if (failErr) throw failErr;
-    throw new ZipRomError('corrupt', 'Could not extract ROM from .zip archive.');
+    return ext.finish();
   }
-  if (failErr) throw failErr;
-  if (result) return result;
-  if (oversized) throw new ZipRomError('oversized', 'Extracted ROM exceeds 128 MiB limit.');
-  throw new ZipRomError('no-rom', 'No .z64/.n64/.v64 ROM found inside .zip archive.');
+  return ext.finish();
+}
+
+function yieldMacrotask(): Promise<void> {
+  if (typeof MessageChannel === 'function') {
+    return new Promise<void>((resolve) => {
+      const mc = new MessageChannel();
+      mc.port1.onmessage = () => {
+        mc.port1.close();
+        mc.port2.close();
+        resolve();
+      };
+      mc.port2.postMessage(undefined);
+    });
+  }
+  return Promise.resolve();
+}
+
+/** Chunk-yielding async variant of `extractRomFromZip` that avoids blocking the main thread on large zips. */
+export async function extractRomFromZipAsync(
+  zipBytes: Uint8Array,
+  maxBytes = MAX_EXTRACTED_ROM_BYTES,
+  yieldEveryBytes = ASYNC_YIELD_BYTES,
+): Promise<ExtractedRomEntry> {
+  if (!hasZipMagic(zipBytes)) throw new ZipRomError('corrupt', 'Could not extract ROM from .zip archive.');
+  const ext = createZipExtractor(maxBytes);
+  let sinceYield = 0;
+  try {
+    for (let pos = 0; pos < zipBytes.byteLength && !ext.isSettled(); pos += SLICE_BYTES) {
+      const end = Math.min(pos + SLICE_BYTES, zipBytes.byteLength);
+      ext.unzipper.push(zipBytes.subarray(pos, end), end >= zipBytes.byteLength);
+      sinceYield += end - pos;
+      if (!ext.isSettled() && end < zipBytes.byteLength && sinceYield >= yieldEveryBytes) {
+        sinceYield = 0;
+        await yieldMacrotask();
+      }
+    }
+  } catch {
+    return ext.finish();
+  }
+  return ext.finish();
 }

@@ -44,6 +44,7 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_rb_get_frame(): number;
   _kn_host_rb_sample_confirmed_hash(frame: number): number;
   _kn_host_rb_export_snapshot(targetFrame: number, outBuf: number, maxSize: number): number;
+  _kn_host_rb_admission_install?(buf: number, size: number): number;
   _kn_host_rb_install_resync_snapshot(buf: number, size: number): number;
   _kn_host_set_early_video?(enabled: number): void;
   _kn_set_controller_present_mask?: (mask: number) => void;
@@ -75,6 +76,7 @@ export interface LoadedCore {
   applySsb64OnlineCheats?(romSha256: string | null): boolean;
   readNativePause?(romSha256: string | null): NativePause | null;
   exportSnapshot(targetFrame: number): Uint8Array | null;
+  installAdmissionSnapshot?(bytes: Uint8Array): boolean;
   installResyncSnapshot(bytes: Uint8Array): boolean;
   readSessionSave?(): Uint8Array | null;
   readonly bridge: CoreBridge;
@@ -288,6 +290,13 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer):
       return withBuf(core, n, null, (p) =>
         core._kn_host_rb_export_snapshot(targetFrame, p, n) >>> 0 === n ? core.HEAPU8.slice(p, p + n) : null,
       );
+    },
+    installAdmissionSnapshot(bytes) {
+      return withBuf(core, bytes.byteLength, false, (p) => {
+        core.HEAPU8.set(bytes, p);
+        const fn = core._kn_host_rb_admission_install ?? core._kn_host_rb_install_resync_snapshot;
+        return fn(p, bytes.byteLength) === 0;
+      });
     },
     installResyncSnapshot(bytes) {
       return withBuf(core, bytes.byteLength, false, (p) => {

@@ -2,13 +2,15 @@ import { MAX_DELAY, MIN_DELAY, SOLO_DELAY } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 
 export const DEFAULT_AUTO_DELAY_FRAMES = 2;
+export const RB_ROLLBACK_BUDGET_FRAMES = 4;
 const AUTO_DELAY_FRAME_MS = 16.67;
 
 /**
  * Computes optimal fixed delay from live peer RTTs:
  * - Solo (<= 1 connected player): 0 (`SOLO_DELAY`)
  * - Unknown / unmeasured RTT across active remotes: fallback `2`
- * - Otherwise: `clamp(round(maxPeerRttMs / (2 * 16.67)), MIN_DELAY, MAX_DELAY)`
+ * - Otherwise: `clamp(round(maxPeerRttMs / (2 * 16.67)) - budget, MIN_DELAY, MAX_DELAY)`
+ *   where rollback absorbs `RB_ROLLBACK_BUDGET_FRAMES` (4f) and lockstep uses `0`.
  */
 export function computeAutoDelayFrames(
   view: RoomView | null,
@@ -37,8 +39,9 @@ export function computeAutoDelayFrames(
     }
   }
   if (!hasMeasured) return DEFAULT_AUTO_DELAY_FRAMES;
-  const computed = Math.round(maxRttMs / (2 * AUTO_DELAY_FRAME_MS));
-  return Math.max(MIN_DELAY, Math.min(MAX_DELAY, computed));
+  const arrivalFrames = Math.round(maxRttMs / (2 * AUTO_DELAY_FRAME_MS));
+  const budget = view.mode === 'lockstep' ? 0 : RB_ROLLBACK_BUDGET_FRAMES;
+  return Math.max(MIN_DELAY, Math.min(MAX_DELAY, arrivalFrames - budget));
 }
 
 /** Formats the `#delay-effective` readout string consistently across host-settings and live-emulator. */

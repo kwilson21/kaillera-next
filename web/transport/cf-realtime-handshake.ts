@@ -168,12 +168,21 @@ export async function establishCfRealtimeSession(
       throw new Error('Cloudflare Realtime response omitted required inputs/control DataChannel IDs');
     }
 
-    const inputsDc = p.pc.createDataChannel('inputs', {
-      negotiated: true,
-      id: inputsAlloc.id,
-      ordered: false,
-      maxRetransmits: 0,
-    });
+    let inputsDc: MinimalDataChannel;
+    try {
+      inputsDc = p.pc.createDataChannel('inputs', {
+        negotiated: true,
+        id: inputsAlloc.id,
+        ordered: false,
+        maxRetransmits: 0,
+      });
+    } catch {
+      inputsDc = p.pc.createDataChannel('inputs', {
+        negotiated: true,
+        id: inputsAlloc.id,
+        ordered: true,
+      });
+    }
     inputsDc.binaryType = 'arraybuffer';
     inputsDc.onmessage = (ev) => onInputs(ev.data);
 

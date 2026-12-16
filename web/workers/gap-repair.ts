@@ -73,6 +73,30 @@ export function buildGapAskReply(
   return { attemptId, slot: localSlot, startFrame: newest, ackFrame, frames };
 }
 
+export const PEER_PHANTOM_MS = 5_000;
+
+/** Tracks wall-clock progress per remote slot so silent peers are excluded from soft-throttle pacing after 5s. */
+export class PhantomPeerTracker {
+  private readonly lastAdvanceMs = new Float64Array(MAX_PLAYERS).fill(0);
+
+  resetAll(nowMs: number): void {
+    this.lastAdvanceMs.fill(nowMs);
+  }
+
+  noteAdvance(slot: number, nowMs: number): void {
+    if (slot >= 0 && slot < MAX_PLAYERS) this.lastAdvanceMs[slot] = nowMs;
+  }
+
+  isPhantom(slot: number, nowMs: number): boolean {
+    if (slot < 0 || slot >= MAX_PLAYERS) return false;
+    return nowMs - (this.lastAdvanceMs[slot] ?? nowMs) >= PEER_PHANTOM_MS;
+  }
+
+  collectPhantoms(slots: readonly number[], nowMs: number): number[] {
+    return slots.filter((s) => this.isPhantom(s, nowMs));
+  }
+}
+
 /** Rate-limits outbound `gap-ask` requests per remote slot while stalled or hard-throttled. */
 export class GapAskScheduler {
   private readonly lastAskMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);

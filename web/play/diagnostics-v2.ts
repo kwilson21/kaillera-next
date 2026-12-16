@@ -1,10 +1,10 @@
+import { base64ToBytes, createCanvasHealthReader, decodeJpegCanvasHealth } from './canvas-health-decode.ts';
 import { defaultWebStorage, type CapturePolicy, type CaptureStorageLike } from './diagnostics-capture.ts';
 import {
   audioTransition,
   buildLogDumpText,
   diagnosticOptions,
   hashPixels,
-  measureCanvasHealth,
   SCREENSHOT_HEIGHT,
   SCREENSHOT_INTERVAL_FRAMES,
   SCREENSHOT_WIDTH,
@@ -24,13 +24,6 @@ const MAX_LOG_LINES = 500;
 
 function asCanvas(el: HTMLElement | null): HTMLCanvasElement | null {
   return typeof HTMLCanvasElement !== 'undefined' && el instanceof HTMLCanvasElement ? el : null;
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
-  return out;
 }
 
 export type ScreenshotReason = 'periodic' | 'freeze' | 'desync' | 'og';
@@ -62,6 +55,7 @@ export interface DiagnosticsMonitorOptions {
   readonly getMatchId?: (() => string | null) | undefined;
   readonly getAudioState?: (() => string) | undefined;
   readonly sampleRenderHash?: (() => Promise<number> | number) | undefined;
+  readonly sampleWorkerCanvasHealth?: (() => Promise<CanvasHealth | null> | CanvasHealth | null) | undefined;
   readonly captureWorkerFrame?:
     | (() => Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>)
     | undefined;
@@ -105,16 +99,17 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   let lastScreenshotFrame = -1;
   let solidPaleLogged = false;
   let pendingHashSample = false;
-  let inFlightCapture = false;
+  let pendingHealthCheck = false;
+  let inFlightScreenshot = false;
+  let inFlightWorkerCapture: Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> | null = null;
   let captureGen = 0;
   let screenshotCanvas: HTMLCanvasElement | null = null;
   let screenshotCtx: CanvasRenderingContext2D | null = null;
-  let healthCanvas: HTMLCanvasElement | null = null;
-  let healthCtx: CanvasRenderingContext2D | null = null;
   let glPixelBuf: Uint8Array | null = null;
 
   const resolveCanvas = (): HTMLCanvasElement | null =>
     opts.getCanvas?.() ?? asCanvas(doc.getElementById(PLAY_IDS.playCanvas));
+  const healthReader = createCanvasHealthReader(doc, resolveCanvas);
   const getFrame = (): number => opts.getFrame?.() ?? 0;
   const getSlot = (): number => opts.getSlot?.() ?? -1;
 
@@ -134,15 +129,16 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   const dropCanvasCaches = (): void => {
     screenshotCanvas = null;
     screenshotCtx = null;
-    healthCanvas = null;
-    healthCtx = null;
+    healthReader.reset();
     glPixelBuf = null;
     renderLastHash = 0;
     renderLastChangeFrame = 0;
     renderStallLogged = false;
     solidPaleLogged = false;
+    pendingHealthCheck = false;
     lastScreenshotFrame = -1;
-    inFlightCapture = false;
+    inFlightScreenshot = false;
+    inFlightWorkerCapture = null;
     captureGen += 1;
   };
   const unsubPolicy = policy.onChange(dropCanvasCaches);
@@ -186,6 +182,25 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     }
   };
 
+  const requestWorkerCapture = (): Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null> => {
+    if (!opts.captureWorkerFrame) return Promise.resolve(null);
+    if (inFlightWorkerCapture) return inFlightWorkerCapture;
+    const token = ++captureGen;
+    let raw: Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>;
+    try {
+      raw = Promise.resolve(opts.captureWorkerFrame());
+    } catch {
+      raw = Promise.resolve(null);
+    }
+    const pending = raw
+      .catch(() => null)
+      .finally(() => {
+        if (captureGen === token) inFlightWorkerCapture = null;
+      });
+    inFlightWorkerCapture = pending;
+    return pending;
+  };
+
   const captureScreenshotAsync = async (
     reason: ScreenshotReason,
     forcedFrame?: number,
@@ -193,17 +208,17 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     if (disposed || !policy.allowed()) return null;
     if (!opts.captureWorkerFrame) return captureScreenshot(reason, forcedFrame);
     const frameHint = forcedFrame ?? getFrame();
-    if ((reason === 'periodic' && frameHint === lastScreenshotFrame) || inFlightCapture) return null;
+    if ((reason === 'periodic' && frameHint === lastScreenshotFrame) || inFlightScreenshot) return null;
     const startRevision = policy.revision;
-    const token = ++captureGen;
-    inFlightCapture = true;
+    inFlightScreenshot = true;
+    let activeGen = captureGen;
     let cap: { readonly frame: number; readonly bytes: Uint8Array } | null = null;
     try {
-      cap = await opts.captureWorkerFrame();
-    } catch {
-      return null;
+      const work = requestWorkerCapture();
+      activeGen = captureGen;
+      cap = await work;
     } finally {
-      if (captureGen === token) inFlightCapture = false;
+      if (captureGen === activeGen) inFlightScreenshot = false;
     }
     if (disposed || !policy.allowed() || policy.revision !== startRevision || !cap || cap.bytes.byteLength === 0) {
       return null;
@@ -230,23 +245,22 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     return captureScreenshot(reason, frameNum);
   };
 
-  const sampleCanvasHealth = (): CanvasHealth | null => {
+  const sampleCanvasHealth = (): CanvasHealth | null => (disposed ? null : healthReader.sample());
+
+  const sampleCanvasHealthAsync = async (): Promise<CanvasHealth | null> => {
     if (disposed) return null;
-    const canvas = resolveCanvas();
-    if (!canvas || !canvas.width || !canvas.height) return null;
-    try {
-      if (!healthCanvas) {
-        healthCanvas = doc.createElement('canvas');
-        healthCanvas.width = 32;
-        healthCanvas.height = 24;
-        healthCtx = healthCanvas.getContext('2d', { willReadFrequently: true });
+    const direct = sampleCanvasHealth();
+    if (direct) return direct;
+    if (opts.sampleWorkerCanvasHealth) {
+      try {
+        return await opts.sampleWorkerCanvasHealth();
+      } catch {
+        return null;
       }
-      if (!healthCtx) return null;
-      healthCtx.drawImage(canvas, 0, 0, 32, 24);
-      return measureCanvasHealth(healthCtx.getImageData(0, 0, 32, 24).data);
-    } catch {
-      return null;
     }
+    if (!opts.captureWorkerFrame) return null;
+    const cap = await requestWorkerCapture();
+    return cap && cap.bytes.byteLength > 0 ? await decodeJpegCanvasHealth(cap.bytes) : null;
   };
 
   const readCanvasHash = (invokeAsyncSampler: boolean): number | Promise<number> => {
@@ -282,15 +296,10 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     }
     if (!canvas || !canvas.width || !canvas.height) return 0;
     try {
-      if (!healthCanvas) {
-        healthCanvas = doc.createElement('canvas');
-        healthCanvas.width = canvas.width;
-        healthCanvas.height = canvas.height;
-        healthCtx = healthCanvas.getContext('2d', { willReadFrequently: true });
-      }
-      if (!healthCtx) return 0;
-      healthCtx.drawImage(canvas, 0, 0, healthCanvas.width, healthCanvas.height);
-      return hashPixels(healthCtx.getImageData(0, 0, healthCanvas.width, healthCanvas.height).data);
+      const ctx = healthReader.ensureCtx(canvas.width, canvas.height);
+      if (!ctx) return 0;
+      ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height);
+      return hashPixels(ctx.getImageData(0, 0, canvas.width, canvas.height).data);
     } catch {
       return 0;
     }
@@ -341,12 +350,30 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
       inputDeadLogged = true;
     }
 
-    if (policy.allowed() && frameNum > 0 && frameNum <= 300 && frameNum % 60 === 0 && !opts.isNativePaused?.()) {
-      const health = sampleCanvasHealth();
+    const noteSolidPale = (health: CanvasHealth | null, frame: number): void => {
       if (health?.solidPale && !solidPaleLogged) {
         solidPaleLogged = true;
-        log(`CANVAS-HEALTH solidPale=true f=${frameNum}`);
-        triggerScreenshot('freeze', frameNum);
+        log(`CANVAS-HEALTH solidPale=true f=${frame}`);
+        triggerScreenshot('freeze', frame);
+      }
+    };
+
+    if (policy.allowed() && frameNum > 0 && frameNum <= 300 && frameNum % 60 === 0 && !opts.isNativePaused?.()) {
+      const health = sampleCanvasHealth();
+      if (health) {
+        noteSolidPale(health, frameNum);
+      } else if ((opts.sampleWorkerCanvasHealth || opts.captureWorkerFrame) && !pendingHealthCheck) {
+        const rev = policy.revision;
+        pendingHealthCheck = true;
+        void sampleCanvasHealthAsync()
+          .then((workerHealth) => {
+            if (!disposed && policy.allowed() && policy.revision === rev && !opts.isNativePaused?.()) {
+              noteSolidPale(workerHealth, frameNum);
+            }
+          })
+          .finally(() => {
+            pendingHealthCheck = false;
+          });
       }
     }
 
@@ -431,12 +458,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   }
   setShown(doc.getElementById(PLAY_IDS.dumpLogsBtn), options.local);
   setShown(doc.getElementById(PLAY_IDS.toolbarLogs), options.local);
-  wireBtn(PLAY_IDS.dumpLogsBtn, () => {
-    dumpLogs();
-  });
-  wireBtn(PLAY_IDS.toolbarLogs, () => {
-    dumpLogs();
-  });
+  wireBtn(PLAY_IDS.dumpLogsBtn, () => void dumpLogs());
+  wireBtn(PLAY_IDS.toolbarLogs, () => void dumpLogs());
 
   return {
     options,
@@ -445,6 +468,7 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     log,
     checkFreeze,
     sampleCanvasHealth,
+    sampleCanvasHealthAsync,
     captureCanvasHash,
     captureScreenshot,
     captureScreenshotAsync,

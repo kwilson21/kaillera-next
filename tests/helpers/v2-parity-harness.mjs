@@ -36,7 +36,8 @@ const withTimeout = (p, ms, onTo) => {
 export async function launchParityBrowser(extraArgs = []) {
   const gpu =
     process.platform === 'darwin'
-      ? ['--use-gl=angle', '--use-angle=metal', '--enable-webgl']
+      ? // Software OpenH264 avoids macOS VideoToolbox H.264 encode stall on headless/locked displays while keeping Metal WebGL2.
+        ['--use-gl=angle', '--use-angle=metal', '--enable-webgl', '--disable-accelerated-video-encode']
       : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage'];
   const mac = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   const exe = process.env.KN_CHROMIUM || process.env.KN_CHROME_PATH || (existsSync(mac) ? mac : '');

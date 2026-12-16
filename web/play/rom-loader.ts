@@ -10,7 +10,7 @@ import {
   type StoredRomMeta,
 } from './rom-library.ts';
 import { bindRomLibraryDom } from './rom-library-binder.ts';
-import { extractRomFromZip, isZipArchive, ZipRomError } from './rom-zip.ts';
+import { extractRomFromZipAsync, isZipArchive, ZipRomError } from './rom-zip.ts';
 
 /** Wall-clock ROM read/hash/cache deadline matching v1's 15 s ROM-hash ceiling (`web/static/play.js`). */
 export const DEFAULT_ROM_LOAD_TIMEOUT_MS = 15_000;
@@ -251,7 +251,7 @@ export function bindRomLoader(opts: RomLoaderOptions): RomLoaderHandle {
         let romBytes: Uint8Array = bytes;
         if (isZipArchive(file.name, bytes)) {
           onStatus(`Extracting ROM from ${file.name}…`);
-          const extracted = extractRomFromZip(bytes);
+          const extracted = await extractRomFromZipAsync(bytes);
           if (!isActive()) return null;
           romName = extracted.name;
           romBytes = extracted.bytes;

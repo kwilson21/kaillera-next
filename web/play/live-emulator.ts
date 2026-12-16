@@ -256,6 +256,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const sabReader = hasSab ? new InputSabReader(inputSab) : null;
   const controls = bindLiveInputControls(inputSab, doc, {
     gamepadManager: opts.gamepadManager,
+    ownsGamepadLifecycle: false,
     storage: opts.storage,
     getLocalSlot: () => controller.getLocalSlot(),
   });
