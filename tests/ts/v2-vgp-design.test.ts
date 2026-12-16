@@ -305,7 +305,19 @@ test('vgp-design and VGP stylesheets satisfy CSP, cascade overrides, landscape g
   }
 
   const css = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp.css'), 'utf8');
-  assert.match(css, /#virtual-gamepad\s+\.vgp-btn,\s*#virtual-gamepad\s+\.vgp-btn:hover\s*\{[^}]*min-height:\s*0;/s);
+  assert.match(css, /#virtual-gamepad\s+\.vgp-btn\s*\{[^}]*min-height:\s*0;/s);
+  assert.equal(
+    /#virtual-gamepad\s+\.vgp-btn,\s*#virtual-gamepad\s+\.vgp-btn:hover\s*\{/.test(css),
+    false,
+    'hover must not share layout properties with .vgp-btn',
+  );
+  const hoverRule = css.match(/#virtual-gamepad\s+\.vgp-btn:hover\s*\{([^}]*)\}/s);
+  assert.ok(hoverRule, '#virtual-gamepad .vgp-btn:hover rule must exist to suppress generic button:hover');
+  assert.equal(
+    /\b(position|padding|border-radius|width|height|margin|transform)\b/.test(hoverRule[1]!),
+    false,
+    '.vgp-btn:hover must stay paint-only so sticky mobile hover cannot collapse Start/L/R/Z',
+  );
   assert.match(css, /\.vgp-z-portrait\s*\{[^}]*justify-content:\s*flex-start;/s);
   assert.match(css, /\.vgp-design-bar\s+\.vgp-design-btn\s*\{[^}]*min-height:\s*0;/s);
   assert.match(css, /\.vgp-design-bar\s+\.vgp-design-btn:hover/);

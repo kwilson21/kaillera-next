@@ -414,32 +414,70 @@
 }
 
 .kn-password-dialog {
-  max-width: 360px;
-  border-radius: 10px;
-  border: 1px solid #35384d;
-  background: #181b28;
-  color: #f0f2f8;
-  padding: 18px;
+  margin: auto;
+  width: min(24rem, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  border-radius: 14px;
+  border: 1px solid #3c485a;
+  background: #161c24;
+  color: #f5f5f5;
+  padding: 24px 22px 22px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / 60%);
+  font-family: var(--font-body);
+}
+
+.kn-password-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.kn-password-dialog h2 {
+  margin: 0 0 4px;
+  font-size: 1.2rem;
+  line-height: 1.3;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.kn-password-dialog p {
+  margin: 0 0 6px;
+  font-size: 0.94rem;
+  line-height: 1.5;
+  color: #c5cedb;
 }
 
 .kn-password-dialog form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .kn-password-dialog input {
-  padding: 7px 10px;
-  border-radius: 6px;
-  border: 1px solid #35384d;
-  background: #11131d;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #3c485a;
+  background: #0e1218;
   color: #f0f2f8;
+  font-size: 15px;
 }
 
 .kn-password-dialog div {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.kn-password-dialog button {
+  min-height: 48px;
+  padding: 10px 18px;
+  border-radius: 8px;
+  font-size: 0.94rem;
+  font-weight: 600;
+  flex: 1 1 auto;
 }
 
 .kn-res-setting {
