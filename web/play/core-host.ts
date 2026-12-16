@@ -1,5 +1,6 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { WasmWorkerInMessage, WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
+import { canvasSizeForResFactor, clampResFactor } from './resolution-setting.ts';
 
 export interface FrontierWaitHandle {
   done(): void;
@@ -370,7 +371,8 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       throw new Error('This browser does not support OffscreenCanvas WebGL2 Workers.');
     }
     // (2) ... BEFORE the new canvas exists.
-    const canvas = this.replaceCanvas();
+    const resSize = canvasSizeForResFactor(clampResFactor(params.resFactor));
+    const canvas = this.replaceCanvas(resSize.width, resSize.height);
     this.canvas = canvas;
     this.opts.onCanvasReplaced(canvas);
     // (3) new generation, new Worker, canvas + ROM transferred.
@@ -466,14 +468,14 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     await yieldMacrotask();
   }
 
-  private replaceCanvas(): C {
+  private replaceCanvas(width = this.canvas.width || 640, height = this.canvas.height || 480): C {
     const { doc, stage } = this.opts;
     const prev = this.canvas;
     const next = doc.createElement('canvas');
     if (prev.id) next.id = prev.id;
     next.className = prev.className;
-    next.width = prev.width;
-    next.height = prev.height;
+    next.width = width;
+    next.height = height;
     next.tabIndex = prev.tabIndex;
     for (const name of prev.getAttributeNames()) {
       if (!name.startsWith('aria-')) continue;

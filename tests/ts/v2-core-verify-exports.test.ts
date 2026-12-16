@@ -107,12 +107,12 @@ describe('verify-wasm-exports', () => {
     );
   });
 
-  it('passes on unminified WASM with all 63 required exports and catches omissions', () => {
-    assert.equal(REQUIRED_WASM_EXPORTS.length, 63);
+  it('passes on unminified WASM with all 64 required exports and catches omissions', () => {
+    assert.equal(REQUIRED_WASM_EXPORTS.length, 64);
     assert.deepEqual(verifyWasmExports(buildMinimalWasm(REQUIRED_WASM_EXPORTS)), {
       ok: true,
       missing: [],
-      exportCount: 63,
+      exportCount: 64,
     });
     for (const omitted of ['kn_rb_step', 'kn_host_rb_step', 'kn_set_controller_present_mask', 'malloc', 'memory']) {
       const res = verifyWasmExports(buildMinimalWasm(REQUIRED_WASM_EXPORTS.filter((n) => n !== omitted)));
@@ -129,8 +129,8 @@ describe('verify-wasm-exports', () => {
       ok: true,
       missing: [],
       hasMemory: true,
-      funcExportCount: 62,
-      requiredFuncCount: 62,
+      funcExportCount: 63,
+      requiredFuncCount: 63,
     });
     const missingGlue = buildGlueText(funcNames.filter((n) => n !== 'kn_host_rb_step'));
     const glueFail = verifyEmscriptenBundleExports(minifiedWasm, missingGlue);
@@ -138,11 +138,11 @@ describe('verify-wasm-exports', () => {
     assert.deepEqual(glueFail.missing, ['kn_host_rb_step']);
 
     const tooFewFuncs = verifyEmscriptenBundleExports(
-      buildMinimalWasm([...MINIFIED_WASM_FUNCS.slice(0, 61), 'memory']),
+      buildMinimalWasm([...MINIFIED_WASM_FUNCS.slice(0, 62), 'memory']),
       fullGlue,
     );
     assert.equal(tooFewFuncs.ok, false);
-    assert.equal(tooFewFuncs.funcExportCount, 61);
+    assert.equal(tooFewFuncs.funcExportCount, 62);
 
     const noMemory = verifyEmscriptenBundleExports(buildMinimalWasm(MINIFIED_WASM_FUNCS), fullGlue);
     assert.equal(noMemory.ok, false);

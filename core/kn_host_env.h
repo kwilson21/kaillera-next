@@ -109,11 +109,28 @@ static inline bool kn_host_env_match_key(const char *key, const char *pinned) {
   return strncmp(key, "mupen64plus-", 12) == 0 && strcmp(key + 12, pinned) == 0;
 }
 
-static inline const char *kn_host_env_lookup_var(const char *key, bool fb_rdram_copy, bool early_video) {
+static inline int kn_host_clamp_res_factor(int factor) {
+  if (factor < 1) return 1;
+  if (factor > 4) return 4;
+  return factor;
+}
+
+static inline const char *kn_host_env_lookup_var(
+    const char *key, bool fb_rdram_copy, bool early_video, int res_factor) {
+  int clamped = kn_host_clamp_res_factor(res_factor);
   if (kn_host_env_match_key(key, "EnableCopyColorToRDRAM")) return fb_rdram_copy ? "Async" : "Off";
   if (kn_host_env_match_key(key, "EnableCopyDepthToRDRAM")) return fb_rdram_copy ? "FromMem" : "Off";
   if (kn_host_env_match_key(key, "EnableCopyAuxiliaryToRDRAM")) return "False";
   if (kn_host_env_match_key(key, "EarlyVideoPresentation")) return early_video ? "True" : "False";
+  if (kn_host_env_match_key(key, "EnableNativeResFactor") || kn_host_env_match_key(key, "NativeResFactor")) {
+    static const char *const k_factors[] = {"1", "2", "3", "4"};
+    return k_factors[clamped - 1];
+  }
+  if (kn_host_env_match_key(key, "43screensize")) {
+    if (clamped >= 4) return "1280x960";
+    if (clamped == 3) return "960x720";
+    return "640x480";
+  }
 
   static const struct {
     const char *sub;
@@ -122,9 +139,6 @@ static inline const char *kn_host_env_lookup_var(const char *key, bool fb_rdram_
       {"cpucore", "pure_interpreter"},
       {"rdp-plugin", "gliden64"},
       {"rsp-plugin", "hle"},
-      {"43screensize", "640x480"},
-      {"EnableNativeResFactor", "1"},
-      {"NativeResFactor", "1"},
       {"astick-sensitivity", "100"},
       {"astick-deadzone", "0"},
       {"r-cbutton", "C1"},
@@ -150,7 +164,7 @@ static inline const char *kn_host_env_lookup_var(const char *key, bool fb_rdram_
 }
 
 static inline bool kn_host_env_dispatch(
-    unsigned cmd, void *data, bool fb_rdram_copy, bool early_video, bool *vars_dirty) {
+    unsigned cmd, void *data, bool fb_rdram_copy, bool early_video, int res_factor, bool *vars_dirty) {
   if (cmd == 52u) { /* RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION */
     if (data != NULL) *(unsigned *)data = 2u;
     return true;
@@ -184,7 +198,7 @@ static inline bool kn_host_env_dispatch(
       var->value = NULL;
       return false;
     }
-    var->value = kn_host_env_lookup_var(var->key, fb_rdram_copy, early_video);
+    var->value = kn_host_env_lookup_var(var->key, fb_rdram_copy, early_video, res_factor);
     return var->value != NULL;
   }
   return false;

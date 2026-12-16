@@ -425,3 +425,23 @@
   gap: 10px;
   justify-content: flex-end;
 }
+
+.kn-res-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kn-res-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kn-res-select {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid #35384d;
+  background: #141622;
+  color: #f0f2f8;
+}
