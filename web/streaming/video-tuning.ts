@@ -5,116 +5,115 @@ export const VIDEO_MAX_FRAMERATE = 60;
 export const VIDEO_BITRATE_CAP_KBPS = 3000;
 export const DEFAULT_VIDEO_CODEC_ORDER = ['H264', 'VP9', 'VP8'] as const;
 
-/**
- * Reorders `m=video` payload types in an SDP offer/answer so preferred codecs
- * (`H264 > VP9 > VP8`) appear first while keeping RTX `apt=<pt>` payload types
- * paired immediately after their primary payload type.
- */
-export function preferVideoCodecsSdp(sdp: string, preferred: readonly string[] = DEFAULT_VIDEO_CODEC_ORDER): string {
+function mapActiveVideoSections(sdp: string, transform: (chunk: string[]) => string[]): string {
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(/\r?\n/);
-  const mIdx = lines.findIndex((l) => l.startsWith('m=video '));
-  if (mIdx < 0) return sdp;
-
-  let mEnd = lines.length;
-  for (let i = mIdx + 1; i < lines.length; i += 1) {
-    if (lines[i]!.startsWith('m=')) {
-      mEnd = i;
-      break;
+  let cur: string[] = [];
+  const chunks: string[][] = [cur];
+  for (const line of lines) {
+    if (line.startsWith('m=') && cur.length > 0) {
+      cur = [line];
+      chunks.push(cur);
+    } else {
+      cur.push(line);
     }
   }
-
-  const mParts = lines[mIdx]!.trim().split(/\s+/);
-  if (mParts.length <= 4) return sdp;
-  const header = mParts.slice(0, 3);
-  const pts = mParts.slice(3);
-
-  const ptCodec = new Map<string, string>();
-  const rtxByApt = new Map<string, string[]>();
-  const allRtxPts = new Set<string>();
-
-  for (let i = mIdx + 1; i < mEnd; i += 1) {
-    const line = lines[i]!;
-    const rtpmap = /^a=rtpmap:(\d+)\s+([^/\s]+)/i.exec(line);
-    if (rtpmap) {
-      ptCodec.set(rtpmap[1]!, rtpmap[2]!.toUpperCase());
-      continue;
-    }
-    const fmtp = /^a=fmtp:(\d+)\s+.*\bapt=(\d+)/i.exec(line);
-    if (fmtp) {
-      const rtxPt = fmtp[1]!;
-      const primaryPt = fmtp[2]!;
-      allRtxPts.add(rtxPt);
-      const list = rtxByApt.get(primaryPt) ?? [];
-      list.push(rtxPt);
-      rtxByApt.set(primaryPt, list);
-    }
-  }
-
-  const reordered: string[] = [];
-  const used = new Set<string>();
-  const pushWithRtx = (pt: string): void => {
-    if (used.has(pt)) return;
-    used.add(pt);
-    reordered.push(pt);
-    for (const rtx of rtxByApt.get(pt) ?? []) {
-      if (!used.has(rtx) && pts.includes(rtx)) {
-        used.add(rtx);
-        reordered.push(rtx);
-      }
-    }
-  };
-
-  for (const codec of preferred) {
-    const upper = codec.toUpperCase();
-    for (const pt of pts) {
-      if (ptCodec.get(pt) === upper && !allRtxPts.has(pt)) pushWithRtx(pt);
-    }
-  }
-  for (const pt of pts) pushWithRtx(pt);
-
-  lines[mIdx] = `${header.join(' ')} ${reordered.join(' ')}`;
-  return lines.join(eol);
+  let changed = false;
+  const out = chunks.flatMap((chunk) => {
+    const mParts = chunk[0]?.trim().split(/\s+/) ?? [];
+    const inactive = chunk.some((l) => l.trim().toLowerCase() === 'a=inactive');
+    if (mParts[0] !== 'm=video' || mParts[1] === '0' || inactive) return chunk;
+    const next = transform(chunk);
+    if (next !== chunk) changed = true;
+    return next;
+  });
+  return changed ? out.join(eol) : sdp;
 }
 
 /**
- * Adds or updates `b=AS:<kbps>` inside the `m=video` media section (after `c=` when present).
+ * Reorders `m=video` payload types in an SDP offer/answer so preferred codecs
+ * (`H264 > VP9 > VP8`) appear first while keeping RTX `apt=<pt>` payload types
+ * paired immediately after their primary payload type across all active video sections.
+ */
+export function preferVideoCodecsSdp(sdp: string, preferred: readonly string[] = DEFAULT_VIDEO_CODEC_ORDER): string {
+  return mapActiveVideoSections(sdp, (chunk) => {
+    const mParts = chunk[0]!.trim().split(/\s+/);
+    if (mParts.length <= 4) return chunk;
+    const header = mParts.slice(0, 3);
+    const pts = mParts.slice(3);
+
+    const ptCodec = new Map<string, string>();
+    const rtxByApt = new Map<string, string[]>();
+    const allRtxPts = new Set<string>();
+
+    for (let i = 1; i < chunk.length; i += 1) {
+      const line = chunk[i]!;
+      const rtpmap = /^a=rtpmap:(\d+)\s+([^/\s]+)/i.exec(line);
+      if (rtpmap) {
+        ptCodec.set(rtpmap[1]!, rtpmap[2]!.toUpperCase());
+        continue;
+      }
+      const fmtp = /^a=fmtp:(\d+)\s+.*\bapt=(\d+)/i.exec(line);
+      if (fmtp) {
+        const rtxPt = fmtp[1]!;
+        const primaryPt = fmtp[2]!;
+        allRtxPts.add(rtxPt);
+        const list = rtxByApt.get(primaryPt) ?? [];
+        list.push(rtxPt);
+        rtxByApt.set(primaryPt, list);
+      }
+    }
+
+    const reordered: string[] = [];
+    const used = new Set<string>();
+    const pushWithRtx = (pt: string): void => {
+      if (used.has(pt)) return;
+      used.add(pt);
+      reordered.push(pt);
+      for (const rtx of rtxByApt.get(pt) ?? []) {
+        if (!used.has(rtx) && pts.includes(rtx)) {
+          used.add(rtx);
+          reordered.push(rtx);
+        }
+      }
+    };
+
+    for (const codec of preferred) {
+      const upper = codec.toUpperCase();
+      for (const pt of pts) {
+        if (ptCodec.get(pt) === upper && !allRtxPts.has(pt)) pushWithRtx(pt);
+      }
+    }
+    for (const pt of pts) pushWithRtx(pt);
+
+    return [`${header.join(' ')} ${reordered.join(' ')}`, ...chunk.slice(1)];
+  });
+}
+
+/**
+ * Adds or updates `b=AS:<kbps>` inside every active `m=video` media section (after `c=` when present).
  */
 export function addVideoBitrateCapSdp(sdp: string, kbps: number = VIDEO_BITRATE_CAP_KBPS): string {
-  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = sdp.split(/\r?\n/);
-  const mIdx = lines.findIndex((l) => l.startsWith('m=video '));
-  if (mIdx < 0) return sdp;
-
-  let mEnd = lines.length;
-  for (let i = mIdx + 1; i < lines.length; i += 1) {
-    if (lines[i]!.startsWith('m=')) {
-      mEnd = i;
-      break;
+  return mapActiveVideoSections(sdp, (chunk) => {
+    const out: string[] = [];
+    let inserted = false;
+    for (let i = 0; i < chunk.length; i += 1) {
+      const line = chunk[i]!;
+      if (i > 0 && line.startsWith('b=AS:')) continue;
+      if (i > 0 && !inserted && line.startsWith('c=')) {
+        out.push(line, `b=AS:${kbps}`);
+        inserted = true;
+        continue;
+      }
+      if (i > 0 && !inserted && (line.startsWith('a=') || line.startsWith('k='))) {
+        out.push(`b=AS:${kbps}`);
+        inserted = true;
+      }
+      out.push(line);
     }
-  }
-
-  const out: string[] = [];
-  let inserted = false;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const inVideo = i > mIdx && i < mEnd;
-    if (inVideo && line.startsWith('b=AS:')) continue;
-    if (inVideo && !inserted && line.startsWith('c=')) {
-      out.push(line, `b=AS:${kbps}`);
-      inserted = true;
-      continue;
-    }
-    if (inVideo && !inserted && (line.startsWith('a=') || line.startsWith('k='))) {
-      out.push(`b=AS:${kbps}`);
-      inserted = true;
-    }
-    out.push(line);
-  }
-  if (!inserted) {
-    out.splice(mEnd, 0, `b=AS:${kbps}`);
-  }
-  return out.join(eol);
+    if (!inserted) out.push(`b=AS:${kbps}`);
+    return out;
+  });
 }
 
 /** Applies H264>VP9>VP8 preference and `b=AS:3000` cap to a streaming SDP description. */

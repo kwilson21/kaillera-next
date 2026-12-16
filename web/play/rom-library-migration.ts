@@ -1,14 +1,16 @@
 import { KNOWN_ROMS } from '../../shared/roms/known-roms.ts';
 
 export const LEGACY_V1_ROM_DB_NAME = 'kaillera-rom-cache';
+export const LEGACY_V1_MIGRATION_DONE_KEY = 'kn_v2_legacy_rom_migrated_v1';
 const LEGACY_STORE_NAME = 'roms';
 const V2_STORE_NAME = 'roms';
 const DEFAULT_MIGRATION_TIMEOUT_MS = 5_000;
+const HEX_64_RE = /^[a-f0-9]{64}$/i;
 
 export interface LegacyRomRecord {
   readonly sha256?: string | undefined;
-  readonly blob?: ArrayBuffer | undefined;
-  readonly buffer?: ArrayBuffer | undefined;
+  readonly blob?: ArrayBuffer | ArrayBufferView | undefined;
+  readonly buffer?: ArrayBuffer | ArrayBufferView | undefined;
   readonly name?: string | undefined;
   readonly size?: number | undefined;
   readonly sizeBytes?: number | undefined;
@@ -19,9 +21,11 @@ export interface LegacyRomRecord {
   readonly savedAtMs?: number | undefined;
 }
 
+export type LegacyCursorValue = LegacyRomRecord | ArrayBuffer | ArrayBufferView | null | undefined;
+
 export interface MigrationCursor {
-  readonly key?: unknown;
-  readonly value?: LegacyRomRecord | undefined;
+  readonly key?: IDBValidKey | undefined;
+  readonly value?: LegacyCursorValue;
   continue(): void;
 }
 
@@ -61,11 +65,51 @@ export interface MigrationDbLike {
   close(): void;
 }
 
+export interface MigrationStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
 export interface LegacyMigrationDeps {
   readonly openLegacyDb?: (() => Promise<MigrationDbLike | null>) | undefined;
   readonly openTargetDb?: (() => Promise<MigrationDbLike | null>) | undefined;
+  readonly storage?: MigrationStorageLike | null | undefined;
   readonly timeoutMs?: number | undefined;
   readonly withDeadline?: (<T>(work: Promise<T>, fallback: T, timeoutMs: number) => Promise<T>) | undefined;
+}
+
+function resolveMigrationStorage(deps: LegacyMigrationDeps): MigrationStorageLike | null {
+  if (deps.storage !== undefined) return deps.storage;
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readDoneFlag(storage: MigrationStorageLike | null): boolean {
+  try {
+    return storage?.getItem(LEGACY_V1_MIGRATION_DONE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markDoneFlag(storage: MigrationStorageLike | null): void {
+  try {
+    storage?.setItem(LEGACY_V1_MIGRATION_DONE_KEY, '1');
+  } catch {
+    /* ignore */
+  }
+}
+
+function coerceLegacyBuffer(val: LegacyCursorValue): ArrayBuffer | null {
+  if (val instanceof ArrayBuffer) return val;
+  if (ArrayBuffer.isView(val)) {
+    const view = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    return view.slice().buffer;
+  }
+  return null;
 }
 
 let sessionMigrationPromise: Promise<number> | null = null;
@@ -137,8 +181,17 @@ async function readLegacyEntries(
         cur.onsuccess = () => {
           const c = cur.result;
           if (!c) return resolve(items);
-          if (c.value && typeof c.value === 'object') {
-            items.push({ key: typeof c.key === 'string' ? c.key : null, row: c.value });
+          const key = typeof c.key === 'string' || typeof c.key === 'number' ? String(c.key) : null;
+          const directBuf = coerceLegacyBuffer(c.value);
+          if (directBuf) {
+            items.push({ key, row: { blob: directBuf } });
+          } else if (
+            c.value &&
+            typeof c.value === 'object' &&
+            !(c.value instanceof ArrayBuffer) &&
+            !ArrayBuffer.isView(c.value)
+          ) {
+            items.push({ key, row: c.value });
           }
           c.continue();
         };
@@ -158,17 +211,19 @@ async function writeMissingToV2(
   items: ReadonlyArray<{ key: string | null; row: LegacyRomRecord }>,
   timeoutMs: number,
   runTimed: <T>(work: Promise<T>, fallback: T, ms: number) => Promise<T>,
-): Promise<number> {
+): Promise<{ migrated: number; allCompleted: boolean }> {
   let migrated = 0;
+  let allCompleted = true;
   for (const item of items) {
-    const buf = item.row.blob instanceof ArrayBuffer ? item.row.blob : item.row.buffer;
-    if (!(buf instanceof ArrayBuffer) || buf.byteLength === 0) continue;
-    const rawSha = item.row.sha256 ?? item.key ?? (await digestSha256Hex(buf));
-    const sha256 = rawSha.trim().toLowerCase();
+    const buf = coerceLegacyBuffer(item.row.blob) ?? coerceLegacyBuffer(item.row.buffer);
+    if (!buf || buf.byteLength === 0) continue;
+    const rawCandidate = item.row.sha256?.trim() || (item.key?.trim() ?? '');
+    const sha256 = (HEX_64_RE.test(rawCandidate) ? rawCandidate : await digestSha256Hex(buf)).toLowerCase();
     if (!sha256) continue;
 
-    const inserted = await runTimed(
-      new Promise<boolean>((resolve) => {
+    const status = await runTimed<'inserted' | 'exists' | 'error'>(
+      new Promise<'inserted' | 'exists' | 'error'>((resolve) => {
+        let alreadyPresent = false;
         try {
           const tx = targetDb.transaction(V2_STORE_NAME, 'readwrite');
           const store = tx.objectStore(V2_STORE_NAME);
@@ -178,7 +233,9 @@ async function writeMissingToV2(
               sha256,
               name: (typeof item.row.name === 'string' && item.row.name
                 ? item.row.name
-                : `${sha256.slice(0, 8)}.z64`
+                : known?.game
+                  ? `${known.game}.z64`
+                  : `${sha256.slice(0, 8)}.z64`
               ).slice(0, 120),
               sizeBytes: buf.byteLength,
               savedAtMs:
@@ -196,48 +253,63 @@ async function writeMissingToV2(
           const getReq = store.get?.(sha256);
           if (getReq) {
             getReq.onsuccess = () => {
-              if (getReq.result) return resolve(false);
+              if (getReq.result) {
+                alreadyPresent = true;
+                resolve('exists');
+                return;
+              }
               putEntry();
             };
-            getReq.onerror = () => resolve(false);
+            getReq.onerror = () => resolve('error');
           } else {
             putEntry();
           }
-          tx.oncomplete = () => resolve(true);
-          tx.onerror = () => resolve(false);
-          tx.onabort = () => resolve(false);
+          tx.oncomplete = () => resolve(alreadyPresent ? 'exists' : 'inserted');
+          tx.onerror = () => resolve('error');
+          tx.onabort = () => resolve('error');
         } catch {
-          resolve(false);
+          resolve('error');
         }
       }),
-      false,
+      'error',
       timeoutMs,
     );
-    if (inserted) migrated += 1;
+    if (status === 'inserted') migrated += 1;
+    else if (status === 'error') allCompleted = false;
   }
-  return migrated;
+  return { migrated, allCompleted };
 }
 
 /**
  * Lazily copies ROM entries from v1 IndexedDB `'kaillera-rom-cache'` into v2 `'kaillera-next-v2-roms'`
- * once per session without creating an empty legacy DB when none exists.
+ * once across reloads without creating an empty legacy DB or re-importing deleted ROMs.
  */
 export async function migrateLegacyV1RomCache(deps: LegacyMigrationDeps): Promise<number> {
+  const storage = resolveMigrationStorage(deps);
+  if (readDoneFlag(storage)) return 0;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_MIGRATION_TIMEOUT_MS;
   const runTimed = deps.withDeadline ?? (<T>(work: Promise<T>, fallback: T): Promise<T> => work.catch(() => fallback));
   const legacyDb = await (deps.openLegacyDb ? deps.openLegacyDb() : openExistingLegacyDb(timeoutMs, runTimed));
-  if (!legacyDb) return 0;
+  if (!legacyDb) {
+    markDoneFlag(storage);
+    return 0;
+  }
   let items: Array<{ key: string | null; row: LegacyRomRecord }> = [];
   try {
     items = await readLegacyEntries(legacyDb, timeoutMs, runTimed);
   } finally {
     legacyDb.close();
   }
-  if (items.length === 0) return 0;
+  if (items.length === 0) {
+    markDoneFlag(storage);
+    return 0;
+  }
   const targetDb = await deps.openTargetDb?.();
   if (!targetDb) return 0;
   try {
-    return await writeMissingToV2(targetDb, items, timeoutMs, runTimed);
+    const result = await writeMissingToV2(targetDb, items, timeoutMs, runTimed);
+    if (result.allCompleted) markDoneFlag(storage);
+    return result.migrated;
   } finally {
     targetDb.close();
   }

@@ -27,7 +27,7 @@ export function stepStickAxis(state: StickAxisState, raw: number, band: number, 
   if (raw === state.held) {
     return { held: state.held, cand: state.cand, count: 0 };
   }
-  if (raw === 0 || raw - state.held >= band || state.held - raw >= band) {
+  if (raw === 0 || raw - state.held > band || state.held - raw > band) {
     return { held: raw, cand: state.cand, count: 0 };
   }
   const count = raw === state.cand ? state.count + 1 : 1;

@@ -8,8 +8,20 @@ import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { bindLiveInputControls, N64_BTN_A, N64_BTN_Z } from '../../web/play/controls.ts';
 import { startCapturePolicy } from '../../web/play/diagnostics-capture.ts';
 import { createDiagnosticsMonitor } from '../../web/play/diagnostics-v2.ts';
-import { listCachedRoms, type RomDbLike, type RomIdbStore, type RomIdbTx } from '../../web/play/rom-library.ts';
-import { resetLegacyMigrationState, type MigrationDbLike } from '../../web/play/rom-library-migration.ts';
+import {
+  listCachedRoms,
+  sha256RomBytes,
+  type RomDbLike,
+  type RomIdbStore,
+  type RomIdbTx,
+} from '../../web/play/rom-library.ts';
+import {
+  LEGACY_V1_MIGRATION_DONE_KEY,
+  resetLegacyMigrationState,
+  type LegacyCursorValue,
+  type MigrationDbLike,
+  type MigrationStorageLike,
+} from '../../web/play/rom-library-migration.ts';
 import { extractRomFromZip, extractRomFromZipAsync } from '../../web/play/rom-zip.ts';
 import { mountStreamingRuntime } from '../../web/play/streaming-runtime.ts';
 import {
@@ -22,6 +34,10 @@ import {
   VIDEO_MAX_FRAMERATE,
 } from '../../web/streaming/video-tuning.ts';
 import { CfRealtimeAdapter } from '../../web/transport/cf-realtime-adapter.ts';
+import {
+  createDefaultPeerConnection,
+  type BrowserRtcPeerConnectionLike,
+} from '../../web/transport/cf-realtime-channels.ts';
 import { applyLowLatencyReceiver, sampleCfStatsRttMs } from '../../web/transport/cf-realtime-media.ts';
 import { DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
 import {
@@ -36,16 +52,18 @@ import { mountVgpView } from '../../web/ui/virtual-gamepad/vgp-view.ts';
 import { EngineDriver, type CoreBridge, type DriverHost } from '../../web/workers/engine-driver.ts';
 import { PEER_PHANTOM_MS, PhantomPeerTracker } from '../../web/workers/gap-repair.ts';
 
-test('stick deadband filters +-2 jitter, allows 1-unit settle after 4 frames, and resets cleanly', () => {
+test('stick deadband filters +-2 jitter, allows settle after 4 frames, passes 3-unit jump, and resets cleanly', () => {
   const filter = createStickDeadband();
   assert.equal(filter({ buttons: 0, lx: 53, ly: 0, cx: 0, cy: 0 }).lx, 53);
-  assert.equal(filter({ buttons: 0, lx: 54, ly: 0, cx: 0, cy: 0 }).lx, 53);
+  assert.equal(filter({ buttons: 0, lx: 55, ly: 0, cx: 0, cy: 0 }).lx, 53);
   assert.equal(filter({ buttons: 0, lx: 53, ly: 0, cx: 0, cy: 0 }).lx, 53);
-  assert.equal(filter({ buttons: 0, lx: 54, ly: 0, cx: 0, cy: 0 }).lx, 53);
-  assert.equal(filter({ buttons: 0, lx: 54, ly: 0, cx: 0, cy: 0 }).lx, 53);
-  assert.equal(filter({ buttons: 0, lx: 54, ly: 0, cx: 0, cy: 0 }).lx, 53);
-  // 4th consecutive read settles to 54
-  assert.equal(filter({ buttons: 0, lx: 54, ly: 0, cx: 0, cy: 0 }).lx, 54);
+  assert.equal(filter({ buttons: 0, lx: 55, ly: 0, cx: 0, cy: 0 }).lx, 53);
+  assert.equal(filter({ buttons: 0, lx: 55, ly: 0, cx: 0, cy: 0 }).lx, 53);
+  assert.equal(filter({ buttons: 0, lx: 55, ly: 0, cx: 0, cy: 0 }).lx, 53);
+  // 4th consecutive read settles to 55
+  assert.equal(filter({ buttons: 0, lx: 55, ly: 0, cx: 0, cy: 0 }).lx, 55);
+  // +3 jump (beyond default band=2) passes immediately without waiting 4 frames
+  assert.equal(filter({ buttons: 0, lx: 58, ly: 0, cx: 0, cy: 0 }).lx, 58);
   assert.equal(filter({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }).lx, 0);
 
   assert.equal(filter({ buttons: 0, lx: 60, ly: 0, cx: 0, cy: 0 }).lx, 60);
@@ -519,6 +537,56 @@ test('PhantomPeerTracker excludes silent peer from GGPO soft throttle after 5s a
   assert.equal(steps, 0);
 });
 
+test('diagnostics checkFreeze falls back asynchronously to worker health sampler when local 2d is unavailable', async () => {
+  const docTarget = new EventTarget();
+  // SAFETY: minimal Document stub returning null elements for diagnostics OffscreenCanvas/worker health test.
+  const doc = Object.assign(Object.assign(docTarget, Object.create(null)) satisfies object as Document, {
+    visibilityState: 'visible',
+    getElementById: () => null,
+    createElement: () => {
+      throw new Error('no 2d canvas');
+    },
+  });
+  const policy = startCapturePolicy({
+    doc,
+    search: '',
+    localStorage: null,
+    sessionStorage: null,
+    storageEventTarget: null,
+  });
+  const capturedReasons: string[] = [];
+  const diag = createDiagnosticsMonitor({
+    doc,
+    policy,
+    localStorage: null,
+    getFrame: () => 60,
+    sampleWorkerCanvasHealth: async () => ({
+      meanR: 250,
+      meanG: 250,
+      meanB: 250,
+      brightness: 250,
+      stdev: 0,
+      range: 0,
+      paleRatio: 1,
+      yellowGreenRatio: 0,
+      solidPale: true,
+    }),
+    captureWorkerFrame: async () => ({ frame: 60, bytes: new Uint8Array([0xff, 0xd8, 0xff]) }),
+    onScreenshot: (cap) => {
+      capturedReasons.push(cap.reason);
+    },
+  });
+  diag.checkFreeze({ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    diag.logLines.some((l) => l.includes('CANVAS-HEALTH solidPale=true f=60')),
+    true,
+  );
+  assert.deepEqual(capturedReasons, ['freeze']);
+  diag.dispose();
+  policy.dispose();
+});
+
 test('diagnostics sampleCanvasHealthAsync falls back to worker health sampler', async () => {
   const docTarget = new EventTarget();
   // SAFETY: minimal Document stub returning null elements for diagnostics OffscreenCanvas/worker health test.
@@ -571,27 +639,22 @@ test('rom-zip supports .ndd entries and async chunked extraction', async () => {
   assert.equal(out.bytes.byteLength, bigNdd.byteLength);
 });
 
-test('rom-library migrates v1 kaillera-rom-cache entries into v2 store once', async () => {
-  resetLegacyMigrationState();
-  const legacyBytes = new Uint8Array([0x80, 0x37, 0x12, 0x40, 9, 8, 7, 6]);
-  const v1Rows = [
-    {
-      key: 'a'.repeat(64),
-      value: {
-        blob: legacyBytes.buffer,
-        name: 'LegacySmash.z64',
-        size: legacyBytes.byteLength,
-        source: 'local',
-        verified: false,
-        addedAt: 12345,
-      },
-    },
-  ];
+interface FakeCursorReq {
+  result: { key: string | number; value: LegacyCursorValue; continue: () => void } | null;
+  onsuccess: ((ev: Event) => void) | null;
+  onerror: null;
+}
+
+function createInMemoryMigrationHarnesses(v1Rows: ReadonlyArray<{ key: string; value: LegacyCursorValue }>) {
+  const memStore = new Map<string, string>();
+  const storage: MigrationStorageLike = {
+    getItem: (k) => memStore.get(k) ?? null,
+    setItem: (k, v) => void memStore.set(k, v),
+  };
   const v2Map = new Map<
     string,
     { sha256: string; name: string; sizeBytes: number; savedAtMs: number; buffer?: ArrayBuffer | undefined }
   >();
-
   const makeLegacyDb = (): MigrationDbLike => ({
     transaction: () => ({
       oncomplete: null,
@@ -600,16 +663,7 @@ test('rom-library migrates v1 kaillera-rom-cache entries into v2 store once', as
       objectStore: () => ({
         openCursor: () => {
           let idx = 0;
-          interface FakeCursorReq {
-            result: { key: unknown; value: (typeof v1Rows)[0]['value']; continue: () => void } | null;
-            onsuccess: ((ev: Event) => void) | null;
-            onerror: null;
-          }
-          const req: FakeCursorReq = {
-            result: null,
-            onsuccess: null,
-            onerror: null,
-          };
+          const req: FakeCursorReq = { result: null, onsuccess: null, onerror: null };
           const advance = () => {
             if (idx < v1Rows.length) {
               const row = v1Rows[idx]!;
@@ -627,7 +681,6 @@ test('rom-library migrates v1 kaillera-rom-cache entries into v2 store once', as
     }),
     close: () => {},
   });
-
   const makeV2Db = (): RomDbLike => ({
     transaction: () => {
       const tx: RomIdbTx = {
@@ -665,13 +718,136 @@ test('rom-library migrates v1 kaillera-rom-cache entries into v2 store once', as
     },
     close: () => {},
   });
+  return { memStore, storage, v2Map, makeLegacyDb, makeV2Db };
+}
+
+test('rom-library migrates v1 kaillera-rom-cache entries into v2 store once and persists done marker', async () => {
+  resetLegacyMigrationState();
+  const legacyBytes = new Uint8Array([0x80, 0x37, 0x12, 0x40, 9, 8, 7, 6]);
+  const { memStore, storage, v2Map, makeLegacyDb, makeV2Db } = createInMemoryMigrationHarnesses([
+    {
+      key: 'a'.repeat(64),
+      value: {
+        blob: legacyBytes.buffer,
+        name: 'LegacySmash.z64',
+        size: legacyBytes.byteLength,
+        source: 'local',
+        verified: false,
+        addedAt: 12345,
+      },
+    },
+  ]);
 
   const listed = await listCachedRoms({
     openLegacyDb: async () => makeLegacyDb(),
     openDb: async () => makeV2Db(),
+    migrationStorage: storage,
   });
   assert.equal(listed.length, 1);
   assert.equal(listed[0]?.sha256, 'a'.repeat(64));
   assert.equal(listed[0]?.name, 'LegacySmash.z64');
   assert.equal(listed[0]?.savedAtMs, 12345);
+  assert.equal(memStore.get(LEGACY_V1_MIGRATION_DONE_KEY), '1');
+
+  // Simulate user deleting the ROM and reloading in a new session: done flag prevents re-import.
+  v2Map.clear();
+  resetLegacyMigrationState();
+  const afterReload = await listCachedRoms({
+    openLegacyDb: async () => makeLegacyDb(),
+    openDb: async () => makeV2Db(),
+    migrationStorage: storage,
+  });
+  assert.equal(afterReload.length, 0);
+});
+
+test('rom-library migrates bare ArrayBuffer stored under v1 current key using sha256 digest', async () => {
+  resetLegacyMigrationState();
+  const rawBytes = new Uint8Array([0x80, 0x37, 0x12, 0x40, 1, 2, 3, 4, 5, 6]);
+  const expectedSha = await sha256RomBytes(rawBytes);
+  const { storage, makeLegacyDb, makeV2Db } = createInMemoryMigrationHarnesses([
+    { key: 'current', value: rawBytes.buffer },
+  ]);
+  const listed = await listCachedRoms({
+    openLegacyDb: async () => makeLegacyDb(),
+    openDb: async () => makeV2Db(),
+    migrationStorage: storage,
+  });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.sha256, expectedSha);
+  assert.notEqual(listed[0]?.sha256, 'current');
+});
+
+test('createDefaultPeerConnection forwards sender getParameters/setParameters to tuneVideoSenderParameters', async () => {
+  let storedParams: RTCRtpSendParameters = {
+    transactionId: 'tx-1',
+    codecs: [],
+    headerExtensions: [],
+    rtcp: {},
+    encodings: [{ active: true }],
+  };
+  const fakeBrowserPc: BrowserRtcPeerConnectionLike = {
+    signalingState: 'stable',
+    createDataChannel: () => {
+      throw new Error('unused');
+    },
+    createOffer: async () => ({ type: 'offer', sdp: 'v=0' }),
+    createAnswer: async () => ({ type: 'answer', sdp: 'v=0' }),
+    setLocalDescription: async () => {},
+    setRemoteDescription: async () => {},
+    addTransceiver: () => ({
+      mid: '0',
+      sender: {
+        track: null,
+        replaceTrack: async () => {},
+        getParameters: () => storedParams,
+        setParameters: async (next: RTCRtpSendParameters) => {
+          storedParams = next;
+        },
+      },
+      stop: () => {},
+    }),
+    ontrack: null,
+    getStats: async () => {
+      throw new Error('unused');
+    },
+    close: () => {},
+  };
+  const minimal = createDefaultPeerConnection([], () => fakeBrowserPc);
+  const tx = minimal.addTransceiver?.('video', { direction: 'sendonly' });
+  assert.ok(tx);
+  const applied = await tuneVideoSenderParameters(tx.sender);
+  assert.equal(applied, true);
+  assert.equal(storedParams.encodings[0]?.maxBitrate, VIDEO_MAX_BITRATE_BPS);
+  assert.equal(storedParams.encodings[0]?.maxFramerate, VIDEO_MAX_FRAMERATE);
+  assert.equal(storedParams.degradationPreference, 'maintain-framerate');
+});
+
+test('preferVideoCodecsSdp and addVideoBitrateCapSdp tune all active m=video sections and skip inactive/port-0', () => {
+  const multiSdp = [
+    'v=0',
+    'o=- 1 1 IN IP4 0.0.0.0',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 98',
+    'c=IN IP4 0.0.0.0',
+    'a=rtpmap:96 VP8/90000',
+    'a=rtpmap:98 H264/90000',
+    'a=inactive',
+    'm=video 0 UDP/TLS/RTP/SAVPF 96 98',
+    'a=rtpmap:96 VP8/90000',
+    'a=rtpmap:98 H264/90000',
+    'm=video 11 UDP/TLS/RTP/SAVPF 96 98',
+    'c=IN IP4 0.0.0.0',
+    'a=rtpmap:96 VP8/90000',
+    'a=rtpmap:98 H264/90000',
+    'm=video 13 UDP/TLS/RTP/SAVPF 96 98',
+    'c=IN IP4 0.0.0.0',
+    'a=rtpmap:96 VP9/90000',
+    'a=rtpmap:98 H264/90000',
+  ].join('\r\n');
+  const tuned = addVideoBitrateCapSdp(preferVideoCodecsSdp(multiSdp), VIDEO_BITRATE_CAP_KBPS);
+  const lines = tuned.split('\r\n');
+  assert.equal(lines.includes('m=video 9 UDP/TLS/RTP/SAVPF 96 98'), true);
+  assert.equal(lines.includes('m=video 0 UDP/TLS/RTP/SAVPF 96 98'), true);
+  assert.equal(lines.includes('m=video 11 UDP/TLS/RTP/SAVPF 98 96'), true);
+  assert.equal(lines.includes('m=video 13 UDP/TLS/RTP/SAVPF 98 96'), true);
+  assert.equal(lines.filter((l) => l === `b=AS:${VIDEO_BITRATE_CAP_KBPS}`).length, 2);
 });

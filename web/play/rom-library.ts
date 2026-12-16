@@ -1,5 +1,5 @@
 import { KNOWN_ROMS, type KnownRomEntry } from '../../shared/roms/known-roms.ts';
-import { ensureLegacyMigrationOnce, type MigrationDbLike } from './rom-library-migration.ts';
+import { ensureLegacyMigrationOnce, type MigrationDbLike, type MigrationStorageLike } from './rom-library-migration.ts';
 
 /**
  * Local IndexedDB ROM Library for v2 Play (ADR v3.1 D14).
@@ -109,6 +109,7 @@ export interface RomLibraryDeps {
   readonly openLegacyDb?: (() => Promise<MigrationDbLike | null>) | undefined;
   readonly skipLegacyMigration?: boolean | undefined;
   readonly storage?: StorageEstimator | null | undefined;
+  readonly migrationStorage?: MigrationStorageLike | null | undefined;
   readonly idbTimeoutMs?: number | undefined;
   readonly storageTimeoutMs?: number | undefined;
 }
@@ -282,6 +283,7 @@ function maybeMigrateLegacy(deps: RomLibraryDeps): Promise<number> {
   return ensureLegacyMigrationOnce({
     openLegacyDb: deps.openLegacyDb,
     openTargetDb: () => openLibDb(deps, timeoutMs),
+    storage: deps.migrationStorage,
     timeoutMs,
     withDeadline: withIdbDeadline,
   });
