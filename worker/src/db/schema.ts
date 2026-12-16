@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /**
  * Portable Drizzle D1 / OpenOrange SQLite schema matching `worker/migrations/0001_v2_expand.sql`
@@ -186,6 +186,24 @@ export const ogPreviewRateLimits = sqliteTable(
 export type OgPreviewRateLimitRow = typeof ogPreviewRateLimits.$inferSelect;
 export type NewOgPreviewRateLimitRow = typeof ogPreviewRateLimits.$inferInsert;
 
+export const krecArtifactSubjects = sqliteTable(
+  'krec_artifact_subjects',
+  {
+    artifactId: text('artifact_id').notNull(),
+    contributorId: text('contributor_id').notNull(),
+    createdAt: text('created_at')
+      .notNull()
+      .default(sql`(datetime('now'))`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.artifactId, t.contributorId] }),
+    index('idx_krec_subjects_contributor').on(t.contributorId),
+  ],
+);
+
+export type KrecArtifactSubjectRow = typeof krecArtifactSubjects.$inferSelect;
+export type NewKrecArtifactSubjectRow = typeof krecArtifactSubjects.$inferInsert;
+
 export const v2Schema = {
   coreBuilds,
   krecArtifacts,
@@ -196,4 +214,5 @@ export const v2Schema = {
   trainingConsent,
   trainingRateLimits,
   ogPreviewRateLimits,
+  krecArtifactSubjects,
 } as const;

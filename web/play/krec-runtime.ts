@@ -37,6 +37,7 @@ export interface KrecRuntimeOptions {
   readonly capturePolicy?: UploadCapturePolicy | undefined;
   readonly getLocalSlot: () => number | null;
   readonly getSeatGeneration?: (() => number | undefined) | undefined;
+  readonly getTrainingReceipt?: (() => string | null | undefined) | undefined;
   readonly onToast?: ((message: string, tone?: 'warn' | 'info') => void) | undefined;
   readonly nowIso?: (() => string) | undefined;
   readonly randomId?: (() => string) | undefined;
@@ -198,6 +199,8 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       opts.getSeatGeneration?.(),
     ];
     if (!token) return failOutcome(lifecycle, 'missing-reconnect-token');
+    const trainingReceipt = lifecycle === 'training' ? (opts.getTrainingReceipt?.() ?? null) : null;
+    if (lifecycle === 'training' && !trainingReceipt) return failOutcome('training', 'missing-training-receipt');
     let saveBytes = cachedSessionSave;
     const makeSnapHeader = (coreBuildId: string, saveHash: string | null): KrecHeader => ({
       schemaVersion: 2,
@@ -275,6 +278,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
         seatGeneration,
         receiverSlot: lifecycle === 'training' ? validSlot : undefined,
         segment: lifecycle === 'training' ? optsUpload.segment : undefined,
+        trainingReceipt: trainingReceipt ?? undefined,
         idempotencyKey: nextIdemKey(`krec-${lifecycle}-${mId}`),
         maxBytes: Math.max(1, krecGz.byteLength),
         hasMismatch: mismatch,

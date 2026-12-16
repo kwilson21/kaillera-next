@@ -13,6 +13,14 @@ export const OBSERVABILITY_MAX_JSON_DEPTH = 12;
 export const OBSERVABILITY_READ_DEADLINE_MS = 5_000;
 export const SESSION_LOG_CHUNK_MAX_BYTES = 512 * 1024;
 export const SESSION_LOG_MATCH_CAP_BYTES = 12 * 1024 * 1024;
+export const SESSION_LOG_KIND_CAPS_BYTES = {
+  log: 12 * 1024 * 1024,
+  clog: 8 * 1024 * 1024,
+  audit: 8 * 1024 * 1024,
+} as const;
+export const SESSION_LOG_SUMMARY_MAX_BYTES = 64 * 1024;
+export const SESSION_LOG_CONTEXT_MAX_BYTES = 32 * 1024;
+export const MAX_SCREENSHOTS_PER_MATCH = 200;
 export const OBSERVABILITY_JSON_MAX_BYTES = 600 * 1024;
 export const OBSERVABILITY_SMALL_JSON_MAX_BYTES = 64 * 1024;
 export const SCREENSHOT_MAX_BYTES = 50 * 1024;
@@ -340,11 +348,26 @@ export function decodeBase64Bytes(b64: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
+export function sanitizeJsonValue(val: JsonValue, depth = 0): JsonValue {
+  if (val === null) return null;
+  if (typeof val === 'string') {
+    // oxlint-disable-next-line no-control-regex -- intentionally stripping ASCII/C1 control characters from ingested logs
+    return val.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '');
+  }
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  if (depth >= OBSERVABILITY_MAX_JSON_DEPTH) return null;
+  if (Array.isArray(val)) return val.map((item) => sanitizeJsonValue(item, depth + 1));
+  const out: { [key: string]: JsonValue } = {};
+  for (const [k, v] of Object.entries(val)) out[k] = sanitizeJsonValue(v, depth + 1);
+  return out;
+}
+
 export async function flagMatchRetention(
   db: D1DatabaseLike,
   matchId: string,
   room: string,
   nowSql: string,
+  nowMs?: number,
 ): Promise<void> {
   await db
     .prepare(
@@ -352,10 +375,29 @@ export async function flagMatchRetention(
        VALUES (?, ?, ?, 'flagged', ?)
        ON CONFLICT(match_id) DO UPDATE SET
          tier = 'flagged',
-         last_touched_at = excluded.last_touched_at`,
+         last_touched_at = excluded.last_touched_at
+       WHERE match_retention.deleting_at IS NULL`,
     )
     .bind(matchId, room, nowSql, nowSql)
     .run();
+
+  const chk = await db.prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?').bind(matchId).all();
+  const deletingAt = chk.results[0]?.['deleting_at'];
+  if (deletingAt !== undefined && deletingAt !== null && deletingAt !== '') return;
+
+  const baseMs = nowMs ?? (Date.parse(`${nowSql.replace(' ', 'T')}Z`) || Date.now());
+  const flaggedExpiresIso = new Date(baseMs + 180 * 86_400_000).toISOString();
+  try {
+    await db
+      .prepare(
+        `UPDATE krec_artifacts SET expires_at = ?
+         WHERE match_id = ? AND lifecycle = 'diagnostics' AND expires_at < ?`,
+      )
+      .bind(flaggedExpiresIso, matchId, flaggedExpiresIso)
+      .run();
+  } catch (err) {
+    if (!(err instanceof Error && isMissingTableMessage(err.message))) throw err;
+  }
 }
 
 export async function authorizeAttemptPlayer(

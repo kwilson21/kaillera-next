@@ -226,6 +226,15 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
       view = await ctrl.getView();
       assert.equal(view?.anyContributorWithdrawn, true);
 
+      const trainReceipt = '4'.repeat(64);
+      const trainReceiptHash = createHash('sha256').update(Buffer.from(trainReceipt, 'hex')).digest('hex');
+      env.sqlite
+        .prepare(
+          `INSERT INTO training_consent (receipt_hash, contributor_id, revision, notice_version, updated_at)
+           VALUES (?, 'contrib-obs-01', 1, 1, '2026-12-10T00:00:00Z')`,
+        )
+        .run(trainReceiptHash);
+
       // Training upload token request is rejected even if client tries claiming anyContributorWithdrawn=false.
       const trainRes = await env.app.request('https://worker.test/api/v2/uploads/token', {
         method: 'POST',
@@ -238,6 +247,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
           anyContributorWithdrawn: false,
           receiverSlot: 0,
           segment: 'seg-001',
+          trainingReceipt: trainReceipt,
           header: {
             schemaVersion: 2,
             lifecycle: 'training',
@@ -1126,6 +1136,14 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
         allPlayersConsented: true,
         createdAtIso: '2026-12-10T00:00:00Z',
       };
+      const grpReceipt = '5'.repeat(64);
+      const grpReceiptHash = createHash('sha256').update(Buffer.from(grpReceipt, 'hex')).digest('hex');
+      env.sqlite
+        .prepare(
+          `INSERT INTO training_consent (receipt_hash, contributor_id, revision, notice_version, updated_at)
+           VALUES (?, 'contrib-grp-01', 1, 1, '2026-12-10T00:00:00Z')`,
+        )
+        .run(grpReceiptHash);
       const shHeader1 = { ...trHeader1, lifecycle: 'shared' as const };
       const mintTr = await env.app.request('https://worker.test/api/v2/uploads/token', {
         method: 'POST',
@@ -1137,6 +1155,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
           hasMismatch: false,
           anyContributorWithdrawn: false,
           segment: 'seg-001',
+          trainingReceipt: grpReceipt,
           header: trHeader1,
         }),
       });
@@ -1188,6 +1207,7 @@ describe('M1 Worker observability, room consent protocol, session-save uploads, 
           hasMismatch: false,
           anyContributorWithdrawn: false,
           segment: 'seg-001',
+          trainingReceipt: grpReceipt,
           header: trHeader1,
         }),
       });

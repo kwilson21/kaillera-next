@@ -271,6 +271,7 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
       fetchImpl: mockFetch,
       getReconnectToken: () => 'recon-1',
       getLocalSlot: () => 0,
+      getTrainingReceipt: () => '1'.repeat(64),
       capturePolicy: {
         revision: 1,
         allowed: () => allowDiagnostics,
@@ -310,6 +311,30 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
     assert.equal(trainRes.uploaded, true);
     assert.equal(trainRes.lifecycle, 'training');
     assert.equal(trainRes.sessionSaveKey, null);
+    const trainTokReq = requests.find(
+      (r) => r.url === '/api/v2/uploads/token' && (r.bodyText ?? '').includes('"lifecycle":"training"'),
+    );
+    assert.match(trainTokReq?.bodyText ?? '', new RegExp(`"trainingReceipt":"${'1'.repeat(64)}"`));
+
+    const noReceiptRt = createKrecRuntime({
+      roomId: 'room-no-rcpt',
+      fetchImpl: mockFetch,
+      getReconnectToken: () => 'recon-1',
+      getLocalSlot: () => 0,
+    });
+    cleanups.push(() => noReceiptRt.dispose());
+    noReceiptRt.startAttempt({
+      attemptId: 1,
+      matchId: 'room-no-rcpt-1',
+      romSha256: ROM_SHA,
+      delay: 1,
+      playerCount: 2,
+      localSlot: 0,
+    });
+    noReceiptRt.noteRoomConsent({ allPlayersConsented: true, anyContributorWithdrawn: false });
+    noReceiptRt.onRemoteInput(1, 1, 1, { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }, 100, 1);
+    const missingRcpt = await noReceiptRt.flushTrainingOnAttemptEnd();
+    assert.deepEqual([missingRcpt.uploaded, missingRcpt.reason], [false, 'missing-training-receipt']);
 
     // 2. Shared replay export works on coldBoot + allPlayersConsented + co-uploads session-save
     const sharedRes = await runtime.exportSharedReplay();
@@ -544,6 +569,7 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
       },
       getReconnectToken: () => 'recon-1',
       getLocalSlot: () => 0,
+      getTrainingReceipt: () => '1'.repeat(64),
       capturePolicy: { revision: 1, allowed: () => true },
     });
     cleanups.push(() => rt.dispose());
@@ -835,6 +861,10 @@ describe('M2 KrecRecorder + krec-runtime + observability-batcher + consent wirin
           return new Response(JSON.stringify({ coreBuildId: CORE_BUILD_A }), { status: 200 });
         }
         if (url === '/api/v2/uploads/token') {
+          const reqParsed = z
+            .object({ trainingReceipt: z.string().optional() })
+            .parse(JSON.parse(typeof init?.body === 'string' ? init.body : '{}'));
+          assert.equal(reqParsed.trainingReceipt, 'r-1');
           await new Promise((r) => setTimeout(r, 15));
           return new Response(
             JSON.stringify({

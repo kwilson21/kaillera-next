@@ -30,7 +30,7 @@ import {
   type VerifySfuSessionResult,
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
-import { SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
+import { DEFAULT_PUBLIC_STUN_URLS, SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import {
   SlidingWindowLimiter,
   getIsolateFeedbackLimiter,
@@ -308,7 +308,8 @@ function buildSfuBrokerConfig(env: CloudflareWorkerEnv): SfuBrokerConfig {
   const cfg: MutableSfuBrokerConfig = { primaryProvider, cfRealtimeEndpoint };
   if (env.CF_REALTIME_APP_ID) cfg.cfRealtimeAppId = env.CF_REALTIME_APP_ID;
   if (env.CF_REALTIME_API_TOKEN) cfg.cfRealtimeApiToken = env.CF_REALTIME_API_TOKEN;
-  const turnBroker = getOrCreateIsolateTurnBroker(env, parseCommaList(env.STUN_URLS));
+  const rawStun = parseCommaList(env.STUN_URLS);
+  const turnBroker = getOrCreateIsolateTurnBroker(env, rawStun.length > 0 ? rawStun : DEFAULT_PUBLIC_STUN_URLS);
   if (turnBroker) cfg.turnBroker = turnBroker;
   if (env.LIVEKIT_ENDPOINT) cfg.livekitEndpoint = env.LIVEKIT_ENDPOINT;
   if (env.LIVEKIT_API_KEY) cfg.livekitApiKey = env.LIVEKIT_API_KEY;

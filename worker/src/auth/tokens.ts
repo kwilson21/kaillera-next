@@ -70,6 +70,7 @@ const UploadClaimsSchema = z
       .optional(),
     coldBoot: z.boolean().optional(),
     allPlayersConsented: z.boolean().optional(),
+    contributorId: z.string().min(1).max(64).optional(),
     expiresAtIso: z.string().datetime().optional(),
     idempotencyKey: z.string().min(8).max(128),
     maxBytes: z

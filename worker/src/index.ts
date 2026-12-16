@@ -14,7 +14,7 @@ import { createCloudflareCronDeps } from './cron/cf-adapters.ts';
 import { dispatchScheduledCron, type CronDispatchDeps } from './cron/handlers.ts';
 import { LobbyDO, LobbyDOController } from './do/lobby-do.ts';
 import { RoomAlreadyExistsError, RoomDO, RoomDOController, type AllocateRoomInput } from './do/room-do.ts';
-import { registerAdminRoutes, type AdminRoutesDeps } from './http/admin-routes.ts';
+import { extractAdminBearer, registerAdminRoutes, type AdminRoutesDeps } from './http/admin-routes.ts';
 import {
   CreateRoomBodySchema,
   SfuCredentialsBodySchema,
@@ -35,7 +35,7 @@ import {
   type CutoverStatus,
   type CutoverV1StateAdapter,
 } from './http/cutover-router.ts';
-import { buildResponseHeaders } from './http/headers.ts';
+import { buildResponseHeaders, isNoStoreApiPath } from './http/headers.ts';
 import { registerObservabilityRoutes } from './http/observability-routes.ts';
 import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
 import { redactPublicRoomView } from './http/public-room-view.ts';
@@ -119,17 +119,49 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
 
   const app = new Hono();
 
-  // Global D3 & D17 security headers middleware (COOP/COEP/CORP/strict CSP on isolated paths)
+  // Global D3 & D17 security headers, strict API CORS, and no-store cache middleware
   app.use('*', async (c, next) => {
+    const url = new URL(c.req.url);
+    const isCorsPath = url.pathname.startsWith('/api/') || url.pathname === '/list';
+    const reqOrigin = c.req.header('origin') ?? null;
+    const allowedOrigins = deps.allowedWsOrigins ?? [];
+    const corsOrigin =
+      isCorsPath && reqOrigin && (reqOrigin === url.origin || isAllowedWsOrigin(reqOrigin, allowedOrigins))
+        ? reqOrigin
+        : null;
+    if (isCorsPath && c.req.method === 'OPTIONS') {
+      if (reqOrigin && !corsOrigin && deps.isProd) {
+        return new Response(null, { status: 403, headers: { Vary: 'Origin' } });
+      }
+      const preHeaders = new Headers({ Vary: 'Origin' });
+      if (corsOrigin) {
+        preHeaders.set('Access-Control-Allow-Origin', corsOrigin);
+        preHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+        preHeaders.set(
+          'Access-Control-Allow-Headers',
+          'Authorization, Content-Type, X-Admin-Key, X-Training-Consent-Receipt',
+        );
+        preHeaders.set('Access-Control-Max-Age', '600');
+      }
+      return new Response(null, { status: 204, headers: preHeaders });
+    }
     await next();
     if (c.res.status === 101) return;
-    const url = new URL(c.req.url);
     const secHeaders = buildResponseHeaders(
       url.pathname,
       isHtmlPagePath(url.pathname, c.res.headers.get('content-type')),
     );
     const headers = new Headers(c.res.headers);
     for (const [k, v] of Object.entries(secHeaders)) if (v !== undefined) headers.set(k, v);
+    if (corsOrigin) {
+      headers.set('Access-Control-Allow-Origin', corsOrigin);
+      if (!(headers.get('vary') ?? '').toLowerCase().includes('origin')) headers.append('Vary', 'Origin');
+    } else if (isCorsPath && !(headers.get('vary') ?? '').toLowerCase().includes('origin')) {
+      headers.append('Vary', 'Origin');
+    }
+    if (isNoStoreApiPath(url.pathname) && !headers.has('cache-control')) {
+      headers.set('Cache-Control', 'no-store');
+    }
     c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
   });
 
@@ -340,10 +372,8 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   registerObservabilityRoutes(app, deps, nowMs);
 
   app.get('/api/v2/admin/rooms', async (c) => {
-    const rawAuth = c.req.header('authorization') ?? null;
-    const sanitizedAuth = rawAuth !== null ? sanitizeUserText(rawAuth, 512) : null;
     const clientIp = clientIpOf(c.req.raw.headers);
-    const verdict = await adminGuard.authorize(sanitizedAuth, clientIp, nowMs());
+    const verdict = await adminGuard.authorize(extractAdminBearer(c), clientIp, nowMs());
     if (verdict === 'locked') return c.json({ error: 'Admin access temporarily locked' }, 429);
     if (verdict === 'unauthorized') return c.json({ error: 'Unauthorized' }, 401);
     const rooms = await deps.lobby.listAdminRooms();

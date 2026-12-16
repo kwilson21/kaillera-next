@@ -130,6 +130,7 @@ for (const [srcRel, dstRel] of [
   ['web/lobby/lobby-v2.css', 'lobby/lobby-v2.css'],
   ['web/demo/lab.html', 'demo/lab.html'],
   ['web/site/privacy-v2.html', 'privacy.html'],
+  ['web/static/error-v2.html', 'static/error-v2.html'],
   ['web/join/join-v2.html', 'join.html'],
   ['web/landing/landing-v2.html', 'landing/landing-v2.html'],
   ['web/landing/landing-v2.css', 'landing/landing-v2.css'],

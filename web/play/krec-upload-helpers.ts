@@ -29,6 +29,7 @@ export interface UploadTokenRequest {
   readonly seatGeneration?: number | undefined;
   readonly receiverSlot?: number | undefined;
   readonly segment?: string | undefined;
+  readonly trainingReceipt?: string | undefined;
 }
 
 export const isSha256Hex = (v: string | null | undefined): v is string =>

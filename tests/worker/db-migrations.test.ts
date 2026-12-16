@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getTableName } from 'drizzle-orm';
 import {
+  krecArtifactSubjects,
   ogPreviewRateLimits,
   trainingConsent,
   trainingRateLimits,
@@ -27,6 +28,7 @@ test('worker/migrations 0001..0005 execute cleanly, re-run idempotently, enforce
     '0003_v2_stats_meta.sql',
     '0004_v2_training_consent.sql',
     '0005_v2_og_preview_quota.sql',
+    '0006_v2_krec_subjects.sql',
   ]);
 
   const db = new DatabaseSync(':memory:');
@@ -93,6 +95,8 @@ test('worker/migrations 0001..0005 execute cleanly, re-run idempotently, enforce
     .map((row) => String(row.name));
   assert.deepEqual(metaCols, ['key', 'value_ms', 'updated_at']);
   assert.equal(getTableName(trainingConsent), 'training_consent');
+  assert.equal(getTableName(krecArtifactSubjects), 'krec_artifact_subjects');
+  assert.equal(v2Schema.krecArtifactSubjects, krecArtifactSubjects);
   assert.equal(v2Schema.trainingConsent, trainingConsent);
   assert.equal(getTableName(trainingRateLimits), 'training_rate_limits');
   assert.equal(v2Schema.trainingRateLimits, trainingRateLimits);

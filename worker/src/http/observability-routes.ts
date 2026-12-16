@@ -7,6 +7,7 @@ import {
   ClientEventsIngestBodySchema,
   DesyncEventsIngestBodySchema,
   MATCH_METRICS_UPSERT_SQL,
+  MAX_SCREENSHOTS_PER_MATCH,
   MatchMetricsIngestBodySchema,
   OBSERVABILITY_JSON_MAX_BYTES,
   OBSERVABILITY_READ_DEADLINE_MS,
@@ -16,6 +17,8 @@ import {
   SCREENSHOT_MAX_H,
   SCREENSHOT_MAX_W,
   SESSION_LOG_CHUNK_MAX_BYTES,
+  SESSION_LOG_CONTEXT_MAX_BYTES,
+  SESSION_LOG_SUMMARY_MAX_BYTES,
   ScreenshotJsonBodySchema,
   ScreenshotQuerySchema,
   SessionLogsIngestBodySchema,
@@ -30,6 +33,8 @@ import {
   parseLimitedStrictJson,
   readLimitedBytes,
   rejectQueryToken,
+  sanitizeJsonValue,
+  sqlInt,
   sqlStr,
   toSqliteUtc,
   toSqliteUtcFromIso,
@@ -43,7 +48,7 @@ import { parseStrictQuery, validationErrorResponse } from './zod-middleware.ts';
 
 export type { ObservabilityRouteContext, ObservabilityRouteDeps };
 
-const CRASH_EVENT_TYPES = new Set(['wasm-fail', 'unhandled', 'webrtc-fail', 'crash', 'desync']);
+const CRASH_EVENT_TYPES = new Set(['wasm-fail', 'webrtc-fail', 'crash', 'desync']);
 
 export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteContext, nowMs: () => number): void {
   const isProd = Boolean(deps.isProd);
@@ -87,7 +92,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
       readonly size: number;
     }> = [];
     for (const ch of body.chunks ?? []) {
-      const json = JSON.stringify(ch.entries);
+      const json = JSON.stringify(sanitizeJsonValue(ch.entries));
       const size = encoder.encode(json).byteLength;
       if (size > SESSION_LOG_CHUNK_MAX_BYTES) return c.json({ error: 'Session log chunk exceeds 512 KiB limit' }, 413);
       serializedChunks.push({ kind: ch.kind, firstSeq: ch.firstSeq, lastSeq: ch.lastSeq, json, size });
@@ -95,7 +100,11 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
 
     const nowSql = toSqliteUtc(now);
     const ipHash = await hashClientIp(ip, deps.ipHashSalt);
-    const contextJson = body.context !== undefined && body.context !== null ? JSON.stringify(body.context) : null;
+    const contextJson =
+      body.context !== undefined && body.context !== null ? JSON.stringify(sanitizeJsonValue(body.context)) : null;
+    if (contextJson !== null && encoder.encode(contextJson).byteLength > SESSION_LOG_CONTEXT_MAX_BYTES) {
+      return c.json({ error: 'Session log context exceeds 32 KiB limit' }, 413);
+    }
     const logEpoch = sanitizeUserText(body.logEpoch ?? '', 64);
     const auditEpoch = sanitizeUserText(body.auditEpoch ?? '', 64);
 
@@ -112,8 +121,11 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
         sanitizeUserText(body.endedBy ?? '', 32) || (existing ? sqlStr(existing['ended_by']) : '') || 'active';
       const summaryJson =
         body.summary !== undefined
-          ? JSON.stringify(body.summary)
+          ? JSON.stringify(sanitizeJsonValue(body.summary))
           : (existing ? sqlStr(existing['summary']) : '') || '{}';
+      if (encoder.encode(summaryJson).byteLength > SESSION_LOG_SUMMARY_MAX_BYTES) {
+        return c.json({ error: 'Session log summary exceeds 64 KiB limit' }, 413);
+      }
 
       const ingested = await ingestSessionLogsAtomic({
         db: deps.db,
@@ -192,7 +204,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
         )
         .bind(body.matchId, body.frame, field, auth.slot, trigger, hashesJson, replayMetaJson, nowSql)
         .run();
-      await flagMatchRetention(deps.db, body.matchId, body.roomId, nowSql);
+      await flagMatchRetention(deps.db, body.matchId, body.roomId, nowSql, now);
       return c.json({ ok: true, matchId: body.matchId, frame: body.frame, slot: auth.slot }, 201);
     } catch (err) {
       return dbUnavailableOrThrow(c, err instanceof Error ? err : String(err));
@@ -283,7 +295,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
         if (CRASH_EVENT_TYPES.has(evType)) {
           const matchId =
             item.matchId ?? (metaObj && typeof metaObj['match_id'] === 'string' ? metaObj['match_id'] : null);
-          if (matchId) await flagMatchRetention(deps.db, matchId, body.roomId, nowSql);
+          if (matchId) await flagMatchRetention(deps.db, matchId, body.roomId, nowSql, now);
         }
       }
       return c.json({ ok: true, count: body.events.length }, 201);
@@ -420,17 +432,41 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     if (!deps.krecBucket) return c.json({ error: 'R2 bucket not configured' }, 503);
     if (!deps.db) return c.json({ error: 'Observability database not configured' }, 503);
 
-    const blobKey = `diagnostics/${matchId}/screenshots/${auth.slot}-${frame}.jpg`;
-    await deps.krecBucket.put(blobKey, jpegBytes, { httpMetadata: { contentType: 'image/jpeg' } });
-
     try {
-      await deps.db
+      const blobKey = `diagnostics/${matchId}/screenshots/${auth.slot}-${frame}.jpg`;
+      const reserveRes = await deps.db
         .prepare(
           `INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at)
-           VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+           SELECT ?, ?, ?, NULL, ?, ?, ?
+           WHERE (SELECT COUNT(*) FROM screenshots WHERE match_id = ?) < ?
+           RETURNING id`,
         )
-        .bind(matchId, auth.slot, frame, blobKey, jpegBytes.byteLength, toSqliteUtc(now))
-        .run();
+        .bind(
+          matchId,
+          auth.slot,
+          frame,
+          blobKey,
+          jpegBytes.byteLength,
+          toSqliteUtc(now),
+          matchId,
+          MAX_SCREENSHOTS_PER_MATCH,
+        )
+        .all();
+      const reservedId = sqlInt(reserveRes.results[0]?.['id']);
+      if (reservedId === null) {
+        return c.json({ error: 'Match screenshot limit reached' }, 429);
+      }
+
+      try {
+        await deps.krecBucket.put(blobKey, jpegBytes, { httpMetadata: { contentType: 'image/jpeg' } });
+      } catch (putErr) {
+        try {
+          await deps.db.prepare('DELETE FROM screenshots WHERE id = ?').bind(reservedId).run();
+        } catch {
+          // Best-effort reservation rollback on R2 upload failure.
+        }
+        throw putErr;
+      }
       return c.json({ ok: true, blobKey, size: jpegBytes.byteLength, slot: auth.slot, frame }, 201);
     } catch (err) {
       return dbUnavailableOrThrow(c, err instanceof Error ? err : String(err));
