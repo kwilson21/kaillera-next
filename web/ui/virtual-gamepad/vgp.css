@@ -106,8 +106,7 @@
   align-items: flex-end;
 }
 
-#virtual-gamepad .vgp-btn,
-#virtual-gamepad .vgp-btn:hover {
+#virtual-gamepad .vgp-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -126,6 +125,10 @@
   contain: layout style;
   padding: 0;
   cursor: pointer;
+}
+
+#virtual-gamepad .vgp-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
 }
 
 #virtual-gamepad .vgp-btn.active,
@@ -150,6 +153,7 @@
 
 #virtual-gamepad .vgp-start {
   border-radius: 14px;
+  white-space: nowrap;
 }
 
 .vgp-dpad,
