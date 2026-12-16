@@ -76,6 +76,18 @@ function wrapSqliteAsD1(db: DatabaseSync): D1DatabaseLike {
       };
       return stmt;
     },
+    async batch(stmts) {
+      const out: { readonly results: readonly SqlRow[] }[] = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const s of stmts) out.push(await s.all());
+        db.exec('COMMIT');
+        return out;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
   };
 }
 
@@ -104,6 +116,7 @@ function createLifecycleTestEnv(opts: { readonly withDb?: boolean; readonly uplo
     lobby: harness.lobbyAdapter,
     sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://rtc.live.cloudflare.com/v1' }),
     krecBucket: harness.krecBucket,
+    inputTrainingEnabled: true,
     uploadLimiter: new SlidingWindowLimiter(opts.uploadLimit ?? 200, 60_000),
     nowMs: () => clockMs,
   };
@@ -351,6 +364,34 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
         lifecycle: 'training' as const,
       };
 
+      // Training upload without verified receipt is denied (403)
+      const missingReceiptRes = await env.app.request(`${ORIGIN}/api/v2/uploads/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${p1Token}` },
+        body: JSON.stringify({
+          roomId: 'TRN001',
+          idempotencyKey: 'trn-no-receipt',
+          maxBytes: 4096,
+          hasMismatch: false,
+          anyContributorWithdrawn: false,
+          receiverSlot: 1,
+          segment: 'seg-000',
+          header: trainHeader,
+        }),
+      });
+      assert.equal(missingReceiptRes.status, 403);
+
+      const p0Receipt = '1'.repeat(64);
+      const p1Receipt = '2'.repeat(64);
+      for (const receipt of [p0Receipt, p1Receipt]) {
+        const consentGrant = await env.app.request(`${ORIGIN}/api/input-training/consent`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${receipt}` },
+          body: JSON.stringify({ noticeVersion: 1, expectedRevision: 0 }),
+        });
+        assert.equal(consentGrant.status, 204);
+      }
+
       // session-save upload is forbidden for training/ (400)
       const trainSave = await env.app.request(`${ORIGIN}/api/v2/uploads/token`, {
         method: 'POST',
@@ -363,6 +404,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
           anyContributorWithdrawn: false,
           receiverSlot: 1,
           segment: 'seg-001',
+          trainingReceipt: p1Receipt,
           artifactKind: 'session-save',
           header: { ...trainHeader, sessionSaveHash: SAVE_SHA },
         }),
@@ -381,6 +423,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
           anyContributorWithdrawn: false,
           receiverSlot: 0,
           segment: 'seg-001',
+          trainingReceipt: p1Receipt,
           header: trainHeader,
         }),
       });
@@ -398,6 +441,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
           anyContributorWithdrawn: false,
           receiverSlot: 1,
           segment: 'seg-001',
+          trainingReceipt: p1Receipt,
           header: trainHeader,
         }),
       });
@@ -435,6 +479,7 @@ describe('C-R2-3-LIFECYCLES-RETENTION: R2 3-lifecycle gates, session-save co-upl
           anyContributorWithdrawn: false,
           receiverSlot: 0,
           segment: 'seg-002',
+          trainingReceipt: p0Receipt,
           header: trainHeader,
         }),
       });

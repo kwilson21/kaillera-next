@@ -214,6 +214,36 @@ describe('P2 retention, observability, training withdrawal, TURN & ops parity', 
     });
     const { tok } = await setupRoom(app, harness);
 
+    // Training token request without receipt MUST be denied (403)
+    const missingRcptRes = await app.request('https://p2.test/api/v2/uploads/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+      body: JSON.stringify({
+        roomId: 'P2RM01',
+        idempotencyKey: 'train-p2-no-rcpt',
+        maxBytes: 65_536,
+        hasMismatch: false,
+        anyContributorWithdrawn: false,
+        receiverSlot: 0,
+        segment: 'seg0',
+        header: {
+          schemaVersion: 2,
+          matchId: 'P2RM01-1',
+          attemptId: 1,
+          coreBuildId: CORE_SHA,
+          romSha256: ROM_SHA,
+          sessionSaveHash: null,
+          delay: 2,
+          playerCount: 1,
+          coldBoot: true,
+          allPlayersConsented: true,
+          createdAtIso: '2026-12-16T04:00:00Z',
+          lifecycle: 'training',
+        },
+      }),
+    });
+    assert.equal(missingRcptRes.status, 403);
+
     // Accept training consent via HTTP -> creates training_consent row
     const consentRes = await app.request('https://p2.test/api/input-training/consent', {
       method: 'POST',
@@ -373,6 +403,132 @@ describe('P2 retention, observability, training withdrawal, TURN & ops parity', 
     assert.equal(wd2.status, 204);
     const qRow = raw.prepare('SELECT match_id FROM r2_delete_queue WHERE object_key = ?').get(parsedTok2.objectKey);
     assert.equal(qRow?.match_id, 'withdrawal');
+
+    // Race test (Greptile P1): withdraw happens AFTER pre-PUT consent check while krecBucket.put is in flight.
+    const r3Receipt = '3'.repeat(64);
+    await app.request('https://p2.test/api/input-training/consent', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${r3Receipt}` },
+      body: JSON.stringify({ noticeVersion: 1, expectedRevision: 0 }),
+    });
+    let triggerRaceWithdraw = true;
+    let appRaceRef: ReturnType<typeof createWorkerApp>;
+    const raceBucket: typeof harness.krecBucket = {
+      ...harness.krecBucket,
+      put: async (key, value, opts) => {
+        await harness.krecBucket.put(key, value, opts);
+        if (triggerRaceWithdraw) {
+          triggerRaceWithdraw = false;
+          const raceWd = await appRaceRef.request('https://p2.test/api/input-training/withdraw', {
+            method: 'POST',
+            headers: { authorization: `Bearer ${r3Receipt}` },
+          });
+          assert.equal(raceWd.status, 204);
+        }
+      },
+    };
+    appRaceRef = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: ADMIN_KEY,
+      isProd: false,
+      nowMs: () => nowMs,
+      rooms: harness.roomAdapter,
+      lobby: harness.lobbyAdapter,
+      db: d1,
+      krecBucket: raceBucket,
+      inputTrainingEnabled: true,
+      sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://sfu.test/v1', signingSecret: SIGN_SECRET }),
+    });
+    const raceTokRes = await appRaceRef.request('https://p2.test/api/v2/uploads/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+      body: JSON.stringify({
+        roomId: 'P2RM01',
+        idempotencyKey: 'train-p2-race-01',
+        maxBytes: 65_536,
+        hasMismatch: false,
+        anyContributorWithdrawn: false,
+        receiverSlot: 0,
+        segment: 'seg-race',
+        trainingReceipt: r3Receipt,
+        header: {
+          schemaVersion: 2,
+          matchId: 'P2RM01-1',
+          attemptId: 1,
+          coreBuildId: CORE_SHA,
+          romSha256: ROM_SHA,
+          sessionSaveHash: null,
+          delay: 2,
+          playerCount: 1,
+          coldBoot: true,
+          allPlayersConsented: true,
+          createdAtIso: '2026-12-16T04:00:00Z',
+          lifecycle: 'training',
+        },
+      }),
+    });
+    assert.equal(raceTokRes.status, 200);
+    // SAFETY: upload token route returns validated JSON containing token and objectKey strings.
+    const raceTok = (await raceTokRes.json()) as { token: string; objectKey: string };
+    const racePutRes = await appRaceRef.request('https://p2.test/api/v2/uploads', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${raceTok.token}`, 'content-type': 'application/gzip' },
+      body: gzipSync(Buffer.from('race-training-krec')),
+    });
+    assert.equal(racePutRes.status, 403);
+    assert.equal(await harness.krecBucket.get(raceTok.objectKey), null);
+    assert.equal(
+      raw.prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE object_key = ?').get(raceTok.objectKey)?.cnt,
+      0,
+    );
+
+    // Flagged-before-upload diagnostics retention (Greptile P1):
+    await flagMatchRetention(d1, 'P2RM01-1', 'P2RM01', '2026-12-16 04:00:00', nowMs);
+    const diagFlaggedTokRes = await app.request('https://p2.test/api/v2/uploads/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+      body: JSON.stringify({
+        roomId: 'P2RM01',
+        idempotencyKey: 'diag-flagged-first-01',
+        maxBytes: 65_536,
+        hasMismatch: true,
+        anyContributorWithdrawn: false,
+        header: {
+          schemaVersion: 2,
+          matchId: 'P2RM01-1',
+          attemptId: 1,
+          coreBuildId: CORE_SHA,
+          romSha256: ROM_SHA,
+          sessionSaveHash: null,
+          delay: 2,
+          playerCount: 1,
+          coldBoot: true,
+          allPlayersConsented: true,
+          createdAtIso: '2026-12-16T04:00:00Z',
+          lifecycle: 'diagnostics',
+        },
+      }),
+    });
+    assert.equal(diagFlaggedTokRes.status, 200);
+    // SAFETY: upload token route returns validated JSON containing token, objectKey, and retentionDays.
+    const diagFlaggedTok = (await diagFlaggedTokRes.json()) as {
+      token: string;
+      objectKey: string;
+      retentionDays: number;
+    };
+    assert.equal(diagFlaggedTok.retentionDays, 180);
+    const diagPutRes = await app.request('https://p2.test/api/v2/uploads', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${diagFlaggedTok.token}`, 'content-type': 'application/gzip' },
+      body: gzipSync(Buffer.from('flagged-diag-krec')),
+    });
+    assert.equal(diagPutRes.status, 201);
+    assert.equal(
+      raw.prepare('SELECT expires_at FROM krec_artifacts WHERE object_key = ?').get(diagFlaggedTok.objectKey)
+        ?.expires_at,
+      new Date(nowMs + 180 * 86_400_000).toISOString(),
+    );
     raw.close();
   });
 
@@ -505,24 +661,73 @@ describe('P2 retention, observability, training withdrawal, TURN & ops parity', 
     );
     assert.equal(savedSummary.includes('\u0000') || savedSummary.includes('\u0007'), false);
 
-    // Screenshot 200 cap
+    // Screenshot 200 cap: concurrent race at 199 + R2 failure rollback (Greptile P2)
     const ins = raw.prepare(
       "INSERT INTO screenshots (match_id, slot, frame, blob_key, size) VALUES ('P2RM01-1', 0, ?, ?, 17)",
     );
-    for (let i = 0; i < MAX_SCREENSHOTS_PER_MATCH; i += 1) ins.run(i, `diagnostics/P2RM01-1/screenshots/0-${i}.jpg`);
-    const shotBlocked = await app.request('https://p2.test/api/v2/observability/screenshots', {
+    for (let i = 0; i < MAX_SCREENSHOTS_PER_MATCH - 1; i += 1) {
+      ins.run(i, `diagnostics/P2RM01-1/screenshots/0-${i}.jpg`);
+    }
+    let failShotR2 = true;
+    const asyncBucket: typeof harness.krecBucket = {
+      ...harness.krecBucket,
+      put: async (key, value, opts) => {
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 15));
+        if (failShotR2) throw new Error('simulated screenshot R2 failure');
+        await harness.krecBucket.put(key, value, opts);
+      },
+    };
+    const appShotRace = createWorkerApp({
+      tokenSigningSecret: SIGN_SECRET,
+      ipHashSalt: IP_SALT,
+      adminKey: ADMIN_KEY,
+      isProd: false,
+      nowMs: () => nowMs,
+      rooms: harness.roomAdapter,
+      lobby: harness.lobbyAdapter,
+      db: d1,
+      krecBucket: asyncBucket,
+      sfuBroker: new SfuCredentialBroker({ cfRealtimeEndpoint: 'https://sfu.test/v1', signingSecret: SIGN_SECRET }),
+    });
+    const failedShotRes = await appShotRace.request('https://p2.test/api/v2/observability/screenshots', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
       body: JSON.stringify({
         roomId: 'P2RM01',
         matchId: 'P2RM01-1',
         attemptId: 1,
-        frame: 999,
+        frame: 997,
         reason: 'desync',
         jpegBase64: Buffer.from(JPEG_2X2).toString('base64'),
       }),
     });
-    assert.equal(shotBlocked.status, 429);
+    assert.equal(failedShotRes.status, 500);
+    assert.equal(
+      raw.prepare("SELECT COUNT(*) AS cnt FROM screenshots WHERE match_id = 'P2RM01-1'").get()?.cnt,
+      MAX_SCREENSHOTS_PER_MATCH - 1,
+    );
+
+    failShotR2 = false;
+    const makeShotReq = (frameNum: number) =>
+      appShotRace.request('https://p2.test/api/v2/observability/screenshots', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+        body: JSON.stringify({
+          roomId: 'P2RM01',
+          matchId: 'P2RM01-1',
+          attemptId: 1,
+          frame: frameNum,
+          reason: 'desync',
+          jpegBase64: Buffer.from(JPEG_2X2).toString('base64'),
+        }),
+      });
+    const [rShot1, rShot2] = await Promise.all([makeShotReq(998), makeShotReq(999)]);
+    const shotStatuses = [rShot1.status, rShot2.status].sort((a, b) => a - b);
+    assert.deepEqual(shotStatuses, [201, 429]);
+    assert.equal(
+      raw.prepare("SELECT COUNT(*) AS cnt FROM screenshots WHERE match_id = 'P2RM01-1'").get()?.cnt,
+      MAX_SCREENSHOTS_PER_MATCH,
+    );
 
     // Per-kind session log caps: clog 8 MiB eviction never deletes log (12 MiB cap) chunks
     const sixMbJson = JSON.stringify(['c'.repeat(6 * 1024 * 1024)]);

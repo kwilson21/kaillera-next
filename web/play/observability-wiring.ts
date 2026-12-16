@@ -98,6 +98,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       const slot = opts.getLocalSlot();
       return slot !== null ? activeView?.seats[slot]?.seatGeneration : undefined;
     },
+    getTrainingReceipt: () => opts.getTrainingConsent?.()?.authorization()?.receipt ?? null,
     onToast: opts.onToast,
     nowIso: opts.nowIso,
     randomId: opts.randomId,

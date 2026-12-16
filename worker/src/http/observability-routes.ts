@@ -433,24 +433,40 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     if (!deps.db) return c.json({ error: 'Observability database not configured' }, 503);
 
     try {
-      const cntRes = await deps.db
-        .prepare('SELECT COUNT(*) AS cnt FROM screenshots WHERE match_id = ?')
-        .bind(matchId)
+      const blobKey = `diagnostics/${matchId}/screenshots/${auth.slot}-${frame}.jpg`;
+      const reserveRes = await deps.db
+        .prepare(
+          `INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at)
+           SELECT ?, ?, ?, NULL, ?, ?, ?
+           WHERE (SELECT COUNT(*) FROM screenshots WHERE match_id = ?) < ?
+           RETURNING id`,
+        )
+        .bind(
+          matchId,
+          auth.slot,
+          frame,
+          blobKey,
+          jpegBytes.byteLength,
+          toSqliteUtc(now),
+          matchId,
+          MAX_SCREENSHOTS_PER_MATCH,
+        )
         .all();
-      if ((sqlInt(cntRes.results[0]?.['cnt']) ?? 0) >= MAX_SCREENSHOTS_PER_MATCH) {
+      const reservedId = sqlInt(reserveRes.results[0]?.['id']);
+      if (reservedId === null) {
         return c.json({ error: 'Match screenshot limit reached' }, 429);
       }
 
-      const blobKey = `diagnostics/${matchId}/screenshots/${auth.slot}-${frame}.jpg`;
-      await deps.krecBucket.put(blobKey, jpegBytes, { httpMetadata: { contentType: 'image/jpeg' } });
-
-      await deps.db
-        .prepare(
-          `INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at)
-           VALUES (?, ?, ?, NULL, ?, ?, ?)`,
-        )
-        .bind(matchId, auth.slot, frame, blobKey, jpegBytes.byteLength, toSqliteUtc(now))
-        .run();
+      try {
+        await deps.krecBucket.put(blobKey, jpegBytes, { httpMetadata: { contentType: 'image/jpeg' } });
+      } catch (putErr) {
+        try {
+          await deps.db.prepare('DELETE FROM screenshots WHERE id = ?').bind(reservedId).run();
+        } catch {
+          // Best-effort reservation rollback on R2 upload failure.
+        }
+        throw putErr;
+      }
       return c.json({ ok: true, blobKey, size: jpegBytes.byteLength, slot: auth.slot, frame }, 201);
     } catch (err) {
       return dbUnavailableOrThrow(c, err instanceof Error ? err : String(err));

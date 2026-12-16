@@ -6,14 +6,18 @@ import { UploadTokenBodySchema, type IssuedUploadRecord } from './api-schemas.ts
 import { isSafeR2Segment } from './admin-d1-shared.ts';
 import { isMissingTableMessage, readLimitedBytes } from './observability-schemas.ts';
 import { getIsolateUploadLimiter } from './rate-limit.ts';
-import { RECEIPT_RE, hashTrainingReceipt } from './training-routes.ts';
+import { RECEIPT_RE } from './training-routes.ts';
+import {
+  isMatchRetentionFlagged,
+  persistUploadedArtifact,
+  resolveActiveTrainingContributor,
+} from './upload-d1-store.ts';
 import type { WorkerAppDeps } from './worker-bindings.ts';
 import { parseStrictJson, validationErrorResponse } from './zod-middleware.ts';
 
 const SESSION_SAVE_MAX_BYTES = 512 * 1024;
 const UPLOAD_READ_DEADLINE_MS = 15_000;
 const MAX_IDEMPOTENCY_ENTRIES = 4096;
-const ZERO_SHA = '0'.repeat(64);
 
 async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
@@ -186,6 +190,14 @@ export async function handleArtifactUpload(
       return c.json({ error: 'Uploaded session-save SHA-256 does not match signed token' }, 400);
     }
   }
+  if (claims.lifecycle === 'training') {
+    if (!claims.contributorId) {
+      return c.json({ error: 'Training upload token missing verified contributor scope' }, 403);
+    }
+    if (!deps.db) {
+      return c.json({ error: 'Training consent storage unavailable' }, 503);
+    }
+  }
   // Re-verify live consent after reading & hashing the stream so withdrawals during transit never land in R2/D1.
   if (!(await isLiveUploadConsentValid(deps, claims))) {
     return c.json({ error: 'Player consent withdrawn or attempt consent check failed' }, 403);
@@ -204,50 +216,15 @@ export async function handleArtifactUpload(
   });
 
   if (deps.db && claims.artifactKind !== 'session-save') {
-    const nowIso = new Date(now).toISOString();
-    const expiresAt = claims.expiresAtIso ?? new Date(now + 7 * 86_400_000).toISOString();
-    try {
-      const insertRes = await deps.db
-        .prepare(
-          `INSERT INTO krec_artifacts (
-             artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
-             core_build_id, rom_sha256, size_bytes, cold_boot, all_players_consented, created_at, expires_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(object_key) DO UPDATE SET
-             size_bytes = excluded.size_bytes,
-             session_save_key = COALESCE(excluded.session_save_key, krec_artifacts.session_save_key),
-             expires_at = CASE
-               WHEN excluded.expires_at > krec_artifacts.expires_at THEN excluded.expires_at
-               ELSE krec_artifacts.expires_at
-             END
-           RETURNING artifact_id`,
-        )
-        .bind(
-          crypto.randomUUID(),
-          claims.matchId,
-          claims.attemptId,
-          claims.lifecycle,
-          claims.r2Key,
-          claims.sessionSaveKey ?? null,
-          claims.coreBuildId ?? ZERO_SHA,
-          claims.romSha256 ?? ZERO_SHA,
-          rawBytes.byteLength,
-          claims.coldBoot ? 1 : 0,
-          claims.allPlayersConsented ? 1 : 0,
-          nowIso,
-          expiresAt,
-        )
-        .all();
-      const insertedId =
-        typeof insertRes.results[0]?.['artifact_id'] === 'string' ? insertRes.results[0]['artifact_id'] : '';
-      if (claims.contributorId && claims.lifecycle === 'training' && insertedId) {
-        await deps.db
-          .prepare('INSERT OR IGNORE INTO krec_artifact_subjects (artifact_id, contributor_id) VALUES (?, ?)')
-          .bind(insertedId, claims.contributorId)
-          .run();
-      }
-    } catch (err) {
-      if (!(err instanceof Error && isMissingTableMessage(err.message))) throw err;
+    const persisted = await persistUploadedArtifact({
+      db: deps.db,
+      bucket: deps.krecBucket,
+      claims,
+      sizeBytes: rawBytes.byteLength,
+      nowMs: now,
+    });
+    if (!persisted.persisted) {
+      return c.json({ error: persisted.error }, persisted.status);
     }
   }
 
@@ -336,33 +313,16 @@ export function registerUploadRoutes({
 
     let contributorId: string | undefined;
     const rawTrainingReceipt = body.trainingReceipt ?? c.req.header('x-training-consent-receipt') ?? null;
-    if (body.header.lifecycle === 'training' && rawTrainingReceipt !== null) {
-      if (!RECEIPT_RE.test(rawTrainingReceipt)) {
-        return c.json({ error: 'Invalid training consent receipt' }, 403);
+    if (body.header.lifecycle === 'training') {
+      if (!rawTrainingReceipt || !RECEIPT_RE.test(rawTrainingReceipt)) {
+        return c.json({ error: 'Verified training consent receipt required for training uploads' }, 403);
       }
-      if (deps.db) {
-        const receiptHash = await hashTrainingReceipt(rawTrainingReceipt);
-        try {
-          const consentRes = await deps.db
-            .prepare('SELECT contributor_id, notice_version FROM training_consent WHERE receipt_hash = ?')
-            .bind(receiptHash)
-            .all();
-          const consentRow = consentRes.results[0];
-          if (
-            !consentRow ||
-            typeof consentRow['contributor_id'] !== 'string' ||
-            typeof consentRow['notice_version'] !== 'number'
-          ) {
-            return c.json({ error: 'Training consent is not active or has been withdrawn' }, 403);
-          }
-          contributorId = consentRow['contributor_id'];
-        } catch (err) {
-          if (isMissingTableMessage(err instanceof Error ? err.message : String(err))) {
-            return c.json({ error: 'Training consent storage unavailable' }, 503);
-          }
-          throw err;
-        }
+      if (!deps.db) {
+        return c.json({ error: 'Training consent storage unavailable' }, 503);
       }
+      const resolved = await resolveActiveTrainingContributor(deps.db, rawTrainingReceipt);
+      if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
+      contributorId = resolved.contributorId;
     }
 
     const needsConsentCheck = body.header.lifecycle === 'training' || body.header.lifecycle === 'shared';
@@ -387,8 +347,16 @@ export function registerUploadRoutes({
       allPlayersConsented:
         body.header.allPlayersConsented && Boolean(scope.captureAllowed) && allSeatedConsented && !roomWithdrawn,
     };
+    const isFlaggedDiagnostics =
+      authoritativeHeader.lifecycle === 'diagnostics' &&
+      !body.unresolvedFlagged &&
+      Boolean(deps.db && (await isMatchRetentionFlagged(deps.db, authoritativeHeader.matchId)));
     const evalOpts = buildEvalOptions(
-      { ...body, anyContributorWithdrawn: body.anyContributorWithdrawn || roomWithdrawn },
+      {
+        ...body,
+        unresolvedFlagged: body.unresolvedFlagged || isFlaggedDiagnostics,
+        anyContributorWithdrawn: body.anyContributorWithdrawn || roomWithdrawn,
+      },
       scope.slot,
       authoritativeHeader.lifecycle,
     );
