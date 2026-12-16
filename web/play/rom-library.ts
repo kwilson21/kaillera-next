@@ -1,4 +1,5 @@
 import { KNOWN_ROMS, type KnownRomEntry } from '../../shared/roms/known-roms.ts';
+import { ensureLegacyMigrationOnce, type MigrationDbLike } from './rom-library-migration.ts';
 
 /**
  * Local IndexedDB ROM Library for v2 Play (ADR v3.1 D14).
@@ -105,12 +106,14 @@ export const DEFAULT_STORAGE_CHECK_TIMEOUT_MS = 1_500;
 
 export interface RomLibraryDeps {
   readonly openDb?: (() => Promise<RomDbLike | null>) | undefined;
+  readonly openLegacyDb?: (() => Promise<MigrationDbLike | null>) | undefined;
+  readonly skipLegacyMigration?: boolean | undefined;
   readonly storage?: StorageEstimator | null | undefined;
   readonly idbTimeoutMs?: number | undefined;
   readonly storageTimeoutMs?: number | undefined;
 }
 
-function withIdbDeadline<T>(work: Promise<T>, fallback: T, timeoutMs: number): Promise<T> {
+export function withIdbDeadline<T>(work: Promise<T>, fallback: T, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
   const expired = new Promise<T>((resolve) => {
     timer = globalThis.setTimeout(() => resolve(fallback), timeoutMs);
@@ -272,7 +275,20 @@ async function runLibTx<T>(
   return withIdbDeadline(work, fallback, timeoutMs).finally(() => db.close());
 }
 
-export function listCachedRoms(deps: RomLibraryDeps = {}): Promise<StoredRomMeta[]> {
+function maybeMigrateLegacy(deps: RomLibraryDeps): Promise<number> {
+  if (deps.skipLegacyMigration) return Promise.resolve(0);
+  if (deps.openDb && !deps.openLegacyDb) return Promise.resolve(0);
+  const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;
+  return ensureLegacyMigrationOnce({
+    openLegacyDb: deps.openLegacyDb,
+    openTargetDb: () => openLibDb(deps, timeoutMs),
+    timeoutMs,
+    withDeadline: withIdbDeadline,
+  });
+}
+
+export async function listCachedRoms(deps: RomLibraryDeps = {}): Promise<StoredRomMeta[]> {
+  await maybeMigrateLegacy(deps);
   return runLibTx<StoredRomMeta[]>(deps, 'readonly', [], (store, _tx, done) => {
     const metas: StoredRomMeta[] = [];
     const finish = (out: StoredRomMeta[]) => done(out.sort((a, b) => b.savedAtMs - a.savedAtMs));
@@ -297,6 +313,7 @@ export function listCachedRoms(deps: RomLibraryDeps = {}): Promise<StoredRomMeta
 }
 
 export async function loadCachedRom(sha256: string, deps: RomLibraryDeps = {}): Promise<LoadedRomRecord | null> {
+  await maybeMigrateLegacy(deps);
   const timeoutMs = deps.idbTimeoutMs ?? DEFAULT_IDB_OP_TIMEOUT_MS;
   const db = await openRomDb(timeoutMs);
   if (!db) return null;

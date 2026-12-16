@@ -136,6 +136,9 @@ static inline const char *kn_host_env_lookup_var(const char *key, bool fb_rdram_
       {"pak2", "memory"},
       {"pak3", "memory"},
       {"pak4", "memory"},
+      {"EnableNativeResTexrects", "Optimized"},
+      {"EnableTexCoordBounds", "True"},
+      {"CorrectTexrectCoords", "Force"},
   };
   for (size_t i = 0u; i < sizeof(k_pinned) / sizeof(k_pinned[0]); i += 1u) {
     if (kn_host_env_match_key(key, k_pinned[i].sub)) return k_pinned[i].val;

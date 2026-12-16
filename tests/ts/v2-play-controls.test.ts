@@ -444,7 +444,12 @@ test('controls loads saved keymap, polls GamepadManager, supports reloadBindings
     every: () => noop,
     warn: noop,
   });
-  const binding = bindLiveInputControls(sab, env.doc, { storage, gamepadManager, getLocalSlot: () => 0 });
+  const binding = bindLiveInputControls(sab, env.doc, {
+    storage,
+    gamepadManager,
+    ownsGamepadLifecycle: true,
+    getLocalSlot: () => 0,
+  });
   try {
     env.emitKey('keydown', 'Space');
     assert.equal(reader.readLatest().buttons & (N64_BTN_A | N64_BTN_Z), N64_BTN_A | N64_BTN_Z);

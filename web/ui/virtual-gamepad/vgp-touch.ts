@@ -47,7 +47,7 @@ export function asTouchEvent(ev: Event): VgpTouchEventLike | null {
 
 export interface VgpContactCallbacks {
   canEmit(): boolean;
-  onBeginBatch?(): void;
+  onBeginBatch?(kind?: 'touch' | 'pointer'): void;
   onContactStart(key: string, clientX: number, clientY: number, target: EventTarget | null): void;
   onContactMove(key: string, clientX: number, clientY: number): void;
   onContactEnd(key: string): boolean;
@@ -71,7 +71,7 @@ export function bindVgpContactListeners(
     const ev = asTouchEvent(rawEv);
     if (!ev) return;
     ev.preventDefault();
-    cb.onBeginBatch?.();
+    cb.onBeginBatch?.('touch');
     eachTouch(ev, (t) => cb.onContactStart(`t:${t.identifier}`, t.clientX, t.clientY, t.target ?? ev.target));
   };
   const onTouchMove = (rawEv: Event): void => {
@@ -104,7 +104,7 @@ export function bindVgpContactListeners(
     } catch {
       // Synthetic or detached pointer targets may reject capture.
     }
-    cb.onBeginBatch?.();
+    cb.onBeginBatch?.('pointer');
     cb.onContactStart(`p:${ev.pointerId}`, ev.clientX, ev.clientY, ev.target);
   };
   const onPointerMove = (rawEv: Event): void => {

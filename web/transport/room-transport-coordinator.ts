@@ -35,6 +35,7 @@ export interface CoordinatedSfu extends TransportAdapter {
   isConnected(): boolean;
   /** Optional hook (`DeferredSfuTransport`) that applies refreshed ICE servers to the SFU peer connection. */
   updateIceServers?(iceServers: readonly IceServerConfig[]): Promise<boolean> | boolean | void;
+  refreshStatsRtt?(): Promise<number | null>;
 }
 
 export interface DirectPlan {
@@ -331,7 +332,11 @@ export class RoomTransportCoordinator implements TransportAdapter {
   }
 
   async pollRtt(nowMs: number = this.nowMsFn()): Promise<number | null> {
-    return this.controller ? this.controller.pollRtt(nowMs) : null;
+    if (this.controller) {
+      const directRtt = await this.controller.pollRtt(nowMs);
+      if (directRtt !== null) return directRtt;
+    }
+    return this.sfu.refreshStatsRtt ? await this.sfu.refreshStatsRtt() : null;
   }
 
   /** Inputs ride exactly one path (never split): the direct transport when a controller exists, else the SFU. */

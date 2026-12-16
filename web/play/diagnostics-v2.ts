@@ -62,6 +62,7 @@ export interface DiagnosticsMonitorOptions {
   readonly getMatchId?: (() => string | null) | undefined;
   readonly getAudioState?: (() => string) | undefined;
   readonly sampleRenderHash?: (() => Promise<number> | number) | undefined;
+  readonly sampleWorkerCanvasHealth?: (() => Promise<CanvasHealth | null> | CanvasHealth | null) | undefined;
   readonly captureWorkerFrame?:
     | (() => Promise<{ readonly frame: number; readonly bytes: Uint8Array } | null>)
     | undefined;
@@ -109,8 +110,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   let captureGen = 0;
   let screenshotCanvas: HTMLCanvasElement | null = null;
   let screenshotCtx: CanvasRenderingContext2D | null = null;
-  let healthCanvas: HTMLCanvasElement | null = null;
-  let healthCtx: CanvasRenderingContext2D | null = null;
+  let healthCanvas: HTMLCanvasElement | OffscreenCanvas | null = null;
+  let healthCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
   let glPixelBuf: Uint8Array | null = null;
 
   const resolveCanvas = (): HTMLCanvasElement | null =>
@@ -230,20 +231,62 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     return captureScreenshot(reason, frameNum);
   };
 
+  const init2d = (
+    c: HTMLCanvasElement | OffscreenCanvas,
+    w: number,
+    h: number,
+  ): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null => {
+    [c.width, c.height] = [w, h];
+    const c2d = c.getContext('2d', { willReadFrequently: true });
+    if (c2d) [healthCanvas, healthCtx] = [c, c2d];
+    return c2d;
+  };
+  const ensureHealth2dContext = (
+    w: number,
+    h: number,
+  ): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null => {
+    if (!healthCanvas) {
+      if (typeof doc.createElement === 'function') {
+        try {
+          const el = doc.createElement('canvas');
+          if (el && typeof el.getContext === 'function') init2d(el, w, h);
+        } catch {
+          [healthCanvas, healthCtx] = [null, null];
+        }
+      }
+      if (!healthCtx && typeof OffscreenCanvas === 'function') {
+        try {
+          init2d(new OffscreenCanvas(w, h), w, h);
+        } catch {
+          [healthCanvas, healthCtx] = [null, null];
+        }
+      }
+    }
+    if (healthCanvas && (healthCanvas.width !== w || healthCanvas.height !== h))
+      [healthCanvas.width, healthCanvas.height] = [w, h];
+    return healthCtx;
+  };
+
   const sampleCanvasHealth = (): CanvasHealth | null => {
     if (disposed) return null;
     const canvas = resolveCanvas();
     if (!canvas || !canvas.width || !canvas.height) return null;
     try {
-      if (!healthCanvas) {
-        healthCanvas = doc.createElement('canvas');
-        healthCanvas.width = 32;
-        healthCanvas.height = 24;
-        healthCtx = healthCanvas.getContext('2d', { willReadFrequently: true });
-      }
-      if (!healthCtx) return null;
-      healthCtx.drawImage(canvas, 0, 0, 32, 24);
-      return measureCanvasHealth(healthCtx.getImageData(0, 0, 32, 24).data);
+      const ctx = ensureHealth2dContext(32, 24);
+      if (!ctx) return null;
+      ctx.drawImage(canvas, 0, 0, 32, 24);
+      return measureCanvasHealth(ctx.getImageData(0, 0, 32, 24).data);
+    } catch {
+      return null;
+    }
+  };
+
+  const sampleCanvasHealthAsync = async (): Promise<CanvasHealth | null> => {
+    if (disposed) return null;
+    const direct = sampleCanvasHealth();
+    if (direct || !opts.sampleWorkerCanvasHealth) return direct;
+    try {
+      return await opts.sampleWorkerCanvasHealth();
     } catch {
       return null;
     }
@@ -282,15 +325,10 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     }
     if (!canvas || !canvas.width || !canvas.height) return 0;
     try {
-      if (!healthCanvas) {
-        healthCanvas = doc.createElement('canvas');
-        healthCanvas.width = canvas.width;
-        healthCanvas.height = canvas.height;
-        healthCtx = healthCanvas.getContext('2d', { willReadFrequently: true });
-      }
-      if (!healthCtx) return 0;
-      healthCtx.drawImage(canvas, 0, 0, healthCanvas.width, healthCanvas.height);
-      return hashPixels(healthCtx.getImageData(0, 0, healthCanvas.width, healthCanvas.height).data);
+      const ctx = ensureHealth2dContext(canvas.width, canvas.height);
+      if (!ctx) return 0;
+      ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height);
+      return hashPixels(ctx.getImageData(0, 0, canvas.width, canvas.height).data);
     } catch {
       return 0;
     }
@@ -431,12 +469,8 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
   }
   setShown(doc.getElementById(PLAY_IDS.dumpLogsBtn), options.local);
   setShown(doc.getElementById(PLAY_IDS.toolbarLogs), options.local);
-  wireBtn(PLAY_IDS.dumpLogsBtn, () => {
-    dumpLogs();
-  });
-  wireBtn(PLAY_IDS.toolbarLogs, () => {
-    dumpLogs();
-  });
+  wireBtn(PLAY_IDS.dumpLogsBtn, () => void dumpLogs());
+  wireBtn(PLAY_IDS.toolbarLogs, () => void dumpLogs());
 
   return {
     options,
@@ -445,6 +479,7 @@ export function createDiagnosticsMonitor(opts: DiagnosticsMonitorOptions) {
     log,
     checkFreeze,
     sampleCanvasHealth,
+    sampleCanvasHealthAsync,
     captureCanvasHash,
     captureScreenshot,
     captureScreenshotAsync,

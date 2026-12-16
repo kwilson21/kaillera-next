@@ -79,7 +79,11 @@ export interface MinimalPeerConnection {
         readonly track: SfuMediaTrackLike;
         readonly streams?: readonly SfuRemoteStreamLike[];
         readonly receiver?:
-          | { readonly track?: SfuMediaTrackLike | undefined; playoutDelayHint?: number | undefined }
+          | {
+              readonly track?: SfuMediaTrackLike | undefined;
+              playoutDelayHint?: number | undefined;
+              jitterBufferTarget?: number | null | undefined;
+            }
           | undefined;
       }) => void)
     | null;
@@ -190,7 +194,11 @@ export function createDefaultPeerConnection(iceServers: readonly IceServerConfig
         readonly track: SfuMediaTrackLike;
         readonly streams?: readonly SfuRemoteStreamLike[];
         readonly receiver?:
-          | { readonly track?: SfuMediaTrackLike | undefined; playoutDelayHint?: number | undefined }
+          | {
+              readonly track?: SfuMediaTrackLike | undefined;
+              playoutDelayHint?: number | undefined;
+              jitterBufferTarget?: number | null | undefined;
+            }
           | undefined;
       }) => void)
     | null = null;
@@ -463,30 +471,25 @@ export async function renegotiateIceRestart(p: RenegotiateIceRestartParams): Pro
   try {
     if (p.isAborted()) return false;
     p.pc.restartIce?.();
-    const offerPromise = p.pc.createOffer({ iceRestart: true });
-    offerPromise.catch(() => {});
-    const offer = await Promise.race([offerPromise, scope.abortPromise]);
+    const quiet = <T>(pr: Promise<T>): Promise<T> => (pr.catch(() => {}), pr);
+    const offer = await Promise.race([quiet(p.pc.createOffer({ iceRestart: true })), scope.abortPromise]);
     if (p.isAborted()) return false;
-    const setLocalPromise = p.pc.setLocalDescription(offer);
-    setLocalPromise.catch(() => {});
-    await Promise.race([setLocalPromise, scope.abortPromise]);
+    await Promise.race([quiet(p.pc.setLocalDescription(offer)), scope.abortPromise]);
     if (p.isAborted()) return false;
-    const fetchPromise = p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.sessionId)}/renegotiate`, {
+    const reqInit = {
       method: 'POST',
       headers: { Authorization: `Bearer ${p.authToken}`, 'Content-Type': 'application/json' },
       signal: scope.reqAbort.signal,
       body: JSON.stringify({ sessionDescription: { type: 'offer', sdp: offer.sdp ?? '' } }),
-    });
-    fetchPromise.catch(() => {});
-    const res = await Promise.race([fetchPromise, scope.abortPromise]);
+    };
+    const res = await Promise.race([
+      quiet(p.fetchImpl(`${p.baseUrl}/sessions/${encodeURIComponent(p.sessionId)}/renegotiate`, reqInit)),
+      scope.abortPromise,
+    ]);
     if (p.isAborted() || !res.ok) return false;
-    const jsonPromise = res.json();
-    jsonPromise.catch(() => {});
-    const parsed = CfEstablishResponseSchema.safeParse(await Promise.race([jsonPromise, scope.abortPromise]));
+    const parsed = CfEstablishResponseSchema.safeParse(await Promise.race([quiet(res.json()), scope.abortPromise]));
     if (p.isAborted() || !parsed.success) return false;
-    const setRemotePromise = p.pc.setRemoteDescription(parsed.data.sessionDescription);
-    setRemotePromise.catch(() => {});
-    await Promise.race([setRemotePromise, scope.abortPromise]);
+    await Promise.race([quiet(p.pc.setRemoteDescription(parsed.data.sessionDescription)), scope.abortPromise]);
     return !p.isAborted();
   } finally {
     scope.cleanup();

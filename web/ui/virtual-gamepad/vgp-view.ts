@@ -435,6 +435,9 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     root,
     {
       canEmit: () => model.canEmitGameplayInput(),
+      onBeginBatch: (kind) => {
+        if (kind === 'touch') buttonGeomCache = null;
+      },
       onContactStart: handleContactStart,
       onContactMove: handleContactMove,
       onContactEnd: handleContactEnd,
@@ -443,8 +446,8 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     doc,
   );
   doc.addEventListener('visibilitychange', onVisibilityChange);
-  globalThis.addEventListener('blur', clearTouches);
-  globalThis.addEventListener('resize', onResize);
+  globalThis.addEventListener?.('blur', clearTouches);
+  globalThis.addEventListener?.('resize', onResize);
 
   const unsubModel = model.subscribe(syncLayout);
   container.appendChild(root);
@@ -469,8 +472,8 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       clearTouches();
       unbindContacts();
       doc.removeEventListener('visibilitychange', onVisibilityChange);
-      globalThis.removeEventListener('blur', clearTouches);
-      globalThis.removeEventListener('resize', onResize);
+      globalThis.removeEventListener?.('blur', clearTouches);
+      globalThis.removeEventListener?.('resize', onResize);
       if (typeof doc.body?.classList?.remove === 'function') doc.body.classList.remove('vgp-visible');
       else doc.body?.classList?.toggle?.('vgp-visible', false);
       root.remove();

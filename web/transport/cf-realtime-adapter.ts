@@ -20,7 +20,12 @@ import {
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
 import { establishCfRealtimeSession } from './cf-realtime-handshake.ts';
-import { createCfMediaState, type CfMediaRequestBase } from './cf-realtime-media.ts';
+import {
+  applyLowLatencyReceiver,
+  createCfMediaState,
+  sampleCfStatsRttMs,
+  type CfMediaRequestBase,
+} from './cf-realtime-media.ts';
 import {
   extractRtcStreamingStats,
   type IceServerConfig,
@@ -91,6 +96,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private bytesSent = 0;
   private bytesReceived = 0;
   private prevStreamSample: StreamBitrateSample | null = null;
+  private lastSfuRttMs: number | null = null;
 
   constructor(opts: CfRealtimeAdapterOptions) {
     this.localSlot = opts.localSlot;
@@ -132,6 +138,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.media.reset(this.pc);
     this.pc?.close();
     [this.bootstrapDc, this.inputsDc, this.controlDc, this.pc, this.prevStreamSample] = [null, null, null, null, null];
+    this.lastSfuRttMs = null;
   }
 
   async connect(credentials: SfuSessionCredentials): Promise<void> {
@@ -160,12 +167,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
         this.pc = pc;
         pc.ontrack = (ev) => {
           if (this.isAbortedConnect(gen) || this.pc !== pc) return;
-          try {
-            if ('receiver' in ev && typeof ev.receiver === 'object' && ev.receiver !== null)
-              ev.receiver.playoutDelayHint = 0;
-          } catch {
-            // Ignore read-only or unsupported receiver playoutDelayHint.
-          }
+          applyLowLatencyReceiver(ev.receiver);
           this.media.emitTrack(ev);
         };
         try {
@@ -289,6 +291,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
             const prev = this.remoteChannels.get(slot);
             if (prev) closeRemotePeerChannels(prev);
             this.remoteChannels.set(slot, entry);
+            if (this.lastSfuRttMs !== null && !this.rttBySlot.has(slot)) this.updateRttMs(slot, this.lastSfuRttMs * 2);
           } catch (err) {
             if (!this.isAbortedConnect(gen)) {
               lastErrorMsg = err instanceof Error ? err.message : 'Remote SFU peer subscription failed';
@@ -329,20 +332,19 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     this.cleanupResources();
     this.state = 'closed';
   }
-  getState(): SfuConnectionState {
-    return this.state;
-  }
-  getActivePath(): TransportPath {
-    return 'sfu';
-  }
-  getRttMs(remoteSlot: number): number {
-    return this.rttBySlot.get(remoteSlot) ?? 40;
-  }
-  getMeasuredRttMs(remoteSlot: number): number | null {
-    return this.rttBySlot.get(remoteSlot) ?? null;
-  }
+  getState = (): SfuConnectionState => this.state;
+  getActivePath = (): TransportPath => 'sfu';
+  getRttMs = (remoteSlot: number): number => this.rttBySlot.get(remoteSlot) ?? 40;
+  getMeasuredRttMs = (remoteSlot: number): number | null => this.rttBySlot.get(remoteSlot) ?? null;
   updateRttMs(remoteSlot: number, rttMs: number): void {
     if (Number.isFinite(rttMs) && rttMs >= 0) this.rttBySlot.set(remoteSlot, rttMs);
+  }
+  async refreshStatsRtt(): Promise<number | null> {
+    const rttMs = this.state === 'connected' ? await sampleCfStatsRttMs(this.pc) : null;
+    if (rttMs === null) return null;
+    this.lastSfuRttMs = rttMs;
+    for (const slot of this.remoteChannels.keys()) this.updateRttMs(slot, rttMs * 2);
+    return rttMs * 2;
   }
 
   sendInputs(payload: Uint8Array, _targetSlot?: number): void {
@@ -404,16 +406,13 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   onControl(handler: (fromSlot: number, message: ControlMessage) => void): () => void {
     return (this.controlHandlers.add(handler), () => void this.controlHandlers.delete(handler));
   }
-  getControlBufferedAmount(): number {
-    return this.controlDc?.bufferedAmount ?? 0;
-  }
-  onControlBufferLow(handler: () => void): () => void {
-    return (this.controlLowHandlers.add(handler), () => void this.controlLowHandlers.delete(handler));
-  }
+  getControlBufferedAmount = (): number => this.controlDc?.bufferedAmount ?? 0;
+  onControlBufferLow = (handler: () => void): (() => void) => (
+    this.controlLowHandlers.add(handler),
+    () => void this.controlLowHandlers.delete(handler)
+  );
   switchPath(_path: TransportPath): void {}
-  close(): void {
-    this.disconnect();
-  }
+  close = (): void => this.disconnect();
   private mediaCtx(): CfMediaRequestBase | null {
     const { pc, sessionId, baseUrl, authToken, connectGeneration: g } = this;
     if (this.state !== 'connected' || !pc || !sessionId || !baseUrl || !authToken) return null;

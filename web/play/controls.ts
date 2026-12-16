@@ -2,6 +2,7 @@ import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { createSafeGamepadStorage, type GamepadManager, type GamepadStorageLike } from '../input/gamepad-manager.ts';
 import { InputSabWriter } from '../input/input-sab.ts';
 import { loadSavedWizardKeyMap, resolveEventKeyCode } from '../input/remap-step.ts';
+import { createStickDeadband } from '../input/stick-deadband.ts';
 import { createKeyboardInputTracker, DEFAULT_V2_KEYMAP, isMappedGameCode } from './keyboard-input.ts';
 import { PLAY_IDS } from './play-ids.ts';
 
@@ -52,6 +53,7 @@ export interface LiveInputOptions {
   readonly getLocalSlot?: (() => number | null) | undefined;
   readonly keyMap?: Readonly<Record<string, number>> | undefined;
   readonly hasFocus?: (() => boolean) | undefined;
+  readonly ownsGamepadLifecycle?: boolean | undefined;
 }
 
 function scaleAxis(raw: number): number {
@@ -131,6 +133,7 @@ export function bindLiveInputControls(
   let remapPaused = false;
   let rafId: number | null = null;
   let pulseRafId: number | null = null;
+  const deadband = createStickDeadband();
 
   const isTypingTarget = (evTarget: EventTarget | null): boolean => {
     if (!evTarget || typeof HTMLElement === 'undefined' || !(evTarget instanceof HTMLElement)) return false;
@@ -190,7 +193,7 @@ export function bindLiveInputControls(
       }
     }
 
-    writer.publish({ buttons, lx, ly, cx, cy });
+    writer.publish(deadband({ buttons, lx, ly, cx, cy }));
   };
 
   const cancelPulseRaf = (): void => {
@@ -213,6 +216,7 @@ export function bindLiveInputControls(
 
   const clearTouchAndSab = (): void => {
     resetTouchState();
+    deadband.reset();
     writer.clearOnBlurOrAttemptChange();
   };
 
@@ -251,10 +255,13 @@ export function bindLiveInputControls(
     rafId = globalThis.requestAnimationFrame(pollLoop);
   };
 
-  opts.gamepadManager?.start({ playerSlot: Math.max(0, opts.getLocalSlot?.() ?? 0) });
+  const initialSlot = Math.max(0, opts.getLocalSlot?.() ?? 0);
+  const ownsGamepadLifecycle = opts.ownsGamepadLifecycle === true;
+  if (ownsGamepadLifecycle) opts.gamepadManager?.start({ playerSlot: initialSlot });
+  else opts.gamepadManager?.setPlayerSlot(initialSlot);
   const detachTouch: Array<() => void> = [];
-  target.addEventListener('keydown', onKeyDown);
-  target.addEventListener('keyup', onKeyUp);
+  target.addEventListener('keydown', onKeyDown, true);
+  target.addEventListener('keyup', onKeyUp, true);
   target.addEventListener('visibilitychange', onVisibilityChange);
   if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('blur', onBlur);
   if (typeof globalThis.requestAnimationFrame === 'function') {
@@ -326,10 +333,10 @@ export function bindLiveInputControls(
       if (rafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
         globalThis.cancelAnimationFrame(rafId);
       }
-      opts.gamepadManager?.stop();
+      if (ownsGamepadLifecycle) opts.gamepadManager?.stop();
       for (const off of detachTouch.splice(0)) off();
-      target.removeEventListener('keydown', onKeyDown);
-      target.removeEventListener('keyup', onKeyUp);
+      target.removeEventListener('keydown', onKeyDown, true);
+      target.removeEventListener('keyup', onKeyUp, true);
       target.removeEventListener('visibilitychange', onVisibilityChange);
       if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('blur', onBlur);
       tracker.handleBlur();
