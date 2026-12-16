@@ -13,7 +13,7 @@ import {
   postSignedUpload,
   triggerKrecFileDownload,
 } from './krec-upload-helpers.ts';
-import { encodeCompressedKrec, KrecRecorder, type KrecMarkerKind } from './krec-v2.ts';
+import { encodeCompressedKrec, KrecRecorder, type KrecFrameRecord, type KrecMarkerKind } from './krec-v2.ts';
 import { PLAY_IDS } from './play-ids.ts';
 
 export { fetchCoreBuildId } from './krec-upload-helpers.ts';
@@ -172,12 +172,23 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     }
   };
 
+  const recordSeenRemote = (attemptId: number, slot: number, frame: number, input: N64Input): boolean => {
+    if (!recorder || attemptId !== activeAttemptId || frame < 0 || slot < 0 || slot > 3) return false;
+    const idx = (slot & 3) * SEEN_RING_CAP + (frame & (SEEN_RING_CAP - 1));
+    if (seenRemoteFrames[idx] === frame) return false;
+    seenRemoteFrames[idx] = frame;
+    recorder.recordInput(frame, slot, input);
+    noteRecordTruncation();
+    return true;
+  };
+
   const uploadLifecycleBundle = async (
     lifecycle: KrecLifecycle,
     optsUpload: {
       readonly segment?: string;
       readonly abortCheck?: () => string | null;
       readonly keepalive?: boolean;
+      readonly sharedRecords?: readonly KrecFrameRecord[];
     },
   ): Promise<KrecUploadOutcome> => {
     const rec = recorder;
@@ -236,6 +247,27 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       abortCheck: optsUpload.abortCheck,
       keepalive: optsUpload.keepalive,
     };
+    const postPart = (artifactKind: 'session-save' | 'krec', bytes: Uint8Array, hdr: KrecHeader, training: boolean) =>
+      postSignedUpload(
+        opts.fetchImpl,
+        {
+          roomId: opts.roomId,
+          reconnectToken: token,
+          slot: validSlot,
+          seatGeneration,
+          receiverSlot: training ? validSlot : undefined,
+          segment: training ? optsUpload.segment : undefined,
+          trainingReceipt: training ? (trainingReceipt ?? undefined) : undefined,
+          idempotencyKey: nextIdemKey(`${artifactKind === 'session-save' ? 'save' : 'krec'}-${lifecycle}-${mId}`),
+          maxBytes: Math.max(1, bytes.byteLength),
+          hasMismatch: mismatch,
+          anyContributorWithdrawn: withdrawn,
+          artifactKind,
+          header: hdr,
+        },
+        bytes,
+        uploadOpts,
+      );
 
     let [sessionSaveHash, sessionSaveKey]: [string | null, string | null] = [null, null];
     if ((lifecycle === 'diagnostics' || lifecycle === 'shared') && saveBytes && saveBytes.byteLength > 0) {
@@ -243,23 +275,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       // Hash the exact compressed bytes stored & verified on PUT /api/v2/uploads/:key.
       sessionSaveHash = await computeSha256Hex(saveGz);
       if (sessionSaveHash) {
-        const saveRes = await postSignedUpload(
-          opts.fetchImpl,
-          {
-            roomId: opts.roomId,
-            reconnectToken: token,
-            slot: validSlot,
-            seatGeneration,
-            idempotencyKey: nextIdemKey(`save-${lifecycle}-${mId}`),
-            maxBytes: Math.max(1, saveGz.byteLength),
-            hasMismatch: mismatch,
-            anyContributorWithdrawn: withdrawn,
-            artifactKind: 'session-save',
-            header: makeSnapHeader(coreBuildId, sessionSaveHash),
-          },
-          saveGz,
-          uploadOpts,
-        );
+        const saveRes = await postPart('session-save', saveGz, makeSnapHeader(coreBuildId, sessionSaveHash), false);
         if (saveRes.ok) sessionSaveKey = saveRes.objectKey;
         else sessionSaveHash = null;
       }
@@ -270,13 +286,17 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     let sharedRawKrec: Uint8Array | null = null;
     try {
       if (lifecycle === 'shared') {
+        const recs = optsUpload.sharedRecords;
+        if (!recs && (recordsTruncated || rec.getDroppedCounts().records > 0)) {
+          return failOutcome('shared', 'recording-truncated');
+        }
         const sharedBundle = encodeSharedRmgkKrecBundle({
           appName: 'Kaillera-Next v2',
           gameName: opts.getGameName?.() || romSha,
           playerNumber: validSlot !== undefined ? validSlot + 1 : 1,
           numPlayers: pCount,
           playerNames: opts.getPlayerNames?.(),
-          records: rec.getRecords(),
+          records: recs ?? rec.getRecords(),
           sessionSaveBytes: saveBytes,
           metadata: { matchId: mId, attemptId: attId, romSha256: romSha, coreBuildId, delay, sessionSaveHash },
         });
@@ -289,26 +309,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       return failOutcome(lifecycle, err instanceof Error ? err.message : 'krec-encode-failed');
     }
 
-    const krecRes = await postSignedUpload(
-      opts.fetchImpl,
-      {
-        roomId: opts.roomId,
-        reconnectToken: token,
-        slot: validSlot,
-        seatGeneration,
-        receiverSlot: lifecycle === 'training' ? validSlot : undefined,
-        segment: lifecycle === 'training' ? optsUpload.segment : undefined,
-        trainingReceipt: trainingReceipt ?? undefined,
-        idempotencyKey: nextIdemKey(`krec-${lifecycle}-${mId}`),
-        maxBytes: Math.max(1, krecGz.byteLength),
-        hasMismatch: mismatch,
-        anyContributorWithdrawn: withdrawn,
-        artifactKind: 'krec',
-        header,
-      },
-      krecGz,
-      uploadOpts,
-    );
+    const krecRes = await postPart('krec', krecGz, header, lifecycle === 'training');
     if (krecRes.ok && sharedRawKrec) triggerKrecFileDownload(opts.doc, mId, sharedRawKrec);
     return { uploaded: krecRes.ok, lifecycle, objectKey: krecRes.objectKey, sessionSaveKey, reason: krecRes.reason };
   };
@@ -335,7 +336,14 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       opts.onToast?.('Replay recording exceeded the in-memory ring and cannot export from boot.', 'warn');
       return failOutcome('shared', 'recording-truncated');
     }
+    const sharedRecords = recorder.getRecords();
+    if (recorder.getDroppedCounts().records > 0) {
+      noteRecordTruncation();
+      opts.onToast?.('Replay recording exceeded the in-memory ring and cannot export from boot.', 'warn');
+      return failOutcome('shared', 'recording-truncated');
+    }
     const res = await uploadLifecycleBundle('shared', {
+      sharedRecords,
       abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
     });
     opts.onToast?.(
@@ -416,29 +424,17 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       noteRecordTruncation();
     },
     onRemoteInput(attemptId, slot, frame, input, receivedAtMs, emulatedFrameAtArrival) {
-      if (!recorder || attemptId !== activeAttemptId || frame < 0 || slot < 0 || slot > 3) return;
-      const idx = (slot & 3) * SEEN_RING_CAP + (frame & (SEEN_RING_CAP - 1));
-      if (seenRemoteFrames[idx] === frame) return;
-      seenRemoteFrames[idx] = frame;
-      recorder.recordInput(frame, slot, input);
-      noteRecordTruncation();
-      if (hasActiveConsent()) {
-        recorder.recordArrivalSample({
-          slot: slot & 3,
-          frame,
-          input: [input.buttons & 0xffff, input.lx, input.ly, input.cx, input.cy],
-          receivedAtMs: Math.max(0, Math.trunc(receivedAtMs)),
-          emulatedFrameAtArrival: Math.max(0, Math.trunc(emulatedFrameAtArrival)),
-        });
-      }
+      if (!recordSeenRemote(attemptId, slot, frame, input) || !hasActiveConsent() || !recorder) return;
+      recorder.recordArrivalSample({
+        slot: slot & 3,
+        frame,
+        input: [input.buttons & 0xffff, input.lx, input.ly, input.cx, input.cy],
+        receivedAtMs: Math.max(0, Math.trunc(receivedAtMs)),
+        emulatedFrameAtArrival: Math.max(0, Math.trunc(emulatedFrameAtArrival)),
+      });
     },
     onRecoveredRemoteInput(attemptId, slot, frame, input) {
-      if (!recorder || attemptId !== activeAttemptId || frame < 0 || slot < 0 || slot > 3) return;
-      const idx = (slot & 3) * SEEN_RING_CAP + (frame & (SEEN_RING_CAP - 1));
-      if (seenRemoteFrames[idx] === frame) return;
-      seenRemoteFrames[idx] = frame;
-      recorder.recordInput(frame, slot, input);
-      noteRecordTruncation();
+      recordSeenRemote(attemptId, slot, frame, input);
     },
     onConfirmedHash: (attemptId, frame, hash) => {
       if (recorder && attemptId === activeAttemptId && frame >= 0) recorder.recordCheckpoint(frame, hash >>> 0, 0);

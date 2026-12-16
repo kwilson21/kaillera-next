@@ -122,4 +122,60 @@ describe('RMG-K classic KRC1 .krec codec & .knrec transition', () => {
     legacyCopy.set(LEGACY_KREC_MAGIC, 0);
     assert.equal(decodeKrec(legacyCopy).records.length, 1);
   });
+
+  it('matches independent RMG-K KRC1 byte layout & Mupen64Plus BUTTONS bitfields byte-for-byte', () => {
+    const metaJson = '{"matchId":"REF-1"}';
+    const save = new Uint8Array([0xaa, 0xbb]);
+    const actual = encodeRmgkKrec({
+      appName: 'RMG-K',
+      gameName: 'SMASH',
+      timestampSec: 0x11223344,
+      playerNumber: 2,
+      numPlayers: 2,
+      playerNames: ['P1', 'P2'],
+      sessionSaveBytes: save,
+      records: [
+        // Frame 0: P1 presses A (bit0) + Z (bit12), stick (-20, -30) => BUTTONS = 0x1E EC A0 A0 (LE: a0 a0 ec 1e? Wait: byte0=0xa0(A|Z), byte1=0, x=-20(0xec), y=+30(0x1e))
+        { frame: 0, slot: 0, input: { buttons: 0x1001, lx: -20, ly: -30, cx: 0, cy: 0 } },
+        // Frame 0: P2 presses R (bit11) + C-Up (cy=-83) => byte0=0, byte1=0x18 (U_CBUTTON 0x08 | R_TRIG 0x10), x=0, y=0
+        { frame: 0, slot: 1, input: { buttons: 0x0800, lx: 0, ly: 0, cx: 0, cy: -83 } },
+      ],
+      metadata: { matchId: 'REF-1' },
+    });
+
+    const enc = new TextEncoder();
+    const metaBytes = enc.encode(metaJson);
+    const expected = new Uint8Array(400 + 7 + 11 + 6 + 8 + metaBytes.byteLength + 4 + 8);
+    const dv = new DataView(expected.buffer);
+    expected.set(enc.encode('KRC1'), 0);
+    expected.set(enc.encode('RMG-K'), 4);
+    expected.set(enc.encode('SMASH'), 132);
+    dv.setUint32(260, 0x11223344, true);
+    dv.setInt32(264, 2, true);
+    dv.setInt32(268, 2, true);
+    expected.set(enc.encode('P1'), 272);
+    expected.set(enc.encode('P2'), 304);
+
+    let off = 400;
+    expected[off] = 0x16;
+    dv.setUint32(off + 1, 2, true);
+    expected.set(save, off + 5);
+    off += 7;
+
+    expected[off] = 0x12;
+    dv.setUint16(off + 1, 8, true);
+    expected.set([0xa0, 0x00, 0xec, 0x1e], off + 3); // m64p BUTTONS P1: A_BUTTON(0x80)|Z_TRIG(0x20), X=-20, Y=+30
+    expected.set([0x00, 0x18, 0x00, 0x00], off + 7); // m64p BUTTONS P2: U_CBUTTON(0x08)|R_TRIG(0x10)
+    off += 11;
+
+    expected[off] = 0x14;
+    expected[off + 1] = 0;
+    dv.setInt32(off + 2, 2, true);
+    expected.set(enc.encode('RMGKMETA'), off + 6);
+    expected.set(metaBytes, off + 14);
+    dv.setUint32(off + 14 + metaBytes.byteLength, metaBytes.byteLength, true);
+    expected.set(enc.encode('RMGKEND1'), off + 18 + metaBytes.byteLength);
+
+    assert.deepEqual(actual, expected);
+  });
 });
