@@ -21,8 +21,9 @@
  * `overhead` and `latency` mutants fail on their own distinct violations on any host. Read `frozen` only where the
  * clean run is green.
  *
- * Seeded K4 negative controls (`KN_G12_MUTANT`), each a real logic bug in the measured path (see g12-worker.mjs and
- * g12-page.mjs): frozen | overhead | latency. The gate computes red from the measured behaviour; no number is offset.
+ * Seeded K4 negative controls (`KN_G12_MUTANT`), each a real logic bug in the measured path (see
+ * v2-real-rom-streaming-capture-worker.mjs and v2-real-rom-streaming-capture-page.mjs): frozen | overhead | latency.
+ * The gate computes red from the measured behaviour; no number is offset.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -110,15 +111,21 @@ const HTML_PAGE = `<!doctype html>
 <video id="recvCap" autoplay muted playsinline width="320" height="240"></video>
 <canvas id="latSrc" width="640" height="480"></canvas>
 <video id="latDst" autoplay muted playsinline width="320" height="240"></video>
-<script type="module" src="/g12-page.mjs"></script>
+<script type="module" src="/v2-real-rom-streaming-capture-page.mjs"></script>
 </body>
 </html>`;
 
 const read = (rel) => readFileSync(resolve(ROOT, rel), 'utf8');
 const server = await startGateServer({
   '/': { type: HTML_TYPE, body: HTML_PAGE },
-  '/g12-page.mjs': { type: JS_TYPE, body: read('tests/browser/g12-page.mjs') },
-  '/g12-worker.mjs': { type: JS_TYPE, body: read('tests/browser/g12-worker.mjs') },
+  '/v2-real-rom-streaming-capture-page.mjs': {
+    type: JS_TYPE,
+    body: read('tests/browser/v2-real-rom-streaming-capture-page.mjs'),
+  },
+  '/v2-real-rom-streaming-capture-worker.mjs': {
+    type: JS_TYPE,
+    body: read('tests/browser/v2-real-rom-streaming-capture-worker.mjs'),
+  },
   '/lib-loopback-sfu.mjs': { type: JS_TYPE, body: read('tests/browser/lib-loopback-sfu.mjs') },
   '/livekit-sdk.js': { type: JS_TYPE, body: livekitSdkBundle },
   '/core/kn_core_webgl2.mjs': { type: JS_TYPE, body: core.mjs },

@@ -1,5 +1,5 @@
 /**
- * G12 host worker (served as a module worker by tests/browser/v2-real-rom-g12.mjs).
+ * G12 host worker (served as a module worker by tests/browser/v2-real-rom-streaming-capture-bench.mjs).
  *
  * Runs the REAL ROM in `kn_core_webgl2.wasm` on a transferred OffscreenCanvas and times production `_kn_host_rb_step`
  * under 60 Hz pacing. The two seeded K4 host-side bugs live here, in the measured path:

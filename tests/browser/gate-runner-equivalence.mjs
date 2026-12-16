@@ -1,6 +1,6 @@
 /**
  * Old-vs-new fail-closed equivalence for the three real-ROM gate runners that were migrated onto
- * `lib-gate-common.mjs` (v2-real-rom-gates, v2-real-rom-g4-g3, v2-real-rom-cross-browser).
+ * `lib-gate-common.mjs` (v2-real-rom-rollback-visual-parity, v2-real-rom-null-video-parity-and-step-bench, v2-real-rom-cross-browser).
  *
  * Each runner is copied into a throw-away sandbox that mirrors the repo layout (`<sandbox>/tests/browser/*.mjs`,
  * `<sandbox>/node_modules` -> repo node_modules, an EMPTY `<sandbox>/core/dist`), so `ROOT` (derived from the module URL)
@@ -35,7 +35,11 @@ import { fileURLToPath } from 'node:url';
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const REPO = resolve(HERE, '../..');
 const FIXTURE = resolve(REPO, 'tests/ts/fixtures/gate-runner-equivalence.json');
-const RUNNERS = ['v2-real-rom-gates.mjs', 'v2-real-rom-g4-g3.mjs', 'v2-real-rom-cross-browser.mjs'];
+const RUNNERS = [
+  'v2-real-rom-rollback-visual-parity.mjs',
+  'v2-real-rom-null-video-parity-and-step-bench.mjs',
+  'v2-real-rom-cross-browser.mjs',
+];
 /** Wall-clock deadline for one runner process; a runner that outlives it is killed and reported as `timeout`. */
 const RUNNER_DEADLINE_MS = 60_000;
 const STALL_FETCH_TIMEOUT_SEC = 1;
@@ -63,7 +67,7 @@ function buildScenarios(ctx) {
     'rom-ok-nullvideo-missing': {
       env: { KN_ROM: ctx.romPath },
       core: ['kn_core_webgl2.mjs', 'kn_core_webgl2.wasm'],
-      runners: ['v2-real-rom-g4-g3.mjs'],
+      runners: ['v2-real-rom-null-video-parity-and-step-bench.mjs'],
     },
   };
 }

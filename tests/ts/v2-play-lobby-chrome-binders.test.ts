@@ -10,7 +10,7 @@ import {
   createLocalRosterHints,
   detectMobileDevice,
   syncRoomRoster,
-} from '../../web/play/s3b-binders.ts';
+} from '../../web/play/lobby-chrome-binders.ts';
 import { initShellState } from '../../web/play/shell-machine.ts';
 import { bindSiteMetaDom } from '../../web/play/site-meta-binder.ts';
 

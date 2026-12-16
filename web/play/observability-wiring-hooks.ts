@@ -7,7 +7,7 @@ import type { EngineBootInfo } from './engine-session.ts';
 import type { KrecRuntimeHandle } from './krec-runtime.ts';
 import type { LiveEmulatorStats } from './live-emulator-types.ts';
 import type { ObservabilityBatcherHandle } from './observability-batcher.ts';
-import type { RoomTrainingConsentState } from './s7-binders.ts';
+import type { RoomTrainingConsentState } from './controls-diagnostics-binders.ts';
 import type { TrainingAuthorization, TrainingPreference } from './training-consent.ts';
 
 /** Computes authoritative room-level training consent state from `RoomView`. */

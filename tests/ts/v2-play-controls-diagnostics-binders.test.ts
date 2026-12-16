@@ -4,7 +4,7 @@ import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { createGamepadManager, type GamepadStorageLike } from '../../web/input/gamepad-manager.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
 import { IDLE } from '../../web/play/rom-transfer.ts';
-import { mountSlice7Binders, TRAINING_NOTICE_VERSION } from '../../web/play/s7-binders.ts';
+import { mountSlice7Binders, TRAINING_NOTICE_VERSION } from '../../web/play/controls-diagnostics-binders.ts';
 import { createShellBinder } from '../../web/play/shell-binder.ts';
 import type { ShellEvent, ShellState } from '../../web/play/shell-machine.ts';
 import { TRAINING_CONSENT_PATH } from '../../web/play/training-consent.ts';
@@ -97,7 +97,7 @@ function makeHarness() {
   const map = new Map<string, FakeNode>();
   for (const id of Object.values(PLAY_IDS)) map.set(id, new FakeNode());
   const docTarget = new EventTarget();
-  // SAFETY: test double Document provides only DOM APIs exercised by s7-binders and panel.ts.
+  // SAFETY: test double Document provides only DOM APIs exercised by controls-diagnostics-binders and panel.ts.
   const doc = Object.assign(Object.create(null), {
     body: new FakeNode(),
     visibilityState: 'visible',
@@ -151,7 +151,7 @@ function makeHarness() {
   return { doc, map, shellBinder, shellEvents, storage, gamepadManager };
 }
 
-describe('Stage 7 s7-binders unified controller', () => {
+describe('controls-diagnostics-binders unified controller', () => {
   it('wires training consent defer/choice, lazy controller settings & remap, diagnostics/#702/OG, ROM sharing, and dispose', async () => {
     const h = makeHarness();
     const fetchCalls: Array<{ url: string; method: string }> = [];

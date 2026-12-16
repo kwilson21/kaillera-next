@@ -19,7 +19,7 @@
  * (tests/browser/lib-loopback-sfu.mjs) so the runner and its mutants can be exercised where no SFU is reachable.
  * Its numbers are NOT G6 evidence (see the banner it prints).
  *
- * Seeded K4 negative controls (`KN_G6_MUTANT`), each a real logic bug in the measured path (see g6-page.mjs):
+ * Seeded K4 negative controls (`KN_G6_MUTANT`), each a real logic bug in the measured path (see v2-sfu-datachannel-bench-page.mjs):
  *   size | rtt | drop-chunk | corrupt-byte | skip-ack
  */
 import assert from 'node:assert/strict';
@@ -112,7 +112,7 @@ const transportBundleJs = (
 const HTML_PAGE = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>G6 SFU DataChannel Bench</title></head>
-<body><script type="module" src="/g6-page.mjs"></script></body>
+<body><script type="module" src="/v2-sfu-datachannel-bench-page.mjs"></script></body>
 </html>`;
 
 const read = (rel) => readFileSync(resolve(ROOT, rel), 'utf8');
@@ -121,7 +121,10 @@ const server = await startGateServer(
     '/': { type: HTML_TYPE, body: HTML_PAGE },
     '/kn-transport.js': { type: JS_TYPE, body: transportBundleJs },
     '/lib-loopback-sfu.mjs': { type: JS_TYPE, body: read('tests/browser/lib-loopback-sfu.mjs') },
-    '/g6-page.mjs': { type: JS_TYPE, body: read('tests/browser/g6-page.mjs') },
+    '/v2-sfu-datachannel-bench-page.mjs': {
+      type: JS_TYPE,
+      body: read('tests/browser/v2-sfu-datachannel-bench-page.mjs'),
+    },
   },
   { isolation: false },
 );

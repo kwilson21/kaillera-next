@@ -4,7 +4,7 @@
  * Strictly fail-closed per K4: fails red if neither KN_ROM (path) nor KN_ROM_URL is set (or it cannot be
  * read), or core/dist/kn_core_webgl2.{mjs,wasm} is missing — never skips green. Run locally on Mac ROM Runner after `core/build.sh --webgl2`:
  *
- *   KN_ROM=/path/to/ssb64-us.z64 node tests/browser/v2-real-rom-gates.mjs   # or KN_ROM_URL=https://…
+ *   KN_ROM=/path/to/ssb64-us.z64 node tests/browser/v2-real-rom-rollback-visual-parity.mjs   # or KN_ROM_URL=https://…
  */
 import assert from 'node:assert/strict';
 import {

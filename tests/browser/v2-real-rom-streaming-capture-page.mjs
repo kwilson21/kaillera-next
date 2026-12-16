@@ -1,7 +1,7 @@
 /**
- * G12 browser-side bench (served as a module by tests/browser/v2-real-rom-g12.mjs).
+ * G12 browser-side bench (served as a module by tests/browser/v2-real-rom-streaming-capture-bench.mjs).
  *
- * Part 1: host capture overhead. The real ROM runs in tests/browser/g12-worker.mjs; `_kn_host_rb_step` is timed with
+ * Part 1: host capture overhead. The real ROM runs in tests/browser/v2-real-rom-streaming-capture-worker.mjs; `_kn_host_rb_step` is timed with
  *         streaming capture OFF vs ON (`canvas.captureStream(60)` -> live WebRTC publisher -> receiver `<video>`), and
  *         the receiver must decode >= 30 distinct non-black frames.
  * Part 2: 2P streaming input-to-photon latency, Direct (1v1 WebRTC) vs SFU. A guest control packet flips the host
@@ -63,7 +63,7 @@ async function negotiate(pcTx, pcRx) {
 async function measureHostCaptureOverhead(cfg) {
   const canvas = document.getElementById('game');
   const offscreen = canvas.transferControlToOffscreen();
-  const worker = new Worker('/g12-worker.mjs', { type: 'module' });
+  const worker = new Worker('/v2-real-rom-streaming-capture-worker.mjs', { type: 'module' });
   await callWorker(worker, { cmd: 'init', canvas: offscreen, warmupFrames: cfg.warmupFrames }, [offscreen]);
 
   const half = Math.max(60, Math.floor(cfg.captureFrames / 2));

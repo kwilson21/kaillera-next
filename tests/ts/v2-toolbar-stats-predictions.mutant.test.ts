@@ -4,7 +4,7 @@ import test from 'node:test';
 import { build, type BuildOptions, type Plugin } from 'esbuild';
 import type * as LE from '../../web/play/live-emulator.ts';
 import { PLAY_IDS as I } from '../../web/play/play-ids.ts';
-import * as S6 from '../../web/play/s6-binders.ts';
+import * as S6 from '../../web/play/hud-dialog-binders.ts';
 import * as SB from '../../web/play/shell-binder.ts';
 // SAFETY: minimal structural stub cast helper for K4 mutant checks.
 const u = <T>(x: Partial<T>) => x satisfies Partial<T> as T;
@@ -58,8 +58,8 @@ test('K4 toolbar stats & predictions mutants fail RED: #toolbar-info.active, liv
   const tmp = mkdtempSync(`${process.env.TMPDIR || '/tmp'}/kn-toolbar-stats-`);
   try {
     const m1 = await mut<typeof SB>(tmp, 'web/play/shell-binder.ts', 'PLAY_IDS.infoOverlay', "('info' as never)");
-    const m2 = await mut<typeof S6>(tmp, 'web/play/s6-binders.ts', 'stats?.predictions', 'undefined');
-    const m3 = await mut<typeof S6>(tmp, 'web/play/s6-binders.ts', '!opts.getStreamStats ||', 'true ||');
+    const m2 = await mut<typeof S6>(tmp, 'web/play/hud-dialog-binders.ts', 'stats?.predictions', 'undefined');
+    const m3 = await mut<typeof S6>(tmp, 'web/play/hud-dialog-binders.ts', '!opts.getStreamStats ||', 'true ||');
     const le0 = await mut<typeof LE>(tmp, 'web/play/live-emulator.ts', '', '');
     const m4 = await mut<typeof LE>(tmp, 'web/play/live-emulator.ts', ', predictions: msg.predictions', '');
     const [b0, b1, b2] = await Promise.all([checkS6(S6), checkS6(m2), checkS6(m3)]);
