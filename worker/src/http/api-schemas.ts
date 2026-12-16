@@ -80,6 +80,7 @@ export const UploadTokenBodySchema = z
     receiverSlot: z.number().int().min(0).max(3).optional(),
     segment: z.string().min(1).max(64).optional(),
     artifactKind: z.enum(['krec', 'session-save']).optional(),
+    trainingReceipt: z.string().min(16).max(256).optional(),
     header: KrecHeaderSchema,
   })
   .strict();
@@ -217,6 +218,7 @@ export function isHtmlPagePath(pathname: string, contentType: string | null): bo
     pathname === '/privacy' ||
     pathname === '/play' ||
     pathname === '/demo' ||
+    pathname === '/error' ||
     pathname === '/admin' ||
     pathname === '/admin/'
   ) {

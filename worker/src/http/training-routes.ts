@@ -1,8 +1,9 @@
 import type { Context, Hono } from 'hono';
 import { z } from '../../../shared/zod-jitless.ts';
 import { extractClientIp } from '../auth/client-ip.ts';
-import type { D1DatabaseLike } from '../cron/cf-adapters.ts';
+import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
+import { isMissingTableMessage } from './observability-schemas.ts';
 import { SlidingWindowLimiter, TRAINING_CONSENT_MAX_PER_MINUTE } from './rate-limit.ts';
 
 export const TRAINING_NOTICE_VERSION = 1;
@@ -10,7 +11,7 @@ export const TRAINING_CONSENT_MAX_BODY_BYTES = 512;
 export const TRAINING_CONSENT_READ_DEADLINE_MS = 5_000;
 export const TRAINING_TOMBSTONE_MAX_PER_MINUTE = 10;
 
-const RECEIPT_RE = /^[a-f0-9]{64}$/;
+export const RECEIPT_RE = /^[a-f0-9]{64}$/;
 
 const TrainingConsentChoiceSchema = z
   .object({
@@ -21,6 +22,7 @@ const TrainingConsentChoiceSchema = z
 
 export interface TrainingRouteDeps {
   readonly db?: D1DatabaseLike;
+  readonly krecBucket?: R2BucketLike;
   readonly ipHashSalt?: string;
   readonly isProd?: boolean;
   readonly inputTrainingEnabled?: boolean;
@@ -34,6 +36,73 @@ type BodyRead =
   | { readonly kind: 'ok'; readonly text: string }
   | { readonly kind: 'too-large' }
   | { readonly kind: 'timeout' };
+
+async function purgeWithdrawnTrainingArtifacts(
+  db: D1DatabaseLike,
+  bucket: R2BucketLike | undefined,
+  contributorId: string,
+  nowIso: string,
+): Promise<void> {
+  let rows: readonly Record<string, SqlValue>[] = [];
+  try {
+    const res = await db
+      .prepare(
+        `SELECT a.artifact_id, a.object_key, a.session_save_key
+         FROM krec_artifact_subjects s
+         JOIN krec_artifacts a ON a.artifact_id = s.artifact_id
+         WHERE s.contributor_id = ? AND a.lifecycle = 'training'`,
+      )
+      .bind(contributorId)
+      .all();
+    rows = res.results;
+  } catch (err) {
+    if (err instanceof Error && isMissingTableMessage(err.message)) return;
+    throw err;
+  }
+  for (const row of rows) {
+    const artifactId = typeof row['artifact_id'] === 'string' ? row['artifact_id'] : '';
+    const objectKey = typeof row['object_key'] === 'string' ? row['object_key'] : '';
+    const saveKey = typeof row['session_save_key'] === 'string' ? row['session_save_key'] : '';
+    if (!artifactId || !objectKey) continue;
+    const r2Keys = [objectKey];
+    if (saveKey && saveKey.startsWith('training/')) r2Keys.push(saveKey);
+    const failedKeys: string[] = [];
+    for (const k of r2Keys) {
+      if (!bucket) {
+        failedKeys.push(k);
+        continue;
+      }
+      try {
+        await bucket.delete(k);
+      } catch {
+        failedKeys.push(k);
+      }
+    }
+    if (failedKeys.length === 0) {
+      await db.prepare('DELETE FROM krec_artifact_subjects WHERE artifact_id = ?').bind(artifactId).run();
+      await db.prepare('DELETE FROM krec_artifacts WHERE artifact_id = ?').bind(artifactId).run();
+    } else {
+      try {
+        for (const fk of failedKeys) {
+          await db
+            .prepare(
+              `INSERT INTO r2_delete_queue (object_key, match_id, last_error, attempts, next_retry_at)
+               VALUES (?, 'withdrawal', 'withdrawal-r2-delete-pending', 1, ?)
+               ON CONFLICT(object_key) DO UPDATE SET
+                 last_error = excluded.last_error,
+                 attempts = r2_delete_queue.attempts + 1,
+                 next_retry_at = excluded.next_retry_at`,
+            )
+            .bind(fk, nowIso)
+            .run();
+        }
+      } catch (err) {
+        if (!/no such table/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      }
+      await db.prepare('UPDATE krec_artifacts SET expires_at = ? WHERE artifact_id = ?').bind(nowIso, artifactId).run();
+    }
+  }
+}
 
 type ReceiptResult =
   | { readonly ok: true; readonly receiptHash: string }
@@ -316,6 +385,15 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
         )
         .bind(updatedAt, receipt.receiptHash)
         .run();
+    }
+    const contribRes = await deps.db
+      .prepare('SELECT contributor_id FROM training_consent WHERE receipt_hash = ?')
+      .bind(receipt.receiptHash)
+      .all();
+    const contributorId =
+      typeof contribRes.results[0]?.['contributor_id'] === 'string' ? contribRes.results[0]['contributor_id'] : null;
+    if (contributorId) {
+      await purgeWithdrawnTrainingArtifacts(deps.db, deps.krecBucket, contributorId, updatedAt);
     }
     return c.body(null, 204);
   });

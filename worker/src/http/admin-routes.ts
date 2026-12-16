@@ -41,7 +41,7 @@ export interface AdminRoutesDeps {
   readonly adminLockoutMs?: number;
 }
 
-function extractAdminBearer(c: Context): string | null {
+export function extractAdminBearer(c: Context): string | null {
   const authHeader = c.req.header('authorization');
   if (authHeader !== undefined) return sanitizeUserText(authHeader, 512);
   const xAdminKey = c.req.header('x-admin-key');

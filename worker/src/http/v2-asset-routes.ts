@@ -24,6 +24,8 @@ const HTML_REWRITES = new Map<string, string>([
   ['/demo.html', '/demo/lab.html'],
   ['/admin', '/admin/admin-v2.html'],
   ['/admin/', '/admin/admin-v2.html'],
+  ['/error', '/static/error-v2.html'],
+  ['/error.html', '/static/error-v2.html'],
 ]);
 
 export function registerV2AssetRoutes(

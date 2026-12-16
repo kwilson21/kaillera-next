@@ -33,10 +33,18 @@ export const LANDING_PAGE_CSP =
   "connect-src 'self'; " +
   "img-src 'self' data:; " +
   "font-src 'self'; " +
+  'frame-src https://www.youtube-nocookie.com; ' +
   "object-src 'none'; " +
   "base-uri 'none'; " +
   "form-action 'self'; " +
   "frame-ancestors 'self'";
+
+const NO_STORE_API_PREFIXES = ['/api/', '/admin/api/'] as const;
+const NO_STORE_API_EXACT = new Set(['/list', '/health']);
+
+export function isNoStoreApiPath(pathname: string): boolean {
+  return NO_STORE_API_EXACT.has(pathname) || NO_STORE_API_PREFIXES.some((p) => pathname.startsWith(p));
+}
 
 export function needsCrossOriginIsolation(pathname: string): boolean {
   if (
@@ -59,6 +67,7 @@ export function needsCrossOriginIsolation(pathname: string): boolean {
 
 export interface SecurityResponseHeaders {
   'X-Content-Type-Options': string;
+  'X-Frame-Options': string;
   'Referrer-Policy': string;
   'Strict-Transport-Security': string;
   'Permissions-Policy': string;
@@ -72,6 +81,7 @@ export interface SecurityResponseHeaders {
 export function buildResponseHeaders(pathname: string, isHtmlPage: boolean): SecurityResponseHeaders {
   const headers: SecurityResponseHeaders = {
     'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',

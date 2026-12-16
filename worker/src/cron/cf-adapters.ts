@@ -297,7 +297,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
             if (objectKey && objectKey.startsWith(prefix)) keys.add(objectKey);
             if (saveKey && saveKey.startsWith(prefix)) keys.add(saveKey);
           }
-          if (prefix === 'diagnostics/') {
+          if (prefix === 'diagnostics/' || prefix === 'matches/') {
             try {
               const shotRes = await db
                 .prepare('SELECT blob_key FROM screenshots WHERE blob_key LIKE ?')
@@ -312,6 +312,15 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
             }
           }
           return keys;
+        },
+        pruneExpiredFeedback: async (cutoffSql: string): Promise<number> => {
+          if (!db) return 0;
+          try {
+            await db.prepare('DELETE FROM v2_feedback WHERE datetime(created_at) <= datetime(?)').bind(cutoffSql).run();
+          } catch (err) {
+            if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
+          }
+          return 0;
         },
         retentionStorage: {
           async claimMatchForDeletion(matchId: string): Promise<boolean> {
@@ -380,6 +389,18 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
               .bind(matchId, nowIso)
               .all();
             const hadExpiredKrec = Number(expRes.results[0]?.['cnt'] ?? 0) > 0;
+            try {
+              await db
+                .prepare(
+                  `DELETE FROM krec_artifact_subjects WHERE artifact_id IN (
+                     SELECT artifact_id FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?
+                   )`,
+                )
+                .bind(matchId, nowIso)
+                .run();
+            } catch (err) {
+              if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
+            }
             await db
               .prepare('DELETE FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
               .bind(matchId, nowIso)

@@ -1,6 +1,6 @@
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../cron/cf-adapters.ts';
 import type { SqlRow } from '../do/do-schema.ts';
-import { SESSION_LOG_MATCH_CAP_BYTES, sqlInt, sqlStr } from './observability-schemas.ts';
+import { SESSION_LOG_KIND_CAPS_BYTES, sqlInt, sqlStr } from './observability-schemas.ts';
 
 export interface SerializedSessionLogChunk {
   readonly kind: 'log' | 'clog' | 'audit';
@@ -112,16 +112,21 @@ export async function ingestSessionLogsAtomic(
     let simLogSeq = preSeqLog;
     let simAuditSeq = preSeqAudit;
     const candidates: SerializedSessionLogChunk[] = [];
-    let candidateBytes = 0;
+    const candidateBytesByKind: Record<'log' | 'clog' | 'audit', number> = { log: 0, clog: 0, audit: 0 };
     for (const ch of params.chunks) {
       const cur = ch.kind === 'audit' ? simAuditSeq : simLogSeq;
       if (ch.lastSeq <= cur) continue;
       candidates.push(ch);
-      candidateBytes += ch.size;
+      candidateBytesByKind[ch.kind] += ch.size;
       if (ch.kind === 'audit') simAuditSeq = ch.lastSeq;
       else simLogSeq = ch.lastSeq;
     }
-    if (attempt === 0 && candidateBytes > SESSION_LOG_MATCH_CAP_BYTES) {
+    if (
+      attempt === 0 &&
+      (candidateBytesByKind.log > SESSION_LOG_KIND_CAPS_BYTES.log ||
+        candidateBytesByKind.clog > SESSION_LOG_KIND_CAPS_BYTES.clog ||
+        candidateBytesByKind.audit > SESSION_LOG_KIND_CAPS_BYTES.audit)
+    ) {
       return {
         status: 413,
         lastSeq: Math.max(-1, preSeqLog),
@@ -132,23 +137,32 @@ export async function ingestSessionLogsAtomic(
       };
     }
 
-    // Fast scalar byte check avoids scanning/transferring stored chunk JSON bodies on normal small uploads.
+    // Fast scalar byte check per kind (12/8/8 MiB) avoids scanning bodies on normal small uploads.
     const sumRes = await db
-      .prepare('SELECT COALESCE(SUM(size), 0) AS total_bytes FROM session_log_chunks WHERE match_id = ? AND slot = ?')
+      .prepare(
+        'SELECT kind, COALESCE(SUM(size), 0) AS total_bytes FROM session_log_chunks WHERE match_id = ? AND slot = ? GROUP BY kind',
+      )
       .bind(matchId, slot)
       .all();
-    const storedBytes = sqlInt(sumRes.results[0]?.['total_bytes']) ?? 0;
+    const storedByKind: Record<'log' | 'clog' | 'audit', number> = { log: 0, clog: 0, audit: 0 };
+    for (const row of sumRes.results) {
+      const k = sqlStr(row['kind']);
+      if (k === 'log' || k === 'clog' || k === 'audit') storedByKind[k] = sqlInt(row['total_bytes']) ?? 0;
+    }
 
     const plannedEvictions: StoredChunkMeta[] = [];
-    if (candidates.length > 0 && storedBytes + candidateBytes > SESSION_LOG_MATCH_CAP_BYTES) {
+    const overflowingKinds = (['log', 'clog', 'audit'] as const).filter(
+      (k) => candidateBytesByKind[k] > 0 && storedByKind[k] + candidateBytesByKind[k] > SESSION_LOG_KIND_CAPS_BYTES[k],
+    );
+    if (overflowingKinds.length > 0) {
       const metaRes = await db
         .prepare(
           'SELECT id, kind, last_seq, size FROM session_log_chunks WHERE match_id = ? AND slot = ? ORDER BY id ASC',
         )
         .bind(matchId, slot)
         .all();
-      let remainingBytes = 0;
-      const metaRows: StoredChunkMeta[] = [];
+      const rowsByKind: Record<'log' | 'clog' | 'audit', StoredChunkMeta[]> = { log: [], clog: [], audit: [] };
+      const remByKind: Record<'log' | 'clog' | 'audit', number> = { log: 0, clog: 0, audit: 0 };
       for (const r of metaRes.results) {
         const id = sqlInt(r['id']);
         const size = sqlInt(r['size']) ?? 0;
@@ -156,13 +170,16 @@ export async function ingestSessionLogsAtomic(
         const kind: 'log' | 'clog' | 'audit' = rawKind === 'audit' || rawKind === 'clog' ? rawKind : 'log';
         const seq = sqlInt(r['last_seq']) ?? -1;
         if (id === null) continue;
-        metaRows.push({ id, kind, lastSeq: seq, size });
-        remainingBytes += size;
+        rowsByKind[kind].push({ id, kind, lastSeq: seq, size });
+        remByKind[kind] += size;
       }
-      for (const old of metaRows) {
-        if (remainingBytes + candidateBytes <= SESSION_LOG_MATCH_CAP_BYTES) break;
-        plannedEvictions.push(old);
-        remainingBytes -= old.size;
+      for (const k of overflowingKinds) {
+        const cap = SESSION_LOG_KIND_CAPS_BYTES[k];
+        for (const old of rowsByKind[k]) {
+          if (remByKind[k] + candidateBytesByKind[k] <= cap) break;
+          plannedEvictions.push(old);
+          remByKind[k] -= old.size;
+        }
       }
     }
 
@@ -280,6 +297,7 @@ export async function ingestSessionLogsAtomic(
       if (isAudit) prevAuditSeq = ch.lastSeq;
       else prevMainSeq = ch.lastSeq;
       const minSeqClause = prevSeq !== null ? ` AND ${seqCol} >= ?` : '';
+      const kindCap = SESSION_LOG_KIND_CAPS_BYTES[ch.kind];
       const insertBinds =
         prevSeq !== null
           ? [
@@ -297,8 +315,9 @@ export async function ingestSessionLogsAtomic(
               ch.lastSeq,
               matchId,
               slot,
+              ch.kind,
               ch.size,
-              SESSION_LOG_MATCH_CAP_BYTES,
+              kindCap,
             ]
           : [
               matchId,
@@ -314,8 +333,9 @@ export async function ingestSessionLogsAtomic(
               ch.lastSeq,
               matchId,
               slot,
+              ch.kind,
               ch.size,
-              SESSION_LOG_MATCH_CAP_BYTES,
+              kindCap,
             ];
       insertIndices.push(stmts.length);
       stmts.push(
@@ -327,7 +347,7 @@ export async function ingestSessionLogsAtomic(
                SELECT 1 FROM session_logs WHERE match_id = ? AND slot = ?${minSeqClause} AND ${seqCol} < ?
              )
              AND (
-               SELECT COALESCE(SUM(size), 0) FROM session_log_chunks WHERE match_id = ? AND slot = ?
+               SELECT COALESCE(SUM(size), 0) FROM session_log_chunks WHERE match_id = ? AND slot = ? AND kind = ?
              ) + ? <= ?
              RETURNING id`,
           )

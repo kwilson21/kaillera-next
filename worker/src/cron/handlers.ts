@@ -147,6 +147,8 @@ export interface R2OrphanSweepDeps {
   readonly listR2PrefixObjects: (prefix: string) => Promise<readonly R2ObjectSummary[]>;
   readonly listKnownD1Keys: (prefix: string) => Promise<ReadonlySet<string>>;
   readonly retentionStorage: RetentionStorageAdapter;
+  readonly feedbackTtlDays?: number;
+  readonly pruneExpiredFeedback?: (cutoffSql: string) => Promise<number>;
   readonly ogPreviewCleanup?: OgPreviewCleanupDeps;
   readonly writeHealthStamp?: (stamp: JobHealthStamp) => Promise<void>;
 }
@@ -163,7 +165,7 @@ export interface R2OrphanSweepResult {
   readonly healthStamp: JobHealthStamp;
 }
 
-const SWEEP_PREFIXES = ['diagnostics/', 'training/', 'shared/'] as const;
+const SWEEP_PREFIXES = ['diagnostics/', 'training/', 'shared/', 'matches/'] as const;
 
 async function sweepOgPreviews(
   cleanup: OgPreviewCleanupDeps,
@@ -266,6 +268,13 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
       const ogRes = await sweepOgPreviews(deps.ogPreviewCleanup, nowMs);
       ogPreviewsDeleted = ogRes.deleted;
       ogPreviewsFailed = ogRes.failed;
+    }
+
+    // 5. Expired v2_feedback retention prune (default 180d)
+    if (deps.pruneExpiredFeedback) {
+      const ttlDays = deps.feedbackTtlDays ?? 180;
+      const cutoffSql = new Date(nowMs - ttlDays * 86_400_000).toISOString().replace('T', ' ').slice(0, 19);
+      await deps.pruneExpiredFeedback(cutoffSql);
     }
 
     const ok = retriedFailed === 0 && orphansFailed === 0 && ogPreviewsFailed === 0;

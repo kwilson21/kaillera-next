@@ -41,13 +41,14 @@ test('D4 D1 schema_migrations -> Drizzle adoption runbook succeeds on a full 000
   assert.equal(first.verifiedV1Migrations, 14);
   assert.equal(first.drizzleSeeded, true);
   assert.equal(first.expandApplied, true);
-  assert.equal(first.appliedCount, 5);
+  assert.equal(first.appliedCount, 6);
   assert.deepEqual(first.appliedMigrations, [
     '0001_v2_expand.sql',
     '0002_v2_feedback.sql',
     '0003_v2_stats_meta.sql',
     '0004_v2_training_consent.sql',
     '0005_v2_og_preview_quota.sql',
+    '0006_v2_krec_subjects.sql',
   ]);
 
   // Re-running adoption is strictly idempotent

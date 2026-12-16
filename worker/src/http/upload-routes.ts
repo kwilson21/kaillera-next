@@ -6,6 +6,7 @@ import { UploadTokenBodySchema, type IssuedUploadRecord } from './api-schemas.ts
 import { isSafeR2Segment } from './admin-d1-shared.ts';
 import { isMissingTableMessage, readLimitedBytes } from './observability-schemas.ts';
 import { getIsolateUploadLimiter } from './rate-limit.ts';
+import { RECEIPT_RE, hashTrainingReceipt } from './training-routes.ts';
 import type { WorkerAppDeps } from './worker-bindings.ts';
 import { parseStrictJson, validationErrorResponse } from './zod-middleware.ts';
 
@@ -83,6 +84,18 @@ export function pruneExpiredUploadCache(cache: Map<string, IssuedUploadRecord>, 
 
 async function isLiveUploadConsentValid(deps: WorkerAppDeps, claims: UploadClaims): Promise<boolean> {
   if (claims.lifecycle !== 'training' && claims.lifecycle !== 'shared') return true;
+  if (claims.lifecycle === 'training' && claims.contributorId && deps.db) {
+    try {
+      const rowRes = await deps.db
+        .prepare('SELECT notice_version FROM training_consent WHERE contributor_id = ?')
+        .bind(claims.contributorId)
+        .all();
+      const nv = rowRes.results[0]?.['notice_version'];
+      if (typeof nv !== 'number') return false;
+    } catch (err) {
+      if (!(err instanceof Error && isMissingTableMessage(err.message))) throw err;
+    }
+  }
   if (claims.pid && claims.seatGeneration !== undefined) {
     const liveScope = await deps.rooms.validateUploadScope(claims.roomId, {
       pid: claims.pid,
@@ -194,7 +207,7 @@ export async function handleArtifactUpload(
     const nowIso = new Date(now).toISOString();
     const expiresAt = claims.expiresAtIso ?? new Date(now + 7 * 86_400_000).toISOString();
     try {
-      await deps.db
+      const insertRes = await deps.db
         .prepare(
           `INSERT INTO krec_artifacts (
              artifact_id, match_id, attempt_id, lifecycle, object_key, session_save_key,
@@ -206,7 +219,8 @@ export async function handleArtifactUpload(
              expires_at = CASE
                WHEN excluded.expires_at > krec_artifacts.expires_at THEN excluded.expires_at
                ELSE krec_artifacts.expires_at
-             END`,
+             END
+           RETURNING artifact_id`,
         )
         .bind(
           crypto.randomUUID(),
@@ -223,7 +237,15 @@ export async function handleArtifactUpload(
           nowIso,
           expiresAt,
         )
-        .run();
+        .all();
+      const insertedId =
+        typeof insertRes.results[0]?.['artifact_id'] === 'string' ? insertRes.results[0]['artifact_id'] : '';
+      if (claims.contributorId && claims.lifecycle === 'training' && insertedId) {
+        await deps.db
+          .prepare('INSERT OR IGNORE INTO krec_artifact_subjects (artifact_id, contributor_id) VALUES (?, ?)')
+          .bind(insertedId, claims.contributorId)
+          .run();
+      }
     } catch (err) {
       if (!(err instanceof Error && isMissingTableMessage(err.message))) throw err;
     }
@@ -312,6 +334,37 @@ export function registerUploadRoutes({
       return c.json({ error: 'receiverSlot must match authenticated seat' }, 403);
     }
 
+    let contributorId: string | undefined;
+    const rawTrainingReceipt = body.trainingReceipt ?? c.req.header('x-training-consent-receipt') ?? null;
+    if (body.header.lifecycle === 'training' && rawTrainingReceipt !== null) {
+      if (!RECEIPT_RE.test(rawTrainingReceipt)) {
+        return c.json({ error: 'Invalid training consent receipt' }, 403);
+      }
+      if (deps.db) {
+        const receiptHash = await hashTrainingReceipt(rawTrainingReceipt);
+        try {
+          const consentRes = await deps.db
+            .prepare('SELECT contributor_id, notice_version FROM training_consent WHERE receipt_hash = ?')
+            .bind(receiptHash)
+            .all();
+          const consentRow = consentRes.results[0];
+          if (
+            !consentRow ||
+            typeof consentRow['contributor_id'] !== 'string' ||
+            typeof consentRow['notice_version'] !== 'number'
+          ) {
+            return c.json({ error: 'Training consent is not active or has been withdrawn' }, 403);
+          }
+          contributorId = consentRow['contributor_id'];
+        } catch (err) {
+          if (isMissingTableMessage(err instanceof Error ? err.message : String(err))) {
+            return c.json({ error: 'Training consent storage unavailable' }, 503);
+          }
+          throw err;
+        }
+      }
+    }
+
     const needsConsentCheck = body.header.lifecycle === 'training' || body.header.lifecycle === 'shared';
     const roomView = needsConsentCheck ? await deps.rooms.getRoomView(body.roomId) : null;
     if (needsConsentCheck && !roomView) {
@@ -374,6 +427,7 @@ export function registerUploadRoutes({
       artifactKind: isSessionSave ? 'session-save' : authoritativeHeader.lifecycle,
       objectKey: targetObjectKey,
       sessionSaveHash: authoritativeHeader.sessionSaveHash,
+      contributorId: contributorId ?? null,
       maxBytes: body.maxBytes,
     });
     const existing = uploadIdempotencyCache.get(cacheKey);
@@ -396,31 +450,30 @@ export function registerUploadRoutes({
     pruneExpiredUploadCache(uploadIdempotencyCache, nowSec);
     const expiresAtSec = nowSec + uploadTokenTtlSec;
     const artifactExpiresAtIso = new Date(now + decision.retentionDays * 86_400_000).toISOString();
-    const token = await issueUploadToken(
-      {
-        kind: 'upload',
-        roomId: body.roomId,
-        matchId: authoritativeHeader.matchId,
-        attemptId: scope.attemptId,
-        slot: scope.slot,
-        pid: claims.pid,
-        seatGeneration: scope.seatGeneration,
-        artifactKind: isSessionSave ? 'session-save' : authoritativeHeader.lifecycle,
-        lifecycle: authoritativeHeader.lifecycle,
-        r2Key: targetObjectKey,
-        sessionSaveKey,
-        sessionSaveHash: authoritativeHeader.sessionSaveHash,
-        coreBuildId: authoritativeHeader.coreBuildId,
-        romSha256: authoritativeHeader.romSha256,
-        coldBoot: authoritativeHeader.coldBoot,
-        allPlayersConsented: authoritativeHeader.allPlayersConsented,
-        expiresAtIso: artifactExpiresAtIso,
-        idempotencyKey: body.idempotencyKey,
-        maxBytes: body.maxBytes,
-        exp: expiresAtSec,
-      },
-      deps.tokenSigningSecret,
-    );
+    const uploadClaims: UploadClaims = {
+      kind: 'upload',
+      roomId: body.roomId,
+      matchId: authoritativeHeader.matchId,
+      attemptId: scope.attemptId,
+      slot: scope.slot,
+      pid: claims.pid,
+      seatGeneration: scope.seatGeneration,
+      artifactKind: isSessionSave ? 'session-save' : authoritativeHeader.lifecycle,
+      lifecycle: authoritativeHeader.lifecycle,
+      r2Key: targetObjectKey,
+      sessionSaveKey,
+      sessionSaveHash: authoritativeHeader.sessionSaveHash,
+      coreBuildId: authoritativeHeader.coreBuildId,
+      romSha256: authoritativeHeader.romSha256,
+      coldBoot: authoritativeHeader.coldBoot,
+      allPlayersConsented: authoritativeHeader.allPlayersConsented,
+      expiresAtIso: artifactExpiresAtIso,
+      idempotencyKey: body.idempotencyKey,
+      maxBytes: body.maxBytes,
+      exp: expiresAtSec,
+    };
+    if (contributorId !== undefined) uploadClaims.contributorId = contributorId;
+    const token = await issueUploadToken(uploadClaims, deps.tokenSigningSecret);
 
     uploadIdempotencyCache.set(cacheKey, {
       fingerprint,

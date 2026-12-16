@@ -10,6 +10,8 @@ export const DEFAULT_TURN_ENDPOINT = 'https://rtc.live.cloudflare.com/v1';
 export const DEFAULT_TURN_TTL_SEC = 600;
 export const DEFAULT_TURN_MINT_TIMEOUT_MS = 5_000;
 export const DEFAULT_TURN_CACHE_MAX_TTL_SEC = 300;
+export const TURN_ERROR_BACKOFF_MS = 60_000;
+export const DEFAULT_PUBLIC_STUN_URLS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] as const;
 export const MAX_TURN_CACHE_ENTRIES = 256;
 export const MAX_ICE_SERVERS = 8;
 export const SFU_CREDENTIAL_IP_MAX_PER_WINDOW = 12;
@@ -38,6 +40,7 @@ export interface TurnBrokerConfig {
   readonly stunUrls?: readonly string[] | undefined;
   readonly ttlSec?: number | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly errorBackoffMs?: number | undefined;
   readonly nowMs?: (() => number) | undefined;
   readonly fetchFn?: typeof fetch | undefined;
   readonly ipLimiter?: SfuCredentialLimiter | undefined;
@@ -110,8 +113,13 @@ interface MutableIceServerConfig {
   credential?: string;
 }
 
-function normalizeIceServer(entry: z.infer<typeof TurnIceServerSchema>): IceServerConfig {
-  const urls: string | readonly string[] = typeof entry.urls === 'string' ? entry.urls : [...entry.urls];
+const PORT_53_ICE_RE = /:53(?:[/?]|$)/i;
+
+function normalizeIceServer(entry: z.infer<typeof TurnIceServerSchema>): IceServerConfig | null {
+  const rawList = typeof entry.urls === 'string' ? [entry.urls] : entry.urls;
+  const filtered = rawList.filter((u) => !PORT_53_ICE_RE.test(u.trim()));
+  if (filtered.length === 0) return null;
+  const urls: string | readonly string[] = typeof entry.urls === 'string' ? filtered[0]! : filtered;
   const out: MutableIceServerConfig = { urls };
   if (entry.username !== undefined && entry.username.length > 0) out.username = entry.username;
   if (entry.credential !== undefined && entry.credential.length > 0) out.credential = entry.credential;
@@ -142,11 +150,13 @@ export class TurnCredentialBroker {
   private readonly ttlSec: number;
   private readonly timeoutMs: number;
   private readonly cacheTtlMs: number;
+  private readonly errorBackoffMs: number;
   private readonly nowMsFn: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly ipLimiter: SfuCredentialLimiter;
   private readonly cache = new Map<string, CachedTurnEntry>();
   private readonly inFlightMints = new Map<string, Promise<IceServersWithTtlResult>>();
+  private backoffUntilMs = 0;
 
   constructor(cfg: TurnBrokerConfig) {
     const rawEndpoint = cfg.cfTurnEndpoint?.trim();
@@ -165,6 +175,10 @@ export class TurnCredentialBroker {
         : DEFAULT_TURN_MINT_TIMEOUT_MS;
     const cacheTtlSec = Math.min(Math.floor(this.ttlSec / 2), DEFAULT_TURN_CACHE_MAX_TTL_SEC);
     this.cacheTtlMs = Math.max(0, cacheTtlSec) * 1000;
+    this.errorBackoffMs =
+      cfg.errorBackoffMs !== undefined && Number.isFinite(cfg.errorBackoffMs) && cfg.errorBackoffMs >= 0
+        ? cfg.errorBackoffMs
+        : TURN_ERROR_BACKOFF_MS;
     this.nowMsFn = cfg.nowMs ?? (() => Date.now());
     this.fetchFn = cfg.fetchFn ?? ((input, init) => fetch(input, init));
     this.ipLimiter = cfg.ipLimiter ?? new SfuCredentialLimiter();
@@ -204,6 +218,10 @@ export class TurnCredentialBroker {
       this.cache.delete(customIdentifier);
     }
 
+    if (nowMs < this.backoffUntilMs) {
+      return { iceServers: this.stunFallback, turnDegraded: true };
+    }
+
     const inflight = this.inFlightMints.get(customIdentifier);
     if (inflight) return inflight;
 
@@ -214,12 +232,19 @@ export class TurnCredentialBroker {
     const mintPromise = (async (): Promise<IceServersWithTtlResult> => {
       try {
         const minted = await this.mintFromCloudflareTurn(customIdentifier);
-        if (minted.length === 0) return { iceServers: this.stunFallback, turnDegraded: true };
+        if (minted.length === 0) {
+          this.backoffUntilMs = nowMs + this.errorBackoffMs;
+          return { iceServers: this.stunFallback, turnDegraded: true };
+        }
+        this.backoffUntilMs = 0;
         const credentialExpiresAtMs = nowMs + this.ttlSec * 1000;
         if (this.cacheTtlMs > 0) {
           this.storeInCache(customIdentifier, minted, nowMs + this.cacheTtlMs, credentialExpiresAtMs, nowMs);
         }
         return { iceServers: minted, ttlSec: Math.max(1, this.ttlSec) };
+      } catch (err) {
+        this.backoffUntilMs = nowMs + this.errorBackoffMs;
+        throw err;
       } finally {
         this.inFlightMints.delete(customIdentifier);
       }
@@ -303,7 +328,12 @@ export class TurnCredentialBroker {
       if (!parsed.success) {
         throw new Error('Cloudflare TURN API response failed ICE server validation');
       }
-      return parsed.data.iceServers.map(normalizeIceServer);
+      const normalized: IceServerConfig[] = [];
+      for (const entry of parsed.data.iceServers) {
+        const item = normalizeIceServer(entry);
+        if (item) normalized.push(item);
+      }
+      return normalized;
     } finally {
       globalThis.clearTimeout(timer);
     }
