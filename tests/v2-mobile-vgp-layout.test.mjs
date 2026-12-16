@@ -28,9 +28,15 @@ const VIEWPORTS = [
   { name: 'iPhone SE portrait', viewport: { width: 375, height: 667 } },
   { name: 'iPhone Edge portrait', viewport: { width: 390, height: 675 } },
   { name: 'iPhone 14 portrait', viewport: { width: 390, height: 844 } },
+  { name: 'iPhone 14 portrait + safe-area inset', viewport: { width: 390, height: 844 }, safeArea: { bottom: 34 } },
   { name: 'Pixel 7 portrait', viewport: { width: 412, height: 732 } },
   { name: 'iPhone Pro Max Edge portrait', viewport: { width: 430, height: 740 } },
   { name: 'iPhone 14 landscape', viewport: { width: 844, height: 390 } },
+  {
+    name: 'iPhone 14 landscape + safe-area inset',
+    viewport: { width: 844, height: 390 },
+    safeArea: { bottom: 21, left: 47, right: 47 },
+  },
 ];
 
 async function createRoom(baseUrl, roomName) {
@@ -80,6 +86,7 @@ function measureLayout(selectors) {
     return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
   };
   const toolbar = document.getElementById('toolbar');
+  const vgp = document.getElementById('virtual-gamepad');
   const controls = {};
   for (const sel of selectors) {
     controls[sel] = Array.from(document.querySelectorAll(sel))
@@ -90,6 +97,7 @@ function measureLayout(selectors) {
     viewport: { width: window.innerWidth, height: window.innerHeight },
     toolbarScrollWidth: toolbar?.scrollWidth ?? 0,
     toolbar: rectOf(toolbar),
+    vgpMaxHeight: vgp ? getComputedStyle(vgp).maxHeight : '',
     roomLabel: rectOf(document.getElementById('toolbar-room')),
     endBtn: rectOf(document.getElementById('toolbar-end')),
     moreBtn: rectOf(document.getElementById('toolbar-more')),
@@ -123,6 +131,10 @@ test('Mobile portrait & landscape toolbar fit and VGP clearance above #toolbar',
       });
       try {
         const page = await ctx.newPage();
+        if (spec.safeArea) {
+          const cdp = await ctx.newCDPSession(page);
+          await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: spec.safeArea });
+        }
         const roomId = await createRoom(srv.baseUrl, 'VgpLayout');
         await page.goto(`${srv.baseUrl}/play?room=${roomId}&pid=p-host&name=Host`, { waitUntil: 'load' });
         await page.locator('#v2-rom-file-input').setInputFiles(ROM);
@@ -137,6 +149,10 @@ test('Mobile portrait & landscape toolbar fit and VGP clearance above #toolbar',
         await enterPlayingState(page);
 
         const snap = await page.evaluate(measureLayout, VGP_SELECTORS);
+        if (spec.safeArea?.bottom && spec.viewport.height > spec.viewport.width) {
+          const expectedMaxH = `${spec.viewport.height - 56 - spec.safeArea.bottom}px`;
+          assert.equal(snap.vgpMaxHeight, expectedMaxH, 'portrait max-height must subtract bottom safe-area inset');
+        }
         assert.equal(snap.inlineAudio, null, '#v2-audio-controls must not live directly inside #toolbar');
         assert.ok(
           snap.toolbarScrollWidth <= snap.viewport.width + 1,
