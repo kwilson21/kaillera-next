@@ -290,4 +290,70 @@ test('RoomDO kick and ban enforcement for players, spectators, active matches, a
   );
   assert.equal(staleReclaim.ok, false);
   assert.equal(staleReclaim.reply.code, 'STALE_RECONNECT_TOKEN');
+
+  // Returning to lobby via end-attempt immediately vacates kicked/banned mid-match seat
+  const endRes = await ctrl.handleWsMessage(
+    'c-host',
+    { type: 'end-attempt', attemptId: (await ctrl.getView())!.attemptId },
+    2160,
+  );
+  assert.equal(endRes.ok, true);
+  const viewAfterEnd = await ctrl.getView();
+  assert.equal(viewAfterEnd?.state, 'lobby');
+  assert.equal(viewAfterEnd?.seats[1]?.pid, null);
+});
+
+test('Greptile regressions: concurrent password ordering and multi-socket spectator ban revocation', async () => {
+  const h = makeHarness();
+  const ctrl = h.makeCtrl();
+  await ctrl.allocateRoom({
+    roomId: 'RACE01',
+    roomName: 'Race Room',
+    mode: 'rollback',
+    listed: true,
+    hasPassword: false,
+    captureAllowed: true,
+    nowMs: 3000,
+  });
+  await ctrl.handleWsMessage('c-host', joinMsg('host1', 'Host', 'player'), 3010);
+
+  // Race 1: slow password set followed by immediate password clear -> clear must win
+  const pendingSet = ctrl.handleWsMessage('c-host', { type: 'update-room-settings', password: 'first' }, 3020);
+  const immediateClear = await ctrl.handleWsMessage('c-host', { type: 'update-room-settings', password: null }, 3021);
+  const setOutcome = await pendingSet;
+  assert.equal(immediateClear.ok, true);
+  assert.equal(setOutcome.ok, false);
+  assert.equal(setOutcome.reply.code, 'SUPERSEDED');
+  assert.equal((await ctrl.getView())?.hasPassword, false);
+
+  // Race 2: two concurrent password sets -> second password wins cleanly
+  const firstSet = ctrl.handleWsMessage('c-host', { type: 'update-room-settings', password: 'old-pw' }, 3030);
+  const secondSet = ctrl.handleWsMessage('c-host', { type: 'update-room-settings', password: 'new-pw' }, 3031);
+  const [r1, r2] = await Promise.all([firstSet, secondSet]);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.reply.code, 'SUPERSEDED');
+  assert.equal(r2.ok, true);
+  const oldPwJoin = await ctrl.handleWsMessage('c-g1', joinMsg('g1', 'G1', 'player', { password: 'old-pw' }), 3040);
+  assert.equal(oldPwJoin.reply.code, 'INVALID_PASSWORD');
+  const newPwJoin = await ctrl.handleWsMessage('c-g1b', joinMsg('g1', 'G1', 'player', { password: 'new-pw' }), 3045);
+  assert.equal(newPwJoin.ok, true);
+
+  // Multi-socket spectator ban revokes ALL sockets & blocks hibernate attachment restoration
+  await ctrl.handleWsMessage('c-sp-1', joinMsg('sp9', 'Spy', 'spectator', { password: 'new-pw' }), 3050);
+  await ctrl.handleWsMessage('c-sp-2', joinMsg('sp9', 'Spy', 'spectator', { password: 'new-pw' }), 3051);
+  const banRes = await ctrl.handleWsMessage('c-host', { type: 'ban', targetPid: 'sp9' }, 3060);
+  assert.equal(banRes.ok, true);
+  const closedIds = (banRes.closeConnections ?? []).map((c) => c.connectionId).sort();
+  assert.deepEqual(closedIds, ['c-sp-1', 'c-sp-2']);
+
+  ctrl.restoreSocketAttachment({
+    connectionId: 'c-sp-stale',
+    pid: 'sp9',
+    role: 'spectator',
+    slot: null,
+    seatGeneration: 0,
+    joined: true,
+  });
+  assert.equal(ctrl.getDomain()?.spectators.has('sp9'), false);
+  assert.equal(ctrl.getAttachment('c-sp-stale'), null);
 });

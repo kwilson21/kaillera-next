@@ -386,8 +386,13 @@ describe('v2 passwords & moderation UI + transport', () => {
     roster.render({ players, spectators, spectatorCount: 1, ownerId: 'host1', selfId: 'host1' });
     const s0Actions = plist.querySelector('.player-slot[data-slot="0"]')?.querySelector('.slot-mod-actions');
     const s1Actions = plist.querySelector('.player-slot[data-slot="1"]')?.querySelector('.slot-mod-actions');
+    const specKickBefore = slist.querySelector('.kick-btn');
     assert.equal(s0Actions?.hidden, true);
     assert.equal(s1Actions?.hidden, false);
+    assert.ok(specKickBefore);
+    // Repeated room-view render with unchanged spectators preserves live button node (keyboard focus)
+    roster.render({ players, spectators, spectatorCount: 1, ownerId: 'host1', selfId: 'host1' });
+    assert.equal(slist.querySelector('.kick-btn'), specKickBefore);
     s1Actions?.querySelector('.kick-btn')?.click();
     slist.querySelector('.ban-btn')?.click();
     assert.deepEqual(kicked, ['p2']);

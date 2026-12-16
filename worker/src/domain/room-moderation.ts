@@ -57,7 +57,8 @@ export function moderateRoomMember(
         room.handleSocketClose(slot, seat.seatGeneration, seat.connectionId, nowMs, true);
       }
       seat.seatGeneration += 1;
-      seat.disconnectedAtMs = null;
+      seat.disconnectedAtMs = seat.disconnectedAtMs ?? nowMs;
+      room.moderatedInPlayPids.add(targetPid);
       if (room.state === 'playing' && seat.sealedAtFrame === null && !room.activeSeals.has(slot)) {
         const remaining = room.seats
           .filter((s) => s.slot !== slot && s.pid !== null && s.connected && s.sealedAtFrame === null)

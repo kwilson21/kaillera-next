@@ -43,6 +43,7 @@ export function bindRosterDom(opts: RosterBinderOptions): RosterBinderHandle {
   const slotEls: Array<Element | null> = [];
   const modActionsEls: Array<HTMLElement | null> = [];
   const slotTargets: Array<string | null> = [];
+  let lastSpecKey = '';
   const detach: Array<() => void> = [];
   for (let slot = 0; slot < MAX_ROSTER_SLOTS; slot += 1) {
     const slotEl = playerList?.querySelector(`.player-slot[data-slot="${slot}"]`) ?? null;
@@ -158,34 +159,39 @@ export function bindRosterDom(opts: RosterBinderOptions): RosterBinderHandle {
           view.spectators.length > 0 &&
           typeof spectatorList.replaceChildren === 'function'
         ) {
-          const prefix = doc.createElement('span');
-          prefix.textContent = 'Watching: ';
-          const nodes: Array<HTMLElement> = [prefix];
-          for (let idx = 0; idx < view.spectators.length; idx += 1) {
-            const spec = view.spectators[idx]!;
-            const item = doc.createElement('span');
-            item.className = 'spectator-item';
-            const label = doc.createElement('span');
-            label.className = 'spectator-name';
-            label.textContent = idx < view.spectators.length - 1 ? `${spec.displayName}, ` : spec.displayName;
-            item.append(label);
-            if (!spec.isSelf) {
-              if (onKick) {
-                const btn = makeModBtn(doc, 'kick-btn', 'Kick', () => onKick(spec.id));
-                btn.setAttribute('aria-label', `Kick ${spec.displayName}`);
-                item.append(btn);
+          const nextKey = view.spectators.map((s) => `${s.id}:${s.displayName}:${s.isSelf ? 1 : 0}`).join('\u0000');
+          if (nextKey !== lastSpecKey) {
+            lastSpecKey = nextKey;
+            const prefix = doc.createElement('span');
+            prefix.textContent = 'Watching: ';
+            const nodes: Array<HTMLElement> = [prefix];
+            for (let idx = 0; idx < view.spectators.length; idx += 1) {
+              const spec = view.spectators[idx]!;
+              const item = doc.createElement('span');
+              item.className = 'spectator-item';
+              const label = doc.createElement('span');
+              label.className = 'spectator-name';
+              label.textContent = idx < view.spectators.length - 1 ? `${spec.displayName}, ` : spec.displayName;
+              item.append(label);
+              if (!spec.isSelf) {
+                if (onKick) {
+                  const btn = makeModBtn(doc, 'kick-btn', 'Kick', () => onKick(spec.id));
+                  btn.setAttribute('aria-label', `Kick ${spec.displayName}`);
+                  item.append(btn);
+                }
+                if (onBan) {
+                  const btn = makeModBtn(doc, 'ban-btn', 'Ban', () => onBan(spec.id));
+                  btn.setAttribute('aria-label', `Ban ${spec.displayName}`);
+                  item.append(btn);
+                }
               }
-              if (onBan) {
-                const btn = makeModBtn(doc, 'ban-btn', 'Ban', () => onBan(spec.id));
-                btn.setAttribute('aria-label', `Ban ${spec.displayName}`);
-                item.append(btn);
-              }
+              nodes.push(item);
             }
-            nodes.push(item);
+            spectatorList.replaceChildren(...nodes);
           }
-          spectatorList.replaceChildren(...nodes);
           setShown(spectatorList, true);
         } else {
+          lastSpecKey = '';
           const line =
             view.spectators.length > 0
               ? formatSpectatorLine(view.spectators)

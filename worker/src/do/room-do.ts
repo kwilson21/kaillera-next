@@ -89,6 +89,7 @@ export class RoomDOController {
   private gameTitle = '';
   private passwordHash: string | null = null;
   private passwordSalt: string | null = null;
+  private passwordEpoch = 0;
   private migrated = false;
   private hydrated = false;
   private lastLobbyPublishMs = 0;
@@ -137,27 +138,15 @@ export class RoomDOController {
     seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
   }
 
-  ensureMigrated(): void {
-    this.ensureInitialized();
-  }
-
-  isAllocated(): boolean {
-    this.ensureInitialized();
-    return this.room !== null;
-  }
-
-  getDomain(): RoomDomain | null {
-    this.ensureInitialized();
-    return this.room;
-  }
-
-  getAttachment(connectionId: string): RoomSocketAttachment | null {
-    return this.attachments.get(connectionId) ?? null;
-  }
+  ensureMigrated = (): void => this.ensureInitialized();
+  isAllocated = (): boolean => (this.ensureInitialized(), this.room !== null);
+  getDomain = (): RoomDomain | null => (this.ensureInitialized(), this.room);
+  getAttachment = (connectionId: string): RoomSocketAttachment | null => this.attachments.get(connectionId) ?? null;
 
   /** Restore a hibernated socket attachment after DO cold wake. */
   restoreSocketAttachment(att: RoomSocketAttachment): void {
     this.ensureInitialized();
+    if (this.room?.bannedPids.has(att.pid)) return;
     this.attachments.set(att.connectionId, att);
     restoreLobbySocketAttachment(this.room, this.playerProfiles, att);
   }
@@ -285,6 +274,11 @@ export class RoomDOController {
       return handleJoinWsMessage(this.buildLobbyCtx(room, connectionId, att, nowMs, wakeBroadcasts), msg);
     }
 
+    if (att?.joined && room.bannedPids.has(att.pid)) {
+      this.attachments.delete(connectionId);
+      return this.err('BANNED', 'You have been banned from this room', wakeBroadcasts);
+    }
+
     if (att?.joined && isSocketConnectionSuperseded(room, att)) {
       return this.err('superseded_connection', 'Socket connection has been superseded', wakeBroadcasts);
     }
@@ -372,11 +366,10 @@ export class RoomDOController {
       },
       getPlayerProfile: (pid) => this.playerProfiles.get(pid),
       setPlayerProfile: (pid, profile) => upsertPlayerProfile(this.playerProfiles, room, pid, profile),
-      setRoomPassword: (hash, salt) => {
-        this.passwordHash = hash;
-        this.passwordSalt = salt;
-      },
-      deleteAttachment: (cid) => this.attachments.delete(cid),
+      setRoomPassword: (h, s) => void ([this.passwordHash, this.passwordSalt] = [h, s]),
+      bumpPasswordEpoch: () => (this.passwordEpoch += 1),
+      getPasswordEpoch: () => this.passwordEpoch,
+      attachments: this.attachments,
       activeSealBroadcasted: this.activeSealBroadcasted,
       pruneSfu: () =>
         pruneOrphanedSfuSessions(room, this.sfuSessions, this.sql, this.sfuSessionMids, this.onSfuSessionsEvicted),
