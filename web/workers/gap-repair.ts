@@ -157,20 +157,30 @@ export class GapAskScheduler {
   }
 }
 
-/** Deduplicates identical `(fromSlot, fromFrame, toFrame)` `gap-ask` replies within `40 ms`. */
+/** Deduplicates identical `(fromSlot, fromFrame, toFrame)` `gap-ask` replies within `40 ms` and cross-channel NACKs within `90 ms`. */
 export class GapAskReplyDeduper {
   private readonly lastFrom = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly lastTo = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly lastAtMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
+  private readonly lastNackFrom = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastNackAtMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
 
   reset(): void {
     this.lastFrom.fill(-1);
     this.lastTo.fill(-1);
     this.lastAtMs.fill(Number.NEGATIVE_INFINITY);
+    this.lastNackFrom.fill(-1);
+    this.lastNackAtMs.fill(Number.NEGATIVE_INFINITY);
   }
 
   shouldReply(fromSlot: number, fromFrame: number, toFrame: number, nowMs: number): boolean {
     if (fromSlot < 0 || fromSlot >= MAX_PLAYERS) return false;
+    if (
+      this.lastNackFrom[fromSlot] === fromFrame &&
+      nowMs - (this.lastNackAtMs[fromSlot] ?? Number.NEGATIVE_INFINITY) < 90
+    ) {
+      return false;
+    }
     if (
       this.lastFrom[fromSlot] === fromFrame &&
       this.lastTo[fromSlot] === toFrame &&
@@ -181,6 +191,20 @@ export class GapAskReplyDeduper {
     this.lastFrom[fromSlot] = fromFrame;
     this.lastTo[fromSlot] = toFrame;
     this.lastAtMs[fromSlot] = nowMs;
+    return true;
+  }
+
+  /** Suppresses piggyback-NACK floods per slot within `90 ms` and skips duplicates already answered by `gap-ask`. */
+  shouldReplyNack(fromSlot: number, fromFrame: number, _toFrame: number, nowMs: number): boolean {
+    if (fromSlot < 0 || fromSlot >= MAX_PLAYERS) return false;
+    if (
+      nowMs - (this.lastNackAtMs[fromSlot] ?? Number.NEGATIVE_INFINITY) < 90 ||
+      (this.lastFrom[fromSlot] === fromFrame && nowMs - (this.lastAtMs[fromSlot] ?? Number.NEGATIVE_INFINITY) < 90)
+    ) {
+      return false;
+    }
+    this.lastNackFrom[fromSlot] = fromFrame;
+    this.lastNackAtMs[fromSlot] = nowMs;
     return true;
   }
 }

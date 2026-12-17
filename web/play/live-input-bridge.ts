@@ -68,20 +68,32 @@ export class ExtAnchorBurst {
       readonly frames: readonly N64Input[];
       readonly targetSlot?: number;
       readonly ext?: boolean | undefined;
+      readonly nackMask?: number | undefined;
     },
     resyncGen: number,
   ): void {
     const ext = Boolean(msg.ext || this.next(msg.startFrame));
     const p = encodeInputPacket(
-      {
-        version: INPUT_WIRE_VERSION,
-        attemptId: msg.attemptId,
-        slot: msg.slot,
-        startFrame: msg.startFrame,
-        ackFrame: msg.ackFrame,
-        frames: msg.frames,
-        resyncGen,
-      },
+      msg.nackMask
+        ? {
+            version: INPUT_WIRE_VERSION,
+            attemptId: msg.attemptId,
+            slot: msg.slot,
+            startFrame: msg.startFrame,
+            ackFrame: msg.ackFrame,
+            frames: msg.frames,
+            resyncGen,
+            nackMask: msg.nackMask,
+          }
+        : {
+            version: INPUT_WIRE_VERSION,
+            attemptId: msg.attemptId,
+            slot: msg.slot,
+            startFrame: msg.startFrame,
+            ackFrame: msg.ackFrame,
+            frames: msg.frames,
+            resyncGen,
+          },
       { ext },
     );
     if (msg.targetSlot !== undefined) transport.sendInputs(p, msg.targetSlot);
@@ -134,7 +146,15 @@ export function createLiveInputBridge(opts: LiveInputBridgeOptions): LiveInputBr
         if (frame >= 0 && input) onRemoteInput(pkt.attemptId, pkt.slot, frame, input);
       }
     }
-    session.routeRemoteInputBatch(pkt.attemptId, pkt.slot, pkt.startFrame, pkt.frames, pkt.ackFrame, pkt.resyncGen);
+    session.routeRemoteInputBatch(
+      pkt.attemptId,
+      pkt.slot,
+      pkt.startFrame,
+      pkt.frames,
+      pkt.ackFrame,
+      pkt.resyncGen,
+      pkt.nackMask,
+    );
   });
 
   return {

@@ -7,6 +7,7 @@ import {
 } from '../../shared/constants.ts';
 import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
+import { MAX_FUTURE_REMOTE_WINDOW, type SymmetricGgpoTracker } from '../netcode/symmetric-ggpo.ts';
 import {
   ackFrameForSlots,
   buildGapRepairWindow,
@@ -61,18 +62,25 @@ export class DriverPacing {
   private pacedFrames = 0;
   private softPenaltyMs = 0;
   private stalled = false;
+  private lastStepAtMs = Number.NEGATIVE_INFINITY;
   nextTickMs = 0;
+
+  getLastStepAtMs(): number {
+    return this.lastStepAtMs;
+  }
 
   reset(nowMs: number): void {
     this.anchorMs = nowMs;
     this.pacedFrames = 0;
     this.softPenaltyMs = 0;
     this.stalled = false;
+    this.lastStepAtMs = Number.NEGATIVE_INFINITY;
     this.nextTickMs = nowMs;
   }
 
-  onStep(nowMs: number, softThrottled: boolean): void {
+  onStep(nowMs: number, softThrottled: boolean, phaseNudgeMs = 0): void {
     const penalty = softThrottled ? 1 : 0;
+    this.lastStepAtMs = nowMs;
     if (this.stalled) {
       this.stalled = false;
       this.anchorMs = nowMs;
@@ -81,12 +89,14 @@ export class DriverPacing {
     } else {
       this.pacedFrames += 1;
       this.softPenaltyMs += penalty;
+      if (!softThrottled && phaseNudgeMs !== 0) this.anchorMs += phaseNudgeMs;
     }
     this.nextTickMs = this.anchorMs + (this.pacedFrames * 1000) / 60 + this.softPenaltyMs;
   }
 
   onStall(nowMs: number): void {
     this.stalled = true;
+    this.lastStepAtMs = Number.NEGATIVE_INFINITY;
     this.nextTickMs = nowMs + STALL_RETRY_MS;
   }
 
@@ -154,6 +164,7 @@ export interface StallUnblockCheck {
   readonly mutantSkipLockstepGate: boolean;
   readonly mutantSkipGgpoThrottle: boolean;
   readonly mutantSkipStallWake: boolean;
+  readonly symmetricBlocked?: boolean | undefined;
 }
 
 export interface StallStepResult {
@@ -276,7 +287,11 @@ export function evaluateRollbackThrottle(
   simFrame: number,
   delayFrames: number,
   nowMs: number,
+  ggpo?: SymmetricGgpoTracker,
 ): RollbackThrottleDecision {
+  if (ggpo) {
+    return ggpo.evaluate(tracker, remoteSlots, simFrame, delayFrames, (s) => phantoms.isPhantom(s, nowMs));
+  }
   const frameAdv = simFrame - tracker.getLocalConfirmedFrame();
   if (frameAdv <= EDGE_STALL_DEPTH && frameAdv >= delayFrames + GGPO_HARD_THROTTLE_OFFSET) {
     const missing = missingRemoteSlots(tracker, remoteSlots, simFrame);
@@ -363,5 +378,98 @@ export function canAdvanceFromStall(s: StallUnblockCheck): boolean {
   if (s.remoteSlotsCount === 0 || s.streamingHost) return true;
   const frameAdv = s.simFrame - s.confirmedFrame;
   if (s.mutantSkipGgpoThrottle) return frameAdv <= EDGE_STALL_DEPTH;
+  if (s.symmetricBlocked !== undefined) return !s.symmetricBlocked;
   return frameAdv < s.delayFrames + GGPO_HARD_THROTTLE_OFFSET && frameAdv <= EDGE_STALL_DEPTH;
+}
+
+/** Feeds a packet's frames (oldest-to-newest) into tracker + core/buffer and returns max accepted frame. */
+export function ingestRemoteBatchFrames(
+  tracker: ConfirmedTracker,
+  bridge: CoreBridge,
+  pausedFeeds: Array<readonly [number, number, N64Input]>,
+  slot: number,
+  startFrame: number,
+  frames: readonly N64Input[],
+  paused: boolean,
+): number {
+  const seal = tracker.getSealFrame(slot);
+  const maxAllowed = tracker.getHighestContiguous(slot) + MAX_FUTURE_REMOTE_WINDOW;
+  let maxAccepted = -1;
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
+    const [frame, input] = [startFrame - i, frames[i]];
+    if (frame < 0 || frame > maxAllowed || frame >= 0x80000000 || !input || (paused && (seal < 0 || frame >= seal))) {
+      continue;
+    }
+    if (!tracker.recordInput(slot, frame, input)) continue;
+    if (frame > maxAccepted) maxAccepted = frame;
+    if (paused) pausedFeeds.push([slot, frame, input]);
+    else bridge.feed(slot, frame, input);
+  }
+  return maxAccepted;
+}
+
+/** Evaluates whether a stalled driver is unblocked and ready for an immediate 0 ms wakeup. */
+export function isDriverUnblocked(
+  tracker: ConfirmedTracker,
+  ggpo: SymmetricGgpoTracker,
+  cfg: DriverConfig,
+  remoteSlots: readonly number[],
+  simFrame: number,
+  delayFrames: number,
+): boolean {
+  const rb = cfg.mode === 'rollback' && remoteSlots.length > 0 && !cfg.streamingHost;
+  const sym =
+    rb && !cfg.mutantSkipGgpoThrottle ? ggpo.isHardBlocked(tracker, remoteSlots, simFrame, delayFrames) : undefined;
+  return canAdvanceFromStall({
+    mode: cfg.mode,
+    streamingHost: cfg.streamingHost === true,
+    remoteSlotsCount: remoteSlots.length,
+    delayFrames,
+    simFrame,
+    confirmedFrame: tracker.getLocalConfirmedFrame(),
+    missingLockstepCount: cfg.mode === 'lockstep' ? missingRemoteSlots(tracker, remoteSlots, simFrame).length : 0,
+    mutantSkipLockstepGate: cfg.mutantSkipLockstepGate === true,
+    mutantSkipGgpoThrottle: cfg.mutantSkipGgpoThrottle === true,
+    mutantSkipStallWake: cfg.mutantSkipStallWake === true,
+    symmetricBlocked: sym,
+  });
+}
+
+/** Builds a periodic `stats` telemetry payload without allocating intermediate frame arrays. */
+export function buildDriverStats(
+  tracker: ConfirmedTracker,
+  bridge: CoreBridge,
+  fps: DriverFpsSampler,
+  simFrame: number,
+  predictions: number,
+  nowMs: number,
+) {
+  const confirmedFrame = Math.min(Math.max(tracker.getLocalConfirmedFrame(), 0), simFrame - 1);
+  return {
+    frame: simFrame,
+    rollbacks: bridge.rollbacks() >>> 0,
+    fps: fps.sample(nowMs),
+    confirmedFrame,
+    confirmedHash: bridge.sampleConfirmedHash(confirmedFrame) >>> 0,
+    predictions,
+  };
+}
+
+/** Resets tracker baseline for a resync snapshot and replays sealed remote tails past the bootstrap window. */
+export function resetTrackerResyncBaseline(
+  tracker: ConfirmedTracker,
+  bridge: CoreBridge,
+  remoteSlots: readonly number[],
+  snapshotFrame: number,
+  delayFrames: number,
+): number {
+  const lastVacantFed = snapshotFrame + delayFrames - 1;
+  tracker.resetResyncBaseline(snapshotFrame, delayFrames);
+  for (const s of remoteSlots) {
+    const seal = tracker.getSealFrame(s);
+    if (seal < 0) continue;
+    for (const [f, inp] of tracker.exportPreSealTail(s, lastVacantFed + 1)) bridge.feed(s, f, inp);
+    bridge.sealSlot?.(s, seal);
+  }
+  return lastVacantFed;
 }

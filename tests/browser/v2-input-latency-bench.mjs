@@ -188,7 +188,16 @@ async function runTier1Profile(profile, trials) {
       if (stopped) return;
       const d = drivers[toSlot];
       if (!d) return;
-      applyRemoteBatchAndWake(d, pkt.slot, pkt.startFrame, copy, pkt.ackFrame, (ms) => scheduleWake(toSlot, ms));
+      applyRemoteBatchAndWake(
+        d,
+        pkt.slot,
+        pkt.startFrame,
+        copy,
+        pkt.ackFrame,
+        (ms) => scheduleWake(toSlot, ms),
+        undefined,
+        pkt.nackMask,
+      );
     };
     if (delayMs <= 0) send();
     else {
@@ -503,7 +512,7 @@ self.onmessage = async (ev) => {
         if (stopped) return;
         const d = activeDrivers[toSlot];
         if (!d) return;
-        applyRemoteBatchAndWake(d, pkt.slot, pkt.startFrame, copy, pkt.ackFrame, (ms) => scheduleWake(toSlot, ms));
+        applyRemoteBatchAndWake(d, pkt.slot, pkt.startFrame, copy, pkt.ackFrame, (ms) => scheduleWake(toSlot, ms), undefined, pkt.nackMask);
       };
       if (delayMs <= 0) run();
       else {

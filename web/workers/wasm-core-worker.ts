@@ -272,7 +272,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
         : { attemptId, localSlot, activeSlotMask, delayFrames, mode },
     );
     driver = d;
-    for (const q of earlyRemote) d.feedRemoteBatch(q.slot, q.startFrame, q.frames, q.ackFrame);
+    for (const q of earlyRemote) d.feedRemoteBatch(q.slot, q.startFrame, q.frames, q.ackFrame, q.nackMask);
     earlyRemote = [];
     earlyRemoteFrames = 0;
     for (const [slot, inp] of earlyStreaming) d.feedStreamingInput(slot, inp);
@@ -319,9 +319,24 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
   if (msg.generation !== generation) return;
   if (msg.kind === 'remote-input-batch') {
     if (driver) {
-      applyRemoteBatchAndWake(driver, msg.slot, msg.startFrame, msg.frames, msg.ackFrame, schedule);
+      applyRemoteBatchAndWake(
+        driver,
+        msg.slot,
+        msg.startFrame,
+        msg.frames,
+        msg.ackFrame,
+        schedule,
+        undefined,
+        msg.nackMask,
+      );
     } else if (pendingBoot && !stopRequested && earlyRemoteFrames < MAX_EARLY_REMOTE_INPUTS) {
-      earlyRemote.push({ slot: msg.slot, startFrame: msg.startFrame, frames: msg.frames, ackFrame: msg.ackFrame });
+      earlyRemote.push({
+        slot: msg.slot,
+        startFrame: msg.startFrame,
+        frames: msg.frames,
+        ackFrame: msg.ackFrame,
+        nackMask: msg.nackMask,
+      });
       earlyRemoteFrames += msg.frames.length;
     }
   } else if (msg.kind === 'remote-input') {

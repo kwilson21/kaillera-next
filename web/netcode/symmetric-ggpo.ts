@@ -1,0 +1,319 @@
+import {
+  EDGE_STALL_DEPTH,
+  GGPO_HARD_THROTTLE_OFFSET,
+  GGPO_SOFT_THROTTLE_OFFSET,
+  MAX_PLAYERS,
+  REDUNDANCY_K,
+} from '../../shared/constants.ts';
+import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import type { ConfirmedTracker } from './confirmed-tracker.ts';
+
+type ControlGapAsk = Extract<ControlMessage, { type: 'gap-ask' }>;
+
+// Symmetric GGPO + Sub-Frame Phase Sync + Piggybacked NACK + High-RTT K=3 beat raw frameAdv>=delay+2,
+// button Edge-FEC (broke 80% BW budget & lost at 120ms), asymmetric delay (unfair), and delay=0 default:
+// equal-RTT 120ms WAN stops false-stalling (<=33.3ms Delta vs Solo) while >=80% BW savings & maxRollbackDepth<=6 hold.
+
+export const HIGH_RTT_FRAMES_THRESHOLD = 6.0; // ~100 ms RTT; clean bidirectional samples exclude 60 ms + jitter while catching >= 120 ms WAN
+export const PIGGYBACK_NACK_COOLDOWN_MS = 90;
+export const MAX_FUTURE_REMOTE_WINDOW = 64; // Strictly below KN_INPUT_RING_SIZE (256) - MAX_VISIBLE_RB - MAX_DELAY so future frames never alias C's ring.
+
+export interface SymmetricGgpoDecision {
+  readonly waitingSlots: number[] | null;
+  readonly softThrottled: boolean;
+}
+
+/** Converts `(ackFrame, 8-bit nackMask)` into the inclusive missing `[fromFrame, toFrame]` range. */
+export function nackMaskToRange(
+  ackFrame: number,
+  nackMask: number,
+): { readonly fromFrame: number; readonly toFrame: number } | null {
+  const mask = nackMask & 0xff;
+  if (mask === 0 || !Number.isInteger(ackFrame) || ackFrame < -1) return null;
+  let [lo, hi] = [-1, -1];
+  for (let bit = 0; bit < 8; bit += 1) {
+    if ((mask & (1 << bit)) === 0) continue;
+    if (lo < 0) lo = bit;
+    hi = bit;
+  }
+  return lo >= 0 ? { fromFrame: ackFrame + 1 + lo, toFrame: ackFrame + 1 + hi } : null;
+}
+
+function isSlotSealedDone(tracker: ConfirmedTracker, slot: number): boolean {
+  const seal = tracker.getSealFrame(slot);
+  return seal >= 0 && tracker.getHighestContiguous(slot) >= seal - 1;
+}
+
+/**
+ * Symmetric clock-advantage GGPO throttle + RTT estimator + 2P piggybacked unordered NACK collector.
+ * Falls back cleanly to single-sided `frameAdv >= delay + offset` on cold starts before bidirectional packets flow.
+ */
+export class SymmetricGgpoTracker {
+  private readonly lastRemoteStart = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastRemoteAck = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly hasBidirectional = new Uint8Array(MAX_PLAYERS);
+  private readonly clockSkew = new Float64Array(MAX_PLAYERS);
+  private readonly rttFrames = new Float64Array(MAX_PLAYERS);
+  private readonly rttSeeded = new Uint8Array(MAX_PLAYERS);
+  private readonly lastSampledSimFrame = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly dirty = new Uint8Array(MAX_PLAYERS);
+  private readonly lastRttAck = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastNackFrom = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastNackMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
+
+  reset(): void {
+    this.lastRemoteStart.fill(-1);
+    this.lastRemoteAck.fill(-1);
+    this.hasBidirectional.fill(0);
+    this.clockSkew.fill(0);
+    this.rttFrames.fill(0);
+    this.rttSeeded.fill(0);
+    this.lastSampledSimFrame.fill(-1);
+    this.dirty.fill(0);
+    this.lastRttAck.fill(-1);
+    this.lastNackFrom.fill(-1);
+    this.lastNackMs.fill(Number.NEGATIVE_INFINITY);
+  }
+
+  noteRemotePacket(slot: number, startFrame: number, ackFrame?: number): void {
+    if (
+      slot < 0 ||
+      slot >= MAX_PLAYERS ||
+      !Number.isInteger(startFrame) ||
+      startFrame < 0 ||
+      startFrame >= 0x80000000
+    ) {
+      return;
+    }
+    if (startFrame > (this.lastRemoteStart[slot] ?? -1)) this.lastRemoteStart[slot] = startFrame;
+    if (ackFrame !== undefined && Number.isInteger(ackFrame) && ackFrame >= 0 && ackFrame < 0x80000000) {
+      if (ackFrame > (this.lastRemoteAck[slot] ?? -1)) this.lastRemoteAck[slot] = ackFrame;
+    }
+    if ((this.lastRemoteStart[slot] ?? -1) >= 0 && (this.lastRemoteAck[slot] ?? -1) >= 0) {
+      this.hasBidirectional[slot] = 1;
+    }
+    this.dirty[slot] = 1;
+  }
+
+  noteRemoteAck(slot: number, ackFrame: number): void {
+    if (slot < 0 || slot >= MAX_PLAYERS || !Number.isInteger(ackFrame) || ackFrame < 0 || ackFrame >= 0x80000000) {
+      return;
+    }
+    if (ackFrame > (this.lastRemoteAck[slot] ?? -1)) {
+      this.lastRemoteAck[slot] = ackFrame;
+      if ((this.lastRemoteStart[slot] ?? -1) >= 0) this.hasBidirectional[slot] = 1;
+      this.dirty[slot] = 1;
+    }
+  }
+
+  evaluate(
+    tracker: ConfirmedTracker,
+    remoteSlots: readonly number[],
+    simFrame: number,
+    delayFrames: number,
+    isPhantom?: (slot: number) => boolean,
+  ): SymmetricGgpoDecision {
+    const hardSlots: number[] = [];
+    let softThrottled = false;
+
+    for (const s of remoteSlots) {
+      if (isSlotSealedDone(tracker, s)) continue;
+      const frameAdv = simFrame - tracker.getHighestContiguous(s);
+
+      if (this.hasBidirectional[s] === 0) {
+        if (frameAdv <= EDGE_STALL_DEPTH && frameAdv >= delayFrames + GGPO_HARD_THROTTLE_OFFSET) {
+          hardSlots.push(s);
+        } else if (!isPhantom?.(s) && frameAdv >= delayFrames + GGPO_SOFT_THROTTLE_OFFSET) {
+          softThrottled = true;
+        }
+        continue;
+      }
+
+      const localBehind = frameAdv;
+      const latestRemote = Math.min(this.lastRemoteStart[s] ?? 0, tracker.getHighestContiguous(s) + EDGE_STALL_DEPTH);
+      const effectiveAck = Math.min(this.lastRemoteAck[s] ?? 0, simFrame + delayFrames);
+      const remoteBehind = Math.max(0, latestRemote - delayFrames - effectiveAck);
+      const rawSkew = Math.max(-EDGE_STALL_DEPTH, Math.min(EDGE_STALL_DEPTH, (localBehind - remoteBehind) / 2));
+      // Only sample RTT when both directions delivered fresh contiguous frames (ignores P0->P1 & P1->P0 packet drops).
+      const cleanRttSample =
+        this.dirty[s] === 1 &&
+        effectiveAck > Math.max(delayFrames, this.lastRttAck[s] ?? -1) &&
+        tracker.getHighestContiguous(s) >= latestRemote;
+      const rawRtt = Math.max(0, localBehind + remoteBehind + 2 * delayFrames);
+      if (simFrame > (this.lastSampledSimFrame[s] ?? -1) || this.dirty[s] === 1) {
+        this.clockSkew[s] = 0.75 * (this.clockSkew[s] ?? 0) + 0.25 * rawSkew;
+        if (cleanRttSample) {
+          this.rttFrames[s] = this.rttSeeded[s] ? 0.9 * (this.rttFrames[s] ?? rawRtt) + 0.1 * rawRtt : rawRtt;
+          this.rttSeeded[s] = 1;
+          this.lastRttAck[s] = effectiveAck;
+        }
+        this.lastSampledSimFrame[s] = simFrame;
+        this.dirty[s] = 0;
+      }
+
+      if (frameAdv >= EDGE_STALL_DEPTH || (this.clockSkew[s] ?? 0) >= GGPO_HARD_THROTTLE_OFFSET) {
+        hardSlots.push(s);
+      } else if (!isPhantom?.(s) && (this.clockSkew[s] ?? 0) >= GGPO_SOFT_THROTTLE_OFFSET) {
+        softThrottled = true;
+      }
+    }
+
+    return hardSlots.length > 0
+      ? { waitingSlots: hardSlots, softThrottled: false }
+      : { waitingSlots: null, softThrottled };
+  }
+
+  /** Side-effect-free hard-stall check for instant 0 ms wakeup when a packet/ack arrives mid-stall. */
+  isHardBlocked(
+    tracker: ConfirmedTracker,
+    remoteSlots: readonly number[],
+    simFrame: number,
+    delayFrames: number,
+  ): boolean {
+    for (const s of remoteSlots) {
+      if (isSlotSealedDone(tracker, s)) continue;
+      const frameAdv = simFrame - tracker.getHighestContiguous(s);
+      if (this.hasBidirectional[s] === 0) {
+        if (frameAdv > EDGE_STALL_DEPTH || frameAdv >= delayFrames + GGPO_HARD_THROTTLE_OFFSET) return true;
+        continue;
+      }
+      if (frameAdv >= EDGE_STALL_DEPTH) return true;
+      const latestRemote = Math.min(this.lastRemoteStart[s] ?? 0, tracker.getHighestContiguous(s) + EDGE_STALL_DEPTH);
+      const effectiveAck = Math.min(this.lastRemoteAck[s] ?? 0, simFrame + delayFrames);
+      const remoteBehind = Math.max(0, latestRemote - delayFrames - effectiveAck);
+      const rawSkew = Math.max(-EDGE_STALL_DEPTH, Math.min(EDGE_STALL_DEPTH, (frameAdv - remoteBehind) / 2));
+      const effectiveSkew =
+        this.dirty[s] === 1 ? 0.75 * (this.clockSkew[s] ?? 0) + 0.25 * rawSkew : (this.clockSkew[s] ?? 0);
+      if (effectiveSkew >= GGPO_HARD_THROTTLE_OFFSET) return true;
+    }
+    return false;
+  }
+
+  isHighRtt(tracker: ConfirmedTracker, remoteSlots: readonly number[]): boolean {
+    for (const s of remoteSlots) {
+      if (isSlotSealedDone(tracker, s)) continue;
+      if (
+        this.hasBidirectional[s] === 1 &&
+        this.rttSeeded[s] === 1 &&
+        (this.rttFrames[s] ?? 0) >= HIGH_RTT_FRAMES_THRESHOLD
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True when 2P steady-state piggybacked `nackMask` covers the hole on `inputs` without redundant `control` `gap-ask`;
+   * falls back to reliable `control` `gap-ask` on cold-start, multi-player, >8f gaps, or holes surviving >= 90 ms.
+   */
+  canUsePiggybackNack(
+    tracker: ConfirmedTracker,
+    remoteSlots: readonly number[],
+    slot: number,
+    maxAccepted: number,
+    nowMs: number,
+  ): boolean {
+    if (remoteSlots.length !== 1 || remoteSlots[0] !== slot || this.hasBidirectional[slot] === 0) return false;
+    if (tracker.getSealFrame(slot) >= 0) return false;
+    const fromFrame = tracker.getHighestContiguous(slot) + 1;
+    // 1-2 frame gaps ride piggybacked unordered nackMask cleanly; >=3f burst gaps fire 0 ms control gap-ask immediately.
+    if (maxAccepted <= fromFrame || maxAccepted - fromFrame > 2) return false;
+    return !(
+      this.lastNackFrom[slot] === fromFrame &&
+      nowMs - (this.lastNackMs[slot] ?? Number.NEGATIVE_INFINITY) >= PIGGYBACK_NACK_COOLDOWN_MS
+    );
+  }
+
+  /** Collects an 8-bit hole mask relative to `ackFrame + 1` in 2P when an OOO gap exists. */
+  collectPiggybackNackMask(
+    tracker: ConfirmedTracker,
+    remoteSlots: readonly number[],
+    ackFrame: number,
+    nowMs: number,
+  ): number {
+    if (remoteSlots.length !== 1 || !Number.isInteger(ackFrame) || ackFrame < -1) return 0;
+    const slot = remoteSlots[0]!;
+    if (tracker.getSealFrame(slot) >= 0 || tracker.getHighestContiguous(slot) !== ackFrame) return 0;
+    const maxReceived = this.lastRemoteStart[slot] ?? -1;
+    const fromFrame = ackFrame + 1;
+    if (maxReceived <= fromFrame) return 0;
+    let mask = 0;
+    for (let bit = 0; bit < 8; bit += 1) {
+      const f = fromFrame + bit;
+      if (f >= maxReceived) break;
+      if (tracker.getInput(slot, f) === null) mask |= 1 << bit;
+    }
+    if (mask === 0) return 0;
+    if (
+      this.lastNackFrom[slot] === fromFrame &&
+      nowMs - (this.lastNackMs[slot] ?? Number.NEGATIVE_INFINITY) < PIGGYBACK_NACK_COOLDOWN_MS
+    ) {
+      return 0;
+    }
+    this.lastNackFrom[slot] = fromFrame;
+    this.lastNackMs[slot] = nowMs;
+    return mask;
+  }
+}
+
+/**
+ * Smoothly aligns guest frame boundary so peer packets land just before tick boundaries (~2.5 ms target lead),
+ * eliminating sub-frame phase beat without starving frame cadence.
+ */
+export class SubFramePhaseTracker {
+  private pendingNudgeMs = 0;
+
+  reset(): void {
+    this.pendingNudgeMs = 0;
+  }
+
+  observeArrival(
+    arriveMs: number,
+    lastStepAtMs: number,
+    frameCount: number,
+    stalled: boolean,
+    frameMs = 1000 / 60,
+  ): void {
+    if (stalled || frameCount > 2 || !Number.isFinite(lastStepAtMs)) return;
+    const sinceStep = arriveMs - lastStepAtMs;
+    if (sinceStep < 0 || sinceStep >= frameMs * 2) return;
+    const leadMs = frameMs - (sinceStep % frameMs);
+    let err = 2.5 - leadMs;
+    if (err > frameMs / 2) err -= frameMs;
+    if (err < -frameMs / 2) err += frameMs;
+    const raw = err * 0.15;
+    this.pendingNudgeMs = Math.max(-0.35, Math.min(0.35, raw));
+  }
+
+  consumeNudge(softThrottled: boolean): number {
+    const nudge = softThrottled ? 0 : this.pendingNudgeMs;
+    this.pendingNudgeMs = 0;
+    return nudge;
+  }
+}
+
+/** Deterministic per-slot out-of-order NACK tracker for `RollbackSession`. */
+export class RollbackOooNackTracker {
+  private readonly lastFrom = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastStart = new Int32Array(MAX_PLAYERS).fill(-1);
+
+  reset(): void {
+    this.lastFrom.fill(-1);
+    this.lastStart.fill(-1);
+  }
+
+  collect(tracker: ConfirmedTracker, attemptId: number, slot: number, maxAcceptedFrame: number): ControlGapAsk | null {
+    if (maxAcceptedFrame < 0 || slot < 0 || slot >= MAX_PLAYERS || tracker.getSealFrame(slot) >= 0) return null;
+    const fromFrame = tracker.getHighestContiguous(slot) + 1;
+    if (maxAcceptedFrame <= fromFrame) return null;
+    const toFrame = Math.min(fromFrame + REDUNDANCY_K - 1, maxAcceptedFrame - 1);
+    if (toFrame < fromFrame) return null;
+    if (fromFrame === this.lastFrom[slot] && maxAcceptedFrame < (this.lastStart[slot] ?? -1) + 3) {
+      return null;
+    }
+    this.lastFrom[slot] = fromFrame;
+    this.lastStart[slot] = maxAcceptedFrame;
+    return { type: 'gap-ask', attemptId, targetSlot: slot, fromFrame, toFrame };
+  }
+}

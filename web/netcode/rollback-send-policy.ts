@@ -14,12 +14,15 @@ import {
   type N64Input,
 } from '../../shared/protocol/wire-codec.ts';
 import type { ConfirmedTracker } from './confirmed-tracker.ts';
+import { nackMaskToRange, RollbackOooNackTracker } from './symmetric-ggpo.ts';
+export { RollbackOooNackTracker } from './symmetric-ggpo.ts';
 
 export const ROLLBACK_RETRANSMIT_MS = 50;
 export const ROLLBACK_OOO_NACK_COOLDOWN_MS = 90;
 export const ROLLBACK_GAP_ASK_CADENCE_MS = 90;
 export const ROLLBACK_GAP_REPLY_DEDUP_MS = 40;
 export const ROLLBACK_ACTIVITY_OR_LOSS_FRAMES = 180;
+export const ROLLBACK_LOSS_HEAL_FRAMES = 120;
 export const ROLLBACK_TRANSIENT_STALL_MS = 100;
 
 export function countChangedInputFields(a: N64Input, b: N64Input): number {
@@ -34,9 +37,17 @@ export function countChangedInputFields(a: N64Input, b: N64Input): number {
 
 // Single-path unordered Wire v3 with adaptive K=1/2 beats v1 dual-input (44-71% BW savings,
 // doubles packet rate) and button Edge-FEC (loses to loss-window redundancy while hurting BW),
-// delivering 80.1-84.8% total bandwidth reduction across idle, typical, churn, and 3% loss.
-export function selectSteadyStateInputFrames(f0: N64Input, f1?: N64Input, recentActivityOrLoss = false): N64Input[] {
+// delivering 80.1-84.8% total bandwidth reduction across idle, typical, churn, and 3% loss;
+// escalates to K=3 solely on high-RTT (>=92 ms) loss bursts until healed.
+export function selectSteadyStateInputFrames(
+  f0: N64Input,
+  f1?: N64Input,
+  recentActivityOrLoss = false,
+  f2?: N64Input,
+  highRttLossHeal = false,
+): N64Input[] {
   if (!f1) return [f0];
+  if (highRttLossHeal && f2) return [f0, f1, f2];
   if (inputsEqual(f0, NEUTRAL_INPUT) && inputsEqual(f1, NEUTRAL_INPUT) && !recentActivityOrLoss) return [f0];
   if (inputsEqual(f0, f1) || countChangedInputFields(f0, f1) <= 3) return [f0, f1];
   return [f0];
@@ -94,18 +105,16 @@ export function encodeSteadyInputPacket(
   prevInput?: N64Input,
   recentActivityOrLoss = false,
   ext = false,
+  prev2Input?: N64Input,
+  highRttLossHeal = false,
+  nackMask = 0,
 ): Uint8Array<ArrayBuffer> {
-  return encodeInputPacket(
-    {
-      version: INPUT_WIRE_VERSION,
-      attemptId,
-      slot,
-      startFrame,
-      ackFrame,
-      frames: selectSteadyStateInputFrames(input, prevInput, recentActivityOrLoss),
-    },
-    ext ? { ext: true } : undefined,
-  );
+  const frames = selectSteadyStateInputFrames(input, prevInput, recentActivityOrLoss, prev2Input, highRttLossHeal);
+  const pkt =
+    nackMask !== 0
+      ? { version: INPUT_WIRE_VERSION, attemptId, slot, startFrame, ackFrame, frames, nackMask }
+      : { version: INPUT_WIRE_VERSION, attemptId, slot, startFrame, ackFrame, frames };
+  return encodeInputPacket(pkt, ext ? { ext: true } : undefined);
 }
 
 export function encodeGapAskReplyPacket(
@@ -222,12 +231,16 @@ export class RollbackWireTransport {
   private readonly lastReplyTick = new Int32Array(MAX_PLAYERS).fill(-100);
   private readonly lastReplyFrom = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly lastReplyTo = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastNackReplyAt = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
+  private readonly lastNackReplyTick = new Int32Array(MAX_PLAYERS).fill(-100);
+  private readonly lastNackReplyFrom = new Int32Array(MAX_PLAYERS).fill(-1);
   private lastSendMs = Number.NEGATIVE_INFINITY;
   private stallStartMs: number | null = null;
   private stalledTotalTicks = 0;
   private stalledTicksSinceSend = 0;
   private tickCount = 0;
   private activityOrLossFrames = 0;
+  private lossHealFrames = 0;
   private extBurstRemaining = REDUNDANCY_K;
   private extLastStartFrame = -1;
 
@@ -260,14 +273,23 @@ export class RollbackWireTransport {
     this.lastReplyTick.fill(-100);
     this.lastReplyFrom.fill(-1);
     this.lastReplyTo.fill(-1);
+    this.lastNackReplyAt.fill(Number.NEGATIVE_INFINITY);
+    this.lastNackReplyTick.fill(-100);
+    this.lastNackReplyFrom.fill(-1);
     this.stallStartMs = null;
     this.stalledTotalTicks = 0;
     this.stalledTicksSinceSend = 0;
     this.activityOrLossFrames = 0;
+    this.lossHealFrames = 0;
   }
 
   noteActivityOrLoss(): void {
     this.activityOrLossFrames = ROLLBACK_ACTIVITY_OR_LOSS_FRAMES;
+    this.lossHealFrames = ROLLBACK_LOSS_HEAL_FRAMES;
+  }
+
+  isLossHealing(): boolean {
+    return this.lossHealFrames > 0;
   }
 
   sendSteadyInput(
@@ -279,20 +301,31 @@ export class RollbackWireTransport {
     input: N64Input,
     nowMs: number,
     prevInput?: N64Input,
+    prev2Input?: N64Input,
+    highRtt = false,
+    nackMask = 0,
   ): void {
     this.tickCount += 1;
     this.lastSendMs = nowMs;
     this.stallStartMs = null;
-    this.stalledTotalTicks = 0;
-    this.stalledTicksSinceSend = 0;
-    if (!inputsEqual(input, NEUTRAL_INPUT)) {
-      this.activityOrLossFrames = ROLLBACK_ACTIVITY_OR_LOSS_FRAMES;
-    } else if (this.activityOrLossFrames > 0) {
-      this.activityOrLossFrames -= 1;
-    }
-    const active = this.activityOrLossFrames > 0;
-    const ext = this.nextExtFlag(inputFrame);
-    sendInputs(encodeSteadyInputPacket(attemptId, localSlot, inputFrame, ackFrame, input, prevInput, active, ext));
+    [this.stalledTotalTicks, this.stalledTicksSinceSend] = [0, 0];
+    if (!inputsEqual(input, NEUTRAL_INPUT)) this.activityOrLossFrames = ROLLBACK_ACTIVITY_OR_LOSS_FRAMES;
+    else if (this.activityOrLossFrames > 0) this.activityOrLossFrames -= 1;
+    if (this.lossHealFrames > 0) this.lossHealFrames -= 1;
+    const pkt = encodeSteadyInputPacket(
+      attemptId,
+      localSlot,
+      inputFrame,
+      ackFrame,
+      input,
+      prevInput,
+      this.activityOrLossFrames > 0,
+      this.nextExtFlag(inputFrame),
+      prev2Input,
+      highRtt && this.lossHealFrames > 0,
+      nackMask,
+    );
+    sendInputs(pkt);
   }
 
   handleStall(
@@ -396,6 +429,14 @@ export class RollbackWireTransport {
 
   shouldReplyToGapAsk(fromSlot: number, fromFrame: number, toFrame: number, nowMs: number = Date.now()): boolean {
     if (fromSlot < 0 || fromSlot >= MAX_PLAYERS) return true;
+    const prevNackTick = this.lastNackReplyTick[fromSlot] ?? -100;
+    if (
+      this.lastNackReplyFrom[fromSlot] === fromFrame &&
+      nowMs - (this.lastNackReplyAt[fromSlot] ?? Number.NEGATIVE_INFINITY) < ROLLBACK_OOO_NACK_COOLDOWN_MS &&
+      this.tickCount - prevNackTick < 6
+    ) {
+      return false;
+    }
     const prevMs = this.lastReplyAt[fromSlot] ?? Number.NEGATIVE_INFINITY;
     const prevTick = this.lastReplyTick[fromSlot] ?? -100;
     if (
@@ -413,29 +454,44 @@ export class RollbackWireTransport {
     this.activityOrLossFrames = ROLLBACK_ACTIVITY_OR_LOSS_FRAMES;
     return true;
   }
-}
 
-/** Deterministic per-slot out-of-order NACK tracker for `RollbackSession`. */
-export class RollbackOooNackTracker {
-  private readonly lastFrom = new Int32Array(MAX_PLAYERS).fill(-1);
-  private readonly lastStart = new Int32Array(MAX_PLAYERS).fill(-1);
-
-  reset(): void {
-    this.lastFrom.fill(-1);
-    this.lastStart.fill(-1);
-  }
-
-  collect(tracker: ConfirmedTracker, attemptId: number, slot: number, maxAcceptedFrame: number): ControlGapAsk | null {
-    if (maxAcceptedFrame < 0 || slot < 0 || slot >= MAX_PLAYERS || tracker.getSealFrame(slot) >= 0) return null;
-    const fromFrame = tracker.getHighestContiguous(slot) + 1;
-    if (maxAcceptedFrame <= fromFrame) return null;
-    const toFrame = Math.min(fromFrame + REDUNDANCY_K - 1, maxAcceptedFrame - 1);
-    if (toFrame < fromFrame) return null;
-    if (fromFrame === this.lastFrom[slot] && maxAcceptedFrame < (this.lastStart[slot] ?? -1) + 3) {
-      return null;
+  handleIncomingNackMask(
+    tracker: ConfirmedTracker,
+    sendInputs: (payload: Uint8Array, targetSlot?: number) => void,
+    attemptId: number,
+    localSlot: number,
+    fromSlot: number,
+    ackFrame: number,
+    nackMask: number,
+    nowMs: number = Date.now(),
+  ): void {
+    const r = nackMaskToRange(ackFrame, nackMask);
+    if (!r || fromSlot < 0 || fromSlot >= MAX_PLAYERS || tracker.getSealFrame(fromSlot) >= 0) return;
+    const prevReplyTick = this.lastReplyTick[fromSlot] ?? -100;
+    const prevNackTick = this.lastNackReplyTick[fromSlot] ?? -100;
+    if (
+      (nowMs - (this.lastNackReplyAt[fromSlot] ?? Number.NEGATIVE_INFINITY) < ROLLBACK_OOO_NACK_COOLDOWN_MS &&
+        this.tickCount - prevNackTick < 6) ||
+      (this.lastReplyFrom[fromSlot] === r.fromFrame &&
+        nowMs - (this.lastReplyAt[fromSlot] ?? Number.NEGATIVE_INFINITY) < ROLLBACK_OOO_NACK_COOLDOWN_MS &&
+        this.tickCount - prevReplyTick < 6)
+    ) {
+      return;
     }
-    this.lastFrom[slot] = fromFrame;
-    this.lastStart[slot] = maxAcceptedFrame;
-    return { type: 'gap-ask', attemptId, targetSlot: slot, fromFrame, toFrame };
+    this.lastNackReplyFrom[fromSlot] = r.fromFrame;
+    this.lastNackReplyAt[fromSlot] = nowMs;
+    this.lastNackReplyTick[fromSlot] = this.tickCount;
+    this.noteActivityOrLoss();
+    const ext = this.hasExtBurst() || tracker.getPeerAck(fromSlot) < REDUNDANCY_K || r.fromFrame < REDUNDANCY_K;
+    const reply = encodeGapAskReplyPacket(
+      tracker,
+      attemptId,
+      localSlot,
+      tracker.getLocalConfirmedFrame(),
+      r.fromFrame,
+      r.toFrame,
+      ext,
+    );
+    if (reply) sendInputs(reply, fromSlot);
   }
 }

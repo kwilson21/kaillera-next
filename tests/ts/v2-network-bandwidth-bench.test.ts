@@ -385,17 +385,25 @@ function measureWorkload(spec: WorkloadSpec): BandwidthWorkloadMetrics {
           return spec.generateInput(slot, n);
         },
         sendLocalInput: (pkt) => {
-          const payload = encodeInputPacket(
-            {
-              version: INPUT_WIRE_VERSION,
-              attemptId: pkt.attemptId,
-              slot: pkt.slot,
-              startFrame: pkt.startFrame,
-              ackFrame: pkt.ackFrame,
-              frames: pkt.frames,
-            },
-            pkt.ext ? { ext: true } : undefined,
-          );
+          const pktWire = pkt.nackMask
+            ? {
+                version: INPUT_WIRE_VERSION,
+                attemptId: pkt.attemptId,
+                slot: pkt.slot,
+                startFrame: pkt.startFrame,
+                ackFrame: pkt.ackFrame,
+                frames: pkt.frames,
+                nackMask: pkt.nackMask,
+              }
+            : {
+                version: INPUT_WIRE_VERSION,
+                attemptId: pkt.attemptId,
+                slot: pkt.slot,
+                startFrame: pkt.startFrame,
+                ackFrame: pkt.ackFrame,
+                frames: pkt.frames,
+              };
+          const payload = encodeInputPacket(pktWire, pkt.ext ? { ext: true } : undefined);
           // Verify lossless round-trip on every produced packet with dedicated sender context.
           const decoded = decodeInputPacket(payload, txVerifyCtx[slot]);
           assert.equal(decoded.ok, true);
@@ -484,7 +492,7 @@ function measureWorkload(spec: WorkloadSpec): BandwidthWorkloadMetrics {
         const decoded = decodeInputPacket(item.inputPayload, rxDecodeCtx[item.toSlot]);
         if (decoded.ok) {
           const p = decoded.packet;
-          targetDriver.feedRemoteBatch(p.slot, p.startFrame, p.frames, p.ackFrame);
+          targetDriver.feedRemoteBatch(p.slot, p.startFrame, p.frames, p.ackFrame, p.nackMask);
         }
       } else if (item.kind === 'control' && item.controlPayload) {
         const decoded = decodeControlEnvelope(item.controlPayload);
