@@ -1,17 +1,11 @@
-import {
-  GGPO_HARD_THROTTLE_OFFSET,
-  GGPO_SOFT_THROTTLE_OFFSET,
-  MAX_DELAY,
-  MAX_VISIBLE_RB,
-  REDUNDANCY_K,
-  inputTagEdge,
-} from '../../shared/constants.ts';
+import { MAX_DELAY, MAX_VISIBLE_RB, REDUNDANCY_K, inputTagEdge } from '../../shared/constants.ts';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { NEUTRAL_INPUT, inputsEqual, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import { validateAdmissionBundle, type AdmissionBundle } from './admission.ts';
 import { ConfirmedTracker } from './confirmed-tracker.ts';
 import { RollbackWireTransport, decodeValidatedRemoteInput, encodeGapAskReplyPacket } from './rollback-send-policy.ts';
 import { SnapshotRing } from './snapshot-ring.ts';
+import { MAX_FUTURE_REMOTE_WINDOW, SymmetricGgpoTracker } from './symmetric-ggpo.ts';
 import type {
   CoreSnapshot,
   DesyncNotice,
@@ -59,9 +53,11 @@ export class RollbackSession {
   private readonly confirmedHashes = new Map<number, { readonly rdramHash: number; readonly cpuHash: number }>();
   private readonly publishedHashFrames = new Set<number>();
   private readonly wire = new RollbackWireTransport();
+  private readonly ggpo = new SymmetricGgpoTracker();
   private pendingRollbackFrame: number | null = null;
   private edgeStallStartedAtMs: number | null = null;
   private lastSentInputFrame = -1;
+  private lastTickNowMs = 0;
   private unsubInputs: (() => void) | null = null;
   private unsubControl: (() => void) | null = null;
 
@@ -110,6 +106,7 @@ export class RollbackSession {
 
     this.snapshots.clear();
     this.wire.resetDecodeContext();
+    this.ggpo.reset();
     this.pendingRollbackFrame = null;
     this.edgeStallStartedAtMs = null;
 
@@ -211,24 +208,32 @@ export class RollbackSession {
 
   /** Author local input for current frame + delay, run any needed rollback replay, and step 1 frame. */
   tick(localInput: N64Input, nowMs: number = Date.now()): TickAction {
+    this.lastTickNowMs = nowMs;
     const currentFrame = this.core.getFrame();
     const inputFrame = currentFrame + this.delay;
 
+    const remotes = this.activeSlots.filter((s) => s !== this.localSlot);
     if (inputFrame > this.lastSentInputFrame) {
       this.tracker.recordInput(this.localSlot, inputFrame, localInput);
       this.lastSentInputFrame = inputFrame;
       const authored = this.tracker.getInput(this.localSlot, inputFrame) ?? localInput;
       const prevInput =
         inputFrame > this.delay ? (this.tracker.getInput(this.localSlot, inputFrame - 1) ?? undefined) : undefined;
+      const prev2Input =
+        inputFrame > this.delay + 1 ? (this.tracker.getInput(this.localSlot, inputFrame - 2) ?? undefined) : undefined;
+      const ackFrame = this.tracker.getLocalConfirmedFrame();
       this.wire.sendSteadyInput(
         (p) => this.transport.sendInputs(p),
         this.attemptId,
         this.localSlot,
         inputFrame,
-        this.tracker.getLocalConfirmedFrame(),
+        ackFrame,
         authored,
         nowMs,
         prevInput,
+        prev2Input,
+        this.ggpo.isHighRtt(this.tracker, remotes),
+        this.ggpo.collectPiggybackNackMask(this.tracker, remotes, ackFrame, this.lastTickNowMs),
       );
     }
 
@@ -254,13 +259,10 @@ export class RollbackSession {
       return 'stalled-edge';
     }
 
-    if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_HARD_THROTTLE_OFFSET) {
+    if (remotes.length > 0 && this.ggpo.evaluate(this.tracker, remotes, currentFrame, this.delay).waitingSlots) {
       this.stats.hardThrottles += 1;
       this.handleStall(currentFrame, nowMs);
       return 'throttled-hard';
-    }
-    if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_SOFT_THROTTLE_OFFSET) {
-      // Soft pacing hint: caller may sleep 1-2ms; simulation still steps cleanly.
     }
 
     this.edgeStallStartedAtMs = null;
@@ -280,7 +282,7 @@ export class RollbackSession {
     // If any already-simulated frame >= sealFrame used non-neutral prediction, trigger rollback.
     const current = this.core.getFrame();
     for (let f = sealFrame; f < current; f += 1) {
-      const applied = this.getAppliedInput(f, departedSlot);
+      const applied = this.snapshots.getApplied(f, departedSlot);
       if (applied && !inputsEqual(applied, NEUTRAL_INPUT)) {
         this.scheduleRollback(f);
         break;
@@ -312,8 +314,7 @@ export class RollbackSession {
   destroy(): void {
     this.unsubInputs?.();
     this.unsubControl?.();
-    this.unsubInputs = null;
-    this.unsubControl = null;
+    [this.unsubInputs, this.unsubControl] = [null, null];
   }
 
   private resolveInputsForFrame(frame: number): Map<number, N64Input> {
@@ -332,10 +333,6 @@ export class RollbackSession {
     return out;
   }
 
-  private getAppliedInput(frame: number, slot: number): N64Input | undefined {
-    return this.snapshots.getApplied(frame, slot);
-  }
-
   private executeReplay(fromFrame: number, toFrame: number): void {
     const snap = this.snapshots.get(fromFrame);
     if (!snap) return;
@@ -350,7 +347,7 @@ export class RollbackSession {
       const slot = this.activeSlots[i]!;
       let pred: N64Input = NEUTRAL_INPUT;
       for (let k = fromFrame - 1; k >= Math.max(0, fromFrame - 32); k -= 1) {
-        const prev = this.tracker.getInput(slot, k) ?? this.getAppliedInput(k, slot);
+        const prev = this.tracker.getInput(slot, k) ?? this.snapshots.getApplied(k, slot);
         if (prev) {
           pred = prev;
           break;
@@ -396,34 +393,48 @@ export class RollbackSession {
       return;
     }
     this.stats.packetsDecoded += 1;
+    const maxAllowed = this.tracker.getHighestContiguous(pkt.slot) + MAX_FUTURE_REMOTE_WINDOW;
     this.tracker.recordPeerAck(pkt.slot, pkt.ackFrame);
+    this.ggpo.noteRemotePacket(pkt.slot, Math.min(pkt.startFrame, maxAllowed), pkt.ackFrame);
+    if (pkt.nackMask && this.activeSlots.length === 2 && this.tracker.getSealFrame(pkt.slot) < 0) {
+      this.wire.handleIncomingNackMask(
+        this.tracker,
+        (p, t) => this.transport.sendInputs(p, t),
+        this.attemptId,
+        this.localSlot,
+        pkt.slot,
+        pkt.ackFrame,
+        pkt.nackMask,
+        this.lastTickNowMs,
+      );
+    }
 
     const current = this.core.getFrame();
     let maxAccepted = -1;
     for (let i = pkt.frames.length - 1; i >= 0; i -= 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
-      if (input && frame >= 0) {
+      if (input && frame >= 0 && frame <= maxAllowed && frame < 0x80000000) {
         this.ingestRemoteInput(pkt.slot, frame, input, current);
         if (frame > maxAccepted) maxAccepted = frame;
       }
     }
     if (maxAccepted >= 0) {
-      const ask = this.wire.collectOooNack(this.tracker, this.attemptId, pkt.slot, maxAccepted);
+      const ask = this.wire.collectOooNack(this.tracker, this.attemptId, pkt.slot, maxAccepted, this.lastTickNowMs);
       if (ask) this.transport.sendControl(ask, pkt.slot);
     }
   }
 
   private ingestRemoteInput(slot: number, frame: number, input: N64Input, current: number): void {
     if (!this.tracker.recordInput(slot, frame, input) || frame >= current) return;
-    const applied = this.getAppliedInput(frame, slot);
+    const applied = this.snapshots.getApplied(frame, slot);
     if (applied && !inputsEqual(applied, input)) this.scheduleRollback(frame);
   }
 
   private handleControlMessage(fromSlot: number, msg: ControlMessage): void {
     if (msg.attemptId !== this.attemptId) return;
     if (msg.type === 'gap-ask' && msg.targetSlot === this.localSlot) {
-      if (!this.wire.shouldReplyToGapAsk(fromSlot, msg.fromFrame, msg.toFrame)) return;
+      if (!this.wire.shouldReplyToGapAsk(fromSlot, msg.fromFrame, msg.toFrame, this.lastTickNowMs)) return;
       const ext =
         this.wire.hasExtBurst() || this.tracker.getPeerAck(fromSlot) < REDUNDANCY_K || msg.fromFrame < REDUNDANCY_K;
       const reply = encodeGapAskReplyPacket(

@@ -24,6 +24,7 @@ interface BatchCapableHost extends EngineHostPort {
     frames: readonly N64Input[],
     ackFrame?: number,
     resyncGen?: number,
+    nackMask?: number,
   ): void;
 }
 
@@ -143,6 +144,7 @@ export class EngineSession {
     frames: readonly N64Input[],
     ackFrame?: number,
     resyncGen?: number,
+    nackMask?: number,
   ): void {
     if (this.disposed) return;
     if (attemptId !== this.engineAttemptId) {
@@ -167,7 +169,7 @@ export class EngineSession {
     }
     const batchHost: BatchCapableHost = this.opts.host;
     if (batchHost.postRemoteInputBatch) {
-      batchHost.postRemoteInputBatch(slot, startFrame, frames, ackFrame, resyncGen);
+      batchHost.postRemoteInputBatch(slot, startFrame, frames, ackFrame, resyncGen, nackMask);
       return;
     }
     for (let i = frames.length - 1; i >= 0; i -= 1) {

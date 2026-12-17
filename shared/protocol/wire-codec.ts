@@ -7,6 +7,8 @@ import {
   STICK_MIN,
   WIRE_VERSION,
 } from '../constants.ts';
+import { commitAnchor, resolveAnchor, type InputDecodeContext, type ResolvedAnchor } from './wire-anchors.ts';
+export { createInputDecodeContext, type InputDecodeContext } from './wire-anchors.ts';
 
 /**
  * Single N64 controller input frame (exact stick matching, zero tolerance).
@@ -34,6 +36,8 @@ export interface InputPacket {
   readonly frames: readonly N64Input[];
   /** 2-bit generation counter (0..3) stamped across paused resync boundaries. */
   readonly resyncGen?: number | undefined;
+  /** Optional 8-bit hole mask relative to `ackFrame + 1` in 2P unordered piggybacked NACK (bits 0..7). */
+  readonly nackMask?: number | undefined;
 }
 
 export interface EncodeInputPacketOptions {
@@ -59,26 +63,6 @@ export type DecodeResult =
   | { readonly ok: true; readonly packet: InputPacket }
   | { readonly ok: false; readonly code: DecodeFailureCode };
 
-interface SlotAttemptAnchor {
-  attemptId: number;
-  lastStartFrame: number;
-}
-
-interface ResolvedAnchor {
-  readonly attemptId: number;
-  readonly startFrame: number;
-  readonly ackFrame: number | null;
-}
-
-/** Per-receiver context for monotonic u8/u16 `startFrame` rollover and 32-bit `attemptId` anchoring. */
-export interface InputDecodeContext {
-  readonly anchors: ReadonlyArray<Map<number, SlotAttemptAnchor>>;
-}
-
-export function createInputDecodeContext(): InputDecodeContext {
-  return { anchors: Array.from({ length: MAX_PLAYERS }, () => new Map<number, SlotAttemptAnchor>()) };
-}
-
 // Wire v3 layouts (big-endian):
 // Form 1 — compact1f / compact2f (3B neutral 1f; 4B+ for non-neutral 1f or 2f):
 //   [ver=3(3b)|slot(2b)|resyncGen(2b)|1] [attemptTag4(4b)|ackDelta4(4b)] [startFrameLow8]
@@ -87,14 +71,14 @@ export function createInputDecodeContext(): InputDecodeContext {
 // Form 2 (5B + optional 12B ext + compact frame0/delta payload):
 //   [ver=3(3b)|slot(2b)|resyncGen(2b)|0] [hasExt(1b)|attemptTag4(4b)|countMinus1(3b)]
 //   [startFrameLow16(u16)] [ackDelta8(u8, 255=>ack=-1)] [+attemptId(u32)+startFrame(u32)+ackFrame(i32) if hasExt]
-//   Frame 0: fieldMask(bits 0..5: blo,bhi,lx,ly,cx,cy) + non-zero bytes
+//   Frame 0: fieldMask(bits 0..5: blo,bhi,lx,ly,cx,cy; bit 6: hasNackMask) + [nackMask(u8)] + non-zero bytes
 //   Frames 1..N-1: [0x80|runLen(1..7)] OR [xorMask(bits 0..5)] + changed bytes
 const SHORT_NEUTRAL_BYTES = 3;
 const FORM2_BASE_BYTES = 5;
 const FORM2_EXT_BYTES = 12;
-const ENCODE_SCRATCH = new Uint8Array(FORM2_BASE_BYTES + FORM2_EXT_BYTES + 7 + (REDUNDANCY_K - 1) * 7);
+const ENCODE_SCRATCH = new Uint8Array(FORM2_BASE_BYTES + FORM2_EXT_BYTES + 8 + (REDUNDANCY_K - 1) * 7);
 
-const [F_BLO, F_BHI, F_LX, F_LY, F_CX, F_CY, RLE_FLAG] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x80];
+const [F_BLO, F_BHI, F_LX, F_LY, F_CX, F_CY, F_HAS_NACK, RLE_FLAG] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
 
 export function inputsEqual(a: N64Input, b: N64Input): boolean {
   return a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy;
@@ -203,8 +187,17 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
 
   const buf = ENCODE_SCRATCH;
   const hdr0 = ((INPUT_WIRE_VERSION & 0x07) << 5) | (slot << 3) | (resyncGen << 1);
+  const nackMask = (packet.nackMask ?? 0) & 0xff;
 
-  if ((count === 1 || count === 2) && !opts?.ext && !periodic && ackFrame >= 0 && ackDelta >= 0 && ackDelta <= 15) {
+  if (
+    (count === 1 || count === 2) &&
+    !opts?.ext &&
+    !periodic &&
+    nackMask === 0 &&
+    ackFrame >= 0 &&
+    ackDelta >= 0 &&
+    ackDelta <= 15
+  ) {
     buf[0] = hdr0 | 0x01;
     buf[1] = (attemptTag4 << 4) | (ackDelta & 0x0f);
     buf[2] = startFrame & 0xff;
@@ -237,7 +230,8 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
   let off = FORM2_BASE_BYTES;
   if (hasExt) off = writeU32(buf, writeU32(buf, writeU32(buf, off, attemptId), startFrame), ackFrame);
 
-  buf[off++] = f0Mask;
+  buf[off++] = f0Mask | (nackMask !== 0 ? F_HAS_NACK : 0);
+  if (nackMask !== 0) buf[off++] = nackMask;
   off = writeFieldBytes(buf, off, f0Mask, f0);
 
   for (let i = 1; i < count;) {
@@ -261,51 +255,6 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
   return buf.slice(0, off);
 }
 
-function reconstructRollover(anchor: number, lowBits: number, bits: 8 | 16): number {
-  const period = bits === 8 ? 0x100 : 0x10000;
-  const half = period >>> 1;
-  let delta = lowBits - (anchor & (period - 1));
-  if (delta < -half) delta += period;
-  else if (delta > half) delta -= period;
-  const candidate = anchor + delta;
-  return candidate >= 0 ? candidate : lowBits;
-}
-
-function resolveAnchor(
-  ctx: InputDecodeContext | undefined,
-  slot: number,
-  attemptTag4: number,
-  lowBits: number,
-  bits: 8 | 16,
-  ext: ResolvedAnchor | null,
-): ResolvedAnchor {
-  if (ext !== null) return ext;
-  const anchored = ctx?.anchors[slot]?.get(attemptTag4);
-  if (!anchored) return { attemptId: attemptTag4, startFrame: lowBits, ackFrame: null };
-  return {
-    attemptId: anchored.attemptId,
-    startFrame: reconstructRollover(anchored.lastStartFrame, lowBits, bits),
-    ackFrame: null,
-  };
-}
-
-function commitAnchor(
-  ctx: InputDecodeContext | undefined,
-  slot: number,
-  attemptTag4: number,
-  attemptId: number,
-  startFrame: number,
-): void {
-  const slotMap = ctx?.anchors[slot];
-  if (!slotMap) return;
-  const prev = slotMap.get(attemptTag4);
-  if (prev && prev.attemptId === attemptId) {
-    if (startFrame > prev.lastStartFrame) prev.lastStartFrame = startFrame;
-  } else {
-    slotMap.set(attemptTag4, { attemptId, lastStartFrame: startFrame });
-  }
-}
-
 function popCount6(mask: number): number {
   let c = 0;
   for (let bit = 0; bit < 6; bit += 1) if ((mask & (1 << bit)) !== 0) c += 1;
@@ -323,10 +272,12 @@ function makePacket(
   ackFrame: number,
   frames: readonly N64Input[],
   resyncGen: number,
+  nackMask: number,
 ): InputPacket {
-  return resyncGen !== 0
-    ? { version: INPUT_WIRE_VERSION, attemptId, slot, startFrame, ackFrame, frames, resyncGen }
-    : { version: INPUT_WIRE_VERSION, attemptId, slot, startFrame, ackFrame, frames };
+  const base: InputPacket = { version: INPUT_WIRE_VERSION, attemptId, slot, startFrame, ackFrame, frames };
+  if (resyncGen !== 0 && nackMask !== 0) return { ...base, resyncGen, nackMask };
+  if (resyncGen !== 0) return { ...base, resyncGen };
+  return nackMask !== 0 ? { ...base, nackMask } : base;
 }
 
 function stateToInput(): N64Input {
@@ -345,13 +296,14 @@ function finalizePacket(
   ackDelta: number,
   ackIsMinusOne: boolean,
   frames: readonly N64Input[],
+  nackMask = 0,
 ): DecodeResult {
   const resolved = resolveAnchor(ctx, slot, attemptTag4, lowBits, bits, ext);
   const filterMatch =
     (filter?.expectedAttemptId === undefined || resolved.attemptId === filter.expectedAttemptId) &&
     (filter?.expectedResyncGen === undefined || resyncGen === filter.expectedResyncGen);
   if (filterMatch) commitAnchor(ctx, slot, attemptTag4, resolved.attemptId, resolved.startFrame);
-  const ackFrame =
+  const ackOut =
     resolved.ackFrame !== null
       ? resolved.ackFrame
       : ackIsMinusOne
@@ -359,7 +311,10 @@ function finalizePacket(
         : resolved.startFrame >= ackDelta
           ? resolved.startFrame - ackDelta
           : -1;
-  return { ok: true, packet: makePacket(resolved.attemptId, slot, resolved.startFrame, ackFrame, frames, resyncGen) };
+  return {
+    ok: true,
+    packet: makePacket(resolved.attemptId, slot, resolved.startFrame, ackOut, frames, resyncGen, nackMask),
+  };
 }
 
 export function decodeInputPacket(
@@ -435,16 +390,28 @@ export function decodeInputPacket(
   let ext: ResolvedAnchor | null = null;
   if (hasExt) {
     if (len < FORM2_BASE_BYTES + FORM2_EXT_BYTES) return { ok: false, code: 'truncated_header' };
+    const startFrame = ((bytes[9]! << 24) | (bytes[10]! << 16) | (bytes[11]! << 8) | bytes[12]!) >>> 0;
+    const ackU32 = ((bytes[13]! << 24) | (bytes[14]! << 16) | (bytes[15]! << 8) | bytes[16]!) >>> 0;
+    const ackFrame = ackU32 === 0xffffffff ? -1 : ackU32;
+    if (startFrame >= 0x80000000 || (ackFrame !== -1 && ackFrame >= 0x80000000)) {
+      return { ok: false, code: 'bad_magic' };
+    }
     ext = {
       attemptId: ((bytes[5]! << 24) | (bytes[6]! << 16) | (bytes[7]! << 8) | bytes[8]!) >>> 0,
-      startFrame: ((bytes[9]! << 24) | (bytes[10]! << 16) | (bytes[11]! << 8) | bytes[12]!) >>> 0,
-      ackFrame: (bytes[13]! << 24) | (bytes[14]! << 16) | (bytes[15]! << 8) | bytes[16]!,
+      startFrame,
+      ackFrame,
     };
     off += FORM2_EXT_BYTES;
   }
 
   if (off >= len) return { ok: false, code: 'truncated_body' };
-  const f0Mask = bytes[off++]!;
+  const rawF0Mask = bytes[off++]!;
+  const f0Mask = rawF0Mask & 0x3f;
+  let nackMask = 0;
+  if ((rawF0Mask & F_HAS_NACK) !== 0) {
+    if (off >= len) return { ok: false, code: 'truncated_body' };
+    nackMask = bytes[off++]!;
+  }
   if (off + popCount6(f0Mask) > len) return { ok: false, code: 'truncated_body' };
 
   readMaskedFields(bytes, off, f0Mask, NEUTRAL_INPUT);
@@ -481,5 +448,6 @@ export function decodeInputPacket(
     ackDelta8,
     ackDelta8 === 255,
     frames,
+    nackMask,
   );
 }

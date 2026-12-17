@@ -174,6 +174,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     frames: readonly N64Input[],
     ackFrame?: number,
     resyncGen?: number,
+    nackMask?: number,
   ): void {
     this.postIfActive({
       kind: 'remote-input-batch',
@@ -183,6 +184,7 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
       frames,
       ackFrame,
       resyncGen,
+      nackMask,
     });
   }
 

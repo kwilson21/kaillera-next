@@ -54,6 +54,7 @@ export type WasmWorkerInMessage =
       readonly frames: readonly N64Input[];
       readonly ackFrame?: number | undefined;
       readonly resyncGen?: number | undefined;
+      readonly nackMask?: number | undefined;
     }
   | {
       readonly kind: 'streaming-input';
@@ -136,6 +137,7 @@ export interface LocalInputPacket {
   readonly frames: readonly N64Input[];
   readonly targetSlot?: number;
   readonly ext?: boolean | undefined;
+  readonly nackMask?: number | undefined;
 }
 
 export type WasmWorkerOutMessage =

@@ -12,6 +12,7 @@ export interface EarlyRemoteEntry {
   readonly startFrame: number;
   readonly frames: readonly N64Input[];
   readonly ackFrame?: number | undefined;
+  readonly nackMask?: number | undefined;
 }
 
 export interface EarlySeal {
@@ -38,21 +39,21 @@ export function createDriverHost(opts: WorkerDriverHostOptions): DriverHost {
   return {
     nowMs: () => performance.now(),
     readLocalInput: () => input.consumeForward(),
-    sendLocalInput: (p) =>
-      post(
-        p.targetSlot !== undefined
-          ? { kind: 'local-input', generation: gen, ...p }
-          : {
-              kind: 'local-input',
-              generation: gen,
-              attemptId: p.attemptId,
-              slot: p.slot,
-              startFrame: p.startFrame,
-              ackFrame: p.ackFrame,
-              frames: p.frames,
-              ext: p.ext,
-            },
-      ),
+    sendLocalInput: (p) => {
+      if (p.targetSlot !== undefined) return post({ kind: 'local-input', generation: gen, ...p });
+      const msg: WasmWorkerOutMessage & { nackMask?: number | undefined } = {
+        kind: 'local-input',
+        generation: gen,
+        attemptId: p.attemptId,
+        slot: p.slot,
+        startFrame: p.startFrame,
+        ackFrame: p.ackFrame,
+        frames: p.frames,
+        ext: p.ext,
+      };
+      if (p.nackMask) msg.nackMask = p.nackMask;
+      post(msg);
+    },
     emitLocalInputRecord: (p) =>
       post({
         kind: 'local-input',
@@ -117,7 +118,7 @@ export function applyRemoteInputAndWake(
   if (opts?.mutantSkipStallWake !== true && driver.consumeWakeReady()) scheduleWake(0);
 }
 
-/** Atomically feeds a batched remote input packet + optional ack and triggers `0 ms` wake if unblocked. */
+/** Atomically feeds a batched remote input packet + optional ack/nack and triggers `0 ms` wake if unblocked. */
 export function applyRemoteBatchAndWake(
   driver: EngineDriver,
   slot: number,
@@ -126,8 +127,9 @@ export function applyRemoteBatchAndWake(
   ackFrame: number | undefined,
   scheduleWake: (ms: number) => void,
   opts?: StallWakeMutantOptions,
+  nackMask?: number,
 ): void {
-  driver.feedRemoteBatch(slot, startFrame, frames, ackFrame);
+  driver.feedRemoteBatch(slot, startFrame, frames, ackFrame, nackMask);
   if (opts?.mutantSkipStallWake !== true && driver.consumeWakeReady()) scheduleWake(0);
 }
 
