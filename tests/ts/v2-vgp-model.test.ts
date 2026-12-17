@@ -54,17 +54,50 @@ test('vgp-model handles layout persistence, corrupted storage recovery, and touc
     VGP_LAYOUT_STORAGE_KEY,
     JSON.stringify({
       version: 2,
+      offsetMaxPx: VGP_MAX_OFFSET_PX,
       portrait: { ab: { x: 99, y: -99, scale: 5 }, stick: { x: null, y: 'bad', scale: 0.1 } },
       stickSensitivity: 9,
     }),
   );
   const recovered = loadVgpLayout(storage);
+  assert.equal(recovered.offsetMaxPx, VGP_MAX_OFFSET_PX);
   assert.equal(recovered.portrait.ab.x, 1);
   assert.equal(recovered.portrait.ab.y, -1);
   assert.equal(recovered.portrait.ab.scale, 1.35);
   assert.equal(recovered.portrait.stick.x, 0);
   assert.equal(recovered.portrait.stick.scale, 0.75);
   assert.equal(recovered.stickSensitivity, 1.5);
+
+  // Legacy layouts saved before offsetMaxPx (100px max range) migrate cleanly into the 500px range
+  // without re-scaling once saved with offsetMaxPx: 500.
+  storage.data.set(
+    VGP_LAYOUT_STORAGE_KEY,
+    JSON.stringify({
+      version: 2,
+      portrait: { ab: { x: 1, y: -0.5, scale: 1.2 } },
+      landscape: { dpad: { x: -0.75, y: 0.25, scale: 0.9 } },
+      stickSensitivity: 1.15,
+      stickDeadzone: 0.15,
+    }),
+  );
+  const migrated = loadVgpLayout(storage);
+  assert.equal(migrated.offsetMaxPx, VGP_MAX_OFFSET_PX);
+  assert.equal(migrated.portrait.ab.x, 0.2);
+  assert.equal(toOffsetPx(migrated.portrait.ab.x), 100);
+  assert.equal(migrated.portrait.ab.y, -0.1);
+  assert.equal(toOffsetPx(migrated.portrait.ab.y), -50);
+  assert.equal(migrated.portrait.ab.scale, 1.2);
+  assert.equal(migrated.landscape.dpad.x, -0.15);
+  assert.equal(toOffsetPx(migrated.landscape.dpad.x), -75);
+  assert.equal(migrated.landscape.dpad.y, 0.05);
+  assert.equal(toOffsetPx(migrated.landscape.dpad.y), 25);
+  assert.equal(migrated.stickSensitivity, 1.15);
+  assert.equal(migrated.stickDeadzone, 0.15);
+
+  assert.equal(saveVgpLayout(storage, migrated), true);
+  const reloadedAfterSave = loadVgpLayout(storage);
+  assert.deepEqual(reloadedAfterSave, migrated);
+  assert.equal(toOffsetPx(reloadedAfterSave.portrait.ab.x), 100);
 
   storage.throwOnGet = true;
   assert.deepEqual(loadVgpLayout(storage), createDefaultVgpLayout());

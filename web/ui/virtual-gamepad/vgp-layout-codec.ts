@@ -15,6 +15,7 @@ export type VgpVisibilityMode = 'auto' | 'show' | 'hide';
 
 export const VGP_MAX_OFFSET_STEPS = 4;
 export const VGP_OFFSET_STEP_PX = 25;
+export const VGP_LEGACY_MAX_OFFSET_PX = 100;
 export const VGP_MAX_OFFSET_PX = 500;
 export const VGP_OFFSET_BIT_COUNT = 9;
 
@@ -56,6 +57,7 @@ export type VgpOrientationMap = Readonly<Record<VgpGroupId, VgpGroupLayout>>;
 
 export interface VgpLayoutConfig {
   readonly version: 2;
+  readonly offsetMaxPx: typeof VGP_MAX_OFFSET_PX;
   readonly portrait: VgpOrientationMap;
   readonly landscape: VgpOrientationMap;
   readonly stickSensitivity: number;
@@ -69,7 +71,8 @@ export function clampFinite(value: number, min: number, max: number, fallback: n
 }
 
 export function round3(value: number): number {
-  return Math.round(value * 1000) / 1000;
+  const rounded = Math.round(value * 1000) / 1000;
+  return rounded === 0 ? 0 : rounded;
 }
 
 export function isVgpGroupId(value: string | null): value is VgpGroupId {
@@ -96,6 +99,7 @@ export function createDefaultOrientationMap(): VgpOrientationMap {
 export function createDefaultVgpLayout(): VgpLayoutConfig {
   return {
     version: 2,
+    offsetMaxPx: VGP_MAX_OFFSET_PX,
     portrait: createDefaultOrientationMap(),
     landscape: createDefaultOrientationMap(),
     stickSensitivity: DEFAULT_SENSITIVITY,
@@ -109,12 +113,12 @@ const GroupLayoutSchema = z.object({
   scale: z.number().finite().catch(1),
 });
 
-function sanitizeGroupLayout(raw: Partial<VgpGroupLayout> | JsonValue): VgpGroupLayout {
+function sanitizeGroupLayout(raw: Partial<VgpGroupLayout> | JsonValue, offsetScale: number): VgpGroupLayout {
   const parsed = GroupLayoutSchema.safeParse(raw);
   if (!parsed.success) return DEFAULT_GROUP_LAYOUT;
   return {
-    x: round3(clampFinite(parsed.data.x, -1, 1, 0)),
-    y: round3(clampFinite(parsed.data.y, -1, 1, 0)),
+    x: round3(clampFinite(clampFinite(parsed.data.x, -1, 1, 0) * offsetScale, -1, 1, 0)),
+    y: round3(clampFinite(clampFinite(parsed.data.y, -1, 1, 0) * offsetScale, -1, 1, 0)),
     scale: round3(clampFinite(parsed.data.scale, 0.75, 1.35, 1)),
   };
 }
@@ -123,6 +127,7 @@ const RawOrientationSchema = z.record(z.string(), GroupLayoutSchema.catch(DEFAUL
 
 const RawLayoutConfigSchema = z.object({
   version: z.literal(2),
+  offsetMaxPx: z.number().finite().positive().optional().catch(undefined),
   portrait: RawOrientationSchema.optional(),
   landscape: RawOrientationSchema.optional(),
   stickSensitivity: z.number().finite().catch(DEFAULT_SENSITIVITY),
@@ -131,27 +136,34 @@ const RawLayoutConfigSchema = z.object({
 
 function normalizeOrientationMap(
   raw: Readonly<Record<string, Partial<VgpGroupLayout>>> | undefined,
+  offsetScale: number,
 ): VgpOrientationMap {
   if (!raw) return createDefaultOrientationMap();
   return {
-    dpad: sanitizeGroupLayout(raw.dpad),
-    stick: sanitizeGroupLayout(raw.stick),
-    cbuttons: sanitizeGroupLayout(raw.cbuttons),
-    ab: sanitizeGroupLayout(raw.ab),
-    l: sanitizeGroupLayout(raw.l),
-    r: sanitizeGroupLayout(raw.r),
-    z: sanitizeGroupLayout(raw.z),
-    start: sanitizeGroupLayout(raw.start),
+    dpad: sanitizeGroupLayout(raw.dpad, offsetScale),
+    stick: sanitizeGroupLayout(raw.stick, offsetScale),
+    cbuttons: sanitizeGroupLayout(raw.cbuttons, offsetScale),
+    ab: sanitizeGroupLayout(raw.ab, offsetScale),
+    l: sanitizeGroupLayout(raw.l, offsetScale),
+    r: sanitizeGroupLayout(raw.r, offsetScale),
+    z: sanitizeGroupLayout(raw.z, offsetScale),
+    start: sanitizeGroupLayout(raw.start, offsetScale),
   };
 }
 
 export function normalizeVgpLayout(raw: JsonValue | Partial<VgpLayoutConfig>): VgpLayoutConfig {
   const parsed = RawLayoutConfigSchema.safeParse(raw);
   if (!parsed.success) return createDefaultVgpLayout();
+  const sourceMaxPx =
+    parsed.data.offsetMaxPx === undefined
+      ? VGP_LEGACY_MAX_OFFSET_PX
+      : clampFinite(parsed.data.offsetMaxPx, 1, VGP_MAX_OFFSET_PX, VGP_LEGACY_MAX_OFFSET_PX);
+  const offsetScale = sourceMaxPx / VGP_MAX_OFFSET_PX;
   return {
     version: 2,
-    portrait: normalizeOrientationMap(parsed.data.portrait),
-    landscape: normalizeOrientationMap(parsed.data.landscape),
+    offsetMaxPx: VGP_MAX_OFFSET_PX,
+    portrait: normalizeOrientationMap(parsed.data.portrait, offsetScale),
+    landscape: normalizeOrientationMap(parsed.data.landscape, offsetScale),
     stickSensitivity: round3(
       clampFinite(parsed.data.stickSensitivity, MIN_SENSITIVITY, MAX_SENSITIVITY, DEFAULT_SENSITIVITY),
     ),
