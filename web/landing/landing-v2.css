@@ -95,3 +95,123 @@
   letter-spacing: 4px;
   margin-bottom: 12px;
 }
+
+.kn-create-room-dialog {
+  margin: auto;
+  width: min(25rem, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  border-radius: 14px;
+  border: 1px solid #2e3b56;
+  background: #131824;
+  color: #f0f4fa;
+  padding: 22px;
+  box-shadow: 0 18px 50px rgb(0 0 0 / 65%);
+}
+
+.kn-create-room-dialog::backdrop {
+  background: rgb(6 9 15 / 72%);
+  backdrop-filter: blur(3px);
+}
+
+.kn-create-room-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.kn-create-room-dialog h2 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.kn-create-room-dialog p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: #9ba8bf;
+}
+
+.kn-cr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.kn-cr-field input {
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #2f3b54;
+  background: #0a0e16;
+  color: #f0f4fa;
+  font-size: 15px;
+}
+
+.kn-cr-field input:focus {
+  outline: 2px solid #5da9ff;
+  outline-offset: -1px;
+  border-color: #5da9ff;
+}
+
+.kn-cr-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  font-size: 0.9rem;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+
+.kn-cr-check input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  accent-color: #5da9ff;
+  flex-shrink: 0;
+}
+
+.kn-cr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.kn-cr-cancel,
+.kn-cr-submit {
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 8px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex: 1 1 auto;
+}
+
+.kn-cr-cancel {
+  border: 1px solid #2f3b54;
+  background: #1b2232;
+  color: #e2e8f0;
+}
+
+.kn-cr-cancel:hover {
+  background: #242e44;
+}
+
+.kn-cr-submit {
+  border: 1px solid transparent;
+  background: #5da9ff;
+  color: #08111f;
+  font-weight: 700;
+}
+
+.kn-cr-submit:hover {
+  background: #77b8ff;
+}

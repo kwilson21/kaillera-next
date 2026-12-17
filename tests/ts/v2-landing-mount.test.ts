@@ -33,7 +33,12 @@ class FakeEl implements io.LandingEl {
   textContent: string | null = '';
   className = '';
   value: string | undefined = undefined;
+  checked: boolean | undefined = false;
   disabled = false;
+  type: string | undefined = '';
+  placeholder: string | undefined = '';
+  maxLength: number | undefined = 0;
+  autocomplete: string | undefined = '';
   isConnected = true;
   offsetWidth = 10;
   readonly attrs = new Map<string, string>();
@@ -55,9 +60,12 @@ class FakeEl implements io.LandingEl {
     return this.children.length;
   }
   addEventListener = (t: string, fn: (ev: io.LandingEvent) => void) => this.ls.set(t, [...(this.ls.get(t) ?? []), fn]);
-  emit = (t: string, ev: io.LandingEvent = {}) => (this.ls.get(t) ?? []).forEach((fn) => fn({ target: this, ...ev }));
+  emit = (t: string, ev: io.LandingEvent = {}) =>
+    (this.ls.get(t) ?? []).forEach((fn) => fn({ target: this, preventDefault: () => undefined, ...ev }));
   click = () => this.emit('click');
   focus = () => undefined;
+  showModal = () => this.setAttribute('open', 'true');
+  close = () => this.removeAttribute('open');
   setAttribute = (k: string, v: string) => void this.attrs.set(k, v);
   getAttribute = (k: string) => this.attrs.get(k) ?? null;
   removeAttribute = (k: string) => void this.attrs.delete(k);
@@ -182,13 +190,71 @@ describe('mountLandingV2Dom', () => {
     t.after(() => h.dispose());
     await sleep(15);
     assert.equal(`${doc.el('host-timeout-notice').hidden}|${doc.el('board').getAttribute('data-state')}`, 'false|live');
+    const submitCreate = async (pw?: string, expectListed = true) => {
+      doc.el('create-btn').click();
+      const dlg = doc.body.querySelector('.kn-create-room-dialog');
+      assert.ok(dlg, 'Create Room modal should open');
+      const form = dlg.children[0]!;
+      const pwInput = form.children[2]!.children[1]!;
+      const listedInput = form.children[3]!.children[0]!;
+      assert.equal(listedInput.checked, true);
+      if (pw !== undefined) {
+        pwInput.value = pw;
+        pwInput.emit('input');
+        assert.equal(listedInput.checked, !pw);
+        assert.equal(listedInput.disabled, Boolean(pw));
+      }
+      assert.equal(listedInput.checked, expectListed);
+      form.emit('submit');
+      await sleep(10);
+    };
+
+    // Cancel path (button + Escape cancel event) leaves create-btn enabled and does not navigate
     doc.el('create-btn').click();
-    await sleep(10);
+    const cancelDlg = doc.body.querySelector('.kn-create-room-dialog');
+    assert.ok(cancelDlg);
+    cancelDlg.children[0]!.children[4]!.children[0]!.click();
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
+    assert.deepEqual(navs, []);
+
+    doc.el('create-btn').click();
+    const escDlg = doc.body.querySelector('.kn-create-room-dialog');
+    assert.ok(escDlg);
+    escDlg.emit('cancel');
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
+    assert.deepEqual(navs, []);
+
+    // Clearing password restores both checked and unchecked listing choices
+    doc.el('create-btn').click();
+    const toggleDlg = doc.body.querySelector('.kn-create-room-dialog');
+    assert.ok(toggleDlg);
+    const toggleForm = toggleDlg.children[0]!;
+    const togglePw = toggleForm.children[2]!.children[1]!;
+    const toggleListed = toggleForm.children[3]!.children[0]!;
+    assert.equal(toggleListed.checked, true);
+    togglePw.value = 'temp';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'false|true');
+    togglePw.value = '';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'true|false');
+    toggleListed.checked = false;
+    toggleListed.emit('change');
+    togglePw.value = 'temp2';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'false|true');
+    togglePw.value = '';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'false|false');
+    toggleDlg.emit('cancel');
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
+
+    await submitCreate();
     assert.equal(doc.el('create-btn').disabled, false);
     createOk = true;
-    doc.el('create-btn').click();
-    await sleep(10);
+    await submitCreate('my-secret', false);
     assert.deepEqual(navs, ['/play/play-v2.html?room=NEW99&role=host&sfu=livekit']);
+    assert.equal(mem.get('kn-room-pw:NEW99'), 'my-secret');
     statsOk = false;
     pt.emit('pageshow', { persisted: true });
     await sleep(15);
@@ -276,9 +342,15 @@ describe('mountLandingV2Dom', () => {
     const h = mountLandingV2Dom(doc, { fetchImpl, pageTarget: null, pollMs: 60_000, reducedMotion: true });
     assert.ok(h);
     const flush = () => new Promise((r) => setImmediate(r));
+    const openAndSubmit = async () => {
+      doc.el('create-btn').click();
+      const dlg = doc.body.querySelector('.kn-create-room-dialog');
+      assert.ok(dlg);
+      dlg.children[0]!.emit('submit');
+      await flush();
+    };
     await flush();
-    doc.el('create-btn').click();
-    await flush();
+    await openAndSubmit();
     const toast = doc.body.querySelector('.kn-site-toast');
     assert.equal(toast?.className, 'kn-site-toast kn-site-toast-error');
     assert.equal(toast?.getAttribute('role'), 'status');
@@ -288,10 +360,13 @@ describe('mountLandingV2Dom', () => {
     t.mock.timers.tick(1);
     assert.equal(doc.body.querySelector('.kn-site-toast'), null);
 
-    doc.el('create-btn').click();
+    await openAndSubmit();
     await flush();
     assert.ok(doc.body.querySelector('.kn-site-toast'));
+    doc.el('create-btn').click();
+    assert.ok(doc.body.querySelector('.kn-create-room-dialog'));
     h.dispose();
     assert.equal(doc.body.querySelector('.kn-site-toast'), null);
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
   });
 });
