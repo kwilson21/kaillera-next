@@ -33,6 +33,7 @@ export interface MatchKrecStoreOptions {
 export interface MatchKrecStore {
   put(entry: StoredMatchKrec): boolean;
   has(attemptId: number): boolean;
+  peek(attemptId: number): StoredMatchKrec | null;
   get(attemptId: number): StoredMatchKrec | null;
   extractRawKrec(attemptId: number): Uint8Array | null;
   markFinalized(attemptId: number): boolean;
@@ -72,6 +73,7 @@ export function createMatchKrecStore(opts: MatchKrecStoreOptions = {}): MatchKre
       return entries.has(entry.attemptId);
     },
     has: (attemptId) => entries.has(attemptId),
+    peek: (attemptId) => entries.get(attemptId) ?? null,
     get(attemptId) {
       const existing = entries.get(attemptId);
       if (!existing) return null;
@@ -396,6 +398,41 @@ export function buildKrecAttemptHeader(opts: {
     checkpointHashMode: 'combined',
     createdAtIso: opts.createdAtIso,
   };
+}
+
+/** Builds the initial diagnostics `KrecHeader` from `KrecRuntimeAttemptFields`. */
+export function buildDiagAttemptHeader(
+  st: KrecRuntimeAttemptFields,
+  launchCoreBuildId: string | null | undefined,
+  createdAtIso: string,
+): KrecHeader {
+  const candidate = launchCoreBuildId ?? null;
+  return buildKrecAttemptHeader({
+    lifecycle: 'diagnostics',
+    matchId: st.matchId,
+    attemptId: st.attemptId,
+    coreBuildId: isValidHex64(candidate) ? candidate : ZERO_SHA256,
+    romSha256: st.romSha256,
+    sessionSaveHash: null,
+    delay: st.delay,
+    playerCount: st.playerCount,
+    coldBoot: st.coldBoot,
+    allPlayersConsented: st.allPlayersConsented,
+    createdAtIso,
+  });
+}
+
+/** Returns a non-null abort reason if shared `.krec` export preconditions break mid-flight. */
+export function checkSharedAbortReason(s: {
+  readonly disposed: boolean;
+  readonly hasActiveConsent: boolean;
+  readonly coldBoot: boolean;
+  readonly currentAttemptId: number;
+  readonly startAttemptId: number;
+}): string | null {
+  if (s.disposed || !s.hasActiveConsent) return 'consent-withdrawn-or-missing';
+  if (!s.coldBoot) return 'cold-boot-required';
+  return s.currentAttemptId !== s.startAttemptId ? 'attempt-changed' : null;
 }
 
 /** Encodes a shared RMG-K `KRC1` bundle with `RMGKMETA` trailer. */

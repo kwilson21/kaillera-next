@@ -199,7 +199,7 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
 
       const meta = doc.createElement('div');
       meta.className = 'kn-match-meta';
-      const localEntry = matchKrecStore.get(match.attemptId);
+      const localEntry = matchKrecStore.peek(match.attemptId);
       const localNote =
         localEntry && match.mode !== 'streaming'
           ? localEntry.truncated
@@ -259,7 +259,7 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
         !m.krecAvailable &&
         (m.krecUnavailableReason ?? null) === null &&
         !unavailableServerAttempts.has(m.attemptId) &&
-        matchKrecStore.get(m.attemptId) === null,
+        matchKrecStore.peek(m.attemptId) === null,
     );
     if (!hasPendingServer || (prevState !== null && prevState !== 'lobby')) {
       stopPendingPoll();

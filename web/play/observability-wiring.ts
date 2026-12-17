@@ -59,6 +59,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
   let lastSentConsent: TrainingConsentStatus | null = null;
   let activeView: RoomView | null = null;
   let activeAttemptId = 0;
+  let endedAttemptId = 0;
   let activeDelay = 0;
   let pendingWarmBoot = false;
   let attemptAnyDeclined = false;
@@ -195,11 +196,19 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       const prevState = activeView?.state ?? null;
       const prevAttempt = activeAttemptId;
       activeView = view;
+      if (view.state === 'lobby' || (view.attemptId > 0 && view.attemptId > endedAttemptId)) {
+        endedAttemptId = 0;
+      }
       const consentState = computeRoomConsentState(view);
 
       const slot = opts.getLocalSlot();
       const validSlot = slot !== null && slot >= 0 ? slot : 0;
-      if (view.state === 'playing' && view.attemptId > 0 && view.attemptId !== prevAttempt) {
+      if (
+        view.state === 'playing' &&
+        view.attemptId > 0 &&
+        view.attemptId !== prevAttempt &&
+        view.attemptId !== endedAttemptId
+      ) {
         if (prevAttempt > 0) {
           krec.snapshotCurrentAttempt();
           pushMetricsSnapshot('attempt-switch');
@@ -259,8 +268,6 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
           void krec.flushTrainingOnAttemptEnd();
           void batcher.flush({ endedBy: 'match-end' });
           activeAttemptId = 0;
-          attemptAnyDeclined = false;
-          krec.noteRoomConsent(consentState);
         }
       }
       matchHistory?.syncRoomView(view);
@@ -409,12 +416,12 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     },
     onEndMatch() {
       if (disposed || activeAttemptId <= 0) return;
+      endedAttemptId = activeAttemptId;
       krec.snapshotCurrentAttempt();
       pushMetricsSnapshot('match-end');
       void krec.flushTrainingOnAttemptEnd();
       void batcher.flush({ endedBy: 'match-end' });
       activeAttemptId = 0;
-      attemptAnyDeclined = false;
     },
     onPageHide() {
       if (disposed) return;
@@ -429,6 +436,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       if (disposed) return;
       if (activeAttemptId > 0) krec.snapshotCurrentAttempt({ keepalive: true });
       disposed = true;
+      endedAttemptId = 0;
       pendingWarmBoot = false;
       attemptAnyDeclined = false;
       matchHistory?.dispose();

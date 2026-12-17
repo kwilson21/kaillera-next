@@ -13,7 +13,9 @@ import {
 } from './krec-upload-helpers.ts';
 import { encodeCompressedKrec, KrecRecorder, type KrecFrameRecord, type KrecMarkerKind } from './krec-v2.ts';
 import {
+  buildDiagAttemptHeader,
   buildKrecAttemptHeader,
+  checkSharedAbortReason,
   createMatchKrecStore,
   encodeSharedLifecycleBundle,
   resetAttemptState,
@@ -29,7 +31,6 @@ export { fetchCoreBuildId } from './krec-upload-helpers.ts';
 
 const SEEN_RING_SLOTS = 4;
 const SEEN_RING_CAP = 64;
-const ZERO_SHA256 = '0'.repeat(64);
 
 const failOutcome = (lifecycle: KrecLifecycle, reason: string): KrecUploadOutcome => ({
   uploaded: false,
@@ -324,6 +325,8 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     }
 
     const krecRes = await postPart('krec', krecGz, header, lifecycle === 'training');
+    const postErr = optsUpload.abortCheck?.();
+    if (postErr) return failOutcome(lifecycle, postErr);
     if (krecRes.ok && sharedRawKrec) triggerKrecFileDownload(opts.doc, snap.matchId, sharedRawKrec);
     return { uploaded: krecRes.ok, lifecycle, objectKey: krecRes.objectKey, sessionSaveKey, reason: krecRes.reason };
   };
@@ -348,10 +351,18 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       return failOutcome('shared', check.reason);
     }
     exportInFlight = true;
+    const startAttemptId = st.attemptId;
     try {
       const res = await uploadLifecycleBundle('shared', {
         sharedRecords: check.records,
-        abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
+        abortCheck: () =>
+          checkSharedAbortReason({
+            disposed,
+            hasActiveConsent: hasActiveConsent(),
+            coldBoot: st.coldBoot,
+            currentAttemptId: st.attemptId,
+            startAttemptId,
+          }),
       });
       opts.onToast?.(
         res.uploaded ? 'Replay exported (.krec)!' : 'Unable to export replay.',
@@ -370,21 +381,8 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       prefetchCoreBuildId();
       [pendingSaveCapture, lastLocalFrame, diagUploaded, trainingUploaded, segmentSeq] = [null, -1, false, false, 0];
       seenRemoteFrames.fill(-1);
-      recorder = new KrecRecorder(
-        buildKrecAttemptHeader({
-          lifecycle: 'diagnostics',
-          matchId: info.matchId,
-          attemptId: info.attemptId,
-          coreBuildId: isSha256Hex(opts.launchCoreBuildId) ? opts.launchCoreBuildId : ZERO_SHA256,
-          romSha256: info.romSha256,
-          sessionSaveHash: null,
-          delay: info.delay,
-          playerCount: info.playerCount,
-          coldBoot: st.coldBoot,
-          allPlayersConsented: st.allPlayersConsented,
-          createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
-        }),
-      );
+      const createdAtIso = opts.nowIso ? opts.nowIso() : new Date().toISOString();
+      recorder = new KrecRecorder(buildDiagAttemptHeader(st, opts.launchCoreBuildId, createdAtIso));
       syncExportButton();
     },
     markWarmBoot: () => void [(st.coldBoot = false), syncExportButton()],

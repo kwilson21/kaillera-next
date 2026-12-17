@@ -784,4 +784,206 @@ describe('M3 MatchKrecStore, MatchHistoryBinder, R1 & R4 UI contracts', () => {
       assert.equal(/\bwindow\.[A-Za-z_$]/.test(src), false, `${rel} must not use window.*`);
     }
   });
+
+  it('keeps declined consent latched across playing->lobby and onEndMatch for exportSharedReplay and toolbar button', async () => {
+    const uploads: string[] = [];
+    const toolbarBtn = new FakeHistoryNode('button');
+    toolbarBtn.id = PLAY_IDS.toolbarExportKrec;
+    // SAFETY: test double Document supplies only getElementById for toolbar export button verification.
+    const doc = Object.assign(Object.create(null) satisfies object as Document, {
+      getElementById: (id: string): FakeHistoryNode | null => (id === PLAY_IDS.toolbarExportKrec ? toolbarBtn : null),
+    });
+
+    const obs = mountPlayObservability({
+      doc,
+      roomId: 'ROOM99',
+      launchCoreBuildId: CORE_BUILD_ID,
+      getReconnectToken: () => 'recon-tok-1',
+      getLocalSlot: () => 0,
+      sendTrainingConsent: () => true,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : String(input);
+        uploads.push(url);
+        if (url.includes('/uploads/token')) {
+          return new Response(
+            JSON.stringify({
+              token: 'utok',
+              objectKey: 'shared/ROOM99-1/x.krec.gz',
+              retentionDays: 7,
+              expiresAtSec: 9_999_999_999,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+    cleanups.push(() => obs.dispose());
+
+    // Attempt 1 starts with slot 1 declined, then slot 1 leaves mid-match
+    obs.syncRoomView(
+      makeRoomView({
+        attemptId: 1,
+        state: 'playing',
+        seats: makeRoomView().seats.map((s) => (s.slot === 1 ? { ...s, trainingConsent: 'declined' } : s)),
+      }),
+    );
+    obs.onLocalInput(1, 0, 1, [{ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }]);
+    obs.syncRoomView(
+      makeRoomView({
+        attemptId: 1,
+        state: 'playing',
+        seats: makeRoomView().seats.map((s) =>
+          s.slot === 1 ? { ...s, pid: null, name: null, connected: false, trainingConsent: 'unknown' } : s,
+        ),
+      }),
+    );
+    assert.equal(obs.krec.getAttemptState().allPlayersConsented, false);
+
+    // Transition to lobby must NOT re-enable exportSharedReplay / #toolbar-export-krec for unconsented attempt 1
+    obs.syncRoomView(
+      makeRoomView({
+        attemptId: 1,
+        state: 'lobby',
+        seats: makeRoomView().seats.map((s) =>
+          s.slot === 1 ? { ...s, pid: null, name: null, connected: false, trainingConsent: 'unknown' } : s,
+        ),
+      }),
+    );
+    assert.equal(obs.krec.getAttemptState().allPlayersConsented, false);
+    assert.equal(toolbarBtn.hidden, true);
+    const res = await obs.krec.exportSharedReplay();
+    assert.equal(res.uploaded, false);
+    assert.equal(
+      uploads.some((u) => u.includes('/uploads/')),
+      false,
+    );
+  });
+
+  it('aborts exportSharedReplay on mid-flight warm boot (resync / restored snapshot)', async () => {
+    const manifestDeferred = deferResponse();
+    const uploads: string[] = [];
+    const obs = mountPlayObservability({
+      roomId: 'ROOM99',
+      getReconnectToken: () => 'recon-tok-1',
+      getLocalSlot: () => 0,
+      sendTrainingConsent: () => true,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : String(input);
+        uploads.push(url);
+        if (url === '/core/core-manifest.json') {
+          return await manifestDeferred.promise;
+        }
+        if (url.includes('/uploads/token')) {
+          return new Response(
+            JSON.stringify({
+              token: 'utok',
+              objectKey: 'shared/ROOM99-1/x.krec.gz',
+              retentionDays: 7,
+              expiresAtSec: 9_999_999_999,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+    cleanups.push(() => obs.dispose());
+
+    // Start cold-boot consented attempt 1 and begin manual shared export while manifest fetch is pending
+    obs.syncRoomView(makeRoomView({ attemptId: 1, state: 'playing' }));
+    obs.onLocalInput(1, 0, 1, [{ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }]);
+    const exportPromise = obs.krec.exportSharedReplay();
+
+    // Resync completes mid-flight -> match becomes warm boot, so exportSharedReplay must abort
+    obs.onResyncCompleted(1);
+    assert.equal(obs.krec.getAttemptState().coldBoot, false);
+    manifestDeferred.resolve(new Response(JSON.stringify({ coreBuildId: CORE_BUILD_ID }), { status: 200 }));
+    const expRes = await exportPromise;
+    assert.equal(expRes.uploaded, false);
+    assert.equal(
+      uploads.some((u) => u.includes('/uploads/')),
+      false,
+    );
+  });
+
+  it('ignores stale playing RoomView for same attempt after onEndMatch without wiping recorder or warm-boot state', () => {
+    const obs = mountPlayObservability({
+      roomId: 'ROOM99',
+      launchCoreBuildId: CORE_BUILD_ID,
+      getReconnectToken: () => 'recon-tok-1',
+      getLocalSlot: () => 0,
+      sendTrainingConsent: () => true,
+      fetchImpl: async () => new Response('{}', { status: 200 }),
+    });
+    cleanups.push(() => obs.dispose());
+
+    obs.syncRoomView(makeRoomView({ attemptId: 1, state: 'playing' }));
+    obs.onLocalInput(1, 0, 1, [{ buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }]);
+    obs.onResyncCompleted(1);
+    assert.equal(obs.krec.getAttemptState().coldBoot, false);
+    assert.equal(obs.krec.getRecorder()?.getRecordCount(), 1);
+
+    // Host ends match; a stale playing RoomView for the same attemptId=1 must NOT restart or wipe warm-boot state
+    obs.onEndMatch();
+    obs.syncRoomView(makeRoomView({ attemptId: 1, state: 'playing' }));
+    assert.equal(obs.krec.getAttemptState().coldBoot, false);
+    assert.equal(obs.krec.getRecorder()?.getRecordCount(), 1);
+  });
+
+  it('MatchHistoryBinder renderMatches does not invert MatchKrecStore LRU eviction order', async () => {
+    const { doc } = makeFakeHistoryDoc();
+    const store = createMatchKrecStore({ maxMatches: 3, maxBytes: 1024 * 1024 });
+    const mkEntry = (attemptId: number) => ({
+      attemptId,
+      matchId: `ROOM99-${attemptId}`,
+      mode: 'rollback' as const,
+      romSha256: ROM_SHA,
+      gameName: 'Smash 64',
+      coldBoot: true,
+      truncated: false,
+      allPlayersConsented: true,
+      anyContributorWithdrawn: false,
+      gzBytes: gzipSync(new Uint8Array([0x4b, 0x52, 0x43, 0x31])),
+      createdAtMs: attemptId * 1000,
+    });
+    store.put(mkEntry(1));
+    store.put(mkEntry(2));
+    store.put(mkEntry(3));
+
+    const summary = (attemptId: number): RoomMatchSummary => ({
+      attemptId,
+      matchId: `ROOM99-${attemptId}`,
+      mode: 'rollback',
+      delay: 2,
+      gameId: 'ssb64',
+      gameTitle: 'Smash 64',
+      romSha256: ROM_SHA,
+      romName: 'ssb64.z64',
+      players: [{ slot: 0, name: 'Host' }],
+      startedAtMs: attemptId * 1000,
+      endedAtMs: attemptId * 1000 + 2000,
+      status: 'ended',
+      winnerSlot: null,
+      finalFrame: null,
+      krecAvailable: true,
+    });
+
+    const binder = mountMatchHistoryBinder({
+      doc,
+      roomId: 'ROOM99',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ roomId: 'ROOM99', matches: [summary(3), summary(2), summary(1)] }), {
+          status: 200,
+        }),
+      matchKrecStore: store,
+      getAuthToken: () => 'tok-1',
+    });
+    cleanups.push(() => binder.dispose());
+
+    await binder.refresh();
+    store.put(mkEntry(4));
+    // Oldest entry (1) must be evicted, NOT newest (3)
+    assert.deepEqual([store.has(1), store.has(2), store.has(3), store.has(4)], [false, true, true, true]);
+  });
 });
