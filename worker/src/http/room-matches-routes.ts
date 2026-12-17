@@ -217,12 +217,13 @@ export function registerRoomMatchesRoutes(
     if (!claimed.ok) return krecRejectResponse(c, claimed.rejected);
     if (claimed.deduplicated) return c.json({ ok: true, objectKey: claimed.objectKey, deduplicated: true }, 200);
 
+    const uploadObjectKey = decision.objectKey.replace(/\.krec\.gz$/, `-${claimId}.krec.gz`);
     let committed = false;
     let wroteR2 = false;
     let markingStarted = false;
     const nowIso = new Date(now).toISOString();
     try {
-      await deps.krecBucket.put(decision.objectKey, read.bytes, {
+      await deps.krecBucket.put(uploadObjectKey, read.bytes, {
         httpMetadata: { contentType: 'application/gzip' },
         customMetadata: {
           roomId,
@@ -245,7 +246,7 @@ export function registerRoomMatchesRoutes(
           seatGeneration: claims.seatGeneration,
           artifactKind: 'shared',
           lifecycle: 'shared',
-          r2Key: decision.objectKey,
+          r2Key: uploadObjectKey,
           sessionSaveKey: null,
           sessionSaveHash: evalHeader.sessionSaveHash,
           coreBuildId: evalHeader.coreBuildId,
@@ -253,7 +254,7 @@ export function registerRoomMatchesRoutes(
           coldBoot: match.coldBoot,
           allPlayersConsented: match.allPlayersConsented,
           expiresAtIso: new Date(now + decision.retentionDays * 86_400_000).toISOString(),
-          idempotencyKey: `match-krec-${match.matchId}-${attemptId}`,
+          idempotencyKey: `match-krec-${match.matchId}-${attemptId}-${claimId}`,
           maxBytes: KREC_MATCH_UPLOAD_MAX_BYTES,
           exp: Math.floor(now / 1000) + 900,
         };
@@ -265,39 +266,45 @@ export function registerRoomMatchesRoutes(
           nowMs: now,
         });
         if (!persisted.persisted) {
-          await cleanupMidFlightUpload(deps, decision.objectKey, nowIso);
+          await cleanupMidFlightUpload(deps, uploadObjectKey, nowIso);
           return c.json({ error: persisted.error }, persisted.status);
         }
       }
 
       const postMatch = await deps.rooms.getRoomMatch(roomId, attemptId);
       if (!postMatch || !postMatch.allPlayersConsented || !postMatch.coldBoot) {
-        await cleanupMidFlightUpload(deps, decision.objectKey, nowIso);
+        await cleanupMidFlightUpload(deps, uploadObjectKey, nowIso);
         return postMatch
           ? c.json({ error: consentOrColdBootMsg(postMatch.allPlayersConsented) }, 403)
           : c.json({ error: 'Match not found' }, 404);
       }
 
       markingStarted = true;
-      const marked = await deps.rooms.markMatchKrecUploaded(roomId, attemptId, decision.objectKey, claimId);
+      const marked = await deps.rooms.markMatchKrecUploaded(roomId, attemptId, uploadObjectKey, claimId);
       if (!marked.ok) {
-        if (marked.rejected !== 'in-progress') await cleanupMidFlightUpload(deps, decision.objectKey, nowIso);
+        await cleanupMidFlightUpload(deps, uploadObjectKey, nowIso);
         return krecRejectResponse(c, marked.rejected);
       }
       committed = true;
-      if (marked.deduplicated) return c.json({ ok: true, objectKey: marked.objectKey, deduplicated: true }, 200);
-      return c.json({ ok: true, objectKey: decision.objectKey, sizeBytes: read.bytes.byteLength }, 201);
+      if (marked.deduplicated) {
+        if (marked.objectKey !== uploadObjectKey)
+          await cleanupMidFlightUpload(deps, uploadObjectKey, nowIso).catch(() => {});
+        return c.json({ ok: true, objectKey: marked.objectKey, deduplicated: true }, 200);
+      }
+      return c.json({ ok: true, objectKey: uploadObjectKey, sizeBytes: read.bytes.byteLength }, 201);
     } catch (err) {
       if (wroteR2) {
         if (!markingStarted) {
-          await cleanupMidFlightUpload(deps, decision.objectKey, nowIso).catch(() => {});
+          await cleanupMidFlightUpload(deps, uploadObjectKey, nowIso).catch(() => {});
         } else {
           const live = await deps.rooms.getRoomMatch(roomId, attemptId).catch(() => null);
-          if (live && live.krecReady && live.krecObjectKey === decision.objectKey) {
+          if (live && live.krecReady && live.krecObjectKey === uploadObjectKey) {
             committed = true;
             return c.json({ ok: true, objectKey: live.krecObjectKey, deduplicated: true }, 200);
           }
-          if (live && !live.krecReady) await cleanupMidFlightUpload(deps, decision.objectKey, nowIso).catch(() => {});
+          if (live && (!live.krecReady || live.krecObjectKey !== uploadObjectKey)) {
+            await cleanupMidFlightUpload(deps, uploadObjectKey, nowIso).catch(() => {});
+          }
         }
       }
       throw err;

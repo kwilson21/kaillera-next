@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'fflate';
 import { DISCONNECT_GRACE_S, WIRE_VERSION } from '../../shared/constants.ts';
 import { RoomMatchesResponseSchema } from '../../shared/protocol/match-schemas.ts';
+import { z } from '../../shared/zod-jitless.ts';
 import { encodeSharedRmgkKrecBundle } from '../../web/play/krec-upload-helpers.ts';
 import { parseRmgkKrec } from '../../web/play/krec-classic.ts';
 import { KrecRecorder } from '../../web/play/krec-v2.ts';
@@ -33,6 +34,8 @@ const ADMIN_KEY = 'room-matches-admin-key-2026!';
 const ROM_SHA = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
 const CORE_SHA = 'a'.repeat(64);
 const SAVE_SHA = 'b'.repeat(64);
+
+const KrecUploadOkSchema = z.object({ ok: z.boolean(), objectKey: z.string(), sizeBytes: z.number().optional() });
 
 function toSqlRow(raw: Record<string, SQLOutputValue>): SqlRow {
   const out: SqlRow = {};
@@ -409,15 +412,13 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
       body: toBodyBytes(krc1.gz),
     });
     assert.equal(up1.status, 201);
-    const up1Json = await up1.json();
-    assert.deepEqual(up1Json, {
-      ok: true,
-      objectKey: 'shared/MATCH1-1/1/replay.krec.gz',
-      sizeBytes: krc1.gz.byteLength,
-    });
+    const up1Json = KrecUploadOkSchema.parse(await up1.json());
+    assert.equal(up1Json.ok, true);
+    assert.match(up1Json.objectKey, /^shared\/MATCH1-1\/1\/replay-[0-9a-f-]+\.krec\.gz$/);
+    assert.equal(up1Json.sizeBytes, krc1.gz.byteLength);
 
     // Duplicate upload from player 2 returns 200 idempotently without overwriting R2
-    const putStampBefore = harness.krecBucket.objects.get('shared/MATCH1-1/1/replay.krec.gz')?.uploadedAtMs;
+    const putStampBefore = harness.krecBucket.objects.get(up1Json.objectKey)?.uploadedAtMs;
     advanceMs(500);
     const up1Dup = await app.request('https://worker.test/api/v2/rooms/MATCH1/matches/1/krec', {
       method: 'POST',
@@ -427,10 +428,10 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     assert.equal(up1Dup.status, 200);
     assert.deepEqual(await up1Dup.json(), {
       ok: true,
-      objectKey: 'shared/MATCH1-1/1/replay.krec.gz',
+      objectKey: up1Json.objectKey,
       deduplicated: true,
     });
-    assert.equal(harness.krecBucket.objects.get('shared/MATCH1-1/1/replay.krec.gz')?.uploadedAtMs, putStampBefore);
+    assert.equal(harness.krecBucket.objects.get(up1Json.objectKey)?.uploadedAtMs, putStampBefore);
 
     // Upload KNREC for match 2
     const rec2 = new KrecRecorder({
@@ -456,6 +457,7 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
       body: knrecGz,
     });
     assert.equal(up2.status, 201);
+    const up2Json = KrecUploadOkSchema.parse(await up2.json());
 
     // Verify D1 krec_artifacts rows exist with lifecycle='shared' and 30d expiry, surviving runR2OrphanSweep past 1h grace
     const d1Rows = db
@@ -463,7 +465,7 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
       .all();
     assert.equal(d1Rows.length, 2);
     assert.equal(d1Rows[0]?.['lifecycle'], 'shared');
-    assert.equal(d1Rows[0]?.['object_key'], 'shared/MATCH1-1/1/replay.krec.gz');
+    assert.equal(d1Rows[0]?.['object_key'], up1Json.objectKey);
 
     // GET /matches reflects krecAvailable=true for both matches
     const listAfter = RoomMatchesResponseSchema.parse(
@@ -490,7 +492,7 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     assert.deepEqual(new Uint8Array(await dl2.arrayBuffer()), knrecRaw);
 
     // Missing R2 blob returns 404 cleanly
-    await harness.krecBucket.delete('shared/MATCH1-1/1/replay.krec.gz');
+    await harness.krecBucket.delete(up1Json.objectKey);
     const dlMissing = await app.request('https://worker.test/api/v2/rooms/MATCH1/matches/1/krec', {
       headers: { Authorization: `Bearer ${p1Token}` },
     });
@@ -502,7 +504,7 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     const sweepRes = await cron.r2OrphanSweep!();
     assert.equal(sweepRes.ok, true);
     assert.equal(sweepRes.orphansDeleted, 0);
-    assert.ok(harness.krecBucket.objects.has('shared/MATCH1-2/2/replay.krec.gz'));
+    assert.ok(harness.krecBucket.objects.has(up2Json.objectKey));
     db.close();
   });
 
@@ -1196,7 +1198,8 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     releasePut();
     const p1Resp = await p1Promise;
     assert.equal(p1Resp.status, 201);
-    assert.deepEqual(harness.krecBucket.objects.get('shared/CONC01-1/1/replay.krec.gz')?.bytes, krcP1.gz);
+    const p1Json = KrecUploadOkSchema.parse(await p1Resp.json());
+    assert.deepEqual(harness.krecBucket.objects.get(p1Json.objectKey)?.bytes, krcP1.gz);
 
     // Retry after completion returns 200 deduplicated without overwriting P1's replay
     const p2Retry = await app.request('https://worker.test/api/v2/rooms/CONC01/matches/1/krec', {
@@ -1205,7 +1208,8 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
       body: toBodyBytes(krcP2.gz),
     });
     assert.equal(p2Retry.status, 200);
-    assert.deepEqual(harness.krecBucket.objects.get('shared/CONC01-1/1/replay.krec.gz')?.bytes, krcP1.gz);
+    assert.equal(KrecUploadOkSchema.parse(await p2Retry.json()).objectKey, p1Json.objectKey);
+    assert.deepEqual(harness.krecBucket.objects.get(p1Json.objectKey)?.bytes, krcP1.gz);
 
     // On match 2, verify failed R2 put releases claim so subsequent upload succeeds
     advanceMs(500);
@@ -1380,7 +1384,8 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
       body: toBodyBytes(krc1.gz),
     });
     assert.equal(resp.status, 200);
-    assert.equal(harness.krecBucket.objects.has('shared/LOST01-1/1/replay.krec.gz'), true);
+    const respJson = KrecUploadOkSchema.parse(await resp.json());
+    assert.equal(harness.krecBucket.objects.has(respJson.objectKey), true);
     assert.equal(db.prepare('SELECT object_key FROM krec_artifacts').all().length, 1);
     const dl = await app.request('https://worker.test/api/v2/rooms/LOST01/matches/1/krec', {
       headers: { Authorization: `Bearer ${p1Token}` },
