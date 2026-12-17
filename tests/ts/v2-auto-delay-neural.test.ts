@@ -80,8 +80,8 @@ test('computeAutoDelayFrames returns 0 for solo, 2f fallback when unmeasured, an
     computeAutoDelayFrames(makeRoomView([0, 1]), 0, () => 999),
     12,
   );
-  assert.equal(formatEffectiveDelayText(true, 4, 2, 'rollback'), 'Auto (4f)');
-  assert.equal(formatEffectiveDelayText(false, 4, 3, 'rollback'), 'Fixed (3f)');
+  assert.equal(formatEffectiveDelayText(true, 4, 2, 'rollback'), 'Auto (4)');
+  assert.equal(formatEffectiveDelayText(false, 4, 3, 'rollback'), 'Fixed (3)');
   assert.equal(formatEffectiveDelayText(true, 4, 2, 'streaming'), '');
 });
 

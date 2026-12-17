@@ -69,12 +69,12 @@
           </div>
         </div>
         <p id="host-reload-notice" role="status" hidden></p>
-        <div class="card-section name-section">
-          <label for="player-name-input" class="name-label">Name:</label>
-          <input id="player-name-input" class="name-input" maxlength="24" autocomplete="off" spellcheck="false" />
-        </div>
-        <p id="name-hint" class="name-hint" hidden>Pick a name so others in the room know it's you.</p>
-        <div class="card-section">
+        <div class="card-section kn-roster-card">
+          <div class="name-section">
+            <label for="player-name-input" class="name-label">Name:</label>
+            <input id="player-name-input" class="name-input" maxlength="24" autocomplete="off" spellcheck="false" />
+          </div>
+          <p id="name-hint" class="name-hint" hidden>Pick a name so others in the room know it's you.</p>
           <div id="player-list" role="list" aria-label="Players">
             <div class="player-slot" data-slot="0" role="listitem" aria-label="Player 1 slot">
               <span class="slot-num" aria-hidden="true">P1</span><span class="name empty">Open</span>
@@ -114,7 +114,7 @@
             <span>Spectators: <strong id="v2-spectator-count">0</strong></span>
           </div>
         </div>
-        <div class="card-section">
+        <div class="card-section kn-rom-card">
           <div id="host-rom-info" class="host-rom-info pending" hidden aria-live="polite"></div>
           <div id="rom-drop" class="rom-drop">
             <label class="v2-rom-drop-label">
@@ -159,132 +159,156 @@
             <button id="rom-transfer-cancel" class="small-btn" type="button">Cancel</button>
           </div>
         </div>
-        <div class="card-section" id="gamepad-area">
-          <div id="gamepad-status">No controller detected</div>
-          <div id="gamepad-controls">
-            <button id="overlay-settings-btn" class="small-btn" type="button">Configure Controller</button>
-            <button id="switch2-connect-btn" class="small-btn" type="button" hidden>Connect Switch 2 Pro</button>
-          </div>
-          <div id="switch2-status" aria-live="polite" hidden></div>
-          <div id="remap-wizard" hidden>
-            <span id="remap-prompt"></span><span id="remap-progress"></span>
-            <button id="remap-back" class="small-btn" type="button" disabled>Back</button>
-            <button id="remap-skip" class="small-btn" type="button">Skip</button>
-            <button id="remap-cancel" class="small-btn" type="button">Cancel</button>
-          </div>
+        <div class="kn-lobby-tabs" role="tablist" aria-label="Lobby sections">
+          <button type="button" class="kn-lobby-tab is-active" data-lobby-tab="play" role="tab" aria-selected="true">
+            Play
+          </button>
+          <button type="button" class="kn-lobby-tab" data-lobby-tab="matches" role="tab" aria-selected="false">
+            Matches <span id="v2-match-history-count" class="v2-match-count">0</span>
+          </button>
+          <button type="button" class="kn-lobby-tab" data-lobby-tab="settings" role="tab" aria-selected="false">
+            Settings
+          </button>
         </div>
-        <div class="card-section" id="input-predictor-setting" hidden>
-          <label>
-            <input type="checkbox" id="opt-neural-prediction" checked aria-describedby="input-prediction-hint" />
-            Neural input prediction
-          </label>
-          <p class="opt-hint" id="input-prediction-hint">
-            Smoother online play in Smash 64 and Smash Remix Rollback by better guessing opponent inputs. Uncheck to use
-            basic prediction.
-          </p>
-        </div>
-        <div class="card-section capture-options">
-          <label><input type="checkbox" id="opt-diagnostic-images" /> Share gameplay images for diagnostics</label>
-          <p class="opt-hint">
-            Game canvas only, not your desktop. Off stops new image uploads, including live-preview frames; basic
-            diagnostics and gameplay video continue. Room listing is a separate choice.
-            <a href="/privacy" target="_blank" rel="noopener">Privacy notice</a>
-          </p>
-          <p id="diagnostic-images-status" class="opt-hint" role="status" hidden></p>
-          <button type="button" id="training-consent-setting" class="small-btn" hidden>Share match inputs…</button>
-          <p id="training-consent-status" class="opt-hint" role="status" hidden></p>
-        </div>
-        <div class="card-section" id="host-controls" hidden>
-          <div class="host-options-row">
-            <label for="mode-select" class="mode-label">Mode:</label>
-            <select id="mode-select">
-              <option value="rollback">Rollback</option>
-              <option value="classic">Classic</option>
-              <option value="streaming">Streaming</option>
-            </select>
-          </div>
-          <div class="host-options-row" id="listed-row">
-            <label>
-              <input type="checkbox" id="opt-listed" /> List this room on the front page
-              <span class="opt-hint">(shows a live preview)</span>
-            </label>
-          </div>
-          <details class="advanced-options">
-            <summary>Advanced <span class="summary-status"></span></summary>
-            <div id="rollback-options">
-              <div class="host-options-row">
-                <label for="opt-resync">Desync prompt:</label>
-                <select id="opt-resync">
-                  <option value="auto" selected>On desync (manual resync)</option>
-                  <option value="manual">Manual only (menu)</option>
-                  <option value="off">Off</option>
-                </select>
-              </div>
-            </div>
-            <div id="rom-sharing-options" class="host-options-row">
-              <label><input type="checkbox" id="opt-rom-sharing" disabled /> Share ROM with players</label>
-            </div>
-            <p id="rom-sharing-disclaimer" class="opt-hint rom-sharing-disclaimer" hidden>
-              By sharing, you confirm you have the legal right to distribute this file. Recipients must own a legal copy
-              of this game.
-            </p>
-            <div class="host-options-row" id="early-video-option">
-              <label>
-                <input type="checkbox" id="opt-early-video" aria-describedby="early-video-hint" />
-                Faster rendering (experimental)
-              </label>
-              <p class="opt-hint" id="early-video-hint">Shows newer frames sooner on this device.</p>
-            </div>
-            <div class="host-options-row" id="delay-picker">
-              <label>Frame Delay:</label>
-              <label><input type="checkbox" id="delay-auto" checked /> Auto</label>
-              <select id="delay-select" disabled>
-                <option value="1">1</option>
-                <option value="2">2</option>
-                <option value="3">3</option>
-                <option value="4">4</option>
-                <option value="5">5</option>
-                <option value="6">6</option>
-                <option value="7">7</option>
-                <option value="8">8</option>
-                <option value="9">9</option>
-                <option value="10">10</option>
-                <option value="11">11</option>
-                <option value="12">12</option>
+        <div class="card-section v2-lobby-group kn-lobby-panel" data-lobby-panel="play" role="tabpanel">
+          <h3 class="v2-section-title">Match Setup</h3>
+          <div id="host-controls" hidden>
+            <div class="host-options-row">
+              <label for="mode-select" class="mode-label">Mode:</label>
+              <select id="mode-select" aria-label="Game Mode">
+                <option value="rollback">Rollback</option>
+                <option value="classic">Classic</option>
+                <option value="streaming">Streaming</option>
               </select>
-              <span id="delay-effective" class="opt-hint"></span>
             </div>
-            <div class="host-options-row" id="v2-sfu-only-option" hidden>
-              <label><input type="checkbox" id="opt-sfu-only" /> Private IP (SFU-only)</label>
+            <div class="host-options-row" id="listed-row">
+              <label>
+                <input type="checkbox" id="opt-listed" /> List this room on the front page
+                <span class="opt-hint">(shows a live preview)</span>
+              </label>
             </div>
-          </details>
-          <button id="start-btn" type="button" disabled>Start Game (need 2+)</button>
+            <details class="advanced-options">
+              <summary>Advanced <span class="summary-status"></span></summary>
+              <div id="rollback-options">
+                <div class="host-options-row">
+                  <label for="opt-resync">Desync prompt:</label>
+                  <select id="opt-resync" aria-label="Desync Prompt">
+                    <option value="auto" selected>On desync (manual resync)</option>
+                    <option value="manual">Manual only (menu)</option>
+                    <option value="off">Off</option>
+                  </select>
+                </div>
+              </div>
+              <div id="rom-sharing-options" class="host-options-row">
+                <label><input type="checkbox" id="opt-rom-sharing" disabled /> Share ROM with players</label>
+              </div>
+              <p id="rom-sharing-disclaimer" class="opt-hint rom-sharing-disclaimer" hidden>
+                By sharing, you confirm you have the legal right to distribute this file. Recipients must own a legal
+                copy of this game.
+              </p>
+              <div class="host-options-row" id="early-video-option">
+                <label>
+                  <input type="checkbox" id="opt-early-video" aria-describedby="early-video-hint" />
+                  Faster rendering (experimental)
+                </label>
+                <p class="opt-hint" id="early-video-hint">Shows newer frames sooner on this device.</p>
+              </div>
+              <div class="host-options-row" id="delay-picker">
+                <label>Frame Delay:</label>
+                <label><input type="checkbox" id="delay-auto" checked /> Auto</label>
+                <select id="delay-select" aria-label="Frame Delay" disabled>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                  <option value="6">6</option>
+                  <option value="7">7</option>
+                  <option value="8">8</option>
+                  <option value="9">9</option>
+                  <option value="10">10</option>
+                  <option value="11">11</option>
+                  <option value="12">12</option>
+                </select>
+                <span id="delay-effective" class="opt-hint"></span>
+              </div>
+              <div class="host-options-row" id="v2-sfu-only-option" hidden>
+                <label><input type="checkbox" id="opt-sfu-only" /> Private IP (SFU-only)</label>
+              </div>
+            </details>
+          </div>
+          <p id="classic-mode-hint" class="opt-hint" role="status" hidden>
+            <strong>Classic</strong> brings back the original Kaillera feel. Every frame waits for all players’ inputs,
+            so there’s no rollback. Slower connections can add input delay.
+          </p>
+          <div id="player-controls" hidden>
+            <details class="advanced-options">
+              <summary>Advanced <span class="summary-status"></span></summary>
+              <p class="opt-hint" id="v2-guest-advanced-info">
+                Match mode &amp; frame delay are configured by the host; rollback prediction is configured in the
+                Settings tab.
+              </p>
+            </details>
+          </div>
+          <p id="guest-status" hidden>Waiting for players...</p>
         </div>
-        <p id="classic-mode-hint" class="opt-hint" role="status" hidden>
-          <strong>Classic</strong> brings back the original Kaillera feel. Every frame waits for all players’ inputs, so
-          there’s no rollback. Slower connections can add input delay.
-        </p>
-        <div class="card-section" id="player-controls" hidden>
-          <details class="advanced-options">
-            <summary>Advanced <span class="summary-status"></span></summary>
-            <p class="opt-hint" id="v2-guest-advanced-info">
-              Match mode &amp; frame delay are configured by the host; rollback prediction is controlled above.
-            </p>
-          </details>
-        </div>
-        <p id="guest-status" hidden>Waiting for players...</p>
-        <div class="card-section v2-lobby-group">
+        <div class="card-section v2-lobby-group kn-lobby-panel" data-lobby-panel="matches" role="tabpanel" hidden>
           <div class="v2-section-head">
             <h3 class="v2-section-title">Matches &amp; Replays</h3>
-            <span id="v2-match-history-count" class="v2-match-count">0</span>
           </div>
           <div id="v2-match-history" class="v2-match-history">
             <p id="v2-match-history-empty" class="opt-hint">No matches played in this room yet.</p>
             <ul id="v2-match-history-list" class="v2-match-history-list" hidden></ul>
           </div>
         </div>
+        <div class="card-section v2-lobby-group kn-lobby-panel" data-lobby-panel="settings" role="tabpanel" hidden>
+          <div class="kn-settings-block">
+            <h3 class="v2-section-title">Controls</h3>
+            <div id="gamepad-area">
+              <div id="gamepad-status">No controller detected</div>
+              <div id="gamepad-controls">
+                <button id="overlay-settings-btn" class="small-btn" type="button">Configure Controller</button>
+                <button id="switch2-connect-btn" class="small-btn" type="button" hidden>Connect Switch 2 Pro</button>
+              </div>
+              <div id="switch2-status" aria-live="polite" hidden></div>
+              <div id="remap-wizard" hidden>
+                <span id="remap-prompt"></span><span id="remap-progress"></span>
+                <button id="remap-back" class="small-btn" type="button" disabled>Back</button>
+                <button id="remap-skip" class="small-btn" type="button">Skip</button>
+                <button id="remap-cancel" class="small-btn" type="button">Cancel</button>
+              </div>
+            </div>
+            <div id="input-predictor-setting" hidden>
+              <label>
+                <input type="checkbox" id="opt-neural-prediction" checked aria-describedby="input-prediction-hint" />
+                Neural input prediction
+              </label>
+              <p class="opt-hint" id="input-prediction-hint">
+                Smoother online play in Smash 64 and Smash Remix Rollback by better guessing opponent inputs. Uncheck to
+                use basic prediction.
+              </p>
+            </div>
+          </div>
+          <div class="kn-settings-block">
+            <h3 class="v2-section-title">Privacy &amp; Diagnostics</h3>
+            <div class="capture-options">
+              <label><input type="checkbox" id="opt-diagnostic-images" /> Share gameplay images for diagnostics</label>
+              <p class="opt-hint">
+                Game canvas only, not your desktop. Off stops new image uploads, including live-preview frames; basic
+                diagnostics and gameplay video continue. Room listing is a separate choice.
+                <a href="/privacy" target="_blank" rel="noopener">Privacy notice</a>
+              </p>
+              <p id="diagnostic-images-status" class="opt-hint" role="status" hidden></p>
+              <button type="button" id="training-consent-setting" class="small-btn" hidden>Share match inputs…</button>
+              <p id="training-consent-status" class="opt-hint" role="status" hidden></p>
+            </div>
+          </div>
+        </div>
         <div id="engine-status" class="rom-status">Ready.</div>
-        <button id="leave-btn" type="button">Leave</button>
+        <div class="kn-lobby-actions">
+          <button id="start-btn" type="button" disabled>Start Game (need 2+)</button>
+          <button id="leave-btn" type="button">Leave</button>
+        </div>
         <div class="overlay-footer">
           <a href="https://github.com/kwilson21/kaillera-next" target="_blank" rel="noopener" class="footer-link">
             <svg class="footer-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

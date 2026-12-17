@@ -3,7 +3,9 @@ import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { NativePause } from '../../shared/roms/native-pause.ts';
 import { copyTextWithDeadline, type ClipboardTarget } from './clipboard.ts';
 import { mountContextualReset } from './contextual-reset-v2.ts';
+import { mountPlayCustomSelects } from './custom-select.ts';
 import { setShown } from './dom-visibility.ts';
+import { mountLobbyTabs } from './lobby-tabs-binder.ts';
 import type { NoticesBinderHandle } from './notices-binder.ts';
 import type { MatchRecoveryPhase } from './notices-model.ts';
 import { PLAY_IDS } from './play-ids.ts';
@@ -108,6 +110,12 @@ export function mountPlayChromeRuntime(opts: PlayChromeRuntimeOptions): PlayChro
   listen(typeof doc.addEventListener === 'function' ? doc : null, 'fullscreenchange', () => !disposed && syncFsBtn());
   if (opts.vgpRuntime) detach.push(opts.vgpRuntime.onChange((snap) => !disposed && syncFsBtn(snap)));
   syncFsBtn();
+  const lobbyTabs = mountLobbyTabs(doc);
+  const customSelects = mountPlayCustomSelects(doc);
+  detach.push(() => {
+    customSelects.dispose();
+    lobbyTabs.dispose();
+  });
   const contextualReset = mountContextualReset({
     doc,
     isActive: () =>

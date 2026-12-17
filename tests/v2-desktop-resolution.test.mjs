@@ -96,16 +96,19 @@ test(
       try {
         await desk.page.addInitScript(installBootTap);
         await desk.page.goto(`${srv.baseUrl}/play?solo=1`, { waitUntil: 'load' });
+        await desk.page.locator('.kn-lobby-tab[data-lobby-tab="settings"]').click();
         await desk.page.locator('#kn-desktop-res-select').waitFor({ state: 'visible', timeout: 10_000 });
         assert.equal(await desk.page.locator('#kn-desktop-res-select').inputValue(), '1');
 
         await desk.page.selectOption('#kn-desktop-res-select', '4');
         await desk.page.reload({ waitUntil: 'load' });
+        await desk.page.locator('.kn-lobby-tab[data-lobby-tab="settings"]').click();
         await desk.page.locator('#kn-desktop-res-select').waitFor({ state: 'visible', timeout: 10_000 });
         assert.equal(await desk.page.locator('#kn-desktop-res-select').inputValue(), '4');
 
         const deskRoom = await mkRoom(srv.baseUrl, 'ResDesk');
         await desk.page.goto(`${srv.baseUrl}/play?room=${deskRoom}&pid=p-rd&name=DeskHost`, { waitUntil: 'load' });
+        await desk.page.locator('.kn-lobby-tab[data-lobby-tab="settings"]').click();
         await desk.page.locator('#kn-desktop-res-select').waitFor({ state: 'visible', timeout: 10_000 });
         assert.equal(await desk.page.locator('#kn-desktop-res-select').inputValue(), '4');
 

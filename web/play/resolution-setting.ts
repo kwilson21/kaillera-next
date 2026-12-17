@@ -1,3 +1,4 @@
+import { enhanceCustomSelect, type CustomSelectHandle } from './custom-select.ts';
 import { PLAY_IDS } from './play-ids.ts';
 
 export type DesktopResFactor = 1 | 2 | 3 | 4;
@@ -195,12 +196,30 @@ export function mountDesktopResolutionControl<E extends ResElementLike<E>>(
   };
   select.addEventListener?.('change', onSelectChange);
 
+  let customSelect: CustomSelectHandle | null = null;
+  if (
+    typeof Document !== 'undefined' &&
+    typeof HTMLSelectElement !== 'undefined' &&
+    doc instanceof Document &&
+    select instanceof HTMLSelectElement
+  ) {
+    customSelect = enhanceCustomSelect(doc, select, {
+      subtitles: {
+        '1': 'Fastest & original N64 look',
+        '2': 'Sharp HD edges',
+        '3': 'Full 1080p+ clarity',
+        '4': 'Ultra-crisp 4K desktop',
+      },
+    });
+  }
+
   return {
     supported: true,
     getFactor: () => current,
     getEffectiveFactor: (streamingHost: boolean) =>
       effectiveResFactor({ requested: current, desktopSupported: true, streamingHost }),
     dispose() {
+      customSelect?.dispose();
       select.removeEventListener?.('change', onSelectChange);
       card.remove?.();
     },

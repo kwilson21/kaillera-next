@@ -524,18 +524,18 @@ test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask re
     rttConnected = false;
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 2);
-    assert.equal(delayEffective.textContent, 'Auto (2f)');
+    assert.equal(delayEffective.textContent, 'Auto (2)');
 
     rttConnected = true;
     rttMs = 134;
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 1);
-    assert.equal(delayEffective.textContent, 'Auto (1f)');
+    assert.equal(delayEffective.textContent, 'Auto (1)');
 
     rttMs = 267;
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 4);
-    assert.equal(delayEffective.textContent, 'Auto (4f)');
+    assert.equal(delayEffective.textContent, 'Auto (4)');
     assert.equal(predictorSetting.hidden, false);
 
     // Auto delay computes 4f on Start Game; entering playing boots worker with neural weights and replays on ready.
@@ -711,7 +711,7 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     // Unmeasured SFU RTT lands on fallback 2f; rollback subtracts 4f budget (134ms -> 1f, 200ms -> 2f).
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 2);
-    assert.equal(delayEffective.textContent, 'Auto (2f)');
+    assert.equal(delayEffective.textContent, 'Auto (2)');
     measuredRtt = 134;
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 1);
