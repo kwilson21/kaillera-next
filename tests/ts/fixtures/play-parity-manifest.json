@@ -488,6 +488,30 @@
       "tag": "button",
       "category": "architectural",
       "reason": "Export Replay (.krec) button inside #more-dropdown for shared/ D15 replay upload."
+    },
+    {
+      "id": "v2-match-history",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "Lobby match history and per-match .krec export container inside the Matches & Replays group."
+    },
+    {
+      "id": "v2-match-history-count",
+      "tag": "span",
+      "category": "architectural",
+      "reason": "Match count badge inside the Matches & Replays lobby section header."
+    },
+    {
+      "id": "v2-match-history-list",
+      "tag": "ul",
+      "category": "architectural",
+      "reason": "List of played matches with per-match .krec export actions inside #v2-match-history."
+    },
+    {
+      "id": "v2-match-history-empty",
+      "tag": "p",
+      "category": "architectural",
+      "reason": "Empty-state message shown in #v2-match-history before any match has been played."
     }
   ],
   "requiredClasses": [

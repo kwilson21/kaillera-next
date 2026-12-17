@@ -118,6 +118,12 @@ export const PLAY_IDS = {
   knAbout: 'kn-about',
   knVersion: 'kn-version',
 
+  // Lobby match history & .krec export
+  matchHistory: 'v2-match-history',
+  matchHistoryCount: 'v2-match-history-count',
+  matchHistoryList: 'v2-match-history-list',
+  matchHistoryEmpty: 'v2-match-history-empty',
+
   // ROM picker & library
   romFileInput: 'v2-rom-file-input',
   cachedRomRow: 'v2-cached-rom-row',

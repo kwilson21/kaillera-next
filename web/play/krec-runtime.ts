@@ -3,17 +3,25 @@ import type { KrecHeader, KrecLifecycle } from '../../shared/protocol/krec-schem
 import type { GameMode } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { UploadCapturePolicy } from './diagnostics-capture.ts';
-import { setShown } from './dom-visibility.ts';
 import {
   computeSha256Hex,
   encodeBoundedTrainingGz,
-  encodeSharedRmgkKrecBundle,
   fetchCoreBuildId,
   isSha256Hex,
   postSignedUpload,
   triggerKrecFileDownload,
 } from './krec-upload-helpers.ts';
 import { encodeCompressedKrec, KrecRecorder, type KrecFrameRecord, type KrecMarkerKind } from './krec-v2.ts';
+import {
+  buildKrecAttemptHeader,
+  createMatchKrecStore,
+  encodeSharedLifecycleBundle,
+  snapshotAndMaybeUploadMatchKrec,
+  syncToolbarExportButton,
+  validateSharedExportPrecondition,
+  type KrecRuntimeAttemptFields,
+  type MatchKrecStore,
+} from './match-krec-store.ts';
 import { PLAY_IDS } from './play-ids.ts';
 
 export { fetchCoreBuildId } from './krec-upload-helpers.ts';
@@ -45,6 +53,8 @@ export interface KrecRuntimeOptions {
   readonly onToast?: ((message: string, tone?: 'warn' | 'info') => void) | undefined;
   readonly nowIso?: (() => string) | undefined;
   readonly randomId?: (() => string) | undefined;
+  readonly matchKrecStore?: MatchKrecStore | undefined;
+  readonly onMatchKrecUploaded?: ((attemptId: number) => void) | undefined;
 }
 
 export interface KrecAttemptStart {
@@ -88,6 +98,8 @@ export interface KrecRuntimeHandle {
   onDesync(frame?: number): Promise<KrecUploadOutcome>;
   flushTrainingOnAttemptEnd(opts?: { readonly exit?: boolean | undefined }): Promise<KrecUploadOutcome>;
   exportSharedReplay(): Promise<KrecUploadOutcome>;
+  snapshotCurrentAttempt(opts?: { readonly keepalive?: boolean | undefined }): void;
+  getMatchKrecStore(): MatchKrecStore;
   getRecorder(): KrecRecorder | null;
   getAttemptState(): {
     readonly attemptId: number;
@@ -108,72 +120,80 @@ export interface KrecRuntimeHandle {
  */
 export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   const lifecycleAc = new AbortController();
+  const matchKrecStore = opts.matchKrecStore ?? createMatchKrecStore();
   let coreBuildIdPromise: Promise<string | null> | null = null;
+  let resolvedCoreBuildId: string | null = isSha256Hex(opts.launchCoreBuildId) ? opts.launchCoreBuildId : null;
   let disposed = false;
   let recorder: KrecRecorder | null = null;
-  let activeAttemptId = -1;
-  let activeMatchId = '';
-  let activeRomSha256 = '';
-  let activeDelay = 0;
-  let activePlayerCount = 1;
-  let activeLocalSlot = -1;
-  let activeMode: GameMode = 'rollback';
-  let coldBoot = true;
-  let recordsTruncated = false;
-  let hasMismatch = false;
-  let allPlayersConsented = false;
-  let roomWithdrawn = false;
-  let attemptAnyWithdrawn = false;
-  let cachedSessionSave: Uint8Array | null = null;
   let pendingSaveCapture: Promise<void> | null = null;
-  let lastLocalFrame = -1;
-  let diagUploaded = false;
-  let trainingUploaded = false;
-  let segmentSeq = 0;
-  let idSeq = 0;
+  let [lastLocalFrame, diagUploaded, trainingUploaded, segmentSeq, idSeq] = [-1, false, false, 0, 0];
+  let roomWithdrawn = false;
   const seenRemoteFrames = new Int32Array(SEEN_RING_SLOTS * SEEN_RING_CAP).fill(-1);
+  const st: KrecRuntimeAttemptFields = {
+    attemptId: -1,
+    matchId: '',
+    romSha256: '',
+    delay: 0,
+    playerCount: 1,
+    localSlot: -1,
+    mode: 'rollback',
+    coldBoot: true,
+    recordsTruncated: false,
+    hasMismatch: false,
+    allPlayersConsented: false,
+    attemptAnyWithdrawn: false,
+    cachedSessionSave: null,
+  };
 
   const ensureCoreBuildId = () =>
-    (coreBuildIdPromise ??= fetchCoreBuildId(opts.fetchImpl, opts.launchCoreBuildId ?? null));
+    (coreBuildIdPromise ??= fetchCoreBuildId(opts.fetchImpl, opts.launchCoreBuildId ?? null).then((id) => {
+      if (id) resolvedCoreBuildId = id;
+      return id;
+    }));
   const nextIdemKey = (prefix: string): string => {
     idSeq += 1;
     const rand = opts.randomId ? opts.randomId() : (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${idSeq}`);
     return `${prefix}-${rand}`.slice(0, 128);
   };
-  const hasActiveConsent = (): boolean => allPlayersConsented && !attemptAnyWithdrawn && !roomWithdrawn;
-  const syncExportButton = (): void => {
-    const btn = opts.doc?.getElementById(PLAY_IDS.toolbarExportKrec) ?? null;
-    if (!btn) return;
-    const eligible =
-      !disposed &&
-      recorder !== null &&
-      hasActiveConsent() &&
-      coldBoot &&
-      activeMode !== 'streaming' &&
-      !recordsTruncated &&
-      recorder.getDroppedCounts().records === 0;
-    setShown(btn, eligible);
-    btn.setAttribute('aria-disabled', String(!eligible));
-    btn.setAttribute(
-      'title',
-      eligible
-        ? 'Export full replay (.krec)'
-        : activeMode === 'streaming'
-          ? 'Replay export is unavailable for streaming matches'
-          : recordsTruncated
-            ? 'Replay export is unavailable once earliest frames roll out of memory'
-            : 'Requires all-player consent on cold boot',
-    );
+  const hasActiveConsent = (): boolean => st.allPlayersConsented && !st.attemptAnyWithdrawn && !roomWithdrawn;
+  const syncExportButton = (): void =>
+    syncToolbarExportButton(opts.doc?.getElementById(PLAY_IDS.toolbarExportKrec) ?? null, {
+      disposed,
+      hasRecorder: recorder !== null,
+      hasActiveConsent: hasActiveConsent(),
+      coldBoot: st.coldBoot,
+      activeMode: st.mode,
+      recordsTruncated: st.recordsTruncated,
+      droppedRecords: recorder?.getDroppedCounts().records ?? 0,
+    });
+  const snapshotCurrentAttempt = (snapOpts?: { readonly keepalive?: boolean | undefined }): void => {
+    if (disposed || st.attemptId <= 0) return;
+    snapshotAndMaybeUploadMatchKrec({
+      ...st,
+      store: matchKrecStore,
+      recorder,
+      localSlot: opts.getLocalSlot() ?? st.localSlot,
+      coreBuildId: resolvedCoreBuildId,
+      anyContributorWithdrawn: st.attemptAnyWithdrawn || roomWithdrawn,
+      gameName: opts.getGameName?.() ?? st.romSha256,
+      playerNames: opts.getPlayerNames?.() ?? [],
+      sessionSaveBytes: st.cachedSessionSave,
+      roomId: opts.roomId,
+      fetchImpl: opts.fetchImpl,
+      getReconnectToken: opts.getReconnectToken,
+      keepalive: snapOpts?.keepalive,
+      onUploaded: opts.onMatchKrecUploaded,
+    });
   };
   const noteRecordTruncation = (): void => {
-    if (!recordsTruncated && recorder && recorder.getDroppedCounts().records > 0) {
-      recordsTruncated = true;
+    if (!st.recordsTruncated && recorder && recorder.getDroppedCounts().records > 0) {
+      st.recordsTruncated = true;
       syncExportButton();
     }
   };
 
   const recordSeenRemote = (attemptId: number, slot: number, frame: number, input: N64Input): boolean => {
-    if (!recorder || attemptId !== activeAttemptId || frame < 0 || slot < 0 || slot > 3) return false;
+    if (!recorder || attemptId !== st.attemptId || frame < 0 || slot < 0 || slot > 3) return false;
     const idx = (slot & 3) * SEEN_RING_CAP + (frame & (SEEN_RING_CAP - 1));
     if (seenRemoteFrames[idx] === frame) return false;
     seenRemoteFrames[idx] = frame;
@@ -192,49 +212,34 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     },
   ): Promise<KrecUploadOutcome> => {
     const rec = recorder;
-    if (disposed || !rec || activeAttemptId <= 0) return failOutcome(lifecycle, 'no-active-recording');
-    const [attId, mId, romSha, delay, pCount, lSlot] = [
-      activeAttemptId,
-      activeMatchId,
-      activeRomSha256,
-      activeDelay,
-      activePlayerCount,
-      activeLocalSlot,
-    ];
-    const [cold, consented, mismatch, withdrawn, pendingSave] = [
-      coldBoot,
-      allPlayersConsented,
-      hasMismatch,
-      attemptAnyWithdrawn || roomWithdrawn,
-      pendingSaveCapture,
-    ];
+    if (disposed || !rec || st.attemptId <= 0) return failOutcome(lifecycle, 'no-active-recording');
+    const snap = { ...st, withdrawn: st.attemptAnyWithdrawn || roomWithdrawn, pendingSave: pendingSaveCapture };
     const [token, slot, seatGeneration] = [
       opts.getReconnectToken(),
-      opts.getLocalSlot() ?? lSlot,
+      opts.getLocalSlot() ?? snap.localSlot,
       opts.getSeatGeneration?.(),
     ];
     if (!token) return failOutcome(lifecycle, 'missing-reconnect-token');
     const trainingReceipt = lifecycle === 'training' ? (opts.getTrainingReceipt?.() ?? null) : null;
     if (lifecycle === 'training' && !trainingReceipt) return failOutcome('training', 'missing-training-receipt');
-    let saveBytes = cachedSessionSave;
-    const makeSnapHeader = (coreBuildId: string, saveHash: string | null): KrecHeader => ({
-      schemaVersion: 2,
-      lifecycle,
-      matchId: mId,
-      attemptId: attId,
-      coreBuildId,
-      romSha256: romSha,
-      sessionSaveHash: saveHash,
-      delay: Math.max(0, Math.min(12, delay)),
-      playerCount: Math.max(1, Math.min(4, pCount)),
-      coldBoot: cold,
-      allPlayersConsented: consented,
-      checkpointHashMode: 'combined',
-      createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
-    });
-    if (pendingSave && !optsUpload.keepalive) {
-      await pendingSave;
-      if (!saveBytes && attId === activeAttemptId) saveBytes = cachedSessionSave;
+    let saveBytes = snap.cachedSessionSave;
+    const makeSnapHeader = (coreBuildId: string, sessionSaveHash: string | null): KrecHeader =>
+      buildKrecAttemptHeader({
+        lifecycle,
+        matchId: snap.matchId,
+        attemptId: snap.attemptId,
+        coreBuildId,
+        romSha256: snap.romSha256,
+        sessionSaveHash,
+        delay: snap.delay,
+        playerCount: snap.playerCount,
+        coldBoot: snap.coldBoot,
+        allPlayersConsented: snap.allPlayersConsented,
+        createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
+      });
+    if (snap.pendingSave && !optsUpload.keepalive) {
+      await snap.pendingSave;
+      if (!saveBytes && snap.attemptId === st.attemptId) saveBytes = st.cachedSessionSave;
     }
     const coreBuildId = await ensureCoreBuildId();
     if (!coreBuildId) return failOutcome(lifecycle, 'missing-core-build-id');
@@ -258,10 +263,12 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
           receiverSlot: training ? validSlot : undefined,
           segment: training ? optsUpload.segment : undefined,
           trainingReceipt: training ? (trainingReceipt ?? undefined) : undefined,
-          idempotencyKey: nextIdemKey(`${artifactKind === 'session-save' ? 'save' : 'krec'}-${lifecycle}-${mId}`),
+          idempotencyKey: nextIdemKey(
+            `${artifactKind === 'session-save' ? 'save' : 'krec'}-${lifecycle}-${snap.matchId}`,
+          ),
           maxBytes: Math.max(1, bytes.byteLength),
-          hasMismatch: mismatch,
-          anyContributorWithdrawn: withdrawn,
+          hasMismatch: snap.hasMismatch,
+          anyContributorWithdrawn: snap.withdrawn,
           artifactKind,
           header: hdr,
         },
@@ -287,18 +294,18 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     try {
       if (lifecycle === 'shared') {
         const recs = optsUpload.sharedRecords;
-        if (!recs && (recordsTruncated || rec.getDroppedCounts().records > 0)) {
+        if (!recs && (st.recordsTruncated || rec.getDroppedCounts().records > 0)) {
           return failOutcome('shared', 'recording-truncated');
         }
-        const sharedBundle = encodeSharedRmgkKrecBundle({
-          appName: 'Kaillera-Next v2',
-          gameName: opts.getGameName?.() || romSha,
-          playerNumber: validSlot !== undefined ? validSlot + 1 : 1,
-          numPlayers: pCount,
+        const sharedBundle = encodeSharedLifecycleBundle({
+          ...snap,
+          gameName: opts.getGameName?.() || snap.romSha256,
+          validSlot,
           playerNames: opts.getPlayerNames?.(),
           records: recs ?? rec.getRecords(),
           sessionSaveBytes: saveBytes,
-          metadata: { matchId: mId, attemptId: attId, romSha256: romSha, coreBuildId, delay, sessionSaveHash },
+          coreBuildId,
+          sessionSaveHash,
         });
         sharedRawKrec = sharedBundle.raw;
         krecGz = sharedBundle.gz;
@@ -310,7 +317,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     }
 
     const krecRes = await postPart('krec', krecGz, header, lifecycle === 'training');
-    if (krecRes.ok && sharedRawKrec) triggerKrecFileDownload(opts.doc, mId, sharedRawKrec);
+    if (krecRes.ok && sharedRawKrec) triggerKrecFileDownload(opts.doc, snap.matchId, sharedRawKrec);
     return { uploaded: krecRes.ok, lifecycle, objectKey: krecRes.objectKey, sessionSaveKey, reason: krecRes.reason };
   };
 
@@ -320,30 +327,20 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   syncExportButton();
 
   async function exportSharedReplay(): Promise<KrecUploadOutcome> {
-    if (!hasActiveConsent()) {
-      opts.onToast?.('Replay export requires all-player active consent.', 'warn');
-      return failOutcome('shared', 'consent-withdrawn-or-missing');
-    }
-    if (!coldBoot) {
-      opts.onToast?.('Replay export requires a cold-boot match.', 'warn');
-      return failOutcome('shared', 'cold-boot-required');
-    }
-    if (activeMode === 'streaming') {
-      opts.onToast?.('Replay export is unavailable for streaming matches.', 'warn');
-      return failOutcome('shared', 'streaming-unsupported');
-    }
-    if (!recorder || recordsTruncated || recorder.getDroppedCounts().records > 0) {
-      opts.onToast?.('Replay recording exceeded the in-memory ring and cannot export from boot.', 'warn');
-      return failOutcome('shared', 'recording-truncated');
-    }
-    const sharedRecords = recorder.getRecords();
-    if (recorder.getDroppedCounts().records > 0) {
-      noteRecordTruncation();
-      opts.onToast?.('Replay recording exceeded the in-memory ring and cannot export from boot.', 'warn');
-      return failOutcome('shared', 'recording-truncated');
+    const check = validateSharedExportPrecondition({
+      recorder,
+      hasActiveConsent: hasActiveConsent(),
+      coldBoot: st.coldBoot,
+      activeMode: st.mode,
+      recordsTruncated: st.recordsTruncated,
+    });
+    if (!check.ok) {
+      if (check.truncatedNow) noteRecordTruncation();
+      opts.onToast?.(check.message, 'warn');
+      return failOutcome('shared', check.reason);
     }
     const res = await uploadLifecycleBundle('shared', {
-      sharedRecords,
+      sharedRecords: check.records,
       abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
     });
     opts.onToast?.(
@@ -356,51 +353,55 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   return {
     startAttempt(info) {
       if (disposed || !isSha256Hex(info.romSha256) || info.attemptId <= 0) return;
-      [activeAttemptId, activeMatchId, activeRomSha256] = [info.attemptId, info.matchId, info.romSha256];
-      [activeDelay, activePlayerCount, activeLocalSlot] = [info.delay, info.playerCount, info.localSlot];
-      activeMode = info.mode ?? 'rollback';
-      [coldBoot, recordsTruncated, hasMismatch, attemptAnyWithdrawn] = [
-        info.coldBoot ?? true,
-        false,
-        false,
-        roomWithdrawn,
-      ];
-      [cachedSessionSave, pendingSaveCapture, lastLocalFrame] = [null, null, -1];
-      [diagUploaded, trainingUploaded, segmentSeq] = [false, false, 0];
-      seenRemoteFrames.fill(-1);
-      recorder = new KrecRecorder({
-        schemaVersion: 2,
-        lifecycle: 'diagnostics',
-        matchId: info.matchId,
+      Object.assign(st, {
         attemptId: info.attemptId,
-        coreBuildId: isSha256Hex(opts.launchCoreBuildId) ? opts.launchCoreBuildId : ZERO_SHA256,
+        matchId: info.matchId,
         romSha256: info.romSha256,
-        sessionSaveHash: null,
-        delay: Math.max(0, Math.min(12, info.delay)),
-        playerCount: Math.max(1, Math.min(4, info.playerCount)),
-        coldBoot,
-        allPlayersConsented,
-        checkpointHashMode: 'combined',
-        createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
+        delay: info.delay,
+        playerCount: info.playerCount,
+        localSlot: info.localSlot,
+        mode: info.mode ?? 'rollback',
+        coldBoot: info.coldBoot ?? true,
+        recordsTruncated: false,
+        hasMismatch: false,
+        attemptAnyWithdrawn: roomWithdrawn,
+        cachedSessionSave: null,
       });
+      [pendingSaveCapture, lastLocalFrame, diagUploaded, trainingUploaded, segmentSeq] = [null, -1, false, false, 0];
+      seenRemoteFrames.fill(-1);
+      recorder = new KrecRecorder(
+        buildKrecAttemptHeader({
+          lifecycle: 'diagnostics',
+          matchId: info.matchId,
+          attemptId: info.attemptId,
+          coreBuildId: isSha256Hex(opts.launchCoreBuildId) ? opts.launchCoreBuildId : ZERO_SHA256,
+          romSha256: info.romSha256,
+          sessionSaveHash: null,
+          delay: info.delay,
+          playerCount: info.playerCount,
+          coldBoot: st.coldBoot,
+          allPlayersConsented: st.allPlayersConsented,
+          createdAtIso: opts.nowIso ? opts.nowIso() : new Date().toISOString(),
+        }),
+      );
       syncExportButton();
     },
-    markWarmBoot: () => void [(coldBoot = false), syncExportButton()],
+    markWarmBoot: () => void [(st.coldBoot = false), syncExportButton()],
     noteRoomConsent(state) {
-      allPlayersConsented = state.allPlayersConsented;
+      st.allPlayersConsented = state.allPlayersConsented;
       roomWithdrawn = state.anyContributorWithdrawn;
-      if (state.anyContributorWithdrawn && activeAttemptId > 0) attemptAnyWithdrawn = true;
+      if (state.anyContributorWithdrawn && st.attemptId > 0) st.attemptAnyWithdrawn = true;
       syncExportButton();
     },
     async captureSessionSave(readSessionSave) {
       if (disposed || typeof readSessionSave !== 'function') return;
-      const attemptAtStart = activeAttemptId;
+      const attemptAtStart = st.attemptId;
       const run = Promise.resolve()
         .then(() => readSessionSave())
         .then(
           (bytes) => {
-            if (!disposed && attemptAtStart === activeAttemptId && bytes && bytes.byteLength > 0) {
-              cachedSessionSave = new Uint8Array(bytes);
+            if (!disposed && attemptAtStart === st.attemptId && bytes && bytes.byteLength > 0) {
+              st.cachedSessionSave = new Uint8Array(bytes);
             }
           },
           () => {},
@@ -412,7 +413,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       await run;
     },
     onLocalInput(attemptId, slot, startFrame, frames) {
-      if (!recorder || attemptId !== activeAttemptId) return;
+      if (!recorder || attemptId !== st.attemptId) return;
       for (let i = frames.length - 1; i >= 0; i -= 1) {
         const frame = startFrame - i;
         const inp = frames[i];
@@ -437,11 +438,11 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       recordSeenRemote(attemptId, slot, frame, input);
     },
     onConfirmedHash: (attemptId, frame, hash) => {
-      if (recorder && attemptId === activeAttemptId && frame >= 0) recorder.recordCheckpoint(frame, hash >>> 0, 0);
+      if (recorder && attemptId === st.attemptId && frame >= 0) recorder.recordCheckpoint(frame, hash >>> 0, 0);
     },
     onMarker: (kind, frame, detail) => recorder?.recordMarker(kind, frame, detail),
     async onDesync() {
-      hasMismatch = true;
+      st.hasMismatch = true;
       if (diagUploaded) return failOutcome('diagnostics', 'already-uploaded');
       if (opts.capturePolicy && !opts.capturePolicy.allowed()) return failOutcome('diagnostics', 'capture-opted-out');
       diagUploaded = true;
@@ -472,23 +473,26 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       return res;
     },
     exportSharedReplay,
+    snapshotCurrentAttempt,
+    getMatchKrecStore: () => matchKrecStore,
     getRecorder: () => recorder,
     getAttemptState: () => ({
-      attemptId: activeAttemptId,
-      coldBoot,
-      allPlayersConsented,
-      anyContributorWithdrawn: attemptAnyWithdrawn || roomWithdrawn,
-      hasMismatch,
-      hasSessionSave: cachedSessionSave !== null && cachedSessionSave.byteLength > 0,
+      attemptId: st.attemptId,
+      coldBoot: st.coldBoot,
+      allPlayersConsented: st.allPlayersConsented,
+      anyContributorWithdrawn: st.attemptAnyWithdrawn || roomWithdrawn,
+      hasMismatch: st.hasMismatch,
+      hasSessionSave: st.cachedSessionSave !== null && st.cachedSessionSave.byteLength > 0,
     }),
     dispose() {
       if (disposed) return;
+      snapshotCurrentAttempt({ keepalive: true });
       disposed = true;
       lifecycleAc.abort();
       if (exportBtn && typeof exportBtn.removeEventListener === 'function')
         exportBtn.removeEventListener('click', onExportClick);
       recorder = null;
-      cachedSessionSave = null;
+      st.cachedSessionSave = null;
       syncExportButton();
     },
   };
