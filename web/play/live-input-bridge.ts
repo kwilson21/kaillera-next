@@ -127,15 +127,14 @@ export function createLiveInputBridge(opts: LiveInputBridgeOptions): LiveInputBr
       if (pkt.frames[0]) session.routeStreamingInput(pkt.attemptId, pkt.slot, pkt.frames[0]);
       return;
     }
-    for (let i = 0; i < pkt.frames.length; i += 1) {
-      const frame = pkt.startFrame - i;
-      const input = pkt.frames[i];
-      if (frame >= 0 && input) {
-        onRemoteInput?.(pkt.attemptId, pkt.slot, frame, input);
-        session.routeRemoteInput(pkt.attemptId, pkt.slot, frame, input);
+    if (onRemoteInput) {
+      for (let i = 0; i < pkt.frames.length; i += 1) {
+        const frame = pkt.startFrame - i;
+        const input = pkt.frames[i];
+        if (frame >= 0 && input) onRemoteInput(pkt.attemptId, pkt.slot, frame, input);
       }
     }
-    session.routeRemoteAck(pkt.attemptId, pkt.slot, pkt.ackFrame);
+    session.routeRemoteInputBatch(pkt.attemptId, pkt.slot, pkt.startFrame, pkt.frames, pkt.ackFrame, pkt.resyncGen);
   });
 
   return {

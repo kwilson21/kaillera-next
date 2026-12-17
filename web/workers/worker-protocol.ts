@@ -47,6 +47,15 @@ export type WasmWorkerInMessage =
       readonly input: N64Input;
     }
   | {
+      readonly kind: 'remote-input-batch';
+      readonly generation: number;
+      readonly slot: number;
+      readonly startFrame: number;
+      readonly frames: readonly N64Input[];
+      readonly ackFrame?: number | undefined;
+      readonly resyncGen?: number | undefined;
+    }
+  | {
       readonly kind: 'streaming-input';
       readonly generation: number;
       readonly slot: number;

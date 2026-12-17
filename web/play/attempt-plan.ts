@@ -1,6 +1,7 @@
 import { MAX_DELAY, MAX_PLAYERS, MIN_DELAY } from '../../shared/constants.ts';
 import type { GameMode, RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { AttemptMode } from '../workers/worker-protocol.ts';
+import { DEFAULT_AUTO_DELAY_FRAMES } from './auto-delay.ts';
 
 /** Bit `slot` set for every seat that participates in the attempt: occupied and not sealed. */
 export function seatMaskOf(view: RoomView): number {
@@ -41,11 +42,14 @@ export function engineModeFor(mode: GameMode): AttemptMode {
   return mode === 'lockstep' ? 'lockstep' : 'rollback';
 }
 
-/** Fixed delay for a start-attempt request: solo is 0, otherwise the user's choice clamped to [MIN, MAX] (Auto = 2). */
+/** Fixed delay for a start-attempt request: solo is 0, otherwise the user's choice clamped to [MIN, MAX] (Auto = 1). */
 export function delayForStart(connectedPlayers: number, selectValue: string | undefined): number {
   if (connectedPlayers <= 1) return 0;
-  const parsed = selectValue === undefined || selectValue === 'auto' ? 2 : Number(selectValue);
-  return Math.max(MIN_DELAY, Math.min(MAX_DELAY, Number.isFinite(parsed) ? Math.trunc(parsed) : 2));
+  const parsed = selectValue === undefined || selectValue === 'auto' ? DEFAULT_AUTO_DELAY_FRAMES : Number(selectValue);
+  return Math.max(
+    MIN_DELAY,
+    Math.min(MAX_DELAY, Number.isFinite(parsed) ? Math.trunc(parsed) : DEFAULT_AUTO_DELAY_FRAMES),
+  );
 }
 
 /**

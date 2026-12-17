@@ -53,7 +53,8 @@ function makeRoomView(connectedSlots: readonly number[]): RoomView {
   };
 }
 
-test('computeAutoDelayFrames returns 0 for solo, 2f fallback when unmeasured, and RTT-scaled frames when measured', () => {
+test('computeAutoDelayFrames returns 0 for solo, 1f fallback when unmeasured, and RTT-scaled frames when measured', () => {
+  assert.equal(DEFAULT_AUTO_DELAY_FRAMES, 1);
   assert.equal(computeAutoDelayFrames(null, 0), 0);
   assert.equal(
     computeAutoDelayFrames(makeRoomView([0]), 0, () => 80),

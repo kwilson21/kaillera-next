@@ -1,10 +1,10 @@
 import { MAX_DELAY, MIN_DELAY } from '../../shared/constants.ts';
 import type { GameMode } from '../../shared/protocol/room-schemas.ts';
 import { z } from '../../shared/zod-jitless.ts';
-import { formatEffectiveDelayText } from './auto-delay.ts';
+import { DEFAULT_AUTO_DELAY_FRAMES, formatEffectiveDelayText } from './auto-delay.ts';
 
 export const HOST_SETTINGS_STORAGE_KEY = 'kn-v2:host-settings';
-export const DEFAULT_HOST_DELAY_FRAMES = 2;
+export const DEFAULT_HOST_DELAY_FRAMES = DEFAULT_AUTO_DELAY_FRAMES;
 
 export type HostMode = 'rollback' | 'classic' | 'streaming';
 export type HostResyncMode = 'auto' | 'manual' | 'off';
@@ -32,8 +32,6 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = Object.freeze({
   mode: 'rollback',
   listed: false,
   resync: 'auto',
-  // Baked in by default: Chromium WebGL2 bench measured -17.38ms p50 / -18.57ms p99 presentation
-  // latency with 0 RDRAM/CPU/pixel parity diffs across 1,133 G5 rollbacks.
   earlyVideo: true,
   delayAuto: true,
   delayFrames: DEFAULT_HOST_DELAY_FRAMES,
@@ -53,7 +51,7 @@ export interface HostControlsView {
   readonly effectiveDelayText: string;
 }
 
-/** Clamps a numeric/string frame delay to an integer in `MIN_DELAY..MAX_DELAY` (`1..12`), defaulting to `2`. */
+/** Clamps a numeric/string frame delay to an integer in `MIN_DELAY..MAX_DELAY` (`1..12`), defaulting to `1`. */
 export function clampHostDelayFrames(value: RawDelayValue): number {
   if (typeof value !== 'number' && typeof value !== 'string') return DEFAULT_HOST_DELAY_FRAMES;
   const parsed = typeof value === 'number' ? value : Number(value);

@@ -13,11 +13,11 @@ import {
   builtInProfile,
   createSafeGamepadStorage,
   decodeGamepadProfileJson,
-  DEFAULT_DEADZONE,
   type GamepadStorageLike,
   type PadProfile,
   type ResolvedProfile,
 } from './gamepad-profile.ts';
+import { createGamepadSettingsCache } from './gamepad-settings-cache.ts';
 import type { InputSabWriter } from './input-sab.ts';
 
 export { createSafeGamepadStorage, type GamepadStorageLike } from './gamepad-profile.ts';
@@ -106,8 +106,6 @@ interface DetectedEntry {
   profile: ResolvedProfile;
 }
 
-const DEFAULT_RANGE = 66;
-const RANGE_CACHE_MS = 1000;
 const CENTER_MAX = 0.15;
 const CENTER_STEADY = 0.02;
 
@@ -162,46 +160,8 @@ export function publishGamepadToSab(
 }
 
 export function createGamepadManager(env: GamepadEnv = createBrowserGamepadEnv()): GamepadManager {
-  const getSetting = (
-    key: string,
-    parse: (stored: string) => number,
-    validate: (value: number) => boolean,
-    fallback: number,
-  ): number => {
-    try {
-      const hash = env.getRomHash();
-      if (hash) {
-        const gv = parse(env.storage.getItem(`kn-gamepad:${hash}:${key}`) ?? '');
-        if (validate(gv)) return gv;
-      }
-      const v = parse(env.storage.getItem(key) ?? '');
-      if (validate(v)) return v;
-    } catch {
-      /* storage error reads as nothing stored */
-    }
-    return fallback;
-  };
-
-  let cachedRange: number | null = null;
-  let cachedRangeTime = 0;
-
-  const getRange = (): number => {
-    const now = env.now();
-    if (cachedRange !== null && now - cachedRangeTime < RANGE_CACHE_MS) return cachedRange;
-    const range = getSetting(
-      'kn-analog-range',
-      (s) => parseInt(s, 10),
-      (v) => v >= 0 && v <= 100,
-      DEFAULT_RANGE,
-    );
-    cachedRange = range;
-    cachedRangeTime = now;
-    return range;
-  };
-
-  const getDeadzone = (key: string): number => getSetting(key, parseFloat, (v) => v >= 0 && v <= 1, DEFAULT_DEADZONE);
-  const getSensitivity = (): number =>
-    getSetting('kn-analog-sensitivity', parseFloat, (v) => v >= 0.5 && v <= 2.0, 1.0);
+  const settingsCache = createGamepadSettingsCache(env);
+  const { getRange, getDeadzone, getSensitivity } = settingsCache;
   const scaleAnalog = (value: number, dz: number): number =>
     Math.abs(value) < dz ? 0 : analogScale(value, dz, getRange(), getSensitivity());
   const snapDigital = (value: number, dz: number): number =>
@@ -473,8 +433,7 @@ export function createGamepadManager(env: GamepadEnv = createBrowserGamepadEnv()
     setSetting(key: string, value: number | string, scope?: 'game' | 'global'): void {
       const hash = scope === 'game' ? env.getRomHash() : null;
       env.storage.setItem(hash ? `kn-gamepad:${hash}:${key}` : key, String(value));
-      cachedRange = null;
-      cachedRangeTime = 0;
+      settingsCache.clearCache();
     },
   };
 }

@@ -6,6 +6,7 @@ import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-clien
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
 import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import { setShown } from './dom-visibility.ts';
+import { DEFAULT_AUTO_DELAY_FRAMES } from './auto-delay.ts';
 import { mountGamepadUiBinder } from './gamepad-ui-binder.ts';
 import * as hostReturn from './host-return-runtime.ts';
 import * as hostRom from './host-rom-info.ts';
@@ -391,7 +392,7 @@ export async function mountPlayV2Dom(
     hasOwnRom: () => liveEmulator?.hasRom() ?? false,
   });
   const unsubUiBanners = hostReturn.subscribeUiBanners(viewModel, () => shellBinder);
-  const getDelay = () => liveEmulator?.getAutoDelayFrames?.() ?? 2;
+  const getDelay = () => liveEmulator?.getAutoDelayFrames?.() ?? DEFAULT_AUTO_DELAY_FRAMES;
   hostSettingsBinder = hostReturn.bindSettings(doc, opts.storage, shellBinder, getDelay, () => wsClientRef);
   const siteRest = { fetchImpl: opts.fetchImpl, localPid: activePid, getLatestView: () => controller.getLatestView() };
   playSiteChrome = s3b.mountPlaySiteChrome({ ...shared, ...siteRest });

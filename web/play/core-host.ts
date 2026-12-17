@@ -168,6 +168,24 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     this.postIfActive({ kind: 'remote-input', generation: this.generation, slot, frame, input });
   }
 
+  postRemoteInputBatch(
+    slot: number,
+    startFrame: number,
+    frames: readonly N64Input[],
+    ackFrame?: number,
+    resyncGen?: number,
+  ): void {
+    this.postIfActive({
+      kind: 'remote-input-batch',
+      generation: this.generation,
+      slot,
+      startFrame,
+      frames,
+      ackFrame,
+      resyncGen,
+    });
+  }
+
   postStreamingInput(slot: number, input: N64Input): void {
     this.postIfActive({ kind: 'streaming-input', generation: this.generation, slot, input });
   }
@@ -330,11 +348,11 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   pause(): void {
-    if (this.worker && this.accepting) this.worker.postMessage({ kind: 'pause', generation: this.generation });
+    this.postIfActive({ kind: 'pause', generation: this.generation });
   }
 
   resume(): void {
-    if (this.worker && this.accepting) this.worker.postMessage({ kind: 'resume', generation: this.generation });
+    this.postIfActive({ kind: 'resume', generation: this.generation });
   }
 
   /** `stop` -> await `stopped` (or wall-clock timeout) -> `terminate()` -> drop references. */
@@ -462,21 +480,15 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
   }
 
   private replaceCanvas(width = this.canvas.width || 640, height = this.canvas.height || 480): C {
-    const { doc, stage } = this.opts;
-    const prev = this.canvas;
-    const next = doc.createElement('canvas');
+    const [prev, next] = [this.canvas, this.opts.doc.createElement('canvas')];
     if (prev.id) next.id = prev.id;
-    next.className = prev.className;
-    next.width = width;
-    next.height = height;
-    next.tabIndex = prev.tabIndex;
+    [next.className, next.width, next.height, next.tabIndex] = [prev.className, width, height, prev.tabIndex];
     for (const name of prev.getAttributeNames()) {
-      if (!name.startsWith('aria-')) continue;
-      const value = prev.getAttribute(name);
+      const value = name.startsWith('aria-') ? prev.getAttribute(name) : null;
       if (value !== null) next.setAttribute(name, value);
     }
-    if (stage.contains(prev)) stage.replaceChild(next, prev);
-    else stage.appendChild(next);
+    if (this.opts.stage.contains(prev)) this.opts.stage.replaceChild(next, prev);
+    else this.opts.stage.appendChild(next);
     return next;
   }
 }

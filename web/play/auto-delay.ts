@@ -1,14 +1,16 @@
 import { MAX_DELAY, MIN_DELAY, SOLO_DELAY } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 
-export const DEFAULT_AUTO_DELAY_FRAMES = 2;
+// Cold-start fallback matches measured rollback delay (1f up to ~150 ms RTT) so
+// unmeasured attempts keep 16.66 ms headroom inside the 33.3 ms latency budget.
+export const DEFAULT_AUTO_DELAY_FRAMES = 1;
 export const RB_ROLLBACK_BUDGET_FRAMES = 4;
 const AUTO_DELAY_FRAME_MS = 16.67;
 
 /**
  * Computes optimal fixed delay from live peer RTTs:
  * - Solo (<= 1 connected player): 0 (`SOLO_DELAY`)
- * - Unknown / unmeasured RTT across active remotes: fallback `2`
+ * - Unknown / unmeasured RTT across active remotes: fallback `1` (`DEFAULT_AUTO_DELAY_FRAMES`)
  * - Otherwise: `clamp(round(maxPeerRttMs / (2 * 16.67)) - budget, MIN_DELAY, MAX_DELAY)`
  *   where rollback absorbs `RB_ROLLBACK_BUDGET_FRAMES` (4f) and lockstep uses `0`.
  */

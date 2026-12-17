@@ -152,8 +152,8 @@ export function bindLiveInputControls(
     const el = target.querySelector?.(DIALOG_OPEN_SELECTOR) ?? null;
     return el !== null && isDialogElementShown(el);
   };
-  const isSuppressed = (evTarget: EventTarget | null): boolean =>
-    remapPaused || isTypingTarget(evTarget) || isDialogOpen();
+  const isSuppressed = (evTarget: EventTarget | null, dialogOpen?: boolean): boolean =>
+    remapPaused || isTypingTarget(evTarget) || (dialogOpen ?? isDialogOpen());
 
   const resolveToken = (ev: KeyboardEvent): string | null => {
     if (ev.code && isMappedGameCode(ev.code, activeKeyMap)) return ev.code;
@@ -162,7 +162,7 @@ export function bindLiveInputControls(
     return null;
   };
 
-  const computeAndPublish = (): void => {
+  const computeAndPublish = (dialogOpen?: boolean): void => {
     const focused =
       typeof opts.hasFocus === 'function'
         ? opts.hasFocus()
@@ -172,7 +172,7 @@ export function bindLiveInputControls(
     const kb = tracker.handleFocusState({
       focused,
       visible: !target.hidden,
-      suppressed: isSuppressed(target.activeElement ?? null),
+      suppressed: isSuppressed(target.activeElement ?? null, dialogOpen),
     });
 
     let buttons = remapPaused ? 0 : touchButtons | pulsedButtons | (resetComboHeld ? RESET_COMBO_MASK : 0) | kb.buttons;
@@ -221,12 +221,13 @@ export function bindLiveInputControls(
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
-    if (isSuppressed(ev.target)) return;
+    const dialogOpen = isDialogOpen();
+    if (isSuppressed(ev.target, dialogOpen)) return;
     const token = resolveToken(ev);
     if (!token) return;
     ev.preventDefault();
     tracker.keyDown(token);
-    computeAndPublish();
+    computeAndPublish(dialogOpen);
   };
 
   const onKeyUp = (ev: KeyboardEvent): void => {

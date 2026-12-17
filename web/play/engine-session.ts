@@ -17,6 +17,16 @@ export type { EngineBootInfo, EngineHostPort, EngineSessionOptions };
 const MAX_PENDING_REMOTE_INPUTS = 8192;
 const FALLBACK_SAMPLE_RATE = 48000;
 
+interface BatchCapableHost extends EngineHostPort {
+  postRemoteInputBatch?(
+    slot: number,
+    startFrame: number,
+    frames: readonly N64Input[],
+    ackFrame?: number,
+    resyncGen?: number,
+  ): void;
+}
+
 /**
  * Decides when the emulator boots or stops. One booted engine serves exactly one attempt: a new attemptId
  * with a ROM loaded boots a FRESH Worker + canvas (never a reconfigure), and a room view that is no longer
@@ -120,6 +130,52 @@ export class EngineSession {
       return;
     }
     this.opts.host.postRemoteInput(slot, frame, input);
+  }
+
+  /**
+   * Forwards an entire received packet to the Worker in a single `postMessage` when supported,
+   * preserving future-attempt buffering, boot-in-flight queuing, and legacy test-double fallback.
+   */
+  routeRemoteInputBatch(
+    attemptId: number,
+    slot: number,
+    startFrame: number,
+    frames: readonly N64Input[],
+    ackFrame?: number,
+    resyncGen?: number,
+  ): void {
+    if (this.disposed) return;
+    if (attemptId !== this.engineAttemptId) {
+      if (attemptId > 0 && attemptId > Math.max(this.engineAttemptId ?? -1, this.highestBooted)) {
+        for (let i = frames.length - 1; i >= 0; i -= 1) {
+          const frame = startFrame - i;
+          const input = frames[i];
+          if (frame >= 0 && input) this.future.add(attemptId, slot, frame, input);
+        }
+      }
+      return;
+    }
+    if (this.bootInFlight) {
+      for (let i = frames.length - 1; i >= 0; i -= 1) {
+        const frame = startFrame - i;
+        const input = frames[i];
+        if (frame >= 0 && input && this.pending.length < MAX_PENDING_REMOTE_INPUTS) {
+          this.pending.push({ slot, frame, input });
+        }
+      }
+      return;
+    }
+    const batchHost: BatchCapableHost = this.opts.host;
+    if (batchHost.postRemoteInputBatch) {
+      batchHost.postRemoteInputBatch(slot, startFrame, frames, ackFrame, resyncGen);
+      return;
+    }
+    for (let i = frames.length - 1; i >= 0; i -= 1) {
+      const frame = startFrame - i;
+      const input = frames[i];
+      if (frame >= 0 && input) this.opts.host.postRemoteInput(slot, frame, input);
+    }
+    if (ackFrame !== undefined) this.opts.host.postRemoteAck(slot, ackFrame);
   }
 
   isStreamingHost(): boolean {
