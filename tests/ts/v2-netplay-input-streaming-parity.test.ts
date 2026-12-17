@@ -151,7 +151,7 @@ test('controls capture-phase keyboard listeners and non-owning gamepadManager li
   assert.equal(unlistenCount, 1);
 });
 
-test('VGP view refreshes button geometry cache on touchstart (onBeginBatch)', () => {
+test('VGP view populates button geometry cache on touchstart, reuses across taps, and invalidates on fullscreenchange', () => {
   interface FakeDomNode extends EventTarget {
     id: string;
     className: string;
@@ -280,8 +280,14 @@ test('VGP view refreshes button geometry cache on touchstart (onBeginBatch)', ()
     preventDefault: () => {},
   });
   view.root.dispatchEvent(touchEv);
-  assert.ok(rectReads > 0, 'touchstart should trigger button geometry cache refresh via onBeginBatch');
+  assert.ok(rectReads > 0, 'initial touchstart populates button geometry cache');
   assert.equal(lastButtons & N64_BTN_Z || lastButtons > 0, true);
+  rectReads = 0;
+  view.root.dispatchEvent(touchEv);
+  assert.equal(rectReads, 0, 'repeated touchstart reuses cached button geometry');
+  doc.dispatchEvent(new Event('fullscreenchange'));
+  view.root.dispatchEvent(touchEv);
+  assert.ok(rectReads > 0, 'fullscreenchange invalidates button geometry cache');
   view.dispose();
 });
 

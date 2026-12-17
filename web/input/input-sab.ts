@@ -62,6 +62,8 @@ export class InputSabWriter {
   publish(input: N64Input): void {
     if (!this.view) return;
     const prevHeld = Atomics.load(this.view, WORD_HELD_BUTTONS) & 0xffff;
+    const prevCx = Atomics.load(this.view, WORD_CX);
+    const prevCy = Atomics.load(this.view, WORD_CY);
     const nextHeld = input.buttons & 0xffff;
     const newlyPressed = nextHeld & ~prevHeld;
     const lx = clampAxis(input.lx);
@@ -76,27 +78,32 @@ export class InputSabWriter {
     Atomics.store(this.view, WORD_LY, ly);
     Atomics.store(this.view, WORD_CX, cx);
     Atomics.store(this.view, WORD_CY, cy);
-    Atomics.store(this.view, WORD_SEQLOCK, seq + 2); // even: write complete
 
     if (newlyPressed !== 0) {
       Atomics.or(this.view, WORD_LATCHED_MASK, newlyPressed);
     }
 
     if (cx !== 0 || cy !== 0) {
-      for (;;) {
-        const prev = Atomics.load(this.view, WORD_LATCHED_C);
-        let next = prev;
-        if (cx !== 0) {
-          next = (next & ~LATCH_CX_MASK) | (cx & 0xff) | LATCH_HAS_CX;
-        }
-        if (cy !== 0) {
-          next = (next & ~LATCH_CY_MASK) | ((cy & 0xff) << 8) | LATCH_HAS_CY;
-        }
-        if (next === prev || Atomics.compareExchange(this.view, WORD_LATCHED_C, prev, next) === prev) {
-          break;
+      const latchCx = cx !== 0 && cx !== prevCx;
+      const latchCy = cy !== 0 && cy !== prevCy;
+      if (latchCx || latchCy) {
+        for (;;) {
+          const prev = Atomics.load(this.view, WORD_LATCHED_C);
+          let next = prev;
+          if (latchCx) {
+            next = (next & ~LATCH_CX_MASK) | (cx & 0xff) | LATCH_HAS_CX;
+          }
+          if (latchCy) {
+            next = (next & ~LATCH_CY_MASK) | ((cy & 0xff) << 8) | LATCH_HAS_CY;
+          }
+          if (next === prev || Atomics.compareExchange(this.view, WORD_LATCHED_C, prev, next) === prev) {
+            break;
+          }
         }
       }
     }
+
+    Atomics.store(this.view, WORD_SEQLOCK, seq + 2); // even: write complete
   }
 
   /** Clear held & latched state immediately on window blur or attempt change (D12). */

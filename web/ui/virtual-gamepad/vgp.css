@@ -58,6 +58,7 @@
 
 #virtual-gamepad * {
   pointer-events: auto;
+  touch-action: none;
 }
 
 .vgp-group[data-vgp-dx],

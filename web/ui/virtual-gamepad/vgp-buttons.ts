@@ -7,6 +7,9 @@
  * C-buttons map to right-stick axes `cx`/`cy` in `[-83, 83]` matching `N64_MAX` / `STICK_RANGE`.
  */
 
+import type { N64Input } from '../../../shared/protocol/wire-codec.ts';
+import type { InputSabWriter } from '../../input/input-sab.ts';
+
 export const N64_BTN_A = 1 << 0;
 export const N64_BTN_B = 1 << 1;
 export const N64_BTN_START = 1 << 3;
@@ -376,4 +379,80 @@ export function computeButtonsAndCStick(pressedIndices: ReadonlySet<number>): Vg
   const cx = cxPos === cxNeg ? 0 : cxPos ? VGP_C_AXIS_MAX : -VGP_C_AXIS_MAX;
   const cy = cyPos === cyNeg ? 0 : cyPos ? VGP_C_AXIS_MAX : -VGP_C_AXIS_MAX;
   return { buttons: buttons & 0xffff, cx, cy };
+}
+
+export interface VgpInputSink {
+  setTouchButton(mask: number, pressed: boolean): void;
+  setTouchStick(lx: number, ly: number): void;
+  setTouchCStick?(cx: number, cy: number): void;
+  setTouchButtons?(buttons: number, cx: number, cy: number): void;
+  clearLatches?(): void;
+}
+
+function createPublishedSink(publish: (input: N64Input) => void, onClear?: () => void): VgpInputSink {
+  const cur = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  const emit = (): void => publish({ ...cur });
+  return {
+    setTouchButton(mask: number, pressed: boolean): void {
+      const next = pressed ? cur.buttons | mask : cur.buttons & ~mask;
+      if (next === cur.buttons) return;
+      cur.buttons = next;
+      emit();
+    },
+    setTouchStick(nextLx: number, nextLy: number): void {
+      if (nextLx === cur.lx && nextLy === cur.ly) return;
+      cur.lx = nextLx;
+      cur.ly = nextLy;
+      emit();
+    },
+    setTouchCStick(nextCx: number, nextCy: number): void {
+      if (nextCx === cur.cx && nextCy === cur.cy) return;
+      cur.cx = nextCx;
+      cur.cy = nextCy;
+      emit();
+    },
+    setTouchButtons(buttons: number, nextCx: number, nextCy: number): void {
+      const nextButtons = buttons & 0xffff;
+      if (nextButtons === cur.buttons && nextCx === cur.cx && nextCy === cur.cy) return;
+      cur.buttons = nextButtons;
+      cur.cx = nextCx;
+      cur.cy = nextCy;
+      emit();
+    },
+    clearLatches(): void {
+      cur.buttons = cur.lx = cur.ly = cur.cx = cur.cy = 0;
+      onClear?.();
+    },
+  };
+}
+
+/** Creates a `VgpInputSink` backed directly by `InputSabWriter` (D12 seqlock SAB). */
+export function createSabInputSink(writer: InputSabWriter): VgpInputSink {
+  return createPublishedSink(
+    (input) => writer.publish(input),
+    () => writer.clearOnBlurOrAttemptChange(),
+  );
+}
+
+/** Creates a callback-driven `VgpInputSink` for standalone wiring and testing. */
+export function createCallbackInputSink(onInput: (input: N64Input) => void): VgpInputSink {
+  return createPublishedSink(onInput);
+}
+
+/** Publishes button/C-stick diffs atomically when `sink.setTouchButtons` is supported, else falls back per-button. */
+export function publishButtonOutput(sink: VgpInputSink, prevOut: VgpButtonOutput, nextOut: VgpButtonOutput): void {
+  if (prevOut.buttons === nextOut.buttons && prevOut.cx === nextOut.cx && prevOut.cy === nextOut.cy) return;
+  if (sink.setTouchButtons) {
+    sink.setTouchButtons(nextOut.buttons, nextOut.cx, nextOut.cy);
+    return;
+  }
+  if (prevOut.buttons !== nextOut.buttons) {
+    for (const def of VGP_BUTTONS) {
+      if (def.kind !== 'digital') continue;
+      const wasOn = (prevOut.buttons & def.mask) !== 0;
+      const isOn = (nextOut.buttons & def.mask) !== 0;
+      if (wasOn !== isOn) sink.setTouchButton(def.mask, isOn);
+    }
+  }
+  if (prevOut.cx !== nextOut.cx || prevOut.cy !== nextOut.cy) sink.setTouchCStick?.(nextOut.cx, nextOut.cy);
 }

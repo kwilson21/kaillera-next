@@ -43,11 +43,15 @@ import {
 import {
   DEADZONE,
   MAX_AXIS,
+  MIN_STICK_RADIUS,
   N64_STICK_MAX,
   originOffset,
+  pointInStickZone,
   STICK_RADIUS,
+  STICK_SLOP_PX,
   stickOrigin,
   stickReading,
+  stickTravelRadius,
   SVG_KNOB_AT_REST,
   SVG_STICK_CENTER,
   svgKnobPosition,
@@ -127,8 +131,9 @@ test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob
   assert.equal(insideDz.ly, 0);
 
   const half = stickReading(origin, origin.x + 25, origin.y);
-  assert.equal(half.right, 10998);
-  assert.equal(half.lx, Math.round((10998 / MAX_AXIS) * N64_STICK_MAX));
+  const expectedHalfOutput = (0.5 - DEADZONE) / (1 - DEADZONE);
+  assert.equal(half.right, Math.round(expectedHalfOutput * MAX_AXIS));
+  assert.equal(half.lx, Math.round(expectedHalfOutput * N64_STICK_MAX));
 
   const full = stickReading(origin, origin.x + 500, origin.y);
   assert.equal(full.right, MAX_AXIS);
@@ -145,18 +150,39 @@ test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob
   assert.equal(svgRight.cy, SVG_STICK_CENTER);
 
   const zone = makeRect(20, 500, 128, 128);
-  const clampedOrigin = stickOrigin(zone, 21, 501);
-  assert.deepEqual(clampedOrigin, { x: 34, y: 514 });
-  assert.deepEqual(originOffset(zone, clampedOrigin), { x: -50, y: -50 });
+  const fixedOrigin = stickOrigin(zone, 21, 501);
+  assert.deepEqual(fixedOrigin, { x: 84, y: 564 });
+  assert.deepEqual(originOffset(zone, fixedOrigin), { x: 0, y: 0 });
 
-  // Portrait 86px stick zone (< 2 * STICK_RADIUS) clamps non-inverted bounds; 0.4 cardinal assist snaps minor axis.
+  // Zone-proportional travel radius: portrait/scaled sticks hit full 83 inside the visual rim.
   const portraitZone = makeRect(10, 400, 86, 86);
-  assert.deepEqual(stickOrigin(portraitZone, 5, 495), { x: 10, y: 486 });
-  const assistedX = stickReading(origin, origin.x + 50, origin.y + 15);
-  assert.equal(assistedX.ly, 0);
-  assert.ok(assistedX.lx > 0);
-  assert.equal(stickReading(origin, origin.x + 15, origin.y - 50).lx, 0);
-  assert.ok(stickReading(origin, origin.x + 50, origin.y + 25).ly > 0);
+  const portraitRadius = stickTravelRadius(portraitZone);
+  assert.ok(portraitRadius >= MIN_STICK_RADIUS && portraitRadius < 35);
+  assert.equal(
+    stickReading(stickOrigin(portraitZone), 53 + portraitRadius, 443, { radius: portraitRadius }).lx,
+    N64_STICK_MAX,
+  );
+  assert.ok(stickTravelRadius(makeRect(0, 0, 64.5, 64.5)) >= MIN_STICK_RADIUS);
+  assert.equal(stickTravelRadius(makeRect(0, 0, 155, 155)), STICK_RADIUS);
+  assert.equal(pointInStickZone(portraitZone, 96 + STICK_SLOP_PX - 1, 443, STICK_SLOP_PX), true);
+  assert.equal(pointInStickZone(portraitZone, 96 + STICK_SLOP_PX + 2, 443, STICK_SLOP_PX), false);
+
+  // Continuous 360-degree diagonals with zero cardinal dead-cone snapping or jumps.
+  const shallowX = stickReading(origin, origin.x + 50, origin.y + 15);
+  assert.ok(shallowX.lx > shallowX.ly && shallowX.ly > 0);
+  const shallowY = stickReading(origin, origin.x + 15, origin.y - 50);
+  assert.ok(shallowY.lx > 0 && shallowY.ly < 0);
+  const deg20 = stickReading(
+    origin,
+    origin.x + 50 * Math.cos((20 * Math.PI) / 180),
+    origin.y + 50 * Math.sin((20 * Math.PI) / 180),
+  );
+  const deg23 = stickReading(
+    origin,
+    origin.x + 50 * Math.cos((23 * Math.PI) / 180),
+    origin.y + 50 * Math.sin((23 * Math.PI) / 180),
+  );
+  assert.ok(deg20.ly > 0 && deg23.ly - deg20.ly <= 6);
 });
 
 test('vgp-buttons and vgp-stick satisfy CSP, hygiene, and 500-LOC invariants', () => {

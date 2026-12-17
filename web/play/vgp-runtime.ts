@@ -3,6 +3,7 @@
  * and VGP Design Mode (`web/ui/virtual-gamepad/*`).
  */
 import { InputSabWriter } from '../input/input-sab.ts';
+import { publishButtonOutput } from '../ui/virtual-gamepad/vgp-buttons.ts';
 import { mountVgpDesignMode, type VgpDesignHandle } from '../ui/virtual-gamepad/vgp-design.ts';
 import {
   VgpModel,
@@ -101,17 +102,44 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
   let design: VgpDesignHandle | null = null;
   const listeners = new Set<(snap: VgpRuntimeSnapshot) => void>();
 
+  let gatedButtons = 0;
+  let gatedCx = 0;
+  let gatedCy = 0;
+
   const gatedSink: VgpInputSink = {
     setTouchButton: (mask, pressed) => {
-      if (isPlaying) activeSink()?.setTouchButton(mask, pressed);
+      if (!isPlaying) return;
+      const sink = activeSink();
+      if (!sink) return;
+      gatedButtons = pressed ? gatedButtons | mask : gatedButtons & ~mask;
+      sink.setTouchButton(mask, pressed);
     },
     setTouchStick: (lx, ly) => {
       if (isPlaying) activeSink()?.setTouchStick(lx, ly);
     },
     setTouchCStick: (cx, cy) => {
-      if (isPlaying) activeSink()?.setTouchCStick?.(cx, cy);
+      if (!isPlaying) return;
+      const sink = activeSink();
+      if (!sink) return;
+      gatedCx = cx;
+      gatedCy = cy;
+      sink.setTouchCStick?.(cx, cy);
     },
-    clearLatches: () => activeSink()?.clearLatches?.(),
+    setTouchButtons: (buttons, cx, cy) => {
+      if (!isPlaying) return;
+      const sink = activeSink();
+      if (!sink) return;
+      const prev = { buttons: gatedButtons, cx: gatedCx, cy: gatedCy };
+      const next = { buttons: buttons & 0xffff, cx, cy };
+      gatedButtons = next.buttons;
+      gatedCx = next.cx;
+      gatedCy = next.cy;
+      publishButtonOutput(sink, prev, next);
+    },
+    clearLatches: () => {
+      gatedButtons = gatedCx = gatedCy = 0;
+      activeSink()?.clearLatches?.();
+    },
   };
 
   const modelOpts: Mutable<ConstructorParameters<typeof VgpModel>[0]> = {
@@ -119,6 +147,7 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     isSpectator: opts.isSpectator ?? false,
     physicalGamepadConnected: opts.physicalGamepadConnected ?? hasConnectedGamepad(),
     onInputSuppressed: () => {
+      gatedButtons = gatedCx = gatedCy = 0;
       activeSink()?.clearLatches?.();
       opts.onInputSuppressed?.();
     },

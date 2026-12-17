@@ -99,6 +99,7 @@ export interface LiveInputBinding {
   pulseButtons(mask: number): void;
   setTouchStick(lx: number, ly: number): void;
   setTouchCStick(cx: number, cy: number): void;
+  setTouchButtons(buttons: number, cx: number, cy: number): void;
   clearTouchLatches(): void;
   reloadBindings(nextKeyMap?: Readonly<Record<string, number>> | null): void;
   setRemapPaused(paused: boolean): void;
@@ -169,10 +170,11 @@ export function bindLiveInputControls(
         : typeof target?.hasFocus === 'function'
           ? target.hasFocus()
           : true;
+    const suppressed = tracker.hasPendingInput() ? isSuppressed(target.activeElement ?? null, dialogOpen) : false;
     const kb = tracker.handleFocusState({
       focused,
       visible: !target.hidden,
-      suppressed: isSuppressed(target.activeElement ?? null, dialogOpen),
+      suppressed,
     });
 
     let buttons = remapPaused ? 0 : touchButtons | pulsedButtons | (resetComboHeld ? RESET_COMBO_MASK : 0) | kb.buttons;
@@ -308,6 +310,13 @@ export function bindLiveInputControls(
     },
     setTouchCStick(cx: number, cy: number): void {
       if (remapPaused) return;
+      touchCx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cx)));
+      touchCy = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cy)));
+      computeAndPublish();
+    },
+    setTouchButtons(buttons: number, cx: number, cy: number): void {
+      if (remapPaused) return;
+      touchButtons = buttons & 0xffff;
       touchCx = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cx)));
       touchCy = Math.max(-STICK_RANGE, Math.min(STICK_RANGE, Math.round(cy)));
       computeAndPublish();
