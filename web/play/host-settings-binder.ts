@@ -22,7 +22,6 @@ export interface HostSettingsBinderOptions {
   readonly shellBinder?: Pick<ShellBinder, 'dispatch' | 'getState'> | null | undefined;
   readonly getAutoDelayFrames?: (() => number) | undefined;
   readonly onChange?: ((settings: HostSettings, changed: Partial<HostSettings>) => void) | undefined;
-  readonly onEarlyVideoChange?: ((enabled: boolean) => void) | undefined;
   readonly onPasswordChange?: ((password: string | null) => void) | undefined;
 }
 
@@ -40,7 +39,7 @@ const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
 
 /** Binds host lobby match settings (`#mode-select`, `#opt-*`, `#delay-*`) to `host-settings.ts` and `setShown`. */
 export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettingsBinderHandle {
-  const { doc, shellBinder, onChange, onEarlyVideoChange, onPasswordChange } = opts;
+  const { doc, shellBinder, onChange, onPasswordChange } = opts;
   const storage = resolveHostSettingsStorage(opts.storage);
   const byId = (id: (typeof PLAY_IDS)[keyof typeof PLAY_IDS]): HTMLElement | null => doc.getElementById(id);
   const modeSelect = asSelect(byId(PLAY_IDS.modeSelect));
@@ -54,7 +53,6 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
   const romSharingDisclaimer = byId(PLAY_IDS.romSharingDisclaimer);
   const toggles = [
     ['listed', asInput(byId(PLAY_IDS.optListed))],
-    ['earlyVideo', asInput(byId(PLAY_IDS.optEarlyVideo))],
     ['delayAuto', asInput(byId(PLAY_IDS.delayAuto))],
     ['sfuOnly', asInput(byId(PLAY_IDS.optSfuOnly))],
   ] as const;
@@ -122,7 +120,6 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
     if (dispatchMode) shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
     applyControlsDom();
     syncVisibility();
-    if (patch.earlyVideo !== undefined) onEarlyVideoChange?.(settings.earlyVideo);
     onChange?.(settings, patch);
   };
 

@@ -52,8 +52,6 @@ export const PLAY_IDS = {
   romProgressText: 'rom-progress-text',
   romTransferRetry: 'rom-transfer-retry',
   romTransferCancel: 'rom-transfer-cancel',
-  earlyVideoOption: 'early-video-option',
-  optEarlyVideo: 'opt-early-video',
   classicModeHint: 'classic-mode-hint',
   startBtn: 'start-btn',
   overlaySettingsBtn: 'overlay-settings-btn',

@@ -197,9 +197,7 @@ test(
     const prodIds = Object.keys(manifest.ids);
     const hiddenExtraIds = manifest.allowedExtras.filter((e) => e.category !== 'architectural').map((e) => e.id);
     const hostIds =
-      'host-controls mode-select opt-listed delay-picker rollback-options rom-sharing-options early-video-option start-btn'.split(
-        ' ',
-      );
+      'host-controls mode-select opt-listed delay-picker rollback-options rom-sharing-options start-btn'.split(' ');
     const hiddenLobbyIds =
       'unsupported-browser game-loading gesture-prompt game error-msg toolbar guest-status player-controls v2-desync-banner v2-match-save-banner'.split(
         ' ',
