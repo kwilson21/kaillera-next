@@ -8,9 +8,12 @@ import {
   loadVgpLayout,
   saveVgpLayout,
   shouldShowVgp,
+  toOffsetPx,
   toOffsetStep,
   toScaleToken,
+  VGP_GROUP_IDS,
   VGP_LAYOUT_STORAGE_KEY,
+  VGP_MAX_OFFSET_PX,
   VgpModel,
   type StorageLike,
 } from '../../web/ui/virtual-gamepad/vgp-model.ts';
@@ -68,8 +71,13 @@ test('vgp-model handles layout persistence, corrupted storage recovery, and touc
   storage.throwOnSet = true;
   assert.equal(saveVgpLayout(storage, modified), false);
 
+  assert.equal(VGP_MAX_OFFSET_PX, 500);
   assert.equal(toOffsetStep(0.37), 1);
   assert.equal(toOffsetStep(-2), -4);
+  assert.equal(toOffsetPx(0.1), 50);
+  assert.equal(toOffsetPx(-0.002), -1);
+  assert.equal(toOffsetPx(2), 500);
+  assert.equal(toOffsetPx(-2), -500);
   assert.equal(toScaleToken(1.18), '1.2');
 
   assert.equal(
@@ -144,12 +152,26 @@ test('vgp-model rolls back unsaved Design Mode edits when transitioning to spect
   assert.deepEqual(loadVgpLayout(storage), createDefaultVgpLayout());
 });
 
-test('vgp-model satisfies CSP, hygiene, and 500-LOC invariants', () => {
-  const content = readFileSync(resolve(ROOT, 'web/ui/virtual-gamepad/vgp-model.ts'), 'utf8');
-  assert.ok(content.split('\n').length <= 500, 'vgp-model.ts must be <= 500 LOC');
-  assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false);
-  assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(content), false);
-  assert.equal(/\.style\b|style\s*=/.test(content), false);
-  assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(content), false);
-  assert.equal(/\bsetTimeout\s*\(/.test(content), false);
+test('vgp-model cycleGroup steps sequentially through VGP_GROUP_IDS and wraps around', () => {
+  const model = new VgpModel({ hasCoarsePointer: true, maxTouchPoints: 5 });
+  assert.equal(model.getSnapshot().design.selectedGroup, null);
+  assert.equal(model.cycleGroup(1), VGP_GROUP_IDS[0]);
+  const visited: string[] = [model.getSnapshot().design.selectedGroup!];
+  for (let i = 0; i < VGP_GROUP_IDS.length; i += 1) {
+    visited.push(model.cycleGroup(1));
+  }
+  assert.deepEqual(visited, [...VGP_GROUP_IDS, VGP_GROUP_IDS[0]]);
+  assert.equal(model.cycleGroup(-1), VGP_GROUP_IDS[VGP_GROUP_IDS.length - 1]);
+});
+
+test('vgp-model and vgp-layout-codec satisfy CSP, hygiene, and 500-LOC invariants', () => {
+  for (const relPath of ['web/ui/virtual-gamepad/vgp-model.ts', 'web/ui/virtual-gamepad/vgp-layout-codec.ts']) {
+    const content = readFileSync(resolve(ROOT, relPath), 'utf8');
+    assert.ok(content.split('\n').length <= 500, `${relPath} must be <= 500 LOC`);
+    assert.equal(/\bwindow\.[A-Za-z_$]/.test(content), false);
+    assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(content), false);
+    assert.equal(/\.style\b|style\s*=/.test(content), false);
+    assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(content), false);
+    assert.equal(/\bsetTimeout\s*\(/.test(content), false);
+  }
 });

@@ -193,6 +193,9 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
       if (prevPlaying === playing && prevSpectator === spectator) return;
       isPlaying = playing;
       lastSpectator = spectator;
+      if (prevPlaying && !playing && model.getSnapshot().design.active) {
+        model.exitDesignMode(false);
+      }
       model.setSpectator(spectator);
       if (prevPlaying !== playing) {
         view?.clearTouches();

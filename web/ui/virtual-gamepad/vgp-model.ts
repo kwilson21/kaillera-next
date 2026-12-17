@@ -2,65 +2,27 @@
  * Pure VGP state model: normalized layout persistence (`localStorage`), corrupted-storage recovery,
  * touch-visibility heuristics, and VGP Design Mode state machine (suppressing gameplay input while active).
  */
-import { z } from '../../../shared/zod-jitless.ts';
-import { DEADZONE, DEFAULT_SENSITIVITY, MAX_SENSITIVITY, MIN_SENSITIVITY } from './vgp-stick.ts';
+import {
+  clampFinite,
+  createDefaultOrientationMap,
+  createDefaultVgpLayout,
+  DEFAULT_GROUP_LAYOUT,
+  loadVgpLayout,
+  loadVgpVisibilityMode,
+  round3,
+  saveVgpLayout,
+  saveVgpVisibilityMode,
+  VGP_GROUP_IDS,
+  type VgpGroupId,
+  type VgpGroupLayout,
+  type VgpLayoutConfig,
+  type VgpOrientation,
+  type VgpOrientationMap,
+  type VgpVisibilityMode,
+  type StorageLike,
+} from './vgp-layout-codec.ts';
 
-export const VGP_LAYOUT_STORAGE_KEY = 'kn_vgp_layout_v2';
-export const VGP_VISIBILITY_STORAGE_KEY = 'kn_vgp_visibility_v2';
-
-export const VGP_GROUP_IDS = ['dpad', 'stick', 'cbuttons', 'ab', 'l', 'r', 'z', 'start'] as const;
-export type VgpGroupId = (typeof VGP_GROUP_IDS)[number];
-
-export type VgpOrientation = 'portrait' | 'landscape';
-export type VgpVisibilityMode = 'auto' | 'show' | 'hide';
-
-export const VGP_MAX_OFFSET_STEPS = 4;
-export const VGP_OFFSET_STEP_PX = 25;
-export const VGP_MAX_OFFSET_PX = VGP_MAX_OFFSET_STEPS * VGP_OFFSET_STEP_PX;
-
-export const VGP_SCALE_STEPS = [0.75, 0.85, 0.9, 1, 1.1, 1.2, 1.35] as const;
-export type VgpScaleToken = '0.75' | '0.85' | '0.9' | '1' | '1.1' | '1.2' | '1.35';
-
-const VGP_SCALE_ENTRIES: readonly (readonly [number, VgpScaleToken])[] = [
-  [0.75, '0.75'],
-  [0.85, '0.85'],
-  [0.9, '0.9'],
-  [1, '1'],
-  [1.1, '1.1'],
-  [1.2, '1.2'],
-  [1.35, '1.35'],
-];
-
-export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | undefined
-  | readonly JsonValue[]
-  | { readonly [key: string]: JsonValue };
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}
-
-export interface VgpGroupLayout {
-  readonly x: number;
-  readonly y: number;
-  readonly scale: number;
-}
-
-export type VgpOrientationMap = Readonly<Record<VgpGroupId, VgpGroupLayout>>;
-
-export interface VgpLayoutConfig {
-  readonly version: 2;
-  readonly portrait: VgpOrientationMap;
-  readonly landscape: VgpOrientationMap;
-  readonly stickSensitivity: number;
-  readonly stickDeadzone: number;
-}
+export * from './vgp-layout-codec.ts';
 
 export interface VgpVisibilityContext {
   readonly mode: VgpVisibilityMode;
@@ -99,172 +61,6 @@ export interface TouchCapability {
 export interface TouchCapabilityProbe {
   readonly maxTouchPoints?: number;
   readonly matchMedia?: (query: string) => { readonly matches: boolean };
-}
-
-export const DEFAULT_GROUP_LAYOUT: VgpGroupLayout = Object.freeze({ x: 0, y: 0, scale: 1 });
-
-function clampFinite(value: number, min: number, max: number, fallback: number): number {
-  return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
-}
-
-function round3(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
-
-export function isVgpGroupId(value: string | null): value is VgpGroupId {
-  if (!value) return false;
-  for (const id of VGP_GROUP_IDS) {
-    if (id === value) return true;
-  }
-  return false;
-}
-
-export function createDefaultOrientationMap(): VgpOrientationMap {
-  return Object.freeze({
-    dpad: DEFAULT_GROUP_LAYOUT,
-    stick: DEFAULT_GROUP_LAYOUT,
-    cbuttons: DEFAULT_GROUP_LAYOUT,
-    ab: DEFAULT_GROUP_LAYOUT,
-    l: DEFAULT_GROUP_LAYOUT,
-    r: DEFAULT_GROUP_LAYOUT,
-    z: DEFAULT_GROUP_LAYOUT,
-    start: DEFAULT_GROUP_LAYOUT,
-  });
-}
-
-export function createDefaultVgpLayout(): VgpLayoutConfig {
-  return {
-    version: 2,
-    portrait: createDefaultOrientationMap(),
-    landscape: createDefaultOrientationMap(),
-    stickSensitivity: DEFAULT_SENSITIVITY,
-    stickDeadzone: DEADZONE,
-  };
-}
-
-const GroupLayoutSchema = z.object({
-  x: z.number().finite().catch(0),
-  y: z.number().finite().catch(0),
-  scale: z.number().finite().catch(1),
-});
-
-function sanitizeGroupLayout(raw: Partial<VgpGroupLayout> | JsonValue): VgpGroupLayout {
-  const parsed = GroupLayoutSchema.safeParse(raw);
-  if (!parsed.success) return DEFAULT_GROUP_LAYOUT;
-  return {
-    x: round3(clampFinite(parsed.data.x, -1, 1, 0)),
-    y: round3(clampFinite(parsed.data.y, -1, 1, 0)),
-    scale: round3(clampFinite(parsed.data.scale, 0.75, 1.35, 1)),
-  };
-}
-
-const RawOrientationSchema = z.record(z.string(), GroupLayoutSchema.catch(DEFAULT_GROUP_LAYOUT));
-
-const RawLayoutConfigSchema = z.object({
-  version: z.literal(2),
-  portrait: RawOrientationSchema.optional(),
-  landscape: RawOrientationSchema.optional(),
-  stickSensitivity: z.number().finite().catch(DEFAULT_SENSITIVITY),
-  stickDeadzone: z.number().finite().catch(DEADZONE),
-});
-
-function normalizeOrientationMap(
-  raw: Readonly<Record<string, Partial<VgpGroupLayout>>> | undefined,
-): VgpOrientationMap {
-  if (!raw) return createDefaultOrientationMap();
-  return {
-    dpad: sanitizeGroupLayout(raw.dpad),
-    stick: sanitizeGroupLayout(raw.stick),
-    cbuttons: sanitizeGroupLayout(raw.cbuttons),
-    ab: sanitizeGroupLayout(raw.ab),
-    l: sanitizeGroupLayout(raw.l),
-    r: sanitizeGroupLayout(raw.r),
-    z: sanitizeGroupLayout(raw.z),
-    start: sanitizeGroupLayout(raw.start),
-  };
-}
-
-export function normalizeVgpLayout(raw: JsonValue | Partial<VgpLayoutConfig>): VgpLayoutConfig {
-  const parsed = RawLayoutConfigSchema.safeParse(raw);
-  if (!parsed.success) return createDefaultVgpLayout();
-  return {
-    version: 2,
-    portrait: normalizeOrientationMap(parsed.data.portrait),
-    landscape: normalizeOrientationMap(parsed.data.landscape),
-    stickSensitivity: round3(
-      clampFinite(parsed.data.stickSensitivity, MIN_SENSITIVITY, MAX_SENSITIVITY, DEFAULT_SENSITIVITY),
-    ),
-    stickDeadzone: round3(clampFinite(parsed.data.stickDeadzone, 0.04, 0.3, DEADZONE)),
-  };
-}
-
-export function loadVgpLayout(storage: Pick<StorageLike, 'getItem'> | null | undefined): VgpLayoutConfig {
-  if (!storage) return createDefaultVgpLayout();
-  try {
-    const raw = storage.getItem(VGP_LAYOUT_STORAGE_KEY);
-    if (!raw) return createDefaultVgpLayout();
-    // SAFETY: JSON.parse result is validated field-by-field by normalizeVgpLayout.
-    return normalizeVgpLayout(JSON.parse(raw) as JsonValue);
-  } catch {
-    return createDefaultVgpLayout();
-  }
-}
-
-export function saveVgpLayout(
-  storage: Pick<StorageLike, 'setItem'> | null | undefined,
-  layout: VgpLayoutConfig,
-): boolean {
-  if (!storage) return false;
-  try {
-    storage.setItem(VGP_LAYOUT_STORAGE_KEY, JSON.stringify(normalizeVgpLayout(layout)));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function loadVgpVisibilityMode(storage: Pick<StorageLike, 'getItem'> | null | undefined): VgpVisibilityMode {
-  if (!storage) return 'auto';
-  try {
-    const raw = storage.getItem(VGP_VISIBILITY_STORAGE_KEY);
-    return raw === 'show' || raw === 'hide' || raw === 'auto' ? raw : 'auto';
-  } catch {
-    return 'auto';
-  }
-}
-
-export function saveVgpVisibilityMode(
-  storage: Pick<StorageLike, 'setItem'> | null | undefined,
-  mode: VgpVisibilityMode,
-): boolean {
-  if (!storage) return false;
-  try {
-    storage.setItem(VGP_VISIBILITY_STORAGE_KEY, mode);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Quantizes a normalized offset `[-1, 1]` into integer CSS step `[-4, 4]` (25px increments). */
-export function toOffsetStep(normalized: number): number {
-  const step = Math.round(clampFinite(normalized, -1, 1, 0) * VGP_MAX_OFFSET_STEPS);
-  return step === 0 ? 0 : step;
-}
-
-/** Snaps a scale factor to the nearest supported CSS scale token (`0.75`..`1.35`). */
-export function toScaleToken(scale: number): VgpScaleToken {
-  const clamped = clampFinite(scale, 0.75, 1.35, 1);
-  let bestToken: VgpScaleToken = '1';
-  let bestDiff = Infinity;
-  for (const [step, token] of VGP_SCALE_ENTRIES) {
-    const diff = Math.abs(step - clamped);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      bestToken = token;
-    }
-  }
-  return bestToken;
 }
 
 export function shouldShowVgp(ctx: VgpVisibilityContext): boolean {
@@ -461,6 +257,16 @@ export class VgpModel {
     if (this.design.selectedGroup === group) return;
     this.design = { ...this.design, selectedGroup: group };
     this.emit();
+  }
+
+  cycleGroup(direction: 1 | -1 = 1): VgpGroupId {
+    const cur = this.design.selectedGroup;
+    const next =
+      cur === null
+        ? VGP_GROUP_IDS[0]
+        : VGP_GROUP_IDS[(VGP_GROUP_IDS.indexOf(cur) + direction + VGP_GROUP_IDS.length) % VGP_GROUP_IDS.length]!;
+    this.selectGroup(next);
+    return next;
   }
 
   setDraggingGroup(group: VgpGroupId | null): void {
