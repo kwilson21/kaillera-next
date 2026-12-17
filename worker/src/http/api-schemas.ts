@@ -1,6 +1,11 @@
 import { z } from '../../../shared/zod-jitless.ts';
 import { KrecHeaderSchema } from '../../../shared/protocol/krec-schemas.ts';
-import type { RoomMatchSummary } from '../../../shared/protocol/match-schemas.ts';
+import {
+  DoMatchesListResponseSchema,
+  MarkKrecUploadedResponseSchema,
+  StoredRoomMatchSchema,
+  type RoomMatchSummary,
+} from '../../../shared/protocol/match-schemas.ts';
 import {
   GameModeSchema,
   LobbyListResponseSchema,
@@ -29,12 +34,7 @@ import {
   type VerifySfuSessionInput,
   type VerifySfuSessionResult,
 } from '../do/room-do-storage.ts';
-import {
-  DoMatchesListResponseSchema,
-  MarkKrecUploadedResponseSchema,
-  StoredRoomMatchSchema,
-  type RoomMatchHttpController,
-} from '../do/room-match-history.ts';
+import { type RoomMatchHttpController } from '../do/room-match-history.ts';
 import type { RoomDOController } from '../do/room-do.ts';
 import type { SfuProviderKind } from '../sfu/provider.ts';
 

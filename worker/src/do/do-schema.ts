@@ -130,6 +130,8 @@ export const DO_V5_STATEMENTS: readonly string[] = [
     krec_ready INTEGER NOT NULL DEFAULT 0,
     krec_reason TEXT,
     all_players_consented INTEGER NOT NULL DEFAULT 0,
-    cold_boot INTEGER NOT NULL DEFAULT 1
+    cold_boot INTEGER NOT NULL DEFAULT 1,
+    upload_claim_id TEXT,
+    upload_claim_expires_at_ms INTEGER
   )`,
 ];

@@ -219,6 +219,7 @@ export function registerRoomMatchesRoutes(
 
     let committed = false;
     let wroteR2 = false;
+    let markingStarted = false;
     const nowIso = new Date(now).toISOString();
     try {
       await deps.krecBucket.put(decision.objectKey, read.bytes, {
@@ -277,6 +278,7 @@ export function registerRoomMatchesRoutes(
           : c.json({ error: 'Match not found' }, 404);
       }
 
+      markingStarted = true;
       const marked = await deps.rooms.markMatchKrecUploaded(roomId, attemptId, decision.objectKey, claimId);
       if (!marked.ok) {
         if (marked.rejected !== 'in-progress') await cleanupMidFlightUpload(deps, decision.objectKey, nowIso);
@@ -286,7 +288,18 @@ export function registerRoomMatchesRoutes(
       if (marked.deduplicated) return c.json({ ok: true, objectKey: marked.objectKey, deduplicated: true }, 200);
       return c.json({ ok: true, objectKey: decision.objectKey, sizeBytes: read.bytes.byteLength }, 201);
     } catch (err) {
-      if (wroteR2) await cleanupMidFlightUpload(deps, decision.objectKey, nowIso).catch(() => {});
+      if (wroteR2) {
+        if (!markingStarted) {
+          await cleanupMidFlightUpload(deps, decision.objectKey, nowIso).catch(() => {});
+        } else {
+          const live = await deps.rooms.getRoomMatch(roomId, attemptId).catch(() => null);
+          if (live && live.krecReady && live.krecObjectKey === decision.objectKey) {
+            committed = true;
+            return c.json({ ok: true, objectKey: live.krecObjectKey, deduplicated: true }, 200);
+          }
+          if (live && !live.krecReady) await cleanupMidFlightUpload(deps, decision.objectKey, nowIso).catch(() => {});
+        }
+      }
       throw err;
     } finally {
       if (!committed) await deps.rooms.releaseMatchKrecUpload(roomId, attemptId, claimId).catch(() => {});

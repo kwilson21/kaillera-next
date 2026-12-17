@@ -1,11 +1,11 @@
 import { MAX_PLAYERS } from '../../../shared/constants.ts';
 import {
   ClaimKrecUploadRequestSchema,
-  DoMatchesListResponseSchema,
   MarkKrecUploadedRequestSchema,
-  MarkKrecUploadedResponseSchema,
   RoomMatchPlayerSchema,
   StoredRoomMatchSchema,
+  VerifyMatchMemberBodySchema,
+  initialKrecReason,
   toRoomMatchSummary,
   type MarkKrecUploadedResult,
   type RoomMatchPlayer,
@@ -21,27 +21,11 @@ import { parseStrictJson, validationErrorResponse } from '../http/zod-middleware
 import type { PortableSqlStorage, SqlRow, SqlValue } from './do-schema.ts';
 import type { VerifyMemberInput, VerifyMemberResult } from './room-do-types.ts';
 
-export {
-  DoMatchesListResponseSchema,
-  MarkKrecUploadedRequestSchema,
-  MarkKrecUploadedResponseSchema,
-  StoredRoomMatchSchema,
-  type MarkKrecUploadedResult,
-  type StoredRoomMatch,
-};
+export { StoredRoomMatchSchema, type MarkKrecUploadedResult, type StoredRoomMatch };
 
 const MAX_CACHED_MATCHES = 200;
 const MATCH_LIST_LIMIT = 100;
 const PlayersListSchema = z.array(RoomMatchPlayerSchema).max(MAX_PLAYERS);
-
-const VerifyMatchMemberBodySchema = z
-  .object({
-    pid: z.string().min(1).max(64).optional(),
-    seatGeneration: z.number().int().min(1).optional(),
-    tokenAttemptId: z.number().int().min(0).optional(),
-    spectatorPid: z.string().min(1).max(64).optional(),
-  })
-  .strict();
 
 export interface RoomMatchHttpController {
   getMatches(): Promise<readonly RoomMatchSummary[] | null>;
@@ -110,7 +94,7 @@ function cloneStoredMatch(m: MutableStoredRoomMatch): StoredRoomMatch {
  * Authoritative RoomDO per-match history store backed by DO SQLite (`room_matches` in schema v5)
  * with in-memory fallback for SQL-less test harnesses.
  */
-const UPLOAD_CLAIM_TTL_MS = 60_000;
+const UPLOAD_CLAIM_TTL_MS = 120_000;
 
 export class RoomMatchHistoryStore {
   private sql: PortableSqlStorage | null = null;
@@ -118,15 +102,34 @@ export class RoomMatchHistoryStore {
   private readonly matches = new Map<number, MutableStoredRoomMatch>();
   private readonly uploadClaims = new Map<number, { readonly claimId: string; readonly expiresAtMs: number }>();
 
+  private writeClaim(attemptId: number, claimId: string | null, expiresAtMs: number | null): void {
+    if (claimId && expiresAtMs !== null) this.uploadClaims.set(attemptId, { claimId, expiresAtMs });
+    else this.uploadClaims.delete(attemptId);
+    if (this.sql && this.hasTable) {
+      this.sql.exec(
+        `UPDATE room_matches SET upload_claim_id = ?, upload_claim_expires_at_ms = ? WHERE attempt_id = ?`,
+        claimId,
+        expiresAtMs,
+        attemptId,
+      );
+    }
+  }
+
   hydrate(sql: PortableSqlStorage | null): void {
     this.sql = sql;
     this.hasTable = sql !== null && tableExists(sql, 'room_matches');
     if (!sql || !this.hasTable) return;
     this.matches.clear();
+    this.uploadClaims.clear();
     const rows = sql.exec(`SELECT * FROM room_matches ORDER BY attempt_id DESC LIMIT ${MATCH_LIST_LIMIT}`).toArray();
     for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const parsed = rowToStoredMatch(rows[i]!);
-      if (parsed) this.matches.set(parsed.attemptId, parsed);
+      const row = rows[i]!;
+      const parsed = rowToStoredMatch(row);
+      if (!parsed) continue;
+      this.matches.set(parsed.attemptId, parsed);
+      const cid = asStr(row.upload_claim_id);
+      const exp = asNum(row.upload_claim_expires_at_ms);
+      if (cid && exp !== null) this.uploadClaims.set(parsed.attemptId, { claimId: cid, expiresAtMs: exp });
     }
   }
 
@@ -155,14 +158,7 @@ export class RoomMatchHistoryStore {
     const allPlayersConsented =
       room.captureAllowed && !room.attemptContributorWithdrawn && players.length > 0 && allOccupiedConsented;
     const coldBoot = room.sessionSaveHash === null;
-    const krecReason =
-      room.mode === 'streaming'
-        ? 'Replay export is unavailable for streaming matches'
-        : !allPlayersConsented
-          ? 'Requires all-player consent'
-          : !coldBoot
-            ? 'Replay export requires a cold-boot match'
-            : null;
+    const krecReason = initialKrecReason(room.mode, allPlayersConsented, coldBoot);
     const entry: MutableStoredRoomMatch = {
       attemptId: room.attemptId,
       matchId: `${room.roomId}-${room.attemptId}`,
@@ -190,18 +186,7 @@ export class RoomMatchHistoryStore {
       if (oldestKey !== undefined) this.matches.delete(oldestKey);
     }
     if (this.sql && this.hasTable) {
-      this.sql.exec(
-        `INSERT INTO room_matches (
-          attempt_id, match_id, mode, delay, game_id, game_title, rom_sha256, rom_name,
-          players_json, started_at_ms, ended_at_ms, status, winner_slot, final_frame,
-          krec_object_key, krec_ready, krec_reason, all_players_consented, cold_boot
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'playing', NULL, NULL, NULL, 0, ?, ?, ?)
-        ON CONFLICT(attempt_id) DO UPDATE SET
-          match_id = excluded.match_id, mode = excluded.mode, delay = excluded.delay,
-          game_id = excluded.game_id, game_title = excluded.game_title, rom_sha256 = excluded.rom_sha256,
-          rom_name = excluded.rom_name, players_json = excluded.players_json,
-          started_at_ms = excluded.started_at_ms, krec_reason = excluded.krec_reason,
-          all_players_consented = excluded.all_players_consented, cold_boot = excluded.cold_boot`,
+      const args: SqlValue[] = [
         entry.attemptId,
         entry.matchId,
         entry.mode,
@@ -215,6 +200,20 @@ export class RoomMatchHistoryStore {
         entry.krecReason,
         entry.allPlayersConsented ? 1 : 0,
         entry.coldBoot ? 1 : 0,
+      ];
+      this.sql.exec(
+        `INSERT INTO room_matches (
+          attempt_id, match_id, mode, delay, game_id, game_title, rom_sha256, rom_name,
+          players_json, started_at_ms, ended_at_ms, status, winner_slot, final_frame,
+          krec_object_key, krec_ready, krec_reason, all_players_consented, cold_boot
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'playing', NULL, NULL, NULL, 0, ?, ?, ?)
+        ON CONFLICT(attempt_id) DO UPDATE SET
+          match_id = excluded.match_id, mode = excluded.mode, delay = excluded.delay,
+          game_id = excluded.game_id, game_title = excluded.game_title, rom_sha256 = excluded.rom_sha256,
+          rom_name = excluded.rom_name, players_json = excluded.players_json,
+          started_at_ms = excluded.started_at_ms, krec_reason = excluded.krec_reason,
+          all_players_consented = excluded.all_players_consented, cold_boot = excluded.cold_boot`,
+        ...args,
       );
     }
   }
@@ -321,11 +320,11 @@ export class RoomMatchHistoryStore {
   ): MarkKrecUploadedResult | null {
     if (!entry) return { ok: false, objectKey: '', deduplicated: false, rejected: 'not-found' };
     const active = this.uploadClaims.get(entry.attemptId);
-    const clearClaim = () => {
-      if (claimId === undefined || active?.claimId === claimId) this.uploadClaims.delete(entry.attemptId);
+    const maybeClear = () => {
+      if (claimId === undefined || active?.claimId === claimId) this.writeClaim(entry.attemptId, null, null);
     };
     if (!entry.allPlayersConsented || !entry.coldBoot) {
-      clearClaim();
+      maybeClear();
       return {
         ok: false,
         objectKey: '',
@@ -334,7 +333,7 @@ export class RoomMatchHistoryStore {
       };
     }
     if (entry.krecReady && entry.krecObjectKey !== null) {
-      clearClaim();
+      maybeClear();
       return { ok: true, objectKey: entry.krecObjectKey, deduplicated: true };
     }
     if (claimId !== undefined && active && active.expiresAtMs > nowMs && active.claimId !== claimId) {
@@ -347,27 +346,25 @@ export class RoomMatchHistoryStore {
     const entry = this.getMutableMatch(attemptId);
     const gate = this.checkKrecGate(entry, claimId, nowMs);
     if (gate) return gate;
-    this.uploadClaims.set(attemptId, { claimId, expiresAtMs: nowMs + UPLOAD_CLAIM_TTL_MS });
+    this.writeClaim(attemptId, claimId, nowMs + UPLOAD_CLAIM_TTL_MS);
     return { ok: true, objectKey: '', deduplicated: false };
   }
 
   releaseKrecUpload(attemptId: number, claimId: string): void {
-    if (this.uploadClaims.get(attemptId)?.claimId === claimId) this.uploadClaims.delete(attemptId);
+    if (this.uploadClaims.get(attemptId)?.claimId === claimId) this.writeClaim(attemptId, null, null);
   }
 
   markKrecUploaded(attemptId: number, objectKey: string, claimId?: string, nowMs = Date.now()): MarkKrecUploadedResult {
     const entry = this.getMutableMatch(attemptId);
     const gate = this.checkKrecGate(entry, claimId, nowMs);
     if (gate) return gate;
-    if (claimId === undefined || this.uploadClaims.get(attemptId)?.claimId === claimId) {
-      this.uploadClaims.delete(attemptId);
-    }
+    this.uploadClaims.delete(attemptId);
     entry!.krecObjectKey = objectKey;
     entry!.krecReady = true;
     entry!.krecReason = null;
     if (this.sql && this.hasTable) {
       this.sql.exec(
-        `UPDATE room_matches SET krec_object_key = ?, krec_ready = 1, krec_reason = NULL WHERE attempt_id = ?`,
+        `UPDATE room_matches SET krec_object_key = ?, krec_ready = 1, krec_reason = NULL, upload_claim_id = NULL, upload_claim_expires_at_ms = NULL WHERE attempt_id = ?`,
         objectKey,
         attemptId,
       );
@@ -381,20 +378,23 @@ export class RoomMatchHistoryStore {
   }
 
   listSummaries(): RoomMatchSummary[] {
-    const ordered = Array.from(this.matches.values()).sort((a, b) => b.attemptId - a.attemptId);
-    return ordered.slice(0, MATCH_LIST_LIMIT).map(toRoomMatchSummary);
+    return Array.from(this.matches.values())
+      .sort((a, b) => b.attemptId - a.attemptId)
+      .slice(0, MATCH_LIST_LIMIT)
+      .map(toRoomMatchSummary);
   }
 
   private getMutableMatch(attemptId: number): MutableStoredRoomMatch | null {
     const cached = this.matches.get(attemptId);
     if (cached) return cached;
     if (!this.sql || !this.hasTable) return null;
-    const rows = this.sql.exec(`SELECT * FROM room_matches WHERE attempt_id = ?`, attemptId).toArray();
-    const row = rows[0];
-    if (!row) return null;
-    const parsed = rowToStoredMatch(row);
+    const row = this.sql.exec(`SELECT * FROM room_matches WHERE attempt_id = ?`, attemptId).toArray()[0];
+    const parsed = row ? rowToStoredMatch(row) : null;
     if (!parsed) return null;
     this.matches.set(attemptId, parsed);
+    const cid = asStr(row!.upload_claim_id);
+    const exp = asNum(row!.upload_claim_expires_at_ms);
+    if (cid && exp !== null) this.uploadClaims.set(attemptId, { claimId: cid, expiresAtMs: exp });
     return parsed;
   }
 }
@@ -484,8 +484,7 @@ export async function handleRoomMatchHttpFetch(
     const parsed = await parseStrictJson(request, VerifyMatchMemberBodySchema);
     if (!parsed.ok) return validationErrorResponse(parsed);
     const d = parsed.data;
-    type MutableVerifyMemberInput = { -readonly [K in keyof VerifyMemberInput]: VerifyMemberInput[K] };
-    const input: MutableVerifyMemberInput = {};
+    const input: { -readonly [K in keyof VerifyMemberInput]: VerifyMemberInput[K] } = {};
     if (d.pid !== undefined) input.pid = d.pid;
     if (d.seatGeneration !== undefined) input.seatGeneration = d.seatGeneration;
     if (d.tokenAttemptId !== undefined) input.tokenAttemptId = d.tokenAttemptId;

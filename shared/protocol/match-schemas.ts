@@ -81,6 +81,14 @@ export const MarkKrecUploadedRequestSchema = z
 export const ClaimKrecUploadRequestSchema = z
   .object({ claimId: z.string().min(1).max(128), release: z.boolean().optional() })
   .strict();
+export const VerifyMatchMemberBodySchema = z
+  .object({
+    pid: z.string().min(1).max(64).optional(),
+    seatGeneration: z.number().int().min(1).optional(),
+    tokenAttemptId: z.number().int().min(0).optional(),
+    spectatorPid: z.string().min(1).max(64).optional(),
+  })
+  .strict();
 export const MarkKrecUploadedResponseSchema = z
   .object({
     ok: z.boolean(),
@@ -90,6 +98,12 @@ export const MarkKrecUploadedResponseSchema = z
   })
   .strict();
 export type MarkKrecUploadedResult = z.infer<typeof MarkKrecUploadedResponseSchema>;
+
+export function initialKrecReason(mode: string, allPlayersConsented: boolean, coldBoot: boolean): string | null {
+  if (mode === 'streaming') return 'Replay export is unavailable for streaming matches';
+  if (!allPlayersConsented) return 'Requires all-player consent';
+  return !coldBoot ? 'Replay export requires a cold-boot match' : null;
+}
 
 export function resolveKrecUnavailableReason(m: StoredRoomMatch): string | null {
   if (m.mode === 'streaming') return 'Replay export is unavailable for streaming matches';

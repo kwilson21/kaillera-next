@@ -1332,4 +1332,61 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     });
     assert.equal(goodResp.status, 201);
   });
+
+  it('preserves accepted R2/D1 replay if markMatchKrecUploaded reply is lost and persists upload claims across DO wake', async () => {
+    const { db, d1 } = setupD1();
+    const doSql = wrapNodeSqlite(db);
+    const { app, harness, nowMs, advanceMs } = setupTestApp({ d1 });
+    const ctrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql: doSql, nowMs });
+    await ctrl.allocateRoom({
+      roomId: 'LOST01',
+      roomName: 'Lost Reply Room',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: true,
+      nowMs: nowMs(),
+    });
+    harness.rooms.set('LOST01', ctrl);
+    const { p1Token } = await joinAndReadyRoom(ctrl, nowMs);
+    advanceMs(500);
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      nowMs(),
+    );
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, nowMs());
+
+    // Claim persists across DO cold wake in SQLite
+    const c1 = await ctrl.claimMatchKrecUpload(1, 'claim-wake-1');
+    assert.equal(c1.ok, true);
+    const woken = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql: doSql, nowMs });
+    const c2 = await woken.claimMatchKrecUpload(1, 'claim-wake-2');
+    assert.equal(c2.ok, false);
+    assert.equal(c2.rejected, 'in-progress');
+    await woken.releaseMatchKrecUpload(1, 'claim-wake-1');
+    harness.rooms.set('LOST01', woken);
+
+    // Simulate markMatchKrecUploaded persisting krecReady=true in DO then throwing on lost reply
+    const krc1 = makeKrc1Gz('LOST01', 1);
+    const origMark = harness.roomAdapter.markMatchKrecUploaded.bind(harness.roomAdapter);
+    harness.roomAdapter.markMatchKrecUploaded = async (rId, aId, key, claimId) => {
+      await origMark(rId, aId, key, claimId);
+      throw new Error('DO reply lost');
+    };
+    const resp = await app.request('https://worker.test/api/v2/rooms/LOST01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krc1.gz),
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(harness.krecBucket.objects.has('shared/LOST01-1/1/replay.krec.gz'), true);
+    assert.equal(db.prepare('SELECT object_key FROM krec_artifacts').all().length, 1);
+    const dl = await app.request('https://worker.test/api/v2/rooms/LOST01/matches/1/krec', {
+      headers: { Authorization: `Bearer ${p1Token}` },
+    });
+    assert.equal(dl.status, 200);
+    assert.deepEqual(new Uint8Array(await dl.arrayBuffer()), krc1.raw);
+    db.close();
+  });
 });
