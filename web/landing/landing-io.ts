@@ -20,6 +20,7 @@ export interface LandingEvent {
   readonly clientX?: number;
   readonly clientY?: number;
   readonly target?: LandingEl | null;
+  preventDefault?(): void;
 }
 
 export interface LandingEl {
@@ -32,7 +33,12 @@ export interface LandingEl {
     toggle(token: string, force?: boolean): boolean;
   };
   value?: string | undefined;
+  checked?: boolean | undefined;
   disabled?: boolean | undefined;
+  type?: string | undefined;
+  placeholder?: string | undefined;
+  maxLength?: number | undefined;
+  autocomplete?: string | undefined;
   readonly childElementCount: number;
   readonly children: ArrayLike<LandingEl>;
   readonly content?: { querySelector(selector: string): LandingEl | null } | undefined;
@@ -57,6 +63,8 @@ export interface LandingEl {
   getBoundingClientRect(): { readonly left: number; readonly top: number; readonly width: number };
   pauseAnimations?(): void;
   setCurrentTime?(seconds: number): void;
+  showModal?(): void;
+  close?(): void;
 }
 
 export interface LandingDocument {
@@ -164,24 +172,30 @@ export async function fetchJson(
 
 const JSON_HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json' };
 
+export interface CreateRoomOptions {
+  readonly password?: string | undefined;
+  readonly listed?: boolean | undefined;
+}
+
+const DEFAULT_CREATE_ROOM_OPTIONS = { listed: true } as const;
+
 export async function createRoom(
   fetchImpl: LandingFetch,
   api: string,
   sfu: SfuChoice | null,
   deadlineMs: number,
   signal: AbortSignal,
+  options: CreateRoomOptions = {},
+  storage?: SafeStore | null,
 ): Promise<string> {
-  const payload =
-    sfu !== null
-      ? {
-          roomName: 'Open room',
-          mode: 'rollback',
-          listed: true,
-          hasPassword: false,
-          captureAllowed: true,
-          sfuProvider: sfu,
-        }
-      : { roomName: 'Open room', mode: 'rollback', listed: true, hasPassword: false, captureAllowed: true };
+  const password = options.password && options.password.length > 0 ? options.password : undefined;
+  const listed = password !== undefined ? false : (options.listed ?? DEFAULT_CREATE_ROOM_OPTIONS.listed);
+  const captureAllowed = listed;
+  const basePayload =
+    password !== undefined
+      ? { roomName: 'Open room', mode: 'rollback', listed: false, password, captureAllowed: false }
+      : { roomName: 'Open room', mode: 'rollback', listed, hasPassword: false, captureAllowed };
+  const payload = sfu !== null ? { ...basePayload, sfuProvider: sfu } : basePayload;
   const answer = await fetchJson(
     fetchImpl,
     `${api}/api/v2/rooms`,
@@ -191,6 +205,7 @@ export async function createRoom(
   );
   const roomId = answer.ok ? parseCreatedRoomResponse(answer.body) : null;
   if (roomId === null) throw new Error('room not created');
+  if (password !== undefined) storage?.set('sessionStorage', `kn-room-pw:${roomId}`, password);
   return buildPlayUrl(roomId, { role: 'host', sfu, api });
 }
 
@@ -314,11 +329,31 @@ export function wrapBrowserDocument(doc: Document): LandingDocument {
       set value(v: string | undefined) {
         if (el instanceof HTMLInputElement && v !== undefined) el.value = v;
       },
+      get checked() {
+        return el instanceof HTMLInputElement ? el.checked : undefined;
+      },
+      set checked(v: boolean | undefined) {
+        if (el instanceof HTMLInputElement && v !== undefined) el.checked = v;
+      },
       get disabled() {
         return el instanceof HTMLButtonElement || el instanceof HTMLInputElement ? el.disabled : undefined;
       },
       set disabled(v: boolean | undefined) {
         if ((el instanceof HTMLButtonElement || el instanceof HTMLInputElement) && v !== undefined) el.disabled = v;
+      },
+      set type(v: string | undefined) {
+        if ((el instanceof HTMLButtonElement || el instanceof HTMLInputElement) && v !== undefined) el.type = v;
+      },
+      set placeholder(v: string | undefined) {
+        if (el instanceof HTMLInputElement && v !== undefined) el.placeholder = v;
+      },
+      set maxLength(v: number | undefined) {
+        if (el instanceof HTMLInputElement && v !== undefined) el.maxLength = v;
+      },
+      set autocomplete(v: string | undefined) {
+        if (el instanceof HTMLInputElement && v !== undefined) {
+          el.autocomplete = v as AutoFill;
+        }
       },
       get childElementCount() {
         return el.childElementCount;
@@ -352,12 +387,13 @@ export function wrapBrowserDocument(doc: Document): LandingDocument {
             const key = 'key' in ev && typeof ev.key === 'string' ? ev.key : undefined;
             const clientX = 'clientX' in ev && typeof ev.clientX === 'number' ? ev.clientX : undefined;
             const clientY = 'clientY' in ev && typeof ev.clientY === 'number' ? ev.clientY : undefined;
+            const preventDefault = () => ev.preventDefault();
             listener(
               key !== undefined
-                ? { target, key }
+                ? { target, key, preventDefault }
                 : clientX !== undefined && clientY !== undefined
-                  ? { target, clientX, clientY }
-                  : { target },
+                  ? { target, clientX, clientY, preventDefault }
+                  : { target, preventDefault },
             );
           },
           options,
@@ -397,6 +433,12 @@ export function wrapBrowserDocument(doc: Document): LandingDocument {
       },
       setCurrentTime: (s) => {
         if (el instanceof SVGSVGElement && typeof el.setCurrentTime === 'function') el.setCurrentTime(s);
+      },
+      showModal: () => {
+        if (el instanceof HTMLDialogElement && typeof el.showModal === 'function') el.showModal();
+      },
+      close: () => {
+        if (el instanceof HTMLDialogElement && typeof el.close === 'function') el.close();
       },
     };
     domToEl.set(el, w);
