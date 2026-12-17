@@ -32,7 +32,6 @@ export const HOST_ONLY_CONTROL_IDS = [
   PLAY_IDS.delayPicker,
   PLAY_IDS.rollbackOptions,
   PLAY_IDS.romSharingOptions,
-  PLAY_IDS.earlyVideoOption,
   PLAY_IDS.startBtn,
   PLAY_IDS.toolbarEnd,
 ] as const;
@@ -353,7 +352,6 @@ function buildShown(state: ShellState, activePrimary: PrimaryScreenRootId) {
     [PLAY_IDS.delayPicker]: hostLobby,
     [PLAY_IDS.rollbackOptions]: hostLobby,
     [PLAY_IDS.romSharingOptions]: hostLobby,
-    [PLAY_IDS.earlyVideoOption]: hostLobby,
     [PLAY_IDS.startBtn]: hostLobby,
     [PLAY_IDS.toolbarEnd]: inPlaying && isHost,
     [PLAY_IDS.toolbarResync]: inPlaying && state.mode !== 'streaming' && state.role !== 'spectator',

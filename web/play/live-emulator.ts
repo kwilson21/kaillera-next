@@ -7,7 +7,7 @@ import { mountPlayAudioRuntime } from './play-audio-runtime.ts';
 import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
 import { CoreHost } from './core-host.ts';
 import { queryLiveEmulatorDom } from './dom-bindings.ts';
-import { bindLiveEarlyVideoSetting, isRoomHostSlot } from './engine-boot-options.ts';
+import { isRoomHostSlot } from './engine-boot-options.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
 import type { LiveEmulatorHandle, LiveEmulatorOptions } from './live-emulator-types.ts';
@@ -182,13 +182,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   let [disposed, detach]: [boolean, Array<() => void>] = [false, []];
   const listen = (t: EventTarget, type: string, fn: (ev: Event) => void): void =>
     void [t.addEventListener(type, fn), detach.push(() => t.removeEventListener(type, fn))];
-  const getEarlyVideo = bindLiveEarlyVideoSetting(
-    doc,
-    opts.storage,
-    listen,
-    () => resolveLibraryRole().isHost,
-    (enabled) => session.setEarlyVideo(enabled),
-  );
 
   const resControl = mountDesktopResolutionControl({ doc, storage: opts.storage, anchor: predictorSetting });
   const session = new EngineSession({
@@ -198,7 +191,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     soloRequested,
     getLocalSlot: () => controller.getLocalSlot(),
     getResFactor: resControl.getEffectiveFactor,
-    getEarlyVideo,
     getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
     deferRestoreUntilReady: true,

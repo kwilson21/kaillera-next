@@ -62,9 +62,6 @@
     "rom-sharing-options": "div",
     "opt-rom-sharing": "input",
     "rom-sharing-disclaimer": "p",
-    "early-video-option": "div",
-    "opt-early-video": "input",
-    "early-video-hint": "p",
     "delay-picker": "div",
     "delay-auto": "input",
     "delay-select": "select",
@@ -154,6 +151,21 @@
       "reason": "Tooltip of the removed Dual input mode setting."
     },
     {
+      "id": "early-video-option",
+      "source": "web/play.html",
+      "reason": "Owner decision: EarlyVideoPresentation is baked in on by default in v2; experimental checkbox removed."
+    },
+    {
+      "id": "opt-early-video",
+      "source": "web/play.html",
+      "reason": "Checkbox of the removed Faster rendering experimental toggle."
+    },
+    {
+      "id": "early-video-hint",
+      "source": "web/play.html",
+      "reason": "Tooltip of the removed Faster rendering experimental toggle."
+    },
+    {
       "id": "info-desync-badge",
       "source": "web/play.html",
       "reason": "v1 info overlay desync badge; v2 surfaces desync status via #v2-desync-banner per ADR D14."
@@ -198,10 +210,6 @@
     {
       "id": "delay-select",
       "reason": "Kept; v2 options are 1-12 (prod lists 0-9) with Auto handled by delay-auto."
-    },
-    {
-      "id": "opt-early-video",
-      "reason": "Faster rendering stays until the benchmark-or-scrap verdict (Stage 8); removal is not decided yet."
     },
     {
       "id": "toolbar-logs",

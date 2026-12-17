@@ -2,9 +2,6 @@ import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { EngineBootPlan } from './attempt-plan.ts';
 import type { CoreBootParams } from './core-host.ts';
-import { DEFAULT_HOST_SETTINGS, loadHostSettings, resolveHostSettingsStorage } from './host-settings.ts';
-import type { NeuralStorageLike } from './neural-weights.ts';
-import { PLAY_IDS } from './play-ids.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 
 /** The subset of `CoreHost` the session drives (lets tests substitute a recording fake). */
@@ -79,27 +76,6 @@ export function isRoomHostSlot(view: RoomView | null, localSlot: number | null):
   return (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
 }
 
-export function bindLiveEarlyVideoSetting(
-  doc: Document,
-  storage: NeuralStorageLike | undefined,
-  listen: (t: EventTarget, type: string, fn: (ev: Event) => void) => void,
-  isHost: () => boolean,
-  onToggle: (enabled: boolean) => void,
-): (hostBoot: boolean) => boolean {
-  const resolvedStorage = resolveHostSettingsStorage(storage);
-  const raw = doc.getElementById(PLAY_IDS.optEarlyVideo);
-  const checkbox = typeof HTMLInputElement !== 'undefined' && raw instanceof HTMLInputElement ? raw : null;
-  let override: boolean | null = null;
-  if (checkbox) {
-    listen(checkbox, 'change', () => {
-      override = checkbox.checked;
-      if (isHost()) onToggle(checkbox.checked);
-    });
-  }
-  return (hostBoot: boolean) =>
-    hostBoot ? (override ?? loadHostSettings(resolvedStorage).earlyVideo) : DEFAULT_HOST_SETTINGS.earlyVideo;
-}
-
 export function isSessionHostOrOwner(view: RoomView | null, localSlot: number | null, soloRequested: boolean): boolean {
   if (soloRequested) return true;
   if (!view || view.state !== 'playing' || localSlot === null) return false;
@@ -113,7 +89,7 @@ export function buildEngineBootConfig(input: BuildEngineBootConfigInput): BuiltE
   new Uint8Array(romBuffer).set(rom.bytes);
   const neural = opts.getNeuralConfig?.();
   const isHost = isSessionHostOrOwner(view, opts.getLocalSlot(), opts.soloRequested);
-  const earlyVideo = opts.getEarlyVideo?.(isHost);
+  const earlyVideo = opts.getEarlyVideo?.(isHost) ?? true;
   const baseCore: CoreBootParams = {
     inputSab: opts.inputSab,
     audioSab: opts.audioSab,
@@ -126,9 +102,9 @@ export function buildEngineBootConfig(input: BuildEngineBootConfigInput): BuiltE
     delayFrames: plan.delayFrames,
     mode: plan.mode,
     resFactor: opts.getResFactor?.(Boolean(plan.streamingHost)) ?? 1,
+    earlyVideo,
   };
-  const withEarly: CoreBootParams = earlyVideo !== undefined ? { ...baseCore, earlyVideo } : baseCore;
-  const baseParams: CoreBootParams = plan.streamingHost ? { ...withEarly, streamingHost: true } : withEarly;
+  const baseParams: CoreBootParams = plan.streamingHost ? { ...baseCore, streamingHost: true } : baseCore;
   const params: CoreBootParams = neural
     ? neural.modelB64
       ? { ...baseParams, neuralEnabled: neural.enabled, neuralModelB64: neural.modelB64 }

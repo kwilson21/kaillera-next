@@ -85,7 +85,6 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
   assert.deepEqual(loadHostSettings(null), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(loadHostSettings(createMemoryStorage('{not-json')), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(normalizeHostSettings(['bad']), DEFAULT_HOST_SETTINGS);
-  assert.equal(DEFAULT_HOST_SETTINGS.earlyVideo, true);
   assert.equal(DEFAULT_HOST_SETTINGS.delayFrames, 1);
   assert.deepEqual(
     [0, 99, '7.9', 'nope', Number.NaN].map((v) => clampHostDelayFrames(v)),
@@ -100,10 +99,11 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
     ],
     ['lockstep', 'streaming', 'lockstep', 'classic'],
   );
-  assert.deepEqual(
-    normalizeHostSettings({ mode: 'bogus', resync: 'unknown', earlyVideo: false, delayAuto: false, delayFrames: 42 }),
-    { ...DEFAULT_HOST_SETTINGS, earlyVideo: false, delayAuto: false, delayFrames: 12 },
-  );
+  assert.deepEqual(normalizeHostSettings({ mode: 'bogus', resync: 'unknown', delayAuto: false, delayFrames: 42 }), {
+    ...DEFAULT_HOST_SETTINGS,
+    delayAuto: false,
+    delayFrames: 12,
+  });
 
   const throwingStorage: StorageLike = {
     getItem: () => {
@@ -154,7 +154,6 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
   const modeSelect = reg(PLAY_IDS.modeSelect, new FakeSelect());
   const optListed = reg(PLAY_IDS.optListed, new FakeInput());
   const optResync = reg(PLAY_IDS.optResync, new FakeSelect());
-  const optEarlyVideo = reg(PLAY_IDS.optEarlyVideo, new FakeInput());
   const delayAuto = reg(PLAY_IDS.delayAuto, new FakeInput());
   const delaySelect = reg(PLAY_IDS.delaySelect, new FakeSelect());
   const delayEffective = reg(PLAY_IDS.delayEffective, new FakeEl());
@@ -171,7 +170,6 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
   );
   const dispatches: ShellEvent[] = [];
   const changes: HostSettings[] = [];
-  const earlyVideoChanges: boolean[] = [];
   let shellState: ShellState = { ...initShellState(), role: 'host' };
 
   const binder = bindHostSettingsDom({
@@ -179,7 +177,6 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     storage,
     shellBinder: { getState: () => shellState, dispatch: (ev) => (dispatches.push(ev), shellState) },
     onChange: (next) => changes.push(next),
-    onEarlyVideoChange: (enabled) => earlyVideoChanges.push(enabled),
   });
 
   const vis = () => [classicHint.hidden, rollbackOpts.hidden, delayPicker.hidden];
@@ -197,22 +194,14 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     modeSelect.emitChange();
     assert.deepEqual(vis(), [true, true, true]);
     assert.deepEqual([delayEffective.textContent, changes.at(-1)?.mode], ['', 'streaming']);
-    assert.deepEqual(earlyVideoChanges, []);
 
     modeSelect.value = 'rollback';
     modeSelect.emitChange();
     delayAuto.checked = true;
     delayAuto.emitChange();
-    optEarlyVideo.checked = true;
-    optEarlyVideo.emitChange();
     assert.deepEqual(vis(), [true, false, false]);
     assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (1)']);
-    assert.deepEqual([loadHostSettings(storage).mode, loadHostSettings(storage).earlyVideo], ['rollback', true]);
-    assert.deepEqual(earlyVideoChanges, [true]);
-
-    optEarlyVideo.checked = false;
-    optEarlyVideo.emitChange();
-    assert.deepEqual(earlyVideoChanges, [true, false]);
+    assert.equal(loadHostSettings(storage).mode, 'rollback');
 
     shellState = { ...shellState, role: 'guest' };
     binder.syncVisibility(false);
@@ -371,7 +360,6 @@ test('resolveHostSettingsStorage, WasmCoreModule earlyVideo contract, CoreHost a
     postRemoteAck() {},
     setEarlyVideo: (enabled) => void earlyToggles.push(enabled),
   };
-  const settingsStorage = createMemoryStorage(JSON.stringify({ earlyVideo: true }));
   let localSlot = 0;
   const session = new EngineSession({
     host: hostPort,
@@ -379,8 +367,6 @@ test('resolveHostSettingsStorage, WasmCoreModule earlyVideo contract, CoreHost a
     audioSab: new SharedArrayBuffer(64),
     soloRequested: false,
     getLocalSlot: () => localSlot,
-    getEarlyVideo: (isHost) =>
-      isHost ? loadHostSettings(settingsStorage).earlyVideo : DEFAULT_HOST_SETTINGS.earlyVideo,
     ensureAudioStarted: () => Promise.resolve(48000),
     onSpectating() {},
     onBootFailed: (m) => assert.fail(m),
@@ -390,7 +376,7 @@ test('resolveHostSettingsStorage, WasmCoreModule earlyVideo contract, CoreHost a
   session.applyRoomView(makeRoomView(1, 0));
   const bootPromise = session.setRom(rom);
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(boots[0]?.earlyVideo, true, 'host boots with persisted HostSettings.earlyVideo');
+  assert.equal(boots[0]?.earlyVideo, true, 'host boots with baked-in earlyVideo=true default');
   session.setEarlyVideo(false);
   assert.deepEqual(earlyToggles, [false]);
   const r0 = releaseBoots.shift();
@@ -507,7 +493,7 @@ export async function loadCore(_canvas, _romBuffer, _resFactor, earlyVideo) {
   }
 });
 
-test('mountLiveEmulator reads HostSettings.earlyVideo for host, defaults true for guest, and forwards #opt-early-video toggles', async () => {
+test('mountLiveEmulator always boots with earlyVideo=true even with legacy HostSettings storage', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'kn-live-emu-ev-'));
   const stubs = {
     'core-host': `
@@ -589,17 +575,14 @@ export function bindRomLoader(o) {
     const mod = (await import(`${pathToFileURL(outfile).href}?t=${Date.now()}`)) as {
       mountLiveEmulator: (opts: LiveEmulatorOptions) => LiveEmulatorHandle;
     };
-    const optEarlyVideo = new FakeInput();
-    optEarlyVideo.checked = true;
-    const byId = new Map<string, FakeEl>([[PLAY_IDS.optEarlyVideo, optEarlyVideo]]);
     // SAFETY: bare Document stub providing getElementById for mountLiveEmulator test.
     const doc = Object.assign(Object.create(null) satisfies object as Document, {
       activeElement: null,
-      getElementById: (id: string) => byId.get(id) ?? null,
+      getElementById: () => null,
       addEventListener() {},
       removeEventListener() {},
     });
-    const storage = createMemoryStorage(JSON.stringify({ earlyVideo: true }));
+    const storage = createMemoryStorage(JSON.stringify({ earlyVideo: false }));
     let localSlot = 0;
     let latestView = makeRoomView(1, 0);
     // SAFETY: test double stubs only the LiveEmulatorOptions fields exercised by mountLiveEmulator.
@@ -638,20 +621,12 @@ export function bindRomLoader(o) {
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(probe.boots[0]?.earlyVideo, true);
 
-      optEarlyVideo.checked = false;
-      optEarlyVideo.emitChange();
-      assert.deepEqual(probe.toggles, [false]);
-
       localSlot = 1;
       latestView = makeRoomView(2, 0);
       handle.applyRoomView(latestView);
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(probe.boots[1]?.earlyVideo, true);
-
-      // Non-host guest DOM toggle must not forward setEarlyVideo.
-      optEarlyVideo.checked = true;
-      optEarlyVideo.emitChange();
-      assert.deepEqual(probe.toggles, [false]);
+      assert.deepEqual(probe.toggles, []);
     } finally {
       handle.dispose();
     }

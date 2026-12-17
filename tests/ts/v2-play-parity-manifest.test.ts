@@ -50,11 +50,14 @@ test('manifest IDs equal the pinned prod play.html IDs minus the removed play ID
   assert.deepEqual([...removedFromPlay].sort(), [
     'dual-input-hint',
     'dual-input-option',
+    'early-video-hint',
+    'early-video-option',
     'info-desync-badge',
     'opt-dual-input',
+    'opt-early-video',
   ]);
   assert.deepEqual(Object.keys(manifest.ids).sort(), prodIds.filter((id) => !removedFromPlay.includes(id)).sort());
-  assert.equal(Object.keys(manifest.ids).length, 129);
+  assert.equal(Object.keys(manifest.ids).length, 126);
   assert.equal(manifest.source.commit, '366815627a65c59328e1febf2be22d4b438f1340');
 });
 

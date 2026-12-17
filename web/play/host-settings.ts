@@ -22,7 +22,6 @@ export interface HostSettings {
   readonly mode: HostMode;
   readonly listed: boolean;
   readonly resync: HostResyncMode;
-  readonly earlyVideo: boolean;
   readonly delayAuto: boolean;
   readonly delayFrames: number;
   readonly sfuOnly: boolean;
@@ -32,7 +31,6 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = Object.freeze({
   mode: 'rollback',
   listed: false,
   resync: 'auto',
-  earlyVideo: true,
   delayAuto: true,
   delayFrames: DEFAULT_HOST_DELAY_FRAMES,
   sfuOnly: false,
@@ -84,7 +82,6 @@ const HostSettingsSchema = z.object({
   mode: z.enum(['rollback', 'classic', 'streaming']).catch('rollback'),
   listed: z.boolean().catch(false),
   resync: z.enum(['auto', 'manual', 'off']).catch('auto'),
-  earlyVideo: z.boolean().catch(true),
   delayAuto: z.boolean().catch(true),
   delayFrames: z
     .union([z.number(), z.string(), z.null(), z.undefined()])
