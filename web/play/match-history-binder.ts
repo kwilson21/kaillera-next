@@ -7,6 +7,8 @@ import { PLAY_IDS } from './play-ids.ts';
 
 const MATCH_HISTORY_FETCH_TIMEOUT_MS = 8_000;
 const MATCH_KREC_DOWNLOAD_TIMEOUT_MS = 15_000;
+const PENDING_KREC_POLL_MS = 1_500;
+const PENDING_KREC_MAX_TICKS = 4;
 
 export interface MatchHistoryBinderOptions {
   readonly doc: Document;
@@ -16,6 +18,7 @@ export interface MatchHistoryBinderOptions {
   readonly getAuthToken: () => string | null;
   readonly onToast?: ((message: string, tone?: 'warn' | 'info') => void) | undefined;
   readonly onDownload?: ((matchId: string, rawBytes: Uint8Array) => void) | undefined;
+  readonly pollIntervalMs?: number | undefined;
 }
 
 export interface MatchHistoryBinderHandle {
@@ -73,6 +76,16 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
   const inFlightExports = new Set<number>();
   const rowButtons = new Map<number, HTMLButtonElement>();
   const rowDetach: Array<() => void> = [];
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTicks = 0;
+
+  const stopPendingPoll = (): void => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollTicks = 0;
+  };
 
   const clearRowListeners = (): void => {
     while (rowDetach.length > 0) rowDetach.pop()?.();
@@ -104,8 +117,8 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
     }
 
     inFlightExports.add(attemptId);
-    const btn = rowButtons.get(attemptId) ?? null;
-    if (btn) btn.disabled = true;
+    const startBtn = rowButtons.get(attemptId) ?? null;
+    if (startBtn) startBtn.disabled = true;
     try {
       const signal = makeBoundedSignal(lifecycleAc.signal, MATCH_KREC_DOWNLOAD_TIMEOUT_MS);
       const url = `/api/v2/rooms/${encodeURIComponent(roomId)}/matches/${attemptId}/krec`;
@@ -116,31 +129,40 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
       if (signal) init.signal = signal;
       const res = await fetchImpl(url, init);
       if (disposed) return false;
+      const activeBtn = rowButtons.get(attemptId) ?? null;
       if (res.status === 404) {
         unavailableServerAttempts.add(attemptId);
-        if (btn) {
-          btn.disabled = true;
-          btn.setAttribute?.('title', 'Replay expired or unavailable');
+        if (activeBtn) {
+          activeBtn.disabled = true;
+          activeBtn.setAttribute?.('title', 'Replay expired or unavailable');
         }
         onToast?.('Replay expired or unavailable.', 'warn');
         return false;
       }
+      if (res.status === 403) {
+        if (activeBtn) activeBtn.disabled = false;
+        onToast?.('Replay access requires an updated room session.', 'warn');
+        void refresh();
+        return false;
+      }
       if (!res.ok) {
-        if (btn) btn.disabled = false;
+        if (activeBtn) activeBtn.disabled = false;
         onToast?.('Unable to download replay.', 'warn');
         return false;
       }
       const rawBytes = new Uint8Array(await res.arrayBuffer());
+      const doneBtn = rowButtons.get(attemptId) ?? null;
       if (disposed || rawBytes.byteLength === 0) {
-        if (btn && !disposed) btn.disabled = false;
+        if (doneBtn && !disposed) doneBtn.disabled = false;
         return false;
       }
       deliverDownload(match.matchId, rawBytes);
-      if (btn) btn.disabled = false;
+      if (doneBtn) doneBtn.disabled = false;
       onToast?.('Replay exported (.krec)!', 'info');
       return true;
     } catch {
-      if (btn && !disposed) btn.disabled = false;
+      const errBtn = rowButtons.get(attemptId) ?? null;
+      if (errBtn && !disposed) errBtn.disabled = false;
       if (!disposed) onToast?.('Unable to download replay.', 'warn');
       return false;
     } finally {
@@ -200,7 +222,7 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
       const hasLocal = !isStreaming && localEntry !== null;
       const serverExpired = unavailableServerAttempts.has(match.attemptId);
       const hasServer = !isStreaming && match.krecAvailable && !serverExpired;
-      btn.disabled = !(hasLocal || hasServer);
+      btn.disabled = !(hasLocal || hasServer) || inFlightExports.has(match.attemptId);
 
       const btnTitle = isStreaming
         ? 'Replay export is unavailable for streaming matches'
@@ -230,6 +252,29 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
       fragmentNodes.push(item);
     }
     listEl.replaceChildren?.(...fragmentNodes);
+    const hasPendingServer = matches.some(
+      (m) =>
+        m.status !== 'playing' &&
+        m.mode !== 'streaming' &&
+        !m.krecAvailable &&
+        (m.krecUnavailableReason ?? null) === null &&
+        !unavailableServerAttempts.has(m.attemptId) &&
+        matchKrecStore.get(m.attemptId) === null,
+    );
+    if (!hasPendingServer || (prevState !== null && prevState !== 'lobby')) {
+      stopPendingPoll();
+    } else if (pollTimer === null && !disposed) {
+      pollTicks = 0;
+      const intervalMs = Math.max(5, opts.pollIntervalMs ?? PENDING_KREC_POLL_MS);
+      pollTimer = setInterval(() => {
+        if (disposed || pollTicks >= PENDING_KREC_MAX_TICKS) {
+          stopPendingPoll();
+          return;
+        }
+        pollTicks += 1;
+        void refresh();
+      }, intervalMs);
+    }
   };
 
   const refresh = async (): Promise<void> => {
@@ -252,6 +297,23 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
 
   renderMatches([]);
 
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener(
+      'click',
+      (ev) => {
+        const target = ev.target;
+        if (
+          typeof Element !== 'undefined' &&
+          target instanceof Element &&
+          target.closest('.kn-lobby-tab[data-lobby-tab="matches"]')
+        ) {
+          void refresh();
+        }
+      },
+      { signal: lifecycleAc.signal },
+    );
+  }
+
   return {
     refresh,
     syncRoomView(view) {
@@ -262,6 +324,7 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
       hasSyncedOnce = true;
       prevState = view.state;
       prevAttemptId = view.attemptId;
+      if (view.state !== 'lobby') stopPendingPoll();
       if (firstNonEmptyMount || (enteringLobby && view.attemptId > 0) || attemptChanged) {
         void refresh();
       }
@@ -271,6 +334,7 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
     dispose() {
       if (disposed) return;
       disposed = true;
+      stopPendingPoll();
       lifecycleAc.abort();
       clearRowListeners();
       currentMatches = [];

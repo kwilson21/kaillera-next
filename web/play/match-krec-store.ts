@@ -162,6 +162,10 @@ async function uploadMatchKrecGz(opts: SnapshotAttemptOptions, gzBytes: Uint8Arr
   }
   try {
     const res = await opts.fetchImpl(url, init);
+    if (res.status === 409) {
+      opts.onUploaded?.(opts.attemptId);
+      return false;
+    }
     if (!res.ok) return false;
     opts.onUploaded?.(opts.attemptId);
     return true;
@@ -330,6 +334,37 @@ export interface KrecRuntimeAttemptFields {
   allPlayersConsented: boolean;
   attemptAnyWithdrawn: boolean;
   cachedSessionSave: Uint8Array | null;
+}
+
+/** Resets mutable per-attempt tracking fields in `KrecRuntimeAttemptFields` for a new attempt. */
+export function resetAttemptState(
+  st: KrecRuntimeAttemptFields,
+  info: {
+    readonly attemptId: number;
+    readonly matchId: string;
+    readonly romSha256: string;
+    readonly delay: number;
+    readonly playerCount: number;
+    readonly localSlot: number;
+    readonly coldBoot?: boolean | undefined;
+    readonly mode?: GameMode | undefined;
+  },
+  roomWithdrawn: boolean,
+): void {
+  Object.assign(st, {
+    attemptId: info.attemptId,
+    matchId: info.matchId,
+    romSha256: info.romSha256,
+    delay: info.delay,
+    playerCount: info.playerCount,
+    localSlot: info.localSlot,
+    mode: info.mode ?? 'rollback',
+    coldBoot: info.coldBoot ?? true,
+    recordsTruncated: false,
+    hasMismatch: false,
+    attemptAnyWithdrawn: roomWithdrawn,
+    cachedSessionSave: null,
+  });
 }
 
 /** Builds a schema-valid v2 `KrecHeader` with clamped delay/playerCount and combined checkpoint mode. */

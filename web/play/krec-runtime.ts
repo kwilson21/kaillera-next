@@ -16,6 +16,7 @@ import {
   buildKrecAttemptHeader,
   createMatchKrecStore,
   encodeSharedLifecycleBundle,
+  resetAttemptState,
   snapshotAndMaybeUploadMatchKrec,
   syncToolbarExportButton,
   validateSharedExportPrecondition,
@@ -124,6 +125,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   let coreBuildIdPromise: Promise<string | null> | null = null;
   let resolvedCoreBuildId: string | null = isSha256Hex(opts.launchCoreBuildId) ? opts.launchCoreBuildId : null;
   let disposed = false;
+  let exportInFlight = false;
   let recorder: KrecRecorder | null = null;
   let pendingSaveCapture: Promise<void> | null = null;
   let [lastLocalFrame, diagUploaded, trainingUploaded, segmentSeq, idSeq] = [-1, false, false, 0, 0];
@@ -150,6 +152,11 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       if (id) resolvedCoreBuildId = id;
       return id;
     }));
+  const prefetchCoreBuildId = (): void => {
+    if (!resolvedCoreBuildId && st.attemptId > 0 && hasActiveConsent() && st.coldBoot && st.mode !== 'streaming') {
+      void ensureCoreBuildId();
+    }
+  };
   const nextIdemKey = (prefix: string): string => {
     idSeq += 1;
     const rand = opts.randomId ? opts.randomId() : (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${idSeq}`);
@@ -327,6 +334,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
   syncExportButton();
 
   async function exportSharedReplay(): Promise<KrecUploadOutcome> {
+    if (exportInFlight) return failOutcome('shared', 'export-in-flight');
     const check = validateSharedExportPrecondition({
       recorder,
       hasActiveConsent: hasActiveConsent(),
@@ -339,34 +347,27 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       opts.onToast?.(check.message, 'warn');
       return failOutcome('shared', check.reason);
     }
-    const res = await uploadLifecycleBundle('shared', {
-      sharedRecords: check.records,
-      abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
-    });
-    opts.onToast?.(
-      res.uploaded ? 'Replay exported (.krec)!' : 'Unable to export replay.',
-      res.uploaded ? 'info' : 'warn',
-    );
-    return res;
+    exportInFlight = true;
+    try {
+      const res = await uploadLifecycleBundle('shared', {
+        sharedRecords: check.records,
+        abortCheck: () => (!hasActiveConsent() ? 'consent-withdrawn-or-missing' : null),
+      });
+      opts.onToast?.(
+        res.uploaded ? 'Replay exported (.krec)!' : 'Unable to export replay.',
+        res.uploaded ? 'info' : 'warn',
+      );
+      return res;
+    } finally {
+      exportInFlight = false;
+    }
   }
 
   return {
     startAttempt(info) {
       if (disposed || !isSha256Hex(info.romSha256) || info.attemptId <= 0) return;
-      Object.assign(st, {
-        attemptId: info.attemptId,
-        matchId: info.matchId,
-        romSha256: info.romSha256,
-        delay: info.delay,
-        playerCount: info.playerCount,
-        localSlot: info.localSlot,
-        mode: info.mode ?? 'rollback',
-        coldBoot: info.coldBoot ?? true,
-        recordsTruncated: false,
-        hasMismatch: false,
-        attemptAnyWithdrawn: roomWithdrawn,
-        cachedSessionSave: null,
-      });
+      resetAttemptState(st, info, roomWithdrawn);
+      prefetchCoreBuildId();
       [pendingSaveCapture, lastLocalFrame, diagUploaded, trainingUploaded, segmentSeq] = [null, -1, false, false, 0];
       seenRemoteFrames.fill(-1);
       recorder = new KrecRecorder(
@@ -391,6 +392,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
       st.allPlayersConsented = state.allPlayersConsented;
       roomWithdrawn = state.anyContributorWithdrawn;
       if (state.anyContributorWithdrawn && st.attemptId > 0) st.attemptAnyWithdrawn = true;
+      prefetchCoreBuildId();
       syncExportButton();
     },
     async captureSessionSave(readSessionSave) {
@@ -458,9 +460,7 @@ export function createKrecRuntime(opts: KrecRuntimeOptions): KrecRuntimeHandle {
     },
     async flushTrainingOnAttemptEnd(flushOpts) {
       if (trainingUploaded) return failOutcome('training', 'already-uploaded');
-      if (!hasActiveConsent()) {
-        return failOutcome('training', 'consent-withdrawn-or-missing');
-      }
+      if (!hasActiveConsent()) return failOutcome('training', 'consent-withdrawn-or-missing');
       if (!recorder || recorder.getArrivalSampleCount() === 0) return failOutcome('training', 'no-arrival-samples');
       trainingUploaded = true;
       segmentSeq += 1;
