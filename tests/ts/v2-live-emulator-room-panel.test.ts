@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
-import { WIRE_VERSION } from '../../shared/constants.ts';
+import { INPUT_WIRE_VERSION } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import type { DesyncNotice } from '../../web/netcode/rollback-types.ts';
@@ -303,7 +303,7 @@ test('host flow: selecting a ROM in lobby keeps overlay visible and enables Star
     startBtn.click();
     assert.equal(started.length, 1, 'Start Game sends start-attempt for the host');
     assert.equal(started[0]?.mode, 'rollback', 'default mode-select sends rollback');
-    assert.equal(started[0]?.delay, 2, 'checked delay-auto overrides select value with Auto (2f)');
+    assert.equal(started[0]?.delay, 1, 'checked delay-auto overrides select value with Auto (1)');
     delayAuto.checked = false;
     for (const fn of delayAuto.handlers) fn();
     assert.equal(delaySelect.disabled, false, 'unchecking delay-auto enables manual delay-select');
@@ -323,7 +323,7 @@ test('host flow: selecting a ROM in lobby keeps overlay visible and enables Star
     assert.ok(onInputsCb);
     const forged = new Uint8Array(
       encodeInputPacket({
-        version: WIRE_VERSION,
+        version: INPUT_WIRE_VERSION,
         attemptId: 1,
         slot: 2,
         startFrame: 0,
@@ -335,7 +335,7 @@ test('host flow: selecting a ROM in lobby keeps overlay visible and enables Star
     assert.deepEqual([probe.remoteInputs.length, probe.remoteAcks.length], [0, 0]);
     const matched = new Uint8Array(
       encodeInputPacket({
-        version: WIRE_VERSION,
+        version: INPUT_WIRE_VERSION,
         attemptId: 1,
         slot: 1,
         startFrame: 0,
@@ -520,11 +520,11 @@ test('Slice B2 wires auto delay RTT selection, neural toggle/weights, gap-ask re
     probe.onRom?.({ sha256: 'a'.repeat(64), name: 'Smash 64', bytes: new Uint8Array([1]), sizeBytes: 1, savedAtMs: 0 });
     await new Promise((r) => setTimeout(r, 15));
 
-    // Disconnected RTT is ignored -> falls back to 2f; connected 134ms RTT -> Auto (4f).
+    // Disconnected RTT is ignored -> falls back to 1f; connected 134ms RTT -> 1f; 267ms RTT -> Auto (4).
     rttConnected = false;
     handle.applyRoomView(currentView);
-    assert.equal(handle.getAutoDelayFrames(), 2);
-    assert.equal(delayEffective.textContent, 'Auto (2)');
+    assert.equal(handle.getAutoDelayFrames(), 1);
+    assert.equal(delayEffective.textContent, 'Auto (1)');
 
     rttConnected = true;
     rttMs = 134;
@@ -708,10 +708,10 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     await new Promise((r) => setTimeout(r, 15));
     shellBinder.noteOwnRom(true, currentView);
 
-    // Unmeasured SFU RTT lands on fallback 2f; rollback subtracts 4f budget (134ms -> 1f, 200ms -> 2f).
+    // Unmeasured SFU RTT lands on fallback 1f; rollback subtracts 4f budget (134ms -> 1f, 200ms -> 2f).
     handle.applyRoomView(currentView);
-    assert.equal(handle.getAutoDelayFrames(), 2);
-    assert.equal(delayEffective.textContent, 'Auto (2)');
+    assert.equal(handle.getAutoDelayFrames(), 1);
+    assert.equal(delayEffective.textContent, 'Auto (1)');
     measuredRtt = 134;
     handle.applyRoomView(currentView);
     assert.equal(handle.getAutoDelayFrames(), 1);
@@ -833,7 +833,7 @@ test('Slice B2 playing-state stall recovery (#570): retry syncs ShellBinder back
     for (const buttons of [0x8000, 0]) {
       const f = [{ ...NEUTRAL_INPUT, buttons }];
       const p = encodeInputPacket({
-        version: WIRE_VERSION,
+        version: INPUT_WIRE_VERSION,
         attemptId: 4,
         slot: 1,
         startFrame: 0,

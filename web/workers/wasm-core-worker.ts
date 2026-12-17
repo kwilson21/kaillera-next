@@ -5,7 +5,19 @@ import { InputSabReader } from '../input/input-sab.ts';
 import { loadCore, type LoadedCore } from './core-bindings.ts';
 import { createAudioDrain } from './core-audio-drain.ts';
 import { handleReadSessionSave } from './core-save-bridge.ts';
-import { EngineDriver, normalizeAttempt, type DriverHost } from './engine-driver.ts';
+import { EngineDriver, normalizeAttempt } from './engine-driver.ts';
+import {
+  applyRemoteAckAndWake,
+  applyRemoteBatchAndWake,
+  applyRemoteInputAndWake,
+  applySealAndPostTail,
+  createDriverHost,
+  MAX_EARLY_REMOTE_INPUTS,
+  MAX_EARLY_SEALS,
+  sampleCanvasRenderHash,
+  type EarlyRemoteEntry,
+  type EarlySeal,
+} from './worker-driver-host.ts';
 import type { WasmWorkerBootMessage, WasmWorkerInMessage, WasmWorkerOutMessage } from './worker-protocol.ts';
 
 /**
@@ -25,12 +37,7 @@ const scope = globalThis satisfies object as DedicatedWorkerHost;
 const post = (msg: WasmWorkerOutMessage): void => scope.postMessage(msg);
 
 /** Remote inputs that arrive while the (async, multi-second) WASM boot is still running wait here. */
-const MAX_EARLY_REMOTE_INPUTS = 8192;
-const MAX_EARLY_SEALS = 16;
-const SEAL_TAIL_CHUNK_MAX = 512;
 export const OG_CAPTURE_MAX_BYTES = 50 * 1024;
-type EarlyRemoteInput = { readonly slot: number; readonly frame: number; readonly input: N64Input };
-type EarlySeal = { readonly departedSlot: number; readonly sealFrame: number };
 type PendingFrameCapture = {
   readonly generation: number;
   readonly requestId: number;
@@ -46,7 +53,8 @@ let core: LoadedCore | null = null;
 let activeCanvas: OffscreenCanvas | null = null;
 let driver: EngineDriver | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
-let earlyRemote: EarlyRemoteInput[] = [];
+let earlyRemote: EarlyRemoteEntry[] = [];
+let earlyRemoteFrames = 0;
 let earlyStreaming = new Map<number, N64Input>();
 let earlySeals: EarlySeal[] = [];
 let earlyDisconnectedMask = 0;
@@ -84,71 +92,10 @@ function pump(): void {
   }
 }
 
-function makeHost(gen: number, input: InputSabReader, drain: () => void): DriverHost {
-  return {
-    nowMs: () => performance.now(),
-    readLocalInput: () => input.consumeForward(),
-    sendLocalInput: (p) =>
-      post(
-        p.targetSlot !== undefined
-          ? { kind: 'local-input', generation: gen, ...p }
-          : {
-              kind: 'local-input',
-              generation: gen,
-              attemptId: p.attemptId,
-              slot: p.slot,
-              startFrame: p.startFrame,
-              ackFrame: p.ackFrame,
-              frames: p.frames,
-            },
-      ),
-    emitLocalInputRecord: (p) =>
-      post({
-        kind: 'local-input',
-        generation: gen,
-        attemptId: p.attemptId,
-        slot: p.slot,
-        startFrame: p.frame,
-        ackFrame: 0,
-        frames: [p.input],
-        localOnly: true,
-      }),
-    onStepped: (simFrame) => {
-      drain();
-      capturePostStepFrame(gen, simFrame);
-      if ((simFrame & 1) === 0) reportNativePause(gen, core?.readNativePause?.(loadedRomSha256) ?? null);
-    },
-    emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
-    emitConfirmedHash: (attemptId, frame, hash) =>
-      post({ kind: 'confirmed-hash', generation: gen, attemptId, frame, hash }),
-    emitGapAsk: (p) => post({ kind: 'gap-ask', generation: gen, ...p }),
-    emitStalled: (waitingSlots, elapsedMs) => post({ kind: 'stalled', generation: gen, waitingSlots, elapsedMs }),
-    emitStallCleared: () => post({ kind: 'stall-cleared', generation: gen }),
-    fail: (code, message) => {
-      cancelTimer();
-      post({ kind: 'error', generation: gen, code, message });
-    },
-  };
-}
-
 function reportNativePause(gen: number, next: NativePause | null): void {
   if (nativePauseEqual(lastNativePause, next)) return;
   lastNativePause = next;
   post({ kind: 'native-pause', generation: gen, pause: next });
-}
-
-function applySealAndPostTail(d: EngineDriver, gen: number, departedSlot: number, sealFrame: number): void {
-  const tail = d.applySealFrame(departedSlot, sealFrame);
-  for (let i = 0; i < tail.length; i += SEAL_TAIL_CHUNK_MAX) {
-    post({
-      kind: 'seal-tail',
-      generation: gen,
-      attemptId: d.getAttemptId(),
-      departedSlot,
-      sealFrame,
-      inputs: tail.slice(i, i + SEAL_TAIL_CHUNK_MAX),
-    });
-  }
 }
 
 const clamp = (v: number, lo: number, hi: number, fb: number): number =>
@@ -254,32 +201,25 @@ function capturePostStepFrame(gen: number, simFrame: number): void {
     });
 }
 
-function sampleCanvasRenderHash(canvas: OffscreenCanvas | null): number {
-  if (!canvas || !canvas.width || !canvas.height) return 0;
-  try {
-    const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
-    if (!gl || gl.isContextLost() || gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)) return 0;
-    const [w, h] = [gl.drawingBufferWidth, gl.drawingBufferHeight];
-    if (!w || !h) return 0;
-    const pixels = new Uint8Array(w * h * 4);
-    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    let hash = 2166136261;
-    const step = Math.max(4, Math.floor(pixels.length / 4096) & ~3);
-    for (let i = 0; i < pixels.length; i += step) {
-      hash = Math.imul(hash ^ (pixels[i] ?? 0), 16777619) >>> 0;
-    }
-    return hash;
-  } catch {
-    return 0;
-  }
+function pauseForSnapshot(): void {
+  driver?.pause();
+  cancelTimer();
+  clearPendingCapture();
 }
 
-function resetEarlyState(): void {
+function resetWorkerQueues(): void {
   resetCapture();
+  activeCanvas = null;
+  earlyRemote = [];
+  earlyRemoteFrames = 0;
   earlyStreaming.clear();
-  [activeCanvas, earlyRemote, earlySeals, earlyDisconnectedMask] = [null, [], [], 0];
-  [earlyNeuralEnabled, earlyNeuralModelB64, earlyVideoOverride] = [null, null, null];
-  [loadedRomSha256, lastNativePause] = [null, null];
+  earlySeals = [];
+  earlyDisconnectedMask = 0;
+  earlyNeuralEnabled = null;
+  earlyNeuralModelB64 = null;
+  earlyVideoOverride = null;
+  loadedRomSha256 = null;
+  lastNativePause = null;
 }
 
 async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
@@ -312,7 +252,17 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyNeuralEnabled = null;
     const ring = new SabAudioRing(msg.audioSab);
     const drain = createAudioDrain(loaded.mod, ring, msg.audioSampleRate > 0 ? msg.audioSampleRate : 48000);
-    const host = makeHost(gen, new InputSabReader(msg.inputSab), drain);
+    const host = createDriverHost({
+      generation: gen,
+      input: new InputSabReader(msg.inputSab),
+      drain,
+      onSteppedPostDrain: (stepGen, simFrame) => {
+        capturePostStepFrame(stepGen, simFrame);
+        if ((simFrame & 1) === 0) reportNativePause(stepGen, core?.readNativePause?.(loadedRomSha256) ?? null);
+      },
+      post,
+      cancelTimer,
+    });
     const { attemptId, localSlot, activeSlotMask, delayFrames, mode, streamingHost } = msg;
     const d = new EngineDriver(
       loaded.bridge,
@@ -322,11 +272,12 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
         : { attemptId, localSlot, activeSlotMask, delayFrames, mode },
     );
     driver = d;
-    for (const q of earlyRemote) d.feedRemote(q.slot, q.frame, q.input);
+    for (const q of earlyRemote) d.feedRemoteBatch(q.slot, q.startFrame, q.frames, q.ackFrame);
     earlyRemote = [];
+    earlyRemoteFrames = 0;
     for (const [slot, inp] of earlyStreaming) d.feedStreamingInput(slot, inp);
     earlyStreaming.clear();
-    for (const s of earlySeals) applySealAndPostTail(d, gen, s.departedSlot, s.sealFrame);
+    for (const s of earlySeals) applySealAndPostTail(d, gen, s.departedSlot, s.sealFrame, post);
     earlySeals = [];
     if (earlyDisconnectedMask !== 0) d.setDisconnectedSlots(earlyDisconnectedMask);
     earlyDisconnectedMask = 0;
@@ -334,7 +285,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
     schedule(0);
   } catch (err) {
-    resetEarlyState();
+    resetWorkerQueues();
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
   }
@@ -343,7 +294,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
 async function handleStop(gen: number): Promise<void> {
   if (stopRequested) return;
   stopRequested = true;
-  resetEarlyState();
+  resetWorkerQueues();
   cancelTimer();
   driver?.stop();
   driver = null;
@@ -366,16 +317,24 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     return;
   }
   if (msg.generation !== generation) return;
-  if (msg.kind === 'remote-input') {
-    if (driver) driver.feedRemote(msg.slot, msg.frame, msg.input);
-    else if (pendingBoot && !stopRequested && earlyRemote.length < MAX_EARLY_REMOTE_INPUTS) {
-      earlyRemote.push({ slot: msg.slot, frame: msg.frame, input: msg.input });
+  if (msg.kind === 'remote-input-batch') {
+    if (driver) {
+      applyRemoteBatchAndWake(driver, msg.slot, msg.startFrame, msg.frames, msg.ackFrame, schedule);
+    } else if (pendingBoot && !stopRequested && earlyRemoteFrames < MAX_EARLY_REMOTE_INPUTS) {
+      earlyRemote.push({ slot: msg.slot, startFrame: msg.startFrame, frames: msg.frames, ackFrame: msg.ackFrame });
+      earlyRemoteFrames += msg.frames.length;
+    }
+  } else if (msg.kind === 'remote-input') {
+    if (driver) applyRemoteInputAndWake(driver, msg.slot, msg.frame, msg.input, schedule);
+    else if (pendingBoot && !stopRequested && earlyRemoteFrames < MAX_EARLY_REMOTE_INPUTS) {
+      earlyRemote.push({ slot: msg.slot, startFrame: msg.frame, frames: [msg.input] });
+      earlyRemoteFrames += 1;
     }
   } else if (msg.kind === 'streaming-input') {
     if (driver) driver.feedStreamingInput(msg.slot, msg.input);
     else if (pendingBoot && !stopRequested) earlyStreaming.set(msg.slot, msg.input);
   } else if (msg.kind === 'remote-ack') {
-    driver?.noteRemoteAck(msg.slot, msg.ackFrame); // acks that precede the driver carry no news: dropped
+    if (driver) applyRemoteAckAndWake(driver, msg.slot, msg.ackFrame, schedule); // acks that precede the driver carry no news: dropped
   } else if (msg.kind === 'gap-ask') {
     driver?.handleGapAsk(msg.fromSlot, msg.targetSlot, msg.fromFrame, msg.toFrame);
   } else if (msg.kind === 'set-early-video') {
@@ -396,7 +355,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
       highestContiguousFrame: driver ? driver.getHighestContiguous(msg.departedSlot) : -1,
     });
   } else if (msg.kind === 'seal-slot') {
-    if (driver) applySealAndPostTail(driver, msg.generation, msg.departedSlot, msg.sealFrame);
+    if (driver) applySealAndPostTail(driver, msg.generation, msg.departedSlot, msg.sealFrame, post, schedule);
     else if (pendingBoot && !stopRequested && earlySeals.length < MAX_EARLY_SEALS) {
       earlySeals.push({ departedSlot: msg.departedSlot, sealFrame: msg.sealFrame });
     }
@@ -404,9 +363,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     if (driver) driver.setDisconnectedSlots(msg.mask);
     else if (pendingBoot && !stopRequested) earlyDisconnectedMask = msg.mask;
   } else if (msg.kind === 'pause') {
-    driver?.pause();
-    cancelTimer();
-    clearPendingCapture();
+    pauseForSnapshot();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
       lastNativePause = null;
@@ -415,22 +372,17 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     }
   } else if (msg.kind === 'export-checkpoint-snapshot') {
     const { generation: gen, requestId } = msg;
-    const d = driver;
-    const c = core;
-    if (stopRequested || !c || !d || d.isStopped() || d.isPaused()) {
+    const [d, c] = [driver, core];
+    const failCp = () =>
       post({ kind: 'checkpoint-snapshot-exported', generation: gen, requestId, frame: -1, snapshotBytes: null });
-      return;
-    }
+    if (stopRequested || !c || !d || d.isStopped() || d.isPaused()) return failCp();
     let snap: Uint8Array | null = null;
     try {
       snap = c.exportSnapshot(-1);
     } catch {
       snap = null;
     }
-    if (!snap || snap.byteLength < 12) {
-      post({ kind: 'checkpoint-snapshot-exported', generation: gen, requestId, frame: -1, snapshotBytes: null });
-      return;
-    }
+    if (!snap || snap.byteLength < 12) return failCp();
     const copy = snap.slice();
     const frame = new DataView(copy.buffer, copy.byteOffset, copy.byteLength).getInt32(8, true);
     scope.postMessage(
@@ -438,9 +390,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
       [copy.buffer],
     );
   } else if (msg.kind === 'export-resync-snapshot') {
-    driver?.pause();
-    cancelTimer();
-    clearPendingCapture();
+    pauseForSnapshot();
     const { generation, requestId } = msg;
     const [d, c] = [driver, core];
     const target = d && msg.targetFrame >= 0 ? msg.targetFrame : (d?.getConfirmedFrame() ?? -1);
@@ -451,9 +401,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     const frame = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8, true);
     scope.postMessage({ kind: 'resync-snapshot-exported', generation, requestId, frame, snapshotBytes: ab }, [ab]);
   } else if (msg.kind === 'install-resync-snapshot') {
-    driver?.pause();
-    cancelTimer();
-    clearPendingCapture();
+    pauseForSnapshot();
     const { generation, requestId, snapshotBytes } = msg;
     const frame = snapshotBytes.byteLength >= 12 ? new DataView(snapshotBytes).getInt32(8, true) : msg.targetFrame;
     const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
@@ -465,16 +413,14 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     post({ kind: 'resync-snapshot-installed', generation, requestId, frame, ok });
   } else if (msg.kind === 'capture-frame') {
     clearPendingCapture();
-    if (
-      !driver ||
-      driver.isStopped() ||
-      driver.isPaused() ||
-      !activeCanvas?.width ||
-      !activeCanvas.height ||
-      typeof OffscreenCanvas === 'undefined'
-    ) {
-      return postCaptured(msg.generation, msg.requestId, driver ? driver.getSimFrame() : -1);
-    }
+    const okCap =
+      driver &&
+      !driver.isStopped() &&
+      !driver.isPaused() &&
+      activeCanvas?.width &&
+      activeCanvas.height &&
+      typeof OffscreenCanvas !== 'undefined';
+    if (!okCap) return postCaptured(msg.generation, msg.requestId, driver ? driver.getSimFrame() : -1);
     pendingFrameCapture = {
       generation: msg.generation,
       requestId: msg.requestId,

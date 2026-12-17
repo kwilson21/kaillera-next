@@ -7,6 +7,8 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import type { RoomView, SeatView } from '../../shared/protocol/room-schemas.ts';
 import { createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
+import { createGamepadManager } from '../../web/input/gamepad-manager.ts';
+import { createGamepadSettingsCache, RANGE_CACHE_MS } from '../../web/input/gamepad-settings-cache.ts';
 import { createInputSab } from '../../web/input/input-sab.ts';
 import {
   CoreHost,
@@ -84,10 +86,10 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
   assert.deepEqual(loadHostSettings(createMemoryStorage('{not-json')), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(normalizeHostSettings(['bad']), DEFAULT_HOST_SETTINGS);
   assert.equal(DEFAULT_HOST_SETTINGS.earlyVideo, true);
-  assert.equal(DEFAULT_HOST_SETTINGS.delayFrames, 2);
+  assert.equal(DEFAULT_HOST_SETTINGS.delayFrames, 1);
   assert.deepEqual(
     [0, 99, '7.9', 'nope', Number.NaN].map((v) => clampHostDelayFrames(v)),
-    [1, 12, 7, 2, 2],
+    [1, 12, 7, 1, 1],
   );
   assert.deepEqual(
     [
@@ -119,7 +121,7 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
     showClassicHint: false,
     showRollbackOptions: true,
     showDelayPicker: true,
-    effectiveDelayText: 'Auto (2)',
+    effectiveDelayText: 'Auto (1)',
   });
   assert.deepEqual(
     deriveHostControlsView({ ...DEFAULT_HOST_SETTINGS, mode: 'classic', delayAuto: false, delayFrames: 6 }),
@@ -204,7 +206,7 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     optEarlyVideo.checked = true;
     optEarlyVideo.emitChange();
     assert.deepEqual(vis(), [true, false, false]);
-    assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (2)']);
+    assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (1)']);
     assert.deepEqual([loadHostSettings(storage).mode, loadHostSettings(storage).earlyVideo], ['rollback', true]);
     assert.deepEqual(earlyVideoChanges, [true]);
 
@@ -665,4 +667,109 @@ export function bindRomLoader(o) {
     else globalThis.HTMLSelectElement = prevSel;
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('gamepad-settings-cache caches getRange, getDeadzone, and getSensitivity across 1000ms and refreshes on TTL/invalidation', () => {
+  const store = new Map<string, string>([
+    ['kn-analog-range', '80'],
+    ['kn-analog-sensitivity', '1.5'],
+    ['kn-deadzone-lx', '0.25'],
+    ['kn-deadzone-ly', '0.2'],
+  ]);
+  let reads = 0;
+  let nowMs = 0;
+  let romHash: string | null = null;
+  const storage = {
+    getItem(key: string): string | null {
+      reads += 1;
+      return store.get(key) ?? null;
+    },
+    setItem(key: string, value: string): void {
+      store.set(key, value);
+    },
+    removeItem(key: string): void {
+      store.delete(key);
+    },
+  };
+
+  const cache = createGamepadSettingsCache({
+    storage,
+    getRomHash: () => romHash,
+    now: () => nowMs,
+  });
+
+  assert.equal(RANGE_CACHE_MS, 1000);
+  assert.equal(cache.getRange(), 80);
+  assert.equal(cache.getSensitivity(), 1.5);
+  assert.equal(cache.getDeadzone('kn-deadzone-lx'), 0.25);
+  assert.equal(cache.getDeadzone('kn-deadzone-ly'), 0.2);
+  const initialReads = reads;
+  assert.equal(initialReads, 4);
+
+  // Repeated calls within 1000 ms must hit cache with zero storage reads.
+  nowMs = 999;
+  store.set('kn-analog-range', '90');
+  store.set('kn-analog-sensitivity', '2.0');
+  store.set('kn-deadzone-lx', '0.4');
+  assert.equal(cache.getRange(), 80);
+  assert.equal(cache.getSensitivity(), 1.5);
+  assert.equal(cache.getDeadzone('kn-deadzone-lx'), 0.25);
+  assert.equal(cache.getDeadzone('kn-deadzone-ly'), 0.2);
+  assert.equal(reads, initialReads);
+
+  // Reaching TTL (>= 1000 ms) refreshes values from storage.
+  nowMs = 1000;
+  assert.equal(cache.getRange(), 90);
+  assert.equal(cache.getSensitivity(), 2.0);
+  assert.equal(cache.getDeadzone('kn-deadzone-lx'), 0.4);
+  assert.equal(reads, initialReads + 3);
+
+  // clearCache invalidates immediately even within TTL.
+  nowMs = 1200;
+  store.set('kn-deadzone-lx', '0.1');
+  assert.equal(cache.getDeadzone('kn-deadzone-lx'), 0.4);
+  cache.clearCache();
+  assert.equal(cache.getDeadzone('kn-deadzone-lx'), 0.1);
+
+  // Per-ROM hash switch bypasses stale global cache and reads game-scoped override even if equal to fallback.
+  romHash = 'rom-hash-1';
+  store.set('kn-gamepad:rom-hash-1:kn-analog-range', '66');
+  assert.equal(cache.getRange(), 66);
+
+  // End-to-end GamepadManager.readGamepad() performs zero storage reads on hot frames and invalidates on setSetting().
+  reads = 0;
+  nowMs = 0;
+  romHash = null;
+  const pad = {
+    id: 'Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)',
+    mapping: 'standard',
+    connected: true,
+    buttons: Array.from({ length: 18 }, () => ({ pressed: false })),
+    axes: [0.5, -0.5, 0, 0],
+  };
+  const manager = createGamepadManager({
+    getGamepads: () => [pad],
+    storage,
+    getRomHash: () => romHash,
+    now: () => nowMs,
+    listen: () => {},
+    unlisten: () => {},
+    every: () => () => {},
+    warn: () => {},
+  });
+  manager.start({ playerSlot: 0 });
+  manager.stop();
+  const readsAfterStart = reads;
+  assert.ok(manager.readGamepad(0) !== null);
+  const readsAfterFirstRead = reads;
+  assert.ok(readsAfterFirstRead > readsAfterStart);
+
+  for (let frame = 1; frame < 60; frame += 1) {
+    nowMs = frame * 16;
+    assert.ok(manager.readGamepad(0) !== null);
+  }
+  assert.equal(reads, readsAfterFirstRead, 'readGamepad() within 1000ms performs zero storage.getItem calls');
+
+  manager.setSetting('kn-deadzone-lx', 0.9);
+  assert.equal(manager.readGamepad(0)?.lx, 0, 'setSetting() invalidates cached deadzone immediately');
 });

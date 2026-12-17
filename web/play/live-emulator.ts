@@ -187,8 +187,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     opts.storage,
     listen,
     () => resolveLibraryRole().isHost,
-    (v) => session.setEarlyVideo(v),
+    (enabled) => session.setEarlyVideo(enabled),
   );
+
   const resControl = mountDesktopResolutionControl({ doc, storage: opts.storage, anchor: predictorSetting });
   const session = new EngineSession({
     host,
@@ -278,14 +279,15 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   });
 
   let lastLibraryKey = '';
+  const isHostPlay = (view: RoomView | null, slot: number | null) =>
+    soloRequested || !view || (slot !== null && isRoomHost(view, slot));
   const resolveLibraryRole = () => {
     if (soloRequested) return { isHost: true, isSpectator: false };
     const view = controller.getLatestView();
-    if (!view) return { isHost: true, isSpectator: false };
     const localSlot = controller.getLocalSlot();
-    return localSlot === null
+    return view && localSlot === null
       ? { isHost: false, isSpectator: true }
-      : { isHost: isRoomHost(view, localSlot), isSpectator: false };
+      : { isHost: isHostPlay(view, localSlot), isSpectator: false };
   };
 
   const applyLoadedRom = (record: LoadedRomRecord): Promise<void> => {
@@ -323,7 +325,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     delayEffective.textContent = formatEffectiveDelayText(
       delayAuto?.checked ?? true,
       getAutoDelayFrames(),
-      Number(delaySelect?.value ?? 2),
+      Number(delaySelect?.value ?? 1),
       mode,
     );
   };

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { WIRE_VERSION } from '../../shared/constants.ts';
+import { INPUT_WIRE_VERSION } from '../../shared/constants.ts';
 import { decodeInputPacket, encodeInputPacket, inputsEqual, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import { WIZARD_STEPS } from '../../web/input/remap-step.ts';
 import {
@@ -123,7 +123,7 @@ test('wire-codec round-trips all 16 button bits and +-83 axes losslessly', () =>
   for (let i = 0; i < samples.length; i += 1) {
     const sample = samples[i]!;
     const encoded = encodeInputPacket({
-      version: WIRE_VERSION,
+      version: INPUT_WIRE_VERSION,
       attemptId: 1,
       slot: i % 4,
       startFrame: 10 + i,
