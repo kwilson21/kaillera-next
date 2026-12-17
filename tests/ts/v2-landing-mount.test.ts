@@ -209,13 +209,45 @@ describe('mountLandingV2Dom', () => {
       await sleep(10);
     };
 
-    // Cancel path leaves create-btn enabled and does not navigate
+    // Cancel path (button + Escape cancel event) leaves create-btn enabled and does not navigate
     doc.el('create-btn').click();
     const cancelDlg = doc.body.querySelector('.kn-create-room-dialog');
     assert.ok(cancelDlg);
     cancelDlg.children[0]!.children[4]!.children[0]!.click();
     assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
     assert.deepEqual(navs, []);
+
+    doc.el('create-btn').click();
+    const escDlg = doc.body.querySelector('.kn-create-room-dialog');
+    assert.ok(escDlg);
+    escDlg.emit('cancel');
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
+    assert.deepEqual(navs, []);
+
+    // Clearing password restores both checked and unchecked listing choices
+    doc.el('create-btn').click();
+    const toggleDlg = doc.body.querySelector('.kn-create-room-dialog');
+    assert.ok(toggleDlg);
+    const toggleForm = toggleDlg.children[0]!;
+    const togglePw = toggleForm.children[2]!.children[1]!;
+    const toggleListed = toggleForm.children[3]!.children[0]!;
+    assert.equal(toggleListed.checked, true);
+    togglePw.value = 'temp';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'false|true');
+    togglePw.value = '';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'true|false');
+    toggleListed.checked = false;
+    toggleListed.emit('change');
+    togglePw.value = 'temp2';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'false|true');
+    togglePw.value = '';
+    togglePw.emit('input');
+    assert.equal(`${toggleListed.checked}|${toggleListed.disabled}`, 'false|false');
+    toggleDlg.emit('cancel');
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
 
     await submitCreate();
     assert.equal(doc.el('create-btn').disabled, false);
@@ -331,7 +363,10 @@ describe('mountLandingV2Dom', () => {
     await openAndSubmit();
     await flush();
     assert.ok(doc.body.querySelector('.kn-site-toast'));
+    doc.el('create-btn').click();
+    assert.ok(doc.body.querySelector('.kn-create-room-dialog'));
     h.dispose();
     assert.equal(doc.body.querySelector('.kn-site-toast'), null);
+    assert.equal(doc.body.querySelector('.kn-create-room-dialog'), null);
   });
 });
