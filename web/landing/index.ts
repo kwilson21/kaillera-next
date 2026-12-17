@@ -1,4 +1,5 @@
 import { mountSiteChrome } from '../site/site-chrome.ts';
+import { openCreateRoomDialog } from './create-room-dialog.ts';
 import { createBoardRenderer, createHostReturnController } from './landing-board.ts';
 import {
   buildHelloD00dOverlay,
@@ -228,18 +229,28 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
     navigate(url);
   };
 
+  let closeCreateDialog: (() => void) | null = null;
   createBtn.addEventListener('click', () => {
-    createBtn.disabled = true;
-    const signal = life.signal;
-    void createRoom(fetchImpl, api, sfu, deadlineMs, signal)
-      .then((url) => {
-        if (!signal.aborted && !disposed) navigate(url);
-      })
-      .catch(() => {
-        if (signal.aborted || disposed) return;
-        createBtn.disabled = false;
-        showErrorToast(CREATE_ERROR_MESSAGE);
-      });
+    closeCreateDialog?.();
+    closeCreateDialog = openCreateRoomDialog(doc, {
+      onSubmit: (choice) => {
+        closeCreateDialog = null;
+        createBtn.disabled = true;
+        const signal = life.signal;
+        void createRoom(fetchImpl, api, sfu, deadlineMs, signal, choice, storage)
+          .then((url) => {
+            if (!signal.aborted && !disposed) navigate(url);
+          })
+          .catch(() => {
+            if (signal.aborted || disposed) return;
+            createBtn.disabled = false;
+            showErrorToast(CREATE_ERROR_MESSAGE);
+          });
+      },
+      onCancel: () => {
+        closeCreateDialog = null;
+      },
+    });
   });
   const submitCode = (btn: LandingEl, spectate: boolean): void => {
     const code = codeFromInput(codeInput.value ?? '');
@@ -436,6 +447,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
       disposed = true;
       onPageHide();
       closeHello?.();
+      closeCreateDialog?.();
       for (const ev of interactEvents) pageTarget?.removeEventListener(ev, onInteract);
       pageTarget?.removeEventListener('pagehide', onPageHide);
       pageTarget?.removeEventListener('pageshow', onPageShow);
