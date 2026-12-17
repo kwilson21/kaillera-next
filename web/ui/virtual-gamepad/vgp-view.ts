@@ -274,7 +274,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
         radius: cornerRadius(getStyle(btn).borderTopLeftRadius),
       });
     }
-    buttonGeomCache = entries;
+    if (entries.length > 0) buttonGeomCache = entries;
     return entries;
   };
 
@@ -418,6 +418,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     doc,
   );
   doc.addEventListener('visibilitychange', onVisibilityChange);
+  doc.addEventListener('fullscreenchange', invalidateGeomCache);
   globalThis.addEventListener?.('blur', clearTouches);
   globalThis.addEventListener?.('resize', onResize);
   globalThis.addEventListener?.('orientationchange', onResize);
@@ -425,6 +426,9 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   const vv = typeof globalThis.visualViewport !== 'undefined' ? globalThis.visualViewport : null;
   vv?.addEventListener?.('resize', invalidateGeomCache);
   vv?.addEventListener?.('scroll', invalidateGeomCache);
+  const ro =
+    typeof globalThis.ResizeObserver === 'function' ? new globalThis.ResizeObserver(invalidateGeomCache) : null;
+  ro?.observe(root);
 
   const unsubModel = model.subscribe(syncLayout);
   container.appendChild(root);
@@ -449,12 +453,14 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       clearTouches();
       unbindContacts();
       doc.removeEventListener('visibilitychange', onVisibilityChange);
+      doc.removeEventListener('fullscreenchange', invalidateGeomCache);
       globalThis.removeEventListener?.('blur', clearTouches);
       globalThis.removeEventListener?.('resize', onResize);
       globalThis.removeEventListener?.('orientationchange', onResize);
       globalThis.removeEventListener?.('scroll', invalidateGeomCache);
       vv?.removeEventListener?.('resize', invalidateGeomCache);
       vv?.removeEventListener?.('scroll', invalidateGeomCache);
+      ro?.disconnect();
       if (typeof doc.body?.classList?.remove === 'function')
         doc.body.classList.remove('vgp-visible', 'vgp-design-open');
       else {

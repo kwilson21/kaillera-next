@@ -78,7 +78,6 @@ export class InputSabWriter {
     Atomics.store(this.view, WORD_LY, ly);
     Atomics.store(this.view, WORD_CX, cx);
     Atomics.store(this.view, WORD_CY, cy);
-    Atomics.store(this.view, WORD_SEQLOCK, seq + 2); // even: write complete
 
     if (newlyPressed !== 0) {
       Atomics.or(this.view, WORD_LATCHED_MASK, newlyPressed);
@@ -103,6 +102,8 @@ export class InputSabWriter {
         }
       }
     }
+
+    Atomics.store(this.view, WORD_SEQLOCK, seq + 2); // even: write complete
   }
 
   /** Clear held & latched state immediately on window blur or attempt change (D12). */

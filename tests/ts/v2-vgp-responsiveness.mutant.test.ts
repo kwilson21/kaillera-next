@@ -7,7 +7,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { createInputSab, InputSabReader, InputSabWriter } from '../../web/input/input-sab.ts';
 import { bindLiveInputControls } from '../../web/play/controls.ts';
-import type { VgpRect } from '../../web/ui/virtual-gamepad/vgp-buttons.ts';
+import { PLAY_IDS } from '../../web/play/play-ids.ts';
+import { mountStreamingRuntime } from '../../web/play/streaming-runtime.ts';
+import { mountVgpRuntime } from '../../web/play/vgp-runtime.ts';
+import { N64_BTN_A, N64_BTN_B, VGP_C_AXIS_MAX, type VgpRect } from '../../web/ui/virtual-gamepad/vgp-buttons.ts';
 import { VgpModel } from '../../web/ui/virtual-gamepad/vgp-model.ts';
 import * as StickMod from '../../web/ui/virtual-gamepad/vgp-stick.ts';
 import * as ViewMod from '../../web/ui/virtual-gamepad/vgp-view.ts';
@@ -122,6 +125,7 @@ function makeFakeViewEnv() {
       hidden: false,
       createElement: makeNode,
       createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      createTextNode: (s: string) => ({ textContent: s }),
       addEventListener: et.addEventListener.bind(et),
       removeEventListener: et.removeEventListener.bind(et),
       dispatchEvent: et.dispatchEvent.bind(et),
@@ -132,6 +136,7 @@ function makeFakeViewEnv() {
   globalThis.removeEventListener = noop;
   return {
     doc,
+    body,
     restore() {
       if (prevElement === undefined) Reflect.deleteProperty(globalThis, 'Element');
       else globalThis.Element = prevElement;
@@ -326,11 +331,260 @@ test('vgp-view publishes SAB inputs before DOM mutations and streaming-runtime i
       }),
     );
     assert.deepEqual(events, ['sink-stick', 'dom-knob']);
-
-    const streamSrc = readFileSync(join(ROOT, 'web/play/streaming-runtime.ts'), 'utf8');
-    assert.match(streamSrc, /'touchstart',\s*'touchmove',\s*'touchend'/);
   } finally {
     view.dispose();
     env.restore();
+  }
+});
+
+test('streaming-runtime flushes touchmove and touchcancel immediately via microtask without waiting for rAF', async () => {
+  const noop = () => {};
+  const et = new EventTarget();
+  type StreamOpts = Parameters<typeof mountStreamingRuntime>[0];
+  type ViewerEl = ReturnType<StreamOpts['doc']['createElement']>;
+  const mkNode = (id: string): ViewerEl => ({
+    id,
+    hidden: false,
+    parentNode: null,
+    classList: { add: noop, remove: noop, toggle: () => false },
+    appendChild: (n) => ((n.parentNode = stage), n),
+    removeChild: (n) => ((n.parentNode = null), n),
+    remove: noop,
+    setAttribute: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+  });
+  const stage = mkNode(PLAY_IDS.stage);
+  const els = new Map<string, ViewerEl>([
+    [PLAY_IDS.overlay, mkNode(PLAY_IDS.overlay)],
+    [PLAY_IDS.game, mkNode(PLAY_IDS.game)],
+    [PLAY_IDS.toolbar, mkNode(PLAY_IDS.toolbar)],
+  ]);
+  const counts = new Map<string, number>();
+  const doc: StreamOpts['doc'] = {
+    getElementById: (id) => els.get(id) ?? null,
+    createElement: mkNode,
+    addEventListener: (t, fn, opts) => {
+      counts.set(t, (counts.get(t) ?? 0) + 1);
+      et.addEventListener(t, fn, opts);
+    },
+    removeEventListener: (t, fn) => {
+      counts.set(t, Math.max(0, (counts.get(t) ?? 0) - 1));
+      et.removeEventListener(t, fn);
+    },
+  };
+  const inputSab = createInputSab();
+  const writer = new InputSabWriter(inputSab);
+  const sent: Uint8Array[] = [];
+  const rt = mountStreamingRuntime({
+    doc,
+    stage,
+    inputSab,
+    sfu: { sendInputs: (p) => void sent.push(p), isConnected: () => true },
+    getLocalSlot: () => 1,
+    getSourceCanvas: () => null,
+    getAudioTrack: () => null,
+    onStatus: noop,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: noop,
+  });
+  try {
+    rt.syncRoomView({
+      roomId: 'RM1',
+      roomVersion: 1,
+      engineVersion: 'v2',
+      mode: 'streaming',
+      listed: false,
+      hasPassword: false,
+      captureAllowed: false,
+      roomOwnerId: 'p0',
+      matchHostSlot: 0,
+      delay: 0,
+      gameId: 'smash64',
+      romSha256: '0'.repeat(64),
+      sessionSaveHash: null,
+      attemptSlots: [0, 1],
+      sfuProvider: 'cloudflare-realtime',
+      sfuPeers: [{ slot: 0, sessionId: 'sfu-host-1' }],
+      attemptId: 5,
+      spectatorCount: 0,
+      state: 'playing',
+      seats: [
+        {
+          slot: 0,
+          pid: 'p0',
+          name: 'Host',
+          seatGeneration: 1,
+          connected: true,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: true,
+          romReady: true,
+          sealedAtFrame: null,
+        },
+        {
+          slot: 1,
+          pid: 'p1',
+          name: 'Guest',
+          seatGeneration: 1,
+          connected: true,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: true,
+          romReady: true,
+          sealedAtFrame: null,
+        },
+        {
+          slot: 2,
+          pid: null,
+          name: null,
+          seatGeneration: 0,
+          connected: false,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: false,
+          sealedAtFrame: null,
+        },
+        {
+          slot: 3,
+          pid: null,
+          name: null,
+          seatGeneration: 0,
+          connected: false,
+          disconnectedAtMs: null,
+          sfuOnlyPreferred: false,
+          romReady: false,
+          sealedAtFrame: null,
+        },
+      ],
+    });
+    rt.onStreamingGuest(5, 1, 0);
+    // Microtask flush for touchmove and touchcancel without firing rAF
+    writer.publish({ buttons: 0, lx: 45, ly: -10, cx: 0, cy: 0 });
+    et.dispatchEvent(new Event('touchmove'));
+    await new Promise<void>((r) => queueMicrotask(r));
+    assert.equal(sent.length, 1);
+
+    writer.publish({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    et.dispatchEvent(new Event('touchcancel'));
+    await new Promise<void>((r) => queueMicrotask(r));
+    assert.equal(sent.length, 2);
+  } finally {
+    rt.dispose();
+    assert.equal(counts.get('touchmove'), 0);
+    assert.equal(counts.get('touchcancel'), 0);
+    assert.equal(counts.get('pointercancel'), 0);
+  }
+});
+
+test('vgp-view avoids empty-cache lock-in, invalidates on fullscreenchange, and vgp-runtime falls back cleanly for partial sinks', () => {
+  const env = makeFakeViewEnv();
+  const model = new VgpModel({ hasCoarsePointer: true, maxTouchPoints: 5 });
+  const sab = createInputSab();
+  const view = ViewMod.mountVgpView({
+    doc: env.doc,
+    model,
+    sink: ViewMod.createSabInputSink(new InputSabWriter(sab)),
+    getComputedStyle: () => ({ borderTopLeftRadius: '25px' }),
+  });
+  try {
+    const root = asFakeNode(view.root);
+    const aBtn = root.findByClass('vgp-a')[0]!;
+    // Initial tap while buttons are 0x0 must NOT lock in an empty cache.
+    root.dispatchEvent(
+      Object.assign(new Event('touchstart', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 1, clientX: 325, clientY: 565, target: aBtn }],
+      }),
+    );
+    root.dispatchEvent(
+      Object.assign(new Event('touchend', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 1, clientX: 325, clientY: 565 }],
+      }),
+    );
+    aBtn.rect = { left: 300, top: 540, right: 350, bottom: 590, width: 50, height: 50 };
+    const reader = new InputSabReader(sab);
+    root.dispatchEvent(
+      Object.assign(new Event('touchstart', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 2, clientX: 325, clientY: 565, target: aBtn }],
+      }),
+    );
+    assert.equal(reader.consumeForward().buttons, N64_BTN_A);
+    root.dispatchEvent(
+      Object.assign(new Event('touchend', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 2, clientX: 325, clientY: 565 }],
+      }),
+    );
+    reader.consumeForward();
+
+    // fullscreenchange invalidates buttonGeomCache & stickZoneRect so moved coords take effect immediately.
+    aBtn.rect = { left: 100, top: 200, right: 150, bottom: 250, width: 50, height: 50 };
+    env.doc.dispatchEvent(new Event('fullscreenchange'));
+    root.dispatchEvent(
+      Object.assign(new Event('touchstart', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 3, clientX: 125, clientY: 225, target: aBtn }],
+      }),
+    );
+    assert.equal(reader.consumeForward().buttons, N64_BTN_A);
+  } finally {
+    view.dispose();
+    env.restore();
+  }
+
+  // mountVgpRuntime gatedSink fallback when custom getTouchSink omits setTouchButtons
+  const env2 = makeFakeViewEnv();
+  let customButtons = 0;
+  let customCx = 0;
+  let customCy = 0;
+  const customSink: ViewMod.VgpInputSink = {
+    setTouchButton: (mask, pressed) => {
+      customButtons = pressed ? customButtons | mask : customButtons & ~mask;
+    },
+    setTouchStick: () => {},
+    setTouchCStick: (cx, cy) => {
+      customCx = cx;
+      customCy = cy;
+    },
+    clearLatches: () => {
+      customButtons = customCx = customCy = 0;
+    },
+  };
+  const rt = mountVgpRuntime({
+    doc: env2.doc,
+    inputSab: null,
+    hasCoarsePointer: true,
+    maxTouchPoints: 5,
+    physicalGamepadConnected: false,
+    getTouchSink: () => customSink,
+  });
+  try {
+    rt.syncScreen(true, false);
+    const vgpRoot = asFakeNode(env2.body.children.find((c) => c.id === ViewMod.VGP_OVERLAY_ID)!);
+    const aBtn = vgpRoot.findByClass('vgp-a')[0]!;
+    const bBtn = vgpRoot.findByClass('vgp-b')[0]!;
+    const cuBtn = vgpRoot.findByClass('vgp-cu')[0]!;
+    aBtn.rect = { left: 300, top: 540, right: 350, bottom: 590, width: 50, height: 50 };
+    bBtn.rect = { left: 240, top: 540, right: 290, bottom: 590, width: 50, height: 50 };
+    cuBtn.rect = { left: 270, top: 380, right: 300, bottom: 410, width: 30, height: 30 };
+
+    vgpRoot.dispatchEvent(
+      Object.assign(new Event('touchstart', { bubbles: true, cancelable: true }), {
+        changedTouches: [
+          { identifier: 1, clientX: 325, clientY: 565, target: aBtn },
+          { identifier: 2, clientX: 285, clientY: 395, target: cuBtn },
+        ],
+      }),
+    );
+    assert.deepEqual([customButtons, customCx, customCy], [N64_BTN_A, 0, -VGP_C_AXIS_MAX]);
+    // Slide finger 1 from A onto B -> fallback diff releases A and presses B cleanly.
+    vgpRoot.dispatchEvent(
+      Object.assign(new Event('touchmove', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 1, clientX: 265, clientY: 565 }],
+      }),
+    );
+    assert.deepEqual([customButtons, customCx, customCy], [N64_BTN_B, 0, -VGP_C_AXIS_MAX]);
+    // Suppressing input clears gated state so re-enabling does not stick stale buttons.
+    rt.setPhysicalGamepadConnected(true);
+    assert.deepEqual([customButtons, customCx, customCy], [0, 0, 0]);
+  } finally {
+    rt.dispose();
+    env2.restore();
   }
 });

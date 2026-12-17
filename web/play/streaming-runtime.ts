@@ -230,7 +230,17 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
     if (!mediaMuted) rawViewer.triggerAudioUnmuteGesture();
   };
   for (const ev of ['pointerdown', 'keydown']) doc.addEventListener?.(ev, onGesture);
-  for (const ev of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend']) {
+  for (const ev of [
+    'keydown',
+    'keyup',
+    'pointerdown',
+    'pointerup',
+    'pointercancel',
+    'touchstart',
+    'touchmove',
+    'touchend',
+    'touchcancel',
+  ]) {
     doc.addEventListener?.(ev, onGuestInputEvent, { passive: true });
   }
 
@@ -274,7 +284,17 @@ export function mountStreamingRuntime(opts: StreamingRuntimeOptions): StreamingR
       if (rafId !== null && cancelRaf) cancelRaf(rafId);
       rafId = null;
       for (const ev of ['pointerdown', 'keydown']) doc.removeEventListener?.(ev, onGesture);
-      for (const ev of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend']) {
+      for (const ev of [
+        'keydown',
+        'keyup',
+        'pointerdown',
+        'pointerup',
+        'pointercancel',
+        'touchstart',
+        'touchmove',
+        'touchend',
+        'touchcancel',
+      ]) {
         doc.removeEventListener?.(ev, onGuestInputEvent);
       }
       binder.dispose();

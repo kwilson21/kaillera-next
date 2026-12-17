@@ -109,17 +109,21 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
   const gatedSink: VgpInputSink = {
     setTouchButton: (mask, pressed) => {
       if (!isPlaying) return;
+      const sink = activeSink();
+      if (!sink) return;
       gatedButtons = pressed ? gatedButtons | mask : gatedButtons & ~mask;
-      activeSink()?.setTouchButton(mask, pressed);
+      sink.setTouchButton(mask, pressed);
     },
     setTouchStick: (lx, ly) => {
       if (isPlaying) activeSink()?.setTouchStick(lx, ly);
     },
     setTouchCStick: (cx, cy) => {
       if (!isPlaying) return;
+      const sink = activeSink();
+      if (!sink) return;
       gatedCx = cx;
       gatedCy = cy;
-      activeSink()?.setTouchCStick?.(cx, cy);
+      sink.setTouchCStick?.(cx, cy);
     },
     setTouchButtons: (buttons, cx, cy) => {
       if (!isPlaying) return;
@@ -143,6 +147,7 @@ export function mountVgpRuntime(opts: VgpRuntimeOptions): VgpRuntimeHandle {
     isSpectator: opts.isSpectator ?? false,
     physicalGamepadConnected: opts.physicalGamepadConnected ?? hasConnectedGamepad(),
     onInputSuppressed: () => {
+      gatedButtons = gatedCx = gatedCy = 0;
       activeSink()?.clearLatches?.();
       opts.onInputSuppressed?.();
     },
