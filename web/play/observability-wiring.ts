@@ -1,6 +1,7 @@
 import type { RoomView, TrainingConsentStatus } from '../../shared/protocol/room-schemas.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import { createKrecRuntime } from './krec-runtime.ts';
+import { mountMatchHistoryBinder, type MatchHistoryBinderHandle } from './match-history-binder.ts';
 import { mountPlayNetsimDev, type DevNetsimHandle } from './netsim-dev.ts';
 import { createObservabilityBatcher } from './observability-batcher.ts';
 import {
@@ -58,7 +59,10 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
   let lastSentConsent: TrainingConsentStatus | null = null;
   let activeView: RoomView | null = null;
   let activeAttemptId = 0;
+  let endedAttemptId = 0;
   let activeDelay = 0;
+  let pendingWarmBoot = false;
+  let attemptAnyDeclined = false;
   let attemptStartMs = 0;
   let frames = 0;
   let emulatedFrame = 0;
@@ -80,6 +84,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     userAgent: rawUa ? rawUa.slice(0, 256) : undefined,
   });
 
+  let matchHistory: MatchHistoryBinderHandle | null = null;
   const krec = createKrecRuntime({
     doc: opts.doc,
     roomId: opts.roomId,
@@ -104,7 +109,23 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     onToast: opts.onToast,
     nowIso: opts.nowIso,
     randomId: opts.randomId,
+    matchKrecStore: opts.matchKrecStore,
+    onMatchKrecUploaded: (attemptId) => {
+      opts.onMatchKrecUploaded?.(attemptId);
+      void matchHistory?.refresh();
+    },
   });
+  const matchKrecStore = krec.getMatchKrecStore();
+  if (opts.doc && !opts.soloRequested) {
+    matchHistory = mountMatchHistoryBinder({
+      doc: opts.doc,
+      roomId: opts.roomId,
+      fetchImpl: opts.fetchImpl,
+      matchKrecStore,
+      getAuthToken: () => opts.getReconnectToken() ?? opts.getSpectatorToken?.() ?? null,
+      onToast: opts.onToast,
+    });
+  }
 
   const matchIdFor = (attemptId: number): string => `${opts.roomId}-${attemptId}`;
 
@@ -139,6 +160,8 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
   return {
     batcher,
     krec,
+    matchKrecStore,
+    matchHistory,
     getRoomConsentState: computeRoomConsentState,
     getLocalConsentStatus: () => {
       const tc = opts.getTrainingConsent?.();
@@ -173,16 +196,30 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       const prevState = activeView?.state ?? null;
       const prevAttempt = activeAttemptId;
       activeView = view;
-      krec.noteRoomConsent(computeRoomConsentState(view));
+      if (view.state === 'lobby' || (view.attemptId > 0 && view.attemptId > endedAttemptId)) {
+        endedAttemptId = 0;
+      }
+      const consentState = computeRoomConsentState(view);
 
       const slot = opts.getLocalSlot();
       const validSlot = slot !== null && slot >= 0 ? slot : 0;
-      if (view.state === 'playing' && view.attemptId > 0 && view.attemptId !== prevAttempt) {
+      if (
+        view.state === 'playing' &&
+        view.attemptId > 0 &&
+        view.attemptId !== prevAttempt &&
+        view.attemptId !== endedAttemptId
+      ) {
         if (prevAttempt > 0) {
+          krec.snapshotCurrentAttempt();
           pushMetricsSnapshot('attempt-switch');
           void krec.flushTrainingOnAttemptEnd();
           void batcher.flush({ endedBy: 'attempt-switch' });
         }
+        attemptAnyDeclined = !consentState.allPlayersConsented || consentState.anyContributorWithdrawn;
+        krec.noteRoomConsent({
+          ...consentState,
+          allPlayersConsented: consentState.allPlayersConsented && !attemptAnyDeclined,
+        });
         activeAttemptId = view.attemptId;
         activeDelay = Math.max(0, view.delay);
         attemptStartMs = nowMs();
@@ -202,6 +239,8 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
           playerName: opts.getPlayerName?.(),
           mode: view.mode,
         });
+        const coldBoot = view.sessionSaveHash === null && !pendingWarmBoot;
+        pendingWarmBoot = false;
         if (view.romSha256) {
           krec.startAttempt({
             attemptId: view.attemptId,
@@ -210,17 +249,28 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
             delay: view.delay,
             playerCount,
             localSlot: validSlot,
-            coldBoot: true,
+            coldBoot,
             mode: view.mode,
           });
         }
         batcher.enqueueClientEvent({ type: 'attempt_started', matchId, slot: validSlot });
-      } else if (prevState === 'playing' && view.state === 'lobby' && prevAttempt > 0) {
-        pushMetricsSnapshot('match-end');
-        void krec.flushTrainingOnAttemptEnd();
-        void batcher.flush({ endedBy: 'match-end' });
-        activeAttemptId = 0;
+      } else {
+        if (view.state === 'playing' && (!consentState.allPlayersConsented || consentState.anyContributorWithdrawn)) {
+          attemptAnyDeclined = true;
+        }
+        krec.noteRoomConsent({
+          ...consentState,
+          allPlayersConsented: consentState.allPlayersConsented && !attemptAnyDeclined,
+        });
+        if (prevState === 'playing' && view.state === 'lobby' && prevAttempt > 0) {
+          krec.snapshotCurrentAttempt();
+          pushMetricsSnapshot('match-end');
+          void krec.flushTrainingOnAttemptEnd();
+          void batcher.flush({ endedBy: 'match-end' });
+          activeAttemptId = 0;
+        }
       }
+      matchHistory?.syncRoomView(view);
     },
     onCoreReady(bootInfo, readSessionSave) {
       if (disposed) return;
@@ -236,7 +286,8 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       }
     },
     onRestoredSnapshot() {
-      krec.markWarmBoot();
+      if (activeAttemptId > 0) krec.markWarmBoot();
+      else pendingWarmBoot = true;
     },
     onLocalInput(attemptId, slot, startFrame, f) {
       if (attemptId === activeAttemptId) {
@@ -365,6 +416,8 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     },
     onEndMatch() {
       if (disposed || activeAttemptId <= 0) return;
+      endedAttemptId = activeAttemptId;
+      krec.snapshotCurrentAttempt();
       pushMetricsSnapshot('match-end');
       void krec.flushTrainingOnAttemptEnd();
       void batcher.flush({ endedBy: 'match-end' });
@@ -373,6 +426,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     onPageHide() {
       if (disposed) return;
       if (activeAttemptId > 0) {
+        krec.snapshotCurrentAttempt({ keepalive: true });
         pushMetricsSnapshot('pagehide');
         void krec.flushTrainingOnAttemptEnd({ exit: true });
       }
@@ -380,7 +434,12 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     },
     dispose() {
       if (disposed) return;
+      if (activeAttemptId > 0) krec.snapshotCurrentAttempt({ keepalive: true });
       disposed = true;
+      endedAttemptId = 0;
+      pendingWarmBoot = false;
+      attemptAnyDeclined = false;
+      matchHistory?.dispose();
       krec.dispose();
       batcher.dispose();
     },

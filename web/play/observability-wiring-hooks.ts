@@ -6,6 +6,8 @@ import type { ScreenshotCapture } from './diagnostics-v2.ts';
 import type { EngineBootInfo } from './engine-session.ts';
 import type { KrecRuntimeHandle } from './krec-runtime.ts';
 import type { LiveEmulatorStats } from './live-emulator-types.ts';
+import type { MatchHistoryBinderHandle } from './match-history-binder.ts';
+import type { MatchKrecStore } from './match-krec-store.ts';
 import type { ObservabilityBatcherHandle } from './observability-batcher.ts';
 import type { RoomTrainingConsentState } from './controls-diagnostics-binders.ts';
 import type { TrainingAuthorization, TrainingPreference } from './training-consent.ts';
@@ -58,11 +60,17 @@ export interface PlayObservabilityOptions {
   readonly nowIso?: (() => string) | undefined;
   readonly randomId?: (() => string) | undefined;
   readonly userAgent?: string | undefined;
+  readonly soloRequested?: boolean | undefined;
+  readonly getSpectatorToken?: (() => string | null) | undefined;
+  readonly matchKrecStore?: MatchKrecStore | undefined;
+  readonly onMatchKrecUploaded?: ((attemptId: number) => void) | undefined;
 }
 
 export interface PlayObservabilityHandle {
   readonly batcher: ObservabilityBatcherHandle;
   readonly krec: KrecRuntimeHandle;
+  readonly matchKrecStore: MatchKrecStore;
+  readonly matchHistory: MatchHistoryBinderHandle | null;
   getRoomConsentState(view: RoomView): RoomTrainingConsentState;
   getLocalConsentStatus(): TrainingConsentStatus;
   onJoined(): void;

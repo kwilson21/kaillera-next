@@ -114,7 +114,9 @@ export async function mountPlayV2Dom(
     roomId: launch.roomId,
     fetchImpl,
     launchCoreBuildId: launch.coreBuildId,
+    soloRequested,
     getReconnectToken: getTok,
+    getSpectatorToken: () => wsClientRef?.getSpectatorToken() ?? null,
     getLocalSlot: () => controllerRef?.getLocalSlot() ?? null,
     getPlayerName: () => s3.initialName,
     sendTrainingConsent: (c) => wsClientRef?.send({ type: 'set-training-consent', consent: c }) ?? false,
@@ -466,6 +468,14 @@ export async function mountPlayV2Dom(
   else if (identityPlan.promptHostReturn)
     void [hostReturn.openHostReturnDialog(doc, shellBinder, true), closedGuard.probe()];
   else wsClient.connect();
+  const byeAll = () => {
+    ac.abort();
+    [unbindBeforeUnload, unsubUiBanners, unbindDom, disposeActive].forEach((f) => f());
+    slice3Binders.dispose();
+    [playSiteChrome, hostSettingsBinder, matchSaveRuntime, s6Binders].forEach(bye);
+    [shellBinder, noticesBinder, viewportBinder].forEach(bye);
+    controller.close();
+  };
   return {
     viewModel,
     controller,
@@ -476,14 +486,7 @@ export async function mountPlayV2Dom(
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint: matchSaveRuntime.saveMatchCheckpoint,
     showFatalError: closedGuard.enterFatal,
-    dispose() {
-      ac.abort();
-      [unbindBeforeUnload, unsubUiBanners, unbindDom, disposeActive].forEach((f) => f());
-      slice3Binders.dispose();
-      [playSiteChrome, hostSettingsBinder, matchSaveRuntime, s6Binders].forEach(bye);
-      [shellBinder, noticesBinder, viewportBinder].forEach(bye);
-      controller.close();
-    },
+    dispose: byeAll,
   };
 }
 
