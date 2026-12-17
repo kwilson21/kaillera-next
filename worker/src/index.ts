@@ -40,6 +40,7 @@ import { registerObservabilityRoutes } from './http/observability-routes.ts';
 import { registerOgPreviewRoutes } from './http/og-preview-routes.ts';
 import { redactPublicRoomView } from './http/public-room-view.ts';
 import { MAX_ROOMS, createDefaultRouteLimiters, lookupWithMissGuard, rateLimitResponse } from './http/rate-limit.ts';
+import { registerRoomMatchesRoutes } from './http/room-matches-routes.ts';
 import { registerSiteRoutes } from './http/site-routes.ts';
 import { registerTrainingRoutes } from './http/training-routes.ts';
 import { extractBearerToken, registerUploadRoutes } from './http/upload-routes.ts';
@@ -139,7 +140,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
         preHeaders.set('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
         preHeaders.set(
           'Access-Control-Allow-Headers',
-          'Authorization, Content-Type, X-Admin-Key, X-Training-Consent-Receipt',
+          'Authorization, Content-Type, X-Admin-Key, X-Training-Consent-Receipt, X-Krec-Truncated',
         );
         preHeaders.set('Access-Control-Max-Age', '600');
       }
@@ -369,6 +370,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   });
 
   registerUploadRoutes({ app, deps, nowMs, uploadTokenTtlSec, uploadIdempotencyCache });
+  registerRoomMatchesRoutes(app, deps, nowMs, routeLimiters);
   registerObservabilityRoutes(app, deps, nowMs);
 
   app.get('/api/v2/admin/rooms', async (c) => {
