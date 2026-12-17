@@ -113,28 +113,29 @@ const SECRET = 'do-version-coexistence-secret-0123456789abcdef';
 const ROM_SHA = '15592e79d3c5295cef4371d4992f0bd25bec2102fc29644c93e682f7ea99ef3d';
 
 describe('C-CUTOVER-DRAIN-REVERT-COEXIST: DO SQLite V/V+1 coexistence & LobbyDO republish', () => {
-  it('supports v3->v4 additive upgrade, v3 worker reading v4 storage safely, and v2 fail-closed beyond V+1', async () => {
+  it('supports v4->v5 additive upgrade, v4 worker reading v5 storage safely, and v3 fail-closed beyond V+1', async () => {
     const db = new DatabaseSync(':memory:');
     const sql = wrapNodeSqlite(db);
     let now = 10_000;
 
-    // 1. Seed a live v3 DO with room_meta, room_seats, room_runtime_meta, and sfu_sessions.
-    const v3Mig = migrateDoStorage(sql, { targetVersion: 3, nowMs: () => now });
-    assert.equal(v3Mig.currentVersion, 3);
-    assert.deepEqual(v3Mig.appliedVersions, [1, 2, 3]);
+    // 1. Seed a live v4 DO with room_meta, room_seats, room_runtime_meta, and sfu_sessions.
+    const v4Mig = migrateDoStorage(sql, { targetVersion: 4, nowMs: () => now });
+    assert.equal(v4Mig.currentVersion, 4);
+    assert.deepEqual(v4Mig.appliedVersions, [1, 2, 3, 4]);
 
     sql.exec(
       `INSERT INTO room_meta (
         id, room_id, room_version, mode, listed, has_password, capture_allowed,
         room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
+        rom_name, rom_size, rom_sharing,
         session_save_hash, state, updated_at_ms, engine_version, attempt_slots_json, sfu_provider
-      ) VALUES (1, 'V3LIVE', 6, 'rollback', 1, 0, 1, 'p1', 0, 1, 2, 'ssb64', ?, NULL, 'playing', ?, 'v2', '[0,1]', 'cloudflare-realtime')`,
+      ) VALUES (1, 'V4LIVE', 6, 'rollback', 1, 0, 1, 'p1', 0, 1, 2, 'ssb64', ?, 'Smash.z64', 12582912, 0, NULL, 'playing', ?, 'v2', '[0,1]', 'cloudflare-realtime')`,
       ROM_SHA,
       now,
     );
     sql.exec(
       `INSERT INTO room_runtime_meta (id, room_name, game_title, owner_disconnected_at_ms)
-       VALUES (1, 'Legacy V3 Room', 'Super Smash Bros.', NULL)`,
+       VALUES (1, 'Legacy V4 Room', 'Super Smash Bros.', NULL)`,
     );
     sql.exec(
       `INSERT INTO room_seats (slot, pid, name, seat_generation, connected, disconnected_at_ms, sfu_only_preferred, rom_ready, sealed_at_frame)
@@ -142,35 +143,35 @@ describe('C-CUTOVER-DRAIN-REVERT-COEXIST: DO SQLite V/V+1 coexistence & LobbyDO 
               (1, 'p2', 'Bob', 1, 1, NULL, 1, 1, NULL)`,
     );
 
-    // 2. Rolling deploy upgrades DO additively from v3 -> v4 without losing rows.
+    // 2. Rolling deploy upgrades DO additively from v4 -> v5 without losing rows.
     now += 100;
-    const v4Mig = migrateDoStorage(sql, { nowMs: () => now });
-    assert.equal(v4Mig.previousVersion, 3);
-    assert.equal(v4Mig.currentVersion, DO_SCHEMA_VERSION);
-    assert.deepEqual(v4Mig.appliedVersions, [4]);
+    const v5Mig = migrateDoStorage(sql, { nowMs: () => now });
+    assert.equal(v5Mig.previousVersion, 4);
+    assert.equal(v5Mig.currentVersion, DO_SCHEMA_VERSION);
+    assert.deepEqual(v5Mig.appliedVersions, [5]);
 
-    // 3. v3 worker opening v4 storage (V reading V+1) succeeds cleanly without downgrade.
-    const v3ReadV4 = migrateDoStorage(sql, { targetVersion: 3, nowMs: () => now });
-    assert.equal(v3ReadV4.previousVersion, 4);
-    assert.equal(v3ReadV4.currentVersion, 4);
-    assert.deepEqual(v3ReadV4.appliedVersions, []);
+    // 3. v4 worker opening v5 storage (V reading V+1) succeeds cleanly without downgrade.
+    const v4ReadV5 = migrateDoStorage(sql, { targetVersion: 4, nowMs: () => now });
+    assert.equal(v4ReadV5.previousVersion, 5);
+    assert.equal(v4ReadV5.currentVersion, 5);
+    assert.deepEqual(v4ReadV5.appliedVersions, []);
 
-    const v3Rows = sql
+    const v4Rows = sql
       .exec(`SELECT room_id, room_version, attempt_slots_json, sfu_provider FROM room_meta WHERE id = 1`)
       .toArray();
-    assert.equal(v3Rows.length, 1);
-    assert.equal(v3Rows[0]?.room_id, 'V3LIVE');
-    assert.equal(v3Rows[0]?.room_version, 6);
-    assert.equal(v3Rows[0]?.attempt_slots_json, '[0,1]');
-    assert.equal(v3Rows[0]?.sfu_provider, 'cloudflare-realtime');
+    assert.equal(v4Rows.length, 1);
+    assert.equal(v4Rows[0]?.room_id, 'V4LIVE');
+    assert.equal(v4Rows[0]?.room_version, 6);
+    assert.equal(v4Rows[0]?.attempt_slots_json, '[0,1]');
+    assert.equal(v4Rows[0]?.sfu_provider, 'cloudflare-realtime');
 
-    // 4. v2 worker opening v4 storage (> V+1) fails closed!
+    // 4. v3 worker opening v5 storage (> V+1) fails closed!
     assert.throws(
-      () => migrateDoStorage(sql, { targetVersion: 2, nowMs: () => now }),
+      () => migrateDoStorage(sql, { targetVersion: 3, nowMs: () => now }),
       /exceeds rolling-deploy V\+1 window/,
     );
 
-    // 5. Current v4 RoomDOController hydrates cleanly from the v3->v4 upgraded DB.
+    // 5. Current v5 RoomDOController hydrates cleanly from the v4->v5 upgraded DB.
     const lobby = new LobbyDOController({ sql, nowMs: () => now });
     const room = new RoomDOController({
       tokenSigningSecret: SECRET,
@@ -180,33 +181,33 @@ describe('C-CUTOVER-DRAIN-REVERT-COEXIST: DO SQLite V/V+1 coexistence & LobbyDO 
     });
     const hydratedView = await room.getView(now);
     assert.ok(hydratedView);
-    assert.equal(hydratedView.roomId, 'V3LIVE');
+    assert.equal(hydratedView.roomId, 'V4LIVE');
     assert.equal(hydratedView.roomVersion, 6);
     assert.equal(hydratedView.state, 'playing');
     assert.equal(hydratedView.seats[0]?.pid, 'p1');
     assert.equal(hydratedView.seats[1]?.sfuOnlyPreferred, true);
 
-    // 6. Future additive V+1 schema (v5) opened by current v4 RoomDOController coexists safely; v6 fails closed.
+    // 6. Future additive V+1 schema (v6) opened by current v5 RoomDOController coexists safely; v7 fails closed.
     sql.exec('ALTER TABLE room_meta ADD COLUMN future_flag INTEGER NOT NULL DEFAULT 0');
-    sql.exec('UPDATE schema_meta SET schema_version = 5, updated_at_ms = ? WHERE id = 1', now);
-    const v4ControllerOnV5 = new RoomDOController({
-      tokenSigningSecret: SECRET,
-      sql,
-      lobby,
-      nowMs: () => now,
-    });
-    const v5View = await v4ControllerOnV5.getView(now);
-    assert.equal(v5View?.roomId, 'V3LIVE');
-    assert.equal(v5View?.roomVersion, 6);
-
     sql.exec('UPDATE schema_meta SET schema_version = 6, updated_at_ms = ? WHERE id = 1', now);
-    const v4ControllerOnV6 = new RoomDOController({
+    const v5ControllerOnV6 = new RoomDOController({
       tokenSigningSecret: SECRET,
       sql,
       lobby,
       nowMs: () => now,
     });
-    await assert.rejects(() => v4ControllerOnV6.getView(now), /exceeds rolling-deploy V\+1 window/);
+    const v6View = await v5ControllerOnV6.getView(now);
+    assert.equal(v6View?.roomId, 'V4LIVE');
+    assert.equal(v6View?.roomVersion, 6);
+
+    sql.exec('UPDATE schema_meta SET schema_version = 7, updated_at_ms = ? WHERE id = 1', now);
+    const v5ControllerOnV7 = new RoomDOController({
+      tokenSigningSecret: SECRET,
+      sql,
+      lobby,
+      nowMs: () => now,
+    });
+    await assert.rejects(() => v5ControllerOnV7.getView(now), /exceeds rolling-deploy V\+1 window/);
 
     db.close();
   });
