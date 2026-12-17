@@ -20,6 +20,7 @@ const TOTAL_FRAMES = Number(process.env.KN_FRAMES ?? '1600');
 const ROLLBACK_LATENCY = Number(process.env.KN_RB_LATENCY ?? '3');
 const MIN_DISTINCT_FRAMES = Number(process.env.KN_MIN_DISTINCT_FRAMES ?? '300');
 const MIN_ROLLBACKS = Number(process.env.KN_MIN_ROLLBACKS ?? '1000');
+const EARLY_VIDEO = process.env.KN_EARLY_VIDEO === '1' || process.env.KN_EARLY_VIDEO === 'true';
 
 // Fail-closed (K4): a missing ROM or core/dist exits 1 inside these helpers.
 const { bytes: romBytes, source: ROM_PATH } = await loadRomBytes();
@@ -54,7 +55,7 @@ function scriptedInput(slot, frame) {
 }
 
 self.onmessage = async (ev) => {
-  const { canvas, totalFrames, mode, rollbackLatency } = ev.data;
+  const { canvas, totalFrames, mode, rollbackLatency, earlyVideo } = ev.data;
   try {
     const gl = canvas.getContext('webgl2', {
       alpha: false, depth: true, stencil: true, antialias: false, preserveDrawingBuffer: true,
@@ -67,6 +68,9 @@ self.onmessage = async (ev) => {
 
     const romBuf = new Uint8Array(await (await fetch('/rom.z64')).arrayBuffer());
     if (mod._kn_host_bootstrap_init() !== 0) throw new Error('kn_host_bootstrap_init failed');
+    if (earlyVideo && typeof mod._kn_host_set_early_video === 'function') {
+      mod._kn_host_set_early_video(1);
+    }
 
     const romPtr = mod._malloc(romBuf.byteLength);
     mod.HEAPU8.set(romBuf, romPtr);
@@ -133,6 +137,8 @@ self.onmessage = async (ev) => {
 
     const rollbacks = mod._kn_host_rb_get_rollbacks();
     const replayFrames = mod._kn_host_rb_get_replay_frames();
+    const earlyVideoFrames =
+      typeof mod._kn_host_get_early_video_frames === 'function' ? mod._kn_host_get_early_video_frames() >>> 0 : 0;
     const sorted = [...stepTimesMs].sort((a, b) => a - b);
     const p50Ms = Number((sorted[Math.floor(sorted.length * 0.5)] ?? 0).toFixed(3));
     const p95Ms = Number((sorted[Math.floor(sorted.length * 0.95)] ?? 0).toFixed(3));
@@ -140,7 +146,7 @@ self.onmessage = async (ev) => {
     mod._kn_host_rb_destroy();
     mod._kn_host_deinit();
     self.postMessage({
-      ok: true, mode, totalFrames, rollbacks, replayFrames,
+      ok: true, mode, totalFrames, rollbacks, replayFrames, earlyVideoFrames,
       nonBlackFrames, distinctNonBlackFrames: distinctPixelHashes.size, p50Ms, p95Ms, checkpoints,
     });
   } catch (err) {
@@ -157,7 +163,7 @@ const INDEX_HTML = `<!doctype html>
     <canvas id="c-rollback" width="640" height="480"></canvas>
     <video id="v-capture" muted autoplay playsinline width="320" height="240"></video>
     <script type="module">
-      globalThis.runV2RealRomGates = async (totalFrames, rollbackLatency) => {
+      globalThis.runV2RealRomGates = async (totalFrames, rollbackLatency, earlyVideo) => {
         const cStraight = document.getElementById('c-straight');
         const cRollback = document.getElementById('c-rollback');
         const video = document.getElementById('v-capture');
@@ -219,7 +225,7 @@ const INDEX_HTML = `<!doctype html>
           };
           w.onmessage = (ev) => finish(ev.data);
           w.onerror = (ev) => finish({ ok: false, mode, error: ev.message });
-          w.postMessage({ canvas: off, totalFrames, mode, rollbackLatency }, [off]);
+          w.postMessage({ canvas: off, totalFrames, mode, rollbackLatency, earlyVideo }, [off]);
         });
 
         const straight = await runWorker(cStraight, 'straight', true);
@@ -247,8 +253,8 @@ try {
   const page = await browser.newPage();
   await page.goto(`${server.baseUrl}/`, { waitUntil: 'load' });
   const res = await page.evaluate(
-    ([frames, lat]) => globalThis.runV2RealRomGates(frames, lat),
-    [TOTAL_FRAMES, ROLLBACK_LATENCY],
+    ([frames, lat, ev]) => globalThis.runV2RealRomGates(frames, lat, ev),
+    [TOTAL_FRAMES, ROLLBACK_LATENCY, EARLY_VIDEO],
   );
 
   assert.equal(res.straight.ok, true, `Straight run failed: ${res.straight.error ?? 'unknown'}`);
@@ -291,6 +297,9 @@ try {
       {
         ok: true,
         rom: ROM_PATH,
+        earlyVideo: EARLY_VIDEO,
+        straightEarlyVideoFrames: res.straight.earlyVideoFrames,
+        rollbackEarlyVideoFrames: res.rollback.earlyVideoFrames,
         distinctFrames: res.straight.distinctNonBlackFrames,
         forcedRollbacks: res.rollback.rollbacks,
         replayFrames: res.rollback.replayFrames,

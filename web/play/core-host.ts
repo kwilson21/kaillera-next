@@ -159,52 +159,45 @@ export class CoreHost<C extends CoreCanvas = HTMLCanvasElement> {
     return this.enqueue(() => this.runBoot(params, ticket));
   }
 
-  postRemoteInput(slot: number, frame: number, input: N64Input): void {
+  private postIfActive(msg: WasmWorkerInMessage): void {
     const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'remote-input', generation: this.generation, slot, frame, input });
+    if (worker && this.accepting) worker.postMessage(msg);
+  }
+
+  postRemoteInput(slot: number, frame: number, input: N64Input): void {
+    this.postIfActive({ kind: 'remote-input', generation: this.generation, slot, frame, input });
   }
 
   postStreamingInput(slot: number, input: N64Input): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'streaming-input', generation: this.generation, slot, input });
+    this.postIfActive({ kind: 'streaming-input', generation: this.generation, slot, input });
   }
 
   postRemoteAck(slot: number, ackFrame: number): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'remote-ack', generation: this.generation, slot, ackFrame });
+    this.postIfActive({ kind: 'remote-ack', generation: this.generation, slot, ackFrame });
   }
 
   postSealSlot(departedSlot: number, sealFrame: number): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'seal-slot', generation: this.generation, departedSlot, sealFrame });
+    this.postIfActive({ kind: 'seal-slot', generation: this.generation, departedSlot, sealFrame });
   }
 
   postDisconnectedSlots(mask: number): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'set-disconnected-slots', generation: this.generation, mask });
+    this.postIfActive({ kind: 'set-disconnected-slots', generation: this.generation, mask });
   }
 
   postGapAsk(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'gap-ask', generation: this.generation, fromSlot, targetSlot, fromFrame, toFrame });
+    this.postIfActive({ kind: 'gap-ask', generation: this.generation, fromSlot, targetSlot, fromFrame, toFrame });
+  }
+
+  setEarlyVideo(enabled: boolean): void {
+    this.postIfActive({ kind: 'set-early-video', generation: this.generation, enabled });
   }
 
   postSetNeuralEnabled(enabled: boolean): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'set-neural-enabled', generation: this.generation, enabled });
+    this.postIfActive({ kind: 'set-neural-enabled', generation: this.generation, enabled });
   }
 
   postLoadNeuralWeights(modelB64: string): void {
-    const worker = this.worker;
-    if (!worker || !this.accepting) return;
-    worker.postMessage({ kind: 'load-neural-weights', generation: this.generation, modelB64 });
+    this.postIfActive({ kind: 'load-neural-weights', generation: this.generation, modelB64 });
   }
 
   queryFrontier(departedSlot: number, timeoutMs = DEFAULT_FRONTIER_QUERY_TIMEOUT_MS): Promise<number | null> {

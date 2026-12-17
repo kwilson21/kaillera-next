@@ -1,5 +1,22 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import type { RoomView, SeatView } from '../../shared/protocol/room-schemas.ts';
+import { createAudioRingSab } from '../../web/audio/sab-audio-ring.ts';
+import { createInputSab } from '../../web/input/input-sab.ts';
+import {
+  CoreHost,
+  type CoreBootParams,
+  type CoreCanvas,
+  type CoreDocument,
+  type CoreStage,
+  type CoreWorkerLike,
+} from '../../web/play/core-host.ts';
+import { EngineSession, type EngineHostPort } from '../../web/play/engine-session.ts';
 import {
   clampHostDelayFrames,
   DEFAULT_HOST_SETTINGS,
@@ -9,13 +26,21 @@ import {
   hostModeToGameMode,
   loadHostSettings,
   normalizeHostSettings,
+  resolveHostSettingsStorage,
   saveHostSettings,
   type HostSettings,
   type StorageLike,
 } from '../../web/play/host-settings.ts';
 import { bindHostSettingsDom } from '../../web/play/host-settings-binder.ts';
 import { PLAY_IDS } from '../../web/play/play-ids.ts';
+import type { LiveEmulatorHandle, LiveEmulatorOptions } from '../../web/play/live-emulator.ts';
 import { initShellState, type ShellEvent, type ShellState } from '../../web/play/shell-machine.ts';
+import type { LoadedCore, WasmCoreModule } from '../../web/workers/core-bindings.ts';
+import type {
+  WasmWorkerBootMessage,
+  WasmWorkerInMessage,
+  WasmWorkerOutMessage,
+} from '../../web/workers/worker-protocol.ts';
 
 class FakeEl {
   hidden = false;
@@ -58,6 +83,8 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
   assert.deepEqual(loadHostSettings(null), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(loadHostSettings(createMemoryStorage('{not-json')), DEFAULT_HOST_SETTINGS);
   assert.deepEqual(normalizeHostSettings(['bad']), DEFAULT_HOST_SETTINGS);
+  assert.equal(DEFAULT_HOST_SETTINGS.earlyVideo, true);
+  assert.equal(DEFAULT_HOST_SETTINGS.delayFrames, 2);
   assert.deepEqual(
     [0, 99, '7.9', 'nope', Number.NaN].map((v) => clampHostDelayFrames(v)),
     [1, 12, 7, 2, 2],
@@ -72,8 +99,8 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
     ['lockstep', 'streaming', 'lockstep', 'classic'],
   );
   assert.deepEqual(
-    normalizeHostSettings({ mode: 'bogus', resync: 'unknown', earlyVideo: true, delayAuto: false, delayFrames: 42 }),
-    { ...DEFAULT_HOST_SETTINGS, earlyVideo: true, delayAuto: false, delayFrames: 12 },
+    normalizeHostSettings({ mode: 'bogus', resync: 'unknown', earlyVideo: false, delayAuto: false, delayFrames: 42 }),
+    { ...DEFAULT_HOST_SETTINGS, earlyVideo: false, delayAuto: false, delayFrames: 12 },
   );
 
   const throwingStorage: StorageLike = {
@@ -142,6 +169,7 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
   );
   const dispatches: ShellEvent[] = [];
   const changes: HostSettings[] = [];
+  const earlyVideoChanges: boolean[] = [];
   let shellState: ShellState = { ...initShellState(), role: 'host' };
 
   const binder = bindHostSettingsDom({
@@ -149,6 +177,7 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     storage,
     shellBinder: { getState: () => shellState, dispatch: (ev) => (dispatches.push(ev), shellState) },
     onChange: (next) => changes.push(next),
+    onEarlyVideoChange: (enabled) => earlyVideoChanges.push(enabled),
   });
 
   const vis = () => [classicHint.hidden, rollbackOpts.hidden, delayPicker.hidden];
@@ -166,6 +195,7 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     modeSelect.emitChange();
     assert.deepEqual(vis(), [true, true, true]);
     assert.deepEqual([delayEffective.textContent, changes.at(-1)?.mode], ['', 'streaming']);
+    assert.deepEqual(earlyVideoChanges, []);
 
     modeSelect.value = 'rollback';
     modeSelect.emitChange();
@@ -176,6 +206,11 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     assert.deepEqual(vis(), [true, false, false]);
     assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (2)']);
     assert.deepEqual([loadHostSettings(storage).mode, loadHostSettings(storage).earlyVideo], ['rollback', true]);
+    assert.deepEqual(earlyVideoChanges, [true]);
+
+    optEarlyVideo.checked = false;
+    optEarlyVideo.emitChange();
+    assert.deepEqual(earlyVideoChanges, [true, false]);
 
     shellState = { ...shellState, role: 'guest' };
     binder.syncVisibility(false);
@@ -192,5 +227,442 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     if (prevSelect === undefined) Reflect.deleteProperty(globalThis, 'HTMLSelectElement');
     else globalThis.HTMLSelectElement = prevSelect;
     for (const el of byId.values()) assert.equal(el.listeners.get('change')?.size ?? 0, 0);
+  }
+});
+
+function makeRoomView(attemptId: number, matchHostSlot = 0): RoomView {
+  const seats: SeatView[] = [0, 1, 2, 3].map((slot) => ({
+    slot,
+    pid: slot < 2 ? `p${slot}` : null,
+    name: slot < 2 ? `Player ${slot}` : null,
+    seatGeneration: 1,
+    connected: slot < 2,
+    disconnectedAtMs: null,
+    sfuOnlyPreferred: false,
+    romReady: slot < 2,
+    sealedAtFrame: null,
+  }));
+  return {
+    roomId: 'EV01',
+    roomVersion: attemptId + 1,
+    engineVersion: 'v2',
+    mode: 'rollback',
+    listed: false,
+    hasPassword: false,
+    captureAllowed: false,
+    roomOwnerId: 'p0',
+    matchHostSlot,
+    attemptId,
+    delay: 2,
+    gameId: 'ssb64',
+    romSha256: 'a'.repeat(64),
+    sessionSaveHash: null,
+    seats,
+    spectatorCount: 0,
+    state: 'playing',
+  };
+}
+
+test('resolveHostSettingsStorage, WasmCoreModule earlyVideo contract, CoreHost and EngineSession earlyVideo plumbing', async () => {
+  const mem = createMemoryStorage();
+  assert.equal(resolveHostSettingsStorage(null), null);
+  assert.equal(resolveHostSettingsStorage(mem), mem);
+
+  const calls: Array<{ fn: string; arg?: number }> = [];
+  // SAFETY: minimal WasmCoreModule stub exercising early-video symbols and return types.
+  const mod = Object.assign(Object.create(null), {
+    _kn_host_set_early_video: (enabled: number) => void calls.push({ fn: 'set', arg: enabled }),
+    _kn_host_get_early_video_frames: () => 42,
+  }) satisfies object as WasmCoreModule;
+  const loadedPort: Pick<LoadedCore, 'setEarlyVideo' | 'getEarlyVideoFrames'> = {
+    setEarlyVideo: (enabled) => mod._kn_host_set_early_video?.(enabled ? 1 : 0),
+    getEarlyVideoFrames: () => (mod._kn_host_get_early_video_frames?.() ?? 0) >>> 0,
+  };
+  loadedPort.setEarlyVideo?.(true);
+  assert.equal(loadedPort.getEarlyVideoFrames(), 42);
+  loadedPort.setEarlyVideo?.(false);
+  assert.deepEqual(calls, [
+    { fn: 'set', arg: 1 },
+    { fn: 'set', arg: 0 },
+  ]);
+
+  const posted: WasmWorkerInMessage[] = [];
+  class FakeCanvas implements CoreCanvas {
+    id = PLAY_IDS.playCanvas;
+    className = 'v2-canvas';
+    width = 640;
+    height = 480;
+    tabIndex = 0;
+    getAttributeNames = () => [];
+    getAttribute = () => null;
+    setAttribute() {}
+    // SAFETY: OffscreenCanvas token for CoreHost.boot unit test.
+    transferControlToOffscreen = () => Object.create(null) satisfies object as OffscreenCanvas;
+  }
+  const initialCanvas = new FakeCanvas();
+  const stageChildren: FakeCanvas[] = [initialCanvas];
+  const stage: CoreStage<FakeCanvas> = {
+    querySelector: () => stageChildren[0] ?? null,
+    contains: (n) => stageChildren.includes(n),
+    appendChild: (n) => void stageChildren.push(n),
+    replaceChild: (n, p) => {
+      const i = stageChildren.indexOf(p);
+      if (i >= 0) stageChildren[i] = n;
+    },
+  };
+  const doc: CoreDocument<FakeCanvas> = { createElement: () => new FakeCanvas() };
+  const fakeWorker: CoreWorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(msg) {
+      posted.push(msg);
+      if (msg.kind === 'stop') {
+        const gen = msg.generation;
+        queueMicrotask(() => fakeWorker.onmessage?.({ data: { kind: 'stopped', generation: gen, contextLost: true } }));
+      }
+    },
+    terminate() {},
+  };
+  const coreHost = new CoreHost<FakeCanvas>({
+    doc,
+    stage,
+    workerUrl: '/workers/v2-core-worker.js',
+    onMessage() {},
+    onCanvasReplaced() {},
+    onWorkerError() {},
+    createWorker: () => fakeWorker,
+  });
+  await coreHost.boot({
+    inputSab: new SharedArrayBuffer(36),
+    audioSab: new SharedArrayBuffer(64),
+    audioSampleRate: 48000,
+    romBuffer: new ArrayBuffer(8),
+    attemptId: 1,
+    localSlot: 0,
+    activeSlotMask: 0b11,
+    delayFrames: 2,
+    mode: 'rollback',
+    earlyVideo: true,
+  });
+  coreHost.setEarlyVideo(false);
+  coreHost.setEarlyVideo(true);
+  assert.equal(posted[0]?.kind, 'boot');
+  if (posted[0]?.kind === 'boot') assert.equal(posted[0].earlyVideo, true);
+  assert.deepEqual(posted.slice(1), [
+    { kind: 'set-early-video', generation: 1, enabled: false },
+    { kind: 'set-early-video', generation: 1, enabled: true },
+  ]);
+  await coreHost.stop();
+
+  const boots: CoreBootParams[] = [];
+  const earlyToggles: boolean[] = [];
+  const releaseBoots: Array<() => void> = [];
+  const hostPort: EngineHostPort = {
+    boot: (p) => {
+      boots.push(p);
+      return new Promise<void>((r) => {
+        releaseBoots.push(r);
+      });
+    },
+    stop: async () => {},
+    postRemoteInput() {},
+    postRemoteAck() {},
+    setEarlyVideo: (enabled) => void earlyToggles.push(enabled),
+  };
+  const settingsStorage = createMemoryStorage(JSON.stringify({ earlyVideo: true }));
+  let localSlot = 0;
+  const session = new EngineSession({
+    host: hostPort,
+    inputSab: new SharedArrayBuffer(36),
+    audioSab: new SharedArrayBuffer(64),
+    soloRequested: false,
+    getLocalSlot: () => localSlot,
+    getEarlyVideo: (isHost) =>
+      isHost ? loadHostSettings(settingsStorage).earlyVideo : DEFAULT_HOST_SETTINGS.earlyVideo,
+    ensureAudioStarted: () => Promise.resolve(48000),
+    onSpectating() {},
+    onBootFailed: (m) => assert.fail(m),
+    onTornDown() {},
+  });
+  const rom = { name: 'ssb64.z64', sha256: 'a'.repeat(64), bytes: new Uint8Array(8), sizeBytes: 8, savedAtMs: 0 };
+  session.applyRoomView(makeRoomView(1, 0));
+  const bootPromise = session.setRom(rom);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(boots[0]?.earlyVideo, true, 'host boots with persisted HostSettings.earlyVideo');
+  session.setEarlyVideo(false);
+  assert.deepEqual(earlyToggles, [false]);
+  const r0 = releaseBoots.shift();
+  assert.ok(r0);
+  r0();
+  await bootPromise;
+  assert.deepEqual(earlyToggles, [false, false], 'mid-boot toggle flushes after boot resolves');
+
+  localSlot = 1;
+  session.applyRoomView(makeRoomView(2, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(boots[1]?.earlyVideo, true, 'non-host guest uses default earlyVideo=true');
+  releaseBoots.shift()?.();
+  session.dispose();
+});
+
+test('wasm-core-worker handles boot.earlyVideo and live/in-flight set-early-video messages', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'kn-early-video-worker-'));
+  const stubPath = join(tmp, 'stub-core-bindings.mjs');
+  writeFileSync(
+    stubPath,
+    `
+export async function loadCore(_canvas, _romBuffer, _resFactor, earlyVideo) {
+  globalThis.knEvProbe.bootEarlyVideo.push(Boolean(earlyVideo));
+  await new Promise((r) => setTimeout(r, 20));
+  return {
+    mod: { HEAP16: new Int16Array(16), _kn_host_audio_get_ptr: () => 0, _kn_host_audio_get_frames: () => 0, _kn_host_audio_clear() {}, _kn_host_audio_get_rate: () => 48000 },
+    glExt: null,
+    rbInit() {},
+    setEarlyVideo(enabled) { globalThis.knEvProbe.setEarlyVideoCalls.push(enabled); },
+    getEarlyVideoFrames: () => 0,
+    bridge: { step: () => 0, feed: () => 0, sealSlot: () => 0, rollbacks: () => 0, sampleConfirmedHash: () => 0 },
+    dispose: () => ({ contextLost: true }),
+  };
+}
+`,
+  );
+  const outfile = join(tmp, 'worker.mjs');
+  try {
+    await build({
+      entryPoints: [resolve('web/workers/wasm-core-worker.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile,
+      logLevel: 'silent',
+      plugins: [
+        {
+          name: 'stub-core-bindings',
+          setup(b) {
+            b.onResolve({ filter: /core-bindings\.ts$/ }, () => ({ path: stubPath }));
+          },
+        },
+      ],
+    });
+
+    interface EarlyVideoWorkerProbe {
+      readonly bootEarlyVideo: boolean[];
+      readonly setEarlyVideoCalls: boolean[];
+    }
+    const probe: EarlyVideoWorkerProbe = {
+      bootEarlyVideo: [],
+      setEarlyVideoCalls: [],
+    };
+    const out: WasmWorkerOutMessage[] = [];
+    let listener: ((ev: { data: WasmWorkerInMessage }) => void) | null = null;
+    Reflect.set(globalThis, 'knEvProbe', probe);
+    Reflect.set(globalThis, 'addEventListener', (_t: string, l: (ev: { data: WasmWorkerInMessage }) => void) => {
+      listener = l;
+    });
+    Reflect.set(globalThis, 'postMessage', (m: WasmWorkerOutMessage) => out.push(m));
+
+    await import(`${pathToFileURL(outfile).href}?t=${Date.now()}`);
+    const dispatch = (msg: WasmWorkerInMessage): void => {
+      if (!listener) throw new Error('worker did not register message listener');
+      listener({ data: msg });
+    };
+
+    const bootMsg: WasmWorkerBootMessage = {
+      kind: 'boot',
+      generation: 3,
+      // SAFETY: OffscreenCanvas placeholder for worker glue test (stub loadCore ignores it).
+      canvas: Object.create(null) satisfies object as OffscreenCanvas,
+      inputSab: createInputSab(),
+      audioSab: createAudioRingSab(1024),
+      audioSampleRate: 48000,
+      romBuffer: new ArrayBuffer(8),
+      attemptId: 1,
+      localSlot: 0,
+      activeSlotMask: 1,
+      delayFrames: 0,
+      mode: 'rollback',
+      earlyVideo: true,
+    };
+    dispatch(bootMsg);
+    // Toggle while loadCore is still awaiting: must override initial boot value once ready.
+    dispatch({ kind: 'set-early-video', generation: 3, enabled: false });
+
+    const deadline = performance.now() + 5000;
+    while (!out.some((m) => m.kind === 'ready')) {
+      if (performance.now() > deadline) throw new Error('Timed out waiting for worker ready');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    dispatch({ kind: 'set-early-video', generation: 3, enabled: true });
+    dispatch({ kind: 'set-early-video', generation: 2, enabled: false }); // stale generation ignored
+    dispatch({ kind: 'stop', generation: 3 });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.deepEqual(probe.bootEarlyVideo, [true]);
+    assert.deepEqual(probe.setEarlyVideoCalls, [false, true]);
+  } finally {
+    Reflect.deleteProperty(globalThis, 'knEvProbe');
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mountLiveEmulator reads HostSettings.earlyVideo for host, defaults true for guest, and forwards #opt-early-video toggles', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'kn-live-emu-ev-'));
+  const stubs = {
+    'core-host': `
+export const DEFAULT_BOOT_READY_TIMEOUT_MS = 10000;
+export const DEFAULT_TEARDOWN_TIMEOUT_MS = 2000;
+export class CoreHost {
+  constructor(o) { this.o = o; this.canvas = { tabIndex: -1, focus() {} }; }
+  getCanvas() { return this.canvas; }
+  async boot(p) {
+    globalThis.knLiveEvProbe.boots.push(p);
+    queueMicrotask(() => this.o.onMessage({ kind: 'ready', generation: 1, frame: 0, numPlayers: 2, activeSlotMask: p.activeSlotMask }));
+  }
+  async stop() {}
+  pause() {} resume() {} async installResyncSnapshot() { return false; }
+  postRemoteInput() {} postStreamingInput() {} postRemoteAck() {} postGapAsk() {}
+  postSetNeuralEnabled() {} postLoadNeuralWeights() {}
+  setEarlyVideo(enabled) { globalThis.knLiveEvProbe.toggles.push(enabled); }
+}`,
+    'audio-graph': `
+export function createAudioGraph() {
+  return { ensureStarted: async () => 48000, getStreamTrack: () => null, resumeOnGesture() {}, setVolume() {}, setMuted() {}, dispose() {} };
+}`,
+    controls: `
+export const N64_BTN_A = 1, N64_BTN_B = 2, N64_BTN_START = 4, N64_BTN_Z = 8;
+export function bindLiveInputControls() { return { pulseButtons() {}, setResetComboHeld() {}, clearTouchLatches() {}, reloadBindings() {}, setRemapPaused() {}, dispose() {} }; }`,
+    'rom-loader': `
+export const DEFAULT_ROM_LOAD_TIMEOUT_MS = 10000;
+export function bindRomLoader(o) {
+  globalThis.knLiveEvProbe.onRom = o.onRom;
+  return { refreshLibrary() {}, dispose() {} };
+}`,
+  };
+  const stubMap = new Map<string, string>();
+  for (const [k, src] of Object.entries(stubs)) {
+    const p = join(tmp, `stub-${k}.mjs`);
+    writeFileSync(p, src);
+    stubMap.set(k, p);
+  }
+  const outfile = join(tmp, 'live-emu.mjs');
+  const prevInput = globalThis.HTMLInputElement;
+  const prevEl = globalThis.HTMLElement;
+  const prevBtn = globalThis.HTMLButtonElement;
+  const prevSel = globalThis.HTMLSelectElement;
+  Reflect.set(globalThis, 'HTMLInputElement', FakeInput);
+  Reflect.set(globalThis, 'HTMLElement', FakeEl);
+  Reflect.set(globalThis, 'HTMLButtonElement', FakeEl);
+  Reflect.set(globalThis, 'HTMLSelectElement', FakeSelect);
+  try {
+    await build({
+      entryPoints: [resolve('web/play/live-emulator.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile,
+      logLevel: 'silent',
+      plugins: [
+        {
+          name: 'stub-browser',
+          setup(b) {
+            for (const [k, p] of stubMap) b.onResolve({ filter: new RegExp(`/${k}\\.ts$`) }, () => ({ path: p }));
+          },
+        },
+      ],
+    });
+    interface LiveEmulatorEarlyVideoProbe {
+      readonly boots: CoreBootParams[];
+      readonly toggles: boolean[];
+      onRom:
+        | ((r: { sha256: string; name: string; sizeBytes: number; savedAtMs: number; bytes: Uint8Array }) => void)
+        | null;
+    }
+    const probe: LiveEmulatorEarlyVideoProbe = {
+      boots: [],
+      toggles: [],
+      onRom: null,
+    };
+    Reflect.set(globalThis, 'knLiveEvProbe', probe);
+    // SAFETY: bundled web/play/live-emulator.ts exports mountLiveEmulator with this exact signature.
+    const mod = (await import(`${pathToFileURL(outfile).href}?t=${Date.now()}`)) as {
+      mountLiveEmulator: (opts: LiveEmulatorOptions) => LiveEmulatorHandle;
+    };
+    const optEarlyVideo = new FakeInput();
+    optEarlyVideo.checked = true;
+    const byId = new Map<string, FakeEl>([[PLAY_IDS.optEarlyVideo, optEarlyVideo]]);
+    // SAFETY: bare Document stub providing getElementById for mountLiveEmulator test.
+    const doc = Object.assign(Object.create(null) satisfies object as Document, {
+      activeElement: null,
+      getElementById: (id: string) => byId.get(id) ?? null,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    const storage = createMemoryStorage(JSON.stringify({ earlyVideo: true }));
+    let localSlot = 0;
+    let latestView = makeRoomView(1, 0);
+    // SAFETY: test double stubs only the LiveEmulatorOptions fields exercised by mountLiveEmulator.
+    const liveOpts = Object.assign(Object.create(null), {
+      doc,
+      stage: Object.create(null),
+      inputSab: new SharedArrayBuffer(64),
+      audioSab: new SharedArrayBuffer(128),
+      controller: Object.assign(Object.create(null), {
+        getLocalSlot: () => localSlot,
+        getLatestView: () => latestView,
+        handleDesyncNotice() {},
+        startAttempt() {},
+      }),
+      transport: Object.assign(Object.create(null), {
+        onInputs: () => () => {},
+        onControl: () => () => {},
+        sendControl() {},
+        sendInputs() {},
+      }),
+      roomId: 'EV01',
+      soloRequested: false,
+      storage,
+      onStatus() {},
+    }) satisfies object as LiveEmulatorOptions;
+    const handle = mod.mountLiveEmulator(liveOpts);
+    try {
+      handle.applyRoomView(latestView);
+      probe.onRom?.({
+        sha256: 'a'.repeat(64),
+        name: 'ssb64.z64',
+        sizeBytes: 4,
+        savedAtMs: 0,
+        bytes: new Uint8Array(4),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(probe.boots[0]?.earlyVideo, true);
+
+      optEarlyVideo.checked = false;
+      optEarlyVideo.emitChange();
+      assert.deepEqual(probe.toggles, [false]);
+
+      localSlot = 1;
+      latestView = makeRoomView(2, 0);
+      handle.applyRoomView(latestView);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(probe.boots[1]?.earlyVideo, true);
+
+      // Non-host guest DOM toggle must not forward setEarlyVideo.
+      optEarlyVideo.checked = true;
+      optEarlyVideo.emitChange();
+      assert.deepEqual(probe.toggles, [false]);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    Reflect.deleteProperty(globalThis, 'knLiveEvProbe');
+    if (prevInput === undefined) Reflect.deleteProperty(globalThis, 'HTMLInputElement');
+    else globalThis.HTMLInputElement = prevInput;
+    if (prevEl === undefined) Reflect.deleteProperty(globalThis, 'HTMLElement');
+    else globalThis.HTMLElement = prevEl;
+    if (prevBtn === undefined) Reflect.deleteProperty(globalThis, 'HTMLButtonElement');
+    else globalThis.HTMLButtonElement = prevBtn;
+    if (prevSel === undefined) Reflect.deleteProperty(globalThis, 'HTMLSelectElement');
+    else globalThis.HTMLSelectElement = prevSel;
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

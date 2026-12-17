@@ -52,6 +52,7 @@ let earlySeals: EarlySeal[] = [];
 let earlyDisconnectedMask = 0;
 let earlyNeuralEnabled: boolean | null = null;
 let earlyNeuralModelB64: string | null = null;
+let earlyVideoOverride: boolean | null = null;
 let loadedRomSha256: string | null = null;
 let lastNativePause: NativePause | null = null;
 let pendingFrameCapture: PendingFrameCapture | null = null;
@@ -273,14 +274,30 @@ function sampleCanvasRenderHash(canvas: OffscreenCanvas | null): number {
   }
 }
 
+function resetEarlyState(): void {
+  resetCapture();
+  earlyStreaming.clear();
+  [activeCanvas, earlyRemote, earlySeals, earlyDisconnectedMask] = [null, [], [], 0];
+  [earlyNeuralEnabled, earlyNeuralModelB64, earlyVideoOverride] = [null, null, null];
+  [loadedRomSha256, lastNativePause] = [null, null];
+}
+
 async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
   const gen = msg.generation;
   lastNativePause = null;
   activeCanvas = msg.canvas;
   try {
-    const loaded = await loadCore(msg.canvas, msg.romBuffer, msg.resFactor);
+    const loaded = await loadCore(
+      msg.canvas,
+      msg.romBuffer,
+      msg.resFactor,
+      Boolean(earlyVideoOverride ?? msg.earlyVideo),
+    );
     core = loaded; // kept even if a stop raced the boot, so `stop` can dispose it
     if (stopRequested) return;
+    const earlyVideo = earlyVideoOverride ?? msg.earlyVideo;
+    if (earlyVideo !== undefined) loaded.setEarlyVideo?.(earlyVideo);
+    earlyVideoOverride = null;
     loadedRomSha256 = msg.romSha256 ?? null;
     loaded.setControllerPresentMask?.(msg.activeSlotMask & 0x0f);
     loaded.applySsb64OnlineCheats?.(loadedRomSha256);
@@ -317,16 +334,7 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     post({ kind: 'ready', generation: gen, frame: d.getSimFrame(), numPlayers: attempt.numPlayers, activeSlotMask });
     schedule(0);
   } catch (err) {
-    resetCapture();
-    activeCanvas = null;
-    earlyRemote = [];
-    earlyStreaming.clear();
-    earlySeals = [];
-    earlyDisconnectedMask = 0;
-    earlyNeuralEnabled = null;
-    earlyNeuralModelB64 = null;
-    loadedRomSha256 = null;
-    lastNativePause = null;
+    resetEarlyState();
     const message = err instanceof Error ? err.message : String(err);
     post({ kind: 'error', generation: gen, code: 'boot-failed', message });
   }
@@ -335,19 +343,10 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
 async function handleStop(gen: number): Promise<void> {
   if (stopRequested) return;
   stopRequested = true;
-  resetCapture();
-  activeCanvas = null;
+  resetEarlyState();
   cancelTimer();
   driver?.stop();
   driver = null;
-  earlyRemote = [];
-  earlyStreaming.clear();
-  earlySeals = [];
-  earlyDisconnectedMask = 0;
-  earlyNeuralEnabled = null;
-  earlyNeuralModelB64 = null;
-  loadedRomSha256 = null;
-  lastNativePause = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
   core = null;
@@ -379,6 +378,9 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     driver?.noteRemoteAck(msg.slot, msg.ackFrame); // acks that precede the driver carry no news: dropped
   } else if (msg.kind === 'gap-ask') {
     driver?.handleGapAsk(msg.fromSlot, msg.targetSlot, msg.fromFrame, msg.toFrame);
+  } else if (msg.kind === 'set-early-video') {
+    if (core) core.setEarlyVideo?.(msg.enabled);
+    else if (pendingBoot && !stopRequested) earlyVideoOverride = msg.enabled;
   } else if (msg.kind === 'set-neural-enabled') {
     if (core) core.setNeuralEnabled?.(msg.enabled);
     else if (pendingBoot && !stopRequested) earlyNeuralEnabled = msg.enabled;

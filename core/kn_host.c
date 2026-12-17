@@ -465,6 +465,7 @@ void kn_host_deinit(void) {
   kn_host_initialized = false;
   s_rom_opened = 0;
   kn_host_res_factor = 1;
+  kn_host_early_video = false;
   kn_host_vars_dirty = false;
   kn_host_env_reset_vars();
 }
