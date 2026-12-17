@@ -494,15 +494,20 @@ test('rollback, local slot 2: stalled on slot 0, gap repair retransmits slot 2 i
   const held = EDGE_STALL_DEPTH + delay; // 13: the sim holds here; the stalled frame's input is frame 19
   const rig = makeRig({ mode: 'rollback', mask: MASK_SLOTS_0_AND_2, localSlot: LOCAL_SLOT, delay });
   runUntilFrame(rig, held, 5_000); // slot 0 is withheld: the sim runs into the C edge stall
+  runFor(rig, 99); // transient < 100 ms rollback stall keeps retransmits <= 2 frames
   const sentBefore = rig.sent.length;
-  runFor(rig, 500); // fake time, ~9 retransmits at the 50 ms cadence
+  runFor(rig, 401); // fake time, ~8 retransmits once stallElapsedMs >= 100 ms
   assert.equal(rig.driver.getSimFrame(), held);
   assert.equal(rig.driver.isStalled(), true);
   // Slot 2 authored frame f as peerInput(2, f): distinct and non-neutral. Its index within the active slots would be 1.
   const win = (end: number): N64Input[] =>
     Array.from({ length: REDUNDANCY_K }, (_, i) => peerInput(LOCAL_SLOT, end - i));
   const newest = rig.sent.filter((p) => p.startFrame === held + delay);
-  assert.equal(newest.length, 1, 'the newest window is sent once, every later retransmit is a repair');
+  assert.equal(newest.length, 2, 'newest frame is sent once initially and once on the <100 ms transient retransmit');
+  assert.ok(
+    newest.every((p) => p.frames.length <= 2),
+    'transient <100 ms retransmit stays <= 2 frames',
+  );
   const repairs = rig.sent.slice(sentBefore);
   assert.ok(repairs.length >= 5, `retransmits while stalled (saw ${repairs.length})`);
   for (const p of repairs) {
@@ -728,4 +733,55 @@ test('K4 mutantSkipVacantFeed with local slot 2: real driver passes the oracle, 
     { name: 'AssertionError', message: /must never deadlock\/fail/ },
     'the mutant must be caught by the stall oracle itself, not by an incidental assertion',
   );
+});
+
+test('local slot 2 over vacant slot 1: feedRemoteBatch stall-wake and OOO gap-ask target slot 0 only', () => {
+  const rig = makeRig({ mode: 'lockstep', mask: MASK_SLOTS_0_AND_2, localSlot: LOCAL_SLOT, delay: 2 });
+  const gapAsks: Array<{ targetSlot: number; fromFrame: number; toFrame: number }> = [];
+  const clock = { now: 0 };
+  const attempt = normalizeAttempt(MASK_SLOTS_0_AND_2, LOCAL_SLOT, 2);
+  const engine = new FakeCEngine(attempt);
+  const driver = new EngineDriver(
+    engine,
+    {
+      nowMs: () => clock.now,
+      readLocalInput: () => NEUTRAL_INPUT,
+      sendLocalInput: () => {},
+      onStepped: () => {},
+      emitStats: () => {},
+      emitGapAsk: (a) => void gapAsks.push(a),
+      emitStalled: () => {},
+      emitStallCleared: () => {},
+      fail: () => {},
+    },
+    {
+      attemptId: ATTEMPT_ID,
+      localSlot: LOCAL_SLOT,
+      activeSlotMask: MASK_SLOTS_0_AND_2,
+      delayFrames: 2,
+      mode: 'lockstep',
+    },
+  );
+  // Step bootstrap frames [0, 1], then stall at frame 2
+  for (let i = 0; i < 3; i += 1) {
+    clock.now += driver.tick();
+  }
+  assert.equal(driver.getSimFrame(), 2);
+  assert.equal(driver.isStalled(), true);
+  assert.ok(gapAsks.every((a) => a.targetSlot === REMOTE_SLOT));
+  gapAsks.length = 0;
+
+  // Out-of-order batch [4] past the 90ms shared OOO NACK cooldown triggers gap-ask for slot 0 frame 2..3, not vacant slot 1
+  clock.now += 90;
+  driver.feedRemoteBatch(REMOTE_SLOT, 4, [peerInput(REMOTE_SLOT, 4)]);
+  assert.deepEqual(gapAsks, [{ attemptId: ATTEMPT_ID, targetSlot: REMOTE_SLOT, fromFrame: 2, toFrame: 3 }]);
+  assert.equal(driver.isWakeReady(), false, 'hole at 2 still blocks lockstep');
+
+  // Batch [3, 2] fills the hole and triggers immediate stall-wake
+  clock.now += 1;
+  driver.feedRemoteBatch(REMOTE_SLOT, 3, [peerInput(REMOTE_SLOT, 3), peerInput(REMOTE_SLOT, 2)]);
+  assert.equal(driver.consumeWakeReady(), true);
+  driver.tick();
+  assert.equal(driver.getSimFrame(), 3);
+  assert.equal(rig.fails.length, 0);
 });

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { z } from '../../shared/zod-jitless.ts';
-import { WIRE_VERSION } from '../../shared/constants.ts';
+import { INPUT_WIRE_VERSION } from '../../shared/constants.ts';
+import { decodeControlEnvelope, encodeControlEnvelope } from '../../shared/protocol/control-codec.ts';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import { encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import { CfRealtimeAdapter } from '../../web/transport/cf-realtime-adapter.ts';
@@ -144,7 +145,7 @@ test('CfRealtimeAdapter syncRemotePeers delivers bidirectional inputs/control, d
   const ctrlMsg: ControlMessage = { type: 'gap-ask', attemptId: 1, targetSlot: 0, fromFrame: 4, toFrame: 8 };
   const forgedKn = new Uint8Array(
     encodeInputPacket({
-      version: WIRE_VERSION,
+      version: INPUT_WIRE_VERSION,
       attemptId: 1,
       slot: 2,
       startFrame: 5,
@@ -158,7 +159,7 @@ test('CfRealtimeAdapter syncRemotePeers delivers bidirectional inputs/control, d
   remoteIn0.dc.onmessage?.({ data: forgedFramed });
   const validKn = new Uint8Array(
     encodeInputPacket({
-      version: WIRE_VERSION,
+      version: INPUT_WIRE_VERSION,
       attemptId: 1,
       slot: 1,
       startFrame: 5,
@@ -171,15 +172,31 @@ test('CfRealtimeAdapter syncRemotePeers delivers bidirectional inputs/control, d
   validFramed.set(validKn, 1);
   remoteIn0.dc.onmessage?.({ data: validFramed });
 
-  remoteCtrl0.dc.onmessage?.({ data: JSON.stringify({ fromSlot: 2, message: ctrlMsg }) });
+  remoteCtrl0.dc.onmessage?.({ data: encodeControlEnvelope(2, ctrlMsg) });
+  remoteCtrl0.dc.onmessage?.({ data: encodeControlEnvelope(1, ctrlMsg) });
   remoteCtrl0.dc.onmessage?.({ data: JSON.stringify({ fromSlot: 1, message: ctrlMsg }) });
   remoteIn1.dc.onmessage?.({ data: new Uint8Array([0, 99]) });
+
+  const localCtrl0 = pc0.created.find((c) => c.label === 'control');
+  assert.equal(localCtrl0?.dc.binaryType, 'arraybuffer');
+  assert.equal(remoteCtrl0.dc.binaryType, 'arraybuffer');
+  const sentControlPayloads: Array<Uint8Array | string> = [];
+  if (localCtrl0) {
+    localCtrl0.dc.send = (d) => sentControlPayloads.push(d instanceof ArrayBuffer ? new Uint8Array(d) : d);
+    a0.sendControl(ctrlMsg);
+  }
+  assert.equal(sentControlPayloads.length, 1);
+  assert.ok(sentControlPayloads[0] instanceof Uint8Array);
+  assert.deepEqual(decodeControlEnvelope(sentControlPayloads[0]!), { fromSlot: 0, message: ctrlMsg });
 
   assert.deepEqual(rxInputs0, [
     { slot: 1, payload: [42, 43] },
     { slot: 1, payload: [...validKn] },
   ]);
-  assert.deepEqual(rxCtrl0, [{ slot: 1, msg: ctrlMsg }]);
+  assert.deepEqual(rxCtrl0, [
+    { slot: 1, msg: ctrlMsg },
+    { slot: 1, msg: ctrlMsg },
+  ]);
   assert.deepEqual(rxInputs1, [{ slot: 0, payload: [99] }]);
 
   // Rotating peer sessionId closes old channels and opens new ones.

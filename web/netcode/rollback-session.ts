@@ -7,15 +7,10 @@ import {
   inputTagEdge,
 } from '../../shared/constants.ts';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
-import {
-  NEUTRAL_INPUT,
-  decodeInputPacket,
-  encodeInputPacket,
-  inputsEqual,
-  type N64Input,
-} from '../../shared/protocol/wire-codec.ts';
+import { NEUTRAL_INPUT, inputsEqual, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import { validateAdmissionBundle, type AdmissionBundle } from './admission.ts';
 import { ConfirmedTracker } from './confirmed-tracker.ts';
+import { RollbackWireTransport, decodeValidatedRemoteInput, encodeGapAskReplyPacket } from './rollback-send-policy.ts';
 import { SnapshotRing } from './snapshot-ring.ts';
 import type {
   CoreSnapshot,
@@ -63,6 +58,7 @@ export class RollbackSession {
   private readonly lastPredicted: Array<N64Input> = [NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT];
   private readonly confirmedHashes = new Map<number, { readonly rdramHash: number; readonly cpuHash: number }>();
   private readonly publishedHashFrames = new Set<number>();
+  private readonly wire = new RollbackWireTransport();
   private pendingRollbackFrame: number | null = null;
   private edgeStallStartedAtMs: number | null = null;
   private lastSentInputFrame = -1;
@@ -113,6 +109,7 @@ export class RollbackSession {
     if (!check.ok) return false;
 
     this.snapshots.clear();
+    this.wire.resetDecodeContext();
     this.pendingRollbackFrame = null;
     this.edgeStallStartedAtMs = null;
 
@@ -128,8 +125,8 @@ export class RollbackSession {
     const bundleSlotSet = new Set(bundle.activeSlots);
     for (const slot of this.activeSlots) {
       this.tracker.addSlot(slot, bundle.snapshotFrame - 1);
-      // Seed joining slots not present in bundle up through admissionFrame + delay - 1.
-      if (!bundleSlotSet.has(slot)) {
+      // Seed joining slots (and any unauthored local delay gap) up through admissionFrame + delay - 1.
+      if (!bundleSlotSet.has(slot) || slot === this.localSlot) {
         for (let f = bundle.snapshotFrame; f < bundle.admissionFrame + this.delay; f += 1) {
           this.tracker.recordInput(slot, f, NEUTRAL_INPUT);
         }
@@ -161,6 +158,7 @@ export class RollbackSession {
 
   /** Admit a newly joined remote slot cleanly at `admissionFrame` with neutral delay seed. */
   admitRemoteSlot(slot: number, admissionFrame: number): void {
+    this.wire.resetExtBurst();
     if (!this.activeSlots.includes(slot)) this.activeSlots.push(slot);
     this.tracker.addSlot(slot, admissionFrame - 1);
     for (let f = admissionFrame; f < admissionFrame + this.delay; f += 1) {
@@ -219,7 +217,19 @@ export class RollbackSession {
     if (inputFrame > this.lastSentInputFrame) {
       this.tracker.recordInput(this.localSlot, inputFrame, localInput);
       this.lastSentInputFrame = inputFrame;
-      this.sendRedundantInputs(inputFrame);
+      const authored = this.tracker.getInput(this.localSlot, inputFrame) ?? localInput;
+      const prevInput =
+        inputFrame > this.delay ? (this.tracker.getInput(this.localSlot, inputFrame - 1) ?? undefined) : undefined;
+      this.wire.sendSteadyInput(
+        (p) => this.transport.sendInputs(p),
+        this.attemptId,
+        this.localSlot,
+        inputFrame,
+        this.tracker.getLocalConfirmedFrame(),
+        authored,
+        nowMs,
+        prevInput,
+      );
     }
 
     let didReplay = false;
@@ -240,13 +250,13 @@ export class RollbackSession {
       if (nowMs - this.edgeStallStartedAtMs >= this.edgeStallDeadlineMs) {
         return 'stalled-timeout';
       }
-      this.requestMissingGaps(currentFrame);
+      this.handleStall(currentFrame, nowMs);
       return 'stalled-edge';
     }
 
     if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_HARD_THROTTLE_OFFSET) {
       this.stats.hardThrottles += 1;
-      this.requestMissingGaps(currentFrame);
+      this.handleStall(currentFrame, nowMs);
       return 'throttled-hard';
     }
     if (this.activeSlots.length > 1 && frameAdv >= this.delay + GGPO_SOFT_THROTTLE_OFFSET) {
@@ -329,6 +339,7 @@ export class RollbackSession {
   private executeReplay(fromFrame: number, toFrame: number): void {
     const snap = this.snapshots.get(fromFrame);
     if (!snap) return;
+    this.wire.noteActivityOrLoss();
     const depth = toFrame - fromFrame;
     this.stats.rollbacks += 1;
     this.stats.replayFrames += depth;
@@ -357,23 +368,19 @@ export class RollbackSession {
     }
   }
 
-  private requestMissingGaps(currentFrame: number): void {
-    for (const slot of this.activeSlots) {
-      if (slot === this.localSlot || this.tracker.getSealFrame(slot) >= 0) continue;
-      const missingFrom = this.tracker.getHighestContiguous(slot) + 1;
-      if (missingFrom <= currentFrame) {
-        this.transport.sendControl(
-          {
-            type: 'gap-ask',
-            attemptId: this.attemptId,
-            targetSlot: slot,
-            fromFrame: missingFrom,
-            toFrame: Math.min(missingFrom + REDUNDANCY_K - 1, currentFrame + this.delay),
-          },
-          slot,
-        );
-      }
-    }
+  private handleStall(currentFrame: number, nowMs: number): void {
+    this.wire.handleStall(
+      (p) => this.transport.sendInputs(p),
+      (m, t) => this.transport.sendControl(m, t),
+      this.tracker,
+      this.activeSlots,
+      this.localSlot,
+      this.attemptId,
+      currentFrame,
+      this.delay,
+      this.lastSentInputFrame,
+      nowMs,
+    );
   }
 
   private scheduleRollback(frame: number): void {
@@ -383,13 +390,8 @@ export class RollbackSession {
   }
 
   private handleInputPacket(fromSlot: number, payload: Uint8Array): void {
-    const decoded = decodeInputPacket(payload);
-    if (!decoded.ok) {
-      this.stats.packetsRejected += 1;
-      return;
-    }
-    const pkt = decoded.packet;
-    if (pkt.attemptId !== this.attemptId || pkt.slot !== fromSlot) {
+    const pkt = decodeValidatedRemoteInput(payload, fromSlot, this.attemptId, this.wire.decodeCtx);
+    if (!pkt) {
       this.stats.packetsRejected += 1;
       return;
     }
@@ -397,10 +399,18 @@ export class RollbackSession {
     this.tracker.recordPeerAck(pkt.slot, pkt.ackFrame);
 
     const current = this.core.getFrame();
-    for (let i = 0; i < pkt.frames.length; i += 1) {
+    let maxAccepted = -1;
+    for (let i = pkt.frames.length - 1; i >= 0; i -= 1) {
       const frame = pkt.startFrame - i;
       const input = pkt.frames[i];
-      if (input && frame >= 0) this.ingestRemoteInput(pkt.slot, frame, input, current);
+      if (input && frame >= 0) {
+        this.ingestRemoteInput(pkt.slot, frame, input, current);
+        if (frame > maxAccepted) maxAccepted = frame;
+      }
+    }
+    if (maxAccepted >= 0) {
+      const ask = this.wire.collectOooNack(this.tracker, this.attemptId, pkt.slot, maxAccepted);
+      if (ask) this.transport.sendControl(ask, pkt.slot);
     }
   }
 
@@ -413,27 +423,19 @@ export class RollbackSession {
   private handleControlMessage(fromSlot: number, msg: ControlMessage): void {
     if (msg.attemptId !== this.attemptId) return;
     if (msg.type === 'gap-ask' && msg.targetSlot === this.localSlot) {
-      const frames: N64Input[] = [];
-      let newest = -1;
-      for (let f = msg.toFrame; f >= msg.fromFrame && frames.length < REDUNDANCY_K; f -= 1) {
-        const inp = this.tracker.getInput(this.localSlot, f);
-        if (!inp) continue;
-        if (newest < 0) newest = f;
-        frames.push(inp);
-      }
-      if (newest >= 0 && frames.length > 0) {
-        this.transport.sendInputs(
-          encodeInputPacket({
-            version: 2,
-            attemptId: this.attemptId,
-            slot: this.localSlot,
-            startFrame: newest,
-            ackFrame: this.tracker.getLocalConfirmedFrame(),
-            frames,
-          }),
-          fromSlot,
-        );
-      }
+      if (!this.wire.shouldReplyToGapAsk(fromSlot, msg.fromFrame, msg.toFrame)) return;
+      const ext =
+        this.wire.hasExtBurst() || this.tracker.getPeerAck(fromSlot) < REDUNDANCY_K || msg.fromFrame < REDUNDANCY_K;
+      const reply = encodeGapAskReplyPacket(
+        this.tracker,
+        this.attemptId,
+        this.localSlot,
+        this.tracker.getLocalConfirmedFrame(),
+        msg.fromFrame,
+        msg.toFrame,
+        ext,
+      );
+      if (reply) this.transport.sendInputs(reply, fromSlot);
     } else if (msg.type === 'confirmed-hash') {
       const local = this.confirmedHashes.get(msg.frame);
       if (local && (local.rdramHash !== msg.rdramHash || local.cpuHash !== msg.cpuHash)) {
@@ -453,22 +455,6 @@ export class RollbackSession {
         this.ingestRemoteInput(msg.departedSlot, frame, inp, current);
       }
     }
-  }
-
-  private sendRedundantInputs(newestFrame: number): void {
-    const frames: N64Input[] = [];
-    for (let i = 0; i < REDUNDANCY_K && newestFrame - i >= 0; i += 1) {
-      frames.push(this.tracker.getInput(this.localSlot, newestFrame - i) ?? NEUTRAL_INPUT);
-    }
-    const bytes = encodeInputPacket({
-      version: 2,
-      attemptId: this.attemptId,
-      slot: this.localSlot,
-      startFrame: newestFrame,
-      ackFrame: this.tracker.getLocalConfirmedFrame(),
-      frames,
-    });
-    this.transport.sendInputs(bytes);
   }
 
   private recordAppliedFrame(frame: number, inputs: ReadonlyMap<number, N64Input>): void {

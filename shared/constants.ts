@@ -16,6 +16,7 @@ export const GGPO_HARD_THROTTLE_OFFSET = 2; // frameAdv >= delay + 2
 
 export const REDUNDANCY_K = 8;
 export const WIRE_VERSION = 2;
+export const INPUT_WIRE_VERSION = 3;
 export const INPUT_PACKET_MAGIC = 0x4b4e; // 'KN'
 
 export const DISCONNECT_GRACE_S = 30;

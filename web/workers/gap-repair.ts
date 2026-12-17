@@ -2,7 +2,8 @@ import { MAX_DELAY, MAX_PLAYERS, MIN_DELAY, REDUNDANCY_K, SOLO_DELAY } from '../
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
 
-export const GAP_ASK_CADENCE_MS = 50;
+export const GAP_ASK_CADENCE_MS = 90;
+export const GAP_REPLY_DEDUP_MS = 40;
 
 export interface GapAskPayload {
   readonly attemptId: number;
@@ -24,18 +25,23 @@ export interface GapAskReply {
  * Null when that frame is already inside the newest REDUNDANCY_K window (nothing older is missing), or when
  * it has aged out of the input ring. Packets carry at most K frames, so the window slides forward as acks arrive.
  */
+export function lowestRemotePeerAck(tracker: ConfirmedTracker, remoteSlots: readonly number[]): number | null {
+  let lowestAck = Number.MAX_SAFE_INTEGER;
+  for (const s of remoteSlots) {
+    if (tracker.getSealFrame(s) >= 0) continue;
+    lowestAck = Math.min(lowestAck, tracker.getPeerAck(s));
+  }
+  return lowestAck === Number.MAX_SAFE_INTEGER ? null : lowestAck;
+}
+
 export function buildGapRepairWindow(
   tracker: ConfirmedTracker,
   localSlot: number,
   remoteSlots: readonly number[],
   newest: number,
 ): { readonly startFrame: number; readonly frames: readonly N64Input[] } | null {
-  let lowestAck = Number.MAX_SAFE_INTEGER;
-  for (const s of remoteSlots) {
-    if (tracker.getSealFrame(s) >= 0) continue;
-    lowestAck = Math.min(lowestAck, tracker.getPeerAck(s));
-  }
-  if (lowestAck === Number.MAX_SAFE_INTEGER) return null;
+  const lowestAck = lowestRemotePeerAck(tracker, remoteSlots);
+  if (lowestAck === null) return null;
   const first = lowestAck + 1;
   if (first >= newest - (REDUNDANCY_K - 1)) return null;
   const end = first + REDUNDANCY_K - 1;
@@ -65,7 +71,10 @@ export function buildGapAskReply(
   let newest = -1;
   for (let f = end; f >= fromFrame; f -= 1) {
     const inp = tracker.getInput(localSlot, f);
-    if (!inp) continue;
+    if (!inp) {
+      if (newest >= 0) break;
+      continue;
+    }
     if (newest < 0) newest = f;
     frames.push(inp);
   }
@@ -97,12 +106,28 @@ export class PhantomPeerTracker {
   }
 }
 
-/** Rate-limits outbound `gap-ask` requests per remote slot while stalled or hard-throttled. */
+/** Rate-limits outbound `gap-ask` requests per remote slot (shared with `OutOfOrderNackTracker`). */
 export class GapAskScheduler {
   private readonly lastAskMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
+  private readonly lastAskFrom = new Int32Array(MAX_PLAYERS).fill(-1);
 
   reset(): void {
     this.lastAskMs.fill(Number.NEGATIVE_INFINITY);
+    this.lastAskFrom.fill(-1);
+  }
+
+  getLastAskMs(slot: number): number {
+    return this.lastAskMs[slot] ?? Number.NEGATIVE_INFINITY;
+  }
+
+  getLastAskFrom(slot: number): number {
+    return this.lastAskFrom[slot] ?? -1;
+  }
+
+  noteAsked(slot: number, fromFrame: number, nowMs: number): void {
+    if (slot < 0 || slot >= MAX_PLAYERS) return;
+    this.lastAskFrom[slot] = fromFrame;
+    this.lastAskMs[slot] = nowMs;
   }
 
   collectDueAsks(
@@ -120,6 +145,7 @@ export class GapAskScheduler {
       if (fromFrame > simFrame) continue;
       if (nowMs - (this.lastAskMs[slot] ?? Number.NEGATIVE_INFINITY) < GAP_ASK_CADENCE_MS) continue;
       this.lastAskMs[slot] = nowMs;
+      this.lastAskFrom[slot] = fromFrame;
       asks.push({
         attemptId,
         targetSlot: slot,
@@ -128,6 +154,34 @@ export class GapAskScheduler {
       });
     }
     return asks;
+  }
+}
+
+/** Deduplicates identical `(fromSlot, fromFrame, toFrame)` `gap-ask` replies within `40 ms`. */
+export class GapAskReplyDeduper {
+  private readonly lastFrom = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastTo = new Int32Array(MAX_PLAYERS).fill(-1);
+  private readonly lastAtMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
+
+  reset(): void {
+    this.lastFrom.fill(-1);
+    this.lastTo.fill(-1);
+    this.lastAtMs.fill(Number.NEGATIVE_INFINITY);
+  }
+
+  shouldReply(fromSlot: number, fromFrame: number, toFrame: number, nowMs: number): boolean {
+    if (fromSlot < 0 || fromSlot >= MAX_PLAYERS) return false;
+    if (
+      this.lastFrom[fromSlot] === fromFrame &&
+      this.lastTo[fromSlot] === toFrame &&
+      nowMs - (this.lastAtMs[fromSlot] ?? Number.NEGATIVE_INFINITY) < GAP_REPLY_DEDUP_MS
+    ) {
+      return false;
+    }
+    this.lastFrom[fromSlot] = fromFrame;
+    this.lastTo[fromSlot] = toFrame;
+    this.lastAtMs[fromSlot] = nowMs;
+    return true;
   }
 }
 

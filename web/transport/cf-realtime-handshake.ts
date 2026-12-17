@@ -187,6 +187,7 @@ export async function establishCfRealtimeSession(
     inputsDc.onmessage = (ev) => onInputs(ev.data);
 
     const controlDc = p.pc.createDataChannel('control', { negotiated: true, id: controlAlloc.id, ordered: true });
+    controlDc.binaryType = 'arraybuffer';
     controlDc.bufferedAmountLowThreshold = DEFAULT_LOW_WATER_BYTES;
     controlDc.onbufferedamountlow = onControlBufferLow;
     controlDc.onmessage = (ev) => onControl(ev.data);

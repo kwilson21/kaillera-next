@@ -4,6 +4,9 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { decodeControlEnvelope, encodeControlEnvelope } from '../../shared/protocol/control-codec.ts';
+import { INPUT_WIRE_VERSION } from '../../shared/constants.ts';
+import { encodeInputPacket, NEUTRAL_INPUT } from '../../shared/protocol/wire-codec.ts';
 import { DeferredSfuTransport } from '../../web/transport/deferred-sfu-transport.ts';
 import {
   LIVEKIT_TOPIC_CONTROL,
@@ -232,7 +235,7 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     const controlPkt = fakeRoom.published[1];
     assert.ok(controlPkt);
     assert.deepEqual(controlPkt.options, { reliable: true, topic: LIVEKIT_TOPIC_CONTROL });
-    const decodedEnvelope = JSON.parse(new TextDecoder().decode(controlPkt.payload));
+    const decodedEnvelope = decodeControlEnvelope(controlPkt.payload);
     assert.deepEqual(decodedEnvelope, { fromSlot: 1, message: resyncMsg });
 
     // Inbound binary input from slot 3
@@ -257,13 +260,27 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     assert.equal(receivedControls[0]?.slot, 0);
     assert.equal(receivedControls[0]?.msg.type, 'gap-ask');
 
+    // Inbound binary control envelope (Wire v3)
+    const binaryCtrlBytes = encodeControlEnvelope(2, {
+      type: 'confirmed-hash',
+      attemptId: 4,
+      slot: 2,
+      frame: 120,
+      rdramHash: 0x11223344,
+      cpuHash: 0x55667788,
+    });
+    fakeRoom.emitData(binaryCtrlBytes, LIVEKIT_TOPIC_CONTROL);
+    assert.equal(receivedControls.length, 2);
+    assert.equal(receivedControls[1]?.slot, 2);
+    assert.equal(receivedControls[1]?.msg.type, 'confirmed-hash');
+
     // Malformed / invalid schema control packet must be ignored safely without throwing
     fakeRoom.emitData(new TextEncoder().encode('not-json'), LIVEKIT_TOPIC_CONTROL);
     fakeRoom.emitData(
       new TextEncoder().encode(JSON.stringify({ fromSlot: 0, message: { type: 'unknown-op', extra: 1 } })),
       LIVEKIT_TOPIC_CONTROL,
     );
-    assert.equal(receivedControls.length, 1);
+    assert.equal(receivedControls.length, 2);
 
     // Truncated input packet (< 2 bytes) ignored safely
     fakeRoom.emitData(new Uint8Array([0]), LIVEKIT_TOPIC_INPUTS);
@@ -388,6 +405,31 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
     adapter.onControl((slot) => ctrlBound.push({ slot }));
     room.emitData(new Uint8Array([0, 9, 8]), LIVEKIT_TOPIC_INPUTS, 'RM1:1:2:host');
     room.emitData(new Uint8Array([1, 9, 8]), LIVEKIT_TOPIC_INPUTS, 'unknown-intruder');
+    // Wire v3 spoof check: slot 3 inside packet body sent by slot 2 identity must be rejected; slot 2 accepted.
+    const spoofedV3 = encodeInputPacket({
+      version: INPUT_WIRE_VERSION,
+      attemptId: 1,
+      slot: 3,
+      startFrame: 0,
+      ackFrame: -1,
+      frames: [NEUTRAL_INPUT],
+    });
+    const spoofedV3Framed = new Uint8Array(1 + spoofedV3.byteLength);
+    spoofedV3Framed[0] = 2;
+    spoofedV3Framed.set(spoofedV3, 1);
+    room.emitData(spoofedV3Framed, LIVEKIT_TOPIC_INPUTS, 'RM1:1:2:host');
+    const validV3 = encodeInputPacket({
+      version: INPUT_WIRE_VERSION,
+      attemptId: 1,
+      slot: 2,
+      startFrame: 0,
+      ackFrame: -1,
+      frames: [NEUTRAL_INPUT],
+    });
+    const validV3Framed = new Uint8Array(1 + validV3.byteLength);
+    validV3Framed[0] = 2;
+    validV3Framed.set(validV3, 1);
+    room.emitData(validV3Framed, LIVEKIT_TOPIC_INPUTS, 'RM1:1:2:host');
     const ctrlSpoof = new TextEncoder().encode(
       JSON.stringify({
         fromSlot: 0,
@@ -395,7 +437,7 @@ describe('LiveKitAdapter (lazy SDK loading, lossy inputs, reliable control, clea
       }),
     );
     room.emitData(ctrlSpoof, LIVEKIT_TOPIC_CONTROL, 'RM1:1:3:player');
-    assert.equal(inBound.map((x) => x.slot).join() === '2' && ctrlBound.map((x) => x.slot).join() === '3', true);
+    assert.equal(inBound.map((x) => x.slot).join() === '2,2' && ctrlBound.map((x) => x.slot).join() === '3', true);
     adapter.sendControl(
       {
         type: 'rtc-signal',

@@ -1,4 +1,4 @@
-import { MAX_PLAYERS, WIRE_VERSION } from '../../shared/constants.ts';
+import { INPUT_WIRE_VERSION, MAX_PLAYERS } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { NEUTRAL_INPUT, encodeInputPacket, inputsEqual, type N64Input } from '../../shared/protocol/wire-codec.ts';
 import { seatMaskOf } from '../play/attempt-plan.ts';
@@ -253,7 +253,7 @@ export class StreamSession {
     if (!force && unchanged && now - this.lastInputSentAtMs < this.inputResendIntervalMs) return false;
 
     const packet = encodeInputPacket({
-      version: WIRE_VERSION,
+      version: INPUT_WIRE_VERSION,
       attemptId: this.activeAttemptId,
       slot: this.localSlot,
       startFrame: 0,

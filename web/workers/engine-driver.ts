@@ -1,28 +1,46 @@
 import {
   DISCONNECT_GRACE_S,
   EDGE_STALL_DEPTH,
-  GGPO_HARD_THROTTLE_OFFSET,
-  GGPO_SOFT_THROTTLE_OFFSET,
   LOCKSTEP_ABSENT_BOUND_S,
-  MAX_PLAYERS,
   REDUNDANCY_K,
   SEAL_REPORT_DEADLINE_S,
 } from '../../shared/constants.ts';
-import { NEUTRAL_INPUT, type N64Input } from '../../shared/protocol/wire-codec.ts';
+import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { ConfirmedTracker } from '../netcode/confirmed-tracker.ts';
 import {
-  ackFrameForSlots,
-  buildGapAskReply,
-  buildGapRepairWindow,
+  advanceConfirmedCheckpoints,
+  ALL_SLOTS_MASK,
+  canAdvanceFromStall,
+  computeNextWakeMs,
+  DriverFpsSampler,
+  DriverPacing,
+  DriverStallTracker,
+  evaluateRollbackThrottle,
+  feedStreamingGuestSlots,
+  feedVacantNeutralSlots,
+  OutOfOrderNackTracker,
+  RETRANSMIT_MS,
+  STATS_EVERY_FRAMES,
+  type DriverConfig,
+} from './driver-pacing.ts';
+import {
+  ActivityLossTracker,
+  dispatchDriverGapAskReply,
+  dispatchDriverLocalInput,
+  ExtAnchorBurst,
+} from './driver-send-policy.ts';
+import {
   computeStallTimeoutMs,
+  GapAskReplyDeduper,
   GapAskScheduler,
   missingRemoteSlots,
   normalizeAttempt,
   PhantomPeerTracker,
   type NormalizedAttempt,
 } from './gap-repair.ts';
-import type { AttemptMode, CoreBridge, DriverHost } from './worker-protocol.ts';
+import type { CoreBridge, DriverHost } from './worker-protocol.ts';
 
+export type { DriverConfig } from './driver-pacing.ts';
 export { normalizeAttempt, type NormalizedAttempt } from './gap-repair.ts';
 export type { CoreBridge, DriverHost } from './worker-protocol.ts';
 
@@ -31,33 +49,6 @@ export type { CoreBridge, DriverHost } from './worker-protocol.ts';
 export const KN_RB_STALLED_EDGE = -5;
 export const KN_RB_STALLED_TIMEOUT = -6;
 export const DISCONNECTED_SEAL_STALL_MS = (DISCONNECT_GRACE_S + SEAL_REPORT_DEADLINE_S + 2) * 1000;
-
-const FRAME_MS = 1000 / 60;
-const STALL_NOTICE_MS = 1000;
-const RETRANSMIT_MS = 50;
-const STATS_EVERY_FRAMES = 30;
-const ALL_SLOTS_MASK = (1 << MAX_PLAYERS) - 1;
-
-export interface DriverConfig {
-  attemptId: number;
-  localSlot: number;
-  activeSlotMask: number;
-  delayFrames: number;
-  mode: AttemptMode;
-  streamingHost?: boolean;
-  /** Wall-clock stall deadline (host.nowMs), both modes. Default `LOCKSTEP_ABSENT_BOUND_S * 1000`. */
-  stallTimeoutMs?: number;
-  /** Extended stall deadline while waiting on RoomDO-disconnected slot(s) awaiting 30s grace + 3s seal. */
-  disconnectedStallTimeoutMs?: number;
-  /** Bounded post-seal tail-wait deadline from seal time when awaiting `seal-tail`. */
-  tailWaitTimeoutMs?: number;
-  /** K4 test-only seeded bugs (same idiom as `RollbackSession.mutantSkipTagSeed`). */
-  mutantSkipLockstepGate?: boolean;
-  mutantSkipVacantFeed?: boolean;
-  mutantSkipBootstrapSeed?: boolean;
-  mutantSkipGapResend?: boolean;
-  mutantSkipGgpoThrottle?: boolean;
-}
 
 type StepOutcome = 'ok' | 'stalled' | 'failed';
 
@@ -77,26 +68,25 @@ export class EngineDriver {
   private readonly pausedSealFeeds: Array<readonly [number, number, N64Input]> = [];
   private readonly streamingLatest = new Map<number, N64Input>();
   private readonly gapScheduler = new GapAskScheduler();
+  private readonly gapReplyDedup = new GapAskReplyDeduper();
+  private readonly oooNack = new OutOfOrderNackTracker();
   private readonly phantoms = new PhantomPeerTracker();
+  private readonly pacing = new DriverPacing();
+  private readonly stalls = new DriverStallTracker();
+  private readonly fps = new DriverFpsSampler();
+  private readonly activityLoss = new ActivityLossTracker();
+  private readonly extBurst = new ExtAnchorBurst();
   private simFrame = 0;
-  private nextTickMs: number;
   private paused = false;
   private stopped = false;
+  private wakeReady = false;
   private pendingInput: N64Input | null = null;
   private lastSendMs = Number.NEGATIVE_INFINITY;
   private lastVacantFed: number;
-  private stallStartMs: number | null = null;
-  private stallDeadlineMs = 0;
-  private stallConfirmedAtStart = -1;
-  private tailWaitDeadlineMs: number | null = null;
   private softThrottledLastStep = false;
-  private nextNoticeMs = STALL_NOTICE_MS;
-  private noticeEmitted = false;
-  private fpsWindowStartMs: number;
-  private fpsWindowFrames = 0;
-  private lastFps = 60;
   private nextHashCheckpointFrame = STATS_EVERY_FRAMES;
   private predictionsCount = 0;
+  private lastRollbacks = 0;
 
   constructor(bridge: CoreBridge, host: DriverHost, cfg: DriverConfig) {
     [this.bridge, this.host, this.cfg] = [bridge, host, cfg];
@@ -110,8 +100,10 @@ export class EngineDriver {
     this.lastVacantFed = this.attempt.delayFrames - 1;
     const a = this.attempt;
     this.tracker = new ConfirmedTracker(cfg.attemptId, a.localSlot, a.activeSlots, this.seedFrame);
-    this.nextTickMs = this.fpsWindowStartMs = host.nowMs();
-    this.phantoms.resetAll(this.nextTickMs);
+    const now = host.nowMs();
+    this.fps.reset(now);
+    this.pacing.reset(now);
+    this.phantoms.resetAll(now);
   }
 
   getSimFrame(): number {
@@ -150,13 +142,21 @@ export class EngineDriver {
       this.bridge.sealSlot?.(s, seal);
     }
     this.clearStall();
-    this.fpsWindowStartMs = this.nextTickMs = this.host.nowMs();
-    this.phantoms.resetAll(this.nextTickMs);
-    this.fpsWindowFrames = 0;
+    this.activityLoss.reset();
+    this.lastRollbacks = 0;
+    this.resetWindowTrackers(this.host.nowMs());
     this.nextHashCheckpointFrame = snapshotFrame + STATS_EVERY_FRAMES - (snapshotFrame % STATS_EVERY_FRAMES);
   }
   isStalled(): boolean {
-    return this.stallStartMs !== null;
+    return this.stalls.isStalled();
+  }
+  isWakeReady(): boolean {
+    return this.wakeReady;
+  }
+  consumeWakeReady(): boolean {
+    const ready = this.wakeReady;
+    this.wakeReady = false;
+    return ready;
   }
   isPaused(): boolean {
     return this.paused;
@@ -168,7 +168,8 @@ export class EngineDriver {
   /** Marks RoomDO-disconnected unsealed slots so surviving peers wait through the 30s grace + 3s seal window. */
   setDisconnectedSlots(mask: number): void {
     const next = mask & ALL_SLOTS_MASK;
-    if (this.stallStartMs !== null && (this.disconnectedMask & ~next) !== 0) this.stallStartMs = this.host.nowMs();
+    if ((this.disconnectedMask & ~next) !== 0) this.extBurst.reset();
+    this.stalls.onDisconnectedMaskChanged(next, this.disconnectedMask, this.host.nowMs());
     this.disconnectedMask = next;
   }
 
@@ -179,24 +180,48 @@ export class EngineDriver {
     if (this.tracker.getSealFrame(departedSlot) >= 0) return [];
     this.tracker.applySealFrame(departedSlot, sealFrame);
     this.bridge.sealSlot?.(departedSlot, sealFrame);
-    if (this.stallStartMs !== null || this.tracker.getHighestContiguous(departedSlot) < sealFrame - 1) {
-      const deadline = this.host.nowMs() + this.tailWaitTimeoutMs;
-      this.tailWaitDeadlineMs = Math.max(this.tailWaitDeadlineMs ?? 0, deadline);
-      if (this.stallStartMs !== null) this.stallDeadlineMs = Math.max(this.stallDeadlineMs, deadline);
-    }
+    const now = this.host.nowMs();
+    this.stalls.extendForSeal(
+      now,
+      this.tailWaitTimeoutMs,
+      this.tracker.getHighestContiguous(departedSlot) < sealFrame - 1,
+    );
+    this.maybeMarkWakeReady(now);
     return this.tracker.exportPreSealTail(departedSlot, Math.max(0, sealFrame - 512));
   }
 
   /** Records and feeds a remote input; buffers sealed pre-seal tail even while paused (D7/resync). */
   feedRemote(slot: number, frame: number, input: N64Input): void {
+    this.feedRemoteBatch(slot, frame, [input]);
+  }
+
+  /** Atomically feeds a packet's frames (oldest-to-newest), applies optional ack, emits OOO NACK, and wakes if unblocked. */
+  feedRemoteBatch(slot: number, startFrame: number, frames: readonly N64Input[], ackFrame?: number): void {
     if (this.stopped || !this.remoteSlots.includes(slot)) return;
     const seal = this.tracker.getSealFrame(slot);
-    if (this.paused && (seal < 0 || frame >= seal)) return;
     const prevContig = this.tracker.getHighestContiguous(slot);
-    if (!this.tracker.recordInput(slot, frame, input)) return;
-    if (this.tracker.getHighestContiguous(slot) > prevContig) this.phantoms.noteAdvance(slot, this.host.nowMs());
-    if (this.paused) this.pausedSealFeeds.push([slot, frame, input]);
-    else this.bridge.feed(slot, frame, input);
+    let maxAccepted = -1;
+    for (let i = frames.length - 1; i >= 0; i -= 1) {
+      const frame = startFrame - i;
+      const input = frames[i];
+      if (frame < 0 || !input) continue;
+      if (this.paused && (seal < 0 || frame >= seal)) continue;
+      if (!this.tracker.recordInput(slot, frame, input)) continue;
+      if (frame > maxAccepted) maxAccepted = frame;
+      if (this.paused) this.pausedSealFeeds.push([slot, frame, input]);
+      else this.bridge.feed(slot, frame, input);
+    }
+    const now = this.host.nowMs();
+    if (this.tracker.getHighestContiguous(slot) > prevContig) this.phantoms.noteAdvance(slot, now);
+    if (ackFrame !== undefined) this.tracker.recordPeerAck(slot, ackFrame);
+    if (!this.paused && maxAccepted >= 0 && !this.cfg.streamingHost && this.cfg.mutantSkipOutOfOrderNack !== true) {
+      const ask = this.oooNack.collect(this.tracker, this.cfg.attemptId, slot, maxAccepted, now, this.gapScheduler);
+      if (ask) {
+        this.activityLoss.trigger();
+        this.host.emitGapAsk?.(ask);
+      }
+    }
+    this.maybeMarkWakeReady(now);
   }
 
   /** Records latest live input from a streaming guest slot (never gated on frame-0 deduplication). */
@@ -209,21 +234,16 @@ export class EngineDriver {
   noteRemoteAck(slot: number, ackFrame: number): void {
     if (this.stopped || !this.remoteSlots.includes(slot)) return;
     this.tracker.recordPeerAck(slot, ackFrame);
+    this.maybeMarkWakeReady(this.host.nowMs());
   }
 
   /** Responds to an incoming `gap-ask` with cached local inputs over the `inputs` channel. */
   handleGapAsk(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void {
     if (this.stopped || targetSlot !== this.attempt.localSlot || !this.remoteSlots.includes(fromSlot)) return;
     if (this.cfg.mutantSkipGapResend === true) return;
-    const reply = buildGapAskReply(
-      this.tracker,
-      this.cfg.attemptId,
-      this.attempt.localSlot,
-      this.ackFrame(),
-      fromFrame,
-      toFrame,
-    );
-    if (reply) this.host.sendLocalInput({ ...reply, targetSlot: fromSlot });
+    if (!this.gapReplyDedup.shouldReply(fromSlot, fromFrame, toFrame, this.host.nowMs())) return;
+    const sent = dispatchDriverGapAskReply({ ...this.policyBase(), fromSlot, fromFrame, toFrame });
+    if (sent) this.activityLoss.trigger();
   }
 
   pause(): void {
@@ -233,38 +253,39 @@ export class EngineDriver {
   resume(): void {
     if (!this.paused || this.stopped) return;
     this.paused = false;
+    this.wakeReady = false;
     for (const [s, f, inp] of this.pausedSealFeeds.splice(0)) this.bridge.feed(s, f, inp);
-    this.nextTickMs = this.fpsWindowStartMs = this.host.nowMs();
-    this.phantoms.resetAll(this.nextTickMs);
-    this.fpsWindowFrames = 0;
-    [this.stallStartMs, this.stallDeadlineMs, this.tailWaitDeadlineMs] = [null, 0, null];
+    this.resetWindowTrackers(this.host.nowMs());
+    this.stalls.clearWithoutNoticeReset();
   }
 
   stop(): void {
     this.stopped = true;
+    this.wakeReady = false;
   }
 
   /** Runs due frames; returns ms until the next wake (>= 1). */
   tick(): number {
     if (this.stopped) return 1000;
     if (this.paused) return 250;
+    this.wakeReady = false;
     const now = this.host.nowMs();
     let steps = 0;
     this.softThrottledLastStep = false;
     // Bounded catch-up (max 2 frames per wake) prevents spiral-of-death after tab backgrounding.
-    while (!this.stopped && !this.paused && now >= this.nextTickMs && steps < 2) {
+    while (!this.stopped && !this.paused && now >= this.pacing.nextTickMs && steps < 2) {
       const outcome = this.attemptStep(now);
       if (outcome === 'failed') return 1000;
       if (outcome === 'stalled') {
-        this.nextTickMs = now + 4;
+        this.pacing.onStall(now);
         break;
       }
       steps += 1;
-      this.nextTickMs += FRAME_MS + (this.softThrottledLastStep ? 1 : 0);
+      this.pacing.onStep(now, this.softThrottledLastStep);
       if (this.softThrottledLastStep) break;
     }
-    if (now - this.nextTickMs > 250) this.nextTickMs = now + FRAME_MS;
-    return Math.max(1, Math.floor(this.nextTickMs - this.host.nowMs()));
+    this.pacing.resyncIfBehind(now);
+    return computeNextWakeMs(this.pacing.nextTickMs, this.host.nowMs());
   }
 
   private attemptStep(now: number): StepOutcome {
@@ -274,6 +295,7 @@ export class EngineDriver {
       // Sampled once per sim frame; cached while stalled so retries never re-consume latched presses.
       input = this.host.readLocalInput();
       this.pendingInput = input;
+      this.activityLoss.step(input);
       this.tracker.recordInput(localSlot, this.simFrame + delayFrames, input);
       this.recent.unshift(input);
       if (this.recent.length > REDUNDANCY_K) this.recent.length = REDUNDANCY_K;
@@ -282,11 +304,20 @@ export class EngineDriver {
       this.sendLocal(now, true);
     }
 
-    this.feedVacantSlots();
-    this.feedStreamingSlots();
+    if (this.cfg.mutantSkipVacantFeed !== true) {
+      this.lastVacantFed = feedVacantNeutralSlots(
+        this.bridge,
+        this.attempt.vacantSlots,
+        this.lastVacantFed,
+        this.simFrame + delayFrames,
+      );
+    }
+    if (this.cfg.streamingHost === true && !this.paused) {
+      feedStreamingGuestSlots(this.bridge, this.tracker, this.streamingLatest, this.simFrame);
+    }
 
     if (this.cfg.mode === 'lockstep' && this.cfg.mutantSkipLockstepGate !== true) {
-      const missing = this.missingRemoteSlots(this.simFrame);
+      const missing = missingRemoteSlots(this.tracker, this.remoteSlots, this.simFrame);
       if (missing.length > 0) {
         this.emitGapAsks(now);
         return this.stall(now, missing);
@@ -299,30 +330,31 @@ export class EngineDriver {
       !this.cfg.streamingHost &&
       this.cfg.mutantSkipGgpoThrottle !== true
     ) {
-      const frameAdv = this.simFrame - this.tracker.getLocalConfirmedFrame();
-      if (frameAdv <= EDGE_STALL_DEPTH && frameAdv >= delayFrames + GGPO_HARD_THROTTLE_OFFSET) {
+      const throttle = evaluateRollbackThrottle(
+        this.tracker,
+        this.phantoms,
+        this.remoteSlots,
+        this.simFrame,
+        delayFrames,
+        now,
+      );
+      if (throttle.waitingSlots) {
         this.emitGapAsks(now);
-        const missing = this.missingRemoteSlots(this.simFrame);
-        return this.stall(now, missing.length > 0 ? missing : this.remoteSlots);
+        return this.stall(now, throttle.waitingSlots);
       }
-      const nonPhantom = this.remoteSlots.filter((s) => !this.phantoms.isPhantom(s, now));
-      const activeFrameAdv =
-        nonPhantom.length === 0
-          ? 0
-          : Math.max(...nonPhantom.map((s) => this.simFrame - this.tracker.getHighestContiguous(s)));
-      this.softThrottledLastStep = activeFrameAdv >= delayFrames + GGPO_SOFT_THROTTLE_OFFSET;
+      this.softThrottledLastStep = throttle.softThrottled;
     }
 
     const stepPredicted =
       this.cfg.mode === 'rollback' &&
       this.remoteSlots.length > 0 &&
       !this.cfg.streamingHost &&
-      this.missingRemoteSlots(this.simFrame).length > 0;
+      missingRemoteSlots(this.tracker, this.remoteSlots, this.simFrame).length > 0;
     const rc = this.bridge.step(input);
     if (rc === KN_RB_STALLED_EDGE || rc === KN_RB_STALLED_TIMEOUT) {
       // The C tick counter behind -6 is not wall-clock: both codes mean "still waiting"; the driver owns the deadline.
       this.emitGapAsks(now);
-      const missing = this.missingRemoteSlots(this.simFrame - EDGE_STALL_DEPTH);
+      const missing = missingRemoteSlots(this.tracker, this.remoteSlots, this.simFrame - EDGE_STALL_DEPTH);
       return this.stall(now, missing.length > 0 ? missing : this.remoteSlots);
     }
     if (rc < 0) {
@@ -334,144 +366,126 @@ export class EngineDriver {
 
   private completeStep(now: number, stepPredicted = false): boolean {
     if (stepPredicted) this.predictionsCount += 1;
+    const rb = this.bridge.rollbacks() >>> 0;
+    if (rb > this.lastRollbacks) {
+      this.lastRollbacks = rb;
+      this.activityLoss.trigger();
+    }
     this.pendingInput = null;
     this.simFrame += 1;
-    this.fpsWindowFrames += 1;
+    this.fps.noteStep();
     this.clearStall();
-    if (this.cfg.mode === 'lockstep' && this.bridge.rollbacks() !== 0) {
+    if (this.cfg.mode === 'lockstep' && rb !== 0) {
       this.failWith('classic-rollback-invariant', 'Classic mode must never roll back, but the engine reported one.');
       return false;
     }
     this.host.onStepped(this.simFrame);
     if (this.remoteSlots.length > 0) {
-      while (
-        this.tracker.getLocalConfirmedFrame() >= this.nextHashCheckpointFrame &&
-        this.nextHashCheckpointFrame < this.simFrame
-      ) {
-        const h = this.bridge.sampleConfirmedHash(this.nextHashCheckpointFrame) >>> 0;
-        if (h !== 0) this.host.emitConfirmedHash?.(this.cfg.attemptId, this.nextHashCheckpointFrame, h);
-        this.nextHashCheckpointFrame += STATS_EVERY_FRAMES;
-      }
+      this.nextHashCheckpointFrame = advanceConfirmedCheckpoints(
+        this.tracker,
+        this.bridge,
+        this.cfg.attemptId,
+        this.simFrame,
+        this.nextHashCheckpointFrame,
+        this.host.emitConfirmedHash,
+      );
     }
     if (this.simFrame % STATS_EVERY_FRAMES === 0) this.emitStats(now);
     return true;
   }
 
   private emitStats(now: number): void {
-    const elapsed = now - this.fpsWindowStartMs;
-    if (elapsed >= 250) {
-      this.lastFps = Math.round((this.fpsWindowFrames * 1000) / elapsed);
-      this.fpsWindowStartMs = now;
-      this.fpsWindowFrames = 0;
-    }
     const confirmedFrame = Math.min(Math.max(this.tracker.getLocalConfirmedFrame(), 0), this.simFrame - 1);
     this.host.emitStats({
       frame: this.simFrame,
       rollbacks: this.bridge.rollbacks() >>> 0,
-      fps: this.lastFps,
+      fps: this.fps.sample(now),
       confirmedFrame,
       confirmedHash: this.bridge.sampleConfirmedHash(confirmedFrame) >>> 0,
       predictions: this.predictionsCount,
     });
   }
 
-  private ackFrame(): number {
-    return ackFrameForSlots(this.tracker, this.remoteSlots, this.simFrame);
-  }
-
-  private missingRemoteSlots(needed: number): number[] {
-    return missingRemoteSlots(this.tracker, this.remoteSlots, needed);
+  private resetWindowTrackers(now: number): void {
+    [this.fps, this.pacing].forEach((t) => t.reset(now));
+    this.phantoms.resetAll(now);
+    [this.oooNack, this.gapReplyDedup, this.extBurst].forEach((t) => t.reset());
   }
 
   private emitGapAsks(now: number): void {
     const [id, d] = [this.cfg.attemptId, this.attempt.delayFrames];
-    for (const a of this.gapScheduler.collectDueAsks(this.tracker, this.remoteSlots, id, this.simFrame, d, now))
-      this.host.emitGapAsk?.(a);
+    const asks = this.gapScheduler.collectDueAsks(this.tracker, this.remoteSlots, id, this.simFrame, d, now);
+    if (asks.length > 0) this.activityLoss.trigger();
+    for (const a of asks) this.host.emitGapAsk?.(a);
+  }
+
+  private policyBase() {
+    return {
+      tracker: this.tracker,
+      host: this.host,
+      attemptId: this.cfg.attemptId,
+      localSlot: this.attempt.localSlot,
+      remoteSlots: this.remoteSlots,
+      simFrame: this.simFrame,
+      extBurst: this.extBurst,
+    };
   }
 
   private sendLocal(now: number, retransmit: boolean): void {
-    const newest = this.simFrame + this.attempt.delayFrames;
-    if (this.remoteSlots.length === 0) {
-      if (!retransmit && this.recent[0]) {
-        this.host.emitLocalInputRecord?.({
-          attemptId: this.cfg.attemptId,
-          slot: this.attempt.localSlot,
-          frame: newest,
-          input: this.recent[0],
-        });
-      }
-      return;
-    }
-    this.lastSendMs = now;
-    const repair =
-      retransmit && this.cfg.mutantSkipGapResend !== true
-        ? buildGapRepairWindow(this.tracker, this.attempt.localSlot, this.remoteSlots, newest)
-        : null;
-    this.host.sendLocalInput({
-      attemptId: this.cfg.attemptId,
-      slot: this.attempt.localSlot,
-      startFrame: repair?.startFrame ?? newest,
-      ackFrame: this.ackFrame(),
-      frames: repair?.frames ?? [...this.recent],
+    if (this.remoteSlots.length > 0) this.lastSendMs = now;
+    dispatchDriverLocalInput({
+      ...this.policyBase(),
+      mode: this.cfg.mode,
+      newest: this.simFrame + this.attempt.delayFrames,
+      recent: this.recent,
+      retransmit,
+      stallElapsedMs: this.stalls.elapsedMs(now),
+      recentActivityOrLoss: this.activityLoss.isActive(),
+      skipGapResend: this.cfg.mutantSkipGapResend === true,
     });
   }
 
-  /** Vacant slots never author input; feed neutral so C compute_confirmed_frame clears edge stalls. */
-  private feedVacantSlots(): void {
-    if (this.cfg.mutantSkipVacantFeed === true || this.attempt.vacantSlots.length === 0) return;
-    const upTo = this.simFrame + this.attempt.delayFrames;
-    for (const slot of this.attempt.vacantSlots)
-      for (let f = this.lastVacantFed + 1; f <= upTo; f += 1) this.bridge.feed(slot, f, NEUTRAL_INPUT);
-    this.lastVacantFed = Math.max(this.lastVacantFed, upTo);
-  }
-
-  private feedStreamingSlots(): void {
-    if (this.cfg.streamingHost !== true || this.paused) return;
-    for (const [slot, inp] of this.streamingLatest) {
-      const seal = this.tracker.getSealFrame(slot);
-      if (seal < 0 || this.simFrame < seal) this.bridge.feed(slot, this.simFrame, inp);
-    }
-  }
-
   private stall(now: number, waitingSlots: readonly number[]): StepOutcome {
-    const confirmed = this.tracker.getLocalConfirmedFrame();
     const timeoutMs = computeStallTimeoutMs(
       waitingSlots,
       this.disconnectedMask,
       this.stallTimeoutMs,
       this.disconnectedStallTimeoutMs,
     );
-    if (this.stallStartMs === null) {
-      [this.stallStartMs, this.nextNoticeMs, this.stallConfirmedAtStart] = [now, STALL_NOTICE_MS, confirmed];
-    } else if (this.tailWaitDeadlineMs === null && confirmed > this.stallConfirmedAtStart) {
-      // Remote is actively advancing confirmed frontier: refresh stall deadline instead of prematurely timing out.
-      [this.stallConfirmedAtStart, this.stallStartMs, this.nextNoticeMs] = [confirmed, now, STALL_NOTICE_MS];
-      if (this.noticeEmitted) {
-        this.noticeEmitted = false;
-        this.host.emitStallCleared();
-      }
-    }
-    this.stallDeadlineMs = Math.max(this.stallStartMs + timeoutMs, this.tailWaitDeadlineMs ?? 0);
-    const elapsed = now - this.stallStartMs;
-    if (now >= this.stallDeadlineMs) {
-      const secs = Math.round(elapsed / 100) / 10;
-      const msg = `Timed out after ${secs}s waiting for input from slot(s) ${waitingSlots.join(', ')}.`;
-      this.failWith('stall-timeout', msg);
+    const res = this.stalls.recordStall(now, this.tracker.getLocalConfirmedFrame(), timeoutMs, waitingSlots);
+    if (res.noticeCleared) this.host.emitStallCleared();
+    if (res.outcome === 'failed') {
+      this.failWith('stall-timeout', res.failMessage ?? 'Timed out waiting for remote input.');
       return 'failed';
     }
-    if (elapsed >= this.nextNoticeMs) {
-      this.noticeEmitted = true;
-      this.nextNoticeMs = (Math.floor(elapsed / STALL_NOTICE_MS) + 1) * STALL_NOTICE_MS;
-      this.host.emitStalled([...waitingSlots], elapsed);
-    }
+    if (res.stalledElapsedMs !== undefined) this.host.emitStalled([...waitingSlots], res.stalledElapsedMs);
     return 'stalled';
+  }
+
+  private maybeMarkWakeReady(now: number): void {
+    if (this.stopped || this.paused || !this.stalls.isStalled()) return;
+    const unblocked = canAdvanceFromStall({
+      mode: this.cfg.mode,
+      streamingHost: this.cfg.streamingHost === true,
+      remoteSlotsCount: this.remoteSlots.length,
+      delayFrames: this.attempt.delayFrames,
+      simFrame: this.simFrame,
+      confirmedFrame: this.tracker.getLocalConfirmedFrame(),
+      missingLockstepCount:
+        this.cfg.mode === 'lockstep' ? missingRemoteSlots(this.tracker, this.remoteSlots, this.simFrame).length : 0,
+      mutantSkipLockstepGate: this.cfg.mutantSkipLockstepGate === true,
+      mutantSkipGgpoThrottle: this.cfg.mutantSkipGgpoThrottle === true,
+      mutantSkipStallWake: this.cfg.mutantSkipStallWake === true,
+    });
+    if (!unblocked) return;
+    this.wakeReady = true;
+    this.pacing.wakeEarly(now);
   }
 
   /** `stall-cleared` is only emitted when a `stalled` notice is outstanding, so micro-stalls stay silent. */
   private clearStall(): void {
-    const wasNoticed = this.noticeEmitted;
-    [this.stallStartMs, this.stallDeadlineMs, this.tailWaitDeadlineMs, this.stallConfirmedAtStart, this.noticeEmitted] =
-      [null, 0, null, -1, false];
+    const wasNoticed = this.stalls.reset();
+    this.wakeReady = false;
     this.gapScheduler.reset();
     if (wasNoticed) this.host.emitStallCleared();
   }

@@ -1,5 +1,6 @@
 import type { ControlMessage, RtcSignalPayload } from '../../shared/protocol/control-schemas.ts';
 import type { TransportAdapter, TransportPath } from '../netcode/transport-iface.ts';
+import { isValidInputOrigin } from './cf-realtime-codec.ts';
 import {
   createDefaultPeerConnection,
   type DirectDataChannelLike,
@@ -297,7 +298,8 @@ export class DirectPeerAdapter implements TransportAdapter {
       if (this.opSeq !== op) return;
       const bytes =
         ev.data instanceof Uint8Array ? ev.data : ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
-      if (bytes) for (const h of this.inputHandlers) h(this.remoteSlot, bytes);
+      if (!bytes || !isValidInputOrigin(bytes, this.remoteSlot)) return;
+      for (const h of this.inputHandlers) h(this.remoteSlot, bytes);
     };
     if (dc.readyState === 'open' && this.opSeq === op) this.onChannelOpenFn?.(probeGeneration);
   }

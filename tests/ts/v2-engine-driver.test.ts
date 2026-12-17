@@ -818,7 +818,7 @@ test('stall-cleared is emitted once stepping resumes after a `stalled` notice; m
 // ---------------------------------------------------------------------------------------------------------------------
 // Local input, redundancy, ack, retransmit
 // ---------------------------------------------------------------------------------------------------------------------
-test('redundancy packet: startFrame = simFrame + delay, newest-first last REDUNDANCY_K inputs, ackFrame = min over remotes', () => {
+test('steady-state packet: startFrame = simFrame + delay, adaptive 1f/2f frames, ackFrame = min over remotes', () => {
   const delay = 2;
   const rig = makeRig({ mode: 'rollback', mask: 0b111, localSlot: 0, delay });
   for (let f = 2; f <= 10; f += 1) rig.driver.feedRemote(1, f, peerInput(1, f));
@@ -832,10 +832,10 @@ test('redundancy packet: startFrame = simFrame + delay, newest-first last REDUND
     const k = startFrame - delay; // sim frame this input belongs to; also the read index of the sampled input
     assert.equal(p.attemptId, 7);
     assert.equal(p.slot, 0);
-    assert.equal(p.frames.length, Math.min(REDUNDANCY_K, k + 1), `window size at sim frame ${k}`);
-    p.frames.forEach((inp, i) =>
-      assert.deepEqual(inp, defaultLocalInput(k - i), `frames[${i}] is the input of frame ${k - i}`),
-    );
+    // defaultLocalInput changes 2 fields per frame (<= 3): frame 0 sends [f0], later frames send adaptive 2f [f0, f1]
+    assert.equal(p.frames.length, k === 0 ? 1 : 2, `steady-state packet at sim frame ${k}`);
+    assert.deepEqual(p.frames[0], defaultLocalInput(k), `frames[0] is the input of frame ${k}`);
+    if (k > 0) assert.deepEqual(p.frames[1], defaultLocalInput(k - 1), `frames[1] repeats frame ${k - 1}`);
     assert.equal(p.ackFrame, 5, 'min(slot1 contiguous 10, slot2 contiguous 5): the gap at 6/7 holds slot 2 back');
   }
   assert.deepEqual(
@@ -859,14 +859,20 @@ test('local input is sampled once per sim frame (cached while stalled) and retra
   const stalledPackets = rig.sent.filter((p) => p.startFrame === 4);
   const originalAt = stalledPackets[0]?.atMs ?? 0;
   const resends = stalledPackets.slice(1);
+  assert.equal(stalledPackets[0]?.frames.length, 1, 'initial steady-state send carries only 1 frame');
   assert.ok(resends.length >= 10 && resends.length <= 1000 / 50, `${resends.length} retransmits in ~1000 ms`);
   for (let i = 1; i < stalledPackets.length; i += 1) {
     const gap = (stalledPackets[i]?.atMs ?? 0) - (stalledPackets[i - 1]?.atMs ?? 0);
     assert.ok(gap >= 50, `retransmit gap ${gap} ms must be >= 50`);
     assert.deepEqual(
+      stalledPackets[i]?.frames[0],
+      stalledPackets[0]?.frames[0],
+      'retransmit keeps the same cached newest input',
+    );
+    assert.deepEqual(
       stalledPackets[i]?.frames,
-      stalledPackets[0]?.frames,
-      'retransmit carries the same cached input window',
+      resends[0]?.frames,
+      'stall retransmits carry the same bounded recovery window',
     );
   }
   assert.ok(originalAt <= 40, 'the original packet is sent immediately, not throttled');
@@ -1202,7 +1208,7 @@ test('stalled retransmit restarts at the oldest unacked local frame and slides f
   assert.equal(tail.frames.length, K);
 });
 
-test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends keep the newest-K window', () => {
+test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends stay within steady-state <= 2 frames', () => {
   const rig = makeRig({ mode: 'rollback', mask: 0b101, localSlot: 0, delay: 6 });
   rig.driver.noteRemoteAck(0, 50); // own slot
   rig.driver.noteRemoteAck(1, 50); // vacant slot
@@ -1212,8 +1218,8 @@ test('noteRemoteAck ignores slots that are not active remotes; non-stalled sends
   for (const p of rig.sent) {
     assert.equal(
       p.frames.length,
-      Math.min(REDUNDANCY_K, p.startFrame - 6 + 1),
-      'newest-K window, never a repair window',
+      p.startFrame === 6 ? 1 : 2,
+      'steady-state non-stalled send carries adaptive 1f/2f steady-state, never an 8-frame repair window',
     );
   }
   rig.sent.length = 0;
@@ -1485,4 +1491,187 @@ test('solo EngineDriver emits emitLocalInputRecord for local recording without c
   assert.equal(recorded[0]?.attemptId, 3);
   assert.equal(recorded[0]?.slot, 0);
   assert.equal(recorded[0]?.input.buttons, 0x8000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// R3 latency optimizations: feedRemoteBatch, immediate stall-wake, event-driven OOO gap-ask, fractional pacing
+// ---------------------------------------------------------------------------------------------------------------------
+test('feedRemoteBatch feeds packet frames oldest-to-newest, notes ack, and avoids false OOO NACK on contiguous batches', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  // Descending packet frames: startFrame=5 carries [f5, f4, f3, f2]
+  const batch = [peerInput(1, 5), peerInput(1, 4), peerInput(1, 3), peerInput(1, 2)];
+  rig.driver.feedRemoteBatch(1, 5, batch, 4);
+  assert.equal(rig.driver.getHighestContiguous(1), 5);
+  assert.deepEqual(
+    rig.engine.feedLog.map((e) => e.frame),
+    [2, 3, 4, 5],
+    'batch frames are fed chronologically',
+  );
+  assert.equal(rig.gapAsks.length, 0, 'contiguous batch must not emit a spurious OOO gap-ask');
+});
+
+test('stall-wake marks wake-ready immediately when feedRemoteBatch unblocks lockstep or rollback hard-throttle', () => {
+  const ls = makeRig({ mode: 'lockstep', mask: 0b11, delay: 2 });
+  runFor(ls, 50);
+  assert.equal(ls.driver.getSimFrame(), 2);
+  assert.equal(ls.driver.isStalled(), true);
+  assert.equal(ls.driver.isWakeReady(), false);
+
+  ls.clock.now += 1; // inside the 4 ms stall retry window
+  ls.driver.feedRemoteBatch(1, 2, [peerInput(1, 2)]);
+  assert.equal(ls.driver.isWakeReady(), true, 'unblocking lockstep marks wakeReady immediately');
+  assert.equal(ls.driver.consumeWakeReady(), true);
+  assert.equal(ls.driver.consumeWakeReady(), false, 'consumeWakeReady resets the flag');
+  ls.driver.tick();
+  assert.equal(ls.driver.getSimFrame(), 3, 'tick steps immediately without waiting the remaining 3 ms');
+
+  const rb = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  runFor(rb, 120);
+  assert.equal(rb.driver.getSimFrame(), 5);
+  assert.equal(rb.driver.isStalled(), true);
+  rb.clock.now += 1;
+  rb.driver.feedRemoteBatch(1, 3, [peerInput(1, 3), peerInput(1, 2)], 1);
+  assert.equal(rb.driver.consumeWakeReady(), true, 'unblocking GGPO hard throttle marks wakeReady');
+  rb.driver.tick();
+  assert.equal(rb.driver.getSimFrame(), 6);
+});
+
+test('event-driven out-of-order gap-ask NACK fires immediately on packet hole and throttles duplicates per slot/hole', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  rig.driver.feedRemoteBatch(1, 3, [peerInput(1, 3), peerInput(1, 2)]);
+  assert.equal(rig.gapAsks.length, 0);
+
+  // Frame 4 is dropped; frame 5 arrives out-of-order -> immediate NACK for [4, 4]
+  rig.clock.now = 20;
+  rig.driver.feedRemoteBatch(1, 5, [peerInput(1, 5)]);
+  assert.equal(rig.gapAsks.length, 1);
+  assert.deepEqual(rig.gapAsks[0], { attemptId: 7, targetSlot: 1, fromFrame: 4, toFrame: 4, atMs: 20 });
+
+  // Consecutive frame 6 arrives 17 ms later while frame 4 is still missing -> throttled (< 50 ms)
+  rig.clock.now = 37;
+  rig.driver.feedRemoteBatch(1, 6, [peerInput(1, 6)]);
+  assert.equal(rig.gapAsks.length, 1, 'does not spam duplicate NACKs within 50 ms for the same missing frontier');
+
+  // Once frame 4 is repaired, contig jumps to 6; a new hole at frame 7 immediately NACKs without waiting
+  rig.clock.now = 45;
+  rig.driver.feedRemoteBatch(1, 4, [peerInput(1, 4)]);
+  assert.equal(rig.driver.getHighestContiguous(1), 6);
+  rig.clock.now = 54;
+  rig.driver.feedRemoteBatch(1, 8, [peerInput(1, 8)]);
+  assert.equal(rig.gapAsks.length, 2);
+  assert.deepEqual(rig.gapAsks[1], { attemptId: 7, targetSlot: 1, fromFrame: 7, toFrame: 7, atMs: 54 });
+});
+
+test('fractional 60 Hz pacing avoids cumulative drift and 1 ms early-wake spin across 1000 ms', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b1 });
+  let zeroStepWakes = 0;
+  const end = 1000;
+  while (rig.clock.now < end) {
+    const before = rig.driver.getSimFrame();
+    const wake = rig.driver.tick();
+    assert.ok(wake >= 1, `tick() must always return >= 1, got ${wake}`);
+    if (rig.driver.getSimFrame() === before) zeroStepWakes += 1;
+    rig.clock.now += wake;
+  }
+  assert.equal(rig.driver.getSimFrame(), 60, 'exact 60 frames over 1000 ms with zero drift');
+  assert.equal(zeroStepWakes, 0, 'every scheduled timer wakeup executes a simulation step without 1 ms spin');
+});
+
+test('adaptive 2-frame rollback self-healing: 1f on idle neutral and 4+ changed fields, 2f on held/low-delta, 1f in lockstep', () => {
+  const inputs: N64Input[] = [
+    { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, // f0: neutral
+    { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, // f1: neutral + neutral -> 1f
+    { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }, // f2: 1 field changed -> 2f
+    { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 }, // f3: held -> 2f
+    { buttons: 2, lx: 40, ly: -30, cx: 10, cy: 0 }, // f4: 4 fields changed -> 1f
+  ];
+  const rb = makeRig({
+    mode: 'rollback',
+    mask: 0b11,
+    delay: 2,
+    localInput: (n) => inputs[n] ?? inputs[inputs.length - 1]!,
+  });
+  deliver(rb, 1, 12);
+  for (let i = 0; i < inputs.length; i += 1) {
+    rb.clock.now += rb.driver.tick();
+  }
+  assert.deepEqual(
+    rb.sent.map((p) => p.frames.length),
+    [1, 1, 2, 2, 1],
+    'rollback: neutral=1f, 1-3 fields or held=2f, 4+ fields=1f',
+  );
+
+  const ls = makeRig({
+    mode: 'lockstep',
+    mask: 0b11,
+    delay: 2,
+    localInput: (n) => inputs[n] ?? inputs[inputs.length - 1]!,
+  });
+  deliver(ls, 1, 12);
+  for (let i = 0; i < inputs.length; i += 1) {
+    ls.clock.now += ls.driver.tick();
+  }
+  assert.deepEqual(
+    ls.sent.map((p) => p.frames.length),
+    [1, 1, 1, 1, 1],
+    'lockstep stays strictly 1 frame steady-state',
+  );
+});
+
+test('shared 90ms OOO/stall gap-ask cooldown and 40ms gap-ask reply deduplication', () => {
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2 });
+  rig.driver.feedRemoteBatch(1, 3, [peerInput(1, 3), peerInput(1, 2)]);
+  rig.clock.now = 100;
+  rig.driver.feedRemoteBatch(1, 5, [peerInput(1, 5)]);
+  assert.equal(rig.gapAsks.length, 1, 'first OOO drop fires immediately');
+
+  // 70 ms later (< 90 ms): both OOO NACK and stall gap-ask share cooldown so same-frontier ask is suppressed
+  rig.clock.now = 170;
+  rig.driver.feedRemoteBatch(1, 6, [peerInput(1, 6)]);
+  assert.equal(rig.gapAsks.length, 1, 'same-slot OOO NACK suppressed inside 90 ms cooldown');
+
+  // 95 ms after initial ask (>= 90 ms): OOO ask fires again for persistent hole
+  rig.clock.now = 195;
+  rig.driver.feedRemoteBatch(1, 7, [peerInput(1, 7)]);
+  assert.equal(rig.gapAsks.length, 2, 'OOO NACK allowed again once 90 ms cooldown expires');
+
+  // Reply dedup within 40 ms for identical (fromSlot, fromFrame, toFrame)
+  rig.clock.now = 210;
+  rig.driver.tick(); // author frame 2
+  rig.sent.length = 0;
+  rig.driver.handleGapAsk(1, 0, 2, 2);
+  rig.driver.handleGapAsk(1, 0, 2, 2);
+  assert.equal(rig.sent.length, 1, 'duplicate identical gap-ask suppressed within 40 ms');
+  rig.clock.now = 251;
+  rig.driver.handleGapAsk(1, 0, 2, 2);
+  assert.equal(rig.sent.length, 2, 'identical gap-ask allowed again after 40 ms');
+});
+
+test('rollback enables 2-frame neutral redundancy during active window after loss and restores 1-frame idle after 180 frames', () => {
+  const neutral: N64Input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+  const rig = makeRig({ mode: 'rollback', mask: 0b11, delay: 2, localInput: () => neutral });
+  deliver(rig, 1, 200);
+
+  // Pure idle with zero prior activity/loss sends 1 frame [NEUTRAL]
+  for (let i = 0; i < 3; i += 1) rig.clock.now += rig.driver.tick();
+  assert.deepEqual(
+    rig.sent.map((p) => p.frames.length),
+    [1, 1, 1],
+    'pure idle rollback stays 1 frame',
+  );
+
+  // Trigger loss via OOO packet hole -> activityOrLossFrames = 180 enables 2f [NEUTRAL, NEUTRAL]
+  rig.driver.feedRemoteBatch(1, 205, [peerInput(1, 205)]);
+  rig.sent.length = 0;
+  rig.clock.now += rig.driver.tick();
+  assert.equal(rig.sent[0]?.frames.length, 2, 'neutral rollback sends 2 frames after recent packet loss');
+
+  // After 180 consecutive neutral frames with no loss, returns to 1 frame idle
+  for (let i = 1; i < 180; i += 1) {
+    deliver(rig, 1, 210 + i);
+    rig.clock.now += rig.driver.tick();
+  }
+  rig.sent.length = 0;
+  rig.clock.now += rig.driver.tick();
+  assert.equal(rig.sent[0]?.frames.length, 1, 'returns to 1 frame once 180-frame activity/loss window expires');
 });
