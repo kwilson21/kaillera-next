@@ -74,14 +74,16 @@ export class RoomDOController {
     if (this.room !== null) return;
     const loaded = loadPersistedRoomState(this.sql, { mutantIgnoreConnectionId: this.mutantIgnoreConnectionId });
     if (!loaded) return;
-    this.room = loaded.room;
-    this.roomName = loaded.roomName;
-    this.gameTitle = loaded.gameTitle;
-    this.passwordHash = loaded.passwordHash;
-    this.passwordSalt = loaded.passwordSalt;
-    this.lastLobbyPublishMs = loaded.lastLobbyPublishMs;
-    this.sfuSessions = loaded.sfuSessions;
-    this.sfuSessionMids = loaded.sfuSessionMids;
+    Object.assign(this, {
+      room: loaded.room,
+      roomName: loaded.roomName,
+      gameTitle: loaded.gameTitle,
+      passwordHash: loaded.passwordHash,
+      passwordSalt: loaded.passwordSalt,
+      lastLobbyPublishMs: loaded.lastLobbyPublishMs,
+      sfuSessions: loaded.sfuSessions,
+      sfuSessionMids: loaded.sfuSessionMids,
+    });
     http.seedActiveSealBroadcasts(loaded.room, this.activeSealBroadcasted);
   }
 
@@ -121,8 +123,9 @@ export class RoomDOController {
     this.gameTitle = sanitizeUserText(input.gameTitle ?? '', 64);
     this.passwordHash = input.passwordHash ?? null;
     this.passwordSalt = input.passwordSalt ?? null;
-    this.attachments.clear();
-    this.playerProfiles.clear();
+    const [p, g] = [this.playerProfiles, this.attachments];
+    g.clear();
+    p.clear();
     this.activeSealBroadcasted.clear();
     this.matchHistory.clear();
     sfu.clearSfuSessions(
@@ -144,7 +147,7 @@ export class RoomDOController {
   }
 
   private pruneSfu(): void {
-    if (this.room) {
+    if (this.room)
       sfu.pruneOrphanedSfuSessions(
         this.room,
         this.sfuSessions,
@@ -152,7 +155,6 @@ export class RoomDOController {
         this.sfuSessionMids,
         this.onSfuSessionsEvicted,
       );
-    }
   }
 
   async getView(nowMs: number = this.nowMsFn()): Promise<RoomView | null> {
@@ -183,19 +185,32 @@ export class RoomDOController {
   getMatchDetail = async (attemptId: number, nowMs: number = this.nowMsFn()): Promise<S.StoredRoomMatch | null> =>
     (await this.readyRoom(nowMs)) ? this.matchHistory.getMatch(attemptId) : null;
 
-  markMatchKrecUploaded = async (attemptId: number, objectKey: string): Promise<S.MarkKrecUploadedResult> => {
+  claimMatchKrecUpload = async (attemptId: number, claimId: string): Promise<S.MarkKrecUploadedResult> => (
+    this.ensureInitialized(),
+    this.room
+      ? this.matchHistory.claimKrecUpload(attemptId, claimId, this.nowMsFn())
+      : { ok: false, objectKey: '', deduplicated: false, rejected: 'not-found' }
+  );
+
+  releaseMatchKrecUpload = async (attemptId: number, claimId: string): Promise<void> => {
     this.ensureInitialized();
-    return this.room
-      ? this.matchHistory.markKrecUploaded(attemptId, objectKey)
-      : { ok: false, objectKey: '', deduplicated: false };
+    this.matchHistory.releaseKrecUpload(attemptId, claimId);
   };
 
-  verifyMatchMember = async (
-    input: S.VerifyMemberInput,
-    nowMs: number = this.nowMsFn(),
-  ): Promise<S.VerifyMemberResult> => {
+  markMatchKrecUploaded = async (
+    attemptId: number,
+    objectKey: string,
+    claimId?: string,
+  ): Promise<S.MarkKrecUploadedResult> => (
+    this.ensureInitialized(),
+    this.room
+      ? this.matchHistory.markKrecUploaded(attemptId, objectKey, claimId, this.nowMsFn())
+      : { ok: false, objectKey: '', deduplicated: false, rejected: 'not-found' }
+  );
+
+  verifyMatchMember = async (i: S.VerifyMemberInput, nowMs = this.nowMsFn()): Promise<S.VerifyMemberResult> => {
     const r = await this.readyRoom(nowMs);
-    return r ? evaluateMatchMember(r, input) : { ok: false, reason: 'Room not found' };
+    return r ? evaluateMatchMember(r, i) : { ok: false, reason: 'Room not found' };
   };
 
   async registerSfuSession(
@@ -225,15 +240,13 @@ export class RoomDOController {
     return sfu.recordSfuSessionMids(this.room, this.sfuSessions, this.sfuSessionMids, this.sql, input);
   }
 
-  async verifySfuSessionOwner(
-    input: S.VerifySfuSessionInput,
-    nowMs: number = this.nowMsFn(),
-  ): Promise<S.VerifySfuSessionResult> {
+  verifySfuSessionOwner = async (
+    i: S.VerifySfuSessionInput,
+    nowMs = this.nowMsFn(),
+  ): Promise<S.VerifySfuSessionResult> => {
     const r = await this.readyRoom(nowMs);
-    return r
-      ? sfu.verifySfuSessionOwner(r, this.sfuSessions, this.sql, input)
-      : { ok: false, reason: 'Room not found' };
-  }
+    return r ? sfu.verifySfuSessionOwner(r, this.sfuSessions, this.sql, i) : { ok: false, reason: 'Room not found' };
+  };
 
   async handleWsMessage(
     connectionId: string,
@@ -272,13 +285,7 @@ export class RoomDOController {
         this.buildLobbyCtx(room, connectionId, att, nowMs, wakeBroadcasts),
         msg,
       );
-      if (out.ok && room.state === 'playing' && msg.role === 'player') {
-        const seat = room.seats.find((s) => s.pid === msg.pid);
-        if (seat && seat.trainingConsent !== 'consented') {
-          const consent = seat.trainingConsent === 'withdrawn' ? 'withdrawn' : 'declined';
-          this.matchHistory.onConsentChanged(room.attemptId, consent);
-        }
-      }
+      if (out.ok && msg.role === 'player') this.matchHistory.syncJoinConsent(room, msg.pid);
       return out;
     }
     if (lobbyWs.isLobbyClientWsMessage(msg)) {
@@ -339,11 +346,7 @@ export class RoomDOController {
 
     if (msg.type === 'match-result') {
       const out = http.evaluateMatchResult(room, att, msg, wakeBroadcasts);
-      for (const b of out.broadcasts) {
-        if (b.type === 'match-result-settled' && b.status === 'settled') {
-          this.matchHistory.recordSettled(msg.attemptId, b.winnerSlot, msg.finalFrame);
-        }
-      }
+      this.matchHistory.recordMatchResultBroadcasts(msg.attemptId, msg.finalFrame, out.broadcasts);
       return out;
     }
 
@@ -436,15 +439,10 @@ export class RoomDOController {
       connectedCount > 0 &&
       nowMs - this.lastLobbyPublishMs >= S.LOBBY_HEARTBEAT_INTERVAL_MS;
     const stateChanged = this.room.roomVersion !== prevVersion || sealRequests.length > 0;
-    let heartbeatPublished = false;
-    if (stateChanged) {
-      await this.commitAndPublish(nowMs, heartbeatDue);
-      heartbeatPublished = heartbeatDue;
-    } else {
-      if (heartbeatDue) {
-        await this.pushToLobby(nowMs, true);
-        heartbeatPublished = true;
-      }
+    const heartbeatPublished = heartbeatDue;
+    if (stateChanged) await this.commitAndPublish(nowMs, heartbeatDue);
+    else {
+      if (heartbeatDue) await this.pushToLobby(nowMs, true);
       await S.scheduleNextRoomAlarm(this.storage, this.room, nowMs, this.lastLobbyPublishMs);
     }
     const view = this.viewOf(this.room);

@@ -112,7 +112,14 @@ export interface RoomDirectoryAdapter {
   getRoomMatches(roomId: string): Promise<readonly RoomMatchSummary[] | null>;
   getRoomMatch(roomId: string, attemptId: number): Promise<StoredRoomMatch | null>;
   verifyMatchMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
-  markMatchKrecUploaded(roomId: string, attemptId: number, objectKey: string): Promise<MarkKrecUploadedResult>;
+  claimMatchKrecUpload(roomId: string, attemptId: number, claimId: string): Promise<MarkKrecUploadedResult>;
+  releaseMatchKrecUpload(roomId: string, attemptId: number, claimId: string): Promise<void>;
+  markMatchKrecUploaded(
+    roomId: string,
+    attemptId: number,
+    objectKey: string,
+    claimId?: string,
+  ): Promise<MarkKrecUploadedResult>;
   validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
   registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult>;
@@ -310,7 +317,14 @@ export interface RoomMatchDirectoryMethods {
   getRoomMatches(roomId: string): Promise<readonly RoomMatchSummary[] | null>;
   getRoomMatch(roomId: string, attemptId: number): Promise<StoredRoomMatch | null>;
   verifyMatchMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
-  markMatchKrecUploaded(roomId: string, attemptId: number, objectKey: string): Promise<MarkKrecUploadedResult>;
+  claimMatchKrecUpload(roomId: string, attemptId: number, claimId: string): Promise<MarkKrecUploadedResult>;
+  releaseMatchKrecUpload(roomId: string, attemptId: number, claimId: string): Promise<void>;
+  markMatchKrecUploaded(
+    roomId: string,
+    attemptId: number,
+    objectKey: string,
+    claimId?: string,
+  ): Promise<MarkKrecUploadedResult>;
 }
 
 export function createLocalRoomMatchAdapter(
@@ -329,11 +343,21 @@ export function createLocalRoomMatchAdapter(
       const controller = rooms.get(roomId);
       return controller ? controller.verifyMatchMember(input) : { ok: false, reason: 'Room not found' };
     },
-    async markMatchKrecUploaded(roomId, attemptId, objectKey) {
+    async claimMatchKrecUpload(roomId, attemptId, claimId) {
       const controller = rooms.get(roomId);
       return controller
-        ? controller.markMatchKrecUploaded(attemptId, objectKey)
-        : { ok: false, objectKey: '', deduplicated: false };
+        ? controller.claimMatchKrecUpload(attemptId, claimId)
+        : { ok: false, objectKey: '', deduplicated: false, rejected: 'not-found' };
+    },
+    async releaseMatchKrecUpload(roomId, attemptId, claimId) {
+      const controller = rooms.get(roomId);
+      if (controller) await controller.releaseMatchKrecUpload(attemptId, claimId);
+    },
+    async markMatchKrecUploaded(roomId, attemptId, objectKey, claimId) {
+      const controller = rooms.get(roomId);
+      return controller
+        ? controller.markMatchKrecUploaded(attemptId, objectKey, claimId)
+        : { ok: false, objectKey: '', deduplicated: false, rejected: 'not-found' };
     },
   };
 }
@@ -366,17 +390,39 @@ export function createCfRoomMatchAdapter(roomNs: DurableObjectNamespaceLike | un
       const parsed = VerifyMemberResponseSchema.safeParse(await resp.json());
       return parsed.success ? toVerifyMemberResult(parsed.data) : { ok: false, reason: 'Invalid RoomDO response' };
     },
-    async markMatchKrecUploaded(roomId, attemptId, objectKey) {
+    async claimMatchKrecUpload(roomId, attemptId, claimId) {
+      if (!roomNs) return { ok: false, objectKey: '', deduplicated: false, rejected: 'not-found' };
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
+        new Request(`https://room.internal/matches/${attemptId}/krec/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ claimId }),
+        }),
+      );
+      const parsed = MarkKrecUploadedResponseSchema.safeParse(await resp.json().catch(() => null));
+      return parsed.success ? parsed.data : { ok: false, objectKey: '', deduplicated: false };
+    },
+    async releaseMatchKrecUpload(roomId, attemptId, claimId) {
+      if (!roomNs) return;
+      await roomNs.get(roomNs.idFromName(roomId)).fetch(
+        new Request(`https://room.internal/matches/${attemptId}/krec/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ claimId, release: true }),
+        }),
+      );
+    },
+    async markMatchKrecUploaded(roomId, attemptId, objectKey, claimId) {
       if (!roomNs) return { ok: false, objectKey: '', deduplicated: false };
+      const body = claimId !== undefined ? { objectKey, claimId } : { objectKey };
       const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
         new Request(`https://room.internal/matches/${attemptId}/krec`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ objectKey }),
+          body: JSON.stringify(body),
         }),
       );
-      if (!resp.ok) return { ok: false, objectKey: '', deduplicated: false };
-      const parsed = MarkKrecUploadedResponseSchema.safeParse(await resp.json());
+      const parsed = MarkKrecUploadedResponseSchema.safeParse(await resp.json().catch(() => null));
       return parsed.success ? parsed.data : { ok: false, objectKey: '', deduplicated: false };
     },
   };

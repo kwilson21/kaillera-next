@@ -728,6 +728,13 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     const memberOk = await cfAdapter.verifyMatchMember('CFHTTP', { pid: 'p1', seatGeneration: 1, tokenAttemptId: 0 });
     assert.equal(memberOk.ok, true);
 
+    const claimed = await cfAdapter.claimMatchKrecUpload('CFHTTP', 1, 'claim-1');
+    assert.deepEqual(claimed, { ok: true, objectKey: '', deduplicated: false });
+    const claimBusy = await cfAdapter.claimMatchKrecUpload('CFHTTP', 1, 'claim-2');
+    assert.equal(claimBusy.ok, false);
+    assert.equal(claimBusy.rejected, 'in-progress');
+    await cfAdapter.releaseMatchKrecUpload('CFHTTP', 1, 'claim-1');
+
     const marked = await cfAdapter.markMatchKrecUploaded('CFHTTP', 1, 'shared/CFHTTP-1/1/replay.krec.gz');
     assert.deepEqual(marked, { ok: true, objectKey: 'shared/CFHTTP-1/1/replay.krec.gz', deduplicated: false });
     const markedDup = await cfAdapter.markMatchKrecUploaded('CFHTTP', 1, 'shared/CFHTTP-1/1/replay.krec.gz');
@@ -986,12 +993,12 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     const krc2 = makeKrc1Gz('RACE01', 2);
     const origMark = harness.roomAdapter.markMatchKrecUploaded.bind(harness.roomAdapter);
     let withdrawBeforeMark = true;
-    harness.roomAdapter.markMatchKrecUploaded = async (rId, aId, key) => {
+    harness.roomAdapter.markMatchKrecUploaded = async (rId, aId, key, cId) => {
       if (withdrawBeforeMark) {
         withdrawBeforeMark = false;
         await ctrl.handleWsMessage('c2', { type: 'set-training-consent', consent: 'withdrawn' }, nowMs());
       }
-      return origMark(rId, aId, key);
+      return origMark(rId, aId, key, cId);
     };
     const raceMarkResp = await app.request('https://worker.test/api/v2/rooms/RACE01/matches/2/krec', {
       method: 'POST',
@@ -1003,5 +1010,326 @@ describe('RoomDO Match History, DO SQLite v5 & Per-Match .krec API (M1)', () => 
     assert.equal(db.prepare('SELECT object_key FROM krec_artifacts').all().length, 0);
     assert.equal((await ctrl.getMatchDetail(2))?.krecReady, false);
     db.close();
+  });
+
+  it('blocks downloads and hides krecAvailable after consent withdrawal (including lobby reconnect withdrawal)', async () => {
+    const { db, d1 } = setupD1();
+    const doSql = wrapNodeSqlite(db);
+    const { app, harness, nowMs, advanceMs } = setupTestApp({ d1 });
+    const ctrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql: doSql, nowMs });
+    await ctrl.allocateRoom({
+      roomId: 'WTHDL1',
+      roomName: 'Withdraw Download Room',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: true,
+      nowMs: nowMs(),
+    });
+    harness.rooms.set('WTHDL1', ctrl);
+    const { p1Token, p2Token, specToken } = await joinAndReadyRoom(ctrl, nowMs);
+
+    // Match 1 & Match 2 both complete consented; Match 1 replay is uploaded before withdrawal
+    advanceMs(500);
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      nowMs(),
+    );
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, nowMs());
+    const krc1 = makeKrc1Gz('WTHDL1', 1);
+    const up1 = await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krc1.gz),
+    });
+    assert.equal(up1.status, 201);
+    assert.equal(
+      (
+        await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches/1/krec', {
+          headers: { Authorization: `Bearer ${specToken}` },
+        })
+      ).status,
+      200,
+    );
+
+    // Player 2 disconnects in lobby, then reconnects in lobby with trainingConsent='withdrawn'
+    advanceMs(500);
+    await ctrl.handleSocketClose('c2', nowMs(), false);
+    const rejoinWithdraw = await ctrl.handleWsMessage(
+      'c2-rejoin',
+      {
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p2',
+        name: 'Bob',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: ['rollback-v2'],
+        reconnectToken: p2Token,
+        trainingConsent: 'withdrawn',
+      },
+      nowMs(),
+    );
+    assert.equal(rejoinWithdraw.ok, true);
+
+    // Both summary listing and GET download must block access after withdrawal (and survive DO cold wake)
+    const woken = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql: doSql, nowMs });
+    const wokenList = await woken.getMatches(nowMs());
+    assert.equal(wokenList?.[0]?.krecAvailable, false);
+    assert.equal(wokenList?.[0]?.krecUnavailableReason, 'Consent withdrawn');
+
+    const dlPlayerAfterWithdraw = await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches/1/krec', {
+      headers: { Authorization: `Bearer ${p1Token}` },
+    });
+    assert.equal(dlPlayerAfterWithdraw.status, 403);
+    const dlSpecAfterWithdraw = await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches/1/krec', {
+      headers: { Authorization: `Bearer ${specToken}` },
+    });
+    assert.equal(dlSpecAfterWithdraw.status, 403);
+
+    // Fresh match 2 after player 2 consents, then match 2 uploaded and withdrawn via set-training-consent
+    await ctrl.handleWsMessage('c2-rejoin', { type: 'set-training-consent', consent: 'consented' }, nowMs());
+    advanceMs(500);
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      nowMs(),
+    );
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 2 }, nowMs());
+    const krc2 = makeKrc1Gz('WTHDL1', 2);
+    const up2 = await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches/2/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krc2.gz),
+    });
+    assert.equal(up2.status, 201);
+    await ctrl.handleWsMessage('c2-rejoin', { type: 'set-training-consent', consent: 'withdrawn' }, nowMs());
+    const dl2After = await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches/2/krec', {
+      headers: { Authorization: `Bearer ${p1Token}` },
+    });
+    assert.equal(dl2After.status, 403);
+    const listAfter = RoomMatchesResponseSchema.parse(
+      await (await app.request('https://worker.test/api/v2/rooms/WTHDL1/matches')).json(),
+    );
+    assert.equal(listAfter.matches[0]?.krecAvailable, false);
+    assert.equal(listAfter.matches[0]?.krecUnavailableReason, 'Consent withdrawn');
+    db.close();
+  });
+
+  it('prevents concurrent uploads from overwriting R2 or deleting another upload, and releases claims on failure', async () => {
+    const { db, d1 } = setupD1();
+    const { app, harness, nowMs, advanceMs } = setupTestApp({ d1 });
+    await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId: 'CONC01',
+        roomName: 'Concurrent Upload Room',
+        mode: 'rollback',
+        listed: true,
+        captureAllowed: true,
+      }),
+    });
+    const ctrl = harness.rooms.get('CONC01')!;
+    const { p1Token, p2Token } = await joinAndReadyRoom(ctrl, nowMs);
+
+    advanceMs(500);
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      nowMs(),
+    );
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, nowMs());
+
+    const krcP1 = makeKrc1Gz('CONC01', 1);
+    const krcP2 = encodeSharedRmgkKrecBundle({
+      gameName: 'Super Smash Bros.',
+      playerNumber: 2,
+      numPlayers: 2,
+      playerNames: ['Alice', 'Bob'],
+      records: [{ frame: 0, slot: 1, input: { buttons: 0x0001, lx: 40, ly: 0, cx: 0, cy: 0 } }],
+      metadata: {
+        matchId: 'CONC01-1',
+        attemptId: 1,
+        romSha256: ROM_SHA,
+        coreBuildId: CORE_SHA,
+        delay: 2,
+        sessionSaveHash: null,
+      },
+    });
+
+    // Hold P1's R2 put open while P2 attempts a concurrent upload
+    let releasePut!: () => void;
+    let putStarted!: () => void;
+    const putStartedPromise = new Promise<void>((resolve) => {
+      putStarted = resolve;
+    });
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    const origPut = harness.krecBucket.put.bind(harness.krecBucket);
+    let gateNextPut = true;
+    harness.krecBucket.put = async (key, value, opts) => {
+      if (gateNextPut) {
+        gateNextPut = false;
+        putStarted();
+        await putGate;
+      }
+      await origPut(key, value, opts);
+    };
+
+    const p1Promise = app.request('https://worker.test/api/v2/rooms/CONC01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krcP1.gz),
+    });
+    await putStartedPromise;
+
+    const p2Resp = await app.request('https://worker.test/api/v2/rooms/CONC01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p2Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krcP2.gz),
+    });
+    assert.equal(p2Resp.status, 409);
+
+    releasePut();
+    const p1Resp = await p1Promise;
+    assert.equal(p1Resp.status, 201);
+    assert.deepEqual(harness.krecBucket.objects.get('shared/CONC01-1/1/replay.krec.gz')?.bytes, krcP1.gz);
+
+    // Retry after completion returns 200 deduplicated without overwriting P1's replay
+    const p2Retry = await app.request('https://worker.test/api/v2/rooms/CONC01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p2Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krcP2.gz),
+    });
+    assert.equal(p2Retry.status, 200);
+    assert.deepEqual(harness.krecBucket.objects.get('shared/CONC01-1/1/replay.krec.gz')?.bytes, krcP1.gz);
+
+    // On match 2, verify failed R2 put releases claim so subsequent upload succeeds
+    advanceMs(500);
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      nowMs(),
+    );
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 2 }, nowMs());
+    const krcM2 = makeKrc1Gz('CONC01', 2);
+    harness.krecBucket.put = async () => {
+      throw new Error('transient R2 failure');
+    };
+    const failedUp = await app.request('https://worker.test/api/v2/rooms/CONC01/matches/2/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krcM2.gz),
+    });
+    assert.equal(failedUp.status, 500);
+
+    harness.krecBucket.put = origPut;
+    const recoveredUp = await app.request('https://worker.test/api/v2/rooms/CONC01/matches/2/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p2Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(krcM2.gz),
+    });
+    assert.equal(recoveredUp.status, 201);
+    db.close();
+  });
+
+  it('clears saved winner and settled status when match-result transitions from settled to unconfirmed-conflict', async () => {
+    const { db } = setupD1();
+    const doSql = wrapNodeSqlite(db);
+    let now = 80_000;
+    const ctrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql: doSql, nowMs: () => now });
+    await ctrl.allocateRoom({
+      roomId: 'CONFL1',
+      roomName: 'Conflict Room',
+      mode: 'rollback',
+      listed: true,
+      hasPassword: false,
+      captureAllowed: true,
+      nowMs: now,
+    });
+    await joinAndReadyRoom(ctrl, () => now);
+    now += 500;
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      now,
+    );
+    await ctrl.handleWsMessage('c1', { type: 'match-result', attemptId: 1, winnerSlot: 0, finalFrame: 2400 }, now);
+    await ctrl.handleWsMessage('c2', { type: 'match-result', attemptId: 1, winnerSlot: 0, finalFrame: 2400 }, now);
+    assert.equal((await ctrl.getMatchDetail(1))?.status, 'settled');
+    assert.equal((await ctrl.getMatchDetail(1))?.winnerSlot, 0);
+
+    // Player 2 changes vote -> unconfirmed-conflict must clear winnerSlot, finalFrame, and settled status
+    await ctrl.handleWsMessage('c2', { type: 'match-result', attemptId: 1, winnerSlot: 1, finalFrame: 2400 }, now);
+    const afterConflict = await ctrl.getMatchDetail(1);
+    assert.equal(afterConflict?.status, 'playing');
+    assert.equal(afterConflict?.winnerSlot, null);
+    assert.equal(afterConflict?.finalFrame, null);
+
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, now);
+    const woken = new RoomDOController({ tokenSigningSecret: SIGN_SECRET, sql: doSql, nowMs: () => now });
+    const summary = (await woken.getMatches(now))?.[0];
+    assert.equal(summary?.status, 'ended');
+    assert.equal(summary?.winnerSlot, null);
+    assert.equal(summary?.finalFrame, null);
+    db.close();
+  });
+
+  it('rejects KRC1 replays with valid RMGKMETA trailer but broken or unknown record stream without blocking corrected uploads', async () => {
+    const { app, harness, nowMs, advanceMs } = setupTestApp();
+    await app.request('https://worker.test/api/v2/rooms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomId: 'DAMG01',
+        roomName: 'Damaged KRC1 Room',
+        mode: 'rollback',
+        listed: true,
+        captureAllowed: true,
+      }),
+    });
+    const ctrl = harness.rooms.get('DAMG01')!;
+    const { p1Token } = await joinAndReadyRoom(ctrl, nowMs);
+    advanceMs(500);
+    await ctrl.handleWsMessage(
+      'c1',
+      { type: 'start-attempt', mode: 'rollback', delay: 2, romSha256: ROM_SHA, sessionSaveHash: null },
+      nowMs(),
+    );
+    await ctrl.handleWsMessage('c1', { type: 'end-attempt', attemptId: 1 }, nowMs());
+
+    const valid = makeKrc1Gz('DAMG01', 1);
+    // Case A: unknown record byte right at offset 400 while RMGKMETA trailer remains intact
+    const unknownRecRaw = new Uint8Array(valid.raw);
+    unknownRecRaw[400] = 0x99;
+    const unknownResp = await app.request('https://worker.test/api/v2/rooms/DAMG01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(gzipSync(unknownRecRaw, { level: 6 })),
+    });
+    assert.equal(unknownResp.status, 400);
+
+    // Case B: truncated 0x12 frame record (declares larger byte length than remaining space before RMGKMETA trailer)
+    const truncRecRaw = new Uint8Array(valid.raw);
+    const dv = new DataView(truncRecRaw.buffer);
+    dv.setUint16(401, 0x0fff, true);
+    const truncResp = await app.request('https://worker.test/api/v2/rooms/DAMG01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(gzipSync(truncRecRaw, { level: 6 })),
+    });
+    assert.equal(truncResp.status, 400);
+    assert.equal((await ctrl.getMatchDetail(1))?.krecReady, false);
+
+    // Corrected upload succeeds with 201
+    const goodResp = await app.request('https://worker.test/api/v2/rooms/DAMG01/matches/1/krec', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${p1Token}`, 'Content-Type': 'application/gzip' },
+      body: toBodyBytes(valid.gz),
+    });
+    assert.equal(goodResp.status, 201);
   });
 });
