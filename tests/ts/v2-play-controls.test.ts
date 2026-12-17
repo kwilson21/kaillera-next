@@ -496,6 +496,24 @@ test('controls readFirstGamepad maps axes[2] polarity and enforces opts.hasFocus
     focused = true;
     env.emitKey('keydown', 'KeyC');
     assert.equal(reader.consumeForward().buttons, N64_BTN_A);
+    env.emitKey('keyup', 'KeyC');
+    reader.consumeForward();
+
+    // Touch stick & atomic batch buttons skip querySelectorAll dialog scans when no keyboard keys are held/pending.
+    let qsaCalls = 0;
+    const origQsa = env.doc.querySelectorAll;
+    Object.defineProperty(env.doc, 'querySelectorAll', {
+      configurable: true,
+      value: (sel: string) => {
+        qsaCalls += 1;
+        return origQsa.call(env.doc, sel);
+      },
+    });
+    binding.setTouchStick(60, -40);
+    binding.setTouchButtons(N64_BTN_A | N64_BTN_B, 83, 0);
+    env.tickRaf();
+    assert.equal(qsaCalls, 0);
+    assert.deepEqual(reader.consumeForward(), { buttons: N64_BTN_A | N64_BTN_B, lx: 60, ly: -40, cx: 83, cy: 0 });
   } finally {
     binding.dispose();
     env.restore();

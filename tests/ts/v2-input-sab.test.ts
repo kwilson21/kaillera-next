@@ -114,6 +114,14 @@ test('C-INPUT-LATCH-SEQLOCK: OR-latching, readLatest non-destructive vs Atomics.
   assert.equal(Atomics.load(view, WORD_LATCHED_MASK), 0);
   writer.publish({ buttons: 0x0000, lx: 0, ly: 0, cx: 0, cy: 0 });
   assert.equal(reader.consumeForward().buttons, 0);
+
+  // Held C-button republished across frames does NOT re-latch; releasing yields 0 immediately (no 1-frame release lag)
+  writer.publish({ buttons: 0, lx: 0, ly: 0, cx: 83, cy: -83 });
+  assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 83, cy: -83 });
+  writer.publish({ buttons: 0, lx: 0, ly: 0, cx: 83, cy: -83 });
+  assert.equal(Atomics.load(view, WORD_LATCHED_C), 0);
+  writer.publish({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+  assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
 });
 
 test('C-INPUT-LATCH-SEQLOCK: sub-frame C-stick LATCH_HAS_CX / LATCH_HAS_CY flags and held precedence', () => {

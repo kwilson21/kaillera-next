@@ -4,17 +4,19 @@
  * Strictly avoids HTML string injection, inline styles, global `window` references, and explicit `any`.
  * Visibility and layout transforms use `hidden`, CSS classes, `data-vgp-*` attributes, and SVG `transform` attributes.
  */
-import type { N64Input } from '../../../shared/protocol/wire-codec.ts';
-import type { InputSabWriter } from '../../input/input-sab.ts';
 import { setShown } from '../../play/dom-visibility.ts';
 import {
   buttonIndex,
   computeButtonsAndCStick,
   cornerRadius,
+  createCallbackInputSink,
+  createSabInputSink,
   findHitButtonIndex,
   pointNearButton,
+  publishButtonOutput,
   SLOP_PX,
   VGP_BUTTONS,
+  type VgpInputSink,
   type VgpRect,
 } from './vgp-buttons.ts';
 import {
@@ -27,29 +29,26 @@ import {
   type VgpOrientation,
 } from './vgp-model.ts';
 import {
+  DEADZONE,
+  DEFAULT_SENSITIVITY,
+  pointInStickZone,
+  STICK_RADIUS,
+  STICK_SLOP_PX,
   SVG_KNOB_AT_REST,
   SVG_STICK_CENTER,
   SVG_STICK_VIEWBOX_SIZE,
-  originOffset,
-  STICK_RADIUS,
   stickOrigin,
   stickReading,
+  stickTravelRadius,
   svgKnobPosition,
   type Point,
 } from './vgp-stick.ts';
 import { asPointerEvent, bindVgpContactListeners, type VgpPointerEventLike } from './vgp-touch.ts';
 
-export { asPointerEvent, type VgpPointerEventLike };
+export { asPointerEvent, createCallbackInputSink, createSabInputSink, type VgpInputSink, type VgpPointerEventLike };
 
 export const VGP_OVERLAY_ID = 'virtual-gamepad';
 const SVG_NS = 'http://www.w3.org/2000/svg';
-
-export interface VgpInputSink {
-  setTouchButton(mask: number, pressed: boolean): void;
-  setTouchStick(lx: number, ly: number): void;
-  setTouchCStick?(cx: number, cy: number): void;
-  clearLatches?(): void;
-}
 
 export interface VgpComputedStyleLike {
   readonly borderTopLeftRadius: string;
@@ -76,48 +75,6 @@ export interface VgpViewHandle {
   dispose(): void;
 }
 
-function createPublishedSink(publish: (input: N64Input) => void, onClear?: () => void): VgpInputSink {
-  const cur = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
-  const emit = (): void => publish({ ...cur });
-  return {
-    setTouchButton(mask: number, pressed: boolean): void {
-      const next = pressed ? cur.buttons | mask : cur.buttons & ~mask;
-      if (next === cur.buttons) return;
-      cur.buttons = next;
-      emit();
-    },
-    setTouchStick(nextLx: number, nextLy: number): void {
-      if (nextLx === cur.lx && nextLy === cur.ly) return;
-      cur.lx = nextLx;
-      cur.ly = nextLy;
-      emit();
-    },
-    setTouchCStick(nextCx: number, nextCy: number): void {
-      if (nextCx === cur.cx && nextCy === cur.cy) return;
-      cur.cx = nextCx;
-      cur.cy = nextCy;
-      emit();
-    },
-    clearLatches(): void {
-      cur.buttons = cur.lx = cur.ly = cur.cx = cur.cy = 0;
-      onClear?.();
-    },
-  };
-}
-
-/** Creates a `VgpInputSink` backed directly by `InputSabWriter` (D12 seqlock SAB). */
-export function createSabInputSink(writer: InputSabWriter): VgpInputSink {
-  return createPublishedSink(
-    (input) => writer.publish(input),
-    () => writer.clearOnBlurOrAttemptChange(),
-  );
-}
-
-/** Creates a callback-driven `VgpInputSink` for standalone wiring and testing. */
-export function createCallbackInputSink(onInput: (input: N64Input) => void): VgpInputSink {
-  return createPublishedSink(onInput);
-}
-
 function defaultOrientation(doc: Document): VgpOrientation {
   const w = doc.documentElement?.clientWidth || (typeof globalThis.innerWidth === 'number' ? globalThis.innerWidth : 0);
   const h =
@@ -133,15 +90,6 @@ function defaultGetComputedStyle(el: Element): VgpComputedStyleLike {
 
 function isHiddenRect(rect: VgpRect): boolean {
   return rect.width <= 0 || rect.height <= 0;
-}
-
-function pointInStickZone(rect: VgpRect, x: number, y: number): boolean {
-  if (isHiddenRect(rect)) return false;
-  const rx = rect.width / 2;
-  const ry = rect.height / 2;
-  const dx = x - (rect.left + rx);
-  const dy = y - (rect.top + ry);
-  return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1;
 }
 
 interface CachedButton {
@@ -248,14 +196,22 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   let stickContactKey: string | null = null;
   let stickCenter: Point | null = null;
-  let stickOriginOffset: Point = { x: 0, y: 0 };
+  let activeStickRadius = STICK_RADIUS;
   let lastLx = 0;
   let lastLy = 0;
+  let lastKnobDx = Number.NaN;
+  let lastKnobDy = Number.NaN;
   const buttonContacts = new Map<string, ReadonlySet<number>>();
   let heldIndices = new Set<number>();
   let buttonGeomCache: CachedButton[] | null = null;
+  let stickZoneRect: VgpRect | null = null;
+  let cachedDeadzone = DEADZONE;
+  let cachedSensitivity = DEFAULT_SENSITIVITY;
 
   const setKnobTransform = (dx: number, dy: number): void => {
+    if (dx === lastKnobDx && dy === lastKnobDy) return;
+    lastKnobDx = dx;
+    lastKnobDy = dy;
     stickKnob.setAttribute('transform', 'translate(' + dx + ' ' + dy + ')');
   };
   setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
@@ -272,36 +228,38 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     for (const indices of buttonContacts.values()) {
       for (const idx of indices) nextHeld.add(idx);
     }
-    const prevOut = computeButtonsAndCStick(heldIndices);
-    const nextOut = computeButtonsAndCStick(nextHeld);
+    publishButtonOutput(sink, computeButtonsAndCStick(heldIndices), computeButtonsAndCStick(nextHeld));
     const toggleAll = (idx: number, active: boolean): void => {
       for (const btn of buttonsByIndex.get(idx) ?? []) btn.classList.toggle('active', active);
     };
     for (const idx of heldIndices) if (!nextHeld.has(idx)) toggleAll(idx, false);
     for (const idx of nextHeld) if (!heldIndices.has(idx)) toggleAll(idx, true);
-    if (prevOut.buttons !== nextOut.buttons) {
-      for (const def of VGP_BUTTONS) {
-        if (def.kind !== 'digital') continue;
-        const wasOn = (prevOut.buttons & def.mask) !== 0;
-        const isOn = (nextOut.buttons & def.mask) !== 0;
-        if (wasOn !== isOn) sink.setTouchButton(def.mask, isOn);
-      }
-    }
-    if (prevOut.cx !== nextOut.cx || prevOut.cy !== nextOut.cy) sink.setTouchCStick?.(nextOut.cx, nextOut.cy);
     heldIndices = nextHeld;
   };
 
   const clearTouches = (): void => {
     stickContactKey = null;
     stickCenter = null;
-    stickOriginOffset = { x: 0, y: 0 };
-    setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
+    activeStickRadius = STICK_RADIUS;
     emitStick(0, 0);
+    setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
     if (buttonContacts.size > 0 || heldIndices.size > 0) {
       buttonContacts.clear();
       reconcileHeldButtons();
     }
     sink.clearLatches?.();
+  };
+
+  const invalidateGeomCache = (): void => {
+    buttonGeomCache = null;
+    stickZoneRect = null;
+  };
+
+  const getStickZoneRect = (): VgpRect => {
+    if (stickZoneRect && !isHiddenRect(stickZoneRect)) return stickZoneRect;
+    const rect = stickZone.getBoundingClientRect();
+    if (!isHiddenRect(rect)) stickZoneRect = rect;
+    return rect;
   };
 
   const refreshButtonGeomCache = (): CachedButton[] => {
@@ -324,39 +282,46 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const updateStickFromContact = (clientX: number, clientY: number): void => {
     if (!stickCenter) return;
-    const snap = model.getSnapshot();
     const reading = stickReading(stickCenter, clientX, clientY, {
-      radius: STICK_RADIUS,
-      deadzone: snap.layout.stickDeadzone,
-      sensitivity: snap.layout.stickSensitivity,
+      radius: activeStickRadius,
+      deadzone: cachedDeadzone,
+      sensitivity: cachedSensitivity,
     });
-    const svgPos = svgKnobPosition(
-      stickOriginOffset.x + reading.knobX,
-      stickOriginOffset.y + reading.knobY,
-      STICK_RADIUS,
-    );
-    setKnobTransform(svgPos.dx, svgPos.dy);
     emitStick(reading.lx, reading.ly);
+    const svgPos = svgKnobPosition(reading.knobX, reading.knobY, activeStickRadius);
+    setKnobTransform(svgPos.dx, svgPos.dy);
   };
 
   const isStickTarget = (target: EventTarget | null): boolean =>
     target === stickZone || target === stickSvg || target === stickRing || target === stickKnob;
 
+  const engageStick = (key: string, zoneBox: VgpRect, clientX: number, clientY: number): void => {
+    stickContactKey = key;
+    if (buttonContacts.delete(key)) reconcileHeldButtons();
+    stickCenter = stickOrigin(zoneBox, clientX, clientY);
+    activeStickRadius = stickTravelRadius(zoneBox);
+    updateStickFromContact(clientX, clientY);
+  };
+
   const handleContactStart = (key: string, clientX: number, clientY: number, target: EventTarget | null): void => {
-    const zoneBox = stickZone.getBoundingClientRect();
+    const zoneBox = getStickZoneRect();
     const wantsStick =
       stickContactKey === null || stickContactKey === key
         ? isStickTarget(target) || pointInStickZone(zoneBox, clientX, clientY)
         : isStickTarget(target);
     if (wantsStick) {
-      stickContactKey = key;
-      if (buttonContacts.delete(key)) reconcileHeldButtons();
-      stickCenter = stickOrigin(zoneBox, clientX, clientY);
-      stickOriginOffset = originOffset(zoneBox, stickCenter);
-      updateStickFromContact(clientX, clientY);
+      engageStick(key, zoneBox, clientX, clientY);
       return;
     }
     const hitIdx = findHitButtonIndex(cachedButtons(), clientX, clientY, SLOP_PX);
+    if (
+      hitIdx === undefined &&
+      stickContactKey === null &&
+      pointInStickZone(zoneBox, clientX, clientY, STICK_SLOP_PX)
+    ) {
+      engageStick(key, zoneBox, clientX, clientY);
+      return;
+    }
     buttonContacts.set(key, hitIdx !== undefined ? new Set([hitIdx]) : new Set());
     reconcileHeldButtons();
   };
@@ -381,9 +346,9 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     if (key === stickContactKey) {
       stickContactKey = null;
       stickCenter = null;
-      stickOriginOffset = { x: 0, y: 0 };
-      setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
+      activeStickRadius = STICK_RADIUS;
       emitStick(0, 0);
+      setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
       return true;
     }
     if (!buttonContacts.has(key)) return false;
@@ -399,6 +364,8 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const syncLayout = (): void => {
     const snap = model.getSnapshot();
+    cachedDeadzone = snap.layout.stickDeadzone;
+    cachedSensitivity = snap.layout.stickSensitivity;
     const effectiveVisible = snap.visible && (opts.isAllowedVisible ? opts.isAllowedVisible() : true);
     const orientation = snap.design.active ? snap.design.orientation : resolveOrientation();
     const map = orientation === 'portrait' ? snap.layout.portrait : snap.layout.landscape;
@@ -422,7 +389,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
         el.classList.toggle('vgp-group-selected', snap.design.active && snap.design.selectedGroup === gid);
       }
     }
-    buttonGeomCache = null;
+    invalidateGeomCache();
     if (!effectiveVisible || !snap.canEmitGameplayInput) clearTouches();
   };
 
@@ -430,7 +397,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     if (doc.hidden) clearTouches();
   };
   const onResize = (): void => {
-    buttonGeomCache = null;
+    invalidateGeomCache();
     const nextOrientation = resolveOrientation();
     const snap = model.getSnapshot();
     if (snap.design.active && snap.design.orientation !== nextOrientation) {
@@ -443,9 +410,6 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     root,
     {
       canEmit: () => model.canEmitGameplayInput(),
-      onBeginBatch: (kind) => {
-        if (kind === 'touch') buttonGeomCache = null;
-      },
       onContactStart: handleContactStart,
       onContactMove: handleContactMove,
       onContactEnd: handleContactEnd,
@@ -457,6 +421,10 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   globalThis.addEventListener?.('blur', clearTouches);
   globalThis.addEventListener?.('resize', onResize);
   globalThis.addEventListener?.('orientationchange', onResize);
+  globalThis.addEventListener?.('scroll', invalidateGeomCache, { passive: true });
+  const vv = typeof globalThis.visualViewport !== 'undefined' ? globalThis.visualViewport : null;
+  vv?.addEventListener?.('resize', invalidateGeomCache);
+  vv?.addEventListener?.('scroll', invalidateGeomCache);
 
   const unsubModel = model.subscribe(syncLayout);
   container.appendChild(root);
@@ -484,6 +452,9 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       globalThis.removeEventListener?.('blur', clearTouches);
       globalThis.removeEventListener?.('resize', onResize);
       globalThis.removeEventListener?.('orientationchange', onResize);
+      globalThis.removeEventListener?.('scroll', invalidateGeomCache);
+      vv?.removeEventListener?.('resize', invalidateGeomCache);
+      vv?.removeEventListener?.('scroll', invalidateGeomCache);
       if (typeof doc.body?.classList?.remove === 'function')
         doc.body.classList.remove('vgp-visible', 'vgp-design-open');
       else {

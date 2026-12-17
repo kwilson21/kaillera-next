@@ -22,6 +22,7 @@ export interface KeyboardInputTracker {
   handleFocusState(state: KeyboardFocusState): KeyboardInputSample;
   sample(): KeyboardInputSample;
   heldCount(): number;
+  hasPendingInput(): boolean;
 }
 
 export type KeyboardKeyMap = Readonly<Record<string, number>>;
@@ -161,6 +162,9 @@ export function createKeyboardInputTracker(
     sample,
     heldCount(): number {
       return held.size;
+    },
+    hasPendingInput(): boolean {
+      return held.size > 0 || recentlyPressed.size > 0;
     },
   };
 }
