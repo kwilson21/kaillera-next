@@ -1,8 +1,8 @@
 import type { DataPacket_Kind, RemoteParticipant, RemoteTrack, RemoteTrackPublication } from 'livekit-client';
 import type { RoomEvent } from 'livekit-client';
-import { z } from '../../shared/zod-jitless.ts';
 import { ControlMessageSchema, type ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { TransportPath } from '../netcode/transport-iface.ts';
+import { decodeControlPayload, encodeControlBytes, isValidInputOrigin } from './cf-realtime-codec.ts';
 import {
   LIVEKIT_CONTROL_CHUNK_BYTES,
   asMediaStreamTrack,
@@ -37,13 +37,6 @@ import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 export const LIVEKIT_TOPIC_INPUTS = 'inputs';
 export const LIVEKIT_TOPIC_CONTROL = 'control';
 export { LIVEKIT_CONTROL_CHUNK_BYTES };
-
-const ControlEnvelopeSchema = z
-  .object({
-    fromSlot: z.number().int().min(0).max(3),
-    message: ControlMessageSchema,
-  })
-  .strict();
 
 export interface LiveKitPublishOptions {
   readonly reliable: boolean;
@@ -198,8 +191,6 @@ export class LiveKitAdapter implements SfuTransportAdapter {
   private readonly remoteMediaHandlers = new Set<(event: SfuRemoteMediaEvent) => void>();
   private readonly publishedTracks: LiveKitPublishedEntry[] = [];
   private readonly rttBySlot = new Map<number, number>();
-  private readonly encoder = new TextEncoder();
-  private readonly decoder = new TextDecoder();
 
   private state: SfuConnectionState = 'disconnected';
   private sessionId: string | null = null;
@@ -321,7 +312,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       effectiveSlot !== undefined && this.identityPrefix !== null
         ? [`${this.identityPrefix}${effectiveSlot}:player`]
         : undefined;
-    const encodedRaw = this.encoder.encode(JSON.stringify({ fromSlot: this.localSlot, message: validated }));
+    const encodedRaw = encodeControlBytes(this.localSlot, validated);
     const frames = encodeLiveKitControlFrames(encodedRaw, this.localSlot, this.nextChunkMsgId & 0xffff);
     if (frames.length > 1) this.nextChunkMsgId = (this.nextChunkMsgId + 1) & 0xffff;
     for (const frame of frames) {
@@ -449,15 +440,7 @@ export class LiveKitAdapter implements SfuTransportAdapter {
     if (topic === LIVEKIT_TOPIC_INPUTS) {
       if (payload.byteLength < 2) return;
       const body = payload.subarray(1);
-      if (
-        verifiedSlot !== null &&
-        body.byteLength >= 16 &&
-        body[0] === 0x4b &&
-        body[1] === 0x4e &&
-        ((body[3] ?? 0) & 0x03) !== verifiedSlot
-      ) {
-        return;
-      }
+      if (!isValidInputOrigin(body, verifiedSlot)) return;
       this.bytesReceived += payload.byteLength;
       const fromSlot = verifiedSlot ?? (payload[0] ?? 0) & 0x03;
       for (const handler of this.inputHandlers) handler(fromSlot, body);
@@ -468,15 +451,10 @@ export class LiveKitAdapter implements SfuTransportAdapter {
       this.bytesReceived += payload.byteLength;
       const assembled = reassembleLiveKitControlChunk(this.pendingControlChunks, payload, verifiedSlot);
       if (!assembled) return;
-      try {
-        const text = this.decoder.decode(assembled);
-        const checked = ControlEnvelopeSchema.safeParse(JSON.parse(text));
-        if (!checked.success) return;
-        const fromSlot = verifiedSlot ?? checked.data.fromSlot;
-        for (const handler of this.controlHandlers) handler(fromSlot, checked.data.message);
-      } catch {
-        // Ignore malformed control payloads safely.
-      }
+      const decoded = decodeControlPayload(assembled);
+      if (!decoded) return;
+      const fromSlot = verifiedSlot ?? decoded.fromSlot;
+      for (const handler of this.controlHandlers) handler(fromSlot, decoded.message);
     }
   }
 }

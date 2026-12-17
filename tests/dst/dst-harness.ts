@@ -355,13 +355,33 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       }
     }
   }
-  // Finalize any last-tick pending rollback replays on all surviving peers without advancing unevenly
+  // Finalize any last-tick pending rollback replays and in-flight gap-ask repairs on all surviving peers
   for (let settle = 0; settle < 12; settle += 1) {
     net.stepNetwork();
     for (const slot of activeSlots) {
       const sess = sessions.get(slot);
       if (sess) sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
     }
+  }
+  // Catch up any peer that throttled during settle while awaiting a 1-RTT gap-ask reply
+  for (let sync = 0; sync < 40; sync += 1) {
+    net.stepNetwork();
+    let maxFrame = 0;
+    for (const slot of activeSlots) {
+      const f = cores.get(slot)?.getFrame() ?? 0;
+      if (f > maxFrame) maxFrame = f;
+    }
+    let allCaughtUp = true;
+    for (const slot of activeSlots) {
+      const sess = sessions.get(slot);
+      const core = cores.get(slot);
+      if (!sess || !core) continue;
+      if (core.getFrame() < maxFrame) {
+        allCaughtUp = false;
+        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      }
+    }
+    if (allCaughtUp) break;
   }
 
   // Compare hashes of all surviving peers at identical frame (>= totalFrames required!)

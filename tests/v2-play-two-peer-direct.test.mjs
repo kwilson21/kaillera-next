@@ -25,7 +25,8 @@ async function startHarnessServer() {
     export { ControlTransferManager } from './web/transport/control-transfer-manager.ts';
     export { computeSha256Hex } from './web/transport/resumable-transfer.ts';
     export { ControlMessageSchema } from './shared/protocol/control-schemas.ts';
-    export { encodeInputPacket, decodeInputPacket } from './shared/protocol/wire-codec.ts';`;
+    export { INPUT_WIRE_VERSION } from './shared/constants.ts';
+    export { createInputDecodeContext, encodeInputPacket, decodeInputPacket } from './shared/protocol/wire-codec.ts';`;
   const built = await esbuild.build({
     stdin: { contents, resolveDir: ROOT, loader: 'ts' },
     bundle: true,
@@ -181,7 +182,8 @@ async function openPeer(browser, contexts, baseUrl, slot, pid, relay) {
         buffer: coord,
         onEvent: (e) => events.push(e),
       });
-      coord.onInputs((from, payload) => inputs.push({ from, decoded: mod.decodeInputPacket(payload) }));
+      const decodeCtx = mod.createInputDecodeContext();
+      coord.onInputs((from, payload) => inputs.push({ from, decoded: mod.decodeInputPacket(payload, decodeCtx) }));
       globalThis.__deliver = (m) => {
         const hs = m.kind === 'inputs' ? inH : ctrlH;
         for (const h of [...hs]) m.kind === 'inputs' ? h(m.from, new Uint8Array(m.data)) : h(m.from, m.msg);
@@ -271,7 +273,14 @@ test(
         cy: 127,
       }));
       coord.sendInputs(
-        mod.encodeInputPacket({ version: 1, attemptId: 1, slot: 0, startFrame: 7, ackFrame: 4, frames }),
+        mod.encodeInputPacket({
+          version: mod.INPUT_WIRE_VERSION,
+          attemptId: 1,
+          slot: 0,
+          startFrame: 7,
+          ackFrame: 4,
+          frames,
+        }),
         1,
       );
       return frames.length;
@@ -347,7 +356,7 @@ test(
       const { mod, coord } = globalThis.__kn;
       coord.sendInputs(
         mod.encodeInputPacket({
-          version: 1,
+          version: mod.INPUT_WIRE_VERSION,
           attemptId: 1,
           slot: 0,
           startFrame: 1,

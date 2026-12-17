@@ -119,6 +119,16 @@ export type WasmWorkerInMessage =
 
 type ResyncRpc = { readonly generation: number; readonly requestId: number };
 
+export interface LocalInputPacket {
+  readonly attemptId: number;
+  readonly slot: number;
+  readonly startFrame: number;
+  readonly ackFrame: number;
+  readonly frames: readonly N64Input[];
+  readonly targetSlot?: number;
+  readonly ext?: boolean | undefined;
+}
+
 export type WasmWorkerOutMessage =
   | {
       readonly kind: 'ready';
@@ -127,17 +137,11 @@ export type WasmWorkerOutMessage =
       readonly numPlayers: number;
       readonly activeSlotMask: number;
     }
-  | {
+  | ({
       readonly kind: 'local-input';
       readonly generation: number;
-      readonly attemptId: number;
-      readonly slot: number;
-      readonly startFrame: number;
-      readonly ackFrame: number;
-      readonly frames: readonly N64Input[];
-      readonly targetSlot?: number;
       readonly localOnly?: boolean;
-    }
+    } & LocalInputPacket)
   | {
       readonly kind: 'gap-ask';
       readonly generation: number;
@@ -237,14 +241,7 @@ export interface CoreBridge {
 export interface DriverHost {
   nowMs(): number;
   readLocalInput(): N64Input;
-  sendLocalInput(p: {
-    attemptId: number;
-    slot: number;
-    startFrame: number;
-    ackFrame: number;
-    frames: readonly N64Input[];
-    targetSlot?: number;
-  }): void;
+  sendLocalInput(p: LocalInputPacket): void;
   emitLocalInputRecord?(p: {
     readonly attemptId: number;
     readonly slot: number;

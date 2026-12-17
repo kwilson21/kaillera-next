@@ -19,6 +19,7 @@ import {
   type PartialRemoteAllocation,
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
+import { encodeControlBytes, isValidInputOrigin } from './cf-realtime-codec.ts';
 import { establishCfRealtimeSession } from './cf-realtime-handshake.ts';
 import {
   applyLowLatencyReceiver,
@@ -360,9 +361,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     const validated = ControlMessageSchema.parse(message);
     if (validated.type === 'rtc-signal') return;
     if (!this.controlDc || this.controlDc.readyState !== 'open') return;
-    const raw = JSON.stringify({ fromSlot: this.localSlot, message: validated });
+    const raw = encodeControlBytes(this.localSlot, validated);
     this.controlDc.send(raw);
-    this.bytesSent += raw.length;
+    this.bytesSent += raw.byteLength;
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
@@ -471,15 +472,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
 
   private handleInputsMessage(data: DataChannelPayload, fallbackSlot?: number): void {
     const parsed = parseInputsPayload(data);
-    if (!parsed) return;
-    if (
-      fallbackSlot !== undefined &&
-      parsed.payload.byteLength >= 16 &&
-      parsed.payload[0] === 0x4b &&
-      parsed.payload[1] === 0x4e &&
-      ((parsed.payload[3] ?? 0) & 0x03) !== fallbackSlot
-    )
-      return;
+    if (!parsed || !isValidInputOrigin(parsed.payload, fallbackSlot)) return;
     this.bytesReceived += parsed.byteLength;
     const fromSlot = fallbackSlot ?? parsed.fromSlot;
     for (const handler of this.inputHandlers) handler(fromSlot, parsed.payload);

@@ -1,10 +1,10 @@
 import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
+import { decodeControlPayload } from './cf-realtime-codec.ts';
 import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 import {
   CfDataChannelApiError,
   CfDataChannelBatchSchema,
   CfEstablishResponseSchema,
-  ControlEnvelopeSchema,
   extractAllocatedDataChannels,
 } from './cf-realtime-schemas.ts';
 
@@ -165,15 +165,7 @@ export function parseInputsPayload(
 export function parseControlPayload(
   data: DataChannelPayload,
 ): { fromSlot: number; message: ControlMessage; length: number } | null {
-  if (typeof data !== 'string') return null;
-  try {
-    const checked = ControlEnvelopeSchema.safeParse(JSON.parse(data));
-    return checked.success
-      ? { fromSlot: checked.data.fromSlot, message: checked.data.message, length: data.length }
-      : null;
-  } catch {
-    return null;
-  }
+  return decodeControlPayload(data);
 }
 
 export function closeRemotePeerChannels(entry: RemotePeerChannels): void {
@@ -317,6 +309,7 @@ export async function subscribeRemotePeerChannels(
       id: controlAlloc.id,
       ordered: true,
     });
+    controlDc.binaryType = 'arraybuffer';
     controlDc.onmessage = (ev) => p.onControl(ev.data);
     return { slot: p.slot, sessionId: p.peerSessionId, inputsDc, controlDc };
   } catch (err) {
