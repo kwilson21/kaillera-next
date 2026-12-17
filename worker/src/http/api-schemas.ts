@@ -1,5 +1,6 @@
 import { z } from '../../../shared/zod-jitless.ts';
 import { KrecHeaderSchema } from '../../../shared/protocol/krec-schemas.ts';
+import type { RoomMatchSummary } from '../../../shared/protocol/match-schemas.ts';
 import {
   GameModeSchema,
   LobbyListResponseSchema,
@@ -10,20 +11,31 @@ import {
 import type { R2BucketLike, R2ObjectLike, R2PutOptionsLike } from '../cron/cf-adapters.ts';
 import type { LobbyDOController, RoomReservationVerdict } from '../do/lobby-do.ts';
 import type { LobbyRoomEntry } from '../do/lobby-view-store.ts';
-import type {
-  AllocateRoomInput,
-  RecordSfuSessionMidsInput,
-  RecordSfuSessionMidsResult,
-  RegisterSfuSessionInput,
-  RegisterSfuSessionResult,
-  UploadScopeCheck,
-  UploadScopeResult,
-  VerifyMemberInput,
-  VerifyMemberResult,
-  VerifySfuSessionInput,
-  VerifySfuSessionResult,
+import {
+  VerifyMemberResponseSchema,
+  toVerifyMemberResult,
+  type AllocateRoomInput,
+  type DurableObjectNamespaceLike,
+  type MarkKrecUploadedResult,
+  type RecordSfuSessionMidsInput,
+  type RecordSfuSessionMidsResult,
+  type RegisterSfuSessionInput,
+  type RegisterSfuSessionResult,
+  type StoredRoomMatch,
+  type UploadScopeCheck,
+  type UploadScopeResult,
+  type VerifyMemberInput,
+  type VerifyMemberResult,
+  type VerifySfuSessionInput,
+  type VerifySfuSessionResult,
 } from '../do/room-do-storage.ts';
-import type { DurableObjectNamespaceLike, RoomDOController } from '../do/room-do.ts';
+import {
+  DoMatchesListResponseSchema,
+  MarkKrecUploadedResponseSchema,
+  StoredRoomMatchSchema,
+  type RoomMatchHttpController,
+} from '../do/room-match-history.ts';
+import type { RoomDOController } from '../do/room-do.ts';
 import type { SfuProviderKind } from '../sfu/provider.ts';
 
 export const CreateRoomBodySchema = z
@@ -97,6 +109,10 @@ export interface IssuedUploadRecord {
 export interface RoomDirectoryAdapter {
   allocateRoom(input: AllocateRoomInput): Promise<RoomView>;
   getRoomView(roomId: string): Promise<RoomView | null>;
+  getRoomMatches(roomId: string): Promise<readonly RoomMatchSummary[] | null>;
+  getRoomMatch(roomId: string, attemptId: number): Promise<StoredRoomMatch | null>;
+  verifyMatchMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
+  markMatchKrecUploaded(roomId: string, attemptId: number, objectKey: string): Promise<MarkKrecUploadedResult>;
   validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult>;
   verifyMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
   registerSfuSession(roomId: string, input: RegisterSfuSessionInput): Promise<RegisterSfuSessionResult>;
@@ -286,6 +302,82 @@ export function createCloudflareLobbyAdapter(lobbyNs: DurableObjectNamespaceLike
         }),
       );
       return resp.ok;
+    },
+  };
+}
+
+export interface RoomMatchDirectoryMethods {
+  getRoomMatches(roomId: string): Promise<readonly RoomMatchSummary[] | null>;
+  getRoomMatch(roomId: string, attemptId: number): Promise<StoredRoomMatch | null>;
+  verifyMatchMember(roomId: string, input: VerifyMemberInput): Promise<VerifyMemberResult>;
+  markMatchKrecUploaded(roomId: string, attemptId: number, objectKey: string): Promise<MarkKrecUploadedResult>;
+}
+
+export function createLocalRoomMatchAdapter(
+  rooms: ReadonlyMap<string, RoomMatchHttpController>,
+): RoomMatchDirectoryMethods {
+  return {
+    async getRoomMatches(roomId) {
+      const controller = rooms.get(roomId);
+      return controller ? controller.getMatches() : null;
+    },
+    async getRoomMatch(roomId, attemptId) {
+      const controller = rooms.get(roomId);
+      return controller ? controller.getMatchDetail(attemptId) : null;
+    },
+    async verifyMatchMember(roomId, input) {
+      const controller = rooms.get(roomId);
+      return controller ? controller.verifyMatchMember(input) : { ok: false, reason: 'Room not found' };
+    },
+    async markMatchKrecUploaded(roomId, attemptId, objectKey) {
+      const controller = rooms.get(roomId);
+      return controller
+        ? controller.markMatchKrecUploaded(attemptId, objectKey)
+        : { ok: false, objectKey: '', deduplicated: false };
+    },
+  };
+}
+
+export function createCfRoomMatchAdapter(roomNs: DurableObjectNamespaceLike | undefined): RoomMatchDirectoryMethods {
+  return {
+    async getRoomMatches(roomId) {
+      if (!roomNs) return null;
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(new Request('https://room.internal/matches'));
+      if (resp.status === 404) return null;
+      return DoMatchesListResponseSchema.parse(await resp.json()).matches;
+    },
+    async getRoomMatch(roomId, attemptId) {
+      if (!roomNs) return null;
+      const resp = await roomNs
+        .get(roomNs.idFromName(roomId))
+        .fetch(new Request(`https://room.internal/matches/${attemptId}`));
+      if (resp.status === 404) return null;
+      return StoredRoomMatchSchema.parse(await resp.json());
+    },
+    async verifyMatchMember(roomId, input) {
+      if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
+        new Request('https://room.internal/verify-match-member', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        }),
+      );
+      const parsed = VerifyMemberResponseSchema.safeParse(await resp.json());
+      return parsed.success ? toVerifyMemberResult(parsed.data) : { ok: false, reason: 'Invalid RoomDO response' };
+    },
+    async markMatchKrecUploaded(roomId, attemptId, objectKey) {
+      if (!roomNs) return { ok: false, objectKey: '', deduplicated: false };
+      const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(
+        new Request(`https://room.internal/matches/${attemptId}/krec`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ objectKey }),
+        }),
+      );
+      if (!resp.ok) return { ok: false, objectKey: '', deduplicated: false };
+      const parsed = MarkKrecUploadedResponseSchema.safeParse(await resp.json());
+      return parsed.success ? parsed.data : { ok: false, objectKey: '', deduplicated: false };
     },
   };
 }

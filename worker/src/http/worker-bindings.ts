@@ -48,8 +48,10 @@ import type { OgPreviewRouteDeps } from './og-preview-routes.ts';
 import type { SiteRouteDeps } from './site-routes.ts';
 import type { TrainingRouteDeps } from './training-routes.ts';
 import {
+  createCfRoomMatchAdapter,
   createCloudflareLobbyAdapter,
   createInMemoryR2Bucket,
+  createLocalRoomMatchAdapter,
   type IssuedUploadRecord,
   type LobbyDirectoryAdapter,
   type LocalWorkerHarness,
@@ -257,6 +259,7 @@ export function createLocalWorkerHarness(
       const controller = rooms.get(roomId);
       return controller ? controller.getView() : null;
     },
+    ...createLocalRoomMatchAdapter(rooms),
     async validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult> {
       const controller = rooms.get(roomId);
       if (!controller) return { ok: false, reason: 'Room does not exist' };
@@ -349,6 +352,7 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
       if (resp.status === 404) return null;
       return RoomViewSchema.parse(await resp.json());
     },
+    ...createCfRoomMatchAdapter(roomNs),
     async validateUploadScope(roomId: string, check: UploadScopeCheck): Promise<UploadScopeResult> {
       if (!roomNs) return { ok: false, reason: 'ROOM_DO binding not configured' };
       const resp = await roomNs.get(roomNs.idFromName(roomId)).fetch(

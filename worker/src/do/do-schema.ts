@@ -13,7 +13,7 @@ export interface PortableSqlStorage {
   exec(query: string, ...bindings: SqlValue[]): SqlCursor;
 }
 
-export const DO_SCHEMA_VERSION = 4;
+export const DO_SCHEMA_VERSION = 5;
 
 export const DO_V1_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS schema_meta (
@@ -105,4 +105,31 @@ export const DO_V4_STATEMENTS: readonly string[] = [
   `ALTER TABLE room_meta ADD COLUMN rom_name TEXT`,
   `ALTER TABLE room_meta ADD COLUMN rom_size INTEGER`,
   `ALTER TABLE room_meta ADD COLUMN rom_sharing INTEGER NOT NULL DEFAULT 0`,
+];
+
+/**
+ * V4 -> V5 strictly additive migration (V and V+1 coexist safely during rolling deploy).
+ */
+export const DO_V5_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS room_matches (
+    attempt_id INTEGER PRIMARY KEY,
+    match_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    delay INTEGER NOT NULL,
+    game_id TEXT,
+    game_title TEXT,
+    rom_sha256 TEXT,
+    rom_name TEXT,
+    players_json TEXT NOT NULL DEFAULT '[]',
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER,
+    status TEXT NOT NULL DEFAULT 'playing',
+    winner_slot INTEGER,
+    final_frame INTEGER,
+    krec_object_key TEXT,
+    krec_ready INTEGER NOT NULL DEFAULT 0,
+    krec_reason TEXT,
+    all_players_consented INTEGER NOT NULL DEFAULT 0,
+    cold_boot INTEGER NOT NULL DEFAULT 1
+  )`,
 ];

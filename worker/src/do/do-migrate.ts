@@ -4,6 +4,7 @@ import {
   DO_V2_STATEMENTS,
   DO_V3_STATEMENTS,
   DO_V4_STATEMENTS,
+  DO_V5_STATEMENTS,
   type PortableSqlStorage,
 } from './do-schema.ts';
 
@@ -139,6 +140,19 @@ export function migrateDoStorage(
     sql.exec(`UPDATE schema_meta SET schema_version = 4, updated_at_ms = ? WHERE id = 1`, now());
     version = 4;
     appliedVersions.push(4);
+  }
+
+  if (now() - startMs > budgetMs) {
+    throw new Error(`DO migration exceeded budget (${budgetMs} ms) after v${version}`);
+  }
+
+  if (version < 5 && target >= 5) {
+    for (const stmt of DO_V5_STATEMENTS) {
+      sql.exec(stmt);
+    }
+    sql.exec(`UPDATE schema_meta SET schema_version = 5, updated_at_ms = ? WHERE id = 1`, now());
+    version = 5;
+    appliedVersions.push(5);
   }
 
   const elapsedMs = Math.max(0, now() - startMs);

@@ -17,6 +17,7 @@ import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStateLike, DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
 import { CF_SESSION_ID_REGEX, type EvictedSfuSession, type VerifyMemberResult } from './room-do-types.ts';
+export { StoredRoomMatchSchema, type MarkKrecUploadedResult, type StoredRoomMatch } from './room-match-history.ts';
 
 export {
   CF_SESSION_ID_REGEX,
@@ -459,4 +460,30 @@ export function computeNextRoomAlarmMs(
   }
 
   return earliest;
+}
+
+export async function scheduleNextRoomAlarm(
+  storage: DurableObjectStorageLike | null,
+  room: RoomDomain | null,
+  nowMs: number,
+  lastLobbyPublishMs: number,
+): Promise<void> {
+  if (!storage?.setAlarm) return;
+  const nextMs = computeNextRoomAlarmMs(room, nowMs, lastLobbyPublishMs);
+  if (nextMs !== null) await storage.setAlarm(nextMs); // portable-deadline-reeval: re-evaluated on every wake
+  else if (storage.deleteAlarm) await storage.deleteAlarm();
+}
+
+export async function publishRoomToLobby(
+  lobby: LobbyPublisher | null,
+  view: RoomView,
+  roomName: string,
+  gameTitle: string,
+  startedAtMs: number | null,
+  nowMs: number,
+  forceRepublish: boolean,
+): Promise<UpsertRoomResult | null> {
+  if (!lobby) return null;
+  const base = { view, roomName, gameTitle, startedAtMs, nowMs };
+  return lobby.upsertRoom(forceRepublish ? { ...base, forceRepublish: true } : base);
 }
