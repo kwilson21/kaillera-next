@@ -140,6 +140,7 @@ for (const [srcRel, dstRel] of [
   ['web/ui/virtual-gamepad/vgp-landscape.css', 'ui/virtual-gamepad/vgp-landscape.css'],
   ['web/ui/virtual-gamepad/vgp-portrait-media.css', 'ui/virtual-gamepad/vgp-portrait-media.css'],
   ['web/ui/virtual-gamepad/vgp-landscape-media.css', 'ui/virtual-gamepad/vgp-landscape-media.css'],
+  ['web/ui/virtual-gamepad/vgp-design.css', 'ui/virtual-gamepad/vgp-design.css'],
   ['web/streaming/stream-viewer.css', 'streaming/stream-viewer.css'],
   ['web/admin/admin-v2.html', 'admin/admin-v2.html'],
   ['web/admin/admin-v2.css', 'admin/admin-v2.css'],

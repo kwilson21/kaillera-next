@@ -18,7 +18,8 @@ import {
   type VgpRect,
 } from './vgp-buttons.ts';
 import {
-  toOffsetStep,
+  syncOffsetAttributes,
+  toOffsetPx,
   toScaleToken,
   VGP_GROUP_IDS,
   type VgpGroupId,
@@ -404,18 +405,19 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
     setShown(root, effectiveVisible);
     doc.body?.classList?.toggle('vgp-visible', effectiveVisible);
+    doc.body?.classList?.toggle('vgp-design-open', snap.design.active);
     root.classList.toggle('vgp-design-active', snap.design.active);
     root.setAttribute('data-vgp-visible', String(effectiveVisible));
     root.setAttribute('data-vgp-orientation', orientation);
 
     for (const gid of VGP_GROUP_IDS) {
       const cfg = map[gid];
-      const dx = String(toOffsetStep(cfg.x));
-      const dy = String(toOffsetStep(cfg.y));
+      const px = toOffsetPx(cfg.x);
+      const py = toOffsetPx(cfg.y);
       const sc = toScaleToken(cfg.scale);
       for (const el of groupElements.get(gid) ?? []) {
-        setToggle(el, 'data-vgp-dx', dx, '0');
-        setToggle(el, 'data-vgp-dy', dy, '0');
+        syncOffsetAttributes(el, 'x', px);
+        syncOffsetAttributes(el, 'y', py);
         setToggle(el, 'data-vgp-scale', sc, '1');
         el.classList.toggle('vgp-group-selected', snap.design.active && snap.design.selectedGroup === gid);
       }
@@ -429,6 +431,12 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   };
   const onResize = (): void => {
     buttonGeomCache = null;
+    const nextOrientation = resolveOrientation();
+    const snap = model.getSnapshot();
+    if (snap.design.active && snap.design.orientation !== nextOrientation) {
+      model.setOrientation(nextOrientation);
+      return;
+    }
     syncLayout();
   };
   const unbindContacts = bindVgpContactListeners(
@@ -448,6 +456,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   doc.addEventListener('visibilitychange', onVisibilityChange);
   globalThis.addEventListener?.('blur', clearTouches);
   globalThis.addEventListener?.('resize', onResize);
+  globalThis.addEventListener?.('orientationchange', onResize);
 
   const unsubModel = model.subscribe(syncLayout);
   container.appendChild(root);
@@ -474,8 +483,13 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       globalThis.removeEventListener?.('blur', clearTouches);
       globalThis.removeEventListener?.('resize', onResize);
-      if (typeof doc.body?.classList?.remove === 'function') doc.body.classList.remove('vgp-visible');
-      else doc.body?.classList?.toggle?.('vgp-visible', false);
+      globalThis.removeEventListener?.('orientationchange', onResize);
+      if (typeof doc.body?.classList?.remove === 'function')
+        doc.body.classList.remove('vgp-visible', 'vgp-design-open');
+      else {
+        doc.body?.classList?.toggle?.('vgp-visible', false);
+        doc.body?.classList?.toggle?.('vgp-design-open', false);
+      }
       root.remove();
     },
   };

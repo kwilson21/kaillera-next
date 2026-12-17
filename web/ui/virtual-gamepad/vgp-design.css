@@ -1,0 +1,171 @@
+/* CSP-clean VGP Design Mode overlay & non-overlapping portrait/landscape layout */
+
+#virtual-gamepad.vgp-design-active {
+  z-index: 124;
+}
+
+#virtual-gamepad.vgp-design-active .vgp-group {
+  outline: none;
+  cursor: grab;
+}
+
+#virtual-gamepad.vgp-design-active .vgp-group-selected {
+  outline: none;
+}
+
+.vgp-design-overlay,
+.vgp-design-svg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 125;
+}
+
+.vgp-design-selection {
+  fill: rgba(90, 168, 255, 0.08);
+  stroke: #5aa8ff;
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+}
+
+.vgp-design-resize-handle {
+  fill: #5aa8ff;
+  stroke: #061020;
+  stroke-width: 2;
+  pointer-events: auto;
+  cursor: nwse-resize;
+}
+
+.vgp-design-bar {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(14, 18, 24, 0.94);
+  border: 1px solid #2c384a;
+  color: #e8ecf1;
+  font-size: 13px;
+  pointer-events: auto;
+  z-index: 126;
+}
+
+.vgp-design-bar .vgp-design-btn {
+  min-height: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #39485e;
+  background: #1b2432;
+  color: #e8ecf1;
+  cursor: pointer;
+}
+
+.vgp-design-bar .vgp-design-btn:hover {
+  background: #263347;
+}
+
+.vgp-design-bar .vgp-design-done,
+.vgp-design-bar .vgp-design-done:hover {
+  background: #2f7ae5;
+  border-color: #5aa8ff;
+  color: #fff;
+}
+
+@media (orientation: portrait) {
+  #virtual-gamepad.vgp-design-active {
+    position: relative;
+    inset: auto;
+    order: 5;
+    grid-template-rows: 0 1fr auto;
+    padding: 0 8px 2px;
+  }
+
+  #virtual-gamepad.vgp-design-active .vgp-shoulders {
+    position: relative;
+    top: -30px;
+    contain: size;
+    padding: 0;
+    align-items: flex-start;
+    overflow: visible;
+  }
+
+  #virtual-gamepad.vgp-design-active .vgp-start-portrait {
+    padding: 0;
+    margin: 2px 0;
+  }
+
+  .vgp-design-overlay.vgp-design-visible {
+    position: static;
+    inset: auto;
+    order: 4;
+    width: 100%;
+    height: auto;
+    flex: 0 0 auto;
+    pointer-events: none;
+    z-index: 125;
+  }
+
+  .vgp-design-overlay.vgp-design-visible .vgp-design-bar {
+    position: relative;
+    top: auto;
+    left: auto;
+    transform: none;
+    width: 100%;
+    box-sizing: border-box;
+    justify-content: center;
+    padding: 3px 5px;
+    gap: 3px;
+    border-radius: 0;
+    font-size: 11px;
+  }
+
+  .vgp-design-overlay.vgp-design-visible .vgp-design-bar .vgp-design-btn {
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+}
+
+@media (orientation: landscape) {
+  #virtual-gamepad.vgp-design-active {
+    position: fixed;
+    inset: 0;
+  }
+
+  .vgp-design-overlay.vgp-design-visible .vgp-design-bar {
+    position: fixed;
+    top: 4px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100vw - var(--panel-l) - var(--panel-r) - 16px);
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 4px 8px;
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .vgp-design-overlay.vgp-design-visible .vgp-design-bar .vgp-design-btn {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+
+  body.vgp-design-open #game,
+  body.vgp-design-open #stream-overlay {
+    margin: 46px auto auto !important;
+    max-height: calc(100svh - var(--toolbar-clear) - 70px) !important;
+    max-width: calc(
+      100vw - 2 * max(var(--panel-l) + var(--offset-l), var(--panel-r) + var(--offset-r) + 34px)
+    ) !important;
+    width: auto !important;
+    aspect-ratio: 4 / 3;
+  }
+}

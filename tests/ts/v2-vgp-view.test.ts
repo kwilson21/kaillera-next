@@ -266,7 +266,6 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     model,
     sink: createSabInputSink(writer),
     getComputedStyle: (el) => ({ borderTopLeftRadius: asFakeNode(el).borderRadius }),
-    getOrientation: () => 'portrait',
   });
 
   try {
@@ -458,8 +457,51 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     t('touchend', 1, 130);
     assert.equal(reader.consumeForward().lx, -N64_STICK_MAX);
     t('touchend', 3, 30);
+    // 1px binary bit attributes + vgp-design-open body class sync and cleanup.
+    model.enterDesignMode('portrait');
+    assert.equal(asFakeNode(env.doc.body).classList.contains('vgp-design-open'), true);
+    model.updateGroupLayout('portrait', 'ab', { x: 0.274, y: -0.05 });
+    const abGroup = asFakeNode(view.getVisibleGroupElement('ab'));
+    assert.equal(abGroup.getAttribute('data-vgp-dx'), '137');
+    assert.equal(abGroup.getAttribute('data-vgp-xs'), null);
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 5, 6, 7, 8].map((b) => abGroup.getAttribute(`data-vgp-x${b}`)),
+      ['1', null, null, '1', null, null, null, '1', null],
+    );
+    assert.equal(abGroup.getAttribute('data-vgp-dy'), '-25');
+    assert.equal(abGroup.getAttribute('data-vgp-ys'), '-1');
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 5, 6, 7, 8].map((b) => abGroup.getAttribute(`data-vgp-y${b}`)),
+      ['1', null, null, '1', '1', null, null, null, null],
+    );
+    model.exitDesignMode(false);
+    assert.equal(asFakeNode(env.doc.body).classList.contains('vgp-design-open'), false);
+    assert.equal(abGroup.getAttribute('data-vgp-dx'), null);
+    assert.equal(abGroup.getAttribute('data-vgp-y0'), null);
+
+    // Rotating viewport (resize / orientationchange) while Design Mode is active syncs data-vgp-orientation & model orientation.
+    model.enterDesignMode('portrait');
+    model.updateGroupLayout('landscape', 'ab', { x: -0.2, y: 0.1 });
+    assert.equal(rootNode.getAttribute('data-vgp-orientation'), 'portrait');
+    asFakeNode(env.doc.documentElement).rect = makeRect(0, 0, 844, 390);
+    Object.defineProperty(env.doc.documentElement, 'clientWidth', { value: 844, configurable: true });
+    Object.defineProperty(env.doc.documentElement, 'clientHeight', { value: 390, configurable: true });
+    env.emitWinEvent('resize');
+    assert.equal(rootNode.getAttribute('data-vgp-orientation'), 'landscape');
+    assert.equal(model.getSnapshot().design.orientation, 'landscape');
+    assert.equal(abGroup.getAttribute('data-vgp-dx'), '-100');
+
+    asFakeNode(env.doc.documentElement).rect = makeRect(0, 0, 390, 844);
+    Object.defineProperty(env.doc.documentElement, 'clientWidth', { value: 390, configurable: true });
+    Object.defineProperty(env.doc.documentElement, 'clientHeight', { value: 844, configurable: true });
+    env.emitWinEvent('orientationchange');
+    assert.equal(rootNode.getAttribute('data-vgp-orientation'), 'portrait');
+    assert.equal(model.getSnapshot().design.orientation, 'portrait');
+    assert.equal(abGroup.getAttribute('data-vgp-dx'), null);
+    model.exitDesignMode(false);
   } finally {
     view.dispose();
+    assert.equal(asFakeNode(env.doc.body).classList.contains('vgp-design-open'), false);
     assert.deepEqual(env.listenerCounts(), { doc: 0, win: 0 });
     env.restore();
   }

@@ -125,6 +125,7 @@
   .vgp-start-landscape {
     display: flex;
     justify-content: center;
+    width: fit-content;
     flex-shrink: 5;
     order: var(--start-landscape-order);
     transform: translate(var(--start-nudge-x), var(--start-nudge-y));
@@ -133,6 +134,7 @@
   .vgp-z-landscape {
     display: flex;
     justify-content: flex-end;
+    width: fit-content;
     flex-shrink: 0;
     order: var(--z-landscape-order);
     transform: translate(var(--z-nudge-x), var(--z-nudge-y));

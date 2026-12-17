@@ -5,20 +5,23 @@
  * renders selection & resize handles via SVG viewBox attributes (zero inline styles, zero HTML string injection,
  * zero global `window` references, zero explicit `any`), and persists normalized layout positions via `VgpModel`.
  */
+import { clampGroupOffset, collectClampBounds, isNonEmptyRect, measureTightGroupRect } from './vgp-bounds.ts';
+import type { VgpRect } from './vgp-buttons.ts';
 import {
   isVgpGroupId,
+  toOffsetPx,
   toScaleToken,
   VGP_GROUP_IDS,
-  VGP_MAX_OFFSET_PX,
   VGP_SCALE_STEPS,
   type VgpGroupId,
-  type VgpGroupLayout,
   type VgpModel,
+  type VgpOrientation,
 } from './vgp-model.ts';
 import { asPointerEvent, type VgpViewHandle } from './vgp-view.ts';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DESIGN_VIEWBOX = 1000;
+const EMPTY_RECT: VgpRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
 
 const GROUP_LABELS: Readonly<Record<VgpGroupId, string>> = Object.freeze({
   dpad: 'D-Pad',
@@ -53,7 +56,9 @@ type DragSession =
       readonly pointerId: number;
       readonly startX: number;
       readonly startY: number;
-      readonly initial: VgpGroupLayout;
+      readonly initialPxX: number;
+      readonly initialPxY: number;
+      readonly initialTightRect: VgpRect;
     }
   | {
       readonly kind: 'resize';
@@ -74,6 +79,17 @@ function findGroupFromTarget(target: EventTarget | null, boundary: HTMLElement):
   return null;
 }
 
+function trySetPointerCapture(target: EventTarget | null, pointerId: number): void {
+  try {
+    if (target && 'setPointerCapture' in target && typeof target.setPointerCapture === 'function') {
+      // SAFETY: verified setPointerCapture is a callable method on target above.
+      (target as Element).setPointerCapture(pointerId);
+    }
+  } catch {
+    // Synthetic or detached pointer targets may reject capture.
+  }
+}
+
 function stepScale(current: number, delta: -1 | 1): number {
   const token = Number(toScaleToken(current));
   let idx = VGP_SCALE_STEPS.indexOf(1);
@@ -85,6 +101,22 @@ function stepScale(current: number, delta: -1 | 1): number {
   }
   const nextIdx = Math.max(0, Math.min(VGP_SCALE_STEPS.length - 1, idx + delta));
   return VGP_SCALE_STEPS[nextIdx] ?? 1;
+}
+
+function scaleRectAroundCenter(rect: VgpRect, factor: number): VgpRect {
+  if (!isNonEmptyRect(rect) || !Number.isFinite(factor) || factor <= 0 || factor === 1) return rect;
+  const cx = (rect.left + rect.right) / 2;
+  const cy = (rect.top + rect.bottom) / 2;
+  const halfW = (rect.width * factor) / 2;
+  const halfH = (rect.height * factor) / 2;
+  return {
+    left: cx - halfW,
+    top: cy - halfH,
+    right: cx + halfW,
+    bottom: cy + halfH,
+    width: halfW * 2,
+    height: halfH * 2,
+  };
 }
 
 export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
@@ -144,6 +176,7 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     return btn;
   };
 
+  const nextGroupBtn = mkActionBtn('Next', 'next-group');
   const scaleDownBtn = mkActionBtn('Smaller', 'scale-down');
   const scaleUpBtn = mkActionBtn('Larger', 'scale-up');
   const resetGroupBtn = mkActionBtn('Reset Group', 'reset-group');
@@ -151,13 +184,7 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
   const cancelBtn = mkActionBtn('Cancel', 'cancel', 'vgp-design-cancel');
   const doneBtn = mkActionBtn('Done', 'done', 'vgp-design-done');
 
-  bar.appendChild(title);
-  bar.appendChild(scaleDownBtn);
-  bar.appendChild(scaleUpBtn);
-  bar.appendChild(resetGroupBtn);
-  bar.appendChild(resetAllBtn);
-  bar.appendChild(cancelBtn);
-  bar.appendChild(doneBtn);
+  bar.append(title, nextGroupBtn, scaleDownBtn, scaleUpBtn, resetGroupBtn, resetAllBtn, cancelBtn, doneBtn);
   overlay.appendChild(bar);
 
   let drag: DragSession | null = null;
@@ -180,9 +207,10 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     }
 
     const groupEl = view.getVisibleGroupElement(selected);
-    const overlayBox = overlay.getBoundingClientRect();
-    const groupBox = groupEl?.getBoundingClientRect();
-    if (!groupBox || overlayBox.width <= 0 || overlayBox.height <= 0 || groupBox.width <= 0 || groupBox.height <= 0) {
+    const svgBox = svg.getBoundingClientRect();
+    const overlayBox = isNonEmptyRect(svgBox) ? svgBox : overlay.getBoundingClientRect();
+    const groupBox = groupEl ? measureTightGroupRect(groupEl) : undefined;
+    if (!groupBox || !isNonEmptyRect(overlayBox) || !isNonEmptyRect(groupBox)) {
       selectionRect.setAttribute('x', '0');
       selectionRect.setAttribute('y', '0');
       selectionRect.setAttribute('width', '0');
@@ -208,8 +236,8 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     for (const gid of VGP_GROUP_IDS) {
       const el = view.getVisibleGroupElement(gid);
       if (!el) continue;
-      const box = el.getBoundingClientRect();
-      if (box.width > 0 && box.height > 0 && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
+      const box = measureTightGroupRect(el);
+      if (isNonEmptyRect(box) && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
         return gid;
       }
     }
@@ -224,7 +252,10 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     const hitGroup = findGroupFromTarget(ev.target, view.root) ?? findGroupAtPoint(ev.clientX, ev.clientY);
     if (!hitGroup) return;
     ev.preventDefault();
+    trySetPointerCapture(ev.target, ev.pointerId);
     const map = snap.design.orientation === 'portrait' ? snap.layout.portrait : snap.layout.landscape;
+    const initial = map[hitGroup];
+    const groupEl = view.getVisibleGroupElement(hitGroup);
     model.selectGroup(hitGroup);
     model.setDraggingGroup(hitGroup);
     drag = {
@@ -233,7 +264,9 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startY: ev.clientY,
-      initial: map[hitGroup],
+      initialPxX: toOffsetPx(initial.x),
+      initialPxY: toOffsetPx(initial.y),
+      initialTightRect: groupEl ? measureTightGroupRect(groupEl) : EMPTY_RECT,
     };
   };
 
@@ -243,6 +276,7 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     const ev = asPointerEvent(rawEv);
     if (!ev) return;
     ev.preventDefault();
+    trySetPointerCapture(ev.target, ev.pointerId);
     const group = snap.design.selectedGroup;
     const map = snap.design.orientation === 'portrait' ? snap.layout.portrait : snap.layout.landscape;
     model.setDraggingGroup(group);
@@ -254,6 +288,41 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
       startY: ev.clientY,
       initialScale: map[group].scale,
     };
+  };
+
+  const applyScaleAndClamp = (orientation: VgpOrientation, group: VgpGroupId, desiredScale: number): void => {
+    const beforeSnap = model.getSnapshot();
+    const beforeMap = orientation === 'portrait' ? beforeSnap.layout.portrait : beforeSnap.layout.landscape;
+    const prev = beforeMap[group];
+    const groupEl = view.getVisibleGroupElement(group);
+    const preRect = groupEl ? measureTightGroupRect(groupEl) : EMPTY_RECT;
+
+    const updated = model.updateGroupLayout(orientation, group, { scale: desiredScale });
+    if (!groupEl || !isNonEmptyRect(preRect)) return;
+
+    const prevCssScale = Number(toScaleToken(prev.scale));
+    const nextCssScale = Number(toScaleToken(updated.scale));
+    if (nextCssScale === prevCssScale) return;
+
+    const measuredPost = measureTightGroupRect(groupEl);
+    const postRect =
+      Math.abs(measuredPost.width - preRect.width) > 0.01 || Math.abs(measuredPost.height - preRect.height) > 0.01
+        ? measuredPost
+        : scaleRectAroundCenter(preRect, nextCssScale / prevCssScale);
+
+    const pxX = toOffsetPx(updated.x);
+    const pxY = toOffsetPx(updated.y);
+    const clamped = clampGroupOffset({
+      initialRect: postRect,
+      initialPxX: pxX,
+      initialPxY: pxY,
+      desiredPxX: pxX,
+      desiredPxY: pxY,
+      bounds: collectClampBounds(doc, bar),
+    });
+    if (clamped.pxX !== pxX || clamped.pxY !== pxY) {
+      model.updateGroupLayout(orientation, group, { x: clamped.x, y: clamped.y });
+    }
   };
 
   const onPointerMove = (rawEv: Event): void => {
@@ -269,12 +338,17 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     const dx = ev.clientX - drag.startX;
     const dy = ev.clientY - drag.startY;
     if (drag.kind === 'move') {
-      model.updateGroupLayout(snap.design.orientation, drag.group, {
-        x: drag.initial.x + dx / VGP_MAX_OFFSET_PX,
-        y: drag.initial.y + dy / VGP_MAX_OFFSET_PX,
+      const clamped = clampGroupOffset({
+        initialRect: drag.initialTightRect,
+        initialPxX: drag.initialPxX,
+        initialPxY: drag.initialPxY,
+        desiredPxX: drag.initialPxX + dx,
+        desiredPxY: drag.initialPxY + dy,
+        bounds: collectClampBounds(doc, bar),
       });
+      model.updateGroupLayout(snap.design.orientation, drag.group, { x: clamped.x, y: clamped.y });
     } else {
-      model.updateGroupLayout(snap.design.orientation, drag.group, { scale: drag.initialScale + (dx + dy) / 240 });
+      applyScaleAndClamp(snap.design.orientation, drag.group, drag.initialScale + (dx + dy) / 240);
     }
   };
 
@@ -291,10 +365,14 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
     const group = snap.design.selectedGroup;
     if (!snap.design.active || !group) return;
     const map = snap.design.orientation === 'portrait' ? snap.layout.portrait : snap.layout.landscape;
-    const nextScale = stepScale(map[group].scale, delta);
-    model.updateGroupLayout(snap.design.orientation, group, { scale: nextScale });
+    applyScaleAndClamp(snap.design.orientation, group, stepScale(map[group].scale, delta));
   };
 
+  const onNextGroup = (): void => {
+    const snap = model.getSnapshot();
+    if (!snap.design.active) return;
+    model.cycleGroup(1);
+  };
   const onScaleDown = (): void => adjustScale(-1);
   const onScaleUp = (): void => adjustScale(1);
   const onResetGroup = (): void => {
@@ -321,7 +399,9 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
   doc.addEventListener('pointermove', onPointerMove);
   doc.addEventListener('pointerup', onPointerEnd);
   doc.addEventListener('pointercancel', onPointerEnd);
-  globalThis.addEventListener('resize', refreshSelection);
+  globalThis.addEventListener?.('resize', refreshSelection);
+  globalThis.addEventListener?.('orientationchange', refreshSelection);
+  nextGroupBtn.addEventListener('click', onNextGroup);
   scaleDownBtn.addEventListener('click', onScaleDown);
   scaleUpBtn.addEventListener('click', onScaleUp);
   resetGroupBtn.addEventListener('click', onResetGroup);
@@ -329,7 +409,15 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
   cancelBtn.addEventListener('click', onCancel);
   doneBtn.addEventListener('click', onDone);
 
-  const unsubModel = model.subscribe(() => {
+  let lastOrientation = model.getSnapshot().design.orientation;
+  const unsubModel = model.subscribe((snap) => {
+    if (snap.design.orientation !== lastOrientation) {
+      lastOrientation = snap.design.orientation;
+      if (drag) {
+        drag = null;
+        model.setDraggingGroup(null);
+      }
+    }
     refreshSelection();
   });
 
@@ -349,7 +437,9 @@ export function mountVgpDesignMode(opts: VgpDesignOptions): VgpDesignHandle {
       doc.removeEventListener('pointermove', onPointerMove);
       doc.removeEventListener('pointerup', onPointerEnd);
       doc.removeEventListener('pointercancel', onPointerEnd);
-      globalThis.removeEventListener('resize', refreshSelection);
+      globalThis.removeEventListener?.('resize', refreshSelection);
+      globalThis.removeEventListener?.('orientationchange', refreshSelection);
+      nextGroupBtn.removeEventListener('click', onNextGroup);
       scaleDownBtn.removeEventListener('click', onScaleDown);
       scaleUpBtn.removeEventListener('click', onScaleUp);
       resetGroupBtn.removeEventListener('click', onResetGroup);
