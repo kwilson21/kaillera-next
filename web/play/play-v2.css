@@ -573,12 +573,19 @@
   #more-dropdown #invite-submenu,
   #more-dropdown #v2-audio-controls,
   #more-dropdown #v2-toolbar-customize-touch,
+  #more-dropdown .kn-cselect,
   #more-dropdown #v2-vgp-visibility,
   #more-dropdown #toolbar-diagnostic-images,
   #more-dropdown #toolbar-training-consent,
   #more-dropdown #toolbar-export-krec,
   #more-dropdown #toolbar-leave {
     grid-column: 1 / -1;
+  }
+
+  #more-dropdown .kn-cselect-trigger {
+    padding: 5px 10px;
+    min-height: 34px;
+    font-size: 12px;
   }
 
   #more-dropdown #invite-submenu:not([hidden]) {
@@ -636,6 +643,25 @@
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
+}
+
+.v2-lobby-group > .kn-res-setting {
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: 8px 0 0;
+  margin: 0;
+}
+
+.v2-lobby-group .capture-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v2-lobby-group #leave-btn {
+  margin-top: 2px;
 }
 
 .v2-match-count {
@@ -707,4 +733,379 @@
 .kn-match-export-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* Concept A: Tabbed Dock lobby card */
+.overlay-card {
+  max-width: 500px;
+}
+
+.kn-roster-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kn-roster-card .name-section {
+  gap: 8px;
+}
+
+.kn-roster-card .name-input {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.kn-roster-card #player-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.kn-roster-card .player-slot {
+  margin-bottom: 0;
+  padding: 5px 8px;
+  font-size: 13px;
+  min-width: 0;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.kn-roster-card .player-slot:not(.occupied) {
+  padding: 3px 8px;
+}
+
+.kn-roster-card .player-slot .slot-num {
+  margin-right: 0;
+  flex-shrink: 0;
+}
+
+.kn-roster-card .player-slot .name {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.kn-roster-card .player-slot .rom-status {
+  flex-shrink: 0;
+}
+
+.kn-roster-card .player-slot .gamepad,
+.kn-roster-card .player-slot .device {
+  margin-left: 0;
+  flex-shrink: 0;
+}
+
+.kn-rom-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kn-rom-card.kn-rom-collapsed {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.kn-rom-card.kn-rom-collapsed > :not(#rom-library):not(.kn-rom-toggle-btn) {
+  grid-column: 1 / -1;
+}
+
+.kn-rom-card.kn-rom-collapsed #rom-drop {
+  display: none;
+}
+
+.kn-rom-card.kn-rom-collapsed .rom-library-header,
+.kn-rom-card.kn-rom-collapsed .rom-library-item:not(.active),
+.kn-rom-card.kn-rom-collapsed .rom-delete {
+  display: none;
+}
+
+.kn-rom-card.kn-rom-collapsed .rom-library {
+  grid-column: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+
+.kn-rom-toggle-btn {
+  align-self: flex-end;
+  min-height: 32px !important;
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+}
+
+.kn-rom-card.kn-rom-collapsed .kn-rom-toggle-btn {
+  grid-column: 2;
+  align-self: center;
+}
+
+.kn-lobby-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.kn-lobby-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px !important;
+  padding: 5px 8px !important;
+  font-size: 12px !important;
+  font-weight: 600;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.kn-lobby-tab:hover {
+  color: var(--text);
+  background: rgb(255 255 255 / 4%);
+}
+
+.kn-lobby-tab.is-active {
+  background: #22304a;
+  border-color: #35496e;
+  color: #f0f4fa;
+}
+
+.kn-lobby-panel {
+  margin-bottom: 8px;
+}
+
+.kn-settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kn-settings-block + .kn-settings-block {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.kn-settings-block > .kn-res-setting {
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: 8px 0 0;
+  margin: 0;
+}
+
+.kn-lobby-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.kn-lobby-actions #start-btn {
+  flex: 3 1 0;
+  width: auto;
+  margin-top: 0;
+}
+
+.kn-lobby-actions #leave-btn {
+  flex: 1 1 0;
+  width: auto;
+  margin-top: 0;
+}
+
+/* Style 1: Custom Popover Dropdown */
+.kn-cselect {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.kn-cselect.kn-cselect-compact {
+  flex: 0 0 auto;
+  min-width: 68px;
+}
+
+.kn-cselect.is-open {
+  z-index: 60;
+}
+
+.kn-cselect-native,
+#more-dropdown #v2-vgp-visibility.kn-cselect-native {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 2px !important;
+  height: 2px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  opacity: 0.001 !important;
+  z-index: 3;
+  overflow: hidden;
+}
+
+.kn-cselect-trigger {
+  width: 100%;
+  min-height: 36px !important;
+  padding: 6px 10px !important;
+  border-radius: 8px !important;
+  border: 1px solid #32405c !important;
+  background-color: #151c2c !important;
+  color: #f0f2f8 !important;
+  -webkit-text-fill-color: #f0f2f8;
+  font-size: 13px !important;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.kn-cselect-trigger:hover:not(:disabled) {
+  border-color: #4c6391 !important;
+  background-color: #192236 !important;
+}
+
+.kn-cselect-trigger:focus-visible,
+.kn-cselect.is-open .kn-cselect-trigger {
+  outline: none;
+  border-color: #5da9ff !important;
+  box-shadow: 0 0 0 2px rgb(93 169 255 / 22%);
+}
+
+.kn-cselect-trigger:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.kn-cselect-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kn-cselect-chevron {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: #93a1b8;
+  transition: transform 140ms ease;
+}
+
+.kn-cselect.is-open .kn-cselect-chevron {
+  transform: rotate(180deg);
+}
+
+.kn-cselect-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 5px);
+  min-width: 210px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid #33415e;
+  background: #141b2b;
+  box-shadow: 0 14px 36px rgb(0 0 0 / 60%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 70;
+}
+
+.kn-cselect.kn-cselect-compact .kn-cselect-popover {
+  min-width: 84px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.kn-cselect.kn-cselect-up .kn-cselect-popover {
+  top: auto;
+  bottom: calc(100% + 5px);
+}
+
+.kn-cselect-option {
+  width: 100%;
+  min-height: 0 !important;
+  padding: 7px 9px !important;
+  border-radius: 7px !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: #f0f4fa !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.kn-cselect-option:hover:not(:disabled) {
+  background: #1c2538 !important;
+}
+
+.kn-cselect-option.is-selected {
+  background: #21314d !important;
+}
+
+.kn-cselect-option-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.kn-cselect-option-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f0f4fa;
+}
+
+.kn-cselect-sub {
+  font-size: 11px;
+  line-height: 1.25;
+  color: #93a1b8;
+}
+
+.kn-cselect-check {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #7cc0ff;
+}
+
+.kn-cselect-check-icon {
+  width: 16px;
+  height: 16px;
+}
+
+#more-dropdown .kn-cselect-trigger {
+  min-height: 34px !important;
+  padding: 6px 10px !important;
+}
+
+#more-dropdown .kn-cselect-popover,
+#more-dropdown .kn-cselect.kn-cselect-up .kn-cselect-popover {
+  position: static;
+  margin-top: 4px;
+  min-width: 0;
 }

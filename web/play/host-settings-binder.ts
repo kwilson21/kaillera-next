@@ -100,12 +100,17 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
       if (view.showClassicHint && classicModeHint)
         modeSelect.setAttribute?.('aria-describedby', PLAY_IDS.classicModeHint);
       else modeSelect.removeAttribute?.('aria-describedby');
+      if (typeof Event === 'function') modeSelect.dispatchEvent?.(new Event('kn-select-sync'));
     }
-    if (optResync) optResync.value = settings.resync;
+    if (optResync) {
+      optResync.value = settings.resync;
+      if (typeof Event === 'function') optResync.dispatchEvent?.(new Event('kn-select-sync'));
+    }
     for (const [key, input] of toggles) if (input) input.checked = settings[key];
     if (delaySelect) {
       delaySelect.value = String(settings.delayFrames);
       delaySelect.disabled = view.delaySelectDisabled;
+      if (typeof Event === 'function') delaySelect.dispatchEvent?.(new Event('kn-select-sync'));
     }
     if (delayEffective) delayEffective.textContent = view.effectiveDelayText;
     if (optRomSharing && settings.mode === 'streaming') {

@@ -768,8 +768,41 @@ describe('M3 MatchKrecStore, MatchHistoryBinder, R1 & R4 UI contracts', () => {
     await firstExport;
   });
 
-  it('match history modules satisfy strict CSP and <= 500 LOC constraints', () => {
+  it('play-v2.html & play-v2.css satisfy Concept A tabbed lobby dock, Style 1 custom select, R1 menu, and strict CSP/LOC constraints', () => {
+    const html = readFileSync(resolve(ROOT, 'web/play/play-v2.html'), 'utf8');
+    const css = readFileSync(resolve(ROOT, 'web/play/play-v2.css'), 'utf8');
+
+    assert.equal((html.match(/class="overlay-card"/g) ?? []).length, 1);
+    const tabs = [...html.matchAll(/data-lobby-tab="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(tabs, ['play', 'matches', 'settings']);
+    const panels = [...html.matchAll(/data-lobby-panel="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(panels, ['play', 'matches', 'settings']);
+    const groupHeaders = [...html.matchAll(/<h3 class="[^"]*section-title[^"]*">([^<]+)<\/h3>/g)].map((m) => m[1]);
+    assert.deepEqual(groupHeaders, ['Match Setup', 'Matches &amp; Replays', 'Controls', 'Privacy &amp; Diagnostics']);
+    assert.match(html, /class="card-section v2-lobby-group kn-lobby-panel"/);
+    assert.ok(html.includes(`<div id="${PLAY_IDS.hostControls}" hidden>`));
+    assert.ok(html.includes(`<div id="${PLAY_IDS.inputPredictorSetting}" hidden>`));
+
+    assert.match(
+      css,
+      /\.kn-cselect-trigger\s*\{[^}]*color:\s*#f0f2f8 !important;[^}]*-webkit-text-fill-color:\s*#f0f2f8;/s,
+    );
+    assert.match(css, /\.kn-lobby-tabs\s*\{/);
+    assert.match(
+      css,
+      /#more-dropdown #v2-vgp-visibility\s*\{[^}]*color:\s*#f0f2f8 !important;[^}]*-webkit-text-fill-color:\s*#f0f2f8;/s,
+    );
+    assert.match(
+      css,
+      /@media \(pointer: coarse\), \(max-width: 720px\)[\s\S]*#more-dropdown:not\(\.hidden\):not\(\[hidden\]\)/,
+    );
+    assert.match(css, /white-space:\s*normal;\s*min-width:\s*0;\s*overflow-wrap:\s*anywhere;/);
+  });
+
+  it('match history and lobby UI modules satisfy strict CSP and <= 500 LOC constraints', () => {
     for (const rel of [
+      'web/play/custom-select.ts',
+      'web/play/lobby-tabs-binder.ts',
       'web/play/match-krec-store.ts',
       'web/play/match-history-binder.ts',
       'web/play/krec-runtime.ts',

@@ -52,5 +52,5 @@ export function formatEffectiveDelayText(
   mode: string,
 ): string {
   if (mode === 'streaming') return '';
-  return delayAuto ? `Auto (${autoDelayFrames}f)` : `Fixed (${fixedDelayFrames}f)`;
+  return delayAuto ? `Auto (${autoDelayFrames})` : `Fixed (${fixedDelayFrames})`;
 }

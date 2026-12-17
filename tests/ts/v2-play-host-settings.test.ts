@@ -92,7 +92,7 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
     showClassicHint: false,
     showRollbackOptions: true,
     showDelayPicker: true,
-    effectiveDelayText: 'Auto (2f)',
+    effectiveDelayText: 'Auto (2)',
   });
   assert.deepEqual(
     deriveHostControlsView({ ...DEFAULT_HOST_SETTINGS, mode: 'classic', delayAuto: false, delayFrames: 6 }),
@@ -101,7 +101,7 @@ test('host-settings model validates defaults, clamps 1..12 delays, handles stora
       showClassicHint: true,
       showRollbackOptions: false,
       showDelayPicker: true,
-      effectiveDelayText: 'Fixed (6f)',
+      effectiveDelayText: 'Fixed (6)',
     },
   );
   assert.deepEqual(deriveHostControlsView({ ...DEFAULT_HOST_SETTINGS, mode: 'streaming' }), {
@@ -159,7 +159,7 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
       ['classic', true, 'manual', '6', false],
     );
     assert.deepEqual(vis(), [false, true, false]);
-    assert.equal(delayEffective.textContent, 'Fixed (6f)');
+    assert.equal(delayEffective.textContent, 'Fixed (6)');
     assert.equal(modeSelect.attrs.get('aria-describedby'), PLAY_IDS.classicModeHint);
 
     modeSelect.value = 'streaming';
@@ -174,7 +174,7 @@ test('bindHostSettingsDom syncs storage, setShown visibility, SET_MODE dispatch,
     optEarlyVideo.checked = true;
     optEarlyVideo.emitChange();
     assert.deepEqual(vis(), [true, false, false]);
-    assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (2f)']);
+    assert.deepEqual([delaySelect.disabled, delayEffective.textContent], [true, 'Auto (2)']);
     assert.deepEqual([loadHostSettings(storage).mode, loadHostSettings(storage).earlyVideo], ['rollback', true]);
 
     shellState = { ...shellState, role: 'guest' };

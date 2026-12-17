@@ -310,8 +310,11 @@ export function mountSlice7Binders(opts: Slice7BindersOptions): Slice7BindersHan
   const rawVgpSel = doc.getElementById(PLAY_IDS.vgpVisibilitySelect);
   // SAFETY: `#v2-vgp-visibility` is a `<select>` element with string `.value` when present in DOM.
   const vgpSel = rawVgpSel && 'value' in rawVgpSel ? (rawVgpSel as HTMLSelectElement) : null;
-  const syncVgpSel = (m?: 'auto' | 'show' | 'hide') =>
-    void (vgpSel && opts.vgp && (vgpSel.value = m ?? opts.vgp.getVisibilityMode()));
+  const syncVgpSel = (m?: 'auto' | 'show' | 'hide'): void => {
+    if (!vgpSel || !opts.vgp) return;
+    vgpSel.value = m ?? opts.vgp.getVisibilityMode();
+    if (typeof Event === 'function') vgpSel.dispatchEvent?.(new Event('kn-select-sync'));
+  };
   const panelVgp = opts.vgp && {
     ...opts.vgp,
     setVisibilityMode: (m: 'auto' | 'show' | 'hide') => void [opts.vgp!.setVisibilityMode(m), syncVgpSel(m)],
