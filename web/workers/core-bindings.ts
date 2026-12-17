@@ -47,6 +47,7 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_rb_admission_install?(buf: number, size: number): number;
   _kn_host_rb_install_resync_snapshot(buf: number, size: number): number;
   _kn_host_set_early_video?(enabled: number): void;
+  _kn_host_get_early_video_frames?(): number;
   _kn_host_set_res_factor?: (factor: number) => void;
   _kn_set_controller_present_mask?: (mask: number) => void;
   _kn_host_cheat_reset?: () => number;
@@ -73,6 +74,7 @@ export interface LoadedCore {
   setNeuralEnabled?(enabled: boolean): void;
   loadNeuralWeights?(modelB64: string): boolean;
   setEarlyVideo?(enabled: boolean): void;
+  getEarlyVideoFrames(): number;
   setControllerPresentMask?(mask: number): void;
   applySsb64OnlineCheats?(romSha256: string | null): boolean;
   readNativePause?(romSha256: string | null): NativePause | null;
@@ -104,6 +106,7 @@ async function bootCore(
   romBuffer: ArrayBuffer,
   holder: ModuleHolder,
   resFactor: number,
+  earlyVideo: boolean,
 ): Promise<WasmCoreModule> {
   const coreUrl = new URL('/core/kn_core_webgl2.mjs', globalThis.location.href).href;
   // SAFETY: `/core/kn_core_webgl2.mjs` is the same-origin Emscripten ES6 factory built by `core/build.sh --webgl2`.
@@ -118,6 +121,7 @@ async function bootCore(
   }
   const factor = Number.isFinite(resFactor) ? Math.max(1, Math.min(4, Math.trunc(resFactor))) : 1;
   core._kn_host_set_res_factor?.(factor);
+  core._kn_host_set_early_video?.(earlyVideo ? 1 : 0);
 
   const romBytes = new Uint8Array(romBuffer);
   const romPtr = core._malloc(romBytes.byteLength);
@@ -223,7 +227,12 @@ const withBuf = <T>(c: WasmCoreModule, n: number, fb: T, fn: (ptr: number) => T)
 };
 
 /** Creates the WebGL2 context on `canvas`, instantiates the core, loads the ROM and runs one boot frame. */
-export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer, resFactor = 1): Promise<LoadedCore> {
+export async function loadCore(
+  canvas: OffscreenCanvas,
+  romBuffer: ArrayBuffer,
+  resFactor = 1,
+  earlyVideo = false,
+): Promise<LoadedCore> {
   const gl = canvas.getContext('webgl2', {
     alpha: false,
     depth: true,
@@ -238,7 +247,7 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer, 
   const holder: ModuleHolder = { mod: null };
   let core: WasmCoreModule;
   try {
-    core = await bootCore(gl, romBuffer, holder, resFactor);
+    core = await bootCore(gl, romBuffer, holder, resFactor, earlyVideo);
   } catch (err) {
     // Do not leak a GL context / heap when boot fails half-way.
     bestEffort(() => holder.mod?._kn_host_deinit());
@@ -273,6 +282,11 @@ export async function loadCore(canvas: OffscreenCanvas, romBuffer: ArrayBuffer, 
     },
     setEarlyVideo(enabled) {
       core._kn_host_set_early_video?.(enabled ? 1 : 0);
+    },
+    getEarlyVideoFrames() {
+      return typeof core._kn_host_get_early_video_frames === 'function'
+        ? core._kn_host_get_early_video_frames() >>> 0
+        : 0;
     },
     setControllerPresentMask(mask) {
       core._kn_set_controller_present_mask?.(mask & 0x0f);

@@ -1,56 +1,18 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import { AttemptMaskRegistry, planEngineBoot } from './attempt-plan.ts';
-import type { CoreBootParams } from './core-host.ts';
+import {
+  buildEngineBootConfig,
+  isSessionHostOrOwner,
+  type EngineBootInfo,
+  type EngineHostPort,
+  type EngineSessionOptions,
+  type PendingRestore,
+} from './engine-boot-options.ts';
 import { FutureInputBuffer, type BufferedRemoteInput } from './future-input-buffer.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 
-/** The subset of `CoreHost` the session drives (lets tests substitute a recording fake). */
-export interface EngineHostPort {
-  boot(params: CoreBootParams): Promise<void>;
-  stop(): Promise<void>;
-  postRemoteInput(slot: number, frame: number, input: N64Input): void;
-  postStreamingInput?(slot: number, input: N64Input): void;
-  postRemoteAck(slot: number, ackFrame: number): void;
-  postSealSlot?(departedSlot: number, sealFrame: number): void;
-  postDisconnectedSlots?(mask: number): void;
-  postGapAsk?(fromSlot: number, targetSlot: number, fromFrame: number, toFrame: number): void;
-  exportCheckpointSnapshot?(timeoutMs?: number): Promise<{ frame: number; snapshotBytes: Uint8Array | null }>;
-  installResyncSnapshot?(targetFrame: number, bytes: Uint8Array, ms?: number): Promise<boolean>;
-  resume?(): void;
-  isRunning?(): boolean;
-}
-
-export interface EngineSessionOptions {
-  readonly host: EngineHostPort;
-  readonly inputSab: SharedArrayBuffer;
-  readonly audioSab: SharedArrayBuffer;
-  readonly soloRequested: boolean;
-  readonly getLocalSlot: () => number | null;
-  readonly getResFactor?: ((streamingHost: boolean) => 1 | 2 | 3 | 4) | undefined;
-  readonly getNeuralConfig?: () => { readonly enabled: boolean; readonly modelB64: string | null };
-  /** Resolves the AudioContext sample rate; may reject (video/emulation continue at 48 kHz). */
-  readonly ensureAudioStarted: () => Promise<number>;
-  readonly onSpectating: (attemptId: number) => void;
-  readonly onStreamingGuest?: ((attemptId: number, localSlot: number, hostSlot: number) => void) | undefined;
-  /** Human-readable reason; the engine did not start (or could not be stopped). */
-  readonly onBootFailed: (message: string) => void;
-  /** The room left `playing` and the engine of a netplay attempt was stopped. */
-  readonly onTornDown: () => void;
-  readonly deferRestoreUntilReady?: boolean | undefined;
-  readonly pushHostSnapshot?: ((frame: number, snapshotBytes: Uint8Array) => Promise<boolean>) | undefined;
-}
-
-export interface EngineBootInfo {
-  readonly rom: LoadedRomRecord;
-  readonly attemptId: number;
-  readonly mode: CoreBootParams['mode'];
-  readonly delayFrames: number;
-  readonly activeSlotMask: number;
-  readonly streamingHost?: boolean;
-}
-
-type PendingRestore = { readonly frame: number; readonly snapshotBytes: Uint8Array; readonly romSha256: string | null };
+export type { EngineBootInfo, EngineHostPort, EngineSessionOptions };
 
 const MAX_PENDING_REMOTE_INPUTS = 8192;
 const FALLBACK_SAMPLE_RATE = 48000;
@@ -83,6 +45,7 @@ export class EngineSession {
   private lastDisconnectedMask = -1;
   private coreReady = false;
   private pendingRestoreSnapshot: PendingRestore | null = null;
+  private pendingEarlyVideo: boolean | null = null;
 
   constructor(opts: EngineSessionOptions) {
     this.opts = opts;
@@ -188,6 +151,12 @@ export class EngineSession {
     this.opts.host.postGapAsk?.(fromSlot, targetSlot, fromFrame, toFrame);
   }
 
+  setEarlyVideo(enabled: boolean): void {
+    if (this.disposed) return;
+    if (this.bootInFlight) this.pendingEarlyVideo = enabled;
+    this.opts.host.setEarlyVideo?.(enabled);
+  }
+
   /** Drops buffered pre-resync remote inputs on paused resync completion. */
   clearRemoteInputs(): void {
     this.pending = [];
@@ -229,15 +198,7 @@ export class EngineSession {
       this.abortedAttemptId = Math.max(this.abortedAttemptId ?? 0, aborted);
     }
     this.bootSeq += 1;
-    this.coreReady = false;
-    this.pendingRestoreSnapshot = null;
-    this.engineAttemptId = null;
-    this.bootInfo = null;
-    this.bootInFlight = false;
-    this.pending = [];
-    this.pendingStreaming.clear();
-    this.sealedSeatsSent.clear();
-    this.lastDisconnectedMask = -1;
+    this.resetBootState(true, true);
     if (this.teardownPromise) await this.teardownPromise.catch(() => {});
     await this.opts.host.stop();
   }
@@ -246,27 +207,15 @@ export class EngineSession {
   retryBoot(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.abortedAttemptId = null;
-    this.coreReady = false;
-    this.engineAttemptId = null;
-    this.bootInfo = null;
-    this.bootInFlight = false;
-    this.pending = [];
-    this.pendingStreaming.clear();
+    this.resetBootState(false, false);
     return this.guarded(this.boot());
   }
 
   dispose(): void {
     this.disposed = true;
     this.bootSeq += 1;
-    this.coreReady = false;
-    this.pendingRestoreSnapshot = null;
-    this.engineAttemptId = null;
-    this.bootInFlight = false;
-    this.pending = [];
-    this.pendingStreaming.clear();
+    this.resetBootState(true, true);
     this.future.clear();
-    this.sealedSeatsSent.clear();
-    this.lastDisconnectedMask = -1;
     void this.opts.host.stop().catch(() => {
       // Teardown during page unload is best-effort.
     });
@@ -322,6 +271,7 @@ export class EngineSession {
     }
     const seq = ++this.bootSeq;
     this.coreReady = false;
+    this.pendingEarlyVideo = null;
     if (plan.kind !== 'boot' || (this.engineAttemptId !== null && plan.attemptId !== this.engineAttemptId)) {
       this.pendingRestoreSnapshot = null;
     }
@@ -354,36 +304,14 @@ export class EngineSession {
       // Keep video/emulation running even if the browser blocks the AudioContext before a gesture.
     }
     if (seq !== this.bootSeq || !rom) return;
-    const romBuffer = new ArrayBuffer(rom.bytes.byteLength);
-    new Uint8Array(romBuffer).set(rom.bytes);
-    const neural = this.opts.getNeuralConfig?.();
-    const baseCore: CoreBootParams = {
-      inputSab: this.opts.inputSab,
-      audioSab: this.opts.audioSab,
-      audioSampleRate,
-      romBuffer,
-      romSha256: rom.sha256,
-      attemptId: plan.attemptId,
-      localSlot: plan.localSlot,
-      activeSlotMask: plan.activeSlotMask,
-      delayFrames: plan.delayFrames,
-      mode: plan.mode,
-      resFactor: this.opts.getResFactor?.(Boolean(plan.streamingHost)) ?? 1,
-    };
-    const baseParams: CoreBootParams = plan.streamingHost ? { ...baseCore, streamingHost: true } : baseCore;
-    const params: CoreBootParams = neural
-      ? neural.modelB64
-        ? { ...baseParams, neuralEnabled: neural.enabled, neuralModelB64: neural.modelB64 }
-        : { ...baseParams, neuralEnabled: neural.enabled }
-      : baseParams;
-    const baseInfo: EngineBootInfo = {
+    const { params, bootInfo } = buildEngineBootConfig({
+      opts: this.opts,
+      plan,
       rom,
-      attemptId: plan.attemptId,
-      mode: plan.mode,
-      delayFrames: plan.delayFrames,
-      activeSlotMask: plan.activeSlotMask,
-    };
-    this.bootInfo = plan.streamingHost ? { ...baseInfo, streamingHost: true } : baseInfo;
+      view,
+      audioSampleRate,
+    });
+    this.bootInfo = bootInfo;
     try {
       await this.opts.host.boot(params);
     } catch (err) {
@@ -391,12 +319,18 @@ export class EngineSession {
         // Keep engineAttemptId so the same attempt is not retried on every RoomView; reloading the ROM retries.
         this.bootInFlight = false;
         this.pending = [];
+        this.pendingEarlyVideo = null;
         this.opts.onBootFailed(err instanceof Error ? err.message : String(err));
       }
       return;
     }
     if (seq !== this.bootSeq) return;
     this.bootInFlight = false;
+    if (this.pendingEarlyVideo !== null) {
+      const latestEarlyVideo = this.pendingEarlyVideo;
+      this.pendingEarlyVideo = null;
+      this.opts.host.setEarlyVideo?.(latestEarlyVideo);
+    }
     const queued = this.pending;
     this.pending = [];
     for (const q of queued) this.opts.host.postRemoteInput(q.slot, q.frame, q.input);
@@ -419,10 +353,7 @@ export class EngineSession {
   }
 
   private isHostOrOwner(): boolean {
-    const [view, slot] = [this.latestView, this.opts.getLocalSlot()];
-    if (!view || view.state !== 'playing' || slot === null) return false;
-    const localPid = view.seats.find((s) => s.slot === slot)?.pid ?? null;
-    return slot === view.matchHostSlot || (localPid !== null && localPid === view.roomOwnerId);
+    return isSessionHostOrOwner(this.latestView, this.opts.getLocalSlot(), false);
   }
 
   private async applyRestoreSnapshot(snap: PendingRestore): Promise<boolean> {
@@ -470,18 +401,25 @@ export class EngineSession {
     this.opts.host.postDisconnectedSlots?.(mask);
   }
 
-  private teardown(): Promise<void> {
-    if (this.teardownPromise) return this.teardownPromise;
-    const seq = ++this.bootSeq;
+  private resetBootState(clearRestore: boolean, clearSeats: boolean): void {
     this.coreReady = false;
-    this.pendingRestoreSnapshot = null;
+    if (clearRestore) this.pendingRestoreSnapshot = null;
+    this.pendingEarlyVideo = null;
     this.engineAttemptId = null;
     this.bootInfo = null;
     this.bootInFlight = false;
     this.pending = [];
     this.pendingStreaming.clear();
-    this.sealedSeatsSent.clear();
-    this.lastDisconnectedMask = -1;
+    if (clearSeats) {
+      this.sealedSeatsSent.clear();
+      this.lastDisconnectedMask = -1;
+    }
+  }
+
+  private teardown(): Promise<void> {
+    if (this.teardownPromise) return this.teardownPromise;
+    const seq = ++this.bootSeq;
+    this.resetBootState(true, true);
     let run: Promise<void> | null = null;
     run = (async () => {
       try {

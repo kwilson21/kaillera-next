@@ -32,6 +32,7 @@ export type WasmWorkerBootMessage = {
   readonly mode: AttemptMode;
   readonly streamingHost?: boolean;
   readonly resFactor?: 1 | 2 | 3 | 4;
+  readonly earlyVideo?: boolean;
   readonly neuralEnabled?: boolean;
   readonly neuralModelB64?: string;
 };
@@ -60,6 +61,11 @@ export type WasmWorkerInMessage =
       readonly targetSlot: number;
       readonly fromFrame: number;
       readonly toFrame: number;
+    }
+  | {
+      readonly kind: 'set-early-video';
+      readonly generation: number;
+      readonly enabled: boolean;
     }
   | {
       readonly kind: 'set-neural-enabled';

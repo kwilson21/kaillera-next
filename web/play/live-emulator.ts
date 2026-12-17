@@ -11,6 +11,7 @@ import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.t
 import { bindLiveInputControls } from './controls.ts';
 import { CoreHost } from './core-host.ts';
 import { queryLiveEmulatorDom } from './dom-bindings.ts';
+import { bindLiveEarlyVideoSetting, isRoomHostSlot } from './engine-boot-options.ts';
 import { EngineSession } from './engine-session.ts';
 import { hostModeToGameMode } from './host-settings.ts';
 import type { LiveEmulatorHandle, LiveEmulatorOptions } from './live-emulator-types.ts';
@@ -27,11 +28,7 @@ export type { LiveEmulatorHandle, LiveEmulatorOptions, LiveEmulatorStats } from 
 
 const CORE_WORKER_URL = '/workers/v2-core-worker.js';
 const slotLabels = (slots: readonly number[]): string => slots.map((s) => `P${s + 1}`).join(', ');
-const isRoomHost = (view: RoomView | null, localSlot: number | null): boolean => {
-  if (!view || localSlot === null) return false;
-  const localPid = view.seats.find((s) => s.slot === localSlot)?.pid ?? null;
-  return (localPid !== null && localPid === view.roomOwnerId) || localSlot === view.matchHostSlot;
-};
+const isRoomHost = isRoomHostSlot;
 
 /** Connects stage `<canvas>`, ROM loader/library, controls, generation-tagged WebGL2 Worker, and SFU transport. */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
@@ -196,6 +193,16 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
+  let [disposed, detach]: [boolean, Array<() => void>] = [false, []];
+  const listen = (t: EventTarget, type: string, fn: (ev: Event) => void): void =>
+    void [t.addEventListener(type, fn), detach.push(() => t.removeEventListener(type, fn))];
+  const getEarlyVideo = bindLiveEarlyVideoSetting(
+    doc,
+    opts.storage,
+    listen,
+    () => resolveLibraryRole().isHost,
+    (v) => session.setEarlyVideo(v),
+  );
   const resControl = mountDesktopResolutionControl({ doc, storage: opts.storage, anchor: predictorSetting });
   const session = new EngineSession({
     host,
@@ -204,6 +211,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     soloRequested,
     getLocalSlot: () => controller.getLocalSlot(),
     getResFactor: resControl.getEffectiveFactor,
+    getEarlyVideo,
     getNeuralConfig: () => ({ enabled: neuralEnabled, modelB64: neuralModelB64 }),
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
     deferRestoreUntilReady: true,
@@ -253,9 +261,6 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       ],
   });
 
-  let [disposed, detach]: [boolean, Array<() => void>] = [false, []];
-  const listen = (t: EventTarget, type: string, fn: (ev: Event) => void): void =>
-    void [t.addEventListener(type, fn), detach.push(() => t.removeEventListener(type, fn))];
   const hasSab = typeof SharedArrayBuffer !== 'undefined' && inputSab instanceof SharedArrayBuffer;
   const sabReader = hasSab ? new InputSabReader(inputSab) : null;
   const controls = bindLiveInputControls(inputSab, doc, {

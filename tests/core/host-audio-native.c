@@ -443,6 +443,19 @@ static void test_early_video_variable_update(void) {
   var.value = NULL;
   CHECK(g_env_cb(15u, &var) && var.value != NULL && strcmp(var.value, "False") == 0,
         "EarlyVideoPresentation must read False after runtime toggle");
+
+  /* kn_host_deinit() must reset kn_host_early_video back to false across sequential core lifetimes. */
+  kn_host_set_early_video(1);
+  var.value = NULL;
+  CHECK(g_env_cb(15u, &var) && var.value != NULL && strcmp(var.value, "True") == 0,
+        "EarlyVideoPresentation must read True before deinit");
+  kn_host_deinit();
+  CHECK(kn_host_bootstrap_init() == 0, "kn_host_bootstrap_init after deinit failed");
+  dirty = true;
+  CHECK(g_env_cb(17u, &dirty) && !dirty, "deinit must clear variable update dirty flag");
+  var.value = NULL;
+  CHECK(g_env_cb(15u, &var) && var.value != NULL && strcmp(var.value, "False") == 0,
+        "kn_host_deinit must reset EarlyVideoPresentation back to False");
 }
 
 int main(void) {

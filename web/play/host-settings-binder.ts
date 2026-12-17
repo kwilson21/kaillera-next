@@ -6,6 +6,7 @@ import {
   isHostMode,
   isHostResyncMode,
   loadHostSettings,
+  resolveHostSettingsStorage,
   saveHostSettings,
   type HostMode,
   type HostSettings,
@@ -21,6 +22,7 @@ export interface HostSettingsBinderOptions {
   readonly shellBinder?: Pick<ShellBinder, 'dispatch' | 'getState'> | null | undefined;
   readonly getAutoDelayFrames?: (() => number) | undefined;
   readonly onChange?: ((settings: HostSettings, changed: Partial<HostSettings>) => void) | undefined;
+  readonly onEarlyVideoChange?: ((enabled: boolean) => void) | undefined;
   readonly onPasswordChange?: ((password: string | null) => void) | undefined;
 }
 
@@ -31,13 +33,6 @@ export interface HostSettingsBinderHandle {
   dispose(): void;
 }
 
-const readDefaultStorage = (): StorageLike | null => {
-  try {
-    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
-  } catch {
-    return null;
-  }
-};
 const asInput = (el: HTMLElement | null): HTMLInputElement | null =>
   typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement ? el : null;
 const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
@@ -45,8 +40,8 @@ const asSelect = (el: HTMLElement | null): HTMLSelectElement | null =>
 
 /** Binds host lobby match settings (`#mode-select`, `#opt-*`, `#delay-*`) to `host-settings.ts` and `setShown`. */
 export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettingsBinderHandle {
-  const { doc, shellBinder, onChange, onPasswordChange } = opts;
-  const storage = opts.storage === undefined ? readDefaultStorage() : opts.storage;
+  const { doc, shellBinder, onChange, onEarlyVideoChange, onPasswordChange } = opts;
+  const storage = resolveHostSettingsStorage(opts.storage);
   const byId = (id: (typeof PLAY_IDS)[keyof typeof PLAY_IDS]): HTMLElement | null => doc.getElementById(id);
   const modeSelect = asSelect(byId(PLAY_IDS.modeSelect));
   const optResync = asSelect(byId(PLAY_IDS.optResync));
@@ -127,6 +122,7 @@ export function bindHostSettingsDom(opts: HostSettingsBinderOptions): HostSettin
     if (dispatchMode) shellBinder?.dispatch({ type: 'SET_MODE', mode: settings.mode });
     applyControlsDom();
     syncVisibility();
+    if (patch.earlyVideo !== undefined) onEarlyVideoChange?.(settings.earlyVideo);
     onChange?.(settings, patch);
   };
 

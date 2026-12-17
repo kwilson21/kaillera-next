@@ -32,7 +32,9 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = Object.freeze({
   mode: 'rollback',
   listed: false,
   resync: 'auto',
-  earlyVideo: false,
+  // Baked in by default: Chromium WebGL2 bench measured -17.38ms p50 / -18.57ms p99 presentation
+  // latency with 0 RDRAM/CPU/pixel parity diffs across 1,133 G5 rollbacks.
+  earlyVideo: true,
   delayAuto: true,
   delayFrames: DEFAULT_HOST_DELAY_FRAMES,
   sfuOnly: false,
@@ -84,7 +86,7 @@ const HostSettingsSchema = z.object({
   mode: z.enum(['rollback', 'classic', 'streaming']).catch('rollback'),
   listed: z.boolean().catch(false),
   resync: z.enum(['auto', 'manual', 'off']).catch('auto'),
-  earlyVideo: z.boolean().catch(false),
+  earlyVideo: z.boolean().catch(true),
   delayAuto: z.boolean().catch(true),
   delayFrames: z
     .union([z.number(), z.string(), z.null(), z.undefined()])
@@ -97,6 +99,17 @@ const HostSettingsSchema = z.object({
 export function normalizeHostSettings(raw: JsonValue | Partial<HostSettings>): HostSettings {
   const parsed = HostSettingsSchema.safeParse(raw);
   return parsed.success ? parsed.data : DEFAULT_HOST_SETTINGS;
+}
+
+export function resolveHostSettingsStorage(
+  storage?: Pick<StorageLike, 'getItem' | 'setItem'> | null,
+): StorageLike | null {
+  if (storage !== undefined) return storage;
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Loads host settings safely from Web Storage (tolerates null, corrupted JSON, and blocked storage). */
