@@ -364,12 +364,17 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
     assert.equal(view.stickKnob.getAttribute('transform'), 'translate(0 0)');
 
-    // Same pointerId taking over stick reconciles previously held button cleanly.
+    // Same pointerId taking over stick reconciles previously held button cleanly, and vice versa.
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 265, 525));
     assert.equal(reader.consumeForward().buttons, N64_BTN_B);
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 80, 560, stickNode));
     assert.equal(reader.consumeForward().buttons, 0);
-    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 8, 80, 560));
+    env.emitDocEvent('pointermove', new FakePointerEvent('pointermove', 8, 130, 560));
+    assert.equal(reader.consumeForward().lx, N64_STICK_MAX);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 265, 525, aBtn0));
+    assert.deepEqual(reader.consumeForward(), { buttons: N64_BTN_B, lx: 0, ly: 0, cx: 0, cy: 0 });
+    env.emitDocEvent('pointerup', new FakePointerEvent('pointerup', 8, 265, 525));
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
 
     // Edge tap 5px outside Start registers via SLOP_PX nearest-button fallback; 12px outside misses.
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 90, 223, 754));
@@ -419,7 +424,8 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     const visibleZGroup = asFakeNode(view.getVisibleGroupElement('z'));
     assert.equal(visibleZGroup.classList.contains('vgp-z-landscape'), true);
 
-    // Fixed-center knob deflects immediately on off-center touchstart; native touch caches geometry across taps.
+    // Floating-center knob sits visually under off-center touchstart while emitting clean neutral (0, 0)
+    // so upper-zone touches followed by a downward pull never trigger an accidental jump (-ly).
     const aBtnNode = rootNode.findByClass('vgp-a')[0]!;
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 99, 325, 565, aBtnNode, 'touch'));
     assert.equal(reader.consumeForward().buttons, 0, 'touch PointerEvent ignored to prevent double-firing');
@@ -429,25 +435,29 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     aBtn0.getBoundingClientRect = () => ((touchAReads += 1), prevARectFn());
     rootNode.dispatchEvent(
       new FakeTouchEvent('touchstart', [
-        { identifier: 101, clientX: 100, clientY: 575, target: stickNode },
+        { identifier: 101, clientX: 80, clientY: 535, target: stickNode },
         { identifier: 102, clientX: 325, clientY: 565, target: aBtnNode },
       ]),
     );
     const knob = () => (view.stickKnob.getAttribute('transform') ?? '').slice(10, -1).split(' ').map(Number);
     const [downDx, downDy] = knob();
-    assert.ok(downDx! > 0 && downDy! > 0);
+    assert.equal(downDx, 0);
+    assert.ok(downDy! < 0, 'knob tracks floating contact origin visually');
     const touchDownFrame = reader.consumeForward();
     assert.equal(touchDownFrame.buttons, N64_BTN_A);
-    assert.ok(touchDownFrame.lx > 0 && touchDownFrame.ly > 0, 'off-center touchstart deflects stick immediately');
-    rootNode.dispatchEvent(new FakeTouchEvent('touchmove', [{ identifier: 101, clientX: 120, clientY: 575 }]));
-    assert.ok(knob()[0]! > downDx!);
+    assert.equal(touchDownFrame.lx, 0);
+    assert.equal(touchDownFrame.ly, 0, 'touchstart stays at neutral to avoid jump/walk misfire');
+    rootNode.dispatchEvent(new FakeTouchEvent('touchmove', [{ identifier: 101, clientX: 80, clientY: 575 }]));
+    const pullDownFrame = reader.consumeForward();
+    assert.ok(pullDownFrame.ly > 0, 'pulling down from upper touch emits +ly (down), never -ly jump');
+    assert.ok(knob()[1]! > downDy!);
     rootNode.dispatchEvent(
       new FakeTouchEvent('touchend', [
-        { identifier: 101, clientX: 120, clientY: 575 },
+        { identifier: 101, clientX: 80, clientY: 575 },
         { identifier: 102, clientX: 325, clientY: 565 },
       ]),
     );
-    // Second native touch tap reuses cached button geometry without forcing reflow; resize invalidates cache.
+    // Second native touch tap reuses cached button geometry without forcing reflow; scroll invalidates cache.
     rootNode.dispatchEvent(
       new FakeTouchEvent('touchstart', [{ identifier: 103, clientX: 325, clientY: 565, target: aBtnNode }]),
     );
@@ -459,14 +469,25 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     );
     assert.equal(touchAReads, 1, 'scroll invalidates button geometry cache');
     rootNode.dispatchEvent(new FakeTouchEvent('touchend', [{ identifier: 104, clientX: 325, clientY: 565 }]));
+    reader.consumeForward();
     aBtn0.getBoundingClientRect = prevARectFn;
 
-    // Near-miss tap within stick slop engages stick when no button is hit.
+    // Taps outside the stick ring (e.g. toward D-pad above it) must NOT engage stick or emit accidental input.
     rootNode.dispatchEvent(
-      new FakeTouchEvent('touchstart', [{ identifier: 105, clientX: 150, clientY: 560, target: rootNode }]),
+      new FakeTouchEvent('touchstart', [{ identifier: 105, clientX: 80, clientY: 490, target: rootNode }]),
     );
-    assert.equal(reader.consumeForward().lx, N64_STICK_MAX);
-    rootNode.dispatchEvent(new FakeTouchEvent('touchend', [{ identifier: 105, clientX: 150, clientY: 560 }]));
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    rootNode.dispatchEvent(new FakeTouchEvent('touchend', [{ identifier: 105, clientX: 80, clientY: 490 }]));
+
+    // Stick reads live bounding rect on touchstart so portrait flex shifts above VGP never stale stick center.
+    stickNode.rect = makeRect(20, 580, 120, 120);
+    rootNode.dispatchEvent(
+      new FakeTouchEvent('touchstart', [{ identifier: 106, clientX: 80, clientY: 620, target: stickNode }]),
+    );
+    rootNode.dispatchEvent(new FakeTouchEvent('touchmove', [{ identifier: 106, clientX: 80, clientY: 650 }]));
+    assert.ok(reader.consumeForward().ly > 0);
+    rootNode.dispatchEvent(new FakeTouchEvent('touchend', [{ identifier: 106, clientX: 80, clientY: 650 }]));
+    stickNode.rect = makeRect(20, 500, 120, 120);
 
     assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
     assert.equal(view.stickKnob.getAttribute('transform'), 'translate(0 0)');

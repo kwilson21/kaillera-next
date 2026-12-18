@@ -71,16 +71,11 @@ test('K4 VGP & controller settings mutants fail RED (#729, #731, stick deadzone,
     };
     assert.ok(run731(T2) && !run731(await mut(T2, 'virtual-gamepad/vgp-view.ts', "def, 'l'", 'def')));
     const z86 = { left: 10, top: 400, right: 96, bottom: 486, width: 86, height: 86 };
-    const m3 = await mut(T3, 'virtual-gamepad/vgp-stick.ts', 'minDim * STICK_TRAVEL_RATIO', 'STICK_RADIUS');
-    const m4 = await mut(
-      T3,
-      'virtual-gamepad/vgp-stick.ts',
-      'const ny = dy / clampedDist;',
-      'const ny = Math.abs(dy) < Math.abs(dx) * 0.4 ? 0 : dy / clampedDist;',
-    );
+    const m3 = await mut(T3, 'virtual-gamepad/vgp-stick.ts', 'Math.max(0, ', 'Number(');
+    const m4 = await mut(T3, 'virtual-gamepad/vgp-stick.ts', 'absDy < absDx * 0.4', 'false');
     const o = { x: 200, y: 300 };
-    assert.ok(T3.stickTravelRadius(z86) < T3.STICK_RADIUS && m3.stickTravelRadius(z86) === T3.STICK_RADIUS);
-    assert.ok(T3.stickReading(o, 250, 315).ly !== 0 && m4.stickReading(o, 250, 315).ly === 0);
+    assert.ok(T3.stickOrigin(z86, 5, 495).x >= 10 && m3.stickOrigin(z86, 5, 495).x < 10);
+    assert.ok(T3.stickReading(o, 250, 315).ly === 0 && m4.stickReading(o, 250, 315).ly !== 0);
     const [b, h] = [[{ pressed: true }], new Set([0])];
     const m5 = await mut(T4, 'controller-settings/logic.ts', 'baselineButtons?.has(i)', 'false');
     assert.ok(T4.capturedInput(0, b, [0], [0], h) === null && m5.capturedInput(0, b, [0], [0], h) !== null);

@@ -31,15 +31,14 @@ import {
 import {
   DEADZONE,
   DEFAULT_SENSITIVITY,
+  originOffset,
   pointInStickZone,
   STICK_RADIUS,
-  STICK_SLOP_PX,
   SVG_KNOB_AT_REST,
   SVG_STICK_CENTER,
   SVG_STICK_VIEWBOX_SIZE,
   stickOrigin,
   stickReading,
-  stickTravelRadius,
   svgKnobPosition,
   type Point,
 } from './vgp-stick.ts';
@@ -196,7 +195,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   let stickContactKey: string | null = null;
   let stickCenter: Point | null = null;
-  let activeStickRadius = STICK_RADIUS;
+  let stickOriginOffset: Point = { x: 0, y: 0 };
   let lastLx = 0;
   let lastLy = 0;
   let lastKnobDx = Number.NaN;
@@ -204,7 +203,6 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   const buttonContacts = new Map<string, ReadonlySet<number>>();
   let heldIndices = new Set<number>();
   let buttonGeomCache: CachedButton[] | null = null;
-  let stickZoneRect: VgpRect | null = null;
   let cachedDeadzone = DEADZONE;
   let cachedSensitivity = DEFAULT_SENSITIVITY;
 
@@ -237,12 +235,16 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     heldIndices = nextHeld;
   };
 
-  const clearTouches = (): void => {
+  const resetStickContact = (): void => {
     stickContactKey = null;
     stickCenter = null;
-    activeStickRadius = STICK_RADIUS;
+    stickOriginOffset = { x: 0, y: 0 };
     emitStick(0, 0);
     setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
+  };
+
+  const clearTouches = (): void => {
+    resetStickContact();
     if (buttonContacts.size > 0 || heldIndices.size > 0) {
       buttonContacts.clear();
       reconcileHeldButtons();
@@ -252,14 +254,6 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const invalidateGeomCache = (): void => {
     buttonGeomCache = null;
-    stickZoneRect = null;
-  };
-
-  const getStickZoneRect = (): VgpRect => {
-    if (stickZoneRect && !isHiddenRect(stickZoneRect)) return stickZoneRect;
-    const rect = stickZone.getBoundingClientRect();
-    if (!isHiddenRect(rect)) stickZoneRect = rect;
-    return rect;
   };
 
   const refreshButtonGeomCache = (): CachedButton[] => {
@@ -283,45 +277,43 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
   const updateStickFromContact = (clientX: number, clientY: number): void => {
     if (!stickCenter) return;
     const reading = stickReading(stickCenter, clientX, clientY, {
-      radius: activeStickRadius,
+      radius: STICK_RADIUS,
       deadzone: cachedDeadzone,
       sensitivity: cachedSensitivity,
     });
     emitStick(reading.lx, reading.ly);
-    const svgPos = svgKnobPosition(reading.knobX, reading.knobY, activeStickRadius);
+    const svgPos = svgKnobPosition(
+      stickOriginOffset.x + reading.knobX,
+      stickOriginOffset.y + reading.knobY,
+      STICK_RADIUS,
+    );
     setKnobTransform(svgPos.dx, svgPos.dy);
   };
 
   const isStickTarget = (target: EventTarget | null): boolean =>
     target === stickZone || target === stickSvg || target === stickRing || target === stickKnob;
 
-  const engageStick = (key: string, zoneBox: VgpRect, clientX: number, clientY: number): void => {
-    stickContactKey = key;
-    if (buttonContacts.delete(key)) reconcileHeldButtons();
-    stickCenter = stickOrigin(zoneBox, clientX, clientY);
-    activeStickRadius = stickTravelRadius(zoneBox);
-    updateStickFromContact(clientX, clientY);
-  };
-
   const handleContactStart = (key: string, clientX: number, clientY: number, target: EventTarget | null): void => {
-    const zoneBox = getStickZoneRect();
-    const wantsStick =
-      stickContactKey === null || stickContactKey === key
-        ? isStickTarget(target) || pointInStickZone(zoneBox, clientX, clientY)
-        : isStickTarget(target);
-    if (wantsStick) {
-      engageStick(key, zoneBox, clientX, clientY);
+    const startStick = (zoneBox: VgpRect): void => {
+      stickContactKey = key;
+      if (buttonContacts.delete(key)) reconcileHeldButtons();
+      stickCenter = stickOrigin(zoneBox, clientX, clientY);
+      stickOriginOffset = originOffset(zoneBox, stickCenter);
+      updateStickFromContact(clientX, clientY);
+    };
+    if (isStickTarget(target)) {
+      startStick(stickZone.getBoundingClientRect());
       return;
     }
     const hitIdx = findHitButtonIndex(cachedButtons(), clientX, clientY, SLOP_PX);
-    if (
-      hitIdx === undefined &&
-      stickContactKey === null &&
-      pointInStickZone(zoneBox, clientX, clientY, STICK_SLOP_PX)
-    ) {
-      engageStick(key, zoneBox, clientX, clientY);
-      return;
+    if (hitIdx === undefined && (stickContactKey === null || stickContactKey === key)) {
+      const zoneBox = stickZone.getBoundingClientRect();
+      if (pointInStickZone(zoneBox, clientX, clientY)) {
+        startStick(zoneBox);
+        return;
+      }
     }
+    if (key === stickContactKey) resetStickContact();
     buttonContacts.set(key, hitIdx !== undefined ? new Set([hitIdx]) : new Set());
     reconcileHeldButtons();
   };
@@ -344,11 +336,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const handleContactEnd = (key: string): boolean => {
     if (key === stickContactKey) {
-      stickContactKey = null;
-      stickCenter = null;
-      activeStickRadius = STICK_RADIUS;
-      emitStick(0, 0);
-      setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
+      resetStickContact();
       return true;
     }
     if (!buttonContacts.has(key)) return false;

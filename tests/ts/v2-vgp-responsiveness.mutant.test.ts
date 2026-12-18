@@ -146,34 +146,37 @@ function makeFakeViewEnv() {
   };
 }
 
-test('K4 VGP responsiveness mutants fail RED: cardinal cliff, unscaled portrait radius, touchstart reflow, C-latch lag, dialog scan', async () => {
-  // 1. Cardinal 0.4 dead-cone cliff mutant
-  const mCliff = await compileMutant<typeof StickMod>(
+test('K4 VGP responsiveness mutants fail RED: upper-zone jump, walk-lock curve, touchstart reflow, C-latch lag, dialog scan', async () => {
+  // 1. Floating-origin upper-zone jump mutant (fixed center emits negative -ly jump on upper-half touch)
+  const mFixedOrigin = await compileMutant<typeof StickMod>(
     'web/ui/virtual-gamepad/vgp-stick.ts',
-    'const ny = dy / clampedDist;',
-    'const ny = Math.abs(dy) < Math.abs(dx) * 0.4 ? 0 : dy / clampedDist;',
+    'x: Math.max(zone.left + marginX, Math.min(zone.right - marginX, touchX)),',
+    'x: zone.left + zone.width / 2,',
   );
-  const origin = { x: 200, y: 300 };
-  assert.ok(StickMod.stickReading(origin, 250, 315).ly > 0);
-  assert.equal(mCliff.stickReading(origin, 250, 315).ly, 0);
-
-  // 2. Portrait unscaled travel radius mutant
-  const mRadius = await compileMutant<typeof StickMod>(
+  const mFixedOriginBoth = await compileMutant<typeof StickMod>(
     'web/ui/virtual-gamepad/vgp-stick.ts',
-    'return Math.max(MIN_STICK_RADIUS, Math.min(STICK_RADIUS, minDim * STICK_TRAVEL_RATIO));',
-    'return STICK_RADIUS;',
+    'y: Math.max(zone.top + marginY, Math.min(zone.bottom - marginY, touchY)),',
+    'y: zone.top + zone.height / 2,',
   );
   const portraitZone = { left: 10, top: 400, right: 96, bottom: 486, width: 86, height: 86 };
-  const pCenter = StickMod.stickOrigin(portraitZone);
-  const pRimX = pCenter.x + 34;
-  assert.equal(
-    StickMod.stickReading(pCenter, pRimX, pCenter.y, { radius: StickMod.stickTravelRadius(portraitZone) }).lx,
-    StickMod.N64_STICK_MAX,
+  const touchX = 53;
+  const touchY = 410; // Upper half of stick zone before pulling down
+  const realOrigin = StickMod.stickOrigin(portraitZone, touchX, touchY);
+  const mutOrigin = mFixedOriginBoth.stickOrigin(portraitZone, touchX, touchY);
+  assert.equal(StickMod.stickReading(realOrigin, touchX, touchY).ly, 0);
+  assert.ok(StickMod.stickReading(realOrigin, touchX, 455).ly > 0);
+  assert.ok(mFixedOriginBoth.stickReading(mutOrigin, touchX, touchY).ly < -35);
+  assert.equal(mFixedOrigin.stickOrigin(portraitZone, 20, 443).x, 53);
+
+  // 2. Linear response curve mutant (0.28 initial flick crosses into walk range vs EDGE_EXPONENT = 1.3 staying < 12)
+  const mLinearCurve = await compileMutant<typeof StickMod>(
+    'web/ui/virtual-gamepad/vgp-stick.ts',
+    'output = Math.min(1, Math.pow(remapped, EDGE_EXPONENT) * sensitivity);',
+    'output = Math.min(1, remapped * sensitivity);',
   );
-  assert.ok(
-    mRadius.stickReading(pCenter, pRimX, pCenter.y, { radius: mRadius.stickTravelRadius(portraitZone) }).lx <
-      StickMod.N64_STICK_MAX,
-  );
+  const origin = { x: 200, y: 300 };
+  assert.ok(StickMod.stickReading(origin, 214, 300).lx < 12);
+  assert.ok(mLinearCurve.stickReading(origin, 214, 300).lx >= 12);
 
   // 3. touchstart geometry cache invalidation mutant
   const checkTouchCache = (viewApi: typeof ViewMod): number => {
@@ -324,10 +327,15 @@ test('vgp-view publishes SAB inputs before DOM mutations and streaming-runtime i
     };
     const stickZone = asFakeNode(view.stickZone);
     stickZone.rect = { left: 20, top: 500, right: 140, bottom: 620, width: 120, height: 120 };
-    events.length = 0;
     view.root.dispatchEvent(
       Object.assign(new Event('touchstart', { bubbles: true, cancelable: true }), {
-        changedTouches: [{ identifier: 1, clientX: 120, clientY: 560, target: view.stickZone }],
+        changedTouches: [{ identifier: 1, clientX: 80, clientY: 560, target: view.stickZone }],
+      }),
+    );
+    events.length = 0;
+    view.root.dispatchEvent(
+      Object.assign(new Event('touchmove', { bubbles: true, cancelable: true }), {
+        changedTouches: [{ identifier: 1, clientX: 120, clientY: 560 }],
       }),
     );
     assert.deepEqual(events, ['sink-stick', 'dom-knob']);
@@ -514,7 +522,7 @@ test('vgp-view avoids empty-cache lock-in, invalidates on fullscreenchange, and 
     );
     reader.consumeForward();
 
-    // fullscreenchange invalidates buttonGeomCache & stickZoneRect so moved coords take effect immediately.
+    // fullscreenchange invalidates buttonGeomCache so moved coords take effect immediately.
     aBtn.rect = { left: 100, top: 200, right: 150, bottom: 250, width: 50, height: 50 };
     env.doc.dispatchEvent(new Event('fullscreenchange'));
     root.dispatchEvent(

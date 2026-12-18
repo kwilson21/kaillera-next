@@ -42,16 +42,14 @@ import {
 } from '../../web/ui/virtual-gamepad/vgp-buttons.ts';
 import {
   DEADZONE,
+  EDGE_EXPONENT,
   MAX_AXIS,
-  MIN_STICK_RADIUS,
   N64_STICK_MAX,
   originOffset,
   pointInStickZone,
   STICK_RADIUS,
-  STICK_SLOP_PX,
   stickOrigin,
   stickReading,
-  stickTravelRadius,
   SVG_KNOB_AT_REST,
   SVG_STICK_CENTER,
   svgKnobPosition,
@@ -131,7 +129,7 @@ test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob
   assert.equal(insideDz.ly, 0);
 
   const half = stickReading(origin, origin.x + 25, origin.y);
-  const expectedHalfOutput = (0.5 - DEADZONE) / (1 - DEADZONE);
+  const expectedHalfOutput = Math.pow((0.5 - DEADZONE) / (1 - DEADZONE), EDGE_EXPONENT);
   assert.equal(half.right, Math.round(expectedHalfOutput * MAX_AXIS));
   assert.equal(half.lx, Math.round(expectedHalfOutput * N64_STICK_MAX));
 
@@ -149,40 +147,35 @@ test('vgp-stick computes deadzone, N64 curve, clamp, v2 lx/ly axes, and SVG knob
   assert.ok(svgRight.cx > SVG_STICK_CENTER && svgRight.cx <= 94);
   assert.equal(svgRight.cy, SVG_STICK_CENTER);
 
+  // Floating-center clamping with 128px zone (margin = 14px) and 86px portrait zone (non-inverted margin = 0).
   const zone = makeRect(20, 500, 128, 128);
-  const fixedOrigin = stickOrigin(zone, 21, 501);
-  assert.deepEqual(fixedOrigin, { x: 84, y: 564 });
-  assert.deepEqual(originOffset(zone, fixedOrigin), { x: 0, y: 0 });
+  const clampedOrigin = stickOrigin(zone, 21, 501);
+  assert.deepEqual(clampedOrigin, { x: 34, y: 514 });
+  assert.deepEqual(originOffset(zone, clampedOrigin), { x: -50, y: -50 });
 
-  // Zone-proportional travel radius: portrait/scaled sticks hit full 83 inside the visual rim.
   const portraitZone = makeRect(10, 400, 86, 86);
-  const portraitRadius = stickTravelRadius(portraitZone);
-  assert.ok(portraitRadius >= MIN_STICK_RADIUS && portraitRadius < 35);
-  assert.equal(
-    stickReading(stickOrigin(portraitZone), 53 + portraitRadius, 443, { radius: portraitRadius }).lx,
-    N64_STICK_MAX,
-  );
-  assert.ok(stickTravelRadius(makeRect(0, 0, 64.5, 64.5)) >= MIN_STICK_RADIUS);
-  assert.equal(stickTravelRadius(makeRect(0, 0, 155, 155)), STICK_RADIUS);
-  assert.equal(pointInStickZone(portraitZone, 96 + STICK_SLOP_PX - 1, 443, STICK_SLOP_PX), true);
-  assert.equal(pointInStickZone(portraitZone, 96 + STICK_SLOP_PX + 2, 443, STICK_SLOP_PX), false);
+  const upperOrigin = stickOrigin(portraitZone, 53, 420);
+  assert.deepEqual(upperOrigin, { x: 53, y: 420 });
+  assert.equal(pointInStickZone(portraitZone, 53, 420), true);
+  assert.equal(pointInStickZone(portraitZone, 53, 398), false);
 
-  // Continuous 360-degree diagonals with zero cardinal dead-cone snapping or jumps.
-  const shallowX = stickReading(origin, origin.x + 50, origin.y + 15);
-  assert.ok(shallowX.lx > shallowX.ly && shallowX.ly > 0);
-  const shallowY = stickReading(origin, origin.x + 15, origin.y - 50);
-  assert.ok(shallowY.lx > 0 && shallowY.ly < 0);
-  const deg20 = stickReading(
-    origin,
-    origin.x + 50 * Math.cos((20 * Math.PI) / 180),
-    origin.y + 50 * Math.sin((20 * Math.PI) / 180),
-  );
-  const deg23 = stickReading(
-    origin,
-    origin.x + 50 * Math.cos((23 * Math.PI) / 180),
-    origin.y + 50 * Math.sin((23 * Math.PI) / 180),
-  );
-  assert.ok(deg20.ly > 0 && deg23.ly - deg20.ly <= 6);
+  // Regression 1: Touching the upper half of an 86x86 portrait stick zone starts at neutral (0, 0)
+  // and pulling down immediately emits +ly > 0 (never triggers -ly tap-jump).
+  const onTouchDown = stickReading(upperOrigin, 53, 420);
+  assert.equal(onTouchDown.lx, 0);
+  assert.equal(onTouchDown.ly, 0);
+  const pullDown = stickReading(upperOrigin, 53, 460);
+  assert.equal(pullDown.lx, 0);
+  assert.ok(pullDown.ly > 0);
+
+  // Regression 2: 0.4 cardinal assist + floating origin keep horizontal dashes at full lx with ly === 0
+  // even with slight vertical thumb arc, and keep small initial motion below walk until flick commits.
+  const dashWithUpwardDrift = stickReading(origin, origin.x + 50, origin.y - 15);
+  assert.equal(dashWithUpwardDrift.ly, 0);
+  assert.ok(dashWithUpwardDrift.lx >= 75);
+  assert.equal(stickReading(origin, origin.x + 15, origin.y - 50).lx, 0);
+  const microFlick = stickReading(origin, origin.x + 11, origin.y);
+  assert.ok(microFlick.lx < 10);
 });
 
 test('vgp-buttons and vgp-stick satisfy CSP, hygiene, and 500-LOC invariants', () => {
