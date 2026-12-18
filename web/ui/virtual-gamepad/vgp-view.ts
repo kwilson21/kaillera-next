@@ -235,12 +235,16 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
     heldIndices = nextHeld;
   };
 
-  const clearTouches = (): void => {
+  const resetStickContact = (): void => {
     stickContactKey = null;
     stickCenter = null;
     stickOriginOffset = { x: 0, y: 0 };
     emitStick(0, 0);
     setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
+  };
+
+  const clearTouches = (): void => {
+    resetStickContact();
     if (buttonContacts.size > 0 || heldIndices.size > 0) {
       buttonContacts.clear();
       reconcileHeldButtons();
@@ -309,6 +313,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
         return;
       }
     }
+    if (key === stickContactKey) resetStickContact();
     buttonContacts.set(key, hitIdx !== undefined ? new Set([hitIdx]) : new Set());
     reconcileHeldButtons();
   };
@@ -331,11 +336,7 @@ export function mountVgpView(opts: VgpViewOptions): VgpViewHandle {
 
   const handleContactEnd = (key: string): boolean => {
     if (key === stickContactKey) {
-      stickContactKey = null;
-      stickCenter = null;
-      stickOriginOffset = { x: 0, y: 0 };
-      emitStick(0, 0);
-      setKnobTransform(SVG_KNOB_AT_REST.dx, SVG_KNOB_AT_REST.dy);
+      resetStickContact();
       return true;
     }
     if (!buttonContacts.has(key)) return false;

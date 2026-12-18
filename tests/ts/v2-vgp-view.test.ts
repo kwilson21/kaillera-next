@@ -364,12 +364,17 @@ test('vgp-view handles multi-touch stick + buttons + opposing C-buttons + slide-
     assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
     assert.equal(view.stickKnob.getAttribute('transform'), 'translate(0 0)');
 
-    // Same pointerId taking over stick reconciles previously held button cleanly.
+    // Same pointerId taking over stick reconciles previously held button cleanly, and vice versa.
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 265, 525));
     assert.equal(reader.consumeForward().buttons, N64_BTN_B);
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 80, 560, stickNode));
     assert.equal(reader.consumeForward().buttons, 0);
-    rootNode.dispatchEvent(new FakePointerEvent('pointerup', 8, 80, 560));
+    env.emitDocEvent('pointermove', new FakePointerEvent('pointermove', 8, 130, 560));
+    assert.equal(reader.consumeForward().lx, N64_STICK_MAX);
+    rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 8, 265, 525, aBtn0));
+    assert.deepEqual(reader.consumeForward(), { buttons: N64_BTN_B, lx: 0, ly: 0, cx: 0, cy: 0 });
+    env.emitDocEvent('pointerup', new FakePointerEvent('pointerup', 8, 265, 525));
+    assert.deepEqual(reader.consumeForward(), { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
 
     // Edge tap 5px outside Start registers via SLOP_PX nearest-button fallback; 12px outside misses.
     rootNode.dispatchEvent(new FakePointerEvent('pointerdown', 90, 223, 754));

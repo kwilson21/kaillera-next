@@ -522,7 +522,7 @@ test('vgp-view avoids empty-cache lock-in, invalidates on fullscreenchange, and 
     );
     reader.consumeForward();
 
-    // fullscreenchange invalidates buttonGeomCache & stickZoneRect so moved coords take effect immediately.
+    // fullscreenchange invalidates buttonGeomCache so moved coords take effect immediately.
     aBtn.rect = { left: 100, top: 200, right: 150, bottom: 250, width: 50, height: 50 };
     env.doc.dispatchEvent(new Event('fullscreenchange'));
     root.dispatchEvent(
