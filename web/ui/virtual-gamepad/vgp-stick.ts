@@ -4,22 +4,16 @@
  */
 import type { VgpRect } from './vgp-buttons.ts';
 
-/** Full deflection travel radius in CSS pixels (ceiling for large/landscape zones). */
+/** Full deflection travel radius in CSS pixels. */
 export const STICK_RADIUS = 50;
-/** Minimum travel radius in CSS pixels for scaled/compact portrait zones. */
-export const MIN_STICK_RADIUS = 22;
-/** Travel radius fraction of the smaller stick-zone dimension (matches inner SVG ring). */
-export const STICK_TRAVEL_RATIO = 0.38;
-/** Hit-test slop around the stick ring in CSS pixels (never steals button hits). */
-export const STICK_SLOP_PX = 16;
-/** Legacy full-scale axis magnitude. */
+/** Legacy full-scale axis magnitude (for v1 operation-for-operation parity). */
 export const MAX_AXIS = 32767;
 /** Canonical v2 N64 stick axis range (`[-83, 83]`, matches `controls.ts` `STICK_RANGE`). */
 export const N64_STICK_MAX = 83;
-/** Default 8% inner deadzone for immediate micro-tilt responsiveness. */
-export const DEADZONE = 0.08;
-/** Linear response curve exponent at default sensitivity (`1.0`, matching physical gamepads). */
-export const EDGE_EXPONENT = 1.0;
+/** Default 12% mechanical deadzone. */
+export const DEADZONE = 0.12;
+/** N64-like non-linear response curve exponent. */
+export const EDGE_EXPONENT = 1.3;
 
 export const DEFAULT_SENSITIVITY = 1;
 export const MIN_SENSITIVITY = 0.5;
@@ -79,31 +73,26 @@ function round2(value: number): number {
 }
 
 /**
- * Fixed-center origin at the geometric center of `zone` so initial directional taps
- * deflect immediately on frame 0 with 1:1 visual-to-logical correspondence and full bezel clearance.
+ * Floating-center origin when a thumb lands inside `zone`: kept a margin in from the zone's edges
+ * (`zone.width / 2 - travelRadius`), preserving exact v1 edge behavior without jump/walk misfires on touchstart.
  */
-export function stickOrigin(zone: VgpRect, _touchX?: number, _touchY?: number, _travelRadius?: number): Point {
+export function stickOrigin(zone: VgpRect, touchX: number, touchY: number, travelRadius: number = STICK_RADIUS): Point {
+  const radius = Number.isFinite(travelRadius) && travelRadius > 0 ? travelRadius : STICK_RADIUS;
+  const marginX = Math.max(0, zone.width / 2 - radius);
+  const marginY = Math.max(0, zone.height / 2 - radius);
   return {
-    x: zone.left + zone.width / 2,
-    y: zone.top + zone.height / 2,
+    x: Math.max(zone.left + marginX, Math.min(zone.right - marginX, touchX)),
+    y: Math.max(zone.top + marginY, Math.min(zone.bottom - marginY, touchY)),
   };
 }
 
-/** Scales travel radius to the rendered `zone` size so portrait and scaled sticks reach full ±83 inside the rim. */
-export function stickTravelRadius(zone: VgpRect): number {
-  const minDim = Math.min(zone.width, zone.height);
-  if (!Number.isFinite(minDim) || minDim <= 0) return STICK_RADIUS;
-  return Math.max(MIN_STICK_RADIUS, Math.min(STICK_RADIUS, minDim * STICK_TRAVEL_RATIO));
-}
-
-/** Returns whether `(x, y)` lies inside `rect` expanded by `slop` CSS pixels. */
-export function pointInStickZone(rect: VgpRect, x: number, y: number, slop: number = 0): boolean {
+/** Returns whether `(x, y)` lies strictly inside the elliptical `rect` stick zone. */
+export function pointInStickZone(rect: VgpRect, x: number, y: number): boolean {
   if (rect.width <= 0 || rect.height <= 0) return false;
-  const pad = Number.isFinite(slop) && slop > 0 ? slop : 0;
-  const rx = rect.width / 2 + pad;
-  const ry = rect.height / 2 + pad;
-  const dx = x - (rect.left + rect.width / 2);
-  const dy = y - (rect.top + rect.height / 2);
+  const rx = rect.width / 2;
+  const ry = rect.height / 2;
+  const dx = x - (rect.left + rx);
+  const dy = y - (rect.top + ry);
   return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1;
 }
 
@@ -145,17 +134,20 @@ export function stickReading(
   let output = 0;
   if (mag > deadzone) {
     const remapped = (mag - deadzone) / (1 - deadzone);
-    const curved = EDGE_EXPONENT === 1 ? remapped : Math.pow(remapped, EDGE_EXPONENT);
-    output = Math.min(1, curved * sensitivity);
+    output = Math.min(1, Math.pow(remapped, EDGE_EXPONENT) * sensitivity);
   }
 
   if (clampedDist > 0.001) {
     const nx = dx / clampedDist;
     const ny = dy / clampedDist;
-    const ax = nx * output * MAX_AXIS;
-    const ay = ny * output * MAX_AXIS;
-    const lxRaw = Math.round(nx * output * N64_STICK_MAX);
-    const lyRaw = Math.round(ny * output * N64_STICK_MAX);
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+    const zeroY = absDx > absDy && absDy < absDx * 0.4;
+    const zeroX = absDy > absDx && absDx < absDy * 0.4;
+    const ax = zeroX ? 0 : nx * output * MAX_AXIS;
+    const ay = zeroY ? 0 : ny * output * MAX_AXIS;
+    const lxRaw = zeroX ? 0 : Math.round(nx * output * N64_STICK_MAX);
+    const lyRaw = zeroY ? 0 : Math.round(ny * output * N64_STICK_MAX);
     return {
       knobX: dx,
       knobY: dy,
