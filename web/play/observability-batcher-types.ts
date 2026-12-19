@@ -67,6 +67,7 @@ export interface SessionLogContext {
 export interface ObservabilityBatcherOptions {
   readonly roomId: string;
   readonly fetchImpl: typeof fetch;
+  readonly apiOrigin?: string | undefined;
   readonly getReconnectToken: () => string | null;
   readonly sendBeacon?: ((url: string, data: Blob) => boolean) | undefined;
   readonly flushIntervalMs?: number | undefined;

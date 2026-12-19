@@ -87,6 +87,7 @@ export interface SiteStatsExtras {
 }
 export interface SiteRouteDeps {
   readonly isProd?: boolean;
+  readonly trustedClientIpHeader?: string | undefined;
   readonly versionInfo?: VersionInfo;
   readonly statsProvider?: () => Promise<SiteStatsExtras | null> | SiteStatsExtras | null;
   readonly feedbackSink?: (submission: FeedbackSubmission) => Promise<void> | void;
@@ -257,7 +258,10 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
   app.get('/api/rom-hashes', (c) => c.json(romHashes, 200, { 'Cache-Control': 'public, max-age=3600' }));
 
   const statsHandler = async (c: Context) => {
-    const publicVerdict = routeLimiters.publicRead.allowWithRetry(extractClientIp(c.req.raw.headers, isProd), nowMs());
+    const publicVerdict = routeLimiters.publicRead.allowWithRetry(
+      extractClientIp(c.req.raw.headers, isProd, deps.trustedClientIpHeader),
+      nowMs(),
+    );
     if (!publicVerdict.allowed) return rateLimitResponse(publicVerdict.retryAfterSec);
     const list = await deps.lobby.getList();
     const extras = await deps.statsProvider?.();
@@ -286,7 +290,7 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
 
   app.get('/room/:roomId', async (c) => {
     const now = nowMs();
-    const ip = extractClientIp(c.req.raw.headers, isProd);
+    const ip = extractClientIp(c.req.raw.headers, isProd, deps.trustedClientIpHeader);
     if (!roomLookupLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
@@ -331,7 +335,7 @@ export function registerSiteRoutes(app: Hono, deps: SiteRouteContext, nowMs: () 
   });
 
   app.post('/api/feedback', async (c) => {
-    const ip = extractClientIp(c.req.raw.headers, isProd);
+    const ip = extractClientIp(c.req.raw.headers, isProd, deps.trustedClientIpHeader);
     const now = nowMs();
     if (!feedbackLimiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
     const read = await readLimitedText(

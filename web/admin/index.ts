@@ -1,4 +1,5 @@
 /** CSP-clean v2 `/admin` dashboard controller (Stage 9). */
+import { createDeferredRuntimeFetch } from '../site/runtime-config.ts';
 import * as io from './admin-io.ts';
 import * as m from './admin-model.ts';
 import { createAdminViewer } from './admin-viewer.ts';
@@ -428,7 +429,7 @@ export function mountAdminV2Dom<E extends io.AdminEl<E>>(
 }
 
 if (typeof document !== 'undefined') {
-  const start = () => void mountAdminV2Dom(document);
+  const start = () => void mountAdminV2Dom(document, { fetchImpl: createDeferredRuntimeFetch() });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 }

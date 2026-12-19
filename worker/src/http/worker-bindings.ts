@@ -13,6 +13,7 @@ import {
   type RegisterSfuSessionResult,
 } from '../do/room-do-storage.ts';
 import { AdminAuthGuard } from '../auth/admin.ts';
+import { sanitizeTrustedIpHeaderName } from '../auth/client-ip.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import { LobbyDOController } from '../do/lobby-do.ts';
 import {
@@ -30,6 +31,7 @@ import {
   type VerifySfuSessionResult,
 } from '../do/room-do.ts';
 import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from '../sfu/provider.ts';
+import { hasAnyTurnEnv, sha256Hex, turnBrokerCacheKey } from '../sfu/turn-fallback.ts';
 import { DEFAULT_PUBLIC_STUN_URLS, SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import {
   SlidingWindowLimiter,
@@ -71,6 +73,8 @@ export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPrevi
   readonly db?: D1DatabaseLike;
   readonly krecBucket?: R2BucketLike;
   readonly allowedWsOrigins?: readonly string[];
+  readonly allowedCorsOrigins?: readonly string[];
+  readonly trustedClientIpHeader?: string | undefined;
   readonly assetsFetcher?: (request: Request) => Promise<Response>;
   readonly nowMs?: () => number;
   readonly uploadTokenTtlSec?: number;
@@ -98,10 +102,16 @@ export interface CloudflareWorkerEnv {
   readonly CF_TURN_KEY_ID?: string;
   readonly CF_TURN_API_TOKEN?: string;
   readonly STUN_URLS?: string;
+  readonly FALLBACK_TURN_URLS?: string;
+  readonly FALLBACK_TURN_SECRET?: string;
+  readonly FALLBACK_TURN_USERNAME?: string;
+  readonly FALLBACK_TURN_CREDENTIAL?: string;
   readonly LIVEKIT_ENDPOINT?: string;
   readonly LIVEKIT_API_KEY?: string;
   readonly LIVEKIT_API_SECRET?: string;
   readonly ALLOWED_WS_ORIGINS?: string;
+  readonly ALLOWED_CORS_ORIGINS?: string;
+  readonly TRUSTED_CLIENT_IP_HEADER?: string;
   readonly ROOM_DO?: DurableObjectNamespaceLike;
   readonly LOBBY_DO?: DurableObjectNamespaceLike;
   readonly DB?: D1DatabaseLike;
@@ -141,7 +151,7 @@ const isolateSfuBrokers = new Map<string, SfuCredentialBroker>();
 export const isolateSfuCredentialLimiter = new SfuCredentialLimiter();
 
 function getOrCreateIsolateAdminGuard(adminKey: string): AdminAuthGuard {
-  return lruGetOrCreate(isolateAdminGuards, adminKey, () => new AdminAuthGuard(adminKey));
+  return lruGetOrCreate(isolateAdminGuards, sha256Hex(adminKey), () => new AdminAuthGuard(adminKey));
 }
 
 function lruGetOrCreate<T>(cache: Map<string, T>, key: string, create: () => T, maxSize = 8): T {
@@ -177,21 +187,20 @@ function getOrCreateIsolateTurnBroker(
   env: CloudflareWorkerEnv,
   stunUrls: readonly string[],
 ): TurnCredentialBroker | undefined {
-  if (!(env.CF_TURN_KEY_ID && env.CF_TURN_API_TOKEN) && stunUrls.length === 0) return undefined;
-  const key = JSON.stringify([
-    env.CF_TURN_ENDPOINT ?? '',
-    env.CF_TURN_KEY_ID ?? '',
-    env.CF_TURN_API_TOKEN ?? '',
-    stunUrls,
-  ]);
+  const fallbackTurnUrls = parseCommaList(env.FALLBACK_TURN_URLS);
+  if (!hasAnyTurnEnv(env, fallbackTurnUrls) && stunUrls.length === 0) return undefined;
   return lruGetOrCreate(
     isolateTurnBrokers,
-    key,
+    turnBrokerCacheKey(env, fallbackTurnUrls, stunUrls),
     () =>
       new TurnCredentialBroker({
         cfTurnEndpoint: env.CF_TURN_ENDPOINT,
         cfTurnKeyId: env.CF_TURN_KEY_ID,
         cfTurnApiToken: env.CF_TURN_API_TOKEN,
+        fallbackTurnUrls,
+        fallbackTurnSecret: env.FALLBACK_TURN_SECRET,
+        fallbackTurnUsername: env.FALLBACK_TURN_USERNAME,
+        fallbackTurnCredential: env.FALLBACK_TURN_CREDENTIAL,
         stunUrls: stunUrls.length > 0 ? stunUrls : undefined,
         ipLimiter: isolateSfuCredentialLimiter,
       }),
@@ -209,15 +218,16 @@ const SFU_CACHE_KEYS = [
   'CF_TURN_ENDPOINT',
   'CF_TURN_KEY_ID',
   'CF_TURN_API_TOKEN',
+  'FALLBACK_TURN_URLS',
+  'FALLBACK_TURN_SECRET',
+  'FALLBACK_TURN_USERNAME',
+  'FALLBACK_TURN_CREDENTIAL',
   'STUN_URLS',
 ] as const;
 
 function getOrCreateIsolateSfuBroker(env: CloudflareWorkerEnv): SfuCredentialBroker {
-  return lruGetOrCreate(
-    isolateSfuBrokers,
-    JSON.stringify(SFU_CACHE_KEYS.map((k) => env[k] ?? '')),
-    () => new SfuCredentialBroker(buildSfuBrokerConfig(env)),
-  );
+  const key = sha256Hex(JSON.stringify(SFU_CACHE_KEYS.map((k) => env[k] ?? '')));
+  return lruGetOrCreate(isolateSfuBrokers, key, () => new SfuCredentialBroker(buildSfuBrokerConfig(env)));
 }
 
 /**
@@ -468,6 +478,14 @@ export function createCloudflareDeps(env: CloudflareWorkerEnv): WorkerAppDeps {
   if (env.KREC_BUCKET) deps.krecBucket = env.KREC_BUCKET;
   if (env.OG_PREVIEWS_BUCKET) deps.ogPreviewsBucket = env.OG_PREVIEWS_BUCKET;
   if (allowedWsOrigins.length > 0) deps.allowedWsOrigins = allowedWsOrigins;
+  const allowedCorsOrigins = parseCommaList(env.ALLOWED_CORS_ORIGINS);
+  if (allowedCorsOrigins.length > 0) deps.allowedCorsOrigins = allowedCorsOrigins;
+  const rawTrustedIpHeader = env.TRUSTED_CLIENT_IP_HEADER?.trim() ?? '';
+  const trustedIpHeader = rawTrustedIpHeader ? sanitizeTrustedIpHeaderName(rawTrustedIpHeader) : null;
+  if (rawTrustedIpHeader && !trustedIpHeader) {
+    throw new Error(`Invalid TRUSTED_CLIENT_IP_HEADER: ${rawTrustedIpHeader}`);
+  }
+  if (trustedIpHeader) deps.trustedClientIpHeader = trustedIpHeader;
   if (env.ASSETS) deps.assetsFetcher = (req: Request) => env.ASSETS!.fetch(req);
   return deps;
 }

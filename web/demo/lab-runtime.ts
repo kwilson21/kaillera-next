@@ -1,4 +1,5 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
+import { bootIsolatedPage } from '../site/coi-guard.ts';
 import { DemoLabApp, type DemoLabOptions, type DemoLabSnapshot } from './index.ts';
 import { SMASH64_SCENES, type AutopilotPhase } from './menu-autopilot.ts';
 
@@ -210,6 +211,8 @@ export function mountDemoLabRuntime(doc: Document = globalThis.document): DemoLa
 
 if (typeof document !== 'undefined') {
   document.addEventListener('DOMContentLoaded', () => {
-    mountDemoLabRuntime(document);
+    void bootIsolatedPage(() => {
+      void mountDemoLabRuntime(document);
+    });
   });
 }

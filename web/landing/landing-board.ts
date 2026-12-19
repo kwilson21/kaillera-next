@@ -38,6 +38,7 @@ export interface BoardRendererDeps {
   readonly doc: LandingDocument;
   readonly $: (id: string) => LandingEl;
   readonly api: string;
+  readonly frameApi?: string;
   readonly sfu: SfuChoice | null;
   readonly reduce: boolean;
   readonly now: () => number;
@@ -115,7 +116,7 @@ export function createBoardRenderer(deps: BoardRendererDeps): BoardRenderer {
   };
 
   const setFrame = (box: LandingEl, r: BoardRoom, lazy: boolean): void => {
-    const url = frameUrl(api, r);
+    const url = frameUrl(deps.frameApi ?? deps.api, r);
     const mark = (): void => {
       const has = box.querySelector('img[data-loaded]') !== null;
       box.classList.toggle('live', has);

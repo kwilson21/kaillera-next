@@ -1,6 +1,41 @@
+import { bootIsolatedPage } from '../site/coi-guard.ts';
+import { createRuntimeFetch, loadOptionalRuntimeConfig } from '../site/runtime-config.ts';
 import type { MinimalWebSocket } from '../transport/room-ws-client.ts';
+import { setShown } from './dom-visibility.ts';
+import type { MountedPlayApp, MountPlayV2Options } from './play-app-types.ts';
 import { idSelector, PLAY_IDS } from './play-ids.ts';
 import type { PlayUiDomElements } from './play-ui.ts';
+
+export function bootIsolatedPlay(
+  mount: (doc: Document, opts: MountPlayV2Options) => Promise<MountedPlayApp | null>,
+): void {
+  const start = (): void => {
+    void bootIsolatedPage(async () => {
+      const runtimeConfig = await loadOptionalRuntimeConfig();
+      const fetchImpl = createRuntimeFetch(globalThis.fetch.bind(globalThis), runtimeConfig);
+      await mount(document, { fetchImpl, runtimeConfig });
+    });
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
+}
+
+export function handleUnsupportedPlayUi(
+  doc: Document,
+  watchOnly: boolean,
+  detail: string,
+  statusLine: { textContent: string | null },
+): boolean {
+  if (!watchOnly) {
+    for (const id of [PLAY_IDS.overlay, PLAY_IDS.game, PLAY_IDS.gameLoading, PLAY_IDS.toolbar]) {
+      setShown(doc.getElementById(id), false);
+    }
+    statusLine.textContent = detail;
+    return false;
+  }
+  setShown(doc.getElementById(PLAY_IDS.unsupportedBrowser), false);
+  return true;
+}
 
 export function wrapBrowserWebSocket(url: string): MinimalWebSocket {
   const ws = new WebSocket(url);

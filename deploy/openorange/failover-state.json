@@ -1,0 +1,9 @@
+{
+  "activeTarget": "cloudflare",
+  "frontendHost": "cloudflare",
+  "apiOrigin": "",
+  "wsOrigin": "",
+  "sfuProvider": "cloudflare-realtime",
+  "updatedAt": "2026-12-19T00:00:00Z",
+  "reason": "nominal"
+}
