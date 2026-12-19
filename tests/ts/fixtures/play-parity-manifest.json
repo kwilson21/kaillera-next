@@ -520,6 +520,30 @@
       "tag": "p",
       "category": "architectural",
       "reason": "Empty-state message shown in #v2-match-history before any match has been played."
+    },
+    {
+      "id": "v2-lobby-gamepad-bar",
+      "tag": "div",
+      "category": "architectural",
+      "reason": "Compact controller and Switch 2 USB-C status strip above #engine-status in the v2 lobby."
+    },
+    {
+      "id": "v2-lobby-gamepad-text",
+      "tag": "span",
+      "category": "architectural",
+      "reason": "Live controller name or Switch 2 wake-up prompt text inside #v2-lobby-gamepad-bar."
+    },
+    {
+      "id": "v2-lobby-switch2-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "One-click Switch 2 Pro WebUSB Connect pill button inside #v2-lobby-gamepad-bar."
+    },
+    {
+      "id": "v2-lobby-gamepad-settings-btn",
+      "tag": "button",
+      "category": "architectural",
+      "reason": "Shortcut button inside #v2-lobby-gamepad-bar that switches to the lobby Settings tab."
     }
   ],
   "requiredClasses": [
