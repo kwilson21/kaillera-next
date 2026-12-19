@@ -3,7 +3,7 @@
 Single source of truth for every third-party file checked into this repo.
 Update this file whenever you re-import, replace, or remove a vendored asset.
 
-Last updated: 2026-11-02
+Last updated: 2026-12-07
 
 ---
 
@@ -16,10 +16,10 @@ Last updated: 2026-11-02
 - **Pairs with:** server `python-socketio 5.18.x` (compatible with v4 protocol; EIO4, unchanged from 5.16.x)
 
 ### `vendor/fflate.min.js`
-- **Version:** 0.8.3
+- **Version:** 0.8.4
 - **Source:** https://registry.npmjs.org/fflate — `umd/index.js` from the official npm tarball (the same file published as `unpkg`/`jsdelivr` for this package; fflate does not ship a separately-named minified bundle)
-- **Used by:** `play.js` (`fflate.unzipSync` for ROM `.zip` extraction) — verified `unzipSync`/`zipSync`/`strFromU8` round-trip after replacement
-- **First imported:** commit `74ecaba`; replaced unknown-version banner-stripped copy with this tagged release on 2026-10-05
+- **Used by:** `play.js` (streaming `fflate.Unzip` + `UnzipPassThrough`/`UnzipInflate` for ROM `.zip` extraction) — verified the streaming API round-trip plus `unzipSync`/`zipSync`/`strFromU8` after replacement
+- **First imported:** commit `74ecaba`; replaced unknown-version banner-stripped copy with the 0.8.3 tagged release on 2026-10-05; bumped to 0.8.4 on 2026-12-07 (fixes a hang in `unzip`/`unzipSync`, no API changes affecting this repo's usage)
 
 ### `ejs/emulator.min.js` + `ejs/emulator.min.css`
 - **Version:** 4.2.3 (also recorded in `ejs/version.json`)
