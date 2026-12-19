@@ -37,15 +37,17 @@ const SCENARIOS: readonly DstScenario[] = [
   'departed_slot_seal',
 ];
 
+const BATCH_SIZE = 64;
+
 interface WorkerReply {
   readonly passed: number;
   readonly failure: { readonly seed: number; readonly scenario: DstScenario; readonly reason: string | null } | null;
 }
 
-function runWorkerSlice(startIdx: number, endIdx: number, baseSeed: number, frames: number): Promise<WorkerReply> {
+function runWorkerPool(sab: SharedArrayBuffer, endIdx: number, baseSeed: number, frames: number): Promise<WorkerReply> {
   return new Promise((resolvePromise, rejectPromise) => {
     const worker = new Worker(WORKER_FILE, {
-      workerData: { startIdx, endIdx, baseSeed, frames, scenarios: SCENARIOS },
+      workerData: { sab, endIdx, baseSeed, frames, batchSize: BATCH_SIZE, scenarios: SCENARIOS },
     });
     worker.once('message', (msg: WorkerReply) => resolvePromise(msg));
     worker.once('error', rejectPromise);
@@ -68,34 +70,35 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (>=300 frames each) i
     passed += 1;
   }
 
-  // 2. Shard remaining matches deterministically across background workers + warmed main thread.
+  // 2. Dynamic atomic work-stealing across background workers + immediately active JIT-warmed main thread.
   const targetMatches = 10_000;
-  const remaining = targetMatches - passed;
   const workers = Math.max(1, Math.min(8, availableParallelism()));
-  const chunkSize = Math.ceil(remaining / workers);
-  const promises: Array<Promise<WorkerReply>> = [];
-  let mainStart = targetMatches;
-  let mainEnd = targetMatches;
+  const sab = new SharedArrayBuffer(8);
+  const shared = new Int32Array(sab);
+  Atomics.store(shared, 0, passed);
+  Atomics.store(shared, 1, 0);
 
-  for (let w = 0; w < workers; w += 1) {
-    const start = passed + w * chunkSize;
-    const end = Math.min(targetMatches, start + chunkSize);
-    if (start >= end) continue;
-    if (w === workers - 1) {
-      mainStart = start;
-      mainEnd = end;
-    } else {
-      promises.push(runWorkerSlice(start, end, 20_000, 300));
-    }
+  const promises: Array<Promise<WorkerReply>> = [];
+  for (let w = 0; w < workers - 1; w += 1) {
+    promises.push(runWorkerPool(sab, targetMatches, 20_000, 300));
   }
 
-  // Execute the final slice immediately on the already-parsed, JIT-warmed main thread.
-  for (let idx = mainStart; idx < mainEnd; idx += 1) {
-    const scenario = SCENARIOS[idx % SCENARIOS.length]!;
-    const seed = 20_000 + idx;
-    const res = runDstMatch(seed, scenario, { frames: 300 });
-    assert.equal(res.ok, true, `DST seed ${seed} (${scenario}) failed: ${res.reason}`);
-    passed += 1;
+  // Execute stolen batches on the warmed main thread immediately while workers boot.
+  while (Atomics.load(shared, 1) === 0) {
+    const start = Atomics.add(shared, 0, BATCH_SIZE);
+    if (start >= targetMatches) break;
+    const end = Math.min(targetMatches, start + BATCH_SIZE);
+    for (let idx = start; idx < end; idx += 1) {
+      if (Atomics.load(shared, 1) !== 0) break;
+      const scenario = SCENARIOS[idx % SCENARIOS.length]!;
+      const seed = 20_000 + idx;
+      const res = runDstMatch(seed, scenario, { frames: 300 });
+      if (!res.ok) {
+        Atomics.store(shared, 1, 1);
+        assert.fail(`DST seed ${seed} (${scenario}) failed: ${res.reason}`);
+      }
+      passed += 1;
+    }
   }
 
   const replies = await Promise.all(promises);
