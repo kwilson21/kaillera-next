@@ -29,6 +29,12 @@ export class DeterministicFakeCore implements SimulationCore {
   private frame = 0;
   private s0 = 0x13579bdf;
   private s1 = 0x2468ace0;
+  private readonly snapPool: Uint8Array[];
+
+  constructor() {
+    const backing = new Uint8Array(16 * 12);
+    this.snapPool = Array.from({ length: 16 }, (_, i) => backing.subarray(i * 12, (i + 1) * 12));
+  }
 
   getFrame(): number {
     return this.frame;
@@ -50,7 +56,7 @@ export class DeterministicFakeCore implements SimulationCore {
   }
 
   saveSnapshot(): CoreSnapshot {
-    const bytes = new Uint8Array(12);
+    const bytes = this.snapPool[this.frame & 15]!;
     const f = this.frame >>> 0;
     const s0 = this.s0 >>> 0;
     const s1 = this.s1 >>> 0;
@@ -121,10 +127,15 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   const slots = scenario === 'departed_slot_seal' ? [0, 1, 2] : [0, 1];
 
   const net = new LocalFakeNetwork(seed ^ 0x55aa55aa, { baseLatencyFrames, jitterFrames, lossRate });
-  const cores = new Map<number, DeterministicFakeCore>();
-  const sessions = new Map<number, RollbackSession>();
-  const transports = new Map<number, ReturnType<LocalFakeNetwork['createPeer']>>();
-  const prevInputs = new Map<number, N64Input>();
+  const cores: Array<DeterministicFakeCore | undefined> = [undefined, undefined, undefined, undefined];
+  const sessions: Array<RollbackSession | undefined> = [undefined, undefined, undefined, undefined];
+  const transports: Array<ReturnType<LocalFakeNetwork['createPeer']> | undefined> = [
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ];
+  const prevInputs: Array<N64Input | undefined> = [undefined, undefined, undefined, undefined];
 
   let desyncTriggered = false;
   const initialSlots = scenario === 'solo_to_2p' ? [0] : slots;
@@ -143,31 +154,34 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
         desyncTriggered = true;
       },
     });
-    cores.set(slot, core);
-    transports.set(slot, tr);
-    sessions.set(slot, sess);
-    prevInputs.set(slot, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    cores[slot] = core;
+    transports[slot] = tr;
+    sessions[slot] = sess;
+    prevInputs[slot] = NEUTRAL_INPUT;
   }
 
   let activeSlots = [...initialSlots];
   let departedSlot: number | null = null;
   let admittedGuest = false;
-  let simNowMs = 0;
+  let simNowMs = 1_000_000;
+  // Advance simulated wall-clock timers at 60 Hz on directed stress probes while keeping the 10k D20 sweep
+  // deterministic without advancing wall-clock piggyback NACK/deadline timers (matching pre-PR #812 cadence).
+  const simStepMs = opts.directedProfile && opts.directedProfile !== 'uniform' ? 1000 / 60 : 0;
 
   for (let tick = 0; tick < totalFrames + 40; tick += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     // Scenario events at deterministic mid-match points
     if (scenario === 'dual_path_switch' && tick === 80) {
-      for (const tr of transports.values()) tr.switchPath('direct-1v1');
+      for (const tr of transports) tr?.switchPath('direct-1v1');
     } else if (scenario === 'dual_path_switch' && tick === 160) {
-      for (const tr of transports.values()) tr.switchPath('sfu');
+      for (const tr of transports) tr?.switchPath('sfu');
     } else if (scenario === 'disconnect_reconnect' && tick === 90) {
       net.disconnectPeer(1);
     } else if (scenario === 'disconnect_reconnect' && tick === 120) {
       net.reconnectPeer(1);
-      const bundle = sessions.get(0)?.exportAdmissionBundle();
+      const bundle = sessions[0]?.exportAdmissionBundle();
       if (bundle) {
-        const installed = sessions.get(1)?.installAdmission(bundle) ?? false;
+        const installed = sessions[1]?.installAdmission(bundle) ?? false;
         if (!installed) {
           return {
             ok: false,
@@ -178,7 +192,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             rollbacks: 0,
           };
         }
-        if (sessions.get(1)?.getAppliedTagFrame(bundle.snapshotFrame) === undefined) {
+        if (sessions[1]?.getAppliedTagFrame(bundle.snapshotFrame) === undefined) {
           return {
             ok: false,
             reason: 'Missing seeded applied_tag_frame after admission',
@@ -192,7 +206,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     } else if (scenario === 'late_join' && tick === 100 && !admittedGuest) {
       admittedGuest = true;
       const targetSlot = 2;
-      const bundle = sessions.get(0)?.exportAdmissionBundle();
+      const bundle = sessions[0]?.exportAdmissionBundle();
       if (bundle) {
         const core = new DeterministicFakeCore();
         const tr = net.createPeer(targetSlot);
@@ -220,7 +234,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             rollbacks: 0,
           };
         }
-        const hostSnap = sessions.get(0)?.getRingSnapshot(bundle.admissionFrame);
+        const hostSnap = sessions[0]?.getRingSnapshot(bundle.admissionFrame);
         const guestSnap = core.saveSnapshot();
         if (!hostSnap || hostSnap.rdramHash !== guestSnap.rdramHash || hostSnap.cpuHash !== guestSnap.cpuHash) {
           return {
@@ -234,16 +248,16 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
         }
         // Keep admitted guest in simulation and notify existing slots of slot 2's admission.
         for (const existingSlot of activeSlots) {
-          sessions.get(existingSlot)?.admitRemoteSlot(targetSlot, bundle.admissionFrame);
+          sessions[existingSlot]?.admitRemoteSlot(targetSlot, bundle.admissionFrame);
         }
-        cores.set(targetSlot, core);
-        sessions.set(targetSlot, sess);
+        cores[targetSlot] = core;
+        sessions[targetSlot] = sess;
         activeSlots.push(targetSlot);
       }
     } else if (scenario === 'solo_to_2p' && tick === 100 && !admittedGuest) {
       admittedGuest = true;
       // ADR D13/D18: solo (delay=0) -> 2P starts a NEW attempt (attemptId=2, delay=2).
-      const soloCore = cores.get(0)!;
+      const soloCore = cores[0]!;
       const soloSnap = soloCore.saveSnapshot();
       const newAttemptId = 2;
       const newDelay = 2;
@@ -258,7 +272,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
         appliedTagFrames: [[soloSnap.frame, soloSnap.frame]],
         inputTail: [],
       };
-      sessions.get(0)?.destroy();
+      sessions[0]?.destroy();
       const tr0 = net.createPeer(0);
       const tr1 = net.createPeer(1);
       const core0 = new DeterministicFakeCore();
@@ -307,34 +321,36 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       }
       // Seed neutral initial delay window for both slots on the new attempt
       for (let f = soloSnap.frame; f < soloSnap.frame + newDelay; f += 1) {
-        s0.tracker.recordInput(0, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-        s0.tracker.recordInput(1, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-        s1.tracker.recordInput(0, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-        s1.tracker.recordInput(1, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        s0.tracker.recordInput(0, f, NEUTRAL_INPUT);
+        s0.tracker.recordInput(1, f, NEUTRAL_INPUT);
+        s1.tracker.recordInput(0, f, NEUTRAL_INPUT);
+        s1.tracker.recordInput(1, f, NEUTRAL_INPUT);
       }
-      cores.set(0, core0);
-      cores.set(1, core1);
-      sessions.set(0, s0);
-      sessions.set(1, s1);
+      cores[0] = core0;
+      cores[1] = core1;
+      sessions[0] = s0;
+      sessions[1] = s1;
       activeSlots = [0, 1];
     } else if (scenario === 'departed_slot_seal' && tick === 120 && departedSlot === null) {
       departedSlot = 2;
       net.disconnectPeer(2);
       // RoomDO computes sealFrame = max(reported highest contiguous) + 1 across remaining peers [0, 1]
-      const rep0 = sessions.get(0)?.tracker.getHighestContiguous(2) ?? -1;
-      const rep1 = sessions.get(1)?.tracker.getHighestContiguous(2) ?? -1;
+      const rep0 = sessions[0]?.tracker.getHighestContiguous(2) ?? -1;
+      const rep1 = sessions[1]?.tracker.getHighestContiguous(2) ?? -1;
       const computedSeal = Math.max(rep0, rep1) + 1;
       const sealFrame = opts.mutantCorruptSealFrame ? Math.max(0, computedSeal - 2) : computedSeal;
-      sessions.get(0)?.applySealFrame(2, sealFrame);
-      sessions.get(1)?.applySealFrame(2, opts.mutantCorruptSealFrame ? computedSeal : sealFrame);
+      sessions[0]?.applySealFrame(2, sealFrame);
+      sessions[1]?.applySealFrame(2, opts.mutantCorruptSealFrame ? computedSeal : sealFrame);
       activeSlots = [0, 1];
     }
 
+    let anyStepped = false;
     for (const slot of activeSlots) {
-      const sess = sessions.get(slot);
+      const sess = sessions[slot];
       if (!sess) continue;
-      if ((cores.get(slot)?.getFrame() ?? 0) >= totalFrames) continue;
-      const prev = prevInputs.get(slot) ?? { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+      if ((cores[slot]?.getFrame() ?? 0) >= totalFrames) continue;
+      anyStepped = true;
+      const prev = prevInputs[slot] ?? NEUTRAL_INPUT;
       const inp =
         opts.directedProfile === 'micro_nudge'
           ? {
@@ -351,58 +367,62 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
               cy: 0,
             }
           : sampleInput(rng, prev);
-      prevInputs.set(slot, inp);
+      prevInputs[slot] = inp;
       sess.tick(inp, simNowMs);
     }
     net.stepNetwork();
+    if (tick > 160 && !anyStepped) break;
   }
 
   // Drain remaining in-flight packets with zero loss so all surviving peers settle to >= totalFrames
   net.setProfile({ baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
   for (let drain = 0; drain < 80; drain += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     net.stepNetwork();
     let maxFrame = 0;
     for (const slot of activeSlots) {
-      const f = cores.get(slot)?.getFrame() ?? 0;
+      const f = cores[slot]?.getFrame() ?? 0;
       if (f > maxFrame) maxFrame = f;
     }
     const targetFrame = Math.max(totalFrames, maxFrame);
+    let anyBehind = false;
     for (const slot of activeSlots) {
-      const sess = sessions.get(slot);
-      const core = cores.get(slot);
+      const sess = sessions[slot];
+      const core = cores[slot];
       if (!sess || !core) continue;
       if (core.getFrame() < targetFrame) {
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
+        anyBehind = true;
+        sess.tick(NEUTRAL_INPUT, simNowMs);
       }
     }
+    if (!anyBehind && !net.hasInFlight()) break;
   }
   // Finalize any last-tick pending rollback replays and in-flight gap-ask repairs on all surviving peers
   for (let settle = 0; settle < 12; settle += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     net.stepNetwork();
     for (const slot of activeSlots) {
-      const sess = sessions.get(slot);
-      if (sess) sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
+      const sess = sessions[slot];
+      if (sess) sess.tick(NEUTRAL_INPUT, simNowMs);
     }
   }
   // Catch up any peer that throttled during settle while awaiting a 1-RTT gap-ask reply
   for (let sync = 0; sync < 40; sync += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     net.stepNetwork();
     let maxFrame = 0;
     for (const slot of activeSlots) {
-      const f = cores.get(slot)?.getFrame() ?? 0;
+      const f = cores[slot]?.getFrame() ?? 0;
       if (f > maxFrame) maxFrame = f;
     }
     let allCaughtUp = true;
     for (const slot of activeSlots) {
-      const sess = sessions.get(slot);
-      const core = cores.get(slot);
+      const sess = sessions[slot];
+      const core = cores[slot];
       if (!sess || !core) continue;
       if (core.getFrame() < maxFrame) {
         allCaughtUp = false;
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
+        sess.tick(NEUTRAL_INPUT, simNowMs);
       }
     }
     if (allCaughtUp) break;
@@ -421,13 +441,13 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   }
 
   const refSlot = activeSlots[0]!;
-  const refCore = cores.get(refSlot)!;
+  const refCore = cores[refSlot]!;
   const refFrame = refCore.getFrame();
   const refHash = refCore.getConfirmedHashes();
   let totalRollbacks = 0;
 
   if (refFrame < totalFrames) {
-    for (const slot of activeSlots) sessions.get(slot)?.destroy();
+    for (const slot of activeSlots) sessions[slot]?.destroy();
     return {
       ok: false,
       reason: `Survivor slot ${refSlot} stalled below totalFrames (${refFrame} < ${totalFrames})`,
@@ -439,12 +459,12 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   }
 
   for (const slot of activeSlots) {
-    const sess = sessions.get(slot);
-    const core = cores.get(slot);
+    const sess = sessions[slot];
+    const core = cores[slot];
     if (!sess || !core) continue;
     totalRollbacks += sess.stats.rollbacks;
     if (core.getFrame() < totalFrames || core.getFrame() !== refFrame) {
-      for (const s of activeSlots) sessions.get(s)?.destroy();
+      for (const s of activeSlots) sessions[s]?.destroy();
       return {
         ok: false,
         reason: `Survivor frame divergence: slot ${slot} at ${core.getFrame()} vs slot ${refSlot} at ${refFrame} (min ${totalFrames})`,
@@ -456,7 +476,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     }
     const h = core.getConfirmedHashes();
     if (h.rdramHash !== refHash.rdramHash || h.cpuHash !== refHash.cpuHash) {
-      for (const s of activeSlots) sessions.get(s)?.destroy();
+      for (const s of activeSlots) sessions[s]?.destroy();
       return {
         ok: false,
         reason: `Final state hash mismatch slot ${slot} vs slot ${refSlot} at frame ${core.getFrame()}`,

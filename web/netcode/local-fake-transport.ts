@@ -151,6 +151,10 @@ export class LocalFakeNetwork {
   getEstimatedRttMs(): number {
     return Math.round(this.profile.baseLatencyFrames * 2 * 16.667);
   }
+
+  hasInFlight(): boolean {
+    return this.inputQueue.length > 0 || this.controlQueue.length > 0;
+  }
 }
 
 class FakePeerEndpoint implements TransportAdapter {
